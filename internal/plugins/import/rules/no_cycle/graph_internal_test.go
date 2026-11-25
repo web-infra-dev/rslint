@@ -3,9 +3,17 @@ package no_cycle
 import (
 	"reflect"
 	"slices"
+	"sync/atomic"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // The rule's fixtures can only describe graphs someone is willing to write out
@@ -19,14 +27,28 @@ import (
 // artifact of the order the traversal happens to finish in, and nothing reads
 // the numbers for anything but equality.
 
-// graphFor builds the part of a moduleGraph that computeGroups reads. -1 stands
+// graphFor builds the part of a moduleGraph that tarjanVisit reads. -1 stands
 // for a reference that resolves to nothing the rule follows.
 func graphFor(adjacency [][]int32) *moduleGraph {
-	graph := &moduleGraph{nodes: make([]moduleNode, len(adjacency))}
+	count := len(adjacency)
+	graph := &moduleGraph{
+		nodes:     make([]moduleNode, count),
+		group:     make([]int32, count),
+		explored:  make([]atomic.Bool, count),
+		nextGroup: 1,
+	}
 	for node, edges := range adjacency {
 		graph.nodes[node].edge = edges
 	}
 	return graph
+}
+
+func computeGroups(graph *moduleGraph) {
+	for root := range len(graph.nodes) {
+		if graph.group[root] == 0 {
+			graph.tarjanVisit(int32(root), nil)
+		}
+	}
 }
 
 // componentsOf reads a numbering back as the partition it describes: each
@@ -117,6 +139,16 @@ func TestComputeGroups(t *testing.T) {
 			want:      [][]int{{0, 1}, {2, 3}},
 		},
 		{
+			name:      "duplicate edges to the same target stay one component",
+			adjacency: [][]int32{{1, 1}, {0, 0}},
+			want:      [][]int{{0, 1}},
+		},
+		{
+			name:      "cross edge to an active stack member within the same SCC",
+			adjacency: [][]int32{{1, 2}, {3}, {3}, {0}},
+			want:      [][]int{{0, 1, 2, 3}},
+		},
+		{
 			// Tarjan's own worked example, renumbered from zero: a graph with
 			// nested back edges, cross edges between components, and a self
 			// loop, all at once.
@@ -140,7 +172,7 @@ func TestComputeGroups(t *testing.T) {
 			t.Parallel()
 
 			graph := graphFor(tt.adjacency)
-			graph.computeGroups()
+			computeGroups(graph)
 
 			if len(graph.group) != len(tt.adjacency) {
 				t.Fatalf("numbered %d files, want %d", len(graph.group), len(tt.adjacency))
@@ -173,7 +205,7 @@ func TestComputeGroupsHandlesADeepChain(t *testing.T) {
 	}
 
 	graph := graphFor(adjacency)
-	graph.computeGroups()
+	computeGroups(graph)
 
 	seen := make(map[int32]bool, files)
 	for _, number := range graph.group {
@@ -230,4 +262,240 @@ func TestWithheldDynamicEdges(t *testing.T) {
 			t.Fatalf("expand = %v, want [-1 2]", got)
 		}
 	})
+}
+
+func TestTarjanVisitIncrementalOrderIndependence(t *testing.T) {
+	t.Parallel()
+
+	// Classic Tarjan graph plus a disconnected component {8, 9} that should
+	// remain unvisited until explicitly requested.
+	adjacency := [][]int32{
+		{1},
+		{2},
+		{0},
+		{1, 2, 4},
+		{3, 5},
+		{2, 6},
+		{5},
+		{4, 6, 7},
+		{9},
+		{8},
+	}
+	wantAll := [][]int{{0, 1, 2}, {3, 4}, {5, 6}, {7}, {8, 9}}
+
+	for name, order := range map[string][]int32{
+		"reverse":      {7, 6, 5, 4, 3, 2, 1, 0},
+		"middle-first": {3, 7, 0, 5},
+		"bottom-up":    {0, 5, 3, 7},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			graph := graphFor(adjacency)
+			for _, root := range order {
+				graph.tarjanVisit(root, nil)
+			}
+			for node := range 8 {
+				if !graph.explored[node].Load() || graph.group[node] == 0 {
+					t.Fatalf("reachable node %d was not finalized (explored=%t, group=%d)", node, graph.explored[node].Load(), graph.group[node])
+				}
+			}
+			// Disconnected nodes 8 and 9 must remain unexplored until requested.
+			for _, node := range []int32{8, 9} {
+				if graph.explored[node].Load() || graph.group[node] != 0 {
+					t.Fatalf("disconnected node %d was visited prematurely (explored=%t, group=%d)", node, graph.explored[node].Load(), graph.group[node])
+				}
+			}
+			graph.tarjanVisit(8, nil)
+			for _, node := range []int32{8, 9} {
+				if !graph.explored[node].Load() || graph.group[node] == 0 {
+					t.Fatalf("node %d was not finalized after visiting root 8 (explored=%t, group=%d)", node, graph.explored[node].Load(), graph.group[node])
+				}
+			}
+			if got := componentsOf(graph.group); !reflect.DeepEqual(got, wantAll) {
+				t.Fatalf("incremental components = %v, want %v", got, wantAll)
+			}
+		})
+	}
+}
+
+func TestTarjanVisitPanicRestoresScratch(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		prepareCount int
+	}{
+		{name: "dense", prepareCount: 3},
+		{name: "sparse", prepareCount: maxPooledTarjanNodes + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adjacency := [][]int32{{1}, {2}, {0}}
+			graph := graphFor(adjacency)
+
+			// Pass the exact same scratch explicitly to both searches so the
+			// test deterministically catches any missing reset regardless of
+			// sync.Pool scheduling or GC.
+			scratch := &tarjanScratch{}
+			scratch.prepare(tc.prepareCount)
+
+			panicked := false
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						panicked = true
+					}
+				}()
+				graph.tarjanVisitWithScratch(0, func(node int32) {
+					if node == 2 {
+						panic("injected prepareNode failure")
+					}
+				}, scratch)
+			}()
+			if !panicked {
+				t.Fatal("expected prepareNode panic")
+			}
+
+			for i, idx := range scratch.visitIndex {
+				if idx != 0 {
+					t.Fatalf("scratch.visitIndex[%d] = %d after panic, want 0", i, idx)
+				}
+			}
+			if len(scratch.visitMap) != 0 {
+				t.Fatalf("len(scratch.visitMap) = %d after panic, want 0", len(scratch.visitMap))
+			}
+			if len(scratch.touched) != 0 || len(scratch.component) != 0 || len(scratch.pending) != 0 {
+				t.Fatalf("scratch buffers not cleared after panic: touched=%d component=%d pending=%d",
+					len(scratch.touched), len(scratch.component), len(scratch.pending))
+			}
+
+			// Reusing the exact same scratch must compute the full SCC cleanly.
+			scratch.prepare(tc.prepareCount)
+			graph.tarjanVisitWithScratch(0, nil, scratch)
+			if got := componentsOf(graph.group); !reflect.DeepEqual(got, [][]int{{0, 1, 2}}) {
+				t.Fatalf("components after panic recovery = %v, want [[0 1 2]]", got)
+			}
+		})
+	}
+}
+
+func TestTarjanVisitAbovePoolLimitUsesSparseIndex(t *testing.T) {
+	const (
+		totalNodes = maxPooledTarjanNodes + 1
+		entries    = 512
+		leaf       = 0
+	)
+	// Node 0 is the shared leaf; nodes 1..512 each import leaf; remaining
+	// 65,024 nodes are unreferenced.
+	adjacency := make([][]int32, totalNodes)
+	leafEdge := []int32{leaf}
+	for i := 1; i <= entries; i++ {
+		adjacency[i] = leafEdge
+	}
+
+	graph := graphFor(adjacency)
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			b.StopTimer()
+			for i := 0; i <= entries; i++ {
+				graph.group[i] = 0
+				graph.explored[i].Store(false)
+			}
+			graph.nextGroup = 1
+			b.StartTimer()
+			for i := 1; i <= entries; i++ {
+				graph.tarjanVisit(int32(i), nil)
+			}
+		}
+	})
+	if graph.group[leaf] == 0 {
+		t.Fatal("leaf was not explored")
+	}
+	for i := 1; i <= entries; i++ {
+		if graph.group[i] == 0 || graph.group[i] == graph.group[leaf] {
+			t.Fatalf("entry %d got unexpected group %d (leaf=%d)", i, graph.group[i], graph.group[leaf])
+		}
+	}
+	if graph.group[totalNodes-1] != 0 {
+		t.Fatal("unreferenced tail node should remain unexplored")
+	}
+	// Previously, crossing maxPooledTarjanNodes allocated 512 * 256 KiB (~128 MiB)
+	// of dense visitIndex slices per pass. With the sparse visitMap, 512 searches
+	// allocate O(visited) bytes (well under 1 MiB).
+	if bytesPerOp := res.AllocedBytesPerOp(); bytesPerOp > 1024*1024 {
+		t.Fatalf("512 searches over %d-node graph allocated %d B/op (want <= 1 MiB)", totalNodes, bytesPerOp)
+	}
+}
+
+func TestEnsureExploredHandlesUnreferencedFilesWithoutRetainingScratch(t *testing.T) {
+	t.Parallel()
+
+	const root = "/no-cycle-tarjan-release"
+	fileA := tspath.ResolvePath(root, "a.ts")
+	fileB := tspath.ResolvePath(root, "b.ts")
+	fileGlobals := tspath.ResolvePath(root, "globals.d.ts")
+	fileIgnored := tspath.ResolvePath(root, "ignored.ts")
+
+	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		fileA:       `import "./b"; export const a = 1;`,
+		fileB:       `import "./a"; export const b = 1;`,
+		fileGlobals: `declare global { interface Window { customFlag?: boolean } } export {};`,
+		fileIgnored: `export const ignored = 1;`,
+	})
+	p, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames: []string{fileA, fileB, fileGlobals, fileIgnored},
+		Host:          utils.CreateCompilerHost(root, fs),
+		CompilerOptions: &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		},
+		SingleThreaded: true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+
+	settings := import_utils.SettingsFor((rule.RuleContext{
+		Settings: map[string]interface{}{
+			"import/ignore": []interface{}{`/ignored\.ts$`},
+		},
+	}).WithProgram(p))
+	opts := ruleOptions{
+		maxDepth:       unlimitedDepth,
+		referenceKinds: program.ESModuleReferences,
+	}
+	sourceGraph := p.ModuleGraph()
+	graph := newModuleGraph(sourceGraph, settings, opts)
+
+	if len(graph.index) != 3 {
+		t.Fatalf("included node count = %d, want 3", len(graph.index))
+	}
+	idxA := graph.index[p.GetSourceFile(fileA)]
+	idxB := graph.index[p.GetSourceFile(fileB)]
+	idxGlobals := graph.index[p.GetSourceFile(fileGlobals)]
+
+	// Exploring component {a, b} leaves unreferenced globals.d.ts unexplored,
+	// yet moduleGraph stores only finalized component IDs (zero Tarjan buffers).
+	graph.ensureExplored(sourceGraph, idxA)
+	if !graph.explored[idxA].Load() || !graph.explored[idxB].Load() || graph.explored[idxGlobals].Load() {
+		t.Fatalf("unexpected explored flags: a=%t b=%t globals=%t", graph.explored[idxA].Load(), graph.explored[idxB].Load(), graph.explored[idxGlobals].Load())
+	}
+	if graph.group[idxA] == 0 || graph.group[idxA] != graph.group[idxB] || graph.group[idxGlobals] != 0 {
+		t.Fatalf("unexpected SCC groups after partial search: a=%d b=%d globals=%d", graph.group[idxA], graph.group[idxB], graph.group[idxGlobals])
+	}
+
+	// Verify pooled scratch returned clean (zeroed visitIndex and empty stacks)
+	// and can also explore the remaining unreferenced node without leaking state.
+	graph.ensureExplored(sourceGraph, idxGlobals)
+	if !graph.explored[idxGlobals].Load() || graph.group[idxGlobals] == 0 || graph.group[idxGlobals] == graph.group[idxA] {
+		t.Fatalf("unexpected SCC groups after full search: a=%d b=%d globals=%d", graph.group[idxA], graph.group[idxB], graph.group[idxGlobals])
+	}
+
+	// Subsequent ensureExplored and direct tarjanVisit calls remain safe no-ops.
+	for _, idx := range []int32{idxA, idxB, idxGlobals} {
+		graph.ensureExplored(sourceGraph, idx)
+		graph.tarjanVisit(idx, nil)
+	}
 }

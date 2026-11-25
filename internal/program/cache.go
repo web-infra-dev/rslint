@@ -17,6 +17,14 @@ type derivedCache struct {
 	mu             sync.Mutex
 	values         map[any]*derivedValue
 	isolatedDeclMu sync.RWMutex
+
+	// resolvedModuleFiles lazily caches individual GetSourceFileForResolvedModule
+	// spellings that miss the compiler's canonical tspath.Path lookup (such as
+	// mixed-case paths on case-insensitive filesystems, project-reference
+	// redirects, or unloaded targets) without building a whole-program filename
+	// index on first lookup. Keys are path strings and values are *ast.SourceFile
+	// (possibly typed nil), so nothing retains a strong reference to Program.
+	resolvedModuleFiles sync.Map
 }
 
 type derivedValue struct {

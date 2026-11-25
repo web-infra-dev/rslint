@@ -1,6 +1,9 @@
 package no_cycle
 
 import (
+	"sync"
+	"sync/atomic"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
@@ -56,6 +59,118 @@ type moduleGraph struct {
 	// its group means. A group can therefore hold files no expand route
 	// reaches, but never miss one that a route does.
 	group []int32
+
+	// explored[i] becomes true only after node i and every node reachable from
+	// it over edge have had their nodes[v] and group[v] finalized. Once
+	// explored[i].Load() observes true, callers inspect i's reachable subgraph
+	// without acquiring mu.
+	explored []atomic.Bool
+
+	referenceKinds     program.ModuleReferenceKinds
+	allowUnsafeDynamic bool
+
+	mu        sync.Mutex
+	nextGroup int32
+}
+
+const (
+	maxPooledTarjanNodes      = 65536
+	maxPooledTarjanMapEntries = 4096
+)
+
+// tarjanScratch holds transient per-search buffers for iterative Tarjan SCC
+// exploration. Keeping these buffers in a pool instead of on moduleGraph
+// ensures the cached graph retains only finalized component IDs, even when
+// unreferenced files (such as ambient declarations) are never visited.
+//
+// Projects up to maxPooledTarjanNodes use a pooled dense visitIndex slice for
+// direct O(1) indexing; larger projects switch to a sparse visitMap so each
+// search allocates proportionally to the nodes it actually visits instead of
+// allocating a full-program visit slice per search.
+type tarjanScratch struct {
+	visitIndex []int32
+	visitMap   map[int32]int32
+	component  []int32
+	pending    []groupFrame
+	touched    []int32
+	useMap     bool
+}
+
+var tarjanScratchPool sync.Pool
+
+func acquireTarjanScratch(count int) *tarjanScratch {
+	s, _ := tarjanScratchPool.Get().(*tarjanScratch)
+	if s == nil {
+		s = &tarjanScratch{}
+	}
+	s.prepare(count)
+	return s
+}
+
+func (s *tarjanScratch) prepare(count int) {
+	if count > maxPooledTarjanNodes {
+		s.useMap = true
+		if s.visitMap == nil {
+			s.visitMap = make(map[int32]int32, 16)
+		}
+		return
+	}
+	s.useMap = false
+	if cap(s.visitIndex) < count {
+		s.visitIndex = make([]int32, count)
+	} else {
+		s.visitIndex = s.visitIndex[:count]
+	}
+}
+
+func (s *tarjanScratch) getVisitIndex(node int32) int32 {
+	if s.useMap {
+		return s.visitMap[node]
+	}
+	return s.visitIndex[node]
+}
+
+func (s *tarjanScratch) setVisitIndex(node, index int32) {
+	if s.useMap {
+		s.visitMap[node] = index
+		return
+	}
+	s.touched = append(s.touched, node)
+	s.visitIndex[node] = index
+}
+
+func (s *tarjanScratch) reset() {
+	if s.useMap {
+		if len(s.visitMap) > maxPooledTarjanMapEntries {
+			s.visitMap = nil
+		} else {
+			clear(s.visitMap)
+		}
+		s.useMap = false
+	} else {
+		for _, node := range s.touched {
+			s.visitIndex[node] = 0
+		}
+		s.touched = s.touched[:0]
+	}
+	s.component = s.component[:0]
+	s.pending = s.pending[:0]
+}
+
+func releaseTarjanScratch(s *tarjanScratch) {
+	if cap(s.visitIndex) > maxPooledTarjanNodes {
+		s.visitIndex = nil
+	}
+	if cap(s.component) > maxPooledTarjanNodes {
+		s.component = nil
+	}
+	if cap(s.pending) > maxPooledTarjanNodes {
+		s.pending = nil
+	}
+	if cap(s.touched) > maxPooledTarjanNodes {
+		s.touched = nil
+	}
+	tarjanScratchPool.Put(s)
 }
 
 type directTargetsKey struct {
@@ -90,7 +205,8 @@ func directCyclesFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, sett
 		var cycles []directCycle
 		type backEdge struct{ dynamic, found bool }
 		checked := make(map[*ast.SourceFile]backEdge)
-		for _, ref := range refs {
+		for i := range refs {
+			ref := &refs[i]
 			if ref.TypeOnly || ref.Target == nil || ref.Target == self || !import_utils.HasAuthoredModuleView(ref.Source()) {
 				continue
 			}
@@ -105,7 +221,7 @@ func directCyclesFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, sett
 				checked[ref.Target] = back
 			}
 			if back.found {
-				cycles = append(cycles, directCycle{reference: ref, dynamicBack: back.dynamic})
+				cycles = append(cycles, directCycle{reference: *ref, dynamicBack: back.dynamic})
 			}
 		}
 		return cycles
@@ -121,7 +237,9 @@ func directCyclesFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, sett
 func directTargetsFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, file *ast.SourceFile, kinds program.ModuleReferenceKinds) map[*ast.SourceFile]bool {
 	return rule.CachedByProgram(ctx, directTargetsKey{file: file, kinds: kinds}, func() map[*ast.SourceFile]bool {
 		var targets map[*ast.SourceFile]bool
-		for _, ref := range sourceGraph.References(file, kinds) {
+		refs := sourceGraph.References(file, kinds)
+		for i := range refs {
+			ref := &refs[i]
 			if ref.TypeOnly || ref.Target == nil || !import_utils.HasAuthoredModuleView(ref.Source()) {
 				continue
 			}
@@ -135,9 +253,10 @@ func directTargetsFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, fil
 }
 
 // moduleGraphFor returns the Program generation's dependency graph for these
-// options, building it on the first file that asks for it.
-func moduleGraphFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, opts ruleOptions) *moduleGraph {
-	settings := import_utils.SettingsFor(ctx)
+// options, initializing its file index on the first file that asks for it.
+// Individual nodes and their strongly connected components are populated
+// on demand by ensureExplored.
+func moduleGraphFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, settings *import_utils.ModuleSettings, opts ruleOptions) *moduleGraph {
 	key := graphKey{
 		settings:           settings.Key(),
 		referenceKinds:     opts.referenceKinds,
@@ -145,50 +264,84 @@ func moduleGraphFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, opts 
 		allowUnsafeDynamic: opts.allowUnsafeDynamicCyclicDependency,
 	}
 	return rule.CachedByProgram(ctx, key, func() *moduleGraph {
-		return buildModuleGraph(ctx, sourceGraph, settings, opts)
+		return newModuleGraph(sourceGraph, settings, opts)
 	})
 }
 
-func buildModuleGraph(ctx rule.RuleContext, sourceGraph program.ModuleGraph, settings *import_utils.ModuleSettings, opts ruleOptions) *moduleGraph {
+func newModuleGraph(sourceGraph program.ModuleGraph, settings *import_utils.ModuleSettings, opts ruleOptions) *moduleGraph {
 	files := sourceGraph.Files()
+	count := len(files)
 	graph := &moduleGraph{
-		nodes: make([]moduleNode, len(files)),
-		index: make(map[*ast.SourceFile]int32, len(files)),
+		nodes:              make([]moduleNode, count),
+		index:              make(map[*ast.SourceFile]int32, count),
+		group:              make([]int32, count),
+		explored:           make([]atomic.Bool, count),
+		referenceKinds:     opts.referenceKinds,
+		allowUnsafeDynamic: opts.allowUnsafeDynamicCyclicDependency,
+		nextGroup:          1,
 	}
-	// Classify files once and collect only included references. The second
-	// pass converts their targets after the complete index is available,
-	// avoiding another index lookup for every source file.
 	for i, file := range files {
 		if fileIsExcluded(settings, opts, file) {
 			continue
 		}
 		graph.index[file] = int32(i)
-		graph.nodes[i].refs = sourceGraph.References(file, opts.referenceKinds)
 	}
+	return graph
+}
 
-	for i := range graph.nodes {
-		node := &graph.nodes[i]
-		refs := node.refs
-		if len(refs) == 0 {
+// ensureExplored populates the outgoing edges and finalizes the strongly
+// connected components for self and every file reachable from it over edge.
+// Because Tarjan closes every SCC completely before returning from its root,
+// exploring only reachable roots yields the exact same component partition for
+// all visited nodes while avoiding collecting or resolving unreachable files
+// (such as default libraries or unreferenced type declarations).
+func (graph *moduleGraph) ensureExplored(sourceGraph program.ModuleGraph, self int32) {
+	if graph.explored[self].Load() {
+		return
+	}
+	graph.mu.Lock()
+	defer graph.mu.Unlock()
+	if graph.explored[self].Load() {
+		return
+	}
+	files := sourceGraph.Files()
+	graph.tarjanVisit(self, func(nodeIdx int32) {
+		graph.populateNode(sourceGraph, nodeIdx, files[nodeIdx])
+	})
+}
+
+func (graph *moduleGraph) populateNode(sourceGraph program.ModuleGraph, nodeIdx int32, file *ast.SourceFile) {
+	refs := sourceGraph.References(file, graph.referenceKinds)
+	if len(refs) == 0 {
+		return
+	}
+	var edge []int32
+	for r := range refs {
+		if refs[r].TypeOnly || refs[r].Target == nil || !import_utils.HasAuthoredModuleView(refs[r].Source()) {
 			continue
 		}
-		node.edge = make([]int32, len(refs))
-		for r := range refs {
-			node.edge[r] = -1
-			if refs[r].TypeOnly || refs[r].Target == nil || !import_utils.HasAuthoredModuleView(refs[r].Source()) {
-				continue
-			}
-			if target, ok := graph.index[refs[r].Target]; ok {
-				node.edge[r] = target
+		target, ok := graph.index[refs[r].Target]
+		if !ok {
+			continue
+		}
+		if edge == nil {
+			edge = make([]int32, len(refs))
+			for j := range edge {
+				edge[j] = -1
 			}
 		}
-		node.expand = node.edge
-		if opts.allowUnsafeDynamicCyclicDependency {
-			node.expand = withheldDynamicEdges(node)
-		}
+		edge[r] = target
 	}
-	graph.computeGroups()
-	return graph
+	if edge == nil {
+		return
+	}
+	node := &graph.nodes[nodeIdx]
+	node.refs = refs
+	node.edge = edge
+	node.expand = edge
+	if graph.allowUnsafeDynamic {
+		node.expand = withheldDynamicEdges(node)
+	}
 }
 
 // fileIsExcluded reports whether every edge into file is dropped: its path is
@@ -232,85 +385,105 @@ func withheldDynamicEdges(node *moduleNode) []int32 {
 	return expand
 }
 
-// computeGroups assigns every file its strongly connected component over
-// edge, running Tarjan from an explicit stack so that a deep import chain
-// cannot exhaust the goroutine stack.
-func (graph *moduleGraph) computeGroups() {
-	count := len(graph.nodes)
-	graph.group = make([]int32, count)
+// tarjanVisit assigns every file reachable from root its strongly connected
+// component over edge, running Tarjan from an explicit stack so that a deep
+// import chain cannot exhaust the goroutine stack. Component IDs start at 1 so
+// group[v] == 0 unambiguously marks an unexplored node; any node with
+// group[v] == 0 and visitIndex[v] > 0 is currently on the active Tarjan stack.
+func (graph *moduleGraph) tarjanVisit(root int32, prepareNode func(node int32)) {
+	if graph.group[root] != 0 {
+		return
+	}
+	s := acquireTarjanScratch(len(graph.nodes))
+	defer releaseTarjanScratch(s)
+	graph.tarjanVisitWithScratch(root, prepareNode, s)
+}
 
-	visitIndex := make([]int32, count)
-	lowLink := make([]int32, count)
-	onStack := make([]bool, count)
-	component := make([]int32, 0, count)
-	pending := make([]groupFrame, 0, 32)
+func (graph *moduleGraph) tarjanVisitWithScratch(root int32, prepareNode func(node int32), s *tarjanScratch) {
+	defer s.reset()
+	if graph.group[root] != 0 {
+		return
+	}
+	if graph.nextGroup == 0 {
+		graph.nextGroup = 1
+	}
 
-	var visited, groups int32
-	for root := range count {
-		if visitIndex[root] != 0 {
-			continue
+	var visited int32
+	s.pending = append(s.pending, groupFrame{node: root})
+
+	for len(s.pending) > 0 {
+		frame := &s.pending[len(s.pending)-1]
+		node := frame.node
+		if frame.edge == 0 {
+			if prepareNode != nil {
+				prepareNode(node)
+			}
+			visited++
+			frame.visitIndex = visited
+			frame.lowLink = visited
+			s.setVisitIndex(node, visited)
+			s.component = append(s.component, node)
 		}
-		pending = append(pending, groupFrame{node: int32(root)})
 
-		for len(pending) > 0 {
-			frame := &pending[len(pending)-1]
-			node := frame.node
-			if frame.edge == 0 {
-				visited++
-				visitIndex[node] = visited
-				lowLink[node] = visited
-				component = append(component, node)
-				onStack[node] = true
-			}
-
-			descended := false
-			edges := graph.nodes[node].edge
-			for int(frame.edge) < len(edges) {
-				target := edges[frame.edge]
-				frame.edge++
-				if target < 0 {
-					continue
-				}
-				if visitIndex[target] == 0 {
-					pending = append(pending, groupFrame{node: target})
-					descended = true
-					break
-				}
-				if onStack[target] && visitIndex[target] < lowLink[node] {
-					lowLink[node] = visitIndex[target]
-				}
-			}
-			if descended {
+		descended := false
+		edges := graph.nodes[node].edge
+		for int(frame.edge) < len(edges) {
+			target := edges[frame.edge]
+			frame.edge++
+			if target < 0 || graph.group[target] != 0 {
 				continue
 			}
-
-			if lowLink[node] == visitIndex[node] {
-				for {
-					member := component[len(component)-1]
-					component = component[:len(component)-1]
-					onStack[member] = false
-					graph.group[member] = groups
-					if member == node {
-						break
-					}
-				}
-				groups++
+			targetIndex := s.getVisitIndex(target)
+			if targetIndex == 0 {
+				s.pending = append(s.pending, groupFrame{node: target})
+				descended = true
+				break
 			}
+			if targetIndex < frame.lowLink {
+				frame.lowLink = targetIndex
+			}
+		}
+		if descended {
+			continue
+		}
 
-			pending = pending[:len(pending)-1]
-			if len(pending) > 0 {
-				parent := pending[len(pending)-1].node
-				if lowLink[node] < lowLink[parent] {
-					lowLink[parent] = lowLink[node]
-				}
+		if frame.lowLink == frame.visitIndex {
+			start := len(s.component) - 1
+			for s.component[start] != node {
+				start--
+			}
+			members := s.component[start:]
+			groupID := graph.nextGroup
+			graph.nextGroup++
+			for _, member := range members {
+				graph.group[member] = groupID
+			}
+			// Every outgoing edge from members targets either another member of
+			// this SCC or an SCC that closed strictly earlier, so publishing
+			// explored after all group assignments makes the entire reachable
+			// subgraph visible to lock-free readers.
+			for _, member := range members {
+				graph.explored[member].Store(true)
+			}
+			s.component = s.component[:start]
+		}
+
+		childLowLink := frame.lowLink
+		s.pending = s.pending[:len(s.pending)-1]
+		if len(s.pending) > 0 {
+			parent := &s.pending[len(s.pending)-1]
+			if childLowLink < parent.lowLink {
+				parent.lowLink = childLowLink
 			}
 		}
 	}
 }
 
 type groupFrame struct {
-	node int32
-	edge int32
+	node       int32
+	edge       int32
+	visitIndex int32
+	lowLink    int32
 }
 
 // isReportCandidate reports whether reference r of file self is one a report

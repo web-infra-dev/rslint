@@ -1,6 +1,7 @@
 package program_test
 
 import (
+	"strings"
 	"testing"
 
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -47,5 +48,33 @@ func TestModuleGraphFiltersUnresolvedExpressionShapes(t *testing.T) {
 		if reference.Text() != "./target" || reference.Target == nil || reference.Target.FileName() != specifierCacheTarget {
 			t.Fatalf("unexpected module reference: %+v", reference)
 		}
+	}
+}
+
+func TestModuleGraphNonLiteralOnlyReturnsNil(t *testing.T) {
+	files := specifierCacheFiles(false)
+	files[specifierCacheImporter] = "import(dynamic); require(dynamic); define([dynamic]);"
+	raw, _ := specifierCacheProgram(t, files)
+	file := specifierCacheFile(t, raw)
+	graph := lintprogram.NewFromCompiler(raw).ModuleGraph()
+	if references := graph.References(file, lintprogram.AllModuleReferences); references != nil {
+		t.Fatalf("expected nil for file with no string-literal specifiers, got %#v", references)
+	}
+}
+
+func TestModuleGraphMixedLiteralAndDynamicImportsExactCapacity(t *testing.T) {
+	files := specifierCacheFiles(false)
+	// Use 3 literals (non-power-of-2) + 1024 dynamic variable imports to catch
+	// both len(specifiers) over-allocation (1027) and un-preallocated append growth (4).
+	files[specifierCacheImporter] = "import './target';\nimport './target';\nimport './target';\n" + strings.Repeat("import(dynamic);\n", 1024)
+	raw, _ := specifierCacheProgram(t, files)
+	file := specifierCacheFile(t, raw)
+	graph := lintprogram.NewFromCompiler(raw).ModuleGraph()
+	references := graph.References(file, lintprogram.AllModuleReferences)
+	if len(references) != 3 {
+		t.Fatalf("len(references) = %d, want 3", len(references))
+	}
+	if cap(references) != 3 {
+		t.Fatalf("cap(references) = %d, want 3 (backing array should match exact kept literal count)", cap(references))
 	}
 }
