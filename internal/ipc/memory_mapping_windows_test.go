@@ -50,10 +50,11 @@ func TestPoolWindowsCommitsOnlyUsedSlots(t *testing.T) {
 		t.Fatal("memory backing was not committed one slot at a time")
 	}
 	// A second, read-only view must see both publication and exact attachment bytes.
-	if got := atomic.LoadUint32((*uint32)(unsafe.Pointer(view))); got != batches[0].Generation {
+	viewData := winViewSlice(view, MemoryCapacity)
+	if got := atomic.LoadUint32((*uint32)(unsafe.Pointer(&viewData[0]))); got != batches[0].Generation {
 		t.Fatalf("publication was not shared: %d", got)
 	}
-	bytes := unsafe.Slice((*byte)(unsafe.Pointer(view+MemoryHeaderSize)), len(text))
+	bytes := viewData[MemoryHeaderSize : MemoryHeaderSize+len(text)]
 	if string(bytes) != text {
 		t.Fatalf("snapshot was not shared: %q", bytes)
 	}

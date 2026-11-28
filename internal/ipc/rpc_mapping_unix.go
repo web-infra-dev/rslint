@@ -35,25 +35,14 @@ func mapRpc(descriptor RpcMapping) (rpcMapping, error) {
 		descriptor.ProcessID != 0 {
 		return rpcMapping{}, errors.New("invalid RPC shared memory descriptor")
 	}
-	defer unix.Close(RpcMemInheritedFD)
 
-	var stat unix.Stat_t
-	if err := unix.Fstat(RpcMemInheritedFD, &stat); err != nil {
-		_ = unix.Close(RpcDoorbellInheritedFD)
-		return rpcMapping{}, err
-	}
-	// Darwin rounds POSIX shared memory objects up to the host page size.
-	if stat.Size < RpcCapacity {
-		_ = unix.Close(RpcDoorbellInheritedFD)
-		return rpcMapping{}, errors.New("invalid RPC shared memory mapping size")
-	}
-	data, err := unix.Mmap(RpcMemInheritedFD, 0, RpcCapacity, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	shm, err := mapInheritedShm(RpcMemInheritedFD, RpcCapacity)
 	if err != nil {
 		_ = unix.Close(RpcDoorbellInheritedFD)
 		return rpcMapping{}, err
 	}
-	if atomic.LoadUint32((*uint32)(unsafe.Pointer(&data[rpcGlobalMagicOff]))) != RpcMagic {
-		_ = unix.Munmap(data)
+	if atomic.LoadUint32((*uint32)(unsafe.Pointer(&shm.data[rpcGlobalMagicOff]))) != RpcMagic {
+		_ = shm.unmap()
 		_ = unix.Close(RpcDoorbellInheritedFD)
 		return rpcMapping{}, errors.New("invalid RPC shared memory magic")
 	}
@@ -64,7 +53,7 @@ func mapRpc(descriptor RpcMapping) (rpcMapping, error) {
 	conn, err := net.FileConn(file)
 	_ = file.Close()
 	if err != nil {
-		_ = unix.Munmap(data)
+		_ = shm.unmap()
 		return rpcMapping{}, err
 	}
 
@@ -77,7 +66,7 @@ func mapRpc(descriptor RpcMapping) (rpcMapping, error) {
 	var readBuf [256]byte
 
 	return rpcMapping{
-		data: data,
+		data: shm.data,
 		waitDoorbell: func() error {
 			n, err := conn.Read(readBuf[:])
 			if n > 0 {
@@ -115,7 +104,7 @@ func mapRpc(descriptor RpcMapping) (rpcMapping, error) {
 		},
 		unmap: func() error {
 			_ = conn.Close()
-			return unix.Munmap(data)
+			return shm.unmap()
 		},
 	}, nil
 }

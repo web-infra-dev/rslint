@@ -17,8 +17,9 @@ pub enum DoorbellEvent {
 
 pub(super) use imp::{Backing, Mapping};
 
-// SAFETY: Mapping owns the OS mapping and doorbell handles. Control words are
-// accessed strictly via AtomicU32::from_ptr at explicit offsets, and each slot's
-// payload region is exclusively owned according to the slot state machine.
-unsafe impl Send for Mapping {}
-unsafe impl Sync for Mapping {}
+// Ensure `Mapping` stays `Send + Sync` via auto-trait derivation from its
+// `ShmView`/`ShmSection`/OS handle fields without `unsafe impl`.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Mapping>();
+};

@@ -3,6 +3,7 @@ mod memory_transport;
 #[cfg(feature = "test-worker-termination")]
 mod reader_worker_test;
 mod rpc_transport;
+mod shm;
 pub use memory_transport::read_bytes;
 #[cfg(feature = "test-worker-termination")]
 pub use reader_worker_test::{
