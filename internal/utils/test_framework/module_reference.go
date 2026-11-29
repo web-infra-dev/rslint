@@ -423,16 +423,19 @@ func isModuleRequireCallModules(node *ast.Node, importModules []string, depth in
 	}
 
 	// TypeScript assertions are erased before runtime, so
-	// `require('m') as any` still binds the module.
+	// `require('m') as any`, `require!('m')`, and `(require)('m')` still bind
+	// the module.
 	node = internalUtils.SkipAssertionsAndParens(node)
-	// The argument is checked below rather than by IsRequireCall, which would
-	// reject `require('m' as any)` before the assertion is skipped.
-	if node == nil || !ast.IsRequireCall(node, false /* requireStringLiteralLikeArgument */) {
+	if node == nil || node.Kind != ast.KindCallExpression {
+		return false
+	}
+	callee := internalUtils.SkipAssertionsAndParens(node.AsCallExpression().Expression)
+	if callee == nil || callee.Kind != ast.KindIdentifier || callee.AsIdentifier().Text != "require" {
 		return false
 	}
 
 	arguments := node.Arguments()
-	if len(arguments) == 0 || arguments[0] == nil {
+	if len(arguments) != 1 || arguments[0] == nil {
 		return false
 	}
 	specifier := internalUtils.SkipAssertionsAndParens(arguments[0])
@@ -451,8 +454,7 @@ func isModuleRequireCallModules(node *ast.Node, importModules []string, depth in
 		return false
 	}
 
-	callee := ast.SkipParentheses(node.AsCallExpression().Expression)
-	if callee == nil || callee.Kind != ast.KindIdentifier || isShadowedByNonModuleRequire(callee, depth) {
+	if isShadowedByNonModuleRequire(callee, depth) {
 		return false
 	}
 	return true

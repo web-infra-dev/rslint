@@ -761,6 +761,12 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		fmt.Fprintf(&b8, "test('t%d', finish => { expect(p).resolves.toBe(%d); timers.setImmediate(finish); });\n", i, i)
 	}
 
+	var b9 strings.Builder
+	b9.WriteString("const rows = [[1], ...[...[...[[2]]]]];\n")
+	for i := range 400 {
+		fmt.Fprintf(&b9, "test.each(rows)('r%d', (id, finish) => { expect(Promise.resolve(id)).resolves.toBe(id); fs.access('f', finish); });\n", i)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
@@ -775,6 +781,7 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		{name: "shared-registration-chain", code: b6.String(), wantDiagSize: 400},
 		{name: "cyclic-derived-runners", code: b7.String(), wantDiagSize: 400},
 		{name: "shared-let-timers", code: b8.String(), wantDiagSize: 400},
+		{name: "nested-spread-shared-rows", code: b9.String(), wantDiagSize: 400},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {
@@ -893,6 +900,12 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `function readValue() { expect(p).resolves.toBe(1); return Promise.resolve(42).valueOf(); }`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-spied-promise-resolve-value-of.ts",
+			code:         `const p = Promise.resolve(1); rs.spyOn(p, 'valueOf').mockReturnValue(42); function readValue() { expect(p).resolves.toBe(1); return Promise.resolve(p).valueOf(); }`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-promise-all-value-of.ts",

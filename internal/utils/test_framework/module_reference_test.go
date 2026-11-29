@@ -86,7 +86,7 @@ func findRequireCallForModule(sourceFile *ast.SourceFile, moduleName string) *as
 		if node == nil {
 			return
 		}
-		if node.Kind == ast.KindCallExpression && ast.IsRequireCall(node, false) {
+		if node.Kind == ast.KindCallExpression {
 			if args := node.AsCallExpression().Arguments; args != nil && len(args.Nodes) == 1 {
 				if arg := ast.SkipParentheses(args.Nodes[0]); arg != nil &&
 					arg.Kind == ast.KindStringLiteral && arg.AsStringLiteral().Text == moduleName {
@@ -137,6 +137,10 @@ func TestIsModuleRequireCallModulesIgnoresShadowedRequire(t *testing.T) {
 		// `export import require = ...` binds `require` via module/namespace Exports.
 		`export import require = require("./fake"); require("@rstest/core");`,
 		`namespace N { export import require = Fake; require("@rstest/core"); }`,
+		// Non-null / parenthesized / asserted shadowed `require` calls are still rejected.
+		`const require = () => ({}); require!("@rstest/core");`,
+		`const require = () => ({}); (require)("@rstest/core");`,
+		`const require = () => ({}); (require as typeof require)("@rstest/core");`,
 	} {
 		for _, bind := range []bool{false, true} {
 			mode := "unbound"
@@ -185,6 +189,9 @@ func TestIsModuleRequireCallModulesIgnoresShadowedRequire(t *testing.T) {
 		`function f(x = require("@rstest/core")) { var require = () => ({}); return x; }`,
 		`export import mod = require("node:module"); const require = mod.createRequire(import.meta.url); require("@rstest/core");`,
 		`namespace require { export type T = number; } require("@rstest/core");`,
+		`require!("@rstest/core");`,
+		`(require)("@rstest/core");`,
+		`(require as typeof require)("@rstest/core");`,
 	} {
 		for _, bind := range []bool{false, true} {
 			mode := "unbound"
