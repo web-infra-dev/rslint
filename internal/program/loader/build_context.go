@@ -168,6 +168,10 @@ func (c *buildContext) retainOnlySourceFiles(programs []*compiler.Program) {
 	c.parseCache.RetainOnly(programs)
 }
 
+func (c *buildContext) setWeakASTs(weakASTs bool) {
+	c.parseCache.SetWeakASTs(weakASTs)
+}
+
 // invalidateSourceSnapshots begins a fresh source generation before Programs
 // are rebuilt after a fix write. Metadata generations are independent because
 // CLI fixes never target package.json or tsconfig files.

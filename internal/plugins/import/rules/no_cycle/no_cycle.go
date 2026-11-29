@@ -33,8 +33,9 @@ type ruleOptions struct {
 //
 // See: https://github.com/import-js/eslint-plugin-import/blob/main/src/rules/no-cycle.js
 var NoCycleRule = rule.Rule{
-	Name:   "import/no-cycle",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                 "import/no-cycle",
+	RequiresCrossFileAST: true,
+	Schema:               rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 		if opts.maxDepth == 1 {

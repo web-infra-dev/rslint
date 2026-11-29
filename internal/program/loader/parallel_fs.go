@@ -33,6 +33,10 @@ func newParallelProgramFS(fs vfs.FS) *parallelProgramFS {
 	return &parallelProgramFS{FS: fs}
 }
 
+func (f *parallelProgramFS) SourceSnapshotFS() vfs.FS {
+	return f.FS
+}
+
 // ReadSourceBOM forwards to the wrapped VFS. Embedding vfs.FS promotes only
 // that interface's methods, so this layer has to pass [BOMSource] through by
 // hand or every overlay identity below it becomes invisible.
