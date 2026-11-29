@@ -52,6 +52,7 @@ func TestUnboundMethodExtras(t *testing.T) {
 		`import * as core from '@rstest/core'; core.expect(service.method).toBeDefined();`,
 		`import * as core from '@rstest/core'; export const { test, describe } = core; core.expect(service.method).toBeDefined();`,
 		`import * as core from '@rstest/core'; const { ...local } = core.expect; local.extend = () => {}; let register = local.extend; const saved = register; register = saved; register({ toBeDefined() {} }); core.expect(service.method).toBeDefined();`,
+		`import * as core from '@rstest/core'; let api: any = core; if (Math.random() > 0.5) api = core.expect; if (typeof api === 'function') api(1).toBe(1); else api.expect(1).toBe(1); core.expect(service.method).toBeDefined();`,
 		`const { expect: check } = require('@rstest/core'); check(service.method).toBeDefined();`,
 		`import.meta.rstest.expect(service.method).toBeDefined();`,
 		`test('case', ({ expect: check }) => { check(service.method).toBeDefined(); });`,

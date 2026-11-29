@@ -64,6 +64,26 @@ const (
 	fnSymUsedAsRegularTestOrHookArg
 )
 
+type fnSymUsage struct {
+	flags        fnSymUsageFlags
+	hasTableCols bool
+	minTableCols int
+}
+
+type testOrHookArgKind uint8
+
+const (
+	testOrHookNone testOrHookArgKind = iota
+	testOrHookRegular
+	testOrHookTable
+)
+
+type testOrHookCalleeInfo struct {
+	kind         testOrHookArgKind
+	hasTableCols bool
+	tableCols    int
+}
+
 // AsyncAssertionResolver caches per-file lookup state for resolving whether an
 // async assertion is awaited/returned and whether an autofix is safe.
 type AsyncAssertionResolver struct {
@@ -77,7 +97,8 @@ type AsyncAssertionResolver struct {
 	blockAwaitCache                map[*ast.Block]*blockAwaitSummary
 	arrayPureSuffixCache           map[*ast.Node]*arrayPureSuffixInfo
 	syncFnReturnCache              map[*ast.Node]syncFnReturnSummary
-	fnSymUsageCache                map[*ast.Symbol]fnSymUsageFlags
+	fnSymUsageCache                map[*ast.Symbol]fnSymUsage
+	testOrHookCalleeCache          map[*ast.Symbol]testOrHookCalleeInfo
 }
 
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
@@ -909,109 +930,330 @@ func isTestOrHookName(name string) bool {
 	return false
 }
 
-type testOrHookArgKind uint8
+func literalTableRowCols(tableExpr *ast.Node) (int, bool) {
+	if tableExpr == nil {
+		return 0, false
+	}
+	if tableExpr.Kind == ast.KindTaggedTemplateExpression {
+		// Tagged-template `test.each\`a | b\n...\`` always passes one row object
+		// as arg 0, so a second required parameter is Jest's `done` callback.
+		return 1, true
+	}
+	if tableExpr.Kind != ast.KindCallExpression {
+		return 0, false
+	}
+	args := tableExpr.AsCallExpression().Arguments
+	if args == nil || len(args.Nodes) == 0 {
+		return 0, false
+	}
+	arr := internalUtils.SkipAssertionsAndParens(args.Nodes[0])
+	if arr == nil || arr.Kind != ast.KindArrayLiteralExpression || arr.AsArrayLiteralExpression().Elements == nil {
+		return 0, false
+	}
+	elems := arr.AsArrayLiteralExpression().Elements.Nodes
+	if len(elems) == 0 {
+		return 0, false
+	}
+	minCols := 0
+	for i, el := range elems {
+		if el == nil || el.Kind == ast.KindSpreadElement || el.Kind == ast.KindOmittedExpression {
+			return 0, false
+		}
+		u := internalUtils.SkipAssertionsAndParens(el)
+		if u == nil {
+			return 0, false
+		}
+		var cols int
+		switch u.Kind {
+		case ast.KindArrayLiteralExpression:
+			rowElems := u.AsArrayLiteralExpression().Elements
+			if rowElems == nil {
+				cols = 0
+			} else {
+				for _, re := range rowElems.Nodes {
+					if re != nil && re.Kind == ast.KindSpreadElement {
+						return 0, false
+					}
+				}
+				cols = len(rowElems.Nodes)
+			}
+		case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression,
+			ast.KindNumericLiteral, ast.KindBigIntLiteral,
+			ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
+			ast.KindObjectLiteralExpression, ast.KindRegularExpressionLiteral,
+			ast.KindPrefixUnaryExpression, ast.KindArrowFunction, ast.KindFunctionExpression:
+			cols = 1
+		default:
+			return 0, false
+		}
+		if i == 0 || cols < minCols {
+			minCols = cols
+		}
+	}
+	return minCols, true
+}
 
-const (
-	testOrHookNone testOrHookArgKind = iota
-	testOrHookRegular
-	testOrHookTable
-)
+func mergeTestOrHookCalleeInfo(a, b testOrHookCalleeInfo) testOrHookCalleeInfo {
+	if b.kind == testOrHookNone {
+		return a
+	}
+	if a.kind == testOrHookNone {
+		return b
+	}
+	if a.kind == testOrHookRegular || b.kind == testOrHookRegular {
+		return testOrHookCalleeInfo{kind: testOrHookRegular}
+	}
+	out := testOrHookCalleeInfo{kind: testOrHookTable}
+	if a.hasTableCols && b.hasTableCols {
+		out.hasTableCols = true
+		if a.tableCols < b.tableCols {
+			out.tableCols = a.tableCols
+		} else {
+			out.tableCols = b.tableCols
+		}
+	} else if a.hasTableCols {
+		out.hasTableCols = true
+		out.tableCols = a.tableCols
+	} else if b.hasTableCols {
+		out.hasTableCols = true
+		out.tableCols = b.tableCols
+	}
+	return out
+}
 
-func (r *AsyncAssertionResolver) classifyTestOrHookCallee(expr *ast.Node, depth int) testOrHookArgKind {
-	if expr == nil || depth > 3 {
-		return testOrHookNone
+func (r *AsyncAssertionResolver) classifyTestOrHookIdent(ident *ast.Node, visiting map[*ast.Symbol]bool, hitCycle *bool) testOrHookCalleeInfo {
+	if ident == nil || ident.Kind != ast.KindIdentifier {
+		return testOrHookCalleeInfo{}
+	}
+	if r == nil {
+		if isTestOrHookName(ident.AsIdentifier().Text) {
+			return testOrHookCalleeInfo{kind: testOrHookRegular}
+		}
+		return testOrHookCalleeInfo{}
+	}
+	sym := r.resolveSymbol(ident)
+	if sym == nil || !r.hasSameFileRuntimeValueDecl(sym) {
+		if isTestOrHookName(ident.AsIdentifier().Text) {
+			return testOrHookCalleeInfo{kind: testOrHookRegular}
+		}
+		return testOrHookCalleeInfo{}
+	}
+	if cached, ok := r.testOrHookCalleeCache[sym]; ok {
+		return cached
+	}
+	if visiting[sym] {
+		*hitCycle = true
+		return testOrHookCalleeInfo{}
+	}
+	if visiting == nil {
+		visiting = map[*ast.Symbol]bool{}
+	}
+	visiting[sym] = true
+	localHitCycle := false
+	var info testOrHookCalleeInfo
+	for _, decl := range sym.Declarations {
+		if decl == nil {
+			continue
+		}
+		switch decl.Kind {
+		case ast.KindImportSpecifier:
+			if isTestOrHookName(testFramework.ImportedSpecifierName(decl)) {
+				info = mergeTestOrHookCalleeInfo(info, testOrHookCalleeInfo{kind: testOrHookRegular})
+			}
+		case ast.KindVariableDeclaration:
+			if vd := decl.AsVariableDeclaration(); vd != nil && vd.Initializer != nil {
+				sub := r.classifyTestOrHookCallee(vd.Initializer, visiting, &localHitCycle)
+				info = mergeTestOrHookCalleeInfo(info, sub)
+			}
+		case ast.KindBindingElement:
+			if be := decl.AsBindingElement(); be != nil {
+				propName := be.PropertyName
+				if propName == nil {
+					propName = be.Name()
+				}
+				if propName != nil {
+					if name, ok := internalUtils.GetStaticPropertyName(propName); ok && isTestOrHookName(name) {
+						info = mergeTestOrHookCalleeInfo(info, testOrHookCalleeInfo{kind: testOrHookRegular})
+					}
+				}
+			}
+		}
+	}
+	if r.refs != nil {
+		for _, ref := range r.refs.References(sym) {
+			if ref == nil {
+				continue
+			}
+			outer := internalUtils.OutermostTransparentExpression(ref)
+			if outer == nil || outer.Parent == nil || outer.Parent.Kind != ast.KindBinaryExpression {
+				continue
+			}
+			bin := outer.Parent.AsBinaryExpression()
+			if bin == nil || bin.Left != outer || bin.OperatorToken == nil {
+				continue
+			}
+			switch bin.OperatorToken.Kind {
+			case ast.KindEqualsToken, ast.KindBarBarEqualsToken,
+				ast.KindAmpersandAmpersandEqualsToken, ast.KindQuestionQuestionEqualsToken:
+				if !internalUtils.IsDefaultValueInDestructuringAssignment(outer.Parent) {
+					sub := r.classifyTestOrHookCallee(bin.Right, visiting, &localHitCycle)
+					info = mergeTestOrHookCalleeInfo(info, sub)
+				}
+			}
+		}
+	}
+	delete(visiting, sym)
+	if localHitCycle {
+		*hitCycle = true
+	}
+	if !localHitCycle || len(visiting) == 0 {
+		if r.testOrHookCalleeCache == nil {
+			r.testOrHookCalleeCache = map[*ast.Symbol]testOrHookCalleeInfo{}
+		}
+		r.testOrHookCalleeCache[sym] = info
+	}
+	return info
+}
+
+func (r *AsyncAssertionResolver) classifyTestOrHookCallee(expr *ast.Node, visiting map[*ast.Symbol]bool, hitCycle *bool) testOrHookCalleeInfo {
+	if expr == nil {
+		return testOrHookCalleeInfo{}
 	}
 	cur := internalUtils.SkipAssertionsAndParens(expr)
 	sawTable := false
+	hasTableCols := false
+	tableCols := 0
+	var pendingTableExpr *ast.Node
 	for cur != nil {
 		switch {
-		case cur.Kind == ast.KindIdentifier:
-			if isTestOrHookName(cur.AsIdentifier().Text) {
-				if sawTable {
-					return testOrHookTable
-				}
-				return testOrHookRegular
-			}
-			if r == nil {
-				return testOrHookNone
-			}
-			sym := r.resolveSymbol(cur)
-			if sym == nil {
-				return testOrHookNone
-			}
-			for _, decl := range sym.Declarations {
-				if decl == nil {
-					continue
-				}
-				switch decl.Kind {
-				case ast.KindImportSpecifier:
-					if isTestOrHookName(testFramework.ImportedSpecifierName(decl)) {
-						if sawTable {
-							return testOrHookTable
-						}
-						return testOrHookRegular
-					}
-				case ast.KindVariableDeclaration:
-					if vd := decl.AsVariableDeclaration(); vd != nil && vd.Initializer != nil {
-						if sub := r.classifyTestOrHookCallee(vd.Initializer, depth+1); sub != testOrHookNone {
-							if sawTable || sub == testOrHookTable {
-								return testOrHookTable
-							}
-							return testOrHookRegular
-						}
-					}
-				case ast.KindBindingElement:
-					if be := decl.AsBindingElement(); be != nil {
-						propName := be.PropertyName
-						if propName == nil {
-							propName = be.Name()
-						}
-						if propName != nil {
-							if name, ok := internalUtils.GetStaticPropertyName(propName); ok && isTestOrHookName(name) {
-								if sawTable {
-									return testOrHookTable
-								}
-								return testOrHookRegular
-							}
-						}
-					}
-				}
-			}
-			return testOrHookNone
 		case ast.IsAccessExpression(cur):
 			if name, ok := internalUtils.AccessExpressionStaticName(cur); ok {
 				if name == "each" || name == "for" {
 					sawTable = true
+					if !hasTableCols && pendingTableExpr != nil {
+						tableCols, hasTableCols = literalTableRowCols(pendingTableExpr)
+					}
 				}
 				if isTestOrHookName(name) {
 					if sawTable {
-						return testOrHookTable
+						return testOrHookCalleeInfo{kind: testOrHookTable, hasTableCols: hasTableCols, tableCols: tableCols}
 					}
-					return testOrHookRegular
+					return testOrHookCalleeInfo{kind: testOrHookRegular}
 				}
 			}
+			pendingTableExpr = nil
 			cur = internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(cur))
 		case cur.Kind == ast.KindCallExpression:
+			pendingTableExpr = cur
 			cur = internalUtils.SkipAssertionsAndParens(cur.AsCallExpression().Expression)
 		case cur.Kind == ast.KindTaggedTemplateExpression:
+			pendingTableExpr = cur
 			cur = internalUtils.SkipAssertionsAndParens(cur.AsTaggedTemplateExpression().Tag)
+		case cur.Kind == ast.KindIdentifier:
+			info := r.classifyTestOrHookIdent(cur, visiting, hitCycle)
+			if info.kind == testOrHookNone {
+				return testOrHookCalleeInfo{}
+			}
+			if sawTable || info.kind == testOrHookTable {
+				out := testOrHookCalleeInfo{kind: testOrHookTable}
+				if hasTableCols {
+					out.hasTableCols = true
+					out.tableCols = tableCols
+				} else if info.hasTableCols {
+					out.hasTableCols = true
+					out.tableCols = info.tableCols
+				}
+				return out
+			}
+			return testOrHookCalleeInfo{kind: testOrHookRegular}
 		default:
-			return testOrHookNone
+			return testOrHookCalleeInfo{}
 		}
 	}
-	return testOrHookNone
+	return testOrHookCalleeInfo{}
 }
 
-func (r *AsyncAssertionResolver) classifyTestOrHookCallbackArg(arg *ast.Node) testOrHookArgKind {
+func (r *AsyncAssertionResolver) classifyTestOrHookCallbackArg(arg *ast.Node) testOrHookCalleeInfo {
 	argOuter := internalUtils.OutermostTransparentExpression(arg)
 	if argOuter == nil || argOuter.Parent == nil || argOuter.Parent.Kind != ast.KindCallExpression {
-		return testOrHookNone
+		return testOrHookCalleeInfo{}
 	}
 	call := argOuter.Parent.AsCallExpression()
 	if call == nil || call.Expression == argOuter {
-		return testOrHookNone
+		return testOrHookCalleeInfo{}
 	}
-	return r.classifyTestOrHookCallee(call.Expression, 0)
+	hitCycle := false
+	return r.classifyTestOrHookCallee(call.Expression, nil, &hitCycle)
+}
+
+func (r *AsyncAssertionResolver) isUnshadowedGlobalIdent(node *ast.Node, expected string) bool {
+	u := internalUtils.SkipAssertionsAndParens(node)
+	if u == nil || u.Kind != ast.KindIdentifier || u.AsIdentifier().Text != expected {
+		return false
+	}
+	sym := r.resolveSymbol(u)
+	if r.hasSameFileRuntimeValueDecl(sym) {
+		return false
+	}
+	return sym != nil || (r != nil && r.refs != nil) || !internalUtils.IsShadowed(u, expected)
+}
+
+func (r *AsyncAssertionResolver) isGlobalObjectExpr(node *ast.Node) bool {
+	u := internalUtils.SkipAssertionsAndParens(node)
+	if u == nil || u.Kind != ast.KindIdentifier {
+		return false
+	}
+	switch u.AsIdentifier().Text {
+	case "globalThis", "window", "global", "self":
+		return r.isUnshadowedGlobalIdent(u, u.AsIdentifier().Text)
+	}
+	return false
+}
+
+func (r *AsyncAssertionResolver) isReflectConstructTargetArg(call *ast.Node, arg *ast.Node) bool {
+	if call == nil || call.Kind != ast.KindCallExpression {
+		return false
+	}
+	args := call.AsCallExpression().Arguments
+	if args == nil {
+		return false
+	}
+	isTarget := (len(args.Nodes) >= 1 && args.Nodes[0] == arg) ||
+		(len(args.Nodes) >= 3 && args.Nodes[2] == arg)
+	if !isTarget {
+		return false
+	}
+	callee := internalUtils.SkipAssertionsAndParens(call.AsCallExpression().Expression)
+	if callee == nil || !ast.IsAccessExpression(callee) {
+		return false
+	}
+	name, ok := internalUtils.AccessExpressionStaticName(callee)
+	if !ok || name != "construct" {
+		return false
+	}
+	obj := internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(callee))
+	if r.isUnshadowedGlobalIdent(obj, "Reflect") {
+		return true
+	}
+	if obj != nil && ast.IsAccessExpression(obj) {
+		if prop, ok := internalUtils.AccessExpressionStaticName(obj); ok && prop == "Reflect" {
+			return r.isGlobalObjectExpr(internalUtils.AccessExpressionObject(obj))
+		}
+	}
+	return false
+}
+
+func mergeFnSymUsage(a, b fnSymUsage) fnSymUsage {
+	out := fnSymUsage{
+		flags:        a.flags | b.flags,
+		hasTableCols: a.hasTableCols,
+		minTableCols: a.minTableCols,
+	}
+	if b.hasTableCols && (!out.hasTableCols || b.minTableCols < out.minTableCols) {
+		out.hasTableCols = true
+		out.minTableCols = b.minTableCols
+	}
+	return out
 }
 
 func (r *AsyncAssertionResolver) functionSymbol(fn *ast.Node) *ast.Symbol {
@@ -1047,19 +1289,19 @@ func (r *AsyncAssertionResolver) functionSymbol(fn *ast.Node) *ast.Symbol {
 	return nil
 }
 
-// getFnSymUsage computes and caches transitive constructor/instanceof/prototype
-// and call-argument usage flags for `startSym` across local variable/assignment
-// aliases in O(V + E) time via Tarjan SCC, scanning each symbol's reference list
-// at most once per file.
-func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsageFlags {
+// getFnSymUsage computes and caches transitive constructor/instanceof/prototype/
+// Reflect.construct and call-argument usage for `startSym` across local
+// variable/assignment aliases in O(V + E) time via Tarjan SCC, scanning each
+// symbol's reference list at most once per file.
+func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsage {
 	if r == nil || r.refs == nil || startSym == nil {
-		return 0
+		return fnSymUsage{}
 	}
 	if cached, ok := r.fnSymUsageCache[startSym]; ok {
 		return cached
 	}
 	if r.fnSymUsageCache == nil {
-		r.fnSymUsageCache = map[*ast.Symbol]fnSymUsageFlags{}
+		r.fnSymUsageCache = map[*ast.Symbol]fnSymUsage{}
 	}
 
 	index := 0
@@ -1067,7 +1309,7 @@ func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsageF
 	lowLink := map[*ast.Symbol]int{}
 	onStack := map[*ast.Symbol]bool{}
 	var stack []*ast.Symbol
-	directFlags := map[*ast.Symbol]fnSymUsageFlags{}
+	directUsage := map[*ast.Symbol]fnSymUsage{}
 	directAliases := map[*ast.Symbol][]*ast.Symbol{}
 
 	var dfs func(*ast.Symbol)
@@ -1078,7 +1320,7 @@ func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsageF
 		stack = append(stack, u)
 		onStack[u] = true
 
-		var flags fnSymUsageFlags
+		var usage fnSymUsage
 		var aliases []*ast.Symbol
 		var seenAlias map[*ast.Symbol]bool
 		for _, ref := range r.refs.References(u) {
@@ -1094,26 +1336,34 @@ func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsageF
 			switch p.Kind {
 			case ast.KindNewExpression:
 				if p.AsNewExpression().Expression == outer {
-					flags |= fnSymUsedAsConstructor
+					usage.flags |= fnSymUsedAsConstructor
 				}
 			case ast.KindExpressionWithTypeArguments:
 				if p.AsExpressionWithTypeArguments().Expression == outer {
-					flags |= fnSymUsedAsConstructor
+					usage.flags |= fnSymUsedAsConstructor
 				}
 			case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 				if p.Expression() == outer {
 					if name, ok := internalUtils.AccessExpressionStaticName(p); ok && name == "prototype" {
-						flags |= fnSymUsedAsConstructor
+						usage.flags |= fnSymUsedAsConstructor
 					}
 				}
 			case ast.KindCallExpression:
 				if p.AsCallExpression().Expression != outer {
-					flags |= fnSymUsedAsCallArg
-					switch r.classifyTestOrHookCallbackArg(ref) {
+					usage.flags |= fnSymUsedAsCallArg
+					if r.isReflectConstructTargetArg(p, outer) {
+						usage.flags |= fnSymUsedAsConstructor
+					}
+					calleeInfo := r.classifyTestOrHookCallbackArg(ref)
+					switch calleeInfo.kind {
 					case testOrHookRegular:
-						flags |= fnSymUsedAsTestOrHookArg | fnSymUsedAsRegularTestOrHookArg
+						usage.flags |= fnSymUsedAsTestOrHookArg | fnSymUsedAsRegularTestOrHookArg
 					case testOrHookTable:
-						flags |= fnSymUsedAsTestOrHookArg
+						usage.flags |= fnSymUsedAsTestOrHookArg
+						if calleeInfo.hasTableCols && (!usage.hasTableCols || calleeInfo.tableCols < usage.minTableCols) {
+							usage.hasTableCols = true
+							usage.minTableCols = calleeInfo.tableCols
+						}
 					}
 				}
 			case ast.KindVariableDeclaration:
@@ -1125,7 +1375,7 @@ func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsageF
 				bin := p.AsBinaryExpression()
 				if bin != nil && bin.OperatorToken != nil {
 					if bin.OperatorToken.Kind == ast.KindInstanceOfKeyword && bin.Right == outer {
-						flags |= fnSymUsedAsConstructor
+						usage.flags |= fnSymUsedAsConstructor
 					} else if bin.OperatorToken.Kind == ast.KindEqualsToken && bin.Right == outer {
 						if lhs := internalUtils.SkipAssertionsAndParens(bin.Left); lhs != nil && lhs.Kind == ast.KindIdentifier {
 							nextSym = r.resolveSymbol(lhs)
@@ -1143,7 +1393,7 @@ func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsageF
 				}
 			}
 		}
-		directFlags[u] = flags
+		directUsage[u] = usage
 		directAliases[u] = aliases
 
 		for _, v := range aliases {
@@ -1162,13 +1412,13 @@ func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsageF
 
 		if lowLink[u] == indices[u] {
 			var component []*ast.Symbol
-			var combined fnSymUsageFlags
+			var combined fnSymUsage
 			for len(stack) > 0 {
 				top := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
 				onStack[top] = false
 				component = append(component, top)
-				combined |= directFlags[top]
+				combined = mergeFnSymUsage(combined, directUsage[top])
 				if top == u {
 					break
 				}
@@ -1176,7 +1426,7 @@ func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsageF
 			for _, m := range component {
 				for _, v := range directAliases[m] {
 					if f, ok := r.fnSymUsageCache[v]; ok {
-						combined |= f
+						combined = mergeFnSymUsage(combined, f)
 					}
 				}
 			}
@@ -1190,7 +1440,7 @@ func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsageF
 	return r.fnSymUsageCache[startSym]
 }
 
-func isAsyncSchedulerFirstArg(call *ast.Node, arg *ast.Node) bool {
+func (r *AsyncAssertionResolver) isAsyncSchedulerFirstArg(call *ast.Node, arg *ast.Node) bool {
 	if call == nil || call.Kind != ast.KindCallExpression {
 		return false
 	}
@@ -1202,19 +1452,35 @@ func isAsyncSchedulerFirstArg(call *ast.Node, arg *ast.Node) bool {
 	if callee == nil {
 		return false
 	}
-	var name string
 	if callee.Kind == ast.KindIdentifier {
-		name = callee.AsIdentifier().Text
-	} else if ast.IsAccessExpression(callee) {
-		var ok bool
-		name, ok = internalUtils.AccessExpressionStaticName(callee)
-		if !ok {
-			return false
+		name := callee.AsIdentifier().Text
+		switch name {
+		case "setImmediate", "setTimeout", "queueMicrotask", "requestAnimationFrame":
+			return r.isUnshadowedGlobalIdent(callee, name)
 		}
+		return false
 	}
+	if !ast.IsAccessExpression(callee) {
+		return false
+	}
+	name, ok := internalUtils.AccessExpressionStaticName(callee)
+	if !ok {
+		return false
+	}
+	obj := internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(callee))
 	switch name {
-	case "setImmediate", "setTimeout", "queueMicrotask", "nextTick", "requestAnimationFrame":
-		return true
+	case "setImmediate", "setTimeout", "queueMicrotask", "requestAnimationFrame":
+		// Exclude test-framework methods like `jest.setTimeout(ms)` where arg 0 is a number.
+		return r.isGlobalObjectExpr(obj)
+	case "nextTick":
+		if r.isUnshadowedGlobalIdent(obj, "process") {
+			return true
+		}
+		if obj != nil && ast.IsAccessExpression(obj) {
+			if prop, ok := internalUtils.AccessExpressionStaticName(obj); ok && prop == "process" {
+				return r.isGlobalObjectExpr(internalUtils.AccessExpressionObject(obj))
+			}
+		}
 	}
 	return false
 }
@@ -1239,12 +1505,32 @@ func (r *AsyncAssertionResolver) isParamUsedAsCallback(param *ast.Node) bool {
 			if _, isChain := r.promiseChainMethodName(refOuter.Parent); isChain {
 				return true
 			}
-			if isAsyncSchedulerFirstArg(refOuter.Parent, refOuter) {
+			if r.isAsyncSchedulerFirstArg(refOuter.Parent, refOuter) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// jsFunctionLength mirrors ECMAScript `Function.prototype.length`: the number of
+// parameters before the first default or rest parameter (excluding TS `this`).
+func jsFunctionLength(fn *ast.Node) int {
+	count := 0
+	for _, param := range fn.Parameters() {
+		if param == nil {
+			continue
+		}
+		if name := param.Name(); name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "this" {
+			continue
+		}
+		pd := param.AsParameterDeclaration()
+		if pd == nil || pd.Initializer != nil || pd.DotDotDotToken != nil {
+			break
+		}
+		count++
+	}
+	return count
 }
 
 func (r *AsyncAssertionResolver) isDoneCallbackFunction(fn *ast.Node) bool {
@@ -1255,38 +1541,51 @@ func (r *AsyncAssertionResolver) isDoneCallbackFunction(fn *ast.Node) bool {
 	if len(params) == 0 {
 		return false
 	}
-	isCallArg := false
-	isTestOrHook := false
-	isRegularTestOrHook := false
+	var usage fnSymUsage
 	if fn.Kind != ast.KindFunctionDeclaration {
 		fnOuter := internalUtils.OutermostTransparentExpression(fn)
 		if fnOuter != nil && fnOuter.Parent != nil && fnOuter.Parent.Kind == ast.KindCallExpression &&
 			fnOuter.Parent.AsCallExpression().Expression != fnOuter {
-			isCallArg = true
-			switch r.classifyTestOrHookCallbackArg(fn) {
+			usage.flags |= fnSymUsedAsCallArg
+			calleeInfo := r.classifyTestOrHookCallbackArg(fn)
+			switch calleeInfo.kind {
 			case testOrHookRegular:
-				isTestOrHook = true
-				isRegularTestOrHook = true
+				usage.flags |= fnSymUsedAsTestOrHookArg | fnSymUsedAsRegularTestOrHookArg
 			case testOrHookTable:
-				isTestOrHook = true
+				usage.flags |= fnSymUsedAsTestOrHookArg
+				if calleeInfo.hasTableCols {
+					usage.hasTableCols = true
+					usage.minTableCols = calleeInfo.tableCols
+				}
 			}
 		}
 	}
-	if !isRegularTestOrHook {
+	if usage.flags&fnSymUsedAsRegularTestOrHookArg == 0 {
 		if sym := r.functionSymbol(fn); sym != nil {
-			usage := r.getFnSymUsage(sym)
-			if usage&fnSymUsedAsCallArg != 0 {
-				isCallArg = true
-			}
-			if usage&fnSymUsedAsTestOrHookArg != 0 {
-				isTestOrHook = true
-			}
-			if usage&fnSymUsedAsRegularTestOrHookArg != 0 {
-				isRegularTestOrHook = true
+			usage = mergeFnSymUsage(usage, r.getFnSymUsage(sym))
+		}
+		if fn.Kind == ast.KindFunctionExpression && fn.Name() != nil {
+			if selfSym := fn.Symbol(); selfSym != nil {
+				usage = mergeFnSymUsage(usage, r.getFnSymUsage(selfSym))
 			}
 		}
 	}
+	isCallArg := usage.flags&fnSymUsedAsCallArg != 0
+	isTestOrHook := usage.flags&fnSymUsedAsTestOrHookArg != 0
+	isRegularTestOrHook := usage.flags&fnSymUsedAsRegularTestOrHookArg != 0
 	isJest := r != nil && !r.disallowBuiltinToResolveReject
+	if isJest {
+		fnLen := jsFunctionLength(fn)
+		// In Jest, any required parameter on a regular test/hook callback, or any
+		// required parameter beyond the row arity of a literal `test.each` table,
+		// is Jest's completion callback; making the function `async` always throws.
+		if isRegularTestOrHook && fnLen > 0 {
+			return true
+		}
+		if usage.hasTableCols && fnLen > usage.minTableCols {
+			return true
+		}
+	}
 	for _, param := range params {
 		if param == nil || param.Name() == nil || param.Name().Kind != ast.KindIdentifier {
 			continue
@@ -1294,14 +1593,6 @@ func (r *AsyncAssertionResolver) isDoneCallbackFunction(fn *ast.Node) bool {
 		paramName := param.Name().AsIdentifier().Text
 		if paramName == "this" {
 			continue
-		}
-		// In Jest, any non-default, non-rest parameter on a non-table test/hook
-		// callback (`test('t', next => ...)`, `spec('t', finish)`, `beforeEach(fn)`)
-		// is the completion callback; making the function `async` always throws.
-		if isJest && isRegularTestOrHook {
-			if pd := param.AsParameterDeclaration(); pd != nil && pd.Initializer == nil && pd.DotDotDotToken == nil {
-				return true
-			}
 		}
 		isNamedDone := paramName == "done"
 		if isNamedDone && isCallArg {
@@ -1331,6 +1622,10 @@ func (r *AsyncAssertionResolver) isConstructedOrExtendedFunction(fn *ast.Node) b
 				if p.AsExpressionWithTypeArguments().Expression == fnOuter {
 					return true
 				}
+			case ast.KindCallExpression:
+				if p.AsCallExpression().Expression != fnOuter && r.isReflectConstructTargetArg(p, fnOuter) {
+					return true
+				}
 			case ast.KindBinaryExpression:
 				if bin := p.AsBinaryExpression(); bin != nil && bin.OperatorToken != nil &&
 					bin.OperatorToken.Kind == ast.KindInstanceOfKeyword && bin.Right == fnOuter {
@@ -1344,12 +1639,16 @@ func (r *AsyncAssertionResolver) isConstructedOrExtendedFunction(fn *ast.Node) b
 				}
 			}
 		}
+		if fn.Name() != nil {
+			if selfSym := fn.Symbol(); selfSym != nil && r.getFnSymUsage(selfSym).flags&fnSymUsedAsConstructor != 0 {
+				return true
+			}
+		}
 	}
-	sym := r.functionSymbol(fn)
-	if sym == nil {
-		return false
+	if sym := r.functionSymbol(fn); sym != nil && r.getFnSymUsage(sym).flags&fnSymUsedAsConstructor != 0 {
+		return true
 	}
-	return r.getFnSymUsage(sym)&fnSymUsedAsConstructor != 0
+	return false
 }
 
 func isNonVoidNonPromiseType(tc *checker.Checker, node *ast.Node, t *checker.Type) bool {
@@ -1391,6 +1690,14 @@ func (r *AsyncAssertionResolver) isLikelyAsyncReturnExpr(expr *ast.Node) bool {
 	}
 	if u.Kind == ast.KindCallExpression {
 		cur := internalUtils.SkipAssertionsAndParens(u.AsCallExpression().Expression)
+		if cur != nil && ast.IsAccessExpression(cur) {
+			if outerName, ok := r.accessStaticNameThroughAssertions(cur); ok {
+				switch outerName {
+				case "bind", "toString", "valueOf", "hasOwnProperty":
+					return false
+				}
+			}
+		}
 		allowBuiltinToResolve := r == nil || !r.disallowBuiltinToResolveReject
 		hasExpectRoot := false
 		hasExpectAsyncProp := false

@@ -672,6 +672,18 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			{
+				Code: `const inspect = function Worker(value: unknown) { expect(p).resolves.toBe(1); return value instanceof Worker; };`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function Worker() { expect(p).resolves.toBe(1); } Reflect.construct(Worker, []);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 		},
 	)
 }
@@ -718,6 +730,16 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		fmt.Fprintf(&b5, "check = function () { expect(p).resolves.toBe(%d); };\ntest('c%d', check);\n", i, i)
 	}
 
+	var b6 strings.Builder
+	b6.WriteString("declare const cond: boolean;\nconst register = test")
+	for range 400 {
+		b6.WriteString(".skipIf(cond)")
+	}
+	b6.WriteString(";\n")
+	for i := range 400 {
+		fmt.Fprintf(&b6, "register('r%d', ctx => { expect(p).resolves.toBe(%d); });\n", i, i)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
@@ -729,6 +751,7 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		{name: "many-floating-array", code: b3.String(), wantDiagSize: 2000},
 		{name: "many-pure-floating-array", code: b4.String(), wantDiagSize: 500},
 		{name: "reused-callback-binding", code: b5.String(), wantDiagSize: 400},
+		{name: "shared-registration-chain", code: b6.String(), wantDiagSize: 400},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {
@@ -811,6 +834,18 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `function readValue() { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe(42); }`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-poll-bind-return.ts",
+			code:         `function make() { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe.bind(null, 42); }`,
+			wantDiagSize: 2,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-named-fn-expr-instanceof.ts",
+			code:         `const inspect = function Worker(value: unknown) { expect(p).resolves.toBe(1); return value instanceof Worker; };`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

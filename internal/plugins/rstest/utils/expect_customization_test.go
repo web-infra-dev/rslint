@@ -205,6 +205,7 @@ func TestRstestExpectCustomizationAnalysis(t *testing.T) {
 			{Code: `import * as r from '@rstest/core'; const { ...local } = r.expect; local.extend = () => {}; let register = local.extend; const saved = register; register = saved; register({ toBeDefined() {} }); probe();`, Errors: want("toBe=false toBeDefined=false equality=false")},
 			{Code: `import * as r from '@rstest/core'; const noop = () => {}; const { ...local } = r.expect; local.extend = noop; let register = local.extend; const saved = register; register = saved; register({ toBeDefined() {} }); probe();`, Errors: want("toBe=false toBeDefined=false equality=false")},
 			{Code: `let r0: any, c: any, d: any, a: any, b: any; if (false) { r0 = c.foo; c = d; d = a; a = b; c = r0.foo; } c = expect; const { ...mock } = c; mock.extend = u; b = mock.extend; d = c; a = d; var u: any = a; u.extend({ toBe() {} }); probe();`, Errors: want("toBe=true toBeDefined=true equality=true")},
+			{Code: `import * as r from '@rstest/core'; let api: any = r; if (cond) api = r.expect; if (typeof api === 'function') api(1).toBe(1); else api.expect(1).toBe(1); probe();`, Errors: want("toBe=false toBeDefined=false equality=false")},
 		},
 	)
 }

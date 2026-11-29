@@ -850,6 +850,7 @@ func (analysis *RstestCallAnalysis) checkExpectConfigEscape(node *ast.Node, kind
 		//    the KindBindingElement visitor
 		// 3. Plain local variable overwrite/assignment: `core = other`, `c = r`, `c ??= r`
 		safeReceiver := isAccessRecv || isTrackedAssign ||
+			(isCallCallee && kind&expectConfigExpect != 0) ||
 			(isVarInit && (!isExportedVariableDeclaration(p) || (p.AsVariableDeclaration().Name() != nil && p.AsVariableDeclaration().Name().Kind != ast.KindIdentifier)))
 		if !safeReceiver {
 			escaped |= kind & (expectConfigReceiver | expectConfigReceiverArray)

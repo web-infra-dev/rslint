@@ -1125,6 +1125,76 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Jest table arity done callbacks, assignment-bound test registrations, named FunctionExpression self-refs, Reflect.construct, jest.setTimeout, and shadowed `const test = it.each(...)`.
+			{
+				Code: `test.each([[1], [2]])("file access %i", (n, complete) => { expect(Promise.resolve(n)).resolves.toBe(n); fs.access("f", complete); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test.each([[1, 2], [3]])("jagged row", (a, b) => { expect(Promise.resolve(a)).resolves.toBe(a); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "test.each`\n  a | b\n  ${1} | ${2}\n`('file access', ({ a, b }, complete) => { expect(Promise.resolve(a + b)).resolves.toBe(3); fs.access('f', complete); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let register: any; register = test; register("works", next => { expect(p).resolves.toBe(1); fs.access("f", next); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test.each([[1, 2], [3, 4]])("sum %i %i", (a, b) => { expect(Promise.resolve(a + b)).resolves.toBe(a + b); });`,
+				Output: []string{
+					`test.each([[1, 2], [3, 4]])("sum %i %i", async (a, b) => { await expect(Promise.resolve(a + b)).resolves.toBe(a + b); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test.each([1000])("timeout %i", timeout => { jest.setTimeout(timeout); expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				Output: []string{
+					`test.each([1000])("timeout %i", async timeout => { jest.setTimeout(timeout); await expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const test = it.each([1000]); test("timeout %i", timeout => { expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				Output: []string{
+					`const test = it.each([1000]); test("timeout %i", async timeout => { await expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const inspect = function Worker(value: unknown) { expect(p).resolves.toBe(1); return value instanceof Worker; };`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const inspect = function Worker() { expect(p).resolves.toBe(1); return Worker.prototype.constructor; };`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function Worker() { expect(p).resolves.toBe(1); } Reflect.construct(Worker, []);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 		},
 	)
 }
