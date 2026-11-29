@@ -28,7 +28,7 @@ type typeServiceWireResponse struct {
 	Source            *typeServiceSourceAttachment     `json:"source,omitempty"`
 }
 
-// Small binary packets stay inline to avoid claiming 16 MiB shared-memory slots,
+// Small binary packets stay inline to avoid claiming 8 MiB shared-memory slots,
 // triggering per-packet N-API copies, and emitting separate transportRelease
 // control frames on checker query batches.
 const minSharedTypeServiceBytes = 64 << 10

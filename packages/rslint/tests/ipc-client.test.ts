@@ -1205,7 +1205,7 @@ describe('real Go/Node arbitrary byte attachments', () => {
         );
         expect(buffers[1].length).toBe(0);
         expect(buffers[2].length).toBe(0);
-        expect(buffers[3].length).toBeGreaterThan(16 * 1024 * 1024);
+        expect(buffers[3].length).toBeGreaterThan(8 * 1024 * 1024);
         const binaryAttachment = message.attachments![3];
         if (sharedMemory) {
           if (

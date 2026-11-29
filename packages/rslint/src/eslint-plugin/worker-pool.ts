@@ -66,9 +66,12 @@ export interface WorkerPoolOptions {
    * empty per-file results.
    */
   configs: ConfigDescriptor[];
-  /** Maximum worker count, including workers starting up. Default 8. */
+  /** Maximum worker count, including workers starting up. Default min(4, availableParallelism()). */
   workerCount?: number;
-  /** Initial workers, capped by workerCount. Default min(2, availableParallelism()). */
+  /**
+   * Initial workers, capped by workerCount. Default 1 when workerCount is
+   * omitted, or min(2, availableParallelism()) when workerCount is explicit.
+   */
   warmupWorkerCount?: number;
   /** Per-task soft deadline (ms). Default 30_000. */
   taskTimeoutMs?: number;
@@ -113,8 +116,14 @@ interface WorkerSlot {
   respawning: boolean;
   /** Tasks currently dispatched to this worker, by taskId. */
   inflight: Map<number, PendingTask>;
-  /** How many times this worker has crashed and been respawned. */
+  /** Total replacement attempts charged to this worker slot against retryCap. */
   crashCount: number;
+  /** Set when this slot's most recent replacement rejected while crashCount < retryCap,
+   *  so a later recovery attempt can retry replacing this slot within retryCap. */
+  respawnFailed?: boolean;
+  /** Batch wave at which this slot was synchronously condemned (timeout / dead
+   *  postMessage), before its async 'exit' event fires. */
+  condemnedAtWave?: number;
   typeSessions: Set<string>;
   /** Persistent synchronous type-service channel owned by this worker. */
   typeBridge?: HostTypeBridge;
@@ -149,6 +158,8 @@ interface PendingTask {
   cancelled: boolean;
   typeServices?: WorkerTypeTransport;
   typeSession?: string;
+  wave: number;
+  waveReleased: boolean;
 }
 
 // ─── Implementation ────────────────────────────────────────────────────
@@ -237,6 +248,15 @@ interface QueuedTask {
    *  entries and resolves them as cancelled without ever posting to
    *  a worker. */
   cancelled: boolean;
+  wave: number;
+  waveReleased: boolean;
+}
+
+interface WaveState {
+  active: number;
+  settledUncancelled: boolean;
+  epoch: number;
+  congested: boolean;
 }
 
 const workerPoolRpcChannels = new WeakMap<WorkerPool, RpcHostChannel>();
@@ -274,10 +294,29 @@ function releaseSlotRpc(pool: WorkerPool, slot: WorkerSlot): void {
   getRpcChannel(pool)?.releaseSlot(rpc.slot);
 }
 
+const DEFAULT_MAX_WORKERS = 4;
+
+/**
+ * Target live worker count for default adaptive pools, stepped by total
+ * non-cancelled demand (inflight + queued). Thresholds (24 / 64 / 96 = 0.75×,
+ * 2×, 3× of Go's 32-file pluginWindowFiles) stay well within Go's
+ * observation-wide dispatch ceiling (dispatchConcurrency() * pluginWindowFiles
+ * = 5 * 32 = 160 tasks in internal/linter/eslint_plugin.go), keeping single
+ * small batches on 1 V8 isolate while multi-window batches (or sustained
+ * small-batch queueing via congestedBatchArrivals) reach all 4 workers.
+ */
+function desiredAdaptiveWorkers(totalDemand: number): number {
+  if (totalDemand < 24) return 1;
+  if (totalDemand < 64) return 2;
+  if (totalDemand < 96) return 3;
+  return DEFAULT_MAX_WORKERS;
+}
+
 export class WorkerPool {
   private readonly opts: Required<Omit<WorkerPoolOptions, 'onLog'>> & {
     onLog?: WorkerPoolOptions['onLog'];
   };
+  private readonly adaptiveGrowth: boolean;
   private readonly cancelPool: CancelFlagPool;
   private workers: WorkerSlot[] = [];
   private nextTaskId = 1;
@@ -285,8 +324,28 @@ export class WorkerPool {
   private closed = false;
   private initStarted = false;
   private shutdownPromise?: Promise<void>;
-  /** A failed expansion keeps the known-good workers, without a retry storm. */
+  /** A failed spawn keeps the remaining live workers without a retry storm.
+   *  If a slot exited, a later busy wave probes one recovery worker. */
   private growthDisabled = false;
+  /** Counts failed spare-slot recovery probes after exited slots exhaust their
+   *  retry cap, bounding recovery attempts on persistent faults. */
+  private failedRecoveryProbes = 0;
+  /** Monotonic allocator for per-lintBatch wave identifiers. */
+  private nextWaveId = 0;
+  /** Highest wave with non-cancelled tasks admitted into the pool, used to
+   *  distinguish same-batch spawn failures from later batches arriving mid-respawn. */
+  private batchWave = 0;
+  /** Highest batchWave whose spawn/respawn attempt rejected. */
+  private lastFailedWave = -1;
+  /** Consecutive lintBatch arrivals that found no idle ready worker and left
+   *  unreserved queued tasks, enabling adaptive scale-up on small-batch streams. */
+  private congestedBatchArrivals = 0;
+  /** Monotonic busy-epoch id so fully cancelled batches can undo congestion
+   *  only within the epoch in which they arrived. */
+  private congestionEpoch = 1;
+  /** O(1) active uncancelled task counts keyed by batch wave; entries are deleted
+   *  immediately when their uncancelled count hits zero. */
+  private readonly activeWaveCounts = new Map<number, WaveState>();
   /** Initial and additional workers that have not yet been adopted or reaped. */
   private readonly startingWorkers = new Set<Promise<void>>();
   /** Threads still importing configs can be stopped immediately at shutdown. */
@@ -314,9 +373,21 @@ export class WorkerPool {
   private readonly respawns = new Set<Promise<void>>();
 
   constructor(opts: WorkerPoolOptions) {
-    const workerCount = opts.configs.length === 0 ? 0 : (opts.workerCount ?? 8);
+    this.adaptiveGrowth =
+      opts.configs.length > 0 && opts.workerCount === undefined;
+    const workerCount =
+      opts.configs.length === 0
+        ? 0
+        : (opts.workerCount ??
+          Math.min(
+            DEFAULT_MAX_WORKERS,
+            Math.max(1, os.availableParallelism()),
+          ));
     const warmupWorkerCount =
-      opts.warmupWorkerCount ?? Math.min(2, os.availableParallelism());
+      opts.warmupWorkerCount ??
+      (opts.workerCount === undefined
+        ? 1
+        : Math.min(2, Math.max(1, os.availableParallelism())));
     if (!Number.isInteger(workerCount) || workerCount < 0) {
       throw new RangeError(
         'WorkerPool: workerCount must be a non-negative integer',
@@ -480,11 +551,21 @@ export class WorkerPool {
     if (this.workers.length === 0)
       throw new Error('WorkerPool: not initialized');
 
+    const hadBusyPoolBeforeEnqueue =
+      (this.workers.some((s) => s.ready) &&
+        this.workers.every(
+          (s) => !s.ready || this.hasUncancelledInflight(s),
+        )) ||
+      this.pendingQueue.length > 0;
+    const epochBeforeEnqueue = this.congestionEpoch;
+
     // Enqueue every task synchronously (no awaits before this loop
     // finishes — `onTaskDispatched` runs in caller order so the
     // VS Code extension's reqId→taskId map stays consistent with the
     // input array). `cancelTask` works against in-queue entries too,
     // so callers can cancel before the task ever hits a worker.
+    const candidateWave = ++this.nextWaveId;
+    let enqueuedUncancelled = 0;
     const promises = tasks.map(
       async (task) =>
         new Promise<LintFileResult>((resolve) => {
@@ -511,14 +592,37 @@ export class WorkerPool {
             resolve,
             cancelled: false,
             typeServices,
+            wave: candidateWave,
+            waveReleased: false,
           };
           this.pendingQueue.push(q);
+          this.retainWave(candidateWave);
           onTaskDispatched?.(taskId);
+          if (!q.cancelled) {
+            enqueuedUncancelled++;
+          }
         }),
     );
-    // Drain as many queued tasks as there are idle workers right now.
-    // Subsequent drains happen from the result/exit/respawn handlers.
-    this.kickQueue();
+    const waveState = this.activeWaveCounts.get(candidateWave);
+    const hasActiveWave = (waveState?.active ?? 0) > 0;
+    const isBusyArrival =
+      hadBusyPoolBeforeEnqueue &&
+      this.congestionEpoch === epochBeforeEnqueue &&
+      this.activeWaveCounts.size > 1;
+    if (hasActiveWave && !this.closed) {
+      this.batchWave = Math.max(this.batchWave, candidateWave);
+      if (
+        !hadBusyPoolBeforeEnqueue &&
+        this.congestionEpoch === epochBeforeEnqueue
+      ) {
+        this.resetCongestionEpoch();
+      }
+      waveState!.epoch = this.congestionEpoch;
+    }
+    // Drain as many queued tasks as there are idle workers right now (and if
+    // queued work remains, scale or probe recovery for exited slots within
+    // remaining budgets). Subsequent drains run from result/exit/respawn handlers.
+    this.kickQueue(isBusyArrival && hasActiveWave && enqueuedUncancelled > 0);
     // If the pool has ALREADY settled into the terminal degraded state
     // (every worker thread has EXITED on a PRIOR batch — each slot's
     // respawn cap exhausted, or a respawn rejected — so none is ready,
@@ -570,17 +674,93 @@ export class WorkerPool {
    * Pre-cancelled entries (set by `cancelTask` while still queued)
    * are resolved here without ever being posted to a worker.
    */
-  private kickQueue(): void {
+  private hasUncancelledInflight(slot: WorkerSlot): boolean {
+    for (const pending of slot.inflight.values()) {
+      if (!pending.cancelled) return true;
+    }
+    return false;
+  }
+
+  private retainWave(wave: number): void {
+    const existing = this.activeWaveCounts.get(wave);
+    if (existing) {
+      existing.active++;
+      return;
+    }
+    this.activeWaveCounts.set(wave, {
+      active: 1,
+      settledUncancelled: false,
+      epoch: 0,
+      congested: false,
+    });
+  }
+
+  private releaseWave(
+    taskRef: { wave: number; waveReleased: boolean },
+    settledUncancelled: boolean,
+  ): void {
+    if (taskRef.waveReleased) return;
+    taskRef.waveReleased = true;
+    const state = this.activeWaveCounts.get(taskRef.wave);
+    if (!state) return;
+    if (settledUncancelled) {
+      state.settledUncancelled = true;
+    }
+    state.active--;
+    if (state.active > 0) return;
+    this.activeWaveCounts.delete(taskRef.wave);
+    if (!state.settledUncancelled && state.epoch === this.congestionEpoch) {
+      if (state.congested) {
+        this.congestedBatchArrivals = Math.max(
+          0,
+          this.congestedBatchArrivals - 1,
+        );
+      } else {
+        for (const [laterWave, laterState] of this.activeWaveCounts) {
+          if (
+            laterWave > taskRef.wave &&
+            laterState.epoch === state.epoch &&
+            laterState.congested
+          ) {
+            laterState.congested = false;
+            this.congestedBatchArrivals = Math.max(
+              0,
+              this.congestedBatchArrivals - 1,
+            );
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  private resetCongestionEpoch(): void {
+    this.congestionEpoch++;
+    this.congestedBatchArrivals = 0;
+  }
+
+  private resetCongestedArrivalsIfQuiescent(): void {
+    if (this.congestedBatchArrivals === 0) return;
+    if (this.workers.some((slot) => this.hasUncancelledInflight(slot))) return;
+    if (this.pendingQueue.length > 0) return;
+    this.resetCongestionEpoch();
+  }
+
+  private kickQueue(fromBusyArrival = false): void {
     if (this.closed) return;
-    if (this.pendingQueue.length === 0) return;
+    if (this.pendingQueue.length === 0) {
+      this.resetCongestedArrivalsIfQuiescent();
+      return;
+    }
     for (const slot of this.workers) {
-      if (this.pendingQueue.length === 0) return;
+      if (this.pendingQueue.length === 0) break;
       if (!slot.ready) continue;
       if (slot.inflight.size > 0) continue;
       // Skip any cancelled-while-queued entries to find the next real task.
       while (this.pendingQueue.length > 0) {
         const q = this.pendingQueue.shift()!;
         if (q.cancelled) {
+          this.releaseWave(q, false);
           this.cancelPool.release(q.cancelSlot);
           q.resolve({
             filePath: q.task.filePath,
@@ -595,7 +775,11 @@ export class WorkerPool {
         break;
       }
     }
-    this.growForQueue();
+    this.resetCongestedArrivalsIfQuiescent();
+    if (this.pendingQueue.length === 0) {
+      return;
+    }
+    this.growForQueue(fromBusyArrival);
   }
 
   /** Reserve capacity synchronously, before worker initialization can yield. */
@@ -614,41 +798,217 @@ export class WorkerPool {
     return start;
   }
 
-  private growForQueue(): void {
-    if (this.closed || this.growthDisabled) return;
-    const starting = this.startingWorkers.size;
-    const capacity = this.opts.workerCount - this.workers.length - starting;
-    if (capacity <= 0) return;
-    // A failed postMessage can leave an idle worker for the deferred queue
-    // kick. A bad task payload must not cause unnecessary expansion.
-    if (this.workers.some((slot) => slot.ready && slot.inflight.size === 0)) {
+  private spawnExpansionWorker(
+    isRecoveryProbe = false,
+    originWave = this.batchWave,
+  ): void {
+    void this.startWorker().then(
+      () => {
+        if (this.closed) return;
+        this.failedRecoveryProbes = 0;
+        if (originWave > this.lastFailedWave) {
+          this.growthDisabled = false;
+        }
+        this.kickQueue();
+      },
+      (error: unknown) => {
+        if (this.closed) return;
+        if (isRecoveryProbe) {
+          this.failedRecoveryProbes++;
+        }
+        this.lastFailedWave = Math.max(
+          this.lastFailedWave,
+          isRecoveryProbe ? this.batchWave : originWave,
+        );
+        this.growthDisabled = true;
+        this.kickQueue();
+        if (this.closed) return;
+        const hasLive =
+          this.startingWorkers.size > 0 ||
+          this.workers.some((s) => s.ready || s.respawning);
+        const detail = error instanceof Error ? error.message : String(error);
+        this.opts.onLog?.({
+          level: hasLive ? 'warn' : 'error',
+          source: 'runner',
+          text: hasLive
+            ? `worker expansion failed; retaining initialized workers: ${detail}`
+            : `worker expansion failed; pool degraded: ${detail}`,
+        });
+        this.drainQueueIfAllSlotsDegraded();
+      },
+    );
+  }
+
+  private isRevivableSlot(slot: WorkerSlot): boolean {
+    return (
+      slot.exited &&
+      !slot.respawning &&
+      Boolean(slot.respawnFailed) &&
+      slot.crashCount < this.opts.retryCap
+    );
+  }
+
+  private reviveSlot(
+    slot: WorkerSlot,
+    isRecoveryProbe: boolean,
+    originWave: number,
+  ): void {
+    slot.crashCount++;
+    slot.respawning = true;
+    slot.respawnFailed = false;
+    if (isRecoveryProbe) {
+      this.growthDisabled = true;
+    }
+    this.opts.onLog?.({
+      level: 'warn',
+      source: 'runner',
+      text: `recovering degraded pool; respawning worker (try ${slot.crashCount}/${this.opts.retryCap})`,
+    });
+    if (this.closed) {
+      slot.respawning = false;
       return;
     }
-    const queued = this.pendingQueue.reduce(
-      (count, task) => count + (task.cancelled ? 0 : 1),
-      0,
-    );
+    this.spawnReplacementForSlot(slot, isRecoveryProbe, originWave);
+  }
+
+  private tryRecoverFailedSlot(revivable: WorkerSlot | undefined): void {
+    if (revivable) {
+      this.reviveSlot(revivable, true, this.batchWave);
+      return;
+    }
+
+    const spareSlots =
+      this.opts.workerCount - this.workers.length - this.startingWorkers.size;
+    if (spareSlots <= 0 || this.failedRecoveryProbes >= spareSlots) return;
+    this.spawnExpansionWorker(true, this.batchWave);
+  }
+
+  private growForQueue(fromBusyArrival = false): void {
+    if (this.closed) return;
+    const queued = this.pendingQueue.length;
+    if (queued <= 0) return;
+
+    let respawning = 0;
+    let revivableCount = 0;
+    let liveReadyOrRespawning = 0;
+    let activeUncancelled = 0;
+    let hasFailedSlot = false;
+    let revivableSlot: WorkerSlot | undefined;
+
+    for (const slot of this.workers) {
+      // A failed postMessage can leave an idle worker for the deferred queue
+      // kick. A bad task payload must not cause unnecessary expansion.
+      if (slot.ready && slot.inflight.size === 0) {
+        this.resetCongestionEpoch();
+        return;
+      }
+      if (slot.respawning) {
+        respawning++;
+      }
+      if (slot.ready || slot.respawning) {
+        liveReadyOrRespawning++;
+      }
+      if (slot.exited && !slot.respawning) {
+        hasFailedSlot = true;
+        if (this.isRevivableSlot(slot)) {
+          revivableCount++;
+          revivableSlot ??= slot;
+        }
+      }
+      if (this.adaptiveGrowth) {
+        for (const pending of slot.inflight.values()) {
+          if (!pending.cancelled) {
+            activeUncancelled++;
+          }
+        }
+      }
+    }
+
+    const starting = this.startingWorkers.size;
     // A starting or respawning worker will take a queued task when ready.
     // Count those reservations across concurrent batches before adding more.
-    const respawning = this.workers.filter((slot) => slot.respawning).length;
-    const count = Math.min(queued - starting - respawning, capacity);
-    for (let i = 0; i < count; i++) {
-      void this.startWorker().then(
-        () => {
-          this.kickQueue();
-        },
-        (error: unknown) => {
-          if (this.closed) return;
-          this.growthDisabled = true;
-          this.opts.onLog?.({
-            level: 'warn',
-            source: 'runner',
-            text: `worker expansion failed; retaining initialized workers: ${error instanceof Error ? error.message : String(error)}`,
-          });
-          this.kickQueue();
-          this.drainQueueIfAllSlotsDegraded();
-        },
+    const unreservedQueued = queued - starting - respawning;
+    if (fromBusyArrival && unreservedQueued > 0) {
+      const currentWave = this.activeWaveCounts.get(this.batchWave);
+      if (currentWave && !currentWave.congested) {
+        currentWave.congested = true;
+        this.congestedBatchArrivals++;
+      }
+    }
+    if (unreservedQueued <= 0) return;
+
+    const liveOrReserved = liveReadyOrRespawning + starting;
+    const spareSlots = Math.max(
+      0,
+      this.opts.workerCount - this.workers.length - starting,
+    );
+    const maxCapacity = spareSlots + revivableCount;
+    const canProbeRecovery =
+      this.growthDisabled &&
+      hasFailedSlot &&
+      starting === 0 &&
+      respawning === 0 &&
+      this.batchWave > this.lastFailedWave &&
+      (revivableSlot !== undefined ||
+        (spareSlots > 0 && this.failedRecoveryProbes < spareSlots));
+    const canGrowNormally = !this.growthDisabled && maxCapacity > 0;
+    if (!canGrowNormally && !canProbeRecovery) return;
+
+    if (
+      !fromBusyArrival &&
+      this.adaptiveGrowth &&
+      this.congestedBatchArrivals > 0
+    ) {
+      this.congestedBatchArrivals = Math.min(
+        this.congestedBatchArrivals,
+        unreservedQueued,
+        Math.max(0, this.activeWaveCounts.size - 1),
       );
+    }
+
+    const capacityTarget = canGrowNormally ? maxCapacity : 1;
+    let capacity = capacityTarget;
+    if (this.adaptiveGrowth) {
+      // Match drainQueueIfAllSlotsDegraded's liveness predicate (ready || respawning)
+      // so a condemned slot mid-terminate (ready=false, respawning=false, exited=false)
+      // does not block spare-slot replacement and race into pool_degraded.
+      const totalDemand = activeUncancelled + queued;
+      const currentTarget = desiredAdaptiveWorkers(totalDemand);
+      const sustainedTarget =
+        this.congestedBatchArrivals >= 2
+          ? Math.min(
+              DEFAULT_MAX_WORKERS,
+              Math.max(
+                this.congestedBatchArrivals,
+                fromBusyArrival ? liveOrReserved + 1 : 1,
+              ),
+            )
+          : 1;
+      const desired = Math.min(
+        this.opts.workerCount,
+        totalDemand,
+        Math.max(this.opts.warmupWorkerCount, currentTarget, sustainedTarget),
+      );
+      capacity = Math.min(capacityTarget, desired - liveOrReserved);
+      if (capacity <= 0) return;
+    }
+
+    if (this.growthDisabled) {
+      this.tryRecoverFailedSlot(revivableSlot);
+      return;
+    }
+
+    let remaining = Math.min(unreservedQueued, capacity);
+    if (revivableCount > 0) {
+      for (const slot of this.workers) {
+        if (remaining <= 0 || this.closed) break;
+        if (!this.isRevivableSlot(slot)) continue;
+        this.reviveSlot(slot, false, this.batchWave);
+        remaining--;
+      }
+    }
+    for (let i = 0; i < remaining && !this.closed; i++) {
+      this.spawnExpansionWorker(false, this.batchWave);
     }
   }
 
@@ -671,6 +1031,7 @@ export class WorkerPool {
    * callers that need to drop a cancelled task's output must key off
    * each result's own `cancelled` field, not this method's return. */
   private resolveCancelledQueued(q: QueuedTask): void {
+    this.releaseWave(q, false);
     this.cancelPool.release(q.cancelSlot);
     q.resolve({
       filePath: q.task.filePath,
@@ -687,8 +1048,10 @@ export class WorkerPool {
       if (p) {
         this.cancelPool.cancel(p.cancelSlot);
         p.cancelled = true;
+        this.releaseWave(p, false);
         w.typeBridge?.cancelTask(p.taskId);
         abortSlotRpc(this, w);
+        this.resetCongestedArrivalsIfQuiescent();
         return true;
       }
     }
@@ -697,6 +1060,7 @@ export class WorkerPool {
       const [q] = this.pendingQueue.splice(idx, 1);
       q.cancelled = true;
       this.resolveCancelledQueued(q);
+      this.resetCongestedArrivalsIfQuiescent();
       return true;
     }
     return false;
@@ -739,6 +1103,7 @@ export class WorkerPool {
         }
       }
     }
+    this.resetCongestedArrivalsIfQuiescent();
   }
 
   /** Graceful shutdown — message all workers, wait for exit. */
@@ -763,6 +1128,7 @@ export class WorkerPool {
     for (const w of this.workers) {
       for (const [, p] of w.inflight) {
         clearTimeout(p.timer);
+        this.releaseWave(p, false);
         // Each slot is released here or by its worker's exit listener before
         // inflight.clear() drops the task bookkeeping.
         if (p.typeSession && !w.exited) {
@@ -783,6 +1149,7 @@ export class WorkerPool {
     // result-shaped failure rather than hanging on a Promise that
     // would never settle (no worker will ever pick it up).
     for (const q of this.pendingQueue) {
+      this.releaseWave(q, false);
       this.cancelPool.release(q.cancelSlot);
       if (q.cancelled) {
         // User called `cancelTask(taskId)` between enqueue and drain.
@@ -809,6 +1176,7 @@ export class WorkerPool {
       }
     }
     this.pendingQueue = [];
+    this.activeWaveCounts.clear();
     // No task can use a worker that is still initializing. Do not make a short
     // invocation wait for speculative plugin imports (or their 60s timeout).
     for (const worker of this.initializingWorkers) {
@@ -1099,6 +1467,7 @@ export class WorkerPool {
         slot.typeBridge?.resetCancelledTask();
         this.cancelPool.release(p.cancelSlot);
         const result = msg.result as LintFileResult;
+        this.releaseWave(p, !p.cancelled && !result.cancelled);
         p.resolve(result);
         // Worker is now idle — pull the next queued task onto it.
         // Without this kick a 100-task batch on 8 workers would never
@@ -1122,18 +1491,24 @@ export class WorkerPool {
       for (const [, p] of slot.inflight) {
         clearTimeout(p.timer);
         this.cancelPool.release(p.cancelSlot);
+        this.releaseWave(p, !p.cancelled);
         p.reject(new Error(`worker exited with code ${code}`));
       }
       slot.inflight.clear();
+      this.resetCongestedArrivalsIfQuiescent();
       this.closeSlotTypeBridge(slot);
       releaseSlotRpc(this, slot);
       slot.ready = false;
       slot.exited = true;
 
+      const originWave = slot.condemnedAtWave ?? this.batchWave;
+      slot.condemnedAtWave = undefined;
+
       // Respawn if we haven't exhausted the retry cap and we're still alive.
       if (!this.closed && slot.crashCount < this.opts.retryCap) {
         slot.crashCount++;
         slot.respawning = true;
+        slot.respawnFailed = false;
         this.opts.onLog?.({
           level: 'warn',
           source: 'runner',
@@ -1146,99 +1521,120 @@ export class WorkerPool {
           slot.respawning = false;
           return;
         }
-        // Replace this slot with a fresh worker. We re-use init's logic.
-        //
-        // Race window: this.closed can flip to true BETWEEN the check
-        // above and the .then callback below (shutdown() called while
-        // spawnWorker is in flight). The .then callback must re-check
-        // and tear down the freshly-built worker if we've already
-        // shut down — otherwise the new worker_threads leak past
-        // shutdown() returning, keeping the Node process alive. The
-        // resulting promise is registered in `this.respawns` so
-        // shutdown() can AWAIT this teardown rather than returning
-        // mid-boot.
-        const respawnP = this.spawnWorker(slot.id).then(
-          (newSlot): void | Promise<void> => {
-            slot.respawning = false;
-            if (this.closed) {
-              // Shutdown raced ahead. Terminate the new worker and
-              // RETURN the terminate promise so an awaiting shutdown()
-              // (via `this.respawns`) actually waits for the thread to
-              // die instead of resolving while it's still booting.
-              return terminateWorker(newSlot.worker).then(
-                () => {
-                  /* terminated */
-                },
-                () => {
-                  /* best-effort */
-                },
-              );
-            }
-            // Preserve crash count across replacement so the cap actually caps.
-            newSlot.crashCount = slot.crashCount;
-            // Replace in the workers list at the same index (id position).
-            const idx = this.workers.findIndex((w) => w.id === slot.id);
-            if (idx >= 0) {
-              this.workers[idx] = newSlot;
-            } else {
-              // The original slot is no longer in `this.workers` —
-              // either init() failed before assigning (workers === [])
-              // or shutdown moved on. Defense in depth alongside the
-              // `closed = true` flip in init's failure path: even if
-              // some future caller forgets to flip `closed`, this
-              // branch makes sure the freshly spawned worker isn't
-              // stranded as an orphan thread.
-              terminateWorker(newSlot.worker).catch(() => {
-                /* best-effort */
-              });
-              return;
-            }
-            // Replacement is ready and idle — let it pick up queued
-            // tasks that piled up while the original was respawning.
-            this.kickQueue();
-          },
-          (err) => {
-            slot.respawning = false;
-            if (this.closed) return;
-            this.opts.onLog?.({
-              level: 'error',
-              source: 'runner',
-              text: `worker respawn failed: ${(err as Error).message}`,
-            });
-            // Respawn rejected: slot stays `ready=false` from the exit
-            // handler above and there is no further event that could
-            // resurrect it. If this leaves the pool with zero ready
-            // AND zero respawning slots AND `pendingQueue` non-empty
-            // (sibling tasks that accumulated while this slot's
-            // hang/crash held the worker), drain them with a
-            // `pool_degraded` sentinel so `await pool.lintBatch()`
-            // returns instead of hanging forever — same idempotent
-            // drain used by the retry-cap-exhausted branch below.
-            this.drainQueueIfAllSlotsDegraded();
-          },
-        );
-        // Track the in-flight respawn so shutdown() can await it (and
-        // the closed-branch teardown above) instead of returning while
-        // the replacement thread is still booting.
-        this.respawns.add(respawnP);
-        void respawnP.finally(() => this.respawns.delete(respawnP));
+        this.spawnReplacementForSlot(slot, false, originWave);
       } else if (!this.closed && slot.crashCount >= this.opts.retryCap) {
+        slot.respawnFailed = false;
+        // An adaptive pool that warmed fewer than workerCount slots may still
+        // have unallocated capacity (or a revivable sibling slot from an
+        // earlier wave) to take over queued tasks before degrading.
+        this.growForQueue();
+        const hasActiveOrSpare =
+          this.startingWorkers.size > 0 ||
+          this.workers.some((s) => s.ready || s.respawning) ||
+          (!this.growthDisabled &&
+            (this.workers.length + this.startingWorkers.size <
+              this.opts.workerCount ||
+              this.workers.some((s) => this.isRevivableSlot(s))));
         this.opts.onLog?.({
-          level: 'error',
+          level: hasActiveOrSpare ? 'warn' : 'error',
           source: 'runner',
-          text: `worker respawn cap reached (${this.opts.retryCap}); pool degraded`,
+          text: hasActiveOrSpare
+            ? `worker respawn cap reached (${this.opts.retryCap}); spare pool capacity available`
+            : `worker respawn cap reached (${this.opts.retryCap}); pool degraded`,
         });
-        // If THIS exit was the last one keeping the pool servicing
-        // tasks, drain `pendingQueue` so the caller's
-        // `await pool.lintBatch(tasks)` actually returns instead of
-        // hanging forever. `kickQueue` skips slots with `ready=false`;
-        // when every slot is dead AND the cap is exhausted on this
-        // one, no future event can resurrect the queue, so the only
-        // safe move is to surface a result-shaped failure to every
-        // pending task.
         this.drainQueueIfAllSlotsDegraded();
       }
     });
+  }
+
+  private spawnReplacementForSlot(
+    slot: WorkerSlot,
+    isRecoveryProbe = false,
+    originWave = this.batchWave,
+  ): void {
+    // Replace this slot with a fresh worker. We re-use init's logic.
+    //
+    // Race window: this.closed can flip to true BETWEEN the caller's check
+    // and the .then callback below (shutdown() called while spawnWorker is in
+    // flight). The .then callback must re-check and tear down the freshly-built
+    // worker if we've already shut down — otherwise the new worker_threads leak
+    // past shutdown() returning, keeping the Node process alive. The resulting
+    // promise is registered in `this.respawns` so shutdown() can AWAIT this
+    // teardown rather than returning mid-boot.
+    const respawnP = this.spawnWorker(slot.id).then(
+      (newSlot): void | Promise<void> => {
+        slot.respawning = false;
+        if (this.closed) {
+          // Shutdown raced ahead. Terminate the new worker and
+          // RETURN the terminate promise so an awaiting shutdown()
+          // (via `this.respawns`) actually waits for the thread to
+          // die instead of resolving while it's still booting.
+          return terminateWorker(newSlot.worker).then(
+            () => {
+              /* terminated */
+            },
+            () => {
+              /* best-effort */
+            },
+          );
+        }
+        // Preserve the unified replacement attempt count across replacements so retryCap caps.
+        newSlot.crashCount = slot.crashCount;
+        // Replace in the workers list at the same index (id position).
+        const idx = this.workers.findIndex((w) => w.id === slot.id);
+        if (idx >= 0) {
+          this.workers[idx] = newSlot;
+        } else {
+          // The original slot is no longer in `this.workers` —
+          // either init() failed before assigning (workers === [])
+          // or shutdown moved on. Defense in depth alongside the
+          // `closed = true` flip in init's failure path: even if
+          // some future caller forgets to flip `closed`, this
+          // branch makes sure the freshly spawned worker isn't
+          // stranded as an orphan thread.
+          terminateWorker(newSlot.worker).catch(() => {
+            /* best-effort */
+          });
+          return;
+        }
+        if (originWave > this.lastFailedWave) {
+          this.growthDisabled = false;
+          this.failedRecoveryProbes = 0;
+        }
+        // Replacement is ready and idle — let it pick up queued
+        // tasks that piled up while the original was respawning.
+        this.kickQueue();
+      },
+      (err) => {
+        slot.respawning = false;
+        if (this.closed) return;
+        slot.respawnFailed = slot.crashCount < this.opts.retryCap;
+        this.opts.onLog?.({
+          level: 'error',
+          source: 'runner',
+          text: `worker respawn failed: ${(err as Error).message}`,
+        });
+        // Respawn rejected: suppress further expansion during `originWave`
+        // (avoiding duplicate init timeouts on broken configs). If a newer
+        // `lintBatch()` arrived while this prior-wave respawn was in flight,
+        // let that newer wave probe one recovery worker before checking
+        // terminal degradation.
+        this.lastFailedWave = Math.max(
+          this.lastFailedWave,
+          isRecoveryProbe ? this.batchWave : originWave,
+        );
+        this.growthDisabled = true;
+        if (!isRecoveryProbe && this.batchWave > this.lastFailedWave) {
+          this.growForQueue();
+        }
+        this.drainQueueIfAllSlotsDegraded();
+      },
+    );
+    // Track the in-flight respawn so shutdown() can await it (and
+    // the closed-branch teardown above) instead of returning while
+    // the replacement thread is still booting.
+    this.respawns.add(respawnP);
+    void respawnP.finally(() => this.respawns.delete(respawnP));
   }
 
   private attachTypeBridge(slot: WorkerSlot, msg: OpenTypeServiceBridge): void {
@@ -1285,6 +1681,7 @@ export class WorkerPool {
     if (this.workers.some((s) => s.ready || s.respawning)) return;
     if (this.pendingQueue.length === 0) return;
     for (const q of this.pendingQueue) {
+      this.releaseWave(q, !q.cancelled);
       this.cancelPool.release(q.cancelSlot);
       q.resolve({
         filePath: q.task.filePath,
@@ -1296,6 +1693,7 @@ export class WorkerPool {
       });
     }
     this.pendingQueue = [];
+    this.resetCongestedArrivalsIfQuiescent();
   }
 
   /**
@@ -1325,6 +1723,8 @@ export class WorkerPool {
       // queue model each worker has concurrency cap = 1, so there
       // are no sibling inflight tasks on this worker to reject.
       slot.inflight.delete(taskId);
+      this.releaseWave(pending, !pending.cancelled);
+      this.resetCongestedArrivalsIfQuiescent();
       if (slot.exited) {
         this.cancelPool.release(cancelSlot);
       } else {
@@ -1342,6 +1742,7 @@ export class WorkerPool {
       // instead of `worker_crashed`. Setting ready=false here
       // closes the race window.
       slot.ready = false;
+      slot.condemnedAtWave = this.batchWave;
       // Also mark the slot respawning SYNCHRONOUSLY when the exit
       // handler will actually respawn it. Between this `terminate()`
       // and the async `'exit'` handler (which is what flips
@@ -1384,6 +1785,8 @@ export class WorkerPool {
       cancelled: false,
       typeServices: q.typeServices,
       typeSession: task.typeServices?.session,
+      wave: q.wave,
+      waveReleased: q.waveReleased,
       resolve: resolveOk,
       reject: (err, kind = 'crash') => {
         // Unify rejection shape with timeout: prefer a result-shaped
@@ -1434,6 +1837,8 @@ export class WorkerPool {
     } catch (err) {
       clearTimeout(timer);
       slot.inflight.delete(taskId);
+      this.releaseWave(pending, !pending.cancelled);
+      this.resetCongestedArrivalsIfQuiescent();
       this.cancelPool.release(cancelSlot);
       // postMessage throws in TWO distinct scenarios that look the
       // same at this catch site but are very different operationally:
@@ -1460,6 +1865,13 @@ export class WorkerPool {
       const errName = (err as Error).name;
       if (errName !== 'DataCloneError') {
         slot.ready = false;
+        if (!slot.exited) {
+          slot.condemnedAtWave = this.batchWave;
+          if (slot.crashCount < this.opts.retryCap) {
+            slot.respawning = true;
+          }
+          void terminateWorker(slot.worker);
+        }
       }
       resolveOk({
         filePath: task.filePath,
