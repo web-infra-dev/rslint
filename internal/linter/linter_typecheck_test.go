@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/diagnostics"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
@@ -1539,4 +1540,205 @@ func TestTypeCheck_FileFilterDoesNotMaskTypeChecksAcrossPrograms(t *testing.T) {
 	}
 	_ = paths["a.ts"]
 	_ = paths["b.ts"]
+}
+
+func TestTypeCheckRunsBeforeNativeLintRules(t *testing.T) {
+	type diagEntry struct {
+		rule string
+		line int
+	}
+	collect := func(t *testing.T, code string, mode ProgramExecution, singleThreaded bool, nativeRule *rule.ConfiguredRule) ([]diagEntry, []string) {
+		t.Helper()
+		raw, paths := createTestProgramWithFilesAndCompilerOptions(
+			t,
+			map[string]string{"review.ts": code},
+			`{"target":"ES2022","module":"ESNext","strict":true,"noEmit":true,"skipLibCheck":true}`,
+		)
+		prog := lintprogram.NewFromCompiler(raw)
+		var mu sync.Mutex
+		var diags []rule.RuleDiagnostic
+		consumer := rule.DiagnosticConsumer{
+			Report: func(d rule.RuleDiagnostic) {
+				mu.Lock()
+				diags = append(diags, d)
+				mu.Unlock()
+			},
+		}
+		opts := RunLinterOptions{
+			SingleThreaded: singleThreaded,
+			TypeCheck:      true,
+			Consumer:       consumer,
+		}
+		if nativeRule == nil {
+			opts.TypeCheckOnlyPrograms = []*lintprogram.Program{prog}
+		} else {
+			opts.LintPlan = mustPrepareLintPlan(t, PrepareLintPlanOptions{
+				Programs:         []*lintprogram.Program{prog},
+				TargetsByProgram: [][]string{{paths["review.ts"]}},
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{*nativeRule}
+				},
+			})
+		}
+		execution, err := prepareLintExecution(opts, mode, false)
+		if err != nil {
+			t.Fatalf("prepareLintExecution: %v", err)
+		}
+		_, typeDiagnostics := execution.run(consumer)
+		emitDeduplicatedTypeCheckDiagnostics(typeDiagnostics, consumer.Report)
+
+		var tsEntries []diagEntry
+		var order []string
+		for _, d := range diags {
+			order = append(order, d.RuleName)
+			if !strings.HasPrefix(d.RuleName, "TypeScript(") {
+				continue
+			}
+			line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.Pos())
+			tsEntries = append(tsEntries, diagEntry{rule: d.RuleName, line: line + 1})
+		}
+		return tsEntries, order
+	}
+
+	// Rule that queries only later calls / callees, mimicking selective rule
+	// optimizations (e.g. skipping literal calls like handle("ready") and
+	// querying only later send(...) or chained getCallback()(...) calls).
+	selectiveCallRule := rule.ConfiguredRule{
+		Name:             "test/selective-call-query",
+		RequiresTypeInfo: true,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			return rule.RuleListeners{
+				ast.KindCallExpression: func(node *ast.Node) {
+					call := node.AsCallExpression()
+					if call.Expression != nil && call.Expression.Kind == ast.KindIdentifier && call.Expression.AsIdentifier().Text == "send" {
+						_ = ctx.TypeChecker.GetResolvedSignature(node)
+						_ = ctx.TypeChecker.GetTypeAtLocation(node)
+						ctx.ReportNode(node, rule.RuleMessage{Id: "call", Description: "send call"})
+						return
+					}
+					if call.Expression != nil && call.Expression.Kind == ast.KindCallExpression {
+						_ = ctx.TypeChecker.GetTypeAtLocation(call.Expression)
+						ctx.ReportNode(node, rule.RuleMessage{Id: "call", Description: "chained call"})
+					}
+				},
+			}
+		},
+	}
+
+	fixtures := []struct {
+		name           string
+		code           string
+		wantTS         []diagEntry
+		wantNativeRule string
+	}{
+		{
+			name: "later @ts-expect-error does not hide earlier recursive default TS2589",
+			code: `export {};
+interface Link { value: Link }
+type Value<T> = T extends { value: infer V } ? Value<V> : T;
+declare function make<T>(): T;
+function handle(payload = make<Value<Link>>()) { void payload; }
+handle("ready");
+declare function send<T>(event: "ready"): void;
+// @ts-expect-error
+send<Value<Link>>("typo");
+`,
+			wantTS:         []diagEntry{{rule: "TypeScript(TS2589)", line: 5}},
+			wantNativeRule: "test/selective-call-query",
+		},
+		{
+			name: "directive on recursive default itself stays clean without shifting TS2589",
+			code: `export {};
+interface Link { value: Link }
+type Value<T> = T extends { value: infer V } ? Value<V> : T;
+declare function make<T>(): T;
+// @ts-expect-error
+function handle(payload = make<Value<Link>>()) { void payload; }
+handle("ready");
+declare function send<T>(event: "ready"): void;
+send<Value<Link>>("ready");
+`,
+			wantTS:         nil,
+			wantNativeRule: "test/selective-call-query",
+		},
+		{
+			name: "chained callback callee lookup preserves TS2589 and unrelated TS2322",
+			code: `export {};
+interface Link { value: Link }
+type Value<T> = T extends { value: infer V } ? Value<V> : T;
+declare function make<T>(): T;
+function withDefault(a = make<Value<Link>>()) { void a; }
+withDefault.call(null, "ready");
+declare function getCallback(): Value<Link>;
+declare const eventName: string;
+getCallback()(eventName);
+const count: number = "bad";
+export { count };
+`,
+			wantTS: []diagEntry{
+				{rule: "TypeScript(TS2589)", line: 5},
+				{rule: "TypeScript(TS2322)", line: 10},
+			},
+			wantNativeRule: "test/selective-call-query",
+		},
+	}
+
+	for _, tc := range fixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			baselineTS, _ := collect(t, tc.code, ProgramPhases, true, nil)
+			if len(baselineTS) != len(tc.wantTS) {
+				t.Fatalf("type-check-only baseline = %+v, want %+v", baselineTS, tc.wantTS)
+			}
+			for i := range tc.wantTS {
+				if baselineTS[i] != tc.wantTS[i] {
+					t.Fatalf("type-check-only baseline[%d] = %+v, want %+v", i, baselineTS[i], tc.wantTS[i])
+				}
+			}
+
+			// Verify planless TypeCheckOnlyPrograms works identically in ProgramComplete too.
+			for _, singleThreaded := range []bool{true, false} {
+				completeOnlyTS, _ := collect(t, tc.code, ProgramComplete, singleThreaded, nil)
+				if len(completeOnlyTS) != len(baselineTS) {
+					t.Fatalf("type-check-only ProgramComplete singleThreaded=%t: TS diagnostics = %+v, want %+v", singleThreaded, completeOnlyTS, baselineTS)
+				}
+				for i := range baselineTS {
+					if completeOnlyTS[i] != baselineTS[i] {
+						t.Fatalf("type-check-only ProgramComplete singleThreaded=%t: TS diagnostics[%d] = %+v, want %+v", singleThreaded, i, completeOnlyTS[i], baselineTS[i])
+					}
+				}
+			}
+
+			for _, mode := range []ProgramExecution{ProgramPhases, ProgramComplete} {
+				for _, singleThreaded := range []bool{true, false} {
+					gotTS, order := collect(t, tc.code, mode, singleThreaded, &selectiveCallRule)
+					if len(gotTS) != len(baselineTS) {
+						t.Fatalf("mode=%d singleThreaded=%t: TS diagnostics = %+v, want %+v", mode, singleThreaded, gotTS, baselineTS)
+					}
+					for i := range baselineTS {
+						if gotTS[i] != baselineTS[i] {
+							t.Fatalf("mode=%d singleThreaded=%t: TS diagnostics[%d] = %+v, want %+v", mode, singleThreaded, i, gotTS[i], baselineTS[i])
+						}
+					}
+					// Native reports must still be published before TypeScript diagnostics.
+					seenTS := false
+					seenNative := false
+					for _, name := range order {
+						if strings.HasPrefix(name, "TypeScript(") {
+							seenTS = true
+						} else {
+							if seenTS {
+								t.Fatalf("mode=%d singleThreaded=%t: native diagnostic %q published after TypeScript diagnostics: %v", mode, singleThreaded, name, order)
+							}
+							if name == tc.wantNativeRule {
+								seenNative = true
+							}
+						}
+					}
+					if !seenNative {
+						t.Fatalf("mode=%d singleThreaded=%t: expected native rule %q to run, order=%v", mode, singleThreaded, tc.wantNativeRule, order)
+					}
+				}
+			}
+		})
+	}
 }

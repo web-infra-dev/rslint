@@ -55,10 +55,11 @@ type PrepareLintPlanOptions struct {
 //     multiple RunLinter invocations (e.g. --fix re-lint passes) to aggregate.
 //
 // Thread-safety: Consumer.Report is invoked from multiple goroutines
-// concurrently — Phase 1 fans out per program AND per file shard within
-// each program (one worker per pool checker), Phase 2 (type-check) fans
-// out per program. Callers MUST make their handler safe for concurrent
-// calls (channel send, mutex-guarded slice append, sync.Map, etc.).
+// concurrently during native lint — linting fans out per program AND per file
+// shard within each program (one worker per pool checker). Type-check
+// diagnostics are collected concurrently and published serially after native
+// reports. Callers MUST make their handler safe for concurrent calls (channel
+// send, mutex-guarded slice append, sync.Map, etc.).
 type RunLinterOptions struct {
 	SingleThreaded bool
 	// Cwd is the working directory of the linting run, forwarded verbatim to

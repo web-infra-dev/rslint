@@ -343,8 +343,9 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 	//   - every file's diagnostics are emitted by a single task, so the
 	//     file-internal diagnostic order stays deterministic — the fixer's
 	//     tie-breaking and reporters rely on this;
-	//   - Phase 2 type-check visits files through the same association,
-	//     reusing the type caches warmed during lint.
+	//   - native lint visits files through the same checker association as
+	//     program-wide type checking, reusing the type caches warmed when
+	//     type-check runs first.
 	// The LSP project pool builds its file association dynamically on first
 	// GetChecker instead of precomputing index%N — with this loop's
 	// acquire/release probing, a fresh project pool associates every file
@@ -431,27 +432,30 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 	return result
 }
 
-// RunLinter runs all configured lint rules across the given programs in
-// parallel, then optionally collects program-level type-check diagnostics
-// aligned with `tsc --noEmit` semantics.
+// RunLinter optionally collects program-level type-check diagnostics aligned
+// with `tsc --noEmit` semantics and runs all configured lint rules across the
+// given programs in parallel.
 //
-// Phase 1 — lint rules: each Program is processed through the exact immutable
-// file/rule projection in opts.LintPlan.
-// Within a program, files are linted in parallel shards (one per pool
-// checker); diagnostics therefore arrive in nondeterministic cross-file
-// order and callers that print them should impose an explicit order.
-// When opts.LintPlan is nil, Phase 1 is skipped entirely — no work group is
-// created and no per-Program goroutines are spawned. This is how callers run a
-// pure type-check pass (--type-check-only) without paying lint-side setup cost.
+// Type-check phase (skipped when opts.TypeCheck is false): runs before native
+// lint rules acquire checkers on the same Program so rule-driven out-of-order
+// type queries cannot shift or suppress TypeScript diagnostics. The linter
+// asks each Program whether it can supply program-wide diagnostics and
+// schedules only that capability. Capable Programs aggregate diagnostics
+// through collectNoEmitDiagnostics, a helper that mirrors
+// compiler.GetDiagnosticsOfAnyProgram(file=nil) while enforcing `tsc --noEmit`
+// semantics regardless of whether the user's tsconfig sets noEmit. Type-check
+// is not constrained by the lint plan; it covers the full Program just like
+// tsc. Type-check diagnostics are buffered and published after native reports
+// in stable Program input order.
 //
-// Phase 2 — type-check (skipped when opts.TypeCheck is false): the linter asks
-// each Program whether it can supply program-wide diagnostics and schedules
-// only that capability. Capable Programs aggregate diagnostics through
-// collectNoEmitDiagnostics, a helper that
-// mirrors compiler.GetDiagnosticsOfAnyProgram(file=nil) but enforces
-// `tsc --noEmit` semantics regardless of whether the user's tsconfig sets
-// noEmit. Type-check is not constrained by the lint plan; it covers the full
-// Program just like tsc.
+// Native lint phase: each Program is processed through the exact immutable
+// file/rule projection in opts.LintPlan. Within a program, files are linted in
+// parallel shards (one per pool checker); diagnostics therefore arrive in
+// nondeterministic cross-file order and callers that print them should impose
+// an explicit order. When opts.LintPlan is nil, native lint is skipped
+// entirely — no work group is created and no per-Program goroutines are
+// spawned. This is how callers run a pure type-check pass (--type-check-only)
+// without paying lint-side setup cost.
 //
 // See RunLinterOptions for each field's zero-value semantics.
 func RunLinter(opts RunLinterOptions) (*LintResult, error) {
