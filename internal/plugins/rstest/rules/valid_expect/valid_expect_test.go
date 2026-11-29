@@ -653,6 +653,25 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			{
+				Code: `function Worker() { expect(p).resolves.toBe(1); } function isWorker(v: unknown) { return v instanceof Worker; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("works", next => { expect(p).resolves.toBe(1); setImmediate(next); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function readValue() { expect(p).resolves.toBe(1); return expect.poll(() => 42); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "matcherNotFound"},
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 		},
 	)
 }
@@ -693,6 +712,12 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 	}
 	b4.WriteString("  ]);\n});\n")
 
+	var b5 strings.Builder
+	b5.WriteString("let check: any;\n")
+	for i := range 400 {
+		fmt.Fprintf(&b5, "check = function () { expect(p).resolves.toBe(%d); };\ntest('c%d', check);\n", i, i)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
@@ -703,6 +728,7 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		{name: "many-const-bound", code: b2.String(), wantDiagSize: 0},
 		{name: "many-floating-array", code: b3.String(), wantDiagSize: 2000},
 		{name: "many-pure-floating-array", code: b4.String(), wantDiagSize: 500},
+		{name: "reused-callback-binding", code: b5.String(), wantDiagSize: 400},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {
@@ -774,6 +800,18 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},
+		{
+			name:         "source-only-poll-builder-return.ts",
+			code:         `function readValue() { expect(p).resolves.toBe(1); return expect.poll(() => 42); }`,
+			wantDiagSize: 2,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-poll-matcher-return.ts",
+			code:         `function readValue() { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe(42); }`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fileName := tspath.ResolvePath(root.Dir, tc.name)
@@ -824,8 +862,14 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			if len(diagnostics) != tc.wantDiagSize {
 				t.Fatalf("%s reported %d diagnostics; want %d", tc.name, len(diagnostics), tc.wantDiagSize)
 			}
-			if tc.wantDiagSize == 1 {
-				gotHasFix := len(diagnostics[0].Fixes()) > 0
+			if tc.wantDiagSize > 0 {
+				gotHasFix := false
+				for _, d := range diagnostics {
+					if len(d.Fixes()) > 0 {
+						gotHasFix = true
+						break
+					}
+				}
 				if gotHasFix != tc.wantHasFix {
 					t.Fatalf("%s hasFix = %v; want %v", tc.name, gotHasFix, tc.wantHasFix)
 				}

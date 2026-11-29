@@ -200,6 +200,11 @@ func TestRstestExpectCustomizationAnalysis(t *testing.T) {
 			{Code: `import * as r from '@rstest/core'; export let { register } = obj; register = r.expect.extend; probe();`, Errors: want("toBe=true toBeDefined=true equality=false")},
 			{Code: `import * as r from '@rstest/core'; export let api: any; api = r.expect; probe();`, Errors: want("toBe=true toBeDefined=true equality=true")},
 			{Code: `import * as r from '@rstest/core'; export function register() {} register = r.expect.extend as any; probe();`, Errors: want("toBe=true toBeDefined=true equality=false")},
+			{Code: `import * as r from '@rstest/core'; export const { expect: api = r.expect.addEqualityTesters } = r; probe();`, Errors: want("toBe=true toBeDefined=true equality=true")},
+			{Code: `import * as r from '@rstest/core'; let x: any = r.expect; x = r.expect.addEqualityTesters; export const y = x; probe();`, Errors: want("toBe=true toBeDefined=true equality=true")},
+			{Code: `import * as r from '@rstest/core'; const { ...local } = r.expect; local.extend = () => {}; let register = local.extend; const saved = register; register = saved; register({ toBeDefined() {} }); probe();`, Errors: want("toBe=false toBeDefined=false equality=false")},
+			{Code: `import * as r from '@rstest/core'; const noop = () => {}; const { ...local } = r.expect; local.extend = noop; let register = local.extend; const saved = register; register = saved; register({ toBeDefined() {} }); probe();`, Errors: want("toBe=false toBeDefined=false equality=false")},
+			{Code: `let r0: any, c: any, d: any, a: any, b: any; if (false) { r0 = c.foo; c = d; d = a; a = b; c = r0.foo; } c = expect; const { ...mock } = c; mock.extend = u; b = mock.extend; d = c; a = d; var u: any = a; u.extend({ toBe() {} }); probe();`, Errors: want("toBe=true toBeDefined=true equality=true")},
 		},
 	)
 }

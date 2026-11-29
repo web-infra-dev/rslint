@@ -450,17 +450,15 @@ func (analysis *RstestCallAnalysis) collectExpectCustomization() {
 }
 
 func (analysis *RstestCallAnalysis) markExpectConfigEscaped(kind expectConfigKind) {
-	if kind&(expectConfigExtend|expectConfigEquality) != 0 {
-		if kind&expectConfigExtend != 0 {
-			analysis.allExpectMatchersOverridden = true
-		}
-		if kind&expectConfigEquality != 0 {
-			analysis.hasCustomEqualityTesters = true
-		}
-		return
-	}
 	if kind&(expectConfigExpect|expectConfigReceiver|expectConfigReceiverArray) != 0 {
 		analysis.allExpectMatchersOverridden = true
+		analysis.hasCustomEqualityTesters = true
+		return
+	}
+	if kind&expectConfigExtend != 0 {
+		analysis.allExpectMatchersOverridden = true
+	}
+	if kind&expectConfigEquality != 0 {
 		analysis.hasCustomEqualityTesters = true
 	}
 }
@@ -810,84 +808,56 @@ func (analysis *RstestCallAnalysis) checkExpectConfigEscape(node *ast.Node, kind
 		return
 	}
 
+	isCallCallee := p.Kind == ast.KindCallExpression && p.AsCallExpression().Expression == outer
+	isAccessRecv := ast.IsAccessExpression(p) && p.Expression() == outer
+	isVarInit := p.Kind == ast.KindVariableDeclaration && p.AsVariableDeclaration().Initializer == outer
+	isTrackedAssign := p.Kind == ast.KindBinaryExpression && analysis.isTrackedLocalAssignment(p.AsBinaryExpression(), outer)
+
+	var escaped expectConfigKind
 	if kind&(expectConfigExtend|expectConfigEquality) != 0 {
 		// Safe uses of `expect.extend` / `expect.addEqualityTesters`:
 		// 1. Direct callee: `expect.extend(...)` / `ext(...)`
-		if p.Kind == ast.KindCallExpression && p.AsCallExpression().Expression == outer {
-			return
-		}
 		// 2. Simple non-exported local variable initializer: `const ext = expect.extend`
-		if p.Kind == ast.KindVariableDeclaration && p.AsVariableDeclaration().Initializer == outer &&
-			!isExportedVariableDeclaration(p) {
-			name := p.AsVariableDeclaration().Name()
-			if name != nil && name.Kind == ast.KindIdentifier {
-				return
-			}
-		}
 		// 3. Plain local variable overwrite/assignment: `ext = other`, `fn = expect.extend`
-		if p.Kind == ast.KindBinaryExpression && analysis.isTrackedLocalAssignment(p.AsBinaryExpression(), outer) {
-			return
+		safeExtend := isCallCallee || isTrackedAssign ||
+			(isVarInit && !isExportedVariableDeclaration(p) &&
+				p.AsVariableDeclaration().Name() != nil && p.AsVariableDeclaration().Name().Kind == ast.KindIdentifier)
+		if !safeExtend {
+			escaped |= kind & (expectConfigExtend | expectConfigEquality)
 		}
-		if kind&expectConfigExtend != 0 {
-			analysis.allExpectMatchersOverridden = true
-		}
-		if kind&expectConfigEquality != 0 {
-			analysis.hasCustomEqualityTesters = true
-		}
-		return
 	}
 
 	if kind&expectConfigExpect != 0 {
 		// Safe uses of `expect`:
 		// 1. Direct assertion call: `expect(...)`
-		if p.Kind == ast.KindCallExpression && p.AsCallExpression().Expression == outer {
-			return
-		}
 		// 2. Receiver of member access: `expect.toBe`, `expect.extend`, `expect[k]`
-		if ast.IsAccessExpression(p) && p.Expression() == outer {
-			return
-		}
 		// 3. Initializer of a local VariableDeclaration, or an exported
 		//    destructuring declaration whose individual bindings are checked
-		//    in the KindBindingElement visitor:
-		//    `const check = expect`, `const { extend } = expect`, `const { ...copy } = expect`
-		if p.Kind == ast.KindVariableDeclaration && p.AsVariableDeclaration().Initializer == outer &&
-			(!isExportedVariableDeclaration(p) || (p.AsVariableDeclaration().Name() != nil && p.AsVariableDeclaration().Name().Kind != ast.KindIdentifier)) {
-			return
-		}
+		//    in the KindBindingElement visitor
 		// 4. Plain local variable overwrite/assignment: `check = other`, `c = expect`
-		if p.Kind == ast.KindBinaryExpression && analysis.isTrackedLocalAssignment(p.AsBinaryExpression(), outer) {
-			return
+		safeExpect := isCallCallee || isAccessRecv || isTrackedAssign ||
+			(isVarInit && (!isExportedVariableDeclaration(p) || (p.AsVariableDeclaration().Name() != nil && p.AsVariableDeclaration().Name().Kind != ast.KindIdentifier)))
+		if !safeExpect {
+			escaped |= expectConfigExpect
 		}
-		analysis.allExpectMatchersOverridden = true
-		analysis.hasCustomEqualityTesters = true
-		return
 	}
 
 	if kind&(expectConfigReceiver|expectConfigReceiverArray) != 0 {
 		// Safe uses of an Rstest namespace/receiver or rest context array:
 		// 1. Receiver of member access: `r.test`, `r.expect`, `ctx.expect`, `args[0]`
-		if ast.IsAccessExpression(p) && p.Expression() == outer {
-			return
-		}
 		// 2. Initializer of a local VariableDeclaration, or an exported
 		//    destructuring declaration whose selected bindings are checked in
-		//    the KindBindingElement visitor:
-		//    `const { expect } = r`, `export const { test, describe } = r`, `const core = r`, `const [ctx] = args`
-		if p.Kind == ast.KindVariableDeclaration && p.AsVariableDeclaration().Initializer == outer &&
-			(!isExportedVariableDeclaration(p) || (p.AsVariableDeclaration().Name() != nil && p.AsVariableDeclaration().Name().Kind != ast.KindIdentifier)) {
-			return
-		}
+		//    the KindBindingElement visitor
 		// 3. Plain local variable overwrite/assignment: `core = other`, `c = r`, `c ??= r`
-		if p.Kind == ast.KindBinaryExpression && analysis.isTrackedLocalAssignment(p.AsBinaryExpression(), outer) {
-			return
+		safeReceiver := isAccessRecv || isTrackedAssign ||
+			(isVarInit && (!isExportedVariableDeclaration(p) || (p.AsVariableDeclaration().Name() != nil && p.AsVariableDeclaration().Name().Kind != ast.KindIdentifier)))
+		if !safeReceiver {
+			escaped |= kind & (expectConfigReceiver | expectConfigReceiverArray)
 		}
-		// Any other use (storing in an object/array, spreading `{ ...r }`,
-		// passing to a helper / `Object.assign` / `Reflect.get`, returning,
-		// destructuring assignment `({ expect } = r)`, default initializer, etc.)
-		// conservatively escapes.
-		analysis.allExpectMatchersOverridden = true
-		analysis.hasCustomEqualityTesters = true
+	}
+
+	if escaped != expectConfigNone {
+		analysis.markExpectConfigEscaped(escaped)
 		return
 	}
 
@@ -1515,7 +1485,7 @@ func statementListOf(parent *ast.Node) []*ast.Node {
 // shallow copy whose `propName` property is immediately overwritten to a pure
 // non-config value in the next statement before any other use of `copy`.
 func (analysis *RstestCallAnalysis) isShallowCopyPropKilled(recvExpr *ast.Node, propName string) bool {
-	if analysis.ctx.Refs == nil || recvExpr == nil || recvExpr.Kind != ast.KindIdentifier || analysis.sccQueueActive {
+	if analysis.ctx.Refs == nil || recvExpr == nil || recvExpr.Kind != ast.KindIdentifier {
 		return false
 	}
 	sym := resolveRstestRootSymbol(analysis.ctx, recvExpr)
@@ -1525,65 +1495,84 @@ func (analysis *RstestCallAnalysis) isShallowCopyPropKilled(recvExpr *ast.Node, 
 	if cached, ok := analysis.shallowCopyKilledProps[sym]; ok {
 		return cached[propName]
 	}
-	killed := map[string]bool{}
-	if analysis.shallowCopyKilledProps == nil {
-		analysis.shallowCopyKilledProps = map[*ast.Symbol]map[string]bool{}
-	}
-	analysis.shallowCopyKilledProps[sym] = killed
 
 	decl := sym.Declarations[0]
 	if decl == nil || decl.Kind != ast.KindBindingElement || decl.AsBindingElement().DotDotDotToken == nil || !isConstBindingElement(decl) {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
 	vd := internalUtils.EnclosingVariableDeclarationOfBindingElement(decl)
 	if vd == nil || decl.Parent != vd.Name() || vd.Parent == nil || vd.Parent.Kind != ast.KindVariableDeclarationList ||
 		vd.Parent.Parent == nil || vd.Parent.Parent.Kind != ast.KindVariableStatement {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
 	declList := vd.Parent.AsVariableDeclarationList()
 	if declList == nil || declList.Declarations == nil || len(declList.Declarations.Nodes) == 0 ||
 		declList.Declarations.Nodes[len(declList.Declarations.Nodes)-1] != vd {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
 	varStmt := vd.Parent.Parent
 	stmts, varIdx := analysis.statementIndexInParent(varStmt.Parent, varStmt)
 	if varIdx < 0 || varIdx+1 >= len(stmts) {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
 	killStmt := stmts[varIdx+1]
 	if killStmt == nil || killStmt.Kind != ast.KindExpressionStatement {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
 	expr := ast.SkipParentheses(killStmt.AsExpressionStatement().Expression)
 	if expr == nil || expr.Kind != ast.KindBinaryExpression {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
 	bin := expr.AsBinaryExpression()
 	if bin == nil || bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
 	lhs := ast.SkipParentheses(bin.Left)
 	if lhs == nil || !ast.IsAccessExpression(lhs) {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
 	obj := ast.SkipParentheses(lhs.Expression())
 	if obj == nil || obj.Kind != ast.KindIdentifier || obj.AsIdentifier().Text != sym.Name ||
 		resolveRstestRootSymbol(analysis.ctx, obj) != sym {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
 	pName, pKnown := internalUtils.AccessExpressionStaticName(lhs)
 	if !pKnown || (pName != "extend" && pName != "addEqualityTesters") {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
 	if !isPureNonCallingKillRHS(bin.Right) {
+		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
 	}
+	if analysis.sccQueueActive {
+		if rhsIdent := internalUtils.SkipAssertionsAndParens(bin.Right); rhsIdent != nil && rhsIdent.Kind == ast.KindIdentifier {
+			// Avoid starting a new symbol classification that could observe
+			// partially-converged `expectConfigAliases` during an active SCC queue.
+			return false
+		}
+	}
 	prevHit := analysis.sccHitActive
+	prevRecording := analysis.sccQueueRecording
 	analysis.sccHitActive = false
+	analysis.sccQueueRecording = false
 	rhsKind := analysis.expectConfigMember(bin.Right)
+	analysis.sccQueueRecording = prevRecording
 	rhsHitActive := analysis.sccHitActive
 	analysis.sccHitActive = prevHit || rhsHitActive
 	if rhsKind != expectConfigNone || rhsHitActive {
+		if !rhsHitActive {
+			analysis.cacheShallowCopyKilledProps(sym, nil)
+		}
 		return false
 	}
 	for _, ref := range analysis.ctx.Refs.References(sym) {
@@ -1594,18 +1583,32 @@ func (analysis *RstestCallAnalysis) isShallowCopyPropKilled(recvExpr *ast.Node, 
 			continue
 		}
 		if ref.Pos() < killStmt.End() {
+			analysis.cacheShallowCopyKilledProps(sym, nil)
 			return false
 		}
 		if ref.Parent != nil && ast.IsAccessExpression(ref.Parent) && ref.Parent.Expression() == ref {
 			if internalUtils.IsWriteReference(ref.Parent) {
+				analysis.cacheShallowCopyKilledProps(sym, nil)
 				return false
 			}
 		} else {
+			analysis.cacheShallowCopyKilledProps(sym, nil)
 			return false
 		}
 	}
-	killed[pName] = true
+	killed := map[string]bool{pName: true}
+	analysis.cacheShallowCopyKilledProps(sym, killed)
 	return killed[propName]
+}
+
+func (analysis *RstestCallAnalysis) cacheShallowCopyKilledProps(sym *ast.Symbol, killed map[string]bool) {
+	if analysis.shallowCopyKilledProps == nil {
+		analysis.shallowCopyKilledProps = map[*ast.Symbol]map[string]bool{}
+	}
+	if killed == nil {
+		killed = map[string]bool{}
+	}
+	analysis.shallowCopyKilledProps[sym] = killed
 }
 
 func (analysis *RstestCallAnalysis) destructuredExpectConfigMember(declaration *ast.Node) expectConfigKind {

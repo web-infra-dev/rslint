@@ -1070,6 +1070,61 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Aliased Jest test registrations, setImmediate-forwarded completion callbacks, and instanceof targets must not receive `async`; table tests still autofix.
+			{
+				Code: `import { test as spec } from "@jest/globals"; spec("works", next => { expect(p).resolves.toBe(1).then(() => next(), next); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `import { test as spec } from "@jest/globals"; function finish(next: any) { expect(p).resolves.toBe(1).then(() => next(), next); } spec("works", finish);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("works", next => { expect(p).resolves.toBe(1); setImmediate(next); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test.each([1])("works %i", n => { expect(Promise.resolve(n)).resolves.toBe(n); });`,
+				Output: []string{
+					`test.each([1])("works %i", async n => { await expect(Promise.resolve(n)).resolves.toBe(n); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "test.each`\n  a | b\n  ${1} | ${2}\n`('adds $a + $b', ({ a, b }, next) => { expect(Promise.resolve(a + b)).resolves.toBe(3); next(); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test.each([10])("waits %dms", delay => { setTimeout(() => work(), delay); expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				Output: []string{
+					`test.each([10])("waits %dms", async delay => { setTimeout(() => work(), delay); await expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function Worker() { expect(p).resolves.toBe(1); } function isWorker(v: unknown) { return v instanceof Worker; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function Worker() { expect(p).resolves.toBe(1); } const Alias = Worker; function isWorker(v: unknown) { return v instanceof Alias; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 		},
 	)
 }
