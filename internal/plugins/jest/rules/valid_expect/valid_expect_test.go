@@ -1119,17 +1119,185 @@ func TestValidExpectRule(t *testing.T) {
 			},
 			{
 				Code: `test.each([1])("rest callback", (...args: any[]) => { expect(Promise.resolve(args[0])).resolves.toBe(1); });`,
-				Output: []string{
-					`test.each([1])("rest callback", async (...args: any[]) => { await expect(Promise.resolve(args[0])).resolves.toBe(1); });`,
-				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
 			{
 				Code: `test.each([1])("defaulted callback", (x = 1) => { expect(Promise.resolve(x)).resolves.toBe(1); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("defaulted done callback under ES5 emit", (done = () => {}) => { expect(Promise.resolve(1)).resolves.toBe(1); setTimeout(() => done(), 0); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function verify(done = () => {}) { expect(Promise.resolve(1)).resolves.toBe(1); done(); } test("finishes", done => verify(done));`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const { describe } = require("@jest/globals"); describe("s", () => { expect(Promise.resolve(1)).resolves.toBe(1); test("passes", () => { expect(1).toBe(1); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const suite = describe; suite("s", () => { expect(Promise.resolve(1)).resolves.toBe(1); test("passes", () => { expect(1).toBe(1); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const check = expect; check(() => { expect(Promise.resolve(1)).resolves.toBe(1); }).not.toThrow();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const suite = { register() { expect(Promise.resolve(1)).resolves.toBe(1); test("p", () => { expect(1).toBe(1); }); } }; describe("suite", suite.register);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const service = { run() { expect(Promise.resolve(1)).resolves.toBe(1); } }; expect(service.run).not.toThrow();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function alwaysThrows() { expect(Promise.resolve(1)).resolves.toBe(1); throw new Error("boom"); } expect(() => alwaysThrows()).toThrow("boom");`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function getStatus(client: any) { expect(Promise.resolve(1)).resolves.toBe(1); return client.expect().resolves.status(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `import { expect as check } from "@jest/globals"; check.extend({ toComplete(value: unknown) { check(Promise.resolve(value)).resolves.toBe(value); return Promise.resolve({ pass: true, message: () => "" }); } });`,
 				Output: []string{
-					`test.each([1])("defaulted callback", async (x = 1) => { await expect(Promise.resolve(x)).resolves.toBe(1); });`,
+					`import { expect as check } from "@jest/globals"; check.extend({ async toComplete(value: unknown) { await check(Promise.resolve(value)).resolves.toBe(value); return Promise.resolve({ pass: true, message: () => "" }); } });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("t", () => { expect(Promise.resolve(1)).resolves.toBe(1); return new Promise(resolve => resolve(2)).then(v => v); });`,
+				Output: []string{
+					`test("t", async () => { await expect(Promise.resolve(1)).resolves.toBe(1); return new Promise(resolve => resolve(2)).then(v => v); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const log: string[] = []; function start() { expect(Promise.resolve(1)).resolves.toBe(1); return new Promise(resolve => { log.push("started"); resolve(42); }); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let raw = "{bad"; function run() { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.all([JSON.parse(raw)]); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const shared = Promise.resolve(42); function getShared(): Promise<number> { return shared; } function run() { expect(Promise.resolve(1)).resolves.toBe(1); return getShared(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `export {}; interface Promise<T> { then<R>(fn: (v: T) => R): R; } function makeBox(): Promise<number> { return { then: fn => fn(1) }; } const box = makeBox(); box.then(() => { expect(globalThis.Promise.resolve(1)).resolves.toBe(1); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let shouldThrow = true; const fw = require("@jest/globals"); fw.fit = (cb: () => void) => cb(); test("t", () => { expect(() => fw.fit(() => { expect(Promise.resolve(1)).resolves.toBe(1); if (shouldThrow) throw new Error("boom"); })).toThrow("boom"); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Strict modifier allowlist, destructuring defaults, native Promise type checks,
+			// expect.extend throws, Case 4 fresh-promise/statement/escape checks, and dynamic keys.
+			{
+				Code: `let shouldThrow = true; (test as any).runSync = (cb: () => void) => cb(); test("t", () => { expect(() => (test as any).runSync(() => { expect(Promise.resolve(1)).resolves.toBe(1); if (shouldThrow) throw new Error("boom"); })).toThrow("boom"); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let shouldThrow = true; const { fit = (cb: () => void) => cb() } = require("@jest/globals"); test("t", () => { expect(() => fit(() => { expect(Promise.resolve(1)).resolves.toBe(1); if (shouldThrow) throw new Error("boom"); })).toThrow("boom"); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `class SyncBox<T> { constructor(private v: T) {} then<R>(fn: (x: T) => R): R { return fn(this.v); } } const box = new SyncBox(1); box.then(() => { expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let maybe: Promise<number> | undefined = undefined; function getMaybe() { expect(Promise.resolve(1)).resolves.toBe(1); return maybe; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `expect.extend({ toMatchValue(received: unknown) { if (received == null) { throw new TypeError("null"); } expect(Promise.resolve(received)).resolves.toBe(received); return Promise.resolve({ pass: true, message: () => "" }); } });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let raw = "{bad"; function parseAndCheck() { const data = JSON.parse(raw); expect(Promise.resolve(data.id)).resolves.toBe(1); return Promise.resolve(data); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const log: string[] = []; function start() { expect(Promise.resolve(1)).resolves.toBe(1); log.push("started"); return Promise.resolve("done"); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const cached = Promise.resolve(42); function getCached() { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(cached); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function Worker() { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve({ ok: true }); } const registry = { Worker }; new registry.Worker();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let k: string = "toString"; function getTag() { expect(Promise.resolve(1)).resolves.toBe(1); return (expect(Promise.resolve(1)).resolves as any)[k](); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "matcherNotFound"},
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const check = expect; check.extend({ toComplete(value: unknown) { expect(Promise.resolve(value)).resolves.toBe(value); return Promise.resolve({ pass: true, message: () => "" }); } });`,
+				Output: []string{
+					`const check = expect; check.extend({ async toComplete(value: unknown) { await expect(Promise.resolve(value)).resolves.toBe(value); return Promise.resolve({ pass: true, message: () => "" }); } });`,
 				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},

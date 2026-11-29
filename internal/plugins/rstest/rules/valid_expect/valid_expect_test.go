@@ -730,6 +730,39 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: `import { expect, test } from "@rstest/core"; function runStep(step: () => void) { expect(Promise.resolve(1)).resolves.toBe(1); step(); } test.each([() => {}])("runs a step", runStep); test("propagates errors", () => { expect(() => runStep(() => { throw new Error("step failed"); })).toThrow("step failed"); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const worker = { start() { expect(p).resolves.toBe(1); } }; new Promise<void>(worker.start);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function alwaysThrows() { expect(p).resolves.toBe(1); throw new Error("boom"); } expect(() => alwaysThrows()).toThrow("boom");`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `import { test } from "@rstest/core"; function parse() { JSON.parse("{bad"); expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(1); } test("ctx.expect catches sync throw", ctx => { ctx.expect(parse).toThrow(SyntaxError); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `import.meta.rstest.test("meta", () => { expect(p).resolves.toBe(1); });`,
+				Output: []string{
+					`import.meta.rstest.test("meta", async () => { await expect(p).resolves.toBe(1); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `const schema: any = { catch(fallback: number) { return { fallback }; } }; function makeSchema() { expect(p).resolves.toBe(1); return schema.catch(0); }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
@@ -742,10 +775,16 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
-				Code: `const reading = { valueOf(): Promise<number> { return Promise.resolve(42); } }; function readValue() { expect(p).resolves.toBe(1); return reading.valueOf(); }`,
+				Code: `const reading = { valueOf(): Promise<number> { return Promise.resolve(42); } }; test("t", () => { expect(p).resolves.toBe(1); return reading.valueOf(); });`,
 				Output: []string{
-					`const reading = { valueOf(): Promise<number> { return Promise.resolve(42); } }; async function readValue() { await expect(p).resolves.toBe(1); return reading.valueOf(); }`,
+					`const reading = { valueOf(): Promise<number> { return Promise.resolve(42); } }; test("t", async () => { await expect(p).resolves.toBe(1); return reading.valueOf(); });`,
 				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let shouldThrow = true; const fw = require("@rstest/core"); fw.fit = (cb: () => void) => cb(); test("t", () => { expect(() => fw.fit(() => { expect(Promise.resolve(1)).resolves.toBe(1); if (shouldThrow) throw new Error("boom"); })).toThrow("boom"); });`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
@@ -880,6 +919,7 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		code         string
+		options      []any
 		wantDiagSize int
 		wantHasFix   bool
 	}{
@@ -912,85 +952,110 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 		},
 		{
 			name:         "source-only-poll-builder-return.ts",
-			code:         `function readValue() { expect(p).resolves.toBe(1); return expect.poll(() => 42); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return expect.poll(() => 42); });`,
 			wantDiagSize: 2,
 			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-poll-matcher-return.ts",
-			code:         `function readValue() { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe(42); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe(42); });`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},
 		{
 			name:         "source-only-poll-bind-return.ts",
-			code:         `function make() { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe.bind(null, 42); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe.bind(null, 42); });`,
 			wantDiagSize: 2,
 			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-poll-value-of-return.ts",
-			code:         `function readValue() { expect(p).resolves.toBe(1); return expect.poll(read).toBe(42).valueOf(); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return expect.poll(read).toBe(42).valueOf(); });`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},
 		{
 			name:         "source-only-poll-locale-string-return.ts",
-			code:         `function readLabel() { expect(p).resolves.toBe(1); return expect.poll(read).toBe.toLocaleString(); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return expect.poll(read).toBe.toLocaleString(); });`,
 			wantDiagSize: 2,
 			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-poll-fn-value-of-return.ts",
-			code:         `function readFn() { expect(p).resolves.toBe(1); return expect.poll(read).toBe.valueOf(); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return expect.poll(read).toBe.valueOf(); });`,
 			wantDiagSize: 2,
 			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-subclass-value-of-return.ts",
-			code:         `class Reading extends Promise<number> { valueOf() { return 42; } } function readValue() { expect(p).resolves.toBe(1); return Reading.resolve(42).then(x => x).valueOf(); }`,
+			code:         `class Reading extends Promise<number> { valueOf() { return 42; } } test("t", () => { expect(p).resolves.toBe(1); return Reading.resolve(42).then(x => x).valueOf(); });`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-promise-resolve-value-of.ts",
-			code:         `function readValue() { expect(p).resolves.toBe(1); return Promise.resolve(42).valueOf(); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return Promise.resolve(42).valueOf(); });`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},
 		{
 			name:         "source-only-spied-promise-resolve-value-of.ts",
-			code:         `const p = Promise.resolve(1); rs.spyOn(p, 'valueOf').mockReturnValue(42); function readValue() { expect(p).resolves.toBe(1); return Promise.resolve(p).valueOf(); }`,
+			code:         `const p = Promise.resolve(1); rs.spyOn(p, 'valueOf').mockReturnValue(42); test("t", () => { expect(p).resolves.toBe(1); return Promise.resolve(p).valueOf(); });`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-poll-to-string-call.ts",
-			code:         `function tag() { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe(42).toString.call(null); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe(42).toString.call(null); });`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-non-promise-catch-builder.ts",
-			code:         `function makeSchema() { expect(p).resolves.toBe(1); return schema.catch(0); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return schema.catch(0); });`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-non-expect-resolves-builder.ts",
-			code:         `function makeStub() { expect(p).resolves.toBe(1); return stub.resolves(42); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return stub.resolves(42); });`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-custom-promise-static-method.ts",
-			code:         `function readTag() { expect(p).resolves.toBe(1); return Promise.syncTag(); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return Promise.syncTag(); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-client-expect-method-return.ts",
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return client.expect().resolves.status(); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-new-promise-then-return.ts",
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return new Promise(resolve => resolve(2)).then(v => v); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-multi-stmt-standalone-helper.ts",
+			code:         `function start() { expect(p).resolves.toBe(1); return new Promise(resolve => { log.push("started"); resolve(42); }); }`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-global-assign-worker.ts",
+			code:         `function Worker() { return expect(p).resolves.toBe(1); } globalWorker = Worker;`,
+			options:      []any{map[string]any{"alwaysAwait": true}},
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
 		{
 			name:         "source-only-promise-all-value-of.ts",
-			code:         `function readValue() { expect(p).resolves.toBe(1); return Promise.all([42]).valueOf(); }`,
+			code:         `test("t", () => { expect(p).resolves.toBe(1); return Promise.all([42]).valueOf(); });`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},
@@ -1026,7 +1091,7 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 						Name:     valid_expect.ValidExpectRule.Name,
 						Severity: rule.SeverityError,
 						Run: func(ctx rule.RuleContext) rule.RuleListeners {
-							return valid_expect.ValidExpectRule.Run(ctx, nil)
+							return valid_expect.ValidExpectRule.Run(ctx, tc.options)
 						},
 					}}
 				},
