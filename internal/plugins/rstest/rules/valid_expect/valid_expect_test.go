@@ -740,6 +740,12 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		fmt.Fprintf(&b6, "register('r%d', ctx => { expect(p).resolves.toBe(%d); });\n", i, i)
 	}
 
+	var b7 strings.Builder
+	b7.WriteString("let run = test;\nconst base = run;\nrun = base.skipIf(false);\n")
+	for i := range 400 {
+		fmt.Fprintf(&b7, "{ const register = run.skipIf(false); register('g%d', ctx => { expect(p).resolves.toBe(%d); }); }\n", i, i)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
@@ -752,6 +758,7 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		{name: "many-pure-floating-array", code: b4.String(), wantDiagSize: 500},
 		{name: "reused-callback-binding", code: b5.String(), wantDiagSize: 400},
 		{name: "shared-registration-chain", code: b6.String(), wantDiagSize: 400},
+		{name: "cyclic-derived-runners", code: b7.String(), wantDiagSize: 400},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {
@@ -838,6 +845,24 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 		{
 			name:         "source-only-poll-bind-return.ts",
 			code:         `function make() { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe.bind(null, 42); }`,
+			wantDiagSize: 2,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-poll-value-of-return.ts",
+			code:         `function readValue() { expect(p).resolves.toBe(1); return expect.poll(read).toBe(42).valueOf(); }`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-poll-locale-string-return.ts",
+			code:         `function readLabel() { expect(p).resolves.toBe(1); return expect.poll(read).toBe.toLocaleString(); }`,
+			wantDiagSize: 2,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-poll-fn-value-of-return.ts",
+			code:         `function readFn() { expect(p).resolves.toBe(1); return expect.poll(read).toBe.valueOf(); }`,
 			wantDiagSize: 2,
 			wantHasFix:   false,
 		},
