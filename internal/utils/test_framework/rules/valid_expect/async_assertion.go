@@ -79,10 +79,10 @@ const (
 )
 
 type testOrHookCalleeInfo struct {
-	kind         testOrHookArgKind
-	hasTableCols bool
-	tableCols    int
-	isConcurrent bool
+	kind              testOrHookArgKind
+	hasTableCols      bool
+	tableCols         int
+	disablesTableDone bool
 }
 
 type tableRowsCacheEntry struct {
@@ -955,17 +955,42 @@ func isSafeTableRowsRef(ref *ast.Node) bool {
 				return true
 			}
 		}
-	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+	case ast.KindPropertyAccessExpression:
 		if p.Expression() == outer && !internalUtils.IsWriteReference(p) {
 			if name, ok := internalUtils.AccessExpressionStaticName(p); ok && name == "length" {
 				return true
+			}
+		}
+	case ast.KindElementAccessExpression:
+		if p.Expression() == outer && !internalUtils.IsWriteReference(p) {
+			if name, ok := internalUtils.AccessExpressionStaticName(p); ok && name == "length" {
+				return true
+			}
+			// Allow read-only numeric element indexing like `rows[0][0]` or
+			// `rows[0].length` while rejecting mutating accesses like
+			// `rows[0].push(...)`, `rows[0]['pop']()`, or `rows[0][0] = ...`.
+			pArg := internalUtils.SkipAssertionsAndParens(p.AsElementAccessExpression().ArgumentExpression)
+			elemOuter := internalUtils.OutermostTransparentExpression(p)
+			if pArg != nil && pArg.Kind == ast.KindNumericLiteral && elemOuter != nil && elemOuter.Parent != nil {
+				ep := elemOuter.Parent
+				if ep.Kind == ast.KindElementAccessExpression && ep.Expression() == elemOuter && !internalUtils.IsWriteReference(ep) {
+					epArg := internalUtils.SkipAssertionsAndParens(ep.AsElementAccessExpression().ArgumentExpression)
+					if epArg != nil && epArg.Kind == ast.KindNumericLiteral {
+						return true
+					}
+				}
+				if ast.IsAccessExpression(ep) && ep.Expression() == elemOuter && !internalUtils.IsWriteReference(ep) {
+					if name, ok := internalUtils.AccessExpressionStaticName(ep); ok && name == "length" {
+						return true
+					}
+				}
 			}
 		}
 	}
 	return false
 }
 
-func literalArrayTableRowCols(arr *ast.Node) (int, bool) {
+func (r *AsyncAssertionResolver) literalArrayTableRowCols(arr *ast.Node) (int, bool) {
 	if arr == nil || arr.Kind != ast.KindArrayLiteralExpression || arr.AsArrayLiteralExpression().Elements == nil {
 		return 0, false
 	}
@@ -973,13 +998,12 @@ func literalArrayTableRowCols(arr *ast.Node) (int, bool) {
 	if len(elems) == 0 {
 		return 0, false
 	}
-	firstIsArrayLiteral := false
-	if first := internalUtils.SkipAssertionsAndParens(elems[0]); first != nil && first.Kind == ast.KindArrayLiteralExpression {
-		firstIsArrayLiteral = true
-	}
-	minCols := 0
-	foundKnown := false
-	for i, el := range elems {
+	// Jest's `jest-each` treats a table as 2D only when `table.every(Array.isArray)`.
+	// If any element is a known non-array value (scalar, object, null, undefined,
+	// function), the entire table is normalized as 1D (1 argument per row).
+	minArrayCols := 0
+	foundArrayRow := false
+	for _, el := range elems {
 		if el == nil || el.Kind == ast.KindSpreadElement || el.Kind == ast.KindOmittedExpression {
 			continue
 		}
@@ -987,7 +1011,6 @@ func literalArrayTableRowCols(arr *ast.Node) (int, bool) {
 		if u == nil {
 			continue
 		}
-		var cols int
 		switch u.Kind {
 		case ast.KindArrayLiteralExpression:
 			rowElems := u.AsArrayLiteralExpression().Elements
@@ -1003,32 +1026,27 @@ func literalArrayTableRowCols(arr *ast.Node) (int, bool) {
 			if hasSpread {
 				continue
 			}
-			if rowElems == nil {
-				cols = 0
-			} else {
+			cols := 0
+			if rowElems != nil {
 				cols = len(rowElems.Nodes)
 			}
-			// In jest-each, a 1D table (when element 0 is not an array) wraps each
-			// element as a single row arg, so an empty `[]` after a spread or scalar
-			// still passes 1 arg unless element 0 is known to be an array literal.
-			if cols == 0 && i > 0 && !firstIsArrayLiteral {
-				cols = 1
+			if !foundArrayRow || cols < minArrayCols {
+				minArrayCols = cols
+				foundArrayRow = true
 			}
 		case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression,
 			ast.KindNumericLiteral, ast.KindBigIntLiteral,
 			ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
 			ast.KindObjectLiteralExpression, ast.KindRegularExpressionLiteral,
 			ast.KindPrefixUnaryExpression, ast.KindArrowFunction, ast.KindFunctionExpression:
-			cols = 1
-		default:
-			continue
-		}
-		if !foundKnown || cols < minCols {
-			minCols = cols
-			foundKnown = true
+			return 1, true
+		case ast.KindIdentifier:
+			if r.isUnshadowedGlobalIdent(u, "undefined") {
+				return 1, true
+			}
 		}
 	}
-	return minCols, foundKnown
+	return minArrayCols, foundArrayRow
 }
 
 func (r *AsyncAssertionResolver) literalTableRowCols(tableExpr *ast.Node) (int, bool) {
@@ -1052,7 +1070,7 @@ func (r *AsyncAssertionResolver) literalTableRowCols(tableExpr *ast.Node) (int, 
 		return 0, false
 	}
 	if arr.Kind == ast.KindArrayLiteralExpression {
-		return literalArrayTableRowCols(arr)
+		return r.literalArrayTableRowCols(arr)
 	}
 	if arr.Kind != ast.KindIdentifier || r == nil || r.refs == nil {
 		return 0, false
@@ -1079,7 +1097,7 @@ func (r *AsyncAssertionResolver) literalTableRowCols(tableExpr *ast.Node) (int, 
 				}
 			}
 			if allSafe {
-				entry.cols, entry.ok = literalArrayTableRowCols(init)
+				entry.cols, entry.ok = r.literalArrayTableRowCols(init)
 			}
 		}
 	}
@@ -1097,55 +1115,61 @@ func mergeTestOrHookCalleeInfo(a, b testOrHookCalleeInfo) testOrHookCalleeInfo {
 	if a.kind == testOrHookNone {
 		return b
 	}
-	isConcurrent := a.isConcurrent && b.isConcurrent
+	disablesTableDone := a.disablesTableDone && b.disablesTableDone
 	if a.kind == testOrHookRegular || b.kind == testOrHookRegular {
-		return testOrHookCalleeInfo{kind: testOrHookRegular, isConcurrent: isConcurrent}
+		return testOrHookCalleeInfo{kind: testOrHookRegular, disablesTableDone: disablesTableDone}
 	}
-	out := testOrHookCalleeInfo{kind: testOrHookTable, isConcurrent: isConcurrent}
-	if a.hasTableCols && b.hasTableCols {
-		out.hasTableCols = true
-		if a.tableCols < b.tableCols {
+	out := testOrHookCalleeInfo{kind: testOrHookTable, disablesTableDone: disablesTableDone}
+	if !disablesTableDone {
+		aHasCols := a.hasTableCols && !a.disablesTableDone
+		bHasCols := b.hasTableCols && !b.disablesTableDone
+		if aHasCols && bHasCols {
+			out.hasTableCols = true
+			if a.tableCols < b.tableCols {
+				out.tableCols = a.tableCols
+			} else {
+				out.tableCols = b.tableCols
+			}
+		} else if aHasCols {
+			out.hasTableCols = true
 			out.tableCols = a.tableCols
-		} else {
+		} else if bHasCols {
+			out.hasTableCols = true
 			out.tableCols = b.tableCols
 		}
-	} else if a.hasTableCols {
-		out.hasTableCols = true
-		out.tableCols = a.tableCols
-	} else if b.hasTableCols {
-		out.hasTableCols = true
-		out.tableCols = b.tableCols
 	}
 	return out
 }
 
-func applyTestOrHookModifiers(base testOrHookCalleeInfo, sawTable, hasTableCols bool, tableCols int, isConcurrent bool) testOrHookCalleeInfo {
+func applyTestOrHookModifiers(base testOrHookCalleeInfo, sawTable, hasTableCols bool, tableCols int, disablesTableDone bool) testOrHookCalleeInfo {
 	if base.kind == testOrHookNone {
 		return testOrHookCalleeInfo{}
 	}
 	out := testOrHookCalleeInfo{
-		kind:         base.kind,
-		isConcurrent: base.isConcurrent || isConcurrent,
+		kind:              base.kind,
+		disablesTableDone: base.disablesTableDone || disablesTableDone,
 	}
 	if sawTable || base.kind == testOrHookTable {
 		out.kind = testOrHookTable
-		if hasTableCols {
-			out.hasTableCols = true
-			out.tableCols = tableCols
-		} else if base.hasTableCols {
-			out.hasTableCols = true
-			out.tableCols = base.tableCols
+		if !out.disablesTableDone {
+			if hasTableCols {
+				out.hasTableCols = true
+				out.tableCols = tableCols
+			} else if base.hasTableCols {
+				out.hasTableCols = true
+				out.tableCols = base.tableCols
+			}
 		}
 	}
 	return out
 }
 
 type testOrHookSymEdge struct {
-	target       *ast.Symbol
-	sawTable     bool
-	hasTableCols bool
-	tableCols    int
-	isConcurrent bool
+	target            *ast.Symbol
+	sawTable          bool
+	hasTableCols      bool
+	tableCols         int
+	disablesTableDone bool
 }
 
 // collectTestOrHookExprInfo extracts immediate test/hook callee results and any
@@ -1164,11 +1188,12 @@ func (r *AsyncAssertionResolver) collectTestOrHookExprInfo(
 	sawTable := false
 	hasTableCols := false
 	tableCols := 0
-	isConcurrent := false
+	disablesTableDone := false
 	var pendingTableExpr *ast.Node
 	for cur != nil {
 		switch {
 		case ast.IsAccessExpression(cur):
+			obj := internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(cur))
 			if name, ok := internalUtils.AccessExpressionStaticName(cur); ok {
 				switch name {
 				case "each", "for":
@@ -1176,17 +1201,20 @@ func (r *AsyncAssertionResolver) collectTestOrHookExprInfo(
 					if !hasTableCols && pendingTableExpr != nil {
 						tableCols, hasTableCols = r.literalTableRowCols(pendingTableExpr)
 					}
-				case "concurrent":
-					isConcurrent = true
+				case "concurrent", "failing":
+					// Jest disables completion callbacks in `.concurrent.each` and
+					// `.failing.each` table wrappers (while keeping them on plain
+					// `test.concurrent` / `test.failing`).
+					disablesTableDone = true
 				}
-				if isTestOrHookName(name) {
+				if isTestOrHookName(name) && (obj == nil || obj.Kind != ast.KindRegularExpressionLiteral) {
 					base := testOrHookCalleeInfo{kind: testOrHookRegular}
-					*direct = mergeTestOrHookCalleeInfo(*direct, applyTestOrHookModifiers(base, sawTable, hasTableCols, tableCols, isConcurrent))
+					*direct = mergeTestOrHookCalleeInfo(*direct, applyTestOrHookModifiers(base, sawTable, hasTableCols, tableCols, disablesTableDone))
 					return
 				}
 			}
 			pendingTableExpr = nil
-			cur = internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(cur))
+			cur = obj
 		case cur.Kind == ast.KindCallExpression:
 			pendingTableExpr = cur
 			cur = internalUtils.SkipAssertionsAndParens(cur.AsCallExpression().Expression)
@@ -1202,9 +1230,9 @@ func (r *AsyncAssertionResolver) collectTestOrHookExprInfo(
 			var branchEdges []testOrHookSymEdge
 			r.collectTestOrHookExprInfo(cond.WhenTrue, &branchDirect, &branchEdges, depth+1)
 			r.collectTestOrHookExprInfo(cond.WhenFalse, &branchDirect, &branchEdges, depth+1)
-			*direct = mergeTestOrHookCalleeInfo(*direct, applyTestOrHookModifiers(branchDirect, sawTable, hasTableCols, tableCols, isConcurrent))
+			*direct = mergeTestOrHookCalleeInfo(*direct, applyTestOrHookModifiers(branchDirect, sawTable, hasTableCols, tableCols, disablesTableDone))
 			for _, e := range branchEdges {
-				*edges = append(*edges, mergeTestOrHookSymEdge(e, sawTable, hasTableCols, tableCols, isConcurrent))
+				*edges = append(*edges, mergeTestOrHookSymEdge(e, sawTable, hasTableCols, tableCols, disablesTableDone))
 			}
 			return
 		case cur.Kind == ast.KindBinaryExpression:
@@ -1213,17 +1241,19 @@ func (r *AsyncAssertionResolver) collectTestOrHookExprInfo(
 				return
 			}
 			switch bin.OperatorToken.Kind {
-			case ast.KindBarBarToken, ast.KindQuestionQuestionToken, ast.KindAmpersandAmpersandToken:
+			case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 				var branchDirect testOrHookCalleeInfo
 				var branchEdges []testOrHookSymEdge
 				r.collectTestOrHookExprInfo(bin.Left, &branchDirect, &branchEdges, depth+1)
 				r.collectTestOrHookExprInfo(bin.Right, &branchDirect, &branchEdges, depth+1)
-				*direct = mergeTestOrHookCalleeInfo(*direct, applyTestOrHookModifiers(branchDirect, sawTable, hasTableCols, tableCols, isConcurrent))
+				*direct = mergeTestOrHookCalleeInfo(*direct, applyTestOrHookModifiers(branchDirect, sawTable, hasTableCols, tableCols, disablesTableDone))
 				for _, e := range branchEdges {
-					*edges = append(*edges, mergeTestOrHookSymEdge(e, sawTable, hasTableCols, tableCols, isConcurrent))
+					*edges = append(*edges, mergeTestOrHookSymEdge(e, sawTable, hasTableCols, tableCols, disablesTableDone))
 				}
 				return
-			case ast.KindCommaToken:
+			case ast.KindAmpersandAmpersandToken, ast.KindCommaToken:
+				// In `(guard && runner)(...)`, a callable result can only come from
+				// the right-hand side (`guard` is only evaluated for truthiness).
 				pendingTableExpr = nil
 				cur = internalUtils.SkipAssertionsAndParens(bin.Right)
 				continue
@@ -1233,7 +1263,7 @@ func (r *AsyncAssertionResolver) collectTestOrHookExprInfo(
 			if r == nil {
 				if isTestOrHookName(cur.AsIdentifier().Text) {
 					base := testOrHookCalleeInfo{kind: testOrHookRegular}
-					*direct = mergeTestOrHookCalleeInfo(*direct, applyTestOrHookModifiers(base, sawTable, hasTableCols, tableCols, isConcurrent))
+					*direct = mergeTestOrHookCalleeInfo(*direct, applyTestOrHookModifiers(base, sawTable, hasTableCols, tableCols, disablesTableDone))
 				}
 				return
 			}
@@ -1241,16 +1271,16 @@ func (r *AsyncAssertionResolver) collectTestOrHookExprInfo(
 			if sym == nil || !r.hasSameFileRuntimeValueDecl(sym) {
 				if isTestOrHookName(cur.AsIdentifier().Text) {
 					base := testOrHookCalleeInfo{kind: testOrHookRegular}
-					*direct = mergeTestOrHookCalleeInfo(*direct, applyTestOrHookModifiers(base, sawTable, hasTableCols, tableCols, isConcurrent))
+					*direct = mergeTestOrHookCalleeInfo(*direct, applyTestOrHookModifiers(base, sawTable, hasTableCols, tableCols, disablesTableDone))
 				}
 				return
 			}
 			*edges = append(*edges, testOrHookSymEdge{
-				target:       sym,
-				sawTable:     sawTable,
-				hasTableCols: hasTableCols,
-				tableCols:    tableCols,
-				isConcurrent: isConcurrent,
+				target:            sym,
+				sawTable:          sawTable,
+				hasTableCols:      hasTableCols,
+				tableCols:         tableCols,
+				disablesTableDone: disablesTableDone,
 			})
 			return
 		default:
@@ -1259,26 +1289,28 @@ func (r *AsyncAssertionResolver) collectTestOrHookExprInfo(
 	}
 }
 
-func mergeTestOrHookSymEdge(inner testOrHookSymEdge, outerSawTable, outerHasCols bool, outerCols int, outerConcurrent bool) testOrHookSymEdge {
+func mergeTestOrHookSymEdge(inner testOrHookSymEdge, outerSawTable, outerHasCols bool, outerCols int, outerDisablesTableDone bool) testOrHookSymEdge {
 	out := testOrHookSymEdge{
-		target:       inner.target,
-		sawTable:     inner.sawTable || outerSawTable,
-		isConcurrent: inner.isConcurrent || outerConcurrent,
+		target:            inner.target,
+		sawTable:          inner.sawTable || outerSawTable,
+		disablesTableDone: inner.disablesTableDone || outerDisablesTableDone,
 	}
-	if outerHasCols {
-		out.hasTableCols = true
-		out.tableCols = outerCols
-	} else if inner.hasTableCols {
-		out.hasTableCols = true
-		out.tableCols = inner.tableCols
+	if !out.disablesTableDone {
+		if outerHasCols {
+			out.hasTableCols = true
+			out.tableCols = outerCols
+		} else if inner.hasTableCols {
+			out.hasTableCols = true
+			out.tableCols = inner.tableCols
+		}
 	}
 	return out
 }
 
 // classifyTestOrHookSym resolves and caches a same-file registration symbol via
-// Tarjan SCC so cyclic runner aliases (`let run = test; const base = run;
-// run = base.skipIf(false)`) scan each symbol's reference list at most once per
-// file (`O(V + E)`).
+// Tarjan SCC with per-member edge relaxation so cyclic runner aliases scan each
+// symbol's reference list at most once per file (`O(V + E)`) while keeping
+// distinct bindings like `const pairs = run.each(rows)` accurately classified.
 func (r *AsyncAssertionResolver) classifyTestOrHookSym(startSym *ast.Symbol) testOrHookCalleeInfo {
 	if r == nil || startSym == nil {
 		return testOrHookCalleeInfo{}
@@ -1380,36 +1412,81 @@ func (r *AsyncAssertionResolver) classifyTestOrHookSym(startSym *ast.Symbol) tes
 
 		if lowLink[u] == indices[u] {
 			var component []*ast.Symbol
-			var combined testOrHookCalleeInfo
+			inComp := make(map[*ast.Symbol]bool)
 			for len(stack) > 0 {
 				top := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
 				onStack[top] = false
 				component = append(component, top)
-				combined = mergeTestOrHookCalleeInfo(combined, directInfos[top])
+				inComp[top] = true
 				if top == u {
 					break
 				}
 			}
-			for _, m := range component {
+			if len(component) == 1 {
+				m := component[0]
+				val := directInfos[m]
+				var selfEdges []testOrHookSymEdge
 				for _, e := range directEdges[m] {
-					if targetInfo, ok := r.testOrHookCalleeCache[e.target]; ok {
-						combined = mergeTestOrHookCalleeInfo(combined, applyTestOrHookModifiers(targetInfo, e.sawTable, e.hasTableCols, e.tableCols, e.isConcurrent))
+					if e.target == m {
+						selfEdges = append(selfEdges, e)
+					} else if targetInfo, ok := r.testOrHookCalleeCache[e.target]; ok {
+						val = mergeTestOrHookCalleeInfo(val, applyTestOrHookModifiers(targetInfo, e.sawTable, e.hasTableCols, e.tableCols, e.disablesTableDone))
 					}
 				}
+				if val.kind != testOrHookNone && len(selfEdges) > 0 {
+					seed := val
+					for _, e := range selfEdges {
+						val = mergeTestOrHookCalleeInfo(val, applyTestOrHookModifiers(seed, e.sawTable, e.hasTableCols, e.tableCols, e.disablesTableDone))
+					}
+				}
+				r.testOrHookCalleeCache[m] = val
+				return
 			}
-			if combined.kind != testOrHookNone {
-				seed := combined
-				for _, m := range component {
-					for _, e := range directEdges[m] {
-						if _, ok := r.testOrHookCalleeCache[e.target]; !ok {
-							combined = mergeTestOrHookCalleeInfo(combined, applyTestOrHookModifiers(seed, e.sawTable, e.hasTableCols, e.tableCols, e.isConcurrent))
+			type revEdge struct {
+				dst  *ast.Symbol
+				edge testOrHookSymEdge
+			}
+			vals := make(map[*ast.Symbol]testOrHookCalleeInfo, len(component))
+			revEdges := make(map[*ast.Symbol][]revEdge, len(component))
+			queue := make([]*ast.Symbol, 0, len(component))
+			inQueue := make(map[*ast.Symbol]bool, len(component))
+			for _, m := range component {
+				v := directInfos[m]
+				for _, e := range directEdges[m] {
+					if inComp[e.target] {
+						revEdges[e.target] = append(revEdges[e.target], revEdge{dst: m, edge: e})
+					} else if targetInfo, ok := r.testOrHookCalleeCache[e.target]; ok {
+						v = mergeTestOrHookCalleeInfo(v, applyTestOrHookModifiers(targetInfo, e.sawTable, e.hasTableCols, e.tableCols, e.disablesTableDone))
+					}
+				}
+				vals[m] = v
+				if v.kind != testOrHookNone {
+					inQueue[m] = true
+					queue = append(queue, m)
+				}
+			}
+			updates := make(map[*ast.Symbol]int, len(component))
+			const maxUpdatesPerMember = 8
+			for len(queue) > 0 {
+				src := queue[0]
+				queue = queue[1:]
+				inQueue[src] = false
+				srcVal := vals[src]
+				for _, re := range revEdges[src] {
+					next := mergeTestOrHookCalleeInfo(vals[re.dst], applyTestOrHookModifiers(srcVal, re.edge.sawTable, re.edge.hasTableCols, re.edge.tableCols, re.edge.disablesTableDone))
+					if next != vals[re.dst] {
+						vals[re.dst] = next
+						updates[re.dst]++
+						if updates[re.dst] <= maxUpdatesPerMember && !inQueue[re.dst] {
+							inQueue[re.dst] = true
+							queue = append(queue, re.dst)
 						}
 					}
 				}
 			}
 			for _, m := range component {
-				r.testOrHookCalleeCache[m] = combined
+				r.testOrHookCalleeCache[m] = vals[m]
 			}
 		}
 	}
@@ -1425,7 +1502,7 @@ func (r *AsyncAssertionResolver) classifyTestOrHookCallee(expr *ast.Node) testOr
 	out := direct
 	for _, e := range edges {
 		targetInfo := r.classifyTestOrHookSym(e.target)
-		out = mergeTestOrHookCalleeInfo(out, applyTestOrHookModifiers(targetInfo, e.sawTable, e.hasTableCols, e.tableCols, e.isConcurrent))
+		out = mergeTestOrHookCalleeInfo(out, applyTestOrHookModifiers(targetInfo, e.sawTable, e.hasTableCols, e.tableCols, e.disablesTableDone))
 	}
 	return out
 }
@@ -1613,15 +1690,14 @@ func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsage 
 					calleeInfo := r.classifyTestOrHookCallbackArg(ref)
 					switch calleeInfo.kind {
 					case testOrHookRegular:
-						usage.flags |= fnSymUsedAsTestOrHookArg
-						if !calleeInfo.isConcurrent {
-							usage.flags |= fnSymUsedAsRegularTestOrHookArg
-						}
+						usage.flags |= fnSymUsedAsTestOrHookArg | fnSymUsedAsRegularTestOrHookArg
 					case testOrHookTable:
-						usage.flags |= fnSymUsedAsTestOrHookArg
-						if !calleeInfo.isConcurrent && calleeInfo.hasTableCols && (!usage.hasTableCols || calleeInfo.tableCols < usage.minTableCols) {
-							usage.hasTableCols = true
-							usage.minTableCols = calleeInfo.tableCols
+						if !calleeInfo.disablesTableDone {
+							usage.flags |= fnSymUsedAsTestOrHookArg
+							if calleeInfo.hasTableCols && (!usage.hasTableCols || calleeInfo.tableCols < usage.minTableCols) {
+								usage.hasTableCols = true
+								usage.minTableCols = calleeInfo.tableCols
+							}
 						}
 					}
 				}
@@ -1699,7 +1775,19 @@ func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsage 
 	return r.fnSymUsageCache[startSym]
 }
 
-func isRequireCallOfModules(node *ast.Node, mod1, mod2 string) bool {
+func (r *AsyncAssertionResolver) hasSymbolAssignmentWrite(sym *ast.Symbol) bool {
+	if r == nil || r.refs == nil || sym == nil {
+		return false
+	}
+	for _, ref := range r.refs.References(sym) {
+		if ref != nil && internalUtils.IsWriteReference(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *AsyncAssertionResolver) isRequireCallOfModules(node *ast.Node, mod1, mod2 string) bool {
 	u := internalUtils.SkipAssertionsAndParens(node)
 	if u == nil || u.Kind != ast.KindCallExpression {
 		return false
@@ -1708,8 +1796,7 @@ func isRequireCallOfModules(node *ast.Node, mod1, mod2 string) bool {
 	if call == nil || call.Arguments == nil || len(call.Arguments.Nodes) != 1 {
 		return false
 	}
-	callee := internalUtils.SkipAssertionsAndParens(call.Expression)
-	if callee == nil || callee.Kind != ast.KindIdentifier || callee.AsIdentifier().Text != "require" {
+	if !r.isUnshadowedGlobalIdent(call.Expression, "require") {
 		return false
 	}
 	arg := internalUtils.SkipAssertionsAndParens(call.Arguments.Nodes[0])
@@ -1727,7 +1814,7 @@ func (r *AsyncAssertionResolver) isNodeModuleNamespaceExpr(node *ast.Node, mod1,
 	if u == nil {
 		return false
 	}
-	if isRequireCallOfModules(u, mod1, mod2) {
+	if r.isRequireCallOfModules(u, mod1, mod2) {
 		return true
 	}
 	if mod1 == "process" {
@@ -1760,13 +1847,23 @@ func (r *AsyncAssertionResolver) isNodeModuleNamespaceExpr(node *ast.Node, mod1,
 					return true
 				}
 			}
+		case ast.KindImportSpecifier:
+			imp := testFramework.FindImportDeclaration(decl)
+			if imp != nil && imp.ModuleSpecifier != nil {
+				spec := imp.ModuleSpecifier.Text()
+				if (spec == mod1 || spec == mod2) && testFramework.ImportedSpecifierName(decl) == "default" {
+					return true
+				}
+			}
 		case ast.KindImportEqualsDeclaration:
 			if testFramework.IsImportEqualsOfModules(decl, []string{mod1, mod2}) {
 				return true
 			}
 		case ast.KindVariableDeclaration:
-			if vd := decl.AsVariableDeclaration(); vd != nil && isRequireCallOfModules(vd.Initializer, mod1, mod2) {
-				return true
+			if vd := decl.AsVariableDeclaration(); vd != nil && r.isRequireCallOfModules(vd.Initializer, mod1, mod2) {
+				if ast.IsVarConst(decl) || !r.hasSymbolAssignmentWrite(sym) {
+					return true
+				}
 			}
 		}
 	}
@@ -1817,7 +1914,9 @@ func (r *AsyncAssertionResolver) isNodeModuleMemberIdent(ident *ast.Node, mod1, 
 				continue
 			}
 			if name, ok := internalUtils.GetStaticPropertyName(propName); ok && matchesName(name) {
-				if r.isNodeModuleNamespaceExpr(decl.Parent.Parent.AsVariableDeclaration().Initializer, mod1, mod2) {
+				vd := decl.Parent.Parent
+				if r.isNodeModuleNamespaceExpr(vd.AsVariableDeclaration().Initializer, mod1, mod2) &&
+					(ast.IsVarConst(vd) || !r.hasSymbolAssignmentWrite(sym)) {
 					return true
 				}
 			}
@@ -1826,7 +1925,8 @@ func (r *AsyncAssertionResolver) isNodeModuleMemberIdent(ident *ast.Node, mod1, 
 				init := internalUtils.SkipAssertionsAndParens(vd.Initializer)
 				if init != nil && ast.IsAccessExpression(init) {
 					if name, ok := internalUtils.AccessExpressionStaticName(init); ok && matchesName(name) {
-						if r.isNodeModuleNamespaceExpr(internalUtils.AccessExpressionObject(init), mod1, mod2) {
+						if r.isNodeModuleNamespaceExpr(internalUtils.AccessExpressionObject(init), mod1, mod2) &&
+							(ast.IsVarConst(decl) || !r.hasSymbolAssignmentWrite(sym)) {
 							return true
 						}
 					}
@@ -1951,15 +2051,14 @@ func (r *AsyncAssertionResolver) isDoneCallbackFunction(fn *ast.Node) bool {
 			calleeInfo := r.classifyTestOrHookCallbackArg(fn)
 			switch calleeInfo.kind {
 			case testOrHookRegular:
-				usage.flags |= fnSymUsedAsTestOrHookArg
-				if !calleeInfo.isConcurrent {
-					usage.flags |= fnSymUsedAsRegularTestOrHookArg
-				}
+				usage.flags |= fnSymUsedAsTestOrHookArg | fnSymUsedAsRegularTestOrHookArg
 			case testOrHookTable:
-				usage.flags |= fnSymUsedAsTestOrHookArg
-				if !calleeInfo.isConcurrent && calleeInfo.hasTableCols {
-					usage.hasTableCols = true
-					usage.minTableCols = calleeInfo.tableCols
+				if !calleeInfo.disablesTableDone {
+					usage.flags |= fnSymUsedAsTestOrHookArg
+					if calleeInfo.hasTableCols {
+						usage.hasTableCols = true
+						usage.minTableCols = calleeInfo.tableCols
+					}
 				}
 			}
 		}
@@ -2074,21 +2173,6 @@ func (r *AsyncAssertionResolver) isLikelyAsyncReturnExpr(expr *ast.Node) bool {
 	if u == nil {
 		return true
 	}
-	// `promise.valueOf()` returns the same promise while `fn.valueOf()` returns
-	// the function, so unwrap trailing `.valueOf()` calls before classifying.
-	for u.Kind == ast.KindCallExpression {
-		callee := internalUtils.SkipAssertionsAndParens(u.AsCallExpression().Expression)
-		if callee != nil && ast.IsAccessExpression(callee) {
-			if outerName, ok := r.accessStaticNameThroughAssertions(callee); ok && outerName == "valueOf" {
-				u = internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(callee))
-				if u == nil {
-					return false
-				}
-				continue
-			}
-		}
-		break
-	}
 	if u.Kind == ast.KindAwaitExpression {
 		return true
 	}
@@ -2103,11 +2187,38 @@ func (r *AsyncAssertionResolver) isLikelyAsyncReturnExpr(expr *ast.Node) bool {
 		return true
 	}
 	if r != nil && r.typeChecker != nil {
-		if t := r.typeChecker.GetTypeAtLocation(u); t != nil && internalUtils.IsThenableType(r.typeChecker, u, t) {
-			return true
+		if t := r.typeChecker.GetTypeAtLocation(u); t != nil {
+			if internalUtils.IsThenableType(r.typeChecker, u, t) {
+				return true
+			}
+			if isNonVoidNonPromiseType(r.typeChecker, u, t) {
+				return false
+			}
 		}
 	}
 	if u.Kind == ast.KindCallExpression {
+		// Built-in `expect` assertion promises inherit `Object.prototype.valueOf`,
+		// which returns the same promise (`expect.poll(read).toBe(42).valueOf()`),
+		// whereas `expect.poll(read).toBe.valueOf()` returns the matcher function
+		// and custom Promise subclasses may override `valueOf()`. Only unwrap
+		// trailing `.valueOf()` here to test whether the receiver is an async
+		// `expect` assertion call.
+		for u.Kind == ast.KindCallExpression {
+			callee := internalUtils.SkipAssertionsAndParens(u.AsCallExpression().Expression)
+			if callee != nil && ast.IsAccessExpression(callee) {
+				if outerName, ok := r.accessStaticNameThroughAssertions(callee); ok && outerName == "valueOf" {
+					u = internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(callee))
+					if u == nil {
+						return false
+					}
+					continue
+				}
+			}
+			break
+		}
+		if u.Kind != ast.KindCallExpression {
+			return false
+		}
 		cur := internalUtils.SkipAssertionsAndParens(u.AsCallExpression().Expression)
 		if cur != nil && ast.IsAccessExpression(cur) {
 			if outerName, ok := r.accessStaticNameThroughAssertions(cur); ok {

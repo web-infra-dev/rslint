@@ -684,6 +684,15 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			{
+				Code: `const reading = { valueOf(): Promise<number> { return Promise.resolve(42); } }; function readValue() { expect(p).resolves.toBe(1); return reading.valueOf(); }`,
+				Output: []string{
+					`const reading = { valueOf(): Promise<number> { return Promise.resolve(42); } }; async function readValue() { await expect(p).resolves.toBe(1); return reading.valueOf(); }`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 		},
 	)
 }
@@ -864,6 +873,12 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			name:         "source-only-poll-fn-value-of-return.ts",
 			code:         `function readFn() { expect(p).resolves.toBe(1); return expect.poll(read).toBe.valueOf(); }`,
 			wantDiagSize: 2,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-subclass-value-of-return.ts",
+			code:         `class Reading extends Promise<number> { valueOf() { return 42; } } function readValue() { expect(p).resolves.toBe(1); return Reading.resolve(42).then(x => x).valueOf(); }`,
+			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
 		{
