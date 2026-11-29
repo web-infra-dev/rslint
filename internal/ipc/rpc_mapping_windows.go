@@ -5,7 +5,6 @@ package ipc
 import (
 	"errors"
 	"io"
-	"strconv"
 	"sync/atomic"
 	"unsafe"
 
@@ -18,14 +17,6 @@ type rpcMapping struct {
 	ringGoToNode  func()
 	closeDoorbell func()
 	unmap         func() error
-}
-
-func parseWinHandle(raw string) (windows.Handle, error) {
-	val, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil || val == 0 || uint64(uintptr(val)) != val {
-		return 0, errors.New("invalid Windows handle")
-	}
-	return windows.Handle(val), nil
 }
 
 func mapRpc(descriptor RpcMapping) (rpcMapping, error) {
@@ -54,15 +45,15 @@ func mapRpc(descriptor RpcMapping) (rpcMapping, error) {
 	if err != nil {
 		return rpcMapping{}, err
 	}
-	var shmHandle, nodeToGo, goToNode, closeEvent windows.Handle
-	var address uintptr
+	var nodeToGo, goToNode, closeEvent windows.Handle
+	var shm shmMapping
 	success := false
 	defer func() {
 		if success {
 			return
 		}
-		if address != 0 {
-			_ = windows.UnmapViewOfFile(address)
+		if shm.unmap != nil {
+			_ = shm.unmap()
 		}
 		if closeEvent != 0 {
 			_ = windows.CloseHandle(closeEvent)
@@ -76,16 +67,23 @@ func mapRpc(descriptor RpcMapping) (rpcMapping, error) {
 		_ = windows.CloseHandle(process)
 	}()
 
-	self := windows.CurrentProcess()
-	if err := windows.DuplicateHandle(process, shmSrc, self, &shmHandle, windows.FILE_MAP_WRITE, false, 0); err != nil {
+	shm, err = mapDuplicatedShm(process, shmSrc, RpcCapacity)
+	if err != nil {
 		return rpcMapping{}, err
 	}
-	defer windows.CloseHandle(shmHandle)
+	if err := shm.verifyCommittedReadWrite(); err != nil {
+		return rpcMapping{}, err
+	}
+	if atomic.LoadUint32((*uint32)(unsafe.Pointer(&shm.data[rpcGlobalMagicOff]))) != RpcMagic {
+		return rpcMapping{}, errors.New("invalid RPC shared memory magic")
+	}
 
-	if err := windows.DuplicateHandle(process, nodeToGoSrc, self, &nodeToGo, windows.SYNCHRONIZE|windows.EVENT_MODIFY_STATE, false, 0); err != nil {
+	nodeToGo, err = duplicateProcessHandle(process, nodeToGoSrc, windows.SYNCHRONIZE|windows.EVENT_MODIFY_STATE)
+	if err != nil {
 		return rpcMapping{}, err
 	}
-	if err := windows.DuplicateHandle(process, goToNodeSrc, self, &goToNode, windows.EVENT_MODIFY_STATE, false, 0); err != nil {
+	goToNode, err = duplicateProcessHandle(process, goToNodeSrc, windows.EVENT_MODIFY_STATE)
+	if err != nil {
 		return rpcMapping{}, err
 	}
 
@@ -94,20 +92,10 @@ func mapRpc(descriptor RpcMapping) (rpcMapping, error) {
 		return rpcMapping{}, err
 	}
 
-	address, err = windows.MapViewOfFile(shmHandle, windows.FILE_MAP_WRITE, 0, 0, RpcCapacity)
-	if err != nil {
-		return rpcMapping{}, err
-	}
-
-	data := unsafe.Slice((*byte)(unsafe.Pointer(address)), RpcCapacity)
-	if atomic.LoadUint32((*uint32)(unsafe.Pointer(&data[rpcGlobalMagicOff]))) != RpcMagic {
-		return rpcMapping{}, errors.New("invalid RPC shared memory magic")
-	}
-
 	success = true
 	waitHandles := []windows.Handle{nodeToGo, closeEvent, process}
 	return rpcMapping{
-		data: data,
+		data: shm.data,
 		waitDoorbell: func() error {
 			event, err := windows.WaitForMultipleObjects(waitHandles, false, windows.INFINITE)
 			if err != nil {
@@ -126,7 +114,7 @@ func mapRpc(descriptor RpcMapping) (rpcMapping, error) {
 		},
 		unmap: func() error {
 			_ = windows.SetEvent(closeEvent)
-			err := windows.UnmapViewOfFile(address)
+			err := shm.unmap()
 			_ = windows.CloseHandle(closeEvent)
 			_ = windows.CloseHandle(goToNode)
 			_ = windows.CloseHandle(nodeToGo)

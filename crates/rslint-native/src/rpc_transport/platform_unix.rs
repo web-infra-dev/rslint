@@ -1,19 +1,12 @@
 //! Unix (Linux/macOS) shared-memory and anonymous socketpair doorbell backend.
-// cspell:words munmap syscall memfd CLOEXEC CREAT RDWR fcntl SETFD ftruncate NOSIGPIPE DONTWAIT NOSIGNAL POLLIN POLLHUP POLLERR POLLNVAL PSHMNAMLEN nonblock GETFL SETFL NONBLOCK setsockopt socklen rsrpc socketpair pfds pollfd revents wakeup
+// cspell:words CLOEXEC ftruncate fcntl NOSIGPIPE DONTWAIT NOSIGNAL POLLIN POLLHUP POLLERR POLLNVAL nonblock GETFL SETFL NONBLOCK setsockopt socklen rsrpc socketpair pfds pollfd revents wakeup
 
 use super::DoorbellEvent;
 use crate::rpc_transport::protocol::{Layout, RpcMapping, GLOBAL_MAGIC_OFFSET, RPC_MAGIC};
+use crate::shm::{unix::set_cloexec, ShmBacking, ShmCommit, ShmProt, ShmSection, ShmView};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
-
-fn set_cloexec(fd: libc::c_int) -> io::Result<()> {
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
 
 fn set_nonblock(fd: libc::c_int) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -49,50 +42,6 @@ fn set_nosigpipe(_fd: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-fn create_shm_fd() -> io::Result<OwnedFd> {
-    #[cfg(target_os = "linux")]
-    let raw = unsafe {
-        libc::syscall(
-            libc::SYS_memfd_create,
-            c"rslint-rpc".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        ) as i32
-    };
-    #[cfg(not(target_os = "linux"))]
-    let raw = {
-        use std::ffi::CString;
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        // Keep well below macOS PSHMNAMLEN (31 bytes) and distinct from MemoryArena.
-        let name = CString::new(format!(
-            "/rsrpc-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ))
-        .unwrap();
-        let fd = unsafe {
-            libc::shm_open(
-                name.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-                0o600,
-            )
-        };
-        if fd >= 0 && unsafe { libc::shm_unlink(name.as_ptr()) } != 0 {
-            let error = io::Error::last_os_error();
-            unsafe {
-                libc::close(fd);
-            }
-            return Err(error);
-        }
-        fd
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    set_cloexec(fd.as_raw_fd())?;
-    Ok(fd)
-}
-
 fn create_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1 as libc::c_int; 2];
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
@@ -123,26 +72,26 @@ fn create_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 
 /// Created before spawn so the child inherits the anonymous SHM fd and one
 /// end of the anonymous Unix socketpair. Zero bytes are allocated until
-/// `configure()` runs lazily when a plugin host is actually created.
+/// `configure()` runs lazily when a typed plugin task is dispatched.
 pub struct Backing {
-    shm_fd: OwnedFd,
+    shm: ShmBacking,
     parent_sock: OwnedFd,
     child_sock: Option<OwnedFd>,
 }
 
 impl Backing {
     pub fn new() -> io::Result<Self> {
-        let shm_fd = create_shm_fd()?;
+        let shm = ShmBacking::new(c"rsrpc")?;
         let (parent_sock, child_sock) = create_socketpair()?;
         Ok(Self {
-            shm_fd,
+            shm,
             parent_sock,
             child_sock: Some(child_sock),
         })
     }
 
     pub fn fd(&self) -> Option<i32> {
-        Some(self.shm_fd.as_raw_fd())
+        self.shm.fd()
     }
 
     pub fn doorbell_fd(&self) -> Option<i32> {
@@ -156,47 +105,18 @@ impl Backing {
     }
 
     pub fn configure(self, layout: Layout, _peer_pid: Option<u32>) -> io::Result<Mapping> {
-        let raw = self.shm_fd.as_raw_fd();
-        let length = libc::off_t::try_from(layout.capacity)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        if unsafe { libc::ftruncate(raw, length) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        #[cfg(target_os = "linux")]
-        if unsafe {
-            libc::fcntl(
-                raw,
-                libc::F_ADD_SEALS,
-                libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let section = self.shm.into_section(layout.capacity, ShmCommit::Eager)?;
         let (wake_read, wake_write) = create_wake_pipe()?;
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                layout.capacity,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                raw,
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let base: *mut u8 = base.cast();
+        let view = section.map_view(layout.capacity, ShmProt::ReadWrite)?;
         // ftruncate from 0 zero-initializes all pages; stamp magic before Go maps.
         unsafe {
-            AtomicU32::from_ptr(base.add(GLOBAL_MAGIC_OFFSET).cast())
+            AtomicU32::from_ptr(view.as_ptr().add(GLOBAL_MAGIC_OFFSET).cast())
                 .store(RPC_MAGIC, Ordering::Release);
         }
         Ok(Mapping {
-            base,
+            view,
+            section,
             layout,
-            shm_fd: self.shm_fd,
             parent_sock: self.parent_sock,
             wake_read,
             wake_write,
@@ -205,9 +125,10 @@ impl Backing {
 }
 
 pub struct Mapping {
-    base: *mut u8,
+    // Drop mapped view before closing backing section fd and doorbell handles.
+    view: ShmView,
+    section: ShmSection,
     layout: Layout,
-    shm_fd: OwnedFd,
     parent_sock: OwnedFd,
     wake_read: OwnedFd,
     wake_write: OwnedFd,
@@ -215,7 +136,7 @@ pub struct Mapping {
 
 impl Mapping {
     pub fn base(&self) -> *mut u8 {
-        self.base
+        self.view.as_ptr()
     }
 
     pub fn layout(&self) -> Layout {
@@ -229,7 +150,7 @@ impl Mapping {
     ) -> RpcMapping {
         RpcMapping {
             version: self.layout.version,
-            fd: inherited_fd.or(Some(self.shm_fd.as_raw_fd())),
+            fd: inherited_fd.or_else(|| self.section.fd()),
             doorbell_fd: inherited_doorbell_fd,
             handle: None,
             node_to_go_event: None,
@@ -339,13 +260,5 @@ impl Mapping {
         let mut backing = Backing::new()?;
         let child = backing.child_sock.take().unwrap();
         Ok((backing, child))
-    }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.base.cast(), self.layout.capacity);
-        }
     }
 }
