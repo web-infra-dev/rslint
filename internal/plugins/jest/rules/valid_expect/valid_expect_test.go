@@ -1383,6 +1383,111 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// createRequire Node timers, pre-reassignment timer capture, afterAll timer clearing, Array.of tables, 10-step alias narrowing cycle, and mixed 1D tables with const/void/spread.
+			{
+				Code: `import { createRequire } from "node:module"; const require = createRequire(import.meta.url); const timers = require("node:timers"); test.each(dynamicRows)("t", (n, finish) => { expect(Promise.resolve(n)).resolves.toBe(n); timers.setImmediate(finish); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let timers: any = require("node:timers"); const { setImmediate: schedule } = timers; timers = timers.promises; test.each(dynamicRows)("t", (n, finish) => { expect(Promise.resolve(n)).resolves.toBe(n); schedule(finish); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let timers: any = require("node:timers"); test.each(dynamicRows)("t", (n, finish) => { expect(Promise.resolve(n)).resolves.toBe(n); timers.setImmediate(finish); }); afterAll(() => { timers = null; });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const runner = parallel ? test.concurrent.each([[1]]) : test.each(Array.of(1, 2)); runner("t", (n, finish) => { expect(Promise.resolve(n)).resolves.toBe(n); if (typeof finish === "function") fs.access("f", finish); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let selected: any = test.each([[1, 2]]); let hub: any = test.each([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]); let run: any = selected; run = test; let narrow: any = selected; narrow = test.each([[1]]); const late = narrow; hub = late; hub = run.each([[1, 2, 3, 4, 5, 6, 7, 8, 9]]); hub = run.each([[1, 2, 3, 4, 5, 6, 7, 8]]); hub = run.each([[1, 2, 3, 4, 5, 6, 7]]); hub = run.each([[1, 2, 3, 4, 5, 6]]); hub = run.each([[1, 2, 3, 4, 5]]); hub = run.each([[1, 2, 3, 4]]); hub = run.each([[1, 2, 3]]); hub = run.each([[1, 2]]); hub = late; selected = hub; selected("reads a file", (id: number, finish: any) => { expect(Promise.resolve(id)).resolves.toBe(id); fs.access("f", finish); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const missing = null; test.each([missing, []])("t", v => { expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				Output: []string{
+					`const missing = null; test.each([missing, []])("t", async v => { await expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test.each([void 0, []])("t", v => { expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				Output: []string{
+					`test.each([void 0, []])("t", async v => { await expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const extra = [null]; test.each([...extra, []])("t", v => { expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				Output: []string{
+					`const extra = [null]; test.each([...extra, []])("t", async v => { await expect(Promise.resolve(1)).resolves.toBe(1); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Shallow-spread mutation escape, depth-truncated table cache poisoning, no-op/restored timer writes, and Array.of() row elements.
+			{
+				Code: `const missing = null; const rows = [[1, 2], missing]; test.each([...[...rows]])("first", x => { expect(Promise.resolve(x)).resolves.toBe(x); }); test.each(rows)("second", (a, b) => { expect(Promise.resolve(a)).resolves.toBe(a); });`,
+				Output: []string{
+					`const missing = null; const rows = [[1, 2], missing]; test.each([...[...rows]])("first", async x => { await expect(Promise.resolve(x)).resolves.toBe(x); }); test.each(rows)("second", (a, b) => { expect(Promise.resolve(a)).resolves.toBe(a); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let timers: any = require("node:timers"); timers ??= require("node:timers/promises"); test.each(dynamicRows)("t", (n, finish) => { expect(Promise.resolve(n)).resolves.toBe(n); timers.setImmediate(finish); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let timers: any = require("node:timers"); timers = timers.promises; timers = require("node:timers"); test.each(dynamicRows)("t", (n, finish) => { expect(Promise.resolve(n)).resolves.toBe(n); timers.setImmediate(finish); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test.each([Array.of(1), [1, 2]])("row", (a, b) => { expect(Promise.resolve(a)).resolves.toBe(a); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const missing = null; const rows = [[1, 2], missing]; test.each([...[...rows]])("nested", (a, b) => { expect(Promise.resolve(a)).resolves.toBe(a); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let timers: any = require("node:timers"); obj?.foo(timers = timers.promises); test.each(dynamicRows)("t", (n, finish) => { expect(Promise.resolve(n)).resolves.toBe(n); timers.setImmediate(finish); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `let timers: any = require("node:timers"); ({ a = (timers = timers.promises) } = obj); test.each(dynamicRows)("t", (n, finish) => { expect(Promise.resolve(n)).resolves.toBe(n); timers.setImmediate(finish); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 		},
 	)
 }

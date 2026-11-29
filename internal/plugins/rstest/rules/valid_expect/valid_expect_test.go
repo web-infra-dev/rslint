@@ -755,6 +755,12 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		fmt.Fprintf(&b7, "{ const register = run.skipIf(false); register('g%d', ctx => { expect(p).resolves.toBe(%d); }); }\n", i, i)
 	}
 
+	var b8 strings.Builder
+	b8.WriteString("let timers: any = require('node:timers');\n")
+	for i := range 400 {
+		fmt.Fprintf(&b8, "test('t%d', finish => { expect(p).resolves.toBe(%d); timers.setImmediate(finish); });\n", i, i)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
@@ -768,6 +774,7 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		{name: "reused-callback-binding", code: b5.String(), wantDiagSize: 400},
 		{name: "shared-registration-chain", code: b6.String(), wantDiagSize: 400},
 		{name: "cyclic-derived-runners", code: b7.String(), wantDiagSize: 400},
+		{name: "shared-let-timers", code: b8.String(), wantDiagSize: 400},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {
@@ -880,6 +887,18 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `class Reading extends Promise<number> { valueOf() { return 42; } } function readValue() { expect(p).resolves.toBe(1); return Reading.resolve(42).then(x => x).valueOf(); }`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-promise-resolve-value-of.ts",
+			code:         `function readValue() { expect(p).resolves.toBe(1); return Promise.resolve(42).valueOf(); }`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-promise-all-value-of.ts",
+			code:         `function readValue() { expect(p).resolves.toBe(1); return Promise.all([42]).valueOf(); }`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
 		},
 		{
 			name:         "source-only-named-fn-expr-instanceof.ts",
