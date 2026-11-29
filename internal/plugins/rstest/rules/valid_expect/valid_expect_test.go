@@ -660,7 +660,10 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
-				Code: `test("works", next => { expect(p).resolves.toBe(1); setImmediate(next); });`,
+				Code: `const rows = [1, 2].map(n => n); test.each(rows)("checks %i", value => { if (typeof value === "function") throw new Error("Expected a number"); expect(value).toBeGreaterThan(0); expect(p).resolves.toBe(1); });`,
+				Output: []string{
+					`const rows = [1, 2].map(n => n); test.each(rows)("checks %i", async value => { if (typeof value === "function") throw new Error("Expected a number"); expect(value).toBeGreaterThan(0); await expect(p).resolves.toBe(1); });`,
+				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
@@ -680,6 +683,60 @@ func TestValidExpectRule(t *testing.T) {
 			},
 			{
 				Code: `function Worker() { expect(p).resolves.toBe(1); } Reflect.construct(Worker, []);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const suite = { run(done: any) { expect(p).resolves.toBe(1).then(() => done(), done); } };`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function Worker() { expect(p).resolves.toBe(1); } const Bound = Worker.bind(null); new Bound();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function Worker() { expect(p).resolves.toBe(1); } expect({}).not.toBeInstanceOf(Worker);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const p2 = new Promise<void>(() => { expect(p).resolves.toBe(1); throw new Error("sync boom"); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `expect(() => { expect(p).resolves.toBe(1); throw new Error("boom"); }).toThrow("boom");`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function failSync(flag = true) { if (flag) throw new Error("boom"); } expect.soft(() => { expect(p).resolves.toBe(1); failSync(); }).toThrow("boom");`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `import { expect as check } from "@rstest/core"; const expect: any = () => ({ resolves: () => ({ ok: true }) }); function run() { check(Promise.resolve(1)).resolves.toBe(1); return expect(1).resolves(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const schema: any = { catch(fallback: number) { return { fallback }; } }; function makeSchema() { expect(p).resolves.toBe(1); return schema.catch(0); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const stub: any = { resolves(v: number) { return { value: v }; } }; function makeStub() { expect(p).resolves.toBe(1); return stub.resolves(42); }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
@@ -904,6 +961,30 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 		{
 			name:         "source-only-spied-promise-resolve-value-of.ts",
 			code:         `const p = Promise.resolve(1); rs.spyOn(p, 'valueOf').mockReturnValue(42); function readValue() { expect(p).resolves.toBe(1); return Promise.resolve(p).valueOf(); }`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-poll-to-string-call.ts",
+			code:         `function tag() { expect(p).resolves.toBe(1); return expect.poll(() => 42).toBe(42).toString.call(null); }`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-non-promise-catch-builder.ts",
+			code:         `function makeSchema() { expect(p).resolves.toBe(1); return schema.catch(0); }`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-non-expect-resolves-builder.ts",
+			code:         `function makeStub() { expect(p).resolves.toBe(1); return stub.resolves(42); }`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-custom-promise-static-method.ts",
+			code:         `function readTag() { expect(p).resolves.toBe(1); return Promise.syncTag(); }`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
