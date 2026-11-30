@@ -53,11 +53,16 @@ func (p *apiGenerationProvider) PlanGeneration(ctx context.Context, snapshot lin
 		return plan, err
 	}
 	if snapshot.Empty() && p.initial != nil && p.loads != nil {
-		loads, err := p.loads(ctx)
+		loadsFn := p.loads
+		p.loads = nil
+		loads, err := loadsFn(ctx)
 		if err != nil {
 			return plan, err
 		}
-		plan.Loads = loads
+		if len(loads) > 0 {
+			p.initial = nil
+			plan.Loads = loads
+		}
 	}
 	if len(plan.Loads) == 0 {
 		plan.Loads = []linter.GenerationLoad{{Acquire: func(ctx context.Context) (linter.Generation, linter.ReleaseFunc, error) {

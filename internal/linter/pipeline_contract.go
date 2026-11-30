@@ -96,13 +96,16 @@ type GenerationPlan struct {
 	SingleThreaded bool
 }
 
-// GenerationLoad acquires one complete binding under the core's shard budget.
-// Counts are hints only; they never change roots, dependencies or checker pools.
-// Release ends this observation's ownership or borrow, not an owner's cache.
+// GenerationLoad acquires one complete binding under the core's shard and
+// resident-memory budgets. Counts are structural scheduling hints only (with
+// CheckerCount == 0 denoting checker-free/untyped bindings); they never change
+// roots, dependencies or checker pools. Release ends this observation's
+// ownership or borrow, not an owner's cache.
 type GenerationLoad struct {
-	TargetCount  int
-	CheckerCount int
-	Acquire      func(context.Context) (Generation, ReleaseFunc, error)
+	TargetCount   int
+	RootFileCount int
+	CheckerCount  int
+	Acquire       func(context.Context) (Generation, ReleaseFunc, error)
 }
 
 // GenerationLoadError identifies acquisition failures for presentation;

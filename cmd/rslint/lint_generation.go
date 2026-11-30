@@ -63,15 +63,20 @@ func (p *cliGenerationProvider) PlanGeneration(ctx context.Context, snapshot lin
 		return plan, err
 	}
 	if snapshot.Empty() && p.initial != nil && p.loads != nil {
-		loads, fsys, err := p.loads(ctx)
+		loadsFn := p.loads
+		p.loads = nil
+		loads, fsys, err := loadsFn(ctx)
 		if err != nil {
 			return plan, err
 		}
-		plan.Loads = lintLoader.GenerationLoads(loads, fsys, func(binding loader.LoadResult, fsys vfs.FS) linter.Generation {
-			generation := p.generation(binding, fsys)
-			generation.Target.TypeCheckPaths = p.typeCheckPaths
-			return generation
-		})
+		if len(loads) > 0 {
+			p.initial = nil
+			plan.Loads = lintLoader.GenerationLoads(loads, fsys, func(binding loader.LoadResult, fsys vfs.FS) linter.Generation {
+				generation := p.generation(binding, fsys)
+				generation.Target.TypeCheckPaths = p.typeCheckPaths
+				return generation
+			})
+		}
 	}
 	if len(plan.Loads) == 0 {
 		plan.Loads = []linter.GenerationLoad{{Acquire: func(ctx context.Context) (linter.Generation, linter.ReleaseFunc, error) {

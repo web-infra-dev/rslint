@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
 
 // derivedCache belongs to one immutable source generation. Loader-assembled
@@ -19,6 +20,10 @@ type derivedCache struct {
 	mu             sync.Mutex
 	values         map[any]*derivedValue
 	isolatedDeclMu sync.RWMutex
+
+	defaultLibOnce     sync.Once
+	defaultLibPaths    map[tspath.Path]struct{}
+	nonDefaultLibCount atomic.Int32 // 0 = unset; stores count + 1
 
 	// resolvedModuleFiles lazily caches individual GetSourceFileForResolvedModule
 	// spellings that miss the compiler's canonical tspath.Path lookup (such as

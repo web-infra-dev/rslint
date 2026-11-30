@@ -105,7 +105,7 @@ func NewParseCache() *ParseCache {
 
 // NewWeakParseCache shares ASTs while Programs still own them, without keeping
 // completed Programs' sources alive during an overlapping load/execute pass.
-// Source text snapshots remain strong and immutable for the entire request.
+// Source text snapshots remain strong and immutable until explicitly invalidated.
 func NewWeakParseCache() *ParseCache {
 	return newParseCache(true)
 }
