@@ -96,6 +96,9 @@ func Checker_getTypeOfExpression(recv *checker.Checker, node *ast.Node) *checker
 //go:linkname Checker_getResolvedSignature github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getResolvedSignature
 func Checker_getResolvedSignature(recv *checker.Checker, node *ast.Node, candidatesOutArray *[]*checker.Signature, checkMode checker.CheckMode) *checker.Signature
 
+//go:linkname Checker_reorderCandidates github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).reorderCandidates
+func Checker_reorderCandidates(recv *checker.Checker, signatures []*checker.Signature, callChainFlags checker.SignatureFlags) []*checker.Signature
+
 //go:linkname Checker_isConstContext github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isConstContext
 func Checker_isConstContext(recv *checker.Checker, node *ast.Node) bool
 
@@ -137,6 +140,9 @@ func Checker_getSignaturesOfSymbol(recv *checker.Checker, symbol *ast.Symbol) []
 
 //go:linkname Checker_getReturnTypeOfSignature github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getReturnTypeOfSignature
 func Checker_getReturnTypeOfSignature(recv *checker.Checker, sig *checker.Signature) *checker.Type
+
+//go:linkname Checker_createPromiseType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).createPromiseType
+func Checker_createPromiseType(recv *checker.Checker, promisedType *checker.Type) *checker.Type
 
 //go:linkname Checker_getApparentType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getApparentType
 func Checker_getApparentType(recv *checker.Checker, t *checker.Type) *checker.Type
@@ -212,6 +218,9 @@ func Checker_isTypeIdenticalTo(recv *checker.Checker, source *checker.Type, targ
 
 //go:linkname Checker_isTypeAssignableTo github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isTypeAssignableTo
 func Checker_isTypeAssignableTo(recv *checker.Checker, source *checker.Type, target *checker.Type) bool
+
+//go:linkname Checker_isTypeSubtypeOf github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isTypeSubtypeOf
+func Checker_isTypeSubtypeOf(recv *checker.Checker, source *checker.Type, target *checker.Type) bool
 
 //go:linkname Checker_isTypeStrictSubtypeOf github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isTypeStrictSubtypeOf
 func Checker_isTypeStrictSubtypeOf(recv *checker.Checker, source *checker.Type, target *checker.Type) bool
@@ -568,6 +577,9 @@ func Checker_globalRegExpType(v *checker.Checker) *checker.Type {
 }
 func Checker_couldContainTypeVariables(v *checker.Checker) func(*checker.Type) bool {
 	return ((*extra_Checker)(unsafe.Pointer(v))).couldContainTypeVariables
+}
+func Checker_compilerOptions(v *checker.Checker) *core.CompilerOptions {
+	return ((*extra_Checker)(unsafe.Pointer(v))).compilerOptions
 }
 
 //go:linkname CompareTypes github.com/microsoft/TypeScript/tsc/internal/checker.CompareTypes

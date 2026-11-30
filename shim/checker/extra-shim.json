@@ -50,7 +50,10 @@
       "getSymbolOfDeclaration",
       "getSignaturesOfSymbol",
       "newTypePredicate",
-      "typePredicateToStringEx"
+      "typePredicateToStringEx",
+      "createPromiseType",
+      "reorderCandidates",
+      "isTypeSubtypeOf"
     ]
   },
   "ExtraFields": {
@@ -72,7 +75,8 @@
       "numberType",
       "booleanType",
       "globalRegExpType",
-      "couldContainTypeVariables"
+      "couldContainTypeVariables",
+      "compilerOptions"
     ],
     "InterfaceType": [
       "thisType",

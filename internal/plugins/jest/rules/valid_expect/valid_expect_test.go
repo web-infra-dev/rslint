@@ -1784,46 +1784,32 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
-			// Return annotations through type aliases (`Task<void>`, `ReturnType<...>`)
-			// or value-shadowed `Promise` must stay report-only (ES5 TS1055 / wrong `__awaiter` ctor).
+			// Under modern targets (`target >= ES2015`, such as default `esnext`),
+			// type aliases to global `Promise<T>` compile and run safely when `async`
+			// is inserted; ES5 TS1055 / TS2529 guards are tested under `target-es5`.
 			{
 				Code: `type Task<T> = Promise<T>; test("waits for work", (): Task<void> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+				Output: []string{
+					`type Task<T> = Promise<T>; test("waits for work", async (): Task<void> => { await expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
 			{
 				Code: `declare function loadWork(): Promise<void>; test("ReturnType annotation", (): ReturnType<typeof loadWork> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+				Output: []string{
+					`declare function loadWork(): Promise<void>; test("ReturnType annotation", async (): ReturnType<typeof loadWork> => { await expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
 			{
-				Code: `export {}; const Promise = function FakeCtor() { throw new Error("wrong ctor"); } as unknown as PromiseConstructor; test("value-shadowed Promise annotation", (): Promise<void> => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
-				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "asyncMustBeAwaited"},
+				Code: `export {}; const Promise = { from: "fixture" }; test("waits on native async target", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+				Output: []string{
+					`export {}; const Promise = { from: "fixture" }; test("waits on native async target", async () => { await expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
 				},
-			},
-			{
-				Code: `test("body-local Promise shadow", (): Promise<void> => { const Promise = 1; void Promise; expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
-				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "asyncMustBeAwaited"},
-				},
-			},
-			{
-				Code: `export {}; declare const Promise: number; void Promise; test("ambient module Promise shadow", (): Promise<void> => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
-				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "asyncMustBeAwaited"},
-				},
-			},
-			{
-				Code: `function outer() { if (true) { var Promise = 1; void Promise; } test("hoisted var Promise shadow", (): Promise<void> => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); }); }`,
-				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "asyncMustBeAwaited"},
-				},
-			},
-			{
-				Code: `export {}; namespace Promise { export const enum E { A = 1 } } test("const-enum namespace Promise shadow", (): Promise<void> => { void Promise.E.A; expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
@@ -1900,6 +1886,102 @@ func TestValidExpectRule(t *testing.T) {
 				Code: `interface Ready { finally(cleanup: () => Promise<void>): Promise<"ready">; finally(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("overload with identical return", async () => { const state: "ready" = await Native.resolve("ready").finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
 				Output: []string{
 					`interface Ready { finally(cleanup: () => Promise<void>): Promise<"ready">; finally(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("overload with identical return", async () => { const state: "ready" = await Native.resolve("ready").finally(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Later overloads reordered ahead by specialized literal parameters (`fail: null`)
+			// or winning the subtype pass via `any` sibling args must stay report-only (TS2322).
+			{
+				Code: `interface Task<T> extends PromiseLike<T> {} const read = (): PromiseLike<number> => Promise.resolve(7); interface Ready { then(cb: () => Task<number>, fail: ((err: unknown) => never) | null): Promise<number>; then(cb: () => Promise<number>, fail: null): Promise<number | string>; } const Native: { resolve(value: number): Ready } = Promise; test("reordered specialized overload", async () => { const n: number = await Native.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }, null); expect(n).toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Task<T> extends PromiseLike<T> {} const read = (): PromiseLike<number> => Promise.resolve(7); interface Ready { then(cb: () => Task<number>, fail: ((err: unknown) => never) | null): Promise<number>; then(cb: () => Promise<number>, fail: null): Promise<number | string>; } const Native: { resolve(value: number): Ready | undefined } = Promise; test("optional chain reordered specialized overload", async () => { const n: number | undefined = await Native.resolve(7)?.then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }, null); expect(n).toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Task<T> extends PromiseLike<T> {} const read = (): PromiseLike<number> => Promise.resolve(7); declare const anyArg: any; interface Ready { then(cb: () => Task<number>, extra: string): Promise<number>; then(cb: () => Promise<number>, extra: any): Promise<number | string>; } const Native: { resolve(value: number): Ready } = Promise; test("later overload wins subtype pass via any sibling", async () => { const n: number = await Native.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }, anyArg); expect(n).toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Later overload winning Pass 1 (`subtypeRelation`) without top-level `any`:
+			// `requireOptionalProperties` on `TargetA` and nested `any` in `PromiseLike<any>`.
+			{
+				Code: `interface TargetA extends PromiseLike<number> { opt?: string } const read = (): PromiseLike<number> => Promise.resolve(7); interface Ready { finally(cb: () => TargetA): Promise<number>; finally(cb: () => Promise<number>): Promise<number | string>; } const Native: { resolve(n: number): Ready } = Promise; test("later overload wins subtype pass via optional prop", async () => { const n: number = await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); expect(n).toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `const read = (): PromiseLike<any> => Promise.resolve(7); interface Ready { then(cb: () => PromiseLike<number>): Promise<number>; then(cb: () => Promise<any>): Promise<number | string>; } const Native: { resolve(n: number): Ready } = Promise; test("later overload wins subtype pass via nested any", async () => { const n: number = await Native.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); expect(n).toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Generic overload cache soundness: Call 1 instantiating `T = number` (matching
+			// an earlier overload's return type) must not poison Call 2 (`T = string`).
+			{
+				Code: `const readNum = (): PromiseLike<number> => Promise.resolve(7); const readStr = (): PromiseLike<string> => Promise.resolve("ok"); interface Ready { then(cb: () => Promise<unknown>): Promise<number>; then<T>(cb: () => PromiseLike<T>): Promise<T>; } const Native: { resolve(n: number): Ready } = Promise; test("call 1", async () => { const n: number = await Native.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return readNum(); }); expect(n).toBe(7); }); test("call 2", async () => { const s: string = await Native.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return readStr(); }); expect(s).toBe("ok"); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Non-weak intersections (`object & { foo?: number }`) accept inline functions
+			// and must not be filtered out as non-callable overloads.
+			{
+				Code: `type Weakish = object & { foo?: number }; interface Task<T> extends PromiseLike<T> { opt?: string } const read = (): Task<number> => Promise.resolve(7); interface Ready { finally(cb: Weakish): Promise<string>; finally(cb: () => Task<number>): Promise<number>; } const Native: { resolve(n: number): Ready } = Promise; test("non-weak intersection overload", async () => { const n: number = await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); expect(n).toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Incompatible overloads (explicit type arguments against non-generic overload,
+			// or literal sibling mismatch) must not suppress autofix.
+			{
+				Code: `interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally<T>(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("explicit type argument skips non-generic overload", async () => { const state: "ready" = await Native.resolve("ready").finally<void>(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
+				Output: []string{
+					`interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally<T>(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("explicit type argument skips non-generic overload", async () => { const state: "ready" = await Native.resolve("ready").finally<void>(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Ready { then(tag: "other", cb: () => Promise<void>): Promise<string>; then(tag: string, cb: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("literal sibling mismatch skips other overload", async () => { const state: "ready" = await Native.resolve("ready").then("audit", () => { expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
+				Output: []string{
+					`interface Ready { then(tag: "other", cb: () => Promise<void>): Promise<string>; then(tag: string, cb: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("literal sibling mismatch skips other overload", async () => { const state: "ready" = await Native.resolve("ready").then("audit", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// A context-sensitive generic sibling (`id("other")`) widens to `string`
+			// under the sync overload but narrows to `"other"` if `async` activates the earlier overload.
+			{
+				Code: `declare function id<T>(x: T): T; interface Ready { then(tag: "other", cb: () => Promise<void>): Promise<string>; then(tag: string, cb: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("context-sensitive generic sibling matches earlier literal overload", async () => { const state: "ready" = await Native.resolve("ready").then(id("other"), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Inherited global Promise member variance under strictFunctionTypes (TS2345)
+			// must reject autofix, while mapped `Pick<PromiseLike<number>, 'then'>` still fixes.
+			{
+				Code: `export {}; declare global { interface Promise<T> { onValue: (v: T) => void } } interface Target extends Promise<number | string> {} interface Source extends Target { then: Promise<number>["then"] } declare const read: () => Source; interface Ready { finally(cleanup: () => Target): Promise<number>; } const Native: { resolve(n: number): Ready } = Promise; test("inherited Promise member rejects narrower Promise", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function read(): PromiseLike<number>; interface Ready { finally(cleanup: () => Pick<PromiseLike<number>, "then">): Promise<number>; } const Native: { resolve(n: number): Ready } = Promise; test("mapped Pick of PromiseLike then autofixes", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); });`,
+				Output: []string{
+					`declare function read(): PromiseLike<number>; interface Ready { finally(cleanup: () => Pick<PromiseLike<number>, "then">): Promise<number>; } const Native: { resolve(n: number): Ready } = Promise; test("mapped Pick of PromiseLike then autofixes", async () => { await Native.resolve(7).finally(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); });`,
 				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
@@ -2220,6 +2302,291 @@ declare global {
 			},
 		)
 	})
+
+	// Under `target: "es5"`, downlevel async emit uses the annotation's entity name
+	// as `__awaiter`'s constructor (TS1055 / wrong ctor) and reserves top-level
+	// `Promise` in modules containing async functions (TS2529).
+	t.Run("target-es5", func(t *testing.T) {
+		es5Root := fixtures.GetRootDir()
+		es5Root.FS = utils.NewOverlayVFS(es5Root.FS, map[string]string{
+			tspath.ResolvePath(es5Root.Dir, "tsconfig-es5.json"): `{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "target": "es5"
+  }
+}
+`,
+		})
+		rule_tester.RunRuleTester(
+			es5Root,
+			"tsconfig-es5.json",
+			t,
+			&valid_expect.ValidExpectRule,
+			nil,
+			[]rule_tester.InvalidTestCase{
+				// TS2529: module-local runtime `Promise` declaration collides with ES5/ES2016 async helper.
+				{
+					Code: `export {}; const Promise = { from: "fixture" }; test("waits", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `export {}; const Promise = { from: "fixture" }; test("waits", (): globalThis.Promise<void> => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// Type-only `Promise` alias does not collide with ES5 `__awaiter` runtime identifier (no TS2529).
+				{
+					Code: `export {}; type Promise = number; test("type-only Promise", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+					Output: []string{
+						`export {}; type Promise = number; test("type-only Promise", async () => { await expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// ES5 TS1055 / wrong `__awaiter` constructor guards.
+				{
+					Code: `type Task<T> = Promise<T>; test("waits for work", (): Task<void> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `declare function loadWork(): Promise<void>; test("ReturnType annotation", (): ReturnType<typeof loadWork> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `export {}; const Promise = function FakeCtor() { throw new Error("wrong ctor"); } as unknown as PromiseConstructor; test("value-shadowed Promise annotation", (): Promise<void> => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `test("body-local Promise shadow", (): Promise<void> => { const Promise = 1; void Promise; expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `export {}; declare const Promise: number; void Promise; test("ambient module Promise shadow", (): Promise<void> => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `function outer() { if (true) { var Promise = 1; void Promise; } test("hoisted var Promise shadow", (): Promise<void> => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); }); }`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `export {}; namespace Promise { export const enum E { A = 1 } } test("const-enum namespace Promise shadow", (): Promise<void> => { void Promise.E.A; expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `test("unshadowed Promise annotation", (): Promise<void> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+					Output: []string{
+						`test("unshadowed Promise annotation", async (): Promise<void> => { await expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+			},
+		)
+	})
+
+	// Under `target: "es2016"`, TS2529 still applies to top-level runtime `Promise`
+	// declarations, while type aliases like `Task<void>` no longer trigger ES5 TS1055.
+	t.Run("target-es2016", func(t *testing.T) {
+		es2016Root := fixtures.GetRootDir()
+		es2016Root.FS = utils.NewOverlayVFS(es2016Root.FS, map[string]string{
+			tspath.ResolvePath(es2016Root.Dir, "tsconfig-es2016.json"): `{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "target": "es2016"
+  }
+}
+`,
+		})
+		rule_tester.RunRuleTester(
+			es2016Root,
+			"tsconfig-es2016.json",
+			t,
+			&valid_expect.ValidExpectRule,
+			nil,
+			[]rule_tester.InvalidTestCase{
+				{
+					Code: `export {}; const Promise = { from: "fixture" }; test("waits", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `type Task<T> = Promise<T>; test("waits for work", (): Task<void> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+					Output: []string{
+						`type Task<T> = Promise<T>; test("waits for work", async (): Task<void> => { await expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+			},
+		)
+	})
+
+	// Under `target: "es2022"`, native async emit avoids both TS1055 and TS2529.
+	t.Run("target-es2022", func(t *testing.T) {
+		es2022Root := fixtures.GetRootDir()
+		es2022Root.FS = utils.NewOverlayVFS(es2022Root.FS, map[string]string{
+			tspath.ResolvePath(es2022Root.Dir, "tsconfig-es2022.json"): `{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "target": "es2022"
+  }
+}
+`,
+		})
+		rule_tester.RunRuleTester(
+			es2022Root,
+			"tsconfig-es2022.json",
+			t,
+			&valid_expect.ValidExpectRule,
+			nil,
+			[]rule_tester.InvalidTestCase{
+				{
+					Code: `type Task<T> = Promise<T>; test("waits for work", (): Task<void> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+					Output: []string{
+						`type Task<T> = Promise<T>; test("waits for work", async (): Task<void> => { await expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `export {}; const Promise = { from: "fixture" }; test("waits", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+					Output: []string{
+						`export {}; const Promise = { from: "fixture" }; test("waits", async () => { await expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+			},
+		)
+	})
+
+	// Under `exactOptionalPropertyTypes: true`, `box.fail` has tsgo's `missingType`
+	// (distinct pointer from `undefinedType`), which must still match `fail?: null` in `byLiteral`.
+	t.Run("exact-optional-property-types", func(t *testing.T) {
+		exactRoot := fixtures.GetRootDir()
+		exactRoot.FS = utils.NewOverlayVFS(exactRoot.FS, map[string]string{
+			tspath.ResolvePath(exactRoot.Dir, "tsconfig-exact-opt.json"): `{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true
+  }
+}
+`,
+		})
+		rule_tester.RunRuleTester(
+			exactRoot,
+			"tsconfig-exact-opt.json",
+			t,
+			&valid_expect.ValidExpectRule,
+			nil,
+			[]rule_tester.InvalidTestCase{
+				{
+					Code: `interface Task<T> extends PromiseLike<T> {} const read = (): PromiseLike<number> => Promise.resolve(7); declare const box: { fail?: never }; const t = box.fail; interface Ready { then(cb: () => Promise<number>, fail?: null): Promise<number | string>; then(cb: () => Task<number>, fail?: ((err: unknown) => never) | null): Promise<number>; } const Native: { resolve(n: number): Ready } = Promise; test("missingType matches optional null overload", async () => { const n: number = await Native.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }, t); expect(n).toBe(7); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+			},
+		)
+	})
+
+	// When `lib: ["es5"]` provides no global `Promise` constructor value, adding `async`
+	// triggers TS2468 + TS2705 even when a type-only `interface Promise<T>` exists.
+	t.Run("lib-es5-no-promise-value", func(t *testing.T) {
+		noValRoot := fixtures.GetRootDir()
+		noValRoot.FS = utils.NewOverlayVFS(noValRoot.FS, map[string]string{
+			tspath.ResolvePath(noValRoot.Dir, "env.d.ts"): `interface Promise<T> {
+  then<R1 = T>(onfulfilled?: ((v: T) => R1 | Promise<R1>) | null): Promise<R1>;
+}
+declare function test(name: string, fn: () => void | Promise<void>): void;
+declare function expect(v: any): { resolves: { toBe(x: number): Promise<void> } };
+declare const p: Promise<number>;
+`,
+			tspath.ResolvePath(noValRoot.Dir, "tsconfig-es5-lib.json"): `{
+  "compilerOptions": {
+    "target": "es2022",
+    "lib": ["es5"],
+    "strict": true
+  }
+}
+`,
+		})
+		rule_tester.RunRuleTester(
+			noValRoot,
+			"tsconfig-es5-lib.json",
+			t,
+			&valid_expect.ValidExpectRule,
+			nil,
+			[]rule_tester.InvalidTestCase{
+				{
+					Code: `test("type-only global Promise", () => { expect(p).resolves.toBe(7); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+			},
+		)
+	})
+
+	// When `target` is omitted from tsconfig, stay conservative for TypeScript 5.9
+	// compatibility (where omitted `target` defaults to ES5).
+	t.Run("target-omitted", func(t *testing.T) {
+		omittedRoot := fixtures.GetRootDir()
+		omittedRoot.FS = utils.NewOverlayVFS(omittedRoot.FS, map[string]string{
+			tspath.ResolvePath(omittedRoot.Dir, "tsconfig-omitted-target.json"): `{
+  "compilerOptions": {
+    "module": "commonjs",
+    "strict": true,
+    "lib": ["es2015", "es2017", "esnext", "DOM"]
+  }
+}
+`,
+		})
+		rule_tester.RunRuleTester(
+			omittedRoot,
+			"tsconfig-omitted-target.json",
+			t,
+			&valid_expect.ValidExpectRule,
+			nil,
+			[]rule_tester.InvalidTestCase{
+				{
+					Code: `type Task<T> = Promise<T>; test("omitted target preserves ES5 safety", (): Task<void> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `export {}; const Promise = { from: "fixture" }; test("omitted target guards TS2529", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+			},
+		)
+	})
 }
 
 func TestJestValidExpectSourceOnlyMode(t *testing.T) {
@@ -2364,6 +2731,12 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},
+		{
+			name:         "jest-source-only-top-level-runtime-promise-collision.ts",
+			code:         `export {}; const Promise = { from: "fixture" }; test("waits", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fileName := tspath.ResolvePath(root.Dir, tc.name)
@@ -2450,14 +2823,65 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		fmt.Fprintf(&wideUnion, "test('u%d', (): Promise<Status> => { expect(Promise.resolve(%d)).resolves.toBe(%d); return Promise.resolve('s%d' as Status); });\n", i, i, i, i)
 	}
 
+	var sharedOverloads strings.Builder
+	sharedOverloads.WriteString("interface Ready {\n")
+	for i := range 1024 {
+		fmt.Fprintf(&sharedOverloads, "  finally(cb: () => Promise<number>, tag: 'k%d'): Promise<string>;\n", i)
+	}
+	sharedOverloads.WriteString("  finally(cb: () => void | object): Promise<'ready'>;\n}\n")
+	sharedOverloads.WriteString("const Native: { resolve(v: number): Ready } = Promise;\n")
+	for i := range 1024 {
+		fmt.Fprintf(&sharedOverloads, "test('o%d', async () => { await Native.resolve(%d).finally(() => { expect(Promise.resolve(%d)).resolves.toBe(%d); }); });\n", i, i, i, i)
+	}
+
+	var literalOverloads strings.Builder
+	literalOverloads.WriteString("interface ReadyLit {\n")
+	for i := range 1024 {
+		fmt.Fprintf(&literalOverloads, "  then(tag: 'k%d', cb: () => Promise<void>): Promise<string>;\n", i)
+	}
+	literalOverloads.WriteString("  then(tag: string, cb: () => void | object): Promise<'ready'>;\n}\n")
+	literalOverloads.WriteString("const NativeLit: { resolve(v: number): ReadyLit } = Promise;\n")
+	for i := range 1024 {
+		fmt.Fprintf(&literalOverloads, "test('l%d', async () => { await NativeLit.resolve(%d).then('audit', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); }); });\n", i, i, i, i)
+	}
+
+	var multiColLiteralOverloads strings.Builder
+	for i := range 1024 {
+		fmt.Fprintf(&multiColLiteralOverloads, "declare function test(fixed: 'x', cb: () => Promise<void>, tag: 'k%d'): string;\n", i)
+	}
+	multiColLiteralOverloads.WriteString("declare function test(fixed: string, cb: () => void | object, tag: string): 'ready';\n")
+	for i := range 1024 {
+		fmt.Fprintf(&multiColLiteralOverloads, "test('x', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); }, 'audit');\n", i, i)
+	}
+
+	var enumFallbackOverloads strings.Builder
+	enumFallbackOverloads.WriteString("enum E {\n")
+	for i := range 512 {
+		fmt.Fprintf(&enumFallbackOverloads, "  E%d = %d,\n", i, i)
+	}
+	enumFallbackOverloads.WriteString("}\ninterface ReadyEnum {\n")
+	for i := range 512 {
+		fmt.Fprintf(&enumFallbackOverloads, "  then(tag: E.E%d, cb: () => Promise<void>): Promise<string>;\n", i)
+	}
+	enumFallbackOverloads.WriteString("  then(tag: number, cb: () => void | object): Promise<'ready'>;\n}\n")
+	enumFallbackOverloads.WriteString("const NativeEnum: { resolve(v: number): ReadyEnum } = Promise;\n")
+	for i := range 512 {
+		fmt.Fprintf(&enumFallbackOverloads, "test('e%d', async () => { await NativeEnum.resolve(%d).then(999, () => { expect(Promise.resolve(%d)).resolves.toBe(%d); }); });\n", i, i, i, i)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
 		code         string
 		wantDiagSize int
+		wantFix      bool
 	}{
-		{name: "jest-merged-promise-augmentations", code: mergedPromise.String(), wantDiagSize: 4000},
-		{name: "jest-shared-wide-union", code: wideUnion.String(), wantDiagSize: 1024},
+		{name: "jest-merged-promise-augmentations", code: mergedPromise.String(), wantDiagSize: 4000, wantFix: true},
+		{name: "jest-shared-wide-union", code: wideUnion.String(), wantDiagSize: 1024, wantFix: true},
+		{name: "jest-shared-overloads-1024x1024", code: sharedOverloads.String(), wantDiagSize: 1024, wantFix: true},
+		{name: "jest-literal-overloads-1024x1024", code: literalOverloads.String(), wantDiagSize: 1024, wantFix: true},
+		{name: "jest-multi-column-literal-overloads-1024x1024", code: multiColLiteralOverloads.String(), wantDiagSize: 1024, wantFix: true},
+		{name: "jest-enum-fallback-overloads-512x512", code: enumFallbackOverloads.String(), wantDiagSize: 512, wantFix: false},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {
@@ -2491,9 +2915,11 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		if len(diagnostics) != tc.wantDiagSize {
 			t.Fatalf("%s reported %d diagnostics; want %d", tc.name, len(diagnostics), tc.wantDiagSize)
 		}
-		for i, d := range diagnostics {
-			if len(d.Fixes()) == 0 {
-				t.Fatalf("%s diagnostic %d had no fix; expected autofix", tc.name, i)
+		if tc.wantFix {
+			for i, d := range diagnostics {
+				if len(d.Fixes()) == 0 {
+					t.Fatalf("%s diagnostic %d had no fix; expected autofix", tc.name, i)
+				}
 			}
 		}
 	}
