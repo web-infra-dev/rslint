@@ -929,6 +929,51 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Top-level `interface Promise<T>` in a script file augments global `Promise`.
+			{
+				Code: `interface Promise<T> { readonly traceId?: string; } test("script global Promise augmentation", (): Promise<void> => { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
+				Output: []string{
+					`interface Promise<T> { readonly traceId?: string; } test("script global Promise augmentation", async (): Promise<void> => { await expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Contextual return assignability on `Native.resolve(7).finally(...)`.
+			{
+				Code: `interface CleanupResult { finally(cleanup: () => void | Promise<number>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("cleanup requires number promise", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface CleanupResult { finally(cleanup: () => void | object): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("cleanup accepts object", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`interface CleanupResult { finally(cleanup: () => void | object): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("cleanup accepts object", async () => { await Native.resolve(7).finally(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Non-asserting wrappers (`satisfies`, `!`) on a fresh native Promise still autofix.
+			{
+				Code: `test("fresh promise with satisfies", async () => { await (Promise.resolve(7) satisfies Promise<number>).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`test("fresh promise with satisfies", async () => { await (Promise.resolve(7) satisfies Promise<number>).finally(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("fresh promise with non-null assertion", async () => { await Promise.resolve(7)!.finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`test("fresh promise with non-null assertion", async () => { await Promise.resolve(7)!.finally(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 		},
 	)
 }
@@ -1086,6 +1131,23 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		fmt.Fprintf(&b10, "test('p%d', (): Promise<void> => { expect(Promise.resolve(%d)).resolves.toBe(%d); return Promise.resolve(); });\n", i, i, i)
 	}
 
+	var b11 strings.Builder
+	for i := range 4000 {
+		fmt.Fprintf(&b11, "interface Promise<T> { readonly p%d?: number; }\n", i)
+	}
+	for i := range 4000 {
+		fmt.Fprintf(&b11, "test('m%d', (): Promise<void> => { expect(Promise.resolve(%d)).resolves.toBe(%d); return Promise.resolve(); });\n", i, i, i)
+	}
+
+	var b12 strings.Builder
+	for i := range 4000 {
+		fmt.Fprintf(&b12, "interface P { readonly p%d?: number; }\n", i)
+	}
+	b12.WriteString("const P = Promise;\n")
+	for i := range 4000 {
+		fmt.Fprintf(&b12, "test('a%d', async () => { await P.resolve(%d).finally(() => { expect(P.resolve(%d)).resolves.toBe(%d); }); });\n", i, i, i, i)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
@@ -1102,6 +1164,8 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		{name: "shared-let-timers", code: b8.String(), wantDiagSize: 400},
 		{name: "nested-spread-shared-rows", code: b9.String(), wantDiagSize: 400},
 		{name: "many-annotated-promise-callbacks", code: b10.String(), wantDiagSize: 4000},
+		{name: "many-merged-promise-augmentations", code: b11.String(), wantDiagSize: 4000},
+		{name: "many-merged-alias-interfaces", code: b12.String(), wantDiagSize: 4000},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {
@@ -1134,6 +1198,13 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		}
 		if len(diagnostics) != tc.wantDiagSize {
 			t.Fatalf("%s reported %d diagnostics; want %d", tc.name, len(diagnostics), tc.wantDiagSize)
+		}
+		if tc.name == "many-merged-promise-augmentations" || tc.name == "many-merged-alias-interfaces" {
+			for i, d := range diagnostics {
+				if len(d.Fixes()) == 0 {
+					t.Fatalf("%s diagnostic %d had no fix; expected autofix", tc.name, i)
+				}
+			}
 		}
 	}
 }
@@ -1327,8 +1398,20 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			wantHasFix:   true,
 		},
 		{
-			name:         "source-only-script-global-promise-augment.ts",
+			name:         "source-only-top-level-promise-interface.ts",
 			code:         `interface Promise<T> { readonly traceId?: string; } test("script global Promise augmentation", (): Promise<void> => { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-module-detection-force-promise-interface.ts",
+			code:         `interface Promise<T> extends globalThis.Promise<T> { readonly traceId?: string; } test("checks the result", (): Promise<void> => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-declare-global-promise-augment.ts",
+			code:         `export {}; declare global { interface Promise<T> { readonly traceId?: string; } } test("declare global Promise augmentation", (): Promise<void> => { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},
@@ -1337,6 +1420,30 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `interface CleanupTarget { finally(cleanup: () => undefined): Promise<number>; } test("uses a synchronous cleanup", async () => { await (Promise.resolve(7).then as () => CleanupTarget)().finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-cast-promise-alias-sync.ts",
+			code:         `interface CleanupTarget { finally(cleanup: () => undefined): Promise<number>; } interface NativeApi { resolve(n: number): CleanupTarget; } const P = Promise as unknown as NativeApi; test("cast Promise alias", async () => { await P.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-typed-promise-alias-sync.ts",
+			code:         `interface CleanupResult { finally(cleanup: () => void | Promise<number>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("typed Promise alias", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-fresh-promise-satisfies.ts",
+			code:         `test("satisfies on fresh promise", async () => { await (Promise.resolve(7) satisfies Promise<number>).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-fresh-promise-non-null.ts",
+			code:         `test("non-null assertion on fresh promise", async () => { await Promise.resolve(7)!.finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

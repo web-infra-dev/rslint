@@ -1654,6 +1654,153 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			{
+				Code: `interface CleanupTarget { finally(cleanup: () => undefined): Promise<number>; } interface NativeApi { resolve(n: number): CleanupTarget; } const P = Promise as unknown as NativeApi; test("constructor alias cast cleanup", async () => { await P.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Contextual return assignability: `Promise<void>` is rejected by
+			// `void | Promise<number>` (TS2345) and `void | SubPromise<void>`,
+			// accepted by `void | object`, and a `Promise<number>`-returning
+			// callback is accepted by `void | Promise<number>`.
+			{
+				Code: `interface CleanupResult { finally(cleanup: () => void | Promise<number>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("cleanup requires number promise", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare const flag: boolean; interface CleanupResult { finally(cleanup: () => void | Promise<number>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("cleanup union return merges undefined", async () => { await Native.resolve(7).finally(() => { if (flag) return; expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(42); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface CleanupResult { finally(cleanup: () => void | Promise<number>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("cleanup returns Promise<number>", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(42); }); });`,
+				Output: []string{
+					`interface CleanupResult { finally(cleanup: () => void | Promise<number>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("cleanup returns Promise<number>", async () => { await Native.resolve(7).finally(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(42); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface CleanupResult { finally(cleanup: () => void | object): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("cleanup accepts object", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`interface CleanupResult { finally(cleanup: () => void | object): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("cleanup accepts object", async () => { await Native.resolve(7).finally(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface TaggedPromise<T> extends Promise<T> { readonly tag: 1; } declare function mkTagged(): TaggedPromise<void>; interface CleanupResult { finally(cleanup: () => void | TaggedPromise<void>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("cleanup requires TaggedPromise", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); return mkTagged(); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Undefined return parts in `.then(...)` (`Promise<number> | undefined` and `PromiseLike<undefined>`) still autofix.
+			{
+				Code: `declare const flag: boolean; test("then with conditional Promise return", async () => { await Promise.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); if (flag) return Promise.resolve(42); }); });`,
+				Output: []string{
+					`declare const flag: boolean; test("then with conditional Promise return", async () => { await Promise.resolve(7).then(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); if (flag) return Promise.resolve(42); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare const pl: PromiseLike<undefined>; test("then returning PromiseLike<undefined>", async () => { await Promise.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return pl; }); });`,
+				Output: []string{
+					`declare const pl: PromiseLike<undefined>; test("then returning PromiseLike<undefined>", async () => { await Promise.resolve(7).then(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return pl; }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Outer generic / indexed / conditional / structural targets must not introduce TS2345.
+			{
+				Code: `function run<T>() { interface CleanupResult { finally(cleanup: () => void | T): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; return Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function run<T extends { k: number }>() { interface CleanupResult { finally(cleanup: () => void | T["k"]): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; return Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `function run<T>() { interface CleanupResult { finally(cleanup: () => void | (T extends string ? number : boolean)): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; return Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface WeirdThenable { then(onfulfilled?: (v: number) => void): void; catch(): Promise<void>; } declare function mkWeird(): WeirdThenable; interface CleanupResult { finally(cleanup: () => { catch(): Promise<void> }): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("structural catch target", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); return mkWeird(); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Invalid awaited Promise targets (`Promise<{ then(): void }>`) must not introduce TS1058.
+			{
+				Code: `type BadPromise = Promise<{ then(): void }>; declare const p: BadPromise; test("TS1058 annotated return", (): BadPromise => { expect(Promise.resolve(7)).resolves.toBe(7); return p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare const p: Promise<{ then(): void }>; interface CleanupResult { finally(cleanup: () => Promise<{ then(): void }>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("TS1058 inferred return", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); return p; }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `type BadUnion = Promise<{ then(): void } | number>; declare const p: BadUnion; test("TS1058 annotated union inside Promise", (): BadUnion => { expect(Promise.resolve(7)).resolves.toBe(7); return p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare const flag: boolean; declare const p: Promise<{ then(): void }>; test("TS1058 union with undefined return", async () => { await Promise.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); if (flag) return p; }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare const p: Promise<{ then(): void } | number>; interface CleanupResult { finally(cleanup: () => void | Promise<{ then(): void } | number>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("TS1058 inferred union inside Promise", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); return p; }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface BadSelf { then(f: (v: BadSelf | number) => any): any; } declare const p: Promise<BadSelf>; test("TS1062 cyclic union thenable", (): Promise<BadSelf> => { expect(Promise.resolve(7)).resolves.toBe(7); return p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Non-asserting wrappers (`satisfies`, `!`) on a fresh native Promise
+			// preserve the native signature and still autofix.
+			{
+				Code: `test("fresh promise with satisfies", async () => { await (Promise.resolve(7) satisfies Promise<number>).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`test("fresh promise with satisfies", async () => { await (Promise.resolve(7) satisfies Promise<number>).finally(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("fresh promise with non-null assertion", async () => { await Promise.resolve(7)!.finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`test("fresh promise with non-null assertion", async () => { await Promise.resolve(7)!.finally(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 			// Callbacks wrapped in `satisfies`/`as` may constrain the return type (e.g. `void | number`).
 			{
 				Code: `test("then callback wrapped in satisfies", async () => { await Promise.resolve(1).then((() => { expect(Promise.resolve(1)).resolves.toBe(1); }) satisfies () => void | number); });`,
@@ -1878,6 +2025,37 @@ declare global {
 			},
 		},
 	)
+
+	// Under `moduleDetection: "force"`, a top-level `interface Promise<T>` without
+	// imports/exports is module-local, so adding `async` to `(): Promise<void>`
+	// would trigger TS1064.
+	t.Run("module-detection-force", func(t *testing.T) {
+		forceRoot := fixtures.GetRootDir()
+		forceRoot.FS = utils.NewOverlayVFS(forceRoot.FS, map[string]string{
+			tspath.ResolvePath(forceRoot.Dir, "tsconfig-module-force.json"): `{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "moduleDetection": "force"
+  }
+}
+`,
+		})
+		rule_tester.RunRuleTester(
+			forceRoot,
+			"tsconfig-module-force.json",
+			t,
+			&valid_expect.ValidExpectRule,
+			nil,
+			[]rule_tester.InvalidTestCase{
+				{
+					Code: `interface Promise<T> extends globalThis.Promise<T> { readonly traceId?: string; } test("checks the result", (): Promise<void> => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+			},
+		)
+	})
 }
 
 func TestJestValidExpectSourceOnlyMode(t *testing.T) {
@@ -1963,8 +2141,20 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			wantHasFix:   false,
 		},
 		{
-			name:         "jest-source-only-script-global-promise-augment.ts",
+			name:         "jest-source-only-top-level-promise-interface.ts",
 			code:         `interface Promise<T> { readonly traceId?: string; } test("script global Promise augmentation", (): Promise<void> => { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-module-detection-force-promise-interface.ts",
+			code:         `interface Promise<T> extends globalThis.Promise<T> { readonly traceId?: string; } test("checks the result", (): Promise<void> => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); return globalThis.Promise.resolve(); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-declare-global-promise-augment.ts",
+			code:         `export {}; declare global { interface Promise<T> { readonly traceId?: string; } } test("declare global Promise augmentation", (): Promise<void> => { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},
@@ -1979,6 +2169,36 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `interface CleanupTarget { finally(cleanup: () => undefined): Promise<number>; } test("cast Promise.resolve", async () => { await (Promise.resolve as (v: number) => CleanupTarget)(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-cast-promise-alias-sync.ts",
+			code:         `interface CleanupTarget { finally(cleanup: () => undefined): Promise<number>; } interface NativeApi { resolve(n: number): CleanupTarget; } const P = Promise as unknown as NativeApi; test("cast Promise alias", async () => { await P.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-typed-promise-alias-sync.ts",
+			code:         `interface CleanupResult { finally(cleanup: () => void | Promise<number>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("typed Promise alias", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-destructured-default-promise-alias.ts",
+			code:         `interface CleanupResult { finally(cleanup: () => void | Promise<number>): Promise<number>; } interface NativeApi { resolve(n: number): CleanupResult; } const { Promise: P = null as unknown as NativeApi } = globalThis; test("destructured default Promise alias", async () => { await P.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-fresh-promise-satisfies.ts",
+			code:         `test("satisfies on fresh promise", async () => { await (Promise.resolve(7) satisfies Promise<number>).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-fresh-promise-non-null.ts",
+			code:         `test("non-null assertion on fresh promise", async () => { await Promise.resolve(7)!.finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
