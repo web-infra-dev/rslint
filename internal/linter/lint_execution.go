@@ -45,15 +45,21 @@ func prepareLintExecution(opts RunLinterOptions, mode ProgramExecution, projectT
 		if err := validateProgramsInPlan(opts.LintPlan); err != nil {
 			return nil, err
 		}
-		execution.programs = make([]*programLintPlan, len(opts.LintPlan.programs))
-		for index, plan := range opts.LintPlan.programs {
-			// Only the task container is private. Its files and rules remain
-			// immutable shared content, including when a caller reuses the plan.
-			task := plan
-			execution.programs[index] = &task
+		execution.programs = make([]*programLintPlan, 0, len(opts.LintPlan.programs))
+		for _, plan := range opts.LintPlan.programs {
 			if opts.TypeCheck && !execution.completePrograms && plan.program.CanProvideProgramDiagnostics() {
 				execution.typeCheckPrograms = append(execution.typeCheckPrograms, plan.program)
 			}
+			// Zero-target Programs need a native task slot only in ProgramComplete
+			// when that slot also owns their program diagnostics. Skipping them
+			// otherwise lets phased type-check release zero-target Programs early.
+			if len(plan.files) == 0 && execution.typeCheckWork(plan.program) == 0 {
+				continue
+			}
+			// Only the task container is private. Its files and rules remain
+			// immutable shared content, including when a caller reuses the plan.
+			task := plan
+			execution.programs = append(execution.programs, &task)
 		}
 	} else if opts.TypeCheck {
 		if err := validatePrograms(opts.TypeCheckOnlyPrograms); err != nil {
@@ -96,63 +102,10 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 	result := &LintResult{ExecutedRules: make(map[string]struct{})}
 	programResults := make([]programLintResult, len(e.programs))
 	var typeResults [][]collectedTypeCheckDiagnostic
-	if e.completePrograms && e.typeCheck {
-		typeResults = make([][]collectedTypeCheckDiagnostic, len(e.programs))
-	}
-	if len(e.programs) > 0 {
-		runProgram := func(index int, reservation *programReservation) {
-			task := e.programs[index]
-			e.programs[index] = nil
-			defer func() { *task = programLintPlan{} }()
-			typeCheckWork := e.typeCheckWork(task.program)
-			reservation.retainUntilClose(typeCheckWork)
-			options := e.options
-			options.reservation = reservation
-			programResults[index] = runLintRulesInProgram(task, options, consumer)
-			// Native shards have joined and released their checker locks. Their
-			// progress cannot return the capacity reserved for these diagnostics.
-			if typeCheckWork > 0 {
-				typeResults[index] = runTypeCheckForProgram(task.program, e.projectTypeCheckSources)
-			}
-		}
-		budget := runtime.GOMAXPROCS(0)
-		needsAdmission := len(e.programs) > budget
-		var estimates []int
-		if !e.options.SingleThreaded && (needsAdmission || typeResults != nil) {
-			estimates = make([]int, len(e.programs))
-			total, typeCheckWork := 0, 0
-			for index, task := range e.programs {
-				following := e.typeCheckWork(task.program)
-				estimates[index] = max(estimateProgramLintShards(task, budget), following)
-				total += estimates[index]
-				typeCheckWork += following
-			}
-			needsAdmission = needsAdmission || (typeCheckWork > 0 && total > budget)
-		}
-		if len(e.programs) == 1 && e.options.reservation != nil {
-			// Loading already acquired this reservation. Transfer its progress
-			// notifications to the native shards instead of admitting twice.
-			runProgram(0, e.options.reservation)
-		} else if !e.options.SingleThreaded && needsAdmission {
-			runWithProgramAdmission(estimates, budget, runProgram)
-		} else {
-			work := newLintWorkGroup(e.options.SingleThreaded)
-			for index := range e.programs {
-				work.Queue(func() { runProgram(index, nil) })
-			}
-			work.RunAndWait()
-		}
-		e.programs = nil
-	}
-	for _, programResult := range programResults {
-		result.LintedFileCount += programResult.lintedFileCount
-		for name := range programResult.executedRules {
-			result.ExecutedRules[name] = struct{}{}
-		}
-	}
-
-	// Phased execution retains its second borrow. Type-check-only also uses
-	// this path, without imposing native scheduling on its independent work.
+	// Phased execution collects program-wide TypeScript diagnostics before
+	// native lint rules so shared checker caches observe source-order checks
+	// first (matching --type-check-only / tsc). Type-check-only also uses this
+	// path without imposing native scheduling on its independent work.
 	programs := e.typeCheckPrograms
 	e.typeCheckPrograms = nil
 	if len(programs) > 0 {
@@ -161,6 +114,62 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			SingleThreaded: e.options.SingleThreaded,
 			ProjectSources: e.projectTypeCheckSources,
 		})
+	}
+	if len(e.programs) > 0 {
+		if e.completePrograms && e.typeCheck {
+			typeResults = make([][]collectedTypeCheckDiagnostic, len(e.programs))
+		}
+		runProgram := func(index int, reservation *programReservation) {
+			task := e.programs[index]
+			e.programs[index] = nil
+			defer func() { *task = programLintPlan{} }()
+			// Collect program diagnostics before native lint rules acquire
+			// checkers so rule-driven out-of-order type queries cannot shift or
+			// suppress TypeScript diagnostics on the shared checker.
+			if preceding := e.typeCheckWork(task.program); preceding > 0 {
+				reservation.ensureAtLeast(preceding)
+				typeResults[index] = runTypeCheckForProgram(task.program, e.projectTypeCheckSources)
+			}
+			options := e.options
+			options.reservation = reservation
+			programResults[index] = runLintRulesInProgram(task, options, consumer)
+		}
+		if len(e.programs) == 1 && e.options.reservation != nil {
+			// Loading already acquired this reservation. Transfer its progress
+			// notifications to the native shards instead of admitting twice.
+			runProgram(0, e.options.reservation)
+		} else {
+			budget := runtime.GOMAXPROCS(0)
+			needsAdmission := len(e.programs) > budget
+			var estimates []int
+			if !e.options.SingleThreaded && len(e.programs) > 1 && (needsAdmission || (e.completePrograms && e.typeCheck)) {
+				estimates = make([]int, len(e.programs))
+				total, typeCheckWork := 0, 0
+				for index, task := range e.programs {
+					preceding := e.typeCheckWork(task.program)
+					estimates[index] = max(estimateProgramLintShards(task, budget), preceding)
+					total += estimates[index]
+					typeCheckWork += preceding
+				}
+				needsAdmission = needsAdmission || (typeCheckWork > 0 && total > budget)
+			}
+			if !e.options.SingleThreaded && len(e.programs) > 1 && needsAdmission {
+				runWithProgramAdmission(estimates, budget, runProgram)
+			} else {
+				work := newLintWorkGroup(e.options.SingleThreaded)
+				for index := range e.programs {
+					work.Queue(func() { runProgram(index, nil) })
+				}
+				work.RunAndWait()
+			}
+		}
+		e.programs = nil
+	}
+	for _, programResult := range programResults {
+		result.LintedFileCount += programResult.lintedFileCount
+		for name := range programResult.executedRules {
+			result.ExecutedRules[name] = struct{}{}
+		}
 	}
 	// The caller publishes type diagnostics after every native report and
 	// chooses dedupe survivors in this original Program order.
@@ -294,6 +303,22 @@ func (r *programReservation) done() {
 	a.notify()
 }
 
+// ensureAtLeast raises the active reservation before pre-native work when a
+// streaming caller's initial hint was smaller than the work about to run,
+// without raising retained so native ready()/done() still replenish capacity.
+func (r *programReservation) ensureAtLeast(work int) {
+	if r == nil || work <= 0 {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.remaining < work {
+		a.shards += work - r.remaining
+		r.remaining = work
+	}
+}
+
 // retainUntilClose preserves capacity for work following the native shards.
 // The initial estimate includes this hint before admission; native progress
 // returns only capacity above it. A nil reservation keeps direct execution.
@@ -311,8 +336,8 @@ func (r *programReservation) retainUntilClose(work int) {
 	}
 }
 
-// close runs after native shards and any following diagnostics join. It
-// returns retained capacity and work skipped by an abnormal exit, and only
+// close runs after the admitted Program work and any retained consumers join.
+// It returns retained capacity and work skipped by an abnormal exit, and only
 // then releases the Program slot.
 func (r *programReservation) close() {
 	a := r.admission

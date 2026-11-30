@@ -153,7 +153,7 @@ func TestCompleteProgramsRetainsCapacityAfterNativeJoins(t *testing.T) {
 						reservation.done()
 					}
 					close(nativeJoined)
-					<-release // Program diagnostics still borrow the admitted capacity.
+					<-release // Retained consumer (e.g. streamed binding/plugin) still borrows capacity.
 				})
 			}()
 			select {
@@ -163,17 +163,81 @@ func TestCompleteProgramsRetainsCapacityAfterNativeJoins(t *testing.T) {
 			}
 			select {
 			case <-nextEntered:
-				t.Fatal("native completion returned capacity still needed by program diagnostics")
+				t.Fatal("native completion returned capacity still retained until close")
 			case <-time.After(20 * time.Millisecond):
 			}
 			unblock()
 			select {
 			case <-nextEntered:
 			case <-time.After(5 * time.Second):
-				t.Fatal("completed diagnostics did not return capacity")
+				t.Fatal("closing reservation did not return retained capacity")
 			}
 		})
 	}
+}
+
+func TestProgramReservationEnsureAtLeastReplenishesOnNativeReady(t *testing.T) {
+	slotOneEntered := make(chan struct{})
+	ensureApplied := make(chan struct{})
+	slotOneClosed := make(chan struct{})
+	releasePreNative := make(chan struct{})
+	var releasePreNativeOnce sync.Once
+	unblockPreNative := func() { releasePreNativeOnce.Do(func() { close(releasePreNative) }) }
+	releaseNative := make(chan struct{})
+	var releaseNativeOnce sync.Once
+	unblockNative := func() { releaseNativeOnce.Do(func() { close(releaseNative) }) }
+	nextEntered := make(chan struct{})
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		unblockPreNative()
+		unblockNative()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	go func() {
+		defer close(finished)
+		// Wait until both index 0 and index 1 have entered under limit=2
+		// (shards=2, programs=2), blocking index 2. Only then does index 0
+		// call ensureAtLeast(2) (shards=3) before index 1 closes (shards=2,
+		// programs=1), so index 2 stays blocked until index 0's ready(1)
+		// replenishes shards back to 1.
+		runWithProgramAdmission([]int{1, 1, 1}, 2, func(index int, reservation *programReservation) {
+			switch index {
+			case 0:
+				<-slotOneEntered
+				reservation.ensureAtLeast(2)
+				close(ensureApplied)
+				<-releasePreNative
+				reservation.ready(1)
+				<-releaseNative
+				reservation.done()
+			case 1:
+				close(slotOneEntered)
+				<-ensureApplied
+				defer close(slotOneClosed)
+			case 2:
+				close(nextEntered)
+			}
+		})
+	}()
+
+	select {
+	case <-slotOneClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slot 1 did not close after ensureAtLeast")
+	}
+	select {
+	case <-nextEntered:
+		t.Fatal("next program entered while ensureAtLeast held the full budget")
+	case <-time.After(20 * time.Millisecond):
+	}
+	unblockPreNative()
+	select {
+	case <-nextEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("native ready(1) did not replenish capacity after pre-native work")
+	}
+	unblockNative()
 }
 
 func TestCheckerFreeLintWorkerCountKeepsSmallSetsSerial(t *testing.T) {

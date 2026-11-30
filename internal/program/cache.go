@@ -3,8 +3,10 @@ package program
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"weak"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 )
 
@@ -25,6 +27,14 @@ type derivedCache struct {
 	// index on first lookup. Keys are path strings and values are *ast.SourceFile
 	// (possibly typed nil), so nothing retains a strong reference to Program.
 	resolvedModuleFiles sync.Map
+
+	// noEmitDiags caches the first complete (non-canceled) NoEmitDiagnostics
+	// result for this immutable generation. *ast.Diagnostic references only
+	// source files and message data, never Program or Checker.
+	noEmitMu     sync.Mutex
+	noEmitReady  atomic.Bool
+	noEmitActive chan struct{}
+	noEmitDiags  []*ast.Diagnostic
 }
 
 type derivedValue struct {

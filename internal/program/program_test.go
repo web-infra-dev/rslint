@@ -933,3 +933,290 @@ func TestCompilerQueriesDeclarationDiagnosticsDoesNotDeadlockWithSingleSlotPool(
 		}
 	})
 }
+
+func TestNoEmitDiagnosticsCachesCompleteResultAndIgnoresCanceledCalls(t *testing.T) {
+	const root = "/program-no-emit-cache-test"
+	errorFile := tspath.ResolvePath(root, "error.ts")
+	queriesFile := tspath.ResolvePath(root, "queries.ts")
+	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		errorFile: "export const count: number = \"bad\";\n",
+		queriesFile: `// @ts-nocheck
+export {};
+interface Link { value: Link }
+type Value<T> = T extends { value: infer V } ? Value<V> : T;
+declare function getCallback(): Value<Link>;
+declare const eventName: string;
+getCallback()(eventName);
+`,
+	})
+	host := utils.CreateCompilerHost(root, fs)
+	raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+		Strict:       core.TSTrue,
+		NoEmit:       core.TSTrue,
+		SkipLibCheck: core.TSTrue,
+	}, []string{errorFile, queriesFile}, host)
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptions: %v", err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+
+	// A canceled call must return nil without poisoning the generation cache.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := p.NoEmitDiagnostics(canceledCtx); got != nil {
+		t.Fatalf("canceled NoEmitDiagnostics = %d diagnostics, want nil", len(got))
+	}
+
+	hasTS2322 := func(diags []*ast.Diagnostic) bool {
+		for _, d := range diags {
+			if d != nil && d.Code() == 2322 && d.File() != nil && d.File().FileName() == errorFile {
+				return true
+			}
+		}
+		return false
+	}
+
+	first := p.NoEmitDiagnostics(context.Background())
+	if !hasTS2322(first) {
+		t.Fatalf("first NoEmitDiagnostics missing TS2322 in %s (got %d diagnostics)", errorFile, len(first))
+	}
+	// Mutating the caller's slice must not corrupt the cached diagnostics.
+	first[0] = nil
+
+	// Simulate a lint rule querying getCallback() in the @ts-nocheck file after
+	// the initial type-check pass, leaving a file-less TS2589 in GlobalDiagnostics.
+	sf := p.GetSourceFile(queriesFile)
+	if sf == nil {
+		t.Fatal("missing queries.ts source file")
+	}
+	c, done := p.TypeCheckerForFileExclusive(context.Background(), sf)
+	matchedCall := false
+	var visit func(*ast.Node)
+	visit = func(node *ast.Node) {
+		if node == nil {
+			return
+		}
+		if node.Kind == ast.KindCallExpression {
+			call := node.AsCallExpression()
+			if call.Expression != nil && call.Expression.Kind == ast.KindCallExpression {
+				matchedCall = true
+				_ = c.GetTypeAtLocation(call.Expression)
+			}
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			visit(child)
+			return false
+		})
+	}
+	visit(sf.AsNode())
+	done()
+	if !matchedCall {
+		t.Fatal("fixture did not match chained getCallback()(eventName) call")
+	}
+	var hasFilelessTS2589 bool
+	for _, d := range p.CompilerQueries().Diagnostics(context.Background(), lintprogram.GlobalDiagnostics, nil) {
+		if d.File() == nil && d.Code() == 2589 {
+			hasFilelessTS2589 = true
+			break
+		}
+	}
+	if !hasFilelessTS2589 {
+		t.Fatal("precondition failed: expected file-less TS2589 in GlobalDiagnostics after querying @ts-nocheck file")
+	}
+
+	// Subsequent calls on the same Program (and on a second facade over the same
+	// compiler generation) must reuse the cached complete diagnostic result.
+	if second := p.NoEmitDiagnostics(context.Background()); !hasTS2322(second) {
+		t.Fatalf("second NoEmitDiagnostics dropped TS2322 after GlobalDiagnostics pollution (got %d diagnostics)", len(second))
+	}
+	facade2 := lintprogram.NewFromCompiler(raw)
+	if third := facade2.NoEmitDiagnostics(context.Background()); !hasTS2322(third) {
+		t.Fatalf("second facade NoEmitDiagnostics dropped TS2322 (got %d diagnostics)", len(third))
+	}
+	if got := p.NoEmitDiagnostics(canceledCtx); got != nil {
+		t.Fatalf("canceled NoEmitDiagnostics after warm cache = %d diagnostics, want nil", len(got))
+	}
+}
+
+type pausingCheckerPool struct {
+	program   *compiler.Program
+	mu        sync.Mutex
+	checker   *checker.Checker
+	sem       chan struct{}
+	pauseOnce sync.Once
+	entered   chan struct{}
+	release   chan struct{}
+}
+
+func (p *pausingCheckerPool) GetChecker(ctx context.Context, _ *ast.SourceFile) (*checker.Checker, func()) {
+	p.pauseOnce.Do(func() {
+		close(p.entered)
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+		}
+	})
+	p.sem <- struct{}{}
+	p.mu.Lock()
+	if p.checker == nil {
+		p.checker, _ = checker.NewChecker(p.program, nil)
+	}
+	c := p.checker
+	p.mu.Unlock()
+	return c, sync.OnceFunc(func() {
+		p.mu.Lock()
+		if c.WasCanceled() && p.checker == c {
+			p.checker = nil
+		}
+		p.mu.Unlock()
+		<-p.sem
+	})
+}
+
+func (p *pausingCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
+	return nil
+}
+
+func TestNoEmitDiagnosticsWaiterRespectsContextDeadlineAndLeaderCancel(t *testing.T) {
+	const root = "/program-no-emit-waiter-test"
+	errorFile := tspath.ResolvePath(root, "error.ts")
+	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		errorFile: "export const count: number = \"bad\";\n",
+	})
+	host := utils.CreateCompilerHost(root, fs)
+	base, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+		Strict:       core.TSTrue,
+		NoEmit:       core.TSTrue,
+		SkipLibCheck: core.TSTrue,
+	}, []string{errorFile}, host)
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptions: %v", err)
+	}
+	hasTS2322 := func(diags []*ast.Diagnostic) bool {
+		for _, d := range diags {
+			if d != nil && d.Code() == 2322 && d.File() != nil && d.File().FileName() == errorFile {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("waiter returns at its own deadline while leader is paused", func(t *testing.T) {
+		pool := &pausingCheckerPool{
+			sem:     make(chan struct{}, 1),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(pool.release) }) }
+		raw := compiler.NewProgram(compiler.ProgramOptions{
+			Config: base.CommandLine(),
+			Host:   host,
+			CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
+				pool.program = prog
+				return pool
+			},
+		})
+		p := lintprogram.NewFromCompiler(raw)
+
+		leaderDone := make(chan []*ast.Diagnostic, 1)
+		leaderJoined := make(chan struct{})
+		t.Cleanup(func() {
+			unblock()
+			<-leaderJoined
+		})
+		go func() {
+			defer close(leaderJoined)
+			leaderDone <- p.NoEmitDiagnostics(context.Background())
+		}()
+
+		select {
+		case <-pool.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("leader did not enter GetChecker")
+		}
+
+		waiterCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		waiterDone := make(chan []*ast.Diagnostic, 1)
+		go func() {
+			waiterDone <- p.NoEmitDiagnostics(waiterCtx)
+		}()
+
+		select {
+		case got := <-waiterDone:
+			if got != nil {
+				t.Fatalf("timed-out waiter got %d diagnostics, want nil", len(got))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiter stayed blocked past its context deadline while leader was paused")
+		}
+
+		// Resuming the leader must finish cleanly and populate the cache.
+		unblock()
+		if got := <-leaderDone; !hasTS2322(got) {
+			t.Fatalf("resumed leader missing TS2322, got %d diagnostics", len(got))
+		}
+		if got := p.NoEmitDiagnostics(context.Background()); !hasTS2322(got) {
+			t.Fatalf("cached NoEmitDiagnostics missing TS2322, got %d diagnostics", len(got))
+		}
+	})
+
+	t.Run("waiter takes over cleanly when leader is canceled", func(t *testing.T) {
+		pool := &pausingCheckerPool{
+			sem:     make(chan struct{}, 1),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(pool.release) }) }
+		raw := compiler.NewProgram(compiler.ProgramOptions{
+			Config: base.CommandLine(),
+			Host:   host,
+			CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
+				pool.program = prog
+				return pool
+			},
+		})
+		p := lintprogram.NewFromCompiler(raw)
+
+		leaderCtx, cancelLeader := context.WithCancel(context.Background())
+		leaderDone := make(chan []*ast.Diagnostic, 1)
+		leaderJoined := make(chan struct{})
+		t.Cleanup(func() {
+			cancelLeader()
+			unblock()
+			<-leaderJoined
+		})
+		go func() {
+			defer close(leaderJoined)
+			leaderDone <- p.NoEmitDiagnostics(leaderCtx)
+		}()
+
+		select {
+		case <-pool.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("leader did not enter GetChecker")
+		}
+
+		waiterDone := make(chan []*ast.Diagnostic, 1)
+		go func() {
+			waiterDone <- p.NoEmitDiagnostics(context.Background())
+		}()
+
+		// Cancel the leader while the waiter is active; the waiter must take over
+		// and return the complete diagnostics.
+		cancelLeader()
+		if got := <-leaderDone; got != nil {
+			t.Fatalf("canceled leader got %d diagnostics, want nil", len(got))
+		}
+		select {
+		case got := <-waiterDone:
+			if !hasTS2322(got) {
+				t.Fatalf("waiter after leader cancel missing TS2322, got %d diagnostics", len(got))
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("waiter did not take over after leader cancellation")
+		}
+	})
+}

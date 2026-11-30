@@ -246,15 +246,16 @@ func (p PluginFailurePolicy) valid() bool {
 type ProgramExecution uint8
 
 const (
-	// ProgramPhases joins all native tasks before starting program diagnostics.
-	// This is the compatibility default for API, autofix, and editor requests.
+	// ProgramPhases completes program diagnostics before starting native lint
+	// tasks, then publishes type diagnostics after native reports. This is the
+	// compatibility default for API, autofix, and editor requests.
 	ProgramPhases ProgramExecution = iota
-	// ProgramComplete runs each Program's diagnostics after its native workers
-	// join. Native progress retains capacity for the pending diagnostics until
-	// the task completes. Other Programs may still be linting; diagnostics are
-	// buffered in input order and reported only after all native reports. This
-	// is an explicit opt-in for non-mutating batch requests whose rules permit
-	// that interleaving.
+	// ProgramComplete runs each Program's diagnostics before its own native
+	// workers start, releasing its checker locks before native shards acquire
+	// checkers. Other Programs may still be linting or type-checking; type
+	// diagnostics are buffered in input order and reported only after all
+	// native reports. This is an explicit opt-in for non-mutating batch
+	// requests whose rules permit that interleaving.
 	ProgramComplete
 )
 
