@@ -26,7 +26,7 @@ allowBuilds:
 
 catalog:
   '@microsoft/api-extractor': ^7.58.12
-  '@napi-rs/cli': ^3.10.12
+  '@napi-rs/cli': ^3.11.1
   esbuild: ^0.28.2
   jiti: ^2.7.0
   json-schema-to-typescript: ^15.0.4
