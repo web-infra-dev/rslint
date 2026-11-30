@@ -41,7 +41,6 @@ const (
 )
 
 type restType struct {
-	Index         int
 	Kind          restTypeKind
 	Type          *checker.Type
 	TypeArguments []*checker.Type
@@ -57,78 +56,78 @@ func newFunctionSignature(
 	}
 
 	parameters := checker.Signature_parameters(signature)
-	var paramTypes []*checker.Type
-	var restT restType
-	hasRestType := false
-
+	restIndex := -1
 	for i, param := range parameters {
-		t := typeChecker.GetTypeOfSymbolAtLocation(param, node)
-		constrainedType := checker.Checker_getBaseConstraintOfType(typeChecker, t)
-		if constrainedType == nil {
-			constrainedType = t
+		decl := param.ValueDeclaration
+		if decl == nil && len(param.Declarations) != 0 {
+			decl = param.Declarations[0]
 		}
-
-		if len(param.Declarations) != 0 {
-			decl := param.Declarations[0]
-			if utils.IsRestParameterDeclaration(decl) {
-				if checker.IsTupleType(constrainedType) {
-					restT = restType{
-						Index:         i,
-						Kind:          restTypeKindTuple,
-						TypeArguments: checker.Checker_getTypeArguments(typeChecker, constrainedType),
-					}
-				} else if elementType := utils.GetNumberIndexType(typeChecker, constrainedType); elementType != nil {
-					restT = restType{
-						Type:  elementType,
-						Index: i,
-						Kind:  restTypeKindArray,
-					}
-				} else {
-					restT = restType{
-						Type:  constrainedType,
-						Index: i,
-						Kind:  restTypeKindOther,
-					}
-				}
-				hasRestType = true
-				break
-			}
+		if decl != nil && utils.IsRestParameterDeclaration(decl) {
+			restIndex = i
+			break
 		}
-
-		if paramTypes == nil {
-			paramTypes = make([]*checker.Type, 0, len(parameters))
-		}
-		paramTypes = append(paramTypes, t)
 	}
 
 	return functionSignature{
-		paramTypes:  paramTypes,
-		restType:    restT,
-		hasRestType: hasRestType,
+		parameters: parameters,
+		restIndex:  restIndex,
 	}, true
 }
 
 type functionSignature struct {
-	hasConsumedArguments bool
-	parameterTypeIndex   int
-
-	paramTypes  []*checker.Type
-	restType    restType
-	hasRestType bool
+	parameters   []*ast.Symbol
+	restIndex    int
+	restType     restType
+	restResolved bool
 }
 
-func (s *functionSignature) consumeRemainingArguments() {
-	s.hasConsumedArguments = true
+func (s *functionSignature) resolveRestType(typeChecker *checker.Checker, node *ast.Node) {
+	if s.restResolved {
+		return
+	}
+	s.restResolved = true
+
+	param := s.parameters[s.restIndex]
+	t := typeChecker.GetTypeOfSymbolAtLocation(param, node)
+	constrainedType := checker.Checker_getBaseConstraintOfType(typeChecker, t)
+	if constrainedType == nil {
+		constrainedType = t
+	}
+
+	if checker.IsTupleType(constrainedType) {
+		s.restType = restType{
+			Kind:          restTypeKindTuple,
+			TypeArguments: checker.Checker_getTypeArguments(typeChecker, constrainedType),
+		}
+	} else if elementType := utils.GetNumberIndexType(typeChecker, constrainedType); elementType != nil {
+		s.restType = restType{
+			Type: elementType,
+			Kind: restTypeKindArray,
+		}
+	} else {
+		s.restType = restType{
+			Type: constrainedType,
+			Kind: restTypeKindOther,
+		}
+	}
 }
 
-func (s *functionSignature) getNextParameterType() *checker.Type {
-	index := s.parameterTypeIndex
-	s.parameterTypeIndex += 1
+func (s *functionSignature) getParameterType(
+	typeChecker *checker.Checker,
+	node *ast.Node,
+	index int,
+	hasConsumedArguments bool,
+) *checker.Type {
+	regularCount := len(s.parameters)
+	if s.restIndex >= 0 {
+		regularCount = s.restIndex
+	}
 
-	if index >= len(s.paramTypes) || s.hasConsumedArguments {
-		if !s.hasRestType {
+	if index >= regularCount || hasConsumedArguments {
+		if s.restIndex < 0 {
 			return nil
 		}
+		s.resolveRestType(typeChecker, node)
 
 		switch s.restType.Kind {
 		case restTypeKindTuple:
@@ -136,7 +135,7 @@ func (s *functionSignature) getNextParameterType() *checker.Type {
 			if len(typeArguments) == 0 {
 				return nil
 			}
-			if s.hasConsumedArguments {
+			if hasConsumedArguments {
 				// all types consumed by a rest - just assume it's the last type
 				// there is one edge case where this is wrong, but we ignore it because
 				// it's rare and really complicated to handle
@@ -144,7 +143,7 @@ func (s *functionSignature) getNextParameterType() *checker.Type {
 				return typeArguments[len(typeArguments)-1]
 			}
 
-			typeIndex := index - s.restType.Index
+			typeIndex := index - s.restIndex
 			if typeIndex >= len(typeArguments) {
 				return typeArguments[len(typeArguments)-1]
 			}
@@ -153,8 +152,10 @@ func (s *functionSignature) getNextParameterType() *checker.Type {
 		case restTypeKindArray, restTypeKindOther:
 			return s.restType.Type
 		}
+		return nil
 	}
-	return s.paramTypes[index]
+
+	return typeChecker.GetTypeOfSymbolAtLocation(s.parameters[index], node)
 }
 
 var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
@@ -195,22 +196,50 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			// ignore any-typed calls as these are caught by no-unsafe-call
-			if utils.IsTypeAnyType(ctx.TypeChecker.GetTypeAtLocation(callee)) {
+			firstCheckable := -1
+			for i, argument := range args {
+				if argument.Kind == ast.KindSpreadElement || !utils.IsGuaranteedSafeLiteral(ast.SkipParentheses(argument)) {
+					firstCheckable = i
+					break
+				}
+			}
+			if firstCheckable < 0 {
 				return
 			}
 
-			signature, ok := newFunctionSignature(ctx.TypeChecker, node)
-			if !ok {
-				panic("Expected to a signature resolved")
+			// ignore any-typed calls as these are caught by no-unsafe-call
+			calleeType := ctx.TypeChecker.GetTypeAtLocation(callee)
+			if utils.IsTypeAnyType(calleeType) {
+				return
 			}
 
+			var signature functionSignature
+			signatureLoaded := false
+
+			ensureSignature := func() {
+				if !signatureLoaded {
+					var ok bool
+					signature, ok = newFunctionSignature(ctx.TypeChecker, node)
+					if !ok {
+						panic("Expected to a signature resolved")
+					}
+					signatureLoaded = true
+				}
+			}
+
+			argIndex := firstCheckable
+			hasConsumedArguments := false
 			if ast.IsTaggedTemplateExpression(node) {
 				// Consumes the first parameter (TemplateStringsArray) of the function called with TaggedTemplateExpression.
-				signature.getNextParameterType()
+				argIndex += 1
 			}
 
-			for _, argument := range args {
+			getParameterType := func(index int, consumed bool) *checker.Type {
+				ensureSignature()
+				return signature.getParameterType(ctx.TypeChecker, node, index, consumed)
+			}
+
+			for _, argument := range args[firstCheckable:] {
 				switch argument.Kind {
 				// spreads consume
 				case ast.KindSpreadElement:
@@ -230,8 +259,13 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 						// foo(...[tuple1, tuple2])
 						spreadTypeArguments := checker.Checker_getTypeArguments(ctx.TypeChecker, spreadArgType)
 						for _, tupleType := range spreadTypeArguments {
-							parameterType := signature.getNextParameterType()
-							if parameterType == nil {
+							index := argIndex
+							argIndex += 1
+							parameterType := getParameterType(index, hasConsumedArguments)
+							if parameterType == nil || utils.IsTypeFlagSet(parameterType, checker.TypeFlagsAny|checker.TypeFlagsUnknown) {
+								continue
+							}
+							if !utils.IsTypeAnyType(tupleType) && (!utils.IsTypeReference(tupleType) || !utils.IsTypeReference(parameterType) || tupleType.Target() != parameterType.Target()) {
 								continue
 							}
 							_, _, unsafe := utils.IsUnsafeAssignment(
@@ -249,18 +283,28 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 						if checker.TupleType_combinedFlags(spreadArgType.Target().AsTupleType())&checker.ElementFlagsVariable != 0 {
 							// the last element was a rest - so all remaining defined arguments can be considered "consumed"
 							// all remaining arguments should be compared against the rest type (if one exists)
-							signature.consumeRemainingArguments()
+							hasConsumedArguments = true
 						}
 					}
 
 				default:
-					parameterType := signature.getNextParameterType()
-					if parameterType == nil {
+					index := argIndex
+					argIndex += 1
+
+					reportNode := ast.SkipParentheses(argument)
+					if utils.IsGuaranteedSafeLiteral(reportNode) {
+						continue
+					}
+					parameterType := getParameterType(index, hasConsumedArguments)
+					if parameterType == nil || utils.IsTypeFlagSet(parameterType, checker.TypeFlagsAny|checker.TypeFlagsUnknown) {
+						continue
+					}
+					argumentType := ctx.TypeChecker.GetTypeAtLocation(reportNode)
+
+					if !utils.IsTypeAnyType(argumentType) && (!utils.IsTypeReference(argumentType) || !utils.IsTypeReference(parameterType) || argumentType.Target() != parameterType.Target()) {
 						continue
 					}
 
-					reportNode := ast.SkipParentheses(argument)
-					argumentType := ctx.TypeChecker.GetTypeAtLocation(reportNode)
 					_, _, unsafe := utils.IsUnsafeAssignment(
 						argumentType,
 						parameterType,
