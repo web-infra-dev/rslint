@@ -14,6 +14,20 @@ type jestCallParseResult struct {
 	reason string
 }
 
+type jestSymbolRefKind uint8
+
+const (
+	jestSymbolRefGlobal jestSymbolRefKind = iota
+	jestSymbolRefImport
+	jestSymbolRefLocalShadow
+)
+
+type jestSymbolRefCacheEntry struct {
+	kind         jestSymbolRefKind
+	importedName string
+	originalNode *ast.Node
+}
+
 // JestCallAnalysis owns reusable Jest call, parse-reason, and callback results
 // for one file. It intentionally models only Jest's existing semantics; the
 // larger Rstest analysis has framework-specific provenance and execution-mode
@@ -21,6 +35,7 @@ type jestCallParseResult struct {
 type JestCallAnalysis struct {
 	ctx                     rule.RuleContext
 	fnCalls                 map[*ast.Node]jestCallParseResult
+	symbolRefs              map[*ast.Symbol]jestSymbolRefCacheEntry
 	calls                   []*ast.Node
 	functions               map[string]*ast.Node
 	indexed                 bool
@@ -105,7 +120,7 @@ func (analysis *JestCallAnalysis) parseFnCallResult(node *ast.Node) jestCallPars
 	if result, ok := analysis.fnCalls[node]; ok {
 		return result
 	}
-	result := parseJestFnCallWithReason(node, analysis.ctx)
+	result := analysis.parseJestFnCallWithReason(node)
 	analysis.fnCalls[node] = result
 	return result
 }

@@ -955,6 +955,36 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Type-alias return annotations stay report-only (ES5 TS1055 / wrong ctor).
+			{
+				Code: `type Task<T> = Promise<T>; test("waits for work", (): Task<void> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Union of callback signatures & overload selection stay sound.
+			{
+				Code: `type Handler = ((value: "ready") => void | (() => void)) | ((value: string) => void | object); interface NativeThen { then(handler: Handler): Promise<void>; } const Native: { resolve(v: "ready"): NativeThen } = Promise; test("union callback parameter mismatch", async () => { await Native.resolve("ready").then((value: "ready") => { expect(Promise.resolve(value)).resolves.toBe("ready"); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("overload steals narrower return", async () => { const state: "ready" = await Native.resolve("ready").finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Structurally compatible `PromiseLike<T>` sub-interface still autofixes.
+			{
+				Code: `interface Task<T> extends PromiseLike<T> {} declare function read(): PromiseLike<number>; interface CleanupResult { finally(cleanup: () => void | Task<number>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("structurally compatible PromiseLike", async () => { await Native.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); });`,
+				Output: []string{
+					`interface Task<T> extends PromiseLike<T> {} declare function read(): PromiseLike<number>; interface CleanupResult { finally(cleanup: () => void | Task<number>): Promise<number>; } const Native: { resolve(n: number): CleanupResult } = Promise; test("structurally compatible PromiseLike", async () => { await Native.resolve(7).finally(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 			// Non-asserting wrappers (`satisfies`, `!`) on a fresh native Promise still autofix.
 			{
 				Code: `test("fresh promise with satisfies", async () => { await (Promise.resolve(7) satisfies Promise<number>).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
@@ -1148,6 +1178,19 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		fmt.Fprintf(&b12, "test('a%d', async () => { await P.resolve(%d).finally(() => { expect(P.resolve(%d)).resolves.toBe(%d); }); });\n", i, i, i, i)
 	}
 
+	var b13 strings.Builder
+	b13.WriteString("type Status = ")
+	for i := range 1024 {
+		if i > 0 {
+			b13.WriteString(" | ")
+		}
+		fmt.Fprintf(&b13, "'s%d'", i)
+	}
+	b13.WriteString(";\n")
+	for i := range 1024 {
+		fmt.Fprintf(&b13, "test('u%d', (): Promise<Status> => { expect(Promise.resolve(%d)).resolves.toBe(%d); return Promise.resolve('s%d' as Status); });\n", i, i, i, i)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
@@ -1166,6 +1209,7 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		{name: "many-annotated-promise-callbacks", code: b10.String(), wantDiagSize: 4000},
 		{name: "many-merged-promise-augmentations", code: b11.String(), wantDiagSize: 4000},
 		{name: "many-merged-alias-interfaces", code: b12.String(), wantDiagSize: 4000},
+		{name: "many-shared-wide-union-callbacks", code: b13.String(), wantDiagSize: 1024},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {
@@ -1199,7 +1243,7 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		if len(diagnostics) != tc.wantDiagSize {
 			t.Fatalf("%s reported %d diagnostics; want %d", tc.name, len(diagnostics), tc.wantDiagSize)
 		}
-		if tc.name == "many-merged-promise-augmentations" || tc.name == "many-merged-alias-interfaces" {
+		if tc.name == "many-merged-promise-augmentations" || tc.name == "many-merged-alias-interfaces" || tc.name == "many-shared-wide-union-callbacks" {
 			for i, d := range diagnostics {
 				if len(d.Fixes()) == 0 {
 					t.Fatalf("%s diagnostic %d had no fix; expected autofix", tc.name, i)

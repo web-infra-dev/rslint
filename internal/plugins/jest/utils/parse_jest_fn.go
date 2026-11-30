@@ -29,10 +29,11 @@ const (
 	JestGlobalsModule                 = "@jest/globals"
 )
 
-func parseJestFnCallWithReason(node *ast.Node, ctx rule.RuleContext) jestCallParseResult {
+func (analysis *JestCallAnalysis) parseJestFnCallWithReason(node *ast.Node) jestCallParseResult {
 	if node == nil || node.Kind != ast.KindCallExpression {
 		return jestCallParseResult{}
 	}
+	ctx := analysis.ctx
 
 	memberEntries := GetJestFnMemberEntries(node)
 	if len(memberEntries) == 0 || memberEntries[0].Node == nil || memberEntries[0].Node.Kind != ast.KindIdentifier {
@@ -48,7 +49,7 @@ func parseJestFnCallWithReason(node *ast.Node, ctx rule.RuleContext) jestCallPar
 	callExpr := node.AsCallExpression()
 	if isEachFactoryCall(callExpr, members) || isInvalidTaggedTemplateCall(callExpr, members) {
 		return jestCallParseResult{
-			reason: rejectedExpectParseReason(node, localName, memberEntries, ctx),
+			reason: analysis.rejectedExpectParseReason(node, localName, memberEntries),
 		}
 	}
 	if isInnerExpectCall(node, localName, members, ctx.Settings) {
@@ -56,7 +57,7 @@ func parseJestFnCallWithReason(node *ast.Node, ctx rule.RuleContext) jestCallPar
 	}
 
 	localNode := memberEntries[0].Node
-	name, originalNode, headType := resolveJestFunctionIdentifierReference(localName, localNode, ctx)
+	name, originalNode, headType := analysis.resolveJestFunctionIdentifierReference(localName, localNode)
 	if name == "" {
 		return jestCallParseResult{}
 	}
@@ -117,14 +118,13 @@ func parseJestFnCallWithReason(node *ast.Node, ctx rule.RuleContext) jestCallPar
 // shapes that cannot be successful Jest calls. The ordinary parser still
 // returns no parsed call for these shapes; only the reason-aware analysis
 // consumes this result.
-func rejectedExpectParseReason(
+func (analysis *JestCallAnalysis) rejectedExpectParseReason(
 	node *ast.Node,
 	localName string,
 	memberEntries []ParsedJestFnMemberEntry,
-	ctx rule.RuleContext,
 ) string {
-	name, _, _ := resolveJestFunctionIdentifierReference(localName, memberEntries[0].Node, ctx)
-	if ApplyGlobalJestAlias(name, ctx.Settings) != "expect" {
+	name, _, _ := analysis.resolveJestFunctionIdentifierReference(localName, memberEntries[0].Node)
+	if ApplyGlobalJestAlias(name, analysis.ctx.Settings) != "expect" {
 		return ExpectParseReasonNone
 	}
 
@@ -246,18 +246,52 @@ func findExpectModifiersAndMatcher(entries []ParsedJestFnMemberEntry) (
 	return nil, nil, ExpectParseReasonMatcherNotFound
 }
 
-func resolveJestFunctionIdentifierReference(
+func (analysis *JestCallAnalysis) resolveJestFunctionIdentifierReference(
 	localName string,
 	identifier *ast.Node,
-	ctx rule.RuleContext,
 ) (string, *ast.Node, JestImportMode) {
-	return testFramework.ResolveFunctionIdentifierReferenceFromSymbol(
+	if identifier == nil || identifier.Kind != ast.KindIdentifier {
+		return localName, identifier, JEST_GLOBAL_MODE
+	}
+	sym := analysis.ctx.Refs.Resolve(identifier)
+	if sym == nil {
+		return localName, identifier, JEST_GLOBAL_MODE
+	}
+	if entry, ok := analysis.symbolRefs[sym]; ok {
+		switch entry.kind {
+		case jestSymbolRefImport:
+			return entry.importedName, entry.originalNode, JEST_IMPORT_MODE
+		case jestSymbolRefLocalShadow:
+			return "", nil, JEST_GLOBAL_MODE
+		default:
+			return localName, identifier, JEST_GLOBAL_MODE
+		}
+	}
+	name, originalNode, mode := testFramework.ResolveFunctionIdentifierReferenceFromSymbol(
 		localName,
 		identifier,
-		ctx.Refs.Resolve(identifier),
-		ctx.SourceFile,
+		sym,
+		analysis.ctx.SourceFile,
 		JestGlobalsModule,
 	)
+	var entry jestSymbolRefCacheEntry
+	switch {
+	case mode == JEST_IMPORT_MODE:
+		entry = jestSymbolRefCacheEntry{
+			kind:         jestSymbolRefImport,
+			importedName: name,
+			originalNode: originalNode,
+		}
+	case name == "":
+		entry = jestSymbolRefCacheEntry{kind: jestSymbolRefLocalShadow}
+	default:
+		entry = jestSymbolRefCacheEntry{kind: jestSymbolRefGlobal}
+	}
+	if analysis.symbolRefs == nil {
+		analysis.symbolRefs = map[*ast.Symbol]jestSymbolRefCacheEntry{}
+	}
+	analysis.symbolRefs[sym] = entry
+	return name, originalNode, mode
 }
 
 // ResolveFunctionReferenceForModule is the Jest-facing adapter for shared

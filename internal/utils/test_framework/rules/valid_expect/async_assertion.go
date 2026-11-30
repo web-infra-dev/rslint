@@ -58,6 +58,8 @@ type syncFnReturnSummary struct {
 const (
 	typeShadowPromise uint8 = 1 << iota
 	typeShadowGlobalThis
+	valueShadowPromise
+	valueShadowGlobalThis
 )
 
 // AsyncAssertionResolver caches per-file lookup state for resolving whether an
@@ -76,12 +78,18 @@ type AsyncAssertionResolver struct {
 	globalPromiseLikeType          *checker.Type
 	checkedGlobalPromiseVoidType   bool
 	globalPromiseVoidType          *checker.Type
+	checkedGlobalPromiseAnyType    bool
+	globalPromiseAnyType           *checker.Type
+	checkedGlobalThenSymbols       bool
+	globalPromiseThenSym           *ast.Symbol
+	globalPromiseLikeThenSym       *ast.Symbol
 	blockAwaitCache                map[*ast.Block]*blockAwaitSummary
 	arrayPureSuffixCache           map[*ast.Node]*arrayPureSuffixInfo
 	syncFnReturnCache              map[*ast.Node]syncFnReturnSummary
 	typeShadowCache                map[*ast.Node]uint8
 	sameFileRuntimeValueCache      map[*ast.Symbol]bool
 	singleSameFileValueCache       map[*ast.Symbol]*ast.Node
+	validAwaitedTypeCache          map[*checker.Type]bool
 }
 
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
@@ -1778,6 +1786,61 @@ func (r *AsyncAssertionResolver) getGlobalPromiseVoidType() *checker.Type {
 	return nil
 }
 
+func (r *AsyncAssertionResolver) getGlobalPromiseAnyType() *checker.Type {
+	if r == nil || r.typeChecker == nil {
+		return nil
+	}
+	if r.checkedGlobalPromiseAnyType {
+		return r.globalPromiseAnyType
+	}
+	r.checkedGlobalPromiseAnyType = true
+	globalPromise := r.getGlobalPromiseType()
+	if globalPromise == nil {
+		return nil
+	}
+	sym := r.typeChecker.GetGlobalSymbol("Promise", ast.SymbolFlagsValue, nil)
+	if sym == nil {
+		return nil
+	}
+	ctorType := r.typeChecker.GetTypeOfSymbol(sym)
+	if ctorType == nil {
+		return nil
+	}
+	protoSym := r.typeChecker.GetPropertyOfType(ctorType, "prototype")
+	if protoSym == nil {
+		return nil
+	}
+	protoType := r.typeChecker.GetTypeOfSymbol(protoSym)
+	if protoType != nil && protoType.ObjectFlags()&checker.ObjectFlagsReference != 0 && protoType.Target() == globalPromise {
+		if typeArgs := checker.Checker_getTypeArguments(r.typeChecker, protoType); len(typeArgs) == 1 &&
+			typeArgs[0] != nil && typeArgs[0].Flags()&checker.TypeFlagsAny != 0 {
+			r.globalPromiseAnyType = protoType
+			return protoType
+		}
+	}
+	return nil
+}
+
+func (r *AsyncAssertionResolver) getGlobalThenSymbols() (*ast.Symbol, *ast.Symbol) {
+	if r == nil || r.typeChecker == nil {
+		return nil, nil
+	}
+	if !r.checkedGlobalThenSymbols {
+		r.checkedGlobalThenSymbols = true
+		if gp := r.getGlobalPromiseType(); gp != nil {
+			if sym := r.typeChecker.GetPropertyOfType(gp, "then"); sym != nil {
+				r.globalPromiseThenSym = r.typeChecker.GetTargetSymbol(sym)
+			}
+		}
+		if gpl := r.getGlobalPromiseLikeType(); gpl != nil {
+			if sym := r.typeChecker.GetPropertyOfType(gpl, "then"); sym != nil {
+				r.globalPromiseLikeThenSym = r.typeChecker.GetTargetSymbol(sym)
+			}
+		}
+	}
+	return r.globalPromiseThenSym, r.globalPromiseLikeThenSym
+}
+
 func (r *AsyncAssertionResolver) isGlobalPromiseRef(t *checker.Type) bool {
 	if t == nil || t.ObjectFlags()&checker.ObjectFlagsReference == 0 {
 		return false
@@ -1800,41 +1863,138 @@ func (r *AsyncAssertionResolver) isGlobalPromiseOrPromiseLikeRef(t *checker.Type
 	return false
 }
 
-func hasValidAwaitedType(tc *checker.Checker, t *checker.Type) bool {
-	return hasValidAwaitedTypeDepth(tc, t, 0, nil)
-}
-
-func hasValidAwaitedTypeDepth(tc *checker.Checker, t *checker.Type, depth int, seen map[*checker.Type]bool) bool {
-	if tc == nil || t == nil {
+func (r *AsyncAssertionResolver) hasValidAwaitedType(t *checker.Type) bool {
+	if r == nil || r.typeChecker == nil || t == nil {
 		return true
 	}
-	if depth > 8 {
-		return false
+	valid, _ := r.hasValidAwaitedTypeDepth(t, 0, nil)
+	return valid
+}
+
+func (r *AsyncAssertionResolver) hasValidAwaitedTypeDepth(t *checker.Type, depth int, seen map[*checker.Type]bool) (bool, bool) {
+	if r == nil || r.typeChecker == nil || t == nil {
+		return true, false
 	}
-	for _, part := range internalUtils.UnionTypeParts(t) {
-		if part == nil || part.Flags()&(checker.TypeFlagsVoid|checker.TypeFlagsUndefined|checker.TypeFlagsNever|checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+	if r.validAwaitedTypeCache != nil {
+		if cached, ok := r.validAwaitedTypeCache[t]; ok {
+			return cached, false
+		}
+	}
+	if depth > 8 {
+		// Depth cap is context-dependent; mark non-cacheable so shallow
+		// intermediate types on the unwinding stack are never poisoned.
+		return false, true
+	}
+	tc := r.typeChecker
+	nonCacheable := false
+	valid := true
+	parts := internalUtils.UnionTypeParts(t)
+	for _, part := range parts {
+		// Primitives (string/number/bigint/boolean/enum/symbol/void/undefined/null),
+		// `any`, `unknown`, and `never` are never unwrapped by `await` and cannot
+		// have an invalid callable `then` member.
+		if part == nil || part.Flags()&(checker.TypeFlagsPrimitive|checker.TypeFlagsNever|checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
 			continue
 		}
+		if r.validAwaitedTypeCache != nil {
+			if cached, ok := r.validAwaitedTypeCache[part]; ok {
+				if !cached {
+					valid = false
+					break
+				}
+				continue
+			}
+		}
 		if seen[part] {
-			return false
+			return false, true
 		}
+		partValid := true
+		partNonCacheable := false
 		if checker.Checker_getAwaitedType(tc, part) == nil {
+			partValid = false
+		} else if promised := tc.GetPromisedTypeOfPromise(part); promised != nil {
+			if promised == part {
+				partValid = false
+			} else {
+				if seen == nil {
+					seen = map[*checker.Type]bool{}
+				}
+				seen[part] = true
+				ok, childNonCacheable := r.hasValidAwaitedTypeDepth(promised, depth+1, seen)
+				delete(seen, part)
+				partValid = ok
+				partNonCacheable = childNonCacheable
+			}
+		}
+		if !partNonCacheable {
+			if r.validAwaitedTypeCache == nil {
+				r.validAwaitedTypeCache = map[*checker.Type]bool{}
+			}
+			r.validAwaitedTypeCache[part] = partValid
+		} else {
+			nonCacheable = true
+		}
+		if !partValid {
+			valid = false
+			break
+		}
+	}
+	if !nonCacheable {
+		if r.validAwaitedTypeCache == nil {
+			r.validAwaitedTypeCache = map[*checker.Type]bool{}
+		}
+		r.validAwaitedTypeCache[t] = valid
+	}
+	return valid, nonCacheable
+}
+
+// structuralTargetAcceptsAwaitedPromise reports whether `Promise<awaited>` is
+// assignable to `targetArm` when `awaited` comes from a non-global thenable or
+// `undefined`/`never` return part.
+func (r *AsyncAssertionResolver) structuralTargetAcceptsAwaitedPromise(targetArm *checker.Type, awaited *checker.Type) bool {
+	tc := r.typeChecker
+	if targetArm.Flags()&checker.TypeFlagsNonPrimitive != 0 || tc.IsEmptyAnonymousObjectType(targetArm) {
+		return true
+	}
+	targetPromised := tc.GetPromisedTypeOfPromise(targetArm)
+	if targetPromised == nil || !checker.Checker_isTypeAssignableTo(tc, awaited, targetPromised) {
+		return false
+	}
+	if r.isGlobalPromiseOrPromiseLikeRef(targetArm) {
+		return true
+	}
+	promiseAny := r.getGlobalPromiseAnyType()
+	if promiseAny == nil || !checker.Checker_isTypeAssignableTo(tc, promiseAny, targetArm) {
+		return false
+	}
+	if len(tc.GetSignaturesOfType(targetArm, checker.SignatureKindCall)) > 0 ||
+		len(tc.GetSignaturesOfType(targetArm, checker.SignatureKindConstruct)) > 0 ||
+		len(checker.Checker_getIndexInfosOfType(tc, targetArm)) > 0 {
+		return false
+	}
+	globalPromise := r.getGlobalPromiseType()
+	globalPromiseThenSym, globalPromiseLikeThenSym := r.getGlobalThenSymbols()
+	for _, prop := range tc.GetPropertiesOfType(targetArm) {
+		if prop == nil {
+			continue
+		}
+		orig := tc.GetTargetSymbol(prop)
+		if prop.Name == "then" {
+			if orig != nil && (orig == globalPromiseLikeThenSym || orig == globalPromiseThenSym) {
+				continue
+			}
 			return false
 		}
-		if promised := tc.GetPromisedTypeOfPromise(part); promised != nil {
-			if promised == part {
-				return false
-			}
-			if seen == nil {
-				seen = map[*checker.Type]bool{}
-			}
-			seen[part] = true
-			ok := hasValidAwaitedTypeDepth(tc, promised, depth+1, seen)
-			delete(seen, part)
-			if !ok {
-				return false
+		if globalPromise != nil {
+			if gpProp := tc.GetPropertyOfType(globalPromise, prop.Name); gpProp != nil &&
+				orig != nil && orig == tc.GetTargetSymbol(gpProp) {
+				continue
 			}
 		}
+		if prop.Flags&ast.SymbolFlagsOptional != 0 && tc.GetPropertyOfType(promiseAny, prop.Name) == nil {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -1855,19 +2015,17 @@ func (r *AsyncAssertionResolver) targetArmAcceptsAsyncPart(node *ast.Node, fnPar
 		if checker.Checker_isTypeAssignableTo(tc, promiseVoid, targetArm) {
 			return true
 		}
-		if r.isGlobalPromiseOrPromiseLikeRef(targetArm) {
-			targetPromised := tc.GetPromisedTypeOfPromise(targetArm)
-			return targetPromised != nil && checker.Checker_isTypeAssignableTo(tc, tc.GetUndefinedType(), targetPromised)
-		}
-		return false
+		return r.structuralTargetAcceptsAwaitedPromise(targetArm, tc.GetUndefinedType())
 	}
 	if fnPart.Flags()&checker.TypeFlagsNever != 0 {
-		return checker.Checker_isTypeAssignableTo(tc, promiseVoid, targetArm) ||
-			r.isGlobalPromiseOrPromiseLikeRef(targetArm)
+		if checker.Checker_isTypeAssignableTo(tc, promiseVoid, targetArm) {
+			return true
+		}
+		return r.structuralTargetAcceptsAwaitedPromise(targetArm, tc.GetNeverType())
 	}
 	// Reject invalid async return types (TS1058, e.g. `Promise<{ then(): void }>`
 	// or `Promise<{ then(): void } | number>`) before checking assignability.
-	if !hasValidAwaitedType(tc, fnPart) {
+	if !r.hasValidAwaitedType(fnPart) {
 		return false
 	}
 	awaited := checker.Checker_getAwaitedType(tc, fnPart)
@@ -1900,20 +2058,71 @@ func (r *AsyncAssertionResolver) targetArmAcceptsAsyncPart(node *ast.Node, fnPar
 		if checker.Checker_isTypeAssignableTo(tc, promiseVoid, targetArm) {
 			return true
 		}
-		if r.isGlobalPromiseOrPromiseLikeRef(targetArm) {
-			targetPromised := tc.GetPromisedTypeOfPromise(targetArm)
-			return targetPromised != nil && checker.Checker_isTypeAssignableTo(tc, tc.GetUndefinedType(), targetPromised)
-		}
+		return r.structuralTargetAcceptsAwaitedPromise(targetArm, tc.GetUndefinedType())
+	}
+	return r.structuralTargetAcceptsAwaitedPromise(targetArm, awaited)
+}
+
+func isOptionalParamSymbol(sym *ast.Symbol) bool {
+	if sym == nil {
 		return false
 	}
-	if r.isGlobalPromiseOrPromiseLikeRef(targetArm) {
-		targetPromised := tc.GetPromisedTypeOfPromise(targetArm)
-		return targetPromised != nil && checker.Checker_isTypeAssignableTo(tc, awaited, targetPromised)
+	decl := sym.ValueDeclaration
+	if decl == nil || decl.Kind != ast.KindParameter {
+		return false
 	}
-	// Only property-less object targets (`object`, `{}`) are guaranteed not to
-	// observe the resolved type argument `T` via `.catch`/`.finally` signatures.
-	if targetArm.Flags()&checker.TypeFlagsNonPrimitive != 0 || tc.IsEmptyAnonymousObjectType(targetArm) {
+	p := decl.AsParameterDeclaration()
+	return p != nil && (p.QuestionToken != nil || p.Initializer != nil)
+}
+
+func callbackParamsCompatibleWithSig(tc *checker.Checker, fnSig *checker.Signature, targetSig *checker.Signature) bool {
+	if fnSig == nil || targetSig == nil {
+		return false
+	}
+	if len(fnSig.TypeParameters()) > 0 || len(targetSig.TypeParameters()) > 0 ||
+		fnSig.ThisParameter() != nil || targetSig.ThisParameter() != nil ||
+		fnSig.HasRestParameter() || targetSig.HasRestParameter() {
+		return false
+	}
+	fnParams := fnSig.Parameters()
+	targetParams := targetSig.Parameters()
+	if checker.Checker_getMinArgumentCount(tc, fnSig) > len(targetParams) {
+		return false
+	}
+	for i, fnParam := range fnParams {
+		fnParamType := tc.GetTypeOfSymbol(fnParam)
+		if fnParamType == nil {
+			return false
+		}
+		var targetParamType *checker.Type
+		if i < len(targetParams) {
+			targetParamType = tc.GetTypeOfSymbol(targetParams[i])
+			if isOptionalParamSymbol(targetParams[i]) && !isOptionalParamSymbol(fnParam) &&
+				!checker.Checker_isTypeAssignableTo(tc, tc.GetUndefinedType(), fnParamType) {
+				return false
+			}
+		} else {
+			targetParamType = tc.GetUndefinedType()
+		}
+		if targetParamType == nil || !checker.Checker_isTypeAssignableTo(tc, targetParamType, fnParamType) {
+			return false
+		}
+	}
+	return true
+}
+
+func callableTypeHasIncompatibleExtraMembers(tc *checker.Checker, fnType *checker.Type, t *checker.Type) bool {
+	if len(tc.GetSignaturesOfType(t, checker.SignatureKindConstruct)) > 0 ||
+		len(checker.Checker_getIndexInfosOfType(tc, t)) > 0 {
 		return true
+	}
+	for _, prop := range tc.GetPropertiesOfType(t) {
+		if prop == nil {
+			continue
+		}
+		if prop.Flags&ast.SymbolFlagsOptional == 0 || (fnType != nil && tc.GetPropertyOfType(fnType, prop.Name) != nil) {
+			return true
+		}
 	}
 	return false
 }
@@ -1957,14 +2166,52 @@ func (r *AsyncAssertionResolver) contextualReturnAcceptsAsyncFn(node *ast.Node, 
 	return false
 }
 
-func (r *AsyncAssertionResolver) contextualTypeRejectsAsyncCallback(node *ast.Node, fnRetType *checker.Type, ctxType *checker.Type) bool {
+func (r *AsyncAssertionResolver) callablePartAcceptsAsyncCallback(
+	node *ast.Node,
+	fnType *checker.Type,
+	fnSig *checker.Signature,
+	fnRetType *checker.Type,
+	part *checker.Type,
+	sigs []*checker.Signature,
+	checkParams bool,
+) bool {
+	tc := r.typeChecker
+	syncMatches := fnType != nil && checker.Checker_isTypeAssignableTo(tc, fnType, part)
+	if checkParams && !syncMatches && callableTypeHasIncompatibleExtraMembers(tc, fnType, part) {
+		return false
+	}
+	for _, sig := range sigs {
+		if checkParams && !syncMatches && !callbackParamsCompatibleWithSig(tc, fnSig, sig) {
+			return false
+		}
+		retType := checker.Checker_getReturnTypeOfSignature(tc, sig)
+		if !r.contextualReturnAcceptsAsyncFn(node, fnRetType, retType) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *AsyncAssertionResolver) contextualTypeRejectsAsyncCallback(
+	node *ast.Node,
+	fnType *checker.Type,
+	fnSig *checker.Signature,
+	fnRetType *checker.Type,
+	ctxType *checker.Type,
+) bool {
 	if r == nil || r.typeChecker == nil || ctxType == nil {
 		return false
 	}
 	tc := r.typeChecker
 	const permissiveFlags = checker.TypeFlagsAny | checker.TypeFlagsUnknown
+	parts := internalUtils.UnionTypeParts(ctxType)
+	// When `ctxType` is a union of callback types (e.g.
+	// `((v: 'ready') => void | (() => void)) | ((v: string) => void | object)`),
+	// check parameter compatibility so an arm `fn` cannot accept (`string` into
+	// `'ready'`) cannot rescue an arm whose return type rejects `Promise<void>`.
+	checkParams := fnSig != nil && len(parts) > 1
 	hasCallSig := false
-	for _, part := range internalUtils.UnionTypeParts(ctxType) {
+	for _, part := range parts {
 		if part == nil {
 			continue
 		}
@@ -1976,22 +2223,170 @@ func (r *AsyncAssertionResolver) contextualTypeRejectsAsyncCallback(node *ast.No
 			continue
 		}
 		hasCallSig = true
-		// A single union arm with multiple call signatures (e.g. an overloaded
-		// interface or intersection) requires the callback to satisfy all of
-		// them; across separate union arms, satisfying any one arm suffices.
-		allSigsAccept := true
-		for _, sig := range sigs {
-			retType := checker.Checker_getReturnTypeOfSignature(tc, sig)
-			if !r.contextualReturnAcceptsAsyncFn(node, fnRetType, retType) {
-				allSigsAccept = false
-				break
-			}
-		}
-		if allSigsAccept {
+		if r.callablePartAcceptsAsyncCallback(node, fnType, fnSig, fnRetType, part, sigs, checkParams) {
 			return false
 		}
 	}
 	return hasCallSig
+}
+
+func isAllPrimitiveType(t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	parts := internalUtils.UnionTypeParts(t)
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		if part == nil || part.Flags()&checker.TypeFlagsPrimitive == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func overloadSiblingParamsIdentical(
+	tc *checker.Checker,
+	sig *checker.Signature,
+	resolvedSig *checker.Signature,
+	argCount int,
+	argIdx int,
+) bool {
+	if argCount <= 1 {
+		return true
+	}
+	if len(sig.TypeParameters()) > 0 || len(resolvedSig.TypeParameters()) > 0 {
+		return false
+	}
+	sigParams := sig.Parameters()
+	resParams := resolvedSig.Parameters()
+	for j := range argCount {
+		if j == argIdx {
+			continue
+		}
+		if j >= len(sigParams) || j >= len(resParams) {
+			return false
+		}
+		if (sig.HasRestParameter() && j == len(sigParams)-1) ||
+			(resolvedSig.HasRestParameter() && j == len(resParams)-1) {
+			return false
+		}
+		p1 := tc.GetTypeOfSymbol(sigParams[j])
+		p2 := tc.GetTypeOfSymbol(resParams[j])
+		if p1 == nil || p2 == nil ||
+			isOptionalParamSymbol(sigParams[j]) != isOptionalParamSymbol(resParams[j]) ||
+			checker.Checker_couldContainTypeVariables(tc)(p1) ||
+			checker.Checker_couldContainTypeVariables(tc)(p2) ||
+			!checker.Checker_isTypeIdenticalTo(tc, p1, p2) {
+			return false
+		}
+	}
+	return true
+}
+
+// overloadSelectionChangesOnAsync reports whether converting `fnParen` to
+// `async` could cause an overloaded call expression to resolve to an earlier
+// overload with a different return type or different sibling parameter types.
+func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(fnParen *ast.Node) bool {
+	if r == nil || r.typeChecker == nil || fnParen == nil || fnParen.Parent == nil ||
+		fnParen.Parent.Kind != ast.KindCallExpression {
+		return false
+	}
+	callNode := fnParen.Parent
+	call := callNode.AsCallExpression()
+	if call == nil || call.Arguments == nil {
+		return false
+	}
+	args := call.Arguments.Nodes
+	argIdx := -1
+	hasSpread := false
+	for i, arg := range args {
+		if arg == fnParen {
+			argIdx = i
+		}
+		if arg != nil && arg.Kind == ast.KindSpreadElement {
+			hasSpread = true
+		}
+	}
+	if argIdx < 0 {
+		return false
+	}
+	tc := r.typeChecker
+	calleeType := tc.GetTypeAtLocation(call.Expression)
+	if calleeType == nil {
+		return false
+	}
+	callSigs := internalUtils.GetCallSignatures(tc, calleeType)
+	if len(callSigs) <= 1 {
+		return false
+	}
+	resolvedSig := checker.Checker_getResolvedSignature(tc, callNode, nil, checker.CheckModeNormal)
+	if resolvedSig == nil {
+		return false
+	}
+	resolvedTarget := resolvedSig.Target()
+	resolvedDecl := resolvedSig.Declaration()
+	resolvedIdx := -1
+	for i, sig := range callSigs {
+		if sig == resolvedSig || (resolvedTarget != nil && sig == resolvedTarget) {
+			resolvedIdx = i
+			break
+		}
+	}
+	if resolvedIdx < 0 && resolvedDecl != nil {
+		declMatches := 0
+		declIdx := -1
+		for i, sig := range callSigs {
+			if sig != nil && sig.Declaration() == resolvedDecl {
+				declMatches++
+				declIdx = i
+			}
+		}
+		if declMatches == 1 {
+			resolvedIdx = declIdx
+		}
+	}
+	if resolvedIdx == 0 {
+		return false
+	}
+	resolvedRet := checker.Checker_getReturnTypeOfSignature(tc, resolvedSig)
+	candidates := callSigs
+	if resolvedIdx > 0 {
+		candidates = callSigs[:resolvedIdx]
+	}
+	argCount := len(args)
+	for _, sig := range candidates {
+		if sig == nil || sig == resolvedSig || (resolvedTarget != nil && sig == resolvedTarget) {
+			continue
+		}
+		params := sig.Parameters()
+		if !hasSpread {
+			if argCount < checker.Checker_getMinArgumentCount(tc, sig) {
+				continue
+			}
+			if argCount > len(params) && !sig.HasRestParameter() {
+				continue
+			}
+			// A primitive parameter at `argIdx` (e.g. `timeout?: number`) can
+			// never accept a function callback, sync or async.
+			if len(sig.TypeParameters()) == 0 && argIdx < len(params) &&
+				(!sig.HasRestParameter() || argIdx != len(params)-1) {
+				if isAllPrimitiveType(tc.GetTypeOfSymbol(params[argIdx])) {
+					continue
+				}
+			}
+		}
+		earlierRet := checker.Checker_getReturnTypeOfSignature(tc, sig)
+		if !hasSpread && earlierRet != nil && resolvedRet != nil &&
+			!checker.Checker_couldContainTypeVariables(tc)(earlierRet) &&
+			checker.Checker_isTypeIdenticalTo(tc, earlierRet, resolvedRet) &&
+			overloadSiblingParamsIdentical(tc, sig, resolvedSig, argCount, argIdx) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func (r *AsyncAssertionResolver) hasNonPromiseSyncReturnType(fn *ast.Node) bool {
@@ -2008,30 +2403,36 @@ func (r *AsyncAssertionResolver) hasNonPromiseSyncReturnType(fn *ast.Node) bool 
 			}
 		}
 	}
-	// Check inferred return type and contextual callback parameter type when
-	// TypeChecker is available (e.g. `finally(cleanup: () => undefined)` or
-	// `finally(cleanup: () => void | Promise<number>)`).
+	// Check inferred return type, contextual callback parameter type, and
+	// overload stability when TypeChecker is available.
 	if r != nil && r.typeChecker != nil {
+		var fnType *checker.Type
+		var fnSig *checker.Signature
 		var fnRetType *checker.Type
-		if fnType := r.typeChecker.GetTypeAtLocation(fn); fnType != nil {
-			for _, sig := range internalUtils.GetCallSignatures(r.typeChecker, fnType) {
+		if ft := r.typeChecker.GetTypeAtLocation(fn); ft != nil {
+			fnType = ft
+			for _, sig := range internalUtils.GetCallSignatures(r.typeChecker, ft) {
 				retType := checker.Checker_getReturnTypeOfSignature(r.typeChecker, sig)
 				if isNonVoidNonPromiseType(r.typeChecker, fn, retType) {
 					return true
 				}
-				if !hasValidAwaitedType(r.typeChecker, retType) {
+				if !r.hasValidAwaitedType(retType) {
 					return true
 				}
-				if fnRetType == nil {
+				if fnSig == nil {
+					fnSig = sig
 					fnRetType = retType
 				}
 			}
 		}
 		if fnParen := internalUtils.OutermostParenthesizedExpression(fn); fnParen != nil {
 			if ctxType := checker.Checker_getContextualType(r.typeChecker, fnParen, checker.ContextFlagsNone); ctxType != nil {
-				if r.contextualTypeRejectsAsyncCallback(fnParen, fnRetType, ctxType) {
+				if r.contextualTypeRejectsAsyncCallback(fnParen, fnType, fnSig, fnRetType, ctxType) {
 					return true
 				}
+			}
+			if r.overloadSelectionChangesOnAsync(fnParen) {
+				return true
 			}
 		}
 	}
@@ -2244,7 +2645,7 @@ func (r *AsyncAssertionResolver) containerTypeShadowFlags(cur *ast.Node) uint8 {
 		}
 	}
 	var flags uint8
-	mark := func(n *ast.Node) {
+	markType := func(n *ast.Node) {
 		if n == nil || n.Kind != ast.KindIdentifier {
 			return
 		}
@@ -2255,40 +2656,134 @@ func (r *AsyncAssertionResolver) containerTypeShadowFlags(cur *ast.Node) uint8 {
 			flags |= typeShadowGlobalThis
 		}
 	}
+	var markValue func(*ast.Node)
+	markValue = func(n *ast.Node) {
+		if n == nil {
+			return
+		}
+		switch n.Kind {
+		case ast.KindIdentifier:
+			switch n.AsIdentifier().Text {
+			case "Promise":
+				flags |= valueShadowPromise
+			case "globalThis":
+				flags |= valueShadowGlobalThis
+			}
+		case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
+			if elems := n.AsBindingPattern().Elements; elems != nil {
+				for _, el := range elems.Nodes {
+					if el != nil && el.Kind == ast.KindBindingElement {
+						markValue(el.Name())
+					}
+				}
+			}
+		}
+	}
+	isScriptSourceFile := cur.Kind == ast.KindSourceFile && !ast.IsExternalModule(cur.AsSourceFile())
 	for _, stmt := range stmts {
 		if stmt == nil {
 			continue
 		}
+		isAmbient := stmt.Flags&ast.NodeFlagsAmbient != 0 || ast.HasSyntacticModifier(stmt, ast.ModifierFlagsAmbient)
+		isAmbientGlobal := isAmbient && isScriptSourceFile
 		switch stmt.Kind {
-		case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration,
-			ast.KindClassDeclaration, ast.KindEnumDeclaration,
-			ast.KindModuleDeclaration, ast.KindImportEqualsDeclaration:
+		case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration:
 			// Without a TypeChecker, source-only mode cannot know whether a
 			// top-level `interface Promise<T>` without imports/exports is a
 			// script global augmentation or a module-local shadow (e.g. under
 			// `moduleDetection: "force"` or `NodeNext` + `"type": "module"`).
 			// `declare global { interface Promise<T> }` lives inside a `global`
 			// module block rather than as a top-level `Promise` declaration.
-			mark(stmt.Name())
+			markType(stmt.Name())
+		case ast.KindClassDeclaration, ast.KindEnumDeclaration:
+			markType(stmt.Name())
+			if !isAmbientGlobal {
+				markValue(stmt.Name())
+			}
+		case ast.KindModuleDeclaration:
+			markType(stmt.Name())
+			if !isAmbientGlobal && ast.GetModuleInstanceState(stmt) != ast.ModuleInstanceStateNonInstantiated {
+				markValue(stmt.Name())
+			}
+		case ast.KindFunctionDeclaration:
+			if !isAmbientGlobal {
+				markValue(stmt.Name())
+			}
+		case ast.KindVariableStatement:
+			if !isAmbientGlobal {
+				if dl := stmt.AsVariableStatement().DeclarationList; dl != nil && dl.AsVariableDeclarationList().Declarations != nil {
+					for _, d := range dl.AsVariableDeclarationList().Declarations.Nodes {
+						if d != nil {
+							markValue(d.Name())
+						}
+					}
+				}
+			}
+		case ast.KindImportEqualsDeclaration:
+			markType(stmt.Name())
+			markValue(stmt.Name())
 		case ast.KindImportDeclaration:
 			clause := stmt.AsImportDeclaration().ImportClause
 			if clause == nil {
 				continue
 			}
-			mark(clause.AsImportClause().Name())
+			markType(clause.AsImportClause().Name())
+			markValue(clause.AsImportClause().Name())
 			if nb := clause.AsImportClause().NamedBindings; nb != nil {
 				switch nb.Kind {
 				case ast.KindNamespaceImport:
-					mark(nb.Name())
+					markType(nb.Name())
+					markValue(nb.Name())
 				case ast.KindNamedImports:
 					if elems := nb.AsNamedImports().Elements; elems != nil {
 						for _, el := range elems.Nodes {
 							if el != nil {
-								mark(el.Name())
+								markType(el.Name())
+								markValue(el.Name())
 							}
 						}
 					}
 				}
+			}
+		}
+	}
+	// Hoisted `var` declarations inside nested control-flow statements shadow
+	// the entire enclosing function/module/script scope.
+	isVarScope := cur.Kind == ast.KindSourceFile || cur.Kind == ast.KindModuleBlock ||
+		(cur.Kind == ast.KindBlock && cur.Parent != nil &&
+			(testFramework.IsFunction(cur.Parent) || cur.Parent.Kind == ast.KindClassStaticBlockDeclaration))
+	if isVarScope {
+		var walkHoistedVars func(*ast.Node)
+		walkHoistedVars = func(n *ast.Node) {
+			if n == nil || ast.IsTypeNode(n) {
+				return
+			}
+			if n != cur && (testFramework.IsFunction(n) || n.Kind == ast.KindClassDeclaration ||
+				n.Kind == ast.KindClassExpression || n.Kind == ast.KindClassStaticBlockDeclaration ||
+				n.Kind == ast.KindModuleDeclaration) {
+				return
+			}
+			if n.Kind == ast.KindVariableDeclarationList && !ast.IsVarLet(n) && !ast.IsVarConst(n) &&
+				!ast.IsVarUsing(n) && !ast.IsVarAwaitUsing(n) {
+				isAmbientVar := n.Parent != nil && n.Parent.Kind == ast.KindVariableStatement &&
+					(n.Parent.Flags&ast.NodeFlagsAmbient != 0 || ast.HasSyntacticModifier(n.Parent, ast.ModifierFlagsAmbient))
+				if (!isAmbientVar || !isScriptSourceFile) && n.AsVariableDeclarationList().Declarations != nil {
+					for _, d := range n.AsVariableDeclarationList().Declarations.Nodes {
+						if d != nil {
+							markValue(d.Name())
+						}
+					}
+				}
+				return
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				walkHoistedVars(child)
+				return false
+			})
+		}
+		for _, stmt := range stmts {
+			if stmt != nil {
+				walkHoistedVars(stmt)
 			}
 		}
 	}
@@ -2299,6 +2794,87 @@ func (r *AsyncAssertionResolver) containerTypeShadowFlags(cur *ast.Node) uint8 {
 		r.typeShadowCache[cur] = flags
 	}
 	return flags
+}
+
+func bindingNameContains(n *ast.Node, name string) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Kind {
+	case ast.KindIdentifier:
+		return n.AsIdentifier().Text == name
+	case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
+		if elems := n.AsBindingPattern().Elements; elems != nil {
+			for _, el := range elems.Nodes {
+				if el != nil && el.Kind == ast.KindBindingElement && bindingNameContains(el.Name(), name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (r *AsyncAssertionResolver) isLocallyShadowedValueForAnnotation(fn *ast.Node, ident *ast.Node, name string) bool {
+	if ident == nil {
+		return false
+	}
+	var wantFlag uint8
+	switch name {
+	case "Promise":
+		wantFlag = valueShadowPromise
+	case "globalThis":
+		wantFlag = valueShadowGlobalThis
+	default:
+		return false
+	}
+	// Declarations inside `fn`'s own body (e.g. `const Promise = 1` or
+	// hoisted `var Promise = 1`) are in scope for ES5 `__awaiter(..., Promise, ...)`.
+	if fn != nil {
+		if body := fn.Body(); body != nil && body.Kind == ast.KindBlock {
+			if r.containerTypeShadowFlags(body)&wantFlag != 0 {
+				return true
+			}
+		}
+	}
+	for cur := ident.Parent; cur != nil; cur = cur.Parent {
+		switch cur.Kind {
+		case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
+			ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
+			for _, param := range cur.Parameters() {
+				if param != nil && bindingNameContains(param.Name(), name) {
+					return true
+				}
+			}
+			if cur.Kind == ast.KindFunctionExpression {
+				if n := cur.Name(); n != nil && n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == name {
+					return true
+				}
+			}
+		case ast.KindClassExpression:
+			if n := cur.Name(); n != nil && n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == name {
+				return true
+			}
+		case ast.KindCatchClause:
+			if vd := cur.AsCatchClause().VariableDeclaration; vd != nil && bindingNameContains(vd.Name(), name) {
+				return true
+			}
+		case ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement:
+			if init := cur.Initializer(); init != nil && init.Kind == ast.KindVariableDeclarationList &&
+				init.AsVariableDeclarationList().Declarations != nil {
+				for _, d := range init.AsVariableDeclarationList().Declarations.Nodes {
+					if d != nil && bindingNameContains(d.Name(), name) {
+						return true
+					}
+				}
+			}
+		case ast.KindBlock, ast.KindCaseBlock, ast.KindModuleBlock, ast.KindSourceFile:
+			if r.containerTypeShadowFlags(cur)&wantFlag != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *AsyncAssertionResolver) isLocallyShadowedTypeIdent(ident *ast.Node, name string) bool {
@@ -2350,36 +2926,54 @@ func (r *AsyncAssertionResolver) hasNonPromiseReturnTypeAnnotation(fn *ast.Node)
 	if retType == nil {
 		return false
 	}
+	if retType.Kind != ast.KindTypeReference {
+		return true
+	}
+	ref := retType.AsTypeReferenceNode()
+	if ref == nil || ref.TypeName == nil {
+		return true
+	}
+	// Require a direct syntactic reference to `Promise<...>` or
+	// `globalThis.Promise<...>` (never a type alias like `Task<void>` or
+	// `ReturnType<...>`): under `target: "ES5"`, TypeScript emits the
+	// annotation's entity name as the runtime constructor passed to
+	// `__awaiter` (TS1055 when it has no value, or wrong runtime constructor
+	// when a same-named value exists).
+	var checkIdent *ast.Node
+	var checkName string
+	switch ref.TypeName.Kind {
+	case ast.KindIdentifier:
+		if ref.TypeName.AsIdentifier().Text != "Promise" {
+			return true
+		}
+		checkIdent = ref.TypeName
+		checkName = "Promise"
+	case ast.KindQualifiedName:
+		qn := ref.TypeName.AsQualifiedName()
+		if qn == nil || qn.Left == nil || qn.Left.Kind != ast.KindIdentifier ||
+			qn.Left.AsIdentifier().Text != "globalThis" ||
+			qn.Right == nil || qn.Right.Text() != "Promise" {
+			return true
+		}
+		checkIdent = qn.Left
+		checkName = "globalThis"
+	default:
+		return true
+	}
+	if r.isLocallyShadowedValueForAnnotation(fn, checkIdent, checkName) {
+		return true
+	}
 	// In typed mode, mirror TypeScript's `checkAsyncFunctionReturnType` (TS1064)
 	// directly in O(1): the resolved type must be a type reference whose target
-	// is the global `Promise<T>` interface. This distinguishes script-mode
-	// global augmentations from module-local shadows (including under
-	// `moduleDetection: "force"` or `NodeNext` + `"type": "module"`) without
-	// walking merged declaration lists.
+	// is the global `Promise<T>` interface with a valid awaited type (TS1058/TS1062).
 	if r != nil && r.typeChecker != nil {
 		if globalPromise := r.getGlobalPromiseType(); globalPromise != nil {
 			t := r.typeChecker.GetTypeFromTypeNode(retType)
 			return t == nil || t.ObjectFlags()&checker.ObjectFlagsReference == 0 ||
-				t.Target() != globalPromise || !hasValidAwaitedType(r.typeChecker, t)
+				t.Target() != globalPromise || !r.hasValidAwaitedType(t)
 		}
 	}
-	if retType.Kind == ast.KindTypeReference {
-		ref := retType.AsTypeReferenceNode()
-		if ref != nil && ref.TypeName != nil {
-			if ref.TypeName.Kind == ast.KindIdentifier && ref.TypeName.AsIdentifier().Text == "Promise" {
-				return r.isLocallyShadowedTypeIdent(ref.TypeName, "Promise")
-			}
-			if ref.TypeName.Kind == ast.KindQualifiedName {
-				qn := ref.TypeName.AsQualifiedName()
-				if qn != nil && qn.Left != nil && qn.Left.Kind == ast.KindIdentifier &&
-					qn.Left.AsIdentifier().Text == "globalThis" &&
-					qn.Right != nil && qn.Right.Text() == "Promise" {
-					return r.isLocallyShadowedTypeIdent(qn.Left, "globalThis")
-				}
-			}
-		}
-	}
-	return true
+	return r.isLocallyShadowedTypeIdent(checkIdent, checkName)
 }
 
 func (r *AsyncAssertionResolver) hasExplicitNonPromiseReturnType(fn *ast.Node) bool {
