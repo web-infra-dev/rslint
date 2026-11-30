@@ -933,3 +933,107 @@ func TestCompilerQueriesDeclarationDiagnosticsDoesNotDeadlockWithSingleSlotPool(
 		}
 	})
 }
+
+func TestNoEmitDiagnosticsCachesCompleteResultAndIgnoresCanceledCalls(t *testing.T) {
+	const root = "/program-no-emit-cache-test"
+	errorFile := tspath.ResolvePath(root, "error.ts")
+	queriesFile := tspath.ResolvePath(root, "queries.ts")
+	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		errorFile: "export const count: number = \"bad\";\n",
+		queriesFile: `// @ts-nocheck
+export {};
+interface Link { value: Link }
+type Value<T> = T extends { value: infer V } ? Value<V> : T;
+declare function getCallback(): Value<Link>;
+declare const eventName: string;
+getCallback()(eventName);
+`,
+	})
+	host := utils.CreateCompilerHost(root, fs)
+	raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+		Strict:       core.TSTrue,
+		NoEmit:       core.TSTrue,
+		SkipLibCheck: core.TSTrue,
+	}, []string{errorFile, queriesFile}, host)
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptions: %v", err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+
+	// A canceled call must return nil without poisoning the generation cache.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := p.NoEmitDiagnostics(canceledCtx); got != nil {
+		t.Fatalf("canceled NoEmitDiagnostics = %d diagnostics, want nil", len(got))
+	}
+
+	hasTS2322 := func(diags []*ast.Diagnostic) bool {
+		for _, d := range diags {
+			if d != nil && d.Code() == 2322 && d.File() != nil && d.File().FileName() == errorFile {
+				return true
+			}
+		}
+		return false
+	}
+
+	first := p.NoEmitDiagnostics(context.Background())
+	if !hasTS2322(first) {
+		t.Fatalf("first NoEmitDiagnostics missing TS2322 in %s (got %d diagnostics)", errorFile, len(first))
+	}
+	// Mutating the caller's slice must not corrupt the cached diagnostics.
+	first[0] = nil
+
+	// Simulate a lint rule querying getCallback() in the @ts-nocheck file after
+	// the initial type-check pass, leaving a file-less TS2589 in GlobalDiagnostics.
+	sf := p.GetSourceFile(queriesFile)
+	if sf == nil {
+		t.Fatal("missing queries.ts source file")
+	}
+	c, done := p.TypeCheckerForFileExclusive(context.Background(), sf)
+	matchedCall := false
+	var visit func(*ast.Node)
+	visit = func(node *ast.Node) {
+		if node == nil {
+			return
+		}
+		if node.Kind == ast.KindCallExpression {
+			call := node.AsCallExpression()
+			if call.Expression != nil && call.Expression.Kind == ast.KindCallExpression {
+				matchedCall = true
+				_ = c.GetTypeAtLocation(call.Expression)
+			}
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			visit(child)
+			return false
+		})
+	}
+	visit(sf.AsNode())
+	done()
+	if !matchedCall {
+		t.Fatal("fixture did not match chained getCallback()(eventName) call")
+	}
+	var hasFilelessTS2589 bool
+	for _, d := range p.CompilerQueries().Diagnostics(context.Background(), lintprogram.GlobalDiagnostics, nil) {
+		if d.File() == nil && d.Code() == 2589 {
+			hasFilelessTS2589 = true
+			break
+		}
+	}
+	if !hasFilelessTS2589 {
+		t.Fatal("precondition failed: expected file-less TS2589 in GlobalDiagnostics after querying @ts-nocheck file")
+	}
+
+	// Subsequent calls on the same Program (and on a second facade over the same
+	// compiler generation) must reuse the cached complete diagnostic result.
+	if second := p.NoEmitDiagnostics(context.Background()); !hasTS2322(second) {
+		t.Fatalf("second NoEmitDiagnostics dropped TS2322 after GlobalDiagnostics pollution (got %d diagnostics)", len(second))
+	}
+	facade2 := lintprogram.NewFromCompiler(raw)
+	if third := facade2.NoEmitDiagnostics(context.Background()); !hasTS2322(third) {
+		t.Fatalf("second facade NoEmitDiagnostics dropped TS2322 (got %d diagnostics)", len(third))
+	}
+	if got := p.NoEmitDiagnostics(canceledCtx); got != nil {
+		t.Fatalf("canceled NoEmitDiagnostics after warm cache = %d diagnostics, want nil", len(got))
+	}
+}

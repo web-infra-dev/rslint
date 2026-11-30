@@ -1,6 +1,7 @@
 package linter
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1738,6 +1739,116 @@ export { count };
 						t.Fatalf("mode=%d singleThreaded=%t: expected native rule %q to run, order=%v", mode, singleThreaded, tc.wantNativeRule, order)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestTypeCheckReusedLintPlanPreservesDiagnosticsAfterNoCheckRuleQueries(t *testing.T) {
+	const (
+		errorCode   = "export const count: number = \"bad\";\n"
+		queriesCode = `// @ts-nocheck
+export {};
+interface Link { value: Link }
+type Value<T> = T extends { value: infer V } ? Value<V> : T;
+declare function getCallback(): Value<Link>;
+declare const eventName: string;
+getCallback()(eventName);
+`
+	)
+
+	// Rule mimicking @typescript-eslint/no-unsafe-argument querying the callee
+	// return type on a @ts-nocheck file, which leaves a file-less TS2589 in the
+	// shared checker's GlobalDiagnostics during the first RunLinter pass.
+	calleeQueryRule := rule.ConfiguredRule{
+		Name:             "test/no-check-callee-query",
+		RequiresTypeInfo: true,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			return rule.RuleListeners{
+				ast.KindCallExpression: func(node *ast.Node) {
+					call := node.AsCallExpression()
+					if call.Expression != nil && call.Expression.Kind == ast.KindCallExpression {
+						_ = ctx.TypeChecker.GetTypeAtLocation(call.Expression)
+					}
+				},
+			}
+		},
+	}
+
+	for _, singleThreaded := range []bool{true, false} {
+		t.Run(func() string {
+			if singleThreaded {
+				return "single-threaded"
+			}
+			return "parallel"
+		}(), func(t *testing.T) {
+			raw, paths := createTestProgramWithFilesAndCompilerOptions(
+				t,
+				map[string]string{
+					"error.ts":   errorCode,
+					"queries.ts": queriesCode,
+				},
+				`{"target":"ES2022","module":"ESNext","strict":true,"noEmit":true,"skipLibCheck":true}`,
+			)
+			prog := lintprogram.NewFromCompiler(raw)
+			plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+				Programs:         []*lintprogram.Program{prog},
+				TargetsByProgram: [][]string{{paths["error.ts"], paths["queries.ts"]}},
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{calleeQueryRule}
+				},
+			})
+
+			runOnce := func() []rule.RuleDiagnostic {
+				var mu sync.Mutex
+				var diags []rule.RuleDiagnostic
+				_, err := RunLinter(RunLinterOptions{
+					LintPlan:       plan,
+					SingleThreaded: singleThreaded,
+					TypeCheck:      true,
+					Consumer: rule.DiagnosticConsumer{
+						Report: func(d rule.RuleDiagnostic) {
+							mu.Lock()
+							diags = append(diags, d)
+							mu.Unlock()
+						},
+					},
+				})
+				if err != nil {
+					t.Fatalf("RunLinter: %v", err)
+				}
+				return diags
+			}
+			hasErrorTS2322 := func(diags []rule.RuleDiagnostic) bool {
+				for _, d := range diags {
+					if d.RuleName == "TypeScript(TS2322)" && d.FilePath == paths["error.ts"] {
+						return true
+					}
+				}
+				return false
+			}
+
+			first := runOnce()
+			if !hasErrorTS2322(first) {
+				t.Fatalf("first RunLinter call missing TypeScript(TS2322) in error.ts; got %+v", first)
+			}
+
+			// Verify precondition: the first run's lint query on @ts-nocheck
+			// queries.ts left a file-less TS2589 in GlobalDiagnostics.
+			var hasFilelessTS2589 bool
+			for _, d := range prog.CompilerQueries().Diagnostics(context.Background(), lintprogram.GlobalDiagnostics, nil) {
+				if d.File() == nil && d.Code() == 2589 {
+					hasFilelessTS2589 = true
+					break
+				}
+			}
+			if !hasFilelessTS2589 {
+				t.Fatal("precondition failed: expected file-less TS2589 in GlobalDiagnostics after first RunLinter pass")
+			}
+
+			second := runOnce()
+			if !hasErrorTS2322(second) {
+				t.Fatalf("second RunLinter call reusing LintPlan dropped TypeScript(TS2322) in error.ts; got %+v", second)
 			}
 		})
 	}

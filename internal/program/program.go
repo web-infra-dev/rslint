@@ -305,11 +305,34 @@ func (p *Program) TypeCheckerForFileExclusive(ctx context.Context, file *ast.Sou
 
 // NoEmitDiagnostics returns program-wide type diagnostics when this source
 // generation supports them. An unavailable capability produces no diagnostics.
+// The first complete (non-canceled) result is cached for this immutable
+// generation so repeated runs reusing the same Program or LintPlan return
+// stable diagnostics even after lint rules query the shared checker.
 func (p *Program) NoEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
 	if !p.IsValid() || p.types == nil {
 		return nil
 	}
-	return p.types.noEmitDiagnostics(ctx)
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	if p.cache.noEmitReady.Load() {
+		return slices.Clone(p.cache.noEmitDiags)
+	}
+	p.cache.noEmitMu.Lock()
+	defer p.cache.noEmitMu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	if p.cache.noEmitReady.Load() {
+		return slices.Clone(p.cache.noEmitDiags)
+	}
+	diags := p.types.noEmitDiagnostics(ctx)
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	p.cache.noEmitDiags = slices.Clone(diags)
+	p.cache.noEmitReady.Store(true)
+	return diags
 }
 
 // IsSourceFileDefaultLibrary answers against the source generation's compiler
