@@ -1,7 +1,6 @@
 import type { RslintConfigEntry } from '../define-config.js';
 
 // Aligned with official eslint-plugin-promise@7.x recommended.
-// Rules commented out with "not implemented" are in the official preset but not yet available.
 const recommended: RslintConfigEntry = {
   plugins: ['promise'],
   rules: {
@@ -9,7 +8,7 @@ const recommended: RslintConfigEntry = {
     'promise/no-return-wrap': 'error',
     'promise/param-names': 'error',
     'promise/catch-or-return': 'error',
-    // 'promise/no-native': 'off', // not implemented
+    'promise/no-native': 'off',
     'promise/no-nesting': 'warn',
     'promise/no-promise-in-callback': 'warn',
     'promise/no-callback-in-promise': 'warn',
