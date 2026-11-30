@@ -312,27 +312,60 @@ func (p *Program) NoEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
 	if !p.IsValid() || p.types == nil {
 		return nil
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return nil
+	var done <-chan struct{}
+	if ctx != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		done = ctx.Done()
 	}
 	if p.cache.noEmitReady.Load() {
 		return slices.Clone(p.cache.noEmitDiags)
 	}
-	p.cache.noEmitMu.Lock()
-	defer p.cache.noEmitMu.Unlock()
-	if ctx != nil && ctx.Err() != nil {
-		return nil
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return nil
+		}
+		p.cache.noEmitMu.Lock()
+		if p.cache.noEmitReady.Load() {
+			diags := slices.Clone(p.cache.noEmitDiags)
+			p.cache.noEmitMu.Unlock()
+			return diags
+		}
+		wait := p.cache.noEmitActive
+		if wait == nil {
+			wait = make(chan struct{})
+			p.cache.noEmitActive = wait
+			p.cache.noEmitMu.Unlock()
+
+			completed := false
+			var diags []*ast.Diagnostic
+			defer func() {
+				p.cache.noEmitMu.Lock()
+				if completed {
+					p.cache.noEmitDiags = slices.Clone(diags)
+					p.cache.noEmitReady.Store(true)
+				}
+				p.cache.noEmitActive = nil
+				close(wait)
+				p.cache.noEmitMu.Unlock()
+			}()
+
+			diags = p.types.noEmitDiagnostics(ctx)
+			if ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			completed = true
+			return diags
+		}
+		p.cache.noEmitMu.Unlock()
+
+		select {
+		case <-wait:
+		case <-done:
+			return nil
+		}
 	}
-	if p.cache.noEmitReady.Load() {
-		return slices.Clone(p.cache.noEmitDiags)
-	}
-	diags := p.types.noEmitDiagnostics(ctx)
-	if ctx != nil && ctx.Err() != nil {
-		return nil
-	}
-	p.cache.noEmitDiags = slices.Clone(diags)
-	p.cache.noEmitReady.Store(true)
-	return diags
 }
 
 // IsSourceFileDefaultLibrary answers against the source generation's compiler

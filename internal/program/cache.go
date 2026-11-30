@@ -31,9 +31,10 @@ type derivedCache struct {
 	// noEmitDiags caches the first complete (non-canceled) NoEmitDiagnostics
 	// result for this immutable generation. *ast.Diagnostic references only
 	// source files and message data, never Program or Checker.
-	noEmitMu    sync.Mutex
-	noEmitReady atomic.Bool
-	noEmitDiags []*ast.Diagnostic
+	noEmitMu     sync.Mutex
+	noEmitReady  atomic.Bool
+	noEmitActive chan struct{}
+	noEmitDiags  []*ast.Diagnostic
 }
 
 type derivedValue struct {
