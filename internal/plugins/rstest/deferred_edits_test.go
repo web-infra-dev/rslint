@@ -64,6 +64,14 @@ func deferredEditCases() []deferredEditCase {
 			code:     `test('case', () => { function inner() { return (expect(p).resolves.toBe(1)); } return expect(q).rejects.toThrow(); });`,
 			options:  []any{map[string]any{"alwaysAwait": true}},
 			messages: []string{"asyncMustBeAwaited", "asyncMustBeAwaited"},
+			output:   `test('case', async () => { function inner() { return (expect(p).resolves.toBe(1)); } await expect(q).rejects.toThrow(); });`,
+		},
+		{
+			name:     "async return in nested async helper",
+			rule:     valid_expect.ValidExpectRule,
+			code:     `test('case', () => { async function inner() { return (expect(p).resolves.toBe(1)); } return expect(q).rejects.toThrow(); });`,
+			options:  []any{map[string]any{"alwaysAwait": true}},
+			messages: []string{"asyncMustBeAwaited", "asyncMustBeAwaited"},
 			output:   `test('case', async () => { async function inner() { return await (expect(p).resolves.toBe(1)); } await expect(q).rejects.toThrow(); });`,
 		},
 		{

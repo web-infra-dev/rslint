@@ -53,16 +53,7 @@ type arrayPureSuffixInfo struct {
 type syncFnReturnSummary struct {
 	unrelatedCount int
 	unrelatedOnly  *ast.Node
-	hasThrow       bool
 }
-
-type fnSymUsageFlags uint8
-
-const (
-	fnSymUsedAsConstructor fnSymUsageFlags = 1 << iota
-	fnSymUsedAsSyncOnlyCallback
-	fnSymUsedAsValueEscape
-)
 
 // AsyncAssertionResolver caches per-file lookup state for resolving whether an
 // async assertion is awaited/returned and whether an autofix is safe.
@@ -77,8 +68,6 @@ type AsyncAssertionResolver struct {
 	blockAwaitCache                map[*ast.Block]*blockAwaitSummary
 	arrayPureSuffixCache           map[*ast.Node]*arrayPureSuffixInfo
 	syncFnReturnCache              map[*ast.Node]syncFnReturnSummary
-	syncAllowlistCache             map[*ast.Node]bool
-	fnSymUsageCache                map[*ast.Symbol]fnSymUsageFlags
 }
 
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
@@ -889,13 +878,8 @@ func (r *AsyncAssertionResolver) FindFixableContainingFunctionCached(node *ast.N
 				if !allowed {
 					return nil, false
 				}
-				if !IsAsyncFunctionLike(current) {
-					if r.hasUnrelatedSyncReturn(current, node) {
-						return nil, false
-					}
-					if !r.isDirectAllowlistedSyncCallbackCached(current) && !r.isSingleReturnOfReportNode(current, node) {
-						return nil, false
-					}
+				if !IsAsyncFunctionLike(current) && r.hasUnrelatedSyncReturn(current, node) {
+					return nil, false
 				}
 				return current, true
 			}
@@ -906,13 +890,8 @@ func (r *AsyncAssertionResolver) FindFixableContainingFunctionCached(node *ast.N
 			if !allowed {
 				return nil, false
 			}
-			if !IsAsyncFunctionLike(current) {
-				if r.hasUnrelatedSyncReturn(current, node) {
-					return nil, false
-				}
-				if !r.isDirectAllowlistedSyncCallbackCached(current) && !r.isSingleReturnOfReportNode(current, node) {
-					return nil, false
-				}
+			if !IsAsyncFunctionLike(current) && r.hasUnrelatedSyncReturn(current, node) {
+				return nil, false
 			}
 			return current, true
 		}
@@ -940,65 +919,6 @@ func (r *AsyncAssertionResolver) isGlobalObjectExpr(node *ast.Node) bool {
 	switch u.AsIdentifier().Text {
 	case "globalThis", "window", "global", "self":
 		return r.isUnshadowedGlobalIdent(u, u.AsIdentifier().Text)
-	}
-	return false
-}
-
-func (r *AsyncAssertionResolver) isReflectConstructTargetArg(call *ast.Node, arg *ast.Node) bool {
-	if call == nil || call.Kind != ast.KindCallExpression {
-		return false
-	}
-	args := call.AsCallExpression().Arguments
-	if args == nil {
-		return false
-	}
-	isTarget := (len(args.Nodes) >= 1 && args.Nodes[0] == arg) ||
-		(len(args.Nodes) >= 3 && args.Nodes[2] == arg)
-	if !isTarget {
-		return false
-	}
-	callee := internalUtils.SkipAssertionsAndParens(call.AsCallExpression().Expression)
-	if callee == nil || !ast.IsAccessExpression(callee) {
-		return false
-	}
-	name, ok := r.accessStaticNameThroughAssertions(callee)
-	if !ok || name != "construct" {
-		return false
-	}
-	obj := internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(callee))
-	if r.isUnshadowedGlobalIdent(obj, "Reflect") {
-		return true
-	}
-	if obj != nil && ast.IsAccessExpression(obj) {
-		if prop, ok := r.accessStaticNameThroughAssertions(obj); ok && prop == "Reflect" {
-			return r.isGlobalObjectExpr(internalUtils.AccessExpressionObject(obj))
-		}
-	}
-	return false
-}
-
-func (r *AsyncAssertionResolver) isConstructorInspectingCallArg(call *ast.Node, arg *ast.Node) bool {
-	if r.isReflectConstructTargetArg(call, arg) {
-		return true
-	}
-	if call == nil || call.Kind != ast.KindCallExpression {
-		return false
-	}
-	args := call.AsCallExpression().Arguments
-	if args == nil || len(args.Nodes) == 0 || args.Nodes[0] != arg {
-		return false
-	}
-	callee := internalUtils.SkipAssertionsAndParens(call.AsCallExpression().Expression)
-	if callee == nil || !ast.IsAccessExpression(callee) {
-		return false
-	}
-	name, ok := r.accessStaticNameThroughAssertions(callee)
-	if !ok {
-		return false
-	}
-	switch name {
-	case "toBeInstanceOf", "any", "toThrow", "toThrowError":
-		return true
 	}
 	return false
 }
@@ -1153,384 +1073,6 @@ func (r *AsyncAssertionResolver) isFrameworkExportedIdent(ident *ast.Node, match
 	return false
 }
 
-func (r *AsyncAssertionResolver) isExpectCalleeExpr(node *ast.Node, depth int) bool {
-	if depth > 4 {
-		return false
-	}
-	u := internalUtils.SkipAssertionsAndParens(node)
-	if u == nil {
-		return false
-	}
-	if u.Kind == ast.KindIdentifier {
-		if r.isUnshadowedGlobalIdent(u, "expect") || r.isFrameworkExpectImport(u) {
-			return true
-		}
-		if r != nil {
-			if sym := r.resolveSymbol(u); sym != nil {
-				if decl := r.singleSameFileValueDecl(sym); decl != nil && decl.Kind == ast.KindVariableDeclaration &&
-					ast.IsVarConst(decl) && !ast.IsVarAwaitUsing(decl) {
-					return r.isExpectCalleeExpr(decl.AsVariableDeclaration().Initializer, depth+1)
-				}
-			}
-		}
-		return false
-	}
-	if ast.IsAccessExpression(u) {
-		if prop, ok := r.accessStaticNameThroughAssertions(u); ok && prop == "expect" {
-			obj := internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(u))
-			return r.isGlobalObjectExpr(obj) || r.isTestFrameworkNamespaceExpr(obj)
-		}
-	}
-	return false
-}
-
-func (r *AsyncAssertionResolver) isExpectCallSubjectArg(call *ast.Node, arg *ast.Node) bool {
-	if call == nil || call.Kind != ast.KindCallExpression {
-		return false
-	}
-	args := call.AsCallExpression().Arguments
-	if args == nil || len(args.Nodes) == 0 || args.Nodes[0] != arg {
-		return false
-	}
-	callee := internalUtils.SkipAssertionsAndParens(call.AsCallExpression().Expression)
-	if callee == nil {
-		return false
-	}
-	if ast.IsAccessExpression(callee) {
-		if prop, ok := r.accessStaticNameThroughAssertions(callee); ok && prop == "soft" {
-			callee = internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(callee))
-			if callee == nil {
-				return false
-			}
-		}
-	}
-	// Keep `isExpectCallSubjectArg` conservative for sync-only callback safety:
-	// accept `expect(fn)` (including destructured test-context `({ expect })`),
-	// `*.expect(fn)` (including `ctx.expect(fn)` and `import.meta.rstest.expect`),
-	// and verified/aliased `expect` bindings (`const check = expect`).
-	if callee.Kind == ast.KindIdentifier && callee.AsIdentifier().Text == "expect" {
-		return true
-	}
-	if ast.IsAccessExpression(callee) {
-		if prop, ok := r.accessStaticNameThroughAssertions(callee); ok && prop == "expect" {
-			return true
-		}
-	}
-	return r.isExpectCalleeExpr(callee, 0)
-}
-
-func (r *AsyncAssertionResolver) isDescribeIdent(ident *ast.Node, depth int) bool {
-	if ident == nil || ident.Kind != ast.KindIdentifier || depth > 4 {
-		return false
-	}
-	if r == nil {
-		return isDescribeName(ident.AsIdentifier().Text)
-	}
-	sym := r.resolveSymbol(ident)
-	if sym == nil || !r.hasSameFileRuntimeValueDecl(sym) {
-		return isDescribeName(ident.AsIdentifier().Text)
-	}
-	if r.isFrameworkExportedIdent(ident, isDescribeName) {
-		return true
-	}
-	if decl := r.singleSameFileValueDecl(sym); decl != nil && decl.Kind == ast.KindVariableDeclaration &&
-		ast.IsVarConst(decl) && !ast.IsVarAwaitUsing(decl) {
-		init := internalUtils.SkipAssertionsAndParens(decl.AsVariableDeclaration().Initializer)
-		if init != nil && init.Kind == ast.KindIdentifier {
-			return r.isDescribeIdent(init, depth+1)
-		}
-	}
-	return false
-}
-
-func (r *AsyncAssertionResolver) isJestDescribeCall(call *ast.Node) bool {
-	if r == nil || r.disallowBuiltinToResolveReject || call == nil || call.Kind != ast.KindCallExpression {
-		return false
-	}
-	cur := internalUtils.SkipAssertionsAndParens(call.AsCallExpression().Expression)
-	for cur != nil {
-		switch {
-		case cur.Kind == ast.KindIdentifier:
-			return r.isDescribeIdent(cur, 0)
-		case ast.IsAccessExpression(cur):
-			if prop, ok := r.accessStaticNameThroughAssertions(cur); ok && isDescribeName(prop) {
-				return true
-			}
-			cur = internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(cur))
-		case cur.Kind == ast.KindCallExpression:
-			cur = internalUtils.SkipAssertionsAndParens(cur.AsCallExpression().Expression)
-		case cur.Kind == ast.KindTaggedTemplateExpression:
-			cur = internalUtils.SkipAssertionsAndParens(cur.AsTaggedTemplateExpression().Tag)
-		default:
-			return false
-		}
-	}
-	return false
-}
-
-func (r *AsyncAssertionResolver) classifyDirectFnExprUse(outer *ast.Node, depth int) (fnSymUsageFlags, *ast.Symbol) {
-	if outer == nil || outer.Parent == nil || depth > 4 {
-		return 0, nil
-	}
-	p := outer.Parent
-	switch p.Kind {
-	case ast.KindNewExpression:
-		ne := p.AsNewExpression()
-		if ne.Expression == outer {
-			return fnSymUsedAsConstructor | fnSymUsedAsValueEscape, nil
-		}
-		if ne.Arguments != nil && len(ne.Arguments.Nodes) > 0 && ne.Arguments.Nodes[0] == outer && r.isGlobalPromiseObject(ne.Expression) {
-			return fnSymUsedAsSyncOnlyCallback | fnSymUsedAsValueEscape, nil
-		}
-		return fnSymUsedAsValueEscape, nil
-	case ast.KindExpressionWithTypeArguments:
-		if p.AsExpressionWithTypeArguments().Expression == outer {
-			return fnSymUsedAsConstructor | fnSymUsedAsValueEscape, nil
-		}
-		return fnSymUsedAsValueEscape, nil
-	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		if p.Expression() == outer {
-			if name, ok := r.accessStaticNameThroughAssertions(p); ok {
-				switch name {
-				case "prototype":
-					return fnSymUsedAsConstructor | fnSymUsedAsValueEscape, nil
-				case "bind":
-					// A bound sync function remains constructible (`new (fn.bind(null))()`)
-					// and preserves sync-only callback positions (`describe("s", fn.bind(x))`).
-					pOuter := internalUtils.OutermostTransparentExpression(p)
-					if pOuter != nil && pOuter.Parent != nil && pOuter.Parent.Kind == ast.KindCallExpression &&
-						pOuter.Parent.AsCallExpression().Expression == pOuter {
-						bindOuter := internalUtils.OutermostTransparentExpression(pOuter.Parent)
-						flags, aliasSym := r.classifyDirectFnExprUse(bindOuter, depth+1)
-						return flags | fnSymUsedAsValueEscape, aliasSym
-					}
-				}
-			}
-		}
-		return fnSymUsedAsValueEscape, nil
-	case ast.KindCallExpression:
-		if p.AsCallExpression().Expression == outer {
-			return 0, nil
-		}
-		flags := fnSymUsedAsValueEscape
-		if r.isConstructorInspectingCallArg(p, outer) {
-			flags |= fnSymUsedAsConstructor
-		}
-		if r.isExpectCallSubjectArg(p, outer) || r.isJestDescribeCall(p) {
-			flags |= fnSymUsedAsSyncOnlyCallback
-		}
-		return flags, nil
-	case ast.KindVariableDeclaration:
-		vd := p.AsVariableDeclaration()
-		if vd != nil && vd.Initializer == outer && vd.Name() != nil {
-			if vd.Name().Kind == ast.KindIdentifier {
-				if sym := internalUtils.GetVariableDeclarationSymbol(p, r.typeChecker); sym != nil {
-					return 0, sym
-				}
-				return fnSymUsedAsValueEscape, nil
-			}
-			if vd.Name().Kind == ast.KindObjectBindingPattern {
-				if obp := vd.Name().AsBindingPattern(); obp != nil && obp.Elements != nil {
-					for _, el := range obp.Elements.Nodes {
-						if el == nil || el.Kind != ast.KindBindingElement {
-							continue
-						}
-						be := el.AsBindingElement()
-						propName := be.PropertyName
-						if propName == nil {
-							propName = be.Name()
-						}
-						if propName != nil {
-							if name, ok := internalUtils.GetStaticPropertyName(propName); ok && name == "prototype" {
-								return fnSymUsedAsConstructor | fnSymUsedAsValueEscape, nil
-							}
-						}
-					}
-				}
-			}
-		}
-		return fnSymUsedAsValueEscape, nil
-	case ast.KindBinaryExpression:
-		bin := p.AsBinaryExpression()
-		if bin != nil && bin.OperatorToken != nil {
-			if bin.OperatorToken.Kind == ast.KindInstanceOfKeyword && bin.Right == outer {
-				return fnSymUsedAsConstructor | fnSymUsedAsValueEscape, nil
-			}
-			if bin.OperatorToken.Kind == ast.KindEqualsToken && bin.Right == outer {
-				if lhs := internalUtils.SkipAssertionsAndParens(bin.Left); lhs != nil && lhs.Kind == ast.KindIdentifier {
-					if sym := r.resolveSymbol(lhs); sym != nil {
-						return 0, sym
-					}
-				}
-			}
-		}
-		return fnSymUsedAsValueEscape, nil
-	default:
-		if !ast.IsTypeNode(p) && p.Kind != ast.KindTypeQuery {
-			return fnSymUsedAsValueEscape, nil
-		}
-	}
-	return 0, nil
-}
-
-func (r *AsyncAssertionResolver) functionSymbol(fn *ast.Node) *ast.Symbol {
-	if r == nil || fn == nil {
-		return nil
-	}
-	if fn.Kind == ast.KindFunctionDeclaration {
-		if sym := fn.Symbol(); sym != nil {
-			return sym
-		}
-		if name := fn.Name(); name != nil && name.Kind == ast.KindIdentifier {
-			return r.resolveSymbol(name)
-		}
-		return nil
-	}
-	fnOuter := internalUtils.OutermostTransparentExpression(fn)
-	if fnOuter == nil || fnOuter.Parent == nil {
-		return nil
-	}
-	switch fnOuter.Parent.Kind {
-	case ast.KindVariableDeclaration:
-		if fnOuter.Parent.AsVariableDeclaration().Initializer == fnOuter {
-			return internalUtils.GetVariableDeclarationSymbol(fnOuter.Parent, r.typeChecker)
-		}
-	case ast.KindBinaryExpression:
-		bin := fnOuter.Parent.AsBinaryExpression()
-		if bin != nil && bin.Right == fnOuter && bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken {
-			if lhs := internalUtils.SkipAssertionsAndParens(bin.Left); lhs != nil && lhs.Kind == ast.KindIdentifier {
-				return r.resolveSymbol(lhs)
-			}
-		}
-	}
-	return nil
-}
-
-// getFnSymUsage computes and caches transitive constructor/instanceof/prototype/
-// Reflect.construct and call-argument usage for `startSym` across local
-// variable/assignment aliases in O(V + E) time via Tarjan SCC, scanning each
-// symbol's reference list at most once per file.
-func (r *AsyncAssertionResolver) getFnSymUsage(startSym *ast.Symbol) fnSymUsageFlags {
-	if r == nil || r.refs == nil || startSym == nil {
-		return 0
-	}
-	if cached, ok := r.fnSymUsageCache[startSym]; ok {
-		return cached
-	}
-	if r.fnSymUsageCache == nil {
-		r.fnSymUsageCache = map[*ast.Symbol]fnSymUsageFlags{}
-	}
-
-	index := 0
-	indices := map[*ast.Symbol]int{}
-	lowLink := map[*ast.Symbol]int{}
-	onStack := map[*ast.Symbol]bool{}
-	var stack []*ast.Symbol
-	directUsage := map[*ast.Symbol]fnSymUsageFlags{}
-	directAliases := map[*ast.Symbol][]*ast.Symbol{}
-
-	var dfs func(*ast.Symbol)
-	dfs = func(u *ast.Symbol) {
-		index++
-		indices[u] = index
-		lowLink[u] = index
-		stack = append(stack, u)
-		onStack[u] = true
-
-		var flags fnSymUsageFlags
-		var aliases []*ast.Symbol
-		var seenAlias map[*ast.Symbol]bool
-		for _, decl := range u.Declarations {
-			if decl == nil {
-				continue
-			}
-			switch decl.Kind {
-			case ast.KindFunctionDeclaration:
-				if ast.HasSyntacticModifier(decl, ast.ModifierFlagsExport) {
-					flags |= fnSymUsedAsValueEscape
-				}
-			case ast.KindVariableDeclaration:
-				if decl.Parent != nil && decl.Parent.Parent != nil &&
-					decl.Parent.Parent.Kind == ast.KindVariableStatement &&
-					ast.HasSyntacticModifier(decl.Parent.Parent, ast.ModifierFlagsExport) {
-					flags |= fnSymUsedAsValueEscape
-				}
-			case ast.KindBindingElement:
-				if vd := internalUtils.EnclosingVariableDeclarationOfBindingElement(decl); vd != nil &&
-					vd.Parent != nil && vd.Parent.Parent != nil &&
-					vd.Parent.Parent.Kind == ast.KindVariableStatement &&
-					ast.HasSyntacticModifier(vd.Parent.Parent, ast.ModifierFlagsExport) {
-					flags |= fnSymUsedAsValueEscape
-				}
-			}
-		}
-		for _, ref := range r.refs.References(u) {
-			if ref == nil {
-				continue
-			}
-			outer := internalUtils.OutermostTransparentExpression(ref)
-			if outer == nil || outer.Parent == nil {
-				continue
-			}
-			refFlags, nextSym := r.classifyDirectFnExprUse(outer, 0)
-			flags |= refFlags
-			if nextSym != nil && nextSym != u {
-				if seenAlias == nil {
-					seenAlias = map[*ast.Symbol]bool{}
-				}
-				if !seenAlias[nextSym] {
-					seenAlias[nextSym] = true
-					aliases = append(aliases, nextSym)
-				}
-			}
-		}
-		directUsage[u] = flags
-		directAliases[u] = aliases
-
-		for _, v := range aliases {
-			if _, cached := r.fnSymUsageCache[v]; cached {
-				continue
-			}
-			if _, visited := indices[v]; !visited {
-				dfs(v)
-				if lowLink[v] < lowLink[u] {
-					lowLink[u] = lowLink[v]
-				}
-			} else if onStack[v] && indices[v] < lowLink[u] {
-				lowLink[u] = indices[v]
-			}
-		}
-
-		if lowLink[u] == indices[u] {
-			var component []*ast.Symbol
-			var combined fnSymUsageFlags
-			for len(stack) > 0 {
-				top := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				onStack[top] = false
-				component = append(component, top)
-				combined |= directUsage[top]
-				if top == u {
-					break
-				}
-			}
-			for _, m := range component {
-				for _, v := range directAliases[m] {
-					if f, ok := r.fnSymUsageCache[v]; ok {
-						combined |= f
-					}
-				}
-			}
-			for _, m := range component {
-				r.fnSymUsageCache[m] = combined
-			}
-		}
-	}
-
-	dfs(startSym)
-	return r.fnSymUsageCache[startSym]
-}
-
 // countNonThisParams counts all declared parameters excluding TypeScript's
 // erased `this` parameter. Counting default and rest parameters too prevents
 // unsafe autofixes when TS ES5 output emits `function (done)` for defaulted
@@ -1583,10 +1125,10 @@ func (r *AsyncAssertionResolver) isGlobalTestOrHookName(name string) bool {
 	return r.isGlobalTestName(name) || isHookName(name)
 }
 
-func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) bool {
+func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isHook bool, ok bool) {
 	cur := internalUtils.SkipAssertionsAndParens(expr)
 	if cur == nil {
-		return false
+		return false, false
 	}
 	sawModifier := false
 	for cur != nil {
@@ -1595,69 +1137,72 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) bool
 			name := cur.AsIdentifier().Text
 			if sawModifier {
 				if r.isGlobalTestName(name) && r.isUnshadowedGlobalIdent(cur, name) {
-					return true
+					return false, true
 				}
-				return r.isFrameworkExportedIdent(cur, isFrameworkExportedTestName)
+				return false, r.isFrameworkExportedIdent(cur, isFrameworkExportedTestName)
 			}
 			if r.isGlobalTestOrHookName(name) && r.isUnshadowedGlobalIdent(cur, name) {
-				return true
+				return isHookName(name), true
 			}
-			return r.isFrameworkExportedIdent(cur, isFrameworkExportedTestOrHookName)
+			if r.isFrameworkExportedIdent(cur, isFrameworkExportedTestOrHookName) {
+				return r.isFrameworkExportedIdent(cur, isHookName), true
+			}
+			return false, false
 		case ast.IsAccessExpression(cur):
 			prop, ok := r.accessStaticNameThroughAssertions(cur)
 			if !ok {
-				return false
+				return false, false
 			}
 			obj := internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(cur))
 			if (!sawModifier && r.isGlobalTestOrHookName(prop)) || (sawModifier && r.isGlobalTestName(prop)) {
 				if r.isGlobalObjectExpr(obj) {
-					return true
+					return !sawModifier && isHookName(prop), true
 				}
 			}
 			if (!sawModifier && isFrameworkExportedTestOrHookName(prop)) || (sawModifier && isFrameworkExportedTestName(prop)) {
 				if r.isTestFrameworkNamespaceExpr(obj) {
-					return true
+					return !sawModifier && isHookName(prop), true
 				}
 			}
 			switch prop {
-			case "only", "skip", "todo", "concurrent", "sequential", "failing", "fails":
+			case "only", "skip", "concurrent", "sequential", "failing", "fails":
 				sawModifier = true
 				cur = obj
 			default:
-				return false
+				return false, false
 			}
 		case cur.Kind == ast.KindCallExpression:
 			inner := internalUtils.SkipAssertionsAndParens(cur.AsCallExpression().Expression)
 			if inner == nil || !ast.IsAccessExpression(inner) {
-				return false
+				return false, false
 			}
 			prop, ok := r.accessStaticNameThroughAssertions(inner)
 			if !ok {
-				return false
+				return false, false
 			}
 			switch prop {
 			case "each", "for", "skipIf", "runIf":
 				sawModifier = true
 				cur = internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(inner))
 			default:
-				return false
+				return false, false
 			}
 		case cur.Kind == ast.KindTaggedTemplateExpression:
 			tag := internalUtils.SkipAssertionsAndParens(cur.AsTaggedTemplateExpression().Tag)
 			if tag == nil || !ast.IsAccessExpression(tag) {
-				return false
+				return false, false
 			}
 			prop, ok := r.accessStaticNameThroughAssertions(tag)
 			if !ok || (prop != "each" && prop != "for") {
-				return false
+				return false, false
 			}
 			sawModifier = true
 			cur = internalUtils.SkipAssertionsAndParens(internalUtils.AccessExpressionObject(tag))
 		default:
-			return false
+			return false, false
 		}
 	}
-	return false
+	return false, false
 }
 
 func (r *AsyncAssertionResolver) isInlineTestOrHookCallback(fn *ast.Node) bool {
@@ -1672,10 +1217,21 @@ func (r *AsyncAssertionResolver) isInlineTestOrHookCallback(fn *ast.Node) bool {
 		return false
 	}
 	call := fnOuter.Parent.AsCallExpression()
-	if call == nil || call.Expression == fnOuter || ast.IsTypeNode(fnOuter) {
+	if call == nil || call.Expression == fnOuter || call.Arguments == nil || ast.IsTypeNode(fnOuter) {
 		return false
 	}
-	return r.isVerifiedTestOrHookCallee(call.Expression)
+	isHook, ok := r.isVerifiedTestOrHookCallee(call.Expression)
+	if !ok {
+		return false
+	}
+	args := call.Arguments.Nodes
+	if isHook {
+		return len(args) >= 1 && args[0] == fnOuter
+	}
+	if len(args) >= 2 && args[1] == fnOuter {
+		return true
+	}
+	return len(args) >= 3 && args[2] == fnOuter && !testFramework.IsFunction(internalUtils.SkipAssertionsAndParens(args[1]))
 }
 
 func (r *AsyncAssertionResolver) isInlinePromiseChainCallback(fn *ast.Node) bool {
@@ -1690,106 +1246,38 @@ func (r *AsyncAssertionResolver) isInlinePromiseChainCallback(fn *ast.Node) bool
 		return false
 	}
 	call := fnOuter.Parent.AsCallExpression()
-	if call == nil || call.Expression == fnOuter || ast.IsTypeNode(fnOuter) {
+	if call == nil || call.Expression == fnOuter || call.Arguments == nil || ast.IsTypeNode(fnOuter) {
 		return false
 	}
-	if _, ok := r.promiseChainMethodName(fnOuter.Parent); !ok {
+	method, ok := r.promiseChainMethodName(fnOuter.Parent)
+	if !ok {
+		return false
+	}
+	args := call.Arguments.Nodes
+	switch method {
+	case "then":
+		if (len(args) < 1 || args[0] != fnOuter) && (len(args) < 2 || args[1] != fnOuter) {
+			return false
+		}
+	case "catch", "finally":
+		if len(args) < 1 || args[0] != fnOuter {
+			return false
+		}
+	default:
 		return false
 	}
 	callee := internalUtils.SkipAssertionsAndParens(call.Expression)
 	if callee == nil || !ast.IsAccessExpression(callee) {
 		return false
 	}
-	return r.isLikelyAsyncReturnExpr(internalUtils.AccessExpressionObject(callee))
-}
-
-func (r *AsyncAssertionResolver) isExpectExtendMethod(fn *ast.Node) bool {
-	if fn == nil || fn.Kind != ast.KindMethodDeclaration || fn.Parent == nil || fn.Parent.Kind != ast.KindObjectLiteralExpression {
-		return false
-	}
-	objOuter := internalUtils.OutermostTransparentExpression(fn.Parent)
-	if objOuter == nil || objOuter.Parent == nil || objOuter.Parent.Kind != ast.KindCallExpression {
-		return false
-	}
-	call := objOuter.Parent.AsCallExpression()
-	if call == nil || call.Arguments == nil || len(call.Arguments.Nodes) == 0 || call.Arguments.Nodes[0] != objOuter {
-		return false
-	}
-	callee := internalUtils.SkipAssertionsAndParens(call.Expression)
-	if callee == nil || !ast.IsAccessExpression(callee) {
-		return false
-	}
-	name, ok := r.accessStaticNameThroughAssertions(callee)
-	if !ok || name != "extend" {
-		return false
-	}
-	return r.isExpectCalleeExpr(internalUtils.AccessExpressionObject(callee), 0)
-}
-
-func (r *AsyncAssertionResolver) isDirectAllowlistedSyncCallbackCached(fn *ast.Node) bool {
-	if r != nil && r.syncAllowlistCache != nil {
-		if cached, ok := r.syncAllowlistCache[fn]; ok {
-			return cached
-		}
-	}
-	allowed := r.isInlineTestOrHookCallback(fn) || r.isInlinePromiseChainCallback(fn) ||
-		(r.isExpectExtendMethod(fn) && !r.getSyncFnReturnSummary(fn).hasThrow)
-	if r != nil {
-		if r.syncAllowlistCache == nil {
-			r.syncAllowlistCache = map[*ast.Node]bool{}
-		}
-		r.syncAllowlistCache[fn] = allowed
-	}
-	return allowed
-}
-
-func isDescribeName(name string) bool {
-	switch name {
-	case "describe", "fdescribe", "xdescribe":
-		return true
-	}
-	return false
-}
-
-// isSyncOnlyCallbackPosition reports whether `fn` (inline, named, aliased, or
-// bound) is passed in a position that requires a synchronous function:
-//   - `new Promise(executor)` (async executors swallow throws into unhandled rejections)
-//   - `expect(fn)` / `expect.soft(fn)` (e.g. `.toThrow(...)`, where async turns throws into rejections)
-//   - Jest `describe(...)` / `describe.only(...)` / `describe.each(...)` (Jest requires
-//     synchronous suite callbacks)
-func (r *AsyncAssertionResolver) isSyncOnlyCallbackPosition(fn *ast.Node) bool {
-	if fn == nil || fn.Kind == ast.KindMethodDeclaration {
-		return false
-	}
-	if fn.Kind != ast.KindFunctionDeclaration {
-		fnOuter := internalUtils.OutermostTransparentExpression(fn)
-		flags, aliasSym := r.classifyDirectFnExprUse(fnOuter, 0)
-		if flags&fnSymUsedAsSyncOnlyCallback != 0 {
-			return true
-		}
-		if aliasSym != nil && r.getFnSymUsage(aliasSym)&fnSymUsedAsSyncOnlyCallback != 0 {
-			return true
-		}
-		if fn.Kind == ast.KindFunctionExpression && fn.Name() != nil {
-			if selfSym := fn.Symbol(); selfSym != nil && r.getFnSymUsage(selfSym)&fnSymUsedAsSyncOnlyCallback != 0 {
-				return true
-			}
-		}
-	}
-	if sym := r.functionSymbol(fn); sym != nil && r.getFnSymUsage(sym)&fnSymUsedAsSyncOnlyCallback != 0 {
-		return true
-	}
-	return false
+	return r.isNativePromiseReceiverExpr(internalUtils.AccessExpressionObject(callee))
 }
 
 func (r *AsyncAssertionResolver) isDoneCallbackFunction(fn *ast.Node) bool {
-	if fn == nil || (fn.Kind != ast.KindArrowFunction && fn.Kind != ast.KindFunctionExpression && fn.Kind != ast.KindFunctionDeclaration && fn.Kind != ast.KindMethodDeclaration) {
+	if fn == nil || (fn.Kind != ast.KindArrowFunction && fn.Kind != ast.KindFunctionExpression) {
 		return false
 	}
 	if len(fn.Parameters()) == 0 {
-		return false
-	}
-	if r.isExpectExtendMethod(fn) || r.isInlinePromiseChainCallback(fn) {
 		return false
 	}
 	// In Jest, `test`/`it`/hooks/`test.each` inspect function arity (and TS ES5
@@ -1800,59 +1288,6 @@ func (r *AsyncAssertionResolver) isDoneCallbackFunction(fn *ast.Node) bool {
 		return countNonThisParams(fn) > 0
 	}
 	return hasParamNamedDone(fn)
-}
-
-func (r *AsyncAssertionResolver) hasConstructibleValueEscape(fn *ast.Node) bool {
-	if fn == nil || (fn.Kind != ast.KindFunctionDeclaration && fn.Kind != ast.KindFunctionExpression) {
-		return false
-	}
-	if fn.Kind == ast.KindFunctionDeclaration && ast.HasSyntacticModifier(fn, ast.ModifierFlagsExport) {
-		return true
-	}
-	if fn.Kind == ast.KindFunctionExpression {
-		fnOuter := internalUtils.OutermostTransparentExpression(fn)
-		flags, aliasSym := r.classifyDirectFnExprUse(fnOuter, 0)
-		if flags&fnSymUsedAsValueEscape != 0 {
-			return true
-		}
-		if aliasSym != nil && r.getFnSymUsage(aliasSym)&fnSymUsedAsValueEscape != 0 {
-			return true
-		}
-		if fn.Name() != nil {
-			if selfSym := fn.Symbol(); selfSym != nil && r.getFnSymUsage(selfSym)&fnSymUsedAsValueEscape != 0 {
-				return true
-			}
-		}
-	}
-	if sym := r.functionSymbol(fn); sym != nil && r.getFnSymUsage(sym)&fnSymUsedAsValueEscape != 0 {
-		return true
-	}
-	return false
-}
-
-func (r *AsyncAssertionResolver) isConstructedOrExtendedFunction(fn *ast.Node) bool {
-	if fn == nil || (fn.Kind != ast.KindFunctionDeclaration && fn.Kind != ast.KindFunctionExpression) {
-		return false
-	}
-	if fn.Kind == ast.KindFunctionExpression {
-		fnOuter := internalUtils.OutermostTransparentExpression(fn)
-		flags, aliasSym := r.classifyDirectFnExprUse(fnOuter, 0)
-		if flags&fnSymUsedAsConstructor != 0 {
-			return true
-		}
-		if aliasSym != nil && r.getFnSymUsage(aliasSym)&fnSymUsedAsConstructor != 0 {
-			return true
-		}
-		if fn.Name() != nil {
-			if selfSym := fn.Symbol(); selfSym != nil && r.getFnSymUsage(selfSym)&fnSymUsedAsConstructor != 0 {
-				return true
-			}
-		}
-	}
-	if sym := r.functionSymbol(fn); sym != nil && r.getFnSymUsage(sym)&fnSymUsedAsConstructor != 0 {
-		return true
-	}
-	return false
 }
 
 func isNonVoidNonPromiseType(tc *checker.Checker, node *ast.Node, t *checker.Type) bool {
@@ -1885,10 +1320,28 @@ func isLiteralNonPromiseExpr(node *ast.Node) bool {
 	return false
 }
 
+func globalPromiseDeclContainer(decl *ast.Node) (container *ast.Node, isInterface bool) {
+	if decl == nil {
+		return nil, false
+	}
+	switch decl.Kind {
+	case ast.KindInterfaceDeclaration:
+		return decl.Parent, true
+	case ast.KindVariableDeclaration:
+		if decl.Parent != nil && decl.Parent.Kind == ast.KindVariableDeclarationList &&
+			decl.Parent.Parent != nil && decl.Parent.Parent.Kind == ast.KindVariableStatement {
+			return decl.Parent.Parent.Parent, false
+		}
+	}
+	return nil, false
+}
+
 // isStrictNativePromiseType reports whether every union constituent of `t` is
 // the ambient global native `Promise` type (excluding synchronous custom
 // thenables, `Promise<T> | undefined`, module-local `interface Promise`,
-// cross-file `class Promise`, and Promise subclasses).
+// ambient namespace `Vendor.Promise`, cross-file `class Promise`, and Promise
+// subclasses), while still allowing `declare global { interface Promise<T> }`
+// augmentations merged with the ambient global declaration.
 func (r *AsyncAssertionResolver) isStrictNativePromiseType(node *ast.Node, t *checker.Type) bool {
 	if r == nil || r.typeChecker == nil || t == nil {
 		return false
@@ -1905,63 +1358,232 @@ func (r *AsyncAssertionResolver) isStrictNativePromiseType(node *ast.Node, t *ch
 		if sym == nil || sym.Name != "Promise" || len(sym.Declarations) == 0 {
 			return false
 		}
+		hasAmbientInterface := false
 		for _, decl := range sym.Declarations {
-			if decl == nil || decl.Kind == ast.KindClassDeclaration {
+			container, isInterface := globalPromiseDeclContainer(decl)
+			if container == nil {
 				return false
 			}
 			sf := ast.GetSourceFileOfNode(decl)
-			if sf == nil || !sf.IsDeclarationFile || ast.IsExternalModule(sf) {
+			if sf == nil {
 				return false
 			}
+			if container == sf.AsNode() {
+				if !sf.IsDeclarationFile || ast.IsExternalModule(sf) {
+					return false
+				}
+				if isInterface {
+					hasAmbientInterface = true
+				}
+				continue
+			}
+			if container.Kind == ast.KindModuleBlock && container.Parent != nil &&
+				ast.IsGlobalScopeAugmentation(container.Parent) {
+				continue
+			}
+			return false
 		}
-		if !internalUtils.IsThenableType(r.typeChecker, node, part) {
+		if !hasAmbientInterface || !internalUtils.IsThenableType(r.typeChecker, node, part) {
 			return false
 		}
 	}
 	return true
 }
 
-func (r *AsyncAssertionResolver) isLikelyAsyncReturnExpr(expr *ast.Node) bool {
-	return r.isLikelyAsyncReturnExprDepth(expr, 0)
+func (r *AsyncAssertionResolver) isAllUnionPartsThenableType(node *ast.Node, t *checker.Type) bool {
+	if r == nil || r.typeChecker == nil || t == nil {
+		return false
+	}
+	rawParts := internalUtils.UnionTypeParts(t)
+	if len(rawParts) == 0 {
+		return false
+	}
+	const nonThenableFlags = checker.TypeFlagsAny | checker.TypeFlagsUnknown | checker.TypeFlagsNever
+	for _, rawPart := range rawParts {
+		if rawPart == nil || rawPart.Flags()&nonThenableFlags != 0 {
+			return false
+		}
+		apparent := checker.Checker_getApparentType(r.typeChecker, rawPart)
+		apparentParts := internalUtils.UnionTypeParts(apparent)
+		if len(apparentParts) == 0 {
+			return false
+		}
+		for _, part := range apparentParts {
+			if part == nil || part.Flags()&nonThenableFlags != 0 || !internalUtils.IsThenableType(r.typeChecker, node, part) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
-func (r *AsyncAssertionResolver) isLikelyAsyncReturnExprDepth(expr *ast.Node, depth int) bool {
+// isFreshNativePromiseStaticCall reports whether `u` is a standard global
+// `Promise.<method>(...)` call guaranteed to allocate a brand-new native
+// Promise rather than returning an existing Promise argument unchanged.
+func (r *AsyncAssertionResolver) isFreshNativePromiseStaticCall(u *ast.Node) bool {
+	m, ok := r.promiseMethodName(u)
+	if !ok || !isStandardPromiseStaticMethod(m) {
+		return false
+	}
+	if m != "resolve" {
+		// `Promise.all`/`race`/`allSettled`/`any`/`reject`/`try` always allocate
+		// a fresh native Promise.
+		return true
+	}
+	// Per ECMAScript `PromiseResolve`, `Promise.resolve(x)` returns `x`
+	// unchanged if `x` is already a Promise (whose `.then()` or `.valueOf()` may
+	// be spied or overridden), whereas missing/literal/`undefined` arguments
+	// always allocate a fresh native Promise.
+	args := u.AsCallExpression().Arguments
+	return args == nil || len(args.Nodes) == 0 || isLiteralNonPromiseExpr(args.Nodes[0]) ||
+		r.isUnshadowedGlobalIdent(args.Nodes[0], "undefined")
+}
+
+func (r *AsyncAssertionResolver) isNonGlobalPromiseConstructorExpr(obj *ast.Node) bool {
+	if obj == nil || r == nil || r.typeChecker == nil || r.isGlobalPromiseObject(obj) {
+		return false
+	}
+	t := r.typeChecker.GetTypeAtLocation(obj)
+	if t == nil {
+		return false
+	}
+	for _, part := range internalUtils.UnionTypeParts(t) {
+		if part != nil && len(r.typeChecker.GetSignaturesOfType(part, checker.SignatureKindConstruct)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *AsyncAssertionResolver) isNonGlobalWithResolversCall(expr *ast.Node, depth int) bool {
+	if depth > 4 {
+		return false
+	}
+	u := internalUtils.SkipAssertionsAndParens(expr)
+	if u == nil {
+		return false
+	}
+	if u.Kind == ast.KindIdentifier {
+		if sym := r.resolveSymbol(u); sym != nil {
+			if decl := r.singleSameFileValueDecl(sym); decl != nil && decl.Kind == ast.KindVariableDeclaration &&
+				ast.IsVarConst(decl) && !ast.IsVarAwaitUsing(decl) &&
+				decl.AsVariableDeclaration().Initializer != nil {
+				return r.isNonGlobalWithResolversCall(decl.AsVariableDeclaration().Initializer, depth+1)
+			}
+		}
+		return false
+	}
+	if u.Kind != ast.KindCallExpression {
+		return false
+	}
+	callee := internalUtils.SkipAssertionsAndParens(u.AsCallExpression().Expression)
+	if callee == nil || !ast.IsAccessExpression(callee) {
+		return false
+	}
+	m, ok := r.accessStaticNameThroughAssertions(callee)
+	return ok && m == "withResolvers" && !r.isGlobalPromiseObject(internalUtils.AccessExpressionObject(callee))
+}
+
+func (r *AsyncAssertionResolver) isNativePromiseReceiverExpr(expr *ast.Node) bool {
+	return r.isLikelyAsyncReturnExprDepth(expr, 0, true)
+}
+
+func (r *AsyncAssertionResolver) isLikelyAsyncReturnExpr(expr *ast.Node) bool {
+	return r.isLikelyAsyncReturnExprDepth(expr, 0, false)
+}
+
+func (r *AsyncAssertionResolver) isLikelyAsyncReturnExprDepth(expr *ast.Node, depth int, strictNativeReceiver bool) bool {
 	if depth > 8 {
 		return false
 	}
 	u := internalUtils.SkipAssertionsAndParens(expr)
 	if u == nil {
-		return true
-	}
-	if u.Kind == ast.KindAwaitExpression {
-		return true
+		return !strictNativeReceiver
 	}
 	if u.Kind == ast.KindConditionalExpression {
 		cond := u.AsConditionalExpression()
 		return cond != nil &&
-			r.isLikelyAsyncReturnExprDepth(cond.WhenTrue, depth+1) &&
-			r.isLikelyAsyncReturnExprDepth(cond.WhenFalse, depth+1)
+			r.isLikelyAsyncReturnExprDepth(cond.WhenTrue, depth+1, strictNativeReceiver) &&
+			r.isLikelyAsyncReturnExprDepth(cond.WhenFalse, depth+1, strictNativeReceiver)
 	}
 	if u.Kind == ast.KindNewExpression {
 		return r.isGlobalPromiseObject(u.AsNewExpression().Expression)
 	}
 	if m, ok := r.promiseMethodName(u); ok && isStandardPromiseStaticMethod(m) {
+		if strictNativeReceiver {
+			return r.isFreshNativePromiseStaticCall(u)
+		}
 		return true
 	}
-	if r != nil && r.typeChecker != nil {
-		if t := r.typeChecker.GetTypeAtLocation(u); t != nil {
-			if r.isStrictNativePromiseType(u, t) {
-				return true
+	if strictNativeReceiver {
+		// Inherited static `PromiseConstructor` methods (`SubPromise.resolve/all/...`)
+		// and `SubPromise.withResolvers().promise` are typed by TypeScript's lib as
+		// returning global `Promise<T>`, even though at runtime they allocate an
+		// instance of `SubPromise` whose `.then()` may run synchronously.
+		if u.Kind == ast.KindCallExpression {
+			if callee := internalUtils.SkipAssertionsAndParens(u.AsCallExpression().Expression); callee != nil && ast.IsAccessExpression(callee) {
+				if m, ok := r.accessStaticNameThroughAssertions(callee); ok && isStandardPromiseStaticMethod(m) &&
+					r.isNonGlobalPromiseConstructorExpr(internalUtils.AccessExpressionObject(callee)) {
+					return false
+				}
 			}
-			if isNonVoidNonPromiseType(r.typeChecker, u, t) {
+		}
+		if ast.IsAccessExpression(u) {
+			if prop, ok := r.accessStaticNameThroughAssertions(u); ok && prop == "promise" &&
+				r.isNonGlobalWithResolversCall(internalUtils.AccessExpressionObject(u), 0) {
 				return false
 			}
 		}
+		if u.Kind == ast.KindIdentifier {
+			if sym := r.resolveSymbol(u); sym != nil {
+				if decl := r.singleSameFileValueDecl(sym); decl != nil {
+					switch decl.Kind {
+					case ast.KindVariableDeclaration:
+						if ast.IsVarConst(decl) && !ast.IsVarAwaitUsing(decl) &&
+							decl.AsVariableDeclaration().Initializer != nil {
+							return r.isLikelyAsyncReturnExprDepth(decl.AsVariableDeclaration().Initializer, depth+1, true)
+						}
+					case ast.KindBindingElement:
+						be := decl.AsBindingElement()
+						if be != nil && be.DotDotDotToken == nil && be.Initializer == nil &&
+							decl.Parent != nil && decl.Parent.Kind == ast.KindObjectBindingPattern &&
+							decl.Parent.Parent != nil && decl.Parent.Parent.Kind == ast.KindVariableDeclaration &&
+							ast.IsVarConst(decl.Parent.Parent) && !ast.IsVarAwaitUsing(decl.Parent.Parent) {
+							propName := be.PropertyName
+							if propName == nil {
+								propName = be.Name()
+							}
+							if propName != nil {
+								if name, ok := internalUtils.GetStaticPropertyName(propName); ok && name == "promise" &&
+									r.isNonGlobalWithResolversCall(decl.Parent.Parent.AsVariableDeclaration().Initializer, 0) {
+									return false
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
-	if _, ok := r.promiseChainMethodName(u); ok {
+	_, isPromiseChain := r.promiseChainMethodName(u)
+	if r != nil && r.typeChecker != nil {
+		if t := r.typeChecker.GetTypeAtLocation(u); t != nil {
+			if isNonVoidNonPromiseType(r.typeChecker, u, t) {
+				return false
+			}
+			if !strictNativeReceiver {
+				if r.isAllUnionPartsThenableType(u, t) {
+					return true
+				}
+			} else if !isPromiseChain && r.isStrictNativePromiseType(u, t) {
+				return true
+			}
+		}
+	}
+	if isPromiseChain {
 		callee := internalUtils.SkipAssertionsAndParens(u.AsCallExpression().Expression)
 		if callee != nil && ast.IsAccessExpression(callee) {
-			return r.isLikelyAsyncReturnExprDepth(internalUtils.AccessExpressionObject(callee), depth+1)
+			return r.isLikelyAsyncReturnExprDepth(internalUtils.AccessExpressionObject(callee), depth+1, strictNativeReceiver)
 		}
 		return false
 	}
@@ -1988,21 +1610,8 @@ func (r *AsyncAssertionResolver) isLikelyAsyncReturnExprDepth(expr *ast.Node, de
 		if u.Kind != ast.KindCallExpression {
 			return false
 		}
-		if m, ok := r.promiseMethodName(u); ok && isStandardPromiseStaticMethod(m) {
-			if m != "resolve" {
-				// `Promise.all`/`race`/`allSettled`/`any`/`reject`/`try` always
-				// allocate a fresh native Promise whose `.valueOf()` returns itself.
-				return true
-			}
-			// Per ECMAScript `PromiseResolve`, `Promise.resolve(x)` returns `x`
-			// unchanged if `x` is already a Promise (whose `.valueOf()` may be
-			// spied or overridden), whereas a non-Promise literal allocates a
-			// fresh native Promise.
-			args := u.AsCallExpression().Arguments
-			if args == nil || len(args.Nodes) == 0 || isLiteralNonPromiseExpr(args.Nodes[0]) ||
-				r.isUnshadowedGlobalIdent(args.Nodes[0], "undefined") {
-				return true
-			}
+		if r.isFreshNativePromiseStaticCall(u) {
+			return true
 		}
 		cur := internalUtils.SkipAssertionsAndParens(u.AsCallExpression().Expression)
 		if cur == nil || !ast.IsAccessExpression(cur) {
@@ -2120,10 +1729,7 @@ func (r *AsyncAssertionResolver) getSyncFnReturnSummary(fn *ast.Node) syncFnRetu
 			if node != body && (testFramework.IsFunction(node) || node.Kind == ast.KindClassStaticBlockDeclaration) {
 				return
 			}
-			switch node.Kind {
-			case ast.KindThrowStatement:
-				summary.hasThrow = true
-			case ast.KindReturnStatement:
+			if node.Kind == ast.KindReturnStatement {
 				ret := node.AsReturnStatement()
 				if ret == nil || ret.Expression == nil {
 					return
@@ -2138,7 +1744,7 @@ func (r *AsyncAssertionResolver) getSyncFnReturnSummary(fn *ast.Node) syncFnRetu
 			}
 			node.ForEachChild(func(child *ast.Node) bool {
 				visit(child)
-				return false
+				return summary.unrelatedCount > 1
 			})
 		}
 		visit(body)
@@ -2161,59 +1767,22 @@ func (r *AsyncAssertionResolver) hasUnrelatedSyncReturn(fn *ast.Node, reportNode
 		(summary.unrelatedCount == 1 && internalUtils.SkipAssertionsAndParens(summary.unrelatedOnly) != internalUtils.SkipAssertionsAndParens(reportNode))
 }
 
-// isSingleReturnOfReportNode reports whether `fn` is a non-escaping wrapper
-// whose entire body is returning `reportNode` itself (e.g. `alwaysAwait: true`
-// rewriting `function inner() { return expect(p).resolves.toBe(1); }`).
-// Multi-statement standalone sync helpers are intentionally excluded because
-// inserting `await` before a separate `return` expression suspends subsequent
-// synchronous side effects (`new Promise` executors, helper calls) and turns
-// synchronous throws or cached-Promise identity into async wrapper behavior.
-func (r *AsyncAssertionResolver) isSingleReturnOfReportNode(fn *ast.Node, reportNode *ast.Node) bool {
-	if fn == nil || fn.Kind == ast.KindMethodDeclaration || reportNode == nil {
-		return false
-	}
-	if r.hasConstructibleValueEscape(fn) {
-		return false
-	}
-	body := fn.Body()
-	if body == nil {
-		return false
-	}
-	want := internalUtils.SkipAssertionsAndParens(reportNode)
-	if body.Kind != ast.KindBlock {
-		return internalUtils.SkipAssertionsAndParens(body) == want
-	}
-	stmts := body.AsBlock().Statements
-	if stmts == nil || len(stmts.Nodes) != 1 {
-		return false
-	}
-	ret := stmts.Nodes[0]
-	if ret == nil || ret.Kind != ast.KindReturnStatement || ret.AsReturnStatement().Expression == nil {
-		return false
-	}
-	return internalUtils.SkipAssertionsAndParens(ret.AsReturnStatement().Expression) == want
-}
-
 func (r *AsyncAssertionResolver) isFunctionSafelyAsyncFixable(fn *ast.Node) bool {
 	if ast.HasSyntacticModifier(fn, ast.ModifierFlagsAsync) {
 		return true
+	}
+	// Only convert synchronous inline callbacks in positions where the runtime
+	// itself awaits returned Promises and turns synchronous throws into
+	// rejections (direct test/hook callbacks and direct native-Promise chain
+	// callbacks). Standalone sync helpers, custom matchers, methods, and
+	// arbitrary callbacks remain report-only until marked `async`.
+	if fn.Kind != ast.KindArrowFunction && fn.Kind != ast.KindFunctionExpression {
+		return false
 	}
 	if functionAsteriskToken(fn) != nil {
 		return false
 	}
 	if hasExplicitNonPromiseReturnType(fn) {
-		return false
-	}
-	if fn.Kind == ast.KindFunctionDeclaration && !isValidAsyncFunctionDeclarationParent(fn.Parent) {
-		return false
-	}
-	if fn.Kind == ast.KindMethodDeclaration && !r.isExpectExtendMethod(fn) {
-		return false
-	}
-	if r.isConstructedOrExtendedFunction(fn) {
-		return false
-	}
-	if r.isSyncOnlyCallbackPosition(fn) {
 		return false
 	}
 	if r.isDoneCallbackFunction(fn) {
@@ -2225,19 +1794,7 @@ func (r *AsyncAssertionResolver) isFunctionSafelyAsyncFixable(fn *ast.Node) bool
 	if containsIdentifierNamedAwait(fn) {
 		return false
 	}
-	return true
-}
-
-func isValidAsyncFunctionDeclarationParent(parent *ast.Node) bool {
-	if parent == nil {
-		return false
-	}
-	switch parent.Kind {
-	case ast.KindSourceFile, ast.KindBlock, ast.KindModuleBlock, ast.KindCaseClause, ast.KindDefaultClause:
-		return true
-	default:
-		return false
-	}
+	return r.isInlineTestOrHookCallback(fn) || r.isInlinePromiseChainCallback(fn)
 }
 
 func containsIdentifierNamedAwait(fn *ast.Node) bool {
@@ -2990,10 +2547,7 @@ func (r *AsyncAssertionResolver) isSafeTerminalReturnStrip(ret *ast.Node, expr *
 	if fn.Kind != ast.KindArrowFunction && fn.Kind != ast.KindFunctionExpression {
 		return false
 	}
-	fnOuter := internalUtils.OutermostTransparentExpression(fn)
-	if fnOuter == nil || fnOuter.Parent == nil ||
-		fnOuter.Parent.Kind != ast.KindCallExpression ||
-		fnOuter.Parent.AsCallExpression().Expression == fnOuter {
+	if !r.isInlineTestOrHookCallback(fn) && !r.isInlinePromiseChainCallback(fn) {
 		return false
 	}
 	// Preserve explicit type assertions on returned expressions (`return expect(...) as Promise<T>`)

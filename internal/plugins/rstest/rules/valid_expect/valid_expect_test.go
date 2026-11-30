@@ -493,13 +493,42 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
-				Code:    `run(() => { return expect(p).resolves.toBe(1) as unknown as Promise<string>; });`,
+				Code:    `run(async () => { return expect(p).resolves.toBe(1) as unknown as Promise<string>; });`,
 				Options: []any{map[string]any{"alwaysAwait": true}},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
 				Output: []string{
 					`run(async () => { return await (expect(p).resolves.toBe(1) as unknown as Promise<string>); });`,
+				},
+			},
+			// Standalone sync wrappers and custom matchers stay report-only so
+			// Rstest's synchronous `.resolves` TypeError / `.rejects` callback
+			// invocation / TDZ throws are never turned into rejected Promises.
+			{
+				Code:    `function check(value: unknown) { return expect(value).resolves.toBe(1); }`,
+				Options: []any{map[string]any{"alwaysAwait": true}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code:    `function check() { return expect(() => { throw new Error("boom"); }).rejects.toThrow("boom"); }`,
+				Options: []any{map[string]any{"alwaysAwait": true}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `expect.extend({ toMatchValue(received: unknown) { expect(received).resolves.toBe(1); return Promise.resolve({ pass: true, message: () => "" }); } });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("spied const q = Promise.resolve(p); q.then", () => { const p = Promise.resolve(7); const q = Promise.resolve(p); q.then(value => { expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
 			{
@@ -789,6 +818,109 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			{
+				Code: `const loadSchema = async () => ({ catch(cb: (ctx: { input: string }) => void) { return { parse(input: string) { cb({ input }); } }; } }); test("awaited schema catch", async () => { (await loadSchema()).catch(({ input }) => { expect(Promise.resolve(input)).resolves.toBe("bad"); }).parse("bad"); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("spied Promise.resolve(p).then", () => { const p = Promise.resolve(7); let seen = 0; Promise.resolve(p).then(value => { expect(Promise.resolve(value)).resolves.toBe(7); seen = value; }); expect(seen).toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code:    `function checkJson() { return expect(Promise.resolve(JSON.parse("{"))).resolves.toEqual({}); }`,
+				Options: []any{map[string]any{"alwaysAwait": true}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface SyncTeardownBox { then(cb: () => void): () => void; } declare const teardownBox: SyncTeardownBox; beforeEach(() => { expect(Promise.resolve(1)).resolves.toBe(1); return teardownBox.then(() => {}); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+		},
+	)
+}
+
+func TestRstestValidExpectAmbientAndGlobalPromiseDeclarations(t *testing.T) {
+	root := fixtures.GetRootDir()
+	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+		tspath.ResolvePath(root.Dir, "vendor-promise.d.ts"): `declare namespace Vendor {
+  interface Promise<T> {
+    then<R>(cb: (value: T) => R): R;
+  }
+}
+declare const vendorBox: Vendor.Promise<number>;
+declare const realPromise: Promise<number>;
+declare function queryThenable(): PromiseLike<number>;
+declare class SubPromise<T> extends Promise<T> {}
+declare function querySubPromise(): SubPromise<number>;
+`,
+		tspath.ResolvePath(root.Dir, "global-promise-augment.d.ts"): `export {};
+declare global {
+  interface Promise<T> {
+    traceId?: string;
+  }
+}
+`,
+	})
+	rule_tester.RunRuleTester(
+		root,
+		"tsconfig.json",
+		t,
+		&valid_expect.ValidExpectRule,
+		nil,
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `test("vendor promise", () => { let seen = 0; vendorBox.then(value => { expect(Promise.resolve(value)).resolves.toBe(7); seen = value; }); expect(seen).toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("subclass static resolve", () => { SubPromise.resolve(7).then(value => { expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("subclass destructured withResolvers promise", () => { const { promise } = SubPromise.withResolvers<number>(); promise.then(value => { expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("augmented global promise", () => { return realPromise.then(value => { expect(Promise.resolve(value)).resolves.toBe(1); }); });`,
+				Output: []string{
+					`test("augmented global promise", () => { return realPromise.then(async value => { await expect(Promise.resolve(value)).resolves.toBe(1); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("returns thenable", () => { expect(Promise.resolve(1)).resolves.toBe(1); return queryThenable(); });`,
+				Output: []string{
+					`test("returns thenable", async () => { await expect(Promise.resolve(1)).resolves.toBe(1); return queryThenable(); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("returns promise subclass", () => { expect(Promise.resolve(1)).resolves.toBe(1); return querySubPromise(); });`,
+				Output: []string{
+					`test("returns promise subclass", async () => { await expect(Promise.resolve(1)).resolves.toBe(1); return querySubPromise(); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 		},
 	)
 }
@@ -1062,6 +1194,25 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 		{
 			name:         "source-only-named-fn-expr-instanceof.ts",
 			code:         `const inspect = function Worker(value: unknown) { expect(p).resolves.toBe(1); return value instanceof Worker; };`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-awaited-catch.ts",
+			code:         `const loadSchema = async () => ({ catch(cb: (ctx: { input: string }) => void) { return { parse(input: string) { cb({ input }); } }; } }); test("t", async () => { (await loadSchema()).catch(({ input }) => { expect(Promise.resolve(input)).resolves.toBe("bad"); }).parse("bad"); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-promise-resolve-p-then.ts",
+			code:         `test("t", () => { const p = Promise.resolve(7); Promise.resolve(p).then(value => { expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-single-return-json-parse.ts",
+			code:         `function checkJson() { return expect(Promise.resolve(JSON.parse("{"))).resolves.toEqual({}); }`,
+			options:      []any{map[string]any{"alwaysAwait": true}},
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
