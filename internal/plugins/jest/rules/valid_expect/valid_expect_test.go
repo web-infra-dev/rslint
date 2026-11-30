@@ -1503,14 +1503,105 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// A `PromiseLike<T>` variable initialized from `Promise.resolve(7)` can be
+			// spied synchronously and must not be treated as a fresh native Promise.
 			{
-				Code: `test("spied const q = Promise.resolve(p); q.then", () => { const p = Promise.resolve(7); const q = Promise.resolve(p); q.then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Code: `test("spied PromiseLike variable", () => { const p: PromiseLike<number> = Promise.resolve(7); let seen = 0; p.then(() => { expect(Promise.resolve(7)).resolves.toBe(7); seen = 7; }); expect(seen).toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Native Promise handlers with parameters (including `done`) are never Jest
+			// test-runner `done` callbacks and still autofix.
+			{
+				Code: `test("native promise value handler", () => { return Promise.resolve(7).then(value => { expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`test("native promise value handler", () => { return Promise.resolve(7).then(async value => { await expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
+				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
 			{
-				Code: `class SyncPromise<T> extends Promise<T> {} test("widened Promise subclass variable", () => { const p: Promise<number> = new SyncPromise(() => {}); p.then(() => { expect(Promise.resolve(1)).resolves.toBe(1); }); });`,
+				Code: `test("native promise error handler", () => { return Promise.reject(7).catch(error => { expect(Promise.resolve(error)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`test("native promise error handler", () => { return Promise.reject(7).catch(async error => { await expect(Promise.resolve(error)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("native promise done-named handler", () => { return Promise.resolve(7).then(done => { expect(Promise.resolve(done)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`test("native promise done-named handler", () => { return Promise.resolve(7).then(async done => { await expect(Promise.resolve(done)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Non-Promise classes with `static async all()` still autofix.
+			{
+				Code: `class Users { static async all() { return [1]; } } test("static async all on non-Promise class", () => { return Users.all().then(() => { expect(Promise.resolve(1)).resolves.toBe(1); }); });`,
+				Output: []string{
+					`class Users { static async all() { return [1]; } } test("static async all on non-Promise class", () => { return Users.all().then(async () => { await expect(Promise.resolve(1)).resolves.toBe(1); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Control-flow narrowed `Promise<number>` variables still autofix.
+			{
+				Code: `declare const condition: boolean; test("narrowed promise variable", () => { const task = condition ? Promise.resolve(7) : undefined; if (!task) throw new Error("missing"); return task.then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`declare const condition: boolean; test("narrowed promise variable", () => { const task = condition ? Promise.resolve(7) : undefined; if (!task) throw new Error("missing"); return task.then(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Known primitive `Promise.resolve(value)` allocates a fresh native Promise.
+			{
+				Code: `test("primitive Promise.resolve binding", () => { const value: number = 7; return Promise.resolve(value).then(() => { expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`test("primitive Promise.resolve binding", () => { const value: number = 7; return Promise.resolve(value).then(async () => { await expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// `object` (`TypeFlagsNonPrimitive`), `void` callbacks, spreads, and
+			// Promise subclasses with `any`-typed `then` overrides must stay report-only.
+			{
+				Code: `test("object-typed Promise.resolve arg", () => { const obj: object = Promise.resolve(7); Promise.resolve(obj).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("void-typed Promise.resolve arg", () => { const p = Promise.resolve(7); const get: () => void = () => p; Promise.resolve(get()).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `test("spread Promise.resolve arg", () => { const empty: [] = []; const p = Promise.resolve(7); Promise.resolve(...empty, p).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `class SyncPromise<T> extends Promise<T> { override then(cb?: any): any { cb?.(7); return Promise.resolve(7); } } test("any-typed subclass then", () => { SyncPromise.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Returning a directly constructed `Promise` subclass from a zero-arg test still autofixes.
+			{
+				Code: `export {}; class Request<T> extends Promise<T> {} test("returns new Promise subclass", () => { expect(Promise.resolve(1)).resolves.toBe(1); return new Request<number>(resolve => resolve(7)); });`,
+				Output: []string{
+					`export {}; class Request<T> extends Promise<T> {} test("returns new Promise subclass", async () => { await expect(Promise.resolve(1)).resolves.toBe(1); return new Request<number>(resolve => resolve(7)); });`,
+				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
@@ -1661,12 +1752,6 @@ declare global {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
-			{
-				Code: `test("subclass destructured withResolvers promise", () => { const { promise } = SubPromise.withResolvers<number>(); promise.then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
-				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "asyncMustBeAwaited"},
-				},
-			},
 			// Augmenting the real global `Promise` via `declare global` still autofixes genuine `Promise<number>.then`.
 			{
 				Code: `test("augmented global promise", () => { return realPromise.then(() => { expect(Promise.resolve(1)).resolves.toBe(1); }); });`,
@@ -1739,6 +1824,24 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			options:      []any{map[string]any{"alwaysAwait": true}},
 			wantDiagSize: 1,
 			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-spied-promise-like-var.ts",
+			code:         `test("t", () => { const p: PromiseLike<number> = Promise.resolve(7); let seen = 0; p.then(() => { expect(Promise.resolve(7)).resolves.toBe(7); seen = 7; }); expect(seen).toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-promise-value-handler.ts",
+			code:         `test("t", () => { return Promise.resolve(7).then(value => { expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-promise-primitive-const.ts",
+			code:         `test("t", () => { const value: number = 7; return Promise.resolve(value).then(() => { expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

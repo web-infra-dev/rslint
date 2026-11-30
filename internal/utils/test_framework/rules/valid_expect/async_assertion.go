@@ -1417,6 +1417,56 @@ func (r *AsyncAssertionResolver) isAllUnionPartsThenableType(node *ast.Node, t *
 	return true
 }
 
+func isPrimitiveNonPromiseType(t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	parts := internalUtils.UnionTypeParts(t)
+	if len(parts) == 0 {
+		return false
+	}
+	// Exclude `void` (a `() => void` function may return a Promise at runtime)
+	// and `never` (e.g. spreading an empty tuple).
+	const primitiveFlags = checker.TypeFlagsStringLike | checker.TypeFlagsNumberLike |
+		checker.TypeFlagsBigIntLike | checker.TypeFlagsBooleanLike |
+		checker.TypeFlagsESSymbolLike | checker.TypeFlagsUndefined |
+		checker.TypeFlagsNull | checker.TypeFlagsEnumLiteral
+	for _, part := range parts {
+		if part == nil || part.Flags() == 0 || part.Flags()&^primitiveFlags != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *AsyncAssertionResolver) isNonPromiseResolveArg(arg *ast.Node, depth int) bool {
+	if depth > 4 {
+		return false
+	}
+	u := internalUtils.SkipAssertionsAndParens(arg)
+	if u == nil || u.Kind == ast.KindSpreadElement {
+		return false
+	}
+	if isLiteralNonPromiseExpr(u) || r.isUnshadowedGlobalIdent(u, "undefined") {
+		return true
+	}
+	if r != nil && r.typeChecker != nil {
+		if isPrimitiveNonPromiseType(r.typeChecker.GetTypeAtLocation(u)) {
+			return true
+		}
+	}
+	if u.Kind == ast.KindIdentifier && r != nil {
+		if sym := r.resolveSymbol(u); sym != nil {
+			if decl := r.singleSameFileValueDecl(sym); decl != nil && decl.Kind == ast.KindVariableDeclaration &&
+				ast.IsVarConst(decl) && !ast.IsVarAwaitUsing(decl) &&
+				decl.AsVariableDeclaration().Initializer != nil {
+				return r.isNonPromiseResolveArg(decl.AsVariableDeclaration().Initializer, depth+1)
+			}
+		}
+	}
+	return false
+}
+
 // isFreshNativePromiseStaticCall reports whether `u` is a standard global
 // `Promise.<method>(...)` call guaranteed to allocate a brand-new native
 // Promise rather than returning an existing Promise argument unchanged.
@@ -1432,11 +1482,10 @@ func (r *AsyncAssertionResolver) isFreshNativePromiseStaticCall(u *ast.Node) boo
 	}
 	// Per ECMAScript `PromiseResolve`, `Promise.resolve(x)` returns `x`
 	// unchanged if `x` is already a Promise (whose `.then()` or `.valueOf()` may
-	// be spied or overridden), whereas missing/literal/`undefined` arguments
+	// be spied or overridden), whereas missing/literal/primitive arguments
 	// always allocate a fresh native Promise.
 	args := u.AsCallExpression().Arguments
-	return args == nil || len(args.Nodes) == 0 || isLiteralNonPromiseExpr(args.Nodes[0]) ||
-		r.isUnshadowedGlobalIdent(args.Nodes[0], "undefined")
+	return args == nil || len(args.Nodes) == 0 || r.isNonPromiseResolveArg(args.Nodes[0], 0)
 }
 
 func (r *AsyncAssertionResolver) isNonGlobalPromiseConstructorExpr(obj *ast.Node) bool {
@@ -1447,33 +1496,32 @@ func (r *AsyncAssertionResolver) isNonGlobalPromiseConstructorExpr(obj *ast.Node
 	if t == nil {
 		return false
 	}
-	for _, part := range internalUtils.UnionTypeParts(t) {
-		if part != nil && len(r.typeChecker.GetSignaturesOfType(part, checker.SignatureKindConstruct)) > 0 {
-			return true
+	for _, part := range internalUtils.UnionTypeParts(checker.Checker_getApparentType(r.typeChecker, t)) {
+		if part == nil {
+			continue
+		}
+		for _, sig := range r.typeChecker.GetSignaturesOfType(part, checker.SignatureKindConstruct) {
+			retType := checker.Checker_getReturnTypeOfSignature(r.typeChecker, sig)
+			if retType == nil {
+				continue
+			}
+			for _, retPart := range internalUtils.UnionTypeParts(checker.Checker_getApparentType(r.typeChecker, retType)) {
+				if retPart == nil {
+					continue
+				}
+				if retPart.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 ||
+					checker.Checker_getPropertyOfType(r.typeChecker, retPart, "then") != nil {
+					return true
+				}
+			}
 		}
 	}
 	return false
 }
 
-func (r *AsyncAssertionResolver) isNonGlobalWithResolversCall(expr *ast.Node, depth int) bool {
-	if depth > 4 {
-		return false
-	}
+func (r *AsyncAssertionResolver) isNonGlobalWithResolversCall(expr *ast.Node) bool {
 	u := internalUtils.SkipAssertionsAndParens(expr)
-	if u == nil {
-		return false
-	}
-	if u.Kind == ast.KindIdentifier {
-		if sym := r.resolveSymbol(u); sym != nil {
-			if decl := r.singleSameFileValueDecl(sym); decl != nil && decl.Kind == ast.KindVariableDeclaration &&
-				ast.IsVarConst(decl) && !ast.IsVarAwaitUsing(decl) &&
-				decl.AsVariableDeclaration().Initializer != nil {
-				return r.isNonGlobalWithResolversCall(decl.AsVariableDeclaration().Initializer, depth+1)
-			}
-		}
-		return false
-	}
-	if u.Kind != ast.KindCallExpression {
+	if u == nil || u.Kind != ast.KindCallExpression {
 		return false
 	}
 	callee := internalUtils.SkipAssertionsAndParens(u.AsCallExpression().Expression)
@@ -1507,7 +1555,12 @@ func (r *AsyncAssertionResolver) isLikelyAsyncReturnExprDepth(expr *ast.Node, de
 			r.isLikelyAsyncReturnExprDepth(cond.WhenFalse, depth+1, strictNativeReceiver)
 	}
 	if u.Kind == ast.KindNewExpression {
-		return r.isGlobalPromiseObject(u.AsNewExpression().Expression)
+		if r.isGlobalPromiseObject(u.AsNewExpression().Expression) {
+			return true
+		}
+		if strictNativeReceiver {
+			return false
+		}
 	}
 	if m, ok := r.promiseMethodName(u); ok && isStandardPromiseStaticMethod(m) {
 		if strictNativeReceiver {
@@ -1530,38 +1583,8 @@ func (r *AsyncAssertionResolver) isLikelyAsyncReturnExprDepth(expr *ast.Node, de
 		}
 		if ast.IsAccessExpression(u) {
 			if prop, ok := r.accessStaticNameThroughAssertions(u); ok && prop == "promise" &&
-				r.isNonGlobalWithResolversCall(internalUtils.AccessExpressionObject(u), 0) {
+				r.isNonGlobalWithResolversCall(internalUtils.AccessExpressionObject(u)) {
 				return false
-			}
-		}
-		if u.Kind == ast.KindIdentifier {
-			if sym := r.resolveSymbol(u); sym != nil {
-				if decl := r.singleSameFileValueDecl(sym); decl != nil {
-					switch decl.Kind {
-					case ast.KindVariableDeclaration:
-						if ast.IsVarConst(decl) && !ast.IsVarAwaitUsing(decl) &&
-							decl.AsVariableDeclaration().Initializer != nil {
-							return r.isLikelyAsyncReturnExprDepth(decl.AsVariableDeclaration().Initializer, depth+1, true)
-						}
-					case ast.KindBindingElement:
-						be := decl.AsBindingElement()
-						if be != nil && be.DotDotDotToken == nil && be.Initializer == nil &&
-							decl.Parent != nil && decl.Parent.Kind == ast.KindObjectBindingPattern &&
-							decl.Parent.Parent != nil && decl.Parent.Parent.Kind == ast.KindVariableDeclaration &&
-							ast.IsVarConst(decl.Parent.Parent) && !ast.IsVarAwaitUsing(decl.Parent.Parent) {
-							propName := be.PropertyName
-							if propName == nil {
-								propName = be.Name()
-							}
-							if propName != nil {
-								if name, ok := internalUtils.GetStaticPropertyName(propName); ok && name == "promise" &&
-									r.isNonGlobalWithResolversCall(decl.Parent.Parent.AsVariableDeclaration().Initializer, 0) {
-									return false
-								}
-							}
-						}
-					}
-				}
 			}
 		}
 	}
@@ -1785,16 +1808,19 @@ func (r *AsyncAssertionResolver) isFunctionSafelyAsyncFixable(fn *ast.Node) bool
 	if hasExplicitNonPromiseReturnType(fn) {
 		return false
 	}
-	if r.isDoneCallbackFunction(fn) {
-		return false
-	}
 	if r.hasNonPromiseSyncReturnType(fn) {
 		return false
 	}
 	if containsIdentifierNamedAwait(fn) {
 		return false
 	}
-	return r.isInlineTestOrHookCallback(fn) || r.isInlinePromiseChainCallback(fn)
+	if r.isInlinePromiseChainCallback(fn) {
+		return true
+	}
+	if r.isDoneCallbackFunction(fn) {
+		return false
+	}
+	return r.isInlineTestOrHookCallback(fn)
 }
 
 func containsIdentifierNamedAwait(fn *ast.Node) bool {
