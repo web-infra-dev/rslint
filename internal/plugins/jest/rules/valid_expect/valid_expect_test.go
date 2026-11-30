@@ -1622,9 +1622,34 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
-			// Shadowed local `interface Promise<T>` triggers TS1064 if converted to `async`.
+			// Shadowed local `interface Promise<T>` in an external module triggers TS1064 if
+			// converted to `async`, whereas a top-level `interface Promise<T>` in a script
+			// file augments the global `Promise` and still autofixes safely.
 			{
 				Code: `export {}; interface Promise<T> extends globalThis.Promise<T> { __tag?: true } test("local Promise annotation", (): Promise<void> => { expect(globalThis.Promise.resolve(1)).resolves.toBe(1); return globalThis.Promise.resolve(); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Promise<T> { readonly traceId?: string; } test("script global Promise augmentation", (): Promise<void> => { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
+				Output: []string{
+					`interface Promise<T> { readonly traceId?: string; } test("script global Promise augmentation", async (): Promise<void> => { await expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Narrowed `.finally(cleanup: () => undefined)` signature via `as` must not
+			// convert the cleanup callback to `async` (TS2345).
+			{
+				Code: `interface CleanupTarget { finally(cleanup: () => undefined): Promise<number>; } test("uses a synchronous cleanup", async () => { await (Promise.resolve(7).then as () => CleanupTarget)().finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface OverloadedCleanup { (): undefined; (x: number): void; } interface CleanupTarget { finally(cleanup: OverloadedCleanup): Promise<number>; } test("overloaded cleanup signature", async () => { await (Promise.resolve(7).then as () => CleanupTarget)().finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
@@ -1934,6 +1959,24 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 		{
 			name:         "jest-source-only-switch-case-local-promise-type.ts",
 			code:         `export {}; switch (1) { case 1: type Promise<T> = PromiseLike<T>; globalThis.Promise.resolve(1).then((): Promise<void> => { expect(globalThis.Promise.resolve(1)).resolves.toBe(1); return globalThis.Promise.resolve(); }); break; }`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-script-global-promise-augment.ts",
+			code:         `interface Promise<T> { readonly traceId?: string; } test("script global Promise augmentation", (): Promise<void> => { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-cleanup-target-sync.ts",
+			code:         `interface CleanupTarget { finally(cleanup: () => undefined): Promise<number>; } test("uses a synchronous cleanup", async () => { await (Promise.resolve(7).then as () => CleanupTarget)().finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-cast-promise-resolve-sync.ts",
+			code:         `interface CleanupTarget { finally(cleanup: () => undefined): Promise<number>; } test("cast Promise.resolve", async () => { await (Promise.resolve as (v: number) => CleanupTarget)(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},

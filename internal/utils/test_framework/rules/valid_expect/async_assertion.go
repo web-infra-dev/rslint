@@ -55,6 +55,11 @@ type syncFnReturnSummary struct {
 	unrelatedOnly  *ast.Node
 }
 
+const (
+	typeShadowPromise uint8 = 1 << iota
+	typeShadowGlobalThis
+)
+
 // AsyncAssertionResolver caches per-file lookup state for resolving whether an
 // async assertion is awaited/returned and whether an autofix is safe.
 type AsyncAssertionResolver struct {
@@ -68,6 +73,7 @@ type AsyncAssertionResolver struct {
 	blockAwaitCache                map[*ast.Block]*blockAwaitSummary
 	arrayPureSuffixCache           map[*ast.Node]*arrayPureSuffixInfo
 	syncFnReturnCache              map[*ast.Node]syncFnReturnSummary
+	typeShadowCache                map[*ast.Node]uint8
 }
 
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
@@ -1282,7 +1288,10 @@ func (r *AsyncAssertionResolver) isInlinePromiseChainCallback(fn *ast.Node) bool
 	default:
 		return false
 	}
-	callee := internalUtils.SkipAssertionsAndParens(call.Expression)
+	if call.Expression == nil {
+		return false
+	}
+	callee := ast.SkipParentheses(call.Expression)
 	if callee == nil || !ast.IsAccessExpression(callee) {
 		return false
 	}
@@ -1421,10 +1430,13 @@ func (r *AsyncAssertionResolver) isNativePromiseReceiverExpr(expr *ast.Node) boo
 }
 
 func (r *AsyncAssertionResolver) isFreshNativePromiseExprDepth(expr *ast.Node, depth int) bool {
-	if depth > 8 {
+	if depth > 8 || expr == nil {
 		return false
 	}
-	u := internalUtils.SkipAssertionsAndParens(expr)
+	// Only unwrap parentheses (not `as`/`<T>` type assertions), because an
+	// explicit assertion like `(Promise.resolve(7).then as () => CleanupTarget)()`
+	// can narrow the chained callback signature to a synchronous return type.
+	u := ast.SkipParentheses(expr)
 	if u == nil {
 		return false
 	}
@@ -1435,17 +1447,27 @@ func (r *AsyncAssertionResolver) isFreshNativePromiseExprDepth(expr *ast.Node, d
 			r.isFreshNativePromiseExprDepth(cond.WhenTrue, depth+1) &&
 			r.isFreshNativePromiseExprDepth(cond.WhenFalse, depth+1)
 	case ast.KindNewExpression:
-		return r.isGlobalPromiseObject(u.AsNewExpression().Expression)
+		neExpr := u.AsNewExpression().Expression
+		if neExpr == nil || ast.SkipParentheses(neExpr) != internalUtils.SkipAssertionsAndParens(neExpr) {
+			return false
+		}
+		return r.isGlobalPromiseObject(neExpr)
 	case ast.KindCallExpression:
-		if r.isFreshNativePromiseStaticCall(u) {
+		rawCallee := u.AsCallExpression().Expression
+		if rawCallee == nil {
+			return false
+		}
+		callee := ast.SkipParentheses(rawCallee)
+		if callee == nil || !ast.IsAccessExpression(callee) {
+			return false
+		}
+		obj := internalUtils.AccessExpressionObject(callee)
+		if obj != nil && ast.SkipParentheses(obj) == internalUtils.SkipAssertionsAndParens(obj) &&
+			r.isFreshNativePromiseStaticCall(u) {
 			return true
 		}
 		if _, ok := r.promiseChainMethodName(u); ok {
-			callee := internalUtils.SkipAssertionsAndParens(u.AsCallExpression().Expression)
-			if callee != nil && ast.IsAccessExpression(callee) {
-				return r.isFreshNativePromiseExprDepth(internalUtils.AccessExpressionObject(callee), depth+1)
-			}
-			return false
+			return r.isFreshNativePromiseExprDepth(obj, depth+1)
 		}
 	}
 	return false
@@ -1586,6 +1608,68 @@ func (r *AsyncAssertionResolver) isLikelyAsyncReturnExprDepth(expr *ast.Node, de
 	return false
 }
 
+func contextualReturnAcceptsPromise(tc *checker.Checker, node *ast.Node, retType *checker.Type) bool {
+	if tc == nil || retType == nil {
+		return true
+	}
+	// Bare `void` accepts `() => Promise<...>` via TypeScript's void-returning
+	// callback assignability rule, whereas `undefined` and unions like
+	// `void | undefined` or `void | (() => void)` do not unless another union
+	// arm admits a Promise.
+	if retType.Flags() == checker.TypeFlagsVoid {
+		return true
+	}
+	const permissiveFlags = checker.TypeFlagsAny | checker.TypeFlagsUnknown |
+		checker.TypeFlagsTypeParameter | checker.TypeFlagsConditional | checker.TypeFlagsIndexedAccess
+	for _, part := range internalUtils.UnionTypeParts(retType) {
+		if part == nil {
+			continue
+		}
+		if part.Flags()&permissiveFlags != 0 || internalUtils.IsThenableType(tc, node, part) {
+			return true
+		}
+	}
+	return false
+}
+
+func contextualTypeRejectsAsyncCallback(tc *checker.Checker, node *ast.Node, ctxType *checker.Type) bool {
+	if tc == nil || ctxType == nil {
+		return false
+	}
+	const permissiveFlags = checker.TypeFlagsAny | checker.TypeFlagsUnknown |
+		checker.TypeFlagsTypeParameter | checker.TypeFlagsConditional |
+		checker.TypeFlagsIndexedAccess | checker.TypeFlagsSubstitution
+	hasCallSig := false
+	for _, part := range internalUtils.UnionTypeParts(ctxType) {
+		if part == nil {
+			continue
+		}
+		if part.Flags()&permissiveFlags != 0 {
+			return false
+		}
+		sigs := internalUtils.GetCallSignatures(tc, part)
+		if len(sigs) == 0 {
+			continue
+		}
+		hasCallSig = true
+		// A single union arm with multiple call signatures (e.g. an overloaded
+		// interface or intersection) requires the callback to satisfy all of
+		// them; across separate union arms, satisfying any one arm suffices.
+		allSigsAccept := true
+		for _, sig := range sigs {
+			retType := checker.Checker_getReturnTypeOfSignature(tc, sig)
+			if !contextualReturnAcceptsPromise(tc, node, retType) {
+				allSigsAccept = false
+				break
+			}
+		}
+		if allSigsAccept {
+			return false
+		}
+	}
+	return hasCallSig
+}
+
 func (r *AsyncAssertionResolver) hasNonPromiseSyncReturnType(fn *ast.Node) bool {
 	if fn == nil {
 		return false
@@ -1600,12 +1684,20 @@ func (r *AsyncAssertionResolver) hasNonPromiseSyncReturnType(fn *ast.Node) bool 
 			}
 		}
 	}
-	// Check inferred or contextual return type when TypeChecker is available.
+	// Check inferred return type and contextual callback parameter type when
+	// TypeChecker is available (e.g. `finally(cleanup: () => undefined)`).
 	if r != nil && r.typeChecker != nil {
 		if fnType := r.typeChecker.GetTypeAtLocation(fn); fnType != nil {
 			for _, sig := range internalUtils.GetCallSignatures(r.typeChecker, fnType) {
 				retType := checker.Checker_getReturnTypeOfSignature(r.typeChecker, sig)
 				if isNonVoidNonPromiseType(r.typeChecker, fn, retType) {
+					return true
+				}
+			}
+		}
+		if fnParen := internalUtils.OutermostParenthesizedExpression(fn); fnParen != nil {
+			if ctxType := checker.Checker_getContextualType(r.typeChecker, fnParen, checker.ContextFlagsNone); ctxType != nil {
+				if contextualTypeRejectsAsyncCallback(r.typeChecker, fnParen, ctxType) {
 					return true
 				}
 			}
@@ -1787,6 +1879,101 @@ func containsIdentifierNamedAwait(fn *ast.Node) bool {
 	return found
 }
 
+func (r *AsyncAssertionResolver) containerTypeShadowFlags(cur *ast.Node) uint8 {
+	if r != nil && r.typeShadowCache != nil {
+		if flags, ok := r.typeShadowCache[cur]; ok {
+			return flags
+		}
+	}
+	var stmts []*ast.Node
+	isScriptSourceFile := false
+	switch cur.Kind {
+	case ast.KindBlock:
+		if cur.AsBlock().Statements != nil {
+			stmts = cur.AsBlock().Statements.Nodes
+		}
+	case ast.KindCaseBlock:
+		if clauses := cur.AsCaseBlock().Clauses; clauses != nil {
+			for _, clause := range clauses.Nodes {
+				if clause == nil {
+					continue
+				}
+				if cc := clause.AsCaseOrDefaultClause(); cc != nil && cc.Statements != nil {
+					stmts = append(stmts, cc.Statements.Nodes...)
+				}
+			}
+		}
+	case ast.KindModuleBlock:
+		if cur.AsModuleBlock().Statements != nil {
+			stmts = cur.AsModuleBlock().Statements.Nodes
+		}
+	case ast.KindSourceFile:
+		sf := cur.AsSourceFile()
+		isScriptSourceFile = !ast.IsExternalModule(sf)
+		if sf.Statements != nil {
+			stmts = sf.Statements.Nodes
+		}
+	}
+	var flags uint8
+	mark := func(n *ast.Node) {
+		if n == nil || n.Kind != ast.KindIdentifier {
+			return
+		}
+		switch n.AsIdentifier().Text {
+		case "Promise":
+			flags |= typeShadowPromise
+		case "globalThis":
+			flags |= typeShadowGlobalThis
+		}
+	}
+	for _, stmt := range stmts {
+		if stmt == nil {
+			continue
+		}
+		switch stmt.Kind {
+		case ast.KindInterfaceDeclaration:
+			// A top-level `interface Promise<T>` in a script file (no imports/exports)
+			// augments the global `Promise` interface rather than shadowing it.
+			if isScriptSourceFile && stmt.Name() != nil && stmt.Name().Kind == ast.KindIdentifier &&
+				stmt.Name().AsIdentifier().Text == "Promise" {
+				continue
+			}
+			mark(stmt.Name())
+		case ast.KindTypeAliasDeclaration, ast.KindClassDeclaration,
+			ast.KindEnumDeclaration, ast.KindModuleDeclaration,
+			ast.KindImportEqualsDeclaration:
+			mark(stmt.Name())
+		case ast.KindImportDeclaration:
+			clause := stmt.AsImportDeclaration().ImportClause
+			if clause == nil {
+				continue
+			}
+			mark(clause.AsImportClause().Name())
+			if nb := clause.AsImportClause().NamedBindings; nb != nil {
+				switch nb.Kind {
+				case ast.KindNamespaceImport:
+					mark(nb.Name())
+				case ast.KindNamedImports:
+					if elems := nb.AsNamedImports().Elements; elems != nil {
+						for _, el := range elems.Nodes {
+							if el != nil {
+								mark(el.Name())
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if r != nil {
+		if r.typeShadowCache == nil {
+			r.typeShadowCache = map[*ast.Node]uint8{}
+		}
+		r.typeShadowCache[cur] = flags
+	}
+	return flags
+}
+
 func (r *AsyncAssertionResolver) isLocallyShadowedTypeIdent(ident *ast.Node, name string) bool {
 	if ident == nil || ident.Kind != ast.KindIdentifier || ident.AsIdentifier().Text != name {
 		return true
@@ -1797,13 +1984,28 @@ func (r *AsyncAssertionResolver) isLocallyShadowedTypeIdent(ident *ast.Node, nam
 				if decl == nil || r.sourceFile == nil || ast.GetSourceFileOfNode(decl) != r.sourceFile {
 					continue
 				}
-				if decl.Parent != nil && decl.Parent.Kind == ast.KindModuleBlock &&
-					decl.Parent.Parent != nil && ast.IsGlobalScopeAugmentation(decl.Parent.Parent) {
-					continue
+				if name == "Promise" && decl.Kind == ast.KindInterfaceDeclaration {
+					if decl.Parent == r.sourceFile.AsNode() && !ast.IsExternalModule(r.sourceFile) {
+						continue
+					}
+					if decl.Parent != nil && decl.Parent.Kind == ast.KindModuleBlock &&
+						decl.Parent.Parent != nil && ast.IsGlobalScopeAugmentation(decl.Parent.Parent) {
+						continue
+					}
 				}
 				return true
 			}
+			return false
 		}
+	}
+	var wantFlag uint8
+	switch name {
+	case "Promise":
+		wantFlag = typeShadowPromise
+	case "globalThis":
+		wantFlag = typeShadowGlobalThis
+	default:
+		return false
 	}
 	for cur := ident.Parent; cur != nil; cur = cur.Parent {
 		switch cur.Kind {
@@ -1823,70 +2025,10 @@ func (r *AsyncAssertionResolver) isLocallyShadowedTypeIdent(ident *ast.Node, nam
 				return true
 			}
 		}
-		var stmts []*ast.Node
 		switch cur.Kind {
-		case ast.KindBlock:
-			if cur.AsBlock().Statements != nil {
-				stmts = cur.AsBlock().Statements.Nodes
-			}
-		case ast.KindCaseBlock:
-			if clauses := cur.AsCaseBlock().Clauses; clauses != nil {
-				for _, clause := range clauses.Nodes {
-					if clause == nil {
-						continue
-					}
-					if cc := clause.AsCaseOrDefaultClause(); cc != nil && cc.Statements != nil {
-						stmts = append(stmts, cc.Statements.Nodes...)
-					}
-				}
-			}
-		case ast.KindModuleBlock:
-			if cur.AsModuleBlock().Statements != nil {
-				stmts = cur.AsModuleBlock().Statements.Nodes
-			}
-		case ast.KindSourceFile:
-			if cur.AsSourceFile().Statements != nil {
-				stmts = cur.AsSourceFile().Statements.Nodes
-			}
-		}
-		for _, stmt := range stmts {
-			if stmt == nil {
-				continue
-			}
-			switch stmt.Kind {
-			case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration,
-				ast.KindClassDeclaration, ast.KindEnumDeclaration, ast.KindModuleDeclaration:
-				if n := stmt.Name(); n != nil && n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == name {
-					return true
-				}
-			case ast.KindImportEqualsDeclaration:
-				if n := stmt.Name(); n != nil && n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == name {
-					return true
-				}
-			case ast.KindImportDeclaration:
-				clause := stmt.AsImportDeclaration().ImportClause
-				if clause == nil {
-					continue
-				}
-				if def := clause.AsImportClause().Name(); def != nil && def.Kind == ast.KindIdentifier && def.AsIdentifier().Text == name {
-					return true
-				}
-				if nb := clause.AsImportClause().NamedBindings; nb != nil {
-					switch nb.Kind {
-					case ast.KindNamespaceImport:
-						if n := nb.Name(); n != nil && n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == name {
-							return true
-						}
-					case ast.KindNamedImports:
-						if elems := nb.AsNamedImports().Elements; elems != nil {
-							for _, el := range elems.Nodes {
-								if el != nil && el.Name() != nil && el.Name().Kind == ast.KindIdentifier && el.Name().AsIdentifier().Text == name {
-									return true
-								}
-							}
-						}
-					}
-				}
+		case ast.KindBlock, ast.KindCaseBlock, ast.KindModuleBlock, ast.KindSourceFile:
+			if r.containerTypeShadowFlags(cur)&wantFlag != 0 {
+				return true
 			}
 		}
 	}

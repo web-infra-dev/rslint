@@ -600,6 +600,23 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Narrowed `.finally(cleanup: () => undefined)` signature via `as` must stay report-only (TS2345).
+			{
+				Code: `interface CleanupTarget { finally(cleanup: () => undefined): Promise<number>; } test("uses a synchronous cleanup", async () => { await (Promise.resolve(7).then as () => CleanupTarget)().finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Script-mode top-level `interface Promise<T>` augments global `Promise` and still autofixes.
+			{
+				Code: `interface Promise<T> { readonly traceId?: string; } test("script global Promise augmentation", (): Promise<void> => { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
+				Output: []string{
+					`interface Promise<T> { readonly traceId?: string; } test("script global Promise augmentation", async (): Promise<void> => { await expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 			{
 				Code: `const await = 1; test("t", () => { const f = (x = await) => x; expect(p).resolves.toBe(1); });`,
 				Errors: []rule_tester.InvalidTestCaseError{
@@ -1064,6 +1081,11 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		fmt.Fprintf(&b9, "test.each(rows)('r%d', (id, finish) => { expect(Promise.resolve(id)).resolves.toBe(id); fs.access('f', finish); });\n", i)
 	}
 
+	var b10 strings.Builder
+	for i := range 4000 {
+		fmt.Fprintf(&b10, "test('p%d', (): Promise<void> => { expect(Promise.resolve(%d)).resolves.toBe(%d); return Promise.resolve(); });\n", i, i, i)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
@@ -1079,6 +1101,7 @@ func TestValidExpectPromiseAllLinearScaling(t *testing.T) {
 		{name: "cyclic-derived-runners", code: b7.String(), wantDiagSize: 400},
 		{name: "shared-let-timers", code: b8.String(), wantDiagSize: 400},
 		{name: "nested-spread-shared-rows", code: b9.String(), wantDiagSize: 400},
+		{name: "many-annotated-promise-callbacks", code: b10.String(), wantDiagSize: 4000},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {
@@ -1302,6 +1325,18 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `test("t", () => { const value: number = 7; return Promise.resolve(value).then(() => { expect(Promise.resolve(value)).resolves.toBe(7); }); });`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-script-global-promise-augment.ts",
+			code:         `interface Promise<T> { readonly traceId?: string; } test("script global Promise augmentation", (): Promise<void> => { expect(Promise.resolve(1)).resolves.toBe(1); return Promise.resolve(); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-cleanup-target-sync.ts",
+			code:         `interface CleanupTarget { finally(cleanup: () => undefined): Promise<number>; } test("uses a synchronous cleanup", async () => { await (Promise.resolve(7).then as () => CleanupTarget)().finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
