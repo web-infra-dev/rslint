@@ -567,8 +567,8 @@ importers:
         specifier: 'catalog:'
         version: 8.65.0
       effector:
-        specifier: 23.4.4
-        version: 23.4.4
+        specifier: 23.5.2
+        version: 23.5.2
       eslint:
         specifier: 'catalog:'
         version: 10.14.0(jiti@2.7.0)(supports-color@8.1.1)
@@ -3519,8 +3519,8 @@ packages:
     resolution: {integrity: sha512-KIN/nDJBQRcXw0MLVhZE9iQHmG68qAVIBg9CqmUYjmQIhgij9U5MFvrqkUL5FbtyyzZuOeOt0zdeRe4UY7ct+A==}
     engines: {node: '>= 0.4'}
 
-  effector@23.4.4:
-    resolution: {integrity: sha512-QkZboRN28K/iwxigDhlJcI3ux3aNbt8kYGGH/GkqWG0OlGeyuBhb7PdM89Iu+ogV8Lmz16xIlwnXR2UNWI6psg==}
+  effector@23.5.2:
+    resolution: {integrity: sha512-mPIvVcUCdTMAmBJqCIoVM4310ikUtkduYf8wQnw6DpZTzudH39K56Ghatu/oz0eUvbpBaq6Tzj41gyzaWrJGHw==}
     engines: {node: '>=11.0.0'}
 
   electron-to-chromium@1.5.395:
@@ -8056,7 +8056,7 @@ snapshots:
       es-errors: 1.3.0
       gopd: 1.2.0
 
-  effector@23.4.4: {}
+  effector@23.5.2: {}
 
   electron-to-chromium@1.5.395: {}
 

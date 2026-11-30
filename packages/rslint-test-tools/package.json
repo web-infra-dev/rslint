@@ -23,7 +23,7 @@
     "@typescript-eslint/rule-tester": "workspace:*",
     "@typescript-eslint/utils": "workspace:*",
     "@typescript-eslint/visitor-keys": "catalog:",
-    "effector": "23.4.4",
+    "effector": "23.5.2",
     "eslint": "catalog:",
     "eslint-plugin-cypress": "catalog:",
     "eslint-plugin-effector": "0.17.0",
