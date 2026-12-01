@@ -7,8 +7,10 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	programLoader "github.com/web-infra-dev/rslint/internal/program/loader"
 )
 
@@ -63,5 +65,68 @@ func TestReleaseSnapshotsWhenComplete(t *testing.T) {
 	}
 	if sf := rebuilt.Programs()[1].GetSourceFile(tspath.ResolvePath(dir, "b.ts")); sf == nil || sf.Text() != "export const b = 99;" {
 		t.Fatalf("snapshots were not released on final load completion: %v", sf)
+	}
+}
+
+func TestPlanLoadsProjectReferencesRootCountLowerBound(t *testing.T) {
+	rawDir := t.TempDir()
+	dir := tspath.NormalizePath(rawDir)
+	files := map[string]string{
+		"shared/tsconfig.json": `{"compilerOptions":{"composite":true},"files":["s1.ts","s2.ts","s3.ts"]}`,
+		"shared/s1.ts":         "export const s1 = 1;",
+		"shared/s2.ts":         "export const s2 = 2;",
+		"shared/s3.ts":         "export const s3 = 3;",
+		"midA/tsconfig.json":   `{"compilerOptions":{"composite":true},"files":["a1.ts","a2.ts"],"references":[{"path":"../shared"}]}`,
+		"midA/a1.ts":           "export const a1 = 1;",
+		"midA/a2.ts":           "export const a2 = 2;",
+		"midB/tsconfig.json":   `{"compilerOptions":{"composite":true},"files":["b1.ts"],"references":[{"path":"../shared"}]}`,
+		"midB/b1.ts":           "export const b1 = 1;",
+		"app/tsconfig.json":    `{"files":["entry.ts"],"references":[{"path":"../midA"},{"path":"../midB"}]}`,
+		"app/entry.ts":         "export const app = 1;",
+	}
+	for rel, content := range files {
+		full := filepath.Join(rawDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fsys := bundled.WrapFS(osvfs.FS())
+	session := programLoader.NewSession(fsys)
+	config := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+		ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{
+			"shared/tsconfig.json",
+			"midA/tsconfig.json",
+			"midB/tsconfig.json",
+			"app/tsconfig.json",
+		}},
+	}}}
+	req := programLoader.ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{dir: config},
+		Scope:   programLoader.AllDeclared,
+	}
+	loads, err := session.PlanLoads(req, dir, false)
+	if err != nil || len(loads) != 4 {
+		t.Fatalf("loads=%d err=%v", len(loads), err)
+	}
+	// shared=3, midA=2+3=5, midB=1+3=4, app=1+2+1+3=7 (shared counted once despite diamond!).
+	want := []int{3, 5, 4, 7}
+	for i, w := range want {
+		if loads[i].RootFileCount != w {
+			t.Fatalf("loads[%d].RootFileCount = %d, want %d", i, loads[i].RootFileCount, w)
+		}
+		if !loads[i].ThinRoot {
+			t.Fatalf("loads[%d].ThinRoot = false, want true even when reference boost raises RootFileCount=%d", i, loads[i].RootFileCount)
+		}
+	}
+	genLoads := GenerationLoads(loads, fsys, func(programLoader.LoadResult, vfs.FS) linter.Generation {
+		return linter.Generation{}
+	})
+	for i := range genLoads {
+		if !genLoads[i].ThinRoot {
+			t.Fatalf("genLoads[%d].ThinRoot = false, want true", i)
+		}
 	}
 }

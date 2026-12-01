@@ -1,6 +1,7 @@
 package linter
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -275,9 +276,58 @@ const eslintPluginShutdownSentinel = "shutdown"
 // desiredAdaptiveWorkers in worker-pool.ts and pluginWindowBytes aligned with
 // ipc.MemorySlotSize so each normal window claims a single shared-memory slot.
 const (
-	pluginWindowFiles = 32
-	pluginWindowBytes = 8 << 20
+	pluginWindowFiles      = 32
+	pluginHeavyWindowFiles = 8
+	pluginGiantWindowFiles = 3
+	pluginHeavyFileBytes   = 48 << 10
+	pluginGiantFileBytes   = 160 << 10
+	pluginWindowBytes      = 8 << 20
 )
+
+func pluginInputSortBytes(f EslintPluginFileInput) int {
+	if f.Text != nil {
+		return len(*f.Text)
+	}
+	if f.SourceFile != nil {
+		return len(f.SourceFile.Text())
+	}
+	return len(f.Frame)
+}
+
+func pluginBatchWindowCap(sizeBytes int) int {
+	if sizeBytes >= pluginGiantFileBytes {
+		return pluginGiantWindowFiles
+	}
+	if sizeBytes >= pluginHeavyFileBytes {
+		return pluginHeavyWindowFiles
+	}
+	return pluginWindowFiles
+}
+
+func shouldReorderPluginGroup(group []EslintPluginFileInput) bool {
+	shouldReorder := len(group) > pluginWindowFiles
+	if !shouldReorder {
+		for i := range group {
+			if pluginInputSortBytes(group[i]) >= pluginHeavyFileBytes {
+				shouldReorder = true
+				break
+			}
+		}
+	}
+	if !shouldReorder {
+		return false
+	}
+	// Preserve exact legacy result-map tie-breaking if a direct caller passes
+	// duplicate file paths within the same homogeneous rule group.
+	seen := make(map[string]struct{}, len(group))
+	for i := range group {
+		if _, dup := seen[group[i].Path]; dup {
+			return false
+		}
+		seen[group[i].Path] = struct{}{}
+	}
+	return true
+}
 
 // DispatchEslintPluginRules groups files by their rule-config signature and
 // dispatches each homogeneous batch to the Node host as an independent reverse
@@ -362,25 +412,96 @@ func (resources *pluginDispatchResources) dispatch(
 		return nil, nil
 	}
 
-	// Split only the lightweight input slices before entering the existing
-	// concurrency limit. A large homogeneous group must share that capacity,
-	// rather than serially alternating projection and worker execution.
+	type scheduledPluginFile struct {
+		input EslintPluginFileInput
+		slot  int
+		size  int
+	}
+	type groupMeta struct {
+		key        string
+		fileStart  int
+		fileEnd    int
+		batchStart int
+		batchEnd   int
+	}
+
+	// Split lightweight input slices before entering the concurrency limit.
+	// Within multi-window or heavy-file groups, dispatch largest ASTs first (LPT)
+	// with smaller windows on heavy files to prevent end-of-run stragglers and
+	// batch-level head-of-line blocking, while storing per-file outputs into
+	// original file slots so diagnostics/notices publish in 100% input order.
+	fileDiags := make([][]rule.RuleDiagnostic, len(files))
+	fileNotices := make([][]EslintPluginProtocolNotice, len(files))
 	var batches [][]EslintPluginFileInput
-	var keys []string
+	var batchSlots [][]int
+	var batchMinSlot []int
+	var groupMetas []groupMeta
+	nextFileSlot := 0
+	parallelDispatch := cap(resources.slots) > 1
 	for _, group := range groupEslintPluginFiles(files) {
 		key := eslintPluginBatchKey(group[0])
-		for start := 0; start < len(group); start += pluginWindowFiles {
-			batches = append(batches, group[start:min(start+pluginWindowFiles, len(group))])
-			keys = append(keys, key)
+		fileStart := nextFileSlot
+		fileEnd := fileStart + len(group)
+		nextFileSlot = fileEnd
+		batchStart := len(batches)
+		if parallelDispatch && len(group) > 1 && shouldReorderPluginGroup(group) {
+			items := make([]scheduledPluginFile, len(group))
+			for pos := range group {
+				items[pos] = scheduledPluginFile{
+					input: group[pos],
+					slot:  fileStart + pos,
+					size:  pluginInputSortBytes(group[pos]),
+				}
+			}
+			clear(group)
+			slices.SortStableFunc(items, func(a, b scheduledPluginFile) int {
+				return cmp.Compare(b.size, a.size)
+			})
+			for start := 0; start < len(items); {
+				winCap := pluginBatchWindowCap(items[start].size)
+				end := min(start+winCap, len(items))
+				bInputs := make([]EslintPluginFileInput, end-start)
+				bSlots := make([]int, end-start)
+				minOrig := items[start].slot
+				for k := start; k < end; k++ {
+					bInputs[k-start] = items[k].input
+					bSlots[k-start] = items[k].slot
+					if items[k].slot < minOrig {
+						minOrig = items[k].slot
+					}
+					items[k] = scheduledPluginFile{}
+				}
+				batches = append(batches, bInputs)
+				batchSlots = append(batchSlots, bSlots)
+				batchMinSlot = append(batchMinSlot, minOrig)
+				start = end
+			}
+		} else {
+			for start := 0; start < len(group); start += pluginWindowFiles {
+				end := min(start+pluginWindowFiles, len(group))
+				bSlots := make([]int, end-start)
+				for pos := start; pos < end; pos++ {
+					bSlots[pos-start] = fileStart + pos
+				}
+				batches = append(batches, group[start:end])
+				batchSlots = append(batchSlots, bSlots)
+				batchMinSlot = append(batchMinSlot, fileStart+start)
+			}
 		}
+		groupMetas = append(groupMetas, groupMeta{
+			key:        key,
+			fileStart:  fileStart,
+			fileEnd:    fileEnd,
+			batchStart: batchStart,
+			batchEnd:   len(batches),
+		})
 	}
 	clear(files)
-	batchDiags := make([][]rule.RuleDiagnostic, len(batches))
-	batchNotices := make([][]EslintPluginProtocolNotice, len(batches))
 	batchErrs := make([]error, len(batches))
 
 	var g errgroup.Group
 	for i, batch := range batches {
+		slots := batchSlots[i]
 		select {
 		case resources.slots <- struct{}{}:
 		case <-ctx.Done():
@@ -390,20 +511,23 @@ func (resources *pluginDispatchResources) dispatch(
 		}
 		g.Go(func() error {
 			defer func() { <-resources.slots }()
-			// Each batch writes only its own slot, so concurrent batches share
-			// no state; diagnostics are emitted serially after Wait. The timing
-			// collector is the one mutex-guarded exception, merged per file.
-			batchErrs[i] = dispatchOneBatch(
+			// Each file owns a unique slot in fileDiags / fileNotices, so
+			// concurrent batches share no state; diagnostics are emitted
+			// serially in exact original group & file order after Wait.
+			batchErrs[i] = dispatchOneBatchWithSlots(
 				ctx,
 				dispatch,
 				batch,
+				slots,
 				resources.builders,
 				collectFixes,
 				suggestionsMode,
 				timing,
-				func(d rule.RuleDiagnostic) { batchDiags[i] = append(batchDiags[i], d) },
-				func(notice EslintPluginProtocolNotice) {
-					batchNotices[i] = append(batchNotices[i], notice)
+				func(slot int, d rule.RuleDiagnostic) {
+					fileDiags[slot] = append(fileDiags[slot], d)
+				},
+				func(slot int, notice EslintPluginProtocolNotice) {
+					fileNotices[slot] = append(fileNotices[slot], notice)
 				},
 				onFailure,
 				onDispatched,
@@ -415,32 +539,54 @@ func (resources *pluginDispatchResources) dispatch(
 
 	var notices []EslintPluginProtocolNotice
 	diagnosticCount := 0
-	for i, diags := range batchDiags {
-		part := pluginBatchRange{key: keys[i], diagnosticStart: diagnosticCount, diagnosticEnd: diagnosticCount + len(diags), noticeStart: len(notices), noticeEnd: len(notices) + len(batchNotices[i]), err: batchErrs[i]}
-		for _, d := range diags {
-			onDiagnostic(d)
+	var firstRealErr error
+	var canceledErr error
+	batchOrder := make([]int, 0, 16)
+	for _, gm := range groupMetas {
+		diagStart := diagnosticCount
+		noticeStart := len(notices)
+		for slot := gm.fileStart; slot < gm.fileEnd; slot++ {
+			for _, d := range fileDiags[slot] {
+				onDiagnostic(d)
+			}
+			diagnosticCount += len(fileDiags[slot])
+			notices = append(notices, fileNotices[slot]...)
 		}
-		diagnosticCount += len(diags)
-		notices = append(notices, batchNotices[i]...)
+		batchOrder = batchOrder[:0]
+		for b := gm.batchStart; b < gm.batchEnd; b++ {
+			batchOrder = append(batchOrder, b)
+		}
+		if len(batchOrder) > 1 {
+			slices.SortFunc(batchOrder, func(a, b int) int {
+				return cmp.Compare(batchMinSlot[a], batchMinSlot[b])
+			})
+		}
+		var groupErr error
+		for _, b := range batchOrder {
+			groupErr = preferPluginError(groupErr, batchErrs[b])
+		}
+		if groupErr != nil {
+			if !errors.Is(groupErr, context.Canceled) {
+				if firstRealErr == nil {
+					firstRealErr = groupErr
+				}
+			} else if canceledErr == nil {
+				canceledErr = groupErr
+			}
+		}
 		if onBatch != nil {
-			onBatch(part)
+			onBatch(pluginBatchRange{
+				key:             gm.key,
+				diagnosticStart: diagStart,
+				diagnosticEnd:   diagnosticCount,
+				noticeStart:     noticeStart,
+				noticeEnd:       len(notices),
+				err:             groupErr,
+			})
 		}
 	}
-	// A real (non-cancellation) error outranks a cooperative cancel: with batches
-	// running concurrently, a later batch's genuine transport failure must not be
-	// masked by an earlier batch's context.Canceled (a superseded file). Fall
-	// back to a Canceled only when every failing batch was canceled.
-	var canceledErr error
-	for _, batchErr := range batchErrs {
-		if batchErr == nil {
-			continue
-		}
-		if !errors.Is(batchErr, context.Canceled) {
-			return notices, batchErr
-		}
-		if canceledErr == nil {
-			canceledErr = batchErr
-		}
+	if firstRealErr != nil {
+		return notices, firstRealErr
 	}
 	return notices, canceledErr
 }
@@ -602,6 +748,44 @@ func dispatchOneBatch(
 	onNotice func(EslintPluginProtocolNotice),
 	onFailure pluginFileFailureHandler,
 	onDispatched func(EslintPluginLintRequest),
+) error {
+	var onSlotDiagnostic func(int, rule.RuleDiagnostic)
+	if onDiagnostic != nil {
+		onSlotDiagnostic = func(_ int, d rule.RuleDiagnostic) { onDiagnostic(d) }
+	}
+	var onSlotNotice func(int, EslintPluginProtocolNotice)
+	if onNotice != nil {
+		onSlotNotice = func(_ int, n EslintPluginProtocolNotice) { onNotice(n) }
+	}
+	return dispatchOneBatchWithSlots(
+		ctx,
+		dispatch,
+		batch,
+		nil,
+		builders,
+		collectFixes,
+		suggestionsMode,
+		timing,
+		onSlotDiagnostic,
+		onSlotNotice,
+		onFailure,
+		onDispatched,
+	)
+}
+
+func dispatchOneBatchWithSlots(
+	ctx context.Context,
+	dispatch EslintPluginDispatcher,
+	batch []EslintPluginFileInput,
+	slots []int,
+	builders chan *pluginProjectionBuffers,
+	collectFixes bool,
+	suggestionsMode string,
+	timing *TimingCollector,
+	onDiagnostic func(int, rule.RuleDiagnostic),
+	onNotice func(int, EslintPluginProtocolNotice),
+	onFailure pluginFileFailureHandler,
+	onDispatched func(EslintPluginLintRequest),
 ) (err error) {
 	defer clear(batch)
 	defer recoverPluginDispatchPanic(&err)
@@ -641,6 +825,10 @@ func dispatchOneBatch(
 			return errors.New("plugin dispatcher returned an invalid batch")
 		}
 		window := make([]EslintPluginFileInput, 0, min(pluginWindowFiles, len(batch)-offset))
+		var windowSlots []int
+		if slots != nil {
+			windowSlots = make([]int, 0, min(pluginWindowFiles, len(batch)-offset))
+		}
 		bytes := 0
 		for offset < len(batch) && len(window) < pluginWindowFiles {
 			input := batch[offset]
@@ -695,6 +883,9 @@ func dispatchOneBatch(
 			// diagnostic frame; no original input slot pins completed ASTs.
 			input.SourceFile = nil
 			batch[offset] = EslintPluginFileInput{}
+			if slots != nil {
+				windowSlots = append(windowSlots, slots[offset])
+			}
 			if input.FrameError != "" {
 				window = append(window, input)
 				offset++
@@ -710,10 +901,14 @@ func dispatchOneBatch(
 		}
 		ready := make([]EslintPluginFileInput, 0, len(window))
 		failed := make([]EslintPluginFileInput, 0)
+		var failedSlots []int
 		failures := &EslintPluginLintResult{}
-		for _, input := range window {
+		for wIdx, input := range window {
 			if input.FrameError != "" {
 				failed = append(failed, input)
+				if windowSlots != nil {
+					failedSlots = append(failedSlots, windowSlots[wIdx])
+				}
 				failures.Results = append(failures.Results, EslintPluginFileResult{FilePath: input.Path, ParseError: input.FrameError})
 			} else {
 				ready = append(ready, input)
@@ -721,7 +916,7 @@ func dispatchOneBatch(
 		}
 		if len(ready) == 0 {
 			releaseOutput()
-			if err := applyEslintPluginResults(window, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
+			if err := applyEslintPluginResultsWithSlots(window, windowSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
 				return err
 			}
 			continue
@@ -746,7 +941,7 @@ func dispatchOneBatch(
 		releaseOutput()
 		releaseBuilder()
 		if dispatchErr != nil {
-			if err := applyEslintPluginResults(failed, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
+			if err := applyEslintPluginResultsWithSlots(failed, failedSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
 				return err
 			}
 			for _, f := range ready {
@@ -760,7 +955,7 @@ func dispatchOneBatch(
 		if res != nil {
 			failures.Results = append(failures.Results, res.Results...)
 		}
-		if err := applyEslintPluginResults(window, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
+		if err := applyEslintPluginResultsWithSlots(window, windowSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
 			return err
 		}
 	}
@@ -778,7 +973,7 @@ func recoverPluginDispatchPanic(err *error) {
 }
 
 // dispatchConcurrency bounds how many plugin-lint batches are dispatched
-// concurrently. The Node worker pool defaults to up to 4 workers (capped at the
+// concurrently. The Node worker pool defaults to up to 6 workers (capped at the
 // core count; see worker-pool.ts), so to keep it saturated the in-flight batch
 // count must at least match that worker count; a 1-batch buffer on top lets a
 // freed worker pick up the next batch's tasks from the shared queue without
@@ -787,7 +982,7 @@ func recoverPluginDispatchPanic(err *error) {
 // once — Each bounded file window is one batch. Byte-heavy windows may make
 // smaller sequential requests while retaining this same concurrency slot.
 func dispatchConcurrency() int {
-	const poolWorkers = 4 // mirrors the default Node worker pool cap (worker-pool.ts)
+	const poolWorkers = 6 // mirrors the default Node worker pool cap (worker-pool.ts)
 	const roundTripBuffer = 1
 	n := runtime.NumCPU()
 	if n > poolWorkers {
@@ -868,23 +1063,28 @@ func buildEslintPluginRequest(batch []EslintPluginFileInput, collectFixes bool, 
 	}
 }
 
-func applyEslintPluginResults(
+func applyEslintPluginResultsWithSlots(
 	batch []EslintPluginFileInput,
+	slots []int,
 	res *EslintPluginLintResult,
 	timing *TimingCollector,
-	onDiagnostic DiagnosticHandler,
-	onNotice func(EslintPluginProtocolNotice),
+	onDiagnostic func(int, rule.RuleDiagnostic),
+	onNotice func(int, EslintPluginProtocolNotice),
 	onFailure pluginFileFailureHandler,
 ) error {
 	byPath := map[string]*EslintPluginFileResult{}
 	for i := range res.Results {
 		byPath[res.Results[i].FilePath] = &res.Results[i]
 	}
-	for _, f := range batch {
+	for idx, f := range batch {
+		slot := idx
+		if idx < len(slots) {
+			slot = slots[idx]
+		}
 		fr, ok := byPath[f.Path]
 		if !ok {
 			if onNotice != nil {
-				onNotice(EslintPluginProtocolNotice{
+				onNotice(slot, EslintPluginProtocolNotice{
 					Kind:     EslintPluginMissingFileResult,
 					FilePath: f.Path,
 				})
@@ -902,12 +1102,14 @@ func applyEslintPluginResults(
 		tsf, ok := eslintPluginSourceFile(f)
 		if !ok || fr.ParseError != "" {
 			onFailure.incomplete(f)
-			if !ok {
-				onDiagnostic(makeEslintPluginErrorDiagnostic(f.Path, newTextSourceFile(""),
-					"rslint/plugin-lint-error", "ESLint plugin lint failed: no source frame for "+f.Path))
-			} else if fr.ParseError != eslintPluginShutdownSentinel {
-				onDiagnostic(makeEslintPluginErrorDiagnostic(f.Path, tsf,
-					"rslint/plugin-lint-error", "ESLint plugin lint failed: "+fr.ParseError))
+			if onDiagnostic != nil {
+				if !ok {
+					onDiagnostic(slot, makeEslintPluginErrorDiagnostic(f.Path, newTextSourceFile(""),
+						"rslint/plugin-lint-error", "ESLint plugin lint failed: no source frame for "+f.Path))
+				} else if fr.ParseError != eslintPluginShutdownSentinel {
+					onDiagnostic(slot, makeEslintPluginErrorDiagnostic(f.Path, tsf,
+						"rslint/plugin-lint-error", "ESLint plugin lint failed: "+fr.ParseError))
+				}
 			}
 			continue
 		}
@@ -942,8 +1144,10 @@ func applyEslintPluginResults(
 					failedRules = append(failedRules, re.Rule)
 				}
 			}
-			onDiagnostic(makeEslintPluginErrorDiagnostic(f.Path, tsf, re.Rule,
-				"rule error: "+re.Message))
+			if onDiagnostic != nil {
+				onDiagnostic(slot, makeEslintPluginErrorDiagnostic(f.Path, tsf, re.Rule,
+					"rule error: "+re.Message))
+			}
 		}
 
 		for _, d := range fr.Diagnostics {
@@ -966,13 +1170,15 @@ func applyEslintPluginResults(
 			if !known {
 				unknownRule = true
 				if onNotice != nil {
-					onNotice(EslintPluginProtocolNotice{Kind: EslintPluginUnconfiguredDiagnostic, FilePath: f.Path, RuleName: d.RuleName})
+					onNotice(slot, EslintPluginProtocolNotice{Kind: EslintPluginUnconfiguredDiagnostic, FilePath: f.Path, RuleName: d.RuleName})
 				}
 				rd.Severity = rule.SeverityError
 				// The worker may have claimed the name of a completed native rule.
 				rd.Origin = rule.DiagnosticOriginPluginFailure
 			}
-			onDiagnostic(rd)
+			if onDiagnostic != nil {
+				onDiagnostic(slot, rd)
+			}
 		}
 		if unknownRule {
 			// A mislabeled finding leaves the configured plugin counts ambiguous.

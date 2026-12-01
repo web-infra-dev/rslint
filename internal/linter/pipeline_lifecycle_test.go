@@ -1393,3 +1393,338 @@ func TestPipelineSyntaxOnlyPluginDowngradesAndReclaimsProgramBeforePluginComplet
 		t.Fatal("pipeline did not finish after unblocking plugin")
 	}
 }
+
+func TestPipelineTypedPluginDowngradesShardsWhileKeepingProgramAndMemoryBudget(t *testing.T) {
+	previous := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	pluginStarted := make(chan struct{})
+	releasePlugin := make(chan struct{})
+	unblockPlugin := sync.OnceFunc(func() { close(releasePlugin) })
+	heavyAcquired := make(chan struct{}, 1)
+	lightAcquired := make(chan struct{}, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		unblockPlugin()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	// Under GOMAXPROCS=4 and defaultProgramMemoryBudget=1650:
+	// - Load 0 (RootFileCount=800, CheckerCount=4, weight=1190) runs native lint
+	//   then enters post-native typed plugin dispatch (`pluginAfterNative`),
+	//   releasing holdsProgram and 3 of 4 CPU shards while preserving its full
+	//   4-checker resident weight (1190).
+	// - Load 1 (RootFileCount=300, CheckerCount=4, weight=690) stays blocked on
+	//   memory budget (1190 + 690 = 1880 > 1650), proving checkerPool memory is
+	//   never prematurely discounted while typeservice.Session is active.
+	// - Load 2 (RootFileCount=100, CheckerCount=2, weight=300) backfills onto the
+	//   freed shards immediately (1 + 2 < 4, 1190 + 300 <= 1650).
+	loads := []GenerationLoad{
+		{
+			TargetCount:   1,
+			RootFileCount: 800,
+			CheckerCount:  4,
+			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+				cp, paths := createTestProgramWithFilesAndCompilerOptions(
+					t,
+					map[string]string{"first.ts": "export const first = 1;"},
+					`{"noLib":true}`,
+				)
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         wrapTestPrograms(cp),
+						TargetsByProgram: [][]string{{paths["first.ts"]}},
+						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{
+								{Name: "native/first", Run: func(rule.RuleContext) rule.RuleListeners { return nil }},
+								{Name: "plugin/typed", IsEslintPluginRule: true, Severity: rule.SeverityError},
+							}
+						},
+					},
+					Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig {
+						return EslintPluginFileConfig{TypeServices: true}
+					}},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+				}, nil, nil
+			},
+		},
+		{
+			TargetCount:   1,
+			RootFileCount: 300,
+			CheckerCount:  4,
+			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+				heavyAcquired <- struct{}{}
+				cp, paths := createTestProgramWithFilesAndCompilerOptions(
+					t,
+					map[string]string{"heavy.ts": "export const heavy = 2;"},
+					`{"noLib":true}`,
+				)
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         wrapTestPrograms(cp),
+						TargetsByProgram: [][]string{{paths["heavy.ts"]}},
+						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{{Name: "native/heavy", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+						},
+					},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+				}, nil, nil
+			},
+		},
+		{
+			TargetCount:   1,
+			RootFileCount: 100,
+			CheckerCount:  2,
+			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+				lightAcquired <- struct{}{}
+				cp, paths := createTestProgramWithFilesAndCompilerOptions(
+					t,
+					map[string]string{"light.ts": "export const light = 3;"},
+					`{"noLib":true}`,
+				)
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         wrapTestPrograms(cp),
+						TargetsByProgram: [][]string{{paths["light.ts"]}},
+						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{{Name: "native/light", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+						},
+					},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+				}, nil, nil
+			},
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		defer close(finished)
+		_, err := RunPipeline(
+			context.Background(),
+			NewLintRequest(
+				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+				ObservationPolicy{ProgramExecution: ProgramComplete},
+				EslintPluginDispatchFunc(func(_ context.Context, request EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+					if len(request.Files) == 0 {
+						return &EslintPluginLintResult{}, nil
+					}
+					close(pluginStarted)
+					<-releasePlugin
+					return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: request.Files[0].Path}}}, nil
+				}),
+			),
+		)
+		done <- err
+	}()
+
+	select {
+	case <-pluginStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("typed plugin dispatch did not start")
+	}
+	select {
+	case <-lightAcquired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lightweight sibling did not backfill after typed plugin released excess native shards")
+	}
+	select {
+	case <-heavyAcquired:
+		t.Fatal("heavy sibling bypassed retained Program memory budget while typed plugin was active")
+	case <-time.After(30 * time.Millisecond):
+	}
+	unblockPlugin()
+	select {
+	case <-heavyAcquired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("heavy sibling did not enter Acquire after typed plugin completed")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RunPipeline: %v", err)
+	}
+}
+
+func TestPipelineStreamedSmallCheckerFreeBatchesPipelineConcurrently(t *testing.T) {
+	previous := runtime.GOMAXPROCS(12)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	root := tspath.NormalizePath(t.TempDir())
+	threeActive := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		unblock()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	var activeLoads atomic.Int32
+	var signaled atomic.Bool
+	loads := make([]GenerationLoad, 3)
+	for i := range loads {
+		filePath := tspath.ResolvePath(root, fmt.Sprintf("batch-%d.ts", i))
+		loads[i] = GenerationLoad{
+			TargetCount:   256,
+			RootFileCount: 256,
+			CheckerCount:  0,
+			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+				if activeLoads.Add(1) >= 3 && signaled.CompareAndSwap(false, true) {
+					close(threeActive)
+				}
+				<-release
+				activeLoads.Add(-1)
+				return pipelineTestGeneration(t, root, filePath, "export const v = 1;", []rule.ConfiguredRule{{
+					Name: "native/noop",
+					Run:  func(rule.RuleContext) rule.RuleListeners { return nil },
+				}}, nil), nil, nil
+			},
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		defer close(finished)
+		_, err := RunPipeline(
+			context.Background(),
+			NewLintRequest(
+				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+				ObservationPolicy{ProgramExecution: ProgramComplete},
+				nil,
+			),
+		)
+		done <- err
+	}()
+
+	select {
+	case <-threeActive:
+	case <-time.After(5 * time.Second):
+		t.Fatal("three 256-file checker-free loads did not pipeline concurrently under GOMAXPROCS=12")
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatalf("RunPipeline: %v", err)
+	}
+}
+
+func TestPipelineTypedPluginReleasesComputeSlotAcrossSubprojects(t *testing.T) {
+	previous := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	// Fill all maxAdmittedPrograms (4) with lightweight typed-plugin subprojects
+	// that finish native lint and block inside typed plugin IPC (`pluginAfterNative`).
+	// Because downgradeAfterNative releases holdsProgram (while activeUnits <= 4 + 3
+	// and full 4-checker weight 5 * 275 = 1375 <= 1650), the next subproject
+	// immediately enters Acquire and finishes native lint without waiting for the
+	// first 4 subprojects' Node IPC to finish.
+	const initialCount = maxAdmittedPrograms
+	allPluginsBlocked := make(chan struct{})
+	releasePlugins := make(chan struct{})
+	unblockPlugins := sync.OnceFunc(func() { close(releasePlugins) })
+	extraNativeFinished := make(chan struct{})
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		unblockPlugins()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	var blockedPlugins atomic.Int32
+	var signaled atomic.Bool
+	loads := make([]GenerationLoad, initialCount+1)
+	for i := range loads {
+		idx := i
+		loads[i] = GenerationLoad{
+			TargetCount:   1,
+			RootFileCount: 20,
+			CheckerCount:  4,
+			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+				fileName := fmt.Sprintf("sub-%d.ts", idx)
+				cp, paths := createTestProgramWithFilesAndCompilerOptions(
+					t,
+					map[string]string{fileName: "export const v = 1;"},
+					`{"noLib":true}`,
+				)
+				if idx == initialCount {
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cp),
+							TargetsByProgram: [][]string{{paths[fileName]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name: "native/extra",
+									Run: func(rule.RuleContext) rule.RuleListeners {
+										close(extraNativeFinished)
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				}
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         wrapTestPrograms(cp),
+						TargetsByProgram: [][]string{{paths[fileName]}},
+						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{
+								{Name: "native/check", Run: func(rule.RuleContext) rule.RuleListeners { return nil }},
+								{Name: "plugin/typed", IsEslintPluginRule: true, Severity: rule.SeverityError},
+							}
+						},
+					},
+					Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig {
+						return EslintPluginFileConfig{TypeServices: true}
+					}},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+				}, nil, nil
+			},
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		defer close(finished)
+		_, err := RunPipeline(
+			context.Background(),
+			NewLintRequest(
+				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+				ObservationPolicy{ProgramExecution: ProgramComplete},
+				EslintPluginDispatchFunc(func(_ context.Context, request EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+					if len(request.Files) == 0 {
+						return &EslintPluginLintResult{}, nil
+					}
+					if blockedPlugins.Add(1) == initialCount && signaled.CompareAndSwap(false, true) {
+						close(allPluginsBlocked)
+					}
+					<-releasePlugins
+					return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: request.Files[0].Path}}}, nil
+				}),
+			),
+		)
+		done <- err
+	}()
+
+	select {
+	case <-allPluginsBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%d typed-plugin subprojects did not enter pluginAfterNative", initialCount)
+	}
+	select {
+	case <-extraNativeFinished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("next subproject remained stalled on holdsProgram while prior units awaited typed plugin IPC")
+	}
+	unblockPlugins()
+	if err := <-done; err != nil {
+		t.Fatalf("RunPipeline: %v", err)
+	}
+}

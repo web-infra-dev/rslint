@@ -24,6 +24,7 @@ type derivedCache struct {
 	defaultLibOnce     sync.Once
 	defaultLibPaths    map[tspath.Path]struct{}
 	nonDefaultLibCount atomic.Int32 // 0 = unset; stores count + 1
+	implSourceCount    atomic.Int32 // 0 = unset; stores count + 1
 
 	// resolvedModuleFiles lazily caches individual GetSourceFileForResolvedModule
 	// spellings that miss the compiler's canonical tspath.Path lookup (such as

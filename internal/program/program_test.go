@@ -1257,6 +1257,12 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 		if got := prog.NonDefaultLibrarySourceFileCount(); got != declCount+1 {
 			t.Fatalf("cached NonDefaultLibrarySourceFileCount = %d, want %d", got, declCount+1)
 		}
+		if got := prog.ImplementationSourceFileCount(); got != 1 {
+			t.Fatalf("ImplementationSourceFileCount = %d, want 1", got)
+		}
+		if got := prog.ImplementationSourceFileCount(); got != 1 {
+			t.Fatalf("cached ImplementationSourceFileCount = %d, want 1", got)
+		}
 	})
 
 	t.Run("explicitly listed standard library in files still classifies as default library", func(t *testing.T) {

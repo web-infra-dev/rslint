@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -38,6 +39,7 @@ type preparedObservation struct {
 	reservation           *programReservation
 	readFixText           sourceTextReader
 	targetSyntaxBlocked   bool
+	loadedWeightFiles     int
 	programRootIdentities []string
 }
 
@@ -131,12 +133,21 @@ func prepareObservation(
 			}
 		}
 	}
+	loadedWeightFiles := 0
+	if reservation != nil || stopOnTargetSyntaxErrors {
+		for _, prog := range generation.Native.Programs {
+			if prog != nil {
+				loadedWeightFiles += prog.ImplementationSourceFileCount()
+			}
+		}
+	}
 	prepared := preparedObservation{
 		native:                nativeWork,
 		plugin:                pluginWork,
 		lease:                 lease,
 		reservation:           reservation,
 		targetSyntaxBlocked:   targetSyntaxBlocked,
+		loadedWeightFiles:     loadedWeightFiles,
 		programRootIdentities: generation.ProgramRootIdentities,
 	}
 	if planChanges {
@@ -375,6 +386,14 @@ func executeConcurrentObservation(
 		execution.pluginKind = pluginObservationJoined
 		execution.pluginOutcome = outcome
 	} else if pluginAfterNative && nativeErr == nil && ctx.Err() == nil {
+		if canDowngradeAfterNative {
+			// Native checker shards and program-wide diagnostics have joined;
+			// release the active Program compute slot and excess CPU shards while
+			// preserving full reconciled multi-checker memory weight because
+			// typeservice.Session retains compiler.Program and its checkerPool
+			// until pluginTask.runRaw finishes.
+			reservation.downgradeAfterNative(1, math.MaxInt)
+		}
 		execution.pluginKind = pluginObservationJoined
 		execution.pluginOutcome = pluginTask.runRaw(ctx, dispatcher)
 	} else {

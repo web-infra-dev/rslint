@@ -48,6 +48,7 @@ type programRunOptions struct {
 	SingleThreaded       bool
 	Timing               *TimingCollector
 	reservation          *programReservation
+	checkerFreeWorkers   int
 }
 
 // Keep checker-free lint shards large enough to amortize their goroutine,
@@ -394,6 +395,9 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 		// group.
 		if chk == nil && checkerFreeGeneration && !opts.SingleThreaded && len(tasks) > 1 {
 			workerCount := checkerFreeLintWorkerCount(len(tasks), runtime.GOMAXPROCS(0))
+			if opts.checkerFreeWorkers > 0 {
+				workerCount = min(len(tasks), opts.checkerFreeWorkers)
+			}
 			if workerCount < 2 {
 				shards = append(shards, lintShard{files: tasks})
 				continue

@@ -203,7 +203,7 @@ describe('WorkerPool demand-driven capacity', () => {
   test.each([
     [1, 1],
     [2, 2],
-    [16, 4],
+    [16, 6],
   ])(
     'available parallelism %i warms one worker and scales adaptively with backlog up to %i',
     async (parallelism, maxWorkers) => {
@@ -225,9 +225,9 @@ describe('WorkerPool demand-driven capacity', () => {
         );
         expect(h.starts).toHaveLength(1);
 
-        // Realistic Go 32-file windows within dispatchConcurrency() = 5 (<= 160 total):
+        // Realistic Go 32-file windows within dispatchConcurrency() = 7 (<= 224 total):
         // Window 2 pushes total demand >= 24 -> 2 workers; Window 3 >= 64 -> 3 workers;
-        // Window 4 >= 96 -> 4 workers.
+        // Window 4 >= 96 -> 4 workers; sustained backlog windows reach 5 and 6 workers.
         const window2 = h.pool.lintBatch(
           Array.from({ length: 32 }, (_, i) => fastTask(`win2-${i}.ts`)),
         );
@@ -241,13 +241,30 @@ describe('WorkerPool demand-driven capacity', () => {
         const window4 = h.pool.lintBatch(
           Array.from({ length: 32 }, (_, i) => fastTask(`win4-${i}.ts`)),
         );
+        expect(h.starts).toHaveLength(Math.min(maxWorkers, 4));
+
+        const window5 = h.pool.lintBatch(
+          Array.from({ length: 32 }, (_, i) => fastTask(`win5-${i}.ts`)),
+        );
+        expect(h.starts).toHaveLength(Math.min(maxWorkers, 5));
+
+        const window6 = h.pool.lintBatch(
+          Array.from({ length: 32 }, (_, i) => fastTask(`win6-${i}.ts`)),
+        );
         expect(h.starts).toHaveLength(maxWorkers);
 
         h.starts.forEach((start) => start.ready());
         await Promise.all([...h.state.startingWorkers]);
 
         h.drain();
-        const batches = await Promise.all([small, window2, window3, window4]);
+        const batches = await Promise.all([
+          small,
+          window2,
+          window3,
+          window4,
+          window5,
+          window6,
+        ]);
         for (const results of batches) {
           expect(results.every((result) => !result.parseError)).toBe(true);
         }
@@ -296,7 +313,7 @@ describe('WorkerPool demand-driven capacity', () => {
         expect(h.starts).toHaveLength(1);
       }
 
-      // Five concurrent 1-file requests scale the default pool up to all 4 workers.
+      // Five concurrent 1-file requests scale the default pool up to 4 sustained workers.
       const concurrent = Array.from({ length: 5 }, (_, i) =>
         h.pool.lintBatch([fastTask(`one-${i}.ts`)]),
       );
@@ -311,7 +328,7 @@ describe('WorkerPool demand-driven capacity', () => {
     }
   });
 
-  test('staggered stream of 40 one-file batches scales across completions up to four workers', async () => {
+  test('staggered stream of 40 one-file batches scales across completions up to five workers', async () => {
     rs.spyOn(os, 'availableParallelism').mockReturnValue(8);
     const h = await controlledPool({
       workerCount: undefined,
@@ -382,15 +399,19 @@ describe('WorkerPool demand-driven capacity', () => {
       h.starts[3].ready();
       await Promise.all([...h.state.startingWorkers]);
 
-      const admitUpToLimit = () => {
+      const admitUpToLimit = async () => {
         while (
           nextIndex < totalFiles &&
           inflightBatches.size < maxInFlightWindows
         ) {
           submitOne();
         }
+        if (h.state.startingWorkers.size > 0) {
+          h.starts.forEach((start) => start.ready());
+          await Promise.all([...h.state.startingWorkers]);
+        }
       };
-      admitUpToLimit();
+      await admitUpToLimit();
 
       while (nextIndex < totalFiles || inflightBatches.size > 0) {
         let progressed = false;
@@ -405,11 +426,12 @@ describe('WorkerPool demand-driven capacity', () => {
           throw new Error('40-file stream stalled without inflight work');
         }
         await Promise.race([...inflightBatches]);
-        admitUpToLimit();
+        await admitUpToLimit();
       }
       await Promise.all([...inflightBatches]);
       expect(resultsByFile).toHaveLength(40);
-      // Every one of the 4 workers handled tasks in the staggered 40-file stream.
+      expect(h.starts).toHaveLength(5);
+      // Every one of the 5 workers handled tasks in the staggered 40-file stream.
       expect(h.starts.every((s) => s.worker.posted.length > 0)).toBe(true);
     } finally {
       await h.close();
@@ -460,15 +482,15 @@ describe('WorkerPool demand-driven capacity', () => {
           expect(res.every((r) => !r.parseError)).toBe(true);
         }
 
-        // Recovered pool scales up to all non-retired slots (4 when slot 0
-        // remained within retryCap=3, 3 when slot 0 exhausted retryCap=1).
-        const burst = Array.from({ length: 5 }, (_, i) =>
+        // Recovered pool scales up to all non-retired slots (6 when slot 0
+        // remained within retryCap=3, 5 when slot 0 exhausted retryCap=1).
+        const burst = Array.from({ length: 7 }, (_, i) =>
           h.pool.lintBatch([fastTask(`scale-${i}.ts`)]),
         );
         h.starts.forEach((start) => start.ready());
         await Promise.all([...h.state.startingWorkers]);
         expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(
-          retryCap > 1 ? 4 : 3,
+          retryCap > 1 ? 6 : 5,
         );
         h.drain();
         const burstResults = await Promise.all(burst);
@@ -496,9 +518,9 @@ describe('WorkerPool demand-driven capacity', () => {
       await Promise.allSettled([...h.state.respawns]);
       expect(h.starts).toHaveLength(2);
 
-      // The 3 unallocated spare slots each get 1 probe: each batch probes AT
+      // The 5 unallocated spare slots each get 1 probe: each batch probes AT
       // MOST 1 worker before draining as pool_degraded.
-      for (let probe = 1; probe <= 3; probe++) {
+      for (let probe = 1; probe <= 5; probe++) {
         const batch = h.pool.lintBatch(
           Array.from({ length: 10 }, (_, i) => task(`p${probe}-${i}.ts`, '')),
         );
@@ -511,7 +533,7 @@ describe('WorkerPool demand-driven capacity', () => {
       // Budget exhausted: subsequent batches drain synchronously without spawning.
       const exhausted = await h.pool.lintBatch([task('after.ts', '')]);
       expect(exhausted[0].parseError).toBe('pool_degraded');
-      expect(h.starts).toHaveLength(5);
+      expect(h.starts).toHaveLength(7);
     } finally {
       await h.close();
     }
@@ -608,7 +630,7 @@ describe('WorkerPool demand-driven capacity', () => {
 
       // Part 2: Crash again + fail respawn (starts[3] fails) so growthDisabled=true,
       // then send 5 concurrent 1-file batches: probe starts[4] boots first, then
-      // accumulated congestion scales the pool to all 4 workers.
+      // accumulated congestion scales the pool to the 4-worker sustained target.
       const crash2 = h.pool.lintBatch([fastTask('crash2.ts')]);
       h.starts[2].worker.emit('exit', 1);
       expect((await crash2)[0].parseError).toMatch(/^worker_crashed/);
@@ -623,8 +645,9 @@ describe('WorkerPool demand-driven capacity', () => {
       expect(h.starts).toHaveLength(5);
       h.starts[4].ready();
       await Promise.all([...h.state.startingWorkers]);
-      // Once starts[4] comes online, accumulated congestion starts the 2 remaining non-retired workers.
-      expect(h.starts).toHaveLength(7);
+      // Once starts[4] comes online, accumulated congestion starts 3 more spare
+      // workers to reach the 4-worker sustained target despite retired slot 0.
+      expect(h.starts).toHaveLength(8);
       h.starts.forEach((start) => start.ready());
       await Promise.all([...h.state.startingWorkers]);
       h.drain();
@@ -775,24 +798,24 @@ describe('WorkerPool demand-driven capacity', () => {
       workerCount: undefined,
       warmupWorkerCount: 2,
       retryCap: 3,
-      expectedReady: 4,
-      expectedStarts: 7,
+      expectedReady: 6,
+      expectedStarts: 9,
     },
     {
       label: 'adaptive-spare-cap2',
       workerCount: undefined,
       warmupWorkerCount: 2,
       retryCap: 2,
-      expectedReady: 3,
-      expectedStarts: 6,
+      expectedReady: 5,
+      expectedStarts: 8,
     },
     {
       label: 'adaptive-spare',
       workerCount: undefined,
       warmupWorkerCount: 2,
       retryCap: 1,
-      expectedReady: 3,
-      expectedStarts: 6,
+      expectedReady: 5,
+      expectedStarts: 8,
     },
   ])(
     'transient restart failure with a surviving worker retries one failed slot on a later large batch and scales within remaining slot budgets ($label)',
@@ -851,12 +874,12 @@ describe('WorkerPool demand-driven capacity', () => {
         expect((await stillFaulty).every((r) => !r.parseError)).toBe(true);
         expect(h.starts).toHaveLength(4);
 
-        // Fault clears: a later 100-file batch probes one failed/spare slot while
-        // the healthy worker continues processing files (leaving 98 >= 96 demand),
-        // then scales up to all non-retired slots (4 when slot 0 remained within
-        // retryCap=3, 3 when slot 0 exhausted retryCap<=2 and retired permanently).
-        const busy100 = h.pool.lintBatch(
-          Array.from({ length: 100 }, (_, i) => fastTask(`busy100-${i}.ts`)),
+        // Fault clears: a later 230-file batch probes one failed/spare slot while
+        // the healthy worker continues processing files (leaving 228 >= 224 demand),
+        // then scales up to all non-retired slots (6 when slot 0 remained within
+        // retryCap=3, 5 when slot 0 exhausted retryCap<=2 and retired permanently).
+        const busy230 = h.pool.lintBatch(
+          Array.from({ length: 230 }, (_, i) => fastTask(`busy230-${i}.ts`)),
         );
         expect(h.starts).toHaveLength(5);
         // Surviving worker completes files while the single probe is still booting.
@@ -874,9 +897,9 @@ describe('WorkerPool demand-driven capacity', () => {
         );
 
         h.drain();
-        const results100 = await busy100;
-        expect(results100).toHaveLength(100);
-        expect(results100.every((r) => !r.parseError)).toBe(true);
+        const results230 = await busy230;
+        expect(results230).toHaveLength(230);
+        expect(results230.every((r) => !r.parseError)).toBe(true);
       } finally {
         await h.close();
       }
@@ -927,7 +950,7 @@ describe('WorkerPool demand-driven capacity', () => {
 
       try {
         const outcomes: string[] = [];
-        for (let b = 0; b < 20; b++) {
+        for (let b = 0; b < 24; b++) {
           const startsBefore = h.starts.length;
           const batchPromise = h.pool.lintBatch([fastTask(`loop-${b}.ts`)]);
 
@@ -964,12 +987,12 @@ describe('WorkerPool demand-driven capacity', () => {
           outcomes.push(res.parseError ?? 'ok');
         }
 
-        // Strict upper bound: 4 slots * (1 initial + retryCap replacements) = 8.
-        const maxAllowedSpawns = 4 * (1 + retryCap);
+        // Strict upper bound: 6 slots * (1 initial + retryCap replacements) = 12.
+        const maxAllowedSpawns = 6 * (1 + retryCap);
         expect(h.starts.length).toBeLessThanOrEqual(maxAllowedSpawns);
         expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(0);
 
-        // Once all 4 slots retire, subsequent batches resolve immediately as
+        // Once all 6 slots retire, subsequent batches resolve immediately as
         // pool_degraded with zero additional worker spawns.
         expect(outcomes.slice(-8).every((o) => o === 'pool_degraded')).toBe(
           true,
@@ -1640,12 +1663,12 @@ describe('WorkerPool demand-driven capacity', () => {
       }
       h5.starts.forEach((s) => s.ready());
       await Promise.all([...h5.state.startingWorkers]);
-      expect(h5.state.workers.filter((w: any) => w.ready)).toHaveLength(4);
+      expect(h5.state.workers.filter((w: any) => w.ready)).toHaveLength(6);
 
       let workerCursor = 0;
       for (let i = 8; i < 4_000; i++) {
         h5.finish(workerCursor);
-        workerCursor = (workerCursor + 1) % 4;
+        workerCursor = (workerCursor + 1) % 6;
         inFlightPromises.push(
           h5.pool.lintBatch([{ ...baseTask, filePath: `stream-${i}.ts` }]),
         );
@@ -1702,12 +1725,12 @@ describe('WorkerPool demand-driven capacity', () => {
         }
         h6.starts.forEach((s) => s.ready());
         await Promise.all([...h6.state.startingWorkers]);
-        expect(h6.state.workers.filter((w: any) => w.ready)).toHaveLength(4);
+        expect(h6.state.workers.filter((w: any) => w.ready)).toHaveLength(6);
 
         let fastWorker = 1;
         for (let i = fastPromises.length; i < 4_000; i++) {
           h6.finish(fastWorker);
-          fastWorker = fastWorker === 3 ? 1 : fastWorker + 1;
+          fastWorker = fastWorker === 5 ? 1 : fastWorker + 1;
           fastPromises.push(
             h6.pool.lintBatch([{ ...baseTask, filePath: `fast-${i}.ts` }]),
           );
@@ -1717,13 +1740,13 @@ describe('WorkerPool demand-driven capacity', () => {
             ).toBeLessThanOrEqual(64);
           }
         }
-        // Drain only workers 1..3 so all fast files finish while slow.ts stays running on worker 0.
+        // Drain only workers 1..5 so all fast files finish while slow.ts stays running on worker 0.
         while (
           h6.state.pendingQueue.length > 0 ||
-          [1, 2, 3].some((idx) => h6.state.workers[idx].inflight.size > 0)
+          [1, 2, 3, 4, 5].some((idx) => h6.state.workers[idx].inflight.size > 0)
         ) {
           let progressed = false;
-          for (const idx of [1, 2, 3]) {
+          for (const idx of [1, 2, 3, 4, 5]) {
             if (h6.state.workers[idx].inflight.size > 0) {
               h6.finish(idx);
               progressed = true;
@@ -1760,14 +1783,14 @@ describe('WorkerPool demand-driven capacity', () => {
     try {
       const persistentPromises: Array<ReturnType<typeof h7.pool.lintBatch>> =
         [];
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 7; i++) {
         persistentPromises.push(
           h7.pool.lintBatch([{ ...baseTask, filePath: `persistent-${i}.ts` }]),
         );
       }
       h7.starts.forEach((s) => s.ready());
       await Promise.all([...h7.state.startingWorkers]);
-      expect(h7.state.workers.filter((w: any) => w.ready)).toHaveLength(4);
+      expect(h7.state.workers.filter((w: any) => w.ready)).toHaveLength(6);
       expect(h7.state.pendingQueue).toHaveLength(1);
 
       const cancelledEditPromises: Array<ReturnType<typeof h7.pool.lintBatch>> =
@@ -1791,7 +1814,7 @@ describe('WorkerPool demand-driven capacity', () => {
         );
         if (grewAboveInitial && curRetained < prevRetained) {
           sawAutoCompactionDrop = true;
-          expect(curRetained).toBeLessThanOrEqual(5);
+          expect(curRetained).toBeLessThanOrEqual(7);
           expect(h7.state.congestionTracker.byteLength).toBeLessThanOrEqual(
             384,
           );
@@ -1812,7 +1835,7 @@ describe('WorkerPool demand-driven capacity', () => {
 
       h7.drain();
       const settledPersistent = (await Promise.all(persistentPromises)).flat();
-      expect(settledPersistent).toHaveLength(5);
+      expect(settledPersistent).toHaveLength(7);
       expect(
         settledPersistent.every((r) => !r.cancelled && !r.parseError),
       ).toBe(true);
@@ -1847,7 +1870,7 @@ describe('WorkerPool demand-driven capacity', () => {
             initialRunningId = id;
           },
         );
-        // Trigger expansion workers (starts[1], starts[2], starts[3]) via expiring session batches,
+        // Trigger expansion workers (starts[1]..starts[5]) via expiring session batches,
         // after cancelling the running file on worker 0 so worker 0 remains occupied mid-cancel.
         const expiringIds: number[] = [];
         const expiringPromises: Array<ReturnType<typeof h.pool.lintBatch>> = [];
@@ -1869,15 +1892,17 @@ describe('WorkerPool demand-driven capacity', () => {
           );
         }
 
-        // Queue 5 requests containing 6 files to keep (3 fit in starts[1..3] reservations + 3 overflow across 2 batches).
+        // Queue 7 requests containing 8 files to keep (5 fit in starts[1..5] reservations + 3 overflow across 2 batches).
         const keptPromises = [
           h.pool.lintBatch([typedTask('keep-0.ts', 'keep')]),
           h.pool.lintBatch([typedTask('keep-1.ts', 'keep')]),
           h.pool.lintBatch([typedTask('keep-2.ts', 'keep')]),
           h.pool.lintBatch([typedTask('keep-3.ts', 'keep')]),
+          h.pool.lintBatch([typedTask('keep-4.ts', 'keep')]),
+          h.pool.lintBatch([typedTask('keep-5.ts', 'keep')]),
           h.pool.lintBatch([
-            typedTask('keep-4a.ts', 'keep'),
-            typedTask('keep-4b.ts', 'keep'),
+            typedTask('keep-6a.ts', 'keep'),
+            typedTask('keep-6b.ts', 'keep'),
           ]),
         ];
         expect(h.state.congestionTracker.retainedSlots).toBeGreaterThanOrEqual(
@@ -1896,10 +1921,12 @@ describe('WorkerPool demand-driven capacity', () => {
           mode === 'bulk-retire' ? 8 : 32,
         );
 
-        // Fail one pending expansion worker (starts[1]) and ready the remaining two (starts[2], starts[3]) + finish cancelled-running.
+        // Fail one pending expansion worker (starts[1]) and ready the remaining four (starts[2..5]) + finish cancelled-running.
         h.starts[1].fail();
         h.starts[2].ready();
         h.starts[3].ready();
+        h.starts[4].ready();
+        h.starts[5].ready();
         await Promise.allSettled([...h.state.startingWorkers]);
         h.starts[0].worker.emit('message', {
           kind: 'result',
@@ -1913,8 +1940,8 @@ describe('WorkerPool demand-driven capacity', () => {
           },
         });
 
-        expect(h.starts).toHaveLength(4);
-        expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(3);
+        expect(h.starts).toHaveLength(6);
+        expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(5);
 
         h.drain();
         const [initRes, expRes, keptRes] = await Promise.all([
@@ -1925,7 +1952,7 @@ describe('WorkerPool demand-driven capacity', () => {
         expect(initRes[0].cancelled).toBe(true);
         expect(expRes.flat()).toHaveLength(96);
         expect(expRes.flat().every((r) => r.cancelled)).toBe(true);
-        expect(keptRes.flat()).toHaveLength(6);
+        expect(keptRes.flat()).toHaveLength(8);
         expect(keptRes.flat().every((r) => !r.cancelled && !r.parseError)).toBe(
           true,
         );
@@ -2494,16 +2521,22 @@ describe('WorkerPool demand-driven capacity', () => {
       expect(res3[0].parseError).toMatch(/^worker_crashed/);
       expect(res3.slice(1).every((r) => !r.parseError)).toBe(true);
 
-      // Wave 4 (96 files): the remaining spare worker (starts[6]) is started and
-      // both live workers process the 96-file batch cleanly.
+      // Wave 4 (96 files): while growthDisabled is still set from Wave 3's
+      // sibling failure, Wave 4 probes 1 spare worker (starts[6]) first; once
+      // starts[6] succeeds, growthDisabled clears and the remaining 2 spare
+      // workers (starts[7..8]) start to reach the 4-worker demand target.
       const wave4 = h.pool.lintBatch(
         Array.from({ length: 96 }, (_, i) => fastTask(`w4-${i}.ts`)),
       );
       expect(h.starts).toHaveLength(7);
       h.starts[6].ready();
       await Promise.all([...h.state.startingWorkers]);
-      expect(h.starts).toHaveLength(7);
-      expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(2);
+      expect(h.starts).toHaveLength(9);
+      h.starts[7].ready();
+      h.starts[8].ready();
+      await Promise.all([...h.state.startingWorkers]);
+      expect(h.starts).toHaveLength(9);
+      expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(4);
       h.drain();
       expect(h.starts[4].worker.posted.length).toBeGreaterThan(0);
       expect(h.starts[6].worker.posted.length).toBeGreaterThan(0);
@@ -2563,7 +2596,7 @@ describe('WorkerPool demand-driven capacity', () => {
     }
 
     // Adaptive pool scaling partially (1 -> 3 on 80 files, with maxCapacity > 0)
-    // and fully (1 -> 4 on 10,000 files) uses pendingQueue.length in O(1) (0
+    // and fully (1 -> 6 on 10,000 files) uses pendingQueue.length in O(1) (0
     // extra arrival or completion scans, bounded <= 96).
     for (const fileCount of [80, 10_000]) {
       const adaptive = await controlledPool({
@@ -2578,7 +2611,7 @@ describe('WorkerPool demand-driven capacity', () => {
         const arrivalVisits = tracker.reads() - (fileCount + 1);
         expect(arrivalVisits).toBeGreaterThanOrEqual(0);
         expect(arrivalVisits).toBeLessThanOrEqual(96);
-        expect(adaptive.starts).toHaveLength(fileCount === 80 ? 3 : 4);
+        expect(adaptive.starts).toHaveLength(fileCount === 80 ? 3 : 6);
         adaptive.starts.forEach((s) => s.ready());
         await Promise.all([...adaptive.state.startingWorkers]);
         adaptive.drain();
@@ -3153,6 +3186,177 @@ describe('WorkerPool demand-driven capacity', () => {
     } finally {
       await h.close();
       await Promise.allSettled([...h.state.respawns]);
+    }
+  });
+
+  test('spreads typed session tasks across idle workers while preserving intra-session and untyped FIFO', async () => {
+    const h = await controlledPool({ workerCount: 3, warmupWorkerCount: 3 });
+    const baseTask = task('item.ts', '');
+    const typedTask = (
+      name: string,
+      session: string,
+      syntaxOnly = false,
+    ): LintTask => ({
+      ...baseTask,
+      filePath: name,
+      typeServices: {
+        session,
+        ...(syntaxOnly ? { syntaxOnly: true } : {}),
+        binding: { generation: 1, sourceFileName: name },
+      },
+    });
+    try {
+      // Enqueue 3 tasks on session-A followed by 2 tasks on session-B and 1 on session-C.
+      // Instead of all 3 workers piling onto session-A's single Go checker mutex,
+      // worker 0 takes A0, worker 1 takes B0 (0 inflight < 1), and worker 2 takes C0 (0 inflight < 1)!
+      const batch = h.pool.lintBatch([
+        typedTask('A0.ts', 'sess-A'),
+        typedTask('A1.ts', 'sess-A'),
+        typedTask('A2.ts', 'sess-A'),
+        typedTask('B0.ts', 'sess-B'),
+        typedTask('B1.ts', 'sess-B'),
+        typedTask('C0.ts', 'sess-C'),
+      ]);
+      expect((h.starts[0].worker.posted[0] as any).request.filePath).toBe(
+        'A0.ts',
+      );
+      expect((h.starts[1].worker.posted[0] as any).request.filePath).toBe(
+        'B0.ts',
+      );
+      expect((h.starts[2].worker.posted[0] as any).request.filePath).toBe(
+        'C0.ts',
+      );
+
+      // When worker 2 finishes C0 (session-C exhausted, sess-A=1, sess-B=1),
+      // remaining queue is [A1, A2, B1]; ties preserve FIFO -> A1 is picked!
+      h.finish(2);
+      expect((h.starts[2].worker.posted[1] as any).request.filePath).toBe(
+        'A1.ts',
+      );
+
+      // Now sess-A has 2 inflight (workers 0 & 2) while sess-B has 1 (worker 1).
+      // Wait: if worker 1 finishes B0 -> sess-B drops to 0 inflight, so worker 1 picks B1!
+      h.finish(1);
+      expect((h.starts[1].worker.posted[1] as any).request.filePath).toBe(
+        'B1.ts',
+      );
+
+      h.drain();
+      const results = await batch;
+      expect(results.map((r) => r.filePath)).toEqual([
+        'A0.ts',
+        'A1.ts',
+        'A2.ts',
+        'B0.ts',
+        'B1.ts',
+        'C0.ts',
+      ]);
+
+      // SyntaxOnly tasks never contend on Go's checker mutex and keep strict FIFO.
+      const syntaxBatch = h.pool.lintBatch([
+        typedTask('S0.ts', 'syntax-sess', true),
+        typedTask('S1.ts', 'syntax-sess', true),
+        typedTask('S2.ts', 'syntax-sess', true),
+        typedTask('Other.ts', 'other-sess', false),
+      ]);
+      expect((h.starts[0].worker.posted.at(-1) as any).request.filePath).toBe(
+        'S0.ts',
+      );
+      expect((h.starts[1].worker.posted.at(-1) as any).request.filePath).toBe(
+        'S1.ts',
+      );
+      expect((h.starts[2].worker.posted.at(-1) as any).request.filePath).toBe(
+        'S2.ts',
+      );
+      h.drain();
+      await syntaxBatch;
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('adaptive out-of-order session splicing preserves CongestionTracker intervals across retireTypeServices', async () => {
+    rs.spyOn(os, 'availableParallelism').mockReturnValue(8);
+    const h = await controlledPool({
+      workerCount: undefined,
+      warmupWorkerCount: 1,
+    });
+    const baseTask = task('item.ts', '');
+    const typedTask = (name: string, session: string): LintTask => ({
+      ...baseTask,
+      filePath: name,
+      typeServices: {
+        session,
+        binding: { generation: 1, sourceFileName: name },
+      },
+    });
+    try {
+      // Wave 1 (sess-A, 24 files): worker 0 takes A0; 23 queued -> starts[1] reserved.
+      const waveA = h.pool.lintBatch(
+        Array.from({ length: 24 }, (_, i) => typedTask(`A${i}.ts`, 'sess-A')),
+      );
+      expect(h.starts).toHaveLength(2);
+
+      // Wave 2 (sess-B, 4 files): arrives while worker 0 is busy -> congestionIdx=0.
+      const waveB = h.pool.lintBatch(
+        Array.from({ length: 4 }, (_, i) => typedTask(`B${i}.ts`, 'sess-B')),
+      );
+      expect(h.state.congestedBatchArrivals).toBe(1);
+
+      // Expansion worker 1 comes ready: sess-A already has 1 inflight on worker 0,
+      // so selectNextQueuedTask splices B0 (bestIdx > 0) while A1..A23 remain queued!
+      h.starts[1].ready();
+      await Promise.all([...h.state.startingWorkers]);
+      expect((h.starts[1].worker.posted[0] as any).request.filePath).toBe(
+        'B0.ts',
+      );
+
+      // Wave 3 (sess-C, 4 files): arrives while both workers 0 & 1 are busy -> congestionIdx=1.
+      const waveC = h.pool.lintBatch(
+        Array.from({ length: 4 }, (_, i) => typedTask(`C${i}.ts`, 'sess-C')),
+      );
+      expect(h.state.congestedBatchArrivals).toBe(2);
+
+      // Retire sess-B (cancelling inflight B0 + queued B1..B3) and sess-A (cancelling
+      // inflight A0 + queued A1..A23); remaining sess-C must drain cleanly and
+      // congestion accounting must settle back to 0 without leaking tracker slots.
+      const a0Msg = h.starts[0].worker.posted[0] as {
+        taskId: number;
+        request: LintTask;
+      };
+      const b0Msg = h.starts[1].worker.posted[0] as {
+        taskId: number;
+        request: LintTask;
+      };
+      h.pool.retireTypeServices(['sess-B', 'sess-A']);
+      for (const [idx, msg] of [
+        [0, a0Msg],
+        [1, b0Msg],
+      ] as const) {
+        h.starts[idx].worker.emit('message', {
+          kind: 'result',
+          taskId: msg.taskId,
+          result: {
+            filePath: msg.request.filePath,
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: true,
+          },
+        });
+      }
+      h.starts.forEach((start) => start.ready());
+      await Promise.all([...h.state.startingWorkers]);
+      h.drain();
+
+      const [resA, resB, resC] = await Promise.all([waveA, waveB, waveC]);
+      expect(resA.every((r) => r.cancelled)).toBe(true);
+      expect(resB.every((r) => r.cancelled)).toBe(true);
+      expect(resC.every((r) => !r.cancelled && !r.parseError)).toBe(true);
+      expect(h.state.congestedBatchArrivals).toBe(0);
+      expect(h.state.congestionTracker.retainedSlots).toBe(0);
+    } finally {
+      await h.close();
     }
   });
 });

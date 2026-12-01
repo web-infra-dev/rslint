@@ -1728,3 +1728,117 @@ func TestDispatchEslintPluginUsesBatchOwnedOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatchEslintPlugin_IntraGroupLPTAndAntiHoLWindowsPreserveExactOutputOrder(t *testing.T) {
+	// Construct a single homogeneous group with 40 small files followed by 6
+	// giant >= 160 KiB files at the alphabetical tail. Concurrent dispatch must
+	// schedule the giant files FIRST in bounded pluginGiantWindowFiles (3-file)
+	// windows while still emitting diagnostics and notices in 100% original
+	// input order.
+	const smallCount = 40
+	const giantCount = 6
+	inputs := make([]EslintPluginFileInput, 0, smallCount+giantCount)
+	expectedOrder := make([]string, 0, smallCount+giantCount)
+	for i := range smallCount {
+		path := fmt.Sprintf("/repo/a_small_%02d.ts", i)
+		text := fmt.Sprintf("const s%d = %d;\n", i, i)
+		inputs = append(inputs, EslintPluginFileInput{
+			Path:       path,
+			ConfigKey:  "/repo",
+			Text:       &text,
+			SourceFile: pluginSyntax(path, text),
+			Rules:      []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityWarning)},
+		})
+		expectedOrder = append(expectedOrder, path)
+	}
+	giantBody := strings.Repeat("export const segment = 123456789;\n", 5200) // > 170 KiB
+	for g := range giantCount {
+		path := fmt.Sprintf("/repo/z_giant_%02d.ts", g)
+		text := giantBody
+		inputs = append(inputs, EslintPluginFileInput{
+			Path:       path,
+			ConfigKey:  "/repo",
+			Text:       &text,
+			SourceFile: pluginSyntax(path, text),
+			Rules:      []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityWarning)},
+		})
+		expectedOrder = append(expectedOrder, path)
+	}
+
+	var mu sync.Mutex
+	var firstBatchPaths []string
+	var giantWindowSizes []int
+	var allWindowSizes []int
+	resources := &pluginDispatchResources{
+		slots:    make(chan struct{}, 2),
+		builders: make(chan *pluginProjectionBuffers, 2),
+	}
+	dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		mu.Lock()
+		allWindowSizes = append(allWindowSizes, len(req.Files))
+		if len(firstBatchPaths) == 0 {
+			for _, f := range req.Files {
+				firstBatchPaths = append(firstBatchPaths, f.Path)
+			}
+		}
+		if len(req.Files) > 0 && strings.Contains(req.Files[0].Path, "z_giant_") {
+			giantWindowSizes = append(giantWindowSizes, len(req.Files))
+		}
+		mu.Unlock()
+		results := make([]EslintPluginFileResult, len(req.Files))
+		for idx, f := range req.Files {
+			results[idx] = EslintPluginFileResult{
+				FilePath: f.Path,
+				Diagnostics: []EslintPluginDiagnostic{{
+					RuleName: "plugin/check",
+					Message:  f.Path,
+					StartPos: 0,
+					EndPos:   5,
+				}},
+			}
+		}
+		return &EslintPluginLintResult{Results: results}, nil
+	})
+
+	var gotOrder []string
+	notices, err := resources.dispatch(
+		context.Background(),
+		dispatch,
+		slices.Clone(inputs),
+		false,
+		SuggestionsModeOff,
+		nil,
+		func(d rule.RuleDiagnostic) { gotOrder = append(gotOrder, d.FilePath) },
+		nil,
+		nil,
+		nil,
+	)
+	if err != nil || len(notices) != 0 {
+		t.Fatalf("dispatch err=%v notices=%v", err, notices)
+	}
+	if len(firstBatchPaths) != pluginGiantWindowFiles || !strings.Contains(firstBatchPaths[0], "z_giant_") {
+		t.Fatalf("expected giant tail files dispatched ahead of tiny files in %d-file window, got %v", pluginGiantWindowFiles, firstBatchPaths)
+	}
+	slices.Sort(allWindowSizes)
+	if !slices.Equal(allWindowSizes, []int{3, 3, 8, 32}) {
+		t.Fatalf("all window sizes = %v, want [3 3 8 32]", allWindowSizes)
+	}
+	if !slices.Equal(giantWindowSizes, []int{3, 3}) {
+		t.Fatalf("giant window sizes = %v, want [3 3]", giantWindowSizes)
+	}
+	if !slices.Equal(gotOrder, expectedOrder) {
+		t.Fatalf("diagnostic output order diverged from input order: got %v, want %v", gotOrder[:5], expectedOrder[:5])
+	}
+
+	// Duplicate paths in direct DispatchEslintPluginRules calls skip LPT reordering
+	// so result-map tie-breaking preserves legacy input order.
+	shortText := "const x = 1;\n"
+	heavyText := strings.Repeat("export const h = 1;\n", 3000) // > 48 KiB
+	dupInputs := []EslintPluginFileInput{
+		{Path: "/repo/dup.ts", ConfigKey: "/repo", Text: &shortText, SourceFile: pluginSyntax("/repo/dup.ts", shortText), Rules: []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityWarning)}},
+		{Path: "/repo/dup.ts", ConfigKey: "/repo", Text: &heavyText, SourceFile: pluginSyntax("/repo/dup.ts", heavyText), Rules: []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityWarning)}},
+	}
+	if shouldReorderPluginGroup(dupInputs) {
+		t.Fatal("shouldReorderPluginGroup unexpectedly reordered duplicate paths")
+	}
+}

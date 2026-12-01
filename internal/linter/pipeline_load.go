@@ -9,6 +9,25 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
+const (
+	// Streamed small checker-free batches (such as 192-file unbound source-only
+	// batches) run under maxAdmittedPrograms=4: split each 192-file batch across
+	// up to 4 workers (48 files/worker) while capping per-load shard estimates to
+	// 4 so multiple batches pipeline preparation, projection, and native lint
+	// concurrently across high-core machines.
+	streamedSmallCheckerFreeTargetCap       = 256
+	maxStreamedSmallCheckerFreeShards       = 4
+	minStreamedCheckerFreeFilesPerLintShard = 48
+)
+
+func streamedSmallCheckerFreeWorkerCount(fileCount int, budget int) int {
+	if fileCount <= 0 || budget <= 0 {
+		return 0
+	}
+	capWorkers := min(maxStreamedSmallCheckerFreeShards, budget)
+	return max(1, min(capWorkers, fileCount/minStreamedCheckerFreeFilesPerLintShard))
+}
+
 // executeObservation owns admission, lifetime and the result boundary for all
 // integrations and rule backends. A provider publishes complete disjoint
 // bindings; loading failures never trigger a second execution of rules.
@@ -48,33 +67,21 @@ func executeObservation(
 		sourceReadLimit = 1
 	}
 	sourceReads := make(pluginSourceReadSlots, sourceReadLimit)
-	prepare := func(i int, reservation *programReservation) (preparedObservation, error) {
-		load := loads[i]
-		loads[i] = GenerationLoad{}
-		// Loading owns a complete Program and its checker pool through the
-		// last native/plugin borrower. Native shard progress returns CPU work,
-		// but cannot admit another pool while this binding is still leased.
-		reservation.retainUntilClose(load.CheckerCount)
-		prepared, err := prepareObservation(ctx, load.Acquire, snapshot, policy, dispatcher,
-			planChanges, stopOnTargetSyntaxErrors, reservation, sourceReads)
-		if err == nil {
-			prepared.plugin.resources = resources
-			if len(prepared.plugin.inputs) != 0 {
-				// Projection is another AST consumer. Native shard completion
-				// alone must not return all of this binding's admission capacity.
-				reservation.retainUntilClose(1)
-			}
-		}
-		return prepared, err
-	}
 	budget := max(1, runtime.GOMAXPROCS(0))
 	estimates := make([]int, len(loads))
 	weights := make([]int, len(loads))
+	thinRoots := make([]bool, len(loads))
 	retainedCheckers := make([]int, len(loads))
+	checkerFreeCaps := make([]int, len(loads))
 	for i, load := range loads {
+		thinRoots[i] = load.ThinRoot
 		retainedCheckers[i] = load.CheckerCount
 		if load.CheckerCount > 0 {
 			estimates[i] = load.CheckerCount
+		} else if len(loads) > 1 && load.TargetCount <= streamedSmallCheckerFreeTargetCap {
+			workers := max(1, streamedSmallCheckerFreeWorkerCount(load.TargetCount, budget))
+			checkerFreeCaps[i] = workers
+			estimates[i] = workers
 		} else {
 			estimates[i] = max(1, checkerFreeLintWorkerCount(load.TargetCount, budget))
 		}
@@ -84,6 +91,52 @@ func executeObservation(
 			load.TargetCount,
 			load.CheckerCount,
 		)
+	}
+	prepare := func(i int, reservation *programReservation) (preparedObservation, error) {
+		load := loads[i]
+		loads[i] = GenerationLoad{}
+		prepared, err := prepareObservation(ctx, load.Acquire, snapshot, policy, dispatcher,
+			planChanges, stopOnTargetSyntaxErrors, reservation, sourceReads)
+		if err != nil {
+			reservation.finishBuild(0)
+			return prepared, err
+		}
+		effectiveRootFiles := load.RootFileCount
+		if load.ThinRoot {
+			effectiveRootFiles = max(load.RootFileCount, prepared.loadedWeightFiles)
+		} else if prepared.loadedWeightFiles > load.RootFileCount {
+			// Root-enumerated tsconfigs already count their own files; extra
+			// implementation files come from shared workspace project-reference
+			// source redirects whose ASTs are cached across loader.Session.
+			effectiveRootFiles = load.RootFileCount + (prepared.loadedWeightFiles-load.RootFileCount)/8
+		}
+		prepared.loadedWeightFiles = effectiveRootFiles
+		actualWeight := estimateProgramMemoryWeight(
+			load.CheckerCount > 0,
+			effectiveRootFiles,
+			load.TargetCount,
+			load.CheckerCount,
+		)
+		if reservation == nil {
+			weights[i] = actualWeight
+		} else {
+			reservation.finishBuild(actualWeight)
+		}
+		if prepared.lease.hasOwnerRelease() || planChanges {
+			// Owner-leased pools and fix planning hold the configured pool capacity
+			// through the last native/plugin borrower. Request-owned immutable loads
+			// release unused native shards on ready()/done() and downgrade post-native.
+			reservation.retainUntilClose(load.CheckerCount)
+		}
+		if prepared.native != nil && prepared.native.execution != nil && checkerFreeCaps[i] > 0 {
+			prepared.native.execution.options.checkerFreeWorkers = checkerFreeCaps[i]
+		}
+		prepared.plugin.resources = resources
+		if len(prepared.plugin.inputs) != 0 {
+			// Projection and plugin queries remain active after native shards finish.
+			reservation.retainUntilClose(1)
+		}
+		return prepared, nil
 	}
 	// Syntax-gated operations decide whether any plugin work may run only
 	// after every target is prepared. Ordinary observations stream units.
@@ -121,7 +174,9 @@ func executeObservation(
 			work = prepared[i]
 			prepared[i] = preparedObservation{}
 			work.reservation = reservation
-			reservation.retainUntilClose(retainedCheckers[i])
+			if work.lease.hasOwnerRelease() || planChanges {
+				reservation.retainUntilClose(retainedCheckers[i])
+			}
 			if len(work.plugin.inputs) != 0 {
 				reservation.retainUntilClose(1)
 			}
@@ -142,14 +197,17 @@ func executeObservation(
 			run(i, nil)
 		}
 	} else {
-		runWithWeightedProgramAdmission(
-			estimates,
-			weights,
+		maxPrograms := min(budget, maxAdmittedPrograms)
+		maxBuilding := 0
+		if prepared == nil {
+			maxBuilding = min(maxPrograms, maxConcurrentProgramBuilds)
+		}
+		newProgramAdmissionWithBuildCap(
 			budget,
-			min(budget, maxAdmittedPrograms),
+			maxPrograms,
+			maxBuilding,
 			defaultProgramMemoryBudget,
-			run,
-		)
+		).runWithThinRoots(estimates, weights, thinRoots, run)
 	}
 	result, err := mergeObservationUnits(results, index)
 	if err != nil {

@@ -429,6 +429,28 @@ func (p *Program) NonDefaultLibrarySourceFileCount() int {
 	return count
 }
 
+// ImplementationSourceFileCount returns the number of non-declaration,
+// non-library source files in p, caching the result for p's source generation
+// so post-load admission reconciliation prices first-party implementation
+// graphs on the same scale as configured root counts without inflating subprojects
+// that import shared node_modules or composite declaration outputs.
+func (p *Program) ImplementationSourceFileCount() int {
+	if !p.IsValid() {
+		return 0
+	}
+	if cached := p.cache.implSourceCount.Load(); cached > 0 {
+		return int(cached - 1)
+	}
+	count := 0
+	for _, sf := range p.SourceFiles() {
+		if sf != nil && !sf.IsDeclarationFile && !p.IsSourceFileDefaultLibrary(sf) && !p.IsSourceFileFromExternalLibrary(sf) {
+			count++
+		}
+	}
+	p.cache.implSourceCount.Store(int32(count + 1))
+	return count
+}
+
 func (p *Program) IsSourceFileFromExternalLibrary(file *ast.SourceFile) bool {
 	return p.OwnsSourceFile(file) && p.source.isSourceFileFromExternalLibrary(file)
 }

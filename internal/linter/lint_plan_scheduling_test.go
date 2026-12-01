@@ -3,6 +3,7 @@ package linter
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -1201,6 +1202,273 @@ func TestWeightedProgramAdmissionRespectsMemoryBudgetAndCloseLifetime(t *testing
 		}
 		joinProgramAdmissionTestWorker(t, finished)
 	})
+
+	t.Run("downgradeAfterNative with MaxInt frees Program slot and CPU shards while preserving full memory weight", func(t *testing.T) {
+		downgraded := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		unblockFirst := sync.OnceFunc(func() { close(releaseFirst) })
+		heavyEntered := make(chan struct{}, 1)
+		lightEntered := make(chan struct{}, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockFirst()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		// limit=4, maxPrograms=1, memBudget=1600.
+		// Index 0 (1000, 4 shards) runs first and downgrades shards 4 -> 1 with
+		// MaxInt so holdsProgram=false (freeing the sole Program slot) while
+		// full memWeight=1000 stays accounted. Index 1 (700) stays blocked on
+		// memBudget (1000 + 700 > 1600), while index 2 (400, 3 shards) backfills
+		// on the freed Program slot and 3 freed shards.
+		go func() {
+			defer close(finished)
+			runWithWeightedProgramAdmission(
+				[]int{4, 3, 3},
+				[]int{1000, 700, 400},
+				4,
+				1,
+				1600,
+				func(index int, reservation *programReservation) {
+					switch index {
+					case 0:
+						reservation.retainUntilClose(4)
+						reservation.ready(4)
+						reservation.downgradeAfterNative(1, math.MaxInt)
+						close(downgraded)
+						<-releaseFirst
+					case 1:
+						heavyEntered <- struct{}{}
+					case 2:
+						lightEntered <- struct{}{}
+					}
+				},
+			)
+		}()
+
+		select {
+		case <-downgraded:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first unit did not downgrade shards")
+		}
+		select {
+		case <-lightEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("lightweight unit did not backfill onto freed Program slot and shards")
+		}
+		select {
+		case <-heavyEntered:
+			t.Fatal("700-weight unit bypassed preserved 1000-weight reservation")
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockFirst()
+		select {
+		case <-heavyEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("700-weight unit did not enter after first unit closed")
+		}
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	t.Run("oversized queue head allows lightweight backfill during detached plugin tail when no Program is active", func(t *testing.T) {
+		firstDowngraded := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		unblockFirst := sync.OnceFunc(func() { close(releaseFirst) })
+		secondOversizedEntered := make(chan struct{}, 1)
+		lightBackfilled := make(chan int, 2)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockFirst()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		// Both oversized units (2200, 2100) exceed memBudget=1650. Once index 0
+		// downgrades after native (a.programs == 0, a.activeUnits == 1), index 1
+		// (2100) still waits for solo admission, while lightweight units (200)
+		// backfill idle Go cores during index 0's detached plugin tail.
+		go func() {
+			defer close(finished)
+			runWithWeightedProgramAdmission(
+				[]int{4, 4, 2, 2},
+				[]int{2200, 2100, 200, 200},
+				8,
+				4,
+				1650,
+				func(index int, reservation *programReservation) {
+					switch index {
+					case 0:
+						reservation.downgradeAfterNative(1, 100)
+						close(firstDowngraded)
+						<-releaseFirst
+					case 1:
+						secondOversizedEntered <- struct{}{}
+					default:
+						lightBackfilled <- index
+					}
+				},
+			)
+		}()
+
+		select {
+		case <-firstDowngraded:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first oversized unit did not downgrade")
+		}
+		for range 2 {
+			select {
+			case <-lightBackfilled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("lightweight units did not backfill during detached plugin tail")
+			}
+		}
+		select {
+		case <-secondOversizedEntered:
+			t.Fatal("second oversized unit entered before first unit's detached plugin tail closed")
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockFirst()
+		select {
+		case <-secondOversizedEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("second oversized unit did not enter after detached plugin tail closed")
+		}
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	t.Run("downgraded detached plugin units stay bounded by maxPrograms plus maxDetachedPluginUnits", func(t *testing.T) {
+		releaseDetached := make(chan struct{})
+		unblockDetached := sync.OnceFunc(func() { close(releaseDetached) })
+		capReached := make(chan struct{})
+		seventhEntered := make(chan struct{}, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockDetached()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		const maxPrograms = 4
+		const capActiveUnits = maxPrograms + maxDetachedPluginUnits
+		var active atomic.Int32
+		var signaled atomic.Bool
+		estimates := make([]int, capActiveUnits+1)
+		weights := make([]int, capActiveUnits+1)
+		for i := range estimates {
+			estimates[i] = 2
+			weights[i] = 96
+		}
+		go func() {
+			defer close(finished)
+			runWithWeightedProgramAdmission(
+				estimates,
+				weights,
+				18,
+				maxPrograms,
+				1650,
+				func(index int, reservation *programReservation) {
+					if index == capActiveUnits {
+						seventhEntered <- struct{}{}
+						return
+					}
+					reservation.downgradeAfterNative(1, 96)
+					if active.Add(1) == capActiveUnits && signaled.CompareAndSwap(false, true) {
+						close(capReached)
+					}
+					<-releaseDetached
+					active.Add(-1)
+				},
+			)
+		}()
+
+		select {
+		case <-capReached:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d downgraded units did not enter", capActiveUnits)
+		}
+		select {
+		case <-seventhEntered:
+			t.Fatalf("extra unit bypassed activeUnits cap (%d)", capActiveUnits)
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockDetached()
+		select {
+		case <-seventhEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("extra unit did not enter after detached units closed")
+		}
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	t.Run("finishBuild caps concurrent pending Acquires and reconciles thin-root weight upward", func(t *testing.T) {
+		twoBuilding := make(chan struct{})
+		releaseBuilds := make(chan struct{})
+		unblockBuilds := sync.OnceFunc(func() { close(releaseBuilds) })
+		thirdEntered := make(chan struct{}, 1)
+		releaseNative := make(chan struct{})
+		unblockNative := sync.OnceFunc(func() { close(releaseNative) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockBuilds()
+			unblockNative()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		// maxBuilding=2, maxPrograms=4, memBudget=1750.
+		// Three explicit ThinRoot units initially report reference-boosted weight=350
+		// (3 * 350 <= 1750), proving maxBuilding=2 gates on ThinRoot even when
+		// reference roots raise initial weight above a bare 1-file config. Atomically
+		// with releasing its build slot, the first unit to finish building reconciles
+		// its weight to 1150 (1150 + 350 + 350 = 1850 > 1750), keeping the 3rd
+		// blocked on memBudget until an active unit closes.
+		var buildingNow atomic.Int32
+		var signaled atomic.Bool
+		go func() {
+			defer close(finished)
+			newProgramAdmissionWithBuildCap(8, 4, 2, 1750).runWithThinRoots(
+				[]int{2, 2, 2},
+				[]int{350, 350, 350},
+				[]bool{true, true, true},
+				func(index int, reservation *programReservation) {
+					if index == 2 {
+						thirdEntered <- struct{}{}
+						reservation.finishBuild(1150)
+						return
+					}
+					if buildingNow.Add(1) == 2 && signaled.CompareAndSwap(false, true) {
+						close(twoBuilding)
+					}
+					<-releaseBuilds
+					reservation.finishBuild(1150)
+					<-releaseNative
+				},
+			)
+		}()
+
+		select {
+		case <-twoBuilding:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first two thin-root units did not enter build")
+		}
+		select {
+		case <-thirdEntered:
+			t.Fatal("third thin-root unit bypassed maxBuilding cap")
+		case <-time.After(30 * time.Millisecond):
+		}
+		// As soon as the first unit finishes building and atomically reconciles to
+		// 1150 (1150 + 200 >= 1350; + 200 > 1500), the third unit stays blocked.
+		unblockBuilds()
+		select {
+		case <-thirdEntered:
+			t.Fatal("third unit bypassed reconciled post-build memory weight")
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockNative()
+		select {
+		case <-thirdEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("third unit did not enter after reconciled units closed")
+		}
+		joinProgramAdmissionTestWorker(t, finished)
+	})
 }
 
 func TestRunLinterCapsConcurrentProgramsBelowHighGOMAXPROCS(t *testing.T) {
@@ -1446,7 +1714,7 @@ func TestWeightedProgramAdmissionSkipsBackfillScanWhenSlotsFull(t *testing.T) {
 		admission := newProgramAdmission(16, 4, 1650)
 		var held []*programReservation
 		for range 4 {
-			held = append(held, admission.reserveLocked(1, 300))
+			held = append(held, admission.reserveLocked(1, 300, false))
 		}
 		defer func() {
 			for _, res := range held {
@@ -1467,7 +1735,7 @@ func TestWeightedProgramAdmissionSkipsBackfillScanWhenSlotsFull(t *testing.T) {
 
 	t.Run("shard-slots-full", func(t *testing.T) {
 		admission := newProgramAdmission(4, 4, 1650)
-		held := admission.reserveLocked(4, 300)
+		held := admission.reserveLocked(4, 300, false)
 		defer held.close()
 
 		pending := []scheduledProgramTask{
@@ -1487,7 +1755,7 @@ func BenchmarkWeightedProgramAdmissionSlotsFull(b *testing.B) {
 	admission := newProgramAdmission(16, 4, 1650)
 	var held []*programReservation
 	for range 4 {
-		held = append(held, admission.reserveLocked(1, 300))
+		held = append(held, admission.reserveLocked(1, 300, false))
 	}
 	defer func() {
 		for _, res := range held {

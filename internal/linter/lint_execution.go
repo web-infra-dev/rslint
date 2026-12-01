@@ -227,15 +227,29 @@ func programCheckerHint(source *program.Program) int {
 }
 
 const (
-	// maxAdmittedPrograms caps resident Programs live at once so high-core
-	// machines can saturate cores on ordinary packages (up to 4 x 4 = 16
-	// checkers) without multiplying dozens of concurrent AST/checker heaps.
+	// maxAdmittedPrograms caps resident Programs actively building or running
+	// native checkers at once so high-core machines saturate cores (up to 4 x 4 =
+	// 16 checkers) without multiplying concurrent AST/checker heaps or GC churn.
 	maxAdmittedPrograms = 4
+
+	// maxConcurrentProgramBuilds bounds simultaneous pending Acquire() calls on
+	// thin-root units (GenerationLoad.ThinRoot) so post-Acquire weight
+	// reconciliation observes real transitive module graphs before later thin-root
+	// units are admitted, without throttling normal root-enumerated subprojects.
+	maxConcurrentProgramBuilds = 3
+	maxBackfillSkips           = 4
+
+	// maxDetachedPluginUnits bounds how many post-native downgraded units
+	// (syntax-only AST frames or single-anchor typed-plugin tails) may stay queued
+	// behind slower JS plugin IPC on top of maxPrograms, keeping Node's 6-worker
+	// / 7-window dispatch pipeline saturated while memory stays within memBudget.
+	maxDetachedPluginUnits = 3
 
 	// defaultProgramMemoryBudget bounds the sum of resident Program memory
 	// weights (expressed in file-equivalent units) so small subprojects run
-	// 4-way concurrently, ~800-file apps pair with lightweight packages,
-	// and >=1,300-file projects run solo at the front of the LPT schedule.
+	// 4-way natively (plus up to 3 post-native plugin tails within budget),
+	// ~800-file apps pair with lightweight packages, and >=1,300-file projects
+	// run solo at the front of the LPT schedule.
 	defaultProgramMemoryBudget = 1650
 
 	// Weight model constants in file-equivalent units (~1 MiB per unit on
@@ -281,6 +295,7 @@ type scheduledProgramTask struct {
 	index    int
 	estimate int
 	weight   int
+	thinRoot bool
 	skipped  int
 }
 
@@ -293,9 +308,11 @@ type programAdmission struct {
 	changed     chan struct{}
 	limit       int
 	maxPrograms int
+	maxBuilding int
 	memBudget   int
 	shards      int
 	programs    int
+	building    int
 	activeUnits int
 	memUsed     int
 }
@@ -306,6 +323,7 @@ type programReservation struct {
 	retained     int  // minimum capacity until close, protected by admission.mu
 	memWeight    int  // protected by admission.mu
 	holdsProgram bool // protected by admission.mu
+	building     bool // protected by admission.mu
 }
 
 func newProgramAdmission(limit int, maxPrograms int, memBudget int) *programAdmission {
@@ -315,6 +333,14 @@ func newProgramAdmission(limit int, maxPrograms int, memBudget int) *programAdmi
 		memBudget:   memBudget,
 		changed:     make(chan struct{}, 1),
 	}
+}
+
+func newProgramAdmissionWithBuildCap(limit int, maxPrograms int, maxBuilding int, memBudget int) *programAdmission {
+	admission := newProgramAdmission(limit, maxPrograms, memBudget)
+	if maxBuilding > 0 {
+		admission.maxBuilding = maxBuilding
+	}
+	return admission
 }
 
 func runWithWeightedProgramAdmission(
@@ -336,6 +362,15 @@ func (a *programAdmission) run(
 	weights []int,
 	run func(int, *programReservation),
 ) {
+	a.runWithThinRoots(estimates, weights, nil, run)
+}
+
+func (a *programAdmission) runWithThinRoots(
+	estimates []int,
+	weights []int,
+	thinRoots []bool,
+	run func(int, *programReservation),
+) {
 	if len(estimates) == 0 {
 		return
 	}
@@ -345,10 +380,12 @@ func (a *programAdmission) run(
 		if index < len(weights) {
 			weight = max(0, weights[index])
 		}
+		thinRoot := index < len(thinRoots) && thinRoots[index]
 		pending[index] = scheduledProgramTask{
 			index:    index,
 			estimate: max(0, estimate),
 			weight:   weight,
+			thinRoot: thinRoot,
 		}
 	}
 	// Schedule heaviest units first (LPT) whenever memory budgeting is active
@@ -382,17 +419,24 @@ func (a *programAdmission) run(
 	panics.rethrow()
 }
 
-func (a *programAdmission) canFitLocked(weight int) bool {
+func (a *programAdmission) canFitLocked(weight int, thinRoot bool) bool {
+	needsBuildSlot := a.maxBuilding > 0 && thinRoot
 	return a.activeUnits == 0 || (a.shards < a.limit &&
 		a.programs < a.maxPrograms &&
+		(!needsBuildSlot || a.building < a.maxBuilding) &&
+		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
 		(a.memBudget <= 0 || a.memUsed+weight <= a.memBudget))
 }
 
-func (a *programAdmission) reserveLocked(estimate int, weight int) *programReservation {
+func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool) *programReservation {
 	// Always admit at least one unit when completely empty, including one
 	// larger than the shard or memory budget, guaranteeing forward progress.
+	tracksBuild := a.maxBuilding > 0 && thinRoot
 	a.shards += estimate
 	a.programs++
+	if tracksBuild {
+		a.building++
+	}
 	a.activeUnits++
 	a.memUsed += weight
 	return &programReservation{
@@ -400,34 +444,39 @@ func (a *programAdmission) reserveLocked(estimate int, weight int) *programReser
 		remaining:    estimate,
 		memWeight:    weight,
 		holdsProgram: true,
+		building:     tracksBuild,
 	}
 }
 
 func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (int, *programReservation, bool) {
 	queue := *pending
 	head := queue[0]
-	if a.canFitLocked(head.weight) {
+	if a.canFitLocked(head.weight, head.thinRoot) {
 		*pending = queue[1:]
-		return head.index, a.reserveLocked(head.estimate, head.weight), true
+		return head.index, a.reserveLocked(head.estimate, head.weight, head.thinRoot), true
 	}
 	// Non-blocking backfill: search for a lighter unit only when shard and
-	// Program slots are open and head is waiting for memory headroom (neither
-	// oversized beyond memBudget nor at its bounded skip limit).
+	// Program slots are open and head is waiting for memory headroom (or when no
+	// active Program remains while an earlier oversized unit finishes its
+	// detached plugin tail) within head's bounded skip limit.
 	headOversized := a.memBudget > 0 && head.weight > a.memBudget
-	if !headOversized &&
-		head.skipped < a.maxPrograms &&
+	if (!headOversized || a.programs == 0) &&
+		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
 		a.shards < a.limit &&
 		a.programs < a.maxPrograms &&
+		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
 		a.memBudget > 0 {
 		remainingBudget := a.memBudget - a.memUsed
 		j := 1 + sort.Search(len(queue)-1, func(k int) bool {
 			return queue[1+k].weight <= remainingBudget
 		})
-		if j < len(queue) && a.canFitLocked(queue[j].weight) {
-			chosen := queue[j]
-			queue[0].skipped++
-			*pending = slices.Delete(queue, j, j+1)
-			return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight), true
+		for ; j < len(queue); j++ {
+			if a.canFitLocked(queue[j].weight, queue[j].thinRoot) {
+				chosen := queue[j]
+				queue[0].skipped++
+				*pending = slices.Delete(queue, j, j+1)
+				return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight, chosen.thinRoot), true
+			}
 		}
 	}
 	return 0, nil, false
@@ -516,10 +565,36 @@ func (r *programReservation) retainUntilClose(work int) {
 	}
 }
 
-// downgradeAfterNative releases the active Program slot and excess checker
-// shards/memory once pre-native diagnostics and native lint have joined and
-// dropped the Program/checker heap, leaving only syntax-only plugin AST inputs
-// in flight.
+// finishBuild releases the reservation's in-flight Acquire build slot and
+// reconciles memWeight upward when the constructed Program resolved a larger
+// transitive source graph than pre-load RootFileCount predicted.
+func (r *programReservation) finishBuild(actualWeight int) {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	woke := false
+	if r.building {
+		r.building = false
+		a.building--
+		woke = true
+	}
+	if r.holdsProgram && actualWeight > r.memWeight {
+		a.memUsed += actualWeight - r.memWeight
+		r.memWeight = actualWeight
+	}
+	if woke {
+		a.notify()
+	}
+}
+
+// downgradeAfterNative releases the active Program compute slot and excess
+// checker shards/memory once pre-native diagnostics and native lint have joined,
+// leaving only plugin dispatch (syntax-only AST frames or a single-anchor typed
+// session whose full multi-checker Program weight remains accounted) in flight
+// under activeUnits and memBudget bounds.
 func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWeight int) {
 	if r == nil {
 		return
@@ -529,6 +604,10 @@ func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWe
 	defer a.mu.Unlock()
 	if !r.holdsProgram {
 		return
+	}
+	if r.building {
+		r.building = false
+		a.building--
 	}
 	r.holdsProgram = false
 	a.programs--
@@ -551,6 +630,10 @@ func (r *programReservation) close() {
 	defer a.mu.Unlock()
 	a.shards -= r.remaining
 	a.memUsed -= r.memWeight
+	if r.building {
+		r.building = false
+		a.building--
+	}
 	if r.holdsProgram {
 		r.holdsProgram = false
 		a.programs--
