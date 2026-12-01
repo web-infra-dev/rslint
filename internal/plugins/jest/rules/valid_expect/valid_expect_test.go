@@ -2291,9 +2291,19 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
-			// Switching onto a `@deprecated` overload must be rejected even when the call discards its return value.
+			// Switching onto a `@deprecated` overload must be rejected even when the call discards its return value,
+			// while moving OFF a `@deprecated` sync overload onto a supported async overload must keep autofixing.
 			{
 				Code: "interface Ticket<Mode> { id: number }\n/** @deprecated Use testAsync for asynchronous callbacks. */\ndeclare function test(title: string, cb: () => Promise<void>): Ticket<'legacy'>;\ndeclare function test(title: string, cb: () => void): Ticket<'current'>;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "declare function test(title: string, cb: () => Promise<void>): void;\n/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Output: []string{
+					"declare function test(title: string, cb: () => Promise<void>): void;\n/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
@@ -3658,6 +3668,24 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			wantHasFix:   true,
 		},
 		{
+			name:         "jest-source-only-declare-global-import-equals-shadows-local-base.ts",
+			code:         `import { expect } from '@jest/globals'; interface Hooks { readonly label?: string } declare namespace Harness { interface Browser { test(name: string, cb: () => Promise<void>): number; test(name: string, cb: () => void): string } } declare global { export import Hooks = Harness.Browser; interface Window extends Hooks {} } const id: string = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-exported-interface-base-stays-guarded.ts",
+			code:         `import { expect } from '@jest/globals'; export interface Hooks { readonly label?: string } declare global { interface Window extends Hooks {} } const id: string = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-export-type-interface-base-stays-guarded.ts",
+			code:         `import { expect } from '@jest/globals'; interface Hooks { readonly label?: string } export type { Hooks }; declare global { interface Window extends Hooks {} } const id: string = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
 			name:         "jest-source-only-script-ambient-module-nested-global-jest-it.ts",
 			code:         `declare module 'some-pkg' { global { namespace jest { interface It { (title: string, cb: () => Promise<void>): number; (title: string, cb: () => void): string } } } } const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
 			wantDiagSize: 1,
@@ -4099,14 +4127,16 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		}
 	}
 
-	// Source-only scaling: 24 `NodeJS.Require` overloads with 7 adjacent template
-	// placeholders must complete quickly via DP memoization without backtracking blowup.
+	// Source-only scaling: 64 `NodeJS.Require` overloads with 10 adjacent template
+	// placeholders (9 wildcards + final `${number}`) must complete in a few
+	// milliseconds via DP memoization; without memoization this workload explores
+	// tens of millions of backtracking splits and blows past the 200ms bound.
 	var templateOverloads strings.Builder
 	templateOverloads.WriteString("import { createRequire } from 'node:module';\n")
 	templateOverloads.WriteString("type AssetPrefix = string;\n")
 	templateOverloads.WriteString("declare global {\n  namespace NodeJS {\n    interface Require {\n")
-	for i := range 24 {
-		fmt.Fprintf(&templateOverloads, "      (id: `${AssetPrefix}${string}${string}${string}${string}${string}${number}`): { v: %d };\n", i)
+	for i := range 64 {
+		fmt.Fprintf(&templateOverloads, "      (id: `${AssetPrefix}${string}${string}${string}${string}${string}${string}${string}${string}${number}`): { v: %d };\n", i)
 	}
 	templateOverloads.WriteString("    }\n  }\n}\n")
 	templateOverloads.WriteString("const require = createRequire(import.meta.url);\n")
@@ -4155,10 +4185,76 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("source-only template scaling RunLinter: %v", err)
 	}
-	if elapsed := time.Since(tplStart); elapsed > 500*time.Millisecond {
-		t.Fatalf("jest-source-only-adjacent-template-placeholders took %v; expected memoized sub-millisecond scan", elapsed)
+	if elapsed := time.Since(tplStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("jest-source-only-adjacent-template-placeholders took %v; expected memoized scan under 200ms", elapsed)
 	}
 	if len(tplDiags) != 1 || len(tplDiags[0].Fixes()) == 0 {
 		t.Fatalf("jest-source-only-adjacent-template-placeholders got %d diagnostics (fixes=%v); want 1 fixable diagnostic", len(tplDiags), len(tplDiags) > 0 && len(tplDiags[0].Fixes()) > 0)
+	}
+
+	// Source-only scaling: 2,048 local base interfaces extended by `Window`
+	// must index module-private interfaces once in O(N) rather than rescanning
+	// top-level declarations for every base.
+	var localBases strings.Builder
+	localBases.WriteString("import { expect } from '@jest/globals';\n")
+	for i := range 2048 {
+		fmt.Fprintf(&localBases, "interface LocalBase%d { readonly f%d?: number }\n", i, i)
+	}
+	localBases.WriteString("declare global {\n  interface Window extends ")
+	for i := range 2048 {
+		if i > 0 {
+			localBases.WriteString(", ")
+		}
+		fmt.Fprintf(&localBases, "LocalBase%d", i)
+	}
+	localBases.WriteString(" {}\n}\nwindow.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
+	basesScalingFile := tspath.ResolvePath(root.Dir, "jest-source-only-window-2048-local-bases.ts")
+	basesScalingFS := utils.NewOverlayVFS(root.FS, map[string]string{basesScalingFile: localBases.String()})
+	basesScalingHost := utils.CreateCompilerHost(root.Dir, basesScalingFS)
+	basesSourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{basesScalingFile},
+		Host:            basesScalingHost,
+		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("source-only local bases scaling NewFromRoots: %v", err)
+	}
+	basesLintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{basesSourceProgram},
+		TargetsByProgram: [][]string{{basesScalingFile}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     valid_expect.ValidExpectRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return valid_expect.ValidExpectRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("source-only local bases scaling PrepareLintPlan: %v", err)
+	}
+	var basesDiags []rule.RuleDiagnostic
+	basesStart := time.Now()
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       basesLintPlan,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				basesDiags = append(basesDiags, d)
+			},
+		},
+	}); err != nil {
+		t.Fatalf("source-only local bases scaling RunLinter: %v", err)
+	}
+	if elapsed := time.Since(basesStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("jest-source-only-window-2048-local-bases took %v; expected single-pass O(N) scan under 200ms", elapsed)
+	}
+	if len(basesDiags) != 1 || len(basesDiags[0].Fixes()) == 0 {
+		t.Fatalf("jest-source-only-window-2048-local-bases got %d diagnostics (fixes=%v); want 1 fixable diagnostic", len(basesDiags), len(basesDiags) > 0 && len(basesDiags[0].Fixes()) > 0)
 	}
 }
