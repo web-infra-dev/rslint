@@ -1,8 +1,11 @@
 package linter
 
 import (
+	"cmp"
 	"errors"
 	"runtime"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -139,22 +142,34 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			// notifications to the native shards instead of admitting twice.
 			runProgram(0, e.options.reservation)
 		} else {
-			budget := runtime.GOMAXPROCS(0)
-			needsAdmission := len(e.programs) > budget
-			var estimates []int
-			if !e.options.SingleThreaded && len(e.programs) > 1 && (needsAdmission || (e.completePrograms && e.typeCheck)) {
+			budget := max(1, runtime.GOMAXPROCS(0))
+			maxPrograms := min(budget, maxAdmittedPrograms)
+			var estimates, weights []int
+			needsAdmission := false
+			if !e.options.SingleThreaded && len(e.programs) > 1 {
 				estimates = make([]int, len(e.programs))
-				total, typeCheckWork := 0, 0
+				weights = make([]int, len(e.programs))
+				totalShards, totalWeight := 0, 0
 				for index, task := range e.programs {
 					preceding := e.typeCheckWork(task.program)
 					estimates[index] = max(estimateProgramLintShards(task, budget), preceding)
-					total += estimates[index]
-					typeCheckWork += preceding
+					weights[index] = e.estimateProgramMemoryWeight(task)
+					totalShards += estimates[index]
+					totalWeight += weights[index]
 				}
-				needsAdmission = needsAdmission || (typeCheckWork > 0 && total > budget)
+				needsAdmission = len(e.programs) > maxPrograms ||
+					totalShards > budget ||
+					totalWeight > defaultProgramMemoryBudget
 			}
-			if !e.options.SingleThreaded && len(e.programs) > 1 && needsAdmission {
-				runWithProgramAdmission(estimates, budget, runProgram)
+			if !e.options.SingleThreaded && needsAdmission {
+				runWithWeightedProgramAdmission(
+					estimates,
+					weights,
+					budget,
+					maxPrograms,
+					defaultProgramMemoryBudget,
+					runProgram,
+				)
 			} else {
 				work := newLintWorkGroup(e.options.SingleThreaded)
 				for index := range e.programs {
@@ -211,29 +226,147 @@ func programCheckerHint(source *program.Program) int {
 	return checkers
 }
 
-// programAdmission reserves unfinished shards before a Program can create
-// checkers. One dispatcher waits for capacity; workers only notify it, so the
-// number of Program goroutines is bounded without waking a queue of waiters.
+const (
+	// maxAdmittedPrograms caps resident Programs live at once so high-core
+	// machines can saturate cores on ordinary packages (up to 4 x 4 = 16
+	// checkers) without multiplying dozens of concurrent AST/checker heaps.
+	maxAdmittedPrograms = 4
+
+	// defaultProgramMemoryBudget bounds the sum of resident Program memory
+	// weights (expressed in file-equivalent units) so small subprojects run
+	// 4-way concurrently, ~800-file apps pair with lightweight packages,
+	// and >=1,300-file projects run solo at the front of the LPT schedule.
+	defaultProgramMemoryBudget = 1650
+
+	// Weight model constants in file-equivalent units (~1 MiB per unit on
+	// typical TypeScript graphs):
+	typedProgramBaseWeight  = 150 // bundled lib.d.ts, @types/*, and first checker
+	maxExtraCheckerWeight   = 80  // per additional checker in a medium/large Program
+	minExtraCheckerWeight   = 35  // per additional checker in a small Program
+	untypedProgramMinWeight = 60  // minimum floor for checker-free AST batches
+)
+
+// estimateProgramMemoryWeight estimates a Program's relative resident heap cost
+// from its root/target counts and active checker pool. Extra checker caches
+// scale with project size so micro-packages are not penalized with large-project
+// checker relation-table overhead.
+func estimateProgramMemoryWeight(typed bool, rootFileCount, targetCount, checkerCount int) int {
+	files := max(rootFileCount, targetCount)
+	if !typed {
+		return max(untypedProgramMinWeight, (files+1)/2)
+	}
+	extraCheckers := max(0, checkerCount-1)
+	perExtraChecker := min(maxExtraCheckerWeight, max(minExtraCheckerWeight, files/2))
+	return typedProgramBaseWeight + files + extraCheckers*perExtraChecker
+}
+
+// loadedProgramWeightFiles counts non-default-library SourceFiles in an already
+// constructed Program so transitive imports and external @types/* packages are
+// priced accurately without double-counting bundled lib.*.d.ts on top of
+// typedProgramBaseWeight.
+func loadedProgramWeightFiles(prog *program.Program) int {
+	return prog.NonDefaultLibrarySourceFileCount()
+}
+
+func (e *lintExecution) estimateProgramMemoryWeight(plan *programLintPlan) int {
+	typed := plan.program.CanProvideProgramDiagnostics()
+	checkers := 0
+	if typed {
+		checkers = programCheckerHint(plan.program)
+	}
+	return estimateProgramMemoryWeight(typed, loadedProgramWeightFiles(plan.program), len(plan.files), checkers)
+}
+
+type scheduledProgramTask struct {
+	index    int
+	estimate int
+	weight   int
+	skipped  int
+}
+
+// programAdmission reserves unfinished shards and resident memory weight before
+// a Program can construct or create checkers. One dispatcher schedules pending
+// units in LPT (heaviest-first) order with bounded non-blocking backfill;
+// workers only notify it, so Program goroutines stay bounded without waiter queues.
 type programAdmission struct {
-	mu       sync.Mutex
-	changed  chan struct{}
-	limit    int
-	shards   int
-	programs int
+	mu          sync.Mutex
+	changed     chan struct{}
+	limit       int
+	maxPrograms int
+	memBudget   int
+	shards      int
+	programs    int
+	activeUnits int
+	memUsed     int
 }
 
 type programReservation struct {
-	admission *programAdmission
-	remaining int // protected by admission.mu
-	retained  int // minimum capacity until close, protected by admission.mu
+	admission    *programAdmission
+	remaining    int  // protected by admission.mu
+	retained     int  // minimum capacity until close, protected by admission.mu
+	memWeight    int  // protected by admission.mu
+	holdsProgram bool // protected by admission.mu
 }
 
-func runWithProgramAdmission(estimates []int, limit int, run func(int, *programReservation)) {
-	admission := &programAdmission{limit: limit, changed: make(chan struct{}, 1)}
+func newProgramAdmission(limit int, maxPrograms int, memBudget int) *programAdmission {
+	return &programAdmission{
+		limit:       max(1, limit),
+		maxPrograms: max(1, maxPrograms),
+		memBudget:   memBudget,
+		changed:     make(chan struct{}, 1),
+	}
+}
+
+func runWithWeightedProgramAdmission(
+	estimates []int,
+	weights []int,
+	limit int,
+	maxPrograms int,
+	memBudget int,
+	run func(int, *programReservation),
+) {
+	if len(estimates) == 0 {
+		return
+	}
+	newProgramAdmission(limit, maxPrograms, memBudget).run(estimates, weights, run)
+}
+
+func (a *programAdmission) run(
+	estimates []int,
+	weights []int,
+	run func(int, *programReservation),
+) {
+	if len(estimates) == 0 {
+		return
+	}
+	pending := make([]scheduledProgramTask, len(estimates))
+	for index, estimate := range estimates {
+		weight := 0
+		if index < len(weights) {
+			weight = max(0, weights[index])
+		}
+		pending[index] = scheduledProgramTask{
+			index:    index,
+			estimate: max(0, estimate),
+			weight:   weight,
+		}
+	}
+	// Schedule heaviest units first (LPT) whenever memory budgeting is active
+	// so multi-thousand-file projects start immediately instead of straggling
+	// at the tail; equal weights preserve declaration order, and queue[1:] is
+	// guaranteed non-increasing in weight for O(log N) backfill search.
+	if len(weights) > 0 && a.memBudget > 0 {
+		slices.SortStableFunc(pending, func(left, right scheduledProgramTask) int {
+			return cmp.Compare(right.weight, left.weight)
+		})
+	}
 	var workers sync.WaitGroup
 	var panics workerPanic
-	for index, estimate := range estimates {
-		reservation := admission.acquire(estimate)
+	for len(pending) > 0 {
+		if panics.aborted.Load() {
+			break
+		}
+		index, reservation := a.acquireNext(&pending)
 		if panics.aborted.Load() {
 			reservation.close()
 			break
@@ -249,18 +382,65 @@ func runWithProgramAdmission(estimates []int, limit int, run func(int, *programR
 	panics.rethrow()
 }
 
-func (a *programAdmission) acquire(estimate int) *programReservation {
+func (a *programAdmission) canFitLocked(weight int) bool {
+	return a.activeUnits == 0 || (a.shards < a.limit &&
+		a.programs < a.maxPrograms &&
+		(a.memBudget <= 0 || a.memUsed+weight <= a.memBudget))
+}
+
+func (a *programAdmission) reserveLocked(estimate int, weight int) *programReservation {
+	// Always admit at least one unit when completely empty, including one
+	// larger than the shard or memory budget, guaranteeing forward progress.
+	a.shards += estimate
+	a.programs++
+	a.activeUnits++
+	a.memUsed += weight
+	return &programReservation{
+		admission:    a,
+		remaining:    estimate,
+		memWeight:    weight,
+		holdsProgram: true,
+	}
+}
+
+func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (int, *programReservation, bool) {
+	queue := *pending
+	head := queue[0]
+	if a.canFitLocked(head.weight) {
+		*pending = queue[1:]
+		return head.index, a.reserveLocked(head.estimate, head.weight), true
+	}
+	// Non-blocking backfill: search for a lighter unit only when shard and
+	// Program slots are open and head is waiting for memory headroom (neither
+	// oversized beyond memBudget nor at its bounded skip limit).
+	headOversized := a.memBudget > 0 && head.weight > a.memBudget
+	if !headOversized &&
+		head.skipped < a.maxPrograms &&
+		a.shards < a.limit &&
+		a.programs < a.maxPrograms &&
+		a.memBudget > 0 {
+		remainingBudget := a.memBudget - a.memUsed
+		j := 1 + sort.Search(len(queue)-1, func(k int) bool {
+			return queue[1+k].weight <= remainingBudget
+		})
+		if j < len(queue) && a.canFitLocked(queue[j].weight) {
+			chosen := queue[j]
+			queue[0].skipped++
+			*pending = slices.Delete(queue, j, j+1)
+			return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight), true
+		}
+	}
+	return 0, nil, false
+}
+
+func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *programReservation) {
 	for {
 		a.mu.Lock()
-		if a.shards < a.limit && a.programs < a.limit {
-			// Admit a whole Program, including one larger than the budget.
-			// This preserves its checker parallelism and guarantees progress.
-			a.shards += estimate
-			a.programs++
-			a.mu.Unlock()
-			return &programReservation{admission: a, remaining: estimate}
-		}
+		index, res, ok := a.selectNextLocked(pending)
 		a.mu.Unlock()
+		if ok {
+			return index, res
+		}
 		<-a.changed
 	}
 }
@@ -323,7 +503,7 @@ func (r *programReservation) ensureAtLeast(work int) {
 // The initial estimate includes this hint before admission; native progress
 // returns only capacity above it. A nil reservation keeps direct execution.
 func (r *programReservation) retainUntilClose(work int) {
-	if r == nil || work == 0 {
+	if r == nil || work <= 0 {
 		return
 	}
 	a := r.admission
@@ -336,15 +516,46 @@ func (r *programReservation) retainUntilClose(work int) {
 	}
 }
 
+// downgradeAfterNative releases the active Program slot and excess checker
+// shards/memory once pre-native diagnostics and native lint have joined and
+// dropped the Program/checker heap, leaving only syntax-only plugin AST inputs
+// in flight.
+func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWeight int) {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !r.holdsProgram {
+		return
+	}
+	r.holdsProgram = false
+	a.programs--
+	retainedShards = max(0, min(retainedShards, r.remaining))
+	a.shards -= r.remaining - retainedShards
+	r.remaining = retainedShards
+	r.retained = retainedShards
+	retainedWeight = max(0, min(retainedWeight, r.memWeight))
+	a.memUsed -= r.memWeight - retainedWeight
+	r.memWeight = retainedWeight
+	a.notify()
+}
+
 // close runs after the admitted Program work and any retained consumers join.
-// It returns retained capacity and work skipped by an abnormal exit, and only
-// then releases the Program slot.
+// It returns retained capacity, resident memory weight, and work skipped by an
+// abnormal exit, and only then releases the unit and any active Program slot.
 func (r *programReservation) close() {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.shards -= r.remaining
-	a.programs--
+	a.memUsed -= r.memWeight
+	if r.holdsProgram {
+		r.holdsProgram = false
+		a.programs--
+	}
+	a.activeUnits--
 	a.notify()
 }
 

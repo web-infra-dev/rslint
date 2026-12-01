@@ -5181,3 +5181,64 @@ func TestProgramLoadsAllDeclaredWithoutLintTargets(t *testing.T) {
 		t.Fatalf("declared Programs lost type-check coverage: %+v", diagnostics)
 	}
 }
+
+func TestProgramLoadsRootFileCountAndSnapshotRelease(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	writeProgramTestFiles(t, dir, map[string]string{
+		"a.json": `{"files":["a.ts"]}`,
+		"b.json": `{"files":["b.ts"]}`,
+		"c.json": `{"files":["c.ts"]}`,
+		"a.ts":   "export const a = 1;",
+		"b.ts":   "export const b = 2;",
+		"c.ts":   "export const c = 3;",
+	})
+	fsys := bundled.WrapFS(osvfs.FS())
+	config := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+		ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{"a.json", "b.json", "c.json"}},
+	}}}
+	session := NewSession(fsys)
+	loads, err := session.PlanLoads(ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{dir: config},
+		Scope:   AllDeclared,
+	}, dir, false)
+	if err != nil || len(loads) != 3 {
+		t.Fatalf("loads=%d, error=%v", len(loads), err)
+	}
+	for index, load := range loads {
+		if load.Options == nil || load.Options.Checkers != nil {
+			t.Fatalf("load %d mutated authored CompilerOptions.Checkers: %+v", index, load.Options)
+		}
+		if load.RootFileCount != 1 {
+			t.Fatalf("load %d RootFileCount = %d, want 1", index, load.RootFileCount)
+		}
+		binding, err := load.Load()
+		if err != nil || len(binding.Programs) != 1 {
+			t.Fatalf("load %d error=%v, programs=%d", index, err, len(binding.Programs))
+		}
+		if got := binding.Programs[0].Options().Checkers; got != nil {
+			t.Fatalf("load %d mutated constructed Program Checkers = %v, want nil (compiler default)", index, got)
+		}
+	}
+
+	// Completing PlanLoads drops construction caches while preserving the
+	// Session's frozen source snapshots for subsequent builds on the same Session;
+	// explicit InvalidateSourceSnapshots advances to the next source generation.
+	if err := os.WriteFile(tspath.ResolvePath(dir, "a.ts"), []byte("export const a = 42;"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := session.BuildProjects(ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{dir: config},
+		Scope:   AllDeclared,
+	})
+	if err != nil || len(rebuilt.Programs()) != 3 {
+		t.Fatalf("rebuilt=%d, error=%v", len(rebuilt.Programs()), err)
+	}
+	if sf := rebuilt.Programs()[0].GetSourceFile(tspath.ResolvePath(dir, "a.ts")); sf == nil || sf.Text() != "export const a = 1;" {
+		t.Fatalf("Session reuse read mutated disk instead of frozen snapshot: %v", sf)
+	}
+	session.InvalidateSourceSnapshots()
+	text, ok := session.context.parseCache.ReadSourceText(session.context.compilerFS(), tspath.ResolvePath(dir, "a.ts"))
+	if !ok || text != "export const a = 42;" {
+		t.Fatalf("InvalidateSourceSnapshots did not advance source snapshot: ok=%t text=%q", ok, text)
+	}
+}

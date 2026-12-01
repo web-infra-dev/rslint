@@ -1,16 +1,21 @@
 package linter
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -959,5 +964,547 @@ func TestDynamicProgramAdmissionJoinsAbnormalWorkers(t *testing.T) {
 				t.Fatal("abnormal worker stranded the dispatcher")
 			}
 		})
+	}
+}
+
+func runWithProgramAdmission(estimates []int, limit int, run func(int, *programReservation)) {
+	runWithWeightedProgramAdmission(estimates, nil, limit, limit, 0, run)
+}
+
+func TestWeightedProgramAdmissionRespectsMemoryBudgetAndCloseLifetime(t *testing.T) {
+	t.Run("holds memory weight until close even after shards finish", func(t *testing.T) {
+		releaseFirst := make(chan struct{})
+		unblockFirst := sync.OnceFunc(func() { close(releaseFirst) })
+		firstDoneShards := make(chan struct{})
+		secondEntered := make(chan struct{}, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockFirst()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		var active, peak atomic.Int32
+		go func() {
+			defer close(finished)
+			runWithWeightedProgramAdmission(
+				[]int{2, 1},
+				[]int{1000, 900},
+				8,
+				4,
+				1700,
+				func(index int, reservation *programReservation) {
+					current := active.Add(1)
+					updateProgramAdmissionPeak(&peak, current)
+					defer active.Add(-1)
+					if index == 0 {
+						reservation.ready(2)
+						reservation.done()
+						reservation.done() // CPU shards returned, but Program heap is still resident.
+						close(firstDoneShards)
+						<-releaseFirst
+						return
+					}
+					secondEntered <- struct{}{}
+				},
+			)
+		}()
+
+		select {
+		case <-firstDoneShards:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first Program did not finish its shards")
+		}
+		select {
+		case <-secondEntered:
+			t.Fatal("second Program entered while combined memory weight exceeded budget")
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockFirst()
+		select {
+		case <-secondEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("second Program did not enter after first Program closed")
+		}
+		joinProgramAdmissionTestWorker(t, finished)
+		if peak.Load() != 1 {
+			t.Fatalf("peak concurrent Programs = %d, want 1", peak.Load())
+		}
+	})
+
+	t.Run("LPT prioritizes oversized Program first and runs it solo", func(t *testing.T) {
+		var order []int
+		var mu sync.Mutex
+		var active, oversizedPeak atomic.Int32
+		runWithWeightedProgramAdmission(
+			[]int{1, 8, 1, 1},
+			[]int{500, defaultProgramMemoryBudget + 1000, 500, 500},
+			4,
+			maxAdmittedPrograms,
+			defaultProgramMemoryBudget,
+			func(index int, _ *programReservation) {
+				current := active.Add(1)
+				defer active.Add(-1)
+				if index == 1 {
+					updateProgramAdmissionPeak(&oversizedPeak, current)
+					time.Sleep(15 * time.Millisecond)
+					updateProgramAdmissionPeak(&oversizedPeak, active.Load())
+				}
+				mu.Lock()
+				order = append(order, index)
+				mu.Unlock()
+			},
+		)
+		if len(order) != 4 || order[0] != 1 {
+			t.Fatalf("execution order = %v, want oversized Program 1 scheduled first under LPT", order)
+		}
+		if oversizedPeak.Load() != 1 {
+			t.Fatalf("concurrent Programs during oversized Program = %d, want 1", oversizedPeak.Load())
+		}
+	})
+
+	t.Run("LPT backfills lightweight units alongside an in-flight large Program without starving next large Program", func(t *testing.T) {
+		largeStarted := make(chan struct{})
+		releaseLarge := make(chan struct{})
+		unblockLarge := sync.OnceFunc(func() { close(releaseLarge) })
+		backfilled := make(chan int, 6)
+		secondLargeEntered := make(chan struct{}, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockLarge()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		// Inputs: 2 large units (1200) and 6 lightweight units (300) under
+		// maxPrograms=4, budget=1600. Index 1 (1200) starts first; index 2 (1200)
+		// waits at queue head. At most maxPrograms (4) lightweight units may skip
+		// ahead of index 2 before the starvation cap halts further backfill.
+		go func() {
+			defer close(finished)
+			runWithWeightedProgramAdmission(
+				[]int{1, 2, 2, 1, 1, 1, 1, 1},
+				[]int{300, 1200, 1200, 300, 300, 300, 300, 300},
+				8,
+				4,
+				1600,
+				func(index int, _ *programReservation) {
+					switch index {
+					case 1:
+						close(largeStarted)
+						<-releaseLarge
+					case 2:
+						secondLargeEntered <- struct{}{}
+					default:
+						backfilled <- index
+					}
+				},
+			)
+		}()
+
+		select {
+		case <-largeStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("heaviest Program did not start first")
+		}
+		for range 4 {
+			select {
+			case <-backfilled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("4 lightweight Programs did not backfill alongside in-flight large Program")
+			}
+		}
+		// The 5th and 6th lightweight units must NOT skip ahead once head.skipped == 4.
+		select {
+		case extra := <-backfilled:
+			t.Fatalf("lightweight unit %d bypassed starvation cap (head.skipped >= maxPrograms)", extra)
+		case <-secondLargeEntered:
+			t.Fatal("second large Program entered while first large Program still held 1200/1600 budget")
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockLarge()
+		select {
+		case <-secondLargeEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("second large Program did not enter after first large Program closed")
+		}
+		for range 2 {
+			select {
+			case <-backfilled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("remaining lightweight units did not complete after second large Program")
+			}
+		}
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	t.Run("downgradeAfterNative frees Program slot while still bounding memory-exceeding follow-ups", func(t *testing.T) {
+		downgraded := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		unblockFirst := sync.OnceFunc(func() { close(releaseFirst) })
+		blockedLargeEntered := make(chan struct{}, 1)
+		lightBackfilled := make(chan struct{}, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockFirst()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		// Under LPT: index 0 (1980) runs first and downgrades to weight 60
+		// (releasing its Program slot while activeUnits remains 1). Index 1
+		// (1960) exceeds remaining budget (60 + 1960 > 2000) and must NOT bypass
+		// memBudget via activeUnits==0, whereas index 2 (900) backfills
+		// immediately (60 + 900 <= 2000).
+		go func() {
+			defer close(finished)
+			runWithWeightedProgramAdmission(
+				[]int{4, 4, 2},
+				[]int{1980, 1960, 900},
+				8,
+				1, // maxPrograms=1: follow-up Program can only enter because index 0 downgraded.
+				2000,
+				func(index int, reservation *programReservation) {
+					switch index {
+					case 0:
+						reservation.retainUntilClose(4)
+						reservation.ready(4)
+						reservation.downgradeAfterNative(1, 60)
+						close(downgraded)
+						<-releaseFirst
+					case 1:
+						blockedLargeEntered <- struct{}{}
+					case 2:
+						lightBackfilled <- struct{}{}
+					}
+				},
+			)
+		}()
+
+		select {
+		case <-downgraded:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first unit did not downgrade")
+		}
+		select {
+		case <-lightBackfilled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("lightweight follow-up remained blocked after first unit downgraded")
+		}
+		select {
+		case <-blockedLargeEntered:
+			t.Fatal("1960-weight unit bypassed 2000 memory budget while 60-weight downgraded unit was still active")
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockFirst()
+		select {
+		case <-blockedLargeEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("1960-weight unit did not enter after downgraded unit closed")
+		}
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+}
+
+func TestRunLinterCapsConcurrentProgramsBelowHighGOMAXPROCS(t *testing.T) {
+	previousProcs := runtime.GOMAXPROCS(12)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousProcs) })
+	const programCount = maxAdmittedPrograms + 3
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	entered := make(chan struct{}, programCount)
+	var active, peak, completed atomic.Int32
+	opts, _ := programAdmissionTestOptions(t, programCount, false, func(rule.RuleContext) rule.RuleListeners {
+		current := active.Add(1)
+		updateProgramAdmissionPeak(&peak, current)
+		entered <- struct{}{}
+		<-release
+		active.Add(-1)
+		completed.Add(1)
+		return nil
+	})
+	done := make(chan programAdmissionOutcome, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		unblock()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+	go func() {
+		defer close(finished)
+		result, err := RunLinter(opts)
+		done <- programAdmissionOutcome{result: result, err: err}
+	}()
+	for range maxAdmittedPrograms {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d independent Programs did not become active", maxAdmittedPrograms)
+		}
+	}
+	select {
+	case <-entered:
+		t.Fatalf("more than %d Programs entered concurrently despite GOMAXPROCS=12", maxAdmittedPrograms)
+	case <-time.After(30 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case got := <-done:
+		if got.err != nil || got.result == nil || got.result.LintedFileCount != programCount ||
+			completed.Load() != programCount || peak.Load() != maxAdmittedPrograms || active.Load() != 0 {
+			t.Fatalf("result/error/completed/peak/active = %+v/%v/%d/%d/%d",
+				got.result, got.err, completed.Load(), peak.Load(), active.Load())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("admitted and pending Programs did not all complete")
+	}
+}
+
+type countingRealpathFS struct {
+	vfs.FS
+	target string
+	calls  *atomic.Int32
+}
+
+func (f countingRealpathFS) Realpath(path string) string {
+	if path == f.target {
+		f.calls.Add(1)
+	}
+	return f.FS.Realpath(path)
+}
+
+func TestLoadedProgramWeightCountsTransitiveSourceFiles(t *testing.T) {
+	previousProcs := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousProcs) })
+
+	const importedCount = 1400
+	baseFS := bundled.WrapFS(osvfs.FS())
+
+	// Bundled default libraries (lib.*.d.ts) must not be double-counted on top
+	// of typedProgramBaseWeight, while external .d.ts declarations ARE counted
+	// without rebuilding default-library paths per file.
+	smallVirtual := map[string]string{
+		"/virtual-small/index.ts":      "import './ext_0.js';\nimport './ext_1.js';\nexport const small = 1;",
+		"/virtual-small/ext_0.d.ts":    "export declare const e0: number;",
+		"/virtual-small/ext_1.d.ts":    "export declare const e1: string;",
+		"/virtual-small/tsconfig.json": `{"compilerOptions":{"lib":["es2022","dom","dom.iterable"]},"files":["./index.ts"]}`,
+	}
+	smallFS := utils.NewOverlayVFS(baseFS, smallVirtual)
+	smallCP, err := utils.CreateProgram(false, smallFS, "/virtual-small", "tsconfig.json", utils.CreateCompilerHost("/virtual-small", smallFS))
+	if err != nil {
+		t.Fatalf("CreateProgram small: %v", err)
+	}
+	smallProg := program.NewFromCompiler(smallCP)
+	if len(smallProg.SourceFiles()) < 6 {
+		t.Fatalf("expected bundled libs + declarations in SourceFiles, got %d", len(smallProg.SourceFiles()))
+	}
+	if got := loadedProgramWeightFiles(smallProg); got != 3 {
+		t.Fatalf("loadedProgramWeightFiles(1 root + 2 .d.ts + libs) = %d, want 3", got)
+	}
+
+	var secondRealpathCalls atomic.Int32
+	buildSingleRootLargeProgram := func(prefix string, withDiag bool) (*program.Program, string) {
+		dir := "/virtual-transitive-" + prefix
+		virtualFiles := make(map[string]string, importedCount+2)
+		var imports strings.Builder
+		for i := range importedCount {
+			dep := fmt.Sprintf("dep_%04d.ts", i)
+			content := fmt.Sprintf("export const v%d = %d;", i, i)
+			if withDiag && i == 0 {
+				content = "export const v0 = ;"
+			}
+			virtualFiles[tspath.ResolvePath(dir, dep)] = content
+			fmt.Fprintf(&imports, "import './%s';\n", strings.TrimSuffix(dep, ".ts"))
+		}
+		entryPath := tspath.ResolvePath(dir, "index.ts")
+		virtualFiles[entryPath] = imports.String() + "export const entry = 1;"
+		virtualFiles[tspath.ResolvePath(dir, "tsconfig.json")] = `{"compilerOptions":{"noLib":true},"files":["./index.ts"]}`
+
+		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+		if withDiag {
+			fsys = countingRealpathFS{
+				FS:     fsys,
+				target: tspath.ResolvePath(dir, "dep_0000.ts"),
+				calls:  &secondRealpathCalls,
+			}
+		}
+		host := utils.CreateCompilerHost(dir, fsys)
+		cp, err := utils.CreateProgramLenient(false, fsys, dir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("CreateProgramLenient: %v", err)
+		}
+		p := program.NewFromCompiler(cp)
+		if gotRoots := len(p.RootFileNames()); gotRoots != 1 {
+			t.Fatalf("RootFileNames = %d, want 1", gotRoots)
+		}
+		if gotSources := len(p.SourceFiles()); gotSources != importedCount+1 {
+			t.Fatalf("SourceFiles = %d, want %d", gotSources, importedCount+1)
+		}
+		return p, entryPath
+	}
+
+	firstProg, firstEntry := buildSingleRootLargeProgram("a", false)
+	secondProg, secondEntry := buildSingleRootLargeProgram("b", true)
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	unblockFirst := sync.OnceFunc(func() { close(releaseFirst) })
+	secondEntered := make(chan struct{}, 1)
+	var active, peak atomic.Int32
+
+	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*program.Program{firstProg, secondProg},
+		TargetsByProgram: [][]string{{firstEntry}, {secondEntry}},
+		GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name: "native/transitive-weight",
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					current := active.Add(1)
+					updateProgramAdmissionPeak(&peak, current)
+					if ctx.SourceFile.FileName() == firstEntry {
+						close(firstEntered)
+						<-releaseFirst
+					} else {
+						secondEntered <- struct{}{}
+					}
+					active.Add(-1)
+					return nil
+				},
+			}}
+		},
+	})
+
+	done := make(chan programAdmissionOutcome, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		unblockFirst()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+	go func() {
+		defer close(finished)
+		res, runErr := RunLinter(RunLinterOptions{LintPlan: plan})
+		done <- programAdmissionOutcome{result: res, err: runErr}
+	}()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Program did not start")
+	}
+	select {
+	case <-secondEntered:
+		t.Fatal("second 1,401-source-file Program ran concurrently despite exceeding memory budget")
+	case <-time.After(30 * time.Millisecond):
+	}
+	unblockFirst()
+	select {
+	case got := <-done:
+		if got.err != nil || peak.Load() != 1 {
+			t.Fatalf("err=%v peak=%d, want nil and 1", got.err, peak.Load())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunLinter did not finish")
+	}
+
+	// Exercise runTypeCheckAcrossPrograms directly: hold an exclusive checker on
+	// firstProg so its NoEmitDiagnostics blocks, and verify secondProg has not
+	// collected its dep_0000.ts syntactic diagnostic (which calls Realpath on
+	// dep_0000.ts) until firstProg's checker is released.
+	secondRealpathCalls.Store(0)
+	_, releaseFirstChecker := firstProg.TypeCheckerForFileExclusive(context.Background(), firstProg.GetSourceFile(firstEntry))
+	releaseFirstCheckerOnce := sync.OnceFunc(releaseFirstChecker)
+	tcFinished := make(chan struct{})
+	tcDone := make(chan error, 1)
+	t.Cleanup(func() {
+		releaseFirstCheckerOnce()
+		joinProgramAdmissionTestWorker(t, tcFinished)
+	})
+	go func() {
+		defer close(tcFinished)
+		_, tcErr := RunLinter(RunLinterOptions{
+			TypeCheckOnlyPrograms: []*program.Program{firstProg, secondProg},
+			TypeCheck:             true,
+		})
+		tcDone <- tcErr
+	}()
+	time.Sleep(30 * time.Millisecond)
+	if secondRealpathCalls.Load() != 0 {
+		t.Fatal("second 1,401-source-file Program ran phased type-check concurrently while first Program was blocked")
+	}
+	releaseFirstCheckerOnce()
+	select {
+	case tcErr := <-tcDone:
+		if tcErr != nil {
+			t.Fatalf("type-check RunLinter: %v", tcErr)
+		}
+		if secondRealpathCalls.Load() == 0 {
+			t.Fatal("expected secondProg diagnostic identity lookup after firstProg completed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("phased type-check RunLinter did not finish")
+	}
+}
+
+func TestWeightedProgramAdmissionSkipsBackfillScanWhenSlotsFull(t *testing.T) {
+	t.Run("program-slots-full", func(t *testing.T) {
+		admission := newProgramAdmission(16, 4, 1650)
+		var held []*programReservation
+		for range 4 {
+			held = append(held, admission.reserveLocked(1, 300))
+		}
+		defer func() {
+			for _, res := range held {
+				res.close()
+			}
+		}()
+		pending := []scheduledProgramTask{
+			{index: 4, estimate: 1, weight: 600},
+			{index: 5, estimate: 1, weight: 10},
+		}
+		if _, res, ok := admission.selectNextLocked(&pending); ok || res != nil {
+			t.Fatal("selectNextLocked admitted a backfill task while all Program slots were occupied")
+		}
+		if len(pending) != 2 || pending[0].skipped != 0 {
+			t.Fatalf("full Program slots touched queue state: len=%d skipped=%d", len(pending), pending[0].skipped)
+		}
+	})
+
+	t.Run("shard-slots-full", func(t *testing.T) {
+		admission := newProgramAdmission(4, 4, 1650)
+		held := admission.reserveLocked(4, 300)
+		defer held.close()
+
+		pending := []scheduledProgramTask{
+			{index: 1, estimate: 1, weight: 1500},
+			{index: 2, estimate: 1, weight: 10},
+		}
+		if _, res, ok := admission.selectNextLocked(&pending); ok || res != nil {
+			t.Fatal("selectNextLocked admitted a backfill task while all shard slots were occupied")
+		}
+		if len(pending) != 2 || pending[0].skipped != 0 {
+			t.Fatalf("full shard slots touched queue state: len=%d skipped=%d", len(pending), pending[0].skipped)
+		}
+	})
+}
+
+func BenchmarkWeightedProgramAdmissionSlotsFull(b *testing.B) {
+	admission := newProgramAdmission(16, 4, 1650)
+	var held []*programReservation
+	for range 4 {
+		held = append(held, admission.reserveLocked(1, 300))
+	}
+	defer func() {
+		for _, res := range held {
+			res.close()
+		}
+	}()
+	pending := make([]scheduledProgramTask, 4096)
+	for i := range pending {
+		pending[i] = scheduledProgramTask{index: i, estimate: 1, weight: 10}
+	}
+	pending[0].weight = 600
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, _, ok := admission.selectNextLocked(&pending); ok {
+			b.Fatal("unexpected admission while slots full")
+		}
 	}
 }

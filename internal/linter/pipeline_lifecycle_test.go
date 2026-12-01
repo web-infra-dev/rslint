@@ -867,6 +867,95 @@ func TestConcurrentPipelineCancelsAndJoinsPluginBeforeReleaseOnNativePanic(t *te
 }
 
 func TestPipelineAdmitsLoadingAndReclaimsBeforeNextLoad(t *testing.T) {
+	t.Run("memory-budget-gates-acquisition", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(8)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+		root := tspath.NormalizePath(t.TempDir())
+		firstPath := tspath.ResolvePath(root, "first.ts")
+		secondPath := tspath.ResolvePath(root, "second.ts")
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		unblockFirst := sync.OnceFunc(func() { close(releaseFirst) })
+		secondAcquireStarted := make(chan struct{}, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockFirst()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		loads := []GenerationLoad{
+			{
+				TargetCount:   1,
+				RootFileCount: 1400,
+				CheckerCount:  4,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return pipelineTestGeneration(t, root, firstPath, "export const first = 1;", []rule.ConfiguredRule{{
+						Name: "native/first",
+						Run: func(rule.RuleContext) rule.RuleListeners {
+							close(firstEntered)
+							<-releaseFirst
+							return nil
+						},
+					}}, nil), nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 1400,
+				CheckerCount:  4,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					secondAcquireStarted <- struct{}{}
+					return pipelineTestGeneration(t, root, secondPath, "export const second = 2;", []rule.ConfiguredRule{{
+						Name: "native/second",
+						Run:  func(rule.RuleContext) rule.RuleListeners { return nil },
+					}}, nil), nil, nil
+				},
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, err := RunPipeline(
+				context.Background(),
+				NewLintRequest(
+					pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+					ObservationPolicy{ProgramExecution: ProgramComplete},
+					nil,
+				),
+			)
+			done <- err
+		}()
+
+		select {
+		case <-firstEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first heavy load did not start")
+		}
+		// Despite GOMAXPROCS=8 and only 1 active Program, the second 1,400-root
+		// load exceeds defaultProgramMemoryBudget and must NOT enter Acquire yet.
+		select {
+		case <-secondAcquireStarted:
+			t.Fatal("second heavy load entered Acquire before first load released its memory budget")
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockFirst()
+		select {
+		case <-secondAcquireStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("second heavy load never entered Acquire after first load finished")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("RunPipeline: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("lint pipeline did not finish")
+		}
+	})
+
 	for _, mixed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mixed-%t", mixed), func(t *testing.T) {
 			previous := runtime.GOMAXPROCS(1)
@@ -1179,5 +1268,128 @@ func TestPipelineLoadsPublishSyntaxBeforeNativeReports(t *testing.T) {
 	if len(diagnostics) != 2 || diagnostics[0].Origin != rule.DiagnosticOriginTypeScript ||
 		diagnostics[0].FilePath != brokenPath || diagnostics[1].RuleName != "native/report" || diagnostics[1].FilePath != validPath {
 		t.Fatalf("later load's syntax diagnostic must precede earlier native reports: %+v", diagnostics)
+	}
+}
+
+func TestPipelineSyntaxOnlyPluginDowngradesAndReclaimsProgramBeforePluginCompletes(t *testing.T) {
+	previous := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	var firstProgram weak.Pointer[compiler.Program]
+	pluginBlocked := make(chan struct{})
+	releasePlugin := make(chan struct{})
+	unblockPlugin := sync.OnceFunc(func() { close(releasePlugin) })
+	secondAcquired := make(chan struct{}, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		unblockPlugin()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	loads := []GenerationLoad{
+		{
+			TargetCount:   1,
+			RootFileCount: 1100,
+			CheckerCount:  4,
+			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+				cp, paths := createTestProgramWithFilesAndCompilerOptions(
+					t,
+					map[string]string{"first.ts": "export const first = 1;"},
+					`{"noLib":true}`,
+				)
+				firstProgram = weak.Make(cp)
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         []*program.Program{program.NewFromCompiler(cp)},
+						TargetsByProgram: [][]string{{paths["first.ts"]}},
+						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{
+								{Name: "native/first", Run: func(rule.RuleContext) rule.RuleListeners { return nil }},
+								{Name: "plugin/first", IsEslintPluginRule: true, Severity: rule.SeverityError},
+							}
+						},
+					},
+					Plugin: &PluginGeneration{},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+				}, nil, nil
+			},
+		},
+		{
+			TargetCount:   1,
+			RootFileCount: 1000,
+			CheckerCount:  4,
+			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+				cp, paths := createTestProgramWithFilesAndCompilerOptions(
+					t,
+					map[string]string{"second.ts": "export const second = 2;"},
+					`{"noLib":true}`,
+				)
+				secondAcquired <- struct{}{}
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         []*program.Program{program.NewFromCompiler(cp)},
+						TargetsByProgram: [][]string{{paths["second.ts"]}},
+						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{{Name: "native/second", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+						},
+					},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+				}, nil, nil
+			},
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		defer close(finished)
+		_, err := RunPipeline(
+			context.Background(),
+			NewLintRequest(
+				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+				ObservationPolicy{ProgramExecution: ProgramComplete},
+				EslintPluginDispatchFunc(func(_ context.Context, request EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+					close(pluginBlocked)
+					<-releasePlugin
+					return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: request.Files[0].Path}}}, nil
+				}),
+			),
+		)
+		done <- err
+	}()
+
+	select {
+	case <-pluginBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first unit did not enter plugin dispatch")
+	}
+	// Because the first unit is request-owned (ReleaseFunc == nil) and its
+	// plugin is syntax-only, downgradeAfterNative must immediately admit the
+	// second heavy unit and allow GC to reclaim the first compiler.Program
+	// while plugin IPC is still blocked.
+	select {
+	case <-secondAcquired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second heavy load remained blocked while first unit awaited syntax-only plugin IPC")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for firstProgram.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("first compiler.Program remained reachable while awaiting syntax-only plugin IPC")
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+	unblockPlugin()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pipeline did not finish after unblocking plugin")
 	}
 }

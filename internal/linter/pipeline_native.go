@@ -34,9 +34,16 @@ type nativeObservationWork struct {
 }
 
 func (work *nativeObservationWork) close() {
+	if work == nil {
+		return
+	}
 	if work.execution != nil {
 		work.execution.close()
 	}
+	work.diagnostics = nil
+	work.files = nil
+	work.targetPath = nil
+	work.typeCheckPaths = nil
 }
 
 func prepareNativeObservation(

@@ -18,6 +18,7 @@ import (
 	configLint "github.com/web-infra-dev/rslint/internal/config/lint"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
+	lintLoader "github.com/web-infra-dev/rslint/internal/linter/loader"
 	"github.com/web-infra-dev/rslint/internal/output"
 	"github.com/web-infra-dev/rslint/internal/program/loader"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -418,7 +419,10 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	// and bind the original stable target plan again. A target can move between
 	// rslint Programs when in-memory fixes change the import graph.
 	createPrograms := func(session *loader.Session, request loader.ProjectBuildRequest) (loader.LoadResult, error) {
-		defer session.ReleaseBuildCache()
+		defer func() {
+			session.ReleaseBuildCache()
+			session.InvalidateSourceSnapshots()
+		}()
 		rebuilt, err := session.BuildProjects(request)
 		if err != nil {
 			return loader.LoadResult{}, err
@@ -539,6 +543,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			if err := activate(); err != nil {
 				return nil, nil, err
 			}
+			lintLoader.ReleaseSnapshotsWhenComplete(loads, programSession)
 			return loads, programSession.FS(), nil
 		}
 	}

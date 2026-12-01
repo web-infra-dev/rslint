@@ -487,13 +487,15 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	// selected. The stable target/config plan is reused while each source
 	// snapshot gets a fresh request-local Program generation.
 	buildBinding := func(session *loader.Session) (loader.LoadResult, error) {
+		defer func() {
+			session.ReleaseBuildCache()
+			session.InvalidateSourceSnapshots()
+		}()
 		projects, buildErr := session.BuildProjects(projectRequest)
 		if buildErr != nil {
 			return loader.LoadResult{}, buildErr
 		}
-		binding, err := session.LoadAPI(projects, targetPlan, configDirectory, false)
-		session.ReleaseBuildCache()
-		return binding, err
+		return session.LoadAPI(projects, targetPlan, configDirectory, false)
 	}
 
 	if len(pluginEntries) > 0 {
@@ -584,6 +586,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			if err != nil {
 				return nil, err
 			}
+			lintLoader.ReleaseSnapshotsWhenComplete(loads, programSession)
 			return lintLoader.GenerationLoads(loads, programSession.FS(), generationForBinding), nil
 		}
 	}

@@ -3,6 +3,7 @@ package linter
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -40,15 +41,52 @@ type typeCheckRequest struct {
 // req.Programs is a private slice transferred by lintExecution. Each slot is
 // consumed before dispatch; diagnostics, not Programs, survive the phase.
 func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiagnostic {
+	defer clear(req.Programs)
 	collected := make([][]collectedTypeCheckDiagnostic, len(req.Programs))
-	wg := newLintWorkGroup(req.SingleThreaded)
+	var indices []int
 	for i, prog := range req.Programs {
-		req.Programs[i] = nil
-		if !prog.CanProvideProgramDiagnostics() {
-			continue
+		if prog != nil && prog.CanProvideProgramDiagnostics() {
+			indices = append(indices, i)
+		} else {
+			req.Programs[i] = nil
 		}
-		programIndex := i
-		program := prog
+	}
+	if !req.SingleThreaded && len(indices) > 1 {
+		budget := max(1, runtime.GOMAXPROCS(0))
+		maxPrograms := min(budget, maxAdmittedPrograms)
+		estimates := make([]int, len(indices))
+		weights := make([]int, len(indices))
+		totalShards, totalWeight := 0, 0
+		for slot, progIndex := range indices {
+			prog := req.Programs[progIndex]
+			checkers := programCheckerHint(prog)
+			estimates[slot] = checkers
+			weights[slot] = estimateProgramMemoryWeight(true, loadedProgramWeightFiles(prog), 0, checkers)
+			totalShards += estimates[slot]
+			totalWeight += weights[slot]
+		}
+		if len(indices) > maxPrograms || totalShards > budget || totalWeight > defaultProgramMemoryBudget {
+			runWithWeightedProgramAdmission(
+				estimates,
+				weights,
+				budget,
+				maxPrograms,
+				defaultProgramMemoryBudget,
+				func(slot int, _ *programReservation) {
+					progIndex := indices[slot]
+					prog := req.Programs[progIndex]
+					req.Programs[progIndex] = nil
+					collected[progIndex] = runTypeCheckForProgram(prog, req.ProjectSources)
+				},
+			)
+			return collected
+		}
+	}
+	wg := newLintWorkGroup(req.SingleThreaded)
+	for _, progIndex := range indices {
+		programIndex := progIndex
+		program := req.Programs[programIndex]
+		req.Programs[programIndex] = nil
 		wg.Queue(func() {
 			collected[programIndex] = runTypeCheckForProgram(program, req.ProjectSources)
 		})

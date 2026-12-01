@@ -35,6 +35,7 @@ type preparedObservation struct {
 	native                *nativeObservationWork
 	plugin                pluginTask
 	lease                 *releaseLease
+	reservation           *programReservation
 	readFixText           sourceTextReader
 	targetSyntaxBlocked   bool
 	programRootIdentities []string
@@ -58,7 +59,7 @@ func prepareObservation(
 	if err != nil {
 		return preparedObservation{}, &GenerationLoadError{Err: err}
 	}
-	lease := &releaseLease{release: release}
+	lease := &releaseLease{release: release, hasOwner: release != nil}
 	if generation.Plugin != nil && policy.Plugin == pluginProgressiveAfterNative {
 		lease.releaseOnOwner = generation.Plugin.ReleaseOnOwner
 	}
@@ -134,6 +135,7 @@ func prepareObservation(
 		native:                nativeWork,
 		plugin:                pluginWork,
 		lease:                 lease,
+		reservation:           reservation,
 		targetSyntaxBlocked:   targetSyntaxBlocked,
 		programRootIdentities: generation.ProgramRootIdentities,
 	}
@@ -172,11 +174,15 @@ func executePreparedObservation(
 	}
 	switch policy.Plugin {
 	case PluginConcurrentJoined:
+		canDowngradeAfterNative := !planChanges && !lease.hasOwnerRelease()
 		execution, runErr := executeConcurrentObservation(
 			ctx,
 			nativeWork,
 			pluginWork,
 			dispatcher,
+			prepared.reservation,
+			canDowngradeAfterNative,
+			policy.Demand.SourceFiles,
 			execution,
 		)
 		if runErr == nil && planChanges && !targetSyntaxBlocked {
@@ -302,6 +308,9 @@ func executeConcurrentObservation(
 	nativeWork *nativeObservationWork,
 	pluginTask pluginTask,
 	dispatcher EslintPluginDispatcher,
+	reservation *programReservation,
+	canDowngradeAfterNative bool,
+	retainResultASTs bool,
 	execution observationUnitExecution,
 ) (observationUnitExecution, error) {
 	var (
@@ -345,11 +354,22 @@ func executeConcurrentObservation(
 	}()
 
 	native, nativeErr := runNativeObservation(ctx, nativeWork)
+	nativeWork.close()
 	execution.native = native
 	if nativeErr != nil && cancelPlugin != nil {
 		cancelPlugin()
 	}
 	if pluginCh != nil {
+		if nativeErr == nil && canDowngradeAfterNative {
+			retainedASTs := len(pluginTask.inputs)
+			if retainResultASTs {
+				retainedASTs = max(retainedASTs, len(execution.native.files))
+			}
+			reservation.downgradeAfterNative(
+				1,
+				estimateProgramMemoryWeight(false, 0, retainedASTs, 0),
+			)
+		}
 		outcome := <-pluginCh
 		pluginJoined = true
 		execution.pluginKind = pluginObservationJoined

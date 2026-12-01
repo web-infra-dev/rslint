@@ -3,6 +3,7 @@ package loader
 import (
 	"fmt"
 	"runtime"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -14,13 +15,14 @@ import (
 )
 
 // ProgramLoad constructs and binds a complete Program, never a subset of
-// its roots or dependency graph. Options and TargetCount are metadata only;
-// the caller decides when to load. Load must be called once, and different
-// loads may run concurrently. Returned Programs belong solely to the caller.
+// its roots or dependency graph. Options and counts are metadata only; the
+// caller decides when to load. Load must be called once, and different loads
+// may run concurrently. Returned Programs belong solely to the caller.
 type ProgramLoad struct {
-	TargetCount int
-	Options     *core.CompilerOptions
-	Load        func() (LoadResult, error)
+	TargetCount   int
+	RootFileCount int
+	Options       *core.CompilerOptions
+	Load          func() (LoadResult, error)
 }
 
 // PlanLoads separates target ownership from source construction. A nil plan
@@ -31,7 +33,8 @@ type ProgramLoad struct {
 //
 // Call on a fresh Session, before constructing any Programs. Config validation
 // and root identity ranking are shared with BuildProjects. The loads retain
-// immutable metadata and source snapshots, but no completed Program or AST.
+// immutable metadata and source snapshots, releasing construction caches once
+// the final planned unit finishes loading without retaining completed Programs or ASTs.
 func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoots bool) ([]ProgramLoad, error) {
 	plan, err := s.prepareProjectPlan(request)
 	if err != nil {
@@ -150,14 +153,22 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		}
 	}
 	loads := make([]ProgramLoad, 0, len(order))
+	var remainingLoads atomic.Int32
+	releaseWhenComplete := func() {
+		if remainingLoads.Add(-1) == 0 {
+			s.ReleaseBuildCache()
+		}
+	}
 	for _, owner := range order {
 		files := filesByProject[owner]
 		if owner < 0 {
 			// Keep all unmatched roots together, including cross-file binding
 			// and the existing case-collision partition. Never shard their ASTs.
 			loads = append(loads, ProgramLoad{
-				TargetCount: len(files),
+				TargetCount:   len(files),
+				RootFileCount: len(files),
 				Load: func() (LoadResult, error) {
+					defer releaseWhenComplete()
 					var err error
 					binding := LoadResult{LintTargetBySourcePath: make(map[string]target.File)}
 					for _, file := range files {
@@ -185,10 +196,17 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		}
 		parsed := slot.config
 		loads = append(loads, ProgramLoad{
-			TargetCount: len(files),
-			Options:     parsed.CompilerOptions(),
+			TargetCount:   len(files),
+			RootFileCount: len(parsed.FileNames()),
+			Options:       parsed.CompilerOptions(),
 			Load: func() (LoadResult, error) {
-				cp, err := s.context.createProjectProgramFromParsedConfig(request.SingleThreaded, spec.programCwd, parsed, spec.sourceReferences)
+				defer releaseWhenComplete()
+				cp, err := s.context.createProjectProgramFromParsedConfig(
+					request.SingleThreaded,
+					spec.programCwd,
+					parsed,
+					spec.sourceReferences,
+				)
 				if err != nil {
 					return LoadResult{}, fmt.Errorf("create TypeScript Program from %q: %w", spec.tsconfigPath, err)
 				}
@@ -225,6 +243,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			},
 		})
 	}
+	remainingLoads.Store(int32(len(loads)))
 	return loads, nil
 }
 

@@ -1220,3 +1220,132 @@ func TestNoEmitDiagnosticsWaiterRespectsContextDeadlineAndLeaderCancel(t *testin
 		}
 	})
 }
+
+func buildDeclarationHeavyCompilerProgram(tb testing.TB, declCount int) *compiler.Program {
+	tb.Helper()
+	baseFS := bundled.WrapFS(osvfs.FS())
+	dir := "/virtual-dts-bench"
+	virtualFiles := make(map[string]string, declCount+2)
+	var imports strings.Builder
+	for i := range declCount {
+		dep := fmt.Sprintf("dep_%04d.d.ts", i)
+		virtualFiles[tspath.ResolvePath(dir, dep)] = fmt.Sprintf("export declare const v%d: number;", i)
+		fmt.Fprintf(&imports, "import './dep_%04d.js';\n", i)
+	}
+	virtualFiles[tspath.ResolvePath(dir, "index.ts")] = imports.String() + "export const root = 1;"
+	virtualFiles[tspath.ResolvePath(dir, "tsconfig.json")] = `{"compilerOptions":{"lib":["es2022","dom","dom.iterable"]},"files":["./index.ts"]}`
+	fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+	cp, err := utils.CreateProgram(false, fsys, dir, "tsconfig.json", utils.CreateCompilerHost(dir, fsys))
+	if err != nil {
+		tb.Fatalf("CreateProgram: %v", err)
+	}
+	return cp
+}
+
+func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
+	t.Run("compiler-backed declarations exclude default libraries and cache count", func(t *testing.T) {
+		const declCount = 4
+		cp := buildDeclarationHeavyCompilerProgram(t, declCount)
+		prog := lintprogram.NewFromCompiler(cp)
+		if got := prog.NonDefaultLibrarySourceFileCount(); got != declCount+1 {
+			t.Fatalf("NonDefaultLibrarySourceFileCount = %d, want %d", got, declCount+1)
+		}
+		if len(prog.SourceFiles()) <= declCount+1 {
+			t.Fatalf("expected configured default libraries in SourceFiles, got %d", len(prog.SourceFiles()))
+		}
+		// Repeated calls hit the generation cache in O(1).
+		if got := prog.NonDefaultLibrarySourceFileCount(); got != declCount+1 {
+			t.Fatalf("cached NonDefaultLibrarySourceFileCount = %d, want %d", got, declCount+1)
+		}
+	})
+
+	t.Run("explicitly listed standard library in files still classifies as default library", func(t *testing.T) {
+		baseFS := bundled.WrapFS(osvfs.FS())
+		dir := "/virtual-explicit-lib"
+		virtualFiles := map[string]string{
+			"/virtual-explicit-lib/index.ts":      "export const s = Symbol();",
+			"/virtual-explicit-lib/tsconfig.json": `{"compilerOptions":{"lib":["es5","es2015.symbol"],"types":[]},"files":["index.ts","bundled:///libs/lib.es2015.symbol.d.ts"]}`,
+		}
+		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+		cp, err := utils.CreateProgram(false, fsys, dir, "tsconfig.json", utils.CreateCompilerHost(dir, fsys))
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(cp)
+		explicitLib := prog.GetSourceFile("bundled:///libs/lib.es2015.symbol.d.ts")
+		if explicitLib == nil {
+			t.Fatal("missing bundled:///libs/lib.es2015.symbol.d.ts in Program")
+		}
+		if !prog.IsSourceFileDefaultLibrary(explicitLib) {
+			t.Fatal("expected explicitly listed bundled:///libs/lib.es2015.symbol.d.ts to be classified as default library")
+		}
+		if got := prog.NonDefaultLibrarySourceFileCount(); got != 1 {
+			t.Fatalf("NonDefaultLibrarySourceFileCount = %d, want 1", got)
+		}
+	})
+
+	t.Run("roots-backed fallback prepares default-library paths once", func(t *testing.T) {
+		baseFS := bundled.WrapFS(osvfs.FS())
+		host := utils.CreateCompilerHost("/virtual-roots", baseFS)
+		defaultLibFile := tspath.CombinePaths(host.DefaultLibraryPath(), "lib.es2022.d.ts")
+		virtualFiles := map[string]string{
+			"/virtual-roots/user.d.ts": "export declare const u: number;",
+			"/virtual-roots/index.ts":  "export const x = 1;",
+		}
+		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+		rootsHost := utils.CreateCompilerHost("/virtual-roots", fsys)
+		rootsProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames: []string{defaultLibFile, "/virtual-roots/user.d.ts", "/virtual-roots/index.ts"},
+			Host:          rootsHost,
+			CompilerOptions: &core.CompilerOptions{
+				Lib: []string{"es2022"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots: %v", err)
+		}
+		libSF := rootsProg.GetSourceFile(defaultLibFile)
+		userDeclSF := rootsProg.GetSourceFile("/virtual-roots/user.d.ts")
+		if libSF == nil || !rootsProg.IsSourceFileDefaultLibrary(libSF) {
+			t.Fatal("expected lib.es2022.d.ts to be recognized as default library on roots Program")
+		}
+		if userDeclSF == nil || rootsProg.IsSourceFileDefaultLibrary(userDeclSF) {
+			t.Fatal("expected user.d.ts not to be classified as default library")
+		}
+		if got := rootsProg.NonDefaultLibrarySourceFileCount(); got != 2 {
+			t.Fatalf("NonDefaultLibrarySourceFileCount = %d, want 2", got)
+		}
+	})
+}
+
+func BenchmarkNonDefaultLibrarySourceFileCount(b *testing.B) {
+	cp := buildDeclarationHeavyCompilerProgram(b, 1400)
+
+	b.Run("first-call", func(b *testing.B) {
+		fresh := make([]*lintprogram.Program, b.N)
+		for i := range b.N {
+			fresh[i] = lintprogram.NewOwnedFromCompilers([]*compiler.Program{cp})[0]
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			if got := fresh[i].NonDefaultLibrarySourceFileCount(); got != 1401 {
+				b.Fatalf("got %d, want 1401", got)
+			}
+		}
+	})
+
+	b.Run("warm-cached", func(b *testing.B) {
+		prog := lintprogram.NewFromCompiler(cp)
+		if got := prog.NonDefaultLibrarySourceFileCount(); got != 1401 {
+			b.Fatalf("warmup got %d, want 1401", got)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if got := prog.NonDefaultLibrarySourceFileCount(); got != 1401 {
+				b.Fatalf("got %d, want 1401", got)
+			}
+		}
+	})
+}

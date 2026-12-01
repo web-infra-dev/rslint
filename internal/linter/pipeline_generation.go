@@ -14,6 +14,7 @@ import (
 // including early returns, panics, and explicit release before detached work.
 type releaseLease struct {
 	release        ReleaseFunc
+	hasOwner       bool
 	once           sync.Once
 	mu             sync.Mutex
 	readers        int
@@ -29,6 +30,10 @@ func (l *releaseLease) close() {
 			l.finishLocked(false)
 		})
 	}
+}
+
+func (l *releaseLease) hasOwnerRelease() bool {
+	return l != nil && l.hasOwner
 }
 
 // retain gives typed detached work a narrow borrow of the original producer.

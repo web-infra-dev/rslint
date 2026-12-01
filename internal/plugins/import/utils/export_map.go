@@ -2,6 +2,7 @@ package utils
 
 import (
 	"iter"
+	"maps"
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -40,9 +41,7 @@ type ExportMap struct {
 }
 
 func newExportMap() *ExportMap {
-	return &ExportMap{
-		exports: make(map[string]*ExportMeta),
-	}
+	return &ExportMap{}
 }
 
 func (m *ExportMap) Size() int {
@@ -110,6 +109,9 @@ func (m *ExportMap) set(name string, meta *ExportMeta) {
 	if meta == nil {
 		meta = &ExportMeta{}
 	}
+	if m.exports == nil {
+		m.exports = make(map[string]*ExportMeta)
+	}
 	if _, exists := m.exports[name]; !exists {
 		m.names = append(m.names, name)
 	}
@@ -126,7 +128,28 @@ func (m *ExportMap) mergeFrom(other *ExportMap, includeDefault bool) {
 	if m == nil || other == nil {
 		return
 	}
-	for name := range other.Names() {
+	if len(other.names) > 0 {
+		added := 0
+		for _, name := range other.names {
+			if !includeDefault && name == defaultExportName {
+				continue
+			}
+			if _, exists := m.exports[name]; !exists {
+				added++
+			}
+		}
+		if added > 0 {
+			if m.exports == nil {
+				m.exports = make(map[string]*ExportMeta, added)
+			} else if added > max(len(m.exports), cap(m.names)-len(m.exports)) {
+				grown := make(map[string]*ExportMeta, len(m.exports)+added)
+				maps.Copy(grown, m.exports)
+				m.exports = grown
+			}
+			m.names = slices.Grow(m.names, added)
+		}
+	}
+	for _, name := range other.names {
 		if !includeDefault && name == defaultExportName {
 			continue
 		}
@@ -263,6 +286,14 @@ func (builder *exportBuilder) exportMapOf(sourceFile *ast.SourceFile) *ExportMap
 	exports.implicitDefault = local.ImplicitDefault
 	exports.docFile = sourceFile
 	exports.defaultDoc = local.DefaultDoc
+	localHint := 0
+	for _, step := range local.Steps {
+		localHint += len(step.Names) + len(step.Specs)
+	}
+	if localHint > 8 {
+		exports.exports = make(map[string]*ExportMeta, localHint)
+		exports.names = make([]string, 0, localHint)
+	}
 	for _, step := range local.Steps {
 		builder.applyStep(exports, local, step)
 	}

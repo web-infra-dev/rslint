@@ -377,33 +377,55 @@ func (p *Program) IsSourceFileDefaultLibrary(file *ast.SourceFile) bool {
 	if p.source.isSourceFileDefaultLibrary(file) {
 		return true
 	}
-	options := p.Options()
-	if options == nil || options.NoLib.IsTrue() {
-		return false
-	}
-	var libraries []string
-	if options.Lib == nil {
-		libraries = append(libraries, tspath.CombinePaths(p.DefaultLibraryPath(), tsoptions.GetDefaultLibFileName(options)))
-	} else {
+	p.cache.defaultLibOnce.Do(func() {
+		options := p.Options()
+		fs := p.FS()
+		if options == nil || options.NoLib.IsTrue() || fs == nil {
+			return
+		}
+		cwd := p.CurrentDirectory()
+		caseSensitive := fs.UseCaseSensitiveFileNames()
+		defaultLibDir := p.DefaultLibraryPath()
+		if options.Lib == nil {
+			lib := tspath.CombinePaths(defaultLibDir, tsoptions.GetDefaultLibFileName(options))
+			p.cache.defaultLibPaths = map[tspath.Path]struct{}{
+				tspath.ToPath(lib, cwd, caseSensitive): {},
+			}
+			return
+		}
+		paths := make(map[tspath.Path]struct{}, len(options.Lib))
 		for _, library := range options.Lib {
 			if name, ok := tsoptions.GetLibFileName(library); ok {
-				libraries = append(libraries, tspath.CombinePaths(p.DefaultLibraryPath(), name))
+				lib := tspath.CombinePaths(defaultLibDir, name)
+				paths[tspath.ToPath(lib, cwd, caseSensitive)] = struct{}{}
 			}
 		}
+		if len(paths) > 0 {
+			p.cache.defaultLibPaths = paths
+		}
+	})
+	_, ok := p.cache.defaultLibPaths[file.Path()]
+	return ok
+}
+
+// NonDefaultLibrarySourceFileCount returns the number of source files in p
+// that are not bundled default libraries, caching the result for p's source
+// generation so repeated admission checks pay O(1) with zero allocations.
+func (p *Program) NonDefaultLibrarySourceFileCount() int {
+	if !p.IsValid() {
+		return 0
 	}
-	fs := p.FS()
-	if fs == nil {
-		return false
+	if cached := p.cache.nonDefaultLibCount.Load(); cached > 0 {
+		return int(cached - 1)
 	}
-	for _, library := range libraries {
-		if tspath.ComparePaths(file.FileName(), library, tspath.ComparePathsOptions{
-			CurrentDirectory:          p.CurrentDirectory(),
-			UseCaseSensitiveFileNames: fs.UseCaseSensitiveFileNames(),
-		}) == 0 {
-			return true
+	count := 0
+	for _, sf := range p.SourceFiles() {
+		if !p.IsSourceFileDefaultLibrary(sf) {
+			count++
 		}
 	}
-	return false
+	p.cache.nonDefaultLibCount.Store(int32(count + 1))
+	return count
 }
 
 func (p *Program) IsSourceFileFromExternalLibrary(file *ast.SourceFile) bool {

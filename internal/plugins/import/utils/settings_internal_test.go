@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"fmt"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -300,4 +302,56 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 		configured.Settings["import/core-modules"] = []string{"\xfe"}
 		check(t, NewImportResolver(configured), "\xff", "", false, "")
 	})
+}
+
+func TestExportMapMergeFromPreservesPreallocation(t *testing.T) {
+	t.Parallel()
+
+	const localCount = 1000
+	dst := &ExportMap{
+		exports: make(map[string]*ExportMeta, localCount),
+		names:   make([]string, 0, localCount),
+	}
+	initialMapPtr := reflect.ValueOf(dst.exports).Pointer()
+	initialNamesCap := cap(dst.names)
+
+	starDep := newExportMap()
+	starDep.set("fromStar", &ExportMeta{})
+
+	dst.mergeFrom(starDep, false)
+	if gotPtr := reflect.ValueOf(dst.exports).Pointer(); gotPtr != initialMapPtr {
+		t.Fatalf("mergeFrom replaced preallocated exports map (%#x -> %#x)", initialMapPtr, gotPtr)
+	}
+	if gotCap := cap(dst.names); gotCap != initialNamesCap {
+		t.Fatalf("mergeFrom changed preallocated names capacity (%d -> %d)", initialNamesCap, gotCap)
+	}
+
+	for i := range localCount - 1 {
+		dst.set(fmt.Sprintf("local_%04d", i), &ExportMeta{})
+	}
+	if gotLen := len(dst.exports); gotLen != localCount {
+		t.Fatalf("exports len = %d, want %d", gotLen, localCount)
+	}
+	if gotPtr := reflect.ValueOf(dst.exports).Pointer(); gotPtr != initialMapPtr {
+		t.Fatalf("filling within preallocated capacity replaced map (%#x -> %#x)", initialMapPtr, gotPtr)
+	}
+	if gotCap := cap(dst.names); gotCap != initialNamesCap {
+		t.Fatalf("filling within preallocated capacity grew names slice (%d -> %d)", initialNamesCap, gotCap)
+	}
+
+	// Trailing export * adding 1 entry after names capacity is full must keep the
+	// populated 1,000-entry map instead of copying all 1,000 entries, while
+	// allowing the names slice to grow independently.
+	trailingStar := newExportMap()
+	trailingStar.set("trailingStar", &ExportMeta{})
+	dst.mergeFrom(trailingStar, false)
+	if gotLen := len(dst.exports); gotLen != localCount+1 {
+		t.Fatalf("exports len after trailing star = %d, want %d", gotLen, localCount+1)
+	}
+	if gotNamesLen := len(dst.names); gotNamesLen != localCount+1 {
+		t.Fatalf("names len after trailing star = %d, want %d", gotNamesLen, localCount+1)
+	}
+	if gotPtr := reflect.ValueOf(dst.exports).Pointer(); gotPtr != initialMapPtr {
+		t.Fatalf("trailing 1-entry mergeFrom copied populated exports map (%#x -> %#x)", initialMapPtr, gotPtr)
+	}
 }

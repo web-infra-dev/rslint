@@ -67,6 +67,24 @@ func executeObservation(
 		}
 		return prepared, err
 	}
+	budget := max(1, runtime.GOMAXPROCS(0))
+	estimates := make([]int, len(loads))
+	weights := make([]int, len(loads))
+	retainedCheckers := make([]int, len(loads))
+	for i, load := range loads {
+		retainedCheckers[i] = load.CheckerCount
+		if load.CheckerCount > 0 {
+			estimates[i] = load.CheckerCount
+		} else {
+			estimates[i] = max(1, checkerFreeLintWorkerCount(load.TargetCount, budget))
+		}
+		weights[i] = estimateProgramMemoryWeight(
+			load.CheckerCount > 0,
+			load.RootFileCount,
+			load.TargetCount,
+			load.CheckerCount,
+		)
+	}
 	// Syntax-gated operations decide whether any plugin work may run only
 	// after every target is prepared. Ordinary observations stream units.
 	var prepared []preparedObservation
@@ -97,19 +115,19 @@ func executeObservation(
 			}
 		}
 	}
-	estimates := make([]int, len(loads))
-	for i, load := range loads {
-		checkers := load.CheckerCount
-		if checkers <= 0 {
-			checkers = 4 // The compiler default, also used by programCheckerHint.
-		}
-		estimates[i] = max(1, min(load.TargetCount, checkers), load.CheckerCount)
-	}
 	run := func(i int, reservation *programReservation) {
 		var work preparedObservation
 		if prepared != nil {
 			work = prepared[i]
 			prepared[i] = preparedObservation{}
+			work.reservation = reservation
+			reservation.retainUntilClose(retainedCheckers[i])
+			if len(work.plugin.inputs) != 0 {
+				reservation.retainUntilClose(1)
+			}
+			if work.native != nil && work.native.execution != nil {
+				work.native.execution.options.reservation = reservation
+			}
 		} else {
 			work, errs[i] = prepare(i, reservation)
 			if errs[i] != nil {
@@ -124,7 +142,14 @@ func executeObservation(
 			run(i, nil)
 		}
 	} else {
-		runWithProgramAdmission(estimates, runtime.GOMAXPROCS(0), run)
+		runWithWeightedProgramAdmission(
+			estimates,
+			weights,
+			budget,
+			min(budget, maxAdmittedPrograms),
+			defaultProgramMemoryBudget,
+			run,
+		)
 	}
 	result, err := mergeObservationUnits(results, index)
 	if err != nil {
