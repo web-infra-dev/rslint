@@ -1094,6 +1094,21 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: "interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; declare const enabled: boolean; enabled && test(\"guarded logical registration\", () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Output: []string{
+					"interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; declare const enabled: boolean; enabled && test(\"guarded logical registration\", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "interface Ticket<Mode> { id: number }\n/** @deprecated Use testAsync for asynchronous callbacks. */\ndeclare function test(title: string, cb: () => Promise<void>): Ticket<'legacy'>;\ndeclare function test(title: string, cb: () => void): Ticket<'current'>;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
 				Output: []string{
 					`type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,

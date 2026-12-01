@@ -141,56 +141,58 @@ type cachedFrameworkNamespace struct {
 // AsyncAssertionResolver caches per-file lookup state for resolving whether an
 // async assertion is awaited/returned and whether an autofix is safe.
 type AsyncAssertionResolver struct {
-	sourceFile                         *ast.SourceFile
-	typeChecker                        *checker.Checker
-	compilerOptions                    *core.CompilerOptions
-	refs                               *rule.RefStore
-	staticStrings                      *internalUtils.StaticStringEvaluator
-	disallowBuiltinToResolveReject     bool
-	checkedFileExtend                  bool
-	fileHasExtend                      bool
-	checkedGlobalPromiseType           bool
-	globalPromiseType                  *checker.Type
-	checkedGlobalPromiseLikeType       bool
-	globalPromiseLikeType              *checker.Type
-	checkedGlobalPromiseValue          bool
-	hasGlobalPromiseValue              bool
-	blockAwaitCache                    map[*ast.Block]*blockAwaitSummary
-	arrayPureSuffixCache               map[*ast.Node]*arrayPureSuffixInfo
-	syncFnReturnCache                  map[*ast.Node]syncFnReturnSummary
-	typeShadowCache                    map[*ast.Node]uint8
-	sameFileRuntimeValueCache          map[*ast.Symbol]bool
-	sameFileAnyValueCache              map[*ast.Symbol]bool
-	singleSameFileValueCache           map[*ast.Symbol]*ast.Node
-	checkedSourceOnlyAmbient           bool
-	sourceOnlyAmbientGlobals           map[string]bool
-	sourceOnlyAmbientWindowProps       map[string]bool
-	sourceOnlyAmbientWindowAll         bool
-	sourceOnlyAmbientWorkerProps       map[string]bool
-	sourceOnlyAmbientWorkerAll         bool
-	sourceOnlyAmbientGlobalObjProps    map[string]bool
-	sourceOnlyAmbientGlobalObjAll      bool
-	sourceOnlyAmbientPromiseCtor       bool
-	sourceOnlyAmbientPromiseMethods    map[string]bool
-	sourceOnlyAmbientPromiseAllMethods bool
-	sourceOnlyAmbientImportMetaRstest  bool
-	sourceOnlyAmbientRequireAll        bool
-	sourceOnlyAmbientRequireSpecs      map[string]bool
-	sourceOnlyAmbientJestGlobalEach    bool
-	sourceOnlyAmbientJestModuleEach    bool
-	sourceOnlyAmbientJestGlobalFailing bool
-	sourceOnlyAmbientJestModuleFailing bool
-	sourceOnlyAugmentedModuleValues    map[string]map[string]bool
-	sourceOnlyAugmentedModuleAll       map[string]bool
-	sourceOnlyAugmentedCreateRequire   bool
-	frameworkExportFlagsCache          map[*ast.Symbol]uint8
-	frameworkNamespaceCache            map[*ast.Symbol]cachedFrameworkNamespace
-	sourceOnlyRequireSafeCache         map[*ast.Symbol]bool
-	moduleRequireLoaderCache           map[*ast.Symbol]bool
-	validAwaitedTypeCache              map[*checker.Type]bool
-	overloadTableCache                 map[overloadTableKey]*overloadTable
-	typeSigTPsCache                    map[*checker.Type]cachedTypeSigTPs
-	enclosingScopeTPsCache             map[*ast.Node]*enclosingScopeTPNode
+	sourceFile                            *ast.SourceFile
+	typeChecker                           *checker.Checker
+	compilerOptions                       *core.CompilerOptions
+	refs                                  *rule.RefStore
+	staticStrings                         *internalUtils.StaticStringEvaluator
+	disallowBuiltinToResolveReject        bool
+	checkedFileExtend                     bool
+	fileHasExtend                         bool
+	checkedGlobalPromiseType              bool
+	globalPromiseType                     *checker.Type
+	checkedGlobalPromiseLikeType          bool
+	globalPromiseLikeType                 *checker.Type
+	checkedGlobalPromiseValue             bool
+	hasGlobalPromiseValue                 bool
+	blockAwaitCache                       map[*ast.Block]*blockAwaitSummary
+	arrayPureSuffixCache                  map[*ast.Node]*arrayPureSuffixInfo
+	syncFnReturnCache                     map[*ast.Node]syncFnReturnSummary
+	typeShadowCache                       map[*ast.Node]uint8
+	sameFileRuntimeValueCache             map[*ast.Symbol]bool
+	sameFileAnyValueCache                 map[*ast.Symbol]bool
+	singleSameFileValueCache              map[*ast.Symbol]*ast.Node
+	checkedSourceOnlyAmbient              bool
+	sourceOnlyAmbientGlobals              map[string]bool
+	sourceOnlyAmbientWindowProps          map[string]bool
+	sourceOnlyAmbientWindowAll            bool
+	sourceOnlyAmbientWorkerProps          map[string]bool
+	sourceOnlyAmbientWorkerAll            bool
+	sourceOnlyAmbientGlobalObjProps       map[string]bool
+	sourceOnlyAmbientGlobalObjAll         bool
+	sourceOnlyAmbientPromiseCtor          bool
+	sourceOnlyAmbientPromiseMethods       map[string]bool
+	sourceOnlyAmbientPromiseAllMethods    bool
+	sourceOnlyAmbientImportMetaRstest     bool
+	sourceOnlyAmbientRequireAll           bool
+	sourceOnlyAmbientRequireSpecs         map[string]bool
+	sourceOnlyAmbientJestGlobalEach       bool
+	sourceOnlyAmbientJestModuleEach       bool
+	sourceOnlyAmbientJestGlobalFailing    bool
+	sourceOnlyAmbientJestModuleFailing    bool
+	sourceOnlyAmbientJestGlobalConcurrent bool
+	sourceOnlyAmbientJestModuleConcurrent bool
+	sourceOnlyAugmentedModuleValues       map[string]map[string]bool
+	sourceOnlyAugmentedModuleAll          map[string]bool
+	sourceOnlyAugmentedCreateRequire      bool
+	frameworkExportFlagsCache             map[*ast.Symbol]uint8
+	frameworkNamespaceCache               map[*ast.Symbol]cachedFrameworkNamespace
+	sourceOnlyRequireSafeCache            map[*ast.Symbol]bool
+	moduleRequireLoaderCache              map[*ast.Symbol]bool
+	validAwaitedTypeCache                 map[*checker.Type]bool
+	overloadTableCache                    map[overloadTableKey]*overloadTable
+	typeSigTPsCache                       map[*checker.Type]cachedTypeSigTPs
+	enclosingScopeTPsCache                map[*ast.Node]*enclosingScopeTPNode
 }
 
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
@@ -611,37 +613,55 @@ func stringMayMatchTemplateSpanType(s string, spanType *ast.Node, depth int) boo
 }
 
 func matchTemplateLiteralTypeSpans(rem string, spans []*ast.Node, depth int) bool {
-	if depth > 8 || len(spans) > 8 {
+	if depth > 8 || len(spans) > 16 {
 		return true
 	}
 	if len(spans) == 0 {
 		return rem == ""
 	}
-	spanNode := spans[0]
-	if spanNode == nil || spanNode.Kind != ast.KindTemplateLiteralTypeSpan {
-		return true
-	}
-	span := spanNode.AsTemplateLiteralTypeSpan()
-	if span == nil || span.Literal == nil {
-		return true
-	}
-	lit := span.Literal.Text()
-	if len(spans) == 1 {
-		if !strings.HasSuffix(rem, lit) {
-			return false
+	stride := len(rem) + 1
+	memo := make([]uint8, (len(spans)+1)*stride)
+	var match func(spanIdx int, offset int) bool
+	match = func(spanIdx int, offset int) bool {
+		key := spanIdx*stride + offset
+		if state := memo[key]; state != 0 {
+			return state == 2
 		}
-		return stringMayMatchTemplateSpanType(rem[:len(rem)-len(lit)], span.Type, depth+1)
-	}
-	for pos := 0; pos <= len(rem)-len(lit); pos++ {
-		if lit != "" && !strings.HasPrefix(rem[pos:], lit) {
-			continue
+		res := false
+		spanNode := spans[spanIdx]
+		if spanNode == nil || spanNode.Kind != ast.KindTemplateLiteralTypeSpan {
+			res = true
+		} else if span := spanNode.AsTemplateLiteralTypeSpan(); span == nil || span.Literal == nil {
+			res = true
+		} else {
+			lit := span.Literal.Text()
+			if spanIdx == len(spans)-1 {
+				if strings.HasSuffix(rem[offset:], lit) {
+					captured := rem[offset : len(rem)-len(lit)]
+					res = stringMayMatchTemplateSpanType(captured, span.Type, depth+1)
+				}
+			} else {
+				maxPos := len(rem) - len(lit)
+				for pos := offset; pos <= maxPos; pos++ {
+					if lit != "" && !strings.HasPrefix(rem[pos:], lit) {
+						continue
+					}
+					if stringMayMatchTemplateSpanType(rem[offset:pos], span.Type, depth+1) &&
+						match(spanIdx+1, pos+len(lit)) {
+						res = true
+						break
+					}
+				}
+			}
 		}
-		if stringMayMatchTemplateSpanType(rem[:pos], span.Type, depth+1) &&
-			matchTemplateLiteralTypeSpans(rem[pos+len(lit):], spans[1:], depth+1) {
-			return true
+		if res {
+			memo[key] = 2
+		} else {
+			memo[key] = 1
 		}
+		return res
 	}
-	return false
+	return match(0, 0)
 }
 
 func typeNodeMayMatchPropertyName(typeNode *ast.Node, target string, depth int) bool {
@@ -767,17 +787,157 @@ func (r *AsyncAssertionResolver) recordAmbientRequireInterface(iface *ast.Interf
 	}
 }
 
+// resolveModulePrivateInterfaces returns the module-local top-level interface
+// declarations named `name` when `r.sourceFile` is an external module and `name`
+// is exclusively declared as a module-local top-level interface (no imports,
+// type aliases, classes, or `declare global` declarations of the same name).
+func (r *AsyncAssertionResolver) resolveModulePrivateInterfaces(name string) ([]*ast.InterfaceDeclaration, bool) {
+	if r == nil || r.sourceFile == nil || r.sourceFile.Statements == nil || !ast.IsExternalModule(r.sourceFile) {
+		return nil, false
+	}
+	var interfaces []*ast.InterfaceDeclaration
+	for _, stmt := range r.sourceFile.Statements.Nodes {
+		if stmt == nil {
+			continue
+		}
+		switch stmt.Kind {
+		case ast.KindInterfaceDeclaration:
+			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier && id.AsIdentifier().Text == name {
+				if iface := stmt.AsInterfaceDeclaration(); iface != nil {
+					interfaces = append(interfaces, iface)
+				}
+			}
+		case ast.KindTypeAliasDeclaration, ast.KindClassDeclaration, ast.KindEnumDeclaration:
+			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier && id.AsIdentifier().Text == name {
+				return nil, false
+			}
+		case ast.KindImportEqualsDeclaration:
+			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier && id.AsIdentifier().Text == name {
+				return nil, false
+			}
+		case ast.KindImportDeclaration:
+			imp := stmt.AsImportDeclaration()
+			if imp == nil || imp.ImportClause == nil {
+				continue
+			}
+			ic := imp.ImportClause.AsImportClause()
+			if ic == nil {
+				continue
+			}
+			if ic.Name() != nil && ic.Name().Kind == ast.KindIdentifier && ic.Name().AsIdentifier().Text == name {
+				return nil, false
+			}
+			if ic.NamedBindings != nil {
+				switch ic.NamedBindings.Kind {
+				case ast.KindNamespaceImport:
+					if id := ic.NamedBindings.Name(); id != nil && id.Kind == ast.KindIdentifier && id.AsIdentifier().Text == name {
+						return nil, false
+					}
+				case ast.KindNamedImports:
+					if ni := ic.NamedBindings.AsNamedImports(); ni != nil && ni.Elements != nil {
+						for _, elem := range ni.Elements.Nodes {
+							if elem != nil && elem.Name() != nil && elem.Name().Kind == ast.KindIdentifier &&
+								elem.Name().AsIdentifier().Text == name {
+								return nil, false
+							}
+						}
+					}
+				}
+			}
+		case ast.KindModuleDeclaration:
+			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier && id.AsIdentifier().Text == name {
+				return nil, false
+			}
+			var hasNestedTypeNamed func(stmts []*ast.Node) bool
+			hasNestedTypeNamed = func(stmts []*ast.Node) bool {
+				for _, s := range stmts {
+					if s == nil {
+						continue
+					}
+					switch s.Kind {
+					case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindClassDeclaration, ast.KindEnumDeclaration:
+						if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier && id.AsIdentifier().Text == name {
+							return true
+						}
+					case ast.KindModuleDeclaration:
+						if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier && id.AsIdentifier().Text == name {
+							return true
+						}
+						if hasNestedTypeNamed(moduleBodyStatements(s.AsModuleDeclaration())) {
+							return true
+						}
+					}
+				}
+				return false
+			}
+			if hasNestedTypeNamed(moduleBodyStatements(stmt.AsModuleDeclaration())) {
+				return nil, false
+			}
+		}
+	}
+	return interfaces, len(interfaces) > 0
+}
+
 func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembers(
 	iface *ast.InterfaceDeclaration,
 	markAll func(),
 	ensureProps func() map[string]bool,
 ) {
+	r.recordAmbientGlobalObjInterfaceMembersDepth(iface, markAll, ensureProps, 0, nil)
+}
+
+func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembersDepth(
+	iface *ast.InterfaceDeclaration,
+	markAll func(),
+	ensureProps func() map[string]bool,
+	depth int,
+	visited map[*ast.InterfaceDeclaration]bool,
+) {
 	if iface == nil {
 		return
 	}
-	if iface.HeritageClauses != nil && len(iface.HeritageClauses.Nodes) > 0 {
+	if depth > 4 {
 		markAll()
 		return
+	}
+	if visited != nil && visited[iface] {
+		return
+	}
+	if iface.HeritageClauses != nil && len(iface.HeritageClauses.Nodes) > 0 {
+		if visited == nil {
+			visited = map[*ast.InterfaceDeclaration]bool{}
+		}
+		visited[iface] = true
+		for _, clauseNode := range iface.HeritageClauses.Nodes {
+			if clauseNode == nil || clauseNode.Kind != ast.KindHeritageClause {
+				markAll()
+				return
+			}
+			hc := clauseNode.AsHeritageClause()
+			if hc == nil || hc.Types == nil || len(hc.Types.Nodes) == 0 {
+				markAll()
+				return
+			}
+			for _, typeNode := range hc.Types.Nodes {
+				if typeNode == nil || (typeNode.Kind != ast.KindExpressionWithTypeArguments && typeNode.Kind != ast.KindTypeReference) {
+					markAll()
+					return
+				}
+				expr := ast.GetHeritageClauseElementName(typeNode)
+				if expr == nil || expr.Kind != ast.KindIdentifier {
+					markAll()
+					return
+				}
+				bases, ok := r.resolveModulePrivateInterfaces(expr.AsIdentifier().Text)
+				if !ok {
+					markAll()
+					return
+				}
+				for _, base := range bases {
+					r.recordAmbientGlobalObjInterfaceMembersDepth(base, markAll, ensureProps, depth+1, visited)
+				}
+			}
+		}
 	}
 	if iface.Members == nil {
 		return
@@ -1045,13 +1205,17 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalNamespace(stmt *ast.Node, en
 				continue
 			}
 			switch cName.AsIdentifier().Text {
-			case "It", "ItBase", "ItConcurrent", "ItConcurrentBase", "ItConcurrentExtended", "ItOnly":
+			case "It", "ItBase", "ItConcurrent", "ItOnly":
 				if r.isJestItInterfaceAugmented(child.AsInterfaceDeclaration()) {
 					out := ensureGlobals()
 					out["test"] = true
 					out["it"] = true
 					out["fit"] = true
 					out["xit"] = true
+				}
+			case "ItConcurrentBase", "ItConcurrentExtended":
+				if r.isJestItInterfaceAugmented(child.AsInterfaceDeclaration()) {
+					r.sourceOnlyAmbientJestGlobalConcurrent = true
 				}
 			case "Each":
 				if isCallableInterfaceAugmented(child.AsInterfaceDeclaration()) {
@@ -1113,11 +1277,15 @@ func (r *AsyncAssertionResolver) recordJestTypesStatements(stmts []*ast.Node) {
 			}
 			iface := stmt.AsInterfaceDeclaration()
 			switch name.AsIdentifier().Text {
-			case "It", "ItBase", "ItConcurrent", "ItConcurrentBase", "ItConcurrentExtended", "ItOnly":
+			case "It", "ItBase", "ItConcurrent", "ItOnly":
 				if r.isJestItInterfaceAugmented(iface) {
 					vals := ensureJestGlobalsValues()
 					vals["test"] = true
 					vals["it"] = true
+				}
+			case "ItConcurrentBase", "ItConcurrentExtended":
+				if r.isJestItInterfaceAugmented(iface) {
+					r.sourceOnlyAmbientJestModuleConcurrent = true
 				}
 			case "Each":
 				if isCallableInterfaceAugmented(iface) {
@@ -1517,6 +1685,22 @@ func (r *AsyncAssertionResolver) isSourceOnlyAmbientJestModuleFailing() bool {
 	}
 	r.ensureSourceOnlyAmbientScan()
 	return r.sourceOnlyAmbientJestModuleFailing
+}
+
+func (r *AsyncAssertionResolver) isSourceOnlyAmbientJestGlobalConcurrent() bool {
+	if r == nil || r.typeChecker != nil {
+		return false
+	}
+	r.ensureSourceOnlyAmbientScan()
+	return r.sourceOnlyAmbientJestGlobalConcurrent
+}
+
+func (r *AsyncAssertionResolver) isSourceOnlyAmbientJestModuleConcurrent() bool {
+	if r == nil || r.typeChecker != nil {
+		return false
+	}
+	r.ensureSourceOnlyAmbientScan()
+	return r.sourceOnlyAmbientJestModuleConcurrent
 }
 
 func (r *AsyncAssertionResolver) isSourceOnlyAmbientPromiseCtor() bool {
@@ -3022,6 +3206,7 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isH
 	sawModifier := false
 	sawEach := false
 	sawFailing := false
+	sawConcurrent := false
 	for cur != nil {
 		switch {
 		case cur.Kind == ast.KindIdentifier:
@@ -3029,7 +3214,8 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isH
 			if sawModifier {
 				if r.isGlobalTestName(name) && r.isUnshadowedGlobalIdent(cur, name) {
 					if (sawEach && r.isSourceOnlyAmbientJestGlobalEach()) ||
-						(sawFailing && r.isSourceOnlyAmbientJestGlobalFailing()) {
+						(sawFailing && r.isSourceOnlyAmbientJestGlobalFailing()) ||
+						(sawConcurrent && r.isSourceOnlyAmbientJestGlobalConcurrent()) {
 						return false, false
 					}
 					return false, true
@@ -3040,7 +3226,8 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isH
 				}
 				if flags&frameworkExportJestGlobalsTest != 0 &&
 					((sawEach && r.isSourceOnlyAmbientJestModuleEach()) ||
-						(sawFailing && r.isSourceOnlyAmbientJestModuleFailing())) {
+						(sawFailing && r.isSourceOnlyAmbientJestModuleFailing()) ||
+						(sawConcurrent && r.isSourceOnlyAmbientJestModuleConcurrent())) {
 					return false, false
 				}
 				return false, true
@@ -3062,7 +3249,8 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isH
 			if (!sawModifier && r.isGlobalTestOrHookName(prop)) || (sawModifier && r.isGlobalTestName(prop)) {
 				if objName, ok := r.globalObjectName(obj); ok && !r.isGlobalObjectPropAugmented(objName, prop) {
 					if (sawEach && r.isSourceOnlyAmbientJestGlobalEach()) ||
-						(sawFailing && r.isSourceOnlyAmbientJestGlobalFailing()) {
+						(sawFailing && r.isSourceOnlyAmbientJestGlobalFailing()) ||
+						(sawConcurrent && r.isSourceOnlyAmbientJestGlobalConcurrent()) {
 						return false, false
 					}
 					return !sawModifier && isHookName(prop), true
@@ -3073,7 +3261,8 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isH
 					(isImportMeta || spec == "" || !r.isSourceOnlyAugmentedModuleExport(spec, prop)) {
 					if !isImportMeta && spec == "@jest/globals" &&
 						((sawEach && r.isSourceOnlyAmbientJestModuleEach()) ||
-							(sawFailing && r.isSourceOnlyAmbientJestModuleFailing())) {
+							(sawFailing && r.isSourceOnlyAmbientJestModuleFailing()) ||
+							(sawConcurrent && r.isSourceOnlyAmbientJestModuleConcurrent())) {
 						return false, false
 					}
 					return !sawModifier && isHookName(prop), true
@@ -3082,8 +3271,11 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isH
 			switch prop {
 			case "only", "skip", "concurrent", "sequential", "failing", "fails":
 				sawModifier = true
-				if prop == "failing" {
+				switch prop {
+				case "failing":
 					sawFailing = true
+				case "concurrent":
+					sawConcurrent = true
 				}
 				cur = obj
 			default:
@@ -5156,23 +5348,67 @@ func (r *AsyncAssertionResolver) overloadCallbackParamCompatibleForAsync(
 }
 
 func isCallResultDiscarded(callNode *ast.Node) bool {
-	if callNode == nil {
-		return false
-	}
-	outer := internalUtils.OutermostParenthesizedExpression(callNode)
-	if outer == nil || outer.Parent == nil {
-		return false
-	}
-	switch outer.Parent.Kind {
-	case ast.KindExpressionStatement, ast.KindVoidExpression:
-		return true
-	case ast.KindBinaryExpression:
-		return internalUtils.IsCommaOperator(outer.Parent) && outer.Parent.AsBinaryExpression().Left == outer
-	case ast.KindForStatement:
-		fs := outer.Parent.AsForStatement()
-		return fs != nil && (fs.Initializer == outer || fs.Incrementor == outer)
+	cur := internalUtils.OutermostParenthesizedExpression(callNode)
+	for cur != nil && cur.Parent != nil {
+		p := cur.Parent
+		switch p.Kind {
+		case ast.KindExpressionStatement, ast.KindVoidExpression:
+			return true
+		case ast.KindForStatement:
+			fs := p.AsForStatement()
+			return fs != nil && (fs.Initializer == cur || fs.Incrementor == cur)
+		case ast.KindBinaryExpression:
+			bin := p.AsBinaryExpression()
+			if bin == nil {
+				return false
+			}
+			if internalUtils.IsCommaOperator(p) {
+				if bin.Left == cur {
+					return true
+				}
+				cur = internalUtils.OutermostParenthesizedExpression(p)
+				continue
+			}
+			if bin.Right == cur && bin.OperatorToken != nil {
+				switch bin.OperatorToken.Kind {
+				case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+					cur = internalUtils.OutermostParenthesizedExpression(p)
+					continue
+				}
+			}
+			return false
+		case ast.KindConditionalExpression:
+			cond := p.AsConditionalExpression()
+			if cond != nil && (cond.WhenTrue == cur || cond.WhenFalse == cur) {
+				cur = internalUtils.OutermostParenthesizedExpression(p)
+				continue
+			}
+			return false
+		default:
+			return false
+		}
 	}
 	return false
+}
+
+func signatureIsDeprecated(tc *checker.Checker, sig *checker.Signature) bool {
+	if sig == nil {
+		return false
+	}
+	decl := sig.Declaration()
+	if decl == nil {
+		return false
+	}
+	for _, jsdoc := range decl.JSDoc(nil) {
+		if tags := jsdoc.AsJSDoc().Tags; tags != nil {
+			for _, tagNode := range tags.Nodes {
+				if ast.IsJSDocDeprecatedTag(tagNode) {
+					return true
+				}
+			}
+		}
+	}
+	return tc != nil && tc.IsDeprecatedDeclaration(decl)
 }
 
 func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
@@ -5188,6 +5424,9 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 		return false
 	}
 	if tc.GetTypePredicateOfSignature(a) != nil || tc.GetTypePredicateOfSignature(b) != nil {
+		return false
+	}
+	if signatureIsDeprecated(tc, a) != signatureIsDeprecated(tc, b) {
 		return false
 	}
 	thisA := a.ThisParameter()

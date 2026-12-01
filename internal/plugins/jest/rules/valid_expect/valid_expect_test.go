@@ -2262,6 +2262,42 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Guarded/branched discarded registrations (`&&`, `?:`, comma statement) still propagate
+			// discarded-result equivalence for reversed index-signature maps.
+			{
+				Code: "interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; declare const enabled: boolean; enabled && test(\"guarded logical registration\", () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Output: []string{
+					"interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; declare const enabled: boolean; enabled && test(\"guarded logical registration\", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; declare const enabled: boolean; enabled ? test(\"guarded conditional registration\", () => { expect(Promise.resolve(7)).resolves.toBe(7); }) : undefined;",
+				Output: []string{
+					"interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; declare const enabled: boolean; enabled ? test(\"guarded conditional registration\", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }) : undefined;",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; declare function setup(): void; (setup(), test(\"comma statement registration\", () => { expect(Promise.resolve(7)).resolves.toBe(7); }));",
+				Output: []string{
+					"interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; declare function setup(): void; (setup(), test(\"comma statement registration\", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }));",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Switching onto a `@deprecated` overload must be rejected even when the call discards its return value.
+			{
+				Code: "interface Ticket<Mode> { id: number }\n/** @deprecated Use testAsync for asynchronous callbacks. */\ndeclare function test(title: string, cb: () => Promise<void>): Ticket<'legacy'>;\ndeclare function test(title: string, cb: () => void): Ticket<'current'>;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 			{
 				Code: `interface A { [key: number]: { amount: number }; [key: symbol]: { unit: string }; } interface B { [key: symbol]: { unit: string }; [key: number]: { amount: number }; } interface C { [key: number]: () => number; [key: symbol]: () => string; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; const holder = test("captured index-signature order", () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const r: ReturnType<(typeof holder & C)[never]> = 1; void r;`,
 				Errors: []rule_tester.InvalidTestCaseError{
@@ -3604,6 +3640,24 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			wantHasFix:   true,
 		},
 		{
+			name:         "jest-source-only-declare-module-jest-types-concurrent-base-does-not-block-ordinary-test.ts",
+			code:         `import { test, expect } from '@jest/globals'; declare module '@jest/types' { namespace Global { interface ItConcurrentBase { (title: string, cb: () => undefined): void } } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-declare-module-jest-types-concurrent-base-blocks-concurrent-test.ts",
+			code:         `import { test, expect } from '@jest/globals'; declare module '@jest/types' { namespace Global { interface ItConcurrentBase { (title: string, cb: () => undefined): void } } } test.concurrent('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-declare-module-jest-types-global-additions-extends-local-env.ts",
+			code:         `import { test, expect } from '@jest/globals'; interface LocalEnv { readonly fixtureBaseUrl: string } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends LocalEnv {} } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
 			name:         "jest-source-only-script-ambient-module-nested-global-jest-it.ts",
 			code:         `declare module 'some-pkg' { global { namespace jest { interface It { (title: string, cb: () => Promise<void>): number; (title: string, cb: () => void): string } } } } const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
 			wantDiagSize: 1,
@@ -4043,5 +4097,68 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		if len(d.Fixes()) != 0 {
 			t.Fatalf("jest-source-only-ambient-require-overloads-2048x2048 diagnostic %d unexpectedly had a fix", i)
 		}
+	}
+
+	// Source-only scaling: 24 `NodeJS.Require` overloads with 7 adjacent template
+	// placeholders must complete quickly via DP memoization without backtracking blowup.
+	var templateOverloads strings.Builder
+	templateOverloads.WriteString("import { createRequire } from 'node:module';\n")
+	templateOverloads.WriteString("type AssetPrefix = string;\n")
+	templateOverloads.WriteString("declare global {\n  namespace NodeJS {\n    interface Require {\n")
+	for i := range 24 {
+		fmt.Fprintf(&templateOverloads, "      (id: `${AssetPrefix}${string}${string}${string}${string}${string}${number}`): { v: %d };\n", i)
+	}
+	templateOverloads.WriteString("    }\n  }\n}\n")
+	templateOverloads.WriteString("const require = createRequire(import.meta.url);\n")
+	templateOverloads.WriteString("const { test, expect } = require('@jest/globals');\n")
+	templateOverloads.WriteString("test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
+	tplScalingFile := tspath.ResolvePath(root.Dir, "jest-source-only-adjacent-template-placeholders.ts")
+	tplScalingFS := utils.NewOverlayVFS(root.FS, map[string]string{tplScalingFile: templateOverloads.String()})
+	tplScalingHost := utils.CreateCompilerHost(root.Dir, tplScalingFS)
+	tplSourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{tplScalingFile},
+		Host:            tplScalingHost,
+		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("source-only template scaling NewFromRoots: %v", err)
+	}
+	tplLintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{tplSourceProgram},
+		TargetsByProgram: [][]string{{tplScalingFile}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     valid_expect.ValidExpectRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return valid_expect.ValidExpectRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("source-only template scaling PrepareLintPlan: %v", err)
+	}
+	var tplDiags []rule.RuleDiagnostic
+	tplStart := time.Now()
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       tplLintPlan,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				tplDiags = append(tplDiags, d)
+			},
+		},
+	}); err != nil {
+		t.Fatalf("source-only template scaling RunLinter: %v", err)
+	}
+	if elapsed := time.Since(tplStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("jest-source-only-adjacent-template-placeholders took %v; expected memoized sub-millisecond scan", elapsed)
+	}
+	if len(tplDiags) != 1 || len(tplDiags[0].Fixes()) == 0 {
+		t.Fatalf("jest-source-only-adjacent-template-placeholders got %d diagnostics (fixes=%v); want 1 fixable diagnostic", len(tplDiags), len(tplDiags) > 0 && len(tplDiags[0].Fixes()) > 0)
 	}
 }
