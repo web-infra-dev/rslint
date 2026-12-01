@@ -1,6 +1,7 @@
 import { projectFrame } from '../languages/js/project-frame.js';
 import { describe, test, expect, rs, afterEach } from 'rstack/test';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -1359,6 +1360,187 @@ describe('WorkerPool demand-driven capacity', () => {
       }
     },
   );
+
+  test.each([
+    'cancel-running-before-submissions',
+    'cancel-running-after-submissions',
+  ] as const)(
+    'cancelling an already-running file preserves later small-batch congestion demand at recovery (%s)',
+    async (arm) => {
+      const { h, fastTask } = await poolWithPendingReplacement();
+      try {
+        // 32-file r1 with 30 finished leaves 1 running on starts[1] and 1 queued in pendingQueue.
+        const r1Ids: number[] = [];
+        const r1 = h.pool.lintBatch(
+          Array.from({ length: 32 }, (_, i) => fastTask(`r1-${i}.ts`)),
+          (id) => r1Ids.push(id),
+        );
+        for (let i = 0; i < 30; i++) {
+          h.finish(1);
+        }
+        expect(h.state.pendingQueue).toHaveLength(1);
+
+        if (arm === 'cancel-running-before-submissions') {
+          expect(h.pool.cancelTask(r1Ids[30])).toBe(true);
+        }
+
+        const b1 = h.pool.lintBatch([fastTask('b1-0.ts')]);
+        const b2 = h.pool.lintBatch([fastTask('b2-0.ts'), fastTask('b2-1.ts')]);
+        const b3 = h.pool.lintBatch([fastTask('b3-0.ts'), fastTask('b3-1.ts')]);
+
+        if (arm === 'cancel-running-after-submissions') {
+          expect(h.pool.cancelTask(r1Ids[30])).toBe(true);
+        }
+
+        // Both arms reach recovery with 6 queued files (r1-31 + 5 from b1..b3)
+        // and expand to 3 live workers (+1 worker at recovery).
+        expect(h.state.pendingQueue).toHaveLength(6);
+        const startsBeforeRecovery = h.starts.length;
+        h.starts[3].ready();
+        await Promise.all([...h.state.respawns]);
+        expect(h.starts.length - startsBeforeRecovery).toBe(1);
+        h.starts[4].ready();
+        await Promise.all([...h.state.startingWorkers]);
+        expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(3);
+
+        // Settle the cooperatively cancelled running file on starts[1] so all 3
+        // live workers participate in draining the remaining queued files.
+        h.starts[1].worker.emit('message', {
+          kind: 'result',
+          taskId: r1Ids[30],
+          result: {
+            filePath: 'r1-30.ts',
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: true,
+          },
+        });
+
+        h.drain();
+        const [res1, resB1, resB2, resB3] = await Promise.all([r1, b1, b2, b3]);
+        const all = [...res1, ...resB1, ...resB2, ...resB3];
+        expect(all).toHaveLength(37);
+        expect(res1[30].cancelled).toBe(true);
+        expect(all.filter((r) => !r.cancelled && !r.parseError)).toHaveLength(
+          36,
+        );
+      } finally {
+        await h.close();
+      }
+    },
+  );
+
+  test('bulk retireTypeServices and shutdown across 1,200 overlapping one-file batches avoid per-task active-wave scans', async () => {
+    rs.spyOn(os, 'availableParallelism').mockReturnValue(8);
+    const baseTask = task('item.ts', '');
+    const typedTask = (name: string, session: string): LintTask => ({
+      ...baseTask,
+      filePath: name,
+      typeServices: {
+        session,
+        binding: { generation: 1, sourceFileName: name },
+      },
+    });
+
+    const countWaveValueVisits = (map: Map<unknown, unknown>) => {
+      let visits = 0;
+      const origValues = map.values.bind(map);
+      map.values = function* (): MapIterator<unknown> {
+        for (const v of origValues()) {
+          visits++;
+          yield v;
+        }
+        return undefined;
+      };
+      return {
+        get visits() {
+          return visits;
+        },
+        reset() {
+          visits = 0;
+        },
+      };
+    };
+
+    // Part 1: Bulk retireTypeServices over 1,200 overlapping 1-file batches (plus 2 kept batches).
+    const h1 = await controlledPool({
+      workerCount: undefined,
+      warmupWorkerCount: 1,
+    });
+    try {
+      const firstIds: number[] = [];
+      const retiredBatches: Array<ReturnType<typeof h1.pool.lintBatch>> = [];
+      retiredBatches.push(
+        h1.pool.lintBatch([typedTask('ret-0.ts', 'retire-me')], (id) =>
+          firstIds.push(id),
+        ),
+      );
+      const keptBatch1 = h1.pool.lintBatch([typedTask('keep-0.ts', 'keep-me')]);
+      for (let i = 1; i < 1_200; i++) {
+        retiredBatches.push(
+          h1.pool.lintBatch([typedTask(`ret-${i}.ts`, 'retire-me')]),
+        );
+      }
+      const keptBatch2 = h1.pool.lintBatch([typedTask('keep-1.ts', 'keep-me')]);
+
+      const counter1 = countWaveValueVisits(h1.state.activeWaveCounts);
+      h1.pool.retireTypeServices(['retire-me']);
+      expect(counter1.visits).toBe(0);
+
+      // Flush lazy cancel adjustments via a new arrival and confirm linear O(remaining waves) visits.
+      counter1.reset();
+      const keptBatch3 = h1.pool.lintBatch([typedTask('keep-2.ts', 'keep-me')]);
+      expect(counter1.visits).toBeLessThanOrEqual(10);
+
+      h1.starts[0].worker.emit('message', {
+        kind: 'result',
+        taskId: firstIds[0],
+        result: {
+          filePath: 'ret-0.ts',
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: true,
+        },
+      });
+      h1.starts.forEach((s) => s.ready());
+      await Promise.all([...h1.state.startingWorkers]);
+      h1.drain();
+
+      const retiredResults = (await Promise.all(retiredBatches)).flat();
+      expect(retiredResults).toHaveLength(1_200);
+      expect(retiredResults.every((r) => r.cancelled)).toBe(true);
+      const keptResults = (
+        await Promise.all([keptBatch1, keptBatch2, keptBatch3])
+      ).flat();
+      expect(keptResults).toHaveLength(3);
+      expect(keptResults.every((r) => !r.cancelled && !r.parseError)).toBe(
+        true,
+      );
+    } finally {
+      await h1.close();
+    }
+
+    // Part 2: Bulk shutdown over 1,200 overlapping 1-file batches.
+    const h2 = await controlledPool({
+      workerCount: 1,
+      warmupWorkerCount: 1,
+    });
+    try {
+      const batches = Array.from({ length: 1_200 }, (_, i) =>
+        h2.pool.lintBatch([{ ...baseTask, filePath: `shut-${i}.ts` }]),
+      );
+      const counter2 = countWaveValueVisits(h2.state.activeWaveCounts);
+      await h2.pool.shutdown();
+      expect(counter2.visits).toBe(0);
+      const settled = (await Promise.all(batches)).flat();
+      expect(settled).toHaveLength(1_200);
+      expect(settled.every((r) => r.parseError === 'shutdown')).toBe(true);
+    } finally {
+      await h2.close();
+    }
+  });
 
   test.each(['sequential', 'chained-dispatch', 'fanout-dispatch'] as const)(
     'submitting overlapping batches from onTaskDispatched reaches the same concurrency as sequential submission (%s)',
@@ -2821,7 +3003,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
       POOL_SCENARIO_OUTER_DEADLOCK_SENTINEL_MS,
     );
 
-    test('built @rslint/core/eslint-plugin entry scales to four real workers whether overlapping requests submit sequentially or from onTaskDispatched', async () => {
+    test('built @rslint/core/eslint-plugin entry executes overlapping requests concurrently across four real worker threads whether submitted sequentially or from onTaskDispatched', async () => {
       const builtEntryUrl = pathToFileURL(
         path.resolve(__dirname, '../../../rslint/dist/eslint-plugin/index.js'),
       ).href;
@@ -2829,32 +3011,111 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
         /* rspackIgnore: true */ builtEntryUrl
       )) as typeof import('../../../rslint/src/eslint-plugin/index.js');
 
+      const tmpRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'rslint-worker-threads-'),
+      );
+      const pluginPath = path.join(tmpRoot, 'thread-plugin.mjs');
+      const configPath = path.join(tmpRoot, 'rslint.config.mjs');
+      fs.writeFileSync(
+        pluginPath,
+        [
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          "import { threadId } from 'node:worker_threads';",
+          '',
+          'const waitSlot = new Int32Array(new SharedArrayBuffer(4));',
+          '',
+          'export default {',
+          "  meta: { name: 'thread-plugin', version: '1.0.0' },",
+          '  rules: {',
+          "    'concurrent-threads': {",
+          '      meta: {',
+          "        type: 'problem',",
+          '        schema: [',
+          '          {',
+          "            type: 'object',",
+          '            properties: {',
+          "              barrierDir: { type: 'string' },",
+          "              expectedThreads: { type: 'number' },",
+          "              deadlineMs: { type: 'number' },",
+          '            },',
+          '            additionalProperties: false,',
+          '          },',
+          '        ],',
+          '      },',
+          '      create(context) {',
+          '        const { barrierDir, expectedThreads, deadlineMs } = context.options[0];',
+          '        return {',
+          '          Program(node) {',
+          "            fs.writeFileSync(path.join(barrierDir, String(threadId)), '');",
+          '            while (',
+          '              fs.readdirSync(barrierDir).length < expectedThreads &&',
+          '              Date.now() < deadlineMs',
+          '            ) {',
+          '              Atomics.wait(waitSlot, 0, 0, 10);',
+          '            }',
+          '            context.report({',
+          '              node,',
+          '              message: `thread:${threadId}`,',
+          '            });',
+          '          },',
+          '        };',
+          '      },',
+          '    },',
+          '  },',
+          '};',
+          '',
+        ].join('\n'),
+      );
+      fs.writeFileSync(
+        configPath,
+        [
+          "import threadPlugin from './thread-plugin.mjs';",
+          '',
+          'export default [',
+          '  {',
+          '    plugins: { thread: threadPlugin },',
+          "    rules: { 'thread/concurrent-threads': 'error' },",
+          '  },',
+          '];',
+          '',
+        ].join('\n'),
+      );
+
       const parallelismSpy = rs
         .spyOn(os, 'availableParallelism')
         .mockReturnValue(8);
       try {
-        const expectedSummary = Array.from({ length: 5 }, (_, i) => ({
-          filePath: `dispatch-${i}.ts`,
-          cancelled: false,
-          parseError: undefined,
-          rules: ['local/no-null'],
-        }));
+        const expectedFiles = Array.from(
+          { length: 5 },
+          (_, i) => `dispatch-${i}.ts`,
+        );
 
         for (const mode of [
           'sequential',
           'chained-dispatch',
           'fanout-dispatch',
         ] as const) {
-          const pool = new BuiltWorkerPool({ configs: localConfigs });
+          const barrierDir = path.join(tmpRoot, `barrier-${mode}`);
+          fs.mkdirSync(barrierDir);
+          const pool = new BuiltWorkerPool({
+            configs: [{ configPath, configDirectory: tmpRoot }],
+          });
           await pool.init();
           try {
-            const tasks = Array.from({ length: 5 }, (_, i) =>
-              task(
-                `dispatch-${i}.ts`,
-                `const x${i} = null;\n`,
-                'local/no-null',
-              ),
-            );
+            const deadlineMs = Date.now() + 2_500;
+            const tasks: LintTask[] = expectedFiles.map((filePath, i) => ({
+              filePath,
+              frame: projectFrame(filePath, `const x${i} = ${i};\n`),
+              rules: {
+                'thread/concurrent-threads': {
+                  options: [{ barrierDir, expectedThreads: 4, deadlineMs }],
+                },
+              },
+              collectFixes: false,
+              suggestionsMode: 'off',
+              configKey: tmpRoot,
+            }));
             const batches: Array<ReturnType<typeof pool.lintBatch>> = new Array(
               tasks.length,
             );
@@ -2880,32 +3141,36 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
               });
             }
 
-            const internals = pool as unknown as {
-              workers: Array<{ ready: boolean }>;
-              startingWorkers: Set<Promise<void>>;
-            };
+            const results = (await Promise.all(batches)).flat();
             expect(
-              internals.workers.length + internals.startingWorkers.size,
-            ).toBe(4);
-            await Promise.all([...internals.startingWorkers]);
-            expect(internals.workers.filter((w) => w.ready)).toHaveLength(4);
-
-            const settled = await Promise.all(batches);
-            expect(
-              settled.flat().map((r) => ({
+              results.map((r) => ({
                 filePath: r.filePath,
                 cancelled: r.cancelled,
                 parseError: r.parseError,
                 rules: r.diagnostics.map((d) => d.ruleName),
               })),
-            ).toEqual(expectedSummary);
+            ).toEqual(
+              expectedFiles.map((filePath) => ({
+                filePath,
+                cancelled: false,
+                parseError: undefined,
+                rules: ['thread/concurrent-threads'],
+              })),
+            );
+            const diagnostics = results.flatMap((r) => r.diagnostics);
+            expect(diagnostics).toHaveLength(5);
+            for (const d of diagnostics) {
+              expect(d.message).toMatch(/^thread:\d+$/);
+            }
+            expect(new Set(diagnostics.map((d) => d.message)).size).toBe(4);
           } finally {
             await pool.shutdown();
           }
         }
       } finally {
         parallelismSpy.mockRestore();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
       }
-    });
+    }, 20_000);
   },
 );

@@ -159,7 +159,8 @@ interface PendingTask {
   typeServices?: WorkerTypeTransport;
   typeSession?: string;
   wave: number;
-  enqueueSeq: number;
+  enqueuedAt: number;
+  leftQueueAt: number;
   waveReleased: boolean;
 }
 
@@ -250,7 +251,8 @@ interface QueuedTask {
    *  a worker. */
   cancelled: boolean;
   wave: number;
-  enqueueSeq: number;
+  enqueuedAt: number;
+  leftQueueAt: number;
   waveReleased: boolean;
 }
 
@@ -336,8 +338,14 @@ export class WorkerPool {
   private failedRecoveryProbes = 0;
   /** Monotonic allocator for per-lintBatch wave identifiers. */
   private nextWaveId = 0;
-  /** Monotonic allocator for per-task enqueue order across batches. */
-  private nextEnqueueSeq = 0;
+  /** Strictly monotonic event sequence ordering queue entries, departures, and wave measurements. */
+  private nextEventSeq = 0;
+  /** Earliest and latest measuredAtSeq recorded in the current congestionEpoch. */
+  private firstMeasuredSeq = 0;
+  private lastMeasuredSeq = 0;
+  /** Queued-residency intervals (enqueuedAt, leftQueueAt) of cancelled tasks awaiting lazy sweep. */
+  private readonly cancelStarts: number[] = [];
+  private readonly cancelEnds: number[] = [];
   /** Highest wave with non-cancelled tasks admitted into the pool, used to
    *  distinguish same-batch spawn failures from later batches arriving mid-respawn. */
   private batchWave = 0;
@@ -568,7 +576,9 @@ export class WorkerPool {
       !hadBusyPoolBeforeEnqueue &&
       tasks.length > 0 &&
       !this.closed &&
-      (this.congestedBatchArrivals > 0 || this.activeWaveCounts.size === 0)
+      (this.congestedBatchArrivals > 0 ||
+        this.cancelStarts.length > 0 ||
+        this.activeWaveCounts.size === 0)
     ) {
       this.resetCongestionEpoch();
     }
@@ -608,7 +618,8 @@ export class WorkerPool {
             cancelled: false,
             typeServices,
             wave: candidateWave,
-            enqueueSeq: ++this.nextEnqueueSeq,
+            enqueuedAt: ++this.nextEventSeq,
+            leftQueueAt: 0,
             waveReleased: false,
           };
           this.pendingQueue.push(q);
@@ -709,7 +720,12 @@ export class WorkerPool {
   }
 
   private releaseWave(
-    taskRef: { wave: number; enqueueSeq: number; waveReleased: boolean },
+    taskRef: {
+      wave: number;
+      enqueuedAt: number;
+      leftQueueAt: number;
+      waveReleased: boolean;
+    },
     settledUncancelled: boolean,
   ): void {
     if (taskRef.waveReleased) return;
@@ -718,24 +734,13 @@ export class WorkerPool {
     if (!state) return;
     if (settledUncancelled) {
       state.settledUncancelled = true;
-    } else if (state.epoch === this.congestionEpoch) {
-      for (const otherState of this.activeWaveCounts.values()) {
-        if (
-          otherState.epoch === state.epoch &&
-          otherState.unreservedAtArrival !== undefined &&
-          otherState.measuredAtSeq !== undefined &&
-          otherState.measuredAtSeq >= taskRef.enqueueSeq
-        ) {
-          otherState.unreservedAtArrival--;
-          if (otherState.unreservedAtArrival <= 0 && otherState.congested) {
-            otherState.congested = false;
-            this.congestedBatchArrivals = Math.max(
-              0,
-              this.congestedBatchArrivals - 1,
-            );
-          }
-        }
-      }
+    } else if (
+      taskRef.leftQueueAt > taskRef.enqueuedAt + 1 &&
+      this.lastMeasuredSeq > taskRef.enqueuedAt &&
+      taskRef.leftQueueAt > this.firstMeasuredSeq
+    ) {
+      this.cancelStarts.push(taskRef.enqueuedAt);
+      this.cancelEnds.push(taskRef.leftQueueAt);
     }
     state.active--;
     if (state.active > 0) return;
@@ -753,9 +758,59 @@ export class WorkerPool {
     }
   }
 
+  private flushCancelAdjustments(): void {
+    if (this.cancelStarts.length === 0) return;
+    const waves: WaveState[] = [];
+    for (const w of this.activeWaveCounts.values()) {
+      if (
+        w.epoch === this.congestionEpoch &&
+        w.unreservedAtArrival !== undefined &&
+        w.measuredAtSeq !== undefined
+      ) {
+        waves.push(w);
+      }
+    }
+    if (waves.length === 0) {
+      this.cancelStarts.length = 0;
+      this.cancelEnds.length = 0;
+      return;
+    }
+    this.cancelStarts.sort((a, b) => a - b);
+    this.cancelEnds.sort((a, b) => a - b);
+    waves.sort((a, b) => a.measuredAtSeq! - b.measuredAtSeq!);
+    let sIdx = 0;
+    let eIdx = 0;
+    for (const w of waves) {
+      const m = w.measuredAtSeq!;
+      while (sIdx < this.cancelStarts.length && this.cancelStarts[sIdx] < m) {
+        sIdx++;
+      }
+      while (eIdx < this.cancelEnds.length && this.cancelEnds[eIdx] <= m) {
+        eIdx++;
+      }
+      const removed = sIdx - eIdx;
+      if (removed > 0) {
+        w.unreservedAtArrival! -= removed;
+        if (w.unreservedAtArrival! <= 0 && w.congested) {
+          w.congested = false;
+          this.congestedBatchArrivals = Math.max(
+            0,
+            this.congestedBatchArrivals - 1,
+          );
+        }
+      }
+    }
+    this.cancelStarts.length = 0;
+    this.cancelEnds.length = 0;
+  }
+
   private resetCongestionEpoch(): void {
     this.congestionEpoch++;
     this.congestedBatchArrivals = 0;
+    this.firstMeasuredSeq = 0;
+    this.lastMeasuredSeq = 0;
+    this.cancelStarts.length = 0;
+    this.cancelEnds.length = 0;
   }
 
   private resetCongestedArrivalsIfQuiescent(): void {
@@ -778,6 +833,7 @@ export class WorkerPool {
       // Skip any cancelled-while-queued entries to find the next real task.
       while (this.pendingQueue.length > 0) {
         const q = this.pendingQueue.shift()!;
+        q.leftQueueAt = ++this.nextEventSeq;
         if (q.cancelled) {
           this.releaseWave(q, false);
           this.cancelPool.release(q.cancelSlot);
@@ -943,6 +999,8 @@ export class WorkerPool {
       }
     }
 
+    this.flushCancelAdjustments();
+
     const starting = this.startingWorkers.size;
     // A starting or respawning worker will take a queued task when ready.
     // Count those reservations across concurrent batches before adding more.
@@ -950,8 +1008,13 @@ export class WorkerPool {
     if (arrivalWave !== undefined) {
       const arrivalState = this.activeWaveCounts.get(arrivalWave);
       if (arrivalState && arrivalState.epoch === this.congestionEpoch) {
+        const measuredSeq = ++this.nextEventSeq;
         arrivalState.unreservedAtArrival = unreservedQueued;
-        arrivalState.measuredAtSeq = this.nextEnqueueSeq;
+        arrivalState.measuredAtSeq = measuredSeq;
+        if (this.firstMeasuredSeq === 0) {
+          this.firstMeasuredSeq = measuredSeq;
+        }
+        this.lastMeasuredSeq = measuredSeq;
         if (unreservedQueued > 0 && !arrivalState.congested) {
           arrivalState.congested = true;
           this.congestedBatchArrivals++;
@@ -1098,6 +1161,7 @@ export class WorkerPool {
     const idx = this.pendingQueue.findIndex((q) => q.taskId === taskId);
     if (idx >= 0) {
       const [q] = this.pendingQueue.splice(idx, 1);
+      q.leftQueueAt = ++this.nextEventSeq;
       q.cancelled = true;
       this.resolveCancelledQueued(q);
       this.resetCongestedArrivalsIfQuiescent();
@@ -1123,8 +1187,12 @@ export class WorkerPool {
         }
       }
       this.pendingQueue = kept;
-      for (const q of cancelled) {
-        this.resolveCancelledQueued(q);
+      if (cancelled.length > 0) {
+        const leftAt = ++this.nextEventSeq;
+        for (const q of cancelled) {
+          q.leftQueueAt = leftAt;
+          this.resolveCancelledQueued(q);
+        }
       }
     }
     for (const slot of this.workers) {
@@ -1168,7 +1236,6 @@ export class WorkerPool {
     for (const w of this.workers) {
       for (const [, p] of w.inflight) {
         clearTimeout(p.timer);
-        this.releaseWave(p, false);
         // Each slot is released here or by its worker's exit listener before
         // inflight.clear() drops the task bookkeeping.
         if (p.typeSession && !w.exited) {
@@ -1189,7 +1256,6 @@ export class WorkerPool {
     // result-shaped failure rather than hanging on a Promise that
     // would never settle (no worker will ever pick it up).
     for (const q of this.pendingQueue) {
-      this.releaseWave(q, false);
       this.cancelPool.release(q.cancelSlot);
       if (q.cancelled) {
         // User called `cancelTask(taskId)` between enqueue and drain.
@@ -1217,6 +1283,7 @@ export class WorkerPool {
     }
     this.pendingQueue = [];
     this.activeWaveCounts.clear();
+    this.resetCongestionEpoch();
     // No task can use a worker that is still initializing. Do not make a short
     // invocation wait for speculative plugin imports (or their 60s timeout).
     for (const worker of this.initializingWorkers) {
@@ -1720,7 +1787,9 @@ export class WorkerPool {
     // queue even though B was about to come back.
     if (this.workers.some((s) => s.ready || s.respawning)) return;
     if (this.pendingQueue.length === 0) return;
+    const leftAt = ++this.nextEventSeq;
     for (const q of this.pendingQueue) {
+      q.leftQueueAt = leftAt;
       this.releaseWave(q, !q.cancelled);
       this.cancelPool.release(q.cancelSlot);
       q.resolve({
@@ -1826,7 +1895,8 @@ export class WorkerPool {
       typeServices: q.typeServices,
       typeSession: task.typeServices?.session,
       wave: q.wave,
-      enqueueSeq: q.enqueueSeq,
+      enqueuedAt: q.enqueuedAt,
+      leftQueueAt: q.leftQueueAt,
       waveReleased: q.waveReleased,
       resolve: resolveOk,
       reject: (err, kind = 'crash') => {
