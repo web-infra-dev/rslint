@@ -11,8 +11,9 @@ import (
 
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-named-as-default.js
 var NoNamedAsDefaultRule = rule.Rule{
-	Name:   "import/no-named-as-default",
-	Schema: rule.EmptyArraySchema,
+	Name:                 "import/no-named-as-default",
+	RequiresCrossFileAST: true,
+	Schema:               rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		checkDefault := func(node *ast.Node) {
 			declaration := node.AsImportDeclaration()

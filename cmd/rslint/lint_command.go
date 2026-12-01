@@ -536,7 +536,9 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	// lint admits disjoint bindings independently, regardless of rule backend.
 	if !fix {
 		provider.loads = func(ctx context.Context) ([]loader.ProgramLoad, vfs.FS, error) {
-			loads, err := programSession.PlanLoads(projectRequest, currentDirectory, false)
+			planRequest := projectRequest
+			planRequest.OneShot = true
+			loads, err := programSession.PlanLoads(planRequest, currentDirectory, false)
 			if err != nil || len(loads) == 0 {
 				return nil, nil, err
 			}

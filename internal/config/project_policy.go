@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
@@ -17,8 +19,9 @@ type ProjectDeclaration struct {
 	BaseDirectory string
 }
 
-// ProjectPolicy projects project options from an already resolved target
-// config. The zero value requests no project for ordinary lint.
+// ProjectPolicy projects Program-selection and source-universe coherence
+// requirements from an already resolved target config. The zero value requests
+// no TypeScript project and permits independent source-only root batching.
 type ProjectPolicy struct {
 	ExplicitProject *ProjectDeclaration
 	// ServiceRootDirectory is the resolved absolute root for an enabled
@@ -30,6 +33,9 @@ type ProjectPolicy struct {
 	// an explicit root survives configuration merging. Omission and null leave
 	// their authored bases intact; they do not copy the service default here.
 	TSConfigRootDirOverride string
+	// RequiresCrossFileAST reports whether any non-type-aware enabled rule for
+	// this target inspects sibling SourceFile ASTs across its Program.
+	RequiresCrossFileAST bool
 }
 
 // HasProjectOptions identifies options that make program-wide type checking
@@ -54,12 +60,19 @@ func HasProjectOptions(entries RslintConfig) bool {
 // workspace context in LSP. It is independent of config location and matching
 // bases and is resolved here before service consumers run.
 func ResolveProjectPolicy(resolved ResolvedFileConfig, defaultRootDirectory string) (ProjectPolicy, error) {
+	var policy ProjectPolicy
+	for _, enabled := range resolved.EnabledRules {
+		if enabled.RequiresCrossFileAST && !enabled.RequiresTypeInfo {
+			policy.RequiresCrossFileAST = true
+			break
+		}
+	}
 	merged := resolved.MergedConfig
 	if merged == nil || merged.LanguageOptions == nil || merged.LanguageOptions.ParserOptions == nil {
-		return ProjectPolicy{}, nil
+		return policy, nil
 	}
 	options := merged.LanguageOptions.ParserOptions
-	policy := ProjectPolicy{ExplicitProject: merged.project}
+	policy.ExplicitProject = merged.project
 	serviceEnabled := options.ProjectService != nil && *options.ProjectService
 	if options.ProjectService != nil {
 		policy.DefaultProjectDisabled = !serviceEnabled
@@ -95,4 +108,79 @@ func ResolveProjectPolicy(resolved ResolvedFileConfig, defaultRootDirectory stri
 	}
 	policy.ProjectDisabled = options.ProjectDisabled && !serviceEnabled
 	return policy, nil
+}
+
+type declaredProjectEntry struct {
+	baseDirectory string
+	patterns      []string
+}
+
+type declaredProjectOwner struct {
+	configDirectory string
+	entries         []declaredProjectEntry
+}
+
+// DeclaredProjectsSnapshot freezes the exact project-declaration inputs read by
+// AllDeclared project planning without retaining caller maps, slices, or rule
+// closures.
+type DeclaredProjectsSnapshot struct {
+	owners []declaredProjectOwner
+}
+
+func snapshotDeclaredProjectOwner(configDirectory string, entries RslintConfig) declaredProjectOwner {
+	owner := declaredProjectOwner{configDirectory: configDirectory}
+	for _, entry := range entries {
+		if entry.LanguageOptions == nil ||
+			entry.LanguageOptions.ParserOptions == nil ||
+			entry.LanguageOptions.ParserOptions.Project == nil {
+			continue
+		}
+		owner.entries = append(owner.entries, declaredProjectEntry{
+			baseDirectory: configEntryBaseDirectory(entry, configDirectory),
+			patterns:      slices.Clone([]string(entry.LanguageOptions.ParserOptions.Project)),
+		})
+	}
+	return owner
+}
+
+// SnapshotDeclaredProjects captures a value-comparable projection of the
+// explicit project declarations across configs.
+func SnapshotDeclaredProjects(configs map[string]RslintConfig) DeclaredProjectsSnapshot {
+	if len(configs) == 0 {
+		return DeclaredProjectsSnapshot{}
+	}
+	dirs := make([]string, 0, len(configs))
+	for dir := range configs {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	owners := make([]declaredProjectOwner, len(dirs))
+	for i, dir := range dirs {
+		owners[i] = snapshotDeclaredProjectOwner(dir, configs[dir])
+	}
+	return DeclaredProjectsSnapshot{owners: owners}
+}
+
+// Equal reports whether configs declares the exact same project inputs as s.
+func (s DeclaredProjectsSnapshot) Equal(configs map[string]RslintConfig) bool {
+	if len(s.owners) != len(configs) {
+		return false
+	}
+	for _, saved := range s.owners {
+		entries, ok := configs[saved.configDirectory]
+		if !ok {
+			return false
+		}
+		current := snapshotDeclaredProjectOwner(saved.configDirectory, entries)
+		if len(saved.entries) != len(current.entries) {
+			return false
+		}
+		for i := range saved.entries {
+			if saved.entries[i].baseDirectory != current.entries[i].baseDirectory ||
+				!slices.Equal(saved.entries[i].patterns, current.entries[i].patterns) {
+				return false
+			}
+		}
+	}
+	return true
 }

@@ -23,8 +23,9 @@ type ruleOptions struct {
 //
 // See: https://github.com/import-js/eslint-plugin-import/blob/main/src/rules/namespace.js
 var NamespaceRule = rule.Rule{
-	Name:   "import/namespace",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                 "import/namespace",
+	RequiresCrossFileAST: true,
+	Schema:               rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 		namespaces := collectNamespaces(ctx)

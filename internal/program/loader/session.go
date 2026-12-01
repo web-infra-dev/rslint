@@ -21,6 +21,7 @@ type Session struct {
 	context            *buildContext
 	initialPrograms    []*compiler.Program
 	initialProgramsSet bool
+	plannedFallback    *plannedProjectFallback
 }
 
 func NewSession(fsys vfs.FS) *Session {
@@ -60,8 +61,11 @@ func (s *Session) FS() vfs.FS {
 // InvalidateSourceSnapshots begins a fresh source generation before a fix
 // rebuild. Program objects themselves remain immutable and must be rebuilt.
 func (s *Session) InvalidateSourceSnapshots() {
-	if s != nil && s.context != nil {
-		s.context.invalidateSourceSnapshots()
+	if s != nil {
+		s.plannedFallback = nil
+		if s.context != nil {
+			s.context.invalidateSourceSnapshots()
+		}
 	}
 }
 
@@ -74,11 +78,16 @@ func (s *Session) InvalidateSourceSnapshots() {
 // invalidation. Callers that want AST reuse across builds simply keep the cache.
 // Like construction itself, this method must not overlap another Session build.
 func (s *Session) ReleaseBuildCache() {
-	if s == nil || s.context == nil {
+	if s == nil {
+		return
+	}
+	s.plannedFallback = nil
+	if s.context == nil {
 		return
 	}
 	s.initialPrograms = nil
 	s.initialProgramsSet = false
+	s.context.setWeakASTs(false)
 	s.context.retainOnlySourceFiles(nil)
 }
 

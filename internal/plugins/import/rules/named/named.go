@@ -18,8 +18,9 @@ var optionsSchema []byte
 
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/named.js
 var NamedRule = rule.Rule{
-	Name:   "import/named",
-	Schema: rule.NewSchema(optionsSchema),
+	Name:                 "import/named",
+	RequiresCrossFileAST: true,
+	Schema:               rule.NewSchema(optionsSchema),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		commonjs := false
 		if len(options) > 0 {

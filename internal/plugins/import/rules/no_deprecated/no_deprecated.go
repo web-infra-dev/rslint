@@ -14,8 +14,9 @@ import (
 
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-deprecated.js
 var NoDeprecatedRule = rule.Rule{
-	Name:   "import/no-deprecated",
-	Schema: rule.EmptyArraySchema,
+	Name:                 "import/no-deprecated",
+	RequiresCrossFileAST: true,
+	Schema:               rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		deprecated := make(map[string]*import_utils.Deprecation)
 		namespaces := make(map[string]*import_utils.ExportMap)

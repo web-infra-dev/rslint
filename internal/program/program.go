@@ -49,6 +49,7 @@ type sourceBackend interface {
 	sourceFileForResolvedModule(fileName string) *ast.SourceFile
 	sourceFile(fileName string) *ast.SourceFile
 	sourceFileByPath(path tspath.Path) *ast.SourceFile
+	knownSourceFileName(fileName string) string
 	sourceFileMetadata(file *ast.SourceFile) ast.SourceFileMetaData
 	syntacticDiagnostics(ctx context.Context, file *ast.SourceFile) []*ast.Diagnostic
 	isSourceFileDefaultLibrary(file *ast.SourceFile) bool
@@ -525,6 +526,7 @@ func (b *compilerBackend) isSourceFileDefaultLibrary(file *ast.SourceFile) bool 
 func (b *compilerBackend) isSourceFileFromExternalLibrary(file *ast.SourceFile) bool {
 	return b.raw.IsSourceFileFromExternalLibrary(file)
 }
+func (b *compilerBackend) knownSourceFileName(string) string { return "" }
 func (b *compilerBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string {
 	return packageNamesFromResolutions(
 		getSourceFile,
@@ -634,6 +636,13 @@ func (s *parsedBackend) sourceFileForResolvedModule(fileName string) *ast.Source
 }
 func (s *parsedBackend) sourceFileByPath(path tspath.Path) *ast.SourceFile {
 	return s.sourcesByPath[path]
+}
+func (s *parsedBackend) knownSourceFileName(fileName string) string {
+	if len(s.knownRootPaths) == 0 {
+		return ""
+	}
+	path := tspath.ToPath(fileName, s.currentDirectory, s.fs.UseCaseSensitiveFileNames())
+	return s.knownRootPaths[path]
 }
 func (s *parsedBackend) sourceFileMetadata(file *ast.SourceFile) ast.SourceFileMetaData {
 	return s.metadataByPath[file.Path()]

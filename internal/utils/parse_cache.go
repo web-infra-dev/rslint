@@ -64,12 +64,19 @@ import (
 //	    no package-level singleton may extend source/AST lifetime implicitly.
 type ParseCache struct {
 	m        sync.Map // project.ParseCacheKey -> *ast.SourceFile or weak.Pointer[ast.SourceFile]
-	weakASTs bool
+	weakASTs atomic.Bool
 	inflight sync.Map // project.ParseCacheKey -> *parseCacheFlight
 
 	sourceGeneration atomic.Pointer[sourceSnapshotGeneration]
 	sourceFSMu       sync.Mutex
 	sourceFS         vfs.FS
+}
+
+// SourceSnapshotFSProvider unwraps pure query-coalescing VFS views (such as
+// parallel Realpath wrappers) whose ReadFile behavior delegates unchanged to
+// an underlying request-scoped VFS instance.
+type SourceSnapshotFSProvider interface {
+	SourceSnapshotFS() vfs.FS
 }
 
 type sourceSnapshotGeneration struct {
@@ -114,9 +121,19 @@ func newParseCache(weakASTs bool) *ParseCache {
 	if os.Getenv("RSLINT_DISABLE_PARSE_CACHE") != "" {
 		return nil
 	}
-	cache := &ParseCache{weakASTs: weakASTs}
+	cache := &ParseCache{}
+	cache.weakASTs.Store(weakASTs)
 	cache.sourceGeneration.Store(&sourceSnapshotGeneration{})
 	return cache
+}
+
+// SetWeakASTs switches future AST cache publications between weak references
+// (used during independent load plans so completed Programs' ASTs reclaim) and
+// strong references (used during whole-binding construction windows).
+func (c *ParseCache) SetWeakASTs(weakASTs bool) {
+	if c != nil {
+		c.weakASTs.Store(weakASTs)
+	}
 }
 
 // acquire returns the shared SourceFile for (opts, text), parsing on miss.
@@ -190,7 +207,7 @@ func (c *ParseCache) parseAndPublish(
 	}()
 
 	sourceFile := parse()
-	if sourceFile != nil && c.weakASTs {
+	if sourceFile != nil && c.weakASTs.Load() {
 		// The single-flight owner is the only publisher for this key. A dead
 		// weak entry can be replaced; its parse inputs and snapshot are equal.
 		c.m.Store(key, weak.Make(sourceFile))
@@ -198,6 +215,13 @@ func (c *ParseCache) parseAndPublish(
 		actual, _ := c.m.LoadOrStore(key, sourceFile)
 		if winner, ok := actual.(*ast.SourceFile); ok {
 			sourceFile = winner
+		}
+		if winner, ok := actual.(weak.Pointer[ast.SourceFile]); ok {
+			if live := winner.Value(); live != nil {
+				sourceFile = live
+			} else {
+				c.m.Store(key, sourceFile)
+			}
 		}
 	}
 	flight.sourceFile = sourceFile
@@ -289,6 +313,14 @@ func (c *ParseCache) currentSourceGeneration() *sourceSnapshotGeneration {
 // bypass the source layer. This check runs once per compiler-host wrapper,
 // never on the GetSourceFile hot path.
 func (c *ParseCache) bindSourceSnapshotFS(fs vfs.FS) bool {
+	for fs != nil {
+		provider, ok := fs.(SourceSnapshotFSProvider)
+		if !ok {
+			break
+		}
+		fs = provider.SourceSnapshotFS()
+	}
+
 	c.sourceFSMu.Lock()
 	defer c.sourceFSMu.Unlock()
 

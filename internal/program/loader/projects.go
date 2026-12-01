@@ -42,6 +42,14 @@ type ProjectBuildRequest struct {
 	// IncludeProgramRootIdentities freezes physical roots of diagnostic-capable
 	// Programs into the returned metadata without retaining their ASTs.
 	IncludeProgramRootIdentities bool
+	// OneShot opts into ephemeral per-batch source reads when PlanLoads streams
+	// a purely source-only plan (zero configured projects), allowing completed
+	// batches to release their source text as well as ASTs when the Session will
+	// not be reused for later builds. Leave false (the default) for reusable
+	// Sessions so every file count populates the Session's source-snapshot
+	// generation until InvalidateSourceSnapshots. Mixed plans with configured
+	// projects still share Session source snapshots within the run.
+	OneShot bool
 }
 
 // ProjectSet is the stable, deduplicated set of configured project generations
@@ -105,6 +113,7 @@ type projectPolicyID struct {
 func projectPolicyIdentity(policy rslintconfig.ProjectPolicy) projectPolicyID {
 	key := projectPolicyID{options: policy}
 	key.options.ExplicitProject = nil
+	key.options.RequiresCrossFileAST = false
 	if declaration := policy.ExplicitProject; declaration != nil {
 		key.baseDirectory = declaration.BaseDirectory
 		key.patternCount = len(declaration.Patterns)
@@ -339,15 +348,34 @@ func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (Pro
 // then applies the caller's existing construction scope. LoadCLI/LoadAPI bind
 // targets to that plan once; discovery never creates a separate Program set.
 func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error) {
-	plan, err := s.prepareProjectPlan(request)
-	if err != nil {
-		return ProjectSet{}, err
+	if s != nil && s.context != nil {
+		s.context.setWeakASTs(false)
+	}
+	fallback := s.takePlannedFallback(request)
+	var plan projectPlan
+	var err error
+	if fallback != nil {
+		if err := s.validate(); err != nil {
+			return ProjectSet{}, err
+		}
+		plan = fallback.plan
+	} else {
+		plan, err = s.prepareProjectPlan(request)
+		if err != nil {
+			return ProjectSet{}, err
+		}
 	}
 	var set ProjectSet
 	if request.Scope == AllDeclared {
 		set, err = s.executeProjectPlan(plan, request.SingleThreaded)
+		if err == nil && fallback != nil && fallback.allDeclaredDirectOwners != nil {
+			set.targetBinding = &projectTargetBinding{
+				targets: append([]target.File(nil), request.Targets.Files...),
+				owners:  fallback.allDeclaredDirectOwners,
+			}
+		}
 	} else {
-		set, err = s.executeTargetProjectPlan(plan, request)
+		set, err = s.executeTargetProjectPlanWithFallback(plan, request, fallback)
 	}
 	if err != nil {
 		return ProjectSet{}, err

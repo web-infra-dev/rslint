@@ -13,8 +13,9 @@ import (
 
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-named-as-default-member.js
 var NoNamedAsDefaultMemberRule = rule.Rule{
-	Name:   "import/no-named-as-default-member",
-	Schema: rule.EmptyArraySchema,
+	Name:                 "import/no-named-as-default-member",
+	RequiresCrossFileAST: true,
+	Schema:               rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		type defaultImport struct {
 			source string

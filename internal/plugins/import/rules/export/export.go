@@ -16,8 +16,9 @@ import (
 
 // See https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/export.js.
 var ExportRule = rule.Rule{
-	Name:   "import/export",
-	Schema: rule.EmptyArraySchema,
+	Name:                 "import/export",
+	RequiresCrossFileAST: true,
+	Schema:               rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		c := collector{ctx: ctx, byName: make(map[exportKey]int)}
 		for _, statement := range ctx.SourceFile.Statements.Nodes {

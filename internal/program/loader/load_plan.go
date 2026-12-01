@@ -3,16 +3,23 @@ package loader
 import (
 	"fmt"
 	"runtime"
+	"slices"
+	"sort"
 	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
 )
+
+// unboundRootBatchSize bounds each streamed source-only Program when no target
+// enables a cross-file AST rule, keeping peak AST/binder memory O(batchSize)
+// instead of O(totalUnboundFiles) while amortizing per-batch setup.
+const unboundRootBatchSize = 192
 
 // ProgramLoad constructs and binds a complete Program, never a subset of
 // its roots or dependency graph. Options and counts are metadata only; the
@@ -31,20 +38,33 @@ type ProgramLoad struct {
 // preserve consumers that require the compiler AST representation; otherwise
 // the parser/binder facade handles supported project-external roots.
 //
-// Call on a fresh Session, before constructing any Programs. Config validation
-// and root identity ranking are shared with BuildProjects. The loads retain
-// immutable metadata and source snapshots, releasing construction caches once
-// the final planned unit finishes loading without retaining completed Programs or ASTs.
+// Call on a fresh Session, or after any prior build on the Session has
+// completed and released its construction cache via ReleaseBuildCache
+// (including automatically when every ProgramLoad from an earlier PlanLoads
+// has finished); never overlap an active build or unfinished ProgramLoads.
+// Config validation and root identity ranking are shared with BuildProjects.
+// By default, planned units reuse and populate immutable metadata and source
+// snapshots across the Session's source generation without retaining completed
+// Programs or ASTs; when request.OneShot is true on a purely source-only plan,
+// streamed batches read directly from the compiler filesystem view so each
+// batch also releases its source text upon completion. AST construction caches
+// are released once the final planned unit finishes loading.
 func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoots bool) ([]ProgramLoad, error) {
+	if s != nil {
+		s.plannedFallback = nil
+	}
 	plan, err := s.prepareProjectPlan(request)
 	if err != nil {
 		return nil, err
 	}
-	if len(plan.specs) < 2 {
+	canConsiderUnboundStream := !compilerRoots && !request.SkipLintBinding &&
+		mayHaveUnboundRootBatches(request.Targets.Files, request.Policies)
+	if len(plan.specs) < 2 && !canConsiderUnboundStream {
+		s.storePlannedFallback(request, plan, nil, false, nil, nil, nil)
 		return nil, nil
 	}
 	execution := newTargetedProjectExecution(s, plan, request.SingleThreaded)
-	if request.Scope == ActiveOwners || request.Scope == AllDeclared {
+	if len(plan.specs) > 0 && (request.Scope == ActiveOwners || request.Scope == AllDeclared) {
 		if err := execution.validateActiveConfigs(); err != nil {
 			return nil, err
 		}
@@ -52,7 +72,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	if plan.terminalErr != nil {
 		return nil, plan.terminalErr
 	}
-	filesByProject, err := execution.loadTargetsByProject(request)
+	filesByProject, hasOwners, groups, owners, allDeclaredDirectOwners, err := execution.loadTargetsByProject(request)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +83,22 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	if request.Scope == AllDeclared {
 		projectCount = len(plan.specs)
 	}
-	if projectCount < 2 {
+	useCaseSensitive := true
+	if fsys := s.FS(); fsys != nil {
+		useCaseSensitive = fsys.UseCaseSensitiveFileNames()
+	}
+	var unboundBatches [][]target.File
+	var knownUnboundPaths map[tspath.Path]string
+	if !compilerRoots && !request.SkipLintBinding {
+		unboundBatches, knownUnboundPaths = partitionUnboundRootBatches(
+			filesByProject[-1],
+			request.Policies,
+			cwd,
+			useCaseSensitive,
+		)
+	}
+	if projectCount < 2 && len(unboundBatches) < 2 {
+		s.storePlannedFallback(request, plan, execution, hasOwners, groups, owners, allDeclaredDirectOwners)
 		return nil, nil
 	}
 	// Ordinary roots can require ordered source-membership fallback across
@@ -104,13 +139,13 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			return nil, errs[i]
 		}
 		if !independent[i] {
+			s.storePlannedFallback(request, plan, execution, hasOwners, groups, owners, allDeclaredDirectOwners)
 			return nil, nil
 		}
 	}
 	if !request.SingleThreaded {
 		s.context.enableConcurrentProgramQueries()
 	}
-	s.context.parseCache = utils.NewWeakParseCache()
 	// Preflight and Program construction consume one source snapshot. Spread
 	// these independent reads across files, including roots in a large project.
 	// A failed read retains the complete binding's authoritative error path.
@@ -122,29 +157,34 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			}
 		}
 	}
-	workers := min(runtime.GOMAXPROCS(0), len(roots))
-	if request.SingleThreaded {
-		workers = 1
-	}
-	readable := make([]bool, workers)
-	reads := core.NewWorkGroup(request.SingleThreaded)
-	fsys := s.context.compilerFS()
-	for worker := range workers {
-		reads.Queue(func() {
-			for i := worker; i < len(roots); i += workers {
-				if _, ok := s.context.parseCache.ReadSourceText(fsys, roots[i]); !ok {
-					return
+	if len(roots) > 0 {
+		workers := min(runtime.GOMAXPROCS(0), len(roots))
+		if request.SingleThreaded {
+			workers = 1
+		}
+		readable := make([]bool, workers)
+		reads := core.NewWorkGroup(request.SingleThreaded)
+		fsys := s.context.compilerFS()
+		for worker := range workers {
+			reads.Queue(func() {
+				for i := worker; i < len(roots); i += workers {
+					if _, ok := s.context.parseCache.ReadSourceText(fsys, roots[i]); !ok {
+						return
+					}
 				}
+				readable[worker] = true
+			})
+		}
+		reads.RunAndWait()
+		for _, ok := range readable {
+			if !ok {
+				s.storePlannedFallback(request, plan, execution, hasOwners, groups, owners, allDeclaredDirectOwners)
+				return nil, nil
 			}
-			readable[worker] = true
-		})
-	}
-	reads.RunAndWait()
-	for _, ok := range readable {
-		if !ok {
-			return nil, nil
 		}
 	}
+	s.context.setWeakASTs(true)
+	s.context.retainOnlySourceFiles(nil)
 	var rootIdentities *ProgramRootIdentityProjector
 	if request.IncludeProgramRootIdentities {
 		rootIdentities, err = s.NewProgramRootIdentityProjector(request.Targets.Files, request.SingleThreaded)
@@ -152,23 +192,66 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			return nil, err
 		}
 	}
-	loads := make([]ProgramLoad, 0, len(order))
+	loadsCap := len(order)
+	if len(unboundBatches) >= 2 {
+		loadsCap += len(unboundBatches) - 1
+	}
+	loads := make([]ProgramLoad, 0, loadsCap)
 	var remainingLoads atomic.Int32
 	releaseWhenComplete := func() {
 		if remainingLoads.Add(-1) == 0 {
 			s.ReleaseBuildCache()
 		}
 	}
+	cacheBatchSnapshots := !request.OneShot || projectCount > 0
 	for _, owner := range order {
 		files := filesByProject[owner]
 		if owner < 0 {
-			// Keep all unmatched roots together, including cross-file binding
-			// and the existing case-collision partition. Never shard their ASTs.
+			if len(unboundBatches) >= 2 {
+				for _, batch := range unboundBatches {
+					var released atomic.Bool
+					loads = append(loads, ProgramLoad{
+						TargetCount:   len(batch),
+						RootFileCount: len(batch),
+						Load: func() (LoadResult, error) {
+							defer func() {
+								if !released.Swap(true) {
+									releaseWhenComplete()
+								}
+							}()
+							binding := LoadResult{
+								LintTargetBySourcePath: make(map[string]target.File, len(batch)*2),
+							}
+							for _, file := range batch {
+								storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
+							}
+							err := s.appendSortedRootGroup(
+								&binding,
+								batch,
+								knownUnboundPaths,
+								cwd,
+								request.SingleThreaded,
+								cacheBatchSnapshots,
+							)
+							finalizeResult(&binding)
+							return binding, err
+						},
+					})
+				}
+				continue
+			}
+			// Keep all unmatched roots together when cross-file AST rules,
+			// compiler-backed API roots, or case-collision partitions apply.
+			var released atomic.Bool
 			loads = append(loads, ProgramLoad{
 				TargetCount:   len(files),
 				RootFileCount: len(files),
 				Load: func() (LoadResult, error) {
-					defer releaseWhenComplete()
+					defer func() {
+						if !released.Swap(true) {
+							releaseWhenComplete()
+						}
+					}()
 					var err error
 					binding := LoadResult{LintTargetBySourcePath: make(map[string]target.File)}
 					for _, file := range files {
@@ -195,12 +278,17 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			return nil, err
 		}
 		parsed := slot.config
+		var released atomic.Bool
 		loads = append(loads, ProgramLoad{
 			TargetCount:   len(files),
 			RootFileCount: len(parsed.FileNames()),
 			Options:       parsed.CompilerOptions(),
 			Load: func() (LoadResult, error) {
-				defer releaseWhenComplete()
+				defer func() {
+					if !released.Swap(true) {
+						releaseWhenComplete()
+					}
+				}()
 				cp, err := s.context.createProjectProgramFromParsedConfig(
 					request.SingleThreaded,
 					spec.programCwd,
@@ -247,7 +335,220 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	return loads, nil
 }
 
-func (execution *targetedProjectExecution) loadTargetsByProject(request ProjectBuildRequest) (map[int][]target.File, error) {
+type plannedTargetPolicy struct {
+	present bool
+	policy  rslintconfig.ProjectPolicy
+}
+
+// plannedProjectFallback preserves the project plan, parsed tsconfigs, and
+// computed direct root ownership when PlanLoads declines independent streaming
+// so a subsequent BuildProjects call on the same Session does not repeat VFS
+// directory listings or root-ownership scans.
+type plannedProjectFallback struct {
+	scope            ProjectScope
+	singleThreaded   bool
+	skipLintBinding  bool
+	declaredProjects rslintconfig.DeclaredProjectsSnapshot
+	targets          []target.File
+	policies         []plannedTargetPolicy
+
+	plan                    projectPlan
+	execution               *targetedProjectExecution
+	hasOwners               bool
+	groups                  []projectTargetGroup
+	rootOwners              []int
+	allDeclaredDirectOwners []int
+}
+
+func equalProjectPolicy(
+	left, right rslintconfig.ProjectPolicy,
+	verifiedDecls *map[[2]*rslintconfig.ProjectDeclaration]struct{},
+) bool {
+	if left.ServiceRootDirectory != right.ServiceRootDirectory ||
+		left.ProjectDisabled != right.ProjectDisabled ||
+		left.DefaultProjectDisabled != right.DefaultProjectDisabled ||
+		left.TSConfigRootDirOverride != right.TSConfigRootDirOverride {
+		return false
+	}
+	if (left.ExplicitProject == nil) != (right.ExplicitProject == nil) {
+		return false
+	}
+	if left.ExplicitProject != nil {
+		pair := [2]*rslintconfig.ProjectDeclaration{left.ExplicitProject, right.ExplicitProject}
+		if verifiedDecls != nil && *verifiedDecls != nil {
+			if _, ok := (*verifiedDecls)[pair]; ok {
+				return true
+			}
+		}
+		if left.ExplicitProject.BaseDirectory != right.ExplicitProject.BaseDirectory ||
+			!slices.Equal(left.ExplicitProject.Patterns, right.ExplicitProject.Patterns) {
+			return false
+		}
+		if verifiedDecls != nil {
+			if *verifiedDecls == nil {
+				*verifiedDecls = make(map[[2]*rslintconfig.ProjectDeclaration]struct{})
+			}
+			(*verifiedDecls)[pair] = struct{}{}
+		}
+	}
+	return true
+}
+
+func (f *plannedProjectFallback) matches(request ProjectBuildRequest) bool {
+	if f.scope != request.Scope ||
+		f.singleThreaded != request.SingleThreaded ||
+		f.skipLintBinding != request.SkipLintBinding {
+		return false
+	}
+	if request.Scope == AllDeclared && !f.declaredProjects.Equal(request.Configs) {
+		return false
+	}
+	if !slices.Equal(f.targets, request.Targets.Files) {
+		return false
+	}
+	var verifiedDecls map[[2]*rslintconfig.ProjectDeclaration]struct{}
+	for i, file := range request.Targets.Files {
+		policy, ok := request.Policies[file]
+		if ok != f.policies[i].present || (ok && !equalProjectPolicy(policy, f.policies[i].policy, &verifiedDecls)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Session) storePlannedFallback(
+	request ProjectBuildRequest,
+	plan projectPlan,
+	execution *targetedProjectExecution,
+	hasOwners bool,
+	groups []projectTargetGroup,
+	rootOwners []int,
+	allDeclaredDirectOwners []int,
+) {
+	if s == nil {
+		return
+	}
+	if execution != nil {
+		for i := range plan.specs {
+			if plan.specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
+				plan.specs[i].parsed = execution.slots[i].config
+			}
+		}
+		execution.plan = plan
+	}
+	var clonedDecls map[*rslintconfig.ProjectDeclaration]*rslintconfig.ProjectDeclaration
+	policies := make([]plannedTargetPolicy, len(request.Targets.Files))
+	for i, file := range request.Targets.Files {
+		policy, ok := request.Policies[file]
+		if ok && policy.ExplicitProject != nil {
+			if clonedDecls == nil {
+				clonedDecls = make(map[*rslintconfig.ProjectDeclaration]*rslintconfig.ProjectDeclaration)
+			}
+			cloned, exists := clonedDecls[policy.ExplicitProject]
+			if !exists {
+				cloned = &rslintconfig.ProjectDeclaration{
+					BaseDirectory: policy.ExplicitProject.BaseDirectory,
+					Patterns:      slices.Clone(policy.ExplicitProject.Patterns),
+				}
+				clonedDecls[policy.ExplicitProject] = cloned
+			}
+			policy.ExplicitProject = cloned
+		}
+		policies[i] = plannedTargetPolicy{present: ok, policy: policy}
+	}
+	var declaredProjects rslintconfig.DeclaredProjectsSnapshot
+	if request.Scope == AllDeclared {
+		declaredProjects = rslintconfig.SnapshotDeclaredProjects(request.Configs)
+	}
+	s.plannedFallback = &plannedProjectFallback{
+		scope:                   request.Scope,
+		singleThreaded:          request.SingleThreaded,
+		skipLintBinding:         request.SkipLintBinding,
+		declaredProjects:        declaredProjects,
+		targets:                 slices.Clone(request.Targets.Files),
+		policies:                policies,
+		plan:                    plan,
+		execution:               execution,
+		hasOwners:               hasOwners,
+		groups:                  groups,
+		rootOwners:              rootOwners,
+		allDeclaredDirectOwners: allDeclaredDirectOwners,
+	}
+}
+
+func (s *Session) takePlannedFallback(request ProjectBuildRequest) *plannedProjectFallback {
+	if s == nil || s.plannedFallback == nil {
+		return nil
+	}
+	fallback := s.plannedFallback
+	s.plannedFallback = nil
+	if !fallback.matches(request) {
+		return nil
+	}
+	return fallback
+}
+
+func mayHaveUnboundRootBatches(
+	files []target.File,
+	policies map[target.File]rslintconfig.ProjectPolicy,
+) bool {
+	if len(files) <= unboundRootBatchSize || policies == nil {
+		return false
+	}
+	eligible := 0
+	for _, file := range files {
+		policy, ok := policies[file]
+		if !ok || policy.RequiresCrossFileAST {
+			continue
+		}
+		eligible++
+	}
+	return eligible > unboundRootBatchSize
+}
+
+func partitionUnboundRootBatches(
+	files []target.File,
+	policies map[target.File]rslintconfig.ProjectPolicy,
+	cwd string,
+	useCaseSensitive bool,
+) ([][]target.File, map[tspath.Path]string) {
+	if len(files) <= unboundRootBatchSize || policies == nil {
+		return nil, nil
+	}
+	for _, file := range files {
+		policy, ok := policies[file]
+		if !ok || policy.RequiresCrossFileAST {
+			return nil, nil
+		}
+	}
+	if !allRootsSupportedByParser(files, useCaseSensitive) {
+		return nil, nil
+	}
+	groups := groupUnboundTargets(files, cwd, useCaseSensitive)
+	if len(groups) != 1 {
+		return nil, nil
+	}
+	sorted := slices.Clone(groups[0])
+	sort.Slice(sorted, func(left, right int) bool {
+		return sorted[left].Path < sorted[right].Path
+	})
+	knownPaths := make(map[tspath.Path]string, len(sorted))
+	for _, file := range sorted {
+		normalized := tspath.GetNormalizedAbsolutePath(file.Path, cwd)
+		knownPaths[tspath.ToPath(normalized, cwd, useCaseSensitive)] = normalized
+	}
+	batchCount := (len(sorted) + unboundRootBatchSize - 1) / unboundRootBatchSize
+	batches := make([][]target.File, 0, batchCount)
+	for start := 0; start < len(sorted); start += unboundRootBatchSize {
+		end := min(start+unboundRootBatchSize, len(sorted))
+		batches = append(batches, sorted[start:end:end])
+	}
+	return batches, knownPaths
+}
+
+func (execution *targetedProjectExecution) loadTargetsByProject(
+	request ProjectBuildRequest,
+) (map[int][]target.File, bool, []projectTargetGroup, []int, []int, error) {
 	plan := execution.plan
 	files := request.Targets.Files
 	filesByProject := make(map[int][]target.File)
@@ -261,28 +562,37 @@ func (execution *targetedProjectExecution) loadTargetsByProject(request ProjectB
 				filesByProject[owner] = append(filesByProject[owner], file)
 			}
 		}
-		return filesByProject, nil
+		return filesByProject, false, nil, nil, nil, nil
+	}
+	if len(plan.specs) == 0 {
+		if len(files) > 0 {
+			filesByProject[-1] = slices.Clone(files)
+		}
+		return filesByProject, false, nil, nil, nil, nil
 	}
 	groups := groupTargetsByProjects(files, plan.targetProjects, func(owner string) []int {
 		return orderedProjectIndexesForConfig(plan, owner)
 	})
 	var owners []int
+	var allDeclaredDirectOwners []int
+	hasDirectOwners := false
 	if request.Scope == AllDeclared {
 		// Use the complete build's batch identity ranking and preserve
 		// authoritative service selections, including missing sources.
-		owners = execution.activeRootOwners(files, groups)
+		owners, allDeclaredDirectOwners = execution.activeRootOwners(files, groups)
 	} else {
 		var err error
 		owners, err = execution.selectRootOwners(files, request.Scope, groups, nil)
 		if err != nil {
-			return nil, err
+			return nil, false, nil, nil, nil, err
 		}
+		hasDirectOwners = true
 	}
 	for index, file := range files {
 		owner := owners[index]
 		filesByProject[owner] = append(filesByProject[owner], file)
 	}
-	return filesByProject, nil
+	return filesByProject, hasDirectOwners, groups, owners, allDeclaredDirectOwners, nil
 }
 
 // Metadata suffices only for direct roots accepted by the compiler's

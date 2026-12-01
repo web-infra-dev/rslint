@@ -97,6 +97,11 @@ type RuleListeners map[ast.Kind](func(node *ast.Node))
 type Rule struct {
 	Name             string
 	RequiresTypeInfo bool
+	// RequiresCrossFileAST marks a non-type-aware rule whose execution inspects
+	// sibling SourceFile ASTs or module-graph edges across ctx.Program(). Rules
+	// with RequiresTypeInfo: true already require a full Program and need not
+	// set this flag.
+	RequiresCrossFileAST bool
 	// IsEslintPluginRule marks a placeholder rule whose actual execution
 	// happens in a Node worker — an ESLint-plugin rule mounted via the
 	// config's object-form `plugins`. Its Run is a no-op in Go; the linter
@@ -116,9 +121,10 @@ type Rule struct {
 
 func CreateRule(r Rule) Rule {
 	return Rule{
-		Name:             "@typescript-eslint/" + r.Name,
-		RequiresTypeInfo: r.RequiresTypeInfo,
-		Schema:           r.Schema,
-		Run:              r.Run,
+		Name:                 "@typescript-eslint/" + r.Name,
+		RequiresTypeInfo:     r.RequiresTypeInfo,
+		RequiresCrossFileAST: r.RequiresCrossFileAST,
+		Schema:               r.Schema,
+		Run:                  r.Run,
 	}
 }
