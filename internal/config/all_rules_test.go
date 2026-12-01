@@ -274,9 +274,7 @@ func buildFileScope(parsed *ast.File, pkgScope *declScope) (*declScope, dotImpor
 	fileScope := pkgScope.child()
 	var dots dotImports
 	declareImport := func(localName, importPath string) {
-		if _, conflict := pkgScope.vars[localName]; !conflict {
-			fileScope.declare(localName, importDeclKind(importPath))
-		}
+		fileScope.declare(localName, importDeclKind(importPath))
 	}
 	for _, spec := range parsed.Imports {
 		importPath := unquoteImportPath(spec)
@@ -1296,6 +1294,23 @@ func check(v any) {
 	}
 }`,
 			want: "",
+		},
+		{
+			name: "excluded-platform-package-var-does-not-hide-file-import",
+			src: `//go:build !windows
+
+package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	_ = ctx.Program().GetSourceFile("sibling.ts")
+}`,
+			extraFiles: []string{
+				`//go:build windows
+
+package sample
+var rule = 1`,
+			},
+			want: "Program.GetSourceFile",
 		},
 	}
 
