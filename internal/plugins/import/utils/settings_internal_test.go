@@ -761,6 +761,12 @@ func TestResolveTypeScript(t *testing.T) {
 						"helper": ["utils/helper.ts"],
 						"@assets/*": ["assets/*"],
 						"#components/*": ["components/*"],
+						"ui-js-decl/*": ["ui-js-decl/*.js"],
+						"ui-ios/*": ["ui-ios/*.js"],
+						"ws-ui/*": ["../node_modules/ws-ui/*"],
+						"@dir-js": ["entry.js"],
+						"@dir-ts": ["entry.ts"],
+						"@d-helper": ["my.d.helper.ts"],
 						"@org/widget": ["impl.js"],
 						"@types/*": ["types/*"],
 						"widget/sub": ["sub.js"],
@@ -785,6 +791,21 @@ func TestResolveTypeScript(t *testing.T) {
 			wantThemeCSSDecl := writeEdge("src/assets/theme.d.css.ts", "export {};")
 			writeEdge("src/assets/table.d.json.ts", "export {};")
 			wantHashComponentIOS := writeEdge("src/components/Button.ios.ts", "export const b = 1;")
+			writeEdge("src/components/Button.ios.js", "export const b = 1;")
+			wantButtonJSDecl := writeEdge("src/ui-js-decl/button.js.d.ts", "export declare const b: number;")
+			writeEdge("node_modules/pkg-js-decl/package.json", `{"name":"pkg-js-decl","exports":{"./button":"./dist/button.js"}}`)
+			wantPkgJSDecl := writeEdge("node_modules/pkg-js-decl/dist/button.js.d.ts", "export declare const b: number;")
+			wantPlatformJS := writeEdge("src/ui-ios/button.ios.js", "export const b = 1;")
+			writeEdge("src/ui-ios/button.ios.ts", "export const b = 1;")
+			wantEntryJSIndexJSON := writeEdge("src/entry.js/index.json", `{"ok":true}`)
+			wantEntryTSIndexTSX := writeEdge("src/entry.ts/index.tsx", "export const x = 1;")
+			writeEdge("src/entry.ts/index.d.ts", "export declare const x: number;")
+			wantDotHelperJS := writeEdge("src/my.d.helper.js", "export const h = 1;")
+			writeEdge("packages/ws-ui/package.json", `{"name":"ws-ui","exports":{"./button":"./button.ios.ts"}}`)
+			wantWorkspaceTS := writeEdge("packages/ws-ui/button.ios.ts", "export const b = 1;")
+			wsUILinkPath := filepath.Join(edgeDir, "node_modules", "ws-ui")
+			_ = os.MkdirAll(filepath.Dir(wsUILinkPath), 0o755)
+			wsUISymlinkCreated := os.Symlink(filepath.Join(edgeDir, "packages", "ws-ui"), wsUILinkPath) == nil
 			wantWidgetJS := writeEdge("src/widget.js", "export const w = 1;")
 			wantWidgetDTS := writeEdge("node_modules/@types/widget/index.d.ts", "export declare const w: number;")
 			writeEdge("src/impl.js", "export const impl = 1;")
@@ -843,6 +864,13 @@ func TestResolveTypeScript(t *testing.T) {
 				import '@assets/theme.css';
 				import '@assets/table.json';
 				import '#components/Button.js';
+				import 'ui-js-decl/button';
+				import 'pkg-js-decl/button';
+				import 'ui-ios/button';
+				import 'ws-ui/button';
+				import '@dir-js';
+				import '@dir-ts';
+				import '@d-helper';
 				import 'widget';
 				import 'widget#frag';
 				import '@org/widget';
@@ -873,6 +901,12 @@ func TestResolveTypeScript(t *testing.T) {
 			edgeCtx, edgeSources := loadFileSources(t, edgeProgram, edgeEntry)
 			expected := map[string]string{
 				"#components/Button.js":  wantHashComponentIOS,
+				"ui-js-decl/button":      wantButtonJSDecl,
+				"pkg-js-decl/button":     wantPkgJSDecl,
+				"ui-ios/button":          wantPlatformJS,
+				"@dir-js":                wantEntryJSIndexJSON,
+				"@dir-ts":                wantEntryTSIndexTSX,
+				"@d-helper":              wantDotHelperJS,
 				"widget":                 wantWidgetDTS,
 				"widget#frag":            wantWidgetJS,
 				"@org/widget":            wantLocalOrgTypes,
@@ -896,6 +930,9 @@ func TestResolveTypeScript(t *testing.T) {
 			if symlinkCreated {
 				expected["~ui-symlink/library"] = wantLinkedSharedSVG
 			}
+			if wsUISymlinkCreated {
+				expected["ws-ui/button"] = wantWorkspaceTS
+			}
 			assertTSResolved(t, edgeCtx, edgeSources, expected)
 			// Declaration files still allow arbitrary-extension declarations even with allowArbitraryExtensions: false.
 			dtsCtx, dtsSources := loadFileSources(t, edgeProgram, dtsEntry)
@@ -908,6 +945,10 @@ func TestResolveTypeScript(t *testing.T) {
 			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden"}
 			if runtime.GOOS != "windows" {
 				unresolved = append(unresolved, `../icons\logo.svg`)
+				rootedBS := tspath.NormalizePath(filepath.Join(edgeDir, "src")) + `/icons\logo.svg`
+				if got, ok := ResolveTypeScript(edgeCtx, rootedBS, modules.SourceFromSpecifier(nil)); ok || got != "" {
+					t.Fatalf("ResolveTypeScript(%q) on POSIX = (%q, %v), want (\"\", false)", rootedBS, got, ok)
+				}
 			}
 			assertTSUnresolved(t, edgeCtx, edgeSources, unresolved)
 		})

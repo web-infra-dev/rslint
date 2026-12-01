@@ -177,18 +177,34 @@ bases:
 			resolveError = ""
 			continue
 		}
+		// Preserve exact declaration targets under AliasPackageTargets before tsgo's
+		// NoDtsResolution can rewrite `.d.ts`/`.d.cts`/`.d.mts` probes into `.ts` files.
+		request := name
+		if options.AliasPackageTargets && tspath.IsExternalModuleNameRelative(request) && !tspath.HasTrailingDirectorySeparator(request) && tspath.FileExtensionIsOneOf(request, tspath.SupportedDeclarationExtensions) {
+			entry := tspath.ResolvePath(base, request)
+			if p.FS().FileExists(entry) {
+				if !options.PreserveSymlinks {
+					entry = p.FS().Realpath(entry)
+				}
+				return Result{Path: entry}
+			}
+			if !p.FS().DirectoryExists(entry) {
+				continue
+			}
+			request = tspath.EnsureTrailingDirectorySeparator(entry)
+		}
 		for _, folder := range folders {
 			view := &nodeResolutionFS{
 				FS: p.FS(), folder: folder, base: base, options: options, resolver: resolver,
-				explicitExtension: path.Ext(name), resolved: map[string]string{},
-				request:        name,
-				noModuleSearch: len(options.Modules) == 0 && !tspath.IsExternalModuleNameRelative(name),
+				explicitExtension: path.Ext(request), resolved: map[string]string{},
+				request:        request,
+				noModuleSearch: len(options.Modules) == 0 && !tspath.IsExternalModuleNameRelative(request),
 				fullySpecified: options.FullySpecified,
 			}
 			// Bare package entry points retain main/index lookup. Nested paths and
 			// relative requests must name a file when fullySpecified is enabled.
-			if view.fullySpecified && !tspath.IsExternalModuleNameRelative(name) && !strings.HasPrefix(name, "#") {
-				if packageName, rest := module.ParsePackageName(name); packageName != "" && rest == "" {
+			if view.fullySpecified && !tspath.IsExternalModuleNameRelative(request) && !strings.HasPrefix(request, "#") {
+				if packageName, rest := module.ParsePackageName(request); packageName != "" && rest == "" {
 					// Self-references go directly through exports, without the
 					// external package-entry lookup that relaxes fullySpecified.
 					owner := packagejson.FindNearest(p, tspath.ResolvePath(base, "__import__.js"))
@@ -203,10 +219,10 @@ bases:
 				}
 			}
 			if options.NoDirectory {
-				view.blockedDirectory = view.physical(tspath.ResolvePath(base, name))
+				view.blockedDirectory = view.physical(tspath.ResolvePath(base, request))
 			}
 			resolver := view.newResolver(p.CurrentDirectory())
-			result, _ := resolver.ResolveModuleName(name, tspath.ResolvePath(base, "__import__.js"), core.ResolutionModeCommonJS, nil)
+			result, _ := resolver.ResolveModuleName(request, tspath.ResolvePath(base, "__import__.js"), core.ResolutionModeCommonJS, nil)
 			if view.failure.Error != "" {
 				resolveError, recursive, terminal = view.failure.Error, view.failure.recursive, view.failure.terminal
 				break
@@ -334,16 +350,17 @@ func (f *nodeResolutionFS) probe(name string, applyAlias bool) string {
 		return result
 	}
 
-	if aliases, ok := f.options.ExtensionAliases[path.Ext(name)]; ok && applyAlias && (!f.resolver.mainTarget || f.options.AliasPackageTargets) && (!f.options.AliasPackageTargets || !tspath.IsDeclarationFileName(name)) {
+	if aliases, ok := f.options.ExtensionAliases[path.Ext(name)]; ok && applyAlias && (!f.resolver.mainTarget || f.options.AliasPackageTargets) && (!f.options.AliasPackageTargets || !tspath.FileExtensionIsOneOf(name, tspath.SupportedDeclarationExtensions)) {
 		for _, extension := range aliases {
 			candidate := strings.TrimSuffix(name, path.Ext(name)) + extension
 			if found := f.probeFile(candidate); found != "" {
 				return found
 			}
 		}
-		return ""
-	}
-	if f.FS.FileExists(name) {
+		if !f.options.AliasPackageTargets {
+			return ""
+		}
+	} else if f.FS.FileExists(name) {
 		return name
 	}
 	if f.fullySpecified {
@@ -474,12 +491,18 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 			}
 		}
 	case f.explicitExtension != "" && strings.HasSuffix(physical, f.explicitExtension):
+		if f.options.AliasPackageTargets && f.isDirectoryIndexWithExtension(name, physical, f.explicitExtension) {
+			if f.explicitExtension == ".js" {
+				resolved = f.probe(strings.TrimSuffix(physical, ".js"), false)
+			}
+			break
+		}
 		resolved = f.probe(physical, true)
 	case strings.HasSuffix(physical, ".js"):
 		// When AliasPackageTargets already ran ExtensionAliases for an explicit
-		// mainField extension (such as `.ts` or `.jsx`), do not let tsgo's `.js`
-		// probe fall back to arbitrary extensions like `.json`.
-		if f.options.AliasPackageTargets && f.resolver.mainTarget && f.explicitExtension != "" && f.options.ExtensionAliases[f.explicitExtension] != nil && !f.isDirectoryIndex(name, physical) {
+		// extension (such as `.ts` or `.jsx`), do not let tsgo's `.js` probe
+		// fall back to unrelated extensions like `.json`.
+		if f.options.AliasPackageTargets && f.explicitExtension != "" && f.options.ExtensionAliases[f.explicitExtension] != nil && !f.isDirectoryIndex(name, physical) {
 			return false
 		}
 		resolved = f.probe(strings.TrimSuffix(physical, ".js"), false)

@@ -43,20 +43,7 @@ func (resolver *nodeResolver) mainEntry(directory string) Result {
 			if strings.Contains(target, `\`) && tspath.GetRootLength(directory) == 1 && !tspath.IsRootedDiskPath(target) {
 				continue
 			}
-			entry := tspath.ResolvePath(directory, target)
-			if resolver.options.AliasPackageTargets && tspath.IsDeclarationFileName(entry) {
-				if resolver.program.FS().FileExists(entry) {
-					if !resolver.options.PreserveSymlinks {
-						entry = resolver.program.FS().Realpath(entry)
-					}
-					return Result{Path: entry}
-				}
-				if !resolver.program.FS().DirectoryExists(entry) {
-					continue
-				}
-				entry = tspath.EnsureTrailingDirectorySeparator(entry)
-			}
-			result := resolver.resolveAt(entry, directory, true)
+			result := resolver.resolveAt(tspath.ResolvePath(directory, target), directory, true)
 			if result.Error == "" || result.recursive || result.terminal {
 				return result
 			}
@@ -115,7 +102,11 @@ func (resolver *nodeResolver) aliasField(request, directory string, file bool) (
 // Only implicit index probes represent mainFiles. A request for index or
 // index.js must keep its filename, including when the package is named index.
 func (f *nodeResolutionFS) isDirectoryIndex(logical, physical string) bool {
-	if !strings.HasSuffix(physical, "/index.js") {
+	return f.isDirectoryIndexWithExtension(logical, physical, ".js")
+}
+
+func (f *nodeResolutionFS) isDirectoryIndexWithExtension(logical, physical, ext string) bool {
+	if !strings.HasSuffix(physical, "/index"+ext) {
 		return false
 	}
 	if len(f.activeDirectories) != 0 {
@@ -128,8 +119,8 @@ func (f *nodeResolutionFS) isDirectoryIndex(logical, physical string) bool {
 	if tspath.IsExternalModuleNameRelative(f.request) {
 		request = canonical(tspath.ResolvePath(f.base, f.request))
 		physical = canonical(physical)
-		return physical != request && physical != request+".js"
+		return physical != request && physical != request+ext
 	}
 	logical = canonical(logical)
-	return !strings.HasSuffix(logical, "/node_modules/"+request) && !strings.HasSuffix(logical, "/node_modules/"+request+".js")
+	return !strings.HasSuffix(logical, "/node_modules/"+request) && !strings.HasSuffix(logical, "/node_modules/"+request+ext)
 }
