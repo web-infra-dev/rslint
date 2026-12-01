@@ -56,6 +56,10 @@ type Options struct {
 	// is substituted. A fallback array skips every entry that is not a valid
 	// target, including null and other non-string values.
 	NodeExports bool `json:"nodeExports,omitempty"`
+	// AliasPackageTargets applies ExtensionAliases to package `exports` and
+	// `mainFields` targets and preserves exact declaration (`.d.ts`/`.d.cts`/`.d.mts`)
+	// targets, matching eslint-import-resolver-typescript.
+	AliasPackageTargets bool `json:"aliasPackageTargets,omitempty"`
 }
 
 // DefaultExtensions returns the runtime lookup defaults in search order.
@@ -330,7 +334,7 @@ func (f *nodeResolutionFS) probe(name string, applyAlias bool) string {
 		return result
 	}
 
-	if aliases, ok := f.options.ExtensionAliases[path.Ext(name)]; ok && applyAlias && !f.resolver.mainTarget {
+	if aliases, ok := f.options.ExtensionAliases[path.Ext(name)]; ok && applyAlias && (!f.resolver.mainTarget || f.options.AliasPackageTargets) && (!f.options.AliasPackageTargets || !tspath.IsDeclarationFileName(name)) {
 		for _, extension := range aliases {
 			candidate := strings.TrimSuffix(name, path.Ext(name)) + extension
 			if found := f.probeFile(candidate); found != "" {
@@ -418,8 +422,9 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 		}
 		target := strings.TrimSuffix(strings.TrimSuffix(physical, nodeTargetSuffix), nodeExportSuffix)
 		// Relative imports maps honor extension aliases; package main and
-		// exports targets retain their explicitly selected extensions.
-		applyAlias := strings.HasPrefix(f.request, "#") && f.importsTarget == ""
+		// exports targets retain their explicitly selected extensions unless
+		// AliasPackageTargets opts into TypeScript resolver semantics.
+		applyAlias := f.options.AliasPackageTargets || (strings.HasPrefix(f.request, "#") && f.importsTarget == "")
 		// Node accepts an exports or imports target only as an existing file.
 		exactTarget := f.options.NodeExports && strings.HasSuffix(physical, nodeExportSuffix)
 		if exactTarget {
@@ -471,6 +476,12 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 	case f.explicitExtension != "" && strings.HasSuffix(physical, f.explicitExtension):
 		resolved = f.probe(physical, true)
 	case strings.HasSuffix(physical, ".js"):
+		// When AliasPackageTargets already ran ExtensionAliases for an explicit
+		// mainField extension (such as `.ts` or `.jsx`), do not let tsgo's `.js`
+		// probe fall back to arbitrary extensions like `.json`.
+		if f.options.AliasPackageTargets && f.resolver.mainTarget && f.explicitExtension != "" && f.options.ExtensionAliases[f.explicitExtension] != nil && !f.isDirectoryIndex(name, physical) {
+			return false
+		}
 		resolved = f.probe(strings.TrimSuffix(physical, ".js"), false)
 	}
 	if resolved != "" {

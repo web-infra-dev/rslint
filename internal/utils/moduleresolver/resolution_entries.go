@@ -43,7 +43,20 @@ func (resolver *nodeResolver) mainEntry(directory string) Result {
 			if strings.Contains(target, `\`) && tspath.GetRootLength(directory) == 1 && !tspath.IsRootedDiskPath(target) {
 				continue
 			}
-			result := resolver.resolveAt(tspath.ResolvePath(directory, target), directory, true)
+			entry := tspath.ResolvePath(directory, target)
+			if resolver.options.AliasPackageTargets && tspath.IsDeclarationFileName(entry) {
+				if resolver.program.FS().FileExists(entry) {
+					if !resolver.options.PreserveSymlinks {
+						entry = resolver.program.FS().Realpath(entry)
+					}
+					return Result{Path: entry}
+				}
+				if !resolver.program.FS().DirectoryExists(entry) {
+					continue
+				}
+				entry = tspath.EnsureTrailingDirectorySeparator(entry)
+			}
+			result := resolver.resolveAt(entry, directory, true)
 			if result.Error == "" || result.recursive || result.terminal {
 				return result
 			}

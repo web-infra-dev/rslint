@@ -567,6 +567,7 @@ func TestResolveTypeScript(t *testing.T) {
 					"baseUrl": ".",
 					"paths": {
 						"@/*": ["src/*"],
+						"#components/*": ["src/*"],
 						"button": ["src/button"],
 						"@repo/ui": ["packages/ui"]
 					}
@@ -581,34 +582,42 @@ func TestResolveTypeScript(t *testing.T) {
 			writeTS("node_modules/@repo/ui/index.js", "module.exports = 1;")
 			tsEntry := writeTS("src/entry.ts", `
 				import '@/button';
+				import '#components/button';
 				import 'button';
 				import '@/logo.svg';
 				import '@repo/ui';
 			`)
 			tsCtx, tsSources := loadFileSources(t, loadTSProgram(t, tsOnlyDir, "tsconfig.json"), tsEntry)
 			assertTSResolved(t, tsCtx, tsSources, map[string]string{
-				"@/button":   wantButton,
-				"button":     wantButton,
-				"@/logo.svg": wantArbitrary,
-				"@repo/ui":   wantTypesVersions,
+				"@/button":           wantButton,
+				"#components/button": wantButton,
+				"button":             wantButton,
+				"@/logo.svg":         wantArbitrary,
+				"@repo/ui":           wantTypesVersions,
 			})
 
-			// Without baseUrl, query-stripped declaration targets still resolve `.d.ts` over `.ts`.
+			// Without baseUrl, query-stripped declaration targets still resolve `.d.ts` over `.ts`,
+			// and explicit aliases containing backslashes match on POSIX.
 			writeTS("tsconfig.no-base.json", `{
 				"compilerOptions": {
 					"module": "ESNext",
 					"moduleResolution": "Bundler",
-					"paths": {"foo-dts": ["./src/foo.d.ts"]}
+					"paths": {
+						"foo-dts": ["./src/foo.d.ts"],
+						"icons\\logo": ["./src/badge.svg"]
+					}
 				},
 				"include": ["src"]
 			}`)
 			writeTS("src/foo.ts", "export const ts = 1;")
 			wantNoBaseDTS := writeTS("src/foo.d.ts", "export declare const dts: number;")
-			noBaseEntry := writeTS("src/no-base.ts", "import 'foo-dts?raw';\nimport './foo.d.ts?raw';\n")
+			wantNoBaseBackslashSVG := writeTS("src/badge.svg", "<svg/>")
+			noBaseEntry := writeTS("src/no-base.ts", "import 'foo-dts?raw';\nimport './foo.d.ts?raw';\nimport 'icons\\\\logo';\n")
 			noBaseCtx, noBaseSources := loadFileSources(t, loadTSProgram(t, tsOnlyDir, "tsconfig.no-base.json"), noBaseEntry)
 			assertTSResolved(t, noBaseCtx, noBaseSources, map[string]string{
 				"foo-dts?raw":    wantNoBaseDTS,
 				"./foo.d.ts?raw": wantNoBaseDTS,
+				`icons\logo`:     wantNoBaseBackslashSVG,
 			})
 		})
 
@@ -733,27 +742,49 @@ func TestResolveTypeScript(t *testing.T) {
 				}
 				return tspath.NormalizePath(full)
 			}
-			writeEdge("package.json", `{"name":"edge-app","type":"module"}`)
+			writeEdge("package.json", `{
+				"name": "edge-app",
+				"type": "module",
+				"imports": {
+					"#helper": "helper",
+					"#components/helper": "helper"
+				}
+			}`)
 			writeEdge("tsconfig.json", `{
 				"compilerOptions": {
 					"module": "NodeNext",
 					"moduleResolution": "NodeNext",
+					"allowArbitraryExtensions": false,
+					"moduleSuffixes": [".ios", ""],
 					"baseUrl": "./src",
 					"paths": {
+						"helper": ["utils/helper.ts"],
+						"@assets/*": ["assets/*"],
+						"#components/*": ["components/*"],
 						"@org/widget": ["impl.js"],
 						"@types/*": ["types/*"],
 						"widget/sub": ["sub.js"],
+						"exported-widget/*": ["exported-widget/*"],
+						"typed-widget": ["typed-widget.js"],
+						"missing-dts-widget": ["missing-dts-widget.js"],
+						"missing-ts-main-widget": ["missing-ts-main-widget.js"],
+						"module-field-widget": ["module-field-widget.js"],
 						"~ui-main/library": ["../packages/ui-main"],
 						"~ui-types/library": ["../packages/ui-types"],
 						"~ui-rooted/library": ["../packages/ui-rooted"],
 						"~ui-nested/library": ["../packages/ui-nested"],
 						"~ui-symlink/library": ["linked-pkg"],
 						"~themes/*": ["themes/*"],
+						"icons\\logo": ["icons/logo.svg"],
 						"~root": ["/"]
 					}
 				},
 				"include": ["src"]
 			}`)
+			writeEdge("src/utils/helper.ts", "export const h = 1;")
+			wantThemeCSSDecl := writeEdge("src/assets/theme.d.css.ts", "export {};")
+			writeEdge("src/assets/table.d.json.ts", "export {};")
+			wantHashComponentIOS := writeEdge("src/components/Button.ios.ts", "export const b = 1;")
 			wantWidgetJS := writeEdge("src/widget.js", "export const w = 1;")
 			wantWidgetDTS := writeEdge("node_modules/@types/widget/index.d.ts", "export declare const w: number;")
 			writeEdge("src/impl.js", "export const impl = 1;")
@@ -762,6 +793,23 @@ func TestResolveTypeScript(t *testing.T) {
 			wantLocalWidgetSub := writeEdge("src/sub.js", "export const sub = 1;")
 			writeEdge("node_modules/@types/widget/package.json", `{"name":"@types/widget","typesVersions":{"*":{"sub":["ts3.1/sub.d.ts"]}}}`)
 			writeEdge("node_modules/@types/widget/ts3.1/sub.d.ts", "export declare const sub: number;")
+			writeEdge("src/exported-widget/sub.js", "export const sub = 1;")
+			writeEdge("node_modules/@types/exported-widget/package.json", `{"name":"@types/exported-widget","exports":{"./sub":"./dist/sub.js"}}`)
+			wantExportedWidgetDTS := writeEdge("node_modules/@types/exported-widget/dist/sub.d.ts", "export declare const sub: number;")
+			writeEdge("src/typed-widget.js", "export const tw = 1;")
+			writeEdge("node_modules/@types/typed-widget/package.json", `{"name":"@types/typed-widget","types":"./lib/widget.d.ts"}`)
+			wantTypedWidgetDTS := writeEdge("node_modules/@types/typed-widget/lib/widget.d.ts", "export declare const tw: number;")
+			writeEdge("node_modules/@types/typed-widget/lib/widget.ts", "export const tw = 1;")
+			wantMissingDTSLocalJS := writeEdge("src/missing-dts-widget.js", "export const m = 1;")
+			writeEdge("node_modules/@types/missing-dts-widget/package.json", `{"name":"@types/missing-dts-widget","types":"./lib/widget.d.ts"}`)
+			writeEdge("node_modules/@types/missing-dts-widget/lib/widget.ts", "export const m = 1;")
+			writeEdge("src/missing-ts-main-widget.js", "export const m = 1;")
+			writeEdge("node_modules/@types/missing-ts-main-widget/package.json", `{"name":"@types/missing-ts-main-widget","types":"./lib/widget.ts","main":"./dist/real.d.ts"}`)
+			writeEdge("node_modules/@types/missing-ts-main-widget/lib/widget.json", `{"ok":true}`)
+			wantMissingTSMainDTS := writeEdge("node_modules/@types/missing-ts-main-widget/dist/real.d.ts", "export declare const m: number;")
+			writeEdge("src/module-field-widget.js", "export const mf = 1;")
+			writeEdge("node_modules/@types/module-field-widget/package.json", `{"name":"@types/module-field-widget","module":"./esm/index.d.ts"}`)
+			wantModuleFieldDTS := writeEdge("node_modules/@types/module-field-widget/esm/index.d.ts", "export declare const mf: number;")
 			wantTypedLocal := writeEdge("src/local-ts.ts", "export const t = 1;")
 			writeEdge("node_modules/@types/local-ts/index.d.ts", "export declare const t: number;")
 			writeEdge("packages/ui-main/package.json", `{"name":"ui-main","main":"./entry.js"}`)
@@ -787,12 +835,23 @@ func TestResolveTypeScript(t *testing.T) {
 			writeEdge("src/.hidden.ts", "export const hidden = 1;")
 			writeEdge("src/index.ts", "export const root = 1;")
 			wantSubIndex := writeEdge("src/sub/index.ts", "export const sub = 1;")
-			writeEdge("src/icons/logo.svg", "<svg/>")
+			wantLogoSVG := writeEdge("src/icons/logo.svg", "<svg/>")
+			dtsEntry := writeEdge("src/ambient.d.ts", "import '@assets/theme.css';\n")
 			edgeEntry := writeEdge("src/sub/main.ts", `
+				import '#helper';
+				import '#components/helper';
+				import '@assets/theme.css';
+				import '@assets/table.json';
+				import '#components/Button.js';
 				import 'widget';
 				import 'widget#frag';
 				import '@org/widget';
 				import 'widget/sub';
+				import 'exported-widget/sub';
+				import 'typed-widget';
+				import 'missing-dts-widget';
+				import 'missing-ts-main-widget';
+				import 'module-field-widget';
 				import 'local-ts';
 				import '~ui-main/library';
 				import '~ui-types/library';
@@ -802,6 +861,7 @@ func TestResolveTypeScript(t *testing.T) {
 				import '~themes/dark#v2';
 				import '~themes/dark#missing';
 				import 'theme-pkg/dark#v2.css';
+				import 'icons\\logo';
 				import '.#frag';
 				import '.hidden';
 				import '/';
@@ -812,37 +872,48 @@ func TestResolveTypeScript(t *testing.T) {
 			edgeProgram := loadTSProgram(t, edgeDir, "tsconfig.json")
 			edgeCtx, edgeSources := loadFileSources(t, edgeProgram, edgeEntry)
 			expected := map[string]string{
-				"widget":                wantWidgetDTS,
-				"widget#frag":           wantWidgetJS,
-				"@org/widget":           wantLocalOrgTypes,
-				"widget/sub":            wantLocalWidgetSub,
-				"local-ts":              wantTypedLocal,
-				"~ui-main/library":      wantUIMainTS,
-				"~ui-types/library":     wantUITypesDTS,
-				"~ui-rooted/library":    wantUIRootedTS,
-				"~ui-nested/library":    wantUINestedJS,
-				"~themes/dark#v2":       wantHashFile,
-				"~themes/dark#missing":  wantHashFallback,
-				"theme-pkg/dark#v2.css": wantPkgHashCSS,
-				".#frag":                wantSubIndex,
+				"#components/Button.js":  wantHashComponentIOS,
+				"widget":                 wantWidgetDTS,
+				"widget#frag":            wantWidgetJS,
+				"@org/widget":            wantLocalOrgTypes,
+				"widget/sub":             wantLocalWidgetSub,
+				"exported-widget/sub":    wantExportedWidgetDTS,
+				"typed-widget":           wantTypedWidgetDTS,
+				"missing-dts-widget":     wantMissingDTSLocalJS,
+				"missing-ts-main-widget": wantMissingTSMainDTS,
+				"module-field-widget":    wantModuleFieldDTS,
+				"local-ts":               wantTypedLocal,
+				"~ui-main/library":       wantUIMainTS,
+				"~ui-types/library":      wantUITypesDTS,
+				"~ui-rooted/library":     wantUIRootedTS,
+				"~ui-nested/library":     wantUINestedJS,
+				"~themes/dark#v2":        wantHashFile,
+				"~themes/dark#missing":   wantHashFallback,
+				"theme-pkg/dark#v2.css":  wantPkgHashCSS,
+				`icons\logo`:             wantLogoSVG,
+				".#frag":                 wantSubIndex,
 			}
 			if symlinkCreated {
 				expected["~ui-symlink/library"] = wantLinkedSharedSVG
 			}
 			assertTSResolved(t, edgeCtx, edgeSources, expected)
+			// Declaration files still allow arbitrary-extension declarations even with allowArbitraryExtensions: false.
+			dtsCtx, dtsSources := loadFileSources(t, edgeProgram, dtsEntry)
+			assertTSResolved(t, dtsCtx, dtsSources, map[string]string{"@assets/theme.css": wantThemeCSSDecl})
 			// Dot-prefixed specifiers must not resolve from baseUrl when the importer directory has no index.
 			noIndexCtx, noIndexSources := loadFileSources(t, edgeProgram, noIndexEntry)
 			assertTSUnresolved(t, noIndexCtx, noIndexSources, []string{".#frag", ".hidden"})
-			// Root path `/`, paths mapping to `/`, and dotfile `.hidden` must remain unresolved without panicking.
-			unresolved := []string{"/", "~root", ".hidden"}
+			// #imports must not reapply TS paths, disabled arbitrary extensions must not match .d.<ext>.ts,
+			// and root path `/`, paths mapping to `/`, and dotfile `.hidden` must remain unresolved.
+			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden"}
 			if runtime.GOOS != "windows" {
 				unresolved = append(unresolved, `../icons\logo.svg`)
 			}
 			assertTSUnresolved(t, edgeCtx, edgeSources, unresolved)
 		})
 
-		// Cached baseURLPathsResolver must not strongly retain *compiler.Program.
-		t.Run("baseURLPathsResolver does not pin compiler.Program", func(t *testing.T) {
+		// Cached noPathsResolver must not strongly retain *compiler.Program.
+		t.Run("noPathsResolver does not pin compiler.Program", func(t *testing.T) {
 			normDir := tspath.NormalizePath(tmpDir)
 			weakRef := func() weak.Pointer[compiler.Program] {
 				gcHost := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
@@ -851,7 +922,7 @@ func TestResolveTypeScript(t *testing.T) {
 					t.Fatal(err)
 				}
 				gcCtx, gcSources := loadFileSources(t, program.NewFromCompiler(gcCompiler), entryPath)
-				// widget/sub misses paths and baseUrl, populating baseURLPathsResolver in program.Cached.
+				// widget/sub misses paths and baseUrl, populating noPathsResolver in program.Cached.
 				assertTSResolved(t, gcCtx, gcSources, map[string]string{"widget/sub": wantWidgetTypes})
 				return weak.Make(gcCompiler)
 			}()
@@ -861,7 +932,7 @@ func TestResolveTypeScript(t *testing.T) {
 					return
 				}
 			}
-			t.Fatal("baseURLPathsResolver pinned *compiler.Program through program.Cached")
+			t.Fatal("noPathsResolver pinned *compiler.Program through program.Cached")
 		})
 	})
 }
