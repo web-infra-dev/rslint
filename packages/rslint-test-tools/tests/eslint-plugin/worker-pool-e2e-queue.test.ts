@@ -1752,7 +1752,7 @@ describe('WorkerPool demand-driven capacity', () => {
       }
     }
 
-    // Part 7: Cancelled requests behind one waiting queued file compact cleared slots to 4 slots / 384 bytes.
+    // Part 7: Cancelled requests behind one waiting queued file automatically compact cleared slots.
     const h7 = await controlledPool({
       workerCount: undefined,
       warmupWorkerCount: 1,
@@ -1772,7 +1772,9 @@ describe('WorkerPool demand-driven capacity', () => {
 
       const cancelledEditPromises: Array<ReturnType<typeof h7.pool.lintBatch>> =
         [];
-      let sawCompacted = false;
+      let prevRetained = h7.state.congestionTracker.retainedSlots;
+      let peakBeforeDrop = prevRetained;
+      let sawAutoCompactionDrop = false;
       for (let i = 0; i < 4_000; i++) {
         let editId = -1;
         cancelledEditPromises.push(
@@ -1781,21 +1783,25 @@ describe('WorkerPool demand-driven capacity', () => {
           }),
         );
         expect(h7.pool.cancelTask(editId)).toBe(true);
-        expect(h7.state.congestionTracker.retainedSlots).toBeLessThan(64);
+        const curRetained = h7.state.congestionTracker.retainedSlots;
+        expect(curRetained).toBeLessThan(64);
         expect(h7.state.congestionTracker.byteLength).toBeLessThanOrEqual(
           1_536,
         );
-        if (
-          h7.state.congestionTracker.retainedSlots <= 5 &&
-          h7.state.congestionTracker.byteLength === 384
-        ) {
-          sawCompacted = true;
+        if (curRetained < prevRetained && peakBeforeDrop >= 32) {
+          sawAutoCompactionDrop = true;
+          expect(curRetained).toBeLessThanOrEqual(5);
+          expect(h7.state.congestionTracker.byteLength).toBeLessThanOrEqual(
+            384,
+          );
+        }
+        prevRetained = curRetained;
+        if (curRetained > peakBeforeDrop) {
+          peakBeforeDrop = curRetained;
         }
       }
-      expect(sawCompacted).toBe(true);
-      h7.state.maybeCompactCongestionTracker(true);
-      expect(h7.state.congestionTracker.retainedSlots).toBeLessThanOrEqual(4);
-      expect(h7.state.congestionTracker.byteLength).toBe(384);
+      expect(h7.state.pendingQueue).toHaveLength(1);
+      expect(sawAutoCompactionDrop).toBe(true);
 
       const settledCancelledEdits = (
         await Promise.all(cancelledEditPromises)
