@@ -578,9 +578,6 @@ func Checker_globalRegExpType(v *checker.Checker) *checker.Type {
 func Checker_couldContainTypeVariables(v *checker.Checker) func(*checker.Type) bool {
 	return ((*extra_Checker)(unsafe.Pointer(v))).couldContainTypeVariables
 }
-func Checker_compilerOptions(v *checker.Checker) *core.CompilerOptions {
-	return ((*extra_Checker)(unsafe.Pointer(v))).compilerOptions
-}
 
 //go:linkname CompareTypes github.com/microsoft/TypeScript/tsc/internal/checker.CompareTypes
 func CompareTypes(t1 *checker.Type, t2 *checker.Type) int

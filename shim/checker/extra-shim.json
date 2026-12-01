@@ -75,8 +75,7 @@
       "numberType",
       "booleanType",
       "globalRegExpType",
-      "couldContainTypeVariables",
-      "compilerOptions"
+      "couldContainTypeVariables"
     ],
     "InterfaceType": [
       "thisType",

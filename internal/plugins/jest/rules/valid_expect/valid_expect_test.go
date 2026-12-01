@@ -2700,9 +2700,8 @@ declare function idle(): Promise<void>;
 		})
 	})
 
-	// When `target` is omitted from tsconfig, stay conservative for TypeScript 5.9
-	// CommonJS compatibility (default ES5), while `module: "Node16"` and
-	// `module: "NodeNext"` derive a modern native-async target on both TS 5.9 and 6.0.
+	// When `target` is omitted from tsconfig, follow tsgo's `GetEmitScriptTarget()`
+	// (modern native-async target across CommonJS, Node16, and NodeNext).
 	t.Run("target-omitted", func(t *testing.T) {
 		omittedRoot := fixtures.GetRootDir()
 		omittedRoot.FS = utils.NewOverlayVFS(omittedRoot.FS, map[string]string{
@@ -2731,30 +2730,7 @@ declare function idle(): Promise<void>;
 }
 `,
 		})
-		t.Run("commonjs", func(t *testing.T) {
-			rule_tester.RunRuleTester(
-				omittedRoot,
-				"tsconfig-omitted-target.json",
-				t,
-				&valid_expect.ValidExpectRule,
-				nil,
-				[]rule_tester.InvalidTestCase{
-					{
-						Code: `type Task<T> = Promise<T>; test("omitted target preserves ES5 safety", (): Task<void> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
-						Errors: []rule_tester.InvalidTestCaseError{
-							{MessageId: "asyncMustBeAwaited"},
-						},
-					},
-					{
-						Code: `export {}; const Promise = { from: "fixture" }; test("omitted target guards TS2529", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
-						Errors: []rule_tester.InvalidTestCaseError{
-							{MessageId: "asyncMustBeAwaited"},
-						},
-					},
-				},
-			)
-		})
-		for _, cfg := range []string{"tsconfig-omitted-node16.json", "tsconfig-omitted-nodenext.json"} {
+		for _, cfg := range []string{"tsconfig-omitted-target.json", "tsconfig-omitted-node16.json", "tsconfig-omitted-nodenext.json"} {
 			t.Run(cfg, func(t *testing.T) {
 				rule_tester.RunRuleTester(
 					omittedRoot,
@@ -2764,18 +2740,18 @@ declare function idle(): Promise<void>;
 					nil,
 					[]rule_tester.InvalidTestCase{
 						{
-							Code: `export {}; const Promise = { from: "fixture" }; test("node module derives native async target", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+							Code: `export {}; const Promise = { from: "fixture" }; test("omitted target uses tsgo emit target", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
 							Output: []string{
-								`export {}; const Promise = { from: "fixture" }; test("node module derives native async target", async () => { await expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+								`export {}; const Promise = { from: "fixture" }; test("omitted target uses tsgo emit target", async () => { await expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
 							},
 							Errors: []rule_tester.InvalidTestCaseError{
 								{MessageId: "asyncMustBeAwaited"},
 							},
 						},
 						{
-							Code: `type Task<T> = Promise<T>; test("node module alias autofixes", (): Task<void> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+							Code: `type Task<T> = Promise<T>; test("omitted target alias autofixes", (): Task<void> => { expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
 							Output: []string{
-								`type Task<T> = Promise<T>; test("node module alias autofixes", async (): Task<void> => { await expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
+								`type Task<T> = Promise<T>; test("omitted target alias autofixes", async (): Task<void> => { await expect(Promise.resolve(7)).resolves.toBe(7); return Promise.resolve(); });`,
 							},
 							Errors: []rule_tester.InvalidTestCaseError{
 								{MessageId: "asyncMustBeAwaited"},

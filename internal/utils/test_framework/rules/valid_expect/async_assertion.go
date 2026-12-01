@@ -98,6 +98,7 @@ type overloadTable struct {
 type AsyncAssertionResolver struct {
 	sourceFile                     *ast.SourceFile
 	typeChecker                    *checker.Checker
+	compilerOptions                *core.CompilerOptions
 	refs                           *rule.RefStore
 	staticStrings                  *internalUtils.StaticStringEvaluator
 	disallowBuiltinToResolveReject bool
@@ -109,8 +110,6 @@ type AsyncAssertionResolver struct {
 	globalPromiseLikeType          *checker.Type
 	checkedGlobalPromiseValue      bool
 	hasGlobalPromiseValue          bool
-	checkedStrictNullChecks        bool
-	strictNullChecks               bool
 	blockAwaitCache                map[*ast.Block]*blockAwaitSummary
 	arrayPureSuffixCache           map[*ast.Node]*arrayPureSuffixInfo
 	syncFnReturnCache              map[*ast.Node]syncFnReturnSummary
@@ -123,10 +122,15 @@ type AsyncAssertionResolver struct {
 
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
 func NewAsyncAssertionResolver(ctx rule.RuleContext) *AsyncAssertionResolver {
+	var compilerOptions *core.CompilerOptions
+	if prog := ctx.Program(); prog != nil {
+		compilerOptions = prog.Options()
+	}
 	return &AsyncAssertionResolver{
-		sourceFile:  ctx.SourceFile,
-		typeChecker: ctx.TypeChecker,
-		refs:        ctx.Refs,
+		sourceFile:      ctx.SourceFile,
+		typeChecker:     ctx.TypeChecker,
+		compilerOptions: compilerOptions,
+		refs:            ctx.Refs,
 	}
 }
 
@@ -1772,18 +1776,10 @@ func (r *AsyncAssertionResolver) getGlobalPromiseLikeType() *checker.Type {
 }
 
 func (r *AsyncAssertionResolver) isStrictNullChecksEnabled() bool {
-	if r == nil || r.typeChecker == nil {
+	if r == nil || r.compilerOptions == nil {
 		return true
 	}
-	if !r.checkedStrictNullChecks {
-		r.checkedStrictNullChecks = true
-		r.strictNullChecks = !checker.Checker_isTypeAssignableTo(
-			r.typeChecker,
-			r.typeChecker.GetNullType(),
-			r.typeChecker.GetStringType(),
-		)
-	}
-	return r.strictNullChecks
+	return r.compilerOptions.GetStrictOptionValue(r.compilerOptions.StrictNullChecks)
 }
 
 func (r *AsyncAssertionResolver) hasValidAwaitedType(t *checker.Type) bool {
@@ -2419,80 +2415,6 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 		return true
 	}
 	if !checker.Checker_couldContainTypeVariables(tc)(targetParamType) {
-		return false
-	}
-	// If no type parameter of `target` is observed by the return type, type
-	// predicate, `this` parameter, sibling parameters, callback parameters, or
-	// type-parameter constraints, changing inferred type arguments cannot break
-	// callers.
-	observed := false
-	if targetRet := checker.Checker_getReturnTypeOfSignature(tc, target); targetRet != nil &&
-		typeContainsAnyTargetTypeParam(tc, targetRet, targetTPs) {
-		observed = true
-	}
-	if !observed {
-		if thisParam := target.ThisParameter(); thisParam != nil &&
-			typeContainsAnyTargetTypeParam(tc, tc.GetTypeOfSymbol(thisParam), targetTPs) {
-			observed = true
-		}
-	}
-	if !observed {
-		for j, p := range targetParams {
-			if j == argIdx || p == nil {
-				continue
-			}
-			if typeContainsAnyTargetTypeParam(tc, tc.GetTypeOfSymbol(p), targetTPs) {
-				observed = true
-				break
-			}
-		}
-	}
-	if !observed {
-		if decl := target.Declaration(); decl != nil {
-			if retNode := decl.Type(); retNode != nil && retNode.Kind == ast.KindTypePredicate {
-				observed = true
-			}
-			for _, tp := range decl.TypeParameters() {
-				if tp != nil && tp.Kind == ast.KindTypeParameter && tp.AsTypeParameterDeclaration().Constraint != nil {
-					observed = true
-					break
-				}
-			}
-		} else {
-			observed = true
-		}
-	}
-	if !observed {
-		for _, part := range internalUtils.UnionTypeParts(targetParamType) {
-			if part == nil {
-				continue
-			}
-			if part.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsTypeParameter) != 0 {
-				observed = true
-				break
-			}
-			for _, sig := range internalUtils.GetCallSignatures(tc, part) {
-				if thisParam := sig.ThisParameter(); thisParam != nil &&
-					typeContainsAnyTargetTypeParam(tc, tc.GetTypeOfSymbol(thisParam), targetTPs) {
-					observed = true
-					break
-				}
-				for _, p := range sig.Parameters() {
-					if typeContainsAnyTargetTypeParam(tc, tc.GetTypeOfSymbol(p), targetTPs) {
-						observed = true
-						break
-					}
-				}
-				if observed {
-					break
-				}
-			}
-			if observed {
-				break
-			}
-		}
-	}
-	if !observed {
 		return false
 	}
 	asyncTypeArgs := tc.GetTypeArguments(asyncRet)
@@ -3506,49 +3428,33 @@ func (r *AsyncAssertionResolver) containerTypeShadowFlags(cur *ast.Node) uint8 {
 	return flags
 }
 
-// configuredScriptTarget returns the effective script target shared by both
-// TypeScript 5.9 and 6.0+: explicit `compilerOptions.target`, or the Node
-// module target implied by `module: "Node16" | "Node18" | "Node20" | "NodeNext"`.
-// Otherwise returns `ScriptTargetNone` so omitted `target` stays conservative
-// for TypeScript 5.9 (where omitted `target` defaults to ES5).
-func (r *AsyncAssertionResolver) configuredScriptTarget() core.ScriptTarget {
-	if r == nil || r.typeChecker == nil {
+// emitScriptTarget returns tsgo's effective emit script target from the
+// program's CompilerOptions, or `ScriptTargetNone` in source-only mode where
+// no tsconfig-backed TypeChecker is available.
+func (r *AsyncAssertionResolver) emitScriptTarget() core.ScriptTarget {
+	if r == nil || r.typeChecker == nil || r.compilerOptions == nil {
 		return core.ScriptTargetNone
 	}
-	opts := checker.Checker_compilerOptions(r.typeChecker)
-	if opts == nil {
-		return core.ScriptTargetNone
-	}
-	if opts.Target != core.ScriptTargetNone {
-		return opts.Target
-	}
-	switch opts.Module {
-	case core.ModuleKindNode16, core.ModuleKindNode18, core.ModuleKindNode20:
-		return core.ScriptTargetES2022
-	case core.ModuleKindNodeNext:
-		return core.ScriptTargetESNext
-	default:
-		return core.ScriptTargetNone
-	}
+	return r.compilerOptions.GetEmitScriptTarget()
 }
 
 // needsES5AsyncReturnCtorCheck reports whether downlevel ES5 async emit could
 // use the return-type annotation's entity name as the runtime constructor
 // passed to `__awaiter` (TS1055 / wrong runtime constructor).
 func (r *AsyncAssertionResolver) needsES5AsyncReturnCtorCheck() bool {
-	return r.configuredScriptTarget() < core.ScriptTargetES2015
+	return r.emitScriptTarget() < core.ScriptTargetES2015
 }
 
 // hasTopLevelPromiseCollisionForDownlevelAsync mirrors TypeScript's
 // `checkCollisionWithGlobalPromiseInGeneratedCode` (TS2529): when emitting
-// downlevel async functions (`target < ES2017`, or omitted/unknown target),
-// a top-level runtime `Promise` declaration collides with the compiler-reserved
-// `Promise` identifier used by `__awaiter`.
+// downlevel async functions (`target < ES2017`, or unknown target in
+// source-only mode), a top-level `Promise` declaration collides with the
+// compiler-reserved `Promise` identifier used by `__awaiter`.
 func (r *AsyncAssertionResolver) hasTopLevelPromiseCollisionForDownlevelAsync() bool {
 	if r == nil || r.sourceFile == nil {
 		return false
 	}
-	if r.configuredScriptTarget() >= core.ScriptTargetES2017 {
+	if r.emitScriptTarget() >= core.ScriptTargetES2017 {
 		return false
 	}
 	return r.containerTypeShadowFlags(r.sourceFile.AsNode())&topLevelRuntimePromiseCollision != 0
