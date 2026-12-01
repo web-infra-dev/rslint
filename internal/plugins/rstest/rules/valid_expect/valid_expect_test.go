@@ -986,6 +986,21 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: `interface Ready { then(cb: () => Promise<void>, fail: (err: unknown) => never): Promise<void>; then<R>(cb: () => R, fail: null): Promise<R>; } const Native: { resolve(n: number): Ready } = Promise; test("generic overload changes inferred R", async () => { const work: Promise<void> = Native.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }, null); await work; });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Ready { then(cb: () => Promise<void>, fail: (err: unknown) => never): Promise<void>; then<R>(cb: () => R | PromiseLike<R>, fail: null): Promise<R>; } const Native: { resolve(n: number): Ready } = Promise; test("generic PromiseLike-unwrapping overload autofixes", async () => { const work: Promise<void> = Native.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }, null); await work; });`,
+				Output: []string{
+					`interface Ready { then(cb: () => Promise<void>, fail: (err: unknown) => never): Promise<void>; then<R>(cb: () => R | PromiseLike<R>, fail: null): Promise<R>; } const Native: { resolve(n: number): Ready } = Promise; test("generic PromiseLike-unwrapping overload autofixes", async () => { const work: Promise<void> = Native.resolve(7).then(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }, null); await work; });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally<T>(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("explicit type argument skips non-generic overload", async () => { const state: "ready" = await Native.resolve("ready").finally<void>(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
 				Output: []string{
 					`interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally<T>(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("explicit type argument skips non-generic overload", async () => { const state: "ready" = await Native.resolve("ready").finally<void>(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
@@ -1133,6 +1148,8 @@ declare global {
 	t.Run("target-es5", func(t *testing.T) {
 		es5Root := fixtures.GetRootDir()
 		es5Root.FS = utils.NewOverlayVFS(es5Root.FS, map[string]string{
+			tspath.ResolvePath(es5Root.Dir, "contract.ts"): `export interface Result { value: number }
+`,
 			tspath.ResolvePath(es5Root.Dir, "tsconfig-es5.json"): `{
   "extends": "./tsconfig.json",
   "compilerOptions": {
@@ -1150,6 +1167,12 @@ declare global {
 			[]rule_tester.InvalidTestCase{
 				{
 					Code: `export {}; const Promise = { from: "fixture" }; test("waits", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: `import type * as Promise from "./contract"; type Result = Promise.Result; test("waits", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
 					},
@@ -1193,6 +1216,76 @@ declare global {
 				},
 			},
 		)
+	})
+
+	t.Run("target-omitted-nodenext-and-lib-es5", func(t *testing.T) {
+		nodeRoot := fixtures.GetRootDir()
+		nodeRoot.FS = utils.NewOverlayVFS(nodeRoot.FS, map[string]string{
+			tspath.ResolvePath(nodeRoot.Dir, "tsconfig-nodenext.json"): `{
+  "compilerOptions": {
+    "module": "NodeNext",
+    "strict": true,
+    "lib": ["es2015", "es2017", "esnext", "DOM"]
+  }
+}
+`,
+			tspath.ResolvePath(nodeRoot.Dir, "env-es5.d.ts"): `interface Promise<T> {
+  then<R1 = T>(onfulfilled?: ((v: T) => R1 | Promise<R1>) | null): Promise<R1>;
+}
+declare function test(name: string, fn: () => void | Promise<void>): void;
+declare function expect(v: any): { resolves: { toBe(x: number): Promise<void> } };
+declare function start(): Promise<number>;
+declare function idle(): Promise<void>;
+`,
+			tspath.ResolvePath(nodeRoot.Dir, "tsconfig-es2022-lib-es5.json"): `{
+  "compilerOptions": {
+    "target": "es2022",
+    "lib": ["es5"],
+    "strict": true
+  }
+}
+`,
+		})
+		t.Run("nodenext", func(t *testing.T) {
+			rule_tester.RunRuleTester(
+				nodeRoot,
+				"tsconfig-nodenext.json",
+				t,
+				&valid_expect.ValidExpectRule,
+				nil,
+				[]rule_tester.InvalidTestCase{
+					{
+						Code: `export {}; const Promise = { from: "fixture" }; test("waits", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+						Output: []string{
+							`export {}; const Promise = { from: "fixture" }; test("waits", async () => { await expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+				},
+			)
+		})
+		t.Run("es2022-lib-es5", func(t *testing.T) {
+			rule_tester.RunRuleTester(
+				nodeRoot,
+				"tsconfig-es2022-lib-es5.json",
+				t,
+				&valid_expect.ValidExpectRule,
+				nil,
+				[]rule_tester.InvalidTestCase{
+					{
+						Code: `test("explicit Promise<void> under ES2022 + lib ES5", (): Promise<void> => { expect(start()).resolves.toBe(7); return idle(); });`,
+						Output: []string{
+							`test("explicit Promise<void> under ES2022 + lib ES5", async (): Promise<void> => { await expect(start()).resolves.toBe(7); return idle(); });`,
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+				},
+			)
+		})
 	})
 }
 

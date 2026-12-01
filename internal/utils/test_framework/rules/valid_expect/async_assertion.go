@@ -51,8 +51,9 @@ type arrayPureSuffixInfo struct {
 }
 
 type syncFnReturnSummary struct {
-	unrelatedCount int
-	unrelatedOnly  *ast.Node
+	unrelatedCount   int
+	unrelatedOnly    *ast.Node
+	valueReturnCount int
 }
 
 const (
@@ -60,27 +61,36 @@ const (
 	typeShadowGlobalThis
 	valueShadowPromise
 	valueShadowGlobalThis
-	// topLevelRuntimePromiseCollision marks runtime (non-ambient, non-type-only)
-	// declarations named `Promise` that collide with TypeScript's downlevel
-	// `__awaiter` helper under `target < ES2017` (TS2529).
+	// topLevelRuntimePromiseCollision marks declarations named `Promise` that
+	// collide with TypeScript's downlevel `__awaiter` helper under
+	// `target < ES2017` (TS2529).
 	topLevelRuntimePromiseCollision
 )
 
-type overloadCheckKey struct {
-	calleeType         *checker.Type
-	resolvedKey        *checker.Signature
-	callChainFlags     checker.SignatureFlags
-	argCount           int
-	typeArgCount       int
-	argIdx             int
-	hasSpread          bool
-	checkAllCandidates bool
+type overloadTableKey struct {
+	calleeType     *checker.Type
+	callChainFlags checker.SignatureFlags
+	argCount       int
+	typeArgCount   int
+	argIdx         int
+	hasSpread      bool
 }
 
-type overloadCheckSummary struct {
-	discIdx   int
-	byLiteral map[*checker.Type][]*checker.Signature
-	fallback  []*checker.Signature
+type indexedOverload struct {
+	sig   *checker.Signature
+	order int
+}
+
+type overloadTable struct {
+	orderOf                map[*checker.Signature]int
+	uniqueDeclOrder        map[*ast.Node]int
+	discIdx                int
+	byLiteral              map[*checker.Type][]indexedOverload
+	minLiteralOrder        int
+	literalEntryCount      int
+	fallback               []indexedOverload
+	allFallbackEquivalent  bool
+	firstFallbackDiffOrder int
 }
 
 // AsyncAssertionResolver caches per-file lookup state for resolving whether an
@@ -95,6 +105,8 @@ type AsyncAssertionResolver struct {
 	fileHasExtend                  bool
 	checkedGlobalPromiseType       bool
 	globalPromiseType              *checker.Type
+	checkedGlobalPromiseLikeType   bool
+	globalPromiseLikeType          *checker.Type
 	checkedGlobalPromiseValue      bool
 	hasGlobalPromiseValue          bool
 	checkedStrictNullChecks        bool
@@ -106,7 +118,7 @@ type AsyncAssertionResolver struct {
 	sameFileRuntimeValueCache      map[*ast.Symbol]bool
 	singleSameFileValueCache       map[*ast.Symbol]*ast.Node
 	validAwaitedTypeCache          map[*checker.Type]bool
-	overloadSummaryCache           map[overloadCheckKey]*overloadCheckSummary
+	overloadTableCache             map[overloadTableKey]*overloadTable
 }
 
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
@@ -1748,6 +1760,17 @@ func (r *AsyncAssertionResolver) getGlobalPromiseType() *checker.Type {
 	return r.globalPromiseType
 }
 
+func (r *AsyncAssertionResolver) getGlobalPromiseLikeType() *checker.Type {
+	if r == nil || r.typeChecker == nil {
+		return nil
+	}
+	if !r.checkedGlobalPromiseLikeType {
+		r.checkedGlobalPromiseLikeType = true
+		r.globalPromiseLikeType = r.getGlobalGenericType("PromiseLike")
+	}
+	return r.globalPromiseLikeType
+}
+
 func (r *AsyncAssertionResolver) isStrictNullChecksEnabled() bool {
 	if r == nil || r.typeChecker == nil {
 		return true
@@ -1848,18 +1871,19 @@ func (r *AsyncAssertionResolver) hasValidAwaitedTypeDepth(t *checker.Type, depth
 	return valid, nonCacheable
 }
 
-// hasGlobalPromiseConstructor reports whether both the global `Promise<T>` type
-// and the global `Promise` constructor value exist in the current program.
-// TypeScript's `createPromiseReturnType` requires both on all targets
-// (TS2468 / TS2705 when `lib: ["es5"]` lacks `declare var Promise`).
-func (r *AsyncAssertionResolver) hasGlobalPromiseConstructor() bool {
+// hasGlobalPromiseValueSymbol reports whether a global `Promise` value symbol
+// (constructor) exists in the current program. TypeScript's
+// `createPromiseReturnType` requires it on all targets when inferring an async
+// function with no value return expression (TS2468 / TS2705), whereas explicit
+// `: Promise<T>` annotations under `target >= ES2015` and async functions with
+// a preserved `return <expr>` only require the global `Promise<T>` type.
+func (r *AsyncAssertionResolver) hasGlobalPromiseValueSymbol() bool {
 	if r == nil || r.typeChecker == nil {
 		return true
 	}
 	if !r.checkedGlobalPromiseValue {
 		r.checkedGlobalPromiseValue = true
-		r.hasGlobalPromiseValue = r.getGlobalPromiseType() != nil &&
-			r.typeChecker.GetGlobalSymbol("Promise", ast.SymbolFlagsValue, nil) != nil
+		r.hasGlobalPromiseValue = r.typeChecker.GetGlobalSymbol("Promise", ast.SymbolFlagsValue, nil) != nil
 	}
 	return r.hasGlobalPromiseValue
 }
@@ -1868,7 +1892,7 @@ func (r *AsyncAssertionResolver) hasGlobalPromiseConstructor() bool {
 // the exact `Promise<Awaited<fnRetType>>` return type inferred when a sync
 // function returning `fnRetType` is marked `async`.
 func (r *AsyncAssertionResolver) createGeneratedAsyncReturnType(fnRetType *checker.Type) *checker.Type {
-	if r == nil || r.typeChecker == nil || !r.hasGlobalPromiseConstructor() {
+	if r == nil || r.typeChecker == nil {
 		return nil
 	}
 	// Guard with `getGlobalPromiseType()` before calling `Checker_createPromiseType`,
@@ -2315,58 +2339,332 @@ func (r *AsyncAssertionResolver) resolvedSigStaysSubtypeAfterAsync(
 	return true
 }
 
-func (r *AsyncAssertionResolver) buildOverloadCheckSummary(
-	key overloadCheckKey,
-	callSigs []*checker.Signature,
-	fnType *checker.Type,
-) *overloadCheckSummary {
+func typeContainsAnyTargetTypeParam(tc *checker.Checker, t *checker.Type, targetTPs []*checker.Type) bool {
+	if t == nil || len(targetTPs) == 0 || !checker.Checker_couldContainTypeVariables(tc)(t) {
+		return false
+	}
+	for _, part := range internalUtils.UnionTypeParts(t) {
+		if part == nil || !checker.Checker_couldContainTypeVariables(tc)(part) {
+			continue
+		}
+		if part.Flags()&checker.TypeFlagsTypeParameter != 0 {
+			for _, tp := range targetTPs {
+				if part == tp {
+					return true
+				}
+			}
+			continue
+		}
+		// Compound type containing type variables (e.g. `R[]`, `Promise<R>`):
+		// stay conservative rather than deeply re-implementing instantiation.
+		return true
+	}
+	return false
+}
+
+func (r *AsyncAssertionResolver) promisedWrapArg(t *checker.Type) *checker.Type {
+	if t == nil || t.ObjectFlags()&checker.ObjectFlagsReference == 0 {
+		return nil
+	}
+	target := t.Target()
+	if target == nil || (target != r.getGlobalPromiseType() && target != r.getGlobalPromiseLikeType()) {
+		return nil
+	}
+	typeArgs := r.typeChecker.GetTypeArguments(t)
+	if len(typeArgs) != 1 {
+		return nil
+	}
+	return typeArgs[0]
+}
+
+// genericCallInferenceChangesOnAsync reports whether converting `fn` to `async`
+// could change the inferred type arguments of a generic call signature (e.g.
+// `then<R>(cb: () => R, fail: null): Promise<R>` changing `R` from `void` to
+// `Promise<void>` -> TS2322). Standard Promise-unwrapping signatures like
+// `Promise.prototype.then<TResult1 = T>(onfulfilled?: (v: T) => TResult1 | PromiseLike<TResult1>)`
+// remain safe when the awaited result matches the already-inferred `TResult1`.
+func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
+	resolvedSig *checker.Signature,
+	argIdx int,
+	typeArgCount int,
+	fnRetType *checker.Type,
+) bool {
+	if r == nil || r.typeChecker == nil || resolvedSig == nil {
+		return false
+	}
+	target := resolvedSig.Target()
+	if target == nil {
+		return false
+	}
+	targetTPs := target.TypeParameters()
+	// Supplying any explicit type argument disables TypeScript type-argument
+	// inference completely (omitted trailing parameters take their defaults).
+	if len(targetTPs) == 0 || typeArgCount > 0 {
+		return false
+	}
 	tc := r.typeChecker
-	reordered := checker.Checker_reorderCandidates(tc, callSigs, key.callChainFlags)
-	resolvedKey := key.resolvedKey
-	resolvedDecl := resolvedKey.Declaration()
-	resolvedIdx := -1
-	for i, sig := range reordered {
-		if sig == resolvedKey {
-			resolvedIdx = i
-			break
+	asyncRet := r.createGeneratedAsyncReturnType(fnRetType)
+	if asyncRet == nil {
+		return true
+	}
+	if fnRetType != nil && checker.Checker_isTypeIdenticalTo(tc, fnRetType, asyncRet) {
+		return false
+	}
+	targetParams := target.Parameters()
+	if argIdx < 0 || argIdx >= len(targetParams) || (target.HasRestParameter() && argIdx == len(targetParams)-1) {
+		return true
+	}
+	targetParamType := tc.GetTypeOfSymbol(targetParams[argIdx])
+	if targetParamType == nil {
+		return true
+	}
+	if !checker.Checker_couldContainTypeVariables(tc)(targetParamType) {
+		return false
+	}
+	// If no type parameter of `target` is observed by the return type, type
+	// predicate, `this` parameter, sibling parameters, callback parameters, or
+	// type-parameter constraints, changing inferred type arguments cannot break
+	// callers.
+	observed := false
+	if targetRet := checker.Checker_getReturnTypeOfSignature(tc, target); targetRet != nil &&
+		typeContainsAnyTargetTypeParam(tc, targetRet, targetTPs) {
+		observed = true
+	}
+	if !observed {
+		if thisParam := target.ThisParameter(); thisParam != nil &&
+			typeContainsAnyTargetTypeParam(tc, tc.GetTypeOfSymbol(thisParam), targetTPs) {
+			observed = true
 		}
 	}
-	if resolvedIdx < 0 && resolvedDecl != nil {
-		declMatches := 0
-		declIdx := -1
-		for i, sig := range reordered {
-			if sig != nil && sig.Declaration() == resolvedDecl {
-				declMatches++
-				declIdx = i
+	if !observed {
+		for j, p := range targetParams {
+			if j == argIdx || p == nil {
+				continue
+			}
+			if typeContainsAnyTargetTypeParam(tc, tc.GetTypeOfSymbol(p), targetTPs) {
+				observed = true
+				break
 			}
 		}
-		if declMatches == 1 {
-			resolvedIdx = declIdx
-		}
 	}
-	var candidates []*checker.Signature
-	if !key.checkAllCandidates {
-		if resolvedIdx == 0 {
-			return &overloadCheckSummary{discIdx: -1}
-		}
-		if resolvedIdx > 0 {
-			candidates = reordered[:resolvedIdx]
+	if !observed {
+		if decl := target.Declaration(); decl != nil {
+			if retNode := decl.Type(); retNode != nil && retNode.Kind == ast.KindTypePredicate {
+				observed = true
+			}
+			for _, tp := range decl.TypeParameters() {
+				if tp != nil && tp.Kind == ast.KindTypeParameter && tp.AsTypeParameterDeclaration().Constraint != nil {
+					observed = true
+					break
+				}
+			}
 		} else {
-			candidates = reordered
-		}
-	} else {
-		candidates = reordered
-	}
-	var resolvedRet *checker.Type
-	if len(resolvedKey.TypeParameters()) == 0 {
-		if rr := checker.Checker_getReturnTypeOfSignature(tc, resolvedKey); rr != nil && !checker.Checker_couldContainTypeVariables(tc)(rr) {
-			resolvedRet = rr
+			observed = true
 		}
 	}
-	var risky []*checker.Signature
-	for i, sig := range candidates {
-		if sig == nil || sig == resolvedKey || (resolvedIdx >= 0 && i == resolvedIdx) {
+	if !observed {
+		for _, part := range internalUtils.UnionTypeParts(targetParamType) {
+			if part == nil {
+				continue
+			}
+			if part.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsTypeParameter) != 0 {
+				observed = true
+				break
+			}
+			for _, sig := range internalUtils.GetCallSignatures(tc, part) {
+				if thisParam := sig.ThisParameter(); thisParam != nil &&
+					typeContainsAnyTargetTypeParam(tc, tc.GetTypeOfSymbol(thisParam), targetTPs) {
+					observed = true
+					break
+				}
+				for _, p := range sig.Parameters() {
+					if typeContainsAnyTargetTypeParam(tc, tc.GetTypeOfSymbol(p), targetTPs) {
+						observed = true
+						break
+					}
+				}
+				if observed {
+					break
+				}
+			}
+			if observed {
+				break
+			}
+		}
+	}
+	if !observed {
+		return false
+	}
+	asyncTypeArgs := tc.GetTypeArguments(asyncRet)
+	if len(asyncTypeArgs) != 1 || asyncTypeArgs[0] == nil {
+		return true
+	}
+	promisedType := asyncTypeArgs[0]
+	resParams := resolvedSig.Parameters()
+	if argIdx >= len(resParams) {
+		return true
+	}
+	resParamType := tc.GetTypeOfSymbol(resParams[argIdx])
+	if resParamType == nil {
+		return true
+	}
+	var targetCallable []*checker.Type
+	for _, part := range internalUtils.UnionTypeParts(targetParamType) {
+		if part == nil {
 			continue
+		}
+		if part.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsTypeParameter) != 0 {
+			return true
+		}
+		if len(internalUtils.GetCallSignatures(tc, part)) > 0 {
+			targetCallable = append(targetCallable, part)
+		}
+	}
+	var resCallable []*checker.Type
+	for _, part := range internalUtils.UnionTypeParts(resParamType) {
+		if part == nil {
+			continue
+		}
+		if len(internalUtils.GetCallSignatures(tc, part)) > 0 {
+			resCallable = append(resCallable, part)
+		}
+	}
+	if len(targetCallable) == 0 || len(targetCallable) != len(resCallable) {
+		return true
+	}
+	for idx, tPart := range targetCallable {
+		tSigs := internalUtils.GetCallSignatures(tc, tPart)
+		rSigs := internalUtils.GetCallSignatures(tc, resCallable[idx])
+		if len(tSigs) != 1 || len(rSigs) != 1 || len(tSigs[0].TypeParameters()) > 0 {
+			return true
+		}
+		if thisParam := tSigs[0].ThisParameter(); thisParam != nil &&
+			typeContainsAnyTargetTypeParam(tc, tc.GetTypeOfSymbol(thisParam), targetTPs) {
+			return true
+		}
+		for _, p := range tSigs[0].Parameters() {
+			if typeContainsAnyTargetTypeParam(tc, tc.GetTypeOfSymbol(p), targetTPs) {
+				return true
+			}
+		}
+		tRet := checker.Checker_getReturnTypeOfSignature(tc, tSigs[0])
+		rRet := checker.Checker_getReturnTypeOfSignature(tc, rSigs[0])
+		if tRet == nil || rRet == nil {
+			return true
+		}
+		// Require `tRet` to consist solely of a single `target` type parameter `U`
+		// and at least one `PromiseLike<U>` / `Promise<U>` wrapper arm.
+		var inferredTP *checker.Type
+		hasPromiseWrap := false
+		for _, arm := range internalUtils.UnionTypeParts(tRet) {
+			if arm == nil {
+				return true
+			}
+			if arm.Flags()&checker.TypeFlagsTypeParameter != 0 {
+				inTarget := false
+				for _, tp := range targetTPs {
+					if arm == tp {
+						inTarget = true
+						break
+					}
+				}
+				if !inTarget || (inferredTP != nil && inferredTP != arm) {
+					return true
+				}
+				inferredTP = arm
+				continue
+			}
+			if arg := r.promisedWrapArg(arm); arg != nil && arg.Flags()&checker.TypeFlagsTypeParameter != 0 {
+				inTarget := false
+				for _, tp := range targetTPs {
+					if arg == tp {
+						inTarget = true
+						break
+					}
+				}
+				if !inTarget || (inferredTP != nil && inferredTP != arg) {
+					return true
+				}
+				inferredTP = arg
+				hasPromiseWrap = true
+				continue
+			}
+			return true
+		}
+		if inferredTP == nil || !hasPromiseWrap {
+			return true
+		}
+		// Verify that `U` was already inferred to the exact `promisedType`
+		// produced by `async` (catching e.g. `Promise<Promise<number>>`
+		// collapsing to `Promise<number>`, or `Task<number>` against `R | Promise<R>`).
+		if promisedType.Flags()&checker.TypeFlagsAny != 0 && rRet.Flags()&checker.TypeFlagsAny != 0 {
+			continue
+		}
+		matchedWrap := false
+		for _, arm := range internalUtils.UnionTypeParts(rRet) {
+			if arg := r.promisedWrapArg(arm); arg != nil {
+				if !checker.Checker_isTypeIdenticalTo(tc, arg, promisedType) {
+					return true
+				}
+				matchedWrap = true
+			}
+		}
+		if !matchedWrap {
+			return true
+		}
+	}
+	return false
+}
+
+func overloadSignaturesSameOutcome(
+	tc *checker.Checker,
+	a *checker.Signature,
+	b *checker.Signature,
+	argCount int,
+	argIdx int,
+) bool {
+	if a == nil || b == nil || len(a.TypeParameters()) > 0 || len(b.TypeParameters()) > 0 {
+		return false
+	}
+	retA := checker.Checker_getReturnTypeOfSignature(tc, a)
+	retB := checker.Checker_getReturnTypeOfSignature(tc, b)
+	if retA == nil || retB == nil ||
+		checker.Checker_couldContainTypeVariables(tc)(retA) ||
+		checker.Checker_couldContainTypeVariables(tc)(retB) ||
+		!checker.Checker_isTypeIdenticalTo(tc, retA, retB) {
+		return false
+	}
+	return overloadSiblingParamsIdentical(tc, a, b, argCount, argIdx)
+}
+
+func (r *AsyncAssertionResolver) buildOverloadTable(
+	key overloadTableKey,
+	callSigs []*checker.Signature,
+	fnType *checker.Type,
+) *overloadTable {
+	tc := r.typeChecker
+	reordered := checker.Checker_reorderCandidates(tc, callSigs, key.callChainFlags)
+	table := &overloadTable{
+		orderOf:                make(map[*checker.Signature]int, len(reordered)),
+		uniqueDeclOrder:        make(map[*ast.Node]int, len(reordered)),
+		discIdx:                -1,
+		minLiteralOrder:        -1,
+		firstFallbackDiffOrder: -1,
+	}
+	var surviving []indexedOverload
+	for i, sig := range reordered {
+		if sig == nil {
+			continue
+		}
+		if _, exists := table.orderOf[sig]; !exists {
+			table.orderOf[sig] = i
+		}
+		if decl := sig.Declaration(); decl != nil {
+			if _, exists := table.uniqueDeclOrder[decl]; !exists {
+				table.uniqueDeclOrder[decl] = i
+			} else {
+				table.uniqueDeclOrder[decl] = -1
+			}
 		}
 		if key.typeArgCount > 0 {
 			tp := sig.TypeParameters()
@@ -2389,22 +2687,14 @@ func (r *AsyncAssertionResolver) buildOverloadCheckSummary(
 				}
 			}
 		}
-		earlierRet := checker.Checker_getReturnTypeOfSignature(tc, sig)
-		if !key.hasSpread && earlierRet != nil && resolvedRet != nil &&
-			len(sig.TypeParameters()) == 0 &&
-			!checker.Checker_couldContainTypeVariables(tc)(earlierRet) &&
-			checker.Checker_isTypeIdenticalTo(tc, earlierRet, resolvedRet) &&
-			overloadSiblingParamsIdentical(tc, sig, resolvedKey, key.argCount, key.argIdx) {
-			continue
-		}
-		risky = append(risky, sig)
+		surviving = append(surviving, indexedOverload{sig: sig, order: i})
 	}
-	summary := &overloadCheckSummary{discIdx: -1}
-	if len(risky) == 0 {
-		return summary
+	if len(surviving) == 0 {
+		return table
 	}
-	// Index literal-discriminated candidates by the highest-cardinality sibling
-	// parameter column so repeated calls against large overload tables stay O(1).
+	// Index literal-discriminated candidates ONCE per callee shape by the
+	// highest-cardinality sibling parameter column so repeated calls—even when
+	// each call resolves to a distinct overload—stay O(1) per call.
 	if !key.hasSpread && key.argCount > 1 {
 		bestIdx := -1
 		bestDistinct := 0
@@ -2417,7 +2707,8 @@ func (r *AsyncAssertionResolver) buildOverloadCheckSummary(
 			bucketCounts := map[*checker.Type]int{}
 			covered := 0
 			maxBucket := 0
-			for _, sig := range risky {
+			for _, entry := range surviving {
+				sig := entry.sig
 				if len(sig.TypeParameters()) > 0 {
 					continue
 				}
@@ -2464,38 +2755,67 @@ func (r *AsyncAssertionResolver) buildOverloadCheckSummary(
 			}
 		}
 		if bestIdx >= 0 {
-			summary.discIdx = bestIdx
-			summary.byLiteral = map[*checker.Type][]*checker.Signature{}
-			for _, sig := range risky {
+			table.discIdx = bestIdx
+			table.byLiteral = map[*checker.Type][]indexedOverload{}
+			for _, entry := range surviving {
+				sig := entry.sig
 				if len(sig.TypeParameters()) == 0 {
 					params := sig.Parameters()
 					if bestIdx < len(params) && (!sig.HasRestParameter() || bestIdx != len(params)-1) {
 						paramType := tc.GetTypeOfSymbol(params[bestIdx])
 						if isNonEnumUnitLiteralUnion(paramType) {
+							if table.minLiteralOrder < 0 || entry.order < table.minLiteralOrder {
+								table.minLiteralOrder = entry.order
+							}
+							table.literalEntryCount++
 							hasUndef := false
 							for _, part := range internalUtils.UnionTypeParts(paramType) {
 								if unit := canonicalUnitType(tc, part); unit != nil {
 									if unit.Flags()&checker.TypeFlagsUndefined != 0 {
 										hasUndef = true
 									}
-									summary.byLiteral[unit] = append(summary.byLiteral[unit], sig)
+									table.byLiteral[unit] = append(table.byLiteral[unit], entry)
 								}
 							}
 							if !hasUndef && isOptionalParamSymbol(params[bestIdx]) {
 								undef := tc.GetUndefinedType()
-								summary.byLiteral[undef] = append(summary.byLiteral[undef], sig)
+								table.byLiteral[undef] = append(table.byLiteral[undef], entry)
 							}
 							continue
 						}
 					}
 				}
-				summary.fallback = append(summary.fallback, sig)
+				table.fallback = append(table.fallback, entry)
 			}
-			return summary
+		} else {
+			table.fallback = surviving
 		}
+	} else {
+		table.fallback = surviving
 	}
-	summary.fallback = risky
-	return summary
+	if !key.hasSpread && len(table.fallback) > maxPerCallOverloadProbe {
+		first := table.fallback[0].sig
+		allEq := len(first.TypeParameters()) == 0
+		if allEq {
+			if firstRet := checker.Checker_getReturnTypeOfSignature(tc, first); firstRet == nil ||
+				checker.Checker_couldContainTypeVariables(tc)(firstRet) {
+				allEq = false
+			}
+		}
+		if allEq {
+			for k := 1; k < len(table.fallback); k++ {
+				if !overloadSignaturesSameOutcome(tc, table.fallback[k].sig, first, key.argCount, key.argIdx) {
+					allEq = false
+					table.firstFallbackDiffOrder = table.fallback[k].order
+					break
+				}
+			}
+		} else {
+			table.firstFallbackDiffOrder = table.fallback[0].order
+		}
+		table.allFallbackEquivalent = allEq
+	}
+	return table
 }
 
 func (r *AsyncAssertionResolver) candidateRejectedByLiteralSibling(
@@ -2584,7 +2904,7 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 		}
 	}
 	callSigs := internalUtils.GetCallSignatures(tc, calleeType)
-	if len(callSigs) <= 1 {
+	if len(callSigs) == 0 {
 		return false
 	}
 	resolvedSig := checker.Checker_getResolvedSignature(tc, callNode, nil, checker.CheckModeNormal)
@@ -2595,53 +2915,99 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 	if call.TypeArguments != nil {
 		typeArgCount = len(call.TypeArguments.Nodes)
 	}
+	if r.genericCallInferenceChangesOnAsync(resolvedSig, argIdx, typeArgCount, fnRetType) {
+		return true
+	}
+	if len(callSigs) <= 1 {
+		return false
+	}
 	// If `resolvedSig` does not remain a `subtypeRelation` (Pass 1) winner
 	// after `fn` becomes `async`, a later overload could win Pass 1 (or win
 	// Pass 2 via `reorderCandidates`).
 	checkAllCandidates := hasSpread || !r.resolvedSigStaysSubtypeAfterAsync(resolvedSig, args, argIdx, typeArgCount, fnType, fnRetType)
 	// Unwrap call-site generic instantiations (`Target()` with type parameters)
-	// so every instantiation of the same generic overload shares one cache key,
 	// while keeping instantiated generic-interface members distinct (e.g.
 	// `Cleanup<A, B> & Cleanup<C, D>` share a non-generic `Target()`).
 	resolvedKey := resolvedSig
 	if target := resolvedSig.Target(); target != nil && len(target.TypeParameters()) > 0 {
 		resolvedKey = target
 	}
-	key := overloadCheckKey{
-		calleeType:         calleeType,
-		resolvedKey:        resolvedKey,
-		callChainFlags:     callChainFlags,
-		argCount:           len(args),
-		typeArgCount:       typeArgCount,
-		argIdx:             argIdx,
-		hasSpread:          hasSpread,
-		checkAllCandidates: checkAllCandidates,
+	key := overloadTableKey{
+		calleeType:     calleeType,
+		callChainFlags: callChainFlags,
+		argCount:       len(args),
+		typeArgCount:   typeArgCount,
+		argIdx:         argIdx,
+		hasSpread:      hasSpread,
 	}
-	var summary *overloadCheckSummary
-	if r.overloadSummaryCache != nil {
-		summary = r.overloadSummaryCache[key]
+	var table *overloadTable
+	if r.overloadTableCache != nil {
+		table = r.overloadTableCache[key]
 	}
-	if summary == nil {
-		summary = r.buildOverloadCheckSummary(key, callSigs, fnType)
-		if r.overloadSummaryCache == nil {
-			r.overloadSummaryCache = map[overloadCheckKey]*overloadCheckSummary{}
+	if table == nil {
+		table = r.buildOverloadTable(key, callSigs, fnType)
+		if r.overloadTableCache == nil {
+			r.overloadTableCache = map[overloadTableKey]*overloadTable{}
 		}
-		r.overloadSummaryCache[key] = summary
+		r.overloadTableCache[key] = table
 	}
-	if len(summary.fallback) == 0 && len(summary.byLiteral) == 0 {
+	resolvedOrder, ok := table.orderOf[resolvedKey]
+	if !ok {
+		if decl := resolvedKey.Declaration(); decl != nil {
+			if idx, exists := table.uniqueDeclOrder[decl]; exists && idx >= 0 {
+				resolvedOrder = idx
+				ok = true
+			}
+		}
+	}
+	if !ok {
+		resolvedOrder = -1
+	}
+	if !checkAllCandidates && resolvedOrder == 0 {
 		return false
 	}
-	if len(summary.fallback) > maxPerCallOverloadProbe {
+	if len(table.fallback) == 0 && len(table.byLiteral) == 0 {
+		return false
+	}
+	isCompetingCandidate := func(entry indexedOverload) bool {
+		if entry.sig == nil || entry.sig == resolvedKey || (resolvedOrder >= 0 && entry.order == resolvedOrder) {
+			return false
+		}
+		if !checkAllCandidates && resolvedOrder >= 0 && entry.order >= resolvedOrder {
+			return false
+		}
+		if !hasSpread && overloadSignaturesSameOutcome(tc, entry.sig, resolvedKey, len(args), argIdx) {
+			return false
+		}
 		return true
 	}
-	for _, sig := range summary.fallback {
-		if hasSpread || !r.candidateRejectedByLiteralSibling(sig, args, argIdx, -1) {
-			return true
+	if len(table.fallback) > 0 {
+		if len(table.fallback) <= maxPerCallOverloadProbe {
+			for _, entry := range table.fallback {
+				if !isCompetingCandidate(entry) {
+					continue
+				}
+				if hasSpread || !r.candidateRejectedByLiteralSibling(entry.sig, args, argIdx, -1) {
+					return true
+				}
+			}
+		} else if checkAllCandidates || resolvedOrder < 0 || table.fallback[0].order < resolvedOrder {
+			if !hasSpread && (table.allFallbackEquivalent || (!checkAllCandidates && resolvedOrder >= 0 && table.firstFallbackDiffOrder >= 0 && resolvedOrder <= table.firstFallbackDiffOrder)) {
+				if !overloadSignaturesSameOutcome(tc, table.fallback[0].sig, resolvedKey, len(args), argIdx) {
+					return true
+				}
+			} else {
+				return true
+			}
 		}
 	}
-	if summary.discIdx >= 0 && len(summary.byLiteral) > 0 {
-		discArg := args[summary.discIdx]
+	if table.discIdx >= 0 && len(table.byLiteral) > 0 &&
+		(checkAllCandidates || resolvedOrder < 0 || table.minLiteralOrder < resolvedOrder) {
+		discArg := args[table.discIdx]
 		if !r.isContextInsensitiveSiblingArg(discArg) {
+			if checkAllCandidates && table.literalEntryCount == 1 && table.minLiteralOrder == resolvedOrder {
+				return false
+			}
 			return true
 		}
 		argType := tc.GetTypeAtLocation(discArg)
@@ -2661,12 +3027,15 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 				return true
 			}
 			if isNonEnumUnitLiteralPart(part) {
-				bucket := summary.byLiteral[canonicalUnitType(tc, part)]
+				bucket := table.byLiteral[canonicalUnitType(tc, part)]
 				if len(bucket) > maxPerCallOverloadProbe {
 					return true
 				}
-				for _, sig := range bucket {
-					if !r.candidateRejectedByLiteralSibling(sig, args, argIdx, summary.discIdx) {
+				for _, entry := range bucket {
+					if !isCompetingCandidate(entry) {
+						continue
+					}
+					if !r.candidateRejectedByLiteralSibling(entry.sig, args, argIdx, table.discIdx) {
 						return true
 					}
 				}
@@ -2680,6 +3049,9 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 				continue
 			}
 			// `any`, `never`, `void`, enums, generics, or objects could match a literal arm.
+			if checkAllCandidates && table.literalEntryCount == 1 && table.minLiteralOrder == resolvedOrder {
+				continue
+			}
 			return true
 		}
 	}
@@ -2761,6 +3133,7 @@ func (r *AsyncAssertionResolver) getSyncFnReturnSummary(fn *ast.Node) syncFnRetu
 				if ret == nil || ret.Expression == nil {
 					return
 				}
+				summary.valueReturnCount++
 				if !r.isLikelyAsyncReturnExpr(ret.Expression) {
 					summary.unrelatedCount++
 					if summary.unrelatedCount == 1 {
@@ -2771,7 +3144,7 @@ func (r *AsyncAssertionResolver) getSyncFnReturnSummary(fn *ast.Node) syncFnRetu
 			}
 			node.ForEachChild(func(child *ast.Node) bool {
 				visit(child)
-				return summary.unrelatedCount > 1
+				return summary.unrelatedCount > 1 && summary.valueReturnCount > 0
 			})
 		}
 		visit(body)
@@ -2794,6 +3167,32 @@ func (r *AsyncAssertionResolver) hasUnrelatedSyncReturn(fn *ast.Node, reportNode
 		(summary.unrelatedCount == 1 && internalUtils.SkipAssertionsAndParens(summary.unrelatedOnly) != internalUtils.SkipAssertionsAndParens(reportNode))
 }
 
+func (r *AsyncAssertionResolver) hasRequiredGlobalPromiseBindingsForAsync(fn *ast.Node) bool {
+	if r == nil || r.typeChecker == nil {
+		return true
+	}
+	if r.getGlobalPromiseType() == nil {
+		return false
+	}
+	if r.hasGlobalPromiseValueSymbol() {
+		return true
+	}
+	// With a global `Promise<T>` interface but no global `Promise` value
+	// constructor (e.g. `lib: ["ES5"]`), TypeScript only requires the
+	// constructor value when:
+	// - an explicit return annotation is lowered to ES5 (`target < ES2015`, TS2705), or
+	// - an unannotated block-bodied async function has no value-return expression
+	//   (`createPromiseReturnType`, TS2468/TS2705). Expression-bodied arrow
+	//   functions always use `createPromiseType` and do not need the constructor.
+	if fn.Type() != nil {
+		return !r.needsES5AsyncReturnCtorCheck()
+	}
+	if body := fn.Body(); body != nil && body.Kind != ast.KindBlock {
+		return true
+	}
+	return r.getSyncFnReturnSummary(fn).valueReturnCount > 0
+}
+
 func (r *AsyncAssertionResolver) isFunctionSafelyAsyncFixable(fn *ast.Node) bool {
 	if ast.HasSyntacticModifier(fn, ast.ModifierFlagsAsync) {
 		return true
@@ -2809,7 +3208,7 @@ func (r *AsyncAssertionResolver) isFunctionSafelyAsyncFixable(fn *ast.Node) bool
 	if functionAsteriskToken(fn) != nil {
 		return false
 	}
-	if !r.hasGlobalPromiseConstructor() {
+	if !r.hasRequiredGlobalPromiseBindingsForAsync(fn) {
 		return false
 	}
 	if r.hasTopLevelPromiseCollisionForDownlevelAsync() {
@@ -3040,7 +3439,11 @@ func (r *AsyncAssertionResolver) containerTypeShadowFlags(cur *ast.Node) uint8 {
 				switch nb.Kind {
 				case ast.KindNamespaceImport:
 					markType(nb.Name())
-					markValue(nb.Name(), !isTypeOnlyClause)
+					// TypeScript's `needCollisionCheckForIdentifier` exempts
+					// `ImportClause`, `ImportEqualsDeclaration`, and `ImportSpecifier`
+					// when type-only, but NOT `NamespaceImport`, so even
+					// `import type * as Promise from '...'` triggers TS2529 under ES5 emit.
+					markValue(nb.Name(), true)
 				case ast.KindNamedImports:
 					if elems := nb.AsNamedImports().Elements; elems != nil {
 						for _, el := range elems.Nodes {
@@ -3103,10 +3506,11 @@ func (r *AsyncAssertionResolver) containerTypeShadowFlags(cur *ast.Node) uint8 {
 	return flags
 }
 
-// configuredScriptTarget returns the explicitly configured `compilerOptions.target`,
-// or `ScriptTargetNone` when unset or in source-only mode. Using the explicit
-// target rather than `Checker.languageVersion` stays conservative when `target`
-// is omitted (which defaults to ES5 in TypeScript 5.9 and ES2025 in 6.0+).
+// configuredScriptTarget returns the effective script target shared by both
+// TypeScript 5.9 and 6.0+: explicit `compilerOptions.target`, or the Node
+// module target implied by `module: "Node16" | "Node18" | "Node20" | "NodeNext"`.
+// Otherwise returns `ScriptTargetNone` so omitted `target` stays conservative
+// for TypeScript 5.9 (where omitted `target` defaults to ES5).
 func (r *AsyncAssertionResolver) configuredScriptTarget() core.ScriptTarget {
 	if r == nil || r.typeChecker == nil {
 		return core.ScriptTargetNone
@@ -3115,7 +3519,17 @@ func (r *AsyncAssertionResolver) configuredScriptTarget() core.ScriptTarget {
 	if opts == nil {
 		return core.ScriptTargetNone
 	}
-	return opts.Target
+	if opts.Target != core.ScriptTargetNone {
+		return opts.Target
+	}
+	switch opts.Module {
+	case core.ModuleKindNode16, core.ModuleKindNode18, core.ModuleKindNode20:
+		return core.ScriptTargetES2022
+	case core.ModuleKindNodeNext:
+		return core.ScriptTargetESNext
+	default:
+		return core.ScriptTargetNone
+	}
 }
 
 // needsES5AsyncReturnCtorCheck reports whether downlevel ES5 async emit could
@@ -3996,6 +4410,12 @@ func (r *AsyncAssertionResolver) isSafeTerminalReturnStrip(ret *ast.Node, expr *
 	}
 	fn := ret.Parent.Parent
 	if fn == nil || fn.Type() != nil {
+		return false
+	}
+	// Stripping the sole value `return` when no global `Promise` constructor
+	// value exists (`lib: ["ES5"]`) would force TypeScript's
+	// `createPromiseReturnType` -> TS2468/TS2705; preserve `return await` instead.
+	if r != nil && r.typeChecker != nil && !r.hasGlobalPromiseValueSymbol() {
 		return false
 	}
 	if fn.Kind != ast.KindArrowFunction && fn.Kind != ast.KindFunctionExpression {
