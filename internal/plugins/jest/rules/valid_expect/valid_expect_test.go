@@ -2003,6 +2003,103 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Object payloads (`{ id: 7 }`), generic outer `Promise.all(items)` (`items: T[]`),
+			// and unrelated generic titles (`test<T>(name: T, cb: () => void)`) do not
+			// depend on the target signature's inferred callback return type and must autofix.
+			{
+				Code: `declare function later(id: number): Promise<number>; test("object payload in Promise.then", async () => { await Promise.resolve({ id: 7 }).then(row => { expect(later(row.id)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`declare function later(id: number): Promise<number>; test("object payload in Promise.then", async () => { await Promise.resolve({ id: 7 }).then(async row => { await expect(later(row.id)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function later(n: number): Promise<number>; function checkAll<T>(items: T[]) { return Promise.all(items).then(rows => { expect(later(rows.length)).resolves.toBe(0); }); }`,
+				Output: []string{
+					`declare function later(n: number): Promise<number>; function checkAll<T>(items: T[]) { return Promise.all(items).then(async rows => { await expect(later(rows.length)).resolves.toBe(0); }); }`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function test<T>(name: T, cb: () => void): void; test("generic title with void cb", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				Output: []string{
+					`declare function test<T>(name: T, cb: () => void): void; test("generic title with void cb", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Equivalent overloads must keep autofix for computed titles (`getTitle()`)
+			// and buckets with more than 16 equivalent candidates.
+			{
+				Code: `declare function test(name: "works", cb: () => Promise<void>): void; declare function test(name: "works", cb: () => void): void; function getTitle(): "works" { return "works"; } test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				Output: []string{
+					`declare function test(name: "works", cb: () => Promise<void>): void; declare function test(name: "works", cb: () => void): void; function getTitle(): "works" { return "works"; } test(getTitle(), async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function test(name: "other", cb: () => Promise<void>): string; ` +
+					strings.Repeat(`declare function test(name: "works", cb: () => Promise<void>): void; `, 20) +
+					`declare function test(name: "works", cb: () => void): void; test("works", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				Output: []string{
+					`declare function test(name: "other", cb: () => Promise<void>): string; ` +
+						strings.Repeat(`declare function test(name: "works", cb: () => Promise<void>): void; `, 20) +
+						`declare function test(name: "works", cb: () => void): void; test("works", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// A contextually-typed generic wrapper shares `Runner`'s type parameter `R`
+			// pointer at the call site, so `R` can infer to `R` itself and must NOT
+			// autofix when turning `cb` async would widen `R` to `Promise<unknown>`.
+			{
+				Code: `type Runner = <R extends PromiseLike<unknown>>(title: string, cb: () => R | Promise<unknown>, check?: (r: R) => void) => R; declare const test: Runner; const wrap: Runner = (title, cb, check) => { const value = cb(); const r = test(title, () => { expect(Promise.resolve(7)).resolves.toBe(7); return value; }); check?.(r); return r; };`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `type Runner = <R extends PromiseLike<unknown>>(title?: string, cb?: () => R | void) => R; declare const test: Runner; const wrap: Runner = () => { return test("works", () => { expect(Promise.resolve(7)).resolves.toBe(7); }); };`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Overloads that differ by type predicate (`asserts val is string`),
+			// `this:` parameter type, callback parameter contextual type, or
+			// callback awaited return contextual type are NOT equivalent and must
+			// skip autofix.
+			{
+				Code: `declare function test(name: "works", cb: () => Promise<void>, val: unknown): void; declare function test(name: "works", cb: () => void, val: unknown): asserts val is string; function getTitle(): "works" { return "works"; } function run(v: unknown) { test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }, v); return v.toUpperCase(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function test(this: { a: number }, name: "works", cb: () => Promise<void>): void; declare function test(this: void, name: "works", cb: () => void): void; function getTitle(): "works" { return "works"; } test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function test(name: "works", cb: (x: string) => Promise<void>): void; declare function test(name: "works", cb: (x: number) => void): void; function getTitle(): "works" { return "works"; } test(getTitle(), (x) => { const n: number = x; expect(Promise.resolve(n)).resolves.toBe(7); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare const cond: boolean; declare function test(name: "works", cb: () => Promise<((x: string) => void) | undefined>): void; declare function test(name: "works", cb: () => Promise<((x: number) => void) | undefined> | void): void; function getTitle(): "works" { return "works"; } test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); if (cond) { return Promise.resolve((x) => { const n: number = x; void n; }); } });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 			// Non-weak intersections (`object & { foo?: number }`) accept inline functions
 			// and must not be filtered out as non-callable overloads.
 			{
@@ -3059,6 +3156,40 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		fmt.Fprintf(&distinctTitleOverloads, "test('t%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
 	}
 
+	var sharedUnionOverloads strings.Builder
+	sharedUnionOverloads.WriteString("type Labels = ")
+	for i := range 1024 {
+		if i > 0 {
+			sharedUnionOverloads.WriteString(" | ")
+		}
+		fmt.Fprintf(&sharedUnionOverloads, "'case%d'", i)
+	}
+	sharedUnionOverloads.WriteString(";\n")
+	for i := range 1024 {
+		fmt.Fprintf(&sharedUnionOverloads, "declare function test(title: Labels, cb: () => Promise<void>): 'r%d';\n", i)
+	}
+	sharedUnionOverloads.WriteString("declare function test(title: Labels, cb: () => void | object): 'fallback';\n")
+	for i := range 128 {
+		fmt.Fprintf(&sharedUnionOverloads, "test('case%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
+	}
+
+	var distinctWideUnionOverloads strings.Builder
+	distinctWideUnionOverloads.WriteString("type BaseLabels = ")
+	for i := range 256 {
+		if i > 0 {
+			distinctWideUnionOverloads.WriteString(" | ")
+		}
+		fmt.Fprintf(&distinctWideUnionOverloads, "'base%d'", i)
+	}
+	distinctWideUnionOverloads.WriteString(";\n")
+	for i := range 256 {
+		fmt.Fprintf(&distinctWideUnionOverloads, "declare function test(title: BaseLabels | 'extra%d', cb: () => Promise<void>): 'r%d';\n", i, i)
+	}
+	distinctWideUnionOverloads.WriteString("declare function test(title: BaseLabels, cb: () => void | object): 'fallback';\n")
+	for i := range 256 {
+		fmt.Fprintf(&distinctWideUnionOverloads, "test('base%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
@@ -3073,6 +3204,8 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		{name: "jest-multi-column-literal-overloads-1024x1024", code: multiColLiteralOverloads.String(), wantDiagSize: 1024, wantFix: true},
 		{name: "jest-enum-fallback-overloads-512x512", code: enumFallbackOverloads.String(), wantDiagSize: 512, wantFix: false},
 		{name: "jest-distinct-overload-titles-1024x2048", code: distinctTitleOverloads.String(), wantDiagSize: 1024, wantFix: false},
+		{name: "jest-shared-union-overloads-1024x1024", code: sharedUnionOverloads.String(), wantDiagSize: 128, wantFix: false},
+		{name: "jest-distinct-wide-union-overloads-256x256", code: distinctWideUnionOverloads.String(), wantDiagSize: 256, wantFix: false},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {

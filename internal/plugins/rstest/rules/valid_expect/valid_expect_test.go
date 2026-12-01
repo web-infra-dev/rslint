@@ -1001,6 +1001,30 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: `declare function later(id: number): Promise<number>; test("object payload in Promise.then", async () => { await Promise.resolve({ id: 7 }).then(row => { expect(later(row.id)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`declare function later(id: number): Promise<number>; test("object payload in Promise.then", async () => { await Promise.resolve({ id: 7 }).then(async row => { await expect(later(row.id)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function test(name: "works", cb: () => Promise<void>): void; declare function test(name: "works", cb: () => void): void; function getTitle(): "works" { return "works"; } test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				Output: []string{
+					`declare function test(name: "works", cb: () => Promise<void>): void; declare function test(name: "works", cb: () => void): void; function getTitle(): "works" { return "works"; } test(getTitle(), async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function test(name: "works", cb: () => Promise<void>, val: unknown): void; declare function test(name: "works", cb: () => void, val: unknown): asserts val is string; function getTitle(): "works" { return "works"; } function run(v: unknown) { test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }, v); return v.toUpperCase(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally<T>(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("explicit type argument skips non-generic overload", async () => { const state: "ready" = await Native.resolve("ready").finally<void>(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
 				Output: []string{
 					`interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally<T>(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("explicit type argument skips non-generic overload", async () => { const state: "ready" = await Native.resolve("ready").finally<void>(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
@@ -1278,6 +1302,47 @@ declare function idle(): Promise<void>;
 						Code: `test("explicit Promise<void> under ES2022 + lib ES5", (): Promise<void> => { expect(start()).resolves.toBe(7); return idle(); });`,
 						Output: []string{
 							`test("explicit Promise<void> under ES2022 + lib ES5", async (): Promise<void> => { await expect(start()).resolves.toBe(7); return idle(); });`,
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+				},
+			)
+		})
+		// Under `alwaysAwait: true`, a callback whose contextual return type
+		// requires `Promise<R>` (`R extends object`) must keep `return await`
+		// instead of stripping `return` to `Promise<void>` (TS2345).
+		t.Run("preserve-returned-assertion-object", func(t *testing.T) {
+			constrainedRoot := fixtures.GetRootDir()
+			constrainedRoot.FS = utils.NewOverlayVFS(constrainedRoot.FS, map[string]string{
+				tspath.ResolvePath(constrainedRoot.Dir, "runner.d.ts"): `interface Assertion {
+  to: { equal(v: unknown): Promise<Assertion> };
+}
+declare function test<R extends object>(title: string, cb: () => Promise<R>): void;
+declare function expect(v: unknown): { resolves: Assertion };
+`,
+				tspath.ResolvePath(constrainedRoot.Dir, "tsconfig-runner.json"): `{
+  "compilerOptions": {
+    "module": "NodeNext",
+    "strict": true,
+    "lib": ["es2015", "es2017", "esnext", "DOM"]
+  }
+}
+`,
+			})
+			rule_tester.RunRuleTester(
+				constrainedRoot,
+				"tsconfig-runner.json",
+				t,
+				&valid_expect.ValidExpectRule,
+				nil,
+				[]rule_tester.InvalidTestCase{
+					{
+						Code:    `export {}; const Promise = { label: "request" }; test("works", () => { return expect(globalThis.Promise.resolve(7)).resolves.to.equal(7); });`,
+						Options: map[string]interface{}{"alwaysAwait": true},
+						Output: []string{
+							`export {}; const Promise = { label: "request" }; test("works", async () => { return await expect(globalThis.Promise.resolve(7)).resolves.to.equal(7); });`,
 						},
 						Errors: []rule_tester.InvalidTestCaseError{
 							{MessageId: "asyncMustBeAwaited"},
