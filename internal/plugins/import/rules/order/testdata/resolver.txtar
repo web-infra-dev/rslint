@@ -33,18 +33,29 @@ module.exports = 1;
 -- node_modules/pkg/dist/reset.css --
 body { margin: 0; }
 -- baseurl/package.json --
-{"name": "order-baseurl-fixture", "private": true}
+{
+  "name": "order-baseurl-fixture",
+  "private": true,
+  "imports": {
+    "#local": {
+      "workspace-source": "./src/local.ts",
+      "default": "./dist/local.js"
+    }
+  }
+}
 -- baseurl/tsconfig.json --
 {
   "compilerOptions": {
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "customConditions": ["workspace-source"],
     "baseUrl": "./src",
     "paths": {
       "~assets/*": ["assets/*"],
       "~root-assets/*": ["../assets/*"],
-      "foo": ["local/foo"]
+      "foo": ["local/foo"],
+      "*": ["./src/*", "types/*"]
     },
     "skipLibCheck": true
   },
@@ -60,8 +71,16 @@ export const util = 1;
 export const inSrc = 1;
 -- baseurl/src/local/foo.ts --
 export const foo = 1;
+-- baseurl/src/widgets.ts --
+export const widgets = 1;
+-- baseurl/dist/local.js --
+export const local = 1;
 -- baseurl/node_modules/foo.js --
 module.exports = 1;
+-- baseurl/node_modules/widget/sub.js --
+module.exports = 1;
+-- baseurl/node_modules/@types/widget/sub.d.ts --
+export declare const sub: number;
 -- baseurl/src/local.ts --
 export const local = 1;
 -- baseurl/src/main.ts --

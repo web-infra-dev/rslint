@@ -827,13 +827,12 @@ func TestOrderResolver(t *testing.T) {
 				Options:  reproOptions,
 				Settings: map[string]any{"import/resolver": ""},
 			},
-			// Disabled entries (false) in an import/resolver object are skipped rather
-			// than invoked ahead of typescript.
+			// Re-enabling a resolver in an array retains its original slot (node stays before typescript).
 			{
 				FileName: fileName,
-				Code:     "import { local } from './local';\nimport shadowed from 'shadowed';\nimport icon from '~pkg-assets/icon.svg';",
+				Code:     "import icon from '~pkg-assets/icon.svg';\n\nimport { local } from './local';",
 				Options:  reproOptions,
-				Settings: map[string]any{"import/resolver": map[string]any{"alias": false, "node": false, "typescript": map[string]any{}}},
+				Settings: map[string]any{"import/resolver": []any{"node", "typescript", map[string]any{"node": false}, "node"}},
 			},
 			// Explicit node (or node-first) resolver selects the node_modules copy as external.
 			{
@@ -910,12 +909,24 @@ func TestOrderResolver(t *testing.T) {
 					Line:      1, Column: 1,
 				}},
 			},
-			// Legacy import/resolve selects node-only resolution when import/resolver is absent.
+			// Legacy import/resolve (including false) selects node-only resolution when import/resolver is absent.
 			{
 				FileName: fileName,
 				Code:     "import { local } from './local';\nimport icon from '~assets/icon.svg';",
 				Options:  reproOptions,
 				Settings: map[string]any{"import/resolve": map[string]any{}},
+				Output:   []string{"import { local } from './local';\n\nimport icon from '~assets/icon.svg';"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "groupNewline",
+					Message:   "There should be at least one empty line between import groups",
+					Line:      1, Column: 1,
+				}},
+			},
+			{
+				FileName: fileName,
+				Code:     "import { local } from './local';\nimport icon from '~assets/icon.svg';",
+				Options:  reproOptions,
+				Settings: map[string]any{"import/resolve": false},
 				Output:   []string{"import { local } from './local';\n\nimport icon from '~assets/icon.svg';"},
 				Errors: []rule_tester.InvalidTestCaseError{{
 					MessageId: "groupNewline",
@@ -1006,16 +1017,17 @@ func TestOrderResolver(t *testing.T) {
 					Options:  baseURLOptions,
 				},
 				// Targets resolved relative to baseUrl (./src) classify as internal, including
-				// paths aliases that shadow node_modules.
+				// paths aliases that shadow node_modules, direct baseUrl modules after a
+				// missed wildcard alias, and conditional #imports; package subpath imports stay external.
 				{
 					FileName: baseURLFile,
-					Code:     "import local from './local';\nimport foo from 'foo';\nimport inSrcTS from '~assets/in-src';\nimport inSrcSVG from '~assets/in-src.svg';\nimport rootIcon from '~root-assets/icon.svg';",
+					Code:     "import sub from 'widget/sub';\n\nimport local from './local';\nimport foo from 'foo';\nimport widgets from 'widgets';\nimport condLocal from '#local';\nimport inSrcTS from '~assets/in-src';\nimport inSrcSVG from '~assets/in-src.svg';\nimport rootIcon from '~root-assets/icon.svg';",
 					Options:  baseURLOptions,
 					Settings: tsResolver,
 				},
 				{
 					FileName: baseURLFile,
-					Code:     "import local from './local';\nimport foo from 'foo';\nimport inSrcTS from '~assets/in-src';\nimport inSrcSVG from '~assets/in-src.svg';\nimport rootIcon from '~root-assets/icon.svg';",
+					Code:     "import sub from 'widget/sub';\n\nimport local from './local';\nimport foo from 'foo';\nimport widgets from 'widgets';\nimport condLocal from '#local';\nimport inSrcTS from '~assets/in-src';\nimport inSrcSVG from '~assets/in-src.svg';\nimport rootIcon from '~root-assets/icon.svg';",
 					Options:  baseURLOptions,
 				},
 			},

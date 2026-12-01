@@ -9,9 +9,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -81,8 +83,7 @@ func HasExplicitResolverSettings(settings map[string]any) bool {
 	if raw := settings["import/resolver"]; raw != nil && raw != false && raw != "" {
 		return true
 	}
-	legacy := settings["import/resolve"]
-	return legacy != nil && legacy != false && legacy != ""
+	return settings["import/resolve"] != nil
 }
 
 // Common option-free configurations have a fixed identity. Direct Go callers
@@ -106,9 +107,6 @@ func resolverConfigPreset(settings map[string]any) string {
 				{"eslint-import-resolver-typescript", "eslint-import-resolver-typescript configured"},
 			} {
 				if rawConfig, ok := value[preset.name]; ok {
-					if rawConfig == false {
-						return ""
-					}
 					// Keep defaultConfig in the identity without traversing options.
 					if config, _ := rawConfig.(map[string]any); len(config) != 0 {
 						return preset.configured
@@ -142,12 +140,6 @@ func resolverConfigIdentity(raw any) any {
 		}
 		entries := make(map[string]any, len(value))
 		for name, rawConfig := range value {
-			if rawConfig == false {
-				// Distinct non-bool sentinel so disabled entries cannot collide
-				// with enabled non-node resolvers that have options (defaultConfig=false).
-				entries[name] = "disabled"
-				continue
-			}
 			config, _ := rawConfig.(map[string]any)
 			// Whether any option is present controls suggestion eligibility
 			// (importResolver.defaultConfig), even when the options themselves
@@ -242,7 +234,7 @@ func resolverSettingCacheable(raw any) bool {
 func configuredResolvers(settings map[string]any) any {
 	raw := settings["import/resolver"]
 	if raw == nil || raw == false || raw == "" {
-		if legacy := settings["import/resolve"]; legacy != nil && legacy != false && legacy != "" {
+		if legacy := settings["import/resolve"]; legacy != nil {
 			raw = map[string]any{"node": legacy}
 		} else {
 			// Unlike upstream's node-only default, let the TypeScript project
@@ -257,11 +249,6 @@ func configuredResolvers(settings map[string]any) any {
 func compileImportResolverConfig(settings map[string]any, cwd string) *importResolverConfig {
 	r := &importResolverConfig{core: slices.Clone(settingsStringList(settings, "import/core-modules"))}
 	raw := configuredResolvers(settings)
-	remove := func(name string) {
-		r.resolvers = slices.DeleteFunc(r.resolvers, func(entry importResolver) bool {
-			return entry.name == name
-		})
-	}
 	set := func(name string, config map[string]any) {
 		entry := importResolver{name: name, defaultConfig: len(config) == 0}
 		if name == "node" || name == "eslint-import-resolver-node" {
@@ -292,10 +279,6 @@ func compileImportResolverConfig(settings map[string]any, cwd string) *importRes
 			// JSON object settings have no retained key order. Arrays preserve
 			// resolver precedence when more than one resolver is configured.
 			for _, name := range slices.Sorted(maps.Keys(value)) {
-				if value[name] == false {
-					remove(name)
-					continue
-				}
 				config, _ := value[name].(map[string]any)
 				set(name, config)
 			}
@@ -388,11 +371,120 @@ var typescriptFallbackOptions = moduleresolver.PrepareOptions(moduleresolver.Opt
 })
 
 type parsedPathsKey struct{}
+type baseURLResolverKey struct{}
+
+// resolutionHost stores only filesystem and cwd so cached resolvers inside
+// program.Cached never hold a strong reference back to *program.Program.
+type resolutionHost struct {
+	fs               vfs.FS
+	currentDirectory string
+}
+
+func (h resolutionHost) FS() vfs.FS                  { return h.fs }
+func (h resolutionHost) GetCurrentDirectory() string { return h.currentDirectory }
 
 func parsedPathsPatterns(p *program.Program, options *core.CompilerOptions) *module.ParsedPatterns {
 	return program.Cached(p, parsedPathsKey{}, func() *module.ParsedPatterns {
 		return module.TryParsePatterns(options.Paths)
 	})
+}
+
+// TypeScript 7 ignores compilerOptions.baseUrl for both paths expansion and
+// direct baseUrl lookup, whereas eslint-import-resolver-typescript still honors
+// both ahead of package resolution. Build one Program-cached module.Resolver
+// whose paths use baseUrl as PathsBasePath and append each pattern's own baseUrl
+// fallback (plus "*" -> ["*"] when no wildcard key exists). Running resolution
+// through tsgo's own paths step preserves explicit target extensions, symlink
+// realpath resolution, customConditions, @types declarations, and #imports while
+// never applying rootDirs to non-relative specifiers.
+func baseURLResolver(p *program.Program, options *core.CompilerOptions, baseURL string) *module.Resolver {
+	return program.Cached(p, baseURLResolverKey{}, func() *module.Resolver {
+		cloned := options.Clone()
+		paths := &collections.OrderedMap[string, []string]{}
+		if options.Paths != nil {
+			for key, targets := range options.Paths.Entries() {
+				expanded := make([]string, len(targets), len(targets)+1)
+				copy(expanded, targets)
+				if !slices.Contains(expanded, key) {
+					expanded = append(expanded, key)
+				}
+				paths.Set(key, expanded)
+			}
+		}
+		if !paths.Has("*") {
+			paths.Set("*", []string{"*"})
+		}
+		cloned.Paths = paths
+		cloned.PathsBasePath = baseURL
+		cloned.TraceResolution = core.TSFalse
+		return module.NewResolver(
+			resolutionHost{fs: p.FS(), currentDirectory: p.CurrentDirectory()},
+			cloned,
+			"",
+			"",
+			nil,
+		)
+	})
+}
+
+func resolveBaseURL(p *program.Program, options *core.CompilerOptions) string {
+	if options == nil {
+		return ""
+	}
+	baseURL := options.BaseUrl //nolint:staticcheck // eslint-import-resolver-typescript still resolves baseUrl and expands paths relative to it.
+	if baseURL == "" {
+		return ""
+	}
+	if tspath.IsRootedDiskPath(baseURL) {
+		return tspath.NormalizePath(baseURL)
+	}
+	base := ""
+	if options.ConfigFilePath != "" {
+		base = tspath.GetDirectoryPath(options.ConfigFilePath)
+	} else if p.CurrentDirectory() != "" {
+		base = p.CurrentDirectory()
+	} else {
+		base = options.PathsBasePath
+	}
+	if base == "" {
+		return ""
+	}
+	resolved := tspath.ResolvePath(base, baseURL)
+	if !tspath.IsRootedDiskPath(resolved) {
+		return ""
+	}
+	return resolved
+}
+
+func resolutionModeForSource(p *program.Program, sourceFile *ast.SourceFile, specifier *ast.StringLiteralLike) core.ResolutionMode {
+	mode := p.GetModeForUsageLocation(sourceFile, specifier)
+	if mode != core.ResolutionModeESM {
+		return mode
+	}
+	kinds := ast.OEKParentheses
+	if ast.IsInJSFile(specifier) {
+		kinds |= ast.OEKTypeAssertions | ast.OEKSatisfies
+	}
+	parent := specifier.Parent
+	for parent != nil && ast.IsOuterExpression(parent, kinds) {
+		parent = parent.Parent
+	}
+	if isRequireCallNode(parent, kinds) {
+		return core.ResolutionModeCommonJS
+	}
+	return mode
+}
+
+func isRequireCallNode(node *ast.Node, kinds ast.OuterExpressionKinds) bool {
+	if node == nil || !ast.IsCallExpression(node) {
+		return false
+	}
+	call := node.AsCallExpression()
+	if call.Arguments == nil || len(call.Arguments.Nodes) != 1 {
+		return false
+	}
+	callee := ast.SkipOuterExpressions(call.Expression, kinds)
+	return ast.IsIdentifier(callee) && callee.Text() == "require"
 }
 
 func stripResourceSuffix(name string) string {
@@ -412,7 +504,7 @@ func stripResourceSuffix(name string) string {
 // ResolveTypeScript resolves a specifier through the TypeScript project and
 // eslint-import-resolver-typescript's fallback for non-TypeScript assets.
 func ResolveTypeScript(ctx rule.RuleContext, name string, source modules.Source) (string, bool) {
-	if ctx.SourceFile == nil {
+	if ctx.SourceFile == nil || name == "" {
 		return "", false
 	}
 	p := ctx.Program()
@@ -420,87 +512,73 @@ func ResolveTypeScript(ctx rule.RuleContext, name string, source modules.Source)
 		return "", false
 	}
 	fileName := ctx.SourceFile.FileName()
-	if path, handled := resolveBaseURLPaths(ctx, p, fileName, name, source); handled {
-		return path, path != ""
-	}
-	if path, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, name, source); ok {
-		return path, true
-	}
-	return resolveTypeScriptFallback(p, fileName, name)
-}
-
-// When compilerOptions.baseUrl differs from GetPathsBasePath, TypeScript 7
-// ignores baseUrl while expanding paths. Resolve matching paths targets
-// against baseUrl first so a root-level file or node_modules fallback in
-// Program.ResolveModuleNameAt cannot override baseUrl.
-func resolveBaseURLPaths(ctx rule.RuleContext, p *program.Program, fileName, name string, source modules.Source) (string, bool) {
 	options := p.Options()
-	if options == nil || options.Paths.Size() == 0 {
-		return "", false
-	}
-	baseURL := options.BaseUrl //nolint:staticcheck // eslint-import-resolver-typescript still expands paths relative to baseUrl.
-	if baseURL == "" {
-		return "", false
-	}
-	pathsBase := options.GetPathsBasePath(p.CurrentDirectory())
-	resolvedBaseURL := tspath.ResolvePath(pathsBase, baseURL)
-	if resolvedBaseURL == pathsBase {
-		return "", false
-	}
-	stripped := stripResourceSuffix(name)
-	if stripped == "" || tspath.IsExternalModuleNameRelative(stripped) {
-		return "", false
-	}
-	pattern := module.MatchPatternOrExact(parsedPathsPatterns(p, options), stripped)
-	if !pattern.IsValid() {
-		return "", false
-	}
-	directory := p.FS().Realpath(tspath.GetDirectoryPath(fileName))
-	realFileName := tspath.ResolvePath(directory, tspath.GetBaseFileName(fileName))
-	for _, target := range options.Paths.GetOrZero(pattern.Text) {
-		candidate := tspath.ResolvePath(resolvedBaseURL, strings.Replace(target, "*", pattern.MatchedText(stripped), 1))
-		if result := typescriptFallbackOptions.Resolve(p, candidate, realFileName); result.Error == "" && result.Path != "" {
-			return result.Path, true
+	baseURL := resolveBaseURL(p, options)
+	if baseURL != "" && !tspath.IsExternalModuleNameRelative(name) {
+		if specifier := source.Specifier(); specifier != nil && ast.IsStringLiteralLike(specifier) && stripResourceSuffix(name) != "" {
+			mode := resolutionModeForSource(p, ctx.SourceFile, specifier)
+			resolved, _ := baseURLResolver(p, options, baseURL).ResolveModuleName(name, fileName, mode, nil)
+			if resolved != nil && resolved.IsResolved() {
+				return resolved.ResolvedFileName, true
+			}
 		}
-	}
-	// The paths pattern matched under baseUrl and missed; fall through to
-	// package lookup without letting TS7 re-expand the same pattern against
-	// the wrong pathsBase directory.
-	if result := typescriptFallbackOptions.Resolve(p, stripped, realFileName); result.Error == "" && result.Path != "" {
-		return result.Path, true
-	}
-	// Preserve @types/* and customConditions package hits from TypeScript while
-	// still blocking TS7's wrong-base paths matches outside node_modules.
-	if path, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, name, source); ok && pathContainsSegment(path, "node_modules") {
+	} else if path, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, name, source); ok {
 		return path, true
 	}
-	return "", true
+	return resolveTypeScriptFallback(p, fileName, name, baseURL)
 }
 
-func resolveTypeScriptFallback(p *program.Program, fileName, name string) (string, bool) {
+func resolveTypeScriptFallback(p *program.Program, fileName, name, baseURL string) (string, bool) {
 	name = stripResourceSuffix(name)
 	if name == "" {
 		return "", false
 	}
-	directory := p.FS().Realpath(tspath.GetDirectoryPath(fileName))
-	fileName = tspath.ResolvePath(directory, tspath.GetBaseFileName(fileName))
-	resolve := func(request string) (string, bool) {
-		result := typescriptFallbackOptions.Resolve(p, request, fileName)
+	var resolvedFileName string
+	realFileName := func() string {
+		if resolvedFileName == "" {
+			directory := p.FS().Realpath(tspath.GetDirectoryPath(fileName))
+			resolvedFileName = tspath.ResolvePath(directory, tspath.GetBaseFileName(fileName))
+		}
+		return resolvedFileName
+	}
+	resolveAt := func(request, anchor string) (string, bool) {
+		result := typescriptFallbackOptions.Resolve(p, request, anchor)
 		return result.Path, result.Error == "" && result.Path != ""
 	}
+	resolveRooted := func(candidate, base string) (string, bool) {
+		anchor := ""
+		if tspath.IsRootedDiskPath(candidate) && base != "" {
+			anchor = tspath.CombinePaths(base, "__rslint_anchor__")
+		} else {
+			anchor = realFileName()
+		}
+		return resolveAt(candidate, anchor)
+	}
 	options := p.Options()
-	if options != nil && options.Paths.Size() > 0 && !tspath.IsExternalModuleNameRelative(name) {
-		// A matched pattern's targets are tried in order before package lookup.
-		if pattern := module.MatchPatternOrExact(parsedPathsPatterns(p, options), name); pattern.IsValid() {
-			base := options.GetPathsBasePath(p.CurrentDirectory())
-			for _, target := range options.Paths.GetOrZero(pattern.Text) {
-				if path, ok := resolve(tspath.ResolvePath(base, strings.Replace(target, "*", pattern.MatchedText(name), 1))); ok {
-					return path, true
+	if !tspath.IsExternalModuleNameRelative(name) {
+		if options != nil && options.Paths.Size() > 0 {
+			// A matched pattern's targets are tried in order before baseUrl / package lookup.
+			if pattern := module.MatchPatternOrExact(parsedPathsPatterns(p, options), name); pattern.IsValid() {
+				base := baseURL
+				if base == "" {
+					base = options.GetPathsBasePath(p.CurrentDirectory())
+				}
+				for _, target := range options.Paths.GetOrZero(pattern.Text) {
+					candidate := tspath.NormalizePath(tspath.CombinePaths(base, strings.Replace(target, "*", pattern.MatchedText(name), 1)))
+					if path, ok := resolveRooted(candidate, base); ok {
+						return path, true
+					}
 				}
 			}
 		}
+		if baseURL != "" {
+			candidate := tspath.NormalizePath(tspath.CombinePaths(baseURL, name))
+			if path, ok := resolveRooted(candidate, baseURL); ok {
+				return path, true
+			}
+		}
 	}
-	return resolve(name)
+	return resolveAt(name, realFileName())
 }
 
 func nodeResolveOptions(cwd string, config map[string]any) moduleresolver.Options {
@@ -551,7 +629,7 @@ func (r *ImportResolver) EquivalentNodeCandidate(source modules.Source, candidat
 		return false
 	}
 	// A configured legacy resolver is also outside the default Node contract.
-	if legacy := r.ctx.Settings["import/resolve"]; legacy != nil && legacy != false && legacy != "" {
+	if legacy := r.ctx.Settings["import/resolve"]; legacy != nil {
 		config, ok := legacy.(map[string]any)
 		if !ok || len(config) != 0 {
 			return false
