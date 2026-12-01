@@ -729,72 +729,40 @@ ruleTester.run('jsx-tag-spacing', {
     {
       name: 'Upstream invalid 16 (7.37.5)',
       skip: "The native TypeScript parser rejects this JSX form (JSX element 'div' has no corresponding closing tag.); upstream uses a different parser.",
-      // Preserve the historical fixture without inventing native diagnostics.
-      create: () => {
-        throw new Error(
-          JSON.stringify({
-            code: '<div className="bar">< /div>;',
-            options: [
-              {
-                closingSlash: 'never',
-                beforeSelfClosing: 'allow',
-                afterOpening: 'allow',
-                beforeClosing: 'allow',
-              },
-            ],
-            settings: {},
-            parserOptions: {
-              ecmaVersion: 2018,
-              sourceType: 'module',
-              ecmaFeatures: {
-                jsx: true,
-              },
-            },
-            features: ['no-ts'],
-            upstreamErrors: [
-              {
-                messageId: 'closeSlashNoSpace',
-              },
-            ],
-            upstreamOutput: '<div className="bar"></div>;',
-          }),
-        );
-      },
+      code: '<div className="bar">< /div>;',
+      options: closingSlashOptions('never'),
+      // Upstream excludes the TypeScript parser (no-ts); keep its diagnostic and fix.
+      errors: [
+        {
+          messageId: 'closeSlashNoSpace',
+          message: 'Whitespace is forbidden between `<` and `/`; write `</`',
+          line: 1,
+          column: 22,
+          endLine: 1,
+          endColumn: 25,
+        },
+      ],
+      output: '<div className="bar"></div>;',
+      languageOptions: upstreamModuleOptions,
     },
     {
       name: 'Upstream invalid 17 (7.37.5)',
       skip: "The native TypeScript parser rejects this JSX form (JSX element 'div' has no corresponding closing tag.); upstream uses a different parser.",
-      // Preserve the historical fixture without inventing native diagnostics.
-      create: () => {
-        throw new Error(
-          JSON.stringify({
-            code: '\n        <div className="bar"><\n        /div>;\n      ',
-            options: [
-              {
-                closingSlash: 'never',
-                beforeSelfClosing: 'allow',
-                afterOpening: 'allow',
-                beforeClosing: 'allow',
-              },
-            ],
-            settings: {},
-            parserOptions: {
-              ecmaVersion: 2018,
-              sourceType: 'module',
-              ecmaFeatures: {
-                jsx: true,
-              },
-            },
-            features: ['no-ts'],
-            upstreamErrors: [
-              {
-                messageId: 'closeSlashNoSpace',
-              },
-            ],
-            upstreamOutput: '\n        <div className="bar"></div>;\n      ',
-          }),
-        );
-      },
+      code: '\n        <div className="bar"><\n        /div>;\n      ',
+      options: closingSlashOptions('never'),
+      // Upstream excludes the TypeScript parser (no-ts); keep its diagnostic and fix.
+      errors: [
+        {
+          messageId: 'closeSlashNoSpace',
+          message: 'Whitespace is forbidden between `<` and `/`; write `</`',
+          line: 2,
+          column: 30,
+          endLine: 3,
+          endColumn: 10,
+        },
+      ],
+      output: '\n        <div className="bar"></div>;\n      ',
+      languageOptions: upstreamModuleOptions,
     },
   ],
 });

@@ -889,82 +889,54 @@ ruleTester.run('no-unescaped-entities', {
     {
       name: 'Upstream invalid 0 (7.37.5)',
       skip: "The native TypeScript parser rejects this JSX form (Unexpected token. Did you mean `{'>'}` or `&gt;`?); upstream uses a different parser.",
-      // Preserve the historical fixture without inventing native diagnostics.
-      create: () => {
-        throw new Error(
-          JSON.stringify({
-            code: '\n        var Hello = createReactClass({\n          render: function() {\n            return <>> babel-eslint</>;\n          }\n        });\n      ',
-            settings: {},
-            parserOptions: {
-              ecmaVersion: 2018,
-              sourceType: 'module',
-              ecmaFeatures: {
-                jsx: true,
-              },
+      code: '\n        var Hello = createReactClass({\n          render: function() {\n            return <>> babel-eslint</>;\n          }\n        });\n      ',
+      // Upstream fragment case excludes TypeScript and the default parser (no-ts, no-default).
+      // Upstream reports only a start position; the suggestion replaces one character.
+      errors: [
+        {
+          messageId: 'unescapedEntityAlts',
+          message: '`>` can be escaped with `&gt;`.',
+          line: 4,
+          column: 22,
+          endLine: 4,
+          endColumn: 23,
+          suggestions: [
+            {
+              messageId: 'replaceWithAlt',
+              desc: 'Replace with `&gt;`.',
+              output:
+                '\n        var Hello = createReactClass({\n          render: function() {\n            return <>&gt; babel-eslint</>;\n          }\n        });\n      ',
             },
-            features: ['fragment', 'no-ts', 'no-default'],
-            upstreamErrors: [
-              {
-                messageId: 'unescapedEntityAlts',
-                data: {
-                  entity: '>',
-                  alts: '`&gt;`',
-                },
-                suggestions: [
-                  {
-                    messageId: 'replaceWithAlt',
-                    data: {
-                      alt: '&gt;',
-                    },
-                    output:
-                      '\n        var Hello = createReactClass({\n          render: function() {\n            return <>&gt; babel-eslint</>;\n          }\n        });\n      ',
-                  },
-                ],
-              },
-            ],
-          }),
-        );
-      },
+          ],
+        },
+      ],
+      languageOptions: upstreamModuleOptions,
     },
     {
       name: 'Upstream invalid 1 (7.37.5)',
       skip: "The native TypeScript parser rejects this JSX form (Unexpected token. Did you mean `{'>'}` or `&gt;`?); upstream uses a different parser.",
-      // Preserve the historical fixture without inventing native diagnostics.
-      create: () => {
-        throw new Error(
-          JSON.stringify({
-            code: '\n        var Hello = createReactClass({\n          render: function() {\n            return <>first line is ok\n            so is second\n            and here are some bad entities: ></>\n          }\n        });\n      ',
-            settings: {},
-            parserOptions: {
-              ecmaVersion: 2018,
-              sourceType: 'module',
-              ecmaFeatures: {
-                jsx: true,
-              },
+      code: '\n        var Hello = createReactClass({\n          render: function() {\n            return <>first line is ok\n            so is second\n            and here are some bad entities: ></>\n          }\n        });\n      ',
+      // Upstream fragment case excludes TypeScript and the default parser (no-ts, no-default).
+      // Upstream reports only a start position; the suggestion replaces one character.
+      errors: [
+        {
+          messageId: 'unescapedEntityAlts',
+          message: '`>` can be escaped with `&gt;`.',
+          line: 6,
+          column: 45,
+          endLine: 6,
+          endColumn: 46,
+          suggestions: [
+            {
+              messageId: 'replaceWithAlt',
+              desc: 'Replace with `&gt;`.',
+              output:
+                '\n        var Hello = createReactClass({\n          render: function() {\n            return <>first line is ok\n            so is second\n            and here are some bad entities: &gt;</>\n          }\n        });\n      ',
             },
-            features: ['fragment', 'no-ts', 'no-default'],
-            upstreamErrors: [
-              {
-                messageId: 'unescapedEntityAlts',
-                data: {
-                  entity: '>',
-                  alts: '`&gt;`',
-                },
-                suggestions: [
-                  {
-                    messageId: 'replaceWithAlt',
-                    data: {
-                      alt: '&gt;',
-                    },
-                    output:
-                      '\n        var Hello = createReactClass({\n          render: function() {\n            return <>first line is ok\n            so is second\n            and here are some bad entities: &gt;</>\n          }\n        });\n      ',
-                  },
-                ],
-              },
-            ],
-          }),
-        );
-      },
+          ],
+        },
+      ],
+      languageOptions: upstreamModuleOptions,
     },
     {
       name: 'Upstream invalid 2 (7.37.5)',
@@ -1011,42 +983,28 @@ ruleTester.run('no-unescaped-entities', {
     {
       name: 'Upstream invalid 3 (7.37.5)',
       skip: "The native TypeScript parser rejects this JSX form (Unexpected token. Did you mean `{'}'}` or `&rbrace;`?); upstream uses a different parser.",
-      // Preserve the historical fixture without inventing native diagnostics.
-      create: () => {
-        throw new Error(
-          JSON.stringify({
-            code: '\n        var Hello = createReactClass({\n          render: function() {\n            return <>{"Unbalanced braces - babel-eslint"}}</>;\n          }\n        });\n      ',
-            settings: {},
-            parserOptions: {
-              ecmaVersion: 2018,
-              sourceType: 'module',
-              ecmaFeatures: {
-                jsx: true,
-              },
+      code: '\n        var Hello = createReactClass({\n          render: function() {\n            return <>{"Unbalanced braces - babel-eslint"}}</>;\n          }\n        });\n      ',
+      // Upstream fragment case excludes TypeScript and the default parser (no-ts, no-default).
+      // Upstream reports only a start position; the suggestion replaces one character.
+      errors: [
+        {
+          messageId: 'unescapedEntityAlts',
+          message: '`}` can be escaped with `&#125;`.',
+          line: 4,
+          column: 58,
+          endLine: 4,
+          endColumn: 59,
+          suggestions: [
+            {
+              messageId: 'replaceWithAlt',
+              desc: 'Replace with `&#125;`.',
+              output:
+                '\n        var Hello = createReactClass({\n          render: function() {\n            return <>{"Unbalanced braces - babel-eslint"}&#125;</>;\n          }\n        });\n      ',
             },
-            features: ['fragment', 'no-ts', 'no-default'],
-            upstreamErrors: [
-              {
-                messageId: 'unescapedEntityAlts',
-                data: {
-                  entity: '}',
-                  alts: '`&#125;`',
-                },
-                suggestions: [
-                  {
-                    messageId: 'replaceWithAlt',
-                    data: {
-                      alt: '&#125;',
-                    },
-                    output:
-                      '\n        var Hello = createReactClass({\n          render: function() {\n            return <>{"Unbalanced braces - babel-eslint"}&#125;</>;\n          }\n        });\n      ',
-                  },
-                ],
-              },
-            ],
-          }),
-        );
-      },
+          ],
+        },
+      ],
+      languageOptions: upstreamModuleOptions,
     },
     {
       name: 'Upstream invalid 4 (7.37.5)',
