@@ -67,7 +67,10 @@ export const value = 1;
 -- typescript-fallback-baseurl/package.json --
 {"name":"baseurl-fixture","imports":{"#local":{"workspace-source":"./src/local.ts","default":"./dist/local.js"}}}
 -- typescript-fallback-baseurl/tsconfig.json --
-{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","customConditions":["workspace-source"],"baseUrl":"./src","paths":{"~assets/*":["assets/*"],"~root/*":["../assets/*"],"*":["./src/*","types/*"]}},"include":["src"]}
+{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","customConditions":["workspace-source"],"baseUrl":"./src","paths":{"~assets/*":["assets/*"],"~root/*":["../assets/*"],"*?raw":["types/raw.d.ts"],"*":["./src/*","types/*"]}},"include":["src"]}
+-- typescript-fallback-baseurl/src/types/raw.d.ts --
+declare const raw: string;
+export default raw;
 -- typescript-fallback-baseurl/assets/icon.svg --
 <svg xmlns="http://www.w3.org/2000/svg"></svg>
 -- typescript-fallback-baseurl/assets/util.ts --

@@ -53,6 +53,7 @@ body { margin: 0; }
     "baseUrl": "./src",
     "paths": {
       "~assets/*": ["assets/*"],
+      "~icons/*": ["icons/*", "../node_modules/default-icons/*"],
       "~root-assets/*": ["../assets/*"],
       "foo": ["local/foo"],
       "*": ["./src/*", "types/*"]
@@ -69,6 +70,13 @@ export const util = 1;
 <svg xmlns="http://www.w3.org/2000/svg"/>
 -- baseurl/src/assets/in-src.ts --
 export const inSrc = 1;
+-- baseurl/src/icons/logo.svg --
+<svg xmlns="http://www.w3.org/2000/svg"/>
+-- baseurl/node_modules/default-icons/logo.svg --
+<svg xmlns="http://www.w3.org/2000/svg"/>
+-- baseurl/node_modules/default-icons/logo.d.svg.ts --
+declare const logo: string;
+export default logo;
 -- baseurl/src/local/foo.ts --
 export const foo = 1;
 -- baseurl/src/widgets.ts --

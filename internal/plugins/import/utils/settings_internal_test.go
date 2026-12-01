@@ -399,7 +399,8 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 				"#local": {
 					"workspace-source": "./src/local.ts",
 					"default": "./dist/local.js"
-				}
+				},
+				"#util": "@util/helper"
 			}
 		}`)
 		write("tsconfig.json", `{
@@ -411,9 +412,15 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 				"baseUrl": "./src",
 				"paths": {
 					"~assets/*": ["assets/*"],
+					"~icons/*": ["icons/*", "../node_modules/default-icons/*"],
+					"~lib/*": ["assets/*.js"],
+					"@util/*": ["util/*"],
 					"foo-dts": ["foo.d.ts"],
 					"foo-js": ["foo.js"],
+					"missing-dts": ["only-impl.d.ts", "fallback.d.ts"],
+					"missing-ts": ["only-json.ts", "fallback.ts"],
 					"@gen/*": ["./*"],
+					"*?raw": ["types/raw.d.ts"],
 					"*": ["./src/*", "types/*"]
 				}
 			},
@@ -423,9 +430,20 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 		wantWidgetSVG := write("src/widgets.svg", "<svg/>")
 		wantLocal := write("src/local.ts", "export const local = 1;")
 		write("dist/local.js", "export const local = 1;")
-		write("src/foo.ts", "export const ts = 1;")
+		wantFooTS := write("src/foo.ts", "export const ts = 1;")
 		wantFooDTS := write("src/foo.d.ts", "export declare const dts: number;")
-		wantFooJS := write("src/foo.js", "export const js = 1;")
+		write("src/foo.js", "export const js = 1;")
+		write("src/only-impl.ts", "export const impl = 1;")
+		wantFallbackDTS := write("src/fallback.d.ts", "export declare const fb: number;")
+		write("src/only-json.json", `{"ok":true}`)
+		wantFallbackTS := write("src/fallback.ts", "export const fb = 1;")
+		write("util/helper.ts", "export const wrongBase = 1;")
+		wantLibValueTS := write("src/assets/value.ts", "export const value = 1;")
+		write("src/assets/value.js", "export const value = 1;")
+		wantLocalIconSVG := write("src/icons/logo.svg", "<svg/>")
+		write("node_modules/default-icons/logo.svg", "<svg/>")
+		write("node_modules/default-icons/logo.d.svg.ts", "declare const svg: string; export default svg;")
+		write("src/types/raw.d.ts", "declare const raw: string; export default raw;")
 		write("generated/only-gen.ts", "export const gen = 1;")
 		write("assets/util.ts", "export const rootUtil = 1;")
 		write("assets/icon.svg", "<svg/>")
@@ -450,10 +468,17 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			import '#local';
 			import 'foo-dts';
 			import 'foo-js';
+			import 'missing-dts';
+			import 'missing-ts';
+			import '~lib/value';
+			import '~icons/logo.svg';
 			import '~assets/util';
 			import '~assets/icon.svg';
 			import '@gen/only-gen';
 			import 'only-gen';
+			import 'icons/missing.svg?raw';
+			import 'foo.d.ts/';
+			import '#util';
 		`)
 		normDir := tspath.NormalizePath(tmpDir)
 		host := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
@@ -472,13 +497,17 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			sources[ref.Specifier().Text()] = ref
 		}
 		wantResolved := map[string]string{
-			"widgets":     wantWidgets,
-			"widgets.svg": wantWidgetSVG,
-			"widget/sub":  wantWidgetTypes,
-			"cond-pkg":    wantCondPkg,
-			"#local":      wantLocal,
-			"foo-dts":     wantFooDTS,
-			"foo-js":      wantFooJS,
+			"widgets":         wantWidgets,
+			"widgets.svg":     wantWidgetSVG,
+			"widget/sub":      wantWidgetTypes,
+			"cond-pkg":        wantCondPkg,
+			"#local":          wantLocal,
+			"foo-dts":         wantFooDTS,
+			"foo-js":          wantFooTS,
+			"missing-dts":     wantFallbackDTS,
+			"missing-ts":      wantFallbackTS,
+			"~lib/value":      wantLibValueTS,
+			"~icons/logo.svg": wantLocalIconSVG,
 		}
 		for req, want := range wantResolved {
 			ref, ok := sources[req]
@@ -490,7 +519,7 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 				t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", req, got, ok, want)
 			}
 		}
-		for _, missing := range []string{"~assets/util", "~assets/icon.svg", "@gen/only-gen", "only-gen"} {
+		for _, missing := range []string{"~assets/util", "~assets/icon.svg", "@gen/only-gen", "only-gen", "icons/missing.svg?raw", "foo.d.ts/", "#util"} {
 			ref, ok := sources[missing]
 			if !ok || ref.Specifier() == nil {
 				t.Fatalf("missing collected source for %q", missing)
@@ -534,6 +563,99 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			}
 			if got, ok := ResolveTypeScript(noPathsCtx, "only-gen", noPathsSources["only-gen"]); ok || got != "" {
 				t.Fatalf("ResolveTypeScript(\"only-gen\") without paths = (%q, %v), want (\"\", false)", got, ok)
+			}
+		})
+
+		// TS-only paths features (moduleSuffixes, allowArbitraryExtensions, typesVersions)
+		// and non-baseUrl query-stripped declaration targets still resolve.
+		t.Run("TS-only paths features under baseUrl and query-stripped declarations", func(t *testing.T) {
+			tsOnlyDir := filepath.Join(tmpDir, "ts-only")
+			writeTS := func(rel, content string) string {
+				return write(filepath.ToSlash(filepath.Join("ts-only", rel)), content)
+			}
+			writeTS("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "ESNext",
+					"moduleResolution": "Bundler",
+					"allowArbitraryExtensions": true,
+					"moduleSuffixes": [".ios", ""],
+					"baseUrl": ".",
+					"paths": {
+						"@/*": ["src/*"],
+						"button": ["src/button"],
+						"@repo/ui": ["packages/ui"]
+					}
+				},
+				"include": ["src"]
+			}`)
+			wantButton := writeTS("src/button.ios.ts", "export const btn = 1;")
+			writeTS("node_modules/button/index.js", "module.exports = 1;")
+			wantArbitrary := writeTS("src/logo.d.svg.ts", "declare const svg: string; export default svg;")
+			writeTS("packages/ui/package.json", `{"name":"@repo/ui","typesVersions":{"*":{"*":["ts4.9/*"]}}}`)
+			wantTypesVersions := writeTS("packages/ui/ts4.9/index.d.ts", "export declare const ui: number;")
+			writeTS("node_modules/@repo/ui/index.js", "module.exports = 1;")
+			tsEntry := writeTS("src/entry.ts", `
+				import '@/button';
+				import 'button';
+				import '@/logo.svg';
+				import '@repo/ui';
+			`)
+			normTS := tspath.NormalizePath(tsOnlyDir)
+			tsHost := rslintUtils.CreateCompilerHost(normTS, osvfs.FS())
+			tsCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normTS, "tsconfig.json", tsHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tsProgram := program.NewFromCompiler(tsCompiler)
+			tsFile := tsProgram.GetSourceFile(tsEntry)
+			if tsFile == nil {
+				t.Fatalf("missing entry file %q", tsEntry)
+			}
+			tsCtx := (rule.RuleContext{SourceFile: tsFile}).WithProgram(tsProgram)
+			tsSources := map[string]modules.Source{}
+			for _, ref := range modules.Collect(tsFile, modules.ESModuleReferences) {
+				tsSources[ref.Specifier().Text()] = ref
+			}
+			for req, want := range map[string]string{
+				"@/button":   wantButton,
+				"button":     wantButton,
+				"@/logo.svg": wantArbitrary,
+				"@repo/ui":   wantTypesVersions,
+			} {
+				got, ok := ResolveTypeScript(tsCtx, req, tsSources[req])
+				if !ok || got != want {
+					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", req, got, ok, want)
+				}
+			}
+
+			// Without baseUrl, query-stripped declaration targets still resolve `.d.ts` over `.ts`.
+			writeTS("tsconfig.no-base.json", `{
+				"compilerOptions": {
+					"module": "ESNext",
+					"moduleResolution": "Bundler",
+					"paths": {"foo-dts": ["./src/foo.d.ts"]}
+				},
+				"include": ["src"]
+			}`)
+			writeTS("src/foo.ts", "export const ts = 1;")
+			wantNoBaseDTS := writeTS("src/foo.d.ts", "export declare const dts: number;")
+			noBaseEntry := writeTS("src/no-base.ts", "import 'foo-dts?raw';\nimport './foo.d.ts?raw';\n")
+			noBaseHost := rslintUtils.CreateCompilerHost(normTS, osvfs.FS())
+			noBaseCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normTS, "tsconfig.no-base.json", noBaseHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			noBaseProgram := program.NewFromCompiler(noBaseCompiler)
+			noBaseFile := noBaseProgram.GetSourceFile(noBaseEntry)
+			if noBaseFile == nil {
+				t.Fatalf("missing no-base entry file %q", noBaseEntry)
+			}
+			noBaseCtx := (rule.RuleContext{SourceFile: noBaseFile}).WithProgram(noBaseProgram)
+			for _, ref := range modules.Collect(noBaseFile, modules.ESModuleReferences) {
+				req := ref.Specifier().Text()
+				if got, ok := ResolveTypeScript(noBaseCtx, req, ref); !ok || got != wantNoBaseDTS {
+					t.Fatalf("ResolveTypeScript(%q) without baseUrl = (%q, %v), want (%q, true)", req, got, ok, wantNoBaseDTS)
+				}
 			}
 		})
 
@@ -610,7 +732,7 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 				"include": ["src"]
 			}`)
 			wantWorkspaceTypes := writeSym("packages/ws-widget/index.d.ts", "export declare const ws: number;")
-			writeSym("packages/shared/index.ts", "export const shared = 1;")
+			wantSharedTS := writeSym("packages/shared/index.ts", "export const shared = 1;")
 			wantSharedSVG := writeSym("packages/shared/icon.svg", "<svg/>")
 			wantWSFoo := writeSym("packages/ws-foo/index.ts", "export const foo = 1;")
 			makeLink := func(targetRel, linkRel string) {
@@ -628,7 +750,6 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			makeLink("packages/ws-widget", "node_modules/@types/ws-widget")
 			makeLink("packages/shared", "src/linked")
 			makeLink("packages/ws-foo", "node_modules/@ws/foo")
-			wantSharedTS := tspath.NormalizePath(filepath.Join(symDir, "src", "linked", "index.ts"))
 			symEntry := writeSym("src/entry.ts", `
 				import 'ws-widget';
 				import '@shared/index';
@@ -668,8 +789,8 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			}
 		})
 
-		// Cached baseURLResolver must not strongly retain *compiler.Program.
-		t.Run("baseURLResolver does not pin compiler.Program", func(t *testing.T) {
+		// Cached noPathsResolver must not strongly retain *compiler.Program.
+		t.Run("noPathsResolver does not pin compiler.Program", func(t *testing.T) {
 			weakRef := func() weak.Pointer[compiler.Program] {
 				gcHost := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
 				gcCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normDir, "tsconfig.json", gcHost)
@@ -679,9 +800,13 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 				gcProgram := program.NewFromCompiler(gcCompiler)
 				gcFile := gcProgram.GetSourceFile(entryPath)
 				gcCtx := (rule.RuleContext{SourceFile: gcFile}).WithProgram(gcProgram)
-				refs := modules.Collect(gcFile, modules.ESModuleReferences)
-				if _, ok := ResolveTypeScript(gcCtx, "widgets", refs[0]); !ok {
-					t.Fatal("expected widgets to resolve")
+				gcSources := map[string]modules.Source{}
+				for _, ref := range modules.Collect(gcFile, modules.ESModuleReferences) {
+					gcSources[ref.Specifier().Text()] = ref
+				}
+				// widget/sub misses paths and baseUrl, populating noPathsResolver in program.Cached.
+				if got, ok := ResolveTypeScript(gcCtx, "widget/sub", gcSources["widget/sub"]); !ok || got != wantWidgetTypes {
+					t.Fatalf("ResolveTypeScript(\"widget/sub\") = (%q, %v), want (%q, true)", got, ok, wantWidgetTypes)
 				}
 				return weak.Make(gcCompiler)
 			}()
@@ -691,7 +816,7 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 					return
 				}
 			}
-			t.Fatal("baseURLResolver pinned *compiler.Program through program.Cached")
+			t.Fatal("noPathsResolver pinned *compiler.Program through program.Cached")
 		})
 	})
 }

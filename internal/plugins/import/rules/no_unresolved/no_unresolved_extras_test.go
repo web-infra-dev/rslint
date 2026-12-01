@@ -278,7 +278,29 @@ func TestNoUnresolvedTypeScriptFallback(t *testing.T) {
 				{Code: `import '~assets/in-src'; import '~assets/in-src.svg'; import '~root/icon.svg'; import 'widgets'; import 'typed-only'; import 'widget/sub'; import '#local';`, FileName: baseURLFile, Settings: typescript},
 			},
 			[]rule_tester.InvalidTestCase{
-				{Code: `import '~assets/util'; import '~assets/icon.svg';`, FileName: baseURLFile, Settings: typescript, Errors: unresolvedErrors(`import '~assets/util'; import '~assets/icon.svg';`, "~assets/util", "~assets/icon.svg")},
+				{Code: `import '~assets/util'; import '~assets/icon.svg'; import 'icons/missing.svg?raw';`, FileName: baseURLFile, Settings: typescript, Errors: unresolvedErrors(`import '~assets/util'; import '~assets/icon.svg'; import 'icons/missing.svg?raw';`, "~assets/util", "~assets/icon.svg", "icons/missing.svg?raw")},
+			})
+	})
+
+	// Under a case-insensitive filesystem whose Realpath canonicalizes case,
+	// baseUrl/paths lookups must preserve authored casing for caseSensitive checks.
+	t.Run("baseUrlCaseSensitive", func(t *testing.T) {
+		ciRoot := unresolvedRoot(t, true)
+		const baseURLFile = "typescript-fallback-baseurl/src/input.ts"
+		rule_tester.RunRuleTester(ciRoot, "typescript-fallback-baseurl/tsconfig.json", t, &no_unresolved.NoUnresolvedRule,
+			[]rule_tester.ValidTestCase{
+				{Code: `import '~assets/in-src'; import 'widgets';`, FileName: baseURLFile, Settings: typescript},
+			},
+			[]rule_tester.InvalidTestCase{
+				{
+					Code:     `import '~assets/IN-SRC'; import 'WIDGETS';`,
+					FileName: baseURLFile,
+					Settings: typescript,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{Message: "Casing of ~assets/IN-SRC does not match the underlying filesystem.", Line: 1, Column: 8, EndLine: 1, EndColumn: 24},
+						{Message: "Casing of WIDGETS does not match the underlying filesystem.", Line: 1, Column: 33, EndLine: 1, EndColumn: 42},
+					},
+				},
 			})
 	})
 }

@@ -1021,13 +1021,13 @@ func TestOrderResolver(t *testing.T) {
 				// missed wildcard alias, and conditional #imports; package subpath imports stay external.
 				{
 					FileName: baseURLFile,
-					Code:     "import sub from 'widget/sub';\n\nimport local from './local';\nimport foo from 'foo';\nimport widgets from 'widgets';\nimport condLocal from '#local';\nimport inSrcTS from '~assets/in-src';\nimport inSrcSVG from '~assets/in-src.svg';\nimport rootIcon from '~root-assets/icon.svg';",
+					Code:     "import sub from 'widget/sub';\n\nimport local from './local';\nimport foo from 'foo';\nimport widgets from 'widgets';\nimport condLocal from '#local';\nimport logo from '~icons/logo.svg';\nimport inSrcTS from '~assets/in-src';\nimport inSrcSVG from '~assets/in-src.svg';\nimport rootIcon from '~root-assets/icon.svg';",
 					Options:  baseURLOptions,
 					Settings: tsResolver,
 				},
 				{
 					FileName: baseURLFile,
-					Code:     "import sub from 'widget/sub';\n\nimport local from './local';\nimport foo from 'foo';\nimport widgets from 'widgets';\nimport condLocal from '#local';\nimport inSrcTS from '~assets/in-src';\nimport inSrcSVG from '~assets/in-src.svg';\nimport rootIcon from '~root-assets/icon.svg';",
+					Code:     "import sub from 'widget/sub';\n\nimport local from './local';\nimport foo from 'foo';\nimport widgets from 'widgets';\nimport condLocal from '#local';\nimport logo from '~icons/logo.svg';\nimport inSrcTS from '~assets/in-src';\nimport inSrcSVG from '~assets/in-src.svg';\nimport rootIcon from '~root-assets/icon.svg';",
 					Options:  baseURLOptions,
 				},
 			},
