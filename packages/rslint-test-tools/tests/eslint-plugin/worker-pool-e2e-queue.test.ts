@@ -1772,8 +1772,9 @@ describe('WorkerPool demand-driven capacity', () => {
 
       const cancelledEditPromises: Array<ReturnType<typeof h7.pool.lintBatch>> =
         [];
-      let prevRetained = h7.state.congestionTracker.retainedSlots;
-      let peakBeforeDrop = prevRetained;
+      const initialRetained = h7.state.congestionTracker.retainedSlots;
+      let prevRetained = initialRetained;
+      let grewAboveInitial = false;
       let sawAutoCompactionDrop = false;
       for (let i = 0; i < 4_000; i++) {
         let editId = -1;
@@ -1788,17 +1789,17 @@ describe('WorkerPool demand-driven capacity', () => {
         expect(h7.state.congestionTracker.byteLength).toBeLessThanOrEqual(
           1_536,
         );
-        if (curRetained < prevRetained && peakBeforeDrop >= 32) {
+        if (grewAboveInitial && curRetained < prevRetained) {
           sawAutoCompactionDrop = true;
           expect(curRetained).toBeLessThanOrEqual(5);
           expect(h7.state.congestionTracker.byteLength).toBeLessThanOrEqual(
             384,
           );
         }
-        prevRetained = curRetained;
-        if (curRetained > peakBeforeDrop) {
-          peakBeforeDrop = curRetained;
+        if (curRetained > initialRetained) {
+          grewAboveInitial = true;
         }
+        prevRetained = curRetained;
       }
       expect(h7.state.pendingQueue).toHaveLength(1);
       expect(sawAutoCompactionDrop).toBe(true);

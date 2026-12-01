@@ -1346,11 +1346,11 @@ export class WorkerPool {
     }
   }
 
-  private maybeCompactCongestionTracker(force = false): void {
+  private maybeCompactCongestionTracker(): void {
     if (this.suppressCompaction) return;
     const retained = this.congestionTracker.retainedSlots;
     if (retained === 0) return;
-    if (!force && retained < 64 && this.pendingQueue.length > 0) return;
+    if (retained < 64 && this.pendingQueue.length > 0) return;
 
     let queueMinStart = this.congestionTracker.size;
     for (const q of this.pendingQueue) {
@@ -1387,7 +1387,6 @@ export class WorkerPool {
     );
     const maxCompacted = mutableCount === 0 ? 0 : mutableCount * 2 - 1;
     if (
-      force ||
       (retained >= 64 && maxCompacted * 2 <= retained) ||
       (this.pendingQueue.length === 0 && retained > maxCompacted)
     ) {
