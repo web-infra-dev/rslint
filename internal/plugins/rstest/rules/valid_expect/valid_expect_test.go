@@ -1118,6 +1118,33 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: func() string {
+					var b strings.Builder
+					b.WriteString("declare function test(title: string, cb: () => Promise<void>): void;\n")
+					for i := 1; i < 16; i++ {
+						fmt.Fprintf(&b, "/** @deprecated Legacy option %d. */\ndeclare function test(title: string, cb: () => Promise<void>, extra?: 'opt%d'): void;\n", i, i)
+					}
+					b.WriteString("/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): void;\n")
+					b.WriteString("test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });")
+					return b.String()
+				}(),
+				Output: []string{
+					func() string {
+						var b strings.Builder
+						b.WriteString("declare function test(title: string, cb: () => Promise<void>): void;\n")
+						for i := 1; i < 16; i++ {
+							fmt.Fprintf(&b, "/** @deprecated Legacy option %d. */\ndeclare function test(title: string, cb: () => Promise<void>, extra?: 'opt%d'): void;\n", i, i)
+						}
+						b.WriteString("/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): void;\n")
+						b.WriteString("test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });")
+						return b.String()
+					}(),
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
 				Output: []string{
 					`type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
@@ -2017,6 +2044,18 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `import { expect } from '@rstest/core'; interface Hooks { readonly label?: string } declare namespace Harness { interface Browser { test(name: string, cb: () => Promise<void>): number; test(name: string, cb: () => void): string } } declare global { export import Hooks = Harness.Browser; interface Window extends Hooks {} } const id: string = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-private-interface-same-named-const-window.ts",
+			code:         `import { expect } from '@rstest/core'; interface TestEnvironmentExtras { readonly fixtureBaseUrl: string } const TestEnvironmentExtras = { fixtureBaseUrl: 'http://localhost' }; declare global { interface Window extends TestEnvironmentExtras {} } window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-private-interface-reexport-from-remote-window.ts",
+			code:         `import { expect } from '@rstest/core'; interface TestEnvironmentExtras { readonly fixtureBaseUrl: string } export type { TestEnvironmentExtras as ExternalExtras } from './remote.js'; declare global { interface Window extends TestEnvironmentExtras {} } window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

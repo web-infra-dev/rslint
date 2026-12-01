@@ -84,11 +84,15 @@ type indexedOverload struct {
 }
 
 type overloadList struct {
-	entries            []indexedOverload
-	allEquivalent      bool
-	firstDiffOrder     int
-	allVoidEquivalent  bool
-	firstVoidDiffOrder int
+	entries                 []indexedOverload
+	allEquivalent           bool
+	firstDiffOrder          int
+	allVoidEquivalent       bool
+	firstVoidDiffOrder      int
+	allAnyDepEquivalent     bool
+	firstAnyDepDiffOrder    int
+	allVoidAnyDepEquivalent bool
+	firstVoidAnyDepDiff     int
 }
 
 type literalParamGroupKey struct {
@@ -827,24 +831,13 @@ func disqualifyNestedDeclarations(stmts []*ast.Node, disqualified map[string]boo
 		}
 		switch s.Kind {
 		case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindClassDeclaration,
-			ast.KindEnumDeclaration, ast.KindImportEqualsDeclaration, ast.KindFunctionDeclaration:
+			ast.KindEnumDeclaration, ast.KindImportEqualsDeclaration:
 			if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
 				disqualified[id.AsIdentifier().Text] = true
-			}
-		case ast.KindVariableStatement:
-			if vs := s.AsVariableStatement(); vs != nil && vs.DeclarationList != nil {
-				for _, decl := range vs.DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-					if decl != nil {
-						recordDeclaredBindingNames(decl.Name(), disqualified)
-					}
-				}
 			}
 		case ast.KindImportDeclaration:
 			disqualifyImportDeclarationNames(s, disqualified)
 		case ast.KindModuleDeclaration:
-			if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
-				disqualified[id.AsIdentifier().Text] = true
-			}
 			disqualifyNestedDeclarations(moduleBodyStatements(s.AsModuleDeclaration()), disqualified)
 		}
 	}
@@ -853,7 +846,10 @@ func disqualifyNestedDeclarations(stmts []*ast.Node, disqualified map[string]boo
 // ensureModulePrivateInterfaces indexes all top-level unexported interfaces in
 // an external module in a single O(N) pass, disqualifying any name that is
 // exported (and thus can be augmented externally), imported, declared as another
-// kind, or shadowed/aliased inside any namespace, module, or `declare global` block.
+// type-space binding, or shadowed/aliased in type space inside any namespace,
+// module, or `declare global` block. Pure value declarations (`const`/`let`/`var`
+// /`function`) do not occupy TypeScript's type namespace and do not disqualify
+// a same-named private interface.
 func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 	if r == nil || r.modulePrivateInterfacesChecked {
 		return
@@ -879,31 +875,20 @@ func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 				}
 			}
 		case ast.KindTypeAliasDeclaration, ast.KindClassDeclaration, ast.KindEnumDeclaration,
-			ast.KindImportEqualsDeclaration, ast.KindFunctionDeclaration:
+			ast.KindImportEqualsDeclaration:
 			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
 				disqualified[id.AsIdentifier().Text] = true
-			}
-		case ast.KindVariableStatement:
-			if vs := stmt.AsVariableStatement(); vs != nil && vs.DeclarationList != nil {
-				for _, decl := range vs.DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-					if decl != nil {
-						recordDeclaredBindingNames(decl.Name(), disqualified)
-					}
-				}
 			}
 		case ast.KindImportDeclaration:
 			disqualifyImportDeclarationNames(stmt, disqualified)
 		case ast.KindExportDeclaration:
 			ed := stmt.AsExportDeclaration()
-			if ed == nil || ed.ExportClause == nil {
+			// Re-exports (`export { X } from './other'`) read from the target module
+			// and do not export this file's local binding.
+			if ed == nil || ed.ModuleSpecifier != nil || ed.ExportClause == nil {
 				continue
 			}
-			switch ed.ExportClause.Kind {
-			case ast.KindNamespaceExport:
-				if id := ed.ExportClause.Name(); id != nil && id.Kind == ast.KindIdentifier {
-					disqualified[id.AsIdentifier().Text] = true
-				}
-			case ast.KindNamedExports:
+			if ed.ExportClause.Kind == ast.KindNamedExports {
 				if ne := ed.ExportClause.AsNamedExports(); ne != nil && ne.Elements != nil {
 					for _, elem := range ne.Elements.Nodes {
 						if elem == nil || elem.Kind != ast.KindExportSpecifier {
@@ -913,11 +898,12 @@ func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 						if es == nil {
 							continue
 						}
-						if es.PropertyName != nil && es.PropertyName.Kind == ast.KindIdentifier {
-							disqualified[es.PropertyName.AsIdentifier().Text] = true
+						local := es.PropertyName
+						if local == nil {
+							local = es.Name()
 						}
-						if es.Name() != nil && es.Name().Kind == ast.KindIdentifier {
-							disqualified[es.Name().AsIdentifier().Text] = true
+						if local != nil && local.Kind == ast.KindIdentifier {
+							disqualified[local.AsIdentifier().Text] = true
 						}
 					}
 				}
@@ -929,9 +915,6 @@ func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 				}
 			}
 		case ast.KindModuleDeclaration:
-			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
-				disqualified[id.AsIdentifier().Text] = true
-			}
 			disqualifyNestedDeclarations(moduleBodyStatements(stmt.AsModuleDeclaration()), disqualified)
 		}
 	}
@@ -952,17 +935,17 @@ func (r *AsyncAssertionResolver) resolveModulePrivateInterfaces(name string) ([]
 	return interfaces, len(interfaces) > 0
 }
 
-func interfaceHasTypeParamNamed(iface *ast.InterfaceDeclaration, name string) bool {
-	if iface == nil || iface.TypeParameters == nil {
-		return false
+func interfaceTypeParamNameSet(iface *ast.InterfaceDeclaration) map[string]struct{} {
+	if iface == nil || iface.TypeParameters == nil || len(iface.TypeParameters.Nodes) == 0 {
+		return nil
 	}
+	names := make(map[string]struct{}, len(iface.TypeParameters.Nodes))
 	for _, tp := range iface.TypeParameters.Nodes {
-		if tp != nil && tp.Name() != nil && tp.Name().Kind == ast.KindIdentifier &&
-			tp.Name().AsIdentifier().Text == name {
-			return true
+		if tp != nil && tp.Name() != nil && tp.Name().Kind == ast.KindIdentifier {
+			names[tp.Name().AsIdentifier().Text] = struct{}{}
 		}
 	}
-	return false
+	return names
 }
 
 func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembers(
@@ -983,18 +966,22 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembersDepth(
 	if iface == nil {
 		return
 	}
+	if visited != nil && visited[iface] {
+		return
+	}
 	if depth > 4 {
 		markAll()
 		return
 	}
-	if visited != nil && visited[iface] {
-		return
+	if visited != nil {
+		visited[iface] = true
 	}
 	if iface.HeritageClauses != nil && len(iface.HeritageClauses.Nodes) > 0 {
 		if visited == nil {
 			visited = map[*ast.InterfaceDeclaration]bool{}
 		}
 		visited[iface] = true
+		typeParamNames := interfaceTypeParamNameSet(iface)
 		for _, clauseNode := range iface.HeritageClauses.Nodes {
 			if clauseNode == nil || clauseNode.Kind != ast.KindHeritageClause {
 				markAll()
@@ -1016,7 +1003,7 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembersDepth(
 					return
 				}
 				baseName := expr.AsIdentifier().Text
-				if interfaceHasTypeParamNamed(iface, baseName) {
+				if _, isTypeParam := typeParamNames[baseName]; isTypeParam {
 					markAll()
 					return
 				}
@@ -5510,7 +5497,7 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 	argIdx int,
 	allowAnyCbReturn bool,
 	resultDiscarded bool,
-	symmetricDeprecation bool,
+	ignoreDeprecation bool,
 ) bool {
 	tc := r.typeChecker
 	if cand == nil || resolved == nil || len(cand.TypeParameters()) > 0 || len(resolved.TypeParameters()) > 0 {
@@ -5519,13 +5506,7 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 	if tc.GetTypePredicateOfSignature(cand) != nil || tc.GetTypePredicateOfSignature(resolved) != nil {
 		return false
 	}
-	candDeprecated := signatureIsDeprecated(tc, cand)
-	resolvedDeprecated := signatureIsDeprecated(tc, resolved)
-	if symmetricDeprecation {
-		if candDeprecated != resolvedDeprecated {
-			return false
-		}
-	} else if candDeprecated && !resolvedDeprecated {
+	if !ignoreDeprecation && signatureIsDeprecated(tc, cand) && !signatureIsDeprecated(tc, resolved) {
 		// Never switch from a non-deprecated overload onto a `@deprecated` one,
 		// while still allowing edits that move off a deprecated sync overload
 		// onto a supported async overload.
@@ -5582,36 +5563,64 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 	resultDiscarded bool,
 ) overloadList {
 	list := overloadList{
-		entries:            entries,
-		firstDiffOrder:     -1,
-		firstVoidDiffOrder: -1,
+		entries:              entries,
+		firstDiffOrder:       -1,
+		firstVoidDiffOrder:   -1,
+		firstAnyDepDiffOrder: -1,
+		firstVoidAnyDepDiff:  -1,
 	}
 	if len(entries) == 0 {
 		list.allEquivalent = true
 		list.allVoidEquivalent = true
+		list.allAnyDepEquivalent = true
+		list.allVoidAnyDepEquivalent = true
 		return list
 	}
 	if hasSpread {
 		list.firstDiffOrder = entries[0].order
 		list.firstVoidDiffOrder = entries[0].order
+		list.firstAnyDepDiffOrder = entries[0].order
+		list.firstVoidAnyDepDiff = entries[0].order
 		return list
 	}
 	first := entries[0].sig
 	if !r.overloadSignaturesSameOutcome(first, first, argCount, argIdx, true, resultDiscarded, true) {
 		list.firstDiffOrder = entries[0].order
 		list.firstVoidDiffOrder = entries[0].order
+		list.firstAnyDepDiffOrder = entries[0].order
+		list.firstVoidAnyDepDiff = entries[0].order
 		return list
 	}
+	firstDep := signatureIsDeprecated(r.typeChecker, first)
 	for k := 1; k < len(entries); k++ {
-		if list.firstDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, false, resultDiscarded, true) {
-			list.firstDiffOrder = entries[k].order
-			if list.firstVoidDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultDiscarded, true) {
+		depDiffers := signatureIsDeprecated(r.typeChecker, entries[k].sig) != firstDep
+		if list.firstAnyDepDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, false, resultDiscarded, true) {
+			list.firstAnyDepDiffOrder = entries[k].order
+			if list.firstDiffOrder < 0 {
+				list.firstDiffOrder = entries[k].order
+			}
+			if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultDiscarded, true) {
+				list.firstVoidAnyDepDiff = entries[k].order
+				if list.firstVoidDiffOrder < 0 {
+					list.firstVoidDiffOrder = entries[k].order
+				}
+			}
+		} else if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultDiscarded, true) {
+			list.firstVoidAnyDepDiff = entries[k].order
+			if list.firstVoidDiffOrder < 0 {
 				list.firstVoidDiffOrder = entries[k].order
 			}
-		} else if list.firstVoidDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultDiscarded, true) {
-			list.firstVoidDiffOrder = entries[k].order
 		}
-		if list.firstDiffOrder >= 0 && list.firstVoidDiffOrder >= 0 {
+		if depDiffers {
+			if list.firstDiffOrder < 0 {
+				list.firstDiffOrder = entries[k].order
+			}
+			if list.firstVoidDiffOrder < 0 {
+				list.firstVoidDiffOrder = entries[k].order
+			}
+		}
+		if list.firstDiffOrder >= 0 && list.firstVoidDiffOrder >= 0 &&
+			list.firstAnyDepDiffOrder >= 0 && list.firstVoidAnyDepDiff >= 0 {
 			return list
 		}
 	}
@@ -5620,6 +5629,12 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 	}
 	if list.firstVoidDiffOrder < 0 {
 		list.allVoidEquivalent = true
+	}
+	if list.firstAnyDepDiffOrder < 0 {
+		list.allAnyDepEquivalent = true
+	}
+	if list.firstVoidAnyDepDiff < 0 {
+		list.allVoidAnyDepEquivalent = true
 	}
 	return list
 }
@@ -5862,10 +5877,24 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 	return table
 }
 
+func (list overloadList) equivalenceFor(allowAnyCbReturn bool, resolvedDeprecated bool) (allEq bool, firstDiff int) {
+	if resolvedDeprecated {
+		if allowAnyCbReturn {
+			return list.allVoidAnyDepEquivalent, list.firstVoidAnyDepDiff
+		}
+		return list.allAnyDepEquivalent, list.firstAnyDepDiffOrder
+	}
+	if allowAnyCbReturn {
+		return list.allVoidEquivalent, list.firstVoidDiffOrder
+	}
+	return list.allEquivalent, list.firstDiffOrder
+}
+
 func (r *AsyncAssertionResolver) overloadListHasConflict(
 	list overloadList,
 	resolvedKey *checker.Signature,
 	resolvedOrder int,
+	resolvedDeprecated bool,
 	checkAllCandidates bool,
 	args []*ast.Node,
 	argIdx int,
@@ -5880,12 +5909,7 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 	if !checkAllCandidates && resolvedOrder >= 0 && list.entries[0].order >= resolvedOrder {
 		return false
 	}
-	allEq := list.allEquivalent
-	firstDiff := list.firstDiffOrder
-	if allowAnyCbReturn {
-		allEq = list.allVoidEquivalent
-		firstDiff = list.firstVoidDiffOrder
-	}
+	allEq, firstDiff := list.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
 	if !hasSpread && (allEq || (!checkAllCandidates && resolvedOrder >= 0 && firstDiff >= 0 && resolvedOrder <= firstDiff)) {
 		if r.overloadSignaturesSameOutcome(list.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultDiscarded, false) {
 			return false
@@ -6070,18 +6094,14 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 	// compatible callback parameter shape as `resolvedKey`, switching between
 	// them cannot change typing (even for computed arguments like
 	// `test(getTitle(), ...)` or large equivalent buckets).
-	allSurvivingEq := table.allSurviving.allEquivalent
-	allSurvivingFirstDiff := table.allSurviving.firstDiffOrder
-	if allowAnyCbReturn {
-		allSurvivingEq = table.allSurviving.allVoidEquivalent
-		allSurvivingFirstDiff = table.allSurviving.firstVoidDiffOrder
-	}
+	resolvedDeprecated := signatureIsDeprecated(tc, resolvedKey)
+	allSurvivingEq, allSurvivingFirstDiff := table.allSurviving.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
 	if !hasSpread && (allSurvivingEq || (!checkAllCandidates && resolvedOrder >= 0 && allSurvivingFirstDiff >= 0 && resolvedOrder <= allSurvivingFirstDiff)) {
 		if r.overloadSignaturesSameOutcome(table.allSurviving.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultDiscarded, false) {
 			return false
 		}
 	}
-	if r.overloadListHasConflict(table.fallback, resolvedKey, resolvedOrder, checkAllCandidates, args, argIdx, -1, hasSpread, allowAnyCbReturn, resultDiscarded) {
+	if r.overloadListHasConflict(table.fallback, resolvedKey, resolvedOrder, resolvedDeprecated, checkAllCandidates, args, argIdx, -1, hasSpread, allowAnyCbReturn, resultDiscarded) {
 		return true
 	}
 	if table.discIdx >= 0 && len(table.byLiteral) > 0 &&
@@ -6115,7 +6135,7 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 					return true
 				}
 				for _, grp := range groups {
-					if r.overloadListHasConflict(grp.list, resolvedKey, resolvedOrder, checkAllCandidates, args, argIdx, table.discIdx, hasSpread, allowAnyCbReturn, resultDiscarded) {
+					if r.overloadListHasConflict(grp.list, resolvedKey, resolvedOrder, resolvedDeprecated, checkAllCandidates, args, argIdx, table.discIdx, hasSpread, allowAnyCbReturn, resultDiscarded) {
 						return true
 					}
 				}
