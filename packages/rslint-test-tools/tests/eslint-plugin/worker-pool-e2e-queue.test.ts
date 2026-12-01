@@ -1486,10 +1486,6 @@ describe('WorkerPool demand-driven capacity', () => {
 
       const counter1 = countWaveValueVisits(h1.state.activeWaveCounts);
       h1.pool.retireTypeServices(['retire-me']);
-      expect(counter1.visits).toBe(0);
-
-      // Flush lazy cancel adjustments via a new arrival and confirm linear O(remaining waves) visits.
-      counter1.reset();
       const keptBatch3 = h1.pool.lintBatch([typedTask('keep-2.ts', 'keep-me')]);
       expect(counter1.visits).toBeLessThanOrEqual(10);
 
@@ -1533,12 +1529,101 @@ describe('WorkerPool demand-driven capacity', () => {
       );
       const counter2 = countWaveValueVisits(h2.state.activeWaveCounts);
       await h2.pool.shutdown();
-      expect(counter2.visits).toBe(0);
+      expect(counter2.visits).toBeLessThanOrEqual(10);
       const settled = (await Promise.all(batches)).flat();
       expect(settled).toHaveLength(1_200);
       expect(settled.every((r) => r.parseError === 'shutdown')).toBe(true);
     } finally {
       await h2.close();
+    }
+
+    // Part 3: Retiring all overlapping batches resets congestion tracking while idle.
+    for (const workerCount of [undefined, 1] as const) {
+      const h3 = await controlledPool({
+        workerCount,
+        warmupWorkerCount: 1,
+      });
+      try {
+        let inflightId = -1;
+        const b1 = h3.pool.lintBatch(
+          Array.from({ length: 500 }, (_, i) =>
+            typedTask(`idle-a-${i}.ts`, 'shared-session'),
+          ),
+          (id) => {
+            if (inflightId === -1) inflightId = id;
+          },
+        );
+        const b2 = h3.pool.lintBatch(
+          Array.from({ length: 500 }, (_, i) =>
+            typedTask(`idle-b-${i}.ts`, 'shared-session'),
+          ),
+        );
+        h3.pool.retireTypeServices(['shared-session']);
+        h3.starts[0].worker.emit('message', {
+          kind: 'result',
+          taskId: inflightId,
+          result: {
+            filePath: 'idle-a-0.ts',
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: true,
+          },
+        });
+        const settled = (await Promise.all([b1, b2])).flat();
+        expect(settled).toHaveLength(1_000);
+        expect(settled.every((r) => r.cancelled)).toBe(true);
+        expect(h3.state.activeWaveCounts.size).toBe(0);
+        expect(h3.state.congestionTracker.size).toBe(0);
+      } finally {
+        await h3.close();
+      }
+    }
+
+    // Part 4: Replacing oldest queued 1-file requests repeatedly avoids full-batch sweeps.
+    for (const workerCount of [undefined, 1] as const) {
+      const h4 = await controlledPool({
+        workerCount,
+        warmupWorkerCount: 1,
+      });
+      try {
+        const running = h4.pool.lintBatch([
+          { ...baseTask, filePath: 'busy.ts' },
+        ]);
+        const queuedIds: number[] = [];
+        const allPromises: Array<ReturnType<typeof h4.pool.lintBatch>> = [
+          running,
+        ];
+        for (let i = 0; i < 400; i++) {
+          allPromises.push(
+            h4.pool.lintBatch([{ ...baseTask, filePath: `q-${i}.ts` }], (id) =>
+              queuedIds.push(id),
+            ),
+          );
+        }
+        const counter4 = countWaveValueVisits(h4.state.activeWaveCounts);
+        for (let i = 0; i < 600; i++) {
+          const oldest = queuedIds.shift()!;
+          expect(h4.pool.cancelTask(oldest)).toBe(true);
+          allPromises.push(
+            h4.pool.lintBatch(
+              [{ ...baseTask, filePath: `rep-${i}.ts` }],
+              (id) => queuedIds.push(id),
+            ),
+          );
+        }
+        expect(counter4.visits).toBeLessThanOrEqual(20);
+        h4.starts.forEach((s) => s.ready());
+        await Promise.all([...h4.state.startingWorkers]);
+        h4.drain();
+        const settled = (await Promise.all(allPromises)).flat();
+        expect(settled.filter((r) => r.cancelled)).toHaveLength(600);
+        expect(
+          settled.filter((r) => !r.cancelled && !r.parseError),
+        ).toHaveLength(401);
+      } finally {
+        await h4.close();
+      }
     }
   });
 
@@ -3047,16 +3132,39 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
           '        const { barrierDir, expectedThreads, deadlineMs } = context.options[0];',
           '        return {',
           '          Program(node) {',
-          "            fs.writeFileSync(path.join(barrierDir, String(threadId)), '');",
-          '            while (',
-          '              fs.readdirSync(barrierDir).length < expectedThreads &&',
-          '              Date.now() < deadlineMs',
-          '            ) {',
-          '              Atomics.wait(waitSlot, 0, 0, 10);',
+          "            const reachedPath = path.join(barrierDir, 'reached');",
+          '            const activePath = path.join(barrierDir, `active-${threadId}`);',
+          '            let reached = fs.existsSync(reachedPath);',
+          '            if (!reached) {',
+          "              fs.writeFileSync(activePath, '');",
+          '              try {',
+          '                while (!reached && Date.now() < deadlineMs) {',
+          '                  const activeCount = fs',
+          '                    .readdirSync(barrierDir)',
+          "                    .filter((name) => name.startsWith('active-')).length;",
+          '                  if (activeCount >= expectedThreads) {',
+          "                    fs.writeFileSync(reachedPath, '');",
+          '                    reached = true;',
+          '                    break;',
+          '                  }',
+          '                  if (fs.existsSync(reachedPath)) {',
+          '                    reached = true;',
+          '                    break;',
+          '                  }',
+          '                  Atomics.wait(waitSlot, 0, 0, 10);',
+          '                }',
+          '                if (!reached && fs.existsSync(reachedPath)) {',
+          '                  reached = true;',
+          '                }',
+          '              } finally {',
+          '                fs.rmSync(activePath, { force: true });',
+          '              }',
           '            }',
           '            context.report({',
           '              node,',
-          '              message: `thread:${threadId}`,',
+          '              message: reached',
+          '                ? `concurrent:${threadId}`',
+          '                : `barrier-timeout:${threadId}`,',
           '            });',
           '          },',
           '        };',
@@ -3090,6 +3198,9 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
           { length: 5 },
           (_, i) => `dispatch-${i}.ts`,
         );
+        const prebuiltFrames = expectedFiles.map((filePath, i) =>
+          projectFrame(filePath, `const x${i} = ${i};\n`),
+        );
 
         for (const mode of [
           'sequential',
@@ -3103,10 +3214,10 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
           });
           await pool.init();
           try {
-            const deadlineMs = Date.now() + 2_500;
+            const deadlineMs = Date.now() + 5_000;
             const tasks: LintTask[] = expectedFiles.map((filePath, i) => ({
               filePath,
-              frame: projectFrame(filePath, `const x${i} = ${i};\n`),
+              frame: prebuiltFrames[i],
               rules: {
                 'thread/concurrent-threads': {
                   options: [{ barrierDir, expectedThreads: 4, deadlineMs }],
@@ -3160,7 +3271,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
             const diagnostics = results.flatMap((r) => r.diagnostics);
             expect(diagnostics).toHaveLength(5);
             for (const d of diagnostics) {
-              expect(d.message).toMatch(/^thread:\d+$/);
+              expect(d.message).toMatch(/^concurrent:\d+$/);
             }
             expect(new Set(diagnostics.map((d) => d.message)).size).toBe(4);
           } finally {

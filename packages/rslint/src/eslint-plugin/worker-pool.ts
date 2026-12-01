@@ -159,8 +159,8 @@ interface PendingTask {
   typeServices?: WorkerTypeTransport;
   typeSession?: string;
   wave: number;
-  enqueuedAt: number;
-  leftQueueAt: number;
+  measureStart: number;
+  measureEnd: number;
   waveReleased: boolean;
 }
 
@@ -251,8 +251,8 @@ interface QueuedTask {
    *  a worker. */
   cancelled: boolean;
   wave: number;
-  enqueuedAt: number;
-  leftQueueAt: number;
+  measureStart: number;
+  measureEnd: number;
   waveReleased: boolean;
 }
 
@@ -261,8 +261,243 @@ interface WaveState {
   settledUncancelled: boolean;
   epoch: number;
   congested: boolean;
-  unreservedAtArrival?: number;
-  measuredAtSeq?: number;
+  congestionIdx?: number;
+}
+
+const CONGESTION_INF = 0x3fff_ffff;
+const EMPTY_INT32 = new Int32Array(0);
+
+/**
+ * O(log M) range-decrement / min-query segment tree over congested waves in the
+ * current busy epoch. Each congested arrival appends its initial unreserved
+ * queue overflow (`> 0`) at chronological measurement index `M`. Cancelling a
+ * task that resided in `pendingQueue` across measurement indices `[left, right)`
+ * decrements that range by 1 and clears `congested` on any wave whose remaining
+ * overflow reaches `<= 0`, without sorting or scanning active batches.
+ */
+class CongestionTracker {
+  private waves: Array<WaveState | undefined> = [];
+  private leafCap = 0;
+  private minTree = EMPTY_INT32;
+  private addTree = EMPTY_INT32;
+
+  get size(): number {
+    return this.waves.length;
+  }
+
+  reset(): void {
+    if (this.waves.length === 0 && this.leafCap === 0) return;
+    this.waves.length = 0;
+    this.leafCap = 0;
+    this.minTree = EMPTY_INT32;
+    this.addTree = EMPTY_INT32;
+  }
+
+  append(wave: WaveState, overflow: number): number {
+    const idx = this.waves.length;
+    this.waves.push(wave);
+    if (idx >= this.leafCap) {
+      this.grow(idx + 1);
+    }
+    this.setLeaf(1, 0, this.leafCap - 1, idx, overflow);
+    return idx;
+  }
+
+  retire(idx: number): void {
+    if (idx < 0 || idx >= this.waves.length || !this.waves[idx]) return;
+    this.waves[idx] = undefined;
+    this.setLeaf(1, 0, this.leafCap - 1, idx, CONGESTION_INF);
+  }
+
+  decrementRange(left: number, rightExclusive: number): number {
+    if (this.leafCap === 0 || this.minTree[1] >= CONGESTION_INF) return 0;
+    const right = Math.min(rightExclusive, this.waves.length) - 1;
+    if (left < 0 || left > right) return 0;
+    this.updateRange(1, 0, this.leafCap - 1, left, right, -1);
+    let cleared = 0;
+    while (this.minTree[1] <= 0) {
+      const idx = this.popNonPositive(1, 0, this.leafCap - 1);
+      const w = this.waves[idx];
+      this.waves[idx] = undefined;
+      if (w && w.congested) {
+        w.congested = false;
+        cleared++;
+      }
+    }
+    return cleared;
+  }
+
+  popOldestActive(count: number): number {
+    let popped = 0;
+    while (
+      popped < count &&
+      this.leafCap > 0 &&
+      this.minTree[1] < CONGESTION_INF
+    ) {
+      const idx = this.popLeftmostFinite(1, 0, this.leafCap - 1);
+      const w = this.waves[idx];
+      this.waves[idx] = undefined;
+      if (w && w.congested) {
+        w.congested = false;
+        popped++;
+      }
+    }
+    return popped;
+  }
+
+  private grow(needed: number): void {
+    const prevCap = this.leafCap;
+    const existingCount = needed - 1;
+    let nextCap = Math.max(16, prevCap);
+    while (nextCap < needed) {
+      nextCap <<= 1;
+    }
+    const prevValues = new Int32Array(existingCount);
+    if (existingCount > 0 && prevCap > 0) {
+      this.collectLeaves(1, 0, prevCap - 1, 0, existingCount, prevValues);
+    }
+    const minTree = new Int32Array(nextCap << 1);
+    minTree.fill(CONGESTION_INF);
+    const addTree = new Int32Array(nextCap << 1);
+    for (let i = 0; i < existingCount; i++) {
+      minTree[nextCap + i] = prevValues[i];
+    }
+    for (let node = nextCap - 1; node >= 1; node--) {
+      const l = minTree[node << 1];
+      const r = minTree[(node << 1) | 1];
+      minTree[node] = l < r ? l : r;
+    }
+    this.leafCap = nextCap;
+    this.minTree = minTree;
+    this.addTree = addTree;
+  }
+
+  private collectLeaves(
+    node: number,
+    l: number,
+    r: number,
+    accAdd: number,
+    limit: number,
+    out: Int32Array,
+  ): void {
+    if (l >= limit) return;
+    if (this.minTree[node] >= CONGESTION_INF) {
+      const end = Math.min(r, limit - 1);
+      for (let i = l; i <= end; i++) {
+        out[i] = CONGESTION_INF;
+      }
+      return;
+    }
+    if (l === r) {
+      out[l] = this.minTree[node] + accAdd;
+      return;
+    }
+    const nextAdd = accAdd + this.addTree[node];
+    const mid = (l + r) >> 1;
+    this.collectLeaves(node << 1, l, mid, nextAdd, limit, out);
+    if (mid + 1 < limit) {
+      this.collectLeaves((node << 1) | 1, mid + 1, r, nextAdd, limit, out);
+    }
+  }
+
+  private applyAdd(node: number, delta: number): void {
+    if (this.minTree[node] >= CONGESTION_INF) return;
+    this.minTree[node] += delta;
+    this.addTree[node] += delta;
+  }
+
+  private pushDown(node: number): void {
+    const tag = this.addTree[node];
+    if (tag !== 0) {
+      this.applyAdd(node << 1, tag);
+      this.applyAdd((node << 1) | 1, tag);
+      this.addTree[node] = 0;
+    }
+  }
+
+  private pullUp(node: number): void {
+    const l = this.minTree[node << 1];
+    const r = this.minTree[(node << 1) | 1];
+    this.minTree[node] = l < r ? l : r;
+  }
+
+  private setLeaf(
+    node: number,
+    l: number,
+    r: number,
+    idx: number,
+    val: number,
+  ): void {
+    if (l === r) {
+      this.minTree[node] = val;
+      this.addTree[node] = 0;
+      return;
+    }
+    this.pushDown(node);
+    const mid = (l + r) >> 1;
+    if (idx <= mid) {
+      this.setLeaf(node << 1, l, mid, idx, val);
+    } else {
+      this.setLeaf((node << 1) | 1, mid + 1, r, idx, val);
+    }
+    this.pullUp(node);
+  }
+
+  private updateRange(
+    node: number,
+    l: number,
+    r: number,
+    ql: number,
+    qr: number,
+    delta: number,
+  ): void {
+    if (this.minTree[node] >= CONGESTION_INF) return;
+    if (ql <= l && r <= qr) {
+      this.applyAdd(node, delta);
+      return;
+    }
+    this.pushDown(node);
+    const mid = (l + r) >> 1;
+    if (ql <= mid) {
+      this.updateRange(node << 1, l, mid, ql, qr, delta);
+    }
+    if (qr > mid) {
+      this.updateRange((node << 1) | 1, mid + 1, r, ql, qr, delta);
+    }
+    this.pullUp(node);
+  }
+
+  private popNonPositive(node: number, l: number, r: number): number {
+    if (l === r) {
+      this.minTree[node] = CONGESTION_INF;
+      this.addTree[node] = 0;
+      return l;
+    }
+    this.pushDown(node);
+    const mid = (l + r) >> 1;
+    const idx =
+      this.minTree[node << 1] <= 0
+        ? this.popNonPositive(node << 1, l, mid)
+        : this.popNonPositive((node << 1) | 1, mid + 1, r);
+    this.pullUp(node);
+    return idx;
+  }
+
+  private popLeftmostFinite(node: number, l: number, r: number): number {
+    if (l === r) {
+      this.minTree[node] = CONGESTION_INF;
+      this.addTree[node] = 0;
+      return l;
+    }
+    this.pushDown(node);
+    const mid = (l + r) >> 1;
+    const idx =
+      this.minTree[node << 1] < CONGESTION_INF
+        ? this.popLeftmostFinite(node << 1, l, mid)
+        : this.popLeftmostFinite((node << 1) | 1, mid + 1, r);
+    this.pullUp(node);
+    return idx;
+  }
 }
 
 const workerPoolRpcChannels = new WeakMap<WorkerPool, RpcHostChannel>();
@@ -338,14 +573,8 @@ export class WorkerPool {
   private failedRecoveryProbes = 0;
   /** Monotonic allocator for per-lintBatch wave identifiers. */
   private nextWaveId = 0;
-  /** Strictly monotonic event sequence ordering queue entries, departures, and wave measurements. */
-  private nextEventSeq = 0;
-  /** Earliest and latest measuredAtSeq recorded in the current congestionEpoch. */
-  private firstMeasuredSeq = 0;
-  private lastMeasuredSeq = 0;
-  /** Queued-residency intervals (enqueuedAt, leftQueueAt) of cancelled tasks awaiting lazy sweep. */
-  private readonly cancelStarts: number[] = [];
-  private readonly cancelEnds: number[] = [];
+  /** O(log M) range-decrement tracker over congested batches in the current epoch. */
+  private readonly congestionTracker = new CongestionTracker();
   /** Highest wave with non-cancelled tasks admitted into the pool, used to
    *  distinguish same-batch spawn failures from later batches arriving mid-respawn. */
   private batchWave = 0;
@@ -565,22 +794,25 @@ export class WorkerPool {
     if (this.workers.length === 0)
       throw new Error('WorkerPool: not initialized');
 
-    let availableIdleSlots = 0;
-    for (const s of this.workers) {
-      if (s.ready && !this.hasUncancelledInflight(s)) availableIdleSlots++;
-    }
-    const hadBusyPoolBeforeEnqueue =
-      (this.workers.some((s) => s.ready) || this.pendingQueue.length > 0) &&
-      this.pendingQueue.length >= availableIdleSlots;
-    if (
-      !hadBusyPoolBeforeEnqueue &&
-      tasks.length > 0 &&
-      !this.closed &&
-      (this.congestedBatchArrivals > 0 ||
-        this.cancelStarts.length > 0 ||
-        this.activeWaveCounts.size === 0)
-    ) {
-      this.resetCongestionEpoch();
+    let hadBusyPoolBeforeEnqueue = false;
+    if (this.adaptiveGrowth) {
+      let availableIdleSlots = 0;
+      for (const s of this.workers) {
+        if (s.ready && !this.hasUncancelledInflight(s)) availableIdleSlots++;
+      }
+      hadBusyPoolBeforeEnqueue =
+        (this.workers.some((s) => s.ready) || this.pendingQueue.length > 0) &&
+        this.pendingQueue.length >= availableIdleSlots;
+      if (
+        !hadBusyPoolBeforeEnqueue &&
+        tasks.length > 0 &&
+        !this.closed &&
+        (this.congestedBatchArrivals > 0 ||
+          this.congestionTracker.size > 0 ||
+          this.activeWaveCounts.size === 0)
+      ) {
+        this.resetCongestionEpoch();
+      }
     }
     const epochAtEnqueue = this.congestionEpoch;
 
@@ -610,6 +842,9 @@ export class WorkerPool {
           }
           const taskId = this.allocateTaskId();
           const cancelSlot = this.cancelPool.acquire();
+          const measureCursor = this.adaptiveGrowth
+            ? this.congestionTracker.size
+            : 0;
           const q: QueuedTask = {
             task,
             taskId,
@@ -618,8 +853,8 @@ export class WorkerPool {
             cancelled: false,
             typeServices,
             wave: candidateWave,
-            enqueuedAt: ++this.nextEventSeq,
-            leftQueueAt: 0,
+            measureStart: measureCursor,
+            measureEnd: measureCursor,
             waveReleased: false,
           };
           this.pendingQueue.push(q);
@@ -633,6 +868,7 @@ export class WorkerPool {
     const waveState = this.activeWaveCounts.get(candidateWave);
     const hasActiveWave = (waveState?.active ?? 0) > 0;
     const isBusyArrival =
+      this.adaptiveGrowth &&
       hadBusyPoolBeforeEnqueue &&
       this.congestionEpoch === epochAtEnqueue &&
       this.activeWaveCounts.size > 1;
@@ -722,8 +958,8 @@ export class WorkerPool {
   private releaseWave(
     taskRef: {
       wave: number;
-      enqueuedAt: number;
-      leftQueueAt: number;
+      measureStart: number;
+      measureEnd: number;
       waveReleased: boolean;
     },
     settledUncancelled: boolean,
@@ -735,21 +971,33 @@ export class WorkerPool {
     if (settledUncancelled) {
       state.settledUncancelled = true;
     } else if (
-      taskRef.leftQueueAt > taskRef.enqueuedAt + 1 &&
-      this.lastMeasuredSeq > taskRef.enqueuedAt &&
-      taskRef.leftQueueAt > this.firstMeasuredSeq
+      this.adaptiveGrowth &&
+      state.epoch === this.congestionEpoch &&
+      taskRef.measureStart < taskRef.measureEnd
     ) {
-      this.cancelStarts.push(taskRef.enqueuedAt);
-      this.cancelEnds.push(taskRef.leftQueueAt);
+      const cleared = this.congestionTracker.decrementRange(
+        taskRef.measureStart,
+        taskRef.measureEnd,
+      );
+      if (cleared > 0) {
+        this.congestedBatchArrivals = Math.max(
+          0,
+          this.congestedBatchArrivals - cleared,
+        );
+      }
     }
     state.active--;
     if (state.active > 0) return;
     this.activeWaveCounts.delete(taskRef.wave);
     if (
+      this.adaptiveGrowth &&
       !state.settledUncancelled &&
       state.epoch === this.congestionEpoch &&
       state.congested
     ) {
+      if (state.congestionIdx !== undefined) {
+        this.congestionTracker.retire(state.congestionIdx);
+      }
       state.congested = false;
       this.congestedBatchArrivals = Math.max(
         0,
@@ -758,63 +1006,19 @@ export class WorkerPool {
     }
   }
 
-  private flushCancelAdjustments(): void {
-    if (this.cancelStarts.length === 0) return;
-    const waves: WaveState[] = [];
-    for (const w of this.activeWaveCounts.values()) {
-      if (
-        w.epoch === this.congestionEpoch &&
-        w.unreservedAtArrival !== undefined &&
-        w.measuredAtSeq !== undefined
-      ) {
-        waves.push(w);
-      }
-    }
-    if (waves.length === 0) {
-      this.cancelStarts.length = 0;
-      this.cancelEnds.length = 0;
-      return;
-    }
-    this.cancelStarts.sort((a, b) => a - b);
-    this.cancelEnds.sort((a, b) => a - b);
-    waves.sort((a, b) => a.measuredAtSeq! - b.measuredAtSeq!);
-    let sIdx = 0;
-    let eIdx = 0;
-    for (const w of waves) {
-      const m = w.measuredAtSeq!;
-      while (sIdx < this.cancelStarts.length && this.cancelStarts[sIdx] < m) {
-        sIdx++;
-      }
-      while (eIdx < this.cancelEnds.length && this.cancelEnds[eIdx] <= m) {
-        eIdx++;
-      }
-      const removed = sIdx - eIdx;
-      if (removed > 0) {
-        w.unreservedAtArrival! -= removed;
-        if (w.unreservedAtArrival! <= 0 && w.congested) {
-          w.congested = false;
-          this.congestedBatchArrivals = Math.max(
-            0,
-            this.congestedBatchArrivals - 1,
-          );
-        }
-      }
-    }
-    this.cancelStarts.length = 0;
-    this.cancelEnds.length = 0;
-  }
-
   private resetCongestionEpoch(): void {
     this.congestionEpoch++;
     this.congestedBatchArrivals = 0;
-    this.firstMeasuredSeq = 0;
-    this.lastMeasuredSeq = 0;
-    this.cancelStarts.length = 0;
-    this.cancelEnds.length = 0;
+    this.congestionTracker.reset();
   }
 
   private resetCongestedArrivalsIfQuiescent(): void {
-    if (this.congestedBatchArrivals === 0) return;
+    if (
+      this.congestedBatchArrivals === 0 &&
+      this.congestionTracker.size === 0
+    ) {
+      return;
+    }
     if (this.workers.some((slot) => this.hasUncancelledInflight(slot))) return;
     if (this.pendingQueue.length > 0) return;
     this.resetCongestionEpoch();
@@ -826,6 +1030,7 @@ export class WorkerPool {
       this.resetCongestedArrivalsIfQuiescent();
       return;
     }
+    const measureCursor = this.adaptiveGrowth ? this.congestionTracker.size : 0;
     for (const slot of this.workers) {
       if (this.pendingQueue.length === 0) break;
       if (!slot.ready) continue;
@@ -833,7 +1038,7 @@ export class WorkerPool {
       // Skip any cancelled-while-queued entries to find the next real task.
       while (this.pendingQueue.length > 0) {
         const q = this.pendingQueue.shift()!;
-        q.leftQueueAt = ++this.nextEventSeq;
+        q.measureEnd = measureCursor;
         if (q.cancelled) {
           this.releaseWave(q, false);
           this.cancelPool.release(q.cancelSlot);
@@ -999,26 +1204,27 @@ export class WorkerPool {
       }
     }
 
-    this.flushCancelAdjustments();
-
     const starting = this.startingWorkers.size;
     // A starting or respawning worker will take a queued task when ready.
     // Count those reservations across concurrent batches before adding more.
     const unreservedQueued = queued - starting - respawning;
-    if (arrivalWave !== undefined) {
+    if (
+      this.adaptiveGrowth &&
+      arrivalWave !== undefined &&
+      unreservedQueued > 0
+    ) {
       const arrivalState = this.activeWaveCounts.get(arrivalWave);
-      if (arrivalState && arrivalState.epoch === this.congestionEpoch) {
-        const measuredSeq = ++this.nextEventSeq;
-        arrivalState.unreservedAtArrival = unreservedQueued;
-        arrivalState.measuredAtSeq = measuredSeq;
-        if (this.firstMeasuredSeq === 0) {
-          this.firstMeasuredSeq = measuredSeq;
-        }
-        this.lastMeasuredSeq = measuredSeq;
-        if (unreservedQueued > 0 && !arrivalState.congested) {
-          arrivalState.congested = true;
-          this.congestedBatchArrivals++;
-        }
+      if (
+        arrivalState &&
+        arrivalState.epoch === this.congestionEpoch &&
+        !arrivalState.congested
+      ) {
+        arrivalState.congested = true;
+        arrivalState.congestionIdx = this.congestionTracker.append(
+          arrivalState,
+          unreservedQueued,
+        );
+        this.congestedBatchArrivals++;
       }
     }
     if (unreservedQueued <= 0) return;
@@ -1050,22 +1256,10 @@ export class WorkerPool {
         unreservedQueued,
         Math.max(0, this.activeWaveCounts.size - 1),
       );
-      this.congestedBatchArrivals = clamped;
-      let activeCongested = 0;
-      for (const waveState of this.activeWaveCounts.values()) {
-        if (waveState.epoch === this.congestionEpoch && waveState.congested) {
-          activeCongested++;
-        }
-      }
-      let excess = activeCongested - clamped;
+      const excess = this.congestedBatchArrivals - clamped;
       if (excess > 0) {
-        for (const waveState of this.activeWaveCounts.values()) {
-          if (waveState.epoch === this.congestionEpoch && waveState.congested) {
-            waveState.congested = false;
-            excess--;
-            if (excess === 0) break;
-          }
-        }
+        this.congestionTracker.popOldestActive(excess);
+        this.congestedBatchArrivals = clamped;
       }
     }
 
@@ -1161,7 +1355,9 @@ export class WorkerPool {
     const idx = this.pendingQueue.findIndex((q) => q.taskId === taskId);
     if (idx >= 0) {
       const [q] = this.pendingQueue.splice(idx, 1);
-      q.leftQueueAt = ++this.nextEventSeq;
+      if (this.adaptiveGrowth) {
+        q.measureEnd = this.congestionTracker.size;
+      }
       q.cancelled = true;
       this.resolveCancelledQueued(q);
       this.resetCongestedArrivalsIfQuiescent();
@@ -1188,9 +1384,11 @@ export class WorkerPool {
       }
       this.pendingQueue = kept;
       if (cancelled.length > 0) {
-        const leftAt = ++this.nextEventSeq;
+        const measureEnd = this.adaptiveGrowth
+          ? this.congestionTracker.size
+          : 0;
         for (const q of cancelled) {
-          q.leftQueueAt = leftAt;
+          q.measureEnd = measureEnd;
           this.resolveCancelledQueued(q);
         }
       }
@@ -1787,9 +1985,9 @@ export class WorkerPool {
     // queue even though B was about to come back.
     if (this.workers.some((s) => s.ready || s.respawning)) return;
     if (this.pendingQueue.length === 0) return;
-    const leftAt = ++this.nextEventSeq;
+    const measureEnd = this.adaptiveGrowth ? this.congestionTracker.size : 0;
     for (const q of this.pendingQueue) {
-      q.leftQueueAt = leftAt;
+      q.measureEnd = measureEnd;
       this.releaseWave(q, !q.cancelled);
       this.cancelPool.release(q.cancelSlot);
       q.resolve({
@@ -1895,8 +2093,8 @@ export class WorkerPool {
       typeServices: q.typeServices,
       typeSession: task.typeServices?.session,
       wave: q.wave,
-      enqueuedAt: q.enqueuedAt,
-      leftQueueAt: q.leftQueueAt,
+      measureStart: q.measureStart,
+      measureEnd: q.measureEnd,
       waveReleased: q.waveReleased,
       resolve: resolveOk,
       reject: (err, kind = 'crash') => {
