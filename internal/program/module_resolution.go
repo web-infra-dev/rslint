@@ -95,6 +95,15 @@ func (p *Program) GetResolvedModulePath(sourceFile ast.HasFileName, source modul
 	return resolved.ResolvedFileName
 }
 
+// ResolutionMode returns the module resolution mode for specifier within
+// sourceFile, treating parenthesized or JSDoc-wrapped require calls as CommonJS.
+func (p *Program) ResolutionMode(sourceFile *ast.SourceFile, specifier *ast.StringLiteralLike) core.ResolutionMode {
+	if !p.IsValid() || !p.OwnsSourceFile(sourceFile) || specifier == nil || !ast.IsStringLiteralLike(specifier) {
+		return core.ResolutionModeNone
+	}
+	return resolutionMode(p, sourceFile, specifier)
+}
+
 // resolutionMode answers with the mode a specifier resolves under. TypeScript
 // reads a call as a `require` only when its callee is written as a bare
 // `require` identifier and an unwrapped argument, and answers

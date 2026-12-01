@@ -323,12 +323,64 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			t.Fatalf("unexpected resolver order: %+v", resolver.resolvers)
 		}
 	})
-	t.Run("ResolveTypeScript guards invalid contexts and leading query suffixes", func(t *testing.T) {
-		if path, ok := ResolveTypeScript(rule.RuleContext{}, "./only-typed", source); ok || path != "" {
-			t.Fatalf("ResolveTypeScript on empty context = (%q, %v), want (\"\", false)", path, ok)
+}
+
+func loadTSProgram(t *testing.T, dir, configName string) *program.Program {
+	t.Helper()
+	normDir := tspath.NormalizePath(dir)
+	host := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
+	cp, err := rslintUtils.CreateProgram(true, osvfs.FS(), normDir, configName, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return program.NewFromCompiler(cp)
+}
+
+func loadFileSources(t *testing.T, p *program.Program, filePath string) (rule.RuleContext, map[string]modules.Source) {
+	t.Helper()
+	sf := p.GetSourceFile(filePath)
+	if sf == nil {
+		t.Fatalf("missing source file %q", filePath)
+	}
+	sources := map[string]modules.Source{}
+	for _, ref := range modules.Collect(sf, modules.ESModuleReferences) {
+		sources[ref.Specifier().Text()] = ref
+	}
+	return (rule.RuleContext{SourceFile: sf}).WithProgram(p), sources
+}
+
+func assertTSResolved(t *testing.T, ctx rule.RuleContext, sources map[string]modules.Source, wantByReq map[string]string) {
+	t.Helper()
+	for req, want := range wantByReq {
+		ref, ok := sources[req]
+		if !ok || ref.Specifier() == nil {
+			t.Fatalf("missing collected source for %q", req)
 		}
-		if path, ok := ResolveTypeScript(rule.RuleContext{SourceFile: p.GetSourceFile("/import-prepare/input.ts")}, "./only-typed", source); ok || path != "" {
-			t.Fatalf("ResolveTypeScript without program = (%q, %v), want (\"\", false)", path, ok)
+		got, ok := ResolveTypeScript(ctx, req, ref)
+		if !ok || got != want {
+			t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", req, got, ok, want)
+		}
+	}
+}
+
+func assertTSUnresolved(t *testing.T, ctx rule.RuleContext, sources map[string]modules.Source, reqs []string) {
+	t.Helper()
+	for _, req := range reqs {
+		ref, ok := sources[req]
+		if !ok || ref.Specifier() == nil {
+			t.Fatalf("missing collected source for %q", req)
+		}
+		if got, ok := ResolveTypeScript(ctx, req, ref); ok || got != "" {
+			t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (\"\", false)", req, got, ok)
+		}
+	}
+}
+
+func TestResolveTypeScript(t *testing.T) {
+	t.Run("guards invalid contexts and leading query suffixes", func(t *testing.T) {
+		emptySource := modules.SourceFromSpecifier(nil)
+		if got, ok := ResolveTypeScript(rule.RuleContext{}, "./only-typed", emptySource); ok || got != "" {
+			t.Fatalf("ResolveTypeScript on empty context = (%q, %v), want (\"\", false)", got, ok)
 		}
 		wildFS := rslintUtils.NewOverlayVFS(osvfs.FS(), map[string]string{
 			"/wild/tsconfig.json": `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","paths":{"*":["./src/*"]}},"include":["src"]}`,
@@ -341,28 +393,14 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			t.Fatal(err)
 		}
 		wildProgram := program.NewFromCompiler(wildCompilerProgram)
-		wildFile := wildProgram.GetSourceFile("/wild/src/main.ts")
-		if wildFile == nil {
-			t.Fatal("missing /wild/src/main.ts source file")
+		wildCtx, wildSources := loadFileSources(t, wildProgram, "/wild/src/main.ts")
+		if got, ok := ResolveTypeScript(rule.RuleContext{SourceFile: wildCtx.SourceFile}, "index", emptySource); ok || got != "" {
+			t.Fatalf("ResolveTypeScript without program = (%q, %v), want (\"\", false)", got, ok)
 		}
-		wildCtx := (rule.RuleContext{SourceFile: wildFile}).WithProgram(wildProgram)
-		wildSources := map[string]modules.Source{}
-		for _, ref := range modules.Collect(wildFile, modules.ESModuleReferences) {
-			wildSources[ref.Specifier().Text()] = ref
-		}
-		if got, ok := ResolveTypeScript(wildCtx, "index", wildSources["index"]); !ok || got != "/wild/src/index.ts" {
-			t.Fatalf("ResolveTypeScript(\"index\") = (%q, %v), want (\"/wild/src/index.ts\", true)", got, ok)
-		}
-		for _, request := range []string{"", "?raw", "#frag"} {
-			ref, ok := wildSources[request]
-			if !ok || ref.Specifier() == nil {
-				t.Fatalf("missing collected source for %q", request)
-			}
-			if path, ok := ResolveTypeScript(wildCtx, request, ref); ok || path != "" {
-				t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (\"\", false)", request, path, ok)
-			}
-		}
+		assertTSResolved(t, wildCtx, wildSources, map[string]string{"index": "/wild/src/index.ts"})
+		assertTSUnresolved(t, wildCtx, wildSources, []string{"", "?raw", "#frag"})
 	})
+
 	t.Run("resolveBaseURL normalizes programmatic options safely", func(t *testing.T) {
 		//nolint:staticcheck // verify programmatic deprecated baseUrl normalization.
 		if got := resolveBaseURL(&program.Program{}, &core.CompilerOptions{BaseUrl: "./src"}); got != "" {
@@ -377,7 +415,8 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			t.Fatalf("resolveBaseURL with ConfigFilePath = %q, want /repo/app/src", got)
 		}
 	})
-	t.Run("ResolveTypeScript baseUrl preserves TS targets, extensions, rootDirs, and require mode", func(t *testing.T) {
+
+	t.Run("baseUrl preserves TS targets, extensions, rootDirs, and require mode", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		if resolved, err := filepath.EvalSymlinks(tmpDir); err == nil {
 			tmpDir = resolved
@@ -480,23 +519,8 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			import 'foo.d.ts/';
 			import '#util';
 		`)
-		normDir := tspath.NormalizePath(tmpDir)
-		host := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
-		compilerProgram, err := rslintUtils.CreateProgram(true, osvfs.FS(), normDir, "tsconfig.json", host)
-		if err != nil {
-			t.Fatal(err)
-		}
-		baseProgram := program.NewFromCompiler(compilerProgram)
-		entryFile := baseProgram.GetSourceFile(entryPath)
-		if entryFile == nil {
-			t.Fatalf("missing entry file %q", entryPath)
-		}
-		baseCtx := (rule.RuleContext{SourceFile: entryFile}).WithProgram(baseProgram)
-		sources := map[string]modules.Source{}
-		for _, ref := range modules.Collect(entryFile, modules.ESModuleReferences) {
-			sources[ref.Specifier().Text()] = ref
-		}
-		wantResolved := map[string]string{
+		baseCtx, sources := loadFileSources(t, loadTSProgram(t, tmpDir, "tsconfig.json"), entryPath)
+		assertTSResolved(t, baseCtx, sources, map[string]string{
 			"widgets":         wantWidgets,
 			"widgets.svg":     wantWidgetSVG,
 			"widget/sub":      wantWidgetTypes,
@@ -508,26 +532,8 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			"missing-ts":      wantFallbackTS,
 			"~lib/value":      wantLibValueTS,
 			"~icons/logo.svg": wantLocalIconSVG,
-		}
-		for req, want := range wantResolved {
-			ref, ok := sources[req]
-			if !ok || ref.Specifier() == nil {
-				t.Fatalf("missing collected source for %q", req)
-			}
-			got, ok := ResolveTypeScript(baseCtx, req, ref)
-			if !ok || got != want {
-				t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", req, got, ok, want)
-			}
-		}
-		for _, missing := range []string{"~assets/util", "~assets/icon.svg", "@gen/only-gen", "only-gen", "icons/missing.svg?raw", "foo.d.ts/", "#util"} {
-			ref, ok := sources[missing]
-			if !ok || ref.Specifier() == nil {
-				t.Fatalf("missing collected source for %q", missing)
-			}
-			if got, ok := ResolveTypeScript(baseCtx, missing, ref); ok || got != "" {
-				t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (\"\", false)", missing, got, ok)
-			}
-		}
+		})
+		assertTSUnresolved(t, baseCtx, sources, []string{"~assets/util", "~assets/icon.svg", "@gen/only-gen", "only-gen", "icons/missing.svg?raw", "foo.d.ts/", "#util"})
 
 		// baseUrl without paths also resolves baseUrl modules and ignores rootDirs.
 		t.Run("baseUrl without paths", func(t *testing.T) {
@@ -540,30 +546,9 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 				},
 				"include": ["src"]
 			}`)
-			noPathsHost := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
-			noPathsCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normDir, "tsconfig.no-paths.json", noPathsHost)
-			if err != nil {
-				t.Fatal(err)
-			}
-			noPathsProgram := program.NewFromCompiler(noPathsCompiler)
-			noPathsFile := noPathsProgram.GetSourceFile(entryPath)
-			if noPathsFile == nil {
-				t.Fatalf("missing entry file %q", entryPath)
-			}
-			noPathsCtx := (rule.RuleContext{SourceFile: noPathsFile}).WithProgram(noPathsProgram)
-			noPathsSources := map[string]modules.Source{}
-			for _, ref := range modules.Collect(noPathsFile, modules.ESModuleReferences) {
-				noPathsSources[ref.Specifier().Text()] = ref
-			}
-			for req, want := range map[string]string{"widgets": wantWidgets, "widgets.svg": wantWidgetSVG} {
-				got, ok := ResolveTypeScript(noPathsCtx, req, noPathsSources[req])
-				if !ok || got != want {
-					t.Fatalf("ResolveTypeScript(%q) without paths = (%q, %v), want (%q, true)", req, got, ok, want)
-				}
-			}
-			if got, ok := ResolveTypeScript(noPathsCtx, "only-gen", noPathsSources["only-gen"]); ok || got != "" {
-				t.Fatalf("ResolveTypeScript(\"only-gen\") without paths = (%q, %v), want (\"\", false)", got, ok)
-			}
+			noPathsCtx, noPathsSources := loadFileSources(t, loadTSProgram(t, tmpDir, "tsconfig.no-paths.json"), entryPath)
+			assertTSResolved(t, noPathsCtx, noPathsSources, map[string]string{"widgets": wantWidgets, "widgets.svg": wantWidgetSVG})
+			assertTSUnresolved(t, noPathsCtx, noPathsSources, []string{"only-gen"})
 		})
 
 		// TS-only paths features (moduleSuffixes, allowArbitraryExtensions, typesVersions)
@@ -600,33 +585,13 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 				import '@/logo.svg';
 				import '@repo/ui';
 			`)
-			normTS := tspath.NormalizePath(tsOnlyDir)
-			tsHost := rslintUtils.CreateCompilerHost(normTS, osvfs.FS())
-			tsCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normTS, "tsconfig.json", tsHost)
-			if err != nil {
-				t.Fatal(err)
-			}
-			tsProgram := program.NewFromCompiler(tsCompiler)
-			tsFile := tsProgram.GetSourceFile(tsEntry)
-			if tsFile == nil {
-				t.Fatalf("missing entry file %q", tsEntry)
-			}
-			tsCtx := (rule.RuleContext{SourceFile: tsFile}).WithProgram(tsProgram)
-			tsSources := map[string]modules.Source{}
-			for _, ref := range modules.Collect(tsFile, modules.ESModuleReferences) {
-				tsSources[ref.Specifier().Text()] = ref
-			}
-			for req, want := range map[string]string{
+			tsCtx, tsSources := loadFileSources(t, loadTSProgram(t, tsOnlyDir, "tsconfig.json"), tsEntry)
+			assertTSResolved(t, tsCtx, tsSources, map[string]string{
 				"@/button":   wantButton,
 				"button":     wantButton,
 				"@/logo.svg": wantArbitrary,
 				"@repo/ui":   wantTypesVersions,
-			} {
-				got, ok := ResolveTypeScript(tsCtx, req, tsSources[req])
-				if !ok || got != want {
-					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", req, got, ok, want)
-				}
-			}
+			})
 
 			// Without baseUrl, query-stripped declaration targets still resolve `.d.ts` over `.ts`.
 			writeTS("tsconfig.no-base.json", `{
@@ -640,23 +605,11 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			writeTS("src/foo.ts", "export const ts = 1;")
 			wantNoBaseDTS := writeTS("src/foo.d.ts", "export declare const dts: number;")
 			noBaseEntry := writeTS("src/no-base.ts", "import 'foo-dts?raw';\nimport './foo.d.ts?raw';\n")
-			noBaseHost := rslintUtils.CreateCompilerHost(normTS, osvfs.FS())
-			noBaseCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normTS, "tsconfig.no-base.json", noBaseHost)
-			if err != nil {
-				t.Fatal(err)
-			}
-			noBaseProgram := program.NewFromCompiler(noBaseCompiler)
-			noBaseFile := noBaseProgram.GetSourceFile(noBaseEntry)
-			if noBaseFile == nil {
-				t.Fatalf("missing no-base entry file %q", noBaseEntry)
-			}
-			noBaseCtx := (rule.RuleContext{SourceFile: noBaseFile}).WithProgram(noBaseProgram)
-			for _, ref := range modules.Collect(noBaseFile, modules.ESModuleReferences) {
-				req := ref.Specifier().Text()
-				if got, ok := ResolveTypeScript(noBaseCtx, req, ref); !ok || got != wantNoBaseDTS {
-					t.Fatalf("ResolveTypeScript(%q) without baseUrl = (%q, %v), want (%q, true)", req, got, ok, wantNoBaseDTS)
-				}
-			}
+			noBaseCtx, noBaseSources := loadFileSources(t, loadTSProgram(t, tsOnlyDir, "tsconfig.no-base.json"), noBaseEntry)
+			assertTSResolved(t, noBaseCtx, noBaseSources, map[string]string{
+				"foo-dts?raw":    wantNoBaseDTS,
+				"./foo.d.ts?raw": wantNoBaseDTS,
+			})
 		})
 
 		// Parenthesized require calls under NodeNext + type:module keep CommonJS mode.
@@ -687,13 +640,7 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			wantCJS := writeDual("src/cjs.ts", "export const cjs = 1;")
 			wantESM := writeDual("src/esm.ts", "export const esm = 1;")
 			dualEntry := writeDual("src/main.ts", "import '#dual';\nconst a = (require)(('#dual'));\n")
-			normDual := tspath.NormalizePath(dualDir)
-			dualHost := rslintUtils.CreateCompilerHost(normDual, osvfs.FS())
-			dualCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normDual, "tsconfig.json", dualHost)
-			if err != nil {
-				t.Fatal(err)
-			}
-			dualProgram := program.NewFromCompiler(dualCompiler)
+			dualProgram := loadTSProgram(t, dualDir, "tsconfig.json")
 			dualFile := dualProgram.GetSourceFile(dualEntry)
 			if dualFile == nil {
 				t.Fatalf("missing dual entry file %q", dualEntry)
@@ -756,46 +703,35 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 				import '@shared/icon.svg';
 				import '@ws/foo';
 			`)
-			normSym := tspath.NormalizePath(symDir)
-			symHost := rslintUtils.CreateCompilerHost(normSym, osvfs.FS())
-			symCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normSym, "tsconfig.json", symHost)
-			if err != nil {
-				t.Fatal(err)
-			}
-			symProgram := program.NewFromCompiler(symCompiler)
-			symFile := symProgram.GetSourceFile(symEntry)
-			if symFile == nil {
-				t.Fatalf("missing symlink entry file %q", symEntry)
-			}
-			symCtx := (rule.RuleContext{SourceFile: symFile}).WithProgram(symProgram)
-			symSources := map[string]modules.Source{}
-			for _, ref := range modules.Collect(symFile, modules.ESModuleReferences) {
-				symSources[ref.Specifier().Text()] = ref
-			}
-			for req, want := range map[string]string{
+			symCtx, symSources := loadFileSources(t, loadTSProgram(t, symDir, "tsconfig.json"), symEntry)
+			assertTSResolved(t, symCtx, symSources, map[string]string{
 				"ws-widget":        wantWorkspaceTypes,
 				"@shared/index":    wantSharedTS,
 				"@shared/icon.svg": wantSharedSVG,
 				"@ws/foo":          wantWSFoo,
-			} {
-				ref, ok := symSources[req]
-				if !ok || ref.Specifier() == nil {
-					t.Fatalf("missing collected source for %q", req)
-				}
-				got, ok := ResolveTypeScript(symCtx, req, ref)
-				if !ok || got != want {
-					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", req, got, ok, want)
-				}
-			}
+			})
 		})
 
-		// Local JS under baseUrl prefers installed @types, directory aliases apply
-		// extension aliases / exact .d.ts to mainFields, literal `#` filenames win
-		// before fragment stripping, and POSIX backslashes are never normalized.
+		// Local JS under baseUrl prefers installed @types (via paths/baseUrl before node_modules,
+		// without typesVersions), directory aliases apply extension aliases / exact .d.ts to
+		// mainFields without nested manifests or pre-joining symlinks, literal `#` filenames win
+		// before fragment stripping, dot-prefixed specifiers ignore baseUrl, and POSIX backslashes
+		// are never normalized.
 		t.Run("atTypes JS fallback, directory mainFields, literal hash, and POSIX backslash", func(t *testing.T) {
-			edgeDir := filepath.Join(tmpDir, "edges")
+			edgeDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(edgeDir); err == nil {
+				edgeDir = resolved
+			}
 			writeEdge := func(rel, content string) string {
-				return write(filepath.ToSlash(filepath.Join("edges", rel)), content)
+				t.Helper()
+				full := filepath.Join(edgeDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
 			}
 			writeEdge("package.json", `{"name":"edge-app","type":"module"}`)
 			writeEdge("tsconfig.json", `{
@@ -804,17 +740,28 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 					"moduleResolution": "NodeNext",
 					"baseUrl": "./src",
 					"paths": {
+						"@org/widget": ["impl.js"],
+						"@types/*": ["types/*"],
+						"widget/sub": ["sub.js"],
 						"~ui-main/library": ["../packages/ui-main"],
 						"~ui-types/library": ["../packages/ui-types"],
 						"~ui-rooted/library": ["../packages/ui-rooted"],
+						"~ui-nested/library": ["../packages/ui-nested"],
+						"~ui-symlink/library": ["linked-pkg"],
 						"~themes/*": ["themes/*"],
 						"~root": ["/"]
 					}
 				},
 				"include": ["src"]
 			}`)
-			writeEdge("src/widget.js", "export const w = 1;")
+			wantWidgetJS := writeEdge("src/widget.js", "export const w = 1;")
 			wantWidgetDTS := writeEdge("node_modules/@types/widget/index.d.ts", "export declare const w: number;")
+			writeEdge("src/impl.js", "export const impl = 1;")
+			wantLocalOrgTypes := writeEdge("src/types/org__widget.d.ts", "export declare const impl: number;")
+			writeEdge("node_modules/@types/org__widget/index.d.ts", "export declare const impl: number;")
+			wantLocalWidgetSub := writeEdge("src/sub.js", "export const sub = 1;")
+			writeEdge("node_modules/@types/widget/package.json", `{"name":"@types/widget","typesVersions":{"*":{"sub":["ts3.1/sub.d.ts"]}}}`)
+			writeEdge("node_modules/@types/widget/ts3.1/sub.d.ts", "export declare const sub: number;")
 			wantTypedLocal := writeEdge("src/local-ts.ts", "export const t = 1;")
 			writeEdge("node_modules/@types/local-ts/index.d.ts", "export declare const t: number;")
 			writeEdge("packages/ui-main/package.json", `{"name":"ui-main","main":"./entry.js"}`)
@@ -825,103 +772,87 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			writeEdge("packages/ui-types/defs.ts", "export const d = 1;")
 			writeEdge("packages/ui-rooted/package.json", `{"name":"ui-rooted","main":"/dist/index.js"}`)
 			wantUIRootedTS := writeEdge("packages/ui-rooted/dist/index.ts", "export const r = 1;")
+			writeEdge("packages/ui-nested/package.json", `{"name":"ui-nested","main":"./dist"}`)
+			writeEdge("packages/ui-nested/dist/package.json", `{"name":"ui-nested-dist","main":"./private.js"}`)
+			wantUINestedJS := writeEdge("packages/ui-nested/dist/index.js", "export const n = 1;")
+			writeEdge("packages/ui-nested/dist/private.ts", "export const p = 2;")
+			writeEdge("packages/linked-target/package.json", `{"name":"linked-target","main":"../shared/icon.svg"}`)
+			wantLinkedSharedSVG := writeEdge("src/shared/icon.svg", "<svg/>")
+			linkedPkgPath := filepath.Join(edgeDir, "src", "linked-pkg")
+			symlinkCreated := os.Symlink(filepath.Join(edgeDir, "packages", "linked-target"), linkedPkgPath) == nil
 			wantHashFile := writeEdge("src/themes/dark#v2.ts", "export const dark = 2;")
 			wantHashFallback := writeEdge("src/themes/dark.ts", "export const dark = 1;")
 			wantPkgHashCSS := writeEdge("node_modules/theme-pkg/dark#v2.css", ".dark{}")
+			writeEdge("src/.#frag.ts", "export const dotFrag = 1;")
+			writeEdge("src/.hidden.ts", "export const hidden = 1;")
 			writeEdge("src/index.ts", "export const root = 1;")
 			wantSubIndex := writeEdge("src/sub/index.ts", "export const sub = 1;")
 			writeEdge("src/icons/logo.svg", "<svg/>")
 			edgeEntry := writeEdge("src/sub/main.ts", `
 				import 'widget';
+				import 'widget#frag';
+				import '@org/widget';
+				import 'widget/sub';
 				import 'local-ts';
 				import '~ui-main/library';
 				import '~ui-types/library';
 				import '~ui-rooted/library';
+				import '~ui-nested/library';
+				import '~ui-symlink/library';
 				import '~themes/dark#v2';
 				import '~themes/dark#missing';
 				import 'theme-pkg/dark#v2.css';
 				import '.#frag';
+				import '.hidden';
 				import '/';
 				import '~root';
 				import '../icons\\logo.svg';
 			`)
-			normEdge := tspath.NormalizePath(edgeDir)
-			edgeHost := rslintUtils.CreateCompilerHost(normEdge, osvfs.FS())
-			edgeCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normEdge, "tsconfig.json", edgeHost)
-			if err != nil {
-				t.Fatal(err)
-			}
-			edgeProgram := program.NewFromCompiler(edgeCompiler)
-			edgeFile := edgeProgram.GetSourceFile(edgeEntry)
-			if edgeFile == nil {
-				t.Fatalf("missing edge entry file %q", edgeEntry)
-			}
-			edgeCtx := (rule.RuleContext{SourceFile: edgeFile}).WithProgram(edgeProgram)
-			edgeSources := map[string]modules.Source{}
-			for _, ref := range modules.Collect(edgeFile, modules.ESModuleReferences) {
-				edgeSources[ref.Specifier().Text()] = ref
-			}
-			for req, want := range map[string]string{
+			noIndexEntry := writeEdge("src/no-index/main.ts", "import '.#frag';\nimport '.hidden';\n")
+			edgeProgram := loadTSProgram(t, edgeDir, "tsconfig.json")
+			edgeCtx, edgeSources := loadFileSources(t, edgeProgram, edgeEntry)
+			expected := map[string]string{
 				"widget":                wantWidgetDTS,
+				"widget#frag":           wantWidgetJS,
+				"@org/widget":           wantLocalOrgTypes,
+				"widget/sub":            wantLocalWidgetSub,
 				"local-ts":              wantTypedLocal,
 				"~ui-main/library":      wantUIMainTS,
 				"~ui-types/library":     wantUITypesDTS,
 				"~ui-rooted/library":    wantUIRootedTS,
+				"~ui-nested/library":    wantUINestedJS,
 				"~themes/dark#v2":       wantHashFile,
 				"~themes/dark#missing":  wantHashFallback,
 				"theme-pkg/dark#v2.css": wantPkgHashCSS,
 				".#frag":                wantSubIndex,
-			} {
-				ref, ok := edgeSources[req]
-				if !ok || ref.Specifier() == nil {
-					t.Fatalf("missing collected source for %q", req)
-				}
-				got, ok := ResolveTypeScript(edgeCtx, req, ref)
-				if !ok || got != want {
-					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", req, got, ok, want)
-				}
 			}
-			// Root path `/` and paths mapping to `/` must not panic in VFS.
-			for _, rootReq := range []string{"/", "~root"} {
-				ref, ok := edgeSources[rootReq]
-				if !ok || ref.Specifier() == nil {
-					t.Fatalf("missing collected source for %q", rootReq)
-				}
-				if got, ok := ResolveTypeScript(edgeCtx, rootReq, ref); ok || got != "" {
-					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (\"\", false)", rootReq, got, ok)
-				}
+			if symlinkCreated {
+				expected["~ui-symlink/library"] = wantLinkedSharedSVG
 			}
+			assertTSResolved(t, edgeCtx, edgeSources, expected)
+			// Dot-prefixed specifiers must not resolve from baseUrl when the importer directory has no index.
+			noIndexCtx, noIndexSources := loadFileSources(t, edgeProgram, noIndexEntry)
+			assertTSUnresolved(t, noIndexCtx, noIndexSources, []string{".#frag", ".hidden"})
+			// Root path `/`, paths mapping to `/`, and dotfile `.hidden` must remain unresolved without panicking.
+			unresolved := []string{"/", "~root", ".hidden"}
 			if runtime.GOOS != "windows" {
-				bsReq := `../icons\logo.svg`
-				ref, ok := edgeSources[bsReq]
-				if !ok || ref.Specifier() == nil {
-					t.Fatalf("missing collected source for %q", bsReq)
-				}
-				if got, ok := ResolveTypeScript(edgeCtx, bsReq, ref); ok || got != "" {
-					t.Fatalf("ResolveTypeScript(%q) on POSIX = (%q, %v), want (\"\", false)", bsReq, got, ok)
-				}
+				unresolved = append(unresolved, `../icons\logo.svg`)
 			}
+			assertTSUnresolved(t, edgeCtx, edgeSources, unresolved)
 		})
 
-		// Cached noPathsResolver must not strongly retain *compiler.Program.
-		t.Run("noPathsResolver does not pin compiler.Program", func(t *testing.T) {
+		// Cached baseURLPathsResolver must not strongly retain *compiler.Program.
+		t.Run("baseURLPathsResolver does not pin compiler.Program", func(t *testing.T) {
+			normDir := tspath.NormalizePath(tmpDir)
 			weakRef := func() weak.Pointer[compiler.Program] {
 				gcHost := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
 				gcCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normDir, "tsconfig.json", gcHost)
 				if err != nil {
 					t.Fatal(err)
 				}
-				gcProgram := program.NewFromCompiler(gcCompiler)
-				gcFile := gcProgram.GetSourceFile(entryPath)
-				gcCtx := (rule.RuleContext{SourceFile: gcFile}).WithProgram(gcProgram)
-				gcSources := map[string]modules.Source{}
-				for _, ref := range modules.Collect(gcFile, modules.ESModuleReferences) {
-					gcSources[ref.Specifier().Text()] = ref
-				}
-				// widget/sub misses paths and baseUrl, populating noPathsResolver in program.Cached.
-				if got, ok := ResolveTypeScript(gcCtx, "widget/sub", gcSources["widget/sub"]); !ok || got != wantWidgetTypes {
-					t.Fatalf("ResolveTypeScript(\"widget/sub\") = (%q, %v), want (%q, true)", got, ok, wantWidgetTypes)
-				}
+				gcCtx, gcSources := loadFileSources(t, program.NewFromCompiler(gcCompiler), entryPath)
+				// widget/sub misses paths and baseUrl, populating baseURLPathsResolver in program.Cached.
+				assertTSResolved(t, gcCtx, gcSources, map[string]string{"widget/sub": wantWidgetTypes})
 				return weak.Make(gcCompiler)
 			}()
 			for range 10 {
@@ -930,7 +861,7 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 					return
 				}
 			}
-			t.Fatal("noPathsResolver pinned *compiler.Program through program.Cached")
+			t.Fatal("baseURLPathsResolver pinned *compiler.Program through program.Cached")
 		})
 	})
 }
