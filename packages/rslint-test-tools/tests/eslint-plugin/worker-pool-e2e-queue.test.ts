@@ -1625,7 +1625,114 @@ describe('WorkerPool demand-driven capacity', () => {
         await h4.close();
       }
     }
+
+    // Part 5: Steady-state busy stream compacts completed congestion measurements without retaining history.
+    const h5 = await controlledPool({
+      workerCount: undefined,
+      warmupWorkerCount: 1,
+    });
+    try {
+      const inFlightPromises: Array<ReturnType<typeof h5.pool.lintBatch>> = [];
+      for (let i = 0; i < 8; i++) {
+        inFlightPromises.push(
+          h5.pool.lintBatch([{ ...baseTask, filePath: `stream-${i}.ts` }]),
+        );
+      }
+      h5.starts.forEach((s) => s.ready());
+      await Promise.all([...h5.state.startingWorkers]);
+      expect(h5.state.workers.filter((w: any) => w.ready)).toHaveLength(4);
+
+      let workerCursor = 0;
+      for (let i = 8; i < 4_000; i++) {
+        h5.finish(workerCursor);
+        workerCursor = (workerCursor + 1) % 4;
+        inFlightPromises.push(
+          h5.pool.lintBatch([{ ...baseTask, filePath: `stream-${i}.ts` }]),
+        );
+      }
+      expect(h5.state.activeWaveCounts.size).toBeLessThanOrEqual(8);
+      expect(h5.state.congestionTracker.retainedSlots).toBeLessThanOrEqual(64);
+      expect(h5.state.congestionTracker.byteLength).toBeLessThanOrEqual(1_024);
+
+      h5.drain();
+      const settled5 = (await Promise.all(inFlightPromises)).flat();
+      expect(settled5).toHaveLength(4_000);
+      expect(settled5.every((r) => !r.cancelled && !r.parseError)).toBe(true);
+      expect(h5.state.congestionTracker.hasState).toBe(false);
+    } finally {
+      await h5.close();
+    }
   });
+
+  test.each(['cancel-before-next', 'cancel-after-next'] as const)(
+    'cancelling a queued file enqueued after a nested epoch-resetting submission adjusts the active epoch (%s)',
+    async (arm) => {
+      rs.spyOn(os, 'availableParallelism').mockReturnValue(8);
+      const baseTask = task('item.ts', '');
+      const fastTask = (name: string): LintTask => ({
+        ...baseTask,
+        filePath: name,
+      });
+      const h = await controlledPool({
+        workerCount: undefined,
+        warmupWorkerCount: 1,
+      });
+      try {
+        const outerIds: number[] = [];
+        let innerPromise!: ReturnType<typeof h.pool.lintBatch>;
+        const outerPromise = h.pool.lintBatch(
+          [fastTask('outer-0.ts'), fastTask('outer-1.ts')],
+          (id) => {
+            outerIds.push(id);
+            if (outerIds.length === 1) {
+              expect(h.pool.cancelTask(id)).toBe(true);
+              innerPromise = h.pool.lintBatch(
+                Array.from({ length: 24 }, (_, i) => fastTask(`inner-${i}.ts`)),
+              );
+            }
+          },
+        );
+        // Drain 23 of the 24 inner tasks on worker 0: 1 running on worker 0,
+        // worker 1 still starting (1 reservation), and outer-1.ts is the 1 queued file.
+        for (let i = 0; i < 23; i++) {
+          h.finish(0);
+        }
+        expect(h.starts).toHaveLength(2);
+
+        if (arm === 'cancel-before-next') {
+          expect(h.pool.cancelTask(outerIds[1])).toBe(true);
+        }
+        const nextOne = h.pool.lintBatch([fastTask('next-0.ts')]);
+        if (arm === 'cancel-after-next') {
+          expect(h.pool.cancelTask(outerIds[1])).toBe(true);
+        }
+        const finalTwo = h.pool.lintBatch([
+          fastTask('final-0.ts'),
+          fastTask('final-1.ts'),
+        ]);
+
+        expect(h.starts).toHaveLength(2);
+        h.starts[1].ready();
+        await Promise.all([...h.state.startingWorkers]);
+        expect(h.starts).toHaveLength(2);
+        expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(2);
+
+        h.drain();
+        const [outerRes, innerRes, nextRes, finalRes] = await Promise.all([
+          outerPromise,
+          innerPromise,
+          nextOne,
+          finalTwo,
+        ]);
+        expect(outerRes.every((r) => r.cancelled)).toBe(true);
+        const ok = [...innerRes, ...nextRes, ...finalRes];
+        expect(ok).toHaveLength(27);
+        expect(ok.every((r) => !r.cancelled && !r.parseError)).toBe(true);
+      } finally {
+        await h.close();
+      }
+    },
+  );
 
   test.each(['sequential', 'chained-dispatch', 'fanout-dispatch'] as const)(
     'submitting overlapping batches from onTaskDispatched reaches the same concurrency as sequential submission (%s)',
