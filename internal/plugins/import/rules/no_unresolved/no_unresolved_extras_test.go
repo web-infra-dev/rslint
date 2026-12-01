@@ -275,7 +275,7 @@ func TestNoUnresolvedTypeScriptFallback(t *testing.T) {
 		const baseURLFile = "typescript-fallback-baseurl/src/input.ts"
 		rule_tester.RunRuleTester(root, "typescript-fallback-baseurl/tsconfig.json", t, &no_unresolved.NoUnresolvedRule,
 			[]rule_tester.ValidTestCase{
-				{Code: `import '~assets/in-src'; import '~assets/in-src.svg'; import '~root/icon.svg'; import 'widgets'; import 'typed-only'; import 'widget/sub'; import '#local';`, FileName: baseURLFile, Settings: typescript},
+				{Code: `import '~assets/in-src'; import '~assets/in-src.svg'; import '~assets/dark#v2'; import '~root/icon.svg'; import 'widgets'; import 'typed-only'; import 'widget/sub'; import '#local';`, FileName: baseURLFile, Settings: typescript},
 			},
 			[]rule_tester.InvalidTestCase{
 				{Code: `import '~assets/util'; import '~assets/icon.svg'; import 'icons/missing.svg?raw';`, FileName: baseURLFile, Settings: typescript, Errors: unresolvedErrors(`import '~assets/util'; import '~assets/icon.svg'; import 'icons/missing.svg?raw';`, "~assets/util", "~assets/icon.svg", "icons/missing.svg?raw")},

@@ -79,6 +79,8 @@ export const util = 1;
 <svg xmlns="http://www.w3.org/2000/svg"></svg>
 -- typescript-fallback-baseurl/src/assets/in-src.ts --
 export const inSrc = 1;
+-- typescript-fallback-baseurl/src/assets/dark#v2.ts --
+export const dark = 2;
 -- typescript-fallback-baseurl/src/widgets.ts --
 export const widgets = 1;
 -- typescript-fallback-baseurl/src/local.ts --

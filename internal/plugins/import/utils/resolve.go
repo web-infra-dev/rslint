@@ -352,8 +352,22 @@ var typescriptExtensionAliases = map[string][]string{
 	".mts": {".mts", ".d.mts", ".mjs"},
 }
 
+var typescriptFallbackExtensions = []string{".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".node"}
+
+var typescriptMainFields = []string{
+	"types",
+	"typings",
+	"fesm2020",
+	"fesm2015",
+	"esm2020",
+	"es2020",
+	"module",
+	"jsnext:main",
+	"main",
+}
+
 var typescriptFallbackOptions = moduleresolver.PrepareOptions(moduleresolver.Options{
-	Extensions:       []string{".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".node"},
+	Extensions:       typescriptFallbackExtensions,
 	ExtensionAliases: typescriptExtensionAliases,
 	MainFields: []moduleresolver.MainField{
 		{Name: []string{"types"}, ForceRelative: true},
@@ -443,43 +457,105 @@ func resolveSymlinkPreservingCase(p *program.Program, filePath string) string {
 	return tspath.NormalizePath(realPath)
 }
 
-func resolveRootedCandidate(p *program.Program, candidate, anchor string) (string, bool) {
+func hasPOSIXBackslash(baseDir, request string) bool {
+	return strings.Contains(request, `\`) && tspath.GetRootLength(baseDir) == 1
+}
+
+func trimDirectoryPath(dir string) string {
+	if len(dir) > tspath.GetRootLength(dir) {
+		return tspath.RemoveTrailingDirectorySeparator(dir)
+	}
+	return dir
+}
+
+func isJSFileExtension(filePath string) bool {
+	switch path.Ext(filePath) {
+	case ".js", ".cjs", ".mjs", ".jsx":
+		return true
+	default:
+		return false
+	}
+}
+
+func mangleScopedPackage(name string) string {
+	if strings.HasPrefix(name, "@") {
+		if slash := strings.IndexByte(name, '/'); slash > 0 {
+			return name[1:slash] + "__" + name[slash+1:]
+		}
+	}
+	return name
+}
+
+// resolveRootedCandidate resolves a rooted filesystem target directly according
+// to eslint-import-resolver-typescript's file, extension-alias, mainField, and
+// index rules. Avoiding moduleresolver here preserves explicit `.d.ts` targets
+// (which moduleresolver's NoDtsResolution rewrites to `.ts`), applies extension
+// aliases to package.json mainFields (`"main": "./entry.js"` -> `entry.ts`),
+// prevents missing `.ts` probes from matching `.json`, and avoids per-probe
+// resolver allocations.
+func resolveRootedCandidate(p *program.Program, candidate string) (string, bool) {
+	return resolveRootedCandidateDepth(p, candidate, 0)
+}
+
+func resolveRootedCandidateDepth(p *program.Program, candidate string, depth int) (string, bool) {
+	if depth > 8 || !tspath.IsRootedDiskPath(candidate) {
+		return "", false
+	}
 	fs := p.FS()
-	if tspath.IsRootedDiskPath(candidate) && !tspath.HasTrailingDirectorySeparator(candidate) {
-		// moduleresolver runs tsgo with NoDtsResolution (rewriting `.d.ts` to
-		// `.ts`) and falls back from `.js` probes to `Extensions` (`.json`).
-		// Probe explicit declaration and extension-aliased file targets directly
-		// first to match eslint-import-resolver-typescript without false matches.
+	if !tspath.HasTrailingDirectorySeparator(candidate) {
 		if tspath.IsDeclarationFileName(candidate) {
 			if fs.FileExists(candidate) {
 				return resolveSymlinkPreservingCase(p, candidate), true
 			}
-			if !fs.DirectoryExists(candidate) {
-				return "", false
+		} else if ext := path.Ext(candidate); ext != "" && typescriptExtensionAliases[ext] != nil {
+			stem := strings.TrimSuffix(candidate, ext)
+			for _, alias := range typescriptExtensionAliases[ext] {
+				if probe := stem + alias; fs.FileExists(probe) {
+					return resolveSymlinkPreservingCase(p, probe), true
+				}
 			}
-			candidate += "/"
-		} else if ext := path.Ext(candidate); ext != "" {
-			if aliases, ok := typescriptExtensionAliases[ext]; ok {
-				stem := strings.TrimSuffix(candidate, ext)
-				for _, alias := range aliases {
-					if probe := stem + alias; fs.FileExists(probe) {
-						return resolveSymlinkPreservingCase(p, probe), true
-					}
-				}
-				if !fs.DirectoryExists(candidate) {
-					return "", false
-				}
-				candidate += "/"
-			} else if fs.FileExists(candidate) {
+		} else {
+			if fs.FileExists(candidate) {
 				return resolveSymlinkPreservingCase(p, candidate), true
+			}
+			for _, ext := range typescriptFallbackExtensions {
+				if probe := candidate + ext; fs.FileExists(probe) {
+					return resolveSymlinkPreservingCase(p, probe), true
+				}
 			}
 		}
 	}
-	result := typescriptFallbackOptions.Resolve(p, candidate, anchor)
-	if result.Error != "" || result.Path == "" {
+
+	dir := trimDirectoryPath(candidate)
+	if !fs.DirectoryExists(dir) {
 		return "", false
 	}
-	return resolveSymlinkPreservingCase(p, result.Path), true
+	if pkg := packagejson.Read(p, dir); pkg != nil {
+		resolvedDir := resolveSymlinkPreservingCase(p, dir)
+		for _, field := range typescriptMainFields {
+			target, ok := pkg.Field(field).(string)
+			if !ok || target == "" || target == "." || target == "./" {
+				continue
+			}
+			if !strings.HasPrefix(target, "./") && !strings.HasPrefix(target, "../") {
+				target = "./" + target
+			}
+			if hasPOSIXBackslash(resolvedDir, target) {
+				continue
+			}
+			entry := tspath.NormalizePath(tspath.CombinePaths(resolvedDir, target))
+			if resolved, ok := resolveRootedCandidateDepth(p, entry, depth+1); ok {
+				return resolved, true
+			}
+		}
+	}
+	indexBase := tspath.CombinePaths(dir, "index")
+	for _, ext := range typescriptFallbackExtensions {
+		if probe := indexBase + ext; fs.FileExists(probe) {
+			return resolveSymlinkPreservingCase(p, probe), true
+		}
+	}
+	return "", false
 }
 
 func resolveBaseURL(p *program.Program, options *core.CompilerOptions) string {
@@ -542,16 +618,24 @@ func isRequireCallNode(node *ast.Node, kinds ast.OuterExpressionKinds) bool {
 	return ast.IsIdentifier(callee) && callee.Text() == "require"
 }
 
-func stripResourceSuffix(name string) string {
-	// Upstream drops the query and fragment before matching paths, so
-	// `@icons/x?raw` substitutes `x` rather than `x?raw`. The leading `#` of
-	// package imports is part of the name, so the scan starts after it.
+func stripQuery(name string) string {
+	// eslint-import-resolver-typescript strips the querystring before matching
+	// paths, while literal `#` characters in filenames are tried before treating
+	// `#...` as a fragment.
+	if i := strings.IndexByte(name, '?'); i >= 0 {
+		return name[:i]
+	}
+	return name
+}
+
+func stripFragment(name string) string {
+	// The leading `#` of package imports is part of the name, not a fragment.
 	start := 0
 	if strings.HasPrefix(name, "#") {
 		start = 1
 	}
-	if i := strings.IndexAny(name[start:], "?#"); i >= 0 {
-		name = name[:start+i]
+	if i := strings.IndexByte(name[start:], '#'); i >= 0 {
+		return name[:start+i]
 	}
 	return name
 }
@@ -569,12 +653,12 @@ func ResolveTypeScript(ctx rule.RuleContext, name string, source modules.Source)
 	fileName := ctx.SourceFile.FileName()
 	options := p.Options()
 	if baseURL := resolveBaseURL(p, options); baseURL != "" {
-		stripped := stripResourceSuffix(name)
-		if stripped == "" {
+		queryStripped := stripQuery(name)
+		if queryStripped == "" {
 			return "", false
 		}
-		if !tspath.IsExternalModuleNameRelative(stripped) {
-			return resolveWithBaseURL(ctx, p, options, fileName, name, stripped, baseURL, source)
+		if !tspath.IsExternalModuleNameRelative(queryStripped) {
+			return resolveWithBaseURL(ctx, p, options, fileName, name, queryStripped, baseURL, source)
 		}
 	}
 	if path, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, name, source); ok {
@@ -583,118 +667,217 @@ func ResolveTypeScript(ctx rule.RuleContext, name string, source modules.Source)
 	return resolveTypeScriptFallback(p, fileName, name)
 }
 
+func resolveAtTypesForJS(
+	ctx rule.RuleContext,
+	p *program.Program,
+	options *core.CompilerOptions,
+	fileName, candidateName, foundPath string,
+	source modules.Source,
+	realFileName func() string,
+) string {
+	// Match eslint-import-resolver-typescript: when a non-relative lookup lands
+	// on a JS file, prefer an installed `@types/*` declaration if present.
+	if !isJSFileExtension(foundPath) || strings.HasPrefix(candidateName, "@types/") || strings.HasPrefix(candidateName, "#") {
+		return foundPath
+	}
+	typesName := "@types/" + mangleScopedPackage(candidateName)
+	if specifier := source.Specifier(); specifier != nil && ast.IsStringLiteralLike(specifier) {
+		if options.Paths.Size() == 0 {
+			if resolved, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, typesName, source); ok {
+				return resolved
+			}
+		} else {
+			mode := resolutionModeForSource(p, ctx.SourceFile, specifier)
+			if resolved, _ := noPathsResolver(p, options).ResolveModuleName(typesName, fileName, mode, nil); resolved != nil && resolved.IsResolved() {
+				return resolved.ResolvedFileName
+			}
+		}
+	}
+	if result := typescriptFallbackOptions.Resolve(p, typesName, realFileName()); result.Error == "" && result.Path != "" {
+		return resolveSymlinkPreservingCase(p, result.Path)
+	}
+	return foundPath
+}
+
 // TypeScript 7 ignores compilerOptions.baseUrl for both paths expansion and
 // direct baseUrl lookup, whereas eslint-import-resolver-typescript resolves
-// query-stripped paths and baseUrl targets on disk (with extension aliases and
-// symlink realpath resolution) before package / #imports / @types lookup.
-// Resolve paths and baseUrl first via typescriptFallbackOptions so earlier asset
-// targets win over later declaration fallbacks, then delegate remaining package
-// and #imports lookups to TypeScript without re-running TS7's wrong-base paths.
+// query-stripped paths and baseUrl targets on disk (with extension aliases,
+// mainFields, and symlink realpath resolution) before package / #imports /
+// @types lookup. Try literal `#` filenames before falling back to stripping
+// `#fragment`, then delegate remaining package and #imports lookups to
+// TypeScript without re-running TS7's wrong-base paths.
 func resolveWithBaseURL(
 	ctx rule.RuleContext,
 	p *program.Program,
 	options *core.CompilerOptions,
-	fileName, name, stripped, baseURL string,
+	fileName, name, queryStripped, baseURL string,
 	source modules.Source,
 ) (string, bool) {
-	anchor := tspath.CombinePaths(baseURL, "__rslint_anchor__")
+	var cachedRealFile string
+	realFileName := func() string {
+		if cachedRealFile == "" {
+			directory := p.FS().Realpath(tspath.GetDirectoryPath(fileName))
+			cachedRealFile = tspath.ResolvePath(directory, tspath.GetBaseFileName(fileName))
+		}
+		return cachedRealFile
+	}
+
 	pathsMatched := false
 	matchedDirectoryTarget := false
-	if options.Paths.Size() > 0 {
-		if pattern := module.MatchPatternOrExact(parsedPathsPatterns(p, options), stripped); pattern.IsValid() {
-			pathsMatched = true
-			for _, target := range options.Paths.GetOrZero(pattern.Text) {
-				candidate := tspath.NormalizePath(tspath.CombinePaths(baseURL, strings.Replace(target, "*", pattern.MatchedText(stripped), 1)))
-				if path, ok := resolveRootedCandidate(p, candidate, anchor); ok {
-					return path, true
-				}
-				if p.FS().DirectoryExists(candidate) {
-					matchedDirectoryTarget = true
+	tryLocal := func(candidateName string) (string, bool) {
+		if options.Paths.Size() > 0 {
+			if pattern := module.MatchPatternOrExact(parsedPathsPatterns(p, options), candidateName); pattern.IsValid() {
+				pathsMatched = true
+				for _, target := range options.Paths.GetOrZero(pattern.Text) {
+					subst := strings.Replace(target, "*", pattern.MatchedText(candidateName), 1)
+					if hasPOSIXBackslash(baseURL, subst) {
+						continue
+					}
+					candidate := tspath.NormalizePath(tspath.CombinePaths(baseURL, subst))
+					if resolved, ok := resolveRootedCandidate(p, candidate); ok {
+						return resolveAtTypesForJS(ctx, p, options, fileName, candidateName, resolved, source, realFileName), true
+					}
+					if p.FS().DirectoryExists(trimDirectoryPath(candidate)) {
+						matchedDirectoryTarget = true
+					}
 				}
 			}
 		}
-	}
-
-	if path, ok := resolveRootedCandidate(p, tspath.NormalizePath(tspath.CombinePaths(baseURL, stripped)), anchor); ok {
-		return path, true
-	}
-
-	if specifier := source.Specifier(); specifier != nil && ast.IsStringLiteralLike(specifier) {
-		if !pathsMatched && name == stripped && (options.Paths.Size() == 0 || !strings.HasPrefix(stripped, "#")) {
-			if path, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, name, source); ok {
-				return path, true
-			}
-		} else if options.Paths.Size() == 0 {
-			if path, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, stripped, source); ok {
-				return path, true
-			}
-		} else {
-			mode := resolutionModeForSource(p, ctx.SourceFile, specifier)
-			// Preserve TS-only paths features (moduleSuffixes, allowArbitraryExtensions,
-			// and package typesVersions directories) ahead of node_modules when disk probes missed.
-			resolver := noPathsResolver(p, options)
-			if pathsMatched && (options.AllowArbitraryExtensions == core.TSTrue || len(options.ModuleSuffixes) > 0 || matchedDirectoryTarget) {
-				resolver = baseURLPathsResolver(p, options, baseURL)
-			}
-			resolved, _ := resolver.ResolveModuleName(stripped, fileName, mode, nil)
-			if resolved != nil && resolved.IsResolved() {
-				return resolved.ResolvedFileName, true
+		if !hasPOSIXBackslash(baseURL, candidateName) {
+			candidate := tspath.NormalizePath(tspath.CombinePaths(baseURL, candidateName))
+			if resolved, ok := resolveRootedCandidate(p, candidate); ok {
+				return resolveAtTypesForJS(ctx, p, options, fileName, candidateName, resolved, source, realFileName), true
 			}
 		}
-	}
-
-	directory := p.FS().Realpath(tspath.GetDirectoryPath(fileName))
-	realFileName := tspath.ResolvePath(directory, tspath.GetBaseFileName(fileName))
-	result := typescriptFallbackOptions.Resolve(p, stripped, realFileName)
-	if result.Error != "" || result.Path == "" {
 		return "", false
 	}
-	return resolveSymlinkPreservingCase(p, result.Path), true
+
+	if resolved, ok := tryLocal(queryStripped); ok {
+		return resolved, true
+	}
+	fragmentStripped := stripFragment(queryStripped)
+	fragmentIsRelative := fragmentStripped != queryStripped && fragmentStripped != "" && tspath.IsExternalModuleNameRelative(fragmentStripped)
+	if fragmentIsRelative {
+		if !hasPOSIXBackslash(tspath.GetDirectoryPath(fileName), fragmentStripped) {
+			dir := tspath.GetDirectoryPath(realFileName())
+			if resolved, ok := resolveRootedCandidate(p, tspath.NormalizePath(tspath.CombinePaths(dir, fragmentStripped))); ok {
+				return resolved, true
+			}
+		}
+	} else if fragmentStripped != queryStripped && fragmentStripped != "" {
+		if resolved, ok := tryLocal(fragmentStripped); ok {
+			return resolved, true
+		}
+	}
+
+	tryTS := func(candidateName string) (string, bool) {
+		specifier := source.Specifier()
+		if specifier == nil || !ast.IsStringLiteralLike(specifier) {
+			return "", false
+		}
+		if !pathsMatched && name == candidateName && (options.Paths.Size() == 0 || !strings.HasPrefix(candidateName, "#")) {
+			if resolved, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, name, source); ok {
+				return resolved, true
+			}
+			return "", false
+		}
+		if options.Paths.Size() == 0 {
+			if resolved, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, candidateName, source); ok {
+				return resolved, true
+			}
+			return "", false
+		}
+		mode := resolutionModeForSource(p, ctx.SourceFile, specifier)
+		// Preserve TS-only paths features (moduleSuffixes, allowArbitraryExtensions,
+		// and package typesVersions directories) ahead of node_modules when disk probes missed.
+		resolver := noPathsResolver(p, options)
+		if pathsMatched && (options.AllowArbitraryExtensions == core.TSTrue || len(options.ModuleSuffixes) > 0 || matchedDirectoryTarget) {
+			resolver = baseURLPathsResolver(p, options, baseURL)
+		}
+		resolved, _ := resolver.ResolveModuleName(candidateName, fileName, mode, nil)
+		if resolved != nil && resolved.IsResolved() {
+			return resolved.ResolvedFileName, true
+		}
+		return "", false
+	}
+
+	if resolved, ok := tryTS(queryStripped); ok {
+		return resolved, true
+	}
+	if fragmentStripped != queryStripped && fragmentStripped != "" && !fragmentIsRelative {
+		if resolved, ok := tryTS(fragmentStripped); ok {
+			return resolved, true
+		}
+	}
+
+	tryFallbackPkg := func(candidateName string) (string, bool) {
+		result := typescriptFallbackOptions.Resolve(p, candidateName, realFileName())
+		if result.Error != "" || result.Path == "" {
+			return "", false
+		}
+		return resolveSymlinkPreservingCase(p, result.Path), true
+	}
+	if resolved, ok := tryFallbackPkg(queryStripped); ok {
+		return resolved, true
+	}
+	if fragmentStripped != queryStripped && fragmentStripped != "" && !fragmentIsRelative {
+		return tryFallbackPkg(fragmentStripped)
+	}
+	return "", false
 }
 
 func resolveTypeScriptFallback(p *program.Program, fileName, name string) (string, bool) {
-	name = stripResourceSuffix(name)
-	if name == "" {
+	queryStripped := stripQuery(name)
+	if queryStripped == "" {
 		return "", false
 	}
-	var resolvedFileName string
+	var cachedRealFile string
 	realFileName := func() string {
-		if resolvedFileName == "" {
+		if cachedRealFile == "" {
 			directory := p.FS().Realpath(tspath.GetDirectoryPath(fileName))
-			resolvedFileName = tspath.ResolvePath(directory, tspath.GetBaseFileName(fileName))
+			cachedRealFile = tspath.ResolvePath(directory, tspath.GetBaseFileName(fileName))
 		}
-		return resolvedFileName
+		return cachedRealFile
 	}
 	options := p.Options()
-	if options != nil && options.Paths.Size() > 0 && !tspath.IsExternalModuleNameRelative(name) {
-		// A matched pattern's targets are tried in order before package lookup.
-		if pattern := module.MatchPatternOrExact(parsedPathsPatterns(p, options), name); pattern.IsValid() {
-			base := options.GetPathsBasePath(p.CurrentDirectory())
-			for _, target := range options.Paths.GetOrZero(pattern.Text) {
-				candidate := tspath.NormalizePath(tspath.CombinePaths(base, strings.Replace(target, "*", pattern.MatchedText(name), 1)))
-				anchor := realFileName()
-				if tspath.IsRootedDiskPath(candidate) && base != "" {
-					anchor = tspath.CombinePaths(base, "__rslint_anchor__")
-				}
-				if path, ok := resolveRootedCandidate(p, candidate, anchor); ok {
-					return path, true
+	tryFallback := func(candidateName string) (string, bool) {
+		if options != nil && options.Paths.Size() > 0 && !tspath.IsExternalModuleNameRelative(candidateName) {
+			// A matched pattern's targets are tried in order before package lookup.
+			if pattern := module.MatchPatternOrExact(parsedPathsPatterns(p, options), candidateName); pattern.IsValid() {
+				base := options.GetPathsBasePath(p.CurrentDirectory())
+				for _, target := range options.Paths.GetOrZero(pattern.Text) {
+					subst := strings.Replace(target, "*", pattern.MatchedText(candidateName), 1)
+					if hasPOSIXBackslash(base, subst) {
+						continue
+					}
+					candidate := tspath.NormalizePath(tspath.CombinePaths(base, subst))
+					if resolved, ok := resolveRootedCandidate(p, candidate); ok {
+						return resolved, true
+					}
 				}
 			}
 		}
-	}
-	if tspath.IsExternalModuleNameRelative(name) {
-		anchor := realFileName()
-		candidate := tspath.NormalizePath(tspath.CombinePaths(tspath.GetDirectoryPath(anchor), name))
-		if path, ok := resolveRootedCandidate(p, candidate, anchor); ok {
-			return path, true
+		if tspath.IsExternalModuleNameRelative(candidateName) {
+			if hasPOSIXBackslash(tspath.GetDirectoryPath(fileName), candidateName) {
+				return "", false
+			}
+			dir := tspath.GetDirectoryPath(realFileName())
+			candidate := tspath.NormalizePath(tspath.CombinePaths(dir, candidateName))
+			return resolveRootedCandidate(p, candidate)
 		}
-		return "", false
+		result := typescriptFallbackOptions.Resolve(p, candidateName, realFileName())
+		if result.Error != "" || result.Path == "" {
+			return "", false
+		}
+		return resolveSymlinkPreservingCase(p, result.Path), true
 	}
-	result := typescriptFallbackOptions.Resolve(p, name, realFileName())
-	if result.Error != "" || result.Path == "" {
-		return "", false
+	if resolved, ok := tryFallback(queryStripped); ok {
+		return resolved, true
 	}
-	return resolveSymlinkPreservingCase(p, result.Path), true
+	if fragmentStripped := stripFragment(queryStripped); fragmentStripped != queryStripped && fragmentStripped != "" {
+		return tryFallback(fragmentStripped)
+	}
+	return "", false
 }
 
 func nodeResolveOptions(cwd string, config map[string]any) moduleresolver.Options {

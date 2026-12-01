@@ -789,6 +789,120 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 			}
 		})
 
+		// Local JS under baseUrl prefers installed @types, directory aliases apply
+		// extension aliases / exact .d.ts to mainFields, literal `#` filenames win
+		// before fragment stripping, and POSIX backslashes are never normalized.
+		t.Run("atTypes JS fallback, directory mainFields, literal hash, and POSIX backslash", func(t *testing.T) {
+			edgeDir := filepath.Join(tmpDir, "edges")
+			writeEdge := func(rel, content string) string {
+				return write(filepath.ToSlash(filepath.Join("edges", rel)), content)
+			}
+			writeEdge("package.json", `{"name":"edge-app","type":"module"}`)
+			writeEdge("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "NodeNext",
+					"moduleResolution": "NodeNext",
+					"baseUrl": "./src",
+					"paths": {
+						"~ui-main/library": ["../packages/ui-main"],
+						"~ui-types/library": ["../packages/ui-types"],
+						"~ui-rooted/library": ["../packages/ui-rooted"],
+						"~themes/*": ["themes/*"],
+						"~root": ["/"]
+					}
+				},
+				"include": ["src"]
+			}`)
+			writeEdge("src/widget.js", "export const w = 1;")
+			wantWidgetDTS := writeEdge("node_modules/@types/widget/index.d.ts", "export declare const w: number;")
+			wantTypedLocal := writeEdge("src/local-ts.ts", "export const t = 1;")
+			writeEdge("node_modules/@types/local-ts/index.d.ts", "export declare const t: number;")
+			writeEdge("packages/ui-main/package.json", `{"name":"ui-main","main":"./entry.js"}`)
+			writeEdge("packages/ui-main/entry.js", "module.exports = 1;")
+			wantUIMainTS := writeEdge("packages/ui-main/entry.ts", "export const e = 1;")
+			writeEdge("packages/ui-types/package.json", `{"name":"ui-types","types":"./defs.d.ts"}`)
+			wantUITypesDTS := writeEdge("packages/ui-types/defs.d.ts", "export declare const d: number;")
+			writeEdge("packages/ui-types/defs.ts", "export const d = 1;")
+			writeEdge("packages/ui-rooted/package.json", `{"name":"ui-rooted","main":"/dist/index.js"}`)
+			wantUIRootedTS := writeEdge("packages/ui-rooted/dist/index.ts", "export const r = 1;")
+			wantHashFile := writeEdge("src/themes/dark#v2.ts", "export const dark = 2;")
+			wantHashFallback := writeEdge("src/themes/dark.ts", "export const dark = 1;")
+			wantPkgHashCSS := writeEdge("node_modules/theme-pkg/dark#v2.css", ".dark{}")
+			writeEdge("src/index.ts", "export const root = 1;")
+			wantSubIndex := writeEdge("src/sub/index.ts", "export const sub = 1;")
+			writeEdge("src/icons/logo.svg", "<svg/>")
+			edgeEntry := writeEdge("src/sub/main.ts", `
+				import 'widget';
+				import 'local-ts';
+				import '~ui-main/library';
+				import '~ui-types/library';
+				import '~ui-rooted/library';
+				import '~themes/dark#v2';
+				import '~themes/dark#missing';
+				import 'theme-pkg/dark#v2.css';
+				import '.#frag';
+				import '/';
+				import '~root';
+				import '../icons\\logo.svg';
+			`)
+			normEdge := tspath.NormalizePath(edgeDir)
+			edgeHost := rslintUtils.CreateCompilerHost(normEdge, osvfs.FS())
+			edgeCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normEdge, "tsconfig.json", edgeHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			edgeProgram := program.NewFromCompiler(edgeCompiler)
+			edgeFile := edgeProgram.GetSourceFile(edgeEntry)
+			if edgeFile == nil {
+				t.Fatalf("missing edge entry file %q", edgeEntry)
+			}
+			edgeCtx := (rule.RuleContext{SourceFile: edgeFile}).WithProgram(edgeProgram)
+			edgeSources := map[string]modules.Source{}
+			for _, ref := range modules.Collect(edgeFile, modules.ESModuleReferences) {
+				edgeSources[ref.Specifier().Text()] = ref
+			}
+			for req, want := range map[string]string{
+				"widget":                wantWidgetDTS,
+				"local-ts":              wantTypedLocal,
+				"~ui-main/library":      wantUIMainTS,
+				"~ui-types/library":     wantUITypesDTS,
+				"~ui-rooted/library":    wantUIRootedTS,
+				"~themes/dark#v2":       wantHashFile,
+				"~themes/dark#missing":  wantHashFallback,
+				"theme-pkg/dark#v2.css": wantPkgHashCSS,
+				".#frag":                wantSubIndex,
+			} {
+				ref, ok := edgeSources[req]
+				if !ok || ref.Specifier() == nil {
+					t.Fatalf("missing collected source for %q", req)
+				}
+				got, ok := ResolveTypeScript(edgeCtx, req, ref)
+				if !ok || got != want {
+					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", req, got, ok, want)
+				}
+			}
+			// Root path `/` and paths mapping to `/` must not panic in VFS.
+			for _, rootReq := range []string{"/", "~root"} {
+				ref, ok := edgeSources[rootReq]
+				if !ok || ref.Specifier() == nil {
+					t.Fatalf("missing collected source for %q", rootReq)
+				}
+				if got, ok := ResolveTypeScript(edgeCtx, rootReq, ref); ok || got != "" {
+					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (\"\", false)", rootReq, got, ok)
+				}
+			}
+			if runtime.GOOS != "windows" {
+				bsReq := `../icons\logo.svg`
+				ref, ok := edgeSources[bsReq]
+				if !ok || ref.Specifier() == nil {
+					t.Fatalf("missing collected source for %q", bsReq)
+				}
+				if got, ok := ResolveTypeScript(edgeCtx, bsReq, ref); ok || got != "" {
+					t.Fatalf("ResolveTypeScript(%q) on POSIX = (%q, %v), want (\"\", false)", bsReq, got, ok)
+				}
+			}
+		})
+
 		// Cached noPathsResolver must not strongly retain *compiler.Program.
 		t.Run("noPathsResolver does not pin compiler.Program", func(t *testing.T) {
 			weakRef := func() weak.Pointer[compiler.Program] {
