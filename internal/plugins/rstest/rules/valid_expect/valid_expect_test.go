@@ -1055,6 +1055,21 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: `type ReadNumber = (key: string) => number; type ReadString = (key: string) => string; declare function test(title: "works", cb?: (() => Promise<void>) | null): ReadNumber & ReadString; declare function test(title: "works", cb?: (() => void) | null): ReadString & ReadNumber; function getTitle(): "works" { return "works"; } const read = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const value: string = read("key"); void value;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				Output: []string{
+					`type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally<T>(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("explicit type argument skips non-generic overload", async () => { const state: "ready" = await Native.resolve("ready").finally<void>(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
 				Output: []string{
 					`interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally<T>(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("explicit type argument skips non-generic overload", async () => { const state: "ready" = await Native.resolve("ready").finally<void>(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
@@ -1813,6 +1828,12 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			wantDiagSize: 1,
 			wantHasFix:   true,
 			wantOutput:   `test("works", async () => { return await expect(Promise.resolve(7)).resolves.to.equal(7); });`,
+		},
+		{
+			name:         "source-only-same-file-ambient-overloads.ts",
+			code:         `import { expect } from '@rstest/core'; declare function test(title: string, cb: () => Promise<void>): number; declare function test(title: string, cb: () => void): string; const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
