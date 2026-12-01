@@ -230,8 +230,13 @@ func TestModuleSettingsIsCoreModuleSpecifier(t *testing.T) {
 	}
 }
 
-func TestModuleSettingsIsExactCoreModuleSpecifier(t *testing.T) {
+func TestModuleSettingsIsConfiguredCoreModule(t *testing.T) {
 	t.Parallel()
+
+	var nilSettings *import_utils.ModuleSettings
+	if nilSettings.IsConfiguredCoreModule("virtual") {
+		t.Error("nil ModuleSettings matched configured core module")
+	}
 
 	compiled := import_utils.CompileModuleSettings(map[string]interface{}{
 		"import/core-modules": []interface{}{"virtual", "@scope/pkg", ".."},
@@ -251,8 +256,8 @@ func TestModuleSettingsIsExactCoreModuleSpecifier(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		if got := compiled.IsExactCoreModuleSpecifier(test.specifier); got != test.want {
-			t.Errorf("IsExactCoreModuleSpecifier(%q) = %v, want %v", test.specifier, got, test.want)
+		if got := compiled.IsConfiguredCoreModule(test.specifier); got != test.want {
+			t.Errorf("IsConfiguredCoreModule(%q) = %v, want %v", test.specifier, got, test.want)
 		}
 	}
 }

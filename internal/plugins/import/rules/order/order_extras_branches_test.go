@@ -771,6 +771,9 @@ func TestOrderResolver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(names) == 0 {
+		t.Fatal("empty resolver fixture archive")
+	}
 	files := make(map[string]string, len(names))
 	for _, name := range names {
 		data, err := archive.ReadFile(name)
@@ -798,12 +801,52 @@ func TestOrderResolver(t *testing.T) {
 				Options:  reproOptions,
 				Settings: tsResolver,
 			},
-			// Without explicit resolver settings, TypeScript resolves first and falls
-			// back to ImportResolver for non-TS assets.
+			// Without explicit resolver settings, TypeScript resolves first (including
+			// tsconfig paths asset aliases) before falling back to node_modules.
 			{
 				FileName: fileName,
-				Code:     "import { local } from './local';\nimport shadowed from 'shadowed';\nimport icon from '~assets/icon.svg';",
+				Code:     "import { local } from './local';\nimport shadowed from 'shadowed';\nimport icon from '~assets/icon.svg';\nimport pkgAlias from '~pkg-assets/icon.svg';",
 				Options:  reproOptions,
+			},
+			// With default groups and default resolver settings, ~pkg-assets/icon.svg
+			// is not classified as external (preserving local paths precedence).
+			{
+				FileName: fileName,
+				Code:     "import local from './local';\nimport icon from '~pkg-assets/icon.svg';",
+			},
+			// Falsy import/resolver values preserve default TypeScript resolution.
+			{
+				FileName: fileName,
+				Code:     "import { local } from './local';\nimport icon from '~assets/icon.svg';",
+				Options:  reproOptions,
+				Settings: map[string]any{"import/resolver": false},
+			},
+			{
+				FileName: fileName,
+				Code:     "import { local } from './local';\nimport icon from '~assets/icon.svg';",
+				Options:  reproOptions,
+				Settings: map[string]any{"import/resolver": ""},
+			},
+			// Disabled entries (false) in an import/resolver object are skipped rather
+			// than invoked ahead of typescript.
+			{
+				FileName: fileName,
+				Code:     "import { local } from './local';\nimport shadowed from 'shadowed';\nimport icon from '~pkg-assets/icon.svg';",
+				Options:  reproOptions,
+				Settings: map[string]any{"import/resolver": map[string]any{"alias": false, "node": false, "typescript": map[string]any{}}},
+			},
+			// Explicit node (or node-first) resolver selects the node_modules copy as external.
+			{
+				FileName: fileName,
+				Code:     "import icon from '~pkg-assets/icon.svg';\n\nimport { local } from './local';",
+				Options:  reproOptions,
+				Settings: nodeResolver,
+			},
+			{
+				FileName: fileName,
+				Code:     "import icon from '~pkg-assets/icon.svg';\n\nimport { local } from './local';",
+				Options:  reproOptions,
+				Settings: map[string]any{"import/resolver": []any{"node", "typescript"}},
 			},
 			// Scoped aliases, query suffixes, and CJS forms resolve to internal assets
 			// instead of falling back to external or unknown; missing scoped aliases
@@ -822,7 +865,6 @@ func TestOrderResolver(t *testing.T) {
 				FileName: fileName,
 				Code:     "const local = require('./local');\nconst icon = require('~assets/icon.svg');",
 				Options:  reproOptions,
-				Settings: tsResolver,
 			},
 			// Node resolver options resolve custom module directories as internal.
 			{
@@ -837,14 +879,6 @@ func TestOrderResolver(t *testing.T) {
 				Options:  reproOptions,
 				Settings: map[string]any{"import/resolve": map[string]any{"paths": []any{"custom-modules"}}},
 			},
-			// Explicit node-only resolver resolves node_modules/shadowed.js as external
-			// instead of following tsconfig paths.
-			{
-				FileName: fileName,
-				Code:     "import shadowed from 'shadowed';\n\nimport { local } from './local';",
-				Options:  reproOptions,
-				Settings: nodeResolver,
-			},
 			// An earlier resolver in the chain suppresses errors from later unsupported entries
 			// when it resolves every queried specifier.
 			{
@@ -853,13 +887,13 @@ func TestOrderResolver(t *testing.T) {
 				Options:  reproOptions,
 				Settings: map[string]any{"import/resolver": []any{"typescript", "webpack"}},
 			},
-			// Exact import/core-modules and order's lexical builtin/relative fast paths
-			// do not invoke unsupported resolvers.
+			// Exact import/core-modules (including relative-looking `..`) and order's
+			// lexical builtin/relative fast paths do not invoke unsupported resolvers.
 			{
 				FileName: fileName,
-				Code:     "import fs from 'fs';\nimport core from 'exact-core';\n\nimport { local } from './local';",
+				Code:     "import fs from 'fs';\nimport core from 'exact-core';\nimport parentCore from '..';\n\nimport { local } from './local';",
 				Options:  reproOptions,
-				Settings: map[string]any{"import/core-modules": []any{"exact-core"}, "import/resolver": "webpack"},
+				Settings: map[string]any{"import/core-modules": []any{"exact-core", ".."}, "import/resolver": "webpack"},
 			},
 		},
 		[]rule_tester.InvalidTestCase{
@@ -869,6 +903,19 @@ func TestOrderResolver(t *testing.T) {
 				Code:     "import { local } from './local';\nimport icon from '~assets/icon.svg';",
 				Options:  reproOptions,
 				Settings: nodeResolver,
+				Output:   []string{"import { local } from './local';\n\nimport icon from '~assets/icon.svg';"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "groupNewline",
+					Message:   "There should be at least one empty line between import groups",
+					Line:      1, Column: 1,
+				}},
+			},
+			// Legacy import/resolve selects node-only resolution when import/resolver is absent.
+			{
+				FileName: fileName,
+				Code:     "import { local } from './local';\nimport icon from '~assets/icon.svg';",
+				Options:  reproOptions,
+				Settings: map[string]any{"import/resolve": map[string]any{}},
 				Output:   []string{"import { local } from './local';\n\nimport icon from '~assets/icon.svg';"},
 				Errors: []rule_tester.InvalidTestCaseError{{
 					MessageId: "groupNewline",
@@ -934,4 +981,84 @@ func TestOrderResolver(t *testing.T) {
 			},
 		},
 	)
+
+	// With compilerOptions.baseUrl, tsconfig paths expand relative to baseUrl
+	// rather than the tsconfig directory, matching eslint-import-resolver-typescript.
+	t.Run("baseUrl", func(t *testing.T) {
+		baseURLOptions := map[string]any{
+			"groups":           []any{"external", []any{"sibling", "internal"}, "unknown"},
+			"newlines-between": "always",
+		}
+		const baseURLFile = "baseurl/src/main.ts"
+		rule_tester.RunRuleTester(root, "baseurl/tsconfig.json", t, &order.OrderRule,
+			[]rule_tester.ValidTestCase{
+				// Both ~assets/util (.ts) and ~assets/icon.svg expand to src/assets/* (missing),
+				// so neither falls back to root assets/* and both stay unknown.
+				{
+					FileName: baseURLFile,
+					Code:     "import local from './local';\n\nimport util from '~assets/util';\nimport icon from '~assets/icon.svg';",
+					Options:  baseURLOptions,
+					Settings: tsResolver,
+				},
+				{
+					FileName: baseURLFile,
+					Code:     "import local from './local';\n\nimport util from '~assets/util';\nimport icon from '~assets/icon.svg';",
+					Options:  baseURLOptions,
+				},
+				// Targets resolved relative to baseUrl (./src) classify as internal, including
+				// paths aliases that shadow node_modules.
+				{
+					FileName: baseURLFile,
+					Code:     "import local from './local';\nimport foo from 'foo';\nimport inSrcTS from '~assets/in-src';\nimport inSrcSVG from '~assets/in-src.svg';\nimport rootIcon from '~root-assets/icon.svg';",
+					Options:  baseURLOptions,
+					Settings: tsResolver,
+				},
+				{
+					FileName: baseURLFile,
+					Code:     "import local from './local';\nimport foo from 'foo';\nimport inSrcTS from '~assets/in-src';\nimport inSrcSVG from '~assets/in-src.svg';\nimport rootIcon from '~root-assets/icon.svg';",
+					Options:  baseURLOptions,
+				},
+			},
+			[]rule_tester.InvalidTestCase{
+				{
+					FileName: baseURLFile,
+					Code:     "import local from './local';\nimport icon from '~assets/icon.svg';",
+					Options:  baseURLOptions,
+					Settings: tsResolver,
+					Output:   []string{"import local from './local';\n\nimport icon from '~assets/icon.svg';"},
+					Errors: []rule_tester.InvalidTestCaseError{{
+						MessageId: "groupNewline",
+						Message:   "There should be at least one empty line between import groups",
+						Line:      1, Column: 1,
+					}},
+				},
+			},
+		)
+	})
+
+	// Leading query specifiers like `?raw` must not collapse to "" and match `*` -> src/index.ts.
+	t.Run("wildcardQuery", func(t *testing.T) {
+		rule_tester.RunRuleTester(root, "wildcard/tsconfig.json", t, &order.OrderRule,
+			[]rule_tester.ValidTestCase{
+				{
+					FileName: "wildcard/src/main.ts",
+					Code:     "import { local } from './local';\n\nimport q from '?raw';",
+					Options:  reproOptions,
+				},
+			},
+			[]rule_tester.InvalidTestCase{
+				{
+					FileName: "wildcard/src/main.ts",
+					Code:     "import { local } from './local';\nimport q from '?raw';",
+					Options:  reproOptions,
+					Output:   []string{"import { local } from './local';\n\nimport q from '?raw';"},
+					Errors: []rule_tester.InvalidTestCaseError{{
+						MessageId: "groupNewline",
+						Message:   "There should be at least one empty line between import groups",
+						Line:      1, Column: 1,
+					}},
+				},
+			},
+		)
+	})
 }

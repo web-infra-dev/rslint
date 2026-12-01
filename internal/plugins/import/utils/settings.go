@@ -184,11 +184,11 @@ func (compiled *ModuleSettings) IsInternalSpecifier(specifier string) bool {
 	return compiled != nil && compiled.internalRegex != nil && compiled.internalRegex.TestOrTimeout(specifier)
 }
 
-// IsExactCoreModuleSpecifier reports whether the complete written specifier is
+// IsConfiguredCoreModule reports whether the complete written specifier is
 // listed in `import/core-modules`. Upstream resolvers check this exact match
 // before running any configured resolver, so an exact entry takes precedence
 // over filesystem and TypeScript paths resolution.
-func (compiled *ModuleSettings) IsExactCoreModuleSpecifier(specifier string) bool {
+func (compiled *ModuleSettings) IsConfiguredCoreModule(specifier string) bool {
 	if compiled == nil {
 		return false
 	}

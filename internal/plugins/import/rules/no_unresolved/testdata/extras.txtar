@@ -64,3 +64,17 @@ export const value = 1;
 .style { color: red; }
 -- typescript-fallback/node_modules/exported/private/hidden.css --
 .hidden { color: red; }
+-- typescript-fallback-baseurl/tsconfig.json --
+{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","baseUrl":"./src","paths":{"~assets/*":["assets/*"],"~root/*":["../assets/*"],"*":["types/*"]}},"include":["src"]}
+-- typescript-fallback-baseurl/assets/icon.svg --
+<svg xmlns="http://www.w3.org/2000/svg"></svg>
+-- typescript-fallback-baseurl/assets/util.ts --
+export const util = 1;
+-- typescript-fallback-baseurl/src/assets/in-src.svg --
+<svg xmlns="http://www.w3.org/2000/svg"></svg>
+-- typescript-fallback-baseurl/src/assets/in-src.ts --
+export const inSrc = 1;
+-- typescript-fallback-baseurl/node_modules/@types/typed-only/index.d.ts --
+export declare const value: number;
+-- typescript-fallback-baseurl/src/input.ts --
+export {};

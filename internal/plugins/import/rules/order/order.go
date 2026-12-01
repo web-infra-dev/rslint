@@ -554,6 +554,8 @@ type importClassifier struct {
 	ctx                   rule.RuleContext
 	settings              *import_utils.ModuleSettings
 	resolver              *import_utils.ImportResolver
+	canResolve            bool
+	explicitResolver      bool
 	reportedResolverError bool
 	packagePath           string
 	packagePathLoaded     bool
@@ -562,12 +564,14 @@ type importClassifier struct {
 
 func newImportClassifier(ctx rule.RuleContext) *importClassifier {
 	classifier := &importClassifier{
-		ctx:           ctx,
-		settings:      import_utils.SettingsFor(ctx),
-		caseSensitive: true,
+		ctx:              ctx,
+		settings:         import_utils.SettingsFor(ctx),
+		explicitResolver: import_utils.HasExplicitResolverSettings(ctx.Settings),
+		caseSensitive:    true,
 	}
-	if sourceProgram := ctx.Program(); sourceProgram != nil && sourceProgram.FS() != nil {
+	if sourceProgram := ctx.Program(); sourceProgram != nil && sourceProgram.IsValid() && sourceProgram.FS() != nil {
 		classifier.caseSensitive = sourceProgram.FS().UseCaseSensitiveFileNames()
+		classifier.canResolve = ctx.SourceFile != nil && sourceProgram.OwnsSourceFile(ctx.SourceFile)
 	}
 	return classifier
 }
@@ -623,22 +627,17 @@ func (classifier *importClassifier) classify(name string, specifier *ast.Node) s
 }
 
 func (classifier *importClassifier) resolve(name string, specifier *ast.Node) string {
-	if classifier.settings.IsExactCoreModuleSpecifier(name) {
-		return ""
-	}
-	sourceProgram := classifier.ctx.Program()
-	if sourceProgram == nil || !sourceProgram.IsValid() || sourceProgram.FS() == nil ||
-		!sourceProgram.OwnsSourceFile(classifier.ctx.SourceFile) || specifier == nil {
+	if !classifier.canResolve || specifier == nil || classifier.settings.IsConfiguredCoreModule(name) {
 		return ""
 	}
 	source := modules.SourceFromSpecifier(specifier)
-	// Without explicit resolver settings, keep TypeScript's cached resolution as
-	// an O(1) fast path before falling back to ImportResolver for non-TS assets
-	// and Node-only modules.
-	if !hasExplicitResolverSettings(classifier.ctx.Settings) {
-		if resolvedPath, _, ok := sourceProgram.ResolveModule(classifier.ctx.SourceFile, source); ok && resolvedPath != "" {
-			return resolvedPath
-		}
+	// Without explicit resolver settings, resolve with TypeScript (cached
+	// project modules first, then tsconfig paths and asset fallback). This keeps
+	// the O(1) fast path and prevents node_modules packages from overriding
+	// tsconfig paths aliases for non-TS assets.
+	if !classifier.explicitResolver {
+		resolvedPath, _ := import_utils.ResolveTypeScript(classifier.ctx, name, source)
+		return resolvedPath
 	}
 	if classifier.resolver == nil {
 		classifier.resolver = import_utils.NewImportResolver(classifier.ctx)
@@ -649,14 +648,6 @@ func (classifier *importClassifier) resolve(name string, specifier *ast.Node) st
 		classifier.reportedResolverError = true
 	}
 	return resolvedPath
-}
-
-func hasExplicitResolverSettings(settings map[string]any) bool {
-	if settings == nil {
-		return false
-	}
-	raw := settings["import/resolver"]
-	return (raw != nil && raw != false && raw != "") || settings["import/resolve"] != nil
 }
 
 func relativeImportType(name string) (string, bool) {

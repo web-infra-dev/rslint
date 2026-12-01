@@ -302,6 +302,55 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 		configured.Settings["import/core-modules"] = []string{"\xfe"}
 		check(t, NewImportResolver(configured), "\xff", "", false, "")
 	})
+	t.Run("disabled resolvers and falsy legacy resolve settings", func(t *testing.T) {
+		configured := ctx
+		configured.Settings = map[string]any{"import/resolver": map[string]any{"typescript": map[string]any{}}}
+		check(t, NewImportResolver(configured), "./only-typed", "/import-prepare/only-typed.ts", true, "")
+		configured.Settings = map[string]any{"import/resolver": map[string]any{"typescript": false}}
+		check(t, NewImportResolver(configured), "./only-typed", "", false, "")
+		// Disabled entries must not collide in CachedByProgram with configured non-node resolvers.
+		configured.Settings = map[string]any{"import/resolver": map[string]any{"node": map[string]any{}, "typescript": false}}
+		check(t, NewImportResolver(configured), "./only-typed", "", false, "")
+		configured.Settings = map[string]any{"import/resolver": map[string]any{"node": map[string]any{}, "typescript": map[string]any{"project": "tsconfig.json"}}}
+		check(t, NewImportResolver(configured), "./only-typed", "/import-prepare/only-typed.ts", true, "")
+		configured.Settings = map[string]any{"import/resolver": map[string]any{"webpack": false, "typescript": map[string]any{}}}
+		check(t, NewImportResolver(configured), "./missing", "", false, "")
+		configured.Settings = map[string]any{"import/resolver": map[string]any{"webpack": map[string]any{"config": "w.js"}, "typescript": map[string]any{}}}
+		check(t, NewImportResolver(configured), "./missing", "", false, `unable to load resolver "webpack".`)
+		configured.Settings = map[string]any{"import/resolver": map[string]any{"alias": false, "node": false, "typescript": map[string]any{}}}
+		check(t, NewImportResolver(configured), "./only-typed", "/import-prepare/only-typed.ts", true, "")
+		configured.Settings = map[string]any{"import/resolver": []any{"node", map[string]any{"node": false}, "typescript"}}
+		check(t, NewImportResolver(configured), "./only-typed", "/import-prepare/only-typed.ts", true, "")
+		configured.Settings = map[string]any{"import/resolve": false}
+		check(t, NewImportResolver(configured), "./only-typed", "/import-prepare/only-typed.ts", true, "")
+		configured.Settings = map[string]any{"import/resolve": ""}
+		check(t, NewImportResolver(configured), "./only-typed", "/import-prepare/only-typed.ts", true, "")
+	})
+	t.Run("ResolveTypeScript guards invalid contexts and leading query suffixes", func(t *testing.T) {
+		if path, ok := ResolveTypeScript(rule.RuleContext{}, "./only-typed", source); ok || path != "" {
+			t.Fatalf("ResolveTypeScript on empty context = (%q, %v), want (\"\", false)", path, ok)
+		}
+		if path, ok := ResolveTypeScript(rule.RuleContext{SourceFile: p.GetSourceFile("/import-prepare/input.ts")}, "./only-typed", source); ok || path != "" {
+			t.Fatalf("ResolveTypeScript without program = (%q, %v), want (\"\", false)", path, ok)
+		}
+		wildFS := rslintUtils.NewOverlayVFS(osvfs.FS(), map[string]string{
+			"/wild/tsconfig.json": `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","paths":{"*":["./src/*"]}},"include":["src"]}`,
+			"/wild/src/index.ts":  "export const index = 1;",
+			"/wild/src/main.ts":   "export {};",
+		})
+		wildHost := rslintUtils.CreateCompilerHost("/wild", wildFS)
+		wildCompilerProgram, err := rslintUtils.CreateProgram(true, wildFS, "/wild", "tsconfig.json", wildHost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wildProgram := program.NewFromCompiler(wildCompilerProgram)
+		wildCtx := (rule.RuleContext{SourceFile: wildProgram.GetSourceFile("/wild/src/main.ts")}).WithProgram(wildProgram)
+		for _, request := range []string{"", "?raw", "#frag"} {
+			if path, ok := ResolveTypeScript(wildCtx, request, source); ok || path != "" {
+				t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (\"\", false)", request, path, ok)
+			}
+		}
+	})
 }
 
 func TestExportMapMergeFromPreservesPreallocation(t *testing.T) {

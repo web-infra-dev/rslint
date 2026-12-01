@@ -268,6 +268,18 @@ func TestNoUnresolvedTypeScriptFallback(t *testing.T) {
 			{Code: `import '@icons/ghost?raw?x'; import '@icons/ghost#icon';`, FileName: fileName, Settings: typescript, Errors: unresolvedErrors(`import '@icons/ghost?raw?x'; import '@icons/ghost#icon';`, "@icons/ghost?raw?x", "@icons/ghost#icon")},
 			{Code: `import '#icons/ghost?raw'; import '#icons/ghost#a';`, FileName: fileName, Settings: typescript, Errors: unresolvedErrors(`import '#icons/ghost?raw'; import '#icons/ghost#a';`, "#icons/ghost?raw", "#icons/ghost#a")},
 		})
+
+	// When compilerOptions.baseUrl is set, fallback paths expand relative to baseUrl.
+	t.Run("baseUrl", func(t *testing.T) {
+		const baseURLFile = "typescript-fallback-baseurl/src/input.ts"
+		rule_tester.RunRuleTester(root, "typescript-fallback-baseurl/tsconfig.json", t, &no_unresolved.NoUnresolvedRule,
+			[]rule_tester.ValidTestCase{
+				{Code: `import '~assets/in-src'; import '~assets/in-src.svg'; import '~root/icon.svg'; import 'typed-only';`, FileName: baseURLFile, Settings: typescript},
+			},
+			[]rule_tester.InvalidTestCase{
+				{Code: `import '~assets/util'; import '~assets/icon.svg';`, FileName: baseURLFile, Settings: typescript, Errors: unresolvedErrors(`import '~assets/util'; import '~assets/icon.svg';`, "~assets/util", "~assets/icon.svg")},
+			})
+	})
 }
 
 func TestNoUnresolvedIgnoreValidation(t *testing.T) {

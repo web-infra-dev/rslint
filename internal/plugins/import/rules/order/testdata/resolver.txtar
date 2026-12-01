@@ -8,6 +8,7 @@
     "moduleResolution": "Bundler",
     "paths": {
       "~assets/*": ["./assets/*"],
+      "~pkg-assets/*": ["./assets/*"],
       "@assets/*": ["./assets/*"],
       "shadowed": ["./src/local.ts"]
     },
@@ -25,7 +26,64 @@ export {};
 export const custom = 1;
 -- node_modules/shadowed.js --
 module.exports = 1;
+-- node_modules/~pkg-assets/icon.svg --
+<svg xmlns="http://www.w3.org/2000/svg"/>
 -- node_modules/pkg/package.json --
 {"name": "pkg", "main": "index.js"}
 -- node_modules/pkg/dist/reset.css --
 body { margin: 0; }
+-- baseurl/package.json --
+{"name": "order-baseurl-fixture", "private": true}
+-- baseurl/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "baseUrl": "./src",
+    "paths": {
+      "~assets/*": ["assets/*"],
+      "~root-assets/*": ["../assets/*"],
+      "foo": ["local/foo"]
+    },
+    "skipLibCheck": true
+  },
+  "include": ["src/**/*.ts"]
+}
+-- baseurl/assets/icon.svg --
+<svg xmlns="http://www.w3.org/2000/svg"/>
+-- baseurl/assets/util.ts --
+export const util = 1;
+-- baseurl/src/assets/in-src.svg --
+<svg xmlns="http://www.w3.org/2000/svg"/>
+-- baseurl/src/assets/in-src.ts --
+export const inSrc = 1;
+-- baseurl/src/local/foo.ts --
+export const foo = 1;
+-- baseurl/node_modules/foo.js --
+module.exports = 1;
+-- baseurl/src/local.ts --
+export const local = 1;
+-- baseurl/src/main.ts --
+export {};
+-- wildcard/package.json --
+{"name": "order-wildcard-fixture", "private": true}
+-- wildcard/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "paths": {
+      "*": ["./src/*"]
+    },
+    "skipLibCheck": true
+  },
+  "include": ["src/**/*.ts"]
+}
+-- wildcard/src/index.ts --
+export const index = 1;
+-- wildcard/src/local.ts --
+export const local = 1;
+-- wildcard/src/main.ts --
+export {};
