@@ -1737,7 +1737,7 @@ original ts-go AST, with the sole exception of `internal/rules/no_restricted_syn
 which borrows a scoped read-only `estree.Tree` via `Builder.WithTree` (skipping token
 scanning, UTF-16 offset conversion, and wire encoding) so arbitrary ESTree/TSESTree
 selectors match upstream ESLint semantics. Each plugin window opens a dispatcher-owned output lease and holds
-at most 32 files, targeting 64 MiB of frame bytes. A larger individual frame uses
+at most 32 files, targeting 8 MiB of frame bytes. A larger individual frame uses
 its own window within the transport's capacity. `Builder.BuildInto` requests the exact
 final size through a plain allocation function; the language encoder knows
 nothing about storage, reuse or transport.
@@ -2052,7 +2052,7 @@ filesystem paths or process addresses. Windows reserves the arena and commits
 its control page initially; each data slot is committed on its first write.
 Allocation or commitment failures, exhausted capacity and attachments larger
 than the available budget retain their complete inline representation.
-The arena is bounded to sixteen 16 MiB slots plus a 4 KiB control region.
+The arena is bounded to six 8 MiB slots plus a 4 KiB control region.
 
 An aligned 32-bit publication word per slot supplies the release/acquire memory
 fence between Go and Rust. The native reader holds a writable control view for

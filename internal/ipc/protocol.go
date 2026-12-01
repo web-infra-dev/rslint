@@ -19,8 +19,8 @@ const (
 	MaxFrameSize = min(math.MaxUint32, math.MaxInt)
 
 	MemoryVersion           uint32 = 1
-	MemorySlotCount                = 16
-	MemorySlotSize                 = 16 * 1024 * 1024
+	MemorySlotCount                = 6
+	MemorySlotSize                 = 8 * 1024 * 1024
 	MemoryHeaderSize               = 4096
 	MemoryPublicationStride        = 4
 	MemoryCapacity                 = MemoryHeaderSize + MemorySlotCount*MemorySlotSize
