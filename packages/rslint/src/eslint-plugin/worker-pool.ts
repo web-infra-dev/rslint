@@ -268,23 +268,41 @@ interface WaveState {
 const CONGESTION_INF = 0x3fff_ffff;
 const EMPTY_INT32 = new Int32Array(0);
 
+function lowerBound(sorted: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 /**
- * Bounded O(log W) range-decrement / min-query segment tree over active
- * congested measurements in the current busy epoch. Stores only primitive
- * `Int32Array` overflows (zero batch-object references) and compacts prefix
- * measurements that precede every live uncancelled task into `pinnedActive`,
- * keeping memory O(live backlog) across arbitrarily long steady-state streams.
+ * Bounded O(log W) range-decrement / min-query segment tree over congested
+ * measurements in the current busy epoch. Stores only primitive `Int32Array`
+ * overflows (zero batch-object references) and coordinate-compresses any
+ * measurements outside live tasks' `[measureStart, measureEnd)` intervals into
+ * `leadingPinned` / `trailingPinned` / merged interior counts, keeping memory
+ * O(live mutable intervals) even when a slow in-flight file pins an early slot.
  */
 class CongestionTracker {
-  private baseIdx = 0;
+  private nextLogical = 0;
   private physLen = 0;
-  private pinnedActive = 0;
+  private leadingPinned = 0;
+  private trailingPinned = 0;
   private leafCap = 0;
+  private readonly logicalIds: number[] = [];
   private minTree = EMPTY_INT32;
   private addTree = EMPTY_INT32;
+  private countTree = EMPTY_INT32;
 
   get size(): number {
-    return this.baseIdx + this.physLen;
+    return this.nextLogical;
   }
 
   get retainedSlots(): number {
@@ -292,46 +310,82 @@ class CongestionTracker {
   }
 
   get byteLength(): number {
-    return this.minTree.byteLength + this.addTree.byteLength;
+    return (
+      this.minTree.byteLength +
+      this.addTree.byteLength +
+      this.countTree.byteLength
+    );
   }
 
   get hasState(): boolean {
-    return this.physLen > 0 || this.pinnedActive > 0 || this.leafCap > 0;
+    return (
+      this.physLen > 0 ||
+      this.leadingPinned > 0 ||
+      this.trailingPinned > 0 ||
+      this.leafCap > 0
+    );
   }
 
   reset(): void {
-    this.baseIdx = 0;
+    this.nextLogical = 0;
     this.physLen = 0;
-    this.pinnedActive = 0;
+    this.leadingPinned = 0;
+    this.trailingPinned = 0;
+    this.logicalIds.length = 0;
     if (this.leafCap === 0) return;
     this.leafCap = 0;
     this.minTree = EMPTY_INT32;
     this.addTree = EMPTY_INT32;
+    this.countTree = EMPTY_INT32;
   }
 
   append(overflow: number): number {
-    const logicalIdx = this.baseIdx + this.physLen;
+    if (this.trailingPinned > 0) {
+      const runIdx = this.physLen++;
+      this.logicalIds.push(this.nextLogical - 1);
+      if (runIdx >= this.leafCap) {
+        this.grow(runIdx + 1);
+      }
+      this.setLeaf(
+        1,
+        0,
+        this.leafCap - 1,
+        runIdx,
+        CONGESTION_INF,
+        this.trailingPinned,
+      );
+      this.trailingPinned = 0;
+    }
+    const logicalIdx = this.nextLogical++;
     const physIdx = this.physLen++;
+    this.logicalIds.push(logicalIdx);
     if (physIdx >= this.leafCap) {
       this.grow(physIdx + 1);
     }
-    this.setLeaf(1, 0, this.leafCap - 1, physIdx, overflow);
+    this.setLeaf(1, 0, this.leafCap - 1, physIdx, overflow, 1);
     return logicalIdx;
   }
 
   retire(logicalIdx: number): boolean {
-    const physIdx = logicalIdx - this.baseIdx;
-    if (physIdx < 0 || physIdx >= this.physLen || this.leafCap === 0) {
+    if (this.physLen === 0 || this.leafCap === 0) return false;
+    const physIdx = lowerBound(this.logicalIds, logicalIdx);
+    if (physIdx >= this.physLen || this.logicalIds[physIdx] !== logicalIdx) {
       return false;
     }
     return this.clearLeafIfActive(1, 0, this.leafCap - 1, physIdx);
   }
 
   decrementRange(logicalLeft: number, logicalRightExclusive: number): number {
-    if (this.leafCap === 0 || this.minTree[1] >= CONGESTION_INF) return 0;
-    const left = Math.max(0, logicalLeft - this.baseIdx);
-    const right =
-      Math.min(logicalRightExclusive - this.baseIdx, this.physLen) - 1;
+    if (
+      logicalLeft >= logicalRightExclusive ||
+      this.physLen === 0 ||
+      this.leafCap === 0 ||
+      this.minTree[1] >= CONGESTION_INF
+    ) {
+      return 0;
+    }
+    const left = lowerBound(this.logicalIds, logicalLeft);
+    const right = lowerBound(this.logicalIds, logicalRightExclusive) - 1;
     if (left > right) return 0;
     this.updateRange(1, 0, this.leafCap - 1, left, right, -1);
     let cleared = 0;
@@ -343,43 +397,124 @@ class CongestionTracker {
   }
 
   popOldestActive(count: number): number {
-    const fromPinned = Math.min(count, this.pinnedActive);
-    this.pinnedActive -= fromPinned;
-    let popped = fromPinned;
-    while (
-      popped < count &&
-      this.leafCap > 0 &&
-      this.minTree[1] < CONGESTION_INF
-    ) {
-      this.popLeftmostFinite(1, 0, this.leafCap - 1);
-      popped++;
+    let popped = 0;
+    if (this.leadingPinned > 0 && popped < count) {
+      const take = Math.min(count - popped, this.leadingPinned);
+      this.leadingPinned -= take;
+      popped += take;
+    }
+    while (popped < count && this.leafCap > 0 && this.countTree[1] > 0) {
+      popped += this.popLeftmostCount(1, 0, this.leafCap - 1, count - popped);
+    }
+    if (this.trailingPinned > 0 && popped < count) {
+      const take = Math.min(count - popped, this.trailingPinned);
+      this.trailingPinned -= take;
+      popped += take;
     }
     return popped;
   }
 
-  compact(minLiveLogicalIdx: number): void {
-    const evictCount = Math.min(this.physLen, minLiveLogicalIdx - this.baseIdx);
-    if (
-      evictCount < 32 ||
-      evictCount * 2 < this.physLen ||
-      this.leafCap === 0
-    ) {
-      return;
-    }
-    const vals = new Int32Array(this.physLen);
-    this.collectLeaves(1, 0, this.leafCap - 1, 0, this.physLen, vals);
-    for (let i = 0; i < evictCount; i++) {
-      if (vals[i] < CONGESTION_INF) {
-        this.pinnedActive++;
+  estimateMutableSlots(
+    queueMinStart: number,
+    inflightIntervals: ReadonlyArray<readonly [number, number]>,
+    pinnedPoints: readonly number[],
+  ): number {
+    if (this.physLen === 0) return 0;
+    let estimate = this.physLen - lowerBound(this.logicalIds, queueMinStart);
+    for (const [l, r] of inflightIntervals) {
+      const end = Math.min(r, queueMinStart);
+      if (l < end) {
+        estimate +=
+          lowerBound(this.logicalIds, end) - lowerBound(this.logicalIds, l);
       }
     }
-    const keepLen = this.physLen - evictCount;
-    this.baseIdx += evictCount;
+    for (const pt of pinnedPoints) {
+      if (pt < queueMinStart) {
+        const idx = lowerBound(this.logicalIds, pt);
+        if (idx < this.physLen && this.logicalIds[idx] === pt) {
+          estimate++;
+        }
+      }
+    }
+    return Math.min(this.physLen, estimate);
+  }
+
+  compact(
+    queueMinStart: number,
+    inflightIntervals: ReadonlyArray<readonly [number, number]>,
+    pinnedPoints: readonly number[],
+  ): void {
+    if (this.physLen === 0 || this.leafCap === 0) return;
+    const vals = new Int32Array(this.physLen);
+    const counts = new Int32Array(this.physLen);
+    this.collectLeaves(1, 0, this.leafCap - 1, 0, this.physLen, vals, counts);
+
+    const isMutableId = (id: number): boolean => {
+      if (id >= queueMinStart) return true;
+      for (const [l, r] of inflightIntervals) {
+        if (id >= l && id < r) return true;
+      }
+      for (const pt of pinnedPoints) {
+        if (id === pt) return true;
+      }
+      return false;
+    };
+
+    const nextIds: number[] = [];
+    const nextVals: number[] = [];
+    const nextCounts: number[] = [];
+    let pendingImmutableCount = 0;
+    let pendingImmutableId = 0;
+    let seenMutable = false;
+
+    for (let i = 0; i < this.physLen; i++) {
+      const c = counts[i];
+      if (c <= 0) continue;
+      const id = this.logicalIds[i];
+      const v = vals[i];
+      if (v < CONGESTION_INF && isMutableId(id)) {
+        if (pendingImmutableCount > 0) {
+          if (!seenMutable) {
+            this.leadingPinned += pendingImmutableCount;
+          } else {
+            nextIds.push(pendingImmutableId);
+            nextVals.push(CONGESTION_INF);
+            nextCounts.push(pendingImmutableCount);
+          }
+          pendingImmutableCount = 0;
+        }
+        seenMutable = true;
+        nextIds.push(id);
+        nextVals.push(v);
+        nextCounts.push(1);
+      } else {
+        if (pendingImmutableCount === 0) {
+          pendingImmutableId = id;
+        }
+        pendingImmutableCount += c;
+      }
+    }
+
+    if (pendingImmutableCount > 0) {
+      if (!seenMutable) {
+        this.leadingPinned += pendingImmutableCount + this.trailingPinned;
+        this.trailingPinned = 0;
+      } else {
+        this.trailingPinned += pendingImmutableCount;
+      }
+    }
+
+    const keepLen = nextIds.length;
+    this.logicalIds.length = 0;
+    for (let i = 0; i < keepLen; i++) {
+      this.logicalIds.push(nextIds[i]);
+    }
     this.physLen = keepLen;
     if (keepLen === 0) {
       this.leafCap = 0;
       this.minTree = EMPTY_INT32;
       this.addTree = EMPTY_INT32;
+      this.countTree = EMPTY_INT32;
       return;
     }
     let nextCap = 16;
@@ -390,19 +525,25 @@ class CongestionTracker {
       nextCap === this.leafCap ? this.minTree : new Int32Array(nextCap << 1);
     const addTree =
       nextCap === this.leafCap ? this.addTree : new Int32Array(nextCap << 1);
+    const countTree =
+      nextCap === this.leafCap ? this.countTree : new Int32Array(nextCap << 1);
     minTree.fill(CONGESTION_INF);
     addTree.fill(0);
+    countTree.fill(0);
     for (let i = 0; i < keepLen; i++) {
-      minTree[nextCap + i] = vals[evictCount + i];
+      minTree[nextCap + i] = nextVals[i];
+      countTree[nextCap + i] = nextCounts[i];
     }
     for (let node = nextCap - 1; node >= 1; node--) {
       const l = minTree[node << 1];
       const r = minTree[(node << 1) | 1];
       minTree[node] = l < r ? l : r;
+      countTree[node] = countTree[node << 1] + countTree[(node << 1) | 1];
     }
     this.leafCap = nextCap;
     this.minTree = minTree;
     this.addTree = addTree;
+    this.countTree = countTree;
   }
 
   private grow(needed: number): void {
@@ -413,23 +554,36 @@ class CongestionTracker {
       nextCap <<= 1;
     }
     const prevValues = new Int32Array(existingCount);
+    const prevCounts = new Int32Array(existingCount);
     if (existingCount > 0 && prevCap > 0) {
-      this.collectLeaves(1, 0, prevCap - 1, 0, existingCount, prevValues);
+      this.collectLeaves(
+        1,
+        0,
+        prevCap - 1,
+        0,
+        existingCount,
+        prevValues,
+        prevCounts,
+      );
     }
     const minTree = new Int32Array(nextCap << 1);
     minTree.fill(CONGESTION_INF);
     const addTree = new Int32Array(nextCap << 1);
+    const countTree = new Int32Array(nextCap << 1);
     for (let i = 0; i < existingCount; i++) {
       minTree[nextCap + i] = prevValues[i];
+      countTree[nextCap + i] = prevCounts[i];
     }
     for (let node = nextCap - 1; node >= 1; node--) {
       const l = minTree[node << 1];
       const r = minTree[(node << 1) | 1];
       minTree[node] = l < r ? l : r;
+      countTree[node] = countTree[node << 1] + countTree[(node << 1) | 1];
     }
     this.leafCap = nextCap;
     this.minTree = minTree;
     this.addTree = addTree;
+    this.countTree = countTree;
   }
 
   private collectLeaves(
@@ -438,25 +592,39 @@ class CongestionTracker {
     r: number,
     accAdd: number,
     limit: number,
-    out: Int32Array,
+    outVals: Int32Array,
+    outCounts: Int32Array,
   ): void {
     if (l >= limit) return;
-    if (this.minTree[node] >= CONGESTION_INF) {
+    if (this.countTree[node] === 0) {
       const end = Math.min(r, limit - 1);
       for (let i = l; i <= end; i++) {
-        out[i] = CONGESTION_INF;
+        outVals[i] = CONGESTION_INF;
+        outCounts[i] = 0;
       }
       return;
     }
     if (l === r) {
-      out[l] = this.minTree[node] + accAdd;
+      outVals[l] =
+        this.minTree[node] >= CONGESTION_INF
+          ? CONGESTION_INF
+          : this.minTree[node] + accAdd;
+      outCounts[l] = this.countTree[node];
       return;
     }
     const nextAdd = accAdd + this.addTree[node];
     const mid = (l + r) >> 1;
-    this.collectLeaves(node << 1, l, mid, nextAdd, limit, out);
+    this.collectLeaves(node << 1, l, mid, nextAdd, limit, outVals, outCounts);
     if (mid + 1 < limit) {
-      this.collectLeaves((node << 1) | 1, mid + 1, r, nextAdd, limit, out);
+      this.collectLeaves(
+        (node << 1) | 1,
+        mid + 1,
+        r,
+        nextAdd,
+        limit,
+        outVals,
+        outCounts,
+      );
     }
   }
 
@@ -479,6 +647,8 @@ class CongestionTracker {
     const l = this.minTree[node << 1];
     const r = this.minTree[(node << 1) | 1];
     this.minTree[node] = l < r ? l : r;
+    this.countTree[node] =
+      this.countTree[node << 1] + this.countTree[(node << 1) | 1];
   }
 
   private setLeaf(
@@ -487,18 +657,20 @@ class CongestionTracker {
     r: number,
     idx: number,
     val: number,
+    count: number,
   ): void {
     if (l === r) {
       this.minTree[node] = val;
       this.addTree[node] = 0;
+      this.countTree[node] = count;
       return;
     }
     this.pushDown(node);
     const mid = (l + r) >> 1;
     if (idx <= mid) {
-      this.setLeaf(node << 1, l, mid, idx, val);
+      this.setLeaf(node << 1, l, mid, idx, val, count);
     } else {
-      this.setLeaf((node << 1) | 1, mid + 1, r, idx, val);
+      this.setLeaf((node << 1) | 1, mid + 1, r, idx, val, count);
     }
     this.pullUp(node);
   }
@@ -513,6 +685,7 @@ class CongestionTracker {
     if (l === r) {
       this.minTree[node] = CONGESTION_INF;
       this.addTree[node] = 0;
+      this.countTree[node] = 0;
       return true;
     }
     this.pushDown(node);
@@ -555,6 +728,7 @@ class CongestionTracker {
     if (l === r) {
       this.minTree[node] = CONGESTION_INF;
       this.addTree[node] = 0;
+      this.countTree[node] = 0;
       return;
     }
     this.pushDown(node);
@@ -567,20 +741,29 @@ class CongestionTracker {
     this.pullUp(node);
   }
 
-  private popLeftmostFinite(node: number, l: number, r: number): void {
+  private popLeftmostCount(
+    node: number,
+    l: number,
+    r: number,
+    maxTake: number,
+  ): number {
     if (l === r) {
-      this.minTree[node] = CONGESTION_INF;
-      this.addTree[node] = 0;
-      return;
+      const take = Math.min(maxTake, this.countTree[node]);
+      this.countTree[node] -= take;
+      if (this.countTree[node] === 0) {
+        this.minTree[node] = CONGESTION_INF;
+        this.addTree[node] = 0;
+      }
+      return take;
     }
     this.pushDown(node);
     const mid = (l + r) >> 1;
-    if (this.minTree[node << 1] < CONGESTION_INF) {
-      this.popLeftmostFinite(node << 1, l, mid);
-    } else {
-      this.popLeftmostFinite((node << 1) | 1, mid + 1, r);
-    }
+    const taken =
+      this.countTree[node << 1] > 0
+        ? this.popLeftmostCount(node << 1, l, mid, maxTake)
+        : this.popLeftmostCount((node << 1) | 1, mid + 1, r, maxTake);
     this.pullUp(node);
+    return taken;
   }
 }
 
@@ -659,6 +842,8 @@ export class WorkerPool {
   private nextWaveId = 0;
   /** O(log M) range-decrement tracker over congested batches in the current epoch. */
   private readonly congestionTracker = new CongestionTracker();
+  /** Defers tracker compaction until a bulk retirement applies all task adjustments. */
+  private suppressCompaction = false;
   /** Highest wave with non-cancelled tasks admitted into the pool, used to
    *  distinguish same-batch spawn failures from later batches arriving mid-respawn. */
   private batchWave = 0;
@@ -1090,33 +1275,66 @@ export class WorkerPool {
       }
       state.congestionIdx = undefined;
     }
-    if (this.adaptiveGrowth && this.congestionTracker.retainedSlots >= 32) {
+    if (
+      this.adaptiveGrowth &&
+      !this.suppressCompaction &&
+      (this.congestionTracker.retainedSlots >= 64 ||
+        this.pendingQueue.length === 0)
+    ) {
       this.maybeCompactCongestionTracker();
     }
   }
 
-  private maybeCompactCongestionTracker(): void {
-    if (this.congestionTracker.retainedSlots < 32) return;
-    let minLive = this.congestionTracker.size;
+  private maybeCompactCongestionTracker(force = false): void {
+    if (this.suppressCompaction) return;
+    const retained = this.congestionTracker.retainedSlots;
+    if (retained === 0) return;
+    if (!force && retained < 64 && this.pendingQueue.length > 0) return;
+
+    let queueMinStart = this.congestionTracker.size;
+    for (const q of this.pendingQueue) {
+      if (q.cancelled || q.measureEpoch !== this.congestionEpoch) continue;
+      queueMinStart = q.measureStart;
+      break;
+    }
+
+    const inflightIntervals: Array<readonly [number, number]> = [];
+    const pinnedPoints: number[] = [];
     for (const slot of this.workers) {
       for (const p of slot.inflight.values()) {
+        if (p.cancelled || p.measureEpoch !== this.congestionEpoch) continue;
+        if (p.measureStart < p.measureEnd) {
+          inflightIntervals.push([p.measureStart, p.measureEnd]);
+        }
+        const waveState = this.activeWaveCounts.get(p.wave);
         if (
-          !p.cancelled &&
-          p.measureEpoch === this.congestionEpoch &&
-          p.measureStart < minLive
+          waveState &&
+          !waveState.settledUncancelled &&
+          waveState.epoch === this.congestionEpoch &&
+          waveState.congestionIdx !== undefined &&
+          waveState.congestionIdx < queueMinStart
         ) {
-          minLive = p.measureStart;
+          pinnedPoints.push(waveState.congestionIdx);
         }
       }
     }
-    for (const q of this.pendingQueue) {
-      if (q.cancelled || q.measureEpoch !== this.congestionEpoch) continue;
-      if (q.measureStart < minLive) {
-        minLive = q.measureStart;
-      }
-      break;
+
+    const mutableEstimate = this.congestionTracker.estimateMutableSlots(
+      queueMinStart,
+      inflightIntervals,
+      pinnedPoints,
+    );
+    if (
+      force ||
+      (retained >= 64 && mutableEstimate * 2 <= retained) ||
+      (this.pendingQueue.length === 0 && retained > mutableEstimate)
+    ) {
+      this.congestionTracker.compact(
+        queueMinStart,
+        inflightIntervals,
+        pinnedPoints,
+      );
     }
-    this.congestionTracker.compact(minLive);
   }
 
   private resetCongestionEpoch(): void {
@@ -1478,48 +1696,59 @@ export class WorkerPool {
 
   retireTypeServices(sessions: readonly string[]): void {
     const retired = new Set(sessions);
-    if (this.pendingQueue.length > 0) {
-      const kept: QueuedTask[] = [];
-      const cancelled: QueuedTask[] = [];
-      for (const queued of this.pendingQueue) {
-        if (
-          queued.task.typeServices &&
-          retired.has(queued.task.typeServices.session)
-        ) {
-          queued.cancelled = true;
-          cancelled.push(queued);
-        } else {
-          kept.push(queued);
-        }
-      }
-      this.pendingQueue = kept;
-      if (cancelled.length > 0) {
-        const measureEnd = this.adaptiveGrowth
-          ? this.congestionTracker.size
-          : 0;
-        for (const q of cancelled) {
-          if (this.adaptiveGrowth && q.measureEpoch === this.congestionEpoch) {
-            q.measureEnd = measureEnd;
+    this.suppressCompaction = true;
+    try {
+      if (this.pendingQueue.length > 0) {
+        const kept: QueuedTask[] = [];
+        const cancelled: QueuedTask[] = [];
+        for (const queued of this.pendingQueue) {
+          if (
+            queued.task.typeServices &&
+            retired.has(queued.task.typeServices.session)
+          ) {
+            queued.cancelled = true;
+            cancelled.push(queued);
+          } else {
+            kept.push(queued);
           }
-          this.resolveCancelledQueued(q);
+        }
+        this.pendingQueue = kept;
+        if (cancelled.length > 0) {
+          const measureEnd = this.adaptiveGrowth
+            ? this.congestionTracker.size
+            : 0;
+          for (const q of cancelled) {
+            if (
+              this.adaptiveGrowth &&
+              q.measureEpoch === this.congestionEpoch
+            ) {
+              q.measureEnd = measureEnd;
+            }
+            this.resolveCancelledQueued(q);
+          }
         }
       }
+      for (const slot of this.workers) {
+        for (const pending of slot.inflight.values()) {
+          if (pending.typeSession && retired.has(pending.typeSession))
+            this.cancelTask(pending.taskId);
+        }
+        const known = sessions.filter((session) =>
+          slot.typeSessions.delete(session),
+        );
+        if (known.length && !slot.exited) {
+          try {
+            slot.worker.postMessage({ kind: 'retire-types', sessions: known });
+          } catch {
+            /* The exit handler owns a worker that stopped during retirement. */
+          }
+        }
+      }
+    } finally {
+      this.suppressCompaction = false;
     }
-    for (const slot of this.workers) {
-      for (const pending of slot.inflight.values()) {
-        if (pending.typeSession && retired.has(pending.typeSession))
-          this.cancelTask(pending.taskId);
-      }
-      const known = sessions.filter((session) =>
-        slot.typeSessions.delete(session),
-      );
-      if (known.length && !slot.exited) {
-        try {
-          slot.worker.postMessage({ kind: 'retire-types', sessions: known });
-        } catch {
-          /* The exit handler owns a worker that stopped during retirement. */
-        }
-      }
+    if (this.adaptiveGrowth) {
+      this.maybeCompactCongestionTracker();
     }
     this.resetCongestedArrivalsIfQuiescent();
   }

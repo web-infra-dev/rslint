@@ -1662,7 +1662,203 @@ describe('WorkerPool demand-driven capacity', () => {
     } finally {
       await h5.close();
     }
+
+    // Part 6: One long-running file on worker 0 does not prevent compacting later completed records.
+    for (const slowStart of [
+      'dispatched-immediately',
+      'after-one-measurement',
+    ] as const) {
+      const h6 = await controlledPool({
+        workerCount: undefined,
+        warmupWorkerCount: 1,
+      });
+      try {
+        const fastPromises: Array<ReturnType<typeof h6.pool.lintBatch>> = [];
+        let slowPromise: ReturnType<typeof h6.pool.lintBatch>;
+        if (slowStart === 'dispatched-immediately') {
+          slowPromise = h6.pool.lintBatch([
+            { ...baseTask, filePath: 'slow.ts' },
+          ]);
+        } else {
+          fastPromises.push(
+            h6.pool.lintBatch([{ ...baseTask, filePath: 'pre-0.ts' }]),
+          );
+          slowPromise = h6.pool.lintBatch([
+            { ...baseTask, filePath: 'slow.ts' },
+          ]);
+          // Finish pre-0 on worker 0 so slow.ts shifts onto worker 0 after 1 measurement ([0, 1)).
+          h6.finish(0);
+          fastPromises.push(
+            h6.pool.lintBatch([{ ...baseTask, filePath: 'pre-1.ts' }]),
+          );
+        }
+
+        while (fastPromises.length < 7) {
+          fastPromises.push(
+            h6.pool.lintBatch([
+              { ...baseTask, filePath: `fast-init-${fastPromises.length}.ts` },
+            ]),
+          );
+        }
+        h6.starts.forEach((s) => s.ready());
+        await Promise.all([...h6.state.startingWorkers]);
+        expect(h6.state.workers.filter((w: any) => w.ready)).toHaveLength(4);
+
+        let fastWorker = 1;
+        for (let i = fastPromises.length; i < 4_000; i++) {
+          h6.finish(fastWorker);
+          fastWorker = fastWorker === 3 ? 1 : fastWorker + 1;
+          fastPromises.push(
+            h6.pool.lintBatch([{ ...baseTask, filePath: `fast-${i}.ts` }]),
+          );
+          if (i === 2_000) {
+            expect(
+              h6.state.congestionTracker.retainedSlots,
+            ).toBeLessThanOrEqual(64);
+          }
+        }
+        // Drain only workers 1..3 so all fast files finish while slow.ts stays running on worker 0.
+        while (
+          h6.state.pendingQueue.length > 0 ||
+          [1, 2, 3].some((idx) => h6.state.workers[idx].inflight.size > 0)
+        ) {
+          let progressed = false;
+          for (const idx of [1, 2, 3]) {
+            if (h6.state.workers[idx].inflight.size > 0) {
+              h6.finish(idx);
+              progressed = true;
+            }
+          }
+          if (!progressed) break;
+        }
+        const settledFast = (await Promise.all(fastPromises)).flat();
+        expect(settledFast).toHaveLength(4_000);
+        expect(settledFast.every((r) => !r.cancelled && !r.parseError)).toBe(
+          true,
+        );
+        expect(h6.state.pendingQueue).toHaveLength(0);
+        expect(h6.state.workers[0].inflight.size).toBe(1);
+        expect(h6.state.congestionTracker.retainedSlots).toBe(
+          slowStart === 'dispatched-immediately' ? 0 : 1,
+        );
+        expect(h6.state.congestionTracker.byteLength).toBeLessThanOrEqual(512);
+
+        h6.finish(0);
+        const settledSlow = await slowPromise;
+        expect(settledSlow[0].parseError).toBeUndefined();
+        expect(h6.state.congestionTracker.hasState).toBe(false);
+      } finally {
+        await h6.close();
+      }
+    }
   });
+
+  test.each(['individual-cancel', 'bulk-retire'] as const)(
+    'withdrawing 40 queued session files applies all adjustments before compaction (%s)',
+    async (mode) => {
+      rs.spyOn(os, 'availableParallelism').mockReturnValue(8);
+      const baseTask = task('item.ts', '');
+      const typedTask = (name: string, session: string): LintTask => ({
+        ...baseTask,
+        filePath: name,
+        typeServices: {
+          session,
+          binding: { generation: 1, sourceFileName: name },
+        },
+      });
+      const h = await controlledPool({
+        workerCount: undefined,
+        warmupWorkerCount: 1,
+      });
+      try {
+        let initialRunningId = -1;
+        const initPromise = h.pool.lintBatch(
+          [{ ...baseTask, filePath: 'cancelled-running.ts' }],
+          (id) => {
+            initialRunningId = id;
+          },
+        );
+        // Trigger expansion workers (starts[1], starts[2], starts[3]) via expiring session batches,
+        // after cancelling the running file on worker 0 so worker 0 remains occupied mid-cancel.
+        const expiringIds: number[] = [];
+        const expiringPromises: Array<ReturnType<typeof h.pool.lintBatch>> = [];
+        for (let i = 0; i < 4; i++) {
+          expiringPromises.push(
+            h.pool.lintBatch([typedTask(`exp-${i}.ts`, 'expiring')], (id) =>
+              expiringIds.push(id),
+            ),
+          );
+        }
+        expect(h.starts).toHaveLength(4);
+        expect(h.pool.cancelTask(initialRunningId)).toBe(true);
+
+        for (let i = 4; i < 40; i++) {
+          expiringPromises.push(
+            h.pool.lintBatch([typedTask(`exp-${i}.ts`, 'expiring')], (id) =>
+              expiringIds.push(id),
+            ),
+          );
+        }
+
+        // Queue 5 requests containing 6 files to keep (3 fit in starts[1..3] reservations + 3 overflow across 2 batches).
+        const keptPromises = [
+          h.pool.lintBatch([typedTask('keep-0.ts', 'keep')]),
+          h.pool.lintBatch([typedTask('keep-1.ts', 'keep')]),
+          h.pool.lintBatch([typedTask('keep-2.ts', 'keep')]),
+          h.pool.lintBatch([typedTask('keep-3.ts', 'keep')]),
+          h.pool.lintBatch([
+            typedTask('keep-4a.ts', 'keep'),
+            typedTask('keep-4b.ts', 'keep'),
+          ]),
+        ];
+
+        if (mode === 'individual-cancel') {
+          for (const id of expiringIds) {
+            expect(h.pool.cancelTask(id)).toBe(true);
+          }
+        } else {
+          h.pool.retireTypeServices(['expiring']);
+        }
+        expect(h.state.congestedBatchArrivals).toBe(2);
+
+        // Fail one pending expansion worker (starts[1]) and ready the remaining two (starts[2], starts[3]) + finish cancelled-running.
+        h.starts[1].fail();
+        h.starts[2].ready();
+        h.starts[3].ready();
+        await Promise.allSettled([...h.state.startingWorkers]);
+        h.starts[0].worker.emit('message', {
+          kind: 'result',
+          taskId: initialRunningId,
+          result: {
+            filePath: 'cancelled-running.ts',
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: true,
+          },
+        });
+
+        expect(h.starts).toHaveLength(4);
+        expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(3);
+
+        h.drain();
+        const [initRes, expRes, keptRes] = await Promise.all([
+          initPromise,
+          Promise.all(expiringPromises),
+          Promise.all(keptPromises),
+        ]);
+        expect(initRes[0].cancelled).toBe(true);
+        expect(expRes.flat()).toHaveLength(40);
+        expect(expRes.flat().every((r) => r.cancelled)).toBe(true);
+        expect(keptRes.flat()).toHaveLength(6);
+        expect(keptRes.flat().every((r) => !r.cancelled && !r.parseError)).toBe(
+          true,
+        );
+      } finally {
+        await h.close();
+      }
+    },
+  );
 
   test.each(['cancel-before-next', 'cancel-after-next'] as const)(
     'cancelling a queued file enqueued after a nested epoch-resetting submission adjusts the active epoch (%s)',
