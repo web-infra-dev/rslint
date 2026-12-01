@@ -1751,10 +1751,72 @@ describe('WorkerPool demand-driven capacity', () => {
         await h6.close();
       }
     }
+
+    // Part 7: Cancelled requests behind one waiting queued file compact cleared slots to 4 slots / 384 bytes.
+    const h7 = await controlledPool({
+      workerCount: undefined,
+      warmupWorkerCount: 1,
+    });
+    try {
+      const persistentPromises: Array<ReturnType<typeof h7.pool.lintBatch>> =
+        [];
+      for (let i = 0; i < 5; i++) {
+        persistentPromises.push(
+          h7.pool.lintBatch([{ ...baseTask, filePath: `persistent-${i}.ts` }]),
+        );
+      }
+      h7.starts.forEach((s) => s.ready());
+      await Promise.all([...h7.state.startingWorkers]);
+      expect(h7.state.workers.filter((w: any) => w.ready)).toHaveLength(4);
+      expect(h7.state.pendingQueue).toHaveLength(1);
+
+      const cancelledEditPromises: Array<ReturnType<typeof h7.pool.lintBatch>> =
+        [];
+      let sawCompacted = false;
+      for (let i = 0; i < 4_000; i++) {
+        let editId = -1;
+        cancelledEditPromises.push(
+          h7.pool.lintBatch([{ ...baseTask, filePath: 'edit.ts' }], (id) => {
+            editId = id;
+          }),
+        );
+        expect(h7.pool.cancelTask(editId)).toBe(true);
+        expect(h7.state.congestionTracker.retainedSlots).toBeLessThan(64);
+        expect(h7.state.congestionTracker.byteLength).toBeLessThanOrEqual(
+          1_536,
+        );
+        if (
+          h7.state.congestionTracker.retainedSlots <= 5 &&
+          h7.state.congestionTracker.byteLength === 384
+        ) {
+          sawCompacted = true;
+        }
+      }
+      expect(sawCompacted).toBe(true);
+      h7.state.maybeCompactCongestionTracker(true);
+      expect(h7.state.congestionTracker.retainedSlots).toBeLessThanOrEqual(4);
+      expect(h7.state.congestionTracker.byteLength).toBe(384);
+
+      const settledCancelledEdits = (
+        await Promise.all(cancelledEditPromises)
+      ).flat();
+      expect(settledCancelledEdits).toHaveLength(4_000);
+      expect(settledCancelledEdits.every((r) => r.cancelled)).toBe(true);
+
+      h7.drain();
+      const settledPersistent = (await Promise.all(persistentPromises)).flat();
+      expect(settledPersistent).toHaveLength(5);
+      expect(
+        settledPersistent.every((r) => !r.cancelled && !r.parseError),
+      ).toBe(true);
+      expect(h7.state.congestionTracker.hasState).toBe(false);
+    } finally {
+      await h7.close();
+    }
   });
 
   test.each(['individual-cancel', 'bulk-retire'] as const)(
-    'withdrawing 40 queued session files applies all adjustments before compaction (%s)',
+    'withdrawing 96 queued session files applies all adjustments before compaction (%s)',
     async (mode) => {
       rs.spyOn(os, 'availableParallelism').mockReturnValue(8);
       const baseTask = task('item.ts', '');
@@ -1792,7 +1854,7 @@ describe('WorkerPool demand-driven capacity', () => {
         expect(h.starts).toHaveLength(4);
         expect(h.pool.cancelTask(initialRunningId)).toBe(true);
 
-        for (let i = 4; i < 40; i++) {
+        for (let i = 4; i < 96; i++) {
           expiringPromises.push(
             h.pool.lintBatch([typedTask(`exp-${i}.ts`, 'expiring')], (id) =>
               expiringIds.push(id),
@@ -1811,6 +1873,9 @@ describe('WorkerPool demand-driven capacity', () => {
             typedTask('keep-4b.ts', 'keep'),
           ]),
         ];
+        expect(h.state.congestionTracker.retainedSlots).toBeGreaterThanOrEqual(
+          64,
+        );
 
         if (mode === 'individual-cancel') {
           for (const id of expiringIds) {
@@ -1820,6 +1885,9 @@ describe('WorkerPool demand-driven capacity', () => {
           h.pool.retireTypeServices(['expiring']);
         }
         expect(h.state.congestedBatchArrivals).toBe(2);
+        expect(h.state.congestionTracker.retainedSlots).toBeLessThanOrEqual(
+          mode === 'bulk-retire' ? 8 : 32,
+        );
 
         // Fail one pending expansion worker (starts[1]) and ready the remaining two (starts[2], starts[3]) + finish cancelled-running.
         h.starts[1].fail();
@@ -1848,7 +1916,7 @@ describe('WorkerPool demand-driven capacity', () => {
           Promise.all(keptPromises),
         ]);
         expect(initRes[0].cancelled).toBe(true);
-        expect(expRes.flat()).toHaveLength(40);
+        expect(expRes.flat()).toHaveLength(96);
         expect(expRes.flat().every((r) => r.cancelled)).toBe(true);
         expect(keptRes.flat()).toHaveLength(6);
         expect(keptRes.flat().every((r) => !r.cancelled && !r.parseError)).toBe(
