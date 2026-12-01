@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
@@ -22,10 +23,18 @@ type nodeResolutionRequest struct{ name, fileName string }
 
 type nodeResolver struct {
 	program    *program.Program
+	fs         vfs.FS
 	fileName   string
 	options    Options
 	active     map[nodeResolutionRequest]bool
 	mainTarget bool
+}
+
+func (resolver *nodeResolver) filesystem() vfs.FS {
+	if resolver.fs != nil {
+		return resolver.fs
+	}
+	return resolver.program.FS()
 }
 
 func (resolver *nodeResolver) resolve(name string) (result Result) {

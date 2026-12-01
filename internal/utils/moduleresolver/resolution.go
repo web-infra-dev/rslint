@@ -191,7 +191,7 @@ bases:
 		}
 		for _, folder := range folders {
 			view := &nodeResolutionFS{
-				FS: p.FS(), folder: folder, base: base, options: options, resolver: resolver,
+				FS: resolver.filesystem(), folder: folder, base: base, options: options, resolver: resolver,
 				explicitExtension: path.Ext(name), resolved: map[string]string{},
 				request:        name,
 				noModuleSearch: len(options.Modules) == 0 && !tspath.IsExternalModuleNameRelative(name),

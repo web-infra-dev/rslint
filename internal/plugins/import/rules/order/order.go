@@ -15,8 +15,10 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -615,7 +617,16 @@ func (classifier *importClassifier) classify(name string, specifier *ast.Node) s
 	}
 	if resolvedPath != "" {
 		if sourceProgram := classifier.ctx.Program(); sourceProgram != nil && isExternalLookingName(name) &&
-			classifier.settings.IsExternalModuleInFolder(sourceProgram, packagePath, name) {
+			classifier.settings.IsExternalModuleInFolder(
+				sourceProgram,
+				packagePath,
+				name,
+				resolvedPath,
+				classifier.externalResolutionCacheKey(sourceProgram, specifier),
+				func(fsys vfs.FS) string {
+					return classifier.resolveWithFS(fsys, name, specifier)
+				},
+			) {
 			return "external"
 		}
 		return "internal"
@@ -647,6 +658,55 @@ func (classifier *importClassifier) resolve(name string, specifier *ast.Node) st
 		classifier.ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{Description: "Resolve error: " + resolveError})
 		classifier.reportedResolverError = true
 	}
+	return resolvedPath
+}
+
+func (classifier *importClassifier) externalResolutionCacheKey(sourceProgram *program.Program, specifier *ast.Node) import_utils.ExternalResolutionCacheKey {
+	if classifier.ctx.SourceFile == nil || specifier == nil {
+		return import_utils.ExternalResolutionCacheKey{}
+	}
+	resolverKey := "default-ts"
+	if classifier.explicitResolver {
+		if classifier.resolver == nil {
+			classifier.resolver = import_utils.NewImportResolver(classifier.ctx)
+		}
+		resolverKey = classifier.resolver.CacheKey()
+		if resolverKey == "" {
+			return import_utils.ExternalResolutionCacheKey{}
+		}
+	}
+	redirect, _, effectiveFileName := sourceProgram.ResolutionProjectFor(classifier.ctx.SourceFile)
+	projectConfig := ""
+	if redirect != nil {
+		projectConfig = redirect.ConfigName()
+	}
+	var mode core.ResolutionMode
+	if specNode := modules.SourceFromSpecifier(specifier).Specifier(); specNode != nil {
+		mode = sourceProgram.ResolutionMode(classifier.ctx.SourceFile, specNode)
+	}
+	return import_utils.ExternalResolutionCacheKey{
+		Resolver:       resolverKey,
+		SourceDir:      tspath.GetDirectoryPath(classifier.ctx.SourceFile.FileName()),
+		EffectiveDir:   tspath.GetDirectoryPath(effectiveFileName),
+		ProjectConfig:  projectConfig,
+		ResolutionMode: mode,
+		IsDeclaration:  classifier.ctx.SourceFile.IsDeclarationFile,
+	}
+}
+
+func (classifier *importClassifier) resolveWithFS(fsys vfs.FS, name string, specifier *ast.Node) string {
+	if !classifier.canResolve || specifier == nil || classifier.settings.IsConfiguredCoreModule(name) {
+		return ""
+	}
+	source := modules.SourceFromSpecifier(specifier)
+	if !classifier.explicitResolver {
+		resolvedPath, _ := import_utils.ResolveTypeScriptWithFS(classifier.ctx, fsys, name, source)
+		return resolvedPath
+	}
+	if classifier.resolver == nil {
+		classifier.resolver = import_utils.NewImportResolver(classifier.ctx)
+	}
+	resolvedPath, _, _ := classifier.resolver.ResolveNameWithFS(fsys, name, source)
 	return resolvedPath
 }
 

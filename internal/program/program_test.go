@@ -1973,3 +1973,158 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 		runtime.KeepAlive(factory)
 	})
 }
+
+func TestProgramResolutionFSProjectReferenceRedirects(t *testing.T) {
+	const root = "/resolution-fs-project-ref"
+	files := map[string]string{
+		tspath.ResolvePath(root, "tsconfig.json"): `{
+  "compilerOptions": { "noLib": true, "module": "ESNext", "moduleResolution": "Bundler" },
+  "include": ["src/index.ts"],
+  "references": [{ "path": "./child" }]
+}`,
+		tspath.ResolvePath(root, "src/index.ts"): `export const main = 1;`,
+		tspath.ResolvePath(root, "child/tsconfig.json"): `{
+  "compilerOptions": { "noLib": true, "composite": true, "outDir": "../dist", "module": "ESNext", "moduleResolution": "Bundler" },
+  "include": ["./**/*.ts"]
+}`,
+		tspath.ResolvePath(root, "child/feature.ts"): `export const feature = 1;`,
+	}
+	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	distDir := tspath.ResolvePath(root, "dist")
+	dtsFile := tspath.ResolvePath(root, "dist/feature.d.ts")
+
+	// With source redirects active, ResolutionFS exposes un-emitted output
+	// declaration directories and files without retaining *compiler.Program.
+	var rawWeak weak.Pointer[compiler.Program]
+	func() {
+		host := utils.CreateCompilerHost(root, fsys)
+		raw, err := utils.CreateProgramUsingProjectReferenceSources(true, fsys, root, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("CreateProgramUsingProjectReferenceSources: %v", err)
+		}
+		rawWeak = weak.Make(raw)
+		prog := lintprogram.NewFromCompiler(raw)
+		resFS := prog.ResolutionFS()
+		if resFS == nil || resFS == prog.FS() {
+			t.Fatal("expected ResolutionFS to wrap p.FS() when project-reference redirects are active")
+		}
+		if !resFS.DirectoryExists(distDir) {
+			t.Fatalf("ResolutionFS.DirectoryExists(%q) = false, want true", distDir)
+		}
+		if !resFS.FileExists(dtsFile) {
+			t.Fatalf("ResolutionFS.FileExists(%q) = false, want true", dtsFile)
+		}
+		if resFS.FileExists(tspath.ResolvePath(root, "dist/missing.d.ts")) {
+			t.Fatal("ResolutionFS reported nonexistent declaration file")
+		}
+		if prog.ResolutionFS() != resFS {
+			t.Fatal("expected ResolutionFS to be cached for the Program generation")
+		}
+	}()
+	waitForProgramCacheCollection(t, func() bool { return rawWeak.Value() == nil })
+
+	// Constructing ResolutionFS must not scan the filesystem, and symlinked
+	// declaration Realpath lookups must preserve exact requested casing.
+	t.Run("zero filesystem calls on init and exact-case symlink Realpath", func(t *testing.T) {
+		diskRoot := t.TempDir()
+		if realRoot, err := filepath.EvalSymlinks(diskRoot); err == nil {
+			diskRoot = realRoot
+		}
+		writeDisk := func(rel, content string) {
+			full := filepath.Join(diskRoot, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeDisk("tsconfig.json", `{
+  "compilerOptions": { "noLib": true, "module": "ESNext", "moduleResolution": "Bundler" },
+  "include": ["src/index.ts"],
+  "references": [{ "path": "./child" }]
+}`)
+		writeDisk("src/index.ts", `export const main = 1;`)
+		writeDisk("child/tsconfig.json", `{
+  "compilerOptions": { "noLib": true, "composite": true, "outDir": "../dist", "module": "ESNext", "moduleResolution": "Bundler" },
+  "include": ["./**/*.ts"]
+}`)
+		writeDisk("child/feature.ts", `export const feature = 1;`)
+		if err := os.MkdirAll(filepath.Join(diskRoot, "node_modules"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("..", filepath.Join(diskRoot, "node_modules", "lib")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+		rootDir := tspath.NormalizePath(diskRoot)
+		counter := &countingProgramVFS{FS: bundled.WrapFS(osvfs.FS())}
+		host := utils.CreateCompilerHost(rootDir, counter)
+		raw, err := utils.CreateProgramUsingProjectReferenceSources(true, counter, rootDir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("CreateProgramUsingProjectReferenceSources: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+		counter.calls.Store(0)
+		resFS := prog.ResolutionFS()
+		if got := counter.calls.Load(); got != 0 {
+			t.Fatalf("ResolutionFS() init made %d VFS calls, want 0", got)
+		}
+		if !resFS.UseCaseSensitiveFileNames() {
+			good := tspath.ResolvePath(rootDir, "node_modules/lib/dist/feature.d.ts")
+			bad := tspath.ResolvePath(rootDir, "node_modules/lib/dist/Feature.d.ts")
+			if !resFS.FileExists(good) || !resFS.FileExists(bad) {
+				t.Fatal("expected symlinked un-emitted declaration to exist via ResolutionFS")
+			}
+			wantGood := tspath.ResolvePath(rootDir, "dist/feature.d.ts")
+			wantBad := tspath.ResolvePath(rootDir, "dist/Feature.d.ts")
+			if got := resFS.Realpath(good); got != wantGood {
+				t.Fatalf("Realpath(%q) = %q, want %q", good, got, wantGood)
+			}
+			if got := resFS.Realpath(bad); got != wantBad {
+				t.Fatalf("Realpath(%q) = %q, want %q", bad, got, wantBad)
+			}
+		}
+	})
+
+	// Without source redirects active, ResolutionFS returns p.FS() unchanged.
+	host := utils.CreateCompilerHost(root, fsys)
+	rawNoRedirect, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	progNoRedirect := lintprogram.NewFromCompiler(rawNoRedirect)
+	if progNoRedirect.ResolutionFS() != progNoRedirect.FS() {
+		t.Fatal("expected ResolutionFS to equal p.FS() when source redirects are inactive")
+	}
+	if progNoRedirect.ResolutionFS().FileExists(dtsFile) {
+		t.Fatal("expected un-emitted declaration file to remain absent when source redirects are inactive")
+	}
+}
+
+type countingProgramVFS struct {
+	vfs.FS
+	calls atomic.Int64
+}
+
+func (c *countingProgramVFS) FileExists(path string) bool {
+	c.calls.Add(1)
+	return c.FS.FileExists(path)
+}
+
+func (c *countingProgramVFS) DirectoryExists(path string) bool {
+	c.calls.Add(1)
+	return c.FS.DirectoryExists(path)
+}
+
+func (c *countingProgramVFS) Realpath(path string) string {
+	c.calls.Add(1)
+	return c.FS.Realpath(path)
+}
+
+func (c *countingProgramVFS) GetAccessibleEntries(path string) vfs.Entries {
+	c.calls.Add(1)
+	return c.FS.GetAccessibleEntries(path)
+}

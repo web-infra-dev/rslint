@@ -21,6 +21,7 @@ import (
 type packageImportsKey string
 
 type resolvedPackageImportKey struct {
+	configPath   string
 	pkgDir       string
 	request      string
 	mode         core.ResolutionMode
@@ -122,7 +123,7 @@ func importMemberName(member hujson.ObjectMember) string {
 func nearestPackageImports(p *program.Program, fileName string, options *core.CompilerOptions) (string, *parsedPackageImports) {
 	containing := fileName
 	if options != nil && !options.PreserveSymlinks.IsTrue() {
-		containing = tsContainingFile(p, fileName)
+		containing = tsContainingFileWithFS(p, nil, options, fileName)
 	}
 	pkg := packagejson.FindNearest(p, containing)
 	if pkg == nil {
@@ -266,6 +267,7 @@ func resolvePackageImport(
 	}
 	isDeclFile := sourceFile != nil && sourceFile.IsDeclarationFile
 	cached := program.Cached(p, resolvedPackageImportKey{
+		configPath:   optionsConfigPath(options),
 		pkgDir:       pkgDir,
 		request:      request,
 		mode:         mode,
@@ -571,7 +573,7 @@ func (r *hashImportState) resolveRelativeCandidate(relTarget string) string {
 			return found
 		}
 	}
-	if found, ok := resolveFallback(r.p, pkgAnchor, relTarget); ok {
+	if found, ok := resolveFallbackWithFS(r.p, nil, r.options, pkgAnchor, relTarget); ok {
 		return found
 	}
 	if !preferTS {
