@@ -13,6 +13,7 @@ package valid_expect
 
 import (
 	"fmt"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 
@@ -163,12 +164,15 @@ type AsyncAssertionResolver struct {
 	sourceOnlyAmbientGlobals           map[string]bool
 	sourceOnlyAmbientWindowProps       map[string]bool
 	sourceOnlyAmbientWindowAll         bool
+	sourceOnlyAmbientWorkerProps       map[string]bool
+	sourceOnlyAmbientWorkerAll         bool
 	sourceOnlyAmbientGlobalObjProps    map[string]bool
 	sourceOnlyAmbientGlobalObjAll      bool
 	sourceOnlyAmbientPromiseCtor       bool
 	sourceOnlyAmbientPromiseMethods    map[string]bool
 	sourceOnlyAmbientPromiseAllMethods bool
 	sourceOnlyAmbientImportMetaRstest  bool
+	sourceOnlyAmbientRequireType       bool
 	sourceOnlyAugmentedModuleValues    map[string]map[string]bool
 	sourceOnlyAugmentedModuleAll       map[string]bool
 	sourceOnlyAugmentedCreateRequire   bool
@@ -423,6 +427,171 @@ func (r *AsyncAssertionResolver) recordNamespaceValueMembers(stmts []*ast.Node, 
 	}
 }
 
+var ambientGlobalObjectTargetProps = []string{
+	"test", "it", "fit", "xit",
+	"beforeEach", "afterEach", "beforeAll", "afterAll",
+	"Promise", "expect",
+}
+
+var ambientPromiseStaticTargetMethods = []string{
+	"resolve", "reject", "all", "allSettled", "race", "any", "try",
+}
+
+var ambientPromiseInstanceTargetMethods = []string{
+	"then", "catch", "finally",
+}
+
+var ambientTestModifierNames = []string{
+	"only", "skip", "concurrent", "sequential", "failing", "fails",
+	"each", "for", "skipIf", "runIf",
+}
+
+func indexSignatureParamType(member *ast.Node) *ast.Node {
+	if member == nil || member.Kind != ast.KindIndexSignature {
+		return nil
+	}
+	params := member.Parameters()
+	if len(params) == 0 || params[0] == nil {
+		return nil
+	}
+	return params[0].Type()
+}
+
+func typeNodeMayMatchPropertyName(typeNode *ast.Node, target string, depth int) bool {
+	if depth > 8 || typeNode == nil {
+		return true
+	}
+	for typeNode != nil && typeNode.Kind == ast.KindParenthesizedType {
+		typeNode = typeNode.AsParenthesizedTypeNode().Type
+	}
+	if typeNode == nil {
+		return true
+	}
+	switch typeNode.Kind {
+	case ast.KindStringKeyword:
+		return true
+	case ast.KindNumberKeyword, ast.KindSymbolKeyword, ast.KindNeverKeyword,
+		ast.KindBooleanKeyword, ast.KindBigIntKeyword, ast.KindVoidKeyword,
+		ast.KindUndefinedKeyword, ast.KindNullKeyword:
+		return false
+	case ast.KindLiteralType:
+		lit := typeNode.AsLiteralTypeNode()
+		if lit == nil || lit.Literal == nil {
+			return false
+		}
+		if s, ok := internalUtils.GetStaticStringLiteralValue(lit.Literal); ok {
+			return s == target
+		}
+		return false
+	case ast.KindUnionType:
+		ut := typeNode.AsUnionTypeNode()
+		if ut == nil || ut.Types == nil {
+			return false
+		}
+		for _, member := range ut.Types.Nodes {
+			if typeNodeMayMatchPropertyName(member, target, depth+1) {
+				return true
+			}
+		}
+		return false
+	case ast.KindTemplateLiteralType:
+		tlt := typeNode.AsTemplateLiteralTypeNode()
+		if tlt == nil || tlt.Head == nil {
+			return true
+		}
+		head := tlt.Head.Text()
+		if !strings.HasPrefix(target, head) {
+			return false
+		}
+		rem := target[len(head):]
+		if tlt.TemplateSpans == nil || len(tlt.TemplateSpans.Nodes) == 0 {
+			return rem == ""
+		}
+		spans := tlt.TemplateSpans.Nodes
+		lastIdx := len(spans) - 1
+		for i, spanNode := range spans {
+			if spanNode == nil || spanNode.Kind != ast.KindTemplateLiteralTypeSpan {
+				return true
+			}
+			span := spanNode.AsTemplateLiteralTypeSpan()
+			if span == nil || span.Literal == nil {
+				return true
+			}
+			lit := span.Literal.Text()
+			if i == lastIdx {
+				return strings.HasSuffix(rem, lit)
+			}
+			if lit == "" {
+				continue
+			}
+			idx := strings.Index(rem, lit)
+			if idx < 0 {
+				return false
+			}
+			rem = rem[idx+len(lit):]
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func isCallableInterfaceAugmented(iface *ast.InterfaceDeclaration) bool {
+	if iface == nil {
+		return false
+	}
+	if iface.HeritageClauses != nil && len(iface.HeritageClauses.Nodes) > 0 {
+		return true
+	}
+	if iface.Members != nil {
+		for _, m := range iface.Members.Nodes {
+			if m != nil && m.Kind == ast.KindCallSignature {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembers(
+	iface *ast.InterfaceDeclaration,
+	markAll func(),
+	ensureProps func() map[string]bool,
+) {
+	if iface == nil {
+		return
+	}
+	if iface.HeritageClauses != nil && len(iface.HeritageClauses.Nodes) > 0 {
+		markAll()
+		return
+	}
+	if iface.Members == nil {
+		return
+	}
+	for _, m := range iface.Members.Nodes {
+		if m == nil {
+			continue
+		}
+		if m.Kind == ast.KindIndexSignature {
+			idxType := indexSignatureParamType(m)
+			for _, target := range ambientGlobalObjectTargetProps {
+				if typeNodeMayMatchPropertyName(idxType, target, 0) {
+					ensureProps()[target] = true
+				}
+			}
+			continue
+		}
+		prop, isStatic, isUnknownDynamic := r.evalInterfaceMemberName(m.Name())
+		if isUnknownDynamic {
+			markAll()
+			return
+		}
+		if isStatic && (isTestName(prop) || isHookName(prop) || prop == "Promise" || prop == "expect") {
+			ensureProps()[prop] = true
+		}
+	}
+}
+
 func (r *AsyncAssertionResolver) recordAmbientGlobalInterface(stmt *ast.Node) {
 	if stmt == nil || stmt.Kind != ast.KindInterfaceDeclaration {
 		return
@@ -451,6 +620,16 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalInterface(stmt *ast.Node) {
 					r.sourceOnlyAmbientPromiseCtor = true
 					return
 				}
+				if m.Kind == ast.KindIndexSignature {
+					idxType := indexSignatureParamType(m)
+					for _, method := range ambientPromiseStaticTargetMethods {
+						if typeNodeMayMatchPropertyName(idxType, method, 0) {
+							r.sourceOnlyAmbientPromiseCtor = true
+							return
+						}
+					}
+					continue
+				}
 				prop, isStatic, isUnknownDynamic := r.evalInterfaceMemberName(m.Name())
 				if isUnknownDynamic || (isStatic && isStandardPromiseStaticMethod(prop)) {
 					r.sourceOnlyAmbientPromiseCtor = true
@@ -468,6 +647,18 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalInterface(stmt *ast.Node) {
 				if m == nil {
 					continue
 				}
+				if m.Kind == ast.KindIndexSignature {
+					idxType := indexSignatureParamType(m)
+					for _, method := range ambientPromiseInstanceTargetMethods {
+						if typeNodeMayMatchPropertyName(idxType, method, 0) {
+							if r.sourceOnlyAmbientPromiseMethods == nil {
+								r.sourceOnlyAmbientPromiseMethods = map[string]bool{}
+							}
+							r.sourceOnlyAmbientPromiseMethods[method] = true
+						}
+					}
+					continue
+				}
 				prop, isStatic, isUnknownDynamic := r.evalInterfaceMemberName(m.Name())
 				if isUnknownDynamic {
 					r.sourceOnlyAmbientPromiseAllMethods = true
@@ -481,52 +672,39 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalInterface(stmt *ast.Node) {
 				}
 			}
 		}
-	case "Window":
-		if hasHeritage {
-			r.sourceOnlyAmbientWindowAll = true
-			return
-		}
-		if iface.Members != nil {
-			for _, m := range iface.Members.Nodes {
-				if m == nil {
-					continue
+	case "Window", "WindowOrWorkerGlobalScope":
+		r.recordAmbientGlobalObjInterfaceMembers(
+			iface,
+			func() { r.sourceOnlyAmbientWindowAll = true },
+			func() map[string]bool {
+				if r.sourceOnlyAmbientWindowProps == nil {
+					r.sourceOnlyAmbientWindowProps = map[string]bool{}
 				}
-				prop, isStatic, isUnknownDynamic := r.evalInterfaceMemberName(m.Name())
-				if isUnknownDynamic {
-					r.sourceOnlyAmbientWindowAll = true
-					return
+				return r.sourceOnlyAmbientWindowProps
+			},
+		)
+	case "WorkerGlobalScope", "DedicatedWorkerGlobalScope", "SharedWorkerGlobalScope", "ServiceWorkerGlobalScope":
+		r.recordAmbientGlobalObjInterfaceMembers(
+			iface,
+			func() { r.sourceOnlyAmbientWorkerAll = true },
+			func() map[string]bool {
+				if r.sourceOnlyAmbientWorkerProps == nil {
+					r.sourceOnlyAmbientWorkerProps = map[string]bool{}
 				}
-				if isStatic && (isTestName(prop) || isHookName(prop) || prop == "Promise" || prop == "expect") {
-					if r.sourceOnlyAmbientWindowProps == nil {
-						r.sourceOnlyAmbientWindowProps = map[string]bool{}
-					}
-					r.sourceOnlyAmbientWindowProps[prop] = true
-				}
-			}
-		}
+				return r.sourceOnlyAmbientWorkerProps
+			},
+		)
 	case "Global", "GlobalThis":
-		if hasHeritage {
-			r.sourceOnlyAmbientGlobalObjAll = true
-			return
-		}
-		if iface.Members != nil {
-			for _, m := range iface.Members.Nodes {
-				if m == nil {
-					continue
+		r.recordAmbientGlobalObjInterfaceMembers(
+			iface,
+			func() { r.sourceOnlyAmbientGlobalObjAll = true },
+			func() map[string]bool {
+				if r.sourceOnlyAmbientGlobalObjProps == nil {
+					r.sourceOnlyAmbientGlobalObjProps = map[string]bool{}
 				}
-				prop, isStatic, isUnknownDynamic := r.evalInterfaceMemberName(m.Name())
-				if isUnknownDynamic {
-					r.sourceOnlyAmbientGlobalObjAll = true
-					return
-				}
-				if isStatic && (isTestName(prop) || isHookName(prop) || prop == "Promise" || prop == "expect") {
-					if r.sourceOnlyAmbientGlobalObjProps == nil {
-						r.sourceOnlyAmbientGlobalObjProps = map[string]bool{}
-					}
-					r.sourceOnlyAmbientGlobalObjProps[prop] = true
-				}
-			}
-		}
+				return r.sourceOnlyAmbientGlobalObjProps
+			},
+		)
 	case "ImportMeta":
 		if hasHeritage {
 			r.sourceOnlyAmbientImportMetaRstest = true
@@ -537,12 +715,160 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalInterface(stmt *ast.Node) {
 				if m == nil {
 					continue
 				}
+				if m.Kind == ast.KindIndexSignature {
+					if typeNodeMayMatchPropertyName(indexSignatureParamType(m), "rstest", 0) {
+						r.sourceOnlyAmbientImportMetaRstest = true
+						return
+					}
+					continue
+				}
 				prop, isStatic, isUnknownDynamic := r.evalInterfaceMemberName(m.Name())
 				if isUnknownDynamic || (isStatic && prop == "rstest") {
 					r.sourceOnlyAmbientImportMetaRstest = true
 					return
 				}
 			}
+		}
+	case "NodeRequire":
+		if isCallableInterfaceAugmented(iface) {
+			r.sourceOnlyAmbientRequireType = true
+		}
+	}
+}
+
+func (r *AsyncAssertionResolver) isJestItInterfaceAugmented(iface *ast.InterfaceDeclaration) bool {
+	if iface == nil {
+		return false
+	}
+	if isCallableInterfaceAugmented(iface) {
+		return true
+	}
+	if iface.Members == nil {
+		return false
+	}
+	for _, m := range iface.Members.Nodes {
+		if m == nil {
+			continue
+		}
+		if m.Kind == ast.KindIndexSignature {
+			idxType := indexSignatureParamType(m)
+			for _, modName := range ambientTestModifierNames {
+				if typeNodeMayMatchPropertyName(idxType, modName, 0) {
+					return true
+				}
+			}
+			continue
+		}
+		prop, isStatic, isUnknownDynamic := r.evalInterfaceMemberName(m.Name())
+		if isUnknownDynamic {
+			return true
+		}
+		if isStatic {
+			for _, modName := range ambientTestModifierNames {
+				if prop == modName {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (r *AsyncAssertionResolver) recordAmbientGlobalNamespace(stmt *ast.Node, ensureGlobals func() map[string]bool) {
+	if stmt == nil || stmt.Kind != ast.KindModuleDeclaration {
+		return
+	}
+	name := stmt.Name()
+	if name == nil || name.Kind != ast.KindIdentifier {
+		return
+	}
+	nsName := name.AsIdentifier().Text
+	mod := stmt.AsModuleDeclaration()
+	var blockStmts []*ast.Node
+	if mod != nil && mod.Body != nil && mod.Body.Kind == ast.KindModuleBlock {
+		if mb := mod.Body.AsModuleBlock(); mb != nil && mb.Statements != nil {
+			blockStmts = mb.Statements.Nodes
+		}
+	}
+	switch nsName {
+	case "window":
+		if ast.GetModuleInstanceState(stmt) == ast.ModuleInstanceStateInstantiated && len(blockStmts) > 0 {
+			if r.sourceOnlyAmbientWindowProps == nil {
+				r.sourceOnlyAmbientWindowProps = map[string]bool{}
+			}
+			r.recordNamespaceValueMembers(blockStmts, r.sourceOnlyAmbientWindowProps)
+		}
+	case "globalThis", "global", "self":
+		if ast.GetModuleInstanceState(stmt) == ast.ModuleInstanceStateInstantiated && len(blockStmts) > 0 {
+			if r.sourceOnlyAmbientGlobalObjProps == nil {
+				r.sourceOnlyAmbientGlobalObjProps = map[string]bool{}
+			}
+			r.recordNamespaceValueMembers(blockStmts, r.sourceOnlyAmbientGlobalObjProps)
+		}
+	case "NodeJS":
+		// Type-only namespace augmentations (`NodeJS.Require`, `NodeJS.Global`)
+		// affect `createRequire` / `require` and `global` even when non-instantiated.
+		for _, child := range blockStmts {
+			if child == nil || child.Kind != ast.KindInterfaceDeclaration {
+				continue
+			}
+			cName := child.Name()
+			if cName == nil || cName.Kind != ast.KindIdentifier {
+				continue
+			}
+			switch cName.AsIdentifier().Text {
+			case "Require":
+				if isCallableInterfaceAugmented(child.AsInterfaceDeclaration()) {
+					r.sourceOnlyAmbientRequireType = true
+				}
+			case "Global":
+				r.recordAmbientGlobalInterface(child)
+			}
+		}
+	case "jest":
+		// Type-only `@types/jest` namespace augmentations (`jest.It`, `jest.Lifecycle`)
+		// affect bare global `test`/`it`/hooks without blocking `jest.Matchers<R>`.
+		for _, child := range blockStmts {
+			if child == nil || child.Kind != ast.KindInterfaceDeclaration {
+				continue
+			}
+			cName := child.Name()
+			if cName == nil || cName.Kind != ast.KindIdentifier {
+				continue
+			}
+			switch cName.AsIdentifier().Text {
+			case "It", "ItBase", "ItConcurrent", "ItConcurrentBase", "ItConcurrentExtended", "ItOnly":
+				if r.isJestItInterfaceAugmented(child.AsInterfaceDeclaration()) {
+					out := ensureGlobals()
+					out["test"] = true
+					out["it"] = true
+					out["fit"] = true
+					out["xit"] = true
+				}
+			case "Each":
+				if isCallableInterfaceAugmented(child.AsInterfaceDeclaration()) {
+					out := ensureGlobals()
+					out["test"] = true
+					out["it"] = true
+					out["fit"] = true
+					out["xit"] = true
+				}
+			case "Lifecycle":
+				if isCallableInterfaceAugmented(child.AsInterfaceDeclaration()) {
+					out := ensureGlobals()
+					out["beforeEach"] = true
+					out["afterEach"] = true
+					out["beforeAll"] = true
+					out["afterAll"] = true
+				}
+			}
+		}
+		if ast.GetModuleInstanceState(stmt) == ast.ModuleInstanceStateInstantiated {
+			ensureGlobals()[nsName] = true
+		}
+	default:
+		if ast.GetModuleInstanceState(stmt) == ast.ModuleInstanceStateInstantiated {
+			ensureGlobals()[nsName] = true
 		}
 	}
 }
@@ -567,30 +893,7 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalStatements(stmts []*ast.Node
 				}
 			}
 		case ast.KindModuleDeclaration:
-			if ast.GetModuleInstanceState(stmt) == ast.ModuleInstanceStateInstantiated {
-				if name := stmt.Name(); name != nil && name.Kind == ast.KindIdentifier {
-					nsName := name.AsIdentifier().Text
-					mod := stmt.AsModuleDeclaration()
-					if (nsName == "window" || nsName == "globalThis" || nsName == "global" || nsName == "self") &&
-						mod != nil && mod.Body != nil && mod.Body.Kind == ast.KindModuleBlock {
-						if mb := mod.Body.AsModuleBlock(); mb != nil && mb.Statements != nil {
-							if nsName == "window" {
-								if r.sourceOnlyAmbientWindowProps == nil {
-									r.sourceOnlyAmbientWindowProps = map[string]bool{}
-								}
-								r.recordNamespaceValueMembers(mb.Statements.Nodes, r.sourceOnlyAmbientWindowProps)
-							} else {
-								if r.sourceOnlyAmbientGlobalObjProps == nil {
-									r.sourceOnlyAmbientGlobalObjProps = map[string]bool{}
-								}
-								r.recordNamespaceValueMembers(mb.Statements.Nodes, r.sourceOnlyAmbientGlobalObjProps)
-							}
-						}
-					} else {
-						ensureGlobals()[nsName] = true
-					}
-				}
-			}
+			r.recordAmbientGlobalNamespace(stmt, ensureGlobals)
 		case ast.KindInterfaceDeclaration:
 			r.recordAmbientGlobalInterface(stmt)
 		}
@@ -725,13 +1028,17 @@ func isRelevantAugmentedModuleInterfaceMember(spec, prop string) bool {
 	return false
 }
 
-func recordHoistedScriptVars(node *ast.Node, out map[string]bool) {
+func recordHoistedScriptVars(node *ast.Node, out map[string]bool, isStrict bool) {
 	if node == nil || ast.IsTypeNode(node) {
 		return
 	}
 	if node.Kind == ast.KindFunctionDeclaration {
-		if name := node.Name(); name != nil && name.Kind == ast.KindIdentifier {
-			out[name.AsIdentifier().Text] = true
+		// In strict-mode scripts, block-level function declarations are scoped
+		// to their enclosing block rather than hoisted to the global object.
+		if !isStrict {
+			if name := node.Name(); name != nil && name.Kind == ast.KindIdentifier {
+				out[name.AsIdentifier().Text] = true
+			}
 		}
 		return
 	}
@@ -750,7 +1057,7 @@ func recordHoistedScriptVars(node *ast.Node, out map[string]bool) {
 		return
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		recordHoistedScriptVars(child, out)
+		recordHoistedScriptVars(child, out, isStrict)
 		return false
 	})
 }
@@ -771,6 +1078,7 @@ func (r *AsyncAssertionResolver) ensureSourceOnlyAmbientScan() {
 	}
 	isModule := ast.IsExternalModule(r.sourceFile)
 	if !isModule {
+		isStrictScript := internalUtils.HasUseStrictDirective(r.sourceFile.AsNode())
 		for _, stmt := range r.sourceFile.Statements.Nodes {
 			if stmt == nil {
 				continue
@@ -800,18 +1108,11 @@ func (r *AsyncAssertionResolver) ensureSourceOnlyAmbientScan() {
 					}
 				}
 			case ast.KindModuleDeclaration:
-				if ast.GetModuleInstanceState(stmt) == ast.ModuleInstanceStateInstantiated {
-					if name := stmt.Name(); name != nil && name.Kind == ast.KindIdentifier {
-						nsName := name.AsIdentifier().Text
-						if nsName != "window" && nsName != "globalThis" && nsName != "global" && nsName != "self" {
-							ensureGlobals()[nsName] = true
-						}
-					}
-				}
+				r.recordAmbientGlobalNamespace(stmt, ensureGlobals)
 			case ast.KindInterfaceDeclaration:
 				r.recordAmbientGlobalInterface(stmt)
 			default:
-				recordHoistedScriptVars(stmt, ensureGlobals())
+				recordHoistedScriptVars(stmt, ensureGlobals(), isStrictScript)
 			}
 		}
 	}
@@ -826,23 +1127,6 @@ func (r *AsyncAssertionResolver) ensureSourceOnlyAmbientScan() {
 		if ast.IsGlobalScopeAugmentation(stmt) && mod.Body != nil && mod.Body.Kind == ast.KindModuleBlock {
 			if mb := mod.Body.AsModuleBlock(); mb != nil && mb.Statements != nil {
 				r.recordAmbientGlobalStatements(mb.Statements.Nodes, ensureGlobals)
-			}
-		}
-		if !isModule && mod.Name() != nil && mod.Name().Kind == ast.KindIdentifier &&
-			mod.Body != nil && mod.Body.Kind == ast.KindModuleBlock {
-			if mb := mod.Body.AsModuleBlock(); mb != nil && mb.Statements != nil {
-				switch mod.Name().AsIdentifier().Text {
-				case "window":
-					if r.sourceOnlyAmbientWindowProps == nil {
-						r.sourceOnlyAmbientWindowProps = map[string]bool{}
-					}
-					r.recordNamespaceValueMembers(mb.Statements.Nodes, r.sourceOnlyAmbientWindowProps)
-				case "globalThis", "global", "self":
-					if r.sourceOnlyAmbientGlobalObjProps == nil {
-						r.sourceOnlyAmbientGlobalObjProps = map[string]bool{}
-					}
-					r.recordNamespaceValueMembers(mb.Statements.Nodes, r.sourceOnlyAmbientGlobalObjProps)
-				}
 			}
 		}
 		if mod.Name() != nil && mod.Name().Kind == ast.KindStringLiteral {
@@ -880,6 +1164,14 @@ func (r *AsyncAssertionResolver) isSourceOnlyAmbientWindowProp(name string) bool
 	return r.sourceOnlyAmbientWindowAll || r.sourceOnlyAmbientWindowProps[name]
 }
 
+func (r *AsyncAssertionResolver) isSourceOnlyAmbientWorkerProp(name string) bool {
+	if r == nil || r.typeChecker != nil {
+		return false
+	}
+	r.ensureSourceOnlyAmbientScan()
+	return r.sourceOnlyAmbientWorkerAll || r.sourceOnlyAmbientWorkerProps[name]
+}
+
 func (r *AsyncAssertionResolver) isSourceOnlyAmbientGlobalObjProp(name string) bool {
 	if r == nil || r.typeChecker != nil {
 		return false
@@ -892,12 +1184,26 @@ func (r *AsyncAssertionResolver) isGlobalObjectPropAugmented(objName, prop strin
 	if r.isSourceOnlyAmbientGlobal(prop) {
 		return true
 	}
-	// In lib.dom.d.ts, both `window` and `self` have type `Window & typeof globalThis`,
-	// so augmentations to either `Window` or `Global`/`GlobalThis`/`globalThis` affect both.
-	if objName == "window" || objName == "self" {
+	// In DOM libs `window` and `self` have type `Window & typeof globalThis`;
+	// in WebWorker libs `self` has type `WorkerGlobalScope & typeof globalThis`.
+	switch objName {
+	case "window":
 		return r.isSourceOnlyAmbientWindowProp(prop) || r.isSourceOnlyAmbientGlobalObjProp(prop)
+	case "self":
+		return r.isSourceOnlyAmbientWindowProp(prop) ||
+			r.isSourceOnlyAmbientWorkerProp(prop) ||
+			r.isSourceOnlyAmbientGlobalObjProp(prop)
+	default:
+		return r.isSourceOnlyAmbientGlobalObjProp(prop)
 	}
-	return r.isSourceOnlyAmbientGlobalObjProp(prop)
+}
+
+func (r *AsyncAssertionResolver) isSourceOnlyAmbientRequireType() bool {
+	if r == nil || r.typeChecker != nil {
+		return false
+	}
+	r.ensureSourceOnlyAmbientScan()
+	return r.sourceOnlyAmbientRequireType
 }
 
 func (r *AsyncAssertionResolver) isSourceOnlyAmbientPromiseCtor() bool {
@@ -2047,6 +2353,9 @@ func (r *AsyncAssertionResolver) isSourceOnlySafeCreateRequireExpr(expr *ast.Nod
 }
 
 func (r *AsyncAssertionResolver) isSourceOnlySafeRequireSymbol(sym *ast.Symbol) bool {
+	if r.isSourceOnlyAmbientRequireType() {
+		return false
+	}
 	if sym == nil {
 		return !r.isSourceOnlyAmbientGlobal("require")
 	}
@@ -3696,21 +4005,7 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 		return false
 	}
 	if len(idxA) > 0 {
-		// Multiple non-primitive index signatures (e.g. overlapping template
-		// literal keys) intersect their matching value types in `indexInfos`
-		// order, so require ordered matching whenever any pattern index info
-		// is present.
-		const plainIndexKeyFlags = checker.TypeFlagsString | checker.TypeFlagsNumber | checker.TypeFlagsESSymbol
-		requireOrdered := false
-		if len(idxA) > 1 {
-			for _, ia := range idxA {
-				if ia == nil || ia.KeyType() == nil || ia.KeyType().Flags()&plainIndexKeyFlags == 0 {
-					requireOrdered = true
-					break
-				}
-			}
-		}
-		if requireOrdered {
+		if len(idxA) > 16 {
 			for i, ia := range idxA {
 				ib := idxB[i]
 				if ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() ||
@@ -3718,27 +4013,83 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 					return false
 				}
 			}
-		} else {
-			used := make([]bool, len(idxB))
-			for _, ia := range idxA {
-				matched := false
-				for j, ib := range idxB {
-					if used[j] || ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() {
-						continue
-					}
-					if c.equalTypes(ia.KeyType(), ib.KeyType()) && c.equalTypes(ia.ValueType(), ib.ValueType()) {
-						used[j] = true
-						matched = true
-						break
-					}
+			return true
+		}
+		used := make([]bool, len(idxB))
+		matchIdx := make([]int, len(idxA))
+		for i, ia := range idxA {
+			matched := false
+			for j, ib := range idxB {
+				if used[j] || ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() {
+					continue
 				}
-				if !matched {
-					return false
+				if c.equalTypes(ia.KeyType(), ib.KeyType()) && c.equalTypes(ia.ValueType(), ib.ValueType()) {
+					used[j] = true
+					matchIdx[i] = j
+					matched = true
+					break
 				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		// Reordering two index signatures is only observable when their key
+		// domains can overlap AND intersecting their value types is order-sensitive.
+		for i := range idxA {
+			for j := i + 1; j < len(idxA); j++ {
+				if matchIdx[i] < matchIdx[j] {
+					continue
+				}
+				if !indexKeyTypesMayOverlap(idxA[i].KeyType(), idxA[j].KeyType()) {
+					continue
+				}
+				if indexValueTypesCommute(c, idxA[i].ValueType(), idxA[j].ValueType()) {
+					continue
+				}
+				return false
 			}
 		}
 	}
 	return true
+}
+
+func indexKeyTypesMayOverlap(k1 *checker.Type, k2 *checker.Type) bool {
+	if k1 == nil || k2 == nil {
+		return true
+	}
+	// In TypeScript / tsgo (`findApplicableIndexInfo`), only the plain `string`
+	// index signature is segregated from `applicableInfos`; every non-`string`
+	// index signature (`number`, `symbol`, template literals) is appended in
+	// `indexInfos` order and simultaneously matches `any`/`never` keys.
+	if k1.Flags()&checker.TypeFlagsString != 0 || k2.Flags()&checker.TypeFlagsString != 0 {
+		return false
+	}
+	return true
+}
+
+func isSimplePrimitiveOrLiteralType(t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	const primitiveFlags = checker.TypeFlagsStringLike |
+		checker.TypeFlagsNumberLike |
+		checker.TypeFlagsBooleanLike |
+		checker.TypeFlagsBigIntLike |
+		checker.TypeFlagsESSymbolLike |
+		checker.TypeFlagsVoid |
+		checker.TypeFlagsUndefined |
+		checker.TypeFlagsNull |
+		checker.TypeFlagsNever |
+		checker.TypeFlagsUnknown
+	return t.Flags() != 0 && t.Flags()&^primitiveFlags == 0
+}
+
+func indexValueTypesCommute(c *observableTypeComparator, v1 *checker.Type, v2 *checker.Type) bool {
+	if v1 == v2 || c.equalTypes(v1, v2) {
+		return true
+	}
+	return isSimplePrimitiveOrLiteralType(v1) && isSimplePrimitiveOrLiteralType(v2)
 }
 
 func (c *observableTypeComparator) equalSetsUnordered(aList []*checker.Type, bList []*checker.Type) bool {

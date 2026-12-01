@@ -2217,6 +2217,39 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Overlapping template-literal index signatures on plain object types are also order-sensitive when values do not commute.
+			{
+				Code: "type ReadNumber = (key: string) => number; type ReadString = (key: string) => string; interface A { [key: `app_${string}`]: ReadNumber; [key: `${string}_api`]: ReadString; } interface B { [key: `${string}_api`]: ReadString; [key: `app_${string}`]: ReadNumber; } declare function test(title: \"works\", cb?: (() => Promise<void>) | null): A; declare function test(title: \"works\", cb?: (() => void) | null): B; function getTitle(): \"works\" { return \"works\"; } const holder = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const value: string = holder.app_foo_api(\"key\"); void value;",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Non-string index signatures with identical/primitive value types (e.g.
+			// `http:${string}: number` and `db:${string}: number`) remain observably
+			// identical regardless of declaration order.
+			{
+				Code: "interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; test(\"commutative template index signatures\", () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Output: []string{
+					"interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; test(\"commutative template index signatures\", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Any pair of non-string index signatures with non-commutative callable value types
+			// is observable under `never`/`any` indexing (even with disjoint prefixes or symbol/number keys).
+			{
+				Code: "type ReadNumber = (key: string) => number; type ReadString = (key: string) => string; interface A { [key: `http:${string}`]: ReadNumber; [key: `db:${string}`]: ReadString; } interface B { [key: `db:${string}`]: ReadString; [key: `http:${string}`]: ReadNumber; } declare function test(title: \"works\", cb: () => Promise<void>): A; declare function test(title: \"works\", cb: () => void): B; const holder = test(\"works\", () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const r: ReturnType<(typeof holder)[never]> = 1; void r;",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "type ReadNumber = (key: string) => number; type ReadString = (key: string) => string; interface A { [key: symbol]: ReadNumber; [key: number]: ReadString; } interface B { [key: number]: ReadString; [key: symbol]: ReadNumber; } declare function test(title: \"works\", cb: () => Promise<void>): A; declare function test(title: \"works\", cb: () => void): B; const holder = test(\"works\", () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const r: ReturnType<(typeof holder)[never]> = 1; void r;",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 			// Pure data intersections with no call/construct signatures are commutative
 			// (`Data & Info` and `Info & Data` are observably identical).
 			{
@@ -3427,6 +3460,84 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 		{
 			name:         "jest-source-only-narrowed-create-require-alias-rejected.ts",
 			code:         `import { createRequire } from 'node:module'; type StrictRequire = (id: '@jest/globals') => { test(title: string, cb: () => Promise<void>): number; test(title: string, cb: () => void): string; expect: any }; const makeReq: (url: string) => StrictRequire = createRequire; const require = makeReq(import.meta.url); const { test, expect } = require('@jest/globals'); const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-nodejs-require-overload-create-require-url.ts",
+			code:         `import { createRequire } from 'node:module'; import { expect } from '@jest/globals'; declare global { namespace NodeJS { interface Require { (id: '@jest/globals'): { test(title: string, cb: () => undefined): void } } } } const require = createRequire(import.meta.url); const { test } = require('@jest/globals'); test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-nodejs-require-overload-create-require-filename.ts",
+			code:         `import { createRequire } from 'node:module'; import { expect } from '@jest/globals'; declare global { namespace NodeJS { interface Require { (id: '@jest/globals'): { test(title: string, cb: () => undefined): void } } } } const require = createRequire(__filename); const { test } = require('@jest/globals'); test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-nodejs-require-non-callable-prop-still-fixes.ts",
+			code:         `import { createRequire } from 'node:module'; import { expect } from '@jest/globals'; declare global { namespace NodeJS { interface Require { readonly custom?: number } } } const require = createRequire(import.meta.url); const { test } = require('@jest/globals'); test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-window-index-signature-matching-test-window.ts",
+			code:         "import { expect } from '@jest/globals'; declare global { interface Window { [key: `test${string}`]: { (t: string, cb: () => Promise<void>): number; (t: string, cb: () => void): string } } } const result = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;",
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-window-index-signature-matching-test-self.ts",
+			code:         "import { expect } from '@jest/globals'; declare global { interface Window { [key: `test${string}`]: { (t: string, cb: () => Promise<void>): number; (t: string, cb: () => void): string } } } const result = self.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;",
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-window-index-signature-matching-test-does-not-block-bare-test.ts",
+			code:         "import { expect } from '@jest/globals'; declare global { interface Window { [key: `test${string}`]: { (t: string, cb: () => Promise<void>): number; (t: string, cb: () => void): string } } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-declare-global-jest-it-overload.ts",
+			code:         `export {}; declare global { namespace jest { interface It { (title: string, cb: () => Promise<void>): number; (title: string, cb: () => void): string } } } const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-declare-global-jest-each-overload.ts",
+			code:         `export {}; declare global { namespace jest { interface Each { (cases: readonly number[]): { (title: string, cb: () => Promise<void>): number; (title: string, cb: () => void): string } } } } const result = test.each([1])('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-declare-global-jest-matchers-still-fixes.ts",
+			code:         `export {}; declare global { namespace jest { interface Matchers<R> { toBeWithinRange(a: number, b: number): R } } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-worker-global-scope-self-test-overload.ts",
+			code:         `export {}; declare global { interface WorkerGlobalScope { test(t: string, cb: () => Promise<void>): number; test(t: string, cb: () => void): string } } const result = self.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-worker-global-scope-does-not-block-bare-test.ts",
+			code:         `export {}; declare global { interface WorkerGlobalScope { test(t: string, cb: () => Promise<void>): number; test(t: string, cb: () => void): string } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-strict-script-block-function-does-not-block-outer-test.ts",
+			code:         `"use strict"; { function test() {} } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-strict-script-block-function-still-blocks-inner-test.ts",
+			code:         `"use strict"; { function test(t: string, cb: () => void) { cb(); } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},

@@ -1076,6 +1076,15 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: "interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; test(\"disjoint template index signatures\", () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Output: []string{
+					"interface A { [key: `http:${string}`]: number; [key: `db:${string}`]: number; } interface B { [key: `db:${string}`]: number; [key: `http:${string}`]: number; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; test(\"disjoint template index signatures\", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
 				Output: []string{
 					`type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
@@ -1909,6 +1918,42 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `import mod, { expect } from '@rstest/core'; declare module '@rstest/core' { export default class DefaultApi { static test(title: string, cb: () => Promise<void>): number; static test(title: string, cb: () => void): string; } } const result = mod.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-nodejs-require-overload-create-require-url.ts",
+			code:         `import { createRequire } from 'node:module'; import { expect } from '@rstest/core'; declare global { namespace NodeJS { interface Require { (id: '@rstest/core'): { test(title: string, cb: () => undefined): void } } } } const require = createRequire(import.meta.url); const { test } = require('@rstest/core'); test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-nodejs-require-overload-create-require-filename.ts",
+			code:         `import { createRequire } from 'node:module'; import { expect } from '@rstest/core'; declare global { namespace NodeJS { interface Require { (id: '@rstest/core'): { test(title: string, cb: () => undefined): void } } } } const require = createRequire(__filename); const { test } = require('@rstest/core'); test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-import-meta-index-signature-matching-rstest.ts",
+			code:         "import { expect } from '@rstest/core'; declare global { interface ImportMeta { [key: `rstest${string}`]: { test(t: string, cb: () => Promise<void>): number; test(t: string, cb: () => void): string } } } const result = import.meta.rstest.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;",
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-import-meta-index-signature-unrelated-app-still-fixes.ts",
+			code:         "import { expect } from '@rstest/core'; declare global { interface ImportMeta { [key: `APP_${string}`]: string } } import.meta.rstest.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-worker-global-scope-self-test-overload.ts",
+			code:         `export {}; declare global { interface WorkerGlobalScope { test(t: string, cb: () => Promise<void>): number; test(t: string, cb: () => void): string } } const result = self.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-strict-script-block-function-does-not-block-outer-test.ts",
+			code:         `"use strict"; { function test() {} } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
