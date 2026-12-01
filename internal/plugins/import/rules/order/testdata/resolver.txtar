@@ -1,0 +1,31 @@
+-- package.json --
+{"name": "order-resolver-fixture", "private": true}
+-- tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "paths": {
+      "~assets/*": ["./assets/*"],
+      "@assets/*": ["./assets/*"],
+      "shadowed": ["./src/local.ts"]
+    },
+    "skipLibCheck": true
+  },
+  "include": ["src/**/*.ts"]
+}
+-- assets/icon.svg --
+<svg xmlns="http://www.w3.org/2000/svg"/>
+-- src/local.ts --
+export const local = 1;
+-- src/main.ts --
+export {};
+-- custom-modules/custom-mod.js --
+export const custom = 1;
+-- node_modules/shadowed.js --
+module.exports = 1;
+-- node_modules/pkg/package.json --
+{"name": "pkg", "main": "index.js"}
+-- node_modules/pkg/dist/reset.css --
+body { margin: 0; }

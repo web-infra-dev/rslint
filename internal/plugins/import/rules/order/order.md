@@ -193,10 +193,11 @@ together. Only meaningful with `"always-and-inside-groups"` newline modes.
 | `import/internal-regex` | Specifier matching this regex classifies as `internal`. |
 | `import/core-modules` | Extra names treated as `builtin`. |
 | `import/external-module-folders` | Paths under these folders classify as `external` (default `["node_modules"]`), including hoisted dependencies and installed symbolic links. Other resolved paths, including aliases to sibling workspace packages, classify as `internal`. An explicit `[]` disables the folder check; `""` denotes the package root. |
+| `import/resolver` / `import/resolve` | Controls module resolution for group classification. Without resolver settings, imports resolve through the TypeScript project first and fall back to Node-style lookup and non-TypeScript assets via `tsconfig.json` `paths` (matching `eslint-import-resolver-typescript`). The legacy `import/resolve` setting supplies Node options and selects only the `node` resolver when `import/resolver` is absent. |
 
-Exact Node.js builtin specifiers take precedence over TypeScript filesystem
-resolution. Non-exact builtin subpath specifiers and names from
-`import/core-modules` remain resolution-sensitive.
+Exact Node.js builtin specifiers and exact package names in
+`import/core-modules` take precedence over filesystem and TypeScript `paths`
+resolution. Non-exact subpath specifiers remain resolution-sensitive.
 
 ## Differences from ESLint
 
@@ -204,10 +205,19 @@ The configuration matches eslint-plugin-import 2.32.0. Ordering and workspace
 classification also incorporate fixes from upstream main at `a60d7154`.
 Remaining differences include:
 
-- **Aliases and workspace packages may be grouped differently.** Rslint can
-  classify an import as `internal` where ESLint says `external`, or vice versa.
-- **Custom resolver settings are ignored.** Imports known only through
-  `settings["import/resolver"]` may be grouped and ordered differently.
+- **Aliases and workspace packages may be grouped differently.** Without
+  resolver settings, rslint resolves TypeScript modules and `tsconfig.json`
+  `paths` (whereas upstream defaults to `node` only; set
+  `'import/resolver': 'node'` to keep that behavior), and aliases to sibling
+  workspace packages classify as `internal`.
+- **Supported resolvers are `node` and `typescript`** (also accepted as
+  `eslint-import-resolver-node` and `eslint-import-resolver-typescript`). Native
+  rules cannot execute custom JavaScript resolvers such as `webpack`, which
+  report a resolver error when invoked. Multiple resolvers configured in an
+  object are tried alphabetically; use an array such as `["typescript", "node"]`
+  to control order. Use `typescript` with matching `tsconfig.json` `paths` for
+  aliases. Options inside a `typescript` resolver entry such as `project` do not
+  select a tsconfig; use `languageOptions.parserOptions.project` instead.
 - **Flow `import typeof` is a parse error.** Rslint produces no `import/order`
   diagnostic for that file.
 - **Parser recovery for invalid TypeScript can differ.** For example,
