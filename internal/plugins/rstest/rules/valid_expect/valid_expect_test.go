@@ -1025,6 +1025,36 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: `interface Task<Tag> extends PromiseLike<number> {} declare function read(): Task<"ready">; declare function test<T>(title: string, cb: () => Task<T>): T; const inferred = test("works", () => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); const result: "ready" = inferred; void result;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Ticket<T> { id: number } declare function test(title: "works", cb: () => Promise<void>): Ticket<"async">; declare function test(title: "works", cb: () => void): Ticket<"sync">; declare function tagOf<T>(ticket: Ticket<T>): T; function getTitle(): "works" { return "works"; } const receipt = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const tag = tagOf(receipt); const expected: "sync" = tag; void expected;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Ready { then(cb?: (() => Promise<void>) | null): Promise<void>; then(cb?: (() => void) | null): Promise<void>; } const Native: { resolve(v: number): Ready } = Promise; test("nullable handler overload", async () => { await Native.resolve(1).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`interface Ready { then(cb?: (() => Promise<void>) | null): Promise<void>; then(cb?: (() => void) | null): Promise<void>; } const Native: { resolve(v: number): Ready } = Promise; test("nullable handler overload", async () => { await Native.resolve(1).then(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function check(): PromiseLike<boolean>; interface Ready { then(cb: () => Promise<boolean>): Promise<boolean>; then(cb: () => boolean | PromiseLike<boolean>): Promise<boolean>; } const Native: { resolve(v: number): Ready } = Promise; test("boolean union result overload", async () => { await Native.resolve(1).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return check(); }); });`,
+				Output: []string{
+					`declare function check(): PromiseLike<boolean>; interface Ready { then(cb: () => Promise<boolean>): Promise<boolean>; then(cb: () => boolean | PromiseLike<boolean>): Promise<boolean>; } const Native: { resolve(v: number): Ready } = Promise; test("boolean union result overload", async () => { await Native.resolve(1).then(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return check(); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally<T>(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("explicit type argument skips non-generic overload", async () => { const state: "ready" = await Native.resolve("ready").finally<void>(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
 				Output: []string{
 					`interface Ready { finally(cleanup: () => Promise<void>): Promise<string>; finally<T>(cleanup: () => void | object): Promise<"ready">; } const Native: { resolve(v: "ready"): Ready } = Promise; test("explicit type argument skips non-generic overload", async () => { const state: "ready" = await Native.resolve("ready").finally<void>(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); expect(state).toBe("ready"); });`,
@@ -1541,6 +1571,7 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 		options      []any
 		wantDiagSize int
 		wantHasFix   bool
+		wantOutput   string
 	}{
 		{
 			name:         "floating-promise-try-arg.ts",
@@ -1775,6 +1806,14 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
+		{
+			name:         "source-only-always-await-preserves-return.ts",
+			code:         `test("works", async () => { return expect(Promise.resolve(7)).resolves.to.equal(7); });`,
+			options:      []any{map[string]any{"alwaysAwait": true}},
+			wantDiagSize: 1,
+			wantHasFix:   true,
+			wantOutput:   `test("works", async () => { return await expect(Promise.resolve(7)).resolves.to.equal(7); });`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fileName := tspath.ResolvePath(root.Dir, tc.name)
@@ -1835,6 +1874,12 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 				}
 				if gotHasFix != tc.wantHasFix {
 					t.Fatalf("%s hasFix = %v; want %v", tc.name, gotHasFix, tc.wantHasFix)
+				}
+				if tc.wantOutput != "" {
+					output, _, applied := linter.ApplyRuleFixes(tc.code, diagnostics)
+					if !applied || output != tc.wantOutput {
+						t.Fatalf("%s output = %q; want %q", tc.name, output, tc.wantOutput)
+					}
 				}
 			}
 		})

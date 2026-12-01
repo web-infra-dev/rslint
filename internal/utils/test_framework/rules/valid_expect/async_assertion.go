@@ -134,6 +134,8 @@ type AsyncAssertionResolver struct {
 	singleSameFileValueCache       map[*ast.Symbol]*ast.Node
 	validAwaitedTypeCache          map[*checker.Type]bool
 	overloadTableCache             map[overloadTableKey]*overloadTable
+	typeSigTPsCache                map[*checker.Type]map[*checker.Type]struct{}
+	enclosingScopeTPsCache         map[*ast.Node]map[*checker.Type]struct{}
 }
 
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
@@ -2214,7 +2216,7 @@ func overloadSiblingParamsIdentical(
 		p2 := tc.GetTypeOfSymbol(resParams[j])
 		if p1 == nil || p2 == nil ||
 			isOptionalParamSymbol(sigParams[j]) != isOptionalParamSymbol(resParams[j]) ||
-			!checker.Checker_isTypeIdenticalTo(tc, p1, p2) {
+			!typesObservablyIdentical(tc, p1, p2) {
 			return false
 		}
 	}
@@ -2333,42 +2335,571 @@ func (r *AsyncAssertionResolver) resolvedSigStaysSubtypeAfterAsync(
 	return true
 }
 
-func typeSignaturesShareAnyTypeParam(tc *checker.Checker, t *checker.Type, targetTPs []*checker.Type) bool {
-	if t == nil || len(targetTPs) == 0 {
+func hasImplicitIndexSignature(tc *checker.Checker, t *checker.Type) bool {
+	if t == nil {
 		return false
 	}
-	checkType := func(part *checker.Type) bool {
-		if part == nil {
+	if t.Flags()&checker.TypeFlagsIntersection != 0 {
+		parts := t.Types()
+		if len(parts) == 0 {
 			return false
+		}
+		for _, part := range parts {
+			if !hasImplicitIndexSignature(tc, part) {
+				return false
+			}
+		}
+		return true
+	}
+	if sym := t.Symbol(); sym != nil &&
+		sym.Flags&(ast.SymbolFlagsObjectLiteral|ast.SymbolFlagsTypeLiteral|ast.SymbolFlagsEnum|ast.SymbolFlagsValueModule) != 0 &&
+		sym.Flags&ast.SymbolFlagsClass == 0 &&
+		len(internalUtils.GetCallSignatures(tc, t)) == 0 &&
+		len(tc.GetSignaturesOfType(t, checker.SignatureKindConstruct)) == 0 {
+		return true
+	}
+	return t.ObjectFlags()&(checker.ObjectFlagsJSLiteral|checker.ObjectFlagsObjectRestType) != 0
+}
+
+func signatureAccessibility(sig *checker.Signature) ast.ModifierFlags {
+	if sig == nil || sig.Declaration() == nil {
+		return 0
+	}
+	return sig.Declaration().ModifierFlags() & ast.ModifierFlagsNonPublicAccessibilityModifier
+}
+
+func signatureIsMethodLike(sig *checker.Signature) bool {
+	if sig == nil || sig.Declaration() == nil {
+		return false
+	}
+	switch sig.Declaration().Kind {
+	case ast.KindMethodDeclaration, ast.KindMethodSignature, ast.KindConstructor:
+		return true
+	}
+	return false
+}
+
+func isConcreteMappedType(tc *checker.Checker, t *checker.Type) bool {
+	if t == nil || t.ObjectFlags()&checker.ObjectFlagsMapped == 0 {
+		return false
+	}
+	constraint := checker.Checker_getConstraintTypeFromMappedType(tc, t)
+	if constraint == nil || checker.Checker_couldContainTypeVariables(tc)(constraint) {
+		return false
+	}
+	if nameType := checker.Checker_getNameTypeFromMappedType(tc, t); nameType != nil &&
+		checker.Checker_couldContainTypeVariables(tc)(nameType) {
+		return false
+	}
+	return true
+}
+
+func isGenericTypeAlias(tc *checker.Checker, alias *checker.TypeAlias) bool {
+	if alias == nil || alias.Symbol() == nil {
+		return false
+	}
+	return len(alias.TypeArguments()) > 0 ||
+		len(tc.GetLocalTypeParametersOfClassOrInterfaceOrTypeAlias(alias.Symbol())) > 0
+}
+
+type observableTypeComparator struct {
+	tc     *checker.Checker
+	active map[[2]*checker.Type]struct{}
+	steps  int
+}
+
+func (c *observableTypeComparator) equalTypes(a *checker.Type, b *checker.Type) bool {
+	if a == b {
+		return a != nil
+	}
+	if a == nil || b == nil || !checker.Checker_isTypeIdenticalTo(c.tc, a, b) {
+		return false
+	}
+	pair := [2]*checker.Type{a, b}
+	if _, seen := c.active[pair]; seen {
+		return true
+	}
+	c.steps++
+	if c.steps > 256 {
+		return false
+	}
+	if c.active == nil {
+		c.active = map[[2]*checker.Type]struct{}{}
+	}
+	c.active[pair] = struct{}{}
+	defer delete(c.active, pair)
+
+	// Generic type aliases carry observable type arguments (e.g. `type Box<T> = { id: number }`
+	// lets callers recover `T` via `tagOf<T>(x: Box<T>): T` even when `T` is phantom).
+	aliasA := a.Alias()
+	aliasB := b.Alias()
+	genA := isGenericTypeAlias(c.tc, aliasA)
+	genB := isGenericTypeAlias(c.tc, aliasB)
+	if genA != genB {
+		return false
+	}
+	if genA {
+		if aliasA.Symbol() != aliasB.Symbol() {
+			return false
+		}
+		argsA := aliasA.TypeArguments()
+		argsB := aliasB.TypeArguments()
+		if len(argsA) != len(argsB) {
+			return false
+		}
+		for i := range argsA {
+			if !c.equalTypes(argsA[i], argsB[i]) {
+				return false
+			}
+		}
+	}
+
+	if (a.Flags()|b.Flags())&checker.TypeFlagsInstantiable != 0 {
+		return false
+	}
+
+	unionA := a.Flags()&checker.TypeFlagsUnion != 0
+	unionB := b.Flags()&checker.TypeFlagsUnion != 0
+	if unionA != unionB {
+		return false
+	}
+	if unionA {
+		return c.equalSetsUnordered(a.Types(), b.Types())
+	}
+
+	interA := a.Flags()&checker.TypeFlagsIntersection != 0
+	interB := b.Flags()&checker.TypeFlagsIntersection != 0
+	if interA != interB {
+		return false
+	}
+	if interA {
+		return c.equalSlicesUnordered(a.Types(), b.Types())
+	}
+
+	// Generic type references (interfaces, classes, tuples, Promise, Array) also
+	// carry observable type arguments (e.g. `interface Ticket<T> { id: number }`
+	// or `interface Task<Tag> extends PromiseLike<number> {}`).
+	refA := a.ObjectFlags()&checker.ObjectFlagsReference != 0
+	refB := b.ObjectFlags()&checker.ObjectFlagsReference != 0
+	if refA != refB {
+		return false
+	}
+	if refA {
+		if a.Target() != b.Target() && (!checker.IsTupleType(a) || !checker.IsTupleType(b)) {
+			return false
+		}
+		argsA := c.tc.GetTypeArguments(a)
+		argsB := c.tc.GetTypeArguments(b)
+		if len(argsA) != len(argsB) {
+			return false
+		}
+		for i := range argsA {
+			if !c.equalTypes(argsA[i], argsB[i]) {
+				return false
+			}
+		}
+		return true
+	}
+
+	objA := a.Flags()&checker.TypeFlagsObject != 0
+	objB := b.Flags()&checker.TypeFlagsObject != 0
+	if objA != objB {
+		return false
+	}
+	if objA {
+		if (a.ObjectFlags()|b.ObjectFlags())&checker.ObjectFlagsReverseMapped != 0 {
+			return false
+		}
+		mappedA := a.ObjectFlags()&checker.ObjectFlagsMapped != 0
+		mappedB := b.ObjectFlags()&checker.ObjectFlagsMapped != 0
+		if mappedA || mappedB {
+			if !mappedA || !mappedB || !isConcreteMappedType(c.tc, a) || !isConcreteMappedType(c.tc, b) {
+				return false
+			}
+		}
+		classOrIfaceA := a.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0
+		classOrIfaceB := b.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0
+		if classOrIfaceA != classOrIfaceB {
+			return false
+		}
+		if hasImplicitIndexSignature(c.tc, a) != hasImplicitIndexSignature(c.tc, b) {
+			return false
+		}
+		if classOrIfaceA {
+			if !c.equalSlicesUnordered(checker.Checker_getBaseTypes(c.tc, a), checker.Checker_getBaseTypes(c.tc, b)) {
+				return false
+			}
+		}
+		propsA := c.tc.GetPropertiesOfType(a)
+		propsB := c.tc.GetPropertiesOfType(b)
+		if len(propsA) != len(propsB) || len(propsA) > 64 {
+			return false
+		}
+		for _, propA := range propsA {
+			if propA == nil {
+				continue
+			}
+			propB := c.tc.GetPropertyOfType(b, propA.Name)
+			if propB == nil || (propA.Flags&ast.SymbolFlagsOptional != 0) != (propB.Flags&ast.SymbolFlagsOptional != 0) {
+				return false
+			}
+			if !c.equalTypes(c.tc.GetTypeOfSymbol(propA), c.tc.GetTypeOfSymbol(propB)) {
+				return false
+			}
+			if propA != propB && (propA.Flags|propB.Flags)&ast.SymbolFlagsSetAccessor != 0 {
+				if !c.equalTypes(checker.Checker_getWriteTypeOfSymbol(c.tc, propA), checker.Checker_getWriteTypeOfSymbol(c.tc, propB)) {
+					return false
+				}
+			}
+		}
+		if !c.equalSignatures(internalUtils.GetCallSignatures(c.tc, a), internalUtils.GetCallSignatures(c.tc, b)) {
+			return false
+		}
+		if !c.equalSignatures(c.tc.GetSignaturesOfType(a, checker.SignatureKindConstruct), c.tc.GetSignaturesOfType(b, checker.SignatureKindConstruct)) {
+			return false
+		}
+		idxA := checker.Checker_getIndexInfosOfType(c.tc, a)
+		idxB := checker.Checker_getIndexInfosOfType(c.tc, b)
+		if len(idxA) != len(idxB) {
+			return false
+		}
+		if len(idxA) > 0 {
+			used := make([]bool, len(idxB))
+			for _, ia := range idxA {
+				matched := false
+				for j, ib := range idxB {
+					if used[j] || ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() {
+						continue
+					}
+					if c.equalTypes(ia.KeyType(), ib.KeyType()) && c.equalTypes(ia.ValueType(), ib.ValueType()) {
+						used[j] = true
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (c *observableTypeComparator) equalSetsUnordered(aList []*checker.Type, bList []*checker.Type) bool {
+	if len(aList) == 0 || len(bList) == 0 {
+		return len(aList) == len(bList)
+	}
+	if len(aList) == len(bList) {
+		allAligned := true
+		for i := range aList {
+			if !c.equalTypes(aList[i], bList[i]) {
+				allAligned = false
+				break
+			}
+		}
+		if allAligned {
+			return true
+		}
+	}
+	if len(aList) > 16 || len(bList) > 16 {
+		return false
+	}
+	bMatched := make([]bool, len(bList))
+	for _, aItem := range aList {
+		found := false
+		for j, bItem := range bList {
+			if c.equalTypes(aItem, bItem) {
+				bMatched[j] = true
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	for _, ok := range bMatched {
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *observableTypeComparator) equalSlicesUnordered(aList []*checker.Type, bList []*checker.Type) bool {
+	if len(aList) != len(bList) {
+		return false
+	}
+	if len(aList) == 0 {
+		return true
+	}
+	allAligned := true
+	for i := range aList {
+		if !c.equalTypes(aList[i], bList[i]) {
+			allAligned = false
+			break
+		}
+	}
+	if allAligned {
+		return true
+	}
+	if len(aList) > 16 {
+		return false
+	}
+	used := make([]bool, len(bList))
+	for _, aItem := range aList {
+		matched := false
+		for j, bItem := range bList {
+			if used[j] {
+				continue
+			}
+			if c.equalTypes(aItem, bItem) {
+				used[j] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *observableTypeComparator) equalSignatures(sigsA []*checker.Signature, sigsB []*checker.Signature) bool {
+	if len(sigsA) != len(sigsB) {
+		return false
+	}
+	for i := range sigsA {
+		sa := sigsA[i]
+		sb := sigsB[i]
+		if sa == sb {
+			continue
+		}
+		if sa == nil || sb == nil || len(sa.TypeParameters()) > 0 || len(sb.TypeParameters()) > 0 {
+			return false
+		}
+		accA := signatureAccessibility(sa)
+		accB := signatureAccessibility(sb)
+		if (sa.Flags()&checker.SignatureFlagsAbstract) != (sb.Flags()&checker.SignatureFlagsAbstract) ||
+			accA != accB || (accA != 0 && sa.Declaration() != sb.Declaration()) ||
+			signatureIsMethodLike(sa) != signatureIsMethodLike(sb) {
+			return false
+		}
+		if c.tc.GetTypePredicateOfSignature(sa) != nil || c.tc.GetTypePredicateOfSignature(sb) != nil {
+			return false
+		}
+		thisA := sa.ThisParameter()
+		thisB := sb.ThisParameter()
+		if (thisA != nil) != (thisB != nil) {
+			return false
+		}
+		if thisA != nil && !c.equalTypes(c.tc.GetTypeOfSymbol(thisA), c.tc.GetTypeOfSymbol(thisB)) {
+			return false
+		}
+		if sa.HasRestParameter() != sb.HasRestParameter() ||
+			checker.Checker_getMinArgumentCount(c.tc, sa) != checker.Checker_getMinArgumentCount(c.tc, sb) {
+			return false
+		}
+		paramsA := sa.Parameters()
+		paramsB := sb.Parameters()
+		if len(paramsA) != len(paramsB) {
+			return false
+		}
+		for k := range paramsA {
+			if isOptionalParamSymbol(paramsA[k]) != isOptionalParamSymbol(paramsB[k]) {
+				return false
+			}
+			if !c.equalTypes(c.tc.GetTypeOfSymbol(paramsA[k]), c.tc.GetTypeOfSymbol(paramsB[k])) {
+				return false
+			}
+		}
+		if !c.equalTypes(checker.Checker_getReturnTypeOfSignature(c.tc, sa), checker.Checker_getReturnTypeOfSignature(c.tc, sb)) {
+			return false
+		}
+	}
+	return true
+}
+
+// typesObservablyIdentical reports whether `a` and `b` are both structurally
+// identical AND preserve nominal generic targets/aliases and their type
+// arguments (so phantom type parameters like `Ticket<'sync'>` vs
+// `Ticket<'async'>` or `Task<T>` vs `Task<'ready'>` are never conflated).
+func typesObservablyIdentical(tc *checker.Checker, a *checker.Type, b *checker.Type) bool {
+	if a == b {
+		return a != nil
+	}
+	if tc == nil || a == nil || b == nil {
+		return false
+	}
+	cmp := observableTypeComparator{tc: tc}
+	return cmp.equalTypes(a, b)
+}
+
+func typeSetsObservablyIdentical(tc *checker.Checker, aList []*checker.Type, bList []*checker.Type) bool {
+	if tc == nil {
+		return false
+	}
+	cmp := observableTypeComparator{tc: tc}
+	return cmp.equalSetsUnordered(aList, bList)
+}
+
+func isNodeInside(node *ast.Node, ancestor *ast.Node) bool {
+	if node == nil || ancestor == nil {
+		return false
+	}
+	if ast.GetSourceFileOfNode(node) != ast.GetSourceFileOfNode(ancestor) {
+		return false
+	}
+	if ancestor.Pos() > node.Pos() || node.End() > ancestor.End() {
+		return false
+	}
+	for cur := node.Parent; cur != nil; cur = cur.Parent {
+		if cur == ancestor {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *AsyncAssertionResolver) getTypeSigTypeParams(t *checker.Type) map[*checker.Type]struct{} {
+	if r == nil || r.typeChecker == nil || t == nil {
+		return nil
+	}
+	if r.typeSigTPsCache != nil {
+		if cached, ok := r.typeSigTPsCache[t]; ok {
+			return cached
+		}
+	}
+	tc := r.typeChecker
+	var tps map[*checker.Type]struct{}
+	addSigs := func(part *checker.Type) {
+		if part == nil {
+			return
 		}
 		for _, sig := range internalUtils.GetCallSignatures(tc, part) {
 			if sig == nil {
 				continue
 			}
-			for _, stp := range sig.TypeParameters() {
-				for _, ttp := range targetTPs {
-					if stp == ttp {
-						return true
-					}
+			for _, tp := range sig.TypeParameters() {
+				if tp == nil {
+					continue
+				}
+				if tps == nil {
+					tps = map[*checker.Type]struct{}{}
+				}
+				tps[tp] = struct{}{}
+			}
+		}
+	}
+	addSigs(t)
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		for _, uPart := range t.Types() {
+			addSigs(uPart)
+			if uPart != nil && uPart.Flags()&checker.TypeFlagsIntersection != 0 {
+				for _, iPart := range uPart.Types() {
+					addSigs(iPart)
 				}
 			}
 		}
-		return false
-	}
-	if checkType(t) {
-		return true
-	}
-	for _, uPart := range internalUtils.UnionTypeParts(t) {
-		if checkType(uPart) {
-			return true
+	} else if t.Flags()&checker.TypeFlagsIntersection != 0 {
+		for _, iPart := range t.Types() {
+			addSigs(iPart)
 		}
-		for _, iPart := range internalUtils.IntersectionTypeParts(uPart) {
-			if checkType(iPart) {
-				return true
+	}
+	if r.typeSigTPsCache == nil {
+		r.typeSigTPsCache = map[*checker.Type]map[*checker.Type]struct{}{}
+	}
+	r.typeSigTPsCache[t] = tps
+	return tps
+}
+
+func (r *AsyncAssertionResolver) collectFnOwnScopeTypeParams(fn *ast.Node) map[*checker.Type]struct{} {
+	if r == nil || r.typeChecker == nil || fn == nil {
+		return nil
+	}
+	tc := r.typeChecker
+	var own map[*checker.Type]struct{}
+	addSlice := func(slice []*checker.Type) {
+		for _, tp := range slice {
+			if tp == nil {
+				continue
+			}
+			if own == nil {
+				own = map[*checker.Type]struct{}{}
+			}
+			own[tp] = struct{}{}
+		}
+	}
+	addMap := func(m map[*checker.Type]struct{}) {
+		if len(m) == 0 {
+			return
+		}
+		if own == nil {
+			own = make(map[*checker.Type]struct{}, len(m))
+		}
+		for tp := range m {
+			own[tp] = struct{}{}
+		}
+	}
+	if sig := tc.GetSignatureFromDeclaration(fn); sig != nil {
+		addSlice(sig.TypeParameters())
+	}
+	if ast.IsArrowFunction(fn) || ast.IsFunctionExpression(fn) || ast.IsObjectLiteralMethod(fn) {
+		addMap(r.getTypeSigTypeParams(tc.GetTypeAtLocation(fn)))
+		addMap(r.getTypeSigTypeParams(checker.Checker_getApparentTypeOfContextualType(tc, fn, checker.ContextFlagsSignature)))
+	}
+	return own
+}
+
+func (r *AsyncAssertionResolver) getEnclosingScopeTypeParams(fn *ast.Node) map[*checker.Type]struct{} {
+	if r == nil || fn == nil {
+		return nil
+	}
+	if r.enclosingScopeTPsCache != nil {
+		if cached, ok := r.enclosingScopeTPsCache[fn]; ok {
+			return cached
+		}
+	}
+	var chain []*ast.Node
+	var base map[*checker.Type]struct{}
+	for cur := fn; cur != nil; {
+		if r.enclosingScopeTPsCache != nil {
+			if cached, ok := r.enclosingScopeTPsCache[cur]; ok {
+				base = cached
+				break
 			}
 		}
+		chain = append(chain, cur)
+		var next *ast.Node
+		for p := cur.Parent; p != nil; p = p.Parent {
+			if ast.IsFunctionLike(p) {
+				next = p
+				break
+			}
+		}
+		cur = next
 	}
-	return false
+	if r.enclosingScopeTPsCache == nil {
+		r.enclosingScopeTPsCache = map[*ast.Node]map[*checker.Type]struct{}{}
+	}
+	acc := base
+	for i := len(chain) - 1; i >= 0; i-- {
+		cur := chain[i]
+		own := r.collectFnOwnScopeTypeParams(cur)
+		if len(own) > 0 {
+			merged := make(map[*checker.Type]struct{}, len(acc)+len(own))
+			for tp := range acc {
+				merged[tp] = struct{}{}
+			}
+			for tp := range own {
+				merged[tp] = struct{}{}
+			}
+			acc = merged
+		}
+		r.enclosingScopeTPsCache[cur] = acc
+	}
+	return acc
 }
 
 // anyTargetTypeParamInEnclosingScope reports whether any type parameter of
@@ -2384,31 +2915,26 @@ func (r *AsyncAssertionResolver) anyTargetTypeParamInEnclosingScope(
 	if callNode == nil || target == nil || len(targetTPs) == 0 {
 		return false
 	}
-	tc := r.typeChecker
-	targetDecl := target.Declaration()
+	if isNodeInside(callNode, target.Declaration()) {
+		return true
+	}
+	var nearestFn *ast.Node
 	for cur := callNode.Parent; cur != nil; cur = cur.Parent {
-		if targetDecl != nil && cur == targetDecl {
+		if ast.IsFunctionLike(cur) {
+			nearestFn = cur
+			break
+		}
+	}
+	if nearestFn == nil {
+		return false
+	}
+	scopeTPs := r.getEnclosingScopeTypeParams(nearestFn)
+	if len(scopeTPs) == 0 {
+		return false
+	}
+	for _, ttp := range targetTPs {
+		if _, exists := scopeTPs[ttp]; exists {
 			return true
-		}
-		if !ast.IsFunctionLike(cur) {
-			continue
-		}
-		if sig := tc.GetSignatureFromDeclaration(cur); sig != nil {
-			for _, stp := range sig.TypeParameters() {
-				for _, ttp := range targetTPs {
-					if stp == ttp {
-						return true
-					}
-				}
-			}
-		}
-		if ast.IsArrowFunction(cur) || ast.IsFunctionExpression(cur) || ast.IsObjectLiteralMethod(cur) {
-			if typeSignaturesShareAnyTypeParam(tc, tc.GetTypeAtLocation(cur), targetTPs) {
-				return true
-			}
-			if ctxType := checker.Checker_getApparentTypeOfContextualType(tc, cur, checker.ContextFlagsSignature); typeSignaturesShareAnyTypeParam(tc, ctxType, targetTPs) {
-				return true
-			}
 		}
 	}
 	return false
@@ -2416,6 +2942,9 @@ func (r *AsyncAssertionResolver) anyTargetTypeParamInEnclosingScope(
 
 func (r *AsyncAssertionResolver) promisedWrapArg(t *checker.Type) *checker.Type {
 	if t == nil || t.ObjectFlags()&checker.ObjectFlagsReference == 0 {
+		return nil
+	}
+	if isGenericTypeAlias(r.typeChecker, t.Alias()) {
 		return nil
 	}
 	target := t.Target()
@@ -2460,7 +2989,7 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 	if asyncRet == nil {
 		return true
 	}
-	if fnRetType != nil && checker.Checker_isTypeIdenticalTo(tc, fnRetType, asyncRet) {
+	if fnRetType != nil && typesObservablyIdentical(tc, fnRetType, asyncRet) {
 		return false
 	}
 	targetParams := target.Parameters()
@@ -2477,15 +3006,15 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 	// When none of `target.TypeParameters()` are in scope at `callNode`
 	// (neither lexically inside `target.Declaration()` nor via an enclosing
 	// contextually-typed generic function), comparing the declared and
-	// instantiated parameter types with `isTypeIdenticalTo` tells us exactly
-	// whether the callback parameter depends on any type parameter of `target`
-	// (unlike `couldContainTypeVariables`, which returns true for anonymous
-	// types like `{ id: number }` or `() => void` and outer type params like
-	// `items: T[]`).
+	// instantiated parameter types with `typesObservablyIdentical` tells us
+	// exactly whether the callback parameter depends on any type parameter of
+	// `target` (including phantom type arguments like `Task<T>` vs
+	// `Task<'ready'>`, without producing false positives on anonymous
+	// `{ id: number }` or outer type params like `items: T[]`).
 	if r.anyTargetTypeParamInEnclosingScope(callNode, target, targetTPs) {
 		return true
 	}
-	if checker.Checker_isTypeIdenticalTo(tc, targetParamType, resParamType) {
+	if typesObservablyIdentical(tc, targetParamType, resParamType) {
 		return false
 	}
 	asyncTypeArgs := tc.GetTypeArguments(asyncRet)
@@ -2531,7 +3060,7 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 		if (tThis != nil) != (rThis != nil) {
 			return true
 		}
-		if tThis != nil && !checker.Checker_isTypeIdenticalTo(tc, tc.GetTypeOfSymbol(tThis), tc.GetTypeOfSymbol(rThis)) {
+		if tThis != nil && !typesObservablyIdentical(tc, tc.GetTypeOfSymbol(tThis), tc.GetTypeOfSymbol(rThis)) {
 			return true
 		}
 		tCbParams := tSigs[0].Parameters()
@@ -2542,7 +3071,7 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 		for i := range tCbParams {
 			tp := tc.GetTypeOfSymbol(tCbParams[i])
 			rp := tc.GetTypeOfSymbol(rCbParams[i])
-			if tp == nil || rp == nil || !checker.Checker_isTypeIdenticalTo(tc, tp, rp) {
+			if tp == nil || rp == nil || !typesObservablyIdentical(tc, tp, rp) {
 				return true
 			}
 		}
@@ -2602,7 +3131,7 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 		matchedWrap := false
 		for _, arm := range internalUtils.UnionTypeParts(rRet) {
 			if arg := r.promisedWrapArg(arm); arg != nil {
-				if !checker.Checker_isTypeIdenticalTo(tc, arg, promisedType) {
+				if !typesObservablyIdentical(tc, arg, promisedType) {
 					return true
 				}
 				matchedWrap = true
@@ -2615,16 +3144,16 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 	return false
 }
 
-func overloadCallbackParamPureSingleSig(tc *checker.Checker, t *checker.Type, optional bool) *checker.Signature {
+// overloadCallbackParamPureSingleSig extracts the sole non-generic,
+// non-predicate call signature from a pure function type (ignoring `null` /
+// `undefined` union arms since an inline function literal never matches them).
+func overloadCallbackParamPureSingleSig(tc *checker.Checker, t *checker.Type) *checker.Signature {
 	if t == nil {
 		return nil
 	}
 	var callable *checker.Type
 	for _, part := range internalUtils.UnionTypeParts(t) {
-		if part == nil {
-			continue
-		}
-		if optional && part.Flags()&checker.TypeFlagsUndefined != 0 {
+		if part == nil || part.Flags()&checker.TypeFlagsNullable != 0 {
 			continue
 		}
 		if callable != nil {
@@ -2660,7 +3189,7 @@ func signatureThisAndParamsIdentical(tc *checker.Checker, a *checker.Signature, 
 	if thisA != nil {
 		tA := tc.GetTypeOfSymbol(thisA)
 		tB := tc.GetTypeOfSymbol(thisB)
-		if tA == nil || tB == nil || !checker.Checker_isTypeIdenticalTo(tc, tA, tB) {
+		if tA == nil || tB == nil || !typesObservablyIdentical(tc, tA, tB) {
 			return false
 		}
 	}
@@ -2679,11 +3208,24 @@ func signatureThisAndParamsIdentical(tc *checker.Checker, a *checker.Signature, 
 		}
 		tA := tc.GetTypeOfSymbol(paramsA[i])
 		tB := tc.GetTypeOfSymbol(paramsB[i])
-		if tA == nil || tB == nil || !checker.Checker_isTypeIdenticalTo(tc, tA, tB) {
+		if tA == nil || tB == nil || !typesObservablyIdentical(tc, tA, tB) {
 			return false
 		}
 	}
 	return true
+}
+
+func typesSameAwaitedReturnSet(tc *checker.Checker, a *checker.Type, b *checker.Type) bool {
+	if typesObservablyIdentical(tc, a, b) {
+		return true
+	}
+	if tc == nil || a == nil || b == nil {
+		return false
+	}
+	if isGenericTypeAlias(tc, a.Alias()) || isGenericTypeAlias(tc, b.Alias()) {
+		return false
+	}
+	return typeSetsObservablyIdentical(tc, internalUtils.UnionTypeParts(a), internalUtils.UnionTypeParts(b))
 }
 
 func (r *AsyncAssertionResolver) allArmsBaseOrPromisedBase(t *checker.Type, base *checker.Type) bool {
@@ -2695,19 +3237,26 @@ func (r *AsyncAssertionResolver) allArmsBaseOrPromisedBase(t *checker.Type, base
 	if len(parts) == 0 {
 		return false
 	}
+	var rawParts []*checker.Type
 	for _, part := range parts {
 		if part == nil {
 			return false
 		}
-		if checker.Checker_isTypeIdenticalTo(tc, part, base) {
+		if arg := r.promisedWrapArg(part); arg != nil {
+			if !typesSameAwaitedReturnSet(tc, arg, base) {
+				return false
+			}
 			continue
 		}
-		if arg := r.promisedWrapArg(part); arg != nil && checker.Checker_isTypeIdenticalTo(tc, arg, base) {
-			continue
-		}
-		return false
+		rawParts = append(rawParts, part)
 	}
-	return true
+	if len(rawParts) == 0 {
+		return true
+	}
+	if isGenericTypeAlias(tc, base.Alias()) {
+		return len(rawParts) == 1 && typesObservablyIdentical(tc, rawParts[0], base)
+	}
+	return typeSetsObservablyIdentical(tc, rawParts, internalUtils.UnionTypeParts(base))
 }
 
 func (r *AsyncAssertionResolver) overloadCallbackParamCompatibleForAsync(
@@ -2718,22 +3267,17 @@ func (r *AsyncAssertionResolver) overloadCallbackParamCompatibleForAsync(
 	if symA == nil || symB == nil {
 		return false
 	}
-	optA := isOptionalParamSymbol(symA)
-	optB := isOptionalParamSymbol(symB)
-	if optA != optB {
-		return false
-	}
 	tc := r.typeChecker
 	pA := tc.GetTypeOfSymbol(symA)
 	pB := tc.GetTypeOfSymbol(symB)
 	if pA == nil || pB == nil {
 		return false
 	}
-	if checker.Checker_isTypeIdenticalTo(tc, pA, pB) {
+	if isOptionalParamSymbol(symA) == isOptionalParamSymbol(symB) && typesObservablyIdentical(tc, pA, pB) {
 		return true
 	}
-	sigA := overloadCallbackParamPureSingleSig(tc, pA, optA)
-	sigB := overloadCallbackParamPureSingleSig(tc, pB, optB)
+	sigA := overloadCallbackParamPureSingleSig(tc, pA)
+	sigB := overloadCallbackParamPureSingleSig(tc, pB)
 	if sigA == nil || sigB == nil || !signatureThisAndParamsIdentical(tc, sigA, sigB) {
 		return false
 	}
@@ -2747,7 +3291,7 @@ func (r *AsyncAssertionResolver) overloadCallbackParamCompatibleForAsync(
 	}
 	awaitedA := checker.Checker_getAwaitedType(tc, retA)
 	awaitedB := checker.Checker_getAwaitedType(tc, retB)
-	if awaitedA == nil || awaitedB == nil || !checker.Checker_isTypeIdenticalTo(tc, awaitedA, awaitedB) {
+	if awaitedA == nil || awaitedB == nil || !typesSameAwaitedReturnSet(tc, awaitedA, awaitedB) {
 		return false
 	}
 	return r.allArmsBaseOrPromisedBase(retA, awaitedA) && r.allArmsBaseOrPromisedBase(retB, awaitedB)
@@ -2775,13 +3319,13 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 	if thisA != nil {
 		tA := tc.GetTypeOfSymbol(thisA)
 		tB := tc.GetTypeOfSymbol(thisB)
-		if tA == nil || tB == nil || !checker.Checker_isTypeIdenticalTo(tc, tA, tB) {
+		if tA == nil || tB == nil || !typesObservablyIdentical(tc, tA, tB) {
 			return false
 		}
 	}
 	retA := checker.Checker_getReturnTypeOfSignature(tc, a)
 	retB := checker.Checker_getReturnTypeOfSignature(tc, b)
-	if retA == nil || retB == nil || !checker.Checker_isTypeIdenticalTo(tc, retA, retB) {
+	if retA == nil || retB == nil || !typesObservablyIdentical(tc, retA, retB) {
 		return false
 	}
 	paramsA := a.Parameters()
@@ -4738,29 +5282,30 @@ func (r *AsyncAssertionResolver) isSafeTerminalReturnStrip(ret *ast.Node, expr *
 	}
 	// Stripping `return` changes the callback's async return type from
 	// `Promise<Awaited<expr>>` (e.g. Rstest's `Promise<Assertion>`) to
-	// `Promise<void>`. Keep `return await` if `Promise<void>` would violate
-	// the callback's contextual type, change overload selection, or alter
-	// generic call inference (e.g. `test<R extends object>(title, cb: () => Promise<R>)`).
-	if r != nil && r.typeChecker != nil {
-		if fnParen := internalUtils.OutermostParenthesizedExpression(fn); fnParen != nil {
-			tc := r.typeChecker
-			var fnType *checker.Type
-			var fnSig *checker.Signature
-			if ft := tc.GetTypeAtLocation(fn); ft != nil {
-				fnType = ft
-				if sigs := internalUtils.GetCallSignatures(tc, ft); len(sigs) > 0 {
-					fnSig = sigs[0]
-				}
+	// `Promise<void>`. Without a TypeChecker (source-only mode), we cannot
+	// prove that `Promise<void>` satisfies the callback's contextual/generic
+	// return type or preserves overload selection, so preserve `return await`.
+	if r == nil || r.typeChecker == nil {
+		return false
+	}
+	if fnParen := internalUtils.OutermostParenthesizedExpression(fn); fnParen != nil {
+		tc := r.typeChecker
+		var fnType *checker.Type
+		var fnSig *checker.Signature
+		if ft := tc.GetTypeAtLocation(fn); ft != nil {
+			fnType = ft
+			if sigs := internalUtils.GetCallSignatures(tc, ft); len(sigs) > 0 {
+				fnSig = sigs[0]
 			}
-			voidType := tc.GetVoidType()
-			if ctxType := checker.Checker_getContextualType(tc, fnParen, checker.ContextFlagsNone); ctxType != nil {
-				if r.contextualTypeRejectsAsyncCallback(fnType, fnSig, voidType, ctxType) {
-					return false
-				}
-			}
-			if r.overloadSelectionChangesOnAsync(fnParen, fnType, voidType, true) {
+		}
+		voidType := tc.GetVoidType()
+		if ctxType := checker.Checker_getContextualType(tc, fnParen, checker.ContextFlagsNone); ctxType != nil {
+			if r.contextualTypeRejectsAsyncCallback(fnType, fnSig, voidType, ctxType) {
 				return false
 			}
+		}
+		if r.overloadSelectionChangesOnAsync(fnParen, fnType, voidType, true) {
+			return false
 		}
 	}
 	return true

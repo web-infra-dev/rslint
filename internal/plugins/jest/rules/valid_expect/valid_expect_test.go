@@ -2100,6 +2100,142 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Phantom type arguments on generic interfaces/aliases are observable via
+			// type argument inference (`Task<Tag>` -> `Promise<number>`, `Ticket<'sync'>`
+			// vs `Ticket<'async'>`, `Box<'sync'>` vs `Box<'async'>`), so autofix must be skipped.
+			{
+				Code: `interface Task<Tag> extends PromiseLike<number> {} declare function read(): Task<"ready">; declare function test<T>(title: string, cb: () => Task<T>): T; const inferred = test("works", () => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); const result: "ready" = inferred; void result;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Task<Tag> extends Promise<number> {} declare function read(): Task<"ready">; declare function test<T>(title: string, cb: () => Task<T>): T; const inferred = test("works", () => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); const result: "ready" = inferred; void result;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Task<Tag> extends PromiseLike<number> {} declare function read(): Task<"ready">; interface TaggedThen { then<Tag>(onfulfilled: () => Task<Tag>, onrejected?: (reason: Tag) => void): Promise<void>; } const Native: { resolve(v: number): TaggedThen } = Promise as unknown as { resolve(v: number): TaggedThen }; test("typed then loses phantom tag", async () => { await Native.resolve(1).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }, (reason) => { void reason.length; }); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Ticket<T> { id: number } declare function test(title: "works", cb: () => Promise<void>): Ticket<"async">; declare function test(title: "works", cb: () => void): Ticket<"sync">; declare function tagOf<T>(ticket: Ticket<T>): T; function getTitle(): "works" { return "works"; } const receipt = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const tag = tagOf(receipt); const expected: "sync" = tag; void expected;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `type Box<T> = { id: number }; declare function test(title: "works", cb: () => Promise<void>): Box<"async">; declare function test(title: "works", cb: () => void): Box<"sync">; declare function tagOf<T>(box: Box<T>): T; function getTitle(): "works" { return "works"; } const receipt = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const tag = tagOf(receipt); const expected: "sync" = tag; void expected;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Generic type alias wrapping PromiseLike/Promise (`type TaggedTask<V, Tag> = PromiseLike<V>`),
+			// interface vs type-literal implicit index signature, accessor setter write types,
+			// abstract/private constructors, and method vs function-property variance are all
+			// observable in TypeScript and must skip autofix.
+			{
+				Code: `type TaggedTask<V, Tag> = PromiseLike<V>; declare function read(): TaggedTask<number, "ready">; declare function test<V, Tag>(title: string, cb: () => TaggedTask<V, Tag>): [V, Tag]; const inferred = test("works", () => { expect(Promise.resolve(7)).resolves.toBe(7); return read(); }); const result: [number, "ready"] = inferred; void result;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface AsyncReceipt { id: number } type SyncReceipt = { id: number }; declare function test(title: "works", cb: () => Promise<void>): AsyncReceipt; declare function test(title: "works", cb: () => void): SyncReceipt; function getTitle(): "works" { return "works"; } const receipt = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const record: Record<string, number> = receipt; void record;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface AsyncAcc { get value(): number; set value(v: number); } interface SyncAcc { get value(): number; set value(v: string | number); } declare function test(title: "works", cb: () => Promise<void>): AsyncAcc; declare function test(title: "works", cb: () => void): SyncAcc; function getTitle(): "works" { return "works"; } const acc = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); acc.value = "hello";`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function test(title: "works", cb: () => Promise<void>): abstract new () => { id: number }; declare function test(title: "works", cb: () => void): new () => { id: number }; function getTitle(): "works" { return "works"; } const Ctor = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const inst = new Ctor(); void inst;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare class PrivateCtor { id: number; private constructor(); } declare class PublicCtor { id: number; constructor(); } declare function test(title: "works", cb: () => Promise<void>): typeof PrivateCtor; declare function test(title: "works", cb: () => void): typeof PublicCtor; function getTitle(): "works" { return "works"; } const Ctor = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const inst = new Ctor(); void inst;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface AsyncObj { f: (x: string | number) => void } interface SyncObj { f(x: string | number): void } declare function test(title: "works", cb: () => Promise<void>): AsyncObj; declare function test(title: "works", cb: () => void): SyncObj; function getTitle(): "works" { return "works"; } let obj = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); obj = { f: (x: number) => { void x; } }; void obj;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Duplicate-arm union (`{ id: number } | { id: number }`) vs single type (`{ id: number }`)
+			// is distinguishable via `Equal<X, Y>`, and distinct classes with `private constructor()`
+			// are nominal to their declaring class (`TS2673`).
+			{
+				Code: `type Equal<X, Y> = (<T>() => T extends X ? 1 : 2) extends (<T>() => T extends Y ? 1 : 2) ? true : false; declare function test(title: "works", cb: () => Promise<void>): { id: number } | { id: number }; declare function test(title: "works", cb: () => void): { id: number }; function getTitle(): "works" { return "works"; } const res = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const ok: Equal<typeof res, { id: number }> = true; void ok;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `class AsyncClass { id = 1; private constructor() {} static run(): void {} } class SyncClass { id = 1; private constructor() {} static run(): void { const Ctor = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const inst = new Ctor(); void inst; } } declare function test(title: "works", cb: () => Promise<void>): typeof AsyncClass; declare function test(title: "works", cb: () => void): typeof SyncClass; function getTitle(): "works" { return "works"; } void AsyncClass; void SyncClass;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Equivalent overloads with nullable handlers (`(() => ...) | null`),
+			// union results (`boolean | PromiseLike<boolean>`, `("a" | "b") | PromiseLike<"a" | "b">`),
+			// labeled tuples, and repeated `Partial<{ ... }>` mapped types must preserve autofix.
+			{
+				Code: `declare function check(): PromiseLike<[x: number]>; interface Ready { then(cb: () => Promise<[x: number]>): Promise<[x: number]>; then(cb: () => [x: number] | PromiseLike<[x: number]>): Promise<[x: number]>; } const Native: { resolve(v: number): Ready } = Promise; test("labeled tuple result overload", async () => { await Native.resolve(1).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return check(); }); });`,
+				Output: []string{
+					`declare function check(): PromiseLike<[x: number]>; interface Ready { then(cb: () => Promise<[x: number]>): Promise<[x: number]>; then(cb: () => [x: number] | PromiseLike<[x: number]>): Promise<[x: number]>; } const Native: { resolve(v: number): Ready } = Promise; test("labeled tuple result overload", async () => { await Native.resolve(1).then(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return check(); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function test(title: "works", cb: () => Promise<void>): Partial<{ id: number }>; declare function test(title: "works", cb: () => void): Partial<{ id: number }>; function getTitle(): "works" { return "works"; } test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				Output: []string{
+					`declare function test(title: "works", cb: () => Promise<void>): Partial<{ id: number }>; declare function test(title: "works", cb: () => void): Partial<{ id: number }>; function getTitle(): "works" { return "works"; } test(getTitle(), async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Ready { then(cb?: (() => Promise<void>) | null): Promise<void>; then(cb?: (() => void) | null): Promise<void>; } const Native: { resolve(v: number): Ready } = Promise; test("nullable handler overload", async () => { await Native.resolve(1).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				Output: []string{
+					`interface Ready { then(cb?: (() => Promise<void>) | null): Promise<void>; then(cb?: (() => void) | null): Promise<void>; } const Native: { resolve(v: number): Ready } = Promise; test("nullable handler overload", async () => { await Native.resolve(1).then(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function check(): PromiseLike<boolean>; interface Ready { then(cb: () => Promise<boolean>): Promise<boolean>; then(cb: () => boolean | PromiseLike<boolean>): Promise<boolean>; } const Native: { resolve(v: number): Ready } = Promise; test("boolean union result overload", async () => { await Native.resolve(1).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return check(); }); });`,
+				Output: []string{
+					`declare function check(): PromiseLike<boolean>; interface Ready { then(cb: () => Promise<boolean>): Promise<boolean>; then(cb: () => boolean | PromiseLike<boolean>): Promise<boolean>; } const Native: { resolve(v: number): Ready } = Promise; test("boolean union result overload", async () => { await Native.resolve(1).then(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return check(); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `declare function check(): PromiseLike<"a" | "b">; interface Ready { then(cb: () => Promise<"a" | "b">): Promise<"a" | "b">; then(cb: () => ("a" | "b") | PromiseLike<"a" | "b">): Promise<"a" | "b">; } const Native: { resolve(v: number): Ready } = Promise; test("literal union result overload", async () => { await Native.resolve(1).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); return check(); }); });`,
+				Output: []string{
+					`declare function check(): PromiseLike<"a" | "b">; interface Ready { then(cb: () => Promise<"a" | "b">): Promise<"a" | "b">; then(cb: () => ("a" | "b") | PromiseLike<"a" | "b">): Promise<"a" | "b">; } const Native: { resolve(v: number): Ready } = Promise; test("literal union result overload", async () => { await Native.resolve(1).then(async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return check(); }); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 			// Non-weak intersections (`object & { foo?: number }`) accept inline functions
 			// and must not be filtered out as non-callable overloads.
 			{
@@ -2869,6 +3005,7 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 		options      []any
 		wantDiagSize int
 		wantHasFix   bool
+		wantOutput   string
 	}{
 		{
 			name:         "jest-source-only-floating.ts",
@@ -3015,6 +3152,14 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
+		{
+			name:         "jest-source-only-always-await-preserves-return.ts",
+			code:         `test("waits", async () => { return expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			options:      []any{map[string]any{"alwaysAwait": true}},
+			wantDiagSize: 1,
+			wantHasFix:   true,
+			wantOutput:   `test("waits", async () => { return await expect(Promise.resolve(7)).resolves.toBe(7); });`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fileName := tspath.ResolvePath(root.Dir, tc.name)
@@ -3074,6 +3219,12 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			}
 			if gotHasFix != tc.wantHasFix {
 				t.Fatalf("%s hasFix = %v; want %v", tc.name, gotHasFix, tc.wantHasFix)
+			}
+			if tc.wantOutput != "" {
+				output, _, applied := linter.ApplyRuleFixes(tc.code, diagnostics)
+				if !applied || output != tc.wantOutput {
+					t.Fatalf("%s output = %q; want %q", tc.name, output, tc.wantOutput)
+				}
 			}
 		})
 	}
@@ -3190,6 +3341,17 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		fmt.Fprintf(&distinctWideUnionOverloads, "test('base%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
 	}
 
+	var overloadedEnclosingFn strings.Builder
+	overloadedEnclosingFn.WriteString("interface OverloadedRunner {\n")
+	for i := range 2048 {
+		fmt.Fprintf(&overloadedEnclosingFn, "  (tag: 'k%d'): void;\n", i)
+	}
+	overloadedEnclosingFn.WriteString("  (): void;\n}\nconst run: OverloadedRunner = () => {\n")
+	for i := range 2048 {
+		fmt.Fprintf(&overloadedEnclosingFn, "  Promise.resolve(%d).then(v => { expect(Promise.resolve(v)).resolves.toBe(%d); });\n", i, i)
+	}
+	overloadedEnclosingFn.WriteString("};\nvoid run;\n")
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name         string
@@ -3206,6 +3368,7 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		{name: "jest-distinct-overload-titles-1024x2048", code: distinctTitleOverloads.String(), wantDiagSize: 1024, wantFix: false},
 		{name: "jest-shared-union-overloads-1024x1024", code: sharedUnionOverloads.String(), wantDiagSize: 128, wantFix: false},
 		{name: "jest-distinct-wide-union-overloads-256x256", code: distinctWideUnionOverloads.String(), wantDiagSize: 256, wantFix: false},
+		{name: "jest-overloaded-enclosing-fn-2048x2048", code: overloadedEnclosingFn.String(), wantDiagSize: 2048, wantFix: true},
 	} {
 		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
 		if err != nil {
