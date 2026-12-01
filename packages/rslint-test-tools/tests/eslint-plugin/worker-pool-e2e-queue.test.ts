@@ -2,6 +2,8 @@ import { projectFrame } from '../languages/js/project-frame.js';
 import { describe, test, expect, rs, afterEach } from 'rstack/test';
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { WorkerPool } from '../../../rslint/src/eslint-plugin/worker-pool.js';
 import type {
@@ -1092,6 +1094,35 @@ describe('WorkerPool demand-driven capacity', () => {
     }
   });
 
+  async function poolWithPendingReplacement() {
+    rs.spyOn(os, 'availableParallelism').mockReturnValue(8);
+    const baseTask = task('item.ts', '');
+    const fastTask = (name: string): LintTask => ({
+      ...baseTask,
+      filePath: name,
+    });
+    const h = await controlledPool({
+      workerCount: undefined,
+      warmupWorkerCount: 2,
+      retryCap: 3,
+    });
+    try {
+      const initBatch = h.pool.lintBatch([
+        fastTask('crash.ts'),
+        fastTask('survive.ts'),
+      ]);
+      h.starts[0].worker.emit('exit', 1);
+      h.starts[2].fail();
+      await Promise.allSettled([...h.state.respawns]);
+      h.finish(1);
+      await initBatch;
+      return { h, baseTask, fastTask };
+    } catch (err) {
+      await h.close();
+      throw err;
+    }
+  }
+
   test.each([
     'two-requests-only',
     'three-cancelled-between',
@@ -1099,29 +1130,8 @@ describe('WorkerPool demand-driven capacity', () => {
   ] as const)(
     'excludes fully withdrawn batches from worker growth at recovery (%s)',
     async (arm) => {
-      rs.spyOn(os, 'availableParallelism').mockReturnValue(8);
-      const baseTask = task('item.ts', '');
-      const fastTask = (name: string): LintTask => ({
-        ...baseTask,
-        filePath: name,
-      });
-
-      const h = await controlledPool({
-        workerCount: undefined,
-        warmupWorkerCount: 2,
-        retryCap: 3,
-      });
+      const { h, baseTask, fastTask } = await poolWithPendingReplacement();
       try {
-        const initBatch = h.pool.lintBatch([
-          fastTask('crash.ts'),
-          fastTask('survive.ts'),
-        ]);
-        h.starts[0].worker.emit('exit', 1);
-        h.starts[2].fail();
-        await Promise.allSettled([...h.state.respawns]);
-        h.finish(1);
-        await initBatch;
-
         // First request (32 files) starts replacement worker starts[3], held at startup.
         const firstRequest = h.pool.lintBatch(
           Array.from({ length: 32 }, (_, i) => fastTask(`req1-${i}.ts`)),
@@ -1222,29 +1232,8 @@ describe('WorkerPool demand-driven capacity', () => {
   ] as const)(
     'excludes withdrawn batches when a queued batch fits inside a starting replacement reservation (%s)',
     async (arm) => {
-      rs.spyOn(os, 'availableParallelism').mockReturnValue(8);
-      const baseTask = task('item.ts', '');
-      const fastTask = (name: string): LintTask => ({
-        ...baseTask,
-        filePath: name,
-      });
-
-      const h = await controlledPool({
-        workerCount: undefined,
-        warmupWorkerCount: 2,
-        retryCap: 3,
-      });
+      const { h, fastTask } = await poolWithPendingReplacement();
       try {
-        const initBatch = h.pool.lintBatch([
-          fastTask('crash.ts'),
-          fastTask('survive.ts'),
-        ]);
-        h.starts[0].worker.emit('exit', 1);
-        h.starts[2].fail();
-        await Promise.allSettled([...h.state.respawns]);
-        h.finish(1);
-        await initBatch;
-
         // First request (32 files) starts replacement starts[3]; finish 31 so 1 is running and 0 queued.
         const r1 = h.pool.lintBatch(
           Array.from({ length: 32 }, (_, i) => fastTask(`r1-${i}.ts`)),
@@ -1308,6 +1297,120 @@ describe('WorkerPool demand-driven capacity', () => {
           true,
         );
         expect(withdrawn.flat().every((r) => r.cancelled)).toBe(true);
+      } finally {
+        await h.close();
+      }
+    },
+  );
+
+  test.each(['without-cancelled-reserved', 'with-cancelled-reserved'] as const)(
+    'preserves congestion growth for multi-file batches when an earlier reserved request is cancelled (%s)',
+    async (arm) => {
+      const { h, fastTask } = await poolWithPendingReplacement();
+      try {
+        const r1 = h.pool.lintBatch(
+          Array.from({ length: 32 }, (_, i) => fastTask(`r1-${i}.ts`)),
+        );
+        for (let i = 0; i < 31; i++) h.finish(1);
+
+        let cancelledBatch: Promise<Awaited<typeof r1>> | undefined;
+        let cancelledId = -1;
+        if (arm === 'with-cancelled-reserved') {
+          cancelledBatch = h.pool.lintBatch([fastTask('c0.ts')], (id) => {
+            cancelledId = id;
+          });
+        }
+
+        const b1 = h.pool.lintBatch([fastTask('b1-0.ts'), fastTask('b1-1.ts')]);
+        const b2 = h.pool.lintBatch([fastTask('b2-0.ts'), fastTask('b2-1.ts')]);
+        const b3 = h.pool.lintBatch([fastTask('b3-0.ts'), fastTask('b3-1.ts')]);
+
+        if (arm === 'with-cancelled-reserved') {
+          expect(h.pool.cancelTask(cancelledId)).toBe(true);
+        }
+
+        h.starts[3].ready();
+        await Promise.all([...h.state.respawns]);
+        // Replacement becoming ready triggers expansion to a 3rd worker; mark it ready too.
+        expect(h.starts).toHaveLength(5);
+        h.starts[4].ready();
+        await Promise.all([...h.state.startingWorkers]);
+        expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(3);
+
+        h.drain();
+        const [res1, resB1, resB2, resB3, resCancelled] = await Promise.all([
+          r1,
+          b1,
+          b2,
+          b3,
+          cancelledBatch ?? Promise.resolve([]),
+        ]);
+        const completed = [...res1, ...resB1, ...resB2, ...resB3];
+        expect(completed).toHaveLength(38);
+        expect(completed.every((r) => !r.cancelled && !r.parseError)).toBe(
+          true,
+        );
+        if (arm === 'with-cancelled-reserved') {
+          expect(resCancelled).toHaveLength(1);
+          expect(resCancelled[0].cancelled).toBe(true);
+        }
+      } finally {
+        await h.close();
+      }
+    },
+  );
+
+  test.each(['sequential', 'chained-dispatch', 'fanout-dispatch'] as const)(
+    'submitting overlapping batches from onTaskDispatched reaches the same concurrency as sequential submission (%s)',
+    async (mode) => {
+      rs.spyOn(os, 'availableParallelism').mockReturnValue(8);
+      const h = await controlledPool({
+        workerCount: undefined,
+        warmupWorkerCount: 1,
+      });
+      try {
+        const files = ['f0.ts', 'f1.ts', 'f2.ts', 'f3.ts', 'f4.ts'];
+        const tasksByBatch = files.map((filePath, idx) => [
+          task(filePath, `const x${idx} = ${idx}; debugger;\n`),
+        ]);
+        const batchPromises: Array<ReturnType<typeof h.pool.lintBatch>> =
+          new Array(files.length);
+
+        if (mode === 'sequential') {
+          for (let i = 0; i < tasksByBatch.length; i++) {
+            batchPromises[i] = h.pool.lintBatch(tasksByBatch[i]);
+          }
+        } else if (mode === 'chained-dispatch') {
+          const submitFrom = (index: number) => {
+            batchPromises[index] = h.pool.lintBatch(
+              tasksByBatch[index],
+              index + 1 < tasksByBatch.length
+                ? () => submitFrom(index + 1)
+                : undefined,
+            );
+          };
+          submitFrom(0);
+        } else {
+          batchPromises[0] = h.pool.lintBatch(tasksByBatch[0], () => {
+            for (let i = 1; i < tasksByBatch.length; i++) {
+              batchPromises[i] = h.pool.lintBatch(tasksByBatch[i]);
+            }
+          });
+        }
+
+        expect(h.starts).toHaveLength(4);
+        for (let i = 1; i < h.starts.length; i++) {
+          h.starts[i].ready();
+        }
+        await Promise.all([...h.state.startingWorkers]);
+        expect(h.state.workers.filter((w: any) => w.ready)).toHaveLength(4);
+
+        h.drain();
+        const settled = await Promise.all(batchPromises);
+        expect(settled.flat().map((r) => r.filePath)).toEqual(files);
+        expect(settled.flat().every((r) => !r.cancelled && !r.parseError)).toBe(
+          true,
+        );
       } finally {
         await h.close();
       }
@@ -2717,5 +2820,92 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
       },
       POOL_SCENARIO_OUTER_DEADLOCK_SENTINEL_MS,
     );
+
+    test('built @rslint/core/eslint-plugin entry scales to four real workers whether overlapping requests submit sequentially or from onTaskDispatched', async () => {
+      const builtEntryUrl = pathToFileURL(
+        path.resolve(__dirname, '../../../rslint/dist/eslint-plugin/index.js'),
+      ).href;
+      const { WorkerPool: BuiltWorkerPool } = (await import(
+        /* rspackIgnore: true */ builtEntryUrl
+      )) as typeof import('../../../rslint/src/eslint-plugin/index.js');
+
+      const parallelismSpy = rs
+        .spyOn(os, 'availableParallelism')
+        .mockReturnValue(8);
+      try {
+        const expectedSummary = Array.from({ length: 5 }, (_, i) => ({
+          filePath: `dispatch-${i}.ts`,
+          cancelled: false,
+          parseError: undefined,
+          rules: ['local/no-null'],
+        }));
+
+        for (const mode of [
+          'sequential',
+          'chained-dispatch',
+          'fanout-dispatch',
+        ] as const) {
+          const pool = new BuiltWorkerPool({ configs: localConfigs });
+          await pool.init();
+          try {
+            const tasks = Array.from({ length: 5 }, (_, i) =>
+              task(
+                `dispatch-${i}.ts`,
+                `const x${i} = null;\n`,
+                'local/no-null',
+              ),
+            );
+            const batches: Array<ReturnType<typeof pool.lintBatch>> = new Array(
+              tasks.length,
+            );
+            if (mode === 'sequential') {
+              for (let i = 0; i < tasks.length; i++) {
+                batches[i] = pool.lintBatch([tasks[i]]);
+              }
+            } else if (mode === 'chained-dispatch') {
+              const submitFrom = (index: number) => {
+                batches[index] = pool.lintBatch(
+                  [tasks[index]],
+                  index + 1 < tasks.length
+                    ? () => submitFrom(index + 1)
+                    : undefined,
+                );
+              };
+              submitFrom(0);
+            } else {
+              batches[0] = pool.lintBatch([tasks[0]], () => {
+                for (let i = 1; i < tasks.length; i++) {
+                  batches[i] = pool.lintBatch([tasks[i]]);
+                }
+              });
+            }
+
+            const internals = pool as unknown as {
+              workers: Array<{ ready: boolean }>;
+              startingWorkers: Set<Promise<void>>;
+            };
+            expect(
+              internals.workers.length + internals.startingWorkers.size,
+            ).toBe(4);
+            await Promise.all([...internals.startingWorkers]);
+            expect(internals.workers.filter((w) => w.ready)).toHaveLength(4);
+
+            const settled = await Promise.all(batches);
+            expect(
+              settled.flat().map((r) => ({
+                filePath: r.filePath,
+                cancelled: r.cancelled,
+                parseError: r.parseError,
+                rules: r.diagnostics.map((d) => d.ruleName),
+              })),
+            ).toEqual(expectedSummary);
+          } finally {
+            await pool.shutdown();
+          }
+        }
+      } finally {
+        parallelismSpy.mockRestore();
+      }
+    });
   },
 );
