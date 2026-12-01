@@ -1085,6 +1085,15 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: `interface A { [key: number]: { amount: number }; [key: symbol]: { unit: string }; } interface B { [key: symbol]: { unit: string }; [key: number]: { amount: number }; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; test("commutative plain-record index signatures", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				Output: []string{
+					`interface A { [key: number]: { amount: number }; [key: symbol]: { unit: string }; } interface B { [key: symbol]: { unit: string }; [key: number]: { amount: number }; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; test("commutative plain-record index signatures", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
 				Output: []string{
 					`type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
@@ -1952,6 +1961,30 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 		{
 			name:         "source-only-strict-script-block-function-does-not-block-outer-test.ts",
 			code:         `"use strict"; { function test() {} } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-dotted-namespace-globalThis-test.ts",
+			code:         `import { expect } from '@rstest/core'; declare global { namespace globalThis.test { function only(title: string, cb: () => undefined): void } } globalThis.test.only('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-event-target-self-test-overload.ts",
+			code:         `export {}; declare global { interface EventTarget { test(t: string, cb: () => Promise<void>): number; test(t: string, cb: () => void): string } } const result = self.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-nodejs-require-unrelated-literal-create-require-still-fixes.ts",
+			code:         `import { createRequire } from 'node:module'; declare global { namespace NodeJS { interface Require { (id: './settings.json'): { debug: boolean } } } } const require = createRequire(import.meta.url); const { test, expect } = require('@rstest/core'); test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-promise-index-signature-then-number-still-fixes.ts",
+			code:         "import { expect } from '@rstest/core'; declare global { interface Promise<T> { [key: `then${number}`]: unknown } } Promise.resolve(1).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); });",
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},

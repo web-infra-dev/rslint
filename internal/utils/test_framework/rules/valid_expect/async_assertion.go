@@ -69,12 +69,13 @@ const (
 )
 
 type overloadTableKey struct {
-	calleeType     *checker.Type
-	callChainFlags checker.SignatureFlags
-	argCount       int
-	typeArgCount   int
-	argIdx         int
-	hasSpread      bool
+	calleeType      *checker.Type
+	callChainFlags  checker.SignatureFlags
+	argCount        int
+	typeArgCount    int
+	argIdx          int
+	hasSpread       bool
+	resultDiscarded bool
 }
 
 type indexedOverload struct {
@@ -128,6 +129,7 @@ const (
 	frameworkExportTest uint8 = 1 << iota
 	frameworkExportHook
 	frameworkExportExpect
+	frameworkExportJestGlobalsTest
 )
 
 type cachedFrameworkNamespace struct {
@@ -172,7 +174,12 @@ type AsyncAssertionResolver struct {
 	sourceOnlyAmbientPromiseMethods    map[string]bool
 	sourceOnlyAmbientPromiseAllMethods bool
 	sourceOnlyAmbientImportMetaRstest  bool
-	sourceOnlyAmbientRequireType       bool
+	sourceOnlyAmbientRequireAll        bool
+	sourceOnlyAmbientRequireSpecs      map[string]bool
+	sourceOnlyAmbientJestGlobalEach    bool
+	sourceOnlyAmbientJestModuleEach    bool
+	sourceOnlyAmbientJestGlobalFailing bool
+	sourceOnlyAmbientJestModuleFailing bool
 	sourceOnlyAugmentedModuleValues    map[string]map[string]bool
 	sourceOnlyAugmentedModuleAll       map[string]bool
 	sourceOnlyAugmentedCreateRequire   bool
@@ -457,6 +464,186 @@ func indexSignatureParamType(member *ast.Node) *ast.Node {
 	return params[0].Type()
 }
 
+func moduleBodyStatements(mod *ast.ModuleDeclaration) []*ast.Node {
+	if mod == nil || mod.Body == nil {
+		return nil
+	}
+	switch mod.Body.Kind {
+	case ast.KindModuleBlock:
+		if mb := mod.Body.AsModuleBlock(); mb != nil && mb.Statements != nil {
+			return mb.Statements.Nodes
+		}
+	case ast.KindModuleDeclaration:
+		return []*ast.Node{mod.Body}
+	}
+	return nil
+}
+
+func isPlausibleJSNumberString(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s == "NaN" || s == "Infinity" || s == "-Infinity" {
+		return true
+	}
+	i := 0
+	if s[0] == '-' || s[0] == '+' {
+		i++
+		if i >= len(s) {
+			return false
+		}
+	}
+	digits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+		digits++
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+			digits++
+		}
+	}
+	if digits == 0 {
+		return false
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expDigits := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+			expDigits++
+		}
+		if expDigits == 0 {
+			return false
+		}
+	}
+	return i == len(s)
+}
+
+func isPlausibleJSBigIntString(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		i++
+		if i >= len(s) {
+			return false
+		}
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func stringMayMatchTemplateSpanType(s string, spanType *ast.Node, depth int) bool {
+	if depth > 8 || spanType == nil {
+		return true
+	}
+	for spanType != nil && spanType.Kind == ast.KindParenthesizedType {
+		spanType = spanType.AsParenthesizedTypeNode().Type
+	}
+	if spanType == nil {
+		return true
+	}
+	switch spanType.Kind {
+	case ast.KindStringKeyword:
+		return true
+	case ast.KindNeverKeyword:
+		return false
+	case ast.KindNumberKeyword:
+		return isPlausibleJSNumberString(s)
+	case ast.KindBigIntKeyword:
+		return isPlausibleJSBigIntString(s)
+	case ast.KindBooleanKeyword:
+		return s == "true" || s == "false"
+	case ast.KindNullKeyword:
+		return s == "null"
+	case ast.KindUndefinedKeyword:
+		return s == "undefined"
+	case ast.KindLiteralType:
+		lit := spanType.AsLiteralTypeNode()
+		if lit == nil || lit.Literal == nil {
+			return false
+		}
+		if str, ok := internalUtils.GetStaticStringLiteralValue(lit.Literal); ok {
+			return s == str
+		}
+		switch lit.Literal.Kind {
+		case ast.KindTrueKeyword:
+			return s == "true"
+		case ast.KindFalseKeyword:
+			return s == "false"
+		case ast.KindNullKeyword:
+			return s == "null"
+		case ast.KindNumericLiteral:
+			return isPlausibleJSNumberString(s)
+		case ast.KindBigIntLiteral:
+			return isPlausibleJSBigIntString(s)
+		case ast.KindPrefixUnaryExpression:
+			return isPlausibleJSNumberString(s) || isPlausibleJSBigIntString(s)
+		}
+		return true
+	case ast.KindUnionType:
+		ut := spanType.AsUnionTypeNode()
+		if ut == nil || ut.Types == nil {
+			return false
+		}
+		for _, member := range ut.Types.Nodes {
+			if stringMayMatchTemplateSpanType(s, member, depth+1) {
+				return true
+			}
+		}
+		return false
+	case ast.KindTemplateLiteralType:
+		return typeNodeMayMatchPropertyName(spanType, s, depth+1)
+	default:
+		return true
+	}
+}
+
+func matchTemplateLiteralTypeSpans(rem string, spans []*ast.Node, depth int) bool {
+	if depth > 8 || len(spans) > 8 {
+		return true
+	}
+	if len(spans) == 0 {
+		return rem == ""
+	}
+	spanNode := spans[0]
+	if spanNode == nil || spanNode.Kind != ast.KindTemplateLiteralTypeSpan {
+		return true
+	}
+	span := spanNode.AsTemplateLiteralTypeSpan()
+	if span == nil || span.Literal == nil {
+		return true
+	}
+	lit := span.Literal.Text()
+	if len(spans) == 1 {
+		if !strings.HasSuffix(rem, lit) {
+			return false
+		}
+		return stringMayMatchTemplateSpanType(rem[:len(rem)-len(lit)], span.Type, depth+1)
+	}
+	for pos := 0; pos <= len(rem)-len(lit); pos++ {
+		if lit != "" && !strings.HasPrefix(rem[pos:], lit) {
+			continue
+		}
+		if stringMayMatchTemplateSpanType(rem[:pos], span.Type, depth+1) &&
+			matchTemplateLiteralTypeSpans(rem[pos+len(lit):], spans[1:], depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
 func typeNodeMayMatchPropertyName(typeNode *ast.Node, target string, depth int) bool {
 	if depth > 8 || typeNode == nil {
 		return true
@@ -507,30 +694,7 @@ func typeNodeMayMatchPropertyName(typeNode *ast.Node, target string, depth int) 
 		if tlt.TemplateSpans == nil || len(tlt.TemplateSpans.Nodes) == 0 {
 			return rem == ""
 		}
-		spans := tlt.TemplateSpans.Nodes
-		lastIdx := len(spans) - 1
-		for i, spanNode := range spans {
-			if spanNode == nil || spanNode.Kind != ast.KindTemplateLiteralTypeSpan {
-				return true
-			}
-			span := spanNode.AsTemplateLiteralTypeSpan()
-			if span == nil || span.Literal == nil {
-				return true
-			}
-			lit := span.Literal.Text()
-			if i == lastIdx {
-				return strings.HasSuffix(rem, lit)
-			}
-			if lit == "" {
-				continue
-			}
-			idx := strings.Index(rem, lit)
-			if idx < 0 {
-				return false
-			}
-			rem = rem[idx+len(lit):]
-		}
-		return true
+		return matchTemplateLiteralTypeSpans(rem, tlt.TemplateSpans.Nodes, depth+1)
 	default:
 		return true
 	}
@@ -551,6 +715,56 @@ func isCallableInterfaceAugmented(iface *ast.InterfaceDeclaration) bool {
 		}
 	}
 	return false
+}
+
+var requireRelevantModuleNames = []string{
+	"@jest/globals", "@rstest/core", "rstack/test", "vitest", "bun:test",
+	"node:module", "module",
+}
+
+func (r *AsyncAssertionResolver) recordAmbientRequireInterface(iface *ast.InterfaceDeclaration) {
+	if iface == nil {
+		return
+	}
+	if iface.HeritageClauses != nil && len(iface.HeritageClauses.Nodes) > 0 {
+		r.sourceOnlyAmbientRequireAll = true
+		return
+	}
+	if iface.Members == nil {
+		return
+	}
+	for _, m := range iface.Members.Nodes {
+		if m == nil || m.Kind != ast.KindCallSignature {
+			continue
+		}
+		params := m.Parameters()
+		if len(params) > 0 && params[0] != nil {
+			if pName := params[0].Name(); pName != nil && pName.Kind == ast.KindIdentifier && pName.AsIdentifier().Text == "this" {
+				params = params[1:]
+			}
+		}
+		if len(params) == 0 || params[0] == nil {
+			continue
+		}
+		paramType := params[0].Type()
+		if paramType == nil {
+			r.sourceOnlyAmbientRequireAll = true
+			return
+		}
+		// A rest parameter on the first slot can accept any specifier.
+		if params[0].AsParameterDeclaration() != nil && params[0].AsParameterDeclaration().DotDotDotToken != nil {
+			r.sourceOnlyAmbientRequireAll = true
+			return
+		}
+		for _, spec := range requireRelevantModuleNames {
+			if typeNodeMayMatchPropertyName(paramType, spec, 0) {
+				if r.sourceOnlyAmbientRequireSpecs == nil {
+					r.sourceOnlyAmbientRequireSpecs = map[string]bool{}
+				}
+				r.sourceOnlyAmbientRequireSpecs[spec] = true
+			}
+		}
+	}
 }
 
 func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembers(
@@ -672,7 +886,9 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalInterface(stmt *ast.Node) {
 				}
 			}
 		}
-	case "Window", "WindowOrWorkerGlobalScope":
+	case "Window", "EventTarget", "AnimationFrameProvider",
+		"GlobalEventHandlers", "WindowEventHandlers",
+		"WindowLocalStorage", "WindowOrWorkerGlobalScope", "WindowSessionStorage":
 		r.recordAmbientGlobalObjInterfaceMembers(
 			iface,
 			func() { r.sourceOnlyAmbientWindowAll = true },
@@ -683,7 +899,8 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalInterface(stmt *ast.Node) {
 				return r.sourceOnlyAmbientWindowProps
 			},
 		)
-	case "WorkerGlobalScope", "DedicatedWorkerGlobalScope", "SharedWorkerGlobalScope", "ServiceWorkerGlobalScope":
+	case "WorkerGlobalScope", "DedicatedWorkerGlobalScope", "SharedWorkerGlobalScope",
+		"ServiceWorkerGlobalScope", "FontFaceSource", "MessageEventTarget":
 		r.recordAmbientGlobalObjInterfaceMembers(
 			iface,
 			func() { r.sourceOnlyAmbientWorkerAll = true },
@@ -730,9 +947,7 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalInterface(stmt *ast.Node) {
 			}
 		}
 	case "NodeRequire":
-		if isCallableInterfaceAugmented(iface) {
-			r.sourceOnlyAmbientRequireType = true
-		}
+		r.recordAmbientRequireInterface(iface)
 	}
 }
 
@@ -784,12 +999,7 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalNamespace(stmt *ast.Node, en
 	}
 	nsName := name.AsIdentifier().Text
 	mod := stmt.AsModuleDeclaration()
-	var blockStmts []*ast.Node
-	if mod != nil && mod.Body != nil && mod.Body.Kind == ast.KindModuleBlock {
-		if mb := mod.Body.AsModuleBlock(); mb != nil && mb.Statements != nil {
-			blockStmts = mb.Statements.Nodes
-		}
-	}
+	blockStmts := moduleBodyStatements(mod)
 	switch nsName {
 	case "window":
 		if ast.GetModuleInstanceState(stmt) == ast.ModuleInstanceStateInstantiated && len(blockStmts) > 0 {
@@ -818,16 +1028,14 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalNamespace(stmt *ast.Node, en
 			}
 			switch cName.AsIdentifier().Text {
 			case "Require":
-				if isCallableInterfaceAugmented(child.AsInterfaceDeclaration()) {
-					r.sourceOnlyAmbientRequireType = true
-				}
+				r.recordAmbientRequireInterface(child.AsInterfaceDeclaration())
 			case "Global":
 				r.recordAmbientGlobalInterface(child)
 			}
 		}
 	case "jest":
-		// Type-only `@types/jest` namespace augmentations (`jest.It`, `jest.Lifecycle`)
-		// affect bare global `test`/`it`/hooks without blocking `jest.Matchers<R>`.
+		// Type-only `@types/jest` namespace augmentations (`jest.It`, `jest.Each`,
+		// `jest.Lifecycle`) affect bare global Jest calls without blocking `jest.Matchers<R>`.
 		for _, child := range blockStmts {
 			if child == nil || child.Kind != ast.KindInterfaceDeclaration {
 				continue
@@ -847,11 +1055,11 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalNamespace(stmt *ast.Node, en
 				}
 			case "Each":
 				if isCallableInterfaceAugmented(child.AsInterfaceDeclaration()) {
-					out := ensureGlobals()
-					out["test"] = true
-					out["it"] = true
-					out["fit"] = true
-					out["xit"] = true
+					r.sourceOnlyAmbientJestGlobalEach = true
+				}
+			case "Failing":
+				if r.isJestItInterfaceAugmented(child.AsInterfaceDeclaration()) {
+					r.sourceOnlyAmbientJestGlobalFailing = true
 				}
 			case "Lifecycle":
 				if isCallableInterfaceAugmented(child.AsInterfaceDeclaration()) {
@@ -869,6 +1077,67 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalNamespace(stmt *ast.Node, en
 	default:
 		if ast.GetModuleInstanceState(stmt) == ast.ModuleInstanceStateInstantiated {
 			ensureGlobals()[nsName] = true
+		}
+	}
+}
+
+func (r *AsyncAssertionResolver) recordJestTypesStatements(stmts []*ast.Node) {
+	ensureJestGlobalsValues := func() map[string]bool {
+		if r.sourceOnlyAugmentedModuleValues == nil {
+			r.sourceOnlyAugmentedModuleValues = map[string]map[string]bool{}
+		}
+		if r.sourceOnlyAugmentedModuleValues["@jest/globals"] == nil {
+			r.sourceOnlyAugmentedModuleValues["@jest/globals"] = map[string]bool{}
+		}
+		return r.sourceOnlyAugmentedModuleValues["@jest/globals"]
+	}
+	markJestGlobalsAll := func() {
+		if r.sourceOnlyAugmentedModuleAll == nil {
+			r.sourceOnlyAugmentedModuleAll = map[string]bool{}
+		}
+		r.sourceOnlyAugmentedModuleAll["@jest/globals"] = true
+	}
+	for _, stmt := range stmts {
+		if stmt == nil {
+			continue
+		}
+		switch stmt.Kind {
+		case ast.KindModuleDeclaration:
+			if name := stmt.Name(); name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "Global" {
+				r.recordJestTypesStatements(moduleBodyStatements(stmt.AsModuleDeclaration()))
+			}
+		case ast.KindInterfaceDeclaration:
+			name := stmt.Name()
+			if name == nil || name.Kind != ast.KindIdentifier {
+				continue
+			}
+			iface := stmt.AsInterfaceDeclaration()
+			switch name.AsIdentifier().Text {
+			case "It", "ItBase", "ItConcurrent", "ItConcurrentBase", "ItConcurrentExtended", "ItOnly":
+				if r.isJestItInterfaceAugmented(iface) {
+					vals := ensureJestGlobalsValues()
+					vals["test"] = true
+					vals["it"] = true
+				}
+			case "Each":
+				if isCallableInterfaceAugmented(iface) {
+					r.sourceOnlyAmbientJestModuleEach = true
+				}
+			case "Failing":
+				if r.isJestItInterfaceAugmented(iface) {
+					r.sourceOnlyAmbientJestModuleFailing = true
+				}
+			case "HookBase", "Lifecycle":
+				if isCallableInterfaceAugmented(iface) {
+					vals := ensureJestGlobalsValues()
+					vals["beforeEach"] = true
+					vals["afterEach"] = true
+					vals["beforeAll"] = true
+					vals["afterAll"] = true
+				}
+			case "TestFrameworkGlobals", "GlobalAdditions":
+				r.recordAmbientGlobalObjInterfaceMembers(iface, markJestGlobalsAll, ensureJestGlobalsValues)
+			}
 		}
 	}
 }
@@ -1124,18 +1393,30 @@ func (r *AsyncAssertionResolver) ensureSourceOnlyAmbientScan() {
 		if mod == nil {
 			continue
 		}
-		if ast.IsGlobalScopeAugmentation(stmt) && mod.Body != nil && mod.Body.Kind == ast.KindModuleBlock {
-			if mb := mod.Body.AsModuleBlock(); mb != nil && mb.Statements != nil {
-				r.recordAmbientGlobalStatements(mb.Statements.Nodes, ensureGlobals)
+		if ast.IsGlobalScopeAugmentation(stmt) {
+			if stmts := moduleBodyStatements(mod); len(stmts) > 0 {
+				r.recordAmbientGlobalStatements(stmts, ensureGlobals)
 			}
 		}
 		if mod.Name() != nil && mod.Name().Kind == ast.KindStringLiteral {
 			spec := mod.Name().AsStringLiteral().Text
+			// Ambient modules in script files may contain nested `global { ... }` blocks.
+			for _, inner := range moduleBodyStatements(mod) {
+				if inner != nil && inner.Kind == ast.KindModuleDeclaration && ast.IsGlobalScopeAugmentation(inner) {
+					if stmts := moduleBodyStatements(inner.AsModuleDeclaration()); len(stmts) > 0 {
+						r.recordAmbientGlobalStatements(stmts, ensureGlobals)
+					}
+				}
+			}
 			if spec == "node:module" || spec == "module" {
 				r.recordAugmentedModuleExports(spec, mod)
 				if r.sourceOnlyAugmentedModuleAll[spec] || r.sourceOnlyAugmentedModuleValues[spec]["createRequire"] {
 					r.sourceOnlyAugmentedCreateRequire = true
 				}
+				continue
+			}
+			if spec == "@jest/types" || strings.HasPrefix(spec, "@jest/types/") {
+				r.recordJestTypesStatements(moduleBodyStatements(mod))
 				continue
 			}
 			for _, m := range testFrameworkModuleNames {
@@ -1198,12 +1479,44 @@ func (r *AsyncAssertionResolver) isGlobalObjectPropAugmented(objName, prop strin
 	}
 }
 
-func (r *AsyncAssertionResolver) isSourceOnlyAmbientRequireType() bool {
+func (r *AsyncAssertionResolver) isSourceOnlyAmbientRequireSpec(spec string) bool {
 	if r == nil || r.typeChecker != nil {
 		return false
 	}
 	r.ensureSourceOnlyAmbientScan()
-	return r.sourceOnlyAmbientRequireType
+	return r.sourceOnlyAmbientRequireAll || r.sourceOnlyAmbientRequireSpecs[spec]
+}
+
+func (r *AsyncAssertionResolver) isSourceOnlyAmbientJestGlobalEach() bool {
+	if r == nil || r.typeChecker != nil {
+		return false
+	}
+	r.ensureSourceOnlyAmbientScan()
+	return r.sourceOnlyAmbientJestGlobalEach
+}
+
+func (r *AsyncAssertionResolver) isSourceOnlyAmbientJestModuleEach() bool {
+	if r == nil || r.typeChecker != nil {
+		return false
+	}
+	r.ensureSourceOnlyAmbientScan()
+	return r.sourceOnlyAmbientJestModuleEach
+}
+
+func (r *AsyncAssertionResolver) isSourceOnlyAmbientJestGlobalFailing() bool {
+	if r == nil || r.typeChecker != nil {
+		return false
+	}
+	r.ensureSourceOnlyAmbientScan()
+	return r.sourceOnlyAmbientJestGlobalFailing
+}
+
+func (r *AsyncAssertionResolver) isSourceOnlyAmbientJestModuleFailing() bool {
+	if r == nil || r.typeChecker != nil {
+		return false
+	}
+	r.ensureSourceOnlyAmbientScan()
+	return r.sourceOnlyAmbientJestModuleFailing
 }
 
 func (r *AsyncAssertionResolver) isSourceOnlyAmbientPromiseCtor() bool {
@@ -2220,7 +2533,9 @@ func (r *AsyncAssertionResolver) isSourceOnlySafeNodeModuleExpr(expr *ast.Node, 
 		}
 		// Require unshadowed global `require` (no local runtime/ambient binding)
 		// to load `node:module` without risking ambient/narrowed overloads.
-		return !r.hasSameFileValueDecl(r.resolveSymbol(reqIdent), true) && !r.isSourceOnlyAmbientGlobal("require")
+		return !r.isSourceOnlyAmbientRequireSpec(spec) &&
+			!r.hasSameFileValueDecl(r.resolveSymbol(reqIdent), true) &&
+			!r.isSourceOnlyAmbientGlobal("require")
 	}
 	if u.Kind != ast.KindIdentifier {
 		return false
@@ -2353,9 +2668,6 @@ func (r *AsyncAssertionResolver) isSourceOnlySafeCreateRequireExpr(expr *ast.Nod
 }
 
 func (r *AsyncAssertionResolver) isSourceOnlySafeRequireSymbol(sym *ast.Symbol) bool {
-	if r.isSourceOnlyAmbientRequireType() {
-		return false
-	}
 	if sym == nil {
 		return !r.isSourceOnlyAmbientGlobal("require")
 	}
@@ -2443,7 +2755,7 @@ func (r *AsyncAssertionResolver) verifiedModuleRequireSpec(node *ast.Node) (stri
 	}
 	sym := r.resolveSymbol(reqIdent)
 	if r == nil || r.typeChecker == nil {
-		if !r.isSourceOnlySafeRequireSymbol(sym) {
+		if r.isSourceOnlyAmbientRequireSpec(spec) || !r.isSourceOnlySafeRequireSymbol(sym) {
 			return "", false
 		}
 	}
@@ -2586,6 +2898,9 @@ func (r *AsyncAssertionResolver) frameworkExportFlags(sym *ast.Symbol) uint8 {
 			for _, m := range testFrameworkModuleNames {
 				if spec == m {
 					flags |= bit
+					if bit == frameworkExportTest && spec == "@jest/globals" {
+						flags |= frameworkExportJestGlobalsTest
+					}
 					break
 				}
 			}
@@ -2607,8 +2922,14 @@ func (r *AsyncAssertionResolver) frameworkExportFlags(sym *ast.Symbol) uint8 {
 			}
 			if propName != nil {
 				if name, ok := internalUtils.GetStaticPropertyName(propName); ok {
-					if bit := frameworkExportBitForName(name); bit != 0 && r.isTestFrameworkNamespaceExprForProp(vd.Initializer, name) {
-						flags |= bit
+					if bit := frameworkExportBitForName(name); bit != 0 {
+						spec, isImportMeta, ok := r.testFrameworkNamespaceModuleSpec(vd.Initializer)
+						if ok && (isImportMeta || spec == "" || !r.isSourceOnlyAugmentedModuleExport(spec, name)) {
+							flags |= bit
+							if bit == frameworkExportTest && !isImportMeta && spec == "@jest/globals" {
+								flags |= frameworkExportJestGlobalsTest
+							}
+						}
 					}
 				}
 			}
@@ -2620,9 +2941,14 @@ func (r *AsyncAssertionResolver) frameworkExportFlags(sym *ast.Symbol) uint8 {
 				init := r.unwrapCalleeExpr(vd.Initializer)
 				if init != nil && ast.IsAccessExpression(init) {
 					if name, ok := r.accessStaticNameThroughAssertions(init); ok {
-						if bit := frameworkExportBitForName(name); bit != 0 &&
-							r.isTestFrameworkNamespaceExprForProp(internalUtils.AccessExpressionObject(init), name) {
-							flags |= bit
+						if bit := frameworkExportBitForName(name); bit != 0 {
+							spec, isImportMeta, ok := r.testFrameworkNamespaceModuleSpec(internalUtils.AccessExpressionObject(init))
+							if ok && (isImportMeta || spec == "" || !r.isSourceOnlyAugmentedModuleExport(spec, name)) {
+								flags |= bit
+								if bit == frameworkExportTest && !isImportMeta && spec == "@jest/globals" {
+									flags |= frameworkExportJestGlobalsTest
+								}
+							}
 						}
 					}
 				}
@@ -2694,15 +3020,30 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isH
 		return false, false
 	}
 	sawModifier := false
+	sawEach := false
+	sawFailing := false
 	for cur != nil {
 		switch {
 		case cur.Kind == ast.KindIdentifier:
 			name := cur.AsIdentifier().Text
 			if sawModifier {
 				if r.isGlobalTestName(name) && r.isUnshadowedGlobalIdent(cur, name) {
+					if (sawEach && r.isSourceOnlyAmbientJestGlobalEach()) ||
+						(sawFailing && r.isSourceOnlyAmbientJestGlobalFailing()) {
+						return false, false
+					}
 					return false, true
 				}
-				return false, r.frameworkExportFlags(r.resolveSymbol(cur))&frameworkExportTest != 0
+				flags := r.frameworkExportFlags(r.resolveSymbol(cur))
+				if flags&frameworkExportTest == 0 {
+					return false, false
+				}
+				if flags&frameworkExportJestGlobalsTest != 0 &&
+					((sawEach && r.isSourceOnlyAmbientJestModuleEach()) ||
+						(sawFailing && r.isSourceOnlyAmbientJestModuleFailing())) {
+					return false, false
+				}
+				return false, true
 			}
 			if r.isGlobalTestOrHookName(name) && r.isUnshadowedGlobalIdent(cur, name) {
 				return isHookName(name), true
@@ -2720,17 +3061,30 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isH
 			obj := r.unwrapCalleeExpr(internalUtils.AccessExpressionObject(cur))
 			if (!sawModifier && r.isGlobalTestOrHookName(prop)) || (sawModifier && r.isGlobalTestName(prop)) {
 				if objName, ok := r.globalObjectName(obj); ok && !r.isGlobalObjectPropAugmented(objName, prop) {
+					if (sawEach && r.isSourceOnlyAmbientJestGlobalEach()) ||
+						(sawFailing && r.isSourceOnlyAmbientJestGlobalFailing()) {
+						return false, false
+					}
 					return !sawModifier && isHookName(prop), true
 				}
 			}
 			if (!sawModifier && isFrameworkExportedTestOrHookName(prop)) || (sawModifier && isFrameworkExportedTestName(prop)) {
-				if r.isTestFrameworkNamespaceExprForProp(obj, prop) {
+				if spec, isImportMeta, ok := r.testFrameworkNamespaceModuleSpec(obj); ok &&
+					(isImportMeta || spec == "" || !r.isSourceOnlyAugmentedModuleExport(spec, prop)) {
+					if !isImportMeta && spec == "@jest/globals" &&
+						((sawEach && r.isSourceOnlyAmbientJestModuleEach()) ||
+							(sawFailing && r.isSourceOnlyAmbientJestModuleFailing())) {
+						return false, false
+					}
 					return !sawModifier && isHookName(prop), true
 				}
 			}
 			switch prop {
 			case "only", "skip", "concurrent", "sequential", "failing", "fails":
 				sawModifier = true
+				if prop == "failing" {
+					sawFailing = true
+				}
 				cur = obj
 			default:
 				return false, false
@@ -2747,6 +3101,9 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isH
 			switch prop {
 			case "each", "for", "skipIf", "runIf":
 				sawModifier = true
+				if prop == "each" {
+					sawEach = true
+				}
 				cur = r.unwrapCalleeExpr(internalUtils.AccessExpressionObject(inner))
 			default:
 				return false, false
@@ -2761,6 +3118,9 @@ func (r *AsyncAssertionResolver) isVerifiedTestOrHookCallee(expr *ast.Node) (isH
 				return false, false
 			}
 			sawModifier = true
+			if prop == "each" {
+				sawEach = true
+			}
 			cur = r.unwrapCalleeExpr(internalUtils.AccessExpressionObject(tag))
 		default:
 			return false, false
@@ -4034,17 +4394,17 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 				return false
 			}
 		}
-		// Reordering two index signatures is only observable when their key
-		// domains can overlap AND intersecting their value types is order-sensitive.
+		// In TypeScript / tsgo (`findApplicableIndexInfo` + `resolveIntersectionTypeMembers`),
+		// only the plain `string` index signature is segregated from `applicableInfos`;
+		// any two non-`string` index signatures (`number`, `symbol`, template literals)
+		// preserve their declaration order across downstream intersections (`T & C`), so
+		// require their relative order to match whenever the type can be observed.
 		for i := range idxA {
 			for j := i + 1; j < len(idxA); j++ {
 				if matchIdx[i] < matchIdx[j] {
 					continue
 				}
 				if !indexKeyTypesMayOverlap(idxA[i].KeyType(), idxA[j].KeyType()) {
-					continue
-				}
-				if indexValueTypesCommute(c, idxA[i].ValueType(), idxA[j].ValueType()) {
 					continue
 				}
 				return false
@@ -4058,38 +4418,9 @@ func indexKeyTypesMayOverlap(k1 *checker.Type, k2 *checker.Type) bool {
 	if k1 == nil || k2 == nil {
 		return true
 	}
-	// In TypeScript / tsgo (`findApplicableIndexInfo`), only the plain `string`
-	// index signature is segregated from `applicableInfos`; every non-`string`
-	// index signature (`number`, `symbol`, template literals) is appended in
-	// `indexInfos` order and simultaneously matches `any`/`never` keys.
-	if k1.Flags()&checker.TypeFlagsString != 0 || k2.Flags()&checker.TypeFlagsString != 0 {
-		return false
-	}
-	return true
-}
-
-func isSimplePrimitiveOrLiteralType(t *checker.Type) bool {
-	if t == nil {
-		return false
-	}
-	const primitiveFlags = checker.TypeFlagsStringLike |
-		checker.TypeFlagsNumberLike |
-		checker.TypeFlagsBooleanLike |
-		checker.TypeFlagsBigIntLike |
-		checker.TypeFlagsESSymbolLike |
-		checker.TypeFlagsVoid |
-		checker.TypeFlagsUndefined |
-		checker.TypeFlagsNull |
-		checker.TypeFlagsNever |
-		checker.TypeFlagsUnknown
-	return t.Flags() != 0 && t.Flags()&^primitiveFlags == 0
-}
-
-func indexValueTypesCommute(c *observableTypeComparator, v1 *checker.Type, v2 *checker.Type) bool {
-	if v1 == v2 || c.equalTypes(v1, v2) {
-		return true
-	}
-	return isSimplePrimitiveOrLiteralType(v1) && isSimplePrimitiveOrLiteralType(v2)
+	s1 := k1.Flags()&checker.TypeFlagsString != 0
+	s2 := k2.Flags()&checker.TypeFlagsString != 0
+	return s1 == s2
 }
 
 func (c *observableTypeComparator) equalSetsUnordered(aList []*checker.Type, bList []*checker.Type) bool {
@@ -4824,12 +5155,33 @@ func (r *AsyncAssertionResolver) overloadCallbackParamCompatibleForAsync(
 	return r.allArmsBaseOrPromisedBase(retA, awaitedA) && r.allArmsBaseOrPromisedBase(retB, awaitedB)
 }
 
+func isCallResultDiscarded(callNode *ast.Node) bool {
+	if callNode == nil {
+		return false
+	}
+	outer := internalUtils.OutermostParenthesizedExpression(callNode)
+	if outer == nil || outer.Parent == nil {
+		return false
+	}
+	switch outer.Parent.Kind {
+	case ast.KindExpressionStatement, ast.KindVoidExpression:
+		return true
+	case ast.KindBinaryExpression:
+		return internalUtils.IsCommaOperator(outer.Parent) && outer.Parent.AsBinaryExpression().Left == outer
+	case ast.KindForStatement:
+		fs := outer.Parent.AsForStatement()
+		return fs != nil && (fs.Initializer == outer || fs.Incrementor == outer)
+	}
+	return false
+}
+
 func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 	a *checker.Signature,
 	b *checker.Signature,
 	argCount int,
 	argIdx int,
 	allowAnyCbReturn bool,
+	resultDiscarded bool,
 ) bool {
 	tc := r.typeChecker
 	if a == nil || b == nil || len(a.TypeParameters()) > 0 || len(b.TypeParameters()) > 0 {
@@ -4852,7 +5204,20 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 	}
 	retA := checker.Checker_getReturnTypeOfSignature(tc, a)
 	retB := checker.Checker_getReturnTypeOfSignature(tc, b)
-	if retA == nil || retB == nil || !typesObservablyIdentical(tc, retA, retB) {
+	if retA == nil || retB == nil {
+		return false
+	}
+	if resultDiscarded {
+		// When the call's return value is syntactically discarded (e.g. a
+		// standalone `test("...", () => { ... });` expression statement), no
+		// downstream expression can observe nominal aliases, intersection order,
+		// or index-signature declaration order on the return type; only
+		// control-flow (`never`) and TypeScript identity matter.
+		if (retA.Flags()|retB.Flags())&checker.TypeFlagsNever != 0 ||
+			!checker.Checker_isTypeIdenticalTo(tc, retA, retB) {
+			return false
+		}
+	} else if !typesObservablyIdentical(tc, retA, retB) {
 		return false
 	}
 	paramsA := a.Parameters()
@@ -4873,6 +5238,7 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 	argCount int,
 	argIdx int,
 	hasSpread bool,
+	resultDiscarded bool,
 ) overloadList {
 	list := overloadList{
 		entries:            entries,
@@ -4890,18 +5256,18 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 		return list
 	}
 	first := entries[0].sig
-	if !r.overloadSignaturesSameOutcome(first, first, argCount, argIdx, true) {
+	if !r.overloadSignaturesSameOutcome(first, first, argCount, argIdx, true, resultDiscarded) {
 		list.firstDiffOrder = entries[0].order
 		list.firstVoidDiffOrder = entries[0].order
 		return list
 	}
 	for k := 1; k < len(entries); k++ {
-		if list.firstDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, false) {
+		if list.firstDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, false, resultDiscarded) {
 			list.firstDiffOrder = entries[k].order
-			if list.firstVoidDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true) {
+			if list.firstVoidDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultDiscarded) {
 				list.firstVoidDiffOrder = entries[k].order
 			}
-		} else if list.firstVoidDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true) {
+		} else if list.firstVoidDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultDiscarded) {
 			list.firstVoidDiffOrder = entries[k].order
 		}
 		if list.firstDiffOrder >= 0 && list.firstVoidDiffOrder >= 0 {
@@ -4971,7 +5337,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 	if len(surviving) == 0 {
 		return table
 	}
-	table.allSurviving = r.summarizeOverloadList(surviving, key.argCount, key.argIdx, key.hasSpread)
+	table.allSurviving = r.summarizeOverloadList(surviving, key.argCount, key.argIdx, key.hasSpread, key.resultDiscarded)
 	// Index literal-discriminated candidates ONCE per callee shape by grouping
 	// overloads that share the same `(paramType, optional)` type BEFORE
 	// inspecting union members (avoiding O(overloads * unionWidth) CPU and
@@ -5132,7 +5498,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 			}
 			for _, gk := range groupOrder {
 				grp := groupMap[gk]
-				grp.list = r.summarizeOverloadList(grp.list.entries, key.argCount, key.argIdx, key.hasSpread)
+				grp.list = r.summarizeOverloadList(grp.list.entries, key.argCount, key.argIdx, key.hasSpread, key.resultDiscarded)
 				hasUndef := false
 				for _, part := range internalUtils.UnionTypeParts(gk.paramType) {
 					if unit := canonicalUnitType(tc, part); unit != nil {
@@ -5147,7 +5513,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 					table.byLiteral[undef] = append(table.byLiteral[undef], grp)
 				}
 			}
-			table.fallback = r.summarizeOverloadList(fallbackEntries, key.argCount, key.argIdx, key.hasSpread)
+			table.fallback = r.summarizeOverloadList(fallbackEntries, key.argCount, key.argIdx, key.hasSpread, key.resultDiscarded)
 			return table
 		}
 	}
@@ -5165,6 +5531,7 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 	skipIdx int,
 	hasSpread bool,
 	allowAnyCbReturn bool,
+	resultDiscarded bool,
 ) bool {
 	if len(list.entries) == 0 {
 		return false
@@ -5179,7 +5546,7 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 		firstDiff = list.firstVoidDiffOrder
 	}
 	if !hasSpread && (allEq || (!checkAllCandidates && resolvedOrder >= 0 && firstDiff >= 0 && resolvedOrder <= firstDiff)) {
-		if r.overloadSignaturesSameOutcome(list.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn) {
+		if r.overloadSignaturesSameOutcome(list.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultDiscarded) {
 			return false
 		}
 	}
@@ -5193,7 +5560,7 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 		if !checkAllCandidates && resolvedOrder >= 0 && entry.order >= resolvedOrder {
 			break
 		}
-		if !hasSpread && r.overloadSignaturesSameOutcome(entry.sig, resolvedKey, len(args), argIdx, allowAnyCbReturn) {
+		if !hasSpread && r.overloadSignaturesSameOutcome(entry.sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultDiscarded) {
 			continue
 		}
 		if hasSpread || !r.candidateRejectedByLiteralSibling(entry.sig, args, argIdx, skipIdx) {
@@ -5318,13 +5685,15 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 	if target := resolvedSig.Target(); target != nil && len(target.TypeParameters()) > 0 {
 		resolvedKey = target
 	}
+	resultDiscarded := isCallResultDiscarded(callNode)
 	key := overloadTableKey{
-		calleeType:     calleeType,
-		callChainFlags: callChainFlags,
-		argCount:       len(args),
-		typeArgCount:   typeArgCount,
-		argIdx:         argIdx,
-		hasSpread:      hasSpread,
+		calleeType:      calleeType,
+		callChainFlags:  callChainFlags,
+		argCount:        len(args),
+		typeArgCount:    typeArgCount,
+		argIdx:          argIdx,
+		hasSpread:       hasSpread,
+		resultDiscarded: resultDiscarded,
 	}
 	var table *overloadTable
 	if r.overloadTableCache != nil {
@@ -5367,11 +5736,11 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 		allSurvivingFirstDiff = table.allSurviving.firstVoidDiffOrder
 	}
 	if !hasSpread && (allSurvivingEq || (!checkAllCandidates && resolvedOrder >= 0 && allSurvivingFirstDiff >= 0 && resolvedOrder <= allSurvivingFirstDiff)) {
-		if r.overloadSignaturesSameOutcome(table.allSurviving.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn) {
+		if r.overloadSignaturesSameOutcome(table.allSurviving.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultDiscarded) {
 			return false
 		}
 	}
-	if r.overloadListHasConflict(table.fallback, resolvedKey, resolvedOrder, checkAllCandidates, args, argIdx, -1, hasSpread, allowAnyCbReturn) {
+	if r.overloadListHasConflict(table.fallback, resolvedKey, resolvedOrder, checkAllCandidates, args, argIdx, -1, hasSpread, allowAnyCbReturn, resultDiscarded) {
 		return true
 	}
 	if table.discIdx >= 0 && len(table.byLiteral) > 0 &&
@@ -5405,7 +5774,7 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 					return true
 				}
 				for _, grp := range groups {
-					if r.overloadListHasConflict(grp.list, resolvedKey, resolvedOrder, checkAllCandidates, args, argIdx, table.discIdx, hasSpread, allowAnyCbReturn) {
+					if r.overloadListHasConflict(grp.list, resolvedKey, resolvedOrder, checkAllCandidates, args, argIdx, table.discIdx, hasSpread, allowAnyCbReturn, resultDiscarded) {
 						return true
 					}
 				}
