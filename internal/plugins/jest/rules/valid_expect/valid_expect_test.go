@@ -2189,9 +2189,41 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			// Callable intersection constituent order is observable (`ReadNumber & ReadString`
-			// resolves `read("key")` to `number`, while `ReadString & ReadNumber` resolves to `string`).
+			// resolves `read("key")` to `number`, while `ReadString & ReadNumber` resolves to `string`),
+			// including when wrapped inside a merged property of an object intersection.
 			{
 				Code: `type ReadNumber = (key: string) => number; type ReadString = (key: string) => string; declare function test(title: "works", cb?: (() => Promise<void>) | null): ReadNumber & ReadString; declare function test(title: "works", cb?: (() => void) | null): ReadString & ReadNumber; function getTitle(): "works" { return "works"; } const read = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const value: string = read("key"); void value;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `type ReadNumber = (key: string) => number; type ReadString = (key: string) => string; declare function test(title: "works", cb?: (() => Promise<void>) | null): { read: ReadNumber } & { read: ReadString }; declare function test(title: "works", cb?: (() => void) | null): { read: ReadString } & { read: ReadNumber }; function getTitle(): "works" { return "works"; } const holder = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const value: string = holder.read("key"); void value;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Setter-property merged intersection clears SymbolFlagsSetAccessor but keeps order-sensitive writeType.
+			{
+				Code: `type ReadNumber = (key: string) => number; type ReadString = (key: string) => string; interface A { set read(v: ReadNumber); } interface B { read: ReadString; } declare function captureWrite<T>(box: { set read(v: T) }): T; declare function test(title: "works", cb?: (() => Promise<void>) | null): A & B; declare function test(title: "works", cb?: (() => void) | null): B & A; function getTitle(): "works" { return "works"; } const holder = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const value: string = captureWrite(holder)("key"); void value;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Overlapping template-literal index signatures intersect value types in declaration/constituent order.
+			{
+				Code: "type ReadNumber = (key: string) => number; type ReadString = (key: string) => string; interface A { [key: `app_${string}`]: ReadNumber; } interface B { [key: `${string}_api`]: ReadString; } declare function test(title: \"works\", cb?: (() => Promise<void>) | null): A & B; declare function test(title: \"works\", cb?: (() => void) | null): B & A; function getTitle(): \"works\" { return \"works\"; } const holder = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const value: string = holder.app_foo_api(\"key\"); void value;",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			// Pure data intersections with no call/construct signatures are commutative
+			// (`Data & Info` and `Info & Data` are observably identical).
+			{
+				Code: `interface Data { id: number } interface Info { name: string } declare function test(title: string, cb: () => Promise<void>): Data & Info; declare function test(title: string, cb: () => void): Info & Data; test("commutative data intersection", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				Output: []string{
+					`interface Data { id: number } interface Info { name: string } declare function test(title: string, cb: () => Promise<void>): Data & Info; declare function test(title: string, cb: () => void): Info & Data; test("commutative data intersection", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "asyncMustBeAwaited"},
 				},
@@ -3296,6 +3328,108 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},
+		{
+			name:         "jest-source-only-window-index-signature-no-crash.ts",
+			code:         "import { test, expect } from '@jest/globals'; declare global { interface Window { [key: `app_${string}`]: unknown } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-declare-global-promise-then-overloads.ts",
+			code:         `import { expect } from '@jest/globals'; declare global { interface Promise<T> { then(cb: (value: T) => Promise<void>): Promise<'async'>; then(cb: (value: T) => void): Promise<'sync'>; } } const receipt = Promise.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); const expected: Promise<'sync'> = receipt; void expected;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-declare-global-promise-catch-overloads.ts",
+			code:         `import { expect } from '@jest/globals'; declare global { interface Promise<T> { catch(cb: (reason: unknown) => Promise<void>): Promise<'async'>; catch(cb: (reason: unknown) => void): Promise<'sync'>; } } const receipt = Promise.reject(7).catch(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); const expected: Promise<'sync'> = receipt; void expected;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-declare-global-promise-finally-overloads.ts",
+			code:         `import { expect } from '@jest/globals'; declare global { interface Promise<T> { finally(cb: () => Promise<void>): Promise<'async'>; finally(cb: () => void): Promise<'sync'>; } } const receipt = Promise.resolve(7).finally(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); const expected: Promise<'sync'> = receipt; void expected;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-script-for-var-test.ts",
+			code:         `for (var test: { (t: string, cb: () => Promise<void>): number; (t: string, cb: () => void): string } = null as any; false; ) {} const result = globalThis.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-script-for-of-var-test.ts",
+			code:         `declare const items: Array<{ (t: string, cb: () => Promise<void>): number; (t: string, cb: () => void): string }>; for (var test of items) {} const result = globalThis.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-window-computed-const-key-overload.ts",
+			code:         `import { expect } from '@jest/globals'; const key = 'test' as const; declare global { interface Window { [key](t: string, cb: () => Promise<void>): number; [key](t: string, cb: () => void): string; } } const result = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-window-test-does-not-block-bare-test.ts",
+			code:         `import { expect } from '@jest/globals'; declare global { interface Window { test(t: string, cb: () => Promise<void>): number; test(t: string, cb: () => void): string; } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-window-extends-does-not-block-promise-then.ts",
+			code:         `import { expect } from '@jest/globals'; interface Settings { mode: string } declare global { interface Window extends Settings {} } Promise.resolve(1).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-create-require-import-meta-url.ts",
+			code:         `import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); const { test: spec, expect } = require('@jest/globals'); spec('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-create-require-filename.ts",
+			code:         `import { createRequire } from 'node:module'; const require = createRequire(__filename); const { test: spec, expect } = require('@jest/globals'); spec('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-create-require-annotated-rejected.ts",
+			code:         `import { createRequire } from 'node:module'; const require: (id: '@jest/globals') => { test(t: string, cb: () => Promise<void>): number; test(t: string, cb: () => void): string; expect: any } = createRequire(import.meta.url) as any; const { test: spec, expect } = require('@jest/globals'); const result = spec('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-non-null-asserted-imported-test.ts",
+			code:         `import { test as spec, expect } from '@jest/globals'; spec!('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-declare-module-matchers-only-still-fixes.ts",
+			code:         `import { test, expect } from '@jest/globals'; declare module '@jest/globals' { interface Matchers<R> { toBeReady(): R } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-self-inherits-window-overload.ts",
+			code:         `export {}; declare global { interface Window { test(t: string, cb: () => Promise<void>): number; test(t: string, cb: () => void): string; } } const result = self.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-window-inherits-globalThis-namespace-overload.ts",
+			code:         `import { expect } from '@jest/globals'; declare global { namespace globalThis { function test(t: string, cb: () => Promise<void>): number; function test(t: string, cb: () => void): string; } } const result = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-narrowed-create-require-alias-rejected.ts",
+			code:         `import { createRequire } from 'node:module'; type StrictRequire = (id: '@jest/globals') => { test(title: string, cb: () => Promise<void>): number; test(title: string, cb: () => void): string; expect: any }; const makeReq: (url: string) => StrictRequire = createRequire; const require = makeReq(import.meta.url); const { test, expect } = require('@jest/globals'); const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fileName := tspath.ResolvePath(root.Dir, tc.name)
@@ -3555,6 +3689,138 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 					t.Fatalf("%s diagnostic %d had no fix; expected autofix", tc.name, i)
 				}
 			}
+		}
+	}
+
+	// Source-only scaling: 2,048 same-file ambient `test` overloads and 2,048
+	// calls must classify the symbol once rather than rescanning all overloads
+	// on every call.
+	var sourceOnlyAmbientOverloads strings.Builder
+	sourceOnlyAmbientOverloads.WriteString("import { expect } from '@jest/globals';\n")
+	for i := range 2048 {
+		fmt.Fprintf(&sourceOnlyAmbientOverloads, "declare function test(title: 'k%d', cb: () => void): void;\n", i)
+	}
+	for i := range 2048 {
+		fmt.Fprintf(&sourceOnlyAmbientOverloads, "test('k%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
+	}
+	root := fixtures.GetRootDir()
+	scalingFile := tspath.ResolvePath(root.Dir, "jest-source-only-ambient-overloads-2048x2048.ts")
+	scalingFS := utils.NewOverlayVFS(root.FS, map[string]string{scalingFile: sourceOnlyAmbientOverloads.String()})
+	scalingHost := utils.CreateCompilerHost(root.Dir, scalingFS)
+	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{scalingFile},
+		Host:            scalingHost,
+		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("source-only scaling NewFromRoots: %v", err)
+	}
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{sourceProgram},
+		TargetsByProgram: [][]string{{scalingFile}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     valid_expect.ValidExpectRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return valid_expect.ValidExpectRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("source-only scaling PrepareLintPlan: %v", err)
+	}
+	var sourceOnlyDiags []rule.RuleDiagnostic
+	start := time.Now()
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				sourceOnlyDiags = append(sourceOnlyDiags, d)
+			},
+		},
+	}); err != nil {
+		t.Fatalf("source-only scaling RunLinter: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("jest-source-only-ambient-overloads-2048x2048 took %v; expected linear-time execution", elapsed)
+	}
+	if len(sourceOnlyDiags) != 2048 {
+		t.Fatalf("jest-source-only-ambient-overloads-2048x2048 reported %d diagnostics; want 2048", len(sourceOnlyDiags))
+	}
+	for i, d := range sourceOnlyDiags {
+		if len(d.Fixes()) != 0 {
+			t.Fatalf("jest-source-only-ambient-overloads-2048x2048 diagnostic %d unexpectedly had a fix", i)
+		}
+	}
+
+	// Source-only scaling: 2,048 ambient `require` overloads and 2,048
+	// `require('@jest/globals').test(...)` calls must also scale linearly.
+	var sourceOnlyRequireOverloads strings.Builder
+	sourceOnlyRequireOverloads.WriteString("import { expect } from '@jest/globals';\n")
+	for i := range 2048 {
+		fmt.Fprintf(&sourceOnlyRequireOverloads, "declare function require(id: 'm%d'): { test(t: string, cb: () => void): void };\n", i)
+	}
+	for i := range 2048 {
+		fmt.Fprintf(&sourceOnlyRequireOverloads, "require('@jest/globals').test('k%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
+	}
+	reqScalingFile := tspath.ResolvePath(root.Dir, "jest-source-only-ambient-require-overloads-2048x2048.ts")
+	reqScalingFS := utils.NewOverlayVFS(root.FS, map[string]string{reqScalingFile: sourceOnlyRequireOverloads.String()})
+	reqScalingHost := utils.CreateCompilerHost(root.Dir, reqScalingFS)
+	reqSourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{reqScalingFile},
+		Host:            reqScalingHost,
+		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("source-only require scaling NewFromRoots: %v", err)
+	}
+	reqLintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{reqSourceProgram},
+		TargetsByProgram: [][]string{{reqScalingFile}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     valid_expect.ValidExpectRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return valid_expect.ValidExpectRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("source-only require scaling PrepareLintPlan: %v", err)
+	}
+	var reqSourceOnlyDiags []rule.RuleDiagnostic
+	reqStart := time.Now()
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       reqLintPlan,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				reqSourceOnlyDiags = append(reqSourceOnlyDiags, d)
+			},
+		},
+	}); err != nil {
+		t.Fatalf("source-only require scaling RunLinter: %v", err)
+	}
+	if elapsed := time.Since(reqStart); elapsed > 2*time.Second {
+		t.Fatalf("jest-source-only-ambient-require-overloads-2048x2048 took %v; expected linear-time execution", elapsed)
+	}
+	if len(reqSourceOnlyDiags) != 2048 {
+		t.Fatalf("jest-source-only-ambient-require-overloads-2048x2048 reported %d diagnostics; want 2048", len(reqSourceOnlyDiags))
+	}
+	for i, d := range reqSourceOnlyDiags {
+		if len(d.Fixes()) != 0 {
+			t.Fatalf("jest-source-only-ambient-require-overloads-2048x2048 diagnostic %d unexpectedly had a fix", i)
 		}
 	}
 }

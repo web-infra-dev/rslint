@@ -1061,6 +1061,21 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: `type ReadNumber = (key: string) => number; type ReadString = (key: string) => string; declare function test(title: "works", cb?: (() => Promise<void>) | null): { read: ReadNumber } & { read: ReadString }; declare function test(title: "works", cb?: (() => void) | null): { read: ReadString } & { read: ReadNumber }; function getTitle(): "works" { return "works"; } const holder = test(getTitle(), () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const value: string = holder.read("key"); void value;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: `interface Data { id: number } interface Info { name: string } declare function test(title: string, cb: () => Promise<void>): Data & Info; declare function test(title: string, cb: () => void): Info & Data; test("commutative data intersection", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				Output: []string{
+					`interface Data { id: number } interface Info { name: string } declare function test(title: string, cb: () => Promise<void>): Data & Info; declare function test(title: string, cb: () => void): Info & Data; test("commutative data intersection", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
 				Output: []string{
 					`type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
@@ -1832,6 +1847,66 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 		{
 			name:         "source-only-same-file-ambient-overloads.ts",
 			code:         `import { expect } from '@rstest/core'; declare function test(title: string, cb: () => Promise<void>): number; declare function test(title: string, cb: () => void): string; const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-window-index-signature-no-crash.ts",
+			code:         "import { test, expect } from '@rstest/core'; declare global { interface Window { [key: `app_${string}`]: unknown } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-declare-global-promise-then-overloads.ts",
+			code:         `import { expect } from '@rstest/core'; declare global { interface Promise<T> { then(cb: (value: T) => Promise<void>): Promise<'async'>; then(cb: (value: T) => void): Promise<'sync'>; } } const receipt = Promise.resolve(7).then(() => { expect(Promise.resolve(7)).resolves.toBe(7); }); const expected: Promise<'sync'> = receipt; void expected;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-declare-global-import-meta-rstest-overloads.ts",
+			code:         `import { expect } from '@rstest/core'; declare global { interface ImportMeta { rstest: { test(title: string, cb: () => Promise<void>): number; test(title: string, cb: () => void): string; }; } } const result = import.meta.rstest.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-declare-global-import-meta-env-still-fixes.ts",
+			code:         `import { expect } from '@rstest/core'; declare global { interface ImportMeta { readonly env: { NODE_ENV: string }; } } import.meta.rstest.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-declare-module-matchers-only-still-fixes.ts",
+			code:         `import { test, expect } from '@rstest/core'; declare module '@rstest/core' { interface Matchers<T> { toBeReady(): T } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-window-test-does-not-block-bare-test.ts",
+			code:         `import { expect } from '@rstest/core'; declare global { interface Window { test(t: string, cb: () => Promise<void>): number; test(t: string, cb: () => void): string; } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-create-require-import-meta-url.ts",
+			code:         `import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); const { test: spec, expect } = require('@rstest/core'); spec('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-non-null-asserted-imported-test.ts",
+			code:         `import { test as spec, expect } from '@rstest/core'; spec!('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "source-only-declare-module-interface-only-modifier-overloads.ts",
+			code:         `import { test, expect } from '@rstest/core'; declare module '@rstest/core' { interface TestAPI { only(title: string, cb: () => Promise<void>): number; only(title: string, cb: () => void): string; } } const result = test.only('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "source-only-declare-module-export-default-class-overloads.ts",
+			code:         `import mod, { expect } from '@rstest/core'; declare module '@rstest/core' { export default class DefaultApi { static test(title: string, cb: () => Promise<void>): number; static test(title: string, cb: () => void): string; } } const result = mod.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
 		},
