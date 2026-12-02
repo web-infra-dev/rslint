@@ -247,7 +247,7 @@ bases:
 				}
 				resolveError = `"` + subpath + `" is not exported under the conditions ` + string(conditions) + " from package " + tspath.GetDirectoryPath(view.exportsFile) + " (see exports field in " + view.exportsFile + ")"
 				if view.unresolved {
-					missingExport = true
+					missingExport = !view.directoryExport
 					resolveError = "Package path " + subpath + " is exported from package " + tspath.GetDirectoryPath(view.exportsFile) + ", but no valid target file was found (see exports field in " + view.exportsFile + ")"
 				}
 				// A found package's exports failure cannot fall through to a
@@ -294,6 +294,7 @@ type nodeResolutionFS struct {
 	resolved          map[string]string
 	activeDirectories map[string]bool
 	unresolved        bool
+	directoryExport   bool
 	request           string
 	noModuleSearch    bool
 	blockedDirectory  string
@@ -423,6 +424,7 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 	case strings.HasSuffix(physical, nodeDirectoryExportSuffix):
 		// Upstream rejects directory targets with a trailing separator.
 		f.unresolved = true
+		f.directoryExport = true
 		return true
 	case strings.HasSuffix(physical, "/"+nodeMainTarget+nodeTargetSuffix):
 		if f.fullySpecified {

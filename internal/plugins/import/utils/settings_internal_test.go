@@ -1135,17 +1135,32 @@ func TestResolveTypeScript(t *testing.T) {
 					"#dual-pkg": "dual-pkg",
 					"#broken-export": ["broken-export-pkg/theme", "./src/theme.css"],
 					"#unexported-pkg": ["unexported-pkg/theme", "./src/theme.css"],
+					"#dir-export": ["dir-export-pkg/theme", "dir-export-pkg/fallback"],
 					"#wild-query": "wild-pkg/theme.css?raw",
 					"#wild-frag": "wild-pkg/theme.css#blue",
 					"#wild-missing": ["wild-pkg/missing.css?raw", "./src/theme.css"],
 					"#dist-output": "./dist/theme-src.js",
+					"#dist-suffixed": "./dist/theme-suffixed.js",
 					"#dist-json": "./dist/config.json",
 					"#missing-versioned-types": {"types@>=5.0": "./src/for-v5.d.ts", "default": "./src/runtime.js"},
 					"#missing-custom-cond": {"custom-dev": "./src/dev-missing.ts", "default": "./src/runtime.js"},
+					"#nested-custom-cond": {"custom-dev": {"import": "./src/missing.d.ts", "default": "./src/theme-src.ts"}},
+					"#nested-v5-types": {"types@>=5.0": {"import": "./src/missing.d.ts", "default": "./src/theme-src.ts"}},
+					"#nested-custom-null": {"custom-dev": {"import": null, "default": "./src/theme-src.ts"}, "default": "./src/fallback.js"},
+					"#nested-custom-second-null": {"custom-dev": {"custom-extra": null, "default": "./src/theme-src.ts"}, "default": "./src/fallback.js"},
+					"#nested-custom-browser": {"custom-dev": {"browser": "./src/config.ts", "default": "./src/theme-src.ts"}},
+					"#nested-custom-broken-dts-arr": {"custom-dev": ["broken-dts-pkg/model.d.ts", "./src/theme-src.ts"]},
+					"#nested-custom-req-only": {"custom-dev": {"require": "./src/theme-src.ts"}},
 					"#custom-cond-css": {"custom-dev": "./src/theme.css", "default": "./src/fallback.js"},
 					"#custom-cond-css-only": {"custom-dev": "./src/theme.css"},
 					"#query-target": "./src/fallback.js?raw",
 					"#frag-target": "./src/fallback.js#blue",
+					"#query-trailing-slash": "./src/fallback.js?base=/",
+					"#frag-trailing-slash": "./src/fallback.js#/section/",
+					"#query-parent-ref": "./src/fallback.js?ref=../foo",
+					"#frag-parent-collapse": "./src/runtime.js#/../fallback.js",
+					"#query-parent-collapse": "./src/runtime.js?a=/../fallback.js",
+					"#dir-with-query": "./src/?a=1",
 					"#alt-require": {"require": "./src/theme.css"},
 					"#no-ext-link": [null, "no-ext-pkg/index"],
 					"#dotted-link": [null, "dotted-pkg/v1.2"],
@@ -1161,7 +1176,7 @@ func TestResolveTypeScript(t *testing.T) {
 					"moduleResolution": "NodeNext",
 					"rootDir": "src",
 					"outDir": "dist",
-					"customConditions": ["custom-dev"],
+					"customConditions": ["custom-dev", "custom-extra"],
 					"moduleSuffixes": [".ios", ""],
 					"paths": {
 						"#components/*": ["./src/components/*"]
@@ -1176,6 +1191,8 @@ func TestResolveTypeScript(t *testing.T) {
 			wantV4Types := writeCond("src/v4.d.ts", "export declare const v: number;")
 			wantFallbackJS := writeCond("src/fallback.js", "export default 1;")
 			wantThemeSrcTS := writeCond("src/theme-src.ts", "export const t = 1;")
+			writeCond("src/theme-suffixed.ts", "export const s = 1;")
+			wantThemeSuffixedIOS := writeCond("src/theme-suffixed.ios.ts", "export const s = 2;")
 			writeCond("src/config.ts", "export const cfg = 1;")
 			wantConfigJSON := writeCond("src/config.json", `{"ok":true}`)
 			writeCond("src/sub/theme.css", ".sub{}")
@@ -1191,7 +1208,10 @@ func TestResolveTypeScript(t *testing.T) {
 			writeCond("node_modules/dual-pkg/cjs.js", "module.exports = 1;")
 			wantDualESM := writeCond("node_modules/dual-pkg/esm.mjs", "export default 1;")
 			writeCond("node_modules/broken-export-pkg/package.json", `{"name":"broken-export-pkg","exports":{"./theme":"./missing.css"}}`)
+			writeCond("node_modules/broken-dts-pkg/package.json", `{"name":"broken-dts-pkg","exports":{"./model.d.ts":"./missing.d.ts"}}`)
 			writeCond("node_modules/unexported-pkg/package.json", `{"name":"unexported-pkg","exports":{"./other":"./other.css"}}`)
+			writeCond("node_modules/dir-export-pkg/package.json", `{"name":"dir-export-pkg","exports":{"./theme":"./assets/","./fallback":"./assets/index.js"}}`)
+			wantDirExportFallback := writeCond("node_modules/dir-export-pkg/assets/index.js", "export default 1;")
 			writeCond("node_modules/wild-pkg/package.json", `{"name":"wild-pkg","exports":{"./*":"./*"}}`)
 			wantWildCSS := writeCond("node_modules/wild-pkg/theme.css", ".wild{}")
 			writeCond("node_modules/no-ext-pkg/index.ts", "export const ext = 1;")
@@ -1221,17 +1241,32 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#dual-pkg';
 				import '#broken-export';
 				import '#unexported-pkg';
+				import '#dir-export';
 				import '#wild-query';
 				import '#wild-frag';
 				import '#wild-missing';
 				import '#dist-output';
+				import '#dist-suffixed';
 				import '#dist-json';
 				import '#missing-versioned-types';
 				import '#missing-custom-cond';
+				import '#nested-custom-cond';
+				import '#nested-v5-types';
+				import '#nested-custom-null';
+				import '#nested-custom-second-null';
+				import '#nested-custom-browser';
+				import '#nested-custom-broken-dts-arr';
+				import '#nested-custom-req-only';
 				import '#custom-cond-css';
 				import '#custom-cond-css-only';
 				import '#query-target';
 				import '#frag-target';
+				import '#query-trailing-slash';
+				import '#frag-trailing-slash';
+				import '#query-parent-ref';
+				import '#frag-parent-collapse';
+				import '#query-parent-collapse';
+				import '#dir-with-query';
 				import '#alt-require';
 				import '#no-ext-link';
 				import '#dotted-link';
@@ -1244,35 +1279,48 @@ func TestResolveTypeScript(t *testing.T) {
 			condProgram := loadTSProgram(t, condDir, "tsconfig.json")
 			condCtx, condSources := loadFileSources(t, condProgram, condEntry)
 			condExpected := map[string]string{
-				"#css-over-js":             wantCSS,
-				"#null-css-before-js":      wantThemeCSS,
-				"#css-before-js-arr":       wantThemeCSS,
-				"#cond-arr-missing":        wantFallbackJS,
-				"#inactive-arr":            wantCSS,
-				"#null-arr":                wantCSS,
-				"#nested-local":            wantLocal,
-				"#nested-single":           wantLocal,
-				"#nested-pkg":              wantCSS,
-				"#arr-shadow":              wantCSS,
-				"#arr-wrapped-empty":       wantCSS,
-				"#empty-str-arr":           wantCSS,
-				"#/theme.css":              wantThemeCSS,
-				"#typed-pkg":               wantTypedPkgDTS,
-				"#dual-pkg":                wantDualESM,
-				"#unexported-pkg":          wantThemeCSS,
-				"#wild-query":              wantWildCSS,
-				"#wild-frag":               wantWildCSS,
-				"#dist-output":             wantThemeSrcTS,
-				"#dist-json":               wantConfigJSON,
-				"#missing-versioned-types": wantRuntimeDTS,
-				"#missing-custom-cond":     wantRuntimeDTS,
-				"#custom-cond-css":         wantFallbackJS,
-				"#query-target":            wantFallbackJS,
-				"#frag-target":             wantFallbackJS,
-				"#alt-require":             wantThemeCSS,
-				"#bool-arr":                wantFallbackJS,
-				"#components/Button.js":    wantButtonIOS,
-				"#versioned-types":         wantV4Types,
+				"#css-over-js":                  wantCSS,
+				"#null-css-before-js":           wantThemeCSS,
+				"#css-before-js-arr":            wantThemeCSS,
+				"#cond-arr-missing":             wantFallbackJS,
+				"#inactive-arr":                 wantCSS,
+				"#null-arr":                     wantCSS,
+				"#nested-local":                 wantLocal,
+				"#nested-single":                wantLocal,
+				"#nested-pkg":                   wantCSS,
+				"#arr-shadow":                   wantCSS,
+				"#arr-wrapped-empty":            wantCSS,
+				"#empty-str-arr":                wantCSS,
+				"#/theme.css":                   wantThemeCSS,
+				"#typed-pkg":                    wantTypedPkgDTS,
+				"#dual-pkg":                     wantDualESM,
+				"#unexported-pkg":               wantThemeCSS,
+				"#dir-export":                   wantDirExportFallback,
+				"#wild-query":                   wantWildCSS,
+				"#wild-frag":                    wantWildCSS,
+				"#dist-output":                  wantThemeSrcTS,
+				"#dist-suffixed":                wantThemeSuffixedIOS,
+				"#dist-json":                    wantConfigJSON,
+				"#missing-versioned-types":      wantRuntimeDTS,
+				"#missing-custom-cond":          wantRuntimeDTS,
+				"#nested-custom-cond":           wantThemeSrcTS,
+				"#nested-v5-types":              wantThemeSrcTS,
+				"#nested-custom-null":           wantFallbackJS,
+				"#nested-custom-second-null":    wantFallbackJS,
+				"#nested-custom-browser":        wantThemeSrcTS,
+				"#nested-custom-broken-dts-arr": wantThemeSrcTS,
+				"#custom-cond-css":              wantFallbackJS,
+				"#query-target":                 wantFallbackJS,
+				"#frag-target":                  wantFallbackJS,
+				"#query-trailing-slash":         wantFallbackJS,
+				"#frag-trailing-slash":          wantFallbackJS,
+				"#query-parent-ref":             wantFallbackJS,
+				"#frag-parent-collapse":         wantRuntimeDTS,
+				"#query-parent-collapse":        wantRuntimeDTS,
+				"#alt-require":                  wantThemeCSS,
+				"#bool-arr":                     wantFallbackJS,
+				"#components/Button.js":         wantButtonIOS,
+				"#versioned-types":              wantV4Types,
 			}
 			if noExtLinkCreated {
 				condExpected["#no-ext-link"] = wantFallbackJS
@@ -1281,11 +1329,60 @@ func TestResolveTypeScript(t *testing.T) {
 				condExpected["#dotted-link"] = wantFallbackJS
 			}
 			assertTSResolved(t, condCtx, condSources, condExpected)
-			condUnresolved := []string{"#missing-js-default", "#cond-nested-empty", "#nested-empty-arr", "#host-self-fallback", "#host-self-direct", "#broken-export", "#wild-missing", "#custom-cond-css-only"}
+			condUnresolved := []string{"#missing-js-default", "#cond-nested-empty", "#nested-empty-arr", "#host-self-fallback", "#host-self-direct", "#broken-export", "#wild-missing", "#nested-custom-req-only", "#custom-cond-css-only", "#dir-with-query"}
 			if runtime.GOOS != "windows" {
 				condUnresolved = append(condUnresolved, "#bs-pkg", "#bs-rel")
 			}
 			assertTSUnresolved(t, condCtx, condSources, condUnresolved)
+
+			// Strict moduleSuffixes without "" must not map ./dist/theme.js to plain src/theme.ts.
+			suffixDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(suffixDir); err == nil {
+				suffixDir = resolved
+			}
+			writeSuffix := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(suffixDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeSuffix("package.json", `{"name":"suffix-app","type":"module","imports":{"#theme":"./dist/theme.js"}}`)
+			writeSuffix("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","rootDir":"src","outDir":"dist","moduleSuffixes":[".native"]},"include":["src"]}`)
+			writeSuffix("src/theme.ts", "export const theme = 1;")
+			suffixEntry := writeSuffix("src/index.ts", "import '#theme';\n")
+			suffixProgram := loadTSProgram(t, suffixDir, "tsconfig.json")
+			suffixCtx, suffixSources := loadFileSources(t, suffixProgram, suffixEntry)
+			assertTSUnresolved(t, suffixCtx, suffixSources, []string{"#theme"})
+
+			// A hoisted extensionless file in root node_modules must not shadow a nearer app node_modules installation.
+			hoistDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(hoistDir); err == nil {
+				hoistDir = resolved
+			}
+			writeHoist := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(hoistDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeHoist("node_modules/ui/theme", "export const hoisted = 1;")
+			writeHoist("app/package.json", `{"name":"hoist-app","type":"module","imports":{"#theme":"ui/theme"}}`)
+			writeHoist("app/tsconfig.json", `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src"]}`)
+			wantAppUITheme := writeHoist("app/node_modules/ui/theme.ts", "export const local = 1;")
+			hoistEntry := writeHoist("app/src/index.ts", "import '#theme';\n")
+			hoistProgram := loadTSProgram(t, filepath.Join(hoistDir, "app"), "tsconfig.json")
+			hoistCtx, hoistSources := loadFileSources(t, hoistProgram, hoistEntry)
+			assertTSResolved(t, hoistCtx, hoistSources, map[string]string{"#theme": wantAppUITheme})
 
 			// allowArbitraryExtensions: true keeps .d.<ext>.ts priority over an exact node_modules asset file.
 			arbDir := t.TempDir()
