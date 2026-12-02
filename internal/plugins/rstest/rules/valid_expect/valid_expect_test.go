@@ -1580,6 +1580,38 @@ type HiddenAlias = { value: number };
 export declare function syncAlias(): PlainAlias;
 /** @internal */
 export declare function changedAlias(): HiddenAlias;
+type HiddenMemberAlias = {
+  /** @internal */
+  value: string;
+};
+type HiddenIndexAlias = {
+  /** @internal */
+  [k: string]: string;
+};
+type HiddenCallAlias = {
+  /** @internal */
+  (): void;
+};
+type HiddenCtorAlias = {
+  /** @internal */
+  new (): object;
+};
+type HiddenMethodAlias = {
+  /** @internal */
+  run(v: string): void;
+};
+export declare function makeHiddenMember(): HiddenMemberAlias;
+export declare function makeHiddenIndex(): HiddenIndexAlias;
+export declare function makeHiddenCall(): HiddenCallAlias;
+export declare function makeHiddenCtor(): HiddenCtorAlias;
+export declare function makeHiddenMethod(): HiddenMethodAlias;
+export type PublicOpt = { timeout: number };
+/** @internal */
+export type InternalOpt = { timeout: number };
+export type PublicShape = { value: string };
+type PrivateShape = { value: string };
+/** @internal */
+export type { PrivateShape as HiddenExportedShape };
 const domKeySync = (e: keyof HTMLElementEventMap): void => { void e; };
 const domKeyChanged = (e: keyof HTMLElementEventMap): void => { void e; };
 export function syncDomKey() { return domKeySync; }
@@ -1681,6 +1713,75 @@ export function changedDomKey() { return domKeyChanged; }
 						Code: "declare function test(n: string, cb: () => Promise<void>): {\n  /** @internal */\n  value: string;\n};\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  value: string;\n};\nexport const val = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
 						Output: []string{
 							"declare function test(n: string, cb: () => Promise<void>): {\n  /** @internal */\n  value: string;\n};\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  value: string;\n};\nexport const val = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "declare function test(n: string, cb: () => Promise<void>): {\n  /** @internal */\n  run(v: string): void;\n};\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  run(v: string): void;\n};\nexport const val = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Output: []string{
+							"declare function test(n: string, cb: () => Promise<void>): {\n  /** @internal */\n  run(v: string): void;\n};\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  run(v: string): void;\n};\nexport const val = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.makeHiddenMember>;\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  value: string;\n};\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.makeHiddenIndex>;\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  [k: string]: string;\n};\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.makeHiddenCall>;\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  (): void;\n};\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.makeHiddenCtor>;\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  new (): object;\n};\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.makeHiddenMethod>;\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  run(v: string): void;\n};\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type { PublicShape, HiddenExportedShape } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, inspect: (v: HiddenExportedShape) => void): void;\ndeclare function test(n: string, cb: () => void, inspect: (v: PublicShape) => void): void;\nexport let current: unknown;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, (v) => { current = v; });",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type { PublicShape, HiddenExportedShape } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): (inspect: (v: HiddenExportedShape) => void) => void;\ndeclare function test(n: string, cb: () => void): (inspect: (v: PublicShape) => void) => void;\nexport let current: unknown;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); })((v) => { current = v; });",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type { PublicOpt, InternalOpt } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, opts: InternalOpt): void;\ndeclare function test(n: string, cb: () => void, opts: PublicOpt): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, { timeout: 1000 });",
+						Output: []string{
+							"import type { PublicOpt, InternalOpt } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, opts: InternalOpt): void;\ndeclare function test(n: string, cb: () => void, opts: PublicOpt): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }, { timeout: 1000 });",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type { PublicShape, HiddenExportedShape } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, inspect: (v: HiddenExportedShape) => void): void;\ndeclare function test(n: string, cb: () => void, inspect: (v: PublicShape) => void): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, () => { void 0; });",
+						Output: []string{
+							"import type { PublicShape, HiddenExportedShape } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, inspect: (v: HiddenExportedShape) => void): void;\ndeclare function test(n: string, cb: () => void, inspect: (v: PublicShape) => void): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }, () => { void 0; });",
 						},
 						Errors: []rule_tester.InvalidTestCaseError{
 							{MessageId: "asyncMustBeAwaited"},

@@ -77,17 +77,19 @@ const (
 	callResultDiscarded callResultObserveMode = iota
 	callResultObservedAnnotated
 	callResultObservedInvoked
+	callResultObservedInvokedStrictParams
 	callResultObservedInferred
 )
 
 type overloadTableKey struct {
-	calleeType     *checker.Type
-	callChainFlags checker.SignatureFlags
-	argCount       int
-	typeArgCount   int
-	argIdx         int
-	hasSpread      bool
-	resultMode     callResultObserveMode
+	calleeType      *checker.Type
+	callChainFlags  checker.SignatureFlags
+	argCount        int
+	typeArgCount    int
+	argIdx          int
+	hasSpread       bool
+	resultMode      callResultObserveMode
+	strictParamMask uint64
 }
 
 type indexedOverload struct {
@@ -4586,11 +4588,19 @@ func minRequiredTypeArgs(sig *checker.Signature) int {
 	return count
 }
 
+func strictParamBit(mask uint64, idx int) bool {
+	if idx < 0 || idx >= 64 {
+		return true
+	}
+	return mask&(uint64(1)<<uint(idx)) != 0
+}
+
 func (r *AsyncAssertionResolver) overloadSiblingParamsIdentical(
 	sig *checker.Signature,
 	resolvedSig *checker.Signature,
 	argCount int,
 	argIdx int,
+	strictParamMask uint64,
 ) bool {
 	if argCount <= 1 {
 		return true
@@ -4615,12 +4625,199 @@ func (r *AsyncAssertionResolver) overloadSiblingParamsIdentical(
 		p1 := tc.GetTypeOfSymbol(sigParams[j])
 		p2 := tc.GetTypeOfSymbol(resParams[j])
 		if p1 == nil || p2 == nil ||
-			isOptionalParamSymbol(sigParams[j]) != isOptionalParamSymbol(resParams[j]) ||
-			!r.typesObservablyIdentical(p1, p2) {
+			isOptionalParamSymbol(sigParams[j]) != isOptionalParamSymbol(resParams[j]) {
+			return false
+		}
+		if strictParamBit(strictParamMask, j) {
+			if !r.typesObservablyIdenticalStrictEmit(p1, p2) {
+				return false
+			}
+		} else if !r.typesObservablyIdenticalForAnnotated(p1, p2) {
 			return false
 		}
 	}
 	return true
+}
+
+func fnHasExplicitThisParam(fn *ast.Node) bool {
+	if fn == nil {
+		return false
+	}
+	for _, p := range fn.Parameters() {
+		if p == nil || p.Kind != ast.KindParameter {
+			continue
+		}
+		if name := p.Name(); name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "this" {
+			return p.Type() != nil
+		}
+	}
+	return false
+}
+
+func fnBodyUsesThis(body *ast.Node) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if n == nil || found {
+			return true
+		}
+		if n.Kind == ast.KindThisKeyword {
+			found = true
+			return true
+		}
+		switch n.Kind {
+		case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
+			ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor,
+			ast.KindConstructor, ast.KindClassDeclaration, ast.KindClassExpression:
+			// Non-arrow functions and classes establish their own `this` binding.
+			return false
+		}
+		n.ForEachChild(walk)
+		return found
+	}
+	body.ForEachChild(walk)
+	return found
+}
+
+func fnBlockHasValueReturn(body *ast.Node) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if n == nil || found {
+			return true
+		}
+		if n.Kind == ast.KindReturnStatement {
+			if rs := n.AsReturnStatement(); rs != nil && rs.Expression != nil {
+				found = true
+				return true
+			}
+			return false
+		}
+		if ast.IsFunctionLike(n) || n.Kind == ast.KindClassDeclaration || n.Kind == ast.KindClassExpression {
+			return false
+		}
+		n.ForEachChild(walk)
+		return found
+	}
+	body.ForEachChild(walk)
+	return found
+}
+
+func fnMayObserveContextualParams(fn *ast.Node) bool {
+	u := ast.SkipParentheses(fn)
+	if u == nil || (u.Kind != ast.KindArrowFunction && u.Kind != ast.KindFunctionExpression) {
+		return true
+	}
+	for _, p := range u.Parameters() {
+		if p == nil || p.Type() == nil {
+			return true
+		}
+	}
+	return u.Kind == ast.KindFunctionExpression && !fnHasExplicitThisParam(u) && fnBodyUsesThis(u.Body())
+}
+
+// argMayObserveContextualType reports whether `arg` can receive an inferred
+// contextual type from its overload parameter and leak it into an emitted
+// declaration (e.g. `v => { exports.current = v }` or `{ onDone: v => ... }`).
+// Pure literals, already-declared identifiers, non-`const` assertions, pure
+// data object/array literals, and fully-annotated/zero-arg void callbacks
+// return false so benign option literals and unused callbacks stay fixable.
+func (r *AsyncAssertionResolver) argMayObserveContextualType(arg *ast.Node, depth int) bool {
+	if arg == nil || depth > 8 {
+		return true
+	}
+	u := ast.SkipParentheses(arg)
+	if u == nil {
+		return true
+	}
+	if u.Kind == ast.KindAsExpression || u.Kind == ast.KindTypeAssertionExpression {
+		if typeNode := u.Type(); typeNode != nil && !ast.IsConstTypeReference(typeNode) {
+			return false
+		}
+		return true
+	}
+	if u.Kind == ast.KindIdentifier || r.isLiteralSiblingArg(u) {
+		return false
+	}
+	switch u.Kind {
+	case ast.KindObjectLiteralExpression:
+		ol := u.AsObjectLiteralExpression()
+		if ol == nil || ol.Properties == nil {
+			return false
+		}
+		for _, prop := range ol.Properties.Nodes {
+			if prop == nil {
+				continue
+			}
+			switch prop.Kind {
+			case ast.KindShorthandPropertyAssignment:
+				continue
+			case ast.KindPropertyAssignment:
+				pa := prop.AsPropertyAssignment()
+				if pa == nil || pa.Name() == nil || pa.Name().Kind == ast.KindComputedPropertyName {
+					return true
+				}
+				if r.argMayObserveContextualType(pa.Initializer, depth+1) {
+					return true
+				}
+			default:
+				return true
+			}
+		}
+		return false
+	case ast.KindArrayLiteralExpression:
+		al := u.AsArrayLiteralExpression()
+		if al == nil || al.Elements == nil {
+			return false
+		}
+		for _, elem := range al.Elements.Nodes {
+			if elem == nil || elem.Kind == ast.KindOmittedExpression {
+				continue
+			}
+			if elem.Kind == ast.KindSpreadElement || r.argMayObserveContextualType(elem, depth+1) {
+				return true
+			}
+		}
+		return false
+	case ast.KindArrowFunction, ast.KindFunctionExpression:
+		if fnMayObserveContextualParams(u) {
+			return true
+		}
+		body := u.Body()
+		if body == nil {
+			return true
+		}
+		if body.Kind == ast.KindBlock {
+			return fnBlockHasValueReturn(body)
+		}
+		return r.argMayObserveContextualType(body, depth+1)
+	}
+	return true
+}
+
+func (r *AsyncAssertionResolver) strictParamMaskForCall(args []*ast.Node, argIdx int) uint64 {
+	var mask uint64
+	for j, arg := range args {
+		if j >= 64 {
+			return ^uint64(0)
+		}
+		var strict bool
+		if j == argIdx {
+			strict = fnMayObserveContextualParams(arg)
+		} else {
+			strict = r.argMayObserveContextualType(arg, 0)
+		}
+		if strict {
+			mask |= uint64(1) << uint(j)
+		}
+	}
+	return mask
 }
 
 func (r *AsyncAssertionResolver) isLiteralSiblingArg(arg *ast.Node) bool {
@@ -4862,35 +5059,71 @@ func (c *observableTypeComparator) memberSymbolIsDeprecated(sym *ast.Symbol) boo
 		memberDeclIsDeprecated(sym.ValueDeclaration)
 }
 
-// symbolsInternalEmitCompatible reports whether switching emitted declaration
-// references from `symA` to `symB` is safe under `stripInternal: true`. Two
-// distinct symbols where either carries `@internal` are incompatible even when
-// both are `@internal`, because a downstream consumer in `symB`'s declaring
-// scope may fall back structurally for `symA` while emitting a stripped named
-// reference for `symB`.
-func (c *observableTypeComparator) symbolsInternalEmitCompatible(symA *ast.Symbol, symB *ast.Symbol) bool {
-	if symA == symB {
-		return true
-	}
-	return !c.symbolHasInternalAnnotation(symA) && !c.symbolHasInternalAnnotation(symB)
-}
-
-func isInlineSignatureDecl(decl *ast.Node) bool {
+// isPureInlineTypeMember reports whether `decl` is a structural member or
+// signature inside an anonymous inline type expression (not owned by a named
+// `TypeAliasDeclaration`, `InterfaceDeclaration`, `ClassDeclaration`, or
+// `ClassExpression`). tsgo's `NodeBuilder` always synthesizes such members
+// structurally without referencing them by name, so `stripInternal` never
+// strips them differently across two identical inline overloads.
+func isPureInlineTypeMember(decl *ast.Node) bool {
 	if decl == nil {
 		return false
 	}
 	switch decl.Kind {
-	case ast.KindCallSignature, ast.KindConstructSignature, ast.KindFunctionType, ast.KindConstructorType:
-		return true
+	case ast.KindPropertySignature, ast.KindMethodSignature,
+		ast.KindIndexSignature, ast.KindCallSignature, ast.KindConstructSignature,
+		ast.KindFunctionType, ast.KindConstructorType, ast.KindTypeLiteral:
+	default:
+		return false
+	}
+	for cur := decl.Parent; cur != nil; cur = cur.Parent {
+		switch cur.Kind {
+		case ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration,
+			ast.KindClassDeclaration, ast.KindClassExpression:
+			return false
+		case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
+			ast.KindArrowFunction, ast.KindMethodDeclaration,
+			ast.KindVariableDeclaration, ast.KindSourceFile, ast.KindModuleBlock:
+			return true
+		}
 	}
 	return false
+}
+
+func symbolIsPureInlineTypeMember(sym *ast.Symbol) bool {
+	if sym == nil || len(sym.Declarations) == 0 {
+		return false
+	}
+	for _, d := range sym.Declarations {
+		if !isPureInlineTypeMember(d) {
+			return false
+		}
+	}
+	return sym.ValueDeclaration == nil || isPureInlineTypeMember(sym.ValueDeclaration)
+}
+
+// symbolsInternalEmitCompatible reports whether switching emitted declaration
+// references from `symA` to `symB` is safe under `stripInternal: true`. Two
+// distinct named symbols where either carries `@internal` are incompatible even
+// when both are `@internal`, because a downstream consumer may synthesize one
+// inline while referencing the other by name (where `stripInternal` drops the
+// declaration or member). Pure inline anonymous type members are always
+// synthesized structurally and only need matching `@internal` status.
+func (c *observableTypeComparator) symbolsInternalEmitCompatible(symA *ast.Symbol, symB *ast.Symbol) bool {
+	if symA == symB {
+		return true
+	}
+	if symbolIsPureInlineTypeMember(symA) && symbolIsPureInlineTypeMember(symB) {
+		return c.symbolHasInternalAnnotation(symA) == c.symbolHasInternalAnnotation(symB)
+	}
+	return !c.symbolHasInternalAnnotation(symA) && !c.symbolHasInternalAnnotation(symB)
 }
 
 func (c *observableTypeComparator) declsInternalEmitCompatible(declA *ast.Node, declB *ast.Node) bool {
 	if declA == declB {
 		return true
 	}
-	if isInlineSignatureDecl(declA) && isInlineSignatureDecl(declB) {
+	if isPureInlineTypeMember(declA) && isPureInlineTypeMember(declB) {
 		return c.declHasInternalAnnotation(declA) == c.declHasInternalAnnotation(declB)
 	}
 	return !c.declHasInternalAnnotation(declA) && !c.declHasInternalAnnotation(declB)
@@ -5111,7 +5344,7 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 		}
 		if propA != propB {
 			if c.tc.IsReadonlySymbol(propA) != c.tc.IsReadonlySymbol(propB) ||
-				(c.checkInternal && c.symbolHasInternalAnnotation(propA) != c.symbolHasInternalAnnotation(propB)) ||
+				(c.checkInternal && !c.symbolsInternalEmitCompatible(propA, propB)) ||
 				c.memberSymbolIsDeprecated(propA) != c.memberSymbolIsDeprecated(propB) {
 				return false
 			}
@@ -5132,7 +5365,7 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 			for i, ia := range idxA {
 				ib := idxB[i]
 				if ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() ||
-					(c.checkInternal && c.declHasInternalAnnotation(ia.Declaration()) != c.declHasInternalAnnotation(ib.Declaration())) ||
+					(c.checkInternal && !c.declsInternalEmitCompatible(ia.Declaration(), ib.Declaration())) ||
 					c.memberDeclIsDeprecated(ia.Declaration()) != c.memberDeclIsDeprecated(ib.Declaration()) ||
 					!c.equalTypes(ia.KeyType(), ib.KeyType()) || !c.equalTypes(ia.ValueType(), ib.ValueType()) {
 					return false
@@ -5146,7 +5379,7 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 			matched := false
 			for j, ib := range idxB {
 				if used[j] || ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() ||
-					(c.checkInternal && c.declHasInternalAnnotation(ia.Declaration()) != c.declHasInternalAnnotation(ib.Declaration())) ||
+					(c.checkInternal && !c.declsInternalEmitCompatible(ia.Declaration(), ib.Declaration())) ||
 					c.memberDeclIsDeprecated(ia.Declaration()) != c.memberDeclIsDeprecated(ib.Declaration()) {
 					continue
 				}
@@ -5521,8 +5754,8 @@ const sameFileNamespaceSkipFlags = checker.TypeFlagsStringOrNumberLiteral |
 	checker.TypeFlagsESSymbol
 
 const (
-	maxSameFileNamespaceSteps     = 256
-	sameFileNamespaceStepProbeMax = maxSameFileNamespaceSteps + 8
+	maxSameFileNamespaceSteps      = 256
+	maxSameFileNamespaceProbeDepth = 4
 )
 
 type sameFileNSTarjanEntry struct {
@@ -5533,20 +5766,22 @@ type sameFileNSTarjanEntry struct {
 }
 
 type sameFileNSTarjanState struct {
-	resolver  *AsyncAssertionResolver
-	nextIndex int
-	steps     int
-	aborted   bool
-	index     map[*checker.Type]int
-	lowLink   map[*checker.Type]int
-	onStack   map[*checker.Type]bool
-	stack     []sameFileNSTarjanEntry
+	resolver   *AsyncAssertionResolver
+	nextIndex  int
+	steps      int
+	probeLimit int
+	aborted    bool
+	index      map[*checker.Type]int
+	lowLink    map[*checker.Type]int
+	onStack    map[*checker.Type]bool
+	stack      []sameFileNSTarjanEntry
 }
 
 func (s *sameFileNSTarjanState) reset(r *AsyncAssertionResolver) {
 	s.resolver = r
 	s.nextIndex = 0
 	s.steps = 0
+	s.probeLimit = 0
 	s.aborted = false
 	clear(s.index)
 	clear(s.lowLink)
@@ -5557,11 +5792,12 @@ func (s *sameFileNSTarjanState) reset(r *AsyncAssertionResolver) {
 // visit runs Tarjan's SCC DFS from `t` to collect all same-file declaring
 // `ModuleDeclaration` scopes reachable from `t` in O(V + E), caching the exact
 // result for every member of each completed SCC (including recursive unions and
-// cyclic diamonds) in `resolver.typeSameFileNamespacesCache`. When the
-// traversal exceeds `sameFileNamespaceStepProbeMax`, any active ancestor `e`
-// whose own subtree provably discovered `> maxSameFileNamespaceSteps` distinct
-// reachable nodes is also cached as `{ok: false}` so repeated wrappers around
-// an oversized shared graph hit the cache in O(1).
+// cyclic diamonds) in `resolver.typeSameFileNamespacesCache`. If the root
+// exceeds `maxSameFileNamespaceSteps` while an inner child subgraph is active
+// (e.g. a shared oversized union reached after several sibling fields), a
+// bounded continuation (capped at `<= 2 * maxSameFileNamespaceSteps`) proves
+// whether the active shallow ancestors themselves exceed 256 distinct reachable
+// nodes so they are cached as `{ok: false}` without restarting or re-walking.
 func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 	if s.aborted || t == nil {
 		return
@@ -5581,9 +5817,20 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 		return
 	}
 	s.steps++
-	if s.steps > sameFileNamespaceStepProbeMax {
-		s.aborted = true
-		return
+	if s.steps > maxSameFileNamespaceSteps {
+		if s.probeLimit == 0 {
+			if len(s.stack) >= 2 {
+				probeIdx := min(len(s.stack)-1, maxSameFileNamespaceProbeDepth)
+				s.probeLimit = s.stack[probeIdx].entrySteps + maxSameFileNamespaceSteps
+			} else {
+				s.aborted = true
+				return
+			}
+		}
+		if len(s.stack) <= 1 || s.steps > s.probeLimit {
+			s.aborted = true
+			return
+		}
 	}
 	entrySteps := s.steps
 	idx := s.nextIndex
@@ -6550,11 +6797,15 @@ func overloadCallbackParamPureSingleSig(tc *checker.Checker, t *checker.Type) *c
 	return sigs[0]
 }
 
-func (r *AsyncAssertionResolver) signatureThisAndParamsIdentical(a *checker.Signature, b *checker.Signature) bool {
+func (r *AsyncAssertionResolver) signatureThisAndParamsIdentical(a *checker.Signature, b *checker.Signature, strictEmit bool) bool {
 	if a == nil || b == nil {
 		return false
 	}
 	tc := r.typeChecker
+	cmpType := r.typesObservablyIdenticalForAnnotated
+	if strictEmit {
+		cmpType = r.typesObservablyIdenticalStrictEmit
+	}
 	thisA := a.ThisParameter()
 	thisB := b.ThisParameter()
 	if (thisA != nil) != (thisB != nil) {
@@ -6563,7 +6814,7 @@ func (r *AsyncAssertionResolver) signatureThisAndParamsIdentical(a *checker.Sign
 	if thisA != nil {
 		tA := tc.GetTypeOfSymbol(thisA)
 		tB := tc.GetTypeOfSymbol(thisB)
-		if tA == nil || tB == nil || !r.typesObservablyIdentical(tA, tB) {
+		if tA == nil || tB == nil || !cmpType(tA, tB) {
 			return false
 		}
 	}
@@ -6582,7 +6833,7 @@ func (r *AsyncAssertionResolver) signatureThisAndParamsIdentical(a *checker.Sign
 		}
 		tA := tc.GetTypeOfSymbol(paramsA[i])
 		tB := tc.GetTypeOfSymbol(paramsB[i])
-		if tA == nil || tB == nil || !r.typesObservablyIdentical(tA, tB) {
+		if tA == nil || tB == nil || !cmpType(tA, tB) {
 			return false
 		}
 	}
@@ -6637,6 +6888,7 @@ func (r *AsyncAssertionResolver) overloadCallbackParamCompatibleForAsync(
 	symA *ast.Symbol,
 	symB *ast.Symbol,
 	allowAnyCbReturn bool,
+	strictCbParams bool,
 ) bool {
 	if symA == nil || symB == nil {
 		return false
@@ -6647,12 +6899,18 @@ func (r *AsyncAssertionResolver) overloadCallbackParamCompatibleForAsync(
 	if pA == nil || pB == nil {
 		return false
 	}
-	if isOptionalParamSymbol(symA) == isOptionalParamSymbol(symB) && r.typesObservablyIdentical(pA, pB) {
-		return true
+	if isOptionalParamSymbol(symA) == isOptionalParamSymbol(symB) {
+		if strictCbParams {
+			if r.typesObservablyIdenticalStrictEmit(pA, pB) {
+				return true
+			}
+		} else if r.typesObservablyIdenticalForAnnotated(pA, pB) {
+			return true
+		}
 	}
 	sigA := overloadCallbackParamPureSingleSig(tc, pA)
 	sigB := overloadCallbackParamPureSingleSig(tc, pB)
-	if sigA == nil || sigB == nil || !r.signatureThisAndParamsIdentical(sigA, sigB) {
+	if sigA == nil || sigB == nil || !r.signatureThisAndParamsIdentical(sigA, sigB, strictCbParams) {
 		return false
 	}
 	if allowAnyCbReturn {
@@ -6802,12 +7060,16 @@ func (r *AsyncAssertionResolver) isCallResultExplicitlyAnnotated(callNode *ast.N
 	return false
 }
 
-func isCallResultDirectlyInvoked(callNode *ast.Node) bool {
+func directInvocationOuterCall(callNode *ast.Node) *ast.CallExpression {
 	outer := internalUtils.OutermostParenthesizedExpression(callNode)
 	if outer == nil || outer.Parent == nil || outer.Parent.Kind != ast.KindCallExpression {
-		return false
+		return nil
 	}
-	return outer.Parent.AsCallExpression().Expression == outer
+	outerCall := outer.Parent.AsCallExpression()
+	if outerCall == nil || outerCall.Expression != outer {
+		return nil
+	}
+	return outerCall
 }
 
 func (r *AsyncAssertionResolver) callResultObserveModeOf(callNode *ast.Node) callResultObserveMode {
@@ -6817,7 +7079,14 @@ func (r *AsyncAssertionResolver) callResultObserveModeOf(callNode *ast.Node) cal
 	if r.isCallResultExplicitlyAnnotated(callNode) {
 		return callResultObservedAnnotated
 	}
-	if isCallResultDirectlyInvoked(callNode) {
+	if outerCall := directInvocationOuterCall(callNode); outerCall != nil {
+		if outerCall.Arguments != nil {
+			for _, arg := range outerCall.Arguments.Nodes {
+				if r.argMayObserveContextualType(arg, 0) {
+					return callResultObservedInvokedStrictParams
+				}
+			}
+		}
 		return callResultObservedInvoked
 	}
 	return callResultObservedInferred
@@ -6830,7 +7099,7 @@ func declHasOwnInternalAnnotationInFile(decl *ast.Node, sf *ast.SourceFile) bool
 		return false
 	}
 	text := sf.Text()
-	for _, jsdoc := range decl.JSDoc(nil) {
+	for _, jsdoc := range decl.JSDoc(sf) {
 		if jsdoc != nil && jsdoc.Pos() >= 0 && jsdoc.End() <= len(text) &&
 			strings.Contains(text[jsdoc.Pos():jsdoc.End()], "@internal") {
 			return true
@@ -7083,6 +7352,7 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 	argIdx int,
 	allowAnyCbReturn bool,
 	resultMode callResultObserveMode,
+	strictParamMask uint64,
 	ignoreDeprecation bool,
 ) bool {
 	tc := r.typeChecker
@@ -7130,8 +7400,13 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 		if !r.typesObservablyIdenticalForAnnotated(retA, retB) {
 			return false
 		}
-	case callResultObservedInvoked:
-		if !r.typesObservablyIdentical(retA, retB) {
+	case callResultObservedInvoked, callResultObservedInvokedStrictParams:
+		strictOuterParams := resultMode == callResultObservedInvokedStrictParams
+		if strictOuterParams {
+			if !r.typesObservablyIdentical(retA, retB) {
+				return false
+			}
+		} else if !r.typesObservablyIdenticalForAnnotated(retA, retB) {
 			return false
 		}
 		sigsA := internalUtils.GetCallSignatures(tc, retA)
@@ -7142,6 +7417,9 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 			}
 		} else {
 			for i := range sigsA {
+				if strictOuterParams && !r.signatureThisAndParamsIdentical(sigsA[i], sigsB[i], true) {
+					return false
+				}
 				if !r.typesObservablyIdenticalStrictEmit(
 					checker.Checker_getReturnTypeOfSignature(tc, sigsA[i]),
 					checker.Checker_getReturnTypeOfSignature(tc, sigsB[i]),
@@ -7162,10 +7440,10 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 		(resolved.HasRestParameter() && argIdx == len(paramsB)-1) {
 		return false
 	}
-	if !r.overloadCallbackParamCompatibleForAsync(paramsA[argIdx], paramsB[argIdx], allowAnyCbReturn) {
+	if !r.overloadCallbackParamCompatibleForAsync(paramsA[argIdx], paramsB[argIdx], allowAnyCbReturn, strictParamBit(strictParamMask, argIdx)) {
 		return false
 	}
-	return r.overloadSiblingParamsIdentical(cand, resolved, argCount, argIdx)
+	return r.overloadSiblingParamsIdentical(cand, resolved, argCount, argIdx, strictParamMask)
 }
 
 func (r *AsyncAssertionResolver) summarizeOverloadList(
@@ -7174,6 +7452,7 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 	argIdx int,
 	hasSpread bool,
 	resultMode callResultObserveMode,
+	strictParamMask uint64,
 ) overloadList {
 	list := overloadList{
 		entries:              entries,
@@ -7197,7 +7476,7 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 		return list
 	}
 	first := entries[0].sig
-	if !r.overloadSignaturesSameOutcome(first, first, argCount, argIdx, true, resultMode, true) {
+	if !r.overloadSignaturesSameOutcome(first, first, argCount, argIdx, true, resultMode, strictParamMask, true) {
 		list.firstDiffOrder = entries[0].order
 		list.firstVoidDiffOrder = entries[0].order
 		list.firstAnyDepDiffOrder = entries[0].order
@@ -7207,18 +7486,18 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 	firstDep := signatureIsDeprecated(r.typeChecker, first)
 	for k := 1; k < len(entries); k++ {
 		depDiffers := signatureIsDeprecated(r.typeChecker, entries[k].sig) != firstDep
-		if list.firstAnyDepDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, false, resultMode, true) {
+		if list.firstAnyDepDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, false, resultMode, strictParamMask, true) {
 			list.firstAnyDepDiffOrder = entries[k].order
 			if list.firstDiffOrder < 0 {
 				list.firstDiffOrder = entries[k].order
 			}
-			if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultMode, true) {
+			if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultMode, strictParamMask, true) {
 				list.firstVoidAnyDepDiff = entries[k].order
 				if list.firstVoidDiffOrder < 0 {
 					list.firstVoidDiffOrder = entries[k].order
 				}
 			}
-		} else if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultMode, true) {
+		} else if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultMode, strictParamMask, true) {
 			list.firstVoidAnyDepDiff = entries[k].order
 			if list.firstVoidDiffOrder < 0 {
 				list.firstVoidDiffOrder = entries[k].order
@@ -7306,7 +7585,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 	if len(surviving) == 0 {
 		return table
 	}
-	table.allSurviving = r.summarizeOverloadList(surviving, key.argCount, key.argIdx, key.hasSpread, key.resultMode)
+	table.allSurviving = r.summarizeOverloadList(surviving, key.argCount, key.argIdx, key.hasSpread, key.resultMode, key.strictParamMask)
 	// Index literal-discriminated candidates ONCE per callee shape by grouping
 	// overloads that share the same `(paramType, optional)` type BEFORE
 	// inspecting union members (avoiding O(overloads * unionWidth) CPU and
@@ -7467,7 +7746,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 			}
 			for _, gk := range groupOrder {
 				grp := groupMap[gk]
-				grp.list = r.summarizeOverloadList(grp.list.entries, key.argCount, key.argIdx, key.hasSpread, key.resultMode)
+				grp.list = r.summarizeOverloadList(grp.list.entries, key.argCount, key.argIdx, key.hasSpread, key.resultMode, key.strictParamMask)
 				hasUndef := false
 				for _, part := range internalUtils.UnionTypeParts(gk.paramType) {
 					if unit := canonicalUnitType(tc, part); unit != nil {
@@ -7482,7 +7761,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 					table.byLiteral[undef] = append(table.byLiteral[undef], grp)
 				}
 			}
-			table.fallback = r.summarizeOverloadList(fallbackEntries, key.argCount, key.argIdx, key.hasSpread, key.resultMode)
+			table.fallback = r.summarizeOverloadList(fallbackEntries, key.argCount, key.argIdx, key.hasSpread, key.resultMode, key.strictParamMask)
 			return table
 		}
 	}
@@ -7515,6 +7794,7 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 	hasSpread bool,
 	allowAnyCbReturn bool,
 	resultMode callResultObserveMode,
+	strictParamMask uint64,
 ) bool {
 	if len(list.entries) == 0 {
 		return false
@@ -7524,7 +7804,7 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 	}
 	allEq, firstDiff := list.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
 	if !hasSpread && (allEq || (!checkAllCandidates && resolvedOrder >= 0 && firstDiff >= 0 && resolvedOrder <= firstDiff)) {
-		if r.overloadSignaturesSameOutcome(list.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, false) {
+		if r.overloadSignaturesSameOutcome(list.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, strictParamMask, false) {
 			return false
 		}
 	}
@@ -7538,7 +7818,7 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 		if !checkAllCandidates && resolvedOrder >= 0 && entry.order >= resolvedOrder {
 			break
 		}
-		if !hasSpread && r.overloadSignaturesSameOutcome(entry.sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, false) {
+		if !hasSpread && r.overloadSignaturesSameOutcome(entry.sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, strictParamMask, false) {
 			continue
 		}
 		if hasSpread || !r.candidateRejectedByLiteralSibling(entry.sig, args, argIdx, skipIdx) {
@@ -7664,14 +7944,16 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 		resolvedKey = target
 	}
 	resultMode := r.callResultObserveModeOf(callNode)
+	strictParamMask := r.strictParamMaskForCall(args, argIdx)
 	key := overloadTableKey{
-		calleeType:     calleeType,
-		callChainFlags: callChainFlags,
-		argCount:       len(args),
-		typeArgCount:   typeArgCount,
-		argIdx:         argIdx,
-		hasSpread:      hasSpread,
-		resultMode:     resultMode,
+		calleeType:      calleeType,
+		callChainFlags:  callChainFlags,
+		argCount:        len(args),
+		typeArgCount:    typeArgCount,
+		argIdx:          argIdx,
+		hasSpread:       hasSpread,
+		resultMode:      resultMode,
+		strictParamMask: strictParamMask,
 	}
 	var table *overloadTable
 	if r.overloadTableCache != nil {
@@ -7710,11 +7992,11 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 	resolvedDeprecated := signatureIsDeprecated(tc, resolvedKey)
 	allSurvivingEq, allSurvivingFirstDiff := table.allSurviving.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
 	if !hasSpread && (allSurvivingEq || (!checkAllCandidates && resolvedOrder >= 0 && allSurvivingFirstDiff >= 0 && resolvedOrder <= allSurvivingFirstDiff)) {
-		if r.overloadSignaturesSameOutcome(table.allSurviving.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, false) {
+		if r.overloadSignaturesSameOutcome(table.allSurviving.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, strictParamMask, false) {
 			return false
 		}
 	}
-	if r.overloadListHasConflict(table.fallback, resolvedKey, resolvedOrder, resolvedDeprecated, checkAllCandidates, args, argIdx, -1, hasSpread, allowAnyCbReturn, resultMode) {
+	if r.overloadListHasConflict(table.fallback, resolvedKey, resolvedOrder, resolvedDeprecated, checkAllCandidates, args, argIdx, -1, hasSpread, allowAnyCbReturn, resultMode, strictParamMask) {
 		return true
 	}
 	if table.discIdx >= 0 && len(table.byLiteral) > 0 &&
@@ -7748,7 +8030,7 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 					return true
 				}
 				for _, grp := range groups {
-					if r.overloadListHasConflict(grp.list, resolvedKey, resolvedOrder, resolvedDeprecated, checkAllCandidates, args, argIdx, table.discIdx, hasSpread, allowAnyCbReturn, resultMode) {
+					if r.overloadListHasConflict(grp.list, resolvedKey, resolvedOrder, resolvedDeprecated, checkAllCandidates, args, argIdx, table.discIdx, hasSpread, allowAnyCbReturn, resultMode, strictParamMask) {
 						return true
 					}
 				}

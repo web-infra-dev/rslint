@@ -3344,6 +3344,38 @@ type HiddenAlias = { value: number };
 export declare function syncAlias(): PlainAlias;
 /** @internal */
 export declare function changedAlias(): HiddenAlias;
+type HiddenMemberAlias = {
+  /** @internal */
+  value: string;
+};
+type HiddenIndexAlias = {
+  /** @internal */
+  [k: string]: string;
+};
+type HiddenCallAlias = {
+  /** @internal */
+  (): void;
+};
+type HiddenCtorAlias = {
+  /** @internal */
+  new (): object;
+};
+type HiddenMethodAlias = {
+  /** @internal */
+  run(v: string): void;
+};
+export declare function makeHiddenMember(): HiddenMemberAlias;
+export declare function makeHiddenIndex(): HiddenIndexAlias;
+export declare function makeHiddenCall(): HiddenCallAlias;
+export declare function makeHiddenCtor(): HiddenCtorAlias;
+export declare function makeHiddenMethod(): HiddenMethodAlias;
+export type PublicOpt = { timeout: number };
+/** @internal */
+export type InternalOpt = { timeout: number };
+export type PublicShape = { value: string };
+type PrivateShape = { value: string };
+/** @internal */
+export type { PrivateShape as HiddenExportedShape };
 const domKeySync = (e: keyof HTMLElementEventMap): void => { void e; };
 const domKeyChanged = (e: keyof HTMLElementEventMap): void => { void e; };
 export function syncDomKey() { return domKeySync; }
@@ -3472,12 +3504,89 @@ export function changedDomKey() { return domKeyChanged; }
 						{MessageId: "asyncMustBeAwaited"},
 					},
 				},
-				// Identical inline return types with `@internal` property JSDoc produce
-				// byte-identical `.d.ts` output across both overloads and stay fixable.
+				// Identical inline return types with `@internal` property or method
+				// signature JSDoc produce byte-identical `.d.ts` output across both
+				// overloads and stay fixable.
 				{
 					Code: "declare function test(n: string, cb: () => Promise<void>): {\n  /** @internal */\n  value: string;\n};\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  value: string;\n};\nexport const val = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
 					Output: []string{
 						"declare function test(n: string, cb: () => Promise<void>): {\n  /** @internal */\n  value: string;\n};\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  value: string;\n};\nexport const val = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "declare function test(n: string, cb: () => Promise<void>): {\n  /** @internal */\n  run(v: string): void;\n};\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  run(v: string): void;\n};\nexport const val = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Output: []string{
+						"declare function test(n: string, cb: () => Promise<void>): {\n  /** @internal */\n  run(v: string): void;\n};\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  run(v: string): void;\n};\nexport const val = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// Inline `@internal` members are retained by `NodeBuilder`, whereas
+				// named cross-file type aliases have their `@internal` members stripped
+				// by `DeclarationTransformer` (TS2339/TS7053/TS2349/TS2351).
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.makeHiddenMember>;\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  value: string;\n};\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.makeHiddenIndex>;\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  [k: string]: string;\n};\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.makeHiddenCall>;\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  (): void;\n};\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.makeHiddenCtor>;\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  new (): object;\n};\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.makeHiddenMethod>;\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  run(v: string): void;\n};\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// A stripped named export (`/** @internal */ export type { PrivateShape as HiddenExportedShape }`)
+				// must not leak through a sibling callback or a directly invoked result's callback (TS2694).
+				{
+					Code: "import type { PublicShape, HiddenExportedShape } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, inspect: (v: HiddenExportedShape) => void): void;\ndeclare function test(n: string, cb: () => void, inspect: (v: PublicShape) => void): void;\nexport let current: unknown;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, (v) => { current = v; });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import type { PublicShape, HiddenExportedShape } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): (inspect: (v: HiddenExportedShape) => void) => void;\ndeclare function test(n: string, cb: () => void): (inspect: (v: PublicShape) => void) => void;\nexport let current: unknown;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); })((v) => { current = v; });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// Pure option literals and zero-arg void sibling callbacks cannot leak
+				// contextual parameter aliases and stay fixable.
+				{
+					Code: "import type { PublicOpt, InternalOpt } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, opts: InternalOpt): void;\ndeclare function test(n: string, cb: () => void, opts: PublicOpt): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, { timeout: 1000 });",
+					Output: []string{
+						"import type { PublicOpt, InternalOpt } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, opts: InternalOpt): void;\ndeclare function test(n: string, cb: () => void, opts: PublicOpt): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }, { timeout: 1000 });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import type { PublicShape, HiddenExportedShape } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, inspect: (v: HiddenExportedShape) => void): void;\ndeclare function test(n: string, cb: () => void, inspect: (v: PublicShape) => void): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, () => { void 0; });",
+					Output: []string{
+						"import type { PublicShape, HiddenExportedShape } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, inspect: (v: HiddenExportedShape) => void): void;\ndeclare function test(n: string, cb: () => void, inspect: (v: PublicShape) => void): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }, () => { void 0; });",
 					},
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
@@ -5868,26 +5977,20 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		}
 	}
 
-	// Typed scaling: a registration inside 2,048 nested namespace segments
-	// (even with an unrelated `@internal` tag elsewhere in the file so the
-	// full container walk runs) must resolve the source file once in O(N)
-	// instead of calling `GetSourceFileOfNode` at every segment (O(N^2)).
+	// Typed scaling: a registration inside 2,048 documented nested namespaces
+	// (`/** @public */ export namespace N_k { ... }`) must pass the already
+	// resolved `*ast.SourceFile` into `decl.JSDoc(sf)` in O(N) instead of
+	// calling `decl.JSDoc(nil)` and walking to the file root per level (O(N^2)).
 	var nestedSeg strings.Builder
-	nestedSeg.WriteString("/** @internal */\nexport const unrelatedMarker = 0;\n")
-	nestedSeg.WriteString("export namespace ")
 	for i := range 2048 {
-		if i > 0 {
-			nestedSeg.WriteByte('.')
-		}
-		fmt.Fprintf(&nestedSeg, "N%d", i)
+		fmt.Fprintf(&nestedSeg, "/** @public */\nexport namespace N%d {\n", i)
 	}
-	nestedSeg.WriteString(" {\n")
-	nestedSeg.WriteString("  export interface SyncPayload { value: number }\n")
-	nestedSeg.WriteString("  export interface AsyncPayload { value: number }\n")
 	nestedSeg.WriteString("  declare function test(title: string, cb: () => Promise<void>): { value: number };\n")
 	nestedSeg.WriteString("  declare function test(title: string, cb: () => void): { value: number };\n")
 	nestedSeg.WriteString("  export const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
-	nestedSeg.WriteString("}\n")
+	for range 2048 {
+		nestedSeg.WriteString("}\n")
+	}
 	nestedSegProg, nestedSegFile, err := helper.CreateTestProgram(nestedSeg.String(), "jest-deep-nested-namespace-2048.ts", "tsconfig.json")
 	if err != nil {
 		t.Fatalf("jest-deep-nested-namespace-2048: CreateTestProgram: %v", err)
@@ -5921,12 +6024,16 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		t.Fatalf("jest-deep-nested-namespace-2048 expected 1 fixable diagnostic, got %d diagnostics", len(nestedSegDiags))
 	}
 
-	// Typed scaling: 256 registrations wrapping one shared recursive union of
-	// 4,096 literals plus a 264-node cycle (above the 256-node visit limit)
-	// must cache `{ok: false}` on the oversized shared union and reuse the
-	// Tarjan scratch state so subsequent registrations hit cache in O(1).
+	// Typed scaling: 256 registrations wrapping 10 distinct object-valued
+	// fields BEFORE one shared recursive union of 4,096 literals plus a
+	// 264-node cycle (above the 256-node visit limit) must still cache
+	// `{ok: false}` on the shared union on the first registration and hit
+	// cache in O(1) on all subsequent registrations.
 	var overLimit strings.Builder
 	overLimit.WriteString("export namespace Unrelated { export const tag = 1; }\n")
+	for i := range 10 {
+		fmt.Fprintf(&overLimit, "type Prefix%d = { p%d: number };\n", i, i)
+	}
 	overLimit.WriteString("type OverLimit = Chain0")
 	for i := range 4096 {
 		fmt.Fprintf(&overLimit, " | 'o%d'", i)
@@ -5937,8 +6044,8 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	}
 	overLimit.WriteString("type Chain263 = { next: OverLimit };\n")
 	for i := range 256 {
-		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => Promise<void>): { value: OverLimit };\n", i)
-		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => void): { value: OverLimit };\n", i)
+		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => Promise<void>): { f0: Prefix0; f1: Prefix1; f2: Prefix2; f3: Prefix3; f4: Prefix4; f5: Prefix5; f6: Prefix6; f7: Prefix7; f8: Prefix8; f9: Prefix9; value: OverLimit };\n", i)
+		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => void): { f0: Prefix0; f1: Prefix1; f2: Prefix2; f3: Prefix3; f4: Prefix4; f5: Prefix5; f6: Prefix6; f7: Prefix7; f8: Prefix8; f9: Prefix9; value: OverLimit };\n", i)
 	}
 	for i := range 256 {
 		fmt.Fprintf(&overLimit, "export const o%d = test('o%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
@@ -5969,8 +6076,8 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 			},
 		},
 	})
-	if elapsed := time.Since(overLimitStart); elapsed > 100*time.Millisecond {
-		t.Fatalf("jest-overlimit-recursive-union-256x4096 took %v; expected cached oversized union under 100ms", elapsed)
+	if elapsed := time.Since(overLimitStart); elapsed > 250*time.Millisecond {
+		t.Fatalf("jest-overlimit-recursive-union-256x4096 took %v; expected cached oversized union under 250ms", elapsed)
 	}
 	if len(overLimitDiags) != 256 {
 		t.Fatalf("jest-overlimit-recursive-union-256x4096 reported %d diagnostics; want 256", len(overLimitDiags))
