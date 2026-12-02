@@ -1192,6 +1192,24 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: "declare function onAsync(s: string): void;\ndeclare function onSync(s: string): void;\ndeclare function test(n: string, cb: () => Promise<void>): typeof onAsync;\ndeclare function test(n: string, cb: () => void): typeof onSync;\nexport const cleanup: (s: string) => void = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Output: []string{
+					"declare function onAsync(s: string): void;\ndeclare function onSync(s: string): void;\ndeclare function test(n: string, cb: () => Promise<void>): typeof onAsync;\ndeclare function test(n: string, cb: () => void): typeof onSync;\nexport const cleanup: (s: string) => void = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "declare function onAsync(s: string): void;\ndeclare function onSync(s: string): void;\ndeclare function test(n: string, cb: () => Promise<void>): typeof onAsync;\ndeclare function test(n: string, cb: () => void): typeof onSync;\nexport const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); })('hello');",
+				Output: []string{
+					"declare function onAsync(s: string): void;\ndeclare function onSync(s: string): void;\ndeclare function test(n: string, cb: () => Promise<void>): typeof onAsync;\ndeclare function test(n: string, cb: () => void): typeof onSync;\nexport const result = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); })('hello');",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
 				Output: []string{
 					`type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
@@ -1497,6 +1515,12 @@ export declare function idle(): Task;
 declare function hidden(x: Secret): void;
 export declare function visible(x: Secret): void;
 export declare function pick(): typeof hidden;
+declare class Hidden { static cleanup(v: Secret): void }
+export declare class Public { static cleanup(v: Secret): void }
+export declare function pickStatic(): typeof Hidden.cleanup;
+const hiddenArrow = (v: Secret): void => { void v; };
+export const visibleArrow = (v: Secret): void => { void v; };
+export declare function pickArrow(): typeof hiddenArrow;
 `,
 			})
 			rule_tester.RunRuleTester(
@@ -1519,6 +1543,24 @@ export declare function pick(): typeof hidden;
 						},
 					},
 					{
+						Code: "import { idle } from './factory';\ndeclare function test<R>(n: string, cb: () => R, value: unknown): asserts value;\ndeclare const value: unknown;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); }, value);\nexport const receipt = value;",
+						Output: []string{
+							"import { idle } from './factory';\ndeclare function test<R>(n: string, cb: () => R, value: unknown): asserts value;\ndeclare const value: unknown;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return idle(); }, value);\nexport const receipt = value;",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import { idle } from './factory';\ndeclare function test<R>(n: string, cb: () => R, value: unknown): value is R;\ndeclare const value: unknown;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); }, value);\nexport const receipt = value;",
+						Output: []string{
+							"import { idle } from './factory';\ndeclare function test<R>(n: string, cb: () => R, value: unknown): value is R;\ndeclare const value: unknown;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return idle(); }, value);\nexport const receipt = value;",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
 						Code: "import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): number;\nexport const id = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
 						Output: []string{
 							"import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): number;\nexport const id = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
@@ -1529,6 +1571,18 @@ export declare function pick(): typeof hidden;
 					},
 					{
 						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pick>;\ndeclare function test(n: string, cb: () => void): typeof api.visible;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pickStatic>;\ndeclare function test(n: string, cb: () => void): typeof api.Public.cleanup;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pickArrow>;\ndeclare function test(n: string, cb: () => void): typeof api.visibleArrow;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
 						Errors: []rule_tester.InvalidTestCaseError{
 							{MessageId: "asyncMustBeAwaited"},
 						},

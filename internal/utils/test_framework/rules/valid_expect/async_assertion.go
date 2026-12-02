@@ -68,14 +68,31 @@ const (
 	topLevelRuntimePromiseCollision
 )
 
+type callResultObserveMode uint8
+
+const (
+	callResultDiscarded callResultObserveMode = iota
+	callResultObservedAnnotated
+	callResultObservedInvoked
+	callResultObservedInferred
+)
+
+type observableTypeEmitMode uint8
+
+const (
+	observableEmitRelaxed observableTypeEmitMode = iota
+	observableEmitStrict
+	observableEmitStrictSkipTopCallable
+)
+
 type overloadTableKey struct {
-	calleeType      *checker.Type
-	callChainFlags  checker.SignatureFlags
-	argCount        int
-	typeArgCount    int
-	argIdx          int
-	hasSpread       bool
-	resultDiscarded bool
+	calleeType     *checker.Type
+	callChainFlags checker.SignatureFlags
+	argCount       int
+	typeArgCount   int
+	argIdx         int
+	hasSpread      bool
+	resultMode     callResultObserveMode
 }
 
 type indexedOverload struct {
@@ -148,9 +165,9 @@ type scopeTrieEdge struct {
 }
 
 type observableTypePairKey struct {
-	a          *checker.Type
-	b          *checker.Type
-	strictEmit bool
+	a        *checker.Type
+	b        *checker.Type
+	emitMode observableTypeEmitMode
 }
 
 // AsyncAssertionResolver caches per-file lookup state for resolving whether an
@@ -204,6 +221,9 @@ type AsyncAssertionResolver struct {
 	modulePrivateInterfaces               map[string][]*ast.InterfaceDeclaration
 	scopeTrie                             map[scopeTrieEdge]uint32
 	scopeDeclaredNames                    map[uint32]map[string]bool
+	moduleScopeRoots                      map[string]uint32
+	ambientModuleDeclSpec                 map[string]string
+	ambientModuleHasInternalAlias         map[string]bool
 	frameworkExportFlagsCache             map[*ast.Symbol]uint8
 	frameworkNamespaceCache               map[*ast.Symbol]cachedFrameworkNamespace
 	sourceOnlyRequireSafeCache            map[*ast.Symbol]bool
@@ -887,102 +907,164 @@ func disqualifyExportAssignment(stmt *ast.Node, disqualified map[string]bool) {
 }
 
 const (
-	scopeRootUnrelated     uint32 = 0
-	scopeRootGlobal        uint32 = 1
-	scopeRootAmbientModule uint32 = 2
-	scopeFirstChildID      uint32 = 3
+	scopeRootUnrelated uint32 = 0
+	scopeRootGlobal    uint32 = 1
+	scopeFirstDynamic  uint32 = 2
 )
+
+type moduleScopeIndexState struct {
+	trie           map[scopeTrieEdge]uint32
+	scopedNames    map[uint32]map[string]bool
+	moduleRoots    map[string]uint32
+	moduleDeclSpec map[string]string
+	moduleHasAlias map[string]bool
+	disqualified   map[string]bool
+	nextID         uint32
+}
+
+func (s *moduleScopeIndexState) ensureScopeMap(id uint32) map[string]bool {
+	if id == scopeRootUnrelated {
+		return nil
+	}
+	m := s.scopedNames[id]
+	if m == nil {
+		m = map[string]bool{}
+		s.scopedNames[id] = m
+	}
+	return m
+}
+
+func (s *moduleScopeIndexState) moduleRoot(spec string) uint32 {
+	if existing, ok := s.moduleRoots[spec]; ok {
+		return existing
+	}
+	id := s.nextID
+	s.nextID++
+	s.moduleRoots[spec] = id
+	return id
+}
+
+func (s *moduleScopeIndexState) childScope(parent uint32, name string) uint32 {
+	if parent == scopeRootUnrelated {
+		return scopeRootUnrelated
+	}
+	edge := scopeTrieEdge{parent: parent, name: name}
+	if existing, ok := s.trie[edge]; ok {
+		return existing
+	}
+	id := s.nextID
+	s.nextID++
+	s.trie[edge] = id
+	return id
+}
+
+func (s *moduleScopeIndexState) recordDecl(scopeID uint32, moduleSpec string, name string) {
+	if name == "" {
+		return
+	}
+	if m := s.ensureScopeMap(scopeID); m != nil {
+		m[name] = true
+	}
+	if moduleSpec != "" {
+		if existing, ok := s.moduleDeclSpec[name]; !ok {
+			s.moduleDeclSpec[name] = moduleSpec
+		} else if existing != moduleSpec {
+			// Sentinel `""` marks names declared across 2+ distinct module specifiers.
+			s.moduleDeclSpec[name] = ""
+		}
+	}
+}
 
 func indexNestedDeclarations(
 	scopeID uint32,
+	moduleSpec string,
 	stmts []*ast.Node,
-	trie map[scopeTrieEdge]uint32,
-	nextID *uint32,
-	scopedNames map[uint32]map[string]bool,
-	globallyDisqualified map[string]bool,
+	state *moduleScopeIndexState,
 ) {
-	ensureScopeMap := func(id uint32) map[string]bool {
-		if id == scopeRootUnrelated {
-			return nil
-		}
-		m := scopedNames[id]
-		if m == nil {
-			m = map[string]bool{}
-			scopedNames[id] = m
-		}
-		return m
-	}
-	childScope := func(parent uint32, name string) uint32 {
-		if parent == scopeRootUnrelated {
-			return scopeRootUnrelated
-		}
-		edge := scopeTrieEdge{parent: parent, name: name}
-		if existing, ok := trie[edge]; ok {
-			return existing
-		}
-		id := *nextID
-		*nextID++
-		trie[edge] = id
-		return id
-	}
-	for _, s := range stmts {
-		if s == nil {
+	for _, stmt := range stmts {
+		if stmt == nil {
 			continue
 		}
-		switch s.Kind {
+		switch stmt.Kind {
 		case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindClassDeclaration,
 			ast.KindEnumDeclaration, ast.KindFunctionDeclaration:
-			if m := ensureScopeMap(scopeID); m != nil {
-				if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
-					m[id.AsIdentifier().Text] = true
-				}
+			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
+				state.recordDecl(scopeID, moduleSpec, id.AsIdentifier().Text)
 			}
 		case ast.KindVariableStatement:
-			if m := ensureScopeMap(scopeID); m != nil {
-				if vs := s.AsVariableStatement(); vs != nil && vs.DeclarationList != nil {
+			if scopeID != scopeRootUnrelated || moduleSpec != "" {
+				if vs := stmt.AsVariableStatement(); vs != nil && vs.DeclarationList != nil {
+					var names map[string]bool
+					if scopeID != scopeRootUnrelated {
+						names = state.ensureScopeMap(scopeID)
+					}
 					for _, decl := range vs.DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-						if decl != nil {
-							recordDeclaredBindingNames(decl.Name(), m)
+						if decl == nil {
+							continue
+						}
+						if moduleSpec != "" {
+							tmp := map[string]bool{}
+							recordDeclaredBindingNames(decl.Name(), tmp)
+							for n := range tmp {
+								state.recordDecl(scopeID, moduleSpec, n)
+							}
+						} else if names != nil {
+							recordDeclaredBindingNames(decl.Name(), names)
 						}
 					}
 				}
 			}
 		case ast.KindImportEqualsDeclaration:
-			if m := ensureScopeMap(scopeID); m != nil {
-				if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
-					m[id.AsIdentifier().Text] = true
-				}
+			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
+				state.recordDecl(scopeID, moduleSpec, id.AsIdentifier().Text)
 			}
-			if ie := s.AsImportEqualsDeclaration(); ie != nil {
-				disqualifyEntityNameRoot(ie.ModuleReference, globallyDisqualified)
+			if moduleSpec != "" {
+				state.moduleHasAlias[moduleSpec] = true
+			}
+			if ie := stmt.AsImportEqualsDeclaration(); ie != nil {
+				disqualifyEntityNameRoot(ie.ModuleReference, state.disqualified)
 			}
 		case ast.KindImportDeclaration:
-			if m := ensureScopeMap(scopeID); m != nil {
-				disqualifyImportDeclarationNames(s, m)
+			if scopeID != scopeRootUnrelated || moduleSpec != "" {
+				if moduleSpec != "" {
+					tmp := map[string]bool{}
+					disqualifyImportDeclarationNames(stmt, tmp)
+					for n := range tmp {
+						state.recordDecl(scopeID, moduleSpec, n)
+					}
+				} else if m := state.ensureScopeMap(scopeID); m != nil {
+					disqualifyImportDeclarationNames(stmt, m)
+				}
 			}
 		case ast.KindExportDeclaration:
-			disqualifyLocalExportDeclaration(s, globallyDisqualified)
+			if moduleSpec != "" {
+				if ed := stmt.AsExportDeclaration(); ed != nil && ed.ExportClause != nil {
+					state.moduleHasAlias[moduleSpec] = true
+				}
+			}
+			disqualifyLocalExportDeclaration(stmt, state.disqualified)
 		case ast.KindExportAssignment:
-			disqualifyExportAssignment(s, globallyDisqualified)
+			disqualifyExportAssignment(stmt, state.disqualified)
 		case ast.KindModuleDeclaration:
 			// Walk dotted namespace chains (`namespace A.B.C { ... }`) iteratively
 			// using an integer-keyed scope trie so deeply nested namespaces scale
 			// in O(N) time and O(1) space per level with zero path-string copies.
-			cur := s
+			cur := stmt
 			curID := scopeID
+			curSpec := moduleSpec
 			for cur != nil && cur.Kind == ast.KindModuleDeclaration {
 				if ast.IsGlobalScopeAugmentation(cur) {
 					curID = scopeRootGlobal
+					curSpec = ""
 				} else if name := cur.Name(); name != nil {
 					switch name.Kind {
 					case ast.KindStringLiteral:
-						curID = scopeRootAmbientModule
+						curSpec = name.AsStringLiteral().Text
+						curID = state.moduleRoot(curSpec)
 					case ast.KindIdentifier:
 						nsName := name.AsIdentifier().Text
-						if m := ensureScopeMap(curID); m != nil {
-							m[nsName] = true
-						}
-						curID = childScope(curID, nsName)
+						state.recordDecl(curID, curSpec, nsName)
+						curID = state.childScope(curID, nsName)
 					}
 				}
 				mod := cur.AsModuleDeclaration()
@@ -996,7 +1078,7 @@ func indexNestedDeclarations(
 				}
 				if mod.Body.Kind == ast.KindModuleBlock {
 					if mb := mod.Body.AsModuleBlock(); mb != nil && mb.Statements != nil {
-						indexNestedDeclarations(curID, mb.Statements.Nodes, trie, nextID, scopedNames, globallyDisqualified)
+						indexNestedDeclarations(curID, curSpec, mb.Statements.Nodes, state)
 					}
 				}
 				break
@@ -1005,9 +1087,9 @@ func indexNestedDeclarations(
 	}
 }
 
-func (r *AsyncAssertionResolver) enclosingAmbientScopeIDs(iface *ast.InterfaceDeclaration) []uint32 {
-	if r == nil || iface == nil || len(r.scopeDeclaredNames) == 0 {
-		return nil
+func (r *AsyncAssertionResolver) enclosingAmbientScope(iface *ast.InterfaceDeclaration) ([]uint32, string) {
+	if r == nil || iface == nil || (len(r.scopeDeclaredNames) == 0 && len(r.ambientModuleDeclSpec) == 0) {
+		return nil, ""
 	}
 	var mods []*ast.Node
 	for cur := iface.AsNode().Parent; cur != nil; cur = cur.Parent {
@@ -1016,10 +1098,11 @@ func (r *AsyncAssertionResolver) enclosingAmbientScopeIDs(iface *ast.InterfaceDe
 		}
 	}
 	if len(mods) == 0 {
-		return nil
+		return nil, ""
 	}
 	ids := make([]uint32, 0, len(mods))
 	curID := scopeRootUnrelated
+	enclosingSpec := ""
 	for i := len(mods) - 1; i >= 0; i-- {
 		mod := mods[i]
 		if ast.IsGlobalScopeAugmentation(mod) {
@@ -1028,8 +1111,14 @@ func (r *AsyncAssertionResolver) enclosingAmbientScopeIDs(iface *ast.InterfaceDe
 		} else if name := mod.Name(); name != nil {
 			switch name.Kind {
 			case ast.KindStringLiteral:
-				curID = scopeRootAmbientModule
-				ids = append(ids, curID)
+				spec := name.AsStringLiteral().Text
+				enclosingSpec = spec
+				if rootID, ok := r.moduleScopeRoots[spec]; ok {
+					curID = rootID
+					ids = append(ids, curID)
+				} else {
+					curID = scopeRootUnrelated
+				}
 			case ast.KindIdentifier:
 				if curID != scopeRootUnrelated && r.scopeTrie != nil {
 					if nextID, ok := r.scopeTrie[scopeTrieEdge{parent: curID, name: name.AsIdentifier().Text}]; ok {
@@ -1042,19 +1131,21 @@ func (r *AsyncAssertionResolver) enclosingAmbientScopeIDs(iface *ast.InterfaceDe
 			}
 		}
 	}
-	return ids
+	return ids, enclosingSpec
 }
 
 // ensureModulePrivateInterfaces indexes all top-level unexported interfaces in
 // an external module in a single O(N) pass, disqualifying any name that is
 // exported (directly, via `export { ... }`, `export default`/`export =`, or
 // `export import Alias = Target`), imported, or merged with another top-level
-// type/namespace binding. Declarations inside `declare global` and inside any
-// `declare module '<spec>'` (sharing one ambient-module root so `paths`-aliased
-// module augmentations like `@project/jest-types` and `@jest/types` merge) are
-// indexed in an O(1)-per-level namespace trie so sibling namespaces (e.g.
-// `Tools.Fixtures` beside `Global.GlobalAdditions`, or top-level
-// `namespace Other`) never falsely shadow a module-private interface.
+// type/namespace binding. Declarations inside `declare global` and per-specifier
+// `declare module '<spec>'` blocks are indexed in an O(1)-per-level namespace
+// trie so sibling namespaces within the same module (e.g. `Tools.Fixtures`
+// beside `Global.GlobalAdditions`) never falsely shadow, while `ambientModuleDeclSpec`
+// tracks names declared in any *other* `declare module '<otherSpec>'` block
+// (catching both `paths` aliases like `@project/jest-types` and re-exported
+// namespace augmentations like `export { Global as Tools } from '@jest/types'`
+// + `declare module './case.test.js' { namespace Tools { ... } }`).
 func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 	if r == nil || r.modulePrivateInterfacesChecked {
 		return
@@ -1064,10 +1155,15 @@ func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 		return
 	}
 	candidates := map[string][]*ast.InterfaceDeclaration{}
-	disqualified := map[string]bool{}
-	trie := map[scopeTrieEdge]uint32{}
-	scopedNames := map[uint32]map[string]bool{}
-	nextID := scopeFirstChildID
+	state := &moduleScopeIndexState{
+		trie:           map[scopeTrieEdge]uint32{},
+		scopedNames:    map[uint32]map[string]bool{},
+		moduleRoots:    map[string]uint32{},
+		moduleDeclSpec: map[string]string{},
+		moduleHasAlias: map[string]bool{},
+		disqualified:   map[string]bool{},
+		nextID:         scopeFirstDynamic,
+	}
 	for _, stmt := range r.sourceFile.Statements.Nodes {
 		if stmt == nil {
 			continue
@@ -1077,57 +1173,72 @@ func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
 				name := id.AsIdentifier().Text
 				if ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) {
-					disqualified[name] = true
+					state.disqualified[name] = true
 				} else if iface := stmt.AsInterfaceDeclaration(); iface != nil {
 					candidates[name] = append(candidates[name], iface)
 				}
 			}
 		case ast.KindTypeAliasDeclaration, ast.KindClassDeclaration, ast.KindEnumDeclaration:
 			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
-				disqualified[id.AsIdentifier().Text] = true
+				state.disqualified[id.AsIdentifier().Text] = true
 			}
 		case ast.KindImportEqualsDeclaration:
 			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
-				disqualified[id.AsIdentifier().Text] = true
+				state.disqualified[id.AsIdentifier().Text] = true
 			}
 			if ie := stmt.AsImportEqualsDeclaration(); ie != nil {
-				disqualifyEntityNameRoot(ie.ModuleReference, disqualified)
+				disqualifyEntityNameRoot(ie.ModuleReference, state.disqualified)
 			}
 		case ast.KindImportDeclaration:
-			disqualifyImportDeclarationNames(stmt, disqualified)
+			disqualifyImportDeclarationNames(stmt, state.disqualified)
 		case ast.KindExportDeclaration:
-			disqualifyLocalExportDeclaration(stmt, disqualified)
+			disqualifyLocalExportDeclaration(stmt, state.disqualified)
 		case ast.KindExportAssignment:
-			disqualifyExportAssignment(stmt, disqualified)
+			disqualifyExportAssignment(stmt, state.disqualified)
 		case ast.KindModuleDeclaration:
 			if !ast.IsGlobalScopeAugmentation(stmt) {
 				if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
-					disqualified[id.AsIdentifier().Text] = true
+					state.disqualified[id.AsIdentifier().Text] = true
 				}
 			}
-			indexNestedDeclarations(scopeRootUnrelated, []*ast.Node{stmt}, trie, &nextID, scopedNames, disqualified)
+			indexNestedDeclarations(scopeRootUnrelated, "", []*ast.Node{stmt}, state)
 		}
 	}
-	for name := range disqualified {
+	for name := range state.disqualified {
 		delete(candidates, name)
 	}
 	if len(candidates) > 0 {
 		r.modulePrivateInterfaces = candidates
 	}
-	if len(trie) > 0 {
-		r.scopeTrie = trie
+	if len(state.trie) > 0 {
+		r.scopeTrie = state.trie
 	}
-	if len(scopedNames) > 0 {
-		r.scopeDeclaredNames = scopedNames
+	if len(state.scopedNames) > 0 {
+		r.scopeDeclaredNames = state.scopedNames
+	}
+	if len(state.moduleRoots) > 0 {
+		r.moduleScopeRoots = state.moduleRoots
+	}
+	if len(state.moduleDeclSpec) > 0 {
+		r.ambientModuleDeclSpec = state.moduleDeclSpec
+	}
+	if len(state.moduleHasAlias) > 0 {
+		r.ambientModuleHasInternalAlias = state.moduleHasAlias
 	}
 }
 
-func (r *AsyncAssertionResolver) isShadowedInScopeIDs(name string, scopeIDs []uint32) bool {
-	if r == nil || len(scopeIDs) == 0 || len(r.scopeDeclaredNames) == 0 {
+func (r *AsyncAssertionResolver) isShadowedInAmbientScope(name string, scopeIDs []uint32, enclosingSpec string) bool {
+	if r == nil {
 		return false
 	}
 	for _, id := range scopeIDs {
 		if r.scopeDeclaredNames[id][name] {
+			return true
+		}
+	}
+	if enclosingSpec != "" && len(r.ambientModuleDeclSpec) > 0 {
+		if owner, ok := r.ambientModuleDeclSpec[name]; ok &&
+			(owner != enclosingSpec || r.ambientModuleHasInternalAlias[enclosingSpec]) {
 			return true
 		}
 	}
@@ -1191,7 +1302,7 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembersDepth(
 		visited[iface] = true
 		typeParamNames := interfaceTypeParamNameSet(iface)
 		r.ensureModulePrivateInterfaces()
-		enclosingScopeIDs := r.enclosingAmbientScopeIDs(iface)
+		enclosingScopeIDs, enclosingModuleSpec := r.enclosingAmbientScope(iface)
 		for _, clauseNode := range iface.HeritageClauses.Nodes {
 			if clauseNode == nil || clauseNode.Kind != ast.KindHeritageClause {
 				markAll()
@@ -1218,7 +1329,7 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembersDepth(
 					return
 				}
 				bases, ok := r.resolveModulePrivateInterfaces(baseName)
-				if !ok || r.isShadowedInScopeIDs(baseName, enclosingScopeIDs) {
+				if !ok || r.isShadowedInAmbientScope(baseName, enclosingScopeIDs, enclosingModuleSpec) {
 					markAll()
 					return
 				}
@@ -4656,11 +4767,12 @@ func isGenericTypeAlias(tc *checker.Checker, alias *checker.TypeAlias) bool {
 }
 
 type observableTypeComparator struct {
-	tc                 *checker.Checker
-	resolver           *AsyncAssertionResolver
-	strictEmitIdentity bool
-	active             map[[2]*checker.Type]struct{}
-	steps              int
+	tc                    *checker.Checker
+	resolver              *AsyncAssertionResolver
+	strictEmitIdentity    bool
+	skipTopCallableSymbol bool
+	active                map[[2]*checker.Type]struct{}
+	steps                 int
 }
 
 func (c *observableTypeComparator) declHasInternalAnnotation(decl *ast.Node) bool {
@@ -4709,7 +4821,46 @@ func (c *observableTypeComparator) memberSymbolIsDeprecated(sym *ast.Symbol) boo
 		c.memberDeclIsDeprecated(sym.ValueDeclaration)
 }
 
-func nominalObjectSymbol(t *checker.Type, strictEmit bool) *ast.Symbol {
+// isEmitTypeOfCallableSymbol mirrors tsgo's `shouldWriteTypeOfFunctionSymbol`
+// in its declaration node builder: static class methods, non-local named
+// functions, and top-level/module-block variable-bound arrow functions or
+// function expressions can be emitted as `typeof <sym>` in `.d.ts` files.
+func isEmitTypeOfCallableSymbol(sym *ast.Symbol) bool {
+	if sym == nil {
+		return false
+	}
+	if sym.Flags&ast.SymbolFlagsMethod != 0 && scanner.IsIdentifierText(sym.Name, core.LanguageVariantStandard) {
+		for _, decl := range sym.Declarations {
+			if decl != nil && ast.IsStatic(decl) {
+				return true
+			}
+		}
+	}
+	if sym.Flags&ast.SymbolFlagsFunction != 0 {
+		if sym.Parent != nil {
+			return true
+		}
+		for _, decl := range sym.Declarations {
+			if decl == nil || decl.Parent == nil {
+				continue
+			}
+			if decl.Parent.Kind == ast.KindSourceFile || decl.Parent.Kind == ast.KindModuleBlock {
+				return true
+			}
+			if (decl.Kind == ast.KindArrowFunction || decl.Kind == ast.KindFunctionExpression) &&
+				decl.Parent.Kind == ast.KindVariableDeclaration &&
+				decl.Parent.Parent != nil && decl.Parent.Parent.Kind == ast.KindVariableDeclarationList &&
+				decl.Parent.Parent.Parent != nil && decl.Parent.Parent.Parent.Kind == ast.KindVariableStatement &&
+				decl.Parent.Parent.Parent.Parent != nil &&
+				(decl.Parent.Parent.Parent.Parent.Kind == ast.KindSourceFile || decl.Parent.Parent.Parent.Parent.Kind == ast.KindModuleBlock) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nominalObjectSymbol(t *checker.Type, checkEmitCallables bool) *ast.Symbol {
 	if t == nil {
 		return nil
 	}
@@ -4720,15 +4871,13 @@ func nominalObjectSymbol(t *checker.Type, strictEmit bool) *ast.Symbol {
 	if sym.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface|ast.SymbolFlagsModule|ast.SymbolFlagsEnum) != 0 {
 		return sym
 	}
-	// In observed return/emit positions (`strictEmit`), `typeof api.visible`
-	// vs `typeof hidden` affects `.d.ts` naming (TS4023 / `@internal` TS2339),
-	// whereas in callback parameter positions structurally identical named
-	// functions remain interchangeable (with `@deprecated`/`@internal` checked
-	// per signature in `equalSignatures`).
-	if strictEmit && sym.Flags&ast.SymbolFlagsFunction != 0 &&
-		sym.Name != "" &&
-		sym.Name != ast.InternalSymbolNameFunction &&
-		sym.Name != ast.InternalSymbolNameType {
+	// In observed return/emit positions (`checkEmitCallables`), `typeof`
+	// callable symbols (`typeof api.visible`, `typeof api.Public.cleanup`,
+	// `typeof api.visibleArrow`) affect `.d.ts` naming (TS4023 / `@internal`
+	// TS2339), whereas in parameter positions and directly-invoked top-level
+	// calls structurally identical non-deprecated/non-internal callables remain
+	// interchangeable.
+	if checkEmitCallables && isEmitTypeOfCallableSymbol(sym) {
 		return sym
 	}
 	return nil
@@ -4754,6 +4903,13 @@ func (c *observableTypeComparator) equalTypes(a *checker.Type, b *checker.Type) 
 	}
 	c.active[pair] = struct{}{}
 	defer delete(c.active, pair)
+	skipTopCallable := c.skipTopCallableSymbol
+	if skipTopCallable {
+		// Only skip `typeof`-callable identity at the outermost directly-invoked
+		// return type (e.g. `test(...)('hello')`); nested return/property types
+		// inside the callable still keep full `strictEmitIdentity` checks.
+		c.skipTopCallableSymbol = false
+	}
 
 	// Generic type aliases carry observable phantom type arguments everywhere
 	// (e.g. `type Box<T> = { id: number }` lets callers recover `T`). For
@@ -4895,9 +5051,10 @@ func (c *observableTypeComparator) equalTypes(a *checker.Type, b *checker.Type) 
 		}
 		// Distinct nominal object symbols (classes, interfaces, class constructors,
 		// module/namespace objects such as `typeof import(...)` or `typeof AsyncAPI`,
-		// enums, and under `strictEmitIdentity` named functions) carry distinct
-		// emitted `.d.ts` references, exportability, and `@internal`/`@deprecated` surfaces.
-		if nominalObjectSymbol(a, c.strictEmitIdentity) != nominalObjectSymbol(b, c.strictEmitIdentity) {
+		// enums, and under `strictEmitIdentity` emit-nameable callables) carry
+		// distinct emitted `.d.ts` references, exportability, and `@internal`/`@deprecated` surfaces.
+		checkEmitCallables := c.strictEmitIdentity && !skipTopCallable
+		if nominalObjectSymbol(a, checkEmitCallables) != nominalObjectSymbol(b, checkEmitCallables) {
 			return false
 		}
 		classOrIfaceA := a.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0
@@ -5135,10 +5292,10 @@ func (c *observableTypeComparator) equalSignatures(sigsA []*checker.Signature, s
 	return true
 }
 
-func (r *AsyncAssertionResolver) typesObservablyIdenticalWithEmitMode(
+func (r *AsyncAssertionResolver) typesObservablyIdenticalWithMode(
 	a *checker.Type,
 	b *checker.Type,
-	strictEmit bool,
+	emitMode observableTypeEmitMode,
 ) bool {
 	if a == b {
 		return a != nil
@@ -5146,16 +5303,21 @@ func (r *AsyncAssertionResolver) typesObservablyIdenticalWithEmitMode(
 	if r == nil || r.typeChecker == nil || a == nil || b == nil {
 		return false
 	}
-	key := observableTypePairKey{a: a, b: b, strictEmit: strictEmit}
+	key := observableTypePairKey{a: a, b: b, emitMode: emitMode}
 	if r.observableTypeEqualCache != nil {
 		if cached, ok := r.observableTypeEqualCache[key]; ok {
 			return cached
 		}
-		if cached, ok := r.observableTypeEqualCache[observableTypePairKey{a: b, b: a, strictEmit: strictEmit}]; ok {
+		if cached, ok := r.observableTypeEqualCache[observableTypePairKey{a: b, b: a, emitMode: emitMode}]; ok {
 			return cached
 		}
 	}
-	cmp := observableTypeComparator{tc: r.typeChecker, resolver: r, strictEmitIdentity: strictEmit}
+	cmp := observableTypeComparator{
+		tc:                    r.typeChecker,
+		resolver:              r,
+		strictEmitIdentity:    emitMode != observableEmitRelaxed,
+		skipTopCallableSymbol: emitMode == observableEmitStrictSkipTopCallable,
+	}
 	eq := cmp.equalTypes(a, b)
 	if r.observableTypeEqualCache == nil {
 		r.observableTypeEqualCache = map[observableTypePairKey]bool{}
@@ -5171,13 +5333,13 @@ func (r *AsyncAssertionResolver) typesObservablyIdenticalWithEmitMode(
 // `SyncTitle`) and structurally identical named listener functions remain
 // interchangeable here; observed emit surfaces use
 // `typesObservablyIdenticalStrictEmit` to also preserve non-generic alias and
-// named function references in emitted `.d.ts` files.
+// emit-nameable callable references in emitted `.d.ts` files.
 func (r *AsyncAssertionResolver) typesObservablyIdentical(a *checker.Type, b *checker.Type) bool {
-	return r.typesObservablyIdenticalWithEmitMode(a, b, false)
+	return r.typesObservablyIdenticalWithMode(a, b, observableEmitRelaxed)
 }
 
 func (r *AsyncAssertionResolver) typesObservablyIdenticalStrictEmit(a *checker.Type, b *checker.Type) bool {
-	return r.typesObservablyIdenticalWithEmitMode(a, b, true)
+	return r.typesObservablyIdenticalWithMode(a, b, observableEmitStrict)
 }
 
 func (r *AsyncAssertionResolver) typeSetsObservablyIdentical(aList []*checker.Type, bList []*checker.Type) bool {
@@ -5482,31 +5644,82 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 	if asyncRet == nil {
 		return true
 	}
-	retDependsOnTP := func() bool {
-		if r.anyTargetTypeParamInEnclosingScope(callNode, target, targetTPs) {
-			return true
-		}
-		tRet := checker.Checker_getReturnTypeOfSignature(tc, target)
-		rRet := checker.Checker_getReturnTypeOfSignature(tc, resolvedSig)
-		return tRet == nil || rRet == nil || !r.typesObservablyIdenticalStrictEmit(tRet, rRet)
+	// Fast path: if `fnRetType` and `asyncRet` are already identical even under
+	// strict emit identity (including the common `Promise<void> == Promise<void>`
+	// pointer-equal case), skip all enclosing-scope and predicate checks.
+	if fnRetType != nil && r.typesObservablyIdenticalStrictEmit(fnRetType, asyncRet) {
+		return false
 	}
-	predDependsOnTP := func() bool {
+	const primitiveOrNullishFlags = checker.TypeFlagsStringLike | checker.TypeFlagsNumberLike |
+		checker.TypeFlagsBigIntLike | checker.TypeFlagsBooleanLike | checker.TypeFlagsESSymbolLike |
+		checker.TypeFlagsVoid | checker.TypeFlagsUndefined | checker.TypeFlagsNull | checker.TypeFlagsNever
+	isNonInstantiablePrimitive := func(t *checker.Type) bool {
+		return t != nil && t.Flags()&primitiveOrNullishFlags != 0 && t.Flags()&checker.TypeFlagsInstantiable == 0
+	}
+	checkedStrictEmit := false
+	cachedStrictEmit := false
+	needsStrictEmit := func() bool {
+		if checkedStrictEmit {
+			return cachedStrictEmit
+		}
+		checkedStrictEmit = true
+		resultDiscarded := isCallResultDiscarded(callNode)
+		isAssertsPred := func(tp *checker.TypePredicate) bool {
+			return tp != nil && (tp.Kind() == checker.TypePredicateKindAssertsIdentifier || tp.Kind() == checker.TypePredicateKindAssertsThis)
+		}
 		tpTarget := tc.GetTypePredicateOfSignature(target)
 		tpRes := tc.GetTypePredicateOfSignature(resolvedSig)
-		if tpTarget == nil && tpRes == nil {
+		if tpTarget != nil || tpRes != nil {
+			// Ordinary boolean type guards (`value is R`) perform no narrowing
+			// when discarded; truthiness assertions (`asserts value` with nil
+			// type) narrow independently of `R`.
+			if !resultDiscarded || isAssertsPred(tpTarget) || isAssertsPred(tpRes) {
+				if tpTarget == nil || tpRes == nil || tpTarget.Kind() != tpRes.Kind() {
+					cachedStrictEmit = true
+					return true
+				}
+				if tpTarget.Type() != nil || tpRes.Type() != nil {
+					tPred := tpTarget.Type()
+					rPred := tpRes.Type()
+					if tPred == nil || rPred == nil {
+						cachedStrictEmit = true
+						return true
+					}
+					if tPred != rPred || !isNonInstantiablePrimitive(tPred) {
+						if r.anyTargetTypeParamInEnclosingScope(callNode, target, targetTPs) ||
+							!r.typesObservablyIdenticalStrictEmit(tPred, rPred) {
+							cachedStrictEmit = true
+							return true
+						}
+					}
+				}
+			}
+		}
+		if !resultDiscarded && !isCallResultExplicitlyAnnotated(callNode) {
+			tRet := checker.Checker_getReturnTypeOfSignature(tc, target)
+			rRet := checker.Checker_getReturnTypeOfSignature(tc, resolvedSig)
+			if tRet == nil || rRet == nil {
+				cachedStrictEmit = true
+				return true
+			}
+			if tRet != rRet || !isNonInstantiablePrimitive(tRet) {
+				if r.anyTargetTypeParamInEnclosingScope(callNode, target, targetTPs) ||
+					!r.typesObservablyIdenticalStrictEmit(tRet, rRet) {
+					cachedStrictEmit = true
+					return true
+				}
+			}
+		}
+		return false
+	}
+	sameReturnType := func(a *checker.Type, b *checker.Type) bool {
+		if r.typesObservablyIdenticalStrictEmit(a, b) {
+			return true
+		}
+		if !r.typesObservablyIdentical(a, b) {
 			return false
 		}
-		if tpTarget == nil || tpRes == nil || tpTarget.Type() == nil || tpRes.Type() == nil {
-			return true
-		}
-		if r.anyTargetTypeParamInEnclosingScope(callNode, target, targetTPs) {
-			return true
-		}
-		return !r.typesObservablyIdenticalStrictEmit(tpTarget.Type(), tpRes.Type())
-	}
-	strictEmit := predDependsOnTP() || (!isCallResultDiscarded(callNode) && retDependsOnTP())
-	sameReturnType := func(a *checker.Type, b *checker.Type) bool {
-		return r.typesObservablyIdenticalWithEmitMode(a, b, strictEmit)
+		return !needsStrictEmit()
 	}
 	if fnRetType != nil && sameReturnType(fnRetType, asyncRet) {
 		return false
@@ -5861,6 +6074,84 @@ func isCallResultDiscarded(callNode *ast.Node) bool {
 	return false
 }
 
+func isCallResultExplicitlyAnnotated(callNode *ast.Node) bool {
+	cur := internalUtils.OutermostParenthesizedExpression(callNode)
+	for cur != nil && cur.Parent != nil {
+		p := cur.Parent
+		switch p.Kind {
+		case ast.KindVariableDeclaration:
+			vd := p.AsVariableDeclaration()
+			return vd != nil && vd.Initializer == cur && vd.Type != nil
+		case ast.KindPropertyDeclaration:
+			pd := p.AsPropertyDeclaration()
+			return pd != nil && pd.Initializer == cur && pd.Type != nil
+		case ast.KindParameter:
+			param := p.AsParameterDeclaration()
+			return param != nil && param.Initializer == cur && param.Type != nil
+		case ast.KindAsExpression:
+			return p.AsAsExpression() != nil && p.AsAsExpression().Expression == cur
+		case ast.KindReturnStatement:
+			for anc := p.Parent; anc != nil; anc = anc.Parent {
+				if ast.IsFunctionLike(anc) {
+					return anc.Type() != nil
+				}
+			}
+			return false
+		case ast.KindArrowFunction:
+			af := p.AsArrowFunction()
+			return af != nil && af.Body == cur && af.Type != nil
+		case ast.KindBinaryExpression:
+			bin := p.AsBinaryExpression()
+			if bin == nil {
+				return false
+			}
+			if internalUtils.IsCommaOperator(p) && bin.Right == cur {
+				cur = internalUtils.OutermostParenthesizedExpression(p)
+				continue
+			}
+			if bin.Right == cur && bin.OperatorToken != nil {
+				switch bin.OperatorToken.Kind {
+				case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+					cur = internalUtils.OutermostParenthesizedExpression(p)
+					continue
+				}
+			}
+			return false
+		case ast.KindConditionalExpression:
+			cond := p.AsConditionalExpression()
+			if cond != nil && (cond.WhenTrue == cur || cond.WhenFalse == cur) {
+				cur = internalUtils.OutermostParenthesizedExpression(p)
+				continue
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func isCallResultDirectlyInvoked(callNode *ast.Node) bool {
+	outer := internalUtils.OutermostParenthesizedExpression(callNode)
+	if outer == nil || outer.Parent == nil || outer.Parent.Kind != ast.KindCallExpression {
+		return false
+	}
+	return outer.Parent.AsCallExpression().Expression == outer
+}
+
+func callResultObserveModeOf(callNode *ast.Node) callResultObserveMode {
+	if isCallResultDiscarded(callNode) {
+		return callResultDiscarded
+	}
+	if isCallResultExplicitlyAnnotated(callNode) {
+		return callResultObservedAnnotated
+	}
+	if isCallResultDirectlyInvoked(callNode) {
+		return callResultObservedInvoked
+	}
+	return callResultObservedInferred
+}
+
 var internalAnnotationCommentFactory = &ast.NodeFactory{}
 
 func declHasOwnInternalAnnotation(decl *ast.Node) bool {
@@ -5982,7 +6273,7 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 	argCount int,
 	argIdx int,
 	allowAnyCbReturn bool,
-	resultDiscarded bool,
+	resultMode callResultObserveMode,
 	ignoreDeprecation bool,
 ) bool {
 	tc := r.typeChecker
@@ -6015,7 +6306,8 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 	if retA == nil || retB == nil {
 		return false
 	}
-	if resultDiscarded {
+	switch resultMode {
+	case callResultDiscarded:
 		// When the call's return value is syntactically discarded (e.g. a
 		// standalone `test("...", () => { ... });` expression statement), no
 		// downstream expression can observe nominal aliases, intersection order,
@@ -6025,8 +6317,18 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 			!checker.Checker_isTypeIdenticalTo(tc, retA, retB) {
 			return false
 		}
-	} else if !r.typesObservablyIdenticalStrictEmit(retA, retB) {
-		return false
+	case callResultObservedAnnotated:
+		if !r.typesObservablyIdenticalWithMode(retA, retB, observableEmitRelaxed) {
+			return false
+		}
+	case callResultObservedInvoked:
+		if !r.typesObservablyIdenticalWithMode(retA, retB, observableEmitStrictSkipTopCallable) {
+			return false
+		}
+	default:
+		if !r.typesObservablyIdenticalStrictEmit(retA, retB) {
+			return false
+		}
 	}
 	paramsA := cand.Parameters()
 	paramsB := resolved.Parameters()
@@ -6046,7 +6348,7 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 	argCount int,
 	argIdx int,
 	hasSpread bool,
-	resultDiscarded bool,
+	resultMode callResultObserveMode,
 ) overloadList {
 	list := overloadList{
 		entries:              entries,
@@ -6070,7 +6372,7 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 		return list
 	}
 	first := entries[0].sig
-	if !r.overloadSignaturesSameOutcome(first, first, argCount, argIdx, true, resultDiscarded, true) {
+	if !r.overloadSignaturesSameOutcome(first, first, argCount, argIdx, true, resultMode, true) {
 		list.firstDiffOrder = entries[0].order
 		list.firstVoidDiffOrder = entries[0].order
 		list.firstAnyDepDiffOrder = entries[0].order
@@ -6080,18 +6382,18 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 	firstDep := signatureIsDeprecated(r.typeChecker, first)
 	for k := 1; k < len(entries); k++ {
 		depDiffers := signatureIsDeprecated(r.typeChecker, entries[k].sig) != firstDep
-		if list.firstAnyDepDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, false, resultDiscarded, true) {
+		if list.firstAnyDepDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, false, resultMode, true) {
 			list.firstAnyDepDiffOrder = entries[k].order
 			if list.firstDiffOrder < 0 {
 				list.firstDiffOrder = entries[k].order
 			}
-			if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultDiscarded, true) {
+			if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultMode, true) {
 				list.firstVoidAnyDepDiff = entries[k].order
 				if list.firstVoidDiffOrder < 0 {
 					list.firstVoidDiffOrder = entries[k].order
 				}
 			}
-		} else if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultDiscarded, true) {
+		} else if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultMode, true) {
 			list.firstVoidAnyDepDiff = entries[k].order
 			if list.firstVoidDiffOrder < 0 {
 				list.firstVoidDiffOrder = entries[k].order
@@ -6179,7 +6481,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 	if len(surviving) == 0 {
 		return table
 	}
-	table.allSurviving = r.summarizeOverloadList(surviving, key.argCount, key.argIdx, key.hasSpread, key.resultDiscarded)
+	table.allSurviving = r.summarizeOverloadList(surviving, key.argCount, key.argIdx, key.hasSpread, key.resultMode)
 	// Index literal-discriminated candidates ONCE per callee shape by grouping
 	// overloads that share the same `(paramType, optional)` type BEFORE
 	// inspecting union members (avoiding O(overloads * unionWidth) CPU and
@@ -6340,7 +6642,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 			}
 			for _, gk := range groupOrder {
 				grp := groupMap[gk]
-				grp.list = r.summarizeOverloadList(grp.list.entries, key.argCount, key.argIdx, key.hasSpread, key.resultDiscarded)
+				grp.list = r.summarizeOverloadList(grp.list.entries, key.argCount, key.argIdx, key.hasSpread, key.resultMode)
 				hasUndef := false
 				for _, part := range internalUtils.UnionTypeParts(gk.paramType) {
 					if unit := canonicalUnitType(tc, part); unit != nil {
@@ -6355,7 +6657,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 					table.byLiteral[undef] = append(table.byLiteral[undef], grp)
 				}
 			}
-			table.fallback = r.summarizeOverloadList(fallbackEntries, key.argCount, key.argIdx, key.hasSpread, key.resultDiscarded)
+			table.fallback = r.summarizeOverloadList(fallbackEntries, key.argCount, key.argIdx, key.hasSpread, key.resultMode)
 			return table
 		}
 	}
@@ -6387,7 +6689,7 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 	skipIdx int,
 	hasSpread bool,
 	allowAnyCbReturn bool,
-	resultDiscarded bool,
+	resultMode callResultObserveMode,
 ) bool {
 	if len(list.entries) == 0 {
 		return false
@@ -6397,7 +6699,7 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 	}
 	allEq, firstDiff := list.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
 	if !hasSpread && (allEq || (!checkAllCandidates && resolvedOrder >= 0 && firstDiff >= 0 && resolvedOrder <= firstDiff)) {
-		if r.overloadSignaturesSameOutcome(list.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultDiscarded, false) {
+		if r.overloadSignaturesSameOutcome(list.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, false) {
 			return false
 		}
 	}
@@ -6411,7 +6713,7 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 		if !checkAllCandidates && resolvedOrder >= 0 && entry.order >= resolvedOrder {
 			break
 		}
-		if !hasSpread && r.overloadSignaturesSameOutcome(entry.sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultDiscarded, false) {
+		if !hasSpread && r.overloadSignaturesSameOutcome(entry.sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, false) {
 			continue
 		}
 		if hasSpread || !r.candidateRejectedByLiteralSibling(entry.sig, args, argIdx, skipIdx) {
@@ -6536,15 +6838,15 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 	if target := resolvedSig.Target(); target != nil && len(target.TypeParameters()) > 0 {
 		resolvedKey = target
 	}
-	resultDiscarded := isCallResultDiscarded(callNode)
+	resultMode := callResultObserveModeOf(callNode)
 	key := overloadTableKey{
-		calleeType:      calleeType,
-		callChainFlags:  callChainFlags,
-		argCount:        len(args),
-		typeArgCount:    typeArgCount,
-		argIdx:          argIdx,
-		hasSpread:       hasSpread,
-		resultDiscarded: resultDiscarded,
+		calleeType:     calleeType,
+		callChainFlags: callChainFlags,
+		argCount:       len(args),
+		typeArgCount:   typeArgCount,
+		argIdx:         argIdx,
+		hasSpread:      hasSpread,
+		resultMode:     resultMode,
 	}
 	var table *overloadTable
 	if r.overloadTableCache != nil {
@@ -6583,11 +6885,11 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 	resolvedDeprecated := signatureIsDeprecated(tc, resolvedKey)
 	allSurvivingEq, allSurvivingFirstDiff := table.allSurviving.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
 	if !hasSpread && (allSurvivingEq || (!checkAllCandidates && resolvedOrder >= 0 && allSurvivingFirstDiff >= 0 && resolvedOrder <= allSurvivingFirstDiff)) {
-		if r.overloadSignaturesSameOutcome(table.allSurviving.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultDiscarded, false) {
+		if r.overloadSignaturesSameOutcome(table.allSurviving.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, false) {
 			return false
 		}
 	}
-	if r.overloadListHasConflict(table.fallback, resolvedKey, resolvedOrder, resolvedDeprecated, checkAllCandidates, args, argIdx, -1, hasSpread, allowAnyCbReturn, resultDiscarded) {
+	if r.overloadListHasConflict(table.fallback, resolvedKey, resolvedOrder, resolvedDeprecated, checkAllCandidates, args, argIdx, -1, hasSpread, allowAnyCbReturn, resultMode) {
 		return true
 	}
 	if table.discIdx >= 0 && len(table.byLiteral) > 0 &&
@@ -6621,7 +6923,7 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 					return true
 				}
 				for _, grp := range groups {
-					if r.overloadListHasConflict(grp.list, resolvedKey, resolvedOrder, resolvedDeprecated, checkAllCandidates, args, argIdx, table.discIdx, hasSpread, allowAnyCbReturn, resultDiscarded) {
+					if r.overloadListHasConflict(grp.list, resolvedKey, resolvedOrder, resolvedDeprecated, checkAllCandidates, args, argIdx, table.discIdx, hasSpread, allowAnyCbReturn, resultMode) {
 						return true
 					}
 				}
