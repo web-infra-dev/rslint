@@ -82,14 +82,12 @@ const (
 )
 
 type overloadTableKey struct {
-	calleeType      *checker.Type
-	callChainFlags  checker.SignatureFlags
-	argCount        int
-	typeArgCount    int
-	argIdx          int
-	hasSpread       bool
-	resultMode      callResultObserveMode
-	strictParamMask uint64
+	calleeType     *checker.Type
+	callChainFlags checker.SignatureFlags
+	argCount       int
+	typeArgCount   int
+	argIdx         int
+	hasSpread      bool
 }
 
 type indexedOverload struct {
@@ -97,8 +95,7 @@ type indexedOverload struct {
 	order int
 }
 
-type overloadList struct {
-	entries                 []indexedOverload
+type overloadSummary struct {
 	allEquivalent           bool
 	firstDiffOrder          int
 	allVoidEquivalent       bool
@@ -109,24 +106,38 @@ type overloadList struct {
 	firstVoidAnyDepDiff     int
 }
 
+type overloadSummaryKey struct {
+	resultMode      callResultObserveMode
+	strictParamMask uint64
+}
+
+type overloadList struct {
+	entries          []indexedOverload
+	strictSummaries  map[callResultObserveMode]*overloadSummary
+	relaxedSummaries map[callResultObserveMode]*overloadSummary
+	maskedSummaries  map[overloadSummaryKey]*overloadSummary
+	strictDiffMask   uint64
+	hasStrictDiff    bool
+}
+
 type literalParamGroupKey struct {
 	paramType *checker.Type
 	optional  bool
 }
 
 type literalParamGroup struct {
-	list overloadList
+	list *overloadList
 }
 
 type overloadTable struct {
 	orderOf           map[*checker.Signature]int
 	uniqueDeclOrder   map[*ast.Node]int
-	allSurviving      overloadList
+	allSurviving      *overloadList
 	discIdx           int
 	byLiteral         map[*checker.Type][]*literalParamGroup
 	minLiteralOrder   int
 	literalEntryCount int
-	fallback          overloadList
+	fallback          *overloadList
 }
 
 type scopeTPSet struct {
@@ -4742,10 +4753,32 @@ func (r *AsyncAssertionResolver) argMayObserveContextualType(arg *ast.Node, dept
 		}
 		return true
 	}
-	if u.Kind == ast.KindIdentifier || r.isLiteralSiblingArg(u) {
+	if u.Kind == ast.KindIdentifier || u.Kind == ast.KindThisKeyword || r.isLiteralSiblingArg(u) {
 		return false
 	}
 	switch u.Kind {
+	case ast.KindNonNullExpression:
+		return r.argMayObserveContextualType(u.AsNonNullExpression().Expression, depth+1)
+	case ast.KindPropertyAccessExpression:
+		return r.argMayObserveContextualType(u.AsPropertyAccessExpression().Expression, depth+1)
+	case ast.KindElementAccessExpression:
+		ea := u.AsElementAccessExpression()
+		return r.argMayObserveContextualType(ea.Expression, depth+1) ||
+			r.argMayObserveContextualType(ea.ArgumentExpression, depth+1)
+	case ast.KindConditionalExpression:
+		ce := u.AsConditionalExpression()
+		return r.argMayObserveContextualType(ce.WhenTrue, depth+1) ||
+			r.argMayObserveContextualType(ce.WhenFalse, depth+1)
+	case ast.KindBinaryExpression:
+		be := u.AsBinaryExpression()
+		if be != nil && be.OperatorToken != nil {
+			switch be.OperatorToken.Kind {
+			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+				return r.argMayObserveContextualType(be.Left, depth+1) ||
+					r.argMayObserveContextualType(be.Right, depth+1)
+			}
+		}
+		return true
 	case ast.KindObjectLiteralExpression:
 		ol := u.AsObjectLiteralExpression()
 		if ol == nil || ol.Properties == nil {
@@ -5755,7 +5788,7 @@ const sameFileNamespaceSkipFlags = checker.TypeFlagsStringOrNumberLiteral |
 
 const (
 	maxSameFileNamespaceSteps      = 256
-	maxSameFileNamespaceProbeDepth = 4
+	maxSameFileNamespaceProbeSteps = 2 * maxSameFileNamespaceSteps
 )
 
 type sameFileNSTarjanEntry struct {
@@ -5766,22 +5799,20 @@ type sameFileNSTarjanEntry struct {
 }
 
 type sameFileNSTarjanState struct {
-	resolver   *AsyncAssertionResolver
-	nextIndex  int
-	steps      int
-	probeLimit int
-	aborted    bool
-	index      map[*checker.Type]int
-	lowLink    map[*checker.Type]int
-	onStack    map[*checker.Type]bool
-	stack      []sameFileNSTarjanEntry
+	resolver  *AsyncAssertionResolver
+	nextIndex int
+	steps     int
+	aborted   bool
+	index     map[*checker.Type]int
+	lowLink   map[*checker.Type]int
+	onStack   map[*checker.Type]bool
+	stack     []sameFileNSTarjanEntry
 }
 
 func (s *sameFileNSTarjanState) reset(r *AsyncAssertionResolver) {
 	s.resolver = r
 	s.nextIndex = 0
 	s.steps = 0
-	s.probeLimit = 0
 	s.aborted = false
 	clear(s.index)
 	clear(s.lowLink)
@@ -5793,11 +5824,13 @@ func (s *sameFileNSTarjanState) reset(r *AsyncAssertionResolver) {
 // `ModuleDeclaration` scopes reachable from `t` in O(V + E), caching the exact
 // result for every member of each completed SCC (including recursive unions and
 // cyclic diamonds) in `resolver.typeSameFileNamespacesCache`. If the root
-// exceeds `maxSameFileNamespaceSteps` while an inner child subgraph is active
-// (e.g. a shared oversized union reached after several sibling fields), a
-// bounded continuation (capped at `<= 2 * maxSameFileNamespaceSteps`) proves
-// whether the active shallow ancestors themselves exceed 256 distinct reachable
-// nodes so they are cached as `{ok: false}` without restarting or re-walking.
+// exceeds `maxSameFileNamespaceSteps` while an inner subgraph is still active
+// (e.g. a shared oversized union nested behind arbitrary wrapper objects and
+// sibling fields), the DFS continues up to `maxSameFileNamespaceProbeSteps`
+// (`2 * 256 = 512`): either the shared SCC completes and caches `{ok: false}`
+// directly, or aborting at step 513 proves `steps - entrySteps + 1 > 256` for
+// every active node entered before step 257 (at any nesting depth) and caches
+// `{ok: false}` on all of them so subsequent registrations hit cache in O(1).
 func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 	if s.aborted || t == nil {
 		return
@@ -5818,16 +5851,7 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 	}
 	s.steps++
 	if s.steps > maxSameFileNamespaceSteps {
-		if s.probeLimit == 0 {
-			if len(s.stack) >= 2 {
-				probeIdx := min(len(s.stack)-1, maxSameFileNamespaceProbeDepth)
-				s.probeLimit = s.stack[probeIdx].entrySteps + maxSameFileNamespaceSteps
-			} else {
-				s.aborted = true
-				return
-			}
-		}
-		if len(s.stack) <= 1 || s.steps > s.probeLimit {
+		if len(s.stack) <= 1 || s.steps > maxSameFileNamespaceProbeSteps {
 			s.aborted = true
 			return
 		}
@@ -7453,82 +7477,227 @@ func (r *AsyncAssertionResolver) summarizeOverloadList(
 	hasSpread bool,
 	resultMode callResultObserveMode,
 	strictParamMask uint64,
-) overloadList {
-	list := overloadList{
-		entries:              entries,
+) *overloadSummary {
+	sum := &overloadSummary{
 		firstDiffOrder:       -1,
 		firstVoidDiffOrder:   -1,
 		firstAnyDepDiffOrder: -1,
 		firstVoidAnyDepDiff:  -1,
 	}
 	if len(entries) == 0 {
-		list.allEquivalent = true
-		list.allVoidEquivalent = true
-		list.allAnyDepEquivalent = true
-		list.allVoidAnyDepEquivalent = true
-		return list
+		sum.allEquivalent = true
+		sum.allVoidEquivalent = true
+		sum.allAnyDepEquivalent = true
+		sum.allVoidAnyDepEquivalent = true
+		return sum
 	}
 	if hasSpread {
-		list.firstDiffOrder = entries[0].order
-		list.firstVoidDiffOrder = entries[0].order
-		list.firstAnyDepDiffOrder = entries[0].order
-		list.firstVoidAnyDepDiff = entries[0].order
-		return list
+		sum.firstDiffOrder = entries[0].order
+		sum.firstVoidDiffOrder = entries[0].order
+		sum.firstAnyDepDiffOrder = entries[0].order
+		sum.firstVoidAnyDepDiff = entries[0].order
+		return sum
 	}
 	first := entries[0].sig
 	if !r.overloadSignaturesSameOutcome(first, first, argCount, argIdx, true, resultMode, strictParamMask, true) {
-		list.firstDiffOrder = entries[0].order
-		list.firstVoidDiffOrder = entries[0].order
-		list.firstAnyDepDiffOrder = entries[0].order
-		list.firstVoidAnyDepDiff = entries[0].order
-		return list
+		sum.firstDiffOrder = entries[0].order
+		sum.firstVoidDiffOrder = entries[0].order
+		sum.firstAnyDepDiffOrder = entries[0].order
+		sum.firstVoidAnyDepDiff = entries[0].order
+		return sum
 	}
 	firstDep := signatureIsDeprecated(r.typeChecker, first)
 	for k := 1; k < len(entries); k++ {
 		depDiffers := signatureIsDeprecated(r.typeChecker, entries[k].sig) != firstDep
-		if list.firstAnyDepDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, false, resultMode, strictParamMask, true) {
-			list.firstAnyDepDiffOrder = entries[k].order
-			if list.firstDiffOrder < 0 {
-				list.firstDiffOrder = entries[k].order
+		if sum.firstAnyDepDiffOrder < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, false, resultMode, strictParamMask, true) {
+			sum.firstAnyDepDiffOrder = entries[k].order
+			if sum.firstDiffOrder < 0 {
+				sum.firstDiffOrder = entries[k].order
 			}
-			if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultMode, strictParamMask, true) {
-				list.firstVoidAnyDepDiff = entries[k].order
-				if list.firstVoidDiffOrder < 0 {
-					list.firstVoidDiffOrder = entries[k].order
+			if sum.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultMode, strictParamMask, true) {
+				sum.firstVoidAnyDepDiff = entries[k].order
+				if sum.firstVoidDiffOrder < 0 {
+					sum.firstVoidDiffOrder = entries[k].order
 				}
 			}
-		} else if list.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultMode, strictParamMask, true) {
-			list.firstVoidAnyDepDiff = entries[k].order
-			if list.firstVoidDiffOrder < 0 {
-				list.firstVoidDiffOrder = entries[k].order
+		} else if sum.firstVoidAnyDepDiff < 0 && !r.overloadSignaturesSameOutcome(entries[k].sig, first, argCount, argIdx, true, resultMode, strictParamMask, true) {
+			sum.firstVoidAnyDepDiff = entries[k].order
+			if sum.firstVoidDiffOrder < 0 {
+				sum.firstVoidDiffOrder = entries[k].order
 			}
 		}
 		if depDiffers {
-			if list.firstDiffOrder < 0 {
-				list.firstDiffOrder = entries[k].order
+			if sum.firstDiffOrder < 0 {
+				sum.firstDiffOrder = entries[k].order
 			}
-			if list.firstVoidDiffOrder < 0 {
-				list.firstVoidDiffOrder = entries[k].order
+			if sum.firstVoidDiffOrder < 0 {
+				sum.firstVoidDiffOrder = entries[k].order
 			}
 		}
-		if list.firstDiffOrder >= 0 && list.firstVoidDiffOrder >= 0 &&
-			list.firstAnyDepDiffOrder >= 0 && list.firstVoidAnyDepDiff >= 0 {
-			return list
+		if sum.firstDiffOrder >= 0 && sum.firstVoidDiffOrder >= 0 &&
+			sum.firstAnyDepDiffOrder >= 0 && sum.firstVoidAnyDepDiff >= 0 {
+			return sum
 		}
 	}
-	if list.firstDiffOrder < 0 {
-		list.allEquivalent = true
+	if sum.firstDiffOrder < 0 {
+		sum.allEquivalent = true
 	}
-	if list.firstVoidDiffOrder < 0 {
-		list.allVoidEquivalent = true
+	if sum.firstVoidDiffOrder < 0 {
+		sum.allVoidEquivalent = true
 	}
-	if list.firstAnyDepDiffOrder < 0 {
-		list.allAnyDepEquivalent = true
+	if sum.firstAnyDepDiffOrder < 0 {
+		sum.allAnyDepEquivalent = true
 	}
-	if list.firstVoidAnyDepDiff < 0 {
-		list.allVoidAnyDepEquivalent = true
+	if sum.firstVoidAnyDepDiff < 0 {
+		sum.allVoidAnyDepEquivalent = true
 	}
-	return list
+	return sum
+}
+
+func (sum *overloadSummary) equivalenceFor(allowAnyCbReturn bool, resolvedDeprecated bool) (allEq bool, firstDiff int) {
+	if resolvedDeprecated {
+		if allowAnyCbReturn {
+			return sum.allVoidAnyDepEquivalent, sum.firstVoidAnyDepDiff
+		}
+		return sum.allAnyDepEquivalent, sum.firstAnyDepDiffOrder
+	}
+	if allowAnyCbReturn {
+		return sum.allVoidEquivalent, sum.firstVoidDiffOrder
+	}
+	return sum.allEquivalent, sum.firstDiffOrder
+}
+
+func (list *overloadList) getStrictDiffMask(r *AsyncAssertionResolver, argCount int, argIdx int) uint64 {
+	if list.hasStrictDiff {
+		return list.strictDiffMask
+	}
+	list.hasStrictDiff = true
+	if len(list.entries) <= 1 || r == nil || r.typeChecker == nil {
+		return 0
+	}
+	tc := r.typeChecker
+	first := list.entries[0].sig
+	if first == nil || len(first.TypeParameters()) > 0 {
+		list.strictDiffMask = ^uint64(0)
+		return list.strictDiffMask
+	}
+	firstParams := first.Parameters()
+	var mask uint64
+	for j := range argCount {
+		if j >= 64 {
+			list.strictDiffMask = ^uint64(0)
+			return list.strictDiffMask
+		}
+		if j >= len(firstParams) || (first.HasRestParameter() && j == len(firstParams)-1) {
+			mask |= uint64(1) << uint(j)
+			continue
+		}
+		p0 := tc.GetTypeOfSymbol(firstParams[j])
+		if p0 == nil {
+			mask |= uint64(1) << uint(j)
+			continue
+		}
+		for k := 1; k < len(list.entries); k++ {
+			sig := list.entries[k].sig
+			if sig == nil || sig == first || len(sig.TypeParameters()) > 0 {
+				continue
+			}
+			params := sig.Parameters()
+			if j >= len(params) || (sig.HasRestParameter() && j == len(params)-1) {
+				mask |= uint64(1) << uint(j)
+				break
+			}
+			pk := tc.GetTypeOfSymbol(params[j])
+			if pk == p0 {
+				continue
+			}
+			if j == argIdx {
+				sig0 := overloadCallbackParamPureSingleSig(tc, p0)
+				sigK := overloadCallbackParamPureSingleSig(tc, pk)
+				if sig0 == nil || sigK == nil || !r.signatureThisAndParamsIdentical(sig0, sigK, true) {
+					mask |= uint64(1) << uint(j)
+					break
+				}
+			} else if !r.typesObservablyIdenticalStrictEmit(p0, pk) {
+				mask |= uint64(1) << uint(j)
+				break
+			}
+		}
+	}
+	list.strictDiffMask = mask
+	return mask
+}
+
+// equivalenceFor queries whether all relevant entries in `list` are equivalent
+// for `(resultMode, strictParamMask)` using monotonic bounds:
+//  1. Check the cached all-strict summary (`^uint64(0)`) first — if equivalent
+//     under all-strict, it holds for every `strictParamMask` in O(1).
+//  2. Otherwise check the cached all-relaxed summary (`0`) — if not equivalent
+//     even under all-relaxed, no mask can make it equivalent in O(1).
+//  3. Only when sandwiched between strict and relaxed, narrow `strictParamMask`
+//     by the list's `strictDiffMask` and cache the exact masked summary lazily.
+func (list *overloadList) equivalenceFor(
+	r *AsyncAssertionResolver,
+	argCount int,
+	argIdx int,
+	hasSpread bool,
+	resultMode callResultObserveMode,
+	strictParamMask uint64,
+	allowAnyCbReturn bool,
+	resolvedDeprecated bool,
+	checkAllCandidates bool,
+	resolvedOrder int,
+) (allEq bool, firstDiff int) {
+	if list == nil || len(list.entries) == 0 {
+		return true, -1
+	}
+	if hasSpread {
+		return false, list.entries[0].order
+	}
+	strictSum := list.strictSummaries[resultMode]
+	if strictSum == nil {
+		strictSum = r.summarizeOverloadList(list.entries, argCount, argIdx, false, resultMode, ^uint64(0))
+		if list.strictSummaries == nil {
+			list.strictSummaries = map[callResultObserveMode]*overloadSummary{}
+		}
+		list.strictSummaries[resultMode] = strictSum
+	}
+	strictAllEq, strictFirstDiff := strictSum.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
+	if strictAllEq || (!checkAllCandidates && resolvedOrder >= 0 && strictFirstDiff >= 0 && resolvedOrder <= strictFirstDiff) {
+		return strictAllEq, strictFirstDiff
+	}
+	if strictParamMask == ^uint64(0) {
+		return strictAllEq, strictFirstDiff
+	}
+	relaxedSum := list.relaxedSummaries[resultMode]
+	if relaxedSum == nil {
+		relaxedSum = r.summarizeOverloadList(list.entries, argCount, argIdx, false, resultMode, 0)
+		if list.relaxedSummaries == nil {
+			list.relaxedSummaries = map[callResultObserveMode]*overloadSummary{}
+		}
+		list.relaxedSummaries[resultMode] = relaxedSum
+	}
+	relAllEq, relFirstDiff := relaxedSum.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
+	if strictParamMask == 0 {
+		return relAllEq, relFirstDiff
+	}
+	if !relAllEq && (checkAllCandidates || resolvedOrder < 0 || relFirstDiff < 0 || resolvedOrder > relFirstDiff) {
+		return relAllEq, relFirstDiff
+	}
+	effMask := strictParamMask & list.getStrictDiffMask(r, argCount, argIdx)
+	if effMask == 0 {
+		return relAllEq, relFirstDiff
+	}
+	mKey := overloadSummaryKey{resultMode: resultMode, strictParamMask: effMask}
+	maskedSum := list.maskedSummaries[mKey]
+	if maskedSum == nil {
+		maskedSum = r.summarizeOverloadList(list.entries, argCount, argIdx, false, resultMode, effMask)
+		if list.maskedSummaries == nil {
+			list.maskedSummaries = map[overloadSummaryKey]*overloadSummary{}
+		}
+		list.maskedSummaries[mKey] = maskedSum
+	}
+	return maskedSum.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
 }
 
 func (r *AsyncAssertionResolver) buildOverloadTable(
@@ -7585,7 +7754,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 	if len(surviving) == 0 {
 		return table
 	}
-	table.allSurviving = r.summarizeOverloadList(surviving, key.argCount, key.argIdx, key.hasSpread, key.resultMode, key.strictParamMask)
+	table.allSurviving = &overloadList{entries: surviving}
 	// Index literal-discriminated candidates ONCE per callee shape by grouping
 	// overloads that share the same `(paramType, optional)` type BEFORE
 	// inspecting union members (avoiding O(overloads * unionWidth) CPU and
@@ -7733,7 +7902,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 							}
 							grp := groupMap[gk]
 							if grp == nil {
-								grp = &literalParamGroup{}
+								grp = &literalParamGroup{list: &overloadList{}}
 								groupMap[gk] = grp
 								groupOrder = append(groupOrder, gk)
 							}
@@ -7746,7 +7915,6 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 			}
 			for _, gk := range groupOrder {
 				grp := groupMap[gk]
-				grp.list = r.summarizeOverloadList(grp.list.entries, key.argCount, key.argIdx, key.hasSpread, key.resultMode, key.strictParamMask)
 				hasUndef := false
 				for _, part := range internalUtils.UnionTypeParts(gk.paramType) {
 					if unit := canonicalUnitType(tc, part); unit != nil {
@@ -7761,7 +7929,7 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 					table.byLiteral[undef] = append(table.byLiteral[undef], grp)
 				}
 			}
-			table.fallback = r.summarizeOverloadList(fallbackEntries, key.argCount, key.argIdx, key.hasSpread, key.resultMode, key.strictParamMask)
+			table.fallback = &overloadList{entries: fallbackEntries}
 			return table
 		}
 	}
@@ -7769,21 +7937,8 @@ func (r *AsyncAssertionResolver) buildOverloadTable(
 	return table
 }
 
-func (list overloadList) equivalenceFor(allowAnyCbReturn bool, resolvedDeprecated bool) (allEq bool, firstDiff int) {
-	if resolvedDeprecated {
-		if allowAnyCbReturn {
-			return list.allVoidAnyDepEquivalent, list.firstVoidAnyDepDiff
-		}
-		return list.allAnyDepEquivalent, list.firstAnyDepDiffOrder
-	}
-	if allowAnyCbReturn {
-		return list.allVoidEquivalent, list.firstVoidDiffOrder
-	}
-	return list.allEquivalent, list.firstDiffOrder
-}
-
 func (r *AsyncAssertionResolver) overloadListHasConflict(
-	list overloadList,
+	list *overloadList,
 	resolvedKey *checker.Signature,
 	resolvedOrder int,
 	resolvedDeprecated bool,
@@ -7796,13 +7951,13 @@ func (r *AsyncAssertionResolver) overloadListHasConflict(
 	resultMode callResultObserveMode,
 	strictParamMask uint64,
 ) bool {
-	if len(list.entries) == 0 {
+	if list == nil || len(list.entries) == 0 {
 		return false
 	}
 	if !checkAllCandidates && resolvedOrder >= 0 && list.entries[0].order >= resolvedOrder {
 		return false
 	}
-	allEq, firstDiff := list.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
+	allEq, firstDiff := list.equivalenceFor(r, len(args), argIdx, hasSpread, resultMode, strictParamMask, allowAnyCbReturn, resolvedDeprecated, checkAllCandidates, resolvedOrder)
 	if !hasSpread && (allEq || (!checkAllCandidates && resolvedOrder >= 0 && firstDiff >= 0 && resolvedOrder <= firstDiff)) {
 		if r.overloadSignaturesSameOutcome(list.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, strictParamMask, false) {
 			return false
@@ -7946,14 +8101,12 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 	resultMode := r.callResultObserveModeOf(callNode)
 	strictParamMask := r.strictParamMaskForCall(args, argIdx)
 	key := overloadTableKey{
-		calleeType:      calleeType,
-		callChainFlags:  callChainFlags,
-		argCount:        len(args),
-		typeArgCount:    typeArgCount,
-		argIdx:          argIdx,
-		hasSpread:       hasSpread,
-		resultMode:      resultMode,
-		strictParamMask: strictParamMask,
+		calleeType:     calleeType,
+		callChainFlags: callChainFlags,
+		argCount:       len(args),
+		typeArgCount:   typeArgCount,
+		argIdx:         argIdx,
+		hasSpread:      hasSpread,
 	}
 	var table *overloadTable
 	if r.overloadTableCache != nil {
@@ -7981,7 +8134,7 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 	if !checkAllCandidates && resolvedOrder == 0 {
 		return false
 	}
-	if len(table.allSurviving.entries) == 0 {
+	if table.allSurviving == nil || len(table.allSurviving.entries) == 0 {
 		return false
 	}
 	// Fast path: if every relevant candidate in the entire overload table shares
@@ -7990,7 +8143,7 @@ func (r *AsyncAssertionResolver) overloadSelectionChangesOnAsync(
 	// them cannot change typing (even for computed arguments like
 	// `test(getTitle(), ...)` or large equivalent buckets).
 	resolvedDeprecated := signatureIsDeprecated(tc, resolvedKey)
-	allSurvivingEq, allSurvivingFirstDiff := table.allSurviving.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
+	allSurvivingEq, allSurvivingFirstDiff := table.allSurviving.equivalenceFor(r, len(args), argIdx, hasSpread, resultMode, strictParamMask, allowAnyCbReturn, resolvedDeprecated, checkAllCandidates, resolvedOrder)
 	if !hasSpread && (allSurvivingEq || (!checkAllCandidates && resolvedOrder >= 0 && allSurvivingFirstDiff >= 0 && resolvedOrder <= allSurvivingFirstDiff)) {
 		if r.overloadSignaturesSameOutcome(table.allSurviving.entries[0].sig, resolvedKey, len(args), argIdx, allowAnyCbReturn, resultMode, strictParamMask, false) {
 			return false

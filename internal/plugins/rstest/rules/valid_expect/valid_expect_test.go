@@ -1779,6 +1779,15 @@ export function changedDomKey() { return domKeyChanged; }
 						},
 					},
 					{
+						Code: "import type { PublicOpt, InternalOpt } from './factory-fn';\ndeclare const configs: { readonly preferred: { timeout: number } };\ndeclare function test(n: string, cb: () => Promise<void>, opts: InternalOpt): void;\ndeclare function test(n: string, cb: () => void, opts: PublicOpt): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, configs.preferred);",
+						Output: []string{
+							"import type { PublicOpt, InternalOpt } from './factory-fn';\ndeclare const configs: { readonly preferred: { timeout: number } };\ndeclare function test(n: string, cb: () => Promise<void>, opts: InternalOpt): void;\ndeclare function test(n: string, cb: () => void, opts: PublicOpt): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }, configs.preferred);",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
 						Code: "import type { PublicShape, HiddenExportedShape } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, inspect: (v: HiddenExportedShape) => void): void;\ndeclare function test(n: string, cb: () => void, inspect: (v: PublicShape) => void): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, () => { void 0; });",
 						Output: []string{
 							"import type { PublicShape, HiddenExportedShape } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, inspect: (v: HiddenExportedShape) => void): void;\ndeclare function test(n: string, cb: () => void, inspect: (v: PublicShape) => void): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }, () => { void 0; });",

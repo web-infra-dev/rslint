@@ -3572,12 +3572,22 @@ export function changedDomKey() { return domKeyChanged; }
 						{MessageId: "asyncMustBeAwaited"},
 					},
 				},
-				// Pure option literals and zero-arg void sibling callbacks cannot leak
-				// contextual parameter aliases and stay fixable.
+				// Pure option literals, typed property reads (`configs.preferred`), and
+				// zero-arg void sibling callbacks cannot leak contextual parameter
+				// aliases and stay fixable.
 				{
 					Code: "import type { PublicOpt, InternalOpt } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, opts: InternalOpt): void;\ndeclare function test(n: string, cb: () => void, opts: PublicOpt): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, { timeout: 1000 });",
 					Output: []string{
 						"import type { PublicOpt, InternalOpt } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, opts: InternalOpt): void;\ndeclare function test(n: string, cb: () => void, opts: PublicOpt): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }, { timeout: 1000 });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import type { PublicOpt, InternalOpt } from './factory-fn';\ndeclare const configs: { readonly preferred: { timeout: number } };\ndeclare function test(n: string, cb: () => Promise<void>, opts: InternalOpt): void;\ndeclare function test(n: string, cb: () => void, opts: PublicOpt): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, configs.preferred);",
+					Output: []string{
+						"import type { PublicOpt, InternalOpt } from './factory-fn';\ndeclare const configs: { readonly preferred: { timeout: number } };\ndeclare function test(n: string, cb: () => Promise<void>, opts: InternalOpt): void;\ndeclare function test(n: string, cb: () => void, opts: PublicOpt): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }, configs.preferred);",
 					},
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
@@ -6025,10 +6035,10 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	}
 
 	// Typed scaling: 256 registrations wrapping 10 distinct object-valued
-	// fields BEFORE one shared recursive union of 4,096 literals plus a
-	// 264-node cycle (above the 256-node visit limit) must still cache
-	// `{ok: false}` on the shared union on the first registration and hit
-	// cache in O(1) on all subsequent registrations.
+	// fields BEFORE 6 nested `{ nested: ... }` wrappers around one shared
+	// recursive union of 4,096 literals plus a 264-node cycle (above the
+	// 256-node visit limit) must still cache `{ok: false}` on the shared union
+	// on the first registration regardless of wrapper nesting depth.
 	var overLimit strings.Builder
 	overLimit.WriteString("export namespace Unrelated { export const tag = 1; }\n")
 	for i := range 10 {
@@ -6044,8 +6054,8 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	}
 	overLimit.WriteString("type Chain263 = { next: OverLimit };\n")
 	for i := range 256 {
-		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => Promise<void>): { f0: Prefix0; f1: Prefix1; f2: Prefix2; f3: Prefix3; f4: Prefix4; f5: Prefix5; f6: Prefix6; f7: Prefix7; f8: Prefix8; f9: Prefix9; value: OverLimit };\n", i)
-		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => void): { f0: Prefix0; f1: Prefix1; f2: Prefix2; f3: Prefix3; f4: Prefix4; f5: Prefix5; f6: Prefix6; f7: Prefix7; f8: Prefix8; f9: Prefix9; value: OverLimit };\n", i)
+		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => Promise<void>): { f0: Prefix0; f1: Prefix1; f2: Prefix2; f3: Prefix3; f4: Prefix4; f5: Prefix5; f6: Prefix6; f7: Prefix7; f8: Prefix8; f9: Prefix9; payload: { a: { b: { c: { d: { e: { f: OverLimit } } } } } } };\n", i)
+		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => void): { f0: Prefix0; f1: Prefix1; f2: Prefix2; f3: Prefix3; f4: Prefix4; f5: Prefix5; f6: Prefix6; f7: Prefix7; f8: Prefix8; f9: Prefix9; payload: { a: { b: { c: { d: { e: { f: OverLimit } } } } } } };\n", i)
 	}
 	for i := range 256 {
 		fmt.Fprintf(&overLimit, "export const o%d = test('o%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
@@ -6085,6 +6095,66 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	for i, d := range overLimitDiags {
 		if len(d.Fixes()) != 0 {
 			t.Fatalf("jest-overlimit-recursive-union-256x4096 diagnostic %d unexpectedly offered a fix", i)
+		}
+	}
+
+	// Typed scaling: 128 registrations across 256 overloads with 128 distinct
+	// combinations of identifier vs arrow sibling arguments must build the
+	// shared overload table ONCE (independent of `strictParamMask`) instead of
+	// rebuilding all 256 candidates per combination.
+	var varyingMask strings.Builder
+	varyingMask.WriteString("type Observer = (item: { value: number }) => void;\n")
+	varyingMask.WriteString("declare const ignore: Observer;\n")
+	for i := range 128 {
+		fmt.Fprintf(&varyingMask, "declare function test(title: 'm%d', cb: () => Promise<void>, o0: Observer, o1: Observer, o2: Observer, o3: Observer, o4: Observer, o5: Observer, o6: Observer): void;\n", i)
+		fmt.Fprintf(&varyingMask, "declare function test(title: 'm%d', cb: () => void, o0: Observer, o1: Observer, o2: Observer, o3: Observer, o4: Observer, o5: Observer, o6: Observer): void;\n", i)
+	}
+	for i := range 128 {
+		fmt.Fprintf(&varyingMask, "test('m%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); }", i, i, i)
+		for b := range 7 {
+			if i&(1<<uint(b)) != 0 {
+				varyingMask.WriteString(", item => { void item; }")
+			} else {
+				varyingMask.WriteString(", ignore")
+			}
+		}
+		varyingMask.WriteString(");\n")
+	}
+	varyingMaskProg, varyingMaskFile, err := helper.CreateTestProgram(varyingMask.String(), "jest-varying-sibling-masks-128x256.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-varying-sibling-masks-128x256: CreateTestProgram: %v", err)
+	}
+	varyingMaskLintProg := lintprogram.NewFromCompiler(varyingMaskProg)
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         varyingMaskLintProg,
+		File:            varyingMaskFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
+	})
+	var varyingMaskDiags []rule.RuleDiagnostic
+	varyingMaskStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         varyingMaskLintProg,
+		File:            varyingMaskFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				varyingMaskDiags = append(varyingMaskDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(varyingMaskStart); elapsed > 100*time.Millisecond {
+		t.Fatalf("jest-varying-sibling-masks-128x256 took %v; expected shared overload table under 100ms", elapsed)
+	}
+	if len(varyingMaskDiags) != 128 {
+		t.Fatalf("jest-varying-sibling-masks-128x256 reported %d diagnostics; want 128", len(varyingMaskDiags))
+	}
+	for i, d := range varyingMaskDiags {
+		if len(d.Fixes()) == 0 {
+			t.Fatalf("jest-varying-sibling-masks-128x256 diagnostic %d had no fix; expected autofix", i)
 		}
 	}
 }
