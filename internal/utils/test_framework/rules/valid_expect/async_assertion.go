@@ -250,8 +250,11 @@ type AsyncAssertionResolver struct {
 	typeSigTPsCache                       map[*checker.Type]cachedTypeSigTPs
 	enclosingScopeTPsCache                map[*ast.Node]*enclosingScopeTPNode
 	enclosingFnHasReturnTypeCache         map[*ast.Node]bool
+	sourceFileHasInternalCache            map[*ast.SourceFile]bool
 	declInternalCache                     map[*ast.Node]bool
+	symbolInternalCache                   map[*ast.Symbol]bool
 	memberDeclDeprecatedCache             map[*ast.Node]bool
+	memberSymbolDeprecatedCache           map[*ast.Symbol]bool
 	observableTypeEqualCache              map[observableTypePairKey]bool
 	emitNodeBuilder                       *checker.NodeBuilder
 	emitPrinter                           *printer.Printer
@@ -4784,10 +4787,11 @@ func isGenericTypeAlias(tc *checker.Checker, alias *checker.TypeAlias) bool {
 }
 
 type observableTypeComparator struct {
-	tc       *checker.Checker
-	resolver *AsyncAssertionResolver
-	active   map[[2]*checker.Type]struct{}
-	steps    int
+	tc         *checker.Checker
+	resolver   *AsyncAssertionResolver
+	strictEmit bool
+	active     map[[2]*checker.Type]struct{}
+	steps      int
 }
 
 func (c *observableTypeComparator) declHasInternalAnnotation(decl *ast.Node) bool {
@@ -4814,26 +4818,52 @@ func (c *observableTypeComparator) symbolHasInternalAnnotation(sym *ast.Symbol) 
 	if sym == nil {
 		return false
 	}
+	if c.resolver != nil {
+		return c.resolver.cachedSymbolHasInternalAnnotation(sym)
+	}
 	for _, decl := range sym.Declarations {
-		if c.declHasInternalAnnotation(decl) {
+		if declHasInternalAnnotation(decl) {
 			return true
 		}
 	}
-	return sym.ValueDeclaration != nil && c.declHasInternalAnnotation(sym.ValueDeclaration)
+	return sym.ValueDeclaration != nil && declHasInternalAnnotation(sym.ValueDeclaration)
 }
 
 func (c *observableTypeComparator) memberSymbolIsDeprecated(sym *ast.Symbol) bool {
 	if sym == nil {
 		return false
 	}
+	if c.resolver != nil {
+		return c.resolver.cachedMemberSymbolIsDeprecated(sym)
+	}
 	for _, decl := range sym.Declarations {
-		if decl != nil && decl.Kind != ast.KindBindingElement && c.memberDeclIsDeprecated(decl) {
+		if decl != nil && decl.Kind != ast.KindBindingElement && memberDeclIsDeprecated(decl) {
 			return true
 		}
 	}
 	return sym.ValueDeclaration != nil &&
 		sym.ValueDeclaration.Kind != ast.KindBindingElement &&
-		c.memberDeclIsDeprecated(sym.ValueDeclaration)
+		memberDeclIsDeprecated(sym.ValueDeclaration)
+}
+
+// symbolsInternalEmitCompatible reports whether switching emitted declaration
+// references from `symA` to `symB` is safe under `stripInternal: true`. Two
+// distinct symbols where either carries `@internal` are incompatible even when
+// both are `@internal`, because a downstream consumer in `symB`'s declaring
+// scope may fall back structurally for `symA` while emitting a stripped named
+// reference for `symB`.
+func (c *observableTypeComparator) symbolsInternalEmitCompatible(symA *ast.Symbol, symB *ast.Symbol) bool {
+	if symA == symB {
+		return true
+	}
+	return !c.symbolHasInternalAnnotation(symA) && !c.symbolHasInternalAnnotation(symB)
+}
+
+func (c *observableTypeComparator) declsInternalEmitCompatible(declA *ast.Node, declB *ast.Node) bool {
+	if declA == declB {
+		return true
+	}
+	return !c.declHasInternalAnnotation(declA) && !c.declHasInternalAnnotation(declB)
 }
 
 func nominalObjectSymbol(t *checker.Type) *ast.Symbol {
@@ -4874,15 +4904,22 @@ func (c *observableTypeComparator) equalTypes(a *checker.Type, b *checker.Type) 
 	// Generic type aliases carry observable phantom type arguments everywhere
 	// (e.g. `type Box<T> = { id: number }` lets callers recover `T`). Non-generic
 	// alias identity in emitted `.d.ts` files is checked by tsgo's `NodeBuilder`
-	// in `typesHaveIdenticalDeclarationEmit`; `@internal` divergence on any
-	// alias is also checked here so cross-file consumers with `stripInternal`
-	// never switch onto a stripped alias.
+	// in `typesHaveIdenticalDeclarationEmit`; when `strictEmit` is enabled, any
+	// distinct `@internal` alias is also rejected so cross-file consumers with
+	// `stripInternal` never switch onto a stripped alias.
 	aliasA := a.Alias()
 	aliasB := b.Alias()
-	aliasInternalA := aliasA != nil && c.symbolHasInternalAnnotation(aliasA.Symbol())
-	aliasInternalB := aliasB != nil && c.symbolHasInternalAnnotation(aliasB.Symbol())
-	if aliasInternalA != aliasInternalB {
-		return false
+	if c.strictEmit {
+		var aliasSymA, aliasSymB *ast.Symbol
+		if aliasA != nil {
+			aliasSymA = aliasA.Symbol()
+		}
+		if aliasB != nil {
+			aliasSymB = aliasB.Symbol()
+		}
+		if !c.symbolsInternalEmitCompatible(aliasSymA, aliasSymB) {
+			return false
+		}
 	}
 	genA := isGenericTypeAlias(c.tc, aliasA)
 	genB := isGenericTypeAlias(c.tc, aliasB)
@@ -4994,7 +5031,7 @@ func (c *observableTypeComparator) equalTypes(a *checker.Type, b *checker.Type) 
 		if nominalObjectSymbol(a) != nominalObjectSymbol(b) {
 			return false
 		}
-		if c.symbolHasInternalAnnotation(a.Symbol()) != c.symbolHasInternalAnnotation(b.Symbol()) {
+		if c.strictEmit && !c.symbolsInternalEmitCompatible(a.Symbol(), b.Symbol()) {
 			return false
 		}
 		classOrIfaceA := a.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0
@@ -5044,7 +5081,7 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 		}
 		if propA != propB {
 			if c.tc.IsReadonlySymbol(propA) != c.tc.IsReadonlySymbol(propB) ||
-				c.symbolHasInternalAnnotation(propA) != c.symbolHasInternalAnnotation(propB) ||
+				(c.strictEmit && !c.symbolsInternalEmitCompatible(propA, propB)) ||
 				c.memberSymbolIsDeprecated(propA) != c.memberSymbolIsDeprecated(propB) {
 				return false
 			}
@@ -5065,7 +5102,7 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 			for i, ia := range idxA {
 				ib := idxB[i]
 				if ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() ||
-					c.declHasInternalAnnotation(ia.Declaration()) != c.declHasInternalAnnotation(ib.Declaration()) ||
+					(c.strictEmit && !c.declsInternalEmitCompatible(ia.Declaration(), ib.Declaration())) ||
 					c.memberDeclIsDeprecated(ia.Declaration()) != c.memberDeclIsDeprecated(ib.Declaration()) ||
 					!c.equalTypes(ia.KeyType(), ib.KeyType()) || !c.equalTypes(ia.ValueType(), ib.ValueType()) {
 					return false
@@ -5079,7 +5116,7 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 			matched := false
 			for j, ib := range idxB {
 				if used[j] || ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() ||
-					c.declHasInternalAnnotation(ia.Declaration()) != c.declHasInternalAnnotation(ib.Declaration()) ||
+					(c.strictEmit && !c.declsInternalEmitCompatible(ia.Declaration(), ib.Declaration())) ||
 					c.memberDeclIsDeprecated(ia.Declaration()) != c.memberDeclIsDeprecated(ib.Declaration()) {
 					continue
 				}
@@ -5194,7 +5231,7 @@ func (c *observableTypeComparator) equalSignatures(sigsA []*checker.Signature, s
 			accA != accB || (accA != 0 && sa.Declaration() != sb.Declaration()) ||
 			signatureIsMethodLike(sa) != signatureIsMethodLike(sb) ||
 			c.memberDeclIsDeprecated(sa.Declaration()) != c.memberDeclIsDeprecated(sb.Declaration()) ||
-			c.declHasInternalAnnotation(sa.Declaration()) != c.declHasInternalAnnotation(sb.Declaration()) {
+			(c.strictEmit && !c.declsInternalEmitCompatible(sa.Declaration(), sb.Declaration())) {
 			return false
 		}
 		if c.tc.GetTypePredicateOfSignature(sa) != nil || c.tc.GetTypePredicateOfSignature(sb) != nil {
@@ -5453,186 +5490,240 @@ const sameFileNamespaceSkipFlags = checker.TypeFlagsStringOrNumberLiteral |
 	checker.TypeFlagsUnknown |
 	checker.TypeFlagsESSymbol
 
-// collectSameFileDeclaringNamespaces collects all same-file declaring
-// `ModuleDeclaration` scopes reachable from `t`, memoizing every non-cyclic
-// subgraph in `r.typeSameFileNamespacesCache` so shared inner types (such as
-// wide unions reused across many anonymous wrappers) are traversed once.
-// Returns `(scopes, ok, incomplete)` where `incomplete` marks dependence on an
-// active cycle back-edge or outer step-budget exhaustion.
-func (r *AsyncAssertionResolver) collectSameFileDeclaringNamespaces(
-	t *checker.Type,
-	active map[*checker.Type]struct{},
-	steps *int,
-) ([]*ast.Node, bool, bool) {
-	if t == nil {
-		return nil, true, false
+type sameFileNSTarjanEntry struct {
+	t      *checker.Type
+	scopes []*ast.Node
+	ok     bool
+}
+
+type sameFileNSTarjanState struct {
+	resolver  *AsyncAssertionResolver
+	nextIndex int
+	steps     int
+	aborted   bool
+	index     map[*checker.Type]int
+	lowLink   map[*checker.Type]int
+	onStack   map[*checker.Type]bool
+	stack     []sameFileNSTarjanEntry
+}
+
+// visit runs Tarjan's SCC DFS from `t` to collect all same-file declaring
+// `ModuleDeclaration` scopes reachable from `t` in O(V + E), caching the exact
+// result for every member of each completed SCC (including recursive unions and
+// cyclic diamonds) in `resolver.typeSameFileNamespacesCache`.
+func (s *sameFileNSTarjanState) visit(t *checker.Type) {
+	if s.aborted || t == nil {
+		return
 	}
 	// Primitive and unit-literal types (including members of wide unions such
 	// as `keyof HTMLElementEventMap`) cannot carry declaring namespaces.
 	if t.Flags()&sameFileNamespaceSkipFlags != 0 && t.Alias() == nil {
-		return nil, true, false
+		return
 	}
+	r := s.resolver
 	if r.typeSameFileNamespacesCache != nil {
-		if cached, ok := r.typeSameFileNamespacesCache[t]; ok {
-			return cached.scopes, cached.ok, false
+		if _, cached := r.typeSameFileNamespacesCache[t]; cached {
+			return
 		}
 	}
-	if _, inCycle := active[t]; inCycle {
-		return nil, true, true
+	if _, visited := s.index[t]; visited {
+		return
 	}
-	*steps++
-	if *steps > 256 {
-		return nil, false, true
+	s.steps++
+	if s.steps > 256 {
+		s.aborted = true
+		return
 	}
-	active[t] = struct{}{}
-	defer delete(active, t)
+	idx := s.nextIndex
+	s.nextIndex++
+	s.index[t] = idx
+	s.lowLink[t] = idx
+	s.onStack[t] = true
+	stackPos := len(s.stack)
+	s.stack = append(s.stack, sameFileNSTarjanEntry{t: t, ok: true})
 
 	tc := r.typeChecker
-	var scopes []*ast.Node
-	incomplete := false
+	var localScopes []*ast.Node
+	localOK := true
 
 	mergeSym := func(sym *ast.Symbol) bool {
-		if sym == nil {
-			return true
+		if sym == nil || !localOK {
+			return localOK
 		}
 		res := r.symbolSameFileNamespaces(sym)
-		if !res.ok {
+		if !res.ok || !appendNamespaceScopesLimited(res.scopes, &localScopes) {
+			localOK = false
 			return false
 		}
-		return appendNamespaceScopesLimited(res.scopes, &scopes)
+		return true
 	}
 	mergeChild := func(child *checker.Type) bool {
-		if child == nil {
-			return true
+		if s.aborted || child == nil || !localOK {
+			return !s.aborted && localOK
 		}
 		if child.Flags()&sameFileNamespaceSkipFlags != 0 && child.Alias() == nil {
 			return true
 		}
-		childScopes, ok, childIncomplete := r.collectSameFileDeclaringNamespaces(child, active, steps)
-		if !ok {
-			return false
-		}
-		if childIncomplete {
-			incomplete = true
-		}
-		return appendNamespaceScopesLimited(childScopes, &scopes)
-	}
-	finish := func(ok bool) ([]*ast.Node, bool, bool) {
-		if !ok {
-			if *steps <= 256 && !incomplete {
-				if r.typeSameFileNamespacesCache == nil {
-					r.typeSameFileNamespacesCache = map[*checker.Type]cachedSameFileNamespaces{}
+		if r.typeSameFileNamespacesCache != nil {
+			if cached, ok := r.typeSameFileNamespacesCache[child]; ok {
+				if !cached.ok || !appendNamespaceScopesLimited(cached.scopes, &localScopes) {
+					localOK = false
+					return false
 				}
-				r.typeSameFileNamespacesCache[t] = cachedSameFileNamespaces{ok: false}
-			}
-			return nil, false, *steps > 256 || incomplete
-		}
-		if !incomplete {
-			if r.typeSameFileNamespacesCache == nil {
-				r.typeSameFileNamespacesCache = map[*checker.Type]cachedSameFileNamespaces{}
-			}
-			r.typeSameFileNamespacesCache[t] = cachedSameFileNamespaces{scopes: scopes, ok: true}
-		}
-		return scopes, true, incomplete
-	}
-
-	if !mergeSym(t.Symbol()) {
-		return finish(false)
-	}
-	if alias := t.Alias(); alias != nil {
-		if !mergeSym(alias.Symbol()) {
-			return finish(false)
-		}
-		for _, arg := range alias.TypeArguments() {
-			if !mergeChild(arg) {
-				return finish(false)
-			}
-		}
-	}
-	if t.Flags()&(checker.TypeFlagsUnion|checker.TypeFlagsIntersection) != 0 {
-		for _, part := range t.Types() {
-			if !mergeChild(part) {
-				return finish(false)
-			}
-		}
-		return finish(true)
-	}
-	if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
-		for _, arg := range tc.GetTypeArguments(t) {
-			if !mergeChild(arg) {
-				return finish(false)
-			}
-		}
-		return finish(true)
-	}
-	if t.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0 {
-		return finish(true)
-	}
-	if t.Flags()&checker.TypeFlagsObject != 0 {
-		props := tc.GetPropertiesOfType(t)
-		if len(props) > 64 {
-			return finish(false)
-		}
-		for _, prop := range props {
-			if !mergeSym(prop) {
-				return finish(false)
-			}
-			readType := tc.GetTypeOfSymbol(prop)
-			if !mergeChild(readType) {
-				return finish(false)
-			}
-			if writeType := checker.Checker_getWriteTypeOfSymbol(tc, prop); writeType != nil && writeType != readType {
-				if !mergeChild(writeType) {
-					return finish(false)
-				}
-			}
-		}
-		walkSig := func(sig *checker.Signature) bool {
-			if sig == nil {
 				return true
 			}
-			if ns := sameFileDeclaringNamespaceOfDecl(sig.Declaration(), r.sourceFile); ns != nil {
-				if !appendNamespaceScopesLimited([]*ast.Node{ns}, &scopes) {
-					return false
-				}
-			}
-			if thisParam := sig.ThisParameter(); thisParam != nil {
-				if !mergeChild(tc.GetTypeOfSymbol(thisParam)) {
-					return false
-				}
-			}
-			for _, p := range sig.Parameters() {
-				if !mergeChild(tc.GetTypeOfSymbol(p)) {
-					return false
-				}
-			}
-			if !mergeChild(checker.Checker_getReturnTypeOfSignature(tc, sig)) {
-				return false
-			}
-			if tp := tc.GetTypePredicateOfSignature(sig); tp != nil && tp.Type() != nil {
-				if !mergeChild(tp.Type()) {
-					return false
-				}
+		}
+		if childIdx, visited := s.index[child]; visited {
+			if s.onStack[child] && childIdx < s.lowLink[t] {
+				s.lowLink[t] = childIdx
 			}
 			return true
 		}
-		for _, sig := range internalUtils.GetCallSignatures(tc, t) {
-			if !walkSig(sig) {
-				return finish(false)
+		s.visit(child)
+		if s.aborted {
+			return false
+		}
+		if childLow := s.lowLink[child]; childLow < s.lowLink[t] {
+			s.lowLink[t] = childLow
+		}
+		if !s.onStack[child] {
+			if cached, ok := r.typeSameFileNamespacesCache[child]; ok {
+				if !cached.ok || !appendNamespaceScopesLimited(cached.scopes, &localScopes) {
+					localOK = false
+					return false
+				}
 			}
 		}
-		for _, sig := range tc.GetSignaturesOfType(t, checker.SignatureKindConstruct) {
-			if !walkSig(sig) {
-				return finish(false)
-			}
-		}
-		for _, info := range checker.Checker_getIndexInfosOfType(tc, t) {
-			if info != nil && !mergeChild(info.ValueType()) {
-				return finish(false)
+		return true
+	}
+
+	if mergeSym(t.Symbol()) {
+		if alias := t.Alias(); alias != nil && mergeSym(alias.Symbol()) {
+			for _, arg := range alias.TypeArguments() {
+				if !mergeChild(arg) {
+					break
+				}
 			}
 		}
 	}
-	return finish(true)
+	if !s.aborted && localOK {
+		switch {
+		case t.Flags()&(checker.TypeFlagsUnion|checker.TypeFlagsIntersection) != 0:
+			for _, part := range t.Types() {
+				if !mergeChild(part) {
+					break
+				}
+			}
+		case t.ObjectFlags()&checker.ObjectFlagsReference != 0:
+			for _, arg := range tc.GetTypeArguments(t) {
+				if !mergeChild(arg) {
+					break
+				}
+			}
+		case t.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0:
+			// Nominal classes/interfaces do not expand structural members here.
+		case t.Flags()&checker.TypeFlagsObject != 0:
+			props := tc.GetPropertiesOfType(t)
+			if len(props) > 64 {
+				localOK = false
+			} else {
+				for _, prop := range props {
+					if !mergeSym(prop) {
+						break
+					}
+					readType := tc.GetTypeOfSymbol(prop)
+					if !mergeChild(readType) {
+						break
+					}
+					if writeType := checker.Checker_getWriteTypeOfSymbol(tc, prop); writeType != nil && writeType != readType {
+						if !mergeChild(writeType) {
+							break
+						}
+					}
+				}
+			}
+			walkSig := func(sig *checker.Signature) bool {
+				if sig == nil || s.aborted || !localOK {
+					return !s.aborted && localOK
+				}
+				if ns := sameFileDeclaringNamespaceOfDecl(sig.Declaration(), r.sourceFile); ns != nil {
+					if !appendNamespaceScopesLimited([]*ast.Node{ns}, &localScopes) {
+						localOK = false
+						return false
+					}
+				}
+				if thisParam := sig.ThisParameter(); thisParam != nil {
+					if !mergeChild(tc.GetTypeOfSymbol(thisParam)) {
+						return false
+					}
+				}
+				for _, p := range sig.Parameters() {
+					if !mergeChild(tc.GetTypeOfSymbol(p)) {
+						return false
+					}
+				}
+				if !mergeChild(checker.Checker_getReturnTypeOfSignature(tc, sig)) {
+					return false
+				}
+				if tp := tc.GetTypePredicateOfSignature(sig); tp != nil && tp.Type() != nil {
+					if !mergeChild(tp.Type()) {
+						return false
+					}
+				}
+				return true
+			}
+			if !s.aborted && localOK {
+				for _, sig := range internalUtils.GetCallSignatures(tc, t) {
+					if !walkSig(sig) {
+						break
+					}
+				}
+			}
+			if !s.aborted && localOK {
+				for _, sig := range tc.GetSignaturesOfType(t, checker.SignatureKindConstruct) {
+					if !walkSig(sig) {
+						break
+					}
+				}
+			}
+			if !s.aborted && localOK {
+				for _, info := range checker.Checker_getIndexInfosOfType(tc, t) {
+					if info != nil && !mergeChild(info.ValueType()) {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	if s.aborted {
+		return
+	}
+	s.stack[stackPos].scopes = localScopes
+	s.stack[stackPos].ok = localOK
+
+	if s.lowLink[t] == idx {
+		var sccScopes []*ast.Node
+		sccOK := true
+		for i := stackPos; i < len(s.stack); i++ {
+			entry := s.stack[i]
+			if !entry.ok || !appendNamespaceScopesLimited(entry.scopes, &sccScopes) {
+				sccOK = false
+			}
+			delete(s.onStack, entry.t)
+		}
+		res := cachedSameFileNamespaces{scopes: sccScopes, ok: sccOK}
+		if !sccOK {
+			res.scopes = nil
+		}
+		if r.typeSameFileNamespacesCache == nil {
+			r.typeSameFileNamespacesCache = map[*checker.Type]cachedSameFileNamespaces{}
+		}
+		for i := stackPos; i < len(s.stack); i++ {
+			r.typeSameFileNamespacesCache[s.stack[i].t] = res
+		}
+		s.stack = s.stack[:stackPos]
+	}
 }
 
 func (r *AsyncAssertionResolver) sameFileDeclaringNamespacesOfType(t *checker.Type) cachedSameFileNamespaces {
@@ -5644,13 +5735,19 @@ func (r *AsyncAssertionResolver) sameFileDeclaringNamespacesOfType(t *checker.Ty
 			return cached
 		}
 	}
-	active := map[*checker.Type]struct{}{}
-	steps := 0
-	scopes, ok, _ := r.collectSameFileDeclaringNamespaces(t, active, &steps)
-	res := cachedSameFileNamespaces{scopes: scopes, ok: ok}
-	if !ok {
-		res.scopes = nil
+	state := sameFileNSTarjanState{
+		resolver: r,
+		index:    map[*checker.Type]int{},
+		lowLink:  map[*checker.Type]int{},
+		onStack:  map[*checker.Type]bool{},
 	}
+	state.visit(t)
+	if !state.aborted {
+		if cached, ok := r.typeSameFileNamespacesCache[t]; ok {
+			return cached
+		}
+	}
+	res := cachedSameFileNamespaces{ok: false}
 	if r.typeSameFileNamespacesCache == nil {
 		r.typeSameFileNamespacesCache = map[*checker.Type]cachedSameFileNamespaces{}
 	}
@@ -5784,14 +5881,15 @@ func (r *AsyncAssertionResolver) typesObservablyIdenticalWithEmit(
 			return cached
 		}
 	}
+	cmp := observableTypeComparator{
+		tc:         r.typeChecker,
+		resolver:   r,
+		strictEmit: strictEmit,
+	}
 	var eq bool
 	if strictEmit {
-		eq = r.typesObservablyIdentical(a, b) && r.typesHaveIdenticalDeclarationEmit(a, b)
+		eq = cmp.equalTypes(a, b) && r.typesHaveIdenticalDeclarationEmit(a, b)
 	} else {
-		cmp := observableTypeComparator{
-			tc:       r.typeChecker,
-			resolver: r,
-		}
 		eq = cmp.equalTypes(a, b)
 	}
 	if r.observableTypeEqualCache == nil {
@@ -6657,12 +6755,8 @@ func (r *AsyncAssertionResolver) callResultObserveModeOf(callNode *ast.Node) cal
 
 var internalAnnotationCommentFactory = &ast.NodeFactory{}
 
-func declHasOwnInternalAnnotation(decl *ast.Node) bool {
-	if decl == nil || !ast.IsParseTreeNode(decl) {
-		return false
-	}
-	sf := ast.GetSourceFileOfNode(decl)
-	if sf == nil {
+func declHasOwnInternalAnnotationInFile(decl *ast.Node, sf *ast.SourceFile) bool {
+	if decl == nil || sf == nil || !ast.IsParseTreeNode(decl) {
 		return false
 	}
 	text := sf.Text()
@@ -6746,8 +6840,15 @@ func enclosingInternalDeclarationParent(decl *ast.Node) *ast.Node {
 }
 
 func declHasInternalAnnotation(decl *ast.Node) bool {
+	if decl == nil || !ast.IsParseTreeNode(decl) {
+		return false
+	}
+	sf := ast.GetSourceFileOfNode(decl)
+	if sf == nil || !strings.Contains(sf.Text(), "@internal") {
+		return false
+	}
 	for cur := decl; cur != nil; cur = enclosingInternalDeclarationParent(cur) {
-		if declHasOwnInternalAnnotation(cur) {
+		if declHasOwnInternalAnnotationInFile(cur, sf) {
 			return true
 		}
 	}
@@ -6777,8 +6878,27 @@ func memberDeclIsDeprecated(decl *ast.Node) bool {
 	return false
 }
 
+func (r *AsyncAssertionResolver) cachedSourceFileHasInternal(sf *ast.SourceFile) bool {
+	if sf == nil {
+		return false
+	}
+	if r != nil && r.sourceFileHasInternalCache != nil {
+		if cached, ok := r.sourceFileHasInternalCache[sf]; ok {
+			return cached
+		}
+	}
+	has := strings.Contains(sf.Text(), "@internal")
+	if r != nil {
+		if r.sourceFileHasInternalCache == nil {
+			r.sourceFileHasInternalCache = map[*ast.SourceFile]bool{}
+		}
+		r.sourceFileHasInternalCache[sf] = has
+	}
+	return has
+}
+
 func (r *AsyncAssertionResolver) cachedDeclHasInternalAnnotation(decl *ast.Node) bool {
-	if decl == nil {
+	if decl == nil || !ast.IsParseTreeNode(decl) {
 		return false
 	}
 	if r != nil && r.declInternalCache != nil {
@@ -6786,17 +6906,66 @@ func (r *AsyncAssertionResolver) cachedDeclHasInternalAnnotation(decl *ast.Node)
 			return cached
 		}
 	}
-	res := declHasOwnInternalAnnotation(decl)
-	if !res {
-		if parent := enclosingInternalDeclarationParent(decl); parent != nil {
-			res = r.cachedDeclHasInternalAnnotation(parent)
+	sf := ast.GetSourceFileOfNode(decl)
+	if sf == nil || !r.cachedSourceFileHasInternal(sf) {
+		if r != nil {
+			if r.declInternalCache == nil {
+				r.declInternalCache = map[*ast.Node]bool{}
+			}
+			r.declInternalCache[decl] = false
+		}
+		return false
+	}
+	var chain []*ast.Node
+	res := false
+	for cur := decl; cur != nil; cur = enclosingInternalDeclarationParent(cur) {
+		if r != nil && r.declInternalCache != nil {
+			if cached, ok := r.declInternalCache[cur]; ok {
+				res = cached
+				break
+			}
+		}
+		chain = append(chain, cur)
+		if declHasOwnInternalAnnotationInFile(cur, sf) {
+			res = true
+			break
 		}
 	}
-	if r != nil {
+	if r != nil && len(chain) > 0 {
 		if r.declInternalCache == nil {
 			r.declInternalCache = map[*ast.Node]bool{}
 		}
-		r.declInternalCache[decl] = res
+		for _, n := range chain {
+			r.declInternalCache[n] = res
+		}
+	}
+	return res
+}
+
+func (r *AsyncAssertionResolver) cachedSymbolHasInternalAnnotation(sym *ast.Symbol) bool {
+	if sym == nil {
+		return false
+	}
+	if r != nil && r.symbolInternalCache != nil {
+		if cached, ok := r.symbolInternalCache[sym]; ok {
+			return cached
+		}
+	}
+	res := false
+	for _, decl := range sym.Declarations {
+		if r.cachedDeclHasInternalAnnotation(decl) {
+			res = true
+			break
+		}
+	}
+	if !res && sym.ValueDeclaration != nil {
+		res = r.cachedDeclHasInternalAnnotation(sym.ValueDeclaration)
+	}
+	if r != nil {
+		if r.symbolInternalCache == nil {
+			r.symbolInternalCache = map[*ast.Symbol]bool{}
+		}
+		r.symbolInternalCache[sym] = res
 	}
 	return res
 }
@@ -6816,6 +6985,34 @@ func (r *AsyncAssertionResolver) cachedMemberDeclIsDeprecated(decl *ast.Node) bo
 			r.memberDeclDeprecatedCache = map[*ast.Node]bool{}
 		}
 		r.memberDeclDeprecatedCache[decl] = res
+	}
+	return res
+}
+
+func (r *AsyncAssertionResolver) cachedMemberSymbolIsDeprecated(sym *ast.Symbol) bool {
+	if sym == nil {
+		return false
+	}
+	if r != nil && r.memberSymbolDeprecatedCache != nil {
+		if cached, ok := r.memberSymbolDeprecatedCache[sym]; ok {
+			return cached
+		}
+	}
+	res := false
+	for _, decl := range sym.Declarations {
+		if decl != nil && decl.Kind != ast.KindBindingElement && r.cachedMemberDeclIsDeprecated(decl) {
+			res = true
+			break
+		}
+	}
+	if !res && sym.ValueDeclaration != nil && sym.ValueDeclaration.Kind != ast.KindBindingElement {
+		res = r.cachedMemberDeclIsDeprecated(sym.ValueDeclaration)
+	}
+	if r != nil {
+		if r.memberSymbolDeprecatedCache == nil {
+			r.memberSymbolDeprecatedCache = map[*ast.Symbol]bool{}
+		}
+		r.memberSymbolDeprecatedCache[sym] = res
 	}
 	return res
 }
@@ -6895,12 +7092,12 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 		sigsA := internalUtils.GetCallSignatures(tc, retA)
 		sigsB := internalUtils.GetCallSignatures(tc, retB)
 		if len(sigsA) == 0 || len(sigsA) != len(sigsB) {
-			if !r.typesHaveIdenticalDeclarationEmit(retA, retB) {
+			if !r.typesObservablyIdenticalStrictEmit(retA, retB) {
 				return false
 			}
 		} else {
 			for i := range sigsA {
-				if !r.typesHaveIdenticalDeclarationEmit(
+				if !r.typesObservablyIdenticalStrictEmit(
 					checker.Checker_getReturnTypeOfSignature(tc, sigsA[i]),
 					checker.Checker_getReturnTypeOfSignature(tc, sigsB[i]),
 				) {

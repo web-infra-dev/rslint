@@ -1549,13 +1549,25 @@ export namespace Make {
   export function sync() { return hiddenSync; }
   export function changed() { return hiddenChanged; }
 }
+export namespace LeftInternal {
+  /** @internal */
+  declare class Plain { static go(v: string): void }
+  /** @internal */
+  export declare function sync(): typeof Plain.go;
+}
 export namespace MakeInternal {
   declare class Plain { static go(v: string): void }
   /** @internal */
   declare class Hidden { static go(v: string): void }
+  declare class HiddenMethod {
+    /** @internal */
+    static go(v: string): void
+  }
   export declare function sync(): typeof Plain.go;
   /** @internal */
   export declare function changed(): typeof Hidden.go;
+  /** @internal */
+  export declare function changedMethod(): typeof HiddenMethod.go;
 }
 /** @internal */
 export namespace SecretNS {
@@ -1622,6 +1634,36 @@ export function changedDomKey() { return domKeyChanged; }
 					},
 					{
 						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedAlias>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncAlias>;\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.MakeInternal.changedMethod>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.LeftInternal.sync>;\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.MakeInternal.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.LeftInternal.sync>;\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedAlias>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncAlias>;\nexport const chosen: { value: number } = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Output: []string{
+							"import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedAlias>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncAlias>;\nexport const chosen: { value: number } = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "export namespace Other { export const x = 1; }\ntype T12 = { left: T0; right: T0 };\ntype T11 = { left: T12; right: T12 };\ntype T10 = { left: T11; right: T11 };\ntype T9 = { left: T10; right: T10 };\ntype T8 = { left: T9; right: T9 };\ntype T7 = { left: T8; right: T8 };\ntype T6 = { left: T7; right: T7 };\ntype T5 = { left: T6; right: T6 };\ntype T4 = { left: T5; right: T5 };\ntype T3 = { left: T4; right: T4 };\ntype T2 = { left: T3; right: T3 };\ntype T1 = { left: T2; right: T2 };\ntype T0 = { left: T1; right: T1 };\ndeclare function test(n: string, cb: () => Promise<void>): { root: T0 };\ndeclare function test(n: string, cb: () => void): { root: T0 };\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Output: []string{
+							"export namespace Other { export const x = 1; }\ntype T12 = { left: T0; right: T0 };\ntype T11 = { left: T12; right: T12 };\ntype T10 = { left: T11; right: T11 };\ntype T9 = { left: T10; right: T10 };\ntype T8 = { left: T9; right: T9 };\ntype T7 = { left: T8; right: T8 };\ntype T6 = { left: T7; right: T7 };\ntype T5 = { left: T6; right: T6 };\ntype T4 = { left: T5; right: T5 };\ntype T3 = { left: T4; right: T4 };\ntype T2 = { left: T3; right: T3 };\ntype T1 = { left: T2; right: T2 };\ntype T0 = { left: T1; right: T1 };\ndeclare function test(n: string, cb: () => Promise<void>): { root: T0 };\ndeclare function test(n: string, cb: () => void): { root: T0 };\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+						},
 						Errors: []rule_tester.InvalidTestCaseError{
 							{MessageId: "asyncMustBeAwaited"},
 						},

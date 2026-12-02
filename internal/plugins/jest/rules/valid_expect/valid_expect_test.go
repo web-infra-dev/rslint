@@ -3313,13 +3313,25 @@ export namespace Make {
   export function sync() { return hiddenSync; }
   export function changed() { return hiddenChanged; }
 }
+export namespace LeftInternal {
+  /** @internal */
+  declare class Plain { static go(v: string): void }
+  /** @internal */
+  export declare function sync(): typeof Plain.go;
+}
 export namespace MakeInternal {
   declare class Plain { static go(v: string): void }
   /** @internal */
   declare class Hidden { static go(v: string): void }
+  declare class HiddenMethod {
+    /** @internal */
+    static go(v: string): void
+  }
   export declare function sync(): typeof Plain.go;
   /** @internal */
   export declare function changed(): typeof Hidden.go;
+  /** @internal */
+  export declare function changedMethod(): typeof HiddenMethod.go;
 }
 /** @internal */
 export namespace SecretNS {
@@ -3406,6 +3418,46 @@ export function changedDomKey() { return domKeyChanged; }
 				},
 				{
 					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedAlias>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncAlias>;\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// Two distinct `@internal` cross-file methods (e.g. `@internal` class in
+				// `LeftInternal` vs `@internal` method or class in `MakeInternal`) are
+				// not emit-interchangeable: in `MakeInternal`, the first falls back
+				// structurally while the second emits a stripped `typeof` (TS2339/TS2304).
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.MakeInternal.changedMethod>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.LeftInternal.sync>;\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.MakeInternal.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.LeftInternal.sync>;\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// An explicit result annotation fixes the emitted `.d.ts` type so
+				// switching between structurally identical plain vs `@internal` aliases
+				// produces byte-identical declarations and stays fixable.
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedAlias>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncAlias>;\nexport const chosen: { value: number } = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Output: []string{
+						"import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedAlias>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncAlias>;\nexport const chosen: { value: number } = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// A 12-level cyclic diamond (`T0 -> { left: T1; right: T1 } ... T12 -> T0`)
+				// with an exported namespace in the same file must collapse via Tarjan SCC
+				// in O(V+E) instead of exhausting the 256-visit budget.
+				{
+					Code: "export namespace Other { export const x = 1; }\ntype T12 = { left: T0; right: T0 };\ntype T11 = { left: T12; right: T12 };\ntype T10 = { left: T11; right: T11 };\ntype T9 = { left: T10; right: T10 };\ntype T8 = { left: T9; right: T9 };\ntype T7 = { left: T8; right: T8 };\ntype T6 = { left: T7; right: T7 };\ntype T5 = { left: T6; right: T6 };\ntype T4 = { left: T5; right: T5 };\ntype T3 = { left: T4; right: T4 };\ntype T2 = { left: T3; right: T3 };\ntype T1 = { left: T2; right: T2 };\ntype T0 = { left: T1; right: T1 };\ndeclare function test(n: string, cb: () => Promise<void>): { root: T0 };\ndeclare function test(n: string, cb: () => void): { root: T0 };\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Output: []string{
+						"export namespace Other { export const x = 1; }\ntype T12 = { left: T0; right: T0 };\ntype T11 = { left: T12; right: T12 };\ntype T10 = { left: T11; right: T11 };\ntype T9 = { left: T10; right: T10 };\ntype T8 = { left: T9; right: T9 };\ntype T7 = { left: T8; right: T8 };\ntype T6 = { left: T7; right: T7 };\ntype T5 = { left: T6; right: T6 };\ntype T4 = { left: T5; right: T5 };\ntype T3 = { left: T4; right: T4 };\ntype T2 = { left: T3; right: T3 };\ntype T1 = { left: T2; right: T2 };\ntype T0 = { left: T1; right: T1 };\ndeclare function test(n: string, cb: () => Promise<void>): { root: T0 };\ndeclare function test(n: string, cb: () => void): { root: T0 };\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
 					},
@@ -5673,5 +5725,166 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		if len(d.Fixes()) == 0 {
 			t.Fatalf("jest-shared-union-wrappers-1024x8192 diagnostic %d had no fix; expected autofix", i)
 		}
+	}
+
+	// Typed scaling: 256 registrations with 8 properties each sharing a
+	// recursive union of 4,096 string literals (with an unrelated namespace)
+	// must cache the recursive SCC once via Tarjan instead of re-walking it.
+	var recUnion strings.Builder
+	recUnion.WriteString("export namespace Unrelated { export const tag = 1; }\n")
+	recUnion.WriteString("type RecPayload = { self: RecPayload }")
+	for i := range 4096 {
+		fmt.Fprintf(&recUnion, " | 'r%d'", i)
+	}
+	recUnion.WriteString(";\n")
+	for i := range 256 {
+		fmt.Fprintf(&recUnion, "declare function test(title: 'r%d', cb: () => Promise<void>): { p0: RecPayload; p1: RecPayload; p2: RecPayload; p3: RecPayload; p4: RecPayload; p5: RecPayload; p6: RecPayload; p7: RecPayload };\n", i)
+		fmt.Fprintf(&recUnion, "declare function test(title: 'r%d', cb: () => void): { p0: RecPayload; p1: RecPayload; p2: RecPayload; p3: RecPayload; p4: RecPayload; p5: RecPayload; p6: RecPayload; p7: RecPayload };\n", i)
+	}
+	for i := range 256 {
+		fmt.Fprintf(&recUnion, "export const r%d = test('r%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
+	}
+	recUnionProg, recUnionFile, err := helper.CreateTestProgram(recUnion.String(), "jest-recursive-union-256x8x4096.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-recursive-union-256x8x4096: CreateTestProgram: %v", err)
+	}
+	recUnionLintProg := lintprogram.NewFromCompiler(recUnionProg)
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         recUnionLintProg,
+		File:            recUnionFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
+	})
+	var recUnionDiags []rule.RuleDiagnostic
+	recUnionStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         recUnionLintProg,
+		File:            recUnionFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				recUnionDiags = append(recUnionDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(recUnionStart); elapsed > 150*time.Millisecond {
+		t.Fatalf("jest-recursive-union-256x8x4096 took %v; expected Tarjan SCC cached recursive union under 150ms", elapsed)
+	}
+	if len(recUnionDiags) != 256 {
+		t.Fatalf("jest-recursive-union-256x8x4096 reported %d diagnostics; want 256", len(recUnionDiags))
+	}
+	for i, d := range recUnionDiags {
+		if len(d.Fixes()) == 0 {
+			t.Fatalf("jest-recursive-union-256x8x4096 diagnostic %d had no fix; expected autofix", i)
+		}
+	}
+
+	// Typed scaling: 1,024 registrations using a generic alias merged with
+	// 1,024 namespaces must cache symbol-level `@internal` lookups in O(1)
+	// instead of rescanning all 1,024 merged declarations per pair.
+	var mergedAlias strings.Builder
+	mergedAlias.WriteString("export type Envelope<T> = { value: T };\n")
+	for i := range 1024 {
+		fmt.Fprintf(&mergedAlias, "export namespace Envelope { export const k%d = %d; }\n", i, i)
+	}
+	for i := range 1024 {
+		fmt.Fprintf(&mergedAlias, "declare function test(title: 'e%d', cb: () => Promise<void>): Envelope<'e%d'>;\n", i, i)
+		fmt.Fprintf(&mergedAlias, "declare function test(title: 'e%d', cb: () => void): Envelope<'e%d'>;\n", i, i)
+	}
+	for i := range 1024 {
+		fmt.Fprintf(&mergedAlias, "export const e%d = test('e%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
+	}
+	mergedAliasProg, mergedAliasFile, err := helper.CreateTestProgram(mergedAlias.String(), "jest-merged-generic-alias-1024x1024.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-merged-generic-alias-1024x1024: CreateTestProgram: %v", err)
+	}
+	mergedAliasLintProg := lintprogram.NewFromCompiler(mergedAliasProg)
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         mergedAliasLintProg,
+		File:            mergedAliasFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
+	})
+	var mergedAliasDiags []rule.RuleDiagnostic
+	mergedAliasStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         mergedAliasLintProg,
+		File:            mergedAliasFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				mergedAliasDiags = append(mergedAliasDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(mergedAliasStart); elapsed > 150*time.Millisecond {
+		t.Fatalf("jest-merged-generic-alias-1024x1024 took %v; expected O(1) symbol @internal cache under 150ms", elapsed)
+	}
+	if len(mergedAliasDiags) != 1024 {
+		t.Fatalf("jest-merged-generic-alias-1024x1024 reported %d diagnostics; want 1024", len(mergedAliasDiags))
+	}
+	for i, d := range mergedAliasDiags {
+		if len(d.Fixes()) == 0 {
+			t.Fatalf("jest-merged-generic-alias-1024x1024 diagnostic %d had no fix; expected autofix", i)
+		}
+	}
+
+	// Typed scaling: a registration inside 2,048 nested namespace segments
+	// (even with an unrelated `@internal` tag elsewhere in the file so the
+	// full container walk runs) must resolve the source file once in O(N)
+	// instead of calling `GetSourceFileOfNode` at every segment (O(N^2)).
+	var nestedSeg strings.Builder
+	nestedSeg.WriteString("/** @internal */\nexport const unrelatedMarker = 0;\n")
+	nestedSeg.WriteString("export namespace ")
+	for i := range 2048 {
+		if i > 0 {
+			nestedSeg.WriteByte('.')
+		}
+		fmt.Fprintf(&nestedSeg, "N%d", i)
+	}
+	nestedSeg.WriteString(" {\n")
+	nestedSeg.WriteString("  export interface SyncPayload { value: number }\n")
+	nestedSeg.WriteString("  export interface AsyncPayload { value: number }\n")
+	nestedSeg.WriteString("  declare function test(title: string, cb: () => Promise<void>): { value: number };\n")
+	nestedSeg.WriteString("  declare function test(title: string, cb: () => void): { value: number };\n")
+	nestedSeg.WriteString("  export const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
+	nestedSeg.WriteString("}\n")
+	nestedSegProg, nestedSegFile, err := helper.CreateTestProgram(nestedSeg.String(), "jest-deep-nested-namespace-2048.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-deep-nested-namespace-2048: CreateTestProgram: %v", err)
+	}
+	nestedSegLintProg := lintprogram.NewFromCompiler(nestedSegProg)
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         nestedSegLintProg,
+		File:            nestedSegFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
+	})
+	var nestedSegDiags []rule.RuleDiagnostic
+	nestedSegStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         nestedSegLintProg,
+		File:            nestedSegFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				nestedSegDiags = append(nestedSegDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(nestedSegStart); elapsed > 100*time.Millisecond {
+		t.Fatalf("jest-deep-nested-namespace-2048 took %v; expected single-pass source-file lookup under 100ms", elapsed)
+	}
+	if len(nestedSegDiags) != 1 || len(nestedSegDiags[0].Fixes()) == 0 {
+		t.Fatalf("jest-deep-nested-namespace-2048 expected 1 fixable diagnostic, got %d diagnostics", len(nestedSegDiags))
 	}
 }
