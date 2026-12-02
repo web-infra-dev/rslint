@@ -1753,7 +1753,10 @@ func TestResolveTypeScript(t *testing.T) {
 			}
 			writeTSExport("package.json", `{"name":"ts-exports-app","type":"module","imports":{"#api/*":"ui/*"}}`)
 			writeTSExport("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
-			writeTSExport("node_modules/ui/package.json", `{"name":"ui","exports":{"./*":"./src/*.ts"}}`)
+			writeTSExport("node_modules/ui/package.json", `{"name":"ui","exports":{"./*":{"types":"./types/*.js","default":"./src/*.ts"}}}`)
+			if err := os.MkdirAll(filepath.Join(tsOnlyExportsDir, "node_modules", "ui", "types"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 			const distinctCount = 20
 			var importLines strings.Builder
 			wantBySpec := make(map[string]string, distinctCount)
@@ -1781,7 +1784,58 @@ func TestResolveTypeScript(t *testing.T) {
 				}
 			}
 			if reads := tsCFS.readCount.Load(); reads > distinctCount+2 {
-				t.Fatalf("%d distinct .ts exports with adjacent .d.ts triggered %d ReadFile calls, want <= %d (no second traced lookup)", distinctCount, reads, distinctCount+2)
+				t.Fatalf("%d distinct conditional .ts exports with adjacent .d.ts triggered %d ReadFile calls, want <= %d (no second traced lookup)", distinctCount, reads, distinctCount+2)
+			}
+
+			// Hoisted packages where app/node_modules/<pkg>.tsx is probed before root node_modules/<pkg>/src/*.ts must not trigger a second traced lookup.
+			hoistReadsDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(hoistReadsDir); err == nil {
+				hoistReadsDir = resolved
+			}
+			writeHoistRead := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(hoistReadsDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeHoistRead("app/package.json", `{"name":"hoist-reads-app","type":"module","imports":{"#api/*":"ui-*"}}`)
+			writeHoistRead("app/tsconfig.json", `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src"]}`)
+			if err := os.MkdirAll(filepath.Join(hoistReadsDir, "app", "node_modules"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var hoistImportLines strings.Builder
+			hoistWant := make(map[string]string, distinctCount)
+			for i := range distinctCount {
+				name := fmt.Sprintf("m%02d", i)
+				writeHoistRead("node_modules/ui-"+name+"/package.json", `{"name":"ui-`+name+`","exports":"./src/`+name+`.ts"}`)
+				hoistWant["#api/"+name] = writeHoistRead("node_modules/ui-"+name+"/src/"+name+".ts", "export const x = 1;")
+				writeHoistRead("node_modules/ui-"+name+"/src/"+name+".d.ts", "export declare const x: number;")
+				fmt.Fprintf(&hoistImportLines, "import '#api/%s';\n", name)
+			}
+			hoistReadsEntry := writeHoistRead("app/src/index.ts", hoistImportLines.String())
+			hoistCFS := &countingFS{FS: osvfs.FS()}
+			hoistAppNorm := tspath.NormalizePath(filepath.Join(hoistReadsDir, "app"))
+			hoistHost := rslintUtils.CreateCompilerHost(hoistAppNorm, hoistCFS)
+			hoistComp, err := rslintUtils.CreateProgram(true, hoistCFS, hoistAppNorm, "tsconfig.json", hoistHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hoistReadsProg := program.NewFromCompiler(hoistComp)
+			hoistReadsCtx, hoistReadsBySpec := loadFileSources(t, hoistReadsProg, hoistReadsEntry)
+			hoistCFS.readCount.Store(0)
+			for spec, want := range hoistWant {
+				got, ok := ResolveTypeScript(hoistReadsCtx, spec, hoistReadsBySpec[spec])
+				if !ok || got != want {
+					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", spec, got, ok, want)
+				}
+			}
+			if reads := hoistCFS.readCount.Load(); reads > distinctCount+2 {
+				t.Fatalf("%d hoisted .ts exports with adjacent .d.ts triggered %d ReadFile calls, want <= %d (no second traced lookup)", distinctCount, reads, distinctCount+2)
 			}
 		})
 

@@ -73,7 +73,7 @@ type singlePackageImportFS struct {
 	vfs.FS
 	pkgJSONPath string
 	pkgJSONText string
-	sawTSXProbe bool
+	probedTSX   []string
 }
 
 func (f *singlePackageImportFS) ReadFile(p string) (string, bool) {
@@ -84,10 +84,24 @@ func (f *singlePackageImportFS) ReadFile(p string) (string, bool) {
 }
 
 func (f *singlePackageImportFS) FileExists(p string) bool {
-	if !f.sawTSXProbe && tspath.FileExtensionIs(p, tspath.ExtensionTsx) {
-		f.sawTSXProbe = true
+	if tspath.FileExtensionIs(p, tspath.ExtensionTsx) {
+		f.probedTSX = append(f.probedTSX, p)
 	}
 	return f.FS.FileExists(p)
+}
+
+func (f *singlePackageImportFS) probedTSXForStem(stem string) bool {
+	if len(f.probedTSX) == 0 {
+		return false
+	}
+	target := stem + tspath.ExtensionTsx
+	compareOpts := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}
+	for _, p := range f.probedTSX {
+		if tspath.ComparePaths(p, target, compareOpts) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func importMemberName(member hujson.ObjectMember) string {
@@ -350,27 +364,29 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 	if logicalPath == "" {
 		logicalPath = resolved.ResolvedFileName
 	}
-	if alignJSX && importFS.sawTSXProbe && resolved.Extension == tspath.ExtensionTs && tspath.FileExtensionIs(logicalPath, tspath.ExtensionTs) && !tspath.FileExtensionIsOneOf(logicalPath, tspath.SupportedDeclarationExtensions) {
+	if alignJSX && len(importFS.probedTSX) > 0 && resolved.Extension == tspath.ExtensionTs && tspath.FileExtensionIs(logicalPath, tspath.ExtensionTs) && !tspath.FileExtensionIsOneOf(logicalPath, tspath.SupportedDeclarationExtensions) {
 		stem := tspath.RemoveExtension(logicalPath, tspath.ExtensionTs)
-		dtsSibling := stem + tspath.ExtensionDts
-		jsxSibling := stem + tspath.ExtensionJsx
-		hasDTS := r.p.FS().FileExists(dtsSibling)
-		hasJSX := r.p.FS().FileExists(jsxSibling)
-		if hasDTS || hasJSX {
-			tracedOptions := cloned.Clone()
-			tracedOptions.TraceResolution = core.TSTrue
-			_, traces := module.NewResolver(host, tracedOptions, "", "", nil).ResolveModuleName(request, pkgAnchor, r.mode, nil)
-			if resolvedFromJSXTarget(traces, logicalPath, r.options.ModuleSuffixes, r.p.FS().UseCaseSensitiveFileNames()) {
-				sibling := jsxSibling
-				ext := tspath.ExtensionJsx
-				if hasDTS {
-					sibling = dtsSibling
-					ext = tspath.ExtensionDts
+		if importFS.probedTSXForStem(stem) {
+			dtsSibling := stem + tspath.ExtensionDts
+			jsxSibling := stem + tspath.ExtensionJsx
+			hasDTS := r.p.FS().FileExists(dtsSibling)
+			hasJSX := r.p.FS().FileExists(jsxSibling)
+			if hasDTS || hasJSX {
+				tracedOptions := cloned.Clone()
+				tracedOptions.TraceResolution = core.TSTrue
+				_, traces := module.NewResolver(host, tracedOptions, "", "", nil).ResolveModuleName(request, pkgAnchor, r.mode, nil)
+				if resolvedFromJSXTarget(traces, logicalPath, r.options.ModuleSuffixes, r.p.FS().UseCaseSensitiveFileNames()) {
+					sibling := jsxSibling
+					ext := tspath.ExtensionJsx
+					if hasDTS {
+						sibling = dtsSibling
+						ext = tspath.ExtensionDts
+					}
+					if !r.options.PreserveSymlinks.IsTrue() {
+						return resolveSymlinkPreservingCase(r.p, sibling), ext, true
+					}
+					return sibling, ext, true
 				}
-				if !r.options.PreserveSymlinks.IsTrue() {
-					return resolveSymlinkPreservingCase(r.p, sibling), ext, true
-				}
-				return sibling, ext, true
 			}
 		}
 	}
