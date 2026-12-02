@@ -301,6 +301,17 @@ func (m *Manager) ResolveValueAt(node *ast.Node, name string) []*Variable {
 	return decls
 }
 
+// ResolveTypeAt resolves a synthetic type-space lookup of `name` evaluated at
+// `node`, applying the same lexical scoping and parameter-header visibility
+// rules as real type identifier references.
+func (m *Manager) ResolveTypeAt(node *ast.Node, name string) []*Variable {
+	if m == nil || node == nil || name == "" {
+		return nil
+	}
+	decls, _ := m.resolveName(m.evaluationScope(node), node.Pos(), name, false, true)
+	return decls
+}
+
 func (m *Manager) resolveName(start *Scope, pos int, name string, isValue, isType bool) ([]*Variable, bool) {
 	for current := start; current != nil; current = current.Parent {
 		if current.ByName != nil {

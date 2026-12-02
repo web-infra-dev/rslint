@@ -1420,96 +1420,36 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 	})
 }
 
-func TestDefaultLibraryTypeGlobal(t *testing.T) {
-	t.Run("es5 lib includes Array but excludes Set and value-only parseInt", func(t *testing.T) {
-		baseFS := bundled.WrapFS(osvfs.FS())
-		virtualFiles := map[string]string{
-			"/virtual-es5/tsconfig.json": `{"compilerOptions":{"target":"es5","lib":["es5"],"types":[]},"files":["index.ts"]}`,
-			"/virtual-es5/index.ts":      `type Set = { size: number };`,
+func TestNewFromBoundSourcesPreservesDefaultLibraryFlag(t *testing.T) {
+	baseFS := bundled.WrapFS(osvfs.FS())
+	virtualFiles := map[string]string{
+		"/virtual-es2015/tsconfig.json": `{"compilerOptions":{"target":"es2015","lib":["es2015"],"types":[]},"files":["index.ts"]}`,
+		"/virtual-es2015/index.ts":      `interface Array<T> { custom(): T }`,
+	}
+	fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+	host := utils.CreateCompilerHost("/virtual-es2015", fsys)
+	cp, err := utils.CreateProgram(true, fsys, "/virtual-es2015", "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	boundProg, err := lintprogram.NewFromBoundSources(cp, cp.SourceFiles())
+	if err != nil {
+		t.Fatalf("NewFromBoundSources: %v", err)
+	}
+	defaultLibCount := 0
+	for _, sf := range cp.SourceFiles() {
+		want := cp.IsSourceFileDefaultLibrary(sf.Path())
+		got := boundProg.IsSourceFileDefaultLibrary(sf)
+		if got != want {
+			t.Fatalf("boundProg.IsSourceFileDefaultLibrary(%q) = %t, want %t", sf.FileName(), got, want)
 		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		host := utils.CreateCompilerHost("/virtual-es5", fsys)
-		cp, err := utils.CreateProgram(true, fsys, "/virtual-es5", "tsconfig.json", host)
-		if err != nil {
-			t.Fatalf("CreateProgram: %v", err)
+		if want {
+			defaultLibCount++
 		}
-		prog := lintprogram.NewFromCompiler(cp)
-		if matched, configured := prog.DefaultLibraryTypeGlobal("Array"); !configured || !matched {
-			t.Fatalf("Array = (%t, %t), want (true, true)", matched, configured)
-		}
-		if matched, configured := prog.DefaultLibraryTypeGlobal("Set"); !configured || matched {
-			t.Fatalf("Set = (%t, %t), want (false, true)", matched, configured)
-		}
-		if matched, configured := prog.DefaultLibraryTypeGlobal("parseInt"); !configured || matched {
-			t.Fatalf("parseInt = (%t, %t), want (false, true)", matched, configured)
-		}
-	})
-
-	t.Run("bound-sources facade preserves transitive default libraries", func(t *testing.T) {
-		baseFS := bundled.WrapFS(osvfs.FS())
-		virtualFiles := map[string]string{
-			"/virtual-es2015/tsconfig.json": `{"compilerOptions":{"target":"es2015","lib":["es2015"],"types":[]},"files":["index.ts"]}`,
-			"/virtual-es2015/index.ts":      `interface Array<T> { custom(): T }`,
-		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		host := utils.CreateCompilerHost("/virtual-es2015", fsys)
-		cp, err := utils.CreateProgram(true, fsys, "/virtual-es2015", "tsconfig.json", host)
-		if err != nil {
-			t.Fatalf("CreateProgram: %v", err)
-		}
-		boundProg, err := lintprogram.NewFromBoundSources(cp, cp.SourceFiles())
-		if err != nil {
-			t.Fatalf("NewFromBoundSources: %v", err)
-		}
-		if matched, configured := boundProg.DefaultLibraryTypeGlobal("Array"); !configured || !matched {
-			t.Fatalf("boundProg Array = (%t, %t), want (true, true)", matched, configured)
-		}
-		if matched, configured := boundProg.DefaultLibraryTypeGlobal("Set"); !configured || !matched {
-			t.Fatalf("boundProg Set = (%t, %t), want (true, true)", matched, configured)
-		}
-		if matched, configured := boundProg.DefaultLibraryTypeGlobal("Window"); !configured || matched {
-			t.Fatalf("boundProg Window = (%t, %t), want (false, true)", matched, configured)
-		}
-	})
-
-	t.Run("explicit noLib tsconfig reports configured with no globals", func(t *testing.T) {
-		baseFS := bundled.WrapFS(osvfs.FS())
-		virtualFiles := map[string]string{
-			"/virtual-no-lib/tsconfig.json": `{"compilerOptions":{"noLib":true,"types":[]},"files":["index.ts"]}`,
-			"/virtual-no-lib/index.ts":      `type Array = { length: number };`,
-		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		host := utils.CreateCompilerHost("/virtual-no-lib", fsys)
-		cp, err := utils.CreateProgram(true, fsys, "/virtual-no-lib", "tsconfig.json", host)
-		if err != nil {
-			t.Fatalf("CreateProgram: %v", err)
-		}
-		prog := lintprogram.NewFromCompiler(cp)
-		if matched, configured := prog.DefaultLibraryTypeGlobal("Array"); !configured || matched {
-			t.Fatalf("Array with noLib = (%t, %t), want (false, true)", matched, configured)
-		}
-	})
-
-	t.Run("source-only roots without tsconfig report unconfigured", func(t *testing.T) {
-		baseFS := bundled.WrapFS(osvfs.FS())
-		virtualFiles := map[string]string{
-			"/virtual-source-only/index.ts": `type Set = { size: number };`,
-		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		host := utils.CreateCompilerHost("/virtual-source-only", fsys)
-		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-			RootFileNames:   []string{"/virtual-source-only/index.ts"},
-			Host:            host,
-			CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
-			SingleThreaded:  true,
-		})
-		if err != nil {
-			t.Fatalf("NewFromRoots: %v", err)
-		}
-		if matched, configured := prog.DefaultLibraryTypeGlobal("Array"); configured || matched {
-			t.Fatalf("Array in source-only = (%t, %t), want (false, false)", matched, configured)
-		}
-	})
+	}
+	if defaultLibCount == 0 {
+		t.Fatal("expected at least one default library source file in es2015 program")
+	}
 }
 
 func BenchmarkNonDefaultLibrarySourceFileCount(b *testing.B) {

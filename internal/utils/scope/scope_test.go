@@ -1129,4 +1129,30 @@ func TestCatchTypeAnnotationAndComputedEnumMemberReferences(t *testing.T) {
 			t.Fatalf("expected y: T to resolve to outer global type T, got %#v", typeRef)
 		}
 	})
+
+	t.Run("ResolveTypeAt respects function body and parameter-header visibility", func(t *testing.T) {
+		findProbe := func(sf *ast.SourceFile) *ast.Node {
+			var found *ast.Node
+			var visit func(*ast.Node) bool
+			visit = func(n *ast.Node) bool {
+				if n.Kind == ast.KindStringLiteral && n.Text() == "probe" {
+					found = n
+					return true
+				}
+				return n.ForEachChild(visit)
+			}
+			sf.AsNode().ForEachChild(visit)
+			return found
+		}
+
+		mBody := build(t, `export function f() { type React = number; return "probe"; }`)
+		if decls := mBody.ResolveTypeAt(findProbe(mBody.SourceFile), "React"); len(decls) == 0 || decls[0].Kind != DefType {
+			t.Fatalf("expected body ResolveTypeAt to find DefType React, got %#v", decls)
+		}
+
+		mParam := build(t, `export function f(x = "probe") { type React = number; return x; }`)
+		if decls := mParam.ResolveTypeAt(findProbe(mParam.SourceFile), "React"); len(decls) != 0 {
+			t.Fatalf("expected param-default ResolveTypeAt to skip body type React, got %#v", decls)
+		}
+	})
 }

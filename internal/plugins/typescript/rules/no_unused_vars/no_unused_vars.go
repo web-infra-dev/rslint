@@ -169,16 +169,10 @@ func cachedPattern(pattern string) *esregexp.RegExp {
 // Other expressions embedded in type declarations (notably computed property
 // names) are runtime value references.
 func isTypeOnlyReference(node *ast.Node) bool {
-	if node == nil {
-		return false
-	}
-	if ast.IsPartOfTypeQuery(node) {
-		return true
-	}
 	for node != nil && (node.Kind == ast.KindIdentifier || node.Kind == ast.KindQualifiedName) {
 		node = node.Parent
 	}
-	return node != nil && node.Kind == ast.KindTypePredicate
+	return node != nil && (node.Kind == ast.KindTypeQuery || node.Kind == ast.KindTypePredicate)
 }
 
 type assignmentReferenceKind uint8
@@ -314,9 +308,7 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 // Mirrors ESLint's astUtils.isInLoop.
 func isInsideLoop(node *ast.Node) bool {
 	for current := node; current != nil && !ast.IsFunctionLike(current); current = current.Parent {
-		switch current.Kind {
-		case ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement,
-			ast.KindWhileStatement, ast.KindDoStatement:
+		if ast.IsIterationStatement(current, false) {
 			return true
 		}
 	}
@@ -390,9 +382,14 @@ func isDirectArrayDestructuredDef(def *scope.Variable) bool {
 		be.Name() == def.ID
 }
 
+// hasDirectArrayDestructuredDef mirrors upstream's rule that
+// destructuredArrayIgnorePattern applies to a variable's primary definition
+// (`defs[0]`) and to any later declaration that emits a write reference (such
+// as a redeclared destructuring with an initializer or for-in/of loop, but not
+// an ambient `declare var [x]: [T]` redeclaration).
 func hasDirectArrayDestructuredDef(lv *logicalVariable) bool {
-	for _, def := range lv.defs {
-		if isDirectArrayDestructuredDef(def) {
+	for i, def := range lv.defs {
+		if isDirectArrayDestructuredDef(def) && (i == 0 || hasInitializerWrite(def)) {
 			return true
 		}
 	}
@@ -480,35 +477,20 @@ func hasObjectRestSiblingRef(id *ast.Node) bool {
 }
 
 func isUsingDeclaration(def *scope.Variable) bool {
-	if def == nil || def.ID == nil {
-		return false
-	}
-	for current := def.ID.Parent; current != nil; current = current.Parent {
-		if current.Kind == ast.KindVariableDeclaration {
-			return ast.IsVarUsing(current) || ast.IsVarAwaitUsing(current)
-		}
-		if current.Kind != ast.KindBindingElement &&
-			current.Kind != ast.KindObjectBindingPattern &&
-			current.Kind != ast.KindArrayBindingPattern {
-			break
-		}
-	}
-	return false
+	return def != nil && def.DefNode != nil &&
+		(ast.IsVarUsing(def.DefNode) || ast.IsVarAwaitUsing(def.DefNode))
 }
 
 func hasStaticInitBlock(classNode *ast.Node) bool {
 	if classNode == nil {
 		return false
 	}
-	found := false
-	classNode.ForEachChild(func(child *ast.Node) bool {
-		if child.Kind == ast.KindClassStaticBlockDeclaration {
-			found = true
+	for _, member := range classNode.Members() {
+		if member != nil && member.Kind == ast.KindClassStaticBlockDeclaration {
 			return true
 		}
-		return false
-	})
-	return found
+	}
+	return false
 }
 
 func ignorePatternAdditional(kind variableType, opts *Config, used bool) string {
@@ -932,8 +914,30 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	collected := collectFileVariables(ctx, manager, hasNonGlobalScope, inlineGlobals, trackInlineGlobals)
 	var unusedCountByClause map[*ast.ImportClause]int
 
-	for _, lv := range collected.allVars {
-		if len(lv.defs) == 0 || isImplicitLibVariable(ctx, lv, manager.Global, hasNonGlobalScope) {
+	var (
+		libGlobalsLoaded bool
+		libGlobals       rule.DefaultLibraryTypeGlobals
+	)
+	isImplicitLibName := func(name string) bool {
+		if name == "const" {
+			return false
+		}
+		if !libGlobalsLoaded {
+			libGlobals = rule.DefaultLibraryTypeGlobalsFor(ctx.Program())
+			libGlobalsLoaded = true
+		}
+		return libGlobals.Has(name)
+	}
+
+	for i := range collected.allVars {
+		lv := &collected.allVars[i]
+		if len(lv.defs) == 0 {
+			continue
+		}
+		if !opts.ReportUsedIgnorePattern && lv.eslintUsed {
+			continue
+		}
+		if !hasNonGlobalScope && lv.scope == manager.Global && isImplicitLibName(lv.name) {
 			continue
 		}
 
@@ -1110,7 +1114,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 			}
 			if ctx.Exported.Has(inlineGlobal.Name) ||
 				collected.usedInlineGlobals[inlineGlobal.Name] ||
-				isImplicitLibName(ctx, inlineGlobal.Name) {
+				isImplicitLibName(inlineGlobal.Name) {
 				continue
 			}
 			if !hasNonGlobalScope && manager.Global.ByName[inlineGlobal.Name] != nil {

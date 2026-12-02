@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -1009,6 +1010,72 @@ export function f() {
 				Code:    `export {}; var _a: any; var [_a] = [1];`,
 				Options: map[string]any{"destructuredArrayIgnorePattern": "^_"},
 			},
+			// Ambient array destructuring redeclaration performs no assignment
+			// and does not trigger destructuredArrayIgnorePattern when it is not
+			// the primary definition.
+			{
+				Code: `var x = 1;
+declare var [x]: [number];
+export const result = x;`,
+				Options: map[string]any{
+					"destructuredArrayIgnorePattern": "^x$",
+					"reportUsedIgnorePattern":        true,
+				},
+			},
+			{
+				Code: `export function f(x: number) {
+  declare var [x]: [number];
+  return x;
+}`,
+				Options: map[string]any{
+					"destructuredArrayIgnorePattern": "^x$",
+					"reportUsedIgnorePattern":        true,
+				},
+			},
+			{
+				Code: `export {};
+declare var [x]: [number];
+var x = 1;`,
+				Options: map[string]any{"destructuredArrayIgnorePattern": "^x$"},
+			},
+			// JSX factory tracking continues past JSX nodes where no factory is
+			// in scope, crediting the first binding that actually resolves.
+			{
+				Tsx: true,
+				Code: `export const outside = <div />;
+export function view(React: unknown) { return <span />; }`,
+			},
+			{
+				Tsx: true,
+				Code: `import React from 'react';
+export const g = <span />;
+export const f = function React() { return <div />; };`,
+			},
+			// JSX inside type/abstract/ambient subtrees still credits the JSX factory
+			// even though tsgo's emit-oriented SubtreeFacts omits JSX there.
+			{
+				Tsx: true,
+				Code: `import React from 'react';
+declare function k(x: unknown): symbol;
+export abstract class C {
+  abstract [k(<div />)](): void;
+}`,
+			},
+			{
+				Tsx: true,
+				Code: `import React from 'react';
+declare function k(x: unknown): symbol;
+export interface I {
+  [k(<div />)]: number;
+}`,
+			},
+			// Parameter-default JSX before body `type React` does not see body type,
+			// so a later JSX element in g(React) still resolves g's parameter.
+			{
+				Tsx: true,
+				Code: `export function f(x = <div />) { type React = number; const y: React = 1; return [x, y]; }
+export function g(React: unknown) { return <span />; }`,
+			},
 			{
 				Code:    `export function f(_a: any) { var [_a] = [1]; }`,
 				Options: map[string]any{"destructuredArrayIgnorePattern": "^_"},
@@ -1161,6 +1228,241 @@ f({});`,
 					Column:    5,
 				}},
 			},
+			// JSX factory tracking stops after the first resolved factory binding
+			// in both automatic (react-jsx) and classic (react) runtimes.
+			{
+				Tsx:      true,
+				TSConfig: "tsconfig.react-jsx.json",
+				Code: `import React from 'react';
+export const outside = <div />;
+export function view(React: unknown) { return <span />; }`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      3,
+					Column:    22,
+				}},
+			},
+			{
+				Tsx:      true,
+				TSConfig: "tsconfig.react.json",
+				Code: `import React from 'react';
+export const outside = <div />;
+export function view(React: unknown) { return <span />; }`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      3,
+					Column:    22,
+				}},
+			},
+			// First JSX inside a named function expression named `React` consumes
+			// the factory lookup, leaving the top-level `import React` unused.
+			{
+				Tsx: true,
+				Code: `import React from 'react';
+export const f = function React() { return <div />; };
+export const g = <span />;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `export const f = function React() { return <div />; };
+export const g = <span />;`,
+					}},
+				}},
+			},
+			// Primary ambient array destructuring or redeclaration with an
+			// initializer still triggers destructuredArrayIgnorePattern, whereas
+			// an unused variable with only a secondary ambient redeclaration is
+			// not ignored.
+			{
+				Code: `declare var [x]: [number];
+export const result = x;`,
+				Options: map[string]any{
+					"destructuredArrayIgnorePattern": "^x$",
+					"reportUsedIgnorePattern":        true,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "usedIgnoredVar",
+					Line:      1,
+					Column:    14,
+				}},
+			},
+			{
+				Code: `var x = 1;
+var [x] = [2];
+export const result = x;`,
+				Options: map[string]any{
+					"destructuredArrayIgnorePattern": "^x$",
+					"reportUsedIgnorePattern":        true,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "usedIgnoredVar",
+					Line:      2,
+					Column:    6,
+				}},
+			},
+			{
+				Code: `export {};
+var x = 1;
+declare var [x]: [number];`,
+				Options: map[string]any{
+					"destructuredArrayIgnorePattern": "^x$",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      2,
+					Column:    5,
+				}},
+			},
+			// JSX inside an interface computed key inside f(React) credits f's
+			// parameter first and consumes the per-file factory lookup.
+			{
+				Tsx: true,
+				Code: `import React from 'react';
+declare function k(x: unknown): symbol;
+export function f(React: unknown) {
+  interface I { [k(<div />)]: number; }
+  const x: I = {} as any;
+  return x;
+}
+export const other = <span />;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `declare function k(x: unknown): symbol;
+export function f(React: unknown) {
+  interface I { [k(<div />)]: number; }
+  const x: I = {} as any;
+  return x;
+}
+export const other = <span />;`,
+					}},
+				}},
+			},
+			// Enclosing type-only `React` consumes the per-file factory lookup
+			// without marking the type binding used.
+			{
+				Tsx: true,
+				Code: `export function f() {
+  type React = number;
+  const x: React = 1;
+  return [<div />, x];
+}
+export function g(React: unknown) {
+  return <span />;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      6,
+					Column:    19,
+				}},
+			},
+			{
+				Tsx: true,
+				Code: `type React = number;
+export const a = <div />;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    6,
+				}},
+			},
+			// Function declaration inside an IIFE's BlockStatement makes the
+			// function storable (ESTree BlockStatement ends with 'Statement'),
+			// so `a` is used and only `f` is reported.
+			{
+				Code: `export {};
+let a: number;
+a = (() => { function f() { return a; } })();`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      3,
+					Column:    23,
+				}},
+			},
 		},
 	)
+}
+
+func TestNoUnusedVarsIndependentJsxFactoryAndFragment(t *testing.T) {
+	runTSX := func(t *testing.T, tsconfig string, code string) []rule.RuleDiagnostic {
+		t.Helper()
+		root := "/virtual-jsx-factory"
+		fileName := tspath.ResolvePath(root, "app.tsx")
+		fsys := utils.NewOverlayVFS(osvfs.FS(), map[string]string{
+			tspath.ResolvePath(root, "tsconfig.json"): tsconfig,
+			fileName: code,
+		})
+		host := utils.CreateCompilerHost(root, fsys)
+		cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(cp)
+		var diags []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program: prog,
+			File:    fileName,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     NoUnusedVarsRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoUnusedVarsRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(d rule.RuleDiagnostic) { diags = append(diags, d) },
+			},
+		})
+		return diags
+	}
+
+	t.Run("shared root name for jsxFactory and jsxFragmentFactory tracks independently", func(t *testing.T) {
+		tsconfig := `{"compilerOptions":{"jsx":"react","jsxFactory":"preact.h","jsxFragmentFactory":"preact.Fragment","noLib":true},"files":["app.tsx"]}`
+		code := `import preact from 'preact';
+export const el = <div />;
+export function f(preact: unknown) {
+  return <></>;
+}
+`
+		if diags := runTSX(t, tsconfig, code); len(diags) != 0 {
+			t.Fatalf("expected 0 diagnostics, got %#v", diags)
+		}
+	})
+
+	t.Run("exported outer factory still allows inner fragment binding with same root name", func(t *testing.T) {
+		tsconfig := `{"compilerOptions":{"jsx":"react","jsxFactory":"React.createElement","jsxFragmentFactory":"React.Fragment","noLib":true},"files":["app.tsx"]}`
+		code := `/* exported React */
+var React: any;
+const el = <div />;
+function f(React: unknown) {
+  return <></>;
+}
+void [el, f];
+`
+		if diags := runTSX(t, tsconfig, code); len(diags) != 0 {
+			t.Fatalf("expected 0 diagnostics, got %#v", diags)
+		}
+	})
+
+	t.Run("fragment inside JSX type argument credits jsxFragmentFactory", func(t *testing.T) {
+		tsconfig := `{"compilerOptions":{"jsx":"react","jsxFactory":"React.createElement","jsxFragmentFactory":"Fragment","noLib":true},"files":["app.tsx"]}`
+		code := `import React, { Fragment } from 'react';
+declare function k(x: unknown): symbol;
+declare function Comp<T>(): null;
+export const el = <Comp<{ [k(<></>)]: number }> />;
+`
+		diags := runTSX(t, tsconfig, code)
+		if len(diags) != 1 || !strings.Contains(diags[0].Message.Description, "'T'") {
+			t.Fatalf("expected only unused type parameter T, got %#v", diags)
+		}
+	})
 }

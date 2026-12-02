@@ -5,16 +5,12 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
-
-type varKey struct {
-	scope *scope.Scope
-	name  string
-}
 
 type classifiedReference struct {
 	ref     *scope.Reference
@@ -29,6 +25,7 @@ type logicalVariable struct {
 	name       string
 	defs       []*scope.Variable
 	refs       []classifiedReference
+	refCount   uint32
 	eslintUsed bool
 }
 
@@ -38,11 +35,29 @@ type scopeParamBoundary struct {
 }
 
 type collectedVariables struct {
-	allVars           []*logicalVariable
-	varByKey          map[varKey]*logicalVariable
-	unresolvedByName  map[string][]classifiedReference
-	usedInlineGlobals map[string]bool
-	paramBoundaries   map[*scope.Scope]scopeParamBoundary
+	allVars             []logicalVariable
+	varIndexByFirstDecl map[*scope.Variable]int32
+	unresolvedByName    map[string][]classifiedReference
+	usedInlineGlobals   map[string]bool
+	paramBoundaries     map[*scope.Scope]scopeParamBoundary
+}
+
+func (c *collectedVariables) lookupByFirstDecl(firstDecl *scope.Variable) *logicalVariable {
+	if idx := c.varIndexByFirstDecl[firstDecl]; idx > 0 {
+		return &c.allVars[idx-1]
+	}
+	return nil
+}
+
+func (c *collectedVariables) lookup(s *scope.Scope, name string) *logicalVariable {
+	if s == nil {
+		return nil
+	}
+	defs := s.ByName[name]
+	if len(defs) == 0 {
+		return nil
+	}
+	return c.lookupByFirstDecl(defs[0])
 }
 
 func collectFileVariables(
@@ -60,8 +75,8 @@ func collectFileVariables(
 	}
 
 	collected := &collectedVariables{
-		allVars:  make([]*logicalVariable, 0, totalVars),
-		varByKey: make(map[varKey]*logicalVariable, totalVars),
+		allVars:             make([]logicalVariable, 0, totalVars),
+		varIndexByFirstDecl: make(map[*scope.Variable]int32, totalVars),
 	}
 
 	if trackInlineGlobals {
@@ -79,61 +94,104 @@ func collectFileVariables(
 	// Build one logical variable per (scope, name) in deterministic scope
 	// pre-order and declaration order, skipping named function expression
 	// self-scopes just like typescript-eslint's collectUnusedVariables.
+	// Pre-sizing allVars to totalVars >= len(allVars) keeps element addresses
+	// stable for downstream lookups.
 	for _, s := range manager.Scopes {
-		if s.Kind == scope.KindFunctionExprName {
+		if s.Kind == scope.KindFunctionExprName || len(s.Vars) == 0 {
 			continue
 		}
 		for _, v := range s.Vars {
-			key := varKey{scope: s, name: v.Name}
-			if _, exists := collected.varByKey[key]; exists {
+			defs := s.ByName[v.Name]
+			if len(defs) == 0 || defs[0] != v {
 				continue
 			}
-			lv := &logicalVariable{
+			collected.allVars = append(collected.allVars, logicalVariable{
 				scope: s,
 				name:  v.Name,
-				defs:  s.ByName[v.Name],
+				defs:  defs,
+			})
+			collected.varIndexByFirstDecl[v] = int32(len(collected.allVars))
+		}
+	}
+
+	// Resolve and count references per logical variable so all lv.refs slices
+	// share one contiguous backing slab without repeated map lookups or growth.
+	// Indices are 1-based into collected.allVars (0 = unresolved/skipped).
+	var resolvedTarget []int32
+	totalResolvedRefs := 0
+	if len(manager.References) > 0 && len(collected.allVars) > 0 {
+		resolvedTarget = make([]int32, len(manager.References))
+		for i, ref := range manager.References {
+			if len(ref.Declarations) == 0 {
+				continue
 			}
-			collected.varByKey[key] = lv
-			collected.allVars = append(collected.allVars, lv)
+			if idx := collected.varIndexByFirstDecl[ref.Declarations[0]]; idx > 0 {
+				resolvedTarget[i] = idx
+				collected.allVars[idx-1].refCount++
+				totalResolvedRefs++
+			}
+		}
+	}
+	if totalResolvedRefs > 0 {
+		refSlab := make([]classifiedReference, totalResolvedRefs)
+		offset := 0
+		for i := range collected.allVars {
+			n := int(collected.allVars[i].refCount)
+			if n > 0 {
+				collected.allVars[i].refs = refSlab[offset : offset : offset+n]
+				offset += n
+			}
 		}
 	}
 
 	// Group references onto their target logical variable (or unresolved inline
-	// global bucket) and classify each reference's read/write semantics once.
-	for _, ref := range manager.References {
+	// global bucket), classify each reference's read/write semantics once, and
+	// mark identifier targets of single-return for-in/for-of loops inline.
+	for i, ref := range manager.References {
+		if resolvedTarget != nil {
+			if idx := resolvedTarget[i]; idx > 0 {
+				lv := &collected.allVars[idx-1]
+				isRead, isWrite := classifyReference(ref.Identifier, manager.PatternTargets)
+				lv.refs = append(lv.refs, classifiedReference{
+					ref:     ref,
+					isRead:  isRead,
+					isWrite: isWrite,
+				})
+				if isWrite && !isRead && isForInOfSingleReturnIdentifier(ref.Identifier) {
+					lv.eslintUsed = true
+				}
+				continue
+			}
+		}
+		if len(ref.Declarations) > 0 || ref.IsImplicitBinding() || collected.unresolvedByName == nil {
+			continue
+		}
+		name := ref.Identifier.Text()
+		if _, tracked := collected.unresolvedByName[name]; !tracked {
+			continue
+		}
 		isRead, isWrite := classifyReference(ref.Identifier, manager.PatternTargets)
-		classified := classifiedReference{
+		collected.unresolvedByName[name] = append(collected.unresolvedByName[name], classifiedReference{
 			ref:     ref,
 			isRead:  isRead,
 			isWrite: isWrite,
-		}
-		if len(ref.Declarations) > 0 {
-			target := ref.Declarations[0]
-			if lv := collected.varByKey[varKey{scope: target.Scope, name: target.Name}]; lv != nil {
-				lv.refs = append(lv.refs, classified)
+		})
+		if isWrite && !isRead && isForInOfSingleReturnIdentifier(ref.Identifier) {
+			if collected.usedInlineGlobals == nil {
+				collected.usedInlineGlobals = make(map[string]bool)
 			}
-			continue
-		}
-		if ref.IsImplicitBinding() {
-			continue
-		}
-		if collected.unresolvedByName != nil {
-			name := ref.Identifier.Text()
-			if _, tracked := collected.unresolvedByName[name]; tracked {
-				collected.unresolvedByName[name] = append(collected.unresolvedByName[name], classified)
-			}
+			collected.usedInlineGlobals[name] = true
 		}
 	}
 
 	// Ensure each variable's references are in source order. The scope builder
 	// visits variable declaration types/initializers before destructuring
 	// patterns, so references are not strictly ordered by position.
-	for _, lv := range collected.allVars {
-		sortClassifiedReferences(lv.refs)
+	for i := range collected.allVars {
+		sortClassifiedReferences(collected.allVars[i].refs)
 	}
-	for name, refs := range collected.unresolvedByName {
+	for _, refs := range collected.unresolvedByName {
 		sortClassifiedReferences(refs)
-		collected.unresolvedByName[name] = refs
 	}
 
 	markImplicitUses(ctx, manager, collected, hasNonGlobalScope)
@@ -182,7 +240,14 @@ func markImplicitUses(
 	collected *collectedVariables,
 	hasNonGlobalScope bool,
 ) {
-	for _, lv := range collected.allVars {
+	type firstLoopBinding struct {
+		pos int
+		lv  *logicalVariable
+	}
+	var loopFirst map[*ast.Node]firstLoopBinding
+
+	for i := range collected.allVars {
+		lv := &collected.allVars[i]
 		// Script-mode `/* exported name */` marks matching global bindings used.
 		if !hasNonGlobalScope && lv.scope == manager.Global && ctx.Exported.Has(lv.name) {
 			lv.eslintUsed = true
@@ -190,6 +255,24 @@ func markImplicitUses(
 
 		for _, def := range lv.defs {
 			switch def.Kind {
+			case scope.DefVariable:
+				// Mirror UnusedVarsVisitor.visitForInForOf:
+				//   for (var key in obj) return;
+				//   for (const [k] of items) { return; }
+				// Only the first binding in a single-return for-in/for-of loop
+				// declaration is marked used.
+				if def.ID != nil {
+					if forStmt := forInOfLoopOfDef(def); forStmt != nil &&
+						forInBodyIsSingleReturn(forStmt.AsForInOrOfStatement().Statement) {
+						if loopFirst == nil {
+							loopFirst = make(map[*ast.Node]firstLoopBinding)
+						}
+						pos := def.ID.Pos()
+						if existing, ok := loopFirst[forStmt]; !ok || pos < existing.pos {
+							loopFirst[forStmt] = firstLoopBinding{pos: pos, lv: lv}
+						}
+					}
+				}
 			case scope.DefClassInnerName:
 				// Mirror UnusedVarsVisitor.visitClass: the class's inner self
 				// binding is marked used so only the outer ClassDeclaration
@@ -216,6 +299,9 @@ func markImplicitUses(
 				}
 			}
 		}
+	}
+	for _, entry := range loopFirst {
+		entry.lv.eslintUsed = true
 	}
 
 	// Mirror UnusedVarsVisitor.visitFunctionTypeSignature and visitSetter:
@@ -244,17 +330,15 @@ func markImplicitUses(
 			if _, seen := visitedParams[param]; seen {
 				continue
 			}
-			markIdentifiersInPattern(param, manager, collected.varByKey, &visitedParams)
+			markIdentifiersInPattern(param, manager, collected, &visitedParams)
 		}
 	}
 
 	// Mark remaining implicit uses without an unconditional full-AST walk:
 	//  - ambient declaration auto-exports (.d.ts top-level & declare namespaces)
-	//  - for-in / for-of single-return exception (resolved via vars & refs)
 	//  - implicit JSX factory / fragment factory usage (only when JSX and a
 	//    matching candidate binding both exist)
-	markAmbientDeclarations(ctx.SourceFile, manager, collected.varByKey)
-	markForInOfSingleReturns(manager, collected)
+	markAmbientDeclarations(ctx.SourceFile, manager, collected)
 	markJSXFactoryUses(ctx, manager, collected)
 }
 
@@ -273,12 +357,13 @@ func isBodylessFunctionLike(node *ast.Node) bool {
 	}
 }
 
-func markVariableByNameFromScope(start *scope.Scope, name string, varByKey map[varKey]*logicalVariable) {
+func markVariableByNameFromScope(start *scope.Scope, name string, collected *collectedVariables) {
 	for current := start; current != nil; current = current.Parent {
-		if len(current.ByName[name]) == 0 {
+		defs := current.ByName[name]
+		if len(defs) == 0 {
 			continue
 		}
-		if lv := varByKey[varKey{scope: current, name: name}]; lv != nil {
+		if lv := collected.lookupByFirstDecl(defs[0]); lv != nil {
 			lv.eslintUsed = true
 		}
 		// Stop even when current is a skipped scope (e.g. KindFunctionExprName)
@@ -287,16 +372,20 @@ func markVariableByNameFromScope(start *scope.Scope, name string, varByKey map[v
 	}
 }
 
-func markResolvedValueInScope(manager *scope.Manager, node *ast.Node, name string, varByKey map[varKey]*logicalVariable) bool {
-	decls := manager.ResolveValueAt(node, name)
-	if len(decls) == 0 {
-		return false
-	}
-	if lv := varByKey[varKey{scope: decls[0].Scope, name: decls[0].Name}]; lv != nil && !lv.eslintUsed {
-		lv.eslintUsed = true
+func markJSXFactoryInScope(manager *scope.Manager, node *ast.Node, name string, collected *collectedVariables) bool {
+	if decls := manager.ResolveValueAt(node, name); len(decls) > 0 {
+		if lv := collected.lookupByFirstDecl(decls[0]); lv != nil {
+			lv.eslintUsed = true
+		}
+		// Report resolution even if the resolved binding was already used or
+		// sits in a skipped scope (such as a named function expression),
+		// matching upstream Referencer.referenceInSomeUpperScope.
 		return true
 	}
-	return false
+	// Mirror Referencer.referenceInSomeUpperScope: an enclosing type-only
+	// binding still consumes the per-file factory lookup without marking the
+	// type binding itself as used.
+	return len(manager.ResolveTypeAt(node, name)) > 0
 }
 
 // markIdentifiersInPattern mirrors UnusedVarsVisitor's PatternVisitor traversal
@@ -307,7 +396,7 @@ func markResolvedValueInScope(manager *scope.Manager, node *ast.Node, name strin
 func markIdentifiersInPattern(
 	param *ast.Node,
 	manager *scope.Manager,
-	varByKey map[varKey]*logicalVariable,
+	collected *collectedVariables,
 	visitedParams *map[*ast.Node]struct{},
 ) {
 	var visit func(*ast.Node) bool
@@ -316,13 +405,10 @@ func markIdentifiersInPattern(
 			if *visitedParams == nil {
 				*visitedParams = make(map[*ast.Node]struct{})
 			}
-			if _, seen := (*visitedParams)[node]; seen {
-				return false
-			}
 			(*visitedParams)[node] = struct{}{}
 		}
 		if ast.IsIdentifier(node) {
-			markVariableByNameFromScope(manager.Acquire(node), node.Text(), varByKey)
+			markVariableByNameFromScope(manager.Acquire(node), node.Text(), collected)
 		}
 		node.ForEachChild(visit)
 		return false
@@ -340,15 +426,15 @@ func markIdentifiersInPattern(
 // Each container's auto-export behavior is disabled when the container contains
 // an overriding export statement (`export {}`, `export { ... }`, `export *`,
 // `export =`, or `export default <Identifier>`).
-func markAmbientDeclarations(sourceFile *ast.SourceFile, manager *scope.Manager, varByKey map[varKey]*logicalVariable) {
+func markAmbientDeclarations(sourceFile *ast.SourceFile, manager *scope.Manager, collected *collectedVariables) {
 	if sourceFile == nil || sourceFile.Statements == nil {
 		return
 	}
 	isDeclFile := sourceFile.IsDeclarationFile
 	if isDeclFile && !hasOverridingExportStatement(sourceFile.Statements.Nodes) {
-		markAmbientContainerStatements(sourceFile.Statements.Nodes, manager.Global, varByKey)
+		markAmbientContainerStatements(sourceFile.Statements.Nodes, manager.Global, collected)
 	}
-	visitAmbientModulesInStatements(sourceFile.Statements.Nodes, isDeclFile, false, manager, varByKey)
+	visitAmbientModulesInStatements(sourceFile.Statements.Nodes, isDeclFile, false, manager, collected)
 }
 
 func visitAmbientModulesInStatements(
@@ -356,13 +442,13 @@ func visitAmbientModulesInStatements(
 	isDeclFile bool,
 	insideAmbientNamespace bool,
 	manager *scope.Manager,
-	varByKey map[varKey]*logicalVariable,
+	collected *collectedVariables,
 ) {
 	for _, stmt := range statements {
 		if stmt == nil || stmt.Kind != ast.KindModuleDeclaration {
 			continue
 		}
-		visitAmbientModule(stmt, isDeclFile, insideAmbientNamespace, manager, varByKey)
+		visitAmbientModule(stmt, isDeclFile, insideAmbientNamespace, manager, collected)
 	}
 }
 
@@ -371,7 +457,7 @@ func visitAmbientModule(
 	isDeclFile bool,
 	insideAmbientNamespace bool,
 	manager *scope.Manager,
-	varByKey map[varKey]*logicalVariable,
+	collected *collectedVariables,
 ) {
 	isAmbient := insideAmbientNamespace ||
 		ast.IsGlobalScopeAugmentation(moduleDecl) ||
@@ -395,14 +481,14 @@ func visitAmbientModule(
 
 	if (isAmbient || isDeclFile) && !hasOverridingExportStatement(block.Statements.Nodes) {
 		moduleScope := manager.Acquire(moduleDecl)
-		markAmbientContainerStatements(block.Statements.Nodes, moduleScope, varByKey)
+		markAmbientContainerStatements(block.Statements.Nodes, moduleScope, collected)
 	}
-	visitAmbientModulesInStatements(block.Statements.Nodes, isDeclFile, isAmbient, manager, varByKey)
+	visitAmbientModulesInStatements(block.Statements.Nodes, isDeclFile, isAmbient, manager, collected)
 }
 
-func markAmbientContainerStatements(statements []*ast.Node, containerScope *scope.Scope, varByKey map[varKey]*logicalVariable) {
+func markAmbientContainerStatements(statements []*ast.Node, containerScope *scope.Scope, collected *collectedVariables) {
 	markInContainer := func(name string) {
-		if lv := varByKey[varKey{scope: containerScope, name: name}]; lv != nil {
+		if lv := collected.lookup(containerScope, name); lv != nil {
 			lv.eslintUsed = true
 		}
 	}
@@ -466,138 +552,86 @@ func hasOverridingExportStatement(statements []*ast.Node) bool {
 	return false
 }
 
-// markForInOfSingleReturns mirrors UnusedVarsVisitor.visitForInForOf:
-//
-//	for (var key in obj) return;
-//	for (key in obj) { return; }
-//
-// Only a direct return statement or a single-statement block whose sole
-// statement is a return qualifies. Because declaration bindings live in
-// collected.allVars and identifier targets live in manager.References, this
-// needs no separate AST traversal.
-func markForInOfSingleReturns(manager *scope.Manager, collected *collectedVariables) {
-	type firstLoopBinding struct {
-		pos int
-		lv  *logicalVariable
+// isForInOfSingleReturnIdentifier reports whether `id` is the bare identifier
+// target of a single-return for-in/for-of loop (`for (key in obj) return;`).
+func isForInOfSingleReturnIdentifier(id *ast.Node) bool {
+	parent := ast.WalkUpParenthesizedExpressions(id.Parent)
+	if parent == nil || !ast.IsForInOrOfStatement(parent) {
+		return false
 	}
-	var loopFirst map[*ast.Node]firstLoopBinding
-
-	for _, lv := range collected.allVars {
-		for _, def := range lv.defs {
-			if def.Kind != scope.DefVariable || def.ID == nil {
-				continue
-			}
-			forStmt := forInOfLoopOfDef(def)
-			if forStmt == nil || !forInBodyIsSingleReturn(forStmt.AsForInOrOfStatement().Statement) {
-				continue
-			}
-			if loopFirst == nil {
-				loopFirst = make(map[*ast.Node]firstLoopBinding)
-			}
-			pos := def.ID.Pos()
-			if existing, ok := loopFirst[forStmt]; !ok || pos < existing.pos {
-				loopFirst[forStmt] = firstLoopBinding{pos: pos, lv: lv}
-			}
-		}
-	}
-	for _, entry := range loopFirst {
-		entry.lv.eslintUsed = true
-	}
-
-	for _, ref := range manager.References {
-		if ref.IsImplicitBinding() {
-			continue
-		}
-		parent := ast.WalkUpParenthesizedExpressions(ref.Identifier.Parent)
-		if parent == nil || (parent.Kind != ast.KindForInStatement && parent.Kind != ast.KindForOfStatement) {
-			continue
-		}
-		stmt := parent.AsForInOrOfStatement()
-		if stmt == nil || stmt.Initializer == nil ||
-			ast.SkipParentheses(stmt.Initializer) != ref.Identifier ||
-			!forInBodyIsSingleReturn(stmt.Statement) {
-			continue
-		}
-		if len(ref.Declarations) > 0 {
-			target := ref.Declarations[0]
-			if lv := collected.varByKey[varKey{scope: target.Scope, name: target.Name}]; lv != nil {
-				lv.eslintUsed = true
-			}
-			continue
-		}
-		if collected.unresolvedByName != nil {
-			name := ref.Identifier.Text()
-			if _, tracked := collected.unresolvedByName[name]; tracked {
-				if collected.usedInlineGlobals == nil {
-					collected.usedInlineGlobals = make(map[string]bool)
-				}
-				collected.usedInlineGlobals[name] = true
-			}
-		}
-	}
+	stmt := parent.AsForInOrOfStatement()
+	return stmt != nil && stmt.Initializer != nil &&
+		ast.SkipParentheses(stmt.Initializer) == id &&
+		forInBodyIsSingleReturn(stmt.Statement)
 }
 
 func forInOfLoopOfDef(def *scope.Variable) *ast.Node {
 	if def == nil || def.DefNode == nil {
 		return nil
 	}
-	for current := def.DefNode; current != nil; current = current.Parent {
-		switch current.Kind {
-		case ast.KindVariableDeclaration:
-			return isForInOfDeclaration(current)
-		case ast.KindBindingElement, ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
-			continue
-		default:
-			return nil
-		}
+	root := ast.GetRootDeclaration(def.DefNode)
+	if root == nil || root.Kind != ast.KindVariableDeclaration {
+		return nil
 	}
-	return nil
+	return isForInOfDeclaration(root)
 }
 
 func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected *collectedVariables) {
-	if ctx.SourceFile == nil || ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
+	if ctx.SourceFile == nil || ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX {
 		return
 	}
 
 	factoryName, fragmentName := jsxFactoryNames(ctx)
-	if fragmentName == factoryName {
-		fragmentName = ""
-	}
-	remainingFactory := 0
-	remainingFragment := 0
-	for _, lv := range collected.allVars {
-		if lv.eslintUsed {
+	needFactory := false
+	needFragment := false
+	for i := range collected.allVars {
+		lv := &collected.allVars[i]
+		matchFactory := !needFactory && factoryName != "" && lv.name == factoryName
+		matchFragment := !needFragment && fragmentName != "" && lv.name == fragmentName
+		if !matchFactory && !matchFragment {
 			continue
 		}
-		if factoryName != "" && lv.name == factoryName {
-			remainingFactory++
-		} else if fragmentName != "" && lv.name == fragmentName {
-			remainingFragment++
+		if lv.eslintUsed || isVariableUsed(lv) {
+			continue
+		}
+		if matchFactory {
+			needFactory = true
+		}
+		if matchFragment {
+			needFragment = true
+		}
+		if (factoryName == "" || needFactory) && (fragmentName == "" || needFragment) {
+			break
 		}
 	}
-	if remainingFactory == 0 && remainingFragment == 0 {
+	if !needFactory && !needFragment {
 		return
 	}
 
+	// Mirror @typescript-eslint/scope-manager's Referencer: track factory and
+	// fragment lookups independently and stop crediting each one as soon as
+	// the first JSX element / fragment resolves that name in an enclosing scope.
+	// Avoid SourceFile.SubtreeFacts(), which is emit-oriented (it drops JSX
+	// inside type/erasable/ambient subtrees) and forces a cold full-AST walk.
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
-		if remainingFactory == 0 && remainingFragment == 0 {
+		if !needFactory && !needFragment {
 			return true
 		}
 		switch node.Kind {
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
-			if remainingFactory > 0 && markResolvedValueInScope(manager, node, factoryName, collected.varByKey) {
-				remainingFactory--
+			if needFactory && markJSXFactoryInScope(manager, node, factoryName, collected) {
+				needFactory = false
 			}
 		case ast.KindJsxOpeningFragment:
-			if remainingFactory > 0 && markResolvedValueInScope(manager, node, factoryName, collected.varByKey) {
-				remainingFactory--
+			if needFactory && markJSXFactoryInScope(manager, node, factoryName, collected) {
+				needFactory = false
 			}
-			if remainingFragment > 0 && markResolvedValueInScope(manager, node, fragmentName, collected.varByKey) {
-				remainingFragment--
+			if needFragment && markJSXFactoryInScope(manager, node, fragmentName, collected) {
+				needFragment = false
 			}
 		}
-		if remainingFactory == 0 && remainingFragment == 0 {
+		if !needFactory && !needFragment {
 			return true
 		}
 		return node.ForEachChild(visit)
@@ -673,24 +707,10 @@ func isDirectlyExportedNode(definition *ast.Node) bool {
 		ast.KindTypeAliasDeclaration,
 		ast.KindEnumDeclaration,
 		ast.KindModuleDeclaration,
-		ast.KindImportEqualsDeclaration:
+		ast.KindImportEqualsDeclaration,
+		ast.KindVariableDeclaration,
+		ast.KindBindingElement:
 		return ast.GetCombinedModifierFlags(definition)&ast.ModifierFlagsExport != 0
-	case ast.KindVariableDeclaration:
-		parent := definition.Parent
-		if parent != nil && parent.Kind == ast.KindVariableDeclarationList {
-			parent = parent.Parent
-		}
-		return parent != nil && parent.Kind == ast.KindVariableStatement &&
-			ast.GetCombinedModifierFlags(parent)&ast.ModifierFlagsExport != 0
-	case ast.KindBindingElement:
-		for current := definition.Parent; current != nil; current = current.Parent {
-			switch current.Kind {
-			case ast.KindVariableDeclaration:
-				return isDirectlyExportedNode(current)
-			case ast.KindParameter:
-				return false
-			}
-		}
 	}
 	return false
 }
@@ -742,7 +762,7 @@ func hasMeaningfulReadReference(lv *logicalVariable) bool {
 			if varDecl := variableDeclarationOfDef(def); varDecl != nil {
 				if init := varDecl.AsVariableDeclaration().Initializer; init != nil {
 					unwrapped := ast.SkipParentheses(init)
-					if unwrapped != nil && (unwrapped.Kind == ast.KindFunctionExpression || unwrapped.Kind == ast.KindArrowFunction) {
+					if unwrapped != nil && ast.IsFunctionExpressionOrArrowFunction(unwrapped) {
 						addSelfScope(unwrapped)
 					}
 				}
@@ -760,11 +780,14 @@ func hasMeaningfulReadReference(lv *logicalVariable) bool {
 	}
 
 	importedAsType := isImportedAsType(lv)
-	varScope := lv.scope.VariableScope()
+	var varScope *scope.Scope
 	var rhsNode *ast.Node
 
 	for _, ref := range lv.refs {
 		forItself := isReadForItself(ref, rhsNode)
+		if ref.isWrite && varScope == nil {
+			varScope = lv.scope.VariableScope()
+		}
 		rhsNode = getRhsNode(ref, varScope, rhsNode)
 
 		if !ref.isRead || forItself {
@@ -826,16 +849,13 @@ func isInsideRange(inner, outer *ast.Node) bool {
 	return inner != nil && outer != nil && inner.Pos() >= outer.Pos() && inner.End() <= outer.End()
 }
 
-func isLogicalAssignmentOperator(op ast.Kind) bool {
-	return op == ast.KindBarBarEqualsToken ||
-		op == ast.KindAmpersandAmpersandEqualsToken ||
-		op == ast.KindQuestionQuestionEqualsToken
-}
-
 func getRhsNode(ref classifiedReference, varScope *scope.Scope, prevRhsNode *ast.Node) *ast.Node {
 	id := ref.ref.Identifier
 	if prevRhsNode != nil && isInsideRange(id, prevRhsNode) {
 		return prevRhsNode
+	}
+	if !ref.isWrite {
+		return nil
 	}
 	assignParent := ast.WalkUpParenthesizedExpressions(id.Parent)
 	if assignParent == nil || assignParent.Kind != ast.KindBinaryExpression {
@@ -856,31 +876,33 @@ func getRhsNode(ref classifiedReference, varScope *scope.Scope, prevRhsNode *ast
 }
 
 func isReadForItself(ref classifiedReference, rhsNode *ast.Node) bool {
-	if !ref.isRead {
+	if !ref.isRead || (!ref.isWrite && rhsNode == nil) {
 		return false
 	}
 	id := ref.ref.Identifier
-	parent := ast.WalkUpParenthesizedExpressions(id.Parent)
-	if parent != nil {
-		switch parent.Kind {
-		case ast.KindBinaryExpression:
-			bin := parent.AsBinaryExpression()
-			if bin != nil &&
-				ast.IsCompoundAssignment(bin.OperatorToken.Kind) &&
-				!isLogicalAssignmentOperator(bin.OperatorToken.Kind) &&
-				ast.SkipParentheses(bin.Left) == id &&
-				isUnusedExpression(parent) {
-				return true
-			}
-		case ast.KindPrefixUnaryExpression:
-			op := parent.AsPrefixUnaryExpression().Operator
-			if (op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken) && isUnusedExpression(parent) {
-				return true
-			}
-		case ast.KindPostfixUnaryExpression:
-			op := parent.AsPostfixUnaryExpression().Operator
-			if (op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken) && isUnusedExpression(parent) {
-				return true
+	if ref.isWrite {
+		parent := ast.WalkUpParenthesizedExpressions(id.Parent)
+		if parent != nil {
+			switch parent.Kind {
+			case ast.KindBinaryExpression:
+				bin := parent.AsBinaryExpression()
+				if bin != nil &&
+					ast.IsCompoundAssignment(bin.OperatorToken.Kind) &&
+					!ast.IsLogicalOrCoalescingAssignmentOperator(bin.OperatorToken.Kind) &&
+					ast.SkipParentheses(bin.Left) == id &&
+					isUnusedExpression(parent) {
+					return true
+				}
+			case ast.KindPrefixUnaryExpression:
+				op := parent.AsPrefixUnaryExpression().Operator
+				if (op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken) && isUnusedExpression(parent) {
+					return true
+				}
+			case ast.KindPostfixUnaryExpression:
+				op := parent.AsPostfixUnaryExpression().Operator
+				if (op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken) && isUnusedExpression(parent) {
+					return true
+				}
 			}
 		}
 	}
@@ -940,29 +962,16 @@ func isStorableFunction(funcNode, rhsNode *ast.Node) bool {
 
 // isStatementOrTopLevelDeclaration matches ESTree's
 // `parent.type.endsWith('Statement') || parent.type.endsWith('Declaration')`.
-// tsgo's ast.IsDeclaration also returns true for object/class expressions and
-// property assignments (`{ f: function() {} }`), which are NOT declarations in
-// ESTree and must continue climbing to the enclosing consumer.
+// tsgo's ast.IsStatement covers all declaration statements but excludes
+// function/try/catch KindBlock bodies (which are BlockStatements in ESTree) as
+// well as VariableDeclaration / VariableDeclarationList; tsgo's
+// ast.IsDeclaration would also match object/class expressions and property
+// assignments, which are NOT declarations in ESTree.
 func isStatementOrTopLevelDeclaration(node *ast.Node) bool {
-	if ast.IsStatement(node) {
-		return true
-	}
-	switch node.Kind {
-	case ast.KindVariableDeclaration,
-		ast.KindVariableDeclarationList,
-		ast.KindFunctionDeclaration,
-		ast.KindClassDeclaration,
-		ast.KindInterfaceDeclaration,
-		ast.KindTypeAliasDeclaration,
-		ast.KindEnumDeclaration,
-		ast.KindModuleDeclaration,
-		ast.KindImportDeclaration,
-		ast.KindImportEqualsDeclaration,
-		ast.KindExportDeclaration,
-		ast.KindExportAssignment:
-		return true
-	}
-	return false
+	return ast.IsStatement(node) ||
+		node.Kind == ast.KindBlock ||
+		node.Kind == ast.KindVariableDeclaration ||
+		node.Kind == ast.KindVariableDeclarationList
 }
 
 func hasInlineGlobalReadUse(refs []classifiedReference, globalVarScope *scope.Scope) bool {
@@ -993,7 +1002,7 @@ func (c *collectedVariables) paramBoundaryForScope(s *scope.Scope, owner *ast.No
 		if v.Kind != scope.DefParameter || v.DefNode == nil || v.DefNode.Parent != owner {
 			continue
 		}
-		lv := c.varByKey[varKey{scope: s, name: v.Name}]
+		lv := c.lookup(s, v.Name)
 		if lv == nil {
 			continue
 		}
@@ -1103,28 +1112,4 @@ func isAfterLastUsedArg(lv *logicalVariable, collected *collectedVariables) bool
 		return true
 	}
 	return idx >= boundary.lastUsed
-}
-
-func isImplicitLibName(ctx rule.RuleContext, name string) bool {
-	if name == "const" {
-		return false
-	}
-	if prog := ctx.Program(); prog != nil {
-		if matched, configured := prog.DefaultLibraryTypeGlobal(name); configured {
-			return matched
-		}
-	}
-	return rule.IsDefaultTypeScriptTypeGlobal(name)
-}
-
-func isImplicitLibVariable(
-	ctx rule.RuleContext,
-	lv *logicalVariable,
-	globalScope *scope.Scope,
-	hasNonGlobalScope bool,
-) bool {
-	if hasNonGlobalScope || lv.scope != globalScope {
-		return false
-	}
-	return isImplicitLibName(ctx, lv.name)
 }
