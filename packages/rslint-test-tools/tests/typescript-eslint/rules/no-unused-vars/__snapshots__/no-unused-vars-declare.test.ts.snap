@@ -1399,31 +1399,31 @@ let a: any, b: any;
       ",
   "diagnostics": [
     {
-      "message": "'a' is defined but never used.",
+      "message": "'a' is assigned a value but never used.",
       "messageId": "unusedVar",
       "range": {
         "end": {
-          "column": 6,
-          "line": 2,
+          "column": 5,
+          "line": 3,
         },
         "start": {
-          "column": 5,
-          "line": 2,
+          "column": 4,
+          "line": 3,
         },
       },
       "ruleName": "@typescript-eslint/no-unused-vars",
     },
     {
-      "message": "'b' is defined but never used.",
+      "message": "'b' is assigned a value but never used.",
       "messageId": "unusedVar",
       "range": {
         "end": {
-          "column": 14,
-          "line": 2,
+          "column": 8,
+          "line": 3,
         },
         "start": {
-          "column": 13,
-          "line": 2,
+          "column": 7,
+          "line": 3,
         },
       },
       "ruleName": "@typescript-eslint/no-unused-vars",
@@ -1559,16 +1559,16 @@ for ({ a } of [{ a: 1 }] as any) {}
       ",
   "diagnostics": [
     {
-      "message": "'a' is defined but never used.",
+      "message": "'a' is assigned a value but never used.",
       "messageId": "unusedVar",
       "range": {
         "end": {
-          "column": 6,
-          "line": 2,
+          "column": 9,
+          "line": 3,
         },
         "start": {
-          "column": 5,
-          "line": 2,
+          "column": 8,
+          "line": 3,
         },
       },
       "ruleName": "@typescript-eslint/no-unused-vars",
@@ -1646,16 +1646,16 @@ let a: any;
       ",
   "diagnostics": [
     {
-      "message": "'a' is defined but never used.",
+      "message": "'a' is assigned a value but never used.",
       "messageId": "unusedVar",
       "range": {
         "end": {
-          "column": 6,
-          "line": 2,
+          "column": 5,
+          "line": 3,
         },
         "start": {
-          "column": 5,
-          "line": 2,
+          "column": 4,
+          "line": 3,
         },
       },
       "ruleName": "@typescript-eslint/no-unused-vars",

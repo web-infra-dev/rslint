@@ -1084,16 +1084,16 @@ const Foo = 'bar';
       ",
   "diagnostics": [
     {
-      "message": "'Foo' is defined but never used.",
+      "message": "'Foo' is assigned a value but never used.",
       "messageId": "unusedVar",
       "range": {
         "end": {
-          "column": 14,
-          "line": 2,
+          "column": 10,
+          "line": 5,
         },
         "start": {
-          "column": 11,
-          "line": 2,
+          "column": 7,
+          "line": 5,
         },
       },
       "ruleName": "@typescript-eslint/no-unused-vars",

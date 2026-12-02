@@ -121,7 +121,6 @@ func newScope(kind Kind, block *ast.Node, parent *Scope) *Scope {
 		Kind:   kind,
 		Block:  block,
 		Parent: parent,
-		ByName: map[string][]*Variable{},
 	}
 }
 
@@ -129,6 +128,9 @@ func newScope(kind Kind, block *ast.Node, parent *Scope) *Scope {
 func (s *Scope) Add(v *Variable) {
 	v.Scope = s
 	s.Vars = append(s.Vars, v)
+	if s.ByName == nil {
+		s.ByName = make(map[string][]*Variable)
+	}
 	s.ByName[v.Name] = append(s.ByName[v.Name], v)
 }
 
@@ -267,6 +269,9 @@ func (m *Manager) resolveReferences() {
 	for _, ref := range m.References {
 		name := ref.Identifier.Text()
 		for current := ref.From; current != nil; current = current.Parent {
+			if current.ByName == nil {
+				continue
+			}
 			declarations := current.ByName[name]
 			if len(declarations) == 0 || !current.binds(ref, declarations) {
 				continue

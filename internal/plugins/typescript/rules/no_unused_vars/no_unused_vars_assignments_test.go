@@ -86,6 +86,11 @@ for (var prop in box) {
   let key: string;
   for (key in obj) { return true; }
 }`},
+		// Upstream UnusedVarsVisitor.visitForInForOf marks the first declared
+		// variable of a VariableDeclaration loop initializer as used.
+		{Code: `export function first(values: number[][]) {
+  for (const [item] of values) { return; }
+}`},
 		// Ordinary unary reads must not be confused with ++/-- writes.
 		{Code: `export {}; let value = 1; +value;`},
 
@@ -161,8 +166,8 @@ let a: any, b: any;
 ({ a, b } = { a: 1, b: 2 });
 `,
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unusedVar", Line: 2, Column: 5},
-				{MessageId: "unusedVar", Line: 2, Column: 13},
+				{MessageId: "unusedVar", Line: 3, Column: 4},
+				{MessageId: "unusedVar", Line: 3, Column: 7},
 			},
 		},
 		// nested destructuring assignment (write-only)
@@ -223,7 +228,7 @@ let a: any;
 [{ a }] = [{ a: 1 }] as any;
 `,
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unusedVar", Line: 2, Column: 5},
+				{MessageId: "unusedVar", Line: 3, Column: 4},
 			},
 		},
 		// nested: array in object assignment (write-only)
@@ -274,7 +279,7 @@ let a: any;
 for ({ a } of [{ a: 1 }] as any) {}
 `,
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unusedVar", Line: 2, Column: 5},
+				{MessageId: "unusedVar", Line: 3, Column: 8},
 			},
 		},
 		// deeply nested array assignment: write-only
@@ -294,7 +299,7 @@ let a: any;
 [{ x: [{ a }] }] = [{ x: [{ a: 1 }] }] as any;
 `,
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unusedVar", Line: 2, Column: 5},
+				{MessageId: "unusedVar", Line: 3, Column: 10},
 			},
 		},
 		// default value in destructuring assignment: write-only
@@ -407,12 +412,6 @@ let a = 0;
 let a = 0;
 (a)++;`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 3, Column: 2}},
-		},
-		{
-			Code: `export function first(values: number[][]) {
-  for (const [item] of values) { return; }
-}`,
-			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 2, Column: 15}},
 		},
 		{
 			Code: `export function first(values: number[][]) {

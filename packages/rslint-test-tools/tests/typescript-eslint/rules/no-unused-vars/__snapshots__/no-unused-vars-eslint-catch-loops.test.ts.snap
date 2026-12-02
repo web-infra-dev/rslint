@@ -76,7 +76,7 @@ exports[`no-unused-vars > invalid 3`] = `
       ",
   "diagnostics": [
     {
-      "message": "'name' is defined but never used.",
+      "message": "'name' is assigned a value but never used.",
       "messageId": "unusedVar",
       "range": {
         "end": {
@@ -173,7 +173,7 @@ exports[`no-unused-vars > invalid 6`] = `
       ",
   "diagnostics": [
     {
-      "message": "'name' is defined but never used.",
+      "message": "'name' is assigned a value but never used.",
       "messageId": "unusedVar",
       "range": {
         "end": {
