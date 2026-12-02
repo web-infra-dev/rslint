@@ -76,14 +76,12 @@ func (t pluginTask) closeTypes() {
 	}
 }
 
-func (t pluginTask) shrinkCheckersAfterNative() bool {
-	allSingle := true
+func (t pluginTask) shrinkCheckersAfterNative() int {
+	reclaimed := 0
 	for _, lease := range t.types {
-		if !lease.shrinkCheckersAfterNative() {
-			allSingle = false
-		}
+		reclaimed += lease.shrinkCheckersAfterNative()
 	}
-	return allSingle
+	return reclaimed
 }
 
 func newDeferredPluginRun(task pluginTask) (DeferredPluginRun, error) {

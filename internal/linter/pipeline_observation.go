@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -43,7 +42,7 @@ type preparedObservation struct {
 	hasLoadedPrograms     bool
 	loadedWeightFiles     int
 	actualCheckerCount    int
-	postNativeTypedWeight int
+	perExtraCheckerWeight int
 	loadedASTs            []*ast.SourceFile
 	programRootIdentities []string
 }
@@ -238,7 +237,7 @@ func executePreparedObservation(
 			dispatcher,
 			prepared.reservation,
 			canDowngradeAfterNative,
-			prepared.postNativeTypedWeight,
+			prepared.perExtraCheckerWeight,
 			policy.Demand.SourceFiles,
 			execution,
 		)
@@ -367,7 +366,7 @@ func executeConcurrentObservation(
 	dispatcher EslintPluginDispatcher,
 	reservation *programReservation,
 	canDowngradeAfterNative bool,
-	postNativeTypedWeight int,
+	perExtraCheckerWeight int,
 	retainResultASTs bool,
 	execution observationUnitExecution,
 ) (observationUnitExecution, error) {
@@ -468,14 +467,11 @@ func executeConcurrentObservation(
 			// Native checker shards and program-wide diagnostics have joined;
 			// shrink reclaimable one-shot pools to the single typeservice anchor
 			// checker so non-anchor checkers are garbage-collected before Node IPC,
-			// and downgrade memory weight to single-checker weight when shrunk.
-			shrunk := pluginTask.shrinkCheckersAfterNative()
+			// deducting only the weight of checkers actually released while keeping
+			// shared Program ASTs and sibling syntax caches accurately accounted.
+			reclaimedCheckers := pluginTask.shrinkCheckersAfterNative()
 			if reservation != nil {
-				retainedWeight := math.MaxInt
-				if shrunk && postNativeTypedWeight > 0 {
-					retainedWeight = postNativeTypedWeight
-				}
-				reservation.downgradeAfterNative(1, retainedWeight)
+				reservation.downgradeTypedAfterNative(1, reclaimedCheckers*perExtraCheckerWeight)
 			}
 		}
 		execution.pluginKind = pluginObservationJoined

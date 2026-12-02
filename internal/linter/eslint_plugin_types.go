@@ -172,11 +172,11 @@ func (l *pluginTypeLease) close() {
 	})
 }
 
-func (l *pluginTypeLease) shrinkCheckersAfterNative() bool {
+func (l *pluginTypeLease) shrinkCheckersAfterNative() int {
 	if l == nil || len(l.ids) == 0 {
-		return true
+		return 0
 	}
-	allSingle := true
+	reclaimed := 0
 	for _, id := range l.ids {
 		pluginTypeSessions.RLock()
 		entry := pluginTypeSessions.byID[id]
@@ -189,11 +189,11 @@ func (l *pluginTypeLease) shrinkCheckersAfterNative() bool {
 		}
 		session := entry.session
 		entry.mu.RUnlock()
-		if session != nil && !session.ShrinkProgramCheckers() {
-			allSingle = false
+		if session != nil {
+			reclaimed += session.ShrinkProgramCheckers()
 		}
 	}
-	return allSingle
+	return reclaimed
 }
 
 //nolint:nilnil // No eligible plugin targets require no semantic lease.

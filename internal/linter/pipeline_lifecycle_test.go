@@ -4433,228 +4433,254 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 			t.Fatalf("cpThird: %v", err)
 		}
 
-		for _, borrowed := range []bool{false, true} {
-			for _, issueQueries := range []bool{false, true} {
-				synctest.Test(t, func(t *testing.T) {
-					peer1Entered := make(chan struct{})
-					markPeer1 := sync.OnceFunc(func() { close(peer1Entered) })
-					peer0Entered := make(chan struct{})
-					markPeer0 := sync.OnceFunc(func() { close(peer0Entered) })
-					allDispatched := make(chan struct{})
-					markAllDispatched := sync.OnceFunc(func() { close(allDispatched) })
+		for _, reclaimable := range []bool{false, true} {
+			for _, borrowed := range []bool{false, true} {
+				for _, issueQueries := range []bool{false, true} {
+					synctest.Test(t, func(t *testing.T) {
+						peer1Entered := make(chan struct{})
+						markPeer1 := sync.OnceFunc(func() { close(peer1Entered) })
+						peer0Entered := make(chan struct{})
+						markPeer0 := sync.OnceFunc(func() { close(peer0Entered) })
+						allDispatched := make(chan struct{})
+						markAllDispatched := sync.OnceFunc(func() { close(allDispatched) })
 
-					releasePeer1 := make(chan struct{})
-					unblockPeer1 := sync.OnceFunc(func() { close(releasePeer1) })
-					defer unblockPeer1()
-					releasePeer0 := make(chan struct{})
-					unblockPeer0 := sync.OnceFunc(func() { close(releasePeer0) })
-					defer unblockPeer0()
-					releaseMixedPlugin := make(chan struct{})
-					unblockMixedPlugin := sync.OnceFunc(func() { close(releaseMixedPlugin) })
-					defer unblockMixedPlugin()
+						releasePeer1 := make(chan struct{})
+						unblockPeer1 := sync.OnceFunc(func() { close(releasePeer1) })
+						defer unblockPeer1()
+						releasePeer0 := make(chan struct{})
+						unblockPeer0 := sync.OnceFunc(func() { close(releasePeer0) })
+						defer unblockPeer0()
+						releaseMixedPlugin := make(chan struct{})
+						unblockMixedPlugin := sync.OnceFunc(func() { close(releaseMixedPlugin) })
+						defer unblockMixedPlugin()
 
-					var readyFiles atomic.Int32
-					waitingAcquired := make(chan struct{}, 1)
+						var readyFiles atomic.Int32
+						waitingAcquired := make(chan struct{}, 1)
 
-					var mixedRelease ReleaseFunc
-					if borrowed {
-						mixedRelease = func() {}
-					}
+						var mixedRelease ReleaseFunc
+						if borrowed {
+							mixedRelease = func() {}
+						}
 
-					loads := []GenerationLoad{
-						{
-							// Peer 1 weight = 150 + 640 + 240 = 1,030.
-							TargetCount:   640,
-							RootFileCount: 640,
-							CheckerCount:  4,
-							Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-								return Generation{
-									Native: NativeGeneration{
-										Programs:         wrapTestPrograms(cpPeer),
-										TargetsByProgram: [][]string{{peerPaths["peer.ts"]}},
-										RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-											return []rule.ConfiguredRule{{
-												Name: "native/peer1_mixed",
-												Run: func(rule.RuleContext) rule.RuleListeners {
-													markPeer1()
-													<-releasePeer1
-													return nil
-												},
-											}}
+						loads := []GenerationLoad{
+							{
+								// Peer 1 weight = 150 + 640 + 240 = 1,030.
+								TargetCount:   640,
+								RootFileCount: 640,
+								CheckerCount:  4,
+								Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+									return Generation{
+										Native: NativeGeneration{
+											Programs:         wrapTestPrograms(cpPeer),
+											TargetsByProgram: [][]string{{peerPaths["peer.ts"]}},
+											RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+												return []rule.ConfiguredRule{{
+													Name: "native/peer1_mixed",
+													Run: func(rule.RuleContext) rule.RuleListeners {
+														markPeer1()
+														<-releasePeer1
+														return nil
+													},
+												}}
+											},
 										},
-									},
-									Target: TargetProjection{
-										ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
-									},
-								}, nil, nil
-							},
-						},
-						{
-							// Mixed unit weight = 150 + 257 = 407 (1 typed + 256 syntax-only plugin files).
-							TargetCount:   syntaxCount + 1,
-							RootFileCount: syntaxCount + 1,
-							CheckerCount:  1,
-							Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-								return Generation{
-									Native: NativeGeneration{
-										Programs:         wrapTestPrograms(cpMixed),
-										TargetsByProgram: [][]string{mixedTargets},
-										RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-											return []rule.ConfiguredRule{
-												{Name: "native/mixed_noop", Run: func(rule.RuleContext) rule.RuleListeners { return nil }},
-												{Name: "plugin/mixed", IsEslintPluginRule: true, Severity: rule.SeverityError},
-											}
+										Target: TargetProjection{
+											ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
 										},
-									},
-									Plugin: &PluginGeneration{
-										ConfigForFile: func(filePath string) EslintPluginFileConfig {
-											if filePath == typedPath {
-												return EslintPluginFileConfig{TypeServices: true, ConfigKey: "typed-one"}
-											}
-											return EslintPluginFileConfig{TypeServices: false, ConfigKey: "syntax-bulk"}
-										},
-									},
-									Target: TargetProjection{
-										ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
-									},
-								}, mixedRelease, nil
-							},
-						},
-						{
-							// Peer 0 weight = 150 + 46 = 196 (1,030 + 407 + 196 = 1,633 <= 1,650),
-							// keeping Waiting (190) queued until all post-native queries have run.
-							TargetCount:   46,
-							RootFileCount: 46,
-							CheckerCount:  1,
-							Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-								return Generation{
-									Native: NativeGeneration{
-										Programs:         wrapTestPrograms(cpPeer0),
-										TargetsByProgram: [][]string{{peer0Paths["peer0.ts"]}},
-										RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-											return []rule.ConfiguredRule{{
-												Name: "native/peer0_mixed",
-												Run: func(rule.RuleContext) rule.RuleListeners {
-													markPeer0()
-													<-releasePeer0
-													return nil
-												},
-											}}
-										},
-									},
-									Target: TargetProjection{
-										ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
-									},
-								}, nil, nil
-							},
-						},
-						{
-							// Waiting weight = 150 + 40 = 190:
-							// - Control (0 syntax queries): 1,030 + 407 + 190 = 1,627 <= 1,650 (admits!).
-							// - 256 syntax queries (+128): 1,030 + 407 + 128 + 190 = 1,755 > 1,650 (waits!).
-							TargetCount:   1,
-							RootFileCount: 40,
-							CheckerCount:  1,
-							Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-								waitingAcquired <- struct{}{}
-								return Generation{
-									Native: NativeGeneration{
-										Programs:         wrapTestPrograms(cpThird),
-										TargetsByProgram: [][]string{{thirdPaths["w.ts"]}},
-										RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-											return []rule.ConfiguredRule{{Name: "native/w_mixed", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
-										},
-									},
-									Target: TargetProjection{
-										ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
-									},
-								}, nil, nil
-							},
-						},
-					}
-
-					done := make(chan error, 1)
-					go func() {
-						_, runErr := RunPipeline(
-							context.Background(),
-							NewLintRequest(
-								pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
-								ObservationPolicy{
-									ProgramExecution: ProgramComplete,
-									Demand:           ArtifactDemand{SourceFiles: false},
+									}, nil, nil
 								},
-								EslintPluginDispatchFunc(func(ctx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
-									<-peer0Entered
-									if issueQueries && len(req.Files) > 0 && req.Files[0].ConfigKey == "syntax-bulk" {
-										for i := range req.Files {
-											ts := req.Files[i].TypeServices
-											if ts == nil {
-												return nil, errors.New("missing syntax-only TypeServices in mixed generation")
-											}
-											src := ts.Binding.SourceFileName
-											if _, qErr := QueryEslintPluginTypes(ctx, EslintPluginTypeRequest{
-												Session:    ts.Session,
-												Generation: ts.Binding.Generation,
-												Projection: &src,
-											}); qErr != nil {
-												return nil, qErr
-											}
+							},
+							{
+								// Mixed unit weight = 150 + 257 = 407 (1 typed + 256 syntax-only plugin files).
+								TargetCount:   syntaxCount + 1,
+								RootFileCount: syntaxCount + 1,
+								CheckerCount:  1,
+								Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+									activeMixed := cpMixed
+									if reclaimable {
+										overlay := make(map[string]string, len(mixedFiles))
+										for name, content := range mixedFiles {
+											overlay[mixedPaths[name]] = content
+										}
+										fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+										host := utils.CreateCompilerHost(mixedDir, fsys)
+										cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, mixedTargets, nil, tspath.ComparePathsOptions{
+											UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
+											CurrentDirectory:          host.GetCurrentDirectory(),
+										})
+										var poolErr error
+										activeMixed, poolErr = utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+											false,
+											cfg,
+											host,
+											false,
+											program.NewReclaimableCheckerPoolFactory(1, []string{typedPath}),
+										)
+										if poolErr != nil {
+											return Generation{}, nil, poolErr
 										}
 									}
-									if readyFiles.Add(int32(len(req.Files))) >= syntaxCount+1 {
-										markAllDispatched()
-										<-releaseMixedPlugin
-									}
-									res := make([]EslintPluginFileResult, len(req.Files))
-									for i := range req.Files {
-										res[i] = EslintPluginFileResult{FilePath: req.Files[i].Path}
-									}
-									return &EslintPluginLintResult{Results: res}, nil
-								}),
-							),
-						)
-						done <- runErr
-					}()
-
-					<-peer1Entered
-					<-peer0Entered
-					<-allDispatched
-					synctest.Wait()
-					select {
-					case <-waitingAcquired:
-						t.Fatalf("borrowed=%v issueQueries=%v: waiting project started before Peer 0 finished", borrowed, issueQueries)
-					default:
-					}
-
-					unblockPeer0()
-					synctest.Wait()
-					if issueQueries {
-						select {
-						case <-waitingAcquired:
-							t.Fatalf("borrowed=%v: 190-unit waiting project started despite 1,030 + 407 + 128 = 1,565 active units in mixed generation", borrowed)
-						default:
+									return Generation{
+										Native: NativeGeneration{
+											Programs:         wrapTestPrograms(activeMixed),
+											TargetsByProgram: [][]string{mixedTargets},
+											RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+												return []rule.ConfiguredRule{
+													{Name: "native/mixed_noop", Run: func(rule.RuleContext) rule.RuleListeners { return nil }},
+													{Name: "plugin/mixed", IsEslintPluginRule: true, Severity: rule.SeverityError},
+												}
+											},
+										},
+										Plugin: &PluginGeneration{
+											ConfigForFile: func(filePath string) EslintPluginFileConfig {
+												if filePath == typedPath {
+													return EslintPluginFileConfig{TypeServices: true, ConfigKey: "typed-one"}
+												}
+												return EslintPluginFileConfig{TypeServices: false, ConfigKey: "syntax-bulk"}
+											},
+										},
+										Target: TargetProjection{
+											ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+										},
+									}, mixedRelease, nil
+								},
+							},
+							{
+								// Peer 0 weight = 150 + 46 = 196 (1,030 + 407 + 196 = 1,633 <= 1,650),
+								// keeping Waiting (190) queued until all post-native queries have run.
+								TargetCount:   46,
+								RootFileCount: 46,
+								CheckerCount:  1,
+								Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+									return Generation{
+										Native: NativeGeneration{
+											Programs:         wrapTestPrograms(cpPeer0),
+											TargetsByProgram: [][]string{{peer0Paths["peer0.ts"]}},
+											RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+												return []rule.ConfiguredRule{{
+													Name: "native/peer0_mixed",
+													Run: func(rule.RuleContext) rule.RuleListeners {
+														markPeer0()
+														<-releasePeer0
+														return nil
+													},
+												}}
+											},
+										},
+										Target: TargetProjection{
+											ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+										},
+									}, nil, nil
+								},
+							},
+							{
+								// Waiting weight = 150 + 40 = 190:
+								// - Control (0 syntax queries): 1,030 + 407 + 190 = 1,627 <= 1,650 (admits!).
+								// - 256 syntax queries (+128): 1,030 + 407 + 128 + 190 = 1,755 > 1,650 (waits!).
+								TargetCount:   1,
+								RootFileCount: 40,
+								CheckerCount:  1,
+								Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+									waitingAcquired <- struct{}{}
+									return Generation{
+										Native: NativeGeneration{
+											Programs:         wrapTestPrograms(cpThird),
+											TargetsByProgram: [][]string{{thirdPaths["w.ts"]}},
+											RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+												return []rule.ConfiguredRule{{Name: "native/w_mixed", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+											},
+										},
+										Target: TargetProjection{
+											ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+										},
+									}, nil, nil
+								},
+							},
 						}
-						unblockMixedPlugin()
+
+						done := make(chan error, 1)
+						go func() {
+							_, runErr := RunPipeline(
+								context.Background(),
+								NewLintRequest(
+									pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+									ObservationPolicy{
+										ProgramExecution: ProgramComplete,
+										Demand:           ArtifactDemand{SourceFiles: false},
+									},
+									EslintPluginDispatchFunc(func(ctx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+										<-peer0Entered
+										if issueQueries && len(req.Files) > 0 && req.Files[0].ConfigKey == "syntax-bulk" {
+											for i := range req.Files {
+												ts := req.Files[i].TypeServices
+												if ts == nil {
+													return nil, errors.New("missing syntax-only TypeServices in mixed generation")
+												}
+												src := ts.Binding.SourceFileName
+												if _, qErr := QueryEslintPluginTypes(ctx, EslintPluginTypeRequest{
+													Session:    ts.Session,
+													Generation: ts.Binding.Generation,
+													Projection: &src,
+												}); qErr != nil {
+													return nil, qErr
+												}
+											}
+										}
+										if readyFiles.Add(int32(len(req.Files))) >= syntaxCount+1 {
+											markAllDispatched()
+											<-releaseMixedPlugin
+										}
+										res := make([]EslintPluginFileResult, len(req.Files))
+										for i := range req.Files {
+											res[i] = EslintPluginFileResult{FilePath: req.Files[i].Path}
+										}
+										return &EslintPluginLintResult{Results: res}, nil
+									}),
+								),
+							)
+							done <- runErr
+						}()
+
+						<-peer1Entered
+						<-peer0Entered
+						<-allDispatched
 						synctest.Wait()
 						select {
 						case <-waitingAcquired:
+							t.Fatalf("reclaimable=%v borrowed=%v issueQueries=%v: waiting project started before Peer 0 finished", reclaimable, borrowed, issueQueries)
 						default:
-							t.Fatalf("borrowed=%v: 190-unit waiting project did not start after mixed plugin finished", borrowed)
 						}
-					} else {
-						select {
-						case <-waitingAcquired:
-						default:
-							t.Fatalf("borrowed=%v: zero-query control failed to admit 190-unit waiting project at 1,437 active units", borrowed)
-						}
-						unblockMixedPlugin()
-					}
 
-					unblockPeer1()
-					if runErr := <-done; runErr != nil {
-						t.Fatalf("borrowed=%v issueQueries=%v: RunPipeline: %v", borrowed, issueQueries, runErr)
-					}
-				})
+						unblockPeer0()
+						synctest.Wait()
+						if issueQueries {
+							select {
+							case <-waitingAcquired:
+								t.Fatalf("reclaimable=%v borrowed=%v: 190-unit waiting project started despite 1,030 + 407 + 128 = 1,565 active units in mixed generation", reclaimable, borrowed)
+							default:
+							}
+							unblockMixedPlugin()
+							synctest.Wait()
+							select {
+							case <-waitingAcquired:
+							default:
+								t.Fatalf("reclaimable=%v borrowed=%v: 190-unit waiting project did not start after mixed plugin finished", reclaimable, borrowed)
+							}
+						} else {
+							select {
+							case <-waitingAcquired:
+							default:
+								t.Fatalf("reclaimable=%v borrowed=%v: zero-query control failed to admit 190-unit waiting project at 1,437 active units", reclaimable, borrowed)
+							}
+							unblockMixedPlugin()
+						}
+
+						unblockPeer1()
+						if runErr := <-done; runErr != nil {
+							t.Fatalf("reclaimable=%v borrowed=%v issueQueries=%v: RunPipeline: %v", reclaimable, borrowed, issueQueries, runErr)
+						}
+					})
+				}
 			}
 		}
 	})
@@ -4723,7 +4749,7 @@ func TestPipelineReclaimablePoolShrinksTypedPluginCheckersAndUnblocksBudget(t *t
 					cfg,
 					host,
 					false,
-					program.NewReclaimableCheckerPoolFactory(len(firstNames)),
+					program.NewReclaimableCheckerPoolFactory(len(firstNames), firstNames),
 				)
 				if err != nil {
 					return Generation{}, nil, err
@@ -4938,7 +4964,7 @@ func TestPipelineSingleLoadReclaimablePoolShrinksCheckersBeforeTypedPlugin(t *te
 				cfg,
 				host,
 				false,
-				program.NewReclaimableCheckerPoolFactory(len(names)),
+				program.NewReclaimableCheckerPoolFactory(len(names), names),
 			)
 			if err != nil {
 				return Generation{}, nil, err
@@ -5040,4 +5066,396 @@ func TestPipelineSingleLoadReclaimablePoolShrinksCheckersBeforeTypedPlugin(t *te
 	if err := <-done; err != nil {
 		t.Fatalf("RunPipeline: %v", err)
 	}
+}
+
+func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t *testing.T) {
+	previous := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	sharedRoot := tspath.NormalizePath(t.TempDir())
+	peerDir := tspath.NormalizePath(t.TempDir())
+	waitDir := tspath.NormalizePath(t.TempDir())
+	cpPeer, peerPaths, err := createInMemoryCompilerProgramAt(peerDir, map[string]string{"peer.ts": "export const p = 1;"}, nil)
+	if err != nil {
+		t.Fatalf("cpPeer: %v", err)
+	}
+	cpWait, waitPaths, err := createInMemoryCompilerProgramAt(waitDir, map[string]string{"wait.ts": "export const w = 1;"}, nil)
+	if err != nil {
+		t.Fatalf("cpWait: %v", err)
+	}
+
+	const sharedCount = 600
+	overlay := make(map[string]string, sharedCount)
+	roots := make([]string, 0, sharedCount)
+	for i := range sharedCount {
+		full := tspath.ResolvePath(sharedRoot, fmt.Sprintf("shared_%03d.ts", i))
+		overlay[full] = "export const sharedVal: number = 1;\n"
+		roots = append(roots, full)
+	}
+
+	buildSharedOneChecker := func(parseCache *utils.ParseCache) (*program.Program, error) {
+		fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+		host := utils.WithParseCache(utils.CreateCompilerHost(sharedRoot, fsys), parseCache)
+		cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, roots, nil, tspath.ComparePathsOptions{
+			UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
+			CurrentDirectory:          host.GetCurrentDirectory(),
+		})
+		cp, poolErr := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			cfg,
+			host,
+			false,
+			program.NewReclaimableCheckerPoolFactory(1, roots[:1]),
+		)
+		if poolErr != nil {
+			return nil, poolErr
+		}
+		return program.NewOwnedFromCompilers([]*compiler.Program{cp})[0], nil
+	}
+
+	// Two 1-checker reclaimable Programs sharing 600 syntax trees:
+	// - Solo weight each: 150 + 600 = 750.
+	// - Shared pool: (7 * 600) / 8 = 525; private each: 750 - 525 = 225.
+	// - Exact combined charge: 525 + 225 + 225 = 975 (NOT 1,500).
+	// Verify exact 975-unit post-native reservation at both boundaries against 1,650:
+	// - waitingRoots=525 (weight 675: 975 + 675 = 1,650 <= 1,650) admits immediately!
+	// - waitingRoots=526 (weight 676: 975 + 676 = 1,651 > 1,650) blocks until P0 closes!
+	t.Run("admits 675-unit waiting project at exact 975-unit shared charge", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			parseCache := utils.NewWeakParseCache()
+			p0Native := make(chan struct{})
+			markP0Native := sync.OnceFunc(func() { close(p0Native) })
+			p1Native := make(chan struct{})
+			markP1Native := sync.OnceFunc(func() { close(p1Native) })
+			peerNative := make(chan struct{})
+			markPeerNative := sync.OnceFunc(func() { close(peerNative) })
+			p0Plugin := make(chan struct{})
+			p1Plugin := make(chan struct{})
+
+			releaseP0Native := make(chan struct{})
+			unblockP0Native := sync.OnceFunc(func() { close(releaseP0Native) })
+			defer unblockP0Native()
+			releaseP1Native := make(chan struct{})
+			unblockP1Native := sync.OnceFunc(func() { close(releaseP1Native) })
+			defer unblockP1Native()
+			releasePeerNative := make(chan struct{})
+			unblockPeerNative := sync.OnceFunc(func() { close(releasePeerNative) })
+			defer unblockPeerNative()
+			releasePlugins := make(chan struct{})
+			unblockPlugins := sync.OnceFunc(func() { close(releasePlugins) })
+			defer unblockPlugins()
+
+			waitingAcquired := make(chan struct{}, 1)
+			loads := []GenerationLoad{
+				{
+					TargetCount:   1,
+					RootFileCount: sharedCount,
+					CheckerCount:  1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						prog, pErr := buildSharedOneChecker(parseCache)
+						if pErr != nil {
+							return Generation{}, nil, pErr
+						}
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         []*program.Program{prog},
+								TargetsByProgram: [][]string{roots[:1]},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{
+										{Name: "native/p0", Run: func(rule.RuleContext) rule.RuleListeners {
+											markP0Native()
+											<-releaseP0Native
+											return nil
+										}},
+										{Name: "plugin/p0", IsEslintPluginRule: true, Severity: rule.SeverityError},
+									}
+								},
+							},
+							Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig {
+								return EslintPluginFileConfig{TypeServices: true, ConfigKey: "p0"}
+							}},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+				{
+					TargetCount:   1,
+					RootFileCount: sharedCount,
+					CheckerCount:  1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						prog, pErr := buildSharedOneChecker(parseCache)
+						if pErr != nil {
+							return Generation{}, nil, pErr
+						}
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         []*program.Program{prog},
+								TargetsByProgram: [][]string{roots[:1]},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{
+										{Name: "native/p1", Run: func(rule.RuleContext) rule.RuleListeners {
+											markP1Native()
+											<-releaseP1Native
+											return nil
+										}},
+										{Name: "plugin/p1", IsEslintPluginRule: true, Severity: rule.SeverityError},
+									}
+								},
+							},
+							Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig {
+								return EslintPluginFileConfig{TypeServices: true, ConfigKey: "p1"}
+							}},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+				{
+					// Weight = 150 + 525 = 675 (975 + 675 = 1,650 <= 1,650 holds Waiting queued during native).
+					TargetCount:   1,
+					RootFileCount: 525,
+					CheckerCount:  1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         wrapTestPrograms(cpPeer),
+								TargetsByProgram: [][]string{{peerPaths["peer.ts"]}},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{{Name: "native/peer", Run: func(rule.RuleContext) rule.RuleListeners {
+										markPeerNative()
+										<-releasePeerNative
+										return nil
+									}}}
+								},
+							},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+				{
+					// Weight = 150 + 525 = 675 (fits at 975 + 675 = 1,650; blocked if overcounted to 1,500).
+					TargetCount:   1,
+					RootFileCount: 525,
+					CheckerCount:  1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						waitingAcquired <- struct{}{}
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         wrapTestPrograms(cpWait),
+								TargetsByProgram: [][]string{{waitPaths["wait.ts"]}},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{{Name: "native/wait", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+								},
+							},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, runErr := RunPipeline(
+					context.Background(),
+					NewLintRequest(
+						pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+						ObservationPolicy{ProgramExecution: ProgramComplete},
+						EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+							if len(req.Files) > 0 {
+								switch req.Files[0].ConfigKey {
+								case "p0":
+									close(p0Plugin)
+								case "p1":
+									close(p1Plugin)
+								}
+							}
+							<-releasePlugins
+							return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+						}),
+					),
+				)
+				done <- runErr
+			}()
+
+			<-p0Native
+			<-p1Native
+			<-peerNative
+			synctest.Wait()
+			select {
+			case <-waitingAcquired:
+				t.Fatal("Waiting started while Peer held 675 units on top of 975")
+			default:
+			}
+
+			unblockP0Native()
+			unblockP1Native()
+			<-p0Plugin
+			<-p1Plugin
+			synctest.Wait()
+
+			unblockPeerNative()
+			synctest.Wait()
+			select {
+			case <-waitingAcquired:
+			default:
+				t.Fatal("675-unit waiting project stayed blocked during typed plugin IPC (shared ASTs overcounted above 975)")
+			}
+
+			unblockPlugins()
+			if runErr := <-done; runErr != nil {
+				t.Fatalf("RunPipeline: %v", runErr)
+			}
+		})
+	})
+
+	t.Run("blocks 676-unit waiting project until one shared typed plugin closes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			parseCache := utils.NewWeakParseCache()
+			p0Plugin := make(chan struct{})
+			p1Plugin := make(chan struct{})
+			releaseP0Plugin := make(chan struct{})
+			unblockP0Plugin := sync.OnceFunc(func() { close(releaseP0Plugin) })
+			defer unblockP0Plugin()
+			releaseP1Plugin := make(chan struct{})
+			unblockP1Plugin := sync.OnceFunc(func() { close(releaseP1Plugin) })
+			defer unblockP1Plugin()
+
+			waitingAcquired := make(chan struct{}, 1)
+			loads := []GenerationLoad{
+				{
+					TargetCount:   1,
+					RootFileCount: sharedCount,
+					CheckerCount:  1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						prog, pErr := buildSharedOneChecker(parseCache)
+						if pErr != nil {
+							return Generation{}, nil, pErr
+						}
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         []*program.Program{prog},
+								TargetsByProgram: [][]string{roots[:1]},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{
+										{Name: "native/p0", Run: func(rule.RuleContext) rule.RuleListeners { return nil }},
+										{Name: "plugin/p0", IsEslintPluginRule: true, Severity: rule.SeverityError},
+									}
+								},
+							},
+							Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig {
+								return EslintPluginFileConfig{TypeServices: true, ConfigKey: "p0"}
+							}},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+				{
+					TargetCount:   1,
+					RootFileCount: sharedCount,
+					CheckerCount:  1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						prog, pErr := buildSharedOneChecker(parseCache)
+						if pErr != nil {
+							return Generation{}, nil, pErr
+						}
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         []*program.Program{prog},
+								TargetsByProgram: [][]string{roots[:1]},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{
+										{Name: "native/p1", Run: func(rule.RuleContext) rule.RuleListeners { return nil }},
+										{Name: "plugin/p1", IsEslintPluginRule: true, Severity: rule.SeverityError},
+									}
+								},
+							},
+							Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig {
+								return EslintPluginFileConfig{TypeServices: true, ConfigKey: "p1"}
+							}},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+				{
+					// Weight = 150 + 526 = 676 (975 + 676 = 1,651 > 1,650 blocks; 750 + 676 = 1,426 <= 1,650 after P0 closes).
+					TargetCount:   1,
+					RootFileCount: 526,
+					CheckerCount:  1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						waitingAcquired <- struct{}{}
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         wrapTestPrograms(cpWait),
+								TargetsByProgram: [][]string{{waitPaths["wait.ts"]}},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{{Name: "native/wait", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+								},
+							},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, runErr := RunPipeline(
+					context.Background(),
+					NewLintRequest(
+						pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+						ObservationPolicy{ProgramExecution: ProgramComplete},
+						EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+							if len(req.Files) > 0 {
+								switch req.Files[0].ConfigKey {
+								case "p0":
+									close(p0Plugin)
+									<-releaseP0Plugin
+								case "p1":
+									close(p1Plugin)
+									<-releaseP1Plugin
+								}
+							}
+							return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+						}),
+					),
+				)
+				done <- runErr
+			}()
+
+			<-p0Plugin
+			<-p1Plugin
+			synctest.Wait()
+			select {
+			case <-waitingAcquired:
+				t.Fatal("676-unit waiting project bypassed 975-unit shared typed-plugin reservation (975 + 676 = 1,651 > 1,650)")
+			default:
+			}
+
+			unblockP0Plugin()
+			synctest.Wait()
+			select {
+			case <-waitingAcquired:
+			default:
+				t.Fatal("676-unit waiting project did not start after P0 closed leaving P1 at 750 units")
+			}
+
+			unblockP1Plugin()
+			if runErr := <-done; runErr != nil {
+				t.Fatalf("RunPipeline: %v", runErr)
+			}
+		})
+	})
 }

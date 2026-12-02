@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
 
 const (
@@ -28,7 +29,6 @@ const (
 // overrides are honored within [1, min(fileCount, 256)].
 func PlannedCheckerCount(
 	singleThreaded bool,
-	fullProgramCheck bool,
 	targetCount int,
 	fileCount int,
 	options *core.CompilerOptions,
@@ -41,29 +41,27 @@ func PlannedCheckerCount(
 		return max(1, min(*options.Checkers, effectiveFiles, maxExplicitCheckers))
 	}
 	demand := max(0, targetCount)
-	if fullProgramCheck {
-		demand = max(demand, effectiveFiles)
-	}
 	grain, capCount := minTargetsPerChecker, defaultMaxCheckers
-	if !fullProgramCheck && effectiveFiles >= largeGraphFileThreshold {
+	if effectiveFiles >= largeGraphFileThreshold {
 		grain, capCount = largeGraphTargetsPerChecker, largeGraphMaxCheckers
 	}
 	return max(1, min((max(1, demand)+grain-1)/grain, capCount, effectiveFiles))
 }
 
 // NewReclaimableCheckerPoolFactory returns a CreateCheckerPool callback for
-// one-shot lint Programs that right-sizes checker count to targetCount and
-// supports post-native checker reclamation.
-func NewReclaimableCheckerPoolFactory(targetCount int) func(*compiler.Program) compiler.CheckerPool {
+// one-shot lint Programs that right-sizes checker count to targetCount,
+// balances multi-checker slots across targetPaths, and supports post-native
+// ShrinkToAnchor reclamation.
+func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) func(*compiler.Program) compiler.CheckerPool {
+	copiedPaths := slices.Clone(targetPaths)
 	return func(raw *compiler.Program) compiler.CheckerPool {
 		count := PlannedCheckerCount(
 			raw.SingleThreaded(),
-			false,
 			targetCount,
 			len(raw.SourceFiles()),
 			raw.Options(),
 		)
-		return newReclaimableCheckerPool(raw, count)
+		return newReclaimableCheckerPool(raw, count, copiedPaths)
 	}
 }
 
@@ -80,25 +78,26 @@ type checkerPoolView struct {
 }
 
 // reclaimableCheckerPool is a one-shot compiler.CheckerPool with zero-alloc
-// checker leases, O(N) locality-preserving syntax-weight partitioning, and
-// post-native ShrinkToAnchor / DisposeCheckers reclamation.
+// checker leases, O(N) locality-preserving syntax-weight partitioning across
+// selected lint targets, grouped program-wide diagnostic dispatch, and
+// post-native ShrinkToAnchor reclamation.
 type reclaimableCheckerPool struct {
 	program         *compiler.Program
 	initMu          sync.Mutex
 	configuredCount int
+	targetPaths     []string
 	view            atomic.Pointer[checkerPoolView]
 }
 
 var _ compiler.CheckerPool = (*reclaimableCheckerPool)(nil)
 
-func newReclaimableCheckerPool(raw *compiler.Program, count int) *reclaimableCheckerPool {
+func newReclaimableCheckerPool(raw *compiler.Program, count int, targetPaths []string) *reclaimableCheckerPool {
 	return &reclaimableCheckerPool{
 		program:         raw,
 		configuredCount: max(1, count),
+		targetPaths:     targetPaths,
 	}
 }
-
-func noopCheckerRelease() {}
 
 func (p *reclaimableCheckerPool) CheckerCount() int {
 	if v := p.view.Load(); v != nil {
@@ -117,9 +116,6 @@ func (p *reclaimableCheckerPool) GetChecker(_ context.Context, file *ast.SourceF
 		v := p.view.Load()
 		if v == nil {
 			v = p.initOrLoadView()
-		}
-		if len(v.slots) == 0 {
-			return nil, noopCheckerRelease
 		}
 		idx := 0
 		if file != nil && len(v.slots) > 1 && v.fileAssociations != nil {
@@ -142,12 +138,6 @@ func (p *reclaimableCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 		if v == nil {
 			v = p.initOrLoadView()
 		}
-		if len(v.slots) == 0 {
-			if len(v.retiredGlobals) == 0 {
-				return nil
-			}
-			return compiler.SortAndDeduplicateDiagnostics(slices.Clone(v.retiredGlobals))
-		}
 		for _, slot := range v.slots {
 			slot.mu.Lock()
 		}
@@ -169,6 +159,75 @@ func (p *reclaimableCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 	}
 }
 
+func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
+	ctx context.Context,
+	files []*ast.SourceFile,
+	skip func(*ast.SourceFile) bool,
+	collect func(context.Context, *ast.SourceFile) []*ast.Diagnostic,
+) []*ast.Diagnostic {
+	if len(files) == 0 {
+		return nil
+	}
+	v := p.view.Load()
+	if v == nil {
+		v = p.initOrLoadView()
+	}
+	slotCount := max(1, len(v.slots))
+	if slotCount <= 1 || p.program.SingleThreaded() {
+		var perFile [][]*ast.Diagnostic
+		for _, sf := range files {
+			if ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			if skip != nil && skip(sf) {
+				continue
+			}
+			if diags := collect(ctx, sf); len(diags) > 0 {
+				perFile = append(perFile, diags)
+			}
+		}
+		return compiler.SortAndDeduplicateDiagnostics(slices.Concat(perFile...))
+	}
+	perFile := make([][]*ast.Diagnostic, len(files))
+	type indexedFile struct {
+		index int
+		file  *ast.SourceFile
+	}
+	groups := make([][]indexedFile, slotCount)
+	for i, sf := range files {
+		if skip != nil && skip(sf) {
+			continue
+		}
+		idx := 0
+		if v.fileAssociations != nil {
+			if mapped, ok := v.fileAssociations[sf]; ok && mapped >= 0 && mapped < slotCount {
+				idx = mapped
+			}
+		}
+		groups[idx] = append(groups[idx], indexedFile{index: i, file: sf})
+	}
+	wg := core.NewWorkGroup(false)
+	for _, group := range groups {
+		if len(group) == 0 {
+			continue
+		}
+		bucket := group
+		wg.Queue(func() {
+			for _, item := range bucket {
+				if ctx != nil && ctx.Err() != nil {
+					return
+				}
+				perFile[item.index] = collect(ctx, item.file)
+			}
+		})
+	}
+	wg.RunAndWait()
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	return compiler.SortAndDeduplicateDiagnostics(slices.Concat(perFile...))
+}
+
 // ShrinkToAnchor retains only anchor's checker slot, retiring global
 // diagnostics from dropped checkers so non-anchor checkers and fileAssociations
 // become immediately GC-eligible before JS plugin execution.
@@ -181,6 +240,7 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 		if p.configuredCount > 1 {
 			p.configuredCount = 1
 		}
+		p.targetPaths = nil
 		return
 	}
 	if len(v.slots) <= 1 {
@@ -206,35 +266,11 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 		retired = compiler.SortAndDeduplicateDiagnostics(retired)
 	}
 	p.configuredCount = 1
+	p.targetPaths = nil
 	p.view.Store(&checkerPoolView{
 		slots:          []*checkerSlot{v.slots[anchorIdx]},
 		retiredGlobals: retired,
 	})
-	for i := len(v.slots) - 1; i >= 0; i-- {
-		v.slots[i].mu.Unlock()
-	}
-}
-
-// DisposeCheckers releases all checker slots and fileAssociations once native
-// lint and program-wide diagnostics have completed without a typed plugin session.
-func (p *reclaimableCheckerPool) DisposeCheckers() {
-	p.initMu.Lock()
-	defer p.initMu.Unlock()
-
-	v := p.view.Load()
-	if v == nil {
-		p.configuredCount = 0
-		p.view.Store(&checkerPoolView{})
-		return
-	}
-	if len(v.slots) == 0 {
-		return
-	}
-	for _, slot := range v.slots {
-		slot.mu.Lock()
-	}
-	p.configuredCount = 0
-	p.view.Store(&checkerPoolView{})
 	for i := len(v.slots) - 1; i >= 0; i-- {
 		v.slots[i].mu.Unlock()
 	}
@@ -269,8 +305,26 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 
 	var fileAssociations map[*ast.SourceFile]int
 	if checkerCount > 1 && len(files) > 0 {
-		fileAssociations = partitionFilesBySyntaxWeight(files, checkerCount)
+		var isTarget func(*ast.SourceFile) bool
+		if len(p.targetPaths) > 0 {
+			cwd := p.program.Host().GetCurrentDirectory()
+			caseSensitive := p.program.Host().FS() == nil || p.program.Host().FS().UseCaseSensitiveFileNames()
+			targetSet := make(map[tspath.Path]struct{}, len(p.targetPaths))
+			for _, rawPath := range p.targetPaths {
+				if rawPath != "" {
+					targetSet[tspath.ToPath(rawPath, cwd, caseSensitive)] = struct{}{}
+				}
+			}
+			if len(targetSet) > 0 {
+				isTarget = func(sf *ast.SourceFile) bool {
+					_, ok := targetSet[sf.Path()]
+					return ok
+				}
+			}
+		}
+		fileAssociations = partitionFilesBySyntaxWeight(files, checkerCount, isTarget)
 	}
+	p.targetPaths = nil
 	v := &checkerPoolView{
 		slots:            slots,
 		fileAssociations: fileAssociations,
@@ -283,17 +337,28 @@ func fileSyntaxWeight(file *ast.SourceFile) int64 {
 	return int64(max(1, file.NodeCount+len(file.Text())/syntaxTextWeightDivisor))
 }
 
-func partitionFilesBySyntaxWeight(files []*ast.SourceFile, checkerCount int) map[*ast.SourceFile]int {
-	var nonDeclWeight, totalWeight int64
+func partitionFilesBySyntaxWeight(
+	files []*ast.SourceFile,
+	checkerCount int,
+	isTarget func(*ast.SourceFile) bool,
+) map[*ast.SourceFile]int {
+	var targetWeight, nonDeclWeight, totalWeight int64
 	for _, file := range files {
 		w := fileSyntaxWeight(file)
 		totalWeight += w
 		if !file.IsDeclarationFile {
 			nonDeclWeight += w
 		}
+		if isTarget != nil && isTarget(file) {
+			targetWeight += w
+		}
 	}
-	useNonDecl := nonDeclWeight > 0
-	if useNonDecl {
+	useTargets := targetWeight > 0
+	useNonDecl := !useTargets && nonDeclWeight > 0
+	switch {
+	case useTargets:
+		totalWeight = targetWeight
+	case useNonDecl:
 		totalWeight = nonDeclWeight
 	}
 	associations := make(map[*ast.SourceFile]int, len(files))
@@ -301,7 +366,7 @@ func partitionFilesBySyntaxWeight(files []*ast.SourceFile, checkerCount int) map
 	var slotWeight int64
 	for _, file := range files {
 		associations[file] = slot
-		if useNonDecl && file.IsDeclarationFile {
+		if (useTargets && !isTarget(file)) || (useNonDecl && file.IsDeclarationFile) {
 			continue
 		}
 		slotWeight += fileSyntaxWeight(file)

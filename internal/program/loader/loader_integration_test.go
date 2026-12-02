@@ -6278,6 +6278,80 @@ func TestPlannedProjectFallbackInvalidationAndMultiProjectFallbacks(t *testing.T
 			t.Fatalf("Site 4 fallback error mismatch: got %v, want %v", fallbackErr, baselineErr)
 		}
 	})
+
+	t.Run("fallback-respects-current-build-request-one-shot-pool-lifetime", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"a.json":     `{"files":["legacy.js","ts_only.ts"],"compilerOptions":{"allowJs":false,"noLib":true}}`,
+			"b.json":     `{"files":["legacy.js"],"compilerOptions":{"allowJs":true,"checkJs":false,"noEmit":true,"noLib":true}}`,
+			"legacy.js":  "export const legacy = 1;\n",
+			"ts_only.ts": "export const typed = 2;\n",
+		})
+		fsys := bundled.WrapFS(osvfs.FS())
+		jsTarget := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "legacy.js"))
+		tsTarget := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "ts_only.ts"))
+
+		// Exercise both Site 1 (single-project plan) and Site 3 (cached execution + owners).
+		singleDecl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"a.json"},
+			BaseDirectory: dir,
+		}
+		multiDecl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"a.json", "b.json"},
+			BaseDirectory: dir,
+		}
+		fixtures := []struct {
+			name    string
+			req     ProjectBuildRequest
+			wantLen int
+		}{
+			{
+				name: "single-project-fallback",
+				req: ProjectBuildRequest{
+					Targets:  target.Plan{Files: []target.File{tsTarget}},
+					Policies: map[target.File]rslintconfig.ProjectPolicy{tsTarget: {ExplicitProject: singleDecl}},
+					Scope:    ActiveOwners,
+				},
+				wantLen: 1,
+			},
+			{
+				name: "cached-execution-fallback",
+				req: ProjectBuildRequest{
+					Targets: target.Plan{Files: []target.File{jsTarget, tsTarget}},
+					Policies: map[target.File]rslintconfig.ProjectPolicy{
+						jsTarget: {ExplicitProject: multiDecl},
+						tsTarget: {ExplicitProject: multiDecl},
+					},
+					Scope: ActiveOwners,
+				},
+				wantLen: 2,
+			},
+		}
+		for _, fx := range fixtures {
+			for _, planOneShot := range []bool{false, true} {
+				for _, buildOneShot := range []bool{false, true} {
+					session := NewSession(fsys)
+					planReq := fx.req
+					planReq.OneShot = planOneShot
+					if loads, err := session.PlanLoads(planReq, dir, false); err != nil || len(loads) != 0 {
+						t.Fatalf("%s plan=%v build=%v: expected fallback, got loads=%d err=%v", fx.name, planOneShot, buildOneShot, len(loads), err)
+					}
+					buildReq := fx.req
+					buildReq.OneShot = buildOneShot
+					set, err := session.BuildProjects(buildReq)
+					if err != nil || set.Len() != fx.wantLen {
+						t.Fatalf("%s plan=%v build=%v: BuildProjects len=%d (want %d) err=%v", fx.name, planOneShot, buildOneShot, set.Len(), fx.wantLen, err)
+					}
+					for idx, prog := range set.Programs() {
+						if got := prog.HasReclaimableCheckerPool(); got != buildOneShot {
+							t.Fatalf("%s plan=%v build=%v prog[%d]: HasReclaimableCheckerPool() = %v, want %v",
+								fx.name, planOneShot, buildOneShot, idx, got, buildOneShot)
+						}
+					}
+				}
+			}
+		}
+	})
 }
 
 func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t *testing.T) {

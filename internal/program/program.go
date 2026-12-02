@@ -69,7 +69,6 @@ type typeBackend interface {
 	hasReclaimableCheckerPool() bool
 	configuredCheckerCount() int
 	shrinkCheckersAfterNative(anchor *ast.SourceFile)
-	disposeCheckersAfterNative()
 }
 
 type compilerBackend struct {
@@ -331,14 +330,6 @@ func (p *Program) ConfiguredCheckerCount() int {
 func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) {
 	if p.IsValid() && p.types != nil {
 		p.types.shrinkCheckersAfterNative(anchor)
-	}
-}
-
-// DisposeCheckersAfterNative releases all checker instances when p uses a
-// reclaimable one-shot checker pool and no typed plugin sessions remain.
-func (p *Program) DisposeCheckersAfterNative() {
-	if p.IsValid() && p.types != nil {
-		p.types.disposeCheckersAfterNative()
 	}
 }
 
@@ -717,11 +708,6 @@ func (b *compilerBackend) configuredCheckerCount() int {
 func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
 		pool.ShrinkToAnchor(anchor)
-	}
-}
-func (b *compilerBackend) disposeCheckersAfterNative() {
-	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
-		pool.DisposeCheckers()
 	}
 }
 

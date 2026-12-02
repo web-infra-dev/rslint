@@ -300,12 +300,11 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		if request.OneShot && request.Scope != AllDeclared {
 			plannedCheckers = lintprogram.PlannedCheckerCount(
 				request.SingleThreaded,
-				false,
 				len(files),
 				rootFileCount,
 				parsed.CompilerOptions(),
 			)
-			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(len(files))
+			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(len(files), reclaimableTargetPaths(files))
 		}
 		var released atomic.Bool
 		loads = append(loads, ProgramLoad{
@@ -380,7 +379,6 @@ type plannedProjectFallback struct {
 	scope            ProjectScope
 	singleThreaded   bool
 	skipLintBinding  bool
-	oneShot          bool
 	declaredProjects rslintconfig.DeclaredProjectsSnapshot
 	targets          []target.File
 	policies         []plannedTargetPolicy
@@ -497,7 +495,6 @@ func (s *Session) storePlannedFallback(
 		scope:                   request.Scope,
 		singleThreaded:          request.SingleThreaded,
 		skipLintBinding:         request.SkipLintBinding,
-		oneShot:                 request.OneShot,
 		declaredProjects:        declaredProjects,
 		targets:                 slices.Clone(request.Targets.Files),
 		policies:                policies,

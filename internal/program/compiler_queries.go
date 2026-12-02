@@ -70,9 +70,6 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		if file != nil && !b.ownsSourceFile(file) {
 			return nil
 		}
-		if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok && pool.CheckerCount() == 0 {
-			return nil
-		}
 		if unlock := b.isolatedDeclReadLock(); unlock != nil {
 			defer unlock()
 		}
@@ -81,6 +78,14 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 			// across goroutines so project.CheckerPool cannot alias one checker
 			// onto concurrent workers sharing the same RequestID.
 			ctx = core.WithRequestID(ctx, "")
+			if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+				return pool.collectGroupedFileDiagnostics(
+					ctx,
+					b.raw.SourceFiles(),
+					func(sf *ast.SourceFile) bool { return b.raw.SkipTypeChecking(sf, false) },
+					b.raw.GetSemanticDiagnostics,
+				)
+			}
 		}
 		return b.raw.GetSemanticDiagnostics(ctx, file)
 	case DeclarationDiagnostics:
@@ -92,9 +97,6 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		// as project.CheckerPool acquire an exclusive checker inside
 		// GetDeclarationDiagnostics.
 		if file != nil && (file.IsDeclarationFile || !b.ownsSourceFile(file)) {
-			return nil
-		}
-		if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok && pool.CheckerCount() == 0 {
 			return nil
 		}
 		if unlock := b.isolatedDeclWriteLock(); unlock != nil {

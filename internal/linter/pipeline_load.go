@@ -118,12 +118,7 @@ func executeObservation(
 			}
 			typed := load.CheckerCount > 0 || effectiveCheckers > 0
 			if typed {
-				prepared.postNativeTypedWeight = estimateProgramMemoryWeight(
-					true,
-					effectiveRootFiles,
-					load.TargetCount,
-					1,
-				)
+				prepared.perExtraCheckerWeight = extraCheckerMemoryWeight(max(effectiveRootFiles, load.TargetCount))
 			}
 			actualWeight := estimateProgramMemoryWeight(
 				typed,

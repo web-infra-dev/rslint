@@ -1111,20 +1111,22 @@ func (s *Session) indexInfo(info *checker.IndexInfo) IndexInfo {
 }
 
 // ShrinkProgramCheckers releases non-anchor checkers on a one-shot reclaimable
-// Program pool after native linting has joined, returning true when at most one
-// checker remains resident on the Program.
-func (s *Session) ShrinkProgramCheckers() bool {
+// Program pool after native linting has joined, returning the number of checker
+// instances actually released.
+func (s *Session) ShrinkProgramCheckers() int {
 	if s == nil {
-		return true
+		return 0
 	}
 	s.lifeMu.RLock()
 	defer s.lifeMu.RUnlock()
-	if s.closed || s.syntaxOnly || s.program == nil {
-		return true
+	if s.closed || s.syntaxOnly || s.program == nil || !s.program.HasReclaimableCheckerPool() {
+		return 0
 	}
-	if !s.program.HasReclaimableCheckerPool() {
-		return false
+	before := s.program.ConfiguredCheckerCount()
+	if before <= 1 {
+		return 0
 	}
 	s.program.ShrinkCheckersAfterNative(s.anchor)
-	return s.program.ConfiguredCheckerCount() <= 1
+	after := s.program.ConfiguredCheckerCount()
+	return max(0, before-after)
 }
