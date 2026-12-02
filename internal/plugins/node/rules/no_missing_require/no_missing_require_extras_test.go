@@ -72,6 +72,10 @@ func TestNoMissingRequireExtras(t *testing.T) {
 		{Code: "require('alias-field');", FileName: "src/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"aliasFields": []any{"browser"}}}}},
 		// explicit extension aliases
 		{Code: "require('./custom.js');", FileName: "src/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"extensions": []any{}, "extensionAlias": map[string]any{".js": []any{".ext"}}}}}},
+		// extension alias retaining source extension still allows CommonJS extension fallback
+		{Code: "require('./codec.js');", FileName: "src/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"extensionAlias": map[string]any{".js": []any{".ts", ".js"}}}}}},
+		// overlapping trailing-slash prefix and wildcard package imports
+		{Code: "require('#ui/button.js'); require('#other');", FileName: "prefix/input.js"},
 		// unpaired surrogates use Node filesystem replacement
 		{Code: "require('./\\ud800.js');", FileName: "src/input.js"},
 		// extension mapping react-jsx
@@ -117,6 +121,9 @@ func TestNoMissingRequireExtras(t *testing.T) {
 		{Code: "require('main-dir');", FileName: "src/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"mainFiles": []any{}}}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: strings.ReplaceAll("Can't resolve 'main-dir' in '/__root__/src'", "/__root__", root.Dir), Line: 1, Column: 9, EndLine: 1, EndColumn: 19}}},
 		// declaration targets must not resolve implementation files
 		{Code: "require('#model-dts'); require('#model-dmts'); require('#model-dcts');", FileName: "src/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: strings.ReplaceAll("Can't resolve '#model-dts' in '/__root__/src'", "/__root__", root.Dir), Line: 1, Column: 9, EndLine: 1, EndColumn: 21}, {MessageId: "notFound", Message: strings.ReplaceAll("Can't resolve '#model-dmts' in '/__root__/src'", "/__root__", root.Dir), Line: 1, Column: 32, EndLine: 1, EndColumn: 45}, {MessageId: "notFound", Message: strings.ReplaceAll("Can't resolve '#model-dcts' in '/__root__/src'", "/__root__", root.Dir), Line: 1, Column: 56, EndLine: 1, EndColumn: 69}}},
+		// strict extension alias (dropping source extension) and fullySpecified reject codec.js.js
+		{Code: "require('./codec.js');", FileName: "src/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"extensionAlias": map[string]any{".js": []any{".ts"}}}}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: strings.ReplaceAll("Can't resolve './codec.js' in '/__root__/src'", "/__root__", root.Dir), Line: 1, Column: 9, EndLine: 1, EndColumn: 21}}},
+		{Code: "require('./codec.js');", FileName: "src/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"fullySpecified": true, "extensionAlias": map[string]any{".js": []any{".ts", ".js"}}}}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: strings.ReplaceAll("Can't resolve './codec.js' in '/__root__/src'", "/__root__", root.Dir), Line: 1, Column: 9, EndLine: 1, EndColumn: 21}}},
 		// missing paths aliases must resolve
 		{Code: "require('@broken/entry');", FileName: "src/input.ts", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: strings.ReplaceAll("Can't resolve '@broken/entry' in '/__root__/src'", "/__root__", root.Dir), Line: 1, Column: 9, EndLine: 1, EndColumn: 24}}},
 		// require URLs and invalid builtins are checked

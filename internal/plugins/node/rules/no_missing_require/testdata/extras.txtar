@@ -19,6 +19,14 @@ export const model = 1;
 module.exports = {};
 -- src/present.js --
 module.exports = {};
+-- src/codec.js.js --
+module.exports = {};
+-- prefix/package.json --
+{"name":"prefix-app","imports":{"#ui/":"ui/lib/","#*":"ui/fallback.js"}}
+-- prefix/node_modules/ui/lib/button.js --
+module.exports = {};
+-- prefix/node_modules/ui/fallback.js --
+module.exports = {};
 -- src/present.ts --
 export const value = 1;
 -- src/view.tsx --

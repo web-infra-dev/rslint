@@ -118,3 +118,11 @@ export {};
 {"exports": {"./private": "./entry.js", "./missing": "./entry.js"}}
 -- second_modules/shadow/entry.js --
 export {};
+-- prefix/package.json --
+{"name":"prefix-app","imports":{"#ui/":"ui/lib/","#*":"ui/fallback.js"}}
+-- prefix/node_modules/ui/lib/button.js --
+export const button = 1;
+-- prefix/node_modules/ui/lib/missing.json --
+{"ok":true}
+-- prefix/node_modules/ui/fallback.js --
+export const fallback = 1;

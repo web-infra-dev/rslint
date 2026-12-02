@@ -97,6 +97,8 @@ func TestNoMissingImportExtras(t *testing.T) {
 			{Code: "import '#invalid-first';", FileName: "review/input.js"},
 			// relative modules path
 			{Code: "import './node_modules/local.js';", FileName: "review/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"modules": []any{}}}}},
+			// overlapping trailing-slash prefix and wildcard package imports
+			{Code: "import '#ui/button.js'; import '#other';", FileName: "prefix/input.js"},
 		},
 		[]rule_tester.InvalidTestCase{
 			// scalar conversion
@@ -127,6 +129,8 @@ func TestNoMissingImportExtras(t *testing.T) {
 			// declaration targets must not resolve implementation files, and extension aliases apply only to the requested filename
 			{Code: "import '#model-dts'; import '#model-dmts'; import '#model-dcts';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#model-dts' in '{{root}}/maps'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 20}, {MessageId: "notFound", Message: message("Can't resolve '#model-dmts' in '{{root}}/maps'"), Line: 1, Column: 29, EndLine: 1, EndColumn: 42}, {MessageId: "notFound", Message: message("Can't resolve '#model-dcts' in '{{root}}/maps'"), Line: 1, Column: 51, EndLine: 1, EndColumn: 64}}},
 			{Code: "import type { M } from '#model-dts'; import '#chart-js'; import 'chart-pkg/chart.js';", FileName: "maps/input.ts", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#model-dts' in '{{root}}/maps'"), Line: 1, Column: 24, EndLine: 1, EndColumn: 36}, {MessageId: "notFound", Message: message("Can't resolve '#chart-js' in '{{root}}/maps'"), Line: 1, Column: 45, EndLine: 1, EndColumn: 56}, {MessageId: "notFound", Message: message("Can't resolve 'chart-pkg/chart.js' in '{{root}}/maps'"), Line: 1, Column: 65, EndLine: 1, EndColumn: 85}}},
+			// trailing-slash prefix import preserves explicit extension
+			{Code: "import '#ui/missing.js';", FileName: "prefix/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#ui/missing.js' in '{{root}}/prefix'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 24}}},
 			// imports #entry?raw
 			{Code: "import '#entry?raw';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Package import #entry?raw is not imported from package {{root}}/maps (see imports field in {{root}}/maps/package.json)"), Line: 1, Column: 8, EndLine: 1, EndColumn: 20}}},
 			// imports #

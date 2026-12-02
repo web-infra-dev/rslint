@@ -354,14 +354,15 @@ func (f *nodeResolutionFS) probeCandidate(name string, applyAlias, allowExact bo
 		return result
 	}
 
-	if aliases, ok := f.options.ExtensionAliases[path.Ext(name)]; ok && applyAlias && (!f.resolver.mainTarget || f.options.AliasPackageTargets) && (!f.options.AliasPackageTargets || !tspath.FileExtensionIsOneOf(name, tspath.SupportedDeclarationExtensions)) {
+	ext := path.Ext(name)
+	if aliases, ok := f.options.ExtensionAliases[ext]; ok && applyAlias && (!f.resolver.mainTarget || f.options.AliasPackageTargets) && (!f.options.AliasPackageTargets || !tspath.FileExtensionIsOneOf(name, tspath.SupportedDeclarationExtensions)) {
 		for _, extension := range aliases {
-			candidate := strings.TrimSuffix(name, path.Ext(name)) + extension
+			candidate := strings.TrimSuffix(name, ext) + extension
 			if found := f.probeFile(candidate); found != "" {
 				return found
 			}
 		}
-		if !f.options.AliasPackageTargets {
+		if !slices.Contains(aliases, ext) {
 			return ""
 		}
 	} else if allowExact && f.FS.FileExists(name) {
@@ -680,16 +681,30 @@ func (f *nodeResolutionFS) recordImports(entries *hujson.Object, fileName string
 	f.importsFile = fileName
 	f.importsKeys = nodeExactKeys(hujson.Value{Value: entries})
 	var best string
+	bestExact := false
 	for _, entry := range entries.Members {
 		key := nodePackageMemberName(entry)
-		pattern := core.TryParsePattern(key)
-		if !pattern.IsValid() || !pattern.Matches(f.request) {
+		var subpath string
+		var exact, isPattern bool
+		switch {
+		case key == f.request && !strings.HasSuffix(f.request, "/") && !strings.Contains(f.request, "*"):
+			exact = true
+		case strings.Count(key, "*") == 1:
+			pattern := core.TryParsePattern(key)
+			if !pattern.IsValid() || !pattern.Matches(f.request) {
+				continue
+			}
+			subpath = pattern.MatchedText(f.request)
+			isPattern = true
+		case strings.HasSuffix(key, "/") && strings.HasPrefix(f.request, key):
+			subpath = f.request[len(key):]
+		default:
 			continue
 		}
-		if best != "" && key != f.request && (best == f.request || module.ComparePatternKeys(key, best) >= 0) {
+		if best != "" && !exact && (bestExact || (key != best && module.ComparePatternKeys(key, best) >= 0)) {
 			continue
 		}
-		best = key
+		best, bestExact = key, exact
 		target := entry.Value
 		if conditions, ok := target.Value.(*hujson.Object); ok {
 			target, _ = nodeExportArrayCondition(conditions, f.options.Conditions)
@@ -699,8 +714,13 @@ func (f *nodeResolutionFS) recordImports(entries *hujson.Object, fileName string
 			if literal.Kind() == '"' && literal.String() != "" {
 				f.importsMatched = true
 				name := literal.String()
-				if pattern.StarIndex >= 0 {
-					name = strings.ReplaceAll(name, "*", pattern.MatchedText(f.request))
+				if !isPattern && len(subpath) > 0 && !strings.HasSuffix(name, "/") {
+					continue
+				}
+				if isPattern {
+					name = strings.ReplaceAll(name, "*", subpath)
+				} else {
+					name += subpath
 				}
 				if !tspath.IsExternalModuleNameRelative(name) {
 					f.importsTarget = name
