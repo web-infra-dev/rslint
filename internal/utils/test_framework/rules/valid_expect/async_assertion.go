@@ -159,10 +159,26 @@ type scopeTrieEdge struct {
 	name   string
 }
 
+type observableTypeCompareMode uint8
+
+const (
+	// observableTypeAnnotated ignores `@internal` and `.d.ts` emit identity
+	// because an explicit type annotation already fixes the emitted declaration.
+	observableTypeAnnotated observableTypeCompareMode = iota
+	// observableTypeDefault checks structural/nominal identity plus `@internal`
+	// emit safety (so contextual parameters and directly invoked callables
+	// cannot leak stripped `@internal` types), while allowing equivalent
+	// non-`@internal` non-generic parameter aliases.
+	observableTypeDefault
+	// observableTypeStrictEmit additionally verifies identical `.d.ts` output
+	// through tsgo's `NodeBuilder` for unannotated observed return types.
+	observableTypeStrictEmit
+)
+
 type observableTypePairKey struct {
-	a          *checker.Type
-	b          *checker.Type
-	strictEmit bool
+	a    *checker.Type
+	b    *checker.Type
+	mode observableTypeCompareMode
 }
 
 type emitFingerprintKey struct {
@@ -250,7 +266,6 @@ type AsyncAssertionResolver struct {
 	typeSigTPsCache                       map[*checker.Type]cachedTypeSigTPs
 	enclosingScopeTPsCache                map[*ast.Node]*enclosingScopeTPNode
 	enclosingFnHasReturnTypeCache         map[*ast.Node]bool
-	sourceFileHasInternalCache            map[*ast.SourceFile]bool
 	declInternalCache                     map[*ast.Node]bool
 	symbolInternalCache                   map[*ast.Symbol]bool
 	memberDeclDeprecatedCache             map[*ast.Node]bool
@@ -264,6 +279,7 @@ type AsyncAssertionResolver struct {
 	fileHasSameFileNS                     bool
 	symbolSameFileNamespacesCache         map[*ast.Symbol]cachedSameFileNamespaces
 	typeSameFileNamespacesCache           map[*checker.Type]cachedSameFileNamespaces
+	sameFileNSTarjan                      *sameFileNSTarjanState
 }
 
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
@@ -4787,11 +4803,11 @@ func isGenericTypeAlias(tc *checker.Checker, alias *checker.TypeAlias) bool {
 }
 
 type observableTypeComparator struct {
-	tc         *checker.Checker
-	resolver   *AsyncAssertionResolver
-	strictEmit bool
-	active     map[[2]*checker.Type]struct{}
-	steps      int
+	tc            *checker.Checker
+	resolver      *AsyncAssertionResolver
+	checkInternal bool
+	active        map[[2]*checker.Type]struct{}
+	steps         int
 }
 
 func (c *observableTypeComparator) declHasInternalAnnotation(decl *ast.Node) bool {
@@ -4859,9 +4875,23 @@ func (c *observableTypeComparator) symbolsInternalEmitCompatible(symA *ast.Symbo
 	return !c.symbolHasInternalAnnotation(symA) && !c.symbolHasInternalAnnotation(symB)
 }
 
+func isInlineSignatureDecl(decl *ast.Node) bool {
+	if decl == nil {
+		return false
+	}
+	switch decl.Kind {
+	case ast.KindCallSignature, ast.KindConstructSignature, ast.KindFunctionType, ast.KindConstructorType:
+		return true
+	}
+	return false
+}
+
 func (c *observableTypeComparator) declsInternalEmitCompatible(declA *ast.Node, declB *ast.Node) bool {
 	if declA == declB {
 		return true
+	}
+	if isInlineSignatureDecl(declA) && isInlineSignatureDecl(declB) {
+		return c.declHasInternalAnnotation(declA) == c.declHasInternalAnnotation(declB)
 	}
 	return !c.declHasInternalAnnotation(declA) && !c.declHasInternalAnnotation(declB)
 }
@@ -4904,12 +4934,12 @@ func (c *observableTypeComparator) equalTypes(a *checker.Type, b *checker.Type) 
 	// Generic type aliases carry observable phantom type arguments everywhere
 	// (e.g. `type Box<T> = { id: number }` lets callers recover `T`). Non-generic
 	// alias identity in emitted `.d.ts` files is checked by tsgo's `NodeBuilder`
-	// in `typesHaveIdenticalDeclarationEmit`; when `strictEmit` is enabled, any
-	// distinct `@internal` alias is also rejected so cross-file consumers with
-	// `stripInternal` never switch onto a stripped alias.
+	// in `typesHaveIdenticalDeclarationEmit`; when `checkInternal` is enabled,
+	// any distinct `@internal` alias is rejected so emitted declarations and
+	// contextual parameters cannot leak a stripped alias.
 	aliasA := a.Alias()
 	aliasB := b.Alias()
-	if c.strictEmit {
+	if c.checkInternal {
 		var aliasSymA, aliasSymB *ast.Symbol
 		if aliasA != nil {
 			aliasSymA = aliasA.Symbol()
@@ -5031,7 +5061,7 @@ func (c *observableTypeComparator) equalTypes(a *checker.Type, b *checker.Type) 
 		if nominalObjectSymbol(a) != nominalObjectSymbol(b) {
 			return false
 		}
-		if c.strictEmit && !c.symbolsInternalEmitCompatible(a.Symbol(), b.Symbol()) {
+		if c.checkInternal && !c.symbolsInternalEmitCompatible(a.Symbol(), b.Symbol()) {
 			return false
 		}
 		classOrIfaceA := a.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0
@@ -5081,7 +5111,7 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 		}
 		if propA != propB {
 			if c.tc.IsReadonlySymbol(propA) != c.tc.IsReadonlySymbol(propB) ||
-				(c.strictEmit && !c.symbolsInternalEmitCompatible(propA, propB)) ||
+				(c.checkInternal && c.symbolHasInternalAnnotation(propA) != c.symbolHasInternalAnnotation(propB)) ||
 				c.memberSymbolIsDeprecated(propA) != c.memberSymbolIsDeprecated(propB) {
 				return false
 			}
@@ -5102,7 +5132,7 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 			for i, ia := range idxA {
 				ib := idxB[i]
 				if ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() ||
-					(c.strictEmit && !c.declsInternalEmitCompatible(ia.Declaration(), ib.Declaration())) ||
+					(c.checkInternal && c.declHasInternalAnnotation(ia.Declaration()) != c.declHasInternalAnnotation(ib.Declaration())) ||
 					c.memberDeclIsDeprecated(ia.Declaration()) != c.memberDeclIsDeprecated(ib.Declaration()) ||
 					!c.equalTypes(ia.KeyType(), ib.KeyType()) || !c.equalTypes(ia.ValueType(), ib.ValueType()) {
 					return false
@@ -5116,7 +5146,7 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 			matched := false
 			for j, ib := range idxB {
 				if used[j] || ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() ||
-					(c.strictEmit && !c.declsInternalEmitCompatible(ia.Declaration(), ib.Declaration())) ||
+					(c.checkInternal && c.declHasInternalAnnotation(ia.Declaration()) != c.declHasInternalAnnotation(ib.Declaration())) ||
 					c.memberDeclIsDeprecated(ia.Declaration()) != c.memberDeclIsDeprecated(ib.Declaration()) {
 					continue
 				}
@@ -5231,7 +5261,7 @@ func (c *observableTypeComparator) equalSignatures(sigsA []*checker.Signature, s
 			accA != accB || (accA != 0 && sa.Declaration() != sb.Declaration()) ||
 			signatureIsMethodLike(sa) != signatureIsMethodLike(sb) ||
 			c.memberDeclIsDeprecated(sa.Declaration()) != c.memberDeclIsDeprecated(sb.Declaration()) ||
-			(c.strictEmit && !c.declsInternalEmitCompatible(sa.Declaration(), sb.Declaration())) {
+			(c.checkInternal && !c.declsInternalEmitCompatible(sa.Declaration(), sb.Declaration())) {
 			return false
 		}
 		if c.tc.GetTypePredicateOfSignature(sa) != nil || c.tc.GetTypePredicateOfSignature(sb) != nil {
@@ -5490,10 +5520,16 @@ const sameFileNamespaceSkipFlags = checker.TypeFlagsStringOrNumberLiteral |
 	checker.TypeFlagsUnknown |
 	checker.TypeFlagsESSymbol
 
+const (
+	maxSameFileNamespaceSteps     = 256
+	sameFileNamespaceStepProbeMax = maxSameFileNamespaceSteps + 8
+)
+
 type sameFileNSTarjanEntry struct {
-	t      *checker.Type
-	scopes []*ast.Node
-	ok     bool
+	t          *checker.Type
+	scopes     []*ast.Node
+	entrySteps int
+	ok         bool
 }
 
 type sameFileNSTarjanState struct {
@@ -5507,10 +5543,25 @@ type sameFileNSTarjanState struct {
 	stack     []sameFileNSTarjanEntry
 }
 
+func (s *sameFileNSTarjanState) reset(r *AsyncAssertionResolver) {
+	s.resolver = r
+	s.nextIndex = 0
+	s.steps = 0
+	s.aborted = false
+	clear(s.index)
+	clear(s.lowLink)
+	clear(s.onStack)
+	s.stack = s.stack[:0]
+}
+
 // visit runs Tarjan's SCC DFS from `t` to collect all same-file declaring
 // `ModuleDeclaration` scopes reachable from `t` in O(V + E), caching the exact
 // result for every member of each completed SCC (including recursive unions and
-// cyclic diamonds) in `resolver.typeSameFileNamespacesCache`.
+// cyclic diamonds) in `resolver.typeSameFileNamespacesCache`. When the
+// traversal exceeds `sameFileNamespaceStepProbeMax`, any active ancestor `e`
+// whose own subtree provably discovered `> maxSameFileNamespaceSteps` distinct
+// reachable nodes is also cached as `{ok: false}` so repeated wrappers around
+// an oversized shared graph hit the cache in O(1).
 func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 	if s.aborted || t == nil {
 		return
@@ -5530,17 +5581,18 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 		return
 	}
 	s.steps++
-	if s.steps > 256 {
+	if s.steps > sameFileNamespaceStepProbeMax {
 		s.aborted = true
 		return
 	}
+	entrySteps := s.steps
 	idx := s.nextIndex
 	s.nextIndex++
 	s.index[t] = idx
 	s.lowLink[t] = idx
 	s.onStack[t] = true
 	stackPos := len(s.stack)
-	s.stack = append(s.stack, sameFileNSTarjanEntry{t: t, ok: true})
+	s.stack = append(s.stack, sameFileNSTarjanEntry{t: t, entrySteps: entrySteps, ok: true})
 
 	tc := r.typeChecker
 	var localScopes []*ast.Node
@@ -5704,10 +5756,10 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 
 	if s.lowLink[t] == idx {
 		var sccScopes []*ast.Node
-		sccOK := true
+		sccOK := s.steps-entrySteps+1 <= maxSameFileNamespaceSteps
 		for i := stackPos; i < len(s.stack); i++ {
 			entry := s.stack[i]
-			if !entry.ok || !appendNamespaceScopesLimited(entry.scopes, &sccScopes) {
+			if !entry.ok || (sccOK && !appendNamespaceScopesLimited(entry.scopes, &sccScopes)) {
 				sccOK = false
 			}
 			delete(s.onStack, entry.t)
@@ -5735,12 +5787,16 @@ func (r *AsyncAssertionResolver) sameFileDeclaringNamespacesOfType(t *checker.Ty
 			return cached
 		}
 	}
-	state := sameFileNSTarjanState{
-		resolver: r,
-		index:    map[*checker.Type]int{},
-		lowLink:  map[*checker.Type]int{},
-		onStack:  map[*checker.Type]bool{},
+	state := r.sameFileNSTarjan
+	if state == nil {
+		state = &sameFileNSTarjanState{
+			index:   map[*checker.Type]int{},
+			lowLink: map[*checker.Type]int{},
+			onStack: map[*checker.Type]bool{},
+		}
+		r.sameFileNSTarjan = state
 	}
+	state.reset(r)
 	state.visit(t)
 	if !state.aborted {
 		if cached, ok := r.typeSameFileNamespacesCache[t]; ok {
@@ -5750,6 +5806,13 @@ func (r *AsyncAssertionResolver) sameFileDeclaringNamespacesOfType(t *checker.Ty
 	res := cachedSameFileNamespaces{ok: false}
 	if r.typeSameFileNamespacesCache == nil {
 		r.typeSameFileNamespacesCache = map[*checker.Type]cachedSameFileNamespaces{}
+	}
+	if state.aborted {
+		for _, entry := range state.stack {
+			if state.steps-entry.entrySteps+1 > maxSameFileNamespaceSteps {
+				r.typeSameFileNamespacesCache[entry.t] = res
+			}
+		}
 	}
 	r.typeSameFileNamespacesCache[t] = res
 	return res
@@ -5861,10 +5924,10 @@ func (r *AsyncAssertionResolver) typesHaveIdenticalDeclarationEmit(a *checker.Ty
 	return true
 }
 
-func (r *AsyncAssertionResolver) typesObservablyIdenticalWithEmit(
+func (r *AsyncAssertionResolver) typesObservablyIdenticalWithMode(
 	a *checker.Type,
 	b *checker.Type,
-	strictEmit bool,
+	mode observableTypeCompareMode,
 ) bool {
 	if a == b {
 		return a != nil
@@ -5872,22 +5935,22 @@ func (r *AsyncAssertionResolver) typesObservablyIdenticalWithEmit(
 	if r == nil || r.typeChecker == nil || a == nil || b == nil {
 		return false
 	}
-	key := observableTypePairKey{a: a, b: b, strictEmit: strictEmit}
+	key := observableTypePairKey{a: a, b: b, mode: mode}
 	if r.observableTypeEqualCache != nil {
 		if cached, ok := r.observableTypeEqualCache[key]; ok {
 			return cached
 		}
-		if cached, ok := r.observableTypeEqualCache[observableTypePairKey{a: b, b: a, strictEmit: strictEmit}]; ok {
+		if cached, ok := r.observableTypeEqualCache[observableTypePairKey{a: b, b: a, mode: mode}]; ok {
 			return cached
 		}
 	}
 	cmp := observableTypeComparator{
-		tc:         r.typeChecker,
-		resolver:   r,
-		strictEmit: strictEmit,
+		tc:            r.typeChecker,
+		resolver:      r,
+		checkInternal: mode != observableTypeAnnotated,
 	}
 	var eq bool
-	if strictEmit {
+	if mode == observableTypeStrictEmit {
 		eq = cmp.equalTypes(a, b) && r.typesHaveIdenticalDeclarationEmit(a, b)
 	} else {
 		eq = cmp.equalTypes(a, b)
@@ -5899,18 +5962,25 @@ func (r *AsyncAssertionResolver) typesObservablyIdenticalWithEmit(
 	return eq
 }
 
-// typesObservablyIdentical reports whether `a` and `b` are both structurally
+// typesObservablyIdenticalForAnnotated compares types when an explicit type
+// annotation already fixes the emitted `.d.ts` declaration, so `@internal`
+// tags and `.d.ts` alias formatting cannot affect consumers.
+func (r *AsyncAssertionResolver) typesObservablyIdenticalForAnnotated(a *checker.Type, b *checker.Type) bool {
+	return r.typesObservablyIdenticalWithMode(a, b, observableTypeAnnotated)
+}
+
+// typesObservablyIdentical reports whether `a` and `b` are structurally
 // identical AND preserve nominal targets/object symbols, generic aliases and
 // their type arguments, and member metadata (`readonly`, `@internal`,
-// `@deprecated`). Observed declaration-emit surfaces use
+// `@deprecated`). Observed unannotated declaration-emit surfaces use
 // `typesObservablyIdenticalStrictEmit`, which additionally verifies identical
 // `.d.ts` output through tsgo's `NodeBuilder`.
 func (r *AsyncAssertionResolver) typesObservablyIdentical(a *checker.Type, b *checker.Type) bool {
-	return r.typesObservablyIdenticalWithEmit(a, b, false)
+	return r.typesObservablyIdenticalWithMode(a, b, observableTypeDefault)
 }
 
 func (r *AsyncAssertionResolver) typesObservablyIdenticalStrictEmit(a *checker.Type, b *checker.Type) bool {
-	return r.typesObservablyIdenticalWithEmit(a, b, true)
+	return r.typesObservablyIdenticalWithMode(a, b, observableTypeStrictEmit)
 }
 
 func (r *AsyncAssertionResolver) typeSetsObservablyIdentical(aList []*checker.Type, bList []*checker.Type) bool {
@@ -6287,10 +6357,10 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 		if r.typesObservablyIdenticalStrictEmit(a, b) {
 			return true
 		}
-		if !r.typesObservablyIdentical(a, b) {
+		if needsStrictEmit() {
 			return false
 		}
-		return !needsStrictEmit()
+		return r.typesObservablyIdenticalForAnnotated(a, b)
 	}
 	if fnRetType != nil && sameReturnType(fnRetType, asyncRet) {
 		return false
@@ -6844,7 +6914,7 @@ func declHasInternalAnnotation(decl *ast.Node) bool {
 		return false
 	}
 	sf := ast.GetSourceFileOfNode(decl)
-	if sf == nil || !strings.Contains(sf.Text(), "@internal") {
+	if sf == nil {
 		return false
 	}
 	for cur := decl; cur != nil; cur = enclosingInternalDeclarationParent(cur) {
@@ -6878,25 +6948,6 @@ func memberDeclIsDeprecated(decl *ast.Node) bool {
 	return false
 }
 
-func (r *AsyncAssertionResolver) cachedSourceFileHasInternal(sf *ast.SourceFile) bool {
-	if sf == nil {
-		return false
-	}
-	if r != nil && r.sourceFileHasInternalCache != nil {
-		if cached, ok := r.sourceFileHasInternalCache[sf]; ok {
-			return cached
-		}
-	}
-	has := strings.Contains(sf.Text(), "@internal")
-	if r != nil {
-		if r.sourceFileHasInternalCache == nil {
-			r.sourceFileHasInternalCache = map[*ast.SourceFile]bool{}
-		}
-		r.sourceFileHasInternalCache[sf] = has
-	}
-	return has
-}
-
 func (r *AsyncAssertionResolver) cachedDeclHasInternalAnnotation(decl *ast.Node) bool {
 	if decl == nil || !ast.IsParseTreeNode(decl) {
 		return false
@@ -6907,13 +6958,7 @@ func (r *AsyncAssertionResolver) cachedDeclHasInternalAnnotation(decl *ast.Node)
 		}
 	}
 	sf := ast.GetSourceFileOfNode(decl)
-	if sf == nil || !r.cachedSourceFileHasInternal(sf) {
-		if r != nil {
-			if r.declInternalCache == nil {
-				r.declInternalCache = map[*ast.Node]bool{}
-			}
-			r.declInternalCache[decl] = false
-		}
+	if sf == nil {
 		return false
 	}
 	var chain []*ast.Node
@@ -7082,7 +7127,7 @@ func (r *AsyncAssertionResolver) overloadSignaturesSameOutcome(
 			return false
 		}
 	case callResultObservedAnnotated:
-		if !r.typesObservablyIdentical(retA, retB) {
+		if !r.typesObservablyIdenticalForAnnotated(retA, retB) {
 			return false
 		}
 	case callResultObservedInvoked:

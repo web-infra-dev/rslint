@@ -3450,6 +3450,39 @@ export function changedDomKey() { return domKeyChanged; }
 						{MessageId: "asyncMustBeAwaited"},
 					},
 				},
+				// Sibling callback parameters, directly invoked result parameters, and
+				// assertion callback parameters can leak a stripped `@internal` alias
+				// into an export (e.g. `exports.current = v` -> TS2694), so they must
+				// not autofix even when the call result itself is `void`.
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>, inspect: (v: ReturnType<typeof api.changedAlias>) => void): void;\ndeclare function test(n: string, cb: () => void, inspect: (v: ReturnType<typeof api.syncAlias>) => void): void;\nexport let current: unknown;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, (v) => { current = v; });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): (inspect: (v: ReturnType<typeof api.changedAlias>) => void) => void;\ndeclare function test(n: string, cb: () => void): (inspect: (v: ReturnType<typeof api.syncAlias>) => void) => void;\nexport let current: unknown;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); })((v) => { current = v; });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: (v: ReturnType<typeof api.changedAlias>) => Promise<void>): void;\ndeclare function test(n: string, cb: (v: ReturnType<typeof api.syncAlias>) => void): void;\nexport let current: unknown;\ntest('works', (v) => { current = v; expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// Identical inline return types with `@internal` property JSDoc produce
+				// byte-identical `.d.ts` output across both overloads and stay fixable.
+				{
+					Code: "declare function test(n: string, cb: () => Promise<void>): {\n  /** @internal */\n  value: string;\n};\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  value: string;\n};\nexport const val = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Output: []string{
+						"declare function test(n: string, cb: () => Promise<void>): {\n  /** @internal */\n  value: string;\n};\ndeclare function test(n: string, cb: () => void): {\n  /** @internal */\n  value: string;\n};\nexport const val = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
 				// A 12-level cyclic diamond (`T0 -> { left: T1; right: T1 } ... T12 -> T0`)
 				// with an exported namespace in the same file must collapse via Tarjan SCC
 				// in O(V+E) instead of exhausting the 256-visit budget.
@@ -5886,5 +5919,65 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	}
 	if len(nestedSegDiags) != 1 || len(nestedSegDiags[0].Fixes()) == 0 {
 		t.Fatalf("jest-deep-nested-namespace-2048 expected 1 fixable diagnostic, got %d diagnostics", len(nestedSegDiags))
+	}
+
+	// Typed scaling: 256 registrations wrapping one shared recursive union of
+	// 4,096 literals plus a 264-node cycle (above the 256-node visit limit)
+	// must cache `{ok: false}` on the oversized shared union and reuse the
+	// Tarjan scratch state so subsequent registrations hit cache in O(1).
+	var overLimit strings.Builder
+	overLimit.WriteString("export namespace Unrelated { export const tag = 1; }\n")
+	overLimit.WriteString("type OverLimit = Chain0")
+	for i := range 4096 {
+		fmt.Fprintf(&overLimit, " | 'o%d'", i)
+	}
+	overLimit.WriteString(";\n")
+	for i := range 263 {
+		fmt.Fprintf(&overLimit, "type Chain%d = { next: Chain%d };\n", i, i+1)
+	}
+	overLimit.WriteString("type Chain263 = { next: OverLimit };\n")
+	for i := range 256 {
+		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => Promise<void>): { value: OverLimit };\n", i)
+		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => void): { value: OverLimit };\n", i)
+	}
+	for i := range 256 {
+		fmt.Fprintf(&overLimit, "export const o%d = test('o%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
+	}
+	overLimitProg, overLimitFile, err := helper.CreateTestProgram(overLimit.String(), "jest-overlimit-recursive-union-256x4096.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-overlimit-recursive-union-256x4096: CreateTestProgram: %v", err)
+	}
+	overLimitLintProg := lintprogram.NewFromCompiler(overLimitProg)
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         overLimitLintProg,
+		File:            overLimitFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
+	})
+	var overLimitDiags []rule.RuleDiagnostic
+	overLimitStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         overLimitLintProg,
+		File:            overLimitFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				overLimitDiags = append(overLimitDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(overLimitStart); elapsed > 100*time.Millisecond {
+		t.Fatalf("jest-overlimit-recursive-union-256x4096 took %v; expected cached oversized union under 100ms", elapsed)
+	}
+	if len(overLimitDiags) != 256 {
+		t.Fatalf("jest-overlimit-recursive-union-256x4096 reported %d diagnostics; want 256", len(overLimitDiags))
+	}
+	for i, d := range overLimitDiags {
+		if len(d.Fixes()) != 0 {
+			t.Fatalf("jest-overlimit-recursive-union-256x4096 diagnostic %d unexpectedly offered a fix", i)
+		}
 	}
 }
