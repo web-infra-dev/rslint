@@ -1549,6 +1549,25 @@ export namespace Make {
   export function sync() { return hiddenSync; }
   export function changed() { return hiddenChanged; }
 }
+export namespace MakeInternal {
+  declare class Plain { static go(v: string): void }
+  /** @internal */
+  declare class Hidden { static go(v: string): void }
+  export declare function sync(): typeof Plain.go;
+  /** @internal */
+  export declare function changed(): typeof Hidden.go;
+}
+/** @internal */
+export namespace SecretNS {
+  export declare class Hidden { static go(v: string): void }
+}
+export declare function changedSecretNs(): typeof SecretNS.Hidden.go;
+type PlainAlias = { value: number };
+/** @internal */
+type HiddenAlias = { value: number };
+export declare function syncAlias(): PlainAlias;
+/** @internal */
+export declare function changedAlias(): HiddenAlias;
 const domKeySync = (e: keyof HTMLElementEventMap): void => { void e; };
 const domKeyChanged = (e: keyof HTMLElementEventMap): void => { void e; };
 export function syncDomKey() { return domKeySync; }
@@ -1585,6 +1604,24 @@ export function changedDomKey() { return domKeyChanged; }
 						Output: []string{
 							"import { Make } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Make.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Make.sync>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
 						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.MakeInternal.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.MakeInternal.sync>;\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedSecretNs>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.MakeInternal.sync>;\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import type * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedAlias>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncAlias>;\nexport function choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }",
 						Errors: []rule_tester.InvalidTestCaseError{
 							{MessageId: "asyncMustBeAwaited"},
 						},
