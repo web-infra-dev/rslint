@@ -350,9 +350,12 @@ func executeConcurrentObservation(
 	execution observationUnitExecution,
 ) (observationUnitExecution, error) {
 	var (
-		pluginCh     <-chan EslintPluginDispatchOutcome
-		cancelPlugin context.CancelFunc
-		pluginJoined bool
+		pluginCh         <-chan EslintPluginDispatchOutcome
+		cancelPlugin     context.CancelFunc
+		pluginJoined     bool
+		retainedFiles    []*ast.SourceFile
+		pluginInputCount int
+		pluginASTCount   int
 	)
 	var pluginPanic workerPanic
 	// Typed plugin sessions acquire an exclusive checker checkout on the
@@ -368,6 +371,44 @@ func executeConcurrentObservation(
 		}
 	}
 	if len(pluginTask.inputs) > 0 && !pluginAfterNative {
+		if reservation != nil && canDowngradeAfterNative {
+			// Capture plugin input ASTs before runRaw clears pluginTask.inputs,
+			// and append any extra response-owned SourceFiles only when scheduled.
+			pluginInputCount = len(pluginTask.inputs)
+			extraCap := 0
+			if retainResultASTs && nativeWork != nil {
+				extraCap = len(nativeWork.files)
+			}
+			if extraCap == 0 && pluginInputCount == 1 {
+				if sf := pluginTask.inputs[0].SourceFile; sf != nil {
+					retainedFiles = []*ast.SourceFile{sf}
+					pluginASTCount = 1
+				}
+			} else {
+				capHint := max(pluginInputCount, extraCap)
+				seen := make(map[*ast.SourceFile]struct{}, capHint)
+				retainedFiles = make([]*ast.SourceFile, 0, capHint)
+				for i := range pluginTask.inputs {
+					if sf := pluginTask.inputs[i].SourceFile; sf != nil {
+						if _, dup := seen[sf]; !dup {
+							seen[sf] = struct{}{}
+							retainedFiles = append(retainedFiles, sf)
+						}
+					}
+				}
+				pluginASTCount = len(retainedFiles)
+				if extraCap > 0 {
+					for i := range nativeWork.files {
+						if sf := nativeWork.files[i].SourceFile; sf != nil {
+							if _, dup := seen[sf]; !dup {
+								seen[sf] = struct{}{}
+								retainedFiles = append(retainedFiles, sf)
+							}
+						}
+					}
+				}
+			}
+		}
 		pluginCtx, cancel := context.WithCancel(ctx)
 		cancelPlugin = cancel
 		ch := make(chan EslintPluginDispatchOutcome, 1)
@@ -396,23 +437,12 @@ func executeConcurrentObservation(
 		cancelPlugin()
 	}
 	if pluginCh != nil {
-		if nativeErr == nil && canDowngradeAfterNative {
-			var retainedFiles []*ast.SourceFile
-			if retainResultASTs && len(execution.native.files) > 0 {
-				seen := make(map[*ast.SourceFile]struct{}, len(execution.native.files))
-				retainedFiles = make([]*ast.SourceFile, 0, len(execution.native.files))
-				for i := range execution.native.files {
-					if sf := execution.native.files[i].SourceFile; sf != nil {
-						if _, dup := seen[sf]; !dup {
-							seen[sf] = struct{}{}
-							retainedFiles = append(retainedFiles, sf)
-						}
-					}
-				}
-			}
+		if nativeErr == nil && reservation != nil && canDowngradeAfterNative {
+			pluginWeight := estimateProgramMemoryWeight(false, 0, pluginInputCount, 0)
+			privatePluginWeight := max(0, pluginWeight-(pluginASTCount+1)/2)
 			reservation.downgradeAfterNativeWithRetainedASTs(
 				1,
-				estimateProgramMemoryWeight(false, 0, len(pluginTask.inputs), 0),
+				privatePluginWeight,
 				retainedFiles,
 			)
 		}
@@ -421,7 +451,7 @@ func executeConcurrentObservation(
 		execution.pluginKind = pluginObservationJoined
 		execution.pluginOutcome = outcome
 	} else if pluginAfterNative && nativeErr == nil && ctx.Err() == nil {
-		if canDowngradeAfterNative {
+		if reservation != nil && canDowngradeAfterNative {
 			// Native checker shards and program-wide diagnostics have joined;
 			// release the active Program compute slot and excess CPU shards while
 			// preserving full reconciled multi-checker memory weight because

@@ -716,6 +716,9 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 		r.releaseProgramASTsLocked()
 		poolShare := 0
 		if len(asts) > 0 {
+			if a.liveASTs == nil {
+				a.liveASTs = make(map[*ast.SourceFile]liveASTRefs, len(asts))
+			}
 			for _, sf := range asts {
 				a.addProgramASTLocked(sf)
 			}
@@ -745,13 +748,13 @@ func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWe
 
 func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	retainedShards int,
-	retainedWeight int,
+	privateWeight int,
 	retainedASTs []*ast.SourceFile,
 ) {
 	if r == nil {
 		return
 	}
-	retainProgramASTs := retainedWeight == math.MaxInt
+	retainProgramASTs := privateWeight == math.MaxInt
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -772,6 +775,9 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	if !retainProgramASTs {
 		r.releaseRetainedASTsLocked()
 		if len(retainedASTs) > 0 {
+			if a.liveASTs == nil {
+				a.liveASTs = make(map[*ast.SourceFile]liveASTRefs, len(retainedASTs))
+			}
 			for _, sf := range retainedASTs {
 				a.addRetainedASTLocked(sf)
 			}
@@ -779,7 +785,8 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 		}
 		r.releaseProgramASTsLocked()
 		soloRetainedPool := (len(retainedASTs) + 1) / 2
-		privateRetained := max(0, min(retainedWeight, prevFullWeight)-soloRetainedPool)
+		maxPrivate := max(0, prevFullWeight-soloRetainedPool)
+		privateRetained := min(max(0, privateWeight), maxPrivate)
 		a.privateMemUsed += privateRetained - r.memWeight
 		r.memWeight = privateRetained
 	}

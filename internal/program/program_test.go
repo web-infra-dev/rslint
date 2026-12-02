@@ -1323,6 +1323,38 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 		if got := len(progRedirect.FirstPartySourceFiles()); got != 2 {
 			t.Fatalf("redirected root len(FirstPartySourceFiles()) = %d, want 2 (entry.ts + redirected model.d.ts)", got)
 		}
+
+		counter := &countingCaseFS{FS: bundled.WrapFS(osvfs.FS()), caseSensitive: false}
+		mixedFiles := map[string]string{
+			"/workspace/App/types.d.ts": "export declare const d: number;",
+		}
+		var fileList strings.Builder
+		fileList.WriteString(`"types.d.ts"`)
+		for i := range 32 {
+			name := fmt.Sprintf("f_%02d.ts", i)
+			mixedFiles["/workspace/App/"+name] = "export const v = 1;"
+			fileList.WriteString(`,"` + name + `"`)
+		}
+		mixedFiles["/workspace/App/tsconfig.json"] = `{"compilerOptions":{"noLib":true},"files":[` + fileList.String() + `]}`
+		mixedFS := utils.NewOverlayVFS(counter, mixedFiles)
+		cpMixed, err := utils.CreateProgram(false, mixedFS, "/workspace/App", "tsconfig.json", utils.CreateCompilerHost("/workspace/App", mixedFS))
+		if err != nil {
+			t.Fatalf("CreateProgram mixed-case directory: %v", err)
+		}
+		progMixed := lintprogram.NewFromCompiler(cpMixed)
+		if got := len(progMixed.FirstPartySourceFiles()); got != 33 {
+			t.Fatalf("mixed-case dir len(FirstPartySourceFiles()) = %d, want 33", got)
+		}
+		// Root scanning must NOT populate resolvedModuleFiles: the first subsequent
+		// GetSourceFileForResolvedModule call on a mixed-case root must still miss
+		// the cache and invoke the case-sensitivity check once.
+		counter.calls.Store(0)
+		if got := progMixed.GetSourceFileForResolvedModule("/workspace/App/f_00.ts"); got == nil {
+			t.Fatal("expected /workspace/App/f_00.ts to resolve")
+		}
+		if calls := counter.calls.Load(); calls != 1 {
+			t.Fatalf("post-scan GetSourceFileForResolvedModule made %d case-sensitivity calls, want 1 (unpolluted cache)", calls)
+		}
 	})
 
 	t.Run("explicitly listed standard library in files still classifies as default library", func(t *testing.T) {

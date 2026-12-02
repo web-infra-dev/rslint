@@ -2891,8 +2891,9 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 			}
 
 			// Phase 2: P0 finishes native lint and enters syntax-only plugin wait while P1
-			// still holds the 1,000 shared ASTs in native lint (memUsed drops 1588 -> 1232).
-			// P2 (170: 1232+170=1402 <= 1650) MUST now start!
+			// still holds the 1,000 shared ASTs in native lint (memUsed drops 1588 -> 1291:
+			// pool 876 + P1 private 356 + P0 private plugin floor 59 = 1291).
+			// P2 (170: 1291+170=1461 <= 1650) MUST now start!
 			unblockNative0()
 			synctest.Wait()
 			select {
@@ -2907,5 +2908,341 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 				t.Fatalf("RunPipeline: %v", runErr)
 			}
 		})
+	})
+
+	t.Run("scheduling while syntax-only plugin waits is invariant to Demand.SourceFiles when response adds no unshared ASTs", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(8)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+		sharedRoot := tspath.NormalizePath(t.TempDir())
+		thirdRoot := tspath.NormalizePath(t.TempDir())
+		parseCache := utils.NewWeakParseCache()
+		sharedFiles := make(map[string]string, 1000)
+		for i := range 1000 {
+			sharedFiles[fmt.Sprintf("shared_%04d.ts", i)] = "export const s = 1;"
+		}
+		p0Files := make(map[string]string, 1001)
+		for k, v := range sharedFiles {
+			p0Files[k] = v
+		}
+		p0Files["own0.ts"] = "export const a = 1;"
+		cp0, paths0, err := createInMemoryCompilerProgramAt(sharedRoot, p0Files, parseCache)
+		if err != nil {
+			t.Fatalf("cp0: %v", err)
+		}
+		targets0 := make([]string, 0, 1001)
+		targets0 = append(targets0, paths0["own0.ts"])
+		for i := range 1000 {
+			targets0 = append(targets0, paths0[fmt.Sprintf("shared_%04d.ts", i)])
+		}
+
+		// Subcase A: Plugin covers all 1,001 files of P0 while P1 (CheckerCount=1 -> 1151)
+		// holds the 1,000 shared ASTs. Combined post-native weight must be 1,152 in BOTH
+		// Demand.SourceFiles=false and Demand.SourceFiles=true, admitting P2 (170) in both.
+		p1FilesA := make(map[string]string, 1001)
+		for k, v := range sharedFiles {
+			p1FilesA[k] = v
+		}
+		p1FilesA["own1.ts"] = "export const b = 1;"
+		cp1A, paths1A, err := createInMemoryCompilerProgramAt(sharedRoot, p1FilesA, parseCache)
+		if err != nil {
+			t.Fatalf("cp1A: %v", err)
+		}
+		cp2, paths2, err := createInMemoryCompilerProgramAt(thirdRoot, map[string]string{"t.ts": "export const t = 1;"}, nil)
+		if err != nil {
+			t.Fatalf("cp2: %v", err)
+		}
+
+		for _, includeSourceFiles := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				releaseNative0 := make(chan struct{})
+				unblockNative0 := sync.OnceFunc(func() { close(releaseNative0) })
+				defer unblockNative0()
+				releasePlugin0 := make(chan struct{})
+				unblockPlugin0 := sync.OnceFunc(func() { close(releasePlugin0) })
+				defer unblockPlugin0()
+				releaseNative1 := make(chan struct{})
+				unblockNative1 := sync.OnceFunc(func() { close(releaseNative1) })
+				defer unblockNative1()
+
+				var native0Done atomic.Int32
+				thirdAcquired := make(chan struct{}, 1)
+				holdTarget0 := paths0["own0.ts"]
+				loads := []GenerationLoad{
+					{
+						TargetCount:   1001,
+						RootFileCount: 1001,
+						CheckerCount:  1,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         wrapTestPrograms(cp0),
+									TargetsByProgram: [][]string{targets0},
+									RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+										nativeRule := rule.ConfiguredRule{
+											Name: "native/count0",
+											Run: func(rule.RuleContext) rule.RuleListeners {
+												if sf.FileName() == holdTarget0 {
+													<-releaseNative0
+												}
+												native0Done.Add(1)
+												return nil
+											},
+										}
+										return []rule.ConfiguredRule{
+											nativeRule,
+											{Name: "plugin/all", IsEslintPluginRule: true, Severity: rule.SeverityError},
+										}
+									},
+								},
+								Plugin: &PluginGeneration{},
+								Target: TargetProjection{
+									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+								},
+							}, nil, nil
+						},
+					},
+					{
+						TargetCount:   1,
+						RootFileCount: 300,
+						CheckerCount:  1,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         wrapTestPrograms(cp1A),
+									TargetsByProgram: [][]string{{paths1A["own1.ts"]}},
+									RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{{
+											Name: "native/hold1",
+											Run: func(rule.RuleContext) rule.RuleListeners {
+												<-releaseNative1
+												return nil
+											},
+										}}
+									},
+								},
+								Target: TargetProjection{
+									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+								},
+							}, nil, nil
+						},
+					},
+					{
+						TargetCount:   1,
+						RootFileCount: 20,
+						CheckerCount:  1,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							thirdAcquired <- struct{}{}
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         wrapTestPrograms(cp2),
+									TargetsByProgram: [][]string{{paths2["t.ts"]}},
+									RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{{Name: "native/t", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+									},
+								},
+								Target: TargetProjection{
+									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+								},
+							}, nil, nil
+						},
+					},
+				}
+
+				done := make(chan error, 1)
+				go func() {
+					_, runErr := RunPipeline(
+						context.Background(),
+						NewLintRequest(
+							pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+							ObservationPolicy{
+								ProgramExecution: ProgramComplete,
+								Demand:           ArtifactDemand{SourceFiles: includeSourceFiles},
+							},
+							EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+								<-releasePlugin0
+								res := make([]EslintPluginFileResult, len(req.Files))
+								for i := range req.Files {
+									res[i] = EslintPluginFileResult{FilePath: req.Files[i].Path}
+								}
+								return &EslintPluginLintResult{Results: res}, nil
+							}),
+						),
+					)
+					done <- runErr
+				}()
+
+				synctest.Wait()
+				unblockNative0()
+				synctest.Wait()
+				if got := native0Done.Load(); got != 1001 {
+					t.Fatalf("includeSourceFiles=%v: native0Done = %d, want 1001", includeSourceFiles, got)
+				}
+				select {
+				case <-thirdAcquired:
+				default:
+					t.Fatalf("includeSourceFiles=%v: 170-unit third project failed to start (expected combined weight 1,152 <= 1,480)", includeSourceFiles)
+				}
+
+				unblockNative1()
+				unblockPlugin0()
+				if runErr := <-done; runErr != nil {
+					t.Fatalf("includeSourceFiles=%v: RunPipeline: %v", includeSourceFiles, runErr)
+				}
+			})
+		}
+
+		// Subcase B: Plugin covers ONLY 1 file (own0.ts) while P1 has weight 1,430
+		// (1,000 shared + 40 private roots, CheckerCount=4 -> 150 + 1040 + 240 = 1430).
+		// P0's 59-unit private plugin floor + 1 own AST = 60 -> combined 1,490
+		// (1,490 + 170 = 1,660 > 1,650), so P2 MUST stay blocked in BOTH modes
+		// (SourceFiles=true must not deduct returned shared ASTs from P0's private charge).
+		p1FilesB := make(map[string]string, 1040)
+		for k, v := range sharedFiles {
+			p1FilesB[k] = v
+		}
+		for i := range 40 {
+			p1FilesB[fmt.Sprintf("p1_extra_%02d.ts", i)] = "export const e = 1;"
+		}
+		cp1B, paths1B, err := createInMemoryCompilerProgramAt(sharedRoot, p1FilesB, parseCache)
+		if err != nil {
+			t.Fatalf("cp1B: %v", err)
+		}
+		for _, includeSourceFiles := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				releasePlugin0 := make(chan struct{})
+				unblockPlugin0 := sync.OnceFunc(func() { close(releasePlugin0) })
+				defer unblockPlugin0()
+				releaseNative1 := make(chan struct{})
+				unblockNative1 := sync.OnceFunc(func() { close(releaseNative1) })
+				defer unblockNative1()
+
+				var native0Done atomic.Int32
+				thirdAcquired := make(chan struct{}, 1)
+				pluginTarget0 := paths0["own0.ts"]
+				loads := []GenerationLoad{
+					{
+						TargetCount:   1001,
+						RootFileCount: 1001,
+						CheckerCount:  1,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         wrapTestPrograms(cp0),
+									TargetsByProgram: [][]string{targets0},
+									RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+										nativeRule := rule.ConfiguredRule{
+											Name: "native/count0",
+											Run: func(rule.RuleContext) rule.RuleListeners {
+												native0Done.Add(1)
+												return nil
+											},
+										}
+										if sf.FileName() == pluginTarget0 {
+											return []rule.ConfiguredRule{
+												nativeRule,
+												{Name: "plugin/one", IsEslintPluginRule: true, Severity: rule.SeverityError},
+											}
+										}
+										return []rule.ConfiguredRule{nativeRule}
+									},
+								},
+								Plugin: &PluginGeneration{},
+								Target: TargetProjection{
+									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+								},
+							}, nil, nil
+						},
+					},
+					{
+						TargetCount:   1,
+						RootFileCount: 100,
+						CheckerCount:  4,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         wrapTestPrograms(cp1B),
+									TargetsByProgram: [][]string{{paths1B["p1_extra_00.ts"]}},
+									RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{{
+											Name: "native/hold1",
+											Run: func(rule.RuleContext) rule.RuleListeners {
+												<-releaseNative1
+												return nil
+											},
+										}}
+									},
+								},
+								Target: TargetProjection{
+									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+								},
+							}, nil, nil
+						},
+					},
+					{
+						TargetCount:   1,
+						RootFileCount: 20,
+						CheckerCount:  1,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							thirdAcquired <- struct{}{}
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         wrapTestPrograms(cp2),
+									TargetsByProgram: [][]string{{paths2["t.ts"]}},
+									RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{{Name: "native/t", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+									},
+								},
+								Target: TargetProjection{
+									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+								},
+							}, nil, nil
+						},
+					},
+				}
+
+				done := make(chan error, 1)
+				go func() {
+					_, runErr := RunPipeline(
+						context.Background(),
+						NewLintRequest(
+							pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+							ObservationPolicy{
+								ProgramExecution: ProgramComplete,
+								Demand:           ArtifactDemand{SourceFiles: includeSourceFiles},
+							},
+							EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+								<-releasePlugin0
+								return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+							}),
+						),
+					)
+					done <- runErr
+				}()
+
+				synctest.Wait()
+				if got := native0Done.Load(); got != 1001 {
+					t.Fatalf("includeSourceFiles=%v: native0Done = %d, want 1001", includeSourceFiles, got)
+				}
+				select {
+				case <-thirdAcquired:
+					t.Fatalf("includeSourceFiles=%v: 170-unit third project bypassed 1,490-unit combined weight (P0 private plugin floor was lost)", includeSourceFiles)
+				default:
+				}
+
+				unblockPlugin0()
+				synctest.Wait()
+				select {
+				case <-thirdAcquired:
+				default:
+					t.Fatalf("includeSourceFiles=%v: 170-unit third project did not start after P0 plugin finished", includeSourceFiles)
+				}
+
+				unblockNative1()
+				if runErr := <-done; runErr != nil {
+					t.Fatalf("includeSourceFiles=%v: RunPipeline: %v", includeSourceFiles, runErr)
+				}
+			})
+		}
 	})
 }
