@@ -3651,7 +3651,7 @@ func TestScheduledSyntaxPluginReclaimsProjectedASTsBeforeLastReply(t *testing.T)
 }
 
 func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
-	t.Run("120 initial files with 119 completed retains same 60-unit active plugin weight as 1 initial file", func(t *testing.T) {
+	t.Run("120 initial files with 119 completed retains exact 60-unit active plugin weight on same 1-file request", func(t *testing.T) {
 		previous := runtime.GOMAXPROCS(8)
 		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 
@@ -3676,6 +3676,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 			t.Fatalf("cpThird: %v", err)
 		}
 
+		pausedPath := pluginPaths["f_000.ts"]
 		for _, initialPluginFiles := range []int{1, 120} {
 			synctest.Test(t, func(t *testing.T) {
 				peerEnteredNative := make(chan struct{})
@@ -3689,23 +3690,24 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 				releasePluginNative := make(chan struct{})
 				unblockPluginNative := sync.OnceFunc(func() { close(releasePluginNative) })
 				defer unblockPluginNative()
-				releaseLastPluginReply := make(chan struct{})
-				unblockLastPluginReply := sync.OnceFunc(func() { close(releaseLastPluginReply) })
-				defer unblockLastPluginReply()
+				releasePausedReply := make(chan struct{})
+				unblockPausedReply := sync.OnceFunc(func() { close(releasePausedReply) })
+				defer unblockPausedReply()
 
 				targets := make([]string, 0, initialPluginFiles)
-				for i := range initialPluginFiles {
-					targets = append(targets, pluginPaths[fmt.Sprintf("f_%03d.ts", i)])
+				for i := range initialPluginFiles - 1 {
+					targets = append(targets, pluginPaths[fmt.Sprintf("f_%03d.ts", i+1)])
 				}
-				holdTarget := targets[0]
+				targets = append(targets, pausedPath)
+
 				var nativeDone atomic.Int32
-				var dispatched atomic.Int32
+				var completedBeforePause atomic.Int32
+				var pausedBatchSize atomic.Int32
 				thirdAcquired := make(chan struct{}, 1)
 
 				loads := []GenerationLoad{
 					{
-						// Peer weight = 150 + 960 + 240 = 1,350 (synthetic single-file Program:
-						// reconcile uses max(loadedWeightFiles=1, TargetCount=960) = 960).
+						// Peer weight = 150 + 960 + 240 = 1,350.
 						TargetCount:   960,
 						RootFileCount: 960,
 						CheckerCount:  4,
@@ -3732,7 +3734,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 						},
 					},
 					{
-						// Pre-downgrade weight = 150 + 140 = 290 (> 275 in LPT order, and
+						// Pre-downgrade weight = 150 + 140 = 290 (> 241 in LPT order, and
 						// 1,350 + 290 = 1,640 <= 1,650 so Peer + Plugin start ahead of Third).
 						TargetCount:   initialPluginFiles,
 						RootFileCount: 140,
@@ -3747,7 +3749,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 											{
 												Name: "native/plugin_unit",
 												Run: func(rule.RuleContext) rule.RuleListeners {
-													if sf.FileName() == holdTarget {
+													if sf.FileName() == pausedPath {
 														markPluginNative()
 														<-releasePluginNative
 													}
@@ -3759,7 +3761,17 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 										}
 									},
 								},
-								Plugin: &PluginGeneration{},
+								Plugin: &PluginGeneration{
+									// Isolate pausedPath into its own 1-file request in both runs so
+									// all 119 preceding files have completely returned while the exact
+									// same single-file request remains paused in the plugin host.
+									ConfigForFile: func(filePath string) EslintPluginFileConfig {
+										if filePath == pausedPath {
+											return EslintPluginFileConfig{ConfigKey: "paused-one"}
+										}
+										return EslintPluginFileConfig{ConfigKey: "completed-bulk"}
+									},
+								},
 								Target: TargetProjection{
 									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
 								},
@@ -3767,10 +3779,11 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 						},
 					},
 					{
-						// Waiting project weight = 150 + 125 = 275 (> 1,650 - 1,410 = 240,
-						// but <= 1,650 - 1,350 = 300 if active plugin had 0 weight!).
+						// Exact 60-unit boundary check: weight = 150 + 91 = 241.
+						// - With 60-unit active plugin weight: 1,350 + 60 + 241 = 1,651 > 1,650 (blocked!).
+						// - With <= 59 units: 1,350 + 59 + 241 = 1,650 <= 1,650 (would start!).
 						TargetCount:   1,
-						RootFileCount: 125,
+						RootFileCount: 91,
 						CheckerCount:  1,
 						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 							thirdAcquired <- struct{}{}
@@ -3801,8 +3814,11 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 								Demand:           ArtifactDemand{SourceFiles: false},
 							},
 							EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
-								if dispatched.Add(int32(len(req.Files))) >= int32(initialPluginFiles) {
-									<-releaseLastPluginReply
+								if len(req.Files) == 1 && req.Files[0].Path == pausedPath {
+									pausedBatchSize.Store(int32(len(req.Files)))
+									<-releasePausedReply
+								} else {
+									completedBeforePause.Add(int32(len(req.Files)))
 								}
 								res := make([]EslintPluginFileResult, len(req.Files))
 								for i := range req.Files {
@@ -3818,6 +3834,12 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 				<-peerEnteredNative
 				<-pluginEnteredNative
 				synctest.Wait()
+				if got := completedBeforePause.Load(); got != int32(initialPluginFiles-1) {
+					t.Fatalf("initialPluginFiles=%d: completedBeforePause = %d, want %d", initialPluginFiles, got, initialPluginFiles-1)
+				}
+				if got := pausedBatchSize.Load(); got != 1 {
+					t.Fatalf("initialPluginFiles=%d: pausedBatchSize = %d, want 1", initialPluginFiles, got)
+				}
 
 				unblockPluginNative()
 				synctest.Wait()
@@ -3826,16 +3848,16 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 				}
 				select {
 				case <-thirdAcquired:
-					t.Fatalf("initialPluginFiles=%d: 275-unit waiting project started before active plugin reply (active plugin lost its 60-unit reservation)", initialPluginFiles)
+					t.Fatalf("initialPluginFiles=%d: 241-unit waiting project started before reply (active plugin weight < 60)", initialPluginFiles)
 				default:
 				}
 
-				unblockLastPluginReply()
+				unblockPausedReply()
 				synctest.Wait()
 				select {
 				case <-thirdAcquired:
 				default:
-					t.Fatalf("initialPluginFiles=%d: 275-unit waiting project did not start after active plugin completed", initialPluginFiles)
+					t.Fatalf("initialPluginFiles=%d: 241-unit waiting project did not start after active plugin completed", initialPluginFiles)
 				}
 
 				unblockPeerNative()
@@ -3846,17 +3868,22 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 		}
 	})
 
-	t.Run("256 syntax queries reparse ASTs in live syntax session and raise reservation to 128 units until reply", func(t *testing.T) {
-		previous := runtime.GOMAXPROCS(8)
+	t.Run("syntax projection queries charge 128 units both during native lint and alongside encoded SourceFiles output", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(12)
 		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 
 		peerDir := tspath.NormalizePath(t.TempDir())
+		peer0Dir := tspath.NormalizePath(t.TempDir())
 		pluginDir := tspath.NormalizePath(t.TempDir())
 		thirdDir := tspath.NormalizePath(t.TempDir())
 
 		cpPeer, peerPaths, err := createInMemoryCompilerProgramAt(peerDir, map[string]string{"peer.ts": "export const p = 1;"}, nil)
 		if err != nil {
 			t.Fatalf("cpPeer: %v", err)
+		}
+		cpPeer0, peer0Paths, err := createInMemoryCompilerProgramAt(peer0Dir, map[string]string{"peer0.ts": "export const p0 = 1;"}, nil)
+		if err != nil {
+			t.Fatalf("cpPeer0: %v", err)
 		}
 		const queryFiles = 256
 		pluginFiles := make(map[string]string, queryFiles)
@@ -3876,15 +3903,253 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 			t.Fatalf("cpThird: %v", err)
 		}
 
-		synctest.Test(t, func(t *testing.T) {
-			peerEnteredNative := make(chan struct{})
-			markPeerNative := sync.OnceFunc(func() { close(peerEnteredNative) })
-			pluginEnteredNative := make(chan struct{})
-			markPluginNative := sync.OnceFunc(func() { close(pluginEnteredNative) })
+		// Part 1: While native lint is STILL running on the 256-file checker-free unit
+		// (128 units), 256 AST projection queries allocate 256 separate trees (+128 units)
+		// immediately. When a peer finishes leaving 1,220 + 128 = 1,348 base units:
+		// - With 0 queries: 1,348 + 275 = 1,623 <= 1,650 (control starts!).
+		// - With 256 projection queries: 1,348 + 128 + 275 = 1,751 > 1,650 (stays queued!).
+		for _, issueQueries := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				peer0Entered := make(chan struct{})
+				markPeer0 := sync.OnceFunc(func() { close(peer0Entered) })
+				peer1Entered := make(chan struct{})
+				markPeer1 := sync.OnceFunc(func() { close(peer1Entered) })
+				pluginEntered := make(chan struct{})
+				markPlugin := sync.OnceFunc(func() { close(pluginEntered) })
 
-			releasePeerNative := make(chan struct{})
-			unblockPeerNative := sync.OnceFunc(func() { close(releasePeerNative) })
-			defer unblockPeerNative()
+				releasePeer0 := make(chan struct{})
+				unblockPeer0 := sync.OnceFunc(func() { close(releasePeer0) })
+				defer unblockPeer0()
+				releasePeer1 := make(chan struct{})
+				unblockPeer1 := sync.OnceFunc(func() { close(releasePeer1) })
+				defer unblockPeer1()
+				releasePluginNative := make(chan struct{})
+				unblockPluginNative := sync.OnceFunc(func() { close(releasePluginNative) })
+				defer unblockPluginNative()
+				releaseLastPluginReply := make(chan struct{})
+				unblockLastPluginReply := sync.OnceFunc(func() { close(releaseLastPluginReply) })
+				defer unblockLastPluginReply()
+
+				holdTarget := targets[0]
+				var dispatched atomic.Int32
+				waitingAcquired := make(chan struct{}, 1)
+
+				loads := []GenerationLoad{
+					{
+						// Peer 1 holds 150 + 860 + 240 = 1,250 units throughout.
+						TargetCount:   860,
+						RootFileCount: 860,
+						CheckerCount:  4,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         wrapTestPrograms(cpPeer),
+									TargetsByProgram: [][]string{{peerPaths["peer.ts"]}},
+									RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{{
+											Name: "native/peer1",
+											Run: func(rule.RuleContext) rule.RuleListeners {
+												markPeer1()
+												<-releasePeer1
+												return nil
+											},
+										}}
+									},
+								},
+								Target: TargetProjection{
+									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+								},
+							}, nil, nil
+						},
+					},
+					{
+						// Peer 0 holds 150 + 50 = 200 units initially (1,250 + 200 + 195 = 1,645 <= 1,650),
+						// then finishes AFTER Plugin has entered native lint and issued all 256 queries!
+						TargetCount:   50,
+						RootFileCount: 50,
+						CheckerCount:  1,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         wrapTestPrograms(cpPeer0),
+									TargetsByProgram: [][]string{{peer0Paths["peer0.ts"]}},
+									RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{{
+											Name: "native/peer0",
+											Run: func(rule.RuleContext) rule.RuleListeners {
+												markPeer0()
+												<-releasePeer0
+												return nil
+											},
+										}}
+									},
+								},
+								Target: TargetProjection{
+									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+								},
+							}, nil, nil
+						},
+					},
+					{
+						// Checker-free 256-file unit: pre-load 390/2 = 195 (< 200, > 190 in LPT order),
+						// reconciled to 256/2 = 128!
+						TargetCount:   queryFiles,
+						RootFileCount: 390,
+						CheckerCount:  0,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         wrapTestPrograms(cpPlugin),
+									TargetsByProgram: [][]string{targets},
+									RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{
+											{
+												Name: "native/plugin_hold",
+												Run: func(rule.RuleContext) rule.RuleListeners {
+													if sf.FileName() == holdTarget {
+														markPlugin()
+														<-releasePluginNative
+													}
+													return nil
+												},
+											},
+											{Name: "plugin/syntax_query", IsEslintPluginRule: true, Severity: rule.SeverityError},
+										}
+									},
+								},
+								Plugin: &PluginGeneration{},
+								Target: TargetProjection{
+									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+								},
+							}, nil, nil
+						},
+					},
+					{
+						// Waiting project: 150 + 40 = 190 (< 195 in LPT order).
+						TargetCount:   1,
+						RootFileCount: 40,
+						CheckerCount:  1,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							waitingAcquired <- struct{}{}
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         wrapTestPrograms(cpThird),
+									TargetsByProgram: [][]string{{thirdPaths["w.ts"]}},
+									RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{{Name: "native/w", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+									},
+								},
+								Target: TargetProjection{
+									ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+								},
+							}, nil, nil
+						},
+					},
+				}
+
+				done := make(chan error, 1)
+				go func() {
+					_, runErr := RunPipeline(
+						context.Background(),
+						NewLintRequest(
+							pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+							ObservationPolicy{
+								ProgramExecution: ProgramComplete,
+								Demand:           ArtifactDemand{SourceFiles: false},
+							},
+							EslintPluginDispatchFunc(func(ctx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+								if issueQueries {
+									for i := range req.Files {
+										ts := req.Files[i].TypeServices
+										if ts == nil {
+											return nil, errors.New("missing syntax-only TypeServices")
+										}
+										src := ts.Binding.SourceFileName
+										if _, qErr := QueryEslintPluginTypes(ctx, EslintPluginTypeRequest{
+											Session:    ts.Session,
+											Generation: ts.Binding.Generation,
+											Projection: &src,
+										}); qErr != nil {
+											return nil, qErr
+										}
+									}
+								}
+								if dispatched.Add(int32(len(req.Files))) >= queryFiles {
+									<-releaseLastPluginReply
+								}
+								res := make([]EslintPluginFileResult, len(req.Files))
+								for i := range req.Files {
+									res[i] = EslintPluginFileResult{FilePath: req.Files[i].Path}
+								}
+								return &EslintPluginLintResult{Results: res}, nil
+							}),
+						),
+					)
+					done <- runErr
+				}()
+
+				// Wait until all three (Peer 1, Peer 0, Plugin) have entered native lint
+				// AND all 256 projection queries have executed before Peer 0 finishes.
+				<-peer1Entered
+				<-peer0Entered
+				<-pluginEntered
+				synctest.Wait()
+				if got := dispatched.Load(); got != queryFiles {
+					t.Fatalf("issueQueries=%v: dispatched = %d, want %d", issueQueries, got, queryFiles)
+				}
+				select {
+				case <-waitingAcquired:
+					t.Fatalf("issueQueries=%v: waiting project started before Peer 0 finished", issueQueries)
+				default:
+				}
+
+				unblockPeer0()
+				synctest.Wait()
+				if issueQueries {
+					// 1,250 + 128 (native) + 128 (query cache) = 1,506; 1,506 + 190 = 1,696 > 1,650!
+					select {
+					case <-waitingAcquired:
+						t.Fatal("190-unit waiting project started while native lint + 256 cached query ASTs held 1,506 units")
+					default:
+					}
+				} else {
+					// Control: 1,250 + 128 + 0 = 1,378; 1,378 + 190 = 1,568 <= 1,650!
+					select {
+					case <-waitingAcquired:
+					default:
+						t.Fatal("zero-query control failed to admit 190-unit waiting project at 1,378 units")
+					}
+				}
+
+				unblockPluginNative()
+				unblockLastPluginReply()
+				unblockPeer1()
+				if runErr := <-done; runErr != nil {
+					t.Fatalf("issueQueries=%v: RunPipeline: %v", issueQueries, runErr)
+				}
+			})
+		}
+
+		// Part 2: After native lint finishes on a 256-file checker-free unit with
+		// Demand.SourceFiles=true, the 256 original response ASTs (128 units) AND
+		// the 256 separate query-session ASTs (128 units) are distinct allocations
+		// totaling 256 units (NOT clipped to 128 by the pre-downgrade allowance).
+		// With a 1,150-unit peer (1,150 + 256 = 1,406), a 275-unit waiting project
+		// (1,406 + 275 = 1,681 > 1,650) MUST wait until the plugin replies!
+		synctest.Test(t, func(t *testing.T) {
+			peerEntered := make(chan struct{})
+			markPeer := sync.OnceFunc(func() { close(peerEntered) })
+			peer0Entered := make(chan struct{})
+			markPeer0 := sync.OnceFunc(func() { close(peer0Entered) })
+			pluginEntered := make(chan struct{})
+			markPlugin := sync.OnceFunc(func() { close(pluginEntered) })
+
+			releasePeer := make(chan struct{})
+			unblockPeer := sync.OnceFunc(func() { close(releasePeer) })
+			defer unblockPeer()
+			releasePeer0 := make(chan struct{})
+			unblockPeer0 := sync.OnceFunc(func() { close(releasePeer0) })
+			defer unblockPeer0()
 			releasePluginNative := make(chan struct{})
 			unblockPluginNative := sync.OnceFunc(func() { close(releasePluginNative) })
 			defer unblockPluginNative()
@@ -3895,16 +4160,13 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 			holdTarget := targets[0]
 			var nativeDone atomic.Int32
 			var queriedFiles atomic.Int32
-			thirdAcquired := make(chan struct{}, 1)
+			waitingAcquired := make(chan struct{}, 1)
 
 			loads := []GenerationLoad{
 				{
-					// Peer reconciled weight = 150 + 890 + 240 = 1,280? Let's use
-					// TargetCount=1060, CheckerCount=4 -> 150 + 1060 + 240 = 1,450!
-					// Note pre-load LPT: P0=1,450, P1=150+40=190 (1,450+190=1,640 <= 1,650),
-					// P2=100 (CheckerCount=0, RootFileCount=200 -> 100).
-					TargetCount:   1060,
-					RootFileCount: 1060,
+					// Peer 1 weight = 150 + 760 + 240 = 1,150.
+					TargetCount:   760,
+					RootFileCount: 760,
 					CheckerCount:  4,
 					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 						return Generation{
@@ -3915,8 +4177,8 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 									return []rule.ConfiguredRule{{
 										Name: "native/peer",
 										Run: func(rule.RuleContext) rule.RuleListeners {
-											markPeerNative()
-											<-releasePeerNative
+											markPeer()
+											<-releasePeer
 											return nil
 										},
 									}}
@@ -3929,11 +4191,38 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 					},
 				},
 				{
-					// Pre-load estimate = 150 + 40 = 190 (1,450 + 190 = 1,640 <= 1,650),
-					// reconciled full weight = 150 + 256 = 406.
-					TargetCount:   1,
-					RootFileCount: 40,
+					// Peer 0 weight = 150 + 102 = 252 (1,150 + 252 + 248 = 1,650 <= 1,650),
+					// preventing Waiting (246) from starting before the 256 queries execute.
+					TargetCount:   102,
+					RootFileCount: 102,
 					CheckerCount:  1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         wrapTestPrograms(cpPeer0),
+								TargetsByProgram: [][]string{{peer0Paths["peer0.ts"]}},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{{
+										Name: "native/peer0_part2",
+										Run: func(rule.RuleContext) rule.RuleListeners {
+											markPeer0()
+											<-releasePeer0
+											return nil
+										},
+									}}
+								},
+							},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+				{
+					// Checker-free 256-file unit (pre-load 496/2 = 248 > 246 LPT, reconciled 128).
+					TargetCount:   queryFiles,
+					RootFileCount: 496,
+					CheckerCount:  0,
 					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 						return Generation{
 							Native: NativeGeneration{
@@ -3945,7 +4234,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 											Name: "native/plugin_unit",
 											Run: func(rule.RuleContext) rule.RuleListeners {
 												if sf.FileName() == holdTarget {
-													markPluginNative()
+													markPlugin()
 													<-releasePluginNative
 												}
 												nativeDone.Add(1)
@@ -3964,14 +4253,14 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 					},
 				},
 				{
-					// Weight = (200 + 1) / 2 = 100:
-					// - Without syntax-session reparse tracking (60 floor): 1,450 + 60 + 100 = 1,610 <= 1,650 (would start!).
-					// - With 256 reparsed ASTs (128 units): 1,450 + 128 + 100 = 1,678 > 1,650 (MUST wait!).
+					// Weight = 150 + 96 = 246:
+					// - Clipped bug (128): 1,150 + 128 + 246 = 1,524 <= 1,650 (would start!).
+					// - Independent response (128) + query cache (128) = 256: 1,150 + 256 + 246 = 1,652 > 1,650 (waits!).
 					TargetCount:   1,
-					RootFileCount: 200,
-					CheckerCount:  0,
+					RootFileCount: 96,
+					CheckerCount:  1,
 					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-						thirdAcquired <- struct{}{}
+						waitingAcquired <- struct{}{}
 						return Generation{
 							Native: NativeGeneration{
 								Programs:         wrapTestPrograms(cpThird),
@@ -3996,20 +4285,19 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 						pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
 						ObservationPolicy{
 							ProgramExecution: ProgramComplete,
-							Demand:           ArtifactDemand{SourceFiles: false},
+							Demand:           ArtifactDemand{SourceFiles: true},
 						},
 						EslintPluginDispatchFunc(func(ctx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
 							for i := range req.Files {
 								ts := req.Files[i].TypeServices
 								if ts == nil {
-									return nil, errors.New("missing syntax-only TypeServices on plugin request")
+									return nil, errors.New("missing syntax-only TypeServices")
 								}
 								src := ts.Binding.SourceFileName
 								if _, qErr := QueryEslintPluginTypes(ctx, EslintPluginTypeRequest{
-									Session:      ts.Session,
-									Generation:   ts.Binding.Generation,
-									Source:       &src,
-									MetadataOnly: true,
+									Session:    ts.Session,
+									Generation: ts.Binding.Generation,
+									Projection: &src,
 								}); qErr != nil {
 									return nil, qErr
 								}
@@ -4028,33 +4316,35 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 				done <- runErr
 			}()
 
-			<-peerEnteredNative
-			<-pluginEnteredNative
+			<-peerEntered
+			<-peer0Entered
+			<-pluginEntered
 			synctest.Wait()
 			if got := queriedFiles.Load(); got != queryFiles {
-				t.Fatalf("queriedFiles = %d, want %d before releasing native lint", got, queryFiles)
+				t.Fatalf("queriedFiles = %d, want %d", got, queryFiles)
 			}
 
 			unblockPluginNative()
+			unblockPeer0()
 			synctest.Wait()
 			if got := nativeDone.Load(); got != queryFiles {
 				t.Fatalf("nativeDone = %d, want %d", got, queryFiles)
 			}
 			select {
-			case <-thirdAcquired:
-				t.Fatal("100-unit waiting project bypassed 128-unit reparsed syntax-session weight")
+			case <-waitingAcquired:
+				t.Fatal("246-unit waiting project started while 128 response units + 128 query-cache units were both live")
 			default:
 			}
 
 			unblockLastPluginReply()
 			synctest.Wait()
 			select {
-			case <-thirdAcquired:
+			case <-waitingAcquired:
 			default:
-				t.Fatal("100-unit waiting project did not start after syntax session closed")
+				t.Fatal("246-unit waiting project did not start after query cache and response finished")
 			}
 
-			unblockPeerNative()
+			unblockPeer()
 			if runErr := <-done; runErr != nil {
 				t.Fatalf("RunPipeline: %v", runErr)
 			}

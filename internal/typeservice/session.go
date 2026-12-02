@@ -416,7 +416,12 @@ func (s *Session) extraSource(name string) *ast.SourceFile {
 // SetOnSyntaxParse installs an observer invoked the first time each syntax-only
 // session entry parses and caches its detached SourceFile AST.
 func (s *Session) SetOnSyntaxParse(onParse func()) {
-	if s == nil || !s.syntaxOnly || s.syntax == nil {
+	if s == nil {
+		return
+	}
+	s.lifeMu.RLock()
+	defer s.lifeMu.RUnlock()
+	if s.closed || !s.syntaxOnly || s.syntax == nil {
 		return
 	}
 	if onParse == nil {

@@ -372,7 +372,10 @@ func executeConcurrentObservation(
 			reservation.beginPluginInputs(pluginTask.inputs)
 			pluginTask.onSourcesReleased = reservation.releasePluginInputASTs
 			for _, lease := range pluginTask.types {
-				lease.setOnSyntaxParse(reservation.recordSyntaxSessionParse)
+				lease.setSyntaxSessionHooks(
+					reservation.recordSyntaxSessionParse,
+					reservation.releaseSyntaxSession,
+				)
 			}
 		}
 		pluginCtx, cancel := context.WithCancel(ctx)

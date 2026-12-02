@@ -106,14 +106,19 @@ var pluginTypeSessions = struct {
 // pluginTypeLease contains opaque registry identities, never detached compiler
 // pointers. Closing it cancels pending reads before releasing the producer.
 type pluginTypeLease struct {
-	once      sync.Once
-	ids       []string
-	syntaxIDs []string
-	release   ReleaseFunc
+	once           sync.Once
+	ids            []string
+	syntaxIDs      []string
+	release        ReleaseFunc
+	onSyntaxClosed func()
 }
 
-func (l *pluginTypeLease) setOnSyntaxParse(onParse func()) {
-	if l == nil || onParse == nil || len(l.syntaxIDs) == 0 {
+func (l *pluginTypeLease) setSyntaxSessionHooks(onParse func(), onClose func()) {
+	if l == nil || len(l.syntaxIDs) == 0 || (onParse == nil && onClose == nil) {
+		return
+	}
+	l.onSyntaxClosed = onClose
+	if onParse == nil {
 		return
 	}
 	for _, id := range l.syntaxIDs {
@@ -139,8 +144,13 @@ func (l *pluginTypeLease) close() {
 	l.once.Do(func() {
 		release := l.release
 		l.release = nil
+		onSyntaxClosed := l.onSyntaxClosed
+		l.onSyntaxClosed = nil
 		if release != nil {
 			defer release()
+		}
+		if onSyntaxClosed != nil {
+			defer onSyntaxClosed()
 		}
 		for _, id := range slices.Concat(l.ids, l.syntaxIDs) {
 			pluginTypeSessions.Lock()
