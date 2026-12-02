@@ -61,71 +61,6 @@ var fallbackVisitorKeyTypes = map[string]bool{
 	"TSJSDocNonNullableType": true,
 }
 
-func unwrapTSExpr(node *ast.Node) *ast.Node {
-	for node != nil {
-		switch node.Kind {
-		case ast.KindParenthesizedExpression:
-			node = node.AsParenthesizedExpression().Expression
-		case ast.KindAsExpression:
-			node = node.AsAsExpression().Expression
-		case ast.KindSatisfiesExpression:
-			node = node.AsSatisfiesExpression().Expression
-		default:
-			return node
-		}
-	}
-	return nil
-}
-
-func parseNodeFallbackChildKeys(t *testing.T, text string) map[string][]string {
-	t.Helper()
-	file := source("/frame-schema.ts", text)
-	for _, stmt := range file.Statements.Nodes {
-		if stmt.Kind != ast.KindVariableStatement {
-			continue
-		}
-		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-			if decl.Name() == nil || decl.Name().Kind != ast.KindIdentifier || decl.Name().Text() != "FRAME_FALLBACK_CHILD_KEYS" {
-				continue
-			}
-			init := unwrapTSExpr(decl.Initializer())
-			if init == nil || init.Kind != ast.KindObjectLiteralExpression {
-				t.Fatal("FRAME_FALLBACK_CHILD_KEYS is not an object literal")
-			}
-			fallback := make(map[string][]string)
-			for _, prop := range init.AsObjectLiteralExpression().Properties.Nodes {
-				if prop.Kind != ast.KindPropertyAssignment {
-					t.Fatalf("unexpected FRAME_FALLBACK_CHILD_KEYS entry kind %s", prop.Kind)
-				}
-				pa := prop.AsPropertyAssignment()
-				nameNode := pa.Name()
-				if nameNode == nil || (nameNode.Kind != ast.KindIdentifier && nameNode.Kind != ast.KindStringLiteral) {
-					t.Fatalf("unexpected FRAME_FALLBACK_CHILD_KEYS key kind %v", nameNode)
-				}
-				name := nameNode.Text()
-				if _, dup := fallback[name]; dup {
-					t.Fatalf("duplicate FRAME_FALLBACK_CHILD_KEYS entry %s", name)
-				}
-				arr := unwrapTSExpr(pa.Initializer)
-				if arr == nil || arr.Kind != ast.KindArrayLiteralExpression {
-					t.Fatalf("FRAME_FALLBACK_CHILD_KEYS.%s is not an array literal", name)
-				}
-				keys := []string{}
-				for _, elem := range arr.AsArrayLiteralExpression().Elements.Nodes {
-					if elem.Kind != ast.KindStringLiteral {
-						t.Fatalf("FRAME_FALLBACK_CHILD_KEYS.%s element has kind %s", name, elem.Kind)
-					}
-					keys = append(keys, elem.Text())
-				}
-				fallback[name] = keys
-			}
-			return fallback
-		}
-	}
-	t.Fatal("missing Node fallback child keys")
-	return nil
-}
-
 func TestSchemaMatchesNodeDecoder(t *testing.T) {
 	data, err := os.ReadFile("../../../../packages/rslint/src/languages/js/frame-schema.ts")
 	if err != nil {
@@ -157,27 +92,6 @@ func TestSchemaMatchesNodeDecoder(t *testing.T) {
 		if name != schema.name || !reflect.DeepEqual(fields, schema.fields) {
 			t.Fatalf("schema %d drifted: %s %v", index, name, fields)
 		}
-	}
-
-	// Types without canonical visitor keys decode with the Node fallback table.
-	for name := range fallbackVisitorKeyTypes {
-		if _, ok := typeIDs[name]; !ok {
-			t.Fatalf("fallbackVisitorKeyTypes names unknown schema %s", name)
-		}
-	}
-	fallback := parseNodeFallbackChildKeys(t, string(data))
-	for _, schema := range schemas {
-		keys, ok := fallback[schema.name]
-		if ok != fallbackVisitorKeyTypes[schema.name] {
-			t.Fatalf("%s fallback child keys: Node %v, Go %v", schema.name, ok, fallbackVisitorKeyTypes[schema.name])
-		}
-		if ok && !slices.Equal(keys, schema.visitorKeys) {
-			t.Fatalf("%s fallback child keys: Node %v, Go %v", schema.name, keys, schema.visitorKeys)
-		}
-		delete(fallback, schema.name)
-	}
-	if len(fallback) != 0 {
-		t.Fatalf("Node fallback child keys name unknown schemas: %v", fallback)
 	}
 }
 
