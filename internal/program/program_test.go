@@ -1263,20 +1263,31 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 		}
 	})
 
-	t.Run("matches declaration roots by resolved source identity across case folding and extensionless roots", func(t *testing.T) {
-		baseFS := &caseInsensitiveTestFS{
-			FS: bundled.WrapFS(osvfs.FS()),
-			files: map[string]string{
-				"/virtual-ci/entry.ts":      `import "./types"; export const x = 1;`,
-				"/virtual-ci/types.d.ts":    "export declare const y: number;",
-				"/virtual-ci/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["entry.ts","Types.d.ts"]}`,
-			},
-		}
+	t.Run("matches declaration roots by resolved source identity across case folding, extensionless roots, and project-reference redirects", func(t *testing.T) {
+		ciOverlay := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			"/virtual-ci/entry.ts":      `import "./types"; export const x = 1;`,
+			"/virtual-ci/Types.d.ts":    "export declare const y: number;",
+			"/virtual-ci/types.d.ts":    "export declare const y: number;",
+			"/virtual-ci/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["entry.ts","Types.d.ts"]}`,
+		})
+		baseFS := &caseInsensitiveTestFS{FS: ciOverlay}
 		cp, err := utils.CreateProgram(false, baseFS, "/virtual-ci", "tsconfig.json", utils.CreateCompilerHost("/virtual-ci", baseFS))
 		if err != nil {
 			t.Fatalf("CreateProgram case-folded root: %v", err)
 		}
 		prog := lintprogram.NewFromCompiler(cp)
+		entrySF := prog.GetSourceFile("/virtual-ci/entry.ts")
+		if entrySF == nil || len(entrySF.Imports()) != 1 {
+			t.Fatalf("missing /virtual-ci/entry.ts or its import: %v", entrySF)
+		}
+		resolvedTypes := prog.GetResolvedModuleFromModuleSpecifier(entrySF, entrySF.Imports()[0])
+		if resolvedTypes == nil || resolvedTypes.ResolvedFileName != "/virtual-ci/types.d.ts" {
+			t.Fatalf("expected ./types import to resolve to lowercase /virtual-ci/types.d.ts, got %+v", resolvedTypes)
+		}
+		typesSF := prog.GetSourceFile("/virtual-ci/types.d.ts")
+		if typesSF == nil || typesSF.FileName() != "/virtual-ci/types.d.ts" {
+			t.Fatalf("expected loaded declaration SourceFile to carry lowercase FileName, got %v", typesSF)
+		}
 		if got := len(prog.FirstPartySourceFiles()); got != 2 {
 			t.Fatalf("case-folded root len(FirstPartySourceFiles()) = %d, want 2 (entry.ts + Types.d.ts)", got)
 		}
@@ -1292,6 +1303,25 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 		progExtensionless := lintprogram.NewFromCompiler(cpExtensionless)
 		if got := len(progExtensionless.FirstPartySourceFiles()); got != 1 {
 			t.Fatalf("extensionless root len(FirstPartySourceFiles()) = %d, want 1 (Types.d.ts)", got)
+		}
+
+		redirectFS := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			"/virtual-ref/lib/tsconfig.json":   `{"compilerOptions":{"composite":true,"noLib":true,"rootDir":"src","outDir":"dist"},"files":["src/model.ts"]}`,
+			"/virtual-ref/lib/src/model.ts":    "export interface Model { id: string }",
+			"/virtual-ref/lib/dist/model.d.ts": "export interface Model { id: string }\n",
+			"/virtual-ref/app/tsconfig.json":   `{"compilerOptions":{"noLib":true},"files":["entry.ts","../lib/src/model.ts"],"references":[{"path":"../lib"}]}`,
+			"/virtual-ref/app/entry.ts":        "export const ok = 1;\n",
+		})
+		cpRedirect, err := utils.CreateProgram(false, redirectFS, "/virtual-ref/app", "tsconfig.json", utils.CreateCompilerHost("/virtual-ref/app", redirectFS))
+		if err != nil {
+			t.Fatalf("CreateProgram project-reference redirect: %v", err)
+		}
+		progRedirect := lintprogram.NewFromCompiler(cpRedirect)
+		if redirected := progRedirect.GetSourceFile("/virtual-ref/lib/dist/model.d.ts"); redirected == nil {
+			t.Fatal("expected explicit ../lib/src/model.ts root to redirect to /virtual-ref/lib/dist/model.d.ts")
+		}
+		if got := len(progRedirect.FirstPartySourceFiles()); got != 2 {
+			t.Fatalf("redirected root len(FirstPartySourceFiles()) = %d, want 2 (entry.ts + redirected model.d.ts)", got)
 		}
 	})
 
@@ -1388,21 +1418,6 @@ func BenchmarkNonDefaultLibrarySourceFileCount(b *testing.B) {
 
 type caseInsensitiveTestFS struct {
 	vfs.FS
-	files map[string]string
 }
 
 func (f *caseInsensitiveTestFS) UseCaseSensitiveFileNames() bool { return false }
-
-func (f *caseInsensitiveTestFS) FileExists(path string) bool {
-	if _, ok := f.files[strings.ToLower(tspath.NormalizePath(path))]; ok {
-		return true
-	}
-	return f.FS.FileExists(path)
-}
-
-func (f *caseInsensitiveTestFS) ReadFile(path string) (string, bool) {
-	if content, ok := f.files[strings.ToLower(tspath.NormalizePath(path))]; ok {
-		return content, true
-	}
-	return f.FS.ReadFile(path)
-}

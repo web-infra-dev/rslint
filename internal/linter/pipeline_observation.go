@@ -42,7 +42,6 @@ type preparedObservation struct {
 	targetSyntaxBlocked   bool
 	hasLoadedPrograms     bool
 	loadedWeightFiles     int
-	actualWeight          int
 	loadedASTs            []*ast.SourceFile
 	programRootIdentities []string
 }
@@ -398,13 +397,23 @@ func executeConcurrentObservation(
 	}
 	if pluginCh != nil {
 		if nativeErr == nil && canDowngradeAfterNative {
-			retainedASTs := len(pluginTask.inputs)
-			if retainResultASTs {
-				retainedASTs = max(retainedASTs, len(execution.native.files))
+			var retainedFiles []*ast.SourceFile
+			if retainResultASTs && len(execution.native.files) > 0 {
+				seen := make(map[*ast.SourceFile]struct{}, len(execution.native.files))
+				retainedFiles = make([]*ast.SourceFile, 0, len(execution.native.files))
+				for i := range execution.native.files {
+					if sf := execution.native.files[i].SourceFile; sf != nil {
+						if _, dup := seen[sf]; !dup {
+							seen[sf] = struct{}{}
+							retainedFiles = append(retainedFiles, sf)
+						}
+					}
+				}
 			}
-			reservation.downgradeAfterNative(
+			reservation.downgradeAfterNativeWithRetainedASTs(
 				1,
-				estimateProgramMemoryWeight(false, 0, retainedASTs, 0),
+				estimateProgramMemoryWeight(false, 0, len(pluginTask.inputs), 0),
+				retainedFiles,
 			)
 		}
 		outcome := <-pluginCh

@@ -305,19 +305,26 @@ type scheduledProgramTask struct {
 // a Program can construct or create checkers. One dispatcher schedules pending
 // units in LPT (heaviest-first) order with bounded non-blocking backfill;
 // workers only notify it, so Program goroutines stay bounded without waiter queues.
+type liveASTRefs struct {
+	program  int32
+	retained int32
+}
+
 type programAdmission struct {
-	mu             sync.Mutex
-	changed        chan struct{}
-	limit          int
-	maxPrograms    int
-	maxBuilding    int
-	memBudget      int
-	shards         int
-	programs       int
-	building       int
-	activeUnits    int
-	privateMemUsed int
-	liveASTCounts  map[*ast.SourceFile]int
+	mu               sync.Mutex
+	changed          chan struct{}
+	limit            int
+	maxPrograms      int
+	maxBuilding      int
+	memBudget        int
+	shards           int
+	programs         int
+	building         int
+	activeUnits      int
+	privateMemUsed   int
+	programASTCount  int
+	retainedASTCount int
+	liveASTs         map[*ast.SourceFile]liveASTRefs
 }
 
 type programReservation struct {
@@ -325,13 +332,74 @@ type programReservation struct {
 	remaining    int               // protected by admission.mu
 	retained     int               // minimum capacity until close, protected by admission.mu
 	memWeight    int               // private weight excluding shared AST pool, protected by admission.mu
-	ownedASTs    []*ast.SourceFile // live first-party ASTs while Program is held, protected by admission.mu
+	programASTs  []*ast.SourceFile // live first-party ASTs while Program is held, protected by admission.mu
+	retainedASTs []*ast.SourceFile // post-native result ASTs retained during plugin tail, protected by admission.mu
 	holdsProgram bool              // protected by admission.mu
 	building     bool              // protected by admission.mu
 }
 
 func (a *programAdmission) memUsedLocked() int {
-	return a.privateMemUsed + (7*len(a.liveASTCounts))/8
+	return a.privateMemUsed + (7*a.programASTCount)/8 + (a.retainedASTCount+1)/2
+}
+
+func (a *programAdmission) addProgramASTLocked(sf *ast.SourceFile) {
+	if a.liveASTs == nil {
+		a.liveASTs = make(map[*ast.SourceFile]liveASTRefs)
+	}
+	refs := a.liveASTs[sf]
+	if refs.program == 0 {
+		if refs.retained > 0 {
+			a.retainedASTCount--
+		}
+		a.programASTCount++
+	}
+	refs.program++
+	a.liveASTs[sf] = refs
+}
+
+func (a *programAdmission) removeProgramASTLocked(sf *ast.SourceFile) {
+	refs, ok := a.liveASTs[sf]
+	if !ok || refs.program <= 0 {
+		return
+	}
+	refs.program--
+	if refs.program == 0 {
+		a.programASTCount--
+		if refs.retained > 0 {
+			a.retainedASTCount++
+			a.liveASTs[sf] = refs
+			return
+		}
+		delete(a.liveASTs, sf)
+		return
+	}
+	a.liveASTs[sf] = refs
+}
+
+func (a *programAdmission) addRetainedASTLocked(sf *ast.SourceFile) {
+	if a.liveASTs == nil {
+		a.liveASTs = make(map[*ast.SourceFile]liveASTRefs)
+	}
+	refs := a.liveASTs[sf]
+	if refs.program == 0 && refs.retained == 0 {
+		a.retainedASTCount++
+	}
+	refs.retained++
+	a.liveASTs[sf] = refs
+}
+
+func (a *programAdmission) removeRetainedASTLocked(sf *ast.SourceFile) {
+	refs, ok := a.liveASTs[sf]
+	if !ok || refs.retained <= 0 {
+		return
+	}
+	refs.retained--
+	if refs.retained == 0 && refs.program == 0 {
+		a.retainedASTCount--
+		delete(a.liveASTs, sf)
+		return
+	}
+	a.liveASTs[sf] = refs
 }
 
 func newProgramAdmission(limit int, maxPrograms int, memBudget int) *programAdmission {
@@ -592,20 +660,28 @@ func (r *programReservation) retainUntilClose(work int) {
 	}
 }
 
-func (r *programReservation) releaseOwnedASTsLocked() {
-	if len(r.ownedASTs) == 0 {
+func (r *programReservation) releaseProgramASTsLocked() {
+	if len(r.programASTs) == 0 {
 		return
 	}
 	a := r.admission
-	for _, sf := range r.ownedASTs {
-		if count := a.liveASTCounts[sf]; count <= 1 {
-			delete(a.liveASTCounts, sf)
-		} else {
-			a.liveASTCounts[sf] = count - 1
-		}
+	for _, sf := range r.programASTs {
+		a.removeProgramASTLocked(sf)
 	}
-	clear(r.ownedASTs)
-	r.ownedASTs = nil
+	clear(r.programASTs)
+	r.programASTs = nil
+}
+
+func (r *programReservation) releaseRetainedASTsLocked() {
+	if len(r.retainedASTs) == 0 {
+		return
+	}
+	a := r.admission
+	for _, sf := range r.retainedASTs {
+		a.removeRetainedASTLocked(sf)
+	}
+	clear(r.retainedASTs)
+	r.retainedASTs = nil
 }
 
 // finishBuild releases the reservation's in-flight Acquire build slot and
@@ -637,16 +713,13 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 		woke = true
 	}
 	if r.holdsProgram {
-		r.releaseOwnedASTsLocked()
+		r.releaseProgramASTsLocked()
 		poolShare := 0
 		if len(asts) > 0 {
-			if a.liveASTCounts == nil {
-				a.liveASTCounts = make(map[*ast.SourceFile]int, len(asts))
-			}
 			for _, sf := range asts {
-				a.liveASTCounts[sf]++
+				a.addProgramASTLocked(sf)
 			}
-			r.ownedASTs = asts
+			r.programASTs = asts
 			poolShare = (7 * len(asts)) / 8
 		}
 		privateWeight := max(0, actualFullWeight-poolShare)
@@ -667,6 +740,14 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 // session whose full multi-checker Program weight remains accounted) in flight
 // under activeUnits and memBudget bounds.
 func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWeight int) {
+	r.downgradeAfterNativeWithRetainedASTs(retainedShards, retainedWeight, nil)
+}
+
+func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
+	retainedShards int,
+	retainedWeight int,
+	retainedASTs []*ast.SourceFile,
+) {
 	if r == nil {
 		return
 	}
@@ -687,12 +768,20 @@ func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWe
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
-	prevFullWeight := r.memWeight + (7*len(r.ownedASTs))/8
+	prevFullWeight := r.memWeight + (7*len(r.programASTs))/8
 	if !retainProgramASTs {
-		r.releaseOwnedASTsLocked()
-		retainedWeight = max(0, min(retainedWeight, prevFullWeight))
-		a.privateMemUsed += retainedWeight - r.memWeight
-		r.memWeight = retainedWeight
+		r.releaseRetainedASTsLocked()
+		if len(retainedASTs) > 0 {
+			for _, sf := range retainedASTs {
+				a.addRetainedASTLocked(sf)
+			}
+			r.retainedASTs = retainedASTs
+		}
+		r.releaseProgramASTsLocked()
+		soloRetainedPool := (len(retainedASTs) + 1) / 2
+		privateRetained := max(0, min(retainedWeight, prevFullWeight)-soloRetainedPool)
+		a.privateMemUsed += privateRetained - r.memWeight
+		r.memWeight = privateRetained
 	}
 	a.notify()
 }
@@ -706,7 +795,8 @@ func (r *programReservation) close() {
 	defer a.mu.Unlock()
 	a.shards -= r.remaining
 	a.privateMemUsed -= r.memWeight
-	r.releaseOwnedASTsLocked()
+	r.releaseProgramASTsLocked()
+	r.releaseRetainedASTsLocked()
 	if r.building {
 		r.building = false
 		a.building--

@@ -125,7 +125,6 @@ func executeObservation(
 			prepared.loadedASTs = nil
 			if reservation == nil {
 				weights[i] = actualWeight
-				prepared.actualWeight = actualWeight
 				prepared.loadedASTs = ownedASTs
 			} else {
 				reservation.finishBuildWithASTs(actualWeight, ownedASTs)
@@ -185,7 +184,7 @@ func executeObservation(
 			prepared[i] = preparedObservation{}
 			work.reservation = reservation
 			if reservation != nil {
-				reservation.finishBuildWithASTs(work.actualWeight, work.loadedASTs)
+				reservation.finishBuildWithASTs(weights[i], work.loadedASTs)
 			} else {
 				clear(work.loadedASTs)
 			}

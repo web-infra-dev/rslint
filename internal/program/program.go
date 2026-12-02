@@ -468,12 +468,12 @@ func (p *Program) FirstPartySourceFiles() []*ast.SourceFile {
 func (p *Program) resolveRootSourceFile(root string, extraExtensions []string) *ast.SourceFile {
 	absPath := tspath.GetNormalizedAbsolutePath(root, p.CurrentDirectory())
 	if tspath.HasExtension(absPath) {
-		return p.GetSourceFile(absPath)
+		return p.GetSourceFileForResolvedModule(absPath)
 	}
 	options := p.Options()
 	if options != nil && options.AllowNonTsExtensions.IsTrue() {
 		if p.FileExists(absPath) {
-			return p.GetSourceFile(absPath)
+			return p.GetSourceFileForResolvedModule(absPath)
 		}
 		return nil
 	}
@@ -482,11 +482,11 @@ func (p *Program) resolveRootSourceFile(root string, extraExtensions []string) *
 		for _, ext := range supported[0] {
 			candidate := absPath + ext
 			if p.FileExists(candidate) {
-				return p.GetSourceFile(candidate)
+				return p.GetSourceFileForResolvedModule(candidate)
 			}
 		}
 	}
-	return p.GetSourceFile(absPath)
+	return p.GetSourceFileForResolvedModule(absPath)
 }
 
 func (p *Program) IsSourceFileFromExternalLibrary(file *ast.SourceFile) bool {
