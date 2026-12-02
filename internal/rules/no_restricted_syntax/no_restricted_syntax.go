@@ -464,7 +464,7 @@ func buildRulePlan(options []any) *rulePlan {
 		}
 	}
 
-	if !hasAny {
+	if !hasAny || (!eager && len(triggerKinds) == 0) {
 		return emptyRulePlan
 	}
 

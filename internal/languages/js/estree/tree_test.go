@@ -12,12 +12,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestWithTreeBasicsRangesAndCleanup(t *testing.T) {
@@ -105,9 +107,10 @@ func TestWithTreePanicAndErrorCleanup(t *testing.T) {
 		t.Fatal("expected error for invalid sourceType")
 	}
 
-	// Resilient treeMode: unsupported or invalid-type constructs (JSDoc types,
-	// import(Name), malformed literals/headers) must degrade locally rather than
-	// aborting the file and silencing diagnostics on later statements.
+	// Resilient treeMode: unsupported or invalid-type constructs (JSDoc types the
+	// native walker skips, import(null), malformed literals/headers) must
+	// degrade locally rather than aborting the file and silencing diagnostics on
+	// later statements.
 	sourceField, _ := FieldIDByName("source")
 	for _, tc := range []struct {
 		name      string
@@ -195,18 +198,13 @@ func TestWithTreePanicAndErrorCleanup(t *testing.T) {
 		}
 	}
 
-	// Wire-mode Build() remains strict on unsupported/malformed syntax and non-LiteralType import().
+	// Wire-mode Build() remains strict on malformed syntax.
 	for _, tc := range []struct {
 		name string
 		code string
 	}{
-		{"/wire_jsdoc_nullable.ts", "type T = ?number;"},
 		{"/wire_leading_zero_bigint.ts", "const x = 0_10n;"},
 		{"/wire_bad_bigint.ts", "const x = 0xn;"},
-		{"/wire_import_name.ts", "type Name = 'pkg'; type T = import(Name);"},
-		{"/wire_import_paren_name.ts", "type Name = 'pkg'; type T = import((Name)).Foo;"},
-		{"/wire_import_template.ts", "type T = import(`a${string}b`); const after = 1; // comment"},
-		{"/wire_import_paren_template.ts", "type T = import((`a${string}b`)).Foo; const after = 1;"},
 		{"/wire_import_empty_opts.ts", `type T = import(("./m"), { });`},
 		{"/wire_import_comma_opts.ts", `type T = import("./m", { , });`},
 		{"/wire_import_colon_opts.ts", `type T = import("./m", { : { type: "json" } });`},
@@ -303,30 +301,36 @@ func TestWithTreePanicAndErrorCleanup(t *testing.T) {
 		t.Fatalf("WithTree(jsdoc_directive.js) failed: %v", err)
 	}
 
-	// Degraded type annotation must not stretch Identifier.end past the identifier token.
+	// An omitted (JavaScript) or degraded (tree-mode JSDoc type) annotation must
+	// not stretch Identifier.end past the identifier token.
 	varAnnCode := "let x: ?number;"
-	if err := builder.WithTree(source("/degraded_ann.ts", varAnnCode), TreeOptions{SourceType: "module"}, func(tree *Tree) {
-		found := false
-		var walk func(NodeID)
-		walk = func(id NodeID) {
-			if tree.Type(id) == typeIdentifier && tree.Field(id, nameField).Str == "x" {
-				r := tree.Range(id)
-				if got := varAnnCode[r.Pos():r.End()]; got != "x" {
-					t.Fatalf("degraded annotation stretched Identifier range to %q, want %q", got, "x")
+	for _, tc := range []struct{ path, want string }{
+		{"/omitted_ann.js", "x"},
+		{"/degraded_ann.ts", "x"},
+	} {
+		if err := builder.WithTree(source(tc.path, varAnnCode), TreeOptions{SourceType: "module"}, func(tree *Tree) {
+			found := false
+			var walk func(NodeID)
+			walk = func(id NodeID) {
+				if tree.Type(id) == typeIdentifier && tree.Field(id, nameField).Str == "x" {
+					r := tree.Range(id)
+					if got := varAnnCode[r.Pos():r.End()]; got != tc.want {
+						t.Fatalf("%s: Identifier range = %q, want %q", tc.path, got, tc.want)
+					}
+					found = true
 				}
-				found = true
+				tree.ForEachChild(id, func(child NodeID) bool {
+					walk(child)
+					return false
+				})
 			}
-			tree.ForEachChild(id, func(child NodeID) bool {
-				walk(child)
-				return false
-			})
+			walk(tree.Root())
+			if !found {
+				t.Fatalf("%s: expected Identifier x", tc.path)
+			}
+		}); err != nil {
+			t.Fatalf("WithTree(%s) failed: %v", tc.path, err)
 		}
-		walk(tree.Root())
-		if !found {
-			t.Fatal("expected Identifier x")
-		}
-	}); err != nil {
-		t.Fatalf("WithTree(degraded_ann.ts) failed: %v", err)
 	}
 
 	// Panic inside fn must NOT be swallowed by WithTree, and must still clear strings.
@@ -679,6 +683,12 @@ func TestWithTreeLiteralsTemplatesSparseAndUndefined(t *testing.T) {
 	if kinds2[0] != orig {
 		t.Fatal("TriggerKinds returned mutable package-global slice")
 	}
+	for _, tid := range []TypeID{typeTSJSDocAllType, typeTSJSDocNullableType, typeTSJSDocNonNullableType} {
+		kinds, ok := TriggerKinds(tid)
+		if !ok || len(kinds) != 0 {
+			t.Fatalf("TriggerKinds(%s) = (%v, %v), want ([], true)", tid, kinds, ok)
+		}
+	}
 
 	// 6. Malformed error-recovery inputs must not underflow ranges or panic with runtime errors.
 	for _, bad := range []struct {
@@ -758,6 +768,7 @@ func TestTriggerKindsSoundness(t *testing.T) {
 			type Fn = (x: unknown) => x is string;
 			type Ctor = abstract new (x: number) => object;
 			type Imp = import('pkg', { with: { 'resolution-mode': 'import' } }).X<string>;
+			const importInstance = import<string>;
 			const a = v as unknown as string;
 			const b = v!;
 			const c = v satisfies unknown;
@@ -768,6 +779,9 @@ func TestTriggerKindsSoundness(t *testing.T) {
 			import Eq = require('eq');
 			export = Eq;
 			export as namespace GlobalNS;
+		`,
+		"/jsdoc_types.ts": `
+			type JSDocTypes = ?number | number! | *;
 		`,
 		"/jsx.tsx": `
 			const el = <A.B ns:attr="v" {...spread}>text<>{val}{/* c */}</><self /></A.B>;
@@ -780,6 +794,13 @@ func TestTriggerKindsSoundness(t *testing.T) {
 		visitedKinds := make(map[ast.Kind]bool)
 		var visit func(*ast.Node) bool
 		visit = func(node *ast.Node) bool {
+			if expression := utils.JSDocTypeCastExpression(node); expression != nil {
+				visit(expression)
+				return false
+			}
+			if utils.IsJSDocSyntaxNode(node) {
+				return false
+			}
 			visitedKinds[node.Kind] = true
 			node.ForEachChild(visit)
 			return false
@@ -816,35 +837,84 @@ func TestTriggerKindsSoundness(t *testing.T) {
 }
 
 func TestVisitorKeysMatchTypeScriptESLint(t *testing.T) {
+	for name := range fallbackVisitorKeyTypes {
+		if _, ok := typeIDs[name]; !ok {
+			t.Fatalf("fallbackVisitorKeyTypes names unknown schema %s", name)
+		}
+	}
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not available")
 	}
 	script := `
-const vkPath = require.resolve("@typescript-eslint/visitor-keys", {
-  paths: [process.cwd(), process.cwd() + "/../../../../packages/rslint", process.cwd() + "/../../../../packages/rslint-test-tools"]
+const fs = require("fs");
+const path = require("path");
+const roots = [process.cwd(), process.cwd() + "/../../../../packages/rslint", process.cwd() + "/../../../../packages/rslint-test-tools"];
+let vkPath, tsPath;
+try {
+  vkPath = require.resolve("@typescript-eslint/visitor-keys", { paths: roots });
+  tsPath = require.resolve("typescript", { paths: roots });
+} catch {
+  process.exit(0);
+}
+const schemaPath = path.resolve(process.cwd(), "../../../../packages/rslint/src/languages/js/frame-schema.ts");
+const ts = require(tsPath);
+const { outputText } = ts.transpileModule(fs.readFileSync(schemaPath, "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
 });
-process.stdout.write(JSON.stringify(require(vkPath).visitorKeys));
+const mod = { exports: {} };
+new Function("exports", "module", outputText)(mod.exports, mod);
+process.stdout.write(JSON.stringify({
+  visitorKeys: require(vkPath).visitorKeys,
+  fallbackChildKeys: mod.exports.FRAME_FALLBACK_CHILD_KEYS
+}));
 `
 	out, err := exec.Command("node", "-e", script).Output()
 	if err != nil {
-		t.Skipf("@typescript-eslint/visitor-keys not resolvable: %v", err)
+		t.Fatalf("loading visitor keys and frame-schema.ts failed: %v", err)
 	}
-	var upstream map[string][]string
-	if err := json.Unmarshal(out, &upstream); err != nil {
+	if len(out) == 0 {
+		t.Skip("@typescript-eslint/visitor-keys or typescript not resolvable")
+	}
+	var payload struct {
+		VisitorKeys       map[string][]string `json:"visitorKeys"`
+		FallbackChildKeys map[string][]string `json:"fallbackChildKeys"`
+	}
+	if err := json.Unmarshal(out, &payload); err != nil {
 		t.Fatal(err)
 	}
+	if payload.FallbackChildKeys == nil {
+		t.Fatal("missing FRAME_FALLBACK_CHILD_KEYS export")
+	}
 	for id := range schemas {
-		want, ok := upstream[schemas[id].name]
-		if !ok {
-			t.Fatalf("missing upstream visitor keys for %s", schemas[id].name)
-		}
-		got := schemas[id].visitorKeys
-		if len(got) == 0 && len(want) == 0 {
+		name := schemas[id].name
+		want, ok := payload.VisitorKeys[name]
+		fallbackKeys, hasFallback := payload.FallbackChildKeys[name]
+		if fallbackVisitorKeyTypes[name] {
+			// Upstream builds these with deeplyCopy; ESLint's getKeys fallback
+			// reaches exactly the schema fields that hold child nodes.
+			if ok {
+				t.Errorf("%s now has upstream visitor keys %v; drop the fallback", name, want)
+			}
+			if !hasFallback {
+				t.Errorf("%s missing from Node FRAME_FALLBACK_CHILD_KEYS", name)
+			} else if !slices.Equal(fallbackKeys, schemas[id].visitorKeys) {
+				t.Errorf("%s fallback child keys: Node %v, Go %v", name, fallbackKeys, schemas[id].visitorKeys)
+			}
+			delete(payload.FallbackChildKeys, name)
 			continue
 		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%s visitorKeys = %v, want %v", schemas[id].name, got, want)
+		if hasFallback {
+			t.Errorf("%s has unexpected Node FRAME_FALLBACK_CHILD_KEYS entry %v", name, fallbackKeys)
 		}
+		if !ok {
+			t.Fatalf("missing upstream visitor keys for %s", name)
+		}
+		if !slices.Equal(schemas[id].visitorKeys, want) {
+			t.Errorf("%s visitorKeys = %v, want %v", name, schemas[id].visitorKeys, want)
+		}
+	}
+	if len(payload.FallbackChildKeys) != 0 {
+		t.Fatalf("Node FRAME_FALLBACK_CHILD_KEYS names unknown schemas: %v", payload.FallbackChildKeys)
 	}
 }
 

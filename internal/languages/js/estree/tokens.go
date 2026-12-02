@@ -36,6 +36,51 @@ func (p *estreeProjector) recordTokenCover(node *ast.Node, jsxName bool) {
 	}
 }
 
+// recordOmittedTokenCovers records token covers for a syntax subtree that the
+// projection deliberately leaves out of the ESTree. Upstream derives tokens
+// from the TypeScript syntax rather than from ESTree nodes, so an omitted
+// subtree must still classify its tokens; without covers, a template literal
+// type would be scanned again as a closing brace followed by unrelated tokens.
+// No ESTree records are created. JSX tag and attribute names keep their
+// JSX-name context.
+func (p *estreeProjector) recordOmittedTokenCovers(node *ast.Node) {
+	if !p.needTokens || node == nil {
+		return
+	}
+	var walk func(child *ast.Node, jsxName bool)
+	walk = func(child *ast.Node, jsxName bool) {
+		if child == nil || isJSDocCommentSyntax(child) {
+			return
+		}
+		p.check()
+		p.recordTokenCover(child, jsxName)
+		child.ForEachChild(func(grandchild *ast.Node) bool {
+			walk(grandchild, isOmittedJsxNameChild(child, grandchild, jsxName))
+			return false
+		})
+	}
+	walk(node, false)
+}
+
+func isOmittedJsxNameChild(parent, child *ast.Node, parentJsxName bool) bool {
+	switch parent.Kind {
+	case ast.KindJsxOpeningElement:
+		return child == parent.AsJsxOpeningElement().TagName
+	case ast.KindJsxSelfClosingElement:
+		return child == parent.AsJsxSelfClosingElement().TagName
+	case ast.KindJsxClosingElement:
+		return child == parent.AsJsxClosingElement().TagName
+	case ast.KindJsxAttribute:
+		return child == parent.Name()
+	case ast.KindJsxNamespacedName:
+		return true
+	case ast.KindPropertyAccessExpression:
+		return parentJsxName
+	default:
+		return false
+	}
+}
+
 func scanTokensAndCommentsInto(
 	ctx context.Context,
 	scan *scanner.Scanner,
@@ -134,6 +179,29 @@ func (p *estreeProjector) coverForNode(node *ast.Node, jsxName bool) (tokenCover
 		ast.KindGreaterThanGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanEqualsToken,
 		ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
 		start = p.tokenStart(node)
+		cover.typeCode = tokenPunctuator
+	case ast.KindJSDocAllType:
+		// tsgo splits `*=` in a type position into `*` followed by `=`.
+		// GetTokenPosOfNode stops at comments for JSDoc nodes, so skip trivia
+		// directly to reach the operator token.
+		start = scanner.SkipTrivia(p.text, node.Pos())
+		if start < 0 || start >= node.End() || p.text[start] != '*' {
+			return tokenCover{}, 0, false
+		}
+		cover.kind = ast.KindAsteriskToken
+		cover.end = uint32(start + 1)
+		cover.typeCode = tokenPunctuator
+	case ast.KindJSDocNullableType:
+		// tsgo splits prefix `??` in a type position into two `?` tokens.
+		if operand := node.Type(); operand != nil && operand.Pos() == node.Pos() {
+			return tokenCover{}, 0, false
+		}
+		start = scanner.SkipTrivia(p.text, node.Pos())
+		if start < 0 || start >= node.End() || p.text[start] != '?' {
+			return tokenCover{}, 0, false
+		}
+		cover.kind = ast.KindQuestionToken
+		cover.end = uint32(start + 1)
 		cover.typeCode = tokenPunctuator
 	case ast.KindIdentifier:
 		start = p.tokenStart(node)

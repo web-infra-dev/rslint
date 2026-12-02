@@ -2255,3 +2255,74 @@ func BenchmarkNoRestrictedSyntaxEndToEnd(b *testing.B) {
 		})
 	}
 }
+
+// Source-authored JSDoc types (`?T`, `T!`, `*`) are JSDoc kinds the native
+// walker skips, so lazy trigger listeners cannot observe them. The selector tree
+// omits them too, keeping lazy and eager plans (forced by TSTypeAnnotation,
+// which has no trigger kinds) in agreement, including for nested nodes.
+func TestNoRestrictedSyntaxSourceAuthoredTypeSyntax(t *testing.T) {
+	// Native WithTree never projects the three JSDoc type kinds, so selectors
+	// targeting only them must yield an empty plan (zero trees built) and
+	// pairing them with lazy selectors must not force eager tree projection.
+	for _, sel := range []string{"TSJSDocAllType", "TSJSDocNullableType", "TSJSDocNonNullableType"} {
+		if plan := buildRulePlan([]any{sel}); !plan.empty {
+			t.Fatalf("buildRulePlan(%q): empty = false, want true", sel)
+		}
+	}
+	combined := buildRulePlan([]any{"TSJSDocAllType", "WithStatement"})
+	if combined.empty || combined.eager || len(combined.triggerKinds) != 1 || combined.triggerKinds[0] != ast.KindWithStatement {
+		t.Fatalf("buildRulePlan(TSJSDocAllType, WithStatement) = (empty=%v eager=%v triggers=%v), want lazy [WithStatement]",
+			combined.empty, combined.eager, combined.triggerKinds)
+	}
+
+	const jsdocTypes = "type T = ?number; type U = number!; type V = *;"
+	const mixed = "type T = ?number; let n: number;"
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoRestrictedSyntaxRule,
+		[]rule_tester.ValidTestCase{
+			{Code: jsdocTypes, Options: []any{"TSNumberKeyword"}},
+			{Code: jsdocTypes, Options: []any{"TSNumberKeyword", "TSTypeAnnotation"}},
+			{Code: jsdocTypes, Options: []any{"TSJSDocNullableType", "TSJSDocNonNullableType", "TSJSDocAllType"}},
+			{Code: jsdocTypes, Options: []any{"TSJSDocNullableType", "TSJSDocNonNullableType", "TSJSDocAllType", "TSTypeAnnotation"}},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    mixed,
+				Options: []any{"TSNumberKeyword"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 26, EndLine: 1, EndColumn: 32},
+				},
+			},
+			{
+				Code:    mixed,
+				Options: []any{"TSNumberKeyword", "TSTypeAnnotation"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 24, EndLine: 1, EndColumn: 32},
+					{MessageId: "restrictedSyntax", Line: 1, Column: 26, EndLine: 1, EndColumn: 32},
+				},
+			},
+			{
+				// The walker visits the import keyword, so both plans report it.
+				Code:    "const f = import<T>;",
+				Options: []any{"TSImportKeyword"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 11, EndLine: 1, EndColumn: 17},
+				},
+			},
+			{
+				Code:    "const f = import<T>;",
+				Options: []any{"TSImportKeyword", "TSTypeAnnotation"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 11, EndLine: 1, EndColumn: 17},
+				},
+			},
+			{
+				// A non-literal import() argument is not part of the ESTree.
+				Code:    "type T = import(Name); let n: Name;",
+				Options: []any{"TSImportType", "TSTypeReference"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 10, EndLine: 1, EndColumn: 22},
+					{MessageId: "restrictedSyntax", Line: 1, Column: 31, EndLine: 1, EndColumn: 35},
+				},
+			},
+		})
+}

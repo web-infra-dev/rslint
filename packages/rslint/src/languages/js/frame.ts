@@ -1,6 +1,6 @@
 /* rslint-disable @typescript-eslint/no-unsafe-type-assertion */
 /** Decode final ESTree records into ordinary, worker-owned JavaScript objects. */
-import { FRAME_SCHEMAS } from './frame-schema.js';
+import { FRAME_FALLBACK_CHILD_KEYS, FRAME_SCHEMAS } from './frame-schema.js';
 import { VISITOR_KEYS } from './visitor-keys.js';
 import { buildLineStartOffsets, offsetToLineColumn } from './positions.js';
 import type { ESTreeNode } from './types.js';
@@ -11,7 +11,9 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 // Structural fields use the canonical visitor order. Wire node IDs already
 // provide identity; materialization needs no second object-to-ID index.
 const CHILD_FIELDS = FRAME_SCHEMAS.map(([type, fields]) =>
-  VISITOR_KEYS[type].map((key) => fields.indexOf(key)),
+  (VISITOR_KEYS[type] ?? FRAME_FALLBACK_CHILD_KEYS[type]).map((key) =>
+    fields.indexOf(key),
+  ),
 );
 
 type FrameNode = ESTreeNode & Record<string, unknown>;

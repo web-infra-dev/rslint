@@ -51,6 +51,16 @@ func snapshotNativeSyntax(file *ast.SourceFile) map[*ast.Node]nativeSyntaxState 
 	return states
 }
 
+// fallbackVisitorKeyTypes lists ESTree types built by upstream's generic
+// deeplyCopy conversion that have no canonical @typescript-eslint/visitor-keys
+// entries. Checked by name so later canonical schemas can be appended freely.
+var fallbackVisitorKeyTypes = map[string]bool{
+	"TSImportKeyword":        true,
+	"TSJSDocAllType":         true,
+	"TSJSDocNullableType":    true,
+	"TSJSDocNonNullableType": true,
+}
+
 func TestSchemaMatchesNodeDecoder(t *testing.T) {
 	data, err := os.ReadFile("../../../../packages/rslint/src/languages/js/frame-schema.ts")
 	if err != nil {
@@ -221,20 +231,6 @@ func TestProjectionCancellationAndFailure(t *testing.T) {
 	if data, err := builder.Build(context.Background(), file, Options{SourceType: "module"}); data != nil || err == nil {
 		t.Fatal("unsupported syntax became a successful tree")
 	}
-	for _, text := range []string{
-		"type Value = ?number;",
-		"type Value = !number;",
-		"let value: ?number;",
-		"function value(input: !number) {}",
-		"function value(): ?number {}",
-		"class Value { field: !number; }",
-		"invoke<?number>();",
-	} {
-		data, err := builder.Build(context.Background(), source("/file.ts", text), Options{SourceType: "module"})
-		if data != nil || err == nil || !strings.Contains(err.Error(), "unsupported syntax KindJSDoc") {
-			t.Fatalf("projection of unsupported source type %q = %v/%v", text, data, err)
-		}
-	}
 	if data, err := builder.Build(context.Background(), source("/file.ts", "const x = 1"), Options{SourceType: "commonjs", HasBOM: true}); err != nil || binary.LittleEndian.Uint32(data) != 1 {
 		t.Fatal("builder cannot recover after a failure")
 	}
@@ -252,6 +248,228 @@ func TestProjectionCancellationAndFailure(t *testing.T) {
 		}
 		assertClearedProjectionStrings(t, &builder)
 	}
+}
+
+// assertTokenBoundaries checks that every token whose boundaries the scanner
+// cannot recover by itself (templates, regexps, JSX text, compound '>'
+// operators and split JSDoc '*' / '?' prefixes) keeps its syntax span in
+// the projected token stream, including tokens inside subtrees omitted from the
+// ESTree. Inputs must be ASCII.
+func assertTokenBoundaries(t *testing.T, builder *Builder, file *ast.SourceFile) {
+	t.Helper()
+	ends := make(map[uint32]uint32, len(builder.tokens))
+	for _, token := range builder.tokens {
+		ends[token.start] = token.end
+	}
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
+		if node.Flags&(ast.NodeFlagsJSDoc|ast.NodeFlagsReparsed) == 0 {
+			start := -1
+			wantEnd := node.End()
+			switch node.Kind {
+			case ast.KindJsxText, ast.KindJsxTextAllWhiteSpaces:
+				start = node.Pos()
+			case ast.KindRegularExpressionLiteral, ast.KindNoSubstitutionTemplateLiteral,
+				ast.KindTemplateHead, ast.KindTemplateMiddle, ast.KindTemplateTail,
+				ast.KindGreaterThanEqualsToken, ast.KindGreaterThanGreaterThanToken,
+				ast.KindGreaterThanGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanEqualsToken,
+				ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
+				start = scanner.GetTokenPosOfNode(node, file, false)
+			case ast.KindJSDocAllType:
+				start = scanner.SkipTrivia(file.Text(), node.Pos())
+				wantEnd = start + 1
+			case ast.KindJSDocNullableType:
+				if operand := node.Type(); operand == nil || operand.Pos() != node.Pos() {
+					start = scanner.SkipTrivia(file.Text(), node.Pos())
+					wantEnd = start + 1
+				}
+			}
+			if start >= 0 {
+				if end, ok := ends[uint32(start)]; !ok || end != uint32(wantEnd) {
+					t.Errorf("%s: %s [%d,%d] has projected token end %d (present %v); tokens %v",
+						file.FileName(), node.Kind, start, wantEnd, end, ok, builder.tokens)
+				}
+			}
+		}
+		node.ForEachChild(visit)
+		return false
+	}
+	file.AsNode().ForEachChild(visit)
+}
+
+func TestSourceAuthoredTypeSyntaxProjection(t *testing.T) {
+	var builder Builder
+	postfixField, _ := FieldIDByName("postfix")
+	typeAnnotationField, _ := FieldIDByName("typeAnnotation")
+	sourceField, _ := FieldIDByName("source")
+	expressionField, _ := FieldIDByName("expression")
+
+	type nodeWant struct {
+		typeID     TypeID
+		start, end int
+		postfix    int // -1: no postfix field, 0: false, 1: true
+		annotation [2]int
+	}
+	for _, tc := range []struct {
+		path string
+		text string
+		want []nodeWant
+	}{
+		{"/prefix_nullable.ts", "type T = ?number;", []nodeWant{{typeTSJSDocNullableType, 9, 16, 0, [2]int{9, 16}}}},
+		// Upstream's annotation starts one code unit before the operand's full
+		// start, which is the '=' token for a postfix operator.
+		{"/postfix_nullable.ts", "type T = number?;", []nodeWant{{typeTSJSDocNullableType, 9, 16, 1, [2]int{7, 15}}}},
+		{"/prefix_non_nullable.ts", "type T = !number;", []nodeWant{{typeTSJSDocNonNullableType, 9, 16, 0, [2]int{9, 16}}}},
+		{"/postfix_non_nullable.ts", "type T = number!;", []nodeWant{{typeTSJSDocNonNullableType, 9, 16, 1, [2]int{7, 15}}}},
+		{"/nested_nullable.ts", "type T = ??number;", []nodeWant{
+			{typeTSJSDocNullableType, 9, 17, 0, [2]int{9, 17}},
+			{typeTSJSDocNullableType, 10, 17, 0, [2]int{10, 17}},
+		}},
+		{"/comment_nested_nullable.ts", "type T = /*c*/ ??number;", []nodeWant{
+			{typeTSJSDocNullableType, 9, 23, 0, [2]int{15, 23}},
+			{typeTSJSDocNullableType, 16, 23, 0, [2]int{16, 23}},
+		}},
+		{"/all_type.ts", "type T = *;", []nodeWant{{typeTSJSDocAllType, 9, 10, -1, [2]int{}}}},
+		// The projection follows tsgo's tree. tsgo binds a prefix operand with
+		// parseTypeOperatorOrHigher; TypeScript 6 (upstream) takes a whole type
+		// after `?` ([9,25] here) and only a non-array type after `!`.
+		{"/prefix_nullable_union.ts", "type T = ?number | string;", []nodeWant{{typeTSJSDocNullableType, 9, 16, 0, [2]int{9, 16}}}},
+		{"/prefix_non_nullable_array.ts", "type T = !number[];", []nodeWant{{typeTSJSDocNonNullableType, 9, 18, 0, [2]int{9, 18}}}},
+		{"/all_type_initializer.ts", "function f(x: *= 1) {}", []nodeWant{{typeTSJSDocAllType, 14, 15, -1, [2]int{}}}},
+		{"/comment_all_type_initializer.ts", "function f(x: /*c*/ *=1) {}", []nodeWant{{typeTSJSDocAllType, 14, 21, -1, [2]int{}}}},
+		{"/annotation.ts", "let x: ?string = null;", []nodeWant{{typeTSJSDocNullableType, 7, 14, 0, [2]int{7, 14}}}},
+		{"/type_argument.ts", "invoke<?number>();", []nodeWant{{typeTSJSDocNullableType, 7, 14, 0, [2]int{7, 14}}}},
+		{"/import_keyword.ts", "const f = import<T>;", []nodeWant{{typeTSImportKeyword, 10, 16, -1, [2]int{}}}},
+		{"/import_name.ts", "type T = import(Name);", []nodeWant{{typeTSImportType, 9, 21, -1, [2]int{}}}},
+		{"/import_paren_name.ts", "type T = import((Name)).Foo<string>;", []nodeWant{{typeTSImportType, 9, 35, -1, [2]int{}}}},
+		{"/import_template.ts", "type T = import(`a${string}b`); const after = `c`; // comment", []nodeWant{{typeTSImportType, 9, 30, -1, [2]int{}}}},
+		{"/import_nested_nullable.ts", "type T = import(??number);", []nodeWant{{typeTSImportType, 9, 25, -1, [2]int{}}}},
+		{"/import_template_spans.ts", "type T = typeof import(`a${A}m${B}z`).X; const r = /x`y/;", []nodeWant{{typeTSImportType, 16, 39, -1, [2]int{}}}},
+		{"/import_call_type_arguments.ts", "const p = import<`a${string}b`>('m'); const r = /`/;", nil},
+	} {
+		file := source(tc.path, tc.text)
+		if diagnostics := file.Diagnostics(); len(diagnostics) != 0 {
+			t.Fatalf("%s: tsgo reported syntax errors", tc.path)
+		}
+		data, err := builder.Build(context.Background(), file, Options{SourceType: "module"})
+		if err != nil {
+			t.Fatalf("%s: Build failed: %v", tc.path, err)
+		}
+		assertTokenBoundaries(t, &builder, file)
+		tree := frameTree(&builder, data)
+		var found []nodeWant
+		visited := 0
+		var walk func(NodeID)
+		walk = func(id NodeID) {
+			visited++
+			typeID := tree.Type(id)
+			if fallbackVisitorKeyTypes[typeID.String()] || typeID == typeTSImportType {
+				r := tree.Range(id)
+				got := nodeWant{typeID, r.Pos(), r.End(), -1, [2]int{}}
+				if postfix := tree.Field(id, postfixField); postfix.Kind == ValueBool {
+					got.postfix = 0
+					if postfix.Bool {
+						got.postfix = 1
+					}
+				}
+				if annotation := tree.Field(id, typeAnnotationField); annotation.Kind == ValueNode {
+					if tree.Type(annotation.Node) != typeTSTypeAnnotation || tree.Parent(annotation.Node) != id {
+						t.Errorf("%s: %s.typeAnnotation is %s", tc.path, typeID, tree.Type(annotation.Node))
+					}
+					ar := tree.Range(annotation.Node)
+					got.annotation = [2]int{ar.Pos(), ar.End()}
+				}
+				if typeID == typeTSImportType {
+					if source := tree.Field(id, sourceField); source.Kind != ValueUndefined {
+						t.Errorf("%s: TSImportType.source = %+v, want undefined", tc.path, source)
+					}
+				}
+				if typeID == typeTSImportKeyword {
+					parent := tree.Parent(id)
+					if tree.Type(parent) != typeTSInstantiationExpression || tree.Field(parent, expressionField).Node != id {
+						t.Errorf("%s: TSImportKeyword parent = %s", tc.path, tree.Type(parent))
+					}
+				}
+				found = append(found, got)
+			}
+			tree.ForEachChild(id, func(child NodeID) bool {
+				walk(child)
+				return false
+			})
+		}
+		walk(tree.Root())
+		if !reflect.DeepEqual(found, tc.want) {
+			t.Errorf("%s: projected %+v, want %+v", tc.path, found, tc.want)
+		}
+		// Omitted import() arguments only record token covers.
+		if visited != tree.NodeCount() {
+			t.Errorf("%s: %d of %d nodes are unreachable", tc.path, tree.NodeCount()-visited, tree.NodeCount())
+		}
+
+		// The native walker skips JSDoc kinds, so the selector tree omits them
+		// (and everything beneath them) while keeping the rest of the file.
+		if err := builder.WithTree(file, TreeOptions{SourceType: "module"}, func(tree *Tree) {
+			var walk func(NodeID)
+			walk = func(id NodeID) {
+				switch typeID := tree.Type(id); typeID {
+				case typeTSJSDocAllType, typeTSJSDocNullableType, typeTSJSDocNonNullableType:
+					t.Errorf("%s: tree mode projected %s", tc.path, typeID)
+				}
+				tree.ForEachChild(id, func(child NodeID) bool {
+					walk(child)
+					return false
+				})
+			}
+			walk(tree.Root())
+		}); err != nil {
+			t.Fatalf("%s: WithTree failed: %v", tc.path, err)
+		}
+	}
+
+	// JavaScript omits every type position; the same syntax must not abort
+	// the frame, must not become reachable, and must keep its tokens intact.
+	for _, text := range []string{
+		"type T = ?`a${string}b`; const s = `c`;",
+		"type T = *; type U = number!;",
+		"type T = ??number; function f(x: *=1) {}",
+		"type T = /*c*/ ??number; function f(x: /*c*/ *=1) {}",
+		"type T = import(`a${string}b`); const s = `c`;",
+		"let x: ?`a${string}b` = null; const s = `c`;",
+		"function f<T extends `a${string}`>(x: `b${T}`): `c${T}` {} const s = `d${1}`;",
+		// A source-authored JSDoc type after as/satisfies looks like a JSDoc
+		// cast and is dropped with its wrapper.
+		"const y = x as ?`a${T}`; const z = `t${1}`;",
+		"const y = x satisfies `a${T}`!; const z = `t${1}`;",
+	} {
+		file := source("/file.js", text)
+		data, err := builder.Build(context.Background(), file, Options{SourceType: "module"})
+		if err != nil {
+			t.Fatalf("JS %q: Build failed: %v", text, err)
+		}
+		assertTokenBoundaries(t, &builder, file)
+		tree := frameTree(&builder, data)
+		var walk func(NodeID)
+		walk = func(id NodeID) {
+			if typeID := tree.Type(id); fallbackVisitorKeyTypes[typeID.String()] || typeID == typeTSImportType {
+				t.Errorf("JS %q: %s is reachable", text, typeID)
+			}
+			tree.ForEachChild(id, func(child NodeID) bool {
+				walk(child)
+				return false
+			})
+		}
+		walk(tree.Root())
+	}
+}
+
+// frameTree views the records of the builder's last successful Build as a
+// Tree. Build clears projected strings, so callers read structure, ranges and
+// non-string scalars only.
+func frameTree(builder *Builder, data []byte) *Tree {
+	p := &builder.p
+	root := NodeID(binary.LittleEndian.Uint32(data[4:]))
+	p.linkTree(root)
+	return &Tree{root: root, nodes: p.nodes, values: p.values, lists: p.lists, numbers: p.numbers, links: p.links}
 }
 
 func TestProjectionStringEncoding(t *testing.T) {

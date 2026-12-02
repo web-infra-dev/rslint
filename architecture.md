@@ -355,7 +355,7 @@ and cannot observe which construction path supplied it.
 
 4. **Semantic Analysis**: The lint plan reads each Program's per-file checker capability once, freezes that result with the file's configured rules, and acquires a checker only for eligible files. LSP can additionally narrow rule eligibility for a request before planning. Program capability, configured-rule eligibility, actual checker delivery, and program-wide diagnostics remain separate decisions.
 5. **Rule Registration**: Enabled rules register listeners keyed by AST kind.
-6. **AST Traversal**: The linter traverses each file once using a DFS walk. It prunes syntax that TypeScript-Go synthesized from JSDoc comments; ESLint-compatible parsers expose that text through comment APIs rather than rule AST listeners.
+6. **AST Traversal**: The linter traverses each file once using a DFS walk. It prunes syntax that TypeScript-Go synthesized from JSDoc comments, and every JSDoc syntax kind, including Closure-style types such as `?T` authored directly in TypeScript; ESLint-compatible parsers expose comment-derived text through comment APIs rather than rule AST listeners.
 7. **Rule Execution**: Listener callbacks inspect nodes and may use syntax only or syntax plus type information.
 8. **Diagnostic Collection**: Findings are reported as `RuleDiagnostic` values, with optional fixes or suggestions.
 9. **Output Generation**: `RunPipeline` returns the last successful observation, the final in-memory delta, and final text for every target to which a fix was applied. CLI optionally commits the net delta to disk once and builds a report from final diagnostics, API returns final structured data plus per-fixed-file `output` (including a file restored to its input), and LSP maps fix-all's net delta to a whole-document edit.
@@ -1834,6 +1834,17 @@ explicitly on unsupported syntax rather than producing a generic node or an
 empty successful lint, whereas scoped `WithTree` projection degrades unsupported
 and error-recovery nodes locally so native selector rules still lint the rest of
 the file.
+Token classification follows the TypeScript syntax, not the ESTree: a subtree
+that the projection omits (a non-literal `import()` type argument, dynamic
+import type arguments, JavaScript type annotations and type parameters) records
+only token covers and no ESTree records. Source-authored JSDoc type operators and
+`import<T>` use the names upstream's generic conversion derives from the syntax
+kind. These types have no canonical visitor keys, so the frame schema carries
+their child fields for decoding while `SourceCode#visitorKeys` stays identical
+to upstream and `SourceCode` and rule traversal keep ESLint's `getKeys`
+fallback. `WithTree` omits the JSDoc type
+kinds because the native walker prunes them, so selector triggers and the
+projected tree observe the same syntax.
 The temporary token-cover index stores 32-bit byte offsets within that encoding.
 It contains no AST pointers and is discarded when the builder resets.
 

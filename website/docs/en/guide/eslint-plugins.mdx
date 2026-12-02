@@ -100,3 +100,10 @@ These APIs are **not** supported in third-party plugin rules:
 | `onCodePath*` (`onCodePathStart`, `onCodePathEnd`, etc.) | ESLint code-path (control-flow) analysis is not implemented                                                               |
 | `Program.emit()` / `SourceFile.update()`                 | Read-only `Program` view; mutating/emit methods throw when called                                                         |
 | `parserOptions.project: true`                            | Use [`projectService: true`](/config/language-options#languageoptionsparseroptionsprojectservice) for automatic discovery |
+
+### Parser AST differences
+
+Rslint projects ESTree nodes from TypeScript-Go's syntax tree. For Closure/JSDoc-style prefix type operators authored directly in TypeScript files, TypeScript-Go binds the operand as a type operator or postfix type rather than TypeScript 6's precedence:
+
+- In `type T = ?number | string`, `TSJSDocNullableType` wraps `?number` inside the `TSUnionType` in Rslint, whereas `@typescript-eslint/parser` wraps the full `?number | string` union.
+- In `type T = !number[]`, `TSJSDocNonNullableType` wraps `!number[]` in Rslint, whereas `@typescript-eslint/parser` wraps `!number` inside the `TSArrayType`.
