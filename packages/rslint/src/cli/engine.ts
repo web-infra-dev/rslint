@@ -31,13 +31,14 @@ import {
   type NativeTypeServiceResponse,
 } from '../internal/plugin-type-service.js';
 
-interface PluginLintHost {
+interface CliPluginLintHost {
   lint(
     req: unknown,
     signal?: AbortSignal,
     attachments?: readonly IpcAttachment[],
     typeServices?: TypeServiceHostTransport,
   ): Promise<unknown>;
+  prewarm?(expectedFiles: number): void;
   shutdown(): Promise<void>;
 }
 
@@ -45,14 +46,14 @@ type CreatePluginLintHost = (
   configs: PluginConfigDescriptor[],
   onLog?: (rec: { level: string; source: string; text: string }) => void,
   singleThreaded?: boolean,
-) => Promise<PluginLintHost>;
+) => Promise<CliPluginLintHost>;
 
 type CreatePluginLintHostWithRpc = (
   configs: PluginConfigDescriptor[],
   onLog?: (rec: { level: string; source: string; text: string }) => void,
   singleThreaded?: boolean,
   rpcChannel?: RpcHostChannel | (() => Promise<RpcHostChannel | undefined>),
-) => Promise<PluginLintHost>;
+) => Promise<CliPluginLintHost>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -106,6 +107,16 @@ function isOutputRequest(
     isRecord(value) &&
     value.stream === 'stdout' &&
     typeof value.text === 'string'
+  );
+}
+
+function isPrewarmPluginsNotification(
+  value: unknown,
+): value is { expectedFiles: number } {
+  return (
+    isRecord(value) &&
+    typeof value.expectedFiles === 'number' &&
+    Number.isFinite(value.expectedFiles)
   );
 }
 
@@ -369,7 +380,8 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
   // `webpackIgnore` keeps rslib from bundling it into the engine chunk — it
   // must stay a sibling so the worker's `import.meta.url` resolution finds
   // lint-worker.js. Resolves at runtime to dist/eslint-plugin/host.js.
-  let pluginHost: PluginLintHost | null = null;
+  let pluginHost: CliPluginLintHost | null = null;
+  let pendingPrewarmFiles = 0;
   const configModuleHost = opts.configModuleHost ?? new ConfigModuleHost();
   const configTransactions = new Set<string>();
   let shuttingDown = false;
@@ -381,12 +393,12 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         ready: Promise<ActivateConfigsResponse>;
       }
     | undefined;
-  const pendingPluginHostBuilds = new Set<Promise<PluginLintHost | null>>();
-  const stagedPluginHosts = new Set<PluginLintHost>();
-  const pluginHostShutdowns = new WeakMap<PluginLintHost, Promise<void>>();
+  const pendingPluginHostBuilds = new Set<Promise<CliPluginLintHost | null>>();
+  const stagedPluginHosts = new Set<CliPluginLintHost>();
+  const pluginHostShutdowns = new WeakMap<CliPluginLintHost, Promise<void>>();
 
   const shutdownPluginHost = async (
-    host: PluginLintHost | null,
+    host: CliPluginLintHost | null,
   ): Promise<void> => {
     if (!host) return;
     stagedPluginHosts.delete(host);
@@ -399,7 +411,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
   };
 
   const publishPluginHost = async (
-    host: PluginLintHost | null,
+    host: CliPluginLintHost | null,
   ): Promise<void> => {
     if (!host) return;
     if (shuttingDown) {
@@ -412,12 +424,12 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
 
   const buildPluginHost = async (
     pluginConfigs: PluginConfigDescriptor[],
-  ): Promise<PluginLintHost | null> => {
+  ): Promise<CliPluginLintHost | null> => {
     const build = (async () => {
       if (pluginConfigs.length === 0 || shuttingDown) return null;
       const onLog = (rec: { level: string; source: string; text: string }) =>
         stderr.write(`[rslint:plugin] ${rec.text}\n`);
-      let host: PluginLintHost;
+      let host: CliPluginLintHost;
       if (opts.createPluginLintHost) {
         if (shuttingDown) return null;
         host = await opts.createPluginLintHost(
@@ -454,6 +466,9 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         return null;
       }
       stagedPluginHosts.add(host);
+      if (pendingPrewarmFiles > 0) {
+        host.prewarm?.(pendingPrewarmFiles);
+      }
       return host;
     })();
     pendingPluginHostBuilds.add(build);
@@ -495,7 +510,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
       rejectMetadata = reject;
     });
     void metadata.catch(() => undefined);
-    let stagedPluginHost: PluginLintHost | null = null;
+    let stagedPluginHost: CliPluginLintHost | null = null;
     const ready = (async () => {
       try {
         const response = await configModuleHost.activateConfigs(
@@ -616,6 +631,25 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         if (text != null) forwardedStdout.write(text);
       },
     );
+    ipc.registerNotification('prewarmPlugins', (msg: IpcMessage<unknown>) => {
+      if (
+        shuttingDown ||
+        opts.runtime?.singleThreaded ||
+        !isPrewarmPluginsNotification(msg.data)
+      ) {
+        return;
+      }
+      const expectedFiles = Math.trunc(msg.data.expectedFiles);
+      if (expectedFiles <= 0) return;
+      pendingPrewarmFiles = Math.max(pendingPrewarmFiles, expectedFiles);
+      if (pluginHost) {
+        pluginHost.prewarm?.(pendingPrewarmFiles);
+        return;
+      }
+      for (const host of stagedPluginHosts) {
+        host.prewarm?.(pendingPrewarmFiles);
+      }
+    });
     ipc.start();
 
     // Send `init` and await Go's ack, racing the child dropping out.

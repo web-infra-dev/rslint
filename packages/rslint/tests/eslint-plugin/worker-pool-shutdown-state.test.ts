@@ -532,4 +532,235 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     const busyResults = await batch1;
     expect(busyResults[0].cancelled).toBe(false);
   });
+
+  test('prewarm scales bounded background workers on an initialized adaptive pool', async () => {
+    const pool = new WorkerPool({
+      configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+    });
+    const internals = pool as any;
+    internals.opts.workerCount = 4;
+    const spawnedIds: number[] = [];
+    const resolveSpawns = new Map<number, () => void>();
+    internals.spawnWorker = (id: number) => {
+      spawnedIds.push(id);
+      return new Promise((resolve) => {
+        resolveSpawns.set(id, () => {
+          const worker = new FakeWorker([]);
+          worker.onPostMessage = () => {
+            const last = worker.posted.at(-1) as { kind?: string } | undefined;
+            if (last?.kind === 'shutdown') worker.emit('exit', 0);
+          };
+          const slot = makeSlot(worker, id);
+          internals.attachOngoingHandlers(slot);
+          resolve(slot);
+        });
+      });
+    };
+
+    const initPromise = pool.init();
+    expect(spawnedIds).toEqual([0]);
+    resolveSpawns.get(0)!();
+    await initPromise;
+    expect(spawnedIds).toEqual([0]);
+
+    // Small demand (< 24) stays single-worker; >= 96 scales to workerCount (4).
+    pool.prewarm(12);
+    expect(spawnedIds).toEqual([0]);
+
+    pool.prewarm(160);
+    expect(spawnedIds).toEqual([0, 1, 2, 3]);
+    // Repeated prewarm while expansion workers are starting is idempotent.
+    pool.prewarm(160);
+    expect(spawnedIds).toEqual([0, 1, 2, 3]);
+    for (const id of [1, 2, 3]) {
+      resolveSpawns.get(id)!();
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(internals.workers).toHaveLength(4);
+    await pool.shutdown();
+  });
+
+  const makeAutoReplySlot = (
+    internals: any,
+    id: number,
+    shouldCrashTask?: (worker: FakeWorker) => boolean,
+  ) => {
+    const worker = new FakeWorker([]);
+    worker.onPostMessage = () => {
+      const last = worker.posted.at(-1) as
+        { kind?: string; taskId?: number } | undefined;
+      if (!last) return;
+      if (last.kind === 'shutdown') {
+        worker.emit('exit', 0);
+        return;
+      }
+      if (last.taskId !== undefined) {
+        if (shouldCrashTask?.(worker)) {
+          return;
+        }
+        const taskId = last.taskId;
+        setImmediate(() => {
+          worker.emit('message', {
+            kind: 'result',
+            taskId,
+            result: {
+              filePath: 'ok.ts',
+              diagnostics: [],
+              fixes: [],
+              suggestionsCount: 0,
+              cancelled: false,
+            },
+          });
+        });
+      }
+    };
+    const slot = makeSlot(worker, id);
+    internals.attachOngoingHandlers(slot);
+    return slot;
+  };
+
+  const makeRecoveryTasks = (count: number, prefix: string) =>
+    Array.from({ length: count }, (_, idx) => ({
+      filePath: `${prefix}_${idx}.ts`,
+      frame: new Uint8Array(),
+      configKey: '/cfg',
+      rules: {},
+      collectFixes: false,
+      suggestionsMode: 'off' as const,
+    }));
+
+  test('failed prewarm allows subsequent queued batches to recover and expand to 4 workers', async () => {
+    const pool = new WorkerPool({
+      configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+    });
+    const internals = pool as any;
+    internals.opts.workerCount = 6;
+
+    let failExpansion = false;
+    internals.spawnWorker = async (id: number) => {
+      if (failExpansion) {
+        throw new Error('transient prewarm spawn failure');
+      }
+      return makeAutoReplySlot(internals, id);
+    };
+
+    await pool.init();
+    expect(internals.workers).toHaveLength(1);
+
+    failExpansion = true;
+    pool.prewarm(192);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(internals.growthDisabled).toBe(true);
+    expect(internals.workers).toHaveLength(1);
+
+    // Transient failure clears; two 96-file batches recover growth and reach 4 workers.
+    failExpansion = false;
+    await pool.lintBatch(makeRecoveryTasks(96, 'b1'));
+    await pool.lintBatch(makeRecoveryTasks(96, 'b2'));
+    expect(internals.growthDisabled).toBe(false);
+    expect(internals.workers).toHaveLength(4);
+    await pool.shutdown();
+  });
+
+  test('mixed prewarm where late worker succeeds after earlier failures still recovers to 4 workers', async () => {
+    for (const succeedFirst of [true, false]) {
+      const pool = new WorkerPool({
+        configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+      });
+      const internals = pool as any;
+      internals.opts.workerCount = 4;
+
+      let prewarmPhase = true;
+      const deferredPrewarm = new Map<
+        number,
+        { resolve: (slot: any) => void; reject: (err: Error) => void }
+      >();
+
+      internals.spawnWorker = (id: number) => {
+        if (prewarmPhase && id >= 1 && id <= 3) {
+          return new Promise((resolve, reject) => {
+            deferredPrewarm.set(id, { resolve, reject });
+          });
+        }
+        return Promise.resolve(makeAutoReplySlot(internals, id));
+      };
+
+      await pool.init();
+      pool.prewarm(192);
+      expect([...deferredPrewarm.keys()]).toEqual([1, 2, 3]);
+
+      if (succeedFirst) {
+        deferredPrewarm.get(3)!.resolve(makeAutoReplySlot(internals, 3));
+        await new Promise<void>((r) => setImmediate(r));
+        deferredPrewarm.get(1)!.reject(new Error('prewarm fail 1'));
+        deferredPrewarm.get(2)!.reject(new Error('prewarm fail 2'));
+      } else {
+        deferredPrewarm.get(1)!.reject(new Error('prewarm fail 1'));
+        deferredPrewarm.get(2)!.reject(new Error('prewarm fail 2'));
+        await new Promise<void>((r) => setImmediate(r));
+        deferredPrewarm.get(3)!.resolve(makeAutoReplySlot(internals, 3));
+      }
+      await new Promise<void>((r) => setImmediate(r));
+      prewarmPhase = false;
+      expect(internals.workers).toHaveLength(2);
+
+      await pool.lintBatch(makeRecoveryTasks(96, 'b1'));
+      expect(internals.workers).toHaveLength(4);
+      await pool.lintBatch(makeRecoveryTasks(96, 'b2'));
+      expect(internals.growthDisabled).toBe(false);
+      await pool.shutdown();
+    }
+  });
+
+  test('successful slot replacement after failed prewarm clears prewarm failure state', async () => {
+    const runSequence = async (withFailedPrewarm: boolean): Promise<number> => {
+      const pool = new WorkerPool({
+        configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+      });
+      const internals = pool as any;
+      internals.opts.workerCount = 4;
+
+      let phase: 'init' | 'prewarmFail' | 'replaceOk' | 'expandFail' = 'init';
+      let ordinaryExpansionAttempts = 0;
+      let crashFirstTask = false;
+
+      internals.spawnWorker = async (id: number) => {
+        if (phase === 'prewarmFail') {
+          throw new Error('prewarm failure');
+        }
+        if (phase === 'expandFail') {
+          ordinaryExpansionAttempts++;
+          throw new Error('ordinary expansion failure');
+        }
+        return makeAutoReplySlot(internals, id, (worker) => {
+          if (!crashFirstTask) return false;
+          crashFirstTask = false;
+          setImmediate(() => worker.emit('exit', 1));
+          return true;
+        });
+      };
+
+      await pool.init();
+      if (withFailedPrewarm) {
+        phase = 'prewarmFail';
+        pool.prewarm(192);
+        await new Promise<void>((r) => setImmediate(r));
+
+        phase = 'replaceOk';
+        crashFirstTask = true;
+        await pool.lintBatch(makeRecoveryTasks(2, 'recover'));
+      }
+
+      phase = 'expandFail';
+      await pool.lintBatch(makeRecoveryTasks(32, 'w1'));
+      await pool.lintBatch(makeRecoveryTasks(32, 'w2'));
+      await pool.shutdown();
+      return ordinaryExpansionAttempts;
+    };
+
+    const withPrewarmAttempts = await runSequence(true);
+    const withoutPrewarmAttempts = await runSequence(false);
+    expect(withoutPrewarmAttempts).toBe(1);
+    expect(withPrewarmAttempts).toBe(withoutPrewarmAttempts);
+  });
 });

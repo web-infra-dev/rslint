@@ -116,6 +116,7 @@ describe.each([false, true])(
       const buildStarted = gate();
       let createCalls = 0;
       let shutdownCalls = 0;
+      const prewarmCalls: number[] = [];
       const lintRequests: unknown[] = [];
       peer.setAcknowledge(async ({ event }) => {
         if (event === 'waiters-started') await buildStarted.promise;
@@ -139,6 +140,9 @@ describe.each([false, true])(
             async lint(request) {
               lintRequests.push(request);
               return { results: [] };
+            },
+            prewarm(expectedFiles) {
+              prewarmCalls.push(expectedFiles);
             },
             async shutdown() {
               shutdownCalls++;
@@ -188,6 +192,7 @@ describe.each([false, true])(
           { request: 'first', files: [] },
           { request: 'second', files: [] },
         ]);
+        expect(prewarmCalls).toEqual(singleThreaded ? [] : [96]);
         expect(await run).toBe(0);
         expect(shutdownCalls).toBe(1);
       } finally {

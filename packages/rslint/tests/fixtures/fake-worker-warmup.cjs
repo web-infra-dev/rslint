@@ -69,6 +69,9 @@ async function run() {
       process.exit(0);
     }
     if (mode === 'concurrent') {
+      send({ kind: 'prewarmPlugins', id: 0, data: { expectedFiles: 0 } });
+      send({ kind: 'prewarmPlugins', id: 0, data: { expectedFiles: 64 } });
+      send({ kind: 'prewarmPlugins', id: 0, data: { expectedFiles: 96 } });
       const duplicates = await Promise.all([
         request('prepareConfigs', selection),
         request('prepareConfigs', selection),

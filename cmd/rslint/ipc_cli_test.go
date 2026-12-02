@@ -18,11 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/discovery"
 	"github.com/web-infra-dev/rslint/internal/ipc"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 )
 
@@ -656,6 +658,7 @@ type cliTestPeerResult struct {
 	output                     string
 	initReplies                int
 	acknowledgedOutputRequests int
+	prewarmCounts              []int
 	shutdownRequests           int
 	err                        error
 }
@@ -797,6 +800,14 @@ func serveCLITestPeer(
 			if err := ipc.WriteFrame(toCLI, response); err != nil {
 				recordError(fmt.Errorf("write activateConfigs response: %w", err))
 			}
+
+		case msg.ID == 0 && msg.Kind == kindPrewarmPlugins:
+			var notification prewarmPluginsPayload
+			if err := msg.Decode(&notification); err != nil {
+				recordError(fmt.Errorf("decode prewarmPlugins notification: %w", err))
+				continue
+			}
+			result.prewarmCounts = append(result.prewarmCounts, notification.ExpectedFiles)
 
 		case msg.ID > 0 && msg.Kind == kindShutdown:
 			result.shutdownRequests++
@@ -957,5 +968,139 @@ func TestWriteConfigDiscoveryFailures(t *testing.T) {
 		"Warning: skipping config /repo/broken-b/rslint.config.ts: module not found\n"
 	if got := output.String(); got != want {
 		t.Fatalf("config discovery warnings = %q, want %q", got, want)
+	}
+}
+
+func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testing.T) {
+	dir := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+	pluginDir := filepath.Join(dir, "plugin")
+	nativeDir := filepath.Join(dir, "native")
+	for _, sub := range []string{pluginDir, nativeDir} {
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pluginFiles := make([]string, 64)
+	for i := range pluginFiles {
+		p := filepath.Join(pluginDir, fmt.Sprintf("f%02d.ts", i))
+		if err := os.WriteFile(p, []byte("export const x = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pluginFiles[i] = tspath.NormalizePath(p)
+	}
+	nativeOnlyFile := tspath.NormalizePath(filepath.Join(nativeDir, "only.ts"))
+	if err := os.WriteFile(nativeOnlyFile, []byte("export const y = 2;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entries := config.RslintConfig{
+		{
+			Files: []string{"**/*.ts"},
+			Rules: config.Rules{"no-debugger": "error"},
+		},
+		{
+			Files:   []string{"plugin/**/*.ts"},
+			Plugins: []string{"external"},
+			Rules:   config.Rules{"external/check": "error"},
+		},
+	}
+
+	for _, tc := range []struct {
+		name           string
+		files          []string
+		singleThreaded bool
+		wantPrewarms   []int
+	}{
+		{
+			name:         "below threshold (63 plugin files)",
+			files:        pluginFiles[:63],
+			wantPrewarms: nil,
+		},
+		{
+			name:         "64 total files but only 63 plugin targets",
+			files:        append(slices.Clone(pluginFiles[:63]), nativeOnlyFile),
+			wantPrewarms: nil,
+		},
+		{
+			name:           "single-threaded suppresses prewarm at 64 plugin files",
+			files:          pluginFiles,
+			singleThreaded: true,
+			wantPrewarms:   nil,
+		},
+		{
+			name:         "64 plugin files prewarms once before Program reads",
+			files:        pluginFiles,
+			wantPrewarms: []int{64},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var outBuf bytes.Buffer
+			cli := ipc.NewChannel(bytes.NewReader(nil), &outBuf)
+			t.Cleanup(func() {
+				_ = cli.Close()
+			})
+
+			catalog := explicitConfigCatalogForTest(dir, entries)
+			catalog.EslintPlugins = []config.EslintPluginEntry{{Prefix: "external", RuleNames: []string{"check"}}}
+			fsys := &commandReadCountingFS{FS: bundled.WrapFS(osvfs.FS()), reads: make(map[string]int)}
+			var prewarms []int
+			code, _, stderr := runLintCommandWithDispatcherForTest(t, dir, lintArgs{
+				ConfigCatalog:  catalog,
+				FS:             fsys,
+				AllowFiles:     tc.files,
+				Format:         "jsonline",
+				NoColor:        true,
+				SingleThreaded: tc.singleThreaded,
+				PrewarmPlugins: func(expectedFiles int) {
+					prewarms = append(prewarms, expectedFiles)
+					if fsys.readCount(tc.files[0]) != 0 {
+						t.Errorf("PrewarmPlugins called after Program already read %s", tc.files[0])
+					}
+					if err := sendPrewarmPlugins(cli, expectedFiles); err != nil {
+						t.Errorf("sendPrewarmPlugins: %v", err)
+					}
+				},
+			}, linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+				results := make([]linter.EslintPluginFileResult, len(req.Files))
+				for i, f := range req.Files {
+					results[i] = linter.EslintPluginFileResult{FilePath: f.Path}
+				}
+				return &linter.EslintPluginLintResult{Results: results}, nil
+			}))
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr)
+			}
+			if !slices.Equal(prewarms, tc.wantPrewarms) {
+				t.Fatalf("prewarm calls = %v, want %v", prewarms, tc.wantPrewarms)
+			}
+
+			reader := bufio.NewReader(&outBuf)
+			var wireFrames []map[string]any
+			for {
+				msg, err := ipc.ReadFrame(reader)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("ReadFrame: %v", err)
+				}
+				if msg.ID != 0 || msg.Kind != kindPrewarmPlugins {
+					t.Fatalf("frame = (id=%d, kind=%q), want (0, %q)", msg.ID, msg.Kind, kindPrewarmPlugins)
+				}
+				var raw map[string]any
+				if err := msg.Decode(&raw); err != nil {
+					t.Fatalf("decode raw prewarmPlugins payload: %v", err)
+				}
+				wireFrames = append(wireFrames, raw)
+			}
+			if len(wireFrames) != len(tc.wantPrewarms) {
+				t.Fatalf("received %d prewarmPlugins wire frames (%#v), want %d", len(wireFrames), wireFrames, len(tc.wantPrewarms))
+			}
+			for i, raw := range wireFrames {
+				if got, ok := raw["expectedFiles"].(float64); !ok || int(got) != tc.wantPrewarms[i] || len(raw) != 1 {
+					t.Fatalf("wire frame[%d] = %#v, want {\"expectedFiles\": %d}", i, raw, tc.wantPrewarms[i])
+				}
+			}
+		})
 	}
 }

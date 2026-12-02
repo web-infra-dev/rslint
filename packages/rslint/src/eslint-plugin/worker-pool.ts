@@ -886,8 +886,8 @@ export class WorkerPool {
   private closed = false;
   private initStarted = false;
   private shutdownPromise?: Promise<void>;
-  /** A failed spawn keeps the remaining live workers without a retry storm.
-   *  If a slot exited, a later busy wave probes one recovery worker. */
+  /** A failed spawn keeps the remaining live workers without a retry storm;
+   *  a later busy wave probes one recovery worker within remaining budgets. */
   private growthDisabled = false;
   /** Counts failed spare-slot recovery probes after exited slots exhaust their
    *  retry cap, bounding recovery attempts on persistent faults. */
@@ -903,6 +903,8 @@ export class WorkerPool {
   private batchWave = 0;
   /** Highest batchWave whose spawn/respawn attempt rejected. */
   private lastFailedWave = -1;
+  /** True when a prewarm expansion failed before any queued batch recovery probe. */
+  private prewarmFailed = false;
   /** Consecutive lintBatch arrivals that found no idle ready worker and left
    *  unreserved queued tasks, enabling adaptive scale-up on small-batch streams. */
   private congestedBatchArrivals = 0;
@@ -1048,9 +1050,7 @@ export class WorkerPool {
       throw new Error('WorkerPool: init called twice');
     }
     this.initStarted = true;
-    if (this.opts.workerCount === 0) {
-      return;
-    }
+    if (this.opts.workerCount === 0) return;
     // Adopt ready workers immediately so crash recovery can find their slots.
     // Wait for all starts before cleaning up a failed warmup.
     const settled = await Promise.allSettled(
@@ -1072,6 +1072,44 @@ export class WorkerPool {
     if (this.closed) {
       await this.shutdownPromise;
       throw new Error('WorkerPool: closed during initialization');
+    }
+  }
+
+  /**
+   * Hint upcoming plugin-lint file demand so initialized adaptive pools can
+   * start additional background workers while Go constructs TypeScript Programs.
+   */
+  prewarm(expectedFiles: number): void {
+    if (
+      this.closed ||
+      !Number.isFinite(expectedFiles) ||
+      this.workers.length === 0
+    ) {
+      return;
+    }
+    const demand = Math.trunc(expectedFiles);
+    if (
+      !this.adaptiveGrowth ||
+      demand <= 0 ||
+      this.opts.workerCount <= 1 ||
+      this.growthDisabled
+    ) {
+      return;
+    }
+    let liveOrReserved = this.startingWorkers.size;
+    for (const slot of this.workers) {
+      if (slot.ready || slot.respawning) liveOrReserved++;
+    }
+    const desired = Math.min(
+      this.opts.workerCount,
+      demand,
+      Math.max(this.opts.warmupWorkerCount, desiredAdaptiveWorkers(demand)),
+    );
+    const spareSlots =
+      this.opts.workerCount - this.workers.length - this.startingWorkers.size;
+    const toSpawn = Math.min(spareSlots, desired - liveOrReserved);
+    for (let i = 0; i < toSpawn && !this.closed; i++) {
+      this.spawnExpansionWorker(false, this.batchWave, true);
     }
   }
 
@@ -1567,6 +1605,7 @@ export class WorkerPool {
   private spawnExpansionWorker(
     isRecoveryProbe = false,
     originWave = this.batchWave,
+    fromPrewarm = false,
   ): void {
     void this.startWorker().then(
       () => {
@@ -1574,6 +1613,7 @@ export class WorkerPool {
         this.failedRecoveryProbes = 0;
         if (originWave > this.lastFailedWave) {
           this.growthDisabled = false;
+          this.prewarmFailed = false;
         }
         this.kickQueue();
       },
@@ -1581,6 +1621,9 @@ export class WorkerPool {
         if (this.closed) return;
         if (isRecoveryProbe) {
           this.failedRecoveryProbes++;
+        }
+        if (fromPrewarm) {
+          this.prewarmFailed = true;
         }
         this.lastFailedWave = Math.max(
           this.lastFailedWave,
@@ -1721,7 +1764,7 @@ export class WorkerPool {
     const maxCapacity = spareSlots + revivableCount;
     const canProbeRecovery =
       this.growthDisabled &&
-      hasFailedSlot &&
+      (hasFailedSlot || this.prewarmFailed) &&
       starting === 0 &&
       respawning === 0 &&
       this.batchWave > this.lastFailedWave &&
@@ -2403,6 +2446,7 @@ export class WorkerPool {
         if (originWave > this.lastFailedWave) {
           this.growthDisabled = false;
           this.failedRecoveryProbes = 0;
+          this.prewarmFailed = false;
         }
         // Replacement is ready and idle — let it pick up queued
         // tasks that piled up while the original was respawning.

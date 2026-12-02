@@ -63,10 +63,21 @@ const (
 	kindShutdown        ipc.MessageKind = "shutdown"        // Go → Node: lint done
 	kindOutput          ipc.MessageKind = "output"          // Go → Node: forwarded stdout text (request = acknowledged)
 	kindPluginLint      ipc.MessageKind = "pluginLint"      // Go → Node: execute one logical plugin request
+	kindPrewarmPlugins  ipc.MessageKind = "prewarmPlugins"  // Go → Node: prewarm plugin workers while Programs build
 	kindLoadConfigs     ipc.MessageKind = "loadConfigs"     // Go → Node: evaluate one config frontier
 	kindActivateConfigs ipc.MessageKind = "activateConfigs" // Go → Node: prepare the effective config/plugin set
 	kindPrepareConfigs  ipc.MessageKind = "prepareConfigs"  // Go → Node: start activation, return planning metadata
 )
+
+type prewarmPluginsPayload struct {
+	ExpectedFiles int `json:"expectedFiles"`
+}
+
+func sendPrewarmPlugins(ch *ipc.Channel, expectedFiles int) error {
+	return ch.SendNotification(kindPrewarmPlugins, prewarmPluginsPayload{
+		ExpectedFiles: expectedFiles,
+	})
+}
 
 // initPayload mirrors the IPC `init` message sent by engine.ts. Field shape
 // is the wire contract — keep in sync with packages/rslint/src/engine.ts.
@@ -365,6 +376,9 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 	var timingTable string
 	baseArgs.DeferTimingTable = func(table string) { timingTable = table }
 	baseArgs.StartWriter = acknowledgedOutputWriter{ctx: ctx, channel: ch}
+	baseArgs.PrewarmPlugins = func(expectedFiles int) {
+		_ = sendPrewarmPlugins(ch, expectedFiles)
+	}
 
 	exitCode := handleLintCommand(baseArgs, ctx, dispatch)
 

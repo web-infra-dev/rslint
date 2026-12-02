@@ -73,6 +73,9 @@ type lintArgs struct {
 	// after read-only target/Program preparation and before any lint or fixes.
 	// The command also joins it on early failure. Nil means already activated.
 	CompleteConfigActivation func() error
+	// PrewarmPlugins notifies the host of expected plugin-lint file demand so
+	// additional workers can warm while TypeScript Programs are constructed.
+	PrewarmPlugins func(expectedFiles int)
 }
 
 // repeatedFlag collects multiple values for the same flag (e.g. --rule used multiple times).
