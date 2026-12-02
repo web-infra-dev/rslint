@@ -3,7 +3,6 @@ package linter
 import (
 	"cmp"
 	"errors"
-	"math"
 	"runtime"
 	"slices"
 	"sort"
@@ -221,6 +220,11 @@ func estimateProgramLintShards(plan *programLintPlan, maxWorkers int) int {
 // programCheckerHint reads immutable options without creating or locking a
 // checker. The pool's default shape is a scheduling hint, not a contract.
 func programCheckerHint(source *program.Program) int {
+	if source.HasReclaimableCheckerPool() {
+		if hint := source.ConfiguredCheckerCount(); hint > 0 {
+			return hint
+		}
+	}
 	checkers := 4
 	if configured := source.Options().Checkers; configured != nil {
 		checkers = max(1, *configured)
@@ -262,6 +266,10 @@ const (
 	untypedProgramMinWeight = 60  // minimum floor for checker-free AST batches
 )
 
+func extraCheckerMemoryWeight(files int) int {
+	return min(maxExtraCheckerWeight, max(minExtraCheckerWeight, files/2))
+}
+
 // estimateProgramMemoryWeight estimates a Program's relative resident heap cost
 // from its root/target counts and active checker pool. Extra checker caches
 // scale with project size so micro-packages are not penalized with large-project
@@ -272,8 +280,7 @@ func estimateProgramMemoryWeight(typed bool, rootFileCount, targetCount, checker
 		return max(untypedProgramMinWeight, (files+1)/2)
 	}
 	extraCheckers := max(0, checkerCount-1)
-	perExtraChecker := min(maxExtraCheckerWeight, max(minExtraCheckerWeight, files/2))
-	return typedProgramBaseWeight + files + extraCheckers*perExtraChecker
+	return typedProgramBaseWeight + files + extraCheckers*extraCheckerMemoryWeight(files)
 }
 
 // loadedProgramWeightFiles counts non-default-library SourceFiles in an already
@@ -871,24 +878,15 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 	}
 }
 
-// downgradeAfterNative releases the active Program compute slot and excess
-// checker shards/memory once pre-native diagnostics and native lint have joined,
-// leaving only plugin dispatch (syntax-only AST frames or a single-anchor typed
-// session whose full multi-checker Program weight remains accounted) in flight
-// under activeUnits and memBudget bounds.
-func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWeight int) {
-	r.downgradeAfterNativeWithRetainedASTs(retainedShards, retainedWeight, nil)
-}
-
-func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
-	retainedShards int,
-	privateWeight int,
-	retainedASTs []*ast.SourceFile,
-) {
+// downgradeTypedAfterNative releases the active Program compute slot and excess
+// native shards once pre-native diagnostics and native lint have joined, while
+// keeping the typed Program's shared SourceFile ASTs registered until close,
+// keeping any sibling syntax-only cache additive, and deducting only the weight
+// of checker instances actually reclaimed.
+func (r *programReservation) downgradeTypedAfterNative(retainedShards int, reclaimedCheckerWeight int) {
 	if r == nil {
 		return
 	}
-	retainProgramASTs := privateWeight == math.MaxInt
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -905,33 +903,71 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
-	if !retainProgramASTs {
-		a.privateMemUsed -= r.memWeight
-		r.memWeight = 0
-		r.releaseRetainedASTsLocked()
-		r.releaseProgramASTsLocked()
-		sizeHint := max(len(r.pluginASTs), len(retainedASTs))
-		if a.liveASTs == nil && sizeHint > 0 {
-			a.liveASTs = make(map[*ast.SourceFile]liveASTRefs, sizeHint)
-		}
-		if !r.pluginASTsPooled {
-			r.pluginASTsPooled = true
-			for sf := range r.pluginASTs {
-				a.addRetainedASTLocked(sf)
-			}
-		}
-		if len(retainedASTs) > 0 {
-			for _, sf := range retainedASTs {
-				a.addRetainedASTLocked(sf)
-			}
-			r.retainedASTs = retainedASTs
-		}
-		// Keep the active-plugin base floor independent of shared-pool AST
-		// ownership so admission never depends on whether co-resident Programs
-		// load shared trees before or after this unit finishes native lint.
-		r.pluginBaseWeight = max(0, privateWeight)
-		r.reconcilePluginPrivateLocked()
+	if reclaimedCheckerWeight > 0 {
+		deduct := min(r.memWeight, reclaimedCheckerWeight)
+		a.privateMemUsed -= deduct
+		r.memWeight -= deduct
 	}
+	a.notify()
+}
+
+// downgradeAfterNative releases the active Program compute slot and excess
+// checker shards/memory once pre-native diagnostics and native lint have joined,
+// leaving only syntax-only plugin dispatch in flight under activeUnits and
+// memBudget bounds.
+func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWeight int) {
+	r.downgradeAfterNativeWithRetainedASTs(retainedShards, retainedWeight, nil)
+}
+
+func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
+	retainedShards int,
+	privateWeight int,
+	retainedASTs []*ast.SourceFile,
+) {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !r.holdsProgram {
+		return
+	}
+	if r.building {
+		r.building = false
+		a.building--
+	}
+	r.holdsProgram = false
+	a.programs--
+	retainedShards = max(0, min(retainedShards, r.remaining))
+	a.shards -= r.remaining - retainedShards
+	r.remaining = retainedShards
+	r.retained = retainedShards
+	a.privateMemUsed -= r.memWeight
+	r.memWeight = 0
+	r.releaseRetainedASTsLocked()
+	r.releaseProgramASTsLocked()
+	sizeHint := max(len(r.pluginASTs), len(retainedASTs))
+	if a.liveASTs == nil && sizeHint > 0 {
+		a.liveASTs = make(map[*ast.SourceFile]liveASTRefs, sizeHint)
+	}
+	if !r.pluginASTsPooled {
+		r.pluginASTsPooled = true
+		for sf := range r.pluginASTs {
+			a.addRetainedASTLocked(sf)
+		}
+	}
+	if len(retainedASTs) > 0 {
+		for _, sf := range retainedASTs {
+			a.addRetainedASTLocked(sf)
+		}
+		r.retainedASTs = retainedASTs
+	}
+	// Keep the active-plugin base floor independent of shared-pool AST
+	// ownership so admission never depends on whether co-resident Programs
+	// load shared trees before or after this unit finishes native lint.
+	r.pluginBaseWeight = max(0, privateWeight)
+	r.reconcilePluginPrivateLocked()
 	a.notify()
 }
 

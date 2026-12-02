@@ -6369,6 +6369,80 @@ func TestPlannedProjectFallbackInvalidationAndMultiProjectFallbacks(t *testing.T
 			t.Fatalf("Site 4 fallback error mismatch: got %v, want %v", fallbackErr, baselineErr)
 		}
 	})
+
+	t.Run("fallback-respects-current-build-request-one-shot-pool-lifetime", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"a.json":     `{"files":["legacy.js","ts_only.ts"],"compilerOptions":{"allowJs":false,"noLib":true}}`,
+			"b.json":     `{"files":["legacy.js"],"compilerOptions":{"allowJs":true,"checkJs":false,"noEmit":true,"noLib":true}}`,
+			"legacy.js":  "export const legacy = 1;\n",
+			"ts_only.ts": "export const typed = 2;\n",
+		})
+		fsys := bundled.WrapFS(osvfs.FS())
+		jsTarget := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "legacy.js"))
+		tsTarget := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "ts_only.ts"))
+
+		// Exercise both Site 1 (single-project plan) and Site 3 (cached execution + owners).
+		singleDecl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"a.json"},
+			BaseDirectory: dir,
+		}
+		multiDecl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"a.json", "b.json"},
+			BaseDirectory: dir,
+		}
+		fixtures := []struct {
+			name    string
+			req     ProjectBuildRequest
+			wantLen int
+		}{
+			{
+				name: "single-project-fallback",
+				req: ProjectBuildRequest{
+					Targets:  target.Plan{Files: []target.File{tsTarget}},
+					Policies: map[target.File]rslintconfig.ProjectPolicy{tsTarget: {ExplicitProject: singleDecl}},
+					Scope:    ActiveOwners,
+				},
+				wantLen: 1,
+			},
+			{
+				name: "cached-execution-fallback",
+				req: ProjectBuildRequest{
+					Targets: target.Plan{Files: []target.File{jsTarget, tsTarget}},
+					Policies: map[target.File]rslintconfig.ProjectPolicy{
+						jsTarget: {ExplicitProject: multiDecl},
+						tsTarget: {ExplicitProject: multiDecl},
+					},
+					Scope: ActiveOwners,
+				},
+				wantLen: 2,
+			},
+		}
+		for _, fx := range fixtures {
+			for _, planOneShot := range []bool{false, true} {
+				for _, buildOneShot := range []bool{false, true} {
+					session := NewSession(fsys)
+					planReq := fx.req
+					planReq.OneShot = planOneShot
+					if loads, err := session.PlanLoads(planReq, dir, false); err != nil || len(loads) != 0 {
+						t.Fatalf("%s plan=%v build=%v: expected fallback, got loads=%d err=%v", fx.name, planOneShot, buildOneShot, len(loads), err)
+					}
+					buildReq := fx.req
+					buildReq.OneShot = buildOneShot
+					set, err := session.BuildProjects(buildReq)
+					if err != nil || set.Len() != fx.wantLen {
+						t.Fatalf("%s plan=%v build=%v: BuildProjects len=%d (want %d) err=%v", fx.name, planOneShot, buildOneShot, set.Len(), fx.wantLen, err)
+					}
+					for idx, prog := range set.Programs() {
+						if got := prog.HasReclaimableCheckerPool(); got != buildOneShot {
+							t.Fatalf("%s plan=%v build=%v prog[%d]: HasReclaimableCheckerPool() = %v, want %v",
+								fx.name, planOneShot, buildOneShot, idx, got, buildOneShot)
+						}
+					}
+				}
+			}
+		}
+	})
 }
 
 func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t *testing.T) {
@@ -6610,5 +6684,154 @@ func TestProgramLoadsRootFileCountAndSnapshotRelease(t *testing.T) {
 	text, ok := session.context.parseCache.ReadSourceText(session.context.compilerFS(), tspath.ResolvePath(dir, "a.ts"))
 	if !ok || text != "export const a = 42;" {
 		t.Fatalf("InvalidateSourceSnapshots did not advance source snapshot: ok=%t text=%q", ok, text)
+	}
+}
+
+func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	fixtureFiles := map[string]string{
+		"legacy.js": "export const legacy = 1;\n",
+		"only_b.ts": "export const onlyB = 2;\n",
+	}
+	aFiles := make([]string, 0, 65)
+	bFiles := make([]string, 0, 66)
+	targetPaths := make([]string, 0, 66)
+	for i := range 64 {
+		rel := fmt.Sprintf("f_%02d.ts", i)
+		fixtureFiles[rel] = fmt.Sprintf("export const x%d = %d;\n", i, i)
+		quoted := fmt.Sprintf("%q", rel)
+		aFiles = append(aFiles, quoted)
+		bFiles = append(bFiles, quoted)
+		targetPaths = append(targetPaths, tspath.ResolvePath(dir, rel))
+	}
+	aFiles = append(aFiles, `"legacy.js"`)
+	bFiles = append(bFiles, `"legacy.js"`, `"only_b.ts"`)
+	targetPaths = append(targetPaths, tspath.ResolvePath(dir, "legacy.js"), tspath.ResolvePath(dir, "only_b.ts"))
+
+	fixtureFiles["a.json"] = fmt.Sprintf(`{"compilerOptions":{"allowJs":false,"noLib":true},"files":[%s]}`, strings.Join(aFiles, ","))
+	fixtureFiles["b.json"] = fmt.Sprintf(`{"compilerOptions":{"allowJs":true,"checkJs":true,"noLib":true},"files":[%s]}`, strings.Join(bFiles, ","))
+	writeProgramTestFiles(t, dir, fixtureFiles)
+
+	fsys := bundled.WrapFS(osvfs.FS())
+	config := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+		ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{"a.json", "b.json"}},
+	}}}
+	plan, err := target.Resolve(withGitPolicyForTest(target.Request{
+		Config:          config,
+		ConfigDirectory: dir,
+		FS:              fsys,
+		Files:           rslintconfig.ResolveFileIdentities(targetPaths, fsys),
+	}))
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	session := NewSession(fsys)
+	resolver := configLint.NewResolver(configLint.ResolverOptions{
+		ConfigsByOwner:       map[string]rslintconfig.RslintConfig{dir: config},
+		DefaultRootDirectory: dir,
+		FS:                   fsys,
+		PathSpaces:           plan.PathSpaces(),
+		Catalog:              rules.All(),
+	})
+	policies, err := resolver.ProjectPolicies(plan.Files, false)
+	if err != nil {
+		t.Fatalf("ProjectPolicies: %v", err)
+	}
+	set, err := session.BuildProjects(ProjectBuildRequest{
+		Configs:  map[string]rslintconfig.RslintConfig{dir: config},
+		Targets:  plan,
+		Policies: policies,
+		Scope:    ActiveOwners,
+		OneShot:  true,
+	})
+	if err != nil {
+		t.Fatalf("BuildProjects: %v", err)
+	}
+	if len(set.Programs()) != 2 {
+		t.Fatalf("len(set.Programs()) = %d, want 2", len(set.Programs()))
+	}
+	if got := set.Programs()[0].ConfiguredCheckerCount(); got != 4 {
+		t.Fatalf("a.json ConfiguredCheckerCount = %d, want 4 for 64 bound targets", got)
+	}
+	if got := set.Programs()[1].ConfiguredCheckerCount(); got != 1 {
+		t.Fatalf("b.json ConfiguredCheckerCount = %d, want 1 for 2 bound fallback targets (not inflated by 64 a.json targets)", got)
+	}
+	binding, err := session.LoadCLI(set, plan, dir, false)
+	if err != nil {
+		t.Fatalf("LoadCLI: %v", err)
+	}
+	if len(binding.Programs) != 2 {
+		t.Fatalf("len(binding.Programs) = %d, want 2", len(binding.Programs))
+	}
+	if got := binding.Programs[1].ConfiguredCheckerCount(); got != 1 {
+		t.Fatalf("post-LoadCLI b.json ConfiguredCheckerCount = %d, want 1", got)
+	}
+
+	// Unmatched targets (import-only dependencies and outside files) must not
+	// inflate preliminary checker sizing or trigger Realpath probes on unselected
+	// dependencies during BuildProjects.
+	singleRootDir := tspath.NormalizePath(t.TempDir())
+	singleRootFiles := map[string]string{
+		"tsconfig.json":     `{"compilerOptions":{"noLib":true},"files":["entry.ts"]}`,
+		"outside.ts":        "export const outside = 1;\n",
+		"unselected_dep.ts": "export const unselected = 2;\n",
+	}
+	var imports strings.Builder
+	imports.WriteString("import { unselected } from './unselected_dep';\nexport const u = unselected;\n")
+	selectedPaths := []string{tspath.ResolvePath(singleRootDir, "entry.ts")}
+	for i := range 64 {
+		depRel := fmt.Sprintf("dep_%02d.ts", i)
+		singleRootFiles[depRel] = fmt.Sprintf("export const d%d = %d;\n", i, i)
+		fmt.Fprintf(&imports, "import { d%d } from './dep_%02d';\nexport const r%d = d%d;\n", i, i, i, i)
+		selectedPaths = append(selectedPaths, tspath.ResolvePath(singleRootDir, depRel))
+	}
+	selectedPaths = append(selectedPaths, tspath.ResolvePath(singleRootDir, "outside.ts"))
+	singleRootFiles["entry.ts"] = imports.String()
+	writeProgramTestFiles(t, singleRootDir, singleRootFiles)
+
+	singleConfig := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+		ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{"tsconfig.json"}},
+	}}}
+	singlePlan, err := target.Resolve(withGitPolicyForTest(target.Request{
+		Config:          singleConfig,
+		ConfigDirectory: singleRootDir,
+		FS:              fsys,
+		Files:           rslintconfig.ResolveFileIdentities(selectedPaths, fsys),
+	}))
+	if err != nil {
+		t.Fatalf("singleRoot target.Resolve: %v", err)
+	}
+	singleResolver := configLint.NewResolver(configLint.ResolverOptions{
+		ConfigsByOwner:       map[string]rslintconfig.RslintConfig{singleRootDir: singleConfig},
+		DefaultRootDirectory: singleRootDir,
+		FS:                   fsys,
+		PathSpaces:           singlePlan.PathSpaces(),
+		Catalog:              rules.All(),
+	})
+	singlePolicies, err := singleResolver.ProjectPolicies(singlePlan.Files, false)
+	if err != nil {
+		t.Fatalf("singleRoot ProjectPolicies: %v", err)
+	}
+	countingFS := &targetPlanRealpathCountingFS{FS: fsys, calls: make(map[string]int)}
+	singleSession := NewSession(countingFS)
+	singleSet, err := singleSession.BuildProjects(ProjectBuildRequest{
+		Configs:  map[string]rslintconfig.RslintConfig{singleRootDir: singleConfig},
+		Targets:  singlePlan,
+		Policies: singlePolicies,
+		Scope:    ActiveOwners,
+		OneShot:  true,
+	})
+	if err != nil {
+		t.Fatalf("singleRoot BuildProjects: %v", err)
+	}
+	if len(singleSet.Programs()) != 1 {
+		t.Fatalf("len(singleSet.Programs()) = %d, want 1", len(singleSet.Programs()))
+	}
+	if got := singleSet.Programs()[0].ConfiguredCheckerCount(); got != 1 {
+		t.Fatalf("single-root BuildProjects ConfiguredCheckerCount = %d, want 1 (not inflated to 4 by 64 import-only targets)", got)
+	}
+	unselectedDepPath := tspath.ResolvePath(singleRootDir, "unselected_dep.ts")
+	if got := countingFS.callCount(unselectedDepPath); got != 0 {
+		t.Fatalf("BuildProjects probed Realpath on unselected dependency %d times, want 0", got)
 	}
 }

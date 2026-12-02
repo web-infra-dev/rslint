@@ -58,8 +58,10 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		}
 		c, release := pool.GetChecker(core.WithCheckerLifetime(ctx, core.CheckerLifetimeAPI), nil)
 		defer release()
-		if fromAPI := c.GetGlobalDiagnostics(); len(fromAPI) > 0 {
-			globals = slices.Concat(globals, fromAPI)
+		if c != nil {
+			if fromAPI := c.GetGlobalDiagnostics(); len(fromAPI) > 0 {
+				globals = slices.Concat(globals, fromAPI)
+			}
 		}
 		return compiler.SortAndDeduplicateDiagnostics(globals)
 	case SyntacticDiagnostics:
@@ -76,6 +78,14 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 			// across goroutines so project.CheckerPool cannot alias one checker
 			// onto concurrent workers sharing the same RequestID.
 			ctx = core.WithRequestID(ctx, "")
+			if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+				return pool.collectGroupedFileDiagnostics(
+					ctx,
+					b.raw.SourceFiles(),
+					func(sf *ast.SourceFile) bool { return b.raw.SkipTypeChecking(sf, false) },
+					b.raw.GetSemanticDiagnostics,
+				)
+			}
 		}
 		return b.raw.GetSemanticDiagnostics(ctx, file)
 	case DeclarationDiagnostics:

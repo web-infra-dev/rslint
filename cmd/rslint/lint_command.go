@@ -344,6 +344,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		SingleThreaded:               singleThreaded,
 		SkipLintBinding:              typeCheckOnly,
 		IncludeProgramRootIdentities: format == output.FormatDefault && mode != output.ModeLint,
+		OneShot:                      !fix,
 	}
 	pathSpaces := configCatalog.PathSpaces
 	if pathSpaces != nil {

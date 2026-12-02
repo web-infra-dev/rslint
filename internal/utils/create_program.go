@@ -100,7 +100,7 @@ func CreateProgramFromOptionsLenient(singleThreaded bool, compilerOptions *core.
 // loaders that own config parsing use this to preserve their cache boundary
 // without duplicating compiler construction.
 func CreateProgramFromParsedConfigLenient(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost) (*compiler.Program, error) {
-	return createProgramFromParsedConfigLenient(singleThreaded, config, host, false)
+	return CreateProgramFromParsedConfigLenientWithCheckerPool(singleThreaded, config, host, false, nil)
 }
 
 // CreateProgramFromParsedConfigLenientWithProjectReferences enables the source
@@ -109,18 +109,35 @@ func CreateProgramFromParsedConfigLenient(singleThreaded bool, config *tsoptions
 // TypeScript project service, it admits explicitly listed and triple-slash
 // referenced JavaScript sources without enabling allowJs for config globs.
 func CreateProgramFromParsedConfigLenientWithProjectReferences(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost) (*compiler.Program, error) {
-	// Parsing must retain the authored extension filters. Clone only after
-	// roots are resolved so service options cannot leak into explicit Programs
-	// that share the caller's parsed-config cache.
-	options := *config.CompilerOptions()
-	options.AllowNonTsExtensions = core.TSTrue
-	config = config.WithFileNames(config.FileNames())
-	config.SetCompilerOptions(&options)
-	return createProgramFromParsedConfigLenient(singleThreaded, config, &rootProjectReferenceHost{
-		CompilerHost: host,
-		root:         config,
-		rootPath:     tspath.ToPath(config.ConfigName(), host.GetCurrentDirectory(), host.FS().UseCaseSensitiveFileNames()),
-	}, true)
+	return CreateProgramFromParsedConfigLenientWithCheckerPool(singleThreaded, config, host, true, nil)
+}
+
+// CreateProgramFromParsedConfigLenientWithCheckerPool creates and binds a
+// Program from an already parsed command line with an optional custom
+// CheckerPool factory. When useSourceOfProjectReference is true, project
+// reference source redirects mirror TypeScript project-service discovery.
+func CreateProgramFromParsedConfigLenientWithCheckerPool(
+	singleThreaded bool,
+	config *tsoptions.ParsedCommandLine,
+	host compiler.CompilerHost,
+	useSourceOfProjectReference bool,
+	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
+) (*compiler.Program, error) {
+	if useSourceOfProjectReference {
+		// Parsing must retain the authored extension filters. Clone only after
+		// roots are resolved so service options cannot leak into explicit Programs
+		// that share the caller's parsed-config cache.
+		options := *config.CompilerOptions()
+		options.AllowNonTsExtensions = core.TSTrue
+		config = config.WithFileNames(config.FileNames())
+		config.SetCompilerOptions(&options)
+		host = &rootProjectReferenceHost{
+			CompilerHost: host,
+			root:         config,
+			rootPath:     tspath.ToPath(config.ConfigName(), host.GetCurrentDirectory(), host.FS().UseCaseSensitiveFileNames()),
+		}
+	}
+	return createProgramFromParsedConfigLenient(singleThreaded, config, host, useSourceOfProjectReference, createCheckerPool)
 }
 
 // ts-go identifies a reference cycle back to the current project by its parsed
@@ -140,12 +157,19 @@ func (host *rootProjectReferenceHost) GetResolvedProjectReference(fileName strin
 	return host.CompilerHost.GetResolvedProjectReference(fileName, path)
 }
 
-func createProgramFromParsedConfigLenient(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, useSourceOfProjectReference bool) (*compiler.Program, error) {
+func createProgramFromParsedConfigLenient(
+	singleThreaded bool,
+	config *tsoptions.ParsedCommandLine,
+	host compiler.CompilerHost,
+	useSourceOfProjectReference bool,
+	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
+) (*compiler.Program, error) {
 	opts := compiler.ProgramOptions{
 		Config:                      config,
 		SingleThreaded:              core.TSTrue,
 		Host:                        host,
 		UseSourceOfProjectReference: useSourceOfProjectReference,
+		CreateCheckerPool:           createCheckerPool,
 	}
 	if !singleThreaded {
 		opts.SingleThreaded = core.TSFalse

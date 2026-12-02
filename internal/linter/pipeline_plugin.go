@@ -76,6 +76,14 @@ func (t pluginTask) closeTypes() {
 	}
 }
 
+func (t pluginTask) shrinkCheckersAfterNative() int {
+	reclaimed := 0
+	for _, lease := range t.types {
+		reclaimed += lease.shrinkCheckersAfterNative()
+	}
+	return reclaimed
+}
+
 func newDeferredPluginRun(task pluginTask) (DeferredPluginRun, error) {
 	if len(task.fixCandidates) != 0 {
 		return nil, errors.New("linter pipeline: deferred plugin run retained fix source candidates")

@@ -172,6 +172,30 @@ func (l *pluginTypeLease) close() {
 	})
 }
 
+func (l *pluginTypeLease) shrinkCheckersAfterNative() int {
+	if l == nil || len(l.ids) == 0 {
+		return 0
+	}
+	reclaimed := 0
+	for _, id := range l.ids {
+		pluginTypeSessions.RLock()
+		entry := pluginTypeSessions.byID[id]
+		if entry != nil {
+			entry.mu.RLock()
+		}
+		pluginTypeSessions.RUnlock()
+		if entry == nil {
+			continue
+		}
+		session := entry.session
+		entry.mu.RUnlock()
+		if session != nil {
+			reclaimed += session.ShrinkProgramCheckers()
+		}
+	}
+	return reclaimed
+}
+
 //nolint:nilnil // No eligible plugin targets require no semantic lease.
 func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []EslintPluginFileInput) (*pluginTypeLease, error) {
 	if plan == nil || len(inputs) == 0 {

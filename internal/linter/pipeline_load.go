@@ -112,14 +112,22 @@ func executeObservation(
 			if prepared.hasLoadedPrograms {
 				effectiveRootFiles = prepared.loadedWeightFiles
 			}
+			effectiveCheckers := load.CheckerCount
+			if prepared.actualCheckerCount > 0 {
+				effectiveCheckers = prepared.actualCheckerCount
+			}
+			typed := load.CheckerCount > 0 || effectiveCheckers > 0
+			if typed {
+				prepared.perExtraCheckerWeight = extraCheckerMemoryWeight(max(effectiveRootFiles, load.TargetCount))
+			}
 			actualWeight := estimateProgramMemoryWeight(
-				load.CheckerCount > 0,
+				typed,
 				effectiveRootFiles,
 				load.TargetCount,
-				load.CheckerCount,
+				effectiveCheckers,
 			)
 			var ownedASTs []*ast.SourceFile
-			if load.CheckerCount > 0 {
+			if typed {
 				ownedASTs = prepared.loadedASTs
 			}
 			prepared.loadedASTs = nil
@@ -130,11 +138,14 @@ func executeObservation(
 				reservation.finishBuildWithASTs(actualWeight, ownedASTs)
 			}
 		}
+		if prepared.actualCheckerCount > 0 {
+			retainedCheckers[i] = prepared.actualCheckerCount
+		}
 		if prepared.lease.hasOwnerRelease() || planChanges {
 			// Owner-leased pools and fix planning hold the configured pool capacity
 			// through the last native/plugin borrower. Request-owned immutable loads
 			// release unused native shards on ready()/done() and downgrade post-native.
-			reservation.retainUntilClose(load.CheckerCount)
+			reservation.retainUntilClose(retainedCheckers[i])
 		}
 		if prepared.native != nil && prepared.native.execution != nil && checkerFreeCaps[i] > 0 {
 			prepared.native.execution.options.checkerFreeWorkers = checkerFreeCaps[i]

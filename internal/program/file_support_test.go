@@ -3,6 +3,7 @@ package program
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 )
 
@@ -27,4 +28,16 @@ func TestCompilerOptionsSupportFileName(t *testing.T) {
 			}
 		})
 	}
+}
+
+func HasInitializedReclaimableCheckersForTest(t *testing.T, raw *compiler.Program) bool {
+	t.Helper()
+	if raw == nil {
+		t.Fatal("expected non-nil *compiler.Program")
+	}
+	pool, ok := raw.GetCheckerPool().(*reclaimableCheckerPool)
+	if !ok || pool == nil {
+		t.Fatalf("expected *reclaimableCheckerPool, got %T", raw.GetCheckerPool())
+	}
+	return pool.view.Load() != nil
 }
