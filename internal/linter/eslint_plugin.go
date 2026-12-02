@@ -396,10 +396,41 @@ func newPluginDispatchResources() *pluginDispatchResources {
 	return &pluginDispatchResources{slots: make(chan struct{}, limit), builders: make(chan *pluginProjectionBuffers, limit)}
 }
 
+func releasePluginInputSliceSources(files []EslintPluginFileInput, onSourcesReleased func([]*ast.SourceFile)) {
+	if onSourcesReleased == nil || len(files) == 0 {
+		return
+	}
+	var released []*ast.SourceFile
+	for i := range files {
+		if sf := files[i].SourceFile; sf != nil {
+			if released == nil {
+				released = make([]*ast.SourceFile, 0, len(files)-i)
+			}
+			released = append(released, sf)
+		}
+	}
+	if len(released) > 0 {
+		onSourcesReleased(released)
+		clear(released)
+	}
+}
+
 func (resources *pluginDispatchResources) dispatch(
 	ctx context.Context, dispatch EslintPluginDispatcher, files []EslintPluginFileInput,
 	collectFixes bool, suggestionsMode string, timing *TimingCollector, uniquePaths bool, onDiagnostic DiagnosticHandler,
 	onBatch func(pluginBatchRange), onFailure pluginFileFailureHandler, onDispatched func(EslintPluginLintRequest),
+) ([]EslintPluginProtocolNotice, error) {
+	return resources.dispatchWithSourceRelease(
+		ctx, dispatch, files, collectFixes, suggestionsMode, timing, uniquePaths,
+		onDiagnostic, onBatch, onFailure, onDispatched, nil,
+	)
+}
+
+func (resources *pluginDispatchResources) dispatchWithSourceRelease(
+	ctx context.Context, dispatch EslintPluginDispatcher, files []EslintPluginFileInput,
+	collectFixes bool, suggestionsMode string, timing *TimingCollector, uniquePaths bool, onDiagnostic DiagnosticHandler,
+	onBatch func(pluginBatchRange), onFailure pluginFileFailureHandler, onDispatched func(EslintPluginLintRequest),
+	onSourcesReleased func([]*ast.SourceFile),
 ) ([]EslintPluginProtocolNotice, error) {
 	if resources == nil {
 		resources = newPluginDispatchResources()
@@ -409,6 +440,7 @@ func (resources *pluginDispatchResources) dispatch(
 	// Exported dispatch helpers clone the caller's slice before entering here.
 	defer clear(files)
 	if len(files) == 0 || dispatch == nil {
+		releasePluginInputSliceSources(files, onSourcesReleased)
 		return nil, nil
 	}
 
@@ -505,6 +537,7 @@ func (resources *pluginDispatchResources) dispatch(
 		select {
 		case resources.slots <- struct{}{}:
 		case <-ctx.Done():
+			releasePluginInputSliceSources(batch, onSourcesReleased)
 			for _, f := range batch {
 				onFailure.incomplete(f)
 			}
@@ -534,6 +567,7 @@ func (resources *pluginDispatchResources) dispatch(
 				},
 				onFailure,
 				onDispatched,
+				onSourcesReleased,
 			)
 			return nil
 		})
@@ -773,6 +807,7 @@ func dispatchOneBatch(
 		onSlotNotice,
 		onFailure,
 		onDispatched,
+		nil,
 	)
 }
 
@@ -789,8 +824,21 @@ func dispatchOneBatchWithSlots(
 	onNotice func(int, EslintPluginProtocolNotice),
 	onFailure pluginFileFailureHandler,
 	onDispatched func(EslintPluginLintRequest),
+	onSourcesReleased func([]*ast.SourceFile),
 ) (err error) {
-	defer clear(batch)
+	var projected []*ast.SourceFile
+	flushProjected := func() {
+		if len(projected) > 0 {
+			onSourcesReleased(projected)
+			clear(projected)
+			projected = nil
+		}
+	}
+	defer func() {
+		flushProjected()
+		releasePluginInputSliceSources(batch, onSourcesReleased)
+		clear(batch)
+	}()
 	defer recoverPluginDispatchPanic(&err)
 	// Output buffers stay exclusive until dispatch returns, including errors
 	// and cancellation. No publication/reader lifetime enters the encoder.
@@ -900,6 +948,12 @@ func dispatchOneBatchWithSlots(
 			}
 			// Projection has consumed the syntax borrow. Metadata keeps only its
 			// diagnostic frame; no original input slot pins completed ASTs.
+			if onSourcesReleased != nil && input.SourceFile != nil {
+				if projected == nil {
+					projected = make([]*ast.SourceFile, 0, min(pluginWindowFiles, len(batch)-offset))
+				}
+				projected = append(projected, input.SourceFile)
+			}
 			input.SourceFile = nil
 			batch[offset] = EslintPluginFileInput{}
 			if slots != nil {
@@ -914,6 +968,7 @@ func dispatchOneBatchWithSlots(
 			bytes += len(input.Frame)
 			offset++
 		}
+		flushProjected()
 		if len(window) == 0 {
 			releaseOutput()
 			continue

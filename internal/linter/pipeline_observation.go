@@ -353,7 +353,6 @@ func executeConcurrentObservation(
 		pluginCh         <-chan EslintPluginDispatchOutcome
 		cancelPlugin     context.CancelFunc
 		pluginJoined     bool
-		retainedFiles    []*ast.SourceFile
 		pluginInputCount int
 		pluginASTCount   int
 	)
@@ -372,42 +371,8 @@ func executeConcurrentObservation(
 	}
 	if len(pluginTask.inputs) > 0 && !pluginAfterNative {
 		if reservation != nil && canDowngradeAfterNative {
-			// Capture plugin input ASTs before runRaw clears pluginTask.inputs,
-			// and append any extra response-owned SourceFiles only when scheduled.
-			pluginInputCount = len(pluginTask.inputs)
-			extraCap := 0
-			if retainResultASTs && nativeWork != nil {
-				extraCap = len(nativeWork.files)
-			}
-			if extraCap == 0 && pluginInputCount == 1 {
-				if sf := pluginTask.inputs[0].SourceFile; sf != nil {
-					retainedFiles = []*ast.SourceFile{sf}
-					pluginASTCount = 1
-				}
-			} else {
-				capHint := max(pluginInputCount, extraCap)
-				seen := make(map[*ast.SourceFile]struct{}, capHint)
-				retainedFiles = make([]*ast.SourceFile, 0, capHint)
-				for i := range pluginTask.inputs {
-					if sf := pluginTask.inputs[i].SourceFile; sf != nil {
-						if _, dup := seen[sf]; !dup {
-							seen[sf] = struct{}{}
-							retainedFiles = append(retainedFiles, sf)
-						}
-					}
-				}
-				pluginASTCount = len(retainedFiles)
-				if extraCap > 0 {
-					for i := range nativeWork.files {
-						if sf := nativeWork.files[i].SourceFile; sf != nil {
-							if _, dup := seen[sf]; !dup {
-								seen[sf] = struct{}{}
-								retainedFiles = append(retainedFiles, sf)
-							}
-						}
-					}
-				}
-			}
+			pluginInputCount, pluginASTCount = reservation.beginPluginInputs(pluginTask.inputs)
+			pluginTask.onSourcesReleased = reservation.releasePluginInputASTs
 		}
 		pluginCtx, cancel := context.WithCancel(ctx)
 		cancelPlugin = cancel
@@ -438,12 +403,31 @@ func executeConcurrentObservation(
 	}
 	if pluginCh != nil {
 		if nativeErr == nil && reservation != nil && canDowngradeAfterNative {
+			var responseASTs []*ast.SourceFile
+			if retainResultASTs && len(execution.native.files) > 0 {
+				if len(execution.native.files) == 1 {
+					if sf := execution.native.files[0].SourceFile; sf != nil {
+						responseASTs = []*ast.SourceFile{sf}
+					}
+				} else {
+					seen := make(map[*ast.SourceFile]struct{}, len(execution.native.files))
+					responseASTs = make([]*ast.SourceFile, 0, len(execution.native.files))
+					for i := range execution.native.files {
+						if sf := execution.native.files[i].SourceFile; sf != nil {
+							if _, dup := seen[sf]; !dup {
+								seen[sf] = struct{}{}
+								responseASTs = append(responseASTs, sf)
+							}
+						}
+					}
+				}
+			}
 			pluginWeight := estimateProgramMemoryWeight(false, 0, pluginInputCount, 0)
 			privatePluginWeight := max(0, pluginWeight-(pluginASTCount+1)/2)
 			reservation.downgradeAfterNativeWithRetainedASTs(
 				1,
 				privatePluginWeight,
-				retainedFiles,
+				responseASTs,
 			)
 		}
 		outcome := <-pluginCh

@@ -328,14 +328,16 @@ type programAdmission struct {
 }
 
 type programReservation struct {
-	admission    *programAdmission
-	remaining    int               // protected by admission.mu
-	retained     int               // minimum capacity until close, protected by admission.mu
-	memWeight    int               // private weight excluding shared AST pool, protected by admission.mu
-	programASTs  []*ast.SourceFile // live first-party ASTs while Program is held, protected by admission.mu
-	retainedASTs []*ast.SourceFile // post-native result ASTs retained during plugin tail, protected by admission.mu
-	holdsProgram bool              // protected by admission.mu
-	building     bool              // protected by admission.mu
+	admission        *programAdmission
+	remaining        int                       // protected by admission.mu
+	retained         int                       // minimum capacity until close, protected by admission.mu
+	memWeight        int                       // private weight excluding shared AST pool, protected by admission.mu
+	programASTs      []*ast.SourceFile         // live first-party ASTs while Program is held, protected by admission.mu
+	pluginASTRefs    map[*ast.SourceFile]int32 // pending plugin input ASTs, protected by admission.mu
+	retainedASTs     []*ast.SourceFile         // post-native response ASTs retained until close, protected by admission.mu
+	pluginASTsPooled bool                      // whether pluginASTRefs are registered in liveASTs, protected by admission.mu
+	holdsProgram     bool                      // protected by admission.mu
+	building         bool                      // protected by admission.mu
 }
 
 func (a *programAdmission) memUsedLocked() int {
@@ -376,7 +378,10 @@ func (a *programAdmission) removeProgramASTLocked(sf *ast.SourceFile) {
 	a.liveASTs[sf] = refs
 }
 
-func (a *programAdmission) addRetainedASTLocked(sf *ast.SourceFile) {
+func (a *programAdmission) addRetainedASTCountLocked(sf *ast.SourceFile, count int32) {
+	if sf == nil || count <= 0 {
+		return
+	}
 	if a.liveASTs == nil {
 		a.liveASTs = make(map[*ast.SourceFile]liveASTRefs)
 	}
@@ -384,21 +389,29 @@ func (a *programAdmission) addRetainedASTLocked(sf *ast.SourceFile) {
 	if refs.program == 0 && refs.retained == 0 {
 		a.retainedASTCount++
 	}
-	refs.retained++
+	refs.retained += count
 	a.liveASTs[sf] = refs
 }
 
-func (a *programAdmission) removeRetainedASTLocked(sf *ast.SourceFile) {
+func (a *programAdmission) removeRetainedASTCountLocked(sf *ast.SourceFile, count int32) {
+	if sf == nil || count <= 0 {
+		return
+	}
 	refs, ok := a.liveASTs[sf]
 	if !ok || refs.retained <= 0 {
 		return
 	}
-	refs.retained--
-	if refs.retained == 0 && refs.program == 0 {
-		a.retainedASTCount--
-		delete(a.liveASTs, sf)
+	if count >= refs.retained {
+		refs.retained = 0
+		if refs.program == 0 {
+			a.retainedASTCount--
+			delete(a.liveASTs, sf)
+			return
+		}
+		a.liveASTs[sf] = refs
 		return
 	}
+	refs.retained -= count
 	a.liveASTs[sf] = refs
 }
 
@@ -672,16 +685,93 @@ func (r *programReservation) releaseProgramASTsLocked() {
 	r.programASTs = nil
 }
 
+func (r *programReservation) releasePluginASTsLocked() {
+	if len(r.pluginASTRefs) == 0 {
+		return
+	}
+	if r.pluginASTsPooled {
+		a := r.admission
+		for sf, count := range r.pluginASTRefs {
+			a.removeRetainedASTCountLocked(sf, count)
+		}
+	}
+	clear(r.pluginASTRefs)
+	r.pluginASTRefs = nil
+	r.pluginASTsPooled = false
+}
+
 func (r *programReservation) releaseRetainedASTsLocked() {
 	if len(r.retainedASTs) == 0 {
 		return
 	}
 	a := r.admission
 	for _, sf := range r.retainedASTs {
-		a.removeRetainedASTLocked(sf)
+		a.removeRetainedASTCountLocked(sf, 1)
 	}
 	clear(r.retainedASTs)
 	r.retainedASTs = nil
+}
+
+// beginPluginInputs records the syntax-only plugin inputs whose SourceFile
+// borrows remain live until each frame is projected (or cancelled). References
+// enter liveASTs only when the reservation downgrades after native lint, and
+// each projected window drops its pointers immediately so accounting never
+// extends processed AST lifetimes through the final plugin reply.
+func (r *programReservation) beginPluginInputs(inputs []EslintPluginFileInput) (inputCount int, uniqueASTs int) {
+	inputCount = len(inputs)
+	if r == nil || inputCount == 0 {
+		return inputCount, 0
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.releasePluginASTsLocked()
+	refs := make(map[*ast.SourceFile]int32, inputCount)
+	for i := range inputs {
+		if sf := inputs[i].SourceFile; sf != nil {
+			refs[sf]++
+		}
+	}
+	if len(refs) > 0 {
+		r.pluginASTRefs = refs
+	}
+	return inputCount, len(refs)
+}
+
+func (r *programReservation) releasePluginInputASTs(released []*ast.SourceFile) {
+	if r == nil || len(released) == 0 {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(r.pluginASTRefs) == 0 {
+		return
+	}
+	prevUsed := a.memUsedLocked()
+	for _, sf := range released {
+		if sf == nil {
+			continue
+		}
+		n := r.pluginASTRefs[sf]
+		if n <= 0 {
+			continue
+		}
+		if n == 1 {
+			delete(r.pluginASTRefs, sf)
+		} else {
+			r.pluginASTRefs[sf] = n - 1
+		}
+		if r.pluginASTsPooled {
+			a.removeRetainedASTCountLocked(sf, 1)
+		}
+	}
+	if len(r.pluginASTRefs) == 0 {
+		r.pluginASTRefs = nil
+	}
+	if a.memUsedLocked() < prevUsed {
+		a.notify()
+	}
 }
 
 // finishBuild releases the reservation's in-flight Acquire build slot and
@@ -771,23 +861,34 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
-	prevFullWeight := r.memWeight + (7*len(r.programASTs))/8
+	prevTotal := a.memUsedLocked()
 	if !retainProgramASTs {
+		a.privateMemUsed -= r.memWeight
+		r.memWeight = 0
 		r.releaseRetainedASTsLocked()
-		if len(retainedASTs) > 0 {
-			if a.liveASTs == nil {
-				a.liveASTs = make(map[*ast.SourceFile]liveASTRefs, len(retainedASTs))
+		sizeHint := max(len(r.pluginASTRefs), len(retainedASTs))
+		if a.liveASTs == nil && sizeHint > 0 {
+			a.liveASTs = make(map[*ast.SourceFile]liveASTRefs, sizeHint)
+		}
+		if !r.pluginASTsPooled {
+			r.pluginASTsPooled = true
+			for sf, count := range r.pluginASTRefs {
+				a.addRetainedASTCountLocked(sf, count)
 			}
+		}
+		if len(retainedASTs) > 0 {
 			for _, sf := range retainedASTs {
-				a.addRetainedASTLocked(sf)
+				a.addRetainedASTCountLocked(sf, 1)
 			}
 			r.retainedASTs = retainedASTs
 		}
 		r.releaseProgramASTsLocked()
-		soloRetainedPool := (len(retainedASTs) + 1) / 2
-		maxPrivate := max(0, prevFullWeight-soloRetainedPool)
+		// Cap private plugin weight by remaining headroom under prevTotal after
+		// accounting ONLY for additional pooled AST weight (excluding trees already
+		// charged to co-resident Programs).
+		maxPrivate := max(0, prevTotal-a.memUsedLocked())
 		privateRetained := min(max(0, privateWeight), maxPrivate)
-		a.privateMemUsed += privateRetained - r.memWeight
+		a.privateMemUsed += privateRetained
 		r.memWeight = privateRetained
 	}
 	a.notify()
@@ -802,6 +903,7 @@ func (r *programReservation) close() {
 	defer a.mu.Unlock()
 	a.shards -= r.remaining
 	a.privateMemUsed -= r.memWeight
+	r.releasePluginASTsLocked()
 	r.releaseProgramASTsLocked()
 	r.releaseRetainedASTsLocked()
 	if r.building {

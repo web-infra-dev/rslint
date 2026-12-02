@@ -17,16 +17,17 @@ import (
 var ErrDeferredPluginRunAlreadyInvoked = errors.New("linter pipeline: deferred plugin run already invoked")
 
 type pluginTask struct {
-	resources        *pluginDispatchResources
-	inputs           []EslintPluginFileInput
-	targetPathByWire map[string]string
-	fixCandidates    []fixSourceCandidate
-	collectFixes     bool
-	collectFailures  bool
-	suggestionsMode  string
-	timing           *TimingCollector
-	failure          PluginFailurePolicy
-	types            []*pluginTypeLease
+	resources         *pluginDispatchResources
+	inputs            []EslintPluginFileInput
+	targetPathByWire  map[string]string
+	fixCandidates     []fixSourceCandidate
+	collectFixes      bool
+	collectFailures   bool
+	suggestionsMode   string
+	timing            *TimingCollector
+	failure           PluginFailurePolicy
+	types             []*pluginTypeLease
+	onSourcesReleased func([]*ast.SourceFile)
 }
 
 type fixSourceCandidate struct {
@@ -163,9 +164,9 @@ func (t pluginTask) runRaw(ctx context.Context, dispatcher EslintPluginDispatche
 			}
 		}()
 	}
-	notices, err := resources.dispatch(ctx, dispatcher, t.inputs, t.collectFixes, t.suggestionsMode, t.timing, true,
+	notices, err := resources.dispatchWithSourceRelease(ctx, dispatcher, t.inputs, t.collectFixes, t.suggestionsMode, t.timing, true,
 		func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },
-		func(batch pluginBatchRange) { batches = append(batches, batch) }, onFailure, onDispatched)
+		func(batch pluginBatchRange) { batches = append(batches, batch) }, onFailure, onDispatched, t.onSourcesReleased)
 	for index := range diagnostics {
 		if targetPath, ok := t.targetPathByWire[diagnostics[index].FilePath]; ok {
 			diagnostics[index].FilePath = targetPath
