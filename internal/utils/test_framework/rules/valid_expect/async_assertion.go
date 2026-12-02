@@ -288,7 +288,7 @@ type AsyncAssertionResolver struct {
 	fileHasSameFileNS                     bool
 	symbolSameFileNamespacesCache         map[*ast.Symbol]cachedSameFileNamespaces
 	typeSameFileNamespacesCache           map[*checker.Type]cachedSameFileNamespaces
-	typeUnionCursorCache                  map[*checker.Type]*unionNonSkippedCursor
+	typeUnionCursorCache                  map[*checker.Type]unionNonSkippedCursor
 	sameFileNSTarjan                      *sameFileNSTarjanState
 }
 
@@ -5805,13 +5805,14 @@ const sameFileNamespaceSkipFlags = checker.TypeFlagsStringOrNumberLiteral |
 const maxSameFileNamespaceSteps = 256
 
 type sameFileNSTarjanEntry struct {
-	t            *checker.Type
-	scopes       []*ast.Node
-	entrySteps   int
-	unionFirstNS int
-	unionLastNS  int
-	unionScanned int
-	ok           bool
+	t               *checker.Type
+	scopes          []*ast.Node
+	entrySteps      int
+	unionFirstNS    int
+	unionLastNS     int
+	unionNonSkipped int
+	unionScanned    int
+	ok              bool
 }
 
 var rawUnionMemberReadCounter atomic.Pointer[atomic.Int64]
@@ -5851,14 +5852,22 @@ func (s *sameFileNSTarjanState) reset(r *AsyncAssertionResolver) {
 	s.stack = s.stack[:0]
 }
 
-// unionNonSkippedCursor lazily caches only the non-skipped members scanned so
-// far for a union/intersection whose traversal aborted before completing or
-// exceeding its own step budget. Normal completions and early exits (e.g. a
-// wide object union whose first member exceeds the 64-property limit) allocate
-// nothing and read no trailing members.
+// unionNonSkippedCursor lazily remembers how much of a union/intersection's
+// `t.Types()` slice was already scanned when an enclosing Tarjan DFS aborted
+// before the union completed or exceeded its own step budget.
+//
+// Only unions that actually skipped primitive/literal arms record a cursor;
+// unions whose scanned members are all non-skipped need no filter. No member
+// slice is scanned or copied during abort cleanup: on a subsequent visit,
+// contiguous non-skipped spans zero-copy alias `raw[firstNS:lastNS+1:lastNS+1]`,
+// and only non-contiguous spans allocate a filtered slice.
 type unionNonSkippedCursor struct {
 	parts   []*checker.Type
+	firstNS int
+	lastNS  int
+	nonSkip int
 	scanned int
+	built   bool
 }
 
 // visit runs Tarjan's SCC DFS from `t` to collect all same-file declaring
@@ -5985,21 +5994,45 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 		switch {
 		case t.Flags()&(checker.TypeFlagsUnion|checker.TypeFlagsIntersection) != 0:
 			raw := t.Types()
-			var cursor *unionNonSkippedCursor
+			var cursor unionNonSkippedCursor
+			hasCursor := false
 			if r.typeUnionCursorCache != nil {
-				cursor = r.typeUnionCursorCache[t]
+				cursor, hasCursor = r.typeUnionCursorCache[t]
 			}
-			if cursor != nil {
+			if hasCursor {
+				dirty := false
+				if !cursor.built {
+					cursor.built = true
+					dirty = true
+					if cursor.firstNS >= 0 {
+						if cursor.lastNS-cursor.firstNS+1 == cursor.nonSkip {
+							cursor.parts = raw[cursor.firstNS : cursor.lastNS+1 : cursor.lastNS+1]
+						} else {
+							if c := rawUnionMemberReadCounter.Load(); c != nil {
+								c.Add(int64(cursor.lastNS - cursor.firstNS + 1))
+							}
+							parts := make([]*checker.Type, 0, cursor.nonSkip)
+							for j := cursor.firstNS; j <= cursor.lastNS; j++ {
+								p := raw[j]
+								if p != nil && (p.Flags()&sameFileNamespaceSkipFlags == 0 || p.Alias() != nil) {
+									parts = append(parts, p)
+								}
+							}
+							cursor.parts = parts
+						}
+					}
+				}
 				for _, part := range cursor.parts {
 					if !mergeChild(part) {
 						break
 					}
 				}
-				if !s.aborted && localOK {
+				if !s.aborted && localOK && cursor.scanned < len(raw) {
 					startScanned := cursor.scanned
 					for i := cursor.scanned; i < len(raw); i++ {
 						part := raw[i]
 						cursor.scanned = i + 1
+						dirty = true
 						if part == nil || (part.Flags()&sameFileNamespaceSkipFlags != 0 && part.Alias() == nil) {
 							continue
 						}
@@ -6012,9 +6045,13 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 						c.Add(int64(cursor.scanned - startScanned))
 					}
 				}
+				if dirty {
+					r.typeUnionCursorCache[t] = cursor
+				}
 			} else {
 				firstNS := -1
 				lastNS := -1
+				nonSkipped := 0
 				scanned := len(raw)
 				for i, part := range raw {
 					if part == nil || (part.Flags()&sameFileNamespaceSkipFlags != 0 && part.Alias() == nil) {
@@ -6024,6 +6061,7 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 						firstNS = i
 					}
 					lastNS = i
+					nonSkipped++
 					if !mergeChild(part) {
 						scanned = i + 1
 						break
@@ -6034,6 +6072,7 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 				}
 				s.stack[stackPos].unionFirstNS = firstNS
 				s.stack[stackPos].unionLastNS = lastNS
+				s.stack[stackPos].unionNonSkipped = nonSkipped
 				s.stack[stackPos].unionScanned = scanned
 			}
 		case t.ObjectFlags()&checker.ObjectFlagsReference != 0:
@@ -6192,34 +6231,23 @@ func (r *AsyncAssertionResolver) sameFileDeclaringNamespacesOfType(t *checker.Ty
 				}
 				continue
 			}
-			// Preserve scan progress for any union/intersection still on the
-			// stack (whether the abort happened inside the union itself or in a
-			// sibling property of an enclosing unfinished cycle) so subsequent
-			// registrations never scan already-checked literal arms again.
-			if entry.unionScanned > 0 && (r.typeUnionCursorCache == nil || r.typeUnionCursorCache[entry.t] == nil) {
-				raw := entry.t.Types()
-				var parts []*checker.Type
-				if entry.unionFirstNS >= 0 {
-					if entry.unionFirstNS == entry.unionLastNS {
-						parts = []*checker.Type{raw[entry.unionFirstNS]}
-					} else {
-						if c := rawUnionMemberReadCounter.Load(); c != nil {
-							c.Add(int64(entry.unionLastNS - entry.unionFirstNS + 1))
-						}
-						for j := entry.unionFirstNS; j <= entry.unionLastNS; j++ {
-							p := raw[j]
-							if p != nil && (p.Flags()&sameFileNamespaceSkipFlags == 0 || p.Alias() != nil) {
-								parts = append(parts, p)
-							}
-						}
+			// Preserve scan bounds for any union/intersection still on the
+			// stack that actually skipped primitive/literal arms (whether the
+			// abort happened inside the union itself or in a sibling property
+			// of an enclosing unfinished cycle). Materializing `parts` is
+			// deferred until a subsequent visit so single-use unions pay zero
+			// extra reads and retain zero copied slices.
+			if entry.unionNonSkipped < entry.unionScanned {
+				if _, exists := r.typeUnionCursorCache[entry.t]; !exists {
+					if r.typeUnionCursorCache == nil {
+						r.typeUnionCursorCache = map[*checker.Type]unionNonSkippedCursor{}
 					}
-				}
-				if r.typeUnionCursorCache == nil {
-					r.typeUnionCursorCache = map[*checker.Type]*unionNonSkippedCursor{}
-				}
-				r.typeUnionCursorCache[entry.t] = &unionNonSkippedCursor{
-					parts:   parts,
-					scanned: entry.unionScanned,
+					r.typeUnionCursorCache[entry.t] = unionNonSkippedCursor{
+						firstNS: entry.unionFirstNS,
+						lastNS:  entry.unionLastNS,
+						nonSkip: entry.unionNonSkipped,
+						scanned: entry.unionScanned,
+					}
 				}
 			}
 		}

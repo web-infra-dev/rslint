@@ -4927,4 +4927,75 @@ func TestJestValidExpectBoundedUnionTraversal(t *testing.T) {
 			t.Fatalf("offered %d fixes; want 1 (mask 0 only)", fixCount)
 		}
 	})
+
+	t.Run("distinct-all-object-unions-no-abort-copy", func(t *testing.T) {
+		// Pre-warm 128 shared object variants via 4 fixable groups, then export
+		// 16 distinct recursive unions (`Choices<'kI'> = Variants | Graph<'kI'>`)
+		// whose sibling `Tail<'kI'>` aborts the search. Because all scanned
+		// members are non-skipped (and materialization is deferred until a
+		// second visit), abort cleanup must perform 0 extra raw reads and retain
+		// 0 copied slices: exact reads = 128 (groups) + 16*129 (Choices) = 2192.
+		const (
+			regs  = 16
+			width = 128
+		)
+		var b strings.Builder
+		b.WriteString("export namespace Markers { export const version = 1; }\n")
+		b.WriteString("type Field = 'f0'")
+		for k := 1; k < 58; k++ {
+			fmt.Fprintf(&b, " | 'f%d'", k)
+		}
+		b.WriteString(";\n")
+		b.WriteString("type Meta<I, G> = { [K in Field]: { id: I; group: G; key: K } };\n")
+		b.WriteString("type Variant<K> = { readonly code: K };\n")
+		b.WriteString("type Variants = Variant<0>")
+		for k := 1; k < width; k++ {
+			fmt.Fprintf(&b, " | Variant<%d>", k)
+		}
+		b.WriteString(";\n")
+		b.WriteString("type Choices<I> = Variants | Graph<I>;\n")
+		b.WriteString("type Graph<I> = { choices: Choices<I>; next: Tail<I>; tag: I };\n")
+		b.WriteString("type Tail<I> = {")
+		for k := range 50 {
+			fmt.Fprintf(&b, " x%d: { back: Graph<I> };", k)
+		}
+		b.WriteString(" };\n")
+		var names []string
+		for g := 0; g < width; g += 32 {
+			fmt.Fprintf(&b, "type Group%d = Variant<%d>", g, g)
+			for j := g + 1; j < min(g+32, width); j++ {
+				fmt.Fprintf(&b, " | Variant<%d>", j)
+			}
+			b.WriteString(";\n")
+			name := fmt.Sprintf("pre%d", g)
+			fmt.Fprintf(&b, "declare function test(n: '%s', cb: () => Promise<void>): { payload: Group%d };\n", name, g)
+			fmt.Fprintf(&b, "declare function test(n: '%s', cb: () => void): { payload: Group%d };\n", name, g)
+			names = append(names, name)
+		}
+		for i := range regs {
+			name := fmt.Sprintf("k%d", i)
+			fmt.Fprintf(&b, "declare function test(n: '%s', cb: () => Promise<void>): { g0: Meta<'%s', 0>; inner: { g1: Meta<'%s', 1>; g2: Meta<'%s', 2>; g3: Meta<'%s', 3>; g4: Meta<'%s', 4>; graph: Graph<'%s'> } };\n", name, name, name, name, name, name, name)
+			fmt.Fprintf(&b, "declare function test(n: '%s', cb: () => void): { g0: Meta<'%s', 0>; inner: { g1: Meta<'%s', 1>; g2: Meta<'%s', 2>; g3: Meta<'%s', 3>; g4: Meta<'%s', 4>; graph: Graph<'%s'> } };\n", name, name, name, name, name, name, name)
+			names = append(names, name)
+		}
+		for _, name := range names {
+			fmt.Fprintf(&b, "export const res_%s = test('%s', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n", name, name)
+		}
+		diags, rawReads := lintWithCounter(t, "jest-distinct-all-object-unions-no-abort-copy.ts", b.String())
+		if wantDiags := 4 + regs; len(diags) != wantDiags {
+			t.Fatalf("reported %d diagnostics; want %d", len(diags), wantDiags)
+		}
+		fixCount := 0
+		for _, d := range diags {
+			if len(d.Fixes()) > 0 {
+				fixCount++
+			}
+		}
+		if fixCount != 4 {
+			t.Fatalf("offered %d fixes; want 4 (intro groups only)", fixCount)
+		}
+		if wantReads := int64(width + regs*(width+1)); rawReads != wantReads {
+			t.Fatalf("read %d raw union members; want exactly %d (no abort-cleanup re-scan)", rawReads, wantReads)
+		}
+	})
 }
