@@ -106,18 +106,13 @@ type overloadSummary struct {
 	firstVoidAnyDepDiff     int
 }
 
-type overloadSummaryKey struct {
-	resultMode      callResultObserveMode
-	strictParamMask uint64
-}
-
 type overloadList struct {
-	entries          []indexedOverload
-	strictSummaries  map[callResultObserveMode]*overloadSummary
-	relaxedSummaries map[callResultObserveMode]*overloadSummary
-	maskedSummaries  map[overloadSummaryKey]*overloadSummary
-	strictDiffMask   uint64
-	hasStrictDiff    bool
+	entries               []indexedOverload
+	relaxedSummaries      map[callResultObserveMode]*overloadSummary
+	computedParamDiffs    bool
+	firstStrictParamDiff  []int
+	firstStrictCbDiff     int
+	firstStrictCbVoidDiff int
 }
 
 type literalParamGroupKey struct {
@@ -292,6 +287,7 @@ type AsyncAssertionResolver struct {
 	fileHasSameFileNS                     bool
 	symbolSameFileNamespacesCache         map[*ast.Symbol]cachedSameFileNamespaces
 	typeSameFileNamespacesCache           map[*checker.Type]cachedSameFileNamespaces
+	typeNonSkippedPartsCache              map[*checker.Type][]*checker.Type
 	sameFileNSTarjan                      *sameFileNSTarjanState
 }
 
@@ -4874,7 +4870,11 @@ func (r *AsyncAssertionResolver) isLiteralSiblingArg(arg *ast.Node) bool {
 }
 
 func (r *AsyncAssertionResolver) isContextInsensitiveSiblingArg(arg *ast.Node) bool {
-	if arg == nil {
+	return r.isContextInsensitiveSiblingArgDepth(arg, 0)
+}
+
+func (r *AsyncAssertionResolver) isContextInsensitiveSiblingArgDepth(arg *ast.Node, depth int) bool {
+	if arg == nil || depth > 8 {
 		return false
 	}
 	u := ast.SkipParentheses(arg)
@@ -4886,10 +4886,25 @@ func (r *AsyncAssertionResolver) isContextInsensitiveSiblingArg(arg *ast.Node) b
 			return true
 		}
 	}
-	if u.Kind == ast.KindIdentifier {
+	if u.Kind == ast.KindIdentifier || u.Kind == ast.KindThisKeyword || r.isLiteralSiblingArg(u) {
 		return true
 	}
-	return r.isLiteralSiblingArg(u)
+	switch u.Kind {
+	case ast.KindNonNullExpression:
+		if nn := u.AsNonNullExpression(); nn != nil {
+			return r.isContextInsensitiveSiblingArgDepth(nn.Expression, depth+1)
+		}
+	case ast.KindPropertyAccessExpression:
+		if pa := u.AsPropertyAccessExpression(); pa != nil {
+			return r.isContextInsensitiveSiblingArgDepth(pa.Expression, depth+1)
+		}
+	case ast.KindElementAccessExpression:
+		if ea := u.AsElementAccessExpression(); ea != nil {
+			return r.isContextInsensitiveSiblingArgDepth(ea.Expression, depth+1) &&
+				r.isContextInsensitiveSiblingArgDepth(ea.ArgumentExpression, depth+1)
+		}
+	}
+	return false
 }
 
 const maxPerCallOverloadProbe = 16
@@ -5786,10 +5801,7 @@ const sameFileNamespaceSkipFlags = checker.TypeFlagsStringOrNumberLiteral |
 	checker.TypeFlagsUnknown |
 	checker.TypeFlagsESSymbol
 
-const (
-	maxSameFileNamespaceSteps      = 256
-	maxSameFileNamespaceProbeSteps = 2 * maxSameFileNamespaceSteps
-)
+const maxSameFileNamespaceSteps = 256
 
 type sameFileNSTarjanEntry struct {
 	t          *checker.Type
@@ -5799,20 +5811,22 @@ type sameFileNSTarjanEntry struct {
 }
 
 type sameFileNSTarjanState struct {
-	resolver  *AsyncAssertionResolver
-	nextIndex int
-	steps     int
-	aborted   bool
-	index     map[*checker.Type]int
-	lowLink   map[*checker.Type]int
-	onStack   map[*checker.Type]bool
-	stack     []sameFileNSTarjanEntry
+	resolver         *AsyncAssertionResolver
+	nextIndex        int
+	steps            int
+	preLimitStackLen int
+	aborted          bool
+	index            map[*checker.Type]int
+	lowLink          map[*checker.Type]int
+	onStack          map[*checker.Type]bool
+	stack            []sameFileNSTarjanEntry
 }
 
 func (s *sameFileNSTarjanState) reset(r *AsyncAssertionResolver) {
 	s.resolver = r
 	s.nextIndex = 0
 	s.steps = 0
+	s.preLimitStackLen = 0
 	s.aborted = false
 	clear(s.index)
 	clear(s.lowLink)
@@ -5820,17 +5834,39 @@ func (s *sameFileNSTarjanState) reset(r *AsyncAssertionResolver) {
 	s.stack = s.stack[:0]
 }
 
+// nonSkippedUnionParts returns the non-skipped arms of a union/intersection
+// type, filtering out primitive/unit-literal members once per `*checker.Type`
+// so wide literal unions (e.g. 4,096 string literals plus a recursive member)
+// are never scanned again across visits.
+func (r *AsyncAssertionResolver) nonSkippedUnionParts(t *checker.Type) []*checker.Type {
+	if r.typeNonSkippedPartsCache != nil {
+		if cached, ok := r.typeNonSkippedPartsCache[t]; ok {
+			return cached
+		}
+	}
+	raw := t.Types()
+	var filtered []*checker.Type
+	for _, part := range raw {
+		if part != nil && (part.Flags()&sameFileNamespaceSkipFlags == 0 || part.Alias() != nil) {
+			filtered = append(filtered, part)
+		}
+	}
+	if r.typeNonSkippedPartsCache == nil {
+		r.typeNonSkippedPartsCache = map[*checker.Type][]*checker.Type{}
+	}
+	r.typeNonSkippedPartsCache[t] = filtered
+	return filtered
+}
+
 // visit runs Tarjan's SCC DFS from `t` to collect all same-file declaring
 // `ModuleDeclaration` scopes reachable from `t` in O(V + E), caching the exact
 // result for every member of each completed SCC (including recursive unions and
-// cyclic diamonds) in `resolver.typeSameFileNamespacesCache`. If the root
-// exceeds `maxSameFileNamespaceSteps` while an inner subgraph is still active
-// (e.g. a shared oversized union nested behind arbitrary wrapper objects and
-// sibling fields), the DFS continues up to `maxSameFileNamespaceProbeSteps`
-// (`2 * 256 = 512`): either the shared SCC completes and caches `{ok: false}`
-// directly, or aborting at step 513 proves `steps - entrySteps + 1 > 256` for
-// every active node entered before step 257 (at any nesting depth) and caches
-// `{ok: false}` on all of them so subsequent registrations hit cache in O(1).
+// cyclic diamonds) in `resolver.typeSameFileNamespacesCache`. When `steps`
+// exceeds `maxSameFileNamespaceSteps` while pre-limit ancestors remain active
+// on the stack, the DFS continues only until the deepest pre-limit ancestor
+// exceeds its own `maxSameFileNamespaceSteps` budget (or completes its SCC),
+// and each active node stops exploring additional siblings as soon as its own
+// subtree exceeds `maxSameFileNamespaceSteps`.
 func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 	if s.aborted || t == nil {
 		return
@@ -5851,7 +5887,7 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 	}
 	s.steps++
 	if s.steps > maxSameFileNamespaceSteps {
-		if len(s.stack) <= 1 || s.steps > maxSameFileNamespaceProbeSteps {
+		if s.preLimitStackLen <= 1 || s.steps > s.stack[s.preLimitStackLen-1].entrySteps+maxSameFileNamespaceSteps {
 			s.aborted = true
 			return
 		}
@@ -5864,6 +5900,9 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 	s.onStack[t] = true
 	stackPos := len(s.stack)
 	s.stack = append(s.stack, sameFileNSTarjanEntry{t: t, entrySteps: entrySteps, ok: true})
+	if entrySteps <= maxSameFileNamespaceSteps {
+		s.preLimitStackLen = len(s.stack)
+	}
 
 	tc := r.typeChecker
 	var localScopes []*ast.Node
@@ -5917,6 +5956,10 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 				}
 			}
 		}
+		if s.steps-entrySteps+1 > maxSameFileNamespaceSteps {
+			localOK = false
+			return false
+		}
 		return true
 	}
 
@@ -5932,7 +5975,7 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 	if !s.aborted && localOK {
 		switch {
 		case t.Flags()&(checker.TypeFlagsUnion|checker.TypeFlagsIntersection) != 0:
-			for _, part := range t.Types() {
+			for _, part := range r.nonSkippedUnionParts(t) {
 				if !mergeChild(part) {
 					break
 				}
@@ -6046,6 +6089,9 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 			r.typeSameFileNamespacesCache[s.stack[i].t] = res
 		}
 		s.stack = s.stack[:stackPos]
+		if s.preLimitStackLen > stackPos {
+			s.preLimitStackLen = stackPos
+		}
 	}
 }
 
@@ -7567,75 +7613,111 @@ func (sum *overloadSummary) equivalenceFor(allowAnyCbReturn bool, resolvedDeprec
 	return sum.allEquivalent, sum.firstDiffOrder
 }
 
-func (list *overloadList) getStrictDiffMask(r *AsyncAssertionResolver, argCount int, argIdx int) uint64 {
-	if list.hasStrictDiff {
-		return list.strictDiffMask
+// ensureFirstStrictParamDiffs scans `list.entries` once per `*overloadList` to
+// record the earliest candidate order where each parameter position `j < 64`
+// diverges from `entries[0]` under strict declaration-emit comparison
+// (separately tracking `allowAnyCbReturn` false/true for the callback slot).
+// Call sites with arbitrary `strictParamMask` bit combinations can then derive
+// the exact first differing order in O(min(argCount, 64)) without rescanning
+// the overload list.
+func (list *overloadList) ensureFirstStrictParamDiffs(r *AsyncAssertionResolver, argCount int, argIdx int) {
+	if list.computedParamDiffs {
+		return
 	}
-	list.hasStrictDiff = true
-	if len(list.entries) <= 1 || r == nil || r.typeChecker == nil {
-		return 0
+	list.computedParamDiffs = true
+	list.firstStrictCbDiff = -1
+	list.firstStrictCbVoidDiff = -1
+	n := min(argCount, 64)
+	if n <= 0 || len(list.entries) <= 1 || r == nil || r.typeChecker == nil {
+		return
 	}
 	tc := r.typeChecker
 	first := list.entries[0].sig
 	if first == nil || len(first.TypeParameters()) > 0 {
-		list.strictDiffMask = ^uint64(0)
-		return list.strictDiffMask
+		return
 	}
 	firstParams := first.Parameters()
-	var mask uint64
-	for j := range argCount {
-		if j >= 64 {
-			list.strictDiffMask = ^uint64(0)
-			return list.strictDiffMask
-		}
-		if j >= len(firstParams) || (first.HasRestParameter() && j == len(firstParams)-1) {
-			mask |= uint64(1) << uint(j)
+	firstTypes := make([]*checker.Type, n)
+	firstOpt := make([]bool, n)
+	firstValid := make([]bool, n)
+	diffs := make([]int, n)
+	unresolved := 0
+	for j := range n {
+		diffs[j] = -1
+		if j == argIdx {
 			continue
 		}
-		p0 := tc.GetTypeOfSymbol(firstParams[j])
-		if p0 == nil {
-			mask |= uint64(1) << uint(j)
+		if j < len(firstParams) && (!first.HasRestParameter() || j != len(firstParams)-1) {
+			if p0 := tc.GetTypeOfSymbol(firstParams[j]); p0 != nil {
+				firstTypes[j] = p0
+				firstOpt[j] = isOptionalParamSymbol(firstParams[j])
+				firstValid[j] = true
+			}
+		}
+		unresolved++
+	}
+	trackCb := argIdx >= 0 && argIdx < n
+	firstCbValid := trackCb && argIdx < len(firstParams) && (!first.HasRestParameter() || argIdx != len(firstParams)-1)
+	if trackCb {
+		unresolved += 2
+	}
+	for k := 1; k < len(list.entries) && unresolved > 0; k++ {
+		sig := list.entries[k].sig
+		order := list.entries[k].order
+		if sig == nil || sig == first || len(sig.TypeParameters()) > 0 {
 			continue
 		}
-		for k := 1; k < len(list.entries); k++ {
-			sig := list.entries[k].sig
-			if sig == nil || sig == first || len(sig.TypeParameters()) > 0 {
+		params := sig.Parameters()
+		if trackCb && (list.firstStrictCbDiff < 0 || list.firstStrictCbVoidDiff < 0) {
+			cbValid := firstCbValid && argIdx < len(params) && (!sig.HasRestParameter() || argIdx != len(params)-1)
+			if !cbValid {
+				if list.firstStrictCbDiff < 0 {
+					list.firstStrictCbDiff = order
+					unresolved--
+				}
+				if list.firstStrictCbVoidDiff < 0 {
+					list.firstStrictCbVoidDiff = order
+					unresolved--
+				}
+			} else if params[argIdx] != firstParams[argIdx] {
+				if list.firstStrictCbDiff < 0 && !r.overloadCallbackParamCompatibleForAsync(params[argIdx], firstParams[argIdx], false, true) {
+					list.firstStrictCbDiff = order
+					unresolved--
+				}
+				if list.firstStrictCbVoidDiff < 0 && !r.overloadCallbackParamCompatibleForAsync(params[argIdx], firstParams[argIdx], true, true) {
+					list.firstStrictCbVoidDiff = order
+					unresolved--
+				}
+			}
+		}
+		for j := range n {
+			if j == argIdx || diffs[j] >= 0 {
 				continue
 			}
-			params := sig.Parameters()
-			if j >= len(params) || (sig.HasRestParameter() && j == len(params)-1) {
-				mask |= uint64(1) << uint(j)
-				break
+			if !firstValid[j] || j >= len(params) || (sig.HasRestParameter() && j == len(params)-1) {
+				diffs[j] = order
+				unresolved--
+				continue
 			}
 			pk := tc.GetTypeOfSymbol(params[j])
-			if pk == p0 {
+			if pk == nil || isOptionalParamSymbol(params[j]) != firstOpt[j] {
+				diffs[j] = order
+				unresolved--
 				continue
 			}
-			if j == argIdx {
-				sig0 := overloadCallbackParamPureSingleSig(tc, p0)
-				sigK := overloadCallbackParamPureSingleSig(tc, pk)
-				if sig0 == nil || sigK == nil || !r.signatureThisAndParamsIdentical(sig0, sigK, true) {
-					mask |= uint64(1) << uint(j)
-					break
-				}
-			} else if !r.typesObservablyIdenticalStrictEmit(p0, pk) {
-				mask |= uint64(1) << uint(j)
-				break
+			if pk != firstTypes[j] && !r.typesObservablyIdenticalStrictEmit(pk, firstTypes[j]) {
+				diffs[j] = order
+				unresolved--
 			}
 		}
 	}
-	list.strictDiffMask = mask
-	return mask
+	list.firstStrictParamDiff = diffs
 }
 
 // equivalenceFor queries whether all relevant entries in `list` are equivalent
-// for `(resultMode, strictParamMask)` using monotonic bounds:
-//  1. Check the cached all-strict summary (`^uint64(0)`) first — if equivalent
-//     under all-strict, it holds for every `strictParamMask` in O(1).
-//  2. Otherwise check the cached all-relaxed summary (`0`) — if not equivalent
-//     even under all-relaxed, no mask can make it equivalent in O(1).
-//  3. Only when sandwiched between strict and relaxed, narrow `strictParamMask`
-//     by the list's `strictDiffMask` and cache the exact masked summary lazily.
+// for `(resultMode, strictParamMask)` in O(min(argCount, 64)) after at most one
+// relaxed pass per `resultMode` and one per-parameter strict-diff pass per
+// `*overloadList`.
 func (list *overloadList) equivalenceFor(
 	r *AsyncAssertionResolver,
 	argCount int,
@@ -7654,21 +7736,6 @@ func (list *overloadList) equivalenceFor(
 	if hasSpread {
 		return false, list.entries[0].order
 	}
-	strictSum := list.strictSummaries[resultMode]
-	if strictSum == nil {
-		strictSum = r.summarizeOverloadList(list.entries, argCount, argIdx, false, resultMode, ^uint64(0))
-		if list.strictSummaries == nil {
-			list.strictSummaries = map[callResultObserveMode]*overloadSummary{}
-		}
-		list.strictSummaries[resultMode] = strictSum
-	}
-	strictAllEq, strictFirstDiff := strictSum.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
-	if strictAllEq || (!checkAllCandidates && resolvedOrder >= 0 && strictFirstDiff >= 0 && resolvedOrder <= strictFirstDiff) {
-		return strictAllEq, strictFirstDiff
-	}
-	if strictParamMask == ^uint64(0) {
-		return strictAllEq, strictFirstDiff
-	}
 	relaxedSum := list.relaxedSummaries[resultMode]
 	if relaxedSum == nil {
 		relaxedSum = r.summarizeOverloadList(list.entries, argCount, argIdx, false, resultMode, 0)
@@ -7684,20 +7751,29 @@ func (list *overloadList) equivalenceFor(
 	if !relAllEq && (checkAllCandidates || resolvedOrder < 0 || relFirstDiff < 0 || resolvedOrder > relFirstDiff) {
 		return relAllEq, relFirstDiff
 	}
-	effMask := strictParamMask & list.getStrictDiffMask(r, argCount, argIdx)
-	if effMask == 0 {
-		return relAllEq, relFirstDiff
-	}
-	mKey := overloadSummaryKey{resultMode: resultMode, strictParamMask: effMask}
-	maskedSum := list.maskedSummaries[mKey]
-	if maskedSum == nil {
-		maskedSum = r.summarizeOverloadList(list.entries, argCount, argIdx, false, resultMode, effMask)
-		if list.maskedSummaries == nil {
-			list.maskedSummaries = map[overloadSummaryKey]*overloadSummary{}
+	list.ensureFirstStrictParamDiffs(r, argCount, argIdx)
+	firstDiff = relFirstDiff
+	updateFirstDiff := func(order int) {
+		if order >= 0 && (firstDiff < 0 || order < firstDiff) {
+			firstDiff = order
 		}
-		list.maskedSummaries[mKey] = maskedSum
 	}
-	return maskedSum.equivalenceFor(allowAnyCbReturn, resolvedDeprecated)
+	if argIdx >= 0 && argIdx < len(list.firstStrictParamDiff) && strictParamBit(strictParamMask, argIdx) {
+		if allowAnyCbReturn {
+			updateFirstDiff(list.firstStrictCbVoidDiff)
+		} else {
+			updateFirstDiff(list.firstStrictCbDiff)
+		}
+	}
+	for j, order := range list.firstStrictParamDiff {
+		if j == argIdx || order < 0 {
+			continue
+		}
+		if strictParamBit(strictParamMask, j) {
+			updateFirstDiff(order)
+		}
+	}
+	return firstDiff < 0, firstDiff
 }
 
 func (r *AsyncAssertionResolver) buildOverloadTable(
@@ -8001,7 +8077,7 @@ func (r *AsyncAssertionResolver) candidateRejectedByLiteralSibling(
 		if sig.HasRestParameter() && j == len(params)-1 {
 			break
 		}
-		if !r.isLiteralSiblingArg(arg) {
+		if !r.isContextInsensitiveSiblingArg(arg) {
 			continue
 		}
 		argType := tc.GetTypeAtLocation(arg)

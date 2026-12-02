@@ -1797,6 +1797,15 @@ export function changedDomKey() { return domKeyChanged; }
 						},
 					},
 					{
+						Code: "declare const labels: { readonly ok: 'ok' };\ndeclare function test(n: string, cb: () => void, mode: 'other'): 2;\ndeclare function test(n: string, cb: () => Promise<void>, mode: 'ok'): 1;\ndeclare function test(n: string, cb: () => void, mode: 'ok'): 1;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }, labels.ok);",
+						Output: []string{
+							"declare const labels: { readonly ok: 'ok' };\ndeclare function test(n: string, cb: () => void, mode: 'other'): 2;\ndeclare function test(n: string, cb: () => Promise<void>, mode: 'ok'): 1;\ndeclare function test(n: string, cb: () => void, mode: 'ok'): 1;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); }, labels.ok);",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
 						Code: "export namespace Other { export const x = 1; }\ntype T12 = { left: T0; right: T0 };\ntype T11 = { left: T12; right: T12 };\ntype T10 = { left: T11; right: T11 };\ntype T9 = { left: T10; right: T10 };\ntype T8 = { left: T9; right: T9 };\ntype T7 = { left: T8; right: T8 };\ntype T6 = { left: T7; right: T7 };\ntype T5 = { left: T6; right: T6 };\ntype T4 = { left: T5; right: T5 };\ntype T3 = { left: T4; right: T4 };\ntype T2 = { left: T3; right: T3 };\ntype T1 = { left: T2; right: T2 };\ntype T0 = { left: T1; right: T1 };\ndeclare function test(n: string, cb: () => Promise<void>): { root: T0 };\ndeclare function test(n: string, cb: () => void): { root: T0 };\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
 						Output: []string{
 							"export namespace Other { export const x = 1; }\ntype T12 = { left: T0; right: T0 };\ntype T11 = { left: T12; right: T12 };\ntype T10 = { left: T11; right: T11 };\ntype T9 = { left: T10; right: T10 };\ntype T8 = { left: T9; right: T9 };\ntype T7 = { left: T8; right: T8 };\ntype T6 = { left: T7; right: T7 };\ntype T5 = { left: T6; right: T6 };\ntype T4 = { left: T5; right: T5 };\ntype T3 = { left: T4; right: T4 };\ntype T2 = { left: T3; right: T3 };\ntype T1 = { left: T2; right: T2 };\ntype T0 = { left: T1; right: T1 };\ndeclare function test(n: string, cb: () => Promise<void>): { root: T0 };\ndeclare function test(n: string, cb: () => void): { root: T0 };\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
