@@ -1163,6 +1163,7 @@ func TestResolveTypeScript(t *testing.T) {
 					"#pkg-jsx-esm-only": "jsx-esm-only-pkg/view.jsx",
 					"#pkg-indirect-jsx": "indirect-jsx-pkg/view",
 					"#pkg-jsx-ts-only": "jsx-ts-only-pkg/view.jsx",
+					"#pkg-dev-tsx-then-ts": "dev-tsx-pkg/entry",
 					"#wild-query": "wild-pkg/theme.css?raw",
 					"#wild-frag": "wild-pkg/theme.css#blue",
 					"#wild-missing": ["wild-pkg/missing.css?raw", "./src/theme.css"],
@@ -1258,6 +1259,10 @@ func TestResolveTypeScript(t *testing.T) {
 			writeCond("node_modules/indirect-jsx-pkg/view.ts", "export default 2;")
 			writeCond("node_modules/jsx-ts-only-pkg/package.json", `{"name":"jsx-ts-only-pkg","exports":{"./view.jsx":"./view.jsx"}}`)
 			wantOnlyViewTS := writeCond("node_modules/jsx-ts-only-pkg/view.ts", "export default 1;")
+			writeCond("node_modules/dev-tsx-pkg/package.json", `{"name":"dev-tsx-pkg","exports":{"./entry":{"custom-dev":"./view.tsx","import":"./view.ts","default":"./fallback.cjs"}}}`)
+			wantDevFallbackViewTS := writeCond("node_modules/dev-tsx-pkg/view.ts", "export default 1;")
+			writeCond("node_modules/dev-tsx-pkg/view.d.ts", "export declare const v: number;")
+			writeCond("node_modules/dev-tsx-pkg/fallback.cjs", "module.exports = 1;")
 			writeCond("node_modules/wild-pkg/package.json", `{"name":"wild-pkg","exports":{"./*":"./*"}}`)
 			wantWildCSS := writeCond("node_modules/wild-pkg/theme.css", ".wild{}")
 			writeCond("node_modules/no-ext-pkg/index.ts", "export const ext = 1;")
@@ -1298,6 +1303,7 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#pkg-jsx-esm-only';
 				import '#pkg-indirect-jsx';
 				import '#pkg-jsx-ts-only';
+				import '#pkg-dev-tsx-then-ts';
 				import '#wild-query';
 				import '#wild-frag';
 				import '#wild-missing';
@@ -1361,6 +1367,7 @@ func TestResolveTypeScript(t *testing.T) {
 				"#pkg-jsx-esm-only":             wantESMViewTS,
 				"#pkg-indirect-jsx":             wantIndirectJSX,
 				"#pkg-jsx-ts-only":              wantOnlyViewTS,
+				"#pkg-dev-tsx-then-ts":          wantDevFallbackViewTS,
 				"#wild-query":                   wantWildCSS,
 				"#wild-frag":                    wantWildCSS,
 				"#dist-output":                  wantThemeSrcTS,
@@ -1492,13 +1499,47 @@ func TestResolveTypeScript(t *testing.T) {
 				return tspath.NormalizePath(full)
 			}
 			writeHoist("node_modules/ui/theme", "export const hoisted = 1;")
-			writeHoist("app/package.json", `{"name":"hoist-app","type":"module","imports":{"#theme":"ui/theme"}}`)
+			writeHoist("node_modules/ui-jsx/view.tsx", "export default 0;")
+			writeHoist("app/package.json", `{"name":"hoist-app","type":"module","imports":{"#theme":"ui/theme","#app/view":"ui-jsx/view.jsx"}}`)
 			writeHoist("app/tsconfig.json", `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src"]}`)
 			wantAppUITheme := writeHoist("app/node_modules/ui/theme.ts", "export const local = 1;")
-			hoistEntry := writeHoist("app/src/index.ts", "import '#theme';\n")
+			writeHoist("app/node_modules/ui-jsx/view.ts", "export default 1;")
+			wantAppViewJSX := writeHoist("app/node_modules/ui-jsx/view.jsx", "export default 2;")
+			hoistEntry := writeHoist("app/src/index.ts", "import '#theme';\nimport '#app/view';\n")
 			hoistProgram := loadTSProgram(t, filepath.Join(hoistDir, "app"), "tsconfig.json")
 			hoistCtx, hoistSources := loadFileSources(t, hoistProgram, hoistEntry)
-			assertTSResolved(t, hoistCtx, hoistSources, map[string]string{"#theme": wantAppUITheme})
+			assertTSResolved(t, hoistCtx, hoistSources, map[string]string{
+				"#theme":    wantAppUITheme,
+				"#app/view": wantAppViewJSX,
+			})
+
+			// Higher-priority moduleSuffixes entry (.ios) must not fall through to a lower-priority suffix (.android).
+			platformDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(platformDir); err == nil {
+				platformDir = resolved
+			}
+			writePlatform := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(platformDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writePlatform("package.json", `{"name":"platform-app","type":"module","imports":{"#app/view":"./src/view.jsx"}}`)
+			writePlatform("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","moduleSuffixes":[".ios",".android"]},"include":["src"]}`)
+			writePlatform("src/view.ios.ts", "export default 1;")
+			wantIOSViewJSX := writePlatform("src/view.ios.jsx", "export default 2;")
+			writePlatform("src/view.android.ts", "export default 3;")
+			platformEntry := writePlatform("src/index.ts", "import '#app/view';\n")
+			platformProgram := loadTSProgram(t, platformDir, "tsconfig.json")
+			platformCtx, platformSources := loadFileSources(t, platformProgram, platformEntry)
+			assertTSResolved(t, platformCtx, platformSources, map[string]string{
+				"#app/view": wantIOSViewJSX,
+			})
 
 			// allowArbitraryExtensions: true keeps .d.<ext>.ts priority over an exact node_modules asset file.
 			arbDir := t.TempDir()
