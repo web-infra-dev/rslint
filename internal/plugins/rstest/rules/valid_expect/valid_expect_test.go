@@ -1183,6 +1183,15 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: "declare function onAsync(s: string): void;\ndeclare function onSync(s: string): void;\ndeclare function test(n: string, cb: (notify: typeof onAsync) => Promise<void>): void;\ndeclare function test(n: string, cb: (notify: typeof onSync) => void): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Output: []string{
+					"declare function onAsync(s: string): void;\ndeclare function onSync(s: string): void;\ndeclare function test(n: string, cb: (notify: typeof onAsync) => Promise<void>): void;\ndeclare function test(n: string, cb: (notify: typeof onSync) => void): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
 				Code: `type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
 				Output: []string{
 					`type Future<T> = PromiseLike<T>; declare function test<T>(title: string, cb: () => T | Future<T>): void; test("transparent Future alias", async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });`,
@@ -1470,6 +1479,30 @@ declare function idle(): Promise<void>;
 						Output: []string{
 							`test("explicit Promise<void> under ES2022 + lib ES5", async (): Promise<void> => { await expect(start()).resolves.toBe(7); return idle(); });`,
 						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+				},
+			)
+		})
+		t.Run("exported-generic-result-alias-preserved", func(t *testing.T) {
+			aliasRoot := fixtures.GetRootDir()
+			aliasRoot.FS = utils.NewOverlayVFS(aliasRoot.FS, map[string]string{
+				tspath.ResolvePath(aliasRoot.Dir, "factory.ts"): `interface Secret { status: string }
+export type Task = Promise<Secret>;
+export declare function idle(): Task;
+`,
+			})
+			rule_tester.RunRuleTester(
+				aliasRoot,
+				"tsconfig.json",
+				t,
+				&valid_expect.ValidExpectRule,
+				nil,
+				[]rule_tester.InvalidTestCase{
+					{
+						Code: "import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): R;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
 						Errors: []rule_tester.InvalidTestCaseError{
 							{MessageId: "asyncMustBeAwaited"},
 						},

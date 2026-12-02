@@ -2,6 +2,7 @@ package valid_expect_test
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -2444,6 +2445,25 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Distinct named function declarations with identical non-deprecated,
+			// non-internal signatures (`typeof onAsync` vs `typeof onSync`) remain
+			// structurally equivalent in callback parameter positions, while a
+			// `@deprecated` listener still blocks the edit.
+			{
+				Code: "declare function onAsync(s: string): void;\ndeclare function onSync(s: string): void;\ndeclare function test(n: string, cb: (notify: typeof onAsync) => Promise<void>): void;\ndeclare function test(n: string, cb: (notify: typeof onSync) => void): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Output: []string{
+					"declare function onAsync(s: string): void;\ndeclare function onSync(s: string): void;\ndeclare function test(n: string, cb: (notify: typeof onAsync) => Promise<void>): void;\ndeclare function test(n: string, cb: (notify: typeof onSync) => void): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "/** @deprecated */\ndeclare function onAsync(s: string): void;\ndeclare function onSync(s: string): void;\ndeclare function test(n: string, cb: (notify: typeof onAsync) => Promise<void>): void;\ndeclare function test(n: string, cb: (notify: typeof onSync) => void): void;\ntest('works', notify => { notify('hi'); expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 			{
 				Code: func() string {
 					var b strings.Builder
@@ -3133,6 +3153,43 @@ declare global {
 					Code: `export {}; const Promise = { from: "fixture" }; test("waits", () => { expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
 					Output: []string{
 						`export {}; const Promise = { from: "fixture" }; test("waits", async () => { await expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+			},
+		)
+	})
+
+	// Exported generic call result whose inferred `R` is an exported alias to
+	// `Promise<Secret>` (`Task`) must not degrade to `Promise<Secret>` (TS4023)
+	// when the call result is observed/exported; discarded calls still autofix.
+	t.Run("exported-generic-result-alias-preserved", func(t *testing.T) {
+		aliasRoot := fixtures.GetRootDir()
+		aliasRoot.FS = utils.NewOverlayVFS(aliasRoot.FS, map[string]string{
+			tspath.ResolvePath(aliasRoot.Dir, "factory.ts"): `interface Secret { status: string }
+export type Task = Promise<Secret>;
+export declare function idle(): Task;
+`,
+		})
+		rule_tester.RunRuleTester(
+			aliasRoot,
+			"tsconfig.json",
+			t,
+			&valid_expect.ValidExpectRule,
+			nil,
+			[]rule_tester.InvalidTestCase{
+				{
+					Code: "import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): R;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): R;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
+					Output: []string{
+						"import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): R;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
 					},
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
@@ -3956,6 +4013,12 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			wantHasFix:   false,
 		},
 		{
+			name:         "jest-source-only-aliased-declare-module-shadows-private-interface.ts",
+			code:         `import { test, expect } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } } declare module '@project/jest-types' { namespace Global { interface Fixtures { test(title: string, cb: () => Promise<void>): number; test(title: string, cb: () => void): string } } } const id: string = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
 			name:         "jest-source-only-script-ambient-module-nested-global-jest-it.ts",
 			code:         `declare module 'some-pkg' { global { namespace jest { interface It { (title: string, cb: () => Promise<void>): number; (title: string, cb: () => void): string } } } } const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
 			wantDiagSize: 1,
@@ -4652,5 +4715,75 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		if len(d.Fixes()) == 0 {
 			t.Fatalf("jest-cached-property-comment-scans diagnostic %d had no fix; expected autofix", i)
 		}
+	}
+
+	// Source-only allocation scaling: a 2,048-level dotted namespace chain
+	// (`declare namespace Tree.Level.Level... {}`) must not allocate quadratic
+	// scope-key prefixes when indexing module-private interfaces.
+	var deepNamespace strings.Builder
+	deepNamespace.WriteString("import { expect } from '@jest/globals';\n")
+	deepNamespace.WriteString("interface LocalEnv { readonly port: number }\n")
+	deepNamespace.WriteString("declare namespace Tree")
+	for range 2048 {
+		deepNamespace.WriteString(".Level")
+	}
+	deepNamespace.WriteString(" { export const version: number }\n")
+	deepNamespace.WriteString("declare global {\n  interface Window extends LocalEnv {}\n}\n")
+	deepNamespace.WriteString("window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
+	deepNSFile := tspath.ResolvePath(root.Dir, "jest-source-only-deep-dotted-namespace-2048.ts")
+	deepNamespaceFS := utils.NewOverlayVFS(root.FS, map[string]string{deepNSFile: deepNamespace.String()})
+	deepNSHost := utils.CreateCompilerHost(root.Dir, deepNamespaceFS)
+	deepNSProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{deepNSFile},
+		Host:            deepNSHost,
+		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("deep dotted namespace NewFromRoots: %v", err)
+	}
+	deepNSPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{deepNSProgram},
+		TargetsByProgram: [][]string{{deepNSFile}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     valid_expect.ValidExpectRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return valid_expect.ValidExpectRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("deep dotted namespace PrepareLintPlan: %v", err)
+	}
+	var deepNSDiags []rule.RuleDiagnostic
+	var memBefore, memAfter runtime.MemStats
+	runtime.ReadMemStats(&memBefore)
+	deepNSStart := time.Now()
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       deepNSPlan,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				deepNSDiags = append(deepNSDiags, d)
+			},
+		},
+	}); err != nil {
+		t.Fatalf("deep dotted namespace RunLinter: %v", err)
+	}
+	deepNSElapsed := time.Since(deepNSStart)
+	runtime.ReadMemStats(&memAfter)
+	if deepNSElapsed > 200*time.Millisecond {
+		t.Fatalf("jest-source-only-deep-dotted-namespace-2048 took %v; expected linear scan under 200ms", deepNSElapsed)
+	}
+	if allocBytes := memAfter.TotalAlloc - memBefore.TotalAlloc; allocBytes > 4<<20 {
+		t.Fatalf("jest-source-only-deep-dotted-namespace-2048 allocated %d bytes; expected under 4 MiB", allocBytes)
+	}
+	if len(deepNSDiags) != 1 || len(deepNSDiags[0].Fixes()) == 0 {
+		t.Fatalf("jest-source-only-deep-dotted-namespace-2048 got %d diagnostics (fixes=%v); want 1 fixable diagnostic", len(deepNSDiags), len(deepNSDiags) > 0 && len(deepNSDiags[0].Fixes()) > 0)
 	}
 }

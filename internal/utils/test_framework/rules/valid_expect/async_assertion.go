@@ -191,7 +191,9 @@ type AsyncAssertionResolver struct {
 	sourceOnlyAugmentedCreateRequire      bool
 	modulePrivateInterfacesChecked        bool
 	modulePrivateInterfaces               map[string][]*ast.InterfaceDeclaration
-	scopedDeclaredNames                   map[string]map[string]bool
+	ambientGlobalDeclaredNames            map[string]bool
+	ambientGlobalNestedNames              map[string]bool
+	ambientModuleDeclaredNames            map[string]bool
 	frameworkExportFlagsCache             map[*ast.Symbol]uint8
 	frameworkNamespaceCache               map[*ast.Symbol]cachedFrameworkNamespace
 	sourceOnlyRequireSafeCache            map[*ast.Symbol]bool
@@ -873,64 +875,31 @@ func disqualifyExportAssignment(stmt *ast.Node, disqualified map[string]bool) {
 	}
 }
 
-func moduleDeclScopeSegment(mod *ast.Node) (segment string, isGlobal bool) {
-	if mod == nil || mod.Kind != ast.KindModuleDeclaration {
-		return "", false
-	}
-	if ast.IsGlobalScopeAugmentation(mod) {
-		return "global", true
-	}
-	name := mod.Name()
-	if name == nil {
-		return "", false
-	}
-	switch name.Kind {
-	case ast.KindStringLiteral:
-		return "module:" + name.AsStringLiteral().Text, false
-	case ast.KindIdentifier:
-		return "ns:" + name.AsIdentifier().Text, false
-	}
-	return "", false
-}
+type nestedDeclScopeKind uint8
 
-func joinModuleScopeKey(parentKey string, mod *ast.Node) string {
-	seg, isGlobal := moduleDeclScopeSegment(mod)
-	if seg == "" {
-		return parentKey
-	}
-	if isGlobal || parentKey == "" {
-		return seg
-	}
-	return parentKey + "::" + seg
-}
+const (
+	nestedDeclScopeUnrelated nestedDeclScopeKind = iota
+	nestedDeclScopeGlobalDirect
+	nestedDeclScopeGlobalNested
+	nestedDeclScopeAmbientModule
+)
 
-func indexScopedDeclarations(
-	scopeKey string,
+func indexNestedDeclarations(
+	kind nestedDeclScopeKind,
 	stmts []*ast.Node,
-	scoped map[string]map[string]bool,
+	globalDirect map[string]bool,
+	globalNested map[string]bool,
+	ambientModule map[string]bool,
 	globallyDisqualified map[string]bool,
 ) {
-	recordScoped := func(name string) {
-		if scopeKey == "" || name == "" {
-			return
-		}
-		m := scoped[scopeKey]
-		if m == nil {
-			m = map[string]bool{}
-			scoped[scopeKey] = m
-		}
-		m[name] = true
-	}
-	ensureScopedMap := func() map[string]bool {
-		if scopeKey == "" {
-			return nil
-		}
-		m := scoped[scopeKey]
-		if m == nil {
-			m = map[string]bool{}
-			scoped[scopeKey] = m
-		}
-		return m
+	var target map[string]bool
+	switch kind {
+	case nestedDeclScopeGlobalDirect:
+		target = globalDirect
+	case nestedDeclScopeGlobalNested:
+		target = globalNested
+	case nestedDeclScopeAmbientModule:
+		target = ambientModule
 	}
 	for _, s := range stmts {
 		if s == nil {
@@ -939,82 +908,121 @@ func indexScopedDeclarations(
 		switch s.Kind {
 		case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindClassDeclaration,
 			ast.KindEnumDeclaration, ast.KindFunctionDeclaration:
-			if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
-				recordScoped(id.AsIdentifier().Text)
+			if target != nil {
+				if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
+					target[id.AsIdentifier().Text] = true
+				}
 			}
 		case ast.KindVariableStatement:
-			if vs := s.AsVariableStatement(); vs != nil && vs.DeclarationList != nil {
-				if m := ensureScopedMap(); m != nil {
+			if target != nil {
+				if vs := s.AsVariableStatement(); vs != nil && vs.DeclarationList != nil {
 					for _, decl := range vs.DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 						if decl != nil {
-							recordDeclaredBindingNames(decl.Name(), m)
+							recordDeclaredBindingNames(decl.Name(), target)
 						}
 					}
 				}
 			}
 		case ast.KindImportEqualsDeclaration:
-			if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
-				recordScoped(id.AsIdentifier().Text)
+			if target != nil {
+				if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
+					target[id.AsIdentifier().Text] = true
+				}
 			}
 			if ie := s.AsImportEqualsDeclaration(); ie != nil {
 				disqualifyEntityNameRoot(ie.ModuleReference, globallyDisqualified)
 			}
 		case ast.KindImportDeclaration:
-			if m := ensureScopedMap(); m != nil {
-				disqualifyImportDeclarationNames(s, m)
+			if target != nil {
+				disqualifyImportDeclarationNames(s, target)
 			}
 		case ast.KindExportDeclaration:
 			disqualifyLocalExportDeclaration(s, globallyDisqualified)
 		case ast.KindExportAssignment:
 			disqualifyExportAssignment(s, globallyDisqualified)
 		case ast.KindModuleDeclaration:
-			if !ast.IsGlobalScopeAugmentation(s) {
-				if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
-					recordScoped(id.AsIdentifier().Text)
+			// Walk dotted namespace chains (`namespace A.B.C { ... }`) iteratively
+			// with zero path-string allocations so deeply nested namespaces scale
+			// in O(N) time and O(1) stack/heap space.
+			cur := s
+			curKind := kind
+			curTarget := target
+			for cur != nil && cur.Kind == ast.KindModuleDeclaration {
+				if ast.IsGlobalScopeAugmentation(cur) {
+					curKind = nestedDeclScopeGlobalDirect
+					curTarget = globalDirect
+				} else {
+					if curTarget != nil {
+						if id := cur.Name(); id != nil && id.Kind == ast.KindIdentifier {
+							curTarget[id.AsIdentifier().Text] = true
+						}
+					}
+					if name := cur.Name(); name != nil && name.Kind == ast.KindStringLiteral {
+						curKind = nestedDeclScopeAmbientModule
+						curTarget = ambientModule
+					} else if curKind == nestedDeclScopeGlobalDirect {
+						curKind = nestedDeclScopeGlobalNested
+						curTarget = globalNested
+					}
 				}
+				mod := cur.AsModuleDeclaration()
+				if mod == nil || mod.Body == nil {
+					cur = nil
+					break
+				}
+				if mod.Body.Kind == ast.KindModuleDeclaration {
+					cur = mod.Body
+					continue
+				}
+				if mod.Body.Kind == ast.KindModuleBlock {
+					if mb := mod.Body.AsModuleBlock(); mb != nil && mb.Statements != nil {
+						indexNestedDeclarations(curKind, mb.Statements.Nodes, globalDirect, globalNested, ambientModule, globallyDisqualified)
+					}
+				}
+				break
 			}
-			childKey := joinModuleScopeKey(scopeKey, s)
-			indexScopedDeclarations(childKey, moduleBodyStatements(s.AsModuleDeclaration()), scoped, globallyDisqualified)
 		}
 	}
 }
 
-// enclosingModuleScopeKeys returns the lexical module/namespace/global scope
-// keys enclosing `iface` (e.g. `["global"]` for `declare global { interface Window ... }`,
-// or `["module:@jest/types", "module:@jest/types::ns:Global"]` for `GlobalAdditions`).
-func enclosingModuleScopeKeys(iface *ast.InterfaceDeclaration) []string {
+func enclosingAmbientShadowContext(iface *ast.InterfaceDeclaration) (inGlobal bool, inGlobalNested bool, inAmbientModule bool) {
 	if iface == nil {
-		return nil
+		return false, false, false
 	}
-	var mods []*ast.Node
+	sawNamespaceBeforeGlobal := false
 	for cur := iface.AsNode().Parent; cur != nil; cur = cur.Parent {
-		if cur.Kind == ast.KindModuleDeclaration {
-			mods = append(mods, cur)
+		if cur.Kind != ast.KindModuleDeclaration {
+			continue
+		}
+		if ast.IsGlobalScopeAugmentation(cur) {
+			inGlobal = true
+			if sawNamespaceBeforeGlobal {
+				inGlobalNested = true
+			}
+		} else if name := cur.Name(); name != nil {
+			switch name.Kind {
+			case ast.KindStringLiteral:
+				inAmbientModule = true
+			case ast.KindIdentifier:
+				if !inGlobal {
+					sawNamespaceBeforeGlobal = true
+				}
+			}
 		}
 	}
-	if len(mods) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(mods))
-	curKey := ""
-	for i := len(mods) - 1; i >= 0; i-- {
-		curKey = joinModuleScopeKey(curKey, mods[i])
-		if curKey != "" {
-			keys = append(keys, curKey)
-		}
-	}
-	return keys
+	return inGlobal, inGlobalNested, inAmbientModule
 }
 
 // ensureModulePrivateInterfaces indexes all top-level unexported interfaces in
 // an external module in a single O(N) pass, disqualifying any name that is
 // exported (directly, via `export { ... }`, `export default`/`export =`, or
 // `export import Alias = Target`), imported, or merged with another top-level
-// type/namespace binding. Declarations nested inside `declare global`,
-// `declare module`, or `namespace` blocks are indexed per lexical scope key so
-// only declarations in scopes enclosing an `extends` site can shadow a
-// module-private interface (an unrelated `namespace Other { export const X = 1 }`
-// does not disqualify top-level `interface X`).
+// type/namespace binding. Declarations inside `declare global` (direct vs nested
+// namespaces) and inside any `declare module '<spec>'` (conservatively merged
+// across specifiers because `compilerOptions.paths` can alias two specifiers to
+// the same `.d.ts` file) are recorded in flat per-kind sets with O(1) memory per
+// distinct name, so unrelated top-level namespaces like
+// `namespace Other { export const X = 1 }` never disqualify top-level `interface X`.
 func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 	if r == nil || r.modulePrivateInterfacesChecked {
 		return
@@ -1025,7 +1033,9 @@ func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 	}
 	candidates := map[string][]*ast.InterfaceDeclaration{}
 	disqualified := map[string]bool{}
-	scoped := map[string]map[string]bool{}
+	globalDirect := map[string]bool{}
+	globalNested := map[string]bool{}
+	ambientModule := map[string]bool{}
 	for _, stmt := range r.sourceFile.Statements.Nodes {
 		if stmt == nil {
 			continue
@@ -1063,8 +1073,7 @@ func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 					disqualified[id.AsIdentifier().Text] = true
 				}
 			}
-			topKey := joinModuleScopeKey("", stmt)
-			indexScopedDeclarations(topKey, moduleBodyStatements(stmt.AsModuleDeclaration()), scoped, disqualified)
+			indexNestedDeclarations(nestedDeclScopeUnrelated, []*ast.Node{stmt}, globalDirect, globalNested, ambientModule, disqualified)
 		}
 	}
 	for name := range disqualified {
@@ -1073,19 +1082,34 @@ func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 	if len(candidates) > 0 {
 		r.modulePrivateInterfaces = candidates
 	}
-	if len(scoped) > 0 {
-		r.scopedDeclaredNames = scoped
+	if len(globalDirect) > 0 {
+		r.ambientGlobalDeclaredNames = globalDirect
+	}
+	if len(globalNested) > 0 {
+		r.ambientGlobalNestedNames = globalNested
+	}
+	if len(ambientModule) > 0 {
+		r.ambientModuleDeclaredNames = ambientModule
 	}
 }
 
-func (r *AsyncAssertionResolver) isShadowedInScopes(name string, scopeKeys []string) bool {
-	if r == nil || len(scopeKeys) == 0 || len(r.scopedDeclaredNames) == 0 {
+func (r *AsyncAssertionResolver) isShadowedInAmbientContext(
+	name string,
+	inGlobal bool,
+	inGlobalNested bool,
+	inAmbientModule bool,
+) bool {
+	if r == nil {
 		return false
 	}
-	for _, key := range scopeKeys {
-		if r.scopedDeclaredNames[key][name] {
-			return true
-		}
+	if inGlobal && r.ambientGlobalDeclaredNames[name] {
+		return true
+	}
+	if inGlobalNested && r.ambientGlobalNestedNames[name] {
+		return true
+	}
+	if inAmbientModule && r.ambientModuleDeclaredNames[name] {
+		return true
 	}
 	return false
 }
@@ -1146,7 +1170,7 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembersDepth(
 		}
 		visited[iface] = true
 		typeParamNames := interfaceTypeParamNameSet(iface)
-		enclosingScopes := enclosingModuleScopeKeys(iface)
+		inGlobal, inGlobalNested, inAmbientModule := enclosingAmbientShadowContext(iface)
 		for _, clauseNode := range iface.HeritageClauses.Nodes {
 			if clauseNode == nil || clauseNode.Kind != ast.KindHeritageClause {
 				markAll()
@@ -1173,7 +1197,7 @@ func (r *AsyncAssertionResolver) recordAmbientGlobalObjInterfaceMembersDepth(
 					return
 				}
 				bases, ok := r.resolveModulePrivateInterfaces(baseName)
-				if !ok || r.isShadowedInScopes(baseName, enclosingScopes) {
+				if !ok || r.isShadowedInAmbientContext(baseName, inGlobal, inGlobalNested, inAmbientModule) {
 					markAll()
 					return
 				}
@@ -4675,12 +4699,6 @@ func nominalObjectSymbol(t *checker.Type) *ast.Symbol {
 	if sym.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface|ast.SymbolFlagsModule|ast.SymbolFlagsEnum) != 0 {
 		return sym
 	}
-	if sym.Flags&ast.SymbolFlagsFunction != 0 &&
-		sym.Name != "" &&
-		sym.Name != ast.InternalSymbolNameFunction &&
-		sym.Name != ast.InternalSymbolNameType {
-		return sym
-	}
 	return nil
 }
 
@@ -5416,7 +5434,14 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 	if asyncRet == nil {
 		return true
 	}
-	if fnRetType != nil && r.typesObservablyIdentical(fnRetType, asyncRet) {
+	strictAlias := !isCallResultDiscarded(callNode)
+	sameReturnType := func(a *checker.Type, b *checker.Type) bool {
+		if strictAlias {
+			return r.typesObservablyIdenticalStrictAlias(a, b)
+		}
+		return r.typesObservablyIdentical(a, b)
+	}
+	if fnRetType != nil && sameReturnType(fnRetType, asyncRet) {
 		return false
 	}
 	targetParams := target.Parameters()
@@ -5558,7 +5583,7 @@ func (r *AsyncAssertionResolver) genericCallInferenceChangesOnAsync(
 		matchedWrap := false
 		for _, arm := range internalUtils.UnionTypeParts(rRet) {
 			if arg := r.promisedWrapArg(arm); arg != nil {
-				if !r.typesObservablyIdentical(arg, promisedType) {
+				if !sameReturnType(arg, promisedType) {
 					return true
 				}
 				matchedWrap = true
