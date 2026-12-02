@@ -32,13 +32,21 @@ func (value resolverSettingMarshaler) MarshalJSON() ([]byte, error) {
 
 type countingFS struct {
 	vfs.FS
-	fileChecks atomic.Int64
-	dirChecks  atomic.Int64
-	readCount  atomic.Int64
+	fileChecks   atomic.Int64
+	dirChecks    atomic.Int64
+	readCount    atomic.Int64
+	depPkgChecks atomic.Int64
+	srcTSChecks  atomic.Int64
 }
 
 func (f *countingFS) FileExists(p string) bool {
 	f.fileChecks.Add(1)
+	if strings.Contains(p, "/node_modules/") && tspath.GetBaseFileName(p) == "package.json" {
+		f.depPkgChecks.Add(1)
+	}
+	if tspath.FileExtensionIs(p, tspath.ExtensionTs) && !tspath.FileExtensionIs(p, tspath.ExtensionDts) {
+		f.srcTSChecks.Add(1)
+	}
 	return f.FS.FileExists(p)
 }
 
@@ -1777,14 +1785,18 @@ func TestResolveTypeScript(t *testing.T) {
 			tsProg := program.NewFromCompiler(tsComp)
 			tsCtx, tsBySpec := loadFileSources(t, tsProg, tsExportsEntry)
 			tsCFS.readCount.Store(0)
+			tsCFS.srcTSChecks.Store(0)
 			for spec, want := range wantBySpec {
 				got, ok := ResolveTypeScript(tsCtx, spec, tsBySpec[spec])
 				if !ok || got != want {
 					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", spec, got, ok, want)
 				}
 			}
-			if reads := tsCFS.readCount.Load(); reads > distinctCount+2 {
-				t.Fatalf("%d distinct conditional .ts exports with adjacent .d.ts triggered %d ReadFile calls, want <= %d (no second traced lookup)", distinctCount, reads, distinctCount+2)
+			if reads := tsCFS.readCount.Load(); reads > 2 {
+				t.Fatalf("%d distinct conditional .ts exports with adjacent .d.ts triggered %d ReadFile calls, want <= 2", distinctCount, reads)
+			}
+			if checks := tsCFS.srcTSChecks.Load(); checks > 2*distinctCount+2 {
+				t.Fatalf("%d distinct conditional .ts exports with adjacent .d.ts triggered %d .ts FileExists checks, want <= %d (no second traced lookup)", distinctCount, checks, 2*distinctCount+2)
 			}
 
 			// Hoisted packages where app/node_modules/<pkg>.tsx is probed before root node_modules/<pkg>/src/*.ts must not trigger a second traced lookup.
@@ -1828,6 +1840,7 @@ func TestResolveTypeScript(t *testing.T) {
 			hoistReadsProg := program.NewFromCompiler(hoistComp)
 			hoistReadsCtx, hoistReadsBySpec := loadFileSources(t, hoistReadsProg, hoistReadsEntry)
 			hoistCFS.readCount.Store(0)
+			hoistCFS.srcTSChecks.Store(0)
 			for spec, want := range hoistWant {
 				got, ok := ResolveTypeScript(hoistReadsCtx, spec, hoistReadsBySpec[spec])
 				if !ok || got != want {
@@ -1836,6 +1849,90 @@ func TestResolveTypeScript(t *testing.T) {
 			}
 			if reads := hoistCFS.readCount.Load(); reads > distinctCount+2 {
 				t.Fatalf("%d hoisted .ts exports with adjacent .d.ts triggered %d ReadFile calls, want <= %d (no second traced lookup)", distinctCount, reads, distinctCount+2)
+			}
+			if checks := hoistCFS.srcTSChecks.Load(); checks > 2*distinctCount+2 {
+				t.Fatalf("%d hoisted .ts exports with adjacent .d.ts triggered %d .ts FileExists checks, want <= %d (no second traced lookup)", distinctCount, checks, 2*distinctCount+2)
+			}
+
+			// Traced lookups that actually run (same-stem .tsx probe + adjacent .d.ts) must reuse
+			// the resolver's package.json metadata cache and cache dependency manifest reads per Program.
+			for _, tc := range []struct {
+				name    string
+				pkgJSON string
+				wantDTS bool
+			}{
+				{
+					name:    "conditional types .tsx falling back to default .js",
+					pkgJSON: `{"name":"ui","exports":{"./*":{"types":"./src/*.tsx","default":"./src/*.js"}}}`,
+					wantDTS: false,
+				},
+				{
+					name:    "typesVersions trying .tsx before .ts",
+					pkgJSON: `{"name":"ui","typesVersions":{"*":{"*":["./src/*.tsx","./src/*.ts"]}}}`,
+					wantDTS: false,
+				},
+				{
+					name:    "direct .jsx export with .ts and .d.ts siblings",
+					pkgJSON: `{"name":"ui","exports":{"./*":"./src/*.jsx"}}`,
+					wantDTS: true,
+				},
+			} {
+				tracedDir := t.TempDir()
+				if resolved, err := filepath.EvalSymlinks(tracedDir); err == nil {
+					tracedDir = resolved
+				}
+				writeTraced := func(rel, content string) string {
+					t.Helper()
+					full := filepath.Join(tracedDir, filepath.FromSlash(rel))
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					return tspath.NormalizePath(full)
+				}
+				writeTraced("package.json", `{"name":"traced-app","type":"module","imports":{"#api/*":"ui/*"}}`)
+				writeTraced("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+				writeTraced("node_modules/ui/package.json", tc.pkgJSON)
+				var tracedLines strings.Builder
+				tracedWant := make(map[string]string, distinctCount)
+				for i := range distinctCount {
+					name := fmt.Sprintf("m%02d", i)
+					tsPath := writeTraced("node_modules/ui/src/"+name+".ts", "export const x = 1;")
+					writeTraced("node_modules/ui/src/"+name+".js", "export const x = 1;")
+					dtsPath := writeTraced("node_modules/ui/src/"+name+".d.ts", "export declare const x: number;")
+					if tc.wantDTS {
+						tracedWant["#api/"+name] = dtsPath
+					} else {
+						tracedWant["#api/"+name] = tsPath
+					}
+					fmt.Fprintf(&tracedLines, "import '#api/%s';\n", name)
+				}
+				tracedEntry := writeTraced("src/index.ts", tracedLines.String())
+				tracedCFS := &countingFS{FS: osvfs.FS()}
+				tracedNorm := tspath.NormalizePath(tracedDir)
+				tracedHost := rslintUtils.CreateCompilerHost(tracedNorm, tracedCFS)
+				tracedComp, err := rslintUtils.CreateProgram(true, tracedCFS, tracedNorm, "tsconfig.json", tracedHost)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tracedProg := program.NewFromCompiler(tracedComp)
+				tracedCtx, tracedBySpec := loadFileSources(t, tracedProg, tracedEntry)
+				tracedCFS.readCount.Store(0)
+				tracedCFS.depPkgChecks.Store(0)
+				for spec, want := range tracedWant {
+					got, ok := ResolveTypeScript(tracedCtx, spec, tracedBySpec[spec])
+					if !ok || got != want {
+						t.Fatalf("%s: ResolveTypeScript(%q) = (%q, %v), want (%q, true)", tc.name, spec, got, ok, want)
+					}
+				}
+				if reads := tracedCFS.readCount.Load(); reads > 2 {
+					t.Fatalf("%s: %d distinct imports triggered %d ReadFile calls, want <= 2", tc.name, distinctCount, reads)
+				}
+				if pkgChecks := tracedCFS.depPkgChecks.Load(); pkgChecks > distinctCount {
+					t.Fatalf("%s: %d distinct imports checked dependency package.json %d times, want <= %d (resolver must reuse package metadata on traced pass)", tc.name, distinctCount, pkgChecks, distinctCount)
+				}
 			}
 		})
 

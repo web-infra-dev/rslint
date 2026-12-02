@@ -64,6 +64,13 @@ type hashImportState struct {
 	hasSpecifier       bool
 }
 
+type cachedImportFileKey string
+
+type cachedImportFile struct {
+	text string
+	ok   bool
+}
+
 // singlePackageImportFS replaces only the host package.json with a single
 // synthetic `imports` entry (omitting `name` and `exports` so host
 // self-references are disabled), allowing tsgo's real module.Resolver to
@@ -71,6 +78,7 @@ type hashImportState struct {
 // and bare package targets natively without duplicating TypeScript semantics.
 type singlePackageImportFS struct {
 	vfs.FS
+	p           *program.Program
 	pkgJSONPath string
 	pkgJSONText string
 	probedTSX   []string
@@ -80,7 +88,16 @@ func (f *singlePackageImportFS) ReadFile(p string) (string, bool) {
 	if tspath.ComparePaths(p, f.pkgJSONPath, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}) == 0 {
 		return f.pkgJSONText, true
 	}
-	return f.FS.ReadFile(p)
+	if tspath.GetBaseFileName(p) == "package.json" {
+		if pkg := packagejson.Read(f.p, tspath.GetDirectoryPath(p)); pkg != nil {
+			return pkg.Text(), true
+		}
+	}
+	cached := program.Cached(f.p, cachedImportFileKey(p), func() cachedImportFile {
+		text, ok := f.FS.ReadFile(p)
+		return cachedImportFile{text: text, ok: ok}
+	})
+	return cached.text, cached.ok
 }
 
 func (f *singlePackageImportFS) FileExists(p string) bool {
@@ -347,6 +364,7 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 	cloned.TraceResolution = core.TSFalse
 	importFS := &singlePackageImportFS{
 		FS:          r.p.FS(),
+		p:           r.p,
 		pkgJSONPath: tspath.CombinePaths(r.pkgDir, "package.json"),
 		pkgJSONText: buf.String(),
 	}
@@ -372,9 +390,8 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 			hasDTS := r.p.FS().FileExists(dtsSibling)
 			hasJSX := r.p.FS().FileExists(jsxSibling)
 			if hasDTS || hasJSX {
-				tracedOptions := cloned.Clone()
-				tracedOptions.TraceResolution = core.TSTrue
-				_, traces := module.NewResolver(host, tracedOptions, "", "", nil).ResolveModuleName(request, pkgAnchor, r.mode, nil)
+				cloned.TraceResolution = core.TSTrue
+				_, traces := resolver.ResolveModuleName(request, pkgAnchor, r.mode, nil)
 				if resolvedFromJSXTarget(traces, logicalPath, r.options.ModuleSuffixes, r.p.FS().UseCaseSensitiveFileNames()) {
 					sibling := jsxSibling
 					ext := tspath.ExtensionJsx
