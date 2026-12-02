@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -38,6 +40,9 @@ type preparedObservation struct {
 	reservation           *programReservation
 	readFixText           sourceTextReader
 	targetSyntaxBlocked   bool
+	hasLoadedPrograms     bool
+	loadedWeightFiles     int
+	loadedASTs            []*ast.SourceFile
 	programRootIdentities []string
 }
 
@@ -49,6 +54,7 @@ func prepareObservation(
 	dispatcher EslintPluginDispatcher,
 	planChanges bool,
 	stopOnTargetSyntaxErrors bool,
+	collectWeight bool,
 	reservation *programReservation,
 	sourceReads pluginSourceReadSlots,
 ) (preparedObservation, error) {
@@ -131,12 +137,42 @@ func prepareObservation(
 			}
 		}
 	}
+	loadedWeightFiles := 0
+	hasLoadedPrograms := false
+	var loadedASTs []*ast.SourceFile
+	if collectWeight {
+		var seenASTs map[*ast.SourceFile]struct{}
+		if len(generation.Native.Programs) > 1 {
+			seenASTs = make(map[*ast.SourceFile]struct{})
+		}
+		for _, prog := range generation.Native.Programs {
+			if prog == nil {
+				continue
+			}
+			hasLoadedPrograms = true
+			files := prog.FirstPartySourceFiles()
+			if seenASTs == nil {
+				loadedASTs = files
+				break
+			}
+			for _, sf := range files {
+				if _, dup := seenASTs[sf]; !dup {
+					seenASTs[sf] = struct{}{}
+					loadedASTs = append(loadedASTs, sf)
+				}
+			}
+		}
+		loadedWeightFiles = len(loadedASTs)
+	}
 	prepared := preparedObservation{
 		native:                nativeWork,
 		plugin:                pluginWork,
 		lease:                 lease,
 		reservation:           reservation,
 		targetSyntaxBlocked:   targetSyntaxBlocked,
+		hasLoadedPrograms:     hasLoadedPrograms,
+		loadedWeightFiles:     loadedWeightFiles,
+		loadedASTs:            loadedASTs,
 		programRootIdentities: generation.ProgramRootIdentities,
 	}
 	if planChanges {
@@ -331,7 +367,19 @@ func executeConcurrentObservation(
 			break
 		}
 	}
+	if len(pluginTask.inputs) > 0 && reservation != nil {
+		for _, lease := range pluginTask.types {
+			lease.setSyntaxSessionHooks(
+				reservation.recordSyntaxSessionParse,
+				reservation.releaseSyntaxSession,
+			)
+		}
+	}
 	if len(pluginTask.inputs) > 0 && !pluginAfterNative {
+		if reservation != nil && canDowngradeAfterNative {
+			reservation.beginPluginInputs(pluginTask.inputs)
+			pluginTask.onSourcesReleased = reservation.releasePluginInputASTs
+		}
 		pluginCtx, cancel := context.WithCancel(ctx)
 		cancelPlugin = cancel
 		ch := make(chan EslintPluginDispatchOutcome, 1)
@@ -360,14 +408,33 @@ func executeConcurrentObservation(
 		cancelPlugin()
 	}
 	if pluginCh != nil {
-		if nativeErr == nil && canDowngradeAfterNative {
-			retainedASTs := len(pluginTask.inputs)
-			if retainResultASTs {
-				retainedASTs = max(retainedASTs, len(execution.native.files))
+		if nativeErr == nil && reservation != nil && canDowngradeAfterNative {
+			var responseASTs []*ast.SourceFile
+			if retainResultASTs && len(execution.native.files) > 0 {
+				if len(execution.native.files) == 1 {
+					if sf := execution.native.files[0].SourceFile; sf != nil {
+						responseASTs = []*ast.SourceFile{sf}
+					}
+				} else {
+					seen := make(map[*ast.SourceFile]struct{}, len(execution.native.files))
+					responseASTs = make([]*ast.SourceFile, 0, len(execution.native.files))
+					for i := range execution.native.files {
+						if sf := execution.native.files[i].SourceFile; sf != nil {
+							if _, dup := seen[sf]; !dup {
+								seen[sf] = struct{}{}
+								responseASTs = append(responseASTs, sf)
+							}
+						}
+					}
+				}
 			}
-			reservation.downgradeAfterNative(
+			// Keep the active plugin floor for outstanding IPC requests and the live
+			// syntax session until plugin dispatch finishes, independently of how
+			// many original input ASTs have already been projected and released.
+			reservation.downgradeAfterNativeWithRetainedASTs(
 				1,
-				estimateProgramMemoryWeight(false, 0, retainedASTs, 0),
+				untypedProgramMinWeight,
+				responseASTs,
 			)
 		}
 		outcome := <-pluginCh
@@ -375,6 +442,14 @@ func executeConcurrentObservation(
 		execution.pluginKind = pluginObservationJoined
 		execution.pluginOutcome = outcome
 	} else if pluginAfterNative && nativeErr == nil && ctx.Err() == nil {
+		if reservation != nil && canDowngradeAfterNative {
+			// Native checker shards and program-wide diagnostics have joined;
+			// release the active Program compute slot and excess CPU shards while
+			// preserving full reconciled multi-checker memory weight because
+			// typeservice.Session retains compiler.Program and its checkerPool
+			// until pluginTask.runRaw finishes.
+			reservation.downgradeAfterNative(1, math.MaxInt)
+		}
 		execution.pluginKind = pluginObservationJoined
 		execution.pluginOutcome = pluginTask.runRaw(ctx, dispatcher)
 	} else {

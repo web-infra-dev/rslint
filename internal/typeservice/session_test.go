@@ -1188,3 +1188,28 @@ func TestSessionDoesNotServeStaleSignatureForJSFullSignatureJSDoc(t *testing.T) 
 		t.Fatal("signatureRecord returned stale pre-contextual bytes after JS @type mutation")
 	}
 }
+
+func TestSetOnSyntaxParseConcurrentWithClose(t *testing.T) {
+	p, _, root := buildTestProgram(t, map[string]string{"input.ts": "export const x = 1;\n"}, []string{"input.ts"})
+	file := p.GetSourceFile(tspath.ResolvePath(root, "input.ts"))
+	if file == nil {
+		t.Fatal("fixture source missing")
+	}
+	for range 32 {
+		session, err := NewSyntaxOnly(t.Context(), p, []*ast.SourceFile{file})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			session.SetOnSyntaxParse(func() {})
+		}()
+		go func() {
+			defer wg.Done()
+			session.Close()
+		}()
+		wg.Wait()
+	}
+}

@@ -28,6 +28,7 @@ const unboundRootBatchSize = 192
 type ProgramLoad struct {
 	TargetCount   int
 	RootFileCount int
+	ThinRoot      bool
 	Options       *core.CompilerOptions
 	Load          func() (LoadResult, error)
 }
@@ -204,6 +205,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		}
 	}
 	cacheBatchSnapshots := !request.OneShot || projectCount > 0
+	var specIndexByConfigPath map[tspath.Path]int
 	for _, owner := range order {
 		files := filesByProject[owner]
 		if owner < 0 {
@@ -278,10 +280,25 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			return nil, err
 		}
 		parsed := slot.config
+		directRoots := len(parsed.FileNames())
+		thinRoot := len(parsed.WildcardDirectories()) == 0 ||
+			len(parsed.ProjectReferences()) > 0 ||
+			directRoots <= thinRootMaxDirectRoots
+		rootFileCount := directRoots
+		if len(parsed.ProjectReferences()) > 0 {
+			if specIndexByConfigPath == nil {
+				specIndexByConfigPath = make(map[tspath.Path]int, len(plan.specs))
+				for idx, candidate := range plan.specs {
+					specIndexByConfigPath[tspath.ToPath(candidate.tsconfigPath, "", useCaseSensitive)] = idx
+				}
+			}
+			rootFileCount = estimatedConfiguredRootCount(owner, parsed, execution.slots, specIndexByConfigPath, useCaseSensitive)
+		}
 		var released atomic.Bool
 		loads = append(loads, ProgramLoad{
 			TargetCount:   len(files),
-			RootFileCount: len(parsed.FileNames()),
+			RootFileCount: rootFileCount,
+			ThinRoot:      thinRoot,
 			Options:       parsed.CompilerOptions(),
 			Load: func() (LoadResult, error) {
 				defer func() {
@@ -683,4 +700,56 @@ func (s *Session) referencesLeaveRootsUnchanged(parsed *tsoptions.ParsedCommandL
 		return true
 	}
 	return visit(parsed)
+}
+
+const (
+	thinRootReferenceThreshold   = 4
+	thinRootMaxDirectRoots       = 32
+	maxPreLoadReferenceRootBoost = 250
+)
+
+// estimatedConfiguredRootCount computes a non-allocating-I/O static lower bound
+// on a thin-root project's source file count for LPT scheduling by summing root
+// files of referenced projects already parsed in slots (capped at
+// maxPreLoadReferenceRootBoost so shared composite references do not serialize
+// independent subprojects before post-Acquire reconciliation).
+func estimatedConfiguredRootCount(
+	owner int,
+	parsed *tsoptions.ParsedCommandLine,
+	slots []targetedProjectSlot,
+	specIndexByConfigPath map[tspath.Path]int,
+	useCaseSensitive bool,
+) int {
+	directRoots := len(parsed.FileNames())
+	if directRoots > thinRootReferenceThreshold || len(parsed.ProjectReferences()) == 0 || len(slots) == 0 {
+		return directRoots
+	}
+	visited := make([]bool, len(slots))
+	if owner >= 0 && owner < len(visited) {
+		visited[owner] = true
+	}
+	refRoots := 0
+	var walk func(*tsoptions.ParsedCommandLine)
+	walk = func(current *tsoptions.ParsedCommandLine) {
+		for _, refPath := range current.ResolvedProjectReferencePaths() {
+			if refRoots >= maxPreLoadReferenceRootBoost {
+				return
+			}
+			idx, ok := specIndexByConfigPath[tspath.ToPath(refPath, "", useCaseSensitive)]
+			if !ok || idx < 0 || idx >= len(slots) || visited[idx] {
+				continue
+			}
+			visited[idx] = true
+			refConfig := slots[idx].config
+			if refConfig == nil || slots[idx].parseErr != nil {
+				continue
+			}
+			refRoots += len(refConfig.FileNames())
+			if len(refConfig.ProjectReferences()) > 0 && refRoots < maxPreLoadReferenceRootBoost {
+				walk(refConfig)
+			}
+		}
+	}
+	walk(parsed)
+	return directRoots + min(maxPreLoadReferenceRootBoost, refRoots)
 }

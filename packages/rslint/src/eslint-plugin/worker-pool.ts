@@ -66,7 +66,7 @@ export interface WorkerPoolOptions {
    * empty per-file results.
    */
   configs: ConfigDescriptor[];
-  /** Maximum worker count, including workers starting up. Default min(4, availableParallelism()). */
+  /** Maximum worker count, including workers starting up. Default min(6, availableParallelism()). */
   workerCount?: number;
   /**
    * Initial workers, capped by workerCount. Default 1 when workerCount is
@@ -158,6 +158,7 @@ interface PendingTask {
   cancelled: boolean;
   typeServices?: WorkerTypeTransport;
   typeSession?: string;
+  checkerSession?: string;
   wave: number;
   measureEpoch: number;
   measureStart: number;
@@ -852,21 +853,24 @@ function releaseSlotRpc(pool: WorkerPool, slot: WorkerSlot): void {
   getRpcChannel(pool)?.releaseSlot(rpc.slot);
 }
 
-const DEFAULT_MAX_WORKERS = 4;
+const DEFAULT_MAX_WORKERS = 6;
 
 /**
  * Target live worker count for default adaptive pools, stepped by total
- * non-cancelled demand (inflight + queued). Thresholds (24 / 64 / 96 = 0.75×,
- * 2×, 3× of Go's 32-file pluginWindowFiles) stay well within Go's
- * observation-wide dispatch ceiling (dispatchConcurrency() * pluginWindowFiles
- * = 5 * 32 = 160 tasks in internal/linter/eslint_plugin.go), keeping single
- * small batches on 1 V8 isolate while multi-window batches (or sustained
- * small-batch queueing via congestedBatchArrivals) reach all 4 workers.
+ * non-cancelled demand (inflight + queued). Small/medium thresholds (24 / 64 /
+ * 96 / 160 = 0.75×, 2×, 3×, 5× of Go's 32-file pluginWindowFiles) keep single
+ * small batches on 1 V8 isolate and medium runs within 1–4 workers, while
+ * sustained high-backlog bursts up to Go's observation-wide dispatch ceiling
+ * (dispatchConcurrency() * pluginWindowFiles = 7 * 32 = 224 tasks in
+ * internal/linter/eslint_plugin.go, or congestedBatchArrivals) reach up to 6
+ * workers.
  */
 function desiredAdaptiveWorkers(totalDemand: number): number {
   if (totalDemand < 24) return 1;
   if (totalDemand < 64) return 2;
   if (totalDemand < 96) return 3;
+  if (totalDemand < 160) return 4;
+  if (totalDemand < 224) return 5;
   return DEFAULT_MAX_WORKERS;
 }
 
@@ -1413,6 +1417,114 @@ export class WorkerPool {
     this.resetCongestionEpoch();
   }
 
+  private selectNextQueuedTask(measureCursor: number): QueuedTask | undefined {
+    while (this.pendingQueue.length > 0) {
+      const head = this.pendingQueue[0];
+      if (head.cancelled) {
+        this.pendingQueue.shift();
+        if (this.adaptiveGrowth && head.measureEpoch === this.congestionEpoch) {
+          head.measureEnd = measureCursor;
+        }
+        this.releaseWave(head, false);
+        this.cancelPool.release(head.cancelSlot);
+        head.resolve({
+          filePath: head.task.filePath,
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: true,
+        });
+        continue;
+      }
+
+      const headSession =
+        head.task.typeServices && !head.task.typeServices.syntaxOnly
+          ? head.task.typeServices.session
+          : undefined;
+      if (!headSession || this.pendingQueue.length === 1) {
+        const q = this.pendingQueue.shift()!;
+        if (this.adaptiveGrowth && q.measureEpoch === this.congestionEpoch) {
+          q.measureEnd = measureCursor;
+        }
+        return q;
+      }
+
+      // Count active uncancelled inflight workers on headSession and other
+      // typed sessions in a single pass (<= 6 slots) so single-session typed
+      // projects never allocate a Map or re-scan workers.
+      let headInflight = 0;
+      let otherCheckerInflight = 0;
+      for (const s of this.workers) {
+        for (const p of s.inflight.values()) {
+          if (p.cancelled || !p.checkerSession) continue;
+          if (p.checkerSession === headSession) {
+            headInflight++;
+          } else {
+            otherCheckerInflight++;
+          }
+        }
+      }
+      if (headInflight === 0) {
+        const q = this.pendingQueue.shift()!;
+        if (this.adaptiveGrowth && q.measureEpoch === this.congestionEpoch) {
+          q.measureEnd = measureCursor;
+        }
+        return q;
+      }
+
+      // headSession's single Go checker mutex already has >= 1 inflight worker.
+      // Spread idle workers across distinct typed sessions (or untyped/syntaxOnly
+      // tasks) within a bounded prefix while preserving intra-session FIFO and
+      // ascending measureStart order among remaining queue items.
+      let inflightBySession: Map<string, number> | undefined;
+      if (otherCheckerInflight > 0) {
+        inflightBySession = new Map<string, number>();
+        for (const s of this.workers) {
+          for (const p of s.inflight.values()) {
+            if (!p.cancelled && p.checkerSession) {
+              inflightBySession.set(
+                p.checkerSession,
+                (inflightBySession.get(p.checkerSession) ?? 0) + 1,
+              );
+            }
+          }
+        }
+      }
+      let bestIdx = 0;
+      let bestInflight = headInflight;
+      const scanLimit = Math.min(this.pendingQueue.length, 256);
+      for (let i = 1; i < scanLimit; i++) {
+        const cand = this.pendingQueue[i];
+        if (cand.cancelled) continue;
+        const candSession =
+          cand.task.typeServices && !cand.task.typeServices.syntaxOnly
+            ? cand.task.typeServices.session
+            : undefined;
+        const candInflight = !candSession
+          ? 0
+          : candSession === headSession
+            ? headInflight
+            : inflightBySession
+              ? (inflightBySession.get(candSession) ?? 0)
+              : 0;
+        if (candInflight < bestInflight) {
+          bestIdx = i;
+          bestInflight = candInflight;
+          if (bestInflight === 0) break;
+        }
+      }
+      const q =
+        bestIdx === 0
+          ? this.pendingQueue.shift()!
+          : this.pendingQueue.splice(bestIdx, 1)[0];
+      if (this.adaptiveGrowth && q.measureEpoch === this.congestionEpoch) {
+        q.measureEnd = measureCursor;
+      }
+      return q;
+    }
+    return undefined;
+  }
+
   private kickQueue(arrivalWave?: number, fromBatchEnqueue = false): void {
     if (this.closed) return;
     if (this.pendingQueue.length === 0) {
@@ -1424,26 +1536,9 @@ export class WorkerPool {
       if (this.pendingQueue.length === 0) break;
       if (!slot.ready) continue;
       if (slot.inflight.size > 0) continue;
-      // Skip any cancelled-while-queued entries to find the next real task.
-      while (this.pendingQueue.length > 0) {
-        const q = this.pendingQueue.shift()!;
-        if (this.adaptiveGrowth && q.measureEpoch === this.congestionEpoch) {
-          q.measureEnd = measureCursor;
-        }
-        if (q.cancelled) {
-          this.releaseWave(q, false);
-          this.cancelPool.release(q.cancelSlot);
-          q.resolve({
-            filePath: q.task.filePath,
-            diagnostics: [],
-            fixes: [],
-            suggestionsCount: 0,
-            cancelled: true,
-          });
-          continue;
-        }
+      const q = this.selectNextQueuedTask(measureCursor);
+      if (q) {
         this.dispatchToWorker(slot, q);
-        break;
       }
     }
     this.resetCongestedArrivalsIfQuiescent();
@@ -2497,6 +2592,10 @@ export class WorkerPool {
       cancelled: false,
       typeServices: q.typeServices,
       typeSession: task.typeServices?.session,
+      checkerSession:
+        task.typeServices && !task.typeServices.syntaxOnly
+          ? task.typeServices.session
+          : undefined,
       wave: q.wave,
       measureEpoch: q.measureEpoch,
       measureStart: q.measureStart,

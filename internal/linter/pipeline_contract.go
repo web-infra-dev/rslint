@@ -105,6 +105,7 @@ type GenerationLoad struct {
 	TargetCount   int
 	RootFileCount int
 	CheckerCount  int
+	ThinRoot      bool
 	Acquire       func(context.Context) (Generation, ReleaseFunc, error)
 }
 

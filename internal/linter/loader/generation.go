@@ -57,6 +57,7 @@ func GenerationLoads(
 			TargetCount:   load.TargetCount,
 			RootFileCount: load.RootFileCount,
 			CheckerCount:  checkers,
+			ThinRoot:      load.ThinRoot,
 			Acquire: func(ctx context.Context) (linter.Generation, linter.ReleaseFunc, error) {
 				if err := ctx.Err(); err != nil {
 					return linter.Generation{}, nil, err

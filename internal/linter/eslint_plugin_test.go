@@ -1728,3 +1728,255 @@ func TestDispatchEslintPluginUsesBatchOwnedOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatchEslintPlugin_IntraGroupLPTAndAntiHoLWindowsPreserveExactOutputOrder(t *testing.T) {
+	// Construct a single homogeneous group with 40 small files followed by 6
+	// giant >= 160 KiB files at the alphabetical tail. Concurrent dispatch must
+	// schedule the giant files FIRST in bounded pluginGiantWindowFiles (3-file)
+	// windows while still emitting diagnostics and notices in 100% original
+	// input order.
+	const smallCount = 40
+	const giantCount = 6
+	inputs := make([]EslintPluginFileInput, 0, smallCount+giantCount)
+	expectedOrder := make([]string, 0, smallCount+giantCount)
+	for i := range smallCount {
+		path := fmt.Sprintf("/repo/a_small_%02d.ts", i)
+		text := fmt.Sprintf("const s%d = %d;\n", i, i)
+		inputs = append(inputs, EslintPluginFileInput{
+			Path:       path,
+			ConfigKey:  "/repo",
+			Text:       &text,
+			SourceFile: pluginSyntax(path, text),
+			Rules:      []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityWarning)},
+		})
+		expectedOrder = append(expectedOrder, path)
+	}
+	giantBody := strings.Repeat("export const segment = 123456789;\n", 5200) // > 170 KiB
+	for g := range giantCount {
+		path := fmt.Sprintf("/repo/z_giant_%02d.ts", g)
+		text := giantBody
+		inputs = append(inputs, EslintPluginFileInput{
+			Path:       path,
+			ConfigKey:  "/repo",
+			Text:       &text,
+			SourceFile: pluginSyntax(path, text),
+			Rules:      []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityWarning)},
+		})
+		expectedOrder = append(expectedOrder, path)
+	}
+
+	var mu sync.Mutex
+	var firstBatchPaths []string
+	var giantWindowSizes []int
+	var allWindowSizes []int
+	resources := &pluginDispatchResources{
+		slots:    make(chan struct{}, 2),
+		builders: make(chan *pluginProjectionBuffers, 2),
+	}
+	dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		mu.Lock()
+		allWindowSizes = append(allWindowSizes, len(req.Files))
+		if len(firstBatchPaths) == 0 {
+			for _, f := range req.Files {
+				firstBatchPaths = append(firstBatchPaths, f.Path)
+			}
+		}
+		if len(req.Files) > 0 && strings.Contains(req.Files[0].Path, "z_giant_") {
+			giantWindowSizes = append(giantWindowSizes, len(req.Files))
+		}
+		mu.Unlock()
+		results := make([]EslintPluginFileResult, len(req.Files))
+		for idx, f := range req.Files {
+			results[idx] = EslintPluginFileResult{
+				FilePath: f.Path,
+				Diagnostics: []EslintPluginDiagnostic{{
+					RuleName: "plugin/check",
+					Message:  f.Path,
+					StartPos: 0,
+					EndPos:   5,
+				}},
+			}
+		}
+		return &EslintPluginLintResult{Results: results}, nil
+	})
+
+	var gotOrder []string
+	notices, err := resources.dispatch(
+		context.Background(),
+		dispatch,
+		slices.Clone(inputs),
+		false,
+		SuggestionsModeOff,
+		nil,
+		true,
+		func(d rule.RuleDiagnostic) { gotOrder = append(gotOrder, d.FilePath) },
+		nil,
+		nil,
+		nil,
+	)
+	if err != nil || len(notices) != 0 {
+		t.Fatalf("dispatch err=%v notices=%v", err, notices)
+	}
+	if len(firstBatchPaths) != pluginGiantWindowFiles || !strings.Contains(firstBatchPaths[0], "z_giant_") {
+		t.Fatalf("expected giant tail files dispatched ahead of tiny files in %d-file window, got %v", pluginGiantWindowFiles, firstBatchPaths)
+	}
+	slices.Sort(allWindowSizes)
+	if !slices.Equal(allWindowSizes, []int{3, 3, 8, 32}) {
+		t.Fatalf("all window sizes = %v, want [3 3 8 32]", allWindowSizes)
+	}
+	if !slices.Equal(giantWindowSizes, []int{3, 3}) {
+		t.Fatalf("giant window sizes = %v, want [3 3]", giantWindowSizes)
+	}
+	if !slices.Equal(gotOrder, expectedOrder) {
+		t.Fatalf("diagnostic output order diverged from input order: got %v, want %v", gotOrder[:5], expectedOrder[:5])
+	}
+
+	// Duplicate paths in direct DispatchEslintPluginRules calls skip LPT reordering
+	// so result-map tie-breaking preserves legacy input order, while pipeline-validated
+	// unique-path batches skip allocating a second seen map.
+	shortText := "const x = 1;\n"
+	heavyText := strings.Repeat("export const h = 1;\n", 3000) // > 48 KiB
+	dupInputs := []EslintPluginFileInput{
+		{Path: "/repo/dup.ts", ConfigKey: "/repo", Text: &shortText, SourceFile: pluginSyntax("/repo/dup.ts", shortText), Rules: []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityWarning)}},
+		{Path: "/repo/dup.ts", ConfigKey: "/repo", Text: &heavyText, SourceFile: pluginSyntax("/repo/dup.ts", heavyText), Rules: []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityWarning)}},
+	}
+	if shouldReorderPluginGroup(dupInputs, false) {
+		t.Fatal("shouldReorderPluginGroup unexpectedly reordered duplicate paths on direct entry")
+	}
+	if !shouldReorderPluginGroup(dupInputs, true) {
+		t.Fatal("shouldReorderPluginGroup should skip duplicate scan when caller already validated unique paths")
+	}
+}
+
+func TestDispatchEslintPlugin_CancelledHeavyFilePreservesSiblingDiagnostics(t *testing.T) {
+	previous := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	smallText := "const a = 1;\n"
+	heavyText := strings.Repeat("export const b = 1;\n", 3000) // > 48 KiB -> sorted ahead of a.js
+	inputs := []EslintPluginFileInput{
+		{
+			Path:      "/repo/a.js",
+			ConfigKey: "/repo",
+			Text:      &smallText,
+			Rules:     []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityError)},
+		},
+		{
+			Path:      "/repo/b.js",
+			ConfigKey: "/repo",
+			Text:      &heavyText,
+			Rules:     []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityError)},
+		},
+	}
+	dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		if len(req.Files) != 2 || req.Files[0].Path != "/repo/b.js" {
+			t.Fatalf("expected heavy /repo/b.js sorted first in 2-file batch, got %+v", req.Files)
+		}
+		return &EslintPluginLintResult{Results: []EslintPluginFileResult{
+			{
+				FilePath: "/repo/a.js",
+				Diagnostics: []EslintPluginDiagnostic{{
+					RuleName: "plugin/check",
+					Message:  "keep completed diagnostic",
+					StartPos: 0,
+					EndPos:   5,
+				}},
+			},
+			{
+				FilePath:  "/repo/b.js",
+				Cancelled: true,
+			},
+		}}, nil
+	})
+	var got []rule.RuleDiagnostic
+	err := testDispatchEslintPluginRules(
+		context.Background(),
+		dispatch,
+		inputs,
+		false,
+		SuggestionsModeOff,
+		nil,
+		func(d rule.RuleDiagnostic) { got = append(got, d) },
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("dispatch error = %v, want context.Canceled", err)
+	}
+	if len(got) != 1 || got[0].FilePath != "/repo/a.js" {
+		t.Fatalf("diagnostics = %+v, want 1 diagnostic on /repo/a.js", got)
+	}
+	t.Run("records cancelled file incomplete and preserves later byte-split window diagnostics", func(t *testing.T) {
+		giantText := strings.Repeat("export const g = 1;\n", 9000) // > 160 KiB -> giant 3-file batch cap
+		fiveMiBFrame := make([]byte, 5<<20)                        // 5 + 5 = 10 MiB > 8 MiB pluginWindowBytes -> 2 windows!
+		task := pluginTask{
+			collectFailures: true,
+			inputs: []EslintPluginFileInput{
+				{
+					Path:      "/repo/first_giant.js",
+					ConfigKey: "/repo",
+					Text:      &giantText,
+					Frame:     fiveMiBFrame,
+					Rules:     []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityError)},
+				},
+				{
+					Path:      "/repo/second_giant.js",
+					ConfigKey: "/repo",
+					Text:      &giantText,
+					Frame:     fiveMiBFrame,
+					Rules:     []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityError)},
+				},
+			},
+		}
+		var windows int
+		outcome := task.runRaw(t.Context(), EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			windows++
+			if len(req.Files) != 1 {
+				t.Fatalf("expected 5 MiB frames split into 1-file windows, got %d", len(req.Files))
+			}
+			if req.Files[0].Path == "/repo/first_giant.js" {
+				return &EslintPluginLintResult{Results: []EslintPluginFileResult{
+					{FilePath: "/repo/first_giant.js", Cancelled: true},
+				}}, nil
+			}
+			return &EslintPluginLintResult{Results: []EslintPluginFileResult{
+				{
+					FilePath: "/repo/second_giant.js",
+					Diagnostics: []EslintPluginDiagnostic{{
+						RuleName: "plugin/check",
+						Message:  "window-2 diagnostic",
+						StartPos: 0,
+						EndPos:   6,
+					}},
+				},
+			}}, nil
+		}))
+		failures, dispatchErr := (ObservationResult{pluginOutcome: outcome}).PluginFailures()
+		if !errors.Is(dispatchErr, context.Canceled) {
+			t.Fatalf("dispatchErr = %v, want context.Canceled", dispatchErr)
+		}
+		if windows != 2 {
+			t.Fatalf("windows = %d, want 2", windows)
+		}
+		if len(outcome.Diagnostics) != 1 || outcome.Diagnostics[0].FilePath != "/repo/second_giant.js" {
+			t.Fatalf("diagnostics = %+v, want 1 diagnostic on /repo/second_giant.js", outcome.Diagnostics)
+		}
+		if !failures["/repo/first_giant.js"].FileIncomplete {
+			t.Fatalf("cancelled file missing from PluginFailures: %+v", failures)
+		}
+		if _, exists := failures["/repo/second_giant.js"]; exists {
+			t.Fatalf("completed sibling falsely marked incomplete: %+v", failures)
+		}
+	})
+}
+
+func TestDispatchConcurrencyUsesEffectiveGOMAXPROCS(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	if got := dispatchConcurrency(); got != 2 {
+		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=1 = %d, want 2", got)
+	}
+	runtime.GOMAXPROCS(2)
+	if got := dispatchConcurrency(); got != 3 {
+		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=2 = %d, want 3", got)
+	}
+}

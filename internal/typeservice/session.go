@@ -210,6 +210,7 @@ type syntaxSessionData struct {
 	order            []string
 	files            map[string]*syntaxSourceEntry
 	byKey            map[string]string
+	onParse          atomic.Pointer[func()]
 }
 
 type syntaxSourceEntry struct {
@@ -224,9 +225,14 @@ type syntaxSourceEntry struct {
 	parsed    *ast.SourceFile
 }
 
-func (e *syntaxSourceEntry) sourceFile() *ast.SourceFile {
+func (e *syntaxSourceEntry) sourceFile(onParse *atomic.Pointer[func()]) *ast.SourceFile {
 	e.parseOnce.Do(func() {
 		e.parsed = parser.ParseSourceFile(e.parseOptions, e.text, e.scriptKind)
+		if e.parsed != nil && onParse != nil {
+			if fn := onParse.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
+		}
 	})
 	return e.parsed
 }
@@ -407,10 +413,28 @@ func (s *Session) extraSource(name string) *ast.SourceFile {
 	return s.extraSources[tspath.NormalizePath(name)]
 }
 
+// SetOnSyntaxParse installs an observer invoked the first time each syntax-only
+// session entry parses and caches its detached SourceFile AST.
+func (s *Session) SetOnSyntaxParse(onParse func()) {
+	if s == nil {
+		return
+	}
+	s.lifeMu.RLock()
+	defer s.lifeMu.RUnlock()
+	if s.closed || !s.syntaxOnly || s.syntax == nil {
+		return
+	}
+	if onParse == nil {
+		s.syntax.onParse.Store(nil)
+		return
+	}
+	s.syntax.onParse.Store(&onParse)
+}
+
 func (s *Session) sourceFile(name string) *ast.SourceFile {
 	if s.syntaxOnly {
 		if entry := s.syntax.lookup(name); entry != nil {
-			return entry.sourceFile()
+			return entry.sourceFile(&s.syntax.onParse)
 		}
 		return nil
 	}

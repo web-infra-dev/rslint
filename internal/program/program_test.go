@@ -1257,6 +1257,104 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 		if got := prog.NonDefaultLibrarySourceFileCount(); got != declCount+1 {
 			t.Fatalf("cached NonDefaultLibrarySourceFileCount = %d, want %d", got, declCount+1)
 		}
+		// Imported non-root .d.ts dependencies are excluded while root files are retained.
+		if got := len(prog.FirstPartySourceFiles()); got != 1 {
+			t.Fatalf("len(FirstPartySourceFiles()) = %d, want 1 (index.ts root without imported .d.ts deps)", got)
+		}
+	})
+
+	t.Run("matches declaration roots by resolved source identity across case folding, extensionless roots, and project-reference redirects", func(t *testing.T) {
+		ciOverlay := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			"/virtual-ci/entry.ts":      `import "./types"; export const x = 1;`,
+			"/virtual-ci/Types.d.ts":    "export declare const y: number;",
+			"/virtual-ci/types.d.ts":    "export declare const y: number;",
+			"/virtual-ci/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["entry.ts","Types.d.ts"]}`,
+		})
+		baseFS := &caseInsensitiveTestFS{FS: ciOverlay}
+		cp, err := utils.CreateProgram(false, baseFS, "/virtual-ci", "tsconfig.json", utils.CreateCompilerHost("/virtual-ci", baseFS))
+		if err != nil {
+			t.Fatalf("CreateProgram case-folded root: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(cp)
+		entrySF := prog.GetSourceFile("/virtual-ci/entry.ts")
+		if entrySF == nil || len(entrySF.Imports()) != 1 {
+			t.Fatalf("missing /virtual-ci/entry.ts or its import: %v", entrySF)
+		}
+		resolvedTypes := prog.GetResolvedModuleFromModuleSpecifier(entrySF, entrySF.Imports()[0])
+		if resolvedTypes == nil || resolvedTypes.ResolvedFileName != "/virtual-ci/types.d.ts" {
+			t.Fatalf("expected ./types import to resolve to lowercase /virtual-ci/types.d.ts, got %+v", resolvedTypes)
+		}
+		typesSF := prog.GetSourceFile("/virtual-ci/types.d.ts")
+		if typesSF == nil || typesSF.FileName() != "/virtual-ci/types.d.ts" {
+			t.Fatalf("expected loaded declaration SourceFile to carry lowercase FileName, got %v", typesSF)
+		}
+		if got := len(prog.FirstPartySourceFiles()); got != 2 {
+			t.Fatalf("case-folded root len(FirstPartySourceFiles()) = %d, want 2 (entry.ts + Types.d.ts)", got)
+		}
+
+		extensionlessFS := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			"/virtual-extensionless/Types.d.ts":    "export declare const z: string;",
+			"/virtual-extensionless/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["Types"]}`,
+		})
+		cpExtensionless, err := utils.CreateProgram(false, extensionlessFS, "/virtual-extensionless", "tsconfig.json", utils.CreateCompilerHost("/virtual-extensionless", extensionlessFS))
+		if err != nil {
+			t.Fatalf("CreateProgram extensionless root: %v", err)
+		}
+		progExtensionless := lintprogram.NewFromCompiler(cpExtensionless)
+		if got := len(progExtensionless.FirstPartySourceFiles()); got != 1 {
+			t.Fatalf("extensionless root len(FirstPartySourceFiles()) = %d, want 1 (Types.d.ts)", got)
+		}
+
+		redirectFS := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			"/virtual-ref/lib/tsconfig.json":   `{"compilerOptions":{"composite":true,"noLib":true,"rootDir":"src","outDir":"dist"},"files":["src/model.ts"]}`,
+			"/virtual-ref/lib/src/model.ts":    "export interface Model { id: string }",
+			"/virtual-ref/lib/dist/model.d.ts": "export interface Model { id: string }\n",
+			"/virtual-ref/app/tsconfig.json":   `{"compilerOptions":{"noLib":true},"files":["entry.ts","../lib/src/model.ts"],"references":[{"path":"../lib"}]}`,
+			"/virtual-ref/app/entry.ts":        "export const ok = 1;\n",
+		})
+		cpRedirect, err := utils.CreateProgram(false, redirectFS, "/virtual-ref/app", "tsconfig.json", utils.CreateCompilerHost("/virtual-ref/app", redirectFS))
+		if err != nil {
+			t.Fatalf("CreateProgram project-reference redirect: %v", err)
+		}
+		progRedirect := lintprogram.NewFromCompiler(cpRedirect)
+		if redirected := progRedirect.GetSourceFile("/virtual-ref/lib/dist/model.d.ts"); redirected == nil {
+			t.Fatal("expected explicit ../lib/src/model.ts root to redirect to /virtual-ref/lib/dist/model.d.ts")
+		}
+		if got := len(progRedirect.FirstPartySourceFiles()); got != 2 {
+			t.Fatalf("redirected root len(FirstPartySourceFiles()) = %d, want 2 (entry.ts + redirected model.d.ts)", got)
+		}
+
+		counter := &countingCaseFS{FS: bundled.WrapFS(osvfs.FS()), caseSensitive: false}
+		mixedFiles := map[string]string{
+			"/workspace/App/types.d.ts": "export declare const d: number;",
+		}
+		var fileList strings.Builder
+		fileList.WriteString(`"types.d.ts"`)
+		for i := range 32 {
+			name := fmt.Sprintf("f_%02d.ts", i)
+			mixedFiles["/workspace/App/"+name] = "export const v = 1;"
+			fileList.WriteString(`,"` + name + `"`)
+		}
+		mixedFiles["/workspace/App/tsconfig.json"] = `{"compilerOptions":{"noLib":true},"files":[` + fileList.String() + `]}`
+		mixedFS := utils.NewOverlayVFS(counter, mixedFiles)
+		cpMixed, err := utils.CreateProgram(false, mixedFS, "/workspace/App", "tsconfig.json", utils.CreateCompilerHost("/workspace/App", mixedFS))
+		if err != nil {
+			t.Fatalf("CreateProgram mixed-case directory: %v", err)
+		}
+		progMixed := lintprogram.NewFromCompiler(cpMixed)
+		if got := len(progMixed.FirstPartySourceFiles()); got != 33 {
+			t.Fatalf("mixed-case dir len(FirstPartySourceFiles()) = %d, want 33", got)
+		}
+		// Root scanning must NOT populate resolvedModuleFiles: the first subsequent
+		// GetSourceFileForResolvedModule call on a mixed-case root must still miss
+		// the cache and invoke the case-sensitivity check once.
+		counter.calls.Store(0)
+		if got := progMixed.GetSourceFileForResolvedModule("/workspace/App/f_00.ts"); got == nil {
+			t.Fatal("expected /workspace/App/f_00.ts to resolve")
+		}
+		if calls := counter.calls.Load(); calls != 1 {
+			t.Fatalf("post-scan GetSourceFileForResolvedModule made %d case-sensitivity calls, want 1 (unpolluted cache)", calls)
+		}
 	})
 
 	t.Run("explicitly listed standard library in files still classifies as default library", func(t *testing.T) {
@@ -1349,3 +1447,9 @@ func BenchmarkNonDefaultLibrarySourceFileCount(b *testing.B) {
 		}
 	})
 }
+
+type caseInsensitiveTestFS struct {
+	vfs.FS
+}
+
+func (f *caseInsensitiveTestFS) UseCaseSensitiveFileNames() bool { return false }
