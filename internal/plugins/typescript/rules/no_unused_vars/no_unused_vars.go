@@ -199,12 +199,17 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 	}
 
 	current := node
-	inDestructuring := false
 	sawSatisfies := false
+	assertionLayers := 0
 	for current.Parent != nil {
 		parent := current.Parent
 		switch parent.Kind {
-		case ast.KindParenthesizedExpression, ast.KindNonNullExpression:
+		case ast.KindParenthesizedExpression:
+			current = parent
+			continue
+
+		case ast.KindNonNullExpression:
+			assertionLayers++
 			current = parent
 			continue
 
@@ -212,6 +217,7 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 			if parent.Expression() != current {
 				return assignmentReferenceNone
 			}
+			assertionLayers++
 			current = parent
 			continue
 
@@ -220,6 +226,7 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 				return assignmentReferenceNone
 			}
 			sawSatisfies = true
+			assertionLayers++
 			current = parent
 			continue
 
@@ -230,7 +237,8 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 			if parent.Name() != current {
 				return assignmentReferenceNone
 			}
-			inDestructuring = true
+			sawSatisfies = false
+			assertionLayers = 0
 			current = parent
 			continue
 
@@ -238,7 +246,8 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 			if parent.Initializer() != current {
 				return assignmentReferenceNone
 			}
-			inDestructuring = true
+			sawSatisfies = false
+			assertionLayers = 0
 			current = parent
 			continue
 
@@ -246,7 +255,8 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 			ast.KindObjectLiteralExpression,
 			ast.KindSpreadElement,
 			ast.KindSpreadAssignment:
-			inDestructuring = true
+			sawSatisfies = false
+			assertionLayers = 0
 			current = parent
 			continue
 
@@ -256,7 +266,13 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 				return assignmentReferenceNone
 			}
 			if bin.OperatorToken.Kind == ast.KindEqualsToken {
-				if sawSatisfies && !inDestructuring {
+				if utils.IsDefaultValueInDestructuringAssignment(parent) {
+					sawSatisfies = false
+					assertionLayers = 0
+					current = parent
+					continue
+				}
+				if sawSatisfies || assertionLayers > 1 {
 					return assignmentReferenceNone
 				}
 				return assignmentReferenceWriteOnly
@@ -282,9 +298,6 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 
 		case ast.KindForInStatement, ast.KindForOfStatement:
 			if parent.Initializer() != current {
-				return assignmentReferenceNone
-			}
-			if sawSatisfies && !inDestructuring {
 				return assignmentReferenceNone
 			}
 			return assignmentReferenceWriteOnly
@@ -375,6 +388,15 @@ func isDirectArrayDestructuredDef(def *scope.Variable) bool {
 	be := elem.AsBindingElement()
 	return be != nil && be.DotDotDotToken == nil && be.Initializer == nil &&
 		be.Name() == def.ID
+}
+
+func hasDirectArrayDestructuredDef(lv *logicalVariable) bool {
+	for _, def := range lv.defs {
+		if isDirectArrayDestructuredDef(def) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasDirectArrayDestructuredRef checks ESTree's `ref.identifier.parent.type ===
@@ -646,7 +668,7 @@ func importBindingNode(def *scope.Variable) *ast.Node {
 // getImportRemoveFix generates a fix that removes an unused import binding.
 // It handles four import kinds: ImportSpecifier, ImportClause (default import),
 // NamespaceImport, and ImportEqualsDeclaration.
-func getImportRemoveFix(ctx rule.RuleContext, definition *ast.Node, reportedUnused map[*ast.Node]bool) (fixes []rule.RuleFix, suggestionMsg rule.RuleMessage) {
+func getImportRemoveFix(ctx rule.RuleContext, definition *ast.Node, unusedCountByClause map[*ast.ImportClause]int) (fixes []rule.RuleFix, suggestionMsg rule.RuleMessage) {
 	if definition == nil {
 		return nil, rule.RuleMessage{}
 	}
@@ -670,7 +692,7 @@ func getImportRemoveFix(ctx rule.RuleContext, definition *ast.Node, reportedUnus
 		if clause == nil {
 			break
 		}
-		if clause.NamedBindings == nil || allImportSpecifiersUnused(clause, reportedUnused) {
+		if clause.NamedBindings == nil || allImportSpecifiersUnused(clause, unusedCountByClause) {
 			return []rule.RuleFix{removeImportLine(file, importDecl)}, buildRemoveUnusedImportMessage()
 		}
 		nameNode := clause.Name()
@@ -695,7 +717,7 @@ func getImportRemoveFix(ctx rule.RuleContext, definition *ast.Node, reportedUnus
 		if importClause == nil {
 			break
 		}
-		if allImportSpecifiersUnused(importClause, reportedUnused) {
+		if allImportSpecifiersUnused(importClause, unusedCountByClause) {
 			return []rule.RuleFix{removeImportLine(file, importDecl)}, buildRemoveUnusedImportMessage()
 		}
 		return []rule.RuleFix{removeSpecifierWithComma(file, definition)}, buildRemoveUnusedVarMessage(definition.AsImportSpecifier().Name().AsIdentifier().Text)
@@ -709,21 +731,21 @@ func reportUnusedImport(
 	definition *ast.Node,
 	message rule.RuleMessage,
 	autofix bool,
-	reportedUnused map[*ast.Node]bool,
+	unusedCountByClause map[*ast.ImportClause]int,
 ) {
 	// Deferred builders execute synchronously when their artifact category is
-	// requested, so they observe the same incremental reportedUnused state as
-	// the eager path.
+	// requested, so they observe the same incremental unusedCountByClause state
+	// as the eager path.
 	if autofix {
 		ctx.ReportNodeWithDeferredFixes(reportNode, message, func() []rule.RuleFix {
-			fixes, _ := getImportRemoveFix(ctx, definition, reportedUnused)
+			fixes, _ := getImportRemoveFix(ctx, definition, unusedCountByClause)
 			return fixes
 		})
 		return
 	}
 
 	ctx.ReportNodeWithDeferredSuggestions(reportNode, message, func() []rule.RuleSuggestion {
-		fixes, suggestionMessage := getImportRemoveFix(ctx, definition, reportedUnused)
+		fixes, suggestionMessage := getImportRemoveFix(ctx, definition, unusedCountByClause)
 		if len(fixes) == 0 {
 			return nil
 		}
@@ -734,27 +756,46 @@ func reportUnusedImport(
 	})
 }
 
-func allImportSpecifiersUnused(clause *ast.ImportClause, reportedUnused map[*ast.Node]bool) bool {
-	if clause.Name() != nil && !reportedUnused[clause.AsNode()] {
-		return false
+func importClauseOfBinding(definition *ast.Node) *ast.ImportClause {
+	if definition == nil {
+		return nil
+	}
+	switch definition.Kind {
+	case ast.KindImportClause:
+		return definition.AsImportClause()
+	case ast.KindNamespaceImport:
+		if definition.Parent != nil && definition.Parent.Kind == ast.KindImportClause {
+			return definition.Parent.AsImportClause()
+		}
+	case ast.KindImportSpecifier:
+		if definition.Parent != nil && definition.Parent.Parent != nil &&
+			definition.Parent.Parent.Kind == ast.KindImportClause {
+			return definition.Parent.Parent.AsImportClause()
+		}
+	}
+	return nil
+}
+
+func importClauseBindingCount(clause *ast.ImportClause) int {
+	total := 0
+	if clause.Name() != nil {
+		total++
 	}
 	if clause.NamedBindings != nil {
 		nb := clause.NamedBindings
 		if nb.Kind == ast.KindNamespaceImport {
-			return reportedUnused[nb]
-		}
-		if nb.Kind == ast.KindNamedImports {
-			namedImports := nb.AsNamedImports()
-			if namedImports != nil && namedImports.Elements != nil {
-				for _, spec := range namedImports.Elements.Nodes {
-					if !reportedUnused[spec] {
-						return false
-					}
-				}
+			total++
+		} else if nb.Kind == ast.KindNamedImports {
+			if namedImports := nb.AsNamedImports(); namedImports != nil && namedImports.Elements != nil {
+				total += len(namedImports.Elements.Nodes)
 			}
 		}
 	}
-	return true
+	return total
+}
+
+func allImportSpecifiersUnused(clause *ast.ImportClause, unusedCountByClause map[*ast.ImportClause]int) bool {
+	return unusedCountByClause[clause] >= importClauseBindingCount(clause)
 }
 
 func removeImportLine(file *ast.SourceFile, node *ast.Node) rule.RuleFix {
@@ -889,10 +930,10 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	trackInlineGlobals := len(inlineGlobals) > 0
 
 	collected := collectFileVariables(ctx, manager, hasNonGlobalScope, inlineGlobals, trackInlineGlobals)
-	reportedUnusedImports := make(map[*ast.Node]bool)
+	var unusedCountByClause map[*ast.ImportClause]int
 
 	for _, lv := range collected.allVars {
-		if len(lv.defs) == 0 || isImplicitLibVariable(lv, manager.Global, hasNonGlobalScope) {
+		if len(lv.defs) == 0 || isImplicitLibVariable(ctx, lv, manager.Global, hasNonGlobalScope) {
 			continue
 		}
 
@@ -902,14 +943,18 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 			continue
 		}
 
-		def := lv.defs[0]
 		used := isVariableUsed(lv)
+		if used && !opts.ReportUsedIgnorePattern {
+			continue
+		}
+
+		def := lv.defs[0]
 
 		// destructuredArrayIgnorePattern is evaluated before category-specific
 		// ignore patterns, matching upstream's priority and message wording.
 		if opts.destructuredArrayIgnoreRe != nil &&
-			(isDirectArrayDestructuredDef(def) || hasDirectArrayDestructuredRef(lv.refs)) &&
-			opts.destructuredArrayIgnoreRe.TestOrTimeout(lv.name) {
+			opts.destructuredArrayIgnoreRe.TestOrTimeout(lv.name) &&
+			(hasDirectArrayDestructuredDef(lv) || hasDirectArrayDestructuredRef(lv.refs)) {
 			if opts.ReportUsedIgnorePattern && used {
 				reportNode := reportNodeForVariable(lv)
 				if reportNode != nil {
@@ -1005,14 +1050,19 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		msg := buildUnusedVarMessage(lv.name, assigned, additional)
 		if len(lv.defs) == 1 && def.Kind == scope.DefImport {
 			if importNode := importBindingNode(def); importNode != nil {
-				reportedUnusedImports[importNode] = true
+				if clause := importClauseOfBinding(importNode); clause != nil {
+					if unusedCountByClause == nil {
+						unusedCountByClause = make(map[*ast.ImportClause]int)
+					}
+					unusedCountByClause[clause]++
+				}
 				reportUnusedImport(
 					ctx,
 					reportNode,
 					importNode,
 					msg,
 					opts.EnableAutofixRemoval.Imports,
-					reportedUnusedImports,
+					unusedCountByClause,
 				)
 				continue
 			}
@@ -1028,7 +1078,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		additional := ignorePatternAdditional(variableTypeParameter, opts, true)
 		msg := buildUsedIgnoredVarMessage("this", additional)
 		for _, s := range manager.Scopes {
-			if s.Kind != scope.KindFunction || s.Block == nil {
+			if (s.Kind != scope.KindFunction && s.Kind != scope.KindFunctionType) || s.Block == nil {
 				continue
 			}
 			for _, param := range s.Block.Parameters() {
@@ -1045,9 +1095,10 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 
 	// Report unused explicit `/* global name */` directive declarations.
 	// Upstream checks `defs.length === 0` before `vars: "local"` and pattern
-	// filters, while `/* exported name */` still marks global-scope entries as
-	// used. In script mode, a top-level declaration in the file shares the
-	// global scope with the comment so it is already handled above.
+	// filters, while `/* exported name */` and implicit TypeScript lib globals
+	// still skip global-scope entries. In script mode, a top-level declaration
+	// in the file shares the global scope with the comment so it is already
+	// handled above.
 	if trackInlineGlobals {
 		var globalVarScope *scope.Scope
 		if !hasNonGlobalScope {
@@ -1057,7 +1108,9 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 			if !inlineGlobal.Access.IsDeclared() || len(inlineGlobal.NameRanges) == 0 {
 				continue
 			}
-			if ctx.Exported.Has(inlineGlobal.Name) {
+			if ctx.Exported.Has(inlineGlobal.Name) ||
+				collected.usedInlineGlobals[inlineGlobal.Name] ||
+				isImplicitLibName(ctx, inlineGlobal.Name) {
 				continue
 			}
 			if !hasNonGlobalScope && manager.Global.ByName[inlineGlobal.Name] != nil {

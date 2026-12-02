@@ -1,7 +1,9 @@
 package no_unused_vars
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -598,6 +600,565 @@ for (b! of [1]) {}`,
 					Message:   "'g' is defined but never used.",
 					Line:      1,
 					Column:    11,
+				}},
+			},
+		},
+	)
+}
+
+// TestNoUnusedVarsJSXFactoryScopeResolution ensures JSX factory references are
+// resolved in their true evaluation scope (parameter defaults, decorators,
+// switch discriminants, and named function expressions) so autofix never
+// deletes a required React import when a body-local variable shares the name.
+func TestNoUnusedVarsJSXFactoryScopeResolution(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.react.json",
+		t,
+		&NoUnusedVarsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				FileName: "class-decorator.tsx",
+				Code: `import React from 'react';
+declare function dec(x: unknown): any;
+export const C = @dec(<div />) class React {};`,
+			},
+			{
+				FileName: "param-decorator.tsx",
+				Code: `import React from 'react';
+declare function dec(x: unknown): any;
+export class C {
+  m(@dec(<div />) React: unknown) {
+    return React;
+  }
+}`,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				FileName: "default-param.tsx",
+				Code: `import React from 'react';
+
+export function render(view = <div />) {
+  const React = {};
+  return view;
+}`,
+				Options: map[string]any{
+					"enableAutofixRemoval": map[string]any{"imports": true},
+				},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'React' is assigned a value but never used.",
+					Line:      4,
+					Column:    9,
+				}},
+			},
+			{
+				FileName: "default-param-arrow.tsx",
+				Code: `import React from 'react';
+
+export function render(make = () => <div />) {
+  const React = {};
+  return make();
+}`,
+				Options: map[string]any{
+					"enableAutofixRemoval": map[string]any{"imports": true},
+				},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'React' is assigned a value but never used.",
+					Line:      4,
+					Column:    9,
+				}},
+			},
+			{
+				FileName: "default-param-with-type-param.tsx",
+				Code: `import React from 'react';
+
+export function render<React>(view = <div />) {
+  const React = {};
+  return view;
+}`,
+				Options: map[string]any{
+					"enableAutofixRemoval": map[string]any{"imports": true},
+				},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'React' is assigned a value but never used.",
+					Line:      4,
+					Column:    9,
+				}},
+			},
+			{
+				FileName: "default-param-shadowed-by-param.tsx",
+				Code: `import React from 'react';
+
+export function render(React: any, view = <div />) {
+  return view;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `
+export function render(React: any, view = <div />) {
+  return view;
+}`,
+					}},
+				}},
+			},
+			{
+				FileName: "named-fn-expr-react.tsx",
+				Code: `import React from 'react';
+export const f = function React() { return <div />; };`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    `export const f = function React() { return <div />; };`,
+					}},
+				}},
+			},
+			{
+				FileName: "switch-discriminant.tsx",
+				Code: `import React from 'react';
+export function f() {
+  switch (<div />) {
+    case 0: {
+      const React = {};
+      break;
+    }
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      5,
+					Column:    13,
+				}},
+			},
+		},
+	)
+}
+
+// TestNoUnusedVarsEffectiveTypeScriptLibs verifies that script-mode implicit
+// library skipping honors the active tsconfig's lib/noLib configuration rather
+// than always consulting a fixed ESNext table.
+func TestNoUnusedVarsEffectiveTypeScriptLibs(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.es5.json",
+		t,
+		&NoUnusedVarsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:            `interface Array<T> { custom(): T }`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				Code:            `type Partial<T> = { [K in keyof T]?: T[K] };`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				Code:            "/* global Array */\n",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				Code:            "/* global Array */\nexport {};\n",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:            `type Set = { size: number };`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'Set' is defined but never used.",
+					Line:      1,
+					Column:    6,
+				}},
+			},
+			{
+				Code:            "/* global Set */\nexport {};\n",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'Set' is defined but never used.",
+					Line:      1,
+					Column:    11,
+				}},
+			},
+			{
+				TSConfig:        "tsconfig.noLib.json",
+				Code:            "/* global Array */\n",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'Array' is defined but never used.",
+					Line:      1,
+					Column:    11,
+				}},
+			},
+			{
+				Code:            `interface Window { custom: number }`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'Window' is defined but never used.",
+					Line:      1,
+					Column:    11,
+				}},
+			},
+			{
+				Code:            `var parseInt = 1;`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'parseInt' is assigned a value but never used.",
+					Line:      1,
+					Column:    5,
+				}},
+			},
+			{
+				TSConfig:        "tsconfig.noLib.json",
+				Code:            `type Array = { length: number };`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'Array' is defined but never used.",
+					Line:      1,
+					Column:    6,
+				}},
+			},
+		},
+	)
+}
+
+// TestNoUnusedVarsImplicitArgumentsBinding verifies that ordinary functions'
+// implicit `arguments` bindings do not credit outer `arguments` declarations or
+// inline `/* global arguments */` directives, while arrow functions and class
+// field/static contexts continue resolving lexically.
+func TestNoUnusedVarsImplicitArgumentsBinding(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.allow-js.json",
+		t,
+		&NoUnusedVarsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				FileName: "arrow.js",
+				Code: `var arguments = ['outer'];
+const count = () => arguments.length;
+count();`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				FileName: "global-arrow.js",
+				Code: `/* global arguments */
+const count = () => arguments.length;
+count();`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				FileName: "computed-key.js",
+				Code: `var arguments = ['outer'];
+class C { [arguments[0]]() {} }
+new C();`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				FileName: "class-field.js",
+				Code: `var arguments = ['outer'];
+class C { x = arguments; }
+new C();`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				FileName: "ordinary-fn.js",
+				Code: `var arguments = ['outer'];
+function count() {
+  return arguments.length;
+}
+count();`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'arguments' is assigned a value but never used.",
+					Line:      1,
+					Column:    5,
+				}},
+			},
+			{
+				FileName: "nested-arrow-in-fn.js",
+				Code: `var arguments = ['outer'];
+function count() {
+  return () => arguments.length;
+}
+count();`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    5,
+				}},
+			},
+			{
+				FileName: "method.js",
+				Code: `var arguments = ['outer'];
+class C {
+  count() { return arguments.length; }
+}
+new C().count();`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    5,
+				}},
+			},
+			{
+				FileName: "inline-global-fn.js",
+				Code: `/* global arguments */
+function count() {
+  return arguments.length;
+}
+count();`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Message:   "'arguments' is defined but never used.",
+					Line:      1,
+					Column:    11,
+				}},
+			},
+		},
+	)
+}
+
+// TestNoUnusedVarsManyParametersAfterUsed exercises a 1,000-parameter function
+// to verify the O(1) cached after-used boundary handles large parameter lists.
+func TestNoUnusedVarsManyParametersAfterUsed(t *testing.T) {
+	const count = 1000
+	var params strings.Builder
+	for i := range count {
+		if i > 0 {
+			params.WriteString(", ")
+		}
+		fmt.Fprintf(&params, "p%d: number", i)
+	}
+	validCode := fmt.Sprintf("export function many(%s) { return p%d; }\n", params.String(), count-1)
+	invalidCode := fmt.Sprintf("export function many(%s) { return p%d; }\n", params.String(), count-2)
+	lastParamCol := strings.Index(invalidCode, fmt.Sprintf("p%d:", count-1)) + 1
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnusedVarsRule,
+		[]rule_tester.ValidTestCase{{Code: validCode}},
+		[]rule_tester.InvalidTestCase{{
+			Code: invalidCode,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unusedVar",
+				Line:      1,
+				Column:    lastParamCol,
+			}},
+		}},
+	)
+}
+
+// TestNoUnusedVarsReviewAdversarialRegressions locks in edge cases discovered
+// during multi-agent holistic review against upstream @typescript-eslint.
+func TestNoUnusedVarsReviewAdversarialRegressions(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnusedVarsRule,
+		[]rule_tester.ValidTestCase{
+			// Catch clause type annotation and computed enum member names.
+			{
+				Code: `type MyUnknown = unknown;
+export function f() {
+  try {
+    throw new Error();
+  } catch (e: MyUnknown) {
+    console.log(e);
+  }
+}`,
+			},
+			{
+				Code: "const s = 'a';\nexport enum E { [`${s}`] = 1 }\n",
+			},
+			// Type parameter sharing a name with a value parameter.
+			{Code: `export function f<T>(a: number, T: number) { return T; }`},
+			{Code: `export function f<T>(a: number, T: T) {}`},
+			{Code: `export function f<T>(T: number, b: number) { return b; }`},
+			{
+				Code:    `export function f<T>(a: number, T: number) {}`,
+				Options: map[string]any{"args": "none"},
+			},
+			// Redeclared array destructuring matches destructuredArrayIgnorePattern.
+			{
+				Code:    `export {}; var _a: any; var [_a] = [1];`,
+				Options: map[string]any{"destructuredArrayIgnorePattern": "^_"},
+			},
+			{
+				Code:    `export function f(_a: any) { var [_a] = [1]; }`,
+				Options: map[string]any{"destructuredArrayIgnorePattern": "^_"},
+			},
+			// Multi-layer assertion on direct assignment LHS is a read in upstream.
+			{
+				Code: `export {};
+let a: unknown;
+((a as number) as any) = 1;
+let b: number | null = null;
+(b! as number) = 1;
+let c: unknown;
+(([c] as any) as any) = [1];
+let d: unknown;
+([d] satisfies any) = [1];`,
+			},
+			// Inline /* global a */ used in a single-return for-in loop.
+			{
+				Code: "/* global a */\nexport function f(o: any) { for (a in o) return; }\n",
+			},
+			// MethodSignature computed key evaluated outside FunctionType scope.
+			{
+				Code: `const K = 1;
+export type Result = (arg: { [((a: typeof K) => 0) as any](K: number): void }) => void;`,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Hoisted var in single-return for-in shadowed by block-local type.
+			{
+				Code: `export function f(obj: Record<string, number>) {
+  {
+    type key = string;
+    for (var key in obj) {
+      return true;
+    }
+  }
+  return false;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      3,
+					Column:    10,
+				}},
+			},
+			// Bare identifier in single-return for-in shadowed by block-local type.
+			{
+				Code: `export function f(obj: Record<string, number>) {
+  let key: string;
+  {
+    type key = number;
+    for (key in obj) {
+      return true;
+    }
+  }
+  return false;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      4,
+					Column:    10,
+				}},
+			},
+			// Named function expression shadowing inside function type parameter.
+			{
+				Code: `const f = 1;
+export const g = function f() {
+  type T = (x: typeof f) => void;
+  return 1 as unknown as T;
+};`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    7,
+				}},
+			},
+			// `this` pseudo-parameter in FunctionType with reportUsedIgnorePattern.
+			{
+				Code: `export type F = (this: any) => void;`,
+				Options: map[string]any{
+					"argsIgnorePattern":       "^this$",
+					"reportUsedIgnorePattern": true,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "usedIgnoredVar",
+					Line:      1,
+					Column:    18,
+				}},
+			},
+			// Nested assertions inside destructuring, destructuring defaults,
+			// and for-in/for-of targets remain writes.
+			{
+				Code: `export {};
+let a: unknown;
+[((a as number) as any)] = [1];
+let b: unknown;
+[((b as number) as any) = 1] = [] as any;
+let c: unknown;
+[(c satisfies number) = 1] = [] as any;
+let d: unknown;
+for (((d as number) as any) in {}) {}
+let e: unknown;
+for ((e satisfies number) in {}) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar",
+						Message:   "'a' is assigned a value but never used.",
+						Line:      3,
+						Column:    4,
+					},
+					{
+						MessageId: "unusedVar",
+						Message:   "'b' is assigned a value but never used.",
+						Line:      5,
+						Column:    4,
+					},
+					{
+						MessageId: "unusedVar",
+						Message:   "'c' is assigned a value but never used.",
+						Line:      7,
+						Column:    3,
+					},
+					{
+						MessageId: "unusedVar",
+						Message:   "'d' is assigned a value but never used.",
+						Line:      9,
+						Column:    8,
+					},
+					{
+						MessageId: "unusedVar",
+						Message:   "'e' is assigned a value but never used.",
+						Line:      11,
+						Column:    7,
+					},
+				},
+			},
+			// Single-return for-in on implicit `arguments` does not credit outer `arguments`.
+			{
+				FileName:        "for-in-arguments.js",
+				TSConfig:        "tsconfig.allow-js.json",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Code: `var arguments = 'outer';
+function f(obj) {
+  for (arguments in obj) return true;
+  return false;
+}
+f({});`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    5,
 				}},
 			},
 		},
