@@ -290,6 +290,7 @@ type nodeResolutionFS struct {
 	importsFile       string
 	importsMatched    bool
 	importsTarget     string
+	importsTargets    []string
 	builtin           bool
 	// nodeTarget records that an exports or imports target was selected, and
 	// exportsKeys and importsKeys the keys that match a request without a
@@ -479,30 +480,22 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 				break
 			}
 		}
-	case f.explicitExtension != "" && strings.HasSuffix(physical, f.explicitExtension):
-		if f.options.AliasPackageTargets {
-			if f.isTSDirectoryIndex(name, physical, f.explicitExtension) {
-				if f.explicitExtension == ".js" {
-					resolved = f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, false)
-				}
-				break
-			}
-			if !f.matchesTSTarget(name, "") {
-				break
-			}
-		}
-		resolved = f.probe(physical, true)
-	case strings.HasSuffix(physical, ".js"):
-		base := strings.TrimSuffix(physical, ".js")
-		if f.options.AliasPackageTargets {
-			isDirIndex := f.isTSDirectoryIndex(name, physical, ".js")
-			if !isDirIndex && !f.matchesTSTarget(name, ".js") {
-				return false
-			}
-			resolved = f.probeCandidate(base, false, !isDirIndex)
+	case f.options.AliasPackageTargets:
+		if f.isTSDirectoryIndex(name, physical) {
+			resolved = f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, false)
 			break
 		}
-		resolved = f.probe(base, false)
+		if f.matchesTSExplicitTarget(name) {
+			resolved = f.probe(physical, true)
+			break
+		}
+		if strings.HasSuffix(physical, ".js") && f.matchesTSTarget(name, ".js") {
+			resolved = f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, true)
+		}
+	case f.explicitExtension != "" && strings.HasSuffix(physical, f.explicitExtension):
+		resolved = f.probe(physical, true)
+	case strings.HasSuffix(physical, ".js"):
+		resolved = f.probe(strings.TrimSuffix(physical, ".js"), false)
 	}
 	if resolved != "" {
 		f.resolved[name] = resolved
@@ -706,11 +699,17 @@ func (f *nodeResolutionFS) recordImports(entries *hujson.Object, fileName string
 	}
 }
 
-// recordTSImports tracks the selected package target for AliasPackageTargets
-// callers, including trailing-slash prefix keys supported by tsgo.
+// recordTSImports tracks reachable package targets for AliasPackageTargets
+// callers, including trailing-slash prefix keys, fallback arrays, and
+// conditional objects supported by tsgo.
 func (f *nodeResolutionFS) recordTSImports(entries *hujson.Object) {
-	var best string
-	bestExact := false
+	var (
+		bestKey   string
+		bestVal   hujson.Value
+		bestSub   string
+		bestPat   bool
+		bestExact bool
+	)
 	for _, entry := range entries.Members {
 		key := nodePackageMemberName(entry)
 		var subpath string
@@ -730,39 +729,80 @@ func (f *nodeResolutionFS) recordTSImports(entries *hujson.Object) {
 		default:
 			continue
 		}
-		if best != "" && !exact && (bestExact || (key != best && module.ComparePatternKeys(key, best) >= 0)) {
+		if bestKey != "" && !exact && (bestExact || (key != bestKey && module.ComparePatternKeys(key, bestKey) >= 0)) {
 			continue
 		}
-		best, bestExact = key, exact
-		target := entry.Value
-		if conditions, ok := target.Value.(*hujson.Object); ok {
-			target, _ = nodeExportArrayCondition(conditions, f.options.Conditions)
+		bestKey, bestVal, bestSub, bestPat, bestExact = key, entry.Value, subpath, isPattern, exact
+	}
+	f.importsMatched, f.importsTarget, f.importsTargets = false, "", nil
+	if bestKey == "" {
+		return
+	}
+	f.importsMatched, _ = f.collectTSImportTargets(bestVal, bestSub, bestPat, &f.importsTargets)
+	if len(f.importsTargets) > 0 {
+		f.importsTarget = f.importsTargets[0]
+		f.fullySpecified = false
+	}
+}
+
+// collectTSImportTargets mirrors tsgo's loadModuleFromTargetExportOrImport
+// traversal for AliasPackageTargets, collecting every bare package target tsgo
+// can reach before a terminating branch (valid relative target or null).
+func (f *nodeResolutionFS) collectTSImportTargets(value hujson.Value, subpath string, isPattern bool, targets *[]string) (matched, stop bool) {
+	switch v := value.Value.(type) {
+	case hujson.Literal:
+		if string(v) == "null" {
+			return false, true
 		}
-		f.importsMatched, f.importsTarget = false, ""
-		if literal, ok := target.Value.(hujson.Literal); ok {
-			if literal.Kind() == '"' && literal.String() != "" {
-				f.importsMatched = true
-				name := literal.String()
-				if !isPattern && len(subpath) > 0 && !strings.HasSuffix(name, "/") {
-					continue
-				}
-				if isPattern {
-					name = strings.ReplaceAll(name, "*", subpath)
-				} else {
-					name += subpath
-				}
-				if !tspath.IsExternalModuleNameRelative(name) {
-					f.importsTarget = name
+		if v.Kind() != '"' || v.String() == "" {
+			return false, false
+		}
+		name := v.String()
+		if !isPattern && len(subpath) > 0 && !strings.HasSuffix(name, "/") {
+			return false, false
+		}
+		if strings.HasPrefix(name, "./") {
+			parts := tspath.GetPathComponents(name, "")
+			if len(parts) > 2 && (slices.Contains(parts[2:], "..") || slices.Contains(parts[2:], ".") || slices.Contains(parts[2:], "node_modules")) {
+				return false, false
+			}
+			subpathParts := tspath.GetPathComponents(subpath, "")
+			if slices.Contains(subpathParts, "..") || slices.Contains(subpathParts, ".") || slices.Contains(subpathParts, "node_modules") {
+				return false, false
+			}
+			return true, true
+		}
+		if strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") || tspath.IsRootedDiskPath(name) {
+			return false, false
+		}
+		if isPattern {
+			name = strings.ReplaceAll(name, "*", subpath)
+		} else {
+			name += subpath
+		}
+		*targets = append(*targets, name)
+		return true, false
+	case *hujson.Object:
+		for _, member := range v.Members {
+			cond := nodePackageMemberName(member)
+			if cond == "default" || slices.Contains(f.options.Conditions, cond) {
+				m, done := f.collectTSImportTargets(member.Value, subpath, isPattern, targets)
+				matched = matched || m
+				if done {
+					return matched, true
 				}
 			}
-		} else {
-			f.importsMatched = target.Value != nil
+		}
+	case *hujson.Array:
+		for _, elem := range v.Elements {
+			m, done := f.collectTSImportTargets(elem, subpath, isPattern, targets)
+			matched = matched || m
+			if done {
+				return matched, true
+			}
 		}
 	}
-	if f.importsTarget != "" {
-		f.fullySpecified = false
-		f.explicitExtension = path.Ext(f.importsTarget)
-	}
+	return matched, false
 }
 
 // Let tsgo select imports-map keys and conditions, including redirects to Node

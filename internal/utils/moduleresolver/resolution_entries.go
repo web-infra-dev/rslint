@@ -1,6 +1,7 @@
 package moduleresolver
 
 import (
+	"path"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -121,25 +122,57 @@ func (f *nodeResolutionFS) isDirectoryIndex(logical, physical string) bool {
 	return !strings.HasSuffix(logical, "/node_modules/"+request) && !strings.HasSuffix(logical, "/node_modules/"+request+".js")
 }
 
-func (f *nodeResolutionFS) isTSDirectoryIndex(logical, physical, ext string) bool {
-	if !strings.HasSuffix(physical, "/index"+ext) {
+func (f *nodeResolutionFS) isTSDirectoryIndex(logical, physical string) bool {
+	if !strings.HasSuffix(physical, "/index.js") {
 		return false
 	}
 	if len(f.activeDirectories) != 0 || strings.Contains(logical, nodeTargetSuffix+"/") || strings.Contains(logical, nodeExportSuffix+"/") {
 		return true
 	}
-	return f.matchesTSTarget(logical, "/index"+ext)
+	return f.matchesTSTarget(logical, "/index.js")
 }
 
-// matchesTSTarget reports whether tsgo's logical probe path equals the active
-// request (or mapped #imports target) followed by suffix. AliasPackageTargets only.
+func (f *nodeResolutionFS) tsTargets() []string {
+	if len(f.importsTargets) > 0 {
+		return f.importsTargets
+	}
+	return []string{f.request}
+}
+
+func hasExplicitTargetExtension(request string) bool {
+	if tspath.HasTrailingDirectorySeparator(request) {
+		return false
+	}
+	base := tspath.GetBaseFileName(request)
+	return base != "" && base != "." && base != ".." && path.Ext(base) != ""
+}
+
+func (f *nodeResolutionFS) matchesTSExplicitTarget(logical string) bool {
+	if len(f.activeDirectories) != 0 {
+		return false
+	}
+	for _, rawRequest := range f.tsTargets() {
+		if hasExplicitTargetExtension(rawRequest) && f.matchesSingleTSTarget(logical, rawRequest, "") {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesTSTarget reports whether tsgo's logical probe path equals any active
+// request (or reachable #imports target) followed by suffix. AliasPackageTargets only.
 func (f *nodeResolutionFS) matchesTSTarget(logical, suffix string) bool {
+	for _, rawRequest := range f.tsTargets() {
+		if f.matchesSingleTSTarget(logical, rawRequest, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *nodeResolutionFS) matchesSingleTSTarget(logical, rawRequest, suffix string) bool {
 	canonical := func(name string) string {
 		return tspath.GetCanonicalFileName(tspath.NormalizePath(name), f.UseCaseSensitiveFileNames())
-	}
-	rawRequest := f.request
-	if f.importsTarget != "" {
-		rawRequest = f.importsTarget
 	}
 	isDirProbe := strings.HasPrefix(suffix, "/")
 	if !isDirProbe && (len(f.activeDirectories) != 0 || tspath.HasTrailingDirectorySeparator(rawRequest)) {

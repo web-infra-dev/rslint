@@ -754,7 +754,16 @@ func TestResolveTypeScript(t *testing.T) {
 					"#missing-dts": "missing-dts-pkg/model.d.ts",
 					"#prefix-ui/": "prefix-ui-pkg/lib/",
 					"#prefix*": "prefix-ui-pkg/fallback.js",
-					"#local-dts-dir": "./src/local-dts.d.ts"
+					"#local-dts-dir": "./src/local-dts.d.ts",
+					"#theme": ["../legacy.css", "theme-fallback-pkg/theme.css"],
+					"#theme-cond": {"import": "../legacy.css", "default": "theme-fallback-pkg/theme.css"},
+					"#theme-cond-missing": {"import": "missing-pkg/theme.css", "default": "theme-fallback-pkg/theme.css"},
+					"#theme-cond-cross-ext": {"import": "missing-pkg/theme.css", "default": "theme-fallback-pkg/button.js"},
+					"#theme-nested-arr": [{"import": ["../legacy.css", "missing-pkg/theme.css"]}, "theme-fallback-pkg/theme.css"],
+					"#theme-nm": ["./node_modules/bad.css", "theme-fallback-pkg/theme.css"],
+					"#theme-star/*": ["../legacy/*", "theme-fallback-pkg/*"],
+					"#theme-subpath-star/*": ["./a/*/b.css", "theme-fallback-pkg/*"],
+					"#theme-null-blocked": {"import": null, "default": "theme-fallback-pkg/theme.css"}
 				}
 			}`)
 			writeEdge("tsconfig.json", `{
@@ -886,6 +895,8 @@ func TestResolveTypeScript(t *testing.T) {
 			writeEdge("node_modules/prefix-ui-pkg/fallback.js", "export const f = 1;")
 			writeEdge("src/local-dts.ts", "export const wrong = 1;")
 			wantLocalDTSDirIndex := writeEdge("src/local-dts.d.ts/index.ts", "export const ok = 1;")
+			wantThemeFallbackCSS := writeEdge("node_modules/theme-fallback-pkg/theme.css", ".theme{}")
+			wantThemeFallbackButtonTS := writeEdge("node_modules/theme-fallback-pkg/button.ts", "export const b = 1;")
 			writeEdge("packages/linked-target/package.json", `{"name":"linked-target","main":"../shared/icon.svg"}`)
 			wantLinkedSharedSVG := writeEdge("src/shared/icon.svg", "<svg/>")
 			linkedPkgPath := filepath.Join(edgeDir, "src", "linked-pkg")
@@ -942,6 +953,15 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#present-dts';
 				import '#prefix-ui/button.svg';
 				import '#local-dts-dir';
+				import '#theme';
+				import '#theme-cond';
+				import '#theme-cond-missing';
+				import '#theme-cond-cross-ext';
+				import '#theme-nested-arr';
+				import '#theme-nm';
+				import '#theme-star/theme.css';
+				import '#theme-subpath-star/x/../theme.css';
+				import '#theme-null-blocked';
 				import 'present-dts-pkg/model.d.ts?raw';
 				import 'present-dts-pkg/model.d.mts?raw';
 				import 'present-dts-pkg/model.d.cts?raw';
@@ -960,47 +980,55 @@ func TestResolveTypeScript(t *testing.T) {
 			edgeProgram := loadTSProgram(t, edgeDir, "tsconfig.json")
 			edgeCtx, edgeSources := loadFileSources(t, edgeProgram, edgeEntry)
 			expected := map[string]string{
-				"#components/Button.js":           wantHashComponentIOS,
-				"ui-js-decl/button":               wantButtonJSDecl,
-				"pkg-js-decl/button":              wantPkgJSDecl,
-				"ui-ios/button":                   wantPlatformJS,
-				"ui-ts/button":                    wantUITsButton,
-				"ui-decl/card.d":                  wantDeclCardDTS,
-				"ui-decl-mts/card.d":              wantDeclCardDMTS,
-				"ui-decl-cts/card.d":              wantDeclCardDCTS,
-				"@dir-js":                         wantEntryJSIndexJSON,
-				"@dir-ts":                         wantEntryTSIndexTSX,
-				"@d-helper":                       wantDotHelperJS,
-				"widget":                          wantWidgetDTS,
-				"widget#frag":                     wantWidgetJS,
-				"@org/widget":                     wantLocalOrgTypes,
-				"widget/sub":                      wantLocalWidgetSub,
-				"exported-widget/sub":             wantExportedWidgetDTS,
-				"typed-widget":                    wantTypedWidgetDTS,
-				"missing-dts-widget":              wantMissingDTSLocalJS,
-				"missing-ts-main-widget":          wantMissingTSMainDTS,
-				"module-field-widget":             wantModuleFieldDTS,
-				"local-ts":                        wantTypedLocal,
-				"~ui-main/library":                wantUIMainTS,
-				"~ui-types/library":               wantUITypesDTS,
-				"~ui-rooted/library":              wantUIRootedTS,
-				"~ui-nested/library":              wantUINestedJS,
-				"~ui-bare-index":                  wantUIBareIndexTS,
-				"~ui-bare-explicit":               wantUIBareExplicit,
-				"~ui-bare-main":                   wantUIBareMainTS,
-				"~ui-bare-js-dir":                 wantUIBareJSDirTS,
-				"#bare-pkg-index":                 wantBarePkgIndex,
-				"#present-dts":                    wantPresentDTS,
-				"#prefix-ui/button.svg":           wantPrefixUILib,
-				"#local-dts-dir":                  wantLocalDTSDirIndex,
-				"present-dts-pkg/model.d.ts?raw":  wantPresentDTS,
-				"present-dts-pkg/model.d.mts?raw": wantPresentDMTS,
-				"present-dts-pkg/model.d.cts?raw": wantPresentDCTS,
-				"~themes/dark#v2":                 wantHashFile,
-				"~themes/dark#missing":            wantHashFallback,
-				"theme-pkg/dark#v2.css":           wantPkgHashCSS,
-				`icons\logo`:                      wantLogoSVG,
-				".#frag":                          wantSubIndex,
+				"#components/Button.js":              wantHashComponentIOS,
+				"ui-js-decl/button":                  wantButtonJSDecl,
+				"pkg-js-decl/button":                 wantPkgJSDecl,
+				"ui-ios/button":                      wantPlatformJS,
+				"ui-ts/button":                       wantUITsButton,
+				"ui-decl/card.d":                     wantDeclCardDTS,
+				"ui-decl-mts/card.d":                 wantDeclCardDMTS,
+				"ui-decl-cts/card.d":                 wantDeclCardDCTS,
+				"@dir-js":                            wantEntryJSIndexJSON,
+				"@dir-ts":                            wantEntryTSIndexTSX,
+				"@d-helper":                          wantDotHelperJS,
+				"widget":                             wantWidgetDTS,
+				"widget#frag":                        wantWidgetJS,
+				"@org/widget":                        wantLocalOrgTypes,
+				"widget/sub":                         wantLocalWidgetSub,
+				"exported-widget/sub":                wantExportedWidgetDTS,
+				"typed-widget":                       wantTypedWidgetDTS,
+				"missing-dts-widget":                 wantMissingDTSLocalJS,
+				"missing-ts-main-widget":             wantMissingTSMainDTS,
+				"module-field-widget":                wantModuleFieldDTS,
+				"local-ts":                           wantTypedLocal,
+				"~ui-main/library":                   wantUIMainTS,
+				"~ui-types/library":                  wantUITypesDTS,
+				"~ui-rooted/library":                 wantUIRootedTS,
+				"~ui-nested/library":                 wantUINestedJS,
+				"~ui-bare-index":                     wantUIBareIndexTS,
+				"~ui-bare-explicit":                  wantUIBareExplicit,
+				"~ui-bare-main":                      wantUIBareMainTS,
+				"~ui-bare-js-dir":                    wantUIBareJSDirTS,
+				"#bare-pkg-index":                    wantBarePkgIndex,
+				"#present-dts":                       wantPresentDTS,
+				"#prefix-ui/button.svg":              wantPrefixUILib,
+				"#local-dts-dir":                     wantLocalDTSDirIndex,
+				"#theme":                             wantThemeFallbackCSS,
+				"#theme-cond":                        wantThemeFallbackCSS,
+				"#theme-cond-missing":                wantThemeFallbackCSS,
+				"#theme-cond-cross-ext":              wantThemeFallbackButtonTS,
+				"#theme-nested-arr":                  wantThemeFallbackCSS,
+				"#theme-nm":                          wantThemeFallbackCSS,
+				"#theme-star/theme.css":              wantThemeFallbackCSS,
+				"#theme-subpath-star/x/../theme.css": wantThemeFallbackCSS,
+				"present-dts-pkg/model.d.ts?raw":     wantPresentDTS,
+				"present-dts-pkg/model.d.mts?raw":    wantPresentDMTS,
+				"present-dts-pkg/model.d.cts?raw":    wantPresentDCTS,
+				"~themes/dark#v2":                    wantHashFile,
+				"~themes/dark#missing":               wantHashFallback,
+				"theme-pkg/dark#v2.css":              wantPkgHashCSS,
+				`icons\logo`:                         wantLogoSVG,
+				".#frag":                             wantSubIndex,
 			}
 			if symlinkCreated {
 				expected["~ui-symlink/library"] = wantLinkedSharedSVG
@@ -1017,9 +1045,15 @@ func TestResolveTypeScript(t *testing.T) {
 			assertTSUnresolved(t, noIndexCtx, noIndexSources, []string{".#frag", ".hidden"})
 			// #imports must not reapply TS paths, disabled arbitrary extensions must not match .d.<ext>.ts,
 			// and root path `/`, paths mapping to `/`, and dotfile `.hidden` must remain unresolved.
-			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden", "~ui-bare-only", "#json-only-index-ts", "json-only-pkg/index.ts", "ui-ts/button.ts"}
+			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden", "~ui-bare-only", "#json-only-index-ts", "json-only-pkg/index.ts", "ui-ts/button.ts", "#theme-null-blocked"}
 			if got, ok := resolveFallback(edgeProgram, edgeEntry, "#missing-dts"); ok || got != "" {
 				t.Fatalf("resolveFallback(#missing-dts) = (%q, %v), want (\"\", false)", got, ok)
+			}
+			if got, ok := resolveFallback(edgeProgram, edgeEntry, "#theme-null-blocked"); ok || got != "" {
+				t.Fatalf("resolveFallback(#theme-null-blocked) = (%q, %v), want (\"\", false)", got, ok)
+			}
+			if got, ok := resolveFallback(edgeProgram, edgeEntry, "#theme-cond-cross-ext"); !ok || got != wantThemeFallbackButtonTS {
+				t.Fatalf("resolveFallback(#theme-cond-cross-ext) = (%q, %v), want (%q, true)", got, ok, wantThemeFallbackButtonTS)
 			}
 			if runtime.GOOS != "windows" {
 				unresolved = append(unresolved, `../icons\logo.svg`)
