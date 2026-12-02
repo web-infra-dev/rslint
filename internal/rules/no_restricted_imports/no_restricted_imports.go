@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/ignore5"
 )
 
 //go:embed no_restricted_imports.schema.json
@@ -62,7 +63,7 @@ type restrictedPathEntry struct {
 // restrictedPatternGroup represents one entry from the "patterns" config option.
 // It matches import sources via either gitignore-style globs or regex.
 type restrictedPatternGroup struct {
-	matcher                *ignoreMatcher   // gitignore-style matcher (from "group")
+	matcher                *ignore5.Ignore  // "group" patterns, matched as ESLint's `ignore` package does
 	regexMatcher           *esregexp.RegExp // regex matcher (from "regex"); uses regexp2 for JS-compatible lookahead/lookbehind
 	customMessage          string
 	importNames            []string
@@ -70,118 +71,6 @@ type restrictedPatternGroup struct {
 	allowImportNames       []string
 	allowImportNamePattern *esregexp.RegExp
 	allowTypeImports       bool
-}
-
-// --- Gitignore-style Pattern Matcher ---
-//
-// Implements matching compatible with the npm `ignore` package used by ESLint.
-// Key behaviors:
-//   - Pattern without "/" matches at any depth (e.g., "bar" matches "foo/bar")
-//   - Pattern with "/" is anchored to root (e.g., "foo/bar" matches only "foo/bar")
-//   - "!" prefix negates a pattern; later patterns override earlier ones
-//   - "#" prefix is a comment (skipped)
-//   - Trailing "/" matches directories only: the path's parent directories, or
-//     the path itself when it ends in "/" (e.g., "lib/" matches "lib/x" and
-//     "lib/", not "lib")
-//   - Trailing "/**" matches entries inside a directory, not the directory itself
-//   - Case-insensitive by default
-
-type ignoreMatcher struct {
-	patterns      []ignorePattern
-	caseSensitive bool
-}
-
-type ignorePattern struct {
-	negated bool
-	dirOnly bool // pattern ended in "/"
-	glob    string
-}
-
-func newIgnoreMatcher(patterns []string, caseSensitive bool) *ignoreMatcher {
-	m := &ignoreMatcher{caseSensitive: caseSensitive}
-	for _, raw := range patterns {
-		p := raw
-
-		negated := false
-		if strings.HasPrefix(p, "!") {
-			negated = true
-			p = p[1:]
-		}
-
-		if p == "" || strings.HasPrefix(p, "#") {
-			continue
-		}
-
-		// Escaped # → literal #
-		if strings.HasPrefix(p, "\\#") {
-			p = "#" + p[2:]
-		}
-
-		dirOnly := strings.HasSuffix(p, "/")
-		p = strings.TrimSuffix(p, "/")
-		if p == "" {
-			continue
-		}
-
-		// No "/" → match at any depth (gitignore: unrooted pattern)
-		if !strings.Contains(p, "/") {
-			p = "**/" + p
-		} else if strings.HasPrefix(p, "/") {
-			p = p[1:] // Leading "/" → anchored to root
-		}
-
-		// In gitignore, "foo/**" matches everything inside "foo" but not "foo"
-		// itself. doublestar's trailing "/**" also matches zero segments, so
-		// require at least one more segment. "foo/**/" keeps the zero-segment
-		// match: it matches the directory "foo" itself.
-		if !dirOnly && strings.HasSuffix(p, "/**") {
-			p += "/*"
-		}
-
-		m.patterns = append(m.patterns, ignorePattern{negated: negated, dirOnly: dirOnly, glob: p})
-	}
-	return m
-}
-
-// ignores returns true if path is matched (and not negated) by any pattern.
-// A path that ends in "/" is a directory.
-func (m *ignoreMatcher) ignores(path string) bool {
-	isDir := strings.HasSuffix(path, "/")
-	path = strings.TrimSuffix(path, "/")
-	ignored := false
-	for _, p := range m.patterns {
-		glob := p.glob
-		testPath := path
-		if !m.caseSensitive {
-			glob = ecmascript.StringToLowerCase(glob)
-			testPath = ecmascript.StringToLowerCase(testPath)
-		}
-		if matchIgnore(glob, testPath, isDir || !p.dirOnly) {
-			ignored = !p.negated
-		}
-	}
-	return ignored
-}
-
-// matchIgnore checks for an exact match, then tries directory-prefix matching:
-// if any prefix of path (at a '/' boundary) matches the glob, the full path is
-// considered matched (gitignore directory semantics — matched directories include
-// all their contents). We skip empty-segment boundaries from "//" so that
-// doublestar's `*` (which matches zero chars) doesn't produce false positives.
-// matchSelf is false when a directory-only pattern is tested against a path
-// that is not a directory: then only its parent directories can match.
-func matchIgnore(glob, path string, matchSelf bool) bool {
-	if matchSelf && utils.MatchGlob(glob, path) {
-		return true
-	}
-	for i := len(path) - 1; i > 0; i-- {
-		if path[i] == '/' && path[i-1] != '/' {
-			if utils.MatchGlob(glob, path[:i]) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // --- Public API for the typescript-eslint variant ---
@@ -396,7 +285,7 @@ func parseOptions(arr []any) (groupedPaths map[string][]restrictedPathEntry, pat
 				}
 			}
 			patternGroups = append(patternGroups, restrictedPatternGroup{
-				matcher: newIgnoreMatcher(group, false),
+				matcher: ignore5.New(true).Add(group...),
 			})
 		} else {
 			// Object array → one group per object
@@ -411,7 +300,7 @@ func parseOptions(arr []any) (groupedPaths map[string][]restrictedPathEntry, pat
 					caseSensitive = cs
 				}
 				if group := utils.ToStringSlice(obj["group"]); len(group) > 0 {
-					pg.matcher = newIgnoreMatcher(group, caseSensitive)
+					pg.matcher = ignore5.New(!caseSensitive).Add(group...)
 				}
 				if regexStr, ok := obj["regex"].(string); ok {
 					flags := "iu"
@@ -751,7 +640,7 @@ func isRestrictedPattern(importSource string, group *restrictedPatternGroup) boo
 		return group.regexMatcher.Test(importSource)
 	}
 	if group.matcher != nil {
-		return group.matcher.ignores(importSource)
+		return group.matcher.Ignores(importSource)
 	}
 	return false
 }
