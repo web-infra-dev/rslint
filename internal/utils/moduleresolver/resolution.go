@@ -78,7 +78,12 @@ type Result struct {
 	Path, ResourceSuffix, Error string
 	recursive                   bool
 	terminal                    bool
+	missingExport               bool
 }
+
+// MissingExport reports that a package matched a declared `exports` entry whose
+// target file does not exist on disk.
+func (r Result) MissingExport() bool { return r.missingExport }
 
 // ResolveModule resolves a runtime package through this generation's FS.
 // It does not load the result into the Program or fall back to @types packages.
@@ -151,12 +156,14 @@ func (resolver *nodeResolver) resolveRequest(name string) Result {
 	var resolveError string
 	var recursive bool
 	var terminal bool
+	var missingExport bool
 bases:
 	for _, base := range append(slices.Clone(options.Paths), tspath.GetDirectoryPath(containingFile)) {
 		base = tspath.ResolvePath(p.CurrentDirectory(), base)
 		resolveError = "Can't resolve '" + originalName + "' in '" + base + "'"
 		recursive = false
 		terminal = false
+		missingExport = false
 		if !resolver.mainTarget {
 			if result, matched := resolver.aliasField(name, base, false); matched {
 				if result.Error == "" && result.Path != "" {
@@ -240,6 +247,7 @@ bases:
 				}
 				resolveError = `"` + subpath + `" is not exported under the conditions ` + string(conditions) + " from package " + tspath.GetDirectoryPath(view.exportsFile) + " (see exports field in " + view.exportsFile + ")"
 				if view.unresolved {
+					missingExport = true
 					resolveError = "Package path " + subpath + " is exported from package " + tspath.GetDirectoryPath(view.exportsFile) + ", but no valid target file was found (see exports field in " + view.exportsFile + ")"
 				}
 				// A found package's exports failure cannot fall through to a
@@ -258,7 +266,7 @@ bases:
 			}
 		}
 	}
-	return Result{Error: resolveError, recursive: recursive, terminal: terminal}
+	return Result{Error: resolveError, recursive: recursive, terminal: terminal, missingExport: missingExport}
 }
 
 // The private view projects runtime candidates onto tsgo's file probes.
