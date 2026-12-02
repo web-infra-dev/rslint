@@ -972,48 +972,6 @@ func TestWriteConfigDiscoveryFailures(t *testing.T) {
 }
 
 func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testing.T) {
-	// Verify wire-level prewarmPlugins notification payload shape over IPC.
-	abR, abW := io.Pipe()
-	baR, baW := io.Pipe()
-	cli := ipc.NewChannel(baR, abW)
-	t.Cleanup(func() {
-		_ = cli.Close()
-		_ = abW.Close()
-		_ = abR.Close()
-		_ = baW.Close()
-		_ = baR.Close()
-	})
-	cli.Start()
-	wireDone := make(chan prewarmPluginsPayload, 1)
-	go func() {
-		msg, err := ipc.ReadFrame(bufio.NewReader(abR))
-		if err != nil {
-			t.Errorf("ReadFrame: %v", err)
-			return
-		}
-		if msg.ID != 0 || msg.Kind != kindPrewarmPlugins {
-			t.Errorf("frame = (id=%d, kind=%q), want (0, %q)", msg.ID, msg.Kind, kindPrewarmPlugins)
-			return
-		}
-		var payload prewarmPluginsPayload
-		if err := msg.Decode(&payload); err != nil {
-			t.Errorf("decode prewarmPlugins payload: %v", err)
-			return
-		}
-		wireDone <- payload
-	}()
-	if err := cli.SendNotification(kindPrewarmPlugins, prewarmPluginsPayload{ExpectedFiles: 80}); err != nil {
-		t.Fatalf("SendNotification: %v", err)
-	}
-	select {
-	case got := <-wireDone:
-		if got.ExpectedFiles != 80 {
-			t.Fatalf("wire ExpectedFiles = %d, want 80", got.ExpectedFiles)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("did not receive prewarmPlugins notification frame")
-	}
-
 	dir := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
 	pluginDir := filepath.Join(dir, "plugin")
 	nativeDir := filepath.Join(dir, "native")
@@ -1076,6 +1034,39 @@ func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testin
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			abR, abW := io.Pipe()
+			baR, baW := io.Pipe()
+			cli := ipc.NewChannel(baR, abW)
+			t.Cleanup(func() {
+				_ = cli.Close()
+				_ = abW.Close()
+				_ = abR.Close()
+				_ = baW.Close()
+				_ = baR.Close()
+			})
+			cli.Start()
+
+			wireDone := make(chan map[string]any, 1)
+			if len(tc.wantPrewarms) > 0 {
+				go func() {
+					msg, err := ipc.ReadFrame(bufio.NewReader(abR))
+					if err != nil {
+						t.Errorf("ReadFrame: %v", err)
+						return
+					}
+					if msg.ID != 0 || msg.Kind != kindPrewarmPlugins {
+						t.Errorf("frame = (id=%d, kind=%q), want (0, %q)", msg.ID, msg.Kind, kindPrewarmPlugins)
+						return
+					}
+					var raw map[string]any
+					if err := msg.Decode(&raw); err != nil {
+						t.Errorf("decode raw prewarmPlugins payload: %v", err)
+						return
+					}
+					wireDone <- raw
+				}()
+			}
+
 			catalog := explicitConfigCatalogForTest(dir, entries)
 			catalog.EslintPlugins = []config.EslintPluginEntry{{Prefix: "external", RuleNames: []string{"check"}}}
 			fsys := &commandReadCountingFS{FS: bundled.WrapFS(osvfs.FS()), reads: make(map[string]int)}
@@ -1092,6 +1083,9 @@ func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testin
 					if fsys.readCount(tc.files[0]) != 0 {
 						t.Errorf("PrewarmPlugins called after Program already read %s", tc.files[0])
 					}
+					if err := sendPrewarmPlugins(cli, expectedFiles); err != nil {
+						t.Errorf("sendPrewarmPlugins: %v", err)
+					}
 				},
 			}, linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
 				results := make([]linter.EslintPluginFileResult, len(req.Files))
@@ -1105,6 +1099,16 @@ func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testin
 			}
 			if !slices.Equal(prewarms, tc.wantPrewarms) {
 				t.Fatalf("prewarm calls = %v, want %v", prewarms, tc.wantPrewarms)
+			}
+			if len(tc.wantPrewarms) > 0 {
+				select {
+				case raw := <-wireDone:
+					if got, ok := raw["expectedFiles"].(float64); !ok || int(got) != tc.wantPrewarms[0] || len(raw) != 1 {
+						t.Fatalf("raw wire payload = %#v, want {\"expectedFiles\": %d}", raw, tc.wantPrewarms[0])
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("did not receive prewarmPlugins notification frame from CLI")
+				}
 			}
 		})
 	}

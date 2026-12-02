@@ -5037,6 +5037,45 @@ func TestProgramInputsReviewRegressions(t *testing.T) {
 			t.Fatalf("case-insensitive computePath under shared keyPrefix allocated %.0f times, want 0", allocs)
 		}
 	})
+
+	t.Run("POSIX directory named c: under symlink resolves as literal child component", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("colon directory names are POSIX-specific")
+		}
+		workDir := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+		realDir := filepath.Join(workDir, "real")
+		aliasDir := filepath.Join(workDir, "alias")
+		colonDir := filepath.Join(realDir, "src", "c:")
+		if err := os.MkdirAll(colonDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(colonDir, "index.ts"), []byte("export const c = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDir, aliasDir); err != nil {
+			t.Fatal(err)
+		}
+		lexicalAlias := tspath.NormalizePath(aliasDir)
+		canonicalReal := tspath.NormalizePath(realDir)
+		spaces := rslintconfig.NewPathSpaceSnapshot(nil, nil,
+			rslintconfig.DirectoryIdentity{LexicalPath: lexicalAlias, CanonicalPath: canonicalReal},
+		)
+		frozen, err := WithFrozenIO(osvfs.FS(), spaces, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aliasColonDir := lexicalAlias + "/src/c:"
+		if !frozen.DirectoryExists(aliasColonDir) {
+			t.Fatalf("DirectoryExists(%q) = false, want true", aliasColonDir)
+		}
+		if !frozen.DirectoryExists(aliasColonDir + "/") {
+			t.Fatalf("DirectoryExists(%q) = false, want true", aliasColonDir+"/")
+		}
+		aliasIndexFile := aliasColonDir + "/index.ts"
+		if content, ok := frozen.ReadFile(aliasIndexFile); !ok || content != "export const c = 1;\n" {
+			t.Fatalf("ReadFile(%q) = (%q, %v), want index.ts content", aliasIndexFile, content, ok)
+		}
+	})
 }
 
 func TestProgramLoadsPreserveCompleteBindings(t *testing.T) {

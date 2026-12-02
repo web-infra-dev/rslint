@@ -885,11 +885,9 @@ export class WorkerPool {
   private nextWorkerId = 0;
   private closed = false;
   private initStarted = false;
-  private initCompleted = false;
-  private pendingPrewarmDemand = 0;
   private shutdownPromise?: Promise<void>;
-  /** A failed spawn keeps the remaining live workers without a retry storm.
-   *  If a slot exited, a later busy wave probes one recovery worker. */
+  /** A failed spawn keeps the remaining live workers without a retry storm;
+   *  a later busy wave probes one recovery worker within remaining budgets. */
   private growthDisabled = false;
   /** Counts failed spare-slot recovery probes after exited slots exhaust their
    *  retry cap, bounding recovery attempts on persistent faults. */
@@ -1050,10 +1048,7 @@ export class WorkerPool {
       throw new Error('WorkerPool: init called twice');
     }
     this.initStarted = true;
-    if (this.opts.workerCount === 0) {
-      this.initCompleted = true;
-      return;
-    }
+    if (this.opts.workerCount === 0) return;
     // Adopt ready workers immediately so crash recovery can find their slots.
     // Wait for all starts before cleaning up a failed warmup.
     const settled = await Promise.allSettled(
@@ -1076,32 +1071,27 @@ export class WorkerPool {
       await this.shutdownPromise;
       throw new Error('WorkerPool: closed during initialization');
     }
-    this.initCompleted = true;
-    if (this.pendingPrewarmDemand >= 64) {
-      const demand = this.pendingPrewarmDemand;
-      this.pendingPrewarmDemand = 0;
-      this.prewarm(demand);
-    }
   }
 
   /**
-   * Hint upcoming plugin-lint file demand so pools can start additional
-   * background workers while Go constructs TypeScript Programs, without
-   * delaying `init()` on the initial warmup worker.
+   * Hint upcoming plugin-lint file demand so initialized adaptive pools can
+   * start additional background workers while Go constructs TypeScript Programs.
    */
   prewarm(expectedFiles: number): void {
-    if (this.closed || !Number.isFinite(expectedFiles)) return;
-    const demand = Math.trunc(expectedFiles);
     if (
-      !this.adaptiveGrowth ||
-      demand < 64 ||
-      this.opts.workerCount <= 1 ||
-      this.growthDisabled
+      this.closed ||
+      !Number.isFinite(expectedFiles) ||
+      this.workers.length === 0
     ) {
       return;
     }
-    if (!this.initCompleted) {
-      this.pendingPrewarmDemand = Math.max(this.pendingPrewarmDemand, demand);
+    const demand = Math.trunc(expectedFiles);
+    if (
+      !this.adaptiveGrowth ||
+      demand <= 0 ||
+      this.opts.workerCount <= 1 ||
+      this.growthDisabled
+    ) {
       return;
     }
     let liveOrReserved = this.startingWorkers.size;
@@ -1704,7 +1694,6 @@ export class WorkerPool {
     let revivableCount = 0;
     let liveReadyOrRespawning = 0;
     let activeUncancelled = 0;
-    let hasFailedSlot = false;
     let revivableSlot: WorkerSlot | undefined;
 
     for (const slot of this.workers) {
@@ -1721,7 +1710,6 @@ export class WorkerPool {
         liveReadyOrRespawning++;
       }
       if (slot.exited && !slot.respawning) {
-        hasFailedSlot = true;
         if (this.isRevivableSlot(slot)) {
           revivableCount++;
           revivableSlot ??= slot;
@@ -1767,7 +1755,6 @@ export class WorkerPool {
     const maxCapacity = spareSlots + revivableCount;
     const canProbeRecovery =
       this.growthDisabled &&
-      hasFailedSlot &&
       starting === 0 &&
       respawning === 0 &&
       this.batchWave > this.lastFailedWave &&
@@ -1966,7 +1953,6 @@ export class WorkerPool {
   private async close(force = false): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    this.pendingPrewarmDemand = 0;
     if (this.opts.workerCount === 0) {
       // No workers spawned — nothing to drain.
       return;

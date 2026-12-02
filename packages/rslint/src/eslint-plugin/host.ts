@@ -39,10 +39,17 @@ export interface PluginLintHost {
     attachments?: readonly ByteInput[],
     typeServices?: TypeServiceHostTransport,
   ): Promise<EslintPluginLintResult>;
-  /** Hint expected plugin-lint file count so additional workers can warm early. */
-  prewarm?(expectedFiles: number): void;
   /** Drain in-flight tasks and terminate the worker pool. Idempotent. */
   shutdown(): Promise<void>;
+}
+
+/**
+ * Internal CLI host extension owning prewarm hints for `dist/eslint-plugin/host.js`.
+ * Intentionally not re-exported from `@rslint/core/eslint-plugin` so the
+ * editor-facing `PluginLintHost` contract remains unchanged.
+ */
+export interface CliPluginLintHost extends PluginLintHost {
+  prewarm(expectedFiles: number): void;
 }
 
 /**
@@ -77,7 +84,7 @@ export async function createPluginLintHostWithRpc(
   onLog?: WorkerPoolOptions['onLog'],
   singleThreaded?: boolean,
   rpcChannel?: RpcChannelProvider,
-): Promise<PluginLintHost> {
+): Promise<CliPluginLintHost> {
   // --singleThreaded caps both warmup and execution at one worker.
   const pool = new WorkerPool({
     configs,

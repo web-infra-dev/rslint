@@ -73,6 +73,12 @@ type prewarmPluginsPayload struct {
 	ExpectedFiles int `json:"expectedFiles"`
 }
 
+func sendPrewarmPlugins(ch *ipc.Channel, expectedFiles int) error {
+	return ch.SendNotification(kindPrewarmPlugins, prewarmPluginsPayload{
+		ExpectedFiles: expectedFiles,
+	})
+}
+
 // initPayload mirrors the IPC `init` message sent by engine.ts. Field shape
 // is the wire contract — keep in sync with packages/rslint/src/engine.ts.
 type initPayload struct {
@@ -371,9 +377,7 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 	baseArgs.DeferTimingTable = func(table string) { timingTable = table }
 	baseArgs.StartWriter = acknowledgedOutputWriter{ctx: ctx, channel: ch}
 	baseArgs.PrewarmPlugins = func(expectedFiles int) {
-		_ = ch.SendNotification(kindPrewarmPlugins, prewarmPluginsPayload{
-			ExpectedFiles: expectedFiles,
-		})
+		_ = sendPrewarmPlugins(ch, expectedFiles)
 	}
 
 	exitCode := handleLintCommand(baseArgs, ctx, dispatch)

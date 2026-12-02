@@ -533,7 +533,7 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     expect(busyResults[0].cancelled).toBe(false);
   });
 
-  test('prewarm scales bounded background workers only when expectedFiles >= 64', async () => {
+  test('prewarm scales bounded background workers on an initialized adaptive pool', async () => {
     const pool = new WorkerPool({
       configs: [{ configPath: 'fake', configDirectory: 'fake' }],
     });
@@ -557,20 +557,16 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
       });
     };
 
-    // Sub-threshold demand (< 64) before init stays single-worker.
-    pool.prewarm(12);
-    pool.prewarm(63);
     const initPromise = pool.init();
     expect(spawnedIds).toEqual([0]);
     resolveSpawns.get(0)!();
     await initPromise;
     expect(spawnedIds).toEqual([0]);
 
-    // Sub-threshold demand (< 64) after init also spawns zero extra workers.
-    pool.prewarm(50);
+    // Small demand (< 24) stays single-worker; >= 96 scales to workerCount (4).
+    pool.prewarm(12);
     expect(spawnedIds).toEqual([0]);
 
-    // Demand >= 64 scales to desiredAdaptiveWorkers(expectedFiles) capped at workerCount (4).
     pool.prewarm(160);
     expect(spawnedIds).toEqual([0, 1, 2, 3]);
     // Repeated prewarm while expansion workers are starting is idempotent.
@@ -584,42 +580,78 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     await pool.shutdown();
   });
 
-  test('prewarm queued before init completes triggers immediately after warmup worker is ready', async () => {
+  test('failed prewarm allows subsequent queued batches to recover and expand to 4 workers', async () => {
     const pool = new WorkerPool({
       configs: [{ configPath: 'fake', configDirectory: 'fake' }],
     });
     const internals = pool as any;
-    internals.opts.workerCount = 4;
-    const spawnedIds: number[] = [];
-    const resolveSpawns = new Map<number, () => void>();
-    internals.spawnWorker = (id: number) => {
-      spawnedIds.push(id);
-      return new Promise((resolve) => {
-        resolveSpawns.set(id, () => {
-          const worker = new FakeWorker([]);
-          worker.onPostMessage = () => {
-            const last = worker.posted.at(-1) as { kind?: string } | undefined;
-            if (last?.kind === 'shutdown') worker.emit('exit', 0);
-          };
-          const slot = makeSlot(worker, id);
-          internals.attachOngoingHandlers(slot);
-          resolve(slot);
-        });
-      });
+    internals.opts.workerCount = 6;
+
+    let failExpansion = false;
+    const makeAutoReplyWorker = (id: number) => {
+      const worker = new FakeWorker([]);
+      worker.onPostMessage = () => {
+        const last = worker.posted.at(-1) as
+          { kind?: string; taskId?: number } | undefined;
+        if (!last) return;
+        if (last.kind === 'shutdown') {
+          worker.emit('exit', 0);
+          return;
+        }
+        if (last.taskId !== undefined) {
+          const taskId = last.taskId;
+          setImmediate(() => {
+            worker.emit('message', {
+              kind: 'result',
+              taskId,
+              result: {
+                filePath: 'ok.ts',
+                diagnostics: [],
+                fixes: [],
+                suggestionsCount: 0,
+                cancelled: false,
+              },
+            });
+          });
+        }
+      };
+      const slot = makeSlot(worker, id);
+      internals.attachOngoingHandlers(slot);
+      return slot;
     };
 
-    pool.prewarm(80); // 64..95 band -> 3 workers total
-    const initPromise = pool.init();
-    // init() only spawns the single warmup worker until slot 0 is ready.
-    expect(spawnedIds).toEqual([0]);
-    resolveSpawns.get(0)!();
-    await initPromise;
-    // Immediately after init(), deferred prewarm starts workers 1 and 2.
-    expect(spawnedIds).toEqual([0, 1, 2]);
-    resolveSpawns.get(1)!();
-    resolveSpawns.get(2)!();
+    internals.spawnWorker = async (id: number) => {
+      if (failExpansion) {
+        throw new Error('transient prewarm spawn failure');
+      }
+      return makeAutoReplyWorker(id);
+    };
+
+    await pool.init();
+    expect(internals.workers).toHaveLength(1);
+
+    failExpansion = true;
+    pool.prewarm(192);
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(internals.workers).toHaveLength(3);
+    expect(internals.growthDisabled).toBe(true);
+    expect(internals.workers).toHaveLength(1);
+
+    // Transient failure clears; two 96-file batches recover growth and reach 4 workers.
+    failExpansion = false;
+    const makeTasks = (prefix: string) =>
+      Array.from({ length: 96 }, (_, idx) => ({
+        filePath: `${prefix}_${idx}.ts`,
+        frame: new Uint8Array(),
+        configKey: '/cfg',
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off' as const,
+      }));
+
+    await pool.lintBatch(makeTasks('b1'));
+    await pool.lintBatch(makeTasks('b2'));
+    expect(internals.growthDisabled).toBe(false);
+    expect(internals.workers).toHaveLength(4);
     await pool.shutdown();
   });
 });

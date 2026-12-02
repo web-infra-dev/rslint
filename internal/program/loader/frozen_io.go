@@ -99,7 +99,7 @@ func WithFrozenIO(baseFS vfs.FS, pathSpaces *config.PathSpaceSnapshot, files []t
 			}
 			view.parents[parentID] = physicalParent
 			if parent != physicalParent || (len(path) > tspath.GetRootLength(path) && tspath.HasTrailingDirectorySeparator(path)) {
-				alias := tspath.CombinePaths(physicalParent, tspath.GetBaseFileName(path))
+				alias := joinPhysicalChild(physicalParent, tspath.GetBaseFileName(path))
 				id := config.ExactPathID(alias)
 				if _, exists := view.files[id]; !exists {
 					view.files[id] = canonical
@@ -267,7 +267,7 @@ func (f *frozenIdentityFS) WalkDir(root string, walkFn vfs.WalkDirFunc) error {
 	}
 	return f.FS.WalkDir(physicalRoot, func(path string, entry vfs.DirEntry, err error) error {
 		relative := tspath.GetRelativePathFromDirectory(physicalRoot, tspath.NormalizePath(path), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
-		return walkFn(tspath.ResolvePath(root, relative), entry, err)
+		return walkFn(resolveRelativeChild(root, relative), entry, err)
 	})
 }
 
@@ -473,7 +473,18 @@ func (f *frozenFileSystem) computePath(path string) (string, bool) {
 	if physicalParent == parent {
 		return normalized, false
 	}
-	return tspath.CombinePaths(physicalParent, tspath.GetBaseFileName(normalized)), false
+	return joinPhysicalChild(physicalParent, tspath.GetBaseFileName(normalized)), false
+}
+
+func joinPhysicalChild(physicalParent, base string) string {
+	return tspath.EnsureTrailingDirectorySeparator(physicalParent) + base
+}
+
+func resolveRelativeChild(base, relative string) string {
+	if relative != "" && tspath.GetRootLength(relative) > 0 {
+		relative = "./" + relative
+	}
+	return tspath.ResolvePath(base, relative)
 }
 
 func (f *frozenFileSystem) projectAncestors(path string, diskPath bool, id string, folded string) string {
@@ -500,7 +511,7 @@ func (f *frozenFileSystem) projectAncestors(path string, diskPath bool, id strin
 				return path
 			}
 			relative := tspath.GetRelativePathFromDirectory(directory, path, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
-			return tspath.ResolvePath(physical, relative)
+			return resolveRelativeChild(physical, relative)
 		}
 		parent := tspath.GetDirectoryPath(directory)
 		if parent == directory {
@@ -580,6 +591,6 @@ func (f *frozenFileSystem) WalkDir(root string, walkFn vfs.WalkDirFunc) error {
 	}
 	return f.FS.WalkDir(physicalRoot, func(path string, entry vfs.DirEntry, err error) error {
 		relative := tspath.GetRelativePathFromDirectory(physicalRoot, tspath.NormalizePath(path), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
-		return walkFn(tspath.ResolvePath(root, relative), entry, err)
+		return walkFn(resolveRelativeChild(root, relative), entry, err)
 	})
 }

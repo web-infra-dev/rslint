@@ -2335,13 +2335,15 @@ lint and fix execution still await full config activation.
   its absence, is cached on the exact SourceFile. Hashbang and comment order
   retain their existing precedence. Only the annotation name and presence
   are shared; settings fallback and the final pragma remain context-local.
-- **Bounded Frozen Path Projection**: a frozen IO view memoizes at most 4,096
-  exact request spellings to projected paths and frozen-file membership. After
-  capacity is reached, new spellings use the original computation. This cache
-  owns copies of retained strings so path substrings cannot pin source buffers.
-  It lives only with that view and contains no Programs or filesystem answers:
-  existence, contents, metadata and non-frozen Realpath results still query the
-  underlying filesystem. Runtime module resolution separately shares results
+- **Bounded Frozen Path Projection**: a frozen IO view memoizes at most 16,384
+  exact request spellings to projected paths and frozen-file membership plus
+  16,384 parent directory projections across 64 hash-indexed shards (256
+  entries per cache per shard). After a shard reaches capacity, new spellings in
+  that shard use the original computation. This cache owns copies of retained
+  strings so path substrings cannot pin source buffers. It lives only with that
+  view and contains no Programs or filesystem answers: existence, contents,
+  metadata and non-frozen Realpath results still query the underlying
+  filesystem. Runtime module resolution separately shares results
   by directory only when aliases, fallbacks, alias fields and main fields are
   absent; recursive options retain the original containing-file key so cycle
   diagnostics keep their observable identity.

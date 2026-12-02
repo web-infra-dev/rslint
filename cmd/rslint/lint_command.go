@@ -391,12 +391,13 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			GitPolicy:            targetPlan.GitPolicy(),
 			FS:                   fs,
 		})
+		const minPluginPrewarmFiles = 64
 		var pluginTargetCount int
 		projectPolicies, pluginTargetCount, err = configResolver.ResolveProjectPolicies(targetPlan.Files, singleThreaded)
 		if err != nil {
 			return abortRun(err.Error(), fmt.Sprintf("error: %v", err))
 		}
-		if hasEslintPlugins && !singleThreaded && pluginTargetCount >= 64 && args.PrewarmPlugins != nil {
+		if hasEslintPlugins && !singleThreaded && pluginTargetCount >= minPluginPrewarmFiles && args.PrewarmPlugins != nil {
 			args.PrewarmPlugins(pluginTargetCount)
 		}
 		pathSpaces = targetPlan.PathSpaces()
