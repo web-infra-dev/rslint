@@ -1164,6 +1164,10 @@ func TestResolveTypeScript(t *testing.T) {
 					"#pkg-indirect-jsx": "indirect-jsx-pkg/view",
 					"#pkg-jsx-ts-only": "jsx-ts-only-pkg/view.jsx",
 					"#pkg-dev-tsx-then-ts": "dev-tsx-pkg/entry",
+					"#pkg-nested-manifest-jsx": "nested-manifest-pkg/entry",
+					"#pkg-main-jsx": "main-jsx-pkg",
+					"#pkg-dev-mjs-then-jsx": "dev-mjs-pkg/entry",
+					"#pkg-symlink-jsx": "symlink-jsx-pkg/view.jsx",
 					"#wild-query": "wild-pkg/theme.css?raw",
 					"#wild-frag": "wild-pkg/theme.css#blue",
 					"#wild-missing": ["wild-pkg/missing.css?raw", "./src/theme.css"],
@@ -1263,6 +1267,20 @@ func TestResolveTypeScript(t *testing.T) {
 			wantDevFallbackViewTS := writeCond("node_modules/dev-tsx-pkg/view.ts", "export default 1;")
 			writeCond("node_modules/dev-tsx-pkg/view.d.ts", "export declare const v: number;")
 			writeCond("node_modules/dev-tsx-pkg/fallback.cjs", "module.exports = 1;")
+			writeCond("node_modules/nested-manifest-pkg/package.json", `{"name":"nested-manifest-pkg","exports":{"./entry":"./dist/view.jsx"}}`)
+			writeCond("node_modules/nested-manifest-pkg/dist/package.json", `{"type":"module"}`)
+			writeCond("node_modules/nested-manifest-pkg/dist/view.ts", "export default 1;")
+			wantNestedManifestJSX := writeCond("node_modules/nested-manifest-pkg/dist/view.jsx", "export default 2;")
+			writeCond("node_modules/main-jsx-pkg/package.json", `{"name":"main-jsx-pkg","main":"./dist/view.jsx"}`)
+			writeCond("node_modules/main-jsx-pkg/dist/view.ts", "export default 1;")
+			wantMainJSX := writeCond("node_modules/main-jsx-pkg/dist/view.jsx", "export default 2;")
+			writeCond("node_modules/dev-mjs-pkg/package.json", `{"name":"dev-mjs-pkg","exports":{"./entry":{"custom-dev":"./view.mjs","import":"./view.jsx"}}}`)
+			writeCond("node_modules/dev-mjs-pkg/view.ts", "export default 1;")
+			wantDevMJSFallbackJSX := writeCond("node_modules/dev-mjs-pkg/view.jsx", "export default 2;")
+			writeCond("src/impl/shared.ts", "export default 1;")
+			writeCond("src/impl/shared.jsx", "export default 2;")
+			wantSymlinkViewJSX := writeCond("node_modules/symlink-jsx-pkg/view.jsx", "export default 3;")
+			symlinkViewTSCreated := os.Symlink(filepath.Join(condDir, "src", "impl", "shared.ts"), filepath.Join(condDir, "node_modules", "symlink-jsx-pkg", "view.ts")) == nil
 			writeCond("node_modules/wild-pkg/package.json", `{"name":"wild-pkg","exports":{"./*":"./*"}}`)
 			wantWildCSS := writeCond("node_modules/wild-pkg/theme.css", ".wild{}")
 			writeCond("node_modules/no-ext-pkg/index.ts", "export const ext = 1;")
@@ -1304,6 +1322,10 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#pkg-indirect-jsx';
 				import '#pkg-jsx-ts-only';
 				import '#pkg-dev-tsx-then-ts';
+				import '#pkg-nested-manifest-jsx';
+				import '#pkg-main-jsx';
+				import '#pkg-dev-mjs-then-jsx';
+				import '#pkg-symlink-jsx';
 				import '#wild-query';
 				import '#wild-frag';
 				import '#wild-missing';
@@ -1368,6 +1390,9 @@ func TestResolveTypeScript(t *testing.T) {
 				"#pkg-indirect-jsx":             wantIndirectJSX,
 				"#pkg-jsx-ts-only":              wantOnlyViewTS,
 				"#pkg-dev-tsx-then-ts":          wantDevFallbackViewTS,
+				"#pkg-nested-manifest-jsx":      wantNestedManifestJSX,
+				"#pkg-main-jsx":                 wantMainJSX,
+				"#pkg-dev-mjs-then-jsx":         wantDevMJSFallbackJSX,
 				"#wild-query":                   wantWildCSS,
 				"#wild-frag":                    wantWildCSS,
 				"#dist-output":                  wantThemeSrcTS,
@@ -1399,6 +1424,9 @@ func TestResolveTypeScript(t *testing.T) {
 			}
 			if dottedLinkCreated {
 				condExpected["#dotted-link"] = wantFallbackJS
+			}
+			if symlinkViewTSCreated {
+				condExpected["#pkg-symlink-jsx"] = wantSymlinkViewJSX
 			}
 			assertTSResolved(t, condCtx, condSources, condExpected)
 			condUnresolved := []string{"#missing-js-default", "#cond-nested-empty", "#nested-empty-arr", "#host-self-fallback", "#host-self-direct", "#broken-export", "#missing-dir-export", "#wild-missing", "#nested-custom-req-only", "#custom-cond-css-only", "#dir-with-query"}
