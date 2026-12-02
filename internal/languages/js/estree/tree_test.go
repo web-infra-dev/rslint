@@ -682,6 +682,12 @@ func TestWithTreeLiteralsTemplatesSparseAndUndefined(t *testing.T) {
 	if kinds2[0] != orig {
 		t.Fatal("TriggerKinds returned mutable package-global slice")
 	}
+	for _, tid := range []TypeID{typeTSJSDocAllType, typeTSJSDocNullableType, typeTSJSDocNonNullableType} {
+		kinds, ok := TriggerKinds(tid)
+		if !ok || len(kinds) != 0 {
+			t.Fatalf("TriggerKinds(%s) = (%v, %v), want ([], true)", tid, kinds, ok)
+		}
+	}
 
 	// 6. Malformed error-recovery inputs must not underflow ranges or panic with runtime errors.
 	for _, bad := range []struct {
@@ -849,7 +855,7 @@ process.stdout.write(JSON.stringify(require(vkPath).visitorKeys));
 	}
 	for id := range schemas {
 		want, ok := upstream[schemas[id].name]
-		if usesFallbackVisitorKeys(TypeID(id)) {
+		if fallbackVisitorKeyTypes[schemas[id].name] {
 			// Upstream builds these with deeplyCopy; ESLint's getKeys fallback
 			// reaches exactly the schema fields that hold child nodes.
 			if ok {

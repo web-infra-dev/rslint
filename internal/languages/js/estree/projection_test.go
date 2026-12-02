@@ -51,6 +51,81 @@ func snapshotNativeSyntax(file *ast.SourceFile) map[*ast.Node]nativeSyntaxState 
 	return states
 }
 
+// fallbackVisitorKeyTypes lists ESTree types built by upstream's generic
+// deeplyCopy conversion that have no canonical @typescript-eslint/visitor-keys
+// entries. Checked by name so later canonical schemas can be appended freely.
+var fallbackVisitorKeyTypes = map[string]bool{
+	"TSImportKeyword":        true,
+	"TSJSDocAllType":         true,
+	"TSJSDocNullableType":    true,
+	"TSJSDocNonNullableType": true,
+}
+
+func unwrapTSExpr(node *ast.Node) *ast.Node {
+	for node != nil {
+		switch node.Kind {
+		case ast.KindParenthesizedExpression:
+			node = node.AsParenthesizedExpression().Expression
+		case ast.KindAsExpression:
+			node = node.AsAsExpression().Expression
+		case ast.KindSatisfiesExpression:
+			node = node.AsSatisfiesExpression().Expression
+		default:
+			return node
+		}
+	}
+	return nil
+}
+
+func parseNodeFallbackChildKeys(t *testing.T, text string) map[string][]string {
+	t.Helper()
+	file := source("/frame-schema.ts", text)
+	for _, stmt := range file.Statements.Nodes {
+		if stmt.Kind != ast.KindVariableStatement {
+			continue
+		}
+		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			if decl.Name() == nil || decl.Name().Kind != ast.KindIdentifier || decl.Name().Text() != "FRAME_FALLBACK_CHILD_KEYS" {
+				continue
+			}
+			init := unwrapTSExpr(decl.Initializer())
+			if init == nil || init.Kind != ast.KindObjectLiteralExpression {
+				t.Fatal("FRAME_FALLBACK_CHILD_KEYS is not an object literal")
+			}
+			fallback := make(map[string][]string)
+			for _, prop := range init.AsObjectLiteralExpression().Properties.Nodes {
+				if prop.Kind != ast.KindPropertyAssignment {
+					t.Fatalf("unexpected FRAME_FALLBACK_CHILD_KEYS entry kind %s", prop.Kind)
+				}
+				pa := prop.AsPropertyAssignment()
+				nameNode := pa.Name()
+				if nameNode == nil || (nameNode.Kind != ast.KindIdentifier && nameNode.Kind != ast.KindStringLiteral) {
+					t.Fatalf("unexpected FRAME_FALLBACK_CHILD_KEYS key kind %v", nameNode)
+				}
+				name := nameNode.Text()
+				if _, dup := fallback[name]; dup {
+					t.Fatalf("duplicate FRAME_FALLBACK_CHILD_KEYS entry %s", name)
+				}
+				arr := unwrapTSExpr(pa.Initializer)
+				if arr == nil || arr.Kind != ast.KindArrayLiteralExpression {
+					t.Fatalf("FRAME_FALLBACK_CHILD_KEYS.%s is not an array literal", name)
+				}
+				keys := []string{}
+				for _, elem := range arr.AsArrayLiteralExpression().Elements.Nodes {
+					if elem.Kind != ast.KindStringLiteral {
+						t.Fatalf("FRAME_FALLBACK_CHILD_KEYS.%s element has kind %s", name, elem.Kind)
+					}
+					keys = append(keys, elem.Text())
+				}
+				fallback[name] = keys
+			}
+			return fallback
+		}
+	}
+	t.Fatal("missing Node fallback child keys")
+	return nil
+}
+
 func TestSchemaMatchesNodeDecoder(t *testing.T) {
 	data, err := os.ReadFile("../../../../packages/rslint/src/languages/js/frame-schema.ts")
 	if err != nil {
@@ -85,24 +160,16 @@ func TestSchemaMatchesNodeDecoder(t *testing.T) {
 	}
 
 	// Types without canonical visitor keys decode with the Node fallback table.
-	marker := bytes.Index(data, []byte("FRAME_FALLBACK_CHILD_KEYS"))
-	if marker < 0 {
-		t.Fatal("missing Node fallback child keys")
-	}
-	fallback := make(map[string][]string)
-	for _, match := range regexp.MustCompile(`(\w+): \[([^\]]*)\]`).FindAllSubmatch(data[marker:], -1) {
-		keys := []string{}
-		for _, key := range strings.Split(string(match[2]), ",") {
-			if key = strings.Trim(strings.TrimSpace(key), "'"); key != "" {
-				keys = append(keys, key)
-			}
+	for name := range fallbackVisitorKeyTypes {
+		if _, ok := typeIDs[name]; !ok {
+			t.Fatalf("fallbackVisitorKeyTypes names unknown schema %s", name)
 		}
-		fallback[string(match[1])] = keys
 	}
-	for id, schema := range schemas {
+	fallback := parseNodeFallbackChildKeys(t, string(data))
+	for _, schema := range schemas {
 		keys, ok := fallback[schema.name]
-		if ok != usesFallbackVisitorKeys(TypeID(id)) {
-			t.Fatalf("%s fallback child keys: Node %v, Go %v", schema.name, ok, usesFallbackVisitorKeys(TypeID(id)))
+		if ok != fallbackVisitorKeyTypes[schema.name] {
+			t.Fatalf("%s fallback child keys: Node %v, Go %v", schema.name, ok, fallbackVisitorKeyTypes[schema.name])
 		}
 		if ok && !slices.Equal(keys, schema.visitorKeys) {
 			t.Fatalf("%s fallback child keys: Node %v, Go %v", schema.name, keys, schema.visitorKeys)
@@ -295,11 +362,11 @@ func assertTokenBoundaries(t *testing.T, builder *Builder, file *ast.SourceFile)
 				ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
 				start = scanner.GetTokenPosOfNode(node, file, false)
 			case ast.KindJSDocAllType:
-				start = scanner.GetTokenPosOfNode(node, file, false)
+				start = scanner.SkipTrivia(file.Text(), node.Pos())
 				wantEnd = start + 1
 			case ast.KindJSDocNullableType:
 				if operand := node.Type(); operand == nil || operand.Pos() != node.Pos() {
-					start = scanner.GetTokenPosOfNode(node, file, false)
+					start = scanner.SkipTrivia(file.Text(), node.Pos())
 					wantEnd = start + 1
 				}
 			}
@@ -344,6 +411,10 @@ func TestSourceAuthoredTypeSyntaxProjection(t *testing.T) {
 			{typeTSJSDocNullableType, 9, 17, 0, [2]int{9, 17}},
 			{typeTSJSDocNullableType, 10, 17, 0, [2]int{10, 17}},
 		}},
+		{"/comment_nested_nullable.ts", "type T = /*c*/ ??number;", []nodeWant{
+			{typeTSJSDocNullableType, 9, 23, 0, [2]int{15, 23}},
+			{typeTSJSDocNullableType, 16, 23, 0, [2]int{16, 23}},
+		}},
 		{"/all_type.ts", "type T = *;", []nodeWant{{typeTSJSDocAllType, 9, 10, -1, [2]int{}}}},
 		// The projection follows tsgo's tree. tsgo binds a prefix operand with
 		// parseTypeOperatorOrHigher; TypeScript 6 (upstream) takes a whole type
@@ -351,6 +422,7 @@ func TestSourceAuthoredTypeSyntaxProjection(t *testing.T) {
 		{"/prefix_nullable_union.ts", "type T = ?number | string;", []nodeWant{{typeTSJSDocNullableType, 9, 16, 0, [2]int{9, 16}}}},
 		{"/prefix_non_nullable_array.ts", "type T = !number[];", []nodeWant{{typeTSJSDocNonNullableType, 9, 18, 0, [2]int{9, 18}}}},
 		{"/all_type_initializer.ts", "function f(x: *= 1) {}", []nodeWant{{typeTSJSDocAllType, 14, 15, -1, [2]int{}}}},
+		{"/comment_all_type_initializer.ts", "function f(x: /*c*/ *=1) {}", []nodeWant{{typeTSJSDocAllType, 14, 21, -1, [2]int{}}}},
 		{"/annotation.ts", "let x: ?string = null;", []nodeWant{{typeTSJSDocNullableType, 7, 14, 0, [2]int{7, 14}}}},
 		{"/type_argument.ts", "invoke<?number>();", []nodeWant{{typeTSJSDocNullableType, 7, 14, 0, [2]int{7, 14}}}},
 		{"/import_keyword.ts", "const f = import<T>;", []nodeWant{{typeTSImportKeyword, 10, 16, -1, [2]int{}}}},
@@ -377,7 +449,7 @@ func TestSourceAuthoredTypeSyntaxProjection(t *testing.T) {
 		walk = func(id NodeID) {
 			visited++
 			typeID := tree.Type(id)
-			if usesFallbackVisitorKeys(typeID) || typeID == typeTSImportType {
+			if fallbackVisitorKeyTypes[typeID.String()] || typeID == typeTSImportType {
 				r := tree.Range(id)
 				got := nodeWant{typeID, r.Pos(), r.End(), -1, [2]int{}}
 				if postfix := tree.Field(id, postfixField); postfix.Kind == ValueBool {
@@ -446,6 +518,7 @@ func TestSourceAuthoredTypeSyntaxProjection(t *testing.T) {
 		"type T = ?`a${string}b`; const s = `c`;",
 		"type T = *; type U = number!;",
 		"type T = ??number; function f(x: *=1) {}",
+		"type T = /*c*/ ??number; function f(x: /*c*/ *=1) {}",
 		"type T = import(`a${string}b`); const s = `c`;",
 		"let x: ?`a${string}b` = null; const s = `c`;",
 		"function f<T extends `a${string}`>(x: `b${T}`): `c${T}` {} const s = `d${1}`;",
@@ -463,7 +536,7 @@ func TestSourceAuthoredTypeSyntaxProjection(t *testing.T) {
 		tree := frameTree(&builder, data)
 		var walk func(NodeID)
 		walk = func(id NodeID) {
-			if typeID := tree.Type(id); usesFallbackVisitorKeys(typeID) || typeID == typeTSImportType {
+			if typeID := tree.Type(id); fallbackVisitorKeyTypes[typeID.String()] || typeID == typeTSImportType {
 				t.Errorf("JS %q: %s is reachable", text, typeID)
 			}
 			tree.ForEachChild(id, func(child NodeID) bool {

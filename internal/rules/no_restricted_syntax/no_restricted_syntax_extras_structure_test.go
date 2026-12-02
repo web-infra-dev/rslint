@@ -2261,6 +2261,20 @@ func BenchmarkNoRestrictedSyntaxEndToEnd(b *testing.B) {
 // omits them too, keeping lazy and eager plans (forced by TSTypeAnnotation,
 // which has no trigger kinds) in agreement, including for nested nodes.
 func TestNoRestrictedSyntaxSourceAuthoredTypeSyntax(t *testing.T) {
+	// Native WithTree never projects the three JSDoc type kinds, so selectors
+	// targeting only them must yield an empty plan (zero trees built) and
+	// pairing them with lazy selectors must not force eager tree projection.
+	for _, sel := range []string{"TSJSDocAllType", "TSJSDocNullableType", "TSJSDocNonNullableType"} {
+		if plan := buildRulePlan([]any{sel}); !plan.empty {
+			t.Fatalf("buildRulePlan(%q): empty = false, want true", sel)
+		}
+	}
+	combined := buildRulePlan([]any{"TSJSDocAllType", "WithStatement"})
+	if combined.empty || combined.eager || len(combined.triggerKinds) != 1 || combined.triggerKinds[0] != ast.KindWithStatement {
+		t.Fatalf("buildRulePlan(TSJSDocAllType, WithStatement) = (empty=%v eager=%v triggers=%v), want lazy [WithStatement]",
+			combined.empty, combined.eager, combined.triggerKinds)
+	}
+
 	const jsdocTypes = "type T = ?number; type U = number!; type V = *;"
 	const mixed = "type T = ?number; let n: number;"
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoRestrictedSyntaxRule,

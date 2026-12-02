@@ -1840,8 +1840,9 @@ import type arguments, JavaScript type annotations and type parameters) records
 only token covers and no ESTree records. Source-authored JSDoc type operators and
 `import<T>` use the names upstream's generic conversion derives from the syntax
 kind. These types have no canonical visitor keys, so the frame schema carries
-their child fields for decoding while `SourceCode#visitorKeys` and rule
-traversal keep ESLint's `getKeys` fallback. `WithTree` omits the JSDoc type
+their child fields for decoding while `SourceCode#visitorKeys` stays identical
+to upstream and `SourceCode` and rule traversal keep ESLint's `getKeys`
+fallback. `WithTree` omits the JSDoc type
 kinds because the native walker prunes them, so selector triggers and the
 projected tree observe the same syntax.
 The temporary token-cover index stores 32-bit byte offsets within that encoding.

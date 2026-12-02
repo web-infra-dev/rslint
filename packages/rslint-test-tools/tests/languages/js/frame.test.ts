@@ -22,6 +22,7 @@ import {
   buildLineStartOffsets,
   buildUtf16ToByteMap,
 } from '../../../../rslint/src/languages/js/positions.js';
+import { buildTokens } from '../../../../rslint/src/languages/js/token-builder.js';
 import type { ESTreeNode } from '../../../../rslint/src/languages/js/types.js';
 import type { RuleContext } from '../../../../rslint/src/eslint-plugin/linter/context.js';
 import { CONFORMANCE_CASES } from './conformance-cases.js';
@@ -249,7 +250,8 @@ function canonical(value: unknown): unknown {
   const fields = type
     ? FRAME_SCHEMAS.find(([name]) => name === type)?.[1]
     : undefined;
-  const fallback = type !== undefined && type in FRAME_FALLBACK_CHILD_KEYS;
+  const fallback =
+    type !== undefined && Object.hasOwn(FRAME_FALLBACK_CHILD_KEYS, type);
   const descriptors = Object.getOwnPropertyDescriptors(node);
   const publicFields = Object.keys(node).filter(
     (key) =>
@@ -886,19 +888,55 @@ describe('decoded data ownership', () => {
       ).toEqual(upstream.tokens!.map((token) => token.range));
     }
     // Split JSDoc operators (`*=` -> `*` + `=`, prefix `??` -> `?` + `?`)
-    // along the AST boundary so every token aligns with its node.
-    const allInit = projectSyntax('file.ts', 'function f(x: *=1) {}');
-    expect(
-      [...allInit.tokenStarts].map((start, index) =>
-        'function f(x: *=1) {}'.slice(start, allInit.tokenEnds[index]),
-      ),
-    ).toEqual(['function', 'f', '(', 'x', ':', '*', '=', '1', ')', '{', '}']);
-    const doubleNullable = projectSyntax('file.ts', 'type T = ??number;');
-    expect(
-      [...doubleNullable.tokenStarts].map((start, index) =>
-        'type T = ??number;'.slice(start, doubleNullable.tokenEnds[index]),
-      ),
-    ).toEqual(['type', 'T', '=', '?', '?', 'number', ';']);
+    // along the AST boundary so every token aligns with its node, including
+    // after leading comments.
+    for (const [text, expected] of [
+      [
+        'function f(x: *=1) {}',
+        ['function', 'f', '(', 'x', ':', '*', '=', '1', ')', '{', '}'],
+      ],
+      [
+        'function f(x: /*c*/ *=1) {}',
+        ['function', 'f', '(', 'x', ':', '*', '=', '1', ')', '{', '}'],
+      ],
+      ['type T = ??number;', ['type', 'T', '=', '?', '?', 'number', ';']],
+      ['type T = /*c*/ ??number;', ['type', 'T', '=', '?', '?', 'number', ';']],
+    ] as const) {
+      const decoded = projectSyntax('file.ts', text);
+      expect(
+        [...decoded.tokenStarts].map((start, index) =>
+          text.slice(start, decoded.tokenEnds[index]),
+        ),
+      ).toEqual(expected);
+    }
+
+    // JSX inside an omitted import() type argument keeps its JSX token types.
+    for (const text of [
+      'type T = import({ [<Foo/>]: string })',
+      'type T = import({ [<Foo.Bar<Baz> a:b="str" this={1}>text</Foo.Bar>]: string })',
+    ]) {
+      const decoded = projectSyntax('tag.tsx', text);
+      const upstream = parseUpstream(text, {
+        filePath: 'tag.tsx',
+        range: true,
+        tokens: true,
+        ecmaFeatures: { jsx: true },
+      });
+      expect(
+        buildTokens(
+          decoded.tokenTypes,
+          decoded.tokenStarts,
+          decoded.tokenEnds,
+          decoded.text,
+          buildLineStartOffsets(decoded.text),
+        ).map(({ type, range }) => ({ type, range })),
+      ).toEqual(
+        upstream.tokens!.map((token) => ({
+          type: token.type,
+          range: token.range,
+        })),
+      );
+    }
 
     // Malformed empty options remain strict instead of emitting inverted spans.
     expect(() =>

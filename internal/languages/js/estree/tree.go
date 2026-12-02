@@ -487,9 +487,10 @@ func isValidRegExpLiteral(raw, pattern, flags string) bool {
 }
 
 // triggerKindsTable maps provably closed ESTree TypeIDs to the complete set of
-// tsgo ast.Kind values that estreeProjector can project into that TypeID.
-// Any TypeID omitted here (including synthesized, multi-source, or ubiquitous
-// types) returns ok=false from TriggerKinds so callers run eagerly.
+// tsgo ast.Kind values that estreeProjector can project into that TypeID in
+// WithTree. A non-nil empty slice marks types WithTree never emits; any nil
+// entry (synthesized, multi-source, or ubiquitous types) returns ok=false from
+// TriggerKinds so callers run eagerly.
 var triggerKindsTable = [schemaCount][]ast.Kind{
 	typeBlockStatement:                  {ast.KindBlock},
 	typeTSModuleBlock:                   {ast.KindModuleBlock},
@@ -625,16 +626,20 @@ var triggerKindsTable = [schemaCount][]ast.Kind{
 	typeTSInstantiationExpression:       {ast.KindExpressionWithTypeArguments},
 	typeTSNamespaceExportDeclaration:    {ast.KindNamespaceExportDeclaration},
 	typeTSImportKeyword:                 {ast.KindImportKeyword},
+	typeTSJSDocAllType:                  {},
+	typeTSJSDocNullableType:             {},
+	typeTSJSDocNonNullableType:          {},
 }
 
 // TriggerKinds returns a copy of the tsgo ast.Kind values that can produce a
-// projected node of type id. When ok is false, callers must project eagerly.
+// projected node of type id in WithTree. A non-nil empty slice with ok=true
+// means WithTree never emits id. When ok is false, callers must project eagerly.
 func TriggerKinds(id TypeID) ([]ast.Kind, bool) {
 	if int(id) >= len(triggerKindsTable) {
 		return nil, false
 	}
 	kinds := triggerKindsTable[id]
-	if len(kinds) == 0 {
+	if kinds == nil {
 		return nil, false
 	}
 	return slices.Clone(kinds), true
