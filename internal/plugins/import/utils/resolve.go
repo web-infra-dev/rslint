@@ -436,19 +436,6 @@ func hasPOSIXBackslash(baseDir, request string) bool {
 	return strings.Contains(request, `\`) && tspath.GetRootLength(baseDir) == 1
 }
 
-func isJSFileExtension(filePath string) bool {
-	return tspath.ExtensionIsOneOf(path.Ext(filePath), tspath.SupportedJSExtensionsFlat)
-}
-
-func mangleScopedPackage(name string) string {
-	if strings.HasPrefix(name, "@") {
-		if slash := strings.IndexByte(name, '/'); slash > 0 {
-			return name[1:slash] + "__" + name[slash+1:]
-		}
-	}
-	return name
-}
-
 func resolveBaseURL(p *program.Program, options *core.CompilerOptions) string {
 	if options == nil {
 		return ""
@@ -628,8 +615,8 @@ func resolveWithBaseURL(
 		// Match eslint-import-resolver-typescript: when a non-relative lookup lands
 		// on a JS file (without a stripped #fragment), resolve `@types/<mangled>`
 		// through paths/baseUrl first, then package lookup without typesVersions.
-		if isJSFileExtension(resolved) && !strings.HasPrefix(queryStripped, "@types/") && !strings.HasPrefix(queryStripped, `@types\`) && !strings.HasPrefix(queryStripped, "#") {
-			typesName := "@types/" + mangleScopedPackage(queryStripped)
+		if tspath.HasJSFileExtension(resolved) && !strings.HasPrefix(queryStripped, "@types/") && !strings.HasPrefix(queryStripped, `@types\`) && !strings.HasPrefix(queryStripped, "#") {
+			typesName := module.GetTypesPackageName(queryStripped)
 			if typesPath, _, ok := tryLocal(typesName); ok {
 				return typesPath, true
 			}

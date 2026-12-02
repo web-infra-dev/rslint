@@ -82,9 +82,9 @@ func TestNoMissingImportExtras(t *testing.T) {
 			// type-only package conditions
 			{Code: "import type {Value} from 'types-only'; export type {Value} from 'types-only';", FileName: "src/input.ts", Options: []any{}, Settings: map[string]any{}},
 			// imports maps file, package, builtin
-			{Code: "import '#entry'; import '#pkg'; import '#builtin'; import '#js-present'; import '#json-only-bare.js';", FileName: "maps/input.js", Options: []any{}, Settings: map[string]any{}},
-			// hash aliases from tsconfig and real .mjs/.cjs/.jsx siblings from TypeScript
-			{Code: "import '#local'; import './helper.mjs'; import './config.cjs'; import './view.jsx';", FileName: "maps/input.ts", Options: []any{}, Settings: map[string]any{}},
+			{Code: "import '#entry'; import '#pkg'; import '#builtin';", FileName: "maps/input.js", Options: []any{}, Settings: map[string]any{}},
+			// hash aliases from tsconfig
+			{Code: "import '#local';", FileName: "maps/input.ts", Options: []any{}, Settings: map[string]any{}},
 			// builtins and URL runtime imports
 			{Code: "import '_http_agent'; import 'node:fs/promises'; import 'data:text/javascript,0'; import 'https://example.com/a';", FileName: "src/input.js"},
 			// empty modules scope
@@ -97,10 +97,6 @@ func TestNoMissingImportExtras(t *testing.T) {
 			{Code: "import '#invalid-first';", FileName: "review/input.js"},
 			// relative modules path
 			{Code: "import './node_modules/local.js';", FileName: "review/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"modules": []any{}}}}},
-			// overlapping trailing-slash prefix and wildcard package imports
-			{Code: "import '#ui/button.js'; import '#other';", FileName: "prefix/input.js"},
-			// .js-suffixed ancestor and intermediate directories do not break #imports in TypeScript
-			{Code: "import '#entry'; import '#vendor';", FileName: "app.js/src/input.ts"},
 		},
 		[]rule_tester.InvalidTestCase{
 			// scalar conversion
@@ -125,18 +121,6 @@ func TestNoMissingImportExtras(t *testing.T) {
 			{Code: "import '#pattern/';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: "Resolving to directories is not possible with the imports field (request was #pattern/)", Line: 1, Column: 8, EndLine: 1, EndColumn: 19}}},
 			// imports redirects retain the target export error
 			{Code: "import '#redirect';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("\"./private\" is not exported under the conditions [\"node\",\"require\",\"import\"] from package {{root}}/node_modules/pkg (see exports field in {{root}}/node_modules/pkg/package.json)"), Line: 1, Column: 8, EndLine: 1, EndColumn: 19}}},
-			// imports target with explicit extension must not fall back to index.json or mainFiles
-			{Code: "import '#json-only-js'; import 'json-only/index.js'; import '#json-only-ts'; import 'json-only/index.ts';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#json-only-js' in '{{root}}/maps'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 23}, {MessageId: "notFound", Message: message("Can't resolve 'json-only/index.js' in '{{root}}/maps'"), Line: 1, Column: 32, EndLine: 1, EndColumn: 52}, {MessageId: "notFound", Message: message("Can't resolve '#json-only-ts' in '{{root}}/maps'"), Line: 1, Column: 61, EndLine: 1, EndColumn: 76}, {MessageId: "notFound", Message: message("Can't resolve 'json-only/index.ts' in '{{root}}/maps'"), Line: 1, Column: 85, EndLine: 1, EndColumn: 105}}},
-			{Code: "import '#json-only-ts'; import 'json-only/index.ts';", FileName: "maps/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"mainFiles": []any{"api"}}}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#json-only-ts' in '{{root}}/maps'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 23}, {MessageId: "notFound", Message: message("Can't resolve 'json-only/index.ts' in '{{root}}/maps'"), Line: 1, Column: 32, EndLine: 1, EndColumn: 52}}},
-			// declaration targets must not resolve implementation files, and extension aliases apply only to the requested filename
-			{Code: "import '#model-dts'; import '#model-dmts'; import '#model-dcts';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#model-dts' in '{{root}}/maps'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 20}, {MessageId: "notFound", Message: message("Can't resolve '#model-dmts' in '{{root}}/maps'"), Line: 1, Column: 29, EndLine: 1, EndColumn: 42}, {MessageId: "notFound", Message: message("Can't resolve '#model-dcts' in '{{root}}/maps'"), Line: 1, Column: 51, EndLine: 1, EndColumn: 64}}},
-			{Code: "import type { M } from '#model-dts'; import '#chart-js'; import 'chart-pkg/chart.js';", FileName: "maps/input.ts", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#model-dts' in '{{root}}/maps'"), Line: 1, Column: 24, EndLine: 1, EndColumn: 36}, {MessageId: "notFound", Message: message("Can't resolve '#chart-js' in '{{root}}/maps'"), Line: 1, Column: 45, EndLine: 1, EndColumn: 56}, {MessageId: "notFound", Message: message("Can't resolve 'chart-pkg/chart.js' in '{{root}}/maps'"), Line: 1, Column: 65, EndLine: 1, EndColumn: 85}}},
-			// trailing-slash prefix import preserves explicit extension
-			{Code: "import '#ui/missing.js';", FileName: "prefix/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#ui/missing.js' in '{{root}}/prefix'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 24}}},
-			// strict extensionAlias blocks directory index fallback in TypeScript, and #imports cannot chain to another # alias
-			{Code: "import 'ui/lib/codec.js';", FileName: "prefix/input.ts", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve 'ui/lib/codec.js' in '{{root}}/prefix'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 25}}},
-			{Code: "import '#priv/button';", FileName: "prefix/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"fullySpecified": true}}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#priv/button' in '{{root}}/prefix'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 22}}},
-			{Code: "import '#priv-cond/button.js';", FileName: "prefix/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#priv-cond/button.js' in '{{root}}/prefix'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 30}}},
 			// imports #entry?raw
 			{Code: "import '#entry?raw';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Package import #entry?raw is not imported from package {{root}}/maps (see imports field in {{root}}/maps/package.json)"), Line: 1, Column: 8, EndLine: 1, EndColumn: 20}}},
 			// imports #

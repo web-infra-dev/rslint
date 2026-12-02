@@ -750,7 +750,11 @@ func TestResolveTypeScript(t *testing.T) {
 					"#components/helper": "helper",
 					"#bare-pkg-index": "bare-index-pkg/index",
 					"#json-only-index-ts": "json-only-pkg/index.ts",
-					"#present-dts": "present-dts-pkg/model.d.ts"
+					"#present-dts": "present-dts-pkg/model.d.ts",
+					"#missing-dts": "missing-dts-pkg/model.d.ts",
+					"#prefix-ui/": "prefix-ui-pkg/lib/",
+					"#prefix*": "prefix-ui-pkg/fallback.js",
+					"#local-dts-dir": "./src/local-dts.d.ts"
 				}
 			}`)
 			writeEdge("tsconfig.json", `{
@@ -877,6 +881,11 @@ func TestResolveTypeScript(t *testing.T) {
 			wantPresentDTS := writeEdge("node_modules/present-dts-pkg/model.d.ts", "export declare const m: number;")
 			wantPresentDMTS := writeEdge("node_modules/present-dts-pkg/model.d.mts", "export declare const m: number;")
 			wantPresentDCTS := writeEdge("node_modules/present-dts-pkg/model.d.cts", "export declare const m: number;")
+			writeEdge("node_modules/missing-dts-pkg/model.ts", "export const m = 1;")
+			wantPrefixUILib := writeEdge("node_modules/prefix-ui-pkg/lib/button.svg", "<svg/>")
+			writeEdge("node_modules/prefix-ui-pkg/fallback.js", "export const f = 1;")
+			writeEdge("src/local-dts.ts", "export const wrong = 1;")
+			wantLocalDTSDirIndex := writeEdge("src/local-dts.d.ts/index.ts", "export const ok = 1;")
 			writeEdge("packages/linked-target/package.json", `{"name":"linked-target","main":"../shared/icon.svg"}`)
 			wantLinkedSharedSVG := writeEdge("src/shared/icon.svg", "<svg/>")
 			linkedPkgPath := filepath.Join(edgeDir, "src", "linked-pkg")
@@ -931,6 +940,8 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#json-only-index-ts';
 				import 'json-only-pkg/index.ts';
 				import '#present-dts';
+				import '#prefix-ui/button.svg';
+				import '#local-dts-dir';
 				import 'present-dts-pkg/model.d.ts?raw';
 				import 'present-dts-pkg/model.d.mts?raw';
 				import 'present-dts-pkg/model.d.cts?raw';
@@ -980,6 +991,8 @@ func TestResolveTypeScript(t *testing.T) {
 				"~ui-bare-js-dir":                 wantUIBareJSDirTS,
 				"#bare-pkg-index":                 wantBarePkgIndex,
 				"#present-dts":                    wantPresentDTS,
+				"#prefix-ui/button.svg":           wantPrefixUILib,
+				"#local-dts-dir":                  wantLocalDTSDirIndex,
 				"present-dts-pkg/model.d.ts?raw":  wantPresentDTS,
 				"present-dts-pkg/model.d.mts?raw": wantPresentDMTS,
 				"present-dts-pkg/model.d.cts?raw": wantPresentDCTS,
@@ -1005,6 +1018,9 @@ func TestResolveTypeScript(t *testing.T) {
 			// #imports must not reapply TS paths, disabled arbitrary extensions must not match .d.<ext>.ts,
 			// and root path `/`, paths mapping to `/`, and dotfile `.hidden` must remain unresolved.
 			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden", "~ui-bare-only", "#json-only-index-ts", "json-only-pkg/index.ts", "ui-ts/button.ts"}
+			if got, ok := resolveFallback(edgeProgram, edgeEntry, "#missing-dts"); ok || got != "" {
+				t.Fatalf("resolveFallback(#missing-dts) = (%q, %v), want (\"\", false)", got, ok)
+			}
 			if runtime.GOOS != "windows" {
 				unresolved = append(unresolved, `../icons\logo.svg`)
 				rootedBS := tspath.NormalizePath(filepath.Join(edgeDir, "src")) + `/icons\logo.svg`

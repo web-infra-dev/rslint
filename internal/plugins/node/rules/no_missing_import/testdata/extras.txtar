@@ -53,27 +53,7 @@ export default 1;
 -- maps/entry.ts --
 export default 1;
 -- maps/package.json --
-{"name":"self","imports":{"#entry":"./entry.js","#pkg":"pkg","#builtin":"node:fs","#missing":"./absent.js","#directory":"./directory","#files/*":"./files/*.js","#query":"./entry.js?raw","#fragment":"./entry.js#raw","#file-builtin":"./__rslint_node_builtin__.ts","#null":null,"#types":{"types":"./entry.ts"},"#array":[null,"./entry.js"],"#array-fallback":["./absent.js","./entry.js"],"#pattern/*":"./files/*.js","#redirect":"pkg/private","#file-alias":"./entry.js","#json-only-js":"json-only/index.js","#json-only-ts":"json-only/index.ts","#json-only-bare.js":"json-only/index","#js-present":"js-present/index.js","#model-dts":"model-pkg/model.d.ts","#model-dmts":"model-pkg/model.d.mts","#model-dcts":"model-pkg/model.d.cts","#chart-js":"chart-pkg/chart.js"},"exports":{".":"./entry.js","./private":null,"./missing":"./absent.js"}}
--- maps/node_modules/json-only/index.json --
-{"ok":true}
--- maps/node_modules/json-only/api.js --
-export default 1;
--- maps/node_modules/js-present/index.js --
-export default 1;
--- maps/node_modules/model-pkg/model.ts --
-export const model = 1;
--- maps/node_modules/model-pkg/model.mts --
-export const model = 1;
--- maps/node_modules/model-pkg/model.cts --
-export const model = 1;
--- maps/node_modules/chart-pkg/chart.js.ts --
-export const chart = 1;
--- maps/helper.mjs --
-export const helper = 1;
--- maps/config.cjs --
-module.exports = 1;
--- maps/view.jsx --
-export const view = 1;
+{"name":"self","imports":{"#entry":"./entry.js","#pkg":"pkg","#builtin":"node:fs","#missing":"./absent.js","#directory":"./directory","#files/*":"./files/*.js","#query":"./entry.js?raw","#fragment":"./entry.js#raw","#file-builtin":"./__rslint_node_builtin__.ts","#null":null,"#types":{"types":"./entry.ts"},"#array":[null,"./entry.js"],"#array-fallback":["./absent.js","./entry.js"],"#pattern/*":"./files/*.js","#redirect":"pkg/private","#file-alias":"./entry.js"},"exports":{".":"./entry.js","./private":null,"./missing":"./absent.js"}}
 -- maps/entry.js --
 export default 1;
 -- maps/directory/index.js --
@@ -118,19 +98,3 @@ export {};
 {"exports": {"./private": "./entry.js", "./missing": "./entry.js"}}
 -- second_modules/shadow/entry.js --
 export {};
--- prefix/package.json --
-{"name":"prefix-app","imports":{"#ui/":"ui/lib/","#*":"ui/fallback.js","#priv/":"#impl/","#priv-cond/":{"import":"#impl/","default":"ui/lib/"},"#impl/*":"ui/lib/*"}}
--- prefix/node_modules/ui/lib/button.js --
-export const button = 1;
--- prefix/node_modules/ui/lib/codec.js/index.js --
-export const codec = 1;
--- prefix/node_modules/ui/lib/missing.json --
-{"ok":true}
--- prefix/node_modules/ui/fallback.js --
-export const fallback = 1;
--- app.js/package.json --
-{"name":"dot-js-app","imports":{"#entry":"./entry.ts","#vendor":"./vendor.js/entry.ts"}}
--- app.js/entry.ts --
-export const entry = 1;
--- app.js/vendor.js/entry.ts --
-export const vendor = 1;
