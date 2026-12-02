@@ -54,6 +54,7 @@ type sourceBackend interface {
 	syntacticDiagnostics(ctx context.Context, file *ast.SourceFile) []*ast.Diagnostic
 	isSourceFileDefaultLibrary(file *ast.SourceFile) bool
 	isSourceFileFromExternalLibrary(file *ast.SourceFile) bool
+	contentMapperExtensions() []string
 	packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string
 }
 
@@ -429,28 +430,6 @@ func (p *Program) NonDefaultLibrarySourceFileCount() int {
 	return count
 }
 
-// ImplementationSourceFileCount returns the number of non-declaration,
-// non-library source files in p, caching the result for p's source generation
-// so post-load admission reconciliation prices first-party implementation
-// graphs on the same scale as configured root counts without inflating subprojects
-// that import shared node_modules or composite declaration outputs.
-func (p *Program) ImplementationSourceFileCount() int {
-	if !p.IsValid() {
-		return 0
-	}
-	if cached := p.cache.implSourceCount.Load(); cached > 0 {
-		return int(cached - 1)
-	}
-	count := 0
-	for _, sf := range p.SourceFiles() {
-		if sf != nil && !sf.IsDeclarationFile && !p.IsSourceFileDefaultLibrary(sf) && !p.IsSourceFileFromExternalLibrary(sf) {
-			count++
-		}
-	}
-	p.cache.implSourceCount.Store(int32(count + 1))
-	return count
-}
-
 // FirstPartySourceFiles returns all non-default-library, non-external-library
 // implementation source files in p plus any first-party declaration files that
 // are direct roots of p, pricing both implementation graphs and declaration-only
@@ -460,27 +439,54 @@ func (p *Program) FirstPartySourceFiles() []*ast.SourceFile {
 		return nil
 	}
 	all := p.SourceFiles()
-	var rootNames map[string]struct{}
+	var rootFiles map[*ast.SourceFile]struct{}
 	out := make([]*ast.SourceFile, 0, len(all))
 	for _, sf := range all {
 		if sf == nil || p.IsSourceFileDefaultLibrary(sf) || p.IsSourceFileFromExternalLibrary(sf) {
 			continue
 		}
 		if sf.IsDeclarationFile {
-			if rootNames == nil {
+			if rootFiles == nil {
 				roots := p.RootFileNames()
-				rootNames = make(map[string]struct{}, len(roots))
+				extraExtensions := p.source.contentMapperExtensions()
+				rootFiles = make(map[*ast.SourceFile]struct{}, len(roots))
 				for _, r := range roots {
-					rootNames[r] = struct{}{}
+					if resolved := p.resolveRootSourceFile(r, extraExtensions); resolved != nil {
+						rootFiles[resolved] = struct{}{}
+					}
 				}
 			}
-			if _, isRoot := rootNames[sf.FileName()]; !isRoot {
+			if _, isRoot := rootFiles[sf]; !isRoot {
 				continue
 			}
 		}
 		out = append(out, sf)
 	}
 	return out
+}
+
+func (p *Program) resolveRootSourceFile(root string, extraExtensions []string) *ast.SourceFile {
+	absPath := tspath.GetNormalizedAbsolutePath(root, p.CurrentDirectory())
+	if tspath.HasExtension(absPath) {
+		return p.GetSourceFile(absPath)
+	}
+	options := p.Options()
+	if options != nil && options.AllowNonTsExtensions.IsTrue() {
+		if p.FileExists(absPath) {
+			return p.GetSourceFile(absPath)
+		}
+		return nil
+	}
+	supported := tsoptions.GetSupportedExtensions(options, extraExtensions)
+	if len(supported) > 0 {
+		for _, ext := range supported[0] {
+			candidate := absPath + ext
+			if p.FileExists(candidate) {
+				return p.GetSourceFile(candidate)
+			}
+		}
+	}
+	return p.GetSourceFile(absPath)
 }
 
 func (p *Program) IsSourceFileFromExternalLibrary(file *ast.SourceFile) bool {
@@ -579,6 +585,9 @@ func (b *compilerBackend) isSourceFileDefaultLibrary(file *ast.SourceFile) bool 
 }
 func (b *compilerBackend) isSourceFileFromExternalLibrary(file *ast.SourceFile) bool {
 	return b.raw.IsSourceFileFromExternalLibrary(file)
+}
+func (b *compilerBackend) contentMapperExtensions() []string {
+	return b.raw.CommandLine().ContentMapperExtensions()
 }
 func (b *compilerBackend) knownSourceFileName(string) string { return "" }
 func (b *compilerBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string {
@@ -706,6 +715,7 @@ func (s *parsedBackend) syntacticDiagnostics(_ context.Context, file *ast.Source
 }
 func (s *parsedBackend) isSourceFileDefaultLibrary(*ast.SourceFile) bool      { return false }
 func (s *parsedBackend) isSourceFileFromExternalLibrary(*ast.SourceFile) bool { return false }
+func (s *parsedBackend) contentMapperExtensions() []string                    { return nil }
 func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string {
 	return packageNamesFromResolutions(getSourceFile, s.resolvedModules, nil)
 }

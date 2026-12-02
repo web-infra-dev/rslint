@@ -42,6 +42,7 @@ type preparedObservation struct {
 	targetSyntaxBlocked   bool
 	hasLoadedPrograms     bool
 	loadedWeightFiles     int
+	actualWeight          int
 	loadedASTs            []*ast.SourceFile
 	programRootIdentities []string
 }
@@ -54,6 +55,7 @@ func prepareObservation(
 	dispatcher EslintPluginDispatcher,
 	planChanges bool,
 	stopOnTargetSyntaxErrors bool,
+	collectWeight bool,
 	reservation *programReservation,
 	sourceReads pluginSourceReadSlots,
 ) (preparedObservation, error) {
@@ -139,7 +141,7 @@ func prepareObservation(
 	loadedWeightFiles := 0
 	hasLoadedPrograms := false
 	var loadedASTs []*ast.SourceFile
-	if reservation != nil || stopOnTargetSyntaxErrors {
+	if collectWeight {
 		var seenASTs map[*ast.SourceFile]struct{}
 		if len(generation.Native.Programs) > 1 {
 			seenASTs = make(map[*ast.SourceFile]struct{})

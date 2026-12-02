@@ -1257,15 +1257,41 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 		if got := prog.NonDefaultLibrarySourceFileCount(); got != declCount+1 {
 			t.Fatalf("cached NonDefaultLibrarySourceFileCount = %d, want %d", got, declCount+1)
 		}
-		if got := prog.ImplementationSourceFileCount(); got != 1 {
-			t.Fatalf("ImplementationSourceFileCount = %d, want 1", got)
-		}
-		if got := prog.ImplementationSourceFileCount(); got != 1 {
-			t.Fatalf("cached ImplementationSourceFileCount = %d, want 1", got)
-		}
 		// Imported non-root .d.ts dependencies are excluded while root files are retained.
 		if got := len(prog.FirstPartySourceFiles()); got != 1 {
 			t.Fatalf("len(FirstPartySourceFiles()) = %d, want 1 (index.ts root without imported .d.ts deps)", got)
+		}
+	})
+
+	t.Run("matches declaration roots by resolved source identity across case folding and extensionless roots", func(t *testing.T) {
+		baseFS := &caseInsensitiveTestFS{
+			FS: bundled.WrapFS(osvfs.FS()),
+			files: map[string]string{
+				"/virtual-ci/entry.ts":      `import "./types"; export const x = 1;`,
+				"/virtual-ci/types.d.ts":    "export declare const y: number;",
+				"/virtual-ci/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["entry.ts","Types.d.ts"]}`,
+			},
+		}
+		cp, err := utils.CreateProgram(false, baseFS, "/virtual-ci", "tsconfig.json", utils.CreateCompilerHost("/virtual-ci", baseFS))
+		if err != nil {
+			t.Fatalf("CreateProgram case-folded root: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(cp)
+		if got := len(prog.FirstPartySourceFiles()); got != 2 {
+			t.Fatalf("case-folded root len(FirstPartySourceFiles()) = %d, want 2 (entry.ts + Types.d.ts)", got)
+		}
+
+		extensionlessFS := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			"/virtual-extensionless/Types.d.ts":    "export declare const z: string;",
+			"/virtual-extensionless/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["Types"]}`,
+		})
+		cpExtensionless, err := utils.CreateProgram(false, extensionlessFS, "/virtual-extensionless", "tsconfig.json", utils.CreateCompilerHost("/virtual-extensionless", extensionlessFS))
+		if err != nil {
+			t.Fatalf("CreateProgram extensionless root: %v", err)
+		}
+		progExtensionless := lintprogram.NewFromCompiler(cpExtensionless)
+		if got := len(progExtensionless.FirstPartySourceFiles()); got != 1 {
+			t.Fatalf("extensionless root len(FirstPartySourceFiles()) = %d, want 1 (Types.d.ts)", got)
 		}
 	})
 
@@ -1358,4 +1384,25 @@ func BenchmarkNonDefaultLibrarySourceFileCount(b *testing.B) {
 			}
 		}
 	})
+}
+
+type caseInsensitiveTestFS struct {
+	vfs.FS
+	files map[string]string
+}
+
+func (f *caseInsensitiveTestFS) UseCaseSensitiveFileNames() bool { return false }
+
+func (f *caseInsensitiveTestFS) FileExists(path string) bool {
+	if _, ok := f.files[strings.ToLower(tspath.NormalizePath(path))]; ok {
+		return true
+	}
+	return f.FS.FileExists(path)
+}
+
+func (f *caseInsensitiveTestFS) ReadFile(path string) (string, bool) {
+	if content, ok := f.files[strings.ToLower(tspath.NormalizePath(path))]; ok {
+		return content, true
+	}
+	return f.FS.ReadFile(path)
 }

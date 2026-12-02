@@ -96,37 +96,40 @@ func executeObservation(
 			load.CheckerCount,
 		)
 	}
+	needsScheduling := !plan.SingleThreaded && len(loads) > 1
 	prepare := func(i int, reservation *programReservation) (preparedObservation, error) {
 		load := loads[i]
 		loads[i] = GenerationLoad{}
+		collectWeight := needsScheduling && (reservation != nil || stopOnTargetSyntaxErrors)
 		prepared, err := prepareObservation(ctx, load.Acquire, snapshot, policy, dispatcher,
-			planChanges, stopOnTargetSyntaxErrors, reservation, sourceReads)
+			planChanges, stopOnTargetSyntaxErrors, collectWeight, reservation, sourceReads)
 		if err != nil {
 			reservation.finishBuild(0)
 			return prepared, err
 		}
-		effectiveRootFiles := load.RootFileCount
-		if prepared.hasLoadedPrograms {
-			effectiveRootFiles = prepared.loadedWeightFiles
-		}
-		actualWeight := estimateProgramMemoryWeight(
-			load.CheckerCount > 0,
-			effectiveRootFiles,
-			load.TargetCount,
-			load.CheckerCount,
-		)
-		var ownedASTs []*ast.SourceFile
-		if load.CheckerCount > 0 {
-			ownedASTs = prepared.loadedASTs
-		}
-		prepared.loadedASTs = nil
-		if reservation == nil {
-			if stopOnTargetSyntaxErrors && !plan.SingleThreaded && len(loads) > 1 {
-				weights[i] = actualWeight
+		if collectWeight {
+			effectiveRootFiles := load.RootFileCount
+			if prepared.hasLoadedPrograms {
+				effectiveRootFiles = prepared.loadedWeightFiles
 			}
-			clear(ownedASTs)
-		} else {
-			reservation.finishBuildWithASTs(actualWeight, ownedASTs)
+			actualWeight := estimateProgramMemoryWeight(
+				load.CheckerCount > 0,
+				effectiveRootFiles,
+				load.TargetCount,
+				load.CheckerCount,
+			)
+			var ownedASTs []*ast.SourceFile
+			if load.CheckerCount > 0 {
+				ownedASTs = prepared.loadedASTs
+			}
+			prepared.loadedASTs = nil
+			if reservation == nil {
+				weights[i] = actualWeight
+				prepared.actualWeight = actualWeight
+				prepared.loadedASTs = ownedASTs
+			} else {
+				reservation.finishBuildWithASTs(actualWeight, ownedASTs)
+			}
 		}
 		if prepared.lease.hasOwnerRelease() || planChanges {
 			// Owner-leased pools and fix planning hold the configured pool capacity
@@ -151,6 +154,7 @@ func executeObservation(
 		prepared = make([]preparedObservation, len(loads))
 		defer func() {
 			for _, work := range prepared {
+				clear(work.loadedASTs)
 				if work.lease != nil {
 					work.native.close()
 					work.plugin.closeTypes()
@@ -180,6 +184,12 @@ func executeObservation(
 			work = prepared[i]
 			prepared[i] = preparedObservation{}
 			work.reservation = reservation
+			if reservation != nil {
+				reservation.finishBuildWithASTs(work.actualWeight, work.loadedASTs)
+			} else {
+				clear(work.loadedASTs)
+			}
+			work.loadedASTs = nil
 			if work.lease.hasOwnerRelease() || planChanges {
 				reservation.retainUntilClose(retainedCheckers[i])
 			}

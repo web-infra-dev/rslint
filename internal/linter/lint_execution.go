@@ -687,12 +687,13 @@ func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWe
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
+	prevFullWeight := r.memWeight + (7*len(r.ownedASTs))/8
 	if !retainProgramASTs {
 		r.releaseOwnedASTsLocked()
+		retainedWeight = max(0, min(retainedWeight, prevFullWeight))
+		a.privateMemUsed += retainedWeight - r.memWeight
+		r.memWeight = retainedWeight
 	}
-	retainedWeight = max(0, min(retainedWeight, r.memWeight))
-	a.privateMemUsed -= r.memWeight - retainedWeight
-	r.memWeight = retainedWeight
 	a.notify()
 }
 
