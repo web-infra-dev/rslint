@@ -580,6 +580,55 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     await pool.shutdown();
   });
 
+  const makeAutoReplySlot = (
+    internals: any,
+    id: number,
+    shouldCrashTask?: (worker: FakeWorker) => boolean,
+  ) => {
+    const worker = new FakeWorker([]);
+    worker.onPostMessage = () => {
+      const last = worker.posted.at(-1) as
+        { kind?: string; taskId?: number } | undefined;
+      if (!last) return;
+      if (last.kind === 'shutdown') {
+        worker.emit('exit', 0);
+        return;
+      }
+      if (last.taskId !== undefined) {
+        if (shouldCrashTask?.(worker)) {
+          return;
+        }
+        const taskId = last.taskId;
+        setImmediate(() => {
+          worker.emit('message', {
+            kind: 'result',
+            taskId,
+            result: {
+              filePath: 'ok.ts',
+              diagnostics: [],
+              fixes: [],
+              suggestionsCount: 0,
+              cancelled: false,
+            },
+          });
+        });
+      }
+    };
+    const slot = makeSlot(worker, id);
+    internals.attachOngoingHandlers(slot);
+    return slot;
+  };
+
+  const makeRecoveryTasks = (count: number, prefix: string) =>
+    Array.from({ length: count }, (_, idx) => ({
+      filePath: `${prefix}_${idx}.ts`,
+      frame: new Uint8Array(),
+      configKey: '/cfg',
+      rules: {},
+      collectFixes: false,
+      suggestionsMode: 'off' as const,
+    }));
+
   test('failed prewarm allows subsequent queued batches to recover and expand to 4 workers', async () => {
     const pool = new WorkerPool({
       configs: [{ configPath: 'fake', configDirectory: 'fake' }],
@@ -588,43 +637,11 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     internals.opts.workerCount = 6;
 
     let failExpansion = false;
-    const makeAutoReplyWorker = (id: number) => {
-      const worker = new FakeWorker([]);
-      worker.onPostMessage = () => {
-        const last = worker.posted.at(-1) as
-          { kind?: string; taskId?: number } | undefined;
-        if (!last) return;
-        if (last.kind === 'shutdown') {
-          worker.emit('exit', 0);
-          return;
-        }
-        if (last.taskId !== undefined) {
-          const taskId = last.taskId;
-          setImmediate(() => {
-            worker.emit('message', {
-              kind: 'result',
-              taskId,
-              result: {
-                filePath: 'ok.ts',
-                diagnostics: [],
-                fixes: [],
-                suggestionsCount: 0,
-                cancelled: false,
-              },
-            });
-          });
-        }
-      };
-      const slot = makeSlot(worker, id);
-      internals.attachOngoingHandlers(slot);
-      return slot;
-    };
-
     internals.spawnWorker = async (id: number) => {
       if (failExpansion) {
         throw new Error('transient prewarm spawn failure');
       }
-      return makeAutoReplyWorker(id);
+      return makeAutoReplySlot(internals, id);
     };
 
     await pool.init();
@@ -638,18 +655,8 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
 
     // Transient failure clears; two 96-file batches recover growth and reach 4 workers.
     failExpansion = false;
-    const makeTasks = (prefix: string) =>
-      Array.from({ length: 96 }, (_, idx) => ({
-        filePath: `${prefix}_${idx}.ts`,
-        frame: new Uint8Array(),
-        configKey: '/cfg',
-        rules: {},
-        collectFixes: false,
-        suggestionsMode: 'off' as const,
-      }));
-
-    await pool.lintBatch(makeTasks('b1'));
-    await pool.lintBatch(makeTasks('b2'));
+    await pool.lintBatch(makeRecoveryTasks(96, 'b1'));
+    await pool.lintBatch(makeRecoveryTasks(96, 'b2'));
     expect(internals.growthDisabled).toBe(false);
     expect(internals.workers).toHaveLength(4);
     await pool.shutdown();
@@ -669,45 +676,13 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
         { resolve: (slot: any) => void; reject: (err: Error) => void }
       >();
 
-      const makeAutoReplyWorker = (id: number) => {
-        const worker = new FakeWorker([]);
-        worker.onPostMessage = () => {
-          const last = worker.posted.at(-1) as
-            { kind?: string; taskId?: number } | undefined;
-          if (!last) return;
-          if (last.kind === 'shutdown') {
-            worker.emit('exit', 0);
-            return;
-          }
-          if (last.taskId !== undefined) {
-            const taskId = last.taskId;
-            setImmediate(() => {
-              worker.emit('message', {
-                kind: 'result',
-                taskId,
-                result: {
-                  filePath: 'ok.ts',
-                  diagnostics: [],
-                  fixes: [],
-                  suggestionsCount: 0,
-                  cancelled: false,
-                },
-              });
-            });
-          }
-        };
-        const slot = makeSlot(worker, id);
-        internals.attachOngoingHandlers(slot);
-        return slot;
-      };
-
       internals.spawnWorker = (id: number) => {
         if (prewarmPhase && id >= 1 && id <= 3) {
           return new Promise((resolve, reject) => {
             deferredPrewarm.set(id, { resolve, reject });
           });
         }
-        return Promise.resolve(makeAutoReplyWorker(id));
+        return Promise.resolve(makeAutoReplySlot(internals, id));
       };
 
       await pool.init();
@@ -715,7 +690,7 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
       expect([...deferredPrewarm.keys()]).toEqual([1, 2, 3]);
 
       if (succeedFirst) {
-        deferredPrewarm.get(3)!.resolve(makeAutoReplyWorker(3));
+        deferredPrewarm.get(3)!.resolve(makeAutoReplySlot(internals, 3));
         await new Promise<void>((r) => setImmediate(r));
         deferredPrewarm.get(1)!.reject(new Error('prewarm fail 1'));
         deferredPrewarm.get(2)!.reject(new Error('prewarm fail 2'));
@@ -723,25 +698,15 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
         deferredPrewarm.get(1)!.reject(new Error('prewarm fail 1'));
         deferredPrewarm.get(2)!.reject(new Error('prewarm fail 2'));
         await new Promise<void>((r) => setImmediate(r));
-        deferredPrewarm.get(3)!.resolve(makeAutoReplyWorker(3));
+        deferredPrewarm.get(3)!.resolve(makeAutoReplySlot(internals, 3));
       }
       await new Promise<void>((r) => setImmediate(r));
       prewarmPhase = false;
       expect(internals.workers).toHaveLength(2);
 
-      const makeTasks = (prefix: string) =>
-        Array.from({ length: 96 }, (_, idx) => ({
-          filePath: `${prefix}_${idx}.ts`,
-          frame: new Uint8Array(),
-          configKey: '/cfg',
-          rules: {},
-          collectFixes: false,
-          suggestionsMode: 'off' as const,
-        }));
-
-      await pool.lintBatch(makeTasks('b1'));
+      await pool.lintBatch(makeRecoveryTasks(96, 'b1'));
       expect(internals.workers).toHaveLength(4);
-      await pool.lintBatch(makeTasks('b2'));
+      await pool.lintBatch(makeRecoveryTasks(96, 'b2'));
       expect(internals.growthDisabled).toBe(false);
       await pool.shutdown();
     }
@@ -757,46 +722,7 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
 
       let phase: 'init' | 'prewarmFail' | 'replaceOk' | 'expandFail' = 'init';
       let ordinaryExpansionAttempts = 0;
-      let initialWorker: FakeWorker | undefined;
-
       let crashFirstTask = false;
-      const makeAutoReplyWorker = (id: number) => {
-        const worker = new FakeWorker([]);
-        if (id === 0) initialWorker = worker;
-        worker.onPostMessage = () => {
-          const last = worker.posted.at(-1) as
-            { kind?: string; taskId?: number } | undefined;
-          if (!last) return;
-          if (last.kind === 'shutdown') {
-            worker.emit('exit', 0);
-            return;
-          }
-          if (last.taskId !== undefined) {
-            if (crashFirstTask) {
-              crashFirstTask = false;
-              setImmediate(() => worker.emit('exit', 1));
-              return;
-            }
-            const taskId = last.taskId;
-            setImmediate(() => {
-              worker.emit('message', {
-                kind: 'result',
-                taskId,
-                result: {
-                  filePath: 'ok.ts',
-                  diagnostics: [],
-                  fixes: [],
-                  suggestionsCount: 0,
-                  cancelled: false,
-                },
-              });
-            });
-          }
-        };
-        const slot = makeSlot(worker, id);
-        internals.attachOngoingHandlers(slot);
-        return slot;
-      };
 
       internals.spawnWorker = async (id: number) => {
         if (phase === 'prewarmFail') {
@@ -806,18 +732,13 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
           ordinaryExpansionAttempts++;
           throw new Error('ordinary expansion failure');
         }
-        return makeAutoReplyWorker(id);
+        return makeAutoReplySlot(internals, id, (worker) => {
+          if (!crashFirstTask) return false;
+          crashFirstTask = false;
+          setImmediate(() => worker.emit('exit', 1));
+          return true;
+        });
       };
-
-      const makeTasks = (count: number, prefix: string) =>
-        Array.from({ length: count }, (_, idx) => ({
-          filePath: `${prefix}_${idx}.ts`,
-          frame: new Uint8Array(),
-          configKey: '/cfg',
-          rules: {},
-          collectFixes: false,
-          suggestionsMode: 'off' as const,
-        }));
 
       await pool.init();
       if (withFailedPrewarm) {
@@ -827,13 +748,12 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
 
         phase = 'replaceOk';
         crashFirstTask = true;
-        await pool.lintBatch(makeTasks(2, 'recover'));
-        void initialWorker;
+        await pool.lintBatch(makeRecoveryTasks(2, 'recover'));
       }
 
       phase = 'expandFail';
-      await pool.lintBatch(makeTasks(32, 'w1'));
-      await pool.lintBatch(makeTasks(32, 'w2'));
+      await pool.lintBatch(makeRecoveryTasks(32, 'w1'));
+      await pool.lintBatch(makeRecoveryTasks(32, 'w2'));
       await pool.shutdown();
       return ordinaryExpansionAttempts;
     };
