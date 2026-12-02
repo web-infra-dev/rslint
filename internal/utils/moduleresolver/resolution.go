@@ -290,7 +290,6 @@ type nodeResolutionFS struct {
 	importsFile       string
 	importsMatched    bool
 	importsTarget     string
-	importsTargets    []string
 	builtin           bool
 	// nodeTarget records that an exports or imports target was selected, and
 	// exportsKeys and importsKeys the keys that match a request without a
@@ -699,9 +698,8 @@ func (f *nodeResolutionFS) recordImports(entries *hujson.Object, fileName string
 	}
 }
 
-// recordTSImports tracks reachable package targets for AliasPackageTargets
-// callers, including trailing-slash prefix keys, fallback arrays, and
-// conditional objects supported by tsgo.
+// recordTSImports tracks the selected package target for AliasPackageTargets
+// callers, including trailing-slash prefix keys and fallback arrays.
 func (f *nodeResolutionFS) recordTSImports(entries *hujson.Object) {
 	var (
 		bestKey   string
@@ -734,87 +732,89 @@ func (f *nodeResolutionFS) recordTSImports(entries *hujson.Object) {
 		}
 		bestKey, bestVal, bestSub, bestPat, bestExact = key, entry.Value, subpath, isPattern, exact
 	}
-	f.importsMatched, f.importsTarget, f.importsTargets = false, "", nil
+	f.importsMatched, f.importsTarget = false, ""
 	if bestKey == "" {
 		return
 	}
-	f.importsMatched, _ = f.collectTSImportTargets(bestVal, bestSub, bestPat, &f.importsTargets)
-	if len(f.importsTargets) > 0 {
-		f.importsTarget = f.importsTargets[0]
+	if target, matched, _ := f.selectTSImportTarget(bestVal, bestSub, bestPat); matched {
+		f.importsMatched = true
+		f.importsTarget = target
+	}
+	if f.importsTarget != "" {
 		f.fullySpecified = false
 	}
 }
 
-// collectTSImportTargets mirrors tsgo's loadModuleFromTargetExportOrImport
-// traversal for AliasPackageTargets, collecting every bare package target tsgo
-// can reach before a terminating branch (valid relative target or null).
-func (f *nodeResolutionFS) collectTSImportTargets(value hujson.Value, subpath string, isPattern bool, targets *[]string) (matched, stop bool) {
+// selectTSImportTarget resolves the active bare package target for an
+// AliasPackageTargets imports entry, honoring the selected condition while
+// skipping invalid entries in fallback arrays.
+func (f *nodeResolutionFS) selectTSImportTarget(value hujson.Value, subpath string, isPattern bool) (target string, matched, stop bool) {
 	switch v := value.Value.(type) {
 	case hujson.Literal:
 		if string(v) == "null" {
-			return false, true
+			return "", false, true
 		}
 		if v.Kind() != '"' || v.String() == "" {
-			return false, false
+			return "", false, false
 		}
 		name := v.String()
 		if !isPattern && len(subpath) > 0 && !strings.HasSuffix(name, "/") {
-			return false, false
+			return "", false, false
 		}
 		if strings.HasPrefix(name, "./") {
 			parts := tspath.GetPathComponents(name, "")
 			if len(parts) > 2 && (slices.Contains(parts[2:], "..") || slices.Contains(parts[2:], ".") || slices.Contains(parts[2:], "node_modules")) {
-				return false, false
+				return "", false, false
 			}
 			subpathParts := tspath.GetPathComponents(subpath, "")
 			if slices.Contains(subpathParts, "..") || slices.Contains(subpathParts, ".") || slices.Contains(subpathParts, "node_modules") {
-				return false, false
+				return "", false, false
 			}
-			return true, true
+			return "", true, true
 		}
 		if strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") || tspath.IsRootedDiskPath(name) {
-			return false, false
+			return "", false, false
 		}
 		if isPattern {
 			name = strings.ReplaceAll(name, "*", subpath)
 		} else {
 			name += subpath
 		}
-		*targets = append(*targets, name)
-		return true, false
+		return name, true, true
 	case *hujson.Object:
-		for _, member := range v.Members {
-			cond := nodePackageMemberName(member)
-			if cond == "default" || slices.Contains(f.options.Conditions, cond) {
-				m, done := f.collectTSImportTargets(member.Value, subpath, isPattern, targets)
-				matched = matched || m
-				if done {
-					return matched, true
-				}
-			}
+		if selected, ok := nodeExportArrayCondition(v, f.options.Conditions); ok {
+			return f.selectTSImportTarget(selected, subpath, isPattern)
 		}
 	case *hujson.Array:
 		for _, elem := range v.Elements {
-			m, done := f.collectTSImportTargets(elem, subpath, isPattern, targets)
-			matched = matched || m
-			if done {
-				return matched, true
+			if target, matched, done := f.selectTSImportTarget(elem, subpath, isPattern); done {
+				return target, matched, true
 			}
 		}
 	}
-	return matched, false
+	return "", false, false
 }
 
 // Let tsgo select imports-map keys and conditions, including redirects to Node
 // builtins that have no file for a compiler resolver to find.
 func markNodeImportTargets(value *hujson.Value, options Options) {
+	if object, ok := value.Value.(*hujson.Object); ok {
+		for i := range object.Members {
+			markNodeImportTarget(&object.Members[i].Value, options)
+		}
+		return
+	}
+	markNodeImportTarget(value, options)
+}
+
+func markNodeImportTarget(value *hujson.Value, options Options) bool {
 	switch v := value.Value.(type) {
 	case hujson.Literal:
 		if v.Kind() == '"' {
 			target := v.String()
 			if options.NodeExports && !nodeValidTarget(target) {
 				value.Value = hujson.Literal("null")
-				return
+				return false
 			}
 			if index := strings.IndexAny(target, "?#"); index > 0 && isURLTarget(target, options) {
 				target = target[:index]
@@ -827,16 +827,28 @@ func markNodeImportTargets(value *hujson.Value, options Options) {
 			}
 		}
 	case *hujson.Object:
+		if options.AliasPackageTargets {
+			// Match Node/enhanced-resolve condition semantics: once a condition
+			// selects a branch, tsgo must not fall through to later conditions
+			// (such as `default`) if a package target is missing or invalid.
+			if selected, ok := nodeExportArrayCondition(v, options.Conditions); ok {
+				stopped := markNodeImportTarget(&selected, options)
+				*value = selected
+				return stopped
+			}
+			v.Members = nil
+			return false
+		}
 		for i := range v.Members {
-			markNodeImportTargets(&v.Members[i].Value, options)
+			markNodeImportTarget(&v.Members[i].Value, options)
 		}
 	case *hujson.Array:
 		if !prepareNodeExports(value, options) {
 			value.Value = &hujson.Array{}
-			return
+			return false
 		}
 		for i := range v.Elements {
-			markNodeImportTargets(&v.Elements[i], options)
+			stopped := markNodeImportTarget(&v.Elements[i], options)
 			if target, ok := v.Elements[i].Value.(hujson.Literal); ok && target.Kind() == '"' && !tspath.IsExternalModuleNameRelative(target.String()) {
 				// Package targets stop on resolution failure just like the
 				// marked file targets; tsgo must not try a later array entry.
@@ -844,10 +856,15 @@ func markNodeImportTargets(value *hujson.Value, options Options) {
 				if i == 0 {
 					value.Value = target
 				}
-				break
+				return true
+			}
+			if options.AliasPackageTargets && stopped {
+				v.Elements = v.Elements[:i+1]
+				return true
 			}
 		}
 	}
+	return false
 }
 
 // tsgo owns exports paths, patterns and ordinary condition selection. Only
