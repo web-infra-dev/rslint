@@ -396,29 +396,59 @@ func (s *Session) executeTargetProjectPlan(
 	plan projectPlan,
 	request ProjectBuildRequest,
 ) (ProjectSet, error) {
+	return s.executeTargetProjectPlanWithFallback(plan, request, nil)
+}
+
+func (s *Session) executeTargetProjectPlanWithFallback(
+	plan projectPlan,
+	request ProjectBuildRequest,
+	fallback *plannedProjectFallback,
+) (ProjectSet, error) {
 	targetPlan := request.Targets
 	singleThreaded := request.SingleThreaded
-	execution := newTargetedProjectExecution(s, plan, singleThreaded)
-	if request.Scope == ActiveOwners {
-		if err := execution.validateActiveConfigs(); err != nil {
-			return ProjectSet{}, err
+	var execution *targetedProjectExecution
+	var groups []projectTargetGroup
+	var directProjectByTarget []int
+	if fallback != nil && fallback.execution != nil {
+		execution = fallback.execution
+	} else {
+		execution = newTargetedProjectExecution(s, plan, singleThreaded)
+		if request.Scope == ActiveOwners {
+			if err := execution.validateActiveConfigs(); err != nil {
+				return ProjectSet{}, err
+			}
 		}
-	}
-	if plan.terminalErr != nil {
-		return ProjectSet{}, plan.terminalErr
+		if plan.terminalErr != nil {
+			return ProjectSet{}, plan.terminalErr
+		}
 	}
 	if len(plan.specs) == 0 {
 		return ProjectSet{targetProjects: plan.targetProjects}, nil
 	}
 
 	directBuilds := newTargetedProjectBuildQueue(execution)
-	groups := groupTargetsByProjects(targetPlan.Files, plan.targetProjects, func(owner string) []int {
-		return orderedProjectIndexesForConfig(plan, owner)
-	})
-	directProjectByTarget, err := execution.selectRootOwners(targetPlan.Files, request.Scope, groups, directBuilds.enqueue)
-	directBuilds.wait()
-	if err != nil {
-		return ProjectSet{}, err
+	if fallback != nil && fallback.execution != nil && fallback.hasOwners {
+		groups = fallback.groups
+		directProjectByTarget = fallback.rootOwners
+		for _, projectIndex := range directProjectByTarget {
+			if projectIndex >= 0 {
+				if err := directBuilds.enqueue(projectIndex); err != nil {
+					directBuilds.wait()
+					return ProjectSet{}, err
+				}
+			}
+		}
+		directBuilds.wait()
+	} else {
+		groups = groupTargetsByProjects(targetPlan.Files, plan.targetProjects, func(owner string) []int {
+			return orderedProjectIndexesForConfig(plan, owner)
+		})
+		var err error
+		directProjectByTarget, err = execution.selectRootOwners(targetPlan.Files, request.Scope, groups, directBuilds.enqueue)
+		directBuilds.wait()
+		if err != nil {
+			return ProjectSet{}, err
+		}
 	}
 	validatedDirectBuilds := make(map[int]struct{})
 	for _, projectIndex := range directProjectByTarget {
@@ -506,22 +536,28 @@ func (execution *targetedProjectExecution) validateActiveConfigs() error {
 	return nil
 }
 
-func (execution *targetedProjectExecution) activeRootOwners(files []target.File, groups []projectTargetGroup) []int {
+func (execution *targetedProjectExecution) activeRootOwners(files []target.File, groups []projectTargetGroup) ([]int, []int) {
 	roots := make([][]string, len(execution.slots))
 	for index := range roots {
 		roots[index] = execution.slots[index].config.FileNames()
 	}
 	// Ranking filters its groups, so retain the caller's complete projection.
-	owners := directRootOwners(roots, files, execution.plan.targetProjects,
+	rawOwners := directRootOwners(roots, files, execution.plan.targetProjects,
 		append([]projectTargetGroup(nil), groups...), execution.session.FS(), execution.singleThreaded)
+	owners := rawOwners
+	cloned := false
 	for _, group := range groups {
 		if len(group.projectIndexes) == 1 && execution.plan.specs[group.projectIndexes[0]].sourceReferences {
+			if !cloned {
+				owners = append([]int(nil), rawOwners...)
+				cloned = true
+			}
 			for _, index := range group.targetIndexes {
 				owners[index] = group.projectIndexes[0]
 			}
 		}
 	}
-	return owners
+	return owners, rawOwners
 }
 
 // selectRootOwners is the shared metadata authority for materialized and
@@ -541,7 +577,7 @@ func (execution *targetedProjectExecution) selectRootOwners(
 		directProjectByTarget[index] = -1
 	}
 	if scope == ActiveOwners {
-		directProjectByTarget = execution.activeRootOwners(files, groups)
+		directProjectByTarget, _ = execution.activeRootOwners(files, groups)
 	}
 
 	err := runTargetProjectTasks(groups, execution.singleThreaded, func(group projectTargetGroup) error {

@@ -74,8 +74,8 @@ func (p *Program) resolveOwnedModuleNameAt(sourceFile *ast.SourceFile, specifier
 		return resolvedPath, nil, true
 	}
 
-	if target := resolveRelativeFromLoadedFiles(p, sourceFile, specifier); target != nil {
-		return target.FileName(), target, true
+	if resolvedPath, target := resolveRelativeFromLoadedFiles(p, sourceFile, specifier); resolvedPath != "" {
+		return resolvedPath, target, true
 	}
 
 	return "", nil, false
@@ -160,10 +160,11 @@ func resolveWithModuleResolver(sourceProgram *Program, sourceFile *ast.SourceFil
 
 // resolveRelativeFromLoadedFiles finds the file a relative specifier names by
 // probing the candidates TypeScript's own resolution would try, against the
-// files the Program has already loaded.
-func resolveRelativeFromLoadedFiles(sourceProgram *Program, sourceFile *ast.SourceFile, specifier string) *ast.SourceFile {
+// files in the Program universe (returning target=nil when the matched file
+// belongs to another streamed source-only batch).
+func resolveRelativeFromLoadedFiles(sourceProgram *Program, sourceFile *ast.SourceFile, specifier string) (string, *ast.SourceFile) {
 	if specifier == "" || !tspath.IsExternalModuleNameRelative(specifier) {
-		return nil
+		return "", nil
 	}
 
 	basePath := specifier
@@ -175,11 +176,16 @@ func resolveRelativeFromLoadedFiles(sourceProgram *Program, sourceFile *ast.Sour
 
 	for _, candidate := range moduleResolutionFallbackCandidates(basePath) {
 		if target := sourceProgram.GetSourceFile(candidate); target != nil {
-			return target
+			return target.FileName(), target
+		}
+		if sourceProgram.source != nil {
+			if knownPath := sourceProgram.source.knownSourceFileName(candidate); knownPath != "" {
+				return knownPath, nil
+			}
 		}
 	}
 
-	return nil
+	return "", nil
 }
 
 func moduleResolutionFallbackCandidates(basePath string) []string {

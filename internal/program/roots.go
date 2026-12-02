@@ -24,6 +24,11 @@ type RootOptions struct {
 	Host            compiler.CompilerHost
 	CompilerOptions *core.CompilerOptions
 	SingleThreaded  bool
+	// KnownRootPaths optionally records normalized file names from the complete
+	// unbound source universe when roots are streamed in batches, preserving
+	// relative path fallback resolution across batch boundaries without loading
+	// sibling ASTs.
+	KnownRootPaths map[tspath.Path]string
 }
 
 // SourceOnlyCompilerOptions returns fresh settings for already-selected gap
@@ -52,6 +57,7 @@ type parsedBackend struct {
 	files                      []*ast.SourceFile
 	metadataByPath             map[tspath.Path]ast.SourceFileMetaData
 	sourcesByPath              map[tspath.Path]*ast.SourceFile
+	knownRootPaths             map[tspath.Path]string
 	resolvedModules            map[tspath.Path]module.ModeAwareCache[*module.ResolvedModule]
 	syntacticDiagnosticsByPath map[tspath.Path][]*ast.Diagnostic
 }
@@ -92,6 +98,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		resolver:         module.NewResolver(opts.Host, opts.CompilerOptions, "", "", nil),
 		metadataByPath:   make(map[tspath.Path]ast.SourceFileMetaData, len(rootFileNames)),
 		sourcesByPath:    make(map[tspath.Path]*ast.SourceFile, len(rootFileNames)),
+		knownRootPaths:   opts.KnownRootPaths,
 		resolvedModules:  make(map[tspath.Path]module.ModeAwareCache[*module.ResolvedModule], len(rootFileNames)),
 	}
 	results := make([]parsedResult, len(rootFileNames))

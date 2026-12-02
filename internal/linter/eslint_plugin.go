@@ -271,9 +271,12 @@ func BuildEslintPluginFileInputs(
 // must remain visible through the existing plugin failure policy.
 const eslintPluginShutdownSentinel = "shutdown"
 
+// Keep pluginWindowFiles * dispatchConcurrency() coordinated with
+// desiredAdaptiveWorkers in worker-pool.ts and pluginWindowBytes aligned with
+// ipc.MemorySlotSize so each normal window claims a single shared-memory slot.
 const (
 	pluginWindowFiles = 32
-	pluginWindowBytes = 64 << 20
+	pluginWindowBytes = 8 << 20
 )
 
 // DispatchEslintPluginRules groups files by their rule-config signature and
@@ -775,17 +778,17 @@ func recoverPluginDispatchPanic(err *error) {
 }
 
 // dispatchConcurrency bounds how many plugin-lint batches are dispatched
-// concurrently. The Node worker pool has up to 8 workers (capped at the core
-// count; see worker-pool.ts), so to keep it saturated the in-flight batch count
-// must at least match that worker count; a small buffer on top lets a freed
-// worker pick up the next batch's tasks from the shared queue without idling
-// during the Go↔Node round trip between batches. Capping it keeps a heavily
-// fragmented file set from dispatching every batch's reverse request at once —
-// Each bounded file window is one batch. Byte-heavy windows may make smaller
-// sequential requests while retaining this same concurrency slot.
+// concurrently. The Node worker pool defaults to up to 4 workers (capped at the
+// core count; see worker-pool.ts), so to keep it saturated the in-flight batch
+// count must at least match that worker count; a 1-batch buffer on top lets a
+// freed worker pick up the next batch's tasks from the shared queue without
+// idling during the Go↔Node round trip between batches. Capping it keeps a
+// heavily fragmented file set from dispatching every batch's reverse request at
+// once — Each bounded file window is one batch. Byte-heavy windows may make
+// smaller sequential requests while retaining this same concurrency slot.
 func dispatchConcurrency() int {
-	const poolWorkers = 8 // mirrors the Node worker pool cap (worker-pool.ts)
-	const roundTripBuffer = 2
+	const poolWorkers = 4 // mirrors the default Node worker pool cap (worker-pool.ts)
+	const roundTripBuffer = 1
 	n := runtime.NumCPU()
 	if n > poolWorkers {
 		n = poolWorkers

@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -92,6 +93,1253 @@ func TestAllRules_NilTypeCheckerEarlyReturnImpliesRequiresTypeInfo(t *testing.T)
 	if len(failures) > 0 {
 		t.Fatalf("rules return rule.RuleListeners{} on nil TypeChecker but do not declare RequiresTypeInfo: true (LSP would still run them with an inferred-project checker, producing false positives that CLI hides):\n  %s",
 			strings.Join(failures, "\n  "))
+	}
+}
+
+const (
+	importUtilsImportPath   = "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+	programImportPath       = "github.com/web-infra-dev/rslint/internal/program"
+	ruleImportPath          = "github.com/web-infra-dev/rslint/internal/rule"
+	internalPluginsPathRoot = "github.com/web-infra-dev/rslint/internal/plugins/"
+	internalRulesPathRoot   = "github.com/web-infra-dev/rslint/internal/rules/"
+	testFrameworkPathRoot   = "github.com/web-infra-dev/rslint/internal/utils/test_framework"
+)
+
+var importUtilsCrossFileFuncs = map[string]struct{}{
+	"FindExport":                  {},
+	"GetExportMap":                {},
+	"GetLocalExportNames":         {},
+	"HasCommonJSNamespaceDefault": {},
+	"HasDefaultExport":            {},
+	"HasExport":                   {},
+	"IndexFor":                    {},
+	"MayHaveExport":               {},
+	"MayHaveNamespaceExport":      {},
+}
+
+var importUtilsSingleFileFuncs = map[string]struct{}{
+	"CommonJSRequireSource":    {},
+	"FileExtensions":           {},
+	"HasAuthoredModuleView":    {},
+	"HasDefaultOnlyModuleView": {},
+	"IsNodeBuiltinSpecifier":   {},
+	"IsScopedModuleSpecifier":  {},
+	"LiteralModuleSource":      {},
+	"MemberReceiverNames":      {},
+	"NewImportResolver":        {},
+	"NewPathGroupMatcher":      {},
+	"NodeVersion":              {},
+	"SettingsFor":              {},
+	"VisitModules":             {},
+}
+
+var programCrossFileMethods = map[string]struct{}{
+	"GetSourceFile":                  {},
+	"GetSourceFileForResolvedModule": {},
+	"ModuleGraph":                    {},
+	"PackageNamesForSourceFile":      {},
+	"ResolveModule":                  {},
+	"ResolveModuleNameAt":            {},
+	"RootFileNames":                  {},
+	"SourceFiles":                    {},
+}
+
+func unquoteImportPath(spec *ast.ImportSpec) string {
+	unquoted, err := strconv.Unquote(spec.Path.Value)
+	if err != nil {
+		return strings.Trim(spec.Path.Value, "\"`")
+	}
+	return unquoted
+}
+
+func unwrapParens(expr ast.Expr) ast.Expr {
+	for {
+		paren, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = paren.X
+	}
+}
+
+type declKind uint8
+
+const (
+	declOther declKind = iota
+	declImportRule
+	declImportProgram
+	declImportUtils
+	declExplicitRuleContext
+	declInferredRuleContext
+	declExplicitProgram
+	declInferredProgram
+)
+
+func (k declKind) isProgram() bool {
+	return k == declExplicitProgram || k == declInferredProgram
+}
+
+func (k declKind) isRuleContext() bool {
+	return k == declExplicitRuleContext || k == declInferredRuleContext
+}
+
+func (k declKind) asInferred() declKind {
+	switch k {
+	case declExplicitProgram, declInferredProgram:
+		return declInferredProgram
+	case declExplicitRuleContext, declInferredRuleContext:
+		return declInferredRuleContext
+	default:
+		return declOther
+	}
+}
+
+type dotImports struct {
+	rule        bool
+	program     bool
+	importUtils bool
+}
+
+type declScope struct {
+	parent *declScope
+	vars   map[string]declKind
+}
+
+func (s *declScope) child() *declScope {
+	return &declScope{parent: s}
+}
+
+func (s *declScope) lookup(name string) (declKind, bool) {
+	for cur := s; cur != nil; cur = cur.parent {
+		if k, ok := cur.vars[name]; ok {
+			return k, true
+		}
+	}
+	return declOther, false
+}
+
+func (s *declScope) declare(name string, kind declKind) {
+	if name == "" || name == "_" {
+		return
+	}
+	if s.vars == nil {
+		s.vars = make(map[string]declKind)
+	}
+	s.vars[name] = kind
+}
+
+func (s *declScope) assign(name string, rhsKind declKind) {
+	if name == "" || name == "_" {
+		return
+	}
+	for cur := s; cur != nil; cur = cur.parent {
+		existing, ok := cur.vars[name]
+		if !ok {
+			continue
+		}
+		if existing == declInferredProgram && !rhsKind.isProgram() {
+			cur.vars[name] = declOther
+		} else if existing == declInferredRuleContext && !rhsKind.isRuleContext() {
+			cur.vars[name] = declOther
+		}
+		return
+	}
+}
+
+func (s *declScope) shortDecl(name string, rhsKind declKind) {
+	if name == "" || name == "_" {
+		return
+	}
+	if _, inBlock := s.vars[name]; inBlock {
+		s.assign(name, rhsKind)
+		return
+	}
+	s.declare(name, rhsKind.asInferred())
+}
+
+func importDeclKind(importPath string) declKind {
+	switch importPath {
+	case ruleImportPath:
+		return declImportRule
+	case programImportPath:
+		return declImportProgram
+	case importUtilsImportPath:
+		return declImportUtils
+	default:
+		return declOther
+	}
+}
+
+func buildFileScope(parsed *ast.File, pkgScope *declScope) (*declScope, dotImports) {
+	fileScope := pkgScope.child()
+	var dots dotImports
+	declareImport := func(localName, importPath string) {
+		fileScope.declare(localName, importDeclKind(importPath))
+	}
+	for _, spec := range parsed.Imports {
+		importPath := unquoteImportPath(spec)
+		if spec.Name != nil {
+			switch spec.Name.Name {
+			case "_":
+				continue
+			case ".":
+				switch importPath {
+				case ruleImportPath:
+					dots.rule = true
+				case programImportPath:
+					dots.program = true
+				case importUtilsImportPath:
+					dots.importUtils = true
+				}
+			default:
+				declareImport(spec.Name.Name, importPath)
+			}
+			continue
+		}
+		declareImport(path.Base(importPath), importPath)
+	}
+	return fileScope, dots
+}
+
+func classifyType(expr ast.Expr, s *declScope, dots dotImports) declKind {
+	if expr == nil {
+		return declOther
+	}
+	expr = unwrapParens(expr)
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = unwrapParens(star.X)
+	}
+	switch t := expr.(type) {
+	case *ast.SelectorExpr:
+		pkgIdent, ok := unwrapParens(t.X).(*ast.Ident)
+		if !ok {
+			return declOther
+		}
+		kind, found := s.lookup(pkgIdent.Name)
+		if !found {
+			return declOther
+		}
+		if kind == declImportProgram && t.Sel.Name == "Program" {
+			return declExplicitProgram
+		}
+		if kind == declImportRule && t.Sel.Name == "RuleContext" {
+			return declExplicitRuleContext
+		}
+	case *ast.Ident:
+		if _, found := s.lookup(t.Name); found {
+			return declOther
+		}
+		if dots.program && t.Name == "Program" {
+			return declExplicitProgram
+		}
+		if dots.rule && t.Name == "RuleContext" {
+			return declExplicitRuleContext
+		}
+	}
+	return declOther
+}
+
+func classifyExpr(expr ast.Expr, s *declScope, dots dotImports) declKind {
+	if expr == nil {
+		return declOther
+	}
+	switch e := unwrapParens(expr).(type) {
+	case *ast.Ident:
+		if kind, found := s.lookup(e.Name); found {
+			return kind.asInferred()
+		}
+	case *ast.CallExpr:
+		if len(e.Args) == 0 {
+			if sel, ok := unwrapParens(e.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "Program" {
+				if classifyExpr(sel.X, s, dots).isRuleContext() {
+					return declInferredProgram
+				}
+			}
+		} else if len(e.Args) == 1 {
+			if kind := classifyType(e.Fun, s, dots); kind.isProgram() || kind.isRuleContext() {
+				return kind.asInferred()
+			}
+		}
+	case *ast.TypeAssertExpr:
+		if e.Type != nil {
+			return classifyType(e.Type, s, dots).asInferred()
+		}
+	}
+	return declOther
+}
+
+func classifyRhsList(lhsCount int, rhs []ast.Expr, s *declScope, dots dotImports) []declKind {
+	kinds := make([]declKind, lhsCount)
+	if len(rhs) == lhsCount {
+		for i, r := range rhs {
+			kinds[i] = classifyExpr(r, s, dots)
+		}
+	} else if len(rhs) == 1 && lhsCount == 2 {
+		if assertExpr, ok := unwrapParens(rhs[0]).(*ast.TypeAssertExpr); ok && assertExpr.Type != nil {
+			kinds[0] = classifyType(assertExpr.Type, s, dots).asInferred()
+		}
+	}
+	return kinds
+}
+
+type fileScanner struct {
+	dots        dotImports
+	safeResolve map[*ast.CallExpr]struct{}
+	hit         string
+}
+
+func (fs *fileScanner) markSafeResolveValueSpec(vs *ast.ValueSpec) {
+	if len(vs.Values) == 1 && len(vs.Names) == 3 && vs.Names[1].Name == "_" {
+		if call, ok := unwrapParens(vs.Values[0]).(*ast.CallExpr); ok {
+			fs.safeResolve[call] = struct{}{}
+		}
+	}
+}
+
+func (fs *fileScanner) checkCall(call *ast.CallExpr, s *declScope) {
+	switch fn := unwrapParens(call.Fun).(type) {
+	case *ast.Ident:
+		if fs.dots.importUtils {
+			if _, cross := importUtilsCrossFileFuncs[fn.Name]; cross {
+				if _, shadowed := s.lookup(fn.Name); !shadowed {
+					fs.hit = "import/utils." + fn.Name
+				}
+			}
+		}
+	case *ast.SelectorExpr:
+		if id, isIdent := unwrapParens(fn.X).(*ast.Ident); isIdent {
+			if kind, found := s.lookup(id.Name); found && kind == declImportUtils {
+				if _, cross := importUtilsCrossFileFuncs[fn.Sel.Name]; cross {
+					fs.hit = "import/utils." + fn.Sel.Name
+				}
+				return
+			}
+		}
+		if _, cross := programCrossFileMethods[fn.Sel.Name]; !cross {
+			return
+		}
+		if !classifyExpr(fn.X, s, fs.dots).isProgram() && classifyType(fn.X, s, fs.dots) != declExplicitProgram {
+			return
+		}
+		if fn.Sel.Name == "ResolveModule" || fn.Sel.Name == "ResolveModuleNameAt" {
+			if _, discarded := fs.safeResolve[call]; discarded {
+				return
+			}
+		}
+		fs.hit = "Program." + fn.Sel.Name
+	}
+}
+
+func (fs *fileScanner) walkFunc(recv *ast.FieldList, fnType *ast.FuncType, body *ast.BlockStmt, parent *declScope) {
+	if body == nil || fs.hit != "" {
+		return
+	}
+	typeScope := parent.child()
+	if recv != nil && len(recv.List) > 0 {
+		rt := unwrapParens(recv.List[0].Type)
+		if star, ok := rt.(*ast.StarExpr); ok {
+			rt = unwrapParens(star.X)
+		}
+		switch idx := rt.(type) {
+		case *ast.IndexExpr:
+			if id, ok := unwrapParens(idx.Index).(*ast.Ident); ok {
+				typeScope.declare(id.Name, declOther)
+			}
+		case *ast.IndexListExpr:
+			for _, expr := range idx.Indices {
+				if id, ok := unwrapParens(expr).(*ast.Ident); ok {
+					typeScope.declare(id.Name, declOther)
+				}
+			}
+		}
+	}
+	if fnType != nil && fnType.TypeParams != nil {
+		for _, field := range fnType.TypeParams.List {
+			for _, id := range field.Names {
+				typeScope.declare(id.Name, declOther)
+			}
+		}
+	}
+
+	bodyScope := typeScope.child()
+	bindFields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			kind := classifyType(field.Type, typeScope, fs.dots)
+			for _, id := range field.Names {
+				bodyScope.declare(id.Name, kind)
+			}
+		}
+	}
+	bindFields(recv)
+	if fnType != nil {
+		bindFields(fnType.Params)
+		bindFields(fnType.Results)
+	}
+	for _, stmt := range body.List {
+		fs.walkStmt(stmt, bodyScope)
+		if fs.hit != "" {
+			return
+		}
+	}
+}
+
+func (fs *fileScanner) walkGenDecl(genDecl *ast.GenDecl, s *declScope) {
+	for _, specItem := range genDecl.Specs {
+		switch spec := specItem.(type) {
+		case *ast.TypeSpec:
+			if spec.Name != nil {
+				s.declare(spec.Name.Name, declOther)
+			}
+		case *ast.ValueSpec:
+			fs.markSafeResolveValueSpec(spec)
+			for _, val := range spec.Values {
+				fs.walkExpr(val, s)
+			}
+			kinds := make([]declKind, len(spec.Names))
+			if genDecl.Tok == token.VAR {
+				if spec.Type != nil {
+					explicitKind := classifyType(spec.Type, s, fs.dots)
+					for i := range kinds {
+						kinds[i] = explicitKind
+					}
+				} else {
+					kinds = classifyRhsList(len(spec.Names), spec.Values, s, fs.dots)
+				}
+			}
+			for i, id := range spec.Names {
+				s.declare(id.Name, kinds[i])
+			}
+		}
+		if fs.hit != "" {
+			return
+		}
+	}
+}
+
+func (fs *fileScanner) walkStmt(stmt ast.Stmt, s *declScope) {
+	if stmt == nil || fs.hit != "" {
+		return
+	}
+	switch st := stmt.(type) {
+	case *ast.BlockStmt:
+		blockScope := s.child()
+		for _, item := range st.List {
+			fs.walkStmt(item, blockScope)
+		}
+	case *ast.ExprStmt:
+		fs.walkExpr(st.X, s)
+	case *ast.SendStmt:
+		fs.walkExpr(st.Chan, s)
+		fs.walkExpr(st.Value, s)
+	case *ast.IncDecStmt:
+		fs.walkExpr(st.X, s)
+	case *ast.ReturnStmt:
+		for _, res := range st.Results {
+			fs.walkExpr(res, s)
+		}
+	case *ast.GoStmt:
+		if st.Call != nil {
+			fs.walkExpr(st.Call, s)
+		}
+	case *ast.DeferStmt:
+		if st.Call != nil {
+			fs.walkExpr(st.Call, s)
+		}
+	case *ast.LabeledStmt:
+		fs.walkStmt(st.Stmt, s)
+	case *ast.DeclStmt:
+		if genDecl, ok := st.Decl.(*ast.GenDecl); ok {
+			fs.walkGenDecl(genDecl, s)
+		}
+	case *ast.AssignStmt:
+		if len(st.Rhs) == 1 && len(st.Lhs) == 3 {
+			if id, ok := unwrapParens(st.Lhs[1]).(*ast.Ident); ok && id.Name == "_" {
+				if call, ok := unwrapParens(st.Rhs[0]).(*ast.CallExpr); ok {
+					fs.safeResolve[call] = struct{}{}
+				}
+			}
+		}
+		if st.Tok == token.DEFINE {
+			for _, rhs := range st.Rhs {
+				fs.walkExpr(rhs, s)
+			}
+			rhsKinds := classifyRhsList(len(st.Lhs), st.Rhs, s, fs.dots)
+			for i, lhs := range st.Lhs {
+				if id, ok := unwrapParens(lhs).(*ast.Ident); ok {
+					s.shortDecl(id.Name, rhsKinds[i])
+				}
+			}
+		} else {
+			for _, lhs := range st.Lhs {
+				fs.walkExpr(lhs, s)
+			}
+			for _, rhs := range st.Rhs {
+				fs.walkExpr(rhs, s)
+			}
+			rhsKinds := classifyRhsList(len(st.Lhs), st.Rhs, s, fs.dots)
+			for i, lhs := range st.Lhs {
+				if id, ok := unwrapParens(lhs).(*ast.Ident); ok {
+					s.assign(id.Name, rhsKinds[i])
+				}
+			}
+		}
+	case *ast.IfStmt:
+		ifScope := s.child()
+		fs.walkStmt(st.Init, ifScope)
+		fs.walkExpr(st.Cond, ifScope)
+		if st.Body != nil {
+			fs.walkStmt(st.Body, ifScope)
+		}
+		fs.walkStmt(st.Else, ifScope)
+	case *ast.ForStmt:
+		forScope := s.child()
+		fs.walkStmt(st.Init, forScope)
+		fs.walkExpr(st.Cond, forScope)
+		fs.walkStmt(st.Post, forScope)
+		if st.Body != nil {
+			fs.walkStmt(st.Body, forScope)
+		}
+	case *ast.RangeStmt:
+		if st.Tok == token.DEFINE {
+			fs.walkExpr(st.X, s)
+			rangeScope := s.child()
+			if id, ok := unwrapParens(st.Key).(*ast.Ident); ok {
+				rangeScope.declare(id.Name, declOther)
+			}
+			if id, ok := unwrapParens(st.Value).(*ast.Ident); ok {
+				rangeScope.declare(id.Name, declOther)
+			}
+			if st.Body != nil {
+				fs.walkStmt(st.Body, rangeScope)
+			}
+		} else {
+			fs.walkExpr(st.Key, s)
+			fs.walkExpr(st.Value, s)
+			fs.walkExpr(st.X, s)
+			if st.Tok == token.ASSIGN {
+				if id, ok := unwrapParens(st.Key).(*ast.Ident); ok {
+					s.assign(id.Name, declOther)
+				}
+				if id, ok := unwrapParens(st.Value).(*ast.Ident); ok {
+					s.assign(id.Name, declOther)
+				}
+			}
+			if st.Body != nil {
+				fs.walkStmt(st.Body, s.child())
+			}
+		}
+	case *ast.SwitchStmt:
+		switchScope := s.child()
+		fs.walkStmt(st.Init, switchScope)
+		fs.walkExpr(st.Tag, switchScope)
+		if st.Body != nil {
+			for _, item := range st.Body.List {
+				if clause, ok := item.(*ast.CaseClause); ok {
+					for _, expr := range clause.List {
+						fs.walkExpr(expr, switchScope)
+					}
+					clauseScope := switchScope.child()
+					for _, bodyStmt := range clause.Body {
+						fs.walkStmt(bodyStmt, clauseScope)
+					}
+				}
+			}
+		}
+	case *ast.TypeSwitchStmt:
+		switchScope := s.child()
+		fs.walkStmt(st.Init, switchScope)
+		var guardName string
+		switch guard := st.Assign.(type) {
+		case *ast.ExprStmt:
+			fs.walkExpr(guard.X, switchScope)
+		case *ast.AssignStmt:
+			for _, rhs := range guard.Rhs {
+				fs.walkExpr(rhs, switchScope)
+			}
+			if len(guard.Lhs) == 1 {
+				if id, ok := unwrapParens(guard.Lhs[0]).(*ast.Ident); ok && id.Name != "_" {
+					guardName = id.Name
+				}
+			}
+		}
+		if st.Body != nil {
+			for _, item := range st.Body.List {
+				if clause, ok := item.(*ast.CaseClause); ok {
+					for _, expr := range clause.List {
+						fs.walkExpr(expr, switchScope)
+					}
+					clauseScope := switchScope.child()
+					if guardName != "" {
+						guardKind := declOther
+						if len(clause.List) == 1 {
+							guardKind = classifyType(clause.List[0], switchScope, fs.dots)
+						}
+						clauseScope.declare(guardName, guardKind)
+					}
+					for _, bodyStmt := range clause.Body {
+						fs.walkStmt(bodyStmt, clauseScope)
+					}
+				}
+			}
+		}
+	case *ast.SelectStmt:
+		if st.Body != nil {
+			for _, item := range st.Body.List {
+				if clause, ok := item.(*ast.CommClause); ok {
+					clauseScope := s.child()
+					fs.walkStmt(clause.Comm, clauseScope)
+					for _, bodyStmt := range clause.Body {
+						fs.walkStmt(bodyStmt, clauseScope)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (fs *fileScanner) walkExpr(expr ast.Expr, s *declScope) {
+	if expr == nil || fs.hit != "" {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.CallExpr:
+		fs.checkCall(e, s)
+		if fs.hit != "" {
+			return
+		}
+		fs.walkExpr(e.Fun, s)
+		for _, arg := range e.Args {
+			fs.walkExpr(arg, s)
+		}
+	case *ast.FuncLit:
+		fs.walkFunc(nil, e.Type, e.Body, s)
+	case *ast.ParenExpr:
+		fs.walkExpr(e.X, s)
+	case *ast.SelectorExpr:
+		fs.walkExpr(e.X, s)
+	case *ast.StarExpr:
+		fs.walkExpr(e.X, s)
+	case *ast.UnaryExpr:
+		fs.walkExpr(e.X, s)
+	case *ast.BinaryExpr:
+		fs.walkExpr(e.X, s)
+		fs.walkExpr(e.Y, s)
+	case *ast.KeyValueExpr:
+		fs.walkExpr(e.Key, s)
+		fs.walkExpr(e.Value, s)
+	case *ast.CompositeLit:
+		fs.walkExpr(e.Type, s)
+		for _, elt := range e.Elts {
+			fs.walkExpr(elt, s)
+		}
+	case *ast.IndexExpr:
+		fs.walkExpr(e.X, s)
+		fs.walkExpr(e.Index, s)
+	case *ast.IndexListExpr:
+		fs.walkExpr(e.X, s)
+		for _, idx := range e.Indices {
+			fs.walkExpr(idx, s)
+		}
+	case *ast.SliceExpr:
+		fs.walkExpr(e.X, s)
+		fs.walkExpr(e.Low, s)
+		fs.walkExpr(e.High, s)
+		fs.walkExpr(e.Max, s)
+	case *ast.TypeAssertExpr:
+		fs.walkExpr(e.X, s)
+		fs.walkExpr(e.Type, s)
+	case *ast.Ellipsis:
+		fs.walkExpr(e.Elt, s)
+	case *ast.ArrayType:
+		fs.walkExpr(e.Len, s)
+		fs.walkExpr(e.Elt, s)
+	}
+}
+
+// findDirectCrossFileCallInPackage scans all files of a package for cross-file
+// Program methods or import/utils functions whose receivers resolve at the call
+// site to an unambiguous Program, RuleContext, or import/utils declaration.
+func findDirectCrossFileCallInPackage(files []*ast.File) (string, int) {
+	pkgScope := &declScope{}
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name != nil && d.Name.Name != "init" {
+					pkgScope.declare(d.Name.Name, declOther)
+				}
+			case *ast.GenDecl:
+				for _, specItem := range d.Specs {
+					switch spec := specItem.(type) {
+					case *ast.ValueSpec:
+						for _, id := range spec.Names {
+							pkgScope.declare(id.Name, declOther)
+						}
+					case *ast.TypeSpec:
+						if spec.Name != nil {
+							pkgScope.declare(spec.Name.Name, declOther)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	fileScopes := make([]*declScope, len(files))
+	fileDots := make([]dotImports, len(files))
+	for i, f := range files {
+		fileScopes[i], fileDots[i] = buildFileScope(f, pkgScope)
+	}
+
+	seenPkgDecl := make(map[string]declKind)
+	recordPkgDecl := func(name string, kind declKind) {
+		if name == "" || name == "_" {
+			return
+		}
+		if prev, seen := seenPkgDecl[name]; seen && prev != kind {
+			seenPkgDecl[name] = declOther
+			pkgScope.declare(name, declOther)
+			return
+		}
+		seenPkgDecl[name] = kind
+		pkgScope.declare(name, kind)
+	}
+	for i, f := range files {
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name != nil && d.Name.Name != "init" {
+					recordPkgDecl(d.Name.Name, declOther)
+				}
+			case *ast.GenDecl:
+				for _, specItem := range d.Specs {
+					switch spec := specItem.(type) {
+					case *ast.TypeSpec:
+						if spec.Name != nil {
+							recordPkgDecl(spec.Name.Name, declOther)
+						}
+					case *ast.ValueSpec:
+						kind := declOther
+						if d.Tok == token.VAR && spec.Type != nil {
+							kind = classifyType(spec.Type, fileScopes[i], fileDots[i])
+						}
+						for _, id := range spec.Names {
+							recordPkgDecl(id.Name, kind)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for i, f := range files {
+		fs := fileScanner{
+			dots:        fileDots[i],
+			safeResolve: make(map[*ast.CallExpr]struct{}),
+		}
+		fScope := fileScopes[i]
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Body == nil {
+					continue
+				}
+				fs.walkFunc(d.Recv, d.Type, d.Body, fScope)
+			case *ast.GenDecl:
+				if d.Tok == token.VAR || d.Tok == token.CONST {
+					for _, specItem := range d.Specs {
+						if vs, ok := specItem.(*ast.ValueSpec); ok {
+							fs.markSafeResolveValueSpec(vs)
+							for _, val := range vs.Values {
+								fs.walkExpr(val, fScope)
+							}
+						}
+					}
+				}
+			}
+			if fs.hit != "" {
+				return fs.hit, i
+			}
+		}
+	}
+	return "", -1
+}
+
+func findDirectCrossFileCall(parsed *ast.File) string {
+	hit, _ := findDirectCrossFileCallInPackage([]*ast.File{parsed})
+	return hit
+}
+
+func assertImportUtilsExportedFuncsClassified(t *testing.T, sourceParser *ruleSourceParser) {
+	t.Helper()
+	if sourceParser.moduleRoot == "" {
+		t.Fatal("could not locate module root to audit internal/plugins/import/utils")
+	}
+	importUtilsDir := filepath.Join(sourceParser.moduleRoot, "internal", "plugins", "import", "utils")
+	entries, err := os.ReadDir(importUtilsDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", importUtilsDir, err)
+	}
+	var unclassified []string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		parsed, parseErr := sourceParser.parseFile(filepath.Join(importUtilsDir, entry.Name()))
+		if parseErr != nil {
+			t.Fatalf("parse %s: %v", entry.Name(), parseErr)
+		}
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !ast.IsExported(fn.Name.Name) {
+				continue
+			}
+			_, isCross := importUtilsCrossFileFuncs[fn.Name.Name]
+			_, isSingle := importUtilsSingleFileFuncs[fn.Name.Name]
+			if !isCross && !isSingle {
+				unclassified = append(unclassified, fmt.Sprintf("%s:%s", entry.Name(), fn.Name.Name))
+			}
+		}
+	}
+	if len(unclassified) > 0 {
+		sort.Strings(unclassified)
+		t.Fatalf("exported functions in internal/plugins/import/utils must be classified in importUtilsCrossFileFuncs or importUtilsSingleFileFuncs: %v", unclassified)
+	}
+}
+
+// TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST statically
+// checks directly recognizable cross-file AST and module-graph calls across
+// non-type-aware rules that have not declared RequiresCrossFileAST: true.
+func TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST(t *testing.T) {
+	catalog := baseRuleCatalog().AllRules()
+	keys := make([]string, 0, len(catalog))
+	for k := range catalog {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	sourceParser := newRuleSourceParser()
+	assertImportUtilsExportedFuncsClassified(t, sourceParser)
+
+	type dirScan struct {
+		selector string
+		file     string
+	}
+	scannedDirs := make(map[string]dirScan)
+	visitedInChain := make(map[string]bool)
+
+	var scanDir func(pkgDir string) dirScan
+	scanDir = func(pkgDir string) dirScan {
+		if hit, cached := scannedDirs[pkgDir]; cached {
+			return hit
+		}
+		if visitedInChain[pkgDir] {
+			return dirScan{}
+		}
+		visitedInChain[pkgDir] = true
+		defer delete(visitedInChain, pkgDir)
+
+		var helperDirs []string
+		seenHelperDirs := make(map[string]struct{})
+		var hit dirScan
+
+		entries, err := os.ReadDir(pkgDir)
+		if err != nil {
+			t.Fatalf("read rule package %s: %v", pkgDir, err)
+		}
+		var pkgFiles []*ast.File
+		var pkgPaths []string
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+				continue
+			}
+			fullPath := filepath.Join(pkgDir, entry.Name())
+			parsed, parseErr := sourceParser.parseFile(fullPath)
+			if parseErr != nil {
+				t.Fatalf("parse %s: %v", fullPath, parseErr)
+			}
+			pkgFiles = append(pkgFiles, parsed)
+			pkgPaths = append(pkgPaths, fullPath)
+			if sourceParser.modulePath != "" && sourceParser.moduleRoot != "" {
+				for _, spec := range parsed.Imports {
+					importPath := unquoteImportPath(spec)
+					if importPath == importUtilsImportPath {
+						continue
+					}
+					if !strings.HasPrefix(importPath, internalPluginsPathRoot) &&
+						!strings.HasPrefix(importPath, internalRulesPathRoot) &&
+						!strings.HasPrefix(importPath, testFrameworkPathRoot) {
+						continue
+					}
+					rel := strings.TrimPrefix(importPath, sourceParser.modulePath+"/")
+					depDir := filepath.Join(sourceParser.moduleRoot, filepath.FromSlash(rel))
+					if _, seen := seenHelperDirs[depDir]; !seen {
+						seenHelperDirs[depDir] = struct{}{}
+						helperDirs = append(helperDirs, depDir)
+					}
+				}
+			}
+		}
+		if found, idx := findDirectCrossFileCallInPackage(pkgFiles); found != "" {
+			hit = dirScan{selector: found, file: pkgPaths[idx]}
+		}
+		if hit.selector == "" {
+			sort.Strings(helperDirs)
+			for _, depDir := range helperDirs {
+				if depHit := scanDir(depDir); depHit.selector != "" {
+					hit = depHit
+					break
+				}
+			}
+		}
+		scannedDirs[pkgDir] = hit
+		return hit
+	}
+
+	var failures []string
+	for _, key := range keys {
+		impl := catalog[key]
+		if impl.RequiresTypeInfo || impl.RequiresCrossFileAST {
+			continue
+		}
+		_, ruleFile, err := sourceParser.runBodyFor(impl.Run)
+		if err != nil {
+			t.Fatalf("rule %q: %v", key, err)
+		}
+		hit := scanDir(filepath.Dir(ruleFile))
+		if hit.selector == "" && sourceParser.moduleRoot != "" {
+			if pluginName, ruleShort, hasPrefix := strings.Cut(key, "/"); hasPrefix {
+				wrapperDir := filepath.Join(
+					sourceParser.moduleRoot,
+					"internal",
+					"plugins",
+					strings.TrimPrefix(pluginName, "@"),
+					"rules",
+					strings.ReplaceAll(ruleShort, "-", "_"),
+				)
+				if wrapperDir != filepath.Dir(ruleFile) {
+					if info, statErr := os.Stat(wrapperDir); statErr == nil && info.IsDir() {
+						hit = scanDir(wrapperDir)
+					}
+				}
+			}
+		}
+		if hit.selector != "" {
+			failures = append(failures, fmt.Sprintf(
+				"%s: rule %q calls cross-file API %q without declaring RequiresCrossFileAST: true",
+				hit.file, key, hit.selector,
+			))
+		}
+	}
+
+	if len(failures) > 0 {
+		t.Fatalf("non-type-aware rules access sibling SourceFile ASTs without RequiresCrossFileAST: true:\n  %s",
+			strings.Join(failures, "\n  "))
+	}
+}
+
+func TestFindDirectCrossFileCall_UnambiguousReceivers(t *testing.T) {
+	cases := []struct {
+		name       string
+		src        string
+		extraFiles []string
+		want       string
+	}{
+		{
+			name: "interface-reassigned-to-local-view-is-not-flagged",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	var view rootView = ctx.Program()
+	view = localView(view.CurrentDirectory())
+	_ = view.RootFileNames()
+}`,
+			want: "",
+		},
+		{
+			name: "interface-typed-var-without-reassignment-is-not-flagged",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	var view rootView = ctx.Program()
+	_ = view.RootFileNames()
+}`,
+			want: "",
+		},
+		{
+			name: "reassigned-short-decl-is-not-flagged",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	var view rootView
+	view, ok := ctx.Program(), true
+	view = localView{}
+	_ = ok
+	_ = view.RootFileNames()
+}`,
+			want: "",
+		},
+		{
+			name: "direct-ctx-program-call-detected",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	_ = ctx.Program().RootFileNames()
+}`,
+			want: "Program.RootFileNames",
+		},
+		{
+			name: "single-assignment-program-local-detected-in-closure",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+var Rule = rule.Rule{
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		prog := ctx.Program()
+		return rule.RuleListeners{
+			1: func() {
+				_ = prog.SourceFiles()
+			},
+		}
+	},
+}`,
+			want: "Program.SourceFiles",
+		},
+		{
+			name: "explicit-program-parameter-detected",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/program"
+func helper(p *program.Program) {
+	_ = p.SourceFiles()
+}`,
+			want: "Program.SourceFiles",
+		},
+		{
+			name: "resolve-module-discarding-target-ast-is-safe",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	resolved, _, ok := ctx.Program().ResolveModule(ctx.SourceFile, src)
+	_, _ = resolved, ok
+}`,
+			want: "",
+		},
+		{
+			name: "resolve-module-retaining-target-ast-is-detected",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	resolved, target, ok := ctx.Program().ResolveModule(ctx.SourceFile, src)
+	_, _, _ = resolved, target, ok
+}`,
+			want: "Program.ResolveModule",
+		},
+		{
+			name: "shadowed-local-or-param-is-not-guessed",
+			src: `package sample
+import (
+	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
+)
+func check(ctx rule.RuleContext, p *program.Program, localCol collection) {
+	files := localCol
+	if files := ctx.Program(); files != nil {
+		_ = files.CurrentDirectory()
+	}
+	_ = files.SourceFiles()
+	{
+		p := localCol
+		_ = p.SourceFiles()
+	}
+}`,
+			want: "",
+		},
+		{
+			name: "shadowed-vs-unshadowed-import-utils",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+func shadowed(localHelper helper) {
+	utils := localHelper
+	_ = utils.FindExport()
+}
+func realCall() {
+	_ = utils.HasExport()
+}`,
+			want: "import/utils.HasExport",
+		},
+		{
+			name: "unresolved-cross-file-identifier-is-not-guessed",
+			src: `package sample
+func check() {
+	_ = otherFileCollection.SourceFiles()
+}`,
+			want: "",
+		},
+		{
+			name: "func-decl-without-body-does-not-panic",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func platformMarker()
+func run(ctx rule.RuleContext) {
+	_ = ctx.SourceFile
+}`,
+			want: "",
+		},
+		{
+			name: "func-decl-without-body-still-scans-sibling-functions",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func platformMarker()
+func run(ctx rule.RuleContext) {
+	_ = ctx.Program().SourceFiles()
+}`,
+			want: "Program.SourceFiles",
+		},
+		{
+			name: "if-scoped-program-var-does-not-leak-to-package-var",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	if files := ctx.Program(); files != nil {
+		_ = files.CurrentDirectory()
+	}
+	_ = files.RootFileNames()
+}`,
+			extraFiles: []string{
+				`package sample
+var files localFiles`,
+			},
+			want: "",
+		},
+		{
+			name: "if-scoped-program-var-detected-inside-if-block",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	if files := ctx.Program(); files != nil {
+		_ = files.RootFileNames()
+	}
+}`,
+			extraFiles: []string{
+				`package sample
+var files localFiles`,
+			},
+			want: "Program.RootFileNames",
+		},
+		{
+			name: "inner-block-shadow-restores-outer-program-param-after-block",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/program"
+func helper(p *program.Program) {
+	{
+		p := local()
+		_ = p.SourceFiles()
+	}
+	_ = p.GetSourceFile("sibling.ts")
+}`,
+			want: "Program.GetSourceFile",
+		},
+		{
+			name: "dot-import-rule-without-cross-file-call-is-not-flagged",
+			src: `package sample
+import . "github.com/web-infra-dev/rslint/internal/rule"
+var SampleRule = Rule{
+	Run: func(ctx RuleContext, options []any) RuleListeners {
+		_ = ctx.SourceFile
+		return nil
+	},
+}`,
+			want: "",
+		},
+		{
+			name: "dot-import-rule-with-cross-file-call-is-detected",
+			src: `package sample
+import . "github.com/web-infra-dev/rslint/internal/rule"
+var SampleRule = Rule{
+	Run: func(ctx RuleContext, options []any) RuleListeners {
+		_ = ctx.Program().RootFileNames()
+		return nil
+	},
+}`,
+			want: "Program.RootFileNames",
+		},
+		{
+			name: "dot-import-utils-single-file-vs-cross-file",
+			src: `package sample
+import . "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+func singleOnly() {
+	_ = IsNodeBuiltinSpecifier("fs")
+}`,
+			extraFiles: []string{
+				`package sample
+import . "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+func crossCall() {
+	_ = FindExport()
+}`,
+			},
+			want: "import/utils.FindExport",
+		},
+		{
+			name: "type-switch-program-case-does-not-leak-to-sibling-case",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/program"
+func check(v any) {
+	switch x := v.(type) {
+	case *program.Program:
+		_ = x.CurrentDirectory()
+	case collection:
+		_ = x.SourceFiles()
+	}
+}`,
+			want: "",
+		},
+		{
+			name: "excluded-platform-package-var-does-not-hide-file-import",
+			src: `//go:build !windows
+
+package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	_ = ctx.Program().GetSourceFile("sibling.ts")
+}`,
+			extraFiles: []string{
+				`//go:build windows
+
+package sample
+var rule = 1`,
+			},
+			want: "Program.GetSourceFile",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			parsed, err := parser.ParseFile(fset, "sample.go", tc.src, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatalf("parse snippet: %v", err)
+			}
+			var got string
+			if len(tc.extraFiles) == 0 {
+				got = findDirectCrossFileCall(parsed)
+			} else {
+				files := make([]*ast.File, 0, 1+len(tc.extraFiles))
+				files = append(files, parsed)
+				for i, extra := range tc.extraFiles {
+					extraParsed, extraErr := parser.ParseFile(fset, fmt.Sprintf("extra_%d.go", i), extra, parser.SkipObjectResolution)
+					if extraErr != nil {
+						t.Fatalf("parse extra snippet %d: %v", i, extraErr)
+					}
+					files = append(files, extraParsed)
+				}
+				got, _ = findDirectCrossFileCallInPackage(files)
+			}
+			if got != tc.want {
+				t.Fatalf("findDirectCrossFileCall() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

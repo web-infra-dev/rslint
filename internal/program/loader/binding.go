@@ -515,27 +515,54 @@ func (s *Session) appendRootPrograms(
 		sort.Slice(group, func(left, right int) bool {
 			return group[left].Path < group[right].Path
 		})
-		rootFileNames := make([]string, len(group))
-		for index, target := range group {
-			rootFileNames[index] = target.Path
-		}
-		rootProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-			RootFileNames:   rootFileNames,
-			Host:            s.context.newTransientCompilerHost(currentDirectory),
-			CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
-			SingleThreaded:  singleThreaded,
-		})
-		if err != nil {
+		if err := s.appendSortedRootGroup(binding, group, nil, currentDirectory, singleThreaded, true); err != nil {
 			return err
 		}
-		binding.Programs = append(binding.Programs, rootProgram)
-		files := rootProgram.SourceFiles()
-		targets := make([]string, len(files))
-		for index, file := range files {
-			targets[index] = file.FileName()
-		}
-		binding.TargetsByProgram = append(binding.TargetsByProgram, targets)
 	}
+	return nil
+}
+
+// appendSortedRootGroup constructs one source-only root Program from an already
+// sorted, case-collision-free slice of targets. Reusable Sessions, coherent root
+// groups, and mixed plans set cacheSnapshots so configured projects and root
+// loads share one immutable source-text snapshot per file without retaining
+// bound ASTs, whereas OneShot purely source-only streamed batches leave
+// cacheSnapshots false so each batch releases its source text upon completion.
+// knownRootPaths preserves relative path fallback resolution across the full
+// unbound target universe and metadataFS shares package.json reads.
+func (s *Session) appendSortedRootGroup(
+	binding *LoadResult,
+	group []target.File,
+	knownRootPaths map[tspath.Path]string,
+	currentDirectory string,
+	singleThreaded bool,
+	cacheSnapshots bool,
+) error {
+	rootFileNames := make([]string, len(group))
+	for index, target := range group {
+		rootFileNames[index] = target.Path
+	}
+	host := s.context.newCompilerHost(currentDirectory)
+	if cacheSnapshots {
+		host = s.context.newTransientCompilerHost(currentDirectory)
+	}
+	rootProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   rootFileNames,
+		Host:            host,
+		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		SingleThreaded:  singleThreaded,
+		KnownRootPaths:  knownRootPaths,
+	})
+	if err != nil {
+		return err
+	}
+	binding.Programs = append(binding.Programs, rootProgram)
+	files := rootProgram.SourceFiles()
+	targets := make([]string, len(files))
+	for index, file := range files {
+		targets[index] = file.FileName()
+	}
+	binding.TargetsByProgram = append(binding.TargetsByProgram, targets)
 	return nil
 }
 

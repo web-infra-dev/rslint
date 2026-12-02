@@ -14,8 +14,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 	"weak"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -32,6 +34,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
 func (s *Session) buildProjectsWithOptionsForTest(
@@ -5180,6 +5183,1282 @@ func TestProgramLoadsAllDeclaredWithoutLintTargets(t *testing.T) {
 	if !containsTSDiagnostic(diagnostics, "TS2430") || !containsTSDiagnostic(diagnostics, "TS2322") {
 		t.Fatalf("declared Programs lost type-check coverage: %+v", diagnostics)
 	}
+
+	t.Run("type-check-only reclaims completed project ASTs", func(t *testing.T) {
+		session := NewSession(fsys)
+		typeCheckLoads, err := session.PlanLoads(ProjectBuildRequest{
+			Configs:         map[string]rslintconfig.RslintConfig{dir: config},
+			Scope:           AllDeclared,
+			SkipLintBinding: true,
+		}, dir, false)
+		if err != nil || len(typeCheckLoads) != 2 {
+			t.Fatalf("loads=%d, error=%v", len(typeCheckLoads), err)
+		}
+		pathA := tspath.ResolvePath(dir, "a.ts")
+		completedAST := func() weak.Pointer[ast.SourceFile] {
+			first, loadErr := typeCheckLoads[0].Load()
+			if loadErr != nil || len(first.Programs) != 1 || len(first.TargetsByProgram) != 0 {
+				t.Fatalf("first load: %+v, error=%v", first, loadErr)
+			}
+			sf := first.Programs[0].GetSourceFile(pathA)
+			if sf == nil {
+				t.Fatalf("missing %q in first project Program", pathA)
+			}
+			if diags := collectProgramTypeDiagnostics(t, first.Programs); !containsTSDiagnostic(diags, "TS2430") {
+				t.Fatalf("first project lost TS2430: %+v", diags)
+			}
+			return weak.Make(sf)
+		}()
+		waitWeakSourceReclaimed(t, completedAST, "completed type-check-only project AST")
+		second, err := typeCheckLoads[1].Load()
+		if err != nil || len(second.Programs) != 1 {
+			t.Fatalf("second load: %+v, error=%v", second, err)
+		}
+		if diags := collectProgramTypeDiagnostics(t, second.Programs); !containsTSDiagnostic(diags, "TS2322") {
+			t.Fatalf("second project lost TS2322: %+v", diags)
+		}
+		runtime.KeepAlive(session)
+	})
+}
+
+func waitWeakSourceReclaimed(t *testing.T, ref weak.Pointer[ast.SourceFile], label string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for ref.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("loader retained %s after its Program completed", label)
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+}
+
+func TestProgramLoadsStreamUnboundRootsUnlessCrossFileRuleEnabled(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	const unboundCount = unboundRootBatchSize*2 + 16
+	diskFiles := map[string]string{
+		"a.json":            `{"files":["proj_a.ts"]}`,
+		"b.json":            `{"files":["proj_b.ts"]}`,
+		"proj_a.ts":         "export const a = 1;",
+		"proj_b.ts":         "export const b = 2;",
+		"ignored_extra.mts": "export const ignored = true;",
+	}
+	for i := range unboundCount {
+		name := fmt.Sprintf("unbound_%03d.ts", i)
+		if i == 0 {
+			// Batch 0 file importing Batch 2 file via .mjs -> .ts fallback, plus
+			// an extensionless import to an unlisted/ignored .mts file on disk.
+			diskFiles[name] = fmt.Sprintf(
+				"import './unbound_%03d.mjs';\nimport './ignored_extra';\nexport const v0 = 0;",
+				unboundCount-1,
+			)
+			continue
+		}
+		diskFiles[name] = fmt.Sprintf("export const v%d = %d;", i, i)
+	}
+	writeProgramTestFiles(t, dir, diskFiles)
+	fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+
+	unboundTargets := make([]target.File, 0, unboundCount)
+	basePolicies := make(map[target.File]rslintconfig.ProjectPolicy, unboundCount)
+	for i := range unboundCount {
+		file := testLintTarget(fsys, dir, tspath.ResolvePath(dir, fmt.Sprintf("unbound_%03d.ts", i)))
+		unboundTargets = append(unboundTargets, file)
+		basePolicies[file] = rslintconfig.ProjectPolicy{}
+	}
+
+	// 1. Pure source-only (>192 unbound roots, 0 tsconfigs, no cross-file rules)
+	// streams into 3 bounded batches with identical cross-batch ResolveModule
+	// fallback behavior to monolithic LoadCLI.
+	pureSession := NewSession(fsys)
+	loads, err := pureSession.PlanLoads(ProjectBuildRequest{
+		Scope:    ActiveOwners,
+		Targets:  target.Plan{Files: unboundTargets},
+		Policies: basePolicies,
+	}, dir, false)
+	if err != nil || len(loads) != 3 {
+		t.Fatalf("pure source-only loads=%d (want 3), err=%v", len(loads), err)
+	}
+	if loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != unboundRootBatchSize || loads[2].TargetCount != 16 {
+		t.Fatalf("unexpected batch sizes: %d, %d, %d", loads[0].TargetCount, loads[1].TargetCount, loads[2].TargetCount)
+	}
+	if loads[0].RootFileCount != unboundRootBatchSize || loads[1].RootFileCount != unboundRootBatchSize || loads[2].RootFileCount != 16 {
+		t.Fatalf("unexpected batch RootFileCount: %d, %d, %d", loads[0].RootFileCount, loads[1].RootFileCount, loads[2].RootFileCount)
+	}
+	var streamedTargets []string
+	var firstBatchProgram *lintprogram.Program
+	for index, load := range loads {
+		binding, loadErr := load.Load()
+		if loadErr != nil || len(binding.Programs) != 1 {
+			t.Fatalf("batch %d error=%v programs=%d", index, loadErr, len(binding.Programs))
+		}
+		if index == 0 {
+			firstBatchProgram = binding.Programs[0]
+		}
+		streamedTargets = append(streamedTargets, binding.TargetsByProgram[0]...)
+	}
+	materialized, err := NewSession(fsys).LoadCLI(ProjectSet{}, target.Plan{Files: unboundTargets}, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(streamedTargets, materialized.TargetsByProgram[0]) {
+		t.Fatalf("streamed target order diverged from LoadCLI: got %d, want %d", len(streamedTargets), len(materialized.TargetsByProgram[0]))
+	}
+	wantCrossBatchTarget := tspath.ResolvePath(dir, fmt.Sprintf("unbound_%03d.ts", unboundCount-1))
+	streamSF := firstBatchProgram.SourceFiles()[0]
+	monoSF := materialized.Programs[0].SourceFiles()[0]
+	streamResolved, _, streamOK := firstBatchProgram.ResolveModule(
+		streamSF,
+		modules.SourceFromSpecifier(streamSF.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier),
+	)
+	monoResolved, _, monoOK := materialized.Programs[0].ResolveModule(
+		monoSF,
+		modules.SourceFromSpecifier(monoSF.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier),
+	)
+	if !streamOK || !monoOK || streamResolved != wantCrossBatchTarget || monoResolved != wantCrossBatchTarget {
+		t.Fatalf("cross-batch .mjs->.ts resolution mismatch: streamed=(%q,%t) mono=(%q,%t) want=%q",
+			streamResolved, streamOK, monoResolved, monoOK, wantCrossBatchTarget)
+	}
+	_, _, streamIgnoredOK := firstBatchProgram.ResolveModule(
+		streamSF,
+		modules.SourceFromSpecifier(streamSF.Statements.Nodes[1].AsImportDeclaration().ModuleSpecifier),
+	)
+	_, _, monoIgnoredOK := materialized.Programs[0].ResolveModule(
+		monoSF,
+		modules.SourceFromSpecifier(monoSF.Statements.Nodes[1].AsImportDeclaration().ModuleSpecifier),
+	)
+	if streamIgnoredOK != monoIgnoredOK || streamIgnoredOK {
+		t.Fatalf("unlisted/ignored .mts resolution diverged: streamed=%t mono=%t", streamIgnoredOK, monoIgnoredOK)
+	}
+
+	// 2. Enabling a cross-file AST rule on even a single unbound file keeps one
+	// coherent Program universe (PlanLoads returns nil when projectCount == 0).
+	crossFilePolicies := make(map[target.File]rslintconfig.ProjectPolicy, len(basePolicies))
+	for k, v := range basePolicies {
+		crossFilePolicies[k] = v
+	}
+	crossFilePolicies[unboundTargets[len(unboundTargets)-1]] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: true}
+	blockedLoads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+		Scope:    ActiveOwners,
+		Targets:  target.Plan{Files: unboundTargets},
+		Policies: crossFilePolicies,
+	}, dir, false)
+	if err != nil || len(blockedLoads) != 0 {
+		t.Fatalf("cross-file rule did not keep single Program: loads=%d err=%v", len(blockedLoads), err)
+	}
+
+	// 3. API compiler-backed roots (compilerRoots=true) never shard into root batches.
+	apiLoads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+		Scope:    Targeted,
+		Targets:  target.Plan{Files: unboundTargets},
+		Policies: basePolicies,
+	}, dir, true)
+	if err != nil || len(apiLoads) != 0 {
+		t.Fatalf("compilerRoots=true unexpectedly sharded unbound roots: loads=%d err=%v", len(apiLoads), err)
+	}
+
+	// 4. Single-project (1 tsconfig + >192 unbound roots): 1 + 3 = 4 loads when
+	// independent, vs nil (whole-binding fallback) when RequiresCrossFileAST is set.
+	projA := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "proj_a.ts"))
+	singleDecl := &rslintconfig.ProjectDeclaration{
+		Patterns:      rslintconfig.ProjectPaths{"a.json"},
+		BaseDirectory: dir,
+	}
+	singleMixedTargets := append([]target.File{projA}, unboundTargets...)
+	singleMixedPolicies := make(map[target.File]rslintconfig.ProjectPolicy, len(singleMixedTargets))
+	for k, v := range basePolicies {
+		singleMixedPolicies[k] = v
+	}
+	singleMixedPolicies[projA] = rslintconfig.ProjectPolicy{ExplicitProject: singleDecl}
+
+	singleStreamed, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+		Scope:    ActiveOwners,
+		Targets:  target.Plan{Files: singleMixedTargets},
+		Policies: singleMixedPolicies,
+	}, dir, false)
+	if err != nil || len(singleStreamed) != 4 {
+		t.Fatalf("1-project + unbound streamed loads=%d (want 4), err=%v", len(singleStreamed), err)
+	}
+	singleMixedPolicies[unboundTargets[0]] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: true}
+	singleBlocked, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+		Scope:    ActiveOwners,
+		Targets:  target.Plan{Files: singleMixedTargets},
+		Policies: singleMixedPolicies,
+	}, dir, false)
+	if err != nil || len(singleBlocked) != 0 {
+		t.Fatalf("1-project + cross-file unbound loads=%d (want 0), err=%v", len(singleBlocked), err)
+	}
+
+	// 5. Multi-project (2 tsconfigs + >192 unbound roots): 2 + 3 = 5 loads when
+	// independent, vs 2 + 1 = 3 loads when RequiresCrossFileAST is set.
+	projB := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "proj_b.ts"))
+	decl := &rslintconfig.ProjectDeclaration{
+		Patterns:      rslintconfig.ProjectPaths{"a.json", "b.json"},
+		BaseDirectory: dir,
+	}
+	mixedTargets := append([]target.File{projA, projB}, unboundTargets...)
+	mixedPolicies := make(map[target.File]rslintconfig.ProjectPolicy, len(mixedTargets))
+	for k, v := range basePolicies {
+		mixedPolicies[k] = v
+	}
+	mixedPolicies[projA] = rslintconfig.ProjectPolicy{ExplicitProject: decl}
+	mixedPolicies[projB] = rslintconfig.ProjectPolicy{ExplicitProject: decl}
+
+	mixedStreamed, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+		Scope:    ActiveOwners,
+		Targets:  target.Plan{Files: mixedTargets},
+		Policies: mixedPolicies,
+	}, dir, false)
+	if err != nil || len(mixedStreamed) != 5 {
+		t.Fatalf("mixed streamed loads=%d (want 5), err=%v", len(mixedStreamed), err)
+	}
+
+	mixedPolicies[unboundTargets[0]] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: true}
+	mixedCoherent, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+		Scope:    ActiveOwners,
+		Targets:  target.Plan{Files: mixedTargets},
+		Policies: mixedPolicies,
+	}, dir, false)
+	if err != nil || len(mixedCoherent) != 3 || mixedCoherent[2].TargetCount != unboundCount {
+		t.Fatalf("mixed cross-file loads=%d (want 3 with coherent unbound group), err=%v", len(mixedCoherent), err)
+	}
+}
+
+func TestProgramLoadsShareSourceSnapshotAcrossProjectAndStreamedBatches(t *testing.T) {
+	const (
+		unboundCount = unboundRootBatchSize + 1
+		originalText = "export const shared = 1;\n"
+		editedText   = "export const shared = 2;\n"
+	)
+
+	for _, projectFirst := range []bool{true, false} {
+		name := "project-before-batches"
+		if !projectFirst {
+			name = "batches-before-project"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := tspath.NormalizePath(t.TempDir())
+			diskFiles := map[string]string{
+				"tsconfig.json": `{"files":["entry.ts"],"compilerOptions":{"noLib":true}}`,
+				"entry.ts":      `import { shared } from "./shared"; export const entry = shared;`,
+				"shared.ts":     originalText,
+			}
+			for i := 1; i < unboundCount; i++ {
+				diskFiles[fmt.Sprintf("u_%03d.ts", i)] = fmt.Sprintf("export const u%d = %d;\n", i, i)
+			}
+			writeProgramTestFiles(t, dir, diskFiles)
+
+			rawFS := bundled.WrapFS(osvfs.FS())
+			entryTarget := testLintTarget(rawFS, dir, tspath.ResolvePath(dir, "entry.ts"))
+			sharedPath := tspath.ResolvePath(dir, "shared.ts")
+			sharedTarget := testLintTarget(rawFS, dir, sharedPath)
+			allTargets := make([]target.File, 0, 1+unboundCount)
+			allTargets = append(allTargets, entryTarget, sharedTarget)
+			for i := 1; i < unboundCount; i++ {
+				allTargets = append(allTargets, testLintTarget(rawFS, dir, tspath.ResolvePath(dir, fmt.Sprintf("u_%03d.ts", i))))
+			}
+
+			decl := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"tsconfig.json"},
+				BaseDirectory: dir,
+			}
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, len(allTargets))
+			for _, file := range allTargets {
+				policies[file] = rslintconfig.ProjectPolicy{}
+			}
+			policies[entryTarget] = rslintconfig.ProjectPolicy{ExplicitProject: decl}
+
+			plan := target.Plan{Files: allTargets}
+			frozenFS, err := WithFrozenIO(rawFS, plan.PathSpaces(), plan.Files)
+			if err != nil {
+				t.Fatalf("WithFrozenIO: %v", err)
+			}
+			session := NewSession(frozenFS)
+			loads, err := session.PlanLoads(ProjectBuildRequest{
+				Scope:    ActiveOwners,
+				Targets:  plan,
+				Policies: policies,
+			}, dir, false)
+			if err != nil || len(loads) != 3 {
+				t.Fatalf("loads=%d (want 3: 1 project + 2 batches), err=%v", len(loads), err)
+			}
+
+			var projectSharedText string
+			var batchSharedText string
+			recordBatch := func(index int) weak.Pointer[ast.SourceFile] {
+				binding, loadErr := loads[index].Load()
+				if loadErr != nil || len(binding.Programs) != 1 {
+					t.Fatalf("batch load %d: %+v, err=%v", index, binding, loadErr)
+				}
+				prog := binding.Programs[0]
+				if sf := prog.GetSourceFile(sharedPath); sf != nil {
+					batchSharedText = sf.Text()
+				}
+				return weak.Make(prog.SourceFiles()[0])
+			}
+			recordProject := func() weak.Pointer[ast.SourceFile] {
+				binding, loadErr := loads[0].Load()
+				if loadErr != nil || len(binding.Programs) != 1 {
+					t.Fatalf("project load: %+v, err=%v", binding, loadErr)
+				}
+				sf := binding.Programs[0].GetSourceFile(sharedPath)
+				if sf == nil {
+					t.Fatalf("configured project did not include imported %q", sharedPath)
+				}
+				projectSharedText = sf.Text()
+				return weak.Make(sf)
+			}
+
+			if projectFirst {
+				projAST := recordProject()
+				waitWeakSourceReclaimed(t, projAST, "completed configured project AST")
+				if err := os.WriteFile(sharedPath, []byte(editedText), 0o644); err != nil {
+					t.Fatalf("overwrite shared.ts: %v", err)
+				}
+				batch1AST := recordBatch(1)
+				waitWeakSourceReclaimed(t, batch1AST, "completed first streamed batch AST")
+				batch2AST := recordBatch(2)
+				waitWeakSourceReclaimed(t, batch2AST, "completed second streamed batch AST")
+			} else {
+				batch1AST := recordBatch(1)
+				waitWeakSourceReclaimed(t, batch1AST, "completed first streamed batch AST")
+				if err := os.WriteFile(sharedPath, []byte(editedText), 0o644); err != nil {
+					t.Fatalf("overwrite shared.ts: %v", err)
+				}
+				batch2AST := recordBatch(2)
+				waitWeakSourceReclaimed(t, batch2AST, "completed second streamed batch AST")
+				projAST := recordProject()
+				waitWeakSourceReclaimed(t, projAST, "completed configured project AST")
+			}
+
+			if projectSharedText != originalText || batchSharedText != originalText {
+				t.Fatalf("split source versions within one Session: project=%q batch=%q want=%q",
+					projectSharedText, batchSharedText, originalText)
+			}
+			// Completing PlanLoads releases only the AST construction cache; Session's
+			// frozen source snapshots stay intact until explicit InvalidateSourceSnapshots.
+			request := ProjectBuildRequest{
+				Scope:    ActiveOwners,
+				Targets:  plan,
+				Policies: policies,
+			}
+			rebuiltSet, err := session.BuildProjects(request)
+			if err != nil {
+				t.Fatalf("BuildProjects reuse before invalidation: %v", err)
+			}
+			rebuiltBinding, err := session.LoadCLI(rebuiltSet, plan, dir, false)
+			if err != nil {
+				t.Fatalf("LoadCLI reuse before invalidation: %v", err)
+			}
+			if got := rebuiltBinding.Programs[0].GetSourceFile(sharedPath).Text(); got != originalText {
+				t.Fatalf("completed PlanLoads implicitly invalidated Session source snapshots: got %q, want %q", got, originalText)
+			}
+			session.InvalidateSourceSnapshots()
+			afterInvalidateSet, err := session.BuildProjects(request)
+			if err != nil {
+				t.Fatalf("BuildProjects reuse after invalidation: %v", err)
+			}
+			afterInvalidateBinding, err := session.LoadCLI(afterInvalidateSet, plan, dir, false)
+			if err != nil {
+				t.Fatalf("LoadCLI reuse after invalidation: %v", err)
+			}
+			if got := afterInvalidateBinding.Programs[0].GetSourceFile(sharedPath).Text(); got != editedText {
+				t.Fatalf("InvalidateSourceSnapshots did not observe updated file: got %q, want %q", got, editedText)
+			}
+			runtime.KeepAlive(session)
+		})
+	}
+}
+
+func TestPureSourceOnlyStreamedBatchesReclaimSourceTextPerBatch(t *testing.T) {
+	const (
+		totalFiles = unboundRootBatchSize*2 + 1 // 385 files: 192 + 192 + 1
+		bodySize   = 64 * 1024
+	)
+	dir := tspath.NormalizePath(t.TempDir())
+	padding := strings.Repeat("x", bodySize)
+	diskFiles := make(map[string]string, totalFiles+2)
+	diskFiles["unrelated.json"] = `{"files":["unrelated.ts"],"compilerOptions":{"noLib":true}}`
+	diskFiles["unrelated.ts"] = "export const unrelated = 1;\n"
+	for i := range totalFiles {
+		diskFiles[fmt.Sprintf("file_%03d.ts", i)] = fmt.Sprintf("export const payload_%03d = %q;\n", i, padding)
+	}
+	writeProgramTestFiles(t, dir, diskFiles)
+
+	for _, buildProjectFirst := range []bool{false, true} {
+		name := "fresh-session"
+		if buildProjectFirst {
+			name = "after-unrelated-project-build"
+		}
+		t.Run(name, func(t *testing.T) {
+			rawFS := utils.NewCachedDiskFS()
+			targets := make([]target.File, 0, totalFiles)
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, totalFiles)
+			for i := range totalFiles {
+				file := testLintTarget(rawFS, dir, tspath.ResolvePath(dir, fmt.Sprintf("file_%03d.ts", i)))
+				targets = append(targets, file)
+				policies[file] = rslintconfig.ProjectPolicy{}
+			}
+			unrelatedTarget := testLintTarget(rawFS, dir, tspath.ResolvePath(dir, "unrelated.ts"))
+			allFrozenTargets := append(slices.Clone(targets), unrelatedTarget)
+			frozenFS, err := WithFrozenIO(rawFS, target.Plan{Files: allFrozenTargets}.PathSpaces(), allFrozenTargets)
+			if err != nil {
+				t.Fatalf("WithFrozenIO: %v", err)
+			}
+			session := NewSession(frozenFS)
+			if buildProjectFirst {
+				unrelatedPlan := target.Plan{Files: []target.File{unrelatedTarget}}
+				unrelatedDecl := &rslintconfig.ProjectDeclaration{
+					Patterns:      rslintconfig.ProjectPaths{"unrelated.json"},
+					BaseDirectory: dir,
+				}
+				unrelatedSet, buildErr := session.BuildProjects(ProjectBuildRequest{
+					Scope:   Targeted,
+					Targets: unrelatedPlan,
+					Policies: map[target.File]rslintconfig.ProjectPolicy{
+						unrelatedTarget: {ExplicitProject: unrelatedDecl},
+					},
+				})
+				if buildErr != nil || unrelatedSet.Len() != 1 {
+					t.Fatalf("unrelated BuildProjects len=%d err=%v", unrelatedSet.Len(), buildErr)
+				}
+				if _, loadErr := session.LoadCLI(unrelatedSet, unrelatedPlan, dir, false); loadErr != nil {
+					t.Fatalf("unrelated LoadCLI: %v", loadErr)
+				}
+				session.ReleaseBuildCache()
+			}
+
+			plan := target.Plan{Files: targets}
+			loads, err := session.PlanLoads(ProjectBuildRequest{
+				Scope:    ActiveOwners,
+				Targets:  plan,
+				Policies: policies,
+				OneShot:  true,
+			}, dir, false)
+			if err != nil || len(loads) != 3 {
+				t.Fatalf("loads=%d (want 3), err=%v", len(loads), err)
+			}
+			if loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != unboundRootBatchSize || loads[2].TargetCount != 1 {
+				t.Fatalf("unexpected batch target counts: %d, %d, %d", loads[0].TargetCount, loads[1].TargetCount, loads[2].TargetCount)
+			}
+
+			completedASTs, completedTextBuffers := func() ([]weak.Pointer[ast.SourceFile], []weak.Pointer[byte]) {
+				astRefs := make([]weak.Pointer[ast.SourceFile], 0, unboundRootBatchSize*2)
+				textRefs := make([]weak.Pointer[byte], 0, unboundRootBatchSize*2)
+				for batchIdx := range 2 {
+					binding, loadErr := loads[batchIdx].Load()
+					if loadErr != nil || len(binding.Programs) != 1 {
+						t.Fatalf("batch %d load: %+v, err=%v", batchIdx, binding, loadErr)
+					}
+					sfs := binding.Programs[0].SourceFiles()
+					if len(sfs) != unboundRootBatchSize {
+						t.Fatalf("batch %d SourceFiles=%d, want %d", batchIdx, len(sfs), unboundRootBatchSize)
+					}
+					for _, sf := range sfs {
+						text := sf.Text()
+						if len(text) < bodySize {
+							t.Fatalf("unexpected source text length %d < %d", len(text), bodySize)
+						}
+						astRefs = append(astRefs, weak.Make(sf))
+						textRefs = append(textRefs, weak.Make(unsafe.StringData(text)))
+					}
+				}
+				return astRefs, textRefs
+			}()
+
+			// Before the 385th file's batch loads, all 384 completed ASTs and 64 KiB
+			// source-text buffers must be unreachable even while Session and loads[2] live.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				liveASTs := 0
+				for _, ref := range completedASTs {
+					if ref.Value() != nil {
+						liveASTs++
+					}
+				}
+				liveBuffers := 0
+				for _, ref := range completedTextBuffers {
+					if ref.Value() != nil {
+						liveBuffers++
+					}
+				}
+				if liveASTs == 0 && liveBuffers == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("completed source-only batches retained %d/%d ASTs and %d/%d 64 KiB source buffers before final batch loaded",
+						liveASTs, len(completedASTs), liveBuffers, len(completedTextBuffers))
+				}
+				runtime.GC()
+				runtime.Gosched()
+			}
+
+			finalBinding, err := loads[2].Load()
+			if err != nil || len(finalBinding.Programs) != 1 || len(finalBinding.Programs[0].SourceFiles()) != 1 {
+				t.Fatalf("final batch load: %+v, err=%v", finalBinding, err)
+			}
+			runtime.KeepAlive(session)
+			runtime.KeepAlive(loads)
+		})
+	}
+}
+
+func TestReusableSessionPreservesSourceVersionAcrossUnboundBatchThreshold(t *testing.T) {
+	const (
+		v1Text = "export const version = 'v1';\n"
+		v2Text = "export const version = 'v2';\n"
+	)
+	for _, targetCount := range []int{unboundRootBatchSize, unboundRootBatchSize + 1} {
+		t.Run(fmt.Sprintf("targets-%d", targetCount), func(t *testing.T) {
+			dir := tspath.NormalizePath(t.TempDir())
+			diskFiles := make(map[string]string, targetCount)
+			for i := range targetCount {
+				if i == 0 {
+					diskFiles["file_000.ts"] = v1Text
+					continue
+				}
+				diskFiles[fmt.Sprintf("file_%03d.ts", i)] = fmt.Sprintf("export const n%d = %d;\n", i, i)
+			}
+			writeProgramTestFiles(t, dir, diskFiles)
+
+			fsys := bundled.WrapFS(osvfs.FS())
+			targets := make([]target.File, 0, targetCount)
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, targetCount)
+			for i := range targetCount {
+				file := testLintTarget(fsys, dir, tspath.ResolvePath(dir, fmt.Sprintf("file_%03d.ts", i)))
+				targets = append(targets, file)
+				policies[file] = rslintconfig.ProjectPolicy{}
+			}
+			plan := target.Plan{Files: targets}
+			editedPath := targets[0].Path
+			request := ProjectBuildRequest{
+				Scope:    ActiveOwners,
+				Targets:  plan,
+				Policies: policies,
+			}
+
+			session := NewSession(fsys)
+			loads, err := session.PlanLoads(request, dir, false)
+			if err != nil {
+				t.Fatalf("PlanLoads: %v", err)
+			}
+			var initialPrograms []*lintprogram.Program
+			if targetCount <= unboundRootBatchSize {
+				if len(loads) != 0 {
+					t.Fatalf("expected whole-binding fallback for %d targets, got %d loads", targetCount, len(loads))
+				}
+				set, buildErr := session.BuildProjects(request)
+				if buildErr != nil {
+					t.Fatalf("BuildProjects: %v", buildErr)
+				}
+				binding, loadErr := session.LoadCLI(set, plan, dir, false)
+				if loadErr != nil {
+					t.Fatalf("LoadCLI: %v", loadErr)
+				}
+				session.ReleaseBuildCache()
+				initialPrograms = binding.Programs
+			} else {
+				if len(loads) != 2 {
+					t.Fatalf("expected 2 streamed batches for %d targets, got %d loads", targetCount, len(loads))
+				}
+				for idx, load := range loads {
+					binding, loadErr := load.Load()
+					if loadErr != nil {
+						t.Fatalf("batch %d Load: %v", idx, loadErr)
+					}
+					initialPrograms = append(initialPrograms, binding.Programs...)
+				}
+			}
+			if got := initialPrograms[0].GetSourceFile(editedPath).Text(); got != v1Text {
+				t.Fatalf("initial load read %q, want %q", got, v1Text)
+			}
+
+			// Mutate disk while original Programs are still alive and before any
+			// call to InvalidateSourceSnapshots. Same-session rebuilds must read v1
+			// regardless of whether targetCount crossed unboundRootBatchSize.
+			if err := os.WriteFile(editedPath, []byte(v2Text), 0o644); err != nil {
+				t.Fatalf("overwrite %q: %v", editedPath, err)
+			}
+			rebuiltSet, err := session.BuildProjects(request)
+			if err != nil {
+				t.Fatalf("same-session BuildProjects: %v", err)
+			}
+			rebuiltBinding, err := session.LoadCLI(rebuiltSet, plan, dir, false)
+			if err != nil {
+				t.Fatalf("same-session LoadCLI: %v", err)
+			}
+			session.ReleaseBuildCache()
+			if got := rebuiltBinding.Programs[0].GetSourceFile(editedPath).Text(); got != v1Text {
+				t.Fatalf("same-session rebuild for %d targets read %q before InvalidateSourceSnapshots, want %q",
+					targetCount, got, v1Text)
+			}
+
+			// Explicit invalidation begins the next source generation and reads v2.
+			session.InvalidateSourceSnapshots()
+			refreshedSet, err := session.BuildProjects(request)
+			if err != nil {
+				t.Fatalf("post-invalidation BuildProjects: %v", err)
+			}
+			refreshedBinding, err := session.LoadCLI(refreshedSet, plan, dir, false)
+			if err != nil {
+				t.Fatalf("post-invalidation LoadCLI: %v", err)
+			}
+			if got := refreshedBinding.Programs[0].GetSourceFile(editedPath).Text(); got != v2Text {
+				t.Fatalf("post-invalidation rebuild for %d targets read %q, want %q", targetCount, got, v2Text)
+			}
+			runtime.KeepAlive(initialPrograms)
+		})
+	}
+}
+
+func TestPlanLoadsCompletionPreservesSessionSnapshotsForReuse(t *testing.T) {
+	const (
+		originalA = "export const a: number = 1;\n"
+		editedA   = "export const a: number = 2;\n"
+		originalB = "export const b: number = 10;\n"
+	)
+	dir := tspath.NormalizePath(t.TempDir())
+	pathA := tspath.ResolvePath(dir, "a.ts")
+	pathB := tspath.ResolvePath(dir, "b.ts")
+	writeProgramTestFiles(t, dir, map[string]string{
+		"a.json": `{"files":["a.ts"],"compilerOptions":{"noLib":true}}`,
+		"b.json": `{"files":["b.ts"],"compilerOptions":{"noLib":true}}`,
+		"a.ts":   originalA,
+		"b.ts":   originalB,
+	})
+	fsys := bundled.WrapFS(osvfs.FS())
+	config := rslintconfig.RslintConfig{{
+		Files: []string{"**/*.ts"},
+		LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{
+				Project: rslintconfig.ProjectPaths{"a.json", "b.json"},
+			},
+		},
+	}}
+	configs := map[string]rslintconfig.RslintConfig{dir: config}
+	plan, err := target.Resolve(withGitPolicyForTest(target.Request{
+		Config:          config,
+		ConfigDirectory: dir,
+		FS:              fsys,
+		Files:           rslintconfig.ResolveFileIdentities([]string{pathA, pathB}, fsys),
+	}))
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	decl := &rslintconfig.ProjectDeclaration{
+		Patterns:      rslintconfig.ProjectPaths{"a.json", "b.json"},
+		BaseDirectory: dir,
+	}
+	policies := map[target.File]rslintconfig.ProjectPolicy{
+		plan.Files[0]: {ExplicitProject: decl},
+		plan.Files[1]: {ExplicitProject: decl},
+	}
+	request := ProjectBuildRequest{
+		Configs:  configs,
+		Targets:  plan,
+		Policies: policies,
+		Scope:    ActiveOwners,
+	}
+
+	for _, serialPlan := range []bool{false, true} {
+		t.Run(fmt.Sprintf("serialPlan=%t", serialPlan), func(t *testing.T) {
+			if err := os.WriteFile(pathA, []byte(originalA), 0o644); err != nil {
+				t.Fatalf("reset a.ts: %v", err)
+			}
+			session := NewSession(fsys)
+			planReq := request
+			planReq.SingleThreaded = serialPlan
+			loads, err := session.PlanLoads(planReq, dir, false)
+			if err != nil || len(loads) != 2 {
+				t.Fatalf("PlanLoads loads=%d (want 2), err=%v", len(loads), err)
+			}
+			for i, load := range loads {
+				if _, loadErr := load.Load(); loadErr != nil {
+					t.Fatalf("load %d: %v", i, loadErr)
+				}
+			}
+
+			// Edit a.ts on disk after both planned loads have completed. Rebuilding
+			// on the same Session ( via BuildProjects or a second PlanLoads ) without
+			// InvalidateSourceSnapshots must still observe originalA.
+			if err := os.WriteFile(pathA, []byte(editedA), 0o644); err != nil {
+				t.Fatalf("overwrite a.ts: %v", err)
+			}
+			rebuilt, err := session.BuildProjects(request)
+			if err != nil || rebuilt.Len() != 2 {
+				t.Fatalf("BuildProjects reuse len=%d (want 2), err=%v", rebuilt.Len(), err)
+			}
+			if got := rebuilt.Programs()[0].GetSourceFile(pathA).Text(); got != originalA {
+				t.Fatalf("reused Session BuildProjects observed disk edit without InvalidateSourceSnapshots: got %q, want %q", got, originalA)
+			}
+			session.ReleaseBuildCache()
+
+			secondLoads, err := session.PlanLoads(request, dir, false)
+			if err != nil || len(secondLoads) != 2 {
+				t.Fatalf("second PlanLoads loads=%d (want 2), err=%v", len(secondLoads), err)
+			}
+			firstReusedBinding, err := secondLoads[0].Load()
+			if err != nil {
+				t.Fatalf("second PlanLoads load 0: %v", err)
+			}
+			if _, err := secondLoads[1].Load(); err != nil {
+				t.Fatalf("second PlanLoads load 1: %v", err)
+			}
+			if got := firstReusedBinding.Programs[0].GetSourceFile(pathA).Text(); got != originalA {
+				t.Fatalf("reused Session PlanLoads observed disk edit without InvalidateSourceSnapshots: got %q, want %q", got, originalA)
+			}
+
+			// Explicit invalidation begins the next source generation and reads editedA.
+			session.InvalidateSourceSnapshots()
+			refreshed, err := session.BuildProjects(request)
+			if err != nil || refreshed.Len() != 2 {
+				t.Fatalf("BuildProjects after InvalidateSourceSnapshots len=%d (want 2), err=%v", refreshed.Len(), err)
+			}
+			if got := refreshed.Programs()[0].GetSourceFile(pathA).Text(); got != editedA {
+				t.Fatalf("Session after InvalidateSourceSnapshots did not read disk edit: got %q, want %q", got, editedA)
+			}
+		})
+	}
+}
+
+type dirEntriesCountingFS struct {
+	vfs.FS
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (f *dirEntriesCountingFS) GetAccessibleEntries(path string) vfs.Entries {
+	normalized := tspath.NormalizePath(path)
+	f.mu.Lock()
+	if f.counts == nil {
+		f.counts = make(map[string]int)
+	}
+	f.counts[normalized]++
+	f.mu.Unlock()
+	return f.FS.GetAccessibleEntries(path)
+}
+
+func (f *dirEntriesCountingFS) ReadSourceBOM(path string) (bool, error) {
+	return utils.ReadSourceBOM(f.FS, path)
+}
+
+func (f *dirEntriesCountingFS) count(path string) int {
+	normalized := tspath.NormalizePath(path)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.counts[normalized]
+}
+
+func TestSingleProjectFallbackDoesNotRepeatDirectoryListing(t *testing.T) {
+	const fileCount = unboundRootBatchSize + 1
+	dir := tspath.NormalizePath(t.TempDir())
+	diskFiles := map[string]string{
+		"tsconfig.json": `{"include":["src"],"compilerOptions":{"noLib":true}}`,
+	}
+	for i := range fileCount {
+		diskFiles[fmt.Sprintf("src/file_%03d.ts", i)] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+	}
+	writeProgramTestFiles(t, dir, diskFiles)
+	srcDir := tspath.ResolvePath(dir, "src")
+
+	for _, scope := range []ProjectScope{Targeted, ActiveOwners, AllDeclared} {
+		t.Run(fmt.Sprintf("scope-%d", scope), func(t *testing.T) {
+			countingFS := &dirEntriesCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+			targets := make([]target.File, 0, fileCount)
+			for i := range fileCount {
+				targets = append(targets, testLintTarget(countingFS, dir, tspath.ResolvePath(srcDir, fmt.Sprintf("file_%03d.ts", i))))
+			}
+			decl := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"tsconfig.json"},
+				BaseDirectory: dir,
+			}
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, len(targets))
+			for _, file := range targets {
+				policies[file] = rslintconfig.ProjectPolicy{ExplicitProject: decl}
+			}
+			plan := target.Plan{Files: targets}
+			frozenFS, err := WithFrozenIO(countingFS, plan.PathSpaces(), plan.Files)
+			if err != nil {
+				t.Fatalf("WithFrozenIO: %v", err)
+			}
+			session := NewSession(frozenFS)
+			configs := map[string]rslintconfig.RslintConfig{
+				dir: projectConfig("./tsconfig.json"),
+			}
+			request := ProjectBuildRequest{
+				Configs:  configs,
+				Targets:  plan,
+				Policies: policies,
+				Scope:    scope,
+			}
+
+			planRequest := request
+			planRequest.OneShot = true
+			loads, err := session.PlanLoads(planRequest, dir, false)
+			if err != nil || len(loads) != 0 {
+				t.Fatalf("PlanLoads expected fallback (0 loads), got %d, err=%v", len(loads), err)
+			}
+			set, err := session.BuildProjects(request)
+			if err != nil || set.Len() != 1 {
+				t.Fatalf("BuildProjects len=%d (want 1), err=%v", set.Len(), err)
+			}
+			if session.plannedFallback != nil {
+				t.Fatal("plannedFallback remained on Session after BuildProjects consumed it")
+			}
+			binding, err := session.LoadCLI(set, plan, dir, false)
+			if err != nil || len(binding.Programs) != 1 || len(binding.TargetsByProgram[0]) != fileCount {
+				t.Fatalf("LoadCLI programs=%d targets=%v err=%v", len(binding.Programs), len(binding.TargetsByProgram), err)
+			}
+			if got := countingFS.count(srcDir); got != 1 {
+				t.Fatalf("GetAccessibleEntries(%q) called %d times, want 1", srcDir, got)
+			}
+		})
+	}
+
+	t.Run("all-declared-with-non-target-roots-and-gap-target", func(t *testing.T) {
+		extraDir := tspath.NormalizePath(t.TempDir())
+		extraFiles := map[string]string{
+			"tsconfig.json":    `{"include":["src"],"compilerOptions":{"noLib":true}}`,
+			"src/ignored_a.ts": "export const ia = 1;\n",
+			"src/ignored_b.ts": "export const ib = 2;\n",
+			"outside_gap.ts":   "export const gap = 3;\n",
+		}
+		for i := range fileCount {
+			extraFiles[fmt.Sprintf("src/file_%03d.ts", i)] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+		}
+		writeProgramTestFiles(t, extraDir, extraFiles)
+		extraSrc := tspath.ResolvePath(extraDir, "src")
+
+		runPass := func(withPlanLoads bool) int {
+			countingFS := &dirEntriesCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+			targets := make([]target.File, 0, fileCount+1)
+			for i := range fileCount {
+				targets = append(targets, testLintTarget(countingFS, extraDir, tspath.ResolvePath(extraSrc, fmt.Sprintf("file_%03d.ts", i))))
+			}
+			targets = append(targets, testLintTarget(countingFS, extraDir, tspath.ResolvePath(extraDir, "outside_gap.ts")))
+			decl := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"tsconfig.json"},
+				BaseDirectory: extraDir,
+			}
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, len(targets))
+			for _, file := range targets {
+				policies[file] = rslintconfig.ProjectPolicy{ExplicitProject: decl}
+			}
+			plan := target.Plan{Files: targets}
+			frozenFS, err := WithFrozenIO(countingFS, plan.PathSpaces(), plan.Files)
+			if err != nil {
+				t.Fatalf("WithFrozenIO: %v", err)
+			}
+			session := NewSession(frozenFS)
+			request := ProjectBuildRequest{
+				Configs:  map[string]rslintconfig.RslintConfig{extraDir: projectConfig("./tsconfig.json")},
+				Targets:  plan,
+				Policies: policies,
+				Scope:    AllDeclared,
+			}
+			if withPlanLoads {
+				loads, err := session.PlanLoads(request, extraDir, false)
+				if err != nil || len(loads) != 0 {
+					t.Fatalf("PlanLoads expected fallback, got %d, err=%v", len(loads), err)
+				}
+			}
+			set, err := session.BuildProjects(request)
+			if err != nil || set.Len() != 1 {
+				t.Fatalf("BuildProjects len=%d, err=%v", set.Len(), err)
+			}
+			binding, err := session.LoadCLI(set, plan, extraDir, false)
+			if err != nil || len(binding.Programs) != 2 {
+				t.Fatalf("LoadCLI programs=%d (want 2: 1 project + 1 gap), err=%v", len(binding.Programs), err)
+			}
+			return countingFS.count(extraSrc)
+		}
+
+		baseline := runPass(false)
+		withPlanner := runPass(true)
+		if withPlanner != baseline {
+			t.Fatalf("PlanLoads+BuildProjects+LoadCLI listed %q %d times, want baseline %d", extraSrc, withPlanner, baseline)
+		}
+	})
+}
+
+func TestPlannedProjectFallbackInvalidationAndMultiProjectFallbacks(t *testing.T) {
+	t.Run("fallback-invalidates-on-mutated-configs-or-policies", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"a.json": `{"files":["a.ts"],"compilerOptions":{"noLib":true}}`,
+			"b.json": `{"files":["b.ts"],"compilerOptions":{"noLib":true}}`,
+			"a.ts":   "export const a = 1;\n",
+			"b.ts":   "export const b = 2;\n",
+		})
+		fsys := bundled.WrapFS(osvfs.FS())
+
+		// 1. In-place Configs mutation in AllDeclared discards stale fallback.
+		session := NewSession(fsys)
+		configs := map[string]rslintconfig.RslintConfig{dir: projectConfig("./a.json")}
+		req := ProjectBuildRequest{Configs: configs, Scope: AllDeclared}
+		if loads, err := session.PlanLoads(req, dir, false); err != nil || len(loads) != 0 {
+			t.Fatalf("PlanLoads loads=%d err=%v", len(loads), err)
+		}
+		configs[dir][0].LanguageOptions.ParserOptions.Project[0] = "./b.json"
+		set, err := session.BuildProjects(req)
+		if err != nil || set.Len() != 1 {
+			t.Fatalf("BuildProjects len=%d err=%v", set.Len(), err)
+		}
+		if got, want := set.Programs()[0].Options().ConfigFilePath, tspath.ResolvePath(dir, "b.json"); got != want {
+			t.Fatalf("in-place Configs mutation reused stale fallback: got %q, want %q", got, want)
+		}
+
+		// 2. In-place ExplicitProject.Patterns mutation in Policies discards stale fallback.
+		targetA := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "a.ts"))
+		targetB := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "b.ts"))
+		decl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"a.json"},
+			BaseDirectory: dir,
+		}
+		policies := map[target.File]rslintconfig.ProjectPolicy{
+			targetA: {ExplicitProject: decl},
+			targetB: {ExplicitProject: decl},
+		}
+		targetReq := ProjectBuildRequest{
+			Targets:  target.Plan{Files: []target.File{targetA, targetB}},
+			Policies: policies,
+			Scope:    ActiveOwners,
+		}
+		session2 := NewSession(fsys)
+		if loads, err := session2.PlanLoads(targetReq, dir, false); err != nil || len(loads) != 0 {
+			t.Fatalf("PlanLoads loads=%d err=%v", len(loads), err)
+		}
+		decl.Patterns[0] = "b.json"
+		set2, err := session2.BuildProjects(targetReq)
+		if err != nil || set2.Len() != 1 {
+			t.Fatalf("BuildProjects after pattern mutation len=%d err=%v", set2.Len(), err)
+		}
+		if got, want := set2.Programs()[0].Options().ConfigFilePath, tspath.ResolvePath(dir, "b.json"); got != want {
+			t.Fatalf("in-place ExplicitProject.Patterns mutation reused stale fallback: got %q, want %q", got, want)
+		}
+
+		// 3. 256 targets sharing 1 ProjectDeclaration with 32 patterns validate
+		// the shared declaration pair once while still catching pattern mutation
+		// and single-target declaration replacement.
+		const (
+			sharedTargetCount = 256
+			patternCount      = 32
+		)
+		sharedTargets := make([]target.File, sharedTargetCount)
+		for i := range sharedTargetCount {
+			p := tspath.ResolvePath(dir, fmt.Sprintf("virtual_%03d.ts", i))
+			sharedTargets[i] = target.File{Path: p, CanonicalPath: p, ConfigDirectory: dir}
+		}
+		patterns := make(rslintconfig.ProjectPaths, patternCount)
+		for i := range patternCount {
+			patterns[i] = fmt.Sprintf("p_%02d.json", i)
+		}
+		patterns[0] = "a.json"
+		sharedDecl := &rslintconfig.ProjectDeclaration{
+			Patterns:      patterns,
+			BaseDirectory: dir,
+		}
+		sharedPolicies := make(map[target.File]rslintconfig.ProjectPolicy, sharedTargetCount)
+		for _, tf := range sharedTargets {
+			sharedPolicies[tf] = rslintconfig.ProjectPolicy{ExplicitProject: sharedDecl}
+		}
+		sharedReq := ProjectBuildRequest{
+			Targets:  target.Plan{Files: sharedTargets},
+			Policies: sharedPolicies,
+			Scope:    ActiveOwners,
+		}
+		session3 := NewSession(fsys)
+		session3.storePlannedFallback(sharedReq, projectPlan{}, nil, false, nil, nil, nil)
+		if session3.plannedFallback == nil || !session3.plannedFallback.matches(sharedReq) {
+			t.Fatal("expected fallback.matches to succeed for 256 targets sharing 1 declaration")
+		}
+		// Replacing only the last target's declaration pointer with distinct patterns must fail.
+		otherPatterns := slices.Clone(patterns)
+		otherPatterns[patternCount-1] = "b.json"
+		sharedPolicies[sharedTargets[sharedTargetCount-1]] = rslintconfig.ProjectPolicy{
+			ExplicitProject: &rslintconfig.ProjectDeclaration{
+				Patterns:      otherPatterns,
+				BaseDirectory: dir,
+			},
+		}
+		if session3.plannedFallback.matches(sharedReq) {
+			t.Fatal("expected fallback.matches to reject replacement declaration on last target")
+		}
+		sharedPolicies[sharedTargets[sharedTargetCount-1]] = rslintconfig.ProjectPolicy{ExplicitProject: sharedDecl}
+		// Mutating the shared declaration's last pattern in place must also fail.
+		sharedDecl.Patterns[patternCount-1] = "b.json"
+		if session3.plannedFallback.matches(sharedReq) {
+			t.Fatal("expected fallback.matches to reject in-place mutation of shared declaration patterns")
+		}
+	})
+
+	t.Run("site-3-rejected-js-root-fallback-on-same-session", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"a.json":     `{"files":["legacy.js","ts_only.ts"],"compilerOptions":{"allowJs":false,"noLib":true}}`,
+			"b.json":     `{"files":["legacy.js"],"compilerOptions":{"allowJs":true,"checkJs":false,"noEmit":true,"noLib":true}}`,
+			"legacy.js":  "export const legacy = 1;\n",
+			"ts_only.ts": "export const typed = 2;\n",
+		})
+		countingFS := &dirEntriesCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+		jsTarget := testLintTarget(countingFS, dir, tspath.ResolvePath(dir, "legacy.js"))
+		tsTarget := testLintTarget(countingFS, dir, tspath.ResolvePath(dir, "ts_only.ts"))
+		decl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"a.json", "b.json"},
+			BaseDirectory: dir,
+		}
+		plan := target.Plan{Files: []target.File{jsTarget, tsTarget}}
+		request := ProjectBuildRequest{
+			Targets: plan,
+			Policies: map[target.File]rslintconfig.ProjectPolicy{
+				jsTarget: {ExplicitProject: decl},
+				tsTarget: {ExplicitProject: decl},
+			},
+			Scope: ActiveOwners,
+		}
+		session := NewSession(countingFS)
+		loads, err := session.PlanLoads(request, dir, false)
+		if err != nil || len(loads) != 0 {
+			t.Fatalf("expected Site 3 fallback for rejected .js root, got loads=%d err=%v", len(loads), err)
+		}
+		set, err := session.BuildProjects(request)
+		if err != nil || set.Len() != 2 {
+			t.Fatalf("BuildProjects len=%d (want 2), err=%v", set.Len(), err)
+		}
+		binding, err := session.LoadCLI(set, plan, dir, false)
+		if err != nil || len(binding.Programs) != 2 {
+			t.Fatalf("LoadCLI programs=%d err=%v", len(binding.Programs), err)
+		}
+		if !slices.Equal(binding.TargetsByProgram[0], []string{tsTarget.Path}) ||
+			!slices.Equal(binding.TargetsByProgram[1], []string{jsTarget.Path}) {
+			t.Fatalf("rejected .js root fallback binding changed: %v", binding.TargetsByProgram)
+		}
+	})
+
+	t.Run("site-4-unreadable-root-fallback-on-same-session", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		missingPath := tspath.ResolvePath(dir, "missing.ts")
+		writeProgramTestFiles(t, dir, map[string]string{
+			"a.json":     `{"files":["missing.ts"],"compilerOptions":{"noLib":true}}`,
+			"b.json":     `{"files":["present.ts"],"compilerOptions":{"noLib":true}}`,
+			"missing.ts": "export const gone = 1;\n",
+			"present.ts": "export const here = 2;\n",
+		})
+		fsys := bundled.WrapFS(osvfs.FS())
+		missingTarget := testLintTarget(fsys, dir, missingPath)
+		presentTarget := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "present.ts"))
+		if err := os.Remove(missingPath); err != nil {
+			t.Fatalf("remove missing.ts: %v", err)
+		}
+		decl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"a.json", "b.json"},
+			BaseDirectory: dir,
+		}
+		plan := target.Plan{Files: []target.File{missingTarget, presentTarget}}
+		request := ProjectBuildRequest{
+			Targets: plan,
+			Policies: map[target.File]rslintconfig.ProjectPolicy{
+				missingTarget: {ExplicitProject: decl},
+				presentTarget: {ExplicitProject: decl},
+			},
+			Scope: ActiveOwners,
+		}
+
+		baselineSession := NewSession(fsys)
+		_, baselineErr := baselineSession.BuildProjects(request)
+
+		plannedSession := NewSession(fsys)
+		loads, planErr := plannedSession.PlanLoads(request, dir, false)
+		if planErr != nil || len(loads) != 0 {
+			t.Fatalf("expected Site 4 fallback on unreadable root, got loads=%d err=%v", len(loads), planErr)
+		}
+		_, fallbackErr := plannedSession.BuildProjects(request)
+		if (baselineErr == nil) != (fallbackErr == nil) ||
+			(baselineErr != nil && fallbackErr.Error() != baselineErr.Error()) {
+			t.Fatalf("Site 4 fallback error mismatch: got %v, want %v", fallbackErr, baselineErr)
+		}
+	})
+}
+
+func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t *testing.T) {
+	const middleCount = unboundRootBatchSize + 1 // total source-only targets = 195
+	dir := tspath.NormalizePath(t.TempDir())
+	diskFiles := map[string]string{
+		"a.json":        `{"files":["proj_a.ts"],"compilerOptions":{"noLib":true}}`,
+		"b.json":        `{"files":["proj_b.ts"],"compilerOptions":{"noLib":true}}`,
+		"proj_a.ts":     "export const a = 1;\n",
+		"proj_b.ts":     "export const b = 2;\n",
+		"a_importer.ts": "import { present, missing } from './z_exporter';\nexport const pair = [present, missing];\n",
+		"z_exporter.ts": "export const present = 1;\n",
+	}
+	filePaths := make([]string, 0, middleCount+2)
+	importerPath := tspath.ResolvePath(dir, "a_importer.ts")
+	filePaths = append(filePaths, importerPath)
+	for i := 1; i <= middleCount; i++ {
+		name := fmt.Sprintf("m_%03d.ts", i)
+		diskFiles[name] = fmt.Sprintf("export const m%d = %d;\n", i, i)
+		filePaths = append(filePaths, tspath.ResolvePath(dir, name))
+	}
+	exporterPath := tspath.ResolvePath(dir, "z_exporter.ts")
+	filePaths = append(filePaths, exporterPath)
+	writeProgramTestFiles(t, dir, diskFiles)
+
+	fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	catalog := rules.All()
+	// Enable import/named ONLY on a_importer.ts; all other 194 source-only files
+	// (including z_exporter.ts beyond the 192-file boundary) do not enable it.
+	baseConfig := rslintconfig.RslintConfig{
+		{
+			Files:   []string{"**/*.ts"},
+			Plugins: []string{"import"},
+			Rules: rslintconfig.Rules{
+				"no-debugger":  "error",
+				"import/named": "off",
+			},
+		},
+		{
+			Files:   []string{"a_importer.ts"},
+			Plugins: []string{"import"},
+			Rules: rslintconfig.Rules{
+				"import/named": "error",
+			},
+		},
+	}
+	configs := map[string]rslintconfig.RslintConfig{dir: baseConfig}
+
+	plan, err := target.Resolve(withGitPolicyForTest(target.Request{
+		Config:          baseConfig,
+		ConfigDirectory: dir,
+		FS:              fsys,
+		Files:           rslintconfig.ResolveFileIdentities(filePaths, fsys),
+	}))
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	resolver := configLint.NewResolver(configLint.ResolverOptions{
+		ConfigsByOwner:       configs,
+		DefaultRootDirectory: dir,
+		FS:                   fsys,
+		PathSpaces:           plan.PathSpaces(),
+		Catalog:              catalog,
+	})
+	policies, err := resolver.ProjectPolicies(plan.Files, false)
+	if err != nil {
+		t.Fatalf("ProjectPolicies: %v", err)
+	}
+	if !policies[plan.Files[0]].RequiresCrossFileAST {
+		t.Fatal("expected a_importer.ts policy to set RequiresCrossFileAST")
+	}
+	if policies[plan.Files[len(plan.Files)-1]].RequiresCrossFileAST {
+		t.Fatal("expected z_exporter.ts policy to have RequiresCrossFileAST == false")
+	}
+
+	assertMissingExportReported := func(t *testing.T, activeResolver *configLint.Resolver, session *Session, binding LoadResult) {
+		t.Helper()
+		mapped := activeResolver.WithSourceMappings(binding.LintTargetBySourcePath, session.FS(), true)
+		lintPlan, planErr := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			Programs:         binding.Programs,
+			TargetsByProgram: binding.TargetsByProgram,
+			GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+				return mapped.EnabledRulesForSourcePath(sf.FileName())
+			},
+		})
+		if planErr != nil {
+			t.Fatalf("PrepareLintPlan: %v", planErr)
+		}
+		var diags []rule.RuleDiagnostic
+		if _, lintErr := linter.RunLinter(linter.RunLinterOptions{
+			LintPlan: lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Report: func(d rule.RuleDiagnostic) {
+					diags = append(diags, d)
+				},
+			},
+		}); lintErr != nil {
+			t.Fatalf("RunLinter: %v", lintErr)
+		}
+		if len(diags) != 1 || diags[0].RuleName != "import/named" ||
+			!strings.Contains(diags[0].Message.Description, "missing") {
+			t.Fatalf("expected 1 import/named diagnostic for missing export on %q, got %+v", importerPath, diags)
+		}
+		if sf, ok := diags[0].SourceFile.(*ast.SourceFile); !ok || sf.FileName() != importerPath {
+			t.Fatalf("diagnostic SourceFile = %T (%v), want %q", diags[0].SourceFile, diags[0].SourceFile, importerPath)
+		}
+	}
+
+	// 1. Pure source-only (0 tsconfigs, 195 unbound targets): PlanLoads falls back
+	// to whole-binding LoadCLI and import/named inspects z_exporter.ts across all 195 files.
+	pureSession := NewSession(fsys)
+	pureReq := ProjectBuildRequest{
+		Configs:  configs,
+		Targets:  plan,
+		Policies: policies,
+		Scope:    ActiveOwners,
+	}
+	loads, err := pureSession.PlanLoads(pureReq, dir, false)
+	if err != nil || len(loads) != 0 {
+		t.Fatalf("PlanLoads unexpectedly partitioned unbound roots when importer enabled import/named: loads=%d err=%v", len(loads), err)
+	}
+	set, err := pureSession.BuildProjects(pureReq)
+	if err != nil {
+		t.Fatalf("BuildProjects: %v", err)
+	}
+	pureBinding, err := pureSession.LoadCLI(set, plan, dir, false)
+	if err != nil {
+		t.Fatalf("LoadCLI: %v", err)
+	}
+	assertMissingExportReported(t, resolver, pureSession, pureBinding)
+
+	// 2. Multi-project (2 tsconfigs + 195 unbound targets): PlanLoads emits 3 units
+	// where unit 2 keeps all 195 unbound files in one coherent Program.
+	mixedConfig := append(slices.Clone(baseConfig), rslintconfig.ConfigEntry{
+		Files: []string{"proj_*.ts"},
+		LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{
+				Project: rslintconfig.ProjectPaths{"a.json", "b.json"},
+			},
+		},
+	})
+	mixedConfigs := map[string]rslintconfig.RslintConfig{dir: mixedConfig}
+	mixedPaths := append([]string{
+		tspath.ResolvePath(dir, "proj_a.ts"),
+		tspath.ResolvePath(dir, "proj_b.ts"),
+	}, filePaths...)
+	mixedPlan, err := target.Resolve(withGitPolicyForTest(target.Request{
+		Config:          mixedConfig,
+		ConfigDirectory: dir,
+		FS:              fsys,
+		Files:           rslintconfig.ResolveFileIdentities(mixedPaths, fsys),
+	}))
+	if err != nil {
+		t.Fatalf("mixed target.Resolve: %v", err)
+	}
+	mixedResolver := configLint.NewResolver(configLint.ResolverOptions{
+		ConfigsByOwner:       mixedConfigs,
+		DefaultRootDirectory: dir,
+		FS:                   fsys,
+		PathSpaces:           mixedPlan.PathSpaces(),
+		Catalog:              catalog,
+	})
+	mixedPolicies, err := mixedResolver.ProjectPolicies(mixedPlan.Files, false)
+	if err != nil {
+		t.Fatalf("mixed ProjectPolicies: %v", err)
+	}
+	mixedSession := NewSession(fsys)
+	mixedLoads, err := mixedSession.PlanLoads(ProjectBuildRequest{
+		Configs:  mixedConfigs,
+		Targets:  mixedPlan,
+		Policies: mixedPolicies,
+		Scope:    ActiveOwners,
+	}, dir, false)
+	if err != nil || len(mixedLoads) != 3 || mixedLoads[2].TargetCount != len(filePaths) {
+		t.Fatalf("mixedLoads=%d (want 3 with %d unbound targets), err=%v", len(mixedLoads), len(filePaths), err)
+	}
+	unboundBinding, err := mixedLoads[2].Load()
+	if err != nil {
+		t.Fatalf("mixedLoads[2].Load: %v", err)
+	}
+	assertMissingExportReported(t, mixedResolver, mixedSession, unboundBinding)
 }
 
 func TestProgramLoadsRootFileCountAndSnapshotRelease(t *testing.T) {
