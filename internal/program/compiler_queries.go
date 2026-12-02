@@ -58,14 +58,19 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		}
 		c, release := pool.GetChecker(core.WithCheckerLifetime(ctx, core.CheckerLifetimeAPI), nil)
 		defer release()
-		if fromAPI := c.GetGlobalDiagnostics(); len(fromAPI) > 0 {
-			globals = slices.Concat(globals, fromAPI)
+		if c != nil {
+			if fromAPI := c.GetGlobalDiagnostics(); len(fromAPI) > 0 {
+				globals = slices.Concat(globals, fromAPI)
+			}
 		}
 		return compiler.SortAndDeduplicateDiagnostics(globals)
 	case SyntacticDiagnostics:
 		return b.raw.GetSyntacticDiagnostics(ctx, file)
 	case SemanticDiagnostics:
 		if file != nil && !b.ownsSourceFile(file) {
+			return nil
+		}
+		if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok && pool.CheckerCount() == 0 {
 			return nil
 		}
 		if unlock := b.isolatedDeclReadLock(); unlock != nil {
@@ -87,6 +92,9 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		// as project.CheckerPool acquire an exclusive checker inside
 		// GetDeclarationDiagnostics.
 		if file != nil && (file.IsDeclarationFile || !b.ownsSourceFile(file)) {
+			return nil
+		}
+		if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok && pool.CheckerCount() == 0 {
 			return nil
 		}
 		if unlock := b.isolatedDeclWriteLock(); unlock != nil {

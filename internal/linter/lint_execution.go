@@ -221,6 +221,11 @@ func estimateProgramLintShards(plan *programLintPlan, maxWorkers int) int {
 // programCheckerHint reads immutable options without creating or locking a
 // checker. The pool's default shape is a scheduling hint, not a contract.
 func programCheckerHint(source *program.Program) int {
+	if source.HasReclaimableCheckerPool() {
+		if hint := source.ConfiguredCheckerCount(); hint > 0 {
+			return hint
+		}
+	}
 	checkers := 4
 	if configured := source.Options().Checkers; configured != nil {
 		checkers = max(1, *configured)

@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
@@ -28,9 +29,10 @@ type targetedProjectSlot struct {
 	rootFilesOnce sync.Once
 	rootFiles     *lintprogram.RootFileIndex
 
-	buildOnce sync.Once
-	program   *compiler.Program
-	buildErr  error
+	reclaimableTargetsPlusOne atomic.Int32
+	buildOnce                 sync.Once
+	program                   *compiler.Program
+	buildErr                  error
 
 	lookupOnce sync.Once
 	lookupMu   sync.Mutex
@@ -123,15 +125,28 @@ func (c *buildContext) createProjectProgramFromParsedConfig(
 	config *tsoptions.ParsedCommandLine,
 	sourceReferences bool,
 ) (*compiler.Program, error) {
-	if sourceReferences {
-		return utils.CreateProgramFromParsedConfigLenientWithProjectReferences(
-			singleThreaded, config, c.newCompilerHostWithCache(cwd),
-		)
-	}
-	return utils.CreateProgramFromParsedConfigLenient(
+	return c.createProjectProgramFromParsedConfigWithPool(
+		singleThreaded,
+		cwd,
+		config,
+		sourceReferences,
+		nil,
+	)
+}
+
+func (c *buildContext) createProjectProgramFromParsedConfigWithPool(
+	singleThreaded bool,
+	cwd string,
+	config *tsoptions.ParsedCommandLine,
+	sourceReferences bool,
+	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
+) (*compiler.Program, error) {
+	return utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		singleThreaded,
 		config,
 		c.newCompilerHostWithCache(cwd),
+		sourceReferences,
+		createCheckerPool,
 	)
 }
 
@@ -178,11 +193,16 @@ func (execution *targetedProjectExecution) build(index int) error {
 			slot.buildErr = err
 			return
 		}
-		slot.program, slot.buildErr = execution.session.context.createProjectProgramFromParsedConfig(
+		var poolFactory func(*compiler.Program) compiler.CheckerPool
+		if targetsPlusOne := slot.reclaimableTargetsPlusOne.Load(); targetsPlusOne > 0 {
+			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(int(targetsPlusOne - 1))
+		}
+		slot.program, slot.buildErr = execution.session.context.createProjectProgramFromParsedConfigWithPool(
 			execution.singleThreaded,
 			spec.programCwd,
 			parsed.config,
 			spec.sourceReferences,
+			poolFactory,
 		)
 	})
 	if slot.buildErr != nil {
@@ -426,10 +446,24 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 		return ProjectSet{targetProjects: plan.targetProjects}, nil
 	}
 
+	oneShot := (request.OneShot || (fallback != nil && fallback.oneShot)) && request.Scope != AllDeclared
 	directBuilds := newTargetedProjectBuildQueue(execution)
 	if fallback != nil && fallback.execution != nil && fallback.hasOwners {
 		groups = fallback.groups
 		directProjectByTarget = fallback.rootOwners
+		if oneShot {
+			counts := make([]int32, len(execution.slots))
+			for _, projectIndex := range directProjectByTarget {
+				if projectIndex >= 0 && projectIndex < len(counts) {
+					counts[projectIndex]++
+				}
+			}
+			for projectIndex, count := range counts {
+				if count > 0 {
+					execution.slots[projectIndex].reclaimableTargetsPlusOne.Store(count + 1)
+				}
+			}
+		}
 		for _, projectIndex := range directProjectByTarget {
 			if projectIndex >= 0 {
 				if err := directBuilds.enqueue(projectIndex); err != nil {
@@ -443,6 +477,21 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 		groups = groupTargetsByProjects(targetPlan.Files, plan.targetProjects, func(owner string) []int {
 			return orderedProjectIndexesForConfig(plan, owner)
 		})
+		if oneShot {
+			counts := make([]int32, len(execution.slots))
+			for _, group := range groups {
+				for _, projectIndex := range group.projectIndexes {
+					if projectIndex >= 0 && projectIndex < len(counts) {
+						counts[projectIndex] += int32(len(group.targetIndexes))
+					}
+				}
+			}
+			for projectIndex, count := range counts {
+				if count > 0 {
+					execution.slots[projectIndex].reclaimableTargetsPlusOne.Store(count + 1)
+				}
+			}
+		}
 		var err error
 		directProjectByTarget, err = execution.selectRootOwners(targetPlan.Files, request.Scope, groups, directBuilds.enqueue)
 		directBuilds.wait()

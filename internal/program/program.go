@@ -66,6 +66,10 @@ type typeBackend interface {
 	typeCheckerForFile(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func())
 	typeCheckerForFileExclusive(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func())
 	noEmitDiagnostics(ctx context.Context) []*ast.Diagnostic
+	hasReclaimableCheckerPool() bool
+	configuredCheckerCount() int
+	shrinkCheckersAfterNative(anchor *ast.SourceFile)
+	disposeCheckersAfterNative()
 }
 
 type compilerBackend struct {
@@ -303,6 +307,39 @@ func (p *Program) TypeCheckerForFileExclusive(ctx context.Context, file *ast.Sou
 		return nil, func() {}
 	}
 	return p.types.typeCheckerForFileExclusive(ctx, file)
+}
+
+// HasReclaimableCheckerPool reports whether p owns a one-shot reclaimable
+// checker pool whose planned size and post-native shrinking may drive pipeline
+// scheduling.
+func (p *Program) HasReclaimableCheckerPool() bool {
+	return p.IsValid() && p.types != nil && p.types.hasReclaimableCheckerPool()
+}
+
+// ConfiguredCheckerCount returns the active or planned checker-pool size for p
+// without eagerly instantiating checkers.
+func (p *Program) ConfiguredCheckerCount() int {
+	if !p.IsValid() || p.types == nil {
+		return 0
+	}
+	return p.types.configuredCheckerCount()
+}
+
+// ShrinkCheckersAfterNative retains only anchor's checker when p uses a
+// reclaimable one-shot checker pool, releasing extra checker instances for GC
+// before single-anchor plugin type-service sessions execute.
+func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) {
+	if p.IsValid() && p.types != nil {
+		p.types.shrinkCheckersAfterNative(anchor)
+	}
+}
+
+// DisposeCheckersAfterNative releases all checker instances when p uses a
+// reclaimable one-shot checker pool and no typed plugin sessions remain.
+func (p *Program) DisposeCheckersAfterNative() {
+	if p.IsValid() && p.types != nil {
+		p.types.disposeCheckersAfterNative()
+	}
 }
 
 // NoEmitDiagnostics returns program-wide type diagnostics when this source
@@ -660,6 +697,32 @@ func (b *compilerBackend) typeCheckerForFileExclusive(ctx context.Context, file 
 }
 func (b *compilerBackend) noEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
 	return collectNoEmitDiagnostics(ctx, b)
+}
+func (b *compilerBackend) hasReclaimableCheckerPool() bool {
+	_, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)
+	return ok
+}
+func (b *compilerBackend) configuredCheckerCount() int {
+	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+		return pool.CheckerCount()
+	}
+	if b.raw.SingleThreaded() {
+		return 1
+	}
+	if configured := b.raw.Options().Checkers; configured != nil {
+		return max(1, *configured)
+	}
+	return defaultMaxCheckers
+}
+func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) {
+	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+		pool.ShrinkToAnchor(anchor)
+	}
+}
+func (b *compilerBackend) disposeCheckersAfterNative() {
+	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+		pool.DisposeCheckers()
+	}
 }
 
 func (s *parsedBackend) sourceFiles() []*ast.SourceFile { return s.files }

@@ -28,6 +28,7 @@ const unboundRootBatchSize = 192
 type ProgramLoad struct {
 	TargetCount   int
 	RootFileCount int
+	CheckerCount  int
 	ThinRoot      bool
 	Options       *core.CompilerOptions
 	Load          func() (LoadResult, error)
@@ -294,10 +295,23 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			}
 			rootFileCount = estimatedConfiguredRootCount(owner, parsed, execution.slots, specIndexByConfigPath, useCaseSensitive)
 		}
+		var plannedCheckers int
+		var poolFactory func(*compiler.Program) compiler.CheckerPool
+		if request.OneShot && request.Scope != AllDeclared {
+			plannedCheckers = lintprogram.PlannedCheckerCount(
+				request.SingleThreaded,
+				false,
+				len(files),
+				rootFileCount,
+				parsed.CompilerOptions(),
+			)
+			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(len(files))
+		}
 		var released atomic.Bool
 		loads = append(loads, ProgramLoad{
 			TargetCount:   len(files),
 			RootFileCount: rootFileCount,
+			CheckerCount:  plannedCheckers,
 			ThinRoot:      thinRoot,
 			Options:       parsed.CompilerOptions(),
 			Load: func() (LoadResult, error) {
@@ -306,11 +320,12 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 						releaseWhenComplete()
 					}
 				}()
-				cp, err := s.context.createProjectProgramFromParsedConfig(
+				cp, err := s.context.createProjectProgramFromParsedConfigWithPool(
 					request.SingleThreaded,
 					spec.programCwd,
 					parsed,
 					spec.sourceReferences,
+					poolFactory,
 				)
 				if err != nil {
 					return LoadResult{}, fmt.Errorf("create TypeScript Program from %q: %w", spec.tsconfigPath, err)
@@ -365,6 +380,7 @@ type plannedProjectFallback struct {
 	scope            ProjectScope
 	singleThreaded   bool
 	skipLintBinding  bool
+	oneShot          bool
 	declaredProjects rslintconfig.DeclaredProjectsSnapshot
 	targets          []target.File
 	policies         []plannedTargetPolicy
@@ -481,6 +497,7 @@ func (s *Session) storePlannedFallback(
 		scope:                   request.Scope,
 		singleThreaded:          request.SingleThreaded,
 		skipLintBinding:         request.SkipLintBinding,
+		oneShot:                 request.OneShot,
 		declaredProjects:        declaredProjects,
 		targets:                 slices.Clone(request.Targets.Files),
 		policies:                policies,

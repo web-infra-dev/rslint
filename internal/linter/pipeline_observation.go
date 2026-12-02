@@ -42,6 +42,8 @@ type preparedObservation struct {
 	targetSyntaxBlocked   bool
 	hasLoadedPrograms     bool
 	loadedWeightFiles     int
+	actualCheckerCount    int
+	postNativeTypedWeight int
 	loadedASTs            []*ast.SourceFile
 	programRootIdentities []string
 }
@@ -164,6 +166,23 @@ func prepareObservation(
 		}
 		loadedWeightFiles = len(loadedASTs)
 	}
+	actualCheckerCount := 0
+	allReclaimable := false
+	for _, prog := range generation.Native.Programs {
+		if prog == nil {
+			continue
+		}
+		if !prog.HasReclaimableCheckerPool() {
+			allReclaimable = false
+			actualCheckerCount = 0
+			break
+		}
+		allReclaimable = true
+		actualCheckerCount += prog.ConfiguredCheckerCount()
+	}
+	if !allReclaimable {
+		actualCheckerCount = 0
+	}
 	prepared := preparedObservation{
 		native:                nativeWork,
 		plugin:                pluginWork,
@@ -172,6 +191,7 @@ func prepareObservation(
 		targetSyntaxBlocked:   targetSyntaxBlocked,
 		hasLoadedPrograms:     hasLoadedPrograms,
 		loadedWeightFiles:     loadedWeightFiles,
+		actualCheckerCount:    actualCheckerCount,
 		loadedASTs:            loadedASTs,
 		programRootIdentities: generation.ProgramRootIdentities,
 	}
@@ -218,6 +238,7 @@ func executePreparedObservation(
 			dispatcher,
 			prepared.reservation,
 			canDowngradeAfterNative,
+			prepared.postNativeTypedWeight,
 			policy.Demand.SourceFiles,
 			execution,
 		)
@@ -346,6 +367,7 @@ func executeConcurrentObservation(
 	dispatcher EslintPluginDispatcher,
 	reservation *programReservation,
 	canDowngradeAfterNative bool,
+	postNativeTypedWeight int,
 	retainResultASTs bool,
 	execution observationUnitExecution,
 ) (observationUnitExecution, error) {
@@ -442,13 +464,19 @@ func executeConcurrentObservation(
 		execution.pluginKind = pluginObservationJoined
 		execution.pluginOutcome = outcome
 	} else if pluginAfterNative && nativeErr == nil && ctx.Err() == nil {
-		if reservation != nil && canDowngradeAfterNative {
+		if canDowngradeAfterNative {
 			// Native checker shards and program-wide diagnostics have joined;
-			// release the active Program compute slot and excess CPU shards while
-			// preserving full reconciled multi-checker memory weight because
-			// typeservice.Session retains compiler.Program and its checkerPool
-			// until pluginTask.runRaw finishes.
-			reservation.downgradeAfterNative(1, math.MaxInt)
+			// shrink reclaimable one-shot pools to the single typeservice anchor
+			// checker so non-anchor checkers are garbage-collected before Node IPC,
+			// and downgrade memory weight to single-checker weight when shrunk.
+			shrunk := pluginTask.shrinkCheckersAfterNative()
+			if reservation != nil {
+				retainedWeight := math.MaxInt
+				if shrunk && postNativeTypedWeight > 0 {
+					retainedWeight = postNativeTypedWeight
+				}
+				reservation.downgradeAfterNative(1, retainedWeight)
+			}
 		}
 		execution.pluginKind = pluginObservationJoined
 		execution.pluginOutcome = pluginTask.runRaw(ctx, dispatcher)
