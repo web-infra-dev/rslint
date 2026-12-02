@@ -14,6 +14,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -26,6 +27,22 @@ type resolverSettingMarshaler struct{ calls *atomic.Int32 }
 func (value resolverSettingMarshaler) MarshalJSON() ([]byte, error) {
 	value.calls.Add(1)
 	return []byte("null"), nil
+}
+
+type countingFS struct {
+	vfs.FS
+	fileChecks atomic.Int64
+	dirChecks  atomic.Int64
+}
+
+func (f *countingFS) FileExists(p string) bool {
+	f.fileChecks.Add(1)
+	return f.FS.FileExists(p)
+}
+
+func (f *countingFS) DirectoryExists(p string) bool {
+	f.dirChecks.Add(1)
+	return f.FS.DirectoryExists(p)
 }
 
 // TestModuleSettingsKeySeparatesListElements locks in that the cache key keeps
@@ -1137,7 +1154,11 @@ func TestResolveTypeScript(t *testing.T) {
 					"#unexported-pkg": ["unexported-pkg/theme", "./src/theme.css"],
 					"#dir-export": ["dir-export-pkg/theme", "dir-export-pkg/fallback"],
 					"#dir-export-over-local": ["dir-export-pkg/theme", "./src/theme.css"],
+					"#trailing-file-export": ["trailing-file-pkg/theme", "trailing-file-pkg/fallback"],
+					"#trailing-file-over-local": ["trailing-file-pkg/theme", "./src/theme.css"],
 					"#missing-dir-export": ["missing-dir-export-pkg/theme", "./src/theme.css"],
+					"#jsx-vs-ts": "./src/jsx-theme.jsx",
+					"#jsx-vs-tsx": "./src/jsx-tsx.jsx",
 					"#wild-query": "wild-pkg/theme.css?raw",
 					"#wild-frag": "wild-pkg/theme.css#blue",
 					"#wild-missing": ["wild-pkg/missing.css?raw", "./src/theme.css"],
@@ -1214,7 +1235,13 @@ func TestResolveTypeScript(t *testing.T) {
 			writeCond("node_modules/unexported-pkg/package.json", `{"name":"unexported-pkg","exports":{"./other":"./other.css"}}`)
 			writeCond("node_modules/dir-export-pkg/package.json", `{"name":"dir-export-pkg","exports":{"./theme":"./assets/","./fallback":"./assets/index.js"}}`)
 			wantDirExportFallback := writeCond("node_modules/dir-export-pkg/assets/index.js", "export default 1;")
+			writeCond("node_modules/trailing-file-pkg/package.json", `{"name":"trailing-file-pkg","exports":{"./theme":"./assets/","./fallback":"./assets.js"}}`)
+			wantTrailingFileJS := writeCond("node_modules/trailing-file-pkg/assets.js", "export default 1;")
 			writeCond("node_modules/missing-dir-export-pkg/package.json", `{"name":"missing-dir-export-pkg","exports":{"./theme":"./assets/"}}`)
+			wantJSXTheme := writeCond("src/jsx-theme.jsx", "export default 1;")
+			writeCond("src/jsx-theme.ts", "export default 2;")
+			writeCond("src/jsx-tsx.jsx", "export default 1;")
+			wantTSXTheme := writeCond("src/jsx-tsx.tsx", "export default 2;")
 			writeCond("node_modules/wild-pkg/package.json", `{"name":"wild-pkg","exports":{"./*":"./*"}}`)
 			wantWildCSS := writeCond("node_modules/wild-pkg/theme.css", ".wild{}")
 			writeCond("node_modules/no-ext-pkg/index.ts", "export const ext = 1;")
@@ -1246,7 +1273,11 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#unexported-pkg';
 				import '#dir-export';
 				import '#dir-export-over-local';
+				import '#trailing-file-export';
+				import '#trailing-file-over-local';
 				import '#missing-dir-export';
+				import '#jsx-vs-ts';
+				import '#jsx-vs-tsx';
 				import '#wild-query';
 				import '#wild-frag';
 				import '#wild-missing';
@@ -1302,6 +1333,10 @@ func TestResolveTypeScript(t *testing.T) {
 				"#unexported-pkg":               wantThemeCSS,
 				"#dir-export":                   wantDirExportFallback,
 				"#dir-export-over-local":        wantDirExportFallback,
+				"#trailing-file-export":         wantTrailingFileJS,
+				"#trailing-file-over-local":     wantTrailingFileJS,
+				"#jsx-vs-ts":                    wantJSXTheme,
+				"#jsx-vs-tsx":                   wantTSXTheme,
 				"#wild-query":                   wantWildCSS,
 				"#wild-frag":                    wantWildCSS,
 				"#dist-output":                  wantThemeSrcTS,
@@ -1518,6 +1553,71 @@ func TestResolveTypeScript(t *testing.T) {
 			escProgram := loadTSProgram(t, escDir, "tsconfig.json")
 			escCtx, escSources := loadFileSources(t, escProgram, escEntry)
 			assertTSUnresolved(t, escCtx, escSources, []string{"#theme"})
+		})
+
+		t.Run("package #imports cache avoids repeated FS checks across files and preserves .jsx over .ts", func(t *testing.T) {
+			cacheDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(cacheDir); err == nil {
+				cacheDir = resolved
+			}
+			writeCache := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(cacheDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeCache("package.json", `{"name":"cache-app","type":"module","imports":{"#src/theme":"./src/theme.jsx"}}`)
+			writeCache("tsconfig.json", `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src"]}`)
+			wantThemeJSX := writeCache("src/theme.jsx", "export default 1;")
+			writeCache("src/theme.ts", "export default 2;")
+			const fileCount = 100
+			entries := make([]string, fileCount)
+			for i := range fileCount {
+				entries[i] = writeCache(fmt.Sprintf("src/f%02d.ts", i), "import '#src/theme';\n")
+			}
+			cfs := &countingFS{FS: osvfs.FS()}
+			normDir := tspath.NormalizePath(cacheDir)
+			host := rslintUtils.CreateCompilerHost(normDir, cfs)
+			comp, err := rslintUtils.CreateProgram(true, cfs, normDir, "tsconfig.json", host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cacheProg := program.NewFromCompiler(comp)
+			ctxs := make([]rule.RuleContext, fileCount)
+			sources := make([]modules.Source, fileCount)
+			for i, entry := range entries {
+				ctx, bySpec := loadFileSources(t, cacheProg, entry)
+				ctxs[i] = ctx
+				sources[i] = bySpec["#src/theme"]
+			}
+			cfs.fileChecks.Store(0)
+			cfs.dirChecks.Store(0)
+			for i := range fileCount {
+				got, ok := ResolveTypeScript(ctxs[i], "#src/theme", sources[i])
+				if !ok || got != wantThemeJSX {
+					t.Fatalf("pass 1 file %d: ResolveTypeScript(#src/theme) = (%q, %v), want (%q, true)", i, got, ok, wantThemeJSX)
+				}
+			}
+			pass1Checks := cfs.fileChecks.Load() + cfs.dirChecks.Load()
+			if pass1Checks > 15 {
+				t.Fatalf("pass 1 over %d files made %d FS checks (file=%d, dir=%d), want <= 15", fileCount, pass1Checks, cfs.fileChecks.Load(), cfs.dirChecks.Load())
+			}
+			cfs.fileChecks.Store(0)
+			cfs.dirChecks.Store(0)
+			for i := range fileCount {
+				got, ok := ResolveTypeScript(ctxs[i], "#src/theme", sources[i])
+				if !ok || got != wantThemeJSX {
+					t.Fatalf("pass 2 file %d: ResolveTypeScript(#src/theme) = (%q, %v), want (%q, true)", i, got, ok, wantThemeJSX)
+				}
+			}
+			if pass2Checks := cfs.fileChecks.Load() + cfs.dirChecks.Load(); pass2Checks != 0 {
+				t.Fatalf("pass 2 over %d files made %d FS checks (file=%d, dir=%d), want 0", fileCount, pass2Checks, cfs.fileChecks.Load(), cfs.dirChecks.Load())
+			}
 		})
 
 		t.Run("preserveSymlinks keeps logical paths in fallback and containingFile lookups", func(t *testing.T) {

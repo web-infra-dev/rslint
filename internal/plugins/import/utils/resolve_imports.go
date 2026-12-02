@@ -18,6 +18,19 @@ import (
 
 type packageImportsKey string
 
+type resolvedPackageImportKey struct {
+	pkgDir       string
+	request      string
+	mode         core.ResolutionMode
+	hasSpecifier bool
+	isDeclFile   bool
+}
+
+type resolvedPackageImport struct {
+	path string
+	ok   bool
+}
+
 type parsedPackageImports struct {
 	entries *hujson.Object
 	pkgType string
@@ -35,15 +48,14 @@ const (
 
 type hashImportState struct {
 	p                  *program.Program
-	sourceFile         *ast.SourceFile
 	options            *core.CompilerOptions
-	fileName           string
 	pkgDir             string
 	pkgType            string
 	request            string
 	matchedKey         string
 	subpath            string
 	isPattern          bool
+	isDeclFile         bool
 	conditions         []string
 	compilerConditions []string
 	versionedTypes     bool
@@ -216,46 +228,66 @@ func resolvePackageImport(
 	if parsed == nil {
 		return "", false
 	}
-	matchedKey, entryVal, subpath, isPattern, ok := matchImportKey(parsed.entries, request)
-	if !ok {
-		return "", false
-	}
 	specifier := source.Specifier()
 	hasSpecifier := specifier != nil && ast.IsStringLiteralLike(specifier)
 	mode := core.ResolutionModeNone
 	if hasSpecifier {
 		mode = p.ResolutionMode(sourceFile, specifier)
 	}
-	conditions, compilerConditions, versionedTypes := hashImportConditions(options, mode, hasSpecifier)
-	state := hashImportState{
-		p:                  p,
-		sourceFile:         sourceFile,
-		options:            options,
-		fileName:           fileName,
-		pkgDir:             pkgDir,
-		pkgType:            parsed.pkgType,
-		request:            request,
-		matchedKey:         matchedKey,
-		subpath:            subpath,
-		isPattern:          isPattern,
-		conditions:         conditions,
-		compilerConditions: compilerConditions,
-		versionedTypes:     versionedTypes,
-		mode:               mode,
-		hasSpecifier:       hasSpecifier,
-	}
-	resolved, outcome := state.eval(entryVal)
-	if outcome == importTargetNone && hasSpecifier && options != nil {
-		// When the importer's own mode (import vs require) matched no branch,
-		// retry with ESLint's combined runtime conditions (without compiler-only
-		// conditions) so asset-only imports specifying only the alternate
-		// condition still resolve.
-		state.conditions = typescriptFallbackConditions
-		state.compilerConditions = nil
-		state.versionedTypes = false
-		resolved, outcome = state.eval(entryVal)
-	}
-	return resolved, outcome == importTargetResolved && resolved != ""
+	isDeclFile := sourceFile != nil && sourceFile.IsDeclarationFile
+	cached := program.Cached(p, resolvedPackageImportKey{
+		pkgDir:       pkgDir,
+		request:      request,
+		mode:         mode,
+		hasSpecifier: hasSpecifier,
+		isDeclFile:   isDeclFile,
+	}, func() resolvedPackageImport {
+		matchedKey, entryVal, subpath, isPattern, ok := matchImportKey(parsed.entries, request)
+		if !ok {
+			return resolvedPackageImport{}
+		}
+		conditions, compilerConditions, versionedTypes := hashImportConditions(options, mode, hasSpecifier)
+		state := hashImportState{
+			p:                  p,
+			options:            options,
+			pkgDir:             pkgDir,
+			pkgType:            parsed.pkgType,
+			request:            request,
+			matchedKey:         matchedKey,
+			subpath:            subpath,
+			isPattern:          isPattern,
+			isDeclFile:         isDeclFile,
+			conditions:         conditions,
+			compilerConditions: compilerConditions,
+			versionedTypes:     versionedTypes,
+			mode:               mode,
+			hasSpecifier:       hasSpecifier,
+		}
+		resolved, outcome := state.eval(entryVal)
+		if outcome == importTargetNone && hasSpecifier && options != nil {
+			// When the importer's own mode (import vs require) matched no branch,
+			// retry with ESLint's combined runtime conditions (without compiler-only
+			// conditions) so asset-only imports specifying only the alternate
+			// condition still resolve.
+			state.conditions = typescriptFallbackConditions
+			state.compilerConditions = nil
+			state.versionedTypes = false
+			resolved, outcome = state.eval(entryVal)
+		}
+		if outcome == importTargetResolved && resolved != "" {
+			return resolvedPackageImport{path: resolved, ok: true}
+		}
+		return resolvedPackageImport{}
+	})
+	return cached.path, cached.ok
+}
+
+func (r *hashImportState) allowArbitraryExtensions() bool {
+	return r.options != nil && (r.options.AllowArbitraryExtensions.IsTrue() || r.isDeclFile)
+}
+
+func (r *hashImportState) isDisallowedArbitraryExtension(ext string) bool {
+	return !r.allowArbitraryExtensions() && tspath.ExtensionIsTs(ext) && !tspath.ExtensionIsOneOf(ext, tspath.SupportedTSExtensionsFlat)
 }
 
 func (r *hashImportState) resolveTSImportValue(request, key string, value hujson.Value) (string, string, bool) {
@@ -304,12 +336,9 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 		"",
 		nil,
 	)
-	containingFile := r.fileName
-	if !r.options.PreserveSymlinks.IsTrue() {
-		containingFile = tsContainingFile(r.p, r.fileName)
-	}
-	resolved, _ := resolver.ResolveModuleName(request, containingFile, r.mode, nil)
-	if resolved == nil || !resolved.IsResolved() || isDisallowedArbitraryExtension(r.options, r.sourceFile, resolved.Extension) {
+	pkgAnchor := tspath.CombinePaths(r.pkgDir, "__rslint__.ts")
+	resolved, _ := resolver.ResolveModuleName(request, pkgAnchor, r.mode, nil)
+	if resolved == nil || !resolved.IsResolved() || r.isDisallowedArbitraryExtension(resolved.Extension) {
 		return "", "", false
 	}
 	if !r.options.PreserveSymlinks.IsTrue() {
@@ -435,12 +464,30 @@ func (r *hashImportState) resolveRelativeCandidate(relTarget string) string {
 	if hasPOSIXBackslash(r.pkgDir, relTarget) {
 		return ""
 	}
-	if found, _, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(relTarget)}); ok {
-		return found
-	}
 	pkgAnchor := tspath.CombinePaths(r.pkgDir, "__rslint__.ts")
+	preferTS := r.options != nil && (len(r.options.ModuleSuffixes) > 0 || r.options.OutDir != "" || r.options.DeclarationDir != "" || r.allowArbitraryExtensions())
+	var deferredTS string
+	if preferTS {
+		if found, ext, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(relTarget)}); ok {
+			// ESLint's TypeScript resolver aliases .jsx only to .tsx/.d.ts/.jsx,
+			// not .ts; let the lint fallback pick an existing .jsx first.
+			if tspath.FileExtensionIs(relTarget, tspath.ExtensionJsx) && ext == tspath.ExtensionTs {
+				deferredTS = found
+			} else {
+				return found
+			}
+		}
+	}
 	if found, ok := resolveFallback(r.p, pkgAnchor, relTarget); ok {
 		return found
+	}
+	if deferredTS != "" {
+		return deferredTS
+	}
+	if !preferTS {
+		if found, _, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(relTarget)}); ok {
+			return found
+		}
 	}
 	return ""
 }
@@ -525,18 +572,23 @@ func (r *hashImportState) resolveBareCandidate(pkgReq string) (string, importTar
 	if packageName == "" {
 		return "", importTargetNotFound
 	}
-	allowArbitrary := r.options != nil && (r.options.AllowArbitraryExtensions.IsTrue() || (r.sourceFile != nil && r.sourceFile.IsDeclarationFile))
+	allowArbitrary := r.allowArbitraryExtensions()
 	exactFile, _ := resolveExactNodeModulesFile(r.p, r.pkgDir, pkgReq, r.options)
 	if exactFile != "" && !allowArbitrary {
 		return exactFile, importTargetResolved
 	}
+	var deferredTS string
 	isDeclTarget := tspath.FileExtensionIsOneOf(pkgReq, tspath.SupportedDeclarationExtensions)
 	if resolvedFile, ext, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(pkgReq)}); ok && (!isDeclTarget || tspath.FileExtensionIsOneOf(resolvedFile, tspath.SupportedDeclarationExtensions)) {
 		isArbitraryDecl := tspath.ExtensionIsTs(ext) && !tspath.ExtensionIsOneOf(ext, tspath.SupportedTSExtensionsFlat)
 		if exactFile != "" && !isArbitraryDecl {
 			return exactFile, importTargetResolved
 		}
-		return resolvedFile, importTargetResolved
+		if tspath.FileExtensionIs(pkgReq, tspath.ExtensionJsx) && ext == tspath.ExtensionTs {
+			deferredTS = resolvedFile
+		} else {
+			return resolvedFile, importTargetResolved
+		}
 	}
 	if exactFile != "" {
 		return exactFile, importTargetResolved
@@ -547,6 +599,9 @@ func (r *hashImportState) resolveBareCandidate(pkgReq string) (string, importTar
 		return "", importTargetResolved
 	}
 	if result.Error != "" || result.Path == "" {
+		if deferredTS != "" {
+			return deferredTS, importTargetResolved
+		}
 		return "", importTargetNotFound
 	}
 	if r.options != nil && r.options.PreserveSymlinks.IsTrue() {
