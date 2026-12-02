@@ -26,13 +26,14 @@ import (
 )
 
 type deferredEditCase struct {
-	name        string
-	rule        rule.Rule
-	code        string
-	options     []any
-	messages    []string
-	output      string
-	suggestions map[int][]string
+	name             string
+	rule             rule.Rule
+	code             string
+	options          []any
+	messages         []string
+	output           string
+	sourceOnlyOutput string
+	suggestions      map[int][]string
 }
 
 func deferredEditCases() []deferredEditCase {
@@ -59,12 +60,22 @@ func deferredEditCases() []deferredEditCase {
 			output:   "test('case', async () => {\n// rslint-disable-next-line rstest/valid-expect\nexpect(p).resolves.toBe(0);\nawait expect(p).resolves.toBe(1);\nawait expect(q).rejects.toThrow();\n});",
 		},
 		{
-			name:     "async return and nested functions",
-			rule:     valid_expect.ValidExpectRule,
-			code:     `test('case', () => { function inner() { return (expect(p).resolves.toBe(1)); } return expect(q).rejects.toThrow(); });`,
-			options:  []any{map[string]any{"alwaysAwait": true}},
-			messages: []string{"asyncMustBeAwaited", "asyncMustBeAwaited"},
-			output:   `test('case', async () => { async function inner() { await (expect(p).resolves.toBe(1)); } await expect(q).rejects.toThrow(); });`,
+			name:             "async return and nested functions",
+			rule:             valid_expect.ValidExpectRule,
+			code:             `test('case', () => { function inner() { return (expect(p).resolves.toBe(1)); } return expect(q).rejects.toThrow(); });`,
+			options:          []any{map[string]any{"alwaysAwait": true}},
+			messages:         []string{"asyncMustBeAwaited", "asyncMustBeAwaited"},
+			output:           `test('case', async () => { function inner() { return (expect(p).resolves.toBe(1)); } await expect(q).rejects.toThrow(); });`,
+			sourceOnlyOutput: `test('case', async () => { function inner() { return (expect(p).resolves.toBe(1)); } return await expect(q).rejects.toThrow(); });`,
+		},
+		{
+			name:             "async return in nested async helper",
+			rule:             valid_expect.ValidExpectRule,
+			code:             `test('case', () => { async function inner() { return (expect(p).resolves.toBe(1)); } return expect(q).rejects.toThrow(); });`,
+			options:          []any{map[string]any{"alwaysAwait": true}},
+			messages:         []string{"asyncMustBeAwaited", "asyncMustBeAwaited"},
+			output:           `test('case', async () => { async function inner() { return await (expect(p).resolves.toBe(1)); } await expect(q).rejects.toThrow(); });`,
+			sourceOnlyOutput: `test('case', async () => { async function inner() { return await (expect(p).resolves.toBe(1)); } return await expect(q).rejects.toThrow(); });`,
 		},
 		{
 			name:     "top level async assertion remains report only",
@@ -245,6 +256,9 @@ func TestRstestDeferredEditDemand(t *testing.T) {
 					code = output
 				}
 				want := test.output
+				if !typed && test.sourceOnlyOutput != "" {
+					want = test.sourceOnlyOutput
+				}
 				if want == "" {
 					want = test.code
 				}

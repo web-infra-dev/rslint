@@ -640,15 +640,7 @@ new RuleTester(fixtureConfig()).run('valid-expect', {
           6,
           17,
           51,
-          `
-        expect.extend({
-          async toResolve(obj) {
-            this.isNot
-              ? expect(obj).toBe(true)
-              : await expect(obj).resolves.not.toThrow();
-          }
-        });
-     \u0020`,
+          undefined,
         ],
         [
           `
@@ -663,15 +655,7 @@ new RuleTester(fixtureConfig()).run('valid-expect', {
           5,
           17,
           51,
-          `
-        expect.extend({
-          async toResolve(obj) {
-            this.isNot
-              ? await expect(obj).resolves.not.toThrow()
-              : expect(obj).toBe(true);
-          }
-        });
-     \u0020`,
+          undefined,
         ],
         [
           `
@@ -688,17 +672,7 @@ new RuleTester(fixtureConfig()).run('valid-expect', {
           7,
           17,
           51,
-          `
-        expect.extend({
-          async toResolve(obj) {
-            this.isNot
-              ? expect(obj).toBe(true)
-              : anotherCondition
-              ? await expect(obj).resolves.not.toThrow()
-              : expect(obj).toBe(false)
-          }
-        });
-     \u0020`,
+          undefined,
         ],
         [
           'test("valid-expect", () => { expect(Promise.resolve(2)).resolves.toBeDefined(); });',
@@ -1299,13 +1273,7 @@ new RuleTester(fixtureConfig()).run('valid-expect', {
         });
      \u0020`,
           4,
-          `
-        test("valid-expect", () => {
-          return expect(functionReturningAPromise()).resolves.toEqual(1).then(async () => {
-            await expect(Promise.resolve(2)).resolves.toBe(1);
-          });
-        });
-     \u0020`,
+          undefined,
         ],
         [
           `
@@ -1740,13 +1708,7 @@ new RuleTester(fixtureConfig()).run('valid-expect', {
           5,
           9,
           43,
-          `expect.extend({
-  async toResolve(obj) {
-    this.isNot
-      ? expect(obj).toBe(true)
-      : await expect(obj).resolves.not.toThrow();
-  }
-});`,
+          undefined,
         ],
         [
           `expect.extend({
@@ -1759,13 +1721,7 @@ new RuleTester(fixtureConfig()).run('valid-expect', {
           4,
           9,
           43,
-          `expect.extend({
-  async toResolve(obj) {
-    this.isNot
-      ? await expect(obj).resolves.not.toThrow()
-      : expect(obj).toBe(true);
-  }
-});`,
+          undefined,
         ],
         [
           `expect.extend({
@@ -1780,15 +1736,7 @@ new RuleTester(fixtureConfig()).run('valid-expect', {
           6,
           9,
           43,
-          `expect.extend({
-  async toResolve(obj) {
-    this.isNot
-      ? expect(obj).toBe(true)
-      : anotherCondition
-      ? await expect(obj).resolves.not.toThrow()
-      : expect(obj).toBe(false)
-  }
-});`,
+          undefined,
         ],
         [
           'test("valid-expect", () => { expect(Promise.resolve(2)).resolves.toBeDefined(); });',
@@ -2347,11 +2295,7 @@ new RuleTester(fixtureConfig()).run('valid-expect', {
   });
 });`,
           3,
-          `test("valid-expect", () => {
-  return expect(functionReturningAPromise()).resolves.toEqual(1).then(async () => {
-    await expect(Promise.resolve(2)).resolves.toBe(1);
-  });
-});`,
+          undefined,
         ],
         [
           `test("valid-expect", () => {
