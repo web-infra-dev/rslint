@@ -287,7 +287,7 @@ type AsyncAssertionResolver struct {
 	fileHasSameFileNS                     bool
 	symbolSameFileNamespacesCache         map[*ast.Symbol]cachedSameFileNamespaces
 	typeSameFileNamespacesCache           map[*checker.Type]cachedSameFileNamespaces
-	typeNonSkippedPartsCache              map[*checker.Type][]*checker.Type
+	typeUnionCursorCache                  map[*checker.Type]*unionNonSkippedCursor
 	sameFileNSTarjan                      *sameFileNSTarjanState
 }
 
@@ -5834,28 +5834,14 @@ func (s *sameFileNSTarjanState) reset(r *AsyncAssertionResolver) {
 	s.stack = s.stack[:0]
 }
 
-// nonSkippedUnionParts returns the non-skipped arms of a union/intersection
-// type, filtering out primitive/unit-literal members once per `*checker.Type`
-// so wide literal unions (e.g. 4,096 string literals plus a recursive member)
-// are never scanned again across visits.
-func (r *AsyncAssertionResolver) nonSkippedUnionParts(t *checker.Type) []*checker.Type {
-	if r.typeNonSkippedPartsCache != nil {
-		if cached, ok := r.typeNonSkippedPartsCache[t]; ok {
-			return cached
-		}
-	}
-	raw := t.Types()
-	var filtered []*checker.Type
-	for _, part := range raw {
-		if part != nil && (part.Flags()&sameFileNamespaceSkipFlags == 0 || part.Alias() != nil) {
-			filtered = append(filtered, part)
-		}
-	}
-	if r.typeNonSkippedPartsCache == nil {
-		r.typeNonSkippedPartsCache = map[*checker.Type][]*checker.Type{}
-	}
-	r.typeNonSkippedPartsCache[t] = filtered
-	return filtered
+// unionNonSkippedCursor lazily caches only the non-skipped members scanned so
+// far for a union/intersection whose traversal aborted before completing or
+// exceeding its own step budget. Normal completions and early exits (e.g. a
+// wide object union whose first member exceeds the 64-property limit) allocate
+// nothing and read no trailing members.
+type unionNonSkippedCursor struct {
+	parts   []*checker.Type
+	scanned int
 }
 
 // visit runs Tarjan's SCC DFS from `t` to collect all same-file declaring
@@ -5975,9 +5961,62 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 	if !s.aborted && localOK {
 		switch {
 		case t.Flags()&(checker.TypeFlagsUnion|checker.TypeFlagsIntersection) != 0:
-			for _, part := range r.nonSkippedUnionParts(t) {
-				if !mergeChild(part) {
-					break
+			raw := t.Types()
+			var cursor *unionNonSkippedCursor
+			if r.typeUnionCursorCache != nil {
+				cursor = r.typeUnionCursorCache[t]
+			}
+			if cursor != nil {
+				for _, part := range cursor.parts {
+					if !mergeChild(part) {
+						break
+					}
+				}
+				if !s.aborted && localOK {
+					for i := cursor.scanned; i < len(raw); i++ {
+						part := raw[i]
+						cursor.scanned = i + 1
+						if part == nil || (part.Flags()&sameFileNamespaceSkipFlags != 0 && part.Alias() == nil) {
+							continue
+						}
+						cursor.parts = append(cursor.parts, part)
+						if !mergeChild(part) {
+							break
+						}
+					}
+				}
+			} else {
+				firstNonSkipped := -1
+				for i, part := range raw {
+					if part == nil || (part.Flags()&sameFileNamespaceSkipFlags != 0 && part.Alias() == nil) {
+						continue
+					}
+					if firstNonSkipped < 0 {
+						firstNonSkipped = i
+					}
+					if !mergeChild(part) {
+						if s.aborted && s.steps-entrySteps+1 <= maxSameFileNamespaceSteps {
+							var parts []*checker.Type
+							if firstNonSkipped == i {
+								parts = []*checker.Type{part}
+							} else {
+								for j := firstNonSkipped; j <= i; j++ {
+									p := raw[j]
+									if p != nil && (p.Flags()&sameFileNamespaceSkipFlags == 0 || p.Alias() != nil) {
+										parts = append(parts, p)
+									}
+								}
+							}
+							if r.typeUnionCursorCache == nil {
+								r.typeUnionCursorCache = map[*checker.Type]*unionNonSkippedCursor{}
+							}
+							r.typeUnionCursorCache[t] = &unionNonSkippedCursor{
+								parts:   parts,
+								scanned: i + 1,
+							}
+						}
+						break
+					}
 				}
 			}
 		case t.ObjectFlags()&checker.ObjectFlagsReference != 0:
@@ -6087,6 +6126,9 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 		}
 		for i := stackPos; i < len(s.stack); i++ {
 			r.typeSameFileNamespacesCache[s.stack[i].t] = res
+			if r.typeUnionCursorCache != nil {
+				delete(r.typeUnionCursorCache, s.stack[i].t)
+			}
 		}
 		s.stack = s.stack[:stackPos]
 		if s.preLimitStackLen > stackPos {
@@ -6128,10 +6170,16 @@ func (r *AsyncAssertionResolver) sameFileDeclaringNamespacesOfType(t *checker.Ty
 		for _, entry := range state.stack {
 			if state.steps-entry.entrySteps+1 > maxSameFileNamespaceSteps {
 				r.typeSameFileNamespacesCache[entry.t] = res
+				if r.typeUnionCursorCache != nil {
+					delete(r.typeUnionCursorCache, entry.t)
+				}
 			}
 		}
 	}
 	r.typeSameFileNamespacesCache[t] = res
+	if r.typeUnionCursorCache != nil {
+		delete(r.typeUnionCursorCache, t)
+	}
 	return res
 }
 

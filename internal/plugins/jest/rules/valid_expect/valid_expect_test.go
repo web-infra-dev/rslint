@@ -6313,4 +6313,65 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	if fixCount != 1 {
 		t.Fatalf("jest-varying-masks-long-prefix-128x256 offered %d fixes; want 1", fixCount)
 	}
+
+	// Typed scaling: 256 registrations each returning a distinct union of 2,048
+	// shared object variants (starting with a 65-property object that triggers
+	// early exit) plus one registration-specific variant must stop on member 0
+	// without eagerly copying or scanning trailing union members.
+	var wideObjUnion strings.Builder
+	wideObjUnion.WriteString("export namespace Markers { export const version = 1; }\n")
+	wideObjUnion.WriteString("type Wide65 = {")
+	for p := range 65 {
+		fmt.Fprintf(&wideObjUnion, " p%d: number;", p)
+	}
+	wideObjUnion.WriteString(" };\n")
+	wideObjUnion.WriteString("type SharedObjects = Wide65")
+	for s := range 2047 {
+		fmt.Fprintf(&wideObjUnion, " | { s%d: number }", s)
+	}
+	wideObjUnion.WriteString(";\n")
+	for i := range 256 {
+		fmt.Fprintf(&wideObjUnion, "declare function test(title: 'w%d', cb: () => Promise<void>): SharedObjects | { u%d: number };\n", i, i)
+		fmt.Fprintf(&wideObjUnion, "declare function test(title: 'w%d', cb: () => void): SharedObjects | { u%d: number };\n", i, i)
+	}
+	for i := range 256 {
+		fmt.Fprintf(&wideObjUnion, "export const w%d = test('w%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
+	}
+	wideObjUnionProg, wideObjUnionFile, err := helper.CreateTestProgram(wideObjUnion.String(), "jest-wide-object-union-early-exit-256x2048.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-wide-object-union-early-exit-256x2048: CreateTestProgram: %v", err)
+	}
+	wideObjUnionLintProg := lintprogram.NewFromCompiler(wideObjUnionProg)
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         wideObjUnionLintProg,
+		File:            wideObjUnionFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
+	})
+	var wideObjUnionDiags []rule.RuleDiagnostic
+	wideObjUnionStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         wideObjUnionLintProg,
+		File:            wideObjUnionFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				wideObjUnionDiags = append(wideObjUnionDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(wideObjUnionStart); elapsed > 100*time.Millisecond {
+		t.Fatalf("jest-wide-object-union-early-exit-256x2048 took %v; expected lazy early-exit under 100ms", elapsed)
+	}
+	if len(wideObjUnionDiags) != 256 {
+		t.Fatalf("jest-wide-object-union-early-exit-256x2048 reported %d diagnostics; want 256", len(wideObjUnionDiags))
+	}
+	for i, d := range wideObjUnionDiags {
+		if len(d.Fixes()) != 0 {
+			t.Fatalf("jest-wide-object-union-early-exit-256x2048 diagnostic %d unexpectedly offered a fix", i)
+		}
+	}
 }
