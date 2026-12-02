@@ -1930,6 +1930,77 @@ func TestResolveTypeScript(t *testing.T) {
 				t.Fatalf("%d subpath aliases after name imports triggered %d ReadFile calls, want <= 1", distinctCount, reads)
 			}
 
+			// Out-of-range JSON numbers (e.g. 1e400) cause packagejson.Read to fail, but exports
+			// blocking on physical subpath files must remain identical regardless of import order.
+			bigNumDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(bigNumDir); err == nil {
+				bigNumDir = resolved
+			}
+			writeBigNum := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(bigNumDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeBigNum("package.json", `{"name":"big-num-app","type":"module","imports":{"#api/*":"ui/*","#rule/*":"plain-pkg/*"}}`)
+			writeBigNum("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+			writeBigNum("node_modules/ui/package.json", `{"name":"ui","main":"./index.js","exports":{".":"./index.js","./private":null},"metadata":{"value":1e400}}`)
+			wantBigNumIndex := writeBigNum("node_modules/ui/index.js", "export const ok = 1;")
+			writeBigNum("node_modules/ui/private", "blocked")
+			writeBigNum("node_modules/plain-pkg/package.json", `{"name":"plain-pkg","description":"`+strings.Repeat("x", 4096)+`"}`)
+			writeBigNum("node_modules/overflow-exports/package.json", `{"name":"overflow-exports","exports":1e400}`)
+			writeBigNum("node_modules/underflow-exports/package.json", `{"name":"underflow-exports","exports":1e-400}`)
+			var plainLines strings.Builder
+			plainLines.WriteString("import 'ui';\nimport '#api/private';\n")
+			plainWant := make(map[string]string, distinctCount)
+			for i := range distinctCount {
+				name := fmt.Sprintf("r%02d", i)
+				plainWant["#rule/"+name] = writeBigNum("node_modules/plain-pkg/"+name, "plain")
+				fmt.Fprintf(&plainLines, "import '#rule/%s';\n", name)
+			}
+			bigNumEntry := writeBigNum("src/index.ts", plainLines.String())
+
+			for _, nameFirst := range []bool{false, true} {
+				bigProg := loadTSProgram(t, bigNumDir, "tsconfig.json")
+				bigCtx, bigBySpec := loadFileSources(t, bigProg, bigNumEntry)
+				bigResolver := NewImportResolver(bigCtx)
+				if nameFirst {
+					if got, ok, errMsg := bigResolver.Resolve(bigBySpec["ui"]); !ok || got != wantBigNumIndex {
+						t.Fatalf("nameFirst=%v: Resolve(ui) = (%q, %v, %q), want (%q, true)", nameFirst, got, ok, errMsg, wantBigNumIndex)
+					}
+				}
+				if got, ok := ResolveTypeScript(bigCtx, "#api/private", bigBySpec["#api/private"]); ok || got != "" {
+					t.Fatalf("nameFirst=%v: ResolveTypeScript(#api/private) = (%q, %v), want (\"\", false)", nameFirst, got, ok)
+				}
+				if !nameFirst {
+					if got, ok, errMsg := bigResolver.Resolve(bigBySpec["ui"]); !ok || got != wantBigNumIndex {
+						t.Fatalf("nameFirst=%v: Resolve(ui) = (%q, %v, %q), want (%q, true)", nameFirst, got, ok, errMsg, wantBigNumIndex)
+					}
+				}
+				for spec, want := range plainWant {
+					if got, ok := ResolveTypeScript(bigCtx, spec, bigBySpec[spec]); !ok || got != want {
+						t.Fatalf("nameFirst=%v: ResolveTypeScript(%q) = (%q, %v), want (%q, true)", nameFirst, spec, got, ok, want)
+					}
+				}
+				overflowRoot := tspath.NormalizePath(filepath.Join(bigNumDir, "node_modules", "overflow-exports"))
+				underflowRoot := tspath.NormalizePath(filepath.Join(bigNumDir, "node_modules", "underflow-exports"))
+				if nameFirst {
+					_ = packagejson.Read(bigProg, overflowRoot)
+					_ = packagejson.Read(bigProg, underflowRoot)
+				}
+				if !packageHasExports(bigProg, overflowRoot) {
+					t.Fatalf("nameFirst=%v: packageHasExports(1e400) = false, want true", nameFirst)
+				}
+				if packageHasExports(bigProg, underflowRoot) {
+					t.Fatalf("nameFirst=%v: packageHasExports(1e-400) = true, want false", nameFirst)
+				}
+			}
+
 			// Traced lookups that actually run (same-stem .tsx probe + adjacent .d.ts) must reuse
 			// the resolver's package.json metadata cache and cache dependency manifest reads per Program.
 			for _, tc := range []struct {

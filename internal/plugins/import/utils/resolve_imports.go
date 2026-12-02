@@ -583,24 +583,33 @@ func (r *hashImportState) resolveRelativeCandidate(relTarget string) string {
 }
 
 func hasTruthyExports(value any) bool {
-	switch value {
-	case nil, false, "", float64(0):
+	switch v := value.(type) {
+	case nil:
 		return false
+	case bool:
+		return v
+	case string:
+		return v != ""
+	case float64:
+		return v != 0
+	case json.Number:
+		f, _ := v.Float64()
+		return f != 0
 	default:
 		return true
 	}
 }
 
 func packageHasExports(p *program.Program, pkgRoot string) bool {
-	pkg, decoded, text, ok := packagejson.ReadOrText(p, pkgRoot)
-	if decoded {
-		return pkg != nil && hasTruthyExports(pkg.Field("exports"))
-	}
-	if !ok || (!strings.Contains(text, "exports") && !strings.Contains(text, `\u`)) {
-		return false
-	}
 	pkgRoot = tspath.ResolvePath(p.CurrentDirectory(), pkgRoot)
 	return program.Cached(p, packageHasExportsKey(pkgRoot), func() bool {
+		pkg, decoded, text, ok := packagejson.ReadOrText(p, pkgRoot)
+		if decoded && pkg != nil {
+			return hasTruthyExports(pkg.Field("exports"))
+		}
+		if !ok || (!strings.Contains(text, "exports") && !strings.Contains(text, `\u`)) {
+			return false
+		}
 		var raw map[string]json.RawMessage
 		if json.Unmarshal([]byte(text), &raw) != nil {
 			return false
@@ -612,8 +621,10 @@ func packageHasExports(p *program.Program, pkgRoot string) bool {
 		if exportsRaw[0] == '{' || exportsRaw[0] == '[' {
 			return true
 		}
+		dec := json.NewDecoder(bytes.NewReader(exportsRaw))
+		dec.UseNumber()
 		var exports any
-		if json.Unmarshal(exportsRaw, &exports) != nil {
+		if dec.Decode(&exports) != nil {
 			return false
 		}
 		return hasTruthyExports(exports)
