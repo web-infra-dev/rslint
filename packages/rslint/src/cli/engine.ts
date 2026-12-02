@@ -38,6 +38,7 @@ interface PluginLintHost {
     attachments?: readonly IpcAttachment[],
     typeServices?: TypeServiceHostTransport,
   ): Promise<unknown>;
+  prewarm?(expectedFiles: number): void;
   shutdown(): Promise<void>;
 }
 
@@ -106,6 +107,16 @@ function isOutputRequest(
     isRecord(value) &&
     value.stream === 'stdout' &&
     typeof value.text === 'string'
+  );
+}
+
+function isPrewarmPluginsNotification(
+  value: unknown,
+): value is { expectedFiles: number } {
+  return (
+    isRecord(value) &&
+    typeof value.expectedFiles === 'number' &&
+    Number.isFinite(value.expectedFiles)
   );
 }
 
@@ -370,6 +381,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
   // must stay a sibling so the worker's `import.meta.url` resolution finds
   // lint-worker.js. Resolves at runtime to dist/eslint-plugin/host.js.
   let pluginHost: PluginLintHost | null = null;
+  let pendingPrewarmFiles = 0;
   const configModuleHost = opts.configModuleHost ?? new ConfigModuleHost();
   const configTransactions = new Set<string>();
   let shuttingDown = false;
@@ -454,6 +466,9 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         return null;
       }
       stagedPluginHosts.add(host);
+      if (pendingPrewarmFiles >= 64) {
+        host.prewarm?.(pendingPrewarmFiles);
+      }
       return host;
     })();
     pendingPluginHostBuilds.add(build);
@@ -616,6 +631,25 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         if (text != null) forwardedStdout.write(text);
       },
     );
+    ipc.registerNotification('prewarmPlugins', (msg: IpcMessage<unknown>) => {
+      if (
+        shuttingDown ||
+        opts.runtime?.singleThreaded ||
+        !isPrewarmPluginsNotification(msg.data)
+      ) {
+        return;
+      }
+      const expectedFiles = Math.trunc(msg.data.expectedFiles);
+      if (expectedFiles < 64) return;
+      pendingPrewarmFiles = Math.max(pendingPrewarmFiles, expectedFiles);
+      if (pluginHost) {
+        pluginHost.prewarm?.(pendingPrewarmFiles);
+        return;
+      }
+      for (const host of stagedPluginHosts) {
+        host.prewarm?.(pendingPrewarmFiles);
+      }
+    });
     ipc.start();
 
     // Send `init` and await Go's ack, racing the child dropping out.

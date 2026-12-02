@@ -39,6 +39,8 @@ export interface PluginLintHost {
     attachments?: readonly ByteInput[],
     typeServices?: TypeServiceHostTransport,
   ): Promise<EslintPluginLintResult>;
+  /** Hint expected plugin-lint file count so additional workers can warm early. */
+  prewarm?(expectedFiles: number): void;
   /** Drain in-flight tasks and terminate the worker pool. Idempotent. */
   shutdown(): Promise<void>;
 }
@@ -155,6 +157,10 @@ export async function createPluginLintHostWithRpc(
       } finally {
         signal?.removeEventListener('abort', onAbort);
       }
+    },
+    prewarm(expectedFiles) {
+      if (closed) return;
+      pool.prewarm(expectedFiles);
     },
     async shutdown() {
       closed = true;

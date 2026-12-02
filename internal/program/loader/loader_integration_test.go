@@ -4098,10 +4098,40 @@ func TestProgramInputsMapUnchangedPathsWithBoundedAllocations(t *testing.T) {
 	}
 }
 
+func frozenCachedStats(view *frozenFileSystem) (totalPaths, maxShardPaths, totalDirs, maxShardDirs int) {
+	for i := range view.shards {
+		shard := &view.shards[i]
+		shard.mu.RLock()
+		pathLen := len(shard.paths)
+		dirLen := len(shard.dirs)
+		shard.mu.RUnlock()
+		totalPaths += pathLen
+		if pathLen > maxShardPaths {
+			maxShardPaths = pathLen
+		}
+		totalDirs += dirLen
+		if dirLen > maxShardDirs {
+			maxShardDirs = dirLen
+		}
+	}
+	return totalPaths, maxShardPaths, totalDirs, maxShardDirs
+}
+
 func TestProgramInputsBoundProjectionCacheWithoutFreezingLiveIO(t *testing.T) {
 	fsys := &canonicalIdentityTestFS{FS: osvfs.FS(), realPaths: map[string]string{"/captured/live.ts": "/first.ts"}}
-	spaces := rslintconfig.NewPathSpaceSnapshot(nil, nil, rslintconfig.DirectoryIdentity{LexicalPath: "/alias", CanonicalPath: "/captured"})
-	frozen, err := WithFrozenIO(fsys, spaces, nil)
+	spaces := rslintconfig.NewPathSpaceSnapshot(nil, nil,
+		rslintconfig.DirectoryIdentity{LexicalPath: "/alias", CanonicalPath: "/captured"},
+		rslintconfig.DirectoryIdentity{LexicalPath: "/Users/\u212A/Anchor", CanonicalPath: "/captured-unicode"},
+		rslintconfig.DirectoryIdentity{LexicalPath: "/self", CanonicalPath: "/self"},
+	)
+	files := []target.File{{
+		PathIdentity: rslintconfig.PathIdentity{
+			Path:                "/alias/pinned.ts",
+			CanonicalPath:       "/captured/pinned.ts",
+			CanonicalParentPath: "/captured",
+		},
+	}}
+	frozen, err := WithFrozenIO(&frozenCaseFlagFS{FS: fsys, caseSensitive: false}, spaces, files)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4116,19 +4146,41 @@ func TestProgramInputsBoundProjectionCacheWithoutFreezingLiveIO(t *testing.T) {
 	var group sync.WaitGroup
 	for worker := range 8 {
 		group.Go(func() {
-			for i := range 600 {
-				suffix := fmt.Sprintf("/file-%d-%d.ts", worker, i)
+			for i := range 3000 {
+				fileSuffix := fmt.Sprintf("/file-%d-%d.ts", worker, i)
+				dirSuffix := fmt.Sprintf("/sub-%d-%d", worker, i)
 				for range 2 {
-					if got := view.ioPath("/alias" + suffix); got != "/captured"+suffix {
-						t.Errorf("projection changed at cache capacity: %q", got)
+					if got := view.ioPath("/alias" + fileSuffix); got != "/captured"+fileSuffix {
+						t.Errorf("file projection changed at cache capacity: %q", got)
+					}
+					if got := view.ioPath("/alias" + dirSuffix + "/index.ts"); got != "/captured"+dirSuffix+"/index.ts" {
+						t.Errorf("directory projection changed at cache capacity: %q", got)
+					}
+				}
+				if i%100 == 0 {
+					if got := view.ioPath("/Users/k/anchor/child.ts"); got != "/captured-unicode/child.ts" {
+						t.Errorf("unicode-folded projection = %q", got)
+					}
+					if got := view.ioPath("/self/child/"); got != "/self/child" {
+						t.Errorf("matched trailing-slash projection = %q", got)
+					}
+					if got := view.ioPath("/unmatched/child/"); got != "/unmatched/child/" {
+						t.Errorf("unmatched trailing-slash projection = %q", got)
+					}
+					if got := frozen.Realpath("/ALIAS/PINNED.ts"); got != "/captured/pinned.ts" {
+						t.Errorf("frozen file Realpath = %q", got)
 					}
 				}
 			}
 		})
 	}
 	group.Wait()
-	if len(view.paths) != frozenPathCacheLimit {
-		t.Fatalf("cached %d paths, want bound %d", len(view.paths), frozenPathCacheLimit)
+	totalPaths, maxShardPaths, totalDirs, maxShardDirs := frozenCachedStats(view)
+	if maxShardPaths != frozenShardPathLimit || totalPaths > frozenPathShardCount*frozenShardPathLimit {
+		t.Fatalf("cached paths total=%d maxShard=%d, want maxShard=%d and total<=%d", totalPaths, maxShardPaths, frozenShardPathLimit, frozenPathShardCount*frozenShardPathLimit)
+	}
+	if maxShardDirs != frozenShardDirLimit || totalDirs > frozenPathShardCount*frozenShardDirLimit {
+		t.Fatalf("cached dirs total=%d maxShard=%d, want maxShard=%d and total<=%d", totalDirs, maxShardDirs, frozenShardDirLimit, frozenPathShardCount*frozenShardDirLimit)
 	}
 }
 

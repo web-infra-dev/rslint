@@ -885,6 +885,8 @@ export class WorkerPool {
   private nextWorkerId = 0;
   private closed = false;
   private initStarted = false;
+  private initCompleted = false;
+  private pendingPrewarmDemand = 0;
   private shutdownPromise?: Promise<void>;
   /** A failed spawn keeps the remaining live workers without a retry storm.
    *  If a slot exited, a later busy wave probes one recovery worker. */
@@ -1049,6 +1051,7 @@ export class WorkerPool {
     }
     this.initStarted = true;
     if (this.opts.workerCount === 0) {
+      this.initCompleted = true;
       return;
     }
     // Adopt ready workers immediately so crash recovery can find their slots.
@@ -1072,6 +1075,49 @@ export class WorkerPool {
     if (this.closed) {
       await this.shutdownPromise;
       throw new Error('WorkerPool: closed during initialization');
+    }
+    this.initCompleted = true;
+    if (this.pendingPrewarmDemand >= 64) {
+      const demand = this.pendingPrewarmDemand;
+      this.pendingPrewarmDemand = 0;
+      this.prewarm(demand);
+    }
+  }
+
+  /**
+   * Hint upcoming plugin-lint file demand so pools can start additional
+   * background workers while Go constructs TypeScript Programs, without
+   * delaying `init()` on the initial warmup worker.
+   */
+  prewarm(expectedFiles: number): void {
+    if (this.closed || !Number.isFinite(expectedFiles)) return;
+    const demand = Math.trunc(expectedFiles);
+    if (
+      !this.adaptiveGrowth ||
+      demand < 64 ||
+      this.opts.workerCount <= 1 ||
+      this.growthDisabled
+    ) {
+      return;
+    }
+    if (!this.initCompleted) {
+      this.pendingPrewarmDemand = Math.max(this.pendingPrewarmDemand, demand);
+      return;
+    }
+    let liveOrReserved = this.startingWorkers.size;
+    for (const slot of this.workers) {
+      if (slot.ready || slot.respawning) liveOrReserved++;
+    }
+    const desired = Math.min(
+      this.opts.workerCount,
+      demand,
+      Math.max(this.opts.warmupWorkerCount, desiredAdaptiveWorkers(demand)),
+    );
+    const spareSlots =
+      this.opts.workerCount - this.workers.length - this.startingWorkers.size;
+    const toSpawn = Math.min(spareSlots, desired - liveOrReserved);
+    for (let i = 0; i < toSpawn && !this.closed; i++) {
+      this.spawnExpansionWorker(false, this.batchWave);
     }
   }
 
@@ -1920,6 +1966,7 @@ export class WorkerPool {
   private async close(force = false): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.pendingPrewarmDemand = 0;
     if (this.opts.workerCount === 0) {
       // No workers spawned — nothing to drain.
       return;

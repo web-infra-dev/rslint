@@ -698,3 +698,51 @@ func configuredRuleNameSet(configuredRules []rule.ConfiguredRule) map[string]boo
 	}
 	return names
 }
+
+func TestResolverResolveProjectPoliciesCountsPluginTargets(t *testing.T) {
+	catalog, _ := rules.All().ForESLintPlugins([]config.EslintPluginEntry{
+		{Prefix: "external", RuleNames: []string{"check"}},
+	})
+	entries := config.RslintConfig{
+		{
+			Files: []string{"**/*.ts"},
+			Rules: config.Rules{"no-debugger": "error"},
+		},
+		{
+			Files:   []string{"plugin/**/*.ts"},
+			Plugins: []string{"external"},
+			Rules:   config.Rules{"external/check": "error"},
+		},
+		{
+			Files:   []string{"plugin/disabled/*.ts"},
+			Plugins: []string{"external"},
+			Rules:   config.Rules{"external/check": "off"},
+		},
+	}
+	configs := map[string]config.RslintConfig{"/repo": entries}
+	resolver := NewResolver(ResolverOptions{
+		ConfigsByOwner:       configs,
+		DefaultRootDirectory: "/repo",
+		Catalog:              catalog,
+		PathSpaces:           config.NewPathSpaceSnapshot(configs, nil),
+	})
+	files := []target.File{
+		targetForTest("/repo/native/a.ts", "/repo"),
+		targetForTest("/repo/plugin/b.ts", "/repo"),
+		targetForTest("/repo/plugin/c.ts", "/repo"),
+		targetForTest("/repo/plugin/disabled/d.ts", "/repo"),
+		targetForTest("/repo/unmatched.js", "/repo"),
+	}
+	for _, singleThreaded := range []bool{false, true} {
+		policies, pluginTargets, err := resolver.ResolveProjectPolicies(files, singleThreaded)
+		if err != nil {
+			t.Fatalf("singleThreaded=%v: ResolveProjectPolicies error = %v", singleThreaded, err)
+		}
+		if len(policies) != len(files) {
+			t.Fatalf("singleThreaded=%v: policies len = %d, want %d", singleThreaded, len(policies), len(files))
+		}
+		if pluginTargets != 2 {
+			t.Fatalf("singleThreaded=%v: pluginTargets = %d, want 2", singleThreaded, pluginTargets)
+		}
+	}
+}

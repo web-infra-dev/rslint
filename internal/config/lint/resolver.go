@@ -134,14 +134,39 @@ func (resolver *Resolver) ResolveTarget(file target.File) (config.ResolvedFileCo
 	return fileResolver.ResolveTargetWithMatch(file.Identity(), file.Match()), true
 }
 
+type cachedProjectPolicy struct {
+	policy        config.ProjectPolicy
+	hasPluginRule bool
+}
+
+func hasEslintPluginRule(rules []rule.ConfiguredRule) bool {
+	for _, configured := range rules {
+		if configured.IsEslintPluginRule {
+			return true
+		}
+	}
+	return false
+}
+
 // ProjectPolicies projects the same final config used by lint rules. Every
 // target has an entry: a zero policy requests no project and must not inherit
 // another target's declarations during Program binding. File configuration is
 // resolved concurrently unless singleThreaded is set; policy projection and
 // errors retain the input order.
 func (resolver *Resolver) ProjectPolicies(files []target.File, singleThreaded bool) (map[target.File]config.ProjectPolicy, error) {
+	policies, _, err := resolver.ResolveProjectPolicies(files, singleThreaded)
+	return policies, err
+}
+
+// ResolveProjectPolicies resolves per-target project policies alongside the
+// count of targets that enable at least one ESLint plugin rule.
+func (resolver *Resolver) ResolveProjectPolicies(
+	files []target.File,
+	singleThreaded bool,
+) (map[target.File]config.ProjectPolicy, int, error) {
 	policies := make(map[target.File]config.ProjectPolicy, len(files))
-	resolvedPolicies := make(map[*config.MergedConfig]config.ProjectPolicy)
+	resolvedPolicies := make(map[*config.MergedConfig]cachedProjectPolicy)
+	pluginTargetCount := 0
 	var configs []projectTargetConfig
 	if workers := min(runtime.GOMAXPROCS(0), len(files)); !singleThreaded && workers > 1 {
 		configs = resolver.resolveProjectTargetConfigs(files, workers)
@@ -158,20 +183,26 @@ func (resolver *Resolver) ProjectPolicies(files []target.File, singleThreaded bo
 			resolved, ok = configs[index].resolved, configs[index].available
 		}
 		if !ok {
-			return nil, fmt.Errorf("%s: missing governing configuration", file.Path)
+			return nil, 0, fmt.Errorf("%s: missing governing configuration", file.Path)
 		}
-		policy, cached := resolvedPolicies[resolved.MergedConfig]
+		entry, cached := resolvedPolicies[resolved.MergedConfig]
 		if !cached {
-			var err error
-			policy, err = config.ResolveProjectPolicy(resolved, resolver.defaultRootDirectory)
+			policy, err := config.ResolveProjectPolicy(resolved, resolver.defaultRootDirectory)
 			if err != nil {
-				return nil, fmt.Errorf("%s: %w", file.Path, err)
+				return nil, 0, fmt.Errorf("%s: %w", file.Path, err)
 			}
-			resolvedPolicies[resolved.MergedConfig] = policy
+			entry = cachedProjectPolicy{
+				policy:        policy,
+				hasPluginRule: hasEslintPluginRule(resolved.EnabledRules),
+			}
+			resolvedPolicies[resolved.MergedConfig] = entry
 		}
-		policies[file] = policy
+		policies[file] = entry.policy
+		if entry.hasPluginRule {
+			pluginTargetCount++
+		}
 	}
-	return policies, nil
+	return policies, pluginTargetCount, nil
 }
 
 type projectTargetConfig struct {

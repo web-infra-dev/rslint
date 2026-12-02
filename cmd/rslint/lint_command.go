@@ -356,6 +356,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	var targetPlan target.Plan
 	var configResolver *configLint.Resolver
 	var projectPolicies map[target.File]rslintconfig.ProjectPolicy
+	hasEslintPlugins := !typeCheckOnly && len(eslintPlugins) > 0
 	if !typeCheckOnly || hasProjectOptions {
 		targetDirectories := configCatalog.TargetDirectories
 		if len(args.GlobRoots) > 0 {
@@ -390,9 +391,13 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			GitPolicy:            targetPlan.GitPolicy(),
 			FS:                   fs,
 		})
-		projectPolicies, err = configResolver.ProjectPolicies(targetPlan.Files, singleThreaded)
+		var pluginTargetCount int
+		projectPolicies, pluginTargetCount, err = configResolver.ResolveProjectPolicies(targetPlan.Files, singleThreaded)
 		if err != nil {
 			return abortRun(err.Error(), fmt.Sprintf("error: %v", err))
+		}
+		if hasEslintPlugins && !singleThreaded && pluginTargetCount >= 64 && args.PrewarmPlugins != nil {
+			args.PrewarmPlugins(pluginTargetCount)
 		}
 		pathSpaces = targetPlan.PathSpaces()
 	}
@@ -405,7 +410,6 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		return abortRun(err.Error(), fmt.Sprintf("error: %v", err))
 	}
 	programSession := loader.NewSession(sourceFS)
-	hasEslintPlugins := !typeCheckOnly && len(eslintPlugins) > 0
 	activate := func() error {
 		if completeActivation == nil {
 			return nil
