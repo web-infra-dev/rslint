@@ -2,11 +2,17 @@
 -- tsconfig.json --
 {"compilerOptions": {"allowJs": true, "noEmit": true, "target": "esnext", "module": "nodenext", "jsx": "preserve", "paths": {"@local/*": ["./src/*"], "@broken/*": ["./absent/*"]}}, "include": ["**/*"]}
 -- package.json --
-{"name": "self-package", "exports": {".": "./src/present.js", "./missing": "./src/absent.js"}, "imports": {"#entry": "./src/present.js", "#builtin": "fs", "#absent": "./src/absent.js", "#invalid": [null, "./src/present.js"], "#chart": "chart.js", "#pkg-ts": "pkg.ts"}, "dependencies": {"missing": "*"}}
+{"name": "self-package", "exports": {".": "./src/present.js", "./missing": "./src/absent.js"}, "imports": {"#entry": "./src/present.js", "#builtin": "fs", "#absent": "./src/absent.js", "#invalid": [null, "./src/present.js"], "#chart": "chart.js", "#pkg-ts": "pkg.ts", "#model-dts": "model-pkg/model.d.ts", "#model-dmts": "model-pkg/model.d.mts", "#model-dcts": "model-pkg/model.d.cts"}, "dependencies": {"missing": "*"}}
 -- node_modules/chart.js/index.json --
 {"ok": true}
 -- node_modules/pkg.ts/index.ts --
 export const value = 1;
+-- node_modules/model-pkg/model.ts --
+export const model = 1;
+-- node_modules/model-pkg/model.mts --
+export const model = 1;
+-- node_modules/model-pkg/model.cts --
+export const model = 1;
 -- node_modules/main-dir/package.json --
 {"main": "./sub"}
 -- node_modules/main-dir/sub/index.js --

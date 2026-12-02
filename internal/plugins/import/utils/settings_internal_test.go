@@ -749,7 +749,8 @@ func TestResolveTypeScript(t *testing.T) {
 					"#helper": "helper",
 					"#components/helper": "helper",
 					"#bare-pkg-index": "bare-index-pkg/index",
-					"#json-only-index-ts": "json-only-pkg/index.ts"
+					"#json-only-index-ts": "json-only-pkg/index.ts",
+					"#present-dts": "present-dts-pkg/model.d.ts"
 				}
 			}`)
 			writeEdge("tsconfig.json", `{
@@ -765,6 +766,7 @@ func TestResolveTypeScript(t *testing.T) {
 						"#components/*": ["components/*"],
 						"ui-js-decl/*": ["ui-js-decl/*.js"],
 						"ui-ios/*": ["ui-ios/*.js"],
+						"ui-ts/*": ["ui-components/*.ts"],
 						"ui-decl/*": ["ui-decl/*.ts"],
 						"ui-decl-mts/*": ["ui-decl/*.mts"],
 						"ui-decl-cts/*": ["ui-decl/*.cts"],
@@ -807,6 +809,7 @@ func TestResolveTypeScript(t *testing.T) {
 			wantPkgJSDecl := writeEdge("node_modules/pkg-js-decl/dist/button.js.d.ts", "export declare const b: number;")
 			wantPlatformJS := writeEdge("src/ui-ios/button.ios.js", "export const b = 1;")
 			writeEdge("src/ui-ios/button.ios.ts", "export const b = 1;")
+			wantUITsButton := writeEdge("src/ui-components/button.ts", "export const b = 1;")
 			wantDeclCardDTS := writeEdge("src/ui-decl/card.ios.d.ts", "export declare const card: number;")
 			writeEdge("src/ui-decl/card.d.ios.ts", "export const card = 1;")
 			wantDeclCardDMTS := writeEdge("src/ui-decl/card.ios.d.mts", "export declare const card: number;")
@@ -871,6 +874,9 @@ func TestResolveTypeScript(t *testing.T) {
 			wantUIBareJSDirTS := writeEdge("packages/ui-bare.js/index.ts", "export const d = 1;")
 			wantBarePkgIndex := writeEdge("node_modules/bare-index-pkg/index", "plain text")
 			writeEdge("node_modules/json-only-pkg/index.json", `{"ok":true}`)
+			wantPresentDTS := writeEdge("node_modules/present-dts-pkg/model.d.ts", "export declare const m: number;")
+			wantPresentDMTS := writeEdge("node_modules/present-dts-pkg/model.d.mts", "export declare const m: number;")
+			wantPresentDCTS := writeEdge("node_modules/present-dts-pkg/model.d.cts", "export declare const m: number;")
 			writeEdge("packages/linked-target/package.json", `{"name":"linked-target","main":"../shared/icon.svg"}`)
 			wantLinkedSharedSVG := writeEdge("src/shared/icon.svg", "<svg/>")
 			linkedPkgPath := filepath.Join(edgeDir, "src", "linked-pkg")
@@ -893,6 +899,8 @@ func TestResolveTypeScript(t *testing.T) {
 				import 'ui-js-decl/button';
 				import 'pkg-js-decl/button';
 				import 'ui-ios/button';
+				import 'ui-ts/button';
+				import 'ui-ts/button.ts';
 				import 'ui-decl/card.d';
 				import 'ui-decl-mts/card.d';
 				import 'ui-decl-cts/card.d';
@@ -922,6 +930,10 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#bare-pkg-index';
 				import '#json-only-index-ts';
 				import 'json-only-pkg/index.ts';
+				import '#present-dts';
+				import 'present-dts-pkg/model.d.ts?raw';
+				import 'present-dts-pkg/model.d.mts?raw';
+				import 'present-dts-pkg/model.d.cts?raw';
 				import '~ui-symlink/library';
 				import '~themes/dark#v2';
 				import '~themes/dark#missing';
@@ -937,40 +949,45 @@ func TestResolveTypeScript(t *testing.T) {
 			edgeProgram := loadTSProgram(t, edgeDir, "tsconfig.json")
 			edgeCtx, edgeSources := loadFileSources(t, edgeProgram, edgeEntry)
 			expected := map[string]string{
-				"#components/Button.js":  wantHashComponentIOS,
-				"ui-js-decl/button":      wantButtonJSDecl,
-				"pkg-js-decl/button":     wantPkgJSDecl,
-				"ui-ios/button":          wantPlatformJS,
-				"ui-decl/card.d":         wantDeclCardDTS,
-				"ui-decl-mts/card.d":     wantDeclCardDMTS,
-				"ui-decl-cts/card.d":     wantDeclCardDCTS,
-				"@dir-js":                wantEntryJSIndexJSON,
-				"@dir-ts":                wantEntryTSIndexTSX,
-				"@d-helper":              wantDotHelperJS,
-				"widget":                 wantWidgetDTS,
-				"widget#frag":            wantWidgetJS,
-				"@org/widget":            wantLocalOrgTypes,
-				"widget/sub":             wantLocalWidgetSub,
-				"exported-widget/sub":    wantExportedWidgetDTS,
-				"typed-widget":           wantTypedWidgetDTS,
-				"missing-dts-widget":     wantMissingDTSLocalJS,
-				"missing-ts-main-widget": wantMissingTSMainDTS,
-				"module-field-widget":    wantModuleFieldDTS,
-				"local-ts":               wantTypedLocal,
-				"~ui-main/library":       wantUIMainTS,
-				"~ui-types/library":      wantUITypesDTS,
-				"~ui-rooted/library":     wantUIRootedTS,
-				"~ui-nested/library":     wantUINestedJS,
-				"~ui-bare-index":         wantUIBareIndexTS,
-				"~ui-bare-explicit":      wantUIBareExplicit,
-				"~ui-bare-main":          wantUIBareMainTS,
-				"~ui-bare-js-dir":        wantUIBareJSDirTS,
-				"#bare-pkg-index":        wantBarePkgIndex,
-				"~themes/dark#v2":        wantHashFile,
-				"~themes/dark#missing":   wantHashFallback,
-				"theme-pkg/dark#v2.css":  wantPkgHashCSS,
-				`icons\logo`:             wantLogoSVG,
-				".#frag":                 wantSubIndex,
+				"#components/Button.js":           wantHashComponentIOS,
+				"ui-js-decl/button":               wantButtonJSDecl,
+				"pkg-js-decl/button":              wantPkgJSDecl,
+				"ui-ios/button":                   wantPlatformJS,
+				"ui-ts/button":                    wantUITsButton,
+				"ui-decl/card.d":                  wantDeclCardDTS,
+				"ui-decl-mts/card.d":              wantDeclCardDMTS,
+				"ui-decl-cts/card.d":              wantDeclCardDCTS,
+				"@dir-js":                         wantEntryJSIndexJSON,
+				"@dir-ts":                         wantEntryTSIndexTSX,
+				"@d-helper":                       wantDotHelperJS,
+				"widget":                          wantWidgetDTS,
+				"widget#frag":                     wantWidgetJS,
+				"@org/widget":                     wantLocalOrgTypes,
+				"widget/sub":                      wantLocalWidgetSub,
+				"exported-widget/sub":             wantExportedWidgetDTS,
+				"typed-widget":                    wantTypedWidgetDTS,
+				"missing-dts-widget":              wantMissingDTSLocalJS,
+				"missing-ts-main-widget":          wantMissingTSMainDTS,
+				"module-field-widget":             wantModuleFieldDTS,
+				"local-ts":                        wantTypedLocal,
+				"~ui-main/library":                wantUIMainTS,
+				"~ui-types/library":               wantUITypesDTS,
+				"~ui-rooted/library":              wantUIRootedTS,
+				"~ui-nested/library":              wantUINestedJS,
+				"~ui-bare-index":                  wantUIBareIndexTS,
+				"~ui-bare-explicit":               wantUIBareExplicit,
+				"~ui-bare-main":                   wantUIBareMainTS,
+				"~ui-bare-js-dir":                 wantUIBareJSDirTS,
+				"#bare-pkg-index":                 wantBarePkgIndex,
+				"#present-dts":                    wantPresentDTS,
+				"present-dts-pkg/model.d.ts?raw":  wantPresentDTS,
+				"present-dts-pkg/model.d.mts?raw": wantPresentDMTS,
+				"present-dts-pkg/model.d.cts?raw": wantPresentDCTS,
+				"~themes/dark#v2":                 wantHashFile,
+				"~themes/dark#missing":            wantHashFallback,
+				"theme-pkg/dark#v2.css":           wantPkgHashCSS,
+				`icons\logo`:                      wantLogoSVG,
+				".#frag":                          wantSubIndex,
 			}
 			if symlinkCreated {
 				expected["~ui-symlink/library"] = wantLinkedSharedSVG
@@ -987,7 +1004,7 @@ func TestResolveTypeScript(t *testing.T) {
 			assertTSUnresolved(t, noIndexCtx, noIndexSources, []string{".#frag", ".hidden"})
 			// #imports must not reapply TS paths, disabled arbitrary extensions must not match .d.<ext>.ts,
 			// and root path `/`, paths mapping to `/`, and dotfile `.hidden` must remain unresolved.
-			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden", "~ui-bare-only", "#json-only-index-ts", "json-only-pkg/index.ts"}
+			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden", "~ui-bare-only", "#json-only-index-ts", "json-only-pkg/index.ts", "ui-ts/button.ts"}
 			if runtime.GOOS != "windows" {
 				unresolved = append(unresolved, `../icons\logo.svg`)
 				rootedBS := tspath.NormalizePath(filepath.Join(edgeDir, "src")) + `/icons\logo.svg`

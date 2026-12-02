@@ -112,6 +112,12 @@ func (f *nodeResolutionFS) isDirectoryIndexWithExtension(logical, physical, ext 
 	if len(f.activeDirectories) != 0 || strings.Contains(logical, nodeTargetSuffix+"/") || strings.Contains(logical, nodeExportSuffix+"/") {
 		return true
 	}
+	return f.matchesLogicalTarget(logical, "/index"+ext)
+}
+
+// matchesLogicalTarget reports whether tsgo's logical probe path equals the
+// active request (or mapped #imports target) followed by suffix.
+func (f *nodeResolutionFS) matchesLogicalTarget(logical, suffix string) bool {
 	canonical := func(name string) string {
 		return tspath.GetCanonicalFileName(tspath.NormalizePath(name), f.UseCaseSensitiveFileNames())
 	}
@@ -119,8 +125,16 @@ func (f *nodeResolutionFS) isDirectoryIndexWithExtension(logical, physical, ext 
 	if f.importsTarget != "" {
 		rawRequest = f.importsTarget
 	}
+	isDirProbe := strings.HasPrefix(suffix, "/")
+	if !isDirProbe && tspath.HasTrailingDirectorySeparator(rawRequest) {
+		return false
+	}
 	if tspath.IsExternalModuleNameRelative(rawRequest) {
-		return canonical(logical) == canonical(tspath.CombinePaths(tspath.ResolvePath(f.base, rawRequest), "index"+ext))
+		base := tspath.ResolvePath(f.base, rawRequest)
+		if isDirProbe {
+			return canonical(logical) == canonical(tspath.CombinePaths(base, suffix[1:]))
+		}
+		return canonical(logical) == canonical(base+suffix)
 	}
 	if strings.HasPrefix(rawRequest, "#") {
 		return true
@@ -129,5 +143,5 @@ func (f *nodeResolutionFS) isDirectoryIndexWithExtension(logical, physical, ext 
 	if trimmed == "" {
 		return false
 	}
-	return strings.HasSuffix(canonical(logical), "/node_modules/"+canonical(trimmed)+"/index"+canonical(ext))
+	return strings.HasSuffix(canonical(logical), "/node_modules/"+canonical(trimmed+suffix))
 }

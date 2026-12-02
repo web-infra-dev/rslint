@@ -53,13 +53,27 @@ export default 1;
 -- maps/entry.ts --
 export default 1;
 -- maps/package.json --
-{"name":"self","imports":{"#entry":"./entry.js","#pkg":"pkg","#builtin":"node:fs","#missing":"./absent.js","#directory":"./directory","#files/*":"./files/*.js","#query":"./entry.js?raw","#fragment":"./entry.js#raw","#file-builtin":"./__rslint_node_builtin__.ts","#null":null,"#types":{"types":"./entry.ts"},"#array":[null,"./entry.js"],"#array-fallback":["./absent.js","./entry.js"],"#pattern/*":"./files/*.js","#redirect":"pkg/private","#file-alias":"./entry.js","#json-only-js":"json-only/index.js","#json-only-ts":"json-only/index.ts","#json-only-bare.js":"json-only/index","#js-present":"js-present/index.js"},"exports":{".":"./entry.js","./private":null,"./missing":"./absent.js"}}
+{"name":"self","imports":{"#entry":"./entry.js","#pkg":"pkg","#builtin":"node:fs","#missing":"./absent.js","#directory":"./directory","#files/*":"./files/*.js","#query":"./entry.js?raw","#fragment":"./entry.js#raw","#file-builtin":"./__rslint_node_builtin__.ts","#null":null,"#types":{"types":"./entry.ts"},"#array":[null,"./entry.js"],"#array-fallback":["./absent.js","./entry.js"],"#pattern/*":"./files/*.js","#redirect":"pkg/private","#file-alias":"./entry.js","#json-only-js":"json-only/index.js","#json-only-ts":"json-only/index.ts","#json-only-bare.js":"json-only/index","#js-present":"js-present/index.js","#model-dts":"model-pkg/model.d.ts","#model-dmts":"model-pkg/model.d.mts","#model-dcts":"model-pkg/model.d.cts","#chart-js":"chart-pkg/chart.js"},"exports":{".":"./entry.js","./private":null,"./missing":"./absent.js"}}
 -- maps/node_modules/json-only/index.json --
 {"ok":true}
 -- maps/node_modules/json-only/api.js --
 export default 1;
 -- maps/node_modules/js-present/index.js --
 export default 1;
+-- maps/node_modules/model-pkg/model.ts --
+export const model = 1;
+-- maps/node_modules/model-pkg/model.mts --
+export const model = 1;
+-- maps/node_modules/model-pkg/model.cts --
+export const model = 1;
+-- maps/node_modules/chart-pkg/chart.js.ts --
+export const chart = 1;
+-- maps/helper.mjs --
+export const helper = 1;
+-- maps/config.cjs --
+module.exports = 1;
+-- maps/view.jsx --
+export const view = 1;
 -- maps/entry.js --
 export default 1;
 -- maps/directory/index.js --

@@ -501,13 +501,16 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 			}
 			break
 		}
-		resolved = f.probe(physical, true)
+		if f.matchesLogicalTarget(name, "") {
+			resolved = f.probe(physical, true)
+		}
 	case strings.HasSuffix(physical, ".js"):
 		base := strings.TrimSuffix(physical, ".js")
 		isDirIndex := f.isDirectoryIndex(name, physical)
-		// Do not let tsgo's `.ts`/`.tsx`/`.jsx` -> `.js` replacement probe fall
-		// back to unrelated extensions when the request named another extension.
-		if !isDirIndex && f.explicitExtension != "" && !strings.HasSuffix(base, f.explicitExtension) {
+		// Only accept an implicit directory index or tsgo's appended-`.js` probe
+		// for the full requested filename (not extension-stripped probes such as
+		// `button.ts.ts` -> `button.ts.js` or `model.d.ts` -> `model.js`).
+		if !isDirIndex && !f.matchesLogicalTarget(name, ".js") {
 			return false
 		}
 		resolved = f.probeCandidate(base, false, !f.options.AliasPackageTargets || !isDirIndex)

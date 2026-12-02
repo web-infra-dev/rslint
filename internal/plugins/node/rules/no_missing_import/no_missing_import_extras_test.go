@@ -83,8 +83,8 @@ func TestNoMissingImportExtras(t *testing.T) {
 			{Code: "import type {Value} from 'types-only'; export type {Value} from 'types-only';", FileName: "src/input.ts", Options: []any{}, Settings: map[string]any{}},
 			// imports maps file, package, builtin
 			{Code: "import '#entry'; import '#pkg'; import '#builtin'; import '#js-present'; import '#json-only-bare.js';", FileName: "maps/input.js", Options: []any{}, Settings: map[string]any{}},
-			// hash aliases from tsconfig
-			{Code: "import '#local';", FileName: "maps/input.ts", Options: []any{}, Settings: map[string]any{}},
+			// hash aliases from tsconfig and real .mjs/.cjs/.jsx siblings from TypeScript
+			{Code: "import '#local'; import './helper.mjs'; import './config.cjs'; import './view.jsx';", FileName: "maps/input.ts", Options: []any{}, Settings: map[string]any{}},
 			// builtins and URL runtime imports
 			{Code: "import '_http_agent'; import 'node:fs/promises'; import 'data:text/javascript,0'; import 'https://example.com/a';", FileName: "src/input.js"},
 			// empty modules scope
@@ -124,6 +124,9 @@ func TestNoMissingImportExtras(t *testing.T) {
 			// imports target with explicit extension must not fall back to index.json or mainFiles
 			{Code: "import '#json-only-js'; import 'json-only/index.js'; import '#json-only-ts'; import 'json-only/index.ts';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#json-only-js' in '{{root}}/maps'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 23}, {MessageId: "notFound", Message: message("Can't resolve 'json-only/index.js' in '{{root}}/maps'"), Line: 1, Column: 32, EndLine: 1, EndColumn: 52}, {MessageId: "notFound", Message: message("Can't resolve '#json-only-ts' in '{{root}}/maps'"), Line: 1, Column: 61, EndLine: 1, EndColumn: 76}, {MessageId: "notFound", Message: message("Can't resolve 'json-only/index.ts' in '{{root}}/maps'"), Line: 1, Column: 85, EndLine: 1, EndColumn: 105}}},
 			{Code: "import '#json-only-ts'; import 'json-only/index.ts';", FileName: "maps/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"mainFiles": []any{"api"}}}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#json-only-ts' in '{{root}}/maps'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 23}, {MessageId: "notFound", Message: message("Can't resolve 'json-only/index.ts' in '{{root}}/maps'"), Line: 1, Column: 32, EndLine: 1, EndColumn: 52}}},
+			// declaration targets must not resolve implementation files, and extension aliases apply only to the requested filename
+			{Code: "import '#model-dts'; import '#model-dmts'; import '#model-dcts';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#model-dts' in '{{root}}/maps'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 20}, {MessageId: "notFound", Message: message("Can't resolve '#model-dmts' in '{{root}}/maps'"), Line: 1, Column: 29, EndLine: 1, EndColumn: 42}, {MessageId: "notFound", Message: message("Can't resolve '#model-dcts' in '{{root}}/maps'"), Line: 1, Column: 51, EndLine: 1, EndColumn: 64}}},
+			{Code: "import type { M } from '#model-dts'; import '#chart-js'; import 'chart-pkg/chart.js';", FileName: "maps/input.ts", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#model-dts' in '{{root}}/maps'"), Line: 1, Column: 24, EndLine: 1, EndColumn: 36}, {MessageId: "notFound", Message: message("Can't resolve '#chart-js' in '{{root}}/maps'"), Line: 1, Column: 45, EndLine: 1, EndColumn: 56}, {MessageId: "notFound", Message: message("Can't resolve 'chart-pkg/chart.js' in '{{root}}/maps'"), Line: 1, Column: 65, EndLine: 1, EndColumn: 85}}},
 			// imports #entry?raw
 			{Code: "import '#entry?raw';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Package import #entry?raw is not imported from package {{root}}/maps (see imports field in {{root}}/maps/package.json)"), Line: 1, Column: 8, EndLine: 1, EndColumn: 20}}},
 			// imports #
