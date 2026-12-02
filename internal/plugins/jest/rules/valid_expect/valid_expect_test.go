@@ -2409,6 +2409,41 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Distinct namespace objects (`typeof AsyncAPI` vs `typeof SyncAPI`) and
+			// distinct non-generic return aliases (`/** @internal */ type AsyncReceipt`)
+			// must stay blocked when the result is captured/exported, whereas
+			// equivalent non-generic parameter aliases (`AsyncTitle` vs `SyncTitle`)
+			// and shared namespace objects keep autofixing.
+			{
+				Code: "/** @internal */\nexport namespace AsyncAPI { export const status: string = 'ok'; export const code = 1; }\nexport namespace SyncAPI { export const status: string = 'ok'; export const code = 1; }\ndeclare function test(name: string, cb: () => Promise<void>): typeof AsyncAPI;\ndeclare function test(name: string, cb: () => void): typeof SyncAPI;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "export namespace SharedAPI { export const status: string = 'ok'; export const code = 1; }\ndeclare function test(name: string, cb: () => Promise<void>): typeof SharedAPI;\ndeclare function test(name: string, cb: () => void): typeof SharedAPI;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Output: []string{
+					"export namespace SharedAPI { export const status: string = 'ok'; export const code = 1; }\ndeclare function test(name: string, cb: () => Promise<void>): typeof SharedAPI;\ndeclare function test(name: string, cb: () => void): typeof SharedAPI;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "/** @internal */\nexport type AsyncReceipt = { status: string };\nexport type SyncReceipt = { status: string };\ndeclare function test(name: string, cb: () => Promise<void>): AsyncReceipt;\ndeclare function test(name: string, cb: () => void): SyncReceipt;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "type AsyncTitle = 'works' | 'slow';\ntype SyncTitle = 'works' | 'slow';\ndeclare function test(name: AsyncTitle, cb: () => Promise<void>): void;\ndeclare function test(name: SyncTitle, cb: () => void): void;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Output: []string{
+					"type AsyncTitle = 'works' | 'slow';\ntype SyncTitle = 'works' | 'slow';\ndeclare function test(name: AsyncTitle, cb: () => Promise<void>): void;\ndeclare function test(name: SyncTitle, cb: () => void): void;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 			{
 				Code: func() string {
 					var b strings.Builder
@@ -3099,6 +3134,39 @@ declare global {
 					Output: []string{
 						`export {}; const Promise = { from: "fixture" }; test("waits", async () => { await expect(globalThis.Promise.resolve(7)).resolves.toBe(7); });`,
 					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+			},
+		)
+	})
+
+	// Distinct module namespace objects (`typeof import('./async-api')` vs
+	// `typeof import('./sync-api')`) must not be conflated when the result is
+	// captured/exported (e.g. `/** @internal */ export { status }` + `stripInternal`).
+	t.Run("distinct-module-namespace-return-types", func(t *testing.T) {
+		nsRoot := fixtures.GetRootDir()
+		nsRoot.FS = utils.NewOverlayVFS(nsRoot.FS, map[string]string{
+			tspath.ResolvePath(nsRoot.Dir, "common.ts"): `export const status: string = 'ok';
+`,
+			tspath.ResolvePath(nsRoot.Dir, "sync-api.ts"): `export { status } from './common';
+export const code = 1;
+`,
+			tspath.ResolvePath(nsRoot.Dir, "async-api.ts"): `/** @internal */
+export { status } from './common';
+export const code = 1;
+`,
+		})
+		rule_tester.RunRuleTester(
+			nsRoot,
+			"tsconfig.json",
+			t,
+			&valid_expect.ValidExpectRule,
+			nil,
+			[]rule_tester.InvalidTestCase{
+				{
+					Code: "declare function test(name: string, cb: () => Promise<void>): typeof import('./async-api');\ndeclare function test(name: string, cb: () => void): typeof import('./sync-api');\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
 					},
@@ -3870,6 +3938,24 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			wantHasFix:   false,
 		},
 		{
+			name:         "jest-source-only-unrelated-namespace-const-keeps-private-interface-window.ts",
+			code:         `import { expect } from '@jest/globals'; namespace Other { export const Fixtures = 1 } interface Fixtures { readonly port: number } declare global { interface Window extends Fixtures {} } window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-unrelated-namespace-const-keeps-private-interface-jest-types.ts",
+			code:         `import { test, expect } from '@jest/globals'; namespace Other { export const Fixtures = 1 } interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-enclosing-jest-types-var-shadows-private-interface.ts",
+			code:         `import { test, expect } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { var Fixtures: number; interface GlobalAdditions extends Fixtures {} } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
 			name:         "jest-source-only-script-ambient-module-nested-global-jest-it.ts",
 			code:         `declare module 'some-pkg' { global { namespace jest { interface It { (title: string, cb: () => Promise<void>): number; (title: string, cb: () => void): string } } } } const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
 			wantDiagSize: 1,
@@ -4513,5 +4599,58 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	}
 	if len(genericDiags) != 1 || len(genericDiags[0].Fixes()) == 0 {
 		t.Fatalf("jest-source-only-window-generic-bases-16384x16384 got %d diagnostics (fixes=%v); want 1 fixable diagnostic", len(genericDiags), len(genericDiags) > 0 && len(genericDiags[0].Fixes()) > 0)
+	}
+
+	// Typed scaling: 512 registrations capturing results from two overloads
+	// whose anonymous object properties carry 32 KiB of leading line comments
+	// must cache `@internal`/`@deprecated` scans per declaration rather than
+	// rescanning comments on every call.
+	var commentedOverloads strings.Builder
+	commentBlock := strings.Repeat("// documentation line for receipt value property\n", 700)
+	commentedOverloads.WriteString("declare function test(title: string, cb: () => Promise<void>): {\n")
+	commentedOverloads.WriteString(commentBlock)
+	commentedOverloads.WriteString("  value: number;\n};\n")
+	commentedOverloads.WriteString("declare function test(title: string, cb: () => void): {\n")
+	commentedOverloads.WriteString(commentBlock)
+	commentedOverloads.WriteString("  value: number;\n};\n")
+	for i := range 512 {
+		fmt.Fprintf(&commentedOverloads, "const r%d = test('c%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\nvoid r%d;\n", i, i, i, i, i)
+	}
+	commentProgram, commentFile, err := helper.CreateTestProgram(commentedOverloads.String(), "jest-cached-property-comment-scans.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-cached-property-comment-scans: CreateTestProgram: %v", err)
+	}
+	var commentDiags []rule.RuleDiagnostic
+	commentStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintprogram.NewFromCompiler(commentProgram),
+		File:        commentFile.FileName(),
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     valid_expect.ValidExpectRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return valid_expect.ValidExpectRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				commentDiags = append(commentDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(commentStart); elapsed > 60*time.Millisecond {
+		t.Fatalf("jest-cached-property-comment-scans took %v; expected cached per-declaration scan under 60ms", elapsed)
+	}
+	if len(commentDiags) != 512 {
+		t.Fatalf("jest-cached-property-comment-scans reported %d diagnostics; want 512", len(commentDiags))
+	}
+	for i, d := range commentDiags {
+		if len(d.Fixes()) == 0 {
+			t.Fatalf("jest-cached-property-comment-scans diagnostic %d had no fix; expected autofix", i)
+		}
 	}
 }
