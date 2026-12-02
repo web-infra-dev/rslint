@@ -1611,9 +1611,9 @@ export class WorkerPool {
       () => {
         if (this.closed) return;
         this.failedRecoveryProbes = 0;
-        this.prewarmFailed = false;
         if (originWave > this.lastFailedWave) {
           this.growthDisabled = false;
+          this.prewarmFailed = false;
         }
         this.kickQueue();
       },
@@ -2446,6 +2446,7 @@ export class WorkerPool {
         if (originWave > this.lastFailedWave) {
           this.growthDisabled = false;
           this.failedRecoveryProbes = 0;
+          this.prewarmFailed = false;
         }
         // Replacement is ready and idle — let it pick up queued
         // tasks that piled up while the original was respawning.

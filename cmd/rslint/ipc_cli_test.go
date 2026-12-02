@@ -15,7 +15,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -1035,20 +1034,11 @@ func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testin
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var outMu sync.Mutex
 			var outBuf bytes.Buffer
-			baR, baW := io.Pipe()
-			cli := ipc.NewChannel(baR, writerFunc(func(p []byte) (int, error) {
-				outMu.Lock()
-				defer outMu.Unlock()
-				return outBuf.Write(p)
-			}))
+			cli := ipc.NewChannel(bytes.NewReader(nil), &outBuf)
 			t.Cleanup(func() {
 				_ = cli.Close()
-				_ = baW.Close()
-				_ = baR.Close()
 			})
-			cli.Start()
 
 			catalog := explicitConfigCatalogForTest(dir, entries)
 			catalog.EslintPlugins = []config.EslintPluginEntry{{Prefix: "external", RuleNames: []string{"check"}}}
@@ -1084,10 +1074,7 @@ func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testin
 				t.Fatalf("prewarm calls = %v, want %v", prewarms, tc.wantPrewarms)
 			}
 
-			outMu.Lock()
-			wireBytes := bytes.Clone(outBuf.Bytes())
-			outMu.Unlock()
-			reader := bufio.NewReader(bytes.NewReader(wireBytes))
+			reader := bufio.NewReader(&outBuf)
 			var wireFrames []map[string]any
 			for {
 				msg, err := ipc.ReadFrame(reader)
@@ -1117,7 +1104,3 @@ func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testin
 		})
 	}
 }
-
-type writerFunc func([]byte) (int, error)
-
-func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
