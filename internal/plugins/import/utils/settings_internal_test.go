@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"weak"
@@ -33,6 +34,7 @@ type countingFS struct {
 	vfs.FS
 	fileChecks atomic.Int64
 	dirChecks  atomic.Int64
+	readCount  atomic.Int64
 }
 
 func (f *countingFS) FileExists(p string) bool {
@@ -43,6 +45,11 @@ func (f *countingFS) FileExists(p string) bool {
 func (f *countingFS) DirectoryExists(p string) bool {
 	f.dirChecks.Add(1)
 	return f.FS.DirectoryExists(p)
+}
+
+func (f *countingFS) ReadFile(p string) (string, bool) {
+	f.readCount.Add(1)
+	return f.FS.ReadFile(p)
 }
 
 // TestModuleSettingsKeySeparatesListElements locks in that the cache key keeps
@@ -1168,6 +1175,8 @@ func TestResolveTypeScript(t *testing.T) {
 					"#pkg-main-jsx": "main-jsx-pkg",
 					"#pkg-dev-mjs-then-jsx": "dev-mjs-pkg/entry",
 					"#pkg-symlink-jsx": "symlink-jsx-pkg/view.jsx",
+					"#pkg-jsx-dir-main": "jsx-dir-main-pkg",
+					"#pkg-jsx-double-ext": "jsx-double-ext-pkg/view.jsx",
 					"#wild-query": "wild-pkg/theme.css?raw",
 					"#wild-frag": "wild-pkg/theme.css#blue",
 					"#wild-missing": ["wild-pkg/missing.css?raw", "./src/theme.css"],
@@ -1281,6 +1290,11 @@ func TestResolveTypeScript(t *testing.T) {
 			writeCond("src/impl/shared.jsx", "export default 2;")
 			wantSymlinkViewJSX := writeCond("node_modules/symlink-jsx-pkg/view.jsx", "export default 3;")
 			symlinkViewTSCreated := os.Symlink(filepath.Join(condDir, "src", "impl", "shared.ts"), filepath.Join(condDir, "node_modules", "symlink-jsx-pkg", "view.ts")) == nil
+			writeCond("node_modules/jsx-dir-main-pkg/package.json", `{"name":"jsx-dir-main-pkg","main":"./component.jsx"}`)
+			wantJSXDirIndexTS := writeCond("node_modules/jsx-dir-main-pkg/component.jsx/index.ts", "export default 1;")
+			writeCond("node_modules/jsx-dir-main-pkg/component.jsx/index.jsx", "export default 2;")
+			wantJSXDoubleExtTS := writeCond("node_modules/jsx-double-ext-pkg/view.jsx.ts", "export default 1;")
+			writeCond("node_modules/jsx-double-ext-pkg/view.jsx.jsx", "export default 2;")
 			writeCond("node_modules/wild-pkg/package.json", `{"name":"wild-pkg","exports":{"./*":"./*"}}`)
 			wantWildCSS := writeCond("node_modules/wild-pkg/theme.css", ".wild{}")
 			writeCond("node_modules/no-ext-pkg/index.ts", "export const ext = 1;")
@@ -1326,6 +1340,8 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#pkg-main-jsx';
 				import '#pkg-dev-mjs-then-jsx';
 				import '#pkg-symlink-jsx';
+				import '#pkg-jsx-dir-main';
+				import '#pkg-jsx-double-ext';
 				import '#wild-query';
 				import '#wild-frag';
 				import '#wild-missing';
@@ -1393,6 +1409,8 @@ func TestResolveTypeScript(t *testing.T) {
 				"#pkg-nested-manifest-jsx":      wantNestedManifestJSX,
 				"#pkg-main-jsx":                 wantMainJSX,
 				"#pkg-dev-mjs-then-jsx":         wantDevMJSFallbackJSX,
+				"#pkg-jsx-dir-main":             wantJSXDirIndexTS,
+				"#pkg-jsx-double-ext":           wantJSXDoubleExtTS,
 				"#wild-query":                   wantWildCSS,
 				"#wild-frag":                    wantWildCSS,
 				"#dist-output":                  wantThemeSrcTS,
@@ -1715,6 +1733,55 @@ func TestResolveTypeScript(t *testing.T) {
 			}
 			if pass2Checks := cfs.fileChecks.Load() + cfs.dirChecks.Load(); pass2Checks != 0 {
 				t.Fatalf("pass 2 over %d files made %d FS checks (file=%d, dir=%d), want 0", fileCount, pass2Checks, cfs.fileChecks.Load(), cfs.dirChecks.Load())
+			}
+
+			// Explicit .ts exports with adjacent .d.ts files must not trigger a second traced lookup.
+			tsOnlyExportsDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(tsOnlyExportsDir); err == nil {
+				tsOnlyExportsDir = resolved
+			}
+			writeTSExport := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(tsOnlyExportsDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeTSExport("package.json", `{"name":"ts-exports-app","type":"module","imports":{"#api/*":"ui/*"}}`)
+			writeTSExport("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+			writeTSExport("node_modules/ui/package.json", `{"name":"ui","exports":{"./*":"./src/*.ts"}}`)
+			const distinctCount = 20
+			var importLines strings.Builder
+			wantBySpec := make(map[string]string, distinctCount)
+			for i := range distinctCount {
+				name := fmt.Sprintf("m%02d", i)
+				wantBySpec["#api/"+name] = writeTSExport("node_modules/ui/src/"+name+".ts", "export const x = 1;")
+				writeTSExport("node_modules/ui/src/"+name+".d.ts", "export declare const x: number;")
+				fmt.Fprintf(&importLines, "import '#api/%s';\n", name)
+			}
+			tsExportsEntry := writeTSExport("src/index.ts", importLines.String())
+			tsCFS := &countingFS{FS: osvfs.FS()}
+			tsNormDir := tspath.NormalizePath(tsOnlyExportsDir)
+			tsHost := rslintUtils.CreateCompilerHost(tsNormDir, tsCFS)
+			tsComp, err := rslintUtils.CreateProgram(true, tsCFS, tsNormDir, "tsconfig.json", tsHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tsProg := program.NewFromCompiler(tsComp)
+			tsCtx, tsBySpec := loadFileSources(t, tsProg, tsExportsEntry)
+			tsCFS.readCount.Store(0)
+			for spec, want := range wantBySpec {
+				got, ok := ResolveTypeScript(tsCtx, spec, tsBySpec[spec])
+				if !ok || got != want {
+					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", spec, got, ok, want)
+				}
+			}
+			if reads := tsCFS.readCount.Load(); reads > distinctCount+2 {
+				t.Fatalf("%d distinct .ts exports with adjacent .d.ts triggered %d ReadFile calls, want <= %d (no second traced lookup)", distinctCount, reads, distinctCount+2)
 			}
 		})
 

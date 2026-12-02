@@ -73,13 +73,21 @@ type singlePackageImportFS struct {
 	vfs.FS
 	pkgJSONPath string
 	pkgJSONText string
+	sawTSXProbe bool
 }
 
-func (f singlePackageImportFS) ReadFile(p string) (string, bool) {
+func (f *singlePackageImportFS) ReadFile(p string) (string, bool) {
 	if tspath.ComparePaths(p, f.pkgJSONPath, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}) == 0 {
 		return f.pkgJSONText, true
 	}
 	return f.FS.ReadFile(p)
+}
+
+func (f *singlePackageImportFS) FileExists(p string) bool {
+	if !f.sawTSXProbe && tspath.FileExtensionIs(p, tspath.ExtensionTsx) {
+		f.sawTSXProbe = true
+	}
+	return f.FS.FileExists(p)
 }
 
 func importMemberName(member hujson.ObjectMember) string {
@@ -323,12 +331,13 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 	cloned.PathsBasePath = ""
 	cloned.RootDirs = nil
 	cloned.TraceResolution = core.TSFalse
+	importFS := &singlePackageImportFS{
+		FS:          r.p.FS(),
+		pkgJSONPath: tspath.CombinePaths(r.pkgDir, "package.json"),
+		pkgJSONText: buf.String(),
+	}
 	host := resolutionHost{
-		fs: singlePackageImportFS{
-			FS:          r.p.FS(),
-			pkgJSONPath: tspath.CombinePaths(r.pkgDir, "package.json"),
-			pkgJSONText: buf.String(),
-		},
+		fs:               importFS,
 		currentDirectory: r.p.CurrentDirectory(),
 	}
 	resolver := module.NewResolver(host, cloned, "", "", nil)
@@ -341,7 +350,7 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 	if logicalPath == "" {
 		logicalPath = resolved.ResolvedFileName
 	}
-	if alignJSX && resolved.Extension == tspath.ExtensionTs && tspath.FileExtensionIs(logicalPath, tspath.ExtensionTs) && !tspath.FileExtensionIsOneOf(logicalPath, tspath.SupportedDeclarationExtensions) {
+	if alignJSX && importFS.sawTSXProbe && resolved.Extension == tspath.ExtensionTs && tspath.FileExtensionIs(logicalPath, tspath.ExtensionTs) && !tspath.FileExtensionIsOneOf(logicalPath, tspath.SupportedDeclarationExtensions) {
 		stem := tspath.RemoveExtension(logicalPath, tspath.ExtensionTs)
 		dtsSibling := stem + tspath.ExtensionDts
 		jsxSibling := stem + tspath.ExtensionJsx
@@ -351,7 +360,7 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 			tracedOptions := cloned.Clone()
 			tracedOptions.TraceResolution = core.TSTrue
 			_, traces := module.NewResolver(host, tracedOptions, "", "", nil).ResolveModuleName(request, pkgAnchor, r.mode, nil)
-			if resolvedFromJSXTarget(traces, logicalPath, r.p.FS().UseCaseSensitiveFileNames()) {
+			if resolvedFromJSXTarget(traces, logicalPath, r.options.ModuleSuffixes, r.p.FS().UseCaseSensitiveFileNames()) {
 				sibling := jsxSibling
 				ext := tspath.ExtensionJsx
 				if hasDTS {
@@ -372,28 +381,43 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 }
 
 // resolvedFromJSXTarget reports whether tsgo resolved logicalPath by stripping
-// a `.jsx` extension (covering direct paths, package exports, main, and
-// typesVersions without reimplementing TypeScript's resolution rules).
-func resolvedFromJSXTarget(traces []module.DiagAndArgs, logicalPath string, caseSensitive bool) bool {
+// a `.jsx` extension from that same file stem (covering direct paths, package
+// exports, main, and typesVersions while excluding directory index lookups and
+// appended extensions such as `view.jsx.ts`).
+func resolvedFromJSXTarget(traces []module.DiagAndArgs, logicalPath string, moduleSuffixes []string, caseSensitive bool) bool {
 	compareOpts := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: caseSensitive}
-	var strippedExt string
+	resolvedStem := tspath.RemoveExtension(logicalPath, tspath.ExtensionTs)
+	matchesStem := func(strippedStem string) bool {
+		if tspath.ComparePaths(resolvedStem, strippedStem, compareOpts) == 0 {
+			return true
+		}
+		for _, suffix := range moduleSuffixes {
+			if suffix != "" && tspath.ComparePaths(resolvedStem, strippedStem+suffix, compareOpts) == 0 {
+				return true
+			}
+		}
+		return false
+	}
+	var strippedExt, strippedStem string
 	for _, entry := range traces {
 		switch entry.Message {
 		case diagnostics.File_name_0_has_a_1_extension_stripping_it:
 			if len(entry.Args) >= 2 {
+				candidate, _ := entry.Args[0].(string)
 				strippedExt, _ = entry.Args[1].(string)
+				strippedStem = tspath.RemoveExtension(candidate, strippedExt)
 			}
 		case diagnostics.File_0_does_not_exist:
 			// Still probing extensions for the same stripped candidate.
 		case diagnostics.File_0_exists_use_it_as_a_name_resolution_result:
 			if len(entry.Args) >= 1 {
 				if file, _ := entry.Args[0].(string); tspath.ComparePaths(file, logicalPath, compareOpts) == 0 {
-					return strippedExt == tspath.ExtensionJsx
+					return strippedExt == tspath.ExtensionJsx && matchesStem(strippedStem)
 				}
 			}
-			strippedExt = ""
+			strippedExt, strippedStem = "", ""
 		default:
-			strippedExt = ""
+			strippedExt, strippedStem = "", ""
 		}
 	}
 	return false
