@@ -1854,16 +1854,80 @@ func TestResolveTypeScript(t *testing.T) {
 			if checks := hoistCFS.srcTSChecks.Load(); checks > 2*distinctCount+2 {
 				t.Fatalf("%d hoisted .ts exports with adjacent .d.ts triggered %d .ts FileExists checks, want <= %d (no second traced lookup)", distinctCount, checks, 2*distinctCount+2)
 			}
-			// packagejson.Read must share the cached raw manifest text populated during resolution without rereading disk.
+			// ResolveTypeScript must not eagerly decode dependency manifests, and packagejson.Read
+			// must share the cached raw manifest text without rereading disk.
 			readsBeforeDecode := hoistCFS.readCount.Load()
 			for i := range distinctCount {
 				pkgDir := tspath.NormalizePath(filepath.Join(hoistReadsDir, "node_modules", fmt.Sprintf("ui-m%02d", i)))
+				if pkg, decoded, _, ok := packagejson.ReadOrText(hoistReadsProg, pkgDir); decoded || pkg != nil || !ok {
+					t.Fatalf("ReadOrText(%q) before Read = (%#v, %v, %v), want (nil, false, true)", pkgDir, pkg, decoded, ok)
+				}
 				if pkg := packagejson.Read(hoistReadsProg, pkgDir); pkg == nil || pkg.Field("name") != fmt.Sprintf("ui-m%02d", i) {
 					t.Fatalf("packagejson.Read(%q) = %#v", pkgDir, pkg)
+				}
+				if !packageHasExports(hoistReadsProg, pkgDir) {
+					t.Fatalf("packageHasExports(%q) after Read = false, want true", pkgDir)
 				}
 			}
 			if extra := hoistCFS.readCount.Load() - readsBeforeDecode; extra != 0 {
 				t.Fatalf("packagejson.Read after ResolveTypeScript triggered %d extra ReadFile calls, want 0", extra)
+			}
+
+			// Importing packages by name first (decoding manifests via packagejson.Read) and then
+			// via subpath aliases must reuse the decoded exports field without rereading manifests.
+			aliasAfterNameDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(aliasAfterNameDir); err == nil {
+				aliasAfterNameDir = resolved
+			}
+			writeAliasAfterName := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(aliasAfterNameDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeAliasAfterName("package.json", `{"name":"alias-after-name","type":"module","imports":{"#api/*":"ui-*/entry"}}`)
+			writeAliasAfterName("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+			var aliasAfterNameLines strings.Builder
+			aliasAfterNameWant := make(map[string]string, distinctCount)
+			for i := range distinctCount {
+				name := fmt.Sprintf("m%02d", i)
+				writeAliasAfterName("node_modules/ui-"+name+"/package.json", `{"name":"ui-`+name+`","main":"./dist/index.js","exports":{"./entry":"./src/entry.ts"}}`)
+				writeAliasAfterName("node_modules/ui-"+name+"/dist/index.js", "export const main = 1;")
+				aliasAfterNameWant["#api/"+name] = writeAliasAfterName("node_modules/ui-"+name+"/src/entry.ts", "export const entry = 1;")
+				fmt.Fprintf(&aliasAfterNameLines, "import 'ui-%s';\nimport '#api/%s';\n", name, name)
+			}
+			aliasAfterNameEntry := writeAliasAfterName("src/index.ts", aliasAfterNameLines.String())
+			aliasAfterNameCFS := &countingFS{FS: osvfs.FS()}
+			aliasAfterNameNorm := tspath.NormalizePath(aliasAfterNameDir)
+			aliasAfterNameHost := rslintUtils.CreateCompilerHost(aliasAfterNameNorm, aliasAfterNameCFS)
+			aliasAfterNameComp, err := rslintUtils.CreateProgram(true, aliasAfterNameCFS, aliasAfterNameNorm, "tsconfig.json", aliasAfterNameHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aliasAfterNameProg := program.NewFromCompiler(aliasAfterNameComp)
+			aliasAfterNameCtx, aliasAfterNameBySpec := loadFileSources(t, aliasAfterNameProg, aliasAfterNameEntry)
+			aliasAfterNameResolver := NewImportResolver(aliasAfterNameCtx)
+			for i := range distinctCount {
+				spec := fmt.Sprintf("ui-m%02d", i)
+				if _, ok, errMsg := aliasAfterNameResolver.Resolve(aliasAfterNameBySpec[spec]); !ok {
+					t.Fatalf("Resolve(%q) failed: %s", spec, errMsg)
+				}
+			}
+			aliasAfterNameCFS.readCount.Store(0)
+			for spec, want := range aliasAfterNameWant {
+				got, ok := ResolveTypeScript(aliasAfterNameCtx, spec, aliasAfterNameBySpec[spec])
+				if !ok || got != want {
+					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", spec, got, ok, want)
+				}
+			}
+			// Only the host package.json may be read; all dependency manifests were already decoded.
+			if reads := aliasAfterNameCFS.readCount.Load(); reads > 1 {
+				t.Fatalf("%d subpath aliases after name imports triggered %d ReadFile calls, want <= 1", distinctCount, reads)
 			}
 
 			// Traced lookups that actually run (same-stem .tsx probe + adjacent .d.ts) must reuse

@@ -106,12 +106,16 @@ func TestNearestPackagePolicies(t *testing.T) {
 	if text, ok := ReadText(nil, "/"); ok || text != "" {
 		t.Fatalf("ReadText(nil) = (%q, %v), want (\"\", false)", text, ok)
 	}
+	if pkg, decoded, text, ok := ReadOrText(nil, "/"); pkg != nil || decoded || text != "" || ok {
+		t.Fatalf("ReadOrText(nil) = (%#v, %v, %q, %v), want (nil, false, \"\", false)", pkg, decoded, text, ok)
+	}
 }
 
 func TestReadTextSharesCacheWithRead(t *testing.T) {
 	base := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, true), map[string]string{
-		"/package-metadata/package.json":         `{"name":"demo","scripts":{"build":"tsc"}}`,
-		"/package-metadata/invalid/package.json": "{",
+		"/package-metadata/package.json":            `{"name":"demo","scripts":{"build":"tsc"}}`,
+		"/package-metadata/invalid/package.json":    "{",
+		"/package-metadata/concurrent/package.json": `{"name":"conc","exports":"./index.js"}`,
 	})
 	counting := &readCountingFS{FS: base}
 	p, err := program.NewFromRoots(program.RootOptions{
@@ -129,38 +133,74 @@ func TestReadTextSharesCacheWithRead(t *testing.T) {
 	if got, gotOK := ReadText(p, "."); !gotOK || got != text {
 		t.Fatalf("relative ReadText = (%q, %v)", got, gotOK)
 	}
+	if pkg, decoded, rawText, rawOK := ReadOrText(p, "."); pkg != nil || decoded || !rawOK || rawText != text {
+		t.Fatalf("ReadOrText before Read = (%#v, %v, %q, %v)", pkg, decoded, rawText, rawOK)
+	}
 	if reads := counting.reads.Load(); reads != 1 {
 		t.Fatalf("ReadText read file %d times, want 1", reads)
 	}
 
-	// Decoding on demand via Read must reuse the cached raw manifest text.
+	// Decoding on demand via Read must reuse the cached raw manifest text and surface via ReadOrText.
 	pkg := Read(p, ".")
 	if pkg == nil || pkg.Field("scripts", "build") != "tsc" || pkg.Text() != text {
 		t.Fatalf("Read after ReadText = %#v", pkg)
+	}
+	if gotPkg, decoded, rawText, rawOK := ReadOrText(p, "."); gotPkg != pkg || !decoded || !rawOK || rawText != text {
+		t.Fatalf("ReadOrText after Read = (%#v, %v, %q, %v)", gotPkg, decoded, rawText, rawOK)
 	}
 	if reads := counting.reads.Load(); reads != 1 {
 		t.Fatalf("Read after ReadText performed extra ReadFile (%d total, want 1)", reads)
 	}
 
 	// Malformed manifests are returned verbatim by ReadText and rejected by Read without rereading.
-	if bad, badOK := ReadText(p, "/package-metadata/invalid"); !badOK || bad != "{" {
-		t.Fatalf("ReadText(invalid) = (%q, %v), want (\"{\", true)", bad, badOK)
+	if badPkg, decoded, bad, badOK := ReadOrText(p, "/package-metadata/invalid"); badPkg != nil || decoded || !badOK || bad != "{" {
+		t.Fatalf("ReadOrText(invalid) before Read = (%#v, %v, %q, %v)", badPkg, decoded, bad, badOK)
 	}
 	if badPkg := Read(p, "/package-metadata/invalid"); badPkg != nil {
 		t.Fatalf("Read(invalid) = %#v, want nil", badPkg)
+	}
+	if badPkg, decoded, bad, badOK := ReadOrText(p, "/package-metadata/invalid"); badPkg != nil || !decoded || !badOK || bad != "{" {
+		t.Fatalf("ReadOrText(invalid) after Read = (%#v, %v, %q, %v)", badPkg, decoded, bad, badOK)
 	}
 	if reads := counting.reads.Load(); reads != 2 {
 		t.Fatalf("invalid manifest reads = %d, want 2", reads)
 	}
 
-	// Missing manifests are cached across ReadText and Read.
+	// Missing manifests are cached across ReadText, ReadOrText, and Read.
 	if missing, missingOK := ReadText(p, "/package-metadata/missing"); missingOK || missing != "" {
 		t.Fatalf("ReadText(missing) = (%q, %v), want (\"\", false)", missing, missingOK)
 	}
 	if missingPkg := Read(p, "/package-metadata/missing"); missingPkg != nil {
 		t.Fatalf("Read(missing) = %#v, want nil", missingPkg)
 	}
+	if missingPkg, decoded, missing, missingOK := ReadOrText(p, "/package-metadata/missing"); missingPkg != nil || !decoded || missingOK || missing != "" {
+		t.Fatalf("ReadOrText(missing) after Read = (%#v, %v, %q, %v)", missingPkg, decoded, missing, missingOK)
+	}
 	if reads := counting.reads.Load(); reads != 3 {
 		t.Fatalf("missing manifest reads = %d, want 3", reads)
+	}
+
+	// Concurrent Read and ReadOrText on the same directory must remain race-free and read once.
+	var group sync.WaitGroup
+	for range 8 {
+		group.Go(func() {
+			got := Read(p, "/package-metadata/concurrent")
+			if got == nil || got.Field("exports") != "./index.js" {
+				t.Errorf("concurrent Read = %#v", got)
+			}
+		})
+		group.Go(func() {
+			gotPkg, decoded, rawText, rawOK := ReadOrText(p, "/package-metadata/concurrent")
+			if !rawOK || rawText == "" {
+				t.Errorf("concurrent ReadOrText = (%#v, %v, %q, %v)", gotPkg, decoded, rawText, rawOK)
+			}
+			if decoded && (gotPkg == nil || gotPkg.Field("exports") != "./index.js") {
+				t.Errorf("concurrent decoded ReadOrText = %#v", gotPkg)
+			}
+		})
+	}
+	group.Wait()
+	if reads := counting.reads.Load(); reads != 4 {
+		t.Fatalf("concurrent manifest reads = %d, want 4", reads)
 	}
 }

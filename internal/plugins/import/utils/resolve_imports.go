@@ -582,13 +582,25 @@ func (r *hashImportState) resolveRelativeCandidate(relTarget string) string {
 	return ""
 }
 
+func hasTruthyExports(value any) bool {
+	switch value {
+	case nil, false, "", float64(0):
+		return false
+	default:
+		return true
+	}
+}
+
 func packageHasExports(p *program.Program, pkgRoot string) bool {
+	pkg, decoded, text, ok := packagejson.ReadOrText(p, pkgRoot)
+	if decoded {
+		return pkg != nil && hasTruthyExports(pkg.Field("exports"))
+	}
+	if !ok || (!strings.Contains(text, "exports") && !strings.Contains(text, `\u`)) {
+		return false
+	}
 	pkgRoot = tspath.ResolvePath(p.CurrentDirectory(), pkgRoot)
 	return program.Cached(p, packageHasExportsKey(pkgRoot), func() bool {
-		text, ok := packagejson.ReadText(p, pkgRoot)
-		if !ok {
-			return false
-		}
 		var raw map[string]json.RawMessage
 		if json.Unmarshal([]byte(text), &raw) != nil {
 			return false
@@ -604,12 +616,7 @@ func packageHasExports(p *program.Program, pkgRoot string) bool {
 		if json.Unmarshal(exportsRaw, &exports) != nil {
 			return false
 		}
-		switch exports {
-		case nil, false, "", float64(0):
-			return false
-		default:
-			return true
-		}
+		return hasTruthyExports(exports)
 	})
 }
 

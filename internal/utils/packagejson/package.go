@@ -4,6 +4,8 @@ package packagejson
 
 import (
 	"encoding/json"
+	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -16,46 +18,75 @@ type Package struct {
 	data      map[string]any
 }
 
-type packageKey string
-type packageTextKey string
+type packageEntryKey string
 
-type packageText struct {
-	text string
-	ok   bool
+type packageEntry struct {
+	directory string
+	text      string
+	ok        bool
+
+	decodeOnce sync.Once
+	decoded    atomic.Bool
+	pkg        *Package
+}
+
+func readEntry(p *program.Program, directory string) *packageEntry {
+	if p.FS() == nil {
+		return nil
+	}
+	directory = tspath.ResolvePath(p.CurrentDirectory(), directory)
+	return program.Cached(p, packageEntryKey(directory), func() *packageEntry {
+		text, ok := p.FS().ReadFile(tspath.ResolvePath(directory, "package.json"))
+		return &packageEntry{directory: directory, text: text, ok: ok}
+	})
+}
+
+func (e *packageEntry) decode() *Package {
+	e.decodeOnce.Do(func() {
+		if e.ok {
+			var data map[string]any
+			if json.Unmarshal([]byte(e.text), &data) == nil && data != nil {
+				e.pkg = &Package{directory: e.directory, text: e.text, data: data}
+			}
+		}
+		e.decoded.Store(true)
+	})
+	return e.pkg
 }
 
 // ReadText reads raw package.json text in directory without decoding its JSON
 // fields. Missing files are cached as ok=false for the Program generation.
 func ReadText(p *program.Program, directory string) (string, bool) {
-	if p.FS() == nil {
+	entry := readEntry(p, directory)
+	if entry == nil {
 		return "", false
 	}
-	directory = tspath.ResolvePath(p.CurrentDirectory(), directory)
-	entry := program.Cached(p, packageTextKey(directory), func() packageText {
-		text, ok := p.FS().ReadFile(tspath.ResolvePath(directory, "package.json"))
-		return packageText{text: text, ok: ok}
-	})
 	return entry.text, entry.ok
+}
+
+// ReadOrText returns an already-decoded Package when Read has previously
+// decoded directory in this Program (decoded=true; pkg is nil for missing or
+// invalid manifests). Otherwise decoded is false and text/ok carry the cached
+// raw file contents without decoding JSON fields.
+func ReadOrText(p *program.Program, directory string) (pkg *Package, decoded bool, text string, ok bool) {
+	entry := readEntry(p, directory)
+	if entry == nil {
+		return nil, false, "", false
+	}
+	if entry.decoded.Load() {
+		return entry.pkg, true, entry.text, entry.ok
+	}
+	return nil, false, entry.text, entry.ok
 }
 
 // Read reads package.json in directory. Missing files, malformed JSON and
 // non-object roots return nil. The result, including failures, is cached.
 func Read(p *program.Program, directory string) *Package {
-	if p.FS() == nil {
+	entry := readEntry(p, directory)
+	if entry == nil {
 		return nil
 	}
-	directory = tspath.ResolvePath(p.CurrentDirectory(), directory)
-	return program.Cached(p, packageKey(directory), func() *Package {
-		text, ok := ReadText(p, directory)
-		if !ok {
-			return nil
-		}
-		var data map[string]any
-		if json.Unmarshal([]byte(text), &data) != nil || data == nil {
-			return nil
-		}
-		return &Package{directory: directory, text: text, data: data}
-	})
+	return entry.decode()
 }
 
 // FindNearest reads the closest package.json to a source file. An invalid
