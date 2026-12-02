@@ -175,6 +175,17 @@ type emitFingerprintKey struct {
 	scopeNode *ast.Node
 }
 
+type emitSymbolAccessKey struct {
+	sym       *ast.Symbol
+	scopeNode *ast.Node
+	meaning   ast.SymbolFlags
+}
+
+type cachedSameFileNamespaces struct {
+	scopes []*ast.Node
+	ok     bool
+}
+
 type emittedTypeFingerprint struct {
 	text     string
 	symbols  []*ast.Symbol
@@ -237,6 +248,7 @@ type AsyncAssertionResolver struct {
 	ambientModuleTypeSpec                 map[string]string
 	ambientModuleHasInternalAlias         map[string]bool
 	ambientModuleSameSpecDecls            map[ambientModuleDeclKey][]*ast.Node
+	ambientModuleSameSpecShadowCache      map[ambientModuleDeclKey]bool
 	frameworkExportFlagsCache             map[*ast.Symbol]uint8
 	frameworkNamespaceCache               map[*ast.Symbol]cachedFrameworkNamespace
 	sourceOnlyRequireSafeCache            map[*ast.Symbol]bool
@@ -249,7 +261,14 @@ type AsyncAssertionResolver struct {
 	declInternalCache                     map[*ast.Node]bool
 	memberDeclDeprecatedCache             map[*ast.Node]bool
 	observableTypeEqualCache              map[observableTypePairKey]bool
+	emitNodeBuilder                       *checker.NodeBuilder
+	emitPrinter                           *printer.Printer
 	emitFingerprintCache                  map[emitFingerprintKey]emittedTypeFingerprint
+	emitSymbolAccessCache                 map[emitSymbolAccessKey]bool
+	checkedFileHasSameFileNamespace       bool
+	fileHasSameFileNS                     bool
+	symbolSameFileNamespacesCache         map[*ast.Symbol][]*ast.Node
+	typeSameFileNamespacesCache           map[*checker.Type]cachedSameFileNamespaces
 }
 
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
@@ -1031,20 +1050,6 @@ func (r *AsyncAssertionResolver) typeMembersHaveAmbientGlobalObjRisk(members *as
 	return false
 }
 
-// interfaceHasAmbientGlobalObjRisk reports whether an ambient interface could
-// contribute test/hook/`expect`/`Promise` members (directly, via an unknown
-// computed property, via a matching index signature, or via an `extends`
-// clause) if merged into a global/Jest augmentation target.
-func (r *AsyncAssertionResolver) interfaceHasAmbientGlobalObjRisk(iface *ast.InterfaceDeclaration) bool {
-	if iface == nil {
-		return false
-	}
-	if iface.HeritageClauses != nil && len(iface.HeritageClauses.Nodes) > 0 {
-		return true
-	}
-	return r.typeMembersHaveAmbientGlobalObjRisk(iface.Members)
-}
-
 func (r *AsyncAssertionResolver) typeNodeHasAmbientGlobalObjRisk(t *ast.Node, depth int) bool {
 	if t == nil || depth > 4 {
 		return true
@@ -1056,8 +1061,36 @@ func (r *AsyncAssertionResolver) typeNodeHasAmbientGlobalObjRisk(t *ast.Node, de
 		return true
 	}
 	switch t.Kind {
+	case ast.KindStringKeyword, ast.KindNumberKeyword, ast.KindBooleanKeyword,
+		ast.KindBigIntKeyword, ast.KindSymbolKeyword, ast.KindVoidKeyword,
+		ast.KindUndefinedKeyword, ast.KindNeverKeyword, ast.KindLiteralType,
+		ast.KindTemplateLiteralType, ast.KindArrayType, ast.KindTupleType:
+		return false
+	case ast.KindTypeOperator:
+		to := t.AsTypeOperatorNode()
+		if to == nil {
+			return true
+		}
+		if to.Operator == ast.KindUniqueKeyword {
+			return false
+		}
+		if to.Operator == ast.KindReadonlyKeyword {
+			return r.typeNodeHasAmbientGlobalObjRisk(to.Type, depth+1)
+		}
+		return true
 	case ast.KindTypeLiteral:
 		return r.typeMembersHaveAmbientGlobalObjRisk(t.AsTypeLiteralNode().Members)
+	case ast.KindUnionType:
+		ut := t.AsUnionTypeNode()
+		if ut == nil || ut.Types == nil || len(ut.Types.Nodes) == 0 {
+			return true
+		}
+		for _, part := range ut.Types.Nodes {
+			if r.typeNodeHasAmbientGlobalObjRisk(part, depth+1) {
+				return true
+			}
+		}
+		return false
 	case ast.KindIntersectionType:
 		it := t.AsIntersectionTypeNode()
 		if it == nil || it.Types == nil || len(it.Types.Nodes) == 0 {
@@ -1136,9 +1169,10 @@ func indexNestedDeclarations(
 		case ast.KindExportDeclaration:
 			if moduleSpec != "" {
 				if ed := stmt.AsExportDeclaration(); ed != nil && ed.ExportClause != nil {
-					state.moduleHasAlias[moduleSpec] = true
-					if ed.ExportClause.Kind == ast.KindNamedExports {
-						if ne := ed.ExportClause.AsNamedExports(); ne != nil && ne.Elements != nil {
+					switch ed.ExportClause.Kind {
+					case ast.KindNamedExports:
+						if ne := ed.ExportClause.AsNamedExports(); ne != nil && ne.Elements != nil && len(ne.Elements.Nodes) > 0 {
+							state.moduleHasAlias[moduleSpec] = true
 							for _, elem := range ne.Elements.Nodes {
 								if elem == nil || elem.Kind != ast.KindExportSpecifier {
 									continue
@@ -1148,6 +1182,8 @@ func indexNestedDeclarations(
 								}
 							}
 						}
+					default:
+						state.moduleHasAlias[moduleSpec] = true
 					}
 				}
 			}
@@ -1358,23 +1394,38 @@ func (r *AsyncAssertionResolver) isShadowedInAmbientScope(name string, scopeIDs 
 		if owner != enclosingSpec || r.ambientModuleHasInternalAlias[enclosingSpec] {
 			return true
 		}
-		for _, decl := range r.ambientModuleSameSpecDecls[ambientModuleDeclKey{spec: enclosingSpec, name: name}] {
+		key := ambientModuleDeclKey{spec: enclosingSpec, name: name}
+		if r.ambientModuleSameSpecShadowCache != nil {
+			if cached, ok := r.ambientModuleSameSpecShadowCache[key]; ok {
+				return cached
+			}
+		}
+		shadowed := false
+		for _, decl := range r.ambientModuleSameSpecDecls[key] {
 			if decl == nil {
 				continue
 			}
-			switch decl.Kind {
-			case ast.KindInterfaceDeclaration:
-				if r.interfaceHasAmbientGlobalObjRisk(decl.AsInterfaceDeclaration()) {
-					return true
-				}
-			case ast.KindTypeAliasDeclaration:
+			// Interfaces inside a sibling namespace can declaration-merge with
+			// an existing external `Global.<name>` interface when the module
+			// re-exports `Global` under that sibling name, inheriting pre-existing
+			// overloads even when the augmentation body is data-only. Type aliases
+			// cannot merge with interfaces (TS2300), so benign same-specifier
+			// sibling `type` aliases remain safe.
+			if decl.Kind == ast.KindTypeAliasDeclaration {
 				if r.typeNodeHasAmbientGlobalObjRisk(decl.AsTypeAliasDeclaration().Type, 0) {
-					return true
+					shadowed = true
+					break
 				}
-			default:
-				return true
+				continue
 			}
+			shadowed = true
+			break
 		}
+		if r.ambientModuleSameSpecShadowCache == nil {
+			r.ambientModuleSameSpecShadowCache = map[ambientModuleDeclKey]bool{}
+		}
+		r.ambientModuleSameSpecShadowCache[key] = shadowed
+		return shadowed
 	}
 	return false
 }
@@ -5348,6 +5399,7 @@ const declarationEmitNodeBuilderFlags = nodebuilder.FlagsWriteClassExpressionAsT
 	nodebuilder.FlagsNoTruncation
 
 type declarationEmitTracker struct {
+	resolver *AsyncAssertionResolver
 	tc       *checker.Checker
 	symbols  []*ast.Symbol
 	hadError bool
@@ -5355,11 +5407,42 @@ type declarationEmitTracker struct {
 
 var _ nodebuilder.SymbolTracker = (*declarationEmitTracker)(nil)
 
+func (r *AsyncAssertionResolver) cachedIsSymbolEmitAccessible(
+	symbol *ast.Symbol,
+	enclosingDeclaration *ast.Node,
+	meaning ast.SymbolFlags,
+) bool {
+	if symbol == nil || r == nil || r.typeChecker == nil {
+		return true
+	}
+	key := emitSymbolAccessKey{sym: symbol, scopeNode: enclosingDeclaration, meaning: meaning}
+	if r.emitSymbolAccessCache != nil {
+		if cached, ok := r.emitSymbolAccessCache[key]; ok {
+			return cached
+		}
+	}
+	res := r.typeChecker.IsSymbolAccessible(symbol, enclosingDeclaration, meaning, false /*shouldComputeAliasesToMakeVisible*/)
+	accessible := res.Accessibility == printer.SymbolAccessibilityAccessible ||
+		res.Accessibility == printer.SymbolAccessibilityNotResolved
+	if r.emitSymbolAccessCache == nil {
+		r.emitSymbolAccessCache = map[emitSymbolAccessKey]bool{}
+	}
+	r.emitSymbolAccessCache[key] = accessible
+	return accessible
+}
+
 func (t *declarationEmitTracker) TrackSymbol(symbol *ast.Symbol, enclosingDeclaration *ast.Node, meaning ast.SymbolFlags) bool {
 	if symbol == nil || symbol.Flags&ast.SymbolFlagsTypeParameter != 0 {
 		return false
 	}
 	t.symbols = append(t.symbols, symbol)
+	if t.resolver != nil {
+		if !t.resolver.cachedIsSymbolEmitAccessible(symbol, enclosingDeclaration, meaning) {
+			t.hadError = true
+			return true
+		}
+		return false
+	}
 	if t.tc != nil {
 		res := t.tc.IsSymbolAccessible(symbol, enclosingDeclaration, meaning, false /*shouldComputeAliasesToMakeVisible*/)
 		if res.Accessibility != printer.SymbolAccessibilityAccessible &&
@@ -5395,44 +5478,127 @@ func (fp emittedTypeFingerprint) equal(other emittedTypeFingerprint) bool {
 		slices.Equal(fp.symbols, other.symbols)
 }
 
-func addDeclaringNamespaceScope(decl *ast.Node, seen map[*ast.Node]struct{}, scopes *[]*ast.Node) bool {
-	if decl == nil {
-		return true
+func stmtsContainIdentifierNamespace(stmts []*ast.Node) bool {
+	for _, stmt := range stmts {
+		if stmt == nil || stmt.Kind != ast.KindModuleDeclaration {
+			continue
+		}
+		cur := stmt
+		for cur != nil && cur.Kind == ast.KindModuleDeclaration {
+			if !ast.IsGlobalScopeAugmentation(cur) {
+				if name := cur.Name(); name != nil && name.Kind == ast.KindIdentifier {
+					return true
+				}
+			}
+			mod := cur.AsModuleDeclaration()
+			if mod == nil || mod.Body == nil {
+				break
+			}
+			if mod.Body.Kind == ast.KindModuleDeclaration {
+				cur = mod.Body
+				continue
+			}
+			if mod.Body.Kind == ast.KindModuleBlock {
+				if mb := mod.Body.AsModuleBlock(); mb != nil && mb.Statements != nil &&
+					stmtsContainIdentifierNamespace(mb.Statements.Nodes) {
+					return true
+				}
+			}
+			break
+		}
+	}
+	return false
+}
+
+func (r *AsyncAssertionResolver) fileHasSameFileNamespace() bool {
+	if r == nil || r.sourceFile == nil {
+		return false
+	}
+	if !r.checkedFileHasSameFileNamespace {
+		r.checkedFileHasSameFileNamespace = true
+		if r.sourceFile.Statements != nil {
+			r.fileHasSameFileNS = stmtsContainIdentifierNamespace(r.sourceFile.Statements.Nodes)
+		}
+	}
+	return r.fileHasSameFileNS
+}
+
+func sameFileDeclaringNamespaceOfDecl(decl *ast.Node, sf *ast.SourceFile) *ast.Node {
+	if decl == nil || sf == nil || ast.GetSourceFileOfNode(decl) != sf {
+		return nil
 	}
 	for cur := decl.Parent; cur != nil; cur = cur.Parent {
 		if cur.Kind == ast.KindModuleDeclaration {
 			if ast.IsGlobalScopeAugmentation(cur) {
-				return true
+				return nil
 			}
 			if name := cur.Name(); name != nil && name.Kind == ast.KindIdentifier {
-				if _, ok := seen[cur]; !ok {
-					if len(*scopes) >= 8 {
-						return false
-					}
-					seen[cur] = struct{}{}
-					*scopes = append(*scopes, cur)
-				}
+				return cur
 			}
-			return true
+			return nil
+		}
+	}
+	return nil
+}
+
+func (r *AsyncAssertionResolver) symbolSameFileNamespaces(sym *ast.Symbol) []*ast.Node {
+	if sym == nil || r == nil || r.sourceFile == nil {
+		return nil
+	}
+	if r.symbolSameFileNamespacesCache != nil {
+		if cached, ok := r.symbolSameFileNamespacesCache[sym]; ok {
+			return cached
+		}
+	}
+	var scopes []*ast.Node
+	add := func(decl *ast.Node) {
+		ns := sameFileDeclaringNamespaceOfDecl(decl, r.sourceFile)
+		if ns != nil && !slices.Contains(scopes, ns) {
+			scopes = append(scopes, ns)
+		}
+	}
+	for _, decl := range sym.Declarations {
+		add(decl)
+	}
+	add(sym.ValueDeclaration)
+	if r.symbolSameFileNamespacesCache == nil {
+		r.symbolSameFileNamespacesCache = map[*ast.Symbol][]*ast.Node{}
+	}
+	r.symbolSameFileNamespacesCache[sym] = scopes
+	return scopes
+}
+
+func appendUniqueNamespaceScopes(src []*ast.Node, seen map[*ast.Node]struct{}, dst *[]*ast.Node) bool {
+	for _, ns := range src {
+		if ns == nil {
+			continue
+		}
+		if _, ok := seen[ns]; !ok {
+			if len(*dst) >= 8 {
+				return false
+			}
+			seen[ns] = struct{}{}
+			*dst = append(*dst, ns)
 		}
 	}
 	return true
 }
 
-func addSymbolDeclaringNamespaces(sym *ast.Symbol, seen map[*ast.Node]struct{}, scopes *[]*ast.Node) bool {
-	if sym == nil {
-		return true
-	}
-	for _, decl := range sym.Declarations {
-		if !addDeclaringNamespaceScope(decl, seen, scopes) {
-			return false
-		}
-	}
-	return addDeclaringNamespaceScope(sym.ValueDeclaration, seen, scopes)
-}
+const sameFileNamespaceSkipFlags = checker.TypeFlagsStringOrNumberLiteral |
+	checker.TypeFlagsBigIntLiteral |
+	checker.TypeFlagsBooleanLike |
+	checker.TypeFlagsString |
+	checker.TypeFlagsNumber |
+	checker.TypeFlagsBigInt |
+	checker.TypeFlagsVoid |
+	checker.TypeFlagsUndefined |
+	checker.TypeFlagsNull |
+	checker.TypeFlagsNever |
+	checker.TypeFlagsAny |
+	checker.TypeFlagsUnknown |
+	checker.TypeFlagsESSymbol
 
-func collectDeclaringNamespaceScopes(
-	tc *checker.Checker,
+func (r *AsyncAssertionResolver) collectSameFileDeclaringNamespaces(
 	t *checker.Type,
 	seenTypes map[*checker.Type]struct{},
 	seenScopes map[*ast.Node]struct{},
@@ -5442,30 +5608,44 @@ func collectDeclaringNamespaceScopes(
 	if t == nil {
 		return true
 	}
+	// Primitive and unit-literal types (including members of wide unions such
+	// as `keyof HTMLElementEventMap`) cannot carry declaring namespaces.
+	if t.Flags()&sameFileNamespaceSkipFlags != 0 && t.Alias() == nil {
+		return true
+	}
+	if r.typeSameFileNamespacesCache != nil {
+		if cached, ok := r.typeSameFileNamespacesCache[t]; ok {
+			if !cached.ok {
+				return false
+			}
+			return appendUniqueNamespaceScopes(cached.scopes, seenScopes, scopes)
+		}
+	}
 	if _, ok := seenTypes[t]; ok {
 		return true
 	}
 	*steps++
-	if *steps > 64 {
+	if *steps > 256 {
 		return false
 	}
 	seenTypes[t] = struct{}{}
-	if !addSymbolDeclaringNamespaces(t.Symbol(), seenScopes, scopes) {
+	tc := r.typeChecker
+	if !appendUniqueNamespaceScopes(r.symbolSameFileNamespaces(t.Symbol()), seenScopes, scopes) {
 		return false
 	}
 	if alias := t.Alias(); alias != nil {
-		if !addSymbolDeclaringNamespaces(alias.Symbol(), seenScopes, scopes) {
+		if !appendUniqueNamespaceScopes(r.symbolSameFileNamespaces(alias.Symbol()), seenScopes, scopes) {
 			return false
 		}
 		for _, arg := range alias.TypeArguments() {
-			if !collectDeclaringNamespaceScopes(tc, arg, seenTypes, seenScopes, scopes, steps) {
+			if !r.collectSameFileDeclaringNamespaces(arg, seenTypes, seenScopes, scopes, steps) {
 				return false
 			}
 		}
 	}
 	if t.Flags()&(checker.TypeFlagsUnion|checker.TypeFlagsIntersection) != 0 {
 		for _, part := range t.Types() {
-			if !collectDeclaringNamespaceScopes(tc, part, seenTypes, seenScopes, scopes, steps) {
+			if !r.collectSameFileDeclaringNamespaces(part, seenTypes, seenScopes, scopes, steps) {
 				return false
 			}
 		}
@@ -5473,7 +5653,7 @@ func collectDeclaringNamespaceScopes(
 	}
 	if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
 		for _, arg := range tc.GetTypeArguments(t) {
-			if !collectDeclaringNamespaceScopes(tc, arg, seenTypes, seenScopes, scopes, steps) {
+			if !r.collectSameFileDeclaringNamespaces(arg, seenTypes, seenScopes, scopes, steps) {
 				return false
 			}
 		}
@@ -5488,52 +5668,60 @@ func collectDeclaringNamespaceScopes(
 			return false
 		}
 		for _, prop := range props {
-			if !addSymbolDeclaringNamespaces(prop, seenScopes, scopes) {
+			if !appendUniqueNamespaceScopes(r.symbolSameFileNamespaces(prop), seenScopes, scopes) {
 				return false
 			}
-			if !collectDeclaringNamespaceScopes(tc, tc.GetTypeOfSymbol(prop), seenTypes, seenScopes, scopes, steps) {
+			readType := tc.GetTypeOfSymbol(prop)
+			if !r.collectSameFileDeclaringNamespaces(readType, seenTypes, seenScopes, scopes, steps) {
 				return false
+			}
+			if writeType := checker.Checker_getWriteTypeOfSymbol(tc, prop); writeType != nil && writeType != readType {
+				if !r.collectSameFileDeclaringNamespaces(writeType, seenTypes, seenScopes, scopes, steps) {
+					return false
+				}
 			}
 		}
-		for _, sig := range internalUtils.GetCallSignatures(tc, t) {
+		walkSig := func(sig *checker.Signature) bool {
 			if sig == nil {
-				continue
+				return true
 			}
-			if !addDeclaringNamespaceScope(sig.Declaration(), seenScopes, scopes) {
-				return false
+			if ns := sameFileDeclaringNamespaceOfDecl(sig.Declaration(), r.sourceFile); ns != nil {
+				if !appendUniqueNamespaceScopes([]*ast.Node{ns}, seenScopes, scopes) {
+					return false
+				}
 			}
 			if thisParam := sig.ThisParameter(); thisParam != nil {
-				if !collectDeclaringNamespaceScopes(tc, tc.GetTypeOfSymbol(thisParam), seenTypes, seenScopes, scopes, steps) {
+				if !r.collectSameFileDeclaringNamespaces(tc.GetTypeOfSymbol(thisParam), seenTypes, seenScopes, scopes, steps) {
 					return false
 				}
 			}
 			for _, p := range sig.Parameters() {
-				if !collectDeclaringNamespaceScopes(tc, tc.GetTypeOfSymbol(p), seenTypes, seenScopes, scopes, steps) {
+				if !r.collectSameFileDeclaringNamespaces(tc.GetTypeOfSymbol(p), seenTypes, seenScopes, scopes, steps) {
 					return false
 				}
 			}
-			if !collectDeclaringNamespaceScopes(tc, checker.Checker_getReturnTypeOfSignature(tc, sig), seenTypes, seenScopes, scopes, steps) {
+			if !r.collectSameFileDeclaringNamespaces(checker.Checker_getReturnTypeOfSignature(tc, sig), seenTypes, seenScopes, scopes, steps) {
+				return false
+			}
+			if tp := tc.GetTypePredicateOfSignature(sig); tp != nil && tp.Type() != nil {
+				if !r.collectSameFileDeclaringNamespaces(tp.Type(), seenTypes, seenScopes, scopes, steps) {
+					return false
+				}
+			}
+			return true
+		}
+		for _, sig := range internalUtils.GetCallSignatures(tc, t) {
+			if !walkSig(sig) {
 				return false
 			}
 		}
 		for _, sig := range tc.GetSignaturesOfType(t, checker.SignatureKindConstruct) {
-			if sig == nil {
-				continue
-			}
-			if !addDeclaringNamespaceScope(sig.Declaration(), seenScopes, scopes) {
-				return false
-			}
-			for _, p := range sig.Parameters() {
-				if !collectDeclaringNamespaceScopes(tc, tc.GetTypeOfSymbol(p), seenTypes, seenScopes, scopes, steps) {
-					return false
-				}
-			}
-			if !collectDeclaringNamespaceScopes(tc, checker.Checker_getReturnTypeOfSignature(tc, sig), seenTypes, seenScopes, scopes, steps) {
+			if !walkSig(sig) {
 				return false
 			}
 		}
 		for _, info := range checker.Checker_getIndexInfosOfType(tc, t) {
-			if info != nil && !collectDeclaringNamespaceScopes(tc, info.ValueType(), seenTypes, seenScopes, scopes, steps) {
+			if info != nil && !r.collectSameFileDeclaringNamespaces(info.ValueType(), seenTypes, seenScopes, scopes, steps) {
 				return false
 			}
 		}
@@ -5541,10 +5729,32 @@ func collectDeclaringNamespaceScopes(
 	return true
 }
 
+func (r *AsyncAssertionResolver) sameFileDeclaringNamespacesOfType(t *checker.Type) cachedSameFileNamespaces {
+	if t == nil {
+		return cachedSameFileNamespaces{ok: true}
+	}
+	if r.typeSameFileNamespacesCache != nil {
+		if cached, ok := r.typeSameFileNamespacesCache[t]; ok {
+			return cached
+		}
+	}
+	seenTypes := map[*checker.Type]struct{}{}
+	seenScopes := map[*ast.Node]struct{}{}
+	var scopes []*ast.Node
+	steps := 0
+	ok := r.collectSameFileDeclaringNamespaces(t, seenTypes, seenScopes, &scopes, &steps)
+	res := cachedSameFileNamespaces{scopes: scopes, ok: ok}
+	if r.typeSameFileNamespacesCache == nil {
+		r.typeSameFileNamespacesCache = map[*checker.Type]cachedSameFileNamespaces{}
+	}
+	r.typeSameFileNamespacesCache[t] = res
+	return res
+}
+
 // emitTypeFingerprint delegates declaration-emit serialization to tsgo's own
 // `NodeBuilder` + `Printer` with `DeclarationTransformer`'s flags and a
-// read-only `SymbolTracker`, caching the printed type text, tracked symbols,
-// and error state per `(type, scopeNode)`.
+// read-only `SymbolTracker`, reusing one builder/printer per resolver and
+// caching printed text, tracked symbols, and accessibility/error status.
 func (r *AsyncAssertionResolver) emitTypeFingerprint(t *checker.Type, scopeNode *ast.Node) emittedTypeFingerprint {
 	if r == nil || r.typeChecker == nil || t == nil {
 		return emittedTypeFingerprint{hadError: true}
@@ -5558,10 +5768,18 @@ func (r *AsyncAssertionResolver) emitTypeFingerprint(t *checker.Type, scopeNode 
 			return cached
 		}
 	}
-	emitCtx := printer.NewEmitContext()
-	tracker := &declarationEmitTracker{tc: r.typeChecker}
-	builder := checker.NewNodeBuilder(r.typeChecker, emitCtx)
-	typeNode := builder.TypeToTypeNode(
+	if r.emitNodeBuilder == nil {
+		emitCtx := printer.NewEmitContext()
+		r.emitNodeBuilder = checker.NewNodeBuilder(r.typeChecker, emitCtx)
+		r.emitPrinter = printer.NewPrinter(printer.PrinterOptions{
+			RemoveComments:        true,
+			OmitTrailingSemicolon: true,
+			NeverAsciiEscape:      true,
+		}, printer.PrintHandlers{}, emitCtx)
+	}
+	defer r.emitNodeBuilder.EmitContext().Factory.ReleaseArenas()
+	tracker := &declarationEmitTracker{resolver: r, tc: r.typeChecker}
+	typeNode := r.emitNodeBuilder.TypeToTypeNode(
 		t,
 		scopeNode,
 		declarationEmitNodeBuilderFlags,
@@ -5573,18 +5791,13 @@ func (r *AsyncAssertionResolver) emitTypeFingerprint(t *checker.Type, scopeNode 
 		hadError: tracker.hadError || typeNode == nil,
 	}
 	if typeNode != nil {
-		p := printer.NewPrinter(printer.PrinterOptions{
-			RemoveComments:        true,
-			OmitTrailingSemicolon: true,
-			NeverAsciiEscape:      true,
-		}, printer.PrintHandlers{}, emitCtx)
 		w, put := printer.GetSingleLineStringWriter()
 		defer put()
 		var sf *ast.SourceFile
 		if scopeNode != nil {
 			sf = ast.GetSourceFileOfNode(scopeNode)
 		}
-		p.Write(typeNode, sf, w, nil)
+		r.emitPrinter.Write(typeNode, sf, w, nil)
 		fp.text = w.String()
 	}
 	if r.emitFingerprintCache == nil {
@@ -5596,10 +5809,11 @@ func (r *AsyncAssertionResolver) emitTypeFingerprint(t *checker.Type, scopeNode 
 
 // typesHaveIdenticalDeclarationEmit checks via tsgo's `NodeBuilder` whether `a`
 // and `b` serialize to the exact same `.d.ts` type text, referenced symbols,
-// and accessibility/error status both at file scope and inside any namespace
-// declaring symbols referenced by `a` or `b` (so values returned from helpers
-// into an exported namespace still catch namespace-private `typeof` / `@internal`
-// divergence without making overload-table keys depend on call-site blocks).
+// and accessibility/error status at file scope and inside any same-file
+// namespace declaring symbols referenced by `a` or `b` (so values returned from
+// helpers or setters into an exported same-file namespace still catch
+// namespace-private `typeof` / `@internal` divergence without inspecting
+// inaccessible private names inside external imported namespaces).
 func (r *AsyncAssertionResolver) typesHaveIdenticalDeclarationEmit(a *checker.Type, b *checker.Type) bool {
 	if a == b {
 		return a != nil
@@ -5611,17 +5825,33 @@ func (r *AsyncAssertionResolver) typesHaveIdenticalDeclarationEmit(a *checker.Ty
 	if !r.emitTypeFingerprint(a, fileScope).equal(r.emitTypeFingerprint(b, fileScope)) {
 		return false
 	}
-	seenTypes := map[*checker.Type]struct{}{}
-	seenScopes := map[*ast.Node]struct{}{}
-	var scopes []*ast.Node
-	steps := 0
-	if !collectDeclaringNamespaceScopes(r.typeChecker, a, seenTypes, seenScopes, &scopes, &steps) ||
-		!collectDeclaringNamespaceScopes(r.typeChecker, b, seenTypes, seenScopes, &scopes, &steps) {
+	if !r.fileHasSameFileNamespace() {
+		return true
+	}
+	nsA := r.sameFileDeclaringNamespacesOfType(a)
+	if !nsA.ok {
 		return false
 	}
-	for _, nsScope := range scopes {
-		if !r.emitTypeFingerprint(a, nsScope).equal(r.emitTypeFingerprint(b, nsScope)) {
-			return false
+	nsB := r.sameFileDeclaringNamespacesOfType(b)
+	if !nsB.ok {
+		return false
+	}
+	var checked map[*ast.Node]struct{}
+	for _, list := range [][]*ast.Node{nsA.scopes, nsB.scopes} {
+		for _, nsScope := range list {
+			if checked != nil {
+				if _, seen := checked[nsScope]; seen {
+					continue
+				}
+			} else if len(nsA.scopes) > 0 && len(nsB.scopes) > 0 {
+				checked = map[*ast.Node]struct{}{}
+			}
+			if checked != nil {
+				checked[nsScope] = struct{}{}
+			}
+			if !r.emitTypeFingerprint(a, nsScope).equal(r.emitTypeFingerprint(b, nsScope)) {
+				return false
+			}
 		}
 	}
 	return true

@@ -1543,6 +1543,16 @@ declare function syncWrittenParam(v: ReturnType<typeof token>): void;
 declare function asyncWrittenParam(v: Secret): void;
 export declare function syncWritten(): typeof syncWrittenParam;
 export declare function changedWritten(): typeof asyncWrittenParam;
+export namespace Make {
+  const hiddenSync = (v: string): void => { void v; };
+  const hiddenChanged = (v: string): void => { void v; };
+  export function sync() { return hiddenSync; }
+  export function changed() { return hiddenChanged; }
+}
+const domKeySync = (e: keyof HTMLElementEventMap): void => { void e; };
+const domKeyChanged = (e: keyof HTMLElementEventMap): void => { void e; };
+export function syncDomKey() { return domKeySync; }
+export function changedDomKey() { return domKeyChanged; }
 `,
 			})
 			rule_tester.RunRuleTester(
@@ -1560,6 +1570,30 @@ export declare function changedWritten(): typeof asyncWrittenParam;
 					},
 					{
 						Code: "declare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Registry.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Registry.sync>;\nfunction choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }\nexport namespace Registry {\n  const visible = (v: string): void => { void v; };\n  /** @internal */\n  const hidden = (v: string): void => { void v; };\n  export function sync() { return visible; }\n  /** @internal */\n  export function changed() { return hidden; }\n  export const receipt = choose();\n}",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "declare function wrap<T>(v: T): { get action(): unknown; set action(value: T) };\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Registry.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Registry.sync>;\nexport namespace Registry {\n  declare class Plain { static go(v: string): void }\n  /** @internal */\n  declare class Secret { static go(v: string): void }\n  export function sync() { return wrap(Plain.go); }\n  /** @internal */\n  export function changed() { return wrap(Secret.go); }\n  export const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n}",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import { Make } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Make.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Make.sync>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Output: []string{
+							"import { Make } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Make.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Make.sync>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import * as api from './factory-fn';\nexport namespace Other { export const x = 1; }\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedDomKey>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncDomKey>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Output: []string{
+							"import * as api from './factory-fn';\nexport namespace Other { export const x = 1; }\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedDomKey>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncDomKey>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+						},
 						Errors: []rule_tester.InvalidTestCaseError{
 							{MessageId: "asyncMustBeAwaited"},
 						},

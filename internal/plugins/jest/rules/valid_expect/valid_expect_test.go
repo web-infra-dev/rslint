@@ -3307,6 +3307,16 @@ declare function syncWrittenParam(v: ReturnType<typeof token>): void;
 declare function asyncWrittenParam(v: Secret): void;
 export declare function syncWritten(): typeof syncWrittenParam;
 export declare function changedWritten(): typeof asyncWrittenParam;
+export namespace Make {
+  const hiddenSync = (v: string): void => { void v; };
+  const hiddenChanged = (v: string): void => { void v; };
+  export function sync() { return hiddenSync; }
+  export function changed() { return hiddenChanged; }
+}
+const domKeySync = (e: keyof HTMLElementEventMap): void => { void e; };
+const domKeyChanged = (e: keyof HTMLElementEventMap): void => { void e; };
+export function syncDomKey() { return domKeySync; }
+export function changedDomKey() { return domKeyChanged; }
 `,
 		})
 		rule_tester.RunRuleTester(
@@ -3336,6 +3346,37 @@ export declare function changedWritten(): typeof asyncWrittenParam;
 				},
 				{
 					Code: "declare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Registry.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Registry.sync>;\nfunction choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }\nexport namespace Registry {\n  const visible = (v: string): void => { void v; };\n  const hidden = (v: string): void => { void v; };\n  export function sync() { return visible; }\n  export function changed() { return hidden; }\n  export const receipt = choose();\n}",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// A setter write type inside an exported same-file namespace can
+				// expose `typeof Plain.go` vs stripped `typeof Secret.go` (TS2304).
+				{
+					Code: "declare function wrap<T>(v: T): { get action(): unknown; set action(value: T) };\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Registry.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Registry.sync>;\nexport namespace Registry {\n  declare class Plain { static go(v: string): void }\n  /** @internal */\n  declare class Secret { static go(v: string): void }\n  export function sync() { return wrap(Plain.go); }\n  /** @internal */\n  export function changed() { return wrap(Secret.go); }\n  export const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n}",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// Private arrows inside an external imported namespace are inaccessible
+				// in the consumer module and both emit `(v: string) => void`.
+				{
+					Code: "import { Make } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Make.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Make.sync>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Output: []string{
+						"import { Make } from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Make.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Make.sync>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// Wide primitive/literal unions such as `keyof HTMLElementEventMap`
+				// must not exhaust namespace-scope traversal (even when an unrelated
+				// namespace exists in the same file).
+				{
+					Code: "import * as api from './factory-fn';\nexport namespace Other { export const x = 1; }\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedDomKey>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncDomKey>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Output: []string{
+						"import * as api from './factory-fn';\nexport namespace Other { export const x = 1; }\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedDomKey>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncDomKey>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
 					},
@@ -4233,8 +4274,20 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			wantHasFix:   false,
 		},
 		{
-			name:         "jest-source-only-sibling-namespace-inside-jest-types-keeps-private-interface.ts",
-			code:         `import { test, expect } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } namespace Tools { interface Fixtures { readonly toolName: string } } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			name:         "jest-source-only-sibling-namespace-interface-shadows-private-interface.ts",
+			code:         `import { test, expect } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } namespace Tools { interface Fixtures { readonly toolName: string } } } const id: string = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-same-specifier-sibling-data-only-interface-shadows-private-interface.ts",
+			code:         `import { expect, test } from '@jest/globals'; interface Fixtures { port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } } declare module '@jest/types' { namespace Tools { interface Fixtures { readonly note?: string } } } const id: string = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-sibling-namespace-other-name-keeps-private-interface.ts",
+			code:         `import { test, expect } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } namespace Tools { interface Other { readonly toolName: string } } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
 		},
@@ -4273,6 +4326,18 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `import { expect, test } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } namespace Tools { type Fixtures = { test(n: string, cb: () => Promise<void>): number; test(n: string, cb: () => void): string } } } const id: string = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-sibling-namespace-empty-export-keeps-private-interface.ts",
+			code:         `import { expect, test } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } namespace Tools { type Fixtures = { readonly toolName: string }; export {} } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-sibling-namespace-primitive-type-alias-keeps-private-interface.ts",
+			code:         `import { expect, test } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } namespace Tools { type Fixtures = string } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
 		},
 		{
 			name:         "jest-source-only-script-ambient-module-nested-global-jest-it.ts",
@@ -5344,5 +5409,126 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	}
 	if len(computedKeyDiags) != 1 || len(computedKeyDiags[0].Fixes()) == 0 {
 		t.Fatalf("jest-source-only-computed-key-repeated-2048x2048 expected 1 fixable diagnostic, got %d diagnostics", len(computedKeyDiags))
+	}
+
+	// Source-only scaling: 1,024 `GlobalAdditions extends Fixtures` augmentations
+	// sharing 1,024 sibling `type Fixtures = { readonly mN: string }` declarations
+	// must cache the same-specifier lookup per `(spec, name)` in O(N) instead of
+	// rescanning all sibling members on every heritage clause.
+	var siblingShadowCache strings.Builder
+	siblingShadowCache.WriteString("import { expect, test } from '@jest/globals';\n")
+	siblingShadowCache.WriteString("interface Fixtures { readonly port: number }\n")
+	siblingShadowCache.WriteString("declare module '@jest/types' {\n  namespace Global {\n")
+	for range 1024 {
+		siblingShadowCache.WriteString("    interface GlobalAdditions extends Fixtures {}\n")
+	}
+	siblingShadowCache.WriteString("  }\n")
+	for i := range 1024 {
+		fmt.Fprintf(&siblingShadowCache, "  namespace Tools%d { type Fixtures = { readonly m%d: string } }\n", i, i)
+	}
+	siblingShadowCache.WriteString("}\n")
+	siblingShadowCache.WriteString("test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
+	siblingShadowFile := tspath.ResolvePath(root.Dir, "jest-source-only-sibling-type-shadow-cache-1024x1024.ts")
+	siblingShadowFS := utils.NewOverlayVFS(root.FS, map[string]string{siblingShadowFile: siblingShadowCache.String()})
+	siblingShadowHost := utils.CreateCompilerHost(root.Dir, siblingShadowFS)
+	siblingShadowProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{siblingShadowFile},
+		Host:            siblingShadowHost,
+		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
+	})
+	if err != nil {
+		t.Fatalf("jest-source-only-sibling-type-shadow-cache-1024x1024: NewFromRoots: %v", err)
+	}
+	var siblingShadowDiags []rule.RuleDiagnostic
+	siblingShadowStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     siblingShadowProg,
+		File:        siblingShadowFile,
+		HasTypeInfo: false,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     valid_expect.ValidExpectRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return valid_expect.ValidExpectRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				siblingShadowDiags = append(siblingShadowDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(siblingShadowStart); elapsed > 100*time.Millisecond {
+		t.Fatalf("jest-source-only-sibling-type-shadow-cache-1024x1024 took %v; expected cached sibling lookup under 100ms", elapsed)
+	}
+	if len(siblingShadowDiags) != 1 || len(siblingShadowDiags[0].Fixes()) == 0 {
+		t.Fatalf("jest-source-only-sibling-type-shadow-cache-1024x1024 expected 1 fixable diagnostic, got %d diagnostics", len(siblingShadowDiags))
+	}
+
+	// Typed scaling: 512 registration overload pairs returning distinct anonymous
+	// `{ value: Payload }` wrappers around one 512-way merged `Payload` interface
+	// (with an unrelated same-file namespace so namespace discovery runs) must
+	// reuse one `NodeBuilder` and cache symbol accessibility + declaring-namespace
+	// lookups in O(N).
+	var mergedPayloadRegs strings.Builder
+	mergedPayloadRegs.WriteString("export namespace Unrelated { export const tag = 1; }\n")
+	for i := range 512 {
+		fmt.Fprintf(&mergedPayloadRegs, "export interface Payload { readonly p%d?: number }\n", i)
+	}
+	for i := range 512 {
+		fmt.Fprintf(&mergedPayloadRegs, "declare function test(title: 'w%d', cb: () => Promise<void>): { value: Payload };\n", i)
+		fmt.Fprintf(&mergedPayloadRegs, "declare function test(title: 'w%d', cb: () => void): { value: Payload };\n", i)
+	}
+	for i := range 512 {
+		fmt.Fprintf(&mergedPayloadRegs, "export const w%d = test('w%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
+	}
+	mergedPayloadProg, mergedPayloadFile, err := helper.CreateTestProgram(mergedPayloadRegs.String(), "jest-merged-payload-wrappers-512x512.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-merged-payload-wrappers-512x512: CreateTestProgram: %v", err)
+	}
+	mergedPayloadLintProg := lintprogram.NewFromCompiler(mergedPayloadProg)
+	mergedPayloadRules := func(*ast.SourceFile) []rule.ConfiguredRule {
+		return []rule.ConfiguredRule{{
+			Name:     valid_expect.ValidExpectRule.Name,
+			Severity: rule.SeverityError,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				return valid_expect.ValidExpectRule.Run(ctx, nil)
+			},
+		}}
+	}
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         mergedPayloadLintProg,
+		File:            mergedPayloadFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
+	})
+	var mergedPayloadDiags []rule.RuleDiagnostic
+	mergedPayloadStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         mergedPayloadLintProg,
+		File:            mergedPayloadFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: mergedPayloadRules,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				mergedPayloadDiags = append(mergedPayloadDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(mergedPayloadStart); elapsed > 150*time.Millisecond {
+		t.Fatalf("jest-merged-payload-wrappers-512x512 took %v; expected cached NodeBuilder/symbol scans under 150ms", elapsed)
+	}
+	if len(mergedPayloadDiags) != 512 {
+		t.Fatalf("jest-merged-payload-wrappers-512x512 reported %d diagnostics; want 512", len(mergedPayloadDiags))
+	}
+	for i, d := range mergedPayloadDiags {
+		if len(d.Fixes()) == 0 {
+			t.Fatalf("jest-merged-payload-wrappers-512x512 diagnostic %d had no fix; expected autofix", i)
+		}
 	}
 }
