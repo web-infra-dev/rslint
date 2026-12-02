@@ -144,10 +144,11 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			runProgram(0, e.options.reservation)
 		} else {
 			budget := max(1, runtime.GOMAXPROCS(0))
-			maxPrograms := min(budget, maxAdmittedPrograms)
+			var memBudget, maxPrograms int
 			var estimates, weights []int
 			needsAdmission := false
 			if !e.options.SingleThreaded && len(e.programs) > 1 {
+				memBudget, maxPrograms = effectiveSchedulingLimits(budget)
 				estimates = make([]int, len(e.programs))
 				weights = make([]int, len(e.programs))
 				totalShards, totalWeight := 0, 0
@@ -160,7 +161,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				}
 				needsAdmission = len(e.programs) > maxPrograms ||
 					totalShards > budget ||
-					totalWeight > defaultProgramMemoryBudget
+					totalWeight > memBudget
 			}
 			if !e.options.SingleThreaded && needsAdmission {
 				runWithWeightedProgramAdmission(
@@ -168,7 +169,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					weights,
 					budget,
 					maxPrograms,
-					defaultProgramMemoryBudget,
+					memBudget,
 					runProgram,
 				)
 			} else {
