@@ -55,13 +55,15 @@ func PlannedCheckerCount(
 func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) func(*compiler.Program) compiler.CheckerPool {
 	copiedPaths := slices.Clone(targetPaths)
 	return func(raw *compiler.Program) compiler.CheckerPool {
+		transferred := copiedPaths
+		copiedPaths = nil
 		count := PlannedCheckerCount(
 			raw.SingleThreaded(),
 			targetCount,
 			len(raw.SourceFiles()),
 			raw.Options(),
 		)
-		return newReclaimableCheckerPool(raw, count, copiedPaths)
+		return newReclaimableCheckerPool(raw, count, transferred)
 	}
 }
 
@@ -97,6 +99,25 @@ func newReclaimableCheckerPool(raw *compiler.Program, count int, targetPaths []s
 		configuredCount: max(1, count),
 		targetPaths:     targetPaths,
 	}
+}
+
+func (p *reclaimableCheckerPool) HasInitializedView() bool {
+	return p.view.Load() != nil
+}
+
+func (p *reclaimableCheckerPool) ConfigureBoundTargets(targetCount int, targetPaths []string) {
+	p.initMu.Lock()
+	defer p.initMu.Unlock()
+	if p.view.Load() != nil {
+		return
+	}
+	p.configuredCount = max(1, PlannedCheckerCount(
+		p.program.SingleThreaded(),
+		targetCount,
+		len(p.program.SourceFiles()),
+		p.program.Options(),
+	))
+	p.targetPaths = slices.Clone(targetPaths)
 }
 
 func (p *reclaimableCheckerPool) CheckerCount() int {
@@ -165,7 +186,17 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 	skip func(*ast.SourceFile) bool,
 	collect func(context.Context, *ast.SourceFile) []*ast.Diagnostic,
 ) []*ast.Diagnostic {
-	if len(files) == 0 {
+	if len(files) == 0 || (ctx != nil && ctx.Err() != nil) {
+		return nil
+	}
+	hasEligible := false
+	for _, sf := range files {
+		if skip == nil || !skip(sf) {
+			hasEligible = true
+			break
+		}
+	}
+	if !hasEligible {
 		return nil
 	}
 	v := p.view.Load()
@@ -308,16 +339,42 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 		var isTarget func(*ast.SourceFile) bool
 		if len(p.targetPaths) > 0 {
 			cwd := p.program.Host().GetCurrentDirectory()
-			caseSensitive := p.program.Host().FS() == nil || p.program.Host().FS().UseCaseSensitiveFileNames()
-			targetSet := make(map[tspath.Path]struct{}, len(p.targetPaths))
+			fsys := p.program.Host().FS()
+			caseSensitive := fsys == nil || fsys.UseCaseSensitiveFileNames()
+			sourceByPath := make(map[tspath.Path]*ast.SourceFile, len(files))
+			for _, sf := range files {
+				sourceByPath[sf.Path()] = sf
+			}
+			targetFiles := make(map[*ast.SourceFile]struct{}, len(p.targetPaths))
+			var unmatched []string
 			for _, rawPath := range p.targetPaths {
-				if rawPath != "" {
-					targetSet[tspath.ToPath(rawPath, cwd, caseSensitive)] = struct{}{}
+				if rawPath == "" {
+					continue
+				}
+				normalized := tspath.GetNormalizedAbsolutePath(rawPath, cwd)
+				if sf := sourceByPath[tspath.ToPath(normalized, cwd, caseSensitive)]; sf != nil {
+					targetFiles[sf] = struct{}{}
+				} else {
+					unmatched = append(unmatched, normalized)
 				}
 			}
-			if len(targetSet) > 0 {
+			if len(unmatched) > 0 && fsys != nil {
+				sourceByCanonical := make(map[string]*ast.SourceFile, len(files))
+				for _, sf := range files {
+					cid := rootFileCanonicalPathID(sf.FileName(), fsys, caseSensitive)
+					if existing := sourceByCanonical[cid]; existing == nil || sf.FileName() < existing.FileName() {
+						sourceByCanonical[cid] = sf
+					}
+				}
+				for _, normalized := range unmatched {
+					if sf := sourceByCanonical[rootFileCanonicalPathID(normalized, fsys, caseSensitive)]; sf != nil {
+						targetFiles[sf] = struct{}{}
+					}
+				}
+			}
+			if len(targetFiles) > 0 {
 				isTarget = func(sf *ast.SourceFile) bool {
-					_, ok := targetSet[sf.Path()]
+					_, ok := targetFiles[sf]
 					return ok
 				}
 			}

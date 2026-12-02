@@ -3,7 +3,6 @@ package linter
 import (
 	"context"
 	"fmt"
-	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -1203,7 +1202,7 @@ func TestWeightedProgramAdmissionRespectsMemoryBudgetAndCloseLifetime(t *testing
 		joinProgramAdmissionTestWorker(t, finished)
 	})
 
-	t.Run("downgradeAfterNative with MaxInt frees Program slot and CPU shards while preserving full memory weight", func(t *testing.T) {
+	t.Run("downgradeTypedAfterNative frees Program slot and CPU shards while preserving full memory weight", func(t *testing.T) {
 		downgraded := make(chan struct{})
 		releaseFirst := make(chan struct{})
 		unblockFirst := sync.OnceFunc(func() { close(releaseFirst) })
@@ -1217,8 +1216,8 @@ func TestWeightedProgramAdmissionRespectsMemoryBudgetAndCloseLifetime(t *testing
 
 		// limit=4, maxPrograms=1, memBudget=1600.
 		// Index 0 (1000, 4 shards) runs first and downgrades shards 4 -> 1 with
-		// MaxInt so holdsProgram=false (freeing the sole Program slot) while
-		// full memWeight=1000 stays accounted. Index 1 (700) stays blocked on
+		// 0 reclaimed checkers so holdsProgram=false (freeing the sole Program slot)
+		// while full memWeight=1000 stays accounted. Index 1 (700) stays blocked on
 		// memBudget (1000 + 700 > 1600), while index 2 (400, 3 shards) backfills
 		// on the freed Program slot and 3 freed shards.
 		go func() {
@@ -1234,7 +1233,7 @@ func TestWeightedProgramAdmissionRespectsMemoryBudgetAndCloseLifetime(t *testing
 					case 0:
 						reservation.retainUntilClose(4)
 						reservation.ready(4)
-						reservation.downgradeAfterNative(1, math.MaxInt)
+						reservation.downgradeTypedAfterNative(1, 0)
 						close(downgraded)
 						<-releaseFirst
 					case 1:

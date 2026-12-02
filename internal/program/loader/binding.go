@@ -458,6 +458,9 @@ func (s *Session) appendCompatibilityPrograms(
 func finalizeResult(binding *LoadResult) {
 	for i := range binding.TargetsByProgram {
 		sort.Strings(binding.TargetsByProgram[i])
+		if i < len(binding.Programs) && binding.Programs[i] != nil && binding.Programs[i].HasReclaimableCheckerPool() {
+			binding.Programs[i].ConfigureReclaimableTargets(len(binding.TargetsByProgram[i]), binding.TargetsByProgram[i])
+		}
 	}
 	if len(binding.LintTargetBySourcePath) == 0 {
 		binding.LintTargetBySourcePath = nil

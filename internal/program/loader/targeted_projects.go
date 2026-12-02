@@ -6,7 +6,6 @@ import (
 	"runtime"
 	"sort"
 	"sync"
-	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
@@ -19,11 +18,6 @@ import (
 type projectTargetBinding struct {
 	targets []target.File
 	owners  []int
-}
-
-type reclaimablePoolConfig struct {
-	targetCount int
-	targetPaths []string
 }
 
 func reclaimableTargetPaths(files []target.File) []string {
@@ -50,10 +44,9 @@ type targetedProjectSlot struct {
 	rootFilesOnce sync.Once
 	rootFiles     *lintprogram.RootFileIndex
 
-	reclaimablePool atomic.Pointer[reclaimablePoolConfig]
-	buildOnce       sync.Once
-	program         *compiler.Program
-	buildErr        error
+	buildOnce sync.Once
+	program   *compiler.Program
+	buildErr  error
 
 	lookupOnce sync.Once
 	lookupMu   sync.Mutex
@@ -64,6 +57,7 @@ type targetedProjectExecution struct {
 	session        *Session
 	plan           projectPlan
 	singleThreaded bool
+	oneShot        bool
 	slots          []targetedProjectSlot
 }
 
@@ -215,8 +209,8 @@ func (execution *targetedProjectExecution) build(index int) error {
 			return
 		}
 		var poolFactory func(*compiler.Program) compiler.CheckerPool
-		if cfg := slot.reclaimablePool.Load(); cfg != nil {
-			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(cfg.targetCount, cfg.targetPaths)
+		if execution.oneShot {
+			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(0, nil)
 		}
 		slot.program, slot.buildErr = execution.session.context.createProjectProgramFromParsedConfigWithPool(
 			execution.singleThreaded,
@@ -468,6 +462,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 	}
 
 	oneShot := request.OneShot && request.Scope != AllDeclared
+	execution.oneShot = oneShot
 	hasCachedOwners := fallback != nil && fallback.execution != nil && fallback.hasOwners
 	if hasCachedOwners {
 		groups = fallback.groups
@@ -480,47 +475,6 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 
 	directBuilds := newTargetedProjectBuildQueue(execution)
 	enqueueDirect := directBuilds.enqueue
-	var configureOneShot func(projectIndex int)
-	if oneShot {
-		candidatesByProject := make([][]int, len(execution.slots))
-		for _, group := range groups {
-			for _, projectIndex := range group.projectIndexes {
-				if projectIndex >= 0 && projectIndex < len(candidatesByProject) {
-					candidatesByProject[projectIndex] = append(candidatesByProject[projectIndex], group.targetIndexes...)
-				}
-			}
-		}
-		configureOneShot = func(projectIndex int) {
-			if projectIndex < 0 || projectIndex >= len(execution.slots) {
-				return
-			}
-			slot := &execution.slots[projectIndex]
-			if slot.reclaimablePool.Load() != nil {
-				return
-			}
-			var matched []target.File
-			if len(plan.specs) > projectIndex && plan.specs[projectIndex].sourceReferences {
-				for _, targetIndex := range candidatesByProject[projectIndex] {
-					matched = append(matched, targetPlan.Files[targetIndex])
-				}
-			} else if rootFiles, rootErr := execution.rootFileIndex(projectIndex); rootErr == nil {
-				for _, targetIndex := range candidatesByProject[projectIndex] {
-					file := targetPlan.Files[targetIndex]
-					if rootFiles.Contains(file.Path, file.CanonicalPath) {
-						matched = append(matched, file)
-					}
-				}
-			}
-			slot.reclaimablePool.CompareAndSwap(nil, &reclaimablePoolConfig{
-				targetCount: len(matched),
-				targetPaths: reclaimableTargetPaths(matched),
-			})
-		}
-		enqueueDirect = func(projectIndex int) error {
-			configureOneShot(projectIndex)
-			return directBuilds.enqueue(projectIndex)
-		}
-	}
 
 	if hasCachedOwners {
 		for _, projectIndex := range directProjectByTarget {
@@ -590,9 +544,6 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 					continue
 				}
 				for _, projectIndex := range group.projectIndexes {
-					if configureOneShot != nil {
-						configureOneShot(projectIndex)
-					}
 					if err := fallbackBuilds.enqueue(projectIndex); err != nil {
 						fallbackBuilds.wait()
 						return ProjectSet{}, err
@@ -610,7 +561,58 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 		}
 	}
 
-	return execution.projectSet(keep, directProjectByTarget, targetPlan.Files), nil
+	set := execution.projectSet(keep, directProjectByTarget, targetPlan.Files)
+	if oneShot && len(set.programs) > 0 {
+		execution.configureReclaimablePools(&set, groups, keep, directProjectByTarget, rejectedRoots, targetPlan.Files, request.Scope)
+	}
+	return set, nil
+}
+
+func (execution *targetedProjectExecution) configureReclaimablePools(
+	set *ProjectSet,
+	groups []projectTargetGroup,
+	keep []bool,
+	directProjectByTarget []int,
+	rejectedRoots map[int]bool,
+	targets []target.File,
+	scope ProjectScope,
+) {
+	boundByProject := make([][]target.File, len(execution.plan.specs))
+	for _, group := range groups {
+		for _, targetIndex := range group.targetIndexes {
+			if targetIndex < 0 || targetIndex >= len(targets) {
+				continue
+			}
+			file := targets[targetIndex]
+			assigned := -1
+			if owner := directProjectByTarget[targetIndex]; owner >= 0 && !rejectedRoots[targetIndex] {
+				if owner < len(keep) && keep[owner] {
+					assigned = owner
+				}
+			} else if scope == ActiveOwners || rejectedRoots[targetIndex] {
+				for _, candidate := range group.projectIndexes {
+					if candidate >= 0 && candidate < len(keep) && keep[candidate] && execution.containsTarget(candidate, file) {
+						assigned = candidate
+						break
+					}
+				}
+			}
+			if assigned >= 0 {
+				boundByProject[assigned] = append(boundByProject[assigned], file)
+			}
+		}
+	}
+	setIndex := 0
+	for projectIndex := range execution.plan.specs {
+		if projectIndex >= len(keep) || !keep[projectIndex] || execution.slots[projectIndex].program == nil {
+			continue
+		}
+		if setIndex < len(set.programs) && set.programs[setIndex] != nil {
+			matched := boundByProject[projectIndex]
+			set.programs[setIndex].ConfigureReclaimableTargets(len(matched), reclaimableTargetPaths(matched))
+		}
+		setIndex++
+	}
 }
 
 // validateActiveConfigs preserves broad lint's declaration-order errors without

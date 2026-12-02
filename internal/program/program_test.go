@@ -3,12 +3,15 @@ package program_test
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -1802,4 +1805,163 @@ func TestReclaimableCheckerPoolConcurrentQueriesDuringShrink(t *testing.T) {
 		prog.ShrinkCheckersAfterNative(sources[0])
 	})
 	wg.Wait()
+}
+
+func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
+	t.Run("symlinked source roots match realpath targetPaths across all 4 checkers", func(t *testing.T) {
+		tmp := t.TempDir()
+		realDir := filepath.Join(tmp, "real")
+		linkDir := filepath.Join(tmp, "linked")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		const total = 256
+		const targetCount = 64
+		rootNames := make([]string, 0, total)
+		realTargetPaths := make([]string, 0, targetCount)
+		for i := range total {
+			fileName := fmt.Sprintf("f_%03d.ts", i)
+			realFile := filepath.Join(realDir, fileName)
+			if err := os.WriteFile(realFile, []byte("export const value = 1000000;\n"), 0o644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			rootNames = append(rootNames, tspath.NormalizePath(filepath.Join(linkDir, fileName)))
+			if i >= total-targetCount {
+				realTargetPaths = append(realTargetPaths, tspath.NormalizePath(realFile))
+			}
+		}
+		cwd := tspath.NormalizePath(tmp)
+		fsys := bundled.WrapFS(osvfs.FS())
+		host := utils.CreateCompilerHost(cwd, fsys)
+		cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, rootNames, nil, tspath.ComparePathsOptions{
+			UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
+			CurrentDirectory:          cwd,
+		})
+		raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			cfg,
+			host,
+			false,
+			lintprogram.NewReclaimableCheckerPoolFactory(targetCount, realTargetPaths),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+		if got := prog.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("ConfiguredCheckerCount = %d, want 4", got)
+		}
+		ctx := t.Context()
+		countsByChecker := make(map[*checker.Checker]int, 4)
+		for _, rootName := range rootNames[total-targetCount:] {
+			sf := prog.GetSourceFile(rootName)
+			if sf == nil {
+				t.Fatalf("missing source file %q", rootName)
+			}
+			c, done := prog.TypeCheckerForFileExclusive(ctx, sf)
+			countsByChecker[c]++
+			done()
+		}
+		if len(countsByChecker) != 4 {
+			t.Fatalf("symlinked targets used %d checkers, want 4", len(countsByChecker))
+		}
+		for _, count := range countsByChecker {
+			if count != 16 {
+				t.Fatalf("checker target distribution = %v, want 16 per checker", countsByChecker)
+			}
+		}
+	})
+
+	t.Run("noCheck skips checker materialization on cold and pre-init shrunk pools", func(t *testing.T) {
+		const root = "/reclaimable-nocheck-test"
+		files := make(map[string]string, 64)
+		names := make([]string, 0, 64)
+		for i := range 64 {
+			name := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+			names = append(names, name)
+			files[name] = fmt.Sprintf("export const bad%d: string = %d;\n", i, i)
+		}
+		fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		host := utils.CreateCompilerHost(root, fsys)
+		for _, shrinkFirst := range []bool{false, true} {
+			cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{
+				NoLib:   core.TSTrue,
+				NoCheck: core.TSTrue,
+			}, names, nil, tspath.ComparePathsOptions{
+				UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
+				CurrentDirectory:          host.GetCurrentDirectory(),
+			})
+			raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				false,
+				cfg,
+				host,
+				false,
+				lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+			)
+			if err != nil {
+				t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
+			}
+			prog := lintprogram.NewFromCompiler(raw)
+			if shrinkFirst {
+				prog.ShrinkCheckersAfterNative(prog.GetSourceFile(names[0]))
+			}
+			ctx := t.Context()
+			if diags := prog.CompilerQueries().Diagnostics(ctx, lintprogram.SemanticDiagnostics, nil); len(diags) != 0 {
+				t.Fatalf("noCheck SemanticDiagnostics = %d, want 0", len(diags))
+			}
+			if prog.HasInitializedReclaimableCheckers() {
+				t.Fatalf("noCheck materialized checkers (shrinkFirst=%v)", shrinkFirst)
+			}
+		}
+	})
+
+	t.Run("targetPaths backing strings become GC-eligible after partitioning while Program and factory stay live", func(t *testing.T) {
+		const root = "/reclaimable-path-gc-test"
+		files := make(map[string]string, 32)
+		names := make([]string, 0, 32)
+		for i := range 32 {
+			name := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+			names = append(names, name)
+			files[name] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+		}
+		fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		host := utils.CreateCompilerHost(root, fsys)
+		cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, nil, tspath.ComparePathsOptions{
+			UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
+			CurrentDirectory:          host.GetCurrentDirectory(),
+		})
+
+		buildAndPartition := func() (*lintprogram.Program, func(*compiler.Program) compiler.CheckerPool, weak.Pointer[byte]) {
+			heapTarget := strings.Clone(strings.Repeat("/", 512) + strings.TrimPrefix(names[0], "/"))
+			wp := weak.Make(unsafe.StringData(heapTarget))
+			factory := lintprogram.NewReclaimableCheckerPoolFactory(len(names), append([]string{heapTarget}, names[1:]...))
+			heapTarget = ""
+			_ = heapTarget
+
+			raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
+			if err != nil {
+				t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
+			}
+			prog := lintprogram.NewFromCompiler(raw)
+			c, done := prog.TypeCheckerForFileExclusive(t.Context(), prog.GetSourceFile(names[0]))
+			if c == nil {
+				t.Fatal("expected non-nil checker")
+			}
+			done()
+			return prog, factory, wp
+		}
+
+		prog, factory, wp := buildAndPartition()
+		for range 5 {
+			runtime.GC()
+		}
+		if wp.Value() != nil {
+			t.Fatal("targetPaths string backing array remained live after checker-pool partitioning")
+		}
+		runtime.KeepAlive(prog)
+		runtime.KeepAlive(factory)
+	})
 }
