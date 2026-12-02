@@ -80,6 +80,7 @@ type restrictedPatternGroup struct {
 //   - Pattern with "/" is anchored to root (e.g., "foo/bar" matches only "foo/bar")
 //   - "!" prefix negates a pattern; later patterns override earlier ones
 //   - "#" prefix is a comment (skipped)
+//   - Trailing "/**" matches entries inside a directory, not the directory itself
 //   - Case-insensitive by default
 
 type ignoreMatcher struct {
@@ -122,6 +123,13 @@ func newIgnoreMatcher(patterns []string, caseSensitive bool) *ignoreMatcher {
 			p = "**/" + p
 		} else if strings.HasPrefix(p, "/") {
 			p = p[1:] // Leading "/" → anchored to root
+		}
+
+		// In gitignore, "foo/**" matches everything inside "foo" but not "foo"
+		// itself. doublestar's trailing "/**" also matches zero segments, so
+		// require at least one more segment.
+		if strings.HasSuffix(p, "/**") {
+			p += "/*"
 		}
 
 		m.patterns = append(m.patterns, ignorePattern{negated: negated, glob: p})
