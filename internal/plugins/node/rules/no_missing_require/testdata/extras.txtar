@@ -21,9 +21,17 @@ module.exports = {};
 module.exports = {};
 -- src/codec.js.js --
 module.exports = {};
+-- src/codec.native.js.json --
+{"ok": true}
+-- src/codec-hit.native.ts --
+export const ok = 1;
 -- prefix/package.json --
-{"name":"prefix-app","imports":{"#ui/":"ui/lib/","#*":"ui/fallback.js"}}
+{"name":"prefix-app","imports":{"#ui/":"ui/lib/","#*":"ui/fallback.js","#priv/":"#impl/","#impl/*":"ui/lib/*","#rel-dir":"./codec.js"}}
+-- prefix/codec.js/index.js --
+module.exports = {};
 -- prefix/node_modules/ui/lib/button.js --
+module.exports = {};
+-- prefix/node_modules/ui/lib/codec.js/index.js --
 module.exports = {};
 -- prefix/node_modules/ui/fallback.js --
 module.exports = {};

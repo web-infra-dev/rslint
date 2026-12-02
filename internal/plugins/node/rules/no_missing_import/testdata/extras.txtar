@@ -119,10 +119,18 @@ export {};
 -- second_modules/shadow/entry.js --
 export {};
 -- prefix/package.json --
-{"name":"prefix-app","imports":{"#ui/":"ui/lib/","#*":"ui/fallback.js"}}
+{"name":"prefix-app","imports":{"#ui/":"ui/lib/","#*":"ui/fallback.js","#priv/":"#impl/","#priv-cond/":{"import":"#impl/","default":"ui/lib/"},"#impl/*":"ui/lib/*"}}
 -- prefix/node_modules/ui/lib/button.js --
 export const button = 1;
+-- prefix/node_modules/ui/lib/codec.js/index.js --
+export const codec = 1;
 -- prefix/node_modules/ui/lib/missing.json --
 {"ok":true}
 -- prefix/node_modules/ui/fallback.js --
 export const fallback = 1;
+-- app.js/package.json --
+{"name":"dot-js-app","imports":{"#entry":"./entry.ts","#vendor":"./vendor.js/entry.ts"}}
+-- app.js/entry.ts --
+export const entry = 1;
+-- app.js/vendor.js/entry.ts --
+export const vendor = 1;

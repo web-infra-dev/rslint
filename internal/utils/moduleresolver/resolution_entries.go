@@ -132,6 +132,9 @@ func (f *nodeResolutionFS) matchesLogicalTarget(logical, suffix string) bool {
 	if tspath.IsExternalModuleNameRelative(rawRequest) {
 		base := tspath.ResolvePath(f.base, rawRequest)
 		if isDirProbe {
+			if suffix == "/" {
+				return canonical(tspath.RemoveTrailingDirectorySeparator(logical)) == canonical(tspath.RemoveTrailingDirectorySeparator(base))
+			}
 			return canonical(logical) == canonical(tspath.CombinePaths(base, suffix[1:]))
 		}
 		return canonical(logical) == canonical(base+suffix)
@@ -142,6 +145,9 @@ func (f *nodeResolutionFS) matchesLogicalTarget(logical, suffix string) bool {
 	trimmed := tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(rawRequest))
 	if trimmed == "" {
 		return false
+	}
+	if suffix == "/" {
+		suffix = ""
 	}
 	return strings.HasSuffix(canonical(logical), "/node_modules/"+canonical(trimmed+suffix))
 }

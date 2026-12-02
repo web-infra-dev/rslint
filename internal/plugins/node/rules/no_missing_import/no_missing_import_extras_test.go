@@ -99,6 +99,8 @@ func TestNoMissingImportExtras(t *testing.T) {
 			{Code: "import './node_modules/local.js';", FileName: "review/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"modules": []any{}}}}},
 			// overlapping trailing-slash prefix and wildcard package imports
 			{Code: "import '#ui/button.js'; import '#other';", FileName: "prefix/input.js"},
+			// .js-suffixed ancestor and intermediate directories do not break #imports in TypeScript
+			{Code: "import '#entry'; import '#vendor';", FileName: "app.js/src/input.ts"},
 		},
 		[]rule_tester.InvalidTestCase{
 			// scalar conversion
@@ -131,6 +133,10 @@ func TestNoMissingImportExtras(t *testing.T) {
 			{Code: "import type { M } from '#model-dts'; import '#chart-js'; import 'chart-pkg/chart.js';", FileName: "maps/input.ts", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#model-dts' in '{{root}}/maps'"), Line: 1, Column: 24, EndLine: 1, EndColumn: 36}, {MessageId: "notFound", Message: message("Can't resolve '#chart-js' in '{{root}}/maps'"), Line: 1, Column: 45, EndLine: 1, EndColumn: 56}, {MessageId: "notFound", Message: message("Can't resolve 'chart-pkg/chart.js' in '{{root}}/maps'"), Line: 1, Column: 65, EndLine: 1, EndColumn: 85}}},
 			// trailing-slash prefix import preserves explicit extension
 			{Code: "import '#ui/missing.js';", FileName: "prefix/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#ui/missing.js' in '{{root}}/prefix'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 24}}},
+			// strict extensionAlias blocks directory index fallback in TypeScript, and #imports cannot chain to another # alias
+			{Code: "import 'ui/lib/codec.js';", FileName: "prefix/input.ts", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve 'ui/lib/codec.js' in '{{root}}/prefix'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 25}}},
+			{Code: "import '#priv/button';", FileName: "prefix/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"fullySpecified": true}}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#priv/button' in '{{root}}/prefix'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 22}}},
+			{Code: "import '#priv-cond/button.js';", FileName: "prefix/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#priv-cond/button.js' in '{{root}}/prefix'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 30}}},
 			// imports #entry?raw
 			{Code: "import '#entry?raw';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Package import #entry?raw is not imported from package {{root}}/maps (see imports field in {{root}}/maps/package.json)"), Line: 1, Column: 8, EndLine: 1, EndColumn: 20}}},
 			// imports #

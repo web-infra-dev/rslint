@@ -349,21 +349,64 @@ func (f *nodeResolutionFS) probe(name string, applyAlias bool) string {
 	return f.probeCandidate(name, applyAlias, true)
 }
 
+func (f *nodeResolutionFS) matchingExtensionAliases(name string) []string {
+	if len(f.options.ExtensionAliases) == 0 || (f.resolver.mainTarget && !f.options.AliasPackageTargets) || (f.options.AliasPackageTargets && tspath.FileExtensionIsOneOf(name, tspath.SupportedDeclarationExtensions)) {
+		return nil
+	}
+	var matches []string
+	for ext := range f.options.ExtensionAliases {
+		if ext != "" && strings.HasSuffix(name, ext) {
+			matches = append(matches, ext)
+		}
+	}
+	if len(matches) > 1 {
+		slices.SortFunc(matches, func(a, b string) int {
+			if len(a) != len(b) {
+				return len(b) - len(a)
+			}
+			return strings.Compare(a, b)
+		})
+	}
+	return matches
+}
+
+func (f *nodeResolutionFS) hasStrictExtensionAlias(name string) bool {
+	for _, ext := range f.matchingExtensionAliases(name) {
+		if !slices.Contains(f.options.ExtensionAliases[ext], ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *nodeResolutionFS) isStrictExtensionAliasTarget(logical, physical string) bool {
+	if len(f.options.ExtensionAliases) == 0 || (f.importsTarget == "" && strings.HasPrefix(f.request, "#")) {
+		return false
+	}
+	return f.matchesLogicalTarget(tspath.RemoveTrailingDirectorySeparator(logical), "/") && f.hasStrictExtensionAlias(tspath.RemoveTrailingDirectorySeparator(physical))
+}
+
 func (f *nodeResolutionFS) probeCandidate(name string, applyAlias, allowExact bool) string {
 	if result, matched := f.aliasFile(name); matched {
 		return result
 	}
 
-	ext := path.Ext(name)
-	if aliases, ok := f.options.ExtensionAliases[ext]; ok && applyAlias && (!f.resolver.mainTarget || f.options.AliasPackageTargets) && (!f.options.AliasPackageTargets || !tspath.FileExtensionIsOneOf(name, tspath.SupportedDeclarationExtensions)) {
-		for _, extension := range aliases {
-			candidate := strings.TrimSuffix(name, ext) + extension
-			if found := f.probeFile(candidate); found != "" {
-				return found
+	if applyAlias {
+		if matches := f.matchingExtensionAliases(name); len(matches) > 0 {
+			for _, ext := range matches {
+				aliases := f.options.ExtensionAliases[ext]
+				stem := strings.TrimSuffix(name, ext)
+				for _, extension := range aliases {
+					if found := f.probeFile(stem + extension); found != "" {
+						return found
+					}
+				}
+				if !slices.Contains(aliases, ext) {
+					return ""
+				}
 			}
-		}
-		if !slices.Contains(aliases, ext) {
-			return ""
+		} else if allowExact && f.FS.FileExists(name) {
+			return name
 		}
 	} else if allowExact && f.FS.FileExists(name) {
 		return name
@@ -424,8 +467,9 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 		return true
 	case strings.HasSuffix(physical, "/package.json"):
 		return f.FS.FileExists(physical)
-	case strings.HasSuffix(physical, nodeDirectoryExportSuffix):
-		// Upstream rejects directory targets with a trailing separator.
+	case strings.HasSuffix(physical, nodeDirectoryExportSuffix), strings.Contains(physical, nodeDirectoryExportSuffix+"/"):
+		// Upstream rejects directory targets with a trailing separator and
+		// chained private `#imports` targets.
 		f.unresolved = true
 		return true
 	case strings.HasSuffix(physical, "/"+nodeMainTarget+nodeTargetSuffix):
@@ -460,7 +504,7 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 		} else {
 			resolved = f.probe(target, applyAlias)
 		}
-		if resolved == "" && !exactTarget && !f.options.NoDirectory && !f.fullySpecified && !strings.HasSuffix(target, "/") && f.FS.DirectoryExists(target) && !f.activeDirectories[target] {
+		if resolved == "" && !exactTarget && !f.options.NoDirectory && !f.fullySpecified && !strings.HasSuffix(target, "/") && (!applyAlias || !f.hasStrictExtensionAlias(target)) && f.FS.DirectoryExists(target) && !f.activeDirectories[target] {
 			// enhanced-resolve permits directory exports. Ask tsgo to resolve
 			// their main/index using its regular relative-directory traversal.
 			// Guard package main cycles before creating a nested resolver.
@@ -662,6 +706,12 @@ func (f *nodeResolutionFS) DirectoryExists(name string) bool {
 			return false
 		}
 	}
+	if strings.HasSuffix(physical, nodeDirectoryExportSuffix) || strings.Contains(physical, nodeDirectoryExportSuffix+"/") {
+		return true
+	}
+	if f.isStrictExtensionAliasTarget(name, physical) {
+		return false
+	}
 	return (f.blockedDirectory == "" || strings.TrimRight(physical, "/") != strings.TrimRight(f.blockedDirectory, "/")) && f.FS.DirectoryExists(physical)
 }
 
@@ -743,6 +793,17 @@ func markNodeImportTargets(value *hujson.Value, options Options) {
 	case hujson.Literal:
 		if v.Kind() == '"' {
 			target := v.String()
+			if strings.HasPrefix(target, "#") {
+				// Private `#imports` targets cannot chain through another `#` mapping.
+				// Keep a trailing `/` when present so tsgo enters FileExists for
+				// prefix keys instead of falling through to another condition.
+				sentinel := "." + nodeDirectoryExportSuffix
+				if strings.HasSuffix(target, "/") {
+					sentinel += "/"
+				}
+				value.Value = hujson.String(sentinel)
+				return
+			}
 			if options.NodeExports && !nodeValidTarget(target) {
 				value.Value = hujson.Literal("null")
 				return
@@ -768,7 +829,7 @@ func markNodeImportTargets(value *hujson.Value, options Options) {
 		}
 		for i := range v.Elements {
 			markNodeImportTargets(&v.Elements[i], options)
-			if target, ok := v.Elements[i].Value.(hujson.Literal); ok && target.Kind() == '"' && !tspath.IsExternalModuleNameRelative(target.String()) {
+			if target, ok := v.Elements[i].Value.(hujson.Literal); ok && target.Kind() == '"' && (!tspath.IsExternalModuleNameRelative(target.String()) || strings.HasPrefix(target.String(), "."+nodeDirectoryExportSuffix)) {
 				// Package targets stop on resolution failure just like the
 				// marked file targets; tsgo must not try a later array entry.
 				v.Elements = v.Elements[:i+1]
