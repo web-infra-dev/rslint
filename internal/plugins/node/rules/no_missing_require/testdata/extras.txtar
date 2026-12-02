@@ -2,7 +2,15 @@
 -- tsconfig.json --
 {"compilerOptions": {"allowJs": true, "noEmit": true, "target": "esnext", "module": "nodenext", "jsx": "preserve", "paths": {"@local/*": ["./src/*"], "@broken/*": ["./absent/*"]}}, "include": ["**/*"]}
 -- package.json --
-{"name": "self-package", "exports": {".": "./src/present.js", "./missing": "./src/absent.js"}, "imports": {"#entry": "./src/present.js", "#builtin": "fs", "#absent": "./src/absent.js", "#invalid": [null, "./src/present.js"]}, "dependencies": {"missing": "*"}}
+{"name": "self-package", "exports": {".": "./src/present.js", "./missing": "./src/absent.js"}, "imports": {"#entry": "./src/present.js", "#builtin": "fs", "#absent": "./src/absent.js", "#invalid": [null, "./src/present.js"], "#chart": "chart.js", "#pkg-ts": "pkg.ts"}, "dependencies": {"missing": "*"}}
+-- node_modules/chart.js/index.json --
+{"ok": true}
+-- node_modules/pkg.ts/index.ts --
+export const value = 1;
+-- node_modules/main-dir/package.json --
+{"main": "./sub"}
+-- node_modules/main-dir/sub/index.js --
+module.exports = {};
 -- src/present.js --
 module.exports = {};
 -- src/present.ts --

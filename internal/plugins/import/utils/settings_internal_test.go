@@ -748,7 +748,8 @@ func TestResolveTypeScript(t *testing.T) {
 				"imports": {
 					"#helper": "helper",
 					"#components/helper": "helper",
-					"#bare-pkg-index": "bare-index-pkg/index"
+					"#bare-pkg-index": "bare-index-pkg/index",
+					"#json-only-index-ts": "json-only-pkg/index.ts"
 				}
 			}`)
 			writeEdge("tsconfig.json", `{
@@ -869,6 +870,7 @@ func TestResolveTypeScript(t *testing.T) {
 			writeEdge("packages/ui-bare.js/index", "plain text")
 			wantUIBareJSDirTS := writeEdge("packages/ui-bare.js/index.ts", "export const d = 1;")
 			wantBarePkgIndex := writeEdge("node_modules/bare-index-pkg/index", "plain text")
+			writeEdge("node_modules/json-only-pkg/index.json", `{"ok":true}`)
 			writeEdge("packages/linked-target/package.json", `{"name":"linked-target","main":"../shared/icon.svg"}`)
 			wantLinkedSharedSVG := writeEdge("src/shared/icon.svg", "<svg/>")
 			linkedPkgPath := filepath.Join(edgeDir, "src", "linked-pkg")
@@ -918,6 +920,8 @@ func TestResolveTypeScript(t *testing.T) {
 				import '~ui-bare-main';
 				import '~ui-bare-js-dir';
 				import '#bare-pkg-index';
+				import '#json-only-index-ts';
+				import 'json-only-pkg/index.ts';
 				import '~ui-symlink/library';
 				import '~themes/dark#v2';
 				import '~themes/dark#missing';
@@ -983,7 +987,7 @@ func TestResolveTypeScript(t *testing.T) {
 			assertTSUnresolved(t, noIndexCtx, noIndexSources, []string{".#frag", ".hidden"})
 			// #imports must not reapply TS paths, disabled arbitrary extensions must not match .d.<ext>.ts,
 			// and root path `/`, paths mapping to `/`, and dotfile `.hidden` must remain unresolved.
-			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden", "~ui-bare-only"}
+			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden", "~ui-bare-only", "#json-only-index-ts", "json-only-pkg/index.ts"}
 			if runtime.GOOS != "windows" {
 				unresolved = append(unresolved, `../icons\logo.svg`)
 				rootedBS := tspath.NormalizePath(filepath.Join(edgeDir, "src")) + `/icons\logo.svg`

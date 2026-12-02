@@ -495,22 +495,22 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 			}
 		}
 	case f.explicitExtension != "" && strings.HasSuffix(physical, f.explicitExtension):
-		if f.options.AliasPackageTargets && f.isDirectoryIndexWithExtension(name, physical, f.explicitExtension) {
+		if f.isDirectoryIndexWithExtension(name, physical, f.explicitExtension) {
 			if f.explicitExtension == ".js" {
-				resolved = f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, false)
+				resolved = f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, !f.options.AliasPackageTargets)
 			}
 			break
 		}
 		resolved = f.probe(physical, true)
 	case strings.HasSuffix(physical, ".js"):
-		// When AliasPackageTargets already ran ExtensionAliases for an explicit
-		// extension (such as `.ts` or `.jsx`), do not let tsgo's `.js` probe
-		// fall back to unrelated extensions like `.json`.
-		isDirIndex := f.options.AliasPackageTargets && f.isDirectoryIndex(name, physical)
-		if f.options.AliasPackageTargets && f.explicitExtension != "" && f.options.ExtensionAliases[f.explicitExtension] != nil && !isDirIndex {
+		base := strings.TrimSuffix(physical, ".js")
+		isDirIndex := f.isDirectoryIndex(name, physical)
+		// Do not let tsgo's `.ts`/`.tsx`/`.jsx` -> `.js` replacement probe fall
+		// back to unrelated extensions when the request named another extension.
+		if !isDirIndex && f.explicitExtension != "" && !strings.HasSuffix(base, f.explicitExtension) {
 			return false
 		}
-		resolved = f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, !isDirIndex)
+		resolved = f.probeCandidate(base, false, !f.options.AliasPackageTargets || !isDirIndex)
 	}
 	if resolved != "" {
 		f.resolved[name] = resolved
@@ -701,12 +701,15 @@ func (f *nodeResolutionFS) recordImports(entries *hujson.Object, fileName string
 				}
 				if !tspath.IsExternalModuleNameRelative(name) {
 					f.importsTarget = name
-					f.fullySpecified = false
 				}
 			}
 		} else {
 			f.importsMatched = target.Value != nil
 		}
+	}
+	if f.importsTarget != "" {
+		f.fullySpecified = false
+		f.explicitExtension = path.Ext(f.importsTarget)
 	}
 }
 

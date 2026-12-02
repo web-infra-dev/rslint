@@ -109,7 +109,7 @@ func (f *nodeResolutionFS) isDirectoryIndexWithExtension(logical, physical, ext 
 	if !strings.HasSuffix(physical, "/index"+ext) {
 		return false
 	}
-	if len(f.activeDirectories) != 0 {
+	if len(f.activeDirectories) != 0 || strings.Contains(logical, nodeTargetSuffix+"/") || strings.Contains(logical, nodeExportSuffix+"/") {
 		return true
 	}
 	canonical := func(name string) string {
@@ -119,12 +119,15 @@ func (f *nodeResolutionFS) isDirectoryIndexWithExtension(logical, physical, ext 
 	if f.importsTarget != "" {
 		rawRequest = f.importsTarget
 	}
-	request := canonical(rawRequest)
 	if tspath.IsExternalModuleNameRelative(rawRequest) {
-		request = canonical(tspath.ResolvePath(f.base, rawRequest))
-		physical = canonical(physical)
-		return physical != request && physical != request+ext
+		return canonical(logical) == canonical(tspath.CombinePaths(tspath.ResolvePath(f.base, rawRequest), "index"+ext))
 	}
-	logical = canonical(logical)
-	return !strings.HasSuffix(logical, "/node_modules/"+request) && !strings.HasSuffix(logical, "/node_modules/"+request+ext)
+	if strings.HasPrefix(rawRequest, "#") {
+		return true
+	}
+	trimmed := tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(rawRequest))
+	if trimmed == "" {
+		return false
+	}
+	return strings.HasSuffix(canonical(logical), "/node_modules/"+canonical(trimmed)+"/index"+canonical(ext))
 }

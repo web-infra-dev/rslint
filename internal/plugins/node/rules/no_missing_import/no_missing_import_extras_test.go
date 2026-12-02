@@ -82,7 +82,7 @@ func TestNoMissingImportExtras(t *testing.T) {
 			// type-only package conditions
 			{Code: "import type {Value} from 'types-only'; export type {Value} from 'types-only';", FileName: "src/input.ts", Options: []any{}, Settings: map[string]any{}},
 			// imports maps file, package, builtin
-			{Code: "import '#entry'; import '#pkg'; import '#builtin';", FileName: "maps/input.js", Options: []any{}, Settings: map[string]any{}},
+			{Code: "import '#entry'; import '#pkg'; import '#builtin'; import '#js-present'; import '#json-only-bare.js';", FileName: "maps/input.js", Options: []any{}, Settings: map[string]any{}},
 			// hash aliases from tsconfig
 			{Code: "import '#local';", FileName: "maps/input.ts", Options: []any{}, Settings: map[string]any{}},
 			// builtins and URL runtime imports
@@ -121,6 +121,9 @@ func TestNoMissingImportExtras(t *testing.T) {
 			{Code: "import '#pattern/';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: "Resolving to directories is not possible with the imports field (request was #pattern/)", Line: 1, Column: 8, EndLine: 1, EndColumn: 19}}},
 			// imports redirects retain the target export error
 			{Code: "import '#redirect';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("\"./private\" is not exported under the conditions [\"node\",\"require\",\"import\"] from package {{root}}/node_modules/pkg (see exports field in {{root}}/node_modules/pkg/package.json)"), Line: 1, Column: 8, EndLine: 1, EndColumn: 19}}},
+			// imports target with explicit extension must not fall back to index.json or mainFiles
+			{Code: "import '#json-only-js'; import 'json-only/index.js'; import '#json-only-ts'; import 'json-only/index.ts';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#json-only-js' in '{{root}}/maps'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 23}, {MessageId: "notFound", Message: message("Can't resolve 'json-only/index.js' in '{{root}}/maps'"), Line: 1, Column: 32, EndLine: 1, EndColumn: 52}, {MessageId: "notFound", Message: message("Can't resolve '#json-only-ts' in '{{root}}/maps'"), Line: 1, Column: 61, EndLine: 1, EndColumn: 76}, {MessageId: "notFound", Message: message("Can't resolve 'json-only/index.ts' in '{{root}}/maps'"), Line: 1, Column: 85, EndLine: 1, EndColumn: 105}}},
+			{Code: "import '#json-only-ts'; import 'json-only/index.ts';", FileName: "maps/input.js", Options: []any{map[string]any{"resolverConfig": map[string]any{"mainFiles": []any{"api"}}}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Can't resolve '#json-only-ts' in '{{root}}/maps'"), Line: 1, Column: 8, EndLine: 1, EndColumn: 23}, {MessageId: "notFound", Message: message("Can't resolve 'json-only/index.ts' in '{{root}}/maps'"), Line: 1, Column: 32, EndLine: 1, EndColumn: 52}}},
 			// imports #entry?raw
 			{Code: "import '#entry?raw';", FileName: "maps/input.js", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: message("Package import #entry?raw is not imported from package {{root}}/maps (see imports field in {{root}}/maps/package.json)"), Line: 1, Column: 8, EndLine: 1, EndColumn: 20}}},
 			// imports #
