@@ -70,15 +70,45 @@ type hashImportState struct {
 // and bare package targets natively without duplicating TypeScript semantics.
 type singlePackageImportFS struct {
 	vfs.FS
-	pkgJSONPath string
-	pkgJSONText string
+	pkgJSONPath     string
+	pkgJSONText     string
+	preferJSXOverTS bool
+	missedTSX       map[string]struct{}
 }
 
-func (f singlePackageImportFS) ReadFile(p string) (string, bool) {
+func (f *singlePackageImportFS) ReadFile(p string) (string, bool) {
 	if tspath.ComparePaths(p, f.pkgJSONPath, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}) == 0 {
 		return f.pkgJSONText, true
 	}
 	return f.FS.ReadFile(p)
+}
+
+func (f *singlePackageImportFS) FileExists(p string) bool {
+	if !f.preferJSXOverTS {
+		return f.FS.FileExists(p)
+	}
+	// In tsgo, only the .tsx/.jsx branch probes <stem>.tsx before <stem>.ts
+	// (tryLoadInputFileForPath never runs inside node_modules, and local calls
+	// only enable preferJSXOverTS for .jsx targets). Match ESLint's .jsx alias
+	// list ([.tsx, .d.ts, .jsx]) by hiding <stem>.ts only when <stem>.tsx just
+	// missed and an adjacent <stem>.d.ts or <stem>.jsx exists on disk.
+	if tspath.FileExtensionIs(p, tspath.ExtensionTsx) {
+		exists := f.FS.FileExists(p)
+		if !exists {
+			if f.missedTSX == nil {
+				f.missedTSX = make(map[string]struct{}, 2)
+			}
+			f.missedTSX[tspath.RemoveExtension(p, tspath.ExtensionTsx)] = struct{}{}
+		}
+		return exists
+	}
+	if len(f.missedTSX) > 0 && tspath.FileExtensionIs(p, tspath.ExtensionTs) && !tspath.FileExtensionIsOneOf(p, tspath.SupportedDeclarationExtensions) {
+		stem := tspath.RemoveExtension(p, tspath.ExtensionTs)
+		if _, ok := f.missedTSX[stem]; ok && (f.FS.FileExists(stem+tspath.ExtensionDts) || f.FS.FileExists(stem+tspath.ExtensionJsx)) {
+			return false
+		}
+	}
+	return f.FS.FileExists(p)
 }
 
 func importMemberName(member hujson.ObjectMember) string {
@@ -290,7 +320,7 @@ func (r *hashImportState) isDisallowedArbitraryExtension(ext string) bool {
 	return !r.allowArbitraryExtensions() && tspath.ExtensionIsTs(ext) && !tspath.ExtensionIsOneOf(ext, tspath.SupportedTSExtensionsFlat)
 }
 
-func (r *hashImportState) resolveTSImportValue(request, key string, value hujson.Value) (string, string, bool) {
+func (r *hashImportState) resolveTSImportValue(request, key string, value hujson.Value, preferJSXOverTS bool) (string, string, bool) {
 	if !r.hasSpecifier || r.options == nil {
 		return "", "", false
 	}
@@ -324,10 +354,11 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 	cloned.TraceResolution = core.TSFalse
 	resolver := module.NewResolver(
 		resolutionHost{
-			fs: singlePackageImportFS{
-				FS:          r.p.FS(),
-				pkgJSONPath: tspath.CombinePaths(r.pkgDir, "package.json"),
-				pkgJSONText: buf.String(),
+			fs: &singlePackageImportFS{
+				FS:              r.p.FS(),
+				pkgJSONPath:     tspath.CombinePaths(r.pkgDir, "package.json"),
+				pkgJSONText:     buf.String(),
+				preferJSXOverTS: preferJSXOverTS,
 			},
 			currentDirectory: r.p.CurrentDirectory(),
 		},
@@ -366,7 +397,7 @@ func (r *hashImportState) eval(value hujson.Value) (string, importTargetState) {
 				// Compiler-only conditions (types@ and tsconfig customConditions)
 				// are inactive in Node and ESLint; delegate the entire subtree
 				// to tsgo and fall through to later conditions when unresolved.
-				if resolved, _, ok := r.resolveTSImportValue(r.request, r.matchedKey, member.Value); ok {
+				if resolved, _, ok := r.resolveTSImportValue(r.request, r.matchedKey, member.Value, false); ok {
 					return resolved, importTargetResolved
 				}
 				continue
@@ -466,26 +497,17 @@ func (r *hashImportState) resolveRelativeCandidate(relTarget string) string {
 	}
 	pkgAnchor := tspath.CombinePaths(r.pkgDir, "__rslint__.ts")
 	preferTS := r.options != nil && (len(r.options.ModuleSuffixes) > 0 || r.options.OutDir != "" || r.options.DeclarationDir != "" || r.allowArbitraryExtensions())
-	var deferredTS string
+	preferJSXOverTS := tspath.FileExtensionIs(relTarget, tspath.ExtensionJsx)
 	if preferTS {
-		if found, ext, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(relTarget)}); ok {
-			// ESLint's TypeScript resolver aliases .jsx only to .tsx/.d.ts/.jsx,
-			// not .ts; let the lint fallback pick an existing .jsx first.
-			if tspath.FileExtensionIs(relTarget, tspath.ExtensionJsx) && ext == tspath.ExtensionTs {
-				deferredTS = found
-			} else {
-				return found
-			}
+		if found, _, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(relTarget)}, preferJSXOverTS); ok {
+			return found
 		}
 	}
 	if found, ok := resolveFallback(r.p, pkgAnchor, relTarget); ok {
 		return found
 	}
-	if deferredTS != "" {
-		return deferredTS
-	}
 	if !preferTS {
-		if found, _, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(relTarget)}); ok {
+		if found, _, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(relTarget)}, preferJSXOverTS); ok {
 			return found
 		}
 	}
@@ -577,18 +599,13 @@ func (r *hashImportState) resolveBareCandidate(pkgReq string) (string, importTar
 	if exactFile != "" && !allowArbitrary {
 		return exactFile, importTargetResolved
 	}
-	var deferredTS string
 	isDeclTarget := tspath.FileExtensionIsOneOf(pkgReq, tspath.SupportedDeclarationExtensions)
-	if resolvedFile, ext, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(pkgReq)}); ok && (!isDeclTarget || tspath.FileExtensionIsOneOf(resolvedFile, tspath.SupportedDeclarationExtensions)) {
+	if resolvedFile, ext, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(pkgReq)}, true); ok && (!isDeclTarget || tspath.FileExtensionIsOneOf(resolvedFile, tspath.SupportedDeclarationExtensions)) {
 		isArbitraryDecl := tspath.ExtensionIsTs(ext) && !tspath.ExtensionIsOneOf(ext, tspath.SupportedTSExtensionsFlat)
 		if exactFile != "" && !isArbitraryDecl {
 			return exactFile, importTargetResolved
 		}
-		if tspath.FileExtensionIs(pkgReq, tspath.ExtensionJsx) && ext == tspath.ExtensionTs {
-			deferredTS = resolvedFile
-		} else {
-			return resolvedFile, importTargetResolved
-		}
+		return resolvedFile, importTargetResolved
 	}
 	if exactFile != "" {
 		return exactFile, importTargetResolved
@@ -599,9 +616,6 @@ func (r *hashImportState) resolveBareCandidate(pkgReq string) (string, importTar
 		return "", importTargetResolved
 	}
 	if result.Error != "" || result.Path == "" {
-		if deferredTS != "" {
-			return deferredTS, importTargetResolved
-		}
 		return "", importTargetNotFound
 	}
 	if r.options != nil && r.options.PreserveSymlinks.IsTrue() {

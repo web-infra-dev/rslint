@@ -1159,6 +1159,10 @@ func TestResolveTypeScript(t *testing.T) {
 					"#missing-dir-export": ["missing-dir-export-pkg/theme", "./src/theme.css"],
 					"#jsx-vs-ts": "./src/jsx-theme.jsx",
 					"#jsx-vs-tsx": "./src/jsx-tsx.jsx",
+					"#pkg-jsx-esm": "jsx-dual-pkg/view.jsx",
+					"#pkg-jsx-esm-only": "jsx-esm-only-pkg/view.jsx",
+					"#pkg-indirect-jsx": "indirect-jsx-pkg/view",
+					"#pkg-jsx-ts-only": "jsx-ts-only-pkg/view.jsx",
 					"#wild-query": "wild-pkg/theme.css?raw",
 					"#wild-frag": "wild-pkg/theme.css#blue",
 					"#wild-missing": ["wild-pkg/missing.css?raw", "./src/theme.css"],
@@ -1242,6 +1246,18 @@ func TestResolveTypeScript(t *testing.T) {
 			writeCond("src/jsx-theme.ts", "export default 2;")
 			writeCond("src/jsx-tsx.jsx", "export default 1;")
 			wantTSXTheme := writeCond("src/jsx-tsx.tsx", "export default 2;")
+			writeCond("node_modules/jsx-dual-pkg/package.json", `{"name":"jsx-dual-pkg","exports":{"./view.jsx":{"require":"./cjs.cjs","import":"./esm.js"}}}`)
+			writeCond("node_modules/jsx-dual-pkg/cjs.cjs", "module.exports = 1;")
+			writeCond("node_modules/jsx-dual-pkg/esm.js", "export default 1;")
+			wantDualViewTS := writeCond("node_modules/jsx-dual-pkg/esm.ts", "export default 2;")
+			writeCond("node_modules/jsx-esm-only-pkg/package.json", `{"name":"jsx-esm-only-pkg","exports":{"./view.jsx":{"require":"./cjs.cjs","import":"./esm.js"}}}`)
+			writeCond("node_modules/jsx-esm-only-pkg/esm.js", "export default 1;")
+			wantESMViewTS := writeCond("node_modules/jsx-esm-only-pkg/esm.ts", "export default 2;")
+			writeCond("node_modules/indirect-jsx-pkg/package.json", `{"name":"indirect-jsx-pkg","exports":{"./view":"./view.jsx"}}`)
+			wantIndirectJSX := writeCond("node_modules/indirect-jsx-pkg/view.jsx", "export default 1;")
+			writeCond("node_modules/indirect-jsx-pkg/view.ts", "export default 2;")
+			writeCond("node_modules/jsx-ts-only-pkg/package.json", `{"name":"jsx-ts-only-pkg","exports":{"./view.jsx":"./view.jsx"}}`)
+			wantOnlyViewTS := writeCond("node_modules/jsx-ts-only-pkg/view.ts", "export default 1;")
 			writeCond("node_modules/wild-pkg/package.json", `{"name":"wild-pkg","exports":{"./*":"./*"}}`)
 			wantWildCSS := writeCond("node_modules/wild-pkg/theme.css", ".wild{}")
 			writeCond("node_modules/no-ext-pkg/index.ts", "export const ext = 1;")
@@ -1278,6 +1294,10 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#missing-dir-export';
 				import '#jsx-vs-ts';
 				import '#jsx-vs-tsx';
+				import '#pkg-jsx-esm';
+				import '#pkg-jsx-esm-only';
+				import '#pkg-indirect-jsx';
+				import '#pkg-jsx-ts-only';
 				import '#wild-query';
 				import '#wild-frag';
 				import '#wild-missing';
@@ -1337,6 +1357,10 @@ func TestResolveTypeScript(t *testing.T) {
 				"#trailing-file-over-local":     wantTrailingFileJS,
 				"#jsx-vs-ts":                    wantJSXTheme,
 				"#jsx-vs-tsx":                   wantTSXTheme,
+				"#pkg-jsx-esm":                  wantDualViewTS,
+				"#pkg-jsx-esm-only":             wantESMViewTS,
+				"#pkg-indirect-jsx":             wantIndirectJSX,
+				"#pkg-jsx-ts-only":              wantOnlyViewTS,
 				"#wild-query":                   wantWildCSS,
 				"#wild-frag":                    wantWildCSS,
 				"#dist-output":                  wantThemeSrcTS,
@@ -1402,6 +1426,7 @@ func TestResolveTypeScript(t *testing.T) {
 					"#theme": "./dist/theme.js",
 					"#theme-ts": "./dist/theme-ts.js",
 					"#theme-dts": "./dist/theme-dts.js",
+					"#jsx-native": "./src/view.jsx",
 					"#nested-bare-dts": {
 						"development": {
 							"import": "./src/missing.d.ts",
@@ -1431,10 +1456,13 @@ func TestResolveTypeScript(t *testing.T) {
 			writeSuffix("node_modules/ui/types.d.ts", "export declare const ui: number;")
 			writeSuffix("src/runtime.js", "export const rt = 1;")
 			wantNativeRuntime := writeSuffix("src/runtime.native.ts", "export const rt = 2;")
+			wantNativeViewTS := writeSuffix("src/view.native.ts", "export const v = 1;")
+			writeSuffix("src/view.tsx", "export const v = 2;")
 			suffixEntry := writeSuffix("src/index.ts", `
 				import '#theme';
 				import '#theme-ts';
 				import '#theme-dts';
+				import '#jsx-native';
 				import '#nested-bare-dts';
 			`)
 			suffixProgram := loadTSProgram(t, suffixDir, "tsconfig.json")
@@ -1442,6 +1470,7 @@ func TestResolveTypeScript(t *testing.T) {
 			assertTSResolved(t, suffixCtx, suffixSources, map[string]string{
 				"#theme-ts":        wantNativeTS,
 				"#theme-dts":       wantNativeDTS,
+				"#jsx-native":      wantNativeViewTS,
 				"#nested-bare-dts": wantNativeRuntime,
 			})
 			assertTSUnresolved(t, suffixCtx, suffixSources, []string{"#theme"})
