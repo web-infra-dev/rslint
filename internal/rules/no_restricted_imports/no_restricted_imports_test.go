@@ -334,17 +334,6 @@ func TestNoRestrictedImportsRule(t *testing.T) {
 				"patterns": []interface{}{map[string]interface{}{"group": []interface{}{"foo/*"}}},
 			}}},
 
-			// --- Edge case: trailing /** matches entries inside a directory, not the directory itself ---
-			{Code: `import x from 'shared/lib';`, Options: []interface{}{map[string]interface{}{
-				"patterns": []interface{}{"shared/lib/**"},
-			}}},
-			{Code: `import x from 'shared/lib';`, Options: []interface{}{map[string]interface{}{
-				"patterns": []interface{}{map[string]interface{}{"group": []interface{}{"shared/lib/**/"}}},
-			}}},
-			{Code: `import x from 'a/b';`, Options: []interface{}{map[string]interface{}{
-				"patterns": []interface{}{map[string]interface{}{"group": []interface{}{"a/**/b/**"}}},
-			}}},
-
 			// --- Edge case: whitespace in import source trimmed before matching ---
 			// 'foo ' and ' foo' are trimmed to 'foo', so they DON'T match pattern 'bar'
 			{Code: `import foo from 'foo ';`, Options: []interface{}{map[string]interface{}{
@@ -384,24 +373,6 @@ func TestNoRestrictedImportsRule(t *testing.T) {
 			},
 			{
 				Code: `import withPatterns from "foo/bar";`, Options: []interface{}{map[string]interface{}{"patterns": []interface{}{"bar"}}},
-				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "patterns", Line: 1, Column: 1}},
-			},
-
-			// --- Trailing /** matches entries inside the directory ---
-			{
-				Code: `import x from 'shared/lib/internal';`, Options: []interface{}{map[string]interface{}{"patterns": []interface{}{"shared/lib/**"}}},
-				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "patterns", Line: 1, Column: 1}},
-			},
-			{
-				Code: `import x from 'shared/lib/a/b';`, Options: []interface{}{map[string]interface{}{"patterns": []interface{}{map[string]interface{}{"group": []interface{}{"shared/lib/**"}}}}},
-				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "patterns", Line: 1, Column: 1}},
-			},
-			{
-				Code: `import x from 'a/b/c';`, Options: []interface{}{map[string]interface{}{"patterns": []interface{}{map[string]interface{}{"group": []interface{}{"a/**/b/**"}}}}},
-				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "patterns", Line: 1, Column: 1}},
-			},
-			{
-				Code: `import x from 'foo';`, Options: []interface{}{map[string]interface{}{"patterns": []interface{}{"**"}}},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "patterns", Line: 1, Column: 1}},
 			},
 

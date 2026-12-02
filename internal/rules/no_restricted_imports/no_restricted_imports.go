@@ -80,6 +80,9 @@ type restrictedPatternGroup struct {
 //   - Pattern with "/" is anchored to root (e.g., "foo/bar" matches only "foo/bar")
 //   - "!" prefix negates a pattern; later patterns override earlier ones
 //   - "#" prefix is a comment (skipped)
+//   - Trailing "/" matches directories only: the path's parent directories, or
+//     the path itself when it ends in "/" (e.g., "lib/" matches "lib/x" and
+//     "lib/", not "lib")
 //   - Trailing "/**" matches entries inside a directory, not the directory itself
 //   - Case-insensitive by default
 
@@ -90,6 +93,7 @@ type ignoreMatcher struct {
 
 type ignorePattern struct {
 	negated bool
+	dirOnly bool // pattern ended in "/"
 	glob    string
 }
 
@@ -113,6 +117,7 @@ func newIgnoreMatcher(patterns []string, caseSensitive bool) *ignoreMatcher {
 			p = "#" + p[2:]
 		}
 
+		dirOnly := strings.HasSuffix(p, "/")
 		p = strings.TrimSuffix(p, "/")
 		if p == "" {
 			continue
@@ -127,18 +132,22 @@ func newIgnoreMatcher(patterns []string, caseSensitive bool) *ignoreMatcher {
 
 		// In gitignore, "foo/**" matches everything inside "foo" but not "foo"
 		// itself. doublestar's trailing "/**" also matches zero segments, so
-		// require at least one more segment.
-		if strings.HasSuffix(p, "/**") {
+		// require at least one more segment. "foo/**/" keeps the zero-segment
+		// match: it matches the directory "foo" itself.
+		if !dirOnly && strings.HasSuffix(p, "/**") {
 			p += "/*"
 		}
 
-		m.patterns = append(m.patterns, ignorePattern{negated: negated, glob: p})
+		m.patterns = append(m.patterns, ignorePattern{negated: negated, dirOnly: dirOnly, glob: p})
 	}
 	return m
 }
 
 // ignores returns true if path is matched (and not negated) by any pattern.
+// A path that ends in "/" is a directory.
 func (m *ignoreMatcher) ignores(path string) bool {
+	isDir := strings.HasSuffix(path, "/")
+	path = strings.TrimSuffix(path, "/")
 	ignored := false
 	for _, p := range m.patterns {
 		glob := p.glob
@@ -147,7 +156,7 @@ func (m *ignoreMatcher) ignores(path string) bool {
 			glob = ecmascript.StringToLowerCase(glob)
 			testPath = ecmascript.StringToLowerCase(testPath)
 		}
-		if matchIgnore(glob, testPath) {
+		if matchIgnore(glob, testPath, isDir || !p.dirOnly) {
 			ignored = !p.negated
 		}
 	}
@@ -159,8 +168,10 @@ func (m *ignoreMatcher) ignores(path string) bool {
 // considered matched (gitignore directory semantics — matched directories include
 // all their contents). We skip empty-segment boundaries from "//" so that
 // doublestar's `*` (which matches zero chars) doesn't produce false positives.
-func matchIgnore(glob, path string) bool {
-	if utils.MatchGlob(glob, path) {
+// matchSelf is false when a directory-only pattern is tested against a path
+// that is not a directory: then only its parent directories can match.
+func matchIgnore(glob, path string, matchSelf bool) bool {
+	if matchSelf && utils.MatchGlob(glob, path) {
 		return true
 	}
 	for i := len(path) - 1; i > 0; i-- {
