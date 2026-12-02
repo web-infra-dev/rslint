@@ -1515,12 +1515,29 @@ export declare function idle(): Task;
 declare function hidden(x: Secret): void;
 export declare function visible(x: Secret): void;
 export declare function pick(): typeof hidden;
+declare function hiddenSelf(v: Secret): typeof hiddenSelf;
+/** @internal */
+export declare function internalSelf(v: Secret): typeof internalSelf;
+export declare function visibleSelf(v: Secret): typeof visibleSelf;
+export declare function pickSelf(): typeof hiddenSelf;
 declare class Hidden { static cleanup(v: Secret): void }
 export declare class Public { static cleanup(v: Secret): void }
 export declare function pickStatic(): typeof Hidden.cleanup;
 const hiddenArrow = (v: Secret): void => { void v; };
 export const visibleArrow = (v: Secret): void => { void v; };
 export declare function pickArrow(): typeof hiddenArrow;
+const privateArrowSync = (v: string): void => { void v; };
+const privateArrowChanged = (v: string): void => { void v; };
+export function syncPrivateArrow() { return privateArrowSync; }
+export function changedPrivateArrow() { return privateArrowChanged; }
+class PrivateStaticSync { static run(v: string): void { void v; } }
+class PrivateStaticChanged { static run(v: string): void { void v; } }
+export function syncPrivateStatic() { return PrivateStaticSync.run; }
+export function changedPrivateStatic() { return PrivateStaticChanged.run; }
+const privateFnExprSync = function (v: string): void { void v; };
+const privateFnExprChanged = function (v: string): void { void v; };
+export function syncPrivateFnExpr() { return privateFnExprSync; }
+export function changedPrivateFnExpr() { return privateFnExprChanged; }
 `,
 			})
 			rule_tester.RunRuleTester(
@@ -1576,6 +1593,18 @@ export declare function pickArrow(): typeof hiddenArrow;
 						},
 					},
 					{
+						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pickSelf>;\ndeclare function test(n: string, cb: () => void): typeof api.visibleSelf;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); })({ status: 'ok' });",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): typeof api.internalSelf;\ndeclare function test(n: string, cb: () => void): typeof api.visibleSelf;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); })({ status: 'ok' });",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
 						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pickStatic>;\ndeclare function test(n: string, cb: () => void): typeof api.Public.cleanup;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
 						Errors: []rule_tester.InvalidTestCaseError{
 							{MessageId: "asyncMustBeAwaited"},
@@ -1583,6 +1612,33 @@ export declare function pickArrow(): typeof hiddenArrow;
 					},
 					{
 						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pickArrow>;\ndeclare function test(n: string, cb: () => void): typeof api.visibleArrow;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateArrow>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateArrow>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Output: []string{
+							"import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateArrow>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateArrow>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateStatic>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateStatic>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Output: []string{
+							"import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateStatic>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateStatic>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateFnExpr>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateFnExpr>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+						Output: []string{
+							"import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateFnExpr>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateFnExpr>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+						},
 						Errors: []rule_tester.InvalidTestCaseError{
 							{MessageId: "asyncMustBeAwaited"},
 						},

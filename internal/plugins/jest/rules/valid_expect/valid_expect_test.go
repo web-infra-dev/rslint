@@ -3272,6 +3272,11 @@ export declare function idle(): Task;
 declare function hidden(x: Secret): void;
 export declare function visible(x: Secret): void;
 export declare function pick(): typeof hidden;
+declare function hiddenSelf(v: Secret): typeof hiddenSelf;
+/** @internal */
+export declare function internalSelf(v: Secret): typeof internalSelf;
+export declare function visibleSelf(v: Secret): typeof visibleSelf;
+export declare function pickSelf(): typeof hiddenSelf;
 declare class Hidden { static cleanup(v: Secret): void }
 export declare class Public { static cleanup(v: Secret): void }
 export declare function pickStatic(): typeof Hidden.cleanup;
@@ -3281,6 +3286,22 @@ export declare function pickArrow(): typeof hiddenArrow;
 const hiddenFnExpr = function (v: Secret): void { void v; };
 export const visibleFnExpr = function (v: Secret): void { void v; };
 export declare function pickFnExpr(): typeof hiddenFnExpr;
+const privateArrowSync = (v: string): void => { void v; };
+const privateArrowChanged = (v: string): void => { void v; };
+export function syncPrivateArrow() { return privateArrowSync; }
+export function changedPrivateArrow() { return privateArrowChanged; }
+class PrivateStaticSync { static run(v: string): void { void v; } }
+class PrivateStaticChanged { static run(v: string): void { void v; } }
+export function syncPrivateStatic() { return PrivateStaticSync.run; }
+export function changedPrivateStatic() { return PrivateStaticChanged.run; }
+const privateFnExprSync = function (v: string): void { void v; };
+const privateFnExprChanged = function (v: string): void { void v; };
+export function syncPrivateFnExpr() { return privateFnExprSync; }
+export function changedPrivateFnExpr() { return privateFnExprChanged; }
+function privateFnSync(v: string): void { void v; }
+function privateFnChanged(v: string): void { void v; }
+export function syncPrivateFn() { return privateFnSync; }
+export function changedPrivateFn() { return privateFnChanged; }
 `,
 		})
 		rule_tester.RunRuleTester(
@@ -3292,6 +3313,18 @@ export declare function pickFnExpr(): typeof hiddenFnExpr;
 			[]rule_tester.InvalidTestCase{
 				{
 					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pick>;\ndeclare function test(n: string, cb: () => void): typeof api.visible;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pickSelf>;\ndeclare function test(n: string, cb: () => void): typeof api.visibleSelf;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); })({ status: 'ok' });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): typeof api.internalSelf;\ndeclare function test(n: string, cb: () => void): typeof api.visibleSelf;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); })({ status: 'ok' });",
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
 					},
@@ -3310,6 +3343,45 @@ export declare function pickFnExpr(): typeof hiddenFnExpr;
 				},
 				{
 					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pickFnExpr>;\ndeclare function test(n: string, cb: () => void): typeof api.visibleFnExpr;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				// Module-private callables whose symbols are not accessible in the
+				// consumer module both fall back to structural `(v: string) => void`
+				// declaration emit, so switching between them preserves `.d.ts` output.
+				{
+					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateArrow>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateArrow>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Output: []string{
+						"import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateArrow>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateArrow>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateStatic>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateStatic>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Output: []string{
+						"import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateStatic>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateStatic>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateFnExpr>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateFnExpr>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Output: []string{
+						"import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateFnExpr>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateFnExpr>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateFn>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateFn>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Output: []string{
+						"import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedPrivateFn>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncPrivateFn>;\nexport const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });",
+					},
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
 					},
@@ -4148,6 +4220,18 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `import { expect, test } from '@jest/globals'; export { Global as Tools } from '@jest/types'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } } declare module './case.test.js' { namespace Tools { interface Fixtures { test(n: string, cb: () => Promise<void>): number; test(n: string, cb: () => void): string } } } const id: string = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
 			wantDiagSize: 1,
 			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-same-specifier-sibling-namespace-test-overload-shadows-private-interface.ts",
+			code:         `import { expect, test } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } } declare module '@jest/types' { namespace Tools { interface Fixtures { test(n: string, cb: () => Promise<void>): number; test(n: string, cb: () => void): string } } } const id: string = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-other-module-value-keeps-private-interface.ts",
+			code:         `import { expect, test } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } } declare module '@app/settings' { namespace Tools { const Fixtures: number } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
 		},
 		{
 			name:         "jest-source-only-script-ambient-module-nested-global-jest-it.ts",
@@ -5039,6 +5123,70 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	for i, d := range nestedGenDiags {
 		if len(d.Fixes()) == 0 {
 			t.Fatalf("jest-nested-generic-fast-path-1024x1024 diagnostic %d had no fix; expected autofix", i)
+		}
+	}
+
+	// Typed scaling: 1,024 `if (n === i) return test(...)` registrations nested
+	// inside 1,024 shared blocks within one explicitly return-annotated function
+	// must memoize enclosing-function return-type lookups in O(N) instead of
+	// re-walking all ancestor blocks on every return statement.
+	var nestedReturnRegs strings.Builder
+	nestedReturnRegs.WriteString("type SyncResult = { readonly ok: boolean };\n")
+	nestedReturnRegs.WriteString("type AsyncResult = { readonly ok: boolean };\n")
+	nestedReturnRegs.WriteString("declare function test(name: string, cb: () => Promise<void>): AsyncResult;\n")
+	nestedReturnRegs.WriteString("declare function test(name: string, cb: () => void): SyncResult;\n")
+	nestedReturnRegs.WriteString("function run(n: number): SyncResult {\n")
+	for i := range 1024 {
+		fmt.Fprintf(&nestedReturnRegs, "{\nif (n === %d) return test('r%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
+	}
+	for range 1024 {
+		nestedReturnRegs.WriteString("}\n")
+	}
+	nestedReturnRegs.WriteString("return { ok: true };\n}\nvoid run;\n")
+	nestedRetProgram, nestedRetFile, err := helper.CreateTestProgram(nestedReturnRegs.String(), "jest-nested-blocks-return-annotation-1024x1024.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-nested-blocks-return-annotation-1024x1024: CreateTestProgram: %v", err)
+	}
+	nestedRetLintProg := lintprogram.NewFromCompiler(nestedRetProgram)
+	nestedRetRules := func(*ast.SourceFile) []rule.ConfiguredRule {
+		return []rule.ConfiguredRule{{
+			Name:     valid_expect.ValidExpectRule.Name,
+			Severity: rule.SeverityError,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				return valid_expect.ValidExpectRule.Run(ctx, nil)
+			},
+		}}
+	}
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         nestedRetLintProg,
+		File:            nestedRetFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: nestedRetRules,
+		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
+	})
+	var nestedRetDiags []rule.RuleDiagnostic
+	nestedRetStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         nestedRetLintProg,
+		File:            nestedRetFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: nestedRetRules,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				nestedRetDiags = append(nestedRetDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(nestedRetStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("jest-nested-blocks-return-annotation-1024x1024 took %v; expected memoized return-annotation walk under 200ms", elapsed)
+	}
+	if len(nestedRetDiags) != 1024 {
+		t.Fatalf("jest-nested-blocks-return-annotation-1024x1024 reported %d diagnostics; want 1024", len(nestedRetDiags))
+	}
+	for i, d := range nestedRetDiags {
+		if len(d.Fixes()) == 0 {
+			t.Fatalf("jest-nested-blocks-return-annotation-1024x1024 diagnostic %d had no fix; expected autofix", i)
 		}
 	}
 }
