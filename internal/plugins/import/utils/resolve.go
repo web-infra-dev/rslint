@@ -340,147 +340,53 @@ func (r *ImportResolver) ResolveName(name string, source modules.Source) (string
 // paths first, then enhanced-resolve lookup with the options below. TypeScript
 // only loads modules it can type, so it rejects targets such as `./style.css`
 // or `@/style.css` that exist on disk; retry those as upstream does.
-var typescriptFallbackOptions = moduleresolver.PrepareOptions(moduleresolver.Options{
-	Extensions: []string{".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".node"},
-	ExtensionAliases: map[string][]string{
-		".js":  {".ts", ".tsx", ".d.ts", ".js"},
-		".ts":  {".ts", ".d.ts", ".js"},
-		".jsx": {".tsx", ".d.ts", ".jsx"},
-		".tsx": {".tsx", ".d.ts", ".jsx", ".js"},
-		".cjs": {".cts", ".d.cts", ".cjs"},
-		".cts": {".cts", ".d.cts", ".cjs"},
-		".mjs": {".mts", ".d.mts", ".mjs"},
-		".mts": {".mts", ".d.mts", ".mjs"},
-	},
-	MainFields: []moduleresolver.MainField{
-		{Name: []string{"types"}, ForceRelative: true},
-		{Name: []string{"typings"}, ForceRelative: true},
-		{Name: []string{"fesm2020"}, ForceRelative: true},
-		{Name: []string{"fesm2015"}, ForceRelative: true},
-		{Name: []string{"esm2020"}, ForceRelative: true},
-		{Name: []string{"es2020"}, ForceRelative: true},
-		{Name: []string{"module"}, ForceRelative: true},
-		{Name: []string{"jsnext:main"}, ForceRelative: true},
-		{Name: []string{"main"}, ForceRelative: true},
-	},
-	Conditions:          []string{"types", "import", "esm2020", "es2020", "es2015", "require", "node", "node-addons", "browser", "default"},
-	Modules:             []string{"node_modules"},
-	LiteralPaths:        true,
-	PreserveSymlinks:    true,
-	NodeMain:            true,
-	AliasPackageTargets: true,
-})
+var typescriptFallbackConditions = []string{"types", "import", "esm2020", "es2020", "es2015", "require", "node", "node-addons", "browser", "default"}
+
+func typescriptFallbackConfig(noSelfRef bool) moduleresolver.Options {
+	return moduleresolver.Options{
+		Extensions: []string{".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".node"},
+		ExtensionAliases: map[string][]string{
+			".js":  {".ts", ".tsx", ".d.ts", ".js"},
+			".ts":  {".ts", ".d.ts", ".js"},
+			".jsx": {".tsx", ".d.ts", ".jsx"},
+			".tsx": {".tsx", ".d.ts", ".jsx", ".js"},
+			".cjs": {".cts", ".d.cts", ".cjs"},
+			".cts": {".cts", ".d.cts", ".cjs"},
+			".mjs": {".mts", ".d.mts", ".mjs"},
+			".mts": {".mts", ".d.mts", ".mjs"},
+		},
+		MainFields: []moduleresolver.MainField{
+			{Name: []string{"types"}, ForceRelative: true},
+			{Name: []string{"typings"}, ForceRelative: true},
+			{Name: []string{"fesm2020"}, ForceRelative: true},
+			{Name: []string{"fesm2015"}, ForceRelative: true},
+			{Name: []string{"esm2020"}, ForceRelative: true},
+			{Name: []string{"es2020"}, ForceRelative: true},
+			{Name: []string{"module"}, ForceRelative: true},
+			{Name: []string{"jsnext:main"}, ForceRelative: true},
+			{Name: []string{"main"}, ForceRelative: true},
+		},
+		Conditions:          typescriptFallbackConditions,
+		Modules:             []string{"node_modules"},
+		LiteralPaths:        true,
+		PreserveSymlinks:    true,
+		NodeMain:            true,
+		AliasPackageTargets: true,
+		NoSelfReference:     noSelfRef,
+	}
+}
+
+var (
+	typescriptFallbackOptions          = moduleresolver.PrepareOptions(typescriptFallbackConfig(false))
+	typescriptNoSelfRefFallbackOptions = moduleresolver.PrepareOptions(typescriptFallbackConfig(true))
+)
 
 type parsedPathsKey struct{}
 type noPathsResolverKey struct{}
-type scopedImportsResolverKey struct {
-	mode       core.ResolutionMode
-	stripPaths bool
-}
-
-// scopedImportsFS wraps a VFS without retaining *program.Program so tsgo's
-// module.Resolver sees conditional `imports` narrowed to the active branch.
-type scopedImportsFS struct {
-	vfs.FS
-	conditions []string
-}
-
-func (f scopedImportsFS) ReadFile(path string) (string, bool) {
-	text, ok := f.FS.ReadFile(path)
-	if !ok || !strings.HasSuffix(path, "/package.json") {
-		return text, ok
-	}
-	return moduleresolver.ScopePackageImportsJSON(text, f.conditions), true
-}
-
-func scopedImportsResolver(p *program.Program, options *core.CompilerOptions, mode core.ResolutionMode, stripPaths bool) *module.Resolver {
-	return program.Cached(p, scopedImportsResolverKey{mode: mode, stripPaths: stripPaths}, func() *module.Resolver {
-		cloned := options.Clone()
-		cloned.TraceResolution = core.TSFalse
-		if stripPaths {
-			cloned.Paths = nil
-			cloned.PathsBasePath = ""
-			cloned.RootDirs = nil
-		}
-		return module.NewResolver(
-			resolutionHost{
-				fs:               scopedImportsFS{FS: p.FS(), conditions: module.GetConditions(cloned, mode)},
-				currentDirectory: p.CurrentDirectory(),
-			},
-			cloned,
-			"",
-			"",
-			nil,
-		)
-	})
-}
-
-func hasConditionalPackageImports(p *program.Program, fileName string, options *core.CompilerOptions) bool {
-	if options == nil {
-		return false
-	}
-	check := func(path string) bool {
-		pkg := packagejson.FindNearest(p, path)
-		if pkg == nil {
-			return false
-		}
-		return containsConditionalImport(pkg.Field("imports"), true)
-	}
-	if check(fileName) {
-		return true
-	}
-	if !options.PreserveSymlinks.IsTrue() {
-		if realFile := tsContainingFile(p, fileName); realFile != fileName {
-			return check(realFile)
-		}
-	}
-	return false
-}
-
-func containsConditionalImport(raw any, topLevel bool) bool {
-	switch value := raw.(type) {
-	case map[string]any:
-		if !topLevel {
-			return true
-		}
-		for _, entry := range value {
-			if containsConditionalImport(entry, false) {
-				return true
-			}
-		}
-	case []any:
-		for _, elem := range value {
-			if containsConditionalImport(elem, false) {
-				return true
-			}
-		}
-	}
-	return false
-}
 
 func isDisallowedArbitraryExtension(options *core.CompilerOptions, sourceFile *ast.SourceFile, ext string) bool {
 	allowArbitrary := options.AllowArbitraryExtensions.IsTrue() || sourceFile.IsDeclarationFile
 	return !allowArbitrary && tspath.ExtensionIsTs(ext) && !tspath.ExtensionIsOneOf(ext, tspath.SupportedTSExtensionsFlat)
-}
-
-func resolveScopedHashImport(
-	p *program.Program,
-	sourceFile *ast.SourceFile,
-	options *core.CompilerOptions,
-	candidateName string,
-	source modules.Source,
-	stripPaths bool,
-) (string, bool) {
-	specifier := source.Specifier()
-	if specifier == nil || !ast.IsStringLiteralLike(specifier) {
-		return "", false
-	}
-	mode := p.ResolutionMode(sourceFile, specifier)
-	resolved, _ := scopedImportsResolver(p, options, mode, stripPaths).ResolveModuleName(candidateName, sourceFile.FileName(), mode, nil)
-	if resolved == nil || !resolved.IsResolved() || isDisallowedArbitraryExtension(options, sourceFile, resolved.Extension) {
-		return "", false
-	}
-	return resolved.ResolvedFileName, true
 }
 
 // resolutionHost stores only filesystem and cwd so cached resolvers inside
@@ -621,7 +527,11 @@ func tsContainingFile(p *program.Program, fileName string) string {
 }
 
 func resolveFallback(p *program.Program, containingFile, request string) (string, bool) {
-	result := typescriptFallbackOptions.Resolve(p, request, containingFile)
+	return resolvePreparedFallback(p, typescriptFallbackOptions, containingFile, request)
+}
+
+func resolvePreparedFallback(p *program.Program, prepared *moduleresolver.PreparedOptions, containingFile, request string) (string, bool) {
+	result := prepared.Resolve(p, request, containingFile)
 	if result.Error != "" || result.Path == "" {
 		return "", false
 	}
@@ -631,21 +541,28 @@ func resolveFallback(p *program.Program, containingFile, request string) (string
 	return resolveSymlinkPreservingCase(p, result.Path), true
 }
 
-func resolvePathsAlias(p *program.Program, options *core.CompilerOptions, base, candidateName string) (string, pathsMatchInfo) {
+func matchPathsPattern(p *program.Program, options *core.CompilerOptions, candidateName string) pathsMatchInfo {
 	if options == nil || options.Paths.Size() == 0 {
-		return "", pathsMatchInfo{}
+		return pathsMatchInfo{}
 	}
 	pattern := module.MatchPatternOrExact(parsedPathsPatterns(p, options), candidateName)
 	if !pattern.IsValid() {
-		return "", pathsMatchInfo{}
+		return pathsMatchInfo{}
 	}
-	info := pathsMatchInfo{
+	return pathsMatchInfo{
 		matched:     true,
 		patternText: pattern.Text,
 		matchedText: pattern.MatchedText(candidateName),
 	}
+}
+
+func resolvePathsAlias(p *program.Program, options *core.CompilerOptions, base, candidateName string) (string, pathsMatchInfo) {
+	info := matchPathsPattern(p, options, candidateName)
+	if !info.matched {
+		return "", info
+	}
 	anchorFile := tspath.CombinePaths(base, "__rslint__.ts")
-	for _, target := range options.Paths.GetOrZero(pattern.Text) {
+	for _, target := range options.Paths.GetOrZero(info.patternText) {
 		subst := strings.Replace(target, "*", info.matchedText, 1)
 		if hasPOSIXBackslash(base, subst) {
 			continue
@@ -686,14 +603,102 @@ func ResolveTypeScript(ctx rule.RuleContext, name string, source modules.Source)
 			return resolveWithBaseURL(ctx, p, options, fileName, name, queryStripped, baseURL, source)
 		}
 	}
-	if strings.HasPrefix(name, "#") && hasConditionalPackageImports(p, fileName, options) {
-		if path, ok := resolveScopedHashImport(p, ctx.SourceFile, options, name, source, false); ok {
-			return path, true
-		}
-	} else if path, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, name, source); ok {
+	if strings.HasPrefix(name, "#") {
+		return resolveTypeScriptHash(ctx, p, options, fileName, name, source)
+	}
+	if path, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, name, source); ok {
 		return path, true
 	}
 	return resolveTypeScriptFallback(p, fileName, name)
+}
+
+func resolveTypeScriptHash(
+	ctx rule.RuleContext,
+	p *program.Program,
+	options *core.CompilerOptions,
+	fileName, name string,
+	source modules.Source,
+) (string, bool) {
+	queryStripped := stripQuery(name)
+	if queryStripped == "" {
+		return "", false
+	}
+	if options != nil && options.Paths.Size() > 0 {
+		pathsBase := options.GetPathsBasePath(p.CurrentDirectory())
+		if resolved, ok := tryWithFragment(queryStripped, func(candidateName string) (string, bool) {
+			if len(options.ModuleSuffixes) > 0 {
+				if info := matchPathsPattern(p, options, candidateName); info.matched {
+					if resolved, ok := resolveMatchedPathsTS(p, ctx.SourceFile, options, fileName, pathsBase, info, source); ok {
+						return resolved, true
+					}
+				}
+			}
+			resolved, info := resolvePathsAlias(p, options, pathsBase, candidateName)
+			if resolved != "" {
+				return resolved, true
+			}
+			if info.matched {
+				return resolveMatchedPathsTS(p, ctx.SourceFile, options, fileName, pathsBase, info, source)
+			}
+			return "", false
+		}); ok {
+			return resolved, true
+		}
+	}
+	return tryWithFragment(queryStripped, func(candidateName string) (string, bool) {
+		return resolvePackageImport(p, ctx.SourceFile, options, fileName, candidateName, source)
+	})
+}
+
+func resolveMatchedPathsTS(
+	p *program.Program,
+	sourceFile *ast.SourceFile,
+	options *core.CompilerOptions,
+	fileName, pathsBase string,
+	info pathsMatchInfo,
+	source modules.Source,
+) (string, bool) {
+	specifier := source.Specifier()
+	if !info.matched || specifier == nil || !ast.IsStringLiteralLike(specifier) {
+		return "", false
+	}
+	allowArbitrary := options.AllowArbitraryExtensions.IsTrue() || sourceFile.IsDeclarationFile
+	if !allowArbitrary && len(options.ModuleSuffixes) == 0 && !info.matchedDir {
+		return "", false
+	}
+	mode := p.ResolutionMode(sourceFile, specifier)
+	resolver := noPathsResolver(p, options)
+	for _, target := range options.Paths.GetOrZero(info.patternText) {
+		subst := strings.Replace(target, "*", info.matchedText, 1)
+		if hasPOSIXBackslash(pathsBase, subst) {
+			continue
+		}
+		candidate := tspath.NormalizePath(tspath.CombinePaths(pathsBase, subst))
+		// Match tsgo tryLoadModuleUsingPaths + tryFile: when the pattern target names
+		// an explicit extension, probe moduleSuffixes using the expanded candidate's
+		// full extension so `*.ts` + `card.d` -> `card.d.ts` inserts suffixes before `.d.ts`.
+		if tspath.TryGetExtensionFromPath(target) != "" && len(options.ModuleSuffixes) > 0 {
+			if ext := tspath.TryGetExtensionFromPath(candidate); ext != "" {
+				stem := tspath.RemoveExtension(candidate, ext)
+				for _, suffix := range options.ModuleSuffixes {
+					if probe := stem + suffix + ext; p.FS().FileExists(probe) {
+						if !options.PreserveSymlinks.IsTrue() {
+							probe = resolveSymlinkPreservingCase(p, probe)
+						}
+						return probe, true
+					}
+				}
+			}
+		}
+		if resolved, _ := resolver.ResolveModuleName(candidate, fileName, mode, nil); resolved != nil && resolved.IsResolved() && !isDisallowedArbitraryExtension(options, sourceFile, resolved.Extension) {
+			resolvedPath := resolved.ResolvedFileName
+			if !options.PreserveSymlinks.IsTrue() {
+				resolvedPath = resolveSymlinkPreservingCase(p, resolvedPath)
+			}
+			return resolvedPath, true
+		}
+	}
+	return "", false
 }
 
 // TypeScript 7 ignores compilerOptions.baseUrl for both paths expansion and
@@ -749,7 +754,6 @@ func resolveWithBaseURL(
 		}
 	}
 
-	allowArbitrary := options.AllowArbitraryExtensions.IsTrue() || ctx.SourceFile.IsDeclarationFile
 	isDisallowedArbitrary := func(ext string) bool {
 		return isDisallowedArbitraryExtension(options, ctx.SourceFile, ext)
 	}
@@ -760,47 +764,16 @@ func resolveWithBaseURL(
 		// directory typesVersions) by resolving each substituted target directly
 		// through noPathsResolver (Paths: nil, RootDirs: nil) so package.json #imports
 		// can never re-enter paths and backslash-keyed aliases still work.
-		if info.matched && hasSpecifier && (allowArbitrary || len(options.ModuleSuffixes) > 0 || info.matchedDir) {
-			mode := p.ResolutionMode(ctx.SourceFile, specifier)
-			resolver := noPathsResolver(p, options)
-			for _, target := range options.Paths.GetOrZero(info.patternText) {
-				subst := strings.Replace(target, "*", info.matchedText, 1)
-				if hasPOSIXBackslash(baseURL, subst) {
-					continue
-				}
-				candidate := tspath.NormalizePath(tspath.CombinePaths(baseURL, subst))
-				// Match tsgo tryLoadModuleUsingPaths + tryFile: when the pattern target names
-				// an explicit extension, probe moduleSuffixes using the expanded candidate's
-				// full extension so `*.ts` + `card.d` -> `card.d.ts` inserts suffixes before `.d.ts`.
-				if tspath.TryGetExtensionFromPath(target) != "" && len(options.ModuleSuffixes) > 0 {
-					if ext := tspath.TryGetExtensionFromPath(candidate); ext != "" {
-						stem := tspath.RemoveExtension(candidate, ext)
-						for _, suffix := range options.ModuleSuffixes {
-							if probe := stem + suffix + ext; p.FS().FileExists(probe) {
-								if !options.PreserveSymlinks.IsTrue() {
-									probe = resolveSymlinkPreservingCase(p, probe)
-								}
-								return probe, true
-							}
-						}
-					}
-				}
-				if resolved, _ := resolver.ResolveModuleName(candidate, fileName, mode, nil); resolved != nil && resolved.IsResolved() && !isDisallowedArbitrary(resolved.Extension) {
-					resolvedPath := resolved.ResolvedFileName
-					if !options.PreserveSymlinks.IsTrue() {
-						resolvedPath = resolveSymlinkPreservingCase(p, resolvedPath)
-					}
-					return resolvedPath, true
-				}
-			}
+		if resolved, ok := resolveMatchedPathsTS(p, ctx.SourceFile, options, fileName, baseURL, info, source); ok {
+			return resolved, true
 		}
 		if hasPOSIXBackslash(baseURL, candidateName) {
 			return "", false
 		}
-		if strings.HasPrefix(candidateName, "#") && hasConditionalPackageImports(p, fileName, options) {
-			return resolveScopedHashImport(p, ctx.SourceFile, options, candidateName, source, true)
+		if strings.HasPrefix(candidateName, "#") {
+			return resolvePackageImport(p, ctx.SourceFile, options, fileName, candidateName, source)
 		}
-		if options.Paths.Size() == 0 || (!info.matched && name == candidateName && !strings.HasPrefix(candidateName, "#")) {
+		if options.Paths.Size() == 0 || (!info.matched && name == candidateName) {
 			if resolved, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, candidateName, source); ok {
 				return resolved, true
 			}
@@ -822,6 +795,9 @@ func resolveWithBaseURL(
 		if resolved, ok := tryTS(fragmentStripped, fragInfo); ok {
 			return resolved, true
 		}
+	}
+	if strings.HasPrefix(queryStripped, "#") {
+		return "", false
 	}
 
 	containingFile := tsContainingFile(p, fileName)

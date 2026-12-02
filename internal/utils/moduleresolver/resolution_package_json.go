@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/module"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/tailscale/hujson"
 	"github.com/web-infra-dev/rslint/internal/program"
 )
@@ -14,9 +15,9 @@ import (
 // modes: retain main, remove main, or install the lazy main-field target.
 // The actual field selection still belongs to the request's resolver.
 type packageJSONKey struct {
-	path, conditions                                string
-	ignoreExports, nodeExports, aliasPackageTargets bool
-	mainFields, mainFieldTarget                     bool
+	path, conditions            string
+	ignoreExports, nodeExports  bool
+	mainFields, mainFieldTarget bool
 }
 
 // packageJSON is immutable and owns no Program or filesystem. Its imports tree
@@ -38,6 +39,10 @@ func (f *nodeResolutionFS) ReadFile(name string) (string, bool) {
 		// it is malformed. Hide it from tsgo without reading or caching it.
 		return "{}", f.FS.FileExists(physical)
 	}
+	if f.options.NoSelfReference && strings.HasSuffix(name, "/package.json") &&
+		tspath.ComparePaths(physical, tspath.CombinePaths(f.base, "package.json"), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}) == 0 {
+		return "{}", f.FS.FileExists(physical)
+	}
 	text, ok := f.FS.ReadFile(physical)
 	if !ok || !strings.HasSuffix(name, "/package.json") {
 		return text, ok
@@ -48,8 +53,7 @@ func (f *nodeResolutionFS) ReadFile(name string) (string, bool) {
 	key := packageJSONKey{
 		path: physical, conditions: string(conditions),
 		ignoreExports: f.options.IgnoreExports, nodeExports: f.options.NodeExports,
-		aliasPackageTargets: f.options.AliasPackageTargets,
-		mainFields:          f.options.MainFields != nil, mainFieldTarget: len(f.options.MainFields) != 0,
+		mainFields: f.options.MainFields != nil, mainFieldTarget: len(f.options.MainFields) != 0,
 	}
 	pkg := program.Cached(f.resolver.program, key, func() *packageJSON {
 		return transformPackageJSON(text, f.options)
@@ -62,24 +66,14 @@ func (f *nodeResolutionFS) ReadFile(name string) (string, bool) {
 	if pkg.imports != nil && f.importsFile == "" && strings.HasPrefix(f.request, "#") {
 		f.recordImports(pkg.imports, physical)
 	}
-	if pkg.hasExports {
-		requests := []string{f.request}
-		if len(f.importsTargets) > 0 {
-			requests = f.importsTargets
-		} else if f.importsTarget != "" {
-			requests = []string{f.importsTarget}
-		}
-		for _, request := range requests {
-			packageName, _ := module.ParsePackageName(request)
-			selfReference := pkg.hasName && pkg.name == packageName
-			if selfReference || strings.HasSuffix(name, "/"+packageName+"/package.json") {
-				f.exportsFile, f.exportsKeys = physical, pkg.exportsKeys
-				if len(f.importsTargets) > 0 {
-					f.importsTarget = request
-				}
-				break
-			}
-		}
+	request := f.request
+	if f.importsTarget != "" {
+		request = f.importsTarget
+	}
+	packageName, _ := module.ParsePackageName(request)
+	selfReference := pkg.hasName && pkg.name == packageName
+	if pkg.hasExports && (selfReference || strings.HasSuffix(name, "/"+packageName+"/package.json")) {
+		f.exportsFile, f.exportsKeys = physical, pkg.exportsKeys
 	}
 	return pkg.text, true
 }

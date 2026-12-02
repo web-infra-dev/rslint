@@ -122,42 +122,29 @@ func (f *nodeResolutionFS) isDirectoryIndex(logical, physical string) bool {
 	return !strings.HasSuffix(logical, "/node_modules/"+request) && !strings.HasSuffix(logical, "/node_modules/"+request+".js")
 }
 
-// probeTSRequest evaluates tsgo's file/index probes in candidate order so an
-// earlier target in a fallback array (e.g. `ui/theme.css`) is matched before a
-// later target (e.g. `ui/theme.css.js`) can intercept its `.js` probe.
+// probeTSRequest evaluates tsgo's file/index probes against the active request
+// under AliasPackageTargets without letting tsgo's `.d.ts` -> `.ts` / `.ts` ->
+// `.js` extension remapping match unrelated files.
 func (f *nodeResolutionFS) probeTSRequest(logical, physical string) string {
 	isMarkedDirIndex := strings.HasSuffix(physical, "/index.js") &&
 		(len(f.activeDirectories) != 0 || strings.Contains(logical, nodeTargetSuffix+"/") || strings.Contains(logical, nodeExportSuffix+"/"))
 	if isMarkedDirIndex {
 		return f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, false)
 	}
-	for _, rawRequest := range f.tsTargets() {
-		if strings.HasSuffix(physical, "/index.js") && f.matchesSingleTSTarget(logical, rawRequest, "/index.js") {
-			if found := f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, false); found != "" {
-				return found
-			}
-			continue
-		}
-		if len(f.activeDirectories) == 0 && hasExplicitTargetExtension(rawRequest) && f.matchesSingleTSTarget(logical, rawRequest, "") {
-			if found := f.probe(physical, true); found != "" {
-				return found
-			}
-			continue
-		}
-		if strings.HasSuffix(physical, ".js") && f.matchesSingleTSTarget(logical, rawRequest, ".js") {
-			if found := f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, true); found != "" {
-				return found
-			}
-		}
+	rawRequest := f.request
+	if f.importsTarget != "" {
+		rawRequest = f.importsTarget
+	}
+	if strings.HasSuffix(physical, "/index.js") && f.matchesTSTarget(logical, rawRequest, "/index.js") {
+		return f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, false)
+	}
+	if len(f.activeDirectories) == 0 && hasExplicitTargetExtension(rawRequest) && f.matchesTSTarget(logical, rawRequest, "") {
+		return f.probe(physical, true)
+	}
+	if strings.HasSuffix(physical, ".js") && f.matchesTSTarget(logical, rawRequest, ".js") {
+		return f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, true)
 	}
 	return ""
-}
-
-func (f *nodeResolutionFS) tsTargets() []string {
-	if len(f.importsTargets) > 0 {
-		return f.importsTargets
-	}
-	return []string{f.request}
 }
 
 func hasExplicitTargetExtension(request string) bool {
@@ -168,7 +155,7 @@ func hasExplicitTargetExtension(request string) bool {
 	return base != "" && base != "." && base != ".." && path.Ext(base) != ""
 }
 
-func (f *nodeResolutionFS) matchesSingleTSTarget(logical, rawRequest, suffix string) bool {
+func (f *nodeResolutionFS) matchesTSTarget(logical, rawRequest, suffix string) bool {
 	canonical := func(name string) string {
 		return tspath.GetCanonicalFileName(tspath.NormalizePath(name), f.UseCaseSensitiveFileNames())
 	}
