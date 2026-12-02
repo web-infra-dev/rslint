@@ -517,10 +517,20 @@ type pathsMatchInfo struct {
 	matchedText string
 }
 
+func tsContainingFile(p *program.Program, fileName string) string {
+	if options := p.Options(); options != nil && options.PreserveSymlinks.IsTrue() {
+		return fileName
+	}
+	return realContainingFile(p, fileName)
+}
+
 func resolveFallback(p *program.Program, containingFile, request string) (string, bool) {
 	result := typescriptFallbackOptions.Resolve(p, request, containingFile)
 	if result.Error != "" || result.Path == "" {
 		return "", false
+	}
+	if options := p.Options(); options != nil && options.PreserveSymlinks.IsTrue() {
+		return tspath.NormalizePath(result.Path), true
 	}
 	return resolveSymlinkPreservingCase(p, result.Path), true
 }
@@ -623,7 +633,7 @@ func resolveWithBaseURL(
 			if typesPath, _, ok := tryLocal(typesName); ok {
 				return typesPath, true
 			}
-			if typesPath, ok := resolveFallback(p, realContainingFile(p, fileName), typesName); ok {
+			if typesPath, ok := resolveFallback(p, tsContainingFile(p, fileName), typesName); ok {
 				return typesPath, true
 			}
 		}
@@ -659,16 +669,19 @@ func resolveWithBaseURL(
 					continue
 				}
 				candidate := tspath.NormalizePath(tspath.CombinePaths(baseURL, subst))
-				// Match tsgo tryLoadModuleUsingPaths: when the pattern target names an
-				// explicit extension, try exact moduleSuffixes probes before extension substitution.
-				if ext := tspath.TryGetExtensionFromPath(target); ext != "" && len(options.ModuleSuffixes) > 0 {
-					stem := tspath.RemoveExtension(candidate, ext)
-					for _, suffix := range options.ModuleSuffixes {
-						if probe := stem + suffix + ext; p.FS().FileExists(probe) {
-							if !options.PreserveSymlinks.IsTrue() {
-								probe = resolveSymlinkPreservingCase(p, probe)
+				// Match tsgo tryLoadModuleUsingPaths + tryFile: when the pattern target names
+				// an explicit extension, probe moduleSuffixes using the expanded candidate's
+				// full extension so `*.ts` + `card.d` -> `card.d.ts` inserts suffixes before `.d.ts`.
+				if tspath.TryGetExtensionFromPath(target) != "" && len(options.ModuleSuffixes) > 0 {
+					if ext := tspath.TryGetExtensionFromPath(candidate); ext != "" {
+						stem := tspath.RemoveExtension(candidate, ext)
+						for _, suffix := range options.ModuleSuffixes {
+							if probe := stem + suffix + ext; p.FS().FileExists(probe) {
+								if !options.PreserveSymlinks.IsTrue() {
+									probe = resolveSymlinkPreservingCase(p, probe)
+								}
+								return probe, true
 							}
-							return probe, true
 						}
 					}
 				}
@@ -708,9 +721,9 @@ func resolveWithBaseURL(
 		}
 	}
 
-	realFile := realContainingFile(p, fileName)
+	containingFile := tsContainingFile(p, fileName)
 	return tryWithFragment(queryStripped, func(candidateName string) (string, bool) {
-		return resolveFallback(p, realFile, candidateName)
+		return resolveFallback(p, containingFile, candidateName)
 	})
 }
 
@@ -720,12 +733,12 @@ func resolveTypeScriptFallback(p *program.Program, fileName, name string) (strin
 		return "", false
 	}
 	options := p.Options()
-	var cachedRealFile string
-	realFile := func() string {
-		if cachedRealFile == "" {
-			cachedRealFile = realContainingFile(p, fileName)
+	var cachedContainingFile string
+	containingFile := func() string {
+		if cachedContainingFile == "" {
+			cachedContainingFile = tsContainingFile(p, fileName)
 		}
-		return cachedRealFile
+		return cachedContainingFile
 	}
 	return tryWithFragment(queryStripped, func(candidateName string) (string, bool) {
 		if options != nil && options.Paths.Size() > 0 && !strings.HasPrefix(candidateName, ".") && !tspath.IsExternalModuleNameRelative(candidateName) {
@@ -737,7 +750,7 @@ func resolveTypeScriptFallback(p *program.Program, fileName, name string) (strin
 		if tspath.IsExternalModuleNameRelative(candidateName) && hasPOSIXBackslash(tspath.GetDirectoryPath(fileName), candidateName) {
 			return "", false
 		}
-		return resolveFallback(p, realFile(), candidateName)
+		return resolveFallback(p, containingFile(), candidateName)
 	})
 }
 

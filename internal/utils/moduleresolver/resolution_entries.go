@@ -115,9 +115,13 @@ func (f *nodeResolutionFS) isDirectoryIndexWithExtension(logical, physical, ext 
 	canonical := func(name string) string {
 		return tspath.GetCanonicalFileName(tspath.NormalizePath(name), f.UseCaseSensitiveFileNames())
 	}
-	request := canonical(f.request)
-	if tspath.IsExternalModuleNameRelative(f.request) {
-		request = canonical(tspath.ResolvePath(f.base, f.request))
+	rawRequest := f.request
+	if f.importsTarget != "" {
+		rawRequest = f.importsTarget
+	}
+	request := canonical(rawRequest)
+	if tspath.IsExternalModuleNameRelative(rawRequest) {
+		request = canonical(tspath.ResolvePath(f.base, rawRequest))
 		physical = canonical(physical)
 		return physical != request && physical != request+ext
 	}

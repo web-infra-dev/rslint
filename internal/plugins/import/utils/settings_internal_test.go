@@ -747,7 +747,8 @@ func TestResolveTypeScript(t *testing.T) {
 				"type": "module",
 				"imports": {
 					"#helper": "helper",
-					"#components/helper": "helper"
+					"#components/helper": "helper",
+					"#bare-pkg-index": "bare-index-pkg/index"
 				}
 			}`)
 			writeEdge("tsconfig.json", `{
@@ -763,6 +764,9 @@ func TestResolveTypeScript(t *testing.T) {
 						"#components/*": ["components/*"],
 						"ui-js-decl/*": ["ui-js-decl/*.js"],
 						"ui-ios/*": ["ui-ios/*.js"],
+						"ui-decl/*": ["ui-decl/*.ts"],
+						"ui-decl-mts/*": ["ui-decl/*.mts"],
+						"ui-decl-cts/*": ["ui-decl/*.cts"],
 						"ws-ui/*": ["../node_modules/ws-ui/*"],
 						"@dir-js": ["entry.js"],
 						"@dir-ts": ["entry.ts"],
@@ -779,6 +783,11 @@ func TestResolveTypeScript(t *testing.T) {
 						"~ui-types/library": ["../packages/ui-types"],
 						"~ui-rooted/library": ["../packages/ui-rooted"],
 						"~ui-nested/library": ["../packages/ui-nested"],
+						"~ui-bare-index": ["../packages/ui-bare-index"],
+						"~ui-bare-explicit": ["../packages/ui-bare-index/index"],
+						"~ui-bare-only": ["../packages/ui-bare-only"],
+						"~ui-bare-main": ["../packages/ui-bare-main"],
+						"~ui-bare-js-dir": ["../packages/ui-bare.js"],
 						"~ui-symlink/library": ["linked-pkg"],
 						"~themes/*": ["themes/*"],
 						"icons\\logo": ["icons/logo.svg"],
@@ -797,6 +806,12 @@ func TestResolveTypeScript(t *testing.T) {
 			wantPkgJSDecl := writeEdge("node_modules/pkg-js-decl/dist/button.js.d.ts", "export declare const b: number;")
 			wantPlatformJS := writeEdge("src/ui-ios/button.ios.js", "export const b = 1;")
 			writeEdge("src/ui-ios/button.ios.ts", "export const b = 1;")
+			wantDeclCardDTS := writeEdge("src/ui-decl/card.ios.d.ts", "export declare const card: number;")
+			writeEdge("src/ui-decl/card.d.ios.ts", "export const card = 1;")
+			wantDeclCardDMTS := writeEdge("src/ui-decl/card.ios.d.mts", "export declare const card: number;")
+			writeEdge("src/ui-decl/card.d.ios.mts", "export const card = 1;")
+			wantDeclCardDCTS := writeEdge("src/ui-decl/card.ios.d.cts", "export declare const card: number;")
+			writeEdge("src/ui-decl/card.d.ios.cts", "export const card = 1;")
 			wantEntryJSIndexJSON := writeEdge("src/entry.js/index.json", `{"ok":true}`)
 			wantEntryTSIndexTSX := writeEdge("src/entry.ts/index.tsx", "export const x = 1;")
 			writeEdge("src/entry.ts/index.d.ts", "export declare const x: number;")
@@ -845,6 +860,15 @@ func TestResolveTypeScript(t *testing.T) {
 			writeEdge("packages/ui-nested/dist/package.json", `{"name":"ui-nested-dist","main":"./private.js"}`)
 			wantUINestedJS := writeEdge("packages/ui-nested/dist/index.js", "export const n = 1;")
 			writeEdge("packages/ui-nested/dist/private.ts", "export const p = 2;")
+			wantUIBareExplicit := writeEdge("packages/ui-bare-index/index", "plain text")
+			wantUIBareIndexTS := writeEdge("packages/ui-bare-index/index.ts", "export const b = 1;")
+			writeEdge("packages/ui-bare-only/index", "plain text")
+			writeEdge("packages/ui-bare-main/package.json", `{"name":"ui-bare-main","main":"./sub"}`)
+			writeEdge("packages/ui-bare-main/sub/index", "plain text")
+			wantUIBareMainTS := writeEdge("packages/ui-bare-main/sub/index.ts", "export const m = 1;")
+			writeEdge("packages/ui-bare.js/index", "plain text")
+			wantUIBareJSDirTS := writeEdge("packages/ui-bare.js/index.ts", "export const d = 1;")
+			wantBarePkgIndex := writeEdge("node_modules/bare-index-pkg/index", "plain text")
 			writeEdge("packages/linked-target/package.json", `{"name":"linked-target","main":"../shared/icon.svg"}`)
 			wantLinkedSharedSVG := writeEdge("src/shared/icon.svg", "<svg/>")
 			linkedPkgPath := filepath.Join(edgeDir, "src", "linked-pkg")
@@ -867,6 +891,9 @@ func TestResolveTypeScript(t *testing.T) {
 				import 'ui-js-decl/button';
 				import 'pkg-js-decl/button';
 				import 'ui-ios/button';
+				import 'ui-decl/card.d';
+				import 'ui-decl-mts/card.d';
+				import 'ui-decl-cts/card.d';
 				import 'ws-ui/button';
 				import '@dir-js';
 				import '@dir-ts';
@@ -885,6 +912,12 @@ func TestResolveTypeScript(t *testing.T) {
 				import '~ui-types/library';
 				import '~ui-rooted/library';
 				import '~ui-nested/library';
+				import '~ui-bare-index';
+				import '~ui-bare-explicit';
+				import '~ui-bare-only';
+				import '~ui-bare-main';
+				import '~ui-bare-js-dir';
+				import '#bare-pkg-index';
 				import '~ui-symlink/library';
 				import '~themes/dark#v2';
 				import '~themes/dark#missing';
@@ -904,6 +937,9 @@ func TestResolveTypeScript(t *testing.T) {
 				"ui-js-decl/button":      wantButtonJSDecl,
 				"pkg-js-decl/button":     wantPkgJSDecl,
 				"ui-ios/button":          wantPlatformJS,
+				"ui-decl/card.d":         wantDeclCardDTS,
+				"ui-decl-mts/card.d":     wantDeclCardDMTS,
+				"ui-decl-cts/card.d":     wantDeclCardDCTS,
 				"@dir-js":                wantEntryJSIndexJSON,
 				"@dir-ts":                wantEntryTSIndexTSX,
 				"@d-helper":              wantDotHelperJS,
@@ -921,6 +957,11 @@ func TestResolveTypeScript(t *testing.T) {
 				"~ui-types/library":      wantUITypesDTS,
 				"~ui-rooted/library":     wantUIRootedTS,
 				"~ui-nested/library":     wantUINestedJS,
+				"~ui-bare-index":         wantUIBareIndexTS,
+				"~ui-bare-explicit":      wantUIBareExplicit,
+				"~ui-bare-main":          wantUIBareMainTS,
+				"~ui-bare-js-dir":        wantUIBareJSDirTS,
+				"#bare-pkg-index":        wantBarePkgIndex,
 				"~themes/dark#v2":        wantHashFile,
 				"~themes/dark#missing":   wantHashFallback,
 				"theme-pkg/dark#v2.css":  wantPkgHashCSS,
@@ -942,7 +983,7 @@ func TestResolveTypeScript(t *testing.T) {
 			assertTSUnresolved(t, noIndexCtx, noIndexSources, []string{".#frag", ".hidden"})
 			// #imports must not reapply TS paths, disabled arbitrary extensions must not match .d.<ext>.ts,
 			// and root path `/`, paths mapping to `/`, and dotfile `.hidden` must remain unresolved.
-			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden"}
+			unresolved := []string{"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden", "~ui-bare-only"}
 			if runtime.GOOS != "windows" {
 				unresolved = append(unresolved, `../icons\logo.svg`)
 				rootedBS := tspath.NormalizePath(filepath.Join(edgeDir, "src")) + `/icons\logo.svg`
@@ -951,6 +992,63 @@ func TestResolveTypeScript(t *testing.T) {
 				}
 			}
 			assertTSUnresolved(t, edgeCtx, edgeSources, unresolved)
+		})
+
+		t.Run("preserveSymlinks keeps logical paths in fallback and containingFile lookups", func(t *testing.T) {
+			symDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(symDir); err == nil {
+				symDir = resolved
+			}
+			writeSym := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(symDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeSym("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "NodeNext",
+					"moduleResolution": "NodeNext",
+					"preserveSymlinks": true,
+					"paths": {
+						"ui/*": ["./node_modules/ui/*.js"]
+					}
+				},
+				"include": ["src"]
+			}`)
+			writeSym("packages/ui/button.js.d.ts", "export declare const button: number;")
+			writeSym("packages/ui/icon.svg", "<svg/>")
+			uiLink := filepath.Join(symDir, "node_modules", "ui")
+			if err := os.MkdirAll(filepath.Dir(uiLink), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(symDir, "packages", "ui"), uiLink); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			wantLogicalSibling := writeSym("src/sibling.svg", "<svg/>")
+			writeSym("packages/real-dir/entry.ts", `
+				import 'ui/button';
+				import 'ui/icon.svg';
+				import '../sibling.svg';
+			`)
+			writeSym("packages/sibling.svg", "<svg/>")
+			srcLink := filepath.Join(symDir, "src", "linked-dir")
+			if err := os.Symlink(filepath.Join(symDir, "packages", "real-dir"), srcLink); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			linkedEntry := tspath.NormalizePath(filepath.Join(srcLink, "entry.ts"))
+			symProgram := loadTSProgram(t, symDir, "tsconfig.json")
+			symCtx, symSources := loadFileSources(t, symProgram, linkedEntry)
+			assertTSResolved(t, symCtx, symSources, map[string]string{
+				"ui/button":      tspath.NormalizePath(filepath.Join(uiLink, "button.js.d.ts")),
+				"ui/icon.svg":    tspath.NormalizePath(filepath.Join(uiLink, "icon.svg")),
+				"../sibling.svg": wantLogicalSibling,
+			})
 		})
 
 		// Cached noPathsResolver must not strongly retain *compiler.Program.

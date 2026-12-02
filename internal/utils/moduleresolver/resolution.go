@@ -346,6 +346,10 @@ func (f *nodeResolutionFS) physical(name string) string {
 }
 
 func (f *nodeResolutionFS) probe(name string, applyAlias bool) string {
+	return f.probeCandidate(name, applyAlias, true)
+}
+
+func (f *nodeResolutionFS) probeCandidate(name string, applyAlias, allowExact bool) string {
 	if result, matched := f.aliasFile(name); matched {
 		return result
 	}
@@ -360,7 +364,7 @@ func (f *nodeResolutionFS) probe(name string, applyAlias bool) string {
 		if !f.options.AliasPackageTargets {
 			return ""
 		}
-	} else if f.FS.FileExists(name) {
+	} else if allowExact && f.FS.FileExists(name) {
 		return name
 	}
 	if f.fullySpecified {
@@ -493,7 +497,7 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 	case f.explicitExtension != "" && strings.HasSuffix(physical, f.explicitExtension):
 		if f.options.AliasPackageTargets && f.isDirectoryIndexWithExtension(name, physical, f.explicitExtension) {
 			if f.explicitExtension == ".js" {
-				resolved = f.probe(strings.TrimSuffix(physical, ".js"), false)
+				resolved = f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, false)
 			}
 			break
 		}
@@ -502,10 +506,11 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 		// When AliasPackageTargets already ran ExtensionAliases for an explicit
 		// extension (such as `.ts` or `.jsx`), do not let tsgo's `.js` probe
 		// fall back to unrelated extensions like `.json`.
-		if f.options.AliasPackageTargets && f.explicitExtension != "" && f.options.ExtensionAliases[f.explicitExtension] != nil && !f.isDirectoryIndex(name, physical) {
+		isDirIndex := f.options.AliasPackageTargets && f.isDirectoryIndex(name, physical)
+		if f.options.AliasPackageTargets && f.explicitExtension != "" && f.options.ExtensionAliases[f.explicitExtension] != nil && !isDirIndex {
 			return false
 		}
-		resolved = f.probe(strings.TrimSuffix(physical, ".js"), false)
+		resolved = f.probeCandidate(strings.TrimSuffix(physical, ".js"), false, !isDirIndex)
 	}
 	if resolved != "" {
 		f.resolved[name] = resolved
