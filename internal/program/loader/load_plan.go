@@ -281,7 +281,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		}
 		parsed := slot.config
 		directRoots := len(parsed.FileNames())
-		thinRoot := directRoots <= thinRootReferenceThreshold
+		thinRoot := len(parsed.WildcardDirectories()) == 0 ||
+			len(parsed.ProjectReferences()) > 0 ||
+			directRoots <= thinRootMaxDirectRoots
 		rootFileCount := directRoots
 		if len(parsed.ProjectReferences()) > 0 {
 			if specIndexByConfigPath == nil {
@@ -702,6 +704,7 @@ func (s *Session) referencesLeaveRootsUnchanged(parsed *tsoptions.ParsedCommandL
 
 const (
 	thinRootReferenceThreshold   = 4
+	thinRootMaxDirectRoots       = 32
 	maxPreLoadReferenceRootBoost = 250
 )
 

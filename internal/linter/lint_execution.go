@@ -3,12 +3,14 @@ package linter
 import (
 	"cmp"
 	"errors"
+	"math"
 	"runtime"
 	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -304,26 +306,32 @@ type scheduledProgramTask struct {
 // units in LPT (heaviest-first) order with bounded non-blocking backfill;
 // workers only notify it, so Program goroutines stay bounded without waiter queues.
 type programAdmission struct {
-	mu          sync.Mutex
-	changed     chan struct{}
-	limit       int
-	maxPrograms int
-	maxBuilding int
-	memBudget   int
-	shards      int
-	programs    int
-	building    int
-	activeUnits int
-	memUsed     int
+	mu             sync.Mutex
+	changed        chan struct{}
+	limit          int
+	maxPrograms    int
+	maxBuilding    int
+	memBudget      int
+	shards         int
+	programs       int
+	building       int
+	activeUnits    int
+	privateMemUsed int
+	liveASTCounts  map[*ast.SourceFile]int
 }
 
 type programReservation struct {
 	admission    *programAdmission
-	remaining    int  // protected by admission.mu
-	retained     int  // minimum capacity until close, protected by admission.mu
-	memWeight    int  // protected by admission.mu
-	holdsProgram bool // protected by admission.mu
-	building     bool // protected by admission.mu
+	remaining    int               // protected by admission.mu
+	retained     int               // minimum capacity until close, protected by admission.mu
+	memWeight    int               // private weight excluding shared AST pool, protected by admission.mu
+	ownedASTs    []*ast.SourceFile // live first-party ASTs while Program is held, protected by admission.mu
+	holdsProgram bool              // protected by admission.mu
+	building     bool              // protected by admission.mu
+}
+
+func (a *programAdmission) memUsedLocked() int {
+	return a.privateMemUsed + (7*len(a.liveASTCounts))/8
 }
 
 func newProgramAdmission(limit int, maxPrograms int, memBudget int) *programAdmission {
@@ -425,7 +433,7 @@ func (a *programAdmission) canFitLocked(weight int, thinRoot bool) bool {
 		a.programs < a.maxPrograms &&
 		(!needsBuildSlot || a.building < a.maxBuilding) &&
 		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
-		(a.memBudget <= 0 || a.memUsed+weight <= a.memBudget))
+		(a.memBudget <= 0 || a.memUsedLocked()+weight <= a.memBudget))
 }
 
 func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool) *programReservation {
@@ -438,7 +446,7 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 		a.building++
 	}
 	a.activeUnits++
-	a.memUsed += weight
+	a.privateMemUsed += weight
 	return &programReservation{
 		admission:    a,
 		remaining:    estimate,
@@ -466,7 +474,7 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 		a.programs < a.maxPrograms &&
 		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
 		a.memBudget > 0 {
-		remainingBudget := a.memBudget - a.memUsed
+		remainingBudget := a.memBudget - a.memUsedLocked()
 		j := 1 + sort.Search(len(queue)-1, func(k int) bool {
 			return queue[1+k].weight <= remainingBudget
 		})
@@ -501,6 +509,25 @@ func (a *programAdmission) notify() {
 	case a.changed <- struct{}{}:
 	default:
 	}
+}
+
+// claimShards upgrades the reservation up to desired native worker shards using
+// currently available CPU budget without oversubscribing sibling units that are
+// already loading or linting.
+func (r *programReservation) claimShards(desired int) int {
+	if r == nil {
+		return max(1, desired)
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	desired = max(1, max(desired, r.retained))
+	available := max(0, a.limit-a.shards)
+	granted := max(r.remaining, min(desired, r.remaining+available))
+	a.shards += granted - r.remaining
+	r.remaining = granted
+	a.notify()
+	return max(1, granted)
 }
 
 // ready replaces the estimate once the executor knows the actual shard groups.
@@ -565,25 +592,69 @@ func (r *programReservation) retainUntilClose(work int) {
 	}
 }
 
-// finishBuild releases the reservation's in-flight Acquire build slot and
-// reconciles memWeight upward when the constructed Program resolved a larger
-// transitive source graph than pre-load RootFileCount predicted.
-func (r *programReservation) finishBuild(actualWeight int) {
-	if r == nil {
+func (r *programReservation) releaseOwnedASTsLocked() {
+	if len(r.ownedASTs) == 0 {
 		return
 	}
 	a := r.admission
+	for _, sf := range r.ownedASTs {
+		if count := a.liveASTCounts[sf]; count <= 1 {
+			delete(a.liveASTCounts, sf)
+		} else {
+			a.liveASTCounts[sf] = count - 1
+		}
+	}
+	clear(r.ownedASTs)
+	r.ownedASTs = nil
+}
+
+// finishBuild releases the reservation's in-flight Acquire build slot and
+// reconciles memWeight in either direction once the constructed Program's
+// actual loaded source graph is known, waking pending tasks whenever build
+// slots or memory headroom open up.
+func (r *programReservation) finishBuild(actualWeight int) {
+	r.finishBuildWithASTs(actualWeight, nil)
+}
+
+// finishBuildWithASTs reconciles a typed Program's full weight while tracking
+// its live first-party *ast.SourceFile pointers in admission's reference-counted
+// shared AST pool ((7*N)/8 in the pool + (N+7)/8 private per reservation = N
+// exact units solo, discounting only ASTs currently co-owned by another live
+// Program and automatically transferring base ownership if the first closes).
+func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*ast.SourceFile) {
+	if r == nil {
+		return
+	}
+	actualFullWeight = max(0, actualFullWeight)
+	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	prevTotal := a.memUsedLocked()
 	woke := false
 	if r.building {
 		r.building = false
 		a.building--
 		woke = true
 	}
-	if r.holdsProgram && actualWeight > r.memWeight {
-		a.memUsed += actualWeight - r.memWeight
-		r.memWeight = actualWeight
+	if r.holdsProgram {
+		r.releaseOwnedASTsLocked()
+		poolShare := 0
+		if len(asts) > 0 {
+			if a.liveASTCounts == nil {
+				a.liveASTCounts = make(map[*ast.SourceFile]int, len(asts))
+			}
+			for _, sf := range asts {
+				a.liveASTCounts[sf]++
+			}
+			r.ownedASTs = asts
+			poolShare = (7 * len(asts)) / 8
+		}
+		privateWeight := max(0, actualFullWeight-poolShare)
+		a.privateMemUsed += privateWeight - r.memWeight
+		r.memWeight = privateWeight
+		if a.memUsedLocked() < prevTotal {
+			woke = true
+		}
 	}
 	if woke {
 		a.notify()
@@ -599,6 +670,7 @@ func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWe
 	if r == nil {
 		return
 	}
+	retainProgramASTs := retainedWeight == math.MaxInt
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -615,8 +687,11 @@ func (r *programReservation) downgradeAfterNative(retainedShards int, retainedWe
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
+	if !retainProgramASTs {
+		r.releaseOwnedASTsLocked()
+	}
 	retainedWeight = max(0, min(retainedWeight, r.memWeight))
-	a.memUsed -= r.memWeight - retainedWeight
+	a.privateMemUsed -= r.memWeight - retainedWeight
 	r.memWeight = retainedWeight
 	a.notify()
 }
@@ -629,7 +704,8 @@ func (r *programReservation) close() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.shards -= r.remaining
-	a.memUsed -= r.memWeight
+	a.privateMemUsed -= r.memWeight
+	r.releaseOwnedASTsLocked()
 	if r.building {
 		r.building = false
 		a.building--

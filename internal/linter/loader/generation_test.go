@@ -130,3 +130,64 @@ func TestPlanLoadsProjectReferencesRootCountLowerBound(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerationLoadsFiveExplicitRootsSetsThinRoot(t *testing.T) {
+	rawDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(rawDir); err == nil {
+		rawDir = resolved
+	}
+	dir := tspath.NormalizePath(rawDir)
+	files := map[string]string{
+		"pkgA/tsconfig.json": `{"files":["a1.ts","a2.ts","a3.ts","a4.ts","a5.ts"]}`,
+		"pkgA/a1.ts":         `import { p1 } from "./priv1"; export const a1 = p1;`,
+		"pkgA/a2.ts":         "export const a2 = 2;",
+		"pkgA/a3.ts":         "export const a3 = 3;",
+		"pkgA/a4.ts":         "export const a4 = 4;",
+		"pkgA/a5.ts":         "export const a5 = 5;",
+		"pkgA/priv1.ts":      "export const p1 = 10;",
+		"pkgB/tsconfig.json": `{"include":["src"]}`,
+		"pkgB/src/b1.ts":     "export const b1 = 1;",
+	}
+	for rel, content := range files {
+		full := filepath.Join(rawDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fsys := bundled.WrapFS(osvfs.FS())
+	session := programLoader.NewSession(fsys)
+	req := programLoader.ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{
+			dir: {{LanguageOptions: &rslintconfig.LanguageOptions{
+				ParserOptions: &rslintconfig.ParserOptions{
+					Project: rslintconfig.ProjectPaths{
+						"pkgA/tsconfig.json",
+						"pkgB/tsconfig.json",
+					},
+				},
+			}}},
+		},
+		Scope: programLoader.AllDeclared,
+	}
+	loads, err := session.PlanLoads(req, dir, false)
+	if err != nil || len(loads) != 2 {
+		t.Fatalf("loads=%d err=%v", len(loads), err)
+	}
+	genLoads := GenerationLoads(loads, fsys, func(binding programLoader.LoadResult, _ vfs.FS) linter.Generation {
+		return linter.Generation{Native: linter.NativeGeneration{Programs: binding.Programs}}
+	})
+	// Explicit "files" list with 5 entries (and narrow direct roots <= 32) sets ThinRoot=true.
+	if !genLoads[0].ThinRoot {
+		t.Fatal("5-root explicit files config should set ThinRoot=true on GenerationLoad")
+	}
+	genA, _, err := genLoads[0].Acquire(t.Context())
+	if err != nil {
+		t.Fatalf("Acquire pkgA: %v", err)
+	}
+	if got := len(genA.Native.Programs[0].FirstPartySourceFiles()); got != 6 {
+		t.Fatalf("pkgA FirstPartySourceFiles = %d, want 6", got)
+	}
+}

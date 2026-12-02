@@ -15,14 +15,17 @@ import (
 	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
@@ -1394,6 +1397,47 @@ func TestPipelineSyntaxOnlyPluginDowngradesAndReclaimsProgramBeforePluginComplet
 	}
 }
 
+func createInMemoryCompilerProgramAt(
+	root string,
+	sourceFiles map[string]string,
+	parseCache *utils.ParseCache,
+) (*compiler.Program, map[string]string, error) {
+	overlay := make(map[string]string, len(sourceFiles))
+	paths := make(map[string]string, len(sourceFiles))
+	roots := make([]string, 0, len(sourceFiles))
+	for name, content := range sourceFiles {
+		full := tspath.ResolvePath(root, name)
+		overlay[full] = content
+		paths[name] = full
+		roots = append(roots, full)
+	}
+	slices.Sort(roots)
+	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+	host := utils.CreateCompilerHost(root, fs)
+	if parseCache != nil {
+		host = utils.WithParseCache(host, parseCache)
+	}
+	cp, err := utils.CreateProgramFromOptionsLenient(
+		false,
+		&core.CompilerOptions{NoLib: core.TSTrue},
+		roots,
+		host,
+	)
+	return cp, paths, err
+}
+
+func createInMemoryCompilerProgram(
+	t *testing.T,
+	sourceFiles map[string]string,
+) (*compiler.Program, map[string]string) {
+	t.Helper()
+	cp, paths, err := createInMemoryCompilerProgramAt(tspath.NormalizePath(t.TempDir()), sourceFiles, nil)
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptionsLenient: %v", err)
+	}
+	return cp, paths
+}
+
 func TestPipelineTypedPluginDowngradesShardsWhileKeepingProgramAndMemoryBudget(t *testing.T) {
 	previous := runtime.GOMAXPROCS(4)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
@@ -1419,17 +1463,23 @@ func TestPipelineTypedPluginDowngradesShardsWhileKeepingProgramAndMemoryBudget(t
 	//   never prematurely discounted while typeservice.Session is active.
 	// - Load 2 (RootFileCount=100, CheckerCount=2, weight=300) backfills onto the
 	//   freed shards immediately (1 + 2 < 4, 1190 + 300 <= 1650).
+	firstFiles := make(map[string]string, 800)
+	firstFiles["first.ts"] = "export const first = 1;"
+	for idx := 1; idx < 800; idx++ {
+		firstFiles[fmt.Sprintf("dep_%03d.ts", idx)] = "export const v = 1;"
+	}
+	heavyFiles := make(map[string]string, 300)
+	heavyFiles["heavy.ts"] = "export const heavy = 2;"
+	for idx := 1; idx < 300; idx++ {
+		heavyFiles[fmt.Sprintf("heavy_%03d.ts", idx)] = "export const v = 2;"
+	}
 	loads := []GenerationLoad{
 		{
 			TargetCount:   1,
 			RootFileCount: 800,
 			CheckerCount:  4,
 			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-				cp, paths := createTestProgramWithFilesAndCompilerOptions(
-					t,
-					map[string]string{"first.ts": "export const first = 1;"},
-					`{"noLib":true}`,
-				)
+				cp, paths := createInMemoryCompilerProgram(t, firstFiles)
 				return Generation{
 					Native: NativeGeneration{
 						Programs:         wrapTestPrograms(cp),
@@ -1456,11 +1506,7 @@ func TestPipelineTypedPluginDowngradesShardsWhileKeepingProgramAndMemoryBudget(t
 			CheckerCount:  4,
 			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 				heavyAcquired <- struct{}{}
-				cp, paths := createTestProgramWithFilesAndCompilerOptions(
-					t,
-					map[string]string{"heavy.ts": "export const heavy = 2;"},
-					`{"noLib":true}`,
-				)
+				cp, paths := createInMemoryCompilerProgram(t, heavyFiles)
 				return Generation{
 					Native: NativeGeneration{
 						Programs:         wrapTestPrograms(cp),
@@ -1550,65 +1596,468 @@ func TestPipelineTypedPluginDowngradesShardsWhileKeepingProgramAndMemoryBudget(t
 }
 
 func TestPipelineStreamedSmallCheckerFreeBatchesPipelineConcurrently(t *testing.T) {
-	previous := runtime.GOMAXPROCS(12)
-	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	t.Run("admits four 192-file batches before native lint under GOMAXPROCS=4", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(4)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 
-	root := tspath.NormalizePath(t.TempDir())
-	threeActive := make(chan struct{})
-	release := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
-	finished := make(chan struct{})
-	t.Cleanup(func() {
-		unblock()
-		joinProgramAdmissionTestWorker(t, finished)
+		const batchCount = 4
+		const filesPerBatch = 192
+		fourAdmitted := make(chan struct{})
+		releaseAcquire := make(chan struct{})
+		unblockAcquire := sync.OnceFunc(func() { close(releaseAcquire) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockAcquire()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		var admittedBeforeNative atomic.Int32
+		var signaled atomic.Bool
+		var lintedFiles atomic.Int32
+		loads := make([]GenerationLoad, batchCount)
+		for b := range loads {
+			batchIdx := b
+			batchRoot := tspath.NormalizePath(t.TempDir())
+			batchFiles := make(map[string]string, filesPerBatch)
+			for f := range filesPerBatch {
+				batchFiles[fmt.Sprintf("b%d_f%03d.ts", batchIdx, f)] = "export const v = 1;\n"
+			}
+			loads[b] = GenerationLoad{
+				TargetCount:   filesPerBatch,
+				RootFileCount: filesPerBatch,
+				CheckerCount:  0,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					if admittedBeforeNative.Add(1) == batchCount && signaled.CompareAndSwap(false, true) {
+						close(fourAdmitted)
+					}
+					<-releaseAcquire
+					overlay := make(map[string]string, filesPerBatch)
+					targets := make([]string, 0, filesPerBatch)
+					for name, text := range batchFiles {
+						full := tspath.ResolvePath(batchRoot, name)
+						overlay[full] = text
+						targets = append(targets, full)
+					}
+					fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+					prog, err := program.NewFromRoots(program.RootOptions{
+						RootFileNames:   targets,
+						Host:            utils.CreateCompilerHost(batchRoot, fs),
+						CompilerOptions: &core.CompilerOptions{},
+						SingleThreaded:  true,
+					})
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         []*program.Program{prog},
+							TargetsByProgram: [][]string{targets},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name: "native/count",
+									Run: func(rule.RuleContext) rule.RuleListeners {
+										lintedFiles.Add(1)
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			}
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, err := RunPipeline(
+				context.Background(),
+				NewLintRequest(
+					pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+					ObservationPolicy{ProgramExecution: ProgramComplete},
+					nil,
+				),
+			)
+			done <- err
+		}()
+
+		select {
+		case <-fourAdmitted:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("admitted %d of %d 192-file batches before native lint under GOMAXPROCS=4, want %d",
+				admittedBeforeNative.Load(), batchCount, batchCount)
+		}
+		unblockAcquire()
+		if err := <-done; err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+		if got := lintedFiles.Load(); got != batchCount*filesPerBatch {
+			t.Fatalf("lintedFiles = %d, want %d", got, batchCount*filesPerBatch)
+		}
 	})
 
-	var activeLoads atomic.Int32
-	var signaled atomic.Bool
-	loads := make([]GenerationLoad, 3)
-	for i := range loads {
-		filePath := tspath.ResolvePath(root, fmt.Sprintf("batch-%d.ts", i))
-		loads[i] = GenerationLoad{
-			TargetCount:   256,
-			RootFileCount: 256,
-			CheckerCount:  0,
-			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-				if activeLoads.Add(1) >= 3 && signaled.CompareAndSwap(false, true) {
-					close(threeActive)
-				}
-				<-release
-				activeLoads.Add(-1)
-				return pipelineTestGeneration(t, root, filePath, "export const v = 1;", []rule.ConfiguredRule{{
-					Name: "native/noop",
-					Run:  func(rule.RuleContext) rule.RuleListeners { return nil },
-				}}, nil), nil, nil
+	t.Run("splits 192-file streamed batch across 4 native workers when CPU budget allows", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(12)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+		const filesPerBatch = 192
+		fourShardsActive := make(chan struct{})
+		releaseShards := make(chan struct{})
+		unblockShards := sync.OnceFunc(func() { close(releaseShards) })
+		secondRelease := make(chan struct{})
+		unblockSecond := sync.OnceFunc(func() { close(secondRelease) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockShards()
+			unblockSecond()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		batchRoots := [2]string{
+			tspath.NormalizePath(t.TempDir()),
+			tspath.NormalizePath(t.TempDir()),
+		}
+		var inBatch0Native atomic.Int32
+		var signaled atomic.Bool
+		buildBatch := func(batchIdx int, trackShards bool) (Generation, error) {
+			root := batchRoots[batchIdx]
+			overlay := make(map[string]string, filesPerBatch)
+			targets := make([]string, 0, filesPerBatch)
+			for f := range filesPerBatch {
+				full := tspath.ResolvePath(root, fmt.Sprintf("b%d_f%03d.ts", batchIdx, f))
+				overlay[full] = "export const v = 1;\n"
+				targets = append(targets, full)
+			}
+			fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+			prog, err := program.NewFromRoots(program.RootOptions{
+				RootFileNames:   targets,
+				Host:            utils.CreateCompilerHost(root, fs),
+				CompilerOptions: &core.CompilerOptions{},
+				SingleThreaded:  true,
+			})
+			if err != nil {
+				return Generation{}, err
+			}
+			return Generation{
+				Native: NativeGeneration{
+					Programs:         []*program.Program{prog},
+					TargetsByProgram: [][]string{targets},
+					RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name: "native/barrier",
+							Run: func(rule.RuleContext) rule.RuleListeners {
+								if trackShards {
+									if inBatch0Native.Add(1) >= 4 && signaled.CompareAndSwap(false, true) {
+										close(fourShardsActive)
+									}
+									<-releaseShards
+									inBatch0Native.Add(-1)
+								}
+								return nil
+							},
+						}}
+					},
+				},
+				Target: TargetProjection{
+					ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+				},
+			}, nil
+		}
+
+		loads := []GenerationLoad{
+			{
+				TargetCount:   filesPerBatch,
+				RootFileCount: filesPerBatch,
+				CheckerCount:  0,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					gen, err := buildBatch(0, true)
+					return gen, nil, err
+				},
+			},
+			{
+				TargetCount:   filesPerBatch,
+				RootFileCount: filesPerBatch,
+				CheckerCount:  0,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					<-secondRelease
+					gen, err := buildBatch(1, false)
+					return gen, nil, err
+				},
 			},
 		}
-	}
 
-	done := make(chan error, 1)
-	go func() {
-		defer close(finished)
-		_, err := RunPipeline(
-			context.Background(),
-			NewLintRequest(
-				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
-				ObservationPolicy{ProgramExecution: ProgramComplete},
-				nil,
-			),
-		)
-		done <- err
-	}()
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, err := RunPipeline(
+				context.Background(),
+				NewLintRequest(
+					pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+					ObservationPolicy{ProgramExecution: ProgramComplete},
+					nil,
+				),
+			)
+			done <- err
+		}()
 
-	select {
-	case <-threeActive:
-	case <-time.After(5 * time.Second):
-		t.Fatal("three 256-file checker-free loads did not pipeline concurrently under GOMAXPROCS=12")
-	}
-	unblock()
-	if err := <-done; err != nil {
-		t.Fatalf("RunPipeline: %v", err)
-	}
+		select {
+		case <-fourShardsActive:
+		case <-time.After(5 * time.Second):
+			t.Fatal("192-file streamed batch did not fan out across 4 native workers under GOMAXPROCS=12")
+		}
+		unblockShards()
+		unblockSecond()
+		if err := <-done; err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+	})
+}
+
+func TestPipelineBidirectionalWeightReconciliationAndPrivateImports(t *testing.T) {
+	t.Run("shrinks reservation when referenced files are not imported", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(8)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+		firstNativeStarted := make(chan struct{})
+		releaseFirstNative := make(chan struct{})
+		unblockFirst := sync.OnceFunc(func() { close(releaseFirstNative) })
+		secondAcquired := make(chan struct{}, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockFirst()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		// Pre-load: Load 0 estimates 900 roots (weight=1290) from an unimported
+		// project reference while Load 1 has 800 roots (weight=1190; 1290+1190 > 1650).
+		// Once Load 0's Acquire loads only 1 actual file (shrinking weight to 256),
+		// Load 1 wakes immediately without waiting for Load 0's native lint to finish.
+		entryDir := tspath.NormalizePath(t.TempDir())
+		secondDir := tspath.NormalizePath(t.TempDir())
+		secondFiles := make(map[string]string, 800)
+		secondFiles["second.ts"] = "export const second = 2;"
+		for i := 1; i < 800; i++ {
+			secondFiles[fmt.Sprintf("s_%03d.ts", i)] = "export const v = 2;"
+		}
+		loads := []GenerationLoad{
+			{
+				TargetCount:   1,
+				RootFileCount: 900,
+				CheckerCount:  4,
+				ThinRoot:      true,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					cp, paths, err := createInMemoryCompilerProgramAt(entryDir, map[string]string{"entry.ts": "export const entry = 1;"}, nil)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					var once sync.Once
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cp),
+							TargetsByProgram: [][]string{{paths["entry.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name: "native/hold",
+									Run: func(rule.RuleContext) rule.RuleListeners {
+										once.Do(func() { close(firstNativeStarted) })
+										<-releaseFirstNative
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 800,
+				CheckerCount:  4,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					secondAcquired <- struct{}{}
+					cp, paths, err := createInMemoryCompilerProgramAt(secondDir, secondFiles, nil)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cp),
+							TargetsByProgram: [][]string{{paths["second.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{Name: "native/second", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, err := RunPipeline(
+				context.Background(),
+				NewLintRequest(
+					pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+					ObservationPolicy{ProgramExecution: ProgramComplete},
+					nil,
+				),
+			)
+			done <- err
+		}()
+
+		select {
+		case <-firstNativeStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first unit did not enter native lint")
+		}
+		select {
+		case <-secondAcquired:
+		case <-time.After(5 * time.Second):
+			t.Fatal("second unit stayed blocked on stale pre-load estimate instead of waking after downward reconciliation")
+		}
+		unblockFirst()
+		if err := <-done; err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+	})
+
+	t.Run("counts private implementation imports at full weight even with 5 roots", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(4)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+		firstNativeStarted := make(chan struct{})
+		releaseFirstNative := make(chan struct{})
+		unblockFirst := sync.OnceFunc(func() { close(releaseFirstNative) })
+		secondAcquired := make(chan struct{}, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockFirst()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		// Under GOMAXPROCS=4:
+		// - Load 0 has 5 configured roots and CheckerCount=4 (pre-load weight=260,
+		//   estimates[0]=4 == limit, so Load 0 enters Acquire alone). Its 5 roots
+		//   pull in 1,600 private implementation files (1,605 total -> actualWeight =
+		//   150 + 1605 + 240 = 1995 > 1650). When Load 0 enters native lint on 1
+		//   target file, ready(1) frees 3 of its 4 CPU shards.
+		// - Load 1 (RootFileCount=50, CheckerCount=1, weight=200 <= initial 260)
+		//   fits in the 3 freed CPU shards, and under a 1/8 private-file discount
+		//   (5 + 1600/8 = 205 -> weight=595) would falsely enter Acquire (595+200 <= 1650).
+		//   Full 1:1 pricing keeps Load 0 at 1995 > 1650, blocking Load 1 until Load 0 closes.
+		privateGraph := make(map[string]string, 1605)
+		for i := range 5 {
+			privateGraph[fmt.Sprintf("entry_%d.ts", i)] = "export const e = 1;"
+		}
+		for i := range 1600 {
+			privateGraph[fmt.Sprintf("priv_%04d.ts", i)] = "export const p = 1;"
+		}
+
+		privDir := tspath.NormalizePath(t.TempDir())
+		sibDir := tspath.NormalizePath(t.TempDir())
+		loads := []GenerationLoad{
+			{
+				TargetCount:   1,
+				RootFileCount: 5,
+				CheckerCount:  4,
+				ThinRoot:      false,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					cp, paths, err := createInMemoryCompilerProgramAt(privDir, privateGraph, nil)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					var once sync.Once
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cp),
+							TargetsByProgram: [][]string{{paths["entry_0.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name: "native/hold",
+									Run: func(rule.RuleContext) rule.RuleListeners {
+										once.Do(func() { close(firstNativeStarted) })
+										<-releaseFirstNative
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 50,
+				CheckerCount:  1,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					secondAcquired <- struct{}{}
+					cp, paths, err := createInMemoryCompilerProgramAt(sibDir, map[string]string{"s0.ts": "export const s = 1;"}, nil)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cp),
+							TargetsByProgram: [][]string{{paths["s0.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{Name: "native/s", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, err := RunPipeline(
+				context.Background(),
+				NewLintRequest(
+					pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+					ObservationPolicy{ProgramExecution: ProgramComplete},
+					nil,
+				),
+			)
+			done <- err
+		}()
+
+		select {
+		case <-firstNativeStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first unit did not enter native lint")
+		}
+		select {
+		case <-secondAcquired:
+			t.Fatal("second unit bypassed full 1,605-file memory weight of 5-root private graph")
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockFirst()
+		select {
+		case <-secondAcquired:
+		case <-time.After(5 * time.Second):
+			t.Fatal("second unit did not run after first unit completed")
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+	})
 }
 
 func TestPipelineTypedPluginReleasesComputeSlotAcrossSubprojects(t *testing.T) {
@@ -1727,4 +2176,344 @@ func TestPipelineTypedPluginReleasesComputeSlotAcrossSubprojects(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("RunPipeline: %v", err)
 	}
+}
+
+func TestPipelineLiveSharedASTReferenceCounting(t *testing.T) {
+	t.Run("discounts co-resident ParseCache ASTs and transfers base weight when first sharer closes", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(8)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+		root := tspath.NormalizePath(t.TempDir())
+		probeRoot := tspath.NormalizePath(t.TempDir())
+		parseCache := utils.NewWeakParseCache()
+		sharedFiles := make(map[string]string, 960)
+		for i := range 960 {
+			sharedFiles[fmt.Sprintf("shared_%03d.ts", i)] = "export const s = 1;"
+		}
+		appAFiles := make(map[string]string, 961)
+		for k, v := range sharedFiles {
+			appAFiles[k] = v
+		}
+		appAFiles["appA.ts"] = "export const a = 1;"
+
+		appBFiles := make(map[string]string, 961)
+		for k, v := range sharedFiles {
+			appBFiles[k] = v
+		}
+		appBFiles["appB.ts"] = "export const b = 1;"
+
+		heavyCFiles := map[string]string{"c.ts": "export const c = 1;"}
+
+		aNative := make(chan struct{})
+		releaseA := make(chan struct{})
+		unblockA := sync.OnceFunc(func() { close(releaseA) })
+		bNative := make(chan struct{})
+		releaseB := make(chan struct{})
+		unblockB := sync.OnceFunc(func() { close(releaseB) })
+		cAcquired := make(chan struct{}, 1)
+		dDone := make(chan struct{}, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockA()
+			unblockB()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		// Pre-load LPT order:
+		// 0: appA   (RootFileCount=850, CheckerCount=2 -> weight=1080)
+		// 1: appB   (RootFileCount=340, CheckerCount=2 -> weight=570; 1080+570=1650 fits!)
+		// 2: heavyC (RootFileCount=390, CheckerCount=1 -> weight=540)
+		// 3: probeD (RootFileCount=192, CheckerCount=0 -> weight=96)
+		//
+		// Post-load: appA & appB each hold 960 shared *ast.SourceFile pointers + 1 own
+		// file (full solo weight = 150 + 961 + 80 = 1191; pool=840, private=351).
+		// Together memUsed = 841 + 351 + 351 = 1543, so probeD (96: 1543+96=1639 <= 1650)
+		// backfills while BOTH appA and appB are live, whereas heavyC (540) waits.
+		// When appA closes FIRST, appB inherits the 840-unit base AST pool (memUsed =
+		// 840 + 351 = 1191; 1191 + 540 = 1731 > 1650), keeping heavyC blocked until appB closes.
+		loads := []GenerationLoad{
+			{
+				TargetCount:   1,
+				RootFileCount: 850,
+				CheckerCount:  2,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					cp, paths, err := createInMemoryCompilerProgramAt(root, appAFiles, parseCache)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					var once sync.Once
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cp),
+							TargetsByProgram: [][]string{{paths["appA.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name: "native/a",
+									Run: func(rule.RuleContext) rule.RuleListeners {
+										once.Do(func() { close(aNative) })
+										<-releaseA
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 340,
+				CheckerCount:  2,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					<-aNative
+					cp, paths, err := createInMemoryCompilerProgramAt(root, appBFiles, parseCache)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					var once sync.Once
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cp),
+							TargetsByProgram: [][]string{{paths["appB.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name: "native/b",
+									Run: func(rule.RuleContext) rule.RuleListeners {
+										once.Do(func() { close(bNative) })
+										<-releaseB
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 390,
+				CheckerCount:  1,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					cAcquired <- struct{}{}
+					cp, paths, err := createInMemoryCompilerProgramAt(root, heavyCFiles, nil)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cp),
+							TargetsByProgram: [][]string{{paths["c.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{Name: "native/c", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+			{
+				TargetCount:   192,
+				RootFileCount: 192,
+				CheckerCount:  0,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					<-bNative
+					pPath := tspath.ResolvePath(probeRoot, "probe.ts")
+					fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{pPath: "export const d = 1;"})
+					prog, err := program.NewFromRoots(program.RootOptions{
+						RootFileNames:   []string{pPath},
+						Host:            utils.CreateCompilerHost(probeRoot, fs),
+						CompilerOptions: &core.CompilerOptions{},
+						SingleThreaded:  true,
+					})
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         []*program.Program{prog},
+							TargetsByProgram: [][]string{{pPath}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name: "native/d",
+									Run: func(rule.RuleContext) rule.RuleListeners {
+										dDone <- struct{}{}
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, err := RunPipeline(
+				context.Background(),
+				NewLintRequest(
+					pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+					ObservationPolicy{ProgramExecution: ProgramComplete},
+					nil,
+				),
+			)
+			done <- err
+		}()
+
+		select {
+		case <-dDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("probeD did not backfill alongside co-resident ParseCache-sharing Programs")
+		}
+		select {
+		case <-cAcquired:
+			t.Fatal("heavyC entered while appA and appB were both live")
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		// Close appA while appB remains live: appB must retain the 840-unit base AST
+		// pool (memUsed=1191), keeping heavyC (540; 1191+540=1731 > 1650) blocked!
+		unblockA()
+		select {
+		case <-cAcquired:
+			t.Fatal("heavyC bypassed appB's inherited base AST weight after appA closed")
+		case <-time.After(35 * time.Millisecond):
+		}
+
+		unblockB()
+		select {
+		case <-cAcquired:
+		case <-time.After(5 * time.Second):
+			t.Fatal("heavyC did not run after appB closed")
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+	})
+
+	t.Run("preserves full weight for first-party declaration-file projects", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(4)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+		root := tspath.NormalizePath(t.TempDir())
+		sibRoot := tspath.NormalizePath(t.TempDir())
+		dtsStarted := make(chan struct{})
+		releaseDTS := make(chan struct{})
+		unblockDTS := sync.OnceFunc(func() { close(releaseDTS) })
+		sibAcquired := make(chan struct{}, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockDTS()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		dtsProject := make(map[string]string, 1501)
+		dtsProject["entry.ts"] = "export const x: GlobalThing = 1;"
+		for i := range 1500 {
+			dtsProject[fmt.Sprintf("types_%04d.d.ts", i)] = "type GlobalThing = number;"
+		}
+		loads := []GenerationLoad{
+			{
+				TargetCount:   1,
+				RootFileCount: 1501,
+				CheckerCount:  4,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					cp, paths, err := createInMemoryCompilerProgramAt(root, dtsProject, nil)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					var once sync.Once
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cp),
+							TargetsByProgram: [][]string{{paths["entry.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name: "native/dts",
+									Run: func(rule.RuleContext) rule.RuleListeners {
+										once.Do(func() { close(dtsStarted) })
+										<-releaseDTS
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 50,
+				CheckerCount:  1,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					sibAcquired <- struct{}{}
+					cp, paths, err := createInMemoryCompilerProgramAt(sibRoot, map[string]string{"s.ts": "export const s = 1;"}, nil)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cp),
+							TargetsByProgram: [][]string{{paths["s.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{Name: "native/s", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, err := RunPipeline(
+				context.Background(),
+				NewLintRequest(
+					pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+					ObservationPolicy{ProgramExecution: ProgramComplete},
+					nil,
+				),
+			)
+			done <- err
+		}()
+
+		select {
+		case <-dtsStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("dts project did not enter native lint")
+		}
+		select {
+		case <-sibAcquired:
+			t.Fatal("sibling bypassed 1,500-file first-party .d.ts project memory weight")
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockDTS()
+		select {
+		case <-sibAcquired:
+		case <-time.After(5 * time.Second):
+			t.Fatal("sibling did not run after dts project closed")
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+	})
 }

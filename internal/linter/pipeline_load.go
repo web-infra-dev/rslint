@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -79,9 +80,12 @@ func executeObservation(
 		if load.CheckerCount > 0 {
 			estimates[i] = load.CheckerCount
 		} else if len(loads) > 1 && load.TargetCount <= streamedSmallCheckerFreeTargetCap {
-			workers := max(1, streamedSmallCheckerFreeWorkerCount(load.TargetCount, budget))
-			checkerFreeCaps[i] = workers
-			estimates[i] = workers
+			checkerFreeCaps[i] = max(1, streamedSmallCheckerFreeWorkerCount(load.TargetCount, budget))
+			// Reserve only the single loading/parsing slot up front so up to
+			// min(budget, maxAdmittedPrograms) streamed batches overlap source reads
+			// and AST construction; native lint claims any spare worker shards from
+			// the remaining CPU budget when execution begins.
+			estimates[i] = 1
 		} else {
 			estimates[i] = max(1, checkerFreeLintWorkerCount(load.TargetCount, budget))
 		}
@@ -102,25 +106,27 @@ func executeObservation(
 			return prepared, err
 		}
 		effectiveRootFiles := load.RootFileCount
-		if load.ThinRoot {
-			effectiveRootFiles = max(load.RootFileCount, prepared.loadedWeightFiles)
-		} else if prepared.loadedWeightFiles > load.RootFileCount {
-			// Root-enumerated tsconfigs already count their own files; extra
-			// implementation files come from shared workspace project-reference
-			// source redirects whose ASTs are cached across loader.Session.
-			effectiveRootFiles = load.RootFileCount + (prepared.loadedWeightFiles-load.RootFileCount)/8
+		if prepared.hasLoadedPrograms {
+			effectiveRootFiles = prepared.loadedWeightFiles
 		}
-		prepared.loadedWeightFiles = effectiveRootFiles
 		actualWeight := estimateProgramMemoryWeight(
 			load.CheckerCount > 0,
 			effectiveRootFiles,
 			load.TargetCount,
 			load.CheckerCount,
 		)
+		var ownedASTs []*ast.SourceFile
+		if load.CheckerCount > 0 {
+			ownedASTs = prepared.loadedASTs
+		}
+		prepared.loadedASTs = nil
 		if reservation == nil {
-			weights[i] = actualWeight
+			if stopOnTargetSyntaxErrors && !plan.SingleThreaded && len(loads) > 1 {
+				weights[i] = actualWeight
+			}
+			clear(ownedASTs)
 		} else {
-			reservation.finishBuild(actualWeight)
+			reservation.finishBuildWithASTs(actualWeight, ownedASTs)
 		}
 		if prepared.lease.hasOwnerRelease() || planChanges {
 			// Owner-leased pools and fix planning hold the configured pool capacity

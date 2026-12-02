@@ -1263,6 +1263,10 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 		if got := prog.ImplementationSourceFileCount(); got != 1 {
 			t.Fatalf("cached ImplementationSourceFileCount = %d, want 1", got)
 		}
+		// Imported non-root .d.ts dependencies are excluded while root files are retained.
+		if got := len(prog.FirstPartySourceFiles()); got != 1 {
+			t.Fatalf("len(FirstPartySourceFiles()) = %d, want 1 (index.ts root without imported .d.ts deps)", got)
+		}
 	})
 
 	t.Run("explicitly listed standard library in files still classifies as default library", func(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -39,7 +40,9 @@ type preparedObservation struct {
 	reservation           *programReservation
 	readFixText           sourceTextReader
 	targetSyntaxBlocked   bool
+	hasLoadedPrograms     bool
 	loadedWeightFiles     int
+	loadedASTs            []*ast.SourceFile
 	programRootIdentities []string
 }
 
@@ -134,12 +137,31 @@ func prepareObservation(
 		}
 	}
 	loadedWeightFiles := 0
+	hasLoadedPrograms := false
+	var loadedASTs []*ast.SourceFile
 	if reservation != nil || stopOnTargetSyntaxErrors {
+		var seenASTs map[*ast.SourceFile]struct{}
+		if len(generation.Native.Programs) > 1 {
+			seenASTs = make(map[*ast.SourceFile]struct{})
+		}
 		for _, prog := range generation.Native.Programs {
-			if prog != nil {
-				loadedWeightFiles += prog.ImplementationSourceFileCount()
+			if prog == nil {
+				continue
+			}
+			hasLoadedPrograms = true
+			files := prog.FirstPartySourceFiles()
+			if seenASTs == nil {
+				loadedASTs = files
+				break
+			}
+			for _, sf := range files {
+				if _, dup := seenASTs[sf]; !dup {
+					seenASTs[sf] = struct{}{}
+					loadedASTs = append(loadedASTs, sf)
+				}
 			}
 		}
+		loadedWeightFiles = len(loadedASTs)
 	}
 	prepared := preparedObservation{
 		native:                nativeWork,
@@ -147,7 +169,9 @@ func prepareObservation(
 		lease:                 lease,
 		reservation:           reservation,
 		targetSyntaxBlocked:   targetSyntaxBlocked,
+		hasLoadedPrograms:     hasLoadedPrograms,
 		loadedWeightFiles:     loadedWeightFiles,
+		loadedASTs:            loadedASTs,
 		programRootIdentities: generation.ProgramRootIdentities,
 	}
 	if planChanges {

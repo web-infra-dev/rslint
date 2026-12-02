@@ -451,6 +451,38 @@ func (p *Program) ImplementationSourceFileCount() int {
 	return count
 }
 
+// FirstPartySourceFiles returns all non-default-library, non-external-library
+// implementation source files in p plus any first-party declaration files that
+// are direct roots of p, pricing both implementation graphs and declaration-only
+// projects accurately without inflating consumers of emitted workspace .d.ts outputs.
+func (p *Program) FirstPartySourceFiles() []*ast.SourceFile {
+	if !p.IsValid() {
+		return nil
+	}
+	all := p.SourceFiles()
+	var rootNames map[string]struct{}
+	out := make([]*ast.SourceFile, 0, len(all))
+	for _, sf := range all {
+		if sf == nil || p.IsSourceFileDefaultLibrary(sf) || p.IsSourceFileFromExternalLibrary(sf) {
+			continue
+		}
+		if sf.IsDeclarationFile {
+			if rootNames == nil {
+				roots := p.RootFileNames()
+				rootNames = make(map[string]struct{}, len(roots))
+				for _, r := range roots {
+					rootNames[r] = struct{}{}
+				}
+			}
+			if _, isRoot := rootNames[sf.FileName()]; !isRoot {
+				continue
+			}
+		}
+		out = append(out, sf)
+	}
+	return out
+}
+
 func (p *Program) IsSourceFileFromExternalLibrary(file *ast.SourceFile) bool {
 	return p.OwnsSourceFile(file) && p.source.isSourceFileFromExternalLibrary(file)
 }

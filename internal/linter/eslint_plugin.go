@@ -304,7 +304,7 @@ func pluginBatchWindowCap(sizeBytes int) int {
 	return pluginWindowFiles
 }
 
-func shouldReorderPluginGroup(group []EslintPluginFileInput) bool {
+func shouldReorderPluginGroup(group []EslintPluginFileInput, uniquePaths bool) bool {
 	shouldReorder := len(group) > pluginWindowFiles
 	if !shouldReorder {
 		for i := range group {
@@ -314,8 +314,8 @@ func shouldReorderPluginGroup(group []EslintPluginFileInput) bool {
 			}
 		}
 	}
-	if !shouldReorder {
-		return false
+	if !shouldReorder || uniquePaths {
+		return shouldReorder
 	}
 	// Preserve exact legacy result-map tie-breaking if a direct caller passes
 	// duplicate file paths within the same homogeneous rule group.
@@ -380,7 +380,7 @@ func dispatchEslintPluginRules(
 	timing *TimingCollector,
 	onDiagnostic DiagnosticHandler,
 ) ([]EslintPluginProtocolNotice, error) {
-	return newPluginDispatchResources().dispatch(ctx, dispatch, files, collectFixes, suggestionsMode, timing, onDiagnostic, nil, nil, nil)
+	return newPluginDispatchResources().dispatch(ctx, dispatch, files, collectFixes, suggestionsMode, timing, false, onDiagnostic, nil, nil, nil)
 }
 
 // One observation owns one bounded set of projection and transport windows.
@@ -398,7 +398,7 @@ func newPluginDispatchResources() *pluginDispatchResources {
 
 func (resources *pluginDispatchResources) dispatch(
 	ctx context.Context, dispatch EslintPluginDispatcher, files []EslintPluginFileInput,
-	collectFixes bool, suggestionsMode string, timing *TimingCollector, onDiagnostic DiagnosticHandler,
+	collectFixes bool, suggestionsMode string, timing *TimingCollector, uniquePaths bool, onDiagnostic DiagnosticHandler,
 	onBatch func(pluginBatchRange), onFailure pluginFileFailureHandler, onDispatched func(EslintPluginLintRequest),
 ) ([]EslintPluginProtocolNotice, error) {
 	if resources == nil {
@@ -444,7 +444,7 @@ func (resources *pluginDispatchResources) dispatch(
 		fileEnd := fileStart + len(group)
 		nextFileSlot = fileEnd
 		batchStart := len(batches)
-		if parallelDispatch && len(group) > 1 && shouldReorderPluginGroup(group) {
+		if parallelDispatch && len(group) > 1 && shouldReorderPluginGroup(group, uniquePaths) {
 			items := make([]scheduledPluginFile, len(group))
 			for pos := range group {
 				items[pos] = scheduledPluginFile{
@@ -505,6 +505,9 @@ func (resources *pluginDispatchResources) dispatch(
 		select {
 		case resources.slots <- struct{}{}:
 		case <-ctx.Done():
+			for _, f := range batch {
+				onFailure.incomplete(f)
+			}
 			batchErrs[i] = ctx.Err()
 			clear(batch)
 			continue
@@ -812,16 +815,26 @@ func dispatchOneBatchWithSlots(
 		}
 	}
 	defer releaseOutput()
+	var windowCanceledErr error
 	for offset := 0; offset < len(batch); {
 		if err := ctx.Err(); err != nil {
+			for _, f := range batch[offset:] {
+				onFailure.incomplete(f)
+			}
 			return err
 		}
 		var outputErr error
 		output, outputErr = dispatch.OpenBatch(ctx)
 		if outputErr != nil {
+			for _, f := range batch[offset:] {
+				onFailure.incomplete(f)
+			}
 			return outputErr
 		}
 		if output == nil || output.Dispatch == nil {
+			for _, f := range batch[offset:] {
+				onFailure.incomplete(f)
+			}
 			return errors.New("plugin dispatcher returned an invalid batch")
 		}
 		window := make([]EslintPluginFileInput, 0, min(pluginWindowFiles, len(batch)-offset))
@@ -872,6 +885,12 @@ func dispatchOneBatchWithSlots(
 						break
 					}
 					if ctx.Err() != nil {
+						for _, f := range window {
+							onFailure.incomplete(f)
+						}
+						for _, f := range batch[offset:] {
+							onFailure.incomplete(f)
+						}
 						return ctx.Err()
 					}
 					input.FrameError = projectErr.Error()
@@ -956,10 +975,14 @@ func dispatchOneBatchWithSlots(
 			failures.Results = append(failures.Results, res.Results...)
 		}
 		if err := applyEslintPluginResultsWithSlots(window, windowSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
+			if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				windowCanceledErr = err
+				continue
+			}
 			return err
 		}
 	}
-	return nil
+	return windowCanceledErr
 }
 
 func recoverPluginDispatchPanic(err *error) {
@@ -984,7 +1007,7 @@ func recoverPluginDispatchPanic(err *error) {
 func dispatchConcurrency() int {
 	const poolWorkers = 6 // mirrors the default Node worker pool cap (worker-pool.ts)
 	const roundTripBuffer = 1
-	n := runtime.NumCPU()
+	n := max(1, runtime.GOMAXPROCS(0))
 	if n > poolWorkers {
 		n = poolWorkers
 	}
@@ -1076,6 +1099,7 @@ func applyEslintPluginResultsWithSlots(
 	for i := range res.Results {
 		byPath[res.Results[i].FilePath] = &res.Results[i]
 	}
+	var canceledErr error
 	for idx, f := range batch {
 		slot := idx
 		if idx < len(slots) {
@@ -1093,7 +1117,9 @@ func applyEslintPluginResultsWithSlots(
 			continue
 		}
 		if fr.Cancelled {
-			return context.Canceled
+			onFailure.incomplete(f)
+			canceledErr = context.Canceled
+			continue
 		}
 		if timing != nil && len(fr.RuleTimes) > 0 {
 			timing.addFileRuleTimesMS(fr.FilePath, fr.RuleTimes)
@@ -1187,7 +1213,7 @@ func applyEslintPluginResultsWithSlots(
 			onFailure(f.Path, PluginFileFailure{Rules: failedRules})
 		}
 	}
-	return nil
+	return canceledErr
 }
 
 type pluginFileFailureHandler func(path string, failure PluginFileFailure)

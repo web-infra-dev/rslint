@@ -163,7 +163,7 @@ func (t pluginTask) runRaw(ctx context.Context, dispatcher EslintPluginDispatche
 			}
 		}()
 	}
-	notices, err := resources.dispatch(ctx, dispatcher, t.inputs, t.collectFixes, t.suggestionsMode, t.timing,
+	notices, err := resources.dispatch(ctx, dispatcher, t.inputs, t.collectFixes, t.suggestionsMode, t.timing, true,
 		func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },
 		func(batch pluginBatchRange) { batches = append(batches, batch) }, onFailure, onDispatched)
 	for index := range diagnostics {
