@@ -1912,7 +1912,7 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 			if diags := prog.CompilerQueries().Diagnostics(ctx, lintprogram.SemanticDiagnostics, nil); len(diags) != 0 {
 				t.Fatalf("noCheck SemanticDiagnostics = %d, want 0", len(diags))
 			}
-			if prog.HasInitializedReclaimableCheckers() {
+			if lintprogram.HasInitializedReclaimableCheckersForTest(prog) {
 				t.Fatalf("noCheck materialized checkers (shrinkFirst=%v)", shrinkFirst)
 			}
 		}

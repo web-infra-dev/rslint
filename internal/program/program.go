@@ -67,7 +67,6 @@ type typeBackend interface {
 	typeCheckerForFileExclusive(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func())
 	noEmitDiagnostics(ctx context.Context) []*ast.Diagnostic
 	hasReclaimableCheckerPool() bool
-	hasInitializedReclaimableCheckers() bool
 	configuredCheckerCount() int
 	configureReclaimableTargets(targetCount int, targetPaths []string)
 	shrinkCheckersAfterNative(anchor *ast.SourceFile)
@@ -315,12 +314,6 @@ func (p *Program) TypeCheckerForFileExclusive(ctx context.Context, file *ast.Sou
 // scheduling.
 func (p *Program) HasReclaimableCheckerPool() bool {
 	return p.IsValid() && p.types != nil && p.types.hasReclaimableCheckerPool()
-}
-
-// HasInitializedReclaimableCheckers reports whether a reclaimable one-shot
-// checker pool has instantiated its checker slots.
-func (p *Program) HasInitializedReclaimableCheckers() bool {
-	return p.IsValid() && p.types != nil && p.types.hasInitializedReclaimableCheckers()
 }
 
 // ConfigureReclaimableTargets updates the planned checker count and target
@@ -709,10 +702,6 @@ func (b *compilerBackend) noEmitDiagnostics(ctx context.Context) []*ast.Diagnost
 func (b *compilerBackend) hasReclaimableCheckerPool() bool {
 	_, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)
 	return ok
-}
-func (b *compilerBackend) hasInitializedReclaimableCheckers() bool {
-	pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)
-	return ok && pool.HasInitializedView()
 }
 func (b *compilerBackend) configureReclaimableTargets(targetCount int, targetPaths []string) {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {

@@ -28,3 +28,15 @@ func TestCompilerOptionsSupportFileName(t *testing.T) {
 		})
 	}
 }
+
+func HasInitializedReclaimableCheckersForTest(p *Program) bool {
+	if !p.IsValid() || p.types == nil {
+		return false
+	}
+	b, ok := p.types.(*compilerBackend)
+	if !ok || b == nil {
+		return false
+	}
+	pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)
+	return ok && pool.view.Load() != nil
+}

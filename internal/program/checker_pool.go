@@ -101,10 +101,6 @@ func newReclaimableCheckerPool(raw *compiler.Program, count int, targetPaths []s
 	}
 }
 
-func (p *reclaimableCheckerPool) HasInitializedView() bool {
-	return p.view.Load() != nil
-}
-
 func (p *reclaimableCheckerPool) ConfigureBoundTargets(targetCount int, targetPaths []string) {
 	p.initMu.Lock()
 	defer p.initMu.Unlock()
@@ -341,10 +337,6 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 			cwd := p.program.Host().GetCurrentDirectory()
 			fsys := p.program.Host().FS()
 			caseSensitive := fsys == nil || fsys.UseCaseSensitiveFileNames()
-			sourceByPath := make(map[tspath.Path]*ast.SourceFile, len(files))
-			for _, sf := range files {
-				sourceByPath[sf.Path()] = sf
-			}
 			targetFiles := make(map[*ast.SourceFile]struct{}, len(p.targetPaths))
 			var unmatched []string
 			for _, rawPath := range p.targetPaths {
@@ -352,7 +344,7 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 					continue
 				}
 				normalized := tspath.GetNormalizedAbsolutePath(rawPath, cwd)
-				if sf := sourceByPath[tspath.ToPath(normalized, cwd, caseSensitive)]; sf != nil {
+				if sf := p.program.GetSourceFileByPath(tspath.ToPath(normalized, cwd, caseSensitive)); sf != nil {
 					targetFiles[sf] = struct{}{}
 				} else {
 					unmatched = append(unmatched, normalized)

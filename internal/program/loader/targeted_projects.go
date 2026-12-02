@@ -563,7 +563,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 
 	set := execution.projectSet(keep, directProjectByTarget, targetPlan.Files)
 	if oneShot && len(set.programs) > 0 {
-		execution.configureReclaimablePools(&set, groups, keep, directProjectByTarget, rejectedRoots, targetPlan.Files, request.Scope)
+		execution.configureReclaimablePools(&set, groups, keep, directProjectByTarget, rejectedRoots, targetPlan.Files)
 	}
 	return set, nil
 }
@@ -575,7 +575,6 @@ func (execution *targetedProjectExecution) configureReclaimablePools(
 	directProjectByTarget []int,
 	rejectedRoots map[int]bool,
 	targets []target.File,
-	scope ProjectScope,
 ) {
 	boundByProject := make([][]target.File, len(execution.plan.specs))
 	for _, group := range groups {
@@ -589,7 +588,7 @@ func (execution *targetedProjectExecution) configureReclaimablePools(
 				if owner < len(keep) && keep[owner] {
 					assigned = owner
 				}
-			} else if scope == ActiveOwners || rejectedRoots[targetIndex] {
+			} else if rejectedRoots[targetIndex] {
 				for _, candidate := range group.projectIndexes {
 					if candidate >= 0 && candidate < len(keep) && keep[candidate] && execution.containsTarget(candidate, file) {
 						assigned = candidate

@@ -6675,4 +6675,72 @@ func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
 	if got := binding.Programs[1].ConfiguredCheckerCount(); got != 1 {
 		t.Fatalf("post-LoadCLI b.json ConfiguredCheckerCount = %d, want 1", got)
 	}
+
+	// Unmatched targets (import-only dependencies and outside files) must not
+	// inflate preliminary checker sizing or trigger Realpath probes on unselected
+	// dependencies during BuildProjects.
+	singleRootDir := tspath.NormalizePath(t.TempDir())
+	singleRootFiles := map[string]string{
+		"tsconfig.json":     `{"compilerOptions":{"noLib":true},"files":["entry.ts"]}`,
+		"outside.ts":        "export const outside = 1;\n",
+		"unselected_dep.ts": "export const unselected = 2;\n",
+	}
+	var imports strings.Builder
+	imports.WriteString("import { unselected } from './unselected_dep';\nexport const u = unselected;\n")
+	selectedPaths := []string{tspath.ResolvePath(singleRootDir, "entry.ts")}
+	for i := range 64 {
+		depRel := fmt.Sprintf("dep_%02d.ts", i)
+		singleRootFiles[depRel] = fmt.Sprintf("export const d%d = %d;\n", i, i)
+		fmt.Fprintf(&imports, "import { d%d } from './dep_%02d';\nexport const r%d = d%d;\n", i, i, i, i)
+		selectedPaths = append(selectedPaths, tspath.ResolvePath(singleRootDir, depRel))
+	}
+	selectedPaths = append(selectedPaths, tspath.ResolvePath(singleRootDir, "outside.ts"))
+	singleRootFiles["entry.ts"] = imports.String()
+	writeProgramTestFiles(t, singleRootDir, singleRootFiles)
+
+	singleConfig := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+		ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{"tsconfig.json"}},
+	}}}
+	singlePlan, err := target.Resolve(withGitPolicyForTest(target.Request{
+		Config:          singleConfig,
+		ConfigDirectory: singleRootDir,
+		FS:              fsys,
+		Files:           rslintconfig.ResolveFileIdentities(selectedPaths, fsys),
+	}))
+	if err != nil {
+		t.Fatalf("singleRoot target.Resolve: %v", err)
+	}
+	singleResolver := configLint.NewResolver(configLint.ResolverOptions{
+		ConfigsByOwner:       map[string]rslintconfig.RslintConfig{singleRootDir: singleConfig},
+		DefaultRootDirectory: singleRootDir,
+		FS:                   fsys,
+		PathSpaces:           singlePlan.PathSpaces(),
+		Catalog:              rules.All(),
+	})
+	singlePolicies, err := singleResolver.ProjectPolicies(singlePlan.Files, false)
+	if err != nil {
+		t.Fatalf("singleRoot ProjectPolicies: %v", err)
+	}
+	countingFS := &targetPlanRealpathCountingFS{FS: fsys, calls: make(map[string]int)}
+	singleSession := NewSession(countingFS)
+	singleSet, err := singleSession.BuildProjects(ProjectBuildRequest{
+		Configs:  map[string]rslintconfig.RslintConfig{singleRootDir: singleConfig},
+		Targets:  singlePlan,
+		Policies: singlePolicies,
+		Scope:    ActiveOwners,
+		OneShot:  true,
+	})
+	if err != nil {
+		t.Fatalf("singleRoot BuildProjects: %v", err)
+	}
+	if len(singleSet.Programs()) != 1 {
+		t.Fatalf("len(singleSet.Programs()) = %d, want 1", len(singleSet.Programs()))
+	}
+	if got := singleSet.Programs()[0].ConfiguredCheckerCount(); got != 1 {
+		t.Fatalf("single-root BuildProjects ConfiguredCheckerCount = %d, want 1 (not inflated to 4 by 64 import-only targets)", got)
+	}
+	unselectedDepPath := tspath.ResolvePath(singleRootDir, "unselected_dep.ts")
+	if got := countingFS.callCount(unselectedDepPath); got != 0 {
+		t.Fatalf("BuildProjects probed Realpath on unselected dependency %d times, want 0", got)
+	}
 }
