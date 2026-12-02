@@ -3302,6 +3302,11 @@ function privateFnSync(v: string): void { void v; }
 function privateFnChanged(v: string): void { void v; }
 export function syncPrivateFn() { return privateFnSync; }
 export function changedPrivateFn() { return privateFnChanged; }
+export declare function token(): Secret;
+declare function syncWrittenParam(v: ReturnType<typeof token>): void;
+declare function asyncWrittenParam(v: Secret): void;
+export declare function syncWritten(): typeof syncWrittenParam;
+export declare function changedWritten(): typeof asyncWrittenParam;
 `,
 		})
 		rule_tester.RunRuleTester(
@@ -3313,6 +3318,24 @@ export function changedPrivateFn() { return privateFnChanged; }
 			[]rule_tester.InvalidTestCase{
 				{
 					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pick>;\ndeclare function test(n: string, cb: () => void): typeof api.visible;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.changedWritten>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof api.syncWritten>;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "declare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Registry.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Registry.sync>;\nfunction choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }\nexport namespace Registry {\n  const visible = (v: string): void => { void v; };\n  /** @internal */\n  const hidden = (v: string): void => { void v; };\n  export function sync() { return visible; }\n  /** @internal */\n  export function changed() { return hidden; }\n  export const receipt = choose();\n}",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "declare function test(n: string, cb: () => Promise<void>): ReturnType<typeof Registry.changed>;\ndeclare function test(n: string, cb: () => void): ReturnType<typeof Registry.sync>;\nfunction choose() { return test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); }\nexport namespace Registry {\n  const visible = (v: string): void => { void v; };\n  const hidden = (v: string): void => { void v; };\n  export function sync() { return visible; }\n  export function changed() { return hidden; }\n  export const receipt = choose();\n}",
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
 					},
@@ -4232,6 +4255,24 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `import { expect, test } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } } declare module '@app/settings' { namespace Tools { const Fixtures: number } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-reexported-namespace-data-only-augmentation-shadows-private-interface.ts",
+			code:         `import { expect, test } from '@jest/globals'; export { Global as Tools } from '@jest/types'; interface Fixtures { port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } } declare module './case.test.js' { namespace Tools { interface Fixtures { readonly note?: string } } } const id: string = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-sibling-namespace-type-alias-keeps-private-interface.ts",
+			code:         `import { expect, test } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } namespace Tools { type Fixtures = { readonly toolName: string } } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-sibling-namespace-risky-type-alias-shadows-private-interface.ts",
+			code:         `import { expect, test } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } namespace Tools { type Fixtures = { test(n: string, cb: () => Promise<void>): number; test(n: string, cb: () => void): string } } } const id: string = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
 		},
 		{
 			name:         "jest-source-only-script-ambient-module-nested-global-jest-it.ts",
@@ -5188,5 +5229,120 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 		if len(d.Fixes()) == 0 {
 			t.Fatalf("jest-nested-blocks-return-annotation-1024x1024 diagnostic %d had no fix; expected autofix", i)
 		}
+	}
+
+	// Typed scaling: 512 reopened `export namespace Cases` blocks calling a
+	// shared 512-overload runner must reuse a single cached overload index
+	// rather than rebuilding it once per namespace block.
+	var reopenedNSRegs strings.Builder
+	for i := range 512 {
+		fmt.Fprintf(&reopenedNSRegs, "declare function test(title: 'row%d', cb: () => Promise<void>): number;\n", i)
+	}
+	reopenedNSRegs.WriteString("declare function test(title: 'row0', cb: () => void): number;\n")
+	for i := range 512 {
+		fmt.Fprintf(&reopenedNSRegs, "export namespace Cases {\n  export const receipt%d = test('row0', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n}\n", i, i, i)
+	}
+	reopenedNSProgram, reopenedNSFile, err := helper.CreateTestProgram(reopenedNSRegs.String(), "jest-reopened-namespace-overloads-512x512.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-reopened-namespace-overloads-512x512: CreateTestProgram: %v", err)
+	}
+	reopenedNSLintProg := lintprogram.NewFromCompiler(reopenedNSProgram)
+	reopenedNSRules := func(*ast.SourceFile) []rule.ConfiguredRule {
+		return []rule.ConfiguredRule{{
+			Name:     valid_expect.ValidExpectRule.Name,
+			Severity: rule.SeverityError,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				return valid_expect.ValidExpectRule.Run(ctx, nil)
+			},
+		}}
+	}
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         reopenedNSLintProg,
+		File:            reopenedNSFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: reopenedNSRules,
+		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
+	})
+	var reopenedNSDiags []rule.RuleDiagnostic
+	reopenedNSStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:         reopenedNSLintProg,
+		File:            reopenedNSFile.FileName(),
+		HasTypeInfo:     true,
+		GetRulesForFile: reopenedNSRules,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				reopenedNSDiags = append(reopenedNSDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(reopenedNSStart); elapsed > 100*time.Millisecond {
+		t.Fatalf("jest-reopened-namespace-overloads-512x512 took %v; expected shared overload table under 100ms", elapsed)
+	}
+	if len(reopenedNSDiags) != 512 {
+		t.Fatalf("jest-reopened-namespace-overloads-512x512 reported %d diagnostics; want 512", len(reopenedNSDiags))
+	}
+	for i, d := range reopenedNSDiags {
+		if len(d.Fixes()) == 0 {
+			t.Fatalf("jest-reopened-namespace-overloads-512x512 diagnostic %d had no fix; expected autofix", i)
+		}
+	}
+
+	// Source-only scaling: 2,048 legal redeclarations of `declare var field: 'metadata'`
+	// paired with 2,048 module-augmentation interfaces declaring `[field]: string`
+	// must not eagerly scan unrelated ambient interfaces or re-walk `field`'s
+	// declarations for every computed member.
+	var computedKeyRepeated strings.Builder
+	computedKeyRepeated.WriteString("import { expect } from '@jest/globals';\n")
+	computedKeyRepeated.WriteString("interface LocalEnv { readonly port: number }\n")
+	for range 2048 {
+		computedKeyRepeated.WriteString("declare var field: 'metadata';\n")
+	}
+	computedKeyRepeated.WriteString("declare module '@app/meta' {\n")
+	for i := range 2048 {
+		fmt.Fprintf(&computedKeyRepeated, "  interface Entry%d { [field]: string }\n", i)
+	}
+	computedKeyRepeated.WriteString("}\n")
+	computedKeyRepeated.WriteString("declare global {\n  interface Window extends LocalEnv {}\n}\n")
+	computedKeyRepeated.WriteString("window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
+	computedKeyFile := tspath.ResolvePath(root.Dir, "jest-source-only-computed-key-repeated-2048x2048.ts")
+	computedKeyFS := utils.NewOverlayVFS(root.FS, map[string]string{computedKeyFile: computedKeyRepeated.String()})
+	computedKeyHost := utils.CreateCompilerHost(root.Dir, computedKeyFS)
+	computedKeyProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{computedKeyFile},
+		Host:            computedKeyHost,
+		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
+	})
+	if err != nil {
+		t.Fatalf("jest-source-only-computed-key-repeated-2048x2048: NewFromRoots: %v", err)
+	}
+	var computedKeyDiags []rule.RuleDiagnostic
+	computedKeyStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     computedKeyProg,
+		File:        computedKeyFile,
+		HasTypeInfo: false,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     valid_expect.ValidExpectRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return valid_expect.ValidExpectRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				computedKeyDiags = append(computedKeyDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(computedKeyStart); elapsed > 100*time.Millisecond {
+		t.Fatalf("jest-source-only-computed-key-repeated-2048x2048 took %v; expected lazy/memoized computed-key check under 100ms", elapsed)
+	}
+	if len(computedKeyDiags) != 1 || len(computedKeyDiags[0].Fixes()) == 0 {
+		t.Fatalf("jest-source-only-computed-key-repeated-2048x2048 expected 1 fixable diagnostic, got %d diagnostics", len(computedKeyDiags))
 	}
 }
