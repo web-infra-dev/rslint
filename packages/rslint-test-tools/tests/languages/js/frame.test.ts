@@ -7,8 +7,14 @@ import {
   decodeFrame,
   FrameCancelled,
 } from '../../../../rslint/src/languages/js/frame.js';
-import { FRAME_SCHEMAS } from '../../../../rslint/src/languages/js/frame-schema.js';
-import { VISITOR_KEYS } from '../../../../rslint/src/languages/js/visitor-keys.js';
+import {
+  FRAME_FALLBACK_CHILD_KEYS,
+  FRAME_SCHEMAS,
+} from '../../../../rslint/src/languages/js/frame-schema.js';
+import {
+  getVisitorKeys,
+  VISITOR_KEYS,
+} from '../../../../rslint/src/languages/js/visitor-keys.js';
 import { lintFile as lintFrame } from '../../../../rslint/src/eslint-plugin/linter/ecma-language-plugin.js';
 import { projectFrame, projectSyntax } from './project-frame.js';
 
@@ -228,7 +234,9 @@ describe('frame decoder — derives loc', () => {
 });
 
 // Compare all rule-visible child structure, ranges and scalar values with the
-// canonical TypeScript ESTree contract. Deprecated parser aliases are excluded.
+// canonical TypeScript ESTree contract. Deprecated parser aliases are excluded,
+// as is TypeScript's internal `id` counter that upstream's generic deeplyCopy
+// conversion copies onto node types without canonical visitor keys.
 function canonical(value: unknown): unknown {
   if (value == null) return null;
   if (value instanceof RegExp) return String(value);
@@ -241,12 +249,14 @@ function canonical(value: unknown): unknown {
   const fields = type
     ? FRAME_SCHEMAS.find(([name]) => name === type)?.[1]
     : undefined;
+  const fallback = type !== undefined && type in FRAME_FALLBACK_CHILD_KEYS;
   const descriptors = Object.getOwnPropertyDescriptors(node);
   const publicFields = Object.keys(node).filter(
     (key) =>
       !descriptors[key].get &&
       descriptors[key].value !== undefined &&
-      !['parent', 'start', 'end', 'loc', 'tokens', 'comments'].includes(key),
+      !['parent', 'start', 'end', 'loc', 'tokens', 'comments'].includes(key) &&
+      !(fallback && key === 'id'),
   );
   for (const key of fields
     ? new Set(['type', 'range', ...fields, ...publicFields])
@@ -257,6 +267,33 @@ function canonical(value: unknown): unknown {
   if (type === 'Literal' && node.regex) result.regex = canonical(node.regex);
   if (type === 'TemplateElement') result.value = canonical(node.value);
   return result;
+}
+
+function projectedChildKeys(type: string): readonly string[] {
+  return VISITOR_KEYS[type] ?? FRAME_FALLBACK_CHILD_KEYS[type];
+}
+
+// Upstream visitor keys, or the frame fallback for types that upstream builds
+// with deeplyCopy. That fallback must list exactly the node-valued keys that
+// ESLint's getKeys fallback finds on the upstream node.
+function referenceChildKeys(reference: ESTreeNode): readonly string[] {
+  const keys = upstreamVisitorKeys[reference.type];
+  if (keys) return keys;
+  const fallback = FRAME_FALLBACK_CHILD_KEYS[reference.type];
+  if (!fallback)
+    throw new Error(`missing upstream visitor keys: ${reference.type}`);
+  const record = reference as unknown as Record<string, unknown>;
+  const isNode = (value: unknown): boolean =>
+    value != null &&
+    typeof value === 'object' &&
+    typeof (value as { type?: unknown }).type === 'string';
+  expect(
+    getVisitorKeys(record).filter((key) => {
+      const value = record[key];
+      return Array.isArray(value) ? value.some(isNode) : isNode(value);
+    }),
+  ).toEqual(fallback);
+  return fallback;
 }
 
 describe('Go projection matches canonical ESTree', () => {
@@ -295,7 +332,7 @@ describe('Go projection matches canonical ESTree', () => {
       const stack = [actual];
       while (stack.length) {
         const node = stack.pop()! as ESTreeNode & Record<string, unknown>;
-        for (const key of VISITOR_KEYS[node.type]) {
+        for (const key of projectedChildKeys(node.type)) {
           const value = node[key];
           for (const child of Array.isArray(value) ? value : [value]) {
             if (child == null) continue;
@@ -313,9 +350,7 @@ describe('systematic AST conformance', () => {
     const types = new Set<string>();
     const visit = (node: ESTreeNode): void => {
       types.add(node.type);
-      const keys = upstreamVisitorKeys[node.type];
-      if (!keys) throw new Error(`missing upstream visitor keys: ${node.type}`);
-      for (const key of keys) {
+      for (const key of referenceChildKeys(node)) {
         const value = node[key];
         for (const child of Array.isArray(value) ? value : [value]) {
           if (child != null) visit(child as ESTreeNode);
@@ -339,10 +374,10 @@ describe('systematic AST conformance', () => {
     const visit = (node: ESTreeNode, reference: ESTreeNode): void => {
       expect(node.type).toBe(reference.type);
       expect(node.loc).toEqual(reference.loc);
-      const keys = upstreamVisitorKeys[reference.type];
-      if (!keys)
-        throw new Error(`missing upstream visitor keys: ${reference.type}`);
-      expect([...VISITOR_KEYS[node.type]].sort()).toEqual([...keys].sort());
+      const keys = referenceChildKeys(reference);
+      expect([...projectedChildKeys(node.type)].sort()).toEqual(
+        [...keys].sort(),
+      );
       for (const key of keys) {
         const children = node[key];
         const expectedChildren = reference[key];
@@ -806,7 +841,7 @@ describe('decoded data ownership', () => {
     expect(decoded.comments[0].value).toBe(' hi');
   });
 
-  test('handles import(null), parenthesized import() literals, strict non-literal import(), JS JSDoc skips, and TS vs JS template raw', () => {
+  test('handles import(null), parenthesized import() literals, non-literal import() tokens, JS JSDoc skips, and TS vs JS template raw', () => {
     const tsDecoded = projectSyntax(
       'file.ts',
       'type D = import(null); type P = import(("./m")).Foo; type PN = import((null)).Foo; type PO = import(("./m"), { with: { type: "json" } }).Foo;',
@@ -824,26 +859,48 @@ describe('decoded data ownership', () => {
     expect((importPO.source as ESTreeNode).value).toBe('./m');
     expect((importPO.options as ESTreeNode).type).toBe('ObjectExpression');
 
-    // Strict wire mode rejects non-LiteralType import() arguments and malformed
-    // empty options instead of corrupting token streams or emitting inverted spans.
-    expect(() =>
-      projectFrame('file.ts', "type Name = 'pkg'; type T = import(Name);"),
-    ).toThrow();
-    expect(() =>
-      projectFrame(
-        'file.ts',
-        "type Name = 'pkg'; type T = import((Name)).Foo;",
+    // A non-literal import() argument stays behind upstream's deprecated,
+    // non-visited `argument` getter; its tokens still classify like upstream.
+    for (const text of [
+      "type Name = 'pkg'; type T = import(Name);",
+      "type Name = 'pkg'; type T = import((Name)).Foo;",
+      'type T = import(`a${string}b`); const after = 1; // comment',
+      'type T = import((`a${string}b`)).Foo;',
+    ]) {
+      const decoded = projectSyntax('file.ts', text);
+      const importType = (decoded.ast.body as ESTreeNode[])
+        .map((statement) => statement.typeAnnotation as ESTreeNode | undefined)
+        .find((annotation) => annotation?.type === 'TSImportType')!;
+      expect(importType.source).toBeUndefined();
+      expect('argument' in importType).toBe(false);
+      const upstream = parseUpstream(text, {
+        filePath: 'file.ts',
+        range: true,
+        tokens: true,
+      });
+      expect(
+        [...decoded.tokenStarts].map((start, index) => [
+          start,
+          decoded.tokenEnds[index],
+        ]),
+      ).toEqual(upstream.tokens!.map((token) => token.range));
+    }
+    // Split JSDoc operators (`*=` -> `*` + `=`, prefix `??` -> `?` + `?`)
+    // along the AST boundary so every token aligns with its node.
+    const allInit = projectSyntax('file.ts', 'function f(x: *=1) {}');
+    expect(
+      [...allInit.tokenStarts].map((start, index) =>
+        'function f(x: *=1) {}'.slice(start, allInit.tokenEnds[index]),
       ),
-    ).toThrow();
-    expect(() =>
-      projectFrame(
-        'file.ts',
-        'type T = import(`a${string}b`); const after = 1; // comment',
+    ).toEqual(['function', 'f', '(', 'x', ':', '*', '=', '1', ')', '{', '}']);
+    const doubleNullable = projectSyntax('file.ts', 'type T = ??number;');
+    expect(
+      [...doubleNullable.tokenStarts].map((start, index) =>
+        'type T = ??number;'.slice(start, doubleNullable.tokenEnds[index]),
       ),
-    ).toThrow();
-    expect(() =>
-      projectFrame('file.ts', 'type T = import((`a${string}b`)).Foo;'),
-    ).toThrow();
+    ).toEqual(['type', 'T', '=', '?', '?', 'number', ';']);
+
+    // Malformed empty options remain strict instead of emitting inverted spans.
     expect(() =>
       projectFrame('file.ts', 'type T = import(("./m"), { });'),
     ).toThrow();

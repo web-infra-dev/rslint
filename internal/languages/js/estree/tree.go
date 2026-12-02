@@ -624,6 +624,7 @@ var triggerKindsTable = [schemaCount][]ast.Kind{
 	typeTSAbstractAccessorProperty:      {ast.KindPropertyDeclaration},
 	typeTSInstantiationExpression:       {ast.KindExpressionWithTypeArguments},
 	typeTSNamespaceExportDeclaration:    {ast.KindNamespaceExportDeclaration},
+	typeTSImportKeyword:                 {ast.KindImportKeyword},
 }
 
 // TriggerKinds returns a copy of the tsgo ast.Kind values that can produce a

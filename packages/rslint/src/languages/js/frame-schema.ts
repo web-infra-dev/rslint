@@ -403,4 +403,24 @@ export const FRAME_SCHEMAS: ReadonlyArray<
   ['TSInstantiationExpression', ['expression', 'typeArguments']],
   ['TSNamespaceExportDeclaration', ['id']],
   ['TSNullKeyword', []],
+  ['TSImportKeyword', []],
+  ['TSJSDocAllType', []],
+  ['TSJSDocNullableType', ['typeAnnotation', 'postfix']],
+  ['TSJSDocNonNullableType', ['typeAnnotation', 'postfix']],
 ];
+
+/**
+ * Child fields for frame types that `@typescript-eslint/typescript-estree`
+ * builds with its generic `deeplyCopy` conversion. They have no canonical
+ * visitor keys; ESLint reaches the same children through the
+ * `eslint-visitor-keys` `getKeys` fallback. Only frame decoding uses this
+ * table; `SourceCode#visitorKeys` stays identical to upstream.
+ */
+export const FRAME_FALLBACK_CHILD_KEYS: Readonly<
+  Record<string, readonly string[]>
+> = {
+  TSImportKeyword: [],
+  TSJSDocAllType: [],
+  TSJSDocNullableType: ['typeAnnotation'],
+  TSJSDocNonNullableType: ['typeAnnotation'],
+};

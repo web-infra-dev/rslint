@@ -510,6 +510,31 @@ add('schema coverage', [
   'type Builtin = intrinsic; abstract class C { abstract field: T; }',
 ]);
 
+// tsgo also parses JSDoc type operators and `import<T>` in ordinary
+// TypeScript source; upstream names them after the syntax kind. A non-literal
+// import() argument stays behind upstream's deprecated `argument` getter, but
+// its tokens remain in the stream. Prefix `?`/`!` operands bind differently in
+// tsgo and TypeScript 6 (`?A | B`, `!A[]`), so the corpus uses operands both
+// parsers delimit identically.
+add('source-authored type syntax', [
+  'type T = ?number;',
+  'type T = number?;',
+  'type T = !number;',
+  'type T = number!;',
+  'type T = *;',
+  'type T = ?number[]; type U = [?string, number!]; type V = A<?string, *>;',
+  'type T = Array<?string> | { key: !number }[];',
+  'let x: ?string = null; function f(a: !number, b?: *): ?T<*> { return a; }',
+  'type T = /* lead */ ?number; type U = /* lead */ number?;',
+  '// 😀\ntype T = number?; type U = ?中;',
+  'const f = import<T>; const g = import<`a${string}`>;',
+  'const p = import<`a${string}b`>("m"); const after = `c`;',
+  'type T = import(Name);',
+  'type T = import(A.B); type U = import(null);',
+  'type T = import((Name)).Foo<string>; type U = typeof import(`a${string}b`).X; const after = `c`;',
+  'type T = import(`a${A}m${B}z`, { with: { "resolution-mode": "import" } }).X; const r = /`/;',
+]);
+
 add('parenthesized generics', [
   'const value = (fn<T>)(argument);',
   'const value = (fn<T>)?.(argument);',

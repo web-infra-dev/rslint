@@ -6,14 +6,26 @@ import {
   VISITOR_KEYS,
   getVisitorKeys,
 } from '../../../src/languages/js/visitor-keys.js';
-import { FRAME_SCHEMAS } from '../../../src/languages/js/frame-schema.js';
+import {
+  FRAME_FALLBACK_CHILD_KEYS,
+  FRAME_SCHEMAS,
+} from '../../../src/languages/js/frame-schema.js';
 
 describe('canonical visitor keys', () => {
   test('every frame type has all canonical child fields', () => {
     for (const [type, fields] of FRAME_SCHEMAS) {
-      expect(VISITOR_KEYS[type], type).toBeDefined();
-      for (const key of VISITOR_KEYS[type])
-        expect(fields, `${type}.${key}`).toContain(key);
+      // Types that upstream builds with deeplyCopy have no canonical keys;
+      // decoding uses the frame fallback while rules keep ESLint's getKeys.
+      const keys = VISITOR_KEYS[type] ?? FRAME_FALLBACK_CHILD_KEYS[type];
+      expect(keys, type).toBeDefined();
+      for (const key of keys) expect(fields, `${type}.${key}`).toContain(key);
+    }
+    for (const type of Object.keys(FRAME_FALLBACK_CHILD_KEYS)) {
+      expect(VISITOR_KEYS[type], type).toBeUndefined();
+      expect(
+        FRAME_SCHEMAS.some(([name]) => name === type),
+        type,
+      ).toBe(true);
     }
   });
 

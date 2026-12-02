@@ -571,7 +571,12 @@ func (p *estreeProjector) accessibility(node *ast.Node) uint32 {
 }
 
 func (p *estreeProjector) typeAnnotation(node *ast.Node) uint32 {
-	if node == nil || isJSDocCommentSyntax(node) || p.isJS {
+	if node == nil || isJSDocCommentSyntax(node) {
+		return undefinedValue()
+	}
+	if p.isJS {
+		// Espree has no type positions, but their tokens stay in the stream.
+		p.recordOmittedTokenCovers(node)
 		return undefinedValue()
 	}
 	typeID := p.convert(node, false)
@@ -594,7 +599,13 @@ func (p *estreeProjector) typeAnnotation(node *ast.Node) uint32 {
 }
 
 func (p *estreeProjector) typeParameters(list *ast.NodeList, declaration bool) uint32 {
-	if list == nil || p.isJS || (len(list.Nodes) > 0 && isJSDocCommentSyntax(list.Nodes[0])) {
+	if list == nil || (len(list.Nodes) > 0 && isJSDocCommentSyntax(list.Nodes[0])) {
+		return undefinedValue()
+	}
+	if p.isJS {
+		for _, typeNode := range list.Nodes {
+			p.recordOmittedTokenCovers(typeNode)
+		}
 		return undefinedValue()
 	}
 	typeID := typeTSTypeParameterInstantiation
@@ -622,7 +633,11 @@ func (p *estreeProjector) typeParameters(list *ast.NodeList, declaration bool) u
 
 func (p *estreeProjector) identifierWithAnnotation(name, typeNode *ast.Node) uint32 {
 	id := p.convert(name, true)
-	if typeNode == nil || id == 0 || p.isJS || isJSDocCommentSyntax(typeNode) {
+	if typeNode == nil || id == 0 || isJSDocCommentSyntax(typeNode) {
+		return id
+	}
+	if p.isJS {
+		p.recordOmittedTokenCovers(typeNode)
 		return id
 	}
 	record := p.nodes[id-1]

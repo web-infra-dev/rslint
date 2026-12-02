@@ -36,6 +36,31 @@ func (p *estreeProjector) recordTokenCover(node *ast.Node, jsxName bool) {
 	}
 }
 
+// recordOmittedTokenCovers records token covers for a syntax subtree that the
+// projection deliberately leaves out of the ESTree. Upstream derives tokens
+// from the TypeScript syntax rather than from ESTree nodes, so an omitted
+// subtree must still classify its tokens; without covers, a template literal
+// type would be scanned again as a closing brace followed by unrelated tokens.
+// No ESTree records are created. Covers use the non-JSX-name context: callers
+// omit type positions, where JSX cannot occur, and extra import() arguments,
+// which upstream's parser rejects.
+func (p *estreeProjector) recordOmittedTokenCovers(node *ast.Node) {
+	if !p.needTokens || node == nil {
+		return
+	}
+	var visit ast.Visitor
+	visit = func(child *ast.Node) bool {
+		if isJSDocCommentSyntax(child) {
+			return false
+		}
+		p.check()
+		p.recordTokenCover(child, false)
+		child.ForEachChild(visit)
+		return false
+	}
+	visit(node)
+}
+
 func scanTokensAndCommentsInto(
 	ctx context.Context,
 	scan *scanner.Scanner,
@@ -134,6 +159,27 @@ func (p *estreeProjector) coverForNode(node *ast.Node, jsxName bool) (tokenCover
 		ast.KindGreaterThanGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanEqualsToken,
 		ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
 		start = p.tokenStart(node)
+		cover.typeCode = tokenPunctuator
+	case ast.KindJSDocAllType:
+		// tsgo splits `*=` in a type position into `*` followed by `=`.
+		start = p.tokenStart(node)
+		if start < 0 || start >= node.End() || p.text[start] != '*' {
+			return tokenCover{}, 0, false
+		}
+		cover.kind = ast.KindAsteriskToken
+		cover.end = uint32(start + 1)
+		cover.typeCode = tokenPunctuator
+	case ast.KindJSDocNullableType:
+		// tsgo splits prefix `??` in a type position into two `?` tokens.
+		if operand := node.Type(); operand != nil && operand.Pos() == node.Pos() {
+			return tokenCover{}, 0, false
+		}
+		start = p.tokenStart(node)
+		if start < 0 || start >= node.End() || p.text[start] != '?' {
+			return tokenCover{}, 0, false
+		}
+		cover.kind = ast.KindQuestionToken
+		cover.end = uint32(start + 1)
 		cover.typeCode = tokenPunctuator
 	case ast.KindIdentifier:
 		start = p.tokenStart(node)

@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestWithTreeBasicsRangesAndCleanup(t *testing.T) {
@@ -105,9 +106,10 @@ func TestWithTreePanicAndErrorCleanup(t *testing.T) {
 		t.Fatal("expected error for invalid sourceType")
 	}
 
-	// Resilient treeMode: unsupported or invalid-type constructs (JSDoc types,
-	// import(Name), malformed literals/headers) must degrade locally rather than
-	// aborting the file and silencing diagnostics on later statements.
+	// Resilient treeMode: unsupported or invalid-type constructs (JSDoc types the
+	// native walker skips, import(null), malformed literals/headers) must
+	// degrade locally rather than aborting the file and silencing diagnostics on
+	// later statements.
 	sourceField, _ := FieldIDByName("source")
 	for _, tc := range []struct {
 		name      string
@@ -195,18 +197,13 @@ func TestWithTreePanicAndErrorCleanup(t *testing.T) {
 		}
 	}
 
-	// Wire-mode Build() remains strict on unsupported/malformed syntax and non-LiteralType import().
+	// Wire-mode Build() remains strict on malformed syntax.
 	for _, tc := range []struct {
 		name string
 		code string
 	}{
-		{"/wire_jsdoc_nullable.ts", "type T = ?number;"},
 		{"/wire_leading_zero_bigint.ts", "const x = 0_10n;"},
 		{"/wire_bad_bigint.ts", "const x = 0xn;"},
-		{"/wire_import_name.ts", "type Name = 'pkg'; type T = import(Name);"},
-		{"/wire_import_paren_name.ts", "type Name = 'pkg'; type T = import((Name)).Foo;"},
-		{"/wire_import_template.ts", "type T = import(`a${string}b`); const after = 1; // comment"},
-		{"/wire_import_paren_template.ts", "type T = import((`a${string}b`)).Foo; const after = 1;"},
 		{"/wire_import_empty_opts.ts", `type T = import(("./m"), { });`},
 		{"/wire_import_comma_opts.ts", `type T = import("./m", { , });`},
 		{"/wire_import_colon_opts.ts", `type T = import("./m", { : { type: "json" } });`},
@@ -303,30 +300,36 @@ func TestWithTreePanicAndErrorCleanup(t *testing.T) {
 		t.Fatalf("WithTree(jsdoc_directive.js) failed: %v", err)
 	}
 
-	// Degraded type annotation must not stretch Identifier.end past the identifier token.
+	// An omitted (JavaScript) or degraded (tree-mode JSDoc type) annotation must
+	// not stretch Identifier.end past the identifier token.
 	varAnnCode := "let x: ?number;"
-	if err := builder.WithTree(source("/degraded_ann.ts", varAnnCode), TreeOptions{SourceType: "module"}, func(tree *Tree) {
-		found := false
-		var walk func(NodeID)
-		walk = func(id NodeID) {
-			if tree.Type(id) == typeIdentifier && tree.Field(id, nameField).Str == "x" {
-				r := tree.Range(id)
-				if got := varAnnCode[r.Pos():r.End()]; got != "x" {
-					t.Fatalf("degraded annotation stretched Identifier range to %q, want %q", got, "x")
+	for _, tc := range []struct{ path, want string }{
+		{"/omitted_ann.js", "x"},
+		{"/degraded_ann.ts", "x"},
+	} {
+		if err := builder.WithTree(source(tc.path, varAnnCode), TreeOptions{SourceType: "module"}, func(tree *Tree) {
+			found := false
+			var walk func(NodeID)
+			walk = func(id NodeID) {
+				if tree.Type(id) == typeIdentifier && tree.Field(id, nameField).Str == "x" {
+					r := tree.Range(id)
+					if got := varAnnCode[r.Pos():r.End()]; got != tc.want {
+						t.Fatalf("%s: Identifier range = %q, want %q", tc.path, got, tc.want)
+					}
+					found = true
 				}
-				found = true
+				tree.ForEachChild(id, func(child NodeID) bool {
+					walk(child)
+					return false
+				})
 			}
-			tree.ForEachChild(id, func(child NodeID) bool {
-				walk(child)
-				return false
-			})
+			walk(tree.Root())
+			if !found {
+				t.Fatalf("%s: expected Identifier x", tc.path)
+			}
+		}); err != nil {
+			t.Fatalf("WithTree(%s) failed: %v", tc.path, err)
 		}
-		walk(tree.Root())
-		if !found {
-			t.Fatal("expected Identifier x")
-		}
-	}); err != nil {
-		t.Fatalf("WithTree(degraded_ann.ts) failed: %v", err)
 	}
 
 	// Panic inside fn must NOT be swallowed by WithTree, and must still clear strings.
@@ -758,6 +761,7 @@ func TestTriggerKindsSoundness(t *testing.T) {
 			type Fn = (x: unknown) => x is string;
 			type Ctor = abstract new (x: number) => object;
 			type Imp = import('pkg', { with: { 'resolution-mode': 'import' } }).X<string>;
+			const importInstance = import<string>;
 			const a = v as unknown as string;
 			const b = v!;
 			const c = v satisfies unknown;
@@ -768,6 +772,9 @@ func TestTriggerKindsSoundness(t *testing.T) {
 			import Eq = require('eq');
 			export = Eq;
 			export as namespace GlobalNS;
+		`,
+		"/jsdoc_types.ts": `
+			type JSDocTypes = ?number | number! | *;
 		`,
 		"/jsx.tsx": `
 			const el = <A.B ns:attr="v" {...spread}>text<>{val}{/* c */}</><self /></A.B>;
@@ -780,6 +787,13 @@ func TestTriggerKindsSoundness(t *testing.T) {
 		visitedKinds := make(map[ast.Kind]bool)
 		var visit func(*ast.Node) bool
 		visit = func(node *ast.Node) bool {
+			if expression := utils.JSDocTypeCastExpression(node); expression != nil {
+				visit(expression)
+				return false
+			}
+			if utils.IsJSDocSyntaxNode(node) {
+				return false
+			}
 			visitedKinds[node.Kind] = true
 			node.ForEachChild(visit)
 			return false
@@ -835,6 +849,14 @@ process.stdout.write(JSON.stringify(require(vkPath).visitorKeys));
 	}
 	for id := range schemas {
 		want, ok := upstream[schemas[id].name]
+		if usesFallbackVisitorKeys(TypeID(id)) {
+			// Upstream builds these with deeplyCopy; ESLint's getKeys fallback
+			// reaches exactly the schema fields that hold child nodes.
+			if ok {
+				t.Errorf("%s now has upstream visitor keys %v; drop the fallback", schemas[id].name, want)
+			}
+			continue
+		}
 		if !ok {
 			t.Fatalf("missing upstream visitor keys for %s", schemas[id].name)
 		}

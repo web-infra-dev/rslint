@@ -48,6 +48,12 @@ func (p *estreeProjector) convertNode(node *ast.Node, pattern bool) uint32 {
 	}
 	p.check()
 	if expression := utils.JSDocTypeCastExpression(node); expression != nil {
+		// A JavaScript cast wrapper is dropped with its type. Comment-derived
+		// types carry JSDoc flags and are skipped; a source-authored JSDoc type
+		// after `as`/`satisfies` still owns tokens in the stream.
+		if node.Kind == ast.KindAsExpression || node.Kind == ast.KindSatisfiesExpression {
+			p.recordOmittedTokenCovers(node.Type())
+		}
 		return p.convert(expression, pattern)
 	}
 	if isJSDocCommentSyntax(node) {
@@ -629,6 +635,20 @@ func (p *estreeProjector) convertNode(node *ast.Node, pattern bool) uint32 {
 			boolValue(n.AssertsModifier != nil), nodeValue(p.convert(n.ParameterName, false)), annotation)
 	case ast.KindImportType:
 		return p.convertImportType(node)
+	case ast.KindImportKeyword:
+		// `import<T>` instantiates the dynamic-import keyword itself.
+		return p.addNode(typeTSImportKeyword, node)
+	case ast.KindJSDocAllType, ast.KindJSDocNullableType, ast.KindJSDocNonNullableType:
+		if p.treeMode {
+			// The native linter walker skips every JSDoc kind, including these
+			// source-authored ones, so selector triggers can never observe them.
+			// Keep the native-rule tree consistent with that walk.
+			return 0
+		}
+		if node.Kind == ast.KindJSDocAllType {
+			return p.addNode(typeTSJSDocAllType, node)
+		}
+		return p.convertJSDocModifierType(node)
 	case ast.KindTemplateLiteralType:
 		return p.convertTemplateLiteralType(node)
 	case ast.KindTemplateLiteralTypeSpan, ast.KindOmittedExpression:
@@ -1111,6 +1131,16 @@ func (p *estreeProjector) convertCall(node *ast.Node) uint32 {
 		}
 		if len(arguments) > 1 {
 			options = p.convert(arguments[1], false)
+		}
+		// ImportExpression has no typeArguments field; upstream drops them too.
+		if n.TypeArguments != nil {
+			for _, typeArgument := range n.TypeArguments.Nodes {
+				p.recordOmittedTokenCovers(typeArgument)
+			}
+		}
+		// Upstream's parser rejects extra arguments; keep their tokens intact.
+		for _, extra := range arguments[min(len(arguments), 2):] {
+			p.recordOmittedTokenCovers(extra)
 		}
 		return p.addNode(typeImportExpression, node, nodeValue(source), nodeValue(options))
 	}
@@ -1655,14 +1685,35 @@ func (p *estreeProjector) convertTemplateLiteralType(node *ast.Node) uint32 {
 	return p.addNode(typeTSTemplateLiteralType, node, p.listValue(quasis), p.listValue(types))
 }
 
+// convertJSDocModifierType projects source-authored `?T`, `T?`, `!T` and `T!`.
+// tsgo also parses these JSDoc kinds in ordinary TypeScript type positions;
+// syntax synthesized from comments was already skipped by isJSDocCommentSyntax.
+// Upstream's generic conversion wraps the operand in a TSTypeAnnotation whose
+// range starts one code unit before the operand's full start, which is what
+// typeAnnotation already produces outside function types. The operand is the
+// one tsgo parsed: a prefix operator binds a type operator or postfix type,
+// whereas TypeScript 6 takes a whole type after `?` and a non-array type after
+// `!`, so compositions such as `?A | B` and `!A[]` nest differently upstream.
+func (p *estreeProjector) convertJSDocModifierType(node *ast.Node) uint32 {
+	typeID := typeTSJSDocNullableType
+	if node.Kind == ast.KindJSDocNonNullableType {
+		typeID = typeTSJSDocNonNullableType
+	}
+	operand := node.Type()
+	// A postfix form starts at its operand; tsgo applies the same test.
+	postfix := operand != nil && operand.Pos() == node.Pos()
+	return p.addNode(typeID, node, p.typeAnnotation(operand), boolValue(postfix))
+}
+
 func (p *estreeProjector) convertImportType(node *ast.Node) uint32 {
 	n := node.AsImportTypeNode()
 	// Mirror @typescript-eslint/typescript-estree: ParenthesizedType is
 	// transparent, so TSImportType.source is the inner Literal when the
 	// unwrapped Argument is a non-null LiteralType, and undefined otherwise
-	// (e.g., `import(null)`, or in treeMode `import(Name)`).
-	// Strict wire mode continues rejecting non-LiteralType arguments so omitted
-	// argument subtrees never leave uncovered template/identifier tokens behind.
+	// (e.g., `import(null)` or `import(Name)`). Upstream keeps any other argument
+	// only behind its deprecated, non-visited `argument` getter, which rslint
+	// does not expose. The argument's tokens still belong to the token stream,
+	// so record their covers without projecting the omitted subtree.
 	arg := n.Argument
 	for arg != nil && arg.Kind == ast.KindParenthesizedType {
 		arg = arg.AsParenthesizedTypeNode().Type
@@ -1672,8 +1723,8 @@ func (p *estreeProjector) convertImportType(node *ast.Node) uint32 {
 		if lit := arg.AsLiteralTypeNode().Literal; lit != nil && lit.Kind != ast.KindNullKeyword {
 			source = optionalNodeValue(p.convert(lit, false))
 		}
-	} else if !p.treeMode {
-		p.unsupported(node)
+	} else {
+		p.recordOmittedTokenCovers(arg)
 	}
 	options := uint32(0)
 	if n.Attributes != nil && n.Argument != nil {

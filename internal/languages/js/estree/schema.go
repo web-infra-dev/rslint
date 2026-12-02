@@ -194,6 +194,10 @@ const (
 	typeTSInstantiationExpression
 	typeTSNamespaceExportDeclaration
 	typeTSNullKeyword
+	typeTSImportKeyword
+	typeTSJSDocAllType
+	typeTSJSDocNullableType
+	typeTSJSDocNonNullableType
 	schemaCount
 )
 
@@ -357,6 +361,27 @@ var schemas = [...]nodeSchema{
 	typeTSInstantiationExpression:       {"TSInstantiationExpression", []string{"expression", "typeArguments"}, []string{"expression", "typeArguments"}},
 	typeTSNamespaceExportDeclaration:    {"TSNamespaceExportDeclaration", []string{"id"}, []string{"id"}},
 	typeTSNullKeyword:                   {"TSNullKeyword", []string{}, nil},
+	// @typescript-eslint/typescript-estree builds the following types with its
+	// generic deeplyCopy conversion, which names them after the TypeScript syntax
+	// kind. They have no canonical visitor keys, so ESLint traverses them with
+	// eslint-visitor-keys' getKeys fallback. Their visitorKeys list the
+	// node-valued fields that fallback reaches; TypeScript's internal bookkeeping
+	// fields (id, original, emitNode) are not part of the ESTree contract.
+	typeTSImportKeyword:        {"TSImportKeyword", []string{}, nil},
+	typeTSJSDocAllType:         {"TSJSDocAllType", []string{}, nil},
+	typeTSJSDocNullableType:    {"TSJSDocNullableType", []string{"typeAnnotation", "postfix"}, []string{"typeAnnotation"}},
+	typeTSJSDocNonNullableType: {"TSJSDocNonNullableType", []string{"typeAnnotation", "postfix"}, []string{"typeAnnotation"}},
+}
+
+// firstFallbackKeysType is the first schema without canonical
+// @typescript-eslint/visitor-keys entries. Every later schema uses the
+// ESLint getKeys fallback; earlier schemas must match the canonical keys.
+const firstFallbackKeysType = typeTSImportKeyword
+
+// usesFallbackVisitorKeys reports whether upstream defines no canonical visitor
+// keys for id, so ESLint discovers its children from the node's own keys.
+func usesFallbackVisitorKeys(id TypeID) bool {
+	return id >= firstFallbackKeysType && id < schemaCount
 }
 
 const maxFieldID = 128
