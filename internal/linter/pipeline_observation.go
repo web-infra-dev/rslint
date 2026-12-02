@@ -367,7 +367,7 @@ func executeConcurrentObservation(
 			break
 		}
 	}
-	if len(pluginTask.inputs) > 0 && reservation != nil && canDowngradeAfterNative {
+	if len(pluginTask.inputs) > 0 && reservation != nil {
 		for _, lease := range pluginTask.types {
 			lease.setSyntaxSessionHooks(
 				reservation.recordSyntaxSessionParse,
