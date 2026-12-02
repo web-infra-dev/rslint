@@ -1493,6 +1493,11 @@ declare function idle(): Promise<void>;
 export type Task = Promise<Secret>;
 export declare function idle(): Task;
 `,
+				tspath.ResolvePath(aliasRoot.Dir, "factory-fn.ts"): `interface Secret { status: string }
+declare function hidden(x: Secret): void;
+export declare function visible(x: Secret): void;
+export declare function pick(): typeof hidden;
+`,
 			})
 			rule_tester.RunRuleTester(
 				aliasRoot,
@@ -1503,6 +1508,27 @@ export declare function idle(): Task;
 				[]rule_tester.InvalidTestCase{
 					{
 						Code: "import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): R;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import { idle } from './factory';\ndeclare function test<R>(n: string, cb: () => R, value: unknown): asserts value is R;\ndeclare const value: unknown;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); }, value);\nexport const receipt = value;",
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): number;\nexport const id = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
+						Output: []string{
+							"import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): number;\nexport const id = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
+						},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "asyncMustBeAwaited"},
+						},
+					},
+					{
+						Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pick>;\ndeclare function test(n: string, cb: () => void): typeof api.visible;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
 						Errors: []rule_tester.InvalidTestCaseError{
 							{MessageId: "asyncMustBeAwaited"},
 						},

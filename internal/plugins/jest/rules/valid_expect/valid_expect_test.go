@@ -3164,7 +3164,9 @@ declare global {
 
 	// Exported generic call result whose inferred `R` is an exported alias to
 	// `Promise<Secret>` (`Task`) must not degrade to `Promise<Secret>` (TS4023)
-	// when the call result is observed/exported; discarded calls still autofix.
+	// when `R` escapes via the call's return type or an assertion predicate
+	// (`asserts value is R`), whereas discarded calls and calls whose return type
+	// is independent of `R` (`number`) still autofix.
 	t.Run("exported-generic-result-alias-preserved", func(t *testing.T) {
 		aliasRoot := fixtures.GetRootDir()
 		aliasRoot.FS = utils.NewOverlayVFS(aliasRoot.FS, map[string]string{
@@ -3187,10 +3189,54 @@ export declare function idle(): Task;
 					},
 				},
 				{
+					Code: "import { idle } from './factory';\ndeclare function test<R>(n: string, cb: () => R, value: unknown): asserts value is R;\ndeclare const value: unknown;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); }, value);\nexport const receipt = value;",
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
+					Code: "import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): number;\nexport const id = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
+					Output: []string{
+						"import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): number;\nexport const id = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
+					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+				{
 					Code: "import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): R;\ntest('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
 					Output: []string{
 						"import { idle } from './factory';\ndeclare function test<R>(name: string, cb: () => R): R;\ntest('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); return idle(); });",
 					},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "asyncMustBeAwaited"},
+					},
+				},
+			},
+		)
+	})
+
+	// Exported overload result returning `typeof hidden` vs `typeof api.visible`
+	// must stay report-only so declaration emit does not degrade from
+	// `typeof api.visible` to an unnameable private parameter type (TS4023).
+	t.Run("exported-named-function-return-types", func(t *testing.T) {
+		fnRoot := fixtures.GetRootDir()
+		fnRoot.FS = utils.NewOverlayVFS(fnRoot.FS, map[string]string{
+			tspath.ResolvePath(fnRoot.Dir, "factory-fn.ts"): `interface Secret { status: string }
+declare function hidden(x: Secret): void;
+export declare function visible(x: Secret): void;
+export declare function pick(): typeof hidden;
+`,
+		})
+		rule_tester.RunRuleTester(
+			fnRoot,
+			"tsconfig.json",
+			t,
+			&valid_expect.ValidExpectRule,
+			nil,
+			[]rule_tester.InvalidTestCase{
+				{
+					Code: "import * as api from './factory-fn';\ndeclare function test(n: string, cb: () => Promise<void>): ReturnType<typeof api.pick>;\ndeclare function test(n: string, cb: () => void): typeof api.visible;\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
 					Errors: []rule_tester.InvalidTestCaseError{
 						{MessageId: "asyncMustBeAwaited"},
 					},
@@ -4019,6 +4065,12 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			wantHasFix:   false,
 		},
 		{
+			name:         "jest-source-only-sibling-namespace-inside-jest-types-keeps-private-interface.ts",
+			code:         `import { test, expect } from '@jest/globals'; interface Fixtures { readonly port: number } declare module '@jest/types' { namespace Global { interface GlobalAdditions extends Fixtures {} } namespace Tools { interface Fixtures { readonly toolName: string } } } test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
+			wantDiagSize: 1,
+			wantHasFix:   true,
+		},
+		{
 			name:         "jest-source-only-script-ambient-module-nested-global-jest-it.ts",
 			code:         `declare module 'some-pkg' { global { namespace jest { interface It { (title: string, cb: () => Promise<void>): number; (title: string, cb: () => void): string } } } } const result = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const text: string = result; void text;`,
 			wantDiagSize: 1,
@@ -4785,5 +4837,60 @@ func TestJestValidExpectLinearScaling(t *testing.T) {
 	}
 	if len(deepNSDiags) != 1 || len(deepNSDiags[0].Fixes()) == 0 {
 		t.Fatalf("jest-source-only-deep-dotted-namespace-2048 got %d diagnostics (fixes=%v); want 1 fixable diagnostic", len(deepNSDiags), len(deepNSDiags) > 0 && len(deepNSDiags[0].Fixes()) > 0)
+	}
+
+	// Typed scaling: 1,024 registrations sharing two overloads whose callback
+	// listener parameters each have 1,024 call signatures (differing only in
+	// `@deprecated` on the final signature) must cache observable type equality
+	// per `(a, b, strictEmit)` pair instead of rescanning all 1,024 signatures
+	// on every registration.
+	var listenerOverloads strings.Builder
+	for i := range 1023 {
+		fmt.Fprintf(&listenerOverloads, "declare function onAsync(tag: 'k%d'): void;\n", i)
+		fmt.Fprintf(&listenerOverloads, "declare function onSync(tag: 'k%d'): void;\n", i)
+	}
+	listenerOverloads.WriteString("/** @deprecated */\ndeclare function onAsync(tag: 'last'): void;\n")
+	listenerOverloads.WriteString("declare function onSync(tag: 'last'): void;\n")
+	listenerOverloads.WriteString("declare function test(n: string, cb: (notify: typeof onAsync) => Promise<void>): void;\n")
+	listenerOverloads.WriteString("declare function test(n: string, cb: (notify: typeof onSync) => void): void;\n")
+	for i := range 1024 {
+		fmt.Fprintf(&listenerOverloads, "test('c%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
+	}
+	listenerProgram, listenerFile, err := helper.CreateTestProgram(listenerOverloads.String(), "jest-cached-listener-overloads-1024x1024.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("jest-cached-listener-overloads-1024x1024: CreateTestProgram: %v", err)
+	}
+	var listenerDiags []rule.RuleDiagnostic
+	listenerStart := time.Now()
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintprogram.NewFromCompiler(listenerProgram),
+		File:        listenerFile.FileName(),
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     valid_expect.ValidExpectRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return valid_expect.ValidExpectRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(d rule.RuleDiagnostic) {
+				listenerDiags = append(listenerDiags, d)
+			},
+		},
+	})
+	if elapsed := time.Since(listenerStart); elapsed > 60*time.Millisecond {
+		t.Fatalf("jest-cached-listener-overloads-1024x1024 took %v; expected cached listener comparison under 60ms", elapsed)
+	}
+	if len(listenerDiags) != 1024 {
+		t.Fatalf("jest-cached-listener-overloads-1024x1024 reported %d diagnostics; want 1024", len(listenerDiags))
+	}
+	for i, d := range listenerDiags {
+		if len(d.Fixes()) != 0 {
+			t.Fatalf("jest-cached-listener-overloads-1024x1024 diagnostic %d unexpectedly had a fix", i)
+		}
 	}
 }
