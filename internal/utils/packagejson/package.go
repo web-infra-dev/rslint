@@ -17,6 +17,26 @@ type Package struct {
 }
 
 type packageKey string
+type packageTextKey string
+
+type packageText struct {
+	text string
+	ok   bool
+}
+
+// ReadText reads raw package.json text in directory without decoding its JSON
+// fields. Missing files are cached as ok=false for the Program generation.
+func ReadText(p *program.Program, directory string) (string, bool) {
+	if p.FS() == nil {
+		return "", false
+	}
+	directory = tspath.ResolvePath(p.CurrentDirectory(), directory)
+	entry := program.Cached(p, packageTextKey(directory), func() packageText {
+		text, ok := p.FS().ReadFile(tspath.ResolvePath(directory, "package.json"))
+		return packageText{text: text, ok: ok}
+	})
+	return entry.text, entry.ok
+}
 
 // Read reads package.json in directory. Missing files, malformed JSON and
 // non-object roots return nil. The result, including failures, is cached.
@@ -26,7 +46,7 @@ func Read(p *program.Program, directory string) *Package {
 	}
 	directory = tspath.ResolvePath(p.CurrentDirectory(), directory)
 	return program.Cached(p, packageKey(directory), func() *Package {
-		text, ok := p.FS().ReadFile(tspath.ResolvePath(directory, "package.json"))
+		text, ok := ReadText(p, directory)
 		if !ok {
 			return nil
 		}

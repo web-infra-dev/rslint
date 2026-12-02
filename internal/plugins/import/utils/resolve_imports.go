@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"bytes"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -64,12 +65,7 @@ type hashImportState struct {
 	hasSpecifier       bool
 }
 
-type cachedImportFileKey string
-
-type cachedImportFile struct {
-	text string
-	ok   bool
-}
+type packageHasExportsKey string
 
 // singlePackageImportFS replaces only the host package.json with a single
 // synthetic `imports` entry (omitting `name` and `exports` so host
@@ -89,15 +85,9 @@ func (f *singlePackageImportFS) ReadFile(p string) (string, bool) {
 		return f.pkgJSONText, true
 	}
 	if tspath.GetBaseFileName(p) == "package.json" {
-		if pkg := packagejson.Read(f.p, tspath.GetDirectoryPath(p)); pkg != nil {
-			return pkg.Text(), true
-		}
+		return packagejson.ReadText(f.p, tspath.GetDirectoryPath(p))
 	}
-	cached := program.Cached(f.p, cachedImportFileKey(p), func() cachedImportFile {
-		text, ok := f.FS.ReadFile(p)
-		return cachedImportFile{text: text, ok: ok}
-	})
-	return cached.text, cached.ok
+	return f.FS.ReadFile(p)
 }
 
 func (f *singlePackageImportFS) FileExists(p string) bool {
@@ -592,6 +582,37 @@ func (r *hashImportState) resolveRelativeCandidate(relTarget string) string {
 	return ""
 }
 
+func packageHasExports(p *program.Program, pkgRoot string) bool {
+	pkgRoot = tspath.ResolvePath(p.CurrentDirectory(), pkgRoot)
+	return program.Cached(p, packageHasExportsKey(pkgRoot), func() bool {
+		text, ok := packagejson.ReadText(p, pkgRoot)
+		if !ok {
+			return false
+		}
+		var raw map[string]json.RawMessage
+		if json.Unmarshal([]byte(text), &raw) != nil {
+			return false
+		}
+		exportsRaw := bytes.TrimSpace(raw["exports"])
+		if len(exportsRaw) == 0 {
+			return false
+		}
+		if exportsRaw[0] == '{' || exportsRaw[0] == '[' {
+			return true
+		}
+		var exports any
+		if json.Unmarshal(exportsRaw, &exports) != nil {
+			return false
+		}
+		switch exports {
+		case nil, false, "", float64(0):
+			return false
+		default:
+			return true
+		}
+	})
+}
+
 func resolveExactNodeModulesFile(p *program.Program, pkgDir, pkgReq string, options *core.CompilerOptions) (string, bool) {
 	packageName, rest := module.ParsePackageName(pkgReq)
 	if packageName == "" || rest == "" ||
@@ -608,12 +629,8 @@ func resolveExactNodeModulesFile(p *program.Program, pkgDir, pkgReq string, opti
 		if !p.FS().DirectoryExists(pkgRoot) {
 			return "", false
 		}
-		if pkg := packagejson.Read(p, pkgRoot); pkg != nil {
-			switch pkg.Field("exports") {
-			case nil, false, "", float64(0):
-			default:
-				return "", true
-			}
+		if packageHasExports(p, pkgRoot) {
+			return "", true
 		}
 		candidate := tspath.NormalizePath(tspath.CombinePaths(dir, "node_modules", pkgReq))
 		if !tspath.ContainsPath(pkgRoot, candidate, compareOpts) {

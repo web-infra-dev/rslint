@@ -21,6 +21,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	rslintUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
+	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
 
 type resolverSettingMarshaler struct{ calls *atomic.Int32 }
@@ -1852,6 +1853,17 @@ func TestResolveTypeScript(t *testing.T) {
 			}
 			if checks := hoistCFS.srcTSChecks.Load(); checks > 2*distinctCount+2 {
 				t.Fatalf("%d hoisted .ts exports with adjacent .d.ts triggered %d .ts FileExists checks, want <= %d (no second traced lookup)", distinctCount, checks, 2*distinctCount+2)
+			}
+			// packagejson.Read must share the cached raw manifest text populated during resolution without rereading disk.
+			readsBeforeDecode := hoistCFS.readCount.Load()
+			for i := range distinctCount {
+				pkgDir := tspath.NormalizePath(filepath.Join(hoistReadsDir, "node_modules", fmt.Sprintf("ui-m%02d", i)))
+				if pkg := packagejson.Read(hoistReadsProg, pkgDir); pkg == nil || pkg.Field("name") != fmt.Sprintf("ui-m%02d", i) {
+					t.Fatalf("packagejson.Read(%q) = %#v", pkgDir, pkg)
+				}
+			}
+			if extra := hoistCFS.readCount.Load() - readsBeforeDecode; extra != 0 {
+				t.Fatalf("packagejson.Read after ResolveTypeScript triggered %d extra ReadFile calls, want 0", extra)
 			}
 
 			// Traced lookups that actually run (same-stem .tsx probe + adjacent .d.ts) must reuse

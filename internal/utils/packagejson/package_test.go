@@ -2,15 +2,27 @@ package packagejson
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
+
+type readCountingFS struct {
+	vfs.FS
+	reads atomic.Int64
+}
+
+func (f *readCountingFS) ReadFile(p string) (string, bool) {
+	f.reads.Add(1)
+	return f.FS.ReadFile(p)
+}
 
 func metadataProgram(t testing.TB, files map[string]string) *program.Program {
 	t.Helper()
@@ -90,5 +102,65 @@ func TestNearestPackagePolicies(t *testing.T) {
 	}
 	if FindNearest(nil, "/file.js") != nil || FindNearestValid(nil, "/file.js") != nil || Read(nil, "/") != nil {
 		t.Fatal("invalid Program returned metadata")
+	}
+	if text, ok := ReadText(nil, "/"); ok || text != "" {
+		t.Fatalf("ReadText(nil) = (%q, %v), want (\"\", false)", text, ok)
+	}
+}
+
+func TestReadTextSharesCacheWithRead(t *testing.T) {
+	base := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, true), map[string]string{
+		"/package-metadata/package.json":         `{"name":"demo","scripts":{"build":"tsc"}}`,
+		"/package-metadata/invalid/package.json": "{",
+	})
+	counting := &readCountingFS{FS: base}
+	p, err := program.NewFromRoots(program.RootOptions{
+		Host: utils.CreateCompilerHost("/package-metadata", counting), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counting.reads.Store(0)
+
+	text, ok := ReadText(p, "/package-metadata")
+	if !ok || text != `{"name":"demo","scripts":{"build":"tsc"}}` {
+		t.Fatalf("ReadText = (%q, %v)", text, ok)
+	}
+	if got, gotOK := ReadText(p, "."); !gotOK || got != text {
+		t.Fatalf("relative ReadText = (%q, %v)", got, gotOK)
+	}
+	if reads := counting.reads.Load(); reads != 1 {
+		t.Fatalf("ReadText read file %d times, want 1", reads)
+	}
+
+	// Decoding on demand via Read must reuse the cached raw manifest text.
+	pkg := Read(p, ".")
+	if pkg == nil || pkg.Field("scripts", "build") != "tsc" || pkg.Text() != text {
+		t.Fatalf("Read after ReadText = %#v", pkg)
+	}
+	if reads := counting.reads.Load(); reads != 1 {
+		t.Fatalf("Read after ReadText performed extra ReadFile (%d total, want 1)", reads)
+	}
+
+	// Malformed manifests are returned verbatim by ReadText and rejected by Read without rereading.
+	if bad, badOK := ReadText(p, "/package-metadata/invalid"); !badOK || bad != "{" {
+		t.Fatalf("ReadText(invalid) = (%q, %v), want (\"{\", true)", bad, badOK)
+	}
+	if badPkg := Read(p, "/package-metadata/invalid"); badPkg != nil {
+		t.Fatalf("Read(invalid) = %#v, want nil", badPkg)
+	}
+	if reads := counting.reads.Load(); reads != 2 {
+		t.Fatalf("invalid manifest reads = %d, want 2", reads)
+	}
+
+	// Missing manifests are cached across ReadText and Read.
+	if missing, missingOK := ReadText(p, "/package-metadata/missing"); missingOK || missing != "" {
+		t.Fatalf("ReadText(missing) = (%q, %v), want (\"\", false)", missing, missingOK)
+	}
+	if missingPkg := Read(p, "/package-metadata/missing"); missingPkg != nil {
+		t.Fatalf("Read(missing) = %#v, want nil", missingPkg)
+	}
+	if reads := counting.reads.Load(); reads != 3 {
+		t.Fatalf("missing manifest reads = %d, want 3", reads)
 	}
 }
