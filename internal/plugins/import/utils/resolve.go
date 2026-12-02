@@ -373,6 +373,115 @@ var typescriptFallbackOptions = moduleresolver.PrepareOptions(moduleresolver.Opt
 
 type parsedPathsKey struct{}
 type noPathsResolverKey struct{}
+type scopedImportsResolverKey struct {
+	mode       core.ResolutionMode
+	stripPaths bool
+}
+
+// scopedImportsFS wraps a VFS without retaining *program.Program so tsgo's
+// module.Resolver sees conditional `imports` narrowed to the active branch.
+type scopedImportsFS struct {
+	vfs.FS
+	conditions []string
+}
+
+func (f scopedImportsFS) ReadFile(path string) (string, bool) {
+	text, ok := f.FS.ReadFile(path)
+	if !ok || !strings.HasSuffix(path, "/package.json") {
+		return text, ok
+	}
+	return moduleresolver.ScopePackageImportsJSON(text, f.conditions), true
+}
+
+func scopedImportsResolver(p *program.Program, options *core.CompilerOptions, mode core.ResolutionMode, stripPaths bool) *module.Resolver {
+	return program.Cached(p, scopedImportsResolverKey{mode: mode, stripPaths: stripPaths}, func() *module.Resolver {
+		cloned := options.Clone()
+		cloned.TraceResolution = core.TSFalse
+		if stripPaths {
+			cloned.Paths = nil
+			cloned.PathsBasePath = ""
+			cloned.RootDirs = nil
+		}
+		return module.NewResolver(
+			resolutionHost{
+				fs:               scopedImportsFS{FS: p.FS(), conditions: module.GetConditions(cloned, mode)},
+				currentDirectory: p.CurrentDirectory(),
+			},
+			cloned,
+			"",
+			"",
+			nil,
+		)
+	})
+}
+
+func hasConditionalPackageImports(p *program.Program, fileName string, options *core.CompilerOptions) bool {
+	if options == nil {
+		return false
+	}
+	check := func(path string) bool {
+		pkg := packagejson.FindNearest(p, path)
+		if pkg == nil {
+			return false
+		}
+		return containsConditionalImport(pkg.Field("imports"), true)
+	}
+	if check(fileName) {
+		return true
+	}
+	if !options.PreserveSymlinks.IsTrue() {
+		if realFile := tsContainingFile(p, fileName); realFile != fileName {
+			return check(realFile)
+		}
+	}
+	return false
+}
+
+func containsConditionalImport(raw any, topLevel bool) bool {
+	switch value := raw.(type) {
+	case map[string]any:
+		if !topLevel {
+			return true
+		}
+		for _, entry := range value {
+			if containsConditionalImport(entry, false) {
+				return true
+			}
+		}
+	case []any:
+		for _, elem := range value {
+			if containsConditionalImport(elem, false) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isDisallowedArbitraryExtension(options *core.CompilerOptions, sourceFile *ast.SourceFile, ext string) bool {
+	allowArbitrary := options.AllowArbitraryExtensions.IsTrue() || sourceFile.IsDeclarationFile
+	return !allowArbitrary && tspath.ExtensionIsTs(ext) && !tspath.ExtensionIsOneOf(ext, tspath.SupportedTSExtensionsFlat)
+}
+
+func resolveScopedHashImport(
+	p *program.Program,
+	sourceFile *ast.SourceFile,
+	options *core.CompilerOptions,
+	candidateName string,
+	source modules.Source,
+	stripPaths bool,
+) (string, bool) {
+	specifier := source.Specifier()
+	if specifier == nil || !ast.IsStringLiteralLike(specifier) {
+		return "", false
+	}
+	mode := p.ResolutionMode(sourceFile, specifier)
+	resolved, _ := scopedImportsResolver(p, options, mode, stripPaths).ResolveModuleName(candidateName, sourceFile.FileName(), mode, nil)
+	if resolved == nil || !resolved.IsResolved() || isDisallowedArbitraryExtension(options, sourceFile, resolved.Extension) {
+		return "", false
+	}
+	return resolved.ResolvedFileName, true
+}
 
 // resolutionHost stores only filesystem and cwd so cached resolvers inside
 // program.Cached never hold a strong reference back to *program.Program.
@@ -577,7 +686,11 @@ func ResolveTypeScript(ctx rule.RuleContext, name string, source modules.Source)
 			return resolveWithBaseURL(ctx, p, options, fileName, name, queryStripped, baseURL, source)
 		}
 	}
-	if path, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, name, source); ok {
+	if strings.HasPrefix(name, "#") && hasConditionalPackageImports(p, fileName, options) {
+		if path, ok := resolveScopedHashImport(p, ctx.SourceFile, options, name, source, false); ok {
+			return path, true
+		}
+	} else if path, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, name, source); ok {
 		return path, true
 	}
 	return resolveTypeScriptFallback(p, fileName, name)
@@ -638,7 +751,7 @@ func resolveWithBaseURL(
 
 	allowArbitrary := options.AllowArbitraryExtensions.IsTrue() || ctx.SourceFile.IsDeclarationFile
 	isDisallowedArbitrary := func(ext string) bool {
-		return !allowArbitrary && tspath.ExtensionIsTs(ext) && !tspath.ExtensionIsOneOf(ext, tspath.SupportedTSExtensionsFlat)
+		return isDisallowedArbitraryExtension(options, ctx.SourceFile, ext)
 	}
 	tryTS := func(candidateName string, info pathsMatchInfo) (string, bool) {
 		specifier := source.Specifier()
@@ -683,6 +796,9 @@ func resolveWithBaseURL(
 		}
 		if hasPOSIXBackslash(baseURL, candidateName) {
 			return "", false
+		}
+		if strings.HasPrefix(candidateName, "#") && hasConditionalPackageImports(p, fileName, options) {
+			return resolveScopedHashImport(p, ctx.SourceFile, options, candidateName, source, true)
 		}
 		if options.Paths.Size() == 0 || (!info.matched && name == candidateName && !strings.HasPrefix(candidateName, "#")) {
 			if resolved, _, ok := p.ResolveModuleNameAt(ctx.SourceFile, candidateName, source); ok {

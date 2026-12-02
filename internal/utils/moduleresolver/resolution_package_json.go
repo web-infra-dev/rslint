@@ -62,14 +62,24 @@ func (f *nodeResolutionFS) ReadFile(name string) (string, bool) {
 	if pkg.imports != nil && f.importsFile == "" && strings.HasPrefix(f.request, "#") {
 		f.recordImports(pkg.imports, physical)
 	}
-	request := f.request
-	if f.importsTarget != "" {
-		request = f.importsTarget
-	}
-	packageName, _ := module.ParsePackageName(request)
-	selfReference := pkg.hasName && pkg.name == packageName
-	if pkg.hasExports && (selfReference || strings.HasSuffix(name, "/"+packageName+"/package.json")) {
-		f.exportsFile, f.exportsKeys = physical, pkg.exportsKeys
+	if pkg.hasExports {
+		requests := []string{f.request}
+		if len(f.importsTargets) > 0 {
+			requests = f.importsTargets
+		} else if f.importsTarget != "" {
+			requests = []string{f.importsTarget}
+		}
+		for _, request := range requests {
+			packageName, _ := module.ParsePackageName(request)
+			selfReference := pkg.hasName && pkg.name == packageName
+			if selfReference || strings.HasSuffix(name, "/"+packageName+"/package.json") {
+				f.exportsFile, f.exportsKeys = physical, pkg.exportsKeys
+				if len(f.importsTargets) > 0 {
+					f.importsTarget = request
+				}
+				break
+			}
+		}
 	}
 	return pkg.text, true
 }

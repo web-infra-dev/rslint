@@ -758,10 +758,15 @@ func TestResolveTypeScript(t *testing.T) {
 					"#theme": ["../legacy.css", "theme-fallback-pkg/theme.css"],
 					"#theme-cond-shadow": {"import": "theme-fallback-pkg/theme.css", "default": "theme-fallback-pkg/theme.css.js"},
 					"#theme-cond-missing": {"import": "missing-pkg/theme.css", "default": "theme-fallback-pkg/theme.css"},
+					"#theme-cond-missing-js": {"import": "missing-pkg/theme.css", "default": "theme-fallback-pkg/fallback.js"},
+					"#theme-cond-css-over-js": {"import": "theme-fallback-pkg/theme.css", "default": "theme-fallback-pkg/fallback.js"},
 					"#theme-cond-missing-local": {"import": "missing-pkg/theme.css", "default": "./src/local-fallback.css"},
 					"#theme-cond-missing-pkg": {"import": "missing-pkg/theme.css", "default": "theme-fallback-pkg"},
 					"#theme-cond-invalid": {"import": "../legacy.css", "default": "theme-fallback-pkg/theme.css"},
 					"#theme-cond-arr": {"import": ["../legacy.css", "theme-fallback-pkg/theme.css"], "default": "theme-fallback-pkg/theme.css.js"},
+					"#theme-cond-inactive-arr": {"import": [{"development": "./src/dev.css"}], "default": "theme-fallback-pkg/theme.css"},
+					"#theme-cond-null-arr": {"import": [null, "theme-fallback-pkg/theme.css"], "default": "theme-fallback-pkg/fallback.js"},
+					"#theme-cond-empty-arr": {"import": [], "default": "theme-fallback-pkg/theme.css"},
 					"#theme-cond-inactive": {"unknown": "missing-pkg/theme.css", "default": "theme-fallback-pkg/theme.css"},
 					"#theme-cond-nested-inactive": {"import": {"unknown": "missing-pkg/theme.css"}, "default": "theme-fallback-pkg/theme.css"},
 					"#theme-cond-nested-missing": {"import": {"node": "missing-pkg/theme.css"}, "default": "theme-fallback-pkg/theme.css"},
@@ -902,8 +907,9 @@ func TestResolveTypeScript(t *testing.T) {
 			writeEdge("src/local-dts.ts", "export const wrong = 1;")
 			wantLocalDTSDirIndex := writeEdge("src/local-dts.d.ts/index.ts", "export const ok = 1;")
 			wantThemeFallbackCSS := writeEdge("node_modules/theme-fallback-pkg/theme.css", ".theme{}")
+			writeEdge("node_modules/theme-fallback-pkg/fallback.js", "export default 1;")
 			writeEdge("node_modules/theme-fallback-pkg/package.json", `{"name":"theme-fallback-pkg","main":"./theme.css"}`)
-			writeEdge("src/local-fallback.css", ".local{}")
+			wantLocalFallbackCSS := writeEdge("src/local-fallback.css", ".local{}")
 			writeEdge("packages/linked-target/package.json", `{"name":"linked-target","main":"../shared/icon.svg"}`)
 			wantLinkedSharedSVG := writeEdge("src/shared/icon.svg", "<svg/>")
 			linkedPkgPath := filepath.Join(edgeDir, "src", "linked-pkg")
@@ -963,10 +969,16 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#theme';
 				import '#theme-cond-shadow';
 				import '#theme-cond-missing';
+				import '#theme-cond-missing-js';
+				import '#theme-cond-missing-js?raw';
+				import '#theme-cond-css-over-js';
 				import '#theme-cond-missing-local';
 				import '#theme-cond-missing-pkg';
 				import '#theme-cond-invalid';
 				import '#theme-cond-arr';
+				import '#theme-cond-inactive-arr';
+				import '#theme-cond-null-arr';
+				import '#theme-cond-empty-arr';
 				import '#theme-cond-inactive';
 				import '#theme-cond-nested-inactive';
 				import '#theme-cond-nested-missing';
@@ -1028,9 +1040,13 @@ func TestResolveTypeScript(t *testing.T) {
 				"#local-dts-dir":                     wantLocalDTSDirIndex,
 				"#theme":                             wantThemeFallbackCSS,
 				"#theme-cond-shadow":                 wantThemeFallbackCSS,
+				"#theme-cond-css-over-js":            wantThemeFallbackCSS,
 				"#theme-cond-arr":                    wantThemeFallbackCSS,
+				"#theme-cond-inactive-arr":           wantThemeFallbackCSS,
+				"#theme-cond-null-arr":               wantThemeFallbackCSS,
 				"#theme-cond-inactive":               wantThemeFallbackCSS,
 				"#theme-cond-nested-inactive":        wantThemeFallbackCSS,
+				"#theme-nested-missing-local":        wantLocalFallbackCSS,
 				"#theme-nm":                          wantThemeFallbackCSS,
 				"#theme-star/theme.css":              wantThemeFallbackCSS,
 				"#theme-subpath-star/x/../theme.css": wantThemeFallbackCSS,
@@ -1061,10 +1077,11 @@ func TestResolveTypeScript(t *testing.T) {
 			unresolved := []string{
 				"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden",
 				"~ui-bare-only", "#json-only-index-ts", "json-only-pkg/index.ts", "ui-ts/button.ts",
-				"#theme-cond-missing", "#theme-cond-missing-local", "#theme-cond-missing-pkg",
-				"#theme-cond-invalid", "#theme-cond-nested-missing", "#theme-nested-missing-local", "#theme-null-blocked",
+				"#theme-cond-missing", "#theme-cond-missing-js", "#theme-cond-missing-js?raw",
+				"#theme-cond-missing-local", "#theme-cond-missing-pkg",
+				"#theme-cond-invalid", "#theme-cond-empty-arr", "#theme-cond-nested-missing", "#theme-null-blocked",
 			}
-			for _, spec := range []string{"#missing-dts", "#theme-cond-missing", "#theme-cond-missing-local", "#theme-cond-missing-pkg", "#theme-cond-invalid", "#theme-cond-nested-missing", "#theme-nested-missing-local", "#theme-null-blocked"} {
+			for _, spec := range []string{"#missing-dts", "#theme-cond-missing", "#theme-cond-missing-js", "#theme-cond-missing-local", "#theme-cond-missing-pkg", "#theme-cond-invalid", "#theme-cond-empty-arr", "#theme-cond-nested-missing", "#theme-null-blocked"} {
 				if got, ok := resolveFallback(edgeProgram, edgeEntry, spec); ok || got != "" {
 					t.Fatalf("resolveFallback(%q) = (%q, %v), want (\"\", false)", spec, got, ok)
 				}
@@ -1077,6 +1094,83 @@ func TestResolveTypeScript(t *testing.T) {
 				}
 			}
 			assertTSUnresolved(t, edgeCtx, edgeSources, unresolved)
+		})
+
+		t.Run("conditional #imports without baseUrl scope compiler lookup to selected branch", func(t *testing.T) {
+			condDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(condDir); err == nil {
+				condDir = resolved
+			}
+			writeCond := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(condDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeCond("package.json", `{
+				"name": "cond-no-baseurl",
+				"type": "module",
+				"imports": {
+					"#missing-js-default": {"import": "missing-ui/theme.css", "default": "ui/fallback.js"},
+					"#css-over-js": {"import": "ui/theme.css", "default": "ui/fallback.js"},
+					"#inactive-arr": {"import": [{"development": "./src/dev.css"}], "default": "ui/theme.css"},
+					"#null-arr": {"import": [null, "ui/theme.css"], "default": "ui/fallback.js"},
+					"#nested-local": [{"import": ["../retired.css", "missing-ui/theme.css"]}, "./src/local.css"],
+					"#nested-single": [{"import": ["missing-ui/theme.css"]}, "./src/local.css"],
+					"#nested-pkg": [{"import": ["../retired.css", "missing-ui/theme.css"]}, "ui/theme.css"],
+					"#arr-shadow": ["ui/theme.css", "ui/theme.css.js"],
+					"#nested-empty-arr": {"import": {"node": []}, "default": "ui/theme.css"},
+					"#arr-wrapped-empty": [{"node": []}, "ui/theme.css"],
+					"#empty-str-arr": ["", "ui/theme.css"],
+					"#versioned-types": {"types@>=4.0": "./src/v4.d.ts", "default": "./src/fallback.js"}
+				}
+			}`)
+			writeCond("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "NodeNext",
+					"moduleResolution": "NodeNext"
+				},
+				"include": ["src"]
+			}`)
+			wantCSS := writeCond("node_modules/ui/theme.css", ".theme{}")
+			writeCond("node_modules/ui/fallback.js", "export default 1;")
+			wantLocal := writeCond("src/local.css", ".local{}")
+			wantV4Types := writeCond("src/v4.d.ts", "export declare const v: number;")
+			writeCond("src/fallback.js", "export default 1;")
+			condEntry := writeCond("src/index.ts", `
+				import '#missing-js-default';
+				import '#css-over-js';
+				import '#inactive-arr';
+				import '#null-arr';
+				import '#nested-local';
+				import '#nested-single';
+				import '#nested-pkg';
+				import '#arr-shadow';
+				import '#nested-empty-arr';
+				import '#arr-wrapped-empty';
+				import '#empty-str-arr';
+				import '#versioned-types';
+			`)
+			condProgram := loadTSProgram(t, condDir, "tsconfig.json")
+			condCtx, condSources := loadFileSources(t, condProgram, condEntry)
+			assertTSResolved(t, condCtx, condSources, map[string]string{
+				"#css-over-js":       wantCSS,
+				"#inactive-arr":      wantCSS,
+				"#null-arr":          wantCSS,
+				"#nested-local":      wantLocal,
+				"#nested-single":     wantLocal,
+				"#nested-pkg":        wantCSS,
+				"#arr-shadow":        wantCSS,
+				"#arr-wrapped-empty": wantCSS,
+				"#empty-str-arr":     wantCSS,
+				"#versioned-types":   wantV4Types,
+			})
+			assertTSUnresolved(t, condCtx, condSources, []string{"#missing-js-default", "#nested-empty-arr"})
 		})
 
 		t.Run("preserveSymlinks keeps logical paths in fallback and containingFile lookups", func(t *testing.T) {
