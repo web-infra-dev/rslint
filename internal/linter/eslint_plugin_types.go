@@ -112,6 +112,26 @@ type pluginTypeLease struct {
 	release   ReleaseFunc
 }
 
+func (l *pluginTypeLease) setOnSyntaxParse(onParse func()) {
+	if l == nil || onParse == nil || len(l.syntaxIDs) == 0 {
+		return
+	}
+	for _, id := range l.syntaxIDs {
+		pluginTypeSessions.RLock()
+		entry := pluginTypeSessions.byID[id]
+		if entry != nil {
+			entry.mu.RLock()
+		}
+		pluginTypeSessions.RUnlock()
+		if entry != nil {
+			if entry.session != nil {
+				entry.session.SetOnSyntaxParse(onParse)
+			}
+			entry.mu.RUnlock()
+		}
+	}
+}
+
 func (l *pluginTypeLease) close() {
 	if l == nil {
 		return

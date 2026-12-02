@@ -350,11 +350,9 @@ func executeConcurrentObservation(
 	execution observationUnitExecution,
 ) (observationUnitExecution, error) {
 	var (
-		pluginCh         <-chan EslintPluginDispatchOutcome
-		cancelPlugin     context.CancelFunc
-		pluginJoined     bool
-		pluginInputCount int
-		pluginASTCount   int
+		pluginCh     <-chan EslintPluginDispatchOutcome
+		cancelPlugin context.CancelFunc
+		pluginJoined bool
 	)
 	var pluginPanic workerPanic
 	// Typed plugin sessions acquire an exclusive checker checkout on the
@@ -371,8 +369,11 @@ func executeConcurrentObservation(
 	}
 	if len(pluginTask.inputs) > 0 && !pluginAfterNative {
 		if reservation != nil && canDowngradeAfterNative {
-			pluginInputCount, pluginASTCount = reservation.beginPluginInputs(pluginTask.inputs)
+			reservation.beginPluginInputs(pluginTask.inputs)
 			pluginTask.onSourcesReleased = reservation.releasePluginInputASTs
+			for _, lease := range pluginTask.types {
+				lease.setOnSyntaxParse(reservation.recordSyntaxSessionParse)
+			}
 		}
 		pluginCtx, cancel := context.WithCancel(ctx)
 		cancelPlugin = cancel
@@ -422,11 +423,12 @@ func executeConcurrentObservation(
 					}
 				}
 			}
-			pluginWeight := estimateProgramMemoryWeight(false, 0, pluginInputCount, 0)
-			privatePluginWeight := max(0, pluginWeight-(pluginASTCount+1)/2)
+			// Keep the active plugin floor for outstanding IPC requests and the live
+			// syntax session until plugin dispatch finishes, independently of how
+			// many original input ASTs have already been projected and released.
 			reservation.downgradeAfterNativeWithRetainedASTs(
 				1,
-				privatePluginWeight,
+				untypedProgramMinWeight,
 				responseASTs,
 			)
 		}
