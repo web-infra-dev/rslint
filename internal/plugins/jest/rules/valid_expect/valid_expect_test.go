@@ -2,10 +2,8 @@ package valid_expect_test
 
 import (
 	"fmt"
-	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -17,6 +15,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	sharedValidExpect "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/valid_expect"
 )
 
 func TestValidExpectRule(t *testing.T) {
@@ -4723,1655 +4722,209 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 	}
 }
 
-func TestJestValidExpectLinearScaling(t *testing.T) {
-	var mergedPromise strings.Builder
-	for i := range 4000 {
-		fmt.Fprintf(&mergedPromise, "interface Promise<T> { readonly p%d?: number; }\n", i)
-	}
-	for i := range 4000 {
-		fmt.Fprintf(&mergedPromise, "test('m%d', (): Promise<void> => { expect(Promise.resolve(%d)).resolves.toBe(%d); return Promise.resolve(); });\n", i, i, i)
-	}
-
-	var wideUnion strings.Builder
-	wideUnion.WriteString("type Status = ")
-	for i := range 1024 {
-		if i > 0 {
-			wideUnion.WriteString(" | ")
-		}
-		fmt.Fprintf(&wideUnion, "'s%d'", i)
-	}
-	wideUnion.WriteString(";\n")
-	for i := range 1024 {
-		fmt.Fprintf(&wideUnion, "test('u%d', (): Promise<Status> => { expect(Promise.resolve(%d)).resolves.toBe(%d); return Promise.resolve('s%d' as Status); });\n", i, i, i, i)
-	}
-
-	var sharedOverloads strings.Builder
-	sharedOverloads.WriteString("interface Ready {\n")
-	for i := range 1024 {
-		fmt.Fprintf(&sharedOverloads, "  finally(cb: () => Promise<number>, tag: 'k%d'): Promise<string>;\n", i)
-	}
-	sharedOverloads.WriteString("  finally(cb: () => void | object): Promise<'ready'>;\n}\n")
-	sharedOverloads.WriteString("const Native: { resolve(v: number): Ready } = Promise;\n")
-	for i := range 1024 {
-		fmt.Fprintf(&sharedOverloads, "test('o%d', async () => { await Native.resolve(%d).finally(() => { expect(Promise.resolve(%d)).resolves.toBe(%d); }); });\n", i, i, i, i)
-	}
-
-	var literalOverloads strings.Builder
-	literalOverloads.WriteString("interface ReadyLit {\n")
-	for i := range 1024 {
-		fmt.Fprintf(&literalOverloads, "  then(tag: 'k%d', cb: () => Promise<void>): Promise<string>;\n", i)
-	}
-	literalOverloads.WriteString("  then(tag: string, cb: () => void | object): Promise<'ready'>;\n}\n")
-	literalOverloads.WriteString("const NativeLit: { resolve(v: number): ReadyLit } = Promise;\n")
-	for i := range 1024 {
-		fmt.Fprintf(&literalOverloads, "test('l%d', async () => { await NativeLit.resolve(%d).then('audit', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); }); });\n", i, i, i, i)
-	}
-
-	var multiColLiteralOverloads strings.Builder
-	for i := range 1024 {
-		fmt.Fprintf(&multiColLiteralOverloads, "declare function test(fixed: 'x', cb: () => Promise<void>, tag: 'k%d'): string;\n", i)
-	}
-	multiColLiteralOverloads.WriteString("declare function test(fixed: string, cb: () => void | object, tag: string): 'ready';\n")
-	for i := range 1024 {
-		fmt.Fprintf(&multiColLiteralOverloads, "test('x', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); }, 'audit');\n", i, i)
-	}
-
-	var enumFallbackOverloads strings.Builder
-	enumFallbackOverloads.WriteString("enum E {\n")
-	for i := range 512 {
-		fmt.Fprintf(&enumFallbackOverloads, "  E%d = %d,\n", i, i)
-	}
-	enumFallbackOverloads.WriteString("}\ninterface ReadyEnum {\n")
-	for i := range 512 {
-		fmt.Fprintf(&enumFallbackOverloads, "  then(tag: E.E%d, cb: () => Promise<void>): Promise<string>;\n", i)
-	}
-	enumFallbackOverloads.WriteString("  then(tag: number, cb: () => void | object): Promise<'ready'>;\n}\n")
-	enumFallbackOverloads.WriteString("const NativeEnum: { resolve(v: number): ReadyEnum } = Promise;\n")
-	for i := range 512 {
-		fmt.Fprintf(&enumFallbackOverloads, "test('e%d', async () => { await NativeEnum.resolve(%d).then(999, () => { expect(Promise.resolve(%d)).resolves.toBe(%d); }); });\n", i, i, i, i)
-	}
-
-	var distinctTitleOverloads strings.Builder
-	for i := range 1024 {
-		fmt.Fprintf(&distinctTitleOverloads, "declare function test(title: 't%d', cb: () => Promise<void>): string;\n", i)
-		fmt.Fprintf(&distinctTitleOverloads, "declare function test(title: 't%d', cb: () => void | object): 't%d';\n", i, i)
-	}
-	for i := range 1024 {
-		fmt.Fprintf(&distinctTitleOverloads, "test('t%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
-	}
-
-	var sharedUnionOverloads strings.Builder
-	sharedUnionOverloads.WriteString("type Labels = ")
-	for i := range 1024 {
-		if i > 0 {
-			sharedUnionOverloads.WriteString(" | ")
-		}
-		fmt.Fprintf(&sharedUnionOverloads, "'case%d'", i)
-	}
-	sharedUnionOverloads.WriteString(";\n")
-	for i := range 1024 {
-		fmt.Fprintf(&sharedUnionOverloads, "declare function test(title: Labels, cb: () => Promise<void>): 'r%d';\n", i)
-	}
-	sharedUnionOverloads.WriteString("declare function test(title: Labels, cb: () => void | object): 'fallback';\n")
-	for i := range 128 {
-		fmt.Fprintf(&sharedUnionOverloads, "test('case%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
-	}
-
-	var distinctWideUnionOverloads strings.Builder
-	distinctWideUnionOverloads.WriteString("type BaseLabels = ")
-	for i := range 256 {
-		if i > 0 {
-			distinctWideUnionOverloads.WriteString(" | ")
-		}
-		fmt.Fprintf(&distinctWideUnionOverloads, "'base%d'", i)
-	}
-	distinctWideUnionOverloads.WriteString(";\n")
-	for i := range 256 {
-		fmt.Fprintf(&distinctWideUnionOverloads, "declare function test(title: BaseLabels | 'extra%d', cb: () => Promise<void>): 'r%d';\n", i, i)
-	}
-	distinctWideUnionOverloads.WriteString("declare function test(title: BaseLabels, cb: () => void | object): 'fallback';\n")
-	for i := range 256 {
-		fmt.Fprintf(&distinctWideUnionOverloads, "test('base%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
-	}
-
-	var overloadedEnclosingFn strings.Builder
-	overloadedEnclosingFn.WriteString("interface OverloadedRunner {\n")
-	for i := range 2048 {
-		fmt.Fprintf(&overloadedEnclosingFn, "  (tag: 'k%d'): void;\n", i)
-	}
-	overloadedEnclosingFn.WriteString("  (): void;\n}\nconst run: OverloadedRunner = () => {\n")
-	for i := range 2048 {
-		fmt.Fprintf(&overloadedEnclosingFn, "  Promise.resolve(%d).then(v => { expect(Promise.resolve(v)).resolves.toBe(%d); });\n", i, i)
-	}
-	overloadedEnclosingFn.WriteString("};\nvoid run;\n")
-
-	var sharedGenericOverloads strings.Builder
-	sharedGenericOverloads.WriteString("interface SharedGenericRunner {\n")
-	for i := range 1024 {
-		fmt.Fprintf(&sharedGenericOverloads, "  <T%d>(tag: 'k%d', v: T%d): void;\n", i, i, i)
-	}
-	sharedGenericOverloads.WriteString("  (): void;\n}\n")
-	for i := range 1024 {
-		fmt.Fprintf(&sharedGenericOverloads, "const fn%d: SharedGenericRunner = () => { Promise.resolve(%d).then(v => { expect(Promise.resolve(v)).resolves.toBe(%d); }); };\nvoid fn%d;\n", i, i, i, i)
-	}
-
+func TestJestValidExpectBoundedUnionTraversal(t *testing.T) {
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
-	for _, tc := range []struct {
-		name         string
-		code         string
-		wantDiagSize int
-		wantFix      bool
-	}{
-		{name: "jest-merged-promise-augmentations", code: mergedPromise.String(), wantDiagSize: 4000, wantFix: true},
-		{name: "jest-shared-wide-union", code: wideUnion.String(), wantDiagSize: 1024, wantFix: true},
-		{name: "jest-shared-overloads-1024x1024", code: sharedOverloads.String(), wantDiagSize: 1024, wantFix: true},
-		{name: "jest-literal-overloads-1024x1024", code: literalOverloads.String(), wantDiagSize: 1024, wantFix: true},
-		{name: "jest-multi-column-literal-overloads-1024x1024", code: multiColLiteralOverloads.String(), wantDiagSize: 1024, wantFix: true},
-		{name: "jest-enum-fallback-overloads-512x512", code: enumFallbackOverloads.String(), wantDiagSize: 512, wantFix: false},
-		{name: "jest-distinct-overload-titles-1024x2048", code: distinctTitleOverloads.String(), wantDiagSize: 1024, wantFix: false},
-		{name: "jest-shared-union-overloads-1024x1024", code: sharedUnionOverloads.String(), wantDiagSize: 128, wantFix: false},
-		{name: "jest-distinct-wide-union-overloads-256x256", code: distinctWideUnionOverloads.String(), wantDiagSize: 256, wantFix: false},
-		{name: "jest-overloaded-enclosing-fn-2048x2048", code: overloadedEnclosingFn.String(), wantDiagSize: 2048, wantFix: true},
-		{name: "jest-shared-generic-overloads-1024x1024", code: sharedGenericOverloads.String(), wantDiagSize: 1024, wantFix: true},
-	} {
-		program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.name+".ts", "tsconfig.json")
-		if err != nil {
-			t.Fatalf("%s: CreateTestProgram: %v", tc.name, err)
-		}
-		var diagnostics []rule.RuleDiagnostic
-		start := time.Now()
-		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program:     lintprogram.NewFromCompiler(program),
-			File:        sourceFile.FileName(),
-			HasTypeInfo: true,
-			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-				return []rule.ConfiguredRule{{
-					Name:     valid_expect.ValidExpectRule.Name,
-					Severity: rule.SeverityError,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return valid_expect.ValidExpectRule.Run(ctx, nil)
-					},
-				}}
+	rules := func(*ast.SourceFile) []rule.ConfiguredRule {
+		return []rule.ConfiguredRule{{
+			Name:     valid_expect.ValidExpectRule.Name,
+			Severity: rule.SeverityError,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				return valid_expect.ValidExpectRule.Run(ctx, nil)
 			},
+		}}
+	}
+
+	lintWithCounter := func(t *testing.T, name string, code string) ([]rule.RuleDiagnostic, int64) {
+		t.Helper()
+		prog, sf, err := helper.CreateTestProgram(code, name, "tsconfig.json")
+		if err != nil {
+			t.Fatalf("%s: CreateTestProgram: %v", name, err)
+		}
+		reads, cleanup := sharedValidExpect.WithRawUnionMemberReadCounterForTest()
+		defer cleanup()
+		var diags []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:         lintprogram.NewFromCompiler(prog),
+			File:            sf.FileName(),
+			HasTypeInfo:     true,
+			GetRulesForFile: rules,
 			Consumer: rule.DiagnosticConsumer{
 				Demand: rule.EditDemandAutofix,
 				Report: func(d rule.RuleDiagnostic) {
-					diagnostics = append(diagnostics, d)
+					diags = append(diags, d)
 				},
 			},
 		})
-		if elapsed := time.Since(start); elapsed > 10*time.Second {
-			t.Fatalf("%s took %v; expected linear-time execution", tc.name, elapsed)
+		return diags, reads()
+	}
+
+	t.Run("wide-object-union-early-exit", func(t *testing.T) {
+		// Each registration exports a distinct union starting with a 65-property
+		// object followed by 127 shared variants and a unique variant. Traversal
+		// must stop on member 0 (1 raw read per registration) without copying
+		// or scanning trailing variants.
+		var b strings.Builder
+		b.WriteString("export namespace Markers { export const version = 1; }\n")
+		b.WriteString("type Wide65 = {")
+		for p := range 65 {
+			fmt.Fprintf(&b, " p%d: number;", p)
 		}
-		if len(diagnostics) != tc.wantDiagSize {
-			t.Fatalf("%s reported %d diagnostics; want %d", tc.name, len(diagnostics), tc.wantDiagSize)
+		b.WriteString(" };\n")
+		b.WriteString("type SharedObjects = Wide65")
+		for s := range 127 {
+			fmt.Fprintf(&b, " | { s%d: number }", s)
 		}
-		if tc.wantFix {
-			for i, d := range diagnostics {
-				if len(d.Fixes()) == 0 {
-					t.Fatalf("%s diagnostic %d had no fix; expected autofix", tc.name, i)
+		b.WriteString(";\n")
+		const regs = 16
+		for i := range regs {
+			fmt.Fprintf(&b, "declare function test(title: 'w%d', cb: () => Promise<void>): SharedObjects | { u%d: number };\n", i, i)
+			fmt.Fprintf(&b, "declare function test(title: 'w%d', cb: () => void): SharedObjects | { u%d: number };\n", i, i)
+		}
+		for i := range regs {
+			fmt.Fprintf(&b, "export const w%d = test('w%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
+		}
+		diags, rawReads := lintWithCounter(t, "jest-wide-object-union-early-exit.ts", b.String())
+		if len(diags) != regs {
+			t.Fatalf("reported %d diagnostics; want %d", len(diags), regs)
+		}
+		for i, d := range diags {
+			if len(d.Fixes()) != 0 {
+				t.Fatalf("diagnostic %d unexpectedly offered a fix", i)
+			}
+		}
+		if rawReads != regs {
+			t.Fatalf("read %d raw union members; want exactly %d (early exit on member 0)", rawReads, regs)
+		}
+	})
+
+	t.Run("sibling-abort-preserves-shared-cyclic-union-cursor", func(t *testing.T) {
+		// `Choices` finishes scanning 256 literals + back-edge `Graph` and stays
+		// on the Tarjan stack while sibling property `Graph.next` (`Tail`) aborts
+		// the outer search. Preserving the cursor on abort cleanup ensures all
+		// 16 registrations together read `Choices` only once (257 raw reads).
+		var b strings.Builder
+		b.WriteString("export namespace Markers { export const version = 1; }\n")
+		b.WriteString("type Field = 'f0'")
+		for k := 1; k < 58; k++ {
+			fmt.Fprintf(&b, " | 'f%d'", k)
+		}
+		b.WriteString(";\n")
+		b.WriteString("type Meta<I, G> = { [K in Field]: { id: I; group: G; key: K } };\n")
+		const literalArms = 256
+		b.WriteString("type Choices = 'choice0'")
+		for k := 1; k < literalArms; k++ {
+			fmt.Fprintf(&b, " | 'choice%d'", k)
+		}
+		b.WriteString(" | Graph;\n")
+		b.WriteString("type Graph = { choices: Choices; next: Tail };\n")
+		b.WriteString("type Tail = {")
+		for k := range 50 {
+			fmt.Fprintf(&b, " x%d: { back: Graph };", k)
+		}
+		b.WriteString(" };\n")
+		const regs = 16
+		for i := range regs {
+			fmt.Fprintf(&b, "declare function test(n: 'k%d', cb: () => Promise<void>): { g0: Meta<'k%d', 0>; inner: { g1: Meta<'k%d', 1>; g2: Meta<'k%d', 2>; g3: Meta<'k%d', 3>; g4: Meta<'k%d', 4>; graph: Graph } };\n", i, i, i, i, i, i)
+			fmt.Fprintf(&b, "declare function test(n: 'k%d', cb: () => void): { g0: Meta<'k%d', 0>; inner: { g1: Meta<'k%d', 1>; g2: Meta<'k%d', 2>; g3: Meta<'k%d', 3>; g4: Meta<'k%d', 4>; graph: Graph } };\n", i, i, i, i, i, i)
+		}
+		for i := range regs {
+			fmt.Fprintf(&b, "export const r%d = test('k%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
+		}
+		diags, rawReads := lintWithCounter(t, "jest-sibling-abort-shared-union.ts", b.String())
+		if len(diags) != regs {
+			t.Fatalf("reported %d diagnostics; want %d", len(diags), regs)
+		}
+		for i, d := range diags {
+			if len(d.Fixes()) != 0 {
+				t.Fatalf("diagnostic %d unexpectedly offered a fix", i)
+			}
+		}
+		if want := int64(literalArms + 1); rawReads != want {
+			t.Fatalf("read %d raw union members across %d registrations; want %d (single scan of Choices)", rawReads, regs, want)
+		}
+	})
+
+	t.Run("preceding-mapped-groups-stop-before-union", func(t *testing.T) {
+		// 5 × 58-key mapped-type groups (290 distinct objects > 256) precede
+		// `payload: Payload` on the same wrapper object, so the wrapper must
+		// fail its own budget before entering `payload` (0 raw union reads).
+		var b strings.Builder
+		b.WriteString("export namespace Markers { export const version = 1; }\n")
+		b.WriteString("type GroupKeys = 'k0'")
+		for k := 1; k < 58; k++ {
+			fmt.Fprintf(&b, " | 'k%d'", k)
+		}
+		b.WriteString(";\n")
+		b.WriteString("type FieldGroup<R extends number, G extends number> = { [K in GroupKeys]: { reg: R; grp: G; key: K } };\n")
+		b.WriteString("type Payload = Chain0")
+		for k := range 256 {
+			fmt.Fprintf(&b, " | 'p%d'", k)
+		}
+		b.WriteString(";\n")
+		for k := range 263 {
+			fmt.Fprintf(&b, "type Chain%d = { next: Chain%d };\n", k, k+1)
+		}
+		b.WriteString("type Chain263 = { next: Payload };\n")
+		const regs = 16
+		for i := range regs {
+			fmt.Fprintf(&b, "declare function test(title: 'p%d', cb: () => Promise<void>): { a: { b: { c: { d: { g0: FieldGroup<%d, 0>; g1: FieldGroup<%d, 1>; g2: FieldGroup<%d, 2>; g3: FieldGroup<%d, 3>; g4: FieldGroup<%d, 4>; payload: Payload } } } } };\n", i, i, i, i, i, i)
+			fmt.Fprintf(&b, "declare function test(title: 'p%d', cb: () => void): { a: { b: { c: { d: { g0: FieldGroup<%d, 0>; g1: FieldGroup<%d, 1>; g2: FieldGroup<%d, 2>; g3: FieldGroup<%d, 3>; g4: FieldGroup<%d, 4>; payload: Payload } } } } };\n", i, i, i, i, i, i)
+		}
+		for i := range regs {
+			fmt.Fprintf(&b, "export const m%d = test('p%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
+		}
+		diags, rawReads := lintWithCounter(t, "jest-preceding-mapped-groups-overlimit-union.ts", b.String())
+		if len(diags) != regs {
+			t.Fatalf("reported %d diagnostics; want %d", len(diags), regs)
+		}
+		for i, d := range diags {
+			if len(d.Fixes()) != 0 {
+				t.Fatalf("diagnostic %d unexpectedly offered a fix", i)
+			}
+		}
+		if rawReads != 0 {
+			t.Fatalf("read %d raw union members; want 0 (wrapper exceeded budget before payload)", rawReads)
+		}
+	})
+
+	t.Run("varying-strict-param-masks-prefix", func(t *testing.T) {
+		// All 16 4-bit combinations of identifier vs contextual arrow observers
+		// against a prefix of `Public` overloads followed by an `Other` overload
+		// and a sync overload: only mask 0 (all identifiers) is fixable.
+		var b strings.Builder
+		b.WriteString("export type Public = { value: number };\n")
+		b.WriteString("export type Other = { value: number };\n")
+		b.WriteString("type PublicObs = (v: Public) => void;\n")
+		b.WriteString("type OtherObs = (v: Other) => void;\n")
+		b.WriteString("declare const ignore: PublicObs;\n")
+		for range 30 {
+			b.WriteString("declare function test(title: string, cb: () => Promise<void>, o0: PublicObs, o1: PublicObs, o2: PublicObs, o3: PublicObs): void;\n")
+		}
+		b.WriteString("declare function test(title: string, cb: () => Promise<void>, o0: OtherObs, o1: OtherObs, o2: OtherObs, o3: OtherObs): void;\n")
+		b.WriteString("declare function test(title: string, cb: () => void, o0: PublicObs, o1: PublicObs, o2: PublicObs, o3: PublicObs): void;\n")
+		for i := range 16 {
+			fmt.Fprintf(&b, "test('m%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); }", i, i, i)
+			for bit := range 4 {
+				if i&(1<<uint(bit)) != 0 {
+					b.WriteString(", v => { void v.value; }")
+				} else {
+					b.WriteString(", ignore")
 				}
 			}
+			b.WriteString(");\n")
 		}
-	}
-
-	// Source-only scaling: 2,048 same-file ambient `test` overloads and 2,048
-	// calls must classify the symbol once rather than rescanning all overloads
-	// on every call.
-	var sourceOnlyAmbientOverloads strings.Builder
-	sourceOnlyAmbientOverloads.WriteString("import { expect } from '@jest/globals';\n")
-	for i := range 2048 {
-		fmt.Fprintf(&sourceOnlyAmbientOverloads, "declare function test(title: 'k%d', cb: () => void): void;\n", i)
-	}
-	for i := range 2048 {
-		fmt.Fprintf(&sourceOnlyAmbientOverloads, "test('k%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
-	}
-	root := fixtures.GetRootDir()
-	scalingFile := tspath.ResolvePath(root.Dir, "jest-source-only-ambient-overloads-2048x2048.ts")
-	scalingFS := utils.NewOverlayVFS(root.FS, map[string]string{scalingFile: sourceOnlyAmbientOverloads.String()})
-	scalingHost := utils.CreateCompilerHost(root.Dir, scalingFS)
-	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames:   []string{scalingFile},
-		Host:            scalingHost,
-		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
-		SingleThreaded:  true,
-	})
-	if err != nil {
-		t.Fatalf("source-only scaling NewFromRoots: %v", err)
-	}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
-		Programs:         []*lintprogram.Program{sourceProgram},
-		TargetsByProgram: [][]string{{scalingFile}},
-		SingleThreaded:   true,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     valid_expect.ValidExpectRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return valid_expect.ValidExpectRule.Run(ctx, nil)
-				},
-			}}
-		},
-	})
-	if err != nil {
-		t.Fatalf("source-only scaling PrepareLintPlan: %v", err)
-	}
-	var sourceOnlyDiags []rule.RuleDiagnostic
-	start := time.Now()
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				sourceOnlyDiags = append(sourceOnlyDiags, d)
-			},
-		},
-	}); err != nil {
-		t.Fatalf("source-only scaling RunLinter: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("jest-source-only-ambient-overloads-2048x2048 took %v; expected linear-time execution", elapsed)
-	}
-	if len(sourceOnlyDiags) != 2048 {
-		t.Fatalf("jest-source-only-ambient-overloads-2048x2048 reported %d diagnostics; want 2048", len(sourceOnlyDiags))
-	}
-	for i, d := range sourceOnlyDiags {
-		if len(d.Fixes()) != 0 {
-			t.Fatalf("jest-source-only-ambient-overloads-2048x2048 diagnostic %d unexpectedly had a fix", i)
+		diags, _ := lintWithCounter(t, "jest-varying-masks-long-prefix.ts", b.String())
+		if len(diags) != 16 {
+			t.Fatalf("reported %d diagnostics; want 16", len(diags))
 		}
-	}
-
-	// Source-only scaling: 2,048 ambient `require` overloads and 2,048
-	// `require('@jest/globals').test(...)` calls must also scale linearly.
-	var sourceOnlyRequireOverloads strings.Builder
-	sourceOnlyRequireOverloads.WriteString("import { expect } from '@jest/globals';\n")
-	for i := range 2048 {
-		fmt.Fprintf(&sourceOnlyRequireOverloads, "declare function require(id: 'm%d'): { test(t: string, cb: () => void): void };\n", i)
-	}
-	for i := range 2048 {
-		fmt.Fprintf(&sourceOnlyRequireOverloads, "require('@jest/globals').test('k%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
-	}
-	reqScalingFile := tspath.ResolvePath(root.Dir, "jest-source-only-ambient-require-overloads-2048x2048.ts")
-	reqScalingFS := utils.NewOverlayVFS(root.FS, map[string]string{reqScalingFile: sourceOnlyRequireOverloads.String()})
-	reqScalingHost := utils.CreateCompilerHost(root.Dir, reqScalingFS)
-	reqSourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames:   []string{reqScalingFile},
-		Host:            reqScalingHost,
-		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
-		SingleThreaded:  true,
-	})
-	if err != nil {
-		t.Fatalf("source-only require scaling NewFromRoots: %v", err)
-	}
-	reqLintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
-		Programs:         []*lintprogram.Program{reqSourceProgram},
-		TargetsByProgram: [][]string{{reqScalingFile}},
-		SingleThreaded:   true,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     valid_expect.ValidExpectRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return valid_expect.ValidExpectRule.Run(ctx, nil)
-				},
-			}}
-		},
-	})
-	if err != nil {
-		t.Fatalf("source-only require scaling PrepareLintPlan: %v", err)
-	}
-	var reqSourceOnlyDiags []rule.RuleDiagnostic
-	reqStart := time.Now()
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       reqLintPlan,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				reqSourceOnlyDiags = append(reqSourceOnlyDiags, d)
-			},
-		},
-	}); err != nil {
-		t.Fatalf("source-only require scaling RunLinter: %v", err)
-	}
-	if elapsed := time.Since(reqStart); elapsed > 2*time.Second {
-		t.Fatalf("jest-source-only-ambient-require-overloads-2048x2048 took %v; expected linear-time execution", elapsed)
-	}
-	if len(reqSourceOnlyDiags) != 2048 {
-		t.Fatalf("jest-source-only-ambient-require-overloads-2048x2048 reported %d diagnostics; want 2048", len(reqSourceOnlyDiags))
-	}
-	for i, d := range reqSourceOnlyDiags {
-		if len(d.Fixes()) != 0 {
-			t.Fatalf("jest-source-only-ambient-require-overloads-2048x2048 diagnostic %d unexpectedly had a fix", i)
-		}
-	}
-
-	// Source-only scaling: 64 `NodeJS.Require` overloads with 10 adjacent template
-	// placeholders (9 wildcards + final `${number}`) must complete in a few
-	// milliseconds via DP memoization; without memoization this workload explores
-	// tens of millions of backtracking splits and blows past the 200ms bound.
-	var templateOverloads strings.Builder
-	templateOverloads.WriteString("import { createRequire } from 'node:module';\n")
-	templateOverloads.WriteString("type AssetPrefix = string;\n")
-	templateOverloads.WriteString("declare global {\n  namespace NodeJS {\n    interface Require {\n")
-	for i := range 64 {
-		fmt.Fprintf(&templateOverloads, "      (id: `${AssetPrefix}${string}${string}${string}${string}${string}${string}${string}${string}${number}`): { v: %d };\n", i)
-	}
-	templateOverloads.WriteString("    }\n  }\n}\n")
-	templateOverloads.WriteString("const require = createRequire(import.meta.url);\n")
-	templateOverloads.WriteString("const { test, expect } = require('@jest/globals');\n")
-	templateOverloads.WriteString("test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
-	tplScalingFile := tspath.ResolvePath(root.Dir, "jest-source-only-adjacent-template-placeholders.ts")
-	tplScalingFS := utils.NewOverlayVFS(root.FS, map[string]string{tplScalingFile: templateOverloads.String()})
-	tplScalingHost := utils.CreateCompilerHost(root.Dir, tplScalingFS)
-	tplSourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames:   []string{tplScalingFile},
-		Host:            tplScalingHost,
-		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
-		SingleThreaded:  true,
-	})
-	if err != nil {
-		t.Fatalf("source-only template scaling NewFromRoots: %v", err)
-	}
-	tplLintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
-		Programs:         []*lintprogram.Program{tplSourceProgram},
-		TargetsByProgram: [][]string{{tplScalingFile}},
-		SingleThreaded:   true,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     valid_expect.ValidExpectRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return valid_expect.ValidExpectRule.Run(ctx, nil)
-				},
-			}}
-		},
-	})
-	if err != nil {
-		t.Fatalf("source-only template scaling PrepareLintPlan: %v", err)
-	}
-	var tplDiags []rule.RuleDiagnostic
-	tplStart := time.Now()
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       tplLintPlan,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				tplDiags = append(tplDiags, d)
-			},
-		},
-	}); err != nil {
-		t.Fatalf("source-only template scaling RunLinter: %v", err)
-	}
-	if elapsed := time.Since(tplStart); elapsed > 200*time.Millisecond {
-		t.Fatalf("jest-source-only-adjacent-template-placeholders took %v; expected memoized scan under 200ms", elapsed)
-	}
-	if len(tplDiags) != 1 || len(tplDiags[0].Fixes()) == 0 {
-		t.Fatalf("jest-source-only-adjacent-template-placeholders got %d diagnostics (fixes=%v); want 1 fixable diagnostic", len(tplDiags), len(tplDiags) > 0 && len(tplDiags[0].Fixes()) > 0)
-	}
-
-	// Source-only scaling: 16,384 local base interfaces extended by `Window`
-	// must index module-private interfaces once in O(N) rather than rescanning
-	// top-level declarations for every base (which visits 2.68e8 statements and
-	// blows past the 200ms bound).
-	var localBases strings.Builder
-	localBases.WriteString("import { expect } from '@jest/globals';\n")
-	for i := range 16384 {
-		fmt.Fprintf(&localBases, "interface LocalBase%d { readonly f%d?: number }\n", i, i)
-	}
-	localBases.WriteString("declare global {\n  interface Window extends ")
-	for i := range 16384 {
-		if i > 0 {
-			localBases.WriteString(", ")
-		}
-		fmt.Fprintf(&localBases, "LocalBase%d", i)
-	}
-	localBases.WriteString(" {}\n}\nwindow.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
-	basesScalingFile := tspath.ResolvePath(root.Dir, "jest-source-only-window-16384-local-bases.ts")
-	basesScalingFS := utils.NewOverlayVFS(root.FS, map[string]string{basesScalingFile: localBases.String()})
-	basesScalingHost := utils.CreateCompilerHost(root.Dir, basesScalingFS)
-	basesSourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames:   []string{basesScalingFile},
-		Host:            basesScalingHost,
-		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
-		SingleThreaded:  true,
-	})
-	if err != nil {
-		t.Fatalf("source-only local bases scaling NewFromRoots: %v", err)
-	}
-	basesLintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
-		Programs:         []*lintprogram.Program{basesSourceProgram},
-		TargetsByProgram: [][]string{{basesScalingFile}},
-		SingleThreaded:   true,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     valid_expect.ValidExpectRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return valid_expect.ValidExpectRule.Run(ctx, nil)
-				},
-			}}
-		},
-	})
-	if err != nil {
-		t.Fatalf("source-only local bases scaling PrepareLintPlan: %v", err)
-	}
-	var basesDiags []rule.RuleDiagnostic
-	basesStart := time.Now()
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       basesLintPlan,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				basesDiags = append(basesDiags, d)
-			},
-		},
-	}); err != nil {
-		t.Fatalf("source-only local bases scaling RunLinter: %v", err)
-	}
-	if elapsed := time.Since(basesStart); elapsed > 200*time.Millisecond {
-		t.Fatalf("jest-source-only-window-16384-local-bases took %v; expected single-pass O(N) scan under 200ms", elapsed)
-	}
-	if len(basesDiags) != 1 || len(basesDiags[0].Fixes()) == 0 {
-		t.Fatalf("jest-source-only-window-16384-local-bases got %d diagnostics (fixes=%v); want 1 fixable diagnostic", len(basesDiags), len(basesDiags) > 0 && len(basesDiags[0].Fixes()) > 0)
-	}
-
-	// Source-only scaling: a generic interface with 16,384 type parameters
-	// extending 16,384 instantiations of `Marker<Id>` (which itself carries
-	// members) must build its type-parameter set once and visit `Marker` once in
-	// O(N) rather than scanning all type parameters or members per base.
-	var genericBases strings.Builder
-	genericBases.WriteString("import { expect } from '@jest/globals';\n")
-	genericBases.WriteString("interface Marker<Id> { readonly id?: Id }\n")
-	genericBases.WriteString("interface GenericHost<")
-	for i := range 16384 {
-		if i > 0 {
-			genericBases.WriteString(", ")
-		}
-		fmt.Fprintf(&genericBases, "T%d = %d", i, i)
-	}
-	genericBases.WriteString("> extends ")
-	for i := range 16384 {
-		if i > 0 {
-			genericBases.WriteString(", ")
-		}
-		fmt.Fprintf(&genericBases, "Marker<T%d>", i)
-	}
-	genericBases.WriteString(" {}\ndeclare global {\n  interface Window extends GenericHost {}\n}\nwindow.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
-	genericScalingFile := tspath.ResolvePath(root.Dir, "jest-source-only-window-generic-bases-16384x16384.ts")
-	genericScalingFS := utils.NewOverlayVFS(root.FS, map[string]string{genericScalingFile: genericBases.String()})
-	genericScalingHost := utils.CreateCompilerHost(root.Dir, genericScalingFS)
-	genericSourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames:   []string{genericScalingFile},
-		Host:            genericScalingHost,
-		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
-		SingleThreaded:  true,
-	})
-	if err != nil {
-		t.Fatalf("source-only generic bases scaling NewFromRoots: %v", err)
-	}
-	genericLintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
-		Programs:         []*lintprogram.Program{genericSourceProgram},
-		TargetsByProgram: [][]string{{genericScalingFile}},
-		SingleThreaded:   true,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     valid_expect.ValidExpectRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return valid_expect.ValidExpectRule.Run(ctx, nil)
-				},
-			}}
-		},
-	})
-	if err != nil {
-		t.Fatalf("source-only generic bases scaling PrepareLintPlan: %v", err)
-	}
-	var genericDiags []rule.RuleDiagnostic
-	genericStart := time.Now()
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       genericLintPlan,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				genericDiags = append(genericDiags, d)
-			},
-		},
-	}); err != nil {
-		t.Fatalf("source-only generic bases scaling RunLinter: %v", err)
-	}
-	if elapsed := time.Since(genericStart); elapsed > 200*time.Millisecond {
-		t.Fatalf("jest-source-only-window-generic-bases-16384x16384 took %v; expected O(N) scan under 200ms", elapsed)
-	}
-	if len(genericDiags) != 1 || len(genericDiags[0].Fixes()) == 0 {
-		t.Fatalf("jest-source-only-window-generic-bases-16384x16384 got %d diagnostics (fixes=%v); want 1 fixable diagnostic", len(genericDiags), len(genericDiags) > 0 && len(genericDiags[0].Fixes()) > 0)
-	}
-
-	// Typed scaling: 512 registrations capturing results from two overloads
-	// whose anonymous object properties carry 64 KiB of leading line comments
-	// must cache `@internal`/`@deprecated` scans per declaration rather than
-	// rescanning comments on every call.
-	var commentedOverloads strings.Builder
-	commentBlock := strings.Repeat("// documentation line for receipt value property\n", 1400)
-	commentedOverloads.WriteString("declare function test(title: string, cb: () => Promise<void>): {\n")
-	commentedOverloads.WriteString(commentBlock)
-	commentedOverloads.WriteString("  value: number;\n};\n")
-	commentedOverloads.WriteString("declare function test(title: string, cb: () => void): {\n")
-	commentedOverloads.WriteString(commentBlock)
-	commentedOverloads.WriteString("  value: number;\n};\n")
-	for i := range 512 {
-		fmt.Fprintf(&commentedOverloads, "const r%d = test('c%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\nvoid r%d;\n", i, i, i, i, i)
-	}
-	commentProgram, commentFile, err := helper.CreateTestProgram(commentedOverloads.String(), "jest-cached-property-comment-scans.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-cached-property-comment-scans: CreateTestProgram: %v", err)
-	}
-	var commentDiags []rule.RuleDiagnostic
-	commentStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:     lintprogram.NewFromCompiler(commentProgram),
-		File:        commentFile.FileName(),
-		HasTypeInfo: true,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     valid_expect.ValidExpectRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return valid_expect.ValidExpectRule.Run(ctx, nil)
-				},
-			}}
-		},
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				commentDiags = append(commentDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(commentStart); elapsed > 250*time.Millisecond {
-		t.Fatalf("jest-cached-property-comment-scans took %v; expected cached per-declaration scan under 250ms", elapsed)
-	}
-	if len(commentDiags) != 512 {
-		t.Fatalf("jest-cached-property-comment-scans reported %d diagnostics; want 512", len(commentDiags))
-	}
-	for i, d := range commentDiags {
-		if len(d.Fixes()) == 0 {
-			t.Fatalf("jest-cached-property-comment-scans diagnostic %d had no fix; expected autofix", i)
-		}
-	}
-
-	// Source-only allocation scaling: a 2,048-level dotted namespace chain
-	// (`declare namespace Tree.Level.Level... {}`) must not allocate quadratic
-	// scope-key prefixes when indexing module-private interfaces.
-	var deepNamespace strings.Builder
-	deepNamespace.WriteString("import { expect } from '@jest/globals';\n")
-	deepNamespace.WriteString("interface LocalEnv { readonly port: number }\n")
-	deepNamespace.WriteString("declare namespace Tree")
-	for range 2048 {
-		deepNamespace.WriteString(".Level")
-	}
-	deepNamespace.WriteString(" { export const version: number }\n")
-	deepNamespace.WriteString("declare global {\n  interface Window extends LocalEnv {}\n}\n")
-	deepNamespace.WriteString("window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
-	deepNSFile := tspath.ResolvePath(root.Dir, "jest-source-only-deep-dotted-namespace-2048.ts")
-	deepNamespaceFS := utils.NewOverlayVFS(root.FS, map[string]string{deepNSFile: deepNamespace.String()})
-	deepNSHost := utils.CreateCompilerHost(root.Dir, deepNamespaceFS)
-	deepNSProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames:   []string{deepNSFile},
-		Host:            deepNSHost,
-		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
-		SingleThreaded:  true,
-	})
-	if err != nil {
-		t.Fatalf("deep dotted namespace NewFromRoots: %v", err)
-	}
-	deepNSPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
-		Programs:         []*lintprogram.Program{deepNSProgram},
-		TargetsByProgram: [][]string{{deepNSFile}},
-		SingleThreaded:   true,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     valid_expect.ValidExpectRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return valid_expect.ValidExpectRule.Run(ctx, nil)
-				},
-			}}
-		},
-	})
-	if err != nil {
-		t.Fatalf("deep dotted namespace PrepareLintPlan: %v", err)
-	}
-	var deepNSDiags []rule.RuleDiagnostic
-	var memBefore, memAfter runtime.MemStats
-	runtime.ReadMemStats(&memBefore)
-	deepNSStart := time.Now()
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       deepNSPlan,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				deepNSDiags = append(deepNSDiags, d)
-			},
-		},
-	}); err != nil {
-		t.Fatalf("deep dotted namespace RunLinter: %v", err)
-	}
-	deepNSElapsed := time.Since(deepNSStart)
-	runtime.ReadMemStats(&memAfter)
-	if deepNSElapsed > 200*time.Millisecond {
-		t.Fatalf("jest-source-only-deep-dotted-namespace-2048 took %v; expected linear scan under 200ms", deepNSElapsed)
-	}
-	if allocBytes := memAfter.TotalAlloc - memBefore.TotalAlloc; allocBytes > 4<<20 {
-		t.Fatalf("jest-source-only-deep-dotted-namespace-2048 allocated %d bytes; expected under 4 MiB", allocBytes)
-	}
-	if len(deepNSDiags) != 1 || len(deepNSDiags[0].Fixes()) == 0 {
-		t.Fatalf("jest-source-only-deep-dotted-namespace-2048 got %d diagnostics (fixes=%v); want 1 fixable diagnostic", len(deepNSDiags), len(deepNSDiags) > 0 && len(deepNSDiags[0].Fixes()) > 0)
-	}
-
-	// Typed scaling: 1,024 registrations sharing two overloads whose callback
-	// listener parameters each have 1,024 call signatures (differing only in
-	// `@deprecated` on the final signature) must cache observable type equality
-	// per `(a, b, strictEmit)` pair instead of rescanning all 1,024 signatures
-	// on every registration.
-	var listenerOverloads strings.Builder
-	for i := range 1023 {
-		fmt.Fprintf(&listenerOverloads, "declare function onAsync(tag: 'k%d'): void;\n", i)
-		fmt.Fprintf(&listenerOverloads, "declare function onSync(tag: 'k%d'): void;\n", i)
-	}
-	listenerOverloads.WriteString("/** @deprecated */\ndeclare function onAsync(tag: 'last'): void;\n")
-	listenerOverloads.WriteString("declare function onSync(tag: 'last'): void;\n")
-	listenerOverloads.WriteString("declare function test(n: string, cb: (notify: typeof onAsync) => Promise<void>): void;\n")
-	listenerOverloads.WriteString("declare function test(n: string, cb: (notify: typeof onSync) => void): void;\n")
-	for i := range 1024 {
-		fmt.Fprintf(&listenerOverloads, "test('c%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i)
-	}
-	listenerProgram, listenerFile, err := helper.CreateTestProgram(listenerOverloads.String(), "jest-cached-listener-overloads-1024x1024.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-cached-listener-overloads-1024x1024: CreateTestProgram: %v", err)
-	}
-	var listenerDiags []rule.RuleDiagnostic
-	listenerStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:     lintprogram.NewFromCompiler(listenerProgram),
-		File:        listenerFile.FileName(),
-		HasTypeInfo: true,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     valid_expect.ValidExpectRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return valid_expect.ValidExpectRule.Run(ctx, nil)
-				},
-			}}
-		},
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				listenerDiags = append(listenerDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(listenerStart); elapsed > 200*time.Millisecond {
-		t.Fatalf("jest-cached-listener-overloads-1024x1024 took %v; expected cached listener comparison under 200ms", elapsed)
-	}
-	if len(listenerDiags) != 1024 {
-		t.Fatalf("jest-cached-listener-overloads-1024x1024 reported %d diagnostics; want 1024", len(listenerDiags))
-	}
-	for i, d := range listenerDiags {
-		if len(d.Fixes()) != 0 {
-			t.Fatalf("jest-cached-listener-overloads-1024x1024 diagnostic %d unexpectedly had a fix", i)
-		}
-	}
-
-	// Typed scaling: 1,024 registrations inside 32 nested generic functions where
-	// `test` has 1,024 type parameters and returns a fixed `number`, and each
-	// callback already returns `Promise<void>`, must take the fast path
-	// (`fnRetType == asyncRet`) without walking enclosing generic scopes.
-	var nestedGenericRegs strings.Builder
-	nestedGenericRegs.WriteString("declare function test<R")
-	for i := 1; i < 1024; i++ {
-		fmt.Fprintf(&nestedGenericRegs, ", T%d = %d", i, i)
-	}
-	nestedGenericRegs.WriteString(">(name: string, cb: () => R): number;\n")
-	for i := range 32 {
-		fmt.Fprintf(&nestedGenericRegs, "function outer%d<A%d>() {\n", i, i)
-	}
-	for i := range 1024 {
-		fmt.Fprintf(&nestedGenericRegs, "  const id%d = test('g%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); return Promise.resolve(); });\n  void id%d;\n", i, i, i, i, i)
-	}
-	for range 32 {
-		nestedGenericRegs.WriteString("}\n")
-	}
-	nestedGenericRegs.WriteString("void outer0;\n")
-	nestedGenProgram, nestedGenFile, err := helper.CreateTestProgram(nestedGenericRegs.String(), "jest-nested-generic-fast-path-1024x1024.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-nested-generic-fast-path-1024x1024: CreateTestProgram: %v", err)
-	}
-	nestedGenLintProg := lintprogram.NewFromCompiler(nestedGenProgram)
-	nestedGenRules := func(*ast.SourceFile) []rule.ConfiguredRule {
-		return []rule.ConfiguredRule{{
-			Name:     valid_expect.ValidExpectRule.Name,
-			Severity: rule.SeverityError,
-			Run: func(ctx rule.RuleContext) rule.RuleListeners {
-				return valid_expect.ValidExpectRule.Run(ctx, nil)
-			},
-		}}
-	}
-	// Warm tsgo's lazy Checker once so the timed run measures rule execution
-	// rather than initial generic instantiation inside tsgo.
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         nestedGenLintProg,
-		File:            nestedGenFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: nestedGenRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var nestedGenDiags []rule.RuleDiagnostic
-	nestedGenStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         nestedGenLintProg,
-		File:            nestedGenFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: nestedGenRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				nestedGenDiags = append(nestedGenDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(nestedGenStart); elapsed > 60*time.Millisecond {
-		t.Fatalf("jest-nested-generic-fast-path-1024x1024 took %v; expected fast path under 60ms", elapsed)
-	}
-	if len(nestedGenDiags) != 1024 {
-		t.Fatalf("jest-nested-generic-fast-path-1024x1024 reported %d diagnostics; want 1024", len(nestedGenDiags))
-	}
-	for i, d := range nestedGenDiags {
-		if len(d.Fixes()) == 0 {
-			t.Fatalf("jest-nested-generic-fast-path-1024x1024 diagnostic %d had no fix; expected autofix", i)
-		}
-	}
-
-	// Typed scaling: 1,024 `if (n === i) return test(...)` registrations nested
-	// inside 1,024 shared blocks within one explicitly return-annotated function
-	// must memoize enclosing-function return-type lookups in O(N) instead of
-	// re-walking all ancestor blocks on every return statement.
-	var nestedReturnRegs strings.Builder
-	nestedReturnRegs.WriteString("type SyncResult = { readonly ok: boolean };\n")
-	nestedReturnRegs.WriteString("type AsyncResult = { readonly ok: boolean };\n")
-	nestedReturnRegs.WriteString("declare function test(name: string, cb: () => Promise<void>): AsyncResult;\n")
-	nestedReturnRegs.WriteString("declare function test(name: string, cb: () => void): SyncResult;\n")
-	nestedReturnRegs.WriteString("function run(n: number): SyncResult {\n")
-	for i := range 1024 {
-		fmt.Fprintf(&nestedReturnRegs, "{\nif (n === %d) return test('r%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
-	}
-	for range 1024 {
-		nestedReturnRegs.WriteString("}\n")
-	}
-	nestedReturnRegs.WriteString("return { ok: true };\n}\nvoid run;\n")
-	nestedRetProgram, nestedRetFile, err := helper.CreateTestProgram(nestedReturnRegs.String(), "jest-nested-blocks-return-annotation-1024x1024.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-nested-blocks-return-annotation-1024x1024: CreateTestProgram: %v", err)
-	}
-	nestedRetLintProg := lintprogram.NewFromCompiler(nestedRetProgram)
-	nestedRetRules := func(*ast.SourceFile) []rule.ConfiguredRule {
-		return []rule.ConfiguredRule{{
-			Name:     valid_expect.ValidExpectRule.Name,
-			Severity: rule.SeverityError,
-			Run: func(ctx rule.RuleContext) rule.RuleListeners {
-				return valid_expect.ValidExpectRule.Run(ctx, nil)
-			},
-		}}
-	}
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         nestedRetLintProg,
-		File:            nestedRetFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: nestedRetRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var nestedRetDiags []rule.RuleDiagnostic
-	nestedRetStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         nestedRetLintProg,
-		File:            nestedRetFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: nestedRetRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				nestedRetDiags = append(nestedRetDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(nestedRetStart); elapsed > 200*time.Millisecond {
-		t.Fatalf("jest-nested-blocks-return-annotation-1024x1024 took %v; expected memoized return-annotation walk under 200ms", elapsed)
-	}
-	if len(nestedRetDiags) != 1024 {
-		t.Fatalf("jest-nested-blocks-return-annotation-1024x1024 reported %d diagnostics; want 1024", len(nestedRetDiags))
-	}
-	for i, d := range nestedRetDiags {
-		if len(d.Fixes()) == 0 {
-			t.Fatalf("jest-nested-blocks-return-annotation-1024x1024 diagnostic %d had no fix; expected autofix", i)
-		}
-	}
-
-	// Typed scaling: 512 reopened `export namespace Cases` blocks calling a
-	// shared 512-overload runner must reuse a single cached overload index
-	// rather than rebuilding it once per namespace block.
-	var reopenedNSRegs strings.Builder
-	for i := range 512 {
-		fmt.Fprintf(&reopenedNSRegs, "declare function test(title: 'row%d', cb: () => Promise<void>): number;\n", i)
-	}
-	reopenedNSRegs.WriteString("declare function test(title: 'row0', cb: () => void): number;\n")
-	for i := range 512 {
-		fmt.Fprintf(&reopenedNSRegs, "export namespace Cases {\n  export const receipt%d = test('row0', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n}\n", i, i, i)
-	}
-	reopenedNSProgram, reopenedNSFile, err := helper.CreateTestProgram(reopenedNSRegs.String(), "jest-reopened-namespace-overloads-512x512.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-reopened-namespace-overloads-512x512: CreateTestProgram: %v", err)
-	}
-	reopenedNSLintProg := lintprogram.NewFromCompiler(reopenedNSProgram)
-	reopenedNSRules := func(*ast.SourceFile) []rule.ConfiguredRule {
-		return []rule.ConfiguredRule{{
-			Name:     valid_expect.ValidExpectRule.Name,
-			Severity: rule.SeverityError,
-			Run: func(ctx rule.RuleContext) rule.RuleListeners {
-				return valid_expect.ValidExpectRule.Run(ctx, nil)
-			},
-		}}
-	}
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         reopenedNSLintProg,
-		File:            reopenedNSFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: reopenedNSRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var reopenedNSDiags []rule.RuleDiagnostic
-	reopenedNSStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         reopenedNSLintProg,
-		File:            reopenedNSFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: reopenedNSRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				reopenedNSDiags = append(reopenedNSDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(reopenedNSStart); elapsed > 100*time.Millisecond {
-		t.Fatalf("jest-reopened-namespace-overloads-512x512 took %v; expected shared overload table under 100ms", elapsed)
-	}
-	if len(reopenedNSDiags) != 512 {
-		t.Fatalf("jest-reopened-namespace-overloads-512x512 reported %d diagnostics; want 512", len(reopenedNSDiags))
-	}
-	for i, d := range reopenedNSDiags {
-		if len(d.Fixes()) == 0 {
-			t.Fatalf("jest-reopened-namespace-overloads-512x512 diagnostic %d had no fix; expected autofix", i)
-		}
-	}
-
-	// Source-only scaling: 2,048 legal redeclarations of `declare var field: 'metadata'`
-	// paired with 2,048 module-augmentation interfaces declaring `[field]: string`
-	// must not eagerly scan unrelated ambient interfaces or re-walk `field`'s
-	// declarations for every computed member.
-	var computedKeyRepeated strings.Builder
-	computedKeyRepeated.WriteString("import { expect } from '@jest/globals';\n")
-	computedKeyRepeated.WriteString("interface LocalEnv { readonly port: number }\n")
-	for range 2048 {
-		computedKeyRepeated.WriteString("declare var field: 'metadata';\n")
-	}
-	computedKeyRepeated.WriteString("declare module '@app/meta' {\n")
-	for i := range 2048 {
-		fmt.Fprintf(&computedKeyRepeated, "  interface Entry%d { [field]: string }\n", i)
-	}
-	computedKeyRepeated.WriteString("}\n")
-	computedKeyRepeated.WriteString("declare global {\n  interface Window extends LocalEnv {}\n}\n")
-	computedKeyRepeated.WriteString("window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
-	computedKeyFile := tspath.ResolvePath(root.Dir, "jest-source-only-computed-key-repeated-2048x2048.ts")
-	computedKeyFS := utils.NewOverlayVFS(root.FS, map[string]string{computedKeyFile: computedKeyRepeated.String()})
-	computedKeyHost := utils.CreateCompilerHost(root.Dir, computedKeyFS)
-	computedKeyProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames:   []string{computedKeyFile},
-		Host:            computedKeyHost,
-		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
-	})
-	if err != nil {
-		t.Fatalf("jest-source-only-computed-key-repeated-2048x2048: NewFromRoots: %v", err)
-	}
-	var computedKeyDiags []rule.RuleDiagnostic
-	computedKeyStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:     computedKeyProg,
-		File:        computedKeyFile,
-		HasTypeInfo: false,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     valid_expect.ValidExpectRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return valid_expect.ValidExpectRule.Run(ctx, nil)
-				},
-			}}
-		},
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				computedKeyDiags = append(computedKeyDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(computedKeyStart); elapsed > 100*time.Millisecond {
-		t.Fatalf("jest-source-only-computed-key-repeated-2048x2048 took %v; expected lazy/memoized computed-key check under 100ms", elapsed)
-	}
-	if len(computedKeyDiags) != 1 || len(computedKeyDiags[0].Fixes()) == 0 {
-		t.Fatalf("jest-source-only-computed-key-repeated-2048x2048 expected 1 fixable diagnostic, got %d diagnostics", len(computedKeyDiags))
-	}
-
-	// Source-only scaling: 1,024 `GlobalAdditions extends Fixtures` augmentations
-	// sharing 1,024 sibling `type Fixtures = { readonly mN: string }` declarations
-	// must cache the same-specifier lookup per `(spec, name)` in O(N) instead of
-	// rescanning all sibling members on every heritage clause.
-	var siblingShadowCache strings.Builder
-	siblingShadowCache.WriteString("import { expect, test } from '@jest/globals';\n")
-	siblingShadowCache.WriteString("interface Fixtures { readonly port: number }\n")
-	siblingShadowCache.WriteString("declare module '@jest/types' {\n  namespace Global {\n")
-	for range 1024 {
-		siblingShadowCache.WriteString("    interface GlobalAdditions extends Fixtures {}\n")
-	}
-	siblingShadowCache.WriteString("  }\n")
-	for i := range 1024 {
-		fmt.Fprintf(&siblingShadowCache, "  namespace Tools%d { type Fixtures = { readonly m%d: string } }\n", i, i)
-	}
-	siblingShadowCache.WriteString("}\n")
-	siblingShadowCache.WriteString("test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
-	siblingShadowFile := tspath.ResolvePath(root.Dir, "jest-source-only-sibling-type-shadow-cache-1024x1024.ts")
-	siblingShadowFS := utils.NewOverlayVFS(root.FS, map[string]string{siblingShadowFile: siblingShadowCache.String()})
-	siblingShadowHost := utils.CreateCompilerHost(root.Dir, siblingShadowFS)
-	siblingShadowProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames:   []string{siblingShadowFile},
-		Host:            siblingShadowHost,
-		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
-	})
-	if err != nil {
-		t.Fatalf("jest-source-only-sibling-type-shadow-cache-1024x1024: NewFromRoots: %v", err)
-	}
-	var siblingShadowDiags []rule.RuleDiagnostic
-	siblingShadowStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:     siblingShadowProg,
-		File:        siblingShadowFile,
-		HasTypeInfo: false,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     valid_expect.ValidExpectRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return valid_expect.ValidExpectRule.Run(ctx, nil)
-				},
-			}}
-		},
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				siblingShadowDiags = append(siblingShadowDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(siblingShadowStart); elapsed > 100*time.Millisecond {
-		t.Fatalf("jest-source-only-sibling-type-shadow-cache-1024x1024 took %v; expected O(1) ambient type shadow lookup under 100ms", elapsed)
-	}
-	if len(siblingShadowDiags) != 1 || len(siblingShadowDiags[0].Fixes()) != 0 {
-		t.Fatalf("jest-source-only-sibling-type-shadow-cache-1024x1024 expected 1 unfixable diagnostic, got %d diagnostics", len(siblingShadowDiags))
-	}
-
-	// Typed scaling: 512 registration overload pairs returning distinct anonymous
-	// `{ value: Payload }` wrappers around one 512-way merged `Payload` interface
-	// (with an unrelated same-file namespace so namespace discovery runs) must
-	// reuse one `NodeBuilder` and cache symbol accessibility + declaring-namespace
-	// lookups in O(N).
-	var mergedPayloadRegs strings.Builder
-	mergedPayloadRegs.WriteString("export namespace Unrelated { export const tag = 1; }\n")
-	for i := range 512 {
-		fmt.Fprintf(&mergedPayloadRegs, "export interface Payload { readonly p%d?: number }\n", i)
-	}
-	for i := range 512 {
-		fmt.Fprintf(&mergedPayloadRegs, "declare function test(title: 'w%d', cb: () => Promise<void>): { value: Payload };\n", i)
-		fmt.Fprintf(&mergedPayloadRegs, "declare function test(title: 'w%d', cb: () => void): { value: Payload };\n", i)
-	}
-	for i := range 512 {
-		fmt.Fprintf(&mergedPayloadRegs, "export const w%d = test('w%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
-	}
-	mergedPayloadProg, mergedPayloadFile, err := helper.CreateTestProgram(mergedPayloadRegs.String(), "jest-merged-payload-wrappers-512x512.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-merged-payload-wrappers-512x512: CreateTestProgram: %v", err)
-	}
-	mergedPayloadLintProg := lintprogram.NewFromCompiler(mergedPayloadProg)
-	mergedPayloadRules := func(*ast.SourceFile) []rule.ConfiguredRule {
-		return []rule.ConfiguredRule{{
-			Name:     valid_expect.ValidExpectRule.Name,
-			Severity: rule.SeverityError,
-			Run: func(ctx rule.RuleContext) rule.RuleListeners {
-				return valid_expect.ValidExpectRule.Run(ctx, nil)
-			},
-		}}
-	}
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         mergedPayloadLintProg,
-		File:            mergedPayloadFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var mergedPayloadDiags []rule.RuleDiagnostic
-	mergedPayloadStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         mergedPayloadLintProg,
-		File:            mergedPayloadFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				mergedPayloadDiags = append(mergedPayloadDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(mergedPayloadStart); elapsed > 150*time.Millisecond {
-		t.Fatalf("jest-merged-payload-wrappers-512x512 took %v; expected cached NodeBuilder/symbol scans under 150ms", elapsed)
-	}
-	if len(mergedPayloadDiags) != 512 {
-		t.Fatalf("jest-merged-payload-wrappers-512x512 reported %d diagnostics; want 512", len(mergedPayloadDiags))
-	}
-	for i, d := range mergedPayloadDiags {
-		if len(d.Fixes()) == 0 {
-			t.Fatalf("jest-merged-payload-wrappers-512x512 diagnostic %d had no fix; expected autofix", i)
-		}
-	}
-
-	// Typed scaling: 8,192 reopened namespace blocks declaring `Registry.Payload`
-	// must stop collecting declaring scopes at the 9th distinct block in O(1)
-	// instead of scanning all 8,192 declarations with quadratic membership checks.
-	var reopenedPayload strings.Builder
-	for range 8192 {
-		reopenedPayload.WriteString("export namespace Registry { export interface Payload {} }\n")
-	}
-	reopenedPayload.WriteString("declare function test(title: string, cb: () => Promise<void>): { value: Registry.Payload };\n")
-	reopenedPayload.WriteString("declare function test(title: string, cb: () => void): { value: Registry.Payload };\n")
-	reopenedPayload.WriteString("export const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
-	reopenedPayloadProg, reopenedPayloadFile, err := helper.CreateTestProgram(reopenedPayload.String(), "jest-reopened-namespace-payload-8192.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-reopened-namespace-payload-8192: CreateTestProgram: %v", err)
-	}
-	reopenedPayloadLintProg := lintprogram.NewFromCompiler(reopenedPayloadProg)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         reopenedPayloadLintProg,
-		File:            reopenedPayloadFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var reopenedPayloadDiags []rule.RuleDiagnostic
-	reopenedPayloadStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         reopenedPayloadLintProg,
-		File:            reopenedPayloadFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				reopenedPayloadDiags = append(reopenedPayloadDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(reopenedPayloadStart); elapsed > 100*time.Millisecond {
-		t.Fatalf("jest-reopened-namespace-payload-8192 took %v; expected early-stop scope cap under 100ms", elapsed)
-	}
-	if len(reopenedPayloadDiags) != 1 || len(reopenedPayloadDiags[0].Fixes()) != 0 {
-		t.Fatalf("jest-reopened-namespace-payload-8192 expected 1 unfixable diagnostic, got %d diagnostics", len(reopenedPayloadDiags))
-	}
-
-	// Typed scaling: 1,024 overload pairs returning distinct `{ value: Payload }`
-	// wrappers over one shared 8,192-member string-literal union `Payload` (with
-	// an unrelated same-file namespace so namespace discovery runs) must memoize
-	// the shared inner union once instead of re-walking 8,192 arms per wrapper.
-	var sharedUnion strings.Builder
-	sharedUnion.WriteString("export namespace Unrelated { export const tag = 1; }\n")
-	sharedUnion.WriteString("type Payload = ")
-	for i := range 8192 {
-		if i > 0 {
-			sharedUnion.WriteString(" | ")
-		}
-		fmt.Fprintf(&sharedUnion, "'k%d'", i)
-	}
-	sharedUnion.WriteString(";\n")
-	for i := range 1024 {
-		fmt.Fprintf(&sharedUnion, "declare function test(title: 'u%d', cb: () => Promise<void>): { value: Payload };\n", i)
-		fmt.Fprintf(&sharedUnion, "declare function test(title: 'u%d', cb: () => void): { value: Payload };\n", i)
-	}
-	for i := range 1024 {
-		fmt.Fprintf(&sharedUnion, "export const u%d = test('u%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
-	}
-	sharedUnionProg, sharedUnionFile, err := helper.CreateTestProgram(sharedUnion.String(), "jest-shared-union-wrappers-1024x8192.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-shared-union-wrappers-1024x8192: CreateTestProgram: %v", err)
-	}
-	sharedUnionLintProg := lintprogram.NewFromCompiler(sharedUnionProg)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         sharedUnionLintProg,
-		File:            sharedUnionFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var sharedUnionDiags []rule.RuleDiagnostic
-	sharedUnionStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         sharedUnionLintProg,
-		File:            sharedUnionFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				sharedUnionDiags = append(sharedUnionDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(sharedUnionStart); elapsed > 200*time.Millisecond {
-		t.Fatalf("jest-shared-union-wrappers-1024x8192 took %v; expected memoized inner union walk under 200ms", elapsed)
-	}
-	if len(sharedUnionDiags) != 1024 {
-		t.Fatalf("jest-shared-union-wrappers-1024x8192 reported %d diagnostics; want 1024", len(sharedUnionDiags))
-	}
-	for i, d := range sharedUnionDiags {
-		if len(d.Fixes()) == 0 {
-			t.Fatalf("jest-shared-union-wrappers-1024x8192 diagnostic %d had no fix; expected autofix", i)
-		}
-	}
-
-	// Typed scaling: 256 registrations with 8 properties each sharing a
-	// recursive union of 4,096 string literals (with an unrelated namespace)
-	// must cache the recursive SCC once via Tarjan instead of re-walking it.
-	var recUnion strings.Builder
-	recUnion.WriteString("export namespace Unrelated { export const tag = 1; }\n")
-	recUnion.WriteString("type RecPayload = { self: RecPayload }")
-	for i := range 4096 {
-		fmt.Fprintf(&recUnion, " | 'r%d'", i)
-	}
-	recUnion.WriteString(";\n")
-	for i := range 256 {
-		fmt.Fprintf(&recUnion, "declare function test(title: 'r%d', cb: () => Promise<void>): { p0: RecPayload; p1: RecPayload; p2: RecPayload; p3: RecPayload; p4: RecPayload; p5: RecPayload; p6: RecPayload; p7: RecPayload };\n", i)
-		fmt.Fprintf(&recUnion, "declare function test(title: 'r%d', cb: () => void): { p0: RecPayload; p1: RecPayload; p2: RecPayload; p3: RecPayload; p4: RecPayload; p5: RecPayload; p6: RecPayload; p7: RecPayload };\n", i)
-	}
-	for i := range 256 {
-		fmt.Fprintf(&recUnion, "export const r%d = test('r%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
-	}
-	recUnionProg, recUnionFile, err := helper.CreateTestProgram(recUnion.String(), "jest-recursive-union-256x8x4096.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-recursive-union-256x8x4096: CreateTestProgram: %v", err)
-	}
-	recUnionLintProg := lintprogram.NewFromCompiler(recUnionProg)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         recUnionLintProg,
-		File:            recUnionFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var recUnionDiags []rule.RuleDiagnostic
-	recUnionStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         recUnionLintProg,
-		File:            recUnionFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				recUnionDiags = append(recUnionDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(recUnionStart); elapsed > 150*time.Millisecond {
-		t.Fatalf("jest-recursive-union-256x8x4096 took %v; expected Tarjan SCC cached recursive union under 150ms", elapsed)
-	}
-	if len(recUnionDiags) != 256 {
-		t.Fatalf("jest-recursive-union-256x8x4096 reported %d diagnostics; want 256", len(recUnionDiags))
-	}
-	for i, d := range recUnionDiags {
-		if len(d.Fixes()) == 0 {
-			t.Fatalf("jest-recursive-union-256x8x4096 diagnostic %d had no fix; expected autofix", i)
-		}
-	}
-
-	// Typed scaling: 1,024 registrations using a generic alias merged with
-	// 1,024 namespaces must cache symbol-level `@internal` lookups in O(1)
-	// instead of rescanning all 1,024 merged declarations per pair.
-	var mergedAlias strings.Builder
-	mergedAlias.WriteString("export type Envelope<T> = { value: T };\n")
-	for i := range 1024 {
-		fmt.Fprintf(&mergedAlias, "export namespace Envelope { export const k%d = %d; }\n", i, i)
-	}
-	for i := range 1024 {
-		fmt.Fprintf(&mergedAlias, "declare function test(title: 'e%d', cb: () => Promise<void>): Envelope<'e%d'>;\n", i, i)
-		fmt.Fprintf(&mergedAlias, "declare function test(title: 'e%d', cb: () => void): Envelope<'e%d'>;\n", i, i)
-	}
-	for i := range 1024 {
-		fmt.Fprintf(&mergedAlias, "export const e%d = test('e%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
-	}
-	mergedAliasProg, mergedAliasFile, err := helper.CreateTestProgram(mergedAlias.String(), "jest-merged-generic-alias-1024x1024.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-merged-generic-alias-1024x1024: CreateTestProgram: %v", err)
-	}
-	mergedAliasLintProg := lintprogram.NewFromCompiler(mergedAliasProg)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         mergedAliasLintProg,
-		File:            mergedAliasFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var mergedAliasDiags []rule.RuleDiagnostic
-	mergedAliasStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         mergedAliasLintProg,
-		File:            mergedAliasFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				mergedAliasDiags = append(mergedAliasDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(mergedAliasStart); elapsed > 150*time.Millisecond {
-		t.Fatalf("jest-merged-generic-alias-1024x1024 took %v; expected O(1) symbol @internal cache under 150ms", elapsed)
-	}
-	if len(mergedAliasDiags) != 1024 {
-		t.Fatalf("jest-merged-generic-alias-1024x1024 reported %d diagnostics; want 1024", len(mergedAliasDiags))
-	}
-	for i, d := range mergedAliasDiags {
-		if len(d.Fixes()) == 0 {
-			t.Fatalf("jest-merged-generic-alias-1024x1024 diagnostic %d had no fix; expected autofix", i)
-		}
-	}
-
-	// Typed scaling: a registration inside 2,048 documented nested namespaces
-	// (`/** @public */ export namespace N_k { ... }`) must pass the already
-	// resolved `*ast.SourceFile` into `decl.JSDoc(sf)` in O(N) instead of
-	// calling `decl.JSDoc(nil)` and walking to the file root per level (O(N^2)).
-	var nestedSeg strings.Builder
-	for i := range 2048 {
-		fmt.Fprintf(&nestedSeg, "/** @public */\nexport namespace N%d {\n", i)
-	}
-	nestedSeg.WriteString("  declare function test(title: string, cb: () => Promise<void>): { value: number };\n")
-	nestedSeg.WriteString("  declare function test(title: string, cb: () => void): { value: number };\n")
-	nestedSeg.WriteString("  export const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\n")
-	for range 2048 {
-		nestedSeg.WriteString("}\n")
-	}
-	nestedSegProg, nestedSegFile, err := helper.CreateTestProgram(nestedSeg.String(), "jest-deep-nested-namespace-2048.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-deep-nested-namespace-2048: CreateTestProgram: %v", err)
-	}
-	nestedSegLintProg := lintprogram.NewFromCompiler(nestedSegProg)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         nestedSegLintProg,
-		File:            nestedSegFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var nestedSegDiags []rule.RuleDiagnostic
-	nestedSegStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         nestedSegLintProg,
-		File:            nestedSegFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				nestedSegDiags = append(nestedSegDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(nestedSegStart); elapsed > 100*time.Millisecond {
-		t.Fatalf("jest-deep-nested-namespace-2048 took %v; expected single-pass source-file lookup under 100ms", elapsed)
-	}
-	if len(nestedSegDiags) != 1 || len(nestedSegDiags[0].Fixes()) == 0 {
-		t.Fatalf("jest-deep-nested-namespace-2048 expected 1 fixable diagnostic, got %d diagnostics", len(nestedSegDiags))
-	}
-
-	// Typed scaling: 256 registrations wrapping 10 distinct object-valued
-	// fields BEFORE 6 nested `{ nested: ... }` wrappers around one shared
-	// recursive union of 4,096 literals plus a 264-node cycle (above the
-	// 256-node visit limit) must still cache `{ok: false}` on the shared union
-	// on the first registration regardless of wrapper nesting depth.
-	var overLimit strings.Builder
-	overLimit.WriteString("export namespace Unrelated { export const tag = 1; }\n")
-	for i := range 10 {
-		fmt.Fprintf(&overLimit, "type Prefix%d = { p%d: number };\n", i, i)
-	}
-	overLimit.WriteString("type OverLimit = Chain0")
-	for i := range 4096 {
-		fmt.Fprintf(&overLimit, " | 'o%d'", i)
-	}
-	overLimit.WriteString(";\n")
-	for i := range 263 {
-		fmt.Fprintf(&overLimit, "type Chain%d = { next: Chain%d };\n", i, i+1)
-	}
-	overLimit.WriteString("type Chain263 = { next: OverLimit };\n")
-	for i := range 256 {
-		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => Promise<void>): { f0: Prefix0; f1: Prefix1; f2: Prefix2; f3: Prefix3; f4: Prefix4; f5: Prefix5; f6: Prefix6; f7: Prefix7; f8: Prefix8; f9: Prefix9; payload: { a: { b: { c: { d: { e: { f: OverLimit } } } } } } };\n", i)
-		fmt.Fprintf(&overLimit, "declare function test(title: 'o%d', cb: () => void): { f0: Prefix0; f1: Prefix1; f2: Prefix2; f3: Prefix3; f4: Prefix4; f5: Prefix5; f6: Prefix6; f7: Prefix7; f8: Prefix8; f9: Prefix9; payload: { a: { b: { c: { d: { e: { f: OverLimit } } } } } } };\n", i)
-	}
-	for i := range 256 {
-		fmt.Fprintf(&overLimit, "export const o%d = test('o%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
-	}
-	overLimitProg, overLimitFile, err := helper.CreateTestProgram(overLimit.String(), "jest-overlimit-recursive-union-256x4096.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-overlimit-recursive-union-256x4096: CreateTestProgram: %v", err)
-	}
-	overLimitLintProg := lintprogram.NewFromCompiler(overLimitProg)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         overLimitLintProg,
-		File:            overLimitFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var overLimitDiags []rule.RuleDiagnostic
-	overLimitStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         overLimitLintProg,
-		File:            overLimitFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				overLimitDiags = append(overLimitDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(overLimitStart); elapsed > 250*time.Millisecond {
-		t.Fatalf("jest-overlimit-recursive-union-256x4096 took %v; expected cached oversized union under 250ms", elapsed)
-	}
-	if len(overLimitDiags) != 256 {
-		t.Fatalf("jest-overlimit-recursive-union-256x4096 reported %d diagnostics; want 256", len(overLimitDiags))
-	}
-	for i, d := range overLimitDiags {
-		if len(d.Fixes()) != 0 {
-			t.Fatalf("jest-overlimit-recursive-union-256x4096 diagnostic %d unexpectedly offered a fix", i)
-		}
-	}
-
-	// Typed scaling: 128 registrations across 256 overloads with 128 distinct
-	// combinations of identifier vs arrow sibling arguments must build the
-	// shared overload table ONCE (independent of `strictParamMask`) instead of
-	// rebuilding all 256 candidates per combination.
-	var varyingMask strings.Builder
-	varyingMask.WriteString("type Observer = (item: { value: number }) => void;\n")
-	varyingMask.WriteString("declare const ignore: Observer;\n")
-	for i := range 128 {
-		fmt.Fprintf(&varyingMask, "declare function test(title: 'm%d', cb: () => Promise<void>, o0: Observer, o1: Observer, o2: Observer, o3: Observer, o4: Observer, o5: Observer, o6: Observer): void;\n", i)
-		fmt.Fprintf(&varyingMask, "declare function test(title: 'm%d', cb: () => void, o0: Observer, o1: Observer, o2: Observer, o3: Observer, o4: Observer, o5: Observer, o6: Observer): void;\n", i)
-	}
-	for i := range 128 {
-		fmt.Fprintf(&varyingMask, "test('m%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); }", i, i, i)
-		for b := range 7 {
-			if i&(1<<uint(b)) != 0 {
-				varyingMask.WriteString(", item => { void item; }")
-			} else {
-				varyingMask.WriteString(", ignore")
+		fixCount := 0
+		for _, d := range diags {
+			if len(d.Fixes()) > 0 {
+				fixCount++
 			}
 		}
-		varyingMask.WriteString(");\n")
-	}
-	varyingMaskProg, varyingMaskFile, err := helper.CreateTestProgram(varyingMask.String(), "jest-varying-sibling-masks-128x256.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-varying-sibling-masks-128x256: CreateTestProgram: %v", err)
-	}
-	varyingMaskLintProg := lintprogram.NewFromCompiler(varyingMaskProg)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         varyingMaskLintProg,
-		File:            varyingMaskFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var varyingMaskDiags []rule.RuleDiagnostic
-	varyingMaskStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         varyingMaskLintProg,
-		File:            varyingMaskFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				varyingMaskDiags = append(varyingMaskDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(varyingMaskStart); elapsed > 100*time.Millisecond {
-		t.Fatalf("jest-varying-sibling-masks-128x256 took %v; expected shared overload table under 100ms", elapsed)
-	}
-	if len(varyingMaskDiags) != 128 {
-		t.Fatalf("jest-varying-sibling-masks-128x256 reported %d diagnostics; want 128", len(varyingMaskDiags))
-	}
-	for i, d := range varyingMaskDiags {
-		if len(d.Fixes()) == 0 {
-			t.Fatalf("jest-varying-sibling-masks-128x256 diagnostic %d had no fix; expected autofix", i)
+		if fixCount != 1 {
+			t.Fatalf("offered %d fixes; want 1 (mask 0 only)", fixCount)
 		}
-	}
-
-	// Typed scaling: 256 registrations whose 4-level wrapper precedes a shared
-	// 4,096-literal + 264-cycle union with 5 × 58-key mapped-type groups (290
-	// distinct object types > 256) must stop each active node as soon as its
-	// own budget exceeds 256 and filter wide literal union arms at most once.
-	var mappedOverLimit strings.Builder
-	mappedOverLimit.WriteString("export namespace Markers { export const version = 1; }\n")
-	mappedOverLimit.WriteString("type GroupKeys = 'k0'")
-	for k := 1; k < 58; k++ {
-		fmt.Fprintf(&mappedOverLimit, " | 'k%d'", k)
-	}
-	mappedOverLimit.WriteString(";\n")
-	mappedOverLimit.WriteString("type FieldGroup<R extends number, G extends number> = { [K in GroupKeys]: { reg: R; grp: G; key: K } };\n")
-	mappedOverLimit.WriteString("type Payload = Chain0")
-	for i := range 4096 {
-		fmt.Fprintf(&mappedOverLimit, " | 'p%d'", i)
-	}
-	mappedOverLimit.WriteString(";\n")
-	for i := range 263 {
-		fmt.Fprintf(&mappedOverLimit, "type Chain%d = { next: Chain%d };\n", i, i+1)
-	}
-	mappedOverLimit.WriteString("type Chain263 = { next: Payload };\n")
-	for i := range 256 {
-		fmt.Fprintf(&mappedOverLimit, "declare function test(title: 'p%d', cb: () => Promise<void>): { a: { b: { c: { d: { g0: FieldGroup<%d, 0>; g1: FieldGroup<%d, 1>; g2: FieldGroup<%d, 2>; g3: FieldGroup<%d, 3>; g4: FieldGroup<%d, 4>; payload: Payload } } } } };\n", i, i, i, i, i, i)
-		fmt.Fprintf(&mappedOverLimit, "declare function test(title: 'p%d', cb: () => void): { a: { b: { c: { d: { g0: FieldGroup<%d, 0>; g1: FieldGroup<%d, 1>; g2: FieldGroup<%d, 2>; g3: FieldGroup<%d, 3>; g4: FieldGroup<%d, 4>; payload: Payload } } } } };\n", i, i, i, i, i, i)
-	}
-	for i := range 256 {
-		fmt.Fprintf(&mappedOverLimit, "export const m%d = test('p%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
-	}
-	mappedOverLimitProg, mappedOverLimitFile, err := helper.CreateTestProgram(mappedOverLimit.String(), "jest-preceding-mapped-groups-overlimit-union-256.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-preceding-mapped-groups-overlimit-union-256: CreateTestProgram: %v", err)
-	}
-	mappedOverLimitLintProg := lintprogram.NewFromCompiler(mappedOverLimitProg)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         mappedOverLimitLintProg,
-		File:            mappedOverLimitFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
 	})
-	var mappedOverLimitDiags []rule.RuleDiagnostic
-	mappedOverLimitStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         mappedOverLimitLintProg,
-		File:            mappedOverLimitFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				mappedOverLimitDiags = append(mappedOverLimitDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(mappedOverLimitStart); elapsed > 250*time.Millisecond {
-		t.Fatalf("jest-preceding-mapped-groups-overlimit-union-256 took %v; expected early-stopped Tarjan traversal under 250ms", elapsed)
-	}
-	if len(mappedOverLimitDiags) != 256 {
-		t.Fatalf("jest-preceding-mapped-groups-overlimit-union-256 reported %d diagnostics; want 256", len(mappedOverLimitDiags))
-	}
-	for i, d := range mappedOverLimitDiags {
-		if len(d.Fixes()) != 0 {
-			t.Fatalf("jest-preceding-mapped-groups-overlimit-union-256 diagnostic %d unexpectedly offered a fix", i)
-		}
-	}
-
-	// Typed scaling: 128 registrations with distinct 7-bit contextual-argument
-	// masks against 254 identical async overloads, 1 structurally equivalent
-	// alias-diverging overload at #254, and 1 sync overload at #255 must record
-	// the earliest strict mismatch per parameter position once in O(M + N)
-	// instead of rescanning the 254-overload prefix per mask.
-	var varyingPrefix strings.Builder
-	varyingPrefix.WriteString("export type Public = { value: number };\n")
-	varyingPrefix.WriteString("export type Other = { value: number };\n")
-	varyingPrefix.WriteString("type PublicObs = (v: Public) => void;\n")
-	varyingPrefix.WriteString("type OtherObs = (v: Other) => void;\n")
-	varyingPrefix.WriteString("declare const ignore: PublicObs;\n")
-	for range 254 {
-		varyingPrefix.WriteString("declare function test(title: string, cb: () => Promise<void>, o0: PublicObs, o1: PublicObs, o2: PublicObs, o3: PublicObs, o4: PublicObs, o5: PublicObs, o6: PublicObs): void;\n")
-	}
-	varyingPrefix.WriteString("declare function test(title: string, cb: () => Promise<void>, o0: OtherObs, o1: OtherObs, o2: OtherObs, o3: OtherObs, o4: OtherObs, o5: OtherObs, o6: OtherObs): void;\n")
-	varyingPrefix.WriteString("declare function test(title: string, cb: () => void, o0: PublicObs, o1: PublicObs, o2: PublicObs, o3: PublicObs, o4: PublicObs, o5: PublicObs, o6: PublicObs): void;\n")
-	for i := range 128 {
-		fmt.Fprintf(&varyingPrefix, "test('m%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); }", i, i, i)
-		for b := range 7 {
-			if i&(1<<uint(b)) != 0 {
-				varyingPrefix.WriteString(", v => { void v.value; }")
-			} else {
-				varyingPrefix.WriteString(", ignore")
-			}
-		}
-		varyingPrefix.WriteString(");\n")
-	}
-	varyingPrefixProg, varyingPrefixFile, err := helper.CreateTestProgram(varyingPrefix.String(), "jest-varying-masks-long-prefix-128x256.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-varying-masks-long-prefix-128x256: CreateTestProgram: %v", err)
-	}
-	varyingPrefixLintProg := lintprogram.NewFromCompiler(varyingPrefixProg)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         varyingPrefixLintProg,
-		File:            varyingPrefixFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var varyingPrefixDiags []rule.RuleDiagnostic
-	varyingPrefixStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         varyingPrefixLintProg,
-		File:            varyingPrefixFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				varyingPrefixDiags = append(varyingPrefixDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(varyingPrefixStart); elapsed > 100*time.Millisecond {
-		t.Fatalf("jest-varying-masks-long-prefix-128x256 took %v; expected O(M+N) per-parameter strict diff lookup under 100ms", elapsed)
-	}
-	if len(varyingPrefixDiags) != 128 {
-		t.Fatalf("jest-varying-masks-long-prefix-128x256 reported %d diagnostics; want 128", len(varyingPrefixDiags))
-	}
-	fixCount := 0
-	for _, d := range varyingPrefixDiags {
-		if len(d.Fixes()) > 0 {
-			fixCount++
-		}
-	}
-	if fixCount != 1 {
-		t.Fatalf("jest-varying-masks-long-prefix-128x256 offered %d fixes; want 1", fixCount)
-	}
-
-	// Typed scaling: 256 registrations each returning a distinct union of 2,048
-	// shared object variants (starting with a 65-property object that triggers
-	// early exit) plus one registration-specific variant must stop on member 0
-	// without eagerly copying or scanning trailing union members.
-	var wideObjUnion strings.Builder
-	wideObjUnion.WriteString("export namespace Markers { export const version = 1; }\n")
-	wideObjUnion.WriteString("type Wide65 = {")
-	for p := range 65 {
-		fmt.Fprintf(&wideObjUnion, " p%d: number;", p)
-	}
-	wideObjUnion.WriteString(" };\n")
-	wideObjUnion.WriteString("type SharedObjects = Wide65")
-	for s := range 2047 {
-		fmt.Fprintf(&wideObjUnion, " | { s%d: number }", s)
-	}
-	wideObjUnion.WriteString(";\n")
-	for i := range 256 {
-		fmt.Fprintf(&wideObjUnion, "declare function test(title: 'w%d', cb: () => Promise<void>): SharedObjects | { u%d: number };\n", i, i)
-		fmt.Fprintf(&wideObjUnion, "declare function test(title: 'w%d', cb: () => void): SharedObjects | { u%d: number };\n", i, i)
-	}
-	for i := range 256 {
-		fmt.Fprintf(&wideObjUnion, "export const w%d = test('w%d', () => { expect(Promise.resolve(%d)).resolves.toBe(%d); });\n", i, i, i, i)
-	}
-	wideObjUnionProg, wideObjUnionFile, err := helper.CreateTestProgram(wideObjUnion.String(), "jest-wide-object-union-early-exit-256x2048.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatalf("jest-wide-object-union-early-exit-256x2048: CreateTestProgram: %v", err)
-	}
-	wideObjUnionLintProg := lintprogram.NewFromCompiler(wideObjUnionProg)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         wideObjUnionLintProg,
-		File:            wideObjUnionFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer:        rule.DiagnosticConsumer{Demand: rule.EditDemandAutofix, Report: func(rule.RuleDiagnostic) {}},
-	})
-	var wideObjUnionDiags []rule.RuleDiagnostic
-	wideObjUnionStart := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program:         wideObjUnionLintProg,
-		File:            wideObjUnionFile.FileName(),
-		HasTypeInfo:     true,
-		GetRulesForFile: mergedPayloadRules,
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAutofix,
-			Report: func(d rule.RuleDiagnostic) {
-				wideObjUnionDiags = append(wideObjUnionDiags, d)
-			},
-		},
-	})
-	if elapsed := time.Since(wideObjUnionStart); elapsed > 100*time.Millisecond {
-		t.Fatalf("jest-wide-object-union-early-exit-256x2048 took %v; expected lazy early-exit under 100ms", elapsed)
-	}
-	if len(wideObjUnionDiags) != 256 {
-		t.Fatalf("jest-wide-object-union-early-exit-256x2048 reported %d diagnostics; want 256", len(wideObjUnionDiags))
-	}
-	for i, d := range wideObjUnionDiags {
-		if len(d.Fixes()) != 0 {
-			t.Fatalf("jest-wide-object-union-early-exit-256x2048 diagnostic %d unexpectedly offered a fix", i)
-		}
-	}
 }

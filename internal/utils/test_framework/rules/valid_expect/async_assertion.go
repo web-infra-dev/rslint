@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -5804,10 +5805,26 @@ const sameFileNamespaceSkipFlags = checker.TypeFlagsStringOrNumberLiteral |
 const maxSameFileNamespaceSteps = 256
 
 type sameFileNSTarjanEntry struct {
-	t          *checker.Type
-	scopes     []*ast.Node
-	entrySteps int
-	ok         bool
+	t            *checker.Type
+	scopes       []*ast.Node
+	entrySteps   int
+	unionFirstNS int
+	unionLastNS  int
+	unionScanned int
+	ok           bool
+}
+
+var rawUnionMemberReadCounter atomic.Pointer[atomic.Int64]
+
+// WithRawUnionMemberReadCounterForTest attaches a counter for raw
+// union/intersection member reads during same-file namespace traversal and
+// returns a reader plus cleanup function. Intended for deterministic tests only.
+func WithRawUnionMemberReadCounterForTest() (reads func() int64, cleanup func()) {
+	var counter atomic.Int64
+	prev := rawUnionMemberReadCounter.Swap(&counter)
+	return counter.Load, func() {
+		rawUnionMemberReadCounter.Store(prev)
+	}
 }
 
 type sameFileNSTarjanState struct {
@@ -5885,7 +5902,13 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 	s.lowLink[t] = idx
 	s.onStack[t] = true
 	stackPos := len(s.stack)
-	s.stack = append(s.stack, sameFileNSTarjanEntry{t: t, entrySteps: entrySteps, ok: true})
+	s.stack = append(s.stack, sameFileNSTarjanEntry{
+		t:            t,
+		entrySteps:   entrySteps,
+		unionFirstNS: -1,
+		unionLastNS:  -1,
+		ok:           true,
+	})
 	if entrySteps <= maxSameFileNamespaceSteps {
 		s.preLimitStackLen = len(s.stack)
 	}
@@ -5973,6 +5996,7 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 					}
 				}
 				if !s.aborted && localOK {
+					startScanned := cursor.scanned
 					for i := cursor.scanned; i < len(raw); i++ {
 						part := raw[i]
 						cursor.scanned = i + 1
@@ -5984,40 +6008,33 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 							break
 						}
 					}
+					if c := rawUnionMemberReadCounter.Load(); c != nil && cursor.scanned > startScanned {
+						c.Add(int64(cursor.scanned - startScanned))
+					}
 				}
 			} else {
-				firstNonSkipped := -1
+				firstNS := -1
+				lastNS := -1
+				scanned := len(raw)
 				for i, part := range raw {
 					if part == nil || (part.Flags()&sameFileNamespaceSkipFlags != 0 && part.Alias() == nil) {
 						continue
 					}
-					if firstNonSkipped < 0 {
-						firstNonSkipped = i
+					if firstNS < 0 {
+						firstNS = i
 					}
+					lastNS = i
 					if !mergeChild(part) {
-						if s.aborted && s.steps-entrySteps+1 <= maxSameFileNamespaceSteps {
-							var parts []*checker.Type
-							if firstNonSkipped == i {
-								parts = []*checker.Type{part}
-							} else {
-								for j := firstNonSkipped; j <= i; j++ {
-									p := raw[j]
-									if p != nil && (p.Flags()&sameFileNamespaceSkipFlags == 0 || p.Alias() != nil) {
-										parts = append(parts, p)
-									}
-								}
-							}
-							if r.typeUnionCursorCache == nil {
-								r.typeUnionCursorCache = map[*checker.Type]*unionNonSkippedCursor{}
-							}
-							r.typeUnionCursorCache[t] = &unionNonSkippedCursor{
-								parts:   parts,
-								scanned: i + 1,
-							}
-						}
+						scanned = i + 1
 						break
 					}
 				}
+				if c := rawUnionMemberReadCounter.Load(); c != nil && scanned > 0 {
+					c.Add(int64(scanned))
+				}
+				s.stack[stackPos].unionFirstNS = firstNS
+				s.stack[stackPos].unionLastNS = lastNS
+				s.stack[stackPos].unionScanned = scanned
 			}
 		case t.ObjectFlags()&checker.ObjectFlagsReference != 0:
 			for _, arg := range tc.GetTypeArguments(t) {
@@ -6101,11 +6118,11 @@ func (s *sameFileNSTarjanState) visit(t *checker.Type) {
 		}
 	}
 
+	s.stack[stackPos].ok = localOK
 	if s.aborted {
 		return
 	}
 	s.stack[stackPos].scopes = localScopes
-	s.stack[stackPos].ok = localOK
 
 	if s.lowLink[t] == idx {
 		var sccScopes []*ast.Node
@@ -6168,10 +6185,41 @@ func (r *AsyncAssertionResolver) sameFileDeclaringNamespacesOfType(t *checker.Ty
 	}
 	if state.aborted {
 		for _, entry := range state.stack {
-			if state.steps-entry.entrySteps+1 > maxSameFileNamespaceSteps {
+			if !entry.ok || state.steps-entry.entrySteps+1 > maxSameFileNamespaceSteps {
 				r.typeSameFileNamespacesCache[entry.t] = res
 				if r.typeUnionCursorCache != nil {
 					delete(r.typeUnionCursorCache, entry.t)
+				}
+				continue
+			}
+			// Preserve scan progress for any union/intersection still on the
+			// stack (whether the abort happened inside the union itself or in a
+			// sibling property of an enclosing unfinished cycle) so subsequent
+			// registrations never scan already-checked literal arms again.
+			if entry.unionScanned > 0 && (r.typeUnionCursorCache == nil || r.typeUnionCursorCache[entry.t] == nil) {
+				raw := entry.t.Types()
+				var parts []*checker.Type
+				if entry.unionFirstNS >= 0 {
+					if entry.unionFirstNS == entry.unionLastNS {
+						parts = []*checker.Type{raw[entry.unionFirstNS]}
+					} else {
+						if c := rawUnionMemberReadCounter.Load(); c != nil {
+							c.Add(int64(entry.unionLastNS - entry.unionFirstNS + 1))
+						}
+						for j := entry.unionFirstNS; j <= entry.unionLastNS; j++ {
+							p := raw[j]
+							if p != nil && (p.Flags()&sameFileNamespaceSkipFlags == 0 || p.Alias() != nil) {
+								parts = append(parts, p)
+							}
+						}
+					}
+				}
+				if r.typeUnionCursorCache == nil {
+					r.typeUnionCursorCache = map[*checker.Type]*unionNonSkippedCursor{}
+				}
+				r.typeUnionCursorCache[entry.t] = &unionNonSkippedCursor{
+					parts:   parts,
+					scanned: entry.unionScanned,
 				}
 			}
 		}
