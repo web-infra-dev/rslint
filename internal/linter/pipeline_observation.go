@@ -367,16 +367,18 @@ func executeConcurrentObservation(
 			break
 		}
 	}
+	if len(pluginTask.inputs) > 0 && reservation != nil && canDowngradeAfterNative {
+		for _, lease := range pluginTask.types {
+			lease.setSyntaxSessionHooks(
+				reservation.recordSyntaxSessionParse,
+				reservation.releaseSyntaxSession,
+			)
+		}
+	}
 	if len(pluginTask.inputs) > 0 && !pluginAfterNative {
 		if reservation != nil && canDowngradeAfterNative {
 			reservation.beginPluginInputs(pluginTask.inputs)
 			pluginTask.onSourcesReleased = reservation.releasePluginInputASTs
-			for _, lease := range pluginTask.types {
-				lease.setSyntaxSessionHooks(
-					reservation.recordSyntaxSessionParse,
-					reservation.releaseSyntaxSession,
-				)
-			}
 		}
 		pluginCtx, cancel := context.WithCancel(ctx)
 		cancelPlugin = cancel

@@ -334,15 +334,12 @@ type programReservation struct {
 	memWeight           int                          // private Program or base plugin weight, protected by admission.mu
 	syntaxWeight        int                          // independent detached syntax-session AST weight, protected by admission.mu
 	pluginBaseWeight    int                          // active post-native syntax-plugin floor, protected by admission.mu
-	maxUnitWeight       int                          // pre-downgrade marginal ceiling for this unit, protected by admission.mu
-	pooledWeight        int                          // pooled AST weight added at downgrade, protected by admission.mu
 	syntaxParsedASTs    int                          // detached ASTs parsed in syntaxSessionData, protected by admission.mu
 	programASTs         []*ast.SourceFile            // live first-party ASTs while Program is held, protected by admission.mu
 	pluginASTs          map[*ast.SourceFile]struct{} // pending plugin input ASTs, protected by admission.mu
 	retainedASTs        []*ast.SourceFile            // post-native response ASTs retained until close, protected by admission.mu
 	pluginASTsPooled    bool                         // whether pluginASTs are registered in liveASTs, protected by admission.mu
 	syntaxSessionClosed bool                         // protected by admission.mu
-	closed              bool                         // protected by admission.mu
 	holdsProgram        bool                         // protected by admission.mu
 	building            bool                         // protected by admission.mu
 }
@@ -716,9 +713,7 @@ func (r *programReservation) releaseRetainedASTsLocked() {
 
 func (r *programReservation) reconcilePluginPrivateLocked() {
 	a := r.admission
-	desired := max(0, r.pluginBaseWeight-r.syntaxWeight)
-	maxPrivate := max(0, r.maxUnitWeight-r.pooledWeight)
-	privateRetained := min(desired, maxPrivate)
+	privateRetained := max(0, r.pluginBaseWeight-r.syntaxWeight)
 	a.privateMemUsed += privateRetained - r.memWeight
 	r.memWeight = privateRetained
 }
@@ -758,7 +753,6 @@ func (r *programReservation) releasePluginInputASTs(released []*ast.SourceFile) 
 		return
 	}
 	prevUsed := a.memUsedLocked()
-	prevPool := prevUsed - a.privateMemUsed
 	for _, sf := range released {
 		if sf == nil {
 			continue
@@ -773,11 +767,6 @@ func (r *programReservation) releasePluginInputASTs(released []*ast.SourceFile) 
 	}
 	if len(r.pluginASTs) == 0 {
 		r.pluginASTs = nil
-	}
-	if !r.holdsProgram && r.pluginBaseWeight > 0 {
-		nextPool := a.memUsedLocked() - a.privateMemUsed
-		r.pooledWeight = max(0, r.pooledWeight-(prevPool-nextPool))
-		r.reconcilePluginPrivateLocked()
 	}
 	if a.memUsedLocked() < prevUsed {
 		a.notify()
@@ -794,7 +783,7 @@ func (r *programReservation) recordSyntaxSessionParse() {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if r.closed || r.syntaxSessionClosed {
+	if r.syntaxSessionClosed {
 		return
 	}
 	r.syntaxParsedASTs++
@@ -821,7 +810,7 @@ func (r *programReservation) releaseSyntaxSession() {
 	a.privateMemUsed -= r.syntaxWeight
 	r.syntaxWeight = 0
 	r.syntaxParsedASTs = 0
-	if !r.closed && !r.holdsProgram && r.pluginBaseWeight > 0 {
+	if !r.holdsProgram && r.pluginBaseWeight > 0 {
 		r.reconcilePluginPrivateLocked()
 	}
 	if a.memUsedLocked() < prevUsed {
@@ -916,13 +905,11 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
-	prevTotalWithoutSyntax := a.memUsedLocked() - r.syntaxWeight
 	if !retainProgramASTs {
 		a.privateMemUsed -= r.memWeight
 		r.memWeight = 0
 		r.releaseRetainedASTsLocked()
 		r.releaseProgramASTsLocked()
-		baseWithoutUnit := a.memUsedLocked() - r.syntaxWeight
 		sizeHint := max(len(r.pluginASTs), len(retainedASTs))
 		if a.liveASTs == nil && sizeHint > 0 {
 			a.liveASTs = make(map[*ast.SourceFile]liveASTRefs, sizeHint)
@@ -939,13 +926,10 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 			}
 			r.retainedASTs = retainedASTs
 		}
-		// Bound the active-plugin base floor by this unit's pre-downgrade
-		// marginal ceiling minus ONLY the additional pooled AST weight
-		// (excluding trees already charged to co-resident Programs and keeping
-		// any detached syntax-query cache charged independently).
+		// Keep the active-plugin base floor independent of shared-pool AST
+		// ownership so admission never depends on whether co-resident Programs
+		// load shared trees before or after this unit finishes native lint.
 		r.pluginBaseWeight = max(0, privateWeight)
-		r.maxUnitWeight = max(0, prevTotalWithoutSyntax-baseWithoutUnit)
-		r.pooledWeight = max(0, (a.memUsedLocked()-r.syntaxWeight)-baseWithoutUnit)
 		r.reconcilePluginPrivateLocked()
 	}
 	a.notify()
@@ -958,12 +942,12 @@ func (r *programReservation) close() {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	r.closed = true
 	r.syntaxSessionClosed = true
 	a.shards -= r.remaining
 	a.privateMemUsed -= r.memWeight + r.syntaxWeight
 	r.memWeight = 0
 	r.syntaxWeight = 0
+	r.pluginBaseWeight = 0
 	r.syntaxParsedASTs = 0
 	r.releasePluginASTsLocked()
 	r.releaseProgramASTsLocked()
