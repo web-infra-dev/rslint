@@ -903,6 +903,8 @@ export class WorkerPool {
   private batchWave = 0;
   /** Highest batchWave whose spawn/respawn attempt rejected. */
   private lastFailedWave = -1;
+  /** True when a prewarm expansion failed before any queued batch recovery probe. */
+  private prewarmFailed = false;
   /** Consecutive lintBatch arrivals that found no idle ready worker and left
    *  unreserved queued tasks, enabling adaptive scale-up on small-batch streams. */
   private congestedBatchArrivals = 0;
@@ -1107,7 +1109,7 @@ export class WorkerPool {
       this.opts.workerCount - this.workers.length - this.startingWorkers.size;
     const toSpawn = Math.min(spareSlots, desired - liveOrReserved);
     for (let i = 0; i < toSpawn && !this.closed; i++) {
-      this.spawnExpansionWorker(false, this.batchWave);
+      this.spawnExpansionWorker(false, this.batchWave, true);
     }
   }
 
@@ -1603,11 +1605,13 @@ export class WorkerPool {
   private spawnExpansionWorker(
     isRecoveryProbe = false,
     originWave = this.batchWave,
+    fromPrewarm = false,
   ): void {
     void this.startWorker().then(
       () => {
         if (this.closed) return;
         this.failedRecoveryProbes = 0;
+        this.prewarmFailed = false;
         if (originWave > this.lastFailedWave) {
           this.growthDisabled = false;
         }
@@ -1617,6 +1621,9 @@ export class WorkerPool {
         if (this.closed) return;
         if (isRecoveryProbe) {
           this.failedRecoveryProbes++;
+        }
+        if (fromPrewarm) {
+          this.prewarmFailed = true;
         }
         this.lastFailedWave = Math.max(
           this.lastFailedWave,
@@ -1694,6 +1701,7 @@ export class WorkerPool {
     let revivableCount = 0;
     let liveReadyOrRespawning = 0;
     let activeUncancelled = 0;
+    let hasFailedSlot = false;
     let revivableSlot: WorkerSlot | undefined;
 
     for (const slot of this.workers) {
@@ -1710,6 +1718,7 @@ export class WorkerPool {
         liveReadyOrRespawning++;
       }
       if (slot.exited && !slot.respawning) {
+        hasFailedSlot = true;
         if (this.isRevivableSlot(slot)) {
           revivableCount++;
           revivableSlot ??= slot;
@@ -1755,6 +1764,7 @@ export class WorkerPool {
     const maxCapacity = spareSlots + revivableCount;
     const canProbeRecovery =
       this.growthDisabled &&
+      (hasFailedSlot || this.prewarmFailed) &&
       starting === 0 &&
       respawning === 0 &&
       this.batchWave > this.lastFailedWave &&

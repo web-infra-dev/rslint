@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1034,38 +1035,20 @@ func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testin
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			abR, abW := io.Pipe()
+			var outMu sync.Mutex
+			var outBuf bytes.Buffer
 			baR, baW := io.Pipe()
-			cli := ipc.NewChannel(baR, abW)
+			cli := ipc.NewChannel(baR, writerFunc(func(p []byte) (int, error) {
+				outMu.Lock()
+				defer outMu.Unlock()
+				return outBuf.Write(p)
+			}))
 			t.Cleanup(func() {
 				_ = cli.Close()
-				_ = abW.Close()
-				_ = abR.Close()
 				_ = baW.Close()
 				_ = baR.Close()
 			})
 			cli.Start()
-
-			wireDone := make(chan map[string]any, 1)
-			if len(tc.wantPrewarms) > 0 {
-				go func() {
-					msg, err := ipc.ReadFrame(bufio.NewReader(abR))
-					if err != nil {
-						t.Errorf("ReadFrame: %v", err)
-						return
-					}
-					if msg.ID != 0 || msg.Kind != kindPrewarmPlugins {
-						t.Errorf("frame = (id=%d, kind=%q), want (0, %q)", msg.ID, msg.Kind, kindPrewarmPlugins)
-						return
-					}
-					var raw map[string]any
-					if err := msg.Decode(&raw); err != nil {
-						t.Errorf("decode raw prewarmPlugins payload: %v", err)
-						return
-					}
-					wireDone <- raw
-				}()
-			}
 
 			catalog := explicitConfigCatalogForTest(dir, entries)
 			catalog.EslintPlugins = []config.EslintPluginEntry{{Prefix: "external", RuleNames: []string{"check"}}}
@@ -1100,16 +1083,41 @@ func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testin
 			if !slices.Equal(prewarms, tc.wantPrewarms) {
 				t.Fatalf("prewarm calls = %v, want %v", prewarms, tc.wantPrewarms)
 			}
-			if len(tc.wantPrewarms) > 0 {
-				select {
-				case raw := <-wireDone:
-					if got, ok := raw["expectedFiles"].(float64); !ok || int(got) != tc.wantPrewarms[0] || len(raw) != 1 {
-						t.Fatalf("raw wire payload = %#v, want {\"expectedFiles\": %d}", raw, tc.wantPrewarms[0])
-					}
-				case <-time.After(2 * time.Second):
-					t.Fatal("did not receive prewarmPlugins notification frame from CLI")
+
+			outMu.Lock()
+			wireBytes := bytes.Clone(outBuf.Bytes())
+			outMu.Unlock()
+			reader := bufio.NewReader(bytes.NewReader(wireBytes))
+			var wireFrames []map[string]any
+			for {
+				msg, err := ipc.ReadFrame(reader)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("ReadFrame: %v", err)
+				}
+				if msg.ID != 0 || msg.Kind != kindPrewarmPlugins {
+					t.Fatalf("frame = (id=%d, kind=%q), want (0, %q)", msg.ID, msg.Kind, kindPrewarmPlugins)
+				}
+				var raw map[string]any
+				if err := msg.Decode(&raw); err != nil {
+					t.Fatalf("decode raw prewarmPlugins payload: %v", err)
+				}
+				wireFrames = append(wireFrames, raw)
+			}
+			if len(wireFrames) != len(tc.wantPrewarms) {
+				t.Fatalf("received %d prewarmPlugins wire frames (%#v), want %d", len(wireFrames), wireFrames, len(tc.wantPrewarms))
+			}
+			for i, raw := range wireFrames {
+				if got, ok := raw["expectedFiles"].(float64); !ok || int(got) != tc.wantPrewarms[i] || len(raw) != 1 {
+					t.Fatalf("wire frame[%d] = %#v, want {\"expectedFiles\": %d}", i, raw, tc.wantPrewarms[i])
 				}
 			}
 		})
 	}
 }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

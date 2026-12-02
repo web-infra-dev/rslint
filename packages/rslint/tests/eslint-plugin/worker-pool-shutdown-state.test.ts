@@ -654,4 +654,71 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     expect(internals.workers).toHaveLength(4);
     await pool.shutdown();
   });
+
+  test('ordinary queue expansion failure does not retry on later batches when prewarm was not called', async () => {
+    const pool = new WorkerPool({
+      configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+      workerCount: 4,
+      warmupWorkerCount: 2,
+    });
+    const internals = pool as any;
+
+    let attempts = 0;
+    internals.spawnWorker = async (id: number) => {
+      attempts++;
+      if (attempts > 2) {
+        throw new Error('expansion startup failure');
+      }
+      const worker = new FakeWorker([]);
+      worker.onPostMessage = () => {
+        const last = worker.posted.at(-1) as
+          { kind?: string; taskId?: number } | undefined;
+        if (!last) return;
+        if (last.kind === 'shutdown') {
+          worker.emit('exit', 0);
+          return;
+        }
+        if (last.taskId !== undefined) {
+          const taskId = last.taskId;
+          setImmediate(() => {
+            worker.emit('message', {
+              kind: 'result',
+              taskId,
+              result: {
+                filePath: 'ok.ts',
+                diagnostics: [],
+                fixes: [],
+                suggestionsCount: 0,
+                cancelled: false,
+              },
+            });
+          });
+        }
+      };
+      const slot = makeSlot(worker, id);
+      internals.attachOngoingHandlers(slot);
+      return slot;
+    };
+
+    const makeTasks = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        filePath: `f_${idx}.ts`,
+        frame: new Uint8Array(),
+        configKey: '/cfg',
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off' as const,
+      }));
+
+    await pool.init();
+    expect(attempts).toBe(2);
+
+    await pool.lintBatch(makeTasks(4));
+    expect(attempts).toBe(4);
+
+    // Subsequent batch must not trigger a 5th startup attempt when prewarm was never called.
+    await pool.lintBatch(makeTasks(3));
+    expect(attempts).toBe(4);
+    await pool.shutdown();
+  });
 });
