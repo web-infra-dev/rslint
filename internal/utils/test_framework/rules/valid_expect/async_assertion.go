@@ -824,6 +824,52 @@ func disqualifyImportDeclarationNames(stmt *ast.Node, disqualified map[string]bo
 	}
 }
 
+func disqualifyEntityNameRoot(node *ast.Node, disqualified map[string]bool) {
+	for node != nil && node.Kind == ast.KindQualifiedName {
+		node = node.AsQualifiedName().Left
+	}
+	if node != nil && node.Kind == ast.KindIdentifier {
+		disqualified[node.AsIdentifier().Text] = true
+	}
+}
+
+func disqualifyLocalExportDeclaration(stmt *ast.Node, disqualified map[string]bool) {
+	ed := stmt.AsExportDeclaration()
+	// Re-exports (`export { X } from './other'`) read from the target module
+	// and do not export this file's local binding.
+	if ed == nil || ed.ModuleSpecifier != nil || ed.ExportClause == nil {
+		return
+	}
+	if ed.ExportClause.Kind == ast.KindNamedExports {
+		if ne := ed.ExportClause.AsNamedExports(); ne != nil && ne.Elements != nil {
+			for _, elem := range ne.Elements.Nodes {
+				if elem == nil || elem.Kind != ast.KindExportSpecifier {
+					continue
+				}
+				es := elem.AsExportSpecifier()
+				if es == nil {
+					continue
+				}
+				local := es.PropertyName
+				if local == nil {
+					local = es.Name()
+				}
+				if local != nil && local.Kind == ast.KindIdentifier {
+					disqualified[local.AsIdentifier().Text] = true
+				}
+			}
+		}
+	}
+}
+
+func disqualifyExportAssignment(stmt *ast.Node, disqualified map[string]bool) {
+	if ea := stmt.AsExportAssignment(); ea != nil && ea.Expression != nil {
+		if id := internalUtils.SkipAssertionsAndParens(ea.Expression); id != nil && id.Kind == ast.KindIdentifier {
+			disqualified[id.AsIdentifier().Text] = true
+		}
+	}
+}
+
 func disqualifyNestedDeclarations(stmts []*ast.Node, disqualified map[string]bool) {
 	for _, s := range stmts {
 		if s == nil {
@@ -831,13 +877,37 @@ func disqualifyNestedDeclarations(stmts []*ast.Node, disqualified map[string]boo
 		}
 		switch s.Kind {
 		case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindClassDeclaration,
-			ast.KindEnumDeclaration, ast.KindImportEqualsDeclaration:
+			ast.KindEnumDeclaration, ast.KindFunctionDeclaration:
 			if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
 				disqualified[id.AsIdentifier().Text] = true
 			}
+		case ast.KindVariableStatement:
+			if vs := s.AsVariableStatement(); vs != nil && vs.DeclarationList != nil {
+				for _, decl := range vs.DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+					if decl != nil {
+						recordDeclaredBindingNames(decl.Name(), disqualified)
+					}
+				}
+			}
+		case ast.KindImportEqualsDeclaration:
+			if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
+				disqualified[id.AsIdentifier().Text] = true
+			}
+			if ie := s.AsImportEqualsDeclaration(); ie != nil {
+				disqualifyEntityNameRoot(ie.ModuleReference, disqualified)
+			}
 		case ast.KindImportDeclaration:
 			disqualifyImportDeclarationNames(s, disqualified)
+		case ast.KindExportDeclaration:
+			disqualifyLocalExportDeclaration(s, disqualified)
+		case ast.KindExportAssignment:
+			disqualifyExportAssignment(s, disqualified)
 		case ast.KindModuleDeclaration:
+			if !ast.IsGlobalScopeAugmentation(s) {
+				if id := s.Name(); id != nil && id.Kind == ast.KindIdentifier {
+					disqualified[id.AsIdentifier().Text] = true
+				}
+			}
 			disqualifyNestedDeclarations(moduleBodyStatements(s.AsModuleDeclaration()), disqualified)
 		}
 	}
@@ -845,11 +915,14 @@ func disqualifyNestedDeclarations(stmts []*ast.Node, disqualified map[string]boo
 
 // ensureModulePrivateInterfaces indexes all top-level unexported interfaces in
 // an external module in a single O(N) pass, disqualifying any name that is
-// exported (and thus can be augmented externally), imported, declared as another
-// type-space binding, or shadowed/aliased in type space inside any namespace,
-// module, or `declare global` block. Pure value declarations (`const`/`let`/`var`
-// /`function`) do not occupy TypeScript's type namespace and do not disqualify
-// a same-named private interface.
+// exported (directly, via `export { ... }`, `export default`/`export =`, or
+// `export import Alias = Target`), imported, declared as another type/namespace
+// binding at top level, or declared in ANY namespace/module/`declare global`
+// block (where even a value or namespace declaration merges with an external
+// global/module interface of the same name and shadows the module-private one).
+// Pure top-level value declarations (`const`/`let`/`var`/`function`) do not
+// occupy TypeScript's type namespace and do not disqualify a same-named private
+// interface.
 func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 	if r == nil || r.modulePrivateInterfacesChecked {
 		return
@@ -874,47 +947,29 @@ func (r *AsyncAssertionResolver) ensureModulePrivateInterfaces() {
 					candidates[name] = append(candidates[name], iface)
 				}
 			}
-		case ast.KindTypeAliasDeclaration, ast.KindClassDeclaration, ast.KindEnumDeclaration,
-			ast.KindImportEqualsDeclaration:
+		case ast.KindTypeAliasDeclaration, ast.KindClassDeclaration, ast.KindEnumDeclaration:
 			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
 				disqualified[id.AsIdentifier().Text] = true
+			}
+		case ast.KindImportEqualsDeclaration:
+			if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
+				disqualified[id.AsIdentifier().Text] = true
+			}
+			if ie := stmt.AsImportEqualsDeclaration(); ie != nil {
+				disqualifyEntityNameRoot(ie.ModuleReference, disqualified)
 			}
 		case ast.KindImportDeclaration:
 			disqualifyImportDeclarationNames(stmt, disqualified)
 		case ast.KindExportDeclaration:
-			ed := stmt.AsExportDeclaration()
-			// Re-exports (`export { X } from './other'`) read from the target module
-			// and do not export this file's local binding.
-			if ed == nil || ed.ModuleSpecifier != nil || ed.ExportClause == nil {
-				continue
-			}
-			if ed.ExportClause.Kind == ast.KindNamedExports {
-				if ne := ed.ExportClause.AsNamedExports(); ne != nil && ne.Elements != nil {
-					for _, elem := range ne.Elements.Nodes {
-						if elem == nil || elem.Kind != ast.KindExportSpecifier {
-							continue
-						}
-						es := elem.AsExportSpecifier()
-						if es == nil {
-							continue
-						}
-						local := es.PropertyName
-						if local == nil {
-							local = es.Name()
-						}
-						if local != nil && local.Kind == ast.KindIdentifier {
-							disqualified[local.AsIdentifier().Text] = true
-						}
-					}
-				}
-			}
+			disqualifyLocalExportDeclaration(stmt, disqualified)
 		case ast.KindExportAssignment:
-			if ea := stmt.AsExportAssignment(); ea != nil && ea.Expression != nil {
-				if id := internalUtils.SkipAssertionsAndParens(ea.Expression); id != nil && id.Kind == ast.KindIdentifier {
+			disqualifyExportAssignment(stmt, disqualified)
+		case ast.KindModuleDeclaration:
+			if !ast.IsGlobalScopeAugmentation(stmt) {
+				if id := stmt.Name(); id != nil && id.Kind == ast.KindIdentifier {
 					disqualified[id.AsIdentifier().Text] = true
 				}
 			}
-		case ast.KindModuleDeclaration:
 			disqualifyNestedDeclarations(moduleBodyStatements(stmt.AsModuleDeclaration()), disqualified)
 		}
 	}
@@ -4472,19 +4527,23 @@ func (c *observableTypeComparator) equalTypes(a *checker.Type, b *checker.Type) 
 	c.active[pair] = struct{}{}
 	defer delete(c.active, pair)
 
-	// Generic type aliases carry observable type arguments (e.g. `type Box<T> = { id: number }`
-	// lets callers recover `T` via `tagOf<T>(x: Box<T>): T` even when `T` is phantom).
+	// Type aliases (generic and non-generic) carry observable emitted `.d.ts`
+	// names, visibility (`export` vs local / TS4023), JSDoc metadata
+	// (`@internal`, `@deprecated`), and phantom type arguments (e.g.
+	// `type Box<T> = { id: number }` lets callers recover `T` via `tagOf<T>(x: Box<T>): T`).
 	aliasA := a.Alias()
 	aliasB := b.Alias()
-	genA := isGenericTypeAlias(c.tc, aliasA)
-	genB := isGenericTypeAlias(c.tc, aliasB)
-	if genA != genB {
+	var aliasSymA, aliasSymB *ast.Symbol
+	if aliasA != nil {
+		aliasSymA = aliasA.Symbol()
+	}
+	if aliasB != nil {
+		aliasSymB = aliasB.Symbol()
+	}
+	if aliasSymA != aliasSymB {
 		return false
 	}
-	if genA {
-		if aliasA.Symbol() != aliasB.Symbol() {
-			return false
-		}
+	if aliasSymA != nil {
 		argsA := aliasA.TypeArguments()
 		argsB := aliasB.TypeArguments()
 		if len(argsA) != len(argsB) {
@@ -4576,6 +4635,10 @@ func (c *observableTypeComparator) equalTypes(a *checker.Type, b *checker.Type) 
 			if !mappedA || !mappedB || !isConcreteMappedType(c.tc, a) || !isConcreteMappedType(c.tc, b) {
 				return false
 			}
+			if symbolHasInternalAnnotation(a.Symbol()) != symbolHasInternalAnnotation(b.Symbol()) ||
+				memberSymbolIsDeprecated(a.Symbol()) != memberSymbolIsDeprecated(b.Symbol()) {
+				return false
+			}
 		}
 		classOrIfaceA := a.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0
 		classOrIfaceB := b.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0
@@ -4586,6 +4649,11 @@ func (c *observableTypeComparator) equalTypes(a *checker.Type, b *checker.Type) 
 			return false
 		}
 		if classOrIfaceA {
+			// Distinct named classes/interfaces carry distinct emitted `.d.ts`
+			// names, exportability, and JSDoc surfaces (`@internal`/`@deprecated`).
+			if a.Symbol() != b.Symbol() {
+				return false
+			}
 			if !c.equalSlicesOrdered(checker.Checker_getBaseTypes(c.tc, a), checker.Checker_getBaseTypes(c.tc, b)) {
 				return false
 			}
@@ -4623,6 +4691,11 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 			return false
 		}
 		if propA != propB {
+			if c.tc.IsReadonlySymbol(propA) != c.tc.IsReadonlySymbol(propB) ||
+				symbolHasInternalAnnotation(propA) != symbolHasInternalAnnotation(propB) ||
+				memberSymbolIsDeprecated(propA) != memberSymbolIsDeprecated(propB) {
+				return false
+			}
 			writeA := checker.Checker_getWriteTypeOfSymbol(c.tc, propA)
 			writeB := checker.Checker_getWriteTypeOfSymbol(c.tc, propB)
 			if (writeA != readA || writeB != readB) && !c.equalTypes(writeA, writeB) {
@@ -4640,6 +4713,8 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 			for i, ia := range idxA {
 				ib := idxB[i]
 				if ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() ||
+					declHasInternalAnnotation(ia.Declaration()) != declHasInternalAnnotation(ib.Declaration()) ||
+					memberDeclIsDeprecated(ia.Declaration()) != memberDeclIsDeprecated(ib.Declaration()) ||
 					!c.equalTypes(ia.KeyType(), ib.KeyType()) || !c.equalTypes(ia.ValueType(), ib.ValueType()) {
 					return false
 				}
@@ -4651,7 +4726,9 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 		for i, ia := range idxA {
 			matched := false
 			for j, ib := range idxB {
-				if used[j] || ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() {
+				if used[j] || ia == nil || ib == nil || ia.IsReadonly() != ib.IsReadonly() ||
+					declHasInternalAnnotation(ia.Declaration()) != declHasInternalAnnotation(ib.Declaration()) ||
+					memberDeclIsDeprecated(ia.Declaration()) != memberDeclIsDeprecated(ib.Declaration()) {
 					continue
 				}
 				if c.equalTypes(ia.KeyType(), ib.KeyType()) && c.equalTypes(ia.ValueType(), ib.ValueType()) {
@@ -4763,7 +4840,9 @@ func (c *observableTypeComparator) equalSignatures(sigsA []*checker.Signature, s
 		accB := signatureAccessibility(sb)
 		if (sa.Flags()&checker.SignatureFlagsAbstract) != (sb.Flags()&checker.SignatureFlagsAbstract) ||
 			accA != accB || (accA != 0 && sa.Declaration() != sb.Declaration()) ||
-			signatureIsMethodLike(sa) != signatureIsMethodLike(sb) {
+			signatureIsMethodLike(sa) != signatureIsMethodLike(sb) ||
+			memberDeclIsDeprecated(sa.Declaration()) != memberDeclIsDeprecated(sb.Declaration()) ||
+			declHasInternalAnnotation(sa.Declaration()) != declHasInternalAnnotation(sb.Declaration()) {
 			return false
 		}
 		if c.tc.GetTypePredicateOfSignature(sa) != nil || c.tc.GetTypePredicateOfSignature(sb) != nil {
@@ -5470,6 +5549,88 @@ func isCallResultDiscarded(callNode *ast.Node) bool {
 	return false
 }
 
+var internalAnnotationCommentFactory = &ast.NodeFactory{}
+
+func declHasOwnInternalAnnotation(decl *ast.Node) bool {
+	if decl == nil || !ast.IsParseTreeNode(decl) {
+		return false
+	}
+	sf := ast.GetSourceFileOfNode(decl)
+	if sf == nil {
+		return false
+	}
+	text := sf.Text()
+	for _, jsdoc := range decl.JSDoc(nil) {
+		if jsdoc != nil && jsdoc.Pos() >= 0 && jsdoc.End() <= len(text) &&
+			strings.Contains(text[jsdoc.Pos():jsdoc.End()], "@internal") {
+			return true
+		}
+	}
+	for commentRange := range scanner.GetLeadingCommentRanges(internalAnnotationCommentFactory, text, decl.Pos()) {
+		if strings.Contains(text[commentRange.Pos():commentRange.End()], "@internal") {
+			return true
+		}
+	}
+	return false
+}
+
+func declHasInternalAnnotation(decl *ast.Node) bool {
+	if declHasOwnInternalAnnotation(decl) {
+		return true
+	}
+	if decl != nil && decl.Kind == ast.KindVariableDeclaration &&
+		decl.Parent != nil && decl.Parent.Parent != nil &&
+		decl.Parent.Parent.Kind == ast.KindVariableStatement {
+		return declHasOwnInternalAnnotation(decl.Parent.Parent)
+	}
+	return false
+}
+
+// memberDeclIsDeprecated checks whether a property/index/signature declaration
+// itself carries `@deprecated` (plus an enclosing `VariableStatement` for
+// `VariableDeclaration`) without walking up into an enclosing overload
+// signature like `/** @deprecated */ declare function test(...): { status: string }`.
+func memberDeclIsDeprecated(decl *ast.Node) bool {
+	if decl == nil {
+		return false
+	}
+	if ast.GetJSDocDeprecatedTag(decl) != nil {
+		return true
+	}
+	if decl.Kind == ast.KindVariableDeclaration &&
+		decl.Parent != nil && decl.Parent.Parent != nil &&
+		decl.Parent.Parent.Kind == ast.KindVariableStatement {
+		return ast.GetJSDocDeprecatedTag(decl.Parent.Parent) != nil
+	}
+	return false
+}
+
+func symbolHasInternalAnnotation(sym *ast.Symbol) bool {
+	if sym == nil {
+		return false
+	}
+	for _, decl := range sym.Declarations {
+		if declHasInternalAnnotation(decl) {
+			return true
+		}
+	}
+	return sym.ValueDeclaration != nil && declHasInternalAnnotation(sym.ValueDeclaration)
+}
+
+func memberSymbolIsDeprecated(sym *ast.Symbol) bool {
+	if sym == nil {
+		return false
+	}
+	for _, decl := range sym.Declarations {
+		if decl != nil && decl.Kind != ast.KindBindingElement && memberDeclIsDeprecated(decl) {
+			return true
+		}
+	}
+	return sym.ValueDeclaration != nil &&
+		sym.ValueDeclaration.Kind != ast.KindBindingElement &&
+		memberDeclIsDeprecated(sym.ValueDeclaration)
+}
+
 func signatureIsDeprecated(tc *checker.Checker, sig *checker.Signature) bool {
 	if sig == nil {
 		return false
@@ -5478,14 +5639,8 @@ func signatureIsDeprecated(tc *checker.Checker, sig *checker.Signature) bool {
 	if decl == nil {
 		return false
 	}
-	for _, jsdoc := range decl.JSDoc(nil) {
-		if tags := jsdoc.AsJSDoc().Tags; tags != nil {
-			for _, tagNode := range tags.Nodes {
-				if ast.IsJSDocDeprecatedTag(tagNode) {
-					return true
-				}
-			}
-		}
+	if ast.GetJSDocDeprecatedTag(decl) != nil {
+		return true
 	}
 	return tc != nil && tc.IsDeprecatedDeclaration(decl)
 }

@@ -2353,6 +2353,91 @@ func TestValidExpectRule(t *testing.T) {
 					{MessageId: "asyncMustBeAwaited"},
 				},
 			},
+			// Captured/exported return types must preserve nominal interface identity
+			// and property metadata (`@internal`, `@deprecated`, `readonly`) across
+			// overloads so `.d.ts` emit (`stripInternal`) and `@typescript-eslint/no-deprecated`
+			// surfaces cannot regress, while identical shared return types still autofix.
+			{
+				Code: func() string {
+					var b strings.Builder
+					b.WriteString("export interface AsyncReceipt {\n  /** @internal */\n  status: string;\n}\n")
+					b.WriteString("export interface SyncReceipt {\n  status: string;\n}\n")
+					b.WriteString("declare function test(title: string, cb: () => Promise<void>): AsyncReceipt;\n")
+					for i := 1; i < 16; i++ {
+						fmt.Fprintf(&b, "/** @deprecated Legacy mode %d. */\ndeclare function test(title: string, cb: () => Promise<void>, opts?: { mode: 'm%d' }): AsyncReceipt;\n", i, i)
+					}
+					b.WriteString("/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): SyncReceipt;\n")
+					b.WriteString("export const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });")
+					return b.String()
+				}(),
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: func() string {
+					var b strings.Builder
+					b.WriteString("export interface AsyncReceipt {\n  /** @deprecated Use code instead. */\n  status: string;\n}\n")
+					b.WriteString("export interface SyncReceipt {\n  status: string;\n}\n")
+					b.WriteString("declare function test(title: string, cb: () => Promise<void>): AsyncReceipt;\n")
+					for i := 1; i < 16; i++ {
+						fmt.Fprintf(&b, "/** @deprecated Legacy mode %d. */\ndeclare function test(title: string, cb: () => Promise<void>, opts?: { mode: 'm%d' }): AsyncReceipt;\n", i, i)
+					}
+					b.WriteString("/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): SyncReceipt;\n")
+					b.WriteString("const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\nvoid receipt.status;")
+					return b.String()
+				}(),
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "declare function test(title: string, cb: () => Promise<void>): {\n  /** @internal */\n  status: string;\n};\n/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): {\n  status: string;\n};\nexport const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "declare function test(title: string, cb: () => Promise<void>): {\n  /** @deprecated */\n  status: string;\n};\n/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): {\n  status: string;\n};\nconst receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\nvoid receipt.status;",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: "declare function test(title: string, cb: () => Promise<void>): { readonly status: string };\n/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): { status: string };\nconst receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });\nreceipt.status = 'ok';",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
+			{
+				Code: func() string {
+					var b strings.Builder
+					b.WriteString("export interface Receipt { status: string }\n")
+					b.WriteString("declare function test(title: string, cb: () => Promise<void>): Receipt;\n")
+					for i := 1; i < 16; i++ {
+						fmt.Fprintf(&b, "/** @deprecated Legacy mode %d. */\ndeclare function test(title: string, cb: () => Promise<void>, opts?: { mode: 'm%d' }): Receipt;\n", i, i)
+					}
+					b.WriteString("/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): Receipt;\n")
+					b.WriteString("export const receipt = test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });")
+					return b.String()
+				}(),
+				Output: []string{
+					func() string {
+						var b strings.Builder
+						b.WriteString("export interface Receipt { status: string }\n")
+						b.WriteString("declare function test(title: string, cb: () => Promise<void>): Receipt;\n")
+						for i := 1; i < 16; i++ {
+							fmt.Fprintf(&b, "/** @deprecated Legacy mode %d. */\ndeclare function test(title: string, cb: () => Promise<void>, opts?: { mode: 'm%d' }): Receipt;\n", i, i)
+						}
+						b.WriteString("/** @deprecated Use async callbacks. */\ndeclare function test(title: string, cb: () => void): Receipt;\n")
+						b.WriteString("export const receipt = test('works', async () => { await expect(Promise.resolve(7)).resolves.toBe(7); });")
+						return b.String()
+					}(),
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "asyncMustBeAwaited"},
+				},
+			},
 			{
 				Code: `interface A { [key: number]: { amount: number }; [key: symbol]: { unit: string }; } interface B { [key: symbol]: { unit: string }; [key: number]: { amount: number }; } interface C { [key: number]: () => number; [key: symbol]: () => string; } declare function test(title: string, cb: () => Promise<void>): A; declare function test(title: string, cb: () => void): B; const holder = test("captured index-signature order", () => { expect(Promise.resolve(7)).resolves.toBe(7); }); const r: ReturnType<(typeof holder & C)[never]> = 1; void r;`,
 				Errors: []rule_tester.InvalidTestCaseError{
@@ -3759,6 +3844,30 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			code:         `import { expect } from '@jest/globals'; interface PrivateEnv { readonly fixtureBaseUrl: string } interface Other { readonly id: number } export type { Other as PrivateEnv }; declare global { interface Window extends PrivateEnv {} } window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); });`,
 			wantDiagSize: 1,
 			wantHasFix:   true,
+		},
+		{
+			name:         "jest-source-only-export-import-merged-namespace-interface-stays-guarded.ts",
+			code:         `import { expect } from '@jest/globals'; interface Hooks {} namespace Hooks { export type Version = 1 } export import PublicHooks = Hooks; declare module './case.test.js' { interface PublicHooks { test(name: string, cb: () => Promise<void>): number; test(name: string, cb: () => void): string } } declare global { interface Window extends Hooks {} } const id: string = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-declare-global-function-selects-global-interface.ts",
+			code:         `import { expect } from '@jest/globals'; interface BrowserHarness { readonly label?: string } declare global { function BrowserHarness(): void; interface Window extends BrowserHarness {} } const id: string = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-declare-global-namespace-selects-global-interface.ts",
+			code:         `import { expect } from '@jest/globals'; interface BrowserHarness { readonly label?: string } declare global { namespace BrowserHarness { export const version: number } interface Window extends BrowserHarness {} } const id: string = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
+		},
+		{
+			name:         "jest-source-only-declare-global-var-selects-global-interface.ts",
+			code:         `import { expect } from '@jest/globals'; interface BrowserHarness { readonly label?: string } declare global { var BrowserHarness: number; interface Window extends BrowserHarness {} } const id: string = window.test('works', () => { expect(Promise.resolve(7)).resolves.toBe(7); }); void id;`,
+			wantDiagSize: 1,
+			wantHasFix:   false,
 		},
 		{
 			name:         "jest-source-only-script-ambient-module-nested-global-jest-it.ts",
