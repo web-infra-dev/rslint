@@ -1136,12 +1136,14 @@ func TestResolveTypeScript(t *testing.T) {
 					"#broken-export": ["broken-export-pkg/theme", "./src/theme.css"],
 					"#unexported-pkg": ["unexported-pkg/theme", "./src/theme.css"],
 					"#dir-export": ["dir-export-pkg/theme", "dir-export-pkg/fallback"],
+					"#dir-export-over-local": ["dir-export-pkg/theme", "./src/theme.css"],
+					"#missing-dir-export": ["missing-dir-export-pkg/theme", "./src/theme.css"],
 					"#wild-query": "wild-pkg/theme.css?raw",
 					"#wild-frag": "wild-pkg/theme.css#blue",
 					"#wild-missing": ["wild-pkg/missing.css?raw", "./src/theme.css"],
 					"#dist-output": "./dist/theme-src.js",
 					"#dist-suffixed": "./dist/theme-suffixed.js",
-					"#dist-json": "./dist/config.json",
+					"#dist-built-json": "./dist/built.json",
 					"#missing-versioned-types": {"types@>=5.0": "./src/for-v5.d.ts", "default": "./src/runtime.js"},
 					"#missing-custom-cond": {"custom-dev": "./src/dev-missing.ts", "default": "./src/runtime.js"},
 					"#nested-custom-cond": {"custom-dev": {"import": "./src/missing.d.ts", "default": "./src/theme-src.ts"}},
@@ -1194,7 +1196,7 @@ func TestResolveTypeScript(t *testing.T) {
 			writeCond("src/theme-suffixed.ts", "export const s = 1;")
 			wantThemeSuffixedIOS := writeCond("src/theme-suffixed.ios.ts", "export const s = 2;")
 			writeCond("src/config.ts", "export const cfg = 1;")
-			wantConfigJSON := writeCond("src/config.json", `{"ok":true}`)
+			wantBuiltJSON := writeCond("dist/built.json", `{"ok":true}`)
 			writeCond("src/sub/theme.css", ".sub{}")
 			writeCond("node_modules/ui/sub/theme.css", ".ui-sub{}")
 			writeCond("src/runtime.js", "export const r = 1;")
@@ -1212,6 +1214,7 @@ func TestResolveTypeScript(t *testing.T) {
 			writeCond("node_modules/unexported-pkg/package.json", `{"name":"unexported-pkg","exports":{"./other":"./other.css"}}`)
 			writeCond("node_modules/dir-export-pkg/package.json", `{"name":"dir-export-pkg","exports":{"./theme":"./assets/","./fallback":"./assets/index.js"}}`)
 			wantDirExportFallback := writeCond("node_modules/dir-export-pkg/assets/index.js", "export default 1;")
+			writeCond("node_modules/missing-dir-export-pkg/package.json", `{"name":"missing-dir-export-pkg","exports":{"./theme":"./assets/"}}`)
 			writeCond("node_modules/wild-pkg/package.json", `{"name":"wild-pkg","exports":{"./*":"./*"}}`)
 			wantWildCSS := writeCond("node_modules/wild-pkg/theme.css", ".wild{}")
 			writeCond("node_modules/no-ext-pkg/index.ts", "export const ext = 1;")
@@ -1242,12 +1245,14 @@ func TestResolveTypeScript(t *testing.T) {
 				import '#broken-export';
 				import '#unexported-pkg';
 				import '#dir-export';
+				import '#dir-export-over-local';
+				import '#missing-dir-export';
 				import '#wild-query';
 				import '#wild-frag';
 				import '#wild-missing';
 				import '#dist-output';
 				import '#dist-suffixed';
-				import '#dist-json';
+				import '#dist-built-json';
 				import '#missing-versioned-types';
 				import '#missing-custom-cond';
 				import '#nested-custom-cond';
@@ -1296,11 +1301,12 @@ func TestResolveTypeScript(t *testing.T) {
 				"#dual-pkg":                     wantDualESM,
 				"#unexported-pkg":               wantThemeCSS,
 				"#dir-export":                   wantDirExportFallback,
+				"#dir-export-over-local":        wantDirExportFallback,
 				"#wild-query":                   wantWildCSS,
 				"#wild-frag":                    wantWildCSS,
 				"#dist-output":                  wantThemeSrcTS,
 				"#dist-suffixed":                wantThemeSuffixedIOS,
-				"#dist-json":                    wantConfigJSON,
+				"#dist-built-json":              wantBuiltJSON,
 				"#missing-versioned-types":      wantRuntimeDTS,
 				"#missing-custom-cond":          wantRuntimeDTS,
 				"#nested-custom-cond":           wantThemeSrcTS,
@@ -1329,13 +1335,16 @@ func TestResolveTypeScript(t *testing.T) {
 				condExpected["#dotted-link"] = wantFallbackJS
 			}
 			assertTSResolved(t, condCtx, condSources, condExpected)
-			condUnresolved := []string{"#missing-js-default", "#cond-nested-empty", "#nested-empty-arr", "#host-self-fallback", "#host-self-direct", "#broken-export", "#wild-missing", "#nested-custom-req-only", "#custom-cond-css-only", "#dir-with-query"}
+			condUnresolved := []string{"#missing-js-default", "#cond-nested-empty", "#nested-empty-arr", "#host-self-fallback", "#host-self-direct", "#broken-export", "#missing-dir-export", "#wild-missing", "#nested-custom-req-only", "#custom-cond-css-only", "#dir-with-query"}
 			if runtime.GOOS != "windows" {
 				condUnresolved = append(condUnresolved, "#bs-pkg", "#bs-rel")
 			}
 			assertTSUnresolved(t, condCtx, condSources, condUnresolved)
 
-			// Strict moduleSuffixes without "" must not map ./dist/theme.js to plain src/theme.ts.
+			// Strict moduleSuffixes without "":
+			// - must not map ./dist/theme.js to plain src/theme.ts
+			// - must still resolve allowJs src/theme-ts.js -> src/theme-ts.native.ts and src/theme-dts.native.d.ts
+			// - must apply moduleSuffixes to nested compiler-only bare .d.ts targets so missing suffixed decl falls through to default
 			suffixDir := t.TempDir()
 			if resolved, err := filepath.EvalSymlinks(suffixDir); err == nil {
 				suffixDir = resolved
@@ -1351,12 +1360,55 @@ func TestResolveTypeScript(t *testing.T) {
 				}
 				return tspath.NormalizePath(full)
 			}
-			writeSuffix("package.json", `{"name":"suffix-app","type":"module","imports":{"#theme":"./dist/theme.js"}}`)
-			writeSuffix("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","rootDir":"src","outDir":"dist","moduleSuffixes":[".native"]},"include":["src"]}`)
+			writeSuffix("package.json", `{
+				"name": "suffix-app",
+				"type": "module",
+				"imports": {
+					"#theme": "./dist/theme.js",
+					"#theme-ts": "./dist/theme-ts.js",
+					"#theme-dts": "./dist/theme-dts.js",
+					"#nested-bare-dts": {
+						"development": {
+							"import": "./src/missing.d.ts",
+							"default": "ui/types.d.ts"
+						},
+						"default": "./src/runtime.js"
+					}
+				}
+			}`)
+			writeSuffix("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "NodeNext",
+					"moduleResolution": "NodeNext",
+					"rootDir": "src",
+					"outDir": "dist",
+					"allowJs": true,
+					"customConditions": ["development"],
+					"moduleSuffixes": [".native"]
+				},
+				"include": ["src"]
+			}`)
 			writeSuffix("src/theme.ts", "export const theme = 1;")
-			suffixEntry := writeSuffix("src/index.ts", "import '#theme';\n")
+			writeSuffix("src/theme-ts.js", "export const js = 1;")
+			wantNativeTS := writeSuffix("src/theme-ts.native.ts", "export const nativeTS = 1;")
+			writeSuffix("src/theme-dts.js", "export const js = 1;")
+			wantNativeDTS := writeSuffix("src/theme-dts.native.d.ts", "export declare const nativeDTS: number;")
+			writeSuffix("node_modules/ui/types.d.ts", "export declare const ui: number;")
+			writeSuffix("src/runtime.js", "export const rt = 1;")
+			wantNativeRuntime := writeSuffix("src/runtime.native.ts", "export const rt = 2;")
+			suffixEntry := writeSuffix("src/index.ts", `
+				import '#theme';
+				import '#theme-ts';
+				import '#theme-dts';
+				import '#nested-bare-dts';
+			`)
 			suffixProgram := loadTSProgram(t, suffixDir, "tsconfig.json")
 			suffixCtx, suffixSources := loadFileSources(t, suffixProgram, suffixEntry)
+			assertTSResolved(t, suffixCtx, suffixSources, map[string]string{
+				"#theme-ts":        wantNativeTS,
+				"#theme-dts":       wantNativeDTS,
+				"#nested-bare-dts": wantNativeRuntime,
+			})
 			assertTSUnresolved(t, suffixCtx, suffixSources, []string{"#theme"})
 
 			// A hoisted extensionless file in root node_modules must not shadow a nearer app node_modules installation.

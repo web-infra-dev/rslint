@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -19,7 +20,7 @@ type packageImportsKey string
 
 type parsedPackageImports struct {
 	entries *hujson.Object
-	pkgName string
+	pkgType string
 }
 
 type importTargetState uint8
@@ -38,26 +39,32 @@ type hashImportState struct {
 	options            *core.CompilerOptions
 	fileName           string
 	pkgDir             string
-	hostPkgName        string
+	pkgType            string
+	request            string
+	matchedKey         string
 	subpath            string
 	isPattern          bool
 	conditions         []string
-	tsConditions       []string
 	compilerConditions []string
 	versionedTypes     bool
-	tsOnly             bool
 	mode               core.ResolutionMode
 	hasSpecifier       bool
 }
 
-type hideHostPackageFS struct {
+// singlePackageImportFS replaces only the host package.json with a single
+// synthetic `imports` entry (omitting `name` and `exports` so host
+// self-references are disabled), allowing tsgo's real module.Resolver to
+// evaluate compiler-only subtrees, output-to-source remapping, moduleSuffixes,
+// and bare package targets natively without duplicating TypeScript semantics.
+type singlePackageImportFS struct {
 	vfs.FS
-	hostPackageJSON string
+	pkgJSONPath string
+	pkgJSONText string
 }
 
-func (f hideHostPackageFS) ReadFile(p string) (string, bool) {
-	if tspath.ComparePaths(p, f.hostPackageJSON, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}) == 0 {
-		return "{}", f.FileExists(p)
+func (f singlePackageImportFS) ReadFile(p string) (string, bool) {
+	if tspath.ComparePaths(p, f.pkgJSONPath, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}) == 0 {
+		return f.pkgJSONText, true
 	}
 	return f.FS.ReadFile(p)
 }
@@ -102,8 +109,8 @@ func nearestPackageImports(p *program.Program, fileName string, options *core.Co
 		if entries == nil {
 			return nil
 		}
-		pkgName, _ := pkg.Field("name").(string)
-		return &parsedPackageImports{entries: entries, pkgName: pkgName}
+		pkgType, _ := pkg.Field("type").(string)
+		return &parsedPackageImports{entries: entries, pkgType: pkgType}
 	})
 	if parsed == nil {
 		return "", nil
@@ -111,9 +118,9 @@ func nearestPackageImports(p *program.Program, fileName string, options *core.Co
 	return pkg.Directory(), parsed
 }
 
-func matchImportKey(entries *hujson.Object, request string) (hujson.Value, string, bool, bool) {
+func matchImportKey(entries *hujson.Object, request string) (string, hujson.Value, string, bool, bool) {
 	if request == "#" || request == "#/" {
-		return hujson.Value{}, "", false, false
+		return "", hujson.Value{}, "", false, false
 	}
 	var (
 		bestKey   string
@@ -150,19 +157,18 @@ func matchImportKey(entries *hujson.Object, request string) (hujson.Value, strin
 		bestKey, bestVal, bestSub, bestPat, bestExact = key, entry.Value, subpath, isPattern, exact
 	}
 	if bestKey == "" {
-		return hujson.Value{}, "", false, false
+		return "", hujson.Value{}, "", false, false
 	}
-	return bestVal, bestSub, bestPat, true
+	return bestKey, bestVal, bestSub, bestPat, true
 }
 
-func hashImportConditions(options *core.CompilerOptions, mode core.ResolutionMode, hasSpecifier bool) (conditions, tsConditions, compilerConditions []string, versionedTypes bool) {
+func hashImportConditions(options *core.CompilerOptions, mode core.ResolutionMode, hasSpecifier bool) (conditions, compilerConditions []string, versionedTypes bool) {
 	if options == nil {
-		return typescriptFallbackConditions, nil, nil, false
+		return typescriptFallbackConditions, nil, false
 	}
-	tsConditions = module.GetConditions(options, mode)
 	var base []string
 	if hasSpecifier {
-		base = tsConditions
+		base = module.GetConditions(options, mode)
 	}
 	conditions = make([]string, 0, len(base)+8)
 	add := func(cond string) {
@@ -191,14 +197,14 @@ func hashImportConditions(options *core.CompilerOptions, mode core.ResolutionMod
 	add("node")
 	add("node-addons")
 	add("browser")
-	return conditions, tsConditions, options.CustomConditions, slices.Contains(conditions, "types")
+	return conditions, options.CustomConditions, slices.Contains(conditions, "types")
 }
 
 // resolvePackageImport evaluates package.json `imports` directly so fallback
 // arrays preserve earlier non-TypeScript assets ahead of later JS targets,
 // conditional arrays fall back on missing packages while rejecting empty arrays
-// and broken exports, and bare package targets resolve from `node_modules`
-// without self-referencing the host package.
+// and broken exports, and compiler-only conditions plus TypeScript target
+// lookups delegate directly to tsgo's module.Resolver.
 func resolvePackageImport(
 	p *program.Program,
 	sourceFile *ast.SourceFile,
@@ -210,7 +216,7 @@ func resolvePackageImport(
 	if parsed == nil {
 		return "", false
 	}
-	entryVal, subpath, isPattern, ok := matchImportKey(parsed.entries, request)
+	matchedKey, entryVal, subpath, isPattern, ok := matchImportKey(parsed.entries, request)
 	if !ok {
 		return "", false
 	}
@@ -220,18 +226,19 @@ func resolvePackageImport(
 	if hasSpecifier {
 		mode = p.ResolutionMode(sourceFile, specifier)
 	}
-	conditions, tsConditions, compilerConditions, versionedTypes := hashImportConditions(options, mode, hasSpecifier)
+	conditions, compilerConditions, versionedTypes := hashImportConditions(options, mode, hasSpecifier)
 	state := hashImportState{
 		p:                  p,
 		sourceFile:         sourceFile,
 		options:            options,
 		fileName:           fileName,
 		pkgDir:             pkgDir,
-		hostPkgName:        parsed.pkgName,
+		pkgType:            parsed.pkgType,
+		request:            request,
+		matchedKey:         matchedKey,
 		subpath:            subpath,
 		isPattern:          isPattern,
 		conditions:         conditions,
-		tsConditions:       tsConditions,
 		compilerConditions: compilerConditions,
 		versionedTypes:     versionedTypes,
 		mode:               mode,
@@ -244,7 +251,6 @@ func resolvePackageImport(
 		// conditions) so asset-only imports specifying only the alternate
 		// condition still resolve.
 		state.conditions = typescriptFallbackConditions
-		state.tsConditions = nil
 		state.compilerConditions = nil
 		state.versionedTypes = false
 		resolved, outcome = state.eval(entryVal)
@@ -252,50 +258,86 @@ func resolvePackageImport(
 	return resolved, outcome == importTargetResolved && resolved != ""
 }
 
+func (r *hashImportState) resolveTSImportValue(request, key string, value hujson.Value) (string, string, bool) {
+	if !r.hasSpecifier || r.options == nil {
+		return "", "", false
+	}
+	keyJSON, err := json.Marshal(key)
+	if err != nil {
+		return "", "", false
+	}
+	clonedVal := value.Clone()
+	clonedVal.Standardize()
+
+	var buf strings.Builder
+	buf.WriteByte('{')
+	if r.pkgType != "" {
+		if typeJSON, err := json.Marshal(r.pkgType); err == nil {
+			buf.WriteString(`"type":`)
+			buf.Write(typeJSON)
+			buf.WriteByte(',')
+		}
+	}
+	buf.WriteString(`"imports":{`)
+	buf.Write(keyJSON)
+	buf.WriteByte(':')
+	buf.Write(clonedVal.Pack())
+	buf.WriteString("}}")
+
+	cloned := r.options.Clone()
+	cloned.BaseUrl = "" //nolint:staticcheck // Package #imports targets never resolve through tsconfig baseUrl.
+	cloned.Paths = nil
+	cloned.PathsBasePath = ""
+	cloned.RootDirs = nil
+	cloned.TraceResolution = core.TSFalse
+	resolver := module.NewResolver(
+		resolutionHost{
+			fs: singlePackageImportFS{
+				FS:          r.p.FS(),
+				pkgJSONPath: tspath.CombinePaths(r.pkgDir, "package.json"),
+				pkgJSONText: buf.String(),
+			},
+			currentDirectory: r.p.CurrentDirectory(),
+		},
+		cloned,
+		"",
+		"",
+		nil,
+	)
+	containingFile := r.fileName
+	if !r.options.PreserveSymlinks.IsTrue() {
+		containingFile = tsContainingFile(r.p, r.fileName)
+	}
+	resolved, _ := resolver.ResolveModuleName(request, containingFile, r.mode, nil)
+	if resolved == nil || !resolved.IsResolved() || isDisallowedArbitraryExtension(r.options, r.sourceFile, resolved.Extension) {
+		return "", "", false
+	}
+	if !r.options.PreserveSymlinks.IsTrue() {
+		return resolveSymlinkPreservingCase(r.p, resolved.ResolvedFileName), resolved.Extension, true
+	}
+	return resolved.ResolvedFileName, resolved.Extension, true
+}
+
 func (r *hashImportState) eval(value hujson.Value) (string, importTargetState) {
 	switch v := value.Value.(type) {
 	case hujson.Literal:
 		if v.Kind() != '"' {
-			if r.tsOnly && string(v) != "null" {
-				return "", importTargetInvalid
-			}
 			return "", importTargetNull
 		}
 		return r.evalString(v.String())
 	case *hujson.Object:
 		for _, member := range v.Members {
 			cond := importMemberName(member)
-			if r.tsOnly {
-				// Inside a compiler-only subtree, match only TypeScript's own
-				// conditions (module.GetConditions + versioned types) and
-				// follow tsgo's continueSearching semantics: only a resolved
-				// file or explicit null stops sibling conditions.
-				tsMatch := cond == "default" || slices.Contains(r.tsConditions, cond) || (r.versionedTypes && module.IsApplicableVersionedTypesKey(cond))
-				if !tsMatch {
-					continue
-				}
-				resolved, state := r.eval(member.Value)
-				if state == importTargetResolved && resolved != "" {
-					return resolved, importTargetResolved
-				}
-				if state == importTargetNull {
-					return "", importTargetNull
-				}
-				continue
-			}
 			runtimeMatch := cond == "default" || slices.Contains(r.conditions, cond)
 			compilerMatch := !runtimeMatch && (slices.Contains(r.compilerConditions, cond) || (r.versionedTypes && module.IsApplicableVersionedTypesKey(cond)))
 			if !runtimeMatch && !compilerMatch {
 				continue
 			}
 			if compilerMatch {
-				r.tsOnly = true
-				resolved, state := r.eval(member.Value)
-				r.tsOnly = false
 				// Compiler-only conditions (types@ and tsconfig customConditions)
-				// are inactive in Node and ESLint; only accept TypeScript
-				// targets and fall through to later conditions otherwise.
-				if state == importTargetResolved && resolved != "" {
+				// are inactive in Node and ESLint; delegate the entire subtree
+				// to tsgo and fall through to later conditions when unresolved.
+				if resolved, _, ok := r.resolveTSImportValue(r.request, r.matchedKey, member.Value); ok {
 					return resolved, importTargetResolved
 				}
 				continue
@@ -316,12 +358,7 @@ func (r *hashImportState) eval(value hujson.Value) (string, importTargetState) {
 			switch state {
 			case importTargetResolved:
 				return resolved, importTargetResolved
-			case importTargetNull:
-				if r.tsOnly {
-					return "", importTargetNull
-				}
-				last = importTargetNone
-			case importTargetNotFound:
+			case importTargetNull, importTargetNotFound:
 				last = importTargetNone
 			default:
 				last = state
@@ -360,11 +397,7 @@ func (r *hashImportState) evalString(target string) (string, importTargetState) 
 		if hasInvalidRelativeSegments(strippedTarget) || strings.HasSuffix(strippedTarget, "/") {
 			return "", importTargetInvalid
 		}
-		resolved := r.resolveRelativeTarget(relTarget)
-		if r.tsOnly && resolved == "" {
-			return "", importTargetNotFound
-		}
-		return resolved, importTargetResolved
+		return r.resolveRelativeTarget(relTarget), importTargetResolved
 	}
 	if strings.HasPrefix(target, "../") || strings.HasPrefix(target, "/") || tspath.IsRootedDiskPath(target) {
 		return "", importTargetInvalid
@@ -374,106 +407,6 @@ func (r *hashImportState) evalString(target string) (string, importTargetState) 
 		pkgReq = strings.ReplaceAll(target, "*", r.subpath)
 	}
 	return r.resolveBareTarget(pkgReq)
-}
-
-var outputInputExtensions = []string{
-	tspath.ExtensionMjs,
-	tspath.ExtensionCjs,
-	tspath.ExtensionJs,
-	tspath.ExtensionDmts,
-	tspath.ExtensionDcts,
-	tspath.ExtensionDts,
-}
-
-// tryTSFile mirrors tsgo's resolutionState.tryFile, applying moduleSuffixes
-// to the target extension before returning the normalized/realpath match.
-func tryTSFile(p *program.Program, options *core.CompilerOptions, fileName string) (string, bool) {
-	resolve := func(candidate string) (string, bool) {
-		if !p.FS().FileExists(candidate) {
-			return "", false
-		}
-		if options != nil && options.PreserveSymlinks.IsTrue() {
-			return candidate, true
-		}
-		return resolveSymlinkPreservingCase(p, candidate), true
-	}
-	if options == nil || len(options.ModuleSuffixes) == 0 {
-		return resolve(fileName)
-	}
-	ext := tspath.TryGetExtensionFromPath(fileName)
-	base := tspath.RemoveExtension(fileName, ext)
-	for _, suffix := range options.ModuleSuffixes {
-		if matched, ok := resolve(base + suffix + ext); ok {
-			return matched, true
-		}
-	}
-	return "", false
-}
-
-// resolveOutputInputFile mirrors tsgo's tryLoadInputFileForPath so local
-// `#imports` pointing at outDir/declarationDir (e.g. `./dist/theme.js`) resolve
-// back to their rootDir source (`./src/theme.ts`) without requiring a build.
-func (r *hashImportState) resolveOutputInputFile(absTarget string) string {
-	if r.options == nil || (r.options.OutDir == "" && r.options.DeclarationDir == "") || strings.Contains(absTarget, "/node_modules/") {
-		return ""
-	}
-	compareOpts := tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: r.p.FS().UseCaseSensitiveFileNames(),
-		CurrentDirectory:          r.p.CurrentDirectory(),
-	}
-	if r.options.ConfigFilePath != "" && !tspath.ContainsPath(r.pkgDir, r.options.ConfigFilePath, compareOpts) {
-		return ""
-	}
-	rootDir := r.options.RootDir
-	if rootDir == "" && r.options.ConfigFilePath != "" {
-		rootDir = tspath.GetDirectoryPath(r.options.ConfigFilePath)
-	}
-	if rootDir == "" {
-		return ""
-	}
-	rootDir = tspath.GetNormalizedAbsolutePath(rootDir, r.p.CurrentDirectory())
-	baseDir := rootDir
-	if r.options.ConfigFilePath != "" {
-		baseDir = r.p.CurrentDirectory()
-	}
-	var outDirs []string
-	if r.options.DeclarationDir != "" {
-		outDirs = append(outDirs, tspath.GetNormalizedAbsolutePath(tspath.CombinePaths(baseDir, r.options.DeclarationDir), r.p.CurrentDirectory()))
-	}
-	if r.options.OutDir != "" && r.options.OutDir != r.options.DeclarationDir {
-		outDirs = append(outDirs, tspath.GetNormalizedAbsolutePath(tspath.CombinePaths(baseDir, r.options.OutDir), r.p.CurrentDirectory()))
-	}
-	for _, outDir := range outDirs {
-		if !tspath.ContainsPath(outDir, absTarget, compareOpts) {
-			continue
-		}
-		trimmedOutDir := tspath.RemoveTrailingDirectorySeparator(outDir)
-		var fragment string
-		if len(absTarget) > len(trimmedOutDir) {
-			fragment = strings.TrimPrefix(absTarget[len(trimmedOutDir):], "/")
-		}
-		possibleInputBase := tspath.CombinePaths(rootDir, fragment)
-		if tspath.FileExtensionIs(possibleInputBase, tspath.ExtensionJson) {
-			if r.options.GetResolveJsonModule() && r.p.FS().FileExists(possibleInputBase) {
-				if matched, ok := tryTSFile(r.p, r.options, possibleInputBase); ok {
-					return matched
-				}
-			}
-			continue
-		}
-		if !tspath.FileExtensionIsOneOf(possibleInputBase, outputInputExtensions) {
-			continue
-		}
-		for _, possibleExt := range tspath.GetPossibleOriginalInputExtensionForExtension(possibleInputBase) {
-			candidate := tspath.ChangeExtension(possibleInputBase, possibleExt)
-			if r.p.FS().FileExists(candidate) {
-				if matched, ok := tryTSFile(r.p, r.options, candidate); ok {
-					return matched
-				}
-			}
-		}
-	}
-	return ""
 }
 
 func (r *hashImportState) resolveRelativeTarget(relTarget string) string {
@@ -502,43 +435,12 @@ func (r *hashImportState) resolveRelativeCandidate(relTarget string) string {
 	if hasPOSIXBackslash(r.pkgDir, relTarget) {
 		return ""
 	}
-	absTarget := tspath.ResolvePath(r.pkgDir, relTarget)
-	if found := r.resolveOutputInputFile(absTarget); found != "" {
+	if found, _, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(relTarget)}); ok {
 		return found
 	}
 	pkgAnchor := tspath.CombinePaths(r.pkgDir, "__rslint__.ts")
-	tryTS := func() string {
-		if !r.hasSpecifier || r.options == nil || tspath.FileExtensionIsOneOf(relTarget, tspath.SupportedDeclarationExtensions) {
-			return ""
-		}
-		resolved, _ := noPathsResolver(r.p, r.options).ResolveModuleName(absTarget, r.fileName, r.mode, nil)
-		if resolved == nil || !resolved.IsResolved() || isDisallowedArbitraryExtension(r.options, r.sourceFile, resolved.Extension) {
-			return ""
-		}
-		if !r.options.PreserveSymlinks.IsTrue() {
-			return resolveSymlinkPreservingCase(r.p, resolved.ResolvedFileName)
-		}
-		return resolved.ResolvedFileName
-	}
-	if r.tsOnly {
-		if tspath.FileExtensionIsOneOf(relTarget, tspath.SupportedDeclarationExtensions) {
-			if matched, ok := tryTSFile(r.p, r.options, absTarget); ok {
-				return matched
-			}
-			return ""
-		}
-		return tryTS()
-	}
-	if r.options != nil && len(r.options.ModuleSuffixes) > 0 {
-		if found := tryTS(); found != "" {
-			return found
-		}
-	}
 	if found, ok := resolveFallback(r.p, pkgAnchor, relTarget); ok {
 		return found
-	}
-	if r.options == nil || len(r.options.ModuleSuffixes) == 0 {
-		return tryTS()
 	}
 	return ""
 }
@@ -624,50 +526,24 @@ func (r *hashImportState) resolveBareCandidate(pkgReq string) (string, importTar
 		return "", importTargetNotFound
 	}
 	allowArbitrary := r.options != nil && (r.options.AllowArbitraryExtensions.IsTrue() || (r.sourceFile != nil && r.sourceFile.IsDeclarationFile))
-	exactFile := ""
-	if !r.tsOnly {
-		exactFile, _ = resolveExactNodeModulesFile(r.p, r.pkgDir, pkgReq, r.options)
-		if exactFile != "" && !allowArbitrary {
+	exactFile, _ := resolveExactNodeModulesFile(r.p, r.pkgDir, pkgReq, r.options)
+	if exactFile != "" && !allowArbitrary {
+		return exactFile, importTargetResolved
+	}
+	isDeclTarget := tspath.FileExtensionIsOneOf(pkgReq, tspath.SupportedDeclarationExtensions)
+	if resolvedFile, ext, ok := r.resolveTSImportValue("#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(pkgReq)}); ok && (!isDeclTarget || tspath.FileExtensionIsOneOf(resolvedFile, tspath.SupportedDeclarationExtensions)) {
+		isArbitraryDecl := tspath.ExtensionIsTs(ext) && !tspath.ExtensionIsOneOf(ext, tspath.SupportedTSExtensionsFlat)
+		if exactFile != "" && !isArbitraryDecl {
 			return exactFile, importTargetResolved
 		}
-	}
-	pkgAnchor := tspath.CombinePaths(r.pkgDir, "__rslint__.ts")
-	isDeclTarget := tspath.FileExtensionIsOneOf(pkgReq, tspath.SupportedDeclarationExtensions)
-	if r.hasSpecifier && r.options != nil && !isDeclTarget {
-		resolver := noPathsResolver(r.p, r.options)
-		if packageName == r.hostPkgName {
-			cloned := r.options.Clone()
-			cloned.Paths = nil
-			cloned.PathsBasePath = ""
-			cloned.RootDirs = nil
-			cloned.TraceResolution = core.TSFalse
-			resolver = module.NewResolver(
-				resolutionHost{
-					fs:               hideHostPackageFS{FS: r.p.FS(), hostPackageJSON: tspath.CombinePaths(r.pkgDir, "package.json")},
-					currentDirectory: r.p.CurrentDirectory(),
-				},
-				cloned,
-				"",
-				"",
-				nil,
-			)
-		}
-		if resolved, _ := resolver.ResolveModuleName(pkgReq, pkgAnchor, r.mode, nil); resolved != nil && resolved.IsResolved() && !isDisallowedArbitraryExtension(r.options, r.sourceFile, resolved.Extension) {
-			isArbitraryDecl := tspath.ExtensionIsTs(resolved.Extension) && !tspath.ExtensionIsOneOf(resolved.Extension, tspath.SupportedTSExtensionsFlat)
-			if exactFile != "" && !isArbitraryDecl {
-				return exactFile, importTargetResolved
-			}
-			return resolved.ResolvedFileName, importTargetResolved
-		}
+		return resolvedFile, importTargetResolved
 	}
 	if exactFile != "" {
 		return exactFile, importTargetResolved
 	}
-	if r.tsOnly && !isDeclTarget {
-		return "", importTargetNotFound
-	}
+	pkgAnchor := tspath.CombinePaths(r.pkgDir, "__rslint__.ts")
 	result := typescriptNoSelfRefFallbackOptions.Resolve(r.p, pkgReq, pkgAnchor)
-	if result.MissingExport() && !r.tsOnly {
+	if result.MissingExport() {
 		return "", importTargetResolved
 	}
 	if result.Error != "" || result.Path == "" {

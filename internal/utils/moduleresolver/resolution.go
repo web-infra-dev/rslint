@@ -247,7 +247,7 @@ bases:
 				}
 				resolveError = `"` + subpath + `" is not exported under the conditions ` + string(conditions) + " from package " + tspath.GetDirectoryPath(view.exportsFile) + " (see exports field in " + view.exportsFile + ")"
 				if view.unresolved {
-					missingExport = !view.directoryExport
+					missingExport = true
 					resolveError = "Package path " + subpath + " is exported from package " + tspath.GetDirectoryPath(view.exportsFile) + ", but no valid target file was found (see exports field in " + view.exportsFile + ")"
 				}
 				// A found package's exports failure cannot fall through to a
@@ -294,7 +294,6 @@ type nodeResolutionFS struct {
 	resolved          map[string]string
 	activeDirectories map[string]bool
 	unresolved        bool
-	directoryExport   bool
 	request           string
 	noModuleSearch    bool
 	blockedDirectory  string
@@ -422,10 +421,30 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 	case strings.HasSuffix(physical, "/package.json"):
 		return f.FS.FileExists(physical)
 	case strings.HasSuffix(physical, nodeDirectoryExportSuffix):
-		// Upstream rejects directory targets with a trailing separator.
-		f.unresolved = true
-		f.directoryExport = true
-		return true
+		if f.options.AliasPackageTargets && !f.options.NodeExports && !f.options.NoDirectory && !f.fullySpecified {
+			target := tspath.RemoveTrailingDirectorySeparator(strings.TrimSuffix(physical, nodeDirectoryExportSuffix))
+			if f.FS.DirectoryExists(target) && !f.activeDirectories[target] {
+				logicalTarget := tspath.RemoveTrailingDirectorySeparator(strings.TrimSuffix(name, nodeDirectoryExportSuffix))
+				if base := tspath.GetBaseFileName(logicalTarget); base != "" {
+					if f.activeDirectories == nil {
+						f.activeDirectories = map[string]bool{}
+					}
+					f.activeDirectories[target] = true
+					directory := tspath.GetDirectoryPath(logicalTarget)
+					result, _ := f.newResolver(directory).ResolveModuleName("./"+base, tspath.ResolvePath(directory, "__import__.js"), core.ResolutionModeCommonJS, nil)
+					delete(f.activeDirectories, target)
+					if result != nil && result.IsResolved() {
+						resolved = f.Realpath(result.ResolvedFileName)
+					}
+				}
+			}
+		}
+		if resolved == "" {
+			// Upstream rejects directory targets with a trailing separator (or
+			// when AliasPackageTargets resolves no directory index).
+			f.unresolved = true
+			return true
+		}
 	case strings.HasSuffix(physical, "/"+nodeMainTarget+nodeTargetSuffix):
 		if f.fullySpecified {
 			return false
