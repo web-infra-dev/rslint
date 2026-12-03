@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, rs, test } from 'rstack/test' with {
   rstest: 'importActual',
 };
 import * as actualTest from 'rstack/test' with { rstest: 'importActual' };
-import { lint } from '@rslint/core/internal';
+import type { LintOptions, LintResponse } from '@rslint/core/internal';
+import { removeFixtureRoot } from '../src/fixture.ts';
 import { RuleTester } from '../src/index.ts';
 
 const runner = rs.hoisted(() => ({
@@ -12,6 +13,15 @@ const runner = rs.hoisted(() => ({
   beforeAll: rs.fn<(callback: () => Promise<void>) => void>(),
   afterAll: rs.fn<(callback: () => Promise<void>) => void>(),
 }));
+
+const serviceMocks = rs.hoisted(() => ({
+  lint: rs.fn<(request: LintOptions) => Promise<LintResponse>>(),
+  close: rs.fn<(instance?: unknown) => Promise<void>>(),
+  nodeCtor: rs.fn(),
+  serviceCtor: rs.fn(),
+  instances: [] as unknown[],
+}));
+const lint = serviceMocks.lint;
 
 rs.mock('rstack/test', () => ({
   ...actualTest,
@@ -23,7 +33,23 @@ rs.mock('rstack/test', () => ({
   test: Object.assign(runner.test, { skip: runner.skip }),
 }));
 
-rs.mock('@rslint/core/internal', () => ({ lint: rs.fn() }));
+rs.mock('@rslint/core/internal', () => ({
+  NodeRslintService: class MockNodeRslintService {
+    constructor(...args: readonly unknown[]) {
+      serviceMocks.nodeCtor(...args);
+    }
+  },
+}));
+rs.mock('@rslint/core/service', () => ({
+  RSLintService: class MockRSLintService {
+    constructor(...args: readonly unknown[]) {
+      serviceMocks.serviceCtor(...args);
+      serviceMocks.instances.push(this);
+    }
+    lint = serviceMocks.lint;
+    close = async (): Promise<void> => serviceMocks.close(this);
+  },
+}));
 rs.mock('../src/fixture.ts', () => ({
   createFixtureRoot: rs
     .fn<() => Promise<string>>()
@@ -36,6 +62,8 @@ describe('RuleTester.run', () => {
 
   beforeEach(() => {
     rs.clearAllMocks();
+    serviceMocks.instances.length = 0;
+    serviceMocks.close.mockResolvedValue(undefined);
   });
 
   test('runs core rules with the default constructor config', async () => {
@@ -248,4 +276,124 @@ describe('RuleTester.run', () => {
       expect(lint).not.toHaveBeenCalled();
     },
   );
+
+  test('reuses one service across cases and closes it before fixture cleanup', async () => {
+    const events: string[] = [];
+    serviceMocks.close.mockImplementation(async () => {
+      await Promise.resolve();
+      events.push('close');
+    });
+    rs.mocked(removeFixtureRoot).mockImplementationOnce(async () => {
+      await Promise.resolve();
+      events.push('removeFixtureRoot');
+    });
+    lint.mockResolvedValue({
+      diagnostics: [],
+      errorCount: 0,
+      warningCount: 0,
+      fixableErrorCount: 0,
+      fixableWarningCount: 0,
+      fileCount: 1,
+      ruleCount: 1,
+    });
+    tester.run('no-process-exit', {
+      valid: ['foo()', 'bar()'],
+      invalid: [],
+    });
+    await runner.beforeAll.mock.calls[0][0]();
+    await runner.test.mock.calls[0][1]();
+    await runner.test.mock.calls[1][1]();
+    await runner.afterAll.mock.calls[0][0]();
+    expect(serviceMocks.serviceCtor).toHaveBeenCalledTimes(1);
+    expect(lint).toHaveBeenCalledTimes(2);
+    expect(events).toEqual(['close', 'removeFixtureRoot']);
+  });
+
+  test('recreates the service after a lint failure so later cases stay isolated', async () => {
+    lint
+      .mockRejectedValueOnce(new Error('rslint process exited unexpectedly'))
+      .mockResolvedValueOnce({
+        diagnostics: [],
+        errorCount: 0,
+        warningCount: 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 1,
+      });
+    tester.run('no-process-exit', {
+      valid: ['boom()', 'ok()'],
+      invalid: [],
+    });
+    await runner.beforeAll.mock.calls[0][0]();
+    await expect(runner.test.mock.calls[0][1]()).rejects.toThrow(
+      'rslint process exited unexpectedly',
+    );
+    await runner.test.mock.calls[1][1]();
+    await runner.afterAll.mock.calls[0][0]();
+    expect(serviceMocks.serviceCtor).toHaveBeenCalledTimes(2);
+    expect(serviceMocks.close).toHaveBeenCalledTimes(2);
+  });
+
+  test('preserves both IPC errors on concurrent failures without closing a replacement service', async () => {
+    let rejectFirst!: (error: Error) => void;
+    let rejectSecond!: (error: Error) => void;
+    const okResult: LintResponse = {
+      diagnostics: [],
+      errorCount: 0,
+      warningCount: 0,
+      fixableErrorCount: 0,
+      fixableWarningCount: 0,
+      fileCount: 1,
+      ruleCount: 1,
+    };
+    lint
+      .mockImplementationOnce(
+        async () =>
+          new Promise<LintResponse>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        async () =>
+          new Promise<LintResponse>((_resolve, reject) => {
+            rejectSecond = reject;
+          }),
+      )
+      .mockResolvedValue(okResult);
+
+    tester.run('no-process-exit', {
+      valid: ['first()', 'second()', 'third()', 'fourth()'],
+      invalid: [],
+    });
+    await runner.beforeAll.mock.calls[0][0]();
+
+    const firstRun = runner.test.mock.calls[0][1]();
+    const secondRun = runner.test.mock.calls[1][1]();
+    expect(serviceMocks.serviceCtor).toHaveBeenCalledTimes(1);
+
+    rejectFirst(new Error('ipc closed #1'));
+    await expect(firstRun).rejects.toThrow('ipc closed #1');
+
+    // A replacement service starts before the second in-flight call rejects.
+    await runner.test.mock.calls[2][1]();
+    expect(serviceMocks.serviceCtor).toHaveBeenCalledTimes(2);
+
+    rejectSecond(new Error('ipc closed #2'));
+    await expect(secondRun).rejects.toThrow('ipc closed #2');
+
+    // The replacement service must remain active for subsequent cases.
+    await runner.test.mock.calls[3][1]();
+    expect(serviceMocks.serviceCtor).toHaveBeenCalledTimes(2);
+    expect(
+      serviceMocks.close.mock.calls.every(
+        ([closedInstance]) => closedInstance === serviceMocks.instances[0],
+      ),
+    ).toBe(true);
+
+    await runner.afterAll.mock.calls[0][0]();
+    expect(serviceMocks.close).toHaveBeenLastCalledWith(
+      serviceMocks.instances[1],
+    );
+  });
 });

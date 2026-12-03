@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { afterAll, beforeAll, describe, test } from 'rstack/test';
-import { lint } from '@rslint/core/internal';
+import {
+  NodeRslintService,
+  type LintOptions,
+  type LintResponse,
+} from '@rslint/core/internal';
+import { RSLintService } from '@rslint/core/service';
 import {
   checkExpectedError,
   checkInvalidCase,
@@ -42,11 +47,30 @@ export class RuleTester {
       : name;
     describe(ruleName, () => {
       let root = '';
+      let service: RSLintService | undefined;
+      const runLint = async (request: LintOptions): Promise<LintResponse> => {
+        const active = (service ??= new RSLintService(new NodeRslintService()));
+        try {
+          return await active.lint(request);
+        } catch (error) {
+          if (service === active) {
+            service = undefined;
+          }
+          await active.close().catch(() => undefined);
+          throw error;
+        }
+      };
       beforeAll(async () => {
         root = await createFixtureRoot(this.config.fixtureFiles ?? {});
       });
       afterAll(async () => {
-        if (root) await removeFixtureRoot(root);
+        const active = service;
+        service = undefined;
+        try {
+          await active?.close();
+        } finally {
+          if (root) await removeFixtureRoot(root);
+        }
       });
       const groups: [
         string,
@@ -110,14 +134,14 @@ export class RuleTester {
               root,
               resolved,
             );
-            checkResult(await lint(request), errors, {
+            checkResult(await runLint(request), errors, {
               code: resolved.code,
               ruleName,
               root,
               hasOutput: resolved.output !== undefined,
             });
             if (resolved.output !== undefined) {
-              const fixed = await lint({ ...request, fix: true });
+              const fixed = await runLint({ ...request, fix: true });
               checkOutput(fixed.output, root, filename, resolved.output);
             }
           });

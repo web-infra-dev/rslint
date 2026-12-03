@@ -12,6 +12,7 @@ import type {
   WorkerPoolOptions,
 } from '../../../rslint/src/eslint-plugin/worker-pool.js';
 
+import { cleanupTempDir } from '../helpers/cleanup-temp-dir.js';
 import {
   LOCAL_CONFIG_DIR,
   localConfigs,
@@ -3376,6 +3377,14 @@ describe('WorkerPool demand-driven capacity', () => {
 describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
   'WorkerPool end-to-end with a local fixture plugin',
   () => {
+    const tempDirs: string[] = [];
+    afterEach(async () => {
+      while (tempDirs.length > 0) {
+        const dir = tempDirs.pop();
+        if (dir) await cleanupTempDir(dir);
+      }
+    });
+
     // R1 (re-purposed for the queue model): the original R1 finding
     // — `Promise.all` rejecting the whole batch when no worker was
     // available — was eliminated by the queue refactor. Tasks now wait
@@ -3681,6 +3690,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
       const tmpRoot = fs.mkdtempSync(
         path.join(os.tmpdir(), 'rslint-worker-threads-'),
       );
+      tempDirs.push(tmpRoot);
       const pluginPath = path.join(tmpRoot, 'thread-plugin.mjs');
       const configPath = path.join(tmpRoot, 'rslint.config.mjs');
       fs.writeFileSync(
@@ -3862,7 +3872,6 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
         }
       } finally {
         parallelismSpy.mockRestore();
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
       }
     }, 20_000);
   },

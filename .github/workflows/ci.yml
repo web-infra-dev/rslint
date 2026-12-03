@@ -283,17 +283,42 @@ jobs:
       - name: Test native Rust crate on Windows
         run: cargo test -p rslint-native --release
 
+      # Match the runner's CPU/memory quotas and omit DWARF across Go builds in
+      # this job (including test-only helper binaries built during `Test`) so
+      # they share the warm Go build cache without oversubscribing the Windows runner.
       - name: Build rslint.exe
         shell: pwsh
-        run: go build -o npm/rslint/win32-x64-msvc/rslint.exe ./cmd/rslint
+        run: |
+          $goFlags = @('-gcflags=all=-dwarf=false')
+          $cpuLimit = 0
+          if ([int]::TryParse($env:cpu_limit, [ref]$cpuLimit) -and $cpuLimit -gt 0) {
+            $env:GOMAXPROCS = "$cpuLimit"
+            "GOMAXPROCS=$cpuLimit" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+            $goFlags += "-p=$cpuLimit"
+          }
+          $goFlagsValue = $goFlags -join ' '
+          $env:GOFLAGS = $goFlagsValue
+          "GOFLAGS=$goFlagsValue" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # Keep GOMEMLIMIT local to `Build rslint.exe`: exporting a <=4 GiB
+          # per-process limit to GITHUB_ENV would shrink `EffectiveMemoryLimit()`
+          # inside `Test`'s `rslint.exe` processes into the constrained tier.
+          $memoryLimitGiB = 0
+          if ([int]::TryParse($env:memory_Limit, [ref]$memoryLimitGiB) -and $memoryLimitGiB -gt 0 -and $cpuLimit -gt 0) {
+            $processMemoryMiB = [Math]::Floor($memoryLimitGiB * 1024 * 0.9 / $cpuLimit)
+            $env:GOMEMLIMIT = "${processMemoryMiB}MiB"
+          }
+          New-Item -ItemType Directory -Force -Path 'npm/rslint/win32-x64-msvc' | Out-Null
+          go build -ldflags="-s -w" -o npm/rslint/win32-x64-msvc/rslint.exe ./cmd/rslint
 
-      # Generate shared metadata where the Go toolchain is available.
-      - name: Dump rule schemas
-        shell: pwsh
-        run: go run ./tools/dump_rule_schemas > rule-schemas.json
-
+      # `rslint.exe` was already built above; build only JS/TS packages here
+      # rather than re-running `@rslint/core`'s `build:bin`. Rule option schema
+      # type generation is covered by Linux `test-node` (`pnpm typecheck`).
       - name: Build
-        run: pnpm run build
+        shell: pwsh
+        run: >-
+          pnpm --filter @rslint/api run build
+          && pnpm --filter @rslint/core run build:js
+          && pnpm -r --filter=@rslint/test-tools... --filter=!@rslint/core --filter=!@rslint/api run build
 
       - name: Test
         run: pnpm run test

@@ -1,8 +1,14 @@
 // Forked and modified from https://github.com/typescript-eslint/typescript-eslint/blob/16c344ec7d274ea542157e0f19682dd1930ab838/packages/rule-tester/src/RuleTester.ts#L4
 
 import path from 'node:path';
-import { test, describe, expect } from 'rstack/test';
-import { lint, LintResponse, type Diagnostic } from '@rslint/core/internal';
+import { afterAll, test, describe, expect } from 'rstack/test';
+import {
+  NodeRslintService,
+  type LintOptions,
+  type LintResponse,
+  type Diagnostic,
+} from '@rslint/core/internal';
+import { RSLintService } from '@rslint/core/service';
 import { loadConfigFile, normalizeConfig } from '@rslint/core/config-loader';
 import assert from 'node:assert';
 
@@ -292,6 +298,24 @@ export class RuleTester {
         this.options.languageOptions?.parserOptions?.tsconfigRootDir ||
         process.cwd();
       const config = path.resolve(cwd, './rslint.config.mjs');
+      let service: RSLintService | undefined;
+      const runLint = async (request: LintOptions): Promise<LintResponse> => {
+        const active = (service ??= new RSLintService(new NodeRslintService()));
+        try {
+          return await active.lint(request);
+        } catch (error) {
+          if (service === active) {
+            service = undefined;
+          }
+          await active.close().catch(() => undefined);
+          throw error;
+        }
+      };
+      afterAll(async () => {
+        const active = service;
+        service = undefined;
+        await active?.close();
+      });
 
       test('valid', async () => {
         for (const validCase of cases.valid) {
@@ -331,7 +355,7 @@ export class RuleTester {
           }
           const { config: resolvedConfig, configDirectory } =
             await buildConfigForSettings(config, undefined);
-          const diags = await lint({
+          const diags = await runLint({
             config: withRuleAndLanguageOptions(
               resolvedConfig,
               ruleName,
@@ -369,7 +393,7 @@ export class RuleTester {
           );
           const { config: resolvedConfig, configDirectory } =
             await buildConfigForSettings(config, undefined);
-          const diags = await lint({
+          const diags = await runLint({
             config: withRuleAndLanguageOptions(
               resolvedConfig,
               ruleName,
