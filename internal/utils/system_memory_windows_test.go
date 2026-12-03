@@ -20,12 +20,12 @@ const jobProbePrefix = "JOB_PROBE "
 
 func TestWindowsJobMemoryLimit(t *testing.T) {
 	if os.Getenv("RSLINT_TEST_JOB_CHILD") == "1" {
-		limit, ok, unresolved := platformDynamicMemoryLimit()
+		limit, ok := platformDynamicMemoryLimitBytes()
 		if !ok {
 			fmt.Println("unknown")
 			os.Exit(2)
 		}
-		fmt.Printf("%s%d %t\n", jobProbePrefix, limit, unresolved)
+		fmt.Printf("%s%d\n", jobProbePrefix, limit)
 		return
 	}
 
@@ -62,7 +62,7 @@ func TestWindowsJobMemoryLimit(t *testing.T) {
 	cmd.Env = append(os.Environ(), "RSLINT_TEST_JOB_CHILD=1")
 
 	// Start suspended so the child enters the capped immediate Job Object before
-	// probing platformDynamicMemoryLimit.
+	// probing platformDynamicMemoryLimitBytes.
 	var stdout strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stdout
@@ -100,9 +100,8 @@ func TestWindowsJobMemoryLimit(t *testing.T) {
 	}
 
 	var (
-		got        uint64
-		unresolved bool
-		found      bool
+		got   uint64
+		found bool
 	)
 	for line := range strings.SplitSeq(stdout.String(), "\n") {
 		line = strings.Trim(line, " \t\r\n")
@@ -111,7 +110,7 @@ func TestWindowsJobMemoryLimit(t *testing.T) {
 			continue
 		}
 		fields := strings.Fields(rest)
-		if len(fields) != 2 {
+		if len(fields) != 1 {
 			t.Fatalf("malformed child probe line %q", line)
 		}
 		var err error
@@ -119,17 +118,13 @@ func TestWindowsJobMemoryLimit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse child limit %q: %v", fields[0], err)
 		}
-		unresolved, err = strconv.ParseBool(fields[1])
-		if err != nil {
-			t.Fatalf("parse child unresolved %q: %v", fields[1], err)
-		}
 		found = true
 		break
 	}
 	if !found {
 		t.Fatalf("missing child probe output in:\n%s", stdout.String())
 	}
-	if got == 0 || got > jobLimit || unresolved {
-		t.Fatalf("immediate job platformDynamicMemoryLimit() = (%d, true, %v), want limit in (0, %d] and unresolved=false", got, unresolved, jobLimit)
+	if got == 0 || got > jobLimit {
+		t.Fatalf("immediate job platformDynamicMemoryLimitBytes() = %d, want in (0, %d]", got, jobLimit)
 	}
 }
