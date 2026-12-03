@@ -3,6 +3,7 @@
 // Inputs, options and all diagnostic ranges are preserved. Messages are rendered
 // from upstream data. This rule has no autofixes or suggestions; their absence
 // is checked by the shared tester.
+// cspell:ignore uted
 import {
   RuleTester,
   type TestCase,
