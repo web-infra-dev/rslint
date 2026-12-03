@@ -423,16 +423,15 @@ func (m *Matcher) parsePart(pattern string) (patternPart, bool) {
 }
 
 func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpty bool, rejectMalformedClass bool) (patternPart, bool) {
+	if overMaxPatternLength(pattern) {
+		return patternPart{}, false
+	}
 	if pattern == "" {
 		return patternPart{}, true
 	}
 	literalCheckChars := "*?[]\\!+@()\r\n"
-	if m.options.NoExt {
-		if allowEmpty {
-			literalCheckChars = "*?[]\\"
-		} else {
-			literalCheckChars = "*?[]\\\r\n"
-		}
+	if m.options.NoExt && allowEmpty {
+		literalCheckChars = "*?[]\\"
 	}
 	if !strings.ContainsAny(pattern, literalCheckChars) {
 		if !m.options.NoCase {
@@ -443,21 +442,15 @@ func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpt
 		}
 	}
 
-	source, hasWildcard, ok := m.parseSource(pattern, false, allowDots, allowEmpty, rejectMalformedClass)
+	source, hasMagic, ok := m.parseSource(pattern, false, allowDots, allowEmpty, rejectMalformedClass)
 	if !ok {
 		return patternPart{}, false
 	}
 
 	// Skip the regexp for non-magical patterns, unescaping the pattern so it
 	// compares exactly against a name.
-	if !hasWildcard {
-		unescaped := ecmascript.CombineSurrogatePairs(globUnescape(pattern))
-		if !m.options.NoCase {
-			return patternPart{literal: unescaped}, true
-		}
-		if isPureASCII(unescaped) && (allowEmpty || !strings.ContainsAny(unescaped, "\r\n")) {
-			return patternPart{literal: unescaped, asciiNoCase: true}, true
-		}
+	if !hasMagic {
+		return patternPart{literal: ecmascript.CombineSurrogatePairs(globUnescape(pattern))}, true
 	}
 
 	re, err := regexp2.Compile("^"+endAnchors(source)+`\z`, regexp2.None)
@@ -520,19 +513,18 @@ type patternListItem struct {
 
 // parseSource translates one path part into regexp source. isSub marks the
 // re-walk of a would-be character class, whose result is spliced into the
-// caller's source rather than compiled on its own. The second result reports
-// whether any glob wildcard syntax was present; the third is false when the
-// part cannot be translated at all, which drops the whole expansion.
+// caller's source rather than compiled on its own. The third result is false
+// when the part cannot be translated at all, which drops the whole expansion.
 func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowEmpty bool, rejectMalformedClass bool) (string, bool, bool) {
 	if overMaxPatternLength(pattern) {
 		return "", false, false
 	}
 	if pattern == "" {
-		return "", false, true
+		return "", m.options.NoCase, true
 	}
 
 	re := ""
-	hasMagic := false
+	hasMagic := m.options.NoCase
 	escaping := false
 	patternListStack := []patternListItem{}
 	negativeLists := []patternListItem{}
@@ -617,10 +609,12 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			// All of those are literals inside a class, except that the glob
 			// `[!a]` means `[^a]` in a regexp.
 			if inClass {
-				escaping = false
+				if rejectMalformedClass {
+					escaping = false
+				}
 				if c == '!' && i == classStart+1 {
 					c = '^'
-				} else {
+				} else if rejectMalformedClass {
 					advanceClassChar()
 				}
 				re += string(c)
@@ -913,7 +907,7 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 
 	// A non-empty source has to be kept from matching an empty path part, so
 	// that `a/*` does not match `a/`.
-	if !allowEmpty && re != "" && (hasMagic || m.options.NoCase) {
+	if !allowEmpty && re != "" && hasMagic {
 		re = "(?=" + nonTerminator + ")" + re
 	}
 

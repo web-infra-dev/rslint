@@ -199,7 +199,7 @@ func compilePattern(raw string, baseDir string, opts Options) (compiledPattern, 
 	}
 
 	contentsOnly := false
-	if !directoryOnly && strings.HasSuffix(line, "/**") {
+	if (!directoryOnly || !opts.AllowRelativePaths) && strings.HasSuffix(line, "/**") {
 		contentsOnly = true
 		line = strings.TrimSuffix(line, "/**")
 	}

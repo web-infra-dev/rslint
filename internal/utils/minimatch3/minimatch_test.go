@@ -898,6 +898,28 @@ func TestCompilePart(t *testing.T) {
 			t.Errorf("CompilePart(%q, NoCase=false).Match(%q) = %v, want %v", tc.segment, tc.name, got, tc.want)
 		}
 	}
+
+	// Default minimatch 3.1.5 mode must preserve its escaped-`@` behavior
+	// (unchanged by Git-specific RejectMalformedClass rules).
+	for _, tc := range []struct {
+		pattern, path string
+		opts          minimatch3.Options
+		want          bool
+	}{
+		{`[\@]scope/*`, `[@]scope/pkg`, minimatch3.Options{}, true},
+		{`[\@]scope/*`, `@scope/pkg`, minimatch3.Options{}, false},
+		{`a\@*`, `a*@`, minimatch3.Options{NoCase: true}, true},
+		{`a\@*`, `a@*`, minimatch3.Options{NoCase: true}, false},
+		{`\@(`, `(@`, minimatch3.Options{NoCase: true}, true},
+		{`\@(`, `@(`, minimatch3.Options{NoCase: true}, false},
+	} {
+		if got := minimatch3.Match(tc.pattern, tc.path, tc.opts); got != tc.want {
+			t.Errorf("Match(%q, %q, %+v) = %v, want %v", tc.pattern, tc.path, tc.opts, got, tc.want)
+		}
+	}
+	if _, ok := minimatch3.New(`a\b`, minimatch3.Options{NoCase: true}).Literal(); ok {
+		t.Errorf("New(`a\\b`, NoCase:true).Literal() unexpectedly succeeded")
+	}
 }
 
 func TestCompileLiteralPart(t *testing.T) {

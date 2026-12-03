@@ -81,6 +81,10 @@ func TestNoUnassignedImportExtras(t *testing.T) {
 				Code:    "import 'polyfill'; require('polyfill');",
 				Options: map[string]any{"allow": []any{"unrelated", "polyfill"}, "devDependencies": false, "optionalDependencies": []any{}, "peerDependencies": true},
 			},
+			{
+				Code:    "import '[@]scope/pkg';",
+				Options: map[string]any{"allow": []any{`[\@]scope/*`}},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -205,6 +209,13 @@ func TestNoUnassignedImportExtras(t *testing.T) {
 				Options: map[string]any{"allow": []any{"*.css", "#styles/**", "STYLES/**"}, "devDependencies": []any{"**"}, "optionalDependencies": true, "peerDependencies": false},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "", Message: unassignedMessage, Line: 1, Column: 1, EndLine: 1, EndColumn: 25},
+				},
+			},
+			{
+				Code:    "import '@scope/pkg';",
+				Options: map[string]any{"allow": []any{`[\@]scope/*`}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "", Message: unassignedMessage, Line: 1, Column: 1, EndLine: 1, EndColumn: 21},
 				},
 			},
 		},
