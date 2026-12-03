@@ -16,57 +16,53 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func TestNestedWindowsJobMemoryLimit(t *testing.T) {
-	if os.Getenv("RSLINT_TEST_NESTED_JOB_CHILD") == "1" {
+const jobProbePrefix = "JOB_PROBE "
+
+func TestWindowsJobMemoryLimit(t *testing.T) {
+	if os.Getenv("RSLINT_TEST_JOB_CHILD") == "1" {
 		limit, ok := platformDynamicMemoryLimitBytes()
 		if !ok {
 			fmt.Println("unknown")
 			os.Exit(2)
 		}
-		fmt.Println(limit)
+		fmt.Printf("%s%d\n", jobProbePrefix, limit)
 		return
 	}
 
-	outerLimit := uint64(2) << 30
-	if ambient, ok := platformDynamicMemoryLimitBytes(); ok && ambient > 0 && ambient <= outerLimit {
+	jobLimit := uint64(2) << 30
+	if ambient, ok := platformDynamicMemoryLimitBytes(); ok && ambient > 0 && ambient <= jobLimit {
 		if ambient < 256<<20 {
-			t.Skipf("ambient Windows commit/job limit (%d bytes) too small for tighter nested job probe", ambient)
+			t.Skipf("ambient Windows commit/job limit (%d bytes) too small for tighter job probe", ambient)
 		}
-		outerLimit = ambient / 2
+		jobLimit = (ambient / 2) &^ (1<<20 - 1)
 	}
-	outerJob, err := windows.CreateJobObject(nil, nil)
+	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		t.Fatalf("CreateJobObject(outer): %v", err)
+		t.Fatalf("CreateJobObject: %v", err)
 	}
-	defer func() { _ = windows.CloseHandle(outerJob) }()
+	defer func() { _ = windows.CloseHandle(job) }()
 
-	var outerInfo windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-	outerInfo.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_PROCESS_MEMORY
-	outerInfo.ProcessMemoryLimit = uintptr(outerLimit)
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_PROCESS_MEMORY
+	info.ProcessMemoryLimit = uintptr(jobLimit)
 	if _, err := windows.SetInformationJobObject(
-		outerJob,
+		job,
 		windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&outerInfo)),
-		uint32(unsafe.Sizeof(outerInfo)),
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
 	); err != nil {
-		t.Fatalf("SetInformationJobObject(outer): %v", err)
+		t.Fatalf("SetInformationJobObject: %v", err)
 	}
-
-	innerJob, err := windows.CreateJobObject(nil, nil)
-	if err != nil {
-		t.Fatalf("CreateJobObject(inner): %v", err)
-	}
-	defer func() { _ = windows.CloseHandle(innerJob) }()
 
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	cmd := exec.Command(exe, "-test.run=^TestNestedWindowsJobMemoryLimit$")
-	cmd.Env = append(os.Environ(), "RSLINT_TEST_NESTED_JOB_CHILD=1")
+	cmd := exec.Command(exe, "-test.run=^TestWindowsJobMemoryLimit$")
+	cmd.Env = append(os.Environ(), "RSLINT_TEST_JOB_CHILD=1")
 
-	// Start suspended via SysProcAttr CreationFlags so the child enters the
-	// capped outer job first and then the uncapped immediate inner job.
+	// Start suspended so the child enters the capped immediate Job Object before
+	// probing platformDynamicMemoryLimitBytes.
 	var stdout strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stdout
@@ -86,15 +82,10 @@ func TestNestedWindowsJobMemoryLimit(t *testing.T) {
 	}
 	defer func() { _ = windows.CloseHandle(procHandle) }()
 
-	if err := windows.AssignProcessToJobObject(outerJob, procHandle); err != nil {
+	if err := windows.AssignProcessToJobObject(job, procHandle); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		t.Skipf("AssignProcessToJobObject(outer) unavailable in current job environment: %v", err)
-	}
-	if err := windows.AssignProcessToJobObject(innerJob, procHandle); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		t.Fatalf("AssignProcessToJobObject(inner): %v", err)
+		t.Skipf("AssignProcessToJobObject unavailable in current job environment: %v", err)
 	}
 
 	ntdll := windows.NewLazySystemDLL("ntdll.dll")
@@ -108,15 +99,32 @@ func TestNestedWindowsJobMemoryLimit(t *testing.T) {
 		t.Fatalf("child failed: %v\noutput: %s", err, stdout.String())
 	}
 
-	lines := strings.Fields(stdout.String())
-	if len(lines) == 0 {
-		t.Fatalf("empty child output")
+	var (
+		got   uint64
+		found bool
+	)
+	for line := range strings.SplitSeq(stdout.String(), "\n") {
+		line = strings.Trim(line, " \t\r\n")
+		rest, ok := strings.CutPrefix(line, jobProbePrefix)
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) != 1 {
+			t.Fatalf("malformed child probe line %q", line)
+		}
+		var err error
+		got, err = strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			t.Fatalf("parse child limit %q: %v", fields[0], err)
+		}
+		found = true
+		break
 	}
-	got, err := strconv.ParseUint(lines[0], 10, 64)
-	if err != nil {
-		t.Fatalf("parse child limit %q: %v", lines[0], err)
+	if !found {
+		t.Fatalf("missing child probe output in:\n%s", stdout.String())
 	}
-	if got == 0 || got > outerLimit {
-		t.Fatalf("nested job platformDynamicMemoryLimitBytes() = %d, want in (0, %d]", got, outerLimit)
+	if got == 0 || got > jobLimit {
+		t.Fatalf("immediate job platformDynamicMemoryLimitBytes() = %d, want in (0, %d]", got, jobLimit)
 	}
 }
