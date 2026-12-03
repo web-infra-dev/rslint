@@ -15,6 +15,8 @@ type callMessageSet struct {
 }
 
 var (
+	functionSymbolNames = []string{"Function"}
+
 	unsafeCallThisMessage = rule.RuleMessage{
 		Id: "unsafeCallThis",
 		Description: "Unsafe call of an `any` typed value. `this` is typed as an `any`.\n" +
@@ -90,13 +92,6 @@ var NoUnsafeCallRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			// Directly invoked function/class expressions always have a known
-			// non-any, non-Function signature type and never trigger this rule.
-			switch node.Kind {
-			case ast.KindArrowFunction, ast.KindFunctionExpression, ast.KindClassExpression:
-				return
-			}
-
 			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
 			if t == nil {
 				return
@@ -127,7 +122,7 @@ var NoUnsafeCallRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			if utils.IsBuiltinSymbolLike(program, ctx.TypeChecker, t, "Function") {
+			if utils.IsBuiltinSymbolLike(program, ctx.TypeChecker, t, functionSymbolNames...) {
 				// this also matches subtypes of `Function`, like `interface Foo extends Function {}`.
 				//
 				// For weird TS reasons that I don't understand, these are

@@ -106,6 +106,15 @@ function Ctor() {
   }
 }
     `},
+
+		// The `with` header expression is outside the `with` body, so IIFEs there
+		// keep their resolved function type.
+		{
+			Code:            `with ((() => ({}))()) {}`,
+			FileName:        "legacy.js",
+			TSConfig:        "tsconfig.allow-js.json",
+			LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+		},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -342,6 +351,26 @@ fn();`,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unsafeCall", Message: "Unsafe call of an `any` typed value.", Line: 2, Column: 2, EndLine: 2, EndColumn: 8},
 				{MessageId: "unsafeCall", Message: "Unsafe call of an `any` typed value.", Line: 7, Column: 1, EndLine: 7, EndColumn: 3},
+			},
+		},
+
+		// Inside a `with` statement body, TypeScript treats all expressions as
+		// unresolved error types, including directly invoked function/class expressions.
+		{
+			Code: `with ({}) {
+  (() => {})();
+  (function () {})();
+  new (class {})();
+  (function () {})` + "`x`" + `;
+}`,
+			FileName:        "legacy.js",
+			TSConfig:        "tsconfig.allow-js.json",
+			LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "errorCall", Message: "Unsafe call of a type that could not be resolved.", Line: 2, Column: 4, EndLine: 2, EndColumn: 12},
+				{MessageId: "errorCall", Message: "Unsafe call of a type that could not be resolved.", Line: 3, Column: 4, EndLine: 3, EndColumn: 18},
+				{MessageId: "errorNew", Message: "Unsafe construction of a type that could not be resolved.", Line: 4, Column: 3, EndLine: 4, EndColumn: 19},
+				{MessageId: "errorTemplateTag", Message: "Unsafe use of a template tag whose type could not be resolved.", Line: 5, Column: 4, EndLine: 5, EndColumn: 18},
 			},
 		},
 	}
