@@ -162,10 +162,12 @@ type PartOptions struct {
 	// AllowEmpty lets wildcards such as "*" match an empty segment and lets
 	// patterns match segments starting with a line terminator.
 	AllowEmpty bool
-	// RejectMalformedClass makes CompilePart return false for unclosed
-	// brackets (`[abc`), empty negated classes (`[!]`, `[^]`), and invalid
-	// ranges (`[z-a]`) instead of falling back to minimatch's literal or
-	// wildcard-any handling.
+	// RejectMalformedClass enables strict POSIX/Git bracket-class parsing:
+	// unclosed brackets (`[abc`), empty negated classes (`[!]`, `[^]`),
+	// invalid ranges (`[z-a]`), and unknown POSIX classes return false instead
+	// of falling back to minimatch's literal or wildcard-any handling, while
+	// leading `]` after negation, `\-`, and Git POSIX classes (`[:digit:]`)
+	// follow Git glob semantics.
 	RejectMalformedClass bool
 }
 
@@ -538,6 +540,14 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 	inClass := false
 	reClassStart := -1
 	classStart := -1
+	classState := classStartState
+	advanceClassChar := func() {
+		if classState == classAfterDash {
+			classState = classStartState
+		} else {
+			classState = classAfterChar
+		}
+	}
 
 	// `.` and `..` never match anything that doesn't start with a period, even
 	// when Dot is set, unless allowDots explicitly opts out for another glob
@@ -578,9 +588,18 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 		var c rune
 		c, size = ecmascript.DecodeStringRune(pattern[i:])
 		// skip over any that are escaped.
-		if escaping && strings.ContainsRune(reSpecials, c) {
-			re += `\` + string(c)
+		if escaping && (strings.ContainsRune(reSpecials, c) || (rejectMalformedClass && inClass && c == '-')) {
+			if inClass && rejectMalformedClass && c == '-' {
+				// Use \x2d rather than \- because regexp2 treats \- inside [...]
+				// as unable to start or end a range (e.g. [\--0], [a!-\-]).
+				re += `\x2d`
+			} else {
+				re += `\` + string(c)
+			}
 			escaping = false
+			if inClass {
+				advanceClassChar()
+			}
 			continue
 		}
 
@@ -598,9 +617,18 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			// All of those are literals inside a class, except that the glob
 			// `[!a]` means `[^a]` in a regexp.
 			if inClass {
+				escaping = false
 				if c == '!' && i == classStart+1 {
 					c = '^'
+				} else {
+					advanceClassChar()
 				}
+				re += string(c)
+				continue
+			}
+			if escaping && rejectMalformedClass {
+				escaping = false
+				clearStateChar()
 				re += string(c)
 				continue
 			}
@@ -621,6 +649,7 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 		case '(':
 			if inClass {
 				re += "("
+				advanceClassChar()
 				continue
 			}
 			if stateChar == 0 {
@@ -640,6 +669,9 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 		case ')':
 			if inClass || len(patternListStack) == 0 {
 				re += `\)`
+				if inClass {
+					advanceClassChar()
+				}
 				continue
 			}
 			clearStateChar()
@@ -656,6 +688,9 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			if inClass || len(patternListStack) == 0 || escaping {
 				re += `\|`
 				escaping = false
+				if inClass {
+					advanceClassChar()
+				}
 				continue
 			}
 			clearStateChar()
@@ -665,12 +700,29 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			// swallow any state-tracking char before the `[`
 			clearStateChar()
 			if inClass {
+				if rejectMalformedClass && i+1 < len(pattern) && pattern[i+1] == ':' {
+					if end := strings.IndexByte(pattern[i+2:], ']'); end > 0 && pattern[i+2+end-1] == ':' {
+						if classState == classAfterDash {
+							return "", false, false
+						}
+						posixBody, ok := posixCharClass(pattern[i+2 : i+2+end-1])
+						if !ok {
+							return "", false, false
+						}
+						re += posixBody
+						classState = classStartState
+						size = 2 + end + 1
+						continue
+					}
+				}
 				re += `\` + string(c)
+				advanceClassChar()
 				continue
 			}
 			inClass = true
 			classStart = i
 			reClassStart = len(re)
+			classState = classStartState
 			re += string(c)
 
 		case ']':
@@ -680,6 +732,9 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			if i == classStart+1 || !inClass || (rejectMalformedClass && re[reClassStart:] == "[^") {
 				re += `\` + string(c)
 				escaping = false
+				if inClass {
+					advanceClassChar()
+				}
 				continue
 			}
 			// A class naming nothing, `[!]` or `[^]`, is syntax JavaScript
@@ -728,10 +783,30 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 		default:
 			// swallow any state character that wasn't consumed
 			clearStateChar()
+			wasEscaping := escaping
 			if escaping {
 				escaping = false
 			} else if strings.ContainsRune(reSpecials, c) && (c != '^' || !inClass) {
 				re += `\`
+			}
+			if inClass && rejectMalformedClass {
+				if c == '-' && !wasEscaping {
+					switch classState {
+					case classAfterChar:
+						re += "-"
+						classState = classAfterDash
+					case classAfterDash:
+						re += `\x2d`
+						classState = classStartState
+					default:
+						re += `\x2d`
+						classState = classAfterChar
+					}
+					continue
+				}
+				if c != '^' || wasEscaping || i != classStart+1 {
+					advanceClassChar()
+				}
 			}
 			// A character class is widened as a whole once it closes, so only
 			// a literal standing on its own is widened here.
@@ -847,6 +922,55 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 	}
 
 	return re, hasMagic, true
+}
+
+type classParseState uint8
+
+const (
+	// classStartState marks the start of a bracket class, the position after a
+	// completed range, or the position after a POSIX class: `-` is literal here.
+	classStartState classParseState = iota
+	// classAfterChar marks the position after a single class member: an
+	// unescaped `-` starts a range.
+	classAfterChar
+	// classAfterDash marks the position after a range `-`: the next member
+	// completes the range and cannot be a POSIX class.
+	classAfterDash
+)
+
+// cspell:words alnum cntrl xdigit
+
+// posixCharClass maps Git's 12 ASCII POSIX character classes to their
+// equivalent character-class bodies.
+func posixCharClass(name string) (string, bool) {
+	switch name {
+	case "alnum":
+		return `0-9A-Za-z`, true
+	case "alpha":
+		return `A-Za-z`, true
+	case "blank":
+		return `\t `, true
+	case "cntrl":
+		return `\x00-\x1f\x7f`, true
+	case "digit":
+		return `0-9`, true
+	case "graph":
+		return `\x21-\x7e`, true
+	case "lower":
+		return `a-z`, true
+	case "print":
+		return `\x20-\x7e`, true
+	case "punct":
+		return `\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e`, true
+	case "space":
+		return `\t\n\r `, true
+	case "upper":
+		return `A-Z`, true
+	case "xdigit":
+		return `0-9A-Fa-f`, true
+	default:
+		return "", false
+	}
 }
 
 func codeUnitEscape(unit rune) string {

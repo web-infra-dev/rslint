@@ -62,8 +62,15 @@ func TestNoRestrictedImportsExtras(t *testing.T) {
 			{Code: `import x from 'pkg/[a/';`, Options: groupOption("pkg/[a/")},
 			{Code: `import x from 'pkg/[a/x';`, Options: groupOption("pkg/[a/")},
 			{Code: `import x from 'pkg/[z-a]';`, Options: groupOption("pkg/[z-a]")},
+			{Code: `import x from 'pkg/beta';`, Options: groupOption(`pkg/[a\-z-a]*`)},
 			{Code: `import x from 'pkg/-.js';`, Options: groupOption("pkg/[!- ]*")},
 			{Code: `import x from 'pkg/ .js';`, Options: groupOption("pkg/[!- ]*")},
+			{Code: `import x from 'pkg/Apple';`, Options: groupOption("pkg/[!- a]*")},
+			{Code: `import x from 'pkg/Apple';`, Options: groupOption("pkg/[! a-]*")},
+			{Code: `import x from 'pkg/-private';`, Options: groupOption(`pkg/[!]a\-z]*`)},
+			{Code: `import x from 'pkg/-private';`, Options: groupOption("pkg/[!]az-]*")},
+			{Code: `import x from 'pkg/1]';`, Options: groupOption("pkg/[!][:digit:]]*")},
+			{Code: `import x from 'pkg/1]';`, Options: groupOption("pkg/[!]0-9]*")},
 		},
 		[]rule_tester.InvalidTestCase{
 			// --- Trailing "/**" matches entries inside a directory ---
@@ -104,6 +111,11 @@ func TestNoRestrictedImportsExtras(t *testing.T) {
 			{Code: `import x from 'pkg/[!- ].js';`, Options: groupOption("pkg/[!- ]*"), Errors: patternsError},
 			{Code: `import x from 'pkg/[!- ].js';`, Options: groupOption("pkg/[! -]*"), Errors: patternsError},
 			{Code: `import x from 'pkg/a.js';`, Options: groupOption("pkg/[!- ]*"), Errors: patternsError},
+			{Code: `import x from 'pkg/banana';`, Options: groupOption("pkg/[!- a]*"), Errors: patternsError},
+			{Code: `import x from 'pkg/Apple';`, Options: groupOption("pkg/[!-z]*"), Errors: patternsError},
+			{Code: `import x from 'pkg/beta';`, Options: groupOption(`pkg/[!]a\-z]*`), Errors: patternsError},
+			{Code: `import x from 'pkg/a]';`, Options: groupOption("pkg/[!][:digit:]]*"), Errors: patternsError},
+			{Code: `import x from 'pkg/1';`, Options: groupOption("pkg/[[:digit:]]*"), Errors: patternsError},
 		},
 	)
 }

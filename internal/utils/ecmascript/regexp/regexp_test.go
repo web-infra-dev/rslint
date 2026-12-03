@@ -676,6 +676,31 @@ func TestPatternCacheAdmissionAndErrors(t *testing.T) {
 	}
 }
 
+func TestCaseCloseClass(t *testing.T) {
+	tests := []struct {
+		body    string
+		unicode bool
+		want    string
+	}{
+		// Negated classes with a leading literal hyphen must not read `^-<ch>` as a range.
+		{body: "^- a", unicode: false, want: "^- aA"},
+		{body: "^-z", unicode: false, want: "^-zZ"},
+		{body: "^a-", unicode: false, want: `^a\-A`},
+		{body: "^-", unicode: false, want: "^-"},
+		{body: "^", unicode: false, want: "^"},
+		// A second `^` after negation is a literal member and can bound a range.
+		{body: "^^a", unicode: false, want: "^^aA"},
+		{body: `^\^a`, unicode: false, want: `^\^aA`},
+		{body: `\^a`, unicode: false, want: `\^aA`},
+		{body: `^\]a\-z`, unicode: false, want: `^\]a\-zAZ`},
+	}
+	for _, tt := range tests {
+		if got := CaseCloseClass(tt.body, tt.unicode); got != tt.want {
+			t.Errorf("CaseCloseClass(%q, %v) = %q, want %q", tt.body, tt.unicode, got, tt.want)
+		}
+	}
+}
+
 func FuzzCompileAndReplace(f *testing.F) {
 	for _, source := range []string{`(?<a>a)(b)\1`, `(?<3>a)(b)`, `(?<0>a)`, `(?<a>a)(?<b-a>b)`, `(?<x>a)|(?<x>b)`, `\((a)[()]`, `(?<=a)(b)`} {
 		f.Add(source, "ab", "$1:$2:$<a>:$<0>:$99")

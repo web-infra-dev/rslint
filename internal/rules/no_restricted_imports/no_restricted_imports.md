@@ -78,7 +78,7 @@ The rule accepts either an array of strings/objects or an object with `paths` an
 
 ## Differences from upstream
 
-- **Character-class negation and backslash escapes in `patterns[].group`:** Rslint follows Git glob rules for bracket negation and backslash quoting. For example, `group: ["pkg/[!a]"]` or `group: ["pkg/[^a]"]` restricts `import 'pkg/b'` and allows `import 'pkg/a'` (whereas upstream treats `!` and `^` as literal characters inside the brackets), and `group: ["pkg/foo\\*"]` or `group: ["pkg/foo\\?"]` matches only the literal `*` or `?` character.
+- **Bracket expressions and backslash escapes in `patterns[].group`:** Rslint follows Git glob rules for bracket negation, POSIX character classes, and backslash quoting. For example, `group: ["pkg/[!a]"]` or `group: ["pkg/[^a]"]` restricts `import 'pkg/b'` and allows `import 'pkg/a'` (whereas upstream treats `!` and `^` as literal characters inside the brackets), `group: ["pkg/[[:digit:]]*"]` matches digits, and `group: ["pkg/foo\\*"]` or `group: ["pkg/foo\\?"]` matches only the literal `*` or `?` character.
 - **Malformed bracket patterns in `patterns[].group`:** Patterns with an unclosed bracket, empty negated class, or descending range (such as `pkg/[abc`, `pkg/[!]`, `pkg/[a/`, or `pkg/[z-a]`) are skipped and match nothing instead of failing the lint run. Upstream throws on patterns such as `pkg/[a/` and drops only the invalid range inside classes such as `pkg/[z-a0-9]`. Escape a literal `[` as `\[` to match it as text.
 
 ## Original Documentation

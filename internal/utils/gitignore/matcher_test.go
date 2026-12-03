@@ -195,6 +195,29 @@ func TestMatcherRejectMalformedClass(t *testing.T) {
 			kept:     []string{"pkg/]"},
 		},
 		{
+			name:     "negated class with leading hyphen still folds case",
+			patterns: []string{"pkg/[!- a]*"},
+			ignored:  []string{"pkg/banana", "pkg/^x"},
+			kept:     []string{"pkg/Apple", "pkg/apple", "pkg/-x", "pkg/ x"},
+		},
+		{
+			name:     "escaped hyphen inside bracket class stays literal",
+			patterns: []string{`pkg/[!]a\-z]*`},
+			ignored:  []string{"pkg/beta"},
+			kept:     []string{"pkg/-private", "pkg/a", "pkg/A", "pkg/z", "pkg/]x"},
+		},
+		{
+			name:     "escaped hyphen before descending range skips malformed pattern",
+			patterns: []string{`pkg/[a\-z-a]*`},
+			kept:     []string{"pkg/beta", "pkg/a", "pkg/-"},
+		},
+		{
+			name:     "POSIX character class inside negated bracket class",
+			patterns: []string{"pkg/[!][:digit:]]*"},
+			ignored:  []string{"pkg/a]", "pkg/a"},
+			kept:     []string{"pkg/1]", "pkg/1", "pkg/]"},
+		},
+		{
 			name:     "escaped bracket remains literal and valid classes still match",
 			patterns: []string{`pkg/\[abc`, `pkg/\[!]`, "pkg/[!a]", "pkg/[!😀]"},
 			ignored:  []string{"pkg/[abc", "pkg/[!]", "pkg/b"},

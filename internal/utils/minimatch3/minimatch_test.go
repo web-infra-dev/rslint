@@ -765,7 +765,11 @@ func TestCompilePart(t *testing.T) {
 	}
 
 	strict := minimatch3.PartOptions{NoCase: true, NoExt: true, AllowDots: true, AllowEmpty: true, RejectMalformedClass: true}
-	for _, malformed := range []string{"[!]", "[^]", "[]", "[abc", "[!abc", "[z-a]", "[z-a0-9]", "[!-z-a]", "[]z-a]", `[\!- ]`, "[😀-😁]", `[a\]`} {
+	for _, malformed := range []string{
+		"[!]", "[^]", "[]", "[abc", "[!abc", "[z-a]", "[z-a0-9]", "[!-z-a]", "[]z-a]", `[\!- ]`, "[😀-😁]", `[a\]`,
+		`[a\-z-a]*`, `[a-\-]`, "[a--z]", "[0--]", "[[:unknown:]]*", "[[:DIGIT:]]*", "[[::]]*", "[[:digit:]",
+		"[0-[:lower:]]*", "[a-[:digit:]]*", "[--[:lower:]]*", "[!]-[:lower:]]*", "[]-[:lower:]]*", "[[:digit:][:invalid:]]*",
+	} {
 		if _, ok := minimatch3.CompilePart(malformed, strict); ok {
 			t.Errorf("CompilePart(%q, RejectMalformedClass=true) unexpectedly succeeded", malformed)
 		}
@@ -782,6 +786,28 @@ func TestCompilePart(t *testing.T) {
 		{"[!- ]*", " .js", false},
 		{"[! -]*", "[!- ].js", true},
 		{"[! -]*", "-.js", false},
+		{"[!- a]*", "Apple", false},
+		{"[!- a]*", "apple", false},
+		{"[!- a]*", "-x", false},
+		{"[!- a]*", " x", false},
+		{"[!- a]*", "banana", true},
+		{"[!-z]*", "Apple", true},
+		{"[!-z]*", "Zebra", false},
+		{"[!-z]*", "-x", false},
+		{"[^- a]*", "Apple", false},
+		{"[^-z]*", "Apple", true},
+		{`[!]a\-z]*`, "-private", false},
+		{`[!]a\-z]*`, "apple", false},
+		{`[!]a\-z]*`, "Apple", false},
+		{`[!]a\-z]*`, "zebra", false},
+		{`[!]a\-z]*`, "]x", false},
+		{`[!]a\-z]*`, "beta", true},
+		{`[\--0]*`, ".x", true},
+		{`[\--0]*`, "1x", false},
+		{`[a!-\-]*`, "$x", true},
+		{`[a!-\-]*`, "bx", false},
+		{"[---]*", "-x", true},
+		{"[---]*", "ax", false},
 		{"[!-\n]", "a", true},
 		{"[!-\n]", "-", false},
 		{"[!-\n]", "\n", false},
@@ -789,6 +815,49 @@ func TestCompilePart(t *testing.T) {
 		{"[!]]", "]", false},
 		{"[^]]", "a", true},
 		{"[^]]", "]", false},
+		{"[!][:digit:]]*", "1]", false},
+		{"[!][:digit:]]*", "1", false},
+		{"[!][:digit:]]*", "]", false},
+		{"[!][:digit:]]*", "a]", true},
+		{"[!][:digit:]]*", "a", true},
+		{"[[:digit:]]*", "1", true},
+		{"[[:digit:]]*", "a", false},
+		{"[[:lower:]]*", "A", true},
+		{"[[:upper:]]*", "a", true},
+		{"[[:blank:]-a]*", " ", true},
+		{"[[:blank:]-a]*", "\t", true},
+		{"[[:blank:]-a]*", "-", true},
+		{"[[:blank:]-a]*", "a", true},
+		{"[[:blank:]-a]*", "A", true},
+		{"[[:blank:]-a]*", "0", false},
+		{"[[:digit:]-z]*", "1", true},
+		{"[[:digit:]-z]*", "-", true},
+		{"[[:digit:]-z]*", "z", true},
+		{"[[:digit:]-z]*", "a", false},
+		{"[[:digit:]-[:lower:]]*", "1", true},
+		{"[[:digit:]-[:lower:]]*", "-", true},
+		{"[[:digit:]-[:lower:]]*", "a", true},
+		{"[[:digit:]--z]*", "a", true},
+		{"[[:punct:]]*", "-", true},
+		{"[[:punct:]]*", "]", true},
+		{"[[:punct:]]*", "[", true},
+		{"[[:punct:]]*", "a", false},
+		{"[-[:lower:]]*", "-", true},
+		{"[-[:lower:]]*", "a", true},
+		{"[!-[:lower:]]*", "-", false},
+		{"[!-[:lower:]]*", "a", false},
+		{"[!-[:lower:]]*", "0", true},
+		{"[a-z-[:digit:]]*", "-", true},
+		{"[a-z-[:digit:]]*", "1", true},
+		{"[a-z-[:digit:]]*", "a", true},
+		{`[\[:digit:]]*`, "[]", true},
+		{`[\[:digit:]]*`, "1", false},
+		{"[[:a]b[:digit:]]*", "[b:]", true},
+		{"[[:a]b[:digit:]]*", "ab1", false},
+		{"[[:]]*", "[]", true},
+		{"[[:]]*", "[", false},
+		{`[\@]*`, "@x", true},
+		{`\@*`, "@foo", true},
 		{"[!😀]", "😀", false},
 		{"[!😀]", "a", true},
 		{`\[abc`, "[abc", true},
@@ -806,6 +875,27 @@ func TestCompilePart(t *testing.T) {
 		}
 		if got := part.Match(valid.name); got != valid.want {
 			t.Errorf("CompilePart(%q).Match(%q) = %v, want %v", valid.segment, valid.name, got, valid.want)
+		}
+	}
+
+	strictCase := minimatch3.PartOptions{NoCase: false, NoExt: true, AllowDots: true, AllowEmpty: true, RejectMalformedClass: true}
+	for _, tc := range []struct {
+		segment, name string
+		want          bool
+	}{
+		{"[[:lower:]]*", "a", true},
+		{"[[:lower:]]*", "A", false},
+		{"[[:upper:]]*", "A", true},
+		{"[[:upper:]]*", "a", false},
+		{"[!- a]*", "Apple", true},
+		{"[!- a]*", "apple", false},
+	} {
+		part, ok := minimatch3.CompilePart(tc.segment, strictCase)
+		if !ok {
+			t.Fatalf("CompilePart(%q, NoCase=false) failed unexpectedly", tc.segment)
+		}
+		if got := part.Match(tc.name); got != tc.want {
+			t.Errorf("CompilePart(%q, NoCase=false).Match(%q) = %v, want %v", tc.segment, tc.name, got, tc.want)
 		}
 	}
 }
