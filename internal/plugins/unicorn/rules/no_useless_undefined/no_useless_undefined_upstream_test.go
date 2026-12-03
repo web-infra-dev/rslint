@@ -1,8 +1,8 @@
 package no_useless_undefined_test
 
-// Ported from eslint-plugin-unicorn v79.0.0. See LICENSE.
-// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/test/no-useless-undefined.js
-// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/test/snapshots/no-useless-undefined.js.snapshot
+// Ported from eslint-plugin-unicorn v80.0.0. See LICENSE.
+// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/test/no-useless-undefined.js
+// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/test/snapshots/no-useless-undefined.js.snapshot
 
 import (
 	"testing"
@@ -202,7 +202,27 @@ const foo = vue.ref(undefined);
 		{Code: "new RegExp(undefined);", FileName: "file.js"},
 		{Code: "new Error(undefined);", FileName: "file.js"},
 
-		// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/docs/rules/no-useless-undefined.md
+		// Getters
+		{Code: `class Foo {
+	get bar() {
+		for (const item of this.items) {
+			if (item.isBar) {
+				return item;
+			}
+		}
+
+		return undefined;
+	}
+}`, FileName: "file.js"},
+		{Code: `const foo = {
+	get bar() {
+		return undefined;
+	},
+};`, FileName: "file.js"},
+		{Code: "class Foo { static get bar() { return undefined; } }", FileName: "file.js"},
+		{Code: "class Foo { get bar() { return undefined; } }", FileName: "file.ts"},
+
+		// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/docs/rules/no-useless-undefined.md
 		{Code: "let foo;", FileName: "file.js"},
 		{Code: "const {foo} = bar;", FileName: "file.js"},
 		{Code: "const noop = () => {};", FileName: "file.js"},
@@ -749,7 +769,27 @@ const foo = nextTick();
 		{Code: "Boolean(undefined);", FileName: "file.js", Output: []string{"Boolean();"}, Errors: upstreamErrorAt(1, 9)},
 		{Code: "Symbol(undefined);", FileName: "file.js", Output: []string{"Symbol();"}, Errors: upstreamErrorAt(1, 8)},
 
-		// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/docs/rules/no-useless-undefined.md
+		// Getters
+		{
+			Code:     "class Foo { get bar() { return () => { return undefined; }; } }",
+			FileName: "file.js",
+			Output:   []string{"class Foo { get bar() { return () => { return; }; } }"},
+			Errors:   upstreamErrorAt(1, 47),
+		},
+		{
+			Code:     "class Foo { bar() { return undefined; } }",
+			FileName: "file.js",
+			Output:   []string{"class Foo { bar() { return; } }"},
+			Errors:   upstreamErrorAt(1, 28),
+		},
+		{
+			Code:     "class Foo { set bar(value) { return undefined; } }",
+			FileName: "file.js",
+			Output:   []string{"class Foo { set bar(value) { return; } }"},
+			Errors:   upstreamErrorAt(1, 37),
+		},
+
+		// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/docs/rules/no-useless-undefined.md
 		{Code: "let foo = undefined;", FileName: "file.js", Output: []string{"let foo;"}, Errors: upstreamErrorAt(1, 11)},
 		{Code: "const {foo = undefined} = bar;", FileName: "file.js", Output: []string{"const {foo} = bar;"}, Errors: upstreamErrorAt(1, 14)},
 		{Code: "const noop = () => undefined;", FileName: "file.js", Output: []string{"const noop = () => {};"}, Errors: upstreamErrorAt(1, 20)},

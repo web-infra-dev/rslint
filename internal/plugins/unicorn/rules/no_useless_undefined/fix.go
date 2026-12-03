@@ -21,13 +21,11 @@ func reportExpression(ctx rule.RuleContext, node, expression *ast.Node, replacem
 		text := source.Text()
 		replace := func(start, end int, value string) rule.RuleFix {
 			before := ecmascript.SkipTrailingWhitespace(text, 0, start)
-			// Keep the first line break when it immediately follows a token or comment.
-			space := text[before:start]
-			switch {
-			case strings.HasPrefix(space, "\r\n"):
-				value = "\r\n" + value
-			case strings.HasPrefix(space, "\r"), strings.HasPrefix(space, "\n"):
-				value = space[:1] + value
+			// Keep the first line break and any whitespace before it, including
+			// spaces at the end of a line comment.
+			if offset := strings.IndexAny(text[before:start], ecmascript.LineTerminators); offset >= 0 {
+				breakAt := before + offset
+				before = breakAt + len(ecmascript.LineTerminatorSequenceAt(text, breakAt))
 			}
 			return rule.RuleFixReplaceRange(core.NewTextRange(before, end), value)
 		}
@@ -52,7 +50,7 @@ func reportExpression(ctx rule.RuleContext, node, expression *ast.Node, replacem
 }
 
 func reportInitializer(ctx rule.RuleContext, node, left, value *ast.Node, isTypeScript bool) {
-	if left == nil || utils.ESTreeRuntimeExpression(value) != node || !unicornutil.IsGlobalReference(ctx, node) {
+	if left == nil || !unicornutil.IsGlobalReference(ctx, node) {
 		return
 	}
 	ctx.ReportNodeWithDeferredFixes(node, uselessUndefined, func() []rule.RuleFix {
