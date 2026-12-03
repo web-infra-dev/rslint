@@ -34,14 +34,14 @@ rs.mock('rstack/test', () => ({
 
 rs.mock('@rslint/core/internal', () => ({
   NodeRslintService: class MockNodeRslintService {
-    constructor(...args: unknown[]) {
+    constructor(...args: readonly unknown[]) {
       serviceMocks.nodeCtor(...args);
     }
   },
 }));
 rs.mock('@rslint/core/service', () => ({
   RSLintService: class MockRSLintService {
-    constructor(...args: unknown[]) {
+    constructor(...args: readonly unknown[]) {
       serviceMocks.serviceCtor(...args);
     }
     lint = serviceMocks.lint;
@@ -277,9 +277,11 @@ describe('RuleTester.run', () => {
   test('reuses one service across cases and closes it before fixture cleanup', async () => {
     const events: string[] = [];
     serviceMocks.close.mockImplementation(async () => {
+      await Promise.resolve();
       events.push('close');
     });
     rs.mocked(removeFixtureRoot).mockImplementationOnce(async () => {
+      await Promise.resolve();
       events.push('removeFixtureRoot');
     });
     lint.mockResolvedValue({

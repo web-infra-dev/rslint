@@ -55,7 +55,7 @@ export class RuleTester {
         } catch (error) {
           const failed = service;
           service = undefined;
-          await failed.close().catch(() => {});
+          await failed.close().catch(() => undefined);
           throw error;
         }
       };
