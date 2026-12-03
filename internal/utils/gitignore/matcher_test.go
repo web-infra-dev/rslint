@@ -179,8 +179,20 @@ func TestMatcherRejectMalformedClass(t *testing.T) {
 	}{
 		{
 			name:     "empty negated and unclosed bracket classes match nothing",
-			patterns: []string{"pkg/[!]", "pkg/[^]", "pkg/[]", "pkg/[abc", "pkg/[a/", "pkg/[a/b]", "pkg/[z-a]"},
-			kept:     []string{"pkg/a", "pkg/!", "pkg/^", "pkg/[!]", "pkg/[^]", "pkg/[]", "pkg/[abc", "pkg/[a/", "pkg/[a/x", "pkg/[a/b]", "pkg/[z-a]"},
+			patterns: []string{"pkg/[!]", "pkg/[^]", "pkg/[]", "pkg/[abc", "pkg/[a/", "pkg/[a/b]", "pkg/[z-a]", "pkg/[!-z-a]*"},
+			kept:     []string{"pkg/a", "pkg/!", "pkg/^", "pkg/[!]", "pkg/[^]", "pkg/[]", "pkg/[abc", "pkg/[a/", "pkg/[a/x", "pkg/[a/b]", "pkg/[z-a]", "pkg/[!-z-a].js"},
+		},
+		{
+			name:     "negated class with leading hyphen matches like trailing hyphen",
+			patterns: []string{"pkg/[!- ]*"},
+			ignored:  []string{"pkg/[!- ].js", "pkg/a.js", "pkg/!.js"},
+			kept:     []string{"pkg/-.js", "pkg/ .js"},
+		},
+		{
+			name:     "negated class with literal leading right bracket",
+			patterns: []string{"pkg/[!]]"},
+			ignored:  []string{"pkg/a", "pkg/!"},
+			kept:     []string{"pkg/]"},
 		},
 		{
 			name:     "escaped bracket remains literal and valid classes still match",

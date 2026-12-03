@@ -675,8 +675,9 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 
 		case ']':
 			// A right bracket loses its special meaning and represents itself
-			// when it occurs first in a bracket expression. -- POSIX.2 2.8.3.2
-			if i == classStart+1 || !inClass {
+			// when it occurs first in a bracket expression (or first after
+			// negation under POSIX/Git rules). -- POSIX.2 2.8.3.2
+			if i == classStart+1 || !inClass || (rejectMalformedClass && re[reClassStart:] == "[^") {
 				re += `\` + string(c)
 				escaping = false
 				continue
@@ -686,9 +687,6 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			// a regexp character class cannot be empty, so the fallback below
 			// would otherwise read the whole thing as a literal.
 			if re[reClassStart:] == "[^" {
-				if rejectMalformedClass {
-					return "", false, false
-				}
 				re = re[:reClassStart] + anyChar
 				hasMagic = true
 				inClass = false
@@ -699,10 +697,16 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			// the contents so any character that was passed through as-is gets
 			// translated.
 			//
-			// What decides that is whether the original class compiles as an
-			// ECMAScript regexp. regexp2 follows .NET character-class syntax,
-			// which accepts and rejects a different set of classes.
-			if !isValidJSClass(pattern[classStart : i+1]) {
+			// What decides that is whether the class compiles as an ECMAScript
+			// regexp. regexp2 follows .NET character-class syntax, which
+			// accepts and rejects a different set of classes. When rejecting
+			// malformed classes for Git globs, validate the translated class so
+			// `[!- ]` is checked as `[^- ]` rather than a descending `!- ` range.
+			classToValidate := pattern[classStart : i+1]
+			if rejectMalformedClass {
+				classToValidate = re[reClassStart:] + "]"
+			}
+			if !isValidJSClass(classToValidate) {
 				if rejectMalformedClass {
 					return "", false, false
 				}

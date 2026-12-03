@@ -765,7 +765,7 @@ func TestCompilePart(t *testing.T) {
 	}
 
 	strict := minimatch3.PartOptions{NoCase: true, NoExt: true, AllowDots: true, AllowEmpty: true, RejectMalformedClass: true}
-	for _, malformed := range []string{"[!]", "[^]", "[]", "[abc", "[!abc", "[z-a]", "[z-a0-9]", "[😀-😁]", `[a\]`} {
+	for _, malformed := range []string{"[!]", "[^]", "[]", "[abc", "[!abc", "[z-a]", "[z-a0-9]", "[!-z-a]", "[]z-a]", `[\!- ]`, "[😀-😁]", `[a\]`} {
 		if _, ok := minimatch3.CompilePart(malformed, strict); ok {
 			t.Errorf("CompilePart(%q, RejectMalformedClass=true) unexpectedly succeeded", malformed)
 		}
@@ -776,6 +776,19 @@ func TestCompilePart(t *testing.T) {
 	}{
 		{"[!a]", "b", true},
 		{"[!a]", "a", false},
+		{"[!- ]*", "[!- ].js", true},
+		{"[!- ]*", "a.js", true},
+		{"[!- ]*", "-.js", false},
+		{"[!- ]*", " .js", false},
+		{"[! -]*", "[!- ].js", true},
+		{"[! -]*", "-.js", false},
+		{"[!-\n]", "a", true},
+		{"[!-\n]", "-", false},
+		{"[!-\n]", "\n", false},
+		{"[!]]", "a", true},
+		{"[!]]", "]", false},
+		{"[^]]", "a", true},
+		{"[^]]", "]", false},
 		{"[!😀]", "😀", false},
 		{"[!😀]", "a", true},
 		{`\[abc`, "[abc", true},
