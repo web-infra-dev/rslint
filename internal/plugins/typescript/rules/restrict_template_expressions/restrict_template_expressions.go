@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -77,72 +78,6 @@ func buildInvalidTypeMessage(t string) rule.RuleMessage {
 	}
 }
 
-// getBaseTypesForType returns the base types of a class or interface type, and
-// nothing for any other type.
-func getBaseTypesForType(typeChecker *checker.Checker, t *checker.Type) []*checker.Type {
-	if !utils.IsObjectType(t) {
-		return nil
-	}
-	target := t
-	if utils.IsTypeReference(t) {
-		target = t.Target()
-	}
-	if checker.Type_objectFlags(target)&checker.ObjectFlagsClassOrInterface == 0 {
-		return nil
-	}
-	return checker.Checker_getBaseTypes(typeChecker, target)
-}
-
-// matchesAllowedTypeOrBaseType reports whether the type or any of its base
-// types satisfies one of the configured allow specifiers. It only allocates a
-// visited set when there are base types to traverse.
-func matchesAllowedTypeOrBaseType(
-	typeChecker *checker.Checker,
-	t *checker.Type,
-	allow []utils.TypeOrValueSpecifier,
-	program *program.Program,
-) bool {
-	if utils.TypeMatchesSomeSpecifier(t, allow, nil, program) {
-		return true
-	}
-
-	baseTypes := getBaseTypesForType(typeChecker, t)
-	if len(baseTypes) == 0 {
-		return false
-	}
-
-	seen := make(map[*checker.Type]struct{}, len(baseTypes)+1)
-	seen[t] = struct{}{}
-	for _, base := range baseTypes {
-		if matchesAllowedBaseType(typeChecker, base, allow, program, seen) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchesAllowedBaseType(
-	typeChecker *checker.Checker,
-	t *checker.Type,
-	allow []utils.TypeOrValueSpecifier,
-	program *program.Program,
-	seen map[*checker.Type]struct{},
-) bool {
-	if _, ok := seen[t]; ok {
-		return false
-	}
-	seen[t] = struct{}{}
-	if utils.TypeMatchesSomeSpecifier(t, allow, nil, program) {
-		return true
-	}
-	for _, base := range getBaseTypesForType(typeChecker, t) {
-		if matchesAllowedBaseType(typeChecker, base, allow, program, seen) {
-			return true
-		}
-	}
-	return false
-}
-
 type templateExpressionTypeChecker struct {
 	typeChecker *checker.Checker
 	program     *program.Program
@@ -206,11 +141,12 @@ func (c *templateExpressionTypeChecker) isAllowed(innerType *checker.Type, array
 		return true
 	}
 
-	if len(c.options.Allow) > 0 && matchesAllowedTypeOrBaseType(
+	if len(c.options.Allow) > 0 && typescriptutil.MatchesTypeOrBaseType(
 		c.typeChecker,
 		innerType,
-		c.options.Allow,
-		c.program,
+		func(candidate *checker.Type) bool {
+			return utils.TypeMatchesSomeSpecifier(candidate, c.options.Allow, nil, c.program)
+		},
 	) {
 		return true
 	}
