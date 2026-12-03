@@ -60,7 +60,7 @@ var NoUselessUndefinedRule = rule.Rule{
 				}
 			case ast.KindArrowFunction:
 				arrow := node.AsArrowFunction()
-				if undefined := estreeUndefined(arrow.Body); undefined != nil && arrow.Type == nil {
+				if undefined := estreeUndefined(arrow.Body); undefined != nil && utils.ESTreeType(node) == nil {
 					reportExpression(ctx, undefined, arrow.Body, " {}")
 				}
 			case ast.KindVariableDeclaration:
@@ -142,7 +142,7 @@ func estreeUndefined(node *ast.Node) *ast.Node {
 
 func checkReturnStatement(ctx rule.RuleContext, returnStmt, node, expression *ast.Node) {
 	if function := ast.GetContainingFunction(returnStmt); function != nil {
-		if annotation := function.Type(); annotation != nil {
+		if annotation := utils.ESTreeType(function); annotation != nil {
 			annotation = ast.SkipTypeParentheses(annotation)
 			// An explicit union or other value type retains the explicit return.
 			if annotation.Kind != ast.KindUndefinedKeyword && annotation.Kind != ast.KindVoidKeyword {

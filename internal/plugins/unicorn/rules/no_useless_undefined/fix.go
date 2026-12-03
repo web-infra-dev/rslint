@@ -58,7 +58,7 @@ func reportInitializer(ctx rule.RuleContext, node, left, value *ast.Node, isType
 		start := utils.GetESTreeBindingIdentifierRange(source, left).End()
 		optionalAt := -1
 		if parameter := left.Parent; parameter != nil && ast.IsParameterDeclaration(parameter) && parameter.Name() == left {
-			annotation := parameter.Type()
+			annotation := utils.ESTreeType(parameter)
 			typed := isTypeScript || annotation != nil
 			if typed && ast.IsBindingPattern(left) {
 				// TypeScript rejects an optional binding pattern in an implementation.

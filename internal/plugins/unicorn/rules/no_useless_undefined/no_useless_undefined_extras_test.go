@@ -34,6 +34,24 @@ func TestNoUselessUndefinedExtras(t *testing.T) {
 		{FileName: "file.js", Code: "const obj = { get [key]() { return undefined; } };"},
 		{FileName: "file.js", Code: "class Box { get value() { return (undefined); } }"},
 		{FileName: "file.js", Code: "class Box { get value() { return /** @type {undefined} */ (undefined); } }"},
+		{FileName: "file.js", Code: `class Box {
+	/** @returns {undefined} */
+	get value() {
+		return undefined;
+	}
+}`},
+		{FileName: "file.js", Code: `class Box {
+	/** @returns {void} */
+	get value() {
+		return undefined;
+	}
+}`},
+		{FileName: "file.js", Code: `const obj = {
+	/** @returns {undefined} */
+	get value() {
+		return undefined;
+	},
+};`},
 		// cspell:disable-next-line
 		{FileName: "file.js", Code: `class Box { get value() { return u\u006edefined; } }`},
 		{FileName: "file.ts", Code: "class Box { get value(): string | undefined { return undefined; } }"},
@@ -225,6 +243,22 @@ func TestNoUselessUndefinedExtras(t *testing.T) {
 		{
 			FileName: "file.js", Code: "class Box { get [(() => { return undefined; })()]() { return 1; } }",
 			Output: []string{"class Box { get [(() => { return; })()]() { return 1; } }"}, Errors: upstreamErrorAt(1, 34),
+		},
+		{
+			FileName: "file.js", Code: "/** @returns {string | undefined} */ function foo() { return undefined; }",
+			Output: []string{"/** @returns {string | undefined} */ function foo() { return; }"}, Errors: upstreamErrorAt(1, 62),
+		},
+		{
+			FileName: "file.js", Code: "/** @returns {undefined} */ const foo = () => undefined;",
+			Output: []string{"/** @returns {undefined} */ const foo = () => {};"}, Errors: upstreamErrorAt(1, 47),
+		},
+		{
+			FileName: "file.js", Code: "/** @param {string} x */ function foo(x = undefined) {}",
+			Output: []string{"/** @param {string} x */ function foo(x) {}"}, Errors: upstreamErrorAt(1, 43),
+		},
+		{
+			FileName: "file.js", Code: "/** @param {{ a: number }} x */ function foo({ a } = undefined) {}",
+			Output: []string{"/** @param {{ a: number }} x */ function foo({ a }) {}"}, Errors: upstreamErrorAt(1, 54),
 		},
 		{
 			FileName: "file.js", Code: "function foo() { return ( // comment  \n\tundefined); }",
