@@ -50,7 +50,8 @@ func valueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node, recoverJSD
 					switch tag.Kind {
 					case ast.KindJSDocParameterTag:
 						parameter := tag.AsJSDocParameterOrPropertyTag()
-						if declaration.Kind == ast.KindParameter && ast.IsIdentifier(declaration.Name()) && parameter.Name().Text() == declaration.Name().Text() {
+						if declaration.Kind == ast.KindParameter && ast.IsIdentifier(declaration.Name()) &&
+							ast.IsIdentifier(parameter.Name()) && parameter.Name().Text() == declaration.Name().Text() {
 							expression = parameter.TypeExpression
 							optional = optional || parameter.IsBracketed
 						}
@@ -236,7 +237,10 @@ func CallableReturnTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) *
 					continue
 				}
 				if parameter {
-					if tag.Kind != ast.KindJSDocParameterTag {
+					if tag.Kind != ast.KindJSDocParameterTag || !ast.IsIdentifier(declaration.Name()) {
+						continue
+					}
+					if !ast.IsIdentifier(tag.Name()) {
 						continue
 					}
 					if name := tag.Name().Text(); name != "" && name != declaration.Name().Text() {
@@ -244,7 +248,7 @@ func CallableReturnTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) *
 					}
 					tag = adaptClosureCallableTag(tag, source, declaration)
 					param := tag.AsJSDocParameterOrPropertyTag()
-					if !param.IsBracketed && param.Name().Text() == declaration.Name().Text() {
+					if !param.IsBracketed && ast.IsIdentifier(param.Name()) && param.Name().Text() == declaration.Name().Text() {
 						return callableBindingReturnType(param.TypeExpression.Type())
 					}
 				} else if ast.IsJSDocReturnTag(tag) {

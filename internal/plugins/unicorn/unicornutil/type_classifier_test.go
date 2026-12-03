@@ -162,6 +162,56 @@ declare const plainString: string;
 	assert.Equal(t, ClassifyTypeAnnotation(ctx, annotations["nullableNumber"], options), TypeTarget)
 }
 
+func TestClassifyQualifiedJSDocTypeAnnotation(t *testing.T) {
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "jsdoc-qualified-type.js")
+	code := `
+/**
+ * @param {Intl.NumberFormat} formatter
+ * @param {number} opts.count
+ * @param {number} limit
+ */
+function run(formatter, opts, limit) {
+	return [formatter, opts, limit];
+}
+`
+	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	assert.NilError(t, err)
+	sourceFile := program.GetSourceFile(filePath)
+	assert.Assert(t, sourceFile != nil)
+
+	ctx := rule.RuleContext{
+		SourceFile: sourceFile,
+		Refs:       rule.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, rule.RefStoreInit{}),
+	}
+	params := make(map[string]*ast.Node)
+	var collect func(*ast.Node) bool
+	collect = func(node *ast.Node) bool {
+		if node != nil && ast.IsParameterDeclaration(node) && ast.IsIdentifier(node.Name()) {
+			params[node.Name().Text()] = node
+		}
+		return node.ForEachChild(collect)
+	}
+	collect(sourceFile.AsNode())
+
+	options := TypeClassifierOptions{
+		TargetTypeNames:          utils.NewSetFromItems("number"),
+		AllowNullishInMixedUnion: true,
+		IsTargetTypeAnnotation: func(node *ast.Node) bool {
+			return node.Kind == ast.KindNumberKeyword
+		},
+	}
+
+	formatterAnnotation, _ := ValueTypeAnnotation(ctx, params["formatter"])
+	assert.Assert(t, formatterAnnotation != nil)
+	assert.Equal(t, ClassifyTypeAnnotation(ctx, formatterAnnotation, options), TypeUnknown)
+
+	limitAnnotation, _ := ValueTypeAnnotation(ctx, params["limit"])
+	assert.Assert(t, limitAnnotation != nil)
+	assert.Equal(t, ClassifyTypeAnnotation(ctx, limitAnnotation, options), TypeTarget)
+}
+
 func findReferenceIdentifier(t *testing.T, sourceFile *ast.SourceFile, name string) *ast.Node {
 	t.Helper()
 	var found *ast.Node

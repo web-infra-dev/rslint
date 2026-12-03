@@ -119,7 +119,7 @@ func classifyTypeAnnotation(
 	case ast.KindTypeReference:
 		typeName := node.AsTypeReferenceNode().TypeName
 		if options.AllowNullishInMixedUnion && utils.IsJSDocSyntaxNode(node) &&
-			(typeName.Text() == "Null" || typeName.Text() == "Undefined") {
+			ast.IsIdentifier(typeName) && (typeName.Text() == "Null" || typeName.Text() == "Undefined") {
 			return TypeNullish
 		}
 		return classifyTypeReference(ctx, typeName, node.TypeArguments(), walk, options)

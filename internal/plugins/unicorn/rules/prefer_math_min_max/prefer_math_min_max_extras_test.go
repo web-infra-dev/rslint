@@ -61,6 +61,11 @@ func TestPreferMathMinMaxExtras(t *testing.T) {
 		{FileName: "input.ts", Code: `export {}; class Map { size = "big"; } const m = new Map(); m.size > 0 ? m.size : 0;`},
 		{FileName: "input.ts", Code: `const a: unknown = b; const b: unknown = a; a > 0 ? a : 0;`},
 
+		// Qualified JSDoc type names and dotted @param tags must not panic
+		{FileName: "input.ts", Code: `/** @param {Intl.NumberFormat} input */ function cap(input) { const value = input ?? 0; return value > 0 ? value : 0; }`},
+		{FileName: "input.js", Code: `/** @param {Intl.NumberFormat} input */ function cap(input) { const value = input ?? 0; return value > 0 ? value : 0; }`},
+		{FileName: "input.ts", Code: `/** @param {() => number} opts.read */ function cap(opts, read) { const value = read(); return value > 0 ? value : 0; }`},
+
 		// JavaScript JSDoc nullable/mixed, defaults, and BigInt edge cases
 		{FileName: "input.js", Code: `/** @param {?number} value */ function cap(value) { return value > 0 ? value : 0; }`},
 		{FileName: "input.js", Code: `/** @param {string} [input] */ function cap(input) { const value = input ?? 0; return value > 0 ? value : 0; }`},
@@ -105,6 +110,14 @@ func TestPreferMathMinMaxExtras(t *testing.T) {
 			`/** @param {number} [input] */ function largest(input) { const value = input ?? 0; return Math.max(value, 0); }`),
 		minMaxCase("input.js", `/** @param {?number} input */ function largest(input) { const value = input ?? 0; return value > 0 ? value : 0; }`, "max", 1, 90, 1, 111,
 			`/** @param {?number} input */ function largest(input) { const value = input ?? 0; return Math.max(value, 0); }`),
+		minMaxCase("input.ts", `/** @param {number} opts.count
+ * @param {number} limit */
+function cap(opts, limit) { return limit > 0 ? limit : 0; }`, "max", 3, 36, 3, 57,
+			`/** @param {number} opts.count
+ * @param {number} limit */
+function cap(opts, limit) { return Math.max(limit, 0); }`),
+		minMaxCase("input.js", `/** @param {() => number} opts.read */ function cap(opts, read) { const value = read(); return value > 0 ? value : 0; }`, "max", 1, 96, 1, 117,
+			`/** @param {() => number} opts.read */ function cap(opts, read) { const value = read(); return Math.max(value, 0); }`),
 
 		// Known numeric expressions in TypeScript
 		minMaxCase("input.ts", `function cap(x: unknown) { return +x > 0 ? +x : 0; }`, "max", 1, 35, 1, 50,
@@ -193,7 +206,13 @@ inline > zero ? inline : zero;
 let readMutable = source;
 readMutable = () => 1;
 const last = readMutable();
-last > 0 ? last : 0;`
+last > 0 ? last : 0;
+
+/** @param {Intl.NumberFormat} formatter */
+function formatValue(formatter) {
+  const value = formatter ?? 0;
+  return value > 0 ? value : 0;
+}`
 	sourceProgram, fileName := sourceOnlyMinMaxProgram(t, "jsdoc.js", code)
 	target := prefer_math_min_max.PreferMathMinMaxRule
 	var diagnostics []rule.RuleDiagnostic
@@ -207,12 +226,14 @@ last > 0 ? last : 0;`
 		},
 		OnDiagnostic: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
 	})
-	if len(diagnostics) != 1 {
-		t.Fatalf("got %d diagnostics, want one for the reassigned callback", len(diagnostics))
+	if len(diagnostics) != 2 {
+		t.Fatalf("got %d diagnostics, want two", len(diagnostics))
 	}
-	diagnostic := diagnostics[0]
-	if text := code[diagnostic.Range.Pos():diagnostic.Range.End()]; text != "last > 0 ? last : 0" {
+	if text := code[diagnostics[0].Range.Pos():diagnostics[0].Range.End()]; text != "last > 0 ? last : 0" {
 		t.Fatalf("reported %q, want the comparison using the reassigned callback", text)
+	}
+	if text := code[diagnostics[1].Range.Pos():diagnostics[1].Range.End()]; text != "value > 0 ? value : 0" {
+		t.Fatalf("reported %q, want the qualified JSDoc fallback comparison", text)
 	}
 }
 
