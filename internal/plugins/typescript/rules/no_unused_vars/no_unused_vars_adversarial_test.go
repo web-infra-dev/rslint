@@ -1725,6 +1725,21 @@ export const root = <><div />{label}</>;
 				want: "/** @jsx h */\nimport { h } from './factory.js';\nexport const root = <div />;\n",
 			},
 			{
+				name: "@ts-expect-error targeting the import withholds the fix",
+				code: "// @ts-expect-error The declarations lack this older API.\nimport type { Obsolete } from './factory.js';\nexport const root = 'ok';\n",
+				want: "// @ts-expect-error The declarations lack this older API.\nimport type { Obsolete } from './factory.js';\nexport const root = 'ok';\n",
+			},
+			{
+				name: "@ts-expect-error targeting a multi-binding import withholds every fix",
+				code: "// @ts-expect-error\nimport { Obsolete, gone, kept } from './m.js';\nexport const x = kept;\n",
+				want: "// @ts-expect-error\nimport { Obsolete, gone, kept } from './m.js';\nexport const x = kept;\n",
+			},
+			{
+				name: "@ts-expect-error on an earlier statement does not withhold the fix",
+				code: "// @ts-expect-error\nexport const y: number = 'x';\nimport { gone } from './m.js';\n",
+				want: "// @ts-expect-error\nexport const y: number = 'x';\n",
+			},
+			{
 				name: "no JSX",
 				code: "import { h } from './factory.js';\nexport const root = 1;\n",
 				want: "export const root = 1;\n",

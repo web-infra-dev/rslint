@@ -114,6 +114,10 @@ scope, so their top-level bindings can be marked by the comment.
   export const root = <div />;
   ```
 
+- With `enableAutofixRemoval.imports`, an import targeted by a
+  `// @ts-expect-error` comment is offered as a suggestion instead of an
+  autofix, because removing it would leave an unused directive (TS2578).
+
 ## Original Documentation
 
 - [typescript-eslint: no-unused-vars](https://typescript-eslint.io/rules/no-unused-vars)

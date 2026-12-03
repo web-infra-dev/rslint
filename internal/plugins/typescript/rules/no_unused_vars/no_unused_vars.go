@@ -2,6 +2,7 @@ package no_unused_vars
 
 import (
 	_ "embed"
+	"sort"
 	"strings"
 	"sync"
 
@@ -652,39 +653,55 @@ func importBindingNode(def *scope.Variable) *ast.Node {
 
 // importRemovals records the import bindings reported with a removal fix so
 // far, mirroring typescript-eslint's reportedUnusedVariables. A binding whose
-// removal is withheld (a possible JSX factory) stays out of the set, so other
-// bindings' fixes never expand to the declaration that still needs it.
-type importRemovals map[*ast.Node]struct{}
+// removal is withheld stays out of it, so other bindings' fixes never expand
+// to the declaration that still needs it. namedCounts tracks removed
+// specifiers per `{ ... }` list, so each fix decides in constant time.
+type importRemovals struct {
+	bindings    map[*ast.Node]struct{}
+	namedCounts map[*ast.Node]int
+}
 
-func (r importRemovals) removes(binding *ast.Node, self *ast.Node) bool {
+func (r *importRemovals) add(binding *ast.Node) {
+	if r.bindings == nil {
+		r.bindings = make(map[*ast.Node]struct{})
+		r.namedCounts = make(map[*ast.Node]int)
+	}
+	r.bindings[binding] = struct{}{}
+	if binding.Kind == ast.KindImportSpecifier {
+		r.namedCounts[binding.Parent]++
+	}
+}
+
+func (r *importRemovals) removes(binding *ast.Node, self *ast.Node) bool {
 	if binding == self {
 		return true
 	}
-	_, ok := r[binding]
+	_, ok := r.bindings[binding]
 	return ok
 }
 
 // removesNamedBindings reports whether every binding after the default import
 // (`* as ns` or each `{ ... }` specifier) is removed, counting self.
-func (r importRemovals) removesNamedBindings(namedBindings *ast.Node, self *ast.Node) bool {
+func (r *importRemovals) removesNamedBindings(namedBindings *ast.Node, self *ast.Node) bool {
 	if namedBindings == nil {
 		return true
 	}
 	if namedBindings.Kind == ast.KindNamespaceImport {
 		return r.removes(namedBindings, self)
 	}
-	for _, specifier := range namedBindings.Elements() {
-		if !r.removes(specifier, self) {
-			return false
+	removed := r.namedCounts[namedBindings]
+	if self.Parent == namedBindings {
+		if _, counted := r.bindings[self]; !counted {
+			removed++
 		}
 	}
-	return true
+	return removed == len(namedBindings.Elements())
 }
 
 // getImportRemoveFix mirrors typescript-eslint's import fixer for an unused
 // binding: remove the whole declaration once all of its bindings are removed,
 // otherwise only the binding and its separating comma.
-func getImportRemoveFix(ctx rule.RuleContext, binding *ast.Node, removals importRemovals) ([]rule.RuleFix, rule.RuleMessage) {
+func getImportRemoveFix(ctx rule.RuleContext, binding *ast.Node, removals *importRemovals) ([]rule.RuleFix, rule.RuleMessage) {
 	file := ctx.SourceFile
 	if binding.Kind == ast.KindImportEqualsDeclaration {
 		return []rule.RuleFix{removeNodeWithTrailingNewline(file, binding)}, buildRemoveUnusedImportMessage()
@@ -700,27 +717,29 @@ func getImportRemoveFix(ctx rule.RuleContext, binding *ast.Node, removals import
 		return []rule.RuleFix{removeNodeWithTrailingNewline(file, importDecl)}, buildRemoveUnusedImportMessage()
 	}
 
+	// Each comma is located by scanning forward from the end of the node that
+	// precedes it, so a fix never indexes tokens outside the declaration.
 	var start, end int
 	var ok bool
 	switch {
 	case binding.Kind == ast.KindImportClause:
 		// `import Unused, { Used } from 'm'`: remove `Unused,`.
-		nameRange := utils.TrimNodeTextRange(file, binding.Name())
-		start, end, ok = rangeWithComma(file, nameRange, false)
+		start, end, ok = rangeWithComma(file, utils.TrimNodeTextRange(file, binding.Name()), binding.Name().End())
 	case keepsDefault && removals.removesNamedBindings(namedBindings, binding):
 		// `import Used, { Unused } from 'm'` or `import Used, * as Unused from 'm'`:
 		// remove `, { Unused }`.
-		start, end, ok = rangeWithComma(file, utils.TrimNodeTextRange(file, namedBindings), true)
+		start, end, ok = rangeWithComma(file, utils.TrimNodeTextRange(file, namedBindings), clause.Name().End())
 	case binding.Kind == ast.KindImportSpecifier:
 		// Prefer the leading comma (`{ Used, Unused }`), falling back to the
 		// trailing one for the first specifier (`{ Unused, Used }`).
 		specifierRange := utils.TrimNodeTextRange(file, binding)
-		if start, end, ok = rangeWithComma(file, specifierRange, true); !ok {
-			if start, end, ok = rangeWithComma(file, specifierRange, false); ok {
-				// Also drop the whitespace before the next specifier, leaving
-				// `{ Used }` rather than upstream's `{  Used }`.
-				end = ecmascript.SkipLeadingWhitespace(file.Text(), end, len(file.Text()))
-			}
+		specifiers := namedBindings.Elements()
+		if index := sort.Search(len(specifiers), func(i int) bool { return specifiers[i].Pos() >= binding.Pos() }); index > 0 {
+			start, end, ok = rangeWithComma(file, specifierRange, specifiers[index-1].End())
+		} else if start, end, ok = rangeWithComma(file, specifierRange, binding.End()); ok {
+			// Also drop the whitespace before the next specifier, leaving
+			// `{ Used }` rather than upstream's `{  Used }`.
+			end = ecmascript.SkipLeadingWhitespace(file.Text(), end, len(file.Text()))
 		}
 	}
 	if !ok {
@@ -730,20 +749,31 @@ func getImportRemoveFix(ctx rule.RuleContext, binding *ast.Node, removals import
 		buildRemoveUnusedVarMessage(binding.Name().Text())
 }
 
-// rangeWithComma extends nodeRange to the comma token directly before or after
-// it, reporting false when that token is not a comma.
-func rangeWithComma(file *ast.SourceFile, nodeRange core.TextRange, before bool) (int, int, bool) {
-	var comma utils.SourceToken
-	var ok bool
-	if before {
-		comma, ok = utils.TokenBeforePosition(file, nodeRange.Pos())
-	} else {
-		comma, ok = utils.TokenAtOrAfter(file, nodeRange.End())
-	}
+// rangeWithComma extends nodeRange over the comma token that starts the first
+// token at or after commaSearch, reporting false when that token is not a comma.
+func rangeWithComma(file *ast.SourceFile, nodeRange core.TextRange, commaSearch int) (int, int, bool) {
+	comma, ok := utils.TokenAtOrAfter(file, commaSearch)
 	if !ok || comma.Kind != ast.KindCommaToken {
 		return 0, 0, false
 	}
 	return min(nodeRange.Pos(), comma.Start), max(nodeRange.End(), comma.End), true
+}
+
+// hasExpectErrorDirective reports whether a `@ts-expect-error` comment sits in
+// the leading trivia of node. Removing the code it targets would turn the
+// directive itself into an error (TS2578).
+func hasExpectErrorDirective(file *ast.SourceFile, node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	tokenStart := utils.TrimNodeTextRange(file, node).Pos()
+	for _, directive := range file.CommentDirectives {
+		if directive.Kind == ast.CommentDirectiveKindExpectError &&
+			directive.Loc.Pos() >= node.Pos() && directive.Loc.End() <= tokenStart {
+			return true
+		}
+	}
+	return false
 }
 
 // removeNodeWithTrailingNewline mirrors typescript-eslint's helper: remove the
@@ -771,7 +801,7 @@ func reportUnusedImport(
 	binding *ast.Node,
 	message rule.RuleMessage,
 	autofix bool,
-	removals importRemovals,
+	removals *importRemovals,
 ) {
 	// Deferred builders execute synchronously when their artifact category is
 	// requested, so they observe the same incremental removals as the eager
@@ -1010,25 +1040,25 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		msg := buildUnusedVarMessage(lv.name, assigned, additional)
 		if len(lv.defs) == 1 && def.Kind == scope.DefImport {
 			if importNode := importBindingNode(def); importNode != nil {
-				// When an unseen tsconfig may name the JSX factory, offer the
-				// removal as a suggestion and keep the binding out of other
-				// bindings' whole-declaration fixes; type-only imports can never
-				// provide that runtime value.
-				mayBeJSXFactory := collected.jsxFactoryUnknown &&
-					!ast.IsPartOfTypeOnlyImportOrExportDeclaration(importNode)
-				if removals == nil {
-					removals = make(importRemovals)
-				}
-				if !mayBeJSXFactory {
-					removals[importNode] = struct{}{}
+				// Withhold the automatic removal, offering it as a suggestion,
+				// when an unseen tsconfig may name this value import as the JSX
+				// factory or a `@ts-expect-error` directive targets the import.
+				// A withheld binding also stays out of other bindings'
+				// whole-declaration fixes.
+				withhold := (collected.jsxFactoryUnknown &&
+					!ast.IsPartOfTypeOnlyImportOrExportDeclaration(importNode)) ||
+					hasExpectErrorDirective(ctx.SourceFile, importNode) ||
+					hasExpectErrorDirective(ctx.SourceFile, ast.FindAncestorKind(importNode, ast.KindImportDeclaration))
+				if !withhold {
+					removals.add(importNode)
 				}
 				reportUnusedImport(
 					ctx,
 					reportNode,
 					importNode,
 					msg,
-					opts.EnableAutofixRemoval.Imports && !mayBeJSXFactory,
-					removals,
+					opts.EnableAutofixRemoval.Imports && !withhold,
+					&removals,
 				)
 				continue
 			}

@@ -686,6 +686,26 @@ export as namespace Toolkit;
 				wantType: false,
 			},
 			{
+				name: "plain import skips a longer wildcard that requires import attributes",
+				files: map[string]string{
+					"assets.d.ts": `declare module "asset/*" with { type: "component" } {
+  class Asset {}
+  export = Asset;
+}
+declare module "*.svg" {
+  const content: string;
+  export = content;
+}
+`,
+					"index.d.ts": `/// <reference path="./assets.d.ts" />
+import api = require('asset/logo.svg');
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
 				name: "wildcard ambient module exporting a class supplies type",
 				files: map[string]string{
 					"assets.d.ts": `declare module "*.svg" {

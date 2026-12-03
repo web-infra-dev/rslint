@@ -576,6 +576,11 @@ func (r *umdResolver) resolveModule(sf *ast.SourceFile, specifier *ast.Node) bou
 	if r.p == nil || sf == nil || specifier == nil || !ast.IsStringLiteralLike(specifier) {
 		return boundTarget{unresolved: true}
 	}
+	if hasImportAttributes(specifier.Parent) {
+		// The checker may pick a different module for attributed imports by
+		// comparing attribute types; stay conservative instead of modeling it.
+		return boundTarget{unresolved: true}
+	}
 	name := specifier.Text()
 	if !tspath.IsExternalModuleNameRelative(name) {
 		if ambient := r.ambientModule(name); ambient.found() {
@@ -627,9 +632,10 @@ func (r *umdResolver) ambientModule(name string) boundTarget {
 
 // patternAmbientModule mirrors the checker's tryResolvePatternAmbientModule
 // for imports without attributes: among the binder's `PatternAmbientModules`
-// matching name, pick the longest prefix as core.FindBestPatternMatch does.
-// The checker merges separate declarations of the same pattern, so those stay
-// conservatively unresolved.
+// matching name, skip patterns that require import attributes (which a plain
+// import cannot satisfy), then pick the longest prefix as
+// core.FindBestPatternMatch does. The checker merges separate declarations of
+// the same pattern, so those stay conservatively unresolved.
 func (r *umdResolver) patternAmbientModule(name string) boundTarget {
 	if r.patterns == nil {
 		r.patterns = []ambientPattern{}
@@ -646,7 +652,7 @@ func (r *umdResolver) patternAmbientModule(name string) boundTarget {
 	merged := false
 	for i := range r.patterns {
 		candidate := &r.patterns[i]
-		if !candidate.module.Pattern.Matches(name) {
+		if !candidate.module.Pattern.Matches(name) || requiresImportAttributes(candidate.module.Symbol) {
 			continue
 		}
 		switch {
@@ -665,6 +671,28 @@ func (r *umdResolver) patternAmbientModule(name string) boundTarget {
 	default:
 		return boundTarget{sf: best.sf, sym: best.module.Symbol, isModule: true}
 	}
+}
+
+func hasImportAttributes(importer *ast.Node) bool {
+	if importer == nil {
+		return false
+	}
+	switch importer.Kind {
+	case ast.KindImportDeclaration, ast.KindJSImportDeclaration, ast.KindExportDeclaration:
+		return ast.GetImportAttributes(importer) != nil
+	}
+	return false
+}
+
+// requiresImportAttributes reports whether a `declare module "pattern" with
+// { ... }` declaration contributes to module.
+func requiresImportAttributes(module *ast.Symbol) bool {
+	for _, decl := range module.Declarations {
+		if ast.IsModuleDeclaration(decl) && decl.AsModuleDeclaration().Attributes != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *umdResolver) resolveMember(target boundTarget, memberName string) boundTarget {
