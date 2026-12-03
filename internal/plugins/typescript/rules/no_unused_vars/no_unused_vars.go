@@ -855,6 +855,28 @@ func (idx *commentDirectiveIndex) overlapsRange(file *ast.SourceFile, textRange 
 	return i < len(idx.protectedLines) && idx.protectedLines[i] <= endLine
 }
 
+// importHeaderProtectedByDirective reports whether a comment directive targets
+// the `import` / `import type` / `import defer` header preceding a binding's
+// import clause (for example `// @ts-expect-error` above a multiline
+// `import type\n  Default, { Named }`).
+func importHeaderProtectedByDirective(file *ast.SourceFile, binding *ast.Node, directives *commentDirectiveIndex) bool {
+	if file == nil || len(file.CommentDirectives) == 0 {
+		return false
+	}
+	importDecl := ast.FindAncestorKind(binding, ast.KindImportDeclaration)
+	if importDecl == nil {
+		return false
+	}
+	declStart := utils.TrimNodeTextRange(file, importDecl).Pos()
+	headerEnd := declStart + 1
+	if clause := importDecl.AsImportDeclaration().ImportClause; clause != nil {
+		if clauseStart := utils.TrimNodeTextRange(file, clause).Pos(); clauseStart > headerEnd {
+			headerEnd = clauseStart
+		}
+	}
+	return directives.overlapsRange(file, core.NewTextRange(declStart, headerEnd))
+}
+
 // removeNodeWithTrailingNewline mirrors typescript-eslint's helper: remove the
 // node's full line(s) when it is the only code on them, otherwise just the
 // node. Both ranges start at the node's first token, so leading comments such
@@ -918,16 +940,19 @@ func reportUnusedImport(
 		file := ctx.SourceFile
 		// Withhold the automatic removal, offering it as a suggestion, when an
 		// unseen tsconfig may name this value import as the JSX factory or when
-		// the binding or its removal range conflicts with a TypeScript comment
-		// directive. For a default import (`ImportClause`), check only the
-		// default name so directives inside `{ ... }` do not block an
-		// independent default-only removal; whole-import edits are still
-		// checked via `fixes[0].Range` below.
+		// the declaration header (`import` / `import type` / `import defer`),
+		// the binding itself, or the proposed edit range conflicts with a
+		// TypeScript comment directive. For a default import (`ImportClause`),
+		// checking the declaration header and `binding.Name()` separately
+		// guards diagnostics attached to `import type` / `import defer` without
+		// letting directives inside `{ ... }` block an independent default fix.
 		bindingNode := binding
 		if binding.Kind == ast.KindImportClause && binding.Name() != nil {
 			bindingNode = binding.Name()
 		}
-		withheld = mayBeJSXFactory || directives.overlapsRange(file, utils.TrimNodeTextRange(file, bindingNode))
+		withheld = mayBeJSXFactory ||
+			directives.overlapsRange(file, utils.TrimNodeTextRange(file, bindingNode)) ||
+			importHeaderProtectedByDirective(file, binding, directives)
 		if !withheld {
 			removals.add(binding)
 		}
@@ -1047,7 +1072,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 			return false
 		}
 		if !libGlobalsLoaded {
-			libGlobals = rule.DefaultLibraryTypeGlobalsFor(ctx.Program())
+			libGlobals = rule.DefaultLibraryTypeGlobalsFor(ctx.Program(), ctx.TypeChecker)
 			libGlobalsLoaded = true
 		}
 		return libGlobals.Has(name)

@@ -1745,6 +1745,16 @@ export const root = <><div />{label}</>;
 				want: "import  {\n  // @ts-expect-error\n  used,\n} from './m.js';\nexport const x = used;\n",
 			},
 			{
+				name: "@ts-expect-error above a multiline import type withholds removing its default binding",
+				code: "// @ts-expect-error Type-only imports cannot combine a default and named bindings.\nimport type\n  UnusedDefault, { Props } from './factory.js';\nexport type Public = Props;\n",
+				want: "// @ts-expect-error Type-only imports cannot combine a default and named bindings.\nimport type\n  UnusedDefault, { Props } from './factory.js';\nexport type Public = Props;\n",
+			},
+			{
+				name: "@ts-expect-error above a multiline import defer withholds removing its default binding",
+				code: "// @ts-expect-error Deferred imports cannot combine a default and namespace binding.\nimport defer\n  UnusedDefault, * as ns from './factory.js';\nexport const x = ns;\n",
+				want: "// @ts-expect-error Deferred imports cannot combine a default and namespace binding.\nimport defer\n  UnusedDefault, * as ns from './factory.js';\nexport const x = ns;\n",
+			},
+			{
 				name: "@ts-expect-error targeting a multi-binding import withholds every fix",
 				code: "// @ts-expect-error\nimport { Obsolete, gone, kept } from './m.js';\nexport const x = kept;\n",
 				want: "// @ts-expect-error\nimport { Obsolete, gone, kept } from './m.js';\nexport const x = kept;\n",

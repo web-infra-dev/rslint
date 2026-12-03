@@ -1,6 +1,7 @@
 package rule
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"slices"
@@ -65,7 +66,7 @@ func TestDefaultLibraryTypeGlobalsFor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
-		globals := DefaultLibraryTypeGlobalsFor(lintprogram.NewFromCompiler(cp))
+		globals := DefaultLibraryTypeGlobalsFor(lintprogram.NewFromCompiler(cp), nil)
 		if !globals.Configured() {
 			t.Fatal("expected Configured() == true")
 		}
@@ -96,7 +97,7 @@ func TestDefaultLibraryTypeGlobalsFor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFromBoundSources: %v", err)
 		}
-		globals := DefaultLibraryTypeGlobalsFor(boundProg)
+		globals := DefaultLibraryTypeGlobalsFor(boundProg, nil)
 		if !globals.Configured() || !globals.Has("Array") || !globals.Has("Set") || globals.Has("Window") {
 			t.Fatalf("unexpected bound-sources globals: configured=%t Array=%t Set=%t Window=%t",
 				globals.Configured(), globals.Has("Array"), globals.Has("Set"), globals.Has("Window"))
@@ -115,7 +116,7 @@ func TestDefaultLibraryTypeGlobalsFor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
-		globals := DefaultLibraryTypeGlobalsFor(lintprogram.NewFromCompiler(cp))
+		globals := DefaultLibraryTypeGlobalsFor(lintprogram.NewFromCompiler(cp), nil)
 		if !globals.Configured() || globals.Has("Array") {
 			t.Fatalf("noLib globals: configured=%t Array=%t, want (true, false)", globals.Configured(), globals.Has("Array"))
 		}
@@ -137,7 +138,7 @@ func TestDefaultLibraryTypeGlobalsFor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFromRoots: %v", err)
 		}
-		globals := DefaultLibraryTypeGlobalsFor(prog)
+		globals := DefaultLibraryTypeGlobalsFor(prog, nil)
 		if globals.Configured() {
 			t.Fatal("expected Configured() == false for source-only program")
 		}
@@ -172,7 +173,7 @@ declare global {
 			t.Fatalf("NewFromBoundSources: %v", err)
 		}
 		for _, prog := range []*lintprogram.Program{lintprogram.NewFromCompiler(cp), boundProg} {
-			globals := DefaultLibraryTypeGlobalsFor(prog)
+			globals := DefaultLibraryTypeGlobalsFor(prog, nil)
 			if !globals.Configured() || !globals.Has("Window") || !globals.Has("GlobalFromUmd") {
 				t.Fatalf("expected Window & GlobalFromUmd global, got configured=%t Window=%t GlobalFromUmd=%t",
 					globals.Configured(), globals.Has("Window"), globals.Has("GlobalFromUmd"))
@@ -310,8 +311,10 @@ export as namespace Toolkit;
 			{
 				name: "export equals namespace-scoped export import type alias supplies type",
 				libCode: `declare namespace NS {
-  export interface Sub {}
-  export import Alias = Sub;
+  export namespace Inner {
+    export interface Sub {}
+  }
+  export import Alias = Inner.Sub;
 }
 export = NS.Alias;
 export as namespace Toolkit;
@@ -363,7 +366,7 @@ export as namespace Toolkit;
 				if err != nil {
 					t.Fatalf("CreateProgram: %v", err)
 				}
-				globals := DefaultLibraryTypeGlobalsFor(lintprogram.NewFromCompiler(cp))
+				globals := DefaultLibraryTypeGlobalsFor(lintprogram.NewFromCompiler(cp), nil)
 				if !globals.Configured() || globals.Has("Toolkit") != tc.wantType {
 					t.Fatalf("Toolkit: configured=%t has=%t, want (true, %t)", globals.Configured(), globals.Has("Toolkit"), tc.wantType)
 				}
@@ -573,7 +576,7 @@ export as namespace Toolkit;
 				wantType: true,
 			},
 			{
-				name: "unresolved ambient export star falls back conservatively to type-bearing",
+				name: "unresolved ambient export star supplies no type",
 				files: map[string]string{
 					"barrel.d.ts": `export * from "ambient-pkg";`,
 					"index.d.ts": `import { Api } from './barrel';
@@ -581,7 +584,7 @@ export = Api;
 export as namespace Toolkit;
 `,
 				},
-				wantType: true,
+				wantType: false,
 			},
 			{
 				name: "named import of value-only global ambient module export is value-only",
@@ -630,7 +633,7 @@ export as namespace Toolkit;
 				wantType: true,
 			},
 			{
-				name: "ambient module merged across files stays conservatively type-bearing",
+				name: "ambient module merged across files resolves value export accurately",
 				files: map[string]string{
 					"ambient.d.ts": `declare module "host-runtime" {
   export const api: number;
@@ -647,7 +650,42 @@ export = api;
 export as namespace Toolkit;
 `,
 				},
-				wantType: true,
+				wantType: false,
+			},
+			{
+				name: "wildcard ambient module merged across files resolves value export accurately",
+				files: map[string]string{
+					"a.d.ts": `declare module "*.svg" {
+  export const url: string;
+}
+`,
+					"b.d.ts": `declare module "*.svg" {
+  export const size: number;
+}
+`,
+					"index.d.ts": `/// <reference path="./a.d.ts" />
+/// <reference path="./b.d.ts" />
+import { url } from "./logo.svg";
+export = url;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "single matching wildcard with import attributes resolves value export accurately",
+				files: map[string]string{
+					"assets.d.ts": `declare module "asset/*" with { type: "text" } {
+  export const api: string;
+}
+`,
+					"index.d.ts": `/// <reference path="./assets.d.ts" />
+import { api } from "asset/logo.svg" with { type: "text" };
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
 			},
 			{
 				name: "CJS require of a wildcard ambient module value is value-only",
@@ -760,7 +798,7 @@ export as namespace Toolkit;
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				for _, prog := range libDOMReplacementPrograms(t, tc.files) {
-					globals := DefaultLibraryTypeGlobalsFor(prog)
+					globals := DefaultLibraryTypeGlobalsFor(prog, nil)
 					if !globals.Configured() || globals.Has("Toolkit") != tc.wantType {
 						t.Fatalf("Toolkit: configured=%t has=%t, want (true, %t)", globals.Configured(), globals.Has("Toolkit"), tc.wantType)
 					}
@@ -789,7 +827,7 @@ export as namespace Toolkit;
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
-		globals := DefaultLibraryTypeGlobalsFor(lintprogram.NewFromCompiler(cp))
+		globals := DefaultLibraryTypeGlobalsFor(lintprogram.NewFromCompiler(cp), nil)
 		if !globals.Configured() || !globals.Has("GlobalFromAmbientModule") {
 			t.Fatalf("expected GlobalFromAmbientModule global, got configured=%t matched=%t",
 				globals.Configured(), globals.Has("GlobalFromAmbientModule"))
@@ -876,63 +914,19 @@ export as namespace Toolkit;
 				if err != nil {
 					t.Fatalf("CreateProgram: %v", err)
 				}
-				boundProg, err := lintprogram.NewFromBoundSources(cp, cp.SourceFiles())
-				if err != nil {
-					t.Fatalf("NewFromBoundSources: %v", err)
-				}
-				for _, prog := range []*lintprogram.Program{lintprogram.NewFromCompiler(cp), boundProg} {
-					globals := DefaultLibraryTypeGlobalsFor(prog)
-					if !globals.Configured() || globals.Has("Toolkit") != tc.wantType {
-						t.Fatalf("Toolkit: configured=%t has=%t, want (true, %t)", globals.Configured(), globals.Has("Toolkit"), tc.wantType)
-					}
+				prog := lintprogram.NewFromCompiler(cp)
+				globals := DefaultLibraryTypeGlobalsFor(prog, nil)
+				if !globals.Configured() || globals.Has("Toolkit") != tc.wantType {
+					t.Fatalf("Toolkit: configured=%t has=%t, want (true, %t)", globals.Configured(), globals.Has("Toolkit"), tc.wantType)
 				}
 			})
 		}
 	})
 }
 
-func TestUMDResolverMemoizesOnlyCompletedExportLookups(t *testing.T) {
-	files := map[string]string{
-		"leaf.d.ts":   `export class Api {}`,
-		"shared.d.ts": `export * from './leaf';`,
-		"a.d.ts":      `export * from './shared';`,
-		"b.d.ts":      `export * from './shared';`,
-		// barrel -> cycle -> barrel is cut short while barrel is active.
-		"cycle.d.ts":  `export * from './barrel';`,
-		"barrel.d.ts": "export * from './cycle';\nexport * from './a';\nexport * from './b';\n",
-		"index.d.ts":  "import { Api } from './barrel';\nexport = Api;\nexport as namespace Toolkit;\n",
-	}
-	for _, prog := range libDOMReplacementPrograms(t, files) {
-		module := func(rel string) boundTarget {
-			t.Helper()
-			for _, sf := range prog.SourceFiles() {
-				if strings.HasSuffix(sf.FileName(), "/lib-dom/"+rel) {
-					return moduleTarget(sf)
-				}
-			}
-			t.Fatalf("missing %s", rel)
-			return boundTarget{}
-		}
-		r := newUMDResolver(prog, nil)
-		if got := r.resolveModuleExport(module("barrel.d.ts"), "Missing"); got.found() {
-			t.Fatalf("Missing resolved to %#v", got)
-		}
-		if _, ok := r.exports[moduleExportKey{module("shared.d.ts").sym, "Missing"}]; !ok {
-			t.Fatal("expected the shared wildcard branch lookup to be memoized")
-		}
-		for _, rel := range []string{"barrel.d.ts", "cycle.d.ts"} {
-			if _, ok := r.exports[moduleExportKey{module(rel).sym, "Missing"}]; ok {
-				t.Fatalf("lookup in %s was cut short by a cycle and must not be memoized", rel)
-			}
-		}
-		if got := r.resolveModuleExport(module("cycle.d.ts"), "Api"); got.sym == nil || got.sym.Name != "Api" {
-			t.Fatalf("cycle.d.ts Api = %#v, want the leaf class", got)
-		}
-	}
-}
-
-// libDOMReplacementPrograms builds compiler-backed and bound-source Programs
-// whose `lib: ["dom"]` resolves to an @typescript/lib-dom package with files.
+// libDOMReplacementPrograms builds a compiler-backed Program whose `lib:
+// ["dom"]` resolves to an @typescript/lib-dom package with files, and verifies
+// both acquiring and reusing a caller-supplied checker.
 func libDOMReplacementPrograms(t *testing.T, files map[string]string) []*lintprogram.Program {
 	t.Helper()
 	root := "/virtual-umd-cross-file"
@@ -950,9 +944,10 @@ func libDOMReplacementPrograms(t *testing.T, files map[string]string) []*lintpro
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
-	boundProg, err := lintprogram.NewFromBoundSources(cp, cp.SourceFiles())
-	if err != nil {
-		t.Fatalf("NewFromBoundSources: %v", err)
-	}
-	return []*lintprogram.Program{lintprogram.NewFromCompiler(cp), boundProg}
+	prog := lintprogram.NewFromCompiler(cp)
+	chk, done := prog.TypeCheckerForFileExclusive(context.Background(), prog.GetSourceFile(root+"/index.ts"))
+	defer done()
+	// Also verify reusing an already-held checker does not deadlock.
+	_ = DefaultLibraryTypeGlobalsFor(lintprogram.NewFromCompiler(cp), chk)
+	return []*lintprogram.Program{prog}
 }
