@@ -143,14 +143,6 @@ func isPureSafeSender(node *ast.Node) bool {
 	}
 }
 
-func unwrapNonJSDocObjectLiteral(node *ast.Node) *ast.Node {
-	node = skipParensAndConstAssertions(node)
-	if node == nil || node.Kind != ast.KindObjectLiteralExpression {
-		return nil
-	}
-	return node
-}
-
 func hasSpreadAssignment(obj *ast.Node) bool {
 	props := obj.AsObjectLiteralExpression().Properties
 	if props == nil {
@@ -164,97 +156,17 @@ func hasSpreadAssignment(obj *ast.Node) bool {
 	return false
 }
 
-// isPureLiteralObject reports whether node is a (possibly parenthesized or
-// const-asserted) object literal whose properties are all non-computed,
-// unannotated PropertyAssignments with pure safe leaf or recursively
-// pure-literal-object initializers. The second return value reports whether
-// any property initializer is itself a nested object literal.
-//
-// Only use this for VariableDeclaration, non-static PropertyDeclaration, and
-// ExportAssignment owners, resolving any explicit or JSDoc `.Type()` annotation
-// on the owner directly so `typeof` type queries retain their side effects.
-func isPureLiteralObject(node *ast.Node) (ok bool, hasNested bool) {
-	node = unwrapNonJSDocObjectLiteral(node)
-	if node == nil {
-		return false, false
+// isSafeNonDestructuringSender reports whether node can be skipped in a
+// non-destructuring sender position. Pure scalar senders and non-spread object
+// literals (including `as const` wrappers) can never evaluate to `any` or a
+// TypeReference; inner properties and context-sensitive methods are checked by
+// the ObjectLiteralExpression listener.
+func isSafeNonDestructuringSender(node *ast.Node) bool {
+	if isPureSafeSender(node) {
+		return true
 	}
-	props := node.AsObjectLiteralExpression().Properties
-	if props == nil {
-		return true, false
-	}
-	for _, prop := range props.Nodes {
-		if !ast.IsPropertyAssignment(prop) || prop.Type() != nil || ast.IsComputedPropertyName(prop.Name()) {
-			return false, false
-		}
-		init := prop.Initializer()
-		if isPureSafeSender(init) {
-			continue
-		}
-		if nestedOK, _ := isPureLiteralObject(init); nestedOK {
-			hasNested = true
-			continue
-		}
-		return false, false
-	}
-	return true, hasNested
-}
-
-func markPureLiteralObjects(node *ast.Node, marked *map[*ast.Node]struct{}) {
-	node = unwrapNonJSDocObjectLiteral(node)
-	if node == nil {
-		return
-	}
-	if *marked == nil {
-		*marked = make(map[*ast.Node]struct{})
-	}
-	(*marked)[node] = struct{}{}
-	props := node.AsObjectLiteralExpression().Properties
-	if props == nil {
-		return
-	}
-	for _, prop := range props.Nodes {
-		if ast.IsPropertyAssignment(prop) {
-			markPureLiteralObjects(prop.Initializer(), marked)
-		}
-	}
-}
-
-// markNestedCheckedObjectLiterals records every descendant non-spread
-// ObjectLiteralExpression already checked by Checker.checkObjectLiteral(node).
-// Because Checker.GetTypeAtLocation does not cache checkObjectLiteral results,
-// skipping redundant queries on already-checked non-spread nested object
-// literals avoids O(depth^2) re-checking while preserving contextual typing
-// and all inner property, spread, and JSDoc diagnostics.
-func markNestedCheckedObjectLiterals(node *ast.Node, checked *map[*ast.Node]struct{}) {
-	node = unwrapNonJSDocObjectLiteral(node)
-	if node == nil {
-		return
-	}
-	props := node.AsObjectLiteralExpression().Properties
-	if props == nil {
-		return
-	}
-	for _, prop := range props.Nodes {
-		if !ast.IsPropertyAssignment(prop) || prop.Type() != nil {
-			continue
-		}
-		child := unwrapNonJSDocObjectLiteral(prop.Initializer())
-		if child == nil {
-			continue
-		}
-		if hasSpreadAssignment(child) {
-			markNestedCheckedObjectLiterals(child, checked)
-			continue
-		}
-		if *checked == nil {
-			*checked = make(map[*ast.Node]struct{})
-		}
-		if _, exists := (*checked)[child]; exists {
-			continue
-		}
-		(*checked)[child] = struct{}{}
-		markNestedCheckedObjectLiterals(child, checked)
-	}
+	obj := skipParensAndConstAssertions(node)
+	return obj != nil && obj.Kind == ast.KindObjectLiteralExpression && !hasSpreadAssignment(obj)
 }
 
 // isSideEffectFreeFunction reports whether node is a (possibly parenthesized)
@@ -291,12 +203,12 @@ func isSideEffectFreeFunction(node *ast.Node) bool {
 	return true
 }
 
-// enclosingContextSensitiveFunction returns the enclosing function expression,
-// arrow function, or object literal method when node is an unannotated
-// parameter or binding element. Querying that function runs
-// contextuallyCheckFunctionExpressionOrObjectLiteralMethod so parameter and
-// binding-element types are assigned via assignBindingElementTypes instead of
-// being lazily widened by direct GetTypeAtLocation on a binding identifier.
+// enclosingContextSensitiveFunction returns the enclosing function expression
+// or arrow function when node is an unannotated parameter or binding element.
+// Querying that function runs contextuallyCheckFunctionExpressionOrObjectLiteralMethod
+// so parameter and binding-element types are assigned via assignBindingElementTypes
+// instead of being lazily widened by direct GetTypeAtLocation on a binding identifier.
+// (Object literal methods are handled once per container in KindObjectLiteralExpression.)
 func enclosingContextSensitiveFunction(node *ast.Node) *ast.Node {
 	decl := node
 	if ast.IsBindingElement(decl) {
@@ -306,7 +218,7 @@ func enclosingContextSensitiveFunction(node *ast.Node) *ast.Node {
 		return nil
 	}
 	fn := decl.Parent
-	if fn != nil && (ast.IsFunctionExpressionOrArrowFunction(fn) || ast.IsObjectLiteralMethod(fn)) {
+	if fn != nil && ast.IsFunctionExpressionOrArrowFunction(fn) {
 		return fn
 	}
 	return nil
@@ -1065,27 +977,16 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		// those rare literal-pattern nodes up front so the hot object/array
 		// expression listeners avoid walking parent chains for every literal.
 		var assignmentPatternLiterals map[*ast.Node]struct{}
-		var skippedPureObjectLiterals map[*ast.Node]struct{}
-		var checkedObjectLiterals map[*ast.Node]struct{}
-		var checkedMethodContainers map[*ast.Node]struct{}
-
-		querySenderType := func(expr *ast.Node) *checker.Type {
-			senderType := typeResolver.typeAtLocation(expr)
-			if expr != nil {
-				markNestedCheckedObjectLiterals(expr, &checkedObjectLiterals)
-			}
-			return senderType
-		}
 
 		checkAssignmentFull := func(id *ast.Node, init *ast.Node, node *ast.Node) {
 			if id == nil || init == nil {
 				return
 			}
 			isDestructuring := isDestructuringPattern(id)
-			if !isDestructuring && isPureSafeSender(init) {
+			if !isDestructuring && isSafeNonDestructuringSender(init) {
 				return
 			}
-			senderType := querySenderType(init)
+			senderType := typeResolver.typeAtLocation(init)
 			didReport := checkAssignment(
 				id,
 				init,
@@ -1109,61 +1010,23 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			if id == nil || init == nil {
 				return
 			}
-			// Querying the enclosing context-sensitive function (or its owning
-			// object literal for methods, since GetTypeAtLocation on a
-			// MethodDeclaration bypasses checkObjectLiteralMethod) triggers
-			// assignParameterType / assignBindingElementTypes so fresh default
-			// literals are not prematurely widened before the body runs.
+			// Querying the enclosing context-sensitive function expression or
+			// arrow function triggers assignParameterType / assignBindingElementTypes
+			// so fresh default literals are not prematurely widened before the body runs.
 			if fn := enclosingContextSensitiveFunction(node); fn != nil {
-				if ast.IsObjectLiteralMethod(fn) {
-					container := fn.Parent
-					_, alreadyChecked := checkedObjectLiterals[container]
-					if !alreadyChecked {
-						_, alreadyChecked = checkedMethodContainers[container]
-					}
-					if !alreadyChecked {
-						querySenderType(container)
-						if checkedMethodContainers == nil {
-							checkedMethodContainers = make(map[*ast.Node]struct{})
-						}
-						checkedMethodContainers[container] = struct{}{}
-					}
-				} else {
-					ctx.TypeChecker.GetTypeAtLocation(fn)
-				}
+				ctx.TypeChecker.GetTypeAtLocation(fn)
 			}
 			checkAssignmentFull(id, init, node)
 		}
 
-		trySkipPureLiteralObject := func(obj *ast.Node, typeOwner *ast.Node) bool {
-			ok, hasNested := isPureLiteralObject(obj)
-			if !ok {
-				return false
-			}
-			// Preserve side effects from resolving the owner's type annotation
-			// (e.g. `ReturnType<typeof fn>` or JSDoc `@type`, which tsgo
-			// reparses onto `.Type()`) without walking every pure literal
-			// property in `checkObjectLiteral`.
-			if typeNode := typeOwner.Type(); typeNode != nil {
-				checker.Checker_getTypeFromTypeNode(ctx.TypeChecker, typeNode)
-			}
-			if hasNested {
-				markPureLiteralObjects(obj, &skippedPureObjectLiterals)
-			}
-			return true
-		}
-
 		canSkipDeclarationInitializer := func(init *ast.Node, decl *ast.Node) bool {
-			if isPureSafeSender(init) {
+			if isSafeNonDestructuringSender(init) {
 				return true
 			}
-			if decl.Kind == ast.KindPropertyDeclaration && ast.IsStatic(decl) {
-				return false
-			}
-			if decl.Type() == nil && !ast.IsInJSFile(init) && isSideEffectFreeFunction(init) {
-				return true
-			}
-			return trySkipPureLiteralObject(init, decl)
+			return decl.Type() == nil &&
+				!ast.IsInJSFile(init) &&
+				(decl.Kind != ast.KindPropertyDeclaration || !ast.IsStatic(decl)) &&
+				isSideEffectFreeFunction(init)
 		}
 
 		return rule.RuleListeners{
@@ -1178,7 +1041,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					initializer,
 					node,
 					getComparisonType(node),
-					querySenderType(initializer),
+					typeResolver.typeAtLocation(initializer),
 				)
 			},
 
@@ -1220,7 +1083,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				if !isDestructuring && canSkipDeclarationInitializer(init, node) {
 					return
 				}
-				senderType := querySenderType(init)
+				senderType := typeResolver.typeAtLocation(init)
 				didReport := checkAssignment(
 					id,
 					init,
@@ -1244,60 +1107,48 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						return
 					}
 				}
-				if skippedPureObjectLiterals != nil {
-					if _, marked := skippedPureObjectLiterals[node]; marked {
-						return
-					}
-				}
-				parent := node.Parent
-				for parent != nil && (parent.Kind == ast.KindParenthesizedExpression || ast.IsConstAssertion(parent)) {
-					parent = parent.Parent
-				}
-				if parent != nil && parent.Kind == ast.KindExportAssignment {
-					if trySkipPureLiteralObject(node, parent) {
-						return
-					}
-					if parent.Type() != nil {
-						querySenderType(node)
-					}
-				}
-				for _, node := range node.AsObjectLiteralExpression().Properties.Nodes {
+				checkedContextForMethods := false
+				for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
 					var init *ast.Node
-					if ast.IsPropertyAssignment(node) {
-						init = node.Initializer()
-					} else if ast.IsShorthandPropertyAssignment(node) {
-						assignment := node.AsShorthandPropertyAssignment()
+					if ast.IsPropertyAssignment(prop) {
+						init = prop.Initializer()
+					} else if ast.IsShorthandPropertyAssignment(prop) {
+						assignment := prop.AsShorthandPropertyAssignment()
 						if assignment.ObjectAssignmentInitializer != nil {
 							// Assignment patterns are handled by the shorthand listener.
 							continue
 						}
 						init = assignment.Name()
-					} else if node.Kind == ast.KindGetAccessor || node.Kind == ast.KindSetAccessor || node.Kind == ast.KindMethodDeclaration {
+					} else if prop.Kind == ast.KindGetAccessor || prop.Kind == ast.KindSetAccessor || prop.Kind == ast.KindMethodDeclaration {
+						// GetTypeAtLocation on a MethodDeclaration bypasses
+						// checkObjectLiteralMethod. When a method has context-sensitive
+						// parameters inside a contextually typed object literal, check
+						// the containing object once so contextual parameter types are
+						// assigned before visiting the method body.
+						if prop.Kind == ast.KindMethodDeclaration && !checkedContextForMethods && ast.HasContextSensitiveParameters(prop) {
+							checkedContextForMethods = true
+							if checker.Checker_getContextualType(ctx.TypeChecker, node, checker.ContextFlagsNone) != nil {
+								typeResolver.typeAtLocation(node)
+							}
+						}
 						// ESTree represents object accessors and methods as Property nodes
 						// whose value is the function expression itself.
-						init = node
+						init = prop
 					} else {
 						continue
 					}
 
-					if init == nil || (node.Type() == nil && isPureSafeSender(init)) {
+					if init == nil || isSafeNonDestructuringSender(init) {
 						continue
-					}
-					if checkedObjectLiterals != nil {
-						if obj := unwrapNonJSDocObjectLiteral(init); obj != nil {
-							if _, checked := checkedObjectLiterals[obj]; checked {
-								continue
-							}
-						}
 					}
 					init = ast.SkipParentheses(init)
 
 					checkAssignment(
-						node.Name(),
+						prop.Name(),
 						init,
-						node,
+						prop,
 						comparisonTypeContextual,
-						querySenderType(init),
+						typeResolver.typeAtLocation(init),
 					)
 				}
 			},
@@ -1314,10 +1165,10 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					}
 
 					expr := node.Expression()
-					if isPureSafeSender(expr) {
+					if isSafeNonDestructuringSender(expr) {
 						continue
 					}
-					restType := querySenderType(expr)
+					restType := typeResolver.typeAtLocation(expr)
 					if utils.IsTypeAnyType(restType) || utils.IsTypeAnyArrayType(restType, ctx.TypeChecker) {
 						ctx.ReportNode(node, buildUnsafeArraySpreadMessage(restType))
 					}
@@ -1331,7 +1182,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				}
 
 				expr := init.AsJsxExpression().Expression
-				if expr == nil || isPureSafeSender(expr) {
+				if expr == nil || isSafeNonDestructuringSender(expr) {
 					return
 				}
 
@@ -1340,7 +1191,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					expr,
 					expr,
 					comparisonTypeContextual,
-					querySenderType(expr),
+					typeResolver.typeAtLocation(expr),
 				)
 			},
 		}

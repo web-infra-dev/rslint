@@ -632,6 +632,25 @@ takeObj({
     return id;
   },
 });`,
+		// Discriminated union contextual typing on object literal arrow property and method.
+		`type Action =
+  | { kind: "a"; handle: (p: { ad: { id: string } }) => void; run(p: { ad: { id: string } }): void }
+  | { kind: "b"; handle: (p: { other: number }) => void; run(p: { other: number }): void };
+export const act: Action = {
+  kind: "a",
+  handle: ({ ad = {} }) => ({ id: ad.id }),
+  run({ ad = {} }) {
+    return { id: ad.id };
+  },
+};`,
+		// Contextual static class property object literal method.
+		`export const C: { x: { f(p: { ad: { id: string } }): void } } = class {
+  static x = {
+    f({ ad = {} }) {
+      return { id: ad.id };
+    },
+  };
+};`,
 	}
 
 	var validCases []rule_tester.ValidTestCase
@@ -658,6 +677,22 @@ export const el = <Comp style={{ color: 'red' }} onClick={({ ad = {} }) => ({ id
 			TSConfig: tsconfig,
 		})
 	}
+	// Contextual ThisType<T> requires noImplicitThis (strict mode).
+	validCases = append(validCases,
+		rule_tester.ValidTestCase{
+			Code: `declare function define<D, M>(opts: { data: D; methods: M & ThisType<D & M> }): void;
+define({
+  data: { count: 1 },
+  methods: {
+    inc() {
+      const c = this.count;
+      return c;
+    },
+  },
+});`,
+			TSConfig: "tsconfig.json",
+		},
+	)
 	// JSDoc @type contextual typing on arrow function and default export in JS files must not be skipped.
 	validCases = append(validCases,
 		rule_tester.ValidTestCase{
@@ -714,6 +749,12 @@ function build(input) {
 		},
 		rule_tester.ValidTestCase{
 			Code: `export const messages = { save: "Save", cancel: "Cancel" };
+export const routes = {
+  home: "/",
+  normalize(path = "/") {
+    return path;
+  },
+};
 /** @type {Record<string, string>} */
 export default { ok: "OK", save: "Save" };`,
 			FileName: "plain-js-catalog.js",
@@ -741,6 +782,12 @@ function label(input) {
 			Code: `export const f: (p: unknown) => void = ({ a }) => {
   const x = a;
   return x;
+};
+export const o: { f(p: unknown): void } = {
+  f({ a }) {
+    const x = a;
+    return x;
+  },
 };`,
 			TSConfig: tsconfig,
 			Errors: []rule_tester.InvalidTestCaseError{
@@ -748,6 +795,11 @@ function label(input) {
 					MessageId: "anyAssignment",
 					Message:   "Unsafe assignment of an `any` value.",
 					Line:      2,
+				},
+				{
+					MessageId: "anyAssignment",
+					Message:   "Unsafe assignment of an `any` value.",
+					Line:      7,
 				},
 			},
 		})
