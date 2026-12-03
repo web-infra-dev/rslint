@@ -313,7 +313,7 @@ const y = /** @type {any} */ (void 0);
 				{MessageId: "anyAssignment", Line: 16},
 			},
 		},
-		// `void` inside a pure literal object must still inspect inner expressions.
+		// `void` inside a pure literal object (including default export) must still inspect inner expressions.
 		{
 			Code: `
 declare const anyVal: any;
@@ -321,9 +321,61 @@ const cfg = {
   a: void ({ x: anyVal }),
   b: { c: 1 },
 };
+export default {
+  a: 1,
+  b: {
+    c: 'ok',
+    d: void ({ y: anyVal }),
+  },
+};
       `,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 11},
+			},
+		},
+		// Checked nested object literals must still report inner `any`, nested spread `any`,
+		// and JSDoc casts/satisfies inside deep object trees.
+		{
+			Code: `
+declare const anyVal: any;
+export const a = {
+  outer: {
+    ...anyVal,
+    inner: {
+      bad: anyVal,
+    },
+  },
+};
+export default {
+  l1: {
+    l2: {
+      bad: anyVal,
+    },
+  },
+};
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 7},
+				{MessageId: "anyAssignment", Line: 14},
+			},
+		},
+		{
+			Code: `
+export default {
+  a: {
+    b: /** @type {any} */ ({ c: 1 }),
+    /** @satisfies {MissingType} */
+    d: { e: 2 },
+  },
+};
+      `,
+			FileName: "jsdoc-export-default-nested.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 6},
 			},
 		},
 		// Side-effect-free functions must still inspect unsafe assignments inside their body,
@@ -459,6 +511,26 @@ export class Holder {
   nested = { a: 1, b: { c: 'ok' } };
   fn = (x: number) => x + 1;
 }`,
+		// Deeply nested default exports (pure and `satisfies`-typed) and deeply nested contextual methods.
+		`export default ({
+  a: { b: { c: 1 } },
+  d: { e: { f: 'ok' } },
+});`,
+		`type Cfg = { a: { f: (p: { ad: { id: string } }) => void } };
+export default {
+  a: {
+    f: ({ ad = {} }) => ({ id: ad.id }),
+  },
+} satisfies Cfg;`,
+		`export const deepObj: { a: { b: { f(p: { ad: { id: string } }): void } } } = {
+  a: {
+    b: {
+      f({ ad = {} }) {
+        return { id: ad.id };
+      },
+    },
+  },
+};`,
 	}
 
 	var validCases []rule_tester.ValidTestCase
@@ -485,15 +557,29 @@ export const el = <Comp style={{ color: 'red' }} onClick={({ ad = {} }) => ({ id
 			TSConfig: tsconfig,
 		})
 	}
-	// JSDoc @type contextual typing on arrow function in a JS file must not be skipped.
-	validCases = append(validCases, rule_tester.ValidTestCase{
-		Code: `/** @type {(props: { ad: { id: string } }) => void} */
+	// JSDoc @type contextual typing on arrow function and default export in JS files must not be skipped.
+	validCases = append(validCases,
+		rule_tester.ValidTestCase{
+			Code: `/** @type {(props: { ad: { id: string } }) => void} */
 export const preview = ({ ad = {} }) => ({
   id: ad.id,
 });`,
-		FileName: "jsdoc-contextual-arrow.js",
-		TSConfig: "tsconfig.allowJs.json",
-	})
+			FileName: "jsdoc-contextual-arrow.js",
+			TSConfig: "tsconfig.allowJs.json",
+		},
+		rule_tester.ValidTestCase{
+			Code: `/** @type {{ a: { f(p: { ad: { id: string } }): void } }} */
+export default {
+  a: {
+    f({ ad = {} }) {
+      return { id: ad.id };
+    },
+  },
+};`,
+			FileName: "jsdoc-contextual-export-default.js",
+			TSConfig: "tsconfig.allowJs.json",
+		},
+	)
 
 	var invalidCases []rule_tester.InvalidTestCase
 	for _, tsconfig := range []string{"tsconfig.unstrict.json", "tsconfig.json"} {

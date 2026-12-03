@@ -134,26 +134,47 @@ func isPureSafeSender(node *ast.Node) bool {
 	}
 }
 
+func unwrapNonJSDocObjectLiteral(node *ast.Node) *ast.Node {
+	if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+		return nil
+	}
+	if node.Kind == ast.KindParenthesizedExpression {
+		node = ast.SkipParentheses(node)
+		if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+			return nil
+		}
+	}
+	if node.Kind != ast.KindObjectLiteralExpression {
+		return nil
+	}
+	return node
+}
+
+func hasSpreadAssignment(obj *ast.Node) bool {
+	props := obj.AsObjectLiteralExpression().Properties
+	if props == nil {
+		return false
+	}
+	for _, prop := range props.Nodes {
+		if prop.Kind == ast.KindSpreadAssignment {
+			return true
+		}
+	}
+	return false
+}
+
 // isPureLiteralObject reports whether node is a (possibly parenthesized) object
 // literal whose properties are all non-computed PropertyAssignments with pure
 // safe leaf or recursively pure-literal-object initializers. The second return
 // value reports whether any property initializer is itself a nested object
 // literal.
 //
-// Only use this in declaration initializers whose contextual type lookup cannot
-// trigger expression/call checking (non-destructuring VariableDeclaration and
-// non-static PropertyDeclaration).
+// Only use this where contextual type lookup cannot trigger expression/call
+// checking (non-destructuring VariableDeclaration, non-static
+// PropertyDeclaration, and non-JS ExportAssignment).
 func isPureLiteralObject(node *ast.Node) (ok bool, hasNested bool) {
-	if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
-		return false, false
-	}
-	if node.Kind == ast.KindParenthesizedExpression {
-		node = ast.SkipParentheses(node)
-		if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
-			return false, false
-		}
-	}
-	if node.Kind != ast.KindObjectLiteralExpression {
+	node = unwrapNonJSDocObjectLiteral(node)
+	if node == nil {
 		return false, false
 	}
 	props := node.AsObjectLiteralExpression().Properties
@@ -178,13 +199,8 @@ func isPureLiteralObject(node *ast.Node) (ok bool, hasNested bool) {
 }
 
 func markPureLiteralObjects(node *ast.Node, marked *map[*ast.Node]struct{}) {
+	node = unwrapNonJSDocObjectLiteral(node)
 	if node == nil {
-		return
-	}
-	if node.Kind == ast.KindParenthesizedExpression {
-		node = ast.SkipParentheses(node)
-	}
-	if node == nil || node.Kind != ast.KindObjectLiteralExpression {
 		return
 	}
 	if *marked == nil {
@@ -199,6 +215,44 @@ func markPureLiteralObjects(node *ast.Node, marked *map[*ast.Node]struct{}) {
 		if ast.IsPropertyAssignment(prop) {
 			markPureLiteralObjects(prop.Initializer(), marked)
 		}
+	}
+}
+
+// markNestedCheckedObjectLiterals records every descendant non-spread
+// ObjectLiteralExpression already checked by Checker.checkObjectLiteral(node).
+// Because Checker.GetTypeAtLocation does not cache checkObjectLiteral results,
+// skipping redundant queries on already-checked non-spread nested object
+// literals avoids O(depth^2) re-checking while preserving contextual typing
+// and all inner property, spread, and JSDoc diagnostics.
+func markNestedCheckedObjectLiterals(node *ast.Node, checked *map[*ast.Node]struct{}) {
+	node = unwrapNonJSDocObjectLiteral(node)
+	if node == nil {
+		return
+	}
+	props := node.AsObjectLiteralExpression().Properties
+	if props == nil {
+		return
+	}
+	for _, prop := range props.Nodes {
+		if !ast.IsPropertyAssignment(prop) {
+			continue
+		}
+		child := unwrapNonJSDocObjectLiteral(prop.Initializer())
+		if child == nil {
+			continue
+		}
+		if hasSpreadAssignment(child) {
+			markNestedCheckedObjectLiterals(child, checked)
+			continue
+		}
+		if *checked == nil {
+			*checked = make(map[*ast.Node]struct{})
+		}
+		if _, exists := (*checked)[child]; exists {
+			continue
+		}
+		(*checked)[child] = struct{}{}
+		markNestedCheckedObjectLiterals(child, checked)
 	}
 }
 
@@ -1013,6 +1067,23 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			return comparisonTypeNone
 		}
 
+		// The traversal normally keeps destructuring targets out of expression
+		// listeners. An AssignmentPattern inside an assignment target is the one
+		// exception: its left subtree is visited as ordinary syntax. Mark only
+		// those rare literal-pattern nodes up front so the hot object/array
+		// expression listeners avoid walking parent chains for every literal.
+		var assignmentPatternLiterals map[*ast.Node]struct{}
+		var skippedPureObjectLiterals map[*ast.Node]struct{}
+		var checkedObjectLiterals map[*ast.Node]struct{}
+
+		querySenderType := func(expr *ast.Node) *checker.Type {
+			senderType := typeResolver.typeAtLocation(expr)
+			if expr != nil {
+				markNestedCheckedObjectLiterals(expr, &checkedObjectLiterals)
+			}
+			return senderType
+		}
+
 		checkAssignmentFull := func(id *ast.Node, init *ast.Node, node *ast.Node) {
 			if id == nil || init == nil {
 				return
@@ -1021,7 +1092,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			if !isDestructuring && isPureSafeSender(init) {
 				return
 			}
-			senderType := typeResolver.typeAtLocation(init)
+			senderType := querySenderType(init)
 			didReport := checkAssignment(
 				id,
 				init,
@@ -1056,14 +1127,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			checkAssignmentFull(id, init, node)
 		}
 
-		// The traversal normally keeps destructuring targets out of expression
-		// listeners. An AssignmentPattern inside an assignment target is the one
-		// exception: its left subtree is visited as ordinary syntax. Mark only
-		// those rare literal-pattern nodes up front so the hot object/array
-		// expression listeners avoid walking parent chains for every literal.
-		var assignmentPatternLiterals map[*ast.Node]struct{}
-		var skippedPureObjectLiterals map[*ast.Node]struct{}
-
 		canSkipDeclarationInitializer := func(init *ast.Node, decl *ast.Node) bool {
 			if isPureSafeSender(init) || isSideEffectFreeFunction(init, decl) {
 				return true
@@ -1091,7 +1154,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					initializer,
 					node,
 					getComparisonType(node),
-					typeResolver.typeAtLocation(initializer),
+					querySenderType(initializer),
 				)
 			},
 
@@ -1133,7 +1196,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				if !isDestructuring && canSkipDeclarationInitializer(init, node) {
 					return
 				}
-				senderType := typeResolver.typeAtLocation(init)
+				senderType := querySenderType(init)
 				didReport := checkAssignment(
 					id,
 					init,
@@ -1162,6 +1225,14 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						return
 					}
 				}
+				if parent := ast.WalkUpParenthesizedExpressions(node.Parent); parent != nil && parent.Kind == ast.KindExportAssignment && !ast.IsInJSFile(node) {
+					if ok, hasNested := isPureLiteralObject(node); ok {
+						if hasNested {
+							markPureLiteralObjects(node, &skippedPureObjectLiterals)
+						}
+						return
+					}
+				}
 				for _, node := range node.AsObjectLiteralExpression().Properties.Nodes {
 					var init *ast.Node
 					if ast.IsPropertyAssignment(node) {
@@ -1185,13 +1256,18 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						continue
 					}
 					init = ast.SkipParentheses(init)
+					if checkedObjectLiterals != nil {
+						if _, checked := checkedObjectLiterals[init]; checked {
+							continue
+						}
+					}
 
 					checkAssignment(
 						node.Name(),
 						init,
 						node,
 						comparisonTypeContextual,
-						typeResolver.typeAtLocation(init),
+						querySenderType(init),
 					)
 				}
 			},
@@ -1211,7 +1287,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					if isPureSafeSender(expr) {
 						continue
 					}
-					restType := typeResolver.typeAtLocation(expr)
+					restType := querySenderType(expr)
 					if utils.IsTypeAnyType(restType) || utils.IsTypeAnyArrayType(restType, ctx.TypeChecker) {
 						ctx.ReportNode(node, buildUnsafeArraySpreadMessage(restType))
 					}
@@ -1234,7 +1310,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					expr,
 					expr,
 					comparisonTypeContextual,
-					typeResolver.typeAtLocation(expr),
+					querySenderType(expr),
 				)
 			},
 		}
