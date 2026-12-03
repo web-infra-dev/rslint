@@ -593,6 +593,45 @@ function build(input: { item: { id: string } }) {
 function build(input: { item: { id: string } }) {
   return (({ item = {} }) => ({ id: item.id }))(input);
 }`,
+		// Property typed with ReturnType<typeof fn> and standalone IIFE / callback destructuring defaults.
+		`export const defaults: { title: ReturnType<typeof label> } = { title: "" } as const;
+function label(input: { item: { id: string } }) {
+  return (({ item = {} }) => {
+    const id = item.id;
+    return id;
+  })(input);
+}`,
+		`export const defaults: { title: ReturnType<typeof label> } = { title: "" };
+function label(input: { item: { id: string } }) {
+  return (({ item = {} }) => {
+    const id = item.id;
+    return id;
+  })(input);
+}`,
+		`export function label(input: { item: { id: string } }) {
+  return (({ item = {} }) => {
+    const id = item.id;
+    return id;
+  })(input);
+}`,
+		`export function label(input: [{ id: string }]) {
+  return (([item = {}]) => {
+    const id = item.id;
+    return id;
+  })(input);
+}`,
+		`declare function take(cb: (p: { item: { id: string } }) => void): void;
+take(({ item = {} }) => {
+  const id = item.id;
+  return id;
+});`,
+		`declare function takeObj(o: { f(p: { item: { id: string } }): void }): void;
+takeObj({
+  f({ item = {} }) {
+    const id = item.id;
+    return id;
+  },
+});`,
 	}
 
 	var validCases []rule_tester.ValidTestCase
@@ -680,6 +719,19 @@ export default { ok: "OK", save: "Save" };`,
 			FileName: "plain-js-catalog.js",
 			TSConfig: "tsconfig.allowJs.json",
 		},
+		rule_tester.ValidTestCase{
+			Code: `/** @type {{ title: ReturnType<typeof label> }} */
+export default { title: "" };
+/** @param {{ item: { id: string } }} input */
+function label(input) {
+  return (({ item = {} }) => {
+    const id = item.id;
+    return id;
+  })(input);
+}`,
+			FileName: "jsdoc-export-default-prop-return-type-query.js",
+			TSConfig: "tsconfig.allowJs.json",
+		},
 	)
 
 	var invalidCases []rule_tester.InvalidTestCase
@@ -722,6 +774,32 @@ run((x = 2) => {
 					MessageId: "anyAssignment",
 					Message:   "Unsafe assignment of an error typed value.",
 					Line:      8,
+				},
+			},
+		})
+		// Truly missing property or unsafe default inside an IIFE must still report.
+		invalidCases = append(invalidCases, rule_tester.InvalidTestCase{
+			Code: `declare const anyVal: any;
+export function badProp(input: { item: { name: string } }) {
+  return (({ item = {} }) => {
+    const id = item.id;
+    return id;
+  })(input);
+}
+export function badDefault(input: { item: { id: string } }) {
+  return (({ item = anyVal }) => item)(input);
+}`,
+			TSConfig: tsconfig,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "anyAssignment",
+					Message:   "Unsafe assignment of an error typed value.",
+					Line:      4,
+				},
+				{
+					MessageId: "anyAssignment",
+					Message:   "Unsafe assignment of an `any` value.",
+					Line:      9,
 				},
 			},
 		})

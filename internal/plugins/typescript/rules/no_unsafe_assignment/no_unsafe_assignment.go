@@ -291,20 +291,25 @@ func isSideEffectFreeFunction(node *ast.Node) bool {
 	return true
 }
 
-// isContextSensitiveParameterOrBinding reports whether node is an unannotated
-// parameter or binding element inside a function expression, arrow function, or
-// object literal method, where contextual typing may populate parameter types
-// lazily when the receiver is queried.
-func isContextSensitiveParameterOrBinding(node *ast.Node) bool {
+// enclosingContextSensitiveFunction returns the enclosing function expression,
+// arrow function, or object literal method when node is an unannotated
+// parameter or binding element. Querying that function runs
+// contextuallyCheckFunctionExpressionOrObjectLiteralMethod so parameter and
+// binding-element types are assigned via assignBindingElementTypes instead of
+// being lazily widened by direct GetTypeAtLocation on a binding identifier.
+func enclosingContextSensitiveFunction(node *ast.Node) *ast.Node {
 	decl := node
 	if ast.IsBindingElement(decl) {
 		decl = ast.WalkUpBindingElementsAndPatterns(decl)
 	}
 	if decl == nil || !ast.IsParameterDeclaration(decl) || decl.Type() != nil {
-		return false
+		return nil
 	}
 	fn := decl.Parent
-	return fn != nil && (ast.IsFunctionExpressionOrArrowFunction(fn) || ast.IsObjectLiteralMethod(fn))
+	if fn != nil && (ast.IsFunctionExpressionOrArrowFunction(fn) || ast.IsObjectLiteralMethod(fn)) {
+		return fn
+	}
+	return nil
 }
 
 func isDestructuringPattern(node *ast.Node) bool {
@@ -1062,6 +1067,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		var assignmentPatternLiterals map[*ast.Node]struct{}
 		var skippedPureObjectLiterals map[*ast.Node]struct{}
 		var checkedObjectLiterals map[*ast.Node]struct{}
+		var checkedMethodContainers map[*ast.Node]struct{}
 
 		querySenderType := func(expr *ast.Node) *checker.Type {
 			senderType := typeResolver.typeAtLocation(expr)
@@ -1103,13 +1109,28 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			if id == nil || init == nil {
 				return
 			}
-			// Upstream checkAssignment always resolves the receiver. For an
-			// unannotated parameter or binding element inside a function
-			// expression, arrow function, or object literal method, querying
-			// the receiver triggers enclosing contextual typing so the checker
-			// caches the final parameter type before the body reads it.
-			if isContextSensitiveParameterOrBinding(node) {
-				ctx.TypeChecker.GetTypeAtLocation(id)
+			// Querying the enclosing context-sensitive function (or its owning
+			// object literal for methods, since GetTypeAtLocation on a
+			// MethodDeclaration bypasses checkObjectLiteralMethod) triggers
+			// assignParameterType / assignBindingElementTypes so fresh default
+			// literals are not prematurely widened before the body runs.
+			if fn := enclosingContextSensitiveFunction(node); fn != nil {
+				if ast.IsObjectLiteralMethod(fn) {
+					container := fn.Parent
+					_, alreadyChecked := checkedObjectLiterals[container]
+					if !alreadyChecked {
+						_, alreadyChecked = checkedMethodContainers[container]
+					}
+					if !alreadyChecked {
+						querySenderType(container)
+						if checkedMethodContainers == nil {
+							checkedMethodContainers = make(map[*ast.Node]struct{})
+						}
+						checkedMethodContainers[container] = struct{}{}
+					}
+				} else {
+					ctx.TypeChecker.GetTypeAtLocation(fn)
+				}
 			}
 			checkAssignmentFull(id, init, node)
 		}
