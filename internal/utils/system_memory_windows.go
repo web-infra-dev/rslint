@@ -53,9 +53,10 @@ func platformDynamicMemoryLimit() (uint64, bool, bool) {
 func platformDynamicMemoryLimitBytes() (uint64, bool) {
 	var limit uint64
 	found := false
-	// memoryStatusEx.totalPageFile reports the smaller of the system-wide commit
-	// limit and the current process's effective commit ceiling across all
-	// ancestor and immediate Job Objects (nested jobs included).
+	// memoryStatusEx.totalPageFile reports the commit limit from
+	// GlobalMemoryStatusEx; QueryInformationJobObject(0, ...) below adds any
+	// explicit limit on the immediate Job Object. Windows does not expose
+	// ancestor Job limits across nested Jobs without handles to outer Jobs.
 	if status, ok := queryMemoryStatusEx(); ok && status.totalPageFile > 0 {
 		limit = status.totalPageFile
 		found = true
