@@ -98,27 +98,41 @@ scope, so their top-level bindings can be marked by the comment.
 
 ## Differences from upstream
 
-- With `enableAutofixRemoval.imports`, removing an import named first in its
-  braces also removes the whitespace after its comma (`import { b } from 'm'`
-  rather than `import {  b } from 'm'`).
-- Without a tsconfig (`parserOptions.project: false` or a file outside every
-  project), the tsconfig's `jsxFactory` and `jsxFragmentFactory` are unknown.
-  Like typescript-eslint's default `jsxPragma`, the rule assumes `React`, but
-  when classic JSX in the file needs a factory that no `@jsx` / `@jsxFrag`
-  pragma names, unused value imports are offered as suggestions instead of
-  autofixes, so `--fix` cannot delete the real factory:
+- **Automatic `tsconfig.json` integration**: Rslint reads `jsx`, `jsxFactory`,
+  `jsxFragmentFactory`, `reactNamespace`, `lib`, `libReplacement`, and `noLib`
+  directly from your `tsconfig.json` (along with per-file `@jsx`, `@jsxFrag`,
+  and `@jsxRuntime` comments), so you do not need to duplicate them in ESLint
+  `parserOptions`. In classic and `preserve` JSX modes, factory imports are
+  preserved across nested scopes and even when declared after JSX usage. When no
+  `tsconfig.json` applies to a file, rslint falls back to TypeScript's default
+  `esnext` built-in types and `React` factory while still honoring per-file JSX
+  comments.
+- **Safer autofix when a JSX factory cannot be determined**: With
+  `enableAutofixRemoval.imports`, linting a JSX file without a `tsconfig.json`
+  and without `@jsx` / `@jsxFrag` comments for the JSX in the file still reports
+  unused value imports as usual, but offers their removal as a suggestion rather
+  than applying it with `--fix`. This prevents `--fix` from deleting a custom
+  factory configured only in `tsconfig.json` (for example, `"jsxFactory": "h"`).
+  `import type` declarations are still autofixed normally:
 
   ```tsx
   // tsconfig.json: { "compilerOptions": { "jsx": "react", "jsxFactory": "h" } }
-  import { h } from './factory.js'; // reported, not autofixed
+  import { h, type Props } from './factory.js'; // `Props` autofixed; `h` suggested only
   export const root = <div />;
   ```
 
-- With `enableAutofixRemoval.imports`, an import whose removal would alter a
-  line targeted by `// @ts-expect-error` / `// @ts-ignore` or delete the
-  directive itself is offered as a suggestion instead of an autofix, so `--fix`
-  does not introduce TS2578, expose a suppressed error, or shift `@ts-ignore`
-  onto a following statement.
+- **Preserving `// @ts-expect-error` and `// @ts-ignore` directives**: With
+  `enableAutofixRemoval.imports`, if removing an unused import or specifier
+  would delete a `// @ts-expect-error` / `// @ts-ignore` comment or change the
+  line it applies to, rslint offers the removal as a suggestion instead of an
+  autofix. This avoids breaking type-checking with an unused directive, exposing
+  a suppressed error, or shifting `@ts-ignore` onto the next statement.
+- **Safer and cleaner import removal edits**: Removing an unused namespace
+  binding from a combined default import (`import Used, * as Unused from 'm'`)
+  keeps the used default import (`import Used from 'm'`) instead of deleting the
+  entire declaration. Removing the first named specifier in braces also cleans
+  up the space after its comma (`import { Used } from 'm'` instead of
+  `import {  Used } from 'm'`).
 
 ## Original Documentation
 
