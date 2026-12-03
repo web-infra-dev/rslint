@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -106,6 +107,59 @@ void inheritedClassConstructor;
 	if got := ClassifyType(ctx, typeChecker.GetTypeAtLocation(xs), arrayOptions); got != TypeTarget {
 		t.Fatalf("ClassifyType(local Map extending Array) = %v, want %v", got, TypeTarget)
 	}
+}
+
+func TestClassifyTypeAnnotationIsTarget(t *testing.T) {
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "type-annotation-target.ts")
+	code := `
+type Num = number;
+declare const plainNumber: number;
+declare const literalNumber: 5;
+declare const aliasedNumber: Num;
+declare const mixedNumber: number | string;
+declare const nullableNumber: number | undefined;
+declare const plainString: string;
+`
+	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	assert.NilError(t, err)
+	sourceFile := program.GetSourceFile(filePath)
+	assert.Assert(t, sourceFile != nil)
+
+	ctx := rule.RuleContext{
+		SourceFile: sourceFile,
+		Refs:       rule.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, rule.RefStoreInit{}),
+	}
+	options := TypeClassifierOptions{
+		TargetTypeNames: utils.NewSetFromItems("number"),
+		IsTargetTypeAnnotation: func(node *ast.Node) bool {
+			return node.Kind == ast.KindNumberKeyword ||
+				(node.Kind == ast.KindLiteralType && ast.IsNumericLiteral(node.AsLiteralTypeNode().Literal))
+		},
+	}
+
+	annotations := make(map[string]*ast.Node)
+	var collect func(*ast.Node) bool
+	collect = func(node *ast.Node) bool {
+		if node != nil && ast.IsVariableDeclaration(node) && ast.IsIdentifier(node.Name()) {
+			annotations[node.Name().Text()] = node.Type()
+		}
+		return node.ForEachChild(collect)
+	}
+	collect(sourceFile.AsNode())
+
+	assert.Equal(t, ClassifyTypeAnnotation(ctx, annotations["plainNumber"], options), TypeTarget)
+	assert.Equal(t, ClassifyTypeAnnotation(ctx, annotations["literalNumber"], options), TypeTarget)
+	assert.Equal(t, ClassifyTypeAnnotation(ctx, annotations["aliasedNumber"], options), TypeTarget)
+	assert.Equal(t, ClassifyTypeAnnotation(ctx, annotations["mixedNumber"], options), TypeUnknown)
+	assert.Equal(t, ClassifyTypeAnnotation(ctx, annotations["nullableNumber"], options), TypeUnknown)
+	assert.Equal(t, ClassifyTypeAnnotation(ctx, annotations["plainString"], options), TypeNonTarget)
+
+	options.TreatMixedUnionAsNonTarget = true
+	assert.Equal(t, ClassifyTypeAnnotation(ctx, annotations["mixedNumber"], options), TypeNonTarget)
+	options.AllowNullishInMixedUnion = true
+	assert.Equal(t, ClassifyTypeAnnotation(ctx, annotations["nullableNumber"], options), TypeTarget)
 }
 
 func findReferenceIdentifier(t *testing.T, sourceFile *ast.SourceFile, name string) *ast.Node {

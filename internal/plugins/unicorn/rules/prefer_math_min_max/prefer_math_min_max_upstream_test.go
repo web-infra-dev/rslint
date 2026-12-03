@@ -3,17 +3,21 @@ package prefer_math_min_max_test
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_math_min_max"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil"
 )
 
-// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/test/prefer-math-min-max.js
-// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/docs/rules/prefer-math-min-max.md
-// Diagnostic ranges and suggestions use Unicorn 79.0.0 and ESLint 10.14.0.
+// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/test/prefer-math-min-max.js
+// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/docs/rules/prefer-math-min-max.md
+// Diagnostic ranges and suggestions use Unicorn 80.0.0 and ESLint 10.16.0.
 func TestPreferMathMinMaxUpstream(t *testing.T) {
 	// Repeated TypeScript cases use the Go tester's compiler program here.
-	// The JS mirror runs them with and without a project.
+	// Source-only TypeScript cases are tested separately below, and the JS
+	// mirror runs them with and without a project.
 	valid := []rule_tester.ValidTestCase{
 		// String initializers and parameter defaults
 		{FileName: "input.js", Code: `const value = "1"; value > 2 ? 2 : value;`},
@@ -52,7 +56,7 @@ func TestPreferMathMinMaxUpstream(t *testing.T) {
  * @param {bigint} second */
 function run(first, second) { const value = condition ? first : second; return value > 0 ? value : 0; }`},
 
-		// JSDoc in TypeScript syntax mode
+		// JSDoc in TypeScript mode
 		{FileName: "input.ts", Code: `/** @returns {bigint} */ function read() { return source; } const value = read(); value > 0 ? value : 0;`},
 		{FileName: "input.ts", Code: `/** @param {() => bigint} read */ function run(read) { const value = read(); return value > 0 ? value : 0; }`},
 		{FileName: "input.ts", Code: `/** @type {bigint} */ const value = source; const alias = value; alias < 0 ? alias : 0;`},
@@ -61,7 +65,7 @@ function run(first, second) { const value = condition ? first : second; return v
  * @param {bigint} second */
 function run(first, second) { const value = condition ? first : second; return value > 0 ? value : 0; }`},
 
-		// Native return type precedence in TypeScript syntax mode
+		// Native return type precedence in TypeScript mode
 		{FileName: "input.ts", Code: `/** @returns {number} */ function read(): bigint { return source; } const value = read(); value > 0 ? value : 0;`},
 
 		// JavaScript snapshots
@@ -96,7 +100,7 @@ const value = a > 0 ? 0 : a;`},
   return a > b ? a : b;
 }`},
 
-		// TypeScript snapshots
+		// TypeScript snapshots (known non-numbers and unknown operands)
 		{FileName: "input.ts", Code: `function foo(a, b) {
 	return (a as bigint) > b ? a : b;
 }`},
@@ -141,6 +145,111 @@ var value = foo > bar ? bar : foo;`},
 		{FileName: "input.ts", Code: `function foo(a, b) {
 	return (a as Foo) > b ? a : b;
 }`},
+		{FileName: "input.ts", Code: `function foo(a, b) {
+	return (a as number) > b ? a : b;
+}`},
+		{FileName: "input.ts", Code: `function foo(a, b) {
+	return (a as unknown as number) > b ? a : b;
+}`},
+		{FileName: "input.ts", Code: `var foo = 10;
+
+var value = foo > bar ? bar : foo;`},
+		{FileName: "input.ts", Code: `function foo(a, b) {
+	return (a as number) > b ? (a as number) : b;
+}`},
+		{FileName: "input.ts", Code: `function foo(a, b) {
+	return (<number>a) > b ? (<number>a) : b;
+}`},
+		{FileName: "input.ts", Code: `function foo(a, b) {
+	return a! > b ? a! : b;
+}`},
+		{FileName: "input.ts", Code: `function foo(a, b) {
+	return (a as Number) > b ? a : b;
+}`},
+
+		// Non-number expressions in JavaScript
+		{FileName: "input.js", Code: `const a = [f()] > 0 ? 0 : [f()];`},
+		{FileName: "input.js", Code: `const a = ({a: f()}) > 0 ? 0 : ({a: f()});`},
+		{FileName: "input.js", Code: "const a = `${x}` > 0 ? 0 : `${x}`;"},
+		{FileName: "input.js", Code: "const a = `1` > 0 ? 0 : `1`;"},
+		{FileName: "input.js", Code: `const a = [() => f()] > 0 ? 0 : [() => f()];`},
+
+		// Inferred callback parameters and non-number TypeScript types
+		{FileName: "input.ts", Code: `const bigIntMax = (...args: bigint[]) => args.reduce((previous, current) => current > previous ? current : previous, BigInt(Number.MIN_SAFE_INTEGER));`},
+		{FileName: "input.ts", Code: `function maximum(first: any, second: any) { return first > second ? first : second; }`},
+		{FileName: "input.ts", Code: `function maximum(first: unknown, second: unknown) { return first > second ? first : second; }`},
+		{FileName: "input.ts", Code: `function maximum(first, second) { return first > second ? first : second; }`},
+		{FileName: "input.ts", Code: `function maximum(value: number | undefined) { return value > 0 ? value : 0; }`},
+		{FileName: "input.ts", Code: `function maximum(value: Number) { return value > 0 ? value : 0; }`},
+
+		// JSDoc non-number annotations in JavaScript
+		{FileName: "input.js", Code: `/** @param {string} value */ function run(value) { return value > 0 ? value : 0; }`},
+		{FileName: "input.js", Code: `/** @param {boolean} value */ function run(value) { return value < 0 ? value : 0; }`},
+		{FileName: "input.js", Code: `/** @param {Date} value */ function run(value) { return value > 0 ? value : 0; }`},
+		{FileName: "input.js", Code: `/** @param {number | string} value */ function run(value) { return value > 0 ? value : 0; }`},
+
+		// Direct non-number literals, built-in conversions, and nullish operands
+		{FileName: "input.js", Code: `"10" > value ? "10" : value;`},
+		{FileName: "input.js", Code: "`10` < value ? `10` : value;"},
+		{FileName: "input.js", Code: `true > value ? true : value;`},
+		{FileName: "input.js", Code: `Boolean(input) > value ? Boolean(input) : value;`},
+		{FileName: "input.js", Code: `String(input) < value ? String(input) : value;`},
+		{FileName: "input.js", Code: `const values = []; values > value ? values : value;`},
+		{FileName: "input.js", Code: `[] < value ? [] : value;`},
+		{FileName: "input.js", Code: `null > value ? null : value;`},
+		{FileName: "input.js", Code: `undefined < value ? value : undefined;`},
+		{FileName: "input.js", Code: `void 0 > value ? void 0 : value;`},
+
+		// Object, function, class, regex, and new expressions
+		{FileName: "input.js", Code: `({}) > other ? ({}) : other;`},
+		{FileName: "input.js", Code: `const value = ({}); const alias = value; alias < other ? alias : other;`},
+		{FileName: "input.js", Code: `/pattern/ > other ? /pattern/ : other;`},
+		{FileName: "input.js", Code: `const value = /pattern/; const alias = value; alias < other ? alias : other;`},
+		{FileName: "input.js", Code: `(() => 1) > other ? (() => 1) : other;`},
+		{FileName: "input.js", Code: `const value = (() => 1); const alias = value; alias < other ? alias : other;`},
+		{FileName: "input.js", Code: `(function () {}) > other ? (function () {}) : other;`},
+		{FileName: "input.js", Code: `const value = (function () {}); const alias = value; alias < other ? alias : other;`},
+		{FileName: "input.js", Code: `(class {}) > other ? (class {}) : other;`},
+		{FileName: "input.js", Code: `const value = (class {}); const alias = value; alias < other ? alias : other;`},
+		{FileName: "input.js", Code: `new Number(1) > other ? new Number(1) : other;`},
+		{FileName: "input.js", Code: `const value = new Number(1); const alias = value; alias < other ? alias : other;`},
+		{FileName: "input.js", Code: `new CustomValue() > other ? new CustomValue() : other;`},
+		{FileName: "input.js", Code: `const value = new CustomValue(); const alias = value; alias < other ? alias : other;`},
+		{FileName: "input.js", Code: `null > other ? null : other;`},
+		{FileName: "input.js", Code: `const value = null; const alias = value; alias < other ? alias : other;`},
+		{FileName: "input.js", Code: `undefined > other ? undefined : other;`},
+		{FileName: "input.js", Code: `const value = undefined; const alias = value; alias < other ? alias : other;`},
+		{FileName: "input.js", Code: `void effect() > other ? void effect() : other;`},
+		{FileName: "input.js", Code: `const value = void effect(); const alias = value; alias < other ? alias : other;`},
+		{FileName: "input.js", Code: `const value = condition ? {} : 1; value > other ? value : other;`},
+		{FileName: "input.js", Code: `const value = (effect(), {}); value < other ? value : other;`},
+
+		// Defaults and mutable initializers
+		{FileName: "input.js", Code: `function minimum(value = []) { return value > 0 ? 0 : value; }`},
+		{FileName: "input.js", Code: `let value = []; value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `var value = []; value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `function minimum(value = {}) { return value > 0 ? 0 : value; }`},
+		{FileName: "input.js", Code: `let value = {}; value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `var value = {}; value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `function minimum(value = new Date()) { return value > 0 ? 0 : value; }`},
+		{FileName: "input.js", Code: `let value = new Date(); value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `var value = new Date(); value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `function minimum(value = String(input)) { return value > 0 ? 0 : value; }`},
+		{FileName: "input.js", Code: `let value = String(input); value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `var value = String(input); value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `function minimum(value = Boolean(input)) { return value > 0 ? 0 : value; }`},
+		{FileName: "input.js", Code: `let value = Boolean(input); value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `var value = Boolean(input); value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `function minimum(value = undefined) { return value > 0 ? 0 : value; }`},
+		{FileName: "input.js", Code: `let value = undefined; value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `var value = undefined; value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `function minimum(value = void effect()) { return value > 0 ? 0 : value; }`},
+		{FileName: "input.js", Code: `let value = void effect(); value > 0 ? 0 : value;`},
+		{FileName: "input.js", Code: `var value = void effect(); value > 0 ? 0 : value;`},
+
+		// Destructured non-number bindings in typed TypeScript
+		{FileName: "input.ts", Code: `const {value} = {value: "text"}; value > 0 ? value : 0;`},
+		{FileName: "input.ts", Code: `const [value] = [1n]; value > 0 ? value : 0;`},
 
 		// Documentation examples
 		{FileName: "input.js", Code: `Math.min(height, 50);`},
@@ -176,10 +285,10 @@ var value = foo > bar ? bar : foo;`},
 		// JSDoc with the JavaScript parser
 		minMaxCase("input.js", `/** @returns {number} */ function read() { return source; } const value = read(); value > 0 ? value : 0;`, "max", 1, 83, 1, 104, `/** @returns {number} */ function read() { return source; } const value = read(); Math.max(value, 0);`),
 
-		// JSDoc in TypeScript syntax mode
+		// JSDoc in TypeScript mode
 		minMaxCase("input.ts", `/** @returns {number} */ function read() { return source; } const value = read(); value > 0 ? value : 0;`, "max", 1, 83, 1, 104, `/** @returns {number} */ function read() { return source; } const value = read(); Math.max(value, 0);`),
 
-		// Native return type precedence in TypeScript syntax mode
+		// Native return type precedence in TypeScript mode
 		minMaxCase("input.ts", `/** @returns {bigint} */ function read(): number { return source; } const value = read(); value > 0 ? value : 0;`, "max", 1, 91, 1, 112, `/** @returns {bigint} */ function read(): number { return source; } const value = read(); Math.max(value, 0);`),
 
 		// NaN and signed zero
@@ -244,33 +353,6 @@ var value = foo > bar ? bar : foo;`},
 		minMaxCase("input.js", `const value = height > 50 ? 50 : height;`, "min", 1, 15, 1, 40, `const value = Math.min(height, 50);`),
 
 		// TypeScript snapshots
-		minMaxCase("input.ts", `function foo(a, b) {
-	return (a as number) > b ? a : b;
-}`, "max", 2, 9, 2, 34, `function foo(a, b) {
-	return Math.max(a as number, b);
-}`),
-		minMaxCase("input.ts", `function foo(a, b) {
-	return (a as number) > b ? a : b;
-}`, "max", 2, 9, 2, 34, `function foo(a, b) {
-	return Math.max(a as number, b);
-}`),
-		minMaxCase("input.ts", `function foo(a, b) {
-	return (a as unknown as number) > b ? a : b;
-}`, "max", 2, 9, 2, 45, `function foo(a, b) {
-	return Math.max(a as unknown as number, b);
-}`),
-		minMaxCase("input.ts", `var foo = 10;
-
-var value = foo > bar ? bar : foo;`, "min", 3, 13, 3, 34, `var foo = 10;
-
-var value = Math.min(foo, bar);`),
-		minMaxCase("input.ts", `var foo = 10;
-var bar = 20;
-
-var value = foo > bar ? bar : foo;`, "min", 4, 13, 4, 34, `var foo = 10;
-var bar = 20;
-
-var value = Math.min(foo, bar);`),
 		minMaxCase("input.ts", `var foo: number;
 var bar: number;
 
@@ -278,40 +360,69 @@ var value = foo > bar ? bar : foo;`, "min", 4, 13, 4, 34, `var foo: number;
 var bar: number;
 
 var value = Math.min(foo, bar);`),
-		minMaxCase("input.ts", `function foo(a, b) {
-	return (a as number) > b ? (a as number) : b;
-}`, "max", 2, 9, 2, 46, `function foo(a, b) {
-	return Math.max(a as number, b);
-}`),
-		minMaxCase("input.ts", `function foo(a, b) {
-	return (<number>a) > b ? (<number>a) : b;
-}`, "max", 2, 9, 2, 42, `function foo(a, b) {
-	return Math.max(<number>a, b);
-}`),
-		minMaxCase("input.ts", `function foo(a, b) {
-	return a! > b ? a! : b;
-}`, "max", 2, 9, 2, 24, `function foo(a, b) {
-	return Math.max(a!, b);
-}`),
-		minMaxCase("input.ts", `function foo(a, b) {
-	return (a as Number) > b ? a : b;
-}`, "max", 2, 9, 2, 34, `function foo(a, b) {
-	return Math.max(a as Number, b);
-}`),
+		minMaxCase("input.ts", `function minimum(value, limit: number) { return (value as number) < limit ? value : limit; }`, "min", 1, 49, 1, 90,
+			`function minimum(value, limit: number) { return Math.min(value as number, limit); }`),
+		minMaxCase("input.ts", `function minimum(value, limit: number) { return (<number>value) < limit ? value : limit; }`, "min", 1, 49, 1, 88,
+			`function minimum(value, limit: number) { return Math.min(<number>value, limit); }`),
+		minMaxCase("input.ts", `function minimum(value: number, limit: number) { return value! < limit ? value! : limit; }`, "min", 1, 57, 1, 88,
+			`function minimum(value: number, limit: number) { return Math.min(value!, limit); }`),
+		minMaxCase("input.ts", `function minimum(value: number, limit: number) { return (value satisfies number) < limit ? (value satisfies number) : limit; }`, "min", 1, 57, 1, 124,
+			`function minimum(value: number, limit: number) { return Math.min(value satisfies number, limit); }`),
 
 		// Repeated evaluation of operands
 		minMaxCase("input.js", `const a = f() > 0 ? f() : 0;`, "max", 1, 11, 1, 28, ""),
+		minMaxCase("input.js", `const a = values[index()] > 0 ? values[index()] : 0;`, "max", 1, 11, 1, 52, ""),
+		minMaxCase("input.js", `const a = object?.read() > 0 ? object?.read() : 0;`, "max", 1, 11, 1, 50, ""),
 		minMaxCase("input.js", `const a = (x++, y) > 0 ? 0 : (x++, y);`, "min", 1, 11, 1, 38, ""),
 		minMaxCase("input.js", `const a = (x = 1, y) > 0 ? 0 : (x = 1, y);`, "min", 1, 11, 1, 42, ""),
 		minMaxCase("input.js", `const a = (x || f()) > 0 ? 0 : (x || f());`, "min", 1, 11, 1, 42, ""),
 		minMaxCase("input.js", `const a = (x ? f() : g()) > 0 ? 0 : (x ? f() : g());`, "min", 1, 11, 1, 52, ""),
-		minMaxCase("input.js", `const a = [f()] > 0 ? 0 : [f()];`, "min", 1, 11, 1, 32, ""),
-		minMaxCase("input.js", `const a = ({a: f()}) > 0 ? 0 : ({a: f()});`, "min", 1, 11, 1, 42, ""),
 		minMaxCase("input.js", `const a = (x, y) > 0 ? 0 : (x, y);`, "min", 1, 11, 1, 34, `const a = Math.min((x, y), 0);`),
-		minMaxCase("input.js", "const a = `${x}` > 0 ? 0 : `${x}`;", "min", 1, 11, 1, 34, ""),
-		minMaxCase("input.js", "const a = `1` > 0 ? 0 : `1`;", "min", 1, 11, 1, 28, "const a = Math.min(`1`, 0);"),
-		minMaxCase("input.js", `const a = [() => f()] > 0 ? 0 : [() => f()];`, "min", 1, 11, 1, 44, `const a = Math.min([() => f()], 0);`),
+		minMaxCase("input.js", `const a = values[index] > 0 ? values[index] : 0;`, "max", 1, 11, 1, 48, `const a = Math.max(values[index], 0);`),
 		minMaxCase("input.js", `import foo from "foo"; const a = foo > 0 ? 0 : foo;`, "min", 1, 34, 1, 51, `import foo from "foo"; const a = Math.min(foo, 0);`),
+
+		// Typed TypeScript and JavaScript filename-based mode
+		minMaxCase("input.ts", `function maximum(first: number, second: number) { return first > second ? first : second; }`, "max", 1, 58, 1, 89,
+			`function maximum(first: number, second: number) { return Math.max(first, second); }`),
+		minMaxCase("input.js", `function maximum(first, second) { return first > second ? first : second; }`, "max", 1, 42, 1, 73,
+			`function maximum(first, second) { return Math.max(first, second); }`),
+		minMaxCase("input.ts", `const value = 1; value > 0 ? value : 0;`, "max", 1, 18, 1, 39, `const value = 1; Math.max(value, 0);`),
+		minMaxCase("input.tsx", `const value = 1; value > 0 ? value : 0;`, "max", 1, 18, 1, 39, `const value = 1; Math.max(value, 0);`),
+		minMaxCase("input.mts", `const value = 1; value > 0 ? value : 0;`, "max", 1, 18, 1, 39, `const value = 1; Math.max(value, 0);`),
+		minMaxCase("input.cts", `const value = 1; value > 0 ? value : 0;`, "max", 1, 18, 1, 39, `const value = 1; Math.max(value, 0);`),
+		minMaxCase("input.ts", `function maximum(...values: number[]) { return values.reduce((first, second) => first > second ? first : second); }`, "max", 1, 81, 1, 112,
+			`function maximum(...values: number[]) { return values.reduce((first, second) => Math.max(first, second)); }`),
+
+		// Non-simple operands (class static effects, spread, delete, JSX)
+		minMaxCase("input.js", `[class { static value = effect(); }].length > 0 ? [class { static value = effect(); }].length : 0;`, "max", 1, 1, 1, 98, ""),
+		minMaxCase("input.js", `[class { static { effect(); } }].length > 0 ? [class { static { effect(); } }].length : 0;`, "max", 1, 1, 1, 90, ""),
+		minMaxCase("input.js", `[class extends effect() {}].length > 0 ? [class extends effect() {}].length : 0;`, "max", 1, 1, 1, 80, ""),
+		minMaxCase("input.js", `[class { [effect()]() {} }].length > 0 ? [class { [effect()]() {} }].length : 0;`, "max", 1, 1, 1, 80, ""),
+		minMaxCase("input.js", `[...values].length > 0 ? [...values].length : 0;`, "max", 1, 1, 1, 48, ""),
+		minMaxCase("input.js", `(delete object.a, object.b) > (delete object.b, 0) ? (delete object.a, object.b) : (delete object.b, 0);`, "max", 1, 1, 1, 104, ""),
+		minMaxCase("input.jsx", `[<Component />].length > 0 ? [<Component />].length : 0;`, "max", 1, 1, 1, 56, ""),
+
+		// Numeric and unknown parameter defaults in JavaScript
+		minMaxCase("input.js", `function minimum(value = 1) { return value > 0 ? 0 : value; }`, "min", 1, 38, 1, 59,
+			`function minimum(value = 1) { return Math.min(value, 0); }`),
+		minMaxCase("input.js", `function minimum(value = input) { return value > 0 ? 0 : value; }`, "min", 1, 42, 1, 63,
+			`function minimum(value = input) { return Math.min(value, 0); }`),
+
+		// Class member expressions (this, super, private fields)
+		minMaxCase("input.js", `class Example extends Base { maximum() { return this.value > super.value ? this.value : super.value; } }`, "max", 1, 49, 1, 100,
+			`class Example extends Base { maximum() { return Math.max(this.value, super.value); } }`),
+		minMaxCase("input.js", `class Example { #value; minimum() { return this.#value < 0 ? this.#value : 0; } }`, "min", 1, 44, 1, 77,
+			`class Example { #value; minimum() { return Math.min(this.#value, 0); } }`),
+
+		// Destructuring initializers describe the container, not the extracted value
+		minMaxCase("input.js", `const {value} = {value: 1}; value > 0 ? value : 0;`, "max", 1, 29, 1, 50,
+			`const {value} = {value: 1}; Math.max(value, 0);`),
+		minMaxCase("input.js", `const [value] = [1]; value > 0 ? value : 0;`, "max", 1, 22, 1, 43,
+			`const [value] = [1]; Math.max(value, 0);`),
+		minMaxCase("input.ts", `const {value} = {value: 1}; value > 0 ? value : 0;`, "max", 1, 29, 1, 50,
+			`const {value} = {value: 1}; Math.max(value, 0);`),
+		minMaxCase("input.ts", `const [value] = [1]; value > 0 ? value : 0;`, "max", 1, 22, 1, 43,
+			`const [value] = [1]; Math.max(value, 0);`),
 
 		// Documentation examples
 		minMaxCase("input.js", `height > 50 ? 50 : height;`, "min", 1, 1, 1, 26, `Math.min(height, 50);`),
@@ -328,6 +439,89 @@ var value = Math.min(foo, bar);`),
 		minMaxCase("input.js", `(/* keep */ value) < limit ? value : limit;`, "min", 1, 1, 1, 43, `Math.min((/* keep */ value), limit);`),
 	}
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_math_min_max.PreferMathMinMaxRule, valid, invalid)
+}
+
+func TestPreferMathMinMaxUpstreamSyntaxOnlyTS(t *testing.T) {
+	// Upstream tests these TypeScript cases without project type information:
+	// inferred callback parameters and mutable var bindings without annotations
+	// are skipped, while explicit annotations and const literals are reported.
+	cases := []struct {
+		name     string
+		fileName string
+		code     string
+		want     int
+	}{
+		{
+			name:     "inferred reduce callback without type info",
+			fileName: "file.ts",
+			code:     `function maximum(...values: number[]) { return values.reduce((first, second) => first > second ? first : second); }`,
+			want:     0,
+		},
+		{
+			name:     "mutable var bindings without type info",
+			fileName: "file.ts",
+			code:     "var foo = 10;\nvar bar = 20;\nvar value = foo > bar ? bar : foo;",
+			want:     0,
+		},
+		{
+			name:     "unannotated destructured object without type info",
+			fileName: "file.ts",
+			code:     `const {value} = {value: 1}; value > 0 ? value : 0;`,
+			want:     0,
+		},
+		{
+			name:     "explicitly annotated params without type info",
+			fileName: "file.ts",
+			code:     `function maximum(first: number, second: number) { return first > second ? first : second; }`,
+			want:     1,
+		},
+		{
+			name:     "const literal across tsx without type info",
+			fileName: "file.tsx",
+			code:     `const value = 1; value > 0 ? value : 0;`,
+			want:     1,
+		},
+		{
+			name:     "const literal across mts without type info",
+			fileName: "file.mts",
+			code:     `const value = 1; value > 0 ? value : 0;`,
+			want:     1,
+		},
+		{
+			name:     "const literal across cts without type info",
+			fileName: "file.cts",
+			code:     `const value = 1; value > 0 ? value : 0;`,
+			want:     1,
+		},
+	}
+
+	target := prefer_math_min_max.PreferMathMinMaxRule
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sourceProgram, fileName := sourceOnlyMinMaxProgram(t, tc.fileName, tc.code)
+			var diagnostics []rule.RuleDiagnostic
+			testutil.LintProgram(t, testutil.LintProgramOptions{
+				Program: sourceProgram,
+				Files:   []string{fileName},
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     target.Name,
+						Severity: rule.SeverityError,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							if ctx.TypeChecker != nil {
+								t.Fatal("expected a project-free file")
+							}
+							return target.Run(ctx, nil)
+						},
+					}}
+				},
+				OnDiagnostic: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+			})
+			if len(diagnostics) != tc.want {
+				t.Fatalf("got %d diagnostics, want %d for %q", len(diagnostics), tc.want, tc.code)
+			}
+		})
+	}
 }
 
 func minMaxCase(filename, code, method string, line, column, endLine, endColumn int, suggestion string) rule_tester.InvalidTestCase {

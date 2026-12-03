@@ -2,6 +2,7 @@ package prefer_math_min_max
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -12,12 +13,15 @@ const (
 	suggestionID = "replace-with-math-min-max"
 )
 
-// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/rules/prefer-math-min-max.js
+// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/rules/prefer-math-min-max.js
 var PreferMathMinMaxRule = rule.Rule{
 	Name:   "unicorn/prefer-math-min-max",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *utils.StaticStringEvaluator
+		analyzer := operandAnalyzer{
+			ctx:          &ctx,
+			isTypeScript: isTypeScriptSourceFile(ctx.SourceFile),
+		}
 		return rule.RuleListeners{
 			ast.KindConditionalExpression: func(node *ast.Node) {
 				conditional := node.AsConditionalExpression()
@@ -31,23 +35,19 @@ var PreferMathMinMaxRule = rule.Rule{
 					return
 				}
 
-				if evaluator == nil {
-					evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-					evaluator.GlobalAccess = ctx.Globals.Access
-				}
 				left, right := comparison.Left, comparison.Right
-				if skipOperand(&ctx, evaluator, left) || skipOperand(&ctx, evaluator, right) {
+				if analyzer.skipOperand(left) || analyzer.skipOperand(right) {
 					return
 				}
 
-				span := node.Loc.WithPos(scanner.GetTokenPosOfNode(node, ctx.SourceFile, false))
+				span := utils.TrimNodeTextRange(ctx.SourceFile, node)
 				data := map[string]string{"method": method}
 				ctx.ReportRangeWithDeferredSuggestions(span, rule.RuleMessage{
 					Id:          messageID,
 					Description: "Prefer `Math." + method + "()` to simplify ternary expressions.",
 					Data:        data,
 				}, func() []rule.RuleSuggestion {
-					fixes := mathCallFixes(&ctx, evaluator, node, span, left, right, method)
+					fixes := mathCallFixes(&ctx, node, span, left, right, method)
 					if len(fixes) == 0 {
 						return nil
 					}
@@ -65,6 +65,17 @@ var PreferMathMinMaxRule = rule.Rule{
 	},
 }
 
+func isTypeScriptSourceFile(file *ast.SourceFile) bool {
+	if file == nil {
+		return false
+	}
+	kind := file.ScriptKind
+	if kind == core.ScriptKindUnknown {
+		kind = core.GetScriptKindFromFileName(file.FileName())
+	}
+	return kind == core.ScriptKindTS || kind == core.ScriptKindTSX
+}
+
 func mathMethod(file *ast.SourceFile, comparison *ast.BinaryExpression, conditional *ast.ConditionalExpression) string {
 	var whenOrdered, whenReversed string
 	switch comparison.OperatorToken.Kind {
@@ -80,17 +91,26 @@ func mathMethod(file *ast.SourceFile, comparison *ast.BinaryExpression, conditio
 	// spellings such as obj.key and obj["key"] distinct.
 	source := file.Text()
 	left := scanner.GetTextOfNodeFromSourceText(source, unwrapOperand(comparison.Left), false)
-	right := scanner.GetTextOfNodeFromSourceText(source, unwrapOperand(comparison.Right), false)
 	consequent := scanner.GetTextOfNodeFromSourceText(source, unwrapOperand(conditional.WhenTrue), false)
-	alternate := scanner.GetTextOfNodeFromSourceText(source, unwrapOperand(conditional.WhenFalse), false)
-	if left == consequent && right == alternate {
+	if left == consequent {
+		right := scanner.GetTextOfNodeFromSourceText(source, unwrapOperand(comparison.Right), false)
+		alternate := scanner.GetTextOfNodeFromSourceText(source, unwrapOperand(conditional.WhenFalse), false)
+		if right != alternate {
+			return ""
+		}
 		// When all four expressions match, upstream prefers min.
 		if left == right {
 			return "min"
 		}
 		return whenOrdered
 	}
-	if right == consequent && left == alternate {
+
+	right := scanner.GetTextOfNodeFromSourceText(source, unwrapOperand(comparison.Right), false)
+	if right != consequent {
+		return ""
+	}
+	alternate := scanner.GetTextOfNodeFromSourceText(source, unwrapOperand(conditional.WhenFalse), false)
+	if left == alternate {
 		return whenReversed
 	}
 	return ""

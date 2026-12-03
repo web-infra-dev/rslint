@@ -49,6 +49,7 @@ type TypeClassifierOptions struct {
 	TargetTypeNames              *utils.Set[string]
 	NonTargetTypeNames           *utils.Set[string]
 	IsTargetType                 func(*checker.Type) bool
+	IsTargetTypeAnnotation       func(*ast.Node) bool
 	HeritageSymbolFlags          ast.SymbolFlags
 	NonTargetSymbolLessTypeFlags checker.TypeFlags
 	AllowNullishInMixedUnion     bool
