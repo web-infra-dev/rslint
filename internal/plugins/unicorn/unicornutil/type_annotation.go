@@ -12,10 +12,7 @@ import (
 // ClassifyTypeAnnotation classifies authored type syntax without requiring a
 // TypeChecker. It resolves local aliases and constraints through the binder.
 func ClassifyTypeAnnotation(ctx rule.RuleContext, node *ast.Node, options TypeClassifierOptions) TypeClass {
-	walk := typeAnnotationWalk{
-		visiting:  make(map[annotationReference]bool),
-		completed: make(map[annotationReference]TypeClass),
-	}
+	var walk typeAnnotationWalk
 	class := classifyTypeAnnotation(ctx, node, &walk, options)
 	if class == typeAny || class == typeCyclic {
 		return TypeUnknown
@@ -49,9 +46,15 @@ func (walk *typeAnnotationWalk) classifyReference(ref annotationReference, class
 	if completed, ok := walk.completed[ref]; ok {
 		return completed
 	}
+	if walk.visiting == nil {
+		walk.visiting = make(map[annotationReference]bool)
+	}
 	walk.visiting[active] = true
 	class := classify()
 	delete(walk.visiting, active)
+	if walk.completed == nil {
+		walk.completed = make(map[annotationReference]TypeClass)
+	}
 	walk.completed[ref] = class
 	return class
 }
@@ -92,6 +95,9 @@ func classifyTypeAnnotation(
 		}
 		return TypeNonTarget
 	case ast.KindLiteralType:
+		if options.IsTargetTypeAnnotation != nil && options.IsTargetTypeAnnotation(node) {
+			return TypeTarget
+		}
 		if literal := node.AsLiteralTypeNode().Literal; literal.Kind == ast.KindNullKeyword {
 			return classifyTypeAnnotation(ctx, literal, walk, options)
 		}
@@ -113,7 +119,7 @@ func classifyTypeAnnotation(
 	case ast.KindTypeReference:
 		typeName := node.AsTypeReferenceNode().TypeName
 		if options.AllowNullishInMixedUnion && utils.IsJSDocSyntaxNode(node) &&
-			(typeName.Text() == "Null" || typeName.Text() == "Undefined") {
+			ast.IsIdentifier(typeName) && (typeName.Text() == "Null" || typeName.Text() == "Undefined") {
 			return TypeNullish
 		}
 		return classifyTypeReference(ctx, typeName, node.TypeArguments(), walk, options)
@@ -123,8 +129,14 @@ func classifyTypeAnnotation(
 		ast.KindNumberKeyword, ast.KindStringKeyword, ast.KindSymbolKeyword,
 		ast.KindVoidKeyword, ast.KindTypeLiteral,
 		ast.KindFunctionType, ast.KindConstructorType:
+		if options.IsTargetTypeAnnotation != nil && options.IsTargetTypeAnnotation(node) {
+			return TypeTarget
+		}
 		return TypeNonTarget
 	default:
+		if options.IsTargetTypeAnnotation != nil && options.IsTargetTypeAnnotation(node) {
+			return TypeTarget
+		}
 		return TypeUnknown
 	}
 }

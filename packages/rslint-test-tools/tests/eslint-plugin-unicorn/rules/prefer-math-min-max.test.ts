@@ -5,7 +5,7 @@ import { lint } from '@rslint/core/internal';
 
 import { RuleTester, type ValidTestCase } from '../rule-tester';
 
-// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/test/prefer-math-min-max.js
+// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/test/prefer-math-min-max.js
 const ruleName = 'prefer-math-min-max';
 const jsFilename = 'src/virtual.js';
 const tester = new RuleTester();
@@ -123,9 +123,11 @@ tester.run(ruleName, {} as never, {
     sourceCase(
       `/** @returns {bigint} */ function read() { return source; } function run(value = read()) { return value > 0 ? value : 0; }`,
     ),
-    sourceCase(`/** @param {bigint} first
+    sourceCase(
+      `/** @param {bigint} first
  * @param {bigint} second */
-function run(first, second) { const value = condition ? first : second; return value > 0 ? value : 0; }`),
+function run(first, second) { const value = condition ? first : second; return value > 0 ? value : 0; }`,
+    ),
 
     // JSDoc in TypeScript syntax mode
     sourceCase(
@@ -225,7 +227,7 @@ const value = a > 0 ? 0 : a;`),
   return a > b ? a : b;
 }`),
 
-    // TypeScript snapshots
+    // TypeScript snapshots (syntax mode)
     sourceCase(
       `function foo(a, b) {
 	return (a as bigint) > b ? a : b;
@@ -311,6 +313,175 @@ var value = foo > bar ? bar : foo;`,
 	return (a as Foo) > b ? a : b;
 }`,
       'src/virtual.ts',
+    ),
+    sourceCase(
+      `function foo(a, b) {
+	return (a as number) > b ? a : b;
+}`,
+      'src/virtual.ts',
+    ),
+    sourceCase(
+      `function foo(a, b) {
+	return (a as unknown as number) > b ? a : b;
+}`,
+      'src/virtual.ts',
+    ),
+    sourceCase(
+      `var foo = 10;
+
+var value = foo > bar ? bar : foo;`,
+      'src/virtual.ts',
+    ),
+    sourceCase(
+      `var foo = 10;
+var bar = 20;
+
+var value = foo > bar ? bar : foo;`,
+      'src/virtual.ts',
+    ),
+    sourceCase(
+      `function foo(a, b) {
+	return (a as number) > b ? (a as number) : b;
+}`,
+      'src/virtual.ts',
+    ),
+    sourceCase(
+      `function foo(a, b) {
+	return (<number>a) > b ? (<number>a) : b;
+}`,
+      'src/virtual.ts',
+    ),
+    sourceCase(
+      `function foo(a, b) {
+	return a! > b ? a! : b;
+}`,
+      'src/virtual.ts',
+    ),
+    sourceCase(
+      `function foo(a, b) {
+	return (a as Number) > b ? a : b;
+}`,
+      'src/virtual.ts',
+    ),
+
+    // Non-number expressions in JavaScript
+    sourceCase(`const a = [f()] > 0 ? 0 : [f()];`),
+    sourceCase(`const a = ({a: f()}) > 0 ? 0 : ({a: f()});`),
+    sourceCase('const a = `${x}` > 0 ? 0 : `${x}`;'),
+    sourceCase('const a = `1` > 0 ? 0 : `1`;'),
+    sourceCase(`const a = [() => f()] > 0 ? 0 : [() => f()];`),
+
+    // Inferred callback parameters and non-number TypeScript types
+    ...[false, true].flatMap((project) => [
+      sourceCase(
+        `const bigIntMax = (...args: bigint[]) => args.reduce((previous, current) => current > previous ? current : previous, BigInt(Number.MIN_SAFE_INTEGER));`,
+        'src/virtual.ts',
+        project,
+      ),
+      sourceCase(
+        `function maximum(first: any, second: any) { return first > second ? first : second; }`,
+        'src/virtual.ts',
+        project,
+      ),
+      sourceCase(
+        `function maximum(first: unknown, second: unknown) { return first > second ? first : second; }`,
+        'src/virtual.ts',
+        project,
+      ),
+    ]),
+    sourceCase(
+      `function maximum(first, second) { return first > second ? first : second; }`,
+      'src/virtual.ts',
+    ),
+    sourceCase(
+      `function maximum(value: number | undefined) { return value > 0 ? value : 0; }`,
+      'src/virtual.ts',
+    ),
+    sourceCase(
+      `function maximum(value: Number) { return value > 0 ? value : 0; }`,
+      'src/virtual.ts',
+    ),
+    sourceCase(
+      `function maximum(...values: number[]) { return values.reduce((first, second) => first > second ? first : second); }`,
+      'src/virtual.ts',
+    ),
+
+    // JSDoc non-number annotations in JavaScript
+    sourceCase(
+      `/** @param {string} value */ function run(value) { return value > 0 ? value : 0; }`,
+    ),
+    sourceCase(
+      `/** @param {boolean} value */ function run(value) { return value < 0 ? value : 0; }`,
+    ),
+    sourceCase(
+      `/** @param {Date} value */ function run(value) { return value > 0 ? value : 0; }`,
+    ),
+    sourceCase(
+      `/** @param {number | string} value */ function run(value) { return value > 0 ? value : 0; }`,
+    ),
+
+    // Direct non-number literals, built-in conversions, and nullish operands
+    sourceCase(`"10" > value ? "10" : value;`),
+    sourceCase('`10` < value ? `10` : value;'),
+    sourceCase(`true > value ? true : value;`),
+    sourceCase(`Boolean(input) > value ? Boolean(input) : value;`),
+    sourceCase(`String(input) < value ? String(input) : value;`),
+    sourceCase(`const values = []; values > value ? values : value;`),
+    sourceCase(`[] < value ? [] : value;`),
+    sourceCase(`null > value ? null : value;`),
+    sourceCase(`undefined < value ? value : undefined;`),
+    sourceCase(`void 0 > value ? void 0 : value;`),
+
+    // Object, function, class, regex, and new expressions
+    ...[
+      '({})',
+      '/pattern/',
+      '(() => 1)',
+      '(function () {})',
+      '(class {})',
+      'new Number(1)',
+      'new CustomValue()',
+      'null',
+      'undefined',
+      'void effect()',
+    ].flatMap((value) => [
+      sourceCase(`${value} > other ? ${value} : other;`),
+      sourceCase(
+        `const value = ${value}; const alias = value; alias < other ? alias : other;`,
+      ),
+    ]),
+    sourceCase(
+      `const value = condition ? {} : 1; value > other ? value : other;`,
+    ),
+    sourceCase(`const value = (effect(), {}); value < other ? value : other;`),
+
+    // Defaults and mutable initializers
+    ...[
+      '[]',
+      '{}',
+      'new Date()',
+      'String(input)',
+      'Boolean(input)',
+      'undefined',
+      'void effect()',
+    ].flatMap((value) => [
+      sourceCase(
+        `function minimum(value = ${value}) { return value > 0 ? 0 : value; }`,
+      ),
+      sourceCase(`let value = ${value}; value > 0 ? 0 : value;`),
+      sourceCase(`var value = ${value}; value > 0 ? 0 : value;`),
+    ]),
+
+    // Destructured non-number bindings in typed TypeScript
+    sourceCase(
+      `const {value} = {value: "text"}; value > 0 ? value : 0;`,
+      'src/virtual.ts',
+      true,
+    ),
+    sourceCase(
+      `const [value] = [1n]; value > 0 ? value : 0;`,
+      'src/virtual.ts',
+      true,
     ),
 
     // Documentation examples
@@ -492,42 +663,6 @@ var value = foo > bar ? bar : foo;`,
 
     // TypeScript snapshots
     diagnosticCase(
-      'max',
-      `function foo(a, b) {
-	return (a as number) > b ? a : b;
-}`,
-      'src/virtual.ts',
-    ),
-    diagnosticCase(
-      'max',
-      `function foo(a, b) {
-	return (a as number) > b ? a : b;
-}`,
-      'src/virtual.ts',
-    ),
-    diagnosticCase(
-      'max',
-      `function foo(a, b) {
-	return (a as unknown as number) > b ? a : b;
-}`,
-      'src/virtual.ts',
-    ),
-    diagnosticCase(
-      'min',
-      `var foo = 10;
-
-var value = foo > bar ? bar : foo;`,
-      'src/virtual.ts',
-    ),
-    diagnosticCase(
-      'min',
-      `var foo = 10;
-var bar = 20;
-
-var value = foo > bar ? bar : foo;`,
-      'src/virtual.ts',
-    ),
-    diagnosticCase(
       'min',
       `var foo: number;
 var bar: number;
@@ -536,36 +671,33 @@ var value = foo > bar ? bar : foo;`,
       'src/virtual.ts',
     ),
     diagnosticCase(
-      'max',
-      `function foo(a, b) {
-	return (a as number) > b ? (a as number) : b;
-}`,
+      'min',
+      `function minimum(value, limit: number) { return (value as number) < limit ? value : limit; }`,
       'src/virtual.ts',
     ),
     diagnosticCase(
-      'max',
-      `function foo(a, b) {
-	return (<number>a) > b ? (<number>a) : b;
-}`,
+      'min',
+      `function minimum(value, limit: number) { return (<number>value) < limit ? value : limit; }`,
       'src/virtual.ts',
     ),
     diagnosticCase(
-      'max',
-      `function foo(a, b) {
-	return a! > b ? a! : b;
-}`,
+      'min',
+      `function minimum(value: number, limit: number) { return value! < limit ? value! : limit; }`,
       'src/virtual.ts',
     ),
     diagnosticCase(
-      'max',
-      `function foo(a, b) {
-	return (a as Number) > b ? a : b;
-}`,
+      'min',
+      `function minimum(value: number, limit: number) { return (value satisfies number) < limit ? (value satisfies number) : limit; }`,
       'src/virtual.ts',
     ),
 
     // Repeated evaluation of operands
     diagnosticCase('max', `const a = f() > 0 ? f() : 0;`),
+    diagnosticCase(
+      'max',
+      `const a = values[index()] > 0 ? values[index()] : 0;`,
+    ),
+    diagnosticCase('max', `const a = object?.read() > 0 ? object?.read() : 0;`),
     diagnosticCase('min', `const a = (x++, y) > 0 ? 0 : (x++, y);`),
     diagnosticCase('min', `const a = (x = 1, y) > 0 ? 0 : (x = 1, y);`),
     diagnosticCase('min', `const a = (x || f()) > 0 ? 0 : (x || f());`),
@@ -573,15 +705,107 @@ var value = foo > bar ? bar : foo;`,
       'min',
       `const a = (x ? f() : g()) > 0 ? 0 : (x ? f() : g());`,
     ),
-    diagnosticCase('min', `const a = [f()] > 0 ? 0 : [f()];`),
-    diagnosticCase('min', `const a = ({a: f()}) > 0 ? 0 : ({a: f()});`),
     diagnosticCase('min', `const a = (x, y) > 0 ? 0 : (x, y);`),
-    diagnosticCase('min', 'const a = `${x}` > 0 ? 0 : `${x}`;'),
-    diagnosticCase('min', 'const a = `1` > 0 ? 0 : `1`;'),
-    diagnosticCase('min', `const a = [() => f()] > 0 ? 0 : [() => f()];`),
+    diagnosticCase('max', `const a = values[index] > 0 ? values[index] : 0;`),
     diagnosticCase(
       'min',
       `import foo from "foo"; const a = foo > 0 ? 0 : foo;`,
+    ),
+
+    // TypeScript syntax and project modes
+    ...[false, true].map((project) =>
+      diagnosticCase(
+        'max',
+        `function maximum(first: number, second: number) { return first > second ? first : second; }`,
+        'src/virtual.ts',
+        project,
+      ),
+    ),
+    diagnosticCase(
+      'max',
+      `function maximum(first, second) { return first > second ? first : second; }`,
+    ),
+    ...[
+      'src/virtual.ts',
+      'src/virtual.tsx',
+      'src/virtual.mts',
+      'src/virtual.cts',
+    ].map((filename) =>
+      diagnosticCase(
+        'max',
+        `const value = 1; value > 0 ? value : 0;`,
+        filename,
+      ),
+    ),
+    diagnosticCase(
+      'max',
+      `function maximum(...values: number[]) { return values.reduce((first, second) => first > second ? first : second); }`,
+      'src/virtual.ts',
+      true,
+    ),
+
+    // Non-simple operands (class static effects, spread, delete, JSX)
+    diagnosticCase(
+      'max',
+      `[class { static value = effect(); }].length > 0 ? [class { static value = effect(); }].length : 0;`,
+    ),
+    diagnosticCase(
+      'max',
+      `[class { static { effect(); } }].length > 0 ? [class { static { effect(); } }].length : 0;`,
+    ),
+    diagnosticCase(
+      'max',
+      `[class extends effect() {}].length > 0 ? [class extends effect() {}].length : 0;`,
+    ),
+    diagnosticCase(
+      'max',
+      `[class { [effect()]() {} }].length > 0 ? [class { [effect()]() {} }].length : 0;`,
+    ),
+    diagnosticCase('max', `[...values].length > 0 ? [...values].length : 0;`),
+    diagnosticCase(
+      'max',
+      `(delete object.a, object.b) > (delete object.b, 0) ? (delete object.a, object.b) : (delete object.b, 0);`,
+    ),
+    diagnosticCase(
+      'max',
+      `[<Component />].length > 0 ? [<Component />].length : 0;`,
+      'src/virtual.jsx',
+    ),
+
+    // Numeric and unknown parameter defaults in JavaScript
+    diagnosticCase(
+      'min',
+      `function minimum(value = 1) { return value > 0 ? 0 : value; }`,
+    ),
+    diagnosticCase(
+      'min',
+      `function minimum(value = input) { return value > 0 ? 0 : value; }`,
+    ),
+
+    // Class member expressions (this, super, private fields)
+    diagnosticCase(
+      'max',
+      `class Example extends Base { maximum() { return this.value > super.value ? this.value : super.value; } }`,
+    ),
+    diagnosticCase(
+      'min',
+      `class Example { #value; minimum() { return this.#value < 0 ? this.#value : 0; } }`,
+    ),
+
+    // Destructuring initializers describe the container, not the extracted value
+    diagnosticCase('max', `const {value} = {value: 1}; value > 0 ? value : 0;`),
+    diagnosticCase('max', `const [value] = [1]; value > 0 ? value : 0;`),
+    diagnosticCase(
+      'max',
+      `const {value} = {value: 1}; value > 0 ? value : 0;`,
+      'src/virtual.ts',
+      true,
+    ),
+    diagnosticCase(
+      'max',
+      `const [value] = [1]; value > 0 ? value : 0;`,
+      'src/virtual.ts',
+      true,
     ),
 
     // Documentation examples
@@ -691,4 +915,51 @@ test('leaves documented BigInt comparisons intact', async () => {
       expect.objectContaining({ name: 'TypeError' }),
     );
   }
+});
+
+test('class static effects retain their original evaluation count', async () => {
+  const code =
+    '[class { static { effect(); } }].length > 0 ? [class { static { effect(); } }].length : 0;';
+  const result = await lintCode(code);
+  expect(result.diagnostics).toHaveLength(1);
+  expect(result.diagnostics[0].suggestions).toBeUndefined();
+  let effectCount = 0;
+  expect(
+    runInNewContext(code, {
+      effect() {
+        effectCount++;
+      },
+    }),
+  ).toBe(1);
+  expect(effectCount).toBe(2);
+});
+
+test('spread iteration and deletion keep their original effects', async () => {
+  let iterations = 0;
+  const cases = [
+    {
+      code: '[...values].length > 0 ? [...values].length : 0;',
+      context: {
+        values: {
+          *[Symbol.iterator]() {
+            iterations++;
+            yield 1;
+          },
+        },
+      },
+      expected: 1,
+    },
+    {
+      code: '(delete object.a, object.b) > (delete object.b, 0) ? (delete object.a, object.b) : (delete object.b, 0);',
+      context: { object: { a: 1, b: 1 } },
+      expected: undefined,
+    },
+  ];
+  for (const { code, context, expected } of cases) {
+    const result = await lintCode(code);
+    expect(result.diagnostics).toHaveLength(1);
+    expect(result.diagnostics[0].suggestions).toBeUndefined();
+    expect(runInNewContext(code, context)).toBe(expected);
+  }
+  expect(iterations).toBe(2);
 });

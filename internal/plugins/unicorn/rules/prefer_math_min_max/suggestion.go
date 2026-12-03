@@ -3,27 +3,23 @@ package prefer_math_min_max
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-func mathCallFixes(ctx *rule.RuleContext, evaluator *utils.StaticStringEvaluator, node *ast.Node, span core.TextRange, left, right *ast.Node, method string) []rule.RuleFix {
+func mathCallFixes(ctx *rule.RuleContext, node *ast.Node, span core.TextRange, left, right *ast.Node, method string) []rule.RuleFix {
 	// A local Math binding or a disabled global makes the suggested call unsafe.
 	if !ctx.Globals.Access("Math").IsDeclared() || !ctx.Refs.IsGlobalNameReference(node, "Math", ast.SymbolFlagsValue) {
 		return nil
 	}
 
-	// Template interpolation and tags can also execute user code. Treat tags
-	// as calls even when the static evaluator recognizes the tag.
-	if evaluator.HasSideEffect(left, false) || evaluator.HasSideEffect(right, false) ||
-		hasTemplateCoercion(left) || hasTemplateCoercion(right) {
+	if !isSimpleOperand(left) || !isSimpleOperand(right) {
 		return nil
 	}
 
-	leftSpan := left.Loc.WithPos(scanner.GetTokenPosOfNode(left, ctx.SourceFile, false))
-	rightSpan := right.Loc.WithPos(scanner.GetTokenPosOfNode(right, ctx.SourceFile, false))
+	leftSpan := utils.TrimNodeTextRange(ctx.SourceFile, left)
+	rightSpan := utils.TrimNodeTextRange(ctx.SourceFile, right)
 	for _, comment := range utils.CommentsInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
 		inLeft := leftSpan.Pos() <= comment.Pos() && comment.End() <= leftSpan.End()
 		inRight := rightSpan.Pos() <= comment.Pos() && comment.End() <= rightSpan.End()
@@ -37,11 +33,53 @@ func mathCallFixes(ctx *rule.RuleContext, evaluator *utils.StaticStringEvaluator
 	return append(fixes, rule.RuleFixReplaceRange(span, call))
 }
 
+// isSimpleOperand mirrors upstream's simple-expression + side-effect-free
+// suggestion boundary, excluding calls, assignments, updates, deletes,
+// spreads, templates, JSX, and constructed values.
+func isSimpleOperand(node *ast.Node) bool {
+	node = ast.SkipOuterExpressions(node, ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments)
+	if node == nil {
+		return false
+	}
+	if utils.IsESTreeLiteralKind(node.Kind) {
+		return true
+	}
+	switch node.Kind {
+	case ast.KindIdentifier, ast.KindPrivateIdentifier, ast.KindThisKeyword, ast.KindSuperKeyword:
+		return true
+	case ast.KindPropertyAccessExpression:
+		return isSimpleOperand(node.AsPropertyAccessExpression().Expression)
+	case ast.KindElementAccessExpression:
+		access := node.AsElementAccessExpression()
+		return isSimpleOperand(access.Expression) && isSimpleOperand(access.ArgumentExpression)
+	case ast.KindBinaryExpression:
+		binary := node.AsBinaryExpression()
+		if ast.IsAssignmentOperator(binary.OperatorToken.Kind) {
+			return false
+		}
+		return isSimpleOperand(binary.Left) && isSimpleOperand(binary.Right)
+	case ast.KindConditionalExpression:
+		conditional := node.AsConditionalExpression()
+		return isSimpleOperand(conditional.Condition) &&
+			isSimpleOperand(conditional.WhenTrue) &&
+			isSimpleOperand(conditional.WhenFalse)
+	case ast.KindPrefixUnaryExpression:
+		unary := node.AsPrefixUnaryExpression()
+		if unary.Operator == ast.KindPlusPlusToken || unary.Operator == ast.KindMinusMinusToken {
+			return false
+		}
+		return isSimpleOperand(unary.Operand)
+	case ast.KindTypeOfExpression, ast.KindVoidExpression:
+		return isSimpleOperand(node.Expression())
+	}
+	return false
+}
+
 func argumentText(ctx *rule.RuleContext, operand *ast.Node, span core.TextRange) string {
 	source := ctx.SourceFile.Text()
 	expression := utils.ESTreeRuntimeExpression(operand)
 	if expression != operand {
-		inner := expression.Loc.WithPos(scanner.GetTokenPosOfNode(expression, ctx.SourceFile, false))
+		inner := utils.TrimNodeTextRange(ctx.SourceFile, expression)
 		comments := ctx.Comments.All()
 		if utils.HasCommentInSpan(comments, span.Pos(), inner.Pos()) ||
 			utils.HasCommentInSpan(comments, inner.End(), span.End()) {
@@ -54,17 +92,4 @@ func argumentText(ctx *rule.RuleContext, operand *ast.Node, span core.TextRange)
 		return "(" + text + ")"
 	}
 	return text
-}
-
-func hasTemplateCoercion(node *ast.Node) bool {
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil || ast.IsTypeNode(node) {
-		return false
-	}
-	if ast.IsFunctionLike(node) {
-		// A computed name is evaluated now. The function body runs on invocation.
-		return hasTemplateCoercion(node.Name())
-	}
-	return node.Kind == ast.KindTemplateExpression || node.Kind == ast.KindTaggedTemplateExpression ||
-		node.ForEachChild(hasTemplateCoercion)
 }
