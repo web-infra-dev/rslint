@@ -100,29 +100,10 @@ func TestNoBaseToStringOptionsSchema(t *testing.T) {
 func TestNoBaseToStringCrossFileNamespaceString(t *testing.T) {
 	// A custom `String` function exported from a sibling namespace block in
 	// another script file is not the built-in `String` constructor.
-	archive, err := txtarfs.Parse("cross-file-namespace", []byte(`-- tsconfig.json --
-{
-  "compilerOptions": {
-    "strict": true,
-    "moduleDetection": "legacy",
-    "lib": ["es2015", "es2017", "esnext"]
-  },
-  "include": ["model.ts", "use.ts"]
-}
--- model.ts --
-namespace Codec {
-  export function String(_value: object) {
-    return 'encoded';
-  }
-}
--- use.ts --
-namespace Codec {
-  type String = string;
-  export const text: String = String({});
-}
-`))
+	archive := txtarfs.MustParseFile(t, "testdata/cross-file-namespace.txtar")
+	useSource, err := archive.ReadFile("use.ts")
 	if err != nil {
-		t.Fatalf("parse fixture archive: %v", err)
+		t.Fatalf("read use.ts from fixture archive: %v", err)
 	}
 	root := rule_tester.Root{
 		Dir: tspath.NormalizePath(archive.Materialize(t, "")),
@@ -132,10 +113,7 @@ namespace Codec {
 		[]rule_tester.ValidTestCase{
 			{
 				FileName: "use.ts",
-				Code: `namespace Codec {
-  type String = string;
-  export const text: String = String({});
-}`,
+				Code:     string(useSource),
 			},
 			{
 				FileName: "use.ts",

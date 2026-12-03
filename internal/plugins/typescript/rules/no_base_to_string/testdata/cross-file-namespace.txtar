@@ -1,0 +1,20 @@
+-- tsconfig.json --
+{
+  "compilerOptions": {
+    "strict": true,
+    "moduleDetection": "legacy",
+    "lib": ["es2015", "es2017", "esnext"]
+  },
+  "include": ["model.ts", "use.ts"]
+}
+-- model.ts --
+namespace Codec {
+  export function String(_value: object) {
+    return 'encoded';
+  }
+}
+-- use.ts --
+namespace Codec {
+  type String = string;
+  export const text: String = String({});
+}
