@@ -268,6 +268,8 @@ const { d: { e } = { e: anyVal } } = {};
 			Code: `
 with ({}) {
   const x = 'foo';
+  const y = -1;
+  const z = void 0;
   const obj = { a: 1 };
 }
       `,
@@ -276,8 +278,267 @@ with ({}) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "anyAssignment", Line: 3},
 				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 5},
+				{MessageId: "anyAssignment", Line: 6},
+				{MessageId: "anyAssignment", Line: 6},
+			},
+		},
+		// JSDoc casts on prefix unary, void, and nested pure object literals must never be skipped.
+		{
+			Code: `
+const obj1 = {
+  /** @satisfies {MissingType} */
+  p: "foo",
+  nested: { b: 2 },
+};
+const obj2 = {
+  a: 1,
+  b: /** @type {any} */ ({ c: 2 }),
+};
+const obj3 = {
+  a: /** @type {any} */ (-1),
+  b: /** @type {any} */ (void 0),
+};
+const x = /** @type {any} */ (-1);
+const y = /** @type {any} */ (void 0);
+      `,
+			FileName: "jsdoc-unary-nested.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 9},
+				{MessageId: "anyAssignment", Line: 12},
+				{MessageId: "anyAssignment", Line: 13},
+				{MessageId: "anyAssignment", Line: 15},
+				{MessageId: "anyAssignment", Line: 16},
+			},
+		},
+		// `void` inside a pure literal object must still inspect inner expressions.
+		{
+			Code: `
+declare const anyVal: any;
+const cfg = {
+  a: void ({ x: anyVal }),
+  b: { c: 1 },
+};
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "anyAssignment", Line: 4},
 			},
 		},
+		// Side-effect-free functions must still inspect unsafe assignments inside their body,
+		// and function expressions using `this` with noImplicitThis disabled must still report.
+		{
+			Code: `
+const f = (x: any) => {
+  const y = x;
+  return y;
+};
+const g = function () {
+  const self = this;
+  return self;
+};
+      `,
+			TSConfig: "tsconfig.unstrict.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 3},
+				{MessageId: "anyAssignmentThis", Line: 7},
+			},
+		},
 	})
+}
+
+func TestNoUnsafeAssignmentContextualTypingExtras(t *testing.T) {
+	contextualDefaultValidCases := []string{
+		// Repro: contextually typed arrow function with destructuring default `{}`.
+		`export const preview: (props: { ad: { id: string } }) => void = ({ ad = {} }) => ({
+  id: ad.id,
+});`,
+		// Contextually typed function expression with destructuring default `{}`.
+		`export const preview: (props: { ad: { id: string } }) => void = function ({ ad = {} }) {
+  return { id: ad.id };
+};`,
+		// Object literal property arrow, method, and nested object literal with contextual typing.
+		`export const obj: {
+  f: (props: { ad: { id: string } }) => void;
+  m(props: { ad: { id: string } }): void;
+  nested: { g: (props: { ad: { id: string } }) => void };
+} = {
+  f: ({ ad = {} }) => ({ id: ad.id }),
+  m({ ad = {} }) {
+    return { id: ad.id };
+  },
+  nested: {
+    g: ({ ad = {} }) => ({ id: ad.id }),
+  },
+};`,
+		// Class property initializer, assignment expression, and parameter default.
+		`export class C {
+  f: (props: { ad: { id: string } }) => void = ({ ad = {} }) => ({ id: ad.id });
+}
+let assignFn: (props: { ad: { id: string } }) => void;
+assignFn = ({ ad = {} }) => ({ id: ad.id });
+export function withDefault(
+  f: (props: { ad: { id: string } }) => void = ({ ad = {} }) => ({ id: ad.id }),
+) {
+  return f;
+}`,
+		// Bare call argument and call wrapped in void / typeof / delete / object literal / contextual arrow return.
+		`declare function run(f: (props: { ad: { id: string } }) => void): number;
+declare function keyOf(f: (props: { ad: { id: string } }) => void): string;
+declare const rec: Record<string, unknown>;
+run(({ ad = {} }) => ({ id: ad.id }));
+export const v = void run(({ ad = {} }) => ({ id: ad.id }));
+export const t = typeof run(({ ad = {} }) => ({ id: ad.id }));
+export const d = delete rec[keyOf(({ ad = {} }) => ({ id: ad.id }))];
+export const r: () => number = () => {
+  return run(({ ad = {} }) => ({ id: ad.id }));
+};
+export const o1 = { a: run(({ ad = {} }) => ({ id: ad.id })) };
+export const o2 = { [keyOf(({ ad = {} }) => ({ id: ad.id }))]: 1 };`,
+		// Arrow returning a contextually typed arrow.
+		`export const make: () => (p: { ad: { id: string } }) => void = () => ({ ad = {} }) => ({
+  id: ad.id,
+});`,
+		// Object literal method inside bare call, with and without sibling literal properties.
+		`declare function run(o: { outer?: number; f(p: { ad: { id: string } }): void }): void;
+run({ f({ ad = {} }) { return { id: ad.id }; } });
+run({ outer: 1, f({ ad = {} }) { return { id: ad.id }; } });`,
+		// Nested destructuring defaults, outer parameter default, tuple default, and rest sibling.
+		`declare function run(f: (props: { ad: { id: string } }) => void): void;
+export const p1: (props: { ad: { id: string } }) => void = ({ ad: { id } = {} }) => ({ id });
+run(({ ad: { id } = {} }) => ({ id }));
+export const p2: (props: { ad: { id: string } }) => void = ({ ad = {} } = {}) => ({ id: ad.id });
+run(({ ad = {} } = {}) => ({ id: ad.id }));
+export const p3: (props: { items: [string] }) => void = ({ items = [] }) => ({ x: items[0] });
+export const p4: (props: { ad: { id: string }; extra: number }) => void = ({ ad = {}, ...rest }) => ({
+  id: ad.id,
+  extra: rest.extra,
+});`,
+		// Contextual `unknown` parameter destructured with a default must resolve to the default's type, not errorType.
+		`export const f: (p: unknown) => void = ({ a = 1 }) => {
+  const x = a;
+  return x;
+};
+declare function run(o: { f(p: unknown): void }): void;
+run({
+  f({ x = 1 }) {
+    const y = x;
+    return y;
+  },
+});`,
+		// Static property on contextually typed class expression.
+		`export const C: {
+  new (): object;
+  fn: (props: { ad: { id: string } }) => void;
+} = class {
+  static fn = ({ ad = {} }) => ({ id: ad.id });
+};`,
+		// Pure prefix unary operators, nested pure object literals, and side-effect-free untyped functions.
+		`export const a = -1;
+export const b = +1;
+export const c = -1n;
+export const d = ~1;
+export const e = !0;
+export const f = !!false;
+export const g = -(-1);
+export const h = !void 0;
+export const spread = [...'abc', ...void 0, ...(-1)];
+export const cfg = {
+  host: 'localhost',
+  port: 8080,
+  offset: -1,
+  nested: ({ enabled: true, empty: null, undef: void 0 }),
+};
+export const add = (x: number, y: number) => x + y;
+export const idFn = function (x: string) {
+  return x;
+};
+export class Holder {
+  offset = -1;
+  nested = { a: 1, b: { c: 'ok' } };
+  fn = (x: number) => x + 1;
+}`,
+	}
+
+	var validCases []rule_tester.ValidTestCase
+	for _, tsconfig := range []string{"tsconfig.unstrict.json", "tsconfig.json"} {
+		for _, code := range contextualDefaultValidCases {
+			validCases = append(validCases, rule_tester.ValidTestCase{
+				Code:     code,
+				TSConfig: tsconfig,
+			})
+		}
+		validCases = append(validCases, rule_tester.ValidTestCase{
+			Code: `declare global {
+  namespace JSX {
+    interface IntrinsicElements {}
+    interface Element {}
+  }
+}
+declare function Comp(p: {
+  style: { color: string };
+  onClick: (p: { ad: { id: string } }) => void;
+}): JSX.Element;
+export const el = <Comp style={{ color: 'red' }} onClick={({ ad = {} }) => ({ id: ad.id })} />;`,
+			Tsx:      true,
+			TSConfig: tsconfig,
+		})
+	}
+	// JSDoc @type contextual typing on arrow function in a JS file must not be skipped.
+	validCases = append(validCases, rule_tester.ValidTestCase{
+		Code: `/** @type {(props: { ad: { id: string } }) => void} */
+export const preview = ({ ad = {} }) => ({
+  id: ad.id,
+});`,
+		FileName: "jsdoc-contextual-arrow.js",
+		TSConfig: "tsconfig.allowJs.json",
+	})
+
+	var invalidCases []rule_tester.InvalidTestCase
+	for _, tsconfig := range []string{"tsconfig.unstrict.json", "tsconfig.json"} {
+		// Contextual `unknown` parameter destructuring without default must produce `any`, not `error typed`.
+		invalidCases = append(invalidCases, rule_tester.InvalidTestCase{
+			Code: `export const f: (p: unknown) => void = ({ a }) => {
+  const x = a;
+  return x;
+};`,
+			TSConfig: tsconfig,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "anyAssignment",
+					Message:   "Unsafe assignment of an `any` value.",
+					Line:      2,
+				},
+			},
+		})
+		// Contextually typed parameter default widening from literal `1` to `number` must still report.
+		invalidCases = append(invalidCases, rule_tester.InvalidTestCase{
+			Code: `declare const m: { 1: string };
+export const f: (x: 1) => void = (x = 2) => {
+  const y = m[x];
+  return y;
+};
+declare function run(f: (x: 1) => void): void;
+run((x = 2) => {
+  const y = m[x];
+  return y;
+});`,
+			TSConfig: tsconfig,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "anyAssignment",
+					Message:   "Unsafe assignment of an error typed value.",
+					Line:      3,
+				},
+				{
+					MessageId: "anyAssignment",
+					Message:   "Unsafe assignment of an error typed value.",
+					Line:      8,
+				},
+			},
+		})
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeAssignmentRule, validCases, invalidCases)
 }
