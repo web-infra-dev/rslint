@@ -15,6 +15,10 @@ type Options struct {
 	// such as no-restricted-imports can match arbitrary paths containing ".",
 	// "..", leading "/", or repeated "/" separators.
 	AllowRelativePaths bool
+	// RejectMalformedClass skips patterns containing unclosed brackets, empty
+	// negated classes (`[!]`, `[^]`), or invalid ranges (`[z-a]`) instead of
+	// falling back to minimatch's literal or wildcard-any handling.
+	RejectMalformedClass bool
 }
 
 // Matcher applies ordered Git ignore patterns and parent exclusions, using
@@ -62,10 +66,11 @@ const (
 )
 
 type patternCacheKey struct {
-	pattern            string
-	baseDir            string
-	caseSensitive      bool
-	allowRelativePaths bool
+	pattern              string
+	baseDir              string
+	caseSensitive        bool
+	allowRelativePaths   bool
+	rejectMalformedClass bool
 }
 
 type cachedPatternResult struct {
@@ -87,10 +92,11 @@ func (c *compiledPatternCache) compile(raw string, baseDir string, opts Options)
 		return compilePattern(raw, baseDir, opts)
 	}
 	key := patternCacheKey{
-		pattern:            raw,
-		baseDir:            baseDir,
-		caseSensitive:      opts.CaseSensitive,
-		allowRelativePaths: opts.AllowRelativePaths,
+		pattern:              raw,
+		baseDir:              baseDir,
+		caseSensitive:        opts.CaseSensitive,
+		allowRelativePaths:   opts.AllowRelativePaths,
+		rejectMalformedClass: opts.RejectMalformedClass,
 	}
 	c.mu.RLock()
 	result, ok := c.entries[key]
@@ -100,10 +106,11 @@ func (c *compiledPatternCache) compile(raw string, baseDir string, opts Options)
 	}
 
 	clonedKey := patternCacheKey{
-		pattern:            strings.Clone(raw),
-		baseDir:            strings.Clone(baseDir),
-		caseSensitive:      opts.CaseSensitive,
-		allowRelativePaths: opts.AllowRelativePaths,
+		pattern:              strings.Clone(raw),
+		baseDir:              strings.Clone(baseDir),
+		caseSensitive:        opts.CaseSensitive,
+		allowRelativePaths:   opts.AllowRelativePaths,
+		rejectMalformedClass: opts.RejectMalformedClass,
 	}
 	pattern, valid := compilePattern(clonedKey.pattern, clonedKey.baseDir, opts)
 
@@ -245,10 +252,11 @@ func compilePattern(raw string, baseDir string, opts Options) (compiledPattern, 
 			allowEmpty = false
 		}
 		part, valid := minimatch3.CompilePart(rawSeg, minimatch3.PartOptions{
-			NoCase:     !opts.CaseSensitive,
-			NoExt:      true,
-			AllowDots:  true,
-			AllowEmpty: allowEmpty,
+			NoCase:               !opts.CaseSensitive,
+			NoExt:                true,
+			AllowDots:            true,
+			AllowEmpty:           allowEmpty,
+			RejectMalformedClass: opts.RejectMalformedClass,
 		})
 		if !valid {
 			return compiledPattern{}, false

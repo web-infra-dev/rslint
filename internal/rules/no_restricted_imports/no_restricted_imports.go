@@ -329,8 +329,9 @@ func parseOptions(arr []any) (groupedPaths map[string][]restrictedPathEntry, pat
 			}
 			patternGroups = []restrictedPatternGroup{{
 				matcher: gitignore.NewMatcherWithOptions(group, gitignore.Options{
-					CaseSensitive:      false,
-					AllowRelativePaths: true,
+					CaseSensitive:        false,
+					AllowRelativePaths:   true,
+					RejectMalformedClass: true,
 				}),
 			}}
 		} else {
@@ -348,8 +349,9 @@ func parseOptions(arr []any) (groupedPaths map[string][]restrictedPathEntry, pat
 				}
 				if group := utils.ToStringSlice(obj["group"]); len(group) > 0 {
 					pg.matcher = gitignore.NewMatcherWithOptions(group, gitignore.Options{
-						CaseSensitive:      caseSensitive,
-						AllowRelativePaths: true,
+						CaseSensitive:        caseSensitive,
+						AllowRelativePaths:   true,
+						RejectMalformedClass: true,
 					})
 				}
 				if regexStr, ok := obj["regex"].(string); ok {

@@ -54,6 +54,14 @@ func TestNoRestrictedImportsExtras(t *testing.T) {
 			{Code: `import x from 'pkg/😀';`, Options: groupOption("pkg/[!😀]")},
 			{Code: `import x from 'pkg/😀';`, Options: groupOption("pkg/[😀]")},
 			{Code: `import x from 'pkg/😀';`, Options: groupOption("pkg/?")},
+
+			// --- Malformed bracket classes match nothing ---
+			{Code: `import x from 'pkg/a';`, Options: groupOption("pkg/[!]")},
+			{Code: `import x from 'pkg/a';`, Options: groupOption("pkg/[^]")},
+			{Code: `import x from 'pkg/[abc';`, Options: groupOption("pkg/[abc")},
+			{Code: `import x from 'pkg/[a/';`, Options: groupOption("pkg/[a/")},
+			{Code: `import x from 'pkg/[a/x';`, Options: groupOption("pkg/[a/")},
+			{Code: `import x from 'pkg/[z-a]';`, Options: groupOption("pkg/[z-a]")},
 		},
 		[]rule_tester.InvalidTestCase{
 			// --- Trailing "/**" matches entries inside a directory ---
@@ -86,6 +94,9 @@ func TestNoRestrictedImportsExtras(t *testing.T) {
 
 			// --- UTF-16 code-unit matching for '?' ---
 			{Code: `import x from 'pkg/😀';`, Options: groupOption("pkg/??"), Errors: patternsError},
+
+			// --- Escaped '[' matches a literal bracket ---
+			{Code: `import x from 'pkg/[abc';`, Options: groupOption(`pkg/\[abc`), Errors: patternsError},
 		},
 	)
 }

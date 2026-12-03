@@ -162,6 +162,11 @@ type PartOptions struct {
 	// AllowEmpty lets wildcards such as "*" match an empty segment and lets
 	// patterns match segments starting with a line terminator.
 	AllowEmpty bool
+	// RejectMalformedClass makes CompilePart return false for unclosed
+	// brackets (`[abc`), empty negated classes (`[!]`, `[^]`), and invalid
+	// ranges (`[z-a]`) instead of falling back to minimatch's literal or
+	// wildcard-any handling.
+	RejectMalformedClass bool
 }
 
 // CompilePart compiles one slash-free path segment into an immutable Part.
@@ -190,7 +195,7 @@ func CompilePart(segment string, options PartOptions) (Part, bool) {
 			NoComment:  true,
 		},
 	}
-	part, ok := m.parsePartWithOptions(segment, options.AllowDots, options.AllowEmpty)
+	part, ok := m.parsePartWithOptions(segment, options.AllowDots, options.AllowEmpty, options.RejectMalformedClass)
 	if !ok {
 		return Part{}, false
 	}
@@ -412,10 +417,10 @@ func (m *Matcher) parsePart(pattern string) (patternPart, bool) {
 		}
 		pattern = "*"
 	}
-	return m.parsePartWithOptions(pattern, false, false)
+	return m.parsePartWithOptions(pattern, false, false, false)
 }
 
-func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpty bool) (patternPart, bool) {
+func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpty bool, rejectMalformedClass bool) (patternPart, bool) {
 	if pattern == "" {
 		return patternPart{}, true
 	}
@@ -436,7 +441,7 @@ func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpt
 		}
 	}
 
-	source, hasWildcard, ok := m.parseSource(pattern, false, allowDots, allowEmpty)
+	source, hasWildcard, ok := m.parseSource(pattern, false, allowDots, allowEmpty, rejectMalformedClass)
 	if !ok {
 		return patternPart{}, false
 	}
@@ -516,7 +521,7 @@ type patternListItem struct {
 // caller's source rather than compiled on its own. The second result reports
 // whether any glob wildcard syntax was present; the third is false when the
 // part cannot be translated at all, which drops the whole expansion.
-func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowEmpty bool) (string, bool, bool) {
+func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowEmpty bool, rejectMalformedClass bool) (string, bool, bool) {
 	if overMaxPatternLength(pattern) {
 		return "", false, false
 	}
@@ -681,6 +686,9 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			// a regexp character class cannot be empty, so the fallback below
 			// would otherwise read the whole thing as a literal.
 			if re[reClassStart:] == "[^" {
+				if rejectMalformedClass {
+					return "", false, false
+				}
 				re = re[:reClassStart] + anyChar
 				hasMagic = true
 				inClass = false
@@ -695,8 +703,11 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			// ECMAScript regexp. regexp2 follows .NET character-class syntax,
 			// which accepts and rejects a different set of classes.
 			if !isValidJSClass(pattern[classStart : i+1]) {
+				if rejectMalformedClass {
+					return "", false, false
+				}
 				class := pattern[classStart+1 : i]
-				source, sourceMagic, _ := m.parseSource(class, true, allowDots, allowEmpty)
+				source, sourceMagic, _ := m.parseSource(class, true, allowDots, allowEmpty, false)
 				re = re[:reClassStart] + `\[` + source + `\]`
 				hasMagic = hasMagic || sourceMagic
 				inClass = false
@@ -747,8 +758,11 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 	// Handle the case where we left a class open: `[abc` is valid and
 	// equivalent to `\[abc`.
 	if inClass {
+		if rejectMalformedClass {
+			return "", false, false
+		}
 		class := pattern[classStart+1:]
-		source, sourceMagic, _ := m.parseSource(class, true, allowDots, allowEmpty)
+		source, sourceMagic, _ := m.parseSource(class, true, allowDots, allowEmpty, false)
 		re = re[:reClassStart] + `\[` + source
 		hasMagic = hasMagic || sourceMagic
 	}

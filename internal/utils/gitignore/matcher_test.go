@@ -170,6 +170,49 @@ func TestMatcherScopedText(t *testing.T) {
 	}
 }
 
+func TestMatcherRejectMalformedClass(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		patterns []string
+		ignored  []string
+		kept     []string
+	}{
+		{
+			name:     "empty negated and unclosed bracket classes match nothing",
+			patterns: []string{"pkg/[!]", "pkg/[^]", "pkg/[]", "pkg/[abc", "pkg/[a/", "pkg/[a/b]", "pkg/[z-a]"},
+			kept:     []string{"pkg/a", "pkg/!", "pkg/^", "pkg/[!]", "pkg/[^]", "pkg/[]", "pkg/[abc", "pkg/[a/", "pkg/[a/x", "pkg/[a/b]", "pkg/[z-a]"},
+		},
+		{
+			name:     "escaped bracket remains literal and valid classes still match",
+			patterns: []string{`pkg/\[abc`, `pkg/\[!]`, "pkg/[!a]", "pkg/[!😀]"},
+			ignored:  []string{"pkg/[abc", "pkg/[!]", "pkg/b"},
+			kept:     []string{"pkg/😀"},
+		},
+		{
+			name:     "malformed negation does not cancel an earlier match",
+			patterns: []string{"pkg/*", "!pkg/[abc"},
+			ignored:  []string{"pkg/[abc", "pkg/foo"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			matcher := NewMatcherWithOptions(tc.patterns, Options{
+				AllowRelativePaths:   true,
+				RejectMalformedClass: true,
+			})
+			for _, path := range tc.ignored {
+				if !matcher.Match(path) {
+					t.Errorf("Match(%q) = false, want true", path)
+				}
+			}
+			for _, path := range tc.kept {
+				if matcher.Match(path) {
+					t.Errorf("Match(%q) = true, want false", path)
+				}
+			}
+		})
+	}
+}
+
 func TestMatcherAllowRelativePaths(t *testing.T) {
 	cases := []struct {
 		name      string

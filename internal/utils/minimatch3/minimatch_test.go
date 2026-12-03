@@ -763,6 +763,38 @@ func TestCompilePart(t *testing.T) {
 			t.Errorf("CompilePart(%q).Match(%q) = %v, want %v", tc.segment, tc.name, got, tc.want)
 		}
 	}
+
+	strict := minimatch3.PartOptions{NoCase: true, NoExt: true, AllowDots: true, AllowEmpty: true, RejectMalformedClass: true}
+	for _, malformed := range []string{"[!]", "[^]", "[]", "[abc", "[!abc", "[z-a]", "[z-a0-9]", "[😀-😁]", `[a\]`} {
+		if _, ok := minimatch3.CompilePart(malformed, strict); ok {
+			t.Errorf("CompilePart(%q, RejectMalformedClass=true) unexpectedly succeeded", malformed)
+		}
+	}
+	for _, valid := range []struct {
+		segment, name string
+		want          bool
+	}{
+		{"[!a]", "b", true},
+		{"[!a]", "a", false},
+		{"[!😀]", "😀", false},
+		{"[!😀]", "a", true},
+		{`\[abc`, "[abc", true},
+		{`\[!]`, "[!]", true},
+		{"[]a]", "]", true},
+		{"[]a]", "a", true},
+		{`[a\]b]`, "]", true},
+		{`[!\]]`, "a", true},
+		{`[!\]]`, "]", false},
+		{"a]b", "a]b", true},
+	} {
+		part, ok := minimatch3.CompilePart(valid.segment, strict)
+		if !ok {
+			t.Fatalf("CompilePart(%q, RejectMalformedClass=true) failed unexpectedly", valid.segment)
+		}
+		if got := part.Match(valid.name); got != valid.want {
+			t.Errorf("CompilePart(%q).Match(%q) = %v, want %v", valid.segment, valid.name, got, valid.want)
+		}
+	}
 }
 
 func TestCompileLiteralPart(t *testing.T) {
