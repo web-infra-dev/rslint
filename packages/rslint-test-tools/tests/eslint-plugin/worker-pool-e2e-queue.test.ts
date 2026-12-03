@@ -12,6 +12,7 @@ import type {
   WorkerPoolOptions,
 } from '../../../rslint/src/eslint-plugin/worker-pool.js';
 
+import { cleanupTempDir } from '../helpers/cleanup-temp-dir.js';
 import {
   LOCAL_CONFIG_DIR,
   localConfigs,
@@ -3862,7 +3863,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
         }
       } finally {
         parallelismSpy.mockRestore();
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
+        await cleanupTempDir(tmpRoot);
       }
     }, 20_000);
   },

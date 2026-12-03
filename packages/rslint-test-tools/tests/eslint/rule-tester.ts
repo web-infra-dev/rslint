@@ -1,7 +1,12 @@
 import path from 'node:path';
-import { test, describe, expect } from 'rstack/test';
+import { afterAll, test, describe, expect } from 'rstack/test';
 import type { RslintConfigEntry } from '@rslint/core';
-import { lint, type LintResponse } from '@rslint/core/internal';
+import {
+  NodeRslintService,
+  type LintOptions,
+  type LintResponse,
+} from '@rslint/core/internal';
+import { RSLintService } from '@rslint/core/service';
 import assert from 'node:assert';
 
 import { buildConfigForSettings } from '../src/util/load-test-config';
@@ -123,6 +128,23 @@ export class RuleTester {
     describe(testName, () => {
       const cwd = path.resolve(import.meta.dirname);
       const config = path.resolve(cwd, './rslint.config.mjs');
+      let service: RSLintService | undefined;
+      const runLint = async (request: LintOptions): Promise<LintResponse> => {
+        service ??= new RSLintService(new NodeRslintService());
+        try {
+          return await service.lint(request);
+        } catch (error) {
+          const failed = service;
+          service = undefined;
+          await failed.close().catch(() => {});
+          throw error;
+        }
+      };
+      afterAll(async () => {
+        const active = service;
+        service = undefined;
+        await active?.close();
+      });
 
       test('valid', async () => {
         for (const validCase of cases.valid) {
@@ -149,7 +171,7 @@ export class RuleTester {
               ? options
               : [options]
             : [];
-          const diags = await lint({
+          const diags = await runLint({
             config: [
               ...resolvedConfig,
               ...(this.defaultLanguageOptions
@@ -197,7 +219,7 @@ export class RuleTester {
               ? options
               : [options]
             : [];
-          const diags = await lint({
+          const diags = await runLint({
             config: [
               ...resolvedConfig,
               ...(this.defaultLanguageOptions

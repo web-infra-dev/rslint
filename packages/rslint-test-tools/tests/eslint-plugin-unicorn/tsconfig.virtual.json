@@ -9,5 +9,12 @@
     "allowJs": true,
     "rootDir": "."
   },
-  "include": ["**/*"]
+  "include": ["**/*"],
+  "exclude": [
+    "rules/**",
+    "config.ts",
+    "rule-tester.ts",
+    "rslint.config.mjs",
+    "testdata/**"
+  ]
 }

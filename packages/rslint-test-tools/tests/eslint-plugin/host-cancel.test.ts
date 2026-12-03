@@ -1,6 +1,6 @@
 import { projectFrame } from '../languages/js/project-frame.js';
 import { describe, test, expect, rs } from 'rstack/test';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { Worker } from 'node:worker_threads';
@@ -11,6 +11,7 @@ import { createPluginLintHost } from '../../../rslint/src/eslint-plugin/host.js'
 import { WorkerPool } from '../../../rslint/src/eslint-plugin/worker-pool.js';
 import type { EslintPluginLintRequest } from '../../../rslint/src/eslint-plugin/plugin/plugin-lint-protocol.js';
 
+import { cleanupTempDir } from '../helpers/cleanup-temp-dir.js';
 import { LOCAL_CONFIG_DIR, localConfigs } from './worker-pool-e2e-helpers.js';
 import { SKIP_WIN32_NAPI_TEARDOWN } from './win32-napi-teardown.js';
 
@@ -79,7 +80,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
         ]);
       } finally {
         await host?.shutdown();
-        await rm(directory, { recursive: true, force: true });
+        await cleanupTempDir(directory);
       }
     });
 
@@ -171,7 +172,7 @@ export default [{plugins:{typed:{rules:{probe:{meta:{schema:[]},create(context){
         }
       } finally {
         await host?.shutdown();
-        await rm(directory, { recursive: true, force: true });
+        await cleanupTempDir(directory);
       }
     });
 
@@ -265,7 +266,7 @@ export default [{plugins:{typed:{rules:{probe:{meta:{schema:[]},create(context){
           postMessage.mockRestore();
           await host?.shutdown();
           await service?.close();
-          await rm(directory, { recursive: true, force: true });
+          await cleanupTempDir(directory);
         }
       },
     );
@@ -403,7 +404,7 @@ export default [{plugins:{typed:{rules:{probe:{meta:{schema:[]},create(context){
       } finally {
         terminate.mockRestore();
         await host?.shutdown();
-        await rm(directory, { recursive: true, force: true });
+        await cleanupTempDir(directory);
       }
     });
 

@@ -251,6 +251,7 @@ gnored
 GOARCH
 GOEXE
 GOEXPERIMENT
+GOFLAGS
 gofmt
 goimports
 gojs

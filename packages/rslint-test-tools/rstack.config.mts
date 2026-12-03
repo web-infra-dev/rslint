@@ -1018,10 +1018,18 @@ const goBackedBase = {
   setupFiles: ['./tests/eslint-plugin/setup-worker-entry.ts'],
 };
 
+const parsedCpuLimit = Number.parseInt(process.env.cpu_limit ?? '', 10);
+const maxWorkers =
+  process.platform === 'win32' &&
+  Number.isInteger(parsedCpuLimit) &&
+  parsedCpuLimit > 0
+    ? Math.min(16, parsedCpuLimit)
+    : 16;
+
 // Cross-language tests own their Go producer; other tests need no Go setup.
 define.test({
   // All projects share one runner pool; limits must be set at the root.
-  pool: { maxWorkers: 16 },
+  pool: { maxWorkers },
   projects: [
     {
       ...ecosystemTests,

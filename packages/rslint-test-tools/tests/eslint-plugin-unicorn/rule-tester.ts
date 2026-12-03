@@ -1,8 +1,14 @@
 import path from 'node:path';
 import util from 'node:util';
+import { afterAll } from 'rstack/test';
 
 import type { RslintConfigEntry } from '@rslint/core';
-import { lint } from '@rslint/core/internal';
+import {
+  NodeRslintService,
+  type LintOptions,
+  type LintResponse,
+} from '@rslint/core/internal';
+import { RSLintService } from '@rslint/core/service';
 
 import { buildConfigForSettings } from '../src/util/load-test-config';
 import { rejectFocusedCases } from '../src/util/reject-focused-cases';
@@ -59,6 +65,23 @@ export class RuleTester {
     describe(ruleName, () => {
       const cwd = process.cwd();
       const config = path.resolve(import.meta.dirname, './rslint.config.mjs');
+      let service: RSLintService | undefined;
+      const runLint = async (request: LintOptions): Promise<LintResponse> => {
+        service ??= new RSLintService(new NodeRslintService());
+        try {
+          return await service.lint(request);
+        } catch (error) {
+          const failed = service;
+          service = undefined;
+          await failed.close().catch(() => {});
+          throw error;
+        }
+      };
+      afterAll(async () => {
+        const active = service;
+        service = undefined;
+        await active?.close();
+      });
 
       test('valid', async () => {
         for (const validCase of cases.valid) {
@@ -82,7 +105,7 @@ export class RuleTester {
 
           const { config: resolvedConfig, configDirectory } =
             await buildConfigForSettings(config, settings);
-          const diags = await lint({
+          const diags = await runLint({
             config: [
               ...resolvedConfig,
               {
@@ -127,7 +150,7 @@ export class RuleTester {
           const absoluteFilename = path.resolve(import.meta.dirname, filename);
           const { config: resolvedConfig, configDirectory } =
             await buildConfigForSettings(config, settings);
-          const diags = await lint({
+          const diags = await runLint({
             config: [
               ...resolvedConfig,
               {
