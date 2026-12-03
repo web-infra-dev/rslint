@@ -1093,5 +1093,46 @@
       "commit": "1f70213d4922b434345f639b441681e470c7cfc1",
       "releaseVersion": null
     }
+  },
+  {
+    "version": "0.11.0",
+    "rules": [
+      "eslint-plugin-unicorn:better-dom-traversing",
+      "eslint-plugin-unicorn:consistent-assert",
+      "eslint-plugin-unicorn:consistent-json-file-read",
+      "eslint-plugin-unicorn:no-accidental-bitwise-operator",
+      "eslint-plugin-unicorn:no-array-sort-for-min-max",
+      "eslint-plugin-unicorn:no-boolean-sort-comparator",
+      "eslint-plugin-unicorn:no-canvas-to-image",
+      "eslint-plugin-unicorn:no-duplicate-logical-operands",
+      "eslint-plugin-unicorn:no-duplicate-loops",
+      "eslint-plugin-unicorn:no-duplicate-set-values",
+      "eslint-plugin-unicorn:no-invalid-file-input-accept",
+      "eslint-plugin-unicorn:no-late-event-control",
+      "eslint-plugin-unicorn:no-mismatched-map-key",
+      "eslint-plugin-unicorn:no-misrefactored-assignment",
+      "eslint-plugin-unicorn:no-return-array-push",
+      "eslint-plugin-unicorn:no-selector-as-dom-name",
+      "eslint-plugin-unicorn:no-unnecessary-splice",
+      "eslint-plugin-unicorn:no-unnecessary-string-trim",
+      "eslint-plugin-unicorn:no-unreadable-for-of-expression",
+      "eslint-plugin-unicorn:no-useless-else",
+      "eslint-plugin-unicorn:no-useless-recursion",
+      "eslint-plugin-unicorn:no-useless-undefined",
+      "eslint-plugin-unicorn:numeric-separators-style",
+      "eslint-plugin-unicorn:prefer-array-index-of",
+      "eslint-plugin-unicorn:prefer-at",
+      "eslint-plugin-unicorn:prefer-bigint-literals",
+      "eslint-plugin-unicorn:prefer-code-point",
+      "eslint-plugin-unicorn:prefer-dom-node-text-content",
+      "eslint-plugin-unicorn:prefer-iterator-zip",
+      "eslint-plugin-unicorn:prefer-math-abs",
+      "eslint-plugin-unicorn:prefer-math-constants",
+      "eslint-plugin-unicorn:prefer-math-min-max"
+    ],
+    "typescript": {
+      "commit": "1f70213d4922b434345f639b441681e470c7cfc1",
+      "releaseVersion": null
+    }
   }
 ]
