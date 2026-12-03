@@ -1058,6 +1058,375 @@ export class C extends (Set) {
 					},
 				},
 			},
+			// Default options (suggestions only): a JSDoc-referenced sibling must
+			// stay out of `removals` so applying the suggestion on `Unused` keeps
+			// `Model` intact for checkJs.
+			{
+				FileName: "jsdoc-suggestion-mixed-import.js",
+				Code: `import { Model, Unused } from './model.js';
+
+/** @param {Model} item */
+export function read(item) { return item.value; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar",
+						Line:      1,
+						Column:    10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Unused } from './model.js';
+
+/** @param {Model} item */
+export function read(item) { return item.value; }`,
+						}},
+					},
+					{
+						MessageId: "unusedVar",
+						Line:      1,
+						Column:    17,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Model } from './model.js';
+
+/** @param {Model} item */
+export function read(item) { return item.value; }`,
+						}},
+					},
+				},
+			},
+			{
+				FileName: "jsdoc-suggestion-default-and-named.js",
+				Code: `import Model, { Unused } from './model.js';
+
+/** @param {Model} item */
+export function read(item) { return item.value; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar",
+						Line:      1,
+						Column:    8,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import  { Unused } from './model.js';
+
+/** @param {Model} item */
+export function read(item) { return item.value; }`,
+						}},
+					},
+					{
+						MessageId: "unusedVar",
+						Line:      1,
+						Column:    17,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import Model from './model.js';
+
+/** @param {Model} item */
+export function read(item) { return item.value; }`,
+						}},
+					},
+				},
+			},
+			// Local @template, enclosing class @template, nested class, nested
+			// @typedef, and parameter-shadowed `typeof` do NOT resolve to the
+			// top-level import, so enableAutofixRemoval.imports still autofixes.
+			{
+				FileName: "jsdoc-autofix-shadowed-template.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model } from './model.js';
+
+/**
+ * @template Model
+ * @param {Model} x
+ */
+export function identity(x) { return x; }`,
+				Output: []string{`
+/**
+ * @template Model
+ * @param {Model} x
+ */
+export function identity(x) { return x; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 1, Column: 10}},
+			},
+			{
+				FileName: "jsdoc-autofix-shadowed-class-and-typedef.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { ClassParam, LocalClass, LocalTypedef, ValueParam } from './model.js';
+
+/** @template ClassParam */
+export class Box {
+  /** @param {ClassParam} x */
+  set(x) { return x; }
+}
+
+export function outer(ValueParam) {
+  class LocalClass {}
+  /** @typedef {{ id: number }} LocalTypedef */
+  /**
+   * @param {LocalClass} a
+   * @param {LocalTypedef} b
+   * @param {typeof ValueParam} c
+   */
+  function inner(a, b, c) { return [a, b, c]; }
+  return [ValueParam, LocalClass, inner];
+}`,
+				Output: []string{`
+/** @template ClassParam */
+export class Box {
+  /** @param {ClassParam} x */
+  set(x) { return x; }
+}
+
+export function outer(ValueParam) {
+  class LocalClass {}
+  /** @typedef {{ id: number }} LocalTypedef */
+  /**
+   * @param {LocalClass} a
+   * @param {LocalTypedef} b
+   * @param {typeof ValueParam} c
+   */
+  function inner(a, b, c) { return [a, b, c]; }
+  return [ValueParam, LocalClass, inner];
+}`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedVar", Line: 1, Column: 10},
+					{MessageId: "unusedVar", Line: 1, Column: 22},
+					{MessageId: "unusedVar", Line: 1, Column: 34},
+					{MessageId: "unusedVar", Line: 1, Column: 48},
+				},
+			},
+			// Unshadowed JSDoc references still withhold autofix: sibling function
+			// after a @template function, @template constraint, @overload not
+			// leaking to implementation, value-only parameter vs type reference,
+			// and parenthesized @type cast.
+			{
+				FileName: "jsdoc-autofix-unshadowed-withheld.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { AfterTemplate, Constraint, ImplParam, ValueOnly, CastTarget } from './model.js';
+
+/**
+ * @template AfterTemplate
+ * @param {AfterTemplate} x
+ */
+export function shadowed(x) { return x; }
+/** @param {AfterTemplate} y */
+export function unshadowed(y) { return y; }
+
+/**
+ * @template {Constraint} T
+ * @param {T} x
+ */
+export function constrained(x) { return x; }
+
+/**
+ * @overload
+ * @template ImplParam
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+/**
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+export function overloaded(x) { return x; }
+
+/** @param {ValueOnly} ValueOnly */
+export function sameNameParam(ValueOnly) {
+  return /** @type {CastTarget} */ (ValueOnly);
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar", Line: 1, Column: 10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Constraint, ImplParam, ValueOnly, CastTarget } from './model.js';
+
+/**
+ * @template AfterTemplate
+ * @param {AfterTemplate} x
+ */
+export function shadowed(x) { return x; }
+/** @param {AfterTemplate} y */
+export function unshadowed(y) { return y; }
+
+/**
+ * @template {Constraint} T
+ * @param {T} x
+ */
+export function constrained(x) { return x; }
+
+/**
+ * @overload
+ * @template ImplParam
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+/**
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+export function overloaded(x) { return x; }
+
+/** @param {ValueOnly} ValueOnly */
+export function sameNameParam(ValueOnly) {
+  return /** @type {CastTarget} */ (ValueOnly);
+}`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 25,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { AfterTemplate, ImplParam, ValueOnly, CastTarget } from './model.js';
+
+/**
+ * @template AfterTemplate
+ * @param {AfterTemplate} x
+ */
+export function shadowed(x) { return x; }
+/** @param {AfterTemplate} y */
+export function unshadowed(y) { return y; }
+
+/**
+ * @template {Constraint} T
+ * @param {T} x
+ */
+export function constrained(x) { return x; }
+
+/**
+ * @overload
+ * @template ImplParam
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+/**
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+export function overloaded(x) { return x; }
+
+/** @param {ValueOnly} ValueOnly */
+export function sameNameParam(ValueOnly) {
+  return /** @type {CastTarget} */ (ValueOnly);
+}`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 37,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { AfterTemplate, Constraint, ValueOnly, CastTarget } from './model.js';
+
+/**
+ * @template AfterTemplate
+ * @param {AfterTemplate} x
+ */
+export function shadowed(x) { return x; }
+/** @param {AfterTemplate} y */
+export function unshadowed(y) { return y; }
+
+/**
+ * @template {Constraint} T
+ * @param {T} x
+ */
+export function constrained(x) { return x; }
+
+/**
+ * @overload
+ * @template ImplParam
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+/**
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+export function overloaded(x) { return x; }
+
+/** @param {ValueOnly} ValueOnly */
+export function sameNameParam(ValueOnly) {
+  return /** @type {CastTarget} */ (ValueOnly);
+}`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 48,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { AfterTemplate, Constraint, ImplParam, CastTarget } from './model.js';
+
+/**
+ * @template AfterTemplate
+ * @param {AfterTemplate} x
+ */
+export function shadowed(x) { return x; }
+/** @param {AfterTemplate} y */
+export function unshadowed(y) { return y; }
+
+/**
+ * @template {Constraint} T
+ * @param {T} x
+ */
+export function constrained(x) { return x; }
+
+/**
+ * @overload
+ * @template ImplParam
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+/**
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+export function overloaded(x) { return x; }
+
+/** @param {ValueOnly} ValueOnly */
+export function sameNameParam(ValueOnly) {
+  return /** @type {CastTarget} */ (ValueOnly);
+}`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 59,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { AfterTemplate, Constraint, ImplParam, ValueOnly } from './model.js';
+
+/**
+ * @template AfterTemplate
+ * @param {AfterTemplate} x
+ */
+export function shadowed(x) { return x; }
+/** @param {AfterTemplate} y */
+export function unshadowed(y) { return y; }
+
+/**
+ * @template {Constraint} T
+ * @param {T} x
+ */
+export function constrained(x) { return x; }
+
+/**
+ * @overload
+ * @template ImplParam
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+/**
+ * @param {ImplParam} x
+ * @returns {ImplParam}
+ */
+export function overloaded(x) { return x; }
+
+/** @param {ValueOnly} ValueOnly */
+export function sameNameParam(ValueOnly) {
+  return /** @type {CastTarget} */ (ValueOnly);
+}`,
+						}},
+					},
+				},
+			},
 			// Non-reference JSDoc positions (param/typedef/template names, import() qualifier, @import)
 			// do NOT withhold autofix.
 			{

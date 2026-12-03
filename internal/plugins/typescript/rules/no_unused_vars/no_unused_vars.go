@@ -916,22 +916,127 @@ func removeNodeWithTrailingNewline(file *ast.SourceFile, node *ast.Node) rule.Ru
 	return rule.RuleFixRemoveRange(nodeRange)
 }
 
-// jsdocRefIndex lazily indexes identifier names referenced inside JSDoc
-// comments of a JavaScript file so `enableAutofixRemoval.imports` can keep the
-// unused-import diagnostic while offering removal as a suggestion instead of
-// breaking `checkJs` type-checking during `--fix`.
+// jsdocRefIndex lazily indexes top-level import names referenced inside JSDoc
+// comments of a JavaScript file so import fixes and sibling suggestions do not
+// delete imports still required by `checkJs`, while ignoring JSDoc references
+// shadowed by local `@template` parameters, nested `@typedef`/`@callback` tags,
+// or inner lexical bindings.
 type jsdocRefIndex struct {
+	manager     *scope.Manager
 	initialized bool
 	names       map[string]struct{}
 }
 
 func (idx *jsdocRefIndex) has(file *ast.SourceFile, name string) bool {
-	if file == nil || name == "" || !ast.IsInJSFile(file.AsNode()) {
+	if file == nil || idx.manager == nil || idx.manager.Global == nil ||
+		name == "" || !ast.IsInJSFile(file.AsNode()) {
 		return false
 	}
 	idx.ensure(file)
 	_, ok := idx.names[name]
 	return ok
+}
+
+func jsdocHasLocalTemplateScope(doc *ast.Node) bool {
+	if doc == nil || doc.Kind != ast.KindJSDoc {
+		return false
+	}
+	tags := doc.AsJSDoc().Tags
+	if tags == nil {
+		return false
+	}
+	for _, tag := range tags.Nodes {
+		switch tag.Kind {
+		case ast.KindJSDocTypedefTag, ast.KindJSDocCallbackTag, ast.KindJSDocOverloadTag:
+			return true
+		}
+	}
+	return false
+}
+
+func pushShadowedName(shadowed *map[string]int, pushed []string, name string) []string {
+	if name == "" {
+		return pushed
+	}
+	if *shadowed == nil {
+		*shadowed = make(map[string]int)
+	}
+	(*shadowed)[name]++
+	return append(pushed, name)
+}
+
+func popShadowedNames(shadowed map[string]int, pushed []string) {
+	for _, name := range pushed {
+		if shadowed[name] <= 1 {
+			delete(shadowed, name)
+		} else {
+			shadowed[name]--
+		}
+	}
+}
+
+func pushJSDocTemplateNames(doc *ast.Node, shadowed *map[string]int, pushed []string) []string {
+	if doc == nil || doc.Kind != ast.KindJSDoc {
+		return pushed
+	}
+	tags := doc.AsJSDoc().Tags
+	if tags == nil {
+		return pushed
+	}
+	for _, tag := range tags.Nodes {
+		if tag.Kind != ast.KindJSDocTemplateTag {
+			continue
+		}
+		for _, tp := range tag.TypeParameters() {
+			if name := tp.Name(); name != nil && name.Kind == ast.KindIdentifier {
+				pushed = pushShadowedName(shadowed, pushed, name.Text())
+			}
+		}
+	}
+	return pushed
+}
+
+func pushBlockTypedefNames(container *ast.Node, file *ast.SourceFile, shadowed *map[string]int, pushed []string) []string {
+	var stmts []*ast.Node
+	switch container.Kind {
+	case ast.KindBlock:
+		if blk := container.AsBlock(); blk != nil && blk.Statements != nil {
+			stmts = blk.Statements.Nodes
+		}
+	case ast.KindCaseClause, ast.KindDefaultClause:
+		if clause := container.AsCaseOrDefaultClause(); clause != nil && clause.Statements != nil {
+			stmts = clause.Statements.Nodes
+		}
+	}
+	for _, stmt := range stmts {
+		for _, doc := range stmt.JSDoc(file) {
+			tags := doc.AsJSDoc().Tags
+			if tags == nil {
+				continue
+			}
+			for _, tag := range tags.Nodes {
+				if tag.Kind != ast.KindJSDocTypedefTag && tag.Kind != ast.KindJSDocCallbackTag {
+					continue
+				}
+				if name := tag.Name(); name != nil && name.Kind == ast.KindIdentifier {
+					pushed = pushShadowedName(shadowed, pushed, name.Text())
+				}
+			}
+		}
+	}
+	return pushed
+}
+
+func jsdocReferenceSpace(id *ast.Node) scope.ReferenceSpace {
+	if ast.IsPartOfTypeQuery(id) || (id.Parent != nil && id.Parent.Kind == ast.KindTypePredicate) {
+		return scope.ReferenceValue
+	}
+	if scope.InTypePosition(id) {
+		return scope.ReferenceType
+	}
+	// Tags like @extends, @implements, @see, and {@link} can bind to either a
+	// value or a type/class/namespace declaration.
+	return scope.ReferenceDual
 }
 
 func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
@@ -940,55 +1045,96 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 	}
 	idx.initialized = true
 
-	var collect func(*ast.Node) bool
-	collect = func(node *ast.Node) bool {
-		if node == nil || ast.IsTagName(node) {
-			return false
-		}
-		switch node.Kind {
-		case ast.KindJSDocImportTag:
-			return false
-		case ast.KindJSDocParameterTag, ast.KindJSDocPropertyTag,
-			ast.KindJSDocTypedefTag, ast.KindJSDocCallbackTag:
-			// Skip the tag's declared parameter/property/typedef name (which
-			// may be a QualifiedName or dotted ModuleDeclaration) while still
-			// inspecting its type expression and nested tags.
-			declName := node.Name()
-			node.ForEachChild(func(child *ast.Node) bool {
-				if child != declName {
-					collect(child)
-				}
-				return false
-			})
-			return false
-		case ast.KindIdentifier:
-			if scope.IsReferenceIdentifier(node) {
-				if idx.names == nil {
-					idx.names = make(map[string]struct{})
-				}
-				idx.names[node.Text()] = struct{}{}
-			}
-			return false
-		}
-		node.ForEachChild(collect)
-		return false
+	manager := idx.manager
+	globalByName := manager.Global.ByName
+	if len(globalByName) == 0 {
+		return
 	}
+
+	var shadowedTypes map[string]int
 
 	var walk func(*ast.Node) bool
 	walk = func(node *ast.Node) bool {
-		if node == nil {
+		if node == nil || utils.IsJSDocCommentSyntax(node) {
 			return false
 		}
-		if node.Kind == ast.KindJSDoc {
-			collect(node)
-			return false
+
+		var pushed []string
+		if node.Kind == ast.KindBlock || node.Kind == ast.KindCaseClause || node.Kind == ast.KindDefaultClause {
+			pushed = pushBlockTypedefNames(node, file, &shadowedTypes, pushed)
 		}
-		if utils.IsJSDocCommentSyntax(node) {
-			return false
+
+		docs := node.JSDoc(file)
+		for _, doc := range docs {
+			if !jsdocHasLocalTemplateScope(doc) {
+				pushed = pushJSDocTemplateNames(doc, &shadowedTypes, pushed)
+			}
 		}
-		return ast.ForEachChildAndJSDoc(node, file, walk)
+		if len(docs) > 0 {
+			var evalScope *scope.Scope
+			var collect func(*ast.Node) bool
+			collect = func(n *ast.Node) bool {
+				if n == nil || ast.IsTagName(n) {
+					return false
+				}
+				switch n.Kind {
+				case ast.KindJSDocImportTag:
+					return false
+				case ast.KindJSDocParameterTag, ast.KindJSDocPropertyTag,
+					ast.KindJSDocTypedefTag, ast.KindJSDocCallbackTag:
+					// Skip the tag's declared parameter/property/typedef name (which
+					// may be a QualifiedName or dotted ModuleDeclaration) while still
+					// inspecting its type expression and nested tags.
+					declName := n.Name()
+					n.ForEachChild(func(child *ast.Node) bool {
+						if child != declName {
+							collect(child)
+						}
+						return false
+					})
+					return false
+				case ast.KindIdentifier:
+					if !scope.IsReferenceIdentifier(n) {
+						return false
+					}
+					name := n.Text()
+					if len(globalByName[name]) == 0 {
+						return false
+					}
+					space := jsdocReferenceSpace(n)
+					if space == scope.ReferenceType && shadowedTypes[name] > 0 {
+						return false
+					}
+					if evalScope == nil {
+						evalScope = manager.Acquire(node)
+					}
+					decls := manager.ResolveFromScope(evalScope, n.Pos(), name, space)
+					if len(decls) > 0 && decls[0].Scope == manager.Global && decls[0].Kind == scope.DefImport {
+						if idx.names == nil {
+							idx.names = make(map[string]struct{})
+						}
+						idx.names[name] = struct{}{}
+					}
+					return false
+				}
+				n.ForEachChild(collect)
+				return false
+			}
+			for _, doc := range docs {
+				var docPushed []string
+				if jsdocHasLocalTemplateScope(doc) {
+					docPushed = pushJSDocTemplateNames(doc, &shadowedTypes, nil)
+				}
+				collect(doc)
+				popShadowedNames(shadowedTypes, docPushed)
+			}
+		}
+
+		node.ForEachChild(walk)
+		popShadowedNames(shadowedTypes, pushed)
+		return false
 	}
-	ast.ForEachChildAndJSDoc(file.AsNode(), file, walk)
+	walk(file.AsNode())
 }
 
 func reportUnusedImport(
@@ -1007,7 +1153,7 @@ func reportUnusedImport(
 	// path while skipping directive/fix work when only diagnostics are needed.
 	if !enableAutofix {
 		ctx.ReportNodeWithDeferredSuggestions(reportNode, message, func() []rule.RuleSuggestion {
-			if !mayBeJSXFactory {
+			if !mayBeJSXFactory && !jsdocRefs.has(ctx.SourceFile, reportNode.Text()) {
 				removals.add(binding)
 			}
 			fixes, suggestionMessage := getImportRemoveFix(ctx, binding, removals)
@@ -1160,7 +1306,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	var (
 		removals   importRemovals
 		directives commentDirectiveIndex
-		jsdocRefs  jsdocRefIndex
+		jsdocRefs  = jsdocRefIndex{manager: manager}
 	)
 
 	var (

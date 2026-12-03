@@ -1163,6 +1163,16 @@ func TestCatchTypeAnnotationAndComputedEnumMemberReferences(t *testing.T) {
 			t.Fatalf("expected ConditionalType.FalseType EvaluationScope to skip infer scope, got %#v", s)
 		}
 
+		mSpace := build(t, `import { Model } from './model'; export function f(Model: number) { return "probe"; }`)
+		spaceProbe := findProbe(mSpace.SourceFile)
+		spaceScope := mSpace.EvaluationScope(spaceProbe)
+		if decls := mSpace.ResolveFromScope(spaceScope, spaceProbe.Pos(), "Model", ReferenceType); len(decls) == 0 || decls[0].Scope != mSpace.Global || decls[0].Kind != DefImport {
+			t.Fatalf("expected ReferenceType lookup to skip value-only parameter and resolve import, got %#v", decls)
+		}
+		if decls := mSpace.ResolveFromScope(spaceScope, spaceProbe.Pos(), "Model", ReferenceValue); len(decls) == 0 || decls[0].Scope != spaceScope || decls[0].Kind != DefParameter {
+			t.Fatalf("expected ReferenceValue lookup to resolve inner parameter, got %#v", decls)
+		}
+
 		// `getScope` acquires a method signature's own scope for its computed
 		// key, but scope-manager evaluates that key in the enclosing scope.
 		mSig := build(t, `type Shape = { ["probe"]<React>(): void };`)

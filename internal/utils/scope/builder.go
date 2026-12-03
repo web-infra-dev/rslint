@@ -21,23 +21,20 @@ type builder struct {
 	referenceNames    map[string]struct{}
 	isJSFile          bool
 
-	curScope    *Scope
-	exprVisitor ast.Visitor
-	stmtVisitor ast.Visitor
-
-	scopeChunk  []Scope
-	varChunk    []Variable
-	varChunks   [][]Variable
-	varPtrChunk []*Variable
-	refChunk    []Reference
-	totalVars   int
+	scopeChunk    []Scope
+	varChunk      []Variable
+	firstVarChunk []Variable
+	varChunks     [][]Variable
+	varPtrChunk   []*Variable
+	refChunk      []Reference
+	totalVars     int
 }
 
 func (b *builder) push(kind Kind, block *ast.Node, parent *Scope) *Scope {
 	if len(b.scopeChunk) == 0 {
-		// Start at 1 for single-scope files (e.g. re-export barrels) and double
-		// geometrically (1, 2, 4, 8, 16, 32) as the scope tree grows.
-		b.scopeChunk = make([]Scope, min(len(b.manager.Scopes)+1, maxScopeChunkSize))
+		// Allocate 1 each for the first two scopes (avoiding slack in tiny
+		// 1- or 2-scope files), then double geometrically (2, 4, 8, 16, 32).
+		b.scopeChunk = make([]Scope, min(max(len(b.manager.Scopes), 1), maxScopeChunkSize))
 	}
 	s := &b.scopeChunk[0]
 	b.scopeChunk = b.scopeChunk[1:]
@@ -54,7 +51,11 @@ func (b *builder) push(kind Kind, block *ast.Node, parent *Scope) *Scope {
 func (b *builder) addVar(s *Scope, v Variable) {
 	if len(b.varChunk) == 0 {
 		chunk := make([]Variable, min(max(b.totalVars, 2), maxVarChunkSize))
-		b.varChunks = append(b.varChunks, chunk)
+		if b.firstVarChunk == nil {
+			b.firstVarChunk = chunk
+		} else {
+			b.varChunks = append(b.varChunks, chunk)
+		}
 		b.varChunk = chunk
 	}
 	slot := &b.varChunk[0]
@@ -92,7 +93,7 @@ func (b *builder) finalizeVars() {
 		}
 	}
 	remaining := b.totalVars
-	for _, chunk := range b.varChunks {
+	appendChunk := func(chunk []Variable) {
 		count := min(len(chunk), remaining)
 		for i := range count {
 			v := &chunk[i]
@@ -100,26 +101,17 @@ func (b *builder) finalizeVars() {
 		}
 		remaining -= count
 	}
-}
-
-func (b *builder) visitExpressionChild(child *ast.Node) bool {
-	b.visitExpression(child, b.curScope)
-	return false
-}
-
-func (b *builder) visitStatementChild(child *ast.Node) bool {
-	b.visitStatement(child, b.curScope)
-	return false
+	appendChunk(b.firstVarChunk)
+	for _, chunk := range b.varChunks {
+		appendChunk(chunk)
+	}
 }
 
 func (b *builder) visitExpressionChildren(node *ast.Node, parent *Scope) {
-	if b.exprVisitor == nil {
-		b.exprVisitor = b.visitExpressionChild
-	}
-	prev := b.curScope
-	b.curScope = parent
-	node.ForEachChild(b.exprVisitor)
-	b.curScope = prev
+	node.ForEachChild(func(child *ast.Node) bool {
+		b.visitExpression(child, parent)
+		return false
+	})
 }
 
 // reference records `id` as a read/write of whatever binding it resolves to.
@@ -645,13 +637,10 @@ func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
 		}
 	default:
 		// Catch-all — traverse children.
-		if b.stmtVisitor == nil {
-			b.stmtVisitor = b.visitStatementChild
-		}
-		prev := b.curScope
-		b.curScope = parent
-		stmt.ForEachChild(b.stmtVisitor)
-		b.curScope = prev
+		stmt.ForEachChild(func(child *ast.Node) bool {
+			b.visitStatement(child, parent)
+			return false
+		})
 	}
 }
 

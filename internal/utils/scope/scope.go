@@ -313,10 +313,17 @@ func (m *Manager) ResolveValueAt(node *ast.Node, name string) []*Variable {
 // source position `pos` starting from lexical scope `start`, applying the same
 // function-header visibility and implicit `arguments` rules as real references.
 func (m *Manager) ResolveValueFromScope(start *Scope, pos int, name string) []*Variable {
+	return m.ResolveFromScope(start, pos, name, ReferenceValue)
+}
+
+// ResolveFromScope resolves a synthetic lookup of `name` in `space` at source
+// position `pos` starting from lexical scope `start`, applying the same
+// function-header visibility and implicit `arguments` rules as real references.
+func (m *Manager) ResolveFromScope(start *Scope, pos int, name string, space ReferenceSpace) []*Variable {
 	if m == nil || start == nil || name == "" {
 		return nil
 	}
-	decls, _ := m.resolveName(start, pos, name, true, false)
+	decls, _ := m.resolveName(start, pos, name, space.IncludesValue(), space.IncludesType())
 	return decls
 }
 
