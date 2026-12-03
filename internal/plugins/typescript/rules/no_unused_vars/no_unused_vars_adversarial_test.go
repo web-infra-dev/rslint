@@ -1143,10 +1143,37 @@ export function f(React: unknown) {
 }
 export const a = <span />;`,
 			},
+			// Preserved JSX (`jsx: "preserve"`) can be transformed with classic
+			// JSX downstream (e.g. esbuild), so hoisted imports and per-file
+			// `@jsx` / `@jsxFrag` factories must stay marked used.
+			{
+				Tsx:     true,
+				Options: map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+				Code: `export const root = <div />;
+import React from './factory.js';`,
+			},
+			{
+				Tsx:     true,
+				Options: map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+				Code: `/** @jsx h */
+/** @jsxFrag Frag */
+import { h, Frag, label } from './factory.js';
+export const root = <><div />{label}</>;`,
+			},
+			// Unparseable `@jsx` directive falls back to compilerOptions / React,
+			// matching tsc and keeping required imports intact under autofix.
+			{
+				Tsx:     true,
+				Options: map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+				Code: `/** @jsx - classic note */
+import React from 'react';
+export const App = () => <div />;`,
+			},
 			// ConditionalType.FalseType is outside the `infer React` scope, so
 			// `<div />` there does not consume the pragma lookup before `g(React)`.
 			{
-				Tsx: true,
+				Tsx:      true,
+				TSConfig: "tsconfig.react-jsx.json",
 				Code: `declare function k(x: unknown): symbol;
 export type T<X> = X extends infer React
   ? React
@@ -1324,22 +1351,11 @@ f({});`,
 					Column:    5,
 				}},
 			},
-			// Automatic JSX (`react-jsx`) and `preserve` stop after the first
-			// resolved factory binding and account for declaration order.
+			// Automatic JSX (`react-jsx`) stops after the first resolved factory
+			// binding and accounts for declaration order.
 			{
 				Tsx:      true,
 				TSConfig: "tsconfig.react-jsx.json",
-				Code: `import React from 'react';
-export const outside = <div />;
-export function view(React: unknown) { return <span />; }`,
-				Errors: []rule_tester.InvalidTestCaseError{{
-					MessageId: "unusedVar",
-					Line:      3,
-					Column:    22,
-				}},
-			},
-			{
-				Tsx: true,
 				Code: `import React from 'react';
 export const outside = <div />;
 export function view(React: unknown) { return <span />; }`,
@@ -1402,9 +1418,10 @@ const React = 1;`,
 				}},
 			},
 			// First JSX inside a named function expression named `React` consumes
-			// the factory lookup, leaving the top-level `import React` unused.
+			// the factory lookup in automatic mode, leaving `import React` unused.
 			{
-				Tsx: true,
+				Tsx:      true,
+				TSConfig: "tsconfig.react-jsx.json",
 				Code: `import React from 'react';
 export const f = function React() { return <div />; };
 export const g = <span />;`,
@@ -1464,9 +1481,11 @@ declare var [x]: [number];`,
 				}},
 			},
 			// JSX inside an interface computed key inside f(React) credits f's
-			// parameter first and consumes the per-file factory lookup.
+			// parameter first and consumes the per-file factory lookup in
+			// automatic mode.
 			{
-				Tsx: true,
+				Tsx:      true,
+				TSConfig: "tsconfig.react-jsx.json",
 				Code: `import React from 'react';
 declare function k(x: unknown): symbol;
 export function f(React: unknown) {
@@ -1492,9 +1511,10 @@ export const other = <span />;`,
 				}},
 			},
 			// Enclosing type-only `React` consumes the per-file factory lookup
-			// without marking the type binding used.
+			// in automatic mode without marking the type binding used.
 			{
-				Tsx: true,
+				Tsx:      true,
+				TSConfig: "tsconfig.react-jsx.json",
 				Code: `export function f() {
   type React = number;
   const x: React = 1;
@@ -1573,7 +1593,7 @@ func TestNoUnusedVarsIndependentJsxFactoryAndFragment(t *testing.T) {
 	}
 
 	t.Run("shared root name for jsxFactory and jsxFragmentFactory tracks independently", func(t *testing.T) {
-		for _, jsxMode := range []string{"preserve", "react"} {
+		for _, jsxMode := range []string{"react-jsx", "react"} {
 			t.Run(jsxMode, func(t *testing.T) {
 				tsconfig := fmt.Sprintf(`{"compilerOptions":{"jsx":%q,"jsxFactory":"preact.h","jsxFragmentFactory":"preact.Fragment","noLib":true},"files":["app.tsx"]}`, jsxMode)
 				code := `import preact from 'preact';
@@ -1590,7 +1610,7 @@ export function f(preact: unknown) {
 	})
 
 	t.Run("exported outer factory still allows inner fragment binding with same root name", func(t *testing.T) {
-		for _, jsxMode := range []string{"preserve", "react"} {
+		for _, jsxMode := range []string{"react-jsx", "react"} {
 			t.Run(jsxMode, func(t *testing.T) {
 				tsconfig := fmt.Sprintf(`{"compilerOptions":{"jsx":%q,"jsxFactory":"React.createElement","jsxFragmentFactory":"React.Fragment","noLib":true},"files":["app.tsx"]}`, jsxMode)
 				code := `/* exported React */
@@ -1640,6 +1660,51 @@ export const a = <></>;
 `
 		if diags := runTSX(t, tsconfig, code); len(diags) != 0 {
 			t.Fatalf("expected 0 diagnostics, got %#v", diags)
+		}
+	})
+
+	t.Run("syntax-only lint honors @jsxRuntime classic with @jsx and @jsxFrag pragmas", func(t *testing.T) {
+		root := "/virtual-syntax-only-jsx"
+		fileName := tspath.ResolvePath(root, "app.tsx")
+		code := `/** @jsxRuntime classic */
+/** @jsx h */
+/** @jsxFrag Frag */
+import { h, Frag, label } from './factory.js';
+export const root = <><div />{label}</>;
+`
+		fsys := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
+		host := utils.CreateCompilerHost(root, fsys)
+		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   []string{fileName},
+			Host:            host,
+			CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots: %v", err)
+		}
+		var diags []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program: prog,
+			File:    fileName,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     NoUnusedVarsRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoUnusedVarsRule.Run(ctx, []any{map[string]any{
+							"enableAutofixRemoval": map[string]any{"imports": true},
+						}})
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(d rule.RuleDiagnostic) { diags = append(diags, d) },
+			},
+		})
+		if len(diags) != 0 {
+			t.Fatalf("expected 0 diagnostics in syntax-only @jsx/@jsxFrag file, got %#v", diags)
 		}
 	})
 }

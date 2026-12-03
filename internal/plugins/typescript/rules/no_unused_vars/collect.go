@@ -1,4 +1,4 @@
-// cspell:ignore jsxruntime jsximportsource
+// cspell:ignore jsxfrag
 package no_unused_vars
 
 import (
@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
@@ -686,19 +686,20 @@ func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected 
 		return
 	}
 
-	factoryName, fragmentName, classicEmit, preserveConstEnums := jsxRuntimeConfig(ctx)
-	if classicEmit {
+	factoryName, fragmentName, automaticRuntime, preserveConstEnums := jsxRuntimeConfig(ctx)
+	if !automaticRuntime {
 		markClassicJSXFactoryUses(ctx.SourceFile, manager, collected, factoryName, fragmentName, preserveConstEnums)
 		return
 	}
 	markPragmaJSXFactoryUses(ctx.SourceFile, manager, collected, factoryName, fragmentName)
 }
 
-// markClassicJSXFactoryUses handles `jsx: "react"`, where TypeScript emits
-// concrete calls to the factory (and fragment factory) at every JSX node in
-// its own lexical scope. Checking every emitted JSX scope prevents import
-// autofix removal from deleting a runtime-required factory import when an
-// earlier JSX node resolves to a shadowed inner binding.
+// markClassicJSXFactoryUses handles classic, preserved, and syntax-only JSX
+// (any mode without an explicit automatic JSX runtime), where TypeScript or a
+// downstream bundler (esbuild, Babel, SWC) can emit concrete factory/fragment
+// calls at every JSX node in its own lexical scope. Checking every JSX scope
+// preserves hoisted imports and prevents import autofix removal from deleting
+// a runtime-required factory import.
 func markClassicJSXFactoryUses(
 	sourceFile *ast.SourceFile,
 	manager *scope.Manager,
@@ -759,10 +760,11 @@ func markClassicJSXFactoryUses(
 }
 
 // markPragmaJSXFactoryUses mirrors @typescript-eslint/scope-manager's
-// Referencer for non-classic JSX modes (such as `react-jsx`, `react-jsxdev`,
-// and `preserve`): track factory and fragment lookups independently, account
-// for declaration order, and stop crediting each one after the first JSX node
-// resolves a prior binding in an enclosing scope.
+// Referencer for explicit automatic JSX runtimes (`react-jsx`, `react-jsxdev`,
+// `@jsxRuntime automatic`, `@jsxImportSource`): track factory and fragment
+// lookups independently, account for declaration order, and stop crediting
+// each one after the first JSX node resolves a prior binding in an enclosing
+// scope.
 func markPragmaJSXFactoryUses(
 	sourceFile *ast.SourceFile,
 	manager *scope.Manager,
@@ -822,40 +824,61 @@ func markPragmaJSXFactoryUses(
 	sourceFile.AsNode().ForEachChild(visit)
 }
 
-func jsxRuntimeConfig(ctx rule.RuleContext) (factory string, fragment string, classicEmit bool, preserveConstEnums bool) {
-	namespace := "React"
-	runtimePragma := ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(ctx.SourceFile, "jsxruntime"), "factory")
-	importSourcePragma := ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(ctx.SourceFile, "jsximportsource"), "factory")
-	var opts *core.CompilerOptions
-	if ctx.Program() != nil {
+func jsxRuntimeConfig(ctx rule.RuleContext) (factory string, fragment string, automaticRuntime bool, preserveConstEnums bool) {
+	opts := &core.CompilerOptions{}
+	if ctx.Program() != nil && ctx.Program().Options() != nil {
 		opts = ctx.Program().Options()
 	}
-	if opts != nil {
-		if opts.ReactNamespace != "" {
-			namespace = typescriptutil.JSXFactoryRoot(opts.ReactNamespace)
+	file := ctx.SourceFile
+	// Reuse tsgo's exact runtime resolver: returns non-empty only for explicit
+	// automatic runtimes (`react-jsx`, `react-jsxdev`, `jsxImportSource`,
+	// `@jsxImportSource`, `@jsxRuntime automatic`), and `""` when overridden by
+	// `@jsxRuntime classic` or under `react` / `preserve` / `react-native` /
+	// syntax-only runs.
+	automaticRuntime = ast.GetJSXImplicitImportBase(opts, file) != ""
+	preserveConstEnums = opts.ShouldPreserveConstEnums()
+
+	rootName := func(raw string) string {
+		if raw == "" {
+			return ""
 		}
-		classicEmit = opts.Jsx == core.JsxEmitReact
-		preserveConstEnums = opts.ShouldPreserveConstEnums()
-	}
-	switch {
-	case runtimePragma == "classic":
-		classicEmit = true
-	case runtimePragma == "automatic" || importSourcePragma != "":
-		classicEmit = false
+		if entity := parser.ParseIsolatedEntityName(raw); entity != nil {
+			return ast.GetFirstIdentifier(entity).Text()
+		}
+		return ""
 	}
 
-	factory = namespace
-	if opts != nil && opts.JsxFactory != "" {
-		factory = typescriptutil.JSXFactoryRoot(opts.JsxFactory)
+	namespace := rootName(opts.ReactNamespace)
+	if namespace == "" {
+		namespace = "React"
 	}
-	if opts != nil && opts.JsxFragmentFactory != "" {
-		fragment = typescriptutil.JSXFactoryRoot(opts.JsxFragmentFactory)
-	} else if classicEmit && factory != namespace {
-		// Under classic emit with a custom jsxFactory and no jsxFragmentFactory,
-		// TypeScript emits `factory(<namespace>.Fragment, null)` for fragments.
+
+	if !automaticRuntime {
+		// In classic/preserved/syntax-only modes, per-file `@jsx` and `@jsxFrag`
+		// directives override compiler options. Unparseable `@jsx` / `jsxFactory`
+		// values fall back `@jsx` -> `opts.JsxFactory` -> `namespace`, matching
+		// tsc's JSX factory resolution.
+		factory = rootName(ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(file, "jsx"), "factory"))
+		if fragPragma := ast.GetPragmaFromSourceFile(file, "jsxfrag"); fragPragma != nil {
+			fragment = rootName(ast.GetPragmaArgument(fragPragma, "factory"))
+		} else {
+			fragment = rootName(opts.JsxFragmentFactory)
+		}
+	} else {
+		fragment = rootName(opts.JsxFragmentFactory)
+	}
+	if factory == "" {
+		factory = rootName(opts.JsxFactory)
+	}
+	if factory == "" {
+		factory = namespace
+	}
+	if fragment == "" && !automaticRuntime && factory != namespace {
+		// Under classic emit with a custom factory and no explicit fragment
+		// factory, TypeScript emits `factory(<namespace>.Fragment, null)`.
 		fragment = namespace
 	}
-	return factory, fragment, classicEmit, preserveConstEnums
+	return factory, fragment, automaticRuntime, preserveConstEnums
 }
 
 func forInBodyIsSingleReturn(body *ast.Node) bool {

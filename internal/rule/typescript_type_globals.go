@@ -276,7 +276,7 @@ func DefaultLibraryTypeGlobalsFor(p *program.Program) DefaultLibraryTypeGlobals 
 			}
 		}
 		for _, sf := range umdFiles {
-			if umdExportsSupplyType(sf, names) {
+			if umdExportsSupplyType(p, sf, names) {
 				for name := range sf.GlobalExports {
 					names[name] = struct{}{}
 				}
@@ -343,102 +343,374 @@ func collectDefaultLibTypeNames(statements []*ast.Node, names map[string]struct{
 	}
 }
 
+// boundTarget represents a resolved bound entity during default-lib UMD export
+// analysis: a concrete symbol in `sf`, a whole module (`isModule`), a global
+// fallback identifier (`globalName`), or an unresolved external target
+// (`unresolved`, treated conservatively as potentially type-bearing).
+type boundTarget struct {
+	sf         *ast.SourceFile
+	sym        *ast.Symbol
+	globalName string
+	isModule   bool
+	unresolved bool
+}
+
+type moduleExportKey struct {
+	sf   *ast.SourceFile
+	name string
+}
+
+type umdResolutionStack struct {
+	files   map[*ast.SourceFile]bool
+	symbols map[*ast.Symbol]bool
+	exports map[moduleExportKey]bool
+}
+
 // umdExportsSupplyType reports whether a bound `.d.ts` external module's UMD
 // `export as namespace` global exposes a type or namespace (rather than a
 // value-only target such as `declare const runtime: ...; export = runtime;`).
-func umdExportsSupplyType(sf *ast.SourceFile, globalTypes map[string]struct{}) bool {
-	if sf.Symbol == nil || sf.Symbol.Exports == nil {
+func umdExportsSupplyType(p *program.Program, sf *ast.SourceFile, globalTypes map[string]struct{}) bool {
+	return targetSuppliesType(p, boundTarget{sf: sf, isModule: true}, globalTypes, &umdResolutionStack{})
+}
+
+func targetSuppliesType(p *program.Program, target boundTarget, globalTypes map[string]struct{}, active *umdResolutionStack) bool {
+	if target.unresolved {
 		return true
 	}
-	exportEquals := sf.Symbol.Exports[ast.InternalSymbolNameExportEquals]
-	if exportEquals == nil {
-		// Without `export =`, `export as namespace` aliases the module's own
-		// ValueModule symbol (SymbolFlags.Value | SymbolFlags.Namespace), which
-		// matches `declare namespace` in TypeScript.
-		return true
+	if target.isModule {
+		if target.sf == nil {
+			return false
+		}
+		if active.files == nil {
+			active.files = make(map[*ast.SourceFile]bool)
+		}
+		if active.files[target.sf] {
+			return false
+		}
+		active.files[target.sf] = true
+		defer delete(active.files, target.sf)
+
+		if target.sf.Symbol == nil || target.sf.Symbol.Exports == nil {
+			return true
+		}
+		exportEquals := target.sf.Symbol.Exports[ast.InternalSymbolNameExportEquals]
+		if exportEquals == nil {
+			// Without `export =`, `export as namespace` aliases the module's own
+			// ValueModule symbol (SymbolFlags.Value | SymbolFlags.Namespace), which
+			// matches `declare namespace` in TypeScript.
+			return true
+		}
+		return targetSuppliesType(p, boundTarget{sf: target.sf, sym: exportEquals}, globalTypes, active)
 	}
-	decl := exportEquals.ValueDeclaration
-	if decl == nil && len(exportEquals.Declarations) > 0 {
-		decl = exportEquals.Declarations[0]
-	}
-	if decl == nil || decl.Kind != ast.KindExportAssignment {
-		return false
-	}
-	ea := decl.AsExportAssignment()
-	if ea == nil || !ea.IsExportEquals || ea.Expression == nil {
-		return false
-	}
-	// Do not unwrap parentheses: `export = (Runtime)` is value-only in TS.
-	sym := resolveBoundEntitySymbol(sf, sf.AsNode(), ea.Expression, nil)
-	if sym == nil {
-		if ast.IsIdentifier(ea.Expression) {
-			_, ok := globalTypes[ea.Expression.Text()]
+	if target.sym == nil {
+		if target.globalName != "" {
+			_, ok := globalTypes[target.globalName]
 			return ok
 		}
 		return false
 	}
-	return symbolSuppliesType(sf, sym, globalTypes, nil)
-}
 
-func symbolSuppliesType(sf *ast.SourceFile, sym *ast.Symbol, globalTypes map[string]struct{}, seen map[*ast.Symbol]bool) bool {
-	if sym == nil {
-		return false
-	}
-	flags := sym.CombinedLocalAndExportSymbolFlags()
+	flags := target.sym.CombinedLocalAndExportSymbolFlags()
 	if flags&(ast.SymbolFlagsType|ast.SymbolFlagsNamespace) != 0 {
 		return true
 	}
 	if flags&ast.SymbolFlagsAlias == 0 {
 		return false
 	}
-	if seen == nil {
-		seen = make(map[*ast.Symbol]bool)
+	if active.symbols == nil {
+		active.symbols = make(map[*ast.Symbol]bool)
 	}
-	if seen[sym] {
+	if active.symbols[target.sym] {
 		return false
 	}
-	seen[sym] = true
-	for _, decl := range symbolDeclarations(sym) {
-		if decl == nil {
-			continue
+	active.symbols[target.sym] = true
+	defer delete(active.symbols, target.sym)
+
+	found := false
+	forEachSymbolDeclaration(target.sym, func(decl *ast.Node) bool {
+		hop, ok := resolveAliasDecl(p, target.sf, decl, active)
+		if ok && targetSuppliesType(p, hop, globalTypes, active) {
+			found = true
+			return true
 		}
-		if decl.Kind == ast.KindImportEqualsDeclaration {
-			ie := decl.AsImportEqualsDeclaration()
-			if ie == nil || ie.ModuleReference == nil {
-				continue
-			}
-			if ie.ModuleReference.Kind == ast.KindExternalModuleReference {
-				return true
-			}
-			if target := resolveBoundEntitySymbol(sf, decl.Parent, ie.ModuleReference, seen); target != nil {
-				if symbolSuppliesType(sf, target, globalTypes, seen) {
-					return true
-				}
-			} else if ast.IsIdentifier(ie.ModuleReference) {
-				if _, ok := globalTypes[ie.ModuleReference.Text()]; ok {
-					return true
-				}
-			}
-			continue
-		}
-		// External ES import (`import { Foo }`, `import Foo`, `import * as NS`)
-		// may refer to a type or namespace in another file.
-		return true
-	}
-	return false
+		return false
+	})
+	return found
 }
 
-func symbolDeclarations(sym *ast.Symbol) []*ast.Node {
-	if sym == nil {
+func resolveAliasDecl(p *program.Program, sf *ast.SourceFile, decl *ast.Node, active *umdResolutionStack) (boundTarget, bool) {
+	switch decl.Kind {
+	case ast.KindImportEqualsDeclaration:
+		ie := decl.AsImportEqualsDeclaration()
+		if ie == nil || ie.ModuleReference == nil {
+			return boundTarget{}, false
+		}
+		if ie.ModuleReference.Kind == ast.KindExternalModuleReference {
+			emr := ie.ModuleReference.AsExternalModuleReference()
+			if emr == nil || emr.Expression == nil {
+				return boundTarget{}, false
+			}
+			return resolveModuleTarget(p, sf, emr.Expression), true
+		}
+		return resolveEntityTarget(p, sf, decl.Parent, ie.ModuleReference, active), true
+
+	case ast.KindNamespaceImport:
+		importDecl := ast.FindAncestorKind(decl, ast.KindImportDeclaration)
+		if importDecl == nil {
+			return boundTarget{unresolved: true}, true
+		}
+		return resolveModuleTarget(p, sf, importDecl.AsImportDeclaration().ModuleSpecifier), true
+
+	case ast.KindNamespaceExport:
+		exportDecl := ast.FindAncestorKind(decl, ast.KindExportDeclaration)
+		if exportDecl == nil {
+			return boundTarget{unresolved: true}, true
+		}
+		return resolveModuleTarget(p, sf, exportDecl.AsExportDeclaration().ModuleSpecifier), true
+
+	case ast.KindImportClause:
+		importDecl := ast.FindAncestorKind(decl, ast.KindImportDeclaration)
+		if importDecl == nil {
+			return boundTarget{unresolved: true}, true
+		}
+		modTarget := resolveModuleTarget(p, sf, importDecl.AsImportDeclaration().ModuleSpecifier)
+		return resolveTargetMember(p, modTarget, ast.InternalSymbolNameDefault, active), true
+
+	case ast.KindImportSpecifier:
+		importDecl := ast.FindAncestorKind(decl, ast.KindImportDeclaration)
+		if importDecl == nil {
+			return boundTarget{unresolved: true}, true
+		}
+		spec := decl.AsImportSpecifier()
+		if spec == nil {
+			return boundTarget{}, false
+		}
+		exportName := spec.PropertyName
+		if exportName == nil {
+			exportName = spec.Name()
+		}
+		if !isModuleExportName(exportName) {
+			return boundTarget{}, false
+		}
+		modTarget := resolveModuleTarget(p, sf, importDecl.AsImportDeclaration().ModuleSpecifier)
+		return resolveTargetMember(p, modTarget, exportName.Text(), active), true
+
+	case ast.KindExportSpecifier:
+		spec := decl.AsExportSpecifier()
+		if spec == nil {
+			return boundTarget{}, false
+		}
+		local := spec.PropertyName
+		if local == nil {
+			local = spec.Name()
+		}
+		exportDecl := ast.FindAncestorKind(decl, ast.KindExportDeclaration)
+		if exportDecl != nil && exportDecl.AsExportDeclaration().ModuleSpecifier != nil {
+			if !isModuleExportName(local) {
+				return boundTarget{}, false
+			}
+			modTarget := resolveModuleTarget(p, sf, exportDecl.AsExportDeclaration().ModuleSpecifier)
+			return resolveTargetMember(p, modTarget, local.Text(), active), true
+		}
+		if local == nil || !ast.IsIdentifier(local) {
+			return boundTarget{}, false
+		}
+		sym := lookupBoundSymbolInScope(sf, decl.Parent, local.Text())
+		if sym == nil {
+			return boundTarget{globalName: local.Text()}, true
+		}
+		return boundTarget{sf: sf, sym: sym}, true
+
+	case ast.KindExportAssignment:
+		ea := decl.AsExportAssignment()
+		if ea == nil || ea.Expression == nil {
+			return boundTarget{}, false
+		}
+		// Do not unwrap parentheses: `export = (Runtime)` is value-only in TS.
+		return resolveEntityTarget(p, sf, sf.AsNode(), ea.Expression, active), true
+
+	default:
+		if ast.IsAliasSymbolDeclaration(decl) {
+			return boundTarget{unresolved: true}, true
+		}
+		return boundTarget{}, false
+	}
+}
+
+func isModuleExportName(node *ast.Node) bool {
+	return node != nil && (ast.IsIdentifier(node) || ast.IsStringLiteral(node))
+}
+
+func resolveModuleTarget(p *program.Program, sf *ast.SourceFile, specifier *ast.Node) boundTarget {
+	targetSF := resolveModuleTargetFile(p, sf, specifier)
+	if targetSF == nil {
+		return boundTarget{unresolved: true}
+	}
+	return boundTarget{sf: targetSF, isModule: true}
+}
+
+func resolveModuleTargetFile(p *program.Program, sf *ast.SourceFile, specifier *ast.Node) *ast.SourceFile {
+	if p == nil || sf == nil || specifier == nil || !ast.IsStringLiteralLike(specifier) {
 		return nil
 	}
-	if len(sym.Declarations) > 0 {
-		return sym.Declarations
+	resolved := p.GetResolvedModuleFromModuleSpecifier(sf, specifier)
+	if resolved == nil || resolved.ResolvedFileName == "" {
+		mode := p.GetModeForUsageLocation(sf, specifier)
+		resolved = p.ResolveModuleName(specifier.Text(), sf.FileName(), mode)
 	}
-	if sym.ExportSymbol != nil {
-		return sym.ExportSymbol.Declarations
+	if resolved == nil || resolved.ResolvedFileName == "" {
+		return nil
 	}
-	return nil
+	return p.GetSourceFileForResolvedModule(resolved.ResolvedFileName)
+}
+
+func resolveTargetMember(p *program.Program, target boundTarget, memberName string, active *umdResolutionStack) boundTarget {
+	if target.unresolved {
+		return boundTarget{unresolved: true}
+	}
+	if target.isModule {
+		return resolveModuleExport(p, target.sf, memberName, active)
+	}
+	if target.sym == nil {
+		return boundTarget{}
+	}
+	if member := symbolExportMember(target.sym, memberName); member != nil {
+		return boundTarget{sf: target.sf, sym: member}
+	}
+	if target.sym.CombinedLocalAndExportSymbolFlags()&ast.SymbolFlagsAlias == 0 {
+		return boundTarget{}
+	}
+	if active.symbols == nil {
+		active.symbols = make(map[*ast.Symbol]bool)
+	}
+	if active.symbols[target.sym] {
+		return boundTarget{}
+	}
+	active.symbols[target.sym] = true
+	defer delete(active.symbols, target.sym)
+
+	var resolvedTarget boundTarget
+	forEachSymbolDeclaration(target.sym, func(decl *ast.Node) bool {
+		hop, ok := resolveAliasDecl(p, target.sf, decl, active)
+		if !ok {
+			return false
+		}
+		if resolved := resolveTargetMember(p, hop, memberName, active); resolved.sym != nil || resolved.isModule || resolved.unresolved {
+			resolvedTarget = resolved
+			return true
+		}
+		return false
+	})
+	return resolvedTarget
+}
+
+func resolveModuleExport(p *program.Program, sf *ast.SourceFile, exportName string, active *umdResolutionStack) boundTarget {
+	if sf == nil || sf.Symbol == nil || sf.Symbol.Exports == nil {
+		return boundTarget{}
+	}
+	key := moduleExportKey{sf: sf, name: exportName}
+	if active.exports == nil {
+		active.exports = make(map[moduleExportKey]bool)
+	}
+	if active.exports[key] {
+		return boundTarget{}
+	}
+	active.exports[key] = true
+	defer delete(active.exports, key)
+
+	if sym := sf.Symbol.Exports[exportName]; sym != nil {
+		return boundTarget{sf: sf, sym: sym}
+	}
+	if exportEquals := sf.Symbol.Exports[ast.InternalSymbolNameExportEquals]; exportEquals != nil {
+		if exportName == ast.InternalSymbolNameDefault {
+			return boundTarget{sf: sf, sym: exportEquals}
+		}
+		if resolved := resolveTargetMember(p, boundTarget{sf: sf, sym: exportEquals}, exportName, active); resolved.sym != nil || resolved.isModule || resolved.unresolved {
+			return resolved
+		}
+	}
+	// In JS/TS, `export *` never re-exports `default`.
+	if exportName == ast.InternalSymbolNameDefault {
+		return boundTarget{}
+	}
+	if exportStar := sf.Symbol.Exports[ast.InternalSymbolNameExportStar]; exportStar != nil {
+		var resolvedTarget boundTarget
+		sawUnresolved := false
+		forEachSymbolDeclaration(exportStar, func(decl *ast.Node) bool {
+			if decl.Kind != ast.KindExportDeclaration {
+				return false
+			}
+			ed := decl.AsExportDeclaration()
+			if ed == nil || ed.ModuleSpecifier == nil {
+				return false
+			}
+			targetSF := resolveModuleTargetFile(p, sf, ed.ModuleSpecifier)
+			if targetSF == nil {
+				sawUnresolved = true
+				return false
+			}
+			if resolved := resolveModuleExport(p, targetSF, exportName, active); resolved.sym != nil || resolved.isModule || resolved.unresolved {
+				resolvedTarget = resolved
+				return true
+			}
+			return false
+		})
+		if resolvedTarget.sym != nil || resolvedTarget.isModule || resolvedTarget.unresolved {
+			return resolvedTarget
+		}
+		if sawUnresolved {
+			return boundTarget{unresolved: true}
+		}
+	}
+	return boundTarget{}
+}
+
+func resolveEntityTarget(p *program.Program, sf *ast.SourceFile, scopeNode *ast.Node, expr *ast.Node, active *umdResolutionStack) boundTarget {
+	if sf == nil || expr == nil {
+		return boundTarget{}
+	}
+	switch expr.Kind {
+	case ast.KindIdentifier:
+		name := expr.Text()
+		if sym := lookupBoundSymbolInScope(sf, scopeNode, name); sym != nil {
+			return boundTarget{sf: sf, sym: sym}
+		}
+		return boundTarget{globalName: name}
+	case ast.KindPropertyAccessExpression:
+		pa := expr.AsPropertyAccessExpression()
+		if pa == nil || pa.Name() == nil || !ast.IsIdentifier(pa.Name()) {
+			return boundTarget{}
+		}
+		parent := resolveEntityTarget(p, sf, scopeNode, pa.Expression, active)
+		return resolveTargetMember(p, parent, pa.Name().Text(), active)
+	case ast.KindQualifiedName:
+		qn := expr.AsQualifiedName()
+		if qn == nil || qn.Right == nil || !ast.IsIdentifier(qn.Right) {
+			return boundTarget{}
+		}
+		parent := resolveEntityTarget(p, sf, scopeNode, qn.Left, active)
+		return resolveTargetMember(p, parent, qn.Right.Text(), active)
+	default:
+		return boundTarget{}
+	}
+}
+
+func forEachSymbolDeclaration(sym *ast.Symbol, visit func(*ast.Node) bool) {
+	if sym == nil {
+		return
+	}
+	for _, decl := range sym.Declarations {
+		if decl != nil && visit(decl) {
+			return
+		}
+	}
+	if sym.ExportSymbol != nil && sym.ExportSymbol != sym {
+		for _, decl := range sym.ExportSymbol.Declarations {
+			if decl != nil && visit(decl) {
+				return
+			}
+		}
+	}
 }
 
 func symbolExportMember(sym *ast.Symbol, name string) *ast.Symbol {
@@ -456,6 +728,20 @@ func symbolExportMember(sym *ast.Symbol, name string) *ast.Symbol {
 	return nil
 }
 
+func isPureExportSpecifierSymbol(sym *ast.Symbol) bool {
+	sawDecl := false
+	nonExportSpec := false
+	forEachSymbolDeclaration(sym, func(decl *ast.Node) bool {
+		sawDecl = true
+		if decl.Kind != ast.KindExportSpecifier && decl.Kind != ast.KindNamespaceExport {
+			nonExportSpec = true
+			return true
+		}
+		return false
+	})
+	return sawDecl && !nonExportSpec
+}
+
 func lookupBoundSymbolInScope(sf *ast.SourceFile, scopeNode *ast.Node, name string) *ast.Symbol {
 	for current := scopeNode; current != nil; current = current.Parent {
 		if current.Kind == ast.KindModuleDeclaration {
@@ -464,81 +750,23 @@ func lookupBoundSymbolInScope(sf *ast.SourceFile, scopeNode *ast.Node, name stri
 					return sym
 				}
 			}
-			if sym := symbolExportMember(current.Symbol(), name); sym != nil {
+			if sym := symbolExportMember(current.Symbol(), name); sym != nil && !isPureExportSpecifierSymbol(sym) {
 				return sym
 			}
 		}
 	}
-	if sf != nil && sf.Locals != nil {
-		return sf.Locals[name]
-	}
-	return nil
-}
-
-func resolveBoundEntitySymbol(sf *ast.SourceFile, scopeNode *ast.Node, expr *ast.Node, seen map[*ast.Symbol]bool) *ast.Symbol {
-	if sf == nil || expr == nil {
-		return nil
-	}
-	switch expr.Kind {
-	case ast.KindIdentifier:
-		return lookupBoundSymbolInScope(sf, scopeNode, expr.Text())
-	case ast.KindPropertyAccessExpression:
-		pa := expr.AsPropertyAccessExpression()
-		if pa == nil || pa.Name() == nil || !ast.IsIdentifier(pa.Name()) {
-			return nil
-		}
-		return resolveQualifiedMember(sf, scopeNode, pa.Expression, pa.Name().Text(), seen)
-	case ast.KindQualifiedName:
-		qn := expr.AsQualifiedName()
-		if qn == nil || qn.Right == nil || !ast.IsIdentifier(qn.Right) {
-			return nil
-		}
-		return resolveQualifiedMember(sf, scopeNode, qn.Left, qn.Right.Text(), seen)
-	default:
-		return nil
-	}
-}
-
-func resolveQualifiedMember(sf *ast.SourceFile, scopeNode *ast.Node, left *ast.Node, memberName string, seen map[*ast.Symbol]bool) *ast.Symbol {
-	parent := resolveBoundEntitySymbol(sf, scopeNode, left, seen)
-	if parent == nil {
-		return nil
-	}
-	if member := symbolExportMember(parent, memberName); member != nil {
-		return member
-	}
-	// If the qualifier is an alias (`import NS = RealNS` or `import * as Other`),
-	// unwrap local aliases or preserve external module aliases conservatively.
-	if parent.CombinedLocalAndExportSymbolFlags()&ast.SymbolFlagsAlias == 0 {
-		return nil
-	}
-	if seen == nil {
-		seen = make(map[*ast.Symbol]bool)
-	}
-	if seen[parent] {
-		return nil
-	}
-	seen[parent] = true
-	for _, decl := range symbolDeclarations(parent) {
-		if decl == nil {
-			continue
-		}
-		if decl.Kind == ast.KindImportEqualsDeclaration {
-			ie := decl.AsImportEqualsDeclaration()
-			if ie == nil || ie.ModuleReference == nil {
-				continue
+	if sf != nil {
+		if sf.Locals != nil {
+			if sym := sf.Locals[name]; sym != nil {
+				return sym
 			}
-			if ie.ModuleReference.Kind == ast.KindExternalModuleReference {
-				return parent
-			}
-			target := resolveBoundEntitySymbol(sf, decl.Parent, ie.ModuleReference, seen)
-			if member := symbolExportMember(target, memberName); member != nil {
-				return member
-			}
-			continue
 		}
-		// External ES namespace/default/named import qualifier (`Other.Sub`).
-		return parent
+		// Top-level `export import Alias = ...` is bound in sf.Symbol.Exports
+		// rather than sf.Locals; exclude pure export specifiers so `export { X }`
+		// never resolves to itself.
+		if sym := symbolExportMember(sf.Symbol, name); sym != nil && !isPureExportSpecifierSymbol(sym) {
+			return sym
+		}
 	}
 	return nil
 }

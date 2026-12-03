@@ -371,6 +371,266 @@ export as namespace Toolkit;
 		}
 	})
 
+	t.Run("cross-file UMD re-exports follow resolved sibling declaration files", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			files    map[string]string
+			wantType bool
+		}{
+			{
+				name: "CJS require of value-only sibling module is value-only",
+				files: map[string]string{
+					"runtime.d.ts": `declare const api: { readonly version: string };
+export = api;
+`,
+					"index.d.ts": `import runtime = require('./runtime');
+export = runtime;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "CJS require of class-exporting sibling module supplies type",
+				files: map[string]string{
+					"runtime.d.ts": `declare class Api { readonly version: string }
+export = Api;
+`,
+					"index.d.ts": `import runtime = require('./runtime');
+export = runtime;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "ES named import of value-only sibling export is value-only",
+				files: map[string]string{
+					"runtime.d.ts": `export declare const api: { readonly version: string };
+`,
+					"index.d.ts": `import { api } from './runtime';
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "ES named import of type sibling export supplies type",
+				files: map[string]string{
+					"runtime.d.ts": `export interface Api { readonly version: string }
+`,
+					"index.d.ts": `import { Api } from './runtime';
+export = Api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "ES default import of value-only default export is value-only",
+				files: map[string]string{
+					"runtime.d.ts": `declare const api: { readonly version: string };
+export default api;
+`,
+					"index.d.ts": `import api from './runtime';
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "ES namespace import qualified value member is value-only",
+				files: map[string]string{
+					"runtime.d.ts": `export declare const api: number;
+`,
+					"index.d.ts": `import * as NS from './runtime';
+export = NS.api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "diamond export star does not poison shared leaf module",
+				files: map[string]string{
+					"leaf.d.ts":   `export class Api { x: number }`,
+					"shared.d.ts": `export * from './leaf';`,
+					"a.d.ts":      `export * from './shared';`,
+					"b.d.ts":      `export { Api as Target } from './shared';`,
+					"barrel.d.ts": "export * from './a';\nexport * from './b';\n",
+					"index.d.ts": `import { Target } from './barrel';
+export = Target;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "named namespace import value member is value-only",
+				files: map[string]string{
+					"runtime.d.ts": `export namespace NS { export const version: string; }`,
+					"index.d.ts": `import { NS } from './runtime';
+export = NS.version;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "named namespace import class member via alias hop supplies type",
+				files: map[string]string{
+					"runtime.d.ts": `export namespace NS { export class Sub {} }`,
+					"index.d.ts": `import { NS } from './runtime';
+import Alias = NS.Sub;
+export = Alias;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "chained CJS export equals member access supplies type",
+				files: map[string]string{
+					"inner.d.ts": `export class Api { x: number }`,
+					"runtime.d.ts": `import inner = require('./inner');
+export = inner;
+`,
+					"index.d.ts": `import runtime = require('./runtime');
+export = runtime.Api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "named default import of CJS export equals class supplies type",
+				files: map[string]string{
+					"runtime.d.ts": `declare class Api {}
+export = Api;
+`,
+					"index.d.ts": `import { default as Api } from './runtime';
+export = Api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "top-level export import re-exported by name supplies type",
+				files: map[string]string{
+					"runtime.d.ts": `export namespace NS { export class Sub {} }
+export import Alias = NS.Sub;
+export { Alias as Re };
+`,
+					"index.d.ts": `import { Re } from './runtime';
+export = Re;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "import alias merged with local interface on value property stays value-only",
+				files: map[string]string{
+					"runtime.d.ts": `export declare const Foo: { bar: number };`,
+					"index.d.ts": `import { Foo } from './runtime';
+interface Foo { extra: string }
+export = Foo.bar;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "merged export import and export interface preserves ExportSymbol declarations",
+				files: map[string]string{
+					"a.d.ts": `export namespace Inner { export class Bar {} }`,
+					"helper.d.ts": `import { Inner } from './a';
+export import Foo = Inner;
+export interface Foo { extra: string }
+export { Foo as Re };
+`,
+					"index.d.ts": `import { Re } from './helper';
+export = Re.Bar;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "ES2022 string-literal module export name supplies type",
+				files: map[string]string{
+					"runtime.d.ts": `declare class Api { x: number }
+export { Api as "my-api" };
+`,
+					"index.d.ts": `import { "my-api" as Api } from './runtime';
+export = Api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "unresolved ambient export star falls back conservatively to type-bearing",
+				files: map[string]string{
+					"barrel.d.ts": `export * from "ambient-pkg";`,
+					"index.d.ts": `import { Api } from './barrel';
+export = Api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "circular CJS re-exports terminate safely",
+				files: map[string]string{
+					"a.d.ts": `import b = require('./b');
+export = b;
+`,
+					"b.d.ts": `import a = require('./a');
+export = a;
+`,
+					"index.d.ts": `import a = require('./a');
+export = a;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := "/virtual-umd-cross-file"
+				baseFS := bundled.WrapFS(osvfs.FS())
+				virtualFiles := map[string]string{
+					root + "/tsconfig.json":                                 `{"compilerOptions":{"target":"es5","lib":["es5","dom"],"libReplacement":true,"types":[]},"files":["index.ts"]}`,
+					root + "/node_modules/@typescript/lib-dom/package.json": `{"name":"@typescript/lib-dom","version":"1.0.0","types":"index.d.ts"}`,
+					root + "/index.ts":                                      `type Toolkit = string;`,
+				}
+				for rel, content := range tc.files {
+					virtualFiles[root+"/node_modules/@typescript/lib-dom/"+rel] = content
+				}
+				fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+				host := utils.CreateCompilerHost(root, fsys)
+				cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+				if err != nil {
+					t.Fatalf("CreateProgram: %v", err)
+				}
+				boundProg, err := lintprogram.NewFromBoundSources(cp, cp.SourceFiles())
+				if err != nil {
+					t.Fatalf("NewFromBoundSources: %v", err)
+				}
+				for _, prog := range []*lintprogram.Program{lintprogram.NewFromCompiler(cp), boundProg} {
+					globals := DefaultLibraryTypeGlobalsFor(prog)
+					if !globals.Configured() || globals.Has("Toolkit") != tc.wantType {
+						t.Fatalf("Toolkit: configured=%t has=%t, want (true, %t)", globals.Configured(), globals.Has("Toolkit"), tc.wantType)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("script replacement lib collects global blocks inside ambient module declarations", func(t *testing.T) {
 		baseFS := bundled.WrapFS(osvfs.FS())
 		virtualFiles := map[string]string{
