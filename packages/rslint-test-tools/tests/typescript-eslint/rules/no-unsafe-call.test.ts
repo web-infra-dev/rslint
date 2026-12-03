@@ -1,19 +1,18 @@
-import { noFormat, RuleTester } from '@typescript-eslint/rule-tester';
+// Upstream test cases from typescript-eslint v8.74.0.
+// https://github.com/typescript-eslint/typescript-eslint/blob/v8.74.0/packages/eslint-plugin/tests/rules/no-unsafe-call.test.ts
+import { RuleTester } from '@rslint/rule-tester';
+import { config } from '../config';
 
-
-import { getFixturesRootDir } from '../RuleTester';
-
-const ruleTester = new RuleTester({
+new RuleTester({
+  ...config,
   languageOptions: {
+    ...config.languageOptions,
     parserOptions: {
+      ...config.languageOptions?.parserOptions,
       project: './tsconfig.noImplicitThis.json',
-      projectService: false,
-      tsconfigRootDir: getFixturesRootDir(),
     },
   },
-});
-
-ruleTester.run('no-unsafe-call', {
+}).run('no-unsafe-call', {
   valid: [
     `
 function foo(x: () => void) {
@@ -35,23 +34,23 @@ function foo(x: { a?: () => void }) {
     "const x = import('./foo');",
     // https://github.com/typescript-eslint/typescript-eslint/issues/1825
     `
-      let foo: any = 23;
-      String(foo); // ERROR: Unsafe call of an any typed value
+let foo: any = 23;
+String(foo); // ERROR: Unsafe call of an any typed value
     `,
     // TS 3.9 changed this to be safe
     `
-      function foo<T extends any>(x: T) {
-        x();
-      }
+function foo<T extends any>(x: T) {
+  x();
+}
     `,
     `
-      // create a scope since it's illegal to declare a duplicate identifier
-      // 'Function' in the global script scope.
-      {
-        type Function = () => void;
-        const notGlobalFunctionType: Function = (() => {}) as Function;
-        notGlobalFunctionType();
-      }
+// create a scope since it's illegal to declare a duplicate identifier
+// 'Function' in the global script scope.
+{
+  type Function = () => void;
+  const notGlobalFunctionType: Function = (() => {}) as Function;
+  notGlobalFunctionType();
+}
     `,
     `
 interface SurprisinglySafe extends Function {
@@ -84,11 +83,11 @@ safe();
     `,
     // Function has type FunctionConstructor, so it's not within this rule's purview
     `
-      new Function('lol');
+new Function('lol');
     `,
     // Function has type FunctionConstructor, so it's not within this rule's purview
     `
-      Function('lol');
+Function('lol');
     `,
   ],
   invalid: [
@@ -100,13 +99,12 @@ function foo(x: any) {
       `,
       errors: [
         {
-          column: 3,
-          data: {
-            type: '`any`',
-          },
-          endColumn: 4,
-          line: 3,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of an `any` typed value.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 4,
         },
       ],
     },
@@ -118,13 +116,12 @@ function foo(x: any) {
       `,
       errors: [
         {
-          column: 3,
-          data: {
-            type: '`any`',
-          },
-          endColumn: 4,
-          line: 3,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of an `any` typed value.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 4,
         },
       ],
     },
@@ -136,13 +133,12 @@ function foo(x: any) {
       `,
       errors: [
         {
-          column: 3,
-          data: {
-            type: '`any`',
-          },
-          endColumn: 18,
-          line: 3,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of an `any` typed value.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 18,
         },
       ],
     },
@@ -154,13 +150,12 @@ function foo(x: any) {
       `,
       errors: [
         {
-          column: 3,
-          data: {
-            type: '`any`',
-          },
-          endColumn: 18,
-          line: 3,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of an `any` typed value.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 18,
         },
       ],
     },
@@ -172,13 +167,12 @@ function foo(x: { a: any }) {
       `,
       errors: [
         {
-          column: 3,
-          data: {
-            type: '`any`',
-          },
-          endColumn: 6,
-          line: 3,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of an `any` typed value.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 6,
         },
       ],
     },
@@ -190,13 +184,12 @@ function foo(x: { a: any }) {
       `,
       errors: [
         {
-          column: 3,
-          data: {
-            type: '`any`',
-          },
-          endColumn: 7,
-          line: 3,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of an `any` typed value.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 7,
         },
       ],
     },
@@ -208,13 +201,12 @@ function foo(x: { a: any }) {
       `,
       errors: [
         {
-          column: 3,
-          data: {
-            type: '`any`',
-          },
-          endColumn: 6,
-          line: 3,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of an `any` typed value.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 6,
         },
       ],
     },
@@ -224,7 +216,16 @@ function foo(x: any) {
   new x();
 }
       `,
-      errors: [{ messageId: 'unsafeNew' }],
+      errors: [
+        {
+          messageId: 'unsafeNew',
+          message: 'Unsafe construction of an `any` typed value.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 10,
+        },
+      ],
     },
     {
       code: `
@@ -232,7 +233,16 @@ function foo(x: { a: any }) {
   new x.a();
 }
       `,
-      errors: [{ messageId: 'unsafeNew' }],
+      errors: [
+        {
+          messageId: 'unsafeNew',
+          message: 'Unsafe construction of an `any` typed value.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 12,
+        },
+      ],
     },
     {
       code: `
@@ -240,7 +250,16 @@ function foo(x: any) {
   x\`foo\`;
 }
       `,
-      errors: [{ messageId: 'unsafeTemplateTag' }],
+      errors: [
+        {
+          messageId: 'unsafeTemplateTag',
+          message: 'Unsafe use of an `any` typed template tag.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 4,
+        },
+      ],
     },
     {
       code: `
@@ -248,15 +267,43 @@ function foo(x: { tag: any }) {
   x.tag\`foo\`;
 }
       `,
-      errors: [{ messageId: 'unsafeTemplateTag' }],
+      errors: [
+        {
+          messageId: 'unsafeTemplateTag',
+          message: 'Unsafe use of an `any` typed template tag.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 8,
+        },
+      ],
     },
-
     {
-      code: noFormat`
+      code: `
 const methods = {
   methodA() {
     return this.methodB()
   },
+  methodB() {
+    return true
+  },
+};
+      `,
+      errors: [
+        {
+          messageId: 'unsafeCallThis',
+          message:
+            'Unsafe call of an `any` typed value. `this` is typed as an `any`.\nYou can try to fix this by turning on the `noImplicitThis` compiler option, or adding a `this` parameter to the function.',
+          line: 4,
+          column: 12,
+          endLine: 4,
+          endColumn: 24,
+        },
+      ],
+    },
+    {
+      code: `
+const methods = {
   methodB() {
     return true
   },
@@ -267,33 +314,13 @@ const methods = {
       `,
       errors: [
         {
-          column: 12,
-          endColumn: 24,
-          line: 4,
           messageId: 'unsafeCallThis',
-        },
-        {
+          message:
+            'Unsafe call of an `any` typed value. `this` is typed as an `any`.\nYou can try to fix this by turning on the `noImplicitThis` compiler option, or adding a `this` parameter to the function.',
+          line: 7,
           column: 12,
+          endLine: 7,
           endColumn: 16,
-          line: 10,
-          messageId: 'unsafeCallThis',
-        },
-      ],
-    },
-    {
-      code: `
-let value: NotKnown;
-value();
-      `,
-      errors: [
-        {
-          column: 1,
-          data: {
-            type: '`error` type',
-          },
-          endColumn: 6,
-          line: 3,
-          messageId: 'unsafeCall',
         },
       ],
     },
@@ -304,11 +331,12 @@ t();
       `,
       errors: [
         {
-          data: {
-            type: '`Function`',
-          },
-          line: 3,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of a `Function` typed value.',
+          line: 3,
+          column: 1,
+          endLine: 3,
+          endColumn: 2,
         },
       ],
     },
@@ -319,11 +347,12 @@ f\`oo\`;
       `,
       errors: [
         {
-          data: {
-            type: '`Function`',
-          },
-          line: 3,
           messageId: 'unsafeTemplateTag',
+          message: 'Unsafe use of a `Function` typed template tag.',
+          line: 3,
+          column: 1,
+          endLine: 3,
+          endColumn: 2,
         },
       ],
     },
@@ -336,11 +365,12 @@ if (typeof maybeFunction === 'function') {
       `,
       errors: [
         {
-          data: {
-            type: '`Function`',
-          },
-          line: 4,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of a `Function` typed value.',
+          line: 4,
+          column: 3,
+          endLine: 4,
+          endColumn: 16,
         },
       ],
     },
@@ -352,11 +382,12 @@ unsafe();
       `,
       errors: [
         {
-          data: {
-            type: '`Function`',
-          },
-          line: 4,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of a `Function` typed value.',
+          line: 4,
+          column: 1,
+          endLine: 4,
+          endColumn: 7,
         },
       ],
     },
@@ -368,11 +399,12 @@ unsafe\`bad\`;
       `,
       errors: [
         {
-          data: {
-            type: '`Function`',
-          },
-          line: 4,
           messageId: 'unsafeTemplateTag',
+          message: 'Unsafe use of a `Function` typed template tag.',
+          line: 4,
+          column: 1,
+          endLine: 4,
+          endColumn: 7,
         },
       ],
     },
@@ -384,11 +416,12 @@ new unsafe();
       `,
       errors: [
         {
-          data: {
-            type: '`Function`',
-          },
-          line: 4,
           messageId: 'unsafeNew',
+          message: 'Unsafe construction of a `Function` typed value.',
+          line: 4,
+          column: 1,
+          endLine: 4,
+          endColumn: 13,
         },
       ],
     },
@@ -402,11 +435,12 @@ new unsafe();
       `,
       errors: [
         {
-          data: {
-            type: '`Function`',
-          },
-          line: 6,
           messageId: 'unsafeNew',
+          message: 'Unsafe construction of a `Function` typed value.',
+          line: 6,
+          column: 1,
+          endLine: 6,
+          endColumn: 13,
         },
       ],
     },
@@ -420,11 +454,95 @@ unsafe();
       `,
       errors: [
         {
-          data: {
-            type: '`Function`',
-          },
-          line: 6,
           messageId: 'unsafeCall',
+          message: 'Unsafe call of a `Function` typed value.',
+          line: 6,
+          column: 1,
+          endLine: 6,
+          endColumn: 7,
+        },
+      ],
+    },
+    {
+      code: `
+let value: NotKnown;
+value();
+      `,
+      errors: [
+        {
+          messageId: 'errorCall',
+          message: 'Unsafe call of a type that could not be resolved.',
+          line: 3,
+          column: 1,
+          endLine: 3,
+          endColumn: 6,
+        },
+      ],
+    },
+    {
+      code: `
+let value: NotKnown;
+value\`\`;
+      `,
+      errors: [
+        {
+          messageId: 'errorTemplateTag',
+          message:
+            'Unsafe use of a template tag whose type could not be resolved.',
+          line: 3,
+          column: 1,
+          endLine: 3,
+          endColumn: 6,
+        },
+      ],
+    },
+    {
+      code: `
+let value: NotKnown;
+new value();
+      `,
+      errors: [
+        {
+          messageId: 'errorNew',
+          message: 'Unsafe construction of a type that could not be resolved.',
+          line: 3,
+          column: 1,
+          endLine: 3,
+          endColumn: 12,
+        },
+      ],
+    },
+    {
+      code: `
+function callThis(this: NotKnown) {
+  this();
+}
+      `,
+      errors: [
+        {
+          messageId: 'errorCallThis',
+          message: 'Unsafe call of a `this` type that could not be resolved.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 7,
+        },
+      ],
+    },
+    {
+      code: `
+function callThis(this: NotKnown) {
+  this.method();
+}
+      `,
+      errors: [
+        {
+          messageId: 'errorCallThis',
+          message: 'Unsafe call of a `this` type that could not be resolved.',
+          line: 3,
+          column: 3,
+          endLine: 3,
+          endColumn: 14,
         },
       ],
     },

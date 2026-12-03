@@ -110,3 +110,83 @@ func TestAddDefaultLibraryTypeGlobalNames(t *testing.T) {
 		}
 	}
 }
+
+func TestIsBuiltinSymbolLike(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	code := `
+interface SubFn extends Function {}
+class FnClass extends Function {}
+declare const fn: Function;
+declare const subFn: SubFn;
+declare const fnClass: FnClass;
+declare const interFn: Function & { tag: string };
+declare const unionAllFn: Function | SubFn;
+declare const unionMixed: Function | (() => void);
+declare const plainFn: () => void;
+declare const num: number;
+function genericFn<T extends Function, U>(a: T, b: U) {
+  return [a, b];
+}
+{
+  type Function = () => void;
+  const shadowed: Function = () => {};
+  void shadowed;
+}
+`
+	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
+	fs := NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err, "couldn't create program")
+	sourceFile := program.GetSourceFile(filePath)
+	c, done := program.GetTypeChecker(t.Context())
+	defer done()
+	lp := lintprogram.NewFromCompiler(program)
+
+	if IsBuiltinSymbolLike(lp, c, nil, "Function") {
+		t.Fatal("expected nil type not to match IsBuiltinSymbolLike")
+	}
+
+	typesByName := map[string]*checker.Type{}
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if ast.IsVariableDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			typesByName[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
+		}
+		if ast.IsParameterDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			typesByName[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(sourceFile.AsNode())
+
+	cases := []struct {
+		name     string
+		expected bool
+	}{
+		{name: "fn", expected: true},
+		{name: "subFn", expected: true},
+		{name: "fnClass", expected: true},
+		{name: "interFn", expected: true},
+		{name: "unionAllFn", expected: true},
+		{name: "a", expected: true},
+		{name: "b", expected: false},
+		{name: "unionMixed", expected: false},
+		{name: "plainFn", expected: false},
+		{name: "num", expected: false},
+		{name: "shadowed", expected: false},
+	}
+
+	for _, tc := range cases {
+		typ, ok := typesByName[tc.name]
+		if !ok {
+			t.Fatalf("missing test binding %q", tc.name)
+		}
+		got := IsBuiltinSymbolLike(lp, c, typ, "Function")
+		if got != tc.expected {
+			t.Errorf("IsBuiltinSymbolLike(%q, Function) = %v, want %v", tc.name, got, tc.expected)
+		}
+	}
+}

@@ -1,116 +1,133 @@
 package no_unsafe_call
 
 import (
-	"fmt"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-func buildUnsafeCallMessage(t string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "unsafeCall",
-		Description: fmt.Sprintf("Unsafe call of a(n) %v typed value.", t),
-	}
+type callMessageSet struct {
+	unsafeAny      rule.RuleMessage
+	unsafeFunction rule.RuleMessage
+	errorType      rule.RuleMessage
+	isNew          bool
 }
-func buildUnsafeCallThisMessage(t string) rule.RuleMessage {
-	return rule.RuleMessage{
+
+var (
+	unsafeCallThisMessage = rule.RuleMessage{
 		Id: "unsafeCallThis",
-		Description: fmt.Sprintf("Unsafe call of a(n) %v typed value. `this` is typed as %v.\n", t, t) +
+		Description: "Unsafe call of an `any` typed value. `this` is typed as an `any`.\n" +
 			"You can try to fix this by turning on the `noImplicitThis` compiler option, or adding a `this` parameter to the function.",
 	}
-}
-func buildUnsafeNewMessage(t string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "unsafeNew",
-		Description: fmt.Sprintf("Unsafe construction of a(n) %v typed value.", t),
+	errorCallThisMessage = rule.RuleMessage{
+		Id:          "errorCallThis",
+		Description: "Unsafe call of a `this` type that could not be resolved.",
 	}
-}
-func buildUnsafeTemplateTagMessage(t string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "unsafeTemplateTag",
-		Description: fmt.Sprintf("Unsafe use of a(n) %v typed template tag.", t),
+	callMessages = callMessageSet{
+		unsafeAny: rule.RuleMessage{
+			Id:          "unsafeCall",
+			Description: "Unsafe call of an `any` typed value.",
+		},
+		unsafeFunction: rule.RuleMessage{
+			Id:          "unsafeCall",
+			Description: "Unsafe call of a `Function` typed value.",
+		},
+		errorType: rule.RuleMessage{
+			Id:          "errorCall",
+			Description: "Unsafe call of a type that could not be resolved.",
+		},
 	}
-}
+	newMessages = callMessageSet{
+		unsafeAny: rule.RuleMessage{
+			Id:          "unsafeNew",
+			Description: "Unsafe construction of an `any` typed value.",
+		},
+		unsafeFunction: rule.RuleMessage{
+			Id:          "unsafeNew",
+			Description: "Unsafe construction of a `Function` typed value.",
+		},
+		errorType: rule.RuleMessage{
+			Id:          "errorNew",
+			Description: "Unsafe construction of a type that could not be resolved.",
+		},
+		isNew: true,
+	}
+	templateTagMessages = callMessageSet{
+		unsafeAny: rule.RuleMessage{
+			Id:          "unsafeTemplateTag",
+			Description: "Unsafe use of an `any` typed template tag.",
+		},
+		unsafeFunction: rule.RuleMessage{
+			Id:          "unsafeTemplateTag",
+			Description: "Unsafe use of a `Function` typed template tag.",
+		},
+		errorType: rule.RuleMessage{
+			Id:          "errorTemplateTag",
+			Description: "Unsafe use of a template tag whose type could not be resolved.",
+		},
+	}
+)
 
 var NoUnsafeCallRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unsafe-call",
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		compilerOptions := ctx.Program().Options()
-		// When noImplicitThis is not enabled (considering strict mode), object literal methods
-		// can have implicit any this. We need to use IsStrictCompilerOptionEnabled to properly
-		// handle the case where noImplicitThis is inherited from strict mode.
-		shouldCheckImplicitAnyThis := !utils.IsStrictCompilerOptionEnabled(compilerOptions, compilerOptions.NoImplicitThis)
+		program := ctx.Program()
+		compilerOptions := program.Options()
+		isNoImplicitThis := utils.IsStrictCompilerOptionEnabled(
+			compilerOptions,
+			compilerOptions.NoImplicitThis,
+		)
 
 		checkCall := func(
 			node *ast.Node,
 			reportingNode *ast.Node,
-			messageBuilder func(t string) rule.RuleMessage,
-			newCall bool,
+			messages callMessageSet,
 		) {
-			// Note: Control flow differs from upstream typescript-eslint/no-unsafe-call
-			//
-			// Upstream logic:
-			//   1. Check if callee type is any
-			//   2. If any, check this (when !noImplicitThis) to choose message
-			//   3. Report with appropriate message
-			//
-			// Our logic:
-			//   1. Check this first (using IsInObjectLiteralMethod helper)
-			//   2. If in object literal method without noImplicitThis, report and return
-			//   3. Then check callee type
-			//
-			// Rationale: typescript-go's type checker may not automatically infer implicit any
-			// for this in object literal methods when noImplicitThis=false (unlike TypeScript's
-			// official compiler). We explicitly check IsInObjectLiteralMethod to compensate for
-			// this limitation and ensure consistent behavior with upstream typescript-eslint.
-			//
-			// See: https://github.com/typescript-eslint/typescript-eslint/blob/main/packages/eslint-plugin/src/rules/no-unsafe-call.ts
-
-			// Check for unsafe this calls first, before checking the callee type
-			thisExpression := utils.GetThisExpression(node)
-			if thisExpression != nil {
-				// Check the this type directly for actual any types
-				thisType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, thisExpression)
-				if utils.IsTypeAnyType(thisType) {
-					msg := "`any`"
-					if utils.IsIntrinsicErrorType(thisType) {
-						msg = "`error` type"
-					}
-
-					// When noImplicitThis is not enabled and we're in an object literal method,
-					// use a more specific error message suggesting to enable noImplicitThis
-					if shouldCheckImplicitAnyThis {
-						functionNode := utils.GetParentFunctionNode(thisExpression)
-						if functionNode != nil && utils.IsInObjectLiteralMethod(functionNode) {
-							ctx.ReportNode(reportingNode, buildUnsafeCallThisMessage(msg))
-							return
-						}
-					}
-
-					ctx.ReportNode(reportingNode, buildUnsafeCallThisMessage(msg))
-					return
-				}
-			}
-
-			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
-
-			if utils.IsTypeAnyType(t) {
-				isErrorType := utils.IsIntrinsicErrorType(t)
-
-				msg := "`any`"
-				if isErrorType {
-					msg = "`error` type"
-				}
-				ctx.ReportNode(reportingNode, messageBuilder(msg))
+			if node == nil {
 				return
 			}
 
-			if utils.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, t, "Function") {
+			// Directly invoked function/class expressions always have a known
+			// non-any, non-Function signature type and never trigger this rule.
+			switch node.Kind {
+			case ast.KindArrowFunction, ast.KindFunctionExpression, ast.KindClassExpression:
+				return
+			}
+
+			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
+			if t == nil {
+				return
+			}
+
+			if utils.IsTypeAnyType(t) {
+				isErrorType := utils.IsIntrinsicErrorType(t)
+				if !isNoImplicitThis {
+					// `this()` or `this.foo()` or `this.foo[bar]()`
+					thisExpression := utils.GetThisExpression(node)
+					if thisExpression != nil && utils.IsTypeAnyType(
+						utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, thisExpression),
+					) {
+						if isErrorType {
+							ctx.ReportNode(reportingNode, errorCallThisMessage)
+						} else {
+							ctx.ReportNode(reportingNode, unsafeCallThisMessage)
+						}
+						return
+					}
+				}
+
+				if isErrorType {
+					ctx.ReportNode(reportingNode, messages.errorType)
+				} else {
+					ctx.ReportNode(reportingNode, messages.unsafeAny)
+				}
+				return
+			}
+
+			if utils.IsBuiltinSymbolLike(program, ctx.TypeChecker, t, "Function") {
 				// this also matches subtypes of `Function`, like `interface Foo extends Function {}`.
 				//
 				// For weird TS reasons that I don't understand, these are
@@ -123,42 +140,51 @@ var NoUnsafeCallRule = rule.CreateRule(rule.Rule{
 				// - they have at least one call signature
 				// - OR they have at least one construct signature.
 
-				constructSignatures := utils.GetConstructSignatures(ctx.TypeChecker, t)
-				if len(constructSignatures) > 0 {
+				if len(utils.GetConstructSignatures(ctx.TypeChecker, t)) > 0 {
 					return
 				}
 
 				callSignatures := utils.GetCallSignatures(ctx.TypeChecker, t)
-				if newCall {
-					if utils.Some(callSignatures, func(signature *checker.Signature) bool {
-						return !utils.IsIntrinsicVoidType(checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature))
-					}) {
-						return
+				if messages.isNew {
+					for _, signature := range callSignatures {
+						if !utils.IsIntrinsicVoidType(checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)) {
+							return
+						}
 					}
 				} else if len(callSignatures) > 0 {
 					return
 				}
 
-				ctx.ReportNode(reportingNode, messageBuilder("`Function`"))
-				return
+				ctx.ReportNode(reportingNode, messages.unsafeFunction)
 			}
 		}
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				callee := node.Expression()
-				if callee.Kind == ast.KindImportKeyword {
+				if ast.IsImportCall(node) {
 					return
 				}
-				checkCall(callee, callee, buildUnsafeCallMessage, false)
+				callee := node.Expression()
+				if callee == nil {
+					return
+				}
+				callee = ast.SkipParentheses(callee)
+				checkCall(callee, callee, callMessages)
 			},
 			ast.KindNewExpression: func(node *ast.Node) {
 				callee := node.Expression()
-				checkCall(callee, node, buildUnsafeNewMessage, true)
+				if callee == nil {
+					return
+				}
+				checkCall(ast.SkipParentheses(callee), node, newMessages)
 			},
 			ast.KindTaggedTemplateExpression: func(node *ast.Node) {
 				tag := node.AsTaggedTemplateExpression().Tag
-				checkCall(tag, tag, buildUnsafeTemplateTagMessage, false)
+				if tag == nil {
+					return
+				}
+				tag = ast.SkipParentheses(tag)
+				checkCall(tag, tag, templateTagMessages)
 			},
 		}
 	},
