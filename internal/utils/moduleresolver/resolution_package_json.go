@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/module"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/tailscale/hujson"
 	"github.com/web-infra-dev/rslint/internal/program"
 )
@@ -36,6 +37,10 @@ func (f *nodeResolutionFS) ReadFile(name string) (string, bool) {
 		// Node's LOAD_AS_DIRECTORY tries a main target as a file, then uses
 		// LOAD_INDEX. Nested package metadata does not participate, even when
 		// it is malformed. Hide it from tsgo without reading or caching it.
+		return "{}", f.FS.FileExists(physical)
+	}
+	if f.options.NoSelfReference && strings.HasSuffix(name, "/package.json") &&
+		tspath.ComparePaths(physical, tspath.CombinePaths(f.base, "package.json"), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}) == 0 {
 		return "{}", f.FS.FileExists(physical)
 	}
 	text, ok := f.FS.ReadFile(physical)

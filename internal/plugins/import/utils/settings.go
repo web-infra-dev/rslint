@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -185,19 +184,22 @@ func (compiled *ModuleSettings) IsInternalSpecifier(specifier string) bool {
 	return compiled != nil && compiled.internalRegex != nil && compiled.internalRegex.TestOrTimeout(specifier)
 }
 
-// IsNodeBuiltinSpecifier reports whether the complete written specifier is a
-// Node.js builtin. TypeScript-aware ESLint resolvers perform this exact check
-// before filesystem resolution, so an installed package or paths mapping with
-// the same name cannot shadow the builtin.
-func IsNodeBuiltinSpecifier(specifier string) bool {
-	return specifier != "" && core.NodeCoreModules()[specifier]
+// IsConfiguredCoreModule reports whether the complete written specifier is
+// listed in `import/core-modules`. Upstream resolvers check this exact match
+// before running any configured resolver, so an exact entry takes precedence
+// over filesystem and TypeScript paths resolution.
+func (compiled *ModuleSettings) IsConfiguredCoreModule(specifier string) bool {
+	if compiled == nil {
+		return false
+	}
+	_, configured := compiled.coreModules[specifier]
+	return configured
 }
 
 // IsCoreModuleSpecifier reports whether the specifier's package root is a
 // Node.js builtin or is listed by `import/core-modules`. Resolution remains a
-// caller concern for non-exact builtin subpath specifiers and configured core
-// modules, because a resolved project module can override their lexical
-// classification.
+// caller concern for non-exact subpath specifiers, because a resolved project
+// module can override their lexical classification.
 func (compiled *ModuleSettings) IsCoreModuleSpecifier(specifier string) bool {
 	if specifier == "" {
 		return false

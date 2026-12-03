@@ -118,19 +118,21 @@ var importUtilsCrossFileFuncs = map[string]struct{}{
 }
 
 var importUtilsSingleFileFuncs = map[string]struct{}{
-	"CommonJSRequireSource":    {},
-	"FileExtensions":           {},
-	"HasAuthoredModuleView":    {},
-	"HasDefaultOnlyModuleView": {},
-	"IsNodeBuiltinSpecifier":   {},
-	"IsScopedModuleSpecifier":  {},
-	"LiteralModuleSource":      {},
-	"MemberReceiverNames":      {},
-	"NewImportResolver":        {},
-	"NewPathGroupMatcher":      {},
-	"NodeVersion":              {},
-	"SettingsFor":              {},
-	"VisitModules":             {},
+	"CommonJSRequireSource":       {},
+	"FileExtensions":              {},
+	"HasAuthoredModuleView":       {},
+	"HasDefaultOnlyModuleView":    {},
+	"HasExplicitResolverSettings": {},
+	"IsNodeBuiltinSpecifier":      {},
+	"IsScopedModuleSpecifier":     {},
+	"LiteralModuleSource":         {},
+	"MemberReceiverNames":         {},
+	"NewImportResolver":           {},
+	"NewPathGroupMatcher":         {},
+	"NodeVersion":                 {},
+	"ResolveTypeScript":           {},
+	"SettingsFor":                 {},
+	"VisitModules":                {},
 }
 
 var programCrossFileMethods = map[string]struct{}{

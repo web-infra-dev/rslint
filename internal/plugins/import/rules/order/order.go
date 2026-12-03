@@ -551,28 +551,34 @@ func onlyHorizontalWhitespace(text string, start, end int) bool {
 // ---------------------------------------------------------------------------
 
 type importClassifier struct {
-	ctx               rule.RuleContext
-	settings          *import_utils.ModuleSettings
-	packagePath       string
-	packagePathLoaded bool
-	caseSensitive     bool
+	ctx                   rule.RuleContext
+	settings              *import_utils.ModuleSettings
+	resolver              *import_utils.ImportResolver
+	canResolve            bool
+	explicitResolver      bool
+	reportedResolverError bool
+	packagePath           string
+	packagePathLoaded     bool
+	caseSensitive         bool
 }
 
 func newImportClassifier(ctx rule.RuleContext) *importClassifier {
 	classifier := &importClassifier{
-		ctx:           ctx,
-		settings:      import_utils.SettingsFor(ctx),
-		caseSensitive: true,
+		ctx:              ctx,
+		settings:         import_utils.SettingsFor(ctx),
+		explicitResolver: import_utils.HasExplicitResolverSettings(ctx.Settings),
+		caseSensitive:    true,
 	}
-	if sourceProgram := ctx.Program(); sourceProgram != nil && sourceProgram.FS() != nil {
+	if sourceProgram := ctx.Program(); sourceProgram != nil && sourceProgram.IsValid() && sourceProgram.FS() != nil {
 		classifier.caseSensitive = sourceProgram.FS().UseCaseSensitiveFileNames()
+		classifier.canResolve = ctx.SourceFile != nil && sourceProgram.OwnsSourceFile(ctx.SourceFile)
 	}
 	return classifier
 }
 
 // classify maps one written specifier to import/order's public group names.
-// Resolution comes from the shared Program; the remaining tests are cheap
-// lexical checks over the written module name.
+// Resolution uses the TypeScript project and shared import resolver; the
+// remaining tests are cheap lexical checks over the written module name.
 func (classifier *importClassifier) classify(name string, specifier *ast.Node) string {
 	if classifier.settings.IsInternalSpecifier(name) {
 		return "internal"
@@ -580,14 +586,15 @@ func (classifier *importClassifier) classify(name string, specifier *ast.Node) s
 	if nodeutil.IsAbsolutePath(name) {
 		return "absolute"
 	}
-	if import_utils.IsNodeBuiltinSpecifier(name) {
+	if modules.IsNodeBuiltin(name) {
 		return "builtin"
 	}
 
 	// Relative spellings have a fixed public group and normally need no module
-	// resolution. A non-exact builtin subpath or deliberately configured
-	// core-module name is the exception: a successful resolution suppresses
-	// builtin classification.
+	// resolution. Non-exact subpath specifiers of builtins or configured core
+	// modules remain resolution-sensitive because a resolved module suppresses
+	// builtin classification, and exact configured core names like `..` must
+	// bypass the early relative check.
 	builtinCandidate := classifier.settings.IsCoreModuleSpecifier(name)
 	if !builtinCandidate {
 		if relativeType, ok := relativeImportType(name); ok {
@@ -595,10 +602,7 @@ func (classifier *importClassifier) classify(name string, specifier *ast.Node) s
 		}
 	}
 
-	resolvedPath := ""
-	if sourceProgram := classifier.ctx.Program(); sourceProgram != nil && specifier != nil {
-		resolvedPath, _, _ = sourceProgram.ResolveModule(classifier.ctx.SourceFile, modules.SourceFromSpecifier(specifier))
-	}
+	resolvedPath := classifier.resolve(name, specifier)
 	if builtinCandidate && resolvedPath == "" {
 		return "builtin"
 	}
@@ -620,6 +624,30 @@ func (classifier *importClassifier) classify(name string, specifier *ast.Node) s
 		return "external"
 	}
 	return "unknown"
+}
+
+func (classifier *importClassifier) resolve(name string, specifier *ast.Node) string {
+	if !classifier.canResolve || specifier == nil || classifier.settings.IsConfiguredCoreModule(name) {
+		return ""
+	}
+	source := modules.SourceFromSpecifier(specifier)
+	// Without explicit resolver settings, resolve with TypeScript (cached
+	// project modules first, then tsconfig paths and asset fallback). This keeps
+	// the O(1) fast path and prevents node_modules packages from overriding
+	// tsconfig paths aliases for non-TS assets.
+	if !classifier.explicitResolver {
+		resolvedPath, _ := import_utils.ResolveTypeScript(classifier.ctx, name, source)
+		return resolvedPath
+	}
+	if classifier.resolver == nil {
+		classifier.resolver = import_utils.NewImportResolver(classifier.ctx)
+	}
+	resolvedPath, _, resolveError := classifier.resolver.ResolveName(name, source)
+	if resolveError != "" && !classifier.reportedResolverError {
+		classifier.ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{Description: "Resolve error: " + resolveError})
+		classifier.reportedResolverError = true
+	}
+	return resolvedPath
 }
 
 func relativeImportType(name string) (string, bool) {

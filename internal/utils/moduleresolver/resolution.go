@@ -56,6 +56,15 @@ type Options struct {
 	// is substituted. A fallback array skips every entry that is not a valid
 	// target, including null and other non-string values.
 	NodeExports bool `json:"nodeExports,omitempty"`
+	// AliasPackageTargets applies TypeScript fallback semantics (matching
+	// eslint-import-resolver-typescript): extension aliases on package `exports`
+	// and `mainFields` targets, exact declaration (`.d.ts`/`.d.cts`/`.d.mts`)
+	// preservation, and extension-first directory index probes.
+	AliasPackageTargets bool `json:"aliasPackageTargets,omitempty"`
+	// NoSelfReference hides the containing base directory's package.json so a
+	// bare package lookup (such as a package target inside `imports`) resolves
+	// from `node_modules` rather than self-referencing the host package.
+	NoSelfReference bool `json:"noSelfReference,omitempty"`
 }
 
 // DefaultExtensions returns the runtime lookup defaults in search order.
@@ -69,7 +78,12 @@ type Result struct {
 	Path, ResourceSuffix, Error string
 	recursive                   bool
 	terminal                    bool
+	missingExport               bool
 }
+
+// MissingExport reports that a package matched a declared `exports` entry whose
+// target file does not exist on disk.
+func (r Result) MissingExport() bool { return r.missingExport }
 
 // ResolveModule resolves a runtime package through this generation's FS.
 // It does not load the result into the Program or fall back to @types packages.
@@ -142,12 +156,14 @@ func (resolver *nodeResolver) resolveRequest(name string) Result {
 	var resolveError string
 	var recursive bool
 	var terminal bool
+	var missingExport bool
 bases:
 	for _, base := range append(slices.Clone(options.Paths), tspath.GetDirectoryPath(containingFile)) {
 		base = tspath.ResolvePath(p.CurrentDirectory(), base)
 		resolveError = "Can't resolve '" + originalName + "' in '" + base + "'"
 		recursive = false
 		terminal = false
+		missingExport = false
 		if !resolver.mainTarget {
 			if result, matched := resolver.aliasField(name, base, false); matched {
 				if result.Error == "" && result.Path != "" {
@@ -231,6 +247,7 @@ bases:
 				}
 				resolveError = `"` + subpath + `" is not exported under the conditions ` + string(conditions) + " from package " + tspath.GetDirectoryPath(view.exportsFile) + " (see exports field in " + view.exportsFile + ")"
 				if view.unresolved {
+					missingExport = true
 					resolveError = "Package path " + subpath + " is exported from package " + tspath.GetDirectoryPath(view.exportsFile) + ", but no valid target file was found (see exports field in " + view.exportsFile + ")"
 				}
 				// A found package's exports failure cannot fall through to a
@@ -249,7 +266,7 @@ bases:
 			}
 		}
 	}
-	return Result{Error: resolveError, recursive: recursive, terminal: terminal}
+	return Result{Error: resolveError, recursive: recursive, terminal: terminal, missingExport: missingExport}
 }
 
 // The private view projects runtime candidates onto tsgo's file probes.
@@ -326,20 +343,25 @@ func (f *nodeResolutionFS) physical(name string) string {
 }
 
 func (f *nodeResolutionFS) probe(name string, applyAlias bool) string {
+	return f.probeCandidate(name, applyAlias, true)
+}
+
+func (f *nodeResolutionFS) probeCandidate(name string, applyAlias, allowExact bool) string {
 	if result, matched := f.aliasFile(name); matched {
 		return result
 	}
 
-	if aliases, ok := f.options.ExtensionAliases[path.Ext(name)]; ok && applyAlias && !f.resolver.mainTarget {
+	if aliases, ok := f.options.ExtensionAliases[path.Ext(name)]; ok && applyAlias && (!f.resolver.mainTarget || f.options.AliasPackageTargets) && (!f.options.AliasPackageTargets || !tspath.FileExtensionIsOneOf(name, tspath.SupportedDeclarationExtensions)) {
 		for _, extension := range aliases {
 			candidate := strings.TrimSuffix(name, path.Ext(name)) + extension
 			if found := f.probeFile(candidate); found != "" {
 				return found
 			}
 		}
-		return ""
-	}
-	if f.FS.FileExists(name) {
+		if !f.options.AliasPackageTargets {
+			return ""
+		}
+	} else if allowExact && f.FS.FileExists(name) {
 		return name
 	}
 	if f.fullySpecified {
@@ -399,9 +421,31 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 	case strings.HasSuffix(physical, "/package.json"):
 		return f.FS.FileExists(physical)
 	case strings.HasSuffix(physical, nodeDirectoryExportSuffix):
-		// Upstream rejects directory targets with a trailing separator.
-		f.unresolved = true
-		return true
+		if f.options.AliasPackageTargets && !f.options.NodeExports {
+			target := tspath.RemoveTrailingDirectorySeparator(strings.TrimSuffix(physical, nodeDirectoryExportSuffix))
+			resolved = f.probe(target, true)
+			if resolved == "" && !f.options.NoDirectory && !f.fullySpecified && f.FS.DirectoryExists(target) && !f.activeDirectories[target] {
+				logicalTarget := tspath.RemoveTrailingDirectorySeparator(strings.TrimSuffix(name, nodeDirectoryExportSuffix))
+				if base := tspath.GetBaseFileName(logicalTarget); base != "" {
+					if f.activeDirectories == nil {
+						f.activeDirectories = map[string]bool{}
+					}
+					f.activeDirectories[target] = true
+					directory := tspath.GetDirectoryPath(logicalTarget)
+					result, _ := f.newResolver(directory).ResolveModuleName("./"+base, tspath.ResolvePath(directory, "__import__.js"), core.ResolutionModeCommonJS, nil)
+					delete(f.activeDirectories, target)
+					if result != nil && result.IsResolved() {
+						resolved = f.Realpath(result.ResolvedFileName)
+					}
+				}
+			}
+		}
+		if resolved == "" {
+			// Upstream rejects directory targets with a trailing separator (or
+			// when AliasPackageTargets resolves neither a file nor a directory index).
+			f.unresolved = true
+			return true
+		}
 	case strings.HasSuffix(physical, "/"+nodeMainTarget+nodeTargetSuffix):
 		if f.fullySpecified {
 			return false
@@ -418,8 +462,9 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 		}
 		target := strings.TrimSuffix(strings.TrimSuffix(physical, nodeTargetSuffix), nodeExportSuffix)
 		// Relative imports maps honor extension aliases; package main and
-		// exports targets retain their explicitly selected extensions.
-		applyAlias := strings.HasPrefix(f.request, "#") && f.importsTarget == ""
+		// exports targets retain their explicitly selected extensions unless
+		// AliasPackageTargets opts into TypeScript resolver semantics.
+		applyAlias := f.options.AliasPackageTargets || (strings.HasPrefix(f.request, "#") && f.importsTarget == "")
 		// Node accepts an exports or imports target only as an existing file.
 		exactTarget := f.options.NodeExports && strings.HasSuffix(physical, nodeExportSuffix)
 		if exactTarget {
@@ -468,6 +513,8 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 				break
 			}
 		}
+	case f.options.AliasPackageTargets:
+		resolved = f.probeTSRequest(name, physical)
 	case f.explicitExtension != "" && strings.HasSuffix(physical, f.explicitExtension):
 		resolved = f.probe(physical, true)
 	case strings.HasSuffix(physical, ".js"):

@@ -2,17 +2,26 @@ package utils
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"weak"
 
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	rslintUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
+	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
 
 type resolverSettingMarshaler struct{ calls *atomic.Int32 }
@@ -20,6 +29,36 @@ type resolverSettingMarshaler struct{ calls *atomic.Int32 }
 func (value resolverSettingMarshaler) MarshalJSON() ([]byte, error) {
 	value.calls.Add(1)
 	return []byte("null"), nil
+}
+
+type countingFS struct {
+	vfs.FS
+	fileChecks   atomic.Int64
+	dirChecks    atomic.Int64
+	readCount    atomic.Int64
+	depPkgChecks atomic.Int64
+	srcTSChecks  atomic.Int64
+}
+
+func (f *countingFS) FileExists(p string) bool {
+	f.fileChecks.Add(1)
+	if strings.Contains(p, "/node_modules/") && tspath.GetBaseFileName(p) == "package.json" {
+		f.depPkgChecks.Add(1)
+	}
+	if tspath.FileExtensionIs(p, tspath.ExtensionTs) && !tspath.FileExtensionIs(p, tspath.ExtensionDts) {
+		f.srcTSChecks.Add(1)
+	}
+	return f.FS.FileExists(p)
+}
+
+func (f *countingFS) DirectoryExists(p string) bool {
+	f.dirChecks.Add(1)
+	return f.FS.DirectoryExists(p)
+}
+
+func (f *countingFS) ReadFile(p string) (string, bool) {
+	f.readCount.Add(1)
+	return f.FS.ReadFile(p)
 }
 
 // TestModuleSettingsKeySeparatesListElements locks in that the cache key keeps
@@ -301,6 +340,1828 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 		check(t, NewImportResolver(configured), "\xff", "", true, "")
 		configured.Settings["import/core-modules"] = []string{"\xfe"}
 		check(t, NewImportResolver(configured), "\xff", "", false, "")
+	})
+	t.Run("boolean resolver settings preserve eslint-plugin-import semantics and order", func(t *testing.T) {
+		configured := ctx
+		configured.Settings = map[string]any{"import/resolve": false}
+		check(t, NewImportResolver(configured), "./only-typed", "", false, "")
+		check(t, NewImportResolver(configured), "./target", "/import-prepare/target.js", true, "")
+		configured.Settings = map[string]any{"import/resolver": map[string]any{"node": false}}
+		check(t, NewImportResolver(configured), "./target", "/import-prepare/target.js", true, "")
+		check(t, NewImportResolver(configured), "node:fs", "", true, "")
+		// Re-enabling a resolver in an array retains its original slot.
+		configured.Settings = map[string]any{"import/resolver": []any{"node", "typescript", map[string]any{"node": false}, "node"}}
+		resolver := NewImportResolver(configured)
+		if len(resolver.resolvers) != 2 || resolver.resolvers[0].name != "node" || resolver.resolvers[1].name != "typescript" {
+			t.Fatalf("unexpected resolver order: %+v", resolver.resolvers)
+		}
+	})
+}
+
+func loadTSProgram(t *testing.T, dir, configName string) *program.Program {
+	t.Helper()
+	normDir := tspath.NormalizePath(dir)
+	host := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
+	cp, err := rslintUtils.CreateProgram(true, osvfs.FS(), normDir, configName, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return program.NewFromCompiler(cp)
+}
+
+func loadFileSources(t *testing.T, p *program.Program, filePath string) (rule.RuleContext, map[string]modules.Source) {
+	t.Helper()
+	sf := p.GetSourceFile(filePath)
+	if sf == nil {
+		t.Fatalf("missing source file %q", filePath)
+	}
+	sources := map[string]modules.Source{}
+	for _, ref := range modules.Collect(sf, modules.ESModuleReferences) {
+		sources[ref.Specifier().Text()] = ref
+	}
+	return (rule.RuleContext{SourceFile: sf}).WithProgram(p), sources
+}
+
+func assertTSResolved(t *testing.T, ctx rule.RuleContext, sources map[string]modules.Source, wantByReq map[string]string) {
+	t.Helper()
+	for req, want := range wantByReq {
+		ref, ok := sources[req]
+		if !ok || ref.Specifier() == nil {
+			t.Fatalf("missing collected source for %q", req)
+		}
+		got, ok := ResolveTypeScript(ctx, req, ref)
+		if !ok || got != want {
+			t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", req, got, ok, want)
+		}
+	}
+}
+
+func assertTSUnresolved(t *testing.T, ctx rule.RuleContext, sources map[string]modules.Source, reqs []string) {
+	t.Helper()
+	for _, req := range reqs {
+		ref, ok := sources[req]
+		if !ok || ref.Specifier() == nil {
+			t.Fatalf("missing collected source for %q", req)
+		}
+		if got, ok := ResolveTypeScript(ctx, req, ref); ok || got != "" {
+			t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (\"\", false)", req, got, ok)
+		}
+	}
+}
+
+func TestResolveTypeScript(t *testing.T) {
+	t.Run("guards invalid contexts and leading query suffixes", func(t *testing.T) {
+		emptySource := modules.SourceFromSpecifier(nil)
+		if got, ok := ResolveTypeScript(rule.RuleContext{}, "./only-typed", emptySource); ok || got != "" {
+			t.Fatalf("ResolveTypeScript on empty context = (%q, %v), want (\"\", false)", got, ok)
+		}
+		wildFS := rslintUtils.NewOverlayVFS(osvfs.FS(), map[string]string{
+			"/wild/tsconfig.json": `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","paths":{"*":["./src/*"]}},"include":["src"]}`,
+			"/wild/src/index.ts":  "export const index = 1;",
+			"/wild/src/main.ts":   "import 'index'; import ''; import '?raw'; import '#frag';",
+		})
+		wildHost := rslintUtils.CreateCompilerHost("/wild", wildFS)
+		wildCompilerProgram, err := rslintUtils.CreateProgram(true, wildFS, "/wild", "tsconfig.json", wildHost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wildProgram := program.NewFromCompiler(wildCompilerProgram)
+		wildCtx, wildSources := loadFileSources(t, wildProgram, "/wild/src/main.ts")
+		if got, ok := ResolveTypeScript(rule.RuleContext{SourceFile: wildCtx.SourceFile}, "index", emptySource); ok || got != "" {
+			t.Fatalf("ResolveTypeScript without program = (%q, %v), want (\"\", false)", got, ok)
+		}
+		assertTSResolved(t, wildCtx, wildSources, map[string]string{"index": "/wild/src/index.ts"})
+		assertTSUnresolved(t, wildCtx, wildSources, []string{"", "?raw", "#frag"})
+	})
+
+	t.Run("resolveBaseURL normalizes programmatic options safely", func(t *testing.T) {
+		//nolint:staticcheck // verify programmatic deprecated baseUrl normalization.
+		if got := resolveBaseURL(&program.Program{}, &core.CompilerOptions{BaseUrl: "./src"}); got != "" {
+			t.Fatalf("unrooted resolveBaseURL = %q, want empty", got)
+		}
+		//nolint:staticcheck // verify programmatic deprecated baseUrl normalization.
+		if got := resolveBaseURL(&program.Program{}, &core.CompilerOptions{BaseUrl: "./src", ConfigFilePath: "app/tsconfig.json"}); got != "" {
+			t.Fatalf("unrooted ConfigFilePath resolveBaseURL = %q, want empty", got)
+		}
+		//nolint:staticcheck // verify programmatic deprecated baseUrl normalization.
+		if got := resolveBaseURL(&program.Program{}, &core.CompilerOptions{BaseUrl: "./src", ConfigFilePath: "/repo/app/tsconfig.json", PathsBasePath: "/other"}); got != "/repo/app/src" {
+			t.Fatalf("resolveBaseURL with ConfigFilePath = %q, want /repo/app/src", got)
+		}
+	})
+
+	t.Run("baseUrl preserves TS targets, extensions, rootDirs, and require mode", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(tmpDir); err == nil {
+			tmpDir = resolved
+		}
+		write := func(rel, content string) string {
+			t.Helper()
+			full := filepath.Join(tmpDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return tspath.NormalizePath(full)
+		}
+		write("package.json", `{
+			"name": "app",
+			"imports": {
+				"#local": {
+					"workspace-source": "./src/local.ts",
+					"default": "./dist/local.js"
+				},
+				"#util": "@util/helper"
+			}
+		}`)
+		write("tsconfig.json", `{
+			"compilerOptions": {
+				"module": "ESNext",
+				"moduleResolution": "Bundler",
+				"customConditions": ["workspace-source"],
+				"rootDirs": ["src", "generated"],
+				"baseUrl": "./src",
+				"paths": {
+					"~assets/*": ["assets/*"],
+					"~icons/*": ["icons/*", "../node_modules/default-icons/*"],
+					"~lib/*": ["assets/*.js"],
+					"@util/*": ["util/*"],
+					"foo-dts": ["foo.d.ts"],
+					"foo-js": ["foo.js"],
+					"missing-dts": ["only-impl.d.ts", "fallback.d.ts"],
+					"missing-ts": ["only-json.ts", "fallback.ts"],
+					"@gen/*": ["./*"],
+					"*?raw": ["types/raw.d.ts"],
+					"*": ["./src/*", "types/*"]
+				}
+			},
+			"include": ["src"]
+		}`)
+		wantWidgets := write("src/widgets.ts", "export const w = 1;")
+		wantWidgetSVG := write("src/widgets.svg", "<svg/>")
+		wantLocal := write("src/local.ts", "export const local = 1;")
+		write("dist/local.js", "export const local = 1;")
+		wantFooTS := write("src/foo.ts", "export const ts = 1;")
+		wantFooDTS := write("src/foo.d.ts", "export declare const dts: number;")
+		write("src/foo.js", "export const js = 1;")
+		write("src/only-impl.ts", "export const impl = 1;")
+		wantFallbackDTS := write("src/fallback.d.ts", "export declare const fb: number;")
+		write("src/only-json.json", `{"ok":true}`)
+		wantFallbackTS := write("src/fallback.ts", "export const fb = 1;")
+		write("util/helper.ts", "export const wrongBase = 1;")
+		wantLibValueTS := write("src/assets/value.ts", "export const value = 1;")
+		write("src/assets/value.js", "export const value = 1;")
+		wantLocalIconSVG := write("src/icons/logo.svg", "<svg/>")
+		write("node_modules/default-icons/logo.svg", "<svg/>")
+		write("node_modules/default-icons/logo.d.svg.ts", "declare const svg: string; export default svg;")
+		write("src/types/raw.d.ts", "declare const raw: string; export default raw;")
+		write("generated/only-gen.ts", "export const gen = 1;")
+		write("assets/util.ts", "export const rootUtil = 1;")
+		write("assets/icon.svg", "<svg/>")
+		write("node_modules/widget/sub.js", "module.exports = 1;")
+		wantWidgetTypes := write("node_modules/@types/widget/sub.d.ts", "export declare const sub: number;")
+		write("node_modules/cond-pkg/package.json", `{
+			"name": "cond-pkg",
+			"exports": {
+				".": {
+					"workspace-source": "./src/index.ts",
+					"default": "./dist/index.js"
+				}
+			}
+		}`)
+		wantCondPkg := write("node_modules/cond-pkg/src/index.ts", "export const cond = 1;")
+		write("node_modules/cond-pkg/dist/index.js", "export const cond = 1;")
+		entryPath := write("src/entry.ts", `
+			import 'widgets';
+			import 'widgets.svg';
+			import 'widget/sub';
+			import 'cond-pkg';
+			import '#local';
+			import 'foo-dts';
+			import 'foo-js';
+			import 'missing-dts';
+			import 'missing-ts';
+			import '~lib/value';
+			import '~icons/logo.svg';
+			import '~assets/util';
+			import '~assets/icon.svg';
+			import '@gen/only-gen';
+			import 'only-gen';
+			import 'icons/missing.svg?raw';
+			import 'foo.d.ts/';
+			import '#util';
+		`)
+		baseCtx, sources := loadFileSources(t, loadTSProgram(t, tmpDir, "tsconfig.json"), entryPath)
+		assertTSResolved(t, baseCtx, sources, map[string]string{
+			"widgets":         wantWidgets,
+			"widgets.svg":     wantWidgetSVG,
+			"widget/sub":      wantWidgetTypes,
+			"cond-pkg":        wantCondPkg,
+			"#local":          wantLocal,
+			"foo-dts":         wantFooDTS,
+			"foo-js":          wantFooTS,
+			"missing-dts":     wantFallbackDTS,
+			"missing-ts":      wantFallbackTS,
+			"~lib/value":      wantLibValueTS,
+			"~icons/logo.svg": wantLocalIconSVG,
+		})
+		assertTSUnresolved(t, baseCtx, sources, []string{"~assets/util", "~assets/icon.svg", "@gen/only-gen", "only-gen", "icons/missing.svg?raw", "foo.d.ts/", "#util"})
+
+		// baseUrl without paths also resolves baseUrl modules and ignores rootDirs.
+		t.Run("baseUrl without paths", func(t *testing.T) {
+			write("tsconfig.no-paths.json", `{
+				"compilerOptions": {
+					"module": "ESNext",
+					"moduleResolution": "Bundler",
+					"rootDirs": ["src", "generated"],
+					"baseUrl": "./src"
+				},
+				"include": ["src"]
+			}`)
+			noPathsCtx, noPathsSources := loadFileSources(t, loadTSProgram(t, tmpDir, "tsconfig.no-paths.json"), entryPath)
+			assertTSResolved(t, noPathsCtx, noPathsSources, map[string]string{"widgets": wantWidgets, "widgets.svg": wantWidgetSVG})
+			assertTSUnresolved(t, noPathsCtx, noPathsSources, []string{"only-gen"})
+		})
+
+		// TS-only paths features (moduleSuffixes, allowArbitraryExtensions, typesVersions)
+		// and non-baseUrl query-stripped declaration targets still resolve.
+		t.Run("TS-only paths features under baseUrl and query-stripped declarations", func(t *testing.T) {
+			tsOnlyDir := filepath.Join(tmpDir, "ts-only")
+			writeTS := func(rel, content string) string {
+				return write(filepath.ToSlash(filepath.Join("ts-only", rel)), content)
+			}
+			writeTS("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "ESNext",
+					"moduleResolution": "Bundler",
+					"allowArbitraryExtensions": true,
+					"moduleSuffixes": [".ios", ""],
+					"baseUrl": ".",
+					"paths": {
+						"@/*": ["src/*"],
+						"#components/*": ["src/*"],
+						"button": ["src/button"],
+						"@repo/ui": ["packages/ui"]
+					}
+				},
+				"include": ["src"]
+			}`)
+			wantButton := writeTS("src/button.ios.ts", "export const btn = 1;")
+			writeTS("node_modules/button/index.js", "module.exports = 1;")
+			wantArbitrary := writeTS("src/logo.d.svg.ts", "declare const svg: string; export default svg;")
+			writeTS("packages/ui/package.json", `{"name":"@repo/ui","typesVersions":{"*":{"*":["ts4.9/*"]}}}`)
+			wantTypesVersions := writeTS("packages/ui/ts4.9/index.d.ts", "export declare const ui: number;")
+			writeTS("node_modules/@repo/ui/index.js", "module.exports = 1;")
+			tsEntry := writeTS("src/entry.ts", `
+				import '@/button';
+				import '#components/button';
+				import 'button';
+				import '@/logo.svg';
+				import '@repo/ui';
+			`)
+			tsCtx, tsSources := loadFileSources(t, loadTSProgram(t, tsOnlyDir, "tsconfig.json"), tsEntry)
+			assertTSResolved(t, tsCtx, tsSources, map[string]string{
+				"@/button":           wantButton,
+				"#components/button": wantButton,
+				"button":             wantButton,
+				"@/logo.svg":         wantArbitrary,
+				"@repo/ui":           wantTypesVersions,
+			})
+
+			// Without baseUrl, query-stripped declaration targets still resolve `.d.ts` over `.ts`,
+			// and explicit aliases containing backslashes match on POSIX.
+			writeTS("tsconfig.no-base.json", `{
+				"compilerOptions": {
+					"module": "ESNext",
+					"moduleResolution": "Bundler",
+					"paths": {
+						"foo-dts": ["./src/foo.d.ts"],
+						"icons\\logo": ["./src/badge.svg"]
+					}
+				},
+				"include": ["src"]
+			}`)
+			writeTS("src/foo.ts", "export const ts = 1;")
+			wantNoBaseDTS := writeTS("src/foo.d.ts", "export declare const dts: number;")
+			wantNoBaseBackslashSVG := writeTS("src/badge.svg", "<svg/>")
+			noBaseEntry := writeTS("src/no-base.ts", "import 'foo-dts?raw';\nimport './foo.d.ts?raw';\nimport 'icons\\\\logo';\n")
+			noBaseCtx, noBaseSources := loadFileSources(t, loadTSProgram(t, tsOnlyDir, "tsconfig.no-base.json"), noBaseEntry)
+			assertTSResolved(t, noBaseCtx, noBaseSources, map[string]string{
+				"foo-dts?raw":    wantNoBaseDTS,
+				"./foo.d.ts?raw": wantNoBaseDTS,
+				`icons\logo`:     wantNoBaseBackslashSVG,
+			})
+		})
+
+		// Parenthesized require calls under NodeNext + type:module keep CommonJS mode.
+		t.Run("parenthesized require keeps CommonJS resolution mode", func(t *testing.T) {
+			dualDir := filepath.Join(tmpDir, "dual")
+			writeDual := func(rel, content string) string {
+				return write(filepath.ToSlash(filepath.Join("dual", rel)), content)
+			}
+			writeDual("package.json", `{
+				"name": "dual-app",
+				"type": "module",
+				"imports": {
+					"#dual": {
+						"require": "./src/cjs.ts",
+						"import": "./src/esm.ts"
+					}
+				}
+			}`)
+			writeDual("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "NodeNext",
+					"moduleResolution": "NodeNext",
+					"baseUrl": ".",
+					"paths": {"@/*": ["src/*"]}
+				},
+				"include": ["src"]
+			}`)
+			wantCJS := writeDual("src/cjs.ts", "export const cjs = 1;")
+			wantESM := writeDual("src/esm.ts", "export const esm = 1;")
+			dualEntry := writeDual("src/main.ts", "import '#dual';\nconst a = (require)(('#dual'));\n")
+			dualProgram := loadTSProgram(t, dualDir, "tsconfig.json")
+			dualFile := dualProgram.GetSourceFile(dualEntry)
+			if dualFile == nil {
+				t.Fatalf("missing dual entry file %q", dualEntry)
+			}
+			dualCtx := (rule.RuleContext{SourceFile: dualFile}).WithProgram(dualProgram)
+			refs := modules.Collect(dualFile, modules.ESModuleReferences|modules.CommonJSReferences)
+			if len(refs) != 2 {
+				t.Fatalf("collected %d refs, want 2", len(refs))
+			}
+			// Simulate import/order passing SourceFromSpecifier directly on both specifiers.
+			if got, ok := ResolveTypeScript(dualCtx, "#dual", modules.SourceFromSpecifier(refs[0].Specifier())); !ok || got != wantESM {
+				t.Fatalf("ESM ResolveTypeScript(#dual) = (%q, %v), want (%q, true)", got, ok, wantESM)
+			}
+			if got, ok := ResolveTypeScript(dualCtx, "#dual", modules.SourceFromSpecifier(refs[1].Specifier())); !ok || got != wantCJS {
+				t.Fatalf("parenthesized require ResolveTypeScript(#dual) = (%q, %v), want (%q, true)", got, ok, wantCJS)
+			}
+		})
+
+		// Symlink realpath resolution for @types, paths targets, and node_modules paths targets.
+		t.Run("symlinks", func(t *testing.T) {
+			symDir := filepath.Join(tmpDir, "sym")
+			writeSym := func(rel, content string) string {
+				return write(filepath.ToSlash(filepath.Join("sym", rel)), content)
+			}
+			writeSym("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "ESNext",
+					"moduleResolution": "Bundler",
+					"baseUrl": "./src",
+					"paths": {
+						"@shared/*": ["linked/*"],
+						"@ws/*": ["../node_modules/@ws/*"],
+						"*": ["types/*"]
+					}
+				},
+				"include": ["src"]
+			}`)
+			wantWorkspaceTypes := writeSym("packages/ws-widget/index.d.ts", "export declare const ws: number;")
+			wantSharedTS := writeSym("packages/shared/index.ts", "export const shared = 1;")
+			wantSharedSVG := writeSym("packages/shared/icon.svg", "<svg/>")
+			wantWSFoo := writeSym("packages/ws-foo/index.ts", "export const foo = 1;")
+			makeLink := func(targetRel, linkRel string) {
+				linkPath := filepath.Join(symDir, filepath.FromSlash(linkRel))
+				if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(symDir, filepath.FromSlash(targetRel)), linkPath); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skipf("symlink unavailable on windows: %v", err)
+					}
+					t.Fatal(err)
+				}
+			}
+			makeLink("packages/ws-widget", "node_modules/@types/ws-widget")
+			makeLink("packages/shared", "src/linked")
+			makeLink("packages/ws-foo", "node_modules/@ws/foo")
+			symEntry := writeSym("src/entry.ts", `
+				import 'ws-widget';
+				import '@shared/index';
+				import '@shared/icon.svg';
+				import '@ws/foo';
+			`)
+			symCtx, symSources := loadFileSources(t, loadTSProgram(t, symDir, "tsconfig.json"), symEntry)
+			assertTSResolved(t, symCtx, symSources, map[string]string{
+				"ws-widget":        wantWorkspaceTypes,
+				"@shared/index":    wantSharedTS,
+				"@shared/icon.svg": wantSharedSVG,
+				"@ws/foo":          wantWSFoo,
+			})
+		})
+
+		// Local JS under baseUrl prefers installed @types (via paths/baseUrl before node_modules,
+		// without typesVersions), directory aliases apply extension aliases / exact .d.ts to
+		// mainFields without nested manifests or pre-joining symlinks, literal `#` filenames win
+		// before fragment stripping, dot-prefixed specifiers ignore baseUrl, and POSIX backslashes
+		// are never normalized.
+		t.Run("atTypes JS fallback, directory mainFields, literal hash, and POSIX backslash", func(t *testing.T) {
+			edgeDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(edgeDir); err == nil {
+				edgeDir = resolved
+			}
+			writeEdge := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(edgeDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeEdge("package.json", `{
+				"name": "edge-app",
+				"type": "module",
+				"imports": {
+					"#helper": "helper",
+					"#components/helper": "helper",
+					"#bare-pkg-index": "bare-index-pkg/index",
+					"#json-only-index-ts": "json-only-pkg/index.ts",
+					"#present-dts": "present-dts-pkg/model.d.ts",
+					"#missing-dts": "missing-dts-pkg/model.d.ts",
+					"#prefix-ui/": "prefix-ui-pkg/lib/",
+					"#prefix*": "prefix-ui-pkg/fallback.js",
+					"#local-dts-dir": "./src/local-dts.d.ts",
+					"#theme": ["../legacy.css", "theme-fallback-pkg/theme.css"],
+					"#theme-cond-shadow": {"import": "theme-fallback-pkg/theme.css", "default": "theme-fallback-pkg/theme.css.js"},
+					"#theme-cond-missing": {"import": "missing-pkg/theme.css", "default": "theme-fallback-pkg/theme.css"},
+					"#theme-cond-missing-js": {"import": "missing-pkg/theme.css", "default": "theme-fallback-pkg/fallback.js"},
+					"#theme-cond-css-over-js": {"import": "theme-fallback-pkg/theme.css", "default": "theme-fallback-pkg/fallback.js"},
+					"#theme-cond-missing-local": {"import": "missing-pkg/theme.css", "default": "./src/local-fallback.css"},
+					"#theme-cond-missing-pkg": {"import": "missing-pkg/theme.css", "default": "theme-fallback-pkg"},
+					"#theme-cond-invalid": {"import": "../legacy.css", "default": "theme-fallback-pkg/theme.css"},
+					"#theme-cond-arr": {"import": ["../legacy.css", "theme-fallback-pkg/theme.css"], "default": "theme-fallback-pkg/theme.css.js"},
+					"#theme-cond-inactive-arr": {"import": [{"development": "./src/dev.css"}], "default": "theme-fallback-pkg/theme.css"},
+					"#theme-cond-null-arr": {"import": [null, "theme-fallback-pkg/theme.css"], "default": "theme-fallback-pkg/fallback.js"},
+					"#theme-cond-empty-arr": {"import": [], "default": "theme-fallback-pkg/theme.css"},
+					"#theme-cond-inactive": {"unknown": "missing-pkg/theme.css", "default": "theme-fallback-pkg/theme.css"},
+					"#theme-cond-nested-inactive": {"import": {"unknown": "missing-pkg/theme.css"}, "default": "theme-fallback-pkg/theme.css"},
+					"#theme-cond-nested-missing": {"import": {"node": "missing-pkg/theme.css"}, "default": "theme-fallback-pkg/theme.css"},
+					"#theme-nested-missing-local": [{"import": ["../legacy.css", "missing-pkg/theme.css"]}, "./src/local-fallback.css"],
+					"#theme-nm": ["./node_modules/bad.css", "theme-fallback-pkg/theme.css"],
+					"#theme-star/*": ["../legacy/*", "theme-fallback-pkg/*"],
+					"#theme-subpath-star/*": ["./a/*/b.css", "theme-fallback-pkg/*"],
+					"#theme-null-blocked": {"import": null, "default": "theme-fallback-pkg/theme.css"}
+				}
+			}`)
+			writeEdge("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "NodeNext",
+					"moduleResolution": "NodeNext",
+					"allowArbitraryExtensions": false,
+					"moduleSuffixes": [".ios", ""],
+					"baseUrl": "./src",
+					"paths": {
+						"helper": ["utils/helper.ts"],
+						"@assets/*": ["assets/*"],
+						"#components/*": ["components/*"],
+						"ui-js-decl/*": ["ui-js-decl/*.js"],
+						"ui-ios/*": ["ui-ios/*.js"],
+						"ui-ts/*": ["ui-components/*.ts"],
+						"ui-decl/*": ["ui-decl/*.ts"],
+						"ui-decl-mts/*": ["ui-decl/*.mts"],
+						"ui-decl-cts/*": ["ui-decl/*.cts"],
+						"ws-ui/*": ["../node_modules/ws-ui/*"],
+						"@dir-js": ["entry.js"],
+						"@dir-ts": ["entry.ts"],
+						"@d-helper": ["my.d.helper.ts"],
+						"@org/widget": ["impl.js"],
+						"@types/*": ["types/*"],
+						"widget/sub": ["sub.js"],
+						"exported-widget/*": ["exported-widget/*"],
+						"typed-widget": ["typed-widget.js"],
+						"missing-dts-widget": ["missing-dts-widget.js"],
+						"missing-ts-main-widget": ["missing-ts-main-widget.js"],
+						"module-field-widget": ["module-field-widget.js"],
+						"~ui-main/library": ["../packages/ui-main"],
+						"~ui-types/library": ["../packages/ui-types"],
+						"~ui-rooted/library": ["../packages/ui-rooted"],
+						"~ui-nested/library": ["../packages/ui-nested"],
+						"~ui-bare-index": ["../packages/ui-bare-index"],
+						"~ui-bare-explicit": ["../packages/ui-bare-index/index"],
+						"~ui-bare-only": ["../packages/ui-bare-only"],
+						"~ui-bare-main": ["../packages/ui-bare-main"],
+						"~ui-bare-js-dir": ["../packages/ui-bare.js"],
+						"~ui-symlink/library": ["linked-pkg"],
+						"~themes/*": ["themes/*"],
+						"icons\\logo": ["icons/logo.svg"],
+						"~root": ["/"]
+					}
+				},
+				"include": ["src"]
+			}`)
+			writeEdge("src/utils/helper.ts", "export const h = 1;")
+			wantThemeCSSDecl := writeEdge("src/assets/theme.d.css.ts", "export {};")
+			writeEdge("src/assets/table.d.json.ts", "export {};")
+			wantHashComponentIOS := writeEdge("src/components/Button.ios.ts", "export const b = 1;")
+			writeEdge("src/components/Button.ios.js", "export const b = 1;")
+			wantButtonJSDecl := writeEdge("src/ui-js-decl/button.js.d.ts", "export declare const b: number;")
+			writeEdge("node_modules/pkg-js-decl/package.json", `{"name":"pkg-js-decl","exports":{"./button":"./dist/button.js"}}`)
+			wantPkgJSDecl := writeEdge("node_modules/pkg-js-decl/dist/button.js.d.ts", "export declare const b: number;")
+			wantPlatformJS := writeEdge("src/ui-ios/button.ios.js", "export const b = 1;")
+			writeEdge("src/ui-ios/button.ios.ts", "export const b = 1;")
+			wantUITsButton := writeEdge("src/ui-components/button.ts", "export const b = 1;")
+			wantDeclCardDTS := writeEdge("src/ui-decl/card.ios.d.ts", "export declare const card: number;")
+			writeEdge("src/ui-decl/card.d.ios.ts", "export const card = 1;")
+			wantDeclCardDMTS := writeEdge("src/ui-decl/card.ios.d.mts", "export declare const card: number;")
+			writeEdge("src/ui-decl/card.d.ios.mts", "export const card = 1;")
+			wantDeclCardDCTS := writeEdge("src/ui-decl/card.ios.d.cts", "export declare const card: number;")
+			writeEdge("src/ui-decl/card.d.ios.cts", "export const card = 1;")
+			wantEntryJSIndexJSON := writeEdge("src/entry.js/index.json", `{"ok":true}`)
+			wantEntryTSIndexTSX := writeEdge("src/entry.ts/index.tsx", "export const x = 1;")
+			writeEdge("src/entry.ts/index.d.ts", "export declare const x: number;")
+			wantDotHelperJS := writeEdge("src/my.d.helper.js", "export const h = 1;")
+			writeEdge("packages/ws-ui/package.json", `{"name":"ws-ui","exports":{"./button":"./button.ios.ts"}}`)
+			wantWorkspaceTS := writeEdge("packages/ws-ui/button.ios.ts", "export const b = 1;")
+			wsUILinkPath := filepath.Join(edgeDir, "node_modules", "ws-ui")
+			_ = os.MkdirAll(filepath.Dir(wsUILinkPath), 0o755)
+			wsUISymlinkCreated := os.Symlink(filepath.Join(edgeDir, "packages", "ws-ui"), wsUILinkPath) == nil
+			wantWidgetJS := writeEdge("src/widget.js", "export const w = 1;")
+			wantWidgetDTS := writeEdge("node_modules/@types/widget/index.d.ts", "export declare const w: number;")
+			writeEdge("src/impl.js", "export const impl = 1;")
+			wantLocalOrgTypes := writeEdge("src/types/org__widget.d.ts", "export declare const impl: number;")
+			writeEdge("node_modules/@types/org__widget/index.d.ts", "export declare const impl: number;")
+			wantLocalWidgetSub := writeEdge("src/sub.js", "export const sub = 1;")
+			writeEdge("node_modules/@types/widget/package.json", `{"name":"@types/widget","typesVersions":{"*":{"sub":["ts3.1/sub.d.ts"]}}}`)
+			writeEdge("node_modules/@types/widget/ts3.1/sub.d.ts", "export declare const sub: number;")
+			writeEdge("src/exported-widget/sub.js", "export const sub = 1;")
+			writeEdge("node_modules/@types/exported-widget/package.json", `{"name":"@types/exported-widget","exports":{"./sub":"./dist/sub.js"}}`)
+			wantExportedWidgetDTS := writeEdge("node_modules/@types/exported-widget/dist/sub.d.ts", "export declare const sub: number;")
+			writeEdge("src/typed-widget.js", "export const tw = 1;")
+			writeEdge("node_modules/@types/typed-widget/package.json", `{"name":"@types/typed-widget","types":"./lib/widget.d.ts"}`)
+			wantTypedWidgetDTS := writeEdge("node_modules/@types/typed-widget/lib/widget.d.ts", "export declare const tw: number;")
+			writeEdge("node_modules/@types/typed-widget/lib/widget.ts", "export const tw = 1;")
+			wantMissingDTSLocalJS := writeEdge("src/missing-dts-widget.js", "export const m = 1;")
+			writeEdge("node_modules/@types/missing-dts-widget/package.json", `{"name":"@types/missing-dts-widget","types":"./lib/widget.d.ts"}`)
+			writeEdge("node_modules/@types/missing-dts-widget/lib/widget.ts", "export const m = 1;")
+			writeEdge("src/missing-ts-main-widget.js", "export const m = 1;")
+			writeEdge("node_modules/@types/missing-ts-main-widget/package.json", `{"name":"@types/missing-ts-main-widget","types":"./lib/widget.ts","main":"./dist/real.d.ts"}`)
+			writeEdge("node_modules/@types/missing-ts-main-widget/lib/widget.json", `{"ok":true}`)
+			wantMissingTSMainDTS := writeEdge("node_modules/@types/missing-ts-main-widget/dist/real.d.ts", "export declare const m: number;")
+			writeEdge("src/module-field-widget.js", "export const mf = 1;")
+			writeEdge("node_modules/@types/module-field-widget/package.json", `{"name":"@types/module-field-widget","module":"./esm/index.d.ts"}`)
+			wantModuleFieldDTS := writeEdge("node_modules/@types/module-field-widget/esm/index.d.ts", "export declare const mf: number;")
+			wantTypedLocal := writeEdge("src/local-ts.ts", "export const t = 1;")
+			writeEdge("node_modules/@types/local-ts/index.d.ts", "export declare const t: number;")
+			writeEdge("packages/ui-main/package.json", `{"name":"ui-main","main":"./entry.js"}`)
+			writeEdge("packages/ui-main/entry.js", "module.exports = 1;")
+			wantUIMainTS := writeEdge("packages/ui-main/entry.ts", "export const e = 1;")
+			writeEdge("packages/ui-types/package.json", `{"name":"ui-types","types":"./defs.d.ts"}`)
+			wantUITypesDTS := writeEdge("packages/ui-types/defs.d.ts", "export declare const d: number;")
+			writeEdge("packages/ui-types/defs.ts", "export const d = 1;")
+			writeEdge("packages/ui-rooted/package.json", `{"name":"ui-rooted","main":"/dist/index.js"}`)
+			wantUIRootedTS := writeEdge("packages/ui-rooted/dist/index.ts", "export const r = 1;")
+			writeEdge("packages/ui-nested/package.json", `{"name":"ui-nested","main":"./dist"}`)
+			writeEdge("packages/ui-nested/dist/package.json", `{"name":"ui-nested-dist","main":"./private.js"}`)
+			wantUINestedJS := writeEdge("packages/ui-nested/dist/index.js", "export const n = 1;")
+			writeEdge("packages/ui-nested/dist/private.ts", "export const p = 2;")
+			wantUIBareExplicit := writeEdge("packages/ui-bare-index/index", "plain text")
+			wantUIBareIndexTS := writeEdge("packages/ui-bare-index/index.ts", "export const b = 1;")
+			writeEdge("packages/ui-bare-only/index", "plain text")
+			writeEdge("packages/ui-bare-main/package.json", `{"name":"ui-bare-main","main":"./sub"}`)
+			writeEdge("packages/ui-bare-main/sub/index", "plain text")
+			wantUIBareMainTS := writeEdge("packages/ui-bare-main/sub/index.ts", "export const m = 1;")
+			writeEdge("packages/ui-bare.js/index", "plain text")
+			wantUIBareJSDirTS := writeEdge("packages/ui-bare.js/index.ts", "export const d = 1;")
+			wantBarePkgIndex := writeEdge("node_modules/bare-index-pkg/index", "plain text")
+			writeEdge("node_modules/json-only-pkg/index.json", `{"ok":true}`)
+			wantPresentDTS := writeEdge("node_modules/present-dts-pkg/model.d.ts", "export declare const m: number;")
+			wantPresentDMTS := writeEdge("node_modules/present-dts-pkg/model.d.mts", "export declare const m: number;")
+			wantPresentDCTS := writeEdge("node_modules/present-dts-pkg/model.d.cts", "export declare const m: number;")
+			writeEdge("node_modules/missing-dts-pkg/model.ts", "export const m = 1;")
+			wantPrefixUILib := writeEdge("node_modules/prefix-ui-pkg/lib/button.svg", "<svg/>")
+			writeEdge("node_modules/prefix-ui-pkg/fallback.js", "export const f = 1;")
+			writeEdge("src/local-dts.ts", "export const wrong = 1;")
+			wantLocalDTSDirIndex := writeEdge("src/local-dts.d.ts/index.ts", "export const ok = 1;")
+			wantThemeFallbackCSS := writeEdge("node_modules/theme-fallback-pkg/theme.css", ".theme{}")
+			writeEdge("node_modules/theme-fallback-pkg/fallback.js", "export default 1;")
+			writeEdge("node_modules/theme-fallback-pkg/package.json", `{"name":"theme-fallback-pkg","main":"./theme.css"}`)
+			wantLocalFallbackCSS := writeEdge("src/local-fallback.css", ".local{}")
+			writeEdge("packages/linked-target/package.json", `{"name":"linked-target","main":"../shared/icon.svg"}`)
+			wantLinkedSharedSVG := writeEdge("src/shared/icon.svg", "<svg/>")
+			linkedPkgPath := filepath.Join(edgeDir, "src", "linked-pkg")
+			symlinkCreated := os.Symlink(filepath.Join(edgeDir, "packages", "linked-target"), linkedPkgPath) == nil
+			wantHashFile := writeEdge("src/themes/dark#v2.ts", "export const dark = 2;")
+			wantHashFallback := writeEdge("src/themes/dark.ts", "export const dark = 1;")
+			wantPkgHashCSS := writeEdge("node_modules/theme-pkg/dark#v2.css", ".dark{}")
+			writeEdge("src/.#frag.ts", "export const dotFrag = 1;")
+			writeEdge("src/.hidden.ts", "export const hidden = 1;")
+			writeEdge("src/index.ts", "export const root = 1;")
+			wantSubIndex := writeEdge("src/sub/index.ts", "export const sub = 1;")
+			wantLogoSVG := writeEdge("src/icons/logo.svg", "<svg/>")
+			dtsEntry := writeEdge("src/ambient.d.ts", "import '@assets/theme.css';\n")
+			edgeEntry := writeEdge("src/sub/main.ts", `
+				import '#helper';
+				import '#components/helper';
+				import '@assets/theme.css';
+				import '@assets/table.json';
+				import '#components/Button.js';
+				import 'ui-js-decl/button';
+				import 'pkg-js-decl/button';
+				import 'ui-ios/button';
+				import 'ui-ts/button';
+				import 'ui-ts/button.ts';
+				import 'ui-decl/card.d';
+				import 'ui-decl-mts/card.d';
+				import 'ui-decl-cts/card.d';
+				import 'ws-ui/button';
+				import '@dir-js';
+				import '@dir-ts';
+				import '@d-helper';
+				import 'widget';
+				import 'widget#frag';
+				import '@org/widget';
+				import 'widget/sub';
+				import 'exported-widget/sub';
+				import 'typed-widget';
+				import 'missing-dts-widget';
+				import 'missing-ts-main-widget';
+				import 'module-field-widget';
+				import 'local-ts';
+				import '~ui-main/library';
+				import '~ui-types/library';
+				import '~ui-rooted/library';
+				import '~ui-nested/library';
+				import '~ui-bare-index';
+				import '~ui-bare-explicit';
+				import '~ui-bare-only';
+				import '~ui-bare-main';
+				import '~ui-bare-js-dir';
+				import '#bare-pkg-index';
+				import '#json-only-index-ts';
+				import 'json-only-pkg/index.ts';
+				import '#present-dts';
+				import '#missing-dts';
+				import '#prefix-ui/button.svg';
+				import '#local-dts-dir';
+				import '#theme';
+				import '#theme-cond-shadow';
+				import '#theme-cond-missing';
+				import '#theme-cond-missing-js';
+				import '#theme-cond-missing-js?raw';
+				import '#theme-cond-css-over-js';
+				import '#theme-cond-missing-local';
+				import '#theme-cond-missing-pkg';
+				import '#theme-cond-invalid';
+				import '#theme-cond-arr';
+				import '#theme-cond-inactive-arr';
+				import '#theme-cond-null-arr';
+				import '#theme-cond-empty-arr';
+				import '#theme-cond-inactive';
+				import '#theme-cond-nested-inactive';
+				import '#theme-cond-nested-missing';
+				import '#theme-nested-missing-local';
+				import '#theme-nm';
+				import '#theme-star/theme.css';
+				import '#theme-subpath-star/x/../theme.css';
+				import '#theme-null-blocked';
+				import 'present-dts-pkg/model.d.ts?raw';
+				import 'present-dts-pkg/model.d.mts?raw';
+				import 'present-dts-pkg/model.d.cts?raw';
+				import '~ui-symlink/library';
+				import '~themes/dark#v2';
+				import '~themes/dark#missing';
+				import 'theme-pkg/dark#v2.css';
+				import 'icons\\logo';
+				import '.#frag';
+				import '.hidden';
+				import '/';
+				import '~root';
+				import '../icons\\logo.svg';
+			`)
+			noIndexEntry := writeEdge("src/no-index/main.ts", "import '.#frag';\nimport '.hidden';\n")
+			edgeProgram := loadTSProgram(t, edgeDir, "tsconfig.json")
+			edgeCtx, edgeSources := loadFileSources(t, edgeProgram, edgeEntry)
+			expected := map[string]string{
+				"#components/Button.js":              wantHashComponentIOS,
+				"ui-js-decl/button":                  wantButtonJSDecl,
+				"pkg-js-decl/button":                 wantPkgJSDecl,
+				"ui-ios/button":                      wantPlatformJS,
+				"ui-ts/button":                       wantUITsButton,
+				"ui-decl/card.d":                     wantDeclCardDTS,
+				"ui-decl-mts/card.d":                 wantDeclCardDMTS,
+				"ui-decl-cts/card.d":                 wantDeclCardDCTS,
+				"@dir-js":                            wantEntryJSIndexJSON,
+				"@dir-ts":                            wantEntryTSIndexTSX,
+				"@d-helper":                          wantDotHelperJS,
+				"widget":                             wantWidgetDTS,
+				"widget#frag":                        wantWidgetJS,
+				"@org/widget":                        wantLocalOrgTypes,
+				"widget/sub":                         wantLocalWidgetSub,
+				"exported-widget/sub":                wantExportedWidgetDTS,
+				"typed-widget":                       wantTypedWidgetDTS,
+				"missing-dts-widget":                 wantMissingDTSLocalJS,
+				"missing-ts-main-widget":             wantMissingTSMainDTS,
+				"module-field-widget":                wantModuleFieldDTS,
+				"local-ts":                           wantTypedLocal,
+				"~ui-main/library":                   wantUIMainTS,
+				"~ui-types/library":                  wantUITypesDTS,
+				"~ui-rooted/library":                 wantUIRootedTS,
+				"~ui-nested/library":                 wantUINestedJS,
+				"~ui-bare-index":                     wantUIBareIndexTS,
+				"~ui-bare-explicit":                  wantUIBareExplicit,
+				"~ui-bare-main":                      wantUIBareMainTS,
+				"~ui-bare-js-dir":                    wantUIBareJSDirTS,
+				"#bare-pkg-index":                    wantBarePkgIndex,
+				"#present-dts":                       wantPresentDTS,
+				"#prefix-ui/button.svg":              wantPrefixUILib,
+				"#local-dts-dir":                     wantLocalDTSDirIndex,
+				"#theme":                             wantThemeFallbackCSS,
+				"#theme-cond-shadow":                 wantThemeFallbackCSS,
+				"#theme-cond-css-over-js":            wantThemeFallbackCSS,
+				"#theme-cond-arr":                    wantThemeFallbackCSS,
+				"#theme-cond-inactive-arr":           wantThemeFallbackCSS,
+				"#theme-cond-null-arr":               wantThemeFallbackCSS,
+				"#theme-cond-inactive":               wantThemeFallbackCSS,
+				"#theme-cond-nested-inactive":        wantThemeFallbackCSS,
+				"#theme-nested-missing-local":        wantLocalFallbackCSS,
+				"#theme-nm":                          wantThemeFallbackCSS,
+				"#theme-star/theme.css":              wantThemeFallbackCSS,
+				"#theme-subpath-star/x/../theme.css": wantThemeFallbackCSS,
+				"present-dts-pkg/model.d.ts?raw":     wantPresentDTS,
+				"present-dts-pkg/model.d.mts?raw":    wantPresentDMTS,
+				"present-dts-pkg/model.d.cts?raw":    wantPresentDCTS,
+				"~themes/dark#v2":                    wantHashFile,
+				"~themes/dark#missing":               wantHashFallback,
+				"theme-pkg/dark#v2.css":              wantPkgHashCSS,
+				`icons\logo`:                         wantLogoSVG,
+				".#frag":                             wantSubIndex,
+			}
+			if symlinkCreated {
+				expected["~ui-symlink/library"] = wantLinkedSharedSVG
+			}
+			if wsUISymlinkCreated {
+				expected["ws-ui/button"] = wantWorkspaceTS
+			}
+			assertTSResolved(t, edgeCtx, edgeSources, expected)
+			// Declaration files still allow arbitrary-extension declarations even with allowArbitraryExtensions: false.
+			dtsCtx, dtsSources := loadFileSources(t, edgeProgram, dtsEntry)
+			assertTSResolved(t, dtsCtx, dtsSources, map[string]string{"@assets/theme.css": wantThemeCSSDecl})
+			// Dot-prefixed specifiers must not resolve from baseUrl when the importer directory has no index.
+			noIndexCtx, noIndexSources := loadFileSources(t, edgeProgram, noIndexEntry)
+			assertTSUnresolved(t, noIndexCtx, noIndexSources, []string{".#frag", ".hidden"})
+			// #imports must not reapply TS paths, disabled arbitrary extensions must not match .d.<ext>.ts,
+			// and root path `/`, paths mapping to `/`, and dotfile `.hidden` must remain unresolved.
+			unresolved := []string{
+				"#helper", "#components/helper", "@assets/theme.css", "@assets/table.json", "/", "~root", ".hidden",
+				"~ui-bare-only", "#json-only-index-ts", "json-only-pkg/index.ts", "ui-ts/button.ts", "#missing-dts",
+				"#theme-cond-missing", "#theme-cond-missing-js", "#theme-cond-missing-js?raw",
+				"#theme-cond-missing-local", "#theme-cond-missing-pkg",
+				"#theme-cond-invalid", "#theme-cond-empty-arr", "#theme-cond-nested-missing", "#theme-null-blocked",
+			}
+			if runtime.GOOS != "windows" {
+				unresolved = append(unresolved, `../icons\logo.svg`)
+				rootedBS := tspath.NormalizePath(filepath.Join(edgeDir, "src")) + `/icons\logo.svg`
+				if got, ok := ResolveTypeScript(edgeCtx, rootedBS, modules.SourceFromSpecifier(nil)); ok || got != "" {
+					t.Fatalf("ResolveTypeScript(%q) on POSIX = (%q, %v), want (\"\", false)", rootedBS, got, ok)
+				}
+			}
+			assertTSUnresolved(t, edgeCtx, edgeSources, unresolved)
+		})
+
+		t.Run("conditional #imports without baseUrl scope compiler lookup to selected branch", func(t *testing.T) {
+			condDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(condDir); err == nil {
+				condDir = resolved
+			}
+			writeCond := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(condDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeCond("package.json", `{
+				"name": "app",
+				"type": "module",
+				"exports": {"./theme": "./src/theme.css"},
+				"imports": {
+					"#missing-js-default": {"import": "missing-ui/theme.css", "default": "ui/fallback.js"},
+					"#css-over-js": {"import": "ui/theme.css", "default": "ui/fallback.js"},
+					"#null-css-before-js": [{"default": null}, "./src/theme.css", "ui/fallback.js"],
+					"#css-before-js-arr": ["./src/theme.css", "ui/fallback.js"],
+					"#cond-arr-missing": {"import": ["optional-theme/theme.css"], "default": "./src/fallback.js"},
+					"#cond-nested-empty": {"import": [[]], "default": "ui/theme.css"},
+					"#inactive-arr": {"import": [{"development": "./src/dev.css"}], "default": "ui/theme.css"},
+					"#null-arr": {"import": [null, "ui/theme.css"], "default": "ui/fallback.js"},
+					"#nested-local": [{"import": ["../retired.css", "missing-ui/theme.css"]}, "./src/local.css"],
+					"#nested-single": [{"import": ["missing-ui/theme.css"]}, "./src/local.css"],
+					"#nested-pkg": [{"import": ["../retired.css", "missing-ui/theme.css"]}, "ui/theme.css"],
+					"#arr-shadow": ["ui/theme.css", "ui/theme.css.js"],
+					"#nested-empty-arr": {"import": {"node": []}, "default": "ui/theme.css"},
+					"#arr-wrapped-empty": [{"node": []}, "ui/theme.css"],
+					"#empty-str-arr": ["", "ui/theme.css"],
+					"#host-self-fallback": ["optional-theme/theme.css", "app/theme"],
+					"#host-self-direct": "app/theme",
+					"#/*": "./src/*",
+					"#typed-pkg": "js-only-pkg",
+					"#dual-pkg": "dual-pkg",
+					"#broken-export": ["broken-export-pkg/theme", "./src/theme.css"],
+					"#unexported-pkg": ["unexported-pkg/theme", "./src/theme.css"],
+					"#dir-export": ["dir-export-pkg/theme", "dir-export-pkg/fallback"],
+					"#dir-export-over-local": ["dir-export-pkg/theme", "./src/theme.css"],
+					"#trailing-file-export": ["trailing-file-pkg/theme", "trailing-file-pkg/fallback"],
+					"#trailing-file-over-local": ["trailing-file-pkg/theme", "./src/theme.css"],
+					"#missing-dir-export": ["missing-dir-export-pkg/theme", "./src/theme.css"],
+					"#jsx-vs-ts": "./src/jsx-theme.jsx",
+					"#jsx-vs-tsx": "./src/jsx-tsx.jsx",
+					"#pkg-jsx-esm": "jsx-dual-pkg/view.jsx",
+					"#pkg-jsx-esm-only": "jsx-esm-only-pkg/view.jsx",
+					"#pkg-indirect-jsx": "indirect-jsx-pkg/view",
+					"#pkg-jsx-ts-only": "jsx-ts-only-pkg/view.jsx",
+					"#pkg-dev-tsx-then-ts": "dev-tsx-pkg/entry",
+					"#pkg-nested-manifest-jsx": "nested-manifest-pkg/entry",
+					"#pkg-main-jsx": "main-jsx-pkg",
+					"#pkg-dev-mjs-then-jsx": "dev-mjs-pkg/entry",
+					"#pkg-symlink-jsx": "symlink-jsx-pkg/view.jsx",
+					"#pkg-jsx-dir-main": "jsx-dir-main-pkg",
+					"#pkg-jsx-double-ext": "jsx-double-ext-pkg/view.jsx",
+					"#wild-query": "wild-pkg/theme.css?raw",
+					"#wild-frag": "wild-pkg/theme.css#blue",
+					"#wild-missing": ["wild-pkg/missing.css?raw", "./src/theme.css"],
+					"#dist-output": "./dist/theme-src.js",
+					"#dist-suffixed": "./dist/theme-suffixed.js",
+					"#dist-built-json": "./dist/built.json",
+					"#missing-versioned-types": {"types@>=5.0": "./src/for-v5.d.ts", "default": "./src/runtime.js"},
+					"#missing-custom-cond": {"custom-dev": "./src/dev-missing.ts", "default": "./src/runtime.js"},
+					"#nested-custom-cond": {"custom-dev": {"import": "./src/missing.d.ts", "default": "./src/theme-src.ts"}},
+					"#nested-v5-types": {"types@>=5.0": {"import": "./src/missing.d.ts", "default": "./src/theme-src.ts"}},
+					"#nested-custom-null": {"custom-dev": {"import": null, "default": "./src/theme-src.ts"}, "default": "./src/fallback.js"},
+					"#nested-custom-second-null": {"custom-dev": {"custom-extra": null, "default": "./src/theme-src.ts"}, "default": "./src/fallback.js"},
+					"#nested-custom-browser": {"custom-dev": {"browser": "./src/config.ts", "default": "./src/theme-src.ts"}},
+					"#nested-custom-broken-dts-arr": {"custom-dev": ["broken-dts-pkg/model.d.ts", "./src/theme-src.ts"]},
+					"#nested-custom-req-only": {"custom-dev": {"require": "./src/theme-src.ts"}},
+					"#custom-cond-css": {"custom-dev": "./src/theme.css", "default": "./src/fallback.js"},
+					"#custom-cond-css-only": {"custom-dev": "./src/theme.css"},
+					"#query-target": "./src/fallback.js?raw",
+					"#frag-target": "./src/fallback.js#blue",
+					"#query-trailing-slash": "./src/fallback.js?base=/",
+					"#frag-trailing-slash": "./src/fallback.js#/section/",
+					"#query-parent-ref": "./src/fallback.js?ref=../foo",
+					"#frag-parent-collapse": "./src/runtime.js#/../fallback.js",
+					"#query-parent-collapse": "./src/runtime.js?a=/../fallback.js",
+					"#dir-with-query": "./src/?a=1",
+					"#alt-require": {"require": "./src/theme.css"},
+					"#no-ext-link": [null, "no-ext-pkg/index"],
+					"#dotted-link": [null, "dotted-pkg/v1.2"],
+					"#bool-arr": {"import": [false], "default": "./src/fallback.js"},
+					"#bs-pkg": "ui/sub\\theme.css",
+					"#bs-rel": "./src/sub\\theme.css",
+					"#versioned-types": {"types@>=4.0": "./src/v4.d.ts", "default": "./src/fallback.js"}
+				}
+			}`)
+			writeCond("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "NodeNext",
+					"moduleResolution": "NodeNext",
+					"rootDir": "src",
+					"outDir": "dist",
+					"customConditions": ["custom-dev", "custom-extra"],
+					"moduleSuffixes": [".ios", ""],
+					"paths": {
+						"#components/*": ["./src/components/*"]
+					}
+				},
+				"include": ["src"]
+			}`)
+			wantCSS := writeCond("node_modules/ui/theme.css", ".theme{}")
+			writeCond("node_modules/ui/fallback.js", "export default 1;")
+			wantLocal := writeCond("src/local.css", ".local{}")
+			wantThemeCSS := writeCond("src/theme.css", ".host{}")
+			wantV4Types := writeCond("src/v4.d.ts", "export declare const v: number;")
+			wantFallbackJS := writeCond("src/fallback.js", "export default 1;")
+			wantThemeSrcTS := writeCond("src/theme-src.ts", "export const t = 1;")
+			writeCond("src/theme-suffixed.ts", "export const s = 1;")
+			wantThemeSuffixedIOS := writeCond("src/theme-suffixed.ios.ts", "export const s = 2;")
+			writeCond("src/config.ts", "export const cfg = 1;")
+			wantBuiltJSON := writeCond("dist/built.json", `{"ok":true}`)
+			writeCond("src/sub/theme.css", ".sub{}")
+			writeCond("node_modules/ui/sub/theme.css", ".ui-sub{}")
+			writeCond("src/runtime.js", "export const r = 1;")
+			wantRuntimeDTS := writeCond("src/runtime.d.ts", "export declare const r: number;")
+			wantButtonIOS := writeCond("src/components/Button.ios.ts", "export const b = 1;")
+			writeCond("src/components/Button.ts", "export const b = 2;")
+			writeCond("node_modules/js-only-pkg/index.js", "module.exports = 1;")
+			writeCond("node_modules/@types/js-only-pkg/package.json", `{"name":"@types/js-only-pkg","types":"./index.d.ts"}`)
+			wantTypedPkgDTS := writeCond("node_modules/@types/js-only-pkg/index.d.ts", "export declare const x: number;")
+			writeCond("node_modules/dual-pkg/package.json", `{"name":"dual-pkg","exports":{".":{"require":"./cjs.js","import":"./esm.mjs"}}}`)
+			writeCond("node_modules/dual-pkg/cjs.js", "module.exports = 1;")
+			wantDualESM := writeCond("node_modules/dual-pkg/esm.mjs", "export default 1;")
+			writeCond("node_modules/broken-export-pkg/package.json", `{"name":"broken-export-pkg","exports":{"./theme":"./missing.css"}}`)
+			writeCond("node_modules/broken-dts-pkg/package.json", `{"name":"broken-dts-pkg","exports":{"./model.d.ts":"./missing.d.ts"}}`)
+			writeCond("node_modules/unexported-pkg/package.json", `{"name":"unexported-pkg","exports":{"./other":"./other.css"}}`)
+			writeCond("node_modules/dir-export-pkg/package.json", `{"name":"dir-export-pkg","exports":{"./theme":"./assets/","./fallback":"./assets/index.js"}}`)
+			wantDirExportFallback := writeCond("node_modules/dir-export-pkg/assets/index.js", "export default 1;")
+			writeCond("node_modules/trailing-file-pkg/package.json", `{"name":"trailing-file-pkg","exports":{"./theme":"./assets/","./fallback":"./assets.js"}}`)
+			wantTrailingFileJS := writeCond("node_modules/trailing-file-pkg/assets.js", "export default 1;")
+			writeCond("node_modules/missing-dir-export-pkg/package.json", `{"name":"missing-dir-export-pkg","exports":{"./theme":"./assets/"}}`)
+			wantJSXTheme := writeCond("src/jsx-theme.jsx", "export default 1;")
+			writeCond("src/jsx-theme.ts", "export default 2;")
+			writeCond("src/jsx-tsx.jsx", "export default 1;")
+			wantTSXTheme := writeCond("src/jsx-tsx.tsx", "export default 2;")
+			writeCond("node_modules/jsx-dual-pkg/package.json", `{"name":"jsx-dual-pkg","exports":{"./view.jsx":{"require":"./cjs.cjs","import":"./esm.js"}}}`)
+			writeCond("node_modules/jsx-dual-pkg/cjs.cjs", "module.exports = 1;")
+			writeCond("node_modules/jsx-dual-pkg/esm.js", "export default 1;")
+			wantDualViewTS := writeCond("node_modules/jsx-dual-pkg/esm.ts", "export default 2;")
+			writeCond("node_modules/jsx-esm-only-pkg/package.json", `{"name":"jsx-esm-only-pkg","exports":{"./view.jsx":{"require":"./cjs.cjs","import":"./esm.js"}}}`)
+			writeCond("node_modules/jsx-esm-only-pkg/esm.js", "export default 1;")
+			wantESMViewTS := writeCond("node_modules/jsx-esm-only-pkg/esm.ts", "export default 2;")
+			writeCond("node_modules/indirect-jsx-pkg/package.json", `{"name":"indirect-jsx-pkg","exports":{"./view":"./view.jsx"}}`)
+			wantIndirectJSX := writeCond("node_modules/indirect-jsx-pkg/view.jsx", "export default 1;")
+			writeCond("node_modules/indirect-jsx-pkg/view.ts", "export default 2;")
+			writeCond("node_modules/jsx-ts-only-pkg/package.json", `{"name":"jsx-ts-only-pkg","exports":{"./view.jsx":"./view.jsx"}}`)
+			wantOnlyViewTS := writeCond("node_modules/jsx-ts-only-pkg/view.ts", "export default 1;")
+			writeCond("node_modules/dev-tsx-pkg/package.json", `{"name":"dev-tsx-pkg","exports":{"./entry":{"custom-dev":"./view.tsx","import":"./view.ts","default":"./fallback.cjs"}}}`)
+			wantDevFallbackViewTS := writeCond("node_modules/dev-tsx-pkg/view.ts", "export default 1;")
+			writeCond("node_modules/dev-tsx-pkg/view.d.ts", "export declare const v: number;")
+			writeCond("node_modules/dev-tsx-pkg/fallback.cjs", "module.exports = 1;")
+			writeCond("node_modules/nested-manifest-pkg/package.json", `{"name":"nested-manifest-pkg","exports":{"./entry":"./dist/view.jsx"}}`)
+			writeCond("node_modules/nested-manifest-pkg/dist/package.json", `{"type":"module"}`)
+			writeCond("node_modules/nested-manifest-pkg/dist/view.ts", "export default 1;")
+			wantNestedManifestJSX := writeCond("node_modules/nested-manifest-pkg/dist/view.jsx", "export default 2;")
+			writeCond("node_modules/main-jsx-pkg/package.json", `{"name":"main-jsx-pkg","main":"./dist/view.jsx"}`)
+			writeCond("node_modules/main-jsx-pkg/dist/view.ts", "export default 1;")
+			wantMainJSX := writeCond("node_modules/main-jsx-pkg/dist/view.jsx", "export default 2;")
+			writeCond("node_modules/dev-mjs-pkg/package.json", `{"name":"dev-mjs-pkg","exports":{"./entry":{"custom-dev":"./view.mjs","import":"./view.jsx"}}}`)
+			writeCond("node_modules/dev-mjs-pkg/view.ts", "export default 1;")
+			wantDevMJSFallbackJSX := writeCond("node_modules/dev-mjs-pkg/view.jsx", "export default 2;")
+			writeCond("src/impl/shared.ts", "export default 1;")
+			writeCond("src/impl/shared.jsx", "export default 2;")
+			wantSymlinkViewJSX := writeCond("node_modules/symlink-jsx-pkg/view.jsx", "export default 3;")
+			symlinkViewTSCreated := os.Symlink(filepath.Join(condDir, "src", "impl", "shared.ts"), filepath.Join(condDir, "node_modules", "symlink-jsx-pkg", "view.ts")) == nil
+			writeCond("node_modules/jsx-dir-main-pkg/package.json", `{"name":"jsx-dir-main-pkg","main":"./component.jsx"}`)
+			wantJSXDirIndexTS := writeCond("node_modules/jsx-dir-main-pkg/component.jsx/index.ts", "export default 1;")
+			writeCond("node_modules/jsx-dir-main-pkg/component.jsx/index.jsx", "export default 2;")
+			wantJSXDoubleExtTS := writeCond("node_modules/jsx-double-ext-pkg/view.jsx.ts", "export default 1;")
+			writeCond("node_modules/jsx-double-ext-pkg/view.jsx.jsx", "export default 2;")
+			writeCond("node_modules/wild-pkg/package.json", `{"name":"wild-pkg","exports":{"./*":"./*"}}`)
+			wantWildCSS := writeCond("node_modules/wild-pkg/theme.css", ".wild{}")
+			writeCond("node_modules/no-ext-pkg/index.ts", "export const ext = 1;")
+			noExtLinkCreated := os.Symlink(filepath.Join(condDir, "src", "fallback.js"), filepath.Join(condDir, "node_modules", "no-ext-pkg", "index")) == nil
+			writeCond("node_modules/dotted-pkg/v1.2.ts", "export const dotted = 1;")
+			dottedLinkCreated := os.Symlink(filepath.Join(condDir, "src", "fallback.js"), filepath.Join(condDir, "node_modules", "dotted-pkg", "v1.2")) == nil
+			condEntry := writeCond("src/index.ts", `
+				import '#missing-js-default';
+				import '#css-over-js';
+				import '#null-css-before-js';
+				import '#css-before-js-arr';
+				import '#cond-arr-missing';
+				import '#cond-nested-empty';
+				import '#inactive-arr';
+				import '#null-arr';
+				import '#nested-local';
+				import '#nested-single';
+				import '#nested-pkg';
+				import '#arr-shadow';
+				import '#nested-empty-arr';
+				import '#arr-wrapped-empty';
+				import '#empty-str-arr';
+				import '#host-self-fallback';
+				import '#host-self-direct';
+				import '#/theme.css';
+				import '#typed-pkg';
+				import '#dual-pkg';
+				import '#broken-export';
+				import '#unexported-pkg';
+				import '#dir-export';
+				import '#dir-export-over-local';
+				import '#trailing-file-export';
+				import '#trailing-file-over-local';
+				import '#missing-dir-export';
+				import '#jsx-vs-ts';
+				import '#jsx-vs-tsx';
+				import '#pkg-jsx-esm';
+				import '#pkg-jsx-esm-only';
+				import '#pkg-indirect-jsx';
+				import '#pkg-jsx-ts-only';
+				import '#pkg-dev-tsx-then-ts';
+				import '#pkg-nested-manifest-jsx';
+				import '#pkg-main-jsx';
+				import '#pkg-dev-mjs-then-jsx';
+				import '#pkg-symlink-jsx';
+				import '#pkg-jsx-dir-main';
+				import '#pkg-jsx-double-ext';
+				import '#wild-query';
+				import '#wild-frag';
+				import '#wild-missing';
+				import '#dist-output';
+				import '#dist-suffixed';
+				import '#dist-built-json';
+				import '#missing-versioned-types';
+				import '#missing-custom-cond';
+				import '#nested-custom-cond';
+				import '#nested-v5-types';
+				import '#nested-custom-null';
+				import '#nested-custom-second-null';
+				import '#nested-custom-browser';
+				import '#nested-custom-broken-dts-arr';
+				import '#nested-custom-req-only';
+				import '#custom-cond-css';
+				import '#custom-cond-css-only';
+				import '#query-target';
+				import '#frag-target';
+				import '#query-trailing-slash';
+				import '#frag-trailing-slash';
+				import '#query-parent-ref';
+				import '#frag-parent-collapse';
+				import '#query-parent-collapse';
+				import '#dir-with-query';
+				import '#alt-require';
+				import '#no-ext-link';
+				import '#dotted-link';
+				import '#bool-arr';
+				import '#bs-pkg';
+				import '#bs-rel';
+				import '#components/Button.js';
+				import '#versioned-types';
+			`)
+			condProgram := loadTSProgram(t, condDir, "tsconfig.json")
+			condCtx, condSources := loadFileSources(t, condProgram, condEntry)
+			condExpected := map[string]string{
+				"#css-over-js":                  wantCSS,
+				"#null-css-before-js":           wantThemeCSS,
+				"#css-before-js-arr":            wantThemeCSS,
+				"#cond-arr-missing":             wantFallbackJS,
+				"#inactive-arr":                 wantCSS,
+				"#null-arr":                     wantCSS,
+				"#nested-local":                 wantLocal,
+				"#nested-single":                wantLocal,
+				"#nested-pkg":                   wantCSS,
+				"#arr-shadow":                   wantCSS,
+				"#arr-wrapped-empty":            wantCSS,
+				"#empty-str-arr":                wantCSS,
+				"#/theme.css":                   wantThemeCSS,
+				"#typed-pkg":                    wantTypedPkgDTS,
+				"#dual-pkg":                     wantDualESM,
+				"#unexported-pkg":               wantThemeCSS,
+				"#dir-export":                   wantDirExportFallback,
+				"#dir-export-over-local":        wantDirExportFallback,
+				"#trailing-file-export":         wantTrailingFileJS,
+				"#trailing-file-over-local":     wantTrailingFileJS,
+				"#jsx-vs-ts":                    wantJSXTheme,
+				"#jsx-vs-tsx":                   wantTSXTheme,
+				"#pkg-jsx-esm":                  wantDualViewTS,
+				"#pkg-jsx-esm-only":             wantESMViewTS,
+				"#pkg-indirect-jsx":             wantIndirectJSX,
+				"#pkg-jsx-ts-only":              wantOnlyViewTS,
+				"#pkg-dev-tsx-then-ts":          wantDevFallbackViewTS,
+				"#pkg-nested-manifest-jsx":      wantNestedManifestJSX,
+				"#pkg-main-jsx":                 wantMainJSX,
+				"#pkg-dev-mjs-then-jsx":         wantDevMJSFallbackJSX,
+				"#pkg-jsx-dir-main":             wantJSXDirIndexTS,
+				"#pkg-jsx-double-ext":           wantJSXDoubleExtTS,
+				"#wild-query":                   wantWildCSS,
+				"#wild-frag":                    wantWildCSS,
+				"#dist-output":                  wantThemeSrcTS,
+				"#dist-suffixed":                wantThemeSuffixedIOS,
+				"#dist-built-json":              wantBuiltJSON,
+				"#missing-versioned-types":      wantRuntimeDTS,
+				"#missing-custom-cond":          wantRuntimeDTS,
+				"#nested-custom-cond":           wantThemeSrcTS,
+				"#nested-v5-types":              wantThemeSrcTS,
+				"#nested-custom-null":           wantFallbackJS,
+				"#nested-custom-second-null":    wantFallbackJS,
+				"#nested-custom-browser":        wantThemeSrcTS,
+				"#nested-custom-broken-dts-arr": wantThemeSrcTS,
+				"#custom-cond-css":              wantFallbackJS,
+				"#query-target":                 wantFallbackJS,
+				"#frag-target":                  wantFallbackJS,
+				"#query-trailing-slash":         wantFallbackJS,
+				"#frag-trailing-slash":          wantFallbackJS,
+				"#query-parent-ref":             wantFallbackJS,
+				"#frag-parent-collapse":         wantRuntimeDTS,
+				"#query-parent-collapse":        wantRuntimeDTS,
+				"#alt-require":                  wantThemeCSS,
+				"#bool-arr":                     wantFallbackJS,
+				"#components/Button.js":         wantButtonIOS,
+				"#versioned-types":              wantV4Types,
+			}
+			if noExtLinkCreated {
+				condExpected["#no-ext-link"] = wantFallbackJS
+			}
+			if dottedLinkCreated {
+				condExpected["#dotted-link"] = wantFallbackJS
+			}
+			if symlinkViewTSCreated {
+				condExpected["#pkg-symlink-jsx"] = wantSymlinkViewJSX
+			}
+			assertTSResolved(t, condCtx, condSources, condExpected)
+			condUnresolved := []string{"#missing-js-default", "#cond-nested-empty", "#nested-empty-arr", "#host-self-fallback", "#host-self-direct", "#broken-export", "#missing-dir-export", "#wild-missing", "#nested-custom-req-only", "#custom-cond-css-only", "#dir-with-query"}
+			if runtime.GOOS != "windows" {
+				condUnresolved = append(condUnresolved, "#bs-pkg", "#bs-rel")
+			}
+			assertTSUnresolved(t, condCtx, condSources, condUnresolved)
+
+			// Strict moduleSuffixes without "":
+			// - must not map ./dist/theme.js to plain src/theme.ts
+			// - must still resolve allowJs src/theme-ts.js -> src/theme-ts.native.ts and src/theme-dts.native.d.ts
+			// - must apply moduleSuffixes to nested compiler-only bare .d.ts targets so missing suffixed decl falls through to default
+			suffixDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(suffixDir); err == nil {
+				suffixDir = resolved
+			}
+			writeSuffix := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(suffixDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeSuffix("package.json", `{
+				"name": "suffix-app",
+				"type": "module",
+				"imports": {
+					"#theme": "./dist/theme.js",
+					"#theme-ts": "./dist/theme-ts.js",
+					"#theme-dts": "./dist/theme-dts.js",
+					"#jsx-native": "./src/view.jsx",
+					"#nested-bare-dts": {
+						"development": {
+							"import": "./src/missing.d.ts",
+							"default": "ui/types.d.ts"
+						},
+						"default": "./src/runtime.js"
+					}
+				}
+			}`)
+			writeSuffix("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "NodeNext",
+					"moduleResolution": "NodeNext",
+					"rootDir": "src",
+					"outDir": "dist",
+					"allowJs": true,
+					"customConditions": ["development"],
+					"moduleSuffixes": [".native"]
+				},
+				"include": ["src"]
+			}`)
+			writeSuffix("src/theme.ts", "export const theme = 1;")
+			writeSuffix("src/theme-ts.js", "export const js = 1;")
+			wantNativeTS := writeSuffix("src/theme-ts.native.ts", "export const nativeTS = 1;")
+			writeSuffix("src/theme-dts.js", "export const js = 1;")
+			wantNativeDTS := writeSuffix("src/theme-dts.native.d.ts", "export declare const nativeDTS: number;")
+			writeSuffix("node_modules/ui/types.d.ts", "export declare const ui: number;")
+			writeSuffix("src/runtime.js", "export const rt = 1;")
+			wantNativeRuntime := writeSuffix("src/runtime.native.ts", "export const rt = 2;")
+			wantNativeViewTS := writeSuffix("src/view.native.ts", "export const v = 1;")
+			writeSuffix("src/view.tsx", "export const v = 2;")
+			suffixEntry := writeSuffix("src/index.ts", `
+				import '#theme';
+				import '#theme-ts';
+				import '#theme-dts';
+				import '#jsx-native';
+				import '#nested-bare-dts';
+			`)
+			suffixProgram := loadTSProgram(t, suffixDir, "tsconfig.json")
+			suffixCtx, suffixSources := loadFileSources(t, suffixProgram, suffixEntry)
+			assertTSResolved(t, suffixCtx, suffixSources, map[string]string{
+				"#theme-ts":        wantNativeTS,
+				"#theme-dts":       wantNativeDTS,
+				"#jsx-native":      wantNativeViewTS,
+				"#nested-bare-dts": wantNativeRuntime,
+			})
+			assertTSUnresolved(t, suffixCtx, suffixSources, []string{"#theme"})
+
+			// A hoisted extensionless file in root node_modules must not shadow a nearer app node_modules installation.
+			hoistDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(hoistDir); err == nil {
+				hoistDir = resolved
+			}
+			writeHoist := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(hoistDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeHoist("node_modules/ui/theme", "export const hoisted = 1;")
+			writeHoist("node_modules/ui-jsx/view.tsx", "export default 0;")
+			writeHoist("app/package.json", `{"name":"hoist-app","type":"module","imports":{"#theme":"ui/theme","#app/view":"ui-jsx/view.jsx"}}`)
+			writeHoist("app/tsconfig.json", `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src"]}`)
+			wantAppUITheme := writeHoist("app/node_modules/ui/theme.ts", "export const local = 1;")
+			writeHoist("app/node_modules/ui-jsx/view.ts", "export default 1;")
+			wantAppViewJSX := writeHoist("app/node_modules/ui-jsx/view.jsx", "export default 2;")
+			hoistEntry := writeHoist("app/src/index.ts", "import '#theme';\nimport '#app/view';\n")
+			hoistProgram := loadTSProgram(t, filepath.Join(hoistDir, "app"), "tsconfig.json")
+			hoistCtx, hoistSources := loadFileSources(t, hoistProgram, hoistEntry)
+			assertTSResolved(t, hoistCtx, hoistSources, map[string]string{
+				"#theme":    wantAppUITheme,
+				"#app/view": wantAppViewJSX,
+			})
+
+			// Higher-priority moduleSuffixes entry (.ios) must not fall through to a lower-priority suffix (.android).
+			platformDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(platformDir); err == nil {
+				platformDir = resolved
+			}
+			writePlatform := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(platformDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writePlatform("package.json", `{"name":"platform-app","type":"module","imports":{"#app/view":"./src/view.jsx"}}`)
+			writePlatform("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","moduleSuffixes":[".ios",".android"]},"include":["src"]}`)
+			writePlatform("src/view.ios.ts", "export default 1;")
+			wantIOSViewJSX := writePlatform("src/view.ios.jsx", "export default 2;")
+			writePlatform("src/view.android.ts", "export default 3;")
+			platformEntry := writePlatform("src/index.ts", "import '#app/view';\n")
+			platformProgram := loadTSProgram(t, platformDir, "tsconfig.json")
+			platformCtx, platformSources := loadFileSources(t, platformProgram, platformEntry)
+			assertTSResolved(t, platformCtx, platformSources, map[string]string{
+				"#app/view": wantIOSViewJSX,
+			})
+
+			// allowArbitraryExtensions: true keeps .d.<ext>.ts priority over an exact node_modules asset file.
+			arbDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(arbDir); err == nil {
+				arbDir = resolved
+			}
+			writeArb := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(arbDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeArb("package.json", `{"name":"arb-app","type":"module","imports":{"#logo":"ui/logo.svg"}}`)
+			writeArb("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","allowArbitraryExtensions":true},"include":["src"]}`)
+			writeArb("node_modules/ui/logo.svg", "<svg/>")
+			wantArbDTS := writeArb("node_modules/ui/logo.d.svg.ts", "declare const s: string; export default s;")
+			arbEntry := writeArb("src/index.ts", "import '#logo';\n")
+			arbProgram := loadTSProgram(t, arbDir, "tsconfig.json")
+			arbCtx, arbSources := loadFileSources(t, arbProgram, arbEntry)
+			assertTSResolved(t, arbCtx, arbSources, map[string]string{"#logo": wantArbDTS})
+
+			// CommonJS package importing an asset whose #imports entry only declares "import".
+			cjsDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(cjsDir); err == nil {
+				cjsDir = resolved
+			}
+			writeCJS := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(cjsDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeCJS("package.json", `{"name":"cjs-app","imports":{"#alt-import":{"import":"./src/theme.css"}}}`)
+			writeCJS("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+			wantCJSThemeCSS := writeCJS("src/theme.css", ".cjs{}")
+			cjsEntry := writeCJS("src/index.ts", "import '#alt-import';\n")
+			cjsProgram := loadTSProgram(t, cjsDir, "tsconfig.json")
+			cjsCtx, cjsSources := loadFileSources(t, cjsProgram, cjsEntry)
+			assertTSResolved(t, cjsCtx, cjsSources, map[string]string{"#alt-import": wantCJSThemeCSS})
+
+			// Installing a separate node_modules/app must resolve that dependency, not host package exports.
+			writeCond("node_modules/app/package.json", `{"name":"app","exports":{"./theme":"./nm-theme.css"}}`)
+			wantNMAppTheme := writeCond("node_modules/app/nm-theme.css", ".nm{}")
+			condProgram2 := loadTSProgram(t, condDir, "tsconfig.json")
+			condCtx2, condSources2 := loadFileSources(t, condProgram2, condEntry)
+			assertTSResolved(t, condCtx2, condSources2, map[string]string{
+				"#host-self-fallback": wantNMAppTheme,
+				"#host-self-direct":   wantNMAppTheme,
+			})
+
+			// Escaped JSON key "im\u0070orts" must still enforce condition selection.
+			escDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(escDir); err == nil {
+				escDir = resolved
+			}
+			writeEsc := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(escDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeEsc("package.json", `{"name":"esc-app","type":"module","im\u0070orts":{"#theme":{"import":"optional-theme/theme.css","default":"ui/fallback.js"}}}`)
+			writeEsc("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+			writeEsc("node_modules/ui/fallback.js", "export default 1;")
+			escEntry := writeEsc("src/index.ts", "import '#theme';\n")
+			escProgram := loadTSProgram(t, escDir, "tsconfig.json")
+			escCtx, escSources := loadFileSources(t, escProgram, escEntry)
+			assertTSUnresolved(t, escCtx, escSources, []string{"#theme"})
+		})
+
+		t.Run("package #imports cache avoids repeated FS checks across files and preserves .jsx over .ts", func(t *testing.T) {
+			cacheDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(cacheDir); err == nil {
+				cacheDir = resolved
+			}
+			writeCache := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(cacheDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeCache("package.json", `{"name":"cache-app","type":"module","imports":{"#src/theme":"./src/theme.jsx"}}`)
+			writeCache("tsconfig.json", `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src"]}`)
+			wantThemeJSX := writeCache("src/theme.jsx", "export default 1;")
+			writeCache("src/theme.ts", "export default 2;")
+			const fileCount = 100
+			entries := make([]string, fileCount)
+			for i := range fileCount {
+				entries[i] = writeCache(fmt.Sprintf("src/f%02d.ts", i), "import '#src/theme';\n")
+			}
+			cfs := &countingFS{FS: osvfs.FS()}
+			normDir := tspath.NormalizePath(cacheDir)
+			host := rslintUtils.CreateCompilerHost(normDir, cfs)
+			comp, err := rslintUtils.CreateProgram(true, cfs, normDir, "tsconfig.json", host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cacheProg := program.NewFromCompiler(comp)
+			ctxs := make([]rule.RuleContext, fileCount)
+			sources := make([]modules.Source, fileCount)
+			for i, entry := range entries {
+				ctx, bySpec := loadFileSources(t, cacheProg, entry)
+				ctxs[i] = ctx
+				sources[i] = bySpec["#src/theme"]
+			}
+			cfs.fileChecks.Store(0)
+			cfs.dirChecks.Store(0)
+			for i := range fileCount {
+				got, ok := ResolveTypeScript(ctxs[i], "#src/theme", sources[i])
+				if !ok || got != wantThemeJSX {
+					t.Fatalf("pass 1 file %d: ResolveTypeScript(#src/theme) = (%q, %v), want (%q, true)", i, got, ok, wantThemeJSX)
+				}
+			}
+			pass1Checks := cfs.fileChecks.Load() + cfs.dirChecks.Load()
+			if pass1Checks > 15 {
+				t.Fatalf("pass 1 over %d files made %d FS checks (file=%d, dir=%d), want <= 15", fileCount, pass1Checks, cfs.fileChecks.Load(), cfs.dirChecks.Load())
+			}
+			cfs.fileChecks.Store(0)
+			cfs.dirChecks.Store(0)
+			for i := range fileCount {
+				got, ok := ResolveTypeScript(ctxs[i], "#src/theme", sources[i])
+				if !ok || got != wantThemeJSX {
+					t.Fatalf("pass 2 file %d: ResolveTypeScript(#src/theme) = (%q, %v), want (%q, true)", i, got, ok, wantThemeJSX)
+				}
+			}
+			if pass2Checks := cfs.fileChecks.Load() + cfs.dirChecks.Load(); pass2Checks != 0 {
+				t.Fatalf("pass 2 over %d files made %d FS checks (file=%d, dir=%d), want 0", fileCount, pass2Checks, cfs.fileChecks.Load(), cfs.dirChecks.Load())
+			}
+
+			// Explicit .ts exports with adjacent .d.ts files must not trigger a second traced lookup.
+			tsOnlyExportsDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(tsOnlyExportsDir); err == nil {
+				tsOnlyExportsDir = resolved
+			}
+			writeTSExport := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(tsOnlyExportsDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeTSExport("package.json", `{"name":"ts-exports-app","type":"module","imports":{"#api/*":"ui/*"}}`)
+			writeTSExport("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+			writeTSExport("node_modules/ui/package.json", `{"name":"ui","exports":{"./*":{"types":"./types/*.js","default":"./src/*.ts"}}}`)
+			if err := os.MkdirAll(filepath.Join(tsOnlyExportsDir, "node_modules", "ui", "types"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			const distinctCount = 20
+			var importLines strings.Builder
+			wantBySpec := make(map[string]string, distinctCount)
+			for i := range distinctCount {
+				name := fmt.Sprintf("m%02d", i)
+				wantBySpec["#api/"+name] = writeTSExport("node_modules/ui/src/"+name+".ts", "export const x = 1;")
+				writeTSExport("node_modules/ui/src/"+name+".d.ts", "export declare const x: number;")
+				fmt.Fprintf(&importLines, "import '#api/%s';\n", name)
+			}
+			tsExportsEntry := writeTSExport("src/index.ts", importLines.String())
+			tsCFS := &countingFS{FS: osvfs.FS()}
+			tsNormDir := tspath.NormalizePath(tsOnlyExportsDir)
+			tsHost := rslintUtils.CreateCompilerHost(tsNormDir, tsCFS)
+			tsComp, err := rslintUtils.CreateProgram(true, tsCFS, tsNormDir, "tsconfig.json", tsHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tsProg := program.NewFromCompiler(tsComp)
+			tsCtx, tsBySpec := loadFileSources(t, tsProg, tsExportsEntry)
+			tsCFS.readCount.Store(0)
+			tsCFS.srcTSChecks.Store(0)
+			for spec, want := range wantBySpec {
+				got, ok := ResolveTypeScript(tsCtx, spec, tsBySpec[spec])
+				if !ok || got != want {
+					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", spec, got, ok, want)
+				}
+			}
+			if reads := tsCFS.readCount.Load(); reads > 2 {
+				t.Fatalf("%d distinct conditional .ts exports with adjacent .d.ts triggered %d ReadFile calls, want <= 2", distinctCount, reads)
+			}
+			if checks := tsCFS.srcTSChecks.Load(); checks > 2*distinctCount+2 {
+				t.Fatalf("%d distinct conditional .ts exports with adjacent .d.ts triggered %d .ts FileExists checks, want <= %d (no second traced lookup)", distinctCount, checks, 2*distinctCount+2)
+			}
+
+			// Hoisted packages where app/node_modules/<pkg>.tsx is probed before root node_modules/<pkg>/src/*.ts must not trigger a second traced lookup.
+			hoistReadsDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(hoistReadsDir); err == nil {
+				hoistReadsDir = resolved
+			}
+			writeHoistRead := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(hoistReadsDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeHoistRead("app/package.json", `{"name":"hoist-reads-app","type":"module","imports":{"#api/*":"ui-*"}}`)
+			writeHoistRead("app/tsconfig.json", `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src"]}`)
+			if err := os.MkdirAll(filepath.Join(hoistReadsDir, "app", "node_modules"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var hoistImportLines strings.Builder
+			hoistWant := make(map[string]string, distinctCount)
+			for i := range distinctCount {
+				name := fmt.Sprintf("m%02d", i)
+				writeHoistRead("node_modules/ui-"+name+"/package.json", `{"name":"ui-`+name+`","exports":"./src/`+name+`.ts"}`)
+				hoistWant["#api/"+name] = writeHoistRead("node_modules/ui-"+name+"/src/"+name+".ts", "export const x = 1;")
+				writeHoistRead("node_modules/ui-"+name+"/src/"+name+".d.ts", "export declare const x: number;")
+				fmt.Fprintf(&hoistImportLines, "import '#api/%s';\n", name)
+			}
+			hoistReadsEntry := writeHoistRead("app/src/index.ts", hoistImportLines.String())
+			hoistCFS := &countingFS{FS: osvfs.FS()}
+			hoistAppNorm := tspath.NormalizePath(filepath.Join(hoistReadsDir, "app"))
+			hoistHost := rslintUtils.CreateCompilerHost(hoistAppNorm, hoistCFS)
+			hoistComp, err := rslintUtils.CreateProgram(true, hoistCFS, hoistAppNorm, "tsconfig.json", hoistHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hoistReadsProg := program.NewFromCompiler(hoistComp)
+			hoistReadsCtx, hoistReadsBySpec := loadFileSources(t, hoistReadsProg, hoistReadsEntry)
+			hoistCFS.readCount.Store(0)
+			hoistCFS.srcTSChecks.Store(0)
+			for spec, want := range hoistWant {
+				got, ok := ResolveTypeScript(hoistReadsCtx, spec, hoistReadsBySpec[spec])
+				if !ok || got != want {
+					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", spec, got, ok, want)
+				}
+			}
+			if reads := hoistCFS.readCount.Load(); reads > distinctCount+2 {
+				t.Fatalf("%d hoisted .ts exports with adjacent .d.ts triggered %d ReadFile calls, want <= %d (no second traced lookup)", distinctCount, reads, distinctCount+2)
+			}
+			if checks := hoistCFS.srcTSChecks.Load(); checks > 2*distinctCount+2 {
+				t.Fatalf("%d hoisted .ts exports with adjacent .d.ts triggered %d .ts FileExists checks, want <= %d (no second traced lookup)", distinctCount, checks, 2*distinctCount+2)
+			}
+			// ResolveTypeScript must not eagerly decode dependency manifests, and packagejson.Read
+			// must share the cached raw manifest text without rereading disk.
+			readsBeforeDecode := hoistCFS.readCount.Load()
+			for i := range distinctCount {
+				pkgDir := tspath.NormalizePath(filepath.Join(hoistReadsDir, "node_modules", fmt.Sprintf("ui-m%02d", i)))
+				if pkg, decoded, _, ok := packagejson.ReadOrText(hoistReadsProg, pkgDir); decoded || pkg != nil || !ok {
+					t.Fatalf("ReadOrText(%q) before Read = (%#v, %v, %v), want (nil, false, true)", pkgDir, pkg, decoded, ok)
+				}
+				if pkg := packagejson.Read(hoistReadsProg, pkgDir); pkg == nil || pkg.Field("name") != fmt.Sprintf("ui-m%02d", i) {
+					t.Fatalf("packagejson.Read(%q) = %#v", pkgDir, pkg)
+				}
+				if !packageHasExports(hoistReadsProg, pkgDir) {
+					t.Fatalf("packageHasExports(%q) after Read = false, want true", pkgDir)
+				}
+			}
+			if extra := hoistCFS.readCount.Load() - readsBeforeDecode; extra != 0 {
+				t.Fatalf("packagejson.Read after ResolveTypeScript triggered %d extra ReadFile calls, want 0", extra)
+			}
+
+			// Importing packages by name first (decoding manifests via packagejson.Read) and then
+			// via subpath aliases must reuse the decoded exports field without rereading manifests.
+			aliasAfterNameDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(aliasAfterNameDir); err == nil {
+				aliasAfterNameDir = resolved
+			}
+			writeAliasAfterName := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(aliasAfterNameDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeAliasAfterName("package.json", `{"name":"alias-after-name","type":"module","imports":{"#api/*":"ui-*/entry"}}`)
+			writeAliasAfterName("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+			var aliasAfterNameLines strings.Builder
+			aliasAfterNameWant := make(map[string]string, distinctCount)
+			for i := range distinctCount {
+				name := fmt.Sprintf("m%02d", i)
+				writeAliasAfterName("node_modules/ui-"+name+"/package.json", `{"name":"ui-`+name+`","main":"./dist/index.js","exports":{"./entry":"./src/entry.ts"}}`)
+				writeAliasAfterName("node_modules/ui-"+name+"/dist/index.js", "export const main = 1;")
+				aliasAfterNameWant["#api/"+name] = writeAliasAfterName("node_modules/ui-"+name+"/src/entry.ts", "export const entry = 1;")
+				fmt.Fprintf(&aliasAfterNameLines, "import 'ui-%s';\nimport '#api/%s';\n", name, name)
+			}
+			aliasAfterNameEntry := writeAliasAfterName("src/index.ts", aliasAfterNameLines.String())
+			aliasAfterNameCFS := &countingFS{FS: osvfs.FS()}
+			aliasAfterNameNorm := tspath.NormalizePath(aliasAfterNameDir)
+			aliasAfterNameHost := rslintUtils.CreateCompilerHost(aliasAfterNameNorm, aliasAfterNameCFS)
+			aliasAfterNameComp, err := rslintUtils.CreateProgram(true, aliasAfterNameCFS, aliasAfterNameNorm, "tsconfig.json", aliasAfterNameHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aliasAfterNameProg := program.NewFromCompiler(aliasAfterNameComp)
+			aliasAfterNameCtx, aliasAfterNameBySpec := loadFileSources(t, aliasAfterNameProg, aliasAfterNameEntry)
+			aliasAfterNameResolver := NewImportResolver(aliasAfterNameCtx)
+			for i := range distinctCount {
+				spec := fmt.Sprintf("ui-m%02d", i)
+				if _, ok, errMsg := aliasAfterNameResolver.Resolve(aliasAfterNameBySpec[spec]); !ok {
+					t.Fatalf("Resolve(%q) failed: %s", spec, errMsg)
+				}
+			}
+			aliasAfterNameCFS.readCount.Store(0)
+			for spec, want := range aliasAfterNameWant {
+				got, ok := ResolveTypeScript(aliasAfterNameCtx, spec, aliasAfterNameBySpec[spec])
+				if !ok || got != want {
+					t.Fatalf("ResolveTypeScript(%q) = (%q, %v), want (%q, true)", spec, got, ok, want)
+				}
+			}
+			// Only the host package.json may be read; all dependency manifests were already decoded.
+			if reads := aliasAfterNameCFS.readCount.Load(); reads > 1 {
+				t.Fatalf("%d subpath aliases after name imports triggered %d ReadFile calls, want <= 1", distinctCount, reads)
+			}
+
+			// Out-of-range JSON numbers (e.g. 1e400) cause packagejson.Read to fail, but exports
+			// blocking on physical subpath files must remain identical regardless of import order.
+			bigNumDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(bigNumDir); err == nil {
+				bigNumDir = resolved
+			}
+			writeBigNum := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(bigNumDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeBigNum("package.json", `{"name":"big-num-app","type":"module","imports":{"#api/*":"ui/*","#rule/*":"plain-pkg/*"}}`)
+			writeBigNum("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+			writeBigNum("node_modules/ui/package.json", `{"name":"ui","main":"./index.js","exports":{".":"./index.js","./private":null},"metadata":{"value":1e400}}`)
+			wantBigNumIndex := writeBigNum("node_modules/ui/index.js", "export const ok = 1;")
+			writeBigNum("node_modules/ui/private", "blocked")
+			writeBigNum("node_modules/plain-pkg/package.json", `{"name":"plain-pkg","description":"`+strings.Repeat("x", 4096)+`"}`)
+			writeBigNum("node_modules/overflow-exports/package.json", `{"name":"overflow-exports","exports":1e400}`)
+			writeBigNum("node_modules/underflow-exports/package.json", `{"name":"underflow-exports","exports":1e-400}`)
+			var plainLines strings.Builder
+			plainLines.WriteString("import 'ui';\nimport '#api/private';\n")
+			plainWant := make(map[string]string, distinctCount)
+			for i := range distinctCount {
+				name := fmt.Sprintf("r%02d", i)
+				plainWant["#rule/"+name] = writeBigNum("node_modules/plain-pkg/"+name, "plain")
+				fmt.Fprintf(&plainLines, "import '#rule/%s';\n", name)
+			}
+			bigNumEntry := writeBigNum("src/index.ts", plainLines.String())
+
+			for _, nameFirst := range []bool{false, true} {
+				bigProg := loadTSProgram(t, bigNumDir, "tsconfig.json")
+				bigCtx, bigBySpec := loadFileSources(t, bigProg, bigNumEntry)
+				bigResolver := NewImportResolver(bigCtx)
+				if nameFirst {
+					if got, ok, errMsg := bigResolver.Resolve(bigBySpec["ui"]); !ok || got != wantBigNumIndex {
+						t.Fatalf("nameFirst=%v: Resolve(ui) = (%q, %v, %q), want (%q, true)", nameFirst, got, ok, errMsg, wantBigNumIndex)
+					}
+				}
+				if got, ok := ResolveTypeScript(bigCtx, "#api/private", bigBySpec["#api/private"]); ok || got != "" {
+					t.Fatalf("nameFirst=%v: ResolveTypeScript(#api/private) = (%q, %v), want (\"\", false)", nameFirst, got, ok)
+				}
+				if !nameFirst {
+					if got, ok, errMsg := bigResolver.Resolve(bigBySpec["ui"]); !ok || got != wantBigNumIndex {
+						t.Fatalf("nameFirst=%v: Resolve(ui) = (%q, %v, %q), want (%q, true)", nameFirst, got, ok, errMsg, wantBigNumIndex)
+					}
+				}
+				for spec, want := range plainWant {
+					if got, ok := ResolveTypeScript(bigCtx, spec, bigBySpec[spec]); !ok || got != want {
+						t.Fatalf("nameFirst=%v: ResolveTypeScript(%q) = (%q, %v), want (%q, true)", nameFirst, spec, got, ok, want)
+					}
+				}
+				overflowRoot := tspath.NormalizePath(filepath.Join(bigNumDir, "node_modules", "overflow-exports"))
+				underflowRoot := tspath.NormalizePath(filepath.Join(bigNumDir, "node_modules", "underflow-exports"))
+				if nameFirst {
+					_ = packagejson.Read(bigProg, overflowRoot)
+					_ = packagejson.Read(bigProg, underflowRoot)
+				}
+				if !packageHasExports(bigProg, overflowRoot) {
+					t.Fatalf("nameFirst=%v: packageHasExports(1e400) = false, want true", nameFirst)
+				}
+				if packageHasExports(bigProg, underflowRoot) {
+					t.Fatalf("nameFirst=%v: packageHasExports(1e-400) = true, want false", nameFirst)
+				}
+			}
+
+			// Traced lookups that actually run (same-stem .tsx probe + adjacent .d.ts) must reuse
+			// the resolver's package.json metadata cache and cache dependency manifest reads per Program.
+			for _, tc := range []struct {
+				name    string
+				pkgJSON string
+				wantDTS bool
+			}{
+				{
+					name:    "conditional types .tsx falling back to default .js",
+					pkgJSON: `{"name":"ui","exports":{"./*":{"types":"./src/*.tsx","default":"./src/*.js"}}}`,
+					wantDTS: false,
+				},
+				{
+					name:    "typesVersions trying .tsx before .ts",
+					pkgJSON: `{"name":"ui","typesVersions":{"*":{"*":["./src/*.tsx","./src/*.ts"]}}}`,
+					wantDTS: false,
+				},
+				{
+					name:    "direct .jsx export with .ts and .d.ts siblings",
+					pkgJSON: `{"name":"ui","exports":{"./*":"./src/*.jsx"}}`,
+					wantDTS: true,
+				},
+			} {
+				tracedDir := t.TempDir()
+				if resolved, err := filepath.EvalSymlinks(tracedDir); err == nil {
+					tracedDir = resolved
+				}
+				writeTraced := func(rel, content string) string {
+					t.Helper()
+					full := filepath.Join(tracedDir, filepath.FromSlash(rel))
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					return tspath.NormalizePath(full)
+				}
+				writeTraced("package.json", `{"name":"traced-app","type":"module","imports":{"#api/*":"ui/*"}}`)
+				writeTraced("tsconfig.json", `{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+				writeTraced("node_modules/ui/package.json", tc.pkgJSON)
+				var tracedLines strings.Builder
+				tracedWant := make(map[string]string, distinctCount)
+				for i := range distinctCount {
+					name := fmt.Sprintf("m%02d", i)
+					tsPath := writeTraced("node_modules/ui/src/"+name+".ts", "export const x = 1;")
+					writeTraced("node_modules/ui/src/"+name+".js", "export const x = 1;")
+					dtsPath := writeTraced("node_modules/ui/src/"+name+".d.ts", "export declare const x: number;")
+					if tc.wantDTS {
+						tracedWant["#api/"+name] = dtsPath
+					} else {
+						tracedWant["#api/"+name] = tsPath
+					}
+					fmt.Fprintf(&tracedLines, "import '#api/%s';\n", name)
+				}
+				tracedEntry := writeTraced("src/index.ts", tracedLines.String())
+				tracedCFS := &countingFS{FS: osvfs.FS()}
+				tracedNorm := tspath.NormalizePath(tracedDir)
+				tracedHost := rslintUtils.CreateCompilerHost(tracedNorm, tracedCFS)
+				tracedComp, err := rslintUtils.CreateProgram(true, tracedCFS, tracedNorm, "tsconfig.json", tracedHost)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tracedProg := program.NewFromCompiler(tracedComp)
+				tracedCtx, tracedBySpec := loadFileSources(t, tracedProg, tracedEntry)
+				tracedCFS.readCount.Store(0)
+				tracedCFS.depPkgChecks.Store(0)
+				for spec, want := range tracedWant {
+					got, ok := ResolveTypeScript(tracedCtx, spec, tracedBySpec[spec])
+					if !ok || got != want {
+						t.Fatalf("%s: ResolveTypeScript(%q) = (%q, %v), want (%q, true)", tc.name, spec, got, ok, want)
+					}
+				}
+				if reads := tracedCFS.readCount.Load(); reads > 2 {
+					t.Fatalf("%s: %d distinct imports triggered %d ReadFile calls, want <= 2", tc.name, distinctCount, reads)
+				}
+				if pkgChecks := tracedCFS.depPkgChecks.Load(); pkgChecks > distinctCount {
+					t.Fatalf("%s: %d distinct imports checked dependency package.json %d times, want <= %d (resolver must reuse package metadata on traced pass)", tc.name, distinctCount, pkgChecks, distinctCount)
+				}
+			}
+		})
+
+		t.Run("preserveSymlinks keeps logical paths in fallback and containingFile lookups", func(t *testing.T) {
+			symDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(symDir); err == nil {
+				symDir = resolved
+			}
+			writeSym := func(rel, content string) string {
+				t.Helper()
+				full := filepath.Join(symDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return tspath.NormalizePath(full)
+			}
+			writeSym("tsconfig.json", `{
+				"compilerOptions": {
+					"module": "NodeNext",
+					"moduleResolution": "NodeNext",
+					"preserveSymlinks": true,
+					"paths": {
+						"ui/*": ["./node_modules/ui/*.js"]
+					}
+				},
+				"include": ["src"]
+			}`)
+			writeSym("packages/ui/button.js.d.ts", "export declare const button: number;")
+			writeSym("packages/ui/icon.svg", "<svg/>")
+			uiLink := filepath.Join(symDir, "node_modules", "ui")
+			if err := os.MkdirAll(filepath.Dir(uiLink), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(symDir, "packages", "ui"), uiLink); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			wantLogicalSibling := writeSym("src/sibling.svg", "<svg/>")
+			writeSym("packages/real-dir/entry.ts", `
+				import 'ui/button';
+				import 'ui/icon.svg';
+				import '../sibling.svg';
+			`)
+			writeSym("packages/sibling.svg", "<svg/>")
+			srcLink := filepath.Join(symDir, "src", "linked-dir")
+			if err := os.Symlink(filepath.Join(symDir, "packages", "real-dir"), srcLink); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			linkedEntry := tspath.NormalizePath(filepath.Join(srcLink, "entry.ts"))
+			symProgram := loadTSProgram(t, symDir, "tsconfig.json")
+			symCtx, symSources := loadFileSources(t, symProgram, linkedEntry)
+			assertTSResolved(t, symCtx, symSources, map[string]string{
+				"ui/button":      tspath.NormalizePath(filepath.Join(uiLink, "button.js.d.ts")),
+				"ui/icon.svg":    tspath.NormalizePath(filepath.Join(uiLink, "icon.svg")),
+				"../sibling.svg": wantLogicalSibling,
+			})
+		})
+
+		// Cached noPathsResolver must not strongly retain *compiler.Program.
+		t.Run("noPathsResolver does not pin compiler.Program", func(t *testing.T) {
+			normDir := tspath.NormalizePath(tmpDir)
+			weakRef := func() weak.Pointer[compiler.Program] {
+				gcHost := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
+				gcCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normDir, "tsconfig.json", gcHost)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gcCtx, gcSources := loadFileSources(t, program.NewFromCompiler(gcCompiler), entryPath)
+				// widget/sub misses paths and baseUrl, populating noPathsResolver in program.Cached.
+				assertTSResolved(t, gcCtx, gcSources, map[string]string{"widget/sub": wantWidgetTypes})
+				return weak.Make(gcCompiler)
+			}()
+			for range 10 {
+				runtime.GC()
+				if weakRef.Value() == nil {
+					return
+				}
+			}
+			t.Fatal("noPathsResolver pinned *compiler.Program through program.Cached")
+		})
 	})
 }
 

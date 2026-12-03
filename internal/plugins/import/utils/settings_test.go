@@ -230,26 +230,34 @@ func TestModuleSettingsIsCoreModuleSpecifier(t *testing.T) {
 	}
 }
 
-func TestIsNodeBuiltinSpecifier(t *testing.T) {
+func TestModuleSettingsIsConfiguredCoreModule(t *testing.T) {
 	t.Parallel()
 
+	var nilSettings *import_utils.ModuleSettings
+	if nilSettings.IsConfiguredCoreModule("virtual") {
+		t.Error("nil ModuleSettings matched configured core module")
+	}
+
+	compiled := import_utils.CompileModuleSettings(map[string]interface{}{
+		"import/core-modules": []interface{}{"virtual", "@scope/pkg", ".."},
+	})
 	tests := []struct {
 		specifier string
 		want      bool
 	}{
-		{specifier: "buffer", want: true},
-		{specifier: "node:buffer", want: true},
-		{specifier: "fs/promises", want: true},
-		{specifier: "node:sqlite", want: true},
-		{specifier: "buffer/"},
-		{specifier: "fs/not-a-builtin"},
-		{specifier: "node:sqlite/database"},
+		{specifier: "virtual", want: true},
+		{specifier: "@scope/pkg", want: true},
+		{specifier: "..", want: true},
+		{specifier: "virtual/subpath"},
+		{specifier: "@scope/pkg/subpath"},
+		{specifier: "../missing"},
+		{specifier: "fs"},
 		{specifier: ""},
 	}
 
 	for _, test := range tests {
-		if got := import_utils.IsNodeBuiltinSpecifier(test.specifier); got != test.want {
-			t.Errorf("IsNodeBuiltinSpecifier(%q) = %v, want %v", test.specifier, got, test.want)
+		if got := compiled.IsConfiguredCoreModule(test.specifier); got != test.want {
+			t.Errorf("IsConfiguredCoreModule(%q) = %v, want %v", test.specifier, got, test.want)
 		}
 	}
 }

@@ -250,6 +250,52 @@ func TestResolveFromSourceFileParenthesizedRequireCondition(t *testing.T) {
 	}
 }
 
+func TestResolutionMode(t *testing.T) {
+	t.Parallel()
+
+	consumer := "/mode-fixture/consumer.ts"
+	other := "/mode-fixture/other.ts"
+	files := map[string]string{
+		"/mode-fixture/package.json": `{"name": "root", "type": "module"}`,
+		consumer:                     `import "esm-pkg"; const cjs = (require)(("cjs-pkg"));`,
+		other:                        `const c = require("other");`,
+	}
+	opts := &core.CompilerOptions{
+		Module:           core.ModuleKindNodeNext,
+		ModuleResolution: core.ModuleResolutionKindNodeNext,
+	}
+	p, sourceFile, requireSpec := programForRequireRoots(t, files, []string{consumer}, consumer, opts)
+	otherProgram, otherFile, _ := programForRequireRoots(t, files, []string{other}, other, opts)
+	_ = otherProgram
+
+	refs := modules.Collect(sourceFile, modules.ESModuleReferences)
+	if len(refs) != 1 || refs[0].Specifier() == nil {
+		t.Fatalf("collected %d ES module refs, want 1", len(refs))
+	}
+	if got := p.ResolutionMode(sourceFile, refs[0].Specifier()); got != core.ResolutionModeESM {
+		t.Fatalf("ESM import ResolutionMode() = %v, want %v", got, core.ResolutionModeESM)
+	}
+	if got := p.ResolutionMode(sourceFile, requireSpec); got != core.ResolutionModeCommonJS {
+		t.Fatalf("parenthesized require ResolutionMode() = %v, want %v", got, core.ResolutionModeCommonJS)
+	}
+	var nilProgram *lintprogram.Program
+	if got := nilProgram.ResolutionMode(sourceFile, requireSpec); got != core.ResolutionModeNone {
+		t.Fatalf("nil Program ResolutionMode() = %v, want %v", got, core.ResolutionModeNone)
+	}
+	if got := (&lintprogram.Program{}).ResolutionMode(sourceFile, requireSpec); got != core.ResolutionModeNone {
+		t.Fatalf("zero Program ResolutionMode() = %v, want %v", got, core.ResolutionModeNone)
+	}
+	if got := p.ResolutionMode(otherFile, requireSpec); got != core.ResolutionModeNone {
+		t.Fatalf("foreign SourceFile ResolutionMode() = %v, want %v", got, core.ResolutionModeNone)
+	}
+	if got := p.ResolutionMode(sourceFile, nil); got != core.ResolutionModeNone {
+		t.Fatalf("nil specifier ResolutionMode() = %v, want %v", got, core.ResolutionModeNone)
+	}
+	if got := p.ResolutionMode(sourceFile, sourceFile.AsNode()); got != core.ResolutionModeNone {
+		t.Fatalf("non-string-literal ResolutionMode() = %v, want %v", got, core.ResolutionModeNone)
+	}
+}
+
 // contextForRequire parses fileName out of an in-memory tree and returns the
 // argument of the first `require()` call in it.
 func programForRequire(t *testing.T, files map[string]string, fileName string, options *core.CompilerOptions) (*lintprogram.Program, *ast.SourceFile, *ast.Node) {
