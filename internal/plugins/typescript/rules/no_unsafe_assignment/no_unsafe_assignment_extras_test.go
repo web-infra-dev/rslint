@@ -565,6 +565,28 @@ export default {
 		`export default <const>({
   ok: { code: 200, retry: false },
 });`,
+		// Explicitly typed variable / class field initializers (with or without `as const`) must not
+		// skip the object literal query because contextual typing may resolve `typeof fn` type queries.
+		`export const fallback: ReturnType<typeof build> = { id: "" } as const;
+function build(input: { item: { id: string } }) {
+  return (({ item = {} }) => ({ id: item.id }))(input);
+}`,
+		`export const fallback: ReturnType<typeof build> = { id: "" };
+function build(input: { item: { id: string } }) {
+  return (({ item = {} }) => ({ id: item.id }))(input);
+}`,
+		`export class Box {
+  fallback: ReturnType<typeof build> = { id: "" } as const;
+}
+function build(input: { item: { id: string } }) {
+  return (({ item = {} }) => ({ id: item.id }))(input);
+}`,
+		`export class Box {
+  fallback: ReturnType<typeof build> = { id: "" };
+}
+function build(input: { item: { id: string } }) {
+  return (({ item = {} }) => ({ id: item.id }))(input);
+}`,
 	}
 
 	var validCases []rule_tester.ValidTestCase
@@ -611,6 +633,16 @@ export default {
   },
 };`,
 			FileName: "jsdoc-contextual-export-default.js",
+			TSConfig: "tsconfig.allowJs.json",
+		},
+		rule_tester.ValidTestCase{
+			Code: `/** @type {ReturnType<typeof build>} */
+export const fallback = { id: "" };
+/** @param {{ item: { id: string } }} input */
+function build(input) {
+  return (({ item = {} }) => ({ id: item.id }))(input);
+}`,
+			FileName: "jsdoc-return-type-query.js",
 			TSConfig: "tsconfig.allowJs.json",
 		},
 	)

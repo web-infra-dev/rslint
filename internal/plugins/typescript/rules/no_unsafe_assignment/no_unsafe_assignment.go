@@ -164,15 +164,16 @@ func hasSpreadAssignment(obj *ast.Node) bool {
 	return false
 }
 
-// isPureLiteralObject reports whether node is a (possibly parenthesized) object
-// literal whose properties are all non-computed PropertyAssignments with pure
-// safe leaf or recursively pure-literal-object initializers. The second return
-// value reports whether any property initializer is itself a nested object
-// literal.
+// isPureLiteralObject reports whether node is a (possibly parenthesized or
+// const-asserted) object literal whose properties are all non-computed
+// PropertyAssignments with pure safe leaf or recursively pure-literal-object
+// initializers. The second return value reports whether any property
+// initializer is itself a nested object literal.
 //
-// Only use this where contextual type lookup cannot trigger expression/call
-// checking (non-destructuring VariableDeclaration, non-static
-// PropertyDeclaration, and non-JS ExportAssignment).
+// Only use this where contextual type lookup cannot trigger expression, call,
+// or `typeof` type-query checking (unannotated non-JS non-destructuring
+// VariableDeclaration, unannotated non-JS non-static PropertyDeclaration, and
+// non-JS ExportAssignment).
 func isPureLiteralObject(node *ast.Node) (ok bool, hasNested bool) {
 	node = unwrapNonJSDocObjectLiteral(node)
 	if node == nil {
@@ -258,16 +259,17 @@ func markNestedCheckedObjectLiterals(node *ast.Node, checked *map[*ast.Node]stru
 }
 
 // isSideEffectFreeFunction reports whether node is a (possibly parenthesized)
-// arrow function or function expression in a declaration that cannot provide a
-// contextual type and whose signature has no context-sensitive parameters,
-// destructuring parameters, or parameter initializers.
+// arrow function or function expression whose signature has no context-sensitive
+// parameters, destructuring parameters, or parameter initializers.
 //
-// In that case Checker.GetTypeAtLocation(node) cannot trigger contextual
-// parameter typing, contextual return-body checking, or parameter-initializer
-// checking, and always returns an anonymous function type (never `any` or a
-// TypeReference).
-func isSideEffectFreeFunction(node *ast.Node, decl *ast.Node) bool {
-	if node == nil || decl == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+// Only use this in declaration initializers that cannot provide a contextual
+// type (unannotated non-JS VariableDeclaration or non-static
+// PropertyDeclaration), where Checker.GetTypeAtLocation(node) cannot trigger
+// contextual parameter typing, contextual return-body checking, or
+// parameter-initializer checking, and always returns an anonymous function
+// type (never `any` or a TypeReference).
+func isSideEffectFreeFunction(node *ast.Node) bool {
+	if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
 		return false
 	}
 	if node.Kind == ast.KindParenthesizedExpression {
@@ -277,21 +279,6 @@ func isSideEffectFreeFunction(node *ast.Node, decl *ast.Node) bool {
 		}
 	}
 	if node.Kind != ast.KindArrowFunction && node.Kind != ast.KindFunctionExpression {
-		return false
-	}
-	if ast.IsInJSFile(node) || decl.Type() != nil {
-		return false
-	}
-	switch decl.Kind {
-	case ast.KindVariableDeclaration:
-		if isDestructuringPattern(decl.Name()) {
-			return false
-		}
-	case ast.KindPropertyDeclaration:
-		if ast.IsStatic(decl) {
-			return false
-		}
-	default:
 		return false
 	}
 	if ast.HasContextSensitiveParameters(node) {
@@ -1129,16 +1116,26 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		}
 
 		canSkipDeclarationInitializer := func(init *ast.Node, decl *ast.Node) bool {
-			if isPureSafeSender(init) || isSideEffectFreeFunction(init, decl) {
+			if isPureSafeSender(init) {
 				return true
 			}
-			if decl.Kind == ast.KindVariableDeclaration || !ast.IsStatic(decl) {
-				if ok, hasNested := isPureLiteralObject(init); ok {
-					if hasNested {
-						markPureLiteralObjects(init, &skippedPureObjectLiterals)
-					}
-					return true
+			// Compound shortcuts (functions and pure literal objects) skip
+			// Checker.GetTypeAtLocation(init), which would otherwise resolve
+			// the declaration's type annotation via contextual typing (e.g.
+			// `ReturnType<typeof fn>`). Only apply them when the declaration
+			// cannot provide a contextual type (unannotated non-JS variable or
+			// non-static property).
+			if decl.Type() != nil || ast.IsInJSFile(init) || (decl.Kind == ast.KindPropertyDeclaration && ast.IsStatic(decl)) {
+				return false
+			}
+			if isSideEffectFreeFunction(init) {
+				return true
+			}
+			if ok, hasNested := isPureLiteralObject(init); ok {
+				if hasNested {
+					markPureLiteralObjects(init, &skippedPureObjectLiterals)
 				}
+				return true
 			}
 			return false
 		}
