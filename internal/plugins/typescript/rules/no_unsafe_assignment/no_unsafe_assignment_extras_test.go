@@ -645,6 +645,34 @@ function build(input) {
 			FileName: "jsdoc-return-type-query.js",
 			TSConfig: "tsconfig.allowJs.json",
 		},
+		rule_tester.ValidTestCase{
+			Code: `/** @type {ReturnType<typeof build>} */
+export default { id: "" };
+/** @param {{ item: { id: string } }} input */
+function build(input) {
+  return (({ item = {} }) => ({ id: item.id }))(input);
+}`,
+			FileName: "jsdoc-export-default-return-type-query.js",
+			TSConfig: "tsconfig.allowJs.json",
+		},
+		rule_tester.ValidTestCase{
+			Code: `export const obj = {
+  /** @type {ReturnType<typeof build>} */
+  a: { id: "" },
+};
+/** @param {{ item: { id: string } }} input */
+function build(input) {
+  return (({ item = {} }) => ({ id: item.id }))(input);
+}`,
+			FileName: "jsdoc-prop-return-type-query.js",
+			TSConfig: "tsconfig.allowJs.json",
+		},
+		rule_tester.ValidTestCase{
+			Code: `export const messages = { save: "Save", cancel: "Cancel" };
+export default { ok: "OK", nested: { label: "Done" } };`,
+			FileName: "plain-js-catalog.js",
+			TSConfig: "tsconfig.allowJs.json",
+		},
 	)
 
 	var invalidCases []rule_tester.InvalidTestCase

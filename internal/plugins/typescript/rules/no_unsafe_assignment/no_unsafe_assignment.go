@@ -165,15 +165,17 @@ func hasSpreadAssignment(obj *ast.Node) bool {
 }
 
 // isPureLiteralObject reports whether node is a (possibly parenthesized or
-// const-asserted) object literal whose properties are all non-computed
-// PropertyAssignments with pure safe leaf or recursively pure-literal-object
-// initializers. The second return value reports whether any property
-// initializer is itself a nested object literal.
+// const-asserted) object literal whose properties are all non-computed,
+// unannotated PropertyAssignments with pure safe leaf or recursively
+// pure-literal-object initializers. The second return value reports whether
+// any property initializer is itself a nested object literal.
 //
 // Only use this where contextual type lookup cannot trigger expression, call,
-// or `typeof` type-query checking (unannotated non-JS non-destructuring
-// VariableDeclaration, unannotated non-JS non-static PropertyDeclaration, and
-// non-JS ExportAssignment).
+// or `typeof` type-query checking (unannotated non-destructuring
+// VariableDeclaration, unannotated non-static PropertyDeclaration, and
+// unannotated ExportAssignment — in tsgo, JSDoc `@type` tags are reparsed onto
+// `.Type()`, so checking `Type() == nil` guards both TS annotations and JS
+// JSDoc `@type` tags).
 func isPureLiteralObject(node *ast.Node) (ok bool, hasNested bool) {
 	node = unwrapNonJSDocObjectLiteral(node)
 	if node == nil {
@@ -184,7 +186,7 @@ func isPureLiteralObject(node *ast.Node) (ok bool, hasNested bool) {
 		return true, false
 	}
 	for _, prop := range props.Nodes {
-		if !ast.IsPropertyAssignment(prop) || ast.IsComputedPropertyName(prop.Name()) {
+		if !ast.IsPropertyAssignment(prop) || prop.Type() != nil || ast.IsComputedPropertyName(prop.Name()) {
 			return false, false
 		}
 		init := prop.Initializer()
@@ -236,7 +238,7 @@ func markNestedCheckedObjectLiterals(node *ast.Node, checked *map[*ast.Node]stru
 		return
 	}
 	for _, prop := range props.Nodes {
-		if !ast.IsPropertyAssignment(prop) {
+		if !ast.IsPropertyAssignment(prop) || prop.Type() != nil {
 			continue
 		}
 		child := unwrapNonJSDocObjectLiteral(prop.Initializer())
@@ -1119,16 +1121,14 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			if isPureSafeSender(init) {
 				return true
 			}
-			// Compound shortcuts (functions and pure literal objects) skip
-			// Checker.GetTypeAtLocation(init), which would otherwise resolve
-			// the declaration's type annotation via contextual typing (e.g.
-			// `ReturnType<typeof fn>`). Only apply them when the declaration
-			// cannot provide a contextual type (unannotated non-JS variable or
-			// non-static property).
-			if decl.Type() != nil || ast.IsInJSFile(init) || (decl.Kind == ast.KindPropertyDeclaration && ast.IsStatic(decl)) {
+			// Compound shortcuts skip Checker.GetTypeAtLocation(init), which
+			// would otherwise resolve the declaration's type annotation via
+			// contextual typing (e.g. `ReturnType<typeof fn>` or JSDoc `@type`,
+			// which tsgo reparses onto `decl.Type()`).
+			if decl.Type() != nil || (decl.Kind == ast.KindPropertyDeclaration && ast.IsStatic(decl)) {
 				return false
 			}
-			if isSideEffectFreeFunction(init) {
+			if !ast.IsInJSFile(init) && isSideEffectFreeFunction(init) {
 				return true
 			}
 			if ok, hasNested := isPureLiteralObject(init); ok {
@@ -1227,8 +1227,10 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				for parent != nil && (parent.Kind == ast.KindParenthesizedExpression || ast.IsConstAssertion(parent)) {
 					parent = parent.Parent
 				}
-				if parent != nil && parent.Kind == ast.KindExportAssignment && !ast.IsInJSFile(node) {
-					if ok, hasNested := isPureLiteralObject(node); ok {
+				if parent != nil && parent.Kind == ast.KindExportAssignment {
+					if parent.Type() != nil {
+						querySenderType(node)
+					} else if ok, hasNested := isPureLiteralObject(node); ok {
 						if hasNested {
 							markPureLiteralObjects(node, &skippedPureObjectLiterals)
 						}
@@ -1254,7 +1256,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						continue
 					}
 
-					if init == nil || isPureSafeSender(init) {
+					if init == nil || (node.Type() == nil && isPureSafeSender(init)) {
 						continue
 					}
 					if checkedObjectLiterals != nil {
