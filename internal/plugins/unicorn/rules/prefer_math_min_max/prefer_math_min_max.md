@@ -57,9 +57,9 @@ This rule has no options.
 - When a variable is initialized from a nullable or optional number with a
   numeric fallback (`??`, `||`), the fallback guarantees a number at runtime, so
   Rslint still reports the comparison. Rslint also reports variables initialized
-  with a compile-time non-null assertion (`!`), consistent with inline `input!`
-  comparisons. Upstream skips both forms when assigned to a variable, even with
-  type checking enabled or an explicit `: number` annotation.
+  with a compile-time non-null assertion (`!`). Upstream skips both forms when
+  assigned to a variable, even with type checking enabled or an explicit
+  `: number` annotation.
 
   ```typescript
   export function largest(input?: number) {
