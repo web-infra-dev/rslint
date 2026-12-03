@@ -18,8 +18,9 @@ func TestNoBaseToStringRegressions(t *testing.T) {
 			{Code: "function convert(String: (value: unknown) => unknown) { String({}); }"},
 			{Code: "{ const String = (value: unknown) => value; String({}); }"},
 			{Code: "import { String } from 'foo'; String({});"},
-			{Code: "interface String { custom(): void; } String({});"},
-			{Code: "type String = number; String({});"},
+			// Static method inside a class with a `<String>` type parameter must
+			// still resolve the enclosing module-level value `String`.
+			{Code: "const String = (_value: object) => 'ok';\nexport class Formatter<String> {\n  static render() {\n    return String({});\n  }\n}"},
 			{Code: "String(42); String(...[{}, {}]);"},
 			{Code: "({})['toString'](); [{}]['join']();"},
 			// Parenthesized optional chains introduce a ChainExpression boundary in ESTree.
@@ -68,6 +69,11 @@ func TestNoBaseToStringRegressions(t *testing.T) {
 			{Code: "export {};\ndeclare global {\n  var String: (v: unknown) => string;\n}\nString({});", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'{}' will use Object's default stringification format ('[object Object]') when stringified.", Line: 5, Column: 8, EndLine: 5, EndColumn: 10}}},
 			// Bare generic name in ignoredTypeNames matches Base<string> itself, not subclasses of Base<string>.
 			{Code: "class Base<T> { value!: T; }\nclass Child extends Base<string> {}\nString(new Base<string>());\nString(new Child());", Options: map[string]any{"ignoredTypeNames": []any{"Base"}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'new Child()' will use Object's default stringification format ('[object Object]') when stringified.", Line: 4, Column: 8, EndLine: 4, EndColumn: 19}}},
+			// Type-only declarations (including in merged sibling namespaces or class type parameters) do not shadow runtime `String()`.
+			{Code: "interface String { custom(): void; } String({});", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'{}' will use Object's default stringification format ('[object Object]') when stringified.", Line: 1, Column: 45, EndLine: 1, EndColumn: 47}}},
+			{Code: "type String = number; String({});", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'{}' will use Object's default stringification format ('[object Object]') when stringified.", Line: 1, Column: 30, EndLine: 1, EndColumn: 32}}},
+			{Code: "export {};\nnamespace Model {\n  export interface String {}\n}\nnamespace Model {\n  String({});\n}", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'{}' will use Object's default stringification format ('[object Object]') when stringified.", Line: 6, Column: 10, EndLine: 6, EndColumn: 12}}},
+			{Code: "export class Formatter<String> {\n  static render() {\n    return String({});\n  }\n}", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'{}' will use Object's default stringification format ('[object Object]') when stringified.", Line: 3, Column: 19, EndLine: 3, EndColumn: 21}}},
 		},
 	)
 }

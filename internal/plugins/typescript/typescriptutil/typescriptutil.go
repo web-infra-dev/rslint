@@ -11,26 +11,25 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-const allLocalBindingSpaces = ast.SymbolFlagsValue | ast.SymbolFlagsType | ast.SymbolFlagsNamespace | ast.SymbolFlagsAlias
-
-// IsReferenceToGlobalIdentifier mirrors typescript-eslint's
-// `ASTUtils.findVariable(scope, name) -> !variable?.defs.length` global check:
-// an identifier counts as referring to a global only when no declaration in
-// the current file's enclosing lexical scopes binds it in any declaration
-// space (value, type, namespace, or alias).
+// IsReferenceToGlobalIdentifier reports whether ident refers to a global
+// binding rather than a declaration in the current file's enclosing lexical
+// scopes.
 //
-// Delegating to ctx.Refs.ResolveInFileWithMeaning walks the binder's lexical
-// scope tables in O(scope depth) without rescanning file statements, and
-// ignores declarations in lib files or `declare global { ... }` augmentations
-// outside the augmentation block itself.
+// Delegating to ctx.Refs.ResolveInFile walks the binder's lexical scope tables
+// in O(scope depth) using ident's own declaration space (value space for
+// expressions such as `typeof X` and `String(...)`, type space for type
+// annotations and `implements`/`extends` heritage clauses). That keeps
+// type-only bindings (such as generic type parameters or `interface`
+// declarations) from shadowing runtime value references, keeps value-only
+// bindings from shadowing type references, avoids the binder's static-member
+// early abort on class type parameters during value lookups, and ignores
+// declarations in lib files or `declare global { ... }` blocks outside the
+// augmentation itself.
 func IsReferenceToGlobalIdentifier(ctx rule.RuleContext, ident *ast.Node) bool {
-	if ident == nil || ident.Kind != ast.KindIdentifier {
+	if ident == nil || ident.Kind != ast.KindIdentifier || ctx.Refs == nil {
 		return true
 	}
-	if ctx.Refs == nil {
-		return true
-	}
-	return ctx.Refs.ResolveInFileWithMeaning(ident, allLocalBindingSpaces) == nil
+	return ctx.Refs.ResolveInFile(ident) == nil
 }
 
 // IsClassImplementsOrInterfaceExtends reports whether the given node sits in a

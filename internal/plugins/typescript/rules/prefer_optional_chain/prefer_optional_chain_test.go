@@ -2073,6 +2073,23 @@ declare global {
 }
 typeof neotix !== 'undefined' && neotix.tabs.activateOrCreateTabByNewNotify;`,
 			},
+			// Type-only declarations (generic type parameters, interfaces) do not
+			// create a runtime value binding, so `typeof` feature-detection guards
+			// must be preserved.
+			{
+				Code: `export function hasWorker<Worker>() {
+  return typeof Worker !== 'undefined' && Worker.prototype !== undefined;
+}`,
+			},
+			{
+				Code: `export {};
+interface Worker {
+  prototype: unknown;
+}
+export function hasWorker() {
+  return typeof Worker !== 'undefined' && Worker.prototype !== undefined;
+}`,
+			},
 		}, []rule_tester.InvalidTestCase{
 			{
 				Code:   `const ua = typeof window !== 'undefined' && (window as any).User && (window as any).User.userAgent;`,

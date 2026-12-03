@@ -686,6 +686,34 @@ func TestNoWrapperObjectTypesExtras(t *testing.T) {
 			},
 		},
 
+		// ---- Branch lock-in: value-only export in sibling namespace ----
+		// `export const Number = 1` lives only in value space, so a type
+		// reference in a sibling namespace block still resolves to the global
+		// `Number` wrapper type and must report.
+		{
+			Code: `
+      export {};
+      namespace Model {
+        export const Number = 1;
+      }
+      namespace Model {
+        export type Reading = Number;
+      }
+    `,
+			Output: []string{`
+      export {};
+      namespace Model {
+        export const Number = 1;
+      }
+      namespace Model {
+        export type Reading = number;
+      }
+    `},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "bannedClassType", Line: 7, Column: 31},
+			},
+		},
+
 		// ---- Branch lock-in: declare global wrapping a TypeReference ----
 		// `declare global { interface I { x: Number } }` — the inner
 		// TypeReference is a nested TypeReference inside a ModuleBlock.
