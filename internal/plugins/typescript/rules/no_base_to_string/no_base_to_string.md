@@ -39,9 +39,8 @@ class MyClass {
 
 ## Differences from upstream
 
-- For `String(...)` calls, rslint checks both the current file's value-space lexical bindings and whether the resolved callee symbol comes from TypeScript's default library (`String` / `StringConstructor`), whereas upstream only checks whether any single-file ESLint scope variable named `String` has a definition:
-  - A custom `String` function merged from a sibling `namespace` block (including in another file, such as `namespace Codec { export function String(_value: object) { return 'encoded'; } }` in `model.ts` called as `namespace Codec { export const text = String({}); }` in `use.ts`) is recognized as user-defined and not reported; upstream reports `baseToString` on `{}`.
-  - Type-only declarations (`interface String {}`, `type String = number`, or a class type parameter `class Formatter<String>`) do not shadow the runtime `String()` constructor, so `String({})` still reports `baseToString`; upstream treats any scope definition as shadowing `String`.
+- When `String(...)` calls a user-defined `String` function exported from another block of the same `namespace` (including across files), rslint does not report it because the call does not invoke the global `String` constructor, whereas upstream reports `baseToString`. For example, with `namespace Codec { export function String(_value: object) { return 'encoded'; } }` in `model.ts` and `namespace Codec { export const text = String({}); }` in `use.ts`, rslint reports nothing.
+- Type-only declarations named `String` (such as `interface String {}`, `type String = number`, or a class type parameter `class Formatter<String>`) do not shadow the global `String(...)` function at runtime, so rslint still reports `String({})` as `baseToString`, whereas upstream does not report it.
 
 ## Original Documentation
 
