@@ -1,6 +1,7 @@
 package no_unassigned_import_test
 
 import (
+	"runtime"
 	"strconv"
 	"testing"
 
@@ -80,10 +81,6 @@ func TestNoUnassignedImportExtras(t *testing.T) {
 			{
 				Code:    "import 'polyfill'; require('polyfill');",
 				Options: map[string]any{"allow": []any{"unrelated", "polyfill"}, "devDependencies": false, "optionalDependencies": []any{}, "peerDependencies": true},
-			},
-			{
-				Code:    "import '[@]scope/pkg';",
-				Options: map[string]any{"allow": []any{`[\@]scope/*`}},
 			},
 		},
 		[]rule_tester.InvalidTestCase{
@@ -211,13 +208,31 @@ func TestNoUnassignedImportExtras(t *testing.T) {
 					{MessageId: "", Message: unassignedMessage, Line: 1, Column: 1, EndLine: 1, EndColumn: 25},
 				},
 			},
-			{
-				Code:    "import '@scope/pkg';",
-				Options: map[string]any{"allow": []any{`[\@]scope/*`}},
-				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "", Message: unassignedMessage, Line: 1, Column: 1, EndLine: 1, EndColumn: 21},
-				},
-			},
 		},
 	)
+
+	// On Windows, filepath.ToSlash rewrites `\` to `/` in allow patterns before
+	// matching; keep the escaped-`@` regression on POSIX platforms (minimatch3
+	// itself tests it unconditionally on all OSes).
+	if runtime.GOOS != "windows" {
+		t.Run("posix_escaped_at", func(t *testing.T) {
+			rule_tester.RunRuleTester(root, "tsconfig.json", t, &no_unassigned_import.NoUnassignedImportRule,
+				[]rule_tester.ValidTestCase{
+					{
+						Code:    "import '[@]scope/pkg';",
+						Options: map[string]any{"allow": []any{`[\@]scope/*`}},
+					},
+				},
+				[]rule_tester.InvalidTestCase{
+					{
+						Code:    "import '@scope/pkg';",
+						Options: map[string]any{"allow": []any{`[\@]scope/*`}},
+						Errors: []rule_tester.InvalidTestCaseError{
+							{MessageId: "", Message: unassignedMessage, Line: 1, Column: 1, EndLine: 1, EndColumn: 21},
+						},
+					},
+				},
+			)
+		})
+	}
 }

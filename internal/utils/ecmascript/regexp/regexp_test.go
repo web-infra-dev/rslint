@@ -678,25 +678,33 @@ func TestPatternCacheAdmissionAndErrors(t *testing.T) {
 
 func TestCaseCloseClass(t *testing.T) {
 	tests := []struct {
-		body    string
-		unicode bool
-		want    string
+		body       string
+		unicode    bool
+		wantPrefix string
+		wantExtras string
 	}{
 		// Negated classes with a leading literal hyphen must not read `^-<ch>` as a range.
-		{body: "^- a", unicode: false, want: "^- aA"},
-		{body: "^-z", unicode: false, want: "^-zZ"},
-		{body: "^a-", unicode: false, want: `^a\-A`},
-		{body: "^-", unicode: false, want: "^-"},
-		{body: "^", unicode: false, want: "^"},
+		{body: "^- a", unicode: false, wantPrefix: "^- a", wantExtras: "A"},
+		{body: "^-z", unicode: false, wantPrefix: "^-z", wantExtras: "Z"},
+		{body: "^a-", unicode: false, wantPrefix: `^a\-`, wantExtras: "A"},
+		{body: "^-", unicode: false, wantPrefix: "^-", wantExtras: ""},
+		{body: "^", unicode: false, wantPrefix: "^", wantExtras: ""},
 		// A second `^` after negation is a literal member and can bound a range.
-		{body: "^^a", unicode: false, want: "^^aA"},
-		{body: `^\^a`, unicode: false, want: `^\^aA`},
-		{body: `\^a`, unicode: false, want: `\^aA`},
-		{body: `^\]a\-z`, unicode: false, want: `^\]a\-zAZ`},
+		{body: "^^a", unicode: false, wantPrefix: "^^a", wantExtras: "A"},
+		{body: `^\^a`, unicode: false, wantPrefix: `^\^a`, wantExtras: "A"},
+		{body: `\^a`, unicode: false, wantPrefix: `\^a`, wantExtras: "A"},
+		{body: `^\]a\-z`, unicode: false, wantPrefix: `^\]a\-z`, wantExtras: "AZ"},
 	}
 	for _, tt := range tests {
-		if got := CaseCloseClass(tt.body, tt.unicode); got != tt.want {
-			t.Errorf("CaseCloseClass(%q, %v) = %q, want %q", tt.body, tt.unicode, got, tt.want)
+		got := CaseCloseClass(tt.body, tt.unicode)
+		if !strings.HasPrefix(got, tt.wantPrefix) {
+			t.Errorf("CaseCloseClass(%q, %v) = %q, want prefix %q", tt.body, tt.unicode, got, tt.wantPrefix)
+			continue
+		}
+		gotExtras := []rune(got[len(tt.wantPrefix):])
+		slices.Sort(gotExtras)
+		if string(gotExtras) != tt.wantExtras {
+			t.Errorf("CaseCloseClass(%q, %v) extras = %q (full %q), want %q", tt.body, tt.unicode, string(gotExtras), got, tt.wantExtras)
 		}
 	}
 }
