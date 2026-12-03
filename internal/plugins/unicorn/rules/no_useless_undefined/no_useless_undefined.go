@@ -1,4 +1,4 @@
-// Ported from eslint-plugin-unicorn v79.0.0. See LICENSE.
+// Ported from eslint-plugin-unicorn v80.0.0. See LICENSE.
 package no_useless_undefined
 
 import (
@@ -24,6 +24,12 @@ var NoUselessUndefinedRule = rule.Rule{
 	Name:   "unicorn/no-useless-undefined",
 	Schema: rule.NewSchema(schema),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		// Every diagnostic targets an `undefined` identifier, which in JS/TS
+		// source must appear literally or with a `\u` Unicode escape.
+		text := ctx.SourceFile.Text()
+		if !strings.Contains(text, "undefined") && !strings.Contains(text, `\u`) {
+			return nil
+		}
 		checkArguments, checkArrowBody := true, true
 		if len(options) > 0 {
 			option, _ := options[0].(map[string]any)
@@ -36,83 +42,132 @@ var NoUselessUndefinedRule = rule.Rule{
 		}
 		kind := core.GetScriptKindFromFileName(ctx.SourceFile.FileName())
 		isTypeScript := kind == core.ScriptKindTS || kind == core.ScriptKindTSX
-		listeners := rule.RuleListeners{
-			ast.KindIdentifier: func(node *ast.Node) {
-				if node.Text() == "undefined" {
-					checkIdentifier(ctx, node, checkArrowBody, isTypeScript)
+		var effects *utils.StaticStringEvaluator
+		var keys unicornutil.ComputedKeyEvaluator
+		visit := func(node *ast.Node) {
+			switch node.Kind {
+			case ast.KindReturnStatement:
+				expression := node.AsReturnStatement().Expression
+				if undefined := estreeUndefined(expression); undefined != nil {
+					checkReturnStatement(ctx, node, undefined, expression)
 				}
-			},
-			ast.KindConditionalExpression: indexedAccessListener(ctx),
-		}
-		if checkArguments && !isTypeScript {
-			var keys unicornutil.ComputedKeyEvaluator
-			listeners[ast.KindCallExpression] = func(node *ast.Node) {
+			case ast.KindYieldExpression:
+				yield := node.AsYieldExpression()
+				if yield.AsteriskToken == nil {
+					if undefined := estreeUndefined(yield.Expression); undefined != nil {
+						reportExpression(ctx, undefined, yield.Expression, "")
+					}
+				}
+			case ast.KindArrowFunction:
+				arrow := node.AsArrowFunction()
+				if undefined := estreeUndefined(arrow.Body); undefined != nil && arrow.Type == nil {
+					reportExpression(ctx, undefined, arrow.Body, " {}")
+				}
+			case ast.KindVariableDeclaration:
+				declaration := node.AsVariableDeclaration()
+				if undefined := estreeUndefined(declaration.Initializer); undefined != nil &&
+					ast.IsVarLet(node) && ast.IsIdentifier(declaration.Name()) {
+					reportInitializer(ctx, undefined, declaration.Name(), declaration.Initializer, isTypeScript)
+				}
+			case ast.KindParameter:
+				parameter := node.AsParameterDeclaration()
+				if undefined := estreeUndefined(parameter.Initializer); undefined != nil {
+					reportInitializer(ctx, undefined, parameter.Name(), parameter.Initializer, isTypeScript)
+				}
+			case ast.KindBindingElement:
+				element := node.AsBindingElement()
+				if undefined := estreeUndefined(element.Initializer); undefined != nil {
+					reportInitializer(ctx, undefined, element.Name(), element.Initializer, isTypeScript)
+				}
+			case ast.KindShorthandPropertyAssignment:
+				property := node.AsShorthandPropertyAssignment()
+				if undefined := estreeUndefined(property.ObjectAssignmentInitializer); undefined != nil &&
+					utils.IsInDestructuringAssignment(node) {
+					reportInitializer(ctx, undefined, property.Name(), property.ObjectAssignmentInitializer, isTypeScript)
+				}
+			case ast.KindBinaryExpression:
+				binary := node.AsBinaryExpression()
+				if binary.OperatorToken.Kind == ast.KindEqualsToken {
+					if undefined := estreeUndefined(binary.Right); undefined != nil &&
+						utils.IsDefaultValueInDestructuringAssignment(node) {
+						reportInitializer(ctx, undefined, binary.Left, binary.Right, isTypeScript)
+					}
+				}
+			case ast.KindConditionalExpression:
+				checkConditionalExpression(ctx, node, &effects)
+			case ast.KindCallExpression:
 				checkLastArgument(ctx, node, &keys)
 			}
+		}
+		listeners := make(rule.RuleListeners, 10)
+		listeners[ast.KindReturnStatement] = visit
+		listeners[ast.KindYieldExpression] = visit
+		listeners[ast.KindVariableDeclaration] = visit
+		listeners[ast.KindParameter] = visit
+		listeners[ast.KindBindingElement] = visit
+		listeners[ast.KindShorthandPropertyAssignment] = visit
+		listeners[ast.KindBinaryExpression] = visit
+		listeners[ast.KindConditionalExpression] = visit
+		if checkArrowBody {
+			listeners[ast.KindArrowFunction] = visit
+		}
+		if checkArguments && !isTypeScript {
+			listeners[ast.KindCallExpression] = visit
 		}
 		return listeners
 	},
 }
 
-func checkIdentifier(ctx rule.RuleContext, node *ast.Node, checkArrowBody, isTypeScript bool) {
-	parent := utils.ESTreeParent(node)
-	if parent == nil {
-		return
+// estreeUndefined returns the underlying `undefined` Identifier if node
+// evaluates directly to one after unwrapping ESTree-transparent parentheses
+// and JSDoc casts, or nil otherwise.
+func estreeUndefined(node *ast.Node) *ast.Node {
+	if node == nil {
+		return nil
 	}
-	switch parent.Kind {
-	case ast.KindReturnStatement:
-		expression := parent.Expression()
-		if utils.ESTreeRuntimeExpression(expression) != node {
+	switch node.Kind {
+	case ast.KindIdentifier:
+		if node.AsIdentifier().Text == "undefined" {
+			return node
+		}
+		return nil
+	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
+		unwrapped := utils.ESTreeRuntimeExpression(node)
+		if unwrapped != nil && unwrapped.Kind == ast.KindIdentifier && unwrapped.AsIdentifier().Text == "undefined" {
+			return unwrapped
+		}
+	}
+	return nil
+}
+
+func checkReturnStatement(ctx rule.RuleContext, returnStmt, node, expression *ast.Node) {
+	if function := ast.GetContainingFunction(returnStmt); function != nil {
+		annotation := function.Type()
+		if function.Kind == ast.KindGetAccessor && (annotation == nil || utils.IsJSDocSyntaxNode(annotation)) {
+			// A getter without an explicit TypeScript return type keeps `return undefined`
+			// to avoid conflicting with `getter-return`.
 			return
 		}
-		if function := ast.GetContainingFunction(parent); function != nil {
-			annotation := function.Type()
-			for annotation != nil && annotation.Kind == ast.KindParenthesizedType {
-				annotation = annotation.Type()
-			}
+		if annotation != nil {
+			annotation = ast.SkipTypeParentheses(annotation)
 			// An explicit union or other value type retains the explicit return.
-			if annotation != nil &&
-				annotation.Kind != ast.KindUndefinedKeyword && annotation.Kind != ast.KindVoidKeyword {
+			if annotation.Kind != ast.KindUndefinedKeyword && annotation.Kind != ast.KindVoidKeyword {
 				return
 			}
 		}
-		reportExpression(ctx, node, expression, "")
-	case ast.KindYieldExpression:
-		yield := parent.AsYieldExpression()
-		if yield.AsteriskToken == nil && utils.ESTreeRuntimeExpression(yield.Expression) == node {
-			reportExpression(ctx, node, yield.Expression, "")
-		}
-	case ast.KindArrowFunction:
-		if checkArrowBody && parent.Type() == nil && utils.ESTreeRuntimeExpression(parent.Body()) == node {
-			reportExpression(ctx, node, parent.Body(), " {}")
-		}
-	case ast.KindVariableDeclaration:
-		if ast.IsVarLet(parent) && ast.IsIdentifier(parent.Name()) {
-			reportInitializer(ctx, node, parent.Name(), parent.Initializer(), isTypeScript)
-		}
-	case ast.KindParameter, ast.KindBindingElement:
-		reportInitializer(ctx, node, parent.Name(), parent.Initializer(), isTypeScript)
-	case ast.KindShorthandPropertyAssignment:
-		if utils.IsInDestructuringAssignment(parent) {
-			reportInitializer(ctx, node, parent.Name(), parent.AsShorthandPropertyAssignment().ObjectAssignmentInitializer, isTypeScript)
-		}
-	case ast.KindBinaryExpression:
-		binary := parent.AsBinaryExpression()
-		if utils.ESTreeRuntimeExpression(binary.Right) == node && utils.IsDefaultValueInDestructuringAssignment(parent) {
-			reportInitializer(ctx, node, binary.Left, binary.Right, isTypeScript)
-		}
 	}
+	reportExpression(ctx, node, expression, "")
 }
 
 func checkLastArgument(ctx rule.RuleContext, node *ast.Node, keys *unicornutil.ComputedKeyEvaluator) {
 	call := node.AsCallExpression()
-	args := node.Arguments()
-	if len(args) == 0 {
+	if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
 		return
 	}
+	args := call.Arguments.Nodes
 	argument := args[len(args)-1]
-	undefined := utils.ESTreeRuntimeExpression(argument)
-	if !utils.IsUndefinedIdentifier(undefined) {
+	undefined := estreeUndefined(argument)
+	if undefined == nil {
 		return
 	}
 	callee := utils.ESTreeRuntimeExpression(call.Expression)

@@ -12,54 +12,55 @@ var useIndexedAccess = rule.RuleMessage{
 	Description: "Use the indexed access directly.",
 }
 
-func indexedAccessListener(ctx rule.RuleContext) func(*ast.Node) {
-	var effects *utils.StaticStringEvaluator
-	return func(node *ast.Node) {
-		conditional := node.AsConditionalExpression()
-		consequent := utils.ESTreeRuntimeExpression(conditional.WhenTrue)
-		alternate := utils.ESTreeRuntimeExpression(conditional.WhenFalse)
-		trueIsUndefined := utils.IsUndefinedIdentifier(consequent)
-		if trueIsUndefined == utils.IsUndefinedIdentifier(alternate) {
-			return
-		}
-		branch, undefined := consequent, alternate
-		if trueIsUndefined {
-			branch, undefined = alternate, consequent
-		}
-		access := unwrapTypeScript(branch)
-		if access == nil || !ast.IsElementAccessExpression(access) {
-			return
-		}
-		element := access.AsElementAccessExpression()
-		test := unwrapTypeScript(conditional.Condition)
-		matchesWhenTrue, matched := indexGuard(test, element)
-		if !matched || matchesWhenTrue == trueIsUndefined ||
-			unicornutil.ContainsOptionalChain(access) || unicornutil.ContainsOptionalChain(test) {
-			return
-		}
-		if effects == nil {
-			effects = utils.NewStaticStringEvaluatorWithoutScope()
-		}
-		if effects.HasSideEffect(element.Expression, true) || effects.HasSideEffect(element.ArgumentExpression, true) ||
-			!unicornutil.IsGlobalReference(ctx, undefined) {
-			return
-		}
-		ctx.ReportNodeWithDeferredSuggestions(undefined, uselessUndefined, func() []rule.RuleSuggestion {
-			source := ctx.SourceFile
-			span := utils.TrimNodeTextRange(source, node)
-			if unicornutil.IsReferenceContext(node) || utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
-				return nil
-			}
-			// Keep TypeScript assertions on the selected branch.
-			replacement := utils.TrimmedNodeText(source, branch)
-			if unicornutil.NeedsSemicolonBefore(source, node, replacement) {
-				replacement = ";" + replacement
-			}
-			fixes := []rule.RuleFix{rule.RuleFixReplaceRange(span, replacement)}
-			fixes = append(fixes, unicornutil.SpaceAroundKeywordFixes(source, node)...)
-			return []rule.RuleSuggestion{{Message: useIndexedAccess, FixesArr: fixes}}
-		})
+func checkConditionalExpression(ctx rule.RuleContext, node *ast.Node, effects **utils.StaticStringEvaluator) {
+	conditional := node.AsConditionalExpression()
+	trueUndefined := estreeUndefined(conditional.WhenTrue)
+	falseUndefined := estreeUndefined(conditional.WhenFalse)
+	if (trueUndefined == nil) == (falseUndefined == nil) {
+		return
 	}
+	trueIsUndefined := trueUndefined != nil
+	var branch, undefined *ast.Node
+	if trueIsUndefined {
+		branch = utils.ESTreeRuntimeExpression(conditional.WhenFalse)
+		undefined = trueUndefined
+	} else {
+		branch = utils.ESTreeRuntimeExpression(conditional.WhenTrue)
+		undefined = falseUndefined
+	}
+	access := unwrapTypeScript(branch)
+	if access == nil || !ast.IsElementAccessExpression(access) {
+		return
+	}
+	element := access.AsElementAccessExpression()
+	test := unwrapTypeScript(conditional.Condition)
+	matchesWhenTrue, matched := indexGuard(test, element)
+	if !matched || matchesWhenTrue == trueIsUndefined ||
+		unicornutil.ContainsOptionalChain(access) || unicornutil.ContainsOptionalChain(test) {
+		return
+	}
+	if *effects == nil {
+		*effects = utils.NewStaticStringEvaluatorWithoutScope()
+	}
+	if (*effects).HasSideEffect(element.Expression, true) || (*effects).HasSideEffect(element.ArgumentExpression, true) ||
+		!unicornutil.IsGlobalReference(ctx, undefined) {
+		return
+	}
+	ctx.ReportNodeWithDeferredSuggestions(undefined, uselessUndefined, func() []rule.RuleSuggestion {
+		source := ctx.SourceFile
+		span := utils.TrimNodeTextRange(source, node)
+		if unicornutil.IsReferenceContext(node) || utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+			return nil
+		}
+		// Keep TypeScript assertions on the selected branch.
+		replacement := utils.TrimmedNodeText(source, branch)
+		if unicornutil.NeedsSemicolonBefore(source, node, replacement) {
+			replacement = ";" + replacement
+		}
+		fixes := []rule.RuleFix{rule.RuleFixReplaceRange(span, replacement)}
+		fixes = append(fixes, unicornutil.SpaceAroundKeywordFixes(source, node)...)
+		return []rule.RuleSuggestion{{Message: useIndexedAccess, FixesArr: fixes}}
+	})
 }
 
 // indexGuard reports which outcome of the test passes a recognized bound.

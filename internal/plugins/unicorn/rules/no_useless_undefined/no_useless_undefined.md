@@ -6,10 +6,13 @@ Disallow redundant uses of `undefined` in `let` initializers, defaults in
 parameters and destructuring, `return` and `yield` expressions, arrow bodies,
 and trailing arguments in JavaScript calls.
 
-The rule preserves `var` initializers, which can reset an existing binding.
-It also preserves `return undefined` when the enclosing TypeScript function
-has an explicit return type other than `void` or `undefined`, including
-unions such as `number | undefined`.
+The rule preserves `var` initializers, which can reset an existing binding,
+and preserves `return undefined` in getters written with `get` syntax (unless
+annotated with an explicit `void` or `undefined` return type) so they do not
+conflict with `getter-return`. Getters defined with `Object.defineProperty()`
+are not detected. It also preserves `return undefined` when the enclosing
+TypeScript function has an explicit return type other than `void` or
+`undefined`, including unions such as `number | undefined`.
 
 Examples of **incorrect** code for this rule
 
@@ -102,5 +105,5 @@ For example, `({ key: (target.value) = undefined } = source)` becomes
 
 ## Original documentation
 
-- [Upstream documentation](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/docs/rules/no-useless-undefined.md)
-- [Upstream source](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/rules/no-useless-undefined.js)
+- [Upstream documentation](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/docs/rules/no-useless-undefined.md)
+- [Upstream source](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/rules/no-useless-undefined.js)

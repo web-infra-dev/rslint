@@ -1,6 +1,6 @@
-// Ported from eslint-plugin-unicorn v79.0.0. See LICENSE.
-// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/test/no-useless-undefined.js
-// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/test/snapshots/no-useless-undefined.js.snapshot
+// Ported from eslint-plugin-unicorn v80.0.0. See LICENSE.
+// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/test/no-useless-undefined.js
+// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/test/snapshots/no-useless-undefined.js.snapshot
 import { RuleTester, type ExpectedError } from '@rslint/rule-tester';
 
 function undefinedAt(
@@ -337,7 +337,30 @@ const foo = vue.ref(undefined);
     'new RegExp(undefined);',
     'new Error(undefined);',
 
-    // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/docs/rules/no-useless-undefined.md
+    // Getters
+    `class Foo {
+	get bar() {
+		for (const item of this.items) {
+			if (item.isBar) {
+				return item;
+			}
+		}
+
+		return undefined;
+	}
+}`,
+    `const foo = {
+	get bar() {
+		return undefined;
+	},
+};`,
+    'class Foo { static get bar() { return undefined; } }',
+    {
+      code: 'class Foo { get bar() { return undefined; } }',
+      filename: 'file.ts',
+    },
+
+    // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/docs/rules/no-useless-undefined.md
     'let foo;',
     'const {foo} = bar;',
     'const noop = () => {};',
@@ -1292,7 +1315,24 @@ const foo = nextTick();
       errors: [undefinedAt(1, 8)],
     },
 
-    // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/docs/rules/no-useless-undefined.md
+    // Getters
+    {
+      code: 'class Foo { get bar() { return () => { return undefined; }; } }',
+      output: 'class Foo { get bar() { return () => { return; }; } }',
+      errors: [undefinedAt(1, 47)],
+    },
+    {
+      code: 'class Foo { bar() { return undefined; } }',
+      output: 'class Foo { bar() { return; } }',
+      errors: [undefinedAt(1, 28)],
+    },
+    {
+      code: 'class Foo { set bar(value) { return undefined; } }',
+      output: 'class Foo { set bar(value) { return; } }',
+      errors: [undefinedAt(1, 37)],
+    },
+
+    // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v80.0.0/docs/rules/no-useless-undefined.md
     {
       code: 'let foo = undefined;',
       output: 'let foo;',

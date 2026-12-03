@@ -18,9 +18,50 @@ import (
 func TestNoUselessUndefinedExtras(t *testing.T) {
 	bothOff := map[string]any{"checkArguments": false, "checkArrowFunctionBody": false}
 	bothOn := map[string]any{"checkArguments": true, "checkArrowFunctionBody": true}
-	escapedIdentifier := upstreamErrorAt(1, 29)
-	escapedIdentifier[0].EndColumn = 43
+	escapedErrorAt := func(line, column, length int, replacement ...string) []rule_tester.InvalidTestCaseError {
+		errors := upstreamErrorAt(line, column, replacement...)
+		errors[0].EndColumn = column + length
+		return errors
+	}
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &no_useless_undefined.NoUselessUndefinedRule, []rule_tester.ValidTestCase{
+		{FileName: "file.ts", Code: "export function f(x: number) { return x + 1; }"},
+		{FileName: "file.js", Code: "export class Box { get value() { return undefined; } }"},
+		{FileName: "file.ts", Code: "export class Box { get value() { return undefined; } }"},
+		{FileName: "file.ts", Code: "class Context { get options() { if (!this._options) { return undefined; } return { ...this._options }; } }"},
+		{FileName: "file.js", Code: "const Box = class { get value() { return undefined; } };"},
+		{FileName: "file.js", Code: "class Box { get #value() { return undefined; } }"},
+		{FileName: "file.js", Code: "class Box { get [key]() { return undefined; } }"},
+		{FileName: "file.js", Code: "const obj = { get [key]() { return undefined; } };"},
+		{FileName: "file.js", Code: "class Box { get value() { return (undefined); } }"},
+		{FileName: "file.js", Code: "class Box { get value() { return /** @type {undefined} */ (undefined); } }"},
+		{FileName: "file.js", Code: `class Box {
+	/** @returns {undefined} */
+	get value() {
+		return undefined;
+	}
+}`},
+		{FileName: "file.js", Code: `class Box {
+	/** @returns {void} */
+	get value() {
+		return undefined;
+	}
+}`},
+		{FileName: "file.js", Code: `const obj = {
+	/** @returns {undefined} */
+	get value() {
+		return undefined;
+	},
+};`},
+		{FileName: "file.js", Code: "/** @returns {string | undefined} */\nexport const lookup = () => undefined;"},
+		{FileName: "file.js", Code: "/** @returns {undefined} */\nconst foo = () => undefined;"},
+		{FileName: "file.js", Code: "/** @returns {string | undefined} */\nexport function getValue() { return undefined; }"},
+		// cspell:disable-next-line
+		{FileName: "file.js", Code: `class Box { get value() { return u\u006edefined; } }`},
+		{FileName: "file.ts", Code: "class Box { get value(): string | undefined { return undefined; } }"},
+		{FileName: "file.ts", Code: "class Box { get value(): ((number | undefined)) { return undefined; } }"},
+		{FileName: "file.ts", Code: "class Box { protected static get value() { return undefined; } }"},
+		{FileName: "file.js", Code: "function make() { return { get value() { return undefined; } }; }"},
+		{FileName: "file.js", Code: "class Box { get value() { try { return undefined; } catch { return undefined; } } }"},
 		{FileName: "file.ts", Code: "function f(): ((number | undefined)) { return undefined; }"},
 		{FileName: "file.ts", Code: "function f() { return undefined as undefined; }"},
 		{FileName: "file.ts", Code: "const f = () => undefined!;"},
@@ -37,6 +78,7 @@ func TestNoUselessUndefinedExtras(t *testing.T) {
 }`},
 		{FileName: "file.js", Code: "({[target = undefined]: x} = source);"},
 		{FileName: "file.js", Code: "([x = (target = undefined)] = source);"},
+		{FileName: "file.js", Code: "({a = (target = undefined)} = source);"},
 		{FileName: "file.js", Code: "target = undefined;"},
 		{FileName: "file.js", Code: "import(undefined);"},
 		{FileName: "file.js", Code: `const a = [1, 2]; a["splice"](0, undefined); a["push"](undefined);`},
@@ -102,7 +144,167 @@ func TestNoUselessUndefinedExtras(t *testing.T) {
 		{
 			// cspell:disable-next-line
 			FileName: "file.js", Code: `const emoji = "😀"; let x = u\u006edefined;`,
-			Output: []string{`const emoji = "😀"; let x;`}, Errors: escapedIdentifier,
+			Output: []string{`const emoji = "😀"; let x;`}, Errors: escapedErrorAt(1, 29, 14),
+		},
+		{
+			// cspell:disable-next-line
+			FileName: "file.js", Code: `function f() { return \u0075ndefined; }`,
+			Output: []string{`function f() { return; }`}, Errors: escapedErrorAt(1, 23, 14),
+		},
+		{
+			// cspell:disable-next-line
+			FileName: "file.js", Code: `function* f() { yield \u{75}ndefined; }`,
+			Output: []string{`function* f() { yield; }`}, Errors: escapedErrorAt(1, 23, 14),
+		},
+		{
+			// cspell:disable-next-line
+			FileName: "file.js", Code: `const f = () => \u0075ndefined;`,
+			Output: []string{`const f = () => {};`}, Errors: escapedErrorAt(1, 17, 14),
+		},
+		{
+			// cspell:disable-next-line
+			FileName: "file.js", Code: `function f(x = \u0075ndefined) {}`,
+			Output: []string{`function f(x) {}`}, Errors: escapedErrorAt(1, 16, 14),
+		},
+		{
+			// cspell:disable-next-line
+			FileName: "file.js", Code: `const { x = \u0075ndefined } = o;`,
+			Output: []string{`const { x } = o;`}, Errors: escapedErrorAt(1, 13, 14),
+		},
+		{
+			// cspell:disable-next-line
+			FileName: "file.js", Code: `({ x = \u0075ndefined } = o);`,
+			Output: []string{`({ x } = o);`}, Errors: escapedErrorAt(1, 8, 14),
+		},
+		{
+			// cspell:disable-next-line
+			FileName: "file.js", Code: `([x = \u0075ndefined] = o);`,
+			Output: []string{`([x] = o);`}, Errors: escapedErrorAt(1, 7, 14),
+		},
+		{
+			// cspell:disable-next-line
+			FileName: "file.js", Code: `foo(\u0075ndefined);`,
+			Output: []string{`foo();`}, Errors: escapedErrorAt(1, 5, 14),
+		},
+		{
+			// cspell:disable-next-line
+			FileName: "file.js", Code: `const v = i >= 0 ? items[i] : \u0075ndefined;`,
+			Errors: escapedErrorAt(1, 31, 14, "const v = items[i];"),
+		},
+		{
+			FileName: "file.ts", Code: "class Box { get value(): void { return undefined; } }",
+			Output: []string{"class Box { get value(): void { return; } }"}, Errors: upstreamErrorAt(1, 40),
+		},
+		{
+			FileName: "file.ts", Code: "class Box { get value(): (undefined) { return undefined; } }",
+			Output: []string{"class Box { get value(): (undefined) { return; } }"}, Errors: upstreamErrorAt(1, 47),
+		},
+		{
+			FileName: "file.js", Code: "class Box { get() { return undefined; } }",
+			Output: []string{"class Box { get() { return; } }"}, Errors: upstreamErrorAt(1, 28),
+		},
+		{
+			FileName: "file.js", Code: "const obj = { get() { return undefined; } };",
+			Output: []string{"const obj = { get() { return; } };"}, Errors: upstreamErrorAt(1, 30),
+		},
+		{
+			FileName: "file.js", Code: `Object.defineProperty(obj, "value", { get() { return undefined; } });`,
+			Output: []string{`Object.defineProperty(obj, "value", { get() { return; } });`}, Errors: upstreamErrorAt(1, 54),
+		},
+		{
+			FileName: "file.js", Code: "class Box { constructor() { return undefined; } }",
+			Output: []string{"class Box { constructor() { return; } }"}, Errors: upstreamErrorAt(1, 36),
+		},
+		{
+			FileName: "file.js", Code: "const obj = { set value(v) { return undefined; } };",
+			Output: []string{"const obj = { set value(v) { return; } };"}, Errors: upstreamErrorAt(1, 37),
+		},
+		{
+			FileName: "file.js", Code: "class Box { get value() { function inner() { return undefined; } return inner(); } }",
+			Output: []string{"class Box { get value() { function inner() { return; } return inner(); } }"}, Errors: upstreamErrorAt(1, 53),
+		},
+		{
+			FileName: "file.js", Code: "class Box { get value() { const inner = function() { return undefined; }; return inner(); } }",
+			Output: []string{"class Box { get value() { const inner = function() { return; }; return inner(); } }"}, Errors: upstreamErrorAt(1, 61),
+		},
+		{
+			FileName: "file.js", Code: "class Box { get value() { const fn = () => undefined; return fn; } }",
+			Output: []string{"class Box { get value() { const fn = () => {}; return fn; } }"}, Errors: upstreamErrorAt(1, 44),
+		},
+		{
+			FileName: "file.js", Code: "class Box { get value() { return class { m() { return undefined; } }; } }",
+			Output: []string{"class Box { get value() { return class { m() { return; } }; } }"}, Errors: upstreamErrorAt(1, 55),
+		},
+		{
+			FileName: "file.js", Code: "class Box { get value() { let x = undefined; return x; } }",
+			Output: []string{"class Box { get value() { let x; return x; } }"}, Errors: upstreamErrorAt(1, 35),
+		},
+		{
+			FileName: "file.js", Code: "class Box { get value() { return foo(undefined); } }",
+			Output: []string{"class Box { get value() { return foo(); } }"}, Errors: upstreamErrorAt(1, 38),
+		},
+		{
+			FileName: "file.js", Code: "class Box { get [(() => { return undefined; })()]() { return 1; } }",
+			Output: []string{"class Box { get [(() => { return; })()]() { return 1; } }"}, Errors: upstreamErrorAt(1, 34),
+		},
+		{
+			FileName: "file.js", Code: "/** @param {string | undefined} value */\nexport function read(value = undefined) {}",
+			Errors: upstreamErrorAt(2, 30),
+		},
+		{
+			FileName: "file.js", Code: "const obj = {\n\tread:\n\t/** @param {string | undefined} value */\n\tfunction(value = undefined) {},\n};",
+			Errors: upstreamErrorAt(4, 19),
+		},
+		{
+			FileName: "file.js", Code: "/** @param {{ a: number }} x */\nfunction foo({ a } = undefined) {}",
+			Errors: upstreamErrorAt(2, 22),
+		},
+		{
+			FileName: "file.js", Code: "/** @param {string | undefined} [value] */\nexport function read(value = undefined) {}",
+			Output: []string{"/** @param {string | undefined} [value] */\nexport function read(value) {}"},
+			Errors: upstreamErrorAt(2, 30),
+		},
+		{
+			FileName: "file.js", Code: "/** @returns {undefined} */\nexport function getValue() { return undefined; }",
+			Output: []string{"/** @returns {undefined} */\nexport function getValue() { return; }"},
+			Errors: upstreamErrorAt(2, 37),
+		},
+		{
+			FileName: "file.js", Code: "/** @returns {void} */\nexport function getValue() { return undefined; }",
+			Output: []string{"/** @returns {void} */\nexport function getValue() { return; }"},
+			Errors: upstreamErrorAt(2, 37),
+		},
+		{
+			FileName: "file.js", Code: "function foo() { return ( // comment  \n\tundefined); }",
+			Output: []string{"function foo() { return // comment  \n; }"}, Errors: upstreamErrorAt(2, 2),
+		},
+		{
+			FileName: "file.js", Code: "function* foo() { yield ( // comment  \r\n\tundefined); }",
+			Output: []string{"function* foo() { yield // comment  \r\n; }"}, Errors: upstreamErrorAt(2, 2),
+		},
+		{
+			FileName: "file.js", Code: "const foo = () => ( // comment\u2028\tundefined);",
+			Output: []string{"const foo = () => // comment\u2028 {};"}, Errors: upstreamErrorAt(2, 2),
+		},
+		{
+			FileName: "file.js", Code: "const foo = () => ( // comment\u2029\tundefined);",
+			Output: []string{"const foo = () => // comment\u2029 {};"}, Errors: upstreamErrorAt(2, 2),
+		},
+		{
+			FileName: "file.js", Code: "function foo() { return (\n\tundefined // comment  \n); }",
+			Output: []string{"function foo() { return\n // comment  \n; }"}, Errors: upstreamErrorAt(2, 2),
+		},
+		{
+			FileName: "file.js", Code: "for ([x = undefined] of sources) {}",
+			Output: []string{"for ([x] of sources) {}"}, Errors: upstreamErrorAt(1, 11),
+		},
+		{
+			FileName: "file.js", Code: "[{ a } = undefined] = arr;",
+			Output: []string{"[{ a }] = arr;"}, Errors: upstreamErrorAt(1, 10),
+		},
+		{
+			FileName: "file.js", Code: "({ a: { b = undefined } } = obj);",
+			Output: []string{"({ a: { b } } = obj);"}, Errors: upstreamErrorAt(1, 13),
 		},
 		{
 			FileName: "file.js", Code: "({x = (undefined)} = source);",
