@@ -1735,8 +1735,33 @@ export const root = <><div />{label}</>;
 				want: "// @ts-expect-error\nimport { Obsolete, gone, kept } from './m.js';\nexport const x = kept;\n",
 			},
 			{
+				name: "@ts-expect-error inside a removed named-bindings range withholds the fix",
+				code: "import make, {\n  spare,\n  // @ts-expect-error This dependency ships without type declarations.\n} from './legacy.mjs';\nexport const root = make();\n",
+				want: "import make, {\n  spare,\n  // @ts-expect-error This dependency ships without type declarations.\n} from './legacy.mjs';\nexport const root = make();\n",
+			},
+			{
+				name: "@ts-ignore inside a removed named-bindings range withholds the fix",
+				code: "import make, {\n  spare,\n  // @ts-ignore\n} from './legacy.mjs';\nexport const root = make();\n",
+				want: "import make, {\n  spare,\n  // @ts-ignore\n} from './legacy.mjs';\nexport const root = make();\n",
+			},
+			{
+				name: "@ts-expect-error above two specifiers on one line protects the trailing specifier",
+				code: "import {\n  // @ts-expect-error\n  Props, Obsolete,\n} from './factory.js';\nexport const x = Props;\n",
+				want: "import {\n  // @ts-expect-error\n  Props, Obsolete,\n} from './factory.js';\nexport const x = Props;\n",
+			},
+			{
+				name: "@ts-expect-error above a multiline import withholds whole-import removal",
+				code: "// @ts-expect-error\nimport {\n  Obsolete,\n} from './factory.js';\nexport const root = 'ok';\n",
+				want: "// @ts-expect-error\nimport {\n  Obsolete,\n} from './factory.js';\nexport const root = 'ok';\n",
+			},
+			{
 				name: "@ts-expect-error on an earlier statement does not withhold the fix",
 				code: "// @ts-expect-error\nexport const y: number = 'x';\nimport { gone } from './m.js';\n",
+				want: "// @ts-expect-error\nexport const y: number = 'x';\n",
+			},
+			{
+				name: "@ts-expect-error on the following line does not withhold the fix",
+				code: "import { gone } from './m.js';\n// @ts-expect-error\nexport const y: number = 'x';\n",
 				want: "// @ts-expect-error\nexport const y: number = 'x';\n",
 			},
 			{

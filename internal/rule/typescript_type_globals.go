@@ -576,12 +576,14 @@ func (r *umdResolver) resolveModule(sf *ast.SourceFile, specifier *ast.Node) bou
 	if r.p == nil || sf == nil || specifier == nil || !ast.IsStringLiteralLike(specifier) {
 		return boundTarget{unresolved: true}
 	}
-	if hasImportAttributes(specifier.Parent) {
-		// The checker may pick a different module for attributed imports by
-		// comparing attribute types; stay conservative instead of modeling it.
+	name := specifier.Text()
+	hasAttrs := hasImportAttributes(specifier.Parent)
+	if hasAttrs && r.hasMatchingPatternAmbientModule(name) {
+		// A matching wildcard ambient module can override an attributed import
+		// (even when a file resolves); stay conservative instead of modeling
+		// attribute-type assignability.
 		return boundTarget{unresolved: true}
 	}
-	name := specifier.Text()
 	if !tspath.IsExternalModuleNameRelative(name) {
 		if ambient := r.ambientModule(name); ambient.found() {
 			return ambient
@@ -595,6 +597,9 @@ func (r *umdResolver) resolveModule(sf *ast.SourceFile, specifier *ast.Node) bou
 		if target := r.p.GetSourceFileForResolvedModule(resolved.ResolvedFileName); target != nil {
 			return moduleTarget(target)
 		}
+	}
+	if hasAttrs {
+		return boundTarget{unresolved: true}
 	}
 	if pattern := r.patternAmbientModule(name); pattern.found() {
 		return pattern
@@ -630,13 +635,7 @@ func (r *umdResolver) ambientModule(name string) boundTarget {
 	return target
 }
 
-// patternAmbientModule mirrors the checker's tryResolvePatternAmbientModule
-// for imports without attributes: among the binder's `PatternAmbientModules`
-// matching name, skip patterns that require import attributes (which a plain
-// import cannot satisfy), then pick the longest prefix as
-// core.FindBestPatternMatch does. The checker merges separate declarations of
-// the same pattern, so those stay conservatively unresolved.
-func (r *umdResolver) patternAmbientModule(name string) boundTarget {
+func (r *umdResolver) ensurePatterns() []ambientPattern {
 	if r.patterns == nil {
 		r.patterns = []ambientPattern{}
 		for _, sf := range r.p.SourceFiles() {
@@ -648,10 +647,30 @@ func (r *umdResolver) patternAmbientModule(name string) boundTarget {
 			}
 		}
 	}
+	return r.patterns
+}
+
+func (r *umdResolver) hasMatchingPatternAmbientModule(name string) bool {
+	for i := range r.ensurePatterns() {
+		if r.patterns[i].module.Pattern.Matches(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// patternAmbientModule mirrors the checker's tryResolvePatternAmbientModule
+// for imports without attributes: among the binder's `PatternAmbientModules`
+// matching name, skip patterns that require import attributes (which a plain
+// import cannot satisfy), then pick the longest prefix as
+// core.FindBestPatternMatch does. The checker merges separate declarations of
+// the same pattern, so those stay conservatively unresolved.
+func (r *umdResolver) patternAmbientModule(name string) boundTarget {
+	patterns := r.ensurePatterns()
 	var best *ambientPattern
 	merged := false
-	for i := range r.patterns {
-		candidate := &r.patterns[i]
+	for i := range patterns {
+		candidate := &patterns[i]
 		if !candidate.module.Pattern.Matches(name) || requiresImportAttributes(candidate.module.Symbol) {
 			continue
 		}
@@ -679,17 +698,38 @@ func hasImportAttributes(importer *ast.Node) bool {
 	}
 	switch importer.Kind {
 	case ast.KindImportDeclaration, ast.KindJSImportDeclaration, ast.KindExportDeclaration:
-		return ast.GetImportAttributes(importer) != nil
+		attrs := ast.GetImportAttributes(importer)
+		if attrs == nil || attrs.Kind != ast.KindImportAttributes {
+			return false
+		}
+		list := attrs.AsImportAttributes().Attributes
+		return list != nil && len(list.Nodes) > 0
 	}
 	return false
 }
 
 // requiresImportAttributes reports whether a `declare module "pattern" with
-// { ... }` declaration contributes to module.
+// { ... }` declaration requires at least one attribute (an empty `with {}` or
+// all-optional attribute clause imposes no requirement on a plain import).
 func requiresImportAttributes(module *ast.Symbol) bool {
 	for _, decl := range module.Declarations {
-		if ast.IsModuleDeclaration(decl) && decl.AsModuleDeclaration().Attributes != nil {
+		if !ast.IsModuleDeclaration(decl) {
+			continue
+		}
+		attrs := decl.AsModuleDeclaration().Attributes
+		if attrs == nil {
+			continue
+		}
+		if attrs.Kind != ast.KindTypeLiteral {
 			return true
+		}
+		for _, member := range attrs.Members() {
+			if member.Kind == ast.KindIndexSignature {
+				continue
+			}
+			if member.QuestionToken() == nil {
+				return true
+			}
 		}
 	}
 	return false

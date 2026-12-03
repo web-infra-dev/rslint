@@ -114,9 +114,10 @@ scope, so their top-level bindings can be marked by the comment.
   export const root = <div />;
   ```
 
-- With `enableAutofixRemoval.imports`, an import targeted by a
-  `// @ts-expect-error` comment is offered as a suggestion instead of an
-  autofix, because removing it would leave an unused directive (TS2578).
+- With `enableAutofixRemoval.imports`, an import whose removal would alter a
+  line targeted by `// @ts-expect-error` or delete a `// @ts-expect-error` /
+  `// @ts-ignore` directive is offered as a suggestion instead of an autofix,
+  so `--fix` does not introduce TS2578 or expose a suppressed compiler error.
 
 ## Original Documentation
 

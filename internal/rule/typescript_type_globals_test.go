@@ -706,6 +706,26 @@ export as namespace Toolkit;
 				wantType: false,
 			},
 			{
+				name: "plain import matches a longer wildcard with an empty attribute clause",
+				files: map[string]string{
+					"assets.d.ts": `declare module "asset/*" with {} {
+  const content: string;
+  export = content;
+}
+declare module "*.svg" {
+  class Asset {}
+  export = Asset;
+}
+`,
+					"index.d.ts": `/// <reference path="./assets.d.ts" />
+import api = require('asset/logo.svg');
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
 				name: "wildcard ambient module exporting a class supplies type",
 				files: map[string]string{
 					"assets.d.ts": `declare module "*.svg" {
@@ -776,6 +796,81 @@ export as namespace Toolkit;
 		}
 		if globals.Has("ModuleLocal") {
 			t.Fatal("expected ModuleLocal inside declare module to remain private")
+		}
+	})
+
+	t.Run("resolved JSON import with import attributes stays value-only unless overridden by a pattern", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			files    map[string]string
+			wantType bool
+		}{
+			{
+				name: "named JSON import with { type: json } is value-only",
+				files: map[string]string{
+					"settings.json": `{"url":"https://example.com"}`,
+					"index.d.ts": `import { url } from './settings.json' with { type: "json" };
+export = url;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "default JSON import with { type: json } is value-only",
+				files: map[string]string{
+					"settings.json": `{"url":"https://example.com"}`,
+					"index.d.ts": `import settings from './settings.json' with { type: "json" };
+export = settings;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "matching wildcard ambient module with import attributes stays conservative",
+				files: map[string]string{
+					"settings.json": `{"url":"https://example.com"}`,
+					"override.d.ts": `declare module "*.json" with { type: "json" } {
+  export class url {}
+}
+`,
+					"index.d.ts": `/// <reference path="./override.d.ts" />
+import { url } from './settings.json' with { type: "json" };
+export = url;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := "/virtual-umd-json-attr"
+				virtualFiles := map[string]string{
+					root + "/tsconfig.json":                                 `{"compilerOptions":{"target":"esnext","module":"esnext","moduleResolution":"bundler","resolveJsonModule":true,"lib":["es5","dom"],"libReplacement":true,"types":[]},"files":["index.ts"]}`,
+					root + "/node_modules/@typescript/lib-dom/package.json": `{"name":"@typescript/lib-dom","version":"1.0.0","types":"index.d.ts"}`,
+					root + "/index.ts":                                      `type Toolkit = string;`,
+				}
+				for rel, content := range tc.files {
+					virtualFiles[root+"/node_modules/@typescript/lib-dom/"+rel] = content
+				}
+				fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles)
+				host := utils.CreateCompilerHost(root, fsys)
+				cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+				if err != nil {
+					t.Fatalf("CreateProgram: %v", err)
+				}
+				boundProg, err := lintprogram.NewFromBoundSources(cp, cp.SourceFiles())
+				if err != nil {
+					t.Fatalf("NewFromBoundSources: %v", err)
+				}
+				for _, prog := range []*lintprogram.Program{lintprogram.NewFromCompiler(cp), boundProg} {
+					globals := DefaultLibraryTypeGlobalsFor(prog)
+					if !globals.Configured() || globals.Has("Toolkit") != tc.wantType {
+						t.Fatalf("Toolkit: configured=%t has=%t, want (true, %t)", globals.Configured(), globals.Has("Toolkit"), tc.wantType)
+					}
+				}
+			})
 		}
 	})
 }

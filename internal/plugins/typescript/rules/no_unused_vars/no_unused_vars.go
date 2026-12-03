@@ -2,6 +2,7 @@ package no_unused_vars
 
 import (
 	_ "embed"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -666,9 +667,22 @@ func (r *importRemovals) add(binding *ast.Node) {
 		r.bindings = make(map[*ast.Node]struct{})
 		r.namedCounts = make(map[*ast.Node]int)
 	}
+	if _, exists := r.bindings[binding]; exists {
+		return
+	}
 	r.bindings[binding] = struct{}{}
 	if binding.Kind == ast.KindImportSpecifier {
 		r.namedCounts[binding.Parent]++
+	}
+}
+
+func (r *importRemovals) remove(binding *ast.Node) {
+	if _, exists := r.bindings[binding]; !exists {
+		return
+	}
+	delete(r.bindings, binding)
+	if binding.Kind == ast.KindImportSpecifier {
+		r.namedCounts[binding.Parent]--
 	}
 }
 
@@ -759,21 +773,68 @@ func rangeWithComma(file *ast.SourceFile, nodeRange core.TextRange, commaSearch 
 	return min(nodeRange.Pos(), comma.Start), max(nodeRange.End(), comma.End), true
 }
 
-// hasExpectErrorDirective reports whether a `@ts-expect-error` comment sits in
-// the leading trivia of node. Removing the code it targets would turn the
-// directive itself into an error (TS2578).
-func hasExpectErrorDirective(file *ast.SourceFile, node *ast.Node) bool {
-	if node == nil {
-		return false
+// commentDirectiveIndex lazily indexes a file's `@ts-expect-error` and
+// `@ts-ignore` directives so import autofix checks run in O(log D) per binding
+// and do zero work when fixes are disabled or not requested.
+type commentDirectiveIndex struct {
+	initialized      bool
+	lineStarts       []core.TextPos
+	directives       []ast.CommentDirective // sorted by Loc.Pos()
+	expectErrorLines []int                  // sorted unique target lines of @ts-expect-error
+}
+
+func (idx *commentDirectiveIndex) ensure(file *ast.SourceFile) {
+	if idx.initialized {
+		return
 	}
-	tokenStart := utils.TrimNodeTextRange(file, node).Pos()
-	for _, directive := range file.CommentDirectives {
-		if directive.Kind == ast.CommentDirectiveKindExpectError &&
-			directive.Loc.Pos() >= node.Pos() && directive.Loc.End() <= tokenStart {
-			return true
+	idx.initialized = true
+	if file == nil || len(file.CommentDirectives) == 0 {
+		return
+	}
+	idx.lineStarts = scanner.GetECMALineStarts(file)
+	idx.directives = slices.Clone(file.CommentDirectives)
+	slices.SortFunc(idx.directives, func(a, b ast.CommentDirective) int {
+		return a.Loc.Pos() - b.Loc.Pos()
+	})
+	text := file.Text()
+	for _, directive := range idx.directives {
+		if directive.Kind != ast.CommentDirectiveKindExpectError {
+			continue
+		}
+		directiveLine := scanner.ComputeLineOfPosition(idx.lineStarts, directive.Loc.Pos())
+		nextTokenPos := scanner.SkipTrivia(text, directive.Loc.End())
+		if nextTokenPos < len(text) {
+			if targetLine := scanner.ComputeLineOfPosition(idx.lineStarts, nextTokenPos); targetLine > directiveLine {
+				idx.expectErrorLines = append(idx.expectErrorLines, targetLine)
+			}
 		}
 	}
-	return false
+	slices.Sort(idx.expectErrorLines)
+	idx.expectErrorLines = slices.Compact(idx.expectErrorLines)
+}
+
+// overlapsRange reports whether deleting textRange would delete a
+// `@ts-expect-error` / `@ts-ignore` directive or alter a line protected by
+// `@ts-expect-error` (turning the directive into TS2578 or exposing the
+// suppressed error).
+func (idx *commentDirectiveIndex) overlapsRange(file *ast.SourceFile, textRange core.TextRange) bool {
+	if file == nil || len(file.CommentDirectives) == 0 || textRange.End() <= textRange.Pos() {
+		return false
+	}
+	idx.ensure(file)
+	pos, end := textRange.Pos(), textRange.End()
+	if i := sort.Search(len(idx.directives), func(i int) bool {
+		return idx.directives[i].Loc.End() > pos
+	}); i < len(idx.directives) && idx.directives[i].Loc.Pos() < end {
+		return true
+	}
+	if len(idx.expectErrorLines) == 0 {
+		return false
+	}
+	startLine := scanner.ComputeLineOfPosition(idx.lineStarts, pos)
+	endLine := scanner.ComputeLineOfPosition(idx.lineStarts, end-1)
+	i := sort.SearchInts(idx.expectErrorLines, startLine)
+	return i < len(idx.expectErrorLines) && idx.expectErrorLines[i] <= endLine
 }
 
 // removeNodeWithTrailingNewline mirrors typescript-eslint's helper: remove the
@@ -800,30 +861,80 @@ func reportUnusedImport(
 	reportNode *ast.Node,
 	binding *ast.Node,
 	message rule.RuleMessage,
-	autofix bool,
+	enableAutofix bool,
+	mayBeJSXFactory bool,
 	removals *importRemovals,
+	directives *commentDirectiveIndex,
 ) {
 	// Deferred builders execute synchronously when their artifact category is
 	// requested, so they observe the same incremental removals as the eager
-	// path.
-	if autofix {
-		ctx.ReportNodeWithDeferredFixes(reportNode, message, func() []rule.RuleFix {
-			fixes, _ := getImportRemoveFix(ctx, binding, removals)
-			return fixes
+	// path while skipping directive/fix work when only diagnostics are needed.
+	if !enableAutofix {
+		ctx.ReportNodeWithDeferredSuggestions(reportNode, message, func() []rule.RuleSuggestion {
+			if !mayBeJSXFactory {
+				removals.add(binding)
+			}
+			fixes, suggestionMessage := getImportRemoveFix(ctx, binding, removals)
+			if len(fixes) == 0 {
+				return nil
+			}
+			return []rule.RuleSuggestion{{
+				Message:  suggestionMessage,
+				FixesArr: fixes,
+			}}
 		})
 		return
 	}
 
-	ctx.ReportNodeWithDeferredSuggestions(reportNode, message, func() []rule.RuleSuggestion {
-		fixes, suggestionMessage := getImportRemoveFix(ctx, binding, removals)
-		if len(fixes) == 0 {
-			return nil
+	var (
+		computed   bool
+		withheld   bool
+		fixes      []rule.RuleFix
+		suggestMsg rule.RuleMessage
+	)
+	compute := func() {
+		if computed {
+			return
 		}
-		return []rule.RuleSuggestion{{
-			Message:  suggestionMessage,
-			FixesArr: fixes,
-		}}
-	})
+		computed = true
+		file := ctx.SourceFile
+		// Withhold the automatic removal, offering it as a suggestion, when an
+		// unseen tsconfig may name this value import as the JSX factory or when
+		// the binding or its removal range conflicts with a TypeScript comment
+		// directive. A withheld binding also stays out of other bindings'
+		// whole-declaration fixes.
+		withheld = mayBeJSXFactory || directives.overlapsRange(file, utils.TrimNodeTextRange(file, binding))
+		if !withheld {
+			removals.add(binding)
+		}
+		fixes, suggestMsg = getImportRemoveFix(ctx, binding, removals)
+		if !withheld && len(fixes) > 0 && directives.overlapsRange(file, fixes[0].Range) {
+			withheld = true
+			removals.remove(binding)
+		}
+	}
+
+	ctx.ReportNodeWithDeferredFixesAndSuggestions(
+		reportNode,
+		message,
+		func() []rule.RuleFix {
+			compute()
+			if withheld {
+				return nil
+			}
+			return fixes
+		},
+		func() []rule.RuleSuggestion {
+			compute()
+			if !withheld || len(fixes) == 0 {
+				return nil
+			}
+			return []rule.RuleSuggestion{{
+				Message:  suggestMsg,
+				FixesArr: fixes,
+			}}
+		},
+	)
 }
 
 func hasNonGlobalProgramScope(ctx rule.RuleContext) bool {
@@ -898,7 +1009,10 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	trackInlineGlobals := len(inlineGlobals) > 0
 
 	collected := collectFileVariables(ctx, manager, hasNonGlobalScope, inlineGlobals, trackInlineGlobals)
-	var removals importRemovals
+	var (
+		removals   importRemovals
+		directives commentDirectiveIndex
+	)
 
 	var (
 		libGlobalsLoaded bool
@@ -1040,25 +1154,17 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		msg := buildUnusedVarMessage(lv.name, assigned, additional)
 		if len(lv.defs) == 1 && def.Kind == scope.DefImport {
 			if importNode := importBindingNode(def); importNode != nil {
-				// Withhold the automatic removal, offering it as a suggestion,
-				// when an unseen tsconfig may name this value import as the JSX
-				// factory or a `@ts-expect-error` directive targets the import.
-				// A withheld binding also stays out of other bindings'
-				// whole-declaration fixes.
-				withhold := (collected.jsxFactoryUnknown &&
-					!ast.IsPartOfTypeOnlyImportOrExportDeclaration(importNode)) ||
-					hasExpectErrorDirective(ctx.SourceFile, importNode) ||
-					hasExpectErrorDirective(ctx.SourceFile, ast.FindAncestorKind(importNode, ast.KindImportDeclaration))
-				if !withhold {
-					removals.add(importNode)
-				}
+				mayBeJSXFactory := collected.jsxFactoryUnknown &&
+					!ast.IsPartOfTypeOnlyImportOrExportDeclaration(importNode)
 				reportUnusedImport(
 					ctx,
 					reportNode,
 					importNode,
 					msg,
-					opts.EnableAutofixRemoval.Imports && !withhold,
+					opts.EnableAutofixRemoval.Imports,
+					mayBeJSXFactory,
 					&removals,
+					&directives,
 				)
 				continue
 			}
