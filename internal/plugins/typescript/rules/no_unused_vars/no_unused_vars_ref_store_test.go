@@ -59,6 +59,14 @@ export const node = <div />;`,
   }
 }`,
 		},
+		// Constructor parameter properties are always marked used by upstream's
+		// UnusedVarsVisitor.TSParameterProperty, so preceding parameters are
+		// skipped under args: "after-used" without consulting `this.name`.
+		{
+			Code: `export class Example {
+  constructor(value: string, private readonly name: string) {}
+}`,
+		},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -83,10 +91,10 @@ consume(2);`,
 		},
 		{
 			Code: `export class Example {
-  constructor(value: string, private readonly name: string) {}
+  constructor(private readonly name: string, value: string) {}
 }`,
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unusedVar", Line: 2, Column: 15},
+				{MessageId: "unusedVar", Line: 2, Column: 46},
 			},
 		},
 		{

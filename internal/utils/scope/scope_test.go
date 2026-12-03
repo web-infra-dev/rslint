@@ -925,3 +925,252 @@ func TestResolvedIdentifierSkipsAnonymousMergedDefinitions(t *testing.T) {
 		t.Fatalf("resolved identifier = %#v, want the later named enum member", identifier)
 	}
 }
+
+func TestResolveValueAtRespectsEvaluationScopesAndParameterDefaults(t *testing.T) {
+	findProbe := func(t *testing.T, sf *ast.SourceFile) *ast.Node {
+		t.Helper()
+		var target *ast.Node
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindCallExpression &&
+				node.AsCallExpression().Expression.Kind == ast.KindIdentifier &&
+				node.AsCallExpression().Expression.Text() == "probe" {
+				target = node
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+		if target == nil {
+			t.Fatal("missing probe() call")
+		}
+		return target
+	}
+
+	for _, tc := range []struct {
+		name     string
+		code     string
+		lookup   string
+		wantKind DefKind
+		wantLine int
+	}{
+		{
+			name:     "parameter default skips body const",
+			code:     "import React from 'react';\nexport function render(view = probe()) {\n  const React = {};\n  return view;\n}\n",
+			lookup:   "React",
+			wantKind: DefImport,
+			wantLine: 1,
+		},
+		{
+			name:     "parameter default with same-named type parameter still skips body const",
+			code:     "import React from 'react';\nexport function render<React>(view = probe()) {\n  const React = {};\n  return view;\n}\n",
+			lookup:   "React",
+			wantKind: DefImport,
+			wantLine: 1,
+		},
+		{
+			name:     "nested arrow in parameter default skips body const",
+			code:     "import React from 'react';\nexport function render(make = () => probe()) {\n  const React = {};\n  return make();\n}\n",
+			lookup:   "React",
+			wantKind: DefImport,
+			wantLine: 1,
+		},
+		{
+			name:     "parameter shadows outer binding inside default",
+			code:     "import React from 'react';\nexport function render(React: any, view = probe()) {\n  return view;\n}\n",
+			lookup:   "React",
+			wantKind: DefParameter,
+			wantLine: 2,
+		},
+		{
+			name:     "named function expression shadows outer binding",
+			code:     "import React from 'react';\nexport const f = function React() { return probe(); };\n",
+			lookup:   "React",
+			wantKind: DefFnExprName,
+			wantLine: 2,
+		},
+		{
+			name:     "class decorator evaluates outside class scope",
+			code:     "import React from 'react';\nexport const C = @dec(probe()) class React {};\n",
+			lookup:   "React",
+			wantKind: DefImport,
+			wantLine: 1,
+		},
+		{
+			name:     "parameter decorator evaluates outside method scope",
+			code:     "import React from 'react';\nexport class C {\n  m(@dec(probe()) React: any) { return React; }\n}\n",
+			lookup:   "React",
+			wantKind: DefImport,
+			wantLine: 1,
+		},
+		{
+			name:     "switch discriminant evaluates outside switch block",
+			code:     "import React from 'react';\nexport function f() {\n  switch (probe()) {\n    case 0: const React = {}; break;\n  }\n}\n",
+			lookup:   "React",
+			wantKind: DefImport,
+			wantLine: 1,
+		},
+		{
+			name:     "type-only local binding does not shadow value lookup",
+			code:     "import React from 'react';\nexport function f() {\n  type React = {};\n  return probe();\n}\n",
+			lookup:   "React",
+			wantKind: DefImport,
+			wantLine: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := build(t, tc.code)
+			probe := findProbe(t, m.SourceFile)
+			decls := m.ResolveValueAt(probe, tc.lookup)
+			if len(decls) == 0 {
+				t.Fatalf("ResolveValueAt(%q) returned nil", tc.lookup)
+			}
+			if decls[0].Kind != tc.wantKind {
+				t.Fatalf("resolved kind = %v, want %v", decls[0].Kind, tc.wantKind)
+			}
+		})
+	}
+}
+
+func TestImplicitArgumentsBindingInOrdinaryFunctions(t *testing.T) {
+	t.Run("ordinary functions shadow outer arguments", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"function declaration", `var arguments = ['outer']; function count() { return arguments.length; }`},
+			{"function expression", `var arguments = ['outer']; const f = function() { return arguments.length; };`},
+			{"arrow inside ordinary function", `var arguments = ['outer']; function f() { return () => arguments.length; }`},
+			{"method", `var arguments = ['outer']; class C { m() { return arguments.length; } }`},
+			{"getter", `var arguments = ['outer']; const o = { get x() { return arguments.length; } };`},
+			{"setter", `var arguments = ['outer']; const o = { set x(v) { console.log(arguments); } };`},
+			{"constructor", `var arguments = ['outer']; class C { constructor() { console.log(arguments); } }`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m := buildWithReferences(t, tc.code)
+				ref := findReference(t, m, "arguments")
+				if len(ref.Declarations) != 0 {
+					t.Fatalf("expected implicit arguments to shadow outer declaration, got %#v", ref.Declarations)
+				}
+				if !ref.IsImplicitBinding() {
+					t.Fatal("expected ref.IsImplicitBinding() == true")
+				}
+			})
+		}
+	})
+
+	t.Run("lexical scopes without own arguments still resolve to outer variable", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"top-level arrow", `var arguments = ['outer']; const count = () => arguments.length;`},
+			{"class field initializer", `var arguments = ['outer']; class C { x = arguments; }`},
+			{"class static block", `var arguments = ['outer']; class C { static { console.log(arguments); } }`},
+			{"computed method key", `var arguments = ['outer']; class C { [arguments[0]]() {} }`},
+			{"type-space reference inside function", `type arguments = number; function f() { const x: arguments = 1; return x; }`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m := buildWithReferences(t, tc.code)
+				ref := findReference(t, m, "arguments")
+				if len(ref.Declarations) == 0 {
+					t.Fatal("expected reference to resolve to outer declaration")
+				}
+				if ref.IsImplicitBinding() {
+					t.Fatal("expected ref.IsImplicitBinding() == false")
+				}
+			})
+		}
+	})
+
+	t.Run("explicit local arguments declaration wins over implicit binding", func(t *testing.T) {
+		for _, code := range []string{
+			`function f(arguments) { return arguments; }`,
+			`function f() { var arguments = 1; return arguments; }`,
+		} {
+			m := buildWithReferences(t, code)
+			ref := findReference(t, m, "arguments")
+			if len(ref.Declarations) == 0 || ref.Declarations[0].Scope == m.Global {
+				t.Fatalf("expected explicit local binding in %q, got %#v", code, ref.Declarations)
+			}
+			if ref.IsImplicitBinding() {
+				t.Fatalf("expected IsImplicitBinding == false for explicit local binding in %q", code)
+			}
+		}
+	})
+}
+
+func TestCatchTypeAnnotationAndComputedEnumMemberReferences(t *testing.T) {
+	t.Run("catch clause type annotation resolves outer type alias", func(t *testing.T) {
+		m := buildWithReferences(t, `type MyUnknown = unknown; try {} catch (e: MyUnknown) { console.log(e); }`)
+		ref := findReference(t, m, "MyUnknown")
+		if len(ref.Declarations) == 0 || ref.Declarations[0].Kind != DefType {
+			t.Fatalf("expected MyUnknown to resolve to DefType, got %#v", ref.Declarations)
+		}
+	})
+
+	t.Run("computed enum member name resolves outer value", func(t *testing.T) {
+		m := buildWithReferences(t, "const s = 'a'; enum E { [`${s}`] = 1 }")
+		ref := findReference(t, m, "s")
+		if len(ref.Declarations) == 0 || ref.Declarations[0].Kind != DefVariable {
+			t.Fatalf("expected s to resolve to DefVariable, got %#v", ref.Declarations)
+		}
+	})
+
+	t.Run("parameter annotation skips body type alias when parameter shares name", func(t *testing.T) {
+		m := buildWithReferences(t, `type T = string; export function f(T: number, y: T) { type T = number; return [T, y]; }`)
+		var typeRef *Reference
+		for _, ref := range m.References {
+			if ref.Identifier.Text() == "T" && ref.IsTypeReference() {
+				typeRef = ref
+				break
+			}
+		}
+		if typeRef == nil || len(typeRef.Declarations) == 0 || typeRef.Declarations[0].Scope != m.Global {
+			t.Fatalf("expected y: T to resolve to outer global type T, got %#v", typeRef)
+		}
+	})
+
+	t.Run("EvaluationScope and ResolveValueFromScope respect lexical scope and header visibility", func(t *testing.T) {
+		findProbe := func(sf *ast.SourceFile) *ast.Node {
+			var found *ast.Node
+			var visit func(*ast.Node) bool
+			visit = func(n *ast.Node) bool {
+				if n.Kind == ast.KindStringLiteral && n.Text() == "probe" {
+					found = n
+					return true
+				}
+				return n.ForEachChild(visit)
+			}
+			sf.AsNode().ForEachChild(visit)
+			return found
+		}
+
+		m := build(t, `const React = 1; export function f(x = "probe") { const React = 2; return [x, React]; }`)
+		probe := findProbe(m.SourceFile)
+		evalScope := m.EvaluationScope(probe)
+		if evalScope == nil || evalScope.Kind != KindFunction {
+			t.Fatalf("expected KindFunction evaluation scope, got %#v", evalScope)
+		}
+		decls := m.ResolveValueFromScope(evalScope, probe.Pos(), "React")
+		if len(decls) == 0 || decls[0].Scope != m.Global {
+			t.Fatalf("expected param-default ResolveValueFromScope to resolve outer global React, got %#v", decls)
+		}
+
+		mCond := build(t, `type T<X> = X extends infer React ? React : "probe";`)
+		condProbe := findProbe(mCond.SourceFile)
+		if s := mCond.EvaluationScope(condProbe); s != nil && s.ByName["React"] != nil {
+			t.Fatalf("expected ConditionalType.FalseType EvaluationScope to skip infer scope, got %#v", s)
+		}
+
+		// `getScope` acquires a method signature's own scope for its computed
+		// key, but scope-manager evaluates that key in the enclosing scope.
+		mSig := build(t, `type Shape = { ["probe"]<React>(): void };`)
+		sigProbe := findProbe(mSig.SourceFile)
+		if s := mSig.Acquire(sigProbe); s == nil || s.ByName["React"] == nil {
+			t.Fatalf("expected Acquire on a computed signature key to return the signature scope, got %#v", s)
+		}
+		if s := mSig.EvaluationScope(sigProbe); s == nil || s.ByName["React"] != nil {
+			t.Fatalf("expected EvaluationScope on a computed signature key to skip the signature scope, got %#v", s)
+		}
+	})
+}

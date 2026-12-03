@@ -15,9 +15,9 @@ const cfg = (project, rule) => [
   },
 ];
 
-describe('lint api', async (t) => {
+describe('lint api', async () => {
   let cwd = path.resolve(import.meta.dirname, '../fixtures');
-  test('virtual file support', async (t) => {
+  test('virtual file support', async () => {
     let config = cfg(
       './tsconfig.virtual.json',
       '@typescript-eslint/no-unsafe-member-access',
@@ -38,7 +38,7 @@ describe('lint api', async (t) => {
 
     expect(diags).toMatchSnapshot();
   });
-  test('diag snapshot', async (t) => {
+  test('diag snapshot', async () => {
     let config = cfg(
       './tsconfig.json',
       '@typescript-eslint/no-unsafe-member-access',
@@ -72,10 +72,10 @@ describe('lint api', async (t) => {
   });
 });
 
-describe('lint fix:true', async (t) => {
+describe('lint fix:true', async () => {
   let cwd = path.resolve(import.meta.dirname, '../fixtures');
 
-  test('fix:true returns fixed output in-band', async (t) => {
+  test('fix:true returns fixed output in-band', async () => {
     let config = cfg(
       './tsconfig.virtual.json',
       '@typescript-eslint/array-type',
@@ -113,11 +113,11 @@ describe('lint fix:true', async (t) => {
   });
 });
 
-describe('encoded source files', async (t) => {
+describe('encoded source files', async () => {
   let cwd = path.resolve(import.meta.dirname, '../fixtures');
   let virtual_entry = path.resolve(cwd, 'src/virtual.ts');
   const fileContent = `let x: string = "hello";const y = x as string;`;
-  test('encoded source files', async (t) => {
+  test('encoded source files', async () => {
     const diags = await lint({
       config: cfg(
         './tsconfig.virtual.json',

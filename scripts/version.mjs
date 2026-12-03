@@ -49,7 +49,7 @@ async function bumpVersion(version, type, mode = 'timestamp') {
           // Get short commit hash
           const commitHash = await $`git rev-parse --short HEAD`;
           identifier = commitHash.stdout.trim();
-        } catch (error) {
+        } catch {
           console.warn(
             chalk.yellow('⚠️  Failed to get commit hash, using timestamp'),
           );

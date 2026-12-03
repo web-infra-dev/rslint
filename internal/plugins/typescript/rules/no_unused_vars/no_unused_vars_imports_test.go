@@ -447,7 +447,7 @@ func noUnusedVarsConfiguredRules(options []any) func(*ast.SourceFile) []rule.Con
 		return []rule.ConfiguredRule{{
 			Name:             NoUnusedVarsRule.Name,
 			Severity:         rule.SeverityError,
-			RequiresTypeInfo: true,
+			RequiresTypeInfo: NoUnusedVarsRule.RequiresTypeInfo,
 			Run: func(ctx rule.RuleContext) rule.RuleListeners {
 				return NoUnusedVarsRule.Run(ctx, options)
 			},

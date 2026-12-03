@@ -881,8 +881,12 @@ func (b *builder) visitFunctionLike(node *ast.Node, outer *Scope) {
 	}
 
 	fnScope := b.push(KindFunction, node, fnExprScope)
-	b.addTypeParameters(node, fnScope)
+	// Define value parameters before type parameters, matching
+	// @typescript-eslint/scope-manager so a parameter sharing a name with a
+	// generic type parameter (`function f<T>(a, T)`) keeps DefParameter first
+	// and preserves parameter order.
 	b.addParameters(node, fnScope, true)
+	b.addTypeParameters(node, fnScope)
 	if retType := node.Type(); retType != nil {
 		b.visitExpression(retType, fnScope)
 	}
@@ -1047,6 +1051,10 @@ func (b *builder) visitEnum(node *ast.Node, outer *Scope) {
 				IsValueBinding: true,
 				Anonymous:      name.Kind != ast.KindIdentifier,
 			})
+		} else if name.Kind == ast.KindComputedPropertyName {
+			if cpn := name.AsComputedPropertyName(); cpn != nil && cpn.Expression != nil {
+				b.visitExpression(cpn.Expression, enumScope)
+			}
 		}
 		if em.Initializer != nil {
 			b.visitExpression(em.Initializer, enumScope)
@@ -1216,9 +1224,13 @@ func (b *builder) visitCatch(node *ast.Node, outer *Scope) {
 					IsValueBinding: true,
 				})
 			})
-			// Destructuring defaults (`catch ({ message = x })`) are evaluated
-			// in the catch scope.
+			// Destructuring defaults (`catch ({ message = x })`) and type
+			// annotations (`catch (e: MyUnknown)`) are evaluated in the catch
+			// scope.
 			b.visitBindingPattern(vd.Name(), catchScope)
+			if vd.Type != nil {
+				b.visitExpression(vd.Type, catchScope)
+			}
 		}
 	}
 	if cc.Block != nil && cc.Block.Kind == ast.KindBlock {

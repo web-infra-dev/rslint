@@ -1671,6 +1671,11 @@ func TestAllRules_SilentOnNilTypeCheckerImpliesRequiresTypeInfo(t *testing.T) {
 			fileName: "no-use-before-define.ts",
 			source:   `useBefore(); function useBefore() {}`,
 		},
+		{
+			ruleKey:  "@typescript-eslint/no-unused-vars",
+			fileName: "no-unused-vars.ts",
+			source:   `const unused = 1;`,
+		},
 	}
 
 	for _, tc := range cases {

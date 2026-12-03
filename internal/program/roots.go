@@ -58,6 +58,7 @@ type parsedBackend struct {
 	metadataByPath             map[tspath.Path]ast.SourceFileMetaData
 	sourcesByPath              map[tspath.Path]*ast.SourceFile
 	knownRootPaths             map[tspath.Path]string
+	defaultLibPaths            map[tspath.Path]struct{}
 	resolvedModules            map[tspath.Path]module.ModeAwareCache[*module.ResolvedModule]
 	syntacticDiagnosticsByPath map[tspath.Path][]*ast.Diagnostic
 }
@@ -247,6 +248,12 @@ func NewFromBoundSources(
 		}
 		if typeScript.GetSourceFile(file.FileName()) != file {
 			return nil, fmt.Errorf("program: source services do not own source %q", file.FileName())
+		}
+		if typeScript.IsSourceFileDefaultLibrary(file.Path()) {
+			if backend.defaultLibPaths == nil {
+				backend.defaultLibPaths = make(map[tspath.Path]struct{})
+			}
+			backend.defaultLibPaths[file.Path()] = struct{}{}
 		}
 		metadata := backend.sourceFileMetaData(file.FileName())
 		backend.install(

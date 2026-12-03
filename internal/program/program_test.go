@@ -1420,6 +1420,38 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 	})
 }
 
+func TestNewFromBoundSourcesPreservesDefaultLibraryFlag(t *testing.T) {
+	baseFS := bundled.WrapFS(osvfs.FS())
+	virtualFiles := map[string]string{
+		"/virtual-es2015/tsconfig.json": `{"compilerOptions":{"target":"es2015","lib":["es2015"],"types":[]},"files":["index.ts"]}`,
+		"/virtual-es2015/index.ts":      `interface Array<T> { custom(): T }`,
+	}
+	fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+	host := utils.CreateCompilerHost("/virtual-es2015", fsys)
+	cp, err := utils.CreateProgram(true, fsys, "/virtual-es2015", "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	boundProg, err := lintprogram.NewFromBoundSources(cp, cp.SourceFiles())
+	if err != nil {
+		t.Fatalf("NewFromBoundSources: %v", err)
+	}
+	defaultLibCount := 0
+	for _, sf := range cp.SourceFiles() {
+		want := cp.IsSourceFileDefaultLibrary(sf.Path())
+		got := boundProg.IsSourceFileDefaultLibrary(sf)
+		if got != want {
+			t.Fatalf("boundProg.IsSourceFileDefaultLibrary(%q) = %t, want %t", sf.FileName(), got, want)
+		}
+		if want {
+			defaultLibCount++
+		}
+	}
+	if defaultLibCount == 0 {
+		t.Fatal("expected at least one default library source file in es2015 program")
+	}
+}
+
 func BenchmarkNonDefaultLibrarySourceFileCount(b *testing.B) {
 	cp := buildDeclarationHeavyCompilerProgram(b, 1400)
 

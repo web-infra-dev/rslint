@@ -1694,4 +1694,83 @@ describe('Files-driven lint: tsconfig include + global ignore overlap', () => {
   });
 });
 
+describe('Files-driven lint: @typescript-eslint/no-unused-vars without type information', () => {
+  test('reports unused variables with parserOptions.project = false and no tsconfig', async () => {
+    const { diagnostics, cleanup } = await lintJsonline({
+      'rslint.config.mjs': `export default [
+        {
+          files: ['**/*.ts', '**/*.tsx'],
+          plugins: ['@typescript-eslint'],
+          languageOptions: {
+            parserOptions: {
+              project: false,
+            },
+          },
+          rules: {
+            '@typescript-eslint/no-unused-vars': 'error',
+          },
+        },
+      ];`,
+      'src/index.ts': `const unused = 1;\nexport const used = 2;\n`,
+      'src/App.tsx': `import React from 'react';\nconst unusedJsx = 1;\nexport const App = () => <div />;\n`,
+    });
+    try {
+      const indexDiags = diagsAt(diagnostics, 'src/index.ts');
+      expect(rules(indexDiags)).toEqual(['@typescript-eslint/no-unused-vars']);
+      expect((indexDiags[0] as any).message).toBe(
+        "'unused' is assigned a value but never used.",
+      );
+
+      const appDiags = diagsAt(diagnostics, 'src/App.tsx');
+      expect(rules(appDiags)).toEqual(['@typescript-eslint/no-unused-vars']);
+      expect((appDiags[0] as any).message).toBe(
+        "'unusedJsx' is assigned a value but never used.",
+      );
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('runs @typescript-eslint/no-unused-vars on gap files excluded from tsconfig', async () => {
+    const { diagnostics, cleanup } = await lintJsonline({
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { target: 'ES2020', module: 'ESNext', strict: true },
+        include: ['src/**/*.ts'],
+      }),
+      'rslint.config.mjs': `export default [
+        {
+          files: ['**/*.ts'],
+          plugins: ['@typescript-eslint'],
+          languageOptions: {
+            parserOptions: {
+              projectService: false,
+              project: ['./tsconfig.json'],
+            },
+          },
+          rules: {
+            '@typescript-eslint/no-unused-vars': 'error',
+            '@typescript-eslint/no-unsafe-member-access': 'error',
+          },
+        },
+      ];`,
+      'src/index.ts': `const unusedInTsconfig = 1;\nlet a: any = 1;\na.b = 2;\n`,
+      'scripts/gap.ts': `const unusedInGap = 1;\nlet x: any = 1;\nx.y = 2;\n`,
+    });
+    try {
+      const srcRules = rules(diagsAt(diagnostics, 'src/index.ts'));
+      expect(srcRules).toContain('@typescript-eslint/no-unused-vars');
+      expect(srcRules).toContain('@typescript-eslint/no-unsafe-member-access');
+
+      const gapDiags = diagsAt(diagnostics, 'scripts/gap.ts');
+      const gapRules = rules(gapDiags);
+      expect(gapRules).toEqual(['@typescript-eslint/no-unused-vars']);
+      expect((gapDiags[0] as any).message).toBe(
+        "'unusedInGap' is assigned a value but never used.",
+      );
+    } finally {
+      await cleanup();
+    }
+  });
+});
+
 // Monorepo multi-config + tsconfig matrix tests are in files-driven-monorepo.test.ts

@@ -816,7 +816,13 @@ func (s *parsedBackend) sourceFileMetadata(file *ast.SourceFile) ast.SourceFileM
 func (s *parsedBackend) syntacticDiagnostics(_ context.Context, file *ast.SourceFile) []*ast.Diagnostic {
 	return s.syntacticDiagnosticsByPath[file.Path()]
 }
-func (s *parsedBackend) isSourceFileDefaultLibrary(*ast.SourceFile) bool      { return false }
+func (s *parsedBackend) isSourceFileDefaultLibrary(file *ast.SourceFile) bool {
+	if file == nil || len(s.defaultLibPaths) == 0 {
+		return false
+	}
+	_, ok := s.defaultLibPaths[file.Path()]
+	return ok
+}
 func (s *parsedBackend) isSourceFileFromExternalLibrary(*ast.SourceFile) bool { return false }
 func (s *parsedBackend) contentMapperExtensions() []string                    { return nil }
 func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string {

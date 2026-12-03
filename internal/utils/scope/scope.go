@@ -35,9 +35,9 @@ const (
 	DefTypeParameter                 // Generic type parameter
 )
 
-// declaresValue reports whether the binding exists in value space — whether an
+// DeclaresValue reports whether the binding exists in value space — whether an
 // expression can read it. Mirrors eslint-scope's `Definition#isVariableDefinition`.
-func (k DefKind) declaresValue() bool {
+func (k DefKind) DeclaresValue() bool {
 	switch k {
 	case DefType, DefTypeParameter:
 		return false
@@ -121,7 +121,6 @@ func newScope(kind Kind, block *ast.Node, parent *Scope) *Scope {
 		Kind:   kind,
 		Block:  block,
 		Parent: parent,
-		ByName: map[string][]*Variable{},
 	}
 }
 
@@ -129,6 +128,9 @@ func newScope(kind Kind, block *ast.Node, parent *Scope) *Scope {
 func (s *Scope) Add(v *Variable) {
 	v.Scope = s
 	s.Vars = append(s.Vars, v)
+	if s.ByName == nil {
+		s.ByName = make(map[string][]*Variable)
+	}
 	s.ByName[v.Name] = append(s.ByName[v.Name], v)
 }
 
@@ -171,6 +173,10 @@ type Reference struct {
 	// isTypeReference is true when the identifier can name a type — every type
 	// position, plus `export { x }`, which exports whichever space `x` lives in.
 	isTypeReference bool
+	// implicitBinding is true when this reference bound to a runtime function's
+	// implicit `arguments` object rather than an explicit declaration or outer
+	// global.
+	implicitBinding bool
 }
 
 // Resolved returns the first declaration of the binding this reference
@@ -211,6 +217,14 @@ func (r *Reference) IsValueReference() bool {
 // Value and type references are independent: a reference may be both.
 func (r *Reference) IsTypeReference() bool {
 	return r != nil && r.isTypeReference
+}
+
+// IsImplicitBinding reports whether the reference bound to a non-arrow
+// function's implicit `arguments` object. Such references have nil
+// Declarations because no AST node declares `arguments`, but they do not
+// escape to outer variables or globals.
+func (r *Reference) IsImplicitBinding() bool {
+	return r != nil && r.implicitBinding
 }
 
 // Options selects optional analysis passes.
@@ -265,51 +279,85 @@ func Build(sf *ast.SourceFile, opts Options) *Manager {
 // declares its name in a way the reference can bind to.
 func (m *Manager) resolveReferences() {
 	for _, ref := range m.References {
-		name := ref.Identifier.Text()
-		for current := ref.From; current != nil; current = current.Parent {
+		ref.Declarations, ref.implicitBinding = m.resolveName(
+			ref.From,
+			ref.Identifier.Pos(),
+			ref.Identifier.Text(),
+			ref.isValueReference,
+			ref.isTypeReference,
+		)
+	}
+}
+
+// ResolveValueAt resolves a synthetic value-space lookup of `name` evaluated
+// at `node` (for example an implicit JSX factory reference), applying the same
+// lexical scoping, parameter-default, and implicit `arguments` rules as real
+// identifier references.
+func (m *Manager) ResolveValueAt(node *ast.Node, name string) []*Variable {
+	if m == nil || node == nil || name == "" {
+		return nil
+	}
+	return m.ResolveValueFromScope(m.EvaluationScope(node), node.Pos(), name)
+}
+
+// ResolveValueFromScope resolves a synthetic value-space lookup of `name` at
+// source position `pos` starting from lexical scope `start`, applying the same
+// function-header visibility and implicit `arguments` rules as real references.
+func (m *Manager) ResolveValueFromScope(start *Scope, pos int, name string) []*Variable {
+	if m == nil || start == nil || name == "" {
+		return nil
+	}
+	decls, _ := m.resolveName(start, pos, name, true, false)
+	return decls
+}
+
+func (m *Manager) resolveName(start *Scope, pos int, name string, isValue, isType bool) ([]*Variable, bool) {
+	for current := start; current != nil; current = current.Parent {
+		if current.ByName != nil {
 			declarations := current.ByName[name]
-			if len(declarations) == 0 || !current.binds(ref, declarations) {
-				continue
+			if len(declarations) > 0 && current.bindsAt(pos, isValue, isType, declarations) {
+				return declarations, false
 			}
-			ref.Declarations = declarations
-			break
+		}
+		if isValue && name == "arguments" && current.hasImplicitArguments() {
+			return nil, true
 		}
 	}
+	return nil, false
 }
 
-// binds reports whether `declarations` — every declaration of the reference's
-// name in this scope — can resolve `ref`. When it can't, the reference carries
+// hasImplicitArguments reports whether `s` is an ordinary (non-arrow) runtime
+// function that provides its own `arguments` binding. Arrow functions,
+// bodyless signatures, class field initializers, and static blocks inherit
+// `arguments` lexically instead.
+func (s *Scope) hasImplicitArguments() bool {
+	return s.Kind == KindFunction &&
+		s.Block != nil &&
+		s.Block.Kind != ast.KindArrowFunction &&
+		s.Block.Body() != nil
+}
+
+// bindsAt reports whether `declarations` — every declaration of a name in this
+// scope — can resolve a reference at `pos`. When it can't, resolution carries
 // on to the enclosing scope, as eslint-scope's `delegateToUpperScope` does.
-func (s *Scope) binds(ref *Reference, declarations []*Variable) bool {
-	if !s.bindsBeforeBody(ref, declarations) {
-		return false
-	}
-	// A name lives in value space, type space, or both: `type X` never answers
-	// an expression's read of `X`, and `const X` never answers a type
-	// annotation naming `X`.
-	for _, declaration := range declarations {
-		if (ref.isValueReference && declaration.Kind.declaresValue()) ||
-			(ref.isTypeReference && declaration.Kind.declaresType()) {
-			return true
+//
+// In a function header (parameter defaults, annotations, or return types before
+// the body starts), declarations inside the function body are not yet visible
+// (`function f(a = x) { const x = 2; }` reads outer `x`). Both visibility at
+// `pos` and value/type space compatibility must hold for the same declaration.
+func (s *Scope) bindsAt(pos int, isValue, isType bool, declarations []*Variable) bool {
+	bodyPos := -1
+	if s.Kind == KindFunction && s.Block != nil {
+		if body := s.Block.Body(); body != nil && pos < body.Pos() {
+			bodyPos = body.Pos()
 		}
 	}
-	return false
-}
-
-// bindsBeforeBody reports whether a reference in a parameter default can see
-// these declarations. A default is evaluated before the function body's
-// lexical environment exists, so `function f(a = x) { const x = 2; }` reads the
-// outer `x` — eslint-scope's `FunctionScope#isValidResolution`.
-func (s *Scope) bindsBeforeBody(ref *Reference, declarations []*Variable) bool {
-	if s.Kind != KindFunction || s.Block == nil {
-		return true
-	}
-	body := s.Block.Body()
-	if body == nil || ref.Identifier.Pos() >= body.Pos() {
-		return true
-	}
 	for _, declaration := range declarations {
-		if declaration.ID.Pos() < body.Pos() {
+		if bodyPos >= 0 && (declaration.ID == nil || declaration.ID.Pos() >= bodyPos) {
+			continue
+		}
+		if (isValue && declaration.Kind.DeclaresValue()) ||
+			(isType && declaration.Kind.declaresType()) {
 			return true
 		}
 	}
