@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 )
 
@@ -80,4 +81,14 @@ func (options *PreparedOptions) Resolve(p *program.Program, name, containingFile
 		return Result{}
 	}
 	return resolveWithOptions(p, name, containingFile, options.options, options.key)
+}
+
+// ResolveWithFS runs the same resolution semantics against a custom filesystem
+// view without reading or populating the generation cache.
+func (options *PreparedOptions) ResolveWithFS(p *program.Program, fsys vfs.FS, name, containingFile string) Result {
+	if options == nil || p == nil || fsys == nil {
+		return Result{}
+	}
+	resolver := nodeResolver{program: p, fs: fsys, fileName: containingFile, options: defaultOptions(options.options)}
+	return resolver.resolve(name)
 }

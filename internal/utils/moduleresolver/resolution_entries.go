@@ -68,7 +68,7 @@ func (resolver *nodeResolver) aliasField(request, directory string, file bool) (
 		}
 		absolute := tspath.ResolvePath(directory, request)
 		inner = tspath.GetRelativePathFromDirectory(pkg.Directory(), absolute, tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: resolver.program.FS().UseCaseSensitiveFileNames(),
+			UseCaseSensitiveFileNames: resolver.filesystem().UseCaseSensitiveFileNames(),
 		})
 		if file {
 			inner = "./" + inner

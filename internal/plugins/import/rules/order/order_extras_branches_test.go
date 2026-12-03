@@ -5,17 +5,20 @@
 package order_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
@@ -1073,4 +1076,983 @@ func TestOrderResolver(t *testing.T) {
 			},
 		)
 	})
+}
+
+func TestOrderSelfReferenceSymlink(t *testing.T) {
+	archive := txtarfs.MustParseFile(t, "testdata/self_reference.txtar")
+	options := map[string]any{
+		"groups":           []any{"builtin", "external", []any{"internal", "parent", "sibling", "index"}, "unknown"},
+		"newlines-between": "always",
+	}
+	tsResolver := map[string]any{"import/resolver": map[string]any{"typescript": map[string]any{}}}
+	nodeResolver := map[string]any{"import/resolver": "node"}
+
+	for _, tc := range []struct {
+		name      string
+		linkDir   string
+		linkName  string
+		targetRel string
+	}{
+		{
+			name:      "package local self-link",
+			linkDir:   filepath.Join("packages", "self", "node_modules", "@repro"),
+			linkName:  "self",
+			targetRel: filepath.Join("..", ".."),
+		},
+		{
+			name:      "workspace root self-link",
+			linkDir:   filepath.Join("node_modules", "@repro"),
+			linkName:  "self",
+			targetRel: filepath.Join("..", "..", "packages", "self"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := archive.Materialize(t, "")
+			linkParent := filepath.Join(root, tc.linkDir)
+			if err := os.MkdirAll(linkParent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(tc.targetRel, filepath.Join(linkParent, tc.linkName)); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			directory := tspath.NormalizePath(filepath.Join(root, "packages", "self"))
+			const fileName = "src/main.ts"
+			const validCode = "import { dep } from 'external-dep';\n\nimport { value } from '@repro/self';\nimport { esmValue } from '@repro/self/esm';\nimport icon from '@repro/self/icon.svg';\n\nexport const result = { dep, value, esmValue, icon };\n"
+			const invalidCode = "import { dep } from 'external-dep';\nimport { value } from '@repro/self';\nimport { esmValue } from '@repro/self/esm';\nimport icon from '@repro/self/icon.svg';\n\nexport const result = { dep, value, esmValue, icon };\n"
+			const nodePreservedCode = "import { dep } from 'external-dep';\nimport { value } from '@repro/self';\n\nexport const result = { dep, value };\n"
+			wantErr := []rule_tester.InvalidTestCaseError{{
+				MessageId: "groupNewline",
+				Message:   "There should be at least one empty line between import groups",
+				Line:      1, Column: 1,
+			}}
+
+			rule_tester.RunRuleTester(
+				rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+				"tsconfig.json",
+				t,
+				&order.OrderRule,
+				[]rule_tester.ValidTestCase{
+					{FileName: fileName, Code: validCode, Options: options},
+					{FileName: fileName, Code: validCode, Options: options, Settings: tsResolver},
+					// The built-in node resolver preserves symlink paths by default,
+					// keeping node_modules/@repro/self/src/index.js external.
+					{FileName: fileName, Code: nodePreservedCode, Options: options, Settings: nodeResolver},
+				},
+				[]rule_tester.InvalidTestCase{
+					{FileName: fileName, Code: invalidCode, Options: options, Output: []string{validCode}, Errors: wantErr},
+					{FileName: fileName, Code: invalidCode, Options: options, Settings: tsResolver, Output: []string{validCode}, Errors: wantErr},
+				},
+			)
+		})
+	}
+
+	// Workspace-root files importing nested node_modules installations or
+	// workspace symlinks whose declarations live elsewhere in the workspace
+	// (shared dist/ or @types/*) must remain external.
+	t.Run("workspace root external layouts", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		for _, dir := range []string{
+			filepath.Join("node_modules", "@types"),
+			filepath.Join("src", "node_modules"),
+		} {
+			if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, entry := range []struct{ target, link string }{
+			{target: filepath.Join("..", "packages", "lib"), link: filepath.Join("node_modules", "lib")},
+			{target: filepath.Join("..", "packages", "typed-lib"), link: filepath.Join("node_modules", "typed-lib")},
+			{target: filepath.Join("..", "..", "packages", "types-typed-lib"), link: filepath.Join("node_modules", "@types", "typed-lib")},
+			{target: filepath.Join("..", "..", "packages", "nested-pkg"), link: filepath.Join("src", "node_modules", "nested-linked")},
+		} {
+			if err := os.Symlink(entry.target, filepath.Join(root, entry.link)); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+		}
+		directory := tspath.NormalizePath(root)
+		const code = "import { dep } from 'external-dep';\n" +
+			"import { distLib } from 'lib';\n" +
+			"import { typedLib } from 'typed-lib';\n" +
+			"import { nestedReal } from 'nested-real';\n" +
+			"import { nestedLinked } from 'nested-linked';\n\n" +
+			"export const result = { dep, distLib, typedLib, nestedReal, nestedLinked };\n"
+		rule_tester.RunRuleTester(
+			rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+			"tsconfig.json",
+			t,
+			&order.OrderRule,
+			[]rule_tester.ValidTestCase{
+				{FileName: "src/main.ts", Code: code, Options: options},
+				{FileName: "src/main.ts", Code: code, Options: options, Settings: tsResolver},
+			},
+			nil,
+		)
+	})
+
+	// Unused nested node_modules directories under src/ must not turn a local
+	// exports self-reference or sibling tsconfig paths alias into external.
+	t.Run("unused nested node_modules stays internal", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		directory := tspath.NormalizePath(filepath.Join(root, "packages", "app"))
+		wantErr := []rule_tester.InvalidTestCaseError{{
+			MessageId: "groupNewline",
+			Message:   "There should be at least one empty line between import groups",
+			Line:      1, Column: 1,
+		}}
+		const validSelf = "import { dep } from 'external-dep';\n\nimport { appValue } from 'app';\n\nexport const result = { dep, appValue };\n"
+		const invalidSelf = "import { dep } from 'external-dep';\nimport { appValue } from 'app';\n\nexport const result = { dep, appValue };\n"
+		const validAlias = "import { dep } from 'external-dep';\n\nimport { shared } from 'shared';\n\nexport const result = { dep, shared };\n"
+		const invalidAlias = "import { dep } from 'external-dep';\nimport { shared } from 'shared';\n\nexport const result = { dep, shared };\n"
+		rule_tester.RunRuleTester(
+			rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+			"tsconfig.json",
+			t,
+			&order.OrderRule,
+			[]rule_tester.ValidTestCase{
+				{FileName: "src/main.ts", Code: validSelf, Options: options},
+				{FileName: "src/main.ts", Code: validAlias, Options: options},
+			},
+			[]rule_tester.InvalidTestCase{
+				{FileName: "src/main.ts", Code: invalidSelf, Options: options, Output: []string{validSelf}, Errors: wantErr},
+				{FileName: "src/main.ts", Code: invalidAlias, Options: options, Output: []string{validAlias}, Errors: wantErr},
+			},
+		)
+	})
+
+	// A local self-link without an exports map must not hide an outer external
+	// package that supplies a subpath (lib/extra), while the package root (lib)
+	// resolved inside the importing package stays internal.
+	t.Run("self-link falls through to outer subpath package", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		localNodeModules := filepath.Join(root, "packages", "fallback", "node_modules")
+		if err := os.MkdirAll(localNodeModules, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range []struct{ target, link string }{
+			{target: "..", link: filepath.Join("packages", "fallback", "node_modules", "lib")},
+			{target: filepath.Join("..", "packages", "lib"), link: filepath.Join("node_modules", "lib")},
+		} {
+			if err := os.Symlink(entry.target, filepath.Join(root, entry.link)); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+		}
+		directory := tspath.NormalizePath(filepath.Join(root, "packages", "fallback"))
+		nodeNoPreserve := map[string]any{"import/resolver": map[string]any{"node": map[string]any{"preserveSymlinks": false}}}
+		wantErr := []rule_tester.InvalidTestCaseError{{
+			MessageId: "groupNewline",
+			Message:   "There should be at least one empty line between import groups",
+			Line:      2, Column: 1,
+		}}
+		const validCode = "import { dep } from 'external-dep';\nimport { extra } from 'lib/extra';\n\nimport { localLib } from 'lib';\n\nexport const result = { dep, extra, localLib };\n"
+		const invalidCode = "import { dep } from 'external-dep';\nimport { extra } from 'lib/extra';\nimport { localLib } from 'lib';\n\nexport const result = { dep, extra, localLib };\n"
+		const validSubpathOnly = "import { dep } from 'external-dep';\nimport { extra } from 'lib/extra';\n\nexport const result = { dep, extra };\n"
+		rule_tester.RunRuleTester(
+			rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+			"tsconfig.json",
+			t,
+			&order.OrderRule,
+			[]rule_tester.ValidTestCase{
+				{FileName: "src/main.ts", Code: validCode, Options: options},
+				{FileName: "src/main.ts", Code: validSubpathOnly, Options: options, Settings: nodeNoPreserve},
+			},
+			[]rule_tester.InvalidTestCase{
+				{FileName: "src/main.ts", Code: invalidCode, Options: options, Output: []string{validCode}, Errors: wantErr},
+			},
+		)
+	})
+
+	// A package-root self-link without an exports map must not hide a nearer
+	// dependency installed under src/node_modules (either a separate copy or a
+	// symlink to a sibling workspace).
+	for _, shadowKind := range []string{"copy", "sibling symlink"} {
+		t.Run("package-root self-link shadowed by src/node_modules "+shadowKind, func(t *testing.T) {
+			root := archive.Materialize(t, "")
+			pkgRoot := filepath.Join(root, "packages", "src-shadow")
+			if err := os.MkdirAll(filepath.Join(pkgRoot, "node_modules"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("..", filepath.Join(pkgRoot, "node_modules", "lib")); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			srcNodeModules := filepath.Join(pkgRoot, "src", "node_modules")
+			if err := os.MkdirAll(srcNodeModules, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if shadowKind == "copy" {
+				copyDir := filepath.Join(srcNodeModules, "lib")
+				if err := os.MkdirAll(copyDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				for name, content := range map[string]string{
+					"package.json": `{"name": "lib", "main": "./index.js", "types": "./index.ts"}`,
+					"index.ts":     "export const copiedLib = 1;\n",
+					"index.js":     "export const copiedLib = 1;\n",
+				} {
+					if err := os.WriteFile(filepath.Join(copyDir, name), []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				if err := os.Symlink(filepath.Join("..", "..", "..", "sibling-lib"), filepath.Join(srcNodeModules, "lib")); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skipf("symlink unavailable: %v", err)
+					}
+					t.Fatal(err)
+				}
+			}
+			directory := tspath.NormalizePath(pkgRoot)
+			nodeNoPreserve := map[string]any{"import/resolver": map[string]any{"node": map[string]any{"preserveSymlinks": false}}}
+			const validCode = "import { dep } from 'external-dep';\nimport * as lib from 'lib';\n\nimport { local } from './local';\n\nexport const result = { dep, lib, local };\n"
+			const invalidExtraBlank = "import { dep } from 'external-dep';\n\nimport * as lib from 'lib';\n\nimport { local } from './local';\n\nexport const result = { dep, lib, local };\n"
+			wantNoBlankErr := []rule_tester.InvalidTestCaseError{{
+				MessageId: "withinGroupNewline",
+				Message:   "There should be no empty line within import group",
+				Line:      1, Column: 1,
+			}}
+			rule_tester.RunRuleTester(
+				rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+				"tsconfig.json",
+				t,
+				&order.OrderRule,
+				[]rule_tester.ValidTestCase{
+					{FileName: "src/input.ts", Code: validCode, Options: options},
+					{FileName: "src/input.ts", Code: validCode, Options: options, Settings: tsResolver},
+					{FileName: "src/input.ts", Code: validCode, Options: options, Settings: nodeResolver},
+					{FileName: "src/input.ts", Code: validCode, Options: options, Settings: nodeNoPreserve},
+				},
+				[]rule_tester.InvalidTestCase{
+					{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Output: []string{validCode}, Errors: wantNoBlankErr},
+					{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: nodeNoPreserve, Output: []string{validCode}, Errors: wantNoBlankErr},
+				},
+			)
+		})
+	}
+
+	// A fallback subpath supplied by an outer workspace link whose target is a
+	// nested workspace under the importing package must classify as external,
+	// while the root import resolved in the importing package stays internal.
+	t.Run("self-link falls through to nested workspace subpath", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		pkgRoot := filepath.Join(root, "packages", "nested-fallback")
+		if err := os.MkdirAll(filepath.Join(pkgRoot, "node_modules"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range []struct{ target, link string }{
+			{target: "..", link: filepath.Join("packages", "nested-fallback", "node_modules", "lib")},
+			{target: filepath.Join("..", "packages", "nested-fallback", "packages", "compat"), link: filepath.Join("node_modules", "lib")},
+		} {
+			if err := os.Symlink(entry.target, filepath.Join(root, entry.link)); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+		}
+		directory := tspath.NormalizePath(pkgRoot)
+		nodeNoPreserve := map[string]any{"import/resolver": map[string]any{"node": map[string]any{"preserveSymlinks": false}}}
+		const validCode = "import { dep } from 'external-dep';\nimport { compatExtra } from 'lib/extra';\n\nimport { localLib } from 'lib';\n\nexport const result = { dep, compatExtra, localLib };\n"
+		const invalidMissingBlank = "import { dep } from 'external-dep';\nimport { compatExtra } from 'lib/extra';\nimport { localLib } from 'lib';\n\nexport const result = { dep, compatExtra, localLib };\n"
+		const invalidExtraBlank = "import { dep } from 'external-dep';\n\nimport { compatExtra } from 'lib/extra';\n\nimport { localLib } from 'lib';\n\nexport const result = { dep, compatExtra, localLib };\n"
+		wantMissingBlankErr := []rule_tester.InvalidTestCaseError{{
+			MessageId: "groupNewline",
+			Message:   "There should be at least one empty line between import groups",
+			Line:      2, Column: 1,
+		}}
+		wantExtraBlankErr := []rule_tester.InvalidTestCaseError{{
+			MessageId: "withinGroupNewline",
+			Message:   "There should be no empty line within import group",
+			Line:      1, Column: 1,
+		}}
+		rule_tester.RunRuleTester(
+			rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+			"tsconfig.json",
+			t,
+			&order.OrderRule,
+			[]rule_tester.ValidTestCase{
+				{FileName: "src/main.ts", Code: validCode, Options: options},
+				{FileName: "src/main.ts", Code: validCode, Options: options, Settings: tsResolver},
+				{FileName: "src/main.ts", Code: validCode, Options: options, Settings: nodeNoPreserve},
+			},
+			[]rule_tester.InvalidTestCase{
+				{FileName: "src/main.ts", Code: invalidMissingBlank, Options: options, Output: []string{validCode}, Errors: wantMissingBlankErr},
+				{FileName: "src/main.ts", Code: invalidExtraBlank, Options: options, Output: []string{validCode}, Errors: wantExtraBlankErr},
+				{FileName: "src/main.ts", Code: invalidExtraBlank, Options: options, Settings: nodeNoPreserve, Output: []string{validCode}, Errors: wantExtraBlankErr},
+			},
+		)
+	})
+
+	// When a nearer JS copy under src/node_modules/lib is paired with
+	// declarations under src/node_modules/@types/lib (either a copy or a
+	// symlink to a nested workspace), TypeScript and Node must both classify
+	// the dependency as external.
+	for _, typesKind := range []string{"copy", "nested workspace symlink"} {
+		t.Run("package-root self-link shadowed by src/node_modules with @types "+typesKind, func(t *testing.T) {
+			root := archive.Materialize(t, "")
+			pkgRoot := filepath.Join(root, "packages", "src-shadow")
+			if err := os.MkdirAll(filepath.Join(pkgRoot, "node_modules"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("..", filepath.Join(pkgRoot, "node_modules", "lib")); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			srcNodeModules := filepath.Join(pkgRoot, "src", "node_modules")
+			jsCopyDir := filepath.Join(srcNodeModules, "lib")
+			if err := os.MkdirAll(jsCopyDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range map[string]string{
+				"package.json": `{"name": "lib", "main": "./index.js"}`,
+				"index.js":     "export const typedCopyLib = 1;\n",
+			} {
+				if err := os.WriteFile(filepath.Join(jsCopyDir, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			typesParent := filepath.Join(srcNodeModules, "@types")
+			if err := os.MkdirAll(typesParent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if typesKind == "copy" {
+				typesDir := filepath.Join(typesParent, "lib")
+				if err := os.MkdirAll(typesDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				for name, content := range map[string]string{
+					"package.json": `{"name": "@types/lib", "types": "./index.d.ts"}`,
+					"index.d.ts":   "export declare const typedCopyLib: number;\n",
+				} {
+					if err := os.WriteFile(filepath.Join(typesDir, name), []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				if err := os.Symlink(filepath.Join("..", "..", "..", "packages", "types-lib"), filepath.Join(typesParent, "lib")); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skipf("symlink unavailable: %v", err)
+					}
+					t.Fatal(err)
+				}
+			}
+			directory := tspath.NormalizePath(pkgRoot)
+			nodeNoPreserve := map[string]any{"import/resolver": map[string]any{"node": map[string]any{"preserveSymlinks": false}}}
+			const validCode = "import { dep } from 'external-dep';\nimport { typedCopyLib } from 'lib';\n\nimport { local } from './local';\n\nexport const result = { dep, typedCopyLib, local };\n"
+			const invalidExtraBlank = "import { dep } from 'external-dep';\n\nimport { typedCopyLib } from 'lib';\n\nimport { local } from './local';\n\nexport const result = { dep, typedCopyLib, local };\n"
+			wantExtraBlankErr := []rule_tester.InvalidTestCaseError{{
+				MessageId: "withinGroupNewline",
+				Message:   "There should be no empty line within import group",
+				Line:      1, Column: 1,
+			}}
+			rule_tester.RunRuleTester(
+				rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+				"tsconfig.json",
+				t,
+				&order.OrderRule,
+				[]rule_tester.ValidTestCase{
+					{FileName: "src/input.ts", Code: validCode, Options: options},
+					{FileName: "src/input.ts", Code: validCode, Options: options, Settings: tsResolver},
+					{FileName: "src/input.ts", Code: validCode, Options: options, Settings: nodeResolver},
+					{FileName: "src/input.ts", Code: validCode, Options: options, Settings: nodeNoPreserve},
+				},
+				[]rule_tester.InvalidTestCase{
+					{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Output: []string{validCode}, Errors: wantExtraBlankErr},
+					{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: tsResolver, Output: []string{validCode}, Errors: wantExtraBlankErr},
+					{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: nodeNoPreserve, Output: []string{validCode}, Errors: wantExtraBlankErr},
+				},
+			)
+		})
+	}
+
+	// When a resolver preserves a nested self-link path under src/node_modules
+	// (default node resolver or TypeScript with preserveSymlinks), the import
+	// stays external; when symlinks are dereferenced, it stays internal.
+	t.Run("nested self-link preserves symlinked path", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		pkgRoot := filepath.Join(root, "packages", "nested-self")
+		if err := os.MkdirAll(filepath.Join(pkgRoot, "src", "node_modules"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range []struct{ target, link string }{
+			{target: filepath.Join("..", "packages", "nested-self"), link: filepath.Join("node_modules", "lib")},
+			{target: filepath.Join("..", ".."), link: filepath.Join("packages", "nested-self", "src", "node_modules", "lib")},
+		} {
+			if err := os.Symlink(entry.target, filepath.Join(root, entry.link)); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+		}
+		directory := tspath.NormalizePath(pkgRoot)
+		const externalValid = "import { dep } from 'external-dep';\nimport { selfLib } from 'lib';\n\nimport { local } from './local';\n\nexport const result = { dep, selfLib, local };\n"
+		const internalValid = "import { dep } from 'external-dep';\n\nimport { selfLib } from 'lib';\nimport { local } from './local';\n\nexport const result = { dep, selfLib, local };\n"
+		const externalInvalidBlank = "import { dep } from 'external-dep';\n\nimport { selfLib } from 'lib';\n\nimport { local } from './local';\n\nexport const result = { dep, selfLib, local };\n"
+		const internalInvalidMissingBlank = "import { dep } from 'external-dep';\nimport { selfLib } from 'lib';\nimport { local } from './local';\n\nexport const result = { dep, selfLib, local };\n"
+		wantExtraBlankErr := []rule_tester.InvalidTestCaseError{{
+			MessageId: "withinGroupNewline",
+			Message:   "There should be no empty line within import group",
+			Line:      1, Column: 1,
+		}}
+		wantMissingBlankErr := []rule_tester.InvalidTestCaseError{{
+			MessageId: "groupNewline",
+			Message:   "There should be at least one empty line between import groups",
+			Line:      1, Column: 1,
+		}}
+		dotNodeModulesNode := map[string]any{
+			"import/external-module-folders": []any{"./node_modules"},
+			"import/resolver":                "node",
+		}
+		dotNodeModules := map[string]any{
+			"import/external-module-folders": []any{"./node_modules"},
+		}
+		t.Run("default tsconfig", func(t *testing.T) {
+			rule_tester.RunRuleTester(
+				rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+				"tsconfig.json",
+				t,
+				&order.OrderRule,
+				[]rule_tester.ValidTestCase{
+					{FileName: "src/input.ts", Code: externalValid, Options: options, Settings: nodeResolver},
+					{FileName: "src/input.ts", Code: externalValid, Options: options, Settings: dotNodeModulesNode},
+					{FileName: "src/input.ts", Code: internalValid, Options: options},
+				},
+				[]rule_tester.InvalidTestCase{
+					{FileName: "src/input.ts", Code: externalInvalidBlank, Options: options, Settings: nodeResolver, Output: []string{externalValid}, Errors: wantExtraBlankErr},
+					{FileName: "src/input.ts", Code: externalInvalidBlank, Options: options, Settings: dotNodeModulesNode, Output: []string{externalValid}, Errors: wantExtraBlankErr},
+					{FileName: "src/input.ts", Code: internalInvalidMissingBlank, Options: options, Output: []string{internalValid}, Errors: wantMissingBlankErr},
+				},
+			)
+		})
+		t.Run("preserveSymlinks tsconfig", func(t *testing.T) {
+			rule_tester.RunRuleTester(
+				rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+				"tsconfig.preserve-symlinks.json",
+				t,
+				&order.OrderRule,
+				[]rule_tester.ValidTestCase{
+					{FileName: "src/input.ts", Code: externalValid, Options: options},
+					{FileName: "src/input.ts", Code: externalValid, Options: options, Settings: dotNodeModules},
+					{FileName: "src/input.ts", Code: externalValid, Options: options, Settings: tsResolver},
+				},
+				[]rule_tester.InvalidTestCase{
+					{FileName: "src/input.ts", Code: externalInvalidBlank, Options: options, Output: []string{externalValid}, Errors: wantExtraBlankErr},
+					{FileName: "src/input.ts", Code: externalInvalidBlank, Options: options, Settings: dotNodeModules, Output: []string{externalValid}, Errors: wantExtraBlankErr},
+					{FileName: "src/input.ts", Code: externalInvalidBlank, Options: options, Settings: tsResolver, Output: []string{externalValid}, Errors: wantExtraBlankErr},
+				},
+			)
+		})
+	})
+
+	// When a package has a self-link and the Node resolver finds a missing
+	// subpath through an additional search path (node paths, legacy
+	// import/resolve, custom vendor folder, or symlinked search directory), the
+	// import must classify as external.
+	t.Run("node resolver additional search paths", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		pkgRoot := filepath.Join(root, "packages", "node-paths")
+		for _, dir := range []string{
+			filepath.Join(pkgRoot, "node_modules"),
+			filepath.Join(pkgRoot, "vendor"),
+			filepath.Join(pkgRoot, "tools", "linked-modules", "node_modules"),
+			filepath.Join(root, "packages", "vendor", "lib"),
+			filepath.Join(root, "cache", "lib"),
+		} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, entry := range []struct{ target, link string }{
+			{target: "..", link: filepath.Join(pkgRoot, "node_modules", "lib")},
+			{target: "..", link: filepath.Join(pkgRoot, "vendor", "lib")},
+			{target: filepath.Join("..", "..", "..", "packages", "compat"), link: filepath.Join(pkgRoot, "tools", "linked-modules", "node_modules", "lib")},
+			{target: filepath.Join("..", "..", "node-paths", "src", "local.ts"), link: filepath.Join(root, "packages", "vendor", "lib", "extra.js")},
+			{target: filepath.Join("..", "..", "packages", "node-paths", "src", "local.ts"), link: filepath.Join(root, "cache", "lib", "extra.js")},
+			{target: filepath.Join("..", "cache"), link: filepath.Join(root, "packages", "node_modules")},
+		} {
+			if err := os.Symlink(entry.target, entry.link); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+		}
+		directory := tspath.NormalizePath(pkgRoot)
+		nodePathsSettings := map[string]any{
+			"import/resolver": map[string]any{"node": map[string]any{"paths": []any{tspath.ResolvePath(directory, "tools/node_modules")}}},
+		}
+		nodePathsNoPreserveSettings := map[string]any{
+			"import/resolver": map[string]any{"node": map[string]any{"paths": []any{tspath.ResolvePath(directory, "tools/node_modules")}, "preserveSymlinks": false}},
+		}
+		legacyResolveSettings := map[string]any{
+			"import/resolve": map[string]any{"paths": []any{tspath.ResolvePath(directory, "tools/node_modules")}},
+		}
+		vendorSettings := map[string]any{
+			"import/external-module-folders": []any{"vendor"},
+			"import/resolver": map[string]any{"node": map[string]any{
+				"moduleDirectory": []any{"vendor"},
+				"paths":           []any{tspath.ResolvePath(directory, "tools/vendor")},
+			}},
+		}
+		symlinkedSearchPathSettings := map[string]any{
+			"import/resolver": map[string]any{"node": map[string]any{
+				"paths":            []any{tspath.ResolvePath(directory, "tools/linked-modules/node_modules")},
+				"preserveSymlinks": false,
+			}},
+		}
+		siblingVendorDir := tspath.NormalizePath(filepath.Join(root, "packages", "vendor"))
+		parentVendorRelSettings := map[string]any{
+			"import/external-module-folders": []any{"node_modules", "../vendor"},
+			"import/resolver": map[string]any{"node": map[string]any{
+				"paths":            []any{siblingVendorDir},
+				"preserveSymlinks": false,
+			}},
+		}
+		parentVendorAbsSettings := map[string]any{
+			"import/external-module-folders": []any{"node_modules", siblingVendorDir},
+			"import/resolver": map[string]any{"node": map[string]any{
+				"paths":            []any{siblingVendorDir},
+				"preserveSymlinks": false,
+			}},
+		}
+		cacheDir := tspath.NormalizePath(filepath.Join(root, "cache"))
+		hoistedSymlinkTargetSettings := map[string]any{
+			"import/resolver": map[string]any{"node": map[string]any{
+				"paths":            []any{cacheDir},
+				"preserveSymlinks": false,
+			}},
+		}
+		const validCode = "import { dep } from 'external-dep';\nimport { extra } from 'lib/extra';\n\nimport { local } from './local';\n\nexport const result = { dep, extra, local };\n"
+		const invalidExtraBlank = "import { dep } from 'external-dep';\n\nimport { extra } from 'lib/extra';\n\nimport { local } from './local';\n\nexport const result = { dep, extra, local };\n"
+		wantExtraBlankErr := []rule_tester.InvalidTestCaseError{{
+			MessageId: "withinGroupNewline",
+			Message:   "There should be no empty line within import group",
+			Line:      1, Column: 1,
+		}}
+		rule_tester.RunRuleTester(
+			rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+			"tsconfig.json",
+			t,
+			&order.OrderRule,
+			[]rule_tester.ValidTestCase{
+				{FileName: "src/input.ts", Code: validCode, Options: options, Settings: nodePathsSettings},
+				{FileName: "src/input.ts", Code: validCode, Options: options, Settings: nodePathsNoPreserveSettings},
+				{FileName: "src/input.ts", Code: validCode, Options: options, Settings: legacyResolveSettings},
+				{FileName: "src/input.ts", Code: validCode, Options: options, Settings: vendorSettings},
+				{FileName: "src/input.ts", Code: validCode, Options: options, Settings: symlinkedSearchPathSettings},
+				{FileName: "src/input.ts", Code: validCode, Options: options, Settings: parentVendorRelSettings},
+				{FileName: "src/input.ts", Code: validCode, Options: options, Settings: parentVendorAbsSettings},
+				{FileName: "src/input.ts", Code: validCode, Options: options, Settings: hoistedSymlinkTargetSettings},
+			},
+			[]rule_tester.InvalidTestCase{
+				{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: nodePathsSettings, Output: []string{validCode}, Errors: wantExtraBlankErr},
+				{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: legacyResolveSettings, Output: []string{validCode}, Errors: wantExtraBlankErr},
+				{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: vendorSettings, Output: []string{validCode}, Errors: wantExtraBlankErr},
+				{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: symlinkedSearchPathSettings, Output: []string{validCode}, Errors: wantExtraBlankErr},
+				{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: parentVendorRelSettings, Output: []string{validCode}, Errors: wantExtraBlankErr},
+				{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: parentVendorAbsSettings, Output: []string{validCode}, Errors: wantExtraBlankErr},
+				{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: hoistedSymlinkTargetSettings, Output: []string{validCode}, Errors: wantExtraBlankErr},
+			},
+		)
+	})
+
+	// When a nearer src/node_modules/lib symlink points to a separate workspace
+	// whose package.json redirects TypeScript declarations to a shared dist/
+	// directory inside the importing package, both TypeScript and Node must
+	// classify the dependency as external.
+	t.Run("workspace dependency with declarations in shared build directory", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		pkgRoot := filepath.Join(root, "packages", "shared-dist")
+		for _, dir := range []string{
+			filepath.Join(pkgRoot, "node_modules"),
+			filepath.Join(pkgRoot, "src", "node_modules"),
+		} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, entry := range []struct{ target, link string }{
+			{target: "..", link: filepath.Join(pkgRoot, "node_modules", "lib")},
+			{target: filepath.Join("..", "..", "packages", "compat"), link: filepath.Join(pkgRoot, "src", "node_modules", "lib")},
+		} {
+			if err := os.Symlink(entry.target, entry.link); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+		}
+		directory := tspath.NormalizePath(pkgRoot)
+		nodeNoPreserve := map[string]any{"import/resolver": map[string]any{"node": map[string]any{"preserveSymlinks": false}}}
+		const validCode = "import { dep } from 'external-dep';\nimport { compatDist } from 'lib';\n\nimport { local } from './local';\n\nexport const result = { dep, compatDist, local };\n"
+		const invalidExtraBlank = "import { dep } from 'external-dep';\n\nimport { compatDist } from 'lib';\n\nimport { local } from './local';\n\nexport const result = { dep, compatDist, local };\n"
+		wantExtraBlankErr := []rule_tester.InvalidTestCaseError{{
+			MessageId: "withinGroupNewline",
+			Message:   "There should be no empty line within import group",
+			Line:      1, Column: 1,
+		}}
+		rule_tester.RunRuleTester(
+			rule_tester.Root{Dir: directory, FS: bundled.WrapFS(osvfs.FS())},
+			"tsconfig.json",
+			t,
+			&order.OrderRule,
+			[]rule_tester.ValidTestCase{
+				{FileName: "src/input.ts", Code: validCode, Options: options},
+				{FileName: "src/input.ts", Code: validCode, Options: options, Settings: tsResolver},
+				{FileName: "src/input.ts", Code: validCode, Options: options, Settings: nodeNoPreserve},
+			},
+			[]rule_tester.InvalidTestCase{
+				{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Output: []string{validCode}, Errors: wantExtraBlankErr},
+				{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: tsResolver, Output: []string{validCode}, Errors: wantExtraBlankErr},
+				{FileName: "src/input.ts", Code: invalidExtraBlank, Options: options, Settings: nodeNoPreserve, Output: []string{validCode}, Errors: wantExtraBlankErr},
+			},
+		)
+	})
+
+	// A referenced child project's local paths alias must remain internal when
+	// linted through the parent project, even when the child has a self-link.
+	t.Run("referenced project preserves child paths alias", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		childRoot := filepath.Join(root, "packages", "ref-child")
+		if err := os.MkdirAll(filepath.Join(childRoot, "node_modules"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("..", filepath.Join(childRoot, "node_modules", "lib")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+		parentDir := tspath.NormalizePath(root)
+		childFile := tspath.ResolvePath(parentDir, "packages/ref-child/src/input.ts")
+		const validCode = "import { dep } from 'external-dep';\n\nimport { feature } from 'lib/feature';\n\nexport const result = { dep, feature };\n"
+		const invalidCode = "import { dep } from 'external-dep';\nimport { feature } from 'lib/feature';\n\nexport const result = { dep, feature };\n"
+		for _, tc := range []struct {
+			name      string
+			code      string
+			wantCount int
+		}{
+			{name: "valid separated groups", code: validCode, wantCount: 0},
+			{name: "missing blank line between external and internal alias", code: invalidCode, wantCount: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{childFile: tc.code})
+				host := utils.CreateCompilerHost(parentDir, fsys)
+				prog, err := utils.CreateProgramUsingProjectReferenceSources(true, fsys, parentDir, "tsconfig.project-ref.json", host)
+				if err != nil {
+					t.Fatalf("create parent program: %v", err)
+				}
+				source := prog.GetSourceFile(childFile)
+				if source == nil {
+					t.Fatalf("child source file %q not loaded by parent program", childFile)
+				}
+				if prog.GetRedirectForResolution(source) == nil {
+					t.Fatalf("expected project reference redirect for %q", childFile)
+				}
+				diagnostics := lintOrderWithDemand(prog, source, rule.EditDemandAll, []any{options})
+				if len(diagnostics) != tc.wantCount {
+					t.Fatalf("got %d diagnostics (%+v), want %d", len(diagnostics), diagnostics, tc.wantCount)
+				}
+				if tc.wantCount == 1 {
+					if diagnostics[0].Message.Id != "groupNewline" {
+						t.Fatalf("got diagnostic id %q, want groupNewline", diagnostics[0].Message.Id)
+					}
+				}
+			})
+		}
+	})
+
+	// Two referenced TypeScript projects sharing a package.json with conditional
+	// #imports must keep independent resolutions regardless of lint order.
+	t.Run("shared package conditional imports isolate referenced projects", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		pkgDir := tspath.NormalizePath(filepath.Join(root, "packages", "cond-imports"))
+		clientFile := tspath.ResolvePath(pkgDir, "client/input.ts")
+		serverFile := tspath.ResolvePath(pkgDir, "server/input.ts")
+
+		const (
+			clientValid   = "import { dep } from 'external-dep';\n\nimport { impl } from '#impl';\n\nexport const clientResult = { dep, impl };\n"
+			clientInvalid = "import { dep } from 'external-dep';\nimport { impl } from '#impl';\n\nexport const clientResult = { dep, impl };\n"
+			serverValid   = "import { dep } from 'external-dep';\nimport { impl } from '#impl';\n\nexport const serverResult = { dep, impl };\n"
+			serverInvalid = "import { dep } from 'external-dep';\n\nimport { impl } from '#impl';\n\nexport const serverResult = { dep, impl };\n"
+		)
+
+		for _, tc := range []struct {
+			name         string
+			clientCode   string
+			serverCode   string
+			firstClient  bool
+			wantClientId string
+			wantServerId string
+		}{
+			{name: "valid client then server", clientCode: clientValid, serverCode: serverValid, firstClient: true},
+			{name: "valid server then client", clientCode: clientValid, serverCode: serverValid, firstClient: false},
+			{name: "invalid client then server", clientCode: clientInvalid, serverCode: serverInvalid, firstClient: true, wantClientId: "groupNewline", wantServerId: "withinGroupNewline"},
+			{name: "invalid server then client", clientCode: clientInvalid, serverCode: serverInvalid, firstClient: false, wantClientId: "groupNewline", wantServerId: "withinGroupNewline"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+					clientFile: tc.clientCode,
+					serverFile: tc.serverCode,
+				})
+				host := utils.CreateCompilerHost(pkgDir, fsys)
+				prog, err := utils.CreateProgramUsingProjectReferenceSources(true, fsys, pkgDir, "tsconfig.json", host)
+				if err != nil {
+					t.Fatalf("create program: %v", err)
+				}
+				clientSource := prog.GetSourceFile(clientFile)
+				serverSource := prog.GetSourceFile(serverFile)
+				if clientSource == nil || serverSource == nil {
+					t.Fatalf("expected both referenced sources loaded (client=%v, server=%v)", clientSource != nil, serverSource != nil)
+				}
+				if prog.GetRedirectForResolution(clientSource) == nil || prog.GetRedirectForResolution(serverSource) == nil {
+					t.Fatal("expected project reference redirects for both client and server sources")
+				}
+				lintProg := lintprogram.NewFromCompiler(prog)
+				lintFile := func(fileName string) []rule.RuleDiagnostic {
+					var diags []rule.RuleDiagnostic
+					linter.LintSingleFile(linter.LintSingleFileOptions{
+						Program: lintProg, File: fileName, HasTypeInfo: true,
+						GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{{
+								Name: order.OrderRule.Name, Severity: rule.SeverityError,
+								Run: func(ctx rule.RuleContext) rule.RuleListeners { return order.OrderRule.Run(ctx, []any{options}) },
+							}}
+						},
+						Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandAll, Report: func(d rule.RuleDiagnostic) {
+							diags = append(diags, d)
+						}},
+					})
+					return diags
+				}
+				var clientDiags, serverDiags []rule.RuleDiagnostic
+				if tc.firstClient {
+					clientDiags = lintFile(clientFile)
+					serverDiags = lintFile(serverFile)
+				} else {
+					serverDiags = lintFile(serverFile)
+					clientDiags = lintFile(clientFile)
+				}
+				check := func(label string, diags []rule.RuleDiagnostic, wantId string) {
+					if wantId == "" {
+						if len(diags) != 0 {
+							t.Fatalf("%s: got %d diagnostics (%+v), want 0", label, len(diags), diags)
+						}
+						return
+					}
+					if len(diags) != 1 || diags[0].Message.Id != wantId {
+						t.Fatalf("%s: got diagnostics %+v, want single %q", label, diags, wantId)
+					}
+				}
+				check("client", clientDiags, tc.wantClientId)
+				check("server", serverDiags, tc.wantServerId)
+			})
+		}
+	})
+
+	// A self-import exporting an un-emitted declaration file from a referenced
+	// project must classify identically before and after the declaration is
+	// written to disk, both via package.json exports and via node_modules symlink.
+	t.Run("referenced project un-emitted declaration self-import matches emitted disk state", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		if realRoot, err := filepath.EvalSymlinks(root); err == nil {
+			root = realRoot
+		}
+		for _, tc := range []struct {
+			name        string
+			pkgName     string
+			dtsRel      string
+			dtsContent  string
+			validCode   string
+			invalidCode string
+		}{
+			{
+				name:        "exports subpath declaration",
+				pkgName:     "dts-self",
+				dtsRel:      "dist/feature.d.ts",
+				dtsContent:  "export declare const feature: number;\n",
+				validCode:   "import { dep } from 'external-dep';\n\nimport { feature } from 'lib/feature';\n\nexport const result = { dep, feature };\n",
+				invalidCode: "import { dep } from 'external-dep';\nimport { feature } from 'lib/feature';\n\nexport const result = { dep, feature };\n",
+			},
+			{
+				name:        "node_modules symlink main declaration",
+				pkgName:     "dts-self-main",
+				dtsRel:      "dist/index.d.ts",
+				dtsContent:  "export declare const rootLib: number;\n",
+				validCode:   "import { dep } from 'external-dep';\n\nimport { rootLib } from 'lib';\n\nexport const result = { dep, rootLib };\n",
+				invalidCode: "import { dep } from 'external-dep';\nimport { rootLib } from 'lib';\n\nexport const result = { dep, rootLib };\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pkgRoot := filepath.Join(root, "packages", tc.pkgName)
+				if err := os.MkdirAll(filepath.Join(pkgRoot, "node_modules"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("..", filepath.Join(pkgRoot, "node_modules", "lib")); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skipf("symlink unavailable: %v", err)
+					}
+					t.Fatal(err)
+				}
+				pkgDir := tspath.NormalizePath(pkgRoot)
+				inputFile := tspath.ResolvePath(pkgDir, "src/input.ts")
+				dtsFile := tspath.ResolvePath(pkgDir, tc.dtsRel)
+
+				runCase := func(label string, overlays map[string]string, wantId string) {
+					t.Helper()
+					fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlays)
+					host := utils.CreateCompilerHost(pkgDir, fsys)
+					prog, err := utils.CreateProgramUsingProjectReferenceSources(true, fsys, pkgDir, "tsconfig.json", host)
+					if err != nil {
+						t.Fatalf("%s: create program: %v", label, err)
+					}
+					source := prog.GetSourceFile(inputFile)
+					if source == nil {
+						t.Fatalf("%s: missing source file %q", label, inputFile)
+					}
+					diags := lintOrderWithDemand(prog, source, rule.EditDemandAll, []any{options})
+					if wantId == "" {
+						if len(diags) != 0 {
+							t.Fatalf("%s: got %d diagnostics (%+v), want 0", label, len(diags), diags)
+						}
+						return
+					}
+					if len(diags) != 1 || diags[0].Message.Id != wantId {
+						t.Fatalf("%s: got diagnostics %+v, want single %q", label, diags, wantId)
+					}
+				}
+
+				// Before declarations are emitted on disk.
+				runCase("un-emitted valid", map[string]string{inputFile: tc.validCode}, "")
+				runCase("un-emitted invalid", map[string]string{inputFile: tc.invalidCode}, "groupNewline")
+
+				// After declarations are written to disk.
+				runCase("emitted valid", map[string]string{inputFile: tc.validCode, dtsFile: tc.dtsContent}, "")
+				runCase("emitted invalid", map[string]string{inputFile: tc.invalidCode, dtsFile: tc.dtsContent}, "groupNewline")
+			})
+		}
+	})
+
+	// Repeated self-imports across sibling files in the same directory must
+	// reuse cached classification without repeating virtual filesystem lookups.
+	t.Run("repeated self-imports avoid extra VFS calls", func(t *testing.T) {
+		root := archive.Materialize(t, "")
+		linkParent := filepath.Join(root, "packages", "self", "node_modules", "@repro")
+		if err := os.MkdirAll(linkParent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("..", ".."), filepath.Join(linkParent, "self")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+		const code = "import { dep } from 'external-dep';\n\nimport { value } from '@repro/self';\n\nexport const result = { dep, value };\n"
+		const siblingCount = 20
+		pkgDir := tspath.NormalizePath(filepath.Join(root, "packages", "self"))
+		overlays := map[string]string{
+			tspath.ResolvePath(pkgDir, "src/main.ts"): code,
+		}
+		siblingFiles := make([]string, siblingCount)
+		for i := range siblingCount {
+			relName := fmt.Sprintf("sibling-%d.ts", i)
+			fileName := tspath.ResolvePath(pkgDir, "src/"+relName)
+			siblingFiles[i] = fileName
+			overlays[fileName] = code
+			if err := os.WriteFile(filepath.Join(root, "packages", "self", "src", relName), []byte(code), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		counter := &countingVFS{FS: utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlays)}
+		host := utils.CreateCompilerHost(pkgDir, counter)
+		prog, err := utils.CreateProgram(true, counter, pkgDir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("create program: %v", err)
+		}
+		lintProg := lintprogram.NewFromCompiler(prog)
+		lintFile := func(fileName string) {
+			var diags []rule.RuleDiagnostic
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program: lintProg, File: fileName, HasTypeInfo: true,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name: order.OrderRule.Name, Severity: rule.SeverityError,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners { return order.OrderRule.Run(ctx, []any{options}) },
+					}}
+				},
+				Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(d rule.RuleDiagnostic) {
+					diags = append(diags, d)
+				}},
+			})
+			if len(diags) != 0 {
+				t.Fatalf("%s: unexpected diagnostics: %+v", fileName, diags)
+			}
+		}
+		// Warm up directory- and package-level caches on one file.
+		lintFile(tspath.ResolvePath(pkgDir, "src/main.ts"))
+		counter.reset()
+		for _, fileName := range siblingFiles {
+			lintFile(fileName)
+		}
+		if total := counter.total(); total != 0 {
+			t.Fatalf("expected 0 VFS calls across %d cached sibling files, got %d (reads=%d)", siblingCount, total, counter.reads.Load())
+		}
+	})
+}
+
+type countingVFS struct {
+	vfs.FS
+	calls atomic.Int64
+	reads atomic.Int64
+}
+
+func (c *countingVFS) reset() {
+	c.calls.Store(0)
+	c.reads.Store(0)
+}
+
+func (c *countingVFS) total() int64 { return c.calls.Load() }
+
+func (c *countingVFS) FileExists(path string) bool {
+	c.calls.Add(1)
+	return c.FS.FileExists(path)
+}
+
+func (c *countingVFS) DirectoryExists(path string) bool {
+	c.calls.Add(1)
+	return c.FS.DirectoryExists(path)
+}
+
+func (c *countingVFS) ReadFile(path string) (string, bool) {
+	c.calls.Add(1)
+	c.reads.Add(1)
+	return c.FS.ReadFile(path)
+}
+
+func (c *countingVFS) Stat(path string) vfs.FileInfo {
+	c.calls.Add(1)
+	return c.FS.Stat(path)
+}
+
+func (c *countingVFS) Realpath(path string) string {
+	c.calls.Add(1)
+	return c.FS.Realpath(path)
+}
+
+func (c *countingVFS) GetAccessibleEntries(path string) vfs.Entries {
+	c.calls.Add(1)
+	return c.FS.GetAccessibleEntries(path)
 }

@@ -1,0 +1,526 @@
+-- package.json --
+{"private": true}
+-- tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts"]
+}
+-- src/main.ts --
+export {};
+-- src/node_modules/nested-real/package.json --
+{"name": "nested-real", "types": "index.d.ts"}
+-- src/node_modules/nested-real/index.d.ts --
+export declare const nestedReal: number;
+-- dist/lib/index.d.ts --
+export declare const distLib: number;
+-- packages/lib/package.json --
+{"name": "lib", "types": "../../dist/lib/index.d.ts"}
+-- packages/lib/extra.ts --
+export const extra = 1;
+-- packages/lib/extra.js --
+export const extra = 1;
+-- packages/typed-lib/package.json --
+{"name": "typed-lib", "main": "index.js"}
+-- packages/typed-lib/index.js --
+export const typedLib = 1;
+-- packages/types-typed-lib/package.json --
+{"name": "@types/typed-lib", "types": "index.d.ts"}
+-- packages/types-typed-lib/index.d.ts --
+export declare const typedLib: number;
+-- packages/nested-pkg/package.json --
+{"name": "nested-linked", "types": "index.d.ts"}
+-- packages/nested-pkg/index.d.ts --
+export declare const nestedLinked: number;
+-- packages/shared/index.ts --
+export const shared = 1;
+-- node_modules/nested-real/package.json --
+{"name": "nested-real", "types": "index.d.ts"}
+-- node_modules/nested-real/index.d.ts --
+export declare const nestedReal: number;
+-- node_modules/nested-linked/package.json --
+{"name": "nested-linked", "types": "index.d.ts"}
+-- node_modules/nested-linked/index.d.ts --
+export declare const nestedLinked: number;
+-- node_modules/external-dep/index.d.ts --
+export declare const dep: number;
+-- node_modules/external-dep/index.js --
+export const dep = 1;
+-- packages/self/package.json --
+{
+  "name": "@repro/self",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.ts",
+    "./esm": "./dist/esm/index.d.ts",
+    "./*": "./src/*"
+  },
+  "types": "./src/index.ts"
+}
+-- packages/self/dist/esm/package.json --
+{"type": "module"}
+-- packages/self/dist/esm/index.d.ts --
+export declare const esmValue: number;
+-- packages/self/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts"]
+}
+-- packages/self/src/index.ts --
+export const value = 1;
+-- packages/self/src/index.js --
+export const value = 1;
+-- packages/self/src/icon.svg --
+<svg></svg>
+-- packages/self/src/main.ts --
+export {};
+-- packages/app/package.json --
+{
+  "name": "app",
+  "private": true,
+  "exports": {
+    ".": "./index.d.ts"
+  }
+}
+-- packages/app/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "paths": {
+      "shared": ["../shared/index.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"]
+}
+-- packages/app/index.d.ts --
+export declare const appValue: number;
+-- packages/app/src/main.ts --
+export {};
+-- packages/app/src/node_modules/app/index.d.ts --
+export declare const appValue: number;
+-- packages/app/src/node_modules/shared/index.d.ts --
+export declare const shared: number;
+-- packages/fallback/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./index.js",
+  "types": "./index.ts"
+}
+-- packages/fallback/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts"]
+}
+-- packages/fallback/index.ts --
+export const localLib = 1;
+-- packages/fallback/index.js --
+export const localLib = 1;
+-- packages/fallback/src/main.ts --
+export {};
+-- packages/sibling-lib/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./index.js",
+  "types": "./index.ts"
+}
+-- packages/sibling-lib/index.ts --
+export const siblingLib = 1;
+-- packages/sibling-lib/index.js --
+export const siblingLib = 1;
+-- packages/src-shadow/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./index.js",
+  "types": "./index.ts"
+}
+-- packages/src-shadow/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts"]
+}
+-- packages/src-shadow/index.ts --
+export const rootSelfLib = 1;
+-- packages/src-shadow/index.js --
+export const rootSelfLib = 1;
+-- packages/src-shadow/src/local.ts --
+export const local = 1;
+-- packages/src-shadow/src/input.ts --
+export {};
+-- packages/src-shadow/packages/types-lib/package.json --
+{
+  "name": "@types/lib",
+  "private": true,
+  "types": "./index.d.ts"
+}
+-- packages/src-shadow/packages/types-lib/index.d.ts --
+export declare const typedCopyLib: number;
+-- packages/nested-self/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./index.js",
+  "types": "./index.d.ts"
+}
+-- packages/nested-self/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts"]
+}
+-- packages/nested-self/tsconfig.preserve-symlinks.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "preserveSymlinks": true
+  },
+  "include": ["src/**/*.ts"]
+}
+-- packages/nested-self/index.js --
+export const selfLib = 1;
+-- packages/nested-self/index.d.ts --
+export declare const selfLib: number;
+-- packages/nested-self/src/local.ts --
+export const local = 1;
+-- packages/nested-self/src/input.ts --
+export {};
+-- packages/nested-fallback/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./index.js",
+  "types": "./index.ts"
+}
+-- packages/nested-fallback/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts"]
+}
+-- packages/nested-fallback/index.ts --
+export const localLib = 1;
+-- packages/nested-fallback/index.js --
+export const localLib = 1;
+-- packages/nested-fallback/src/main.ts --
+export {};
+-- packages/nested-fallback/packages/compat/package.json --
+{
+  "name": "lib",
+  "private": true
+}
+-- packages/nested-fallback/packages/compat/extra.ts --
+export const compatExtra = 1;
+-- packages/nested-fallback/packages/compat/extra.js --
+export const compatExtra = 1;
+-- packages/node-paths/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./index.js"
+}
+-- packages/node-paths/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts"]
+}
+-- packages/node-paths/index.js --
+export const selfLib = 1;
+-- packages/node-paths/src/local.ts --
+export const local = 1;
+-- packages/node-paths/src/input.ts --
+export {};
+-- packages/node-paths/tools/node_modules/lib/extra.js --
+export const extra = 1;
+-- packages/node-paths/tools/vendor/lib/extra.js --
+export const extra = 1;
+-- packages/node-paths/tools/vendor/external-dep/index.js --
+export const dep = 1;
+-- packages/node-paths/packages/compat/extra.js --
+export const extra = 1;
+-- packages/shared-dist/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./index.js",
+  "types": "./index.ts"
+}
+-- packages/shared-dist/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts"]
+}
+-- packages/shared-dist/index.ts --
+export const selfLib = 1;
+-- packages/shared-dist/index.js --
+export const selfLib = 1;
+-- packages/shared-dist/src/local.ts --
+export const local = 1;
+-- packages/shared-dist/src/input.ts --
+export {};
+-- packages/shared-dist/dist/compat/index.d.ts --
+export declare const compatDist: number;
+-- packages/shared-dist/packages/compat/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./index.js",
+  "types": "../../../dist/compat/index.d.ts"
+}
+-- packages/shared-dist/packages/compat/index.js --
+export const compatDist = 1;
+-- tsconfig.project-ref.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/ref-entry.ts"],
+  "references": [{ "path": "./packages/ref-child" }]
+}
+-- src/ref-entry.ts --
+export { result } from '../packages/ref-child/src/input';
+-- packages/ref-child/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./src/index.ts"
+}
+-- packages/ref-child/tsconfig.json --
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "paths": {
+      "lib/*": ["./src/*"]
+    }
+  },
+  "include": ["src/**/*.ts"]
+}
+-- packages/ref-child/src/index.ts --
+export const rootLib = 1;
+-- packages/ref-child/src/feature.ts --
+export const feature = 1;
+-- packages/ref-child/src/input.ts --
+import { dep } from 'external-dep';
+import { feature } from 'lib/feature';
+
+export const result = { dep, feature };
+-- packages/cond-imports/package.json --
+{
+  "name": "cond-imports",
+  "private": true,
+  "imports": {
+    "#impl": {
+      "client": "./client/local.ts",
+      "server": "external-impl",
+      "default": "external-impl"
+    }
+  }
+}
+-- packages/cond-imports/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["entry.ts"],
+  "references": [
+    { "path": "./client" },
+    { "path": "./server" }
+  ]
+}
+-- packages/cond-imports/entry.ts --
+export { clientResult } from './client/input';
+export { serverResult } from './server/input';
+-- packages/cond-imports/client/tsconfig.json --
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "customConditions": ["client"]
+  },
+  "include": ["./**/*.ts"]
+}
+-- packages/cond-imports/client/local.ts --
+export const impl = 'client';
+-- packages/cond-imports/client/input.ts --
+import { dep } from 'external-dep';
+
+import { impl } from '#impl';
+
+export const clientResult = { dep, impl };
+-- packages/cond-imports/server/tsconfig.json --
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "customConditions": ["server"]
+  },
+  "include": ["./**/*.ts"]
+}
+-- packages/cond-imports/server/input.ts --
+import { dep } from 'external-dep';
+import { impl } from '#impl';
+
+export const serverResult = { dep, impl };
+-- packages/cond-imports/node_modules/external-dep/package.json --
+{
+  "name": "external-dep",
+  "version": "1.0.0",
+  "types": "./index.d.ts"
+}
+-- packages/cond-imports/node_modules/external-dep/index.d.ts --
+export declare const dep: number;
+-- packages/cond-imports/node_modules/external-impl/package.json --
+{
+  "name": "external-impl",
+  "version": "1.0.0",
+  "types": "./index.d.ts"
+}
+-- packages/cond-imports/node_modules/external-impl/index.d.ts --
+export declare const impl: string;
+-- packages/dts-self/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./feature": {
+      "types": "./dist/feature.d.ts",
+      "default": "./dist/feature.js"
+    }
+  }
+}
+-- packages/dts-self/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [{ "path": "./child" }]
+}
+-- packages/dts-self/child/tsconfig.json --
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "outDir": "../dist"
+  },
+  "include": ["./**/*.ts"]
+}
+-- packages/dts-self/child/index.ts --
+export const rootLib = 1;
+-- packages/dts-self/child/feature.ts --
+export const feature = 1;
+-- packages/dts-self/src/input.ts --
+import { dep } from 'external-dep';
+
+import { feature } from 'lib/feature';
+
+export const result = { dep, feature };
+-- packages/dts-self/node_modules/external-dep/package.json --
+{
+  "name": "external-dep",
+  "version": "1.0.0",
+  "types": "./index.d.ts"
+}
+-- packages/dts-self/node_modules/external-dep/index.d.ts --
+export declare const dep: number;
+-- packages/dts-self-main/package.json --
+{
+  "name": "lib",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts"
+}
+-- packages/dts-self-main/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [{ "path": "./child" }]
+}
+-- packages/dts-self-main/child/tsconfig.json --
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "outDir": "../dist"
+  },
+  "include": ["./**/*.ts"]
+}
+-- packages/dts-self-main/child/index.ts --
+export const rootLib = 1;
+-- packages/dts-self-main/src/input.ts --
+import { dep } from 'external-dep';
+
+import { rootLib } from 'lib';
+
+export const result = { dep, rootLib };
+-- packages/dts-self-main/node_modules/external-dep/package.json --
+{
+  "name": "external-dep",
+  "version": "1.0.0",
+  "types": "./index.d.ts"
+}
+-- packages/dts-self-main/node_modules/external-dep/index.d.ts --
+export declare const dep: number;

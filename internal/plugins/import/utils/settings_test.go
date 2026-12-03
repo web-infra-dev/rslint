@@ -3,10 +3,12 @@ package utils_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -339,9 +341,17 @@ func TestModuleSettingsIsExternalPathFromPackage(t *testing.T) {
 
 func TestModuleSettingsIsExternalModuleInFolder(t *testing.T) {
 	t.Parallel()
-	root := tspath.NormalizePath(t.TempDir())
+	root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
 	packagePath := tspath.ResolvePath(root, "packages/app")
-	for _, directory := range []string{"packages/app", "node_modules/linked", "node_modules/@scope/linked", "vendor/custom", "absolute/installed"} {
+	for _, directory := range []string{
+		"packages/app/src",
+		"packages/shared",
+		"packages/types-linked",
+		"node_modules/linked",
+		"node_modules/@scope/linked",
+		"vendor/custom",
+		"absolute/installed",
+	} {
 		if err := os.MkdirAll(filepath.FromSlash(tspath.ResolvePath(root, directory)), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -364,22 +374,454 @@ func TestModuleSettingsIsExternalModuleInFolder(t *testing.T) {
 	}
 	p := newProgram()
 	for _, tc := range []struct {
-		name      string
-		folders   any
-		specifier string
-		want      bool
+		name         string
+		folders      any
+		pkgPath      string
+		specifier    string
+		resolvedPath string
+		want         bool
 	}{
-		{name: "hoisted package", specifier: "linked/subpath", want: true},
-		{name: "scoped package", specifier: "@scope/linked/subpath", want: true},
-		{name: "missing package", specifier: "missing"},
-		{name: "no prefix match", specifier: "link"},
-		{name: "single file", specifier: "single.js", want: true},
-		{name: "no implicit extension", specifier: "single"},
-		{name: "disabled folders", folders: []string{}, specifier: "linked"},
-		{name: "custom folder", folders: []string{"vendor/"}, specifier: "custom/subpath", want: true},
-		{name: "absolute folder", folders: []string{tspath.ResolvePath(root, "absolute")}, specifier: "installed", want: true},
-		{name: "absolute folder miss", folders: []string{tspath.ResolvePath(root, "absolute")}, specifier: "linked"},
-		{name: "empty folder walks ancestors", folders: []string{""}, specifier: "vendor/custom", want: true},
+		{name: "hoisted package", specifier: "linked/subpath", resolvedPath: tspath.ResolvePath(root, "node_modules/linked/subpath.js"), want: true},
+		{name: "scoped package", specifier: "@scope/linked/subpath", resolvedPath: tspath.ResolvePath(root, "node_modules/@scope/linked/subpath.js"), want: true},
+		{name: "outside-package target stays external (e.g. symlinked @types or redirect)", specifier: "linked", resolvedPath: tspath.ResolvePath(root, "packages/types-linked/index.d.ts"), want: true},
+		{name: "missing package", specifier: "missing", resolvedPath: tspath.ResolvePath(root, "packages/shared/index.js")},
+		{name: "no prefix match", specifier: "link", resolvedPath: tspath.ResolvePath(root, "node_modules/linked/index.js")},
+		{name: "single file", specifier: "single.js", resolvedPath: tspath.ResolvePath(root, "node_modules/single.js"), want: true},
+		{name: "no implicit extension", specifier: "single", resolvedPath: tspath.ResolvePath(root, "node_modules/single.js")},
+		{name: "disabled folders", folders: []string{}, specifier: "linked", resolvedPath: tspath.ResolvePath(root, "node_modules/linked/index.js")},
+		{name: "custom folder", folders: []string{"vendor/"}, specifier: "custom/subpath", resolvedPath: tspath.ResolvePath(root, "vendor/custom/subpath.js"), want: true},
+		{name: "absolute folder", folders: []string{tspath.ResolvePath(root, "absolute")}, specifier: "installed", resolvedPath: tspath.ResolvePath(root, "absolute/installed/index.js"), want: true},
+		{name: "absolute folder miss", folders: []string{tspath.ResolvePath(root, "absolute")}, specifier: "linked", resolvedPath: tspath.ResolvePath(root, "node_modules/linked/index.js")},
+		{name: "empty folder walks ancestors", folders: []string{""}, specifier: "vendor/custom", resolvedPath: tspath.ResolvePath(root, "vendor/custom/index.js"), want: true},
+		{name: "empty specifier", specifier: "", resolvedPath: tspath.ResolvePath(root, "packages/shared/index.js")},
+		{name: "empty resolved path", specifier: "linked", resolvedPath: ""},
+		{name: "relative package path does not panic", pkgPath: "packages/app", specifier: "linked", resolvedPath: tspath.ResolvePath(root, "packages/shared/index.js")},
+		{name: "relative resolved path does not panic", specifier: "linked", resolvedPath: "src/local.js"},
+		{name: "backslash traversal does not escape external folder", specifier: `x\..\..`, resolvedPath: tspath.ResolvePath(root, "packages/shared/index.js")},
+		{name: "scoped parent traversal does not match external folder", folders: []string{""}, specifier: "@scope/..", resolvedPath: tspath.ResolvePath(root, "packages/shared/index.js")},
+		{name: "drive-letter specifier does not replace folder", specifier: "C:/foo", resolvedPath: tspath.ResolvePath(root, "packages/shared/index.js")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			settings := map[string]any{}
+			if tc.folders != nil {
+				settings["import/external-module-folders"] = tc.folders
+			}
+			pkgPath := tc.pkgPath
+			if pkgPath == "" {
+				pkgPath = packagePath
+			}
+			compiled := import_utils.CompileModuleSettings(settings)
+			if got := compiled.IsExternalModuleInFolder(p, pkgPath, tc.specifier, tc.resolvedPath, import_utils.ExternalResolutionCacheKey{}, nil); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+	compiled := import_utils.CompileModuleSettings(nil)
+	laterResolved := tspath.ResolvePath(root, "node_modules/later/subpath.js")
+	if compiled.IsExternalModuleInFolder(p, packagePath, "later/subpath", laterResolved, import_utils.ExternalResolutionCacheKey{}, nil) {
+		t.Fatal("missing package was found")
+	}
+	if err := os.MkdirAll(filepath.FromSlash(tspath.ResolvePath(root, "node_modules/later")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if compiled.IsExternalModuleInFolder(p, packagePath, "later/another-subpath", tspath.ResolvePath(root, "node_modules/later/another.js"), import_utils.ExternalResolutionCacheKey{}, nil) {
+		t.Fatal("one generation did not share its package lookup")
+	}
+	if !compiled.IsExternalModuleInFolder(newProgram(), packagePath, "later/subpath", laterResolved, import_utils.ExternalResolutionCacheKey{}, nil) {
+		t.Fatal("new generation reused a stale package lookup")
+	}
+}
+
+func TestModuleSettingsIsExternalModuleInFolderSymlinks(t *testing.T) {
+	t.Parallel()
+	root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+	packagePath := tspath.ResolvePath(root, "packages/app")
+	for _, directory := range []string{
+		"packages/app/dist/esm",
+		"packages/app/dist/compat",
+		"packages/app/src/node_modules/nested-unused",
+		"packages/app/src/node_modules/nested-copy",
+		"packages/app/src/node_modules/@types/nested-copy",
+		"packages/app/src/node_modules/@repro",
+		"packages/app/tools/node_modules/nested-copy",
+		"packages/app/tools/vendor/vendor-self",
+		"packages/app/vendor",
+		"packages/app/packages/compat",
+		"packages/app/packages/types-lib",
+		"packages/app/fixtures/subpackage",
+		"packages/app/node_modules/@repro",
+		"packages/vendor/vendor-self",
+		"packages/shared",
+		"dist/shared",
+		"libs",
+		"src/node_modules/nested-real",
+		"node_modules/nested-real",
+		"node_modules/@types",
+		"node_modules/@repro/shadowed-self",
+		"node_modules/@repro",
+	} {
+		if err := os.MkdirAll(filepath.FromSlash(tspath.ResolvePath(root, directory)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{
+		"packages/app/package.json",
+		"packages/app/dist/esm/package.json",
+		"packages/app/dist/esm/index.d.ts",
+		"packages/app/dist/compat/index.d.ts",
+		"packages/app/src/index.ts",
+		"packages/app/src/node_modules/nested-copy/index.ts",
+		"packages/app/src/node_modules/@types/nested-copy/index.d.ts",
+		"packages/app/tools/node_modules/nested-copy/extra.js",
+		"packages/app/tools/vendor/vendor-self/extra.js",
+		"packages/app/packages/compat/package.json",
+		"packages/app/packages/compat/extra.ts",
+		"packages/app/packages/types-lib/package.json",
+		"packages/app/packages/types-lib/index.d.ts",
+		"packages/app/fixtures/subpackage/index.js",
+		"packages/shared/index.ts",
+		"packages/shared/extra.ts",
+		"dist/shared/index.d.ts",
+		"libs/single.js",
+		"src/index.ts",
+		"src/node_modules/nested-real/index.ts",
+	} {
+		if err := os.WriteFile(filepath.FromSlash(tspath.ResolvePath(root, file)), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, entry := range []struct{ target, link string }{
+		{target: "../..", link: "packages/app/node_modules/@repro/self"},
+		{target: "../..", link: "packages/app/node_modules/@repro/shadowed-self"},
+		{target: "..", link: "packages/app/node_modules/nested-copy"},
+		{target: "..", link: "packages/app/node_modules/nested-sibling"},
+		{target: "..", link: "packages/app/node_modules/nested-compat"},
+		{target: "..", link: "packages/app/node_modules/nested-typed"},
+		{target: "..", link: "packages/app/node_modules/nested-hoisted-types"},
+		{target: "..", link: "packages/app/node_modules/nested-fallback"},
+		{target: "..", link: "packages/app/node_modules/vendor-self"},
+		{target: "..", link: "packages/app/vendor/vendor-self"},
+		{target: "../../app/src/index.ts", link: "packages/vendor/vendor-self/feature.js"},
+		{target: "../../../shared", link: "packages/app/src/node_modules/nested-sibling"},
+		{target: "../../packages/compat", link: "packages/app/src/node_modules/nested-compat"},
+		{target: "../../../packages/types-lib", link: "packages/app/src/node_modules/@types/nested-typed"},
+		{target: "../../..", link: "packages/app/src/node_modules/@repro/hoisted-self"},
+		{target: "../../packages/app/packages/types-lib", link: "node_modules/@types/nested-hoisted-types"},
+		{target: "../packages/app/packages/compat", link: "node_modules/nested-fallback"},
+		{target: "../../packages/app", link: "node_modules/@repro/hoisted-self"},
+		{target: "../../packages/shared", link: "node_modules/@repro/shared"},
+		{target: "../packages/app/fixtures/subpackage", link: "node_modules/subpackage"},
+		{target: "..", link: "node_modules/root-pkg"},
+		{target: "../libs/single.js", link: "node_modules/single-link.js"},
+		{target: "packages", link: "symlinked-packages"},
+	} {
+		if err := os.Symlink(filepath.FromSlash(entry.target), filepath.FromSlash(tspath.ResolvePath(root, entry.link))); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+	p, err := program.NewFromRoots(program.RootOptions{
+		Host:            utils.CreateCompilerHost(packagePath, osvfs.FS()),
+		CompilerOptions: &core.CompilerOptions{AllowJs: core.TSTrue, NoLib: core.TSTrue},
+		RootFileNames:   []string{tspath.ResolvePath(root, "packages/app/src/index.ts")},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeThroughCandidate := func(candidate, target, fallback string) func(vfs.FS) string {
+		return func(fsys vfs.FS) string {
+			if fsys.FileExists(candidate) || fsys.DirectoryExists(candidate) {
+				return target
+			}
+			return fallback
+		}
+	}
+	for _, tc := range []struct {
+		name          string
+		folders       any
+		pkgPath       string
+		specifier     string
+		resolvedPath  string
+		resolveWithFS func(vfs.FS) string
+		want          bool
+	}{
+		{
+			name:          "local self-link stays internal",
+			pkgPath:       packagePath,
+			specifier:     "@repro/self",
+			resolvedPath:  tspath.ResolvePath(root, "packages/app/src/index.ts"),
+			resolveWithFS: probeThroughCandidate(tspath.ResolvePath(root, "packages/app/node_modules/@repro/self"), tspath.ResolvePath(root, "packages/app/src/index.ts"), ""),
+		},
+		{
+			name:          "local self-link with nested marker package.json stays internal",
+			pkgPath:       packagePath,
+			specifier:     "@repro/self/esm",
+			resolvedPath:  tspath.ResolvePath(root, "packages/app/dist/esm/index.d.ts"),
+			resolveWithFS: probeThroughCandidate(tspath.ResolvePath(root, "packages/app/node_modules/@repro/self/dist/esm/index.d.ts"), tspath.ResolvePath(root, "packages/app/dist/esm/index.d.ts"), ""),
+		},
+		{
+			name:         "package-root self-link shadowed by nearer src/node_modules copy stays external",
+			pkgPath:      packagePath,
+			specifier:    "nested-copy",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/node_modules/nested-copy/index.ts"),
+			want:         true,
+		},
+		{
+			name:         "package-root self-link with additional tools/node_modules search path stays external",
+			pkgPath:      packagePath,
+			specifier:    "nested-copy/extra",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/tools/node_modules/nested-copy/extra.js"),
+			want:         true,
+		},
+		{
+			name:         "package-root self-link with additional tools/vendor search path stays external",
+			folders:      []string{"vendor"},
+			pkgPath:      packagePath,
+			specifier:    "vendor-self/extra",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/tools/vendor/vendor-self/extra.js"),
+			want:         true,
+		},
+		{
+			name:         "package-root self-link with ./vendor/ external folder stays external",
+			folders:      []string{"./vendor/"},
+			pkgPath:      packagePath,
+			specifier:    "vendor-self/extra",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/tools/vendor/vendor-self/extra.js"),
+			want:         true,
+		},
+		{
+			name:         "package-root self-link with ../vendor external folder hides sibling vendor package",
+			folders:      []string{"node_modules", "../vendor"},
+			pkgPath:      packagePath,
+			specifier:    "vendor-self/feature",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/index.ts"),
+			resolveWithFS: probeThroughCandidate(
+				tspath.ResolvePath(root, "packages/vendor/vendor-self/feature.js"),
+				tspath.ResolvePath(root, "packages/app/src/index.ts"),
+				"",
+			),
+			want: true,
+		},
+		{
+			name:         "package-root self-link with absolute sibling vendor folder hides sibling vendor package",
+			folders:      []string{"node_modules", tspath.ResolvePath(root, "packages/vendor")},
+			pkgPath:      packagePath,
+			specifier:    "vendor-self/feature",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/index.ts"),
+			resolveWithFS: probeThroughCandidate(
+				tspath.ResolvePath(root, "packages/vendor/vendor-self/feature.js"),
+				tspath.ResolvePath(root, "packages/app/src/index.ts"),
+				"",
+			),
+			want: true,
+		},
+		{
+			name:         "package-root self-link with nearer src/node_modules @types copy stays external",
+			pkgPath:      packagePath,
+			specifier:    "nested-copy",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/node_modules/@types/nested-copy/index.d.ts"),
+			want:         true,
+		},
+		{
+			name:         "package-root self-link with nearer src/node_modules @types nested workspace symlink stays external",
+			pkgPath:      packagePath,
+			specifier:    "nested-typed",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/packages/types-lib/index.d.ts"),
+			resolveWithFS: probeThroughCandidate(
+				tspath.ResolvePath(root, "packages/app/src/node_modules/@types/nested-typed/index.d.ts"),
+				tspath.ResolvePath(root, "packages/app/packages/types-lib/index.d.ts"),
+				tspath.ResolvePath(root, "packages/app/src/index.ts"),
+			),
+			want: true,
+		},
+		{
+			name:         "package-root self-link with hoisted @types nested workspace symlink stays external for declarations",
+			pkgPath:      packagePath,
+			specifier:    "nested-hoisted-types",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/packages/types-lib/index.d.ts"),
+			want:         true,
+		},
+		{
+			name:         "package-root self-link with unused hoisted @types keeps in-package target internal",
+			pkgPath:      packagePath,
+			specifier:    "nested-hoisted-types",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/index.ts"),
+		},
+		{
+			name:         "nested self-link keeps preserved path under src/node_modules external",
+			pkgPath:      packagePath,
+			specifier:    "@repro/hoisted-self",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/node_modules/@repro/hoisted-self/src/index.ts"),
+			want:         true,
+		},
+		{
+			name:         "nested self-link keeps preserved path under ./node_modules external",
+			folders:      []string{"./node_modules"},
+			pkgPath:      packagePath,
+			specifier:    "@repro/hoisted-self",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/node_modules/@repro/hoisted-self/src/index.ts"),
+			want:         true,
+		},
+		{
+			name:         "package-root self-link with ./node_modules hides nearer non-self symlink during re-resolution",
+			folders:      []string{"./node_modules"},
+			pkgPath:      packagePath,
+			specifier:    "nested-compat",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/packages/compat/extra.ts"),
+			resolveWithFS: probeThroughCandidate(
+				tspath.ResolvePath(root, "packages/app/src/node_modules/nested-compat/extra.ts"),
+				tspath.ResolvePath(root, "packages/app/packages/compat/extra.ts"),
+				"",
+			),
+			want: true,
+		},
+		{
+			name:         "package-root self-link shadowed by nearer src/node_modules sibling symlink stays external",
+			pkgPath:      packagePath,
+			specifier:    "nested-sibling",
+			resolvedPath: tspath.ResolvePath(root, "packages/shared/index.ts"),
+			want:         true,
+		},
+		{
+			name:         "package-root self-link shadowed by nearer src/node_modules nested workspace symlink stays external",
+			pkgPath:      packagePath,
+			specifier:    "nested-compat",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/packages/compat/extra.ts"),
+			resolveWithFS: probeThroughCandidate(
+				tspath.ResolvePath(root, "packages/app/src/node_modules/nested-compat/extra.ts"),
+				tspath.ResolvePath(root, "packages/app/packages/compat/extra.ts"),
+				"",
+			),
+			want: true,
+		},
+		{
+			name:         "package-root self-link shadowed by nearer src/node_modules redirecting to shared dist stays external",
+			pkgPath:      packagePath,
+			specifier:    "nested-compat",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/dist/compat/index.d.ts"),
+			resolveWithFS: probeThroughCandidate(
+				tspath.ResolvePath(root, "packages/app/src/node_modules/nested-compat/package.json"),
+				tspath.ResolvePath(root, "packages/app/dist/compat/index.d.ts"),
+				tspath.ResolvePath(root, "packages/app/src/index.ts"),
+			),
+			want: true,
+		},
+		{
+			name:          "package-root self-link with unused nearer src/node_modules copy stays internal when resolved in package",
+			pkgPath:       packagePath,
+			specifier:     "nested-copy",
+			resolvedPath:  tspath.ResolvePath(root, "packages/app/src/index.ts"),
+			resolveWithFS: probeThroughCandidate(tspath.ResolvePath(root, "packages/app/node_modules/nested-copy"), tspath.ResolvePath(root, "packages/app/src/index.ts"), ""),
+		},
+		{
+			name:         "symlinked packagePath still finds nearer src/node_modules copy",
+			pkgPath:      tspath.ResolvePath(root, "symlinked-packages/app"),
+			specifier:    "nested-copy",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/node_modules/nested-copy/index.ts"),
+			want:         true,
+		},
+		{
+			name:         "local self-link keeps in-package import internal despite outer package",
+			pkgPath:      packagePath,
+			specifier:    "@repro/shadowed-self",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/index.ts"),
+		},
+		{
+			name:         "local self-link still lets outer package supply outside subpath",
+			pkgPath:      packagePath,
+			specifier:    "@repro/shadowed-self/extra",
+			resolvedPath: tspath.ResolvePath(root, "packages/shared/extra.ts"),
+			want:         true,
+		},
+		{
+			name:         "local self-link still lets outer nested workspace supply subpath",
+			pkgPath:      packagePath,
+			specifier:    "nested-fallback/extra",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/packages/compat/extra.ts"),
+			want:         true,
+		},
+		{
+			name:         "local self-link keeps root import internal despite outer nested workspace fallback",
+			pkgPath:      packagePath,
+			specifier:    "nested-fallback",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/index.ts"),
+		},
+		{
+			name:         "unused nested node_modules inside package does not mark local import external",
+			pkgPath:      packagePath,
+			specifier:    "nested-unused",
+			resolvedPath: tspath.ResolvePath(root, "packages/shared/index.ts"),
+		},
+		{
+			name:         "ancestor workspace self-link stays internal",
+			pkgPath:      packagePath,
+			specifier:    "@repro/hoisted-self/subpath",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/index.ts"),
+		},
+		{
+			name:         "nested marker package with parent self-link stays internal",
+			pkgPath:      tspath.ResolvePath(root, "packages/app/src"),
+			specifier:    "@repro/self",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/index.ts"),
+		},
+		{
+			name:         "workspace sibling symlink stays external",
+			pkgPath:      packagePath,
+			specifier:    "@repro/shared/index",
+			resolvedPath: tspath.ResolvePath(root, "packages/shared/index.ts"),
+			want:         true,
+		},
+		{
+			name:         "workspace root symlink with shared declaration outside target stays external",
+			pkgPath:      root,
+			specifier:    "@repro/shared",
+			resolvedPath: tspath.ResolvePath(root, "dist/shared/index.d.ts"),
+			want:         true,
+		},
+		{
+			name:         "nested node_modules installation with outer package stays external",
+			pkgPath:      root,
+			specifier:    "nested-real",
+			resolvedPath: tspath.ResolvePath(root, "src/node_modules/nested-real/index.ts"),
+			want:         true,
+		},
+		{
+			name:         "sub-package symlink inside package stays external",
+			pkgPath:      packagePath,
+			specifier:    "subpackage/module",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/fixtures/subpackage/index.js"),
+			want:         true,
+		},
+		{
+			name:         "child package importing root package symlink stays external",
+			pkgPath:      packagePath,
+			specifier:    "root-pkg",
+			resolvedPath: tspath.ResolvePath(root, "src/index.ts"),
+			want:         true,
+		},
+		{
+			name:         "local self-link with trailing slash stays internal",
+			pkgPath:      packagePath + "/",
+			specifier:    "@repro/self",
+			resolvedPath: tspath.ResolvePath(root, "packages/app/src/index.ts"),
+		},
+		{
+			name:         "unsaved file under symlinked parent stays internal",
+			pkgPath:      tspath.ResolvePath(root, "symlinked-packages/app/src"),
+			specifier:    "@repro/self",
+			resolvedPath: tspath.ResolvePath(root, "symlinked-packages/app/src/newdir/unsaved.ts"),
+		},
+		{
+			name:         "single file symlink stays external",
+			pkgPath:      packagePath,
+			specifier:    "single-link.js",
+			resolvedPath: tspath.ResolvePath(root, "libs/single.js"),
+			want:         true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -388,22 +830,32 @@ func TestModuleSettingsIsExternalModuleInFolder(t *testing.T) {
 				settings["import/external-module-folders"] = tc.folders
 			}
 			compiled := import_utils.CompileModuleSettings(settings)
-			if got := compiled.IsExternalModuleInFolder(p, packagePath, tc.specifier); got != tc.want {
+			if got := compiled.IsExternalModuleInFolder(p, tc.pkgPath, tc.specifier, tc.resolvedPath, import_utils.ExternalResolutionCacheKey{}, tc.resolveWithFS); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
 	}
-	compiled := import_utils.CompileModuleSettings(nil)
-	if compiled.IsExternalModuleInFolder(p, packagePath, "later/subpath") {
-		t.Fatal("missing package was found")
-	}
-	if err := os.MkdirAll(filepath.FromSlash(tspath.ResolvePath(root, "node_modules/later")), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if compiled.IsExternalModuleInFolder(p, packagePath, "later/another-subpath") {
-		t.Fatal("one generation did not share its package lookup")
-	}
-	if !compiled.IsExternalModuleInFolder(newProgram(), packagePath, "later/subpath") {
-		t.Fatal("new generation reused a stale package lookup")
-	}
+
+	t.Run("self-link decision reuses cached re-resolution per program generation", func(t *testing.T) {
+		t.Parallel()
+		compiled := import_utils.CompileModuleSettings(nil)
+		cacheKey := import_utils.ExternalResolutionCacheKey{
+			Resolver:  "default-ts",
+			SourceDir: tspath.ResolvePath(root, "packages/app/src"),
+		}
+		target := tspath.ResolvePath(root, "packages/app/src/index.ts")
+		calls := 0
+		resolve := func(vfs.FS) string {
+			calls++
+			return target
+		}
+		for range 10 {
+			if compiled.IsExternalModuleInFolder(p, packagePath, "@repro/self", target, cacheKey, resolve) {
+				t.Fatal("self-link unexpectedly classified as external")
+			}
+		}
+		if calls != 1 {
+			t.Fatalf("resolveWithFS called %d times, want 1", calls)
+		}
+	})
 }

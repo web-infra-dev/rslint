@@ -46,6 +46,8 @@ type sourceBackend interface {
 	modeForUsageLocation(sourceFile ast.HasFileName, location *ast.StringLiteralLike) core.ResolutionMode
 	resolvedModule(sourceFile ast.HasFileName, moduleName string, mode core.ResolutionMode) *module.ResolvedModule
 	resolveModuleName(moduleName string, containingFile string, mode core.ResolutionMode) *module.ResolvedModule
+	resolutionRedirect(file *ast.SourceFile) (module.ResolvedProjectReference, string)
+	projectReferenceDtsData() *projectReferenceDtsData
 	sourceFileForResolvedModule(fileName string) *ast.SourceFile
 	sourceFile(fileName string) *ast.SourceFile
 	sourceFileByPath(path tspath.Path) *ast.SourceFile
@@ -173,6 +175,26 @@ func (p *Program) Options() *core.CompilerOptions {
 		return nil
 	}
 	return p.source.compilerOptions()
+}
+
+// ResolutionProjectFor returns the effective project-reference redirect,
+// compiler options, and containing filename for sourceFile, matching
+// TypeScript's own file loader when linting files from referenced projects.
+func (p *Program) ResolutionProjectFor(sourceFile *ast.SourceFile) (module.ResolvedProjectReference, *core.CompilerOptions, string) {
+	if !p.IsValid() || sourceFile == nil {
+		return nil, nil, ""
+	}
+	redirect, fileName := p.source.resolutionRedirect(sourceFile)
+	return redirect, module.GetCompilerOptionsWithRedirect(p.source.compilerOptions(), redirect), fileName
+}
+
+// ContentMapperExtensions returns any extra extensions configured by content
+// mappers for module resolution.
+func (p *Program) ContentMapperExtensions() []string {
+	if !p.IsValid() {
+		return nil
+	}
+	return p.source.contentMapperExtensions()
 }
 
 func (p *Program) FS() vfs.FS {
@@ -610,6 +632,13 @@ func (b *compilerBackend) resolvedModule(file ast.HasFileName, name string, mode
 func (b *compilerBackend) resolveModuleName(name string, containingFile string, mode core.ResolutionMode) *module.ResolvedModule {
 	return b.raw.ResolveModuleName(name, containingFile, mode)
 }
+func (b *compilerBackend) resolutionRedirect(file *ast.SourceFile) (module.ResolvedProjectReference, string) {
+	var ref module.ResolvedProjectReference
+	if redirect := b.raw.GetRedirectForResolution(file); redirect != nil {
+		ref = redirect
+	}
+	return ref, b.raw.GetSourceOfProjectReferenceIfOutputIncluded(file)
+}
 func (b *compilerBackend) sourceFileForResolvedModule(fileName string) *ast.SourceFile {
 	return b.raw.GetSourceFileForResolvedModule(fileName)
 }
@@ -764,6 +793,9 @@ func (s *parsedBackend) resolvedModule(file ast.HasFileName, name string, mode c
 func (s *parsedBackend) resolveModuleName(name string, containingFile string, mode core.ResolutionMode) *module.ResolvedModule {
 	resolved, _ := s.resolver.ResolveModuleName(name, containingFile, mode, nil)
 	return resolved
+}
+func (s *parsedBackend) resolutionRedirect(file *ast.SourceFile) (module.ResolvedProjectReference, string) {
+	return nil, file.FileName()
 }
 func (s *parsedBackend) sourceFileForResolvedModule(fileName string) *ast.SourceFile {
 	return s.sourceFile(fileName)
