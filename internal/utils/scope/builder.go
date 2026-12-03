@@ -5,6 +5,13 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+const (
+	scopeChunkSize  = 16
+	varChunkSize    = 32
+	varPtrChunkSize = 32
+	refChunkSize    = 64
+)
+
 // builder walks the AST twice per scope: a hoisting pass that records the
 // declarations belonging to the scope, then a visiting pass that descends into
 // the children which open nested scopes.
@@ -12,15 +19,102 @@ type builder struct {
 	manager           *Manager
 	collectReferences bool
 	referenceNames    map[string]struct{}
+	isJSFile          bool
+
+	curScope    *Scope
+	exprVisitor ast.Visitor
+	stmtVisitor ast.Visitor
+
+	scopeChunk  []Scope
+	varChunk    []Variable
+	varChunks   [][]Variable
+	varPtrChunk []*Variable
+	refChunk    []Reference
+	totalVars   int
 }
 
 func (b *builder) push(kind Kind, block *ast.Node, parent *Scope) *Scope {
-	s := newScope(kind, block, parent)
+	if len(b.scopeChunk) == 0 {
+		b.scopeChunk = make([]Scope, scopeChunkSize)
+	}
+	s := &b.scopeChunk[0]
+	b.scopeChunk = b.scopeChunk[1:]
+	s.Kind = kind
+	s.Block = block
+	s.Parent = parent
 	if parent != nil && parent.GlobalAugmentation {
 		s.GlobalAugmentation = true
 	}
 	b.manager.Scopes = append(b.manager.Scopes, s)
 	return s
+}
+
+func (b *builder) addVar(s *Scope, v Variable) {
+	if len(b.varChunk) == 0 {
+		chunk := make([]Variable, varChunkSize)
+		b.varChunks = append(b.varChunks, chunk)
+		b.varChunk = chunk
+	}
+	slot := &b.varChunk[0]
+	b.varChunk = b.varChunk[1:]
+	*slot = v
+	slot.Scope = s
+	s.varCount++
+	b.totalVars++
+	if s.ByName == nil {
+		s.ByName = make(map[string][]*Variable)
+	}
+	if existing := s.ByName[slot.Name]; len(existing) == 0 {
+		if len(b.varPtrChunk) == 0 {
+			b.varPtrChunk = make([]*Variable, varPtrChunkSize)
+		}
+		entry := b.varPtrChunk[:1:1]
+		b.varPtrChunk = b.varPtrChunk[1:]
+		entry[0] = slot
+		s.ByName[slot.Name] = entry
+	} else {
+		s.ByName[slot.Name] = append(existing, slot)
+	}
+}
+
+func (b *builder) finalizeVars() {
+	if b.totalVars == 0 {
+		return
+	}
+	slab := make([]*Variable, b.totalVars)
+	offset := 0
+	for _, s := range b.manager.Scopes {
+		if n := int(s.varCount); n > 0 {
+			s.Vars = slab[offset : offset : offset+n]
+			offset += n
+		}
+	}
+	remaining := b.totalVars
+	for _, chunk := range b.varChunks {
+		count := min(len(chunk), remaining)
+		for i := range count {
+			v := &chunk[i]
+			v.Scope.Vars = append(v.Scope.Vars, v)
+		}
+		remaining -= count
+	}
+}
+
+func (b *builder) visitExpressionChild(child *ast.Node) bool {
+	b.visitExpression(child, b.curScope)
+	return false
+}
+
+func (b *builder) visitStatementChild(child *ast.Node) bool {
+	b.visitStatement(child, b.curScope)
+	return false
+}
+
+func (b *builder) visitExpressionChildren(node *ast.Node, parent *Scope) {
+	prev := b.curScope
+	b.curScope = parent
+	node.ForEachChild(b.exprVisitor)
+	b.curScope = prev
 }
 
 // reference records `id` as a read/write of whatever binding it resolves to.
@@ -45,13 +139,18 @@ func (b *builder) addReference(id *ast.Node, s *Scope, space ReferenceSpace, pat
 			return
 		}
 	}
-	ref := &Reference{
+	if len(b.refChunk) == 0 {
+		b.refChunk = make([]Reference, refChunkSize)
+	}
+	ref := &b.refChunk[0]
+	b.refChunk = b.refChunk[1:]
+	*ref = Reference{
 		Identifier:       id,
 		From:             s,
 		isValueReference: space.IncludesValue(),
 		isTypeReference:  space.IncludesType(),
 	}
-	s.References = append(s.References, ref)
+	s.refCount++
 	b.manager.References = append(b.manager.References, ref)
 	if patternTarget != nil {
 		if b.manager.PatternTargets == nil {
@@ -72,6 +171,7 @@ func (b *builder) buildProgram(sf *ast.SourceFile) *Scope {
 	for _, stmt := range sf.Statements.Nodes {
 		b.visitStatement(stmt, global)
 	}
+	b.finalizeVars()
 	return global
 }
 
@@ -98,7 +198,7 @@ func (b *builder) addNamedDecl(stmt *ast.Node, s *Scope, kind DefKind, isValue b
 	// and declarations parsed from a .d.ts file, where no local `declare`
 	// modifier is present.
 	isAmbient := ast.HasSyntacticModifier(stmt, ast.ModifierFlagsAmbient) || utils.IsInAmbientContext(stmt)
-	s.Add(&Variable{
+	b.addVar(s, Variable{
 		Name:            n.Text(),
 		ID:              n,
 		DefNode:         stmt,
@@ -116,7 +216,7 @@ func (b *builder) addNamedDecl(stmt *ast.Node, s *Scope, kind DefKind, isValue b
 // (including var) is added and the function's child statements are scanned
 // for nested `var` declarations that also hoist to this scope.
 func (b *builder) hoistStatement(stmt *ast.Node, s *Scope, blockScope bool) {
-	if stmt == nil {
+	if stmt == nil || utils.IsJSDocCommentSyntax(stmt) {
 		return
 	}
 	switch stmt.Kind {
@@ -171,22 +271,10 @@ func (b *builder) hoistStatement(stmt *ast.Node, s *Scope, blockScope bool) {
 	if blockScope {
 		return
 	}
-	// For variable-scope hoisting, recurse into wrapper statements to collect
-	// nested `var` declarations. Skip statement kinds that form scope
-	// boundaries of their own (function / class / module bodies are processed
-	// by visit*).
-	switch stmt.Kind {
-	case ast.KindBlock, ast.KindIfStatement, ast.KindWhileStatement,
-		ast.KindDoStatement, ast.KindTryStatement, ast.KindCatchClause,
-		ast.KindSwitchStatement, ast.KindCaseClause, ast.KindDefaultClause,
-		ast.KindCaseBlock, ast.KindForStatement, ast.KindForInStatement,
-		ast.KindForOfStatement, ast.KindLabeledStatement, ast.KindWithStatement,
-		ast.KindExpressionStatement, ast.KindReturnStatement, ast.KindThrowStatement:
-		stmt.ForEachChild(func(child *ast.Node) bool {
-			b.hoistVarOnly(child, s)
-			return false
-		})
-	}
+	// For variable-scope hoisting, recurse into statement containers to collect
+	// nested `var` declarations without descending into expressions or scope
+	// boundaries (function / class / module bodies).
+	b.hoistVarOnlyChildren(stmt, s)
 }
 
 // hoistFunctionsThroughScopeLessStatement adds function declarations nested
@@ -236,7 +324,7 @@ func hasBlockScopedForInitializer(initializer *ast.Node) bool {
 }
 
 func (b *builder) hoistScopeLessFunction(stmt *ast.Node, s *Scope) {
-	if stmt == nil {
+	if stmt == nil || utils.IsJSDocCommentSyntax(stmt) {
 		return
 	}
 	if stmt.Kind == ast.KindFunctionDeclaration {
@@ -246,11 +334,12 @@ func (b *builder) hoistScopeLessFunction(stmt *ast.Node, s *Scope) {
 	b.hoistFunctionsThroughScopeLessStatement(stmt, s)
 }
 
-// hoistVarOnly walks a subtree and only hoists `var` declarations (into the
-// enclosing function/module/global scope). Function-like nodes and ambient
-// module declarations terminate the walk.
+// hoistVarOnly walks a statement subtree and only hoists `var` declarations
+// (into the enclosing function/module/global scope). Only statement containers
+// are traversed; expressions and nested variable-scope boundaries (functions,
+// classes, modules) cannot declare a hoisted `var` in `s`.
 func (b *builder) hoistVarOnly(node *ast.Node, s *Scope) {
-	if node == nil {
+	if node == nil || utils.IsJSDocCommentSyntax(node) {
 		return
 	}
 	switch node.Kind {
@@ -263,25 +352,94 @@ func (b *builder) hoistVarOnly(node *ast.Node, s *Scope) {
 		return
 	case ast.KindForStatement:
 		fs := node.AsForStatement()
-		if fs != nil && fs.Initializer != nil && fs.Initializer.Kind == ast.KindVariableDeclarationList && utils.IsVarKeyword(fs.Initializer) {
+		if fs == nil {
+			return
+		}
+		if fs.Initializer != nil && fs.Initializer.Kind == ast.KindVariableDeclarationList && utils.IsVarKeyword(fs.Initializer) {
 			b.collectVariableDeclarations(fs.Initializer, s, false)
 		}
+		b.hoistVarOnly(fs.Statement, s)
+		return
 	case ast.KindForInStatement, ast.KindForOfStatement:
 		fs := node.AsForInOrOfStatement()
-		if fs != nil && fs.Initializer != nil && fs.Initializer.Kind == ast.KindVariableDeclarationList && utils.IsVarKeyword(fs.Initializer) {
+		if fs == nil {
+			return
+		}
+		if fs.Initializer != nil && fs.Initializer.Kind == ast.KindVariableDeclarationList && utils.IsVarKeyword(fs.Initializer) {
 			b.collectVariableDeclarations(fs.Initializer, s, false)
 		}
-	case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
-		ast.KindArrowFunction, ast.KindMethodDeclaration,
-		ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor,
-		ast.KindClassStaticBlockDeclaration, ast.KindClassDeclaration,
-		ast.KindClassExpression, ast.KindModuleDeclaration:
+		b.hoistVarOnly(fs.Statement, s)
 		return
 	}
-	node.ForEachChild(func(child *ast.Node) bool {
-		b.hoistVarOnly(child, s)
-		return false
-	})
+	b.hoistVarOnlyChildren(node, s)
+}
+
+func (b *builder) hoistVarOnlyChildren(stmt *ast.Node, s *Scope) {
+	switch stmt.Kind {
+	case ast.KindBlock:
+		if blk := stmt.AsBlock(); blk != nil && blk.Statements != nil {
+			for _, child := range blk.Statements.Nodes {
+				b.hoistVarOnly(child, s)
+			}
+		}
+	case ast.KindIfStatement:
+		if ifStmt := stmt.AsIfStatement(); ifStmt != nil {
+			b.hoistVarOnly(ifStmt.ThenStatement, s)
+			b.hoistVarOnly(ifStmt.ElseStatement, s)
+		}
+	case ast.KindWhileStatement:
+		if ws := stmt.AsWhileStatement(); ws != nil {
+			b.hoistVarOnly(ws.Statement, s)
+		}
+	case ast.KindDoStatement:
+		if ds := stmt.AsDoStatement(); ds != nil {
+			b.hoistVarOnly(ds.Statement, s)
+		}
+	case ast.KindForStatement:
+		if fs := stmt.AsForStatement(); fs != nil {
+			b.hoistVarOnly(fs.Statement, s)
+		}
+	case ast.KindForInStatement, ast.KindForOfStatement:
+		if fs := stmt.AsForInOrOfStatement(); fs != nil {
+			b.hoistVarOnly(fs.Statement, s)
+		}
+	case ast.KindTryStatement:
+		if ts := stmt.AsTryStatement(); ts != nil {
+			b.hoistVarOnly(ts.TryBlock, s)
+			b.hoistVarOnly(ts.CatchClause, s)
+			b.hoistVarOnly(ts.FinallyBlock, s)
+		}
+	case ast.KindCatchClause:
+		if cc := stmt.AsCatchClause(); cc != nil {
+			b.hoistVarOnly(cc.Block, s)
+		}
+	case ast.KindSwitchStatement:
+		if sw := stmt.AsSwitchStatement(); sw != nil && sw.CaseBlock != nil {
+			b.hoistVarOnlyChildren(sw.CaseBlock, s)
+		}
+	case ast.KindCaseBlock:
+		if cb := stmt.AsCaseBlock(); cb != nil && cb.Clauses != nil {
+			for _, clause := range cb.Clauses.Nodes {
+				if clause != nil {
+					b.hoistVarOnlyChildren(clause, s)
+				}
+			}
+		}
+	case ast.KindCaseClause, ast.KindDefaultClause:
+		if c := stmt.AsCaseOrDefaultClause(); c != nil && c.Statements != nil {
+			for _, child := range c.Statements.Nodes {
+				b.hoistVarOnly(child, s)
+			}
+		}
+	case ast.KindLabeledStatement:
+		if ls := stmt.AsLabeledStatement(); ls != nil {
+			b.hoistVarOnly(ls.Statement, s)
+		}
+	case ast.KindWithStatement:
+		if ws := stmt.AsWithStatement(); ws != nil {
+			b.hoistVarOnly(ws.Statement, s)
+		}
+	}
 }
 
 // collectVariableDeclarations walks a VariableDeclarationList and adds each
@@ -297,7 +455,7 @@ func (b *builder) collectVariableDeclarations(declList *ast.Node, s *Scope, decl
 				break
 			}
 		}
-		s.Add(&Variable{
+		b.addVar(s, Variable{
 			Name:            name,
 			ID:              identifier,
 			DefNode:         defNode,
@@ -321,7 +479,7 @@ func (b *builder) collectImport(node *ast.Node, s *Scope) {
 	isTypeImport := importDecl.ImportClause.IsTypeOnly()
 	// Default import.
 	if clause.Name() != nil && clause.Name().Kind == ast.KindIdentifier {
-		s.Add(&Variable{
+		b.addVar(s, Variable{
 			Name:             clause.Name().Text(),
 			ID:               clause.Name(),
 			DefNode:          node,
@@ -338,7 +496,7 @@ func (b *builder) collectImport(node *ast.Node, s *Scope) {
 	case ast.KindNamespaceImport:
 		ns := clause.NamedBindings.AsNamespaceImport()
 		if ns != nil && ns.Name() != nil && ns.Name().Kind == ast.KindIdentifier {
-			s.Add(&Variable{
+			b.addVar(s, Variable{
 				Name:             ns.Name().Text(),
 				ID:               ns.Name(),
 				DefNode:          node,
@@ -362,7 +520,7 @@ func (b *builder) collectImport(node *ast.Node, s *Scope) {
 				continue
 			}
 			specTypeOnly := spec.IsTypeOnly || isTypeImport
-			s.Add(&Variable{
+			b.addVar(s, Variable{
 				Name:             spec.Name().Text(),
 				ID:               spec.Name(),
 				DefNode:          node,
@@ -377,7 +535,7 @@ func (b *builder) collectImport(node *ast.Node, s *Scope) {
 
 // visitStatement recurses into nodes that may create nested scopes.
 func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
-	if stmt == nil {
+	if stmt == nil || utils.IsJSDocCommentSyntax(stmt) {
 		return
 	}
 	switch stmt.Kind {
@@ -482,10 +640,10 @@ func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
 		}
 	default:
 		// Catch-all — traverse children.
-		stmt.ForEachChild(func(child *ast.Node) bool {
-			b.visitStatement(child, parent)
-			return false
-		})
+		prev := b.curScope
+		b.curScope = parent
+		stmt.ForEachChild(b.stmtVisitor)
+		b.curScope = prev
 	}
 }
 
@@ -548,28 +706,33 @@ func (b *builder) visitVarDeclList(declList *ast.Node, parent *Scope) {
 // function / class expressions creating nested scopes, and into computed
 // property keys of object patterns.
 func (b *builder) visitBindingPattern(pattern *ast.Node, parent *Scope) {
-	if pattern == nil {
+	if pattern == nil || !ast.IsBindingPattern(pattern) {
 		return
 	}
-	pattern.ForEachChild(func(child *ast.Node) bool {
-		if child.Kind == ast.KindBindingElement {
-			be := child.AsBindingElement()
-			if be != nil {
-				if be.PropertyName != nil && be.PropertyName.Kind == ast.KindComputedPropertyName {
-					if cpn := be.PropertyName.AsComputedPropertyName(); cpn != nil {
-						b.visitExpression(cpn.Expression, parent)
-					}
-				}
-				if be.Initializer != nil {
-					b.visitExpression(be.Initializer, parent)
-				}
-				if be.Name() != nil {
-					b.visitBindingPattern(be.Name(), parent)
-				}
+	bp := pattern.AsBindingPattern()
+	if bp == nil || bp.Elements == nil {
+		return
+	}
+	for _, child := range bp.Elements.Nodes {
+		if child == nil || child.Kind != ast.KindBindingElement {
+			continue
+		}
+		be := child.AsBindingElement()
+		if be == nil {
+			continue
+		}
+		if be.PropertyName != nil && be.PropertyName.Kind == ast.KindComputedPropertyName {
+			if cpn := be.PropertyName.AsComputedPropertyName(); cpn != nil {
+				b.visitExpression(cpn.Expression, parent)
 			}
 		}
-		return false
-	})
+		if be.Initializer != nil {
+			b.visitExpression(be.Initializer, parent)
+		}
+		if be.Name() != nil && ast.IsBindingPattern(be.Name()) {
+			b.visitBindingPattern(be.Name(), parent)
+		}
+	}
 }
 
 // visitExpression walks an expression to discover nested function/class
@@ -577,6 +740,20 @@ func (b *builder) visitBindingPattern(pattern *ast.Node, parent *Scope) {
 // that reads a binding along the way.
 func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
 	if expr == nil {
+		return
+	}
+	if b.isJSFile {
+		for expr.Kind == ast.KindParenthesizedExpression ||
+			expr.Kind == ast.KindAsExpression ||
+			expr.Kind == ast.KindSatisfiesExpression {
+			unwrapped := utils.JSDocTypeCastExpression(expr)
+			if unwrapped == nil {
+				break
+			}
+			expr = unwrapped
+		}
+	}
+	if utils.IsJSDocCommentSyntax(expr) {
 		return
 	}
 	switch expr.Kind {
@@ -627,10 +804,7 @@ func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
 		b.visitConditionalType(expr, parent)
 		return
 	}
-	expr.ForEachChild(func(child *ast.Node) bool {
-		b.visitExpression(child, parent)
-		return false
-	})
+	b.visitExpressionChildren(expr, parent)
 }
 
 // visitAssignmentPatternType preserves PatternVisitor's value-space traversal
@@ -684,7 +858,7 @@ func (b *builder) visitMappedType(node *ast.Node, outer *Scope) {
 	if mapped.TypeParameter != nil {
 		if tp := mapped.TypeParameter.AsTypeParameterDeclaration(); tp != nil &&
 			tp.Name() != nil && tp.Name().Kind == ast.KindIdentifier {
-			mappedScope.Add(&Variable{
+			b.addVar(mappedScope, Variable{
 				Name:           tp.Name().Text(),
 				ID:             tp.Name(),
 				DefNode:        mapped.TypeParameter,
@@ -694,10 +868,7 @@ func (b *builder) visitMappedType(node *ast.Node, outer *Scope) {
 			})
 		}
 	}
-	node.ForEachChild(func(child *ast.Node) bool {
-		b.visitExpression(child, mappedScope)
-		return false
-	})
+	b.visitExpressionChildren(node, mappedScope)
 }
 
 // visitConditionalType creates a scope for the conditional type so that
@@ -752,10 +923,8 @@ func (b *builder) visitFunctionType(node *ast.Node, outer *Scope) {
 	// A method signature's computed key is evaluated in the enclosing scope.
 	// Only its type parameters, parameters, and return type belong to the
 	// function-type scope.
-	var computedName *ast.Node
 	if ast.IsMethodSignatureDeclaration(node) {
 		if name := node.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
-			computedName = name
 			if cpn := name.AsComputedPropertyName(); cpn != nil {
 				b.visitExpression(cpn.Expression, outer)
 			}
@@ -765,12 +934,12 @@ func (b *builder) visitFunctionType(node *ast.Node, outer *Scope) {
 	s := b.push(KindFunctionType, node, outer)
 	b.addTypeParameters(node, s)
 	b.addParameters(node, s, false)
-	node.ForEachChild(func(child *ast.Node) bool {
-		if child.Kind != ast.KindTypeParameter && child != computedName {
-			b.visitExpression(child, s)
+	for _, param := range node.Parameters() {
+		if param != nil && !utils.IsJSDocCommentSyntax(param) {
+			b.visitExpression(param, s)
 		}
-		return false
-	})
+	}
+	b.visitExpression(node.Type(), s)
 }
 
 // addTypeParameters records `function f<T>` / `class C<T>` / `type X<T>`
@@ -779,14 +948,14 @@ func (b *builder) visitFunctionType(node *ast.Node, outer *Scope) {
 // `<T extends U, U = V>` sees its siblings.
 func (b *builder) addTypeParameters(node *ast.Node, s *Scope) {
 	for _, tp := range node.TypeParameters() {
-		if tp == nil {
+		if tp == nil || utils.IsJSDocCommentSyntax(tp) {
 			continue
 		}
 		tpDecl := tp.AsTypeParameterDeclaration()
 		if tpDecl == nil || tpDecl.Name() == nil || tpDecl.Name().Kind != ast.KindIdentifier {
 			continue
 		}
-		s.Add(&Variable{
+		b.addVar(s, Variable{
 			Name:           tpDecl.Name().Text(),
 			ID:             tpDecl.Name(),
 			DefNode:        tp,
@@ -804,7 +973,7 @@ func (b *builder) addTypeParameters(node *ast.Node, s *Scope) {
 // annotation and initializer so that nested function types create scopes.
 func (b *builder) addParameters(node *ast.Node, s *Scope, recurseAnnotations bool) {
 	for _, param := range node.Parameters() {
-		if param == nil {
+		if param == nil || utils.IsJSDocCommentSyntax(param) {
 			continue
 		}
 		// The `this` pseudo-parameter declares no binding, but its type
@@ -833,11 +1002,11 @@ func (b *builder) addParameters(node *ast.Node, s *Scope, recurseAnnotations boo
 		if isThisParameter || pn == nil {
 			continue
 		}
-		if recurseAnnotations && pn.Kind != ast.KindIdentifier {
+		if recurseAnnotations && ast.IsBindingPattern(pn) {
 			b.visitBindingPattern(pn, s)
 		}
 		utils.CollectBindingNames(pn, func(id *ast.Node, name string) {
-			s.Add(&Variable{
+			b.addVar(s, Variable{
 				Name:           name,
 				ID:             id,
 				DefNode:        param,
@@ -868,7 +1037,7 @@ func (b *builder) visitFunctionLike(node *ast.Node, outer *Scope) {
 	if node.Kind == ast.KindFunctionExpression {
 		if n := node.Name(); n != nil && n.Kind == ast.KindIdentifier {
 			innerFnName := b.push(KindFunctionExprName, node, outer)
-			innerFnName.Add(&Variable{
+			b.addVar(innerFnName, Variable{
 				Name:           n.Text(),
 				ID:             n,
 				DefNode:        node,
@@ -923,7 +1092,7 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 	// expressions — ESLint's scope model duplicates the name here).
 	if n := node.Name(); n != nil && n.Kind == ast.KindIdentifier {
 		_ = isExpression
-		classScope.Add(&Variable{
+		b.addVar(classScope, Variable{
 			Name:           n.Text(),
 			ID:             n,
 			DefNode:        node,
@@ -938,18 +1107,21 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 	// evaluated when the class is defined and can contain IIFEs/arrows whose
 	// body may shadow outer bindings. Walk them inside classScope so that
 	// class type parameters remain visible to type arguments.
-	node.ForEachChild(func(c *ast.Node) bool {
-		if c.Kind == ast.KindHeritageClause {
-			c.ForEachChild(func(t *ast.Node) bool {
-				b.visitExpression(t, classScope)
-				return false
-			})
+	if classData := node.ClassLikeData(); classData != nil && classData.HeritageClauses != nil {
+		for _, clause := range classData.HeritageClauses.Nodes {
+			if clause == nil || utils.IsJSDocCommentSyntax(clause) {
+				continue
+			}
+			if hc := clause.AsHeritageClause(); hc != nil && hc.Types != nil {
+				for _, t := range hc.Types.Nodes {
+					b.visitExpression(t, classScope)
+				}
+			}
 		}
-		return false
-	})
+	}
 
 	for _, member := range node.Members() {
-		if member == nil {
+		if member == nil || utils.IsJSDocCommentSyntax(member) {
 			continue
 		}
 		// Member decorators evaluate when the class is defined; use classScope
@@ -1004,22 +1176,44 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 	}
 }
 
+func hasAuthoredTypeParameters(node *ast.Node) bool {
+	for _, tp := range node.TypeParameters() {
+		if tp != nil && !utils.IsJSDocCommentSyntax(tp) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *builder) visitTypeDecl(node *ast.Node, outer *Scope) {
 	// typescript-eslint only introduces a type scope for generic declarations.
 	// Without type parameters, references in the type belong to the outer scope.
 	typeScope := outer
-	if len(node.TypeParameters()) > 0 {
+	if hasAuthoredTypeParameters(node) {
 		typeScope = b.push(KindType, node, outer)
 		b.addTypeParameters(node, typeScope)
 	}
 	// Recurse into type body / heritage / members to discover FunctionType
 	// and similar type-level scopes.
-	node.ForEachChild(func(child *ast.Node) bool {
-		if child.Kind != ast.KindTypeParameter {
-			b.visitExpression(child, typeScope)
+	switch node.Kind {
+	case ast.KindInterfaceDeclaration:
+		if iface := node.AsInterfaceDeclaration(); iface != nil {
+			if iface.HeritageClauses != nil {
+				for _, clause := range iface.HeritageClauses.Nodes {
+					b.visitExpression(clause, typeScope)
+				}
+			}
+			if iface.Members != nil {
+				for _, member := range iface.Members.Nodes {
+					b.visitExpression(member, typeScope)
+				}
+			}
 		}
-		return false
-	})
+	case ast.KindTypeAliasDeclaration:
+		if ta := node.AsTypeAliasDeclaration(); ta != nil {
+			b.visitExpression(ta.Type, typeScope)
+		}
+	}
 }
 
 func (b *builder) visitEnum(node *ast.Node, outer *Scope) {
@@ -1042,7 +1236,7 @@ func (b *builder) visitEnum(node *ast.Node, outer *Scope) {
 		// "a" = 1, b = a }` reads the member. The literal declares no
 		// identifier though, which keeps rules from reporting at it.
 		if name := em.Name(); name.Kind == ast.KindIdentifier || name.Kind == ast.KindStringLiteral {
-			enumScope.Add(&Variable{
+			b.addVar(enumScope, Variable{
 				Name:           name.Text(),
 				ID:             name,
 				DefNode:        m,
@@ -1215,7 +1409,7 @@ func (b *builder) visitCatch(node *ast.Node, outer *Scope) {
 		vd := cc.VariableDeclaration.AsVariableDeclaration()
 		if vd != nil && vd.Name() != nil {
 			utils.CollectBindingNames(vd.Name(), func(id *ast.Node, name string) {
-				catchScope.Add(&Variable{
+				b.addVar(catchScope, Variable{
 					Name:           name,
 					ID:             id,
 					DefNode:        cc.VariableDeclaration,

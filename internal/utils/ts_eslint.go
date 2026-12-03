@@ -2174,27 +2174,19 @@ func CollectBindingNames(nameNode *ast.Node, callback func(ident *ast.Node, name
 			callback(nameNode, name)
 		}
 
-	case ast.KindObjectBindingPattern:
-		nameNode.ForEachChild(func(child *ast.Node) bool {
-			if child.Kind == ast.KindBindingElement {
+	case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
+		bp := nameNode.AsBindingPattern()
+		if bp == nil || bp.Elements == nil {
+			return
+		}
+		for _, child := range bp.Elements.Nodes {
+			if child != nil && child.Kind == ast.KindBindingElement {
 				bindingElem := child.AsBindingElement()
 				if bindingElem != nil && bindingElem.Name() != nil {
 					CollectBindingNames(bindingElem.Name(), callback)
 				}
 			}
-			return false
-		})
-
-	case ast.KindArrayBindingPattern:
-		nameNode.ForEachChild(func(child *ast.Node) bool {
-			if child.Kind == ast.KindBindingElement {
-				bindingElem := child.AsBindingElement()
-				if bindingElem != nil && bindingElem.Name() != nil {
-					CollectBindingNames(bindingElem.Name(), callback)
-				}
-			}
-			return false
-		})
+		}
 	}
 }
 
@@ -2266,7 +2258,14 @@ func ForEachVariableDeclarationBinding(declarationList *ast.Node, callback func(
 		if variable == nil || variable.Name() == nil {
 			continue
 		}
-		CollectBindingNames(variable.Name(), func(identifier *ast.Node, name string) {
+		nameNode := variable.Name()
+		if nameNode.Kind == ast.KindIdentifier {
+			if name := nameNode.AsIdentifier().Text; name != "" {
+				callback(declaration, nameNode, name)
+			}
+			continue
+		}
+		CollectBindingNames(nameNode, func(identifier *ast.Node, name string) {
 			callback(declaration, identifier, name)
 		})
 	}

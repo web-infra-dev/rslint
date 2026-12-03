@@ -171,26 +171,13 @@ func IsBindingPatternInAssignment(node *ast.Node) bool {
 func IsInDestructuringAssignment(node *ast.Node) bool {
 	current := node
 	for current != nil {
-		parent := current.Parent
-
-		for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
-			parent = parent.Parent
-		}
+		parent := ESTreeParent(current)
 
 		if current.Kind == ast.KindObjectLiteralExpression || current.Kind == ast.KindArrayLiteralExpression {
 			if parent != nil && parent.Kind == ast.KindBinaryExpression {
 				binary := parent.AsBinaryExpression()
 				if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindEqualsToken {
-					leftNode := binary.Left
-					for leftNode != nil && leftNode.Kind == ast.KindParenthesizedExpression {
-						parenExpr := leftNode.AsParenthesizedExpression()
-						if parenExpr != nil {
-							leftNode = parenExpr.Expression
-						} else {
-							break
-						}
-					}
-					return leftNode == current
+					return ESTreeRuntimeExpression(binary.Left) == current
 				}
 			}
 			// Check if this is a destructuring target in for-in/for-of

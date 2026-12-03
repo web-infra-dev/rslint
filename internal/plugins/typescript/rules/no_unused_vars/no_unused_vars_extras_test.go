@@ -542,3 +542,363 @@ export function update(value: unknown) {
 		},
 	)
 }
+
+func TestNoUnusedVarsIgnoresJSDocCommentSyntax(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.allow-js.json",
+		t,
+		&NoUnusedVarsRule,
+		[]rule_tester.ValidTestCase{
+			// Exact repro from REPRO.md: parenthesized extends expression prevents tsgo
+			// from attaching @extends type arguments, leaving reparsed @template T unreferenced.
+			{
+				FileName: "repro.js",
+				Code: `/**
+ * @template T
+ * @extends {Set<T>}
+ */
+export class C extends (Set) {}`,
+			},
+			// Control variants: unparenthesized extends and no extends clause.
+			{
+				FileName: "repro-unparenthesized.js",
+				Code: `/**
+ * @template T
+ * @extends {Set<T>}
+ */
+export class C extends Set {}`,
+			},
+			{
+				FileName: "repro-no-extends.js",
+				Code: `/**
+ * @template T
+ */
+export class C {}`,
+			},
+			// @template on function, arrow, class expression, class method, constructor, getter, and overload.
+			{
+				FileName: "templates-everywhere.js",
+				Code: `/** @template T */
+export function fn() {}
+
+/** @template T */
+export const arrow = () => {};
+
+/** @template T */
+export const Cls = class {};
+
+export class Methods {
+  /** @template T */
+  constructor() {}
+  /** @template T */
+  m() {}
+  /** @template T */
+  get x() { return 1; }
+  /** @template T */
+  prop = () => {};
+}
+
+/**
+ * @overload
+ * @template T
+ * @param {T} x
+ * @returns {T}
+ */
+export function overloaded(x) { return x; }
+
+export function host() {
+  /** @template T */
+  return () => {};
+}`,
+			},
+			// Dotted @typedef (reparsed as ModuleDeclaration) and @import do not bind scope variables.
+			{
+				FileName: "typedef-and-import.js",
+				Code: `/** @typedef {number} Dotted.Alias */
+/** @import { Imported } from "./mod" */
+export function f() {
+  /** @typedef {number} Nested.Alias */
+  return [
+    /** @typedef {number} ArrayDotted.Alias */
+    1,
+  ];
+}`,
+			},
+			// Reparsed @this parameter and JSDoc callback parameter names must not trigger reportUsedIgnorePattern.
+			{
+				FileName: "this-and-callback-param.js",
+				Options: map[string]interface{}{
+					"argsIgnorePattern":       "^(this|_)",
+					"reportUsedIgnorePattern": true,
+				},
+				Code: `/**
+ * @this {any}
+ * @param {(_x: number) => void} cb
+ */
+export function f(cb) { return cb; }`,
+			},
+			// JSDoc casts in destructuring, rest siblings, for-in single-return, storable function, and export default.
+			{
+				FileName: "cast-array-destructure.js",
+				Options:  map[string]interface{}{"destructuredArrayIgnorePattern": "^a"},
+				Code: `let a;
+([/** @type {any} */ (a)] = [1]);`,
+			},
+			{
+				FileName: "cast-outer-array-destructure.js",
+				Options:  map[string]interface{}{"destructuredArrayIgnorePattern": "^a"},
+				Code: `let a;
+(/** @type {any} */ ([a]) = [1]);`,
+			},
+			{
+				FileName: "cast-object-rest.js",
+				Options:  map[string]interface{}{"ignoreRestSiblings": true},
+				Code: `let a, b, rest;
+({ a: /** @type {any} */ (a), /** @satisfies {any} */ b: b, ...rest } = obj);
+export { rest };`,
+			},
+			{
+				FileName: "cast-for-in.js",
+				Code: `let k;
+for (/** @type {any} */ (k) in obj) return;`,
+			},
+			{
+				FileName: "cast-storable-fn.js",
+				Code: `let a = 1;
+a = foo(/** @type {any} */ (function() { return a; }));`,
+			},
+			{
+				FileName: "satisfies-export-default.js",
+				Code: `const val = 1;
+/** @satisfies {any} */
+export default val;`,
+			},
+			// Source-authored TypeScript JSDoc types (?T, !T) must keep type references intact.
+			{
+				FileName: "source-authored-jsdoc-types.ts",
+				Code: `type Foo = number;
+type Bar = string;
+export type Mixed = ?Foo | !Bar | *;`,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Original rspack-plugin-ci AsyncEventIterator.js pattern: reports only unused args `data` and `err`, never `@template T`.
+			{
+				FileName: "AsyncEventIterator.js",
+				Code: `/**
+ * @template {unknown} T
+ * @extends {AsyncIterableIterator<T>}
+ * @extends {AsyncIterator<T>}
+ */
+export default class AsyncEventIterator {
+  constructor() {
+    /**
+     * @member {(data: T) => any} resolve
+     */
+    this.resolve = (data) => {};
+    /**
+     * @member {(err: unknown) => any} reject
+     */
+    this.reject = (err) => {};
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedVar", Line: 11, Column: 21},
+					{MessageId: "unusedVar", Line: 15, Column: 20},
+				},
+			},
+			// Imports referenced only in JSDoc tags or casts remain unused.
+			{
+				FileName: "jsdoc-type-ref.js",
+				Code: `import { Foo } from "./foo";
+/** @type {Foo} */
+export const x = 1;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `/** @type {Foo} */
+export const x = 1;`,
+					}},
+				}},
+			},
+			{
+				FileName: "jsdoc-cast-ref.js",
+				Code: `import { Foo } from "./foo";
+const bar = 1;
+export const x = /** @type {Foo} */ (bar);`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `const bar = 1;
+export const x = /** @type {Foo} */ (bar);`,
+					}},
+				}},
+			},
+			{
+				FileName: "jsdoc-satisfies-ref.js",
+				Code: `import { Foo } from "./foo";
+/** @satisfies {Foo} */
+export const x = 1;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `/** @satisfies {Foo} */
+export const x = 1;`,
+					}},
+				}},
+			},
+			{
+				FileName: "jsdoc-param-returns-this-template-ref.js",
+				Code: `class A {}
+class B {}
+class C {}
+class D {}
+/**
+ * @template {A} T
+ * @this {B}
+ * @param {C} x
+ * @returns {D}
+ */
+export function f(x) { return x; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedVar", Line: 1, Column: 7},
+					{MessageId: "unusedVar", Line: 2, Column: 7},
+					{MessageId: "unusedVar", Line: 3, Column: 7},
+					{MessageId: "unusedVar", Line: 4, Column: 7},
+				},
+			},
+			{
+				FileName: "jsdoc-overload-implements-prop-ref.js",
+				Code: `class A {}
+class B {}
+class C {}
+class D {}
+/** @implements {A} */
+export class Cls {
+  /** @type {B} */
+  prop = 1;
+  /** @satisfies {C} */
+  other = 2;
+  /**
+   * @overload
+   * @param {D} x
+   * @returns {D}
+   */
+  m(x) { return x; }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedVar", Line: 1, Column: 7},
+					{MessageId: "unusedVar", Line: 2, Column: 7},
+					{MessageId: "unusedVar", Line: 3, Column: 7},
+					{MessageId: "unusedVar", Line: 4, Column: 7},
+				},
+			},
+			{
+				FileName: "jsdoc-fn-overload-typedef-callback-ref.js",
+				Code: `class A {}
+class B {}
+class C {}
+/** @typedef {A} Alias */
+/**
+ * @callback Cb
+ * @param {B} x
+ */
+/**
+ * @overload
+ * @param {C} x
+ * @returns {C}
+ */
+export function f(x) { return x; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedVar", Line: 1, Column: 7},
+					{MessageId: "unusedVar", Line: 2, Column: 7},
+					{MessageId: "unusedVar", Line: 3, Column: 7},
+				},
+			},
+			{
+				FileName: "jsdoc-setter-and-bin-assign-ref.js",
+				Code: `class A {}
+class B {}
+class C {}
+const y = 1;
+export const obj = {
+  /** @param {A} x */
+  set foo(x) {},
+  set bar(x = /** @type {B} */ (y)) {},
+};
+export class Cls {
+  constructor() {
+    /** @type {(x: C) => void} */
+    this.fn = (x) => { return x; };
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedVar", Line: 1, Column: 7},
+					{MessageId: "unusedVar", Line: 2, Column: 7},
+					{MessageId: "unusedVar", Line: 3, Column: 7},
+				},
+			},
+			// Self-referencing functions wrapped in JSDoc @satisfies or @type casts remain unused.
+			{
+				FileName: "jsdoc-satisfies-self-fn.js",
+				Code: `/** @satisfies {any} */
+const f = () => { f(); };`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 2, Column: 7}},
+			},
+			{
+				FileName: "jsdoc-type-self-fn.js",
+				Code:     `const f = /** @type {any} */ (() => { f(); });`,
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 1, Column: 7}},
+			},
+			// Write-only, self-modifying, and unused-expression references through JSDoc casts.
+			{
+				FileName: "jsdoc-cast-assign.js",
+				Code: `let a;
+/** @satisfies {number} */ (a) = 1;`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 2, Column: 29}},
+			},
+			{
+				FileName: "jsdoc-cast-double-assign.js",
+				Code: `let a;
+/** @type {any} */ (/** @type {number} */ (a)) = 1;`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 2, Column: 44}},
+			},
+			{
+				FileName: "jsdoc-cast-lhs-rhs-self.js",
+				Code: `let a = 1;
+(/** @type {any} */ (a)) = a + 1;`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 2, Column: 22}},
+			},
+			{
+				FileName: "jsdoc-cast-compound-and-postfix.js",
+				Code: `let a = 1, b = 1, c = 1, d = 1;
+(/** @type {any} */ (a)) += 1;
+(/** @type {any} */ (b))++;
+/** @type {any} */ (c++);
+(/** @type {any} */ (d++), 0);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedVar", Line: 2, Column: 22},
+					{MessageId: "unusedVar", Line: 3, Column: 22},
+					{MessageId: "unusedVar", Line: 4, Column: 21},
+					{MessageId: "unusedVar", Line: 5, Column: 22},
+				},
+			},
+			{
+				FileName: "jsdoc-cast-iife.js",
+				Code: `let a = 1;
+a = (/** @type {any} */ (function() { return a; }))();`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 2, Column: 1}},
+			},
+		},
+	)
+}

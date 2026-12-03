@@ -114,14 +114,9 @@ type Scope struct {
 
 	// GlobalAugmentation is true inside a `declare global { ... }` chain.
 	GlobalAugmentation bool
-}
 
-func newScope(kind Kind, block *ast.Node, parent *Scope) *Scope {
-	return &Scope{
-		Kind:   kind,
-		Block:  block,
-		Parent: parent,
-	}
+	varCount uint32
+	refCount uint32
 }
 
 // Add records a declaration in this scope.
@@ -267,7 +262,10 @@ func Build(sf *ast.SourceFile, opts Options) *Manager {
 		manager:           m,
 		collectReferences: opts.CollectReferences,
 		referenceNames:    opts.ReferenceNames,
+		isJSFile:          sf != nil && ast.IsInJSFile(sf.AsNode()),
 	}
+	b.exprVisitor = b.visitExpressionChild
+	b.stmtVisitor = b.visitStatementChild
 	m.Global = b.buildProgram(sf)
 	if opts.CollectReferences {
 		m.resolveReferences()
@@ -276,9 +274,22 @@ func Build(sf *ast.SourceFile, opts Options) *Manager {
 }
 
 // resolveReferences links each reference to the innermost enclosing scope that
-// declares its name in a way the reference can bind to.
+// declares its name in a way the reference can bind to, and populates each
+// scope's References slice from one contiguous backing slab.
 func (m *Manager) resolveReferences() {
+	if len(m.References) == 0 {
+		return
+	}
+	slab := make([]*Reference, len(m.References))
+	offset := 0
+	for _, s := range m.Scopes {
+		if n := int(s.refCount); n > 0 {
+			s.References = slab[offset : offset : offset+n]
+			offset += n
+		}
+	}
 	for _, ref := range m.References {
+		ref.From.References = append(ref.From.References, ref)
 		ref.Declarations, ref.implicitBinding = m.resolveName(
 			ref.From,
 			ref.Identifier.Pos(),
