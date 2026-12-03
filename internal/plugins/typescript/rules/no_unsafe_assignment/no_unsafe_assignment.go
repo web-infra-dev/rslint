@@ -170,12 +170,9 @@ func hasSpreadAssignment(obj *ast.Node) bool {
 // pure-literal-object initializers. The second return value reports whether
 // any property initializer is itself a nested object literal.
 //
-// Only use this where contextual type lookup cannot trigger expression, call,
-// or `typeof` type-query checking (unannotated non-destructuring
-// VariableDeclaration, unannotated non-static PropertyDeclaration, and
-// unannotated ExportAssignment — in tsgo, JSDoc `@type` tags are reparsed onto
-// `.Type()`, so checking `Type() == nil` guards both TS annotations and JS
-// JSDoc `@type` tags).
+// Only use this for VariableDeclaration, non-static PropertyDeclaration, and
+// ExportAssignment owners, resolving any explicit or JSDoc `.Type()` annotation
+// on the owner directly so `typeof` type queries retain their side effects.
 func isPureLiteralObject(node *ast.Node) (ok bool, hasNested bool) {
 	node = unwrapNonJSDocObjectLiteral(node)
 	if node == nil {
@@ -1117,27 +1114,35 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			checkAssignmentFull(id, init, node)
 		}
 
+		trySkipPureLiteralObject := func(obj *ast.Node, typeOwner *ast.Node) bool {
+			ok, hasNested := isPureLiteralObject(obj)
+			if !ok {
+				return false
+			}
+			// Preserve side effects from resolving the owner's type annotation
+			// (e.g. `ReturnType<typeof fn>` or JSDoc `@type`, which tsgo
+			// reparses onto `.Type()`) without walking every pure literal
+			// property in `checkObjectLiteral`.
+			if typeNode := typeOwner.Type(); typeNode != nil {
+				checker.Checker_getTypeFromTypeNode(ctx.TypeChecker, typeNode)
+			}
+			if hasNested {
+				markPureLiteralObjects(obj, &skippedPureObjectLiterals)
+			}
+			return true
+		}
+
 		canSkipDeclarationInitializer := func(init *ast.Node, decl *ast.Node) bool {
 			if isPureSafeSender(init) {
 				return true
 			}
-			// Compound shortcuts skip Checker.GetTypeAtLocation(init), which
-			// would otherwise resolve the declaration's type annotation via
-			// contextual typing (e.g. `ReturnType<typeof fn>` or JSDoc `@type`,
-			// which tsgo reparses onto `decl.Type()`).
-			if decl.Type() != nil || (decl.Kind == ast.KindPropertyDeclaration && ast.IsStatic(decl)) {
+			if decl.Kind == ast.KindPropertyDeclaration && ast.IsStatic(decl) {
 				return false
 			}
-			if !ast.IsInJSFile(init) && isSideEffectFreeFunction(init) {
+			if decl.Type() == nil && !ast.IsInJSFile(init) && isSideEffectFreeFunction(init) {
 				return true
 			}
-			if ok, hasNested := isPureLiteralObject(init); ok {
-				if hasNested {
-					markPureLiteralObjects(init, &skippedPureObjectLiterals)
-				}
-				return true
-			}
-			return false
+			return trySkipPureLiteralObject(init, decl)
 		}
 
 		return rule.RuleListeners{
@@ -1228,13 +1233,11 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					parent = parent.Parent
 				}
 				if parent != nil && parent.Kind == ast.KindExportAssignment {
+					if trySkipPureLiteralObject(node, parent) {
+						return
+					}
 					if parent.Type() != nil {
 						querySenderType(node)
-					} else if ok, hasNested := isPureLiteralObject(node); ok {
-						if hasNested {
-							markPureLiteralObjects(node, &skippedPureObjectLiterals)
-						}
-						return
 					}
 				}
 				for _, node := range node.AsObjectLiteralExpression().Properties.Nodes {

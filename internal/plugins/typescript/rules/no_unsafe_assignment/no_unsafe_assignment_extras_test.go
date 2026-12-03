@@ -370,12 +370,18 @@ export default {
     d: { e: 2 },
   },
 };
+/** @type {Record<string, string>} */
+export const typedObj = {
+  /** @satisfies {MissingType} */
+  a: "foo",
+};
       `,
 			FileName: "jsdoc-export-default-nested.js",
 			TSConfig: "tsconfig.allowJs.json",
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "anyAssignment", Line: 4},
 				{MessageId: "anyAssignment", Line: 6},
+				{MessageId: "anyAssignment", Line: 12},
 			},
 		},
 		// `as const` must never mask inner `as any`, nested `any` values, spreads, or `void` subexpressions.
@@ -669,7 +675,8 @@ function build(input) {
 		},
 		rule_tester.ValidTestCase{
 			Code: `export const messages = { save: "Save", cancel: "Cancel" };
-export default { ok: "OK", nested: { label: "Done" } };`,
+/** @type {Record<string, string>} */
+export default { ok: "OK", save: "Save" };`,
 			FileName: "plain-js-catalog.js",
 			TSConfig: "tsconfig.allowJs.json",
 		},
