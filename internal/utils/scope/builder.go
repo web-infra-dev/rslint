@@ -126,14 +126,26 @@ func (b *builder) reference(id *ast.Node, s *Scope) {
 	if !b.collectReferences {
 		return
 	}
+	if !b.pruneJSDoc && ast.IsTagName(id) {
+		return
+	}
 	if !IsReferenceIdentifier(id) {
 		return
 	}
 	space := ESLintReferenceSpace(id)
-	if !b.pruneJSDoc && ast.IsPartOfTypeQuery(id) {
-		// In TypeScript's JSDoc mode, `typeof X` resolves X in value space
-		// (matching TypeScript's checker), unlike ESLint's type-only space.
-		space = ReferenceValue
+	if !b.pruneJSDoc {
+		switch {
+		case ast.IsPartOfTypeQuery(id):
+			// In TypeScript's JSDoc mode, `typeof X` resolves X in value space
+			// (matching TypeScript's checker), unlike ESLint's type-only space.
+			space = ReferenceValue
+		case ast.IsJSDocNameReferenceContext(id) ||
+			(id.Parent != nil && id.Parent.Kind == ast.KindExpressionWithTypeArguments &&
+				id.Parent.Parent != nil && id.Parent.Parent.Kind == ast.KindJSDocAugmentsTag):
+			// `@see`, `{@link}`, and unattached `@extends` can bind either a
+			// value or a type/class/namespace declaration.
+			space = ReferenceDual
+		}
 	}
 	b.addReference(id, s, space, nil)
 }
@@ -170,14 +182,17 @@ func (b *builder) addReference(id *ast.Node, s *Scope, space ReferenceSpace, pat
 
 func (b *builder) buildProgram(sf *ast.SourceFile) *Scope {
 	global := b.push(KindGlobal, sf.AsNode(), nil)
-	if sf.Statements == nil {
-		return global
+	if sf.Statements != nil {
+		// First pass: hoist var / function / class / import names into the global scope.
+		b.hoistStatements(sf.Statements.Nodes, global)
+		// Second pass: walk children that introduce nested scopes.
+		for _, stmt := range sf.Statements.Nodes {
+			b.visitStatement(stmt, global)
+		}
 	}
-	// First pass: hoist var / function / class / import names into the global scope.
-	b.hoistStatements(sf.Statements.Nodes, global)
-	// Second pass: walk children that introduce nested scopes.
-	for _, stmt := range sf.Statements.Nodes {
-		b.visitStatement(stmt, global)
+	if !b.pruneJSDoc && b.isJSFile {
+		b.visitExtraJSDoc(sf.AsNode(), global, global)
+		b.visitExtraJSDoc(sf.EndOfFileToken, global, global)
 	}
 	b.finalizeVars()
 	return global
@@ -549,8 +564,10 @@ func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
 	switch stmt.Kind {
 	case ast.KindFunctionDeclaration:
 		b.visitFunctionLike(stmt, parent)
+		return
 	case ast.KindClassDeclaration:
 		b.visitClass(stmt, parent, false)
+		return
 	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindJSTypeAliasDeclaration:
 		b.visitTypeDecl(stmt, parent)
 	case ast.KindEnumDeclaration:
@@ -656,6 +673,9 @@ func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
 			return false
 		})
 	}
+	if !b.pruneJSDoc && b.isJSFile {
+		b.visitExtraJSDocForHost(stmt, parent)
+	}
 }
 
 // visitExportDeclaration records the local name of each `export { local as
@@ -709,6 +729,9 @@ func (b *builder) visitVarDeclList(declList *ast.Node, parent *Scope) {
 		}
 		if vd.Name() != nil {
 			b.visitBindingPattern(vd.Name(), parent)
+		}
+		if !b.pruneJSDoc && b.isJSFile {
+			b.visitExtraJSDocForHost(decl, parent)
 		}
 	}
 }
@@ -770,6 +793,9 @@ func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
 	switch expr.Kind {
 	case ast.KindIdentifier:
 		b.reference(expr, parent)
+		if !b.pruneJSDoc && b.isJSFile {
+			b.visitExtraJSDoc(expr, parent, parent)
+		}
 		return
 	case ast.KindFunctionExpression, ast.KindArrowFunction:
 		b.visitFunctionLike(expr, parent)
@@ -789,6 +815,11 @@ func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
 		return
 	case ast.KindInferType:
 		b.visitInferType(expr, parent)
+		return
+	case ast.KindJSDocParameterTag, ast.KindJSDocPropertyTag:
+		if te := expr.TypeExpression(); te != nil {
+			b.visitExpression(te.Type(), parent)
+		}
 		return
 	case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
 		// A top-level assignment assertion visits its annotation as a type.
@@ -812,7 +843,7 @@ func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
 	}
 	if ast.IsFunctionTypeNode(expr) || ast.IsConstructorTypeNode(expr) ||
 		ast.IsCallSignatureDeclaration(expr) || ast.IsConstructSignatureDeclaration(expr) ||
-		ast.IsMethodSignatureDeclaration(expr) {
+		ast.IsMethodSignatureDeclaration(expr) || (!b.pruneJSDoc && expr.Kind == ast.KindJSDocSignature) {
 		b.visitFunctionType(expr, parent)
 		return
 	}
@@ -821,6 +852,9 @@ func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
 		return
 	}
 	b.visitExpressionChildren(expr, parent)
+	if !b.pruneJSDoc && b.isJSFile {
+		b.visitExtraJSDocForHost(expr, parent)
+	}
 }
 
 // visitAssignmentPatternType preserves PatternVisitor's value-space traversal
@@ -1021,6 +1055,9 @@ func (b *builder) addParameters(node *ast.Node, s *Scope, recurseAnnotations boo
 			if init := param.Initializer(); init != nil {
 				b.visitExpression(init, s)
 			}
+			if !b.pruneJSDoc && b.isJSFile {
+				b.visitExtraJSDoc(param, s, s)
+			}
 		}
 		if isThisParameter || pn == nil {
 			continue
@@ -1084,10 +1121,14 @@ func (b *builder) visitFunctionLike(node *ast.Node, outer *Scope) {
 	}
 	// When IncludeJSDoc is enabled, a JSDoc `@type {(x: T) => U}` on a
 	// function declaration is reparsed into `FullSignature`. That standalone
-	// signature evaluates in `outer` (outside the implementation's parameters).
+	// signature evaluates in `fnExprScope` (outside the implementation's
+	// parameters, while keeping a named function expression's own name visible).
 	if !b.pruneJSDoc {
 		if fnData := node.FunctionLikeData(); fnData != nil && fnData.FullSignature != nil {
-			b.visitExpression(fnData.FullSignature, outer)
+			b.visitExpression(fnData.FullSignature, fnExprScope)
+		}
+		if b.isJSFile {
+			b.visitExtraJSDoc(node, fnExprScope, fnScope)
 		}
 	}
 
@@ -1181,6 +1222,9 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 			if init := member.Initializer(); init != nil {
 				b.visitExpression(init, b.push(KindClassFieldInitializer, init, classScope))
 			}
+			if !b.pruneJSDoc && b.isJSFile {
+				b.visitExtraJSDocForHost(member, classScope)
+			}
 		case ast.KindIndexSignature:
 			// `[key: string]: T` — the key type and the result type are both
 			// evaluated in the class scope. The key itself binds nothing.
@@ -1190,6 +1234,9 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 				}
 			}
 			b.visitExpression(member.Type(), classScope)
+			if !b.pruneJSDoc && b.isJSFile {
+				b.visitExtraJSDoc(member, classScope, classScope)
+			}
 		case ast.KindClassStaticBlockDeclaration:
 			sb := member.AsClassStaticBlockDeclaration()
 			if sb != nil && sb.Body != nil && sb.Body.Kind == ast.KindBlock {
@@ -1203,7 +1250,13 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 					}
 				}
 			}
+			if !b.pruneJSDoc && b.isJSFile {
+				b.visitExtraJSDoc(member, classScope, classScope)
+			}
 		}
+	}
+	if !b.pruneJSDoc && b.isJSFile {
+		b.visitExtraJSDoc(node, outer, classScope)
 	}
 }
 
@@ -1514,6 +1567,9 @@ func (b *builder) visitSwitchCases(sw *ast.SwitchStatement, outer *Scope) {
 			for _, s := range c.Statements.Nodes {
 				b.visitStatement(s, switchScope)
 			}
+		}
+		if !b.pruneJSDoc && b.isJSFile {
+			b.visitExtraJSDoc(clause, switchScope, switchScope)
 		}
 	}
 }

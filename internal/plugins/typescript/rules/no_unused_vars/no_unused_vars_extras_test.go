@@ -2021,6 +2021,170 @@ export function identity(x) { return x; }`,
 export function identity(x) { return x; }`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 1, Column: 10}},
 			},
+			// `{@link}` inside `@param`, `@typedef`, `@callback`, and `@overload`
+			// descriptions still requires the imported target for Go to Definition
+			// (both autofix withholding and default sibling suggestion).
+			{
+				FileName: "jsdoc-link-in-tag-descriptions-withheld.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { ParamLink, TypedefLink, CallbackLink, OverloadLink } from './model.js';
+/** @param {number} x See {@link ParamLink}. */
+export function format(x) { return x; }
+/** @typedef {number} Num See {@link TypedefLink}. */
+/**
+ * @callback Handler
+ * @param {number} x See {@link CallbackLink}.
+ * @returns {void}
+ */
+/**
+ * @overload
+ * @param {number} x See {@link OverloadLink}.
+ * @returns {number}
+ */
+export function run(x) { return x; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar", Line: 1, Column: 10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { TypedefLink, CallbackLink, OverloadLink } from './model.js';
+/** @param {number} x See {@link ParamLink}. */
+export function format(x) { return x; }
+/** @typedef {number} Num See {@link TypedefLink}. */
+/**
+ * @callback Handler
+ * @param {number} x See {@link CallbackLink}.
+ * @returns {void}
+ */
+/**
+ * @overload
+ * @param {number} x See {@link OverloadLink}.
+ * @returns {number}
+ */
+export function run(x) { return x; }`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 21,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { ParamLink, CallbackLink, OverloadLink } from './model.js';
+/** @param {number} x See {@link ParamLink}. */
+export function format(x) { return x; }
+/** @typedef {number} Num See {@link TypedefLink}. */
+/**
+ * @callback Handler
+ * @param {number} x See {@link CallbackLink}.
+ * @returns {void}
+ */
+/**
+ * @overload
+ * @param {number} x See {@link OverloadLink}.
+ * @returns {number}
+ */
+export function run(x) { return x; }`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 34,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { ParamLink, TypedefLink, OverloadLink } from './model.js';
+/** @param {number} x See {@link ParamLink}. */
+export function format(x) { return x; }
+/** @typedef {number} Num See {@link TypedefLink}. */
+/**
+ * @callback Handler
+ * @param {number} x See {@link CallbackLink}.
+ * @returns {void}
+ */
+/**
+ * @overload
+ * @param {number} x See {@link OverloadLink}.
+ * @returns {number}
+ */
+export function run(x) { return x; }`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 48,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { ParamLink, TypedefLink, CallbackLink } from './model.js';
+/** @param {number} x See {@link ParamLink}. */
+export function format(x) { return x; }
+/** @typedef {number} Num See {@link TypedefLink}. */
+/**
+ * @callback Handler
+ * @param {number} x See {@link CallbackLink}.
+ * @returns {void}
+ */
+/**
+ * @overload
+ * @param {number} x See {@link OverloadLink}.
+ * @returns {number}
+ */
+export function run(x) { return x; }`,
+						}},
+					},
+				},
+			},
+			{
+				FileName: "jsdoc-link-in-param-description-suggestion-mixed.js",
+				Code: `import { Model, Unused } from './model.js';
+/** @param {number} x See {@link Model}. */
+export function format(x) { return x; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar", Line: 1, Column: 10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Unused } from './model.js';
+/** @param {number} x See {@link Model}. */
+export function format(x) { return x; }`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 17,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Model } from './model.js';
+/** @param {number} x See {@link Model}. */
+export function format(x) { return x; }`,
+						}},
+					},
+				},
+			},
+			// Local top-level `@typedef` supplying a type-only reference, earlier
+			// JSDoc block inline generic `<Model>`, and named function expression
+			// `typeof Model` self-reference all allow autofix removal of the
+			// unused import.
+			{
+				FileName: "jsdoc-autofix-typedef-type-only-earlier-generic-and-named-fn.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `/** @typedef {string} Token */
+import { Token, EarlierGeneric, SelfFn } from './model.js';
+/** @typedef {Token} ApiToken */
+/** @type {<EarlierGeneric>(value: EarlierGeneric) => EarlierGeneric} */
+/** Details. */
+export const identity = value => value;
+export const make = /** @type {(x: typeof SelfFn) => number} */ function SelfFn(x) {
+  return Number(Boolean(x));
+};`,
+				Output: []string{`/** @typedef {string} Token */
+/** @typedef {Token} ApiToken */
+/** @type {<EarlierGeneric>(value: EarlierGeneric) => EarlierGeneric} */
+/** Details. */
+export const identity = value => value;
+export const make = /** @type {(x: typeof SelfFn) => number} */ function SelfFn(x) {
+  return Number(Boolean(x));
+};`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedVar", Line: 2, Column: 10},
+					{MessageId: "unusedVar", Line: 2, Column: 17},
+					{MessageId: "unusedVar", Line: 2, Column: 33},
+				},
+			},
 			// Non-reference JSDoc positions (param/typedef/template names, import() qualifier, @import)
 			// do NOT withhold autofix.
 			{

@@ -45,10 +45,10 @@ func (k DefKind) DeclaresValue() bool {
 	return true
 }
 
-// declaresType reports whether the binding exists in type space — whether a
+// DeclaresType reports whether the binding exists in type space — whether a
 // type annotation can name it. Mirrors eslint-scope's
 // `Definition#isTypeDefinition`.
-func (k DefKind) declaresType() bool {
+func (k DefKind) DeclaresType() bool {
 	switch k {
 	case DefClassName, DefClassInnerName, DefImport, DefType,
 		DefEnumName, DefEnumMember, DefNamespaceName, DefTypeParameter:
@@ -380,7 +380,7 @@ func (s *Scope) bindsAt(pos int, isValue, isType bool, declarations []*Variable)
 			continue
 		}
 		if (isValue && declaration.Kind.DeclaresValue()) ||
-			(isType && declaration.Kind.declaresType()) {
+			(isType && declaration.Kind.DeclaresType()) {
 			return true
 		}
 	}
