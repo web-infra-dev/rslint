@@ -676,6 +676,39 @@ func TestPatternCacheAdmissionAndErrors(t *testing.T) {
 	}
 }
 
+func TestCaseCloseClass(t *testing.T) {
+	tests := []struct {
+		body       string
+		unicode    bool
+		wantPrefix string
+		wantExtras string
+	}{
+		// Negated classes with a leading literal hyphen must not read `^-<ch>` as a range.
+		{body: "^- a", unicode: false, wantPrefix: "^- a", wantExtras: "A"},
+		{body: "^-z", unicode: false, wantPrefix: "^-z", wantExtras: "Z"},
+		{body: "^a-", unicode: false, wantPrefix: `^a\-`, wantExtras: "A"},
+		{body: "^-", unicode: false, wantPrefix: "^-", wantExtras: ""},
+		{body: "^", unicode: false, wantPrefix: "^", wantExtras: ""},
+		// A second `^` after negation is a literal member and can bound a range.
+		{body: "^^a", unicode: false, wantPrefix: "^^a", wantExtras: "A"},
+		{body: `^\^a`, unicode: false, wantPrefix: `^\^a`, wantExtras: "A"},
+		{body: `\^a`, unicode: false, wantPrefix: `\^a`, wantExtras: "A"},
+		{body: `^\]a\-z`, unicode: false, wantPrefix: `^\]a\-z`, wantExtras: "AZ"},
+	}
+	for _, tt := range tests {
+		got := CaseCloseClass(tt.body, tt.unicode)
+		if !strings.HasPrefix(got, tt.wantPrefix) {
+			t.Errorf("CaseCloseClass(%q, %v) = %q, want prefix %q", tt.body, tt.unicode, got, tt.wantPrefix)
+			continue
+		}
+		gotExtras := []rune(got[len(tt.wantPrefix):])
+		slices.Sort(gotExtras)
+		if string(gotExtras) != tt.wantExtras {
+			t.Errorf("CaseCloseClass(%q, %v) extras = %q (full %q), want %q", tt.body, tt.unicode, string(gotExtras), got, tt.wantExtras)
+		}
+	}
+}
+
 func FuzzCompileAndReplace(f *testing.F) {
 	for _, source := range []string{`(?<a>a)(b)\1`, `(?<3>a)(b)`, `(?<0>a)`, `(?<a>a)(?<b-a>b)`, `(?<x>a)|(?<x>b)`, `\((a)[()]`, `(?<=a)(b)`} {
 		f.Add(source, "ab", "$1:$2:$<a>:$<0>:$99")

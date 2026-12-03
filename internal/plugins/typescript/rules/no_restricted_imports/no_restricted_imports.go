@@ -38,11 +38,11 @@ var NoRestrictedImportsRule = rule.CreateRule(rule.Rule{
 	Name:   "no-restricted-imports",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		engine := core.NewEngine(options)
+		engine := core.NewEngineForContext(ctx, "@typescript-eslint/no-restricted-imports", options)
 		if !engine.IsActive() {
 			return rule.RuleListeners{}
 		}
-		isAllowedTypeSource := core.BuildAllowTypeImportSourceFilter(options)
+		isAllowedTypeSource := engine.AllowTypeImportSourceFilter()
 
 		return rule.RuleListeners{
 			ast.KindImportDeclaration: func(node *ast.Node) {

@@ -43,8 +43,14 @@ func CaseClass(r rune, unicode bool) (string, bool) {
 // how JavaScript reads one too: `[^a]` asks whether any member compares equal
 // to the character at hand, and answers no to `A`.
 func CaseCloseClass(body string, unicode bool) string {
+	prefix := ""
+	members := body
+	if strings.HasPrefix(members, "^") {
+		prefix = "^"
+		members = members[1:]
+	}
 	options := rewriteOptions{ignoreCase: true, unicode: unicode}
-	atoms, _, err := classAtoms(body, options, escapeContext{unicode: unicode})
+	atoms, _, err := classAtoms(members, options, escapeContext{unicode: unicode})
 	if err != nil {
 		return body
 	}
@@ -52,7 +58,7 @@ func CaseCloseClass(body string, unicode bool) string {
 	if extras == "" {
 		return body
 	}
-	return escapeTrailingDash(body) + extras
+	return prefix + escapeTrailingDash(members) + extras
 }
 
 // EscapeClassRune escapes a character that would carry a meaning of its own

@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/gitignore"
 )
 
 //go:embed no_restricted_imports.schema.json
@@ -62,107 +63,14 @@ type restrictedPathEntry struct {
 // restrictedPatternGroup represents one entry from the "patterns" config option.
 // It matches import sources via either gitignore-style globs or regex.
 type restrictedPatternGroup struct {
-	matcher                *ignoreMatcher   // gitignore-style matcher (from "group")
-	regexMatcher           *esregexp.RegExp // regex matcher (from "regex"); uses regexp2 for JS-compatible lookahead/lookbehind
+	matcher                *gitignore.Matcher // "group" patterns, matched with gitignore semantics
+	regexMatcher           *esregexp.RegExp   // regex matcher (from "regex"); uses regexp2 for JS-compatible lookahead/lookbehind
 	customMessage          string
 	importNames            []string
 	importNamePattern      *esregexp.RegExp
 	allowImportNames       []string
 	allowImportNamePattern *esregexp.RegExp
 	allowTypeImports       bool
-}
-
-// --- Gitignore-style Pattern Matcher ---
-//
-// Implements matching compatible with the npm `ignore` package used by ESLint.
-// Key behaviors:
-//   - Pattern without "/" matches at any depth (e.g., "bar" matches "foo/bar")
-//   - Pattern with "/" is anchored to root (e.g., "foo/bar" matches only "foo/bar")
-//   - "!" prefix negates a pattern; later patterns override earlier ones
-//   - "#" prefix is a comment (skipped)
-//   - Case-insensitive by default
-
-type ignoreMatcher struct {
-	patterns      []ignorePattern
-	caseSensitive bool
-}
-
-type ignorePattern struct {
-	negated bool
-	glob    string
-}
-
-func newIgnoreMatcher(patterns []string, caseSensitive bool) *ignoreMatcher {
-	m := &ignoreMatcher{caseSensitive: caseSensitive}
-	for _, raw := range patterns {
-		p := raw
-
-		negated := false
-		if strings.HasPrefix(p, "!") {
-			negated = true
-			p = p[1:]
-		}
-
-		if p == "" || strings.HasPrefix(p, "#") {
-			continue
-		}
-
-		// Escaped # → literal #
-		if strings.HasPrefix(p, "\\#") {
-			p = "#" + p[2:]
-		}
-
-		p = strings.TrimSuffix(p, "/")
-		if p == "" {
-			continue
-		}
-
-		// No "/" → match at any depth (gitignore: unrooted pattern)
-		if !strings.Contains(p, "/") {
-			p = "**/" + p
-		} else if strings.HasPrefix(p, "/") {
-			p = p[1:] // Leading "/" → anchored to root
-		}
-
-		m.patterns = append(m.patterns, ignorePattern{negated: negated, glob: p})
-	}
-	return m
-}
-
-// ignores returns true if path is matched (and not negated) by any pattern.
-func (m *ignoreMatcher) ignores(path string) bool {
-	ignored := false
-	for _, p := range m.patterns {
-		glob := p.glob
-		testPath := path
-		if !m.caseSensitive {
-			glob = ecmascript.StringToLowerCase(glob)
-			testPath = ecmascript.StringToLowerCase(testPath)
-		}
-		if matchIgnore(glob, testPath) {
-			ignored = !p.negated
-		}
-	}
-	return ignored
-}
-
-// matchIgnore checks for an exact match, then tries directory-prefix matching:
-// if any prefix of path (at a '/' boundary) matches the glob, the full path is
-// considered matched (gitignore directory semantics — matched directories include
-// all their contents). We skip empty-segment boundaries from "//" so that
-// doublestar's `*` (which matches zero chars) doesn't produce false positives.
-func matchIgnore(glob, path string) bool {
-	if utils.MatchGlob(glob, path) {
-		return true
-	}
-	for i := len(path) - 1; i > 0; i-- {
-		if path[i] == '/' && path[i-1] != '/' {
-			if utils.MatchGlob(glob, path[:i]) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // --- Public API for the typescript-eslint variant ---
@@ -202,16 +110,55 @@ func (o *OrderedImportNames) Add(name string, spec SpecifierInfo) {
 
 // Engine encapsulates parsed restriction options. It is the building block
 // shared by NoRestrictedImportsRule (core) and the typescript-eslint variant.
-// Construct with NewEngine and call Check per declaration.
+// Construct with NewEngine or NewEngineForContext and call Check per declaration.
 type Engine struct {
-	grouped  map[string][]restrictedPathEntry
-	patterns []restrictedPatternGroup
+	grouped                     map[string][]restrictedPathEntry
+	patterns                    []restrictedPatternGroup
+	allowTypeImportSourceFilter func(source string) bool
+}
+
+type engineEnvironmentKey struct {
+	ruleName string
+	first    *any
+	length   int
 }
 
 // NewEngine parses options and returns an Engine.
 func NewEngine(options []any) *Engine {
 	g, p := parseOptions(options)
-	return &Engine{grouped: g, patterns: p}
+	return &Engine{
+		grouped:                     g,
+		patterns:                    p,
+		allowTypeImportSourceFilter: buildAllowTypeImportSourceFilter(g, p),
+	}
+}
+
+// NewEngineForContext returns an Engine for options, reusing the parsed engine
+// across files that share an immutable RuleEnvironment and Program generation.
+// Contexts without a bound environment parse options directly while still
+// hitting the bounded glob and regexp caches.
+func NewEngineForContext(ctx rule.RuleContext, ruleName string, options []any) *Engine {
+	if len(options) == 0 {
+		return &Engine{}
+	}
+	key := engineEnvironmentKey{
+		ruleName: ruleName,
+		first:    &options[0],
+		length:   len(options),
+	}
+	return rule.CachedByEnvironment(ctx, key, func() *Engine {
+		return NewEngine(options)
+	})
+}
+
+// AllowTypeImportSourceFilter returns the source-level short-circuit predicate
+// derived from the engine's parsed options, or nil when no entry sets
+// allowTypeImports=true.
+func (e *Engine) AllowTypeImportSourceFilter() func(source string) bool {
+	if e == nil {
+		return nil
+	}
+	return e.allowTypeImportSourceFilter
 }
 
 // IsActive reports whether the engine has any restrictions configured. When
@@ -262,7 +209,10 @@ func IsTypeOnlyDeclaration(node *ast.Node) bool {
 // for the same name with allowTypeImports both true and false) would diverge
 // from upstream — upstream skips on any "true", rslint core checks per-entry.
 func BuildAllowTypeImportSourceFilter(options []any) func(source string) bool {
-	grouped, patterns := parseOptions(options)
+	return NewEngine(options).AllowTypeImportSourceFilter()
+}
+
+func buildAllowTypeImportSourceFilter(grouped map[string][]restrictedPathEntry, patterns []restrictedPatternGroup) func(source string) bool {
 	if len(grouped) == 0 && len(patterns) == 0 {
 		return nil
 	}
@@ -280,7 +230,7 @@ func BuildAllowTypeImportSourceFilter(options []any) func(source string) bool {
 		}
 	}
 
-	allowedPatterns := make([]*restrictedPatternGroup, 0)
+	var allowedPatterns []*restrictedPatternGroup
 	for i := range patterns {
 		if patterns[i].allowTypeImports {
 			allowedPatterns = append(allowedPatterns, &patterns[i])
@@ -311,10 +261,8 @@ func BuildAllowTypeImportSourceFilter(options []any) func(source string) bool {
 //   2. Single object with paths/patterns: [{ paths: [...], patterns: [...] }]
 
 func parseOptions(arr []any) (groupedPaths map[string][]restrictedPathEntry, patternGroups []restrictedPatternGroup) {
-	groupedPaths = make(map[string][]restrictedPathEntry)
-
 	if len(arr) == 0 {
-		return groupedPaths, patternGroups
+		return nil, nil
 	}
 
 	// Detect format 2: first element is an object with "paths" or "patterns" key
@@ -347,22 +295,25 @@ func parseOptions(arr []any) (groupedPaths map[string][]restrictedPathEntry, pat
 	}
 
 	// Parse restricted paths
-	for _, item := range restrictedPathsList {
-		switch v := item.(type) {
-		case string:
-			groupedPaths[v] = append(groupedPaths[v], restrictedPathEntry{})
-		case map[string]interface{}:
-			name, _ := v["name"].(string)
-			rp := restrictedPathEntry{}
-			if msg, ok := v["message"].(string); ok {
-				rp.message = msg
+	if len(restrictedPathsList) > 0 {
+		groupedPaths = make(map[string][]restrictedPathEntry, len(restrictedPathsList))
+		for _, item := range restrictedPathsList {
+			switch v := item.(type) {
+			case string:
+				groupedPaths[v] = append(groupedPaths[v], restrictedPathEntry{})
+			case map[string]interface{}:
+				name, _ := v["name"].(string)
+				rp := restrictedPathEntry{}
+				if msg, ok := v["message"].(string); ok {
+					rp.message = msg
+				}
+				rp.importNames = utils.ToStringSlice(v["importNames"])
+				rp.allowImportNames = utils.ToStringSlice(v["allowImportNames"])
+				if b, ok := v["allowTypeImports"].(bool); ok {
+					rp.allowTypeImports = b
+				}
+				groupedPaths[name] = append(groupedPaths[name], rp)
 			}
-			rp.importNames = utils.ToStringSlice(v["importNames"])
-			rp.allowImportNames = utils.ToStringSlice(v["allowImportNames"])
-			if b, ok := v["allowTypeImports"].(bool); ok {
-				rp.allowTypeImports = b
-			}
-			groupedPaths[name] = append(groupedPaths[name], rp)
 		}
 	}
 
@@ -370,17 +321,22 @@ func parseOptions(arr []any) (groupedPaths map[string][]restrictedPathEntry, pat
 	if len(restrictedPatternsList) > 0 {
 		if _, isString := restrictedPatternsList[0].(string); isString {
 			// String array → single implicit group
-			var group []string
+			group := make([]string, 0, len(restrictedPatternsList))
 			for _, p := range restrictedPatternsList {
 				if s, ok := p.(string); ok {
 					group = append(group, s)
 				}
 			}
-			patternGroups = append(patternGroups, restrictedPatternGroup{
-				matcher: newIgnoreMatcher(group, false),
-			})
+			patternGroups = []restrictedPatternGroup{{
+				matcher: gitignore.NewMatcherWithOptions(group, gitignore.Options{
+					CaseSensitive:        false,
+					AllowRelativePaths:   true,
+					RejectMalformedClass: true,
+				}),
+			}}
 		} else {
 			// Object array → one group per object
+			patternGroups = make([]restrictedPatternGroup, 0, len(restrictedPatternsList))
 			for _, item := range restrictedPatternsList {
 				obj, ok := item.(map[string]interface{})
 				if !ok {
@@ -392,7 +348,11 @@ func parseOptions(arr []any) (groupedPaths map[string][]restrictedPathEntry, pat
 					caseSensitive = cs
 				}
 				if group := utils.ToStringSlice(obj["group"]); len(group) > 0 {
-					pg.matcher = newIgnoreMatcher(group, caseSensitive)
+					pg.matcher = gitignore.NewMatcherWithOptions(group, gitignore.Options{
+						CaseSensitive:        caseSensitive,
+						AllowRelativePaths:   true,
+						RejectMalformedClass: true,
+					})
 				}
 				if regexStr, ok := obj["regex"].(string); ok {
 					flags := "iu"
@@ -434,19 +394,9 @@ var NoRestrictedImportsRule = rule.Rule{
 	Name:   "no-restricted-imports",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		groupedPaths, patternGroups := parseOptions(options)
-
-		if len(groupedPaths) == 0 && len(patternGroups) == 0 {
+		engine := NewEngineForContext(ctx, "no-restricted-imports", options)
+		if !engine.IsActive() {
 			return rule.RuleListeners{}
-		}
-
-		checkNode := func(node *ast.Node, importSource string, importNames *orderedImportNames) {
-			checkRestrictedPathAndReport(&ctx, node, importSource, importNames, groupedPaths)
-			for i := range patternGroups {
-				if isRestrictedPattern(importSource, &patternGroups[i]) {
-					reportPathForPatterns(&ctx, node, &patternGroups[i], importNames, importSource)
-				}
-			}
 		}
 
 		return rule.RuleListeners{
@@ -459,7 +409,7 @@ var NoRestrictedImportsRule = rule.Rule{
 				if importSource == "" {
 					return
 				}
-				checkNode(node, importSource, extractImportNames(importDecl))
+				engine.Check(&ctx, node, importSource, extractImportNames(importDecl))
 			},
 			ast.KindExportDeclaration: func(node *ast.Node) {
 				exportDecl := node.AsExportDeclaration()
@@ -470,7 +420,7 @@ var NoRestrictedImportsRule = rule.Rule{
 				if importSource == "" {
 					return
 				}
-				checkNode(node, importSource, extractExportNames(exportDecl))
+				engine.Check(&ctx, node, importSource, extractExportNames(exportDecl))
 			},
 			ast.KindImportEqualsDeclaration: func(node *ast.Node) {
 				ieDecl := node.AsImportEqualsDeclaration()
@@ -491,7 +441,7 @@ var NoRestrictedImportsRule = rule.Rule{
 				if importSource == "" {
 					return
 				}
-				checkNode(node, importSource, newOrderedImportNames())
+				engine.Check(&ctx, node, importSource, newOrderedImportNames())
 			},
 		}
 	},
@@ -732,7 +682,7 @@ func isRestrictedPattern(importSource string, group *restrictedPatternGroup) boo
 		return group.regexMatcher.Test(importSource)
 	}
 	if group.matcher != nil {
-		return group.matcher.ignores(importSource)
+		return group.matcher.Match(importSource)
 	}
 	return false
 }
