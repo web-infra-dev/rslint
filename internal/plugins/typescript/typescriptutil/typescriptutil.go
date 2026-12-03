@@ -11,121 +11,26 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+const allLocalBindingSpaces = ast.SymbolFlagsValue | ast.SymbolFlagsType | ast.SymbolFlagsNamespace | ast.SymbolFlagsAlias
+
 // IsReferenceToGlobalIdentifier mirrors typescript-eslint's
-// `isReferenceToGlobalFunction` helper: an identifier counts as referring to
-// a lib.d.ts-provided global only when no user-source declaration in the
-// *current file* provides a binding for it.
+// `ASTUtils.findVariable(scope, name) -> !variable?.defs.length` global check:
+// an identifier counts as referring to a global only when no declaration in
+// the current file's enclosing lexical scopes binds it in any declaration
+// space (value, type, namespace, or alias).
 //
-// The check is layered to match the upstream ESLint scope-manager behavior
-// across the cases tsgo's TypeChecker handles inconsistently:
-//
-//  1. The TypeChecker side — if `GetSymbolAtLocation` resolves the
-//     identifier to a symbol whose declarations include any from the current
-//     source file, treat the reference as locally bound. This covers
-//     declaration merging (e.g. a same-file `interface Function {...}` that
-//     augments the lib type) and value-side bindings (`class`, `let`,
-//     `function`).
-//
-//  2. The lexical scope side — if any enclosing block, function body,
-//     module declaration, or SourceFile statement list directly declares a
-//     `type` alias, `interface`, `class`, `enum`, `namespace`, `var`,
-//     `let`, `const`, `function`, or `import` with the same identifier
-//     name, treat the reference as locally bound. This catches the
-//     script-scope cases where a `type Number = 0 | 1` collides with the
-//     lib `interface Number` and tsgo's checker resolves to the lib symbol
-//     anyway — upstream's ESLint scope manager sees the local def and
-//     stays silent.
-//
-// Returns true only when neither path finds a local binding (or the
-// TypeChecker is unavailable AND the lexical walk also fails), matching
-// upstream's "unresolved means global" fallback.
+// Delegating to ctx.Refs.ResolveInFileWithMeaning walks the binder's lexical
+// scope tables in O(scope depth) without rescanning file statements, and
+// ignores declarations in lib files or `declare global { ... }` augmentations
+// outside the augmentation block itself.
 func IsReferenceToGlobalIdentifier(ctx rule.RuleContext, ident *ast.Node) bool {
 	if ident == nil || ident.Kind != ast.KindIdentifier {
 		return true
 	}
-	name := ident.AsIdentifier().Text
-
-	if ctx.TypeChecker != nil {
-		if sym := ctx.TypeChecker.GetSymbolAtLocation(ident); sym != nil {
-			for _, decl := range sym.Declarations {
-				if decl == nil {
-					continue
-				}
-				if ast.GetSourceFileOfNode(decl) == ctx.SourceFile {
-					return false
-				}
-			}
-		}
-	}
-
-	if hasLocalTypeOrValueDeclaration(ident, name) {
-		return false
-	}
-
-	return true
-}
-
-// hasLocalTypeOrValueDeclaration walks from `ident` to the SourceFile,
-// returning true when any enclosing scope holds a declaration that binds
-// `name`. Unlike `utils.IsShadowed`, this also recognizes TypeScript-only
-// type bindings — `type` aliases and `interface` declarations — that
-// upstream's ESLint scope manager treats as shadows but tsgo's TypeChecker
-// can miss when they conflict with a lib-provided global.
-func hasLocalTypeOrValueDeclaration(ident *ast.Node, name string) bool {
-	if utils.IsShadowed(ident, name) {
+	if ctx.Refs == nil {
 		return true
 	}
-	for current := ident.Parent; current != nil; current = current.Parent {
-		switch current.Kind {
-		case ast.KindSourceFile:
-			sf := current.AsSourceFile()
-			if sf != nil && sf.Statements != nil {
-				if hasTypeOrInterfaceInStatements(sf.Statements.Nodes, name) {
-					return true
-				}
-			}
-			return false
-		case ast.KindBlock:
-			block := current.AsBlock()
-			if block != nil && block.Statements != nil {
-				if hasTypeOrInterfaceInStatements(block.Statements.Nodes, name) {
-					return true
-				}
-			}
-		case ast.KindModuleBlock:
-			modBlock := current.AsModuleBlock()
-			if modBlock != nil && modBlock.Statements != nil {
-				if hasTypeOrInterfaceInStatements(modBlock.Statements.Nodes, name) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-// hasTypeOrInterfaceInStatements scans a flat statement list for a
-// `type X = ...` or `interface X { ... }` declaration with the given name.
-// All other shadow shapes (var/let/const/function/class/enum/module/import)
-// are already covered by `utils.IsShadowed`; this helper is the type-only
-// extension.
-func hasTypeOrInterfaceInStatements(statements []*ast.Node, name string) bool {
-	for _, stmt := range statements {
-		if stmt == nil {
-			continue
-		}
-		switch stmt.Kind {
-		case ast.KindTypeAliasDeclaration:
-			if n := stmt.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
-				return true
-			}
-		case ast.KindInterfaceDeclaration:
-			if n := stmt.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
-				return true
-			}
-		}
-	}
-	return false
+	return ctx.Refs.ResolveInFileWithMeaning(ident, allLocalBindingSpaces) == nil
 }
 
 // IsClassImplementsOrInterfaceExtends reports whether the given node sits in a

@@ -35,7 +35,7 @@ class MyClass {
 ## Options
 
 - `checkUnknown` (`boolean`, default `false`): Whether to also check values of type `unknown` and unconstrained type parameters.
-- `ignoredTypeNames` (`string[]`, default `["Error", "RegExp", "URL", "URLSearchParams"]`): Type names to ignore, including generic type names without type arguments and subtypes inheriting from ignored base types.
+- `ignoredTypeNames` (`string[]`, default `["Error", "RegExp", "URL", "URLSearchParams"]`): Type names to ignore. Matches the bare declaration name for a generic type directly on the value, and matches inherited base types by their displayed type name (for example, `Error` for a subclass of `Error`, or `Base<string>` for a subclass of `Base<string>`).
 
 ## Original Documentation
 

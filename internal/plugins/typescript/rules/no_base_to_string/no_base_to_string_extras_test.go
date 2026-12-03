@@ -31,6 +31,8 @@ func TestNoBaseToStringRegressions(t *testing.T) {
 			// checkUnknown: true must still allow `any` and `unknown & string`.
 			{Code: "declare const a: any; String(a);", Options: map[string]any{"checkUnknown": true}},
 			{Code: "declare const x: unknown & string; String(x);", Options: map[string]any{"checkUnknown": true}},
+			// Parameterized base type matched by displayed name ignores subclasses too.
+			{Code: "class Base<T> { value!: T; } class Child extends Base<string> {} String(new Base<string>()); String(new Child());", Options: map[string]any{"ignoredTypeNames": []any{"Base<string>"}}},
 		},
 		[]rule_tester.InvalidTestCase{
 			// The astral character occupies two UTF-16 columns before the report.
@@ -60,6 +62,12 @@ func TestNoBaseToStringRegressions(t *testing.T) {
 			{Code: "declare const u: unknown; String([u, 'a']);", Options: map[string]any{"checkUnknown": true}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'[u, 'a']' may use Object's default stringification format ('[object Object]') when stringified.", Line: 1, Column: 34, EndLine: 1, EndColumn: 42}}},
 			{Code: "declare const u: unknown[]; u.join();", Options: map[string]any{"checkUnknown": true}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseArrayJoin", Message: "Using `join()` for u may use Object's default stringification format ('[object Object]') when stringified.", Line: 1, Column: 29, EndLine: 1, EndColumn: 30}}},
 			{Code: "function f<T extends U, U>(x: T) { String(x); }", Options: map[string]any{"checkUnknown": true}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'x' may use Object's default stringification format ('[object Object]') when stringified.", Line: 1, Column: 43, EndLine: 1, EndColumn: 44}}},
+			// `declare global` augmentations do not introduce a lexical binding at the call site.
+			{Code: "export {};\ndeclare global {\n  interface String {\n    slug(): string;\n  }\n}\nString({});", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'{}' will use Object's default stringification format ('[object Object]') when stringified.", Line: 7, Column: 8, EndLine: 7, EndColumn: 10}}},
+			{Code: "declare global {\n  interface String {\n    slug(): string;\n  }\n}\nString({});", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'{}' will use Object's default stringification format ('[object Object]') when stringified.", Line: 6, Column: 8, EndLine: 6, EndColumn: 10}}},
+			{Code: "export {};\ndeclare global {\n  var String: (v: unknown) => string;\n}\nString({});", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'{}' will use Object's default stringification format ('[object Object]') when stringified.", Line: 5, Column: 8, EndLine: 5, EndColumn: 10}}},
+			// Bare generic name in ignoredTypeNames matches Base<string> itself, not subclasses of Base<string>.
+			{Code: "class Base<T> { value!: T; }\nclass Child extends Base<string> {}\nString(new Base<string>());\nString(new Child());", Options: map[string]any{"ignoredTypeNames": []any{"Base"}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "baseToString", Message: "'new Child()' will use Object's default stringification format ('[object Object]') when stringified.", Line: 4, Column: 8, EndLine: 4, EndColumn: 19}}},
 		},
 	)
 }
