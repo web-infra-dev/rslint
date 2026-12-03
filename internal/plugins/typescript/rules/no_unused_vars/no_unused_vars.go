@@ -975,6 +975,18 @@ func popShadowedNames(shadowed map[string]int, pushed []string) {
 	}
 }
 
+func pushTypeParameterNames(typeParams []*ast.Node, shadowed *map[string]int, pushed []string) []string {
+	for _, tp := range typeParams {
+		if tp == nil {
+			continue
+		}
+		if name := tp.Name(); name != nil && name.Kind == ast.KindIdentifier {
+			pushed = pushShadowedName(shadowed, pushed, name.Text())
+		}
+	}
+	return pushed
+}
+
 func pushJSDocTemplateNames(doc *ast.Node, shadowed *map[string]int, pushed []string) []string {
 	if doc == nil || doc.Kind != ast.KindJSDoc {
 		return pushed
@@ -987,43 +999,121 @@ func pushJSDocTemplateNames(doc *ast.Node, shadowed *map[string]int, pushed []st
 		if tag.Kind != ast.KindJSDocTemplateTag {
 			continue
 		}
-		for _, tp := range tag.TypeParameters() {
-			if name := tp.Name(); name != nil && name.Kind == ast.KindIdentifier {
-				pushed = pushShadowedName(shadowed, pushed, name.Text())
+		pushed = pushTypeParameterNames(tag.TypeParameters(), shadowed, pushed)
+	}
+	return pushed
+}
+
+// jsdocHostedTypeParameters returns the reparsed type parameters that tsgo
+// attached from `host`'s trailing JSDoc comment, mirroring tsgo's reparser
+// (`getFunctionLikeHost` plus class declarations/expressions). Staying aligned
+// with tsgo ensures `@template` on multi-declarator statements or non-generic
+// hosts only shadows where `checkJs` actually binds the type parameter.
+func jsdocHostedTypeParameters(host *ast.Node) []*ast.Node {
+	if host == nil {
+		return nil
+	}
+	if host.Kind == ast.KindClassDeclaration || host.Kind == ast.KindClassExpression {
+		return host.TypeParameters()
+	}
+	target := host
+	switch host.Kind {
+	case ast.KindVariableStatement:
+		list := host.AsVariableStatement().DeclarationList
+		if list == nil || list.AsVariableDeclarationList().Declarations == nil ||
+			len(list.AsVariableDeclarationList().Declarations.Nodes) == 0 {
+			return nil
+		}
+		target = list.AsVariableDeclarationList().Declarations.Nodes[0].Initializer()
+	case ast.KindPropertyAssignment, ast.KindPropertyDeclaration:
+		target = host.Initializer()
+	case ast.KindExportAssignment, ast.KindReturnStatement:
+		target = host.Expression()
+	case ast.KindExpressionStatement:
+		target = ast.GetRightMostAssignedExpression(host.Expression())
+	}
+	for target != nil && target.Kind == ast.KindSatisfiesExpression {
+		target = target.Expression()
+	}
+	if target != nil && ast.IsFunctionLike(target) {
+		return target.TypeParameters()
+	}
+	return nil
+}
+
+func jsdocEvalScope(manager *scope.Manager, host *ast.Node) *scope.Scope {
+	if host == nil {
+		return manager.Global
+	}
+	// A JSDoc comment attached directly to a statement that opens a body scope
+	// sits before that statement, so its lexical scope is the enclosing one.
+	switch host.Kind {
+	case ast.KindBlock, ast.KindSwitchStatement, ast.KindWithStatement,
+		ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement:
+		if host.Parent != nil {
+			return manager.EvaluationScope(host.Parent)
+		}
+		return manager.Global
+	}
+	return manager.EvaluationScope(host)
+}
+
+func pushBlockTypedefNames(container *ast.Node, file *ast.SourceFile, shadowed *map[string]int, pushed []string) []string {
+	pushFromStatements := func(stmts []*ast.Node) {
+		for _, stmt := range stmts {
+			for _, doc := range stmt.JSDoc(file) {
+				tags := doc.AsJSDoc().Tags
+				if tags == nil {
+					continue
+				}
+				for _, tag := range tags.Nodes {
+					if tag.Kind != ast.KindJSDocTypedefTag && tag.Kind != ast.KindJSDocCallbackTag {
+						continue
+					}
+					if name := tag.Name(); name != nil && name.Kind == ast.KindIdentifier {
+						pushed = pushShadowedName(shadowed, pushed, name.Text())
+					}
+				}
+			}
+		}
+	}
+	switch container.Kind {
+	case ast.KindBlock:
+		if blk := container.AsBlock(); blk != nil && blk.Statements != nil {
+			pushFromStatements(blk.Statements.Nodes)
+		}
+	case ast.KindCaseBlock:
+		if cb := container.AsCaseBlock(); cb != nil && cb.Clauses != nil {
+			for _, clause := range cb.Clauses.Nodes {
+				if c := clause.AsCaseOrDefaultClause(); c != nil && c.Statements != nil {
+					pushFromStatements(c.Statements.Nodes)
+				}
 			}
 		}
 	}
 	return pushed
 }
 
-func pushBlockTypedefNames(container *ast.Node, file *ast.SourceFile, shadowed *map[string]int, pushed []string) []string {
-	var stmts []*ast.Node
-	switch container.Kind {
-	case ast.KindBlock:
-		if blk := container.AsBlock(); blk != nil && blk.Statements != nil {
-			stmts = blk.Statements.Nodes
+// pushConditionalInferNames collects every `infer T` parameter bound in a
+// conditional type's `extends` clause without crossing nested conditional
+// types (whose `infer` bindings belong to the inner conditional).
+func pushConditionalInferNames(node *ast.Node, shadowed *map[string]int, pushed []string) []string {
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if n == nil || n.Kind == ast.KindConditionalType {
+			return false
 		}
-	case ast.KindCaseClause, ast.KindDefaultClause:
-		if clause := container.AsCaseOrDefaultClause(); clause != nil && clause.Statements != nil {
-			stmts = clause.Statements.Nodes
-		}
-	}
-	for _, stmt := range stmts {
-		for _, doc := range stmt.JSDoc(file) {
-			tags := doc.AsJSDoc().Tags
-			if tags == nil {
-				continue
-			}
-			for _, tag := range tags.Nodes {
-				if tag.Kind != ast.KindJSDocTypedefTag && tag.Kind != ast.KindJSDocCallbackTag {
-					continue
-				}
-				if name := tag.Name(); name != nil && name.Kind == ast.KindIdentifier {
+		if n.Kind == ast.KindInferType {
+			if tp := n.AsInferTypeNode().TypeParameter; tp != nil {
+				if name := tp.Name(); name != nil && name.Kind == ast.KindIdentifier {
 					pushed = pushShadowedName(shadowed, pushed, name.Text())
 				}
 			}
 		}
+		n.ForEachChild(visit)
+		return false
 	}
+	visit(node)
 	return pushed
 }
 
@@ -1051,7 +1141,10 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 		return
 	}
 
-	var shadowedTypes map[string]int
+	var (
+		shadowedTypes  map[string]int
+		shadowedValues map[string]int
+	)
 
 	var walk func(*ast.Node) bool
 	walk = func(node *ast.Node) bool {
@@ -1059,17 +1152,12 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 			return false
 		}
 
-		var pushed []string
-		if node.Kind == ast.KindBlock || node.Kind == ast.KindCaseClause || node.Kind == ast.KindDefaultClause {
-			pushed = pushBlockTypedefNames(node, file, &shadowedTypes, pushed)
+		var blockPushed []string
+		if node.Kind == ast.KindBlock || node.Kind == ast.KindCaseBlock {
+			blockPushed = pushBlockTypedefNames(node, file, &shadowedTypes, blockPushed)
 		}
 
 		docs := node.JSDoc(file)
-		for _, doc := range docs {
-			if !jsdocHasLocalTemplateScope(doc) {
-				pushed = pushJSDocTemplateNames(doc, &shadowedTypes, pushed)
-			}
-		}
 		if len(docs) > 0 {
 			var evalScope *scope.Scope
 			var collect func(*ast.Node) bool
@@ -1093,6 +1181,73 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 						return false
 					})
 					return false
+				case ast.KindFunctionType, ast.KindConstructorType,
+					ast.KindCallSignature, ast.KindConstructSignature,
+					ast.KindMethodSignature, ast.KindJSDocSignature:
+					// Inline function/signature types can introduce local generic
+					// type parameters (`<T>(x: T) => T`) and value parameters
+					// (`(x: number) => typeof x`). A method signature's computed
+					// key is evaluated outside that signature's own parameters.
+					var computedName *ast.Node
+					if n.Kind == ast.KindMethodSignature {
+						if name := n.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+							computedName = name
+							collect(computedName)
+						}
+					}
+					pushedTypes := pushTypeParameterNames(n.TypeParameters(), &shadowedTypes, nil)
+					var pushedValues []string
+					for _, param := range n.Parameters() {
+						if param != nil {
+							utils.CollectBindingNames(param.Name(), func(_ *ast.Node, name string) {
+								pushedValues = pushShadowedName(&shadowedValues, pushedValues, name)
+							})
+						}
+					}
+					n.ForEachChild(func(child *ast.Node) bool {
+						if child != computedName {
+							collect(child)
+						}
+						return false
+					})
+					popShadowedNames(shadowedValues, pushedValues)
+					popShadowedNames(shadowedTypes, pushedTypes)
+					return false
+				case ast.KindMappedType:
+					// `{ [K in C]: V }` evaluates `C` outside `K`, then binds `K`
+					// for `NameType` and `Type`.
+					mapped := n.AsMappedTypeNode()
+					if mapped == nil {
+						return false
+					}
+					var pushedTypes []string
+					if mapped.TypeParameter != nil {
+						if tp := mapped.TypeParameter.AsTypeParameterDeclaration(); tp != nil {
+							collect(tp.Constraint)
+							if name := tp.Name(); name != nil && name.Kind == ast.KindIdentifier {
+								pushedTypes = pushShadowedName(&shadowedTypes, pushedTypes, name.Text())
+							}
+						}
+					}
+					collect(mapped.NameType)
+					collect(mapped.Type)
+					popShadowedNames(shadowedTypes, pushedTypes)
+					return false
+				case ast.KindConditionalType:
+					// `Check extends Extends ? True : False` binds `infer`
+					// parameters from `Extends` for `Extends` and `True`, not
+					// `Check` or `False`.
+					cond := n.AsConditionalTypeNode()
+					if cond == nil {
+						return false
+					}
+					collect(cond.CheckType)
+					pushedTypes := pushConditionalInferNames(cond.ExtendsType, &shadowedTypes, nil)
+					collect(cond.ExtendsType)
+					collect(cond.TrueType)
+					popShadowedNames(shadowedTypes, pushedTypes)
+					collect(cond.FalseType)
+					return false
 				case ast.KindIdentifier:
 					if !scope.IsReferenceIdentifier(n) {
 						return false
@@ -1102,11 +1257,12 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 						return false
 					}
 					space := jsdocReferenceSpace(n)
-					if space == scope.ReferenceType && shadowedTypes[name] > 0 {
+					if (space == scope.ReferenceType && shadowedTypes[name] > 0) ||
+						(space == scope.ReferenceValue && shadowedValues[name] > 0) {
 						return false
 					}
 					if evalScope == nil {
-						evalScope = manager.Acquire(node)
+						evalScope = jsdocEvalScope(manager, node)
 					}
 					decls := manager.ResolveFromScope(evalScope, n.Pos(), name, space)
 					if len(decls) > 0 && decls[0].Scope == manager.Global && decls[0].Kind == scope.DefImport {
@@ -1120,18 +1276,27 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 				n.ForEachChild(collect)
 				return false
 			}
+			lastDoc := docs[len(docs)-1]
 			for _, doc := range docs {
 				var docPushed []string
-				if jsdocHasLocalTemplateScope(doc) {
+				switch {
+				case jsdocHasLocalTemplateScope(doc):
 					docPushed = pushJSDocTemplateNames(doc, &shadowedTypes, nil)
+				case doc == lastDoc:
+					docPushed = pushTypeParameterNames(jsdocHostedTypeParameters(node), &shadowedTypes, nil)
 				}
 				collect(doc)
 				popShadowedNames(shadowedTypes, docPushed)
 			}
 		}
 
+		var bodyPushed []string
+		if node.Kind == ast.KindClassDeclaration || node.Kind == ast.KindClassExpression || ast.IsFunctionLike(node) {
+			bodyPushed = pushTypeParameterNames(node.TypeParameters(), &shadowedTypes, nil)
+		}
 		node.ForEachChild(walk)
-		popShadowedNames(shadowedTypes, pushed)
+		popShadowedNames(shadowedTypes, bodyPushed)
+		popShadowedNames(shadowedTypes, blockPushed)
 		return false
 	}
 	walk(file.AsNode())

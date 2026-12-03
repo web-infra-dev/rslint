@@ -1427,6 +1427,257 @@ export function sameNameParam(ValueOnly) {
 					},
 				},
 			},
+			// Switch discriminant runs outside the case block scope: a `class Model`
+			// inside a case must not hide the imported `Model` referenced in the
+			// switch expression (under both autofix and default sibling suggestion).
+			{
+				FileName: "jsdoc-switch-discriminant-withheld.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model } from './model.js';
+export function pick(value) {
+  switch ((/** @type {Model} */ (value)).value) {
+    case 0:
+      class Model {}
+      return new Model();
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar", Line: 1, Column: 10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `export function pick(value) {
+  switch ((/** @type {Model} */ (value)).value) {
+    case 0:
+      class Model {}
+      return new Model();
+  }
+}`,
+					}},
+				}},
+			},
+			{
+				FileName: "jsdoc-switch-discriminant-suggestion-mixed.js",
+				Code: `import { Model, Unused } from './model.js';
+export function pick(value) {
+  switch ((/** @type {Model} */ (value)).value) {
+    case 0:
+      class Model {}
+      return new Model();
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar", Line: 1, Column: 10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Unused } from './model.js';
+export function pick(value) {
+  switch ((/** @type {Model} */ (value)).value) {
+    case 0:
+      class Model {}
+      return new Model();
+  }
+}`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 17,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Model } from './model.js';
+export function pick(value) {
+  switch ((/** @type {Model} */ (value)).value) {
+    case 0:
+      class Model {}
+      return new Model();
+  }
+}`,
+						}},
+					},
+				},
+			},
+			// A `@template` on a multi-declarator VariableStatement belongs only to
+			// the first declarator, not subsequent declarators.
+			{
+				FileName: "jsdoc-multi-declarator-template-withheld.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model } from './model.js';
+/** @template Model
+ * @param {Model} x
+ */
+export const id = x => x,
+  read = (/** @type {Model} */ x) => x.value;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar", Line: 1, Column: 10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `/** @template Model
+ * @param {Model} x
+ */
+export const id = x => x,
+  read = (/** @type {Model} */ x) => x.value;`,
+					}},
+				}},
+			},
+			{
+				FileName: "jsdoc-multi-declarator-template-suggestion-mixed.js",
+				Code: `import { Model, Unused } from './model.js';
+/** @template Model
+ * @param {Model} x
+ */
+export const id = x => x,
+  read = (/** @type {Model} */ x) => x.value;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar", Line: 1, Column: 10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Unused } from './model.js';
+/** @template Model
+ * @param {Model} x
+ */
+export const id = x => x,
+  read = (/** @type {Model} */ x) => x.value;`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 17,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Model } from './model.js';
+/** @template Model
+ * @param {Model} x
+ */
+export const id = x => x,
+  read = (/** @type {Model} */ x) => x.value;`,
+						}},
+					},
+				},
+			},
+			// Inline generic type parameters, mapped types, conditional `infer`
+			// (true branch), and inline value parameters (`typeof` / predicate)
+			// inside JSDoc type expressions shadow top-level imports so autofix
+			// still runs.
+			{
+				FileName: "jsdoc-autofix-inline-generics.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model, CtorT, SigT, MapT, InferT, ValP, PredP } from './model.js';
+/** @type {<Model>(value: Model) => Model} */
+export const identity = value => value;
+/** @type {new <CtorT>(value: CtorT) => CtorT} */
+export const ctor = null;
+/** @type {{ <SigT>(x: SigT): SigT; map<MapT>(x: MapT): MapT }} */
+export const obj = null;
+/** @type {{ [MapT in 'a' | 'b']: MapT }} */
+export const mapped = null;
+/** @type {<T>(x: T) => T extends Promise<infer InferT> ? InferT : string} */
+export const unwrap = null;
+/** @type {(ValP: number) => typeof ValP} */
+export const valRef = null;
+/** @type {(PredP: unknown) => PredP is string} */
+export const pred = null;`,
+				Output: []string{`/** @type {<Model>(value: Model) => Model} */
+export const identity = value => value;
+/** @type {new <CtorT>(value: CtorT) => CtorT} */
+export const ctor = null;
+/** @type {{ <SigT>(x: SigT): SigT; map<MapT>(x: MapT): MapT }} */
+export const obj = null;
+/** @type {{ [MapT in 'a' | 'b']: MapT }} */
+export const mapped = null;
+/** @type {<T>(x: T) => T extends Promise<infer InferT> ? InferT : string} */
+export const unwrap = null;
+/** @type {(ValP: number) => typeof ValP} */
+export const valRef = null;
+/** @type {(PredP: unknown) => PredP is string} */
+export const pred = null;`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedVar", Line: 1, Column: 10},
+					{MessageId: "unusedVar", Line: 1, Column: 17},
+					{MessageId: "unusedVar", Line: 1, Column: 24},
+					{MessageId: "unusedVar", Line: 1, Column: 30},
+					{MessageId: "unusedVar", Line: 1, Column: 36},
+					{MessageId: "unusedVar", Line: 1, Column: 44},
+					{MessageId: "unusedVar", Line: 1, Column: 50},
+				},
+			},
+			// Unshadowed positions inside inline JSDoc type expressions (generic
+			// constraints, mapped constraints, conditional false branches, value
+			// parameters in type position) still withhold autofix.
+			{
+				FileName: "jsdoc-autofix-inline-generics-unshadowed-withheld.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { GenericBound, MappedBound, FalseBranch, ParamType } from './model.js';
+/** @type {<T extends GenericBound>(x: T) => T} */
+export const a = null;
+/** @type {{ [K in keyof MappedBound]: K }} */
+export const b = null;
+/** @type {<T>(x: T) => T extends Promise<infer FalseBranch> ? string : FalseBranch} */
+export const c = null;
+/** @type {(ParamType: ParamType) => ParamType} */
+export const d = null;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar", Line: 1, Column: 10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { MappedBound, FalseBranch, ParamType } from './model.js';
+/** @type {<T extends GenericBound>(x: T) => T} */
+export const a = null;
+/** @type {{ [K in keyof MappedBound]: K }} */
+export const b = null;
+/** @type {<T>(x: T) => T extends Promise<infer FalseBranch> ? string : FalseBranch} */
+export const c = null;
+/** @type {(ParamType: ParamType) => ParamType} */
+export const d = null;`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 24,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { GenericBound, FalseBranch, ParamType } from './model.js';
+/** @type {<T extends GenericBound>(x: T) => T} */
+export const a = null;
+/** @type {{ [K in keyof MappedBound]: K }} */
+export const b = null;
+/** @type {<T>(x: T) => T extends Promise<infer FalseBranch> ? string : FalseBranch} */
+export const c = null;
+/** @type {(ParamType: ParamType) => ParamType} */
+export const d = null;`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 37,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { GenericBound, MappedBound, ParamType } from './model.js';
+/** @type {<T extends GenericBound>(x: T) => T} */
+export const a = null;
+/** @type {{ [K in keyof MappedBound]: K }} */
+export const b = null;
+/** @type {<T>(x: T) => T extends Promise<infer FalseBranch> ? string : FalseBranch} */
+export const c = null;
+/** @type {(ParamType: ParamType) => ParamType} */
+export const d = null;`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 50,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { GenericBound, MappedBound, FalseBranch } from './model.js';
+/** @type {<T extends GenericBound>(x: T) => T} */
+export const a = null;
+/** @type {{ [K in keyof MappedBound]: K }} */
+export const b = null;
+/** @type {<T>(x: T) => T extends Promise<infer FalseBranch> ? string : FalseBranch} */
+export const c = null;
+/** @type {(ParamType: ParamType) => ParamType} */
+export const d = null;`,
+						}},
+					},
+				},
+			},
 			// Non-reference JSDoc positions (param/typedef/template names, import() qualifier, @import)
 			// do NOT withhold autofix.
 			{
