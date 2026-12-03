@@ -1,8 +1,8 @@
-// All 275 valid and 81 invalid cases from typescript-eslint v8.28.0.
+// Upstream test cases from typescript-eslint v8.74.0.
 // Original inputs, options, generators and messages are preserved; complete
-// diagnostic ranges are additionally pinned from ESLint at the same version.
+// diagnostic ranges are additionally pinned from ESLint.
 // This version has no autofixes or suggestions; the shared tester asserts their absence.
-// https://github.com/typescript-eslint/typescript-eslint/blob/v8.28.0/packages/eslint-plugin/tests/rules/no-base-to-string.test.ts
+// https://github.com/typescript-eslint/typescript-eslint/blob/v8.74.0/packages/eslint-plugin/tests/rules/no-base-to-string.test.ts
 import { RuleTester } from '@rslint/rule-tester';
 
 const ruleTester = new RuleTester({
@@ -178,6 +178,86 @@ String(foo);
       `,
       options: [{ ignoredTypeNames: ['Foo'] }],
     },
+    {
+      code: `
+interface MyError<T> {}
+declare const error: MyError<number>;
+error.toString();
+      `,
+      options: [{ ignoredTypeNames: ['MyError'] }],
+    },
+    {
+      code: `
+type MyError<T> = {};
+declare const error: MyError<number>;
+error.toString();
+      `,
+      options: [{ ignoredTypeNames: ['MyError'] }],
+    },
+    {
+      code: `
+class MyError<T> {}
+declare const error: MyError<number>;
+error.toString();
+      `,
+      options: [{ ignoredTypeNames: ['MyError'] }],
+    },
+    {
+      code: `
+interface Animal {}
+interface Serializable {}
+interface Cat extends Animal, Serializable {}
+
+declare const whiskers: Cat;
+whiskers.toString();
+      `,
+      options: [{ ignoredTypeNames: ['Animal'] }],
+    },
+    {
+      code: `
+interface MyError extends Error {}
+
+declare const error: MyError;
+error.toString();
+      `,
+    },
+    {
+      code: `
+class BaseError extends Error {
+  code?: string;
+}
+
+class Boom<T> extends BaseError {
+  details: T;
+}
+
+function bar<T>(error: Boom<T>) {
+  console.log(error.toString());
+}
+      `,
+    },
+    {
+      code: `
+class UnknownBase {}
+class CustomError extends UnknownBase {}
+
+declare const err: CustomError;
+err.toString();
+      `,
+      options: [{ ignoredTypeNames: ['UnknownBase'] }],
+    },
+    {
+      code: `
+interface Animal {}
+interface Dog extends Animal {}
+interface Cat extends Animal {}
+
+declare const dog: Dog;
+declare const cat: Cat;
+cat.toString();
+      `,
+      options: [{ ignoredTypeNames: ['Animal'] }],
+    },
     `
 function String(value) {
   return value;
@@ -186,8 +266,66 @@ declare const myValue: object;
 String(myValue);
     `,
     `
+const String = (value: unknown) => 'safe';
+String({});
+    `,
+    `
+const String = (value: unknown) => 'safe';
+function f() {
+  String({});
+}
+    `,
+    `
+function String(value: unknown) {
+  return 'safe';
+}
+function f() {
+  String({});
+}
+    `,
+    `
 import { String } from 'foo';
 String({});
+    `,
+    `
+class Foo {
+  toString(): string;
+  toString(options: { verbose: boolean }): string;
+  toString(options?: { verbose: boolean }) {
+    return 'Hello, world!';
+  }
+}
+'' + new Foo();
+    `,
+    `
+class Foo {
+  toString(prefix?: string): string {
+    return (prefix ?? '') + 'Hello, world!';
+  }
+}
+'' + new Foo();
+    `,
+    `
+declare module 'guid' {
+  export function toString(id: number): string;
+  export function toString(id: number, format: string): string;
+}
+import * as GUID from 'guid';
+GUID.toString(123);
+    `,
+    `
+declare const a: {
+  [Symbol.toPrimitive](): string;
+};
+
+\`\${a}\`;
+    `,
+    `
+declare const a: {
+  valueOf(): string;
+};
+
+\`\${a}\`;
     `,
     `
 ['foo', 'bar'].join('');
@@ -540,8 +678,176 @@ String(v);
 declare const v: ('foo' | 'bar')[][];
 String(v);
     `,
+    `
+declare const x: unknown;
+\`\${x})\`;
+    `,
+    `
+declare const x: unknown;
+x.toString();
+    `,
+    `
+declare const x: unknown;
+x.toLocaleString();
+    `,
+    `
+declare const x: unknown;
+'' + x;
+    `,
+    `
+declare const x: unknown;
+String(x);
+    `,
+    `
+declare const x: unknown;
+'' += x;
+    `,
+    `
+declare const x: any;
+\`\${x})\`;
+    `,
+    `
+declare const x: any;
+x.toString();
+    `,
+    `
+declare const x: any;
+x.toLocaleString();
+    `,
+    `
+declare const x: any;
+'' + x;
+    `,
+    `
+declare const x: any;
+String(x);
+    `,
+    `
+declare const x: any;
+'' += x;
+    `,
   ],
   invalid: [
+    {
+      code: `
+declare const x: unknown;
+\`\${x})\`;
+      `,
+      options: [{ checkUnknown: true }],
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+          line: 3,
+          column: 4,
+          endLine: 3,
+          endColumn: 5,
+        },
+      ],
+    },
+    {
+      code: `
+declare const x: unknown;
+x.toString();
+      `,
+      options: [{ checkUnknown: true }],
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+          line: 3,
+          column: 1,
+          endLine: 3,
+          endColumn: 2,
+        },
+      ],
+    },
+    {
+      code: `
+declare const x: unknown;
+x.toLocaleString();
+      `,
+      options: [{ checkUnknown: true }],
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+          line: 3,
+          column: 1,
+          endLine: 3,
+          endColumn: 2,
+        },
+      ],
+    },
+    {
+      code: `
+declare const x: unknown;
+'' + x;
+      `,
+      options: [{ checkUnknown: true }],
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+          line: 3,
+          column: 6,
+          endLine: 3,
+          endColumn: 7,
+        },
+      ],
+    },
+    {
+      code: `
+declare const x: unknown;
+String(x);
+      `,
+      options: [{ checkUnknown: true }],
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+          line: 3,
+          column: 8,
+          endLine: 3,
+          endColumn: 9,
+        },
+      ],
+    },
+    {
+      code: `
+declare const x: unknown;
+'' += x;
+      `,
+      options: [{ checkUnknown: true }],
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+          line: 3,
+          column: 7,
+          endLine: 3,
+          endColumn: 8,
+        },
+      ],
+    },
+    {
+      code: `
+function foo<T>(x: T) {
+  String(x);
+}
+      `,
+      options: [{ checkUnknown: true }],
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+          line: 3,
+          column: 10,
+          endLine: 3,
+          endColumn: 11,
+        },
+      ],
+    },
     {
       code: '`${{}})`;',
       errors: [
@@ -2008,6 +2314,127 @@ v.join();
           column: 1,
           endLine: 3,
           endColumn: 2,
+        },
+      ],
+    },
+    {
+      code: `
+declare const a:
+  | {
+      [Symbol.toPrimitive](): string;
+    }
+  | {
+      other: true;
+    };
+
+\`\${a}\`;
+      `,
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'a' may use Object's default stringification format ('[object Object]') when stringified.",
+          line: 10,
+          column: 4,
+          endLine: 10,
+          endColumn: 5,
+        },
+      ],
+    },
+    {
+      code: `
+declare const a:
+  | {
+      valueOf(): string;
+    }
+  | {
+      other: true;
+    };
+
+\`\${a}\`;
+      `,
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'a' may use Object's default stringification format ('[object Object]') when stringified.",
+          line: 10,
+          column: 4,
+          endLine: 10,
+          endColumn: 5,
+        },
+      ],
+    },
+    {
+      code: `
+interface Dog extends Animal {}
+
+declare const labrador: Dog;
+labrador.toString();
+      `,
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'labrador' will use Object's default stringification format ('[object Object]') when stringified.",
+          line: 5,
+          column: 1,
+          endLine: 5,
+          endColumn: 9,
+        },
+      ],
+    },
+    {
+      code: `
+interface A extends B {}
+interface B extends A {}
+
+declare const a: A;
+a.toString();
+      `,
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'a' will use Object's default stringification format ('[object Object]') when stringified.",
+          line: 6,
+          column: 1,
+          endLine: 6,
+          endColumn: 2,
+        },
+      ],
+    },
+    {
+      code: `
+interface Base {}
+interface Left extends Base {}
+interface Right extends Base {}
+interface Diamond extends Left, Right {}
+
+declare const d: Diamond;
+d.toString();
+      `,
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'d' will use Object's default stringification format ('[object Object]') when stringified.",
+          line: 8,
+          column: 1,
+          endLine: 8,
+          endColumn: 2,
+        },
+      ],
+    },
+    {
+      code: `
+type Mapped = { [K in 'toString']: () => string };
+declare const x: Mapped;
+'' + x;
+      `,
+      errors: [
+        {
+          messageId: 'baseToString',
+          message: "'x' will use Object's default stringification format ('[object Object]') when stringified.",
+          line: 4,
+          column: 6,
+          endLine: 4,
+          endColumn: 7,
         },
       ],
     },

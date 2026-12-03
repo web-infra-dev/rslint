@@ -32,7 +32,12 @@ class MyClass {
 `Value: ${new MyClass()}`;
 ```
 
+## Options
+
+- `checkUnknown` (`boolean`, default `false`): Whether to also check values of type `unknown` and unconstrained type parameters.
+- `ignoredTypeNames` (`string[]`, default `["Error", "RegExp", "URL", "URLSearchParams"]`): Type names to ignore, including generic type names without type arguments and subtypes inheriting from ignored base types.
+
 ## Original Documentation
 
 - [typescript-eslint: no-base-to-string](https://typescript-eslint.io/rules/no-base-to-string)
-- [Source code](https://github.com/typescript-eslint/typescript-eslint/blob/v8.28.0/packages/eslint-plugin/src/rules/no-base-to-string.ts)
+- [Source code](https://github.com/typescript-eslint/typescript-eslint/blob/v8.74.0/packages/eslint-plugin/src/rules/no-base-to-string.ts)

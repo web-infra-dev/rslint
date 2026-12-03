@@ -7,12 +7,21 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_base_to_string.schema.json
 var schemaJSON []byte
+
+type usefulness uint32
+
+const (
+	usefulnessAlways usefulness = iota
+	usefulnessNever
+	usefulnessSometimes
+)
 
 func certaintyToString(certainty usefulness) string {
 	switch certainty {
@@ -33,6 +42,7 @@ func buildBaseArrayJoinMessage(name string, certainty usefulness) rule.RuleMessa
 		Description: fmt.Sprintf("Using `join()` for %v %v use Object's default stringification format ('[object Object]') when stringified.", name, certaintyToString(certainty)),
 	}
 }
+
 func buildBaseToStringMessage(name string, certainty usefulness) rule.RuleMessage {
 	return rule.RuleMessage{
 		Id:          "baseToString",
@@ -41,6 +51,7 @@ func buildBaseToStringMessage(name string, certainty usefulness) rule.RuleMessag
 }
 
 type NoBaseToStringOptions struct {
+	CheckUnknown     bool
 	IgnoredTypeNames []string
 }
 
@@ -52,249 +63,281 @@ func parseOptions(options []any) NoBaseToStringOptions {
 		return opts
 	}
 	optsMap, _ := options[0].(map[string]any)
+	if v, ok := optsMap["checkUnknown"].(bool); ok {
+		opts.CheckUnknown = v
+	}
 	if raw, ok := optsMap["ignoredTypeNames"].([]any); ok {
 		opts.IgnoredTypeNames = utils.ToStringSlice(raw)
 	}
 	return opts
 }
 
-type usefulness uint32
+type baseToStringChecker struct {
+	ctx  rule.RuleContext
+	opts NoBaseToStringOptions
+}
 
-const (
-	usefulnessAlways usefulness = iota
-	usefulnessNever
-	usefulnessSometimes
-)
+func (c *baseToStringChecker) checkExpression(node *ast.Expression, t *checker.Type) {
+	// ESTree omits ParenthesizedExpression nodes and leading trivia.
+	node = ast.SkipParentheses(node)
+	if utils.IsESTreeLiteralKind(node.Kind) {
+		return
+	}
+
+	if t == nil {
+		t = c.ctx.TypeChecker.GetTypeAtLocation(node)
+	}
+
+	certainty := c.collectToStringCertainty(t, nil)
+	if certainty == usefulnessAlways {
+		return
+	}
+
+	c.ctx.ReportNode(node, buildBaseToStringMessage(utils.TrimmedNodeText(c.ctx.SourceFile, node), certainty))
+}
+
+func (c *baseToStringChecker) checkExpressionForArrayJoin(node *ast.Node, t *checker.Type) {
+	node = ast.SkipParentheses(node)
+	certainty := c.collectJoinCertainty(t, nil)
+	if certainty == usefulnessAlways {
+		return
+	}
+
+	c.ctx.ReportNode(node, buildBaseArrayJoinMessage(utils.TrimmedNodeText(c.ctx.SourceFile, node), certainty))
+}
+
+func collectUnionCertainty(t *checker.Type, collectSubType func(*checker.Type) usefulness) usefulness {
+	allNever := true
+	allAlways := true
+	for _, part := range utils.UnionTypeParts(t) {
+		switch collectSubType(part) {
+		case usefulnessAlways:
+			allNever = false
+		case usefulnessNever:
+			allAlways = false
+		default:
+			return usefulnessSometimes
+		}
+		if !allNever && !allAlways {
+			return usefulnessSometimes
+		}
+	}
+	if allNever {
+		return usefulnessNever
+	}
+	return usefulnessAlways
+}
+
+func collectIntersectionCertainty(t *checker.Type, collectSubType func(*checker.Type) usefulness) usefulness {
+	for _, part := range utils.IntersectionTypeParts(t) {
+		if collectSubType(part) == usefulnessAlways {
+			return usefulnessAlways
+		}
+	}
+	return usefulnessNever
+}
+
+func (c *baseToStringChecker) collectTupleCertainty(t *checker.Type, visited []*checker.Type) usefulness {
+	result := usefulnessAlways
+	for _, arg := range checker.Checker_getTypeArguments(c.ctx.TypeChecker, t) {
+		switch c.collectToStringCertainty(arg, visited) {
+		case usefulnessNever:
+			return usefulnessNever
+		case usefulnessSometimes:
+			result = usefulnessSometimes
+		}
+	}
+	return result
+}
+
+func (c *baseToStringChecker) collectArrayCertainty(t *checker.Type, visited []*checker.Type) usefulness {
+	elemType := utils.GetNumberIndexType(c.ctx.TypeChecker, t)
+	if elemType == nil {
+		panic("array should have number index type")
+	}
+	return c.collectToStringCertainty(elemType, visited)
+}
+
+func (c *baseToStringChecker) collectJoinCertainty(t *checker.Type, visited []*checker.Type) usefulness {
+	if utils.IsUnionType(t) {
+		return collectUnionCertainty(t, func(part *checker.Type) usefulness {
+			return c.collectJoinCertainty(part, visited)
+		})
+	}
+	if utils.IsIntersectionType(t) {
+		return collectIntersectionCertainty(t, func(part *checker.Type) usefulness {
+			return c.collectJoinCertainty(part, visited)
+		})
+	}
+	if checker.IsTupleType(t) {
+		return c.collectTupleCertainty(t, visited)
+	}
+	if checker.Checker_isArrayType(c.ctx.TypeChecker, t) {
+		return c.collectArrayCertainty(t, visited)
+	}
+	return usefulnessAlways
+}
+
+func (c *baseToStringChecker) collectToStringCertainty(t *checker.Type, visited []*checker.Type) usefulness {
+	if slices.Contains(visited, t) {
+		// Don't report if this is a self-referencing array or tuple type.
+		return usefulnessAlways
+	}
+
+	if utils.IsTypeParameter(t) {
+		if constraint := checker.Checker_getBaseConstraintOfType(c.ctx.TypeChecker, t); constraint != nil {
+			return c.collectToStringCertainty(constraint, visited)
+		}
+		// Unconstrained generic means `unknown`.
+		if c.opts.CheckUnknown {
+			return usefulnessSometimes
+		}
+		return usefulnessAlways
+	}
+
+	// The Boolean type definition is missing toString().
+	if utils.IsTypeFlagSet(t, checker.TypeFlagsBooleanLike) {
+		return usefulnessAlways
+	}
+
+	if c.isIgnoredType(t) {
+		return usefulnessAlways
+	}
+
+	if utils.IsIntersectionType(t) {
+		return collectIntersectionCertainty(t, func(part *checker.Type) usefulness {
+			return c.collectToStringCertainty(part, visited)
+		})
+	}
+	if utils.IsUnionType(t) {
+		return collectUnionCertainty(t, func(part *checker.Type) usefulness {
+			return c.collectToStringCertainty(part, visited)
+		})
+	}
+	if checker.IsTupleType(t) {
+		return c.collectTupleCertainty(t, append(visited, t))
+	}
+	if checker.Checker_isArrayType(c.ctx.TypeChecker, t) {
+		return c.collectArrayCertainty(t, append(visited, t))
+	}
+
+	return c.collectObjectToStringCertainty(t)
+}
+
+func (c *baseToStringChecker) isIgnoredType(t *checker.Type) bool {
+	if len(c.opts.IgnoredTypeNames) == 0 {
+		return false
+	}
+	if hasGenericIgnoredTypeName(t, c.opts.IgnoredTypeNames) {
+		return true
+	}
+	return typescriptutil.MatchesTypeOrBaseType(c.ctx.TypeChecker, t, func(candidate *checker.Type) bool {
+		return slices.Contains(c.opts.IgnoredTypeNames, utils.GetTypeName(c.ctx.TypeChecker, candidate))
+	})
+}
+
+func hasGenericIgnoredTypeName(t *checker.Type, ignoredTypeNames []string) bool {
+	var symbol *ast.Symbol
+	if alias := checker.Type_alias(t); alias != nil {
+		symbol = alias.Symbol()
+	}
+	if symbol == nil {
+		symbol = checker.Type_symbol(t)
+	}
+	if symbol == nil || len(symbol.Declarations) == 0 || !slices.Contains(ignoredTypeNames, symbol.Name) {
+		return false
+	}
+	decl := symbol.Declarations[0]
+	return decl != nil && canHaveTypeParameters(decl) && len(decl.TypeParameters()) > 0
+}
+
+func canHaveTypeParameters(decl *ast.Node) bool {
+	return ast.IsTypeAliasDeclaration(decl) ||
+		ast.IsInterfaceDeclaration(decl) ||
+		ast.IsClassDeclaration(decl)
+}
+
+func (c *baseToStringChecker) collectObjectToStringCertainty(t *checker.Type) usefulness {
+	// Check known coercion methods first so common safe types (primitives,
+	// functions, classes with custom toString/toLocaleString/valueOf) skip
+	// enumerating all properties on the type.
+	foundFallbackOnObject := false
+	for _, propName := range [...]string{"toLocaleString", "toString", "valueOf"} {
+		candidate := checker.Checker_getPropertyOfType(c.ctx.TypeChecker, t, propName)
+		if candidate == nil || len(candidate.Declarations) == 0 {
+			continue
+		}
+		for _, decl := range candidate.Declarations {
+			if !isObjectInterfaceMember(decl) {
+				return usefulnessAlways
+			}
+		}
+		foundFallbackOnObject = true
+	}
+
+	if foundFallbackOnObject {
+		// An explicit [Symbol.toPrimitive] declaration is always user-defined.
+		for _, prop := range checker.Checker_getPropertiesOfType(c.ctx.TypeChecker, t) {
+			if c.isSymbolToPrimitiveMethod(prop.ValueDeclaration) {
+				return usefulnessAlways
+			}
+		}
+		return usefulnessNever
+	}
+
+	if c.opts.CheckUnknown && utils.IsTypeUnknownType(t) {
+		return usefulnessSometimes
+	}
+	return usefulnessAlways
+}
+
+func isObjectInterfaceMember(decl *ast.Node) bool {
+	return decl != nil &&
+		decl.Parent != nil &&
+		ast.IsInterfaceDeclaration(decl.Parent) &&
+		decl.Parent.AsInterfaceDeclaration().Name().Text() == "Object"
+}
+
+func (c *baseToStringChecker) isSymbolToPrimitiveMethod(node *ast.Node) bool {
+	if node == nil || !ast.IsMethodSignatureDeclaration(node) {
+		return false
+	}
+	name := node.Name()
+	if name == nil || !ast.IsComputedPropertyName(name) {
+		return false
+	}
+	expr := name.AsComputedPropertyName().Expression
+	if expr == nil || !ast.IsPropertyAccessExpression(expr) {
+		return false
+	}
+	propAccess := expr.AsPropertyAccessExpression()
+	if !ast.IsIdentifier(propAccess.Expression) || propAccess.Expression.Text() != "Symbol" {
+		return false
+	}
+	propName := propAccess.Name()
+	if propName == nil || !ast.IsIdentifier(propName) || propName.Text() != "toPrimitive" {
+		return false
+	}
+	return utils.IsSymbolFromDefaultLibrary(c.ctx.Program(), c.ctx.TypeChecker.GetSymbolAtLocation(propAccess.Expression))
+}
+
+func (c *baseToStringChecker) isBuiltInStringCall(callExpr *ast.CallExpression) bool {
+	callee := ast.SkipParentheses(callExpr.Expression)
+	return ast.IsIdentifier(callee) &&
+		callee.Text() == "String" &&
+		callExpr.Arguments != nil &&
+		len(callExpr.Arguments.Nodes) > 0 &&
+		typescriptutil.IsReferenceToGlobalIdentifier(c.ctx, callee)
+}
 
 var NoBaseToStringRule = rule.CreateRule(rule.Rule{
 	Name:             "no-base-to-string",
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-
-		var collectToStringCertainty func(
-			t *checker.Type,
-			visited []*checker.Type,
-		) usefulness
-		var collectJoinCertainty func(
-			t *checker.Type,
-			visited []*checker.Type,
-		) usefulness
-
-		checkExpression := func(node *ast.Expression, t *checker.Type) {
-			// ESTree omits ParenthesizedExpression nodes and leading trivia.
-			node = ast.SkipParentheses(node)
-			if utils.IsESTreeLiteralKind(node.Kind) {
-				return
-			}
-
-			if t == nil {
-				t = ctx.TypeChecker.GetTypeAtLocation(node)
-			}
-
-			certainty := collectToStringCertainty(
-				t,
-				[]*checker.Type{},
-			)
-			if certainty == usefulnessAlways {
-				return
-			}
-
-			ctx.ReportNode(node, buildBaseToStringMessage(utils.TrimmedNodeText(ctx.SourceFile, node), certainty))
-		}
-
-		checkExpressionForArrayJoin := func(
-			node *ast.Node,
-			t *checker.Type,
-		) {
-			node = ast.SkipParentheses(node)
-			certainty := collectJoinCertainty(t, []*checker.Type{})
-
-			if certainty == usefulnessAlways {
-				return
-			}
-
-			ctx.ReportNode(node, buildBaseArrayJoinMessage(utils.TrimmedNodeText(ctx.SourceFile, node), certainty))
-		}
-
-		collectUnionTypeCertainty := func(
-			t *checker.Type,
-			collectSubTypeCertainty func(t *checker.Type) usefulness,
-		) usefulness {
-			certainties := utils.Map(utils.UnionTypeParts(t), collectSubTypeCertainty)
-
-			if utils.Every(certainties, func(c usefulness) bool { return c == usefulnessNever }) {
-				return usefulnessNever
-			}
-
-			if utils.Every(certainties, func(c usefulness) bool { return c == usefulnessAlways }) {
-				return usefulnessAlways
-			}
-
-			return usefulnessSometimes
-		}
-
-		collectIntersectionTypeCertainty := func(
-			t *checker.Type,
-			collectSubTypeCertainty func(t *checker.Type) usefulness,
-		) usefulness {
-			if utils.Some(utils.IntersectionTypeParts(t), func(t *checker.Type) bool { return collectSubTypeCertainty(t) == usefulnessAlways }) {
-				return usefulnessAlways
-			}
-
-			return usefulnessNever
-		}
-
-		collectTupleCertainty := func(
-			t *checker.Type,
-			visited []*checker.Type,
-		) usefulness {
-			typeArgs := checker.Checker_getTypeArguments(ctx.TypeChecker, t)
-			certainties := utils.Map(typeArgs, func(t *checker.Type) usefulness {
-				return collectToStringCertainty(t, visited)
-			})
-
-			if utils.Some(certainties, func(c usefulness) bool { return c == usefulnessNever }) {
-				return usefulnessNever
-			}
-
-			if utils.Some(certainties, func(c usefulness) bool { return c == usefulnessSometimes }) {
-				return usefulnessSometimes
-			}
-
-			return usefulnessAlways
-		}
-
-		collectArrayCertainty := func(
-			t *checker.Type,
-			visited []*checker.Type,
-		) usefulness {
-			elemType := utils.GetNumberIndexType(ctx.TypeChecker, t)
-			if elemType == nil {
-				panic("array should have number index type")
-			}
-			return collectToStringCertainty(elemType, visited)
-		}
-
-		collectJoinCertainty = func(
-			t *checker.Type,
-			visited []*checker.Type,
-		) usefulness {
-			if utils.IsUnionType(t) {
-				return collectUnionTypeCertainty(t, func(t *checker.Type) usefulness {
-					return collectJoinCertainty(t, visited)
-				})
-			}
-
-			if utils.IsIntersectionType(t) {
-				return collectIntersectionTypeCertainty(t, func(t *checker.Type) usefulness {
-					return collectJoinCertainty(t, visited)
-				})
-			}
-
-			if checker.IsTupleType(t) {
-				return collectTupleCertainty(t, visited)
-			}
-
-			if checker.Checker_isArrayType(ctx.TypeChecker, t) {
-				return collectArrayCertainty(t, visited)
-			}
-
-			return usefulnessAlways
-		}
-
-		collectToStringCertainty = func(
-			t *checker.Type,
-			visited []*checker.Type,
-		) usefulness {
-			if slices.Contains(visited, t) {
-				// don't report if this is a self referencing array or tuple type
-				return usefulnessAlways
-			}
-
-			if utils.IsTypeParameter(t) {
-				constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, t)
-				if constraint != nil {
-					return collectToStringCertainty(constraint, visited)
-				}
-				// unconstrained generic means `unknown`
-				return usefulnessAlways
-			}
-
-			// the Boolean type definition missing toString()
-			if utils.IsTypeFlagSet(t, checker.TypeFlagsBooleanLike) {
-				return usefulnessAlways
-			}
-
-			if slices.Contains(opts.IgnoredTypeNames, utils.GetTypeName(ctx.TypeChecker, t)) {
-				return usefulnessAlways
-			}
-
-			if utils.IsIntersectionType(t) {
-				return collectIntersectionTypeCertainty(t, func(t *checker.Type) usefulness {
-					return collectToStringCertainty(t, visited)
-				})
-			}
-
-			if utils.IsUnionType(t) {
-				return collectUnionTypeCertainty(t, func(t *checker.Type) usefulness {
-					return collectToStringCertainty(t, visited)
-				})
-			}
-
-			if checker.IsTupleType(t) {
-				return collectTupleCertainty(t, append(visited, t))
-			}
-
-			if checker.Checker_isArrayType(ctx.TypeChecker, t) {
-				return collectArrayCertainty(t, append(visited, t))
-			}
-
-			toString := checker.Checker_getPropertyOfType(ctx.TypeChecker, t, "toString")
-			if toString == nil {
-				toString = checker.Checker_getPropertyOfType(ctx.TypeChecker, t, "toLocaleString")
-			}
-			if toString == nil {
-				// e.g. any/unknown
-				return usefulnessAlways
-			}
-
-			declarations := toString.Declarations
-
-			if declarations == nil || len(declarations) != 1 {
-				// If there are multiple declarations, at least one of them must not be
-				// the default object toString.
-				//
-				// This may only matter for older versions of TS
-				// see https://github.com/typescript-eslint/typescript-eslint/issues/8585
-				return usefulnessAlways
-			}
-
-			declaration := declarations[0]
-			isBaseToString := ast.IsInterfaceDeclaration(declaration.Parent) && declaration.Parent.AsInterfaceDeclaration().Name().Text() == "Object"
-
-			if isBaseToString {
-				return usefulnessNever
-			}
-
-			return usefulnessAlways
-		}
-
-		isBuiltInStringCall := func(node *ast.CallExpression) bool {
-			callee := ast.SkipParentheses(node.Expression)
-			if ast.IsIdentifier(callee) && callee.Text() == "String" && len(node.Arguments.Nodes) > 0 {
-				// A script's local String declaration can merge with the lib symbol.
-				// Check the file's lexical binding before consulting its inferred type.
-				if ctx.Refs.ResolveInFile(callee) != nil {
-					return false
-				}
-				tt := ctx.TypeChecker.GetTypeAtLocation(callee)
-				s := utils.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, tt, "String")
-				sc := utils.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, tt, "StringConstructor")
-				return s || sc
-			}
-			return false
+		c := &baseToStringChecker{
+			ctx:  ctx,
+			opts: parseOptions(options),
 		}
 
 		return rule.RuleListeners{
@@ -304,23 +347,30 @@ var NoBaseToStringRule = rule.CreateRule(rule.Rule{
 					return
 				}
 				leftType := ctx.TypeChecker.GetTypeAtLocation(expr.Left)
-				rightType := ctx.TypeChecker.GetTypeAtLocation(expr.Right)
-
 				if utils.GetTypeName(ctx.TypeChecker, leftType) == "string" {
-					checkExpression(expr.Right, rightType)
-				} else if utils.GetTypeName(ctx.TypeChecker, rightType) == "string" && expr.Left.Kind != ast.KindPrivateIdentifier {
-					checkExpression(expr.Left, leftType)
+					c.checkExpression(expr.Right, nil)
+				} else if expr.Left.Kind != ast.KindPrivateIdentifier {
+					rightType := ctx.TypeChecker.GetTypeAtLocation(expr.Right)
+					if utils.GetTypeName(ctx.TypeChecker, rightType) == "string" {
+						c.checkExpression(expr.Left, leftType)
+					}
 				}
 			},
 			ast.KindCallExpression: func(node *ast.Node) {
-
 				callExpr := node.AsCallExpression()
-				if isBuiltInStringCall(callExpr) && callExpr.Arguments.Nodes[0].Kind != ast.KindSpreadElement {
-					checkExpression(callExpr.Arguments.Nodes[0], nil)
+				if c.isBuiltInStringCall(callExpr) && callExpr.Arguments.Nodes[0].Kind != ast.KindSpreadElement {
+					c.checkExpression(callExpr.Arguments.Nodes[0], nil)
 					return
 				}
 
 				callee := ast.SkipParentheses(callExpr.Expression)
+				// Parenthesizing an optional chain creates a ChainExpression boundary
+				// in ESTree, so `CallExpression > MemberExpression.callee` does not
+				// match `(obj?.toString)()` or `(arr?.join)()`.
+				if ast.IsParenthesizedExpression(callExpr.Expression) && ast.IsOptionalChain(callee) {
+					return
+				}
+
 				var object, property *ast.Node
 				if ast.IsPropertyAccessExpression(callee) {
 					memberExpr := callee.AsPropertyAccessExpression()
@@ -335,21 +385,18 @@ var NoBaseToStringRule = rule.CreateRule(rule.Rule{
 					switch property.Text() {
 					case "join":
 						t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, object)
-						checkExpressionForArrayJoin(object, t)
-						return
+						c.checkExpressionForArrayJoin(object, t)
 					case "toLocaleString", "toString":
-						checkExpression(object, nil)
-						return
+						c.checkExpression(object, nil)
 					}
 				}
 			},
 			ast.KindTemplateExpression: func(node *ast.Node) {
-
 				if ast.IsTaggedTemplateExpression(node.Parent) {
 					return
 				}
 				for _, span := range node.AsTemplateExpression().TemplateSpans.Nodes {
-					checkExpression(span.Expression(), nil)
+					c.checkExpression(span.Expression(), nil)
 				}
 			},
 		}

@@ -1,4 +1,4 @@
-// Upstream: https://github.com/typescript-eslint/typescript-eslint/blob/v8.28.0/packages/eslint-plugin/tests/rules/no-base-to-string.test.ts
+// Upstream: https://github.com/typescript-eslint/typescript-eslint/blob/v8.74.0/packages/eslint-plugin/tests/rules/no-base-to-string.test.ts
 package no_base_to_string
 
 import (
@@ -172,17 +172,154 @@ String(foo);
       `,
 				Options: map[string]interface{}{"ignoredTypeNames": []interface{}{"Foo"}},
 			},
-			// TODO(port): this is invalid ts file (with lib)
+			{
+				Code: `
+interface MyError<T> {}
+declare const error: MyError<number>;
+error.toString();
+      `,
+				Options: map[string]interface{}{"ignoredTypeNames": []interface{}{"MyError"}},
+			},
+			{
+				Code: `
+type MyError<T> = {};
+declare const error: MyError<number>;
+error.toString();
+      `,
+				Options: map[string]interface{}{"ignoredTypeNames": []interface{}{"MyError"}},
+			},
+			{
+				Code: `
+class MyError<T> {}
+declare const error: MyError<number>;
+error.toString();
+      `,
+				Options: map[string]interface{}{"ignoredTypeNames": []interface{}{"MyError"}},
+			},
+			{
+				Code: `
+interface Animal {}
+interface Serializable {}
+interface Cat extends Animal, Serializable {}
+
+declare const whiskers: Cat;
+whiskers.toString();
+      `,
+				Options: map[string]interface{}{"ignoredTypeNames": []interface{}{"Animal"}},
+			},
+			{
+				Code: `
+interface MyError extends Error {}
+
+declare const error: MyError;
+error.toString();
+      `,
+			},
+			{
+				Code: `
+class BaseError extends Error {
+  code?: string;
+}
+
+class Boom<T> extends BaseError {
+  details: T;
+}
+
+function bar<T>(error: Boom<T>) {
+  console.log(error.toString());
+}
+      `,
+			},
+			{
+				Code: `
+class UnknownBase {}
+class CustomError extends UnknownBase {}
+
+declare const err: CustomError;
+err.toString();
+      `,
+				Options: map[string]interface{}{"ignoredTypeNames": []interface{}{"UnknownBase"}},
+			},
+			{
+				Code: `
+interface Animal {}
+interface Dog extends Animal {}
+interface Cat extends Animal {}
+
+declare const dog: Dog;
+declare const cat: Cat;
+cat.toString();
+      `,
+				Options: map[string]interface{}{"ignoredTypeNames": []interface{}{"Animal"}},
+			},
 			{Code: `
 function String(value) {
   return value;
 }
 declare const myValue: object;
 String(myValue);
-`, Skip: true},
+`},
+			{Code: `
+const String = (value: unknown) => 'safe';
+String({});
+`},
+			{Code: `
+const String = (value: unknown) => 'safe';
+function f() {
+  String({});
+}
+`},
+			{Code: `
+function String(value: unknown) {
+  return 'safe';
+}
+function f() {
+  String({});
+}
+`},
 			{Code: `
 import { String } from 'foo';
 String({});
+    `},
+			{Code: `
+class Foo {
+  toString(): string;
+  toString(options: { verbose: boolean }): string;
+  toString(options?: { verbose: boolean }) {
+    return 'Hello, world!';
+  }
+}
+'' + new Foo();
+    `},
+			{Code: `
+class Foo {
+  toString(prefix?: string): string {
+    return (prefix ?? '') + 'Hello, world!';
+  }
+}
+'' + new Foo();
+    `},
+			{Code: `
+declare module 'guid' {
+  export function toString(id: number): string;
+  export function toString(id: number, format: string): string;
+}
+import * as GUID from 'guid';
+GUID.toString(123);
+    `},
+			{Code: `
+declare const a: {
+  [Symbol.toPrimitive](): string;
+};
+
+` + "`" + `${a}` + "`" + `;
+    `},
+			{Code: `
+declare const a: {
+  valueOf(): string;
+};
+
+` + "`" + `${a}` + "`" + `;
     `},
 			{Code: `
 ['foo', 'bar'].join('');
@@ -524,7 +661,175 @@ String(v);
 declare const v: ('foo' | 'bar')[][];
 String(v);
     `},
+			{Code: `
+declare const x: unknown;
+` + "`" + `${x})` + "`" + `;
+    `},
+			{Code: `
+declare const x: unknown;
+x.toString();
+    `},
+			{Code: `
+declare const x: unknown;
+x.toLocaleString();
+    `},
+			{Code: `
+declare const x: unknown;
+'' + x;
+    `},
+			{Code: `
+declare const x: unknown;
+String(x);
+    `},
+			{Code: `
+declare const x: unknown;
+'' += x;
+    `},
+			{Code: `
+declare const x: any;
+` + "`" + `${x})` + "`" + `;
+    `},
+			{Code: `
+declare const x: any;
+x.toString();
+    `},
+			{Code: `
+declare const x: any;
+x.toLocaleString();
+    `},
+			{Code: `
+declare const x: any;
+'' + x;
+    `},
+			{Code: `
+declare const x: any;
+String(x);
+    `},
+			{Code: `
+declare const x: any;
+'' += x;
+    `},
 		}), []rule_tester.InvalidTestCase{
+		{
+			Code: `
+declare const x: unknown;
+` + "`" + `${x})` + "`" + `;
+      `,
+			Options: map[string]any{"checkUnknown": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      3,
+					Column:    4,
+					EndLine:   3,
+					EndColumn: 5,
+				},
+			},
+		},
+		{
+			Code: `
+declare const x: unknown;
+x.toString();
+      `,
+			Options: map[string]any{"checkUnknown": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      3,
+					Column:    1,
+					EndLine:   3,
+					EndColumn: 2,
+				},
+			},
+		},
+		{
+			Code: `
+declare const x: unknown;
+x.toLocaleString();
+      `,
+			Options: map[string]any{"checkUnknown": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      3,
+					Column:    1,
+					EndLine:   3,
+					EndColumn: 2,
+				},
+			},
+		},
+		{
+			Code: `
+declare const x: unknown;
+'' + x;
+      `,
+			Options: map[string]any{"checkUnknown": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      3,
+					Column:    6,
+					EndLine:   3,
+					EndColumn: 7,
+				},
+			},
+		},
+		{
+			Code: `
+declare const x: unknown;
+String(x);
+      `,
+			Options: map[string]any{"checkUnknown": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      3,
+					Column:    8,
+					EndLine:   3,
+					EndColumn: 9,
+				},
+			},
+		},
+		{
+			Code: `
+declare const x: unknown;
+'' += x;
+      `,
+			Options: map[string]any{"checkUnknown": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      3,
+					Column:    7,
+					EndLine:   3,
+					EndColumn: 8,
+				},
+			},
+		},
+		{
+			Code: `
+function foo<T>(x: T) {
+  String(x);
+}
+      `,
+			Options: map[string]any{"checkUnknown": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'x' may use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      3,
+					Column:    10,
+					EndLine:   3,
+					EndColumn: 11,
+				},
+			},
+		},
 		{
 			Code: "`${{}})`;",
 			Errors: []rule_tester.InvalidTestCaseError{
@@ -1562,6 +1867,127 @@ v.join();
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "baseArrayJoin",
+				},
+			},
+		},
+		{
+			Code: `
+declare const a:
+  | {
+      [Symbol.toPrimitive](): string;
+    }
+  | {
+      other: true;
+    };
+
+` + "`" + `${a}` + "`" + `;
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'a' may use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      10,
+					Column:    4,
+					EndLine:   10,
+					EndColumn: 5,
+				},
+			},
+		},
+		{
+			Code: `
+declare const a:
+  | {
+      valueOf(): string;
+    }
+  | {
+      other: true;
+    };
+
+` + "`" + `${a}` + "`" + `;
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'a' may use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      10,
+					Column:    4,
+					EndLine:   10,
+					EndColumn: 5,
+				},
+			},
+		},
+		{
+			Code: `
+interface Dog extends Animal {}
+
+declare const labrador: Dog;
+labrador.toString();
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'labrador' will use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      5,
+					Column:    1,
+					EndLine:   5,
+					EndColumn: 9,
+				},
+			},
+		},
+		{
+			Code: `
+interface A extends B {}
+interface B extends A {}
+
+declare const a: A;
+a.toString();
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'a' will use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      6,
+					Column:    1,
+					EndLine:   6,
+					EndColumn: 2,
+				},
+			},
+		},
+		{
+			Code: `
+interface Base {}
+interface Left extends Base {}
+interface Right extends Base {}
+interface Diamond extends Left, Right {}
+
+declare const d: Diamond;
+d.toString();
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'d' will use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      8,
+					Column:    1,
+					EndLine:   8,
+					EndColumn: 2,
+				},
+			},
+		},
+		{
+			Code: `
+type Mapped = { [K in 'toString']: () => string };
+declare const x: Mapped;
+'' + x;
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "baseToString",
+					Message:   "'x' will use Object's default stringification format ('[object Object]') when stringified.",
+					Line:      4,
+					Column:    6,
+					EndLine:   4,
+					EndColumn: 7,
 				},
 			},
 		},

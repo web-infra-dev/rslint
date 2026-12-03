@@ -260,3 +260,61 @@ func IsWeakPrecedenceParent(node *ast.Node) bool {
 	}
 	return false
 }
+
+// getBaseTypesForType returns the direct base types of a class or interface
+// type (unwrapping generic type references), and nil for any other type.
+func getBaseTypesForType(tc *checker.Checker, t *checker.Type) []*checker.Type {
+	if t == nil || !utils.IsObjectType(t) {
+		return nil
+	}
+	target := t
+	if utils.IsTypeReference(t) {
+		target = t.Target()
+	}
+	if checker.Type_objectFlags(target)&checker.ObjectFlagsClassOrInterface == 0 {
+		return nil
+	}
+	return checker.Checker_getBaseTypes(tc, target)
+}
+
+// MatchesTypeOrBaseType reports whether t or any of its transitive class or
+// interface base types satisfies match. It allocates a visited set only when
+// t has base types to traverse, and handles cyclic/diamond hierarchies safely.
+//
+// Mirrors typescript-eslint's `matchesTypeOrBaseType` helper shared by
+// no-base-to-string and restrict-template-expressions.
+func MatchesTypeOrBaseType(tc *checker.Checker, t *checker.Type, match func(*checker.Type) bool) bool {
+	if t == nil {
+		return false
+	}
+	if match(t) {
+		return true
+	}
+
+	baseTypes := getBaseTypesForType(tc, t)
+	if len(baseTypes) == 0 {
+		return false
+	}
+
+	seen := make(map[*checker.Type]struct{}, len(baseTypes)+1)
+	seen[t] = struct{}{}
+	return matchesAnyBaseType(tc, baseTypes, match, seen)
+}
+
+func matchesAnyBaseType(tc *checker.Checker, baseTypes []*checker.Type, match func(*checker.Type) bool, seen map[*checker.Type]struct{}) bool {
+	for _, base := range baseTypes {
+		if _, ok := seen[base]; ok {
+			continue
+		}
+		seen[base] = struct{}{}
+		if match(base) {
+			return true
+		}
+		if next := getBaseTypesForType(tc, base); len(next) > 0 {
+			if matchesAnyBaseType(tc, next, match, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
