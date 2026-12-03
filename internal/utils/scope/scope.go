@@ -233,6 +233,12 @@ type Options struct {
 	// collection remain complete, so filtering cannot change how retained
 	// references resolve.
 	ReferenceNames map[string]struct{}
+	// IncludeJSDoc retains TypeScript-Go's reparsed JSDoc declarations,
+	// annotations, and cast wrappers in JavaScript files instead of pruning
+	// them to match ESTree. Leave false for ESLint-compatible rule analysis;
+	// set true when inspecting whether a JavaScript binding is still referenced
+	// by TypeScript's JSDoc checker (`checkJs`).
+	IncludeJSDoc bool
 }
 
 // Manager owns a built scope tree.
@@ -261,8 +267,9 @@ func Build(sf *ast.SourceFile, opts Options) *Manager {
 	b := &builder{
 		manager:           m,
 		collectReferences: opts.CollectReferences,
-		referenceNames:    opts.ReferenceNames,
 		isJSFile:          sf != nil && ast.IsInJSFile(sf.AsNode()),
+		pruneJSDoc:        !opts.IncludeJSDoc,
+		referenceNames:    opts.ReferenceNames,
 	}
 	m.Global = b.buildProgram(sf)
 	if opts.CollectReferences {

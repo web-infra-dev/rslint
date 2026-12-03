@@ -18,8 +18,9 @@ const (
 type builder struct {
 	manager           *Manager
 	collectReferences bool
-	referenceNames    map[string]struct{}
 	isJSFile          bool
+	pruneJSDoc        bool
+	referenceNames    map[string]struct{}
 
 	scopeChunk    []Scope
 	varChunk      []Variable
@@ -28,6 +29,10 @@ type builder struct {
 	varPtrChunk   []*Variable
 	refChunk      []Reference
 	totalVars     int
+}
+
+func (b *builder) skipJSDoc(node *ast.Node) bool {
+	return b.pruneJSDoc && utils.IsJSDocCommentSyntax(node)
 }
 
 func (b *builder) push(kind Kind, block *ast.Node, parent *Scope) *Scope {
@@ -124,7 +129,13 @@ func (b *builder) reference(id *ast.Node, s *Scope) {
 	if !IsReferenceIdentifier(id) {
 		return
 	}
-	b.addReference(id, s, ESLintReferenceSpace(id), nil)
+	space := ESLintReferenceSpace(id)
+	if !b.pruneJSDoc && ast.IsPartOfTypeQuery(id) {
+		// In TypeScript's JSDoc mode, `typeof X` resolves X in value space
+		// (matching TypeScript's checker), unlike ESLint's type-only space.
+		space = ReferenceValue
+	}
+	b.addReference(id, s, space, nil)
 }
 
 func (b *builder) addReference(id *ast.Node, s *Scope, space ReferenceSpace, patternTarget *ast.Node) {
@@ -213,7 +224,7 @@ func (b *builder) addNamedDecl(stmt *ast.Node, s *Scope, kind DefKind, isValue b
 // (including var) is added and the function's child statements are scanned
 // for nested `var` declarations that also hoist to this scope.
 func (b *builder) hoistStatement(stmt *ast.Node, s *Scope, blockScope bool) {
-	if stmt == nil || utils.IsJSDocCommentSyntax(stmt) {
+	if stmt == nil || b.skipJSDoc(stmt) {
 		return
 	}
 	switch stmt.Kind {
@@ -232,7 +243,7 @@ func (b *builder) hoistStatement(stmt *ast.Node, s *Scope, blockScope bool) {
 		b.addNamedDecl(stmt, s, DefFunctionName, true)
 	case ast.KindClassDeclaration:
 		b.addNamedDecl(stmt, s, DefClassName, true)
-	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration:
+	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindJSTypeAliasDeclaration:
 		b.addNamedDecl(stmt, s, DefType, false)
 	case ast.KindEnumDeclaration:
 		b.addNamedDecl(stmt, s, DefEnumName, true)
@@ -321,7 +332,7 @@ func hasBlockScopedForInitializer(initializer *ast.Node) bool {
 }
 
 func (b *builder) hoistScopeLessFunction(stmt *ast.Node, s *Scope) {
-	if stmt == nil || utils.IsJSDocCommentSyntax(stmt) {
+	if stmt == nil || b.skipJSDoc(stmt) {
 		return
 	}
 	if stmt.Kind == ast.KindFunctionDeclaration {
@@ -336,7 +347,7 @@ func (b *builder) hoistScopeLessFunction(stmt *ast.Node, s *Scope) {
 // are traversed; expressions and nested variable-scope boundaries (functions,
 // classes, modules) cannot declare a hoisted `var` in `s`.
 func (b *builder) hoistVarOnly(node *ast.Node, s *Scope) {
-	if node == nil || utils.IsJSDocCommentSyntax(node) {
+	if node == nil || b.skipJSDoc(node) {
 		return
 	}
 	switch node.Kind {
@@ -532,7 +543,7 @@ func (b *builder) collectImport(node *ast.Node, s *Scope) {
 
 // visitStatement recurses into nodes that may create nested scopes.
 func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
-	if stmt == nil || utils.IsJSDocCommentSyntax(stmt) {
+	if stmt == nil || b.skipJSDoc(stmt) {
 		return
 	}
 	switch stmt.Kind {
@@ -540,7 +551,7 @@ func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
 		b.visitFunctionLike(stmt, parent)
 	case ast.KindClassDeclaration:
 		b.visitClass(stmt, parent, false)
-	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration:
+	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindJSTypeAliasDeclaration:
 		b.visitTypeDecl(stmt, parent)
 	case ast.KindEnumDeclaration:
 		b.visitEnum(stmt, parent)
@@ -620,7 +631,7 @@ func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
 		// scope-manager view consistent with IsReferenceIdentifier instead of
 		// letting the generic statement walk discard its identifier child.
 		b.reference(stmt.Name(), parent)
-	case ast.KindImportDeclaration:
+	case ast.KindImportDeclaration, ast.KindJSImportDeclaration:
 		// Bindings only; nothing to reference and no new scopes.
 	case ast.KindImportEqualsDeclaration:
 		// `import Z = A.B.C` references the left-most name of the qualified
@@ -739,7 +750,7 @@ func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
 	if expr == nil {
 		return
 	}
-	if b.isJSFile {
+	if b.isJSFile && b.pruneJSDoc {
 		for expr.Kind == ast.KindParenthesizedExpression ||
 			expr.Kind == ast.KindAsExpression ||
 			expr.Kind == ast.KindSatisfiesExpression {
@@ -750,7 +761,7 @@ func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
 			expr = unwrapped
 		}
 	}
-	if utils.IsJSDocCommentSyntax(expr) {
+	if b.skipJSDoc(expr) {
 		return
 	}
 	switch expr.Kind {
@@ -779,7 +790,12 @@ func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
 	case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
 		// A top-level assignment assertion visits its annotation as a type.
 		// Inside a destructuring pattern, scope-manager's PatternVisitor instead
-		// treats identifiers in that annotation as assignment targets.
+		// treats identifiers in that annotation as assignment targets. When
+		// IncludeJSDoc retains JavaScript JSDoc cast wrappers, keep their
+		// annotations in type space rather than treating them as TS assertions.
+		if !b.pruneJSDoc && utils.IsJSDocTypeCastWrapper(expr) {
+			break
+		}
 		outer := expr
 		for outer.Parent != nil && ast.IsOuterExpression(outer.Parent, ast.OEKParentheses|ast.OEKAssertions) && outer.Parent.Expression() == outer {
 			outer = outer.Parent
@@ -879,7 +895,14 @@ func (b *builder) visitConditionalType(node *ast.Node, outer *Scope) {
 	}
 	condScope := b.push(KindType, node, outer)
 	if cond.CheckType != nil {
-		b.visitExpression(cond.CheckType, condScope)
+		// In TypeScript's type checker, `CheckType` is outside the conditional's
+		// `infer` scope (`Model extends Promise<infer Model> ? ...`), whereas
+		// eslint-scope visits all three leading branches in `condScope`.
+		if !b.pruneJSDoc {
+			b.visitExpression(cond.CheckType, outer)
+		} else {
+			b.visitExpression(cond.CheckType, condScope)
+		}
 	}
 	if cond.ExtendsType != nil {
 		b.visitExpression(cond.ExtendsType, condScope)
@@ -932,7 +955,7 @@ func (b *builder) visitFunctionType(node *ast.Node, outer *Scope) {
 	b.addTypeParameters(node, s)
 	b.addParameters(node, s, false)
 	for _, param := range node.Parameters() {
-		if param != nil && !utils.IsJSDocCommentSyntax(param) {
+		if param != nil && !b.skipJSDoc(param) {
 			b.visitExpression(param, s)
 		}
 	}
@@ -945,7 +968,7 @@ func (b *builder) visitFunctionType(node *ast.Node, outer *Scope) {
 // `<T extends U, U = V>` sees its siblings.
 func (b *builder) addTypeParameters(node *ast.Node, s *Scope) {
 	for _, tp := range node.TypeParameters() {
-		if tp == nil || utils.IsJSDocCommentSyntax(tp) {
+		if tp == nil || b.skipJSDoc(tp) {
 			continue
 		}
 		tpDecl := tp.AsTypeParameterDeclaration()
@@ -970,7 +993,7 @@ func (b *builder) addTypeParameters(node *ast.Node, s *Scope) {
 // annotation and initializer so that nested function types create scopes.
 func (b *builder) addParameters(node *ast.Node, s *Scope, recurseAnnotations bool) {
 	for _, param := range node.Parameters() {
-		if param == nil || utils.IsJSDocCommentSyntax(param) {
+		if param == nil || b.skipJSDoc(param) {
 			continue
 		}
 		// The `this` pseudo-parameter declares no binding, but its type
@@ -1106,7 +1129,7 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 	// class type parameters remain visible to type arguments.
 	if classData := node.ClassLikeData(); classData != nil && classData.HeritageClauses != nil {
 		for _, clause := range classData.HeritageClauses.Nodes {
-			if clause == nil || utils.IsJSDocCommentSyntax(clause) {
+			if clause == nil || b.skipJSDoc(clause) {
 				continue
 			}
 			if hc := clause.AsHeritageClause(); hc != nil && hc.Types != nil {
@@ -1118,7 +1141,7 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 	}
 
 	for _, member := range node.Members() {
-		if member == nil || utils.IsJSDocCommentSyntax(member) {
+		if member == nil || b.skipJSDoc(member) {
 			continue
 		}
 		// Member decorators evaluate when the class is defined; use classScope
@@ -1173,9 +1196,9 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 	}
 }
 
-func hasAuthoredTypeParameters(node *ast.Node) bool {
+func (b *builder) hasTypeParameters(node *ast.Node) bool {
 	for _, tp := range node.TypeParameters() {
-		if tp != nil && !utils.IsJSDocCommentSyntax(tp) {
+		if tp != nil && !b.skipJSDoc(tp) {
 			return true
 		}
 	}
@@ -1186,7 +1209,7 @@ func (b *builder) visitTypeDecl(node *ast.Node, outer *Scope) {
 	// typescript-eslint only introduces a type scope for generic declarations.
 	// Without type parameters, references in the type belong to the outer scope.
 	typeScope := outer
-	if hasAuthoredTypeParameters(node) {
+	if b.hasTypeParameters(node) {
 		typeScope = b.push(KindType, node, outer)
 		b.addTypeParameters(node, typeScope)
 	}
@@ -1206,7 +1229,7 @@ func (b *builder) visitTypeDecl(node *ast.Node, outer *Scope) {
 				}
 			}
 		}
-	case ast.KindTypeAliasDeclaration:
+	case ast.KindTypeAliasDeclaration, ast.KindJSTypeAliasDeclaration:
 		if ta := node.AsTypeAliasDeclaration(); ta != nil {
 			b.visitExpression(ta.Type, typeScope)
 		}

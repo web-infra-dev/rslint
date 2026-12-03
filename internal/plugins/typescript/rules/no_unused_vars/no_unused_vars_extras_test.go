@@ -1678,6 +1678,177 @@ export const d = null;`,
 					},
 				},
 			},
+			// A method's computed key runs in the enclosing class scope before the
+			// method's own `@template` parameters bind, so `Model` in the key still
+			// resolves to the imported binding (for both autofix and sibling suggestion).
+			{
+				FileName: "jsdoc-method-computed-key-withheld.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model } from './model.js';
+const key = { value: 1 };
+export class Registry {
+  /** @template Model
+   * @param {Model} input
+   */
+  [(/** @type {Model} */ (key)).value](input) { return input; }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar", Line: 1, Column: 10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `const key = { value: 1 };
+export class Registry {
+  /** @template Model
+   * @param {Model} input
+   */
+  [(/** @type {Model} */ (key)).value](input) { return input; }
+}`,
+					}},
+				}},
+			},
+			{
+				FileName: "jsdoc-method-computed-key-suggestion-mixed.js",
+				Code: `import { Model, Unused } from './model.js';
+const key = { value: 1 };
+export class Registry {
+  /** @template Model
+   * @param {Model} input
+   */
+  [(/** @type {Model} */ (key)).value](input) { return input; }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar", Line: 1, Column: 10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Unused } from './model.js';
+const key = { value: 1 };
+export class Registry {
+  /** @template Model
+   * @param {Model} input
+   */
+  [(/** @type {Model} */ (key)).value](input) { return input; }
+}`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 17,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Model } from './model.js';
+const key = { value: 1 };
+export class Registry {
+  /** @template Model
+   * @param {Model} input
+   */
+  [(/** @type {Model} */ (key)).value](input) { return input; }
+}`,
+						}},
+					},
+				},
+			},
+			// An `@overload` signature has its own parameter list separate from the
+			// implementation's parameters, so `typeof Model` in the overload resolves
+			// to the imported binding rather than the implementation parameter `Model`.
+			{
+				FileName: "jsdoc-overload-typeof-withheld.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model } from './model.js';
+/** @overload
+ * @param {typeof Model} value
+ * @returns {number}
+ */
+/** @param {unknown} Model */
+export function count(Model) { return Number(Boolean(Model)); }`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar", Line: 1, Column: 10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `/** @overload
+ * @param {typeof Model} value
+ * @returns {number}
+ */
+/** @param {unknown} Model */
+export function count(Model) { return Number(Boolean(Model)); }`,
+					}},
+				}},
+			},
+			{
+				FileName: "jsdoc-overload-typeof-suggestion-mixed.js",
+				Code: `import { Model, Unused } from './model.js';
+/** @overload
+ * @param {typeof Model} value
+ * @returns {number}
+ */
+/** @param {unknown} Model */
+export function count(Model) { return Number(Boolean(Model)); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar", Line: 1, Column: 10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Unused } from './model.js';
+/** @overload
+ * @param {typeof Model} value
+ * @returns {number}
+ */
+/** @param {unknown} Model */
+export function count(Model) { return Number(Boolean(Model)); }`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 17,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Model } from './model.js';
+/** @overload
+ * @param {typeof Model} value
+ * @returns {number}
+ */
+/** @param {unknown} Model */
+export function count(Model) { return Number(Boolean(Model)); }`,
+						}},
+					},
+				},
+			},
+			// Arrow function `@returns` type guard names the arrow parameter, and
+			// nested conditional `FalseType` inference binds in the outer conditional,
+			// so both same-named unused imports are still autofixed.
+			{
+				FileName: "jsdoc-autofix-arrow-predicate-and-nested-infer.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { value, Model } from './model.js';
+/** @returns {value is string} */
+export const isString = value => typeof value === 'string';
+/** @type {<T>(x: T) => T extends (T extends null ? never : infer Model) ? Model : never} */
+export const unwrap = null;`,
+				Output: []string{`/** @returns {value is string} */
+export const isString = value => typeof value === 'string';
+/** @type {<T>(x: T) => T extends (T extends null ? never : infer Model) ? Model : never} */
+export const unwrap = null;`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedVar", Line: 1, Column: 10},
+					{MessageId: "unusedVar", Line: 1, Column: 17},
+				},
+			},
+			// Conditional `CheckType` is evaluated outside the conditional's own
+			// `infer` bindings (`Model extends Promise<infer Model> ? ...`), so the
+			// imported `Model` is still required by checkJs and withholds autofix.
+			{
+				FileName: "jsdoc-conditional-check-type-withheld.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model } from './model.js';
+/** @type {Model extends Promise<infer Model> ? Model : number} */
+export const x = 1;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar", Line: 1, Column: 10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `/** @type {Model extends Promise<infer Model> ? Model : number} */
+export const x = 1;`,
+					}},
+				}},
+			},
 			// Non-reference JSDoc positions (param/typedef/template names, import() qualifier, @import)
 			// do NOT withhold autofix.
 			{

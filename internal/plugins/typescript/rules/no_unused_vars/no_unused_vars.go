@@ -918,10 +918,15 @@ func removeNodeWithTrailingNewline(file *ast.SourceFile, node *ast.Node) rule.Ru
 
 // jsdocRefIndex lazily indexes top-level import names referenced inside JSDoc
 // comments of a JavaScript file so import fixes and sibling suggestions do not
-// delete imports still required by `checkJs`, while ignoring JSDoc references
-// shadowed by local `@template` parameters, nested `@typedef`/`@callback` tags,
-// or inner lexical bindings.
+// delete imports still required by `checkJs`. It reuses `scope.Build` with
+// `IncludeJSDoc: true` over the file's import names so TypeScript-Go's own
+// reparsed JSDoc declarations (`@template`, `@typedef`, `@callback`,
+// `@overload`, `@param`, `@returns`, `@type`, `@satisfies`, `@this`,
+// `@implements`, `@extends`) and inline type scopes follow the exact same scope
+// resolution as `checkJs`, plus a fallback pass for comment-only `@see`, `{@link}`,
+// and unattached `@extends` tags.
 type jsdocRefIndex struct {
+	ctx         rule.RuleContext
 	manager     *scope.Manager
 	initialized bool
 	names       map[string]struct{}
@@ -935,110 +940,6 @@ func (idx *jsdocRefIndex) has(file *ast.SourceFile, name string) bool {
 	idx.ensure(file)
 	_, ok := idx.names[name]
 	return ok
-}
-
-func jsdocHasLocalTemplateScope(doc *ast.Node) bool {
-	if doc == nil || doc.Kind != ast.KindJSDoc {
-		return false
-	}
-	tags := doc.AsJSDoc().Tags
-	if tags == nil {
-		return false
-	}
-	for _, tag := range tags.Nodes {
-		switch tag.Kind {
-		case ast.KindJSDocTypedefTag, ast.KindJSDocCallbackTag, ast.KindJSDocOverloadTag:
-			return true
-		}
-	}
-	return false
-}
-
-func pushShadowedName(shadowed *map[string]int, pushed []string, name string) []string {
-	if name == "" {
-		return pushed
-	}
-	if *shadowed == nil {
-		*shadowed = make(map[string]int)
-	}
-	(*shadowed)[name]++
-	return append(pushed, name)
-}
-
-func popShadowedNames(shadowed map[string]int, pushed []string) {
-	for _, name := range pushed {
-		if shadowed[name] <= 1 {
-			delete(shadowed, name)
-		} else {
-			shadowed[name]--
-		}
-	}
-}
-
-func pushTypeParameterNames(typeParams []*ast.Node, shadowed *map[string]int, pushed []string) []string {
-	for _, tp := range typeParams {
-		if tp == nil {
-			continue
-		}
-		if name := tp.Name(); name != nil && name.Kind == ast.KindIdentifier {
-			pushed = pushShadowedName(shadowed, pushed, name.Text())
-		}
-	}
-	return pushed
-}
-
-func pushJSDocTemplateNames(doc *ast.Node, shadowed *map[string]int, pushed []string) []string {
-	if doc == nil || doc.Kind != ast.KindJSDoc {
-		return pushed
-	}
-	tags := doc.AsJSDoc().Tags
-	if tags == nil {
-		return pushed
-	}
-	for _, tag := range tags.Nodes {
-		if tag.Kind != ast.KindJSDocTemplateTag {
-			continue
-		}
-		pushed = pushTypeParameterNames(tag.TypeParameters(), shadowed, pushed)
-	}
-	return pushed
-}
-
-// jsdocHostedTypeParameters returns the reparsed type parameters that tsgo
-// attached from `host`'s trailing JSDoc comment, mirroring tsgo's reparser
-// (`getFunctionLikeHost` plus class declarations/expressions). Staying aligned
-// with tsgo ensures `@template` on multi-declarator statements or non-generic
-// hosts only shadows where `checkJs` actually binds the type parameter.
-func jsdocHostedTypeParameters(host *ast.Node) []*ast.Node {
-	if host == nil {
-		return nil
-	}
-	if host.Kind == ast.KindClassDeclaration || host.Kind == ast.KindClassExpression {
-		return host.TypeParameters()
-	}
-	target := host
-	switch host.Kind {
-	case ast.KindVariableStatement:
-		list := host.AsVariableStatement().DeclarationList
-		if list == nil || list.AsVariableDeclarationList().Declarations == nil ||
-			len(list.AsVariableDeclarationList().Declarations.Nodes) == 0 {
-			return nil
-		}
-		target = list.AsVariableDeclarationList().Declarations.Nodes[0].Initializer()
-	case ast.KindPropertyAssignment, ast.KindPropertyDeclaration:
-		target = host.Initializer()
-	case ast.KindExportAssignment, ast.KindReturnStatement:
-		target = host.Expression()
-	case ast.KindExpressionStatement:
-		target = ast.GetRightMostAssignedExpression(host.Expression())
-	}
-	for target != nil && target.Kind == ast.KindSatisfiesExpression {
-		target = target.Expression()
-	}
-	if target != nil && ast.IsFunctionLike(target) {
-		return target.TypeParameters()
-	}
-	return nil
 }
 
 func jsdocEvalScope(manager *scope.Manager, host *ast.Node) *scope.Scope {
@@ -1058,65 +959,6 @@ func jsdocEvalScope(manager *scope.Manager, host *ast.Node) *scope.Scope {
 	return manager.EvaluationScope(host)
 }
 
-func pushBlockTypedefNames(container *ast.Node, file *ast.SourceFile, shadowed *map[string]int, pushed []string) []string {
-	pushFromStatements := func(stmts []*ast.Node) {
-		for _, stmt := range stmts {
-			for _, doc := range stmt.JSDoc(file) {
-				tags := doc.AsJSDoc().Tags
-				if tags == nil {
-					continue
-				}
-				for _, tag := range tags.Nodes {
-					if tag.Kind != ast.KindJSDocTypedefTag && tag.Kind != ast.KindJSDocCallbackTag {
-						continue
-					}
-					if name := tag.Name(); name != nil && name.Kind == ast.KindIdentifier {
-						pushed = pushShadowedName(shadowed, pushed, name.Text())
-					}
-				}
-			}
-		}
-	}
-	switch container.Kind {
-	case ast.KindBlock:
-		if blk := container.AsBlock(); blk != nil && blk.Statements != nil {
-			pushFromStatements(blk.Statements.Nodes)
-		}
-	case ast.KindCaseBlock:
-		if cb := container.AsCaseBlock(); cb != nil && cb.Clauses != nil {
-			for _, clause := range cb.Clauses.Nodes {
-				if c := clause.AsCaseOrDefaultClause(); c != nil && c.Statements != nil {
-					pushFromStatements(c.Statements.Nodes)
-				}
-			}
-		}
-	}
-	return pushed
-}
-
-// pushConditionalInferNames collects every `infer T` parameter bound in a
-// conditional type's `extends` clause without crossing nested conditional
-// types (whose `infer` bindings belong to the inner conditional).
-func pushConditionalInferNames(node *ast.Node, shadowed *map[string]int, pushed []string) []string {
-	var visit func(*ast.Node) bool
-	visit = func(n *ast.Node) bool {
-		if n == nil || n.Kind == ast.KindConditionalType {
-			return false
-		}
-		if n.Kind == ast.KindInferType {
-			if tp := n.AsInferTypeNode().TypeParameter; tp != nil {
-				if name := tp.Name(); name != nil && name.Kind == ast.KindIdentifier {
-					pushed = pushShadowedName(shadowed, pushed, name.Text())
-				}
-			}
-		}
-		n.ForEachChild(visit)
-		return false
-	}
-	visit(node)
-	return pushed
-}
-
 func jsdocReferenceSpace(id *ast.Node) scope.ReferenceSpace {
 	if ast.IsPartOfTypeQuery(id) || (id.Parent != nil && id.Parent.Kind == ast.KindTypePredicate) {
 		return scope.ReferenceValue
@@ -1124,8 +966,8 @@ func jsdocReferenceSpace(id *ast.Node) scope.ReferenceSpace {
 	if scope.InTypePosition(id) {
 		return scope.ReferenceType
 	}
-	// Tags like @extends, @implements, @see, and {@link} can bind to either a
-	// value or a type/class/namespace declaration.
+	// Tags like @extends, @see, and {@link} can bind to either a value or a
+	// type/class/namespace declaration.
 	return scope.ReferenceDual
 }
 
@@ -1135,137 +977,69 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 	}
 	idx.initialized = true
 
-	manager := idx.manager
-	globalByName := manager.Global.ByName
-	if len(globalByName) == 0 {
+	importNames := make(map[string]struct{})
+	for name, decls := range idx.manager.Global.ByName {
+		if len(decls) > 0 && decls[0].Kind == scope.DefImport {
+			importNames[name] = struct{}{}
+		}
+	}
+	if len(importNames) == 0 {
 		return
 	}
 
-	var (
-		shadowedTypes  map[string]int
-		shadowedValues map[string]int
-	)
+	jsdocManager := scopeanalysis.Get(idx.ctx, scope.Options{
+		CollectReferences: true,
+		ReferenceNames:    importNames,
+		IncludeJSDoc:      true,
+	})
+	for _, ref := range jsdocManager.References {
+		if len(ref.Declarations) == 0 ||
+			ref.Declarations[0].Scope != jsdocManager.Global ||
+			ref.Declarations[0].Kind != scope.DefImport {
+			continue
+		}
+		if ast.FindAncestor(ref.Identifier, utils.IsJSDocCommentSyntax) != nil {
+			if idx.names == nil {
+				idx.names = make(map[string]struct{})
+			}
+			idx.names[ref.Identifier.Text()] = struct{}{}
+		}
+	}
+	if len(idx.names) == len(importNames) {
+		return
+	}
 
-	var walk func(*ast.Node) bool
-	walk = func(node *ast.Node) bool {
+	// Inspect JSDoc tags that tsgo does not reparse into the main AST (`@see`,
+	// `{@link}`, and unattached `@extends`/`@augments`), resolving them against
+	// `jsdocManager` so every JS scope and reparsed JSDoc declaration applies.
+	var walkExtraTags func(*ast.Node) bool
+	walkExtraTags = func(node *ast.Node) bool {
 		if node == nil || utils.IsJSDocCommentSyntax(node) {
 			return false
 		}
-
-		var blockPushed []string
-		if node.Kind == ast.KindBlock || node.Kind == ast.KindCaseBlock {
-			blockPushed = pushBlockTypedefNames(node, file, &shadowedTypes, blockPushed)
-		}
-
-		docs := node.JSDoc(file)
-		if len(docs) > 0 {
+		if docs := node.JSDoc(file); len(docs) > 0 {
 			var evalScope *scope.Scope
-			var collect func(*ast.Node) bool
-			collect = func(n *ast.Node) bool {
+			var visitTag func(*ast.Node) bool
+			visitTag = func(n *ast.Node) bool {
 				if n == nil || ast.IsTagName(n) {
 					return false
 				}
-				switch n.Kind {
-				case ast.KindJSDocImportTag:
-					return false
-				case ast.KindJSDocParameterTag, ast.KindJSDocPropertyTag,
-					ast.KindJSDocTypedefTag, ast.KindJSDocCallbackTag:
-					// Skip the tag's declared parameter/property/typedef name (which
-					// may be a QualifiedName or dotted ModuleDeclaration) while still
-					// inspecting its type expression and nested tags.
-					declName := n.Name()
-					n.ForEachChild(func(child *ast.Node) bool {
-						if child != declName {
-							collect(child)
-						}
-						return false
-					})
-					return false
-				case ast.KindFunctionType, ast.KindConstructorType,
-					ast.KindCallSignature, ast.KindConstructSignature,
-					ast.KindMethodSignature, ast.KindJSDocSignature:
-					// Inline function/signature types can introduce local generic
-					// type parameters (`<T>(x: T) => T`) and value parameters
-					// (`(x: number) => typeof x`). A method signature's computed
-					// key is evaluated outside that signature's own parameters.
-					var computedName *ast.Node
-					if n.Kind == ast.KindMethodSignature {
-						if name := n.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
-							computedName = name
-							collect(computedName)
-						}
-					}
-					pushedTypes := pushTypeParameterNames(n.TypeParameters(), &shadowedTypes, nil)
-					var pushedValues []string
-					for _, param := range n.Parameters() {
-						if param != nil {
-							utils.CollectBindingNames(param.Name(), func(_ *ast.Node, name string) {
-								pushedValues = pushShadowedName(&shadowedValues, pushedValues, name)
-							})
-						}
-					}
-					n.ForEachChild(func(child *ast.Node) bool {
-						if child != computedName {
-							collect(child)
-						}
-						return false
-					})
-					popShadowedNames(shadowedValues, pushedValues)
-					popShadowedNames(shadowedTypes, pushedTypes)
-					return false
-				case ast.KindMappedType:
-					// `{ [K in C]: V }` evaluates `C` outside `K`, then binds `K`
-					// for `NameType` and `Type`.
-					mapped := n.AsMappedTypeNode()
-					if mapped == nil {
-						return false
-					}
-					var pushedTypes []string
-					if mapped.TypeParameter != nil {
-						if tp := mapped.TypeParameter.AsTypeParameterDeclaration(); tp != nil {
-							collect(tp.Constraint)
-							if name := tp.Name(); name != nil && name.Kind == ast.KindIdentifier {
-								pushedTypes = pushShadowedName(&shadowedTypes, pushedTypes, name.Text())
-							}
-						}
-					}
-					collect(mapped.NameType)
-					collect(mapped.Type)
-					popShadowedNames(shadowedTypes, pushedTypes)
-					return false
-				case ast.KindConditionalType:
-					// `Check extends Extends ? True : False` binds `infer`
-					// parameters from `Extends` for `Extends` and `True`, not
-					// `Check` or `False`.
-					cond := n.AsConditionalTypeNode()
-					if cond == nil {
-						return false
-					}
-					collect(cond.CheckType)
-					pushedTypes := pushConditionalInferNames(cond.ExtendsType, &shadowedTypes, nil)
-					collect(cond.ExtendsType)
-					collect(cond.TrueType)
-					popShadowedNames(shadowedTypes, pushedTypes)
-					collect(cond.FalseType)
-					return false
-				case ast.KindIdentifier:
+				if n.Kind == ast.KindIdentifier {
 					if !scope.IsReferenceIdentifier(n) {
 						return false
 					}
 					name := n.Text()
-					if len(globalByName[name]) == 0 {
+					if _, candidate := importNames[name]; !candidate {
 						return false
 					}
-					space := jsdocReferenceSpace(n)
-					if (space == scope.ReferenceType && shadowedTypes[name] > 0) ||
-						(space == scope.ReferenceValue && shadowedValues[name] > 0) {
+					if _, seen := idx.names[name]; seen {
 						return false
 					}
 					if evalScope == nil {
-						evalScope = jsdocEvalScope(manager, node)
+						evalScope = jsdocEvalScope(jsdocManager, node)
 					}
-					decls := manager.ResolveFromScope(evalScope, n.Pos(), name, space)
-					if len(decls) > 0 && decls[0].Scope == manager.Global && decls[0].Kind == scope.DefImport {
+					decls := jsdocManager.ResolveFromScope(evalScope, n.Pos(), name, jsdocReferenceSpace(n))
+					if len(decls) > 0 && decls[0].Scope == jsdocManager.Global && decls[0].Kind == scope.DefImport {
 						if idx.names == nil {
 							idx.names = make(map[string]struct{})
 						}
@@ -1273,33 +1047,31 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 					}
 					return false
 				}
-				n.ForEachChild(collect)
+				n.ForEachChild(visitTag)
 				return false
 			}
-			lastDoc := docs[len(docs)-1]
-			for _, doc := range docs {
-				var docPushed []string
-				switch {
-				case jsdocHasLocalTemplateScope(doc):
-					docPushed = pushJSDocTemplateNames(doc, &shadowedTypes, nil)
-				case doc == lastDoc:
-					docPushed = pushTypeParameterNames(jsdocHostedTypeParameters(node), &shadowedTypes, nil)
+			var findExtraTags func(*ast.Node) bool
+			findExtraTags = func(n *ast.Node) bool {
+				if n == nil {
+					return false
 				}
-				collect(doc)
-				popShadowedNames(shadowedTypes, docPushed)
+				switch n.Kind {
+				case ast.KindJSDocSeeTag, ast.KindJSDocAugmentsTag,
+					ast.KindJSDocLink, ast.KindJSDocLinkCode, ast.KindJSDocLinkPlain:
+					visitTag(n)
+					return false
+				}
+				n.ForEachChild(findExtraTags)
+				return false
+			}
+			for _, doc := range docs {
+				findExtraTags(doc)
 			}
 		}
-
-		var bodyPushed []string
-		if node.Kind == ast.KindClassDeclaration || node.Kind == ast.KindClassExpression || ast.IsFunctionLike(node) {
-			bodyPushed = pushTypeParameterNames(node.TypeParameters(), &shadowedTypes, nil)
-		}
-		node.ForEachChild(walk)
-		popShadowedNames(shadowedTypes, bodyPushed)
-		popShadowedNames(shadowedTypes, blockPushed)
+		node.ForEachChild(walkExtraTags)
 		return false
 	}
-	walk(file.AsNode())
+	walkExtraTags(file.AsNode())
 }
 
 func reportUnusedImport(
@@ -1471,7 +1243,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	var (
 		removals   importRemovals
 		directives commentDirectiveIndex
-		jsdocRefs  = jsdocRefIndex{manager: manager}
+		jsdocRefs  = jsdocRefIndex{ctx: ctx, manager: manager}
 	)
 
 	var (

@@ -145,6 +145,19 @@ func TestDeclarationsReusesCompleteReferences(t *testing.T) {
 	if len(complete.References) == 0 {
 		t.Fatal("complete reference manager lost its references")
 	}
+
+	jsdocCtx := cacheContext()
+	withJSDoc := Get(jsdocCtx, scope.Options{CollectReferences: true, IncludeJSDoc: true})
+	withoutJSDoc := Get(jsdocCtx, scope.Options{CollectReferences: true})
+	if withJSDoc == withoutJSDoc {
+		t.Fatal("IncludeJSDoc manager collided with default ESTree manager")
+	}
+	if got := Declarations(jsdocCtx); got != withoutJSDoc {
+		t.Fatal("Declarations reused IncludeJSDoc manager instead of default manager")
+	}
+	if got := References(jsdocCtx, map[string]struct{}{"x": {}}); got != withoutJSDoc {
+		t.Fatal("References reused IncludeJSDoc manager instead of default manager")
+	}
 }
 
 func TestProductionCodeUsesScopeAnalysisFacade(t *testing.T) {
