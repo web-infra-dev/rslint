@@ -577,11 +577,12 @@ func (r *umdResolver) resolveModule(sf *ast.SourceFile, specifier *ast.Node) bou
 		return boundTarget{unresolved: true}
 	}
 	name := specifier.Text()
-	hasAttrs := hasImportAttributes(specifier.Parent)
-	if hasAttrs && r.hasMatchingPatternAmbientModule(name) {
+	importAttrs, attrsKnown := importAttributeValues(specifier.Parent)
+	hasAttrs := !attrsKnown || len(importAttrs) > 0
+	if hasAttrs && r.hasMatchingPatternAmbientModule(name, importAttrs, attrsKnown) {
 		// A matching wildcard ambient module can override an attributed import
 		// (even when a file resolves); stay conservative instead of modeling
-		// attribute-type assignability.
+		// full attribute-type subtype ranking across competing declarations.
 		return boundTarget{unresolved: true}
 	}
 	if !tspath.IsExternalModuleNameRelative(name) {
@@ -650,9 +651,13 @@ func (r *umdResolver) ensurePatterns() []ambientPattern {
 	return r.patterns
 }
 
-func (r *umdResolver) hasMatchingPatternAmbientModule(name string) bool {
+func (r *umdResolver) hasMatchingPatternAmbientModule(name string, importAttrs map[string]string, attrsKnown bool) bool {
 	for i := range r.ensurePatterns() {
-		if r.patterns[i].module.Pattern.Matches(name) {
+		candidate := r.patterns[i].module
+		if !candidate.Pattern.Matches(name) {
+			continue
+		}
+		if !attrsKnown || patternAttributesMatch(candidate.Symbol, importAttrs) {
 			return true
 		}
 	}
@@ -671,7 +676,7 @@ func (r *umdResolver) patternAmbientModule(name string) boundTarget {
 	merged := false
 	for i := range patterns {
 		candidate := &patterns[i]
-		if !candidate.module.Pattern.Matches(name) || requiresImportAttributes(candidate.module.Symbol) {
+		if !candidate.module.Pattern.Matches(name) || !patternAttributesMatch(candidate.module.Symbol, nil) {
 			continue
 		}
 		switch {
@@ -692,26 +697,42 @@ func (r *umdResolver) patternAmbientModule(name string) boundTarget {
 	}
 }
 
-func hasImportAttributes(importer *ast.Node) bool {
+// importAttributeValues extracts string-literal import attributes from an
+// import/export declaration (nil when absent or empty `with {}`). Returns
+// ok=false when an attribute value cannot be read statically.
+func importAttributeValues(importer *ast.Node) (attrs map[string]string, ok bool) {
 	if importer == nil {
-		return false
+		return nil, true
 	}
 	switch importer.Kind {
 	case ast.KindImportDeclaration, ast.KindJSImportDeclaration, ast.KindExportDeclaration:
-		attrs := ast.GetImportAttributes(importer)
-		if attrs == nil || attrs.Kind != ast.KindImportAttributes {
-			return false
+		node := ast.GetImportAttributes(importer)
+		if node == nil || node.Kind != ast.KindImportAttributes {
+			return nil, true
 		}
-		list := attrs.AsImportAttributes().Attributes
-		return list != nil && len(list.Nodes) > 0
+		list := node.AsImportAttributes().Attributes
+		if list == nil || len(list.Nodes) == 0 {
+			return nil, true
+		}
+		attrs = make(map[string]string, len(list.Nodes))
+		for _, elem := range list.Nodes {
+			attr := elem.AsImportAttribute()
+			if attr == nil || attr.Name() == nil || attr.Value == nil || !ast.IsStringLiteralLike(attr.Value) {
+				return nil, false
+			}
+			attrs[attr.Name().Text()] = attr.Value.Text()
+		}
+		return attrs, true
 	}
-	return false
+	return nil, true
 }
 
-// requiresImportAttributes reports whether a `declare module "pattern" with
-// { ... }` declaration requires at least one attribute (an empty `with {}` or
-// all-optional attribute clause imposes no requirement on a plain import).
-func requiresImportAttributes(module *ast.Symbol) bool {
+// patternAttributesMatch reports whether an import carrying importAttrs could
+// satisfy a `declare module "pattern" with { ... }` symbol's attribute type.
+// Valid declaration attribute types only permit required string-literal
+// property signatures (tsgo `checkGrammarImportAttributesType`); unexpected
+// forms return true conservatively.
+func patternAttributesMatch(module *ast.Symbol, importAttrs map[string]string) bool {
 	for _, decl := range module.Declarations {
 		if !ast.IsModuleDeclaration(decl) {
 			continue
@@ -724,15 +745,30 @@ func requiresImportAttributes(module *ast.Symbol) bool {
 			return true
 		}
 		for _, member := range attrs.Members() {
-			if member.Kind == ast.KindIndexSignature {
-				continue
-			}
-			if member.QuestionToken() == nil {
+			if member.Kind != ast.KindPropertySignature {
 				return true
+			}
+			prop := member.AsPropertySignatureDeclaration()
+			if prop == nil || prop.QuestionToken() != nil || prop.Name() == nil {
+				return true
+			}
+			val, exists := importAttrs[prop.Name().Text()]
+			if !exists {
+				return false
+			}
+			if prop.Type == nil || prop.Type.Kind != ast.KindLiteralType {
+				return true
+			}
+			lit := prop.Type.AsLiteralTypeNode().Literal
+			if lit == nil || !ast.IsStringLiteralLike(lit) {
+				return true
+			}
+			if val != lit.Text() {
+				return false
 			}
 		}
 	}
-	return false
+	return true
 }
 
 func (r *umdResolver) resolveMember(target boundTarget, memberName string) boundTarget {

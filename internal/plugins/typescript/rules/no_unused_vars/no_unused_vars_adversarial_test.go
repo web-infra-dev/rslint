@@ -1730,6 +1730,21 @@ export const root = <><div />{label}</>;
 				want: "// @ts-expect-error The declarations lack this older API.\nimport type { Obsolete } from './factory.js';\nexport const root = 'ok';\n",
 			},
 			{
+				name: "@ts-ignore targeting the import withholds the fix so it does not shift",
+				code: "// @ts-ignore The package omits this type.\nimport type { Obsolete } from './factory.js';\nexport const root: number = 'bad';\n",
+				want: "// @ts-ignore The package omits this type.\nimport type { Obsolete } from './factory.js';\nexport const root: number = 'bad';\n",
+			},
+			{
+				name: "block @ts-expect-error on the import line protects the following line",
+				code: "/* @ts-expect-error */ import type {\n  Obsolete,\n} from './factory.js';\nexport const root = 'ok';\n",
+				want: "/* @ts-expect-error */ import type {\n  Obsolete,\n} from './factory.js';\nexport const root = 'ok';\n",
+			},
+			{
+				name: "directive inside named imports does not block removing an unused default import",
+				code: "import unusedDefault, {\n  // @ts-expect-error\n  used,\n} from './m.js';\nexport const x = used;\n",
+				want: "import  {\n  // @ts-expect-error\n  used,\n} from './m.js';\nexport const x = used;\n",
+			},
+			{
 				name: "@ts-expect-error targeting a multi-binding import withholds every fix",
 				code: "// @ts-expect-error\nimport { Obsolete, gone, kept } from './m.js';\nexport const x = kept;\n",
 				want: "// @ts-expect-error\nimport { Obsolete, gone, kept } from './m.js';\nexport const x = kept;\n",

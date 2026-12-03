@@ -115,9 +115,10 @@ scope, so their top-level bindings can be marked by the comment.
   ```
 
 - With `enableAutofixRemoval.imports`, an import whose removal would alter a
-  line targeted by `// @ts-expect-error` or delete a `// @ts-expect-error` /
-  `// @ts-ignore` directive is offered as a suggestion instead of an autofix,
-  so `--fix` does not introduce TS2578 or expose a suppressed compiler error.
+  line targeted by `// @ts-expect-error` / `// @ts-ignore` or delete the
+  directive itself is offered as a suggestion instead of an autofix, so `--fix`
+  does not introduce TS2578, expose a suppressed error, or shift `@ts-ignore`
+  onto a following statement.
 
 ## Original Documentation
 

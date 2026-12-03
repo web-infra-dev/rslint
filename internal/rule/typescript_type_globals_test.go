@@ -828,6 +828,22 @@ export as namespace Toolkit;
 				wantType: false,
 			},
 			{
+				name: "incompatible wildcard ambient module with different import attributes is skipped",
+				files: map[string]string{
+					"settings.json": `{"url":"https://example.com"}`,
+					"override.d.ts": `declare module "*.json" with { type: "schema" } {
+  export class url {}
+}
+`,
+					"index.d.ts": `/// <reference path="./override.d.ts" />
+import { url } from './settings.json' with { type: "json" };
+export = url;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
 				name: "matching wildcard ambient module with import attributes stays conservative",
 				files: map[string]string{
 					"settings.json": `{"url":"https://example.com"}`,

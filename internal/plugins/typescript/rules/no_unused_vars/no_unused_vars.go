@@ -777,10 +777,10 @@ func rangeWithComma(file *ast.SourceFile, nodeRange core.TextRange, commaSearch 
 // `@ts-ignore` directives so import autofix checks run in O(log D) per binding
 // and do zero work when fixes are disabled or not requested.
 type commentDirectiveIndex struct {
-	initialized      bool
-	lineStarts       []core.TextPos
-	directives       []ast.CommentDirective // sorted by Loc.Pos()
-	expectErrorLines []int                  // sorted unique target lines of @ts-expect-error
+	initialized    bool
+	lineStarts     []core.TextPos
+	directives     []ast.CommentDirective // sorted by Loc.Pos()
+	protectedLines []int                  // sorted unique target lines of @ts-expect-error / @ts-ignore
 }
 
 func (idx *commentDirectiveIndex) ensure(file *ast.SourceFile) {
@@ -797,26 +797,44 @@ func (idx *commentDirectiveIndex) ensure(file *ast.SourceFile) {
 		return a.Loc.Pos() - b.Loc.Pos()
 	})
 	text := file.Text()
+	// Mirror tsgo's getDiagnosticsWithPrecedingDirectives: a directive on line L
+	// targets the first line after L that is neither blank nor a `//` comment.
+	// Advancing `target` monotonically keeps initialization O(lines) even when
+	// many directives sit in consecutive comment blocks.
+	target := 0
 	for _, directive := range idx.directives {
-		if directive.Kind != ast.CommentDirectiveKindExpectError {
+		if directive.Kind != ast.CommentDirectiveKindExpectError &&
+			directive.Kind != ast.CommentDirectiveKindIgnore {
 			continue
 		}
 		directiveLine := scanner.ComputeLineOfPosition(idx.lineStarts, directive.Loc.Pos())
-		nextTokenPos := scanner.SkipTrivia(text, directive.Loc.End())
-		if nextTokenPos < len(text) {
-			if targetLine := scanner.ComputeLineOfPosition(idx.lineStarts, nextTokenPos); targetLine > directiveLine {
-				idx.expectErrorLines = append(idx.expectErrorLines, targetLine)
+		if target <= directiveLine {
+			target = directiveLine + 1
+			for target < len(idx.lineStarts) && isDirectiveSkippedLine(text, int(idx.lineStarts[target])) {
+				target++
 			}
 		}
+		if target < len(idx.lineStarts) &&
+			(len(idx.protectedLines) == 0 || idx.protectedLines[len(idx.protectedLines)-1] != target) {
+			idx.protectedLines = append(idx.protectedLines, target)
+		}
 	}
-	slices.Sort(idx.expectErrorLines)
-	idx.expectErrorLines = slices.Compact(idx.expectErrorLines)
+}
+
+// isDirectiveSkippedLine mirrors tsgo's compiler/program.go isCommentOrBlankLine.
+func isDirectiveSkippedLine(text string, pos int) bool {
+	for pos < len(text) && (text[pos] == ' ' || text[pos] == '\t') {
+		pos++
+	}
+	return pos == len(text) ||
+		text[pos] == '\r' || text[pos] == '\n' ||
+		(pos+1 < len(text) && text[pos] == '/' && text[pos+1] == '/')
 }
 
 // overlapsRange reports whether deleting textRange would delete a
-// `@ts-expect-error` / `@ts-ignore` directive or alter a line protected by
-// `@ts-expect-error` (turning the directive into TS2578 or exposing the
-// suppressed error).
+// `@ts-expect-error` / `@ts-ignore` directive or alter a line protected by one
+// (turning `@ts-expect-error` into TS2578, exposing a suppressed error, or
+// shifting `@ts-ignore` onto the following statement).
 func (idx *commentDirectiveIndex) overlapsRange(file *ast.SourceFile, textRange core.TextRange) bool {
 	if file == nil || len(file.CommentDirectives) == 0 || textRange.End() <= textRange.Pos() {
 		return false
@@ -828,13 +846,13 @@ func (idx *commentDirectiveIndex) overlapsRange(file *ast.SourceFile, textRange 
 	}); i < len(idx.directives) && idx.directives[i].Loc.Pos() < end {
 		return true
 	}
-	if len(idx.expectErrorLines) == 0 {
+	if len(idx.protectedLines) == 0 {
 		return false
 	}
 	startLine := scanner.ComputeLineOfPosition(idx.lineStarts, pos)
 	endLine := scanner.ComputeLineOfPosition(idx.lineStarts, end-1)
-	i := sort.SearchInts(idx.expectErrorLines, startLine)
-	return i < len(idx.expectErrorLines) && idx.expectErrorLines[i] <= endLine
+	i := sort.SearchInts(idx.protectedLines, startLine)
+	return i < len(idx.protectedLines) && idx.protectedLines[i] <= endLine
 }
 
 // removeNodeWithTrailingNewline mirrors typescript-eslint's helper: remove the
@@ -901,9 +919,15 @@ func reportUnusedImport(
 		// Withhold the automatic removal, offering it as a suggestion, when an
 		// unseen tsconfig may name this value import as the JSX factory or when
 		// the binding or its removal range conflicts with a TypeScript comment
-		// directive. A withheld binding also stays out of other bindings'
-		// whole-declaration fixes.
-		withheld = mayBeJSXFactory || directives.overlapsRange(file, utils.TrimNodeTextRange(file, binding))
+		// directive. For a default import (`ImportClause`), check only the
+		// default name so directives inside `{ ... }` do not block an
+		// independent default-only removal; whole-import edits are still
+		// checked via `fixes[0].Range` below.
+		bindingNode := binding
+		if binding.Kind == ast.KindImportClause && binding.Name() != nil {
+			bindingNode = binding.Name()
+		}
+		withheld = mayBeJSXFactory || directives.overlapsRange(file, utils.TrimNodeTextRange(file, bindingNode))
 		if !withheld {
 			removals.add(binding)
 		}
