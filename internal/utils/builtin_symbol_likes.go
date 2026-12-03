@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -192,9 +194,7 @@ func IsBuiltinSymbolLike(
 			return builtinPredicateMatches_False
 		}
 
-		actualSymbolName := symbol.Name
-
-		if Some(symbolNames, func(name string) bool { return actualSymbolName == name }) && IsSymbolFromDefaultLibrary(program, symbol) {
+		if slices.Contains(symbolNames, symbol.Name) && IsSymbolFromDefaultLibrary(program, symbol) {
 			return builtinPredicateMatches_True
 		}
 
@@ -227,24 +227,35 @@ func IsBuiltinSymbolLikeRecurser(
 	t *checker.Type,
 	predicate func(subType *checker.Type) builtinPredicateMatches,
 ) bool {
-	if IsIntersectionType(t) {
-		return Some(IntersectionTypeParts(t), func(t *checker.Type) bool {
-			return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, predicate)
-		})
-	}
-	if IsUnionType(t) {
-		return Every(UnionTypeParts(t), func(t *checker.Type) bool {
-			return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, predicate)
-		})
-	}
-	if IsTypeParameter(t) {
-		constraint := checker.Checker_getBaseConstraintOfType(typeChecker, t)
-
-		if constraint != nil {
-			return IsBuiltinSymbolLikeRecurser(program, typeChecker, constraint, predicate)
-		}
-
+	if t == nil {
 		return false
+	}
+
+	flags := checker.Type_flags(t)
+	if flags&(checker.TypeFlagsIntersection|checker.TypeFlagsUnion|checker.TypeFlagsTypeParameter) != 0 {
+		if flags&checker.TypeFlagsIntersection != 0 {
+			for _, part := range t.Types() {
+				if IsBuiltinSymbolLikeRecurser(program, typeChecker, part, predicate) {
+					return true
+				}
+			}
+			return false
+		}
+		if flags&checker.TypeFlagsUnion != 0 {
+			for _, part := range t.Types() {
+				if !IsBuiltinSymbolLikeRecurser(program, typeChecker, part, predicate) {
+					return false
+				}
+			}
+			return true
+		}
+		if flags&checker.TypeFlagsTypeParameter != 0 {
+			constraint := checker.Checker_getBaseConstraintOfType(typeChecker, t)
+			if constraint != nil {
+				return IsBuiltinSymbolLikeRecurser(program, typeChecker, constraint, predicate)
+			}
+			return false
+		}
 	}
 
 	predicateResult := predicate(t)

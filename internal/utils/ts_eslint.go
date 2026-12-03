@@ -1664,35 +1664,6 @@ func GetPropertyInfo(sourceFile *ast.SourceFile, node *ast.Node) (*ast.Node, str
 	return property, propertyName
 }
 
-// IsInObjectLiteralMethod checks if a function node is defined as a method in an object literal.
-// This includes both shorthand method syntax ({ methodA() {} }) and property assignment syntax
-// ({ methodA: function() {} }). Returns true if the function is an object literal method.
-func IsInObjectLiteralMethod(functionNode *ast.Node) bool {
-	if functionNode == nil {
-		return false
-	}
-
-	parent := functionNode.Parent
-	if parent == nil {
-		return false
-	}
-
-	// Direct object literal (shorthand method syntax): { methodA() {} }
-	if ast.IsObjectLiteralExpression(parent) {
-		return true
-	}
-
-	// Property assignment syntax: { methodA: function() {} } or { methodA: () => {} }
-	if ast.IsPropertyAssignment(parent) || ast.IsShorthandPropertyAssignment(parent) || ast.IsMethodDeclaration(parent) {
-		grandParent := parent.Parent
-		if grandParent != nil && ast.IsObjectLiteralExpression(grandParent) {
-			return true
-		}
-	}
-
-	return false
-}
-
 // IsSymbolDeclaredInFile reports whether the given symbol has at least one
 // declaration in the specified source file. Use this to distinguish locally
 // declared symbols (shadowed) from globals provided by lib.d.ts.

@@ -1,3 +1,4 @@
+// Upstream: https://github.com/typescript-eslint/typescript-eslint/blob/v8.74.0/packages/eslint-plugin/tests/rules/no-unsafe-call.test.ts
 package no_unsafe_call
 
 import (
@@ -7,7 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
-func TestNoUnsafeCallRule(t *testing.T) {
+func TestNoUnsafeCallUpstream(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.noImplicitThis.json", t, &NoUnsafeCallRule, []rule_tester.ValidTestCase{
 		{Code: `
 function foo(x: () => void) {
@@ -27,23 +28,25 @@ function foo(x: { a?: () => void }) {
 		{Code: "new Map();"},
 		{Code: "String.raw`foo`;"},
 		{Code: "const x = import('./foo');"},
+		// https://github.com/typescript-eslint/typescript-eslint/issues/1825
 		{Code: `
-      let foo: any = 23;
-      String(foo); // ERROR: Unsafe call of an any typed value
+let foo: any = 23;
+String(foo); // ERROR: Unsafe call of an any typed value
+    `},
+		// TS 3.9 changed this to be safe
+		{Code: `
+function foo<T extends any>(x: T) {
+  x();
+}
     `},
 		{Code: `
-      function foo<T extends any>(x: T) {
-        x();
-      }
-    `},
-		{Code: `
-      // create a scope since it's illegal to declare a duplicate identifier
-      // 'Function' in the global script scope.
-      {
-        type Function = () => void;
-        const notGlobalFunctionType: Function = (() => {}) as Function;
-        notGlobalFunctionType();
-      }
+// create a scope since it's illegal to declare a duplicate identifier
+// 'Function' in the global script scope.
+{
+  type Function = () => void;
+  const notGlobalFunctionType: Function = (() => {}) as Function;
+  notGlobalFunctionType();
+}
     `},
 		{Code: `
 interface SurprisinglySafe extends Function {
@@ -74,11 +77,13 @@ interface SafeWithNonVoidCallSignature extends Function {
 declare const safe: SafeWithNonVoidCallSignature;
 safe();
     `},
+		// Function has type FunctionConstructor, so it's not within this rule's purview
 		{Code: `
-      new Function('lol');
+new Function('lol');
     `},
+		// Function has type FunctionConstructor, so it's not within this rule's purview
 		{Code: `
-      Function('lol');
+Function('lol');
     `},
 	}, []rule_tester.InvalidTestCase{
 		{
@@ -90,8 +95,10 @@ function foo(x: any) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of an `any` typed value.",
 					Line:      3,
 					Column:    3,
+					EndLine:   3,
 					EndColumn: 4,
 				},
 			},
@@ -105,8 +112,10 @@ function foo(x: any) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of an `any` typed value.",
 					Line:      3,
 					Column:    3,
+					EndLine:   3,
 					EndColumn: 4,
 				},
 			},
@@ -120,8 +129,10 @@ function foo(x: any) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of an `any` typed value.",
 					Line:      3,
 					Column:    3,
+					EndLine:   3,
 					EndColumn: 18,
 				},
 			},
@@ -135,8 +146,10 @@ function foo(x: any) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of an `any` typed value.",
 					Line:      3,
 					Column:    3,
+					EndLine:   3,
 					EndColumn: 18,
 				},
 			},
@@ -150,8 +163,10 @@ function foo(x: { a: any }) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of an `any` typed value.",
 					Line:      3,
 					Column:    3,
+					EndLine:   3,
 					EndColumn: 6,
 				},
 			},
@@ -165,8 +180,10 @@ function foo(x: { a: any }) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of an `any` typed value.",
 					Line:      3,
 					Column:    3,
+					EndLine:   3,
 					EndColumn: 7,
 				},
 			},
@@ -180,8 +197,10 @@ function foo(x: { a: any }) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of an `any` typed value.",
 					Line:      3,
 					Column:    3,
+					EndLine:   3,
 					EndColumn: 6,
 				},
 			},
@@ -195,6 +214,11 @@ function foo(x: any) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeNew",
+					Message:   "Unsafe construction of an `any` typed value.",
+					Line:      3,
+					Column:    3,
+					EndLine:   3,
+					EndColumn: 10,
 				},
 			},
 		},
@@ -207,6 +231,11 @@ function foo(x: { a: any }) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeNew",
+					Message:   "Unsafe construction of an `any` typed value.",
+					Line:      3,
+					Column:    3,
+					EndLine:   3,
+					EndColumn: 12,
 				},
 			},
 		},
@@ -219,6 +248,11 @@ function foo(x: any) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeTemplateTag",
+					Message:   "Unsafe use of an `any` typed template tag.",
+					Line:      3,
+					Column:    3,
+					EndLine:   3,
+					EndColumn: 4,
 				},
 			},
 		},
@@ -231,6 +265,11 @@ function foo(x: { tag: any }) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeTemplateTag",
+					Message:   "Unsafe use of an `any` typed template tag.",
+					Line:      3,
+					Column:    3,
+					EndLine:   3,
+					EndColumn: 8,
 				},
 			},
 		},
@@ -243,6 +282,25 @@ const methods = {
   methodB() {
     return true
   },
+};
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unsafeCallThis",
+					Message:   "Unsafe call of an `any` typed value. `this` is typed as an `any`.\nYou can try to fix this by turning on the `noImplicitThis` compiler option, or adding a `this` parameter to the function.",
+					Line:      4,
+					Column:    12,
+					EndLine:   4,
+					EndColumn: 24,
+				},
+			},
+		},
+		{
+			Code: `
+const methods = {
+  methodB() {
+    return true
+  },
   methodC() {
     return this()
   }
@@ -251,29 +309,11 @@ const methods = {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCallThis",
-					Line:      4,
+					Message:   "Unsafe call of an `any` typed value. `this` is typed as an `any`.\nYou can try to fix this by turning on the `noImplicitThis` compiler option, or adding a `this` parameter to the function.",
+					Line:      7,
 					Column:    12,
-					EndColumn: 24,
-				},
-				{
-					MessageId: "unsafeCallThis",
-					Line:      10,
-					Column:    12,
+					EndLine:   7,
 					EndColumn: 16,
-				},
-			},
-		},
-		{
-			Code: `
-let value: NotKnown;
-value();
-      `,
-			Errors: []rule_tester.InvalidTestCaseError{
-				{
-					MessageId: "unsafeCall",
-					Line:      3,
-					Column:    1,
-					EndColumn: 6,
 				},
 			},
 		},
@@ -285,7 +325,11 @@ t();
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of a `Function` typed value.",
 					Line:      3,
+					Column:    1,
+					EndLine:   3,
+					EndColumn: 2,
 				},
 			},
 		},
@@ -297,7 +341,11 @@ f` + "`" + `oo` + "`" + `;
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeTemplateTag",
+					Message:   "Unsafe use of a `Function` typed template tag.",
 					Line:      3,
+					Column:    1,
+					EndLine:   3,
+					EndColumn: 2,
 				},
 			},
 		},
@@ -311,7 +359,11 @@ if (typeof maybeFunction === 'function') {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of a `Function` typed value.",
 					Line:      4,
+					Column:    3,
+					EndLine:   4,
+					EndColumn: 16,
 				},
 			},
 		},
@@ -324,7 +376,11 @@ unsafe();
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of a `Function` typed value.",
 					Line:      4,
+					Column:    1,
+					EndLine:   4,
+					EndColumn: 7,
 				},
 			},
 		},
@@ -337,7 +393,11 @@ unsafe` + "`" + `bad` + "`" + `;
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeTemplateTag",
+					Message:   "Unsafe use of a `Function` typed template tag.",
 					Line:      4,
+					Column:    1,
+					EndLine:   4,
+					EndColumn: 7,
 				},
 			},
 		},
@@ -350,7 +410,11 @@ new unsafe();
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeNew",
+					Message:   "Unsafe construction of a `Function` typed value.",
 					Line:      4,
+					Column:    1,
+					EndLine:   4,
+					EndColumn: 13,
 				},
 			},
 		},
@@ -365,7 +429,11 @@ new unsafe();
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeNew",
+					Message:   "Unsafe construction of a `Function` typed value.",
 					Line:      6,
+					Column:    1,
+					EndLine:   6,
+					EndColumn: 13,
 				},
 			},
 		},
@@ -380,7 +448,93 @@ unsafe();
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unsafeCall",
+					Message:   "Unsafe call of a `Function` typed value.",
 					Line:      6,
+					Column:    1,
+					EndLine:   6,
+					EndColumn: 7,
+				},
+			},
+		},
+		{
+			Code: `
+let value: NotKnown;
+value();
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorCall",
+					Message:   "Unsafe call of a type that could not be resolved.",
+					Line:      3,
+					Column:    1,
+					EndLine:   3,
+					EndColumn: 6,
+				},
+			},
+		},
+		{
+			Code: `
+let value: NotKnown;
+value` + "`" + `` + "`" + `;
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorTemplateTag",
+					Message:   "Unsafe use of a template tag whose type could not be resolved.",
+					Line:      3,
+					Column:    1,
+					EndLine:   3,
+					EndColumn: 6,
+				},
+			},
+		},
+		{
+			Code: `
+let value: NotKnown;
+new value();
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorNew",
+					Message:   "Unsafe construction of a type that could not be resolved.",
+					Line:      3,
+					Column:    1,
+					EndLine:   3,
+					EndColumn: 12,
+				},
+			},
+		},
+		{
+			Code: `
+function callThis(this: NotKnown) {
+  this();
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorCallThis",
+					Message:   "Unsafe call of a `this` type that could not be resolved.",
+					Line:      3,
+					Column:    3,
+					EndLine:   3,
+					EndColumn: 7,
+				},
+			},
+		},
+		{
+			Code: `
+function callThis(this: NotKnown) {
+  this.method();
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorCallThis",
+					Message:   "Unsafe call of a `this` type that could not be resolved.",
+					Line:      3,
+					Column:    3,
+					EndLine:   3,
+					EndColumn: 14,
 				},
 			},
 		},
