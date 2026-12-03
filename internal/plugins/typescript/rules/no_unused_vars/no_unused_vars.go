@@ -6,8 +6,11 @@ import (
 	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
@@ -647,87 +650,142 @@ func importBindingNode(def *scope.Variable) *ast.Node {
 	return def.ID.Parent
 }
 
-// getImportRemoveFix generates a fix that removes an unused import binding.
-// It handles four import kinds: ImportSpecifier, ImportClause (default import),
-// NamespaceImport, and ImportEqualsDeclaration.
-func getImportRemoveFix(ctx rule.RuleContext, definition *ast.Node, unusedCountByClause map[*ast.ImportClause]int) (fixes []rule.RuleFix, suggestionMsg rule.RuleMessage) {
-	if definition == nil {
+// importRemovals records the import bindings reported with a removal fix so
+// far, mirroring typescript-eslint's reportedUnusedVariables. A binding whose
+// removal is withheld (a possible JSX factory) stays out of the set, so other
+// bindings' fixes never expand to the declaration that still needs it.
+type importRemovals map[*ast.Node]struct{}
+
+func (r importRemovals) removes(binding *ast.Node, self *ast.Node) bool {
+	if binding == self {
+		return true
+	}
+	_, ok := r[binding]
+	return ok
+}
+
+// removesNamedBindings reports whether every binding after the default import
+// (`* as ns` or each `{ ... }` specifier) is removed, counting self.
+func (r importRemovals) removesNamedBindings(namedBindings *ast.Node, self *ast.Node) bool {
+	if namedBindings == nil {
+		return true
+	}
+	if namedBindings.Kind == ast.KindNamespaceImport {
+		return r.removes(namedBindings, self)
+	}
+	for _, specifier := range namedBindings.Elements() {
+		if !r.removes(specifier, self) {
+			return false
+		}
+	}
+	return true
+}
+
+// getImportRemoveFix mirrors typescript-eslint's import fixer for an unused
+// binding: remove the whole declaration once all of its bindings are removed,
+// otherwise only the binding and its separating comma.
+func getImportRemoveFix(ctx rule.RuleContext, binding *ast.Node, removals importRemovals) ([]rule.RuleFix, rule.RuleMessage) {
+	file := ctx.SourceFile
+	if binding.Kind == ast.KindImportEqualsDeclaration {
+		return []rule.RuleFix{removeNodeWithTrailingNewline(file, binding)}, buildRemoveUnusedImportMessage()
+	}
+	importDecl := ast.FindAncestorKind(binding, ast.KindImportDeclaration)
+	if importDecl == nil || importDecl.AsImportDeclaration().ImportClause == nil {
 		return nil, rule.RuleMessage{}
 	}
-	file := ctx.SourceFile
-	switch definition.Kind {
-	case ast.KindImportEqualsDeclaration:
-		return []rule.RuleFix{removeImportLine(file, definition)}, buildRemoveUnusedImportMessage()
-
-	case ast.KindNamespaceImport:
-		importDecl := ast.FindAncestorKind(definition, ast.KindImportDeclaration)
-		if importDecl != nil {
-			return []rule.RuleFix{removeImportLine(file, importDecl)}, buildRemoveUnusedImportMessage()
-		}
-
-	case ast.KindImportClause:
-		importDecl := ast.FindAncestorKind(definition, ast.KindImportDeclaration)
-		if importDecl == nil {
-			break
-		}
-		clause := definition.AsImportClause()
-		if clause == nil {
-			break
-		}
-		if clause.NamedBindings == nil || allImportSpecifiersUnused(clause, unusedCountByClause) {
-			return []rule.RuleFix{removeImportLine(file, importDecl)}, buildRemoveUnusedImportMessage()
-		}
-		nameNode := clause.Name()
-		if nameNode == nil {
-			break
-		}
-		commaEnd := findCommaAfter(file, nameNode.End())
-		if commaEnd > 0 {
-			return []rule.RuleFix{rule.RuleFixRemoveRange(nameNode.Loc.WithEnd(commaEnd))}, buildRemoveUnusedVarMessage(nameNode.AsIdentifier().Text)
-		}
-
-	case ast.KindImportSpecifier:
-		importDecl := ast.FindAncestorKind(definition, ast.KindImportDeclaration)
-		if importDecl == nil {
-			break
-		}
-		clause := importDecl.AsImportDeclaration().ImportClause
-		if clause == nil {
-			break
-		}
-		importClause := clause.AsImportClause()
-		if importClause == nil {
-			break
-		}
-		if allImportSpecifiersUnused(importClause, unusedCountByClause) {
-			return []rule.RuleFix{removeImportLine(file, importDecl)}, buildRemoveUnusedImportMessage()
-		}
-		return []rule.RuleFix{removeSpecifierWithComma(file, definition)}, buildRemoveUnusedVarMessage(definition.AsImportSpecifier().Name().AsIdentifier().Text)
+	clause := importDecl.AsImportDeclaration().ImportClause
+	namedBindings := clause.AsImportClause().NamedBindings
+	keepsDefault := clause.Name() != nil && !removals.removes(clause, binding)
+	if !keepsDefault && removals.removesNamedBindings(namedBindings, binding) {
+		return []rule.RuleFix{removeNodeWithTrailingNewline(file, importDecl)}, buildRemoveUnusedImportMessage()
 	}
-	return nil, rule.RuleMessage{}
+
+	var start, end int
+	var ok bool
+	switch {
+	case binding.Kind == ast.KindImportClause:
+		// `import Unused, { Used } from 'm'`: remove `Unused,`.
+		nameRange := utils.TrimNodeTextRange(file, binding.Name())
+		start, end, ok = rangeWithComma(file, nameRange, false)
+	case keepsDefault && removals.removesNamedBindings(namedBindings, binding):
+		// `import Used, { Unused } from 'm'` or `import Used, * as Unused from 'm'`:
+		// remove `, { Unused }`.
+		start, end, ok = rangeWithComma(file, utils.TrimNodeTextRange(file, namedBindings), true)
+	case binding.Kind == ast.KindImportSpecifier:
+		// Prefer the leading comma (`{ Used, Unused }`), falling back to the
+		// trailing one for the first specifier (`{ Unused, Used }`).
+		specifierRange := utils.TrimNodeTextRange(file, binding)
+		if start, end, ok = rangeWithComma(file, specifierRange, true); !ok {
+			if start, end, ok = rangeWithComma(file, specifierRange, false); ok {
+				// Also drop the whitespace before the next specifier, leaving
+				// `{ Used }` rather than upstream's `{  Used }`.
+				end = ecmascript.SkipLeadingWhitespace(file.Text(), end, len(file.Text()))
+			}
+		}
+	}
+	if !ok {
+		return nil, rule.RuleMessage{}
+	}
+	return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(start, end))},
+		buildRemoveUnusedVarMessage(binding.Name().Text())
+}
+
+// rangeWithComma extends nodeRange to the comma token directly before or after
+// it, reporting false when that token is not a comma.
+func rangeWithComma(file *ast.SourceFile, nodeRange core.TextRange, before bool) (int, int, bool) {
+	var comma utils.SourceToken
+	var ok bool
+	if before {
+		comma, ok = utils.TokenBeforePosition(file, nodeRange.Pos())
+	} else {
+		comma, ok = utils.TokenAtOrAfter(file, nodeRange.End())
+	}
+	if !ok || comma.Kind != ast.KindCommaToken {
+		return 0, 0, false
+	}
+	return min(nodeRange.Pos(), comma.Start), max(nodeRange.End(), comma.End), true
+}
+
+// removeNodeWithTrailingNewline mirrors typescript-eslint's helper: remove the
+// node's full line(s) when it is the only code on them, otherwise just the
+// node. Both ranges start at the node's first token, so leading comments such
+// as a `@jsx` pragma stay in place.
+func removeNodeWithTrailingNewline(file *ast.SourceFile, node *ast.Node) rule.RuleFix {
+	text := file.Text()
+	nodeRange := utils.TrimNodeTextRange(file, node)
+	lineStarts := scanner.GetECMALineStarts(file)
+	lineStart := int(lineStarts[scanner.ComputeLineOfPosition(lineStarts, nodeRange.Pos())])
+	lineEnd := len(text)
+	if next := scanner.ComputeLineOfPosition(lineStarts, nodeRange.End()) + 1; next < len(lineStarts) {
+		lineEnd = int(lineStarts[next])
+	}
+	if text[nodeRange.Pos():nodeRange.End()] == ecmascript.StringTrim(text[lineStart:lineEnd]) {
+		return rule.RuleFixRemoveRange(core.NewTextRange(lineStart, lineEnd))
+	}
+	return rule.RuleFixRemoveRange(nodeRange)
 }
 
 func reportUnusedImport(
 	ctx rule.RuleContext,
 	reportNode *ast.Node,
-	definition *ast.Node,
+	binding *ast.Node,
 	message rule.RuleMessage,
 	autofix bool,
-	unusedCountByClause map[*ast.ImportClause]int,
+	removals importRemovals,
 ) {
 	// Deferred builders execute synchronously when their artifact category is
-	// requested, so they observe the same incremental unusedCountByClause state
-	// as the eager path.
+	// requested, so they observe the same incremental removals as the eager
+	// path.
 	if autofix {
 		ctx.ReportNodeWithDeferredFixes(reportNode, message, func() []rule.RuleFix {
-			fixes, _ := getImportRemoveFix(ctx, definition, unusedCountByClause)
+			fixes, _ := getImportRemoveFix(ctx, binding, removals)
 			return fixes
 		})
 		return
 	}
 
 	ctx.ReportNodeWithDeferredSuggestions(reportNode, message, func() []rule.RuleSuggestion {
-		fixes, suggestionMessage := getImportRemoveFix(ctx, definition, unusedCountByClause)
+		fixes, suggestionMessage := getImportRemoveFix(ctx, binding, removals)
 		if len(fixes) == 0 {
 			return nil
 		}
@@ -736,109 +794,6 @@ func reportUnusedImport(
 			FixesArr: fixes,
 		}}
 	})
-}
-
-func importClauseOfBinding(definition *ast.Node) *ast.ImportClause {
-	if definition == nil {
-		return nil
-	}
-	switch definition.Kind {
-	case ast.KindImportClause:
-		return definition.AsImportClause()
-	case ast.KindNamespaceImport:
-		if definition.Parent != nil && definition.Parent.Kind == ast.KindImportClause {
-			return definition.Parent.AsImportClause()
-		}
-	case ast.KindImportSpecifier:
-		if definition.Parent != nil && definition.Parent.Parent != nil &&
-			definition.Parent.Parent.Kind == ast.KindImportClause {
-			return definition.Parent.Parent.AsImportClause()
-		}
-	}
-	return nil
-}
-
-func importClauseBindingCount(clause *ast.ImportClause) int {
-	total := 0
-	if clause.Name() != nil {
-		total++
-	}
-	if clause.NamedBindings != nil {
-		nb := clause.NamedBindings
-		switch nb.Kind {
-		case ast.KindNamespaceImport:
-			total++
-		case ast.KindNamedImports:
-			if namedImports := nb.AsNamedImports(); namedImports != nil && namedImports.Elements != nil {
-				total += len(namedImports.Elements.Nodes)
-			}
-		}
-	}
-	return total
-}
-
-func allImportSpecifiersUnused(clause *ast.ImportClause, unusedCountByClause map[*ast.ImportClause]int) bool {
-	return unusedCountByClause[clause] >= importClauseBindingCount(clause)
-}
-
-func removeImportLine(file *ast.SourceFile, node *ast.Node) rule.RuleFix {
-	text := file.Text()
-	start := node.Pos()
-	end := node.End()
-	if end < len(text) && text[end] == '\n' {
-		end++
-	} else if end+1 < len(text) && text[end] == '\r' && text[end+1] == '\n' {
-		end += 2
-	}
-	return rule.RuleFixRemoveRange(node.Loc.WithPos(start).WithEnd(end))
-}
-
-func findCommaAfter(file *ast.SourceFile, pos int) int {
-	text := file.Text()
-	for i := pos; i < len(text); i++ {
-		ch := text[i]
-		if ch == ',' {
-			return i + 1
-		}
-		if ch != ' ' && ch != '\t' {
-			break
-		}
-	}
-	return -1
-}
-
-func removeSpecifierWithComma(file *ast.SourceFile, specNode *ast.Node) rule.RuleFix {
-	text := file.Text()
-	start := specNode.Pos()
-	end := specNode.End()
-
-	textStart := start
-	for textStart < end && (text[textStart] == ' ' || text[textStart] == '\t' || text[textStart] == '\n' || text[textStart] == '\r') {
-		textStart++
-	}
-
-	leadingComma := -1
-	for i := start - 1; i >= 0; i-- {
-		ch := text[i]
-		if ch == ',' {
-			leadingComma = i
-			break
-		}
-		if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' {
-			break
-		}
-	}
-	if leadingComma >= 0 {
-		return rule.RuleFixRemoveRange(specNode.Loc.WithPos(leadingComma).WithEnd(end))
-	}
-	trailingEnd := findCommaAfter(file, end)
-	if trailingEnd > 0 {
-		for trailingEnd < len(text) && (text[trailingEnd] == ' ' || text[trailingEnd] == '\t') {
-			trailingEnd++
-		}
-		return rule.RuleFixRemoveRange(specNode.Loc.WithPos(textStart).WithEnd(trailingEnd))
-	}
-	return rule.RuleFixRemoveRange(specNode.Loc.WithPos(textStart).WithEnd(end))
 }
 
 func hasNonGlobalProgramScope(ctx rule.RuleContext) bool {
@@ -913,7 +868,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	trackInlineGlobals := len(inlineGlobals) > 0
 
 	collected := collectFileVariables(ctx, manager, hasNonGlobalScope, inlineGlobals, trackInlineGlobals)
-	var unusedCountByClause map[*ast.ImportClause]int
+	var removals importRemovals
 
 	var (
 		libGlobalsLoaded bool
@@ -1055,24 +1010,25 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		msg := buildUnusedVarMessage(lv.name, assigned, additional)
 		if len(lv.defs) == 1 && def.Kind == scope.DefImport {
 			if importNode := importBindingNode(def); importNode != nil {
-				if clause := importClauseOfBinding(importNode); clause != nil {
-					if unusedCountByClause == nil {
-						unusedCountByClause = make(map[*ast.ImportClause]int)
-					}
-					unusedCountByClause[clause]++
-				}
 				// When an unseen tsconfig may name the JSX factory, offer the
-				// removal as a suggestion rather than an autofix; type-only
-				// imports can never provide that runtime value.
-				autofix := opts.EnableAutofixRemoval.Imports &&
-					(!collected.jsxFactoryUnknown || ast.IsPartOfTypeOnlyImportOrExportDeclaration(importNode))
+				// removal as a suggestion and keep the binding out of other
+				// bindings' whole-declaration fixes; type-only imports can never
+				// provide that runtime value.
+				mayBeJSXFactory := collected.jsxFactoryUnknown &&
+					!ast.IsPartOfTypeOnlyImportOrExportDeclaration(importNode)
+				if removals == nil {
+					removals = make(importRemovals)
+				}
+				if !mayBeJSXFactory {
+					removals[importNode] = struct{}{}
+				}
 				reportUnusedImport(
 					ctx,
 					reportNode,
 					importNode,
 					msg,
-					autofix,
-					unusedCountByClause,
+					opts.EnableAutofixRemoval.Imports && !mayBeJSXFactory,
+					removals,
 				)
 				continue
 			}

@@ -1676,15 +1676,17 @@ export const root = <><div />{label}</>;
 	})
 
 	// Without a tsconfig, `jsxFactory` / `jsxFragmentFactory` are unknown. The
-	// rule still reports like typescript-eslint's default `jsxPragma`, but only
-	// offers the import removal as a suggestion.
+	// rule still reports like typescript-eslint's default `jsxPragma`, but an
+	// import that the JSX may need as an unknown factory is only offered as a
+	// suggestion and never swept into another binding's whole-import fix.
 	t.Run("syntax-only lint downgrades import autofix when the JSX factory is unknown", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			code string
 		}{
 			{"no pragma", "import { h } from './factory.js';\nexport const root = <div />;\n"},
-			{"@jsx without @jsxFrag", "/** @jsx h */\nimport { h, Fragment } from './factory.js';\nexport const root = <></>;\n"},
+			{"@jsx without @jsxFrag in a file with fragments", "/** @jsx h */\nimport { h, Fragment } from './factory.js';\nexport const root = <></>;\n"},
+			{"unparseable @jsx falls back to the configured factory", "/** @jsx h-make */\n/** @jsxFrag Frag */\nimport { h, Frag } from './factory.js';\nexport const root = <></>;\n"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				diags := lintSyntaxOnlyTSX(t, tc.code)
@@ -1701,25 +1703,64 @@ export const root = <><div />{label}</>;
 		}
 	})
 
-	t.Run("syntax-only lint keeps import autofix without JSX or for type-only imports", func(t *testing.T) {
+	t.Run("syntax-only import autofix output keeps possible JSX factories and pragmas", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			code string
+			want string
 		}{
-			{"no JSX", "import { h } from './factory.js';\nexport const root = 1;\n"},
-			{"type-only import", "import type { Props } from './factory.js';\nimport React from 'react';\nexport const root = <div />;\n"},
+			{
+				name: "type specifier fix does not expand over a withheld factory",
+				code: "import { h, type Props } from './factory.js';\nexport const root = <div />;\n",
+				want: "import { h } from './factory.js';\nexport const root = <div />;\n",
+			},
+			{
+				name: "whole-import removal starts at the import keyword",
+				code: "/** @jsx h */\nimport type { Props } from './factory.js';\nimport { h } from './factory.js';\nexport const root = <div />;\n",
+				want: "/** @jsx h */\nimport { h } from './factory.js';\nexport const root = <div />;\n",
+			},
+			{
+				name: "@jsx is enough for files without fragments",
+				code: "/** @jsx h */\nimport { h } from './factory.js';\nimport { spare } from './spare.js';\nexport const root = <div />;\n",
+				want: "/** @jsx h */\nimport { h } from './factory.js';\nexport const root = <div />;\n",
+			},
+			{
+				name: "no JSX",
+				code: "import { h } from './factory.js';\nexport const root = 1;\n",
+				want: "export const root = 1;\n",
+			},
+			{
+				name: "kept default import drops the emptied named bindings",
+				code: "import D, { a, b } from 'm';\nexport const x = D;\n",
+				want: "import D from 'm';\nexport const x = D;\n",
+			},
+			{
+				name: "kept default import drops an unused namespace import",
+				code: "import D, * as NS from 'm';\nexport const x = D;\n",
+				want: "import D from 'm';\nexport const x = D;\n",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				diags := lintSyntaxOnlyTSX(t, tc.code)
-				if len(diags) != 1 {
-					t.Fatalf("expected 1 diagnostic, got %#v", diags)
-				}
-				if diags[0].FixesPtr == nil || len(*diags[0].FixesPtr) != 1 {
-					t.Fatalf("expected an import removal autofix, got %#v", diags[0])
+				if got := fixSyntaxOnlyTSX(t, tc.code); got != tc.want {
+					t.Fatalf("fixed output:\n%s\nwant:\n%s", got, tc.want)
 				}
 			})
 		}
 	})
+}
+
+// fixSyntaxOnlyTSX applies lintSyntaxOnlyTSX autofixes until none remain, as
+// `rslint --fix` does.
+func fixSyntaxOnlyTSX(t *testing.T, code string) string {
+	t.Helper()
+	for range 10 {
+		fixed, _, ok := linter.ApplyRuleFixes(code, lintSyntaxOnlyTSX(t, code))
+		if !ok {
+			break
+		}
+		code = fixed
+	}
+	return code
 }
 
 // lintSyntaxOnlyTSX lints app.tsx through a tsconfig-less source-only Program,

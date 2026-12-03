@@ -650,6 +650,58 @@ export as namespace Toolkit;
 				wantType: true,
 			},
 			{
+				name: "CJS require of a wildcard ambient module value is value-only",
+				files: map[string]string{
+					"assets.d.ts": `declare module "*.svg" {
+  const content: string;
+  export = content;
+}
+`,
+					"index.d.ts": `/// <reference path="./assets.d.ts" />
+import api = require('./logo.svg');
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "wildcard ambient module with the longest matching prefix wins",
+				files: map[string]string{
+					"assets.d.ts": `declare module "*.svg" {
+  class Asset {}
+  export = Asset;
+}
+declare module "icons/*.svg" {
+  const content: string;
+  export = content;
+}
+`,
+					"index.d.ts": `/// <reference path="./assets.d.ts" />
+import api = require('icons/logo.svg');
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "wildcard ambient module exporting a class supplies type",
+				files: map[string]string{
+					"assets.d.ts": `declare module "*.svg" {
+  class Asset {}
+  export = Asset;
+}
+`,
+					"index.d.ts": `/// <reference path="./assets.d.ts" />
+import api = require('./logo.svg');
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
 				name: "circular CJS re-exports terminate safely",
 				files: map[string]string{
 					"a.d.ts": `import b = require('./b');

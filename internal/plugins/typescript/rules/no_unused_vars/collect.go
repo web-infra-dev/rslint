@@ -690,13 +690,13 @@ func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected 
 		return
 	}
 
-	factoryName, fragmentName, automaticRuntime, preserveConstEnums := jsxRuntimeConfig(ctx)
-	if !automaticRuntime {
-		collected.jsxFactoryUnknown = jsxFactoryNamedOutsideFile(ctx)
-		markClassicJSXFactoryUses(ctx.SourceFile, manager, collected, factoryName, fragmentName, preserveConstEnums)
+	jsx := jsxRuntimeConfig(ctx)
+	if !jsx.automaticRuntime {
+		collected.jsxFactoryUnknown = jsx.requiresUnknownName(ctx.SourceFile)
+		markClassicJSXFactoryUses(ctx.SourceFile, manager, collected, jsx.factory, jsx.fragment, jsx.preserveConstEnums)
 		return
 	}
-	markPragmaJSXFactoryUses(ctx.SourceFile, manager, collected, factoryName, fragmentName)
+	markPragmaJSXFactoryUses(ctx.SourceFile, manager, collected, jsx.factory, jsx.fragment)
 }
 
 // markClassicJSXFactoryUses handles classic, preserved, and syntax-only JSX
@@ -829,19 +829,38 @@ func markPragmaJSXFactoryUses(
 	sourceFile.AsNode().ForEachChild(visit)
 }
 
-func jsxRuntimeConfig(ctx rule.RuleContext) (factory string, fragment string, automaticRuntime bool, preserveConstEnums bool) {
+// jsxConfig holds the root identifiers of a file's JSX factory and fragment
+// factory, resolved as TypeScript's checker and JSX emit do.
+type jsxConfig struct {
+	factory            string
+	fragment           string
+	automaticRuntime   bool
+	preserveConstEnums bool
+	// factoryKnown / fragmentKnown report whether the name comes from a
+	// parsed `@jsx` / `@jsxFrag` pragma or a loaded tsconfig. Without either,
+	// the name is a default that the project's unseen tsconfig may override.
+	factoryKnown  bool
+	fragmentKnown bool
+}
+
+func jsxRuntimeConfig(ctx rule.RuleContext) jsxConfig {
 	opts := &core.CompilerOptions{}
 	if ctx.Program() != nil && ctx.Program().Options() != nil {
 		opts = ctx.Program().Options()
 	}
 	file := ctx.SourceFile
-	// Reuse tsgo's exact runtime resolver: returns non-empty only for explicit
-	// automatic runtimes (`react-jsx`, `react-jsxdev`, `jsxImportSource`,
-	// `@jsxImportSource`, `@jsxRuntime automatic`), and `""` when overridden by
-	// `@jsxRuntime classic` or under `react` / `preserve` / `react-native` /
-	// syntax-only runs.
-	automaticRuntime = ast.GetJSXImplicitImportBase(opts, file) != ""
-	preserveConstEnums = opts.ShouldPreserveConstEnums()
+	configured := opts.ConfigFilePath != ""
+	config := jsxConfig{
+		// Reuse tsgo's exact runtime resolver: returns non-empty only for
+		// explicit automatic runtimes (`react-jsx`, `react-jsxdev`,
+		// `jsxImportSource`, `@jsxImportSource`, `@jsxRuntime automatic`), and
+		// `""` when overridden by `@jsxRuntime classic` or under `react` /
+		// `preserve` / `react-native` / syntax-only runs.
+		automaticRuntime:   ast.GetJSXImplicitImportBase(opts, file) != "",
+		preserveConstEnums: opts.ShouldPreserveConstEnums(),
+		factoryKnown:       configured,
+		fragmentKnown:      configured,
+	}
 
 	rootName := func(raw string) string {
 		if raw == "" {
@@ -858,49 +877,62 @@ func jsxRuntimeConfig(ctx rule.RuleContext) (factory string, fragment string, au
 		namespace = "React"
 	}
 
-	if !automaticRuntime {
+	if !config.automaticRuntime {
 		// In classic/preserved/syntax-only modes, per-file `@jsx` and `@jsxFrag`
-		// directives override compiler options. Unparseable `@jsx` / `jsxFactory`
-		// values fall back `@jsx` -> `opts.JsxFactory` -> `namespace`, matching
-		// tsc's JSX factory resolution.
-		factory = rootName(ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(file, "jsx"), "factory"))
+		// directives override compiler options (checker getJsxNamespace and
+		// getJsxFragmentFactoryEntity). An unparseable `@jsx` falls back to
+		// `jsxFactory`; any `@jsxFrag` suppresses `jsxFragmentFactory`.
+		config.factory = rootName(ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(file, "jsx"), "factory"))
 		if fragPragma := ast.GetPragmaFromSourceFile(file, "jsxfrag"); fragPragma != nil {
-			fragment = rootName(ast.GetPragmaArgument(fragPragma, "factory"))
+			config.fragment = rootName(ast.GetPragmaArgument(fragPragma, "factory"))
 		} else {
-			fragment = rootName(opts.JsxFragmentFactory)
+			config.fragment = rootName(opts.JsxFragmentFactory)
 		}
+		config.factoryKnown = config.factoryKnown || config.factory != ""
+		config.fragmentKnown = config.fragmentKnown || config.fragment != ""
 	} else {
-		fragment = rootName(opts.JsxFragmentFactory)
+		config.fragment = rootName(opts.JsxFragmentFactory)
 	}
-	if factory == "" {
-		factory = rootName(opts.JsxFactory)
+	if config.factory == "" {
+		config.factory = rootName(opts.JsxFactory)
 	}
-	if factory == "" {
-		factory = namespace
+	if config.factory == "" {
+		config.factory = namespace
 	}
-	if fragment == "" && !automaticRuntime && factory != namespace {
-		// Under classic emit with a custom factory and no explicit fragment
-		// factory, TypeScript emits `factory(<namespace>.Fragment, null)`.
-		fragment = namespace
+	if config.fragment == "" && !config.automaticRuntime && config.factory != namespace {
+		// Under classic emit without a fragment factory, TypeScript emits
+		// `factory(<namespace>.Fragment, null)`.
+		config.fragment = namespace
 	}
-	return factory, fragment, automaticRuntime, preserveConstEnums
+	return config
 }
 
-// jsxFactoryNamedOutsideFile reports whether classic JSX in a file linted
-// without a tsconfig (`parserOptions.project: false` or an unmatched file) may
-// use a `jsxFactory` / `jsxFragmentFactory` that only that tsconfig names. The
-// rule still assumes the default factory, as typescript-eslint's `jsxPragma`
-// does, but must not autofix away an import the real factory could be.
-func jsxFactoryNamedOutsideFile(ctx rule.RuleContext) bool {
-	file := ctx.SourceFile
+// requiresUnknownName reports whether classic JSX in file calls a factory or
+// fragment factory whose name only an unseen tsconfig determines (linting
+// with `parserOptions.project: false` or an unmatched file). The rule still
+// assumes the default names, as typescript-eslint's `jsxPragma` does, but must
+// not autofix away an import that the real factory could be.
+func (c jsxConfig) requiresUnknownName(file *ast.SourceFile) bool {
+	if c.factoryKnown && c.fragmentKnown {
+		return false
+	}
 	if file.AsNode().SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return false
 	}
-	if p := ctx.Program(); p != nil && p.Options() != nil && p.Options().ConfigFilePath != "" {
-		return false
+	// Every classic JSX element and fragment calls the factory; only
+	// fragments also need the fragment factory.
+	return !c.factoryKnown || containsJSXFragment(file.AsNode())
+}
+
+func containsJSXFragment(root *ast.Node) bool {
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if node.Kind == ast.KindJsxFragment {
+			return true
+		}
+		return node.SubtreeFacts()&ast.SubtreeContainsJsx != 0 && node.ForEachChild(visit)
 	}
-	return ast.GetPragmaFromSourceFile(file, "jsx") == nil ||
-		ast.GetPragmaFromSourceFile(file, "jsxfrag") == nil
+	return root.ForEachChild(visit)
 }
 
 func forInBodyIsSingleReturn(body *ast.Node) bool {

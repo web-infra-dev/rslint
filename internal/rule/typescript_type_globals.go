@@ -388,6 +388,14 @@ type umdResolver struct {
 	cycleCuts     int
 	exports       map[moduleExportKey]boundTarget
 	ambient       map[string]boundTarget
+	patterns      []ambientPattern
+}
+
+// ambientPattern is a binder-recorded `declare module "prefix*suffix"` with
+// the global script file that declares it.
+type ambientPattern struct {
+	sf     *ast.SourceFile
+	module *ast.PatternAmbientModule
 }
 
 func newUMDResolver(p *program.Program, globalTypes map[string]struct{}) *umdResolver {
@@ -563,7 +571,7 @@ func isModuleExportName(node *ast.Node) bool {
 
 // resolveModule mirrors the checker's resolveExternalModule order: a
 // non-relative name first matches a global ambient module declaration, then
-// falls back to the Program's module resolution.
+// the Program's module resolution, then a wildcard ambient module pattern.
 func (r *umdResolver) resolveModule(sf *ast.SourceFile, specifier *ast.Node) boundTarget {
 	if r.p == nil || sf == nil || specifier == nil || !ast.IsStringLiteralLike(specifier) {
 		return boundTarget{unresolved: true}
@@ -578,10 +586,15 @@ func (r *umdResolver) resolveModule(sf *ast.SourceFile, specifier *ast.Node) bou
 	if resolved == nil || resolved.ResolvedFileName == "" {
 		resolved = r.p.ResolveModuleName(name, sf.FileName(), r.p.GetModeForUsageLocation(sf, specifier))
 	}
-	if resolved == nil || resolved.ResolvedFileName == "" {
-		return boundTarget{unresolved: true}
+	if resolved != nil && resolved.ResolvedFileName != "" {
+		if target := r.p.GetSourceFileForResolvedModule(resolved.ResolvedFileName); target != nil {
+			return moduleTarget(target)
+		}
 	}
-	return moduleTarget(r.p.GetSourceFileForResolvedModule(resolved.ResolvedFileName))
+	if pattern := r.patternAmbientModule(name); pattern.found() {
+		return pattern
+	}
+	return boundTarget{unresolved: true}
 }
 
 // ambientModule finds `declare module "name"` in the Program's global script
@@ -610,6 +623,48 @@ func (r *umdResolver) ambientModule(name string) boundTarget {
 	}
 	r.ambient[name] = target
 	return target
+}
+
+// patternAmbientModule mirrors the checker's tryResolvePatternAmbientModule
+// for imports without attributes: among the binder's `PatternAmbientModules`
+// matching name, pick the longest prefix as core.FindBestPatternMatch does.
+// The checker merges separate declarations of the same pattern, so those stay
+// conservatively unresolved.
+func (r *umdResolver) patternAmbientModule(name string) boundTarget {
+	if r.patterns == nil {
+		r.patterns = []ambientPattern{}
+		for _, sf := range r.p.SourceFiles() {
+			if sf == nil {
+				continue
+			}
+			for _, module := range sf.PatternAmbientModules {
+				r.patterns = append(r.patterns, ambientPattern{sf: sf, module: module})
+			}
+		}
+	}
+	var best *ambientPattern
+	merged := false
+	for i := range r.patterns {
+		candidate := &r.patterns[i]
+		if !candidate.module.Pattern.Matches(name) {
+			continue
+		}
+		switch {
+		case best == nil || candidate.module.Pattern.StarIndex > best.module.Pattern.StarIndex:
+			best, merged = candidate, false
+		case candidate.module.Pattern.Text == best.module.Pattern.Text &&
+			candidate.module.Symbol != best.module.Symbol:
+			merged = true
+		}
+	}
+	switch {
+	case best == nil:
+		return boundTarget{}
+	case merged:
+		return boundTarget{unresolved: true}
+	default:
+		return boundTarget{sf: best.sf, sym: best.module.Symbol, isModule: true}
+	}
 }
 
 func (r *umdResolver) resolveMember(target boundTarget, memberName string) boundTarget {

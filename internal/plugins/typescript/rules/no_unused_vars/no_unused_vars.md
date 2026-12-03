@@ -10,7 +10,7 @@ Variables, functions, and function parameters that are declared but never used a
 - Recognizes type-level declarations (interfaces, type aliases, enums) and imports as validly used when referenced in type positions
 - Handles declaration merging (e.g., interface + const with the same name)
 - Respects ambient declarations (`declare module`, `.d.ts` files)
-- Marks JSX factory and fragment factory imports as used when JSX elements are present (for `jsx: "preserve"` / `"react-native"` modes)
+- Marks JSX factory and fragment factory imports as used when JSX elements are present, following `@jsx` / `@jsxFrag` pragmas and `jsxFactory` / `jsxFragmentFactory` / `reactNamespace` (every mode except an automatic JSX runtime)
 
 ## Options
 
@@ -95,6 +95,24 @@ function parameters, and nested type bindings are still reported. An exact,
 case-sensitive `.cjs` extension defaults to the CommonJS wrapper.
 TypeScript-flavoured files configured as `commonjs` retain a global program
 scope, so their top-level bindings can be marked by the comment.
+
+## Differences from upstream
+
+- With `enableAutofixRemoval.imports`, removing an import named first in its
+  braces also removes the whitespace after its comma (`import { b } from 'm'`
+  rather than `import {  b } from 'm'`).
+- Without a tsconfig (`parserOptions.project: false` or a file outside every
+  project), the tsconfig's `jsxFactory` and `jsxFragmentFactory` are unknown.
+  Like typescript-eslint's default `jsxPragma`, the rule assumes `React`, but
+  when classic JSX in the file needs a factory that no `@jsx` / `@jsxFrag`
+  pragma names, unused value imports are offered as suggestions instead of
+  autofixes, so `--fix` cannot delete the real factory:
+
+  ```tsx
+  // tsconfig.json: { "compilerOptions": { "jsx": "react", "jsxFactory": "h" } }
+  import { h } from './factory.js'; // reported, not autofixed
+  export const root = <div />;
+  ```
 
 ## Original Documentation
 
