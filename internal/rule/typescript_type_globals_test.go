@@ -381,6 +381,18 @@ export as namespace Toolkit;
 			wantType bool
 		}{
 			{
+				name: "CJS require of ES module namespace supplies type without crashing on SourceFile parent",
+				files: map[string]string{
+					"api.d.ts": `export interface Options { enabled: boolean }
+`,
+					"index.d.ts": `import api = require('./api');
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
 				name: "CJS require of value-only sibling module is value-only",
 				files: map[string]string{
 					"runtime.d.ts": `declare const api: { readonly version: string };

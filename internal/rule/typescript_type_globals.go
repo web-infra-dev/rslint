@@ -388,8 +388,8 @@ func symbolSuppliesTargetType(p *program.Program, globalName string, target *ast
 				continue
 			}
 			sf := ast.GetSourceFileOfNode(decl)
-			if sf != nil && !p.IsSourceFileDefaultLibrary(sf) && ast.IsGlobalSourceFile(decl.Parent) {
-				if nameNode := decl.Name(); nameNode != nil && nameNode.Text() == globalName {
+			if decl.Parent != nil && sf != nil && !p.IsSourceFileDefaultLibrary(sf) && ast.IsGlobalSourceFile(decl.Parent) {
+				if nameNode := decl.Name(); nameNode != nil && ast.IsIdentifier(nameNode) && nameNode.Text() == globalName {
 					continue
 				}
 			}
@@ -531,11 +531,15 @@ func resolveUMDAliasDecl(p *program.Program, chk *checker.Checker, globalName st
 		return resolveUMDTarget(p, chk, globalName, chk.GetSymbolAtLocation(ref), seen)
 	case ast.KindNamespaceImport:
 		if importDecl := ast.FindAncestorKind(decl, ast.KindImportDeclaration); importDecl != nil {
-			return resolveModuleSym(chk.GetSymbolAtLocation(importDecl.AsImportDeclaration().ModuleSpecifier))
+			if spec := importDecl.AsImportDeclaration().ModuleSpecifier; spec != nil {
+				return resolveModuleSym(chk.GetSymbolAtLocation(spec))
+			}
 		}
 	case ast.KindNamespaceExport:
 		if exportDecl := ast.FindAncestorKind(decl, ast.KindExportDeclaration); exportDecl != nil {
-			return resolveModuleSym(chk.GetSymbolAtLocation(exportDecl.AsExportDeclaration().ModuleSpecifier))
+			if spec := exportDecl.AsExportDeclaration().ModuleSpecifier; spec != nil {
+				return resolveModuleSym(chk.GetSymbolAtLocation(spec))
+			}
 		}
 	case ast.KindImportClause:
 		if importDecl := ast.FindAncestorKind(decl, ast.KindImportDeclaration); importDecl != nil {
