@@ -32,12 +32,12 @@ func (m *Manager) ensureByBlock() {
 	}
 }
 
-// evaluationScope returns the lexical scope in which an expression at `node`
+// EvaluationScope returns the lexical scope in which an expression at `node`
 // is evaluated, matching the scope the builder walks that child in. Unlike
 // [Manager.Acquire], it skips scopes whose block node syntactically contains
 // expressions evaluated in an enclosing scope (class and parameter decorators,
 // switch discriminants, with objects, and computed method/signature names).
-func (m *Manager) evaluationScope(node *ast.Node) *Scope {
+func (m *Manager) EvaluationScope(node *ast.Node) *Scope {
 	m.ensureByBlock()
 	var child *ast.Node
 	fromParamDecorator := false
@@ -73,6 +73,9 @@ func outsideEvaluationScope(owner, child *ast.Node) bool {
 	case ast.KindWithStatement:
 		ws := owner.AsWithStatement()
 		return ws != nil && child == ws.Expression
+	case ast.KindConditionalType:
+		ct := owner.AsConditionalTypeNode()
+		return ct != nil && child == ct.FalseType
 	default:
 		return false
 	}

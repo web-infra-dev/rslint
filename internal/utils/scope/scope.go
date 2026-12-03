@@ -35,9 +35,9 @@ const (
 	DefTypeParameter                 // Generic type parameter
 )
 
-// declaresValue reports whether the binding exists in value space — whether an
+// DeclaresValue reports whether the binding exists in value space — whether an
 // expression can read it. Mirrors eslint-scope's `Definition#isVariableDefinition`.
-func (k DefKind) declaresValue() bool {
+func (k DefKind) DeclaresValue() bool {
 	switch k {
 	case DefType, DefTypeParameter:
 		return false
@@ -297,18 +297,17 @@ func (m *Manager) ResolveValueAt(node *ast.Node, name string) []*Variable {
 	if m == nil || node == nil || name == "" {
 		return nil
 	}
-	decls, _ := m.resolveName(m.evaluationScope(node), node.Pos(), name, true, false)
-	return decls
+	return m.ResolveValueFromScope(m.EvaluationScope(node), node.Pos(), name)
 }
 
-// ResolveTypeAt resolves a synthetic type-space lookup of `name` evaluated at
-// `node`, applying the same lexical scoping and parameter-header visibility
-// rules as real type identifier references.
-func (m *Manager) ResolveTypeAt(node *ast.Node, name string) []*Variable {
-	if m == nil || node == nil || name == "" {
+// ResolveValueFromScope resolves a synthetic value-space lookup of `name` at
+// source position `pos` starting from lexical scope `start`, applying the same
+// function-header visibility and implicit `arguments` rules as real references.
+func (m *Manager) ResolveValueFromScope(start *Scope, pos int, name string) []*Variable {
+	if m == nil || start == nil || name == "" {
 		return nil
 	}
-	decls, _ := m.resolveName(m.evaluationScope(node), node.Pos(), name, false, true)
+	decls, _ := m.resolveName(start, pos, name, true, false)
 	return decls
 }
 
@@ -357,7 +356,7 @@ func (s *Scope) bindsAt(pos int, isValue, isType bool, declarations []*Variable)
 		if bodyPos >= 0 && (declaration.ID == nil || declaration.ID.Pos() >= bodyPos) {
 			continue
 		}
-		if (isValue && declaration.Kind.declaresValue()) ||
+		if (isValue && declaration.Kind.DeclaresValue()) ||
 			(isType && declaration.Kind.declaresType()) {
 			return true
 		}

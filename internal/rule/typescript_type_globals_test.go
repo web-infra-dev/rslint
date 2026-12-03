@@ -146,12 +146,12 @@ func TestDefaultLibraryTypeGlobalsFor(t *testing.T) {
 		}
 	})
 
-	t.Run("external-module replacement lib collects only declare global and export as namespace", func(t *testing.T) {
+	t.Run("external-module replacement lib collects only declare global and type-bearing export as namespace", func(t *testing.T) {
 		baseFS := bundled.WrapFS(osvfs.FS())
 		virtualFiles := map[string]string{
 			"/virtual-lib-replace/tsconfig.json":                                 `{"compilerOptions":{"target":"es5","lib":["es5","dom"],"libReplacement":true,"types":[]},"files":["index.ts"]}`,
 			"/virtual-lib-replace/node_modules/@typescript/lib-dom/package.json": `{"name":"@typescript/lib-dom","version":"1.0.0","types":"index.d.ts"}`,
-			"/virtual-lib-replace/node_modules/@typescript/lib-dom/index.d.ts": `export {};
+			"/virtual-lib-replace/node_modules/@typescript/lib-dom/index.d.ts": `export interface PublicOption { flag: boolean }
 interface InternalOptions { value: string }
 type PrivateHelper = number;
 export as namespace GlobalFromUmd;
@@ -177,10 +177,197 @@ declare global {
 				t.Fatalf("expected Window & GlobalFromUmd global, got configured=%t Window=%t GlobalFromUmd=%t",
 					globals.Configured(), globals.Has("Window"), globals.Has("GlobalFromUmd"))
 			}
-			if globals.Has("InternalOptions") || globals.Has("PrivateHelper") {
-				t.Fatalf("expected module-private types excluded, got InternalOptions=%t PrivateHelper=%t",
-					globals.Has("InternalOptions"), globals.Has("PrivateHelper"))
+			if globals.Has("InternalOptions") || globals.Has("PrivateHelper") || globals.Has("PublicOption") {
+				t.Fatalf("expected module-private types excluded, got InternalOptions=%t PrivateHelper=%t PublicOption=%t",
+					globals.Has("InternalOptions"), globals.Has("PrivateHelper"), globals.Has("PublicOption"))
 			}
+		}
+	})
+
+	t.Run("value-only UMD export as namespace does not register a type global", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			libCode  string
+			wantType bool
+		}{
+			{
+				name: "export equals const value",
+				libCode: `declare const runtime: { readonly version: string };
+export = runtime;
+export as namespace Toolkit;
+`,
+				wantType: false,
+			},
+			{
+				name: "export equals function value",
+				libCode: `declare function fn(): void;
+export = fn;
+export as namespace Toolkit;
+`,
+				wantType: false,
+			},
+			{
+				name: "export equals parenthesized class is value-only in TS",
+				libCode: `declare class Runtime {}
+export = (Runtime);
+export as namespace Toolkit;
+`,
+				wantType: false,
+			},
+			{
+				name: "export equals qualified value property is value-only",
+				libCode: `declare namespace NS { export const v: number; }
+export = NS.v;
+export as namespace Toolkit;
+`,
+				wantType: false,
+			},
+			{
+				name: "export equals import-equals value alias is value-only",
+				libCode: `declare namespace NS { export const v: number; }
+import Alias = NS.v;
+export = Alias;
+export as namespace Toolkit;
+`,
+				wantType: false,
+			},
+			{
+				name: "export as namespace inside declare module is invalid (TS1316)",
+				libCode: `declare module "pkg" {
+  export interface Foo {}
+  export as namespace Toolkit;
+}
+`,
+				wantType: false,
+			},
+			{
+				name: "export as namespace inside declare global is invalid (TS1316)",
+				libCode: `export {};
+declare global {
+  export interface Foo {}
+  export as namespace Toolkit;
+}
+`,
+				wantType: false,
+			},
+			{
+				name: "ES module export as namespace exposes ValueModule namespace",
+				libCode: `export const version: string;
+export as namespace Toolkit;
+`,
+				wantType: true,
+			},
+			{
+				name: "export equals class supplies type",
+				libCode: `declare class Runtime {}
+export = Runtime;
+export as namespace Toolkit;
+`,
+				wantType: true,
+			},
+			{
+				name: "export equals qualified class supplies type",
+				libCode: `declare namespace NS { export class Sub {} }
+export = NS.Sub;
+export as namespace Toolkit;
+`,
+				wantType: true,
+			},
+			{
+				name: "export equals import-equals type alias supplies type",
+				libCode: `declare namespace NS { export interface Sub {} }
+import Alias = NS.Sub;
+export = Alias;
+export as namespace Toolkit;
+`,
+				wantType: true,
+			},
+			{
+				name: "export equals global type supplies type",
+				libCode: `declare global { interface GlobalFoo { a: number } }
+export = GlobalFoo;
+export as namespace Toolkit;
+`,
+				wantType: true,
+			},
+			{
+				name: "export equals exported interface unwraps ExportSymbol",
+				libCode: `export interface Runtime { version: string }
+export = Runtime;
+export as namespace Toolkit;
+`,
+				wantType: true,
+			},
+			{
+				name: "export equals local namespace alias member supplies type",
+				libCode: `declare namespace RealNS { export interface Sub {} }
+import NS = RealNS;
+export = NS.Sub;
+export as namespace Toolkit;
+`,
+				wantType: true,
+			},
+			{
+				name: "export equals namespace-scoped export import type alias supplies type",
+				libCode: `declare namespace NS {
+  export interface Sub {}
+  export import Alias = Sub;
+}
+export = NS.Alias;
+export as namespace Toolkit;
+`,
+				wantType: true,
+			},
+			{
+				name: "export equals namespace-scoped export import value alias does not leak outer type",
+				libCode: `interface Sub {}
+declare namespace NS {
+  export const Sub: number;
+  export import Alias = Sub;
+}
+export = NS.Alias;
+export as namespace Toolkit;
+`,
+				wantType: false,
+			},
+			{
+				name: "export equals namespace supplies type",
+				libCode: `declare namespace Runtime { export type Version = string; }
+export = Runtime;
+export as namespace Toolkit;
+`,
+				wantType: true,
+			},
+			{
+				name: "export equals merged function and namespace supplies type",
+				libCode: `declare function runtime(): void;
+declare namespace runtime { export type Version = string; }
+export = runtime;
+export as namespace Toolkit;
+`,
+				wantType: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := "/virtual-umd-test"
+				baseFS := bundled.WrapFS(osvfs.FS())
+				virtualFiles := map[string]string{
+					root + "/tsconfig.json":                                 `{"compilerOptions":{"target":"es5","lib":["es5","dom"],"libReplacement":true,"types":[]},"files":["index.ts"]}`,
+					root + "/node_modules/@typescript/lib-dom/package.json": `{"name":"@typescript/lib-dom","version":"1.0.0","types":"index.d.ts"}`,
+					root + "/node_modules/@typescript/lib-dom/index.d.ts":   tc.libCode,
+					root + "/index.ts":                                      `type Toolkit = string;`,
+				}
+				fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+				host := utils.CreateCompilerHost(root, fsys)
+				cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+				if err != nil {
+					t.Fatalf("CreateProgram: %v", err)
+				}
+				globals := DefaultLibraryTypeGlobalsFor(lintprogram.NewFromCompiler(cp))
+				if !globals.Configured() || globals.Has("Toolkit") != tc.wantType {
+					t.Fatalf("Toolkit: configured=%t has=%t, want (true, %t)", globals.Configured(), globals.Has("Toolkit"), tc.wantType)
+				}
+			})
 		}
 	})
 

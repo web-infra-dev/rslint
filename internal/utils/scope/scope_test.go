@@ -1130,7 +1130,7 @@ func TestCatchTypeAnnotationAndComputedEnumMemberReferences(t *testing.T) {
 		}
 	})
 
-	t.Run("ResolveTypeAt respects function body and parameter-header visibility", func(t *testing.T) {
+	t.Run("EvaluationScope and ResolveValueFromScope respect lexical scope and header visibility", func(t *testing.T) {
 		findProbe := func(sf *ast.SourceFile) *ast.Node {
 			var found *ast.Node
 			var visit func(*ast.Node) bool
@@ -1145,14 +1145,21 @@ func TestCatchTypeAnnotationAndComputedEnumMemberReferences(t *testing.T) {
 			return found
 		}
 
-		mBody := build(t, `export function f() { type React = number; return "probe"; }`)
-		if decls := mBody.ResolveTypeAt(findProbe(mBody.SourceFile), "React"); len(decls) == 0 || decls[0].Kind != DefType {
-			t.Fatalf("expected body ResolveTypeAt to find DefType React, got %#v", decls)
+		m := build(t, `const React = 1; export function f(x = "probe") { const React = 2; return [x, React]; }`)
+		probe := findProbe(m.SourceFile)
+		evalScope := m.EvaluationScope(probe)
+		if evalScope == nil || evalScope.Kind != KindFunction {
+			t.Fatalf("expected KindFunction evaluation scope, got %#v", evalScope)
+		}
+		decls := m.ResolveValueFromScope(evalScope, probe.Pos(), "React")
+		if len(decls) == 0 || decls[0].Scope != m.Global {
+			t.Fatalf("expected param-default ResolveValueFromScope to resolve outer global React, got %#v", decls)
 		}
 
-		mParam := build(t, `export function f(x = "probe") { type React = number; return x; }`)
-		if decls := mParam.ResolveTypeAt(findProbe(mParam.SourceFile), "React"); len(decls) != 0 {
-			t.Fatalf("expected param-default ResolveTypeAt to skip body type React, got %#v", decls)
+		mCond := build(t, `type T<X> = X extends infer React ? React : "probe";`)
+		condProbe := findProbe(mCond.SourceFile)
+		if s := mCond.EvaluationScope(condProbe); s != nil && s.ByName["React"] != nil {
+			t.Fatalf("expected ConditionalType.FalseType EvaluationScope to skip infer scope, got %#v", s)
 		}
 	})
 }

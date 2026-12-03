@@ -256,6 +256,7 @@ func DefaultLibraryTypeGlobalsFor(p *program.Program) DefaultLibraryTypeGlobals 
 	}
 	return program.Cached(p, defaultLibTypeGlobalsKey{}, func() DefaultLibraryTypeGlobals {
 		var names map[string]struct{}
+		var umdFiles []*ast.SourceFile
 		hasDefaultLibs := false
 		for _, sf := range p.SourceFiles() {
 			if sf == nil || !p.IsSourceFileDefaultLibrary(sf) {
@@ -268,7 +269,18 @@ func DefaultLibraryTypeGlobalsFor(p *program.Program) DefaultLibraryTypeGlobals 
 			if names == nil {
 				names = make(map[string]struct{}, 256)
 			}
-			collectDefaultLibTypeNames(sf.Statements.Nodes, names, ast.IsExternalModule(sf))
+			isExternal := ast.IsExternalModule(sf)
+			collectDefaultLibTypeNames(sf.Statements.Nodes, names, isExternal)
+			if sf.IsDeclarationFile && isExternal && len(sf.GlobalExports) > 0 {
+				umdFiles = append(umdFiles, sf)
+			}
+		}
+		for _, sf := range umdFiles {
+			if umdExportsSupplyType(sf, names) {
+				for name := range sf.GlobalExports {
+					names[name] = struct{}{}
+				}
+			}
 		}
 		if hasDefaultLibs {
 			return DefaultLibraryTypeGlobals{
@@ -292,18 +304,12 @@ func collectDefaultLibTypeNames(statements []*ast.Node, names map[string]struct{
 		if externalModule {
 			// In an external-module library file (or ambient module body),
 			// top-level declarations are module-private; only `declare global`
-			// blocks and UMD `export as namespace` declarations enter the
-			// global scope.
-			switch stmt.Kind {
-			case ast.KindModuleDeclaration:
-				if ast.IsGlobalScopeAugmentation(stmt) {
-					if block := moduleBlockStatements(stmt); block != nil {
-						collectDefaultLibTypeNames(block, names, false)
-					}
-				}
-			case ast.KindNamespaceExportDeclaration:
-				if id := stmt.Name(); id != nil && ast.IsIdentifier(id) {
-					names[id.Text()] = struct{}{}
+			// blocks contribute to the global scope here. Valid top-level UMD
+			// `export as namespace` declarations are handled via tsgo's bound
+			// `SourceFile.GlobalExports`.
+			if stmt.Kind == ast.KindModuleDeclaration && ast.IsGlobalScopeAugmentation(stmt) {
+				if block := moduleBlockStatements(stmt); block != nil {
+					collectDefaultLibTypeNames(block, names, false)
 				}
 			}
 			continue
@@ -312,8 +318,7 @@ func collectDefaultLibTypeNames(statements []*ast.Node, names map[string]struct{
 		case ast.KindInterfaceDeclaration,
 			ast.KindTypeAliasDeclaration,
 			ast.KindClassDeclaration,
-			ast.KindEnumDeclaration,
-			ast.KindNamespaceExportDeclaration:
+			ast.KindEnumDeclaration:
 			if id := stmt.Name(); id != nil && ast.IsIdentifier(id) {
 				names[id.Text()] = struct{}{}
 			}
@@ -336,6 +341,206 @@ func collectDefaultLibTypeNames(statements []*ast.Node, names map[string]struct{
 			}
 		}
 	}
+}
+
+// umdExportsSupplyType reports whether a bound `.d.ts` external module's UMD
+// `export as namespace` global exposes a type or namespace (rather than a
+// value-only target such as `declare const runtime: ...; export = runtime;`).
+func umdExportsSupplyType(sf *ast.SourceFile, globalTypes map[string]struct{}) bool {
+	if sf.Symbol == nil || sf.Symbol.Exports == nil {
+		return true
+	}
+	exportEquals := sf.Symbol.Exports[ast.InternalSymbolNameExportEquals]
+	if exportEquals == nil {
+		// Without `export =`, `export as namespace` aliases the module's own
+		// ValueModule symbol (SymbolFlags.Value | SymbolFlags.Namespace), which
+		// matches `declare namespace` in TypeScript.
+		return true
+	}
+	decl := exportEquals.ValueDeclaration
+	if decl == nil && len(exportEquals.Declarations) > 0 {
+		decl = exportEquals.Declarations[0]
+	}
+	if decl == nil || decl.Kind != ast.KindExportAssignment {
+		return false
+	}
+	ea := decl.AsExportAssignment()
+	if ea == nil || !ea.IsExportEquals || ea.Expression == nil {
+		return false
+	}
+	// Do not unwrap parentheses: `export = (Runtime)` is value-only in TS.
+	sym := resolveBoundEntitySymbol(sf, sf.AsNode(), ea.Expression, nil)
+	if sym == nil {
+		if ast.IsIdentifier(ea.Expression) {
+			_, ok := globalTypes[ea.Expression.Text()]
+			return ok
+		}
+		return false
+	}
+	return symbolSuppliesType(sf, sym, globalTypes, nil)
+}
+
+func symbolSuppliesType(sf *ast.SourceFile, sym *ast.Symbol, globalTypes map[string]struct{}, seen map[*ast.Symbol]bool) bool {
+	if sym == nil {
+		return false
+	}
+	flags := sym.CombinedLocalAndExportSymbolFlags()
+	if flags&(ast.SymbolFlagsType|ast.SymbolFlagsNamespace) != 0 {
+		return true
+	}
+	if flags&ast.SymbolFlagsAlias == 0 {
+		return false
+	}
+	if seen == nil {
+		seen = make(map[*ast.Symbol]bool)
+	}
+	if seen[sym] {
+		return false
+	}
+	seen[sym] = true
+	for _, decl := range symbolDeclarations(sym) {
+		if decl == nil {
+			continue
+		}
+		if decl.Kind == ast.KindImportEqualsDeclaration {
+			ie := decl.AsImportEqualsDeclaration()
+			if ie == nil || ie.ModuleReference == nil {
+				continue
+			}
+			if ie.ModuleReference.Kind == ast.KindExternalModuleReference {
+				return true
+			}
+			if target := resolveBoundEntitySymbol(sf, decl.Parent, ie.ModuleReference, seen); target != nil {
+				if symbolSuppliesType(sf, target, globalTypes, seen) {
+					return true
+				}
+			} else if ast.IsIdentifier(ie.ModuleReference) {
+				if _, ok := globalTypes[ie.ModuleReference.Text()]; ok {
+					return true
+				}
+			}
+			continue
+		}
+		// External ES import (`import { Foo }`, `import Foo`, `import * as NS`)
+		// may refer to a type or namespace in another file.
+		return true
+	}
+	return false
+}
+
+func symbolDeclarations(sym *ast.Symbol) []*ast.Node {
+	if sym == nil {
+		return nil
+	}
+	if len(sym.Declarations) > 0 {
+		return sym.Declarations
+	}
+	if sym.ExportSymbol != nil {
+		return sym.ExportSymbol.Declarations
+	}
+	return nil
+}
+
+func symbolExportMember(sym *ast.Symbol, name string) *ast.Symbol {
+	if sym == nil {
+		return nil
+	}
+	if sym.Exports != nil {
+		if member := sym.Exports[name]; member != nil {
+			return member
+		}
+	}
+	if sym.ExportSymbol != nil && sym.ExportSymbol.Exports != nil {
+		return sym.ExportSymbol.Exports[name]
+	}
+	return nil
+}
+
+func lookupBoundSymbolInScope(sf *ast.SourceFile, scopeNode *ast.Node, name string) *ast.Symbol {
+	for current := scopeNode; current != nil; current = current.Parent {
+		if current.Kind == ast.KindModuleDeclaration {
+			if locals := current.Locals(); locals != nil {
+				if sym := locals[name]; sym != nil {
+					return sym
+				}
+			}
+			if sym := symbolExportMember(current.Symbol(), name); sym != nil {
+				return sym
+			}
+		}
+	}
+	if sf != nil && sf.Locals != nil {
+		return sf.Locals[name]
+	}
+	return nil
+}
+
+func resolveBoundEntitySymbol(sf *ast.SourceFile, scopeNode *ast.Node, expr *ast.Node, seen map[*ast.Symbol]bool) *ast.Symbol {
+	if sf == nil || expr == nil {
+		return nil
+	}
+	switch expr.Kind {
+	case ast.KindIdentifier:
+		return lookupBoundSymbolInScope(sf, scopeNode, expr.Text())
+	case ast.KindPropertyAccessExpression:
+		pa := expr.AsPropertyAccessExpression()
+		if pa == nil || pa.Name() == nil || !ast.IsIdentifier(pa.Name()) {
+			return nil
+		}
+		return resolveQualifiedMember(sf, scopeNode, pa.Expression, pa.Name().Text(), seen)
+	case ast.KindQualifiedName:
+		qn := expr.AsQualifiedName()
+		if qn == nil || qn.Right == nil || !ast.IsIdentifier(qn.Right) {
+			return nil
+		}
+		return resolveQualifiedMember(sf, scopeNode, qn.Left, qn.Right.Text(), seen)
+	default:
+		return nil
+	}
+}
+
+func resolveQualifiedMember(sf *ast.SourceFile, scopeNode *ast.Node, left *ast.Node, memberName string, seen map[*ast.Symbol]bool) *ast.Symbol {
+	parent := resolveBoundEntitySymbol(sf, scopeNode, left, seen)
+	if parent == nil {
+		return nil
+	}
+	if member := symbolExportMember(parent, memberName); member != nil {
+		return member
+	}
+	// If the qualifier is an alias (`import NS = RealNS` or `import * as Other`),
+	// unwrap local aliases or preserve external module aliases conservatively.
+	if parent.CombinedLocalAndExportSymbolFlags()&ast.SymbolFlagsAlias == 0 {
+		return nil
+	}
+	if seen == nil {
+		seen = make(map[*ast.Symbol]bool)
+	}
+	if seen[parent] {
+		return nil
+	}
+	seen[parent] = true
+	for _, decl := range symbolDeclarations(parent) {
+		if decl == nil {
+			continue
+		}
+		if decl.Kind == ast.KindImportEqualsDeclaration {
+			ie := decl.AsImportEqualsDeclaration()
+			if ie == nil || ie.ModuleReference == nil {
+				continue
+			}
+			if ie.ModuleReference.Kind == ast.KindExternalModuleReference {
+				return parent
+			}
+			target := resolveBoundEntitySymbol(sf, decl.Parent, ie.ModuleReference, seen)
+			if member := symbolExportMember(target, memberName); member != nil {
+				return member
+			}
+			continue
+		}
+		// External ES namespace/default/named import qualifier (`Other.Sub`).
+		return parent
+	}
+	return nil
 }
 
 func moduleBlockStatements(moduleDecl *ast.Node) []*ast.Node {
