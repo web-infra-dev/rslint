@@ -674,6 +674,27 @@ a = foo(/** @type {any} */ (function() { return a; }));`,
 /** @satisfies {any} */
 export default val;`,
 			},
+			// Ordinary array expressions nested inside a destructuring target's member
+			// expression (call argument, element access) are reads, not array patterns.
+			{
+				FileName: "cast-array-in-call-arg-destructure.js",
+				Options: map[string]interface{}{
+					"destructuredArrayIgnorePattern": "^_",
+					"reportUsedIgnorePattern":        true,
+				},
+				Code: `const _key = 'id';
+[lookup([/** @type {string} */ (_key)]).value] = rows;`,
+			},
+			{
+				FileName: "array-in-call-arg-and-index-destructure.js",
+				Options: map[string]interface{}{
+					"destructuredArrayIgnorePattern": "^_",
+					"reportUsedIgnorePattern":        true,
+				},
+				Code: `const _a = 'id', _b = 'k';
+[lookup([_a]).value] = rows;
+[obj[[_b]]] = rows;`,
+			},
 			// Source-authored TypeScript JSDoc types (?T, !T) must keep type references intact.
 			{
 				FileName: "source-authored-jsdoc-types.ts",
@@ -898,6 +919,168 @@ const f = () => { f(); };`,
 				Code: `let a = 1;
 a = (/** @type {any} */ (function() { return a; }))();`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 2, Column: 1}},
+			},
+			// Direct nested array destructuring with a JSDoc cast still honors reportUsedIgnorePattern.
+			{
+				FileName: "jsdoc-cast-used-ignored-destructure.js",
+				Options: map[string]interface{}{
+					"destructuredArrayIgnorePattern": "^_",
+					"reportUsedIgnorePattern":        true,
+				},
+				Code: `let _key = 'id';
+[[/** @type {string} */ (_key)]] = rows;
+console.log(_key);`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "usedIgnoredVar", Line: 2, Column: 26}},
+			},
+			// With enableAutofixRemoval.imports, JS imports referenced by JSDoc keep the
+			// diagnostic but withhold autofix (offering a suggestion) so `--fix` never breaks checkJs.
+			{
+				FileName: "jsdoc-autofix-withheld-param.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model } from './model.js';
+
+/** @param {Model} item */
+export function read(item) { return item.value; }`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar",
+					Line:      1,
+					Column:    10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `
+/** @param {Model} item */
+export function read(item) { return item.value; }`,
+					}},
+				}},
+			},
+			// Mixed import: JSDoc-referenced binding is withheld while truly unused sibling is autofixed.
+			{
+				FileName: "jsdoc-autofix-withheld-partial.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model, Unused } from './model.js';
+/** @param {Model} item */
+export function read(item) { return item.value; }`,
+				Output: []string{`import { Model } from './model.js';
+/** @param {Model} item */
+export function read(item) { return item.value; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar",
+						Line:      1,
+						Column:    10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { Unused } from './model.js';
+/** @param {Model} item */
+export function read(item) { return item.value; }`,
+						}},
+					},
+					{
+						MessageId: "unusedVar",
+						Line:      1,
+						Column:    17,
+					},
+				},
+			},
+			// Namespace, @extends on parenthesized base, @satisfies, @see, and {@link} all withhold autofix.
+			{
+				FileName: "jsdoc-autofix-withheld-tags.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import * as Models from './model.js';
+import { Base } from './base.js';
+import { LinkTarget } from './link.js';
+/**
+ * @template T
+ * @extends {Base<T>}
+ * @see {LinkTarget}
+ */
+export class C extends (Set) {
+  /** @param {Models.Item} x */
+  m(x) { return x; }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar",
+						Line:      1,
+						Column:    13,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedImportDeclaration",
+							Output: `import { Base } from './base.js';
+import { LinkTarget } from './link.js';
+/**
+ * @template T
+ * @extends {Base<T>}
+ * @see {LinkTarget}
+ */
+export class C extends (Set) {
+  /** @param {Models.Item} x */
+  m(x) { return x; }
+}`,
+						}},
+					},
+					{
+						MessageId: "unusedVar",
+						Line:      2,
+						Column:    10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedImportDeclaration",
+							Output: `import * as Models from './model.js';
+import { LinkTarget } from './link.js';
+/**
+ * @template T
+ * @extends {Base<T>}
+ * @see {LinkTarget}
+ */
+export class C extends (Set) {
+  /** @param {Models.Item} x */
+  m(x) { return x; }
+}`,
+						}},
+					},
+					{
+						MessageId: "unusedVar",
+						Line:      3,
+						Column:    10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedImportDeclaration",
+							Output: `import * as Models from './model.js';
+import { Base } from './base.js';
+/**
+ * @template T
+ * @extends {Base<T>}
+ * @see {LinkTarget}
+ */
+export class C extends (Set) {
+  /** @param {Models.Item} x */
+  m(x) { return x; }
+}`,
+						}},
+					},
+				},
+			},
+			// Non-reference JSDoc positions (param/typedef/template names, import() qualifier, @import)
+			// do NOT withhold autofix.
+			{
+				FileName: "jsdoc-autofix-non-ref-still-fixes.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model } from './model.js';
+/**
+ * @template Model
+ * @param {string} Model
+ * @returns {import('./model.js').Model}
+ */
+/** @typedef {string} Model */
+/** @import { Model } from './other.js' */
+export function read(x) { return x; }`,
+				Output: []string{`/**
+ * @template Model
+ * @param {string} Model
+ * @returns {import('./model.js').Model}
+ */
+/** @typedef {string} Model */
+/** @import { Model } from './other.js' */
+export function read(x) { return x; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 1, Column: 10}},
 			},
 		},
 	)

@@ -36,19 +36,58 @@ func TestIsWriteReferenceThroughSatisfiesExpression(t *testing.T) {
 
 func TestIsInDestructuringAssignmentWithJSDocCasts(t *testing.T) {
 	tests := []struct {
-		name string
-		code string
-		want bool
+		name     string
+		code     string
+		wantKind ast.Kind
+		want     bool
 	}{
 		{
-			name: "JSDoc type cast wrapping array destructuring target",
-			code: `(/** @type {any} */ ([target]) = [1]);`,
-			want: true,
+			name:     "JSDoc type cast wrapping array destructuring target",
+			code:     `(/** @type {any} */ ([target]) = [1]);`,
+			wantKind: ast.KindArrayLiteralExpression,
+			want:     true,
 		},
 		{
-			name: "JSDoc satisfies cast wrapping nested array inside default value",
-			code: `([x = /** @satisfies {any} */ ([target])] = arr);`,
-			want: false,
+			name:     "nested array destructuring element wrapped in JSDoc cast",
+			code:     `[[/** @type {string} */ (target)]] = rows;`,
+			wantKind: ast.KindArrayLiteralExpression,
+			want:     true,
+		},
+		{
+			name:     "array inside object destructuring property",
+			code:     `({ k: [/** @type {string} */ (target)] } = obj);`,
+			wantKind: ast.KindArrayLiteralExpression,
+			want:     true,
+		},
+		{
+			name:     "JSDoc satisfies cast wrapping nested array inside default value",
+			code:     `([x = /** @satisfies {any} */ ([target])] = arr);`,
+			wantKind: ast.KindArrayLiteralExpression,
+			want:     false,
+		},
+		{
+			name:     "array argument inside call expression within destructuring target (JSDoc cast)",
+			code:     `[lookup([/** @type {string} */ (target)]).value] = rows;`,
+			wantKind: ast.KindArrayLiteralExpression,
+			want:     false,
+		},
+		{
+			name:     "array argument inside call expression within destructuring target",
+			code:     `[lookup([target]).value] = rows;`,
+			wantKind: ast.KindArrayLiteralExpression,
+			want:     false,
+		},
+		{
+			name:     "array inside element access index within destructuring target",
+			code:     `[obj[[target]]] = rows;`,
+			wantKind: ast.KindArrayLiteralExpression,
+			want:     false,
+		},
+		{
+			name:     "object argument inside call expression within destructuring target",
+			code:     `[lookup({ a: target, ...rest }).value] = rows;`,
+			wantKind: ast.KindObjectLiteralExpression,
+			want:     false,
 		},
 	}
 
@@ -59,18 +98,23 @@ func TestIsInDestructuringAssignmentWithJSDocCasts(t *testing.T) {
 				Path:     "/case.js",
 			}, test.code, core.ScriptKindJS)
 
-			var arr *ast.Node
+			var container *ast.Node
 			VisitDescendants(sourceFile.AsNode(), func(node *ast.Node) bool {
 				if node.Kind == ast.KindIdentifier && node.Text() == "target" {
-					arr = ESTreeParent(node)
+					for p := ESTreeParent(node); p != nil; p = p.Parent {
+						if p.Kind == test.wantKind {
+							container = p
+							break
+						}
+					}
 					return false
 				}
 				return true
 			})
-			if arr == nil || arr.Kind != ast.KindArrayLiteralExpression {
-				t.Fatalf("expected ArrayLiteralExpression parent for target, got %v", arr)
+			if container == nil || container.Kind != test.wantKind {
+				t.Fatalf("expected %v ancestor for target, got %v", test.wantKind, container)
 			}
-			if got := IsInDestructuringAssignment(arr); got != test.want {
+			if got := IsInDestructuringAssignment(container); got != test.want {
 				t.Fatalf("IsInDestructuringAssignment() = %v, want %v", got, test.want)
 			}
 		})

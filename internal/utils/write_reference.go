@@ -166,62 +166,58 @@ func IsBindingPatternInAssignment(node *ast.Node) bool {
 }
 
 // IsInDestructuringAssignment checks if a node is part of a destructuring assignment pattern.
-// Walks up from the node through nested array/object literals to find a top-level
-// destructuring assignment (e.g. [{a}] = [...] or {x: [a]} = {...}).
+// Walks up from the node strictly through assignment-pattern edges (nested
+// array/object literals, property/spread/default targets, parentheses, and
+// JavaScript JSDoc cast wrappers) to find an enclosing destructuring assignment
+// or for-in/for-of loop target (e.g. [{a}] = [...] or {x: [a]} = {...}).
 func IsInDestructuringAssignment(node *ast.Node) bool {
-	current := node
-	for current != nil {
-		parent := ESTreeParent(current)
-
-		if current.Kind == ast.KindObjectLiteralExpression || current.Kind == ast.KindArrayLiteralExpression {
-			if parent != nil && parent.Kind == ast.KindBinaryExpression {
-				binary := parent.AsBinaryExpression()
-				if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindEqualsToken {
-					return ESTreeRuntimeExpression(binary.Left) == current
-				}
-			}
-			// Check if this is a destructuring target in for-in/for-of
-			if parent != nil && (parent.Kind == ast.KindForInStatement || parent.Kind == ast.KindForOfStatement) {
-				stmt := parent.AsForInOrOfStatement()
-				if stmt != nil && stmt.Initializer == current {
-					return true
-				}
-			}
-			// Continue walking up — this array/object might be nested inside
-			// another destructuring pattern (e.g. [{a}] = [...]).
+	sawContainer := false
+	for current := node; current != nil; {
+		if current.Kind == ast.KindArrayLiteralExpression || current.Kind == ast.KindObjectLiteralExpression {
+			sawContainer = true
 		}
-
-		// A default value's expression can wrap the eventual object/array
-		// literal arbitrarily deep in plain expressions (calls,
-		// conditionals, etc.) before we reach it, e.g. the `{x}` in
-		// `y = foo({x})` or `y = cond ? {x} : {}`. As soon as the walk
-		// crosses onto the right-hand side of `=` or into a shorthand
-		// property's default — whether current is the literal itself or one
-		// of its wrapping expressions — it has left the pattern for good,
-		// so stop instead of climbing back into the enclosing pattern
-		// through it.
-		if parent != nil && parent.Kind == ast.KindBinaryExpression {
-			binary := parent.AsBinaryExpression()
-			if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindEqualsToken && binary.Right == current {
-				return false
-			}
-		}
-		if parent != nil && parent.Kind == ast.KindShorthandPropertyAssignment {
-			shorthand := parent.AsShorthandPropertyAssignment()
-			if shorthand != nil && shorthand.ObjectAssignmentInitializer == current {
-				return false
-			}
-		}
-
-		// A computed property key, e.g. the `{x}` in `{[foo({x})]: y}`, is
-		// always evaluated as a value — it's never a pattern element, no
-		// matter how deeply the walk is nested inside it or how the outer
-		// property is used.
-		if parent != nil && parent.Kind == ast.KindComputedPropertyName {
+		parent := current.Parent
+		if parent == nil {
 			return false
 		}
-
-		current = current.Parent
+		switch parent.Kind {
+		case ast.KindParenthesizedExpression:
+			current = parent
+		case ast.KindAsExpression, ast.KindSatisfiesExpression:
+			if !IsJSDocTypeCastWrapper(parent) {
+				return false
+			}
+			current = parent
+		case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression,
+			ast.KindSpreadElement, ast.KindSpreadAssignment:
+			current = parent
+		case ast.KindPropertyAssignment:
+			pa := parent.AsPropertyAssignment()
+			if pa == nil || pa.Initializer != current {
+				return false
+			}
+			current = parent
+		case ast.KindShorthandPropertyAssignment:
+			spa := parent.AsShorthandPropertyAssignment()
+			if spa == nil || spa.Name() != current {
+				return false
+			}
+			current = parent
+		case ast.KindBinaryExpression:
+			bin := parent.AsBinaryExpression()
+			if bin == nil || bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken || bin.Left != current {
+				return false
+			}
+			if sawContainer {
+				return true
+			}
+			current = parent
+		case ast.KindForInStatement, ast.KindForOfStatement:
+			stmt := parent.AsForInOrOfStatement()
+			return sawContainer && stmt != nil && stmt.Initializer == current
+		default:
+			return false
+		}
 	}
 	return false
 }

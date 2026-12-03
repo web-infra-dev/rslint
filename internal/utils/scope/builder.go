@@ -6,10 +6,10 @@ import (
 )
 
 const (
-	scopeChunkSize  = 16
-	varChunkSize    = 32
-	varPtrChunkSize = 32
-	refChunkSize    = 64
+	maxScopeChunkSize  = 32
+	maxVarChunkSize    = 32
+	maxVarPtrChunkSize = 32
+	maxRefChunkSize    = 64
 )
 
 // builder walks the AST twice per scope: a hoisting pass that records the
@@ -35,7 +35,9 @@ type builder struct {
 
 func (b *builder) push(kind Kind, block *ast.Node, parent *Scope) *Scope {
 	if len(b.scopeChunk) == 0 {
-		b.scopeChunk = make([]Scope, scopeChunkSize)
+		// Start at 1 for single-scope files (e.g. re-export barrels) and double
+		// geometrically (1, 2, 4, 8, 16, 32) as the scope tree grows.
+		b.scopeChunk = make([]Scope, min(len(b.manager.Scopes)+1, maxScopeChunkSize))
 	}
 	s := &b.scopeChunk[0]
 	b.scopeChunk = b.scopeChunk[1:]
@@ -51,7 +53,7 @@ func (b *builder) push(kind Kind, block *ast.Node, parent *Scope) *Scope {
 
 func (b *builder) addVar(s *Scope, v Variable) {
 	if len(b.varChunk) == 0 {
-		chunk := make([]Variable, varChunkSize)
+		chunk := make([]Variable, min(max(b.totalVars, 2), maxVarChunkSize))
 		b.varChunks = append(b.varChunks, chunk)
 		b.varChunk = chunk
 	}
@@ -66,7 +68,7 @@ func (b *builder) addVar(s *Scope, v Variable) {
 	}
 	if existing := s.ByName[slot.Name]; len(existing) == 0 {
 		if len(b.varPtrChunk) == 0 {
-			b.varPtrChunk = make([]*Variable, varPtrChunkSize)
+			b.varPtrChunk = make([]*Variable, min(max(b.totalVars, 2), maxVarPtrChunkSize))
 		}
 		entry := b.varPtrChunk[:1:1]
 		b.varPtrChunk = b.varPtrChunk[1:]
@@ -111,6 +113,9 @@ func (b *builder) visitStatementChild(child *ast.Node) bool {
 }
 
 func (b *builder) visitExpressionChildren(node *ast.Node, parent *Scope) {
+	if b.exprVisitor == nil {
+		b.exprVisitor = b.visitExpressionChild
+	}
 	prev := b.curScope
 	b.curScope = parent
 	node.ForEachChild(b.exprVisitor)
@@ -140,7 +145,7 @@ func (b *builder) addReference(id *ast.Node, s *Scope, space ReferenceSpace, pat
 		}
 	}
 	if len(b.refChunk) == 0 {
-		b.refChunk = make([]Reference, refChunkSize)
+		b.refChunk = make([]Reference, min(len(b.manager.References)+1, maxRefChunkSize))
 	}
 	ref := &b.refChunk[0]
 	b.refChunk = b.refChunk[1:]
@@ -640,6 +645,9 @@ func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
 		}
 	default:
 		// Catch-all — traverse children.
+		if b.stmtVisitor == nil {
+			b.stmtVisitor = b.visitStatementChild
+		}
 		prev := b.curScope
 		b.curScope = parent
 		stmt.ForEachChild(b.stmtVisitor)

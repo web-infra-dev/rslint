@@ -264,8 +264,6 @@ func Build(sf *ast.SourceFile, opts Options) *Manager {
 		referenceNames:    opts.ReferenceNames,
 		isJSFile:          sf != nil && ast.IsInJSFile(sf.AsNode()),
 	}
-	b.exprVisitor = b.visitExpressionChild
-	b.stmtVisitor = b.visitStatementChild
 	m.Global = b.buildProgram(sf)
 	if opts.CollectReferences {
 		m.resolveReferences()

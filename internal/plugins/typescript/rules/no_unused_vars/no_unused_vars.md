@@ -127,6 +127,12 @@ scope, so their top-level bindings can be marked by the comment.
   line it applies to, rslint offers the removal as a suggestion instead of an
   autofix. This avoids breaking type-checking with an unused directive, exposing
   a suppressed error, or shifting `@ts-ignore` onto the next statement.
+- **Preserving JSDoc-referenced imports in JavaScript files**: With
+  `enableAutofixRemoval.imports`, an unused import in a JavaScript file that is
+  referenced by a JSDoc comment (for example, `/** @param {Model} item */`) is
+  still reported as unused, but its removal is offered as a suggestion rather
+  than applied automatically by `--fix`, avoiding `TS2304` errors under
+  `checkJs`.
 - **Safer and cleaner import removal edits**: Removing an unused namespace
   binding from a combined default import (`import Used, * as Unused from 'm'`)
   keeps the used default import (`import Used from 'm'`) instead of deleting the

@@ -420,6 +420,9 @@ func hasDirectArrayDestructuredDef(lv *logicalVariable) bool {
 // intermediate ESTree node and intentionally do not match.
 func hasDirectArrayDestructuredRef(refs []classifiedReference) bool {
 	for _, ref := range refs {
+		if !ref.isWrite {
+			continue
+		}
 		parent := utils.ESTreeParent(ref.ref.Identifier)
 		if parent != nil && parent.Kind == ast.KindArrayLiteralExpression &&
 			utils.IsInDestructuringAssignment(parent) {
@@ -436,7 +439,7 @@ func hasRestSpreadSibling(lv *logicalVariable) bool {
 		}
 	}
 	for _, ref := range lv.refs {
-		if hasObjectRestSiblingRef(ref.ref.Identifier) {
+		if ref.isWrite && hasObjectRestSiblingRef(ref.ref.Identifier) {
 			return true
 		}
 	}
@@ -913,6 +916,81 @@ func removeNodeWithTrailingNewline(file *ast.SourceFile, node *ast.Node) rule.Ru
 	return rule.RuleFixRemoveRange(nodeRange)
 }
 
+// jsdocRefIndex lazily indexes identifier names referenced inside JSDoc
+// comments of a JavaScript file so `enableAutofixRemoval.imports` can keep the
+// unused-import diagnostic while offering removal as a suggestion instead of
+// breaking `checkJs` type-checking during `--fix`.
+type jsdocRefIndex struct {
+	initialized bool
+	names       map[string]struct{}
+}
+
+func (idx *jsdocRefIndex) has(file *ast.SourceFile, name string) bool {
+	if file == nil || name == "" || !ast.IsInJSFile(file.AsNode()) {
+		return false
+	}
+	idx.ensure(file)
+	_, ok := idx.names[name]
+	return ok
+}
+
+func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
+	if idx.initialized {
+		return
+	}
+	idx.initialized = true
+
+	var collect func(*ast.Node) bool
+	collect = func(node *ast.Node) bool {
+		if node == nil || ast.IsTagName(node) {
+			return false
+		}
+		switch node.Kind {
+		case ast.KindJSDocImportTag:
+			return false
+		case ast.KindJSDocParameterTag, ast.KindJSDocPropertyTag,
+			ast.KindJSDocTypedefTag, ast.KindJSDocCallbackTag:
+			// Skip the tag's declared parameter/property/typedef name (which
+			// may be a QualifiedName or dotted ModuleDeclaration) while still
+			// inspecting its type expression and nested tags.
+			declName := node.Name()
+			node.ForEachChild(func(child *ast.Node) bool {
+				if child != declName {
+					collect(child)
+				}
+				return false
+			})
+			return false
+		case ast.KindIdentifier:
+			if scope.IsReferenceIdentifier(node) {
+				if idx.names == nil {
+					idx.names = make(map[string]struct{})
+				}
+				idx.names[node.Text()] = struct{}{}
+			}
+			return false
+		}
+		node.ForEachChild(collect)
+		return false
+	}
+
+	var walk func(*ast.Node) bool
+	walk = func(node *ast.Node) bool {
+		if node == nil {
+			return false
+		}
+		if node.Kind == ast.KindJSDoc {
+			collect(node)
+			return false
+		}
+		if utils.IsJSDocCommentSyntax(node) {
+			return false
+		}
+		return ast.ForEachChildAndJSDoc(node, file, walk)
+	}
+	ast.ForEachChildAndJSDoc(file.AsNode(), file, walk)
+}
+
 func reportUnusedImport(
 	ctx rule.RuleContext,
 	reportNode *ast.Node,
@@ -922,6 +1000,7 @@ func reportUnusedImport(
 	mayBeJSXFactory bool,
 	removals *importRemovals,
 	directives *commentDirectiveIndex,
+	jsdocRefs *jsdocRefIndex,
 ) {
 	// Deferred builders execute synchronously when their artifact category is
 	// requested, so they observe the same incremental removals as the eager
@@ -956,18 +1035,21 @@ func reportUnusedImport(
 		computed = true
 		file := ctx.SourceFile
 		// Withhold the automatic removal, offering it as a suggestion, when an
-		// unseen tsconfig may name this value import as the JSX factory or when
-		// the declaration header (`import` / `import type` / `import defer`),
-		// the binding itself, or the proposed edit range conflicts with a
-		// TypeScript comment directive. For a default import (`ImportClause`),
-		// checking the declaration header and `binding.Name()` separately
-		// guards diagnostics attached to `import type` / `import defer` without
-		// letting directives inside `{ ... }` block an independent default fix.
+		// unseen tsconfig may name this value import as the JSX factory, when a
+		// JavaScript JSDoc comment references the imported name (so `--fix`
+		// does not break `checkJs`), or when the declaration header
+		// (`import` / `import type` / `import defer`), the binding itself, or
+		// the proposed edit range conflicts with a TypeScript comment
+		// directive. For a default import (`ImportClause`), checking the
+		// declaration header and `binding.Name()` separately guards diagnostics
+		// attached to `import type` / `import defer` without letting directives
+		// inside `{ ... }` block an independent default fix.
 		bindingNode := binding
 		if binding.Kind == ast.KindImportClause && binding.Name() != nil {
 			bindingNode = binding.Name()
 		}
 		withheld = mayBeJSXFactory ||
+			jsdocRefs.has(file, reportNode.Text()) ||
 			directives.overlapsRange(file, utils.TrimNodeTextRange(file, bindingNode)) ||
 			importHeaderProtectedByDirective(file, binding, directives)
 		if !withheld {
@@ -1078,6 +1160,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	var (
 		removals   importRemovals
 		directives commentDirectiveIndex
+		jsdocRefs  jsdocRefIndex
 	)
 
 	var (
@@ -1231,6 +1314,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 					mayBeJSXFactory,
 					&removals,
 					&directives,
+					&jsdocRefs,
 				)
 				continue
 			}

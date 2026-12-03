@@ -1310,29 +1310,43 @@ export default val;
 }
 
 func BenchmarkBuild(b *testing.B) {
-	var code strings.Builder
-	code.WriteString("import { depA, depB, depC } from './deps';\n")
+	var large strings.Builder
+	large.WriteString("import { depA, depB, depC } from './deps';\n")
 	for i := range 40 {
-		code.WriteString("export class Service")
-		code.WriteRune(rune('A' + i%26))
-		code.WriteString(" extends depA {\n")
-		code.WriteString("  value = depB;\n")
-		code.WriteString("  compute(a, b, { c = depC }) {\n")
-		code.WriteString("    let total = a + b + c;\n")
-		code.WriteString("    if (total > 0) { var hoisted = total * 2; total += hoisted; }\n")
-		code.WriteString("    for (let j = 0; j < 10; j++) { total += j + this.value; }\n")
-		code.WriteString("    const fn = (x) => x + total;\n")
-		code.WriteString("    return fn(a);\n")
-		code.WriteString("  }\n")
-		code.WriteString("}\n")
+		large.WriteString("export class Service")
+		large.WriteRune(rune('A' + i%26))
+		large.WriteString(" extends depA {\n")
+		large.WriteString("  value = depB;\n")
+		large.WriteString("  compute(a, b, { c = depC }) {\n")
+		large.WriteString("    let total = a + b + c;\n")
+		large.WriteString("    if (total > 0) { var hoisted = total * 2; total += hoisted; }\n")
+		large.WriteString("    for (let j = 0; j < 10; j++) { total += j + this.value; }\n")
+		large.WriteString("    const fn = (x) => x + total;\n")
+		large.WriteString("    return fn(a);\n")
+		large.WriteString("  }\n")
+		large.WriteString("}\n")
 	}
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/bench.ts",
-		Path:     "/bench.ts",
-	}, code.String(), core.ScriptKindTS)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		Build(sf, Options{CollectReferences: true})
+
+	cases := []struct {
+		name string
+		code string
+	}{
+		{name: "reexport", code: `export { x, y } from './example';`},
+		{name: "identity", code: `export const id = x => x;`},
+		{name: "classes", code: large.String()},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/bench.ts",
+				Path:     "/bench.ts",
+			}, tc.code, core.ScriptKindTS)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				Build(sf, Options{CollectReferences: true})
+			}
+		})
 	}
 }
