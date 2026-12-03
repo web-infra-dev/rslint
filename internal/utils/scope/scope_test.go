@@ -1161,5 +1161,16 @@ func TestCatchTypeAnnotationAndComputedEnumMemberReferences(t *testing.T) {
 		if s := mCond.EvaluationScope(condProbe); s != nil && s.ByName["React"] != nil {
 			t.Fatalf("expected ConditionalType.FalseType EvaluationScope to skip infer scope, got %#v", s)
 		}
+
+		// `getScope` acquires a method signature's own scope for its computed
+		// key, but scope-manager evaluates that key in the enclosing scope.
+		mSig := build(t, `type Shape = { ["probe"]<React>(): void };`)
+		sigProbe := findProbe(mSig.SourceFile)
+		if s := mSig.Acquire(sigProbe); s == nil || s.ByName["React"] == nil {
+			t.Fatalf("expected Acquire on a computed signature key to return the signature scope, got %#v", s)
+		}
+		if s := mSig.EvaluationScope(sigProbe); s == nil || s.ByName["React"] != nil {
+			t.Fatalf("expected EvaluationScope on a computed signature key to skip the signature scope, got %#v", s)
+		}
 	})
 }

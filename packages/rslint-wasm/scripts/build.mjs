@@ -2,7 +2,6 @@ import esbuild from 'esbuild';
 import fs from 'fs/promises';
 import path from 'path';
 import { polyfillNode } from 'esbuild-plugin-polyfill-node';
-import { fileURLToPath } from 'url';
 
 async function main() {
   await buildWorker();

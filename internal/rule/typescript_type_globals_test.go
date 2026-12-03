@@ -584,6 +584,72 @@ export as namespace Toolkit;
 				wantType: true,
 			},
 			{
+				name: "named import of value-only global ambient module export is value-only",
+				files: map[string]string{
+					"ambient.d.ts": `declare module "host-runtime" {
+  export const api: { readonly version: string };
+}
+`,
+					"index.d.ts": `/// <reference path="./ambient.d.ts" />
+import { api } from "host-runtime";
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "CJS require of global ambient module export equals value is value-only",
+				files: map[string]string{
+					"ambient.d.ts": `declare module "host-runtime" {
+  const api: { readonly version: string };
+  export = api;
+}
+`,
+					"index.d.ts": `/// <reference path="./ambient.d.ts" />
+import runtime = require("host-runtime");
+export = runtime;
+export as namespace Toolkit;
+`,
+				},
+				wantType: false,
+			},
+			{
+				name: "named import of class from global ambient module supplies type",
+				files: map[string]string{
+					"ambient.d.ts": `declare module "host-runtime" {
+  export class Api {}
+}
+`,
+					"index.d.ts": `/// <reference path="./ambient.d.ts" />
+import { Api } from "host-runtime";
+export = Api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
+				name: "ambient module merged across files stays conservatively type-bearing",
+				files: map[string]string{
+					"ambient.d.ts": `declare module "host-runtime" {
+  export const api: number;
+}
+`,
+					"more.d.ts": `declare module "host-runtime" {
+  export interface Extra {}
+}
+`,
+					"index.d.ts": `/// <reference path="./ambient.d.ts" />
+/// <reference path="./more.d.ts" />
+import { api } from "host-runtime";
+export = api;
+export as namespace Toolkit;
+`,
+				},
+				wantType: true,
+			},
+			{
 				name: "circular CJS re-exports terminate safely",
 				files: map[string]string{
 					"a.d.ts": `import b = require('./b');
@@ -601,27 +667,7 @@ export as namespace Toolkit;
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				root := "/virtual-umd-cross-file"
-				baseFS := bundled.WrapFS(osvfs.FS())
-				virtualFiles := map[string]string{
-					root + "/tsconfig.json":                                 `{"compilerOptions":{"target":"es5","lib":["es5","dom"],"libReplacement":true,"types":[]},"files":["index.ts"]}`,
-					root + "/node_modules/@typescript/lib-dom/package.json": `{"name":"@typescript/lib-dom","version":"1.0.0","types":"index.d.ts"}`,
-					root + "/index.ts":                                      `type Toolkit = string;`,
-				}
-				for rel, content := range tc.files {
-					virtualFiles[root+"/node_modules/@typescript/lib-dom/"+rel] = content
-				}
-				fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-				host := utils.CreateCompilerHost(root, fsys)
-				cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
-				if err != nil {
-					t.Fatalf("CreateProgram: %v", err)
-				}
-				boundProg, err := lintprogram.NewFromBoundSources(cp, cp.SourceFiles())
-				if err != nil {
-					t.Fatalf("NewFromBoundSources: %v", err)
-				}
-				for _, prog := range []*lintprogram.Program{lintprogram.NewFromCompiler(cp), boundProg} {
+				for _, prog := range libDOMReplacementPrograms(t, tc.files) {
 					globals := DefaultLibraryTypeGlobalsFor(prog)
 					if !globals.Configured() || globals.Has("Toolkit") != tc.wantType {
 						t.Fatalf("Toolkit: configured=%t has=%t, want (true, %t)", globals.Configured(), globals.Has("Toolkit"), tc.wantType)
@@ -660,4 +706,70 @@ export as namespace Toolkit;
 			t.Fatal("expected ModuleLocal inside declare module to remain private")
 		}
 	})
+}
+
+func TestUMDResolverMemoizesOnlyCompletedExportLookups(t *testing.T) {
+	files := map[string]string{
+		"leaf.d.ts":   `export class Api {}`,
+		"shared.d.ts": `export * from './leaf';`,
+		"a.d.ts":      `export * from './shared';`,
+		"b.d.ts":      `export * from './shared';`,
+		// barrel -> cycle -> barrel is cut short while barrel is active.
+		"cycle.d.ts":  `export * from './barrel';`,
+		"barrel.d.ts": "export * from './cycle';\nexport * from './a';\nexport * from './b';\n",
+		"index.d.ts":  "import { Api } from './barrel';\nexport = Api;\nexport as namespace Toolkit;\n",
+	}
+	for _, prog := range libDOMReplacementPrograms(t, files) {
+		module := func(rel string) boundTarget {
+			t.Helper()
+			for _, sf := range prog.SourceFiles() {
+				if strings.HasSuffix(sf.FileName(), "/lib-dom/"+rel) {
+					return moduleTarget(sf)
+				}
+			}
+			t.Fatalf("missing %s", rel)
+			return boundTarget{}
+		}
+		r := newUMDResolver(prog, nil)
+		if got := r.resolveModuleExport(module("barrel.d.ts"), "Missing"); got.found() {
+			t.Fatalf("Missing resolved to %#v", got)
+		}
+		if _, ok := r.exports[moduleExportKey{module("shared.d.ts").sym, "Missing"}]; !ok {
+			t.Fatal("expected the shared wildcard branch lookup to be memoized")
+		}
+		for _, rel := range []string{"barrel.d.ts", "cycle.d.ts"} {
+			if _, ok := r.exports[moduleExportKey{module(rel).sym, "Missing"}]; ok {
+				t.Fatalf("lookup in %s was cut short by a cycle and must not be memoized", rel)
+			}
+		}
+		if got := r.resolveModuleExport(module("cycle.d.ts"), "Api"); got.sym == nil || got.sym.Name != "Api" {
+			t.Fatalf("cycle.d.ts Api = %#v, want the leaf class", got)
+		}
+	}
+}
+
+// libDOMReplacementPrograms builds compiler-backed and bound-source Programs
+// whose `lib: ["dom"]` resolves to an @typescript/lib-dom package with files.
+func libDOMReplacementPrograms(t *testing.T, files map[string]string) []*lintprogram.Program {
+	t.Helper()
+	root := "/virtual-umd-cross-file"
+	virtualFiles := map[string]string{
+		root + "/tsconfig.json":                                 `{"compilerOptions":{"target":"es5","lib":["es5","dom"],"libReplacement":true,"types":[]},"files":["index.ts"]}`,
+		root + "/node_modules/@typescript/lib-dom/package.json": `{"name":"@typescript/lib-dom","version":"1.0.0","types":"index.d.ts"}`,
+		root + "/index.ts":                                      `type Toolkit = string;`,
+	}
+	for rel, content := range files {
+		virtualFiles[root+"/node_modules/@typescript/lib-dom/"+rel] = content
+	}
+	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles)
+	host := utils.CreateCompilerHost(root, fsys)
+	cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	boundProg, err := lintprogram.NewFromBoundSources(cp, cp.SourceFiles())
+	if err != nil {
+		t.Fatalf("NewFromBoundSources: %v", err)
+	}
+	return []*lintprogram.Program{lintprogram.NewFromCompiler(cp), boundProg}
 }

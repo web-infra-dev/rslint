@@ -4,7 +4,6 @@ import fs from 'node:fs/promises';
 import { argv, chalk } from 'zx';
 import {
   TSGO_CRATE,
-  TSGO_NPM_PACKAGES,
   readTsgoReleaseState,
   replaceCargoLockVersion,
   replaceCargoManifestVersion,

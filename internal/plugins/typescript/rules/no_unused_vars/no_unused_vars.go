@@ -765,9 +765,10 @@ func importClauseBindingCount(clause *ast.ImportClause) int {
 	}
 	if clause.NamedBindings != nil {
 		nb := clause.NamedBindings
-		if nb.Kind == ast.KindNamespaceImport {
+		switch nb.Kind {
+		case ast.KindNamespaceImport:
 			total++
-		} else if nb.Kind == ast.KindNamedImports {
+		case ast.KindNamedImports:
 			if namedImports := nb.AsNamedImports(); namedImports != nil && namedImports.Elements != nil {
 				total += len(namedImports.Elements.Nodes)
 			}
@@ -1060,12 +1061,17 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 					}
 					unusedCountByClause[clause]++
 				}
+				// When an unseen tsconfig may name the JSX factory, offer the
+				// removal as a suggestion rather than an autofix; type-only
+				// imports can never provide that runtime value.
+				autofix := opts.EnableAutofixRemoval.Imports &&
+					(!collected.jsxFactoryUnknown || ast.IsPartOfTypeOnlyImportOrExportDeclaration(importNode))
 				reportUnusedImport(
 					ctx,
 					reportNode,
 					importNode,
 					msg,
-					opts.EnableAutofixRemoval.Imports,
+					autofix,
 					unusedCountByClause,
 				)
 				continue

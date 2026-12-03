@@ -41,6 +41,10 @@ type collectedVariables struct {
 	unresolvedByName    map[string][]classifiedReference
 	usedInlineGlobals   map[string]bool
 	paramBoundaries     map[*scope.Scope]scopeParamBoundary
+	// jsxFactoryUnknown reports that the file's JSX may call a factory or
+	// fragment named only by an unseen tsconfig, so any unused value import
+	// might still be required at runtime.
+	jsxFactoryUnknown bool
 }
 
 func (c *collectedVariables) lookupByFirstDecl(firstDecl *scope.Variable) *logicalVariable {
@@ -688,6 +692,7 @@ func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected 
 
 	factoryName, fragmentName, automaticRuntime, preserveConstEnums := jsxRuntimeConfig(ctx)
 	if !automaticRuntime {
+		collected.jsxFactoryUnknown = jsxFactoryNamedOutsideFile(ctx)
 		markClassicJSXFactoryUses(ctx.SourceFile, manager, collected, factoryName, fragmentName, preserveConstEnums)
 		return
 	}
@@ -879,6 +884,23 @@ func jsxRuntimeConfig(ctx rule.RuleContext) (factory string, fragment string, au
 		fragment = namespace
 	}
 	return factory, fragment, automaticRuntime, preserveConstEnums
+}
+
+// jsxFactoryNamedOutsideFile reports whether classic JSX in a file linted
+// without a tsconfig (`parserOptions.project: false` or an unmatched file) may
+// use a `jsxFactory` / `jsxFragmentFactory` that only that tsconfig names. The
+// rule still assumes the default factory, as typescript-eslint's `jsxPragma`
+// does, but must not autofix away an import the real factory could be.
+func jsxFactoryNamedOutsideFile(ctx rule.RuleContext) bool {
+	file := ctx.SourceFile
+	if file.AsNode().SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
+		return false
+	}
+	if p := ctx.Program(); p != nil && p.Options() != nil && p.Options().ConfigFilePath != "" {
+		return false
+	}
+	return ast.GetPragmaFromSourceFile(file, "jsx") == nil ||
+		ast.GetPragmaFromSourceFile(file, "jsxfrag") == nil
 }
 
 func forInBodyIsSingleReturn(body *ast.Node) bool {

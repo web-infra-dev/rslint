@@ -1664,47 +1664,100 @@ export const a = <></>;
 	})
 
 	t.Run("syntax-only lint honors @jsxRuntime classic with @jsx and @jsxFrag pragmas", func(t *testing.T) {
-		root := "/virtual-syntax-only-jsx"
-		fileName := tspath.ResolvePath(root, "app.tsx")
-		code := `/** @jsxRuntime classic */
+		diags := lintSyntaxOnlyTSX(t, `/** @jsxRuntime classic */
 /** @jsx h */
 /** @jsxFrag Frag */
 import { h, Frag, label } from './factory.js';
 export const root = <><div />{label}</>;
-`
-		fsys := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
-		host := utils.CreateCompilerHost(root, fsys)
-		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-			RootFileNames:   []string{fileName},
-			Host:            host,
-			CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
-			SingleThreaded:  true,
-		})
-		if err != nil {
-			t.Fatalf("NewFromRoots: %v", err)
-		}
-		var diags []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program: prog,
-			File:    fileName,
-			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-				return []rule.ConfiguredRule{{
-					Name:     NoUnusedVarsRule.Name,
-					Severity: rule.SeverityError,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return NoUnusedVarsRule.Run(ctx, []any{map[string]any{
-							"enableAutofixRemoval": map[string]any{"imports": true},
-						}})
-					},
-				}}
-			},
-			Consumer: rule.DiagnosticConsumer{
-				Demand: rule.EditDemandNone,
-				Report: func(d rule.RuleDiagnostic) { diags = append(diags, d) },
-			},
-		})
+`)
 		if len(diags) != 0 {
 			t.Fatalf("expected 0 diagnostics in syntax-only @jsx/@jsxFrag file, got %#v", diags)
 		}
 	})
+
+	// Without a tsconfig, `jsxFactory` / `jsxFragmentFactory` are unknown. The
+	// rule still reports like typescript-eslint's default `jsxPragma`, but only
+	// offers the import removal as a suggestion.
+	t.Run("syntax-only lint downgrades import autofix when the JSX factory is unknown", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"no pragma", "import { h } from './factory.js';\nexport const root = <div />;\n"},
+			{"@jsx without @jsxFrag", "/** @jsx h */\nimport { h, Fragment } from './factory.js';\nexport const root = <></>;\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				diags := lintSyntaxOnlyTSX(t, tc.code)
+				if len(diags) != 1 {
+					t.Fatalf("expected 1 diagnostic, got %#v", diags)
+				}
+				if diags[0].FixesPtr != nil {
+					t.Fatalf("expected no autofix, got %#v", *diags[0].FixesPtr)
+				}
+				if diags[0].Suggestions == nil || len(*diags[0].Suggestions) != 1 {
+					t.Fatalf("expected a removal suggestion, got %#v", diags[0].Suggestions)
+				}
+			})
+		}
+	})
+
+	t.Run("syntax-only lint keeps import autofix without JSX or for type-only imports", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"no JSX", "import { h } from './factory.js';\nexport const root = 1;\n"},
+			{"type-only import", "import type { Props } from './factory.js';\nimport React from 'react';\nexport const root = <div />;\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				diags := lintSyntaxOnlyTSX(t, tc.code)
+				if len(diags) != 1 {
+					t.Fatalf("expected 1 diagnostic, got %#v", diags)
+				}
+				if diags[0].FixesPtr == nil || len(*diags[0].FixesPtr) != 1 {
+					t.Fatalf("expected an import removal autofix, got %#v", diags[0])
+				}
+			})
+		}
+	})
+}
+
+// lintSyntaxOnlyTSX lints app.tsx through a tsconfig-less source-only Program,
+// as `parserOptions.project: false` does, with import autofix removal enabled.
+func lintSyntaxOnlyTSX(t *testing.T, code string) []rule.RuleDiagnostic {
+	t.Helper()
+	root := "/virtual-syntax-only-jsx"
+	fileName := tspath.ResolvePath(root, "app.tsx")
+	fsys := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
+	host := utils.CreateCompilerHost(root, fsys)
+	prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{fileName},
+		Host:            host,
+		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+	var diags []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: prog,
+		File:    fileName,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     NoUnusedVarsRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return NoUnusedVarsRule.Run(ctx, []any{map[string]any{
+						"enableAutofixRemoval": map[string]any{"imports": true},
+					}})
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { diags = append(diags, d) },
+		},
+	})
+	return diags
 }

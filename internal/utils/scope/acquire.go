@@ -67,6 +67,10 @@ func outsideEvaluationScope(owner, child *ast.Node) bool {
 	switch owner.Kind {
 	case ast.KindClassDeclaration, ast.KindClassExpression:
 		return child.Kind == ast.KindDecorator
+	case ast.KindMethodSignature:
+		// scope-manager visits a computed signature key before nesting the
+		// function-type scope, although `getScope` still acquires that scope.
+		return child == owner.Name()
 	case ast.KindSwitchStatement:
 		sw := owner.AsSwitchStatement()
 		return sw != nil && child == sw.Expression
@@ -91,8 +95,6 @@ func outsideRuntimeMethodScope(method, child *ast.Node) bool {
 	switch method.Kind {
 	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
 		return child == method.Name() || child.Kind == ast.KindDecorator
-	case ast.KindMethodSignature:
-		return child == method.Name()
 	default:
 		return false
 	}
