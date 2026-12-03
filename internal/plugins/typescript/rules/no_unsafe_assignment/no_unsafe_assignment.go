@@ -94,6 +94,20 @@ func destructureReportRange(sourceFile *ast.SourceFile, receiverNode *ast.Node, 
 	return core.NewTextRange(receiverRange.Pos(), utils.TrimNodeTextRange(sourceFile, defaultValue).End())
 }
 
+func skipParensAndConstAssertions(node *ast.Node) *ast.Node {
+	for node != nil {
+		if node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+			return nil
+		}
+		if node.Kind == ast.KindParenthesizedExpression || ast.IsConstAssertion(node) {
+			node = node.Expression()
+			continue
+		}
+		return node
+	}
+	return nil
+}
+
 // isPureSafeSender reports whether evaluating node via Checker.GetTypeAtLocation
 // is syntactically guaranteed to:
 //  1. yield a type that is neither `any` (TypeFlagsAny, including errorType) nor
@@ -107,14 +121,9 @@ func destructureReportRange(sourceFile *ast.SourceFile, receiverNode *ast.Node, 
 // sender types.
 func isPureSafeSender(node *ast.Node) bool {
 	for {
-		if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+		node = skipParensAndConstAssertions(node)
+		if node == nil {
 			return false
-		}
-		if node.Kind == ast.KindParenthesizedExpression {
-			node = ast.SkipParentheses(node)
-			if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
-				return false
-			}
 		}
 		if utils.IsGuaranteedSafeLiteral(node) {
 			return true
@@ -135,16 +144,8 @@ func isPureSafeSender(node *ast.Node) bool {
 }
 
 func unwrapNonJSDocObjectLiteral(node *ast.Node) *ast.Node {
-	if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
-		return nil
-	}
-	if node.Kind == ast.KindParenthesizedExpression {
-		node = ast.SkipParentheses(node)
-		if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
-			return nil
-		}
-	}
-	if node.Kind != ast.KindObjectLiteralExpression {
+	node = skipParensAndConstAssertions(node)
+	if node == nil || node.Kind != ast.KindObjectLiteralExpression {
 		return nil
 	}
 	return node
@@ -1225,7 +1226,11 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						return
 					}
 				}
-				if parent := ast.WalkUpParenthesizedExpressions(node.Parent); parent != nil && parent.Kind == ast.KindExportAssignment && !ast.IsInJSFile(node) {
+				parent := node.Parent
+				for parent != nil && (parent.Kind == ast.KindParenthesizedExpression || ast.IsConstAssertion(parent)) {
+					parent = parent.Parent
+				}
+				if parent != nil && parent.Kind == ast.KindExportAssignment && !ast.IsInJSFile(node) {
 					if ok, hasNested := isPureLiteralObject(node); ok {
 						if hasNested {
 							markPureLiteralObjects(node, &skippedPureObjectLiterals)
@@ -1255,12 +1260,14 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					if init == nil || isPureSafeSender(init) {
 						continue
 					}
-					init = ast.SkipParentheses(init)
 					if checkedObjectLiterals != nil {
-						if _, checked := checkedObjectLiterals[init]; checked {
-							continue
+						if obj := unwrapNonJSDocObjectLiteral(init); obj != nil {
+							if _, checked := checkedObjectLiterals[obj]; checked {
+								continue
+							}
 						}
 					}
+					init = ast.SkipParentheses(init)
 
 					checkAssignment(
 						node.Name(),

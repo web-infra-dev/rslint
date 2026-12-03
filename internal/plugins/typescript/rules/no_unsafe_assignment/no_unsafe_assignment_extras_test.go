@@ -378,6 +378,26 @@ export default {
 				{MessageId: "anyAssignment", Line: 6},
 			},
 		},
+		// `as const` must never mask inner `as any`, nested `any` values, spreads, or `void` subexpressions.
+		{
+			Code: `
+declare const anyVal: any;
+const masked = ({ a: 1 } as any) as const;
+const nestedConst = { a: { b: anyVal } } as const;
+export default {
+  a: { b: anyVal },
+  c: { ...anyVal },
+  d: void ({ x: anyVal }),
+} as const;
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 3},
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 7},
+				{MessageId: "anyAssignment", Line: 6},
+				{MessageId: "anyAssignment", Line: 8},
+			},
+		},
 		// Side-effect-free functions must still inspect unsafe assignments inside their body,
 		// and function expressions using `this` with noImplicitThis disabled must still report.
 		{
@@ -531,6 +551,20 @@ export default {
     },
   },
 };`,
+		// Pure literal objects and literals wrapped in `as const` / `<const>`.
+		`export const LIT = 'ok' as const;
+export const NEG = (-1) as const;
+export const STATUS = {
+  ok: { code: 200, retry: false },
+  busy: { code: 503, retry: true },
+} as const;
+export default {
+  ok: { code: 200, retry: false },
+  busy: { code: 503, retry: true },
+} as const;`,
+		`export default <const>({
+  ok: { code: 200, retry: false },
+});`,
 	}
 
 	var validCases []rule_tester.ValidTestCase
