@@ -622,6 +622,9 @@ func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
 	case ast.KindExportAssignment:
 		ea := stmt.AsExportAssignment()
 		if ea != nil {
+			if !b.pruneJSDoc && ea.Type != nil {
+				b.visitExpression(ea.Type, parent)
+			}
 			b.visitExpression(ea.Expression, parent)
 		}
 	case ast.KindExportDeclaration:
@@ -1078,6 +1081,14 @@ func (b *builder) visitFunctionLike(node *ast.Node, outer *Scope) {
 	b.addTypeParameters(node, fnScope)
 	if retType := node.Type(); retType != nil {
 		b.visitExpression(retType, fnScope)
+	}
+	// When IncludeJSDoc is enabled, a JSDoc `@type {(x: T) => U}` on a
+	// function declaration is reparsed into `FullSignature`. That standalone
+	// signature evaluates in `outer` (outside the implementation's parameters).
+	if !b.pruneJSDoc {
+		if fnData := node.FunctionLikeData(); fnData != nil && fnData.FullSignature != nil {
+			b.visitExpression(fnData.FullSignature, outer)
+		}
 	}
 
 	// Body.

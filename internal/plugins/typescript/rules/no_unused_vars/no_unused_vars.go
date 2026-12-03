@@ -971,15 +971,106 @@ func jsdocReferenceSpace(id *ast.Node) scope.ReferenceSpace {
 	return scope.ReferenceDual
 }
 
+func hasGlobalImportDecl(decls []*scope.Variable, global *scope.Scope) bool {
+	if len(decls) == 0 || decls[0].Scope != global {
+		return false
+	}
+	for _, decl := range decls {
+		if decl.Kind == scope.DefImport {
+			return true
+		}
+	}
+	return false
+}
+
+// jsdocFunctionHost mirrors tsgo's reparser `getFunctionLikeHost` so
+// `paramTagReparsedOnHost` can tell whether a `@param` tag was already reparsed
+// onto a parameter of `host` (and therefore resolved by `jsdocManager`).
+func jsdocFunctionHost(host *ast.Node) *ast.Node {
+	if host == nil {
+		return nil
+	}
+	fun := host
+	switch host.Kind {
+	case ast.KindVariableStatement:
+		list := host.AsVariableStatement().DeclarationList
+		if list == nil || list.AsVariableDeclarationList().Declarations == nil ||
+			len(list.AsVariableDeclarationList().Declarations.Nodes) == 0 {
+			return nil
+		}
+		fun = list.AsVariableDeclarationList().Declarations.Nodes[0].Initializer()
+	case ast.KindPropertyAssignment, ast.KindPropertyDeclaration:
+		fun = host.Initializer()
+	case ast.KindExportAssignment, ast.KindReturnStatement:
+		fun = host.Expression()
+	case ast.KindExpressionStatement:
+		fun = ast.GetRightMostAssignedExpression(host.Expression())
+	}
+	for fun != nil && fun.Kind == ast.KindSatisfiesExpression {
+		fun = fun.Expression()
+	}
+	if fun != nil && ast.IsFunctionLike(fun) {
+		return fun
+	}
+	return nil
+}
+
+func paramTagReparsedOnHost(host *ast.Node, paramTag *ast.Node) bool {
+	fun := jsdocFunctionHost(host)
+	if fun == nil {
+		return false
+	}
+	if fnData := fun.FunctionLikeData(); fnData != nil && fnData.FullSignature != nil {
+		return false
+	}
+	tagName := paramTag.Name()
+	if tagName != nil && tagName.Kind == ast.KindQualifiedName {
+		// Sub-property `@param {T} opts.item` is reparsed into `opts`'s type
+		// literal whenever the root parameter received a reparsed type.
+		root := tagName
+		for root.Kind == ast.KindQualifiedName {
+			root = root.AsQualifiedName().Left
+		}
+		if root.Kind == ast.KindIdentifier {
+			for _, param := range fun.Parameters() {
+				if param != nil && param.Type() != nil &&
+					param.Name() != nil && param.Name().Kind == ast.KindIdentifier &&
+					param.Name().Text() == root.Text() {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, param := range fun.Parameters() {
+		if param == nil || param.Type() == nil {
+			continue
+		}
+		if param.Name() == nil || param.Name().Kind != ast.KindIdentifier {
+			return true
+		}
+		if tagName != nil && tagName.Kind == ast.KindIdentifier && param.Name().Text() == tagName.Text() {
+			return true
+		}
+	}
+	return false
+}
+
 func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 	if idx.initialized {
 		return
 	}
 	idx.initialized = true
 
+	// Fast path: a valid JSDoc comment must start with `/**`. Skip the second
+	// scope build completely for JavaScript files with no JSDoc comments.
+	if !strings.Contains(file.Text(), "/**") {
+		return
+	}
+
 	importNames := make(map[string]struct{})
 	for name, decls := range idx.manager.Global.ByName {
-		if len(decls) > 0 && decls[0].Kind == scope.DefImport {
+		if hasGlobalImportDecl(decls, idx.manager.Global) {
 			importNames[name] = struct{}{}
 		}
 	}
@@ -993,9 +1084,7 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 		IncludeJSDoc:      true,
 	})
 	for _, ref := range jsdocManager.References {
-		if len(ref.Declarations) == 0 ||
-			ref.Declarations[0].Scope != jsdocManager.Global ||
-			ref.Declarations[0].Kind != scope.DefImport {
+		if !hasGlobalImportDecl(ref.Declarations, jsdocManager.Global) {
 			continue
 		}
 		if ast.FindAncestor(ref.Identifier, utils.IsJSDocCommentSyntax) != nil {
@@ -1010,8 +1099,9 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 	}
 
 	// Inspect JSDoc tags that tsgo does not reparse into the main AST (`@see`,
-	// `{@link}`, and unattached `@extends`/`@augments`), resolving them against
-	// `jsdocManager` so every JS scope and reparsed JSDoc declaration applies.
+	// `{@link}`, unattached `@extends`/`@augments`, unmatched `@param`, and
+	// hosted tags in earlier JSDoc blocks before the last block), resolving
+	// them against `jsdocManager`.
 	var walkExtraTags func(*ast.Node) bool
 	walkExtraTags = func(node *ast.Node) bool {
 		if node == nil || utils.IsJSDocCommentSyntax(node) {
@@ -1024,7 +1114,17 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 				if n == nil || ast.IsTagName(n) {
 					return false
 				}
-				if n.Kind == ast.KindIdentifier {
+				switch n.Kind {
+				case ast.KindJSDocParameterTag, ast.KindJSDocPropertyTag:
+					declName := n.Name()
+					n.ForEachChild(func(child *ast.Node) bool {
+						if child != declName {
+							visitTag(child)
+						}
+						return false
+					})
+					return false
+				case ast.KindIdentifier:
 					if !scope.IsReferenceIdentifier(n) {
 						return false
 					}
@@ -1039,7 +1139,7 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 						evalScope = jsdocEvalScope(jsdocManager, node)
 					}
 					decls := jsdocManager.ResolveFromScope(evalScope, n.Pos(), name, jsdocReferenceSpace(n))
-					if len(decls) > 0 && decls[0].Scope == jsdocManager.Global && decls[0].Kind == scope.DefImport {
+					if hasGlobalImportDecl(decls, jsdocManager.Global) {
 						if idx.names == nil {
 							idx.names = make(map[string]struct{})
 						}
@@ -1050,22 +1150,40 @@ func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
 				n.ForEachChild(visitTag)
 				return false
 			}
-			var findExtraTags func(*ast.Node) bool
-			findExtraTags = func(n *ast.Node) bool {
+			var findExtraTags func(*ast.Node, bool) bool
+			findExtraTags = func(n *ast.Node, earlierDoc bool) bool {
 				if n == nil {
 					return false
 				}
 				switch n.Kind {
+				case ast.KindJSDocTypedefTag, ast.KindJSDocCallbackTag,
+					ast.KindJSDocOverloadTag, ast.KindJSDocImportTag:
+					// Standalone tags are reparsed by tsgo from every JSDoc block
+					// and already resolved by `jsdocManager`.
+					return false
 				case ast.KindJSDocSeeTag, ast.KindJSDocAugmentsTag,
 					ast.KindJSDocLink, ast.KindJSDocLinkCode, ast.KindJSDocLinkPlain:
 					visitTag(n)
 					return false
+				case ast.KindJSDocParameterTag:
+					if earlierDoc || !paramTagReparsedOnHost(node, n) {
+						visitTag(n)
+					}
+					return false
+				default:
+					if earlierDoc && ast.IsJSDocTag(n) {
+						visitTag(n)
+						return false
+					}
 				}
-				n.ForEachChild(findExtraTags)
+				n.ForEachChild(func(child *ast.Node) bool {
+					return findExtraTags(child, earlierDoc)
+				})
 				return false
 			}
+			lastDoc := docs[len(docs)-1]
 			for _, doc := range docs {
-				findExtraTags(doc)
+				findExtraTags(doc, doc != lastDoc)
 			}
 		}
 		node.ForEachChild(walkExtraTags)

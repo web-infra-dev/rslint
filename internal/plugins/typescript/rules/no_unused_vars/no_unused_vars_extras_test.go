@@ -1849,6 +1849,178 @@ export const x = 1;`,
 					}},
 				}},
 			},
+			// A same-named top-level `@typedef` merges with an ES import in the
+			// global scope; `typeof Token` still requires the imported value binding
+			// under checkJs (both autofix and mixed sibling suggestion).
+			{
+				FileName: "jsdoc-typedef-merged-value-import-withheld.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `/** @typedef {string} Token */
+import { Token } from './model.js';
+/** @type {typeof Token} */
+export const example = 3;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unusedVar", Line: 2, Column: 10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output: `/** @typedef {string} Token */
+/** @type {typeof Token} */
+export const example = 3;`,
+					}},
+				}},
+			},
+			{
+				FileName: "jsdoc-typedef-merged-value-import-suggestion-mixed.js",
+				Code: `/** @typedef {string} Token */
+import { Token, Unused } from './model.js';
+/** @type {typeof Token} */
+export const example = 3;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar", Line: 2, Column: 10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `/** @typedef {string} Token */
+import { Unused } from './model.js';
+/** @type {typeof Token} */
+export const example = 3;`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 2, Column: 17,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `/** @typedef {string} Token */
+import { Token } from './model.js';
+/** @type {typeof Token} */
+export const example = 3;`,
+						}},
+					},
+				},
+			},
+			// Function declaration `@type` (stored in `FullSignature`), earlier
+			// JSDoc block before a second JSDoc block, `export default` `@type`,
+			// and unmatched `@param` all withhold autofix; an inline generic
+			// `@type {<Model>(x: Model) => Model}` on a function declaration still
+			// shadows and autofixes.
+			{
+				FileName: "jsdoc-full-signature-and-earlier-block-withheld.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { FnType, OuterTypeof, EarlierParam, DefaultType, ExtraParam } from './model.js';
+/** @type {(x: FnType) => FnType} */
+export function identity(x) { return x; }
+/** @type {(x: typeof OuterTypeof) => number} */
+export function takeParam(OuterTypeof) { return Number(Boolean(OuterTypeof)); }
+/** @param {EarlierParam} x */
+/** Details. */
+export function read(x) { return x.value; }
+/** @param {ExtraParam} missing */
+export function noParams() {}
+/** @type {DefaultType} */
+export default 1;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar", Line: 1, Column: 10,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { OuterTypeof, EarlierParam, DefaultType, ExtraParam } from './model.js';
+/** @type {(x: FnType) => FnType} */
+export function identity(x) { return x; }
+/** @type {(x: typeof OuterTypeof) => number} */
+export function takeParam(OuterTypeof) { return Number(Boolean(OuterTypeof)); }
+/** @param {EarlierParam} x */
+/** Details. */
+export function read(x) { return x.value; }
+/** @param {ExtraParam} missing */
+export function noParams() {}
+/** @type {DefaultType} */
+export default 1;`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 18,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { FnType, EarlierParam, DefaultType, ExtraParam } from './model.js';
+/** @type {(x: FnType) => FnType} */
+export function identity(x) { return x; }
+/** @type {(x: typeof OuterTypeof) => number} */
+export function takeParam(OuterTypeof) { return Number(Boolean(OuterTypeof)); }
+/** @param {EarlierParam} x */
+/** Details. */
+export function read(x) { return x.value; }
+/** @param {ExtraParam} missing */
+export function noParams() {}
+/** @type {DefaultType} */
+export default 1;`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 31,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { FnType, OuterTypeof, DefaultType, ExtraParam } from './model.js';
+/** @type {(x: FnType) => FnType} */
+export function identity(x) { return x; }
+/** @type {(x: typeof OuterTypeof) => number} */
+export function takeParam(OuterTypeof) { return Number(Boolean(OuterTypeof)); }
+/** @param {EarlierParam} x */
+/** Details. */
+export function read(x) { return x.value; }
+/** @param {ExtraParam} missing */
+export function noParams() {}
+/** @type {DefaultType} */
+export default 1;`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 45,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { FnType, OuterTypeof, EarlierParam, ExtraParam } from './model.js';
+/** @type {(x: FnType) => FnType} */
+export function identity(x) { return x; }
+/** @type {(x: typeof OuterTypeof) => number} */
+export function takeParam(OuterTypeof) { return Number(Boolean(OuterTypeof)); }
+/** @param {EarlierParam} x */
+/** Details. */
+export function read(x) { return x.value; }
+/** @param {ExtraParam} missing */
+export function noParams() {}
+/** @type {DefaultType} */
+export default 1;`,
+						}},
+					},
+					{
+						MessageId: "unusedVar", Line: 1, Column: 58,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedVar",
+							Output: `import { FnType, OuterTypeof, EarlierParam, DefaultType } from './model.js';
+/** @type {(x: FnType) => FnType} */
+export function identity(x) { return x; }
+/** @type {(x: typeof OuterTypeof) => number} */
+export function takeParam(OuterTypeof) { return Number(Boolean(OuterTypeof)); }
+/** @param {EarlierParam} x */
+/** Details. */
+export function read(x) { return x.value; }
+/** @param {ExtraParam} missing */
+export function noParams() {}
+/** @type {DefaultType} */
+export default 1;`,
+						}},
+					},
+				},
+			},
+			{
+				FileName: "jsdoc-full-signature-inline-generic-autofixed.js",
+				Options:  map[string]interface{}{"enableAutofixRemoval": map[string]interface{}{"imports": true}},
+				Code: `import { Model } from './model.js';
+/** @type {<Model>(x: Model) => Model} */
+export function identity(x) { return x; }`,
+				Output: []string{`/** @type {<Model>(x: Model) => Model} */
+export function identity(x) { return x; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedVar", Line: 1, Column: 10}},
+			},
 			// Non-reference JSDoc positions (param/typedef/template names, import() qualifier, @import)
 			// do NOT withhold autofix.
 			{
