@@ -11,10 +11,10 @@
   },
   "include": ["**/*"],
   "exclude": [
-    "rules/**",
+    "rules/**/*.test.ts",
     "config.ts",
     "rule-tester.ts",
     "rslint.config.mjs",
-    "testdata/**"
+    "testdata/no-lonely-if.config.mjs"
   ]
 }

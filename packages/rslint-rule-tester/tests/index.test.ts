@@ -16,9 +16,10 @@ const runner = rs.hoisted(() => ({
 
 const serviceMocks = rs.hoisted(() => ({
   lint: rs.fn<(request: LintOptions) => Promise<LintResponse>>(),
-  close: rs.fn<() => Promise<void>>(),
+  close: rs.fn<(instance?: unknown) => Promise<void>>(),
   nodeCtor: rs.fn(),
   serviceCtor: rs.fn(),
+  instances: [] as unknown[],
 }));
 const lint = serviceMocks.lint;
 
@@ -43,9 +44,10 @@ rs.mock('@rslint/core/service', () => ({
   RSLintService: class MockRSLintService {
     constructor(...args: readonly unknown[]) {
       serviceMocks.serviceCtor(...args);
+      serviceMocks.instances.push(this);
     }
     lint = serviceMocks.lint;
-    close = serviceMocks.close;
+    close = async (): Promise<void> => serviceMocks.close(this);
   },
 }));
 rs.mock('../src/fixture.ts', () => ({
@@ -60,6 +62,7 @@ describe('RuleTester.run', () => {
 
   beforeEach(() => {
     rs.clearAllMocks();
+    serviceMocks.instances.length = 0;
     serviceMocks.close.mockResolvedValue(undefined);
   });
 
@@ -330,5 +333,67 @@ describe('RuleTester.run', () => {
     await runner.afterAll.mock.calls[0][0]();
     expect(serviceMocks.serviceCtor).toHaveBeenCalledTimes(2);
     expect(serviceMocks.close).toHaveBeenCalledTimes(2);
+  });
+
+  test('preserves both IPC errors on concurrent failures without closing a replacement service', async () => {
+    let rejectFirst!: (error: Error) => void;
+    let rejectSecond!: (error: Error) => void;
+    const okResult: LintResponse = {
+      diagnostics: [],
+      errorCount: 0,
+      warningCount: 0,
+      fixableErrorCount: 0,
+      fixableWarningCount: 0,
+      fileCount: 1,
+      ruleCount: 1,
+    };
+    lint
+      .mockImplementationOnce(
+        async () =>
+          new Promise<LintResponse>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        async () =>
+          new Promise<LintResponse>((_resolve, reject) => {
+            rejectSecond = reject;
+          }),
+      )
+      .mockResolvedValue(okResult);
+
+    tester.run('no-process-exit', {
+      valid: ['first()', 'second()', 'third()', 'fourth()'],
+      invalid: [],
+    });
+    await runner.beforeAll.mock.calls[0][0]();
+
+    const firstRun = runner.test.mock.calls[0][1]();
+    const secondRun = runner.test.mock.calls[1][1]();
+    expect(serviceMocks.serviceCtor).toHaveBeenCalledTimes(1);
+
+    rejectFirst(new Error('ipc closed #1'));
+    await expect(firstRun).rejects.toThrow('ipc closed #1');
+
+    // A replacement service starts before the second in-flight call rejects.
+    await runner.test.mock.calls[2][1]();
+    expect(serviceMocks.serviceCtor).toHaveBeenCalledTimes(2);
+
+    rejectSecond(new Error('ipc closed #2'));
+    await expect(secondRun).rejects.toThrow('ipc closed #2');
+
+    // The replacement service must remain active for subsequent cases.
+    await runner.test.mock.calls[3][1]();
+    expect(serviceMocks.serviceCtor).toHaveBeenCalledTimes(2);
+    expect(
+      serviceMocks.close.mock.calls.every(
+        ([closedInstance]) => closedInstance === serviceMocks.instances[0],
+      ),
+    ).toBe(true);
+
+    await runner.afterAll.mock.calls[0][0]();
+    expect(serviceMocks.close).toHaveBeenLastCalledWith(
+      serviceMocks.instances[1],
+    );
   });
 });

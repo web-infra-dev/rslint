@@ -300,13 +300,14 @@ export class RuleTester {
       const config = path.resolve(cwd, './rslint.config.mjs');
       let service: RSLintService | undefined;
       const runLint = async (request: LintOptions): Promise<LintResponse> => {
-        service ??= new RSLintService(new NodeRslintService());
+        const active = (service ??= new RSLintService(new NodeRslintService()));
         try {
-          return await service.lint(request);
+          return await active.lint(request);
         } catch (error) {
-          const failed = service;
-          service = undefined;
-          await failed.close().catch(() => undefined);
+          if (service === active) {
+            service = undefined;
+          }
+          await active.close().catch(() => undefined);
           throw error;
         }
       };
