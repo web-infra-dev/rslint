@@ -52,6 +52,9 @@ func TestNoUselessUndefinedExtras(t *testing.T) {
 		return undefined;
 	},
 };`},
+		{FileName: "file.js", Code: "/** @returns {string | undefined} */\nexport const lookup = () => undefined;"},
+		{FileName: "file.js", Code: "/** @returns {undefined} */\nconst foo = () => undefined;"},
+		{FileName: "file.js", Code: "/** @returns {string | undefined} */\nexport function getValue() { return undefined; }"},
 		// cspell:disable-next-line
 		{FileName: "file.js", Code: `class Box { get value() { return u\u006edefined; } }`},
 		{FileName: "file.ts", Code: "class Box { get value(): string | undefined { return undefined; } }"},
@@ -245,20 +248,31 @@ func TestNoUselessUndefinedExtras(t *testing.T) {
 			Output: []string{"class Box { get [(() => { return; })()]() { return 1; } }"}, Errors: upstreamErrorAt(1, 34),
 		},
 		{
-			FileName: "file.js", Code: "/** @returns {string | undefined} */ function foo() { return undefined; }",
-			Output: []string{"/** @returns {string | undefined} */ function foo() { return; }"}, Errors: upstreamErrorAt(1, 62),
+			FileName: "file.js", Code: "/** @param {string | undefined} value */\nexport function read(value = undefined) {}",
+			Errors: upstreamErrorAt(2, 30),
 		},
 		{
-			FileName: "file.js", Code: "/** @returns {undefined} */ const foo = () => undefined;",
-			Output: []string{"/** @returns {undefined} */ const foo = () => {};"}, Errors: upstreamErrorAt(1, 47),
+			FileName: "file.js", Code: "const obj = {\n\tread:\n\t/** @param {string | undefined} value */\n\tfunction(value = undefined) {},\n};",
+			Errors: upstreamErrorAt(4, 19),
 		},
 		{
-			FileName: "file.js", Code: "/** @param {string} x */ function foo(x = undefined) {}",
-			Output: []string{"/** @param {string} x */ function foo(x) {}"}, Errors: upstreamErrorAt(1, 43),
+			FileName: "file.js", Code: "/** @param {{ a: number }} x */\nfunction foo({ a } = undefined) {}",
+			Errors: upstreamErrorAt(2, 22),
 		},
 		{
-			FileName: "file.js", Code: "/** @param {{ a: number }} x */ function foo({ a } = undefined) {}",
-			Output: []string{"/** @param {{ a: number }} x */ function foo({ a }) {}"}, Errors: upstreamErrorAt(1, 54),
+			FileName: "file.js", Code: "/** @param {string | undefined} [value] */\nexport function read(value = undefined) {}",
+			Output: []string{"/** @param {string | undefined} [value] */\nexport function read(value) {}"},
+			Errors: upstreamErrorAt(2, 30),
+		},
+		{
+			FileName: "file.js", Code: "/** @returns {undefined} */\nexport function getValue() { return undefined; }",
+			Output: []string{"/** @returns {undefined} */\nexport function getValue() { return; }"},
+			Errors: upstreamErrorAt(2, 37),
+		},
+		{
+			FileName: "file.js", Code: "/** @returns {void} */\nexport function getValue() { return undefined; }",
+			Output: []string{"/** @returns {void} */\nexport function getValue() { return; }"},
+			Errors: upstreamErrorAt(2, 37),
 		},
 		{
 			FileName: "file.js", Code: "function foo() { return ( // comment  \n\tundefined); }",

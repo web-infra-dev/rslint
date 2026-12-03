@@ -58,14 +58,14 @@ func reportInitializer(ctx rule.RuleContext, node, left, value *ast.Node, isType
 		start := utils.GetESTreeBindingIdentifierRange(source, left).End()
 		optionalAt := -1
 		if parameter := left.Parent; parameter != nil && ast.IsParameterDeclaration(parameter) && parameter.Name() == left {
-			annotation := utils.ESTreeType(parameter)
+			annotation := parameter.Type()
 			typed := isTypeScript || annotation != nil
 			if typed && ast.IsBindingPattern(left) {
 				// TypeScript rejects an optional binding pattern in an implementation.
 				return nil
 			}
 			if typed && parameter.QuestionToken() == nil && utils.IsFunctionLikeContainer(parameter.Parent) {
-				if annotation == nil || !canMakeParameterOptional(parameter) {
+				if annotation == nil || utils.IsJSDocSyntaxNode(annotation) || !canMakeParameterOptional(parameter) {
 					return nil
 				}
 				colon, ok := utils.TokenBeforePosition(source, utils.TrimNodeTextRange(source, annotation).Pos())

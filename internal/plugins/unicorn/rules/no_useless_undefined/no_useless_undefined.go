@@ -60,7 +60,7 @@ var NoUselessUndefinedRule = rule.Rule{
 				}
 			case ast.KindArrowFunction:
 				arrow := node.AsArrowFunction()
-				if undefined := estreeUndefined(arrow.Body); undefined != nil && utils.ESTreeType(node) == nil {
+				if undefined := estreeUndefined(arrow.Body); undefined != nil && arrow.Type == nil {
 					reportExpression(ctx, undefined, arrow.Body, " {}")
 				}
 			case ast.KindVariableDeclaration:
@@ -142,15 +142,18 @@ func estreeUndefined(node *ast.Node) *ast.Node {
 
 func checkReturnStatement(ctx rule.RuleContext, returnStmt, node, expression *ast.Node) {
 	if function := ast.GetContainingFunction(returnStmt); function != nil {
-		if annotation := utils.ESTreeType(function); annotation != nil {
+		annotation := function.Type()
+		if function.Kind == ast.KindGetAccessor && (annotation == nil || utils.IsJSDocSyntaxNode(annotation)) {
+			// A getter without an explicit TypeScript return type keeps `return undefined`
+			// to avoid conflicting with `getter-return`.
+			return
+		}
+		if annotation != nil {
 			annotation = ast.SkipTypeParentheses(annotation)
 			// An explicit union or other value type retains the explicit return.
 			if annotation.Kind != ast.KindUndefinedKeyword && annotation.Kind != ast.KindVoidKeyword {
 				return
 			}
-		} else if function.Kind == ast.KindGetAccessor {
-			// A getter must return a value, so `return;` conflicts with `getter-return`.
-			return
 		}
 	}
 	reportExpression(ctx, node, expression, "")
