@@ -721,6 +721,73 @@ func TestBraceExpand(t *testing.T) {
 		})
 	}
 }
+
+func TestCompilePart(t *testing.T) {
+	if _, ok := minimatch3.CompilePart("a/b", minimatch3.PartOptions{AllowDots: true, NoExt: true}); ok {
+		t.Fatal("CompilePart should reject segments containing '/'")
+	}
+	opts := minimatch3.PartOptions{NoCase: true, NoExt: true, AllowDots: true, AllowEmpty: true}
+	for _, tc := range []struct {
+		segment string
+		opts    minimatch3.PartOptions
+		name    string
+		want    bool
+	}{
+		{"*", opts, "", true},
+		{"*", opts, ".", true},
+		{"*", opts, "..", true},
+		{"*", opts, "\n", true},
+		{"*", minimatch3.PartOptions{NoCase: true, NoExt: true, AllowDots: true, AllowEmpty: false}, "", false},
+		{"*", minimatch3.PartOptions{NoCase: true, NoExt: true, AllowDots: true, AllowEmpty: false}, "a", true},
+		{"*", minimatch3.PartOptions{NoCase: true, NoExt: true, AllowDots: true, AllowEmpty: false}, "..", true},
+		{"??", opts, "..", true},
+		{"??", opts, "😀", true},
+		{"?", opts, "😀", false},
+		{"[!😀]", opts, "😀", false},
+		{"[!😀]", opts, "a", true},
+		{"[😀]", opts, "😀", false},
+		{"*.js", opts, "\n.js", true},
+		{"@scope", opts, "@SCOPE", true},
+		{`\#foo`, opts, "#FOO", true},
+		{`a\*b`, opts, "A*B", true},
+		{`a\*b`, opts, "axb", false},
+		{"", opts, "", true},
+		{"", opts, "a", false},
+		{"k", opts, "K", false},
+	} {
+		part, ok := minimatch3.CompilePart(tc.segment, tc.opts)
+		if !ok {
+			t.Fatalf("CompilePart(%q) failed unexpectedly", tc.segment)
+		}
+		if got := part.Match(tc.name); got != tc.want {
+			t.Errorf("CompilePart(%q).Match(%q) = %v, want %v", tc.segment, tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCompileLiteralPart(t *testing.T) {
+	for _, tc := range []struct {
+		literal string
+		noCase  bool
+		name    string
+		want    bool
+	}{
+		{"lib[1]", false, "lib[1]", true},
+		{"lib[1]", false, "lib1", false},
+		{"lib[1]", true, "LIB[1]", true},
+		{"lib[1]", true, "lib1", false},
+		{"中文 space[1]", true, "中文 SPACE[1]", true},
+		{"中文 space[1]", true, "中文 space1", false},
+		{"Ä[a]", true, "ä[A]", true},
+		{"k", true, "K", false},
+	} {
+		part := minimatch3.CompileLiteralPart(tc.literal, tc.noCase)
+		if got := part.Match(tc.name); got != tc.want {
+			t.Errorf("CompileLiteralPart(%q, %v).Match(%q) = %v, want %v", tc.literal, tc.noCase, tc.name, got, tc.want)
+		}
+	}
+}
+
 func BenchmarkMatch(b *testing.B) {
 	for _, test := range []struct{ name, pattern, path string }{
 		{"literal", "src/components/Button.tsx", "src/components/Button.tsx"},

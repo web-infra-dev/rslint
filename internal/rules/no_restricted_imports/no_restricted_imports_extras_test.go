@@ -1,9 +1,13 @@
 package no_restricted_imports
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -45,6 +49,11 @@ func TestNoRestrictedImportsExtras(t *testing.T) {
 
 			// --- A negation re-includes a directory that is not inside an excluded one ---
 			{Code: `import x from 'shared/lib';`, Options: groupOption("shared/*", "!shared/lib")},
+
+			// --- UTF-16 code-unit matching for character classes and '?' ---
+			{Code: `import x from 'pkg/😀';`, Options: groupOption("pkg/[!😀]")},
+			{Code: `import x from 'pkg/😀';`, Options: groupOption("pkg/[😀]")},
+			{Code: `import x from 'pkg/😀';`, Options: groupOption("pkg/?")},
 		},
 		[]rule_tester.InvalidTestCase{
 			// --- Trailing "/**" matches entries inside a directory ---
@@ -74,6 +83,93 @@ func TestNoRestrictedImportsExtras(t *testing.T) {
 			// --- A negation cannot re-include a path inside an excluded directory ---
 			{Code: `import x from 'foo/bar';`, Options: groupOption("foo", "!foo/bar"), Errors: patternsError},
 			{Code: `import x from 'shared/lib/x';`, Options: groupOption("shared/*/", "!shared/lib/**"), Errors: patternsError},
+
+			// --- UTF-16 code-unit matching for '?' ---
+			{Code: `import x from 'pkg/😀';`, Options: groupOption("pkg/??"), Errors: patternsError},
 		},
 	)
+}
+
+func TestEngineCachedByEnvironment(t *testing.T) {
+	raw, _, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(`import x from 'shared/lib/internal';`, "file.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := program.NewFromCompiler(raw)
+	env := &rule.RuleEnvironment{}
+	ctx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+	opts := groupOption("shared/lib/**")
+
+	first := NewEngineForContext(ctx, "no-restricted-imports", opts)
+	second := NewEngineForContext(ctx, "no-restricted-imports", opts)
+	if first != second {
+		t.Fatal("same environment and options should reuse compiled Engine")
+	}
+
+	otherRule := NewEngineForContext(ctx, "@typescript-eslint/no-restricted-imports", opts)
+	if otherRule == first {
+		t.Fatal("different rule names in the same environment must not collide")
+	}
+
+	otherEnvCtx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", &rule.RuleEnvironment{}))
+	if NewEngineForContext(otherEnvCtx, "no-restricted-imports", opts) == first {
+		t.Fatal("different environments must not share compiled Engine")
+	}
+}
+
+func BenchmarkNoRestrictedImportsInit10Patterns(b *testing.B) {
+	opts := patternsOption(
+		"shared/lib/**",
+		"!shared/lib/public",
+		"internal/*/",
+		"@app/api/*",
+		"!@app/api/enums",
+		"**/legacy/**",
+		"../private/*",
+		"*.internal.js",
+		"pkg/[!a]*/**",
+		"legacy-dir/",
+	)
+
+	b.Run("unbound_context", func(b *testing.B) {
+		ctx := rule.RuleContext{}
+		_ = NoRestrictedImportsRule.Run(ctx, opts)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			_ = NoRestrictedImportsRule.Run(ctx, opts)
+		}
+	})
+
+	b.Run("shared_environment", func(b *testing.B) {
+		raw, _, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(`import x from 'ok';`, "file.ts", "tsconfig.json")
+		if err != nil {
+			b.Fatal(err)
+		}
+		p := program.NewFromCompiler(raw)
+		env := &rule.RuleEnvironment{}
+		ctx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+		_ = NoRestrictedImportsRule.Run(ctx, opts)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			_ = NoRestrictedImportsRule.Run(ctx, opts)
+		}
+	})
+}
+
+func BenchmarkNoRestrictedImportsDeepPathMatch(b *testing.B) {
+	engine := NewEngine(patternsOption("d0"))
+	parts := make([]string, 64)
+	for i := range parts {
+		parts[i] = "d" + strconv.Itoa(i)
+	}
+	source := strings.Join(parts, "/")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !isRestrictedPattern(source, &engine.patterns[0]) {
+			b.Fatal("expected match")
+		}
+	}
 }

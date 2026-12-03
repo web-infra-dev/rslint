@@ -140,6 +140,117 @@ type patternPart struct {
 	source string
 	// ASCII literals under /i need neither a regexp nor UTF-16 allocation.
 	asciiNoCase bool
+	// Fast paths for bare `*` single-segment matchers with AllowDots && NoExt.
+	matchAny      bool
+	matchNonEmpty bool
+}
+
+// Part is a compiled matcher for a single slash-free path segment.
+// Unlike full-path Matcher, it performs no slash splitting and can allow
+// wildcards to match ".", "..", empty segments, or line-terminator prefixes
+// for callers such as gitignore that manage path structure themselves.
+type Part struct {
+	part patternPart
+}
+
+// PartOptions configures single-segment glob compilation.
+type PartOptions struct {
+	NoCase bool
+	NoExt  bool
+	// AllowDots lets wildcards match ".", "..", and dot-prefixed segments.
+	AllowDots bool
+	// AllowEmpty lets wildcards such as "*" match an empty segment and lets
+	// patterns match segments starting with a line terminator.
+	AllowEmpty bool
+}
+
+// CompilePart compiles one slash-free path segment into an immutable Part.
+// It returns false when segment contains "/" or cannot be translated.
+func CompilePart(segment string, options PartOptions) (Part, bool) {
+	if overMaxPatternLength(segment) || strings.ContainsRune(segment, '/') {
+		return Part{}, false
+	}
+	if segment == "" {
+		return Part{}, true
+	}
+	if options.AllowDots && options.NoExt && isAllStars(segment) {
+		if options.AllowEmpty {
+			return Part{part: patternPart{matchAny: true}}, true
+		}
+		return Part{part: patternPart{matchNonEmpty: true}}, true
+	}
+	m := Matcher{
+		options: Options{
+			Dot:        options.AllowDots,
+			NoCase:     options.NoCase,
+			NoExt:      options.NoExt,
+			NoGlobStar: true,
+			NoBrace:    true,
+			NoNegate:   true,
+			NoComment:  true,
+		},
+	}
+	part, ok := m.parsePartWithOptions(segment, options.AllowDots, options.AllowEmpty)
+	if !ok {
+		return Part{}, false
+	}
+	return Part{part: part}, true
+}
+
+// CompileLiteralPart compiles one exact path segment with no glob syntax,
+// applying minimatch's JavaScript non-Unicode case folding when noCase is true.
+func CompileLiteralPart(literal string, noCase bool) Part {
+	if !noCase {
+		return Part{part: patternPart{literal: ecmascript.CombineSurrogatePairs(literal)}}
+	}
+	if isPureASCII(literal) {
+		return Part{part: patternPart{literal: literal, asciiNoCase: true}}
+	}
+	var escaped strings.Builder
+	escaped.Grow(len(literal) + 8)
+	for i := range len(literal) {
+		switch literal[i] {
+		case '*', '?', '[', ']', '\\':
+			escaped.WriteByte('\\')
+		}
+		escaped.WriteByte(literal[i])
+	}
+	part, ok := CompilePart(escaped.String(), PartOptions{
+		NoCase:     true,
+		NoExt:      true,
+		AllowDots:  true,
+		AllowEmpty: true,
+	})
+	if !ok {
+		return Part{part: patternPart{re: neverMatches}}
+	}
+	return part
+}
+
+// Match reports whether one slash-free path segment matches p.
+func (p Part) Match(name string) bool {
+	return p.part.match(name)
+}
+
+func isAllStars(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] != '*' {
+			return false
+		}
+	}
+	return true
+}
+
+func isPureASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // Matcher is a compiled pattern, ready to match any number of paths.
@@ -301,23 +412,45 @@ func (m *Matcher) parsePart(pattern string) (patternPart, bool) {
 		}
 		pattern = "*"
 	}
+	return m.parsePartWithOptions(pattern, false, false)
+}
+
+func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpty bool) (patternPart, bool) {
 	if pattern == "" {
 		return patternPart{}, true
 	}
-	if m.options.NoCase && !strings.ContainsAny(pattern, "*?[]\\!+@()\r\n") &&
-		strings.IndexFunc(pattern, func(r rune) bool { return r >= 0x80 }) < 0 {
-		return patternPart{literal: pattern, asciiNoCase: true}, true
+	literalCheckChars := "*?[]\\!+@()\r\n"
+	if m.options.NoExt {
+		if allowEmpty {
+			literalCheckChars = "*?[]\\"
+		} else {
+			literalCheckChars = "*?[]\\\r\n"
+		}
+	}
+	if !strings.ContainsAny(pattern, literalCheckChars) {
+		if !m.options.NoCase {
+			return patternPart{literal: ecmascript.CombineSurrogatePairs(pattern)}, true
+		}
+		if isPureASCII(pattern) {
+			return patternPart{literal: pattern, asciiNoCase: true}, true
+		}
 	}
 
-	source, hasMagic, ok := m.parseSource(pattern, false)
+	source, hasWildcard, ok := m.parseSource(pattern, false, allowDots, allowEmpty)
 	if !ok {
 		return patternPart{}, false
 	}
 
 	// Skip the regexp for non-magical patterns, unescaping the pattern so it
 	// compares exactly against a name.
-	if !hasMagic {
-		return patternPart{literal: ecmascript.CombineSurrogatePairs(globUnescape(pattern))}, true
+	if !hasWildcard {
+		unescaped := ecmascript.CombineSurrogatePairs(globUnescape(pattern))
+		if !m.options.NoCase {
+			return patternPart{literal: unescaped}, true
+		}
+		if isPureASCII(unescaped) && (allowEmpty || !strings.ContainsAny(unescaped, "\r\n")) {
+			return patternPart{literal: unescaped, asciiNoCase: true}, true
+		}
 	}
 
 	re, err := regexp2.Compile("^"+endAnchors(source)+`\z`, regexp2.None)
@@ -380,18 +513,19 @@ type patternListItem struct {
 
 // parseSource translates one path part into regexp source. isSub marks the
 // re-walk of a would-be character class, whose result is spliced into the
-// caller's source rather than compiled on its own. The third result is false
-// when the part cannot be translated at all, which drops the whole expansion.
-func (m *Matcher) parseSource(pattern string, isSub bool) (string, bool, bool) {
+// caller's source rather than compiled on its own. The second result reports
+// whether any glob wildcard syntax was present; the third is false when the
+// part cannot be translated at all, which drops the whole expansion.
+func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowEmpty bool) (string, bool, bool) {
 	if overMaxPatternLength(pattern) {
 		return "", false, false
 	}
 	if pattern == "" {
-		return "", m.options.NoCase, true
+		return "", false, true
 	}
 
 	re := ""
-	hasMagic := m.options.NoCase
+	hasMagic := false
 	escaping := false
 	patternListStack := []patternListItem{}
 	negativeLists := []patternListItem{}
@@ -401,10 +535,11 @@ func (m *Matcher) parseSource(pattern string, isSub bool) (string, bool, bool) {
 	classStart := -1
 
 	// `.` and `..` never match anything that doesn't start with a period, even
-	// when Dot is set.
+	// when Dot is set, unless allowDots explicitly opts out for another glob
+	// dialect (such as Git ignore).
 	patternStart := ""
 	switch {
-	case pattern[0] == '.':
+	case allowDots || pattern[0] == '.':
 		patternStart = ""
 	case m.options.Dot:
 		patternStart = `(?!(?:^|/)\.{1,2}(?:$|/))`
@@ -561,7 +696,7 @@ func (m *Matcher) parseSource(pattern string, isSub bool) (string, bool, bool) {
 			// which accepts and rejects a different set of classes.
 			if !isValidJSClass(pattern[classStart : i+1]) {
 				class := pattern[classStart+1 : i]
-				source, sourceMagic, _ := m.parseSource(class, true)
+				source, sourceMagic, _ := m.parseSource(class, true, allowDots, allowEmpty)
 				re = re[:reClassStart] + `\[` + source + `\]`
 				hasMagic = hasMagic || sourceMagic
 				inClass = false
@@ -613,7 +748,7 @@ func (m *Matcher) parseSource(pattern string, isSub bool) (string, bool, bool) {
 	// equivalent to `\[abc`.
 	if inClass {
 		class := pattern[classStart+1:]
-		source, sourceMagic, _ := m.parseSource(class, true)
+		source, sourceMagic, _ := m.parseSource(class, true, allowDots, allowEmpty)
 		re = re[:reClassStart] + `\[` + source
 		hasMagic = hasMagic || sourceMagic
 	}
@@ -685,11 +820,11 @@ func (m *Matcher) parseSource(pattern string, isSub bool) (string, bool, bool) {
 
 	// A non-empty source has to be kept from matching an empty path part, so
 	// that `a/*` does not match `a/`.
-	if re != "" && hasMagic {
+	if !allowEmpty && re != "" && (hasMagic || m.options.NoCase) {
 		re = "(?=" + nonTerminator + ")" + re
 	}
 
-	if addPatternStart {
+	if addPatternStart && patternStart != "" {
 		re = patternStart + re
 	}
 
@@ -1007,6 +1142,12 @@ func (m *Matcher) matchOneFrom(file []string, row []patternPart, fi int, pi int,
 }
 
 func (p patternPart) match(name string) bool {
+	if p.matchAny {
+		return true
+	}
+	if p.matchNonEmpty {
+		return name != ""
+	}
 	if p.asciiNoCase {
 		if name == p.literal {
 			return true

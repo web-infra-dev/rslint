@@ -76,6 +76,10 @@ The rule accepts either an array of strings/objects or an object with `paths` an
 - `allowImportNamePattern`: Regex pattern for allowed import names
 - `allowTypeImports`: Allow type-only imports (TypeScript)
 
+## Differences from upstream
+
+- `patterns[].group` uses rslint's shared Git ignore matcher (`internal/utils/gitignore` over `minimatch3`) with UTF-16 code-unit semantics and JavaScript case folding. Backslash escapes and `[!...]` / `[^...]` character-class negations retain their Git glob meaning rather than reproducing `ignore` 5's accidental regexp escape/class quirks (for example, `pkg/[!a]` matches `pkg/b` and excludes `pkg/a`, whereas `ignore` 5 matches `pkg/!` and `pkg/a`). Malformed patterns match nothing instead of throwing.
+
 ## Original Documentation
 
 - [ESLint: no-restricted-imports](https://eslint.org/docs/latest/rules/no-restricted-imports)

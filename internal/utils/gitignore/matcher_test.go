@@ -169,3 +169,207 @@ func TestMatcherScopedText(t *testing.T) {
 		}
 	}
 }
+
+func TestMatcherAllowRelativePaths(t *testing.T) {
+	cases := []struct {
+		name      string
+		patterns  []string
+		sensitive bool
+		ignored   []string
+		kept      []string
+	}{
+		{
+			name:     "trailing globstar excludes directory itself",
+			patterns: []string{"shared/lib/**"},
+			ignored:  []string{"shared/lib/internal", "shared/lib/a/b", "shared/lib//"},
+			kept:     []string{"shared/lib", "shared/lib/"},
+		},
+		{
+			name:     "trailing globstar with slash matches directory and contents",
+			patterns: []string{"shared/lib/**/"},
+			ignored:  []string{"shared/lib/", "shared/lib/x", "shared/lib/a/b"},
+			kept:     []string{"shared/lib"},
+		},
+		{
+			name:     "wildcard and repeated globstar with trailing slash",
+			patterns: []string{"shared/lib*/**/"},
+			ignored:  []string{"shared/lib/internal", "shared/lib-extra/a"},
+			kept:     []string{"shared/lib"},
+		},
+		{
+			name:     "consecutive globstar segments with trailing slash",
+			patterns: []string{"shared/**/**/"},
+			ignored:  []string{"shared/", "shared/lib", "shared/a/b"},
+			kept:     []string{"shared"},
+		},
+		{
+			name:     "globstar only and directory-only globstar",
+			patterns: []string{"**/"},
+			ignored:  []string{"/", "/index.js", "foo/", "a/b"},
+			kept:     []string{"foo"},
+		},
+		{
+			name:     "bare globstar matches root and relative paths",
+			patterns: []string{"**"},
+			ignored:  []string{"/", "foo", "../foo", "./foo", ".", ".."},
+		},
+		{
+			name:     "rooted star requires non-empty segment",
+			patterns: []string{"/*"},
+			ignored:  []string{"a", "a/b", "..", "."},
+			kept:     []string{"/", "/a"},
+		},
+		{
+			name:     "repeated separators preserved",
+			patterns: []string{"shared/lib/*"},
+			ignored:  []string{"shared/lib/x"},
+			kept:     []string{"shared/lib/", "shared/lib//"},
+		},
+		{
+			name:     "relative patterns and paths",
+			patterns: []string{"../foo", "**/my/relative-module"},
+			ignored:  []string{"../foo", "../foo/bar", "../../my/relative-module", "./my/relative-module"},
+			kept:     []string{"foo", "a/../foo"},
+		},
+		{
+			name:     "unanchored matches absolute import path",
+			patterns: []string{"foo"},
+			ignored:  []string{"foo", "/foo", "../foo", "./foo"},
+			kept:     []string{"bar"},
+		},
+		{
+			name:     "directory-only negation cannot reopen excluded parent",
+			patterns: []string{"shared/*/", "!shared/lib/**"},
+			ignored:  []string{"shared/lib/", "shared/lib/x"},
+			kept:     []string{"shared/lib"},
+		},
+		{
+			name:     "negation cannot reopen child of excluded directory",
+			patterns: []string{"foo", "!foo/bar"},
+			ignored:  []string{"foo", "foo/bar"},
+		},
+		{
+			name:     "negation re-includes directory itself",
+			patterns: []string{"shared/*", "!shared/lib"},
+			ignored:  []string{"shared/ui"},
+			kept:     []string{"shared/lib", "shared/lib/x"},
+		},
+		{
+			name:     "UTF-16 character classes and question marks",
+			patterns: []string{"pkg/[!😀]", "pkg/??"},
+			ignored:  []string{"pkg/a", "pkg/!", "pkg/ab", "pkg/😀"},
+			kept:     []string{"pkg/a😀"},
+		},
+		{
+			name:     "negated UTF-16 class does not match astral rune",
+			patterns: []string{"pkg/[!😀]"},
+			ignored:  []string{"pkg/a", "pkg/!"},
+			kept:     []string{"pkg/😀"},
+		},
+		{
+			name:     "odd trailing backslashes are ignored",
+			patterns: []string{`a\`, `a\\\`, `a\\`},
+			ignored:  []string{`a\`},
+			kept:     []string{`a`, `a\\`, `a\\\`},
+		},
+		{
+			name:      "case sensitivity respected",
+			patterns:  []string{"Shared/Lib/"},
+			sensitive: true,
+			ignored:   []string{"Shared/Lib/x"},
+			kept:      []string{"shared/lib/x", "SHARED/LIB/"},
+		},
+		{
+			name:     "deep paths over stack buffer and repeated globstar segments",
+			patterns: []string{"d0/**/d30/**/d70"},
+			ignored:  []string{deepPath(71)},
+			kept:     []string{deepPath(70)},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			matcher := NewMatcherWithOptions(tc.patterns, Options{
+				CaseSensitive:      tc.sensitive,
+				AllowRelativePaths: true,
+			})
+			for _, path := range tc.ignored {
+				if !matcher.Match(path) {
+					t.Errorf("Match(%q) = false, want true", path)
+				}
+			}
+			for _, path := range tc.kept {
+				if matcher.Match(path) {
+					t.Errorf("Match(%q) = true, want false", path)
+				}
+			}
+		})
+	}
+}
+
+func TestMatcherCacheConcurrentAndBounded(t *testing.T) {
+	// Exercise cache eviction beyond capacity and concurrent lookups under -race.
+	patterns := make([]string, compiledPatternCacheCapacity+32)
+	for i := range patterns {
+		patterns[i] = "pkg-" + string(rune('a'+i%26)) + "/" + strings.Repeat("x", i%7+1) + "/**"
+	}
+	done := make(chan struct{})
+	for range 8 {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			m := NewMatcherWithOptions(patterns, Options{AllowRelativePaths: true})
+			if !m.Match("pkg-a/x/internal") || m.Match("pkg-a/x") {
+				t.Errorf("unexpected match result during concurrent cache access")
+			}
+		}()
+	}
+	for range 8 {
+		<-done
+	}
+}
+
+func deepPath(segments int) string {
+	parts := make([]string, segments)
+	for i := range segments {
+		parts[i] = "d" + string(rune('0'+i/10)) + string(rune('0'+i%10))
+		if i < 10 {
+			parts[i] = "d" + string(rune('0'+i))
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+func BenchmarkMatcherDeepPathFirstDirHit(b *testing.B) {
+	matcher := NewMatcherWithOptions([]string{"d0"}, Options{AllowRelativePaths: true})
+	path := deepPath(64)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !matcher.Match(path) {
+			b.Fatal("expected match")
+		}
+	}
+}
+
+func BenchmarkMatcherNew10Patterns(b *testing.B) {
+	patterns := []string{
+		"shared/lib/**",
+		"!shared/lib/public",
+		"internal/*/",
+		"@app/api/*",
+		"!@app/api/enums",
+		"**/legacy/**",
+		"../private/*",
+		"*.internal.js",
+		"pkg/[!a]*/**",
+		"legacy-dir/",
+	}
+	opts := Options{AllowRelativePaths: true}
+	// Warm once as subsequent files in a lint run see cached compiled patterns.
+	_ = NewMatcherWithOptions(patterns, opts)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = NewMatcherWithOptions(patterns, opts)
+	}
+}

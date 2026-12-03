@@ -159,11 +159,13 @@ Rule-facing string and matching helpers belong under `internal/utils/`:
 `ecmascript/regexp` owns RegExp rewriting, capture numbering and replacement
 substitutions, and `minimatch3` owns the pinned glob grammar and path matching.
 `gitignore` shares pure pattern parsing: `ParseText` preserves the configuration
-collector's existing glob projection, while `NewMatcher` and
-`NewMatcherFromText` adapt explicit pattern lists and ignore-file text to the
-JavaScript matching engine. Explicit matching keeps array entries intact,
-including embedded newlines; configuration collection retains its existing Git
-character-class and case behavior. No matcher discovers files or imports config.
+collector's existing glob projection, while `NewMatcher`, `NewMatcherWithOptions`,
+and `NewMatcherFromText` adapt explicit pattern lists and ignore-file text to
+`minimatch3`'s segment matcher, with a process-wide bounded cache for compiled
+patterns. Explicit matching keeps array entries intact, including embedded
+newlines, and supports relative/arbitrary module paths when opted in;
+configuration collection retains its existing Git character-class and case
+behavior. No matcher discovers files or imports config.
 RegExp compilation reuses a process-wide, bounded cache keyed by the exact
 source and flags. The regexp package owns rewriting, validation and backend
 reuse; rule definitions and per-file initialization do not participate in the
