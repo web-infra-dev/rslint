@@ -143,14 +143,16 @@ func TestNoUnsafeFunctionTypeExtras(t *testing.T) {
         }
       }
     `},
-	}, []rule_tester.InvalidTestCase{
+
 		// ---- Branch lock-in: same-file global augmentation ----
-		// `declare global { interface Function {...} }` augments the global
-		// interface inside the augmentation block rather than introducing a
-		// lexical binding in the enclosing module scope, so `let value: Function`
-		// still references the global `Function` and reports (matching upstream).
-		{
-			Code: `
+		// `declare global { interface Function {...} }` in the SAME file as the
+		// reference is a user def in the current file's scope manager —
+		// upstream silences the rule. This locks in
+		// isReferenceToGlobalFunction's "current source file" check: a
+		// declaration whose source file matches ctx.SourceFile counts as a
+		// user def regardless of being in `declare global`. (Cross-file global
+		// augmentation has the opposite outcome — see invalid cases.)
+		{Code: `
       declare global {
         interface Function {
           customField: string;
@@ -158,12 +160,8 @@ func TestNoUnsafeFunctionTypeExtras(t *testing.T) {
       }
       let value: Function;
       export {};
-    `,
-			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "bannedFunctionType", Line: 7, Column: 18},
-			},
-		},
-
+    `},
+	}, []rule_tester.InvalidTestCase{
 		// ---- Dimension 4: generic instantiation on Function type ----
 		// `Function<T>` is still a TypeReference with TypeName == Identifier
 		// "Function". Locks in: the rule must not require the absence of

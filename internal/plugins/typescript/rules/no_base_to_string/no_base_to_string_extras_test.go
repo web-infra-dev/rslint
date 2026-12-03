@@ -3,8 +3,12 @@ package no_base_to_string
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 )
 
 // These regressions pin messages, UTF-16 ranges, optional-chain boundaries, and
@@ -91,4 +95,55 @@ func TestNoBaseToStringOptionsSchema(t *testing.T) {
 	if err := NoBaseToStringRule.Schema.Validate([]any{map[string]any{"unknownOption": true}}); err == nil {
 		t.Fatal("unknown options must be rejected")
 	}
+}
+
+func TestNoBaseToStringCrossFileNamespaceString(t *testing.T) {
+	// A custom `String` function exported from a sibling namespace block in
+	// another script file is not the built-in `String` constructor.
+	archive, err := txtarfs.Parse("cross-file-namespace", []byte(`-- tsconfig.json --
+{
+  "compilerOptions": {
+    "strict": true,
+    "moduleDetection": "legacy",
+    "lib": ["es2015", "es2017", "esnext"]
+  },
+  "include": ["model.ts", "use.ts"]
+}
+-- model.ts --
+namespace Codec {
+  export function String(_value: object) {
+    return 'encoded';
+  }
+}
+-- use.ts --
+namespace Codec {
+  type String = string;
+  export const text: String = String({});
+}
+`))
+	if err != nil {
+		t.Fatalf("parse fixture archive: %v", err)
+	}
+	root := rule_tester.Root{
+		Dir: tspath.NormalizePath(archive.Materialize(t, "")),
+		FS:  bundled.WrapFS(osvfs.FS()),
+	}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &NoBaseToStringRule,
+		[]rule_tester.ValidTestCase{
+			{
+				FileName: "use.ts",
+				Code: `namespace Codec {
+  type String = string;
+  export const text: String = String({});
+}`,
+			},
+			{
+				FileName: "use.ts",
+				Code: `namespace Codec {
+  export const text = String({});
+}`,
+			},
+		},
+		nil,
+	)
 }

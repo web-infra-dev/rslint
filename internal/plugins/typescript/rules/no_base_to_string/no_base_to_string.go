@@ -323,11 +323,16 @@ func (c *baseToStringChecker) isSymbolToPrimitiveMethod(node *ast.Node) bool {
 
 func (c *baseToStringChecker) isBuiltInStringCall(callExpr *ast.CallExpression) bool {
 	callee := ast.SkipParentheses(callExpr.Expression)
-	return ast.IsIdentifier(callee) &&
-		callee.Text() == "String" &&
-		callExpr.Arguments != nil &&
-		len(callExpr.Arguments.Nodes) > 0 &&
-		typescriptutil.IsReferenceToGlobalIdentifier(c.ctx, callee)
+	if !ast.IsIdentifier(callee) || callee.Text() != "String" || callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) == 0 {
+		return false
+	}
+	// A script's local String declaration can merge with the lib symbol.
+	// Check the file's lexical value binding before consulting its inferred type.
+	if c.ctx.Refs.ResolveInFile(callee) != nil {
+		return false
+	}
+	tt := c.ctx.TypeChecker.GetTypeAtLocation(callee)
+	return utils.IsBuiltinSymbolLike(c.ctx.Program(), c.ctx.TypeChecker, tt, "String", "StringConstructor")
 }
 
 var NoBaseToStringRule = rule.CreateRule(rule.Rule{

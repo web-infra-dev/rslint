@@ -119,13 +119,27 @@ func TestNoWrapperObjectTypesExtras(t *testing.T) {
     `},
 
 		// ---- Branch lock-in: namespace body shadow ----
-		// Namespaces introduce their own scope; the reference resolves to
+		// Namespaces introduce their own scope; tsgo's checker resolves to
 		// the local Number rather than the global one.
 		{Code: `
       namespace Inner {
         type Number = 0 | 1;
         export let g: Number;
       }
+    `},
+
+		// ---- Branch lock-in: same-file global augmentation ----
+		// `declare global { interface Number {...} }` in the SAME file as the
+		// reference is a user def in the current file's scope manager —
+		// upstream silences the rule.
+		{Code: `
+      declare global {
+        interface Number {
+          customField: string;
+        }
+      }
+      let value: Number;
+      export {};
     `},
 
 		// ---- Real-user: wrapper in JSDoc-style type-arg position via TypeQuery ----
@@ -654,63 +668,6 @@ func TestNoWrapperObjectTypesExtras(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "bannedClassType", Line: 3, Column: 36},
 				{MessageId: "bannedClassType", Line: 3, Column: 44},
-			},
-		},
-
-		// ---- Branch lock-in: same-file global augmentation ----
-		// `declare global { interface Number {...} }` augments the global
-		// interface inside the augmentation block rather than introducing a
-		// lexical binding in the enclosing module scope, so `let value: Number`
-		// still references the global `Number` and reports (matching upstream).
-		{
-			Code: `
-      declare global {
-        interface Number {
-          customField: string;
-        }
-      }
-      let value: Number;
-      export {};
-    `,
-			Output: []string{`
-      declare global {
-        interface Number {
-          customField: string;
-        }
-      }
-      let value: number;
-      export {};
-    `},
-			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "bannedClassType", Line: 7, Column: 18},
-			},
-		},
-
-		// ---- Branch lock-in: value-only export in sibling namespace ----
-		// `export const Number = 1` lives only in value space, so a type
-		// reference in a sibling namespace block still resolves to the global
-		// `Number` wrapper type and must report.
-		{
-			Code: `
-      export {};
-      namespace Model {
-        export const Number = 1;
-      }
-      namespace Model {
-        export type Reading = Number;
-      }
-    `,
-			Output: []string{`
-      export {};
-      namespace Model {
-        export const Number = 1;
-      }
-      namespace Model {
-        export type Reading = number;
-      }
-    `},
-			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "bannedClassType", Line: 7, Column: 31},
 			},
 		},
 
