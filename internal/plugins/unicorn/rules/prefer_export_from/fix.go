@@ -27,13 +27,28 @@ func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.Ex
 			return nil
 		}
 	}
+	// Removing a JSDoc-typed `export default` drops its `@type` / `@satisfies`
+	// annotation (or re-attaches it to a following statement) and can leave an
+	// import referenced only by that tag unused (`TS6133`).
+	if exportStmt.Kind == ast.KindExportAssignment {
+		if ea := exportStmt.AsExportAssignment(); ea != nil &&
+			(ea.Type != nil || utils.IsJSDocTypeCastWrapper(ea.Expression)) {
+			return nil
+		}
+	}
 	// Preserve local bindings still referenced by JavaScript JSDoc comments:
-	// an `export const alias = Foo` rewrite always removes local `alias`, while
-	// an import rewrite can keep the import declaration in place.
+	// - Rewriting `export const alias = Foo` always removes local `alias`.
+	// - Keeping an import while switching to `export ... from` is only safe
+	//   when a surviving tsgo-checked reparsed JSDoc reference (outside the
+	//   removed export statement) still marks the import as read under
+	//   `noUnusedLocals`; otherwise keeping the import introduces `TS6133`.
 	if match.node.Kind == ast.KindVariableStatement && jsdocRefs.Has(match.name) {
 		return nil
 	}
 	if match.removeImport && jsdocRefs.Has(match.imported.ID) {
+		if !jsdocRefs.HasCheckedOutside(match.imported.ID, exportStmt) {
+			return nil
+		}
 		match.removeImport = false
 	}
 

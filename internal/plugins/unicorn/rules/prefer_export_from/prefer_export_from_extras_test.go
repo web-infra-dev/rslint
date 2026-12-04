@@ -1,11 +1,13 @@
 package prefer_export_from_test
 
 import (
+	"context"
 	"reflect"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_export_from"
@@ -247,41 +249,91 @@ export {other} from './setup.js';`},
 				Errors:   []rule_tester.InvalidTestCaseError{reexportError("Foo", 4, 9, 4, 12)},
 			},
 			{
-				// Unattached @extends type arguments and {@link} / @see keep the import in place.
+				// Unattached @extends, {@link}, and bare @see are not guaranteed to count as reads
+				// under tsgo's `noUnusedLocals`: keep the local export (diagnostic only, no autofix).
 				Code:     "import {Foo, Arg} from 'm';\n/** @extends {Foo<Arg>} */\nexport class Sub extends (Foo) {}\nexport {Arg};",
 				FileName: "case.js",
-				Output:   []string{"import {Foo, Arg} from 'm';\n/** @extends {Foo<Arg>} */\nexport class Sub extends (Foo) {}\n\nexport {Arg} from 'm';"},
 				Errors:   []rule_tester.InvalidTestCaseError{reexportError("Arg", 4, 9, 4, 12)},
 			},
 			{
 				Code:     "import {Foo} from 'm';\n/** See {@link Foo} */\nexport const x = 1;\nexport {Foo};",
 				FileName: "case.js",
-				Output:   []string{"import {Foo} from 'm';\n/** See {@link Foo} */\nexport const x = 1;\n\nexport {Foo} from 'm';"},
 				Errors:   []rule_tester.InvalidTestCaseError{reexportError("Foo", 4, 9, 4, 12)},
 			},
 			{
 				Code:     "import {Foo} from 'm';\n/** @see Foo */\nexport const x = 1;\nexport {Foo};",
 				FileName: "case.js",
-				Output:   []string{"import {Foo} from 'm';\n/** @see Foo */\nexport const x = 1;\n\nexport {Foo} from 'm';"},
 				Errors:   []rule_tester.InvalidTestCaseError{reexportError("Foo", 4, 9, 4, 12)},
 			},
 			{
-				// Leading @type / @satisfies on export default stays behind after removing export default, so keep referenced imports.
+				// When a surviving tsgo-checked reparsed JSDoc tag also references Foo, keeping the import is safe under `noUnusedLocals`.
+				Code:     "import {Foo} from 'm';\n/** @see Foo */\nexport const version = 1;\n/** @type {typeof Foo} */\nexport let current;\nexport {Foo};",
+				FileName: "case.js",
+				Output:   []string{"import {Foo} from 'm';\n/** @see Foo */\nexport const version = 1;\n/** @type {typeof Foo} */\nexport let current;\n\nexport {Foo} from 'm';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("Foo", 6, 9, 6, 12)},
+			},
+			{
+				// Runtime usage already keeps the import read, so bare @see does not block rewriting the export.
+				Code:     "import {Foo} from 'm';\n/** @see Foo */\nexport const version = 1;\nuse(Foo);\nexport {Foo};",
+				FileName: "case.js",
+				Output:   []string{"import {Foo} from 'm';\n/** @see Foo */\nexport const version = 1;\nuse(Foo);\n\nexport {Foo} from 'm';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("Foo", 5, 9, 5, 12)},
+			},
+			{
+				// Attached @extends type argument IS reparsed and checked by tsgo, so keeping the import is safe under `noUnusedLocals`.
+				Code:     "import {Foo, Arg} from 'm';\n/** @extends {Foo<Arg>} */\nexport class Sub extends Foo {}\nexport {Arg};",
+				FileName: "case.js",
+				Output:   []string{"import {Foo, Arg} from 'm';\n/** @extends {Foo<Arg>} */\nexport class Sub extends Foo {}\n\nexport {Arg} from 'm';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("Arg", 4, 9, 4, 12)},
+			},
+			{
+				// Bare @see on one specifier withholds only that specifier's fix; sibling specifiers still autofix.
+				Code:     "import {Foo, Other} from 'm';\n/** @see Foo */\nexport const version = 1;\nexport {Foo, Other};",
+				FileName: "case.js",
+				Output:   []string{"import {Foo, } from 'm';\n/** @see Foo */\nexport const version = 1;\nexport {Foo, };\nexport {Other} from 'm';"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					reexportError("Foo", 4, 9, 4, 12),
+					reexportError("Other", 4, 14, 4, 19),
+				},
+			},
+			{
+				// Leading @type / @satisfies on `export default` is reparsed onto ExportAssignment: removing it drops the annotation and can cause TS6133.
+				Code:     "import {Foo} from 'm';\n/** @type {typeof Foo} */\nexport default Foo;",
+				FileName: "case.js",
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("default", 3, 1, 3, 20)},
+			},
+			{
 				Code:     "import {Foo} from 'm';\n/** @type {Foo} */\nexport default Foo;",
 				FileName: "case.js",
-				Output:   []string{"import {Foo} from 'm';\n/** @type {Foo} */\n\nexport {Foo as default} from 'm';"},
 				Errors:   []rule_tester.InvalidTestCaseError{reexportError("default", 3, 1, 3, 20)},
 			},
 			{
 				Code:     "import {Foo} from 'm';\n/** @satisfies {Foo} */\nexport default Foo;",
 				FileName: "case.js",
-				Output:   []string{"import {Foo} from 'm';\n/** @satisfies {Foo} */\n\nexport {Foo as default} from 'm';"},
 				Errors:   []rule_tester.InvalidTestCaseError{reexportError("default", 3, 1, 3, 20)},
 			},
 			{
 				Code:     "import {Foo} from 'm';\n/** @satisfies {any} */\nexport default Foo;",
 				FileName: "case.js",
-				Output:   []string{"\n/** @satisfies {any} */\n\nexport {Foo as default} from 'm';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("default", 3, 1, 3, 20)},
+			},
+			{
+				Code:     "import {Foo} from 'm';\n/** @type {number} */\nexport default Foo;",
+				FileName: "case.js",
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("default", 3, 1, 3, 20)},
+			},
+			{
+				// Plain prose JSDoc on `export default` has no reparsed type/satisfies annotation and still autofixes.
+				Code:     "import {Foo} from 'm';\n/** Default export docs. */\nexport default Foo;",
+				FileName: "case.js",
+				Output:   []string{"\n/** Default export docs. */\n\nexport {Foo as default} from 'm';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("default", 3, 1, 3, 20)},
+			},
+			{
+				// Standalone @typedef before `export default` lives in SourceFile.Statements (survives removing `export default`), keeping the import safely.
+				Code:     "import {Foo} from 'm';\n/** @typedef {Foo} Alias */\nexport default Foo;",
+				FileName: "case.js",
+				Output:   []string{"import {Foo} from 'm';\n/** @typedef {Foo} Alias */\n\nexport {Foo as default} from 'm';"},
 				Errors:   []rule_tester.InvalidTestCaseError{reexportError("default", 3, 1, 3, 20)},
 			},
 		})
@@ -371,6 +423,131 @@ func TestPreferExportFromEditDemand(t *testing.T) {
 				} else if !reflect.DeepEqual(diagnostic, baseline) {
 					t.Fatalf("demand %d changed the diagnostic", demand)
 				}
+			}
+		})
+	}
+}
+
+func TestPreferExportFromJSDocNoUnusedLocals(t *testing.T) {
+	const tsconfig = `{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noUnusedLocals": true,
+    "strict": true,
+    "target": "es2022",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "noLib": true
+  },
+  "include": ["**/*.js"]
+}`
+	const modelCode = "export class Model {}\nexport class Other {}\n"
+
+	for _, tc := range []struct {
+		name      string
+		code      string
+		wantFixed bool
+	}{
+		{
+			name:      "bare @see withholds autofix without introducing TS6133",
+			code:      "import { Model } from './model.js';\n/** @see Model */\nexport const version = 1;\nexport { Model };\n",
+			wantFixed: false,
+		},
+		{
+			name:      "@type on export default withholds autofix without introducing TS6133",
+			code:      "import { Model } from './model.js';\n/** @type {typeof Model} */\nexport default Model;\n",
+			wantFixed: false,
+		},
+		{
+			name:      "@satisfies on export default withholds autofix without introducing TS6133",
+			code:      "import { Model } from './model.js';\n/** @satisfies {typeof Model} */\nexport default Model;\n",
+			wantFixed: false,
+		},
+		{
+			name:      "surviving @type on exported let autofixes cleanly under noUnusedLocals",
+			code:      "import { Model } from './model.js';\n/** @type {typeof Model | null} */\nexport let current = null;\nexport { Model };\n",
+			wantFixed: true,
+		},
+		{
+			name:      "bare @see plus surviving @type autofixes cleanly under noUnusedLocals",
+			code:      "import { Model } from './model.js';\n/** @see Model */\nexport const version = 1;\n/** @type {typeof Model | null} */\nexport let current = null;\nexport { Model };\n",
+			wantFixed: true,
+		},
+		{
+			name:      "{@link} on export specifier withholds autofix without introducing TS6133",
+			code:      "import { Model } from './model.js';\nconst x = 1;\nexport { /** See {@link Model} */ x };\nexport { Model };\n",
+			wantFixed: false,
+		},
+		{
+			name:      "bare @extends on class without extends withholds autofix without introducing TS6133",
+			code:      "import { Model } from './model.js';\n/** @extends {Model} */\nexport class Sub {}\nexport { Model };\n",
+			wantFixed: false,
+		},
+		{
+			name:      "standalone @typedef before export default autofixes cleanly under noUnusedLocals",
+			code:      "import { Model } from './model.js';\n/** @typedef {Model} Alias */\nexport default Model;\n",
+			wantFixed: true,
+		},
+		{
+			name:      "bare @see on Model still autofixes sibling Other cleanly",
+			code:      "import { Model, Other } from './model.js';\n/** @see Model */\nexport const version = 1;\nexport { Model, Other };\n",
+			wantFixed: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := "/virtual-prefer-export-from-tsgo"
+			buildProg := func(src string) (*program.Program, []*ast.Diagnostic, *ast.SourceFile) {
+				fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{
+					tspath.ResolvePath(rootDir, "tsconfig.json"): tsconfig,
+					tspath.ResolvePath(rootDir, "model.js"):      modelCode,
+					tspath.ResolvePath(rootDir, "case.js"):       src,
+				})
+				host := utils.CreateCompilerHost(rootDir, fs)
+				raw, err := utils.CreateProgram(true, fs, rootDir, "tsconfig.json", host)
+				if err != nil {
+					t.Fatalf("CreateProgram: %v", err)
+				}
+				sf := raw.GetSourceFile("case.js")
+				return program.NewFromCompiler(raw), raw.GetSemanticDiagnostics(context.Background(), sf), sf
+			}
+
+			prog, beforeDiags, sf := buildProg(tc.code)
+			if len(beforeDiags) != 0 {
+				t.Fatalf("original source failed tsgo: %v", beforeDiags)
+			}
+
+			lintRule := &prefer_export_from.PreferExportFromRule
+			options := rule_tester.ResolveTestCaseOptions(t, lintRule, nil)
+			var diagnostics []rule.RuleDiagnostic
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program: prog,
+				File:    sf.FileName(),
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     lintRule.Name,
+						Severity: rule.SeverityError,
+						Run:      func(ctx rule.RuleContext) rule.RuleListeners { return lintRule.Run(ctx, options) },
+					}}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandAutofix,
+					Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+				},
+			})
+			if len(diagnostics) == 0 {
+				t.Fatal("expected at least one prefer-export-from diagnostic")
+			}
+
+			output, _, fixed := linter.ApplyRuleFixes(tc.code, diagnostics)
+			if fixed != tc.wantFixed {
+				t.Fatalf("fixed = %v, want %v; output:\n%s", fixed, tc.wantFixed, output)
+			}
+
+			_, afterDiags, _ := buildProg(output)
+			if len(afterDiags) != 0 {
+				t.Fatalf("tsgo failed after autofix (%d diagnostics):\noutput:\n%s\nfirst: TS%d %s",
+					len(afterDiags), output, afterDiags[0].Code(), afterDiags[0].String())
 			}
 		})
 	}
