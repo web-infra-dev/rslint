@@ -32,7 +32,7 @@ Presets such as `ts.configs.recommended` already include their own `plugins` ent
 
 ## Third-party ESLint plugins
 
-Use the object form to map a prefix to an imported plugin object. These JavaScript rules run in the Node plugin worker and are routed through the same per-file flat config as native rules. This form requires a JS/TS config because JSON cannot carry a live plugin object.
+Use an object to map a prefix to an imported ESLint plugin. Rules from third-party plugins follow the same flat-config matching as built-in rules, and must be configured in a JS or TS config file (JSON configs cannot import plugins).
 
 ```ts
 import examplePlugin from 'eslint-plugin-example';
@@ -48,6 +48,6 @@ export default defineConfig([
 ]);
 ```
 
-A single entry uses one plugin form. To combine built-in and third-party plugins, declare them in separate config entries; matching entries are merged before linting. A third-party prefix may not collide with a built-in plugin name.
+Each config entry can use either an array or an object, not both. To combine built-in and third-party plugins, put them in separate config entries — Rslint merges matching entries automatically. Third-party prefixes cannot collide with built-in plugin names.
 
 See [ESLint plugin compatibility](/guide/eslint-plugins) for type-aware rules, JavaScript API usage, and unsupported ESLint APIs.

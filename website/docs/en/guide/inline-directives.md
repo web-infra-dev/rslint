@@ -42,8 +42,8 @@ const y: any = 2; // rslint-disable-line @typescript-eslint/no-explicit-any
 /* rslint-disable-next-line */
 const x: any = 1;
 
-/* rslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-call */
 // Disables multiple specific rules for the next line
+/* rslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-call */
 const y: any = fn();
 ```
 
