@@ -19,8 +19,9 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 	root := fixtures.GetRootDir()
 	const (
 		reactJSXDevConfig          = "tsconfig.react-jsxdev.json"
-		preserveImportSourceConfig = "tsconfig.preserve-import-source.json"
-		reactJSXStaleFactoryConfig = "tsconfig.react-jsx-stale-factory.json"
+		preserveImportSourceConfig    = "tsconfig.preserve-import-source.json"
+		reactNativeImportSourceConfig = "tsconfig.react-native-import-source.json"
+		reactJSXStaleFactoryConfig    = "tsconfig.react-jsx-stale-factory.json"
 		reactJSXLegacyModuleConfig = "tsconfig.react-jsx-legacy-module.json"
 		reactLegacyModuleConfig    = "tsconfig.react-legacy-module.json"
 	)
@@ -30,6 +31,9 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 }`,
 		tspath.ResolvePath(root.Dir, preserveImportSourceConfig): `{
   "compilerOptions": { "jsx": "preserve", "jsxImportSource": "preact", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, reactNativeImportSourceConfig): `{
+  "compilerOptions": { "jsx": "react-native", "jsxImportSource": "react", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,
 		tspath.ResolvePath(root.Dir, reactJSXStaleFactoryConfig): `{
   "compilerOptions": { "jsx": "react-jsx", "jsxFactory": "h", "jsxFragmentFactory": "Fragment", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
@@ -399,6 +403,34 @@ console.log(render);`,
 			TSConfig: reactJSXLegacyModuleConfig,
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
 			Output:   []string{"import {} from './setup.js';\nconsole.log(<div />);\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 15},
+			},
+		},
+		// Under `jsx: "preserve"` + `jsxImportSource`, TypeScript preserves JSX
+		// syntax rather than emitting `_jsx(...)`, so removing the sole import
+		// keeps its normal suggestion and autofix.
+		{
+			Code:     "\"use strict\";\nimport type { Widget } from './types.js';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: preserveImportSourceConfig,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 2, Column: 15,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "\"use strict\";\nconsole.log(<div />);\n",
+					}},
+				},
+			},
+		},
+		// Same for `jsx: "react-native"` + `jsxImportSource` (with `--fix`).
+		{
+			Code:     "import type { Widget } from './types.js';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: reactNativeImportSourceConfig,
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"console.log(<div />);\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unusedVar", Line: 1, Column: 15},
 			},

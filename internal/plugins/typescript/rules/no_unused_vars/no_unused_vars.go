@@ -833,7 +833,7 @@ func automaticJSXModuleImports(ctx rule.RuleContext) ([]*ast.Node, bool) {
 		return nil, false
 	}
 	jsx := scopeanalysis.JSXRuntimeFor(ctx)
-	if !jsx.Automatic {
+	if !jsx.Automatic || (jsx.Configured && !jsx.EmitsJSX) {
 		return nil, false
 	}
 	emi := file.ParseOptions().ExternalModuleIndicatorOptions
