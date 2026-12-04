@@ -418,6 +418,34 @@ func TestResolveJSXFactoryBinding(t *testing.T) {
 			t.Fatalf("expected local function binding, got (%v, %v)", decls, resolved)
 		}
 	})
+
+	t.Run("nested ambient declarations visit only the nearest ambient binding and the runtime import", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime(`import * as React from './factory.js';
+type Factory = typeof React;
+export namespace Outer {
+  declare const React: Factory;
+  export namespace Inner {
+    declare const React: Factory;
+    export const view = <div />;
+  }
+}`)
+		manager := scope.Build(sf, scope.Options{})
+		var ambientScopes []*scope.Scope
+		var emittedKinds []scope.DefKind
+		resolved := WalkJSXFactoryBindings(manager, findFirstJSX(t, sf), "React", false, func(decls []*scope.Variable, emitted bool) {
+			if emitted {
+				emittedKinds = append(emittedKinds, decls[0].Kind)
+			} else {
+				ambientScopes = append(ambientScopes, decls[0].Scope)
+			}
+		})
+		if !resolved || len(emittedKinds) != 1 || emittedKinds[0] != scope.DefImport {
+			t.Fatalf("expected outer runtime import, got resolved=%v emitted=%v", resolved, emittedKinds)
+		}
+		if len(ambientScopes) != 1 || ambientScopes[0].Block == nil || ambientScopes[0].Block.Name().Text() != "Inner" {
+			t.Fatalf("expected only nearest ambient scope Inner, got %d scopes", len(ambientScopes))
+		}
+	})
 }
 
 func TestJSXRuntimeForCachesPerFile(t *testing.T) {

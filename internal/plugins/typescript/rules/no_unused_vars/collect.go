@@ -377,7 +377,7 @@ func markVariableByNameFromScope(start *scope.Scope, name string, collected *col
 }
 
 // markClassicJSXFactoryInScope resolves classic JSX factory `name` at `node`,
-// marking any intermediate ambient (`declare`) declarations as well as the
+// marking the nearest ambient (`declare`) declaration as well as the
 // runtime-emitted lexical binding (or an unshadowed `/* global */` declaration)
 // as used. It returns the number of newly-marked bindings so the caller's
 // remaining counter stays exact.
@@ -387,6 +387,7 @@ func markClassicJSXFactoryInScope(
 	name string,
 	collected *collectedVariables,
 	preserveConstEnums bool,
+	hasNonGlobalScope bool,
 ) int {
 	marked := 0
 	resolved := scopeanalysis.WalkJSXFactoryBindings(manager, node, name, preserveConstEnums, func(decls []*scope.Variable, _ bool) {
@@ -403,7 +404,7 @@ func markClassicJSXFactoryInScope(
 			marked++
 		}
 	})
-	if !resolved && hasUnusedInlineGlobal(collected, name) {
+	if !resolved && hasTrackableUnusedInlineGlobal(manager, collected, name, hasNonGlobalScope) {
 		if collected.usedInlineGlobals == nil {
 			collected.usedInlineGlobals = make(map[string]bool)
 		}
@@ -413,8 +414,19 @@ func markClassicJSXFactoryInScope(
 	return marked
 }
 
-func hasUnusedInlineGlobal(collected *collectedVariables, name string) bool {
+// hasTrackableUnusedInlineGlobal reports whether `name` has an unmarked inline
+// `/* global */` declaration that is not shadowed by a script-mode global
+// declaration in the file (matching the reporting filter in analyzeSourceFile).
+func hasTrackableUnusedInlineGlobal(
+	manager *scope.Manager,
+	collected *collectedVariables,
+	name string,
+	hasNonGlobalScope bool,
+) bool {
 	if collected.unresolvedByName == nil || name == "" {
+		return false
+	}
+	if !hasNonGlobalScope && manager.Global.ByName[name] != nil {
 		return false
 	}
 	_, tracked := collected.unresolvedByName[name]
@@ -673,10 +685,10 @@ func markClassicJSXFactoryUses(
 			remainingFragment++
 		}
 	}
-	if hasUnusedInlineGlobal(collected, factoryName) && (hasNonGlobalScope || manager.Global.ByName[factoryName] == nil) {
+	if hasTrackableUnusedInlineGlobal(manager, collected, factoryName, hasNonGlobalScope) {
 		remainingFactory++
 	}
-	if hasUnusedInlineGlobal(collected, fragmentName) && (hasNonGlobalScope || manager.Global.ByName[fragmentName] == nil) {
+	if hasTrackableUnusedInlineGlobal(manager, collected, fragmentName, hasNonGlobalScope) {
 		remainingFragment++
 	}
 	if remainingFactory == 0 && remainingFragment == 0 {
@@ -694,14 +706,14 @@ func markClassicJSXFactoryUses(
 		switch node.Kind {
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
 			if remainingFactory > 0 {
-				remainingFactory -= markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums)
+				remainingFactory -= markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums, hasNonGlobalScope)
 			}
 		case ast.KindJsxOpeningFragment:
 			if remainingFactory > 0 {
-				remainingFactory -= markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums)
+				remainingFactory -= markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums, hasNonGlobalScope)
 			}
 			if remainingFragment > 0 {
-				remainingFragment -= markClassicJSXFactoryInScope(manager, node, fragmentName, collected, preserveConstEnums)
+				remainingFragment -= markClassicJSXFactoryInScope(manager, node, fragmentName, collected, preserveConstEnums, hasNonGlobalScope)
 			}
 		}
 		if remainingFactory == 0 && remainingFragment == 0 {

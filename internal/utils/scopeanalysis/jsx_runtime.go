@@ -167,8 +167,8 @@ func ResolveJSXFactoryBinding(
 }
 
 // WalkJSXFactoryBindings walks lexical scopes outward from `node` resolving
-// classic JSX factory `name`. It invokes `visit(decls, false)` for any
-// intermediate ambient (`declare`) value declarations that TypeScript uses for
+// classic JSX factory `name`. It invokes `visit(decls, false)` at most once for
+// the nearest ambient (`declare`) value declaration that TypeScript uses for
 // type-checking but erases at emit time, and `visit(decls, true)` for the
 // runtime-emitted binding where lookup terminates. It returns true when lookup
 // terminates at an emitted binding or a non-arrow function's implicit
@@ -184,6 +184,7 @@ func WalkJSXFactoryBindings(
 		return false
 	}
 	pos := node.Pos()
+	seenAmbient := false
 	for current := manager.EvaluationScope(node); current != nil; current = current.Parent {
 		decls := current.ByName[name]
 		hasEmitted, hasAmbient := classifyJSXValueBindingsAt(current, pos, decls, preserveConstEnums)
@@ -193,8 +194,11 @@ func WalkJSXFactoryBindings(
 			}
 			return true
 		}
-		if hasAmbient && visit != nil {
-			visit(decls, false)
+		if hasAmbient && !seenAmbient {
+			seenAmbient = true
+			if visit != nil {
+				visit(decls, false)
+			}
 		}
 		if name == "arguments" && current.Kind == scope.KindFunction && current.Block != nil &&
 			current.Block.Kind != ast.KindArrowFunction && current.Block.Body() != nil {

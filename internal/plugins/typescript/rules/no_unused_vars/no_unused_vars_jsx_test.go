@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -21,6 +22,7 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 		preserveImportSourceConfig = "tsconfig.preserve-import-source.json"
 		reactJSXStaleFactoryConfig = "tsconfig.react-jsx-stale-factory.json"
 		reactJSXLegacyModuleConfig = "tsconfig.react-jsx-legacy-module.json"
+		reactLegacyModuleConfig    = "tsconfig.react-legacy-module.json"
 	)
 	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
@@ -34,6 +36,9 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 }`,
 		tspath.ResolvePath(root.Dir, reactJSXLegacyModuleConfig): `{
   "compilerOptions": { "jsx": "react-jsx", "moduleDetection": "legacy", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, reactLegacyModuleConfig): `{
+  "compilerOptions": { "jsx": "react", "moduleDetection": "legacy", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,
 	})
 
@@ -74,6 +79,21 @@ export namespace Example {
 			Tsx:      true,
 			TSConfig: "tsconfig.react.json",
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+		},
+		// Script mode with `/* global React */` shadowed by `declare const React`:
+		// marking the global ambient binding must not double-decrement the
+		// remaining counter and skip a later JSX site's local `React` parameter.
+		{
+			Code: `/* global React */
+type Factory = { createElement: (...args: unknown[]) => unknown };
+declare const React: Factory;
+function X() { return null; }
+console.log(<X />);
+function render(React: Factory) { return <X />; }
+console.log(render);`,
+			Tsx:             true,
+			TSConfig:        reactLegacyModuleConfig,
+			LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 		},
 	}
 
@@ -361,6 +381,25 @@ export namespace Example {
 			Output:   []string{"console.log(<div />);\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unusedVar", Line: 1, Column: 8},
+			},
+		},
+		// Nested ambient `declare const React` declarations: only the nearest
+		// ambient binding (`Inner`) and the outer runtime import are used;
+		// `Outer`'s shadowed ambient declaration is unused.
+		{
+			Code: `import * as React from './factory.js';
+type Factory = typeof React;
+export namespace Outer {
+  declare const React: Factory;
+  export namespace Inner {
+    declare const React: Factory;
+    export const view = <div />;
+  }
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 4, Column: 17},
 			},
 		},
 	}

@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/jsonrpc"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
+	"github.com/microsoft/TypeScript/tsc/shim/project"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config"
@@ -2135,4 +2137,91 @@ func TestWriteLSPPluginProtocolNoticesSuppressesCanceledRetirement(t *testing.T)
 	if !strings.Contains(got, "connection dropped") {
 		t.Fatalf("non-cancel retirement error was dropped: %q", got)
 	}
+}
+
+func TestEditorPluginDiagnosticsAndFixAllPreserveJSXScope(t *testing.T) {
+	const source = "/** @jsx h */\nimport { h } from './factory';\nexport const view = <div />;\n"
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "src", "app.tsx")
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sourcePath, []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(root, "tsconfig.json")
+	if err := os.WriteFile(
+		configPath,
+		[]byte(`{"compilerOptions":{"jsx":"react","noLib":true},"include":["src/**/*.tsx"]}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestServer()
+	s.cwd = root
+	s.fs = bundled.WrapFS(osvfs.FS())
+	s.defaultLibraryPath = bundled.LibPath()
+	s.initializeParams = &lsproto.InitializeParams{}
+	s.backgroundCtx = context.Background()
+	queue := make(chan *lsproto.Message, 10)
+	s.outgoingQueue = queue
+	if err := s.handleInitialized(context.Background(), &lsproto.InitializedParams{}); err != nil {
+		t.Fatal(err)
+	}
+	uri := documentURIFromPath(sourcePath)
+	s.documents[uri] = source
+	s.lintPrograms = newLintProgramStore(s)
+	s.lintPrograms.coverage.watchFiles = func(context.Context, project.WatcherID, []*lsproto.FileSystemWatcher) error {
+		return nil
+	}
+	s.gitPolicy = gitPolicyForLSPTest(s)
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		root: {{
+			Files:   []string{"**/*.tsx"},
+			Plugins: []string{"jsxscope"},
+			Rules:   config.Rules{"jsxscope/check": "error"},
+		}},
+	})
+	s.eslintPluginConfigGeneration = "jsx-scope-gen"
+
+	assertPragma := func(t *testing.T, label string, got *linter.EslintPluginJSXScope) {
+		t.Helper()
+		if got == nil || got.Pragma == nil || *got.Pragma != "h" {
+			t.Fatalf("%s: JSXScope = %+v, want Pragma=\"h\"", label, got)
+		}
+	}
+
+	// 1. Editor push diagnostics path (detached progressive plugin run).
+	diagScopeCh := make(chan *linter.EslintPluginJSXScope, 1)
+	s.eslintPluginDispatch = linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+		if len(req.Files) == 1 {
+			diagScopeCh <- req.Files[0].JSXScope
+			return &linter.EslintPluginLintResult{Results: []linter.EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+		}
+		return &linter.EslintPluginLintResult{}, nil
+	})
+	if err := s.pushDiagnostics(context.Background(), uri); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-diagScopeCh:
+		assertPragma(t, "pushDiagnostics", got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("pushDiagnostics plugin dispatch did not fire")
+	}
+
+	// 2. Editor Fix All path (speculative autofix loop).
+	var fixAllScope *linter.EslintPluginJSXScope
+	s.eslintPluginDispatch = linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+		if len(req.Files) == 1 {
+			fixAllScope = req.Files[0].JSXScope
+			return &linter.EslintPluginLintResult{Results: []linter.EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+		}
+		return &linter.EslintPluginLintResult{}, nil
+	})
+	if got := runSpeculativeFixAllForTest(t, s, context.Background(), uri, source, s.documentLintSnapshot(uri)); got != source {
+		t.Fatalf("fixAll unexpectedly modified source: %q", got)
+	}
+	assertPragma(t, "fixAll", fixAllScope)
 }

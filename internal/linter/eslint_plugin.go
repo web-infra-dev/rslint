@@ -298,11 +298,11 @@ func buildEslintPluginJSXScope(program *lintprogram.Program, file *ast.SourceFil
 	}
 	var pragma, fragment *string
 	if jsx.Factory != "" {
-		f := jsx.Factory
+		f := strings.Clone(jsx.Factory)
 		pragma = &f
 	}
 	if jsx.Fragment != "" {
-		frag := jsx.Fragment
+		frag := strings.Clone(jsx.Fragment)
 		fragment = &frag
 	} else if !jsx.Configured && !jsx.FactoryKnown && !jsx.FragmentKnown {
 		// Syntax-only files without a tsconfig or JSX pragmas retain default
@@ -311,6 +311,22 @@ func buildEslintPluginJSXScope(program *lintprogram.Program, file *ast.SourceFil
 		fragment = &frag
 	}
 	return &EslintPluginJSXScope{Pragma: pragma, Fragment: fragment}
+}
+
+func cloneEslintPluginJSXScope(jsxScope *EslintPluginJSXScope) *EslintPluginJSXScope {
+	if jsxScope == nil {
+		return nil
+	}
+	cloned := &EslintPluginJSXScope{}
+	if jsxScope.Pragma != nil {
+		pragma := strings.Clone(*jsxScope.Pragma)
+		cloned.Pragma = &pragma
+	}
+	if jsxScope.Fragment != nil {
+		fragment := strings.Clone(*jsxScope.Fragment)
+		cloned.Fragment = &fragment
+	}
+	return cloned
 }
 
 // eslintPluginShutdownSentinel is the sole benign worker failure during a
