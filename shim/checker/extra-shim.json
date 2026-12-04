@@ -53,7 +53,13 @@
       "typePredicateToStringEx",
       "createPromiseType",
       "reorderCandidates",
-      "isTypeSubtypeOf"
+      "isTypeSubtypeOf",
+      "getParameterCount",
+      "hasEffectiveRestParameter",
+      "getTypeAtPosition",
+      "isContextSensitive",
+      "functionHasImplicitReturn",
+      "checkIfExpressionRefinesAnyParameter"
     ]
   },
   "ExtraFields": {

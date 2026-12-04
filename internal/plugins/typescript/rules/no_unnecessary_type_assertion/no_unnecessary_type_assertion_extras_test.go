@@ -772,6 +772,47 @@ if (overloadedGuard(x) as boolean) {
   const queue = [x];
   queue.push(0);
 }
+type Row = { active: true } | { active: false };
+declare function setting(): boolean;
+declare function setting<T>(key: string): T;
+function queueRow(row: Row) {
+  if ((row.active || setting()) as boolean) return;
+  const pending = [row];
+  pending.push({ active: true });
+}
+function queueAliasedRow(row: Row) {
+  const active = row.active as boolean;
+  if (active) return;
+  const pending = [row];
+  pending.push({ active: true });
+}
+function isActiveRow(row: Row) {
+  return row.active as boolean;
+}
+declare const assertHandlers: Record<string, (value: unknown) => asserts value is string>;
+function checkComputedAssert(value: unknown, key: string) {
+  assertHandlers[key](value) as void;
+}
+`},
+			{Code: `
+declare function f<T>(fn: (x: T) => string): T;
+declare function f(fn: (x: string) => number): string;
+const value = f(x => x.length) as string;
+declare const numbers: number[];
+export const evens = numbers.filter(n => n % 2 === 0) as number[];
+declare function load(key: string, mode: string): string;
+declare function load<T = number>(
+  key: 'id',
+  mode: T extends string ? 'text' : 'num',
+): T;
+export const loaded = load('id', 'num') as string;
+loaded.toUpperCase();
+enum Code { First, Second }
+declare const id: number;
+declare function read(value: Code): string;
+declare function read<T = number>(value: T extends string ? never : number): T;
+export const readResult = read(id) as string;
+readResult.toUpperCase();
 `},
 			{Code: `
 const s = Symbol() as symbol;
@@ -989,14 +1030,6 @@ const value: string = check({}).name.value;
 			},
 			{
 				Code: `
-declare function f<T>(fn: (x: T) => string): T;
-declare function f(fn: (x: string) => number): string;
-const value = f(x => x.length) as string;
-`,
-				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments"}},
-			},
-			{
-				Code: `
 export type Storage = {
   list<T = unknown>(): Promise<Map<string, T>>;
 };
@@ -1157,6 +1190,9 @@ export const fallback = extract() as number;
 declare function pair<T>(...args: [string, string]): T;
 declare function pair(a: string, b: string, c: string): number;
 export const triple = pair('a', 'b', 'c') as number;
+declare function decodeByType(value: number): string;
+declare function decodeByType<T>(value: string): T;
+export const decodedByType = decodeByType(42) as string;
 `,
 				Output: []string{`
 export const p = Promise.resolve();
@@ -1178,8 +1214,12 @@ export const fallback = extract();
 declare function pair<T>(...args: [string, string]): T;
 declare function pair(a: string, b: string, c: string): number;
 export const triple = pair('a', 'b', 'c');
+declare function decodeByType(value: number): string;
+declare function decodeByType<T>(value: string): T;
+export const decodedByType = decodeByType(42);
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
@@ -1191,29 +1231,11 @@ export const triple = pair('a', 'b', 'c');
 			},
 			{
 				Code: `
-declare const numbers: number[];
-export const evens = numbers.filter(n => n % 2 === 0) as number[];
 declare function g<T>(cb: (x: T) => string): T;
 declare function g(cb: (x: number) => number): number;
 export const v = g(x => x.toFixed()) as number;
-declare function load(key: string, mode: string): string;
-declare function load<T = number>(
-  key: 'id',
-  mode: T extends string ? 'text' : 'num',
-): T;
-export const loaded = load('id', 'num') as string;
-loaded.toUpperCase();
-enum Code { First, Second }
-declare const id: number;
-declare function read(value: Code): string;
-declare function read<T = number>(value: T extends string ? never : number): T;
-export const readResult = read(id) as string;
-readResult.toUpperCase();
 `,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "contextuallyInferredTypeArguments"},
-					{MessageId: "contextuallyInferredTypeArguments"},
-					{MessageId: "contextuallyInferredTypeArguments"},
 					{MessageId: "contextuallyInferredTypeArguments"},
 				},
 			},
@@ -1249,6 +1271,29 @@ declare function recordFlag(flag: boolean): void;
 recordFlag(isNumber(payload) as boolean);
 const ok: boolean = isNumber(payload) as boolean;
 recordFlag((payload !== null) as boolean);
+declare function readVersion(): number;
+export function isCurrent() {
+  return (readVersion() === 2) as boolean;
+}
+export async function ready(value: string | null) {
+  return (value !== null) as boolean;
+}
+export function multiReturn(value: string | null) {
+  if (Math.random() > 0.5) return false;
+  return (value !== null) as boolean;
+}
+export function unrelatedCheck(value: string | null) {
+  return (readVersion() === 2) as boolean;
+}
+declare const handlers: Record<string, () => never>;
+export function collectNever(value: string | number, key: string) {
+  if (typeof value === 'string') handlers[key]() as never;
+  return [value];
+}
+declare const flag: boolean;
+export const flagCopy = flag as boolean;
+declare function getFlag(): boolean;
+if (getFlag() as boolean) {}
 `,
 				Output: []string{`
 declare const payload: unknown;
@@ -1257,8 +1302,38 @@ declare function recordFlag(flag: boolean): void;
 recordFlag(isNumber(payload));
 const ok: boolean = isNumber(payload);
 recordFlag((payload !== null));
+declare function readVersion(): number;
+export function isCurrent() {
+  return (readVersion() === 2);
+}
+export async function ready(value: string | null) {
+  return (value !== null);
+}
+export function multiReturn(value: string | null) {
+  if (Math.random() > 0.5) return false;
+  return (value !== null);
+}
+export function unrelatedCheck(value: string | null) {
+  return (readVersion() === 2);
+}
+declare const handlers: Record<string, () => never>;
+export function collectNever(value: string | number, key: string) {
+  if (typeof value === 'string') handlers[key]();
+  return [value];
+}
+declare const flag: boolean;
+export const flagCopy = flag;
+declare function getFlag(): boolean;
+if (getFlag()) {}
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
