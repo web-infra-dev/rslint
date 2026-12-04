@@ -392,4 +392,60 @@ var destructureInvalid = []rule_tester.InvalidTestCase{
 			},
 		},
 	},
+
+	// A mapped type annotation has its own scope under the declaration; it is
+	// not the variable's function, so `onDone` from props stays a dependency.
+	{
+		Code: `
+			type Handlers = { onDone: () => void };
+			function Component(props: Handlers) {
+				const { onDone }: { [K in keyof Handlers]: Handlers[K] } = props;
+				useEffect(() => onDone(), []);
+				return null;
+			}
+		`,
+		Tsx: true,
+		Errors: []rule_tester.InvalidTestCaseError{
+			{
+				Message: "React Hook useEffect has a missing dependency: 'onDone'. Either include it or remove the dependency array.",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{Output: `
+			type Handlers = { onDone: () => void };
+			function Component(props: Handlers) {
+				const { onDone }: { [K in keyof Handlers]: Handlers[K] } = props;
+				useEffect(() => onDone(), [onDone]);
+				return null;
+			}
+		`}},
+			},
+		},
+	},
+
+	// An authored assertion is not transparent in ESTree: `log` is not the
+	// initializer function itself and stays a dependency.
+	{
+		Code: `
+			function Component() {
+				const log = (() => {}) as () => void;
+				useEffect(() => {
+					log();
+				}, []);
+				return null;
+			}
+		`,
+		Tsx: true,
+		Errors: []rule_tester.InvalidTestCaseError{
+			{
+				Message: "React Hook useEffect has a missing dependency: 'log'. Either include it or remove the dependency array.",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{Output: `
+			function Component() {
+				const log = (() => {}) as () => void;
+				useEffect(() => {
+					log();
+				}, [log]);
+				return null;
+			}
+		`}},
+			},
+		},
+	},
 }

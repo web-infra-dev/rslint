@@ -222,16 +222,19 @@ func (c *runCaches) functionWithoutCaptures(v *scope.Variable, component *scope.
 		return result
 	}
 	c.functions[v] = false
-	// Upstream accepts a FunctionDeclaration's own scope, or a function whose
-	// ESTree parent is the variable's declarator, i.e. its initializer. A
-	// destructuring default (`const { f = () => {} } = props`) has an
-	// AssignmentPattern parent in ESTree, so it is not the variable's own
+	// Upstream accepts a FunctionDeclaration's own scope, or the function that
+	// is the variable declarator's initializer (ESTree has no parentheses
+	// around it). Neither a destructuring default (`const { f = () => {} } =
+	// props`) nor a scope inside the type annotation is the variable's own
 	// function: `f` may come from props.
-	decl := variableDeclaration(v)
+	var initializer *ast.Node
+	if decl := variableDeclaration(v); decl != nil && decl.AsVariableDeclaration().Initializer != nil {
+		initializer = utils.ESTreeRuntimeExpression(decl.AsVariableDeclaration().Initializer)
+	}
 	var fnScope *scope.Scope
 	for _, child := range c.children[component] {
 		if v.Kind == scope.DefFunctionName && child.Block == v.DefNode ||
-			v.Kind == scope.DefVariable && decl != nil && utils.ESTreeParent(child.Block) == decl {
+			v.Kind == scope.DefVariable && initializer != nil && child.Block == initializer {
 			fnScope = child
 			break
 		}
