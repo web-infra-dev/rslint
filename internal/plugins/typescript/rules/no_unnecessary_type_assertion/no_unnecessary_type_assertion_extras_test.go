@@ -16,8 +16,10 @@ import (
 
 func TestNoUnnecessaryTypeAssertionReportingDemand(t *testing.T) {
 	const code = "declare const value: number;\r\n" +
+		"declare function list<T = unknown>(): Map<string, T>;\r\n" +
 		"/* leading */\u00a0value /* keep */ as /* type */ number;\r\n" +
 		"(<number>value);\r\nvalue!;\r\n" +
+		"list() as Map<string, number>;\r\n" +
 		"// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion\r\nvalue as number;"
 	p, sourceFile, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "file.ts", "tsconfig.json")
 	if err != nil || sourceFile == nil {
@@ -57,22 +59,26 @@ func TestNoUnnecessaryTypeAssertionReportingDemand(t *testing.T) {
 			for range 2 {
 				diagnostics = nil
 				visit(sourceFile.AsNode())
-				if len(diagnostics) != 3 {
-					t.Fatalf("got %d diagnostics, want 3", len(diagnostics))
+				if len(diagnostics) != 4 {
+					t.Fatalf("got %d diagnostics, want 4", len(diagnostics))
 				}
-				for index, want := range []struct{ diagnostic, fix string }{
-					{"value /* keep */ as /* type */ number", " as /* type */ number"},
-					{"<number>value", "<number>"},
-					{"value!", "!"},
+				for index, want := range []struct {
+					diagnostic, fix, messageId string
+					hasFix                     bool
+				}{
+					{"value /* keep */ as /* type */ number", " as /* type */ number", "unnecessaryAssertion", true},
+					{"<number>value", "<number>", "unnecessaryAssertion", true},
+					{"value!", "!", "unnecessaryAssertion", true},
+					{"list() as Map<string, number>", "", "contextuallyInferredTypeArguments", false},
 				} {
 					diagnostic := diagnostics[index]
-					if got := code[diagnostic.Range.Pos():diagnostic.Range.End()]; got != want.diagnostic || diagnostic.Message.Id != "unnecessaryAssertion" {
+					if got := code[diagnostic.Range.Pos():diagnostic.Range.End()]; got != want.diagnostic || diagnostic.Message.Id != want.messageId {
 						t.Fatalf("diagnostic %d: range %q, message %q", index, got, diagnostic.Message.Id)
 					}
 					if diagnostic.Suggestions != nil {
 						t.Fatalf("diagnostic %d unexpectedly has suggestions", index)
 					}
-					if test.demand&rule.EditDemandAutofix == 0 {
+					if !want.hasFix || test.demand&rule.EditDemandAutofix == 0 {
 						if diagnostic.FixesPtr != nil {
 							t.Fatalf("diagnostic %d unexpectedly has fixes", index)
 						}
@@ -635,18 +641,9 @@ func TestNoUnnecessaryTypeAssertionInferenceGuards(t *testing.T) {
 const values = [].map(() => ({ a: false, b: false } as { a: false; b: false }));
 const proof: false = values[0].a;
 `},
-			// A cast can supply return-type inference for a generic call. The
-			// operand's type inside the cast is not its type after removing it.
-			{Code: `
-declare function makeCheck<T>(): (value: T) => T;
-export const check = makeCheck() as (value: string) => string;
-const value: string = check('value');
-`},
-			{Code: `
-declare function makeCheck<T = any>(): (value: T) => T;
-export const check = makeCheck() as (value: string) => string;
-const value: string = check('value');
-`},
+			// A cast can also supply return-type inference outside direct CallExpressions
+			// (IIFEs, constructors, tagged templates, and nested aggregate calls).
+			// Keep these assertions valid rather than reporting or autofixing them.
 			{Code: `
 declare function make<T>(): T;
 export const value = (() => make())() as string;
@@ -659,14 +656,6 @@ for (const item of value.items()) { item.toUpperCase(); }
 `},
 			{Code: `
 export const value = { *items() { const reply = yield 1; reply.toUpperCase(); } } as { items(): Generator<number, void, string> };
-`},
-			{Code: `
-type Fields = { name: string };
-type Checks<T> = { [K in keyof T]: { value: T[K] } };
-declare function makeChecks<T extends Record<string, unknown>, R>(options: { rules: R }): (state: object) => Checks<T>;
-const rules = { name: {} };
-export const check = makeChecks({ rules }) as (state: object) => Checks<Fields>;
-const value: string = check({}).name.value;
 `},
 			{Code: `
 declare class Box<T = unknown> { value: T; }
@@ -684,10 +673,69 @@ declare function make<T = any>(): (value: T) => T;
 export const value = ({ f: make() } as const) as { readonly f: (value: string) => string };
 `},
 			{Code: `
-declare function f<T>(fn: (x: T) => string): T;
-declare function f(fn: (x: string) => number): string;
-const value = f(x => x.length) as string;
+type Loop<T = {}> = () => Loop<T & { next: true }>;
+declare const loop: Loop;
+export const extended = loop as Loop & { extra: true };
 `},
+			{Code: `
+type Branch<T = {}> = () => [Branch<T & { a: 1 }>, Branch<T & { b: 1 }>];
+declare const branch: Branch;
+export const extended = branch as Branch & { extra: true };
+`},
+			{Code: `
+type Box<T> = string | number;
+declare function makeBox<T = unknown>(): Box<T>;
+export const box = makeBox() as Box<string>;
+`},
+			{Code: `
+type Alias<X> = Set<any>;
+declare const x: Alias<number>;
+export const y: Set<string> = x as Set<string>;
+`},
+			{Code: `
+function make<T>() {
+  type Alias<X> = Set<T>;
+  return new Set<T>() as Alias<number>;
+}
+declare function take(s: Set<string> | Set<number>): void;
+take(make() as Set<string>);
+`},
+			{Code: `
+const assertTruthy = <T>(x: T): asserts x => {
+  if (!x) throw new Error();
+};
+declare const v: string | null;
+assertTruthy(v) as void;
+`},
+			{Code: `
+declare function isStr<T extends string>(x: string | number): x is T;
+declare const x: string | number;
+if (isStr(x) as boolean) {
+  if (typeof x === 'number') {
+    x.toFixed();
+  }
+}
+`},
+			{Code: `
+const s = Symbol() as symbol;
+const s2 = Symbol.for('k') as symbol;
+class C { readonly s = Symbol() as symbol; }
+const arr = [s];
+arr.push(Symbol());
+`},
+			{
+				Code: `
+type Tag<T> = string | undefined;
+declare const x: string | undefined;
+declare function extract<T>(v: Tag<T>): T;
+export const r = extract(x as Tag<'secret'>);
+`,
+				TSConfig: "tsconfig.exactOptionalPropertyTypes.json",
+			},
+			{Code: `((() => {})()) as undefined;`},
+			{Code: `let bar: number; (bar)! + 1;`},
+			{Code: `let x = 1, y = 2; y = (x!);`},
+			{Code: `function fn<T>(x: T & { a: number }) { const y = x as (T & { a: number }); }`},
 			{Code: `
 declare function consume(value: unknown): void;
 consume((value => value) as (value: string) => string);
@@ -827,14 +875,308 @@ export const check = makeCheck();
 			},
 			{
 				Code: `
+declare function identity<T>(value: T): T;
+declare function list<T = unknown>(): Map<string, T>;
+declare const search: string;
+export const a = identity(search.trim()) as string;
+export const b = list() as Map<string, number>;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "contextuallyInferredTypeArguments", Line: 5, Column: 18, EndLine: 5, EndColumn: 51},
+					{MessageId: "contextuallyInferredTypeArguments", Line: 6, Column: 18, EndLine: 6, EndColumn: 47},
+				},
+			},
+			{
+				Code: `
+declare function makeCheck<T>(): (value: T) => T;
+export const check = makeCheck() as (value: string) => string;
+const value: string = check('value');
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments"}},
+			},
+			{
+				Code: `
+declare function makeCheck<T = any>(): (value: T) => T;
+export const check = makeCheck() as (value: string) => string;
+const value: string = check('value');
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments"}},
+			},
+			{
+				Code: `
+type Fields = { name: string };
+type Checks<T> = { [K in keyof T]: { value: T[K] } };
+declare function makeChecks<T extends Record<string, unknown>, R>(options: { rules: R }): (state: object) => Checks<T>;
+const rules = { name: {} };
+export const check = makeChecks({ rules }) as (state: object) => Checks<Fields>;
+const value: string = check({}).name.value;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments"}},
+			},
+			{
+				Code: `
+declare function f<T>(fn: (x: T) => string): T;
+declare function f(fn: (x: string) => number): string;
+const value = f(x => x.length) as string;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments"}},
+			},
+			{
+				Code: `
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>>;
+};
+declare const db: Storage | undefined;
+const results = db?.list() as Promise<Map<string, Uint8Array>> | undefined;
+const awaited = (await db?.list()) as Map<string, Uint8Array> | undefined;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "contextuallyInferredTypeArguments"},
+					{MessageId: "contextuallyInferredTypeArguments"},
+				},
+			},
+			{
+				Code: `
+declare const fn: (<T = unknown>() => Map<string, T>) | undefined;
+const results = fn?.() as Map<string, number> | undefined;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments"}},
+			},
+			{
+				Code: `
+declare function list<T = unknown>(): Map<string, T>;
+const results = <Map<string, number>>list();
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments", Line: 3, Column: 17, EndLine: 3, EndColumn: 44}},
+			},
+			{
+				Code: `
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>> | undefined;
+};
+declare const db: Storage;
+const results = (alert(), (await db.list())!) as Map<string, Uint8Array>;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments"}},
+			},
+			{
+				Code: `
+type Loop<T = {}> = () => Loop<T & { next: true }>;
+declare const loop: Loop;
+export const same = loop as Loop & {};
+`,
+				Output: []string{`
+type Loop<T = {}> = () => Loop<T & { next: true }>;
+declare const loop: Loop;
+export const same = loop;
+`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			{
+				Code: `
 declare function count<T>(value: T): number;
+declare function asyncCount<T>(value: T): Promise<number>;
 export const value = count('value') as number;
+export const awaited = (await asyncCount('value')) as number;
 `,
 				Output: []string{`
 declare function count<T>(value: T): number;
+declare function asyncCount<T>(value: T): Promise<number>;
 export const value = count('value');
+export const awaited = (await asyncCount('value'));
 `},
-				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+				},
+			},
+			{
+				Code: `
+declare function countObj<T>(value: T): { total: number };
+declare function makeHandler<T>(value: T): () => number;
+declare function asyncCountObj<T>(value: T): Promise<{ total: number }>;
+export const a = countObj('value') as { total: number };
+export const b = makeHandler('value') as () => number;
+export const c = (await asyncCountObj('value')) as { total: number };
+function demo() {
+  type Result = { total: number };
+  function localCount<T>(value: T): Result { return { total: 1 }; }
+  return localCount('value') as Result;
+}
+function outer<U>(u: U) {
+  function inner<T>(x: T): U { return u; }
+  return inner('value') as U;
+}
+class Holder<U> {
+  declare value: U;
+  logAndGet<T>(tag: T): U { return this.value; }
+  logAndSelf<T>(tag: T): this { return this; }
+  demo() {
+    const x = this.logAndGet('a') as U;
+    const y = this.logAndSelf('a') as this;
+    return [x, y];
+  }
+}
+`,
+				Output: []string{`
+declare function countObj<T>(value: T): { total: number };
+declare function makeHandler<T>(value: T): () => number;
+declare function asyncCountObj<T>(value: T): Promise<{ total: number }>;
+export const a = countObj('value');
+export const b = makeHandler('value');
+export const c = (await asyncCountObj('value'));
+function demo() {
+  type Result = { total: number };
+  function localCount<T>(value: T): Result { return { total: 1 }; }
+  return localCount('value');
+}
+function outer<U>(u: U) {
+  function inner<T>(x: T): U { return u; }
+  return inner('value');
+}
+class Holder<U> {
+  declare value: U;
+  logAndGet<T>(tag: T): U { return this.value; }
+  logAndSelf<T>(tag: T): this { return this; }
+  demo() {
+    const x = this.logAndGet('a');
+    const y = this.logAndSelf('a');
+    return [x, y];
+  }
+}
+`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+				},
+			},
+			{
+				Code: `
+declare function makeObj<T>(): { value: T };
+export const obj = makeObj() as { value: string };
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments"}},
+			},
+			{
+				Code: `
+export const p = Promise.resolve() as Promise<void>;
+declare function op<T>(x: T): number;
+declare function op<T>(x: T, y: T): T;
+export const n = op('a') as number;
+`,
+				Output: []string{`
+export const p = Promise.resolve();
+declare function op<T>(x: T): number;
+declare function op<T>(x: T, y: T): T;
+export const n = op('a');
+`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+				},
+			},
+			{
+				Code: `
+declare const numbers: number[];
+export const evens = numbers.filter(n => n % 2 === 0) as number[];
+declare function g<T>(cb: (x: T) => string): T;
+declare function g(cb: (x: number) => number): number;
+export const v = g(x => x.toFixed()) as number;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "contextuallyInferredTypeArguments"},
+					{MessageId: "contextuallyInferredTypeArguments"},
+				},
+			},
+			{
+				Code: `
+function make<T>() {
+  type Alias<X> = Set<T>;
+  return new Set<T>() as Alias<number>;
+}
+export const s = make() as Set<number>;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments"}},
+			},
+			{
+				Code: `
+export const a = (<T = unknown>(): Map<string, T> => new Map())() as Map<string, number>;
+export const b = ((<T = unknown>(): Map<string, T> => new Map())()) as Map<string, number>;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "contextuallyInferredTypeArguments"},
+					{MessageId: "contextuallyInferredTypeArguments"},
+				},
+			},
+			{
+				Code: `
+export const d = (<T>(x: T): T => x)<string>('hello') as string;
+export const e = ((<T>(x: T): T => x)<string>('hello')) as string;
+`,
+				Output: []string{`
+export const d = (<T>(x: T): T => x)<string>('hello');
+export const e = ((<T>(x: T): T => x)<string>('hello'));
+`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+				},
+			},
+			{
+				Code: `
+const s: symbol = Symbol() as symbol;
+let s2 = Symbol() as symbol;
+Symbol() as symbol;
+declare function takeSymbol(s: symbol): void;
+takeSymbol(Symbol() as symbol);
+const arr = [Symbol() as symbol];
+const obj = { s: Symbol() as symbol };
+`,
+				Output: []string{`
+const s: symbol = Symbol();
+let s2 = Symbol();
+Symbol();
+declare function takeSymbol(s: symbol): void;
+takeSymbol(Symbol());
+const arr = [Symbol()];
+const obj = { s: Symbol() };
+`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+				},
+			},
+			{
+				Code: `
+let y: number | undefined;
+(y!) = 0;
+declare const x: number | null;
+const z: number | null = (x!);
+declare const value: 'a';
+function f(parameter: string = (value as string)): void {}
+`,
+				Output: []string{`
+let y: number | undefined;
+(y) = 0;
+declare const x: number | null;
+const z: number | null = (x);
+declare const value: 'a';
+function f(parameter: string = (value)): void {}
+`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "contextuallyUnnecessary"},
+					{MessageId: "contextuallyUnnecessary"},
+					{MessageId: "contextuallyUnnecessary"},
+				},
 			},
 			{
 				Code: `
@@ -1131,7 +1473,10 @@ func TestNoUnnecessaryTypeAssertionRetainedTypeBoundaries(t *testing.T) {
 			{
 				Code:   `declare function make<T>(): T; typeof <number>(/* keep */ make() as number as unknown);`,
 				Output: []string{`declare function make<T>(): T; typeof (/* keep */ make() as number);`},
-				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "contextuallyInferredTypeArguments"},
+				},
 			},
 			{
 				Code:   `<number><unknown>async function named() {}.length;`,

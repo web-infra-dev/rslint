@@ -32,6 +32,12 @@ func getUnionTypeFlags(t *checker.Type) checker.TypeFlags {
 	return flags
 }
 
+func buildContextuallyInferredTypeArgumentsMessage() rule.RuleMessage {
+	return rule.RuleMessage{
+		Id:          "contextuallyInferredTypeArguments",
+		Description: "The type arguments for this generic call may be inferred from the assertion. Specify them explicitly instead.",
+	}
+}
 func buildContextuallyUnnecessaryMessage() rule.RuleMessage {
 	return rule.RuleMessage{
 		Id:          "contextuallyUnnecessary",
@@ -48,8 +54,8 @@ func buildUnnecessaryAssertionMessage() rule.RuleMessage {
 type NoUnnecessaryTypeAssertionOptions struct {
 	// TODO(port): maybe typeOrValueSpecifier?
 	TypesToIgnore []string
-	// Whether to check const assertions on literal values
-	// When true, reports cases like `const foo = 'bar' as const` where the assertion is unnecessary
+	// Whether to check const assertions on literal values when the surrounding
+	// declaration fixes the literal type.
 	CheckLiteralConstAssertions bool
 }
 
@@ -99,37 +105,6 @@ func assertionTypeArguments(typeChecker *checker.Checker, t *checker.Type) []*ch
 	return nil
 }
 
-func assertionTypeContains(typeChecker *checker.Checker, root *checker.Type, predicate func(*checker.Type) bool) bool {
-	if root == nil {
-		return false
-	}
-	seen := make(map[*checker.Type]bool)
-	stack := []*checker.Type{root}
-	for len(stack) > 0 {
-		t := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if t == nil || seen[t] {
-			continue
-		}
-		seen[t] = true
-		if predicate(t) {
-			return true
-		}
-		if t.IsUnion() || t.IsIntersection() {
-			stack = append(stack, t.Types()...)
-			continue
-		}
-		stack = append(stack, assertionTypeArguments(typeChecker, t)...)
-		for _, signature := range utils.GetCallSignatures(typeChecker, t) {
-			stack = append(stack, checker.Checker_getReturnTypeOfSignature(typeChecker, signature))
-			for _, parameter := range checker.Signature_parameters(signature) {
-				stack = append(stack, checker.Checker_getTypeOfSymbol(typeChecker, parameter))
-			}
-		}
-	}
-	return false
-}
-
 type assertionSignatureIdentity struct {
 	declaration *ast.Node
 	signature   *checker.Signature
@@ -148,111 +123,148 @@ func assertionGetSignatureIdentity(signature *checker.Signature) assertionSignat
 	return assertionSignatureIdentity{signature: signature}
 }
 
-type assertionContainsAnyFrameKind uint8
-
 const (
-	assertionContainsAnyFrameType assertionContainsAnyFrameKind = iota
-	assertionContainsAnyFrameSignature
-	assertionContainsAnyFrameSignatureExit
+	maxAssertionTypeTraversalSteps = 10_000
+	maxReturnTypeParamWalkSteps    = 512
 )
 
-type assertionContainsAnyFrame struct {
-	kind      assertionContainsAnyFrameKind
+type assertionTypeWalkFrameKind uint8
+
+const (
+	assertionTypeWalkFrameType assertionTypeWalkFrameKind = iota
+	assertionTypeWalkFrameSignature
+	assertionTypeWalkFrameSignatureExit
+)
+
+type assertionTypeWalkFrame struct {
+	kind      assertionTypeWalkFrameKind
 	typeValue *checker.Type
 	signature *checker.Signature
 	identity  assertionSignatureIdentity
 }
 
-const assertionContainsAnySignatureLimit = 10_000
-
-func assertionTypeContainsAny(typeChecker *checker.Checker, root *checker.Type) bool {
+// assertionTypeContains searches a type graph for a type matching predicate.
+// When failClosedOnCycle is true, recursive generic signatures or budget
+// exhaustion conservatively return true; otherwise recursive signature
+// re-entries are skipped and budget exhaustion returns false.
+func assertionTypeContains(
+	typeChecker *checker.Checker,
+	root *checker.Type,
+	failClosedOnCycle bool,
+	predicate func(*checker.Type) bool,
+) bool {
 	if root == nil {
 		return false
 	}
+	if predicate(root) {
+		return true
+	}
 	seen := make(map[*checker.Type]bool)
 	activeSignatures := make(map[assertionSignatureIdentity]bool)
-	stack := []assertionContainsAnyFrame{{
-		kind:      assertionContainsAnyFrameType,
+	stack := []assertionTypeWalkFrame{{
+		kind:      assertionTypeWalkFrameType,
 		typeValue: root,
 	}}
+	steps := 0
 	expandedSignatures := 0
+	pushType := func(t *checker.Type) {
+		if t != nil && !seen[t] {
+			stack = append(stack, assertionTypeWalkFrame{
+				kind:      assertionTypeWalkFrameType,
+				typeValue: t,
+			})
+		}
+	}
 	for len(stack) > 0 {
 		frame := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		switch frame.kind {
-		case assertionContainsAnyFrameSignatureExit:
+		case assertionTypeWalkFrameSignatureExit:
 			delete(activeSignatures, frame.identity)
-		case assertionContainsAnyFrameSignature:
+		case assertionTypeWalkFrameSignature:
 			identity := assertionGetSignatureIdentity(frame.signature)
 			if activeSignatures[identity] {
-				// Recursive generic signatures can keep producing fresh types. A
-				// partial search cannot prove that a later instantiation excludes
-				// any, so preserve the assertion instead of offering an unsafe fix.
-				return true
+				if failClosedOnCycle {
+					// Recursive generic signatures can keep producing fresh types. A
+					// partial search cannot prove that a later instantiation excludes
+					// any, so preserve the assertion instead of offering an unsafe fix.
+					return true
+				}
+				continue
 			}
 			expandedSignatures++
-			if expandedSignatures > assertionContainsAnySignatureLimit {
+			if expandedSignatures > maxAssertionTypeTraversalSteps {
 				// Source-declared recursion is caught by the stable declaration
 				// identity above. This is a final guard for synthetic signatures
 				// that have neither a declaration nor a reusable target.
-				return true
+				return failClosedOnCycle
 			}
 			activeSignatures[identity] = true
-			stack = append(stack, assertionContainsAnyFrame{
-				kind:     assertionContainsAnyFrameSignatureExit,
+			stack = append(stack, assertionTypeWalkFrame{
+				kind:     assertionTypeWalkFrameSignatureExit,
 				identity: identity,
 			})
 			parameters := checker.Signature_parameters(frame.signature)
 			for index := len(parameters) - 1; index >= 0; index-- {
-				stack = append(stack, assertionContainsAnyFrame{
-					kind:      assertionContainsAnyFrameType,
-					typeValue: checker.Checker_getTypeOfSymbol(typeChecker, parameters[index]),
-				})
+				pushType(checker.Checker_getTypeOfSymbol(typeChecker, parameters[index]))
 			}
-			stack = append(stack, assertionContainsAnyFrame{
-				kind:      assertionContainsAnyFrameType,
-				typeValue: checker.Checker_getReturnTypeOfSignature(typeChecker, frame.signature),
-			})
-		case assertionContainsAnyFrameType:
+			pushType(checker.Checker_getReturnTypeOfSignature(typeChecker, frame.signature))
+		case assertionTypeWalkFrameType:
 			t := frame.typeValue
 			if t == nil || seen[t] {
 				continue
 			}
+			steps++
+			if steps > maxAssertionTypeTraversalSteps {
+				return failClosedOnCycle
+			}
 			seen[t] = true
-			if utils.IsTypeAnyType(t) {
+			if predicate(t) {
 				return true
 			}
 			if t.IsUnion() || t.IsIntersection() {
+				if alias := checker.Type_alias(t); alias != nil {
+					typeArguments := alias.TypeArguments()
+					for index := len(typeArguments) - 1; index >= 0; index-- {
+						pushType(typeArguments[index])
+					}
+				}
 				types := t.Types()
 				for index := len(types) - 1; index >= 0; index-- {
-					stack = append(stack, assertionContainsAnyFrame{
-						kind:      assertionContainsAnyFrameType,
-						typeValue: types[index],
-					})
+					pushType(types[index])
 				}
 				continue
 			}
 			signatures := utils.GetCallSignatures(typeChecker, t)
 			for index := len(signatures) - 1; index >= 0; index-- {
-				stack = append(stack, assertionContainsAnyFrame{
-					kind:      assertionContainsAnyFrameSignature,
+				stack = append(stack, assertionTypeWalkFrame{
+					kind:      assertionTypeWalkFrameSignature,
 					signature: signatures[index],
 				})
 			}
-			typeArguments := assertionTypeArguments(typeChecker, t)
-			for index := len(typeArguments) - 1; index >= 0; index-- {
-				stack = append(stack, assertionContainsAnyFrame{
-					kind:      assertionContainsAnyFrameType,
-					typeValue: typeArguments[index],
-				})
+			if utils.IsTypeReference(t) {
+				refArguments := checker.Checker_getTypeArguments(typeChecker, t)
+				for index := len(refArguments) - 1; index >= 0; index-- {
+					pushType(refArguments[index])
+				}
+			}
+			if alias := checker.Type_alias(t); alias != nil {
+				aliasArguments := alias.TypeArguments()
+				for index := len(aliasArguments) - 1; index >= 0; index-- {
+					pushType(aliasArguments[index])
+				}
 			}
 		}
 	}
 	return false
 }
 
+func assertionTypeContainsAny(typeChecker *checker.Checker, root *checker.Type) bool {
+	return assertionTypeContains(typeChecker, root, true, utils.IsTypeAnyType)
+}
+
 func assertionTypeContainsTypeVariable(typeChecker *checker.Checker, root *checker.Type) bool {
-	return assertionTypeContains(typeChecker, root, func(t *checker.Type) bool {
+	return assertionTypeContains(typeChecker, root, false, func(t *checker.Type) bool {
 		return utils.IsTypeFlagSet(t, checker.TypeFlagsTypeVariable|checker.TypeFlagsIndex)
 	})
 }
@@ -291,6 +303,214 @@ func assertionHasGenericSignature(typeChecker *checker.Checker, t *checker.Type,
 		}
 	}
 	return false
+}
+
+func assertionSignatureReturnMayInferTypeParameters(typeChecker *checker.Checker, signature *checker.Signature) bool {
+	typeParams := signature.TypeParameters()
+	if len(typeParams) == 0 {
+		return false
+	}
+	returnType := checker.Checker_getReturnTypeOfSignature(typeChecker, signature)
+	couldContain := checker.Checker_couldContainTypeVariables(typeChecker)
+	if returnType == nil || !couldContain(returnType) {
+		return false
+	}
+	if slices.Contains(typeParams, returnType) {
+		return true
+	}
+	seen := make(map[*checker.Type]bool)
+	stack := []*checker.Type{returnType}
+	steps := 0
+	push := func(t *checker.Type) {
+		if t != nil && !seen[t] && couldContain(t) {
+			stack = append(stack, t)
+		}
+	}
+	for len(stack) > 0 {
+		t := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[t] {
+			continue
+		}
+		steps++
+		if steps > maxReturnTypeParamWalkSteps {
+			return true
+		}
+		seen[t] = true
+		if slices.Contains(typeParams, t) {
+			return true
+		}
+		if utils.IsTypeParameter(t) {
+			// Outer-scope type parameters and polymorphic `this` are not
+			// inferred by this call signature.
+			continue
+		}
+		if utils.IsTypeFlagSet(t, checker.TypeFlagsInstantiable) {
+			return true
+		}
+		if alias := checker.Type_alias(t); alias != nil {
+			for _, arg := range alias.TypeArguments() {
+				push(arg)
+			}
+		}
+		if t.IsUnion() || t.IsIntersection() {
+			for _, part := range t.Types() {
+				push(part)
+			}
+			continue
+		}
+		if !utils.IsTypeFlagSet(t, checker.TypeFlagsObject) {
+			continue
+		}
+		objectFlags := checker.Type_objectFlags(t)
+		if objectFlags&(checker.ObjectFlagsMapped|
+			checker.ObjectFlagsReverseMapped|
+			checker.ObjectFlagsObjectRestType|
+			checker.ObjectFlagsInstantiationExpressionType) != 0 {
+			return true
+		}
+		if objectFlags&checker.ObjectFlagsReference != 0 {
+			refArguments := checker.Checker_getTypeArguments(typeChecker, t)
+			if len(refArguments) == 0 {
+				return true
+			}
+			for _, arg := range refArguments {
+				push(arg)
+			}
+			continue
+		}
+		if objectFlags&checker.ObjectFlagsAnonymous == 0 {
+			return true
+		}
+		for _, prop := range typeChecker.GetPropertiesOfType(t) {
+			push(checker.Checker_getTypeOfSymbol(typeChecker, prop))
+		}
+		for _, info := range checker.Checker_getIndexInfosOfType(typeChecker, t) {
+			push(info.KeyType())
+			push(info.ValueType())
+		}
+		for _, sig := range checker.Checker_getSignaturesOfType(typeChecker, t, checker.SignatureKindCall) {
+			push(checker.Checker_getReturnTypeOfSignature(typeChecker, sig))
+			if thisParam := sig.ThisParameter(); thisParam != nil {
+				push(checker.Checker_getTypeOfSymbol(typeChecker, thisParam))
+			}
+			for _, param := range checker.Signature_parameters(sig) {
+				push(checker.Checker_getTypeOfSymbol(typeChecker, param))
+			}
+			if pred := typeChecker.GetTypePredicateOfSignature(sig); pred != nil {
+				push(pred.Type())
+			}
+		}
+		for _, sig := range checker.Checker_getSignaturesOfType(typeChecker, t, checker.SignatureKindConstruct) {
+			push(checker.Checker_getReturnTypeOfSignature(typeChecker, sig))
+			for _, param := range checker.Signature_parameters(sig) {
+				push(checker.Checker_getTypeOfSymbol(typeChecker, param))
+			}
+		}
+	}
+	return false
+}
+
+func assertionRelevantCallSignatures(typeChecker *checker.Checker, call *ast.Node, calleeType *checker.Type, kind checker.SignatureKind) []*checker.Signature {
+	signatures := checker.Checker_getSignaturesOfType(typeChecker, calleeType, kind)
+	if len(signatures) <= 1 || call == nil {
+		return signatures
+	}
+	resolved := typeChecker.GetResolvedSignature(call)
+	if resolved == nil {
+		return signatures
+	}
+	resolvedIdentity := assertionGetSignatureIdentity(resolved)
+	matchedIndex := -1
+	for index, signature := range signatures {
+		if assertionGetSignatureIdentity(signature) == resolvedIdentity &&
+			(resolved.Declaration() != nil || resolved == signature) {
+			if matchedIndex != -1 {
+				return signatures
+			}
+			matchedIndex = index
+		}
+	}
+	if matchedIndex == -1 {
+		return signatures
+	}
+	// TypeScript selects the first applicable overload in declaration order.
+	// Later overloads cannot preempt the resolved overload if neither it nor
+	// any earlier overload can change inference without a contextual return type.
+	return signatures[:matchedIndex+1]
+}
+
+func assertionCallCallee(call *ast.Node) (*ast.Node, checker.SignatureKind) {
+	if call == nil {
+		return nil, checker.SignatureKindCall
+	}
+	switch call.Kind {
+	case ast.KindTaggedTemplateExpression:
+		return ast.SkipParentheses(call.AsTaggedTemplateExpression().Tag), checker.SignatureKindCall
+	case ast.KindNewExpression:
+		return ast.SkipParentheses(call.Expression()), checker.SignatureKindConstruct
+	case ast.KindCallExpression:
+		return ast.SkipParentheses(call.Expression()), checker.SignatureKindCall
+	default:
+		return nil, checker.SignatureKindCall
+	}
+}
+
+func assertionCallMayInferTypeArguments(ctx rule.RuleContext, call *ast.Node) bool {
+	if call == nil || len(call.TypeArguments()) > 0 {
+		return false
+	}
+	callee, kind := assertionCallCallee(call)
+	if callee == nil {
+		return false
+	}
+	calleeType := ctx.TypeChecker.GetNonNullableType(ctx.TypeChecker.GetTypeAtLocation(callee))
+	for _, signature := range assertionRelevantCallSignatures(ctx.TypeChecker, call, calleeType, kind) {
+		if assertionSignatureReturnMayInferTypeParameters(ctx.TypeChecker, signature) {
+			return true
+		}
+	}
+	return false
+}
+
+func assertionInnermostCall(expression *ast.Node) *ast.Node {
+	for expression != nil {
+		expression = ast.SkipParentheses(expression)
+		if expression == nil {
+			return nil
+		}
+		switch expression.Kind {
+		case ast.KindCallExpression:
+			return expression
+		case ast.KindAwaitExpression, ast.KindNonNullExpression:
+			expression = expression.Expression()
+		case ast.KindBinaryExpression:
+			binary := expression.AsBinaryExpression()
+			if binary.OperatorToken.Kind != ast.KindCommaToken {
+				return nil
+			}
+			expression = binary.Right
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func assertionIsGenericCallWithInferredTypeArguments(ctx rule.RuleContext, expression *ast.Node) bool {
+	return assertionCallMayInferTypeArguments(ctx, assertionInnermostCall(expression))
+}
+
+func assertionIsGlobalSymbolCall(expression *ast.Node) bool {
+	expression = ast.SkipParentheses(expression)
+	if !ast.IsCallExpression(expression) {
+		return false
+	}
+	callee := ast.SkipParentheses(expression.Expression())
+	if ast.IsPropertyAccessExpression(callee) && callee.Name().Text() == "for" {
+		callee = ast.SkipParentheses(callee.Expression())
+	}
+	return ast.IsIdentifier(callee) && callee.Text() == "Symbol"
 }
 
 func assertionGenericCall(ctx rule.RuleContext, node *ast.Node) *ast.Node {
@@ -483,39 +703,26 @@ func assertionValueMayAffectInference(ctx rule.RuleContext, expression *ast.Node
 		return memberWrites && !explicitLiteral && !utils.IsTypeFlagSet(expressionType, checker.TypeFlagsString) &&
 			(!retainedConst || !checker.Checker_isConstContext(ctx.TypeChecker, expression))
 	case ast.KindCallExpression, ast.KindNewExpression, ast.KindTaggedTemplateExpression:
+		if expression.Kind == ast.KindCallExpression {
+			if resolved := ctx.TypeChecker.GetResolvedSignature(expression); resolved != nil &&
+				ctx.TypeChecker.GetTypePredicateOfSignature(resolved) != nil {
+				// Removing an assertion around a type-predicate or assertion-function
+				// call activates control-flow narrowing or assertion-target checks.
+				return true
+			}
+		}
 		if !memberWrites && checker.Checker_getContextualType(ctx.TypeChecker, expression, checker.ContextFlagsNone) == nil {
 			return false
 		}
-		var callee *ast.Node
-		kind := checker.SignatureKindCall
-		if expression.Kind == ast.KindTaggedTemplateExpression {
-			callee = expression.AsTaggedTemplateExpression().Tag
-		} else {
-			callee = expression.Expression()
-			if expression.Kind == ast.KindNewExpression {
-				kind = checker.SignatureKindConstruct
-			}
-		}
-		callee = ast.SkipParentheses(callee)
+		callee, _ := assertionCallCallee(expression)
 		// An IIFE's parameters are inferred from its arguments, while its
 		// return expression can still depend on the assertion's context.
-		if expression.Kind == ast.KindCallExpression && ast.IsFunctionExpressionOrArrowFunction(callee) &&
+		if expression.Kind == ast.KindCallExpression && callee != nil && ast.IsFunctionExpressionOrArrowFunction(callee) &&
 			assertionFunctionMayAffectInference(ctx, callee, false) {
 			return true
 		}
-		// Explicit type arguments, including trailing defaults, fix this
-		// call's type parameters, but not inference inside an IIFE's body.
-		if len(expression.TypeArguments()) != 0 {
-			return false
-		}
-		calleeType := ctx.TypeChecker.GetNonNullableType(ctx.TypeChecker.GetTypeAtLocation(callee))
-		// Removing the contextual type can change overload selection, so the
-		// currently resolved signature alone cannot establish safety.
-		for _, signature := range checker.Checker_getSignaturesOfType(ctx.TypeChecker, calleeType, kind) {
-			if len(signature.TypeParameters()) != 0 &&
-				checker.Checker_couldContainTypeVariables(ctx.TypeChecker)(checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)) {
-				return true
-			}
+		if assertionCallMayInferTypeArguments(ctx, expression) {
+			return true
 		}
 	case ast.KindObjectLiteralExpression:
 		objectType := expressionType
@@ -698,7 +905,7 @@ func assertionContextualType(ctx rule.RuleContext, node *ast.Node) *checker.Type
 	semanticNode := assertionWalkUpParentheses(node)
 	parent := semanticNode.Parent
 	if ast.IsParameterDeclaration(parent) || ast.IsPropertyDeclaration(parent) {
-		if contextualType := utils.GetContextualType(ctx.TypeChecker, node); contextualType != nil {
+		if contextualType := utils.GetContextualType(ctx.TypeChecker, semanticNode); contextualType != nil {
 			return contextualType
 		}
 	}
@@ -1261,7 +1468,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 		}
 
 		isImplicitlyNarrowedLiteralDeclaration := func(node *ast.Node) bool {
-			expression := node.Expression()
+			expression := ast.SkipParentheses(node.Expression())
 			/**
 			 * Even on `const` variable declarations, template literals with expressions can sometimes be widened without a type assertion.
 			 * @see https://github.com/typescript-eslint/typescript-eslint/issues/8737
@@ -1305,18 +1512,24 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			if !assertionPreservesWidening(ctx.TypeChecker, uncast, cast) {
 				return false
 			}
+			// Unannotated const/readonly initializers calling Symbol()/Symbol.for()
+			// infer a `unique symbol` once the assertion is removed.
+			if utils.IsTypeFlagSet(uncast, checker.TypeFlagsESSymbol) && assertionIsGlobalSymbolCall(expression) {
+				semanticNode := assertionWalkUpParentheses(node)
+				parent := semanticNode.Parent
+				if parent != nil &&
+					((ast.IsVariableDeclaration(parent) && ast.IsVariableDeclarationList(parent.Parent) && parent.Parent.Flags&ast.NodeFlagsConst != 0) ||
+						(ast.IsPropertyDeclaration(parent) && parent.ModifierFlags()&ast.ModifierFlagsReadonly != 0)) &&
+					parent.Initializer() == semanticNode && parent.Type() == nil {
+					return false
+				}
+			}
 			if uncast == cast {
 				return true
 			}
 
-			if node.Type().Kind == ast.KindIntersectionType && assertionTypeContainsTypeVariable(ctx.TypeChecker, cast) {
+			if ast.SkipTypeParentheses(node.Type()).Kind == ast.KindIntersectionType && assertionTypeContainsTypeVariable(ctx.TypeChecker, cast) {
 				return false
-			}
-
-			if getUnionTypeFlags(uncast)&checker.TypeFlagsUndefined != 0 &&
-				getUnionTypeFlags(cast)&checker.TypeFlagsUndefined != 0 &&
-				compilerOptions.ExactOptionalPropertyTypes.IsTrue() {
-				return areUnionPartsEquivalentIgnoringUndefined(uncast, cast)
 			}
 
 			if (utils.IsTypeFlagSetWithUnion(uncast, checker.TypeFlagsNonPrimitive) && !utils.IsTypeFlagSetWithUnion(cast, checker.TypeFlagsNonPrimitive)) ||
@@ -1363,18 +1576,26 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 				return false
 			}
 
-			return assertionHasSameTypeArguments(ctx.TypeChecker, uncast, cast) &&
-				checker.Checker_isTypeIdenticalTo(ctx.TypeChecker, uncast, cast)
+			if !assertionHasSameTypeArguments(ctx.TypeChecker, uncast, cast) {
+				return false
+			}
+			if getUnionTypeFlags(uncast)&checker.TypeFlagsUndefined != 0 &&
+				getUnionTypeFlags(cast)&checker.TypeFlagsUndefined != 0 &&
+				compilerOptions.ExactOptionalPropertyTypes.IsTrue() {
+				return areUnionPartsEquivalentIgnoringUndefined(uncast, cast)
+			}
+
+			return checker.Checker_isTypeIdenticalTo(ctx.TypeChecker, uncast, cast)
 		}
 
 		getUncastType := func(node *ast.Node) *checker.Type {
-			expression := node.Expression()
+			expression := ast.SkipParentheses(node.Expression())
 			if ast.IsCallExpression(expression) {
 				callee := ast.SkipParentheses(expression.Expression())
 				if ast.IsArrowFunction(callee) || ast.IsFunctionExpression(callee) {
 					functionType := ctx.TypeChecker.GetTypeAtLocation(callee)
 					signatures := utils.GetCallSignatures(ctx.TypeChecker, functionType)
-					if len(signatures) > 0 {
+					if len(signatures) > 0 && len(signatures[0].TypeParameters()) == 0 {
 						returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signatures[0])
 						if callee.Type() == nil && utils.IsTypeFlagSet(returnType, checker.TypeFlagsUndefined) {
 							return ctx.TypeChecker.GetVoidType()
@@ -1383,7 +1604,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					}
 				}
 			}
-			return assertionExpressionType(ctx.TypeChecker, expression)
+			return assertionExpressionType(ctx.TypeChecker, node.Expression())
 		}
 
 		checkTypeAssertion := func(node *ast.Node) {
@@ -1460,6 +1681,10 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					reportAssertion(buildUnnecessaryAssertionMessage())
 					return
 				}
+				if assertionIsGenericCallWithInferredTypeArguments(ctx, expression) {
+					ctx.ReportRange(getTokenRange(node.Pos()).WithEnd(node.End()), buildContextuallyInferredTypeArgumentsMessage())
+					return
+				}
 			}
 
 			semanticNode := assertionWalkUpParentheses(node)
@@ -1500,13 +1725,15 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 
 			ast.KindNonNullExpression: func(node *ast.Node) {
 				expression := node.Expression()
+				unwrappedExpr := ast.SkipParentheses(expression)
+				semanticNode := assertionWalkUpParentheses(node)
 
 				buildRemoveExclamationFix := func() []rule.RuleFix {
 					return []rule.RuleFix{rule.RuleFixRemoveRange(getTokenRange(expression.End()))}
 				}
 
-				if ast.IsAssignmentExpression(node.Parent, true) {
-					if node.Parent.AsBinaryExpression().Left == node {
+				if ast.IsAssignmentExpression(semanticNode.Parent, true) {
+					if semanticNode.Parent.AsBinaryExpression().Left == semanticNode {
 						ctx.ReportRangeWithDeferredFixes(getTokenRange(node.Pos()).WithEnd(node.End()), buildContextuallyUnnecessaryMessage(), buildRemoveExclamationFix)
 					}
 					// for all other = assignments we ignore non-null checks
@@ -1520,8 +1747,8 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					expressionIdentifierInfo identifierInfo
 					hasIdentifierInfo        bool
 				)
-				if ast.IsIdentifier(expression) {
-					expressionIdentifierInfo, hasIdentifierInfo = getIdentifierInfo(expression)
+				if ast.IsIdentifier(unwrappedExpr) {
+					expressionIdentifierInfo, hasIdentifierInfo = getIdentifierInfo(unwrappedExpr)
 					// The checker assumes an identifier below a non-null expression is
 					// initialized, and flow analysis can only preserve or narrow its
 					// declared constrained type. A declared non-nullish type therefore
@@ -1530,7 +1757,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 						expressionIdentifierInfo.declaration != nil &&
 						expressionIdentifierInfo.constrainedType != nil &&
 						expressionIdentifierInfo.typeFlags&nullableTypeFlags == 0 {
-						if isPossiblyUsedBeforeAssigned(expression, expressionIdentifierInfo.declaration, nil) {
+						if isPossiblyUsedBeforeAssigned(unwrappedExpr, expressionIdentifierInfo.declaration, nil) {
 							return
 						}
 						ctx.ReportRangeWithDeferredFixes(getTokenRange(node.Pos()).WithEnd(node.End()), buildUnnecessaryAssertionMessage(), buildRemoveExclamationFix)
@@ -1544,12 +1771,12 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 				actualTypeIsNullable := utils.IsNullableType(actualType)
 
 				if !constrainedTypeIsNullable && !actualTypeIsNullable {
-					if ast.IsIdentifier(expression) {
+					if ast.IsIdentifier(unwrappedExpr) {
 						declaration := expressionIdentifierInfo.declaration
 						if !hasIdentifierInfo {
-							declaration = utils.GetDeclaration(ctx.TypeChecker, expression)
+							declaration = utils.GetDeclaration(ctx.TypeChecker, unwrappedExpr)
 						}
-						if isPossiblyUsedBeforeAssigned(expression, declaration, constrainedType) {
+						if isPossiblyUsedBeforeAssigned(unwrappedExpr, declaration, constrainedType) {
 							return
 						}
 					}
@@ -1560,7 +1787,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					if constrainedType != actualType {
 						return
 					}
-					contextualType := utils.GetContextualType(ctx.TypeChecker, node)
+					contextualType := utils.GetContextualType(ctx.TypeChecker, semanticNode)
 					if contextualType != nil {
 						tFlags := getUnionTypeFlags(constrainedType)
 						contextualFlags := getUnionTypeFlags(contextualType)

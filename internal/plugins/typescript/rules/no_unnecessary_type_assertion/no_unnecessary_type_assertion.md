@@ -38,7 +38,18 @@ Rslint keeps assertions that your code relies on. This helps avoid new type erro
 
 Some assertions are reported without an automatic fix, so their diagnostics remain after `--fix`. This includes certain assertions split across lines with comments. The rule leaves these assertions in place to preserve your program's behavior.
 
+For an assertion on a generic call without explicit type arguments:
+
+- When the call's return type does not depend on the call's own type parameters (for example, a primitive, plain object/function type, or an outer type parameter) and no earlier generic overload could be affected, Rslint reports the assertion as redundant and removes it with `--fix`, rather than asking for explicit type arguments without an automatic fix:
+
+  ```typescript
+  declare function count<T>(value: T): number;
+  const total = count('value') as number; // fixed to `count('value')`
+  ```
+
+- When an optional call is made on a nullable receiver or function (such as `db?.list() as ...` or `fn?.() as ...` where `db` or `fn` may be `undefined`) whose return type may depend on its type parameters, Rslint still asks you to specify explicit type arguments rather than automatically removing the assertion.
+
 ## Original Documentation
 
 - [typescript-eslint: no-unnecessary-type-assertion](https://typescript-eslint.io/rules/no-unnecessary-type-assertion)
-- [Source code](https://github.com/typescript-eslint/typescript-eslint/blob/v8.68.0/packages/eslint-plugin/src/rules/no-unnecessary-type-assertion.ts)
+- [Source code](https://github.com/typescript-eslint/typescript-eslint/blob/v8.74.0/packages/eslint-plugin/src/rules/no-unnecessary-type-assertion.ts)
