@@ -9,6 +9,7 @@ import { pluginRuleManifest } from './plugin-rule-manifest.ts';
 
 const siteUrl = 'https://rslint.rs';
 const logo = 'https://assets.rspack.rs/rslint/rslint-logo.svg';
+const ogImage = 'https://assets.rspack.rs/rslint/rslint-og-image.png';
 const description = 'The high-performance TypeScript linter';
 
 define.doc({
@@ -83,11 +84,12 @@ define.doc({
         title: 'Rslint',
         type: 'website',
         url: siteUrl,
-        image: 'https://assets.rspack.rs/rslint/rslint-logo.svg',
+        image: ogImage,
         description,
         twitter: {
           site: '@rspack_dev',
           card: 'summary_large_image',
+          image: ogImage,
         },
       }),
     ],
