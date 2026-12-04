@@ -116,9 +116,9 @@ runs:
         $memoryLimitGiB = 0
         if ([int]::TryParse($env:memory_Limit, [ref]$memoryLimitGiB) -and $memoryLimitGiB -gt 0) {
           # memory_Limit is the runner's total memory quota in GiB.
-          # Reserve 10% for the OS and other overhead, and share the budget
-          # across the full CPU-quota package parallelism.
-          $memoryBudgetMiB = [int][Math]::Floor($memoryLimitGiB * 1024 * 0.9)
+          # Reserve 15% for the OS, runner agent, and cmd/go's own heap, and
+          # share the remaining budget across the full CPU-quota parallelism.
+          $memoryBudgetMiB = [int][Math]::Floor($memoryLimitGiB * 1024 * 0.85)
 
           # Ordinary tools and test executables each reserve this amount.
           # Linkers reserve at least this amount, or their input archives
@@ -140,6 +140,42 @@ runs:
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         $startedAt = [DateTime]::UtcNow
-        & $goToolsExe run $memoryBudgetMiB $packageParallelism test --targets-file $targetsFile @compilerArgs @parallelArgs -count=1
+        if ($env:GO_TEST_MODE -ne 'full') {
+          & $goToolsExe run $memoryBudgetMiB $packageParallelism test --targets-file $targetsFile @compilerArgs @parallelArgs -count=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Go tests completed: mode=$env:GO_TEST_MODE, targets=$($targets.Count), elapsed_seconds=$([int]([DateTime]::UtcNow - $startedAt).TotalSeconds)"
+          exit 0
+        }
+
+        # On Windows full runs, split rule packages and core/whole-registry
+        # consumers into two sequential waves on the same runner so Wave 1
+        # warms the Go build cache in bounded ~300-package chunks and Wave 2 links the
+        # whole-registry test binaries with a small cmd/go action graph and
+        # zero rule recompilation.
+        $allPackages = @(go list ./cmd/... ./internal/... | Where-Object { $_.Trim() -ne '' })
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Write-Host "Go tests completed: mode=$env:GO_TEST_MODE, targets=$($targets.Count), elapsed_seconds=$([int]([DateTime]::UtcNow - $startedAt).TotalSeconds)"
+        $ruleWave = @($allPackages | Where-Object { $_ -match '/rules/' })
+        $coreWave = @($allPackages | Where-Object { -not ($_ -match '/rules/') }) + @('github.com/microsoft/TypeScript/tsc/shim/checker')
+        if ($ruleWave.Count -eq 0 -or $coreWave.Count -eq 0 -or ($ruleWave.Count + $coreWave.Count) -ne ($allPackages.Count + 1)) {
+          throw "Windows full-run wave partition mismatch: rules=$($ruleWave.Count), core=$($coreWave.Count), total=$($allPackages.Count)"
+        }
+        $wave1File = Join-Path $env:RUNNER_TEMP 'go-test-wave1-rules.txt'
+        $wave2File = Join-Path $env:RUNNER_TEMP 'go-test-wave2-core.txt'
+        [System.IO.File]::WriteAllLines($wave1File, [string[]]$ruleWave)
+        [System.IO.File]::WriteAllLines($wave2File, [string[]]$coreWave)
+
+        $exitCode = 0
+        Write-Host "Running Windows Wave 1 (rules): $($ruleWave.Count) packages..."
+        $wave1Start = [DateTime]::UtcNow
+        & $goToolsExe run $memoryBudgetMiB $packageParallelism test --targets-file $wave1File @compilerArgs @parallelArgs -count=1
+        if ($LASTEXITCODE -ne 0) { $exitCode = $LASTEXITCODE }
+        Write-Host "Windows Wave 1 completed: packages=$($ruleWave.Count), elapsed_seconds=$([int]([DateTime]::UtcNow - $wave1Start).TotalSeconds), exit_code=$LASTEXITCODE"
+
+        Write-Host "Running Windows Wave 2 (core + shim): $($coreWave.Count) packages..."
+        $wave2Start = [DateTime]::UtcNow
+        & $goToolsExe run $memoryBudgetMiB $packageParallelism test --targets-file $wave2File @compilerArgs @parallelArgs -count=1
+        if ($LASTEXITCODE -ne 0 -and $exitCode -eq 0) { $exitCode = $LASTEXITCODE }
+        Write-Host "Windows Wave 2 completed: packages=$($coreWave.Count), elapsed_seconds=$([int]([DateTime]::UtcNow - $wave2Start).TotalSeconds), exit_code=$LASTEXITCODE"
+
+        if ($exitCode -ne 0) { exit $exitCode }
+        Write-Host "Go tests completed: mode=$env:GO_TEST_MODE, packages=$($ruleWave.Count + $coreWave.Count), elapsed_seconds=$([int]([DateTime]::UtcNow - $startedAt).TotalSeconds)"
