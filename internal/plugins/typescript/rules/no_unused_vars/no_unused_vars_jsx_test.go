@@ -1,53 +1,201 @@
+// cspell:ignore jsxdev jsximportsource jsxruntime
 package no_unused_vars
 
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-// TestNoUnusedVarsJsxFactory covers the JSX factory pragma being marked as used
-// whenever a file contains JSX, in every jsx runtime. This mirrors
-// @typescript-eslint/parser's `jsxPragma` baseline (default "React"), which
-// treats the factory as used on any JSX regardless of runtime. Before the fix
-// this only worked for jsx: "preserve"/"react-native".
+// TestNoUnusedVarsJsxFactory covers implicit JSX factory usage across classic,
+// preserved, and automatic JSX runtimes. Under automatic runtimes (`react-jsx`,
+// `react-jsxdev`, `jsxImportSource`, `@jsxRuntime automatic`,
+// `@jsxImportSource`), JSX does not consume a local factory binding (aligning
+// with TypeScript emit and typescript-eslint >= 8.74).
 func TestNoUnusedVarsJsxFactory(t *testing.T) {
+	root := fixtures.GetRootDir()
+	const (
+		reactJSXDevConfig          = "tsconfig.react-jsxdev.json"
+		preserveImportSourceConfig = "tsconfig.preserve-import-source.json"
+		reactJSXStaleFactoryConfig = "tsconfig.react-jsx-stale-factory.json"
+	)
+	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
+  "compilerOptions": { "jsx": "react-jsxdev", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, preserveImportSourceConfig): `{
+  "compilerOptions": { "jsx": "preserve", "jsxImportSource": "preact", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, reactJSXStaleFactoryConfig): `{
+  "compilerOptions": { "jsx": "react-jsx", "jsxFactory": "h", "jsxFragmentFactory": "Fragment", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+	})
+
 	valid := []rule_tester.ValidTestCase{
-		// react-jsx (automatic runtime): React is referenced only by JSX.
-		{
-			Code:     "import React from 'react';\nexport const A = () => <div />;\n",
-			Tsx:      true,
-			TSConfig: "tsconfig.react-jsx.json",
-		},
-		// react-jsx: fragment-only usage still marks the factory.
-		{
-			Code:     "import React from 'react';\nexport const A = () => <></>;\n",
-			Tsx:      true,
-			TSConfig: "tsconfig.react-jsx.json",
-		},
-		// react-jsx: mixed import where the named binding is used in code and
-		// the default (React) is used only by JSX — neither is reported.
-		{
-			Code:     "import React, { useMemo } from 'react';\nexport const A = () => {\n  useMemo(() => 1, []);\n  return <div />;\n};\n",
-			Tsx:      true,
-			TSConfig: "tsconfig.react-jsx.json",
-		},
-		// classic react runtime: TS resolves JSX to React.createElement, but the
-		// reference is implicit (no identifier node), so it must still be marked.
+		// classic react runtime: TS resolves JSX to React.createElement.
 		{
 			Code:     "import React from 'react';\nexport const A = () => <div />;\n",
 			Tsx:      true,
 			TSConfig: "tsconfig.react.json",
 		},
-		// preserve (default fixture): unchanged behavior — still not reported.
+		// preserve (default fixture, without jsxImportSource): conservatively keeps React.
 		{
 			Code: "import React from 'react';\nexport const A = () => <div />;\n",
 			Tsx:  true,
 		},
+		// react-jsx overridden per-file with `@jsxRuntime classic`: React IS used.
+		{
+			Code:     "/** @jsxRuntime classic */\nimport React from 'react';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+		},
+		// react-jsx overridden per-file with `@jsxRuntime classic` and custom `@jsx` / `@jsxFrag`.
+		{
+			Code:     "/** @jsxRuntime classic */\n/** @jsx h */\n/** @jsxFrag Frag */\nimport { h, Frag } from 'preact';\nexport const A = () => <><div /></>;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+		},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
+		// react-jsx (automatic runtime): React is NOT marked used by JSX.
+		{
+			Code:     "import React from 'react';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "export const A = () => <div />;\n",
+					}},
+				},
+			},
+		},
+		// react-jsx with enableAutofixRemoval.imports removes unused React import.
+		{
+			Code:     "import React from 'react';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"export const A = () => <div />;\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 8},
+			},
+		},
+		// react-jsxdev (automatic runtime): React is NOT marked used by JSX.
+		{
+			Code:     "import React from 'react';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			TSConfig: reactJSXDevConfig,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "export const A = () => <div />;\n",
+					}},
+				},
+			},
+		},
+		// react-jsx: fragment-only usage does NOT mark React used.
+		{
+			Code:     "import React from 'react';\nexport const A = () => <></>;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "export const A = () => <></>;\n",
+					}},
+				},
+			},
+		},
+		// react-jsx: mixed import reports unused default React and autofixes it.
+		{
+			Code:     "import React, { useMemo } from 'react';\nexport const A = () => {\n  useMemo(() => 1, []);\n  return <div />;\n};\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"import  { useMemo } from 'react';\nexport const A = () => {\n  useMemo(() => 1, []);\n  return <div />;\n};\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 8},
+			},
+		},
+		// preserve + jsxImportSource: TypeScript uses automatic runtime.
+		{
+			Code:     "import React from 'react';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			TSConfig: preserveImportSourceConfig,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "export const A = () => <div />;\n",
+					}},
+				},
+			},
+		},
+		// classic react overridden per-file with `@jsxRuntime automatic`.
+		{
+			Code:     "/** @jsxRuntime automatic */\nimport React from 'react';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 2, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "/** @jsxRuntime automatic */\nexport const A = () => <div />;\n",
+					}},
+				},
+			},
+		},
+		// classic react overridden per-file with `@jsxImportSource`.
+		{
+			Code:     "/** @jsxImportSource preact */\nimport React from 'react';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 2, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "/** @jsxImportSource preact */\nexport const A = () => <div />;\n",
+					}},
+				},
+			},
+		},
+		// react-jsx with stale jsxFactory / jsxFragmentFactory (TS5089): automatic
+		// runtime ignores classic factory options, so both are reported unused.
+		{
+			Code:     "import { h, Fragment } from 'preact';\nexport const A = () => <><div /></>;\n",
+			Tsx:      true,
+			TSConfig: reactJSXStaleFactoryConfig,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedVar",
+						Output:    "import { Fragment } from 'preact';\nexport const A = () => <><div /></>;\n",
+					}},
+				},
+				{
+					MessageId: "unusedVar", Line: 1, Column: 13,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "export const A = () => <><div /></>;\n",
+					}},
+				},
+			},
+		},
 		// react-jsx: React imported but the file has no JSX at all → genuinely
 		// unused, still reported.
 		{
@@ -65,7 +213,7 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 			},
 		},
 		// react-jsx: a non-pragma import that is unused must still be reported
-		// even though the file contains JSX — only the JSX factory is exempt.
+		// even though the file contains JSX.
 		{
 			Code:     "import { Foo } from './foo';\nexport const A = () => <div />;\n",
 			Tsx:      true,
@@ -80,9 +228,8 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 				},
 			},
 		},
-		// react-jsx: documented gap — a custom pragma declared via `@jsx X` is
-		// NOT recognized (that requires eslint-plugin-react's jsx-uses-react,
-		// which is a no-op in rslint), so `X` is still reported.
+		// react-jsx: `@jsx X.createElement` without `@jsxRuntime classic` is
+		// ignored by TypeScript's automatic runtime, so `X` is unused.
 		{
 			Code:     "/** @jsx X.createElement */\nimport X from './x';\nexport const A = () => <div />;\n",
 			Tsx:      true,
@@ -101,5 +248,5 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 		},
 	}
 
-	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnusedVarsRule, valid, invalid)
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &NoUnusedVarsRule, valid, invalid)
 }

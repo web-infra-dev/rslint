@@ -1069,8 +1069,8 @@ export interface I {
   [k(<div />)]: number;
 }`,
 			},
-			// Parameter-default JSX before body `type React` does not see body type,
-			// so a later JSX element in g(React) still resolves g's parameter.
+			// Parameter-default JSX before body `type React` does not see body
+			// declarations, while g(React) resolves its own parameter.
 			{
 				Tsx: true,
 				Code: `export function f(x = <div />) { type React = number; const y: React = 1; return [x, y]; }
@@ -1105,15 +1105,6 @@ export const root = <div />;
 export function renderWith(React: unknown) {
   return <i />;
 }`,
-			},
-			// Automatic JSX pragma mode: declaration after first JSX is skipped
-			// at the first JSX node, then credited by a subsequent JSX node.
-			{
-				Tsx:      true,
-				TSConfig: "tsconfig.react-jsx.json",
-				Code: `export const a = <div />;
-const React = 1;
-export const b = <span />;`,
 			},
 			// Classic JSX skips non-instantiated (type-only) namespaces that
 			// TypeScript erases at emit time so the outer factory import stays used.
@@ -1170,34 +1161,39 @@ import React from 'react';
 export const App = () => <div />;`,
 			},
 			// ConditionalType.FalseType is outside the `infer React` scope, so
-			// `<div />` there does not consume the pragma lookup before `g(React)`.
+			// in classic JSX `<div />` resolves outer `import React` rather than `infer React`.
 			{
 				Tsx:      true,
-				TSConfig: "tsconfig.react-jsx.json",
-				Code: `declare function k(x: unknown): symbol;
+				TSConfig: "tsconfig.react.json",
+				Code: `import React from 'react';
+declare function k(x: unknown): symbol;
 export type T<X> = X extends infer React
   ? React
-  : { [k(<div />)]: number };
-export function g(React: unknown) {
-  return <span />;
-}`,
+  : { [k(<div />)]: number };`,
 			},
-			// Function type parameters are not yet visible during parameter
-			// defaults in upstream Referencer, so `<div />` there does not
-			// consume the pragma lookup or shadow an outer `import React`.
+			// Function type parameters do not shadow an outer `import React` in classic JSX.
 			{
 				Tsx:      true,
-				TSConfig: "tsconfig.react-jsx.json",
+				TSConfig: "tsconfig.react.json",
 				Code: `import React from 'react';
-export function f<React>(a = <div />, React?: unknown) {
-  return [a, React];
+export function f<React>(a: React = <div /> as any) {
+  return a;
 }`,
+			},
+			// Inline `/* global React */` and custom `/* global h */` are marked used
+			// by unshadowed classic JSX sites.
+			{
+				Tsx:      true,
+				TSConfig: "tsconfig.react.json",
+				Code: `/* global React */
+export const el = <div />;`,
 			},
 			{
 				Tsx:      true,
-				TSConfig: "tsconfig.react-jsx.json",
-				Code: `export function f<React>(a: React = <div />) { return a; }
-export function g(React: unknown) { return <span />; }`,
+				TSConfig: "tsconfig.react.json",
+				Code: `/** @jsx h */
+/* global h */
+export const el = <div />;`,
 			},
 			{
 				Code:    `export function f(_a: any) { var [_a] = [1]; }`,
@@ -1351,21 +1347,43 @@ f({});`,
 					Column:    5,
 				}},
 			},
-			// Automatic JSX (`react-jsx`) stops after the first resolved factory
-			// binding and accounts for declaration order.
+			// Automatic JSX (`react-jsx`) never marks any `React` binding as used.
 			{
 				Tsx:      true,
 				TSConfig: "tsconfig.react-jsx.json",
 				Code: `import React from 'react';
 export const outside = <div />;
 export function view(React: unknown) { return <span />; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar",
+						Line:      1,
+						Column:    8,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedImportDeclaration",
+							Output: `export const outside = <div />;
+export function view(React: unknown) { return <span />; }`,
+						}},
+					},
+					{
+						MessageId: "unusedVar",
+						Line:      3,
+						Column:    22,
+					},
+				},
+			},
+			{
+				Tsx:      true,
+				TSConfig: "tsconfig.react-jsx.json",
+				Code: `export const a = <div />;
+const React = 1;
+export const b = <span />;`,
 				Errors: []rule_tester.InvalidTestCaseError{{
 					MessageId: "unusedVar",
-					Line:      3,
-					Column:    22,
+					Line:      2,
+					Column:    7,
 				}},
 			},
-			// Automatic JSX does not credit a binding declared after the JSX node.
 			{
 				Tsx:      true,
 				TSConfig: "tsconfig.react-jsx.json",
@@ -1386,11 +1404,26 @@ export function f() {
   const React = {};
   return icon;
 }`,
-				Errors: []rule_tester.InvalidTestCaseError{{
-					MessageId: "unusedVar",
-					Line:      4,
-					Column:    9,
-				}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar",
+						Line:      1,
+						Column:    8,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedImportDeclaration",
+							Output: `export function f() {
+  const icon = <div />;
+  const React = {};
+  return icon;
+}`,
+						}},
+					},
+					{
+						MessageId: "unusedVar",
+						Line:      4,
+						Column:    9,
+					},
+				},
 			},
 			{
 				Tsx:      true,
@@ -1402,8 +1435,6 @@ export function f() {
 					Column:    32,
 				}},
 			},
-			// Merged type declared before JSX + value declared after JSX in the
-			// same scope does not credit the later value in pragma mode.
 			{
 				Tsx:      true,
 				TSConfig: "tsconfig.react-jsx.json",
@@ -1411,14 +1442,14 @@ export function f() {
 type React = number;
 export const a = <div />;
 const React = 1;`,
-				Errors: []rule_tester.InvalidTestCaseError{{
-					MessageId: "unusedVar",
-					Line:      4,
-					Column:    7,
-				}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar",
+						Line:      4,
+						Column:    7,
+					},
+				},
 			},
-			// First JSX inside a named function expression named `React` consumes
-			// the factory lookup in automatic mode, leaving `import React` unused.
 			{
 				Tsx:      true,
 				TSConfig: "tsconfig.react-jsx.json",
@@ -1480,9 +1511,8 @@ declare var [x]: [number];`,
 					Column:    5,
 				}},
 			},
-			// JSX inside an interface computed key inside f(React) credits f's
-			// parameter first and consumes the per-file factory lookup in
-			// automatic mode.
+			// Under automatic JSX (`react-jsx`), JSX inside interface computed
+			// keys and outside does not credit either `import React` or `f`'s parameter.
 			{
 				Tsx:      true,
 				TSConfig: "tsconfig.react-jsx.json",
@@ -1494,24 +1524,30 @@ export function f(React: unknown) {
   return x;
 }
 export const other = <span />;`,
-				Errors: []rule_tester.InvalidTestCaseError{{
-					MessageId: "unusedVar",
-					Line:      1,
-					Column:    8,
-					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
-						MessageId: "removeUnusedImportDeclaration",
-						Output: `declare function k(x: unknown): symbol;
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar",
+						Line:      1,
+						Column:    8,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+							MessageId: "removeUnusedImportDeclaration",
+							Output: `declare function k(x: unknown): symbol;
 export function f(React: unknown) {
   interface I { [k(<div />)]: number; }
   const x: I = {} as any;
   return x;
 }
 export const other = <span />;`,
-					}},
-				}},
+						}},
+					},
+					{
+						MessageId: "unusedVar",
+						Line:      3,
+						Column:    19,
+					},
+				},
 			},
-			// Enclosing type-only `React` consumes the per-file factory lookup
-			// in automatic mode without marking the type binding used.
+			// Under automatic JSX (`react-jsx`), `g`'s parameter `React` is unused.
 			{
 				Tsx:      true,
 				TSConfig: "tsconfig.react-jsx.json",
@@ -1592,39 +1628,60 @@ func TestNoUnusedVarsIndependentJsxFactoryAndFragment(t *testing.T) {
 		return diags
 	}
 
-	t.Run("shared root name for jsxFactory and jsxFragmentFactory tracks independently", func(t *testing.T) {
-		for _, jsxMode := range []string{"react-jsx", "react"} {
-			t.Run(jsxMode, func(t *testing.T) {
-				tsconfig := fmt.Sprintf(`{"compilerOptions":{"jsx":%q,"jsxFactory":"preact.h","jsxFragmentFactory":"preact.Fragment","noLib":true},"files":["app.tsx"]}`, jsxMode)
-				code := `import preact from 'preact';
+	t.Run("shared root name for jsxFactory and jsxFragmentFactory tracks classic and ignores stale options in react-jsx", func(t *testing.T) {
+		code := `import preact from 'preact';
 export const el = <div />;
 export function f(preact: unknown) {
   return <></>;
 }
 `
-				if diags := runTSX(t, tsconfig, code); len(diags) != 0 {
-					t.Fatalf("expected 0 diagnostics, got %#v", diags)
-				}
-			})
+		classicTsconfig := `{"compilerOptions":{"jsx":"react","jsxFactory":"preact.h","jsxFragmentFactory":"preact.Fragment","noLib":true},"files":["app.tsx"]}`
+		if diags := runTSX(t, classicTsconfig, code); len(diags) != 0 {
+			t.Fatalf("classic expected 0 diagnostics, got %#v", diags)
+		}
+
+		autoTsconfig := `{"compilerOptions":{"jsx":"react-jsx","jsxFactory":"preact.h","jsxFragmentFactory":"preact.Fragment","noLib":true},"files":["app.tsx"]}`
+		if diags := runTSX(t, autoTsconfig, code); len(diags) != 2 {
+			t.Fatalf("react-jsx expected 2 unused preact diagnostics, got %#v", diags)
 		}
 	})
 
-	t.Run("exported outer factory still allows inner fragment binding with same root name", func(t *testing.T) {
-		for _, jsxMode := range []string{"react-jsx", "react"} {
-			t.Run(jsxMode, func(t *testing.T) {
-				tsconfig := fmt.Sprintf(`{"compilerOptions":{"jsx":%q,"jsxFactory":"React.createElement","jsxFragmentFactory":"React.Fragment","noLib":true},"files":["app.tsx"]}`, jsxMode)
-				code := `/* exported React */
-var React: any;
+	t.Run("exported outer factory still allows inner fragment binding in classic and reports it in react-jsx", func(t *testing.T) {
+		code := `export var React: any;
 const el = <div />;
 function f(React: unknown) {
   return <></>;
 }
 void [el, f];
 `
-				if diags := runTSX(t, tsconfig, code); len(diags) != 0 {
-					t.Fatalf("expected 0 diagnostics, got %#v", diags)
-				}
-			})
+		classicTsconfig := `{"compilerOptions":{"jsx":"react","jsxFactory":"React.createElement","jsxFragmentFactory":"React.Fragment","noLib":true},"files":["app.tsx"]}`
+		if diags := runTSX(t, classicTsconfig, code); len(diags) != 0 {
+			t.Fatalf("classic expected 0 diagnostics, got %#v", diags)
+		}
+
+		autoTsconfig := `{"compilerOptions":{"jsx":"react-jsx","jsxFactory":"React.createElement","jsxFragmentFactory":"React.Fragment","noLib":true},"files":["app.tsx"]}`
+		if diags := runTSX(t, autoTsconfig, code); len(diags) != 1 {
+			t.Fatalf("react-jsx expected 1 unused parameter React diagnostic, got %#v", diags)
+		}
+	})
+
+	t.Run("inline global JSX factory stays unused when shadowed or under react-jsx", func(t *testing.T) {
+		shadowed := `/* global React */
+export function f(React: unknown) {
+  return <div />;
+}
+`
+		classicTsconfig := `{"compilerOptions":{"jsx":"react","noLib":true},"files":["app.tsx"]}`
+		if diags := runTSX(t, classicTsconfig, shadowed); len(diags) != 1 {
+			t.Fatalf("classic shadowed inline global expected 1 diagnostic, got %#v", diags)
+		}
+
+		autoCode := `/* global React */
+export const el = <div />;
+`
+		autoTsconfig := `{"compilerOptions":{"jsx":"react-jsx","noLib":true},"files":["app.tsx"]}`
+		if diags := runTSX(t, autoTsconfig, autoCode); len(diags) != 1 {
+			t.Fatalf("react-jsx inline global expected 1 diagnostic, got %#v", diags)
 		}
 	})
 
@@ -1723,6 +1780,11 @@ export const root = <><div />{label}</>;
 				name: "@jsx is enough for files without fragments",
 				code: "/** @jsx h */\nimport { h } from './factory.js';\nimport { spare } from './spare.js';\nexport const root = <div />;\n",
 				want: "/** @jsx h */\nimport { h } from './factory.js';\nexport const root = <div />;\n",
+			},
+			{
+				name: "@jsxRuntime automatic knows no factory is required and autofixes unused React",
+				code: "/** @jsxRuntime automatic */\nimport React from 'react';\nexport const root = <><div /></>;\n",
+				want: "/** @jsxRuntime automatic */\nexport const root = <><div /></>;\n",
 			},
 			{
 				name: "@ts-expect-error targeting the import withholds the fix",

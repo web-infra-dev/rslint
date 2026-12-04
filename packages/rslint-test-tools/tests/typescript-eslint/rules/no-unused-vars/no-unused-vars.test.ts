@@ -410,10 +410,9 @@ export const x = 1;
         },
       },
     },
-    // Documented gap: a custom pragma declared via an `@jsx X` comment is not
-    // recognized (that requires eslint-plugin-react's jsx-uses-react, which is a
-    // no-op in rslint), so `X` is still reported even though it is the active
-    // JSX factory for this file.
+    // Under automatic JSX (`jsx: "react-jsx"`), `@jsx X.createElement` is
+    // ignored unless `@jsxRuntime classic` is also present, so `X` is reported
+    // as unused.
     {
       code: `
 /** @jsx X.createElement */
@@ -1197,14 +1196,8 @@ export interface CrossRef<T, U extends T> {}
       `,
       errors: [{ messageId: 'unusedVar' }],
     },
-  ],
-
-  valid: [
-    // jsx: "react-jsx" — React is referenced only by JSX. Matching
-    // @typescript-eslint/parser's jsxPragma default ("React"), the factory is
-    // treated as used whenever JSX is present, so React is NOT reported.
-    // (Reporting it would require opting into parserOptions.jsxPragma=null per
-    // typescript-eslint #3303, which rslint does not expose.)
+    // jsx: "react-jsx" — automatic runtime does not reference React via JSX
+    // (aligns with typescript-eslint >= 8.74).
     {
       code: `
 import React from 'react';
@@ -1213,6 +1206,11 @@ export const ComponentFoo = () => {
   return <div>Foo Foo</div>;
 };
       `,
+      errors: [
+        {
+          messageId: 'unusedVar',
+        },
+      ],
       filename: 'react.tsx',
       languageOptions: {
         parserOptions: {
@@ -1223,7 +1221,7 @@ export const ComponentFoo = () => {
         },
       },
     },
-    // jsx: "react-jsx" — fragment-only usage also marks the React factory used.
+    // jsx: "react-jsx" — fragment-only usage does not mark React used either.
     {
       code: `
 import React from 'react';
@@ -1232,6 +1230,11 @@ export const ComponentFoo = () => {
   return <>Foo</>;
 };
       `,
+      errors: [
+        {
+          messageId: 'unusedVar',
+        },
+      ],
       filename: 'react.tsx',
       languageOptions: {
         parserOptions: {
@@ -1242,6 +1245,9 @@ export const ComponentFoo = () => {
         },
       },
     },
+  ],
+
+  valid: [
     `
 import { ClassDecoratorFactory } from 'decorators';
 @ClassDecoratorFactory()

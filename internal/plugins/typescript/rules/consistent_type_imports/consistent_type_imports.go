@@ -6,10 +6,11 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 //go:embed consistent_type_imports.schema.json
@@ -47,13 +48,6 @@ type reportValueImport struct {
 type sourceImports struct {
 	reports             []*reportValueImport
 	typeOnlyNamedImport *ast.Node
-}
-
-type implicitJSXReferences struct {
-	factory             string
-	fragmentFactory     string
-	factoryUsed         bool
-	fragmentFactoryUsed bool
 }
 
 func messageAvoidImportType() rule.RuleMessage {
@@ -240,10 +234,10 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if hasDecorator {
 			return
 		}
-		implicitJSX := resolveImplicitJSXReferences(ctx, jsxSites, jsxFragmentSites)
+		usedJSXImports := resolveImplicitJSXImportIDs(ctx, orderedSources, jsxSites, jsxFragmentSites)
 		for _, imports := range orderedSources {
 			for _, report := range imports.reports {
-				applyImplicitJSXReferences(report, implicitJSX)
+				applyImplicitJSXReferences(report, usedJSXImports)
 				if len(report.typeSpecifiers) == 0 {
 					continue
 				}
@@ -267,52 +261,78 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	return listeners
 }
 
-func resolveImplicitJSXReferences(ctx rule.RuleContext, jsxSites, fragmentSites []*ast.Node) implicitJSXReferences {
-	if ctx.Program() == nil || ctx.Program().Options() == nil {
-		return implicitJSXReferences{}
+func resolveImplicitJSXImportIDs(
+	ctx rule.RuleContext,
+	orderedSources []*sourceImports,
+	jsxSites []*ast.Node,
+	fragmentSites []*ast.Node,
+) map[*ast.Node]bool {
+	if len(jsxSites) == 0 && len(fragmentSites) == 0 {
+		return nil
 	}
-	options := ctx.Program().Options()
-	factory := "React"
-	if options.JsxFactory != "" {
-		factory = typescriptutil.JSXFactoryRoot(options.JsxFactory)
+	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	if jsx.Automatic {
+		return nil
 	}
-	fragmentFactory := ""
-	if options.JsxFragmentFactory != "" {
-		fragmentFactory = typescriptutil.JSXFactoryRoot(options.JsxFragmentFactory)
+	factory, fragment := jsx.Factory, jsx.Fragment
+	if fragment == factory {
+		fragment = ""
 	}
-	return implicitJSXReferences{
-		factory:             factory,
-		fragmentFactory:     fragmentFactory,
-		factoryUsed:         hasUnshadowedJSXSite(ctx, jsxSites, factory),
-		fragmentFactoryUsed: hasUnshadowedJSXSite(ctx, fragmentSites, fragmentFactory),
+	needFactory, needFragment := false, false
+	for _, imports := range orderedSources {
+		for _, report := range imports.reports {
+			for _, specifier := range report.typeSpecifiers {
+				name := specifier.name.Text()
+				if factory != "" && name == factory {
+					needFactory = true
+				}
+				if fragment != "" && name == fragment {
+					needFragment = true
+				}
+			}
+		}
 	}
+	if !needFactory && !needFragment {
+		return nil
+	}
+
+	manager := scopeanalysis.Declarations(ctx)
+	var used map[*ast.Node]bool
+	mark := func(sites []*ast.Node, name string) {
+		for _, site := range sites {
+			decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, site, name, jsx.PreserveConstEnums)
+			for _, binding := range decls {
+				if binding.Kind == scope.DefImport && binding.IsValueBinding && binding.ID != nil {
+					if used == nil {
+						used = make(map[*ast.Node]bool)
+					}
+					used[binding.ID] = true
+				}
+			}
+		}
+	}
+	if needFactory {
+		mark(jsxSites, factory)
+	}
+	if needFragment {
+		mark(fragmentSites, fragment)
+	}
+	return used
 }
 
-func applyImplicitJSXReferences(report *reportValueImport, implicit implicitJSXReferences) {
+func applyImplicitJSXReferences(report *reportValueImport, usedJSXImports map[*ast.Node]bool) {
+	if len(usedJSXImports) == 0 {
+		return
+	}
 	remaining := report.typeSpecifiers[:0]
 	for _, specifier := range report.typeSpecifiers {
-		used := implicit.factoryUsed && specifier.name.Text() == implicit.factory
-		used = used || implicit.fragmentFactoryUsed && specifier.name.Text() == implicit.fragmentFactory
-		if used {
+		if usedJSXImports[specifier.name] {
 			report.valueSpecifiers = append(report.valueSpecifiers, specifier)
 		} else {
 			remaining = append(remaining, specifier)
 		}
 	}
 	report.typeSpecifiers = remaining
-}
-
-func hasUnshadowedJSXSite(ctx rule.RuleContext, sites []*ast.Node, name string) bool {
-	if name == "" || ctx.SourceFile == nil {
-		return false
-	}
-	boundary := ctx.SourceFile.AsNode()
-	for _, site := range sites {
-		if !utils.IsNameShadowedBetween(site, boundary, name) {
-			return true
-		}
-	}
-	return false
 }
 
 func importSource(node *ast.Node) string {

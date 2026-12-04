@@ -18,6 +18,7 @@
 import { describe, test, expect } from 'rstack/test';
 
 import { lintFile } from '../../eslint-plugin/project-frame.js';
+import { lintFile as runLintFile } from '../../../../rslint/src/eslint-plugin/linter/ecma-language-plugin.js';
 import type { LoadedPlugins } from '../../../../rslint/src/eslint-plugin/plugin/plugin-loader.js';
 import type { RuleContext } from '../../../../rslint/src/eslint-plugin/linter/context.js';
 import type { ESTreeNode } from '../../../../rslint/src/languages/js/types.js';
@@ -26,7 +27,7 @@ import {
   seedEcmaGlobals,
   seedGlobals,
 } from '../../../../rslint/src/languages/js/scope-factory.js';
-import { projectSyntax } from './project-frame.js';
+import { projectFrame, projectSyntax } from './project-frame.js';
 
 interface Probe {
   globalScopeType?: string;
@@ -384,5 +385,368 @@ describe('scope-factory: global access aliases', () => {
     expect(variables).toContain(lexical);
     expect(lexical).not.toHaveProperty('writeable');
     expect(lexical).not.toHaveProperty('eslintImplicitGlobalSetting');
+  });
+});
+
+describe('scope-factory: JSX runtime & pragma resolution matches Go rules', () => {
+  function referenceCountFor(
+    code: string,
+    bindingName: string,
+    options: {
+      filePath?: string;
+      compilerOptions?: {
+        jsx?: number;
+        jsxFactory?: string;
+        jsxFragmentFactory?: string;
+        jsxImportSource?: string;
+        reactNamespace?: string;
+      };
+      useTsScope?: boolean;
+      jsxPragma?: string | null;
+      jsxFragmentName?: string | null;
+    } = {},
+  ): number {
+    const filePath = options.filePath ?? 'view.tsx';
+    const ast = projectSyntax(filePath, code, 'module').ast;
+    const manager = makeScopeManagerFactory(ast, {
+      filePath,
+      sourceText: code,
+      sourceType: 'module',
+      useTsScope: options.useTsScope,
+      compilerOptions: options.compilerOptions,
+      jsxPragma: options.jsxPragma,
+      jsxFragmentName: options.jsxFragmentName,
+    })() as {
+      globalScope: {
+        childScopes: Array<{
+          set: Map<string, { references: unknown[] }>;
+        }>;
+      };
+    };
+    const moduleScope = manager.globalScope.childScopes[0];
+    return moduleScope?.set.get(bindingName)?.references.length ?? -1;
+  }
+
+  test('react-jsx and react-jsxdev do not reference React or stale factories', () => {
+    const code = "import React from 'react';\nexport const el = <div />;\n";
+    expect(
+      referenceCountFor(code, 'React', { compilerOptions: { jsx: 4 } }),
+    ).toBe(0);
+    expect(
+      referenceCountFor(code, 'React', { compilerOptions: { jsx: 5 } }),
+    ).toBe(0);
+
+    const staleFactoryCode =
+      "import { h, Fragment } from 'preact';\nexport const el = <><div /></>;\n";
+    expect(
+      referenceCountFor(staleFactoryCode, 'h', {
+        compilerOptions: {
+          jsx: 4,
+          jsxFactory: 'h',
+          jsxFragmentFactory: 'Fragment',
+        },
+      }),
+    ).toBe(0);
+    expect(
+      referenceCountFor(staleFactoryCode, 'Fragment', {
+        compilerOptions: {
+          jsx: 4,
+          jsxFactory: 'h',
+          jsxFragmentFactory: 'Fragment',
+        },
+      }),
+    ).toBe(0);
+  });
+
+  test('preserve + jsxImportSource selects automatic runtime', () => {
+    const code = "import React from 'react';\nexport const el = <div />;\n";
+    expect(
+      referenceCountFor(code, 'React', {
+        compilerOptions: { jsx: 1, jsxImportSource: 'preact' },
+      }),
+    ).toBe(0);
+  });
+
+  test('classic react and bare preserve still reference React', () => {
+    const code = "import React from 'react';\nexport const el = <div />;\n";
+    expect(
+      referenceCountFor(code, 'React', { compilerOptions: { jsx: 2 } }),
+    ).toBe(1);
+    expect(
+      referenceCountFor(code, 'React', { compilerOptions: { jsx: 1 } }),
+    ).toBe(1);
+  });
+
+  test('leading file pragmas override compiler options and honor shebang', () => {
+    // @jsxRuntime automatic overrides classic react
+    expect(
+      referenceCountFor(
+        "/** @jsxRuntime automatic */\nimport React from 'react';\nexport const el = <div />;\n",
+        'React',
+        { compilerOptions: { jsx: 2 } },
+      ),
+    ).toBe(0);
+
+    // @jsxImportSource overrides classic react
+    expect(
+      referenceCountFor(
+        "/** @jsxImportSource preact */\nimport React from 'react';\nexport const el = <div />;\n",
+        'React',
+        { compilerOptions: { jsx: 2 } },
+      ),
+    ).toBe(0);
+
+    // @jsxRuntime classic overrides react-jsx (even after a shebang)
+    expect(
+      referenceCountFor(
+        "#!/usr/bin/env node\n/** @jsxRuntime classic */\n/** @jsx h */\n/** @jsxFrag Frag */\nimport { h, Frag } from 'preact';\nexport const el = <><div /></>;\n",
+        'h',
+        { compilerOptions: { jsx: 4 } },
+      ),
+    ).toBe(1);
+    expect(
+      referenceCountFor(
+        "#!/usr/bin/env node\n/** @jsxRuntime classic */\n/** @jsx h */\n/** @jsxFrag Frag */\nimport { h, Frag } from 'preact';\nexport const el = <><div /></>;\n",
+        'Frag',
+        { compilerOptions: { jsx: 4 } },
+      ),
+    ).toBe(1);
+
+    // Non-leading @jsxRuntime automatic comment is ignored
+    expect(
+      referenceCountFor(
+        "import React from 'react';\n/** @jsxRuntime automatic */\nexport const el = <div />;\n",
+        'React',
+        { compilerOptions: { jsx: 2 } },
+      ),
+    ).toBe(1);
+
+    // Invalid @jsx falls back to compiler jsxFactory / React
+    expect(
+      referenceCountFor(
+        "/** @jsx h-make */\nimport React from 'react';\nexport const el = <div />;\n",
+        'React',
+        { compilerOptions: { jsx: 2 } },
+      ),
+    ).toBe(1);
+  });
+
+  test('classic reactNamespace and default Fragment fallback match TypeScript', () => {
+    expect(
+      referenceCountFor(
+        "import CustomNS from 'custom';\nexport const el = <div />;\n",
+        'CustomNS',
+        { compilerOptions: { jsx: 2, reactNamespace: 'CustomNS' } },
+      ),
+    ).toBe(1);
+    expect(
+      referenceCountFor(
+        "import React from 'react';\nimport { h } from 'preact';\nexport const el = <></>;\n",
+        'React',
+        { compilerOptions: { jsx: 2, jsxFactory: 'h' } },
+      ),
+    ).toBe(1);
+  });
+
+  test('syntax-only pragmas, explicit null overrides, TS5053, and entity-name edge cases match Go', () => {
+    // Syntax-only `@jsx h` without `@jsxFrag` falls back to `React` for fragments (not `Fragment`).
+    const syntaxOnlyH =
+      "/** @jsx h */\nimport React from 'react';\nimport { h, Fragment } from 'preact';\nexport const el = <></>;\n";
+    expect(referenceCountFor(syntaxOnlyH, 'h')).toBe(1);
+    expect(referenceCountFor(syntaxOnlyH, 'React')).toBe(1);
+    expect(referenceCountFor(syntaxOnlyH, 'Fragment')).toBe(0);
+
+    // Syntax-only `@jsxRuntime automatic` disables implicit factory references.
+    expect(
+      referenceCountFor(
+        "/** @jsxRuntime automatic */\nimport React from 'react';\nexport const el = <><div /></>;\n",
+        'React',
+      ),
+    ).toBe(0);
+
+    // `@jsxFrag` suppresses compiler `jsxFragmentFactory` even when unparseable.
+    expect(
+      referenceCountFor(
+        "/** @jsxFrag bad-frag */\nimport { ConfigFrag } from 'ui';\nimport React from 'react';\nexport const el = <></>;\n",
+        'ConfigFrag',
+        { compilerOptions: { jsx: 2, jsxFragmentFactory: 'ConfigFrag' } },
+      ),
+    ).toBe(0);
+
+    // `@jsxRuntime classic` beats `@jsxImportSource`.
+    expect(
+      referenceCountFor(
+        "/** @jsxImportSource preact */\n/** @jsxRuntime classic */\nimport React from 'react';\nexport const el = <div />;\n",
+        'React',
+        { compilerOptions: { jsx: 4 } },
+      ),
+    ).toBe(1);
+
+    // Explicit `jsxPragma: null` option overrides compiler options.
+    expect(
+      referenceCountFor(
+        "import React from 'react';\nexport const el = <div />;\n",
+        'React',
+        { compilerOptions: { jsx: 2 }, jsxPragma: null },
+      ),
+    ).toBe(0);
+
+    // TS5053: unparseable `jsxFactory` ignores `reactNamespace` and falls back to `React`,
+    // while fragments still fall back to `reactNamespace`.
+    const ts5053Code =
+      "import React from 'react';\nimport CustomNS from 'custom';\nexport const el = <></>;\n";
+    expect(
+      referenceCountFor(ts5053Code, 'React', {
+        compilerOptions: {
+          jsx: 2,
+          jsxFactory: 'bad-factory',
+          reactNamespace: 'CustomNS',
+        },
+      }),
+    ).toBe(1);
+    expect(
+      referenceCountFor(ts5053Code, 'CustomNS', {
+        compilerOptions: {
+          jsx: 2,
+          jsxFactory: 'bad-factory',
+          reactNamespace: 'CustomNS',
+        },
+      }),
+    ).toBe(1);
+
+    // Entity name parsing supports inline comments, ZWSP, and Unicode escapes.
+    expect(
+      referenceCountFor(
+        "import { h } from 'preact';\nexport const el = <div />;\n",
+        'h',
+        { compilerOptions: { jsx: 2, jsxFactory: 'h/*comment*/.make' } },
+      ),
+    ).toBe(1);
+    expect(
+      referenceCountFor(
+        "import { h } from 'preact';\nexport const el = <div />;\n",
+        'h',
+        { compilerOptions: { jsx: 2, jsxFactory: '\u200b\\u0068.make' } },
+      ),
+    ).toBe(1);
+    expect(
+      referenceCountFor(
+        "import { h } from 'preact';\nexport const el = <div />;\n",
+        'h',
+        { compilerOptions: { jsx: 2, jsxFactory: '\\u{68}' } },
+      ),
+    ).toBe(1);
+
+    // U+2028 line separator matches tsgo's `skipNonBlanks` vs `lineEndPos`:
+    // `@jsx\u2028h` is not recognized as `@jsx`, while a trailing `@jsxFrag` on
+    // the next U+2028 line is still extracted.
+    expect(
+      referenceCountFor(
+        "/** @jsx\u2028h\u2028@jsxFrag Frag */\nimport React from 'react';\nimport { h, Frag } from 'preact';\nexport const el = <></>;\n",
+        'h',
+        { compilerOptions: { jsx: 2 } },
+      ),
+    ).toBe(0);
+    expect(
+      referenceCountFor(
+        "/** @jsx\u2028h\u2028@jsxFrag Frag */\nimport React from 'react';\nimport { h, Frag } from 'preact';\nexport const el = <></>;\n",
+        'Frag',
+        { compilerOptions: { jsx: 2 } },
+      ),
+    ).toBe(1);
+
+    // BOM before `#!` prevents shebang recognition (matching tsgo `isShebangTrivia`),
+    // so a pragma after `\uFEFF#!...` is not treated as a leading comment.
+    expect(
+      referenceCountFor(
+        "\uFEFF#!/usr/bin/env node\n/** @jsxRuntime automatic */\nimport React from 'react';\nexport const el = <div />;\n",
+        'React',
+        { compilerOptions: { jsx: 2 } },
+      ),
+    ).toBe(1);
+  });
+
+  test('lintFile forwards compiler JSX options and sourceText to ScopeManager', () => {
+    const probeRefs = (
+      code: string,
+      bindingName: string,
+      compilerOptions: {
+        jsx?: number;
+        jsxFactory?: string;
+        jsxFragmentFactory?: string;
+        jsxImportSource?: string;
+        reactNamespace?: string;
+      },
+    ): number => {
+      let count = -1;
+      const plugins: LoadedPlugins = {
+        plugins: [],
+        rules: new Map<string, unknown>([
+          [
+            'stub/jsx-refs',
+            {
+              meta: { name: 'jsx-refs' },
+              create(ctx: RuleContext) {
+                return {
+                  Program() {
+                    const sm = ctx.sourceCode.scopeManager as {
+                      globalScope: {
+                        childScopes: Array<{
+                          set: Map<string, { references: unknown[] }>;
+                        }>;
+                      };
+                    };
+                    count =
+                      sm.globalScope.childScopes[0]?.set.get(bindingName)
+                        ?.references.length ?? -1;
+                  },
+                };
+              },
+            },
+          ],
+        ]),
+      };
+      const result = runLintFile(
+        {
+          filePath: 'view.tsx',
+          frame: projectFrame('view.tsx', code, 'module'),
+          rules: { 'stub/jsx-refs': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        plugins,
+        () =>
+          ({
+            program: {
+              getCompilerOptions: () => compilerOptions,
+            },
+          }) as unknown as ReturnType<
+            NonNullable<Parameters<typeof runLintFile>[2]>
+          >,
+      );
+      expect(result.ruleErrors).toBeUndefined();
+      return count;
+    };
+
+    const reactCode =
+      "import React from 'react';\nexport const el = <div />;\n";
+    expect(probeRefs(reactCode, 'React', { jsx: 4 })).toBe(0);
+    expect(
+      probeRefs(reactCode, 'React', { jsx: 1, jsxImportSource: 'preact' }),
+    ).toBe(0);
+    expect(
+      probeRefs(
+        "import CustomNS from 'custom';\nexport const el = <div />;\n",
+        'CustomNS',
+        { jsx: 2, reactNamespace: 'CustomNS' },
+      ),
+    ).toBe(1);
+    expect(
+      probeRefs(
+        "/** @jsxRuntime automatic */\nimport React from 'react';\nexport const el = <div />;\n",
+        'React',
+        { jsx: 2 },
+      ),
+    ).toBe(0);
   });
 });

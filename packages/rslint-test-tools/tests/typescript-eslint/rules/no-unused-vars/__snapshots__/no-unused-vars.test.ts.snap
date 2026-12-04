@@ -2679,3 +2679,67 @@ export interface CrossRef<T, U extends T> {}
   "ruleCount": 1,
 }
 `;
+
+exports[`no-unused-vars > invalid 83`] = `
+{
+  "code": "
+import React from 'react';
+
+export const ComponentFoo = () => {
+  return <div>Foo Foo</div>;
+};
+      ",
+  "diagnostics": [
+    {
+      "message": "'React' is defined but never used.",
+      "messageId": "unusedVar",
+      "range": {
+        "end": {
+          "column": 13,
+          "line": 2,
+        },
+        "start": {
+          "column": 8,
+          "line": 2,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unused-vars",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unused-vars > invalid 84`] = `
+{
+  "code": "
+import React from 'react';
+
+export const ComponentFoo = () => {
+  return <>Foo</>;
+};
+      ",
+  "diagnostics": [
+    {
+      "message": "'React' is defined but never used.",
+      "messageId": "unusedVar",
+      "range": {
+        "end": {
+          "column": 13,
+          "line": 2,
+        },
+        "start": {
+          "column": 8,
+          "line": 2,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unused-vars",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "ruleCount": 1,
+}
+`;

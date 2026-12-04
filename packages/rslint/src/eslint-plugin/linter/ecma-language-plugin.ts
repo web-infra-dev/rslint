@@ -286,14 +286,18 @@ function lintFileBody(
     : undefined;
   const scopeCompilerOptions = compilerOptions
     ? {
+        jsx: compilerOptions.jsx,
         jsxFactory: compilerOptions.jsxFactory,
         jsxFragmentFactory: compilerOptions.jsxFragmentFactory,
+        jsxImportSource: compilerOptions.jsxImportSource,
+        reactNamespace: compilerOptions.reactNamespace,
         lib: compilerOptions.lib ? [...compilerOptions.lib] : undefined,
         target: compilerOptions.target,
       }
     : undefined;
   const createScopeManager = makeScopeManagerFactory(ast, {
     filePath: req.filePath,
+    sourceText,
     sourceType: languageOptions?.sourceType ?? 'module',
     ecmaVersion: languageOptions?.ecmaVersion,
     globals,

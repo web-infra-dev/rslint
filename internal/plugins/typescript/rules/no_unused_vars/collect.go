@@ -1,4 +1,3 @@
-// cspell:ignore jsxfrag
 package no_unused_vars
 
 import (
@@ -7,10 +6,10 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 type classifiedReference struct {
@@ -344,7 +343,7 @@ func markImplicitUses(
 	//  - implicit JSX factory / fragment factory usage (only when JSX and a
 	//    matching candidate binding both exist)
 	markAmbientDeclarations(ctx.SourceFile, manager, collected)
-	markJSXFactoryUses(ctx, manager, collected)
+	markJSXFactoryUses(ctx, manager, collected, hasNonGlobalScope)
 }
 
 func isBodylessFunctionLike(node *ast.Node) bool {
@@ -378,8 +377,8 @@ func markVariableByNameFromScope(start *scope.Scope, name string, collected *col
 }
 
 // markClassicJSXFactoryInScope resolves the runtime-emitted value binding of
-// `name` at `node` for classic JSX emit, skipping non-instantiated (type-only)
-// namespaces that TypeScript erases at emit time.
+// `name` at `node` for classic JSX emit, marking either the resolved lexical
+// variable or an unshadowed `/* global */` declaration as used.
 func markClassicJSXFactoryInScope(
 	manager *scope.Manager,
 	node *ast.Node,
@@ -387,114 +386,35 @@ func markClassicJSXFactoryInScope(
 	collected *collectedVariables,
 	preserveConstEnums bool,
 ) bool {
-	pos := node.Pos()
-	for current := manager.EvaluationScope(node); current != nil; current = current.Parent {
-		decls := current.ByName[name]
-		if hasEmittedValueBindingAt(current, pos, decls, preserveConstEnums) {
-			lv := collected.lookupByFirstDecl(decls[0])
-			if lv == nil || lv.eslintUsed {
-				return false
+	decls, resolved := scopeanalysis.ResolveJSXFactoryBinding(manager, node, name, preserveConstEnums)
+	if !resolved {
+		if hasUnusedInlineGlobal(collected, name) {
+			if collected.usedInlineGlobals == nil {
+				collected.usedInlineGlobals = make(map[string]bool)
 			}
-			wasUsed := isVariableUsed(lv)
-			lv.eslintUsed = true
-			return !wasUsed
+			collected.usedInlineGlobals[name] = true
+			return true
 		}
-		if name == "arguments" && current.Kind == scope.KindFunction && current.Block != nil &&
-			current.Block.Kind != ast.KindArrowFunction && current.Block.Body() != nil {
-			return false
-		}
+		return false
 	}
-	return false
-}
-
-func functionHeaderBodyPos(s *scope.Scope, pos int) int {
-	if s.Kind == scope.KindFunction && s.Block != nil {
-		if body := s.Block.Body(); body != nil && pos < body.Pos() {
-			return body.Pos()
-		}
-	}
-	return -1
-}
-
-func hasEmittedValueBindingAt(s *scope.Scope, pos int, decls []*scope.Variable, preserveConstEnums bool) bool {
 	if len(decls) == 0 {
 		return false
 	}
-	bodyPos := functionHeaderBodyPos(s, pos)
-	for _, decl := range decls {
-		if bodyPos >= 0 && (decl.ID == nil || decl.ID.Pos() >= bodyPos) {
-			continue
-		}
-		if !decl.Kind.DeclaresValue() {
-			continue
-		}
-		if decl.Kind == scope.DefNamespaceName &&
-			decl.DefNode != nil && decl.DefNode.Kind == ast.KindModuleDeclaration &&
-			!ast.IsInstantiatedModule(decl.DefNode, preserveConstEnums) {
-			continue
-		}
-		return true
+	lv := collected.lookupByFirstDecl(decls[0])
+	if lv == nil || lv.eslintUsed {
+		return false
 	}
-	return false
+	wasUsed := isVariableUsed(lv)
+	lv.eslintUsed = true
+	return !wasUsed
 }
 
-// markJSXPragmaInScope mirrors @typescript-eslint/scope-manager's
-// Referencer.referenceInSomeUpperScope: find the innermost enclosing scope
-// that already has a declaration of `name` at or before `node.Pos()`, then
-// resolve a value reference starting from that scope. Because Referencer visits
-// statements top-to-bottom (and visits function parameters before function type
-// parameters), bindings declared after `node` or function type parameters
-// during parameter defaults are not yet visible, and an enclosing type-only
-// binding declared before `node` still consumes the per-file lookup (while
-// delegating value resolution upward if that scope holds no visible value).
-func markJSXPragmaInScope(manager *scope.Manager, node *ast.Node, name string, collected *collectedVariables) bool {
-	pos := node.Pos()
-	for current := manager.EvaluationScope(node); current != nil; current = current.Parent {
-		decls := current.ByName[name]
-		bodyPos := functionHeaderBodyPos(current, pos)
-		if !hasPragmaBindingAtOrBefore(decls, pos, bodyPos >= 0) {
-			continue
-		}
-		hasValueInCurrent := false
-		hasValueAtOrBefore := false
-		for _, decl := range decls {
-			if bodyPos >= 0 && (decl.ID == nil || decl.ID.Pos() >= bodyPos) {
-				continue
-			}
-			if decl.Kind.DeclaresValue() {
-				hasValueInCurrent = true
-				if decl.ID != nil && decl.ID.Pos() <= pos {
-					hasValueAtOrBefore = true
-					break
-				}
-			}
-		}
-		var resolved []*scope.Variable
-		if hasValueAtOrBefore {
-			resolved = decls
-		} else if !hasValueInCurrent {
-			resolved = manager.ResolveValueFromScope(current.Parent, pos, name)
-		}
-		if len(resolved) > 0 {
-			if lv := collected.lookupByFirstDecl(resolved[0]); lv != nil {
-				lv.eslintUsed = true
-			}
-		}
-		return true
+func hasUnusedInlineGlobal(collected *collectedVariables, name string) bool {
+	if collected.unresolvedByName == nil || name == "" {
+		return false
 	}
-	return false
-}
-
-func hasPragmaBindingAtOrBefore(decls []*scope.Variable, pos int, inFunctionHeader bool) bool {
-	for _, decl := range decls {
-		if inFunctionHeader && decl.Kind == scope.DefTypeParameter {
-			continue
-		}
-		if decl.ID != nil && decl.ID.Pos() <= pos {
-			return true
-		}
-	}
-	return false
+	_, tracked := collected.unresolvedByName[name]
+	return tracked && !collected.usedInlineGlobals[name]
 }
 
 // markIdentifiersInPattern mirrors UnusedVarsVisitor's PatternVisitor traversal
@@ -700,18 +620,17 @@ func forInOfLoopOfDef(def *scope.Variable) *ast.Node {
 	return isForInOfDeclaration(root)
 }
 
-func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected *collectedVariables) {
+func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected *collectedVariables, hasNonGlobalScope bool) {
 	if ctx.SourceFile == nil || ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX {
 		return
 	}
 
-	jsx := jsxRuntimeConfig(ctx)
-	if !jsx.automaticRuntime {
-		collected.jsxFactoryUnknown = jsx.requiresUnknownName(ctx.SourceFile)
-		markClassicJSXFactoryUses(ctx.SourceFile, manager, collected, jsx.factory, jsx.fragment, jsx.preserveConstEnums)
+	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	if jsx.Automatic {
 		return
 	}
-	markPragmaJSXFactoryUses(ctx.SourceFile, manager, collected, jsx.factory, jsx.fragment)
+	collected.jsxFactoryUnknown = jsx.RequiresUnknownName(ctx.SourceFile)
+	markClassicJSXFactoryUses(ctx.SourceFile, manager, collected, jsx.Factory, jsx.Fragment, jsx.PreserveConstEnums, hasNonGlobalScope)
 }
 
 // markClassicJSXFactoryUses handles classic, preserved, and syntax-only JSX
@@ -727,6 +646,7 @@ func markClassicJSXFactoryUses(
 	factoryName string,
 	fragmentName string,
 	preserveConstEnums bool,
+	hasNonGlobalScope bool,
 ) {
 	if fragmentName == factoryName {
 		fragmentName = ""
@@ -748,6 +668,12 @@ func markClassicJSXFactoryUses(
 		} else {
 			remainingFragment++
 		}
+	}
+	if hasUnusedInlineGlobal(collected, factoryName) && (hasNonGlobalScope || manager.Global.ByName[factoryName] == nil) {
+		remainingFactory++
+	}
+	if hasUnusedInlineGlobal(collected, fragmentName) && (hasNonGlobalScope || manager.Global.ByName[fragmentName] == nil) {
+		remainingFragment++
 	}
 	if remainingFactory == 0 && remainingFragment == 0 {
 		return
@@ -780,180 +706,6 @@ func markClassicJSXFactoryUses(
 		return node.ForEachChild(visit)
 	}
 	sourceFile.AsNode().ForEachChild(visit)
-}
-
-// markPragmaJSXFactoryUses mirrors @typescript-eslint/scope-manager's
-// Referencer for explicit automatic JSX runtimes (`react-jsx`, `react-jsxdev`,
-// `@jsxRuntime automatic`, `@jsxImportSource`): track factory and fragment
-// lookups independently, account for declaration order, and stop crediting
-// each one after the first JSX node resolves a prior binding in an enclosing
-// scope.
-func markPragmaJSXFactoryUses(
-	sourceFile *ast.SourceFile,
-	manager *scope.Manager,
-	collected *collectedVariables,
-	factoryName string,
-	fragmentName string,
-) {
-	needFactory := false
-	needFragment := false
-	for i := range collected.allVars {
-		lv := &collected.allVars[i]
-		matchFactory := !needFactory && factoryName != "" && lv.name == factoryName
-		matchFragment := !needFragment && fragmentName != "" && lv.name == fragmentName
-		if !matchFactory && !matchFragment {
-			continue
-		}
-		if lv.eslintUsed || isVariableUsed(lv) {
-			continue
-		}
-		if matchFactory {
-			needFactory = true
-		}
-		if matchFragment {
-			needFragment = true
-		}
-		if (factoryName == "" || needFactory) && (fragmentName == "" || needFragment) {
-			break
-		}
-	}
-	if !needFactory && !needFragment {
-		return
-	}
-
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if !needFactory && !needFragment {
-			return true
-		}
-		if utils.IsJSDocCommentSyntax(node) {
-			return false
-		}
-		switch node.Kind {
-		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
-			if needFactory && markJSXPragmaInScope(manager, node, factoryName, collected) {
-				needFactory = false
-			}
-		case ast.KindJsxOpeningFragment:
-			if needFactory && markJSXPragmaInScope(manager, node, factoryName, collected) {
-				needFactory = false
-			}
-			if needFragment && markJSXPragmaInScope(manager, node, fragmentName, collected) {
-				needFragment = false
-			}
-		}
-		if !needFactory && !needFragment {
-			return true
-		}
-		return node.ForEachChild(visit)
-	}
-	sourceFile.AsNode().ForEachChild(visit)
-}
-
-// jsxConfig holds the root identifiers of a file's JSX factory and fragment
-// factory, resolved as TypeScript's checker and JSX emit do.
-type jsxConfig struct {
-	factory            string
-	fragment           string
-	automaticRuntime   bool
-	preserveConstEnums bool
-	// factoryKnown / fragmentKnown report whether the name comes from a
-	// parsed `@jsx` / `@jsxFrag` pragma or a loaded tsconfig. Without either,
-	// the name is a default that the project's unseen tsconfig may override.
-	factoryKnown  bool
-	fragmentKnown bool
-}
-
-func jsxRuntimeConfig(ctx rule.RuleContext) jsxConfig {
-	opts := &core.CompilerOptions{}
-	if ctx.Program() != nil && ctx.Program().Options() != nil {
-		opts = ctx.Program().Options()
-	}
-	file := ctx.SourceFile
-	configured := opts.ConfigFilePath != ""
-	config := jsxConfig{
-		// Reuse tsgo's exact runtime resolver: returns non-empty only for
-		// explicit automatic runtimes (`react-jsx`, `react-jsxdev`,
-		// `jsxImportSource`, `@jsxImportSource`, `@jsxRuntime automatic`), and
-		// `""` when overridden by `@jsxRuntime classic` or under `react` /
-		// `preserve` / `react-native` / syntax-only runs.
-		automaticRuntime:   ast.GetJSXImplicitImportBase(opts, file) != "",
-		preserveConstEnums: opts.ShouldPreserveConstEnums(),
-		factoryKnown:       configured,
-		fragmentKnown:      configured,
-	}
-
-	rootName := func(raw string) string {
-		if raw == "" {
-			return ""
-		}
-		if entity := parser.ParseIsolatedEntityName(raw); entity != nil {
-			return ast.GetFirstIdentifier(entity).Text()
-		}
-		return ""
-	}
-
-	namespace := rootName(opts.ReactNamespace)
-	if namespace == "" {
-		namespace = "React"
-	}
-
-	if !config.automaticRuntime {
-		// In classic/preserved/syntax-only modes, per-file `@jsx` and `@jsxFrag`
-		// directives override compiler options (checker getJsxNamespace and
-		// getJsxFragmentFactoryEntity). An unparseable `@jsx` falls back to
-		// `jsxFactory`; any `@jsxFrag` suppresses `jsxFragmentFactory`.
-		config.factory = rootName(ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(file, "jsx"), "factory"))
-		if fragPragma := ast.GetPragmaFromSourceFile(file, "jsxfrag"); fragPragma != nil {
-			config.fragment = rootName(ast.GetPragmaArgument(fragPragma, "factory"))
-		} else {
-			config.fragment = rootName(opts.JsxFragmentFactory)
-		}
-		config.factoryKnown = config.factoryKnown || config.factory != ""
-		config.fragmentKnown = config.fragmentKnown || config.fragment != ""
-	} else {
-		config.fragment = rootName(opts.JsxFragmentFactory)
-	}
-	if config.factory == "" {
-		config.factory = rootName(opts.JsxFactory)
-	}
-	if config.factory == "" {
-		config.factory = namespace
-	}
-	if config.fragment == "" && !config.automaticRuntime && config.factory != namespace {
-		// Under classic emit without a fragment factory, TypeScript emits
-		// `factory(<namespace>.Fragment, null)`.
-		config.fragment = namespace
-	}
-	return config
-}
-
-// requiresUnknownName reports whether classic JSX in file calls a factory or
-// fragment factory whose name only an unseen tsconfig determines (linting
-// with `parserOptions.project: false` or an unmatched file). The rule still
-// assumes the default names, as typescript-eslint's `jsxPragma` does, but must
-// not autofix away an import that the real factory could be.
-func (c jsxConfig) requiresUnknownName(file *ast.SourceFile) bool {
-	if c.factoryKnown && c.fragmentKnown {
-		return false
-	}
-	if file.AsNode().SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
-		return false
-	}
-	// Every classic JSX element and fragment calls the factory; only
-	// fragments also need the fragment factory.
-	return !c.factoryKnown || containsJSXFragment(file.AsNode())
-}
-
-func containsJSXFragment(root *ast.Node) bool {
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if node.Kind == ast.KindJsxFragment {
-			return true
-		}
-		return node.SubtreeFacts()&ast.SubtreeContainsJsx != 0 && node.ForEachChild(visit)
-	}
-	return root.ForEachChild(visit)
 }
 
 func forInBodyIsSingleReturn(body *ast.Node) bool {

@@ -5,11 +5,13 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // TestConsistentTypeImportsExtras locks in branches and edge shapes that the
@@ -17,7 +19,32 @@ import (
 // consistent_type_imports_upstream_test.go; each case below names its branch or
 // Dimension 4 shape.
 func TestConsistentTypeImportsExtras(t *testing.T) {
-	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &ConsistentTypeImportsRule, []rule_tester.ValidTestCase{
+	root := fixtures.GetRootDir()
+	const (
+		reactJSXDevConfig          = "tsconfig.react-jsxdev.json"
+		preserveImportSourceConfig = "tsconfig.preserve-import-source.json"
+		reactJSXStaleFactoryConfig = "tsconfig.react-jsx-stale-factory.json"
+		reactNamespaceConfig       = "tsconfig.react-namespace.json"
+		customFactoryNoFragConfig  = "tsconfig.custom-factory-no-frag.json"
+	)
+	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
+  "compilerOptions": { "jsx": "react-jsxdev", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, preserveImportSourceConfig): `{
+  "compilerOptions": { "jsx": "preserve", "jsxImportSource": "preact", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, reactJSXStaleFactoryConfig): `{
+  "compilerOptions": { "jsx": "react-jsx", "jsxFactory": "h", "jsxFragmentFactory": "Fragment", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, reactNamespaceConfig): `{
+  "compilerOptions": { "jsx": "react", "reactNamespace": "CustomNS", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, customFactoryNoFragConfig): `{
+  "compilerOptions": { "jsx": "react", "jsxFactory": "h", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+	})
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &ConsistentTypeImportsRule, []rule_tester.ValidTestCase{
 		// ---- Dimension 4: a parenthesized value reference stays a value use ----
 		{Code: `import Foo from 'foo'; const value = (((Foo)));`},
 		// ---- Dimension 4: element access in value position stays a value use ----
@@ -30,6 +57,70 @@ func TestConsistentTypeImportsExtras(t *testing.T) {
 		{Code: `import Type from 'foo' with { type: 'json' }; type T = Type;`},
 		// ---- Real-user: typescript-eslint#2455 the classic JSX factory is an implicit value use ----
 		{Code: `import React from 'react'; export const C: React.FC = () => <div />;`, FileName: "test.tsx"},
+		// ---- Per-file `@jsxRuntime classic` overrides `react-jsx` so React stays a value import ----
+		{
+			Code:     "/** @jsxRuntime classic */\nimport React from 'react'; export const C: React.FC = () => <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react-jsx.json",
+		},
+		// ---- Per-file `@jsx` / `@jsxFrag` pragmas and classic compiler options mark factory/fragment as value imports ----
+		{
+			Code:     "/** @jsx h */\nimport { h } from 'preact'; export const C: h.FC = () => <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+		},
+		{
+			Code:     "/** @jsx h */\n/** @jsxFrag Frag */\nimport { h, Frag } from 'preact'; export type T = Frag; export const C: h.FC = () => <></>;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+		},
+		{
+			Code:     "import CustomNS from 'custom'; export type T = CustomNS.FC; export const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: reactNamespaceConfig,
+		},
+		{
+			// Classic custom `jsxFactory: "h"` without `jsxFragmentFactory` emits `h(React.Fragment, null)`.
+			Code:     "import React from 'react'; import { h } from 'preact'; export type T = React.FC; export const el = <></>;",
+			FileName: "test.tsx",
+			TSConfig: customFactoryNoFragConfig,
+		},
+		// ---- Classic JSX evaluation scopes escape method params, decorators, switch bodies, parameter defaults, and non-instantiated namespaces ----
+		{
+			Code:     "import React from 'react'; export type T = React.FC; export class C { [String(<div />)](React: unknown) { return React; } }",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+		},
+		{
+			Code:     "import React from 'react'; export type T = React.FC; declare function dec(x: unknown): ClassDecorator; export const C = @dec(<div />) class React {};",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+		},
+		{
+			Code:     "import React from 'react'; export type T = React.FC; declare function dec(x: unknown): MethodDecorator; export class C { @dec(<div />) m(React: unknown) { return React; } }",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+		},
+		{
+			Code:     "import React from 'react'; export type T = React.FC; declare function dec(x: unknown): ParameterDecorator; export class C { m(@dec(<div />) React: unknown) { return React; } }",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+		},
+		{
+			Code:     "import React from 'react'; export type T = React.FC; export function f(a = <div />) { const React = {}; return [a, React]; }",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+		},
+		{
+			Code:     "import React from 'react'; export type T = React.FC; switch (<div />) { case 1: const React = {}; void React; break; }",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+		},
+		{
+			Code:     "import React from 'react'; export type T = React.FC; export namespace N { namespace React { export type Foo = number; } export const el = <div />; export type U = React.Foo; }",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+		},
 	}, []rule_tester.InvalidTestCase{
 		// ---- ECMAScript trim: a BOM between the default binding and comma is whitespace ----
 		{
@@ -116,6 +207,78 @@ import Value from 'foo'; Value(); type T = Type.Foo;`},
 			FileName: "test.tsx",
 			TSConfig: "tsconfig.block-scoped-var-jsx.json",
 			Output:   []string{`import type * as preact from 'preact'; type T = preact.JSX.Element; function f(preact: unknown) { return <div />; }`},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		// ---- Automatic JSX runtimes do not mark React (or stale factories) as runtime values ----
+		{
+			Code:     "import React from 'react';\nexport type T = React.Component;\nexport const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react-jsx.json",
+			Output:   []string{"import type React from 'react';\nexport type T = React.Component;\nexport const el = <div />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code:     "import React from 'react';\nexport type T = React.Component;\nexport const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: reactJSXDevConfig,
+			Output:   []string{"import type React from 'react';\nexport type T = React.Component;\nexport const el = <div />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code:     "import React from 'react';\nexport type T = React.Component;\nexport const el = <></>;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react-jsx.json",
+			Output:   []string{"import type React from 'react';\nexport type T = React.Component;\nexport const el = <></>;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code:     "import React, { useCallback } from 'react';\nexport type T = React.Component;\nuseCallback(() => {}, []);\nexport const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react-jsx.json",
+			Output:   []string{"import type React from 'react';\nimport { useCallback } from 'react';\nexport type T = React.Component;\nuseCallback(() => {}, []);\nexport const el = <div />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "someImportsAreOnlyTypes", Line: 1, Column: 1}},
+		},
+		{
+			Code:     "import React from 'react';\nexport type T = React.Component;\nexport const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: preserveImportSourceConfig,
+			Output:   []string{"import type React from 'react';\nexport type T = React.Component;\nexport const el = <div />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code:     "/** @jsxRuntime automatic */\nimport React from 'react';\nexport type T = React.Component;\nexport const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+			Output:   []string{"/** @jsxRuntime automatic */\nimport type React from 'react';\nexport type T = React.Component;\nexport const el = <div />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 2, Column: 1}},
+		},
+		{
+			Code:     "/** @jsxImportSource preact */\nimport React from 'react';\nexport type T = React.Component;\nexport const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+			Output:   []string{"/** @jsxImportSource preact */\nimport type React from 'react';\nexport type T = React.Component;\nexport const el = <div />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 2, Column: 1}},
+		},
+		{
+			Code:     "import { h, Fragment } from 'preact';\nexport type T = h.FC;\nexport type F = Fragment;\nexport const el = <><div /></>;",
+			FileName: "test.tsx",
+			TSConfig: reactJSXStaleFactoryConfig,
+			Output:   []string{"import type { h, Fragment } from 'preact';\nexport type T = h.FC;\nexport type F = Fragment;\nexport const el = <><div /></>;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		// ---- Shadowing inside namespace blocks and class static blocks ----
+		{
+			Code:     "import React from 'react'; export type T = React.FC; export namespace N { const React = {}; export const el = <div />; void React; }",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+			Output:   []string{"import type React from 'react'; export type T = React.FC; export namespace N { const React = {}; export const el = <div />; void React; }"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code:     "import React from 'react'; export type T = React.FC; export class C { static { const React = {}; void (<div />); void React; } }",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+			Output:   []string{"import type React from 'react'; export type T = React.FC; export class C { static { const React = {}; void (<div />); void React; } }"},
 			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
 		},
 	})

@@ -1,0 +1,439 @@
+// cspell:ignore jsxfrag jsximportsource jsxruntime
+package scopeanalysis
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	tsParser "github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+)
+
+func parseTSXForJSXRuntime(code string) *ast.SourceFile {
+	return tsParser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/virtual/app.tsx",
+		Path:     "/virtual/app.tsx",
+	}, code, core.ScriptKindTSX)
+}
+
+func TestJSXFactoryRoot(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{input: "", want: ""},
+		{input: "React.createElement", want: "React"},
+		{input: "preact.h", want: "preact"},
+		{input: "h", want: "h"},
+		{input: "  preact . h  ", want: "preact"},
+		{input: "a.b.c", want: "a"},
+		{input: "$h._make", want: "$h"},
+		{input: "h-make", want: ""},
+		{input: "123", want: ""},
+		{input: ".h", want: ""},
+		{input: "h.", want: ""},
+	}
+	for _, tc := range cases {
+		if got := JSXFactoryRoot(tc.input); got != tc.want {
+			t.Errorf("JSXFactoryRoot(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestResolveJSXRuntime(t *testing.T) {
+	configured := func(opts *core.CompilerOptions) *core.CompilerOptions {
+		opts.ConfigFilePath = "/virtual/tsconfig.json"
+		return opts
+	}
+
+	cases := []struct {
+		name string
+		opts *core.CompilerOptions
+		code string
+		want JSXRuntime
+	}{
+		{
+			name: "react-jsx clears factory and fragment",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReactJSX}),
+			code: "export const el = <div />;",
+			want: JSXRuntime{Automatic: true, Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "react-jsxdev clears factory and fragment",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReactJSXDev}),
+			code: "export const el = <div />;",
+			want: JSXRuntime{Automatic: true, Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "react-jsx ignores stale jsxFactory, jsxFragmentFactory, and reactNamespace (TS5089)",
+			opts: configured(&core.CompilerOptions{
+				Jsx:                core.JsxEmitReactJSX,
+				JsxFactory:         "preact.h",
+				JsxFragmentFactory: "preact.Fragment",
+				ReactNamespace:     "CustomNS",
+			}),
+			code: "/** @jsx h */\n/** @jsxFrag Frag */\nexport const el = <></>;",
+			want: JSXRuntime{Automatic: true, Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "preserve with jsxImportSource selects automatic and ignores stale jsxFactory",
+			opts: configured(&core.CompilerOptions{
+				Jsx:             core.JsxEmitPreserve,
+				JsxImportSource: "preact",
+				JsxFactory:      "h",
+			}),
+			code: "export const el = <div />;",
+			want: JSXRuntime{Automatic: true, Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "react with @jsxRuntime automatic selects automatic",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReact}),
+			code: "/** @jsxRuntime automatic */\nexport const el = <div />;",
+			want: JSXRuntime{Automatic: true, Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "react with @jsxImportSource selects automatic",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReact}),
+			code: "/** @jsxImportSource preact */\n/** @jsx h */\nexport const el = <div />;",
+			want: JSXRuntime{Automatic: true, Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "syntax-only @jsxRuntime automatic has known empty factories",
+			opts: nil,
+			code: "/** @jsxRuntime automatic */\nexport const el = <div />;",
+			want: JSXRuntime{Automatic: true, Configured: false, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "react-jsx overridden by @jsxRuntime classic",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReactJSX}),
+			code: "/** @jsxRuntime classic */\nexport const el = <div />;",
+			want: JSXRuntime{Automatic: false, Factory: "React", Fragment: "", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "react-jsx overridden by @jsxRuntime classic with @jsx and @jsxFrag",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReactJSX}),
+			code: "/** @jsxRuntime classic */\n/** @jsx h */\n/** @jsxFrag Frag */\nexport const el = <></>;",
+			want: JSXRuntime{Automatic: false, Factory: "h", Fragment: "Frag", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "classic react defaults to React",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReact}),
+			code: "export const el = <div />;",
+			want: JSXRuntime{Factory: "React", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "bare preserve defaults to React",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitPreserve}),
+			code: "export const el = <div />;",
+			want: JSXRuntime{Factory: "React", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "classic custom jsxFactory without jsxFragmentFactory keeps namespace Fragment",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReact, JsxFactory: "h"}),
+			code: "export const el = <></>;",
+			want: JSXRuntime{Factory: "h", Fragment: "React", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "classic custom jsxFactory and jsxFragmentFactory sharing root preserves both",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitPreserve, JsxFactory: "preact.h", JsxFragmentFactory: "preact.Fragment"}),
+			code: "export const el = <></>;",
+			want: JSXRuntime{Factory: "preact", Fragment: "preact", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "classic reactNamespace fallback",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReact, ReactNamespace: "CustomNS"}),
+			code: "export const el = <></>;",
+			want: JSXRuntime{Factory: "CustomNS", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "syntax-only without pragmas marks factories unknown",
+			opts: nil,
+			code: "export const el = <div />;",
+			want: JSXRuntime{Factory: "React", Configured: false, FactoryKnown: false, FragmentKnown: false},
+		},
+		{
+			name: "syntax-only with @jsx but no @jsxFrag marks only factory known",
+			opts: nil,
+			code: "/** @jsx h */\nexport const el = <></>;",
+			want: JSXRuntime{Factory: "h", Fragment: "React", Configured: false, FactoryKnown: true, FragmentKnown: false},
+		},
+		{
+			name: "unparseable @jsx falls back to jsxFactory while @jsxFrag suppresses jsxFragmentFactory",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReact, JsxFactory: "h", JsxFragmentFactory: "ConfigFrag"}),
+			code: "/** @jsx h-make */\n/** @jsxFrag bad-frag */\nexport const el = <></>;",
+			want: JSXRuntime{Factory: "h", Fragment: "React", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "non-leading @jsxRuntime automatic comment is ignored",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReact}),
+			code: "const x = 1;\n/** @jsxRuntime automatic */\nexport const el = <div />;",
+			want: JSXRuntime{Factory: "React", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "react-native defaults to React factory",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReactNative}),
+			code: "export const el = <div />;",
+			want: JSXRuntime{Factory: "React", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "last pragma wins for @jsxRuntime and @jsx",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReact}),
+			code: "/** @jsxRuntime automatic */\n/** @jsxRuntime classic */\n/** @jsx a */\n/** @jsx b */\nexport const el = <div />;",
+			want: JSXRuntime{Factory: "b", Fragment: "React", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "unparseable jsxFactory ignores reactNamespace (TS5053) while fragment uses reactNamespace",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReact, JsxFactory: "bad-factory", ReactNamespace: "CustomNS"}),
+			code: "export const el = <></>;",
+			want: JSXRuntime{Factory: "React", Fragment: "CustomNS", Configured: true, FactoryKnown: true, FragmentKnown: true},
+		},
+		{
+			name: "preserveConstEnums propagates from compiler options",
+			opts: configured(&core.CompilerOptions{Jsx: core.JsxEmitReact, PreserveConstEnums: core.TSTrue}),
+			code: "export const el = <div />;",
+			want: JSXRuntime{Factory: "React", Configured: true, FactoryKnown: true, FragmentKnown: true, PreserveConstEnums: true},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sf := parseTSXForJSXRuntime(tc.code)
+			got := ResolveJSXRuntime(tc.opts, sf)
+			if got != tc.want {
+				t.Fatalf("ResolveJSXRuntime() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestJSXRuntimeRequiresUnknownName(t *testing.T) {
+	t.Run("automatic syntax-only does not require unknown name", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime("/** @jsxRuntime automatic */\nexport const el = <><div /></>;")
+		rt := ResolveJSXRuntime(nil, sf)
+		if rt.RequiresUnknownName(sf) {
+			t.Fatal("expected automatic runtime to never require unknown factory name")
+		}
+	})
+
+	t.Run("syntax-only @jsx covers elements without fragments", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime("/** @jsx h */\nexport const el = <div />;")
+		rt := ResolveJSXRuntime(nil, sf)
+		if rt.RequiresUnknownName(sf) {
+			t.Fatal("expected @jsx alone to suffice when file has no fragments")
+		}
+	})
+
+	t.Run("syntax-only @jsx without @jsxFrag requires unknown fragment when file has fragment", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime("/** @jsx h */\nexport const el = <></>;")
+		rt := ResolveJSXRuntime(nil, sf)
+		if !rt.RequiresUnknownName(sf) {
+			t.Fatal("expected fragment without @jsxFrag to require unknown fragment name")
+		}
+	})
+
+	t.Run("nil file, no JSX, and configured tsconfig never require unknown name", func(t *testing.T) {
+		unconfigured := ResolveJSXRuntime(nil, parseTSXForJSXRuntime("export const x = 1;"))
+		if unconfigured.RequiresUnknownName(nil) {
+			t.Fatal("expected nil file to return false")
+		}
+		if unconfigured.RequiresUnknownName(parseTSXForJSXRuntime("export const x = 1;")) {
+			t.Fatal("expected non-JSX file to return false")
+		}
+		configured := ResolveJSXRuntime(&core.CompilerOptions{ConfigFilePath: "/virtual/tsconfig.json"}, parseTSXForJSXRuntime("export const el = <></>;"))
+		if configured.RequiresUnknownName(parseTSXForJSXRuntime("export const el = <></>;")) {
+			t.Fatal("expected configured tsconfig to return false")
+		}
+	})
+}
+
+func TestClassicJSXRuntimeWithReactSettings(t *testing.T) {
+	t.Run("unparseable @jsx falls back to settings and invalid @jsxFrag falls back to namespace", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime("/** @jsx h-make */\n/** @jsxFrag bad-frag */\nexport const el = <></>;")
+		ctx := rule.RuleContext{
+			SourceFile: sf,
+			Settings: map[string]interface{}{
+				"react": map[string]interface{}{
+					"pragma": "preact.h",
+				},
+			},
+		}
+		got := ClassicJSXRuntimeWithReactSettings(ctx)
+		want := JSXRuntime{
+			Factory:       "preact",
+			Fragment:      "React",
+			Configured:    false,
+			FactoryKnown:  true,
+			FragmentKnown: false,
+		}
+		if got != want {
+			t.Fatalf("ClassicJSXRuntimeWithReactSettings() = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("explicit automatic settings mark Automatic and FactoryKnown/FragmentKnown", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime("export const el = <div />;")
+		ctx := rule.RuleContext{
+			SourceFile: sf,
+			Settings: map[string]interface{}{
+				"react": map[string]interface{}{
+					"runtime": "automatic",
+					"pragma":  "h",
+				},
+			},
+		}
+		got := ClassicJSXRuntimeWithReactSettings(ctx)
+		want := JSXRuntime{
+			Automatic:     true,
+			FactoryKnown:  true,
+			FragmentKnown: true,
+		}
+		if got != want {
+			t.Fatalf("ClassicJSXRuntimeWithReactSettings() = %+v, want %+v", got, want)
+		}
+	})
+}
+
+func TestResolveJSXFactoryBinding(t *testing.T) {
+	findFirstJSX := func(t *testing.T, sf *ast.SourceFile) *ast.Node {
+		t.Helper()
+		var found *ast.Node
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindJsxSelfClosingElement || node.Kind == ast.KindJsxOpeningElement || node.Kind == ast.KindJsxFragment {
+				found = node
+				return true
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+		if found == nil {
+			t.Fatal("no JSX node found in fixture")
+		}
+		return found
+	}
+
+	t.Run("parameter default skips body declaration", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime("import React from 'react';\nexport function f(a = <div />) { const React = {}; return [a, React]; }")
+		manager := scope.Build(sf, scope.Options{})
+		decls, resolved := ResolveJSXFactoryBinding(manager, findFirstJSX(t, sf), "React", false)
+		if !resolved || len(decls) != 1 || decls[0].Kind != scope.DefImport {
+			t.Fatalf("expected outer import binding, got (%v, %v)", decls, resolved)
+		}
+	})
+
+	t.Run("switch discriminant skips switch block declaration", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime("import React from 'react';\nswitch (<div />) { case 1: const React = {}; break; }")
+		manager := scope.Build(sf, scope.Options{})
+		decls, resolved := ResolveJSXFactoryBinding(manager, findFirstJSX(t, sf), "React", false)
+		if !resolved || len(decls) != 1 || decls[0].Kind != scope.DefImport {
+			t.Fatalf("expected outer import binding, got (%v, %v)", decls, resolved)
+		}
+	})
+
+	t.Run("class/method/parameter decorators and computed method names escape inner scopes", func(t *testing.T) {
+		for _, code := range []string{
+			"import React from 'react';\nexport const C = @dec(<div />) class React {};",
+			"import React from 'react';\nexport class C { @dec(<div />) m(React: unknown) { return React; } }",
+			"import React from 'react';\nexport class C { m(@dec(<div />) React: unknown) { return React; } }",
+			"import React from 'react';\nexport class C { [String(<div />)](React: unknown) { return React; } }",
+		} {
+			sf := parseTSXForJSXRuntime(code)
+			manager := scope.Build(sf, scope.Options{})
+			decls, resolved := ResolveJSXFactoryBinding(manager, findFirstJSX(t, sf), "React", false)
+			if !resolved || len(decls) != 1 || decls[0].Kind != scope.DefImport {
+				t.Fatalf("for %q: expected outer import binding, got (%v, %v)", code, decls, resolved)
+			}
+		}
+	})
+
+	t.Run("non-instantiated namespace is skipped while instantiated namespace shadows", func(t *testing.T) {
+		nonInst := parseTSXForJSXRuntime("import React from 'react';\nnamespace N { namespace React { export type X = number; } export const el = <div />; }")
+		decls, resolved := ResolveJSXFactoryBinding(scope.Build(nonInst, scope.Options{}), findFirstJSX(t, nonInst), "React", false)
+		if !resolved || len(decls) != 1 || decls[0].Kind != scope.DefImport {
+			t.Fatalf("expected non-instantiated namespace to be skipped, got (%v, %v)", decls, resolved)
+		}
+
+		constEnumNS := parseTSXForJSXRuntime("import React from 'react';\nnamespace N { namespace React { export const enum E { A = 1 } } export const el = <div />; }")
+		declsNoPreserve, _ := ResolveJSXFactoryBinding(scope.Build(constEnumNS, scope.Options{}), findFirstJSX(t, constEnumNS), "React", false)
+		if len(declsNoPreserve) != 1 || declsNoPreserve[0].Kind != scope.DefImport {
+			t.Fatalf("expected const-enum-only namespace to be skipped when preserveConstEnums=false, got %v", declsNoPreserve)
+		}
+		declsPreserve, _ := ResolveJSXFactoryBinding(scope.Build(constEnumNS, scope.Options{}), findFirstJSX(t, constEnumNS), "React", true)
+		if len(declsPreserve) != 1 || declsPreserve[0].Kind != scope.DefNamespaceName {
+			t.Fatalf("expected const-enum namespace to shadow when preserveConstEnums=true, got %v", declsPreserve)
+		}
+	})
+
+	t.Run("implicit arguments stops lookup while unresolved global returns false", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime("export function f() { return <div />; }")
+		manager := scope.Build(sf, scope.Options{})
+		jsx := findFirstJSX(t, sf)
+		if decls, resolved := ResolveJSXFactoryBinding(manager, jsx, "arguments", false); !resolved || len(decls) != 0 {
+			t.Fatalf("expected implicit arguments to resolve with empty decls, got (%v, %v)", decls, resolved)
+		}
+		if decls, resolved := ResolveJSXFactoryBinding(manager, jsx, "React", false); resolved || len(decls) != 0 {
+			t.Fatalf("expected unresolved global to return (nil, false), got (%v, %v)", decls, resolved)
+		}
+	})
+}
+
+func TestJSXRuntimeForCachesPerFile(t *testing.T) {
+	sf := parseTSXForJSXRuntime("/** @jsx h */\nexport const el = <div />;")
+	ctx := rule.RuleContext{SourceFile: sf}.WithFileCache(rule.NewFileCache())
+	first := JSXRuntimeFor(ctx)
+	second := JSXRuntimeFor(ctx)
+	if first != second || first.Factory != "h" {
+		t.Fatalf("unexpected cached JSXRuntimeFor results: %+v vs %+v", first, second)
+	}
+}
+
+func TestProductionRulesUseSharedJSXRuntime(t *testing.T) {
+	root := moduleRoot(t)
+	forbidden := []string{
+		".JsxFactory",
+		".JsxFragmentFactory",
+		".JsxImportSource",
+		".ReactNamespace",
+	}
+	var violations []string
+	for _, dir := range []string{"internal/rules", "internal/plugins"} {
+		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			contents, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			for index, line := range strings.Split(string(contents), "\n") {
+				for _, token := range forbidden {
+					if strings.Contains(line, token) {
+						violations = append(violations, rel+":"+strconv.Itoa(index+1)+" ("+token+")")
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(violations) != 0 {
+		t.Fatalf("rules must resolve JSX runtime/factories through scopeanalysis instead of reading compiler JSX fields directly:\n  %s", strings.Join(violations, "\n  "))
+	}
+}

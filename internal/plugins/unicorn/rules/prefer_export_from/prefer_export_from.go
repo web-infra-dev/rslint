@@ -1,5 +1,4 @@
 // Ported from eslint-plugin-unicorn v79.0.0; see LICENSE.
-// cspell:words jsxfrag
 package prefer_export_from
 
 import (
@@ -13,7 +12,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -278,26 +276,20 @@ func appendReexports(matches []reexport, bindings []*scope.Variable, localExport
 // JSX can use a local factory without spelling its name at the use site.
 // Resolve each site so an earlier shadowed factory cannot hide a later use.
 func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*ast.Node, references map[*scope.Variable][]*ast.Node) {
-	factory, fragment := "React", ""
-	if program := ctx.Program(); program != nil {
-		options := program.Options()
-		if ctx.SourceFile.ScriptKind != core.ScriptKindTSX && ast.GetJSXImplicitImportBase(options, ctx.SourceFile) != "" {
-			return
-		}
-		if options.JsxFactory != "" {
-			factory = options.JsxFactory
-		}
-		fragment = options.JsxFragmentFactory
+	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	if jsx.Automatic {
+		return
 	}
-	factory = jsxFactoryName(ctx.SourceFile, "jsx", factory)
-	fragment = jsxFactoryName(ctx.SourceFile, "jsxfrag", fragment)
+	factory, fragment := jsx.Factory, jsx.Fragment
+	if fragment == factory {
+		fragment = ""
+	}
 	mark := func(node *ast.Node, name string) {
-		for lexical := manager.Acquire(node); lexical != nil; lexical = lexical.Parent {
-			for _, binding := range lexical.Declarations(name) {
-				if binding.IsValueBinding {
-					references[binding] = append(references[binding], node)
-					return
-				}
+		decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, node, name, jsx.PreserveConstEnums)
+		for _, binding := range decls {
+			if binding.IsValueBinding {
+				references[binding] = append(references[binding], node)
+				return
 			}
 		}
 	}
@@ -309,15 +301,6 @@ func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*as
 			mark(node, fragment)
 		}
 	}
-}
-
-func jsxFactoryName(file *ast.SourceFile, pragma, fallback string) string {
-	name := ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(file, pragma), "factory")
-	if name == "" {
-		name = fallback
-	}
-	root, _, _ := strings.Cut(name, ".")
-	return ecmascript.StringTrim(root)
 }
 
 func isDefaultName(node *ast.Node) bool {
