@@ -98,6 +98,13 @@ export const a = value, b = value;`},
 				TSConfig: reactClassicConfig,
 				Options:  map[string]any{"checkUsedVariables": false},
 			},
+			{
+				// Ambient `declare const React` emits no local runtime binding, keeping `import React` alive.
+				Code:     "import * as React from './factory.js';\ntype Factory = typeof React;\nexport namespace Example { declare const React: Factory; export const view = <div />; }\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			{

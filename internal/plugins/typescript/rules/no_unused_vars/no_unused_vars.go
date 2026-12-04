@@ -678,8 +678,10 @@ func importBindingNode(def *scope.Variable) *ast.Node {
 // to the declaration that still needs it. namedCounts tracks removed
 // specifiers per `{ ... }` list, so each fix decides in constant time.
 type importRemovals struct {
-	bindings    map[*ast.Node]struct{}
-	namedCounts map[*ast.Node]int
+	bindings             map[*ast.Node]struct{}
+	namedCounts          map[*ast.Node]int
+	moduleImportsChecked bool
+	moduleImports        []*ast.Node
 }
 
 func (r *importRemovals) add(binding *ast.Node) {
@@ -732,12 +734,125 @@ func (r *importRemovals) removesNamedBindings(namedBindings *ast.Node, self *ast
 	return removed == len(namedBindings.Elements())
 }
 
+func (r *importRemovals) removesDeclaration(stmt *ast.Node) bool {
+	if stmt.Kind == ast.KindImportEqualsDeclaration {
+		_, ok := r.bindings[stmt]
+		return ok
+	}
+	if stmt.Kind != ast.KindImportDeclaration {
+		return false
+	}
+	clause := stmt.AsImportDeclaration().ImportClause
+	if clause == nil {
+		return false
+	}
+	if clause.Name() != nil {
+		if _, ok := r.bindings[clause]; !ok {
+			return false
+		}
+	}
+	namedBindings := clause.AsImportClause().NamedBindings
+	if namedBindings == nil {
+		return true
+	}
+	if namedBindings.Kind == ast.KindNamespaceImport {
+		_, ok := r.bindings[namedBindings]
+		return ok
+	}
+	return r.namedCounts[namedBindings] == len(namedBindings.Elements())
+}
+
+// preservesModuleForAutomaticJSX reports whether deleting `removingDecl` would
+// strip the file's last external-module marker under an automatic JSX runtime
+// where JSX tags alone do not force module-ness (for example
+// `moduleDetection: "legacy"` with `jsx: "react-jsx"`, or `moduleDetection:
+// "auto"` with `jsx: "react"` and `/** @jsxRuntime automatic */`). In those
+// cases TypeScript still emits `_jsx(...)` without the implicit runtime import,
+// so the fix must replace the last import with `export {};`.
+func (r *importRemovals) preservesModuleForAutomaticJSX(ctx rule.RuleContext, removingDecl *ast.Node) bool {
+	file := ctx.SourceFile
+	if file == nil || removingDecl == nil || removingDecl.Parent != file.AsNode() {
+		return false
+	}
+	if !r.moduleImportsChecked {
+		r.moduleImportsChecked = true
+		r.moduleImports = automaticJSXModuleImports(ctx)
+	}
+	if len(r.moduleImports) == 0 {
+		return false
+	}
+	for _, stmt := range r.moduleImports {
+		if stmt == removingDecl {
+			continue
+		}
+		if !r.removesDeclaration(stmt) {
+			return false
+		}
+	}
+	return true
+}
+
+func automaticJSXModuleImports(ctx rule.RuleContext) []*ast.Node {
+	file := ctx.SourceFile
+	if file == nil || file.IsDeclarationFile || file.LanguageVariant != core.LanguageVariantJSX ||
+		file.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
+		return nil
+	}
+	if !scopeanalysis.JSXRuntimeFor(ctx).Automatic {
+		return nil
+	}
+	emi := file.ParseOptions().ExternalModuleIndicatorOptions
+	if emi.Force || emi.JSX {
+		return nil
+	}
+	if fileContainsImportMeta(file) || file.Statements == nil {
+		return nil
+	}
+	var imports []*ast.Node
+	for _, stmt := range file.Statements.Nodes {
+		if ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) ||
+			ast.IsExportAssignment(stmt) ||
+			ast.IsExportDeclaration(stmt) {
+			return nil
+		}
+		if ast.IsImportDeclaration(stmt) {
+			if stmt.AsImportDeclaration().ImportClause == nil {
+				return nil
+			}
+			imports = append(imports, stmt)
+			continue
+		}
+		if ast.IsImportEqualsDeclaration(stmt) &&
+			ast.IsExternalModuleReference(stmt.AsImportEqualsDeclaration().ModuleReference) {
+			imports = append(imports, stmt)
+		}
+	}
+	return imports
+}
+
+func fileContainsImportMeta(file *ast.SourceFile) bool {
+	if file.AsNode().Flags&ast.NodeFlagsPossiblyContainsImportMeta == 0 {
+		return false
+	}
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if ast.IsImportMeta(node) {
+			return true
+		}
+		return node.ForEachChild(visit)
+	}
+	return file.AsNode().ForEachChild(visit)
+}
+
 // getImportRemoveFix mirrors typescript-eslint's import fixer for an unused
 // binding: remove the whole declaration once all of its bindings are removed,
 // otherwise only the binding and its separating comma.
 func getImportRemoveFix(ctx rule.RuleContext, binding *ast.Node, removals *importRemovals) ([]rule.RuleFix, rule.RuleMessage) {
 	file := ctx.SourceFile
 	if binding.Kind == ast.KindImportEqualsDeclaration {
+		if removals.preservesModuleForAutomaticJSX(ctx, binding) {
+			return []rule.RuleFix{rule.RuleFixReplaceRange(utils.TrimNodeTextRange(file, binding), "export {};")}, buildRemoveUnusedImportMessage()
+		}
 		return []rule.RuleFix{removeNodeWithTrailingNewline(file, binding)}, buildRemoveUnusedImportMessage()
 	}
 	importDecl := ast.FindAncestorKind(binding, ast.KindImportDeclaration)
@@ -748,6 +863,9 @@ func getImportRemoveFix(ctx rule.RuleContext, binding *ast.Node, removals *impor
 	namedBindings := clause.AsImportClause().NamedBindings
 	keepsDefault := clause.Name() != nil && !removals.removes(clause, binding)
 	if !keepsDefault && removals.removesNamedBindings(namedBindings, binding) {
+		if removals.preservesModuleForAutomaticJSX(ctx, importDecl) {
+			return []rule.RuleFix{rule.RuleFixReplaceRange(utils.TrimNodeTextRange(file, importDecl), "export {};")}, buildRemoveUnusedImportMessage()
+		}
 		return []rule.RuleFix{removeNodeWithTrailingNewline(file, importDecl)}, buildRemoveUnusedImportMessage()
 	}
 

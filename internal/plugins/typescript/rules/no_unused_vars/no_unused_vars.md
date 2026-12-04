@@ -127,6 +127,14 @@ scope, so their top-level bindings can be marked by the comment.
   export const root = <div />;
   ```
 
+- **Preserving module status when removing the last import in automatic JSX**:
+  When removing an unused import would remove a file's only module marker under
+  an automatic JSX runtime where JSX tags alone do not keep the file a module
+  (for example `moduleDetection: "legacy"` with `jsx: "react-jsx"`, or
+  `moduleDetection: "auto"` with `jsx: "react"` and
+  `/** @jsxRuntime automatic */`), the removal replaces the last import with
+  `export {};` so TypeScript still emits the implicit `jsx-runtime` import.
+
 - **Preserving `// @ts-expect-error` and `// @ts-ignore` directives**: With
   `enableAutofixRemoval.imports`, if removing an unused import or specifier
   would delete a `// @ts-expect-error` / `// @ts-ignore` comment or change the

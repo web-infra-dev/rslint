@@ -20,6 +20,7 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 		reactJSXDevConfig          = "tsconfig.react-jsxdev.json"
 		preserveImportSourceConfig = "tsconfig.preserve-import-source.json"
 		reactJSXStaleFactoryConfig = "tsconfig.react-jsx-stale-factory.json"
+		reactJSXLegacyModuleConfig = "tsconfig.react-jsx-legacy-module.json"
 	)
 	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
@@ -30,6 +31,9 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 }`,
 		tspath.ResolvePath(root.Dir, reactJSXStaleFactoryConfig): `{
   "compilerOptions": { "jsx": "react-jsx", "jsxFactory": "h", "jsxFragmentFactory": "Fragment", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, reactJSXLegacyModuleConfig): `{
+  "compilerOptions": { "jsx": "react-jsx", "moduleDetection": "legacy", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,
 	})
 
@@ -56,6 +60,20 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 			Code:     "/** @jsxRuntime classic */\n/** @jsx h */\n/** @jsxFrag Frag */\nimport { h, Frag } from 'preact';\nexport const A = () => <><div /></>;\n",
 			Tsx:      true,
 			TSConfig: "tsconfig.react-jsx.json",
+		},
+		// Classic mode with inner ambient `declare const React` keeps both the
+		// ambient declaration and the outer runtime import used.
+		{
+			Code: `import * as React from './factory.js';
+type Factory = typeof React;
+function X() { return null; }
+export namespace Example {
+  declare const React: Factory;
+  export const view = <X />;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react.json",
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
 		},
 	}
 
@@ -243,6 +261,69 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 						Output: "/** @jsx X.createElement */\nexport const A = () => <div />;\n",
 					}},
 				},
+			},
+		},
+		// react-jsx + moduleDetection: "legacy": removing the sole import must
+		// preserve module status with `export {};` so TypeScript still emits
+		// `import { jsx as _jsx } from "react/jsx-runtime"`.
+		{
+			Code:     "import React from 'react';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: reactJSXLegacyModuleConfig,
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"export {};\nconsole.log(<div />);\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 8},
+			},
+		},
+		// react + moduleDetection: "auto" + `@jsxRuntime automatic`: JSX tags do
+		// not force module-ness under `jsx: "react"`, so removing the sole import
+		// must preserve module status with `export {};` while keeping the pragma.
+		{
+			Code:     "/** @jsxRuntime automatic */\nimport React from 'react';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react.json",
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"/** @jsxRuntime automatic */\nexport {};\nconsole.log(<div />);\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 2, Column: 8},
+			},
+		},
+		// Multiple unused imports under `moduleDetection: "legacy"`: delete earlier
+		// imports and replace only the final one with `export {};`.
+		{
+			Code:     "import React from 'react';\nimport Foo from './foo';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: reactJSXLegacyModuleConfig,
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"export {};\nconsole.log(<div />);\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 8},
+				{MessageId: "unusedVar", Line: 2, Column: 8},
+			},
+		},
+		// Under `moduleDetection: "legacy"`, when another side-effect import
+		// remains, delete the unused import normally without `export {};`.
+		{
+			Code:     "import React from 'react';\nimport './side-effect';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: reactJSXLegacyModuleConfig,
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"import './side-effect';\nconsole.log(<div />);\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 8},
+			},
+		},
+		// Under default `moduleDetection: "auto"` + `jsx: "react-jsx"`, JSX tags
+		// already keep the file a module, so no `export {};` is needed.
+		{
+			Code:     "import React from 'react';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"console.log(<div />);\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 8},
 			},
 		},
 	}

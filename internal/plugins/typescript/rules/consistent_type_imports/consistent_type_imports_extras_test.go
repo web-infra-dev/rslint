@@ -26,6 +26,7 @@ func TestConsistentTypeImportsExtras(t *testing.T) {
 		reactJSXStaleFactoryConfig = "tsconfig.react-jsx-stale-factory.json"
 		reactNamespaceConfig       = "tsconfig.react-namespace.json"
 		customFactoryNoFragConfig  = "tsconfig.custom-factory-no-frag.json"
+		reactVerbatimConfig        = "tsconfig.react-verbatim.json"
 	)
 	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
@@ -42,6 +43,9 @@ func TestConsistentTypeImportsExtras(t *testing.T) {
 }`,
 		tspath.ResolvePath(root.Dir, customFactoryNoFragConfig): `{
   "compilerOptions": { "jsx": "react", "jsxFactory": "h", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, reactVerbatimConfig): `{
+  "compilerOptions": { "jsx": "react", "verbatimModuleSyntax": true, "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,
 	})
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &ConsistentTypeImportsRule, []rule_tester.ValidTestCase{
@@ -120,6 +124,23 @@ func TestConsistentTypeImportsExtras(t *testing.T) {
 			Code:     "import React from 'react'; export type T = React.FC; export namespace N { namespace React { export type Foo = number; } export const el = <div />; export type U = React.Foo; }",
 			FileName: "test.tsx",
 			TSConfig: "tsconfig.react.json",
+		},
+		{
+			// Ambient `declare const React` emits no local runtime binding; classic JSX still calls the outer import.
+			Code: `import * as React from './factory.js';
+type Factory = typeof React;
+function X() { return null; }
+export namespace Example {
+  declare const React: Factory;
+  export const view = <X />;
+}`,
+			FileName: "test.tsx",
+			TSConfig: reactVerbatimConfig,
+		},
+		{
+			Code:     "import * as React from './factory.js'; type Factory = typeof React; export namespace Example { declare function React(): Factory; export const view = <div />; }",
+			FileName: "test.tsx",
+			TSConfig: reactVerbatimConfig,
 		},
 	}, []rule_tester.InvalidTestCase{
 		// ---- ECMAScript trim: a BOM between the default binding and comma is whitespace ----

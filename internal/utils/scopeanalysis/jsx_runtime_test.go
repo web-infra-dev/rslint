@@ -381,6 +381,43 @@ func TestResolveJSXFactoryBinding(t *testing.T) {
 			t.Fatalf("expected unresolved global to return (nil, false), got (%v, %v)", decls, resolved)
 		}
 	})
+
+	t.Run("ambient declarations are walked past to reach the outer emitted import", func(t *testing.T) {
+		for _, code := range []string{
+			"import * as React from './factory.js';\nexport namespace Example {\n  declare const React: typeof React;\n  export const view = <div />;\n}",
+			"import * as React from './factory.js';\nexport namespace Example {\n  declare function React(): void;\n  export const view = <div />;\n}",
+			"import * as React from './factory.js';\nexport namespace Example {\n  declare class React {}\n  export const view = <div />;\n}",
+			"import * as React from './factory.js';\nexport namespace Example {\n  declare namespace React { const createElement: any; }\n  export const view = <div />;\n}",
+		} {
+			sf := parseTSXForJSXRuntime(code)
+			manager := scope.Build(sf, scope.Options{})
+			jsx := findFirstJSX(t, sf)
+			decls, resolved := ResolveJSXFactoryBinding(manager, jsx, "React", false)
+			if !resolved || len(decls) != 1 || decls[0].Kind != scope.DefImport {
+				t.Fatalf("for %q: expected outer import binding, got (%v, %v)", code, decls, resolved)
+			}
+			var ambientSeen, emittedSeen int
+			WalkJSXFactoryBindings(manager, jsx, "React", false, func(_ []*scope.Variable, emitted bool) {
+				if emitted {
+					emittedSeen++
+				} else {
+					ambientSeen++
+				}
+			})
+			if ambientSeen != 1 || emittedSeen != 1 {
+				t.Fatalf("for %q: expected 1 ambient + 1 emitted visit, got ambient=%d emitted=%d", code, ambientSeen, emittedSeen)
+			}
+		}
+	})
+
+	t.Run("function overload with emitted implementation stops lookup at implementation scope", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime("import React from 'react';\nexport function outer() {\n  function React(x: number): void;\n  function React(x: any) { return x; }\n  return <div />;\n}")
+		manager := scope.Build(sf, scope.Options{})
+		decls, resolved := ResolveJSXFactoryBinding(manager, findFirstJSX(t, sf), "React", false)
+		if !resolved || len(decls) != 2 || decls[0].Kind != scope.DefFunctionName {
+			t.Fatalf("expected local function binding, got (%v, %v)", decls, resolved)
+		}
+	})
 }
 
 func TestJSXRuntimeForCachesPerFile(t *testing.T) {

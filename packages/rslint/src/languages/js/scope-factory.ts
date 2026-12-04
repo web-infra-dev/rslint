@@ -82,12 +82,6 @@ export interface ScopeFactoryOptions {
    * `nodejsScope` to eslint-scope.
    */
   globalReturn?: boolean;
-  /**
-   * Optional raw source text used to inspect leading TypeScript JSX pragmas
-   * (`@jsxRuntime`, `@jsxImportSource`, `@jsx`, `@jsxFrag`) so JS ESLint
-   * plugins share the same JSX runtime resolution as native Go rules.
-   */
-  sourceText?: string;
   jsxPragma?: string | null;
   jsxFragmentName?: string | null;
   /**
@@ -154,11 +148,10 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
     const tsScope = tsScopeManagerPkg as unknown as {
       analyze: (ast: object, options?: object) => unknown;
     };
-    const jsxOptions = resolveJsxScopeOptions(
-      compiler,
-      opts.sourceText,
-      hasTsParserServices,
-    );
+    const jsxOptions =
+      opts.jsxPragma !== undefined && opts.jsxFragmentName !== undefined
+        ? { jsxPragma: opts.jsxPragma, jsxFragmentName: opts.jsxFragmentName }
+        : resolveFallbackJsxScope(compiler, hasTsParserServices);
     const scopeManager = tsScope.analyze(ast, {
       sourceType: opts.sourceType ?? 'module',
       // eslint-scope (the JS-side analyzer) auto-enables nodejsScope
@@ -634,324 +627,32 @@ function normalizeGlobalAccess(
 const JSX_EMIT_REACT_JSX = 4;
 const JSX_EMIT_REACT_JSX_DEV = 5;
 
-const JSX_ID_START_RE = /^[\p{ID_Start}$_]$/u;
-const JSX_ID_CONTINUE_RE = /^[\p{ID_Continue}$\u200C\u200D]$/u;
-
-interface LeadingJsxPragmas {
-  jsx?: string;
-  jsxfrag?: string;
-  jsximportsource?: string;
-  jsxruntime?: string;
-}
-
-function resolveJsxScopeOptions(
+/**
+ * Fallback JSX scope defaults for standalone JS callers (tests and direct
+ * `lintFile` invocations without Go's pre-resolved `jsxScope`). Production CLI,
+ * API, and LSP runs receive authoritative `jsxPragma` / `jsxFragmentName` from
+ * Go's `scopeanalysis.ResolveJSXRuntime`.
+ */
+function resolveFallbackJsxScope(
   compiler: ScopeCompilerOptions | undefined,
-  sourceText: string | undefined,
   hasTsParserServices: boolean,
 ): { jsxPragma: string | null; jsxFragmentName: string | null } {
-  const pragmas = parseLeadingJsxPragmas(sourceText);
-  const isAutomatic =
-    pragmas.jsxruntime !== 'classic' &&
-    (compiler?.jsx === JSX_EMIT_REACT_JSX ||
-      compiler?.jsx === JSX_EMIT_REACT_JSX_DEV ||
-      Boolean(compiler?.jsxImportSource) ||
-      pragmas.jsximportsource !== undefined ||
-      pragmas.jsxruntime === 'automatic');
-  if (isAutomatic) {
+  if (
+    compiler?.jsx === JSX_EMIT_REACT_JSX ||
+    compiler?.jsx === JSX_EMIT_REACT_JSX_DEV ||
+    Boolean(compiler?.jsxImportSource)
+  ) {
     return { jsxPragma: null, jsxFragmentName: null };
   }
-
-  const namespace = parseJsxFactoryRoot(compiler?.reactNamespace) ?? 'React';
-  const factoryPragma = parseJsxFactoryRoot(pragmas.jsx);
-  let factory: string;
-  if (factoryPragma !== undefined) {
-    factory = factoryPragma;
-  } else if (compiler?.jsxFactory) {
-    // When `jsxFactory` is specified (even if unparseable), TypeScript ignores
-    // `reactNamespace` (TS5053) and falls back to `"React"`.
-    factory = parseJsxFactoryRoot(compiler.jsxFactory) ?? 'React';
-  } else {
-    factory = namespace;
-  }
-
-  let fragment: string | null;
-  if (pragmas.jsxfrag !== undefined) {
-    fragment = parseJsxFactoryRoot(pragmas.jsxfrag) ?? null;
-  } else if (compiler?.jsxFragmentFactory) {
-    fragment = parseJsxFactoryRoot(compiler.jsxFragmentFactory) ?? null;
-  } else if (!hasTsParserServices && factoryPragma === undefined) {
-    // TypeScript files on the ordinary CLI historically use Fragment when no
-    // TypeScript parserServices or `@jsx` pragma are present.
-    fragment = 'Fragment';
-  } else {
-    fragment = null;
-  }
+  const namespace = compiler?.reactNamespace?.split('.')[0].trim() || 'React';
+  const factory =
+    compiler?.jsxFactory?.split('.')[0].trim() ||
+    (compiler?.jsxFactory ? 'React' : namespace);
+  let fragment: string | null = !hasTsParserServices
+    ? 'Fragment'
+    : compiler?.jsxFragmentFactory?.split('.')[0].trim() || null;
   if (fragment === null && factory !== namespace) {
-    // Under classic emit without an explicit fragment factory, TypeScript
-    // emits `factory(<namespace>.Fragment, null)`.
     fragment = namespace;
   }
   return { jsxPragma: factory, jsxFragmentName: fragment };
-}
-
-function parseHexDigit(ch: number): number {
-  if (ch >= 0x30 && ch <= 0x39) return ch - 0x30;
-  if (ch >= 0x41 && ch <= 0x46) return ch - 0x41 + 10;
-  if (ch >= 0x61 && ch <= 0x66) return ch - 0x61 + 10;
-  return -1;
-}
-
-function readEntityIdentChar(
-  raw: string,
-  pos: number,
-): { cp: number; next: number } | undefined {
-  const len = raw.length;
-  if (pos >= len) return undefined;
-  if (raw.charCodeAt(pos) === 0x5c /* '\\' */) {
-    if (pos + 1 >= len || raw.charCodeAt(pos + 1) !== 0x75 /* 'u' */) {
-      return undefined;
-    }
-    if (pos + 2 < len && raw.charCodeAt(pos + 2) === 0x7b /* '{' */) {
-      let cur = pos + 3;
-      let cp = 0;
-      let digits = 0;
-      while (cur < len && raw.charCodeAt(cur) !== 0x7d /* '}' */) {
-        const d = parseHexDigit(raw.charCodeAt(cur));
-        if (d < 0) return undefined;
-        cp = cp * 16 + d;
-        if (cp > 0x10ffff) return undefined;
-        digits++;
-        cur++;
-      }
-      if (digits === 0 || cur >= len || raw.charCodeAt(cur) !== 0x7d) {
-        return undefined;
-      }
-      return { cp, next: cur + 1 };
-    }
-    if (pos + 6 > len) return undefined;
-    let cp = 0;
-    for (let i = pos + 2; i < pos + 6; i++) {
-      const d = parseHexDigit(raw.charCodeAt(i));
-      if (d < 0) return undefined;
-      cp = cp * 16 + d;
-    }
-    return { cp, next: pos + 6 };
-  }
-  const cp = raw.codePointAt(pos);
-  if (cp === undefined) return undefined;
-  return { cp, next: pos + (cp > 0xffff ? 2 : 1) };
-}
-
-function skipEntityTrivia(raw: string, pos: number): number {
-  const len = raw.length;
-  while (pos < len) {
-    while (pos < len && isTsWhitespace(raw.charCodeAt(pos))) {
-      pos++;
-    }
-    if (pos + 1 >= len || raw.charCodeAt(pos) !== 0x2f /* '/' */) {
-      break;
-    }
-    const next = raw.charCodeAt(pos + 1);
-    if (next === 0x2f /* '/' */) {
-      pos += 2;
-      while (pos < len && !isLineBreak(raw.charCodeAt(pos))) {
-        pos++;
-      }
-      continue;
-    }
-    if (next === 0x2a /* '*' */) {
-      const end = raw.indexOf('*/', pos + 2);
-      if (end < 0) return -1;
-      pos = end + 2;
-      continue;
-    }
-    break;
-  }
-  return pos;
-}
-
-function scanEntityIdentifier(
-  raw: string,
-  pos: number,
-): { text: string; next: number } | undefined {
-  const first = readEntityIdentChar(raw, pos);
-  if (!first) return undefined;
-  const firstChar = String.fromCodePoint(first.cp);
-  if (!JSX_ID_START_RE.test(firstChar)) return undefined;
-
-  let text = firstChar;
-  let cur = first.next;
-  const len = raw.length;
-  while (cur < len) {
-    if (raw.charCodeAt(cur) === 0x5c /* '\\' */) {
-      const escaped = readEntityIdentChar(raw, cur);
-      if (!escaped) return undefined;
-      const ch = String.fromCodePoint(escaped.cp);
-      if (!JSX_ID_CONTINUE_RE.test(ch)) return undefined;
-      text += ch;
-      cur = escaped.next;
-      continue;
-    }
-    const cp = raw.codePointAt(cur);
-    if (cp === undefined) break;
-    const ch = String.fromCodePoint(cp);
-    if (!JSX_ID_CONTINUE_RE.test(ch)) break;
-    text += ch;
-    cur += cp > 0xffff ? 2 : 1;
-  }
-  return { text, next: cur };
-}
-
-/**
- * Parse a TypeScript dotted entity name (matching `ParseIsolatedEntityName`)
- * and return its root identifier, supporting whitespace, inline comments, and
- * Unicode escapes.
- */
-function parseJsxFactoryRoot(raw?: string): string | undefined {
-  if (!raw) return undefined;
-  let pos = skipEntityTrivia(raw, 0);
-  if (pos < 0 || pos >= raw.length) return undefined;
-  const first = scanEntityIdentifier(raw, pos);
-  if (!first) return undefined;
-  pos = first.next;
-  while (true) {
-    pos = skipEntityTrivia(raw, pos);
-    if (pos < 0) return undefined;
-    if (pos >= raw.length) return first.text;
-    if (raw.charCodeAt(pos) !== 0x2e /* '.' */) return undefined;
-    pos = skipEntityTrivia(raw, pos + 1);
-    if (pos < 0 || pos >= raw.length) return undefined;
-    const part = scanEntityIdentifier(raw, pos);
-    if (!part) return undefined;
-    pos = part.next;
-  }
-}
-
-function isLineBreak(ch: number): boolean {
-  return ch === 0x0a || ch === 0x0d || ch === 0x2028 || ch === 0x2029;
-}
-
-function isTsWhitespace(ch: number): boolean {
-  return (
-    ch === 0x20 ||
-    ch === 0x09 ||
-    ch === 0x0b ||
-    ch === 0x0c ||
-    ch === 0x85 ||
-    ch === 0xa0 ||
-    ch === 0x200b ||
-    ch === 0xfeff ||
-    isLineBreak(ch) ||
-    (ch > 0x7f && /\s/.test(String.fromCharCode(ch)))
-  );
-}
-
-/**
- * Extract leading block-comment JSX pragmas (`@jsx`, `@jsxFrag`,
- * `@jsxImportSource`, `@jsxRuntime`), mirroring TypeScript's
- * `getCommentPragmas` + `extractPragmas` so JS plugins match Go rules.
- */
-function parseLeadingJsxPragmas(sourceText?: string): LeadingJsxPragmas {
-  const pragmas: LeadingJsxPragmas = {};
-  if (!sourceText) return pragmas;
-
-  let pos = 0;
-  const len = sourceText.length;
-  // Match tsgo's `iterateCommentRanges`: shebang is only recognized at offset 0
-  // before skipping leading BOM / whitespace.
-  if (
-    len >= 2 &&
-    sourceText.charCodeAt(0) === 0x23 &&
-    sourceText.charCodeAt(1) === 0x21
-  ) {
-    pos = 2;
-    while (pos < len && !isLineBreak(sourceText.charCodeAt(pos))) {
-      pos++;
-    }
-  }
-
-  while (pos < len) {
-    while (pos < len && isTsWhitespace(sourceText.charCodeAt(pos))) {
-      pos++;
-    }
-    if (pos + 1 >= len || sourceText.charCodeAt(pos) !== 0x2f /* '/' */) {
-      break;
-    }
-    const next = sourceText.charCodeAt(pos + 1);
-    if (next === 0x2f /* '/' */) {
-      pos += 2;
-      while (pos < len && !isLineBreak(sourceText.charCodeAt(pos))) {
-        pos++;
-      }
-      continue;
-    }
-    if (next === 0x2a /* '*' */) {
-      const end = sourceText.indexOf('*/', pos + 2);
-      const body =
-        end >= 0 ? sourceText.slice(pos + 2, end) : sourceText.slice(pos + 2);
-      extractBlockCommentJsxPragmas(body, pragmas);
-      if (end < 0) break;
-      pos = end + 2;
-      continue;
-    }
-    break;
-  }
-
-  return pragmas;
-}
-
-function skipPragmaBlanks(text: string, pos: number): number {
-  const len = text.length;
-  while (pos < len) {
-    const ch = text.charCodeAt(pos);
-    if (ch !== 0x20 && ch !== 0x09) break;
-    pos++;
-  }
-  return pos;
-}
-
-function skipPragmaNonBlanks(text: string, pos: number): number {
-  const len = text.length;
-  while (pos < len) {
-    const ch = text.charCodeAt(pos);
-    if (ch === 0x20 || ch === 0x09 || ch === 0x0d || ch === 0x0a) break;
-    pos++;
-  }
-  return pos;
-}
-
-function extractBlockCommentJsxPragmas(
-  body: string,
-  pragmas: LeadingJsxPragmas,
-): void {
-  let pos = 0;
-  const len = body.length;
-  while (pos < len) {
-    const at = body.indexOf('@', pos);
-    if (at < 0) break;
-    const namePos = at + 1;
-    const nameEnd = skipPragmaNonBlanks(body, namePos);
-    if (nameEnd === namePos) {
-      pos = namePos;
-      continue;
-    }
-    let lineEnd = at;
-    while (lineEnd < len && !isLineBreak(body.charCodeAt(lineEnd))) {
-      lineEnd++;
-    }
-    const pragmaName = body.slice(namePos, nameEnd).toLowerCase();
-    if (
-      pragmaName === 'jsx' ||
-      pragmaName === 'jsxfrag' ||
-      pragmaName === 'jsximportsource' ||
-      pragmaName === 'jsxruntime'
-    ) {
-      const argStart = skipPragmaBlanks(body, nameEnd);
-      const argEnd = skipPragmaNonBlanks(body, argStart);
-      if (argEnd > argStart) {
-        pragmas[pragmaName] = body.slice(argStart, argEnd);
-      }
-    }
-    pos = lineEnd;
-  }
 }

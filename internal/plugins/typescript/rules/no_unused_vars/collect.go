@@ -376,37 +376,41 @@ func markVariableByNameFromScope(start *scope.Scope, name string, collected *col
 	}
 }
 
-// markClassicJSXFactoryInScope resolves the runtime-emitted value binding of
-// `name` at `node` for classic JSX emit, marking either the resolved lexical
-// variable or an unshadowed `/* global */` declaration as used.
+// markClassicJSXFactoryInScope resolves classic JSX factory `name` at `node`,
+// marking any intermediate ambient (`declare`) declarations as well as the
+// runtime-emitted lexical binding (or an unshadowed `/* global */` declaration)
+// as used. It returns the number of newly-marked bindings so the caller's
+// remaining counter stays exact.
 func markClassicJSXFactoryInScope(
 	manager *scope.Manager,
 	node *ast.Node,
 	name string,
 	collected *collectedVariables,
 	preserveConstEnums bool,
-) bool {
-	decls, resolved := scopeanalysis.ResolveJSXFactoryBinding(manager, node, name, preserveConstEnums)
-	if !resolved {
-		if hasUnusedInlineGlobal(collected, name) {
-			if collected.usedInlineGlobals == nil {
-				collected.usedInlineGlobals = make(map[string]bool)
-			}
-			collected.usedInlineGlobals[name] = true
-			return true
+) int {
+	marked := 0
+	resolved := scopeanalysis.WalkJSXFactoryBindings(manager, node, name, preserveConstEnums, func(decls []*scope.Variable, _ bool) {
+		if len(decls) == 0 {
+			return
 		}
-		return false
+		lv := collected.lookupByFirstDecl(decls[0])
+		if lv == nil || lv.eslintUsed {
+			return
+		}
+		wasUsed := isVariableUsed(lv)
+		lv.eslintUsed = true
+		if !wasUsed {
+			marked++
+		}
+	})
+	if !resolved && hasUnusedInlineGlobal(collected, name) {
+		if collected.usedInlineGlobals == nil {
+			collected.usedInlineGlobals = make(map[string]bool)
+		}
+		collected.usedInlineGlobals[name] = true
+		marked++
 	}
-	if len(decls) == 0 {
-		return false
-	}
-	lv := collected.lookupByFirstDecl(decls[0])
-	if lv == nil || lv.eslintUsed {
-		return false
-	}
-	wasUsed := isVariableUsed(lv)
-	lv.eslintUsed = true
-	return !wasUsed
+	return marked
 }
 
 func hasUnusedInlineGlobal(collected *collectedVariables, name string) bool {
@@ -689,15 +693,15 @@ func markClassicJSXFactoryUses(
 		}
 		switch node.Kind {
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
-			if remainingFactory > 0 && markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums) {
-				remainingFactory--
+			if remainingFactory > 0 {
+				remainingFactory -= markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums)
 			}
 		case ast.KindJsxOpeningFragment:
-			if remainingFactory > 0 && markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums) {
-				remainingFactory--
+			if remainingFactory > 0 {
+				remainingFactory -= markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums)
 			}
-			if remainingFragment > 0 && markClassicJSXFactoryInScope(manager, node, fragmentName, collected, preserveConstEnums) {
-				remainingFragment--
+			if remainingFragment > 0 {
+				remainingFragment -= markClassicJSXFactoryInScope(manager, node, fragmentName, collected, preserveConstEnums)
 			}
 		}
 		if remainingFactory == 0 && remainingFragment == 0 {

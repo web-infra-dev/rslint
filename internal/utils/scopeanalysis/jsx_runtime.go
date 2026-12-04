@@ -142,36 +142,66 @@ func ResolveJSXRuntime(opts *core.CompilerOptions, file *ast.SourceFile) JSXRunt
 
 // ResolveJSXFactoryBinding resolves the runtime-emitted value binding of `name`
 // at JSX site `node`, matching TypeScript's evaluation scopes (parameter
-// defaults, decorators, computed method names, switch discriminants),
-// skipping function-body declarations when `node` sits in a function header,
-// and skipping non-instantiated (type-only) namespaces that TypeScript erases
-// at emit time.
+// defaults, decorators, computed method names, switch discriminants), skipping
+// function-body declarations when `node` sits in a function header, skipping
+// non-instantiated (type-only) namespaces, and walking past ambient (`declare`)
+// or bodyless declarations that emit no local runtime binding.
 //
-// It returns `(decls, true)` when `name` resolves to a lexical binding in the
-// file, `(nil, true)` when `name` resolves to a non-arrow function's implicit
-// `arguments` binding, and `(nil, false)` when `name` escapes to the global
-// environment.
+// It returns `(decls, true)` when `name` resolves to an emitted lexical binding
+// in the file, `(nil, true)` when `name` resolves to a non-arrow function's
+// implicit `arguments` binding, and `(nil, false)` when `name` escapes to the
+// global environment.
 func ResolveJSXFactoryBinding(
 	manager *scope.Manager,
 	node *ast.Node,
 	name string,
 	preserveConstEnums bool,
 ) ([]*scope.Variable, bool) {
+	var emitted []*scope.Variable
+	resolved := WalkJSXFactoryBindings(manager, node, name, preserveConstEnums, func(decls []*scope.Variable, isEmitted bool) {
+		if isEmitted {
+			emitted = decls
+		}
+	})
+	return emitted, resolved
+}
+
+// WalkJSXFactoryBindings walks lexical scopes outward from `node` resolving
+// classic JSX factory `name`. It invokes `visit(decls, false)` for any
+// intermediate ambient (`declare`) value declarations that TypeScript uses for
+// type-checking but erases at emit time, and `visit(decls, true)` for the
+// runtime-emitted binding where lookup terminates. It returns true when lookup
+// terminates at an emitted binding or a non-arrow function's implicit
+// `arguments` binding, and false when lookup escapes to the global environment.
+func WalkJSXFactoryBindings(
+	manager *scope.Manager,
+	node *ast.Node,
+	name string,
+	preserveConstEnums bool,
+	visit func(decls []*scope.Variable, emitted bool),
+) bool {
 	if manager == nil || node == nil || name == "" {
-		return nil, false
+		return false
 	}
 	pos := node.Pos()
 	for current := manager.EvaluationScope(node); current != nil; current = current.Parent {
 		decls := current.ByName[name]
-		if hasEmittedValueBindingAt(current, pos, decls, preserveConstEnums) {
-			return decls, true
+		hasEmitted, hasAmbient := classifyJSXValueBindingsAt(current, pos, decls, preserveConstEnums)
+		if hasEmitted {
+			if visit != nil {
+				visit(decls, true)
+			}
+			return true
+		}
+		if hasAmbient && visit != nil {
+			visit(decls, false)
 		}
 		if name == "arguments" && current.Kind == scope.KindFunction && current.Block != nil &&
 			current.Block.Kind != ast.KindArrowFunction && current.Block.Body() != nil {
-			return nil, true
+			return true
 		}
 	}
-	return nil, false
+	return false
 }
 
 func functionHeaderBodyPos(s *scope.Scope, pos int) int {
@@ -183,9 +213,9 @@ func functionHeaderBodyPos(s *scope.Scope, pos int) int {
 	return -1
 }
 
-func hasEmittedValueBindingAt(s *scope.Scope, pos int, decls []*scope.Variable, preserveConstEnums bool) bool {
+func classifyJSXValueBindingsAt(s *scope.Scope, pos int, decls []*scope.Variable, preserveConstEnums bool) (hasEmitted, hasAmbient bool) {
 	if len(decls) == 0 {
-		return false
+		return false, false
 	}
 	bodyPos := functionHeaderBodyPos(s, pos)
 	for _, decl := range decls {
@@ -200,9 +230,13 @@ func hasEmittedValueBindingAt(s *scope.Scope, pos int, decls []*scope.Variable, 
 			!ast.IsInstantiatedModule(decl.DefNode, preserveConstEnums) {
 			continue
 		}
-		return true
+		if decl.DeclareModifier || (decl.Kind == scope.DefFunctionName && decl.DefNode != nil && decl.DefNode.Body() == nil) {
+			hasAmbient = true
+			continue
+		}
+		hasEmitted = true
 	}
-	return false
+	return hasEmitted, hasAmbient
 }
 
 // RequiresUnknownName reports whether JSX in `file` may invoke a classic

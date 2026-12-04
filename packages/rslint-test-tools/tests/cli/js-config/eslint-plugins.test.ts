@@ -657,6 +657,61 @@ export default [{ files: ['**/*.tsx'], plugins: { community }, rules: { 'communi
     }
   });
 
+  test('CLI projects Go JSX runtime and pragmas to JS plugin ScopeManager', async () => {
+    const plugin = import.meta.resolve('@typescript-eslint/eslint-plugin');
+    const { dir, exitCode, diags } = await lint(
+      {
+        'rslint.config.mjs': `import community from ${JSON.stringify(plugin)};
+export default [
+  {
+    files: ['typed-*.tsx'],
+    languageOptions: { parserOptions: { project: ['./tsconfig.json'] } },
+    plugins: { community },
+    rules: { 'community/no-unused-vars': 'error' },
+  },
+  {
+    files: ['syntax-*.tsx'],
+    plugins: { community },
+    rules: { 'community/no-unused-vars': 'error' },
+  },
+];`,
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: {
+            jsx: 'react-jsx',
+          },
+        }),
+        'factory.ts': 'export declare const React: any, h: any, Frag: any;',
+        'typed-auto.tsx':
+          "import { React } from './factory'; export const view = <div />;",
+        'typed-classic-pragma.tsx':
+          "/** @jsxRuntime classic */\n/** @jsx h */\n/** @jsxFrag Frag */\nimport { h, Frag } from './factory'; export const view = <><div /></>;",
+        'syntax-auto-pragma.tsx':
+          "/** @jsxRuntime automatic */\nimport { React } from './factory'; export const view = <div />;",
+        'syntax-custom-pragma.tsx':
+          "/** @jsx h */\n/** @jsxFrag Frag */\nimport { h, Frag } from './factory'; export const view = <><div /></>;",
+      },
+      [
+        'typed-auto.tsx',
+        'typed-classic-pragma.tsx',
+        'syntax-auto-pragma.tsx',
+        'syntax-custom-pragma.tsx',
+      ],
+    );
+    try {
+      expect(exitCode).toBe(1);
+      expect(
+        diags
+          .map((d) => [path.basename(d.filePath), d.ruleName])
+          .sort((a, b) => a[0].localeCompare(b[0])),
+      ).toEqual([
+        ['syntax-auto-pragma.tsx', 'community/no-unused-vars'],
+        ['typed-auto.tsx', 'community/no-unused-vars'],
+      ]);
+    } finally {
+      await cleanupTempDir(dir);
+    }
+  });
+
   test('plugin rules produce diagnostics at precise locations', async () => {
     const { dir, diags } = await lint({
       'local-plugin.mjs': LOCAL_PLUGIN,
