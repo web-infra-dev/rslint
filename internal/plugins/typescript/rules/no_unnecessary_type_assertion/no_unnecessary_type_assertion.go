@@ -434,7 +434,7 @@ func assertionSignatureReturnMayInferTypeParameters(typeChecker *checker.Checker
 }
 
 func assertionSignatureAcceptsCallArity(typeChecker *checker.Checker, call *ast.Node, signature *checker.Signature) bool {
-	if call == nil || signature.HasRestParameter() {
+	if call == nil {
 		return true
 	}
 	var argCount int
@@ -462,22 +462,31 @@ func assertionSignatureAcceptsCallArity(typeChecker *checker.Checker, call *ast.
 	}
 
 	params := checker.Signature_parameters(signature)
-	if argCount > len(params) {
-		return false
-	}
 	minArgs := checker.Checker_getMinArgumentCount(typeChecker, signature)
 	if argCount < minArgs {
-		voidType := typeChecker.GetVoidType()
-		for index := argCount; index < minArgs && index < len(params); index++ {
-			paramType := checker.Checker_getTypeOfSymbol(typeChecker, params[index])
-			// In TypeScript, trailing required parameters whose type accepts `void`
-			// (or an instantiable constituent that may resolve to `void`) may be omitted.
-			if paramType != nil &&
-				!utils.IsTypeFlagSetWithUnion(paramType, checker.TypeFlagsInstantiable) &&
-				!checker.Checker_isTypeAssignableTo(typeChecker, voidType, paramType) {
-				return false
+		return false
+	}
+	hasEffectiveRest := false
+	maxArgs := len(params)
+	if signature.HasRestParameter() && len(params) > 0 {
+		restType := checker.Checker_getTypeOfSymbol(typeChecker, params[len(params)-1])
+		if checker.IsTupleType(restType) {
+			tuple := restType.TargetTupleType()
+			for _, flags := range tuple.ElementFlags() {
+				if flags&checker.ElementFlagsVariable != 0 {
+					hasEffectiveRest = true
+					break
+				}
 			}
+			if !hasEffectiveRest {
+				maxArgs = len(params) - 1 + tuple.FixedLength()
+			}
+		} else {
+			hasEffectiveRest = true
 		}
+	}
+	if !hasEffectiveRest && argCount > maxArgs {
+		return false
 	}
 	return true
 }
@@ -487,30 +496,12 @@ func assertionRelevantCallSignatures(typeChecker *checker.Checker, call *ast.Nod
 	if len(signatures) <= 1 || call == nil {
 		return signatures
 	}
-	// Match TypeScript's overload resolution order (literal-specialized
-	// signatures are tried before non-specialized ones regardless of declaration order).
-	candidates := checker.Checker_reorderCandidates(typeChecker, signatures, checker.SignatureFlagsNone)
-	resolved := typeChecker.GetResolvedSignature(call)
-	if resolved != nil {
-		resolvedIdentity := assertionGetSignatureIdentity(resolved)
-		matchedIndex := -1
-		uniqueMatch := true
-		for index, signature := range candidates {
-			if assertionGetSignatureIdentity(signature) == resolvedIdentity &&
-				(resolved.Declaration() != nil || resolved == signature) {
-				if matchedIndex != -1 {
-					uniqueMatch = false
-					break
-				}
-				matchedIndex = index
-			}
-		}
-		if uniqueMatch && matchedIndex != -1 {
-			candidates = candidates[:matchedIndex+1]
-		}
-	}
-	filtered := make([]*checker.Signature, 0, len(candidates))
-	for _, signature := range candidates {
+	// TypeScript evaluates overloads in two passes (subtype, then assignable)
+	// after hoisting literal-specialized candidates, so any arity-compatible
+	// candidate—before or after the currently resolved one—can win once the
+	// contextual assertion is removed.
+	filtered := make([]*checker.Signature, 0, len(signatures))
+	for _, signature := range signatures {
 		if assertionSignatureAcceptsCallArity(typeChecker, call, signature) {
 			filtered = append(filtered, signature)
 		}
@@ -584,9 +575,11 @@ func assertionIsGlobalSymbolCall(ctx rule.RuleContext, expression *ast.Node) boo
 	if !ast.IsCallExpression(expression) {
 		return false
 	}
-	callee := ast.SkipParentheses(expression.Expression())
+	// Match TypeScript's isSymbolOrSymbolForCall: parentheses around `Symbol`
+	// or `Symbol.for` disable unique-symbol inference.
+	callee := expression.Expression()
 	if ast.IsPropertyAccessExpression(callee) && callee.Name().Text() == "for" {
-		callee = ast.SkipParentheses(callee.Expression())
+		callee = callee.Expression()
 	}
 	if !ast.IsIdentifier(callee) || callee.Text() != "Symbol" {
 		return false
@@ -618,55 +611,186 @@ func assertionIsValidUniqueSymbolDeclaration(node *ast.Node) bool {
 	return false
 }
 
-func assertionPredicateCallCanAffectFlow(node *ast.Node, predicate *checker.TypePredicate) bool {
-	if predicate == nil {
+func assertionExpressionCanNarrow(typeChecker *checker.Checker, expression *ast.Node, depth int) bool {
+	if depth > 5 {
 		return false
 	}
-	semantic := assertionWalkUpParentheses(node)
-	switch predicate.Kind() {
-	case checker.TypePredicateKindAssertsIdentifier, checker.TypePredicateKindAssertsThis:
-		return semantic.Parent != nil && ast.IsExpressionStatement(semantic.Parent)
-	case checker.TypePredicateKindIdentifier, checker.TypePredicateKindThis:
-		for current := semantic; current != nil && current.Parent != nil; {
-			parent := current.Parent
-			switch parent.Kind {
-			case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression:
-				current = parent
-			case ast.KindPrefixUnaryExpression:
-				if parent.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken {
-					return false
+	for expression != nil {
+		expression = ast.SkipParentheses(expression)
+		if expression == nil {
+			return false
+		}
+		switch expression.Kind {
+		case ast.KindCallExpression:
+			if resolved := typeChecker.GetResolvedSignature(expression); resolved != nil {
+				if predicate := typeChecker.GetTypePredicateOfSignature(resolved); predicate != nil &&
+					(predicate.Kind() == checker.TypePredicateKindIdentifier ||
+						predicate.Kind() == checker.TypePredicateKindThis) {
+					return true
 				}
-				current = parent
-			case ast.KindBinaryExpression:
-				binary := parent.AsBinaryExpression()
-				op := binary.OperatorToken.Kind
-				if op != ast.KindAmpersandAmpersandToken && op != ast.KindBarBarToken {
-					return false
-				}
+			}
+			callee := expression.Expression()
+			if ast.IsPropertyAccessExpression(callee) && ast.IsIdentifier(callee.Name()) &&
+				callee.Name().Text() == "hasOwnProperty" && len(expression.Arguments()) == 1 &&
+				ast.IsStringLiteralLike(expression.Arguments()[0]) {
+				return true
+			}
+			return false
+		case ast.KindIdentifier:
+			symbol := typeChecker.GetSymbolAtLocation(expression)
+			if symbol == nil || symbol.ValueDeclaration == nil || !ast.IsVariableDeclaration(symbol.ValueDeclaration) {
+				return false
+			}
+			decl := symbol.ValueDeclaration
+			if decl.Type() != nil || decl.Initializer() == nil ||
+				!ast.IsVariableDeclarationList(decl.Parent) || decl.Parent.Flags&ast.NodeFlagsConst == 0 {
+				return false
+			}
+			return assertionExpressionCanNarrow(typeChecker, decl.Initializer(), depth+1)
+		case ast.KindNonNullExpression, ast.KindSatisfiesExpression:
+			expression = expression.Expression()
+		case ast.KindPrefixUnaryExpression:
+			if expression.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken {
+				return false
+			}
+			expression = expression.AsPrefixUnaryExpression().Operand
+		case ast.KindBinaryExpression:
+			binary := expression.AsBinaryExpression()
+			switch binary.OperatorToken.Kind {
+			case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
+				ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
+				ast.KindInstanceOfKeyword, ast.KindInKeyword:
+				return true
+			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
+				return assertionExpressionCanNarrow(typeChecker, binary.Left, depth) ||
+					assertionExpressionCanNarrow(typeChecker, binary.Right, depth)
+			case ast.KindCommaToken, ast.KindEqualsToken, ast.KindBarBarEqualsToken,
+				ast.KindAmpersandAmpersandEqualsToken, ast.KindQuestionQuestionEqualsToken:
+				expression = binary.Right
+			default:
+				return false
+			}
+		case ast.KindConditionalExpression:
+			conditional := expression.AsConditionalExpression()
+			return assertionExpressionCanNarrow(typeChecker, conditional.WhenTrue, depth) ||
+				assertionExpressionCanNarrow(typeChecker, conditional.WhenFalse, depth)
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func assertionNarrowingCanAffectFlow(typeChecker *checker.Checker, node *ast.Node) bool {
+	for current := assertionWalkUpParentheses(node); current != nil && current.Parent != nil; {
+		parent := current.Parent
+		switch parent.Kind {
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression:
+			current = parent
+		case ast.KindPrefixUnaryExpression:
+			if parent.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken {
+				return false
+			}
+			current = parent
+		case ast.KindBinaryExpression:
+			binary := parent.AsBinaryExpression()
+			switch binary.OperatorToken.Kind {
+			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
 				if binary.Left == current {
 					return true
 				}
 				current = parent
-			case ast.KindIfStatement, ast.KindWhileStatement, ast.KindDoStatement:
-				return parent.Expression() == current
-			case ast.KindForStatement:
-				return parent.AsForStatement().Condition == current
-			case ast.KindConditionalExpression:
-				return parent.AsConditionalExpression().Condition == current
-			case ast.KindVariableDeclaration:
-				return parent.Initializer() == current && parent.Type() == nil &&
-					ast.IsVariableDeclarationList(parent.Parent) && parent.Parent.Flags&ast.NodeFlagsConst != 0
-			case ast.KindArrowFunction:
-				return parent.Body() == current && parent.Type() == nil
-			case ast.KindReturnStatement:
-				fn := ast.GetContainingFunction(parent)
-				return fn != nil && fn.Type() == nil
+			case ast.KindCommaToken, ast.KindEqualsToken, ast.KindBarBarEqualsToken,
+				ast.KindAmpersandAmpersandEqualsToken, ast.KindQuestionQuestionEqualsToken:
+				if binary.Right != current {
+					return false
+				}
+				current = parent
+			case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
+				ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
+				other := binary.Right
+				if other == current {
+					other = binary.Left
+				}
+				if !ast.IsBooleanLiteral(ast.SkipParentheses(other)) {
+					return false
+				}
+				current = parent
 			default:
 				return false
 			}
+		case ast.KindConditionalExpression:
+			if parent.AsConditionalExpression().Condition == current {
+				return true
+			}
+			current = parent
+		case ast.KindIfStatement, ast.KindWhileStatement, ast.KindDoStatement, ast.KindCaseClause:
+			return parent.Expression() == current
+		case ast.KindForStatement:
+			return parent.AsForStatement().Condition == current
+		case ast.KindCallExpression:
+			resolved := typeChecker.GetResolvedSignature(parent)
+			if resolved == nil {
+				return false
+			}
+			predicate := typeChecker.GetTypePredicateOfSignature(resolved)
+			if predicate == nil || predicate.Kind() != checker.TypePredicateKindAssertsIdentifier || predicate.Type() != nil {
+				return false
+			}
+			paramIndex := int(predicate.ParameterIndex())
+			args := parent.Arguments()
+			return paramIndex >= 0 && paramIndex < len(args) && args[paramIndex] == current
+		case ast.KindVariableDeclaration:
+			return parent.Initializer() == current && parent.Type() == nil &&
+				ast.IsVariableDeclarationList(parent.Parent) && parent.Parent.Flags&ast.NodeFlagsConst != 0
+		case ast.KindArrowFunction:
+			return parent.Body() == current && parent.Type() == nil
+		case ast.KindReturnStatement:
+			fn := ast.GetContainingFunction(parent)
+			return fn != nil && fn.Type() == nil
+		default:
+			return false
 		}
 	}
 	return false
+}
+
+func assertionCanAffectControlFlow(typeChecker *checker.Checker, node, expression *ast.Node) bool {
+	if call := ast.SkipParentheses(expression); ast.IsCallExpression(call) {
+		if resolved := typeChecker.GetResolvedSignature(call); resolved != nil {
+			isFlowCall := false
+			if predicate := typeChecker.GetTypePredicateOfSignature(resolved); predicate != nil &&
+				(predicate.Kind() == checker.TypePredicateKindAssertsIdentifier ||
+					predicate.Kind() == checker.TypePredicateKindAssertsThis) {
+				isFlowCall = true
+			} else if utils.IsTypeFlagSet(checker.Checker_getReturnTypeOfSignature(typeChecker, resolved), checker.TypeFlagsNever) {
+				isFlowCall = true
+			}
+			if isFlowCall {
+				semantic := assertionWalkUpParentheses(node)
+				if semantic.Parent != nil &&
+					(ast.IsExpressionStatement(semantic.Parent) ||
+						(ast.IsBinaryExpression(semantic.Parent) &&
+							semantic.Parent.AsBinaryExpression().OperatorToken.Kind == ast.KindCommaToken)) {
+					return true
+				}
+			}
+		}
+	}
+	return assertionNarrowingCanAffectFlow(typeChecker, node) && assertionExpressionCanNarrow(typeChecker, expression, 0)
+}
+
+func assertionFunctionInfersVoidWithoutContext(fn *ast.Node) bool {
+	if fn == nil || fn.Type() != nil || ast.GetFunctionFlags(fn)&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) != 0 {
+		return false
+	}
+	body := fn.Body()
+	if body == nil || !ast.IsBlock(body) {
+		return false
+	}
+	return !ast.ForEachReturnStatement(body, func(statement *ast.Node) bool {
+		return statement.Expression() != nil
+	})
 }
 
 func assertionGenericCall(ctx rule.RuleContext, node *ast.Node) *ast.Node {
@@ -809,9 +933,26 @@ func assertionFunctionMayAffectInference(ctx rule.RuleContext, expression *ast.N
 	}
 	body := expression.Body()
 	if body != nil && ast.IsBlock(body) {
-		return ast.ForEachReturnStatement(body, func(statement *ast.Node) bool {
+		hasReturnExpression := false
+		if ast.ForEachReturnStatement(body, func(statement *ast.Node) bool {
+			if statement.Expression() == nil {
+				return false
+			}
+			hasReturnExpression = true
 			return assertionValueMayAffectInference(ctx, statement.Expression(), false, true)
-		})
+		}) {
+			return true
+		}
+		if !hasReturnExpression {
+			if signatures := utils.GetCallSignatures(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(expression)); len(signatures) > 0 {
+				returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signatures[0])
+				if ast.GetFunctionFlags(expression)&ast.FunctionFlagsAsync != 0 {
+					returnType = checker.Checker_getAwaitedType(ctx.TypeChecker, returnType)
+				}
+				return returnType != nil && utils.IsTypeFlagSet(returnType, checker.TypeFlagsUndefined)
+			}
+		}
+		return false
 	}
 	return assertionValueMayAffectInference(ctx, body, false, true)
 }
@@ -1745,7 +1886,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					}
 					if signature != nil {
 						returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)
-						if callee.Type() == nil && utils.IsTypeFlagSet(returnType, checker.TypeFlagsUndefined) {
+						if assertionFunctionInfersVoidWithoutContext(callee) && utils.IsTypeFlagSet(returnType, checker.TypeFlagsUndefined) {
 							return ctx.TypeChecker.GetVoidType()
 						}
 						if len(signature.TypeParameters()) == 0 {
@@ -1780,11 +1921,8 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			expression := node.Expression()
 			uncastType := getUncastType(node)
 			canRemove := func(originalExpression *ast.Node, originalType *checker.Type, memberWrites bool) bool {
-				if call := ast.SkipParentheses(originalExpression); ast.IsCallExpression(call) {
-					if resolved := ctx.TypeChecker.GetResolvedSignature(call); resolved != nil &&
-						assertionPredicateCallCanAffectFlow(node, ctx.TypeChecker.GetTypePredicateOfSignature(resolved)) {
-						return false
-					}
+				if assertionCanAffectControlFlow(ctx.TypeChecker, node, originalExpression) {
+					return false
 				}
 				return !assertionValueMayAffectInference(ctx, originalExpression, false, memberWrites) &&
 					(assertionPreservesWidening(ctx.TypeChecker, originalType, castType) ||
@@ -1837,7 +1975,8 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					reportAssertion(buildUnnecessaryAssertionMessage())
 					return
 				}
-				if assertionIsGenericCallWithInferredTypeArguments(ctx, expression) {
+				if !assertionCanAffectControlFlow(ctx.TypeChecker, node, expression) &&
+					assertionIsGenericCallWithInferredTypeArguments(ctx, expression) {
 					ctx.ReportRange(getTokenRange(node.Pos()).WithEnd(node.End()), buildContextuallyInferredTypeArgumentsMessage())
 					return
 				}

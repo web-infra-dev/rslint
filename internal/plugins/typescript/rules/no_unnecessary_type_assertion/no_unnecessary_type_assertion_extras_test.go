@@ -719,6 +719,59 @@ const ok = isStr(x) as boolean;
 if (ok) {}
 const chained = (isStr(x) as boolean) && x;
 const predicate = (v: string | number) => isStr(v) as boolean;
+declare function isText(value: unknown): value is string;
+declare const items: (string | number | null)[];
+const kept = items.filter(item => (item === null || isText(item)) as boolean);
+kept.push(42);
+declare function log(): void;
+if ((log(), isText(x) as boolean)) {
+  if (typeof x === 'number') {
+    x.toFixed();
+  }
+}
+const aliased = isText(x);
+if (aliased as boolean) {
+  if (typeof x === 'number') {
+    x.toFixed();
+  }
+}
+function makeQueue(value: string | number) {
+  switch (true) {
+    case isText(value) as boolean: {
+      const queue = [value];
+      queue.push(0);
+      return queue;
+    }
+  }
+}
+const nonNullItems = items.filter(item => (item !== null) as boolean);
+nonNullItems.push(null);
+if ((typeof x === 'string') as boolean) {
+  const queue = [x];
+  queue.push(0);
+}
+if ((isText(x) as boolean) === true) {
+  const queue = [x];
+  queue.push(0);
+}
+declare function assertCond(condition: unknown): asserts condition;
+assertCond(isText(x) as boolean);
+const assertedQueue = [x];
+assertedQueue.push(0);
+declare function fail(): never;
+function checkNever(value: string | number) {
+  if (typeof value === 'string') {
+    fail() as never;
+  }
+  const queue = [value];
+  queue.push('a');
+}
+declare function overloadedGuard(value: unknown): value is string;
+declare function overloadedGuard<T>(value: unknown): T;
+if (overloadedGuard(x) as boolean) {
+  const queue = [x];
+  queue.push(0);
+}
 `},
 			{Code: `
 const s = Symbol() as symbol;
@@ -740,6 +793,16 @@ export const r = extract(x as Tag<'secret'>);
 			{Code: `
 const output = (<T>() => {})() as undefined;
 const proof: undefined = output;
+`},
+			{Code: `
+const output = (<T>(x: T) => x)<undefined>(undefined) as void;
+const proof: typeof output = console.log();
+`},
+			{Code: `
+const fn = (() => {}) as () => undefined;
+const proofFn: () => undefined = fn;
+const asyncOutput = (async () => {})() as Promise<undefined>;
+const proofAsync: Promise<undefined> = asyncOutput;
 `},
 			{Code: `
 declare const input: number | null;
@@ -1085,6 +1148,15 @@ export const decoded = decode('42') as number;
 declare function parse<T>(input: string, reviver: (v: unknown) => T): T;
 declare function parse(input: string): string;
 export const parsed = parse('hello') as string;
+declare function collect<T>(first: string, ...rest: string[]): T;
+declare function collect(): number;
+export const collected = collect() as number;
+declare function extract<T>(value: unknown): T;
+declare function extract(): number;
+export const fallback = extract() as number;
+declare function pair<T>(...args: [string, string]): T;
+declare function pair(a: string, b: string, c: string): number;
+export const triple = pair('a', 'b', 'c') as number;
 `,
 				Output: []string{`
 export const p = Promise.resolve();
@@ -1097,8 +1169,20 @@ export const decoded = decode('42');
 declare function parse<T>(input: string, reviver: (v: unknown) => T): T;
 declare function parse(input: string): string;
 export const parsed = parse('hello');
+declare function collect<T>(first: string, ...rest: string[]): T;
+declare function collect(): number;
+export const collected = collect();
+declare function extract<T>(value: unknown): T;
+declare function extract(): number;
+export const fallback = extract();
+declare function pair<T>(...args: [string, string]): T;
+declare function pair(a: string, b: string, c: string): number;
+export const triple = pair('a', 'b', 'c');
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
@@ -1119,8 +1203,15 @@ declare function load<T = number>(
 ): T;
 export const loaded = load('id', 'num') as string;
 loaded.toUpperCase();
+enum Code { First, Second }
+declare const id: number;
+declare function read(value: Code): string;
+declare function read<T = number>(value: T extends string ? never : number): T;
+export const readResult = read(id) as string;
+readResult.toUpperCase();
 `,
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "contextuallyInferredTypeArguments"},
 					{MessageId: "contextuallyInferredTypeArguments"},
 					{MessageId: "contextuallyInferredTypeArguments"},
 					{MessageId: "contextuallyInferredTypeArguments"},
@@ -1157,6 +1248,7 @@ declare function isNumber(value: unknown): value is number;
 declare function recordFlag(flag: boolean): void;
 recordFlag(isNumber(payload) as boolean);
 const ok: boolean = isNumber(payload) as boolean;
+recordFlag((payload !== null) as boolean);
 `,
 				Output: []string{`
 declare const payload: unknown;
@@ -1164,8 +1256,10 @@ declare function isNumber(value: unknown): value is number;
 declare function recordFlag(flag: boolean): void;
 recordFlag(isNumber(payload));
 const ok: boolean = isNumber(payload);
+recordFlag((payload !== null));
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 				},
@@ -1195,13 +1289,16 @@ export const b = ((<T = unknown>(): Map<string, T> => new Map())()) as Map<strin
 export const d = (<T>(x: T): T => x)<string>('hello') as string;
 export const e = ((<T>(x: T): T => x)<string>('hello')) as string;
 export const v = (<T>() => {})() as void;
+export const asyncVoid = (async () => {})() as Promise<void>;
 `,
 				Output: []string{`
 export const d = (<T>(x: T): T => x)<string>('hello');
 export const e = ((<T>(x: T): T => x)<string>('hello'));
 export const v = (<T>() => {})();
+export const asyncVoid = (async () => {})();
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
@@ -1223,6 +1320,8 @@ export function fromFactory(Symbol: () => symbol) {
   const key = Symbol() as symbol;
   return key;
 }
+export const key = (Symbol)() as symbol;
+export const registryKey = (Symbol.for)('k') as symbol;
 `,
 				Output: []string{`
 const s: symbol = Symbol();
@@ -1239,8 +1338,12 @@ export function fromFactory(Symbol: () => symbol) {
   const key = Symbol();
   return key;
 }
+export const key = (Symbol)();
+export const registryKey = (Symbol.for)('k');
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},

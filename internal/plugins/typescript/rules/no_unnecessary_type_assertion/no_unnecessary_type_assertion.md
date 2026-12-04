@@ -40,7 +40,7 @@ Some assertions are reported without an automatic fix, so their diagnostics rema
 
 For an assertion on a generic call without explicit type arguments:
 
-- When the call's return type does not depend on the call's own type parameters (for example, a primitive, plain object/function type, or an outer type parameter) and no earlier generic overload could be affected, Rslint reports the assertion as redundant and removes it with `--fix`, rather than asking for explicit type arguments without an automatic fix:
+- When the call's return type does not depend on the call's own type parameters (for example, a primitive, plain object/function type, or an outer type parameter) and no other applicable generic overload could be affected, Rslint reports the assertion as redundant and removes it with `--fix`, rather than asking for explicit type arguments without an automatic fix:
 
   ```typescript
   declare function count<T>(value: T): number;
