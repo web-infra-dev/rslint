@@ -38,18 +38,16 @@ func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.Ex
 	}
 	// Preserve local bindings still referenced by JavaScript JSDoc comments:
 	// - Rewriting `export const alias = Foo` always removes local `alias`.
-	// - Keeping an import while switching to `export ... from` is only safe
-	//   when a surviving tsgo-checked reparsed JSDoc reference (outside the
-	//   removed export statement) still marks the import as read under
-	//   `noUnusedLocals`; otherwise keeping the import introduces `TS6133`.
+	// - When an import is otherwise only kept alive by JSDoc, deleting it
+	//   breaks `checkJs` / doc links, while retaining it alongside
+	//   `export ... from` can introduce `TS6133` under `noUnusedLocals` or
+	//   duplicate the module specifier under `checkUsedVariables: false`.
+	// Report the diagnostic without an automatic edit in both cases.
 	if match.node.Kind == ast.KindVariableStatement && jsdocRefs.Has(match.name) {
 		return nil
 	}
 	if match.removeImport && jsdocRefs.Has(match.imported.ID) {
-		if !jsdocRefs.HasCheckedOutside(match.imported.ID, exportStmt) {
-			return nil
-		}
-		match.removeImport = false
+		return nil
 	}
 
 	sourceStart := utils.TrimNodeTextRange(file, importDecl.ModuleSpecifier).Pos()

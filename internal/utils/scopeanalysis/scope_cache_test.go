@@ -272,79 +272,45 @@ func TestJSDocBindingIndex(t *testing.T) {
 		}
 	})
 
-	t.Run("HasCheckedOutside distinguishes surviving tsgo-checked reparsed refs from unchecked or excluded refs", func(t *testing.T) {
+	t.Run("detects comment-only JSDoc refs and nested dotted typedefs", func(t *testing.T) {
 		for _, tc := range []struct {
-			name        string
-			code        string
-			excludeLast bool
-			wantHas     bool
-			wantChecked bool
+			name string
+			code string
+			want bool
 		}{
 			{
-				name:        "reparsed @type on surviving statement",
-				code:        "import {Model} from 'm';\n/** @type {typeof Model} */\nexport let current;\nexport {Model};",
-				excludeLast: true,
-				wantHas:     true,
-				wantChecked: true,
+				name: "bare @see",
+				code: "import {Model} from 'm';\n/** @see Model */\nexport const version = 1;\nexport {Model};",
+				want: true,
 			},
 			{
-				name:        "reparsed @type on excluded export default",
-				code:        "import {Model} from 'm';\n/** @type {typeof Model} */\nexport default Model;",
-				excludeLast: true,
-				wantHas:     true,
-				wantChecked: false,
+				name: "inline {@link}",
+				code: "import {Model} from 'm';\n/** See {@link Model} */\nexport const version = 1;\nexport {Model};",
+				want: true,
 			},
 			{
-				name:        "bare @see is not checked for noUnusedLocals",
-				code:        "import {Model} from 'm';\n/** @see Model */\nexport const version = 1;\nexport {Model};",
-				excludeLast: true,
-				wantHas:     true,
-				wantChecked: false,
+				name: "nested dotted @typedef A.B.C",
+				code: "import {Model} from 'm';\n/** @typedef {Model} A.B.C */\nexport {Model};",
+				want: true,
 			},
 			{
-				name:        "{@link} is treated as unchecked",
-				code:        "import {Model} from 'm';\n/** See {@link Model} */\nexport const version = 1;\nexport {Model};",
-				excludeLast: true,
-				wantHas:     true,
-				wantChecked: false,
+				name: "attached @extends type argument",
+				code: "import {Base, Model} from 'm';\n/** @extends {Base<Model>} */\nexport class Sub extends Base {}\nexport {Model};",
+				want: true,
 			},
 			{
-				name:        "nested dotted @typedef A.B.C at top level is checked",
-				code:        "import {Model} from 'm';\n/** @typedef {Model} A.B.C */\nexport {Model};",
-				excludeLast: true,
-				wantHas:     true,
-				wantChecked: true,
-			},
-			{
-				name:        "attached @extends type argument is checked",
-				code:        "import {Base, Model} from 'm';\n/** @extends {Base<Model>} */\nexport class Sub extends Base {}\nexport {Model};",
-				excludeLast: true,
-				wantHas:     true,
-				wantChecked: true,
-			},
-			{
-				name:        "unattached @extends on parenthesized base is unchecked",
-				code:        "import {Base, Model} from 'm';\n/** @extends {Base<Model>} */\nexport class Sub extends (Base) {}\nexport {Model};",
-				excludeLast: true,
-				wantHas:     true,
-				wantChecked: false,
+				name: "unattached @extends on parenthesized base",
+				code: "import {Base, Model} from 'm';\n/** @extends {Base<Model>} */\nexport class Sub extends (Base) {}\nexport {Model};",
+				want: true,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				ctx := makeCtx("/checked.js", tc.code, core.ScriptKindJS)
+				ctx := makeCtx("/refs.js", tc.code, core.ScriptKindJS)
 				mgr := Get(ctx, scope.Options{CollectReferences: true})
 				modelID := mgr.Global.Declarations("Model")[0].ID
 				idx := NewJSDocImportIndex(ctx, mgr)
-				var excluded *ast.Node
-				if tc.excludeLast {
-					stmts := ctx.SourceFile.Statements.Nodes
-					excluded = stmts[len(stmts)-1]
-				}
-				if got := idx.Has(modelID); got != tc.wantHas {
-					t.Fatalf("Has = %v, want %v", got, tc.wantHas)
-				}
-				if got := idx.HasCheckedOutside(modelID, excluded); got != tc.wantChecked {
-					t.Fatalf("HasCheckedOutside = %v, want %v", got, tc.wantChecked)
+				if got := idx.Has(modelID); got != tc.want {
+					t.Fatalf("Has = %v, want %v", got, tc.want)
 				}
 			})
 		}

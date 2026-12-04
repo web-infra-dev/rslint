@@ -22,7 +22,6 @@ type JSDocBindingIndex struct {
 	allImports  bool
 	initialized bool
 	referenced  map[*ast.Node]struct{}
-	checkedRefs map[*ast.Node][]*ast.Node
 }
 
 // NewJSDocBindingIndex returns a lazy index for explicitly added top-level
@@ -59,60 +58,6 @@ func (idx *JSDocBindingIndex) Has(id *ast.Node) bool {
 	idx.ensure()
 	_, ok := idx.referenced[id]
 	return ok
-}
-
-// HasCheckedOutside reports whether removing the top-level binding `id` would
-// leave a tsgo-checked reparsed JSDoc reference outside `excluded` unsatisfied.
-// Comment-only JSDoc references (`@see`, `{@link}`, unattached `@extends`) and
-// reparsed `@typedef` declarations inside non-statement lists return false
-// because tsgo may not count them as reads under `noUnusedLocals`.
-func (idx *JSDocBindingIndex) HasCheckedOutside(id *ast.Node, excluded *ast.Node) bool {
-	if idx == nil || id == nil || idx.ctx.SourceFile == nil ||
-		!ast.IsInJSFile(idx.ctx.SourceFile.AsNode()) {
-		return false
-	}
-	idx.ensure()
-	for _, refNode := range idx.checkedRefs[id] {
-		if excluded == nil || !isDescendantOrSelf(refNode, excluded) {
-			return true
-		}
-	}
-	return false
-}
-
-func isDescendantOrSelf(node, ancestor *ast.Node) bool {
-	for cur := node; cur != nil; cur = cur.Parent {
-		if cur == ancestor {
-			return true
-		}
-		if cur.Kind == ast.KindSourceFile {
-			return false
-		}
-	}
-	return false
-}
-
-// isCheckedReparsedJSDocRef reports whether a reparsed JSDoc reference sits in
-// a position tsgo's checker actually visits and counts as a read for
-// `noUnusedLocals`. Reparsed `@typedef` / dotted-namespace declarations that
-// remain inside expression lists (such as an array literal) are not checked as
-// statements by tsgo.
-func isCheckedReparsedJSDocRef(node *ast.Node) bool {
-	for cur := node; cur != nil && cur.Kind != ast.KindSourceFile; cur = cur.Parent {
-		if cur.Kind == ast.KindJSTypeAliasDeclaration ||
-			(cur.Kind == ast.KindModuleDeclaration && cur.Flags&ast.NodeFlagsReparsed != 0) {
-			if cur.Parent == nil {
-				return false
-			}
-			switch cur.Parent.Kind {
-			case ast.KindSourceFile, ast.KindBlock, ast.KindModuleBlock,
-				ast.KindModuleDeclaration, ast.KindCaseClause, ast.KindDefaultClause:
-			default:
-				return false
-			}
-		}
-	}
-	return true
 }
 
 func isTypeNamespaceRoot(id *ast.Node) bool {
@@ -161,8 +106,6 @@ func recordNeededGlobalBindings(
 	targets map[*ast.Node]struct{},
 	isValue, isType, isNamespace bool,
 	referenced *map[*ast.Node]struct{},
-	checkedRefNode *ast.Node,
-	checkedRefs *map[*ast.Node][]*ast.Node,
 ) {
 	if len(decls) == 0 || decls[0].Scope != global {
 		return
@@ -201,12 +144,6 @@ func recordNeededGlobalBindings(
 				*referenced = make(map[*ast.Node]struct{})
 			}
 			(*referenced)[decl.ID] = struct{}{}
-			if checkedRefNode != nil && checkedRefs != nil {
-				if *checkedRefs == nil {
-					*checkedRefs = make(map[*ast.Node][]*ast.Node)
-				}
-				(*checkedRefs)[decl.ID] = append((*checkedRefs)[decl.ID], checkedRefNode)
-			}
 		}
 	}
 }
@@ -271,10 +208,6 @@ func (idx *JSDocBindingIndex) ensure() {
 		if ast.FindAncestor(ref.Identifier, utils.IsJSDocCommentSyntax) == nil {
 			continue
 		}
-		var checkedRefNode *ast.Node
-		if isCheckedReparsedJSDocRef(ref.Identifier) {
-			checkedRefNode = ref.Identifier
-		}
 		recordNeededGlobalBindings(
 			ref.Declarations,
 			jsdocManager.Global,
@@ -283,8 +216,6 @@ func (idx *JSDocBindingIndex) ensure() {
 			ref.IsTypeReference(),
 			isTypeNamespaceRoot(ref.Identifier),
 			&idx.referenced,
-			checkedRefNode,
-			&idx.checkedRefs,
 		)
 	}
 	if len(idx.referenced) == len(targets) {
@@ -345,8 +276,6 @@ func (idx *JSDocBindingIndex) ensure() {
 						space.IncludesType(),
 						isTypeNamespaceRoot(n),
 						&idx.referenced,
-						nil,
-						nil,
 					)
 					return len(idx.referenced) == len(targets)
 				}
