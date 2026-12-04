@@ -11,12 +11,6 @@ inputs:
       also derives the GOCACHE / TEMP subdirectory path under the runner work
       disk, so it must not contain path separators (`\` or `/`).
     default: 'cache'
-  work-id:
-    description: >
-      Optional per-job suffix (such as a shard identifier) appended to
-      relocated self-hosted Windows GOCACHE / TEMP subdirectories so concurrent
-      shards sharing the same module cache-name do not collide.
-    default: ''
 
 runs:
   using: composite
@@ -95,11 +89,8 @@ runs:
       shell: pwsh
       run: |
         $base = 'C:\Users\ContainerAdministrator\runner\_work'
-        $dirName = '${{ inputs.cache-name }}'
-        $workId = '${{ inputs.work-id }}' -replace '[^a-zA-Z0-9._-]', '-'
-        if ($workId) { $dirName = "$dirName-$workId" }
-        $goCache = Join-Path $base "go\$dirName"
-        $temp    = Join-Path $base "temp\$dirName"
+        $goCache = Join-Path $base "go\${{ inputs.cache-name }}"
+        $temp    = Join-Path $base "temp\${{ inputs.cache-name }}"
         New-Item -ItemType Directory -Force -Path $goCache, $temp | Out-Null
 
         "GOCACHE=$goCache" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV

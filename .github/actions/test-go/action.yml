@@ -1,5 +1,5 @@
 name: Test Go
-description: Resolve affected or sharded Go packages and run tests on Linux, Windows, and Darwin
+description: Resolve affected Go packages and run tests on Linux, Windows, and Darwin
 
 inputs:
   go-version:
@@ -12,10 +12,6 @@ inputs:
     description: Newline-separated candidate Go input files
     required: false
     default: ''
-  shard:
-    description: 'Shard selector: all, core, rules, or rules-<i>/<n>'
-    required: false
-    default: 'all'
 
 runs:
   using: composite
@@ -29,13 +25,11 @@ runs:
       with:
         go-version: ${{ inputs.go-version }}
         cache-name: ci-test-go
-        work-id: ${{ inputs.shard }}
     - name: Select Go test packages
       id: selection
       shell: bash
       env:
         GO_TEST_MODE: ${{ inputs.mode }}
-        GO_TEST_SHARD: ${{ inputs.shard }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         targets="$RUNNER_TEMP/go-test-packages.txt"
@@ -46,11 +40,6 @@ runs:
         ${{ inputs.changed-files }}
         GO_CHANGED_FILES
         mode=full
-        shard="${GO_TEST_SHARD:-all}"
-        if [[ "$GO_TEST_MODE" == affected && "$shard" != all ]]; then
-          echo "Affected mode requires shard=all, got: $shard" >&2
-          exit 1
-        fi
         if [[ "$GO_TEST_MODE" == affected ]] && [[ -n $(cat "$changed") ]]; then
           # Keep Go's native package, test dependency and embed metadata intact.
           if go list -test -json ./cmd/... ./internal/... > "$metadata" &&
@@ -61,31 +50,19 @@ runs:
           fi
         fi
         if [[ "$mode" == full ]]; then
-          if [[ "$shard" == all ]]; then
-            printf '%s\n' ./cmd/... ./internal/... > "$targets"
-          else
-            go list -test -json ./cmd/... ./internal/... > "$metadata"
-            go run "$ACTION_PATH/select_packages.go" --shard "$shard" "$metadata" > "$targets"
-            if [[ ! -s "$targets" ]]; then
-              echo "Shard $shard selected no Go packages." >&2
-              exit 1
-            fi
-          fi
-          if [[ "$shard" == all || "$shard" == core ]]; then
-            printf '%s\n' github.com/microsoft/TypeScript/tsc/shim/checker >> "$targets"
-          fi
+          printf '%s\n' \
+            ./cmd/... \
+            ./internal/... \
+            github.com/microsoft/TypeScript/tsc/shim/checker > "$targets"
         fi
         rm -f "$changed" "$metadata"
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
-        echo "shard=$shard" >> "$GITHUB_OUTPUT"
-        echo "Go tests: mode=$mode shard=$shard ($(wc -l < "$targets" | tr -d ' ') target entries)"
+        echo "Go tests: mode=$mode ($(wc -l < "$targets" | tr -d ' ') target entries)"
         cat "$targets"
 
     - name: Unit Test (Linux / Darwin)
       if: runner.os != 'Windows' && steps.selection.outputs.mode != 'skip'
       shell: bash
-      env:
-        GO_TEST_SHARD: ${{ steps.selection.outputs.shard }}
       run: |
         if [[ "$RUNNER_OS" == Linux ]]; then export GOMAXPROCS=16; fi
         packages=()
@@ -96,11 +73,10 @@ runs:
           echo 'No Go packages selected for testing.' >&2
           exit 1
         fi
-        # Skip redundant go vet on Linux (covered by golangci-lint in Lint) and
-        # on isolated rule shards (no OS-specific files). Keep go vet enabled on
-        # Darwin core/affected runs so Darwin-only files stay vetted.
+        # Skip redundant go vet on Linux (covered by golangci-lint in Lint).
+        # Keep go vet enabled on Darwin so Darwin-only files stay vetted.
         go_args=(-gcflags=all=-dwarf=false '-ldflags=-s -w' -count=1)
-        if [[ "$RUNNER_OS" == Linux || "$GO_TEST_SHARD" == rules || "$GO_TEST_SHARD" == rules-* ]]; then
+        if [[ "$RUNNER_OS" == Linux ]]; then
           go_args+=(-vet=off)
         fi
         started_at=$(date +%s)
@@ -113,7 +89,6 @@ runs:
       env:
         # Honor full-suite fallbacks from package selection.
         GO_TEST_MODE: ${{ steps.selection.outputs.mode }}
-        GO_TEST_SHARD: ${{ steps.selection.outputs.shard }}
         ACTION_PATH: ${{ github.action_path }}
         # Keep the existing default concurrency when runner quotas are unavailable.
         GOMAXPROCS: 16
@@ -124,12 +99,8 @@ runs:
 
         # Windows linkers preload object files into private memory. Test
         # executables do not need DWARF or symbol tables; omit them across
-        # dependencies too. Keep go vet enabled on core/affected runs so
-        # Windows-only files stay vetted, and skip it on isolated rule shards.
+        # dependencies too. Keep go vet enabled so Windows-only files stay vetted.
         $compilerArgs = @('-gcflags=all=-dwarf=false', '-ldflags=-s -w')
-        if ($env:GO_TEST_SHARD -eq 'rules' -or $env:GO_TEST_SHARD -like 'rules-*') {
-          $compilerArgs += '-vet=off'
-        }
         $parallelArgs = @()
         $packageParallelism = [int]$env:GOMAXPROCS
         $cpuLimit = 0
@@ -161,7 +132,7 @@ runs:
         Write-Host ("Runner quotas: " + (@{cpu_limit = $env:cpu_limit; memory_Limit = $env:memory_Limit} | ConvertTo-Json -Compress))
         Write-Host "Go limits: GOMAXPROCS=$env:GOMAXPROCS, build parallelism=$packageParallelism, test parallelism=$packageParallelism, GOMEMLIMIT=$env:GOMEMLIMIT"
         Write-Host "Go compiler flags: $($compilerArgs -join ' ')"
-        Write-Host "Go memory scheduler: budget_mib=$memoryBudgetMiB, policy=archive-calibrated, mode=$env:GO_TEST_MODE, shard=$env:GO_TEST_SHARD, targets=$($targets.Count)"
+        Write-Host "Go memory scheduler: budget_mib=$memoryBudgetMiB, policy=archive-calibrated, mode=$env:GO_TEST_MODE, targets=$($targets.Count)"
 
         $goToolsSrc = Join-Path $env:ACTION_PATH 'windows_go_tools.go'
         $goToolsExe = Join-Path $env:RUNNER_TEMP 'windows-go-tools.exe'
@@ -171,4 +142,4 @@ runs:
         $startedAt = [DateTime]::UtcNow
         & $goToolsExe run $memoryBudgetMiB $packageParallelism test --targets-file $targetsFile @compilerArgs @parallelArgs -count=1
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Write-Host "Go tests completed: mode=$env:GO_TEST_MODE, shard=$env:GO_TEST_SHARD, targets=$($targets.Count), elapsed_seconds=$([int]([DateTime]::UtcNow - $startedAt).TotalSeconds)"
+        Write-Host "Go tests completed: mode=$env:GO_TEST_MODE, targets=$($targets.Count), elapsed_seconds=$([int]([DateTime]::UtcNow - $startedAt).TotalSeconds)"
