@@ -6,10 +6,13 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -42,14 +45,44 @@ func newBoundRefStoreWithLanguageOptions(t *testing.T, fileName string, scriptKi
 // walk alone.
 func newCheckedRefStore(t *testing.T, source string) (*ast.SourceFile, *RefStore, func()) {
 	t.Helper()
-	rootDir := fixtures.GetRootDir()
-	filePath := tspath.ResolvePath(rootDir.Dir, "ref-store-tc-fallback.ts")
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: source})
+	return newCheckedRefStoreWithFile(t, "ref-store-tc-fallback.ts", source, "")
+}
 
-	program, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", utils.CreateCompilerHost(rootDir.Dir, fs))
+func newCheckedRefStoreWithFile(t *testing.T, fileName string, source string, tsconfig string) (*ast.SourceFile, *RefStore, func()) {
+	t.Helper()
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
+	overlay := map[string]string{filePath: source}
+	tsconfigName := "tsconfig.json"
+	if tsconfig != "" {
+		tsconfigName = "tsconfig.ref-store-test.json"
+		overlay[tspath.ResolvePath(rootDir.Dir, tsconfigName)] = tsconfig
+	}
+	fs := utils.NewOverlayVFS(rootDir.FS, overlay)
+
+	program, err := utils.CreateProgram(true, fs, rootDir.Dir, tsconfigName, utils.CreateCompilerHost(rootDir.Dir, fs))
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
+	sourceFile := program.GetSourceFile(filePath)
+	if sourceFile == nil {
+		t.Fatalf("GetSourceFile(%q) = nil", filePath)
+	}
+	tc, done := program.GetTypeChecker(t.Context())
+	_, refsInit, _ := ResolveLanguageDefaults(sourceFile.FileName(), LanguageOptions{})
+	return sourceFile, NewRefStore(sourceFile, program.Options(), tc, refsInit), done
+}
+
+func newCheckedRefStoreFromFixture(t *testing.T, archive *txtarfs.Archive, prefix string, targetFile string) (*ast.SourceFile, *RefStore, func()) {
+	t.Helper()
+	dir := tspath.NormalizePath(archive.Materialize(t, prefix))
+	fs := bundled.WrapFS(osvfs.FS())
+
+	program, err := utils.CreateProgram(true, fs, dir, "tsconfig.json", utils.CreateCompilerHost(dir, fs))
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	filePath := tspath.ResolvePath(dir, targetFile)
 	sourceFile := program.GetSourceFile(filePath)
 	if sourceFile == nil {
 		t.Fatalf("GetSourceFile(%q) = nil", filePath)
@@ -1545,4 +1578,461 @@ func TestRefStoreMergedGlobalSymbolIdentity(t *testing.T) {
 			t.Fatalf("References = %v, want %v (both the value and the type reference)", got, want)
 		}
 	}
+}
+
+func TestRefStoreCheckerFallbackRespectsBodyOnlyParameterBarrier(t *testing.T) {
+	t.Run("default parameter reads global undefined past body function", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `
+export function f(x = undefined < 5) {
+	function undefined() {}
+	return x;
+}`)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "undefined")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of undefined, got %d", len(occurrences))
+		}
+		paramRef, bodyDecl := occurrences[0], occurrences[1]
+		bodySym := bodyDecl.Parent.Symbol()
+		if bodySym == nil {
+			t.Fatal("body declaration has no bound symbol")
+		}
+
+		target := refs.Resolve(paramRef)
+		if target == nil {
+			t.Fatal("Resolve(param undefined) = nil, want global undefined symbol")
+		}
+		if target == bodySym || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(param undefined) = %v, want global symbol rather than body function %v", target, bodySym)
+		}
+		if got := refs.References(bodySym); len(got) != 0 {
+			t.Fatalf("References(body function) = %v, want none", got)
+		}
+		if got := refs.References(target); !slices.Equal(got, []*ast.Node{paramRef}) {
+			t.Fatalf("References(global undefined) = %v, want [%v]", got, paramRef)
+		}
+	})
+
+	t.Run("default parameter reads lib global past body function and merges with outer use", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `
+window;
+export function f(x = window) {
+	function window() {}
+	return x;
+}`)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "window")
+		if len(occurrences) != 3 {
+			t.Fatalf("expected 3 occurrences of window, got %d", len(occurrences))
+		}
+		outerRef, paramRef, bodyDecl := occurrences[0], occurrences[1], occurrences[2]
+		bodySym := bodyDecl.Parent.Symbol()
+		outerSym := refs.Resolve(outerRef)
+		if outerSym == nil || bodySym == nil {
+			t.Fatalf("missing expected symbols: outer=%v body=%v", outerSym, bodySym)
+		}
+
+		if got := refs.Resolve(paramRef); got != outerSym {
+			t.Fatalf("Resolve(param window) = %v, want global window %v", got, outerSym)
+		}
+		if got := refs.References(bodySym); len(got) != 0 {
+			t.Fatalf("References(body function) = %v, want none", got)
+		}
+		if got := refs.References(outerSym); !slices.Equal(got, []*ast.Node{outerRef, paramRef}) {
+			t.Fatalf("References(global window) = %v, want [%v %v]", got, outerRef, paramRef)
+		}
+	})
+
+	t.Run("default parameter unresolved identifier stays nil past body function", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `
+export function f(x = unknownName) {
+	function unknownName() {}
+	return x;
+}`)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "unknownName")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of unknownName, got %d", len(occurrences))
+		}
+		paramRef, bodyDecl := occurrences[0], occurrences[1]
+		bodySym := bodyDecl.Parent.Symbol()
+		if got := refs.Resolve(paramRef); got != nil {
+			t.Fatalf("Resolve(param unknownName) = %v, want nil", got)
+		}
+		if got := refs.References(bodySym); len(got) != 0 {
+			t.Fatalf("References(body function) = %v, want none", got)
+		}
+	})
+
+	t.Run("shorthand property in default parameter skips body function", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `
+export function f(x = { window }) {
+	function window() {}
+	return x;
+}`)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "window")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of window, got %d", len(occurrences))
+		}
+		shorthandRef, bodyDecl := occurrences[0], occurrences[1]
+		bodySym := bodyDecl.Parent.Symbol()
+		target := refs.Resolve(shorthandRef)
+		if target == nil || target == bodySym || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(shorthand window) = %v, want global window rather than body function %v", target, bodySym)
+		}
+		if got := refs.References(bodySym); len(got) != 0 {
+			t.Fatalf("References(body function) = %v, want none", got)
+		}
+	})
+
+	t.Run("nested default parameters skip both body barriers and cross-file declarations", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			source string
+			count  int
+		}{
+			{
+				name: "both inner and outer declare body function",
+				source: `
+export function outer(y = function inner(x = window) { function window() {} return x; }) {
+	function window() {}
+	return y;
+}`,
+				count: 3,
+			},
+			{
+				name: "only inner declares body function while outer has large body",
+				source: `
+export function outer(y = function inner(x = window) { function window() {} return x; }) {
+	return y;
+}`,
+				count: 2,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sourceFile, refs, done := newCheckedRefStore(t, tc.source)
+				defer done()
+
+				occurrences := identifiers(sourceFile.AsNode(), "window")
+				if len(occurrences) != tc.count {
+					t.Fatalf("expected %d occurrences of window, got %d", tc.count, len(occurrences))
+				}
+				paramRef := occurrences[0]
+				target := refs.Resolve(paramRef)
+				if target == nil || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+					t.Fatalf("Resolve(nested param window) = %v, want global window", target)
+				}
+				for _, decl := range occurrences[1:] {
+					bodySym := decl.Parent.Symbol()
+					if got := refs.References(bodySym); len(got) != 0 {
+						t.Fatalf("References(body function) = %v, want none", got)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("named function expression self-binding survives body-only barrier", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `
+export const g = function window(x = window) {
+	function window() {}
+	return x;
+};`)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "window")
+		if len(occurrences) != 3 {
+			t.Fatalf("expected 3 occurrences of window, got %d", len(occurrences))
+		}
+		fnExprDecl, paramRef, bodyDecl := occurrences[0], occurrences[1], occurrences[2]
+		fnExprSym := fnExprDecl.Parent.Symbol()
+		bodySym := bodyDecl.Parent.Symbol()
+		if got := refs.Resolve(paramRef); got != fnExprSym {
+			t.Fatalf("Resolve(param window) = %v, want function expression symbol %v", got, fnExprSym)
+		}
+		if got := refs.References(bodySym); len(got) != 0 {
+			t.Fatalf("References(body function) = %v, want none", got)
+		}
+	})
+
+	t.Run("same-named parameter still shadows global", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `
+export function f(x = window, window = 1) {
+	function window() {}
+	return x;
+}`)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "window")
+		if len(occurrences) != 3 {
+			t.Fatalf("expected 3 occurrences of window, got %d", len(occurrences))
+		}
+		paramRef, paramDecl := occurrences[0], occurrences[1]
+		paramSym := paramDecl.Parent.Symbol()
+		if got := refs.Resolve(paramRef); got != paramSym {
+			t.Fatalf("Resolve(param window) = %v, want parameter symbol %v", got, paramSym)
+		}
+	})
+
+	t.Run("es2019 scope-change default parameter skips body var", func(t *testing.T) {
+		tsconfig := `{
+  "compilerOptions": {
+    "target": "es2019",
+    "module": "commonjs",
+    "lib": ["es2019", "DOM"],
+    "types": []
+  },
+  "files": ["ref-store-es2019.ts"]
+}`
+		sourceFile, refs, done := newCheckedRefStoreWithFile(t, "ref-store-es2019.ts", `
+export function f(a: any, x = a ?? undefined) {
+	var undefined = 1;
+	return x;
+}`, tsconfig)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "undefined")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of undefined, got %d", len(occurrences))
+		}
+		paramRef, bodyDecl := occurrences[0], occurrences[1]
+		bodySym := bodyDecl.Parent.Symbol()
+		target := refs.Resolve(paramRef)
+		if target == nil || target == bodySym || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(param undefined) = %v, want global undefined rather than body var %v", target, bodySym)
+		}
+		if got := refs.References(bodySym); len(got) != 0 {
+			t.Fatalf("References(body var) = %v, want none", got)
+		}
+	})
+}
+
+func TestRefStoreCheckerFallbackRespectsOtherScopingBarriers(t *testing.T) {
+	t.Run("class expression own decorator skips class self-binding", func(t *testing.T) {
+		tsconfig := `{
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "commonjs",
+    "lib": ["esnext", "DOM"],
+    "types": []
+  },
+  "files": ["ref-store-decorator.ts"]
+}`
+		sourceFile, refs, done := newCheckedRefStoreWithFile(t, "ref-store-decorator.ts", `
+declare function dec(v: any): any;
+export const C = @dec(window) class window {};`, tsconfig)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "window")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of window, got %d", len(occurrences))
+		}
+		decRef, classDecl := occurrences[0], occurrences[1]
+		classSym := classDecl.Parent.Symbol()
+		target := refs.Resolve(decRef)
+		if target == nil || target == classSym || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(decorator window) = %v, want global window rather than class %v", target, classSym)
+		}
+		if got := refs.References(classSym); len(got) != 0 {
+			t.Fatalf("References(class expression) = %v, want none", got)
+		}
+	})
+
+	t.Run("qualified namespace segment in module resolves global", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `
+export {};
+namespace window.Inner { export const x = 1; }
+window;`)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "window")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of window, got %d", len(occurrences))
+		}
+		nsDecl, useRef := occurrences[0], occurrences[1]
+		nsSym := nsDecl.Parent.Symbol()
+		target := refs.Resolve(useRef)
+		if target == nil || target == nsSym || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(window) = %v, want global window rather than qualified namespace %v", target, nsSym)
+		}
+	})
+
+	t.Run("qualified namespace segment in script stays nil without global", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `
+namespace OnlyLocalDotted.Inner { export const x = 1; }
+OnlyLocalDotted;`)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "OnlyLocalDotted")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of OnlyLocalDotted, got %d", len(occurrences))
+		}
+		if got := refs.Resolve(occurrences[1]); got != nil {
+			t.Fatalf("Resolve(OnlyLocalDotted) = %v, want nil", got)
+		}
+	})
+
+	t.Run("namespace re-export alias skips to global", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `
+export namespace N {
+	export { window } from "./mod";
+	export const w = window;
+}`)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "window")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of window, got %d", len(occurrences))
+		}
+		aliasSpec, useRef := occurrences[0], occurrences[1]
+		aliasSym := aliasSpec.Parent.Symbol()
+		target := refs.Resolve(useRef)
+		if target == nil || target == aliasSym || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(window) = %v, want global window rather than export alias %v", target, aliasSym)
+		}
+	})
+
+	t.Run("JSDoc import in module resolves global and in script without global stays nil", func(t *testing.T) {
+		tsconfig := `{
+  "compilerOptions": {
+    "target": "esnext",
+    "allowJs": true,
+    "checkJs": true,
+    "lib": ["esnext", "DOM"],
+    "types": []
+  },
+  "files": ["ref-store-jsdoc.js"]
+}`
+		sourceFile, refs, done := newCheckedRefStoreWithFile(t, "ref-store-jsdoc.js", `
+/** @import { window } from "./mod" */
+export const w = window;`, tsconfig)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "window")
+		if len(occurrences) == 0 {
+			t.Fatal("expected at least 1 occurrence of window")
+		}
+		target := refs.Resolve(occurrences[len(occurrences)-1])
+		if target == nil || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(window) = %v, want global window", target)
+		}
+
+		scriptFile, scriptRefs, scriptDone := newCheckedRefStoreWithFile(t, "ref-store-jsdoc.js", `
+/** @import { onlyFromJSDoc } from "./mod" */
+onlyFromJSDoc;`, tsconfig)
+		defer scriptDone()
+
+		scriptOccurrences := identifiers(scriptFile.AsNode(), "onlyFromJSDoc")
+		if len(scriptOccurrences) == 0 {
+			t.Fatal("expected at least 1 occurrence of onlyFromJSDoc")
+		}
+		if got := scriptRefs.Resolve(scriptOccurrences[len(scriptOccurrences)-1]); got != nil {
+			t.Fatalf("Resolve(onlyFromJSDoc) = %v, want nil", got)
+		}
+	})
+
+	t.Run("with statement still blocks checker fallback after barrier", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `
+function f(obj: any) {
+	with (obj) {
+		function g(x = window) {
+			function window() {}
+			return x;
+		}
+	}
+}`)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "window")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of window, got %d", len(occurrences))
+		}
+		if got := refs.Resolve(occurrences[0]); got != nil {
+			t.Fatalf("Resolve(window inside with) = %v, want nil", got)
+		}
+	})
+}
+
+func TestRefStoreMergedGlobalSymbolIdentityPastParameterBarrier(t *testing.T) {
+	sourceFile, refs, done := newCheckedRefStore(t, `
+interface Map<K, V> {}
+var Map: any;
+function f(x = Map) {
+	function Map() {}
+	return x;
+}
+type Alias = Map<string, string>;
+`)
+	defer done()
+
+	occurrences := identifiers(sourceFile.AsNode(), "Map")
+	if len(occurrences) != 5 {
+		t.Fatalf("expected 5 occurrences of Map, got %d", len(occurrences))
+	}
+	topDecl, paramRef, bodyDecl, typeRef := occurrences[0], occurrences[2], occurrences[3], occurrences[4]
+	topSym := topDecl.Parent.Symbol()
+	bodySym := bodyDecl.Parent.Symbol()
+	if topSym == nil || bodySym == nil {
+		t.Fatalf("missing expected symbols: top=%v body=%v", topSym, bodySym)
+	}
+
+	if got := refs.References(bodySym); len(got) != 0 {
+		t.Fatalf("References(body function Map) = %v, want none", got)
+	}
+	want := []*ast.Node{paramRef, typeRef}
+	if got := refs.References(topSym); !slices.Equal(got, want) {
+		t.Fatalf("References(top-level Map) = %v, want %v", got, want)
+	}
+}
+
+func TestRefStoreCheckerFallbackFindsNearerCrossFileNamespaceMember(t *testing.T) {
+	archive := txtarfs.MustParseFile(t, "testdata/ref_store_cross_file_namespace.txtar")
+
+	t.Run("dotted namespace barrier does not skip merged enclosing namespace", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStoreFromFixture(t, archive, "dotted-namespace", "input.ts")
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "Flag")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of Flag, got %d", len(occurrences))
+		}
+		flagUse := occurrences[1]
+		target := refs.Resolve(flagUse)
+		if target == nil {
+			t.Fatal("Resolve(Flag) = nil, want Options.Flag from other.d.ts")
+		}
+		if utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(Flag) = %v, want cross-file Options.Flag", target)
+		}
+		if got := refs.References(target); !slices.Equal(got, []*ast.Node{flagUse}) {
+			t.Fatalf("References(Options.Flag) = %v, want [%v]", got, flagUse)
+		}
+	})
+
+	t.Run("parameter barrier still finds merged enclosing namespace member", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStoreFromFixture(t, archive, "parameter-barrier", "input.ts")
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "Flag")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of Flag, got %d", len(occurrences))
+		}
+		paramRef, bodyDecl := occurrences[0], occurrences[1]
+		bodySym := bodyDecl.Parent.Symbol()
+		target := refs.Resolve(paramRef)
+		if target == nil || target == bodySym || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(param Flag) = %v, want cross-file Options.Flag rather than body function %v", target, bodySym)
+		}
+		if got := refs.References(bodySym); len(got) != 0 {
+			t.Fatalf("References(body function) = %v, want none", got)
+		}
+		if got := refs.References(target); !slices.Equal(got, []*ast.Node{paramRef}) {
+			t.Fatalf("References(Options.Flag) = %v, want [%v]", got, paramRef)
+		}
+	})
 }

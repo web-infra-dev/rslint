@@ -1,0 +1,43 @@
+-- dotted-namespace/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "moduleDetection": "legacy",
+    "lib": ["esnext"],
+    "types": []
+  },
+  "files": ["other.d.ts", "input.ts"]
+}
+-- dotted-namespace/other.d.ts --
+declare namespace Options {
+  const Flag: boolean;
+}
+-- dotted-namespace/input.ts --
+namespace Flag.Detail {
+  export const other = 0;
+}
+
+namespace Options {
+  while (Flag) {}
+}
+-- parameter-barrier/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "moduleDetection": "legacy",
+    "lib": ["esnext"],
+    "types": []
+  },
+  "files": ["other.d.ts", "input.ts"]
+}
+-- parameter-barrier/other.d.ts --
+declare namespace Options {
+  const Flag: boolean;
+}
+-- parameter-barrier/input.ts --
+namespace Options {
+  function f(x = Flag) {
+    function Flag() {}
+    return x;
+  }
+}
