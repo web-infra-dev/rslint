@@ -7,9 +7,10 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
-func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, exportedText string) []rule.RuleFix {
+func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, exportedText string, jsdocRefs *scopeanalysis.JSDocBindingIndex) []rule.RuleFix {
 	file := ctx.SourceFile
 	importDecl := match.imported.DefNode.AsImportDeclaration()
 	exportStmt := match.statement()
@@ -25,6 +26,15 @@ func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.Ex
 		if utils.HasCommentInSpan(comments, span.Pos(), span.End()) {
 			return nil
 		}
+	}
+	// Preserve local bindings still referenced by JavaScript JSDoc comments:
+	// an `export const alias = Foo` rewrite always removes local `alias`, while
+	// an import rewrite can keep the import declaration in place.
+	if match.node.Kind == ast.KindVariableStatement && jsdocRefs.Has(match.name) {
+		return nil
+	}
+	if match.removeImport && jsdocRefs.Has(match.imported.ID) {
+		match.removeImport = false
 	}
 
 	sourceStart := utils.TrimNodeTextRange(file, importDecl.ModuleSpecifier).Pos()

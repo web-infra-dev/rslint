@@ -102,8 +102,23 @@ var PreferExportFromRule = rule.Rule{
 					return
 				}
 				if names := reexportNames(imports, localExports); names != nil {
-					for _, match := range findReexports(ctx, localExports, jsxNodes, names, checkUsedVariables) {
-						reportReexport(ctx, match, directExports, hasDirectEval)
+					matches := findReexports(ctx, localExports, jsxNodes, names, checkUsedVariables)
+					if len(matches) == 0 {
+						return
+					}
+					var jsdocRefs *scopeanalysis.JSDocBindingIndex
+					if ast.IsInJSFile(ctx.SourceFile.AsNode()) && strings.Contains(ctx.SourceFile.Text(), "/**") {
+						index := scopeanalysis.NewJSDocBindingIndex(ctx)
+						for _, match := range matches {
+							index.Add(match.imported.ID)
+							if match.node.Kind == ast.KindVariableStatement {
+								index.Add(match.name)
+							}
+						}
+						jsdocRefs = &index
+					}
+					for _, match := range matches {
+						reportReexport(ctx, match, directExports, hasDirectEval, jsdocRefs)
 					}
 				}
 			},
@@ -316,7 +331,7 @@ func nameText(sourceFile *ast.SourceFile, name *ast.Node) string {
 	return utils.TrimmedNodeText(sourceFile, name)
 }
 
-func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, hasDirectEval bool) {
+func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, hasDirectEval bool, jsdocRefs *scopeanalysis.JSDocBindingIndex) {
 	if match.node.Kind == ast.KindVariableStatement && hasAttachedJSDoc(ctx, match.node) {
 		return
 	}
@@ -334,7 +349,7 @@ func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.E
 	}
 	if match.suggest {
 		ctx.ReportNodeWithDeferredSuggestions(match.node, message, func() []rule.RuleSuggestion {
-			fixes := reexportFixes(ctx, match, directExports, name)
+			fixes := reexportFixes(ctx, match, directExports, name, jsdocRefs)
 			if len(fixes) == 0 {
 				return nil
 			}
@@ -346,7 +361,7 @@ func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.E
 		return
 	}
 	ctx.ReportNodeWithDeferredFixes(match.node, message, func() []rule.RuleFix {
-		return reexportFixes(ctx, match, directExports, name)
+		return reexportFixes(ctx, match, directExports, name, jsdocRefs)
 	})
 }
 

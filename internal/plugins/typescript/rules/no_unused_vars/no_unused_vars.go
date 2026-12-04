@@ -916,284 +916,24 @@ func removeNodeWithTrailingNewline(file *ast.SourceFile, node *ast.Node) rule.Ru
 	return rule.RuleFixRemoveRange(nodeRange)
 }
 
-// jsdocRefIndex lazily indexes top-level import names referenced inside JSDoc
-// comments of a JavaScript file so import fixes and sibling suggestions do not
-// delete imports still required by `checkJs` or JSDoc `{@link}` / `@see`
-// references. All JSDoc tag, link, and inline type-scope resolution is handled
-// uniformly by `scopeanalysis.Get` with `IncludeJSDoc: true`.
-type jsdocRefIndex struct {
-	ctx         rule.RuleContext
-	manager     *scope.Manager
-	initialized bool
-	names       map[string]struct{}
-}
-
-func (idx *jsdocRefIndex) has(file *ast.SourceFile, name string) bool {
-	if file == nil || idx.manager == nil || idx.manager.Global == nil ||
-		name == "" || !ast.IsInJSFile(file.AsNode()) {
-		return false
-	}
-	idx.ensure(file)
-	_, ok := idx.names[name]
-	return ok
-}
-
-func hasGlobalImportDecl(decls []*scope.Variable, global *scope.Scope) bool {
-	if len(decls) == 0 || decls[0].Scope != global {
-		return false
-	}
-	for _, decl := range decls {
-		if decl.Kind == scope.DefImport {
-			return true
-		}
-	}
-	return false
-}
-
-func isTypeNamespaceRoot(id *ast.Node) bool {
-	if id == nil || id.Parent == nil || id.Parent.Kind != ast.KindQualifiedName {
-		return false
-	}
-	qn := id.Parent.AsQualifiedName()
-	return qn != nil && qn.Left == id && !ast.IsPartOfTypeQuery(id)
-}
-
-func jsdocLinkEvalScope(manager *scope.Manager, host *ast.Node) *scope.Scope {
-	if host == nil {
-		return manager.Global
-	}
-	// A JSDoc comment attached directly to a statement that opens a body scope
-	// sits before that statement, so its lexical scope is the enclosing one.
-	switch host.Kind {
-	case ast.KindBlock, ast.KindSwitchStatement, ast.KindWithStatement,
-		ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement:
-		if host.Parent != nil {
-			return manager.EvaluationScope(host.Parent)
-		}
-		return manager.Global
-	}
-	return manager.EvaluationScope(host)
-}
-
-// needsGlobalImportForRef reports whether a reference resolving to `decls` in
-// `global` actually relies on the `DefImport` in that declaration group. When
-// a top-level `@typedef {string} Token` merges with an ES import:
-//   - a type-only reference (`@typedef {Token} ApiToken`) is satisfied by the
-//     local typedef;
-//   - a value reference (`typeof Token`) still requires the imported binding;
-//   - a namespace root (`Types.Model`) still requires the imported namespace.
-func needsGlobalImportForRef(
-	decls []*scope.Variable,
-	global *scope.Scope,
-	isValue, isType, isNamespace bool,
-) bool {
-	if len(decls) == 0 || decls[0].Scope != global {
-		return false
-	}
-	hasImport := false
-	hasLocalValue := false
-	hasLocalType := false
-	hasLocalNamespace := false
-	for _, decl := range decls {
-		switch decl.Kind {
-		case scope.DefImport:
-			hasImport = true
-			continue
-		case scope.DefNamespaceName, scope.DefEnumName:
-			hasLocalNamespace = true
-		}
-		if decl.Kind.DeclaresValue() {
-			hasLocalValue = true
-		}
-		if decl.Kind.DeclaresType() {
-			hasLocalType = true
-		}
-	}
-	if !hasImport {
-		return false
-	}
-	if isNamespace && !hasLocalNamespace {
-		return true
-	}
-	return (isValue && !hasLocalValue) || (isType && !hasLocalType)
-}
-
-func (idx *jsdocRefIndex) ensure(file *ast.SourceFile) {
-	if idx.initialized {
-		return
-	}
-	idx.initialized = true
-
-	// Fast path: a valid JSDoc comment must start with `/**`. Skip the second
-	// scope build completely for JavaScript files with no JSDoc comments.
-	if !strings.Contains(file.Text(), "/**") {
-		return
-	}
-
-	importNames := make(map[string]struct{})
-	for name, decls := range idx.manager.Global.ByName {
-		if hasGlobalImportDecl(decls, idx.manager.Global) {
-			importNames[name] = struct{}{}
-		}
-	}
-	if len(importNames) == 0 {
-		return
-	}
-
-	jsdocManager := scopeanalysis.Get(idx.ctx, scope.Options{
-		CollectReferences: true,
-		ReferenceNames:    importNames,
-		IncludeJSDoc:      true,
-	})
-	for _, ref := range jsdocManager.References {
-		if !needsGlobalImportForRef(
-			ref.Declarations,
-			jsdocManager.Global,
-			ref.IsValueReference(),
-			ref.IsTypeReference(),
-			isTypeNamespaceRoot(ref.Identifier),
-		) {
-			continue
-		}
-		if ast.FindAncestor(ref.Identifier, utils.IsJSDocCommentSyntax) != nil {
-			if idx.names == nil {
-				idx.names = make(map[string]struct{})
-			}
-			idx.names[ref.Identifier.Text()] = struct{}{}
-		}
-	}
-	if len(idx.names) == len(importNames) {
-		return
-	}
-
-	// Scan comment-only JSDoc references that tsgo's checker/LS inspects
-	// directly in comments (`{@link}`, `{@linkcode}`, `{@linkplain}`, `@see`, and
-	// unattached `@extends`/`@augments`). Walking via `ast.ForEachChildAndJSDoc`
-	// covers every AST node (including export specifiers, catch bindings,
-	// parameters, and trailing EOF comments).
-	var walkComments func(*ast.Node, *ast.Node) bool
-	walkComments = func(node, host *ast.Node) bool {
-		if node == nil {
-			return false
-		}
-		if node.Kind == ast.KindJSDoc {
-			var evalScope *scope.Scope
-			var visitName func(*ast.Node, scope.ReferenceSpace) bool
-			visitName = func(n *ast.Node, defaultSpace scope.ReferenceSpace) bool {
-				if n == nil || ast.IsTagName(n) {
-					return false
-				}
-				if n.Kind == ast.KindIdentifier {
-					if !scope.IsReferenceIdentifier(n) {
-						return false
-					}
-					name := n.Text()
-					if _, candidate := importNames[name]; !candidate {
-						return false
-					}
-					if _, seen := idx.names[name]; seen {
-						return false
-					}
-					space := defaultSpace
-					if scope.InTypePosition(n) && !ast.IsJSDocNameReferenceContext(n) {
-						if ast.IsPartOfTypeQuery(n) {
-							space = scope.ReferenceValue
-						} else {
-							space = scope.ReferenceType
-						}
-					}
-					if evalScope == nil {
-						evalScope = jsdocLinkEvalScope(jsdocManager, host)
-					}
-					decls := jsdocManager.ResolveFromScope(evalScope, n.Pos(), name, space)
-					if needsGlobalImportForRef(
-						decls,
-						jsdocManager.Global,
-						space.IncludesValue(),
-						space.IncludesType(),
-						isTypeNamespaceRoot(n),
-					) {
-						if idx.names == nil {
-							idx.names = make(map[string]struct{})
-						}
-						idx.names[name] = struct{}{}
-					}
-					return false
-				}
-				n.ForEachChild(func(child *ast.Node) bool {
-					return visitName(child, defaultSpace)
-				})
-				return false
-			}
-			var findRefs func(*ast.Node) bool
-			findRefs = func(n *ast.Node) bool {
-				if n == nil {
-					return false
-				}
-				switch n.Kind {
-				case ast.KindJSDocLink, ast.KindJSDocLinkCode, ast.KindJSDocLinkPlain:
-					if name := n.Name(); name != nil {
-						visitName(name, scope.ReferenceDual)
-					}
-					return false
-				case ast.KindJSDocSeeTag:
-					if see := n.AsJSDocSeeTag(); see != nil {
-						if see.NameExpression != nil {
-							visitName(see.NameExpression, scope.ReferenceDual)
-						}
-						if see.Comment != nil {
-							for _, part := range see.Comment.Nodes {
-								findRefs(part)
-							}
-						}
-					}
-					return false
-				case ast.KindJSDocAugmentsTag:
-					if cn := n.ClassName(); cn != nil {
-						visitName(cn, scope.ReferenceDual)
-					}
-					if comment := n.CommentList(); comment != nil {
-						for _, part := range comment.Nodes {
-							findRefs(part)
-						}
-					}
-					return false
-				}
-				n.ForEachChild(findRefs)
-				return false
-			}
-			findRefs(node)
-			return false
-		}
-		if utils.IsJSDocCommentSyntax(node) {
-			return false
-		}
-		return ast.ForEachChildAndJSDoc(node, file, func(child *ast.Node) bool {
-			return walkComments(child, node)
-		})
-	}
-	ast.ForEachChildAndJSDoc(file.AsNode(), file, func(child *ast.Node) bool {
-		return walkComments(child, file.AsNode())
-	})
-}
-
 func reportUnusedImport(
 	ctx rule.RuleContext,
 	reportNode *ast.Node,
+	bindingID *ast.Node,
 	binding *ast.Node,
 	message rule.RuleMessage,
 	enableAutofix bool,
 	mayBeJSXFactory bool,
 	removals *importRemovals,
 	directives *commentDirectiveIndex,
-	jsdocRefs *jsdocRefIndex,
+	jsdocRefs *scopeanalysis.JSDocBindingIndex,
 ) {
 	// Deferred builders execute synchronously when their artifact category is
 	// requested, so they observe the same incremental removals as the eager
 	// path while skipping directive/fix work when only diagnostics are needed.
 	if !enableAutofix {
 		ctx.ReportNodeWithDeferredSuggestions(reportNode, message, func() []rule.RuleSuggestion {
-			if !mayBeJSXFactory && !jsdocRefs.has(ctx.SourceFile, reportNode.Text()) {
+			if !mayBeJSXFactory && !jsdocRefs.Has(bindingID) {
 				removals.add(binding)
 			}
 			fixes, suggestionMessage := getImportRemoveFix(ctx, binding, removals)
@@ -1235,7 +975,7 @@ func reportUnusedImport(
 			bindingNode = binding.Name()
 		}
 		withheld = mayBeJSXFactory ||
-			jsdocRefs.has(file, reportNode.Text()) ||
+			jsdocRefs.Has(bindingID) ||
 			directives.overlapsRange(file, utils.TrimNodeTextRange(file, bindingNode)) ||
 			importHeaderProtectedByDirective(file, binding, directives)
 		if !withheld {
@@ -1346,7 +1086,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	var (
 		removals   importRemovals
 		directives commentDirectiveIndex
-		jsdocRefs  = jsdocRefIndex{ctx: ctx, manager: manager}
+		jsdocRefs  = scopeanalysis.NewJSDocImportIndex(ctx, manager)
 	)
 
 	var (
@@ -1494,6 +1234,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 				reportUnusedImport(
 					ctx,
 					reportNode,
+					def.ID,
 					importNode,
 					msg,
 					opts.EnableAutofixRemoval.Imports,
