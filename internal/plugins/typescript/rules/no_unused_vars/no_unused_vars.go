@@ -832,8 +832,13 @@ func automaticJSXModuleImports(ctx rule.RuleContext) ([]*ast.Node, bool) {
 		file.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return nil, false
 	}
+	// Protect every automatic JSX runtime where `ExternalModuleIndicatorOptions`
+	// does not already force module-ness — including `jsx: "preserve"` and
+	// `jsx: "react-native"` with `jsxImportSource`, because TypeScript only
+	// resolves implicit `jsx-runtime` types for external modules (`TS2875` /
+	// `TS7026`) in addition to omitting `_jsx` runtime imports on emit.
 	jsx := scopeanalysis.JSXRuntimeFor(ctx)
-	if !jsx.Automatic || (jsx.Configured && !jsx.EmitsJSX) {
+	if !jsx.Automatic {
 		return nil, false
 	}
 	emi := file.ParseOptions().ExternalModuleIndicatorOptions

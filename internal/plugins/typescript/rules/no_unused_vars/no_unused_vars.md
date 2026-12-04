@@ -130,13 +130,14 @@ scope, so their top-level bindings can be marked by the comment.
 - **Preserving module status when removing the last import in automatic JSX**:
   If removing an unused import would strip a file's only module marker under an
   automatic JSX runtime where JSX tags alone do not keep the file a module (for
-  example `moduleDetection: "legacy"` with `jsx: "react-jsx"`, or
+  example `moduleDetection: "legacy"` with `jsx: "react-jsx"`,
+  `jsx: "preserve"` / `"react-native"` with `jsxImportSource`, or
   `moduleDetection: "auto"` with `jsx: "react"` and
   `/** @jsxRuntime automatic */`), rslint withholds `--fix` removal, and when
   this is known from `tsconfig.json`, also omits the whole-declaration removal
   suggestion. This prevents both `--fix` and editor quick fixes from turning
   the file into a script and dropping TypeScript's implicit `jsx-runtime`
-  import.
+  import or JSX type resolution (`TS2875` / `TS7026`).
 
 - **Preserving `// @ts-expect-error` and `// @ts-ignore` directives**: With
   `enableAutofixRemoval.imports`, if removing an unused import or specifier

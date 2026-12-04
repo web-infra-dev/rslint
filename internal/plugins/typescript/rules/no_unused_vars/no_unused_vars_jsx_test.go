@@ -407,32 +407,26 @@ console.log(render);`,
 				{MessageId: "unusedVar", Line: 1, Column: 15},
 			},
 		},
-		// Under `jsx: "preserve"` + `jsxImportSource`, TypeScript preserves JSX
-		// syntax rather than emitting `_jsx(...)`, so removing the sole import
-		// keeps its normal suggestion and autofix.
+		// Under `jsx: "preserve"` + `jsxImportSource`, TypeScript only resolves
+		// implicit `jsx-runtime` types for external modules (otherwise `tsc
+		// --noEmit` fails with TS2875 / TS7026), so removing the sole import is
+		// withheld from both `--fix` and quick-fix suggestions.
 		{
-			Code:     "\"use strict\";\nimport type { Widget } from './types.js';\nconsole.log(<div />);\n",
+			Code:     "import * as React from 'react';\nconsole.log(<div />);\n",
 			Tsx:      true,
 			TSConfig: preserveImportSourceConfig,
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
 			Errors: []rule_tester.InvalidTestCaseError{
-				{
-					MessageId: "unusedVar", Line: 2, Column: 15,
-					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
-						MessageId: "removeUnusedImportDeclaration",
-						Output:    "\"use strict\";\nconsole.log(<div />);\n",
-					}},
-				},
+				{MessageId: "unusedVar", Line: 1, Column: 13},
 			},
 		},
-		// Same for `jsx: "react-native"` + `jsxImportSource` (with `--fix`).
+		// Same for `jsx: "react-native"` + `jsxImportSource`.
 		{
-			Code:     "import type { Widget } from './types.js';\nconsole.log(<div />);\n",
+			Code:     "import * as React from 'react';\nconsole.log(<div />);\n",
 			Tsx:      true,
 			TSConfig: reactNativeImportSourceConfig,
-			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
-			Output:   []string{"console.log(<div />);\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unusedVar", Line: 1, Column: 15},
+				{MessageId: "unusedVar", Line: 1, Column: 13},
 			},
 		},
 		// Under default `moduleDetection: "auto"` + `jsx: "react-jsx"`, JSX tags

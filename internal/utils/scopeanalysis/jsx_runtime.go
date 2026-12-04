@@ -30,11 +30,6 @@ type JSXRuntime struct {
 	Fragment string
 	// Configured reports whether the owning Program came from a tsconfig.
 	Configured bool
-	// EmitsJSX reports whether TypeScript's compiler options instruct `tsc` to
-	// transform JSX into factory or jsx-runtime calls (`react`, `react-jsx`, or
-	// `react-jsxdev`) rather than preserving JSX syntax (`preserve`,
-	// `react-native`, or unset).
-	EmitsJSX bool
 	// FactoryKnown and FragmentKnown report whether Factory / Fragment were
 	// determined by a loaded tsconfig, an explicit automatic runtime, or a
 	// parsed `@jsx` / `@jsxFrag` pragma rather than a tsconfig-less fallback.
@@ -84,14 +79,12 @@ func ResolveJSXRuntime(opts *core.CompilerOptions, file *ast.SourceFile) JSXRunt
 		opts = &core.CompilerOptions{}
 	}
 	configured := opts.ConfigFilePath != ""
-	emitsJSX := jsxModeEmits(opts.Jsx)
 	preserveConstEnums := opts.ShouldPreserveConstEnums()
 
 	if ast.GetJSXImplicitImportBase(opts, file) != "" {
 		return JSXRuntime{
 			Automatic:          true,
 			Configured:         configured,
-			EmitsJSX:           emitsJSX,
 			FactoryKnown:       true,
 			FragmentKnown:      true,
 			PreserveConstEnums: preserveConstEnums,
@@ -141,7 +134,6 @@ func ResolveJSXRuntime(opts *core.CompilerOptions, file *ast.SourceFile) JSXRunt
 		Factory:            factory,
 		Fragment:           fragment,
 		Configured:         configured,
-		EmitsJSX:           emitsJSX,
 		FactoryKnown:       factoryKnown,
 		FragmentKnown:      fragmentKnown,
 		PreserveConstEnums: preserveConstEnums,
@@ -281,7 +273,6 @@ func ClassicJSXRuntimeWithReactSettings(ctx rule.RuleContext) JSXRuntime {
 		opts = program.Options()
 	}
 	configured := opts.ConfigFilePath != ""
-	emitsJSX := jsxModeEmits(opts.Jsx)
 	preserveConstEnums := opts.ShouldPreserveConstEnums()
 
 	reactSettings, _ := ctx.Settings["react"].(map[string]interface{})
@@ -318,7 +309,6 @@ func ClassicJSXRuntimeWithReactSettings(ctx rule.RuleContext) JSXRuntime {
 		return JSXRuntime{
 			Automatic:          automatic,
 			Configured:         configured,
-			EmitsJSX:           emitsJSX,
 			FactoryKnown:       automatic || configured,
 			FragmentKnown:      automatic || configured,
 			PreserveConstEnums: preserveConstEnums,
@@ -359,15 +349,10 @@ func ClassicJSXRuntimeWithReactSettings(ctx rule.RuleContext) JSXRuntime {
 		Factory:            factory,
 		Fragment:           fragment,
 		Configured:         configured,
-		EmitsJSX:           emitsJSX,
 		FactoryKnown:       configured || factoryPragmaRoot != "" || factorySettingRoot != "",
 		FragmentKnown:      configured || fragmentExplicit,
 		PreserveConstEnums: preserveConstEnums,
 	}
-}
-
-func jsxModeEmits(mode core.JsxEmit) bool {
-	return mode == core.JsxEmitReact || mode == core.JsxEmitReactJSX || mode == core.JsxEmitReactJSXDev
 }
 
 func firstNonEmpty(values ...string) string {
