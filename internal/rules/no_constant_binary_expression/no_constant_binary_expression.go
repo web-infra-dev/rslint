@@ -4,6 +4,7 @@ import (
 	_ "embed"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -12,17 +13,27 @@ import (
 var schemaJSON []byte
 
 // Message builders
-func buildConstantBinaryOperandMessage() rule.RuleMessage {
+func buildConstantBinaryOperandMessage(otherSide string, operator string) rule.RuleMessage {
 	return rule.RuleMessage{
 		Id:          "constantBinaryOperand",
-		Description: "Unexpected constant binary expression. Comparisons will always evaluate the same.",
+		Description: "Unexpected constant binary expression. Compares constantly with the " + otherSide + "-hand side of the `" + operator + "`.",
+		Data:        map[string]string{"otherSide": otherSide, "operator": operator},
 	}
 }
 
-func buildConstantShortCircuitMessage(property string) rule.RuleMessage {
+func buildConstantShortCircuitMessage(property string, operator string) rule.RuleMessage {
 	return rule.RuleMessage{
 		Id:          "constantShortCircuit",
-		Description: "Unexpected constant " + property + " on the left-hand side of a `" + property + "` expression.",
+		Description: "Unexpected constant " + property + " on the left-hand side of a `" + operator + "` expression.",
+		Data:        map[string]string{"property": property, "operator": operator},
+	}
+}
+
+func buildConstantRelationalComparisonMessage(operator string) rule.RuleMessage {
+	return rule.RuleMessage{
+		Id:          "constantRelationalComparison",
+		Description: "Unexpected constant relational comparison. Both sides of the `" + operator + "` are literal values.",
+		Data:        map[string]string{"operator": operator},
 	}
 }
 
@@ -879,11 +890,52 @@ func findBinaryExpressionConstantOperand(ctx *rule.RuleContext, a, b *ast.Node, 
 	return nil
 }
 
+// isStaticLiteral mirrors ESLint's helper of the same name for
+// checkRelationalComparisons: an ESTree Literal, a `-`/`+`/`~` applied to one,
+// a global `undefined`, or a template literal without substitutions.
+func isStaticLiteral(ctx *rule.RuleContext, node *ast.Node) bool {
+	node = ast.SkipParentheses(node)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindNoSubstitutionTemplateLiteral:
+		return true
+	case ast.KindPrefixUnaryExpression:
+		unary := node.AsPrefixUnaryExpression()
+		switch unary.Operator {
+		case ast.KindMinusToken, ast.KindPlusToken, ast.KindTildeToken:
+			operand := ast.SkipParentheses(unary.Operand)
+			return operand != nil && utils.IsESTreeLiteralKind(operand.Kind)
+		}
+		return false
+	case ast.KindIdentifier:
+		return node.Text() == "undefined" && isGlobalBuiltin(ctx, node)
+	}
+	return utils.IsESTreeLiteralKind(node.Kind)
+}
+
+func isRelationalOperator(op ast.Kind) bool {
+	switch op {
+	case ast.KindLessThanToken, ast.KindLessThanEqualsToken,
+		ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken:
+		return true
+	}
+	return false
+}
+
 // NoConstantBinaryExpressionRule detects constant binary expressions
 var NoConstantBinaryExpressionRule = rule.Rule{
 	Name:   "no-constant-binary-expression",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		checkRelationalComparisons := false
+		if len(options) > 0 {
+			if optMap, ok := options[0].(map[string]any); ok {
+				checkRelationalComparisons, _ = optMap["checkRelationalComparisons"].(bool)
+			}
+		}
+
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
 				binary := node.AsBinaryExpression()
@@ -892,17 +944,16 @@ var NoConstantBinaryExpressionRule = rule.Rule{
 				}
 
 				operator := binary.OperatorToken.Kind
+				operatorText := scanner.TokenToString(operator)
+				// Like ESLint, report the operand that makes the expression
+				// constant. ESTree has no parentheses, so skip them.
+				left := ast.SkipParentheses(binary.Left)
+				right := ast.SkipParentheses(binary.Right)
 
 				// 1. Logical operators: && and ||
 				if operator == ast.KindAmpersandAmpersandToken || operator == ast.KindBarBarToken {
 					if isConstant(&ctx, binary.Left, true) {
-						var prop string
-						if operator == ast.KindAmpersandAmpersandToken {
-							prop = "&&"
-						} else {
-							prop = "||"
-						}
-						ctx.ReportNode(node, buildConstantShortCircuitMessage(prop))
+						ctx.ReportNode(left, buildConstantShortCircuitMessage("truthiness", operatorText))
 					}
 					return
 				}
@@ -910,12 +961,20 @@ var NoConstantBinaryExpressionRule = rule.Rule{
 				// 2. Nullish coalescing: ??
 				if operator == ast.KindQuestionQuestionToken {
 					if hasConstantNullishness(&ctx, binary.Left, false) {
-						ctx.ReportNode(node, buildConstantShortCircuitMessage("??"))
+						ctx.ReportNode(left, buildConstantShortCircuitMessage("nullishness", operatorText))
 					}
 					return
 				}
 
-				// 3. Equality operators
+				// 3. Relational operators, only with checkRelationalComparisons
+				if isRelationalOperator(operator) {
+					if checkRelationalComparisons && isStaticLiteral(&ctx, binary.Left) && isStaticLiteral(&ctx, binary.Right) {
+						ctx.ReportNode(node, buildConstantRelationalComparisonMessage(operatorText))
+					}
+					return
+				}
+
+				// 4. Equality operators
 				switch operator {
 				case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
 					ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
@@ -925,20 +984,20 @@ var NoConstantBinaryExpressionRule = rule.Rule{
 					leftConstant := findBinaryExpressionConstantOperand(&ctx, binary.Right, binary.Left, operator)
 
 					if rightConstant != nil {
-						ctx.ReportNode(node, buildConstantBinaryOperandMessage())
+						ctx.ReportNode(ast.SkipParentheses(rightConstant), buildConstantBinaryOperandMessage("left", operatorText))
 					} else if leftConstant != nil {
-						ctx.ReportNode(node, buildConstantBinaryOperandMessage())
+						ctx.ReportNode(ast.SkipParentheses(leftConstant), buildConstantBinaryOperandMessage("right", operatorText))
 					} else if operator == ast.KindEqualsEqualsEqualsToken || operator == ast.KindExclamationEqualsEqualsToken {
 						// For === / !==: single-side isAlwaysNew is enough
 						if isAlwaysNew(&ctx, binary.Left) {
-							ctx.ReportNode(node, buildAlwaysNewMessage())
+							ctx.ReportNode(left, buildAlwaysNewMessage())
 						} else if isAlwaysNew(&ctx, binary.Right) {
-							ctx.ReportNode(node, buildAlwaysNewMessage())
+							ctx.ReportNode(right, buildAlwaysNewMessage())
 						}
 					} else {
 						// For == / !=: BOTH sides must be isAlwaysNew
 						if isAlwaysNew(&ctx, binary.Left) && isAlwaysNew(&ctx, binary.Right) {
-							ctx.ReportNode(node, buildBothAlwaysNewMessage())
+							ctx.ReportNode(left, buildBothAlwaysNewMessage())
 						}
 					}
 				}
