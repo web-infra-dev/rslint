@@ -170,6 +170,7 @@ Erfe
 errchkjson
 errgroup
 errrr
+esac
 esbuild
 escope
 ESLint
@@ -249,6 +250,7 @@ gitlink
 glossref
 gnored
 GOARCH
+gocache
 GOEXE
 GOEXPERIMENT
 GOFLAGS
@@ -261,6 +263,7 @@ GOMEMLIMIT
 goroutines
 gosec
 gotest
+gotmpdir
 graphlib
 Grek
 gruber
@@ -282,6 +285,7 @@ humanfs
 hypot
 idlist
 iface
+importcfg
 imul
 inlines
 instane
@@ -463,6 +467,7 @@ osvfs
 otherthing
 outputfixes
 oxendict
+packagefile
 packagejson
 pagebreak
 pagefooter
@@ -647,6 +652,7 @@ tinyglobby
 tmdb
 tmpl
 tokenlist
+toolexec
 trackingvfs
 trae
 treegrid

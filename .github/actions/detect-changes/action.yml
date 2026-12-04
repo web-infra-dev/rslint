@@ -1,6 +1,5 @@
 name: Detect CI changes
 description: Classify CI changes and report candidate Go input files
-# cspell:ignore esac
 
 outputs:
   changed:
@@ -12,6 +11,9 @@ outputs:
   go-changed-files:
     description: Newline-separated changed files under cmd and internal
     value: ${{ steps.scope.outputs.changed-files }}
+  go-matrix:
+    description: JSON matrix entries ({runner, shard}) for the Test Go job
+    value: ${{ steps.scope.outputs.matrix }}
 
 runs:
   using: composite
@@ -89,5 +91,22 @@ runs:
             } >> "$GITHUB_OUTPUT"
           fi
         fi
+        case "$mode" in
+          skip)
+            matrix='[]'
+            ;;
+          affected)
+            matrix='[{"runner":"rspack-ubuntu-22.04-large","shard":"all"},{"runner":"rspack-windows-2022-large","shard":"all"},{"runner":"rspack-darwin-15.6.1-medium","shard":"all"}]'
+            ;;
+          full)
+            matrix='[{"runner":"rspack-ubuntu-22.04-large","shard":"all"},{"runner":"rspack-windows-2022-large","shard":"core"},{"runner":"rspack-windows-2022-large","shard":"rules-1/1"},{"runner":"rspack-darwin-15.6.1-medium","shard":"core"},{"runner":"rspack-darwin-15.6.1-medium","shard":"rules-1/2"},{"runner":"rspack-darwin-15.6.1-medium","shard":"rules-2/2"}]'
+            ;;
+          *)
+            echo "Unexpected Go test mode: $mode" >&2
+            exit 1
+            ;;
+        esac
+        echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
         echo "Go tests: $mode"
+        echo "Go matrix: $matrix"
