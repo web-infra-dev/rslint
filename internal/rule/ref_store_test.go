@@ -6,10 +6,13 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -47,16 +50,9 @@ func newCheckedRefStore(t *testing.T, source string) (*ast.SourceFile, *RefStore
 
 func newCheckedRefStoreWithFile(t *testing.T, fileName string, source string, tsconfig string) (*ast.SourceFile, *RefStore, func()) {
 	t.Helper()
-	return newCheckedRefStoreWithFiles(t, fileName, map[string]string{fileName: source}, tsconfig)
-}
-
-func newCheckedRefStoreWithFiles(t *testing.T, targetFile string, files map[string]string, tsconfig string) (*ast.SourceFile, *RefStore, func()) {
-	t.Helper()
 	rootDir := fixtures.GetRootDir()
-	overlay := make(map[string]string, len(files)+1)
-	for name, content := range files {
-		overlay[tspath.ResolvePath(rootDir.Dir, name)] = content
-	}
+	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
+	overlay := map[string]string{filePath: source}
 	tsconfigName := "tsconfig.json"
 	if tsconfig != "" {
 		tsconfigName = "tsconfig.ref-store-test.json"
@@ -68,7 +64,25 @@ func newCheckedRefStoreWithFiles(t *testing.T, targetFile string, files map[stri
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
-	filePath := tspath.ResolvePath(rootDir.Dir, targetFile)
+	sourceFile := program.GetSourceFile(filePath)
+	if sourceFile == nil {
+		t.Fatalf("GetSourceFile(%q) = nil", filePath)
+	}
+	tc, done := program.GetTypeChecker(t.Context())
+	_, refsInit, _ := ResolveLanguageDefaults(sourceFile.FileName(), LanguageOptions{})
+	return sourceFile, NewRefStore(sourceFile, program.Options(), tc, refsInit), done
+}
+
+func newCheckedRefStoreFromFixture(t *testing.T, archive *txtarfs.Archive, prefix string, targetFile string) (*ast.SourceFile, *RefStore, func()) {
+	t.Helper()
+	dir := tspath.NormalizePath(archive.Materialize(t, prefix))
+	fs := bundled.WrapFS(osvfs.FS())
+
+	program, err := utils.CreateProgram(true, fs, dir, "tsconfig.json", utils.CreateCompilerHost(dir, fs))
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	filePath := tspath.ResolvePath(dir, targetFile)
 	sourceFile := program.GetSourceFile(filePath)
 	if sourceFile == nil {
 		t.Fatalf("GetSourceFile(%q) = nil", filePath)
@@ -1977,31 +1991,10 @@ type Alias = Map<string, string>;
 }
 
 func TestRefStoreCheckerFallbackFindsNearerCrossFileNamespaceMember(t *testing.T) {
-	tsconfig := `{
-  "compilerOptions": {
-    "target": "esnext",
-    "moduleDetection": "legacy",
-    "lib": ["esnext"],
-    "types": []
-  },
-  "files": ["other.d.ts", "input.ts"]
-}`
-	otherDTS := `declare namespace Options {
-  const Flag: boolean;
-}`
+	archive := txtarfs.MustParseFile(t, "testdata/ref_store_cross_file_namespace.txtar")
 
 	t.Run("dotted namespace barrier does not skip merged enclosing namespace", func(t *testing.T) {
-		sourceFile, refs, done := newCheckedRefStoreWithFiles(t, "input.ts", map[string]string{
-			"other.d.ts": otherDTS,
-			"input.ts": `
-namespace Flag.Detail {
-  export const other = 0;
-}
-
-namespace Options {
-  while (Flag) {}
-}`,
-		}, tsconfig)
+		sourceFile, refs, done := newCheckedRefStoreFromFixture(t, archive, "dotted-namespace", "input.ts")
 		defer done()
 
 		occurrences := identifiers(sourceFile.AsNode(), "Flag")
@@ -2022,16 +2015,7 @@ namespace Options {
 	})
 
 	t.Run("parameter barrier still finds merged enclosing namespace member", func(t *testing.T) {
-		sourceFile, refs, done := newCheckedRefStoreWithFiles(t, "input.ts", map[string]string{
-			"other.d.ts": otherDTS,
-			"input.ts": `
-namespace Options {
-  function f(x = Flag) {
-    function Flag() {}
-    return x;
-  }
-}`,
-		}, tsconfig)
+		sourceFile, refs, done := newCheckedRefStoreFromFixture(t, archive, "parameter-barrier", "input.ts")
 		defer done()
 
 		occurrences := identifiers(sourceFile.AsNode(), "Flag")
