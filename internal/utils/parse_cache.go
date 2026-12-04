@@ -8,6 +8,7 @@ import (
 	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
@@ -150,8 +151,8 @@ func (c *ParseCache) acquire(opts ast.SourceFileParseOptions, text string) *ast.
 func (c *ParseCache) acquireSnapshot(opts ast.SourceFileParseOptions, snapshot sourceSnapshot) *ast.SourceFile {
 	// I6: derive ScriptKind exactly like the default host
 	// (typescript-go/tsc/internal/compiler/host.go) so the key always matches
-	// what the parse below actually uses.
-	scriptKind := core.GetScriptKindFromFileName(opts.FileName)
+	// what the parse below actually uses, including non-TS extensions.
+	scriptKind := core.EnsureScriptKindFromFileName(opts.FileName)
 	key := project.NewParseCacheKey(opts, snapshot.hash, scriptKind)
 	if value, ok := c.m.Load(key); ok {
 		if sourceFile := cachedSourceFile(value); sourceFile != nil {
@@ -159,7 +160,14 @@ func (c *ParseCache) acquireSnapshot(opts ast.SourceFileParseOptions, snapshot s
 		}
 	}
 	return c.acquireParseMiss(key, func() *ast.SourceFile {
-		return parser.ParseSourceFile(opts, snapshot.text, scriptKind) // I2/I3: same text, Hash left zero
+		// Bind before publishing (matching tsgo's project.ParseCache) so
+		// concurrent Programs reading node.Flags during NewProgram never race
+		// with another Program's BindSourceFiles pass.
+		file := parser.ParseSourceFile(opts, snapshot.text, scriptKind) // I2/I3: same text, Hash left zero
+		if file != nil {
+			binder.BindSourceFile(file)
+		}
+		return file
 	})
 }
 
@@ -405,7 +413,7 @@ func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *as
 		if h.cacheAST {
 			return h.cache.acquireSnapshot(opts, snapshot)
 		}
-		return parser.ParseSourceFile(opts, snapshot.text, core.GetScriptKindFromFileName(opts.FileName))
+		return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
 	}
 
 	text, ok := h.FS().ReadFile(opts.FileName)
@@ -415,7 +423,7 @@ func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *as
 	if h.cacheAST {
 		return h.cache.acquire(opts, text)
 	}
-	return parser.ParseSourceFile(opts, text, core.GetScriptKindFromFileName(opts.FileName))
+	return parser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(opts.FileName))
 }
 
 func (c *ParseCache) acquireSourceSnapshot(

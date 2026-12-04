@@ -1158,3 +1158,42 @@ func TestWeakParseCacheReleasesASTAndKeepsSourceSnapshot(t *testing.T) {
 		t.Fatalf("AST reclamation discarded the source snapshot: %d reads", reads)
 	}
 }
+
+func TestParseCacheBindsBeforePublishAndHandlesNonTSExtensions(t *testing.T) {
+	t.Parallel()
+
+	cache := &ParseCache{}
+	fs := newMemoryReadFS(map[string]string{
+		"/virtual/dep.js":        "export const dep = 1;\n",
+		"/virtual/helper.js":     "/** @import { dep } './dep' */\nexport const x = 1;\n",
+		"/virtual/script.custom": "export const custom = 1;\n",
+	})
+	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+
+	// Shared cached ASTs must be bound before publication so concurrent
+	// Programs inspecting node.Flags in NewProgram cannot race with binding.
+	helper := host.GetSourceFile(testParseOpts("/virtual/helper.js", ast.ExternalModuleIndicatorOptions{}))
+	if helper == nil {
+		t.Fatal("helper.js returned nil")
+	}
+	if !helper.IsBound() {
+		t.Fatal("cached AST must be bound before publication")
+	}
+
+	// Non-standard extensions must fall back to ScriptKindTS just like
+	// compiler.NewCompilerHost (EnsureScriptKindFromFileName) without panicking.
+	custom := host.GetSourceFile(testParseOpts("/virtual/script.custom", ast.ExternalModuleIndicatorOptions{}))
+	if custom == nil {
+		t.Fatal("script.custom returned nil")
+	}
+	if custom.ScriptKind != core.ScriptKindTS {
+		t.Fatalf("script.custom ScriptKind = %v, want ScriptKindTS", custom.ScriptKind)
+	}
+
+	// WithSourceSnapshots must also default unknown extensions without panicking.
+	snapshotHost := WithSourceSnapshots(CreateCompilerHost("/virtual", fs), &ParseCache{})
+	standaloneCustom := snapshotHost.GetSourceFile(testParseOpts("/virtual/script.custom", ast.ExternalModuleIndicatorOptions{}))
+	if standaloneCustom == nil || standaloneCustom.ScriptKind != core.ScriptKindTS {
+		t.Fatalf("WithSourceSnapshots script.custom = %v, want ScriptKindTS", standaloneCustom)
+	}
+}
