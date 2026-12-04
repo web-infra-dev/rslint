@@ -50,20 +50,20 @@ Both `lintFiles` and `lintText` return ESLint-shaped `LintResult[]` values.
 const rslint = new Rslint(options);
 ```
 
-| Option               | Type                                        | Default         | Description                                                                                                                                                                      |
-| -------------------- | ------------------------------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cwd`                | `string`                                    | `process.cwd()` | Working directory for targets and discovery; also the authored base of relative fields in inline entries without `basePath`                                                      |
-| `overrideConfig`     | `RslintConfigEntry \| RslintConfig \| null` | —               | Extra config appended after the selected config; `basePath` inherits the selected ConfigArray base, while entries without it retain Rslint's existing `cwd`-relative behavior    |
-| `overrideConfigFile` | `string \| true \| null`                    | `null`          | A module path disables discovery. Its `basePath` resolves from `cwd`; entries without `basePath` retain Rslint's module-directory behavior. `true` uses only the inline override |
-| `fix`                | `boolean`                                   | `false`         | Applies auto-fixes and includes changed source in `result.output`                                                                                                                |
-| `virtualFiles`       | `Record<string, string>`                    | —               | In-memory path-to-content overlay for project inputs; unresolved reads may still fall back to disk                                                                               |
+| Option               | Type                                        | Default         | Description                                                                                                                     |
+| -------------------- | ------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `cwd`                | `string`                                    | `process.cwd()` | Working directory for file matching and config discovery; also the base for relative paths in inline entries without `basePath` |
+| `overrideConfig`     | `RslintConfigEntry \| RslintConfig \| null` | —               | Extra config appended after the resolved config; relative paths in entries without `basePath` resolve from `cwd`                |
+| `overrideConfigFile` | `string \| true \| null`                    | `null`          | Path to an explicit config file (disables auto-discovery), or `true` to use only inline `overrideConfig`                        |
+| `fix`                | `boolean`                                   | `false`         | Applies auto-fixes and includes changed source in `result.output`                                                               |
+| `virtualFiles`       | `Record<string, string>`                    | —               | In-memory path-to-content overlay for project inputs; unresolved reads may still fall back to disk                              |
 
-With automatic discovery, Go selects each file's nearest config and owns ignore and target-admission semantics. The JavaScript host evaluates and normalizes the JS or TS config modules selected for that run.
+With automatic discovery, Rslint selects each file's nearest config file and applies its `files`, `ignores`, and `.gitignore` rules.
 
 See the [`basePath` configuration reference](/config/base-path) for automatic, explicit-file, and inline-override behavior.
 
 :::warning
-Object-form community plugins are not supported in `overrideConfig`, because a plugin worker cannot re-import an in-memory plugin object. Put community plugin declarations in a JS or TS config file (see [Using with the JavaScript API](/guide/eslint-plugins#using-with-the-javascript-api)). Array-form built-in plugins work in `overrideConfig`.
+Third-party ESLint plugins (`plugins: { ... }`) are not supported in inline `overrideConfig`, because plugin worker threads load plugins from a config file on disk. Declare third-party plugins in a JS or TS config file instead (see [Using with the JavaScript API](/guide/eslint-plugins#using-with-the-javascript-api)). Built-in plugins (`plugins: ['...']`) work in `overrideConfig`.
 :::
 
 See [Configuration File](/config/configuration-file) for config discovery and flat-config behavior.
@@ -109,7 +109,7 @@ const [result] = await rslint.lintText('const answer: number = 42;', {
 });
 ```
 
-The method returns the result for the supplied buffer. When `filePath` is omitted, Rslint uses a synthetic TypeScript path for matching and reports the result path as the `"<text>"` sentinel. A supplied path is resolved against `cwd` and returned as an absolute path.
+Returns the lint result for the given source string. When `filePath` is omitted, Rslint lints it as TypeScript and reports `result.filePath` as `"<text>"`. When provided, `filePath` is resolved against `cwd` and returned as an absolute path.
 
 Line, column, and fix offsets match ESLint's byte-order-mark behavior: a leading byte order mark is not included in indexed source text, while fixed whole-file output preserves it unless a fix removes it.
 

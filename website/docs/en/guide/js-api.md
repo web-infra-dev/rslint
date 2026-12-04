@@ -4,9 +4,9 @@ description: 'Integrate Rslint into JavaScript tools to lint files or in-memory 
 
 # JavaScript API
 
-The JavaScript API lets you run rslint programmatically — lint files or in-memory source from a JavaScript runtime script, an editor integration, or a build tool. It is designed for JavaScript runtime hosts such as Node.js, Bun, or Deno when they can load npm packages and provide the Node-compatible filesystem and process APIs that `@rslint/core` uses. Its surface is aligned with [ESLint](https://eslint.org/docs/latest/integrate/nodejs-api)'s v10 programmatic API shape, so most ESLint API code ports over with minimal changes.
+The JavaScript API lets you run Rslint programmatically — lint files or in-memory source from a script, an editor integration, or a build tool. It works in Node.js, Bun, and Deno (any runtime with npm package loading and Node-compatible filesystem and process APIs). The API follows [ESLint](https://eslint.org/docs/latest/integrate/nodejs-api)'s v10 programmatic API, so most ESLint integrations migrate with minimal changes.
 
-With automatic discovery, the native engine selects config candidates and file ownership while the JavaScript host evaluates and normalizes the selected JS or TS modules. Explicit config files and inline overrides use the same public API.
+By default, Rslint automatically finds the nearest config file for each linted file; you can also point to an explicit config file or pass inline overrides.
 
 This guide focuses on common workflows. For complete method signatures and lifecycle details, see the [`Rslint` reference](/api/rslint).
 
@@ -47,7 +47,7 @@ const [result] = await rslint.lintText('const x = 1', {
 });
 ```
 
-`lintText` always returns exactly one result — for the linted buffer. If you omit `filePath`, the result's `filePath` is the `"<text>"` sentinel (matching ESLint).
+`lintText` always returns a single-element array for the given string. If you omit `filePath`, `result.filePath` is `"<text>"` (matching ESLint).
 
 ## In-memory linting
 
