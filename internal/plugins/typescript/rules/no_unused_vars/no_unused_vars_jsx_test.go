@@ -1,4 +1,3 @@
-// cspell:ignore jsxdev jsximportsource jsxruntime
 package no_unused_vars
 
 import (

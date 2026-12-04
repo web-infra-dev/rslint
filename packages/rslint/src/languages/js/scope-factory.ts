@@ -1,5 +1,4 @@
 /* rslint-disable @typescript-eslint/no-unsafe-type-assertion */
-// cspell:ignore jsxfrag jsximportsource jsxruntime
 /**
  * Scope-manager factory: pick the right scope analyzer for each file.
  *

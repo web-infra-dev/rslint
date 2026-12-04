@@ -1,4 +1,3 @@
-// cspell:ignore jsxfrag jsximportsource jsxruntime
 package scopeanalysis
 
 import (
