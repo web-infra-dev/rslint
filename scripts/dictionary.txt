@@ -282,6 +282,7 @@ humanfs
 hypot
 idlist
 iface
+importcfg
 imul
 inlines
 instane
@@ -463,6 +464,7 @@ osvfs
 otherthing
 outputfixes
 oxendict
+packagefile
 packagejson
 pagebreak
 pagefooter
@@ -647,12 +649,14 @@ tinyglobby
 tmdb
 tmpl
 tokenlist
+toolexec
 trackingvfs
 trae
 treegrid
 trimpath
 trippable
 trunc
+tsast
 tsconfiga
 tses
 tseslint

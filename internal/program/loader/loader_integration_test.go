@@ -31,7 +31,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
@@ -1875,7 +1874,7 @@ func TestLoadProgramsUsesPhysicalConfigSpaceForSymlinkedConfigRoot(t *testing.T)
 		ConfigDirectory:                     linkDir,
 		TargetsBySourcePath:                 binding.LintTargetBySourcePath,
 		SourceMappingsIncludeCanonicalPaths: true,
-		Catalog:                             rules.All(),
+		Catalog:                             testRuleCatalog(),
 		PathSpaces:                          rslintconfig.NewPathSpaceSnapshot(map[string]rslintconfig.RslintConfig{linkDir: cfg}, fsys),
 		FS:                                  fsys,
 	})
@@ -1936,7 +1935,7 @@ func TestLoadProgramsConfigMatchingDoesNotDependOnProgramSourcePath(t *testing.T
 		ConfigDirectory:                     rootDir,
 		TargetsBySourcePath:                 binding.LintTargetBySourcePath,
 		SourceMappingsIncludeCanonicalPaths: true,
-		Catalog:                             rules.All(),
+		Catalog:                             testRuleCatalog(),
 		PathSpaces:                          rslintconfig.NewPathSpaceSnapshot(map[string]rslintconfig.RslintConfig{rootDir: cfg}, fsys),
 		FS:                                  fsys,
 	})
@@ -3555,7 +3554,7 @@ func TestProgramInputsKeepFrozenDirectoryAcrossGenerations(t *testing.T) {
 			if err != nil || len(plan.Files) != 1 {
 				t.Fatalf("resolve frozen target: files=%v error=%v", plan.Files, err)
 			}
-			resolver := configLint.NewResolver(configLint.ResolverOptions{ConfigsByOwner: configs, DefaultRootDirectory: alias, FS: fsys, PathSpaces: plan.PathSpaces(), GitPolicy: plan.GitPolicy(), Catalog: rules.All()})
+			resolver := configLint.NewResolver(configLint.ResolverOptions{ConfigsByOwner: configs, DefaultRootDirectory: alias, FS: fsys, PathSpaces: plan.PathSpaces(), GitPolicy: plan.GitPolicy(), Catalog: testRuleCatalog()})
 			policies, err := resolver.ProjectPolicies(plan.Files, true)
 			if err != nil {
 				t.Fatal(err)
@@ -6469,7 +6468,7 @@ func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t 
 	writeProgramTestFiles(t, dir, diskFiles)
 
 	fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	catalog := rules.All()
+	catalog := testRuleCatalog()
 	// Enable import/named ONLY on a_importer.ts; all other 194 source-only files
 	// (including z_exporter.ts beyond the 192-file boundary) do not enable it.
 	baseConfig := rslintconfig.RslintConfig{
@@ -6731,7 +6730,7 @@ func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
 		DefaultRootDirectory: dir,
 		FS:                   fsys,
 		PathSpaces:           plan.PathSpaces(),
-		Catalog:              rules.All(),
+		Catalog:              testRuleCatalog(),
 	})
 	policies, err := resolver.ProjectPolicies(plan.Files, false)
 	if err != nil {
@@ -6806,7 +6805,7 @@ func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
 		DefaultRootDirectory: singleRootDir,
 		FS:                   fsys,
 		PathSpaces:           singlePlan.PathSpaces(),
-		Catalog:              rules.All(),
+		Catalog:              testRuleCatalog(),
 	})
 	singlePolicies, err := singleResolver.ProjectPolicies(singlePlan.Files, false)
 	if err != nil {

@@ -1,6 +1,6 @@
 // cspell:ignore fset elts typeinfo
 
-package config
+package rules_test
 
 import (
 	"errors"
@@ -25,11 +25,42 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/config"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
+
+func TestBundledPluginDeclarationsCoverCatalogNamespaces(t *testing.T) {
+	declared := config.BundledPluginNamespaces()
+	namespaces := make(map[string]bool, len(declared))
+	for _, namespace := range declared {
+		namespaces[namespace] = false
+	}
+	hasCoreRule := false
+	for ruleName := range rules.All().AllRules() {
+		namespace := rule.Namespace(ruleName)
+		if namespace == "" {
+			hasCoreRule = true
+			continue
+		}
+		if _, known := namespaces[namespace]; !known {
+			t.Errorf("Go rule %q uses undeclared plugin namespace %q", ruleName, namespace)
+			continue
+		}
+		namespaces[namespace] = true
+	}
+	if !hasCoreRule {
+		t.Error("base rule catalog contains no core rules")
+	}
+	for namespace, hasRule := range namespaces {
+		if !hasRule {
+			t.Errorf("bundled plugin namespace %q contains no rules", namespace)
+		}
+	}
+}
 
 // TestAllRules_NilTypeCheckerEarlyReturnImpliesRequiresTypeInfo is the static
 // counterpart to TestGapFile_OptionalTypeCheckerRules_DoNotPanic: the panic
@@ -57,7 +88,7 @@ import (
 // var-name-based scan would collapse those into one entry and silently miss
 // regressions in one of the two packages.
 func TestAllRules_NilTypeCheckerEarlyReturnImpliesRequiresTypeInfo(t *testing.T) {
-	catalog := baseRuleCatalog().AllRules()
+	catalog := rules.All().AllRules()
 
 	// Iterate keys in sorted order so failure output is stable, which keeps
 	// CI logs and `go test -run` rerun targets deterministic.
@@ -917,7 +948,7 @@ func assertImportUtilsExportedFuncsClassified(t *testing.T, sourceParser *ruleSo
 // checks directly recognizable cross-file AST and module-graph calls across
 // non-type-aware rules that have not declared RequiresCrossFileAST: true.
 func TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST(t *testing.T) {
-	catalog := baseRuleCatalog().AllRules()
+	catalog := rules.All().AllRules()
 	keys := make([]string, 0, len(catalog))
 	for k := range catalog {
 		keys = append(keys, k)
@@ -1584,7 +1615,7 @@ func returnsEmptyListeners(body *ast.BlockStmt) bool {
 // ESLint-plugin placeholder rules run without one — the Node worker's own
 // ESLint validates their options.
 func TestAllRules_DeclaredSchemasCompile(t *testing.T) {
-	for name, ruleImpl := range baseRuleCatalog().AllRules() {
+	for name, ruleImpl := range rules.All().AllRules() {
 		if ruleImpl.IsEslintPluginRule {
 			continue
 		}
@@ -1624,7 +1655,7 @@ func TestAllRules_DeclaredSchemasCompile(t *testing.T) {
 // rule whose logic is meaningless without a TypeChecker, this test forces you
 // to declare the flag.
 func TestAllRules_SilentOnNilTypeCheckerImpliesRequiresTypeInfo(t *testing.T) {
-	catalog := baseRuleCatalog().AllRules()
+	catalog := rules.All().AllRules()
 
 	cases := []struct {
 		ruleKey  string
@@ -1888,7 +1919,7 @@ func TestGapFile_OptionalTypeCheckerRules_DoNotPanic(t *testing.T) {
 // not to test correctness of the report payloads.
 func collectNonTypeAwareRules(t *testing.T) []rule.ConfiguredRule {
 	t.Helper()
-	all := baseRuleCatalog().AllRules()
+	all := rules.All().AllRules()
 	out := make([]rule.ConfiguredRule, 0, len(all))
 	for name, impl := range all {
 		if impl.RequiresTypeInfo {

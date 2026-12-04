@@ -5,7 +5,6 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
-	"github.com/web-infra-dev/rslint/internal/rules"
 )
 
 type configPathSpaceFS struct {
@@ -174,7 +173,7 @@ func TestOwnerIndexFreezesOwnerAndAuthoredBaseTogether(t *testing.T) {
 		configDir,
 		fs,
 		resolver.PathSpaces(),
-		rules.All(),
+		testRuleCatalog(),
 		nil,
 	)
 	if err != nil {

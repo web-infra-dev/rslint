@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
@@ -155,6 +156,22 @@ func resolveTestCaseLanguageOptions(t *testing.T, languageOptions rule.LanguageO
 	return languageOptions
 }
 
+// ruleTesterHost shares parsed base files (bundled lib.*.d.ts and static
+// fixture files) across parallel cases of one RunRuleTester invocation while
+// always parsing the case's overlaid virtual file directly from overlay.
+type ruleTesterHost struct {
+	compiler.CompilerHost
+	overlay *utils.OverlayVFS
+	base    compiler.CompilerHost
+}
+
+func (h *ruleTesterHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
+	if h.base != nil && h.overlay != nil && !h.overlay.HasVirtualFile(opts.FileName) {
+		return h.base.GetSourceFile(opts)
+	}
+	return h.CompilerHost.GetSourceFile(opts)
+}
+
 func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, validTestCases []ValidTestCase, invalidTestCases []InvalidTestCase) {
 	t.Parallel()
 
@@ -167,6 +184,13 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 		t.Fatal("rule test suite must not be empty")
 	}
 
+	var baseHost compiler.CompilerHost
+	if root.FS != nil {
+		if parseCache := utils.NewParseCache(); parseCache != nil {
+			baseHost = utils.WithParseCache(utils.CreateCompilerHost(root.Dir, root.FS), parseCache)
+		}
+	}
+
 	runLinter := func(t *testing.T, code string, rawOptions any, settings map[string]interface{}, languageOptions rule.LanguageOptions, rawGlobals map[string]any, tsconfigPathOverride string, fileName string) []rule.RuleDiagnostic {
 		options := ResolveTestCaseOptions(t, r, rawOptions)
 		globals := resolveTestCaseGlobals(t, rawGlobals)
@@ -177,6 +201,13 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 
 		fs := utils.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, fileName): code})
 		host := utils.CreateCompilerHost(root.Dir, fs)
+		if overlayFS, ok := fs.(*utils.OverlayVFS); ok && baseHost != nil {
+			host = &ruleTesterHost{
+				CompilerHost: host,
+				overlay:      overlayFS,
+				base:         baseHost,
+			}
+		}
 
 		tsconfigPath := tsconfigPath
 		if tsconfigPathOverride != "" {

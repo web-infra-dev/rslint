@@ -12,9 +12,19 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	configLint "github.com/web-infra-dev/rslint/internal/config/lint"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	"github.com/web-infra-dev/rslint/internal/rules"
+	importNamedRule "github.com/web-infra-dev/rslint/internal/plugins/import/rules/named"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	noDebuggerRule "github.com/web-infra-dev/rslint/internal/rules/no_debugger"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
+
+func testRuleCatalog() *rule.Catalog {
+	return rule.NewCatalog(
+		rule.Rule{Name: "no-console", Schema: rule.EmptyArraySchema},
+		noDebuggerRule.NoDebuggerRule,
+		importNamedRule.NamedRule,
+	)
+}
 
 type bindingIndexTestFS struct {
 	vfs.FS
@@ -616,7 +626,7 @@ func TestSourceTargetMappingWindowsDrive(t *testing.T) {
 		ConfigDirectory:                     "C:/Repo",
 		TargetsBySourcePath:                 mapping,
 		SourceMappingsIncludeCanonicalPaths: true,
-		Catalog:                             rules.All(),
+		Catalog:                             testRuleCatalog(),
 		PathSpaces:                          rslintconfig.NewPathSpaceSnapshot(map[string]rslintconfig.RslintConfig{"C:/Repo": cfg}, nil),
 	})
 	for _, path := range []string{"C:/Repo/link.ts", "c:/Repo/link.ts", "C:/Physical/a.ts", "c:/Physical/a.ts"} {

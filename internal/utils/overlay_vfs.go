@@ -33,6 +33,13 @@ func (vfs *OverlayVFS) FileExists(path string) bool {
 	return vfs.fs.FileExists(path)
 }
 
+// HasVirtualFile reports whether path resolves to an overlaid virtual file
+// rather than the underlying filesystem.
+func (vfs *OverlayVFS) HasVirtualFile(path string) bool {
+	_, ok := vfs.virtualFile(path)
+	return ok
+}
+
 func (vfs *OverlayVFS) ReadFile(path string) (contents string, ok bool) {
 	if src, ok := vfs.virtualFile(path); ok {
 		return strings.TrimPrefix(src, BOM), ok

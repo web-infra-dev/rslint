@@ -127,6 +127,41 @@ func TestSourceHasBOMFromOverlay(t *testing.T) {
 	})
 }
 
+func TestOverlayVFSHasVirtualFile(t *testing.T) {
+	t.Parallel()
+
+	const alias = "C:/Link/source.ts"
+	const canonical = "c:/Physical/source.ts"
+	const baseOnly = "c:/Physical/base.ts"
+	base := newMemoryReadFS(map[string]string{
+		baseOnly: "export const base = 1;",
+	})
+	base.realPaths[alias] = "C:/Physical/source.ts"
+
+	overlay, ok := NewOverlayVFS(base, map[string]string{
+		canonical: "export const virtual = 1;",
+	}).(*OverlayVFS)
+	if !ok {
+		t.Fatal("NewOverlayVFS did not return *OverlayVFS")
+	}
+
+	if !overlay.HasVirtualFile(canonical) {
+		t.Errorf("HasVirtualFile(%q) = false, want true", canonical)
+	}
+	if !overlay.HasVirtualFile("C:/Physical/source.ts") {
+		t.Error("HasVirtualFile(alternate drive casing) = false, want true")
+	}
+	if !overlay.HasVirtualFile(alias) {
+		t.Errorf("HasVirtualFile(%q) = false, want true for realpath alias", alias)
+	}
+	if overlay.HasVirtualFile(baseOnly) {
+		t.Errorf("HasVirtualFile(%q) = true, want false for base-only file", baseOnly)
+	}
+	if overlay.HasVirtualFile("c:/Physical/missing.ts") {
+		t.Error("HasVirtualFile(missing) = true, want false")
+	}
+}
+
 func TestRestoreSourceBOM(t *testing.T) {
 	t.Parallel()
 

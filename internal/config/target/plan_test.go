@@ -15,9 +15,16 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
-	"github.com/web-infra-dev/rslint/internal/rules"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
+
+func testRuleCatalog() *rule.Catalog {
+	return rule.NewCatalog(
+		rule.Rule{Name: "no-console", Schema: rule.EmptyArraySchema},
+		rule.Rule{Name: "no-debugger", Schema: rule.EmptyArraySchema},
+	)
+}
 
 type retargetingExplicitOwnerFS struct {
 	vfs.FS
@@ -111,7 +118,7 @@ func TestTargetPlanAppliesExecutionConfigOverFrozenPathSpaces(t *testing.T) {
 		directory,
 		osvfs.FS(),
 		plan.PathSpaces(),
-		rules.All(),
+		testRuleCatalog(),
 		plan.GitPolicy(),
 	)
 	if err != nil {
@@ -333,7 +340,7 @@ func TestTargetResolveSeparatesConfigDirectoryFromScanRoot(t *testing.T) {
 		t.Fatalf("target config directory = %q, want %q", got, configDirectory)
 	}
 	resolvedTarget := plan.Files[0]
-	merged := rslintconfig.NewFileConfigResolverWithFS(entries, configDirectory, osvfs.FS(), rules.All()).
+	merged := rslintconfig.NewFileConfigResolverWithFS(entries, configDirectory, osvfs.FS(), testRuleCatalog()).
 		ConfigForTarget(resolvedTarget.Path, resolvedTarget.CanonicalPath)
 	if merged == nil || merged.Rules["no-debugger"] == nil {
 		t.Fatalf("external target %q did not retain config-relative matching: %#v", resolvedTarget.Path, merged)
@@ -507,7 +514,7 @@ func TestTargetPlanCarriesDiscoveryMatches(t *testing.T) {
 		if match == nil || !match.Selected() || match.GloballyIgnored() {
 			t.Fatalf("%s lost its discovery match", file.Path)
 		}
-		resolver, err := rslintconfig.NewFileConfigResolverWithPathSpaces(configs[file.ConfigDirectory], file.ConfigDirectory, osvfs.FS(), plan.PathSpaces(), rules.All(), plan.GitPolicy())
+		resolver, err := rslintconfig.NewFileConfigResolverWithPathSpaces(configs[file.ConfigDirectory], file.ConfigDirectory, osvfs.FS(), plan.PathSpaces(), testRuleCatalog(), plan.GitPolicy())
 		if err != nil {
 			t.Fatal(err)
 		}

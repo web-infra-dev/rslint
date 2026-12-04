@@ -3346,6 +3346,65 @@ func TestHandleLint_ConfigDiscoveryPreservesExactOverlayTargets(t *testing.T) {
 	}
 }
 
+func TestUnboundMethodAPICapability(t *testing.T) {
+	const fixture = `-- tsconfig.json --
+{"compilerOptions":{"strict":true,"target":"esnext","module":"esnext","moduleResolution":"bundler","lib":["esnext","dom"]},"files":["input.ts","service.ts","ambient.d.ts"]}
+-- service.ts --
+export class Service {
+  method() { return this; }
+  safe(this: void) {}
+  static method() {}
+  bound = () => this;
+}
+export function getService(): Service { return new Service(); }
+-- ambient.d.ts --
+declare const ambient: { method(): void; safe(this: void): void };
+declare const expect: any;
+declare const rs: any;
+-- input.ts --
+import { Service, getService } from './service';
+const service = getService();
+const detached = service.method;
+const external = ambient.method;
+const native = Math.floor;
+const promiseMethod = Promise.all;
+function constrained<T extends Service>(value: T) {
+  const method = value.method;
+}
+function narrowed(value: Service | null) {
+  if (value !== null) {
+    const method = value.method;
+  }
+}
+expect(service.method).toHaveBeenCalled();
+expect(service.method).not.toThrow();
+rs.mocked(service.method);
+const safe = service.safe;
+const bound = service.bound;
+const ambientSafe = ambient.safe;
+const computed = service['method'];
+const staticMethod = Service.method;
+const promise = Promise.resolve(service);
+const thenable = { then(resolve: (value: Service) => void, reject: (error: unknown) => void) { resolve(service); } };
+async function awaited() { const result = await promise; return result; }
+`
+	archive, err := txtarfs.Parse("unbound_method_capabilities.txtar", []byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := tspath.NormalizePath(archive.Materialize(t, ""))
+	response, err := (&Handler{}).HandleLint(api.LintRequest{
+		WorkingDirectory: root, ConfigDirectory: root, Files: []string{tspath.ResolvePath(root, "input.ts")},
+		Config: json.RawMessage(`[{"plugins":["rstest"],"languageOptions":{"parserOptions":{"project":["./tsconfig.json"]}},"rules":{"rstest/unbound-method":"error"}}]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.RuleCount != 1 || len(response.Diagnostics) != 8 {
+		t.Fatalf("API capability: %+v", response)
+	}
+}
+
 func (f apiRequesterFunc) NewRequestOutput(ctx context.Context) (*ipc.RequestOutput, error) {
 	return ipc.NewRequestOutput(ctx), nil
 }
