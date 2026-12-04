@@ -346,7 +346,29 @@ func assertionSignatureReturnMayInferTypeParameters(typeChecker *checker.Checker
 			continue
 		}
 		if utils.IsTypeFlagSet(t, checker.TypeFlagsInstantiable) {
-			return true
+			switch {
+			case utils.IsTypeFlagSet(t, checker.TypeFlagsIndex):
+				push(t.AsIndexType().Target())
+			case utils.IsTypeFlagSet(t, checker.TypeFlagsIndexedAccess):
+				indexed := t.AsIndexedAccessType()
+				push(indexed.ObjectType())
+				push(indexed.IndexType())
+			case utils.IsTypeFlagSet(t, checker.TypeFlagsTemplateLiteral):
+				for _, part := range t.AsTemplateLiteralType().Types() {
+					push(part)
+				}
+			case utils.IsTypeFlagSet(t, checker.TypeFlagsStringMapping):
+				push(t.AsStringMappingType().Target())
+			case utils.IsTypeFlagSet(t, checker.TypeFlagsSubstitution):
+				subst := t.AsSubstitutionType()
+				push(subst.BaseType())
+				push(subst.SubstConstraint())
+			default:
+				// Conservatively fail closed on conditional types or other
+				// instantiable types whose branches may reference typeParams.
+				return true
+			}
+			continue
 		}
 		if alias := checker.Type_alias(t); alias != nil {
 			for _, arg := range alias.TypeArguments() {
@@ -411,33 +433,89 @@ func assertionSignatureReturnMayInferTypeParameters(typeChecker *checker.Checker
 	return false
 }
 
+func assertionSignatureAcceptsCallArity(typeChecker *checker.Checker, call *ast.Node, signature *checker.Signature) bool {
+	if call == nil || signature.HasRestParameter() {
+		return true
+	}
+	var argCount int
+	switch call.Kind {
+	case ast.KindCallExpression, ast.KindNewExpression:
+		if ast.IsNewExpression(call) && call.ArgumentList() == nil {
+			argCount = 0
+		} else {
+			args := call.Arguments()
+			for _, arg := range args {
+				if arg.Kind == ast.KindSpreadElement {
+					return true
+				}
+			}
+			argCount = len(args)
+		}
+	case ast.KindTaggedTemplateExpression:
+		template := call.AsTaggedTemplateExpression().Template
+		argCount = 1
+		if ast.IsTemplateExpression(template) && template.AsTemplateExpression().TemplateSpans != nil {
+			argCount += len(template.AsTemplateExpression().TemplateSpans.Nodes)
+		}
+	default:
+		return true
+	}
+
+	params := checker.Signature_parameters(signature)
+	if argCount > len(params) {
+		return false
+	}
+	minArgs := checker.Checker_getMinArgumentCount(typeChecker, signature)
+	if argCount < minArgs {
+		voidType := typeChecker.GetVoidType()
+		for index := argCount; index < minArgs && index < len(params); index++ {
+			paramType := checker.Checker_getTypeOfSymbol(typeChecker, params[index])
+			// In TypeScript, trailing required parameters whose type accepts `void`
+			// (or an instantiable constituent that may resolve to `void`) may be omitted.
+			if paramType != nil &&
+				!utils.IsTypeFlagSetWithUnion(paramType, checker.TypeFlagsInstantiable) &&
+				!checker.Checker_isTypeAssignableTo(typeChecker, voidType, paramType) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func assertionRelevantCallSignatures(typeChecker *checker.Checker, call *ast.Node, calleeType *checker.Type, kind checker.SignatureKind) []*checker.Signature {
 	signatures := checker.Checker_getSignaturesOfType(typeChecker, calleeType, kind)
 	if len(signatures) <= 1 || call == nil {
 		return signatures
 	}
+	// Match TypeScript's overload resolution order (literal-specialized
+	// signatures are tried before non-specialized ones regardless of declaration order).
+	candidates := checker.Checker_reorderCandidates(typeChecker, signatures, checker.SignatureFlagsNone)
 	resolved := typeChecker.GetResolvedSignature(call)
-	if resolved == nil {
-		return signatures
-	}
-	resolvedIdentity := assertionGetSignatureIdentity(resolved)
-	matchedIndex := -1
-	for index, signature := range signatures {
-		if assertionGetSignatureIdentity(signature) == resolvedIdentity &&
-			(resolved.Declaration() != nil || resolved == signature) {
-			if matchedIndex != -1 {
-				return signatures
+	if resolved != nil {
+		resolvedIdentity := assertionGetSignatureIdentity(resolved)
+		matchedIndex := -1
+		uniqueMatch := true
+		for index, signature := range candidates {
+			if assertionGetSignatureIdentity(signature) == resolvedIdentity &&
+				(resolved.Declaration() != nil || resolved == signature) {
+				if matchedIndex != -1 {
+					uniqueMatch = false
+					break
+				}
+				matchedIndex = index
 			}
-			matchedIndex = index
+		}
+		if uniqueMatch && matchedIndex != -1 {
+			candidates = candidates[:matchedIndex+1]
 		}
 	}
-	if matchedIndex == -1 {
-		return signatures
+	filtered := make([]*checker.Signature, 0, len(candidates))
+	for _, signature := range candidates {
+		if assertionSignatureAcceptsCallArity(typeChecker, call, signature) {
+			filtered = append(filtered, signature)
+		}
 	}
-	// TypeScript selects the first applicable overload in declaration order.
-	// Later overloads cannot preempt the resolved overload if neither it nor
-	// any earlier overload can change inference without a contextual return type.
-	return signatures[:matchedIndex+1]
+	return filtered
 }
 
 func assertionCallCallee(call *ast.Node) (*ast.Node, checker.SignatureKind) {
@@ -501,7 +579,7 @@ func assertionIsGenericCallWithInferredTypeArguments(ctx rule.RuleContext, expre
 	return assertionCallMayInferTypeArguments(ctx, assertionInnermostCall(expression))
 }
 
-func assertionIsGlobalSymbolCall(expression *ast.Node) bool {
+func assertionIsGlobalSymbolCall(ctx rule.RuleContext, expression *ast.Node) bool {
 	expression = ast.SkipParentheses(expression)
 	if !ast.IsCallExpression(expression) {
 		return false
@@ -510,7 +588,85 @@ func assertionIsGlobalSymbolCall(expression *ast.Node) bool {
 	if ast.IsPropertyAccessExpression(callee) && callee.Name().Text() == "for" {
 		callee = ast.SkipParentheses(callee.Expression())
 	}
-	return ast.IsIdentifier(callee) && callee.Text() == "Symbol"
+	if !ast.IsIdentifier(callee) || callee.Text() != "Symbol" {
+		return false
+	}
+	symbol := ctx.TypeChecker.GetSymbolAtLocation(callee)
+	return symbol != nil && utils.IsSymbolFromDefaultLibrary(ctx.Program(), symbol)
+}
+
+func assertionIsValidUniqueSymbolDeclaration(node *ast.Node) bool {
+	semanticNode := assertionWalkUpParentheses(node)
+	parent := semanticNode.Parent
+	if parent == nil {
+		return false
+	}
+	if ast.IsVariableDeclaration(parent) {
+		return parent.Initializer() == semanticNode &&
+			parent.Type() == nil &&
+			ast.IsIdentifier(parent.Name()) &&
+			ast.IsVariableDeclarationList(parent.Parent) &&
+			parent.Parent.Flags&ast.NodeFlagsConst != 0 &&
+			ast.IsVariableStatement(parent.Parent.Parent)
+	}
+	if ast.IsPropertyDeclaration(parent) {
+		const staticReadonly = ast.ModifierFlagsStatic | ast.ModifierFlagsReadonly
+		return parent.Initializer() == semanticNode &&
+			parent.Type() == nil &&
+			parent.ModifierFlags()&staticReadonly == staticReadonly
+	}
+	return false
+}
+
+func assertionPredicateCallCanAffectFlow(node *ast.Node, predicate *checker.TypePredicate) bool {
+	if predicate == nil {
+		return false
+	}
+	semantic := assertionWalkUpParentheses(node)
+	switch predicate.Kind() {
+	case checker.TypePredicateKindAssertsIdentifier, checker.TypePredicateKindAssertsThis:
+		return semantic.Parent != nil && ast.IsExpressionStatement(semantic.Parent)
+	case checker.TypePredicateKindIdentifier, checker.TypePredicateKindThis:
+		for current := semantic; current != nil && current.Parent != nil; {
+			parent := current.Parent
+			switch parent.Kind {
+			case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression:
+				current = parent
+			case ast.KindPrefixUnaryExpression:
+				if parent.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken {
+					return false
+				}
+				current = parent
+			case ast.KindBinaryExpression:
+				binary := parent.AsBinaryExpression()
+				op := binary.OperatorToken.Kind
+				if op != ast.KindAmpersandAmpersandToken && op != ast.KindBarBarToken {
+					return false
+				}
+				if binary.Left == current {
+					return true
+				}
+				current = parent
+			case ast.KindIfStatement, ast.KindWhileStatement, ast.KindDoStatement:
+				return parent.Expression() == current
+			case ast.KindForStatement:
+				return parent.AsForStatement().Condition == current
+			case ast.KindConditionalExpression:
+				return parent.AsConditionalExpression().Condition == current
+			case ast.KindVariableDeclaration:
+				return parent.Initializer() == current && parent.Type() == nil &&
+					ast.IsVariableDeclarationList(parent.Parent) && parent.Parent.Flags&ast.NodeFlagsConst != 0
+			case ast.KindArrowFunction:
+				return parent.Body() == current && parent.Type() == nil
+			case ast.KindReturnStatement:
+				fn := ast.GetContainingFunction(parent)
+				return fn != nil && fn.Type() == nil
+			default:
+				return false
+			}
+		}
+	}
+	return false
 }
 
 func assertionGenericCall(ctx rule.RuleContext, node *ast.Node) *ast.Node {
@@ -703,14 +859,6 @@ func assertionValueMayAffectInference(ctx rule.RuleContext, expression *ast.Node
 		return memberWrites && !explicitLiteral && !utils.IsTypeFlagSet(expressionType, checker.TypeFlagsString) &&
 			(!retainedConst || !checker.Checker_isConstContext(ctx.TypeChecker, expression))
 	case ast.KindCallExpression, ast.KindNewExpression, ast.KindTaggedTemplateExpression:
-		if expression.Kind == ast.KindCallExpression {
-			if resolved := ctx.TypeChecker.GetResolvedSignature(expression); resolved != nil &&
-				ctx.TypeChecker.GetTypePredicateOfSignature(resolved) != nil {
-				// Removing an assertion around a type-predicate or assertion-function
-				// call activates control-flow narrowing or assertion-target checks.
-				return true
-			}
-		}
 		if !memberWrites && checker.Checker_getContextualType(ctx.TypeChecker, expression, checker.ContextFlagsNone) == nil {
 			return false
 		}
@@ -1512,17 +1660,13 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			if !assertionPreservesWidening(ctx.TypeChecker, uncast, cast) {
 				return false
 			}
-			// Unannotated const/readonly initializers calling Symbol()/Symbol.for()
-			// infer a `unique symbol` once the assertion is removed.
-			if utils.IsTypeFlagSet(uncast, checker.TypeFlagsESSymbol) && assertionIsGlobalSymbolCall(expression) {
-				semanticNode := assertionWalkUpParentheses(node)
-				parent := semanticNode.Parent
-				if parent != nil &&
-					((ast.IsVariableDeclaration(parent) && ast.IsVariableDeclarationList(parent.Parent) && parent.Parent.Flags&ast.NodeFlagsConst != 0) ||
-						(ast.IsPropertyDeclaration(parent) && parent.ModifierFlags()&ast.ModifierFlagsReadonly != 0)) &&
-					parent.Initializer() == semanticNode && parent.Type() == nil {
-					return false
-				}
+			// Unannotated const variable statements and static readonly fields
+			// calling global Symbol()/Symbol.for() infer a `unique symbol` once
+			// the assertion is removed.
+			if utils.IsTypeFlagSet(uncast, checker.TypeFlagsESSymbol) &&
+				assertionIsValidUniqueSymbolDeclaration(node) &&
+				assertionIsGlobalSymbolCall(ctx, expression) {
+				return false
 			}
 			if uncast == cast {
 				return true
@@ -1593,14 +1737,20 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			if ast.IsCallExpression(expression) {
 				callee := ast.SkipParentheses(expression.Expression())
 				if ast.IsArrowFunction(callee) || ast.IsFunctionExpression(callee) {
-					functionType := ctx.TypeChecker.GetTypeAtLocation(callee)
-					signatures := utils.GetCallSignatures(ctx.TypeChecker, functionType)
-					if len(signatures) > 0 && len(signatures[0].TypeParameters()) == 0 {
-						returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signatures[0])
+					signature := ctx.TypeChecker.GetResolvedSignature(expression)
+					if signature == nil {
+						if signatures := utils.GetCallSignatures(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(callee)); len(signatures) > 0 {
+							signature = signatures[0]
+						}
+					}
+					if signature != nil {
+						returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)
 						if callee.Type() == nil && utils.IsTypeFlagSet(returnType, checker.TypeFlagsUndefined) {
 							return ctx.TypeChecker.GetVoidType()
 						}
-						return returnType
+						if len(signature.TypeParameters()) == 0 {
+							return returnType
+						}
 					}
 				}
 			}
@@ -1630,6 +1780,12 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			expression := node.Expression()
 			uncastType := getUncastType(node)
 			canRemove := func(originalExpression *ast.Node, originalType *checker.Type, memberWrites bool) bool {
+				if call := ast.SkipParentheses(originalExpression); ast.IsCallExpression(call) {
+					if resolved := ctx.TypeChecker.GetResolvedSignature(call); resolved != nil &&
+						assertionPredicateCallCanAffectFlow(node, ctx.TypeChecker.GetTypePredicateOfSignature(resolved)) {
+						return false
+					}
+				}
 				return !assertionValueMayAffectInference(ctx, originalExpression, false, memberWrites) &&
 					(assertionPreservesWidening(ctx.TypeChecker, originalType, castType) ||
 						checker.Checker_getContextualType(ctx.TypeChecker, node, checker.ContextFlagsNone) != nil)
@@ -1725,15 +1881,13 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 
 			ast.KindNonNullExpression: func(node *ast.Node) {
 				expression := node.Expression()
-				unwrappedExpr := ast.SkipParentheses(expression)
-				semanticNode := assertionWalkUpParentheses(node)
 
 				buildRemoveExclamationFix := func() []rule.RuleFix {
 					return []rule.RuleFix{rule.RuleFixRemoveRange(getTokenRange(expression.End()))}
 				}
 
-				if ast.IsAssignmentExpression(semanticNode.Parent, true) {
-					if semanticNode.Parent.AsBinaryExpression().Left == semanticNode {
+				if ast.IsAssignmentExpression(node.Parent, true) {
+					if node.Parent.AsBinaryExpression().Left == node {
 						ctx.ReportRangeWithDeferredFixes(getTokenRange(node.Pos()).WithEnd(node.End()), buildContextuallyUnnecessaryMessage(), buildRemoveExclamationFix)
 					}
 					// for all other = assignments we ignore non-null checks
@@ -1747,8 +1901,8 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					expressionIdentifierInfo identifierInfo
 					hasIdentifierInfo        bool
 				)
-				if ast.IsIdentifier(unwrappedExpr) {
-					expressionIdentifierInfo, hasIdentifierInfo = getIdentifierInfo(unwrappedExpr)
+				if ast.IsIdentifier(expression) {
+					expressionIdentifierInfo, hasIdentifierInfo = getIdentifierInfo(expression)
 					// The checker assumes an identifier below a non-null expression is
 					// initialized, and flow analysis can only preserve or narrow its
 					// declared constrained type. A declared non-nullish type therefore
@@ -1757,7 +1911,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 						expressionIdentifierInfo.declaration != nil &&
 						expressionIdentifierInfo.constrainedType != nil &&
 						expressionIdentifierInfo.typeFlags&nullableTypeFlags == 0 {
-						if isPossiblyUsedBeforeAssigned(unwrappedExpr, expressionIdentifierInfo.declaration, nil) {
+						if isPossiblyUsedBeforeAssigned(expression, expressionIdentifierInfo.declaration, nil) {
 							return
 						}
 						ctx.ReportRangeWithDeferredFixes(getTokenRange(node.Pos()).WithEnd(node.End()), buildUnnecessaryAssertionMessage(), buildRemoveExclamationFix)
@@ -1771,12 +1925,12 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 				actualTypeIsNullable := utils.IsNullableType(actualType)
 
 				if !constrainedTypeIsNullable && !actualTypeIsNullable {
-					if ast.IsIdentifier(unwrappedExpr) {
+					if ast.IsIdentifier(expression) {
 						declaration := expressionIdentifierInfo.declaration
 						if !hasIdentifierInfo {
-							declaration = utils.GetDeclaration(ctx.TypeChecker, unwrappedExpr)
+							declaration = utils.GetDeclaration(ctx.TypeChecker, expression)
 						}
-						if isPossiblyUsedBeforeAssigned(unwrappedExpr, declaration, constrainedType) {
+						if isPossiblyUsedBeforeAssigned(expression, declaration, constrainedType) {
 							return
 						}
 					}
@@ -1787,7 +1941,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					if constrainedType != actualType {
 						return
 					}
-					contextualType := utils.GetContextualType(ctx.TypeChecker, semanticNode)
+					contextualType := utils.GetContextualType(ctx.TypeChecker, node)
 					if contextualType != nil {
 						tFlags := getUnionTypeFlags(constrainedType)
 						contextualFlags := getUnionTypeFlags(contextualType)

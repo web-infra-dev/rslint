@@ -715,11 +715,15 @@ if (isStr(x) as boolean) {
     x.toFixed();
   }
 }
+const ok = isStr(x) as boolean;
+if (ok) {}
+const chained = (isStr(x) as boolean) && x;
+const predicate = (v: string | number) => isStr(v) as boolean;
 `},
 			{Code: `
 const s = Symbol() as symbol;
 const s2 = Symbol.for('k') as symbol;
-class C { readonly s = Symbol() as symbol; }
+class C { static readonly s = Symbol() as symbol; }
 const arr = [s];
 arr.push(Symbol());
 `},
@@ -733,8 +737,15 @@ export const r = extract(x as Tag<'secret'>);
 				TSConfig: "tsconfig.exactOptionalPropertyTypes.json",
 			},
 			{Code: `((() => {})()) as undefined;`},
-			{Code: `let bar: number; (bar)! + 1;`},
-			{Code: `let x = 1, y = 2; y = (x!);`},
+			{Code: `
+const output = (<T>() => {})() as undefined;
+const proof: undefined = output;
+`},
+			{Code: `
+declare const input: number | null;
+const value: number | null = (input!);
+value.toFixed();
+`},
 			{Code: `function fn<T>(x: T & { a: number }) { const y = x as (T & { a: number }); }`},
 			{Code: `
 declare function consume(value: unknown): void;
@@ -1068,14 +1079,28 @@ export const p = Promise.resolve() as Promise<void>;
 declare function op<T>(x: T): number;
 declare function op<T>(x: T, y: T): T;
 export const n = op('a') as number;
+declare function decode<T>(): T;
+declare function decode(text: string): number;
+export const decoded = decode('42') as number;
+declare function parse<T>(input: string, reviver: (v: unknown) => T): T;
+declare function parse(input: string): string;
+export const parsed = parse('hello') as string;
 `,
 				Output: []string{`
 export const p = Promise.resolve();
 declare function op<T>(x: T): number;
 declare function op<T>(x: T, y: T): T;
 export const n = op('a');
+declare function decode<T>(): T;
+declare function decode(text: string): number;
+export const decoded = decode('42');
+declare function parse<T>(input: string, reviver: (v: unknown) => T): T;
+declare function parse(input: string): string;
+export const parsed = parse('hello');
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 				},
@@ -1087,10 +1112,62 @@ export const evens = numbers.filter(n => n % 2 === 0) as number[];
 declare function g<T>(cb: (x: T) => string): T;
 declare function g(cb: (x: number) => number): number;
 export const v = g(x => x.toFixed()) as number;
+declare function load(key: string, mode: string): string;
+declare function load<T = number>(
+  key: 'id',
+  mode: T extends string ? 'text' : 'num',
+): T;
+export const loaded = load('id', 'num') as string;
+loaded.toUpperCase();
 `,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "contextuallyInferredTypeArguments"},
 					{MessageId: "contextuallyInferredTypeArguments"},
+					{MessageId: "contextuallyInferredTypeArguments"},
+				},
+			},
+			{
+				Code: `
+function outer<O>(obj: O, key: keyof O) {
+  const get = <U>(arg: U): O[keyof O] => obj[key];
+  return get('x') as O[keyof O];
+}
+`,
+				Output: []string{`
+function outer<O>(obj: O, key: keyof O) {
+  const get = <U>(arg: U): O[keyof O] => obj[key];
+  return get('x');
+}
+`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			{
+				Code: `
+function outer<O>(obj: O, key: keyof O) {
+  const get = <U extends keyof O>(arg: U): O[U] => obj[arg];
+  return get(key) as O[typeof key];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyInferredTypeArguments"}},
+			},
+			{
+				Code: `
+declare const payload: unknown;
+declare function isNumber(value: unknown): value is number;
+declare function recordFlag(flag: boolean): void;
+recordFlag(isNumber(payload) as boolean);
+const ok: boolean = isNumber(payload) as boolean;
+`,
+				Output: []string{`
+declare const payload: unknown;
+declare function isNumber(value: unknown): value is number;
+declare function recordFlag(flag: boolean): void;
+recordFlag(isNumber(payload));
+const ok: boolean = isNumber(payload);
+`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
 				},
 			},
 			{
@@ -1117,12 +1194,15 @@ export const b = ((<T = unknown>(): Map<string, T> => new Map())()) as Map<strin
 				Code: `
 export const d = (<T>(x: T): T => x)<string>('hello') as string;
 export const e = ((<T>(x: T): T => x)<string>('hello')) as string;
+export const v = (<T>() => {})() as void;
 `,
 				Output: []string{`
 export const d = (<T>(x: T): T => x)<string>('hello');
 export const e = ((<T>(x: T): T => x)<string>('hello'));
+export const v = (<T>() => {})();
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 				},
@@ -1136,6 +1216,13 @@ declare function takeSymbol(s: symbol): void;
 takeSymbol(Symbol() as symbol);
 const arr = [Symbol() as symbol];
 const obj = { s: Symbol() as symbol };
+export class Keys {
+  readonly key = Symbol() as symbol;
+}
+export function fromFactory(Symbol: () => symbol) {
+  const key = Symbol() as symbol;
+  return key;
+}
 `,
 				Output: []string{`
 const s: symbol = Symbol();
@@ -1145,8 +1232,17 @@ declare function takeSymbol(s: symbol): void;
 takeSymbol(Symbol());
 const arr = [Symbol()];
 const obj = { s: Symbol() };
+export class Keys {
+  readonly key = Symbol();
+}
+export function fromFactory(Symbol: () => symbol) {
+  const key = Symbol();
+  return key;
+}
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
@@ -1157,24 +1253,14 @@ const obj = { s: Symbol() };
 			},
 			{
 				Code: `
-let y: number | undefined;
-(y!) = 0;
-declare const x: number | null;
-const z: number | null = (x!);
 declare const value: 'a';
 function f(parameter: string = (value as string)): void {}
 `,
 				Output: []string{`
-let y: number | undefined;
-(y) = 0;
-declare const x: number | null;
-const z: number | null = (x);
 declare const value: 'a';
 function f(parameter: string = (value)): void {}
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "contextuallyUnnecessary"},
-					{MessageId: "contextuallyUnnecessary"},
 					{MessageId: "contextuallyUnnecessary"},
 				},
 			},
