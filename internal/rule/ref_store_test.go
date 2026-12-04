@@ -47,9 +47,16 @@ func newCheckedRefStore(t *testing.T, source string) (*ast.SourceFile, *RefStore
 
 func newCheckedRefStoreWithFile(t *testing.T, fileName string, source string, tsconfig string) (*ast.SourceFile, *RefStore, func()) {
 	t.Helper()
+	return newCheckedRefStoreWithFiles(t, fileName, map[string]string{fileName: source}, tsconfig)
+}
+
+func newCheckedRefStoreWithFiles(t *testing.T, targetFile string, files map[string]string, tsconfig string) (*ast.SourceFile, *RefStore, func()) {
+	t.Helper()
 	rootDir := fixtures.GetRootDir()
-	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
-	overlay := map[string]string{filePath: source}
+	overlay := make(map[string]string, len(files)+1)
+	for name, content := range files {
+		overlay[tspath.ResolvePath(rootDir.Dir, name)] = content
+	}
 	tsconfigName := "tsconfig.json"
 	if tsconfig != "" {
 		tsconfigName = "tsconfig.ref-store-test.json"
@@ -61,6 +68,7 @@ func newCheckedRefStoreWithFile(t *testing.T, fileName string, source string, ts
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
+	filePath := tspath.ResolvePath(rootDir.Dir, targetFile)
 	sourceFile := program.GetSourceFile(filePath)
 	if sourceFile == nil {
 		t.Fatalf("GetSourceFile(%q) = nil", filePath)
@@ -1966,4 +1974,81 @@ type Alias = Map<string, string>;
 	if got := refs.References(topSym); !slices.Equal(got, want) {
 		t.Fatalf("References(top-level Map) = %v, want %v", got, want)
 	}
+}
+
+func TestRefStoreCheckerFallbackFindsNearerCrossFileNamespaceMember(t *testing.T) {
+	tsconfig := `{
+  "compilerOptions": {
+    "target": "esnext",
+    "moduleDetection": "legacy",
+    "lib": ["esnext"],
+    "types": []
+  },
+  "files": ["other.d.ts", "input.ts"]
+}`
+	otherDTS := `declare namespace Options {
+  const Flag: boolean;
+}`
+
+	t.Run("dotted namespace barrier does not skip merged enclosing namespace", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStoreWithFiles(t, "input.ts", map[string]string{
+			"other.d.ts": otherDTS,
+			"input.ts": `
+namespace Flag.Detail {
+  export const other = 0;
+}
+
+namespace Options {
+  while (Flag) {}
+}`,
+		}, tsconfig)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "Flag")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of Flag, got %d", len(occurrences))
+		}
+		flagUse := occurrences[1]
+		target := refs.Resolve(flagUse)
+		if target == nil {
+			t.Fatal("Resolve(Flag) = nil, want Options.Flag from other.d.ts")
+		}
+		if utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(Flag) = %v, want cross-file Options.Flag", target)
+		}
+		if got := refs.References(target); !slices.Equal(got, []*ast.Node{flagUse}) {
+			t.Fatalf("References(Options.Flag) = %v, want [%v]", got, flagUse)
+		}
+	})
+
+	t.Run("parameter barrier still finds merged enclosing namespace member", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStoreWithFiles(t, "input.ts", map[string]string{
+			"other.d.ts": otherDTS,
+			"input.ts": `
+namespace Options {
+  function f(x = Flag) {
+    function Flag() {}
+    return x;
+  }
+}`,
+		}, tsconfig)
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "Flag")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of Flag, got %d", len(occurrences))
+		}
+		paramRef, bodyDecl := occurrences[0], occurrences[1]
+		bodySym := bodyDecl.Parent.Symbol()
+		target := refs.Resolve(paramRef)
+		if target == nil || target == bodySym || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(param Flag) = %v, want cross-file Options.Flag rather than body function %v", target, bodySym)
+		}
+		if got := refs.References(bodySym); len(got) != 0 {
+			t.Fatalf("References(body function) = %v, want none", got)
+		}
+		if got := refs.References(target); !slices.Equal(got, []*ast.Node{paramRef}) {
+			t.Fatalf("References(Options.Flag) = %v, want [%v]", got, paramRef)
+		}
+	})
 }

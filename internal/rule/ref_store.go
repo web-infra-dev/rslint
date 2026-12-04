@@ -127,9 +127,9 @@ func (s *RefStore) resolvePending(name string) {
 	delete(s.candidates, name)
 	for _, id := range pending {
 		meaning := referenceMeaning(id)
-		target, resumeAt, skippedBarrier := s.binderReferenceSymbolWithResume(id, meaning)
+		target, skippedBarrier := s.binderReferenceSymbol(id, meaning)
 		if target == nil {
-			target = s.checkerReferenceSymbol(id, meaning, resumeAt, skippedBarrier)
+			target = s.checkerReferenceSymbol(id, meaning, skippedBarrier)
 		} else {
 			target = s.mergedSymbol(target, meaning)
 		}
@@ -245,11 +245,11 @@ func (s *RefStore) ResolveTypeOrNamespace(node *ast.Node) *ast.Symbol {
 }
 
 func (s *RefStore) resolveReference(node *ast.Node, meaning ast.SymbolFlags) *ast.Symbol {
-	sym, resumeAt, skippedBarrier := s.binderReferenceSymbolWithResume(node, meaning)
+	sym, skippedBarrier := s.binderReferenceSymbol(node, meaning)
 	if sym != nil {
 		return sym
 	}
-	return s.checkerReferenceSymbol(node, meaning, resumeAt, skippedBarrier)
+	return s.checkerReferenceSymbol(node, meaning, skippedBarrier)
 }
 
 // ResolveInFile returns the symbol a reference-position identifier resolves to
@@ -266,7 +266,8 @@ func (s *RefStore) ResolveInFile(node *ast.Node) *ast.Symbol {
 	if s == nil || !scope.IsReferenceIdentifier(node) {
 		return nil
 	}
-	return s.binderReferenceSymbol(node, referenceMeaning(node))
+	sym, _ := s.binderReferenceSymbol(node, referenceMeaning(node))
+	return sym
 }
 
 // ResolveInFileWithMeaning is ResolveInFile with an explicit declaration-space
@@ -278,7 +279,8 @@ func (s *RefStore) ResolveInFileWithMeaning(node *ast.Node, meaning ast.SymbolFl
 	if s == nil || !scope.IsReferenceIdentifier(node) {
 		return nil
 	}
-	return s.binderReferenceSymbol(node, meaning)
+	sym, _ := s.binderReferenceSymbol(node, meaning)
+	return sym
 }
 
 // HasImplicitWrapperBinding reports whether the resolved file wrapper supplies
@@ -295,7 +297,7 @@ func (s *RefStore) IsDefinedInFile(node *ast.Node) bool {
 	if s == nil || !scope.IsReferenceIdentifier(node) {
 		return false
 	}
-	if s.binderReferenceSymbol(node, referenceMeaning(node)) != nil {
+	if sym, _ := s.binderReferenceSymbol(node, referenceMeaning(node)); sym != nil {
 		return true
 	}
 	return s.HasImplicitWrapperBinding(node.Text())
@@ -316,14 +318,17 @@ func (s *RefStore) IsNameDefinedInFileWithMeaning(location *ast.Node, name strin
 	if s == nil || location == nil || name == "" {
 		return false
 	}
-	if s.resolveName(location, name, meaning) != nil {
+	if sym, _ := s.resolveName(location, name, meaning); sym != nil {
 		return true
 	}
 	return meaning&ast.SymbolFlagsValue != 0 && s.HasImplicitWrapperBinding(name)
 }
 
 // resolveName runs the binder scope walk for name at location and reconciles
-// its departures from the scopes the source text actually spells.
+// its departures from the scopes the source text actually spells. It also
+// reports whether the walk stepped over any in-file scoping barrier so callers
+// that fall back to the TypeChecker can replay those barriers from the
+// original reference instead of bypassing nearer cross-file scopes.
 //
 // The first is a JavaScript scoping rule NameResolver deliberately leaves out:
 // a parameter initializer cannot see a declaration made in the function body.
@@ -341,35 +346,23 @@ func (s *RefStore) IsNameDefinedInFileWithMeaning(location *ast.Node, name strin
 // class's own decorators. Every skip resumes the walk from the scope that held
 // the rejected binding, so an outer declaration of the same name is still
 // found.
-func (s *RefStore) resolveName(location *ast.Node, name string, meaning ast.SymbolFlags) *ast.Symbol {
-	sym, _, _ := s.resolveNameWithResume(location, name, meaning)
-	return sym
-}
-
-// resolveNameWithResume runs the binder scope walk for name at location and
-// also reports whether any barrier was stepped over along with the outer AST
-// location where resolution resumed (nil when the skipped binding sat at file
-// scope). Callers that fall back to the TypeChecker start from resumeAt so the
-// checker never re-selects a local binding the binder walk bypassed.
-func (s *RefStore) resolveNameWithResume(location *ast.Node, name string, meaning ast.SymbolFlags) (symbol *ast.Symbol, resumeAt *ast.Node, skippedBarrier bool) {
-	resumeAt = location
+func (s *RefStore) resolveName(location *ast.Node, name string, meaning ast.SymbolFlags) (symbol *ast.Symbol, skippedBarrier bool) {
 	for location != nil {
 		result := s.resolver.Resolve(location, name, meaning, nil, true /*isUse*/, false /*excludeGlobals*/)
 		if result == nil {
-			return nil, resumeAt, skippedBarrier
+			return nil, skippedBarrier
 		}
 		if replacement, next, skipped := s.stepPastBarrier(location, name, meaning, result); skipped {
 			if replacement != nil {
-				return replacement, resumeAt, true
+				return replacement, true
 			}
 			location = next
-			resumeAt = next
 			skippedBarrier = true
 			continue
 		}
-		return result, resumeAt, skippedBarrier
+		return result, skippedBarrier
 	}
-	return nil, resumeAt, skippedBarrier
+	return nil, skippedBarrier
 }
 
 // stepPastBarrier reports whether result is a binding the binder/checker scope
@@ -496,7 +489,7 @@ func classExpressionNameInOwnDecorator(location *ast.Node, result *ast.Symbol) *
 // when no enclosing scope table claims it — leaving that symbol in place rather
 // than guessing where the walk should resume.
 func jsdocOnlyScope(symbol *ast.Symbol, name string, sf *ast.SourceFile) *ast.Node {
-	if !symbolDeclaredOnlyInFile(symbol, sf) || hasAuthoredDeclaration(symbol) {
+	if len(symbol.Declarations) == 0 || hasAuthoredDeclaration(symbol) || !symbolDeclaredOnlyInFile(symbol, sf) {
 		return nil
 	}
 	for node := symbol.Declarations[0].Parent; node != nil; node = node.Parent {
@@ -578,9 +571,15 @@ func bodyOnlyParameterBarrier(location *ast.Node, result *ast.Symbol) *ast.Node 
 // same name, a type parameter, a merged outer declaration — stays visible from
 // the parameter list.
 func declaredOnlyWithin(symbol *ast.Symbol, body *ast.Node) bool {
-	bodyFile := ast.GetSourceFileOfNode(body)
+	var bodyFile *ast.SourceFile
 	for _, decl := range symbol.Declarations {
-		if ast.GetSourceFileOfNode(decl) != bodyFile || decl.Pos() < body.Pos() || decl.End() > body.End() {
+		if decl.Pos() < body.Pos() || decl.End() > body.End() {
+			return false
+		}
+		if bodyFile == nil {
+			bodyFile = ast.GetSourceFileOfNode(body)
+		}
+		if ast.GetSourceFileOfNode(decl) != bodyFile {
 			return false
 		}
 	}
@@ -628,13 +627,13 @@ func (s *RefStore) IsGlobalNameReference(location *ast.Node, name string, meanin
 	if s.hasAuthoredImportBinding(name) {
 		return false
 	}
-	resolved := s.resolveName(location, name, meaning)
+	resolved, _ := s.resolveName(location, name, meaning)
 	// A local export specifier declares its own alias at the same identifier
 	// location that references the local target. That alias is not an authored
 	// lexical definition which can shadow an environment global; continue past
 	// it with the same guard used by ordinary RefStore reference resolution.
 	if location.Kind == ast.KindIdentifier && location.Text() == name && isLocalExportTarget(location) {
-		resolved = s.binderReferenceSymbol(location, meaning)
+		resolved, _ = s.binderReferenceSymbol(location, meaning)
 	}
 	if hasAuthoredDeclaration(resolved) {
 		return false
@@ -730,22 +729,17 @@ func (s *RefStore) HasNonGlobalProgramScope() bool {
 // export's own alias in the namespace's Exports table. If no local declaration
 // matches the requested meaning, NameResolver can otherwise return the alias
 // being declared instead of continuing to an outer lexical declaration.
-func (s *RefStore) binderReferenceSymbol(node *ast.Node, meaning ast.SymbolFlags) *ast.Symbol {
-	target, _, _ := s.binderReferenceSymbolWithResume(node, meaning)
-	return target
-}
-
-func (s *RefStore) binderReferenceSymbolWithResume(node *ast.Node, meaning ast.SymbolFlags) (symbol *ast.Symbol, resumeAt *ast.Node, skippedBarrier bool) {
-	target, resumeAt, skippedBarrier := s.resolveNameWithResume(node, node.Text(), meaning)
+func (s *RefStore) binderReferenceSymbol(node *ast.Node, meaning ast.SymbolFlags) (*ast.Symbol, bool) {
+	target, skippedBarrier := s.resolveName(node, node.Text(), meaning)
 	if !isOwnExportAlias(node, target) {
-		return target, resumeAt, skippedBarrier
+		return target, skippedBarrier
 	}
 	outer := outerExportScopeLocation(node)
 	if outer == nil {
-		return nil, nil, false
+		return nil, false
 	}
-	target, resumeAt, _ = s.resolveNameWithResume(outer, node.Text(), meaning)
-	return target, resumeAt, true
+	target, _ = s.resolveName(outer, node.Text(), meaning)
+	return target, true
 }
 
 // checkerReferenceSymbol resolves a reference the binder-only scope walk
@@ -754,8 +748,8 @@ func (s *RefStore) binderReferenceSymbolWithResume(node *ast.Node, meaning ast.S
 //
 // When the binder walk stepped past an in-file scoping barrier (such as a
 // body-only declaration seen from a parameter initializer), the checker lookup
-// must resume at resumeAt with the same barrier skips so it does not re-select
-// the rejected local symbol.
+// replays those barriers starting from node so it can still find nearer
+// cross-file merged scopes without re-selecting the rejected local symbol.
 //
 // Export specifiers are also different: GetSymbolAtLocation returns the export
 // alias symbol rather than the local binding, and
@@ -764,15 +758,9 @@ func (s *RefStore) binderReferenceSymbolWithResume(node *ast.Node, meaning ast.S
 // value-only binding could win that broad lookup even when an outer/global
 // type binding is the actual target. ResolveName applies meaning during the
 // scope walk, preserving both declaration-space selection and shadowing.
-func (s *RefStore) checkerReferenceSymbol(node *ast.Node, meaning ast.SymbolFlags, resumeAt *ast.Node, skippedBarrier bool) *ast.Symbol {
+func (s *RefStore) checkerReferenceSymbol(node *ast.Node, meaning ast.SymbolFlags, skippedBarrier bool) *ast.Symbol {
 	if s.tc == nil {
 		return nil
-	}
-	if skippedBarrier {
-		if node.Flags&ast.NodeFlagsInWithStatement != 0 {
-			return nil
-		}
-		return s.resolveCheckerName(resumeAt, node.Text(), meaning)
 	}
 	if node.Parent != nil && node.Parent.Kind == ast.KindExportSpecifier {
 		target := s.resolveCheckerName(node, node.Text(), meaning)
@@ -784,6 +772,12 @@ func (s *RefStore) checkerReferenceSymbol(node *ast.Node, meaning ast.SymbolFlag
 			return nil
 		}
 		return s.resolveCheckerName(outer, node.Text(), meaning)
+	}
+	if skippedBarrier {
+		if node.Flags&ast.NodeFlagsInWithStatement != 0 {
+			return nil
+		}
+		return s.resolveCheckerName(node, node.Text(), meaning)
 	}
 	return utils.GetReferenceSymbol(node, s.tc)
 }
