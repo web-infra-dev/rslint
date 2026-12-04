@@ -8,8 +8,10 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestResolveTestCaseFileName(t *testing.T) {
@@ -83,7 +85,9 @@ func TestRunRuleTesterParseCacheIsolation(t *testing.T) {
 		mu                  sync.Mutex
 		libPtrs             = map[*ast.SourceFile]struct{}{}
 		staticFixturePtrs   = map[*ast.SourceFile]struct{}{}
-		legacyModulePtrs    = map[*ast.SourceFile]struct{}{}
+		forcedModulePtrs    = map[*ast.SourceFile]struct{}{}
+		staticModuleFlags   = map[bool]struct{}{}
+		forcedModuleFlags   = map[bool]struct{}{}
 		overlaySaw          = map[string]string{}
 		nonOverlayBaseLenOk = true
 	)
@@ -104,10 +108,13 @@ func TestRunRuleTesterParseCacheIsolation(t *testing.T) {
 					if len(baseFile.Text()) != 0 {
 						nonOverlayBaseLenOk = false
 					}
-					if ctx.SourceFile.Text() == "const legacy = 5;" {
-						legacyModulePtrs[baseFile] = struct{}{}
+					isExternal := ast.IsExternalModule(baseFile)
+					if ctx.SourceFile.Text() == "const forced = 5;" {
+						forcedModulePtrs[baseFile] = struct{}{}
+						forcedModuleFlags[isExternal] = struct{}{}
 					} else {
 						staticFixturePtrs[baseFile] = struct{}{}
+						staticModuleFlags[isExternal] = struct{}{}
 					}
 				}
 			}
@@ -132,9 +139,17 @@ func TestRunRuleTesterParseCacheIsolation(t *testing.T) {
 		},
 	}
 
+	baseRoot := fixtures.GetRootDir()
+	root := Root{
+		Dir: baseRoot.Dir,
+		FS: utils.NewOverlayVFS(baseRoot.FS, map[string]string{
+			tspath.ResolvePath(baseRoot.Dir, "tsconfig.force-module.json"): `{"extends":"./tsconfig.json","compilerOptions":{"moduleDetection":"force"}}`,
+		}),
+	}
+
 	t.Run("shared-base-and-isolated-overlays", func(t *testing.T) {
 		RunRuleTester(
-			fixtures.GetRootDir(),
+			root,
 			"tsconfig.json",
 			t,
 			&probe,
@@ -146,8 +161,8 @@ func TestRunRuleTesterParseCacheIsolation(t *testing.T) {
 				{Code: "const gamma = 3;"},
 				// Different TSConfig override sharing the same ExternalModuleIndicatorOptions.
 				{Code: "const delta = 4;", TSConfig: "tsconfig.unstrict.json"},
-				// Different ExternalModuleIndicatorOptions (legacy moduleDetection) must not reuse forced-module ASTs.
-				{Code: "const legacy = 5;", TSConfig: "tsconfig.allow-js-legacy-module-detection.json"},
+				// Different ExternalModuleIndicatorOptions (moduleDetection: force) must not reuse auto-mode ASTs.
+				{Code: "const forced = 5;", TSConfig: "tsconfig.force-module.json"},
 			},
 			[]InvalidTestCase{
 				// Multi-pass autofix on the same explicit filename must re-parse each fixed revision.
@@ -178,8 +193,19 @@ func TestRunRuleTesterParseCacheIsolation(t *testing.T) {
 				t.Errorf("expected static fixture /file.ts to be shared across non-overlaid cases, saw %d distinct instances", len(staticFixturePtrs))
 			}
 		}
-		if len(legacyModulePtrs) != 1 {
-			t.Errorf("expected legacy moduleDetection case to observe /file.ts, saw %d instances", len(legacyModulePtrs))
+		if len(forcedModulePtrs) != 1 {
+			t.Errorf("expected forced moduleDetection case to observe /file.ts, saw %d instances", len(forcedModulePtrs))
+		}
+		for ptr := range forcedModulePtrs {
+			if _, reused := staticFixturePtrs[ptr]; reused {
+				t.Error("forced moduleDetection case reused /file.ts AST parsed under default moduleDetection")
+			}
+		}
+		if _, hasFalse := staticModuleFlags[false]; !hasFalse || len(staticModuleFlags) != 1 {
+			t.Errorf("expected default/unstrict /file.ts to have IsExternalModule=false, got %v", staticModuleFlags)
+		}
+		if _, hasTrue := forcedModuleFlags[true]; !hasTrue || len(forcedModuleFlags) != 1 {
+			t.Errorf("expected forced-module /file.ts to have IsExternalModule=true, got %v", forcedModuleFlags)
 		}
 		if !nonOverlayBaseLenOk {
 			t.Error("non-overlaid case observed modified /file.ts content from another case's overlay")
@@ -196,17 +222,17 @@ func TestRunRuleTesterParseCacheIsolation(t *testing.T) {
 			}
 		}
 		sawDelta := false
-		sawLegacy := false
+		sawForced := false
 		for _, text := range overlaySaw {
 			if text == "const delta = 4;" {
 				sawDelta = true
 			}
-			if text == "const legacy = 5;" {
-				sawLegacy = true
+			if text == "const forced = 5;" {
+				sawForced = true
 			}
 		}
-		if !sawDelta || !sawLegacy {
-			t.Errorf("expected TSConfig override cases to execute (delta=%v, legacy=%v)", sawDelta, sawLegacy)
+		if !sawDelta || !sawForced {
+			t.Errorf("expected TSConfig override cases to execute (delta=%v, forced=%v)", sawDelta, sawForced)
 		}
 	})
 }

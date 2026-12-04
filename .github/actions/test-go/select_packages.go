@@ -253,8 +253,8 @@ func selectPackages(changed []string, metadata io.Reader) ([]string, error) {
 //   - "core": non-rule packages, no-test packages, and any package whose
 //     production or test dependency graph pulls in >= registryDepThreshold
 //     other rule packages (keeping whole-registry compiles pinned to one shard)
-//   - "rules-<i>/<n>": balanced shard i (1-based) of n covering all remaining
-//     isolated rule test packages
+//   - "rules" or "rules-<i>/<n>": balanced shard i (1-based) of n covering all
+//     remaining isolated rule test packages ("rules" is shorthand for 1/1)
 func selectShard(spec string, metadata io.Reader) ([]string, error) {
 	suite, err := parseSuiteMetadata(metadata)
 	if err != nil {
@@ -330,9 +330,12 @@ func isIsolatedRulePackage(suite *suiteMetadata, info *packageInfo) bool {
 }
 
 func parseRuleShardSpec(spec string) (int, int, error) {
+	if spec == "rules" {
+		return 1, 1, nil
+	}
 	rest, ok := strings.CutPrefix(spec, "rules-")
 	if !ok {
-		return 0, 0, fmt.Errorf("invalid shard spec %q: expected all, core, or rules-<i>/<n>", spec)
+		return 0, 0, fmt.Errorf("invalid shard spec %q: expected all, core, rules, or rules-<i>/<n>", spec)
 	}
 	indexText, totalText, ok := strings.Cut(rest, "/")
 	if !ok || indexText == "" || totalText == "" {

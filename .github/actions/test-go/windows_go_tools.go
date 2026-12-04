@@ -85,10 +85,10 @@ type schedulerStats struct {
 	LinkWaitMs             int64 `json:"link_wait_ms"`
 	OversizedWaitMs        int64 `json:"oversized_wait_ms"`
 	TestWaitMs             int64 `json:"test_wait_ms"`
-	PeakUsedPhysMiB        int64 `json:"peak_used_phys_mib"`
-	MinAvailPhysMiB        int64 `json:"min_avail_phys_mib"`
-	PeakUsedPageFileMiB    int64 `json:"peak_used_pagefile_mib"`
-	MemorySamples          int   `json:"memory_samples"`
+	PeakUsedPhysMiB        int64 `json:"oversized_peak_used_phys_mib,omitempty"`
+	MinAvailPhysMiB        int64 `json:"oversized_min_avail_phys_mib,omitempty"`
+	PeakUsedPageFileMiB    int64 `json:"oversized_peak_used_pagefile_mib,omitempty"`
+	MemorySamples          int   `json:"oversized_memory_samples,omitempty"`
 }
 
 type leaseEntry struct {
@@ -470,6 +470,12 @@ func (s *scheduler) drainLocked() {
 	// head-of-line blocked behind an oversized linker waiting for active work.
 	for len(s.normalQueue) > 0 && s.used+s.normalQueue[0].reservedMiB <= s.budgetMiB {
 		s.grantLocked(popQueue(&s.normalQueue))
+	}
+	// If a non-oversized linker at the front of normalQueue is waiting for
+	// active work to free enough budget, hold new tests so they cannot keep
+	// consuming freed slots and starve that linker.
+	if len(s.normalQueue) > 0 {
+		return
 	}
 	// An oversized linker (estimate > budget) must run alone. While one is
 	// queued, pause new test executions so active work drains to zero without

@@ -99,7 +99,7 @@ runs:
             matrix='[{"runner":"rspack-ubuntu-22.04-large","shard":"all"},{"runner":"rspack-windows-2022-large","shard":"all"},{"runner":"rspack-darwin-15.6.1-medium","shard":"all"}]'
             ;;
           full)
-            matrix='[{"runner":"rspack-ubuntu-22.04-large","shard":"all"},{"runner":"rspack-windows-2022-large","shard":"core"},{"runner":"rspack-windows-2022-large","shard":"rules-1/1"},{"runner":"rspack-darwin-15.6.1-medium","shard":"core"},{"runner":"rspack-darwin-15.6.1-medium","shard":"rules-1/2"},{"runner":"rspack-darwin-15.6.1-medium","shard":"rules-2/2"}]'
+            matrix='[{"runner":"rspack-ubuntu-22.04-large","shard":"all"},{"runner":"rspack-windows-2022-large","shard":"core"},{"runner":"rspack-windows-2022-large","shard":"rules"},{"runner":"rspack-darwin-15.6.1-medium","shard":"core"},{"runner":"rspack-darwin-15.6.1-medium","shard":"rules-1/2"},{"runner":"rspack-darwin-15.6.1-medium","shard":"rules-2/2"}]'
             ;;
           *)
             echo "Unexpected Go test mode: $mode" >&2
