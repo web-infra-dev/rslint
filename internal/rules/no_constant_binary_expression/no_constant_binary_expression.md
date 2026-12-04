@@ -31,7 +31,29 @@ if (x === null) {
 }
 ```
 
+## Options
+
+- `checkRelationalComparisons` (default `false`): also report relational comparisons (`<`, `<=`, `>`, `>=`) where both sides are literal values.
+
+Examples of **incorrect** code with `{ "checkRelationalComparisons": true }`:
+
+```javascript
+const value1 = 1 < 2;
+
+const value2 = "a" >= "b";
+
+const hasStreak = profile.streak ?? 0 > 1;
+```
+
+Examples of **correct** code with `{ "checkRelationalComparisons": true }`:
+
+```javascript
+const value1 = 1 < x;
+
+const hasStreak = (profile.streak ?? 0) > 1;
+```
+
 ## Original Documentation
 
 - [ESLint: no-constant-binary-expression](https://eslint.org/docs/latest/rules/no-constant-binary-expression)
-- [Source code](https://github.com/eslint/eslint/blob/v9.39.1/lib/rules/no-constant-binary-expression.js)
+- [Source code](https://github.com/eslint/eslint/blob/v10.8.1/lib/rules/no-constant-binary-expression.js)

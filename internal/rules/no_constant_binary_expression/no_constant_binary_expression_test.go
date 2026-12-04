@@ -129,128 +129,128 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `"ab" && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 5},
 				},
 			},
 			{
 				Code: `[] && greeting`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 			{
 				Code: `true && hello`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 5},
 				},
 			},
 			{
 				Code: `'' && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 			{
 				Code: `100 && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `/[a-z]/ && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 8},
 				},
 			},
 			{
 				Code: `Boolean([]) && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 12},
 				},
 			},
 			{
 				Code: `({}) && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `(() => {}) && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 10},
 				},
 			},
 			{
 				Code: `new Foo() && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
 				},
 			},
 			{
 				Code: `undefined && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
 				},
 			},
 			// Negation of constant
 			{
 				Code: `!true && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 6},
 				},
 			},
 			{
 				Code: `!undefined && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
 				},
 			},
 			{
 				Code: `![] && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 4},
 				},
 			},
 			// void is always constant
 			{
 				Code: `void 0 && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 7},
 				},
 			},
 			// typeof in boolean position is always constant (non-empty string)
 			{
 				Code: `typeof foo && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
 				},
 			},
 			// Constant binary expressions (e.g. 1+2) are constant
 			{
 				Code: `(1 + 2) && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 7},
 				},
 			},
 			// Assignment with constant right side
 			{
 				Code: `(x = true) && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 10},
 				},
 			},
 			// null is constant
 			{
 				Code: `null && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 5},
 				},
 			},
 			// Class expression is constant
 			{
 				Code: `(class {}) && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 10},
 				},
 			},
 
@@ -260,31 +260,31 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `[] || greeting`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `||` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 			{
 				Code: `true || hello`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `||` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 5},
 				},
 			},
 			{
 				Code: `0 || foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `||` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 2},
 				},
 			},
 			{
 				Code: `'' || foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `||` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 			{
 				Code: `!true || bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `||` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 6},
 				},
 			},
 
@@ -294,64 +294,64 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `({}) ?? foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `1 ?? foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 2},
 				},
 			},
 			{
 				Code: `null ?? foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 5},
 				},
 			},
 			{
 				Code: `undefined ?? foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
 				},
 			},
 			// Comparison operators always produce non-nullish boolean
 			{
 				Code: `(x > 0) ?? fallback`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 7},
 				},
 			},
 			{
 				Code: `(x === y) ?? fallback`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 9},
 				},
 			},
 			// Unary expressions always have constant nullishness
 			{
 				Code: `!foo ?? bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 5},
 				},
 			},
 			{
 				Code: `typeof foo ?? bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
 				},
 			},
 			// String(), Number() always return non-nullish
 			{
 				Code: `String(x) ?? foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
 				},
 			},
 			{
 				Code: `Number(x) ?? foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
 				},
 			},
 
@@ -361,68 +361,68 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `[] == true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `==`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 			{
 				Code: `true == []`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the left-hand side of the `==`.", Line: 1, Column: 9, EndLine: 1, EndColumn: 11},
 				},
 			},
 			{
 				Code: `({}) == true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `==`.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `({}) == null`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `==`.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `({}) == undefined`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `==`.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `undefined == true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the left-hand side of the `==`.", Line: 1, Column: 14, EndLine: 1, EndColumn: 18},
 				},
 			},
 			{
 				Code: `true == true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the left-hand side of the `==`.", Line: 1, Column: 9, EndLine: 1, EndColumn: 13},
 				},
 			},
 			// String/numeric comparisons with booleans
 			{
 				Code: `"" == true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `==`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 			{
 				Code: `"hello" == false`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `==`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 8},
 				},
 			},
 			{
 				Code: `0 == true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `==`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 2},
 				},
 			},
 			{
 				Code: `1 == false`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `==`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 2},
 				},
 			},
 
@@ -432,13 +432,13 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `({}) != true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `!=`.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `[] != null`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `!=`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 
@@ -448,49 +448,49 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `true === true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the left-hand side of the `===`.", Line: 1, Column: 10, EndLine: 1, EndColumn: 14},
 				},
 			},
 			{
 				Code: `[] === null`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `===`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 			{
 				Code: `null === null`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the left-hand side of the `===`.", Line: 1, Column: 10, EndLine: 1, EndColumn: 14},
 				},
 			},
 			{
 				Code: `({}) === undefined`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `===`.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `({}) === null`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `===`.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `true === false`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the left-hand side of the `===`.", Line: 1, Column: 10, EndLine: 1, EndColumn: 15},
 				},
 			},
 			{
 				Code: `"" === true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `===`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 			{
 				Code: `42 === true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `===`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 
@@ -500,13 +500,13 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `[] !== null`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `!==`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 			{
 				Code: `({}) !== undefined`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `!==`.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 
@@ -516,13 +516,13 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `[a] == [a]`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "bothAlwaysNew", Line: 1, Column: 1},
+					{MessageId: "bothAlwaysNew", Message: "Unexpected comparison of two newly constructed objects. These two values can never be equal.", Line: 1, Column: 1, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `({}) == []`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "bothAlwaysNew", Line: 1, Column: 1},
+					{MessageId: "bothAlwaysNew", Message: "Unexpected comparison of two newly constructed objects. These two values can never be equal.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 
@@ -532,49 +532,49 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `[] === []`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "alwaysNew", Line: 1, Column: 1},
+					{MessageId: "alwaysNew", Message: "Unexpected comparison to newly constructed object. These two values can never be equal.", Line: 1, Column: 1, EndLine: 1, EndColumn: 3},
 				},
 			},
 			{
 				Code: `({}) === ({})`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "alwaysNew", Line: 1, Column: 1},
+					{MessageId: "alwaysNew", Message: "Unexpected comparison to newly constructed object. These two values can never be equal.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `x === {}`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "alwaysNew", Line: 1, Column: 1},
+					{MessageId: "alwaysNew", Message: "Unexpected comparison to newly constructed object. These two values can never be equal.", Line: 1, Column: 7, EndLine: 1, EndColumn: 9},
 				},
 			},
 			{
 				Code: `x === []`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "alwaysNew", Line: 1, Column: 1},
+					{MessageId: "alwaysNew", Message: "Unexpected comparison to newly constructed object. These two values can never be equal.", Line: 1, Column: 7, EndLine: 1, EndColumn: 9},
 				},
 			},
 			{
 				Code: `x === (() => {})`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "alwaysNew", Line: 1, Column: 1},
+					{MessageId: "alwaysNew", Message: "Unexpected comparison to newly constructed object. These two values can never be equal.", Line: 1, Column: 8, EndLine: 1, EndColumn: 16},
 				},
 			},
 			{
 				Code: `x === /[a-z]/`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "alwaysNew", Line: 1, Column: 1},
+					{MessageId: "alwaysNew", Message: "Unexpected comparison to newly constructed object. These two values can never be equal.", Line: 1, Column: 7, EndLine: 1, EndColumn: 14},
 				},
 			},
 			{
 				Code: `({}) === x`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "alwaysNew", Line: 1, Column: 1},
+					{MessageId: "alwaysNew", Message: "Unexpected comparison to newly constructed object. These two values can never be equal.", Line: 1, Column: 2, EndLine: 1, EndColumn: 4},
 				},
 			},
 			{
 				Code: `/[a-z]/ === x`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "alwaysNew", Line: 1, Column: 1},
+					{MessageId: "alwaysNew", Message: "Unexpected comparison to newly constructed object. These two values can never be equal.", Line: 1, Column: 1, EndLine: 1, EndColumn: 8},
 				},
 			},
 
@@ -584,13 +584,13 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `Boolean(true) && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 14},
 				},
 			},
 			{
 				Code: `Boolean(false) || foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `||` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 15},
 				},
 			},
 
@@ -600,13 +600,13 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `(!true) && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 7},
 				},
 			},
 			{
 				Code: `(null) ?? bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 6},
 				},
 			},
 
@@ -617,21 +617,21 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `typeof x === true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `===`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 9},
 				},
 			},
 			// void 0 is undefined, comparing with undefined is constant
 			{
 				Code: `void 0 == undefined`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the left-hand side of the `==`.", Line: 1, Column: 11, EndLine: 1, EndColumn: 20},
 				},
 			},
 			// void produces undefined (always nullish), constant for ??
 			{
 				Code: `void 0 ?? bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 7},
 				},
 			},
 
@@ -641,13 +641,13 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `(x ||= 1) && foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 9},
 				},
 			},
 			{
 				Code: `(x &&= 0) || bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `||` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 9},
 				},
 			},
 
@@ -657,7 +657,7 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `(1, 2) && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 6},
 				},
 			},
 
@@ -667,7 +667,7 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `(x = []) && bar`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant truthiness on the left-hand side of a `&&` expression.", Line: 1, Column: 2, EndLine: 1, EndColumn: 8},
 				},
 			},
 
@@ -677,7 +677,7 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `x === (true ? [] : {})`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "alwaysNew", Line: 1, Column: 1},
+					{MessageId: "alwaysNew", Message: "Unexpected comparison to newly constructed object. These two values can never be equal.", Line: 1, Column: 8, EndLine: 1, EndColumn: 22},
 				},
 			},
 
@@ -687,7 +687,7 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `Boolean(x) ?? foo`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantShortCircuit", Line: 1, Column: 1},
+					{MessageId: "constantShortCircuit", Message: "Unexpected constant nullishness on the left-hand side of a `??` expression.", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
 				},
 			},
 
@@ -697,7 +697,7 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `!true == 42`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the left-hand side of the `==`.", Line: 1, Column: 10, EndLine: 1, EndColumn: 12},
 				},
 			},
 
@@ -707,7 +707,7 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `[1, 2] == true`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "constantBinaryOperand", Line: 1, Column: 1},
+					{MessageId: "constantBinaryOperand", Message: "Unexpected constant binary expression. Compares constantly with the right-hand side of the `==`.", Line: 1, Column: 1, EndLine: 1, EndColumn: 7},
 				},
 			},
 
@@ -717,10 +717,9 @@ func TestNoConstantBinaryExpressionRule(t *testing.T) {
 			{
 				Code: `(class {}) === x`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "alwaysNew", Line: 1, Column: 1},
+					{MessageId: "alwaysNew", Message: "Unexpected comparison to newly constructed object. These two values can never be equal.", Line: 1, Column: 2, EndLine: 1, EndColumn: 10},
 				},
 			},
 		},
 	)
 }
-
