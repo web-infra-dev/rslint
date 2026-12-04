@@ -18,9 +18,11 @@ import (
 type fixDirectiveGuard struct {
 	source   *ast.SourceFile
 	comments func() []*ast.CommentRange
-	// coveredLines memoizes typeScriptCovers for runs of blank or // lines.
-	coveredLines map[int]bool
-	lineStarts   []core.TextPos
+	// Cache the most recent search as a half-open line range, including
+	// one-line searches that stop immediately at code or a directive.
+	coveredStart, coveredEnd int
+	covered                  bool
+	lineStarts               []core.TextPos
 	// 0 until checked, then 1 if the file can contain a TypeScript directive
 	// and -1 otherwise.
 	typeScriptDirectiveText int8
@@ -180,8 +182,8 @@ func (g *fixDirectiveGuard) editsTypeScriptTarget(fixes []rule.RuleFix) bool {
 }
 
 func (g *fixDirectiveGuard) typeScriptCovers(line int) bool {
-	if covered, ok := g.coveredLines[line]; ok {
-		return covered
+	if g.coveredStart <= line && line < g.coveredEnd {
+		return g.covered
 	}
 	covered := false
 	previous := line - 1
@@ -193,20 +195,16 @@ func (g *fixDirectiveGuard) typeScriptCovers(line int) bool {
 		if !g.blankOrCommentLine(previous) {
 			break
 		}
-		// A skipped line continues the same search.
-		if known, ok := g.coveredLines[previous]; ok {
-			covered = known
+		// A skipped line continues the same search. Reuse the whole range.
+		if g.coveredStart <= previous && previous < g.coveredEnd {
+			covered = g.covered
+			previous = g.coveredStart - 1
 			break
 		}
 	}
-	if previous < line-1 {
-		if g.coveredLines == nil {
-			g.coveredLines = make(map[int]bool)
-		}
-		for skipped := max(previous+1, 0); skipped <= line; skipped++ {
-			g.coveredLines[skipped] = covered
-		}
-	}
+	g.coveredStart = max(previous+1, 0)
+	g.coveredEnd = line + 1
+	g.covered = covered
 	return covered
 }
 
@@ -251,6 +249,11 @@ func (g *fixDirectiveGuard) typeScriptDirectiveOnLine(line int) bool {
 	i := sort.Search(len(directives), func(i int) bool { return directives[i].Loc.End() >= start })
 	if i < len(directives) && directives[i].Loc.End() < end {
 		return true
+	}
+	// A TypeScript 6 directive ends in a line comment or a closing block
+	// comment. A directive name in a string alone needs no comment scan.
+	if !strings.Contains(lineText, "//") && !strings.Contains(lineText, "*/") {
+		return false
 	}
 	comments := g.comments()
 	for j := sort.Search(len(comments), func(j int) bool { return comments[j].End() >= start }); j < len(comments) && comments[j].End() < end; j++ {

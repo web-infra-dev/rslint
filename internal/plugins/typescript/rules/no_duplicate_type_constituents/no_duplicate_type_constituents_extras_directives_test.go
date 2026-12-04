@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_explicit_any"
@@ -141,6 +142,21 @@ func TestNoDuplicateTypeConstituentsCommentFastPath(t *testing.T) {
 	}}
 	if !guard.safe(body, members[0].End(), []rule.RuleFix{rule.RuleFixRemoveRange(body)}) {
 		t.Fatal("comment-free fix should remain available")
+	}
+	for _, directive := range []string{"@ts-expect-error", "@ts-ignore"} {
+		t.Run(directive, func(t *testing.T) {
+			code := "export const label = '" + directive + "';\nexport type T = string | string;\n// ordinary note\ntype Entry = number;"
+			source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/file.ts", Path: "/file.ts"}, code, core.ScriptKindTS)
+			members := source.Statements.Nodes[1].AsTypeAliasDeclaration().Type.AsUnionTypeNode().Types.Nodes
+			body := utils.TrimNodeTextRange(source, members[1])
+			guard := fixDirectiveGuard{source: source, comments: func() []*ast.CommentRange {
+				t.Fatal("a directive name in a string scanned comments from the whole file")
+				return nil
+			}}
+			if !guard.safe(body, members[0].End(), []rule.RuleFix{rule.RuleFixRemoveRange(body)}) {
+				t.Fatal("a directive name in a string prevented a safe fix")
+			}
+		})
 	}
 	// Markers in a string trigger inspection but are not themselves directives.
 	code = "type T = {x: '/* global\\nmissing */'} | {x: '/* global\\nmissing */'};"
@@ -284,8 +300,81 @@ func TestNoDuplicateTypeConstituentsDirectiveSearchIsLocal(t *testing.T) {
 		if !guard.safe(body, members[0].End(), []rule.RuleFix{rule.RuleFixRemoveRange(body)}) {
 			t.Fatal("unrelated directives prevented a safe fix")
 		}
-		if guard.coveredLines != nil {
-			t.Fatal("a one-line search should not allocate a memo")
+	}
+}
+
+func TestNoDuplicateTypeConstituentsDirectiveSearchCache(t *testing.T) {
+	for _, test := range []struct {
+		name, code string
+		covered    bool
+	}{
+		{"string", "const label = '// @ts-expect-error';\ntype T = string | string;", false},
+		{"line directive", "//\u00a0@ts-expect-error\ntype T = string | string;", true},
+		{"block directive", "/*\n *\u00a0@ts-ignore */\ntype T = string | string;", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/file.ts", Path: "/file.ts"}, test.code, core.ScriptKindTS)
+			comments := rule.NewCommentStore(source)
+			reads := 0
+			guard := fixDirectiveGuard{source: source, lineStarts: scanner.GetECMALineStarts(source), comments: func() []*ast.CommentRange {
+				reads++
+				return comments.All()
+			}}
+			for range 100 {
+				if got := guard.typeScriptCovers(len(guard.lineStarts) - 1); got != test.covered {
+					t.Fatalf("directive coverage = %t, want %t", got, test.covered)
+				}
+			}
+			if reads != 1 {
+				t.Fatalf("repeated queries read comments %d times, want once", reads)
+			}
+		})
+	}
+	t.Run("long comment run", func(t *testing.T) {
+		code := "const start = 42;\n" + strings.Repeat("// documentation\n", 2000) + "type T = string | string;"
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/file.ts", Path: "/file.ts"}, code, core.ScriptKindTS)
+		lineStarts := scanner.GetECMALineStarts(source)
+		allocations := testing.AllocsPerRun(10, func() {
+			guard := fixDirectiveGuard{source: source, lineStarts: lineStarts, comments: func() []*ast.CommentRange {
+				t.Fatal("ordinary comments triggered a directive scan")
+				return nil
+			}}
+			if guard.typeScriptCovers(len(lineStarts) - 1) {
+				t.Fatal("ordinary comments covered the duplicate")
+			}
+		})
+		if allocations != 0 {
+			t.Fatalf("caching a comment run allocated %g times, want zero", allocations)
+		}
+	})
+}
+
+func TestNoDuplicateTypeConstituentsDirectiveSearchOrder(t *testing.T) {
+	lines := []string{
+		"// ordinary", "", "// @ts-expect-error", "", "// skipped",
+		"const bad: number = 'x';", "", "// ordinary", "type T = string | string;",
+		"/*", " *\u00a0@ts-ignore */", "", "// skipped", "type Next = string | string;",
+		"//// @ts-expect-error", "//\ufeff@ts-ignore", "type Last = string | string;", "",
+	}
+	// A directive covers the blank/comment run and the first code line after
+	// it, but neither its own line nor any line after that code line.
+	covered := map[int]bool{3: true, 4: true, 5: true, 11: true, 12: true, 13: true, 15: true, 16: true}
+	for _, newline := range []string{"\n", "\r\n", "\u2028", "\u2029"} {
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/file.ts", Path: "/file.ts"}, strings.Join(lines, newline), core.ScriptKindTS)
+		comments := rule.NewCommentStore(source)
+		guard := fixDirectiveGuard{source: source, comments: comments.All, lineStarts: scanner.GetECMALineStarts(source)}
+		if len(guard.lineStarts) != len(lines) {
+			t.Fatalf("expected %d lines, got %d", len(lines), len(guard.lineStarts))
+		}
+		for first := range lines {
+			for second := range lines {
+				// Exercise repeated, increasing, decreasing and disjoint queries.
+				for _, line := range []int{first, second, first, len(lines) - 1, 0, second} {
+					if got := guard.typeScriptCovers(line); got != covered[line] {
+						t.Fatalf("newline %q, queries %d/%d, line %d: coverage = %t, want %t", newline, first, second, line, got, covered[line])
+					}
+				}
+			}
 		}
 	}
 }
@@ -344,6 +433,29 @@ func BenchmarkNoDuplicateTypeConstituentsDirectiveTargets(b *testing.B) {
 			fmt.Fprintf(&code, "// @ts-expect-error\nconst bad%d: number = 'x';\n", i)
 		}
 		benchmarkDirectivePass(b, code.String(), 1)
+	})
+	b.Run("directive_name_in_string", func(b *testing.B) {
+		var code strings.Builder
+		code.WriteString("export const label = '@ts-expect-error';\nexport type T = string | string;\n")
+		for i := range 4000 {
+			fmt.Fprintf(&code, "// ordinary note\ntype Entry%d = {id: number; label: string};\n", i)
+		}
+		benchmarkDirectivePass(b, code.String(), 1)
+	})
+	b.Run("documentation_run", func(b *testing.B) {
+		code := "const start = 42;\n" + strings.Repeat("// documentation\n", 2000) + "type T = string | string;\n// @ts-expect-error\nconst bad: number = 'x';"
+		benchmarkDirectivePass(b, code, 1)
+	})
+	b.Run("long_previous_line", func(b *testing.B) {
+		var code strings.Builder
+		code.WriteString("const label = '")
+		code.WriteString(strings.Repeat("x", 64*1024))
+		code.WriteString("';\n")
+		for i := range 1000 {
+			fmt.Fprintf(&code, "type T%d = string | string; ", i)
+		}
+		code.WriteString("\n// @ts-expect-error\nconst bad: number = 'x';")
+		benchmarkDirectivePass(b, code.String(), 1000)
 	})
 }
 
