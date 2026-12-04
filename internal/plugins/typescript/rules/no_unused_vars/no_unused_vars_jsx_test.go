@@ -283,45 +283,70 @@ console.log(render);`,
 				},
 			},
 		},
-		// react-jsx + moduleDetection: "legacy": removing the sole import would
-		// turn the file into a script and drop TypeScript's implicit
-		// `jsx-runtime` import, so `--fix` withholds the deletion as a suggestion.
+		// react-jsx + moduleDetection: "legacy": removing the sole import is known
+		// from tsconfig to turn the file into a script and drop TypeScript's
+		// implicit `jsx-runtime` import, so both `--fix` and quick-fix suggestion
+		// are withheld.
 		{
 			Code:     "import React from 'react';\nconsole.log(<div />);\n",
 			Tsx:      true,
 			TSConfig: reactJSXLegacyModuleConfig,
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
 			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 8},
+			},
+		},
+		// Default options (`enableAutofixRemoval.imports: false`) on a sole
+		// type-only import under `jsx: "react-jsx"` + `moduleDetection: "legacy"`:
+		// omit the editor quick-fix suggestion that would break `_jsx`.
+		{
+			Code:     "import type { Widget } from './types.js';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: reactJSXLegacyModuleConfig,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 15},
+			},
+		},
+		// Default options with two unused imports under `moduleDetection: "legacy"`:
+		// deleting either import on its own still leaves the other as a module
+		// marker, so individual suggestions remain available.
+		{
+			Code:     "import React from 'react';\nimport type { Widget } from './types.js';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: reactJSXLegacyModuleConfig,
+			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unusedVar", Line: 1, Column: 8,
 					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
 						MessageId: "removeUnusedImportDeclaration",
-						Output:    "console.log(<div />);\n",
+						Output:    "import type { Widget } from './types.js';\nconsole.log(<div />);\n",
+					}},
+				},
+				{
+					MessageId: "unusedVar", Line: 2, Column: 15,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "import React from 'react';\nconsole.log(<div />);\n",
 					}},
 				},
 			},
 		},
 		// react + moduleDetection: "auto" + `@jsxRuntime automatic`: JSX tags do
-		// not force module-ness under `jsx: "react"`, so `--fix` withholds
-		// deleting the sole import.
+		// not force module-ness under `jsx: "react"`, so both `--fix` and the
+		// whole-declaration suggestion are withheld for the sole import.
 		{
 			Code:     "/** @jsxRuntime automatic */\nimport React from 'react';\nconsole.log(<div />);\n",
 			Tsx:      true,
 			TSConfig: "tsconfig.react.json",
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
 			Errors: []rule_tester.InvalidTestCaseError{
-				{
-					MessageId: "unusedVar", Line: 2, Column: 8,
-					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
-						MessageId: "removeUnusedImportDeclaration",
-						Output:    "/** @jsxRuntime automatic */\nconsole.log(<div />);\n",
-					}},
-				},
+				{MessageId: "unusedVar", Line: 2, Column: 8},
 			},
 		},
 		// Multiple unused imports under `moduleDetection: "legacy"`: autofix
 		// deletes earlier imports and withholds only the final one that keeps
-		// the file a module.
+		// the file a module (its individual suggestion on pass 1 still leaves
+		// `React` in place).
 		{
 			Code:     "import React from 'react';\nimport Foo from './foo';\nconsole.log(<div />);\n",
 			Tsx:      true,
@@ -341,7 +366,7 @@ console.log(render);`,
 		},
 		// Combined default + named unused bindings in the sole import under
 		// `moduleDetection: "legacy"`: autofix removes the earlier binding and
-		// withholds the last binding that would delete the whole declaration.
+		// withholds the last binding (and its whole-declaration suggestion).
 		{
 			Code:     "import React, { unused } from 'react';\nconsole.log(<div />);\n",
 			Tsx:      true,
@@ -350,13 +375,7 @@ console.log(render);`,
 			Output:   []string{"import  { unused } from 'react';\nconsole.log(<div />);\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unusedVar", Line: 1, Column: 8},
-				{
-					MessageId: "unusedVar", Line: 1, Column: 17,
-					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
-						MessageId: "removeUnusedImportDeclaration",
-						Output:    "console.log(<div />);\n",
-					}},
-				},
+				{MessageId: "unusedVar", Line: 1, Column: 17},
 			},
 		},
 		// Under `moduleDetection: "legacy"`, when another side-effect import
@@ -369,6 +388,19 @@ console.log(render);`,
 			Output:   []string{"import './side-effect';\nconsole.log(<div />);\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unusedVar", Line: 1, Column: 8},
+			},
+		},
+		// Under `moduleDetection: "legacy"`, an empty named import
+		// (`import {} from './setup.js'`) has zero bindings and always survives
+		// as a module marker, so `--fix` safely removes the unused import.
+		{
+			Code:     "import type { Widget } from './types.js';\nimport {} from './setup.js';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: reactJSXLegacyModuleConfig,
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"import {} from './setup.js';\nconsole.log(<div />);\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 15},
 			},
 		},
 		// Under default `moduleDetection: "auto"` + `jsx: "react-jsx"`, JSX tags

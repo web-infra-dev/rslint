@@ -682,6 +682,7 @@ type importRemovals struct {
 	namedCounts          map[*ast.Node]int
 	moduleImportsChecked bool
 	moduleImports        []*ast.Node
+	moduleJSXConfigured  bool
 }
 
 func (r *importRemovals) add(binding *ast.Node) {
@@ -734,18 +735,35 @@ func (r *importRemovals) removesNamedBindings(namedBindings *ast.Node, self *ast
 	return removed == len(namedBindings.Elements())
 }
 
+// importDeclarationHasBindings reports whether an `ImportDeclaration` introduces
+// at least one binding that `no-unused-vars` could remove. Side-effect imports
+// (`import './a'`) and empty named imports (`import {} from './a'`,
+// `import type {} from './a'`) have no bindings and always survive as module
+// markers.
+func importDeclarationHasBindings(stmt *ast.Node) bool {
+	clause := stmt.AsImportDeclaration().ImportClause
+	if clause == nil {
+		return false
+	}
+	if clause.Name() != nil {
+		return true
+	}
+	namedBindings := clause.AsImportClause().NamedBindings
+	if namedBindings == nil {
+		return false
+	}
+	return namedBindings.Kind == ast.KindNamespaceImport || len(namedBindings.Elements()) > 0
+}
+
 func (r *importRemovals) removesDeclaration(stmt *ast.Node) bool {
 	if stmt.Kind == ast.KindImportEqualsDeclaration {
 		_, ok := r.bindings[stmt]
 		return ok
 	}
-	if stmt.Kind != ast.KindImportDeclaration {
+	if stmt.Kind != ast.KindImportDeclaration || !importDeclarationHasBindings(stmt) {
 		return false
 	}
 	clause := stmt.AsImportDeclaration().ImportClause
-	if clause == nil {
-		return false
-	}
 	if clause.Name() != nil {
 		if _, ok := r.bindings[clause]; !ok {
 			return false
@@ -762,26 +780,30 @@ func (r *importRemovals) removesDeclaration(stmt *ast.Node) bool {
 	return r.namedCounts[namedBindings] == len(namedBindings.Elements())
 }
 
-// breaksAutomaticJSXModule reports whether deleting `removingDecl` would strip
-// the file's last external-module marker under an automatic JSX runtime where
-// JSX tags alone do not force module-ness (for example `moduleDetection:
-// "legacy"` with `jsx: "react-jsx"`, or `moduleDetection: "auto"` with
-// `jsx: "react"` and `/** @jsxRuntime automatic */`). In those cases
-// TypeScript still emits `_jsx(...)` without the implicit runtime import, so
-// `--fix` withholds the deletion instead of breaking runtime code.
-func (r *importRemovals) breaksAutomaticJSXModule(ctx rule.RuleContext, removingDecl *ast.Node) bool {
+func (r *importRemovals) moduleImportsForAutomaticJSX(ctx rule.RuleContext) ([]*ast.Node, bool) {
+	if !r.moduleImportsChecked {
+		r.moduleImportsChecked = true
+		r.moduleImports, r.moduleJSXConfigured = automaticJSXModuleImports(ctx)
+	}
+	return r.moduleImports, r.moduleJSXConfigured
+}
+
+// breaksAutomaticJSXModuleBatch reports whether deleting `removingDecl`
+// alongside all earlier scheduled removals would strip the file's last
+// external-module marker under an automatic JSX runtime where JSX tags alone do
+// not force module-ness (for example `moduleDetection: "legacy"` with
+// `jsx: "react-jsx"`, or `moduleDetection: "auto"` with `jsx: "react"` and
+// `/** @jsxRuntime automatic */`).
+func (r *importRemovals) breaksAutomaticJSXModuleBatch(ctx rule.RuleContext, removingDecl *ast.Node) bool {
 	file := ctx.SourceFile
 	if file == nil || removingDecl == nil || removingDecl.Parent != file.AsNode() {
 		return false
 	}
-	if !r.moduleImportsChecked {
-		r.moduleImportsChecked = true
-		r.moduleImports = automaticJSXModuleImports(ctx)
-	}
-	if len(r.moduleImports) == 0 {
+	imports, _ := r.moduleImportsForAutomaticJSX(ctx)
+	if len(imports) == 0 {
 		return false
 	}
-	for _, stmt := range r.moduleImports {
+	for _, stmt := range imports {
 		if stmt == removingDecl {
 			continue
 		}
@@ -792,32 +814,45 @@ func (r *importRemovals) breaksAutomaticJSXModule(ctx rule.RuleContext, removing
 	return true
 }
 
-func automaticJSXModuleImports(ctx rule.RuleContext) []*ast.Node {
+// breaksAutomaticJSXModuleEdit reports whether deleting `removingDecl` by
+// itself (as a single editor suggestion) is known from `tsconfig.json` to strip
+// the file's sole external-module marker under automatic JSX.
+func (r *importRemovals) breaksAutomaticJSXModuleEdit(ctx rule.RuleContext, removingDecl *ast.Node) bool {
+	file := ctx.SourceFile
+	if file == nil || removingDecl == nil || removingDecl.Parent != file.AsNode() {
+		return false
+	}
+	imports, configured := r.moduleImportsForAutomaticJSX(ctx)
+	return configured && len(imports) == 1 && imports[0] == removingDecl
+}
+
+func automaticJSXModuleImports(ctx rule.RuleContext) ([]*ast.Node, bool) {
 	file := ctx.SourceFile
 	if file == nil || file.IsDeclarationFile || file.LanguageVariant != core.LanguageVariantJSX ||
 		file.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
-		return nil
+		return nil, false
 	}
-	if !scopeanalysis.JSXRuntimeFor(ctx).Automatic {
-		return nil
+	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	if !jsx.Automatic {
+		return nil, false
 	}
 	emi := file.ParseOptions().ExternalModuleIndicatorOptions
 	if emi.Force || emi.JSX {
-		return nil
+		return nil, false
 	}
 	if fileContainsImportMeta(file) || file.Statements == nil {
-		return nil
+		return nil, false
 	}
 	var imports []*ast.Node
 	for _, stmt := range file.Statements.Nodes {
 		if ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) ||
 			ast.IsExportAssignment(stmt) ||
 			ast.IsExportDeclaration(stmt) {
-			return nil
+			return nil, false
 		}
 		if ast.IsImportDeclaration(stmt) {
-			if stmt.AsImportDeclaration().ImportClause == nil {
-				return nil
+			if !importDeclarationHasBindings(stmt) {
+				return nil, false
 			}
 			imports = append(imports, stmt)
 			continue
@@ -827,7 +862,7 @@ func automaticJSXModuleImports(ctx rule.RuleContext) []*ast.Node {
 			imports = append(imports, stmt)
 		}
 	}
-	return imports
+	return imports, jsx.Configured
 }
 
 func fileContainsImportMeta(file *ast.SourceFile) bool {
@@ -1049,8 +1084,11 @@ func reportUnusedImport(
 			if !mayBeJSXFactory && !jsdocRefs.Has(bindingID) {
 				removals.add(binding)
 			}
-			fixes, suggestionMessage, _ := getImportRemoveFix(ctx, binding, removals)
-			if len(fixes) == 0 {
+			fixes, suggestionMessage, removedDecl := getImportRemoveFix(ctx, binding, removals)
+			if len(fixes) == 0 || (removedDecl != nil && removals.breaksAutomaticJSXModuleEdit(ctx, removedDecl)) {
+				if removedDecl != nil {
+					removals.remove(binding)
+				}
 				return nil
 			}
 			return []rule.RuleSuggestion{{
@@ -1062,10 +1100,11 @@ func reportUnusedImport(
 	}
 
 	var (
-		computed   bool
-		withheld   bool
-		fixes      []rule.RuleFix
-		suggestMsg rule.RuleMessage
+		computed        bool
+		withheld        bool
+		suppressSuggest bool
+		fixes           []rule.RuleFix
+		suggestMsg      rule.RuleMessage
 	)
 	compute := func() {
 		if computed {
@@ -1098,9 +1137,12 @@ func reportUnusedImport(
 		}
 		var removedDecl *ast.Node
 		fixes, suggestMsg, removedDecl = getImportRemoveFix(ctx, binding, removals)
+		if removedDecl != nil && removals.breaksAutomaticJSXModuleEdit(ctx, removedDecl) {
+			suppressSuggest = true
+		}
 		if !withheld && len(fixes) > 0 &&
 			(directives.overlapsRange(file, fixes[0].Range) ||
-				(removedDecl != nil && removals.breaksAutomaticJSXModule(ctx, removedDecl))) {
+				(removedDecl != nil && removals.breaksAutomaticJSXModuleBatch(ctx, removedDecl))) {
 			withheld = true
 			removals.remove(binding)
 		}
@@ -1118,7 +1160,7 @@ func reportUnusedImport(
 		},
 		func() []rule.RuleSuggestion {
 			compute()
-			if !withheld || len(fixes) == 0 {
+			if !withheld || suppressSuggest || len(fixes) == 0 {
 				return nil
 			}
 			return []rule.RuleSuggestion{{
