@@ -31,6 +31,15 @@ var bundledPluginByDeclarationName = func() map[string]bundledPluginDeclaration 
 	return byName
 }()
 
+// BundledPluginNamespaces returns the rule namespaces declared by bundled plugins.
+func BundledPluginNamespaces() []string {
+	namespaces := make([]string, len(bundledPluginDeclarations))
+	for i, plugin := range bundledPluginDeclarations {
+		namespaces[i] = plugin.ruleNamespace
+	}
+	return namespaces
+}
+
 // NormalizePluginName converts a plugin declaration name to its rule prefix form.
 // Unknown declaration names are returned unchanged.
 func NormalizePluginName(pluginName string) string {

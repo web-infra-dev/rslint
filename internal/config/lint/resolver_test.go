@@ -18,12 +18,19 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+func testRuleCatalog() *rule.Catalog {
+	return rule.NewCatalog(
+		rule.Rule{Name: "no-console", Schema: rule.EmptyArraySchema},
+		rule.Rule{Name: "no-debugger", Schema: rule.EmptyArraySchema},
+		rule.Rule{Name: "@typescript-eslint/require-await", RequiresTypeInfo: true, Schema: rule.EmptyArraySchema},
+	)
+}
+
 func newBaseResolver(options ResolverOptions) *Resolver {
-	options.Catalog = rules.All()
+	options.Catalog = testRuleCatalog()
 	configs := options.ConfigsByOwner
 	if configs == nil {
 		configs = map[string]config.RslintConfig{
@@ -49,7 +56,7 @@ func TestResolverRequiresPathSpaceSnapshot(t *testing.T) {
 			t.Fatal("expected nil path-space snapshot to panic")
 		}
 	}()
-	NewResolver(ResolverOptions{Catalog: rules.All()})
+	NewResolver(ResolverOptions{Catalog: testRuleCatalog()})
 }
 
 func TestResolverUsesOnlyBoundTargetOwnership(t *testing.T) {
@@ -456,7 +463,7 @@ func TestResolverRuleOverridePreservesProjectOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries = append(entries, *entry)
-	entries, optionsErrors := config.ValidateRuleOptions(entries, rules.All())
+	entries, optionsErrors := config.ValidateRuleOptions(entries, testRuleCatalog())
 	if len(optionsErrors) != 0 {
 		t.Fatal(optionsErrors)
 	}
@@ -700,7 +707,7 @@ func configuredRuleNameSet(configuredRules []rule.ConfiguredRule) map[string]boo
 }
 
 func TestResolverResolveProjectPoliciesCountsPluginTargets(t *testing.T) {
-	catalog, _ := rules.All().ForESLintPlugins([]config.EslintPluginEntry{
+	catalog, _ := testRuleCatalog().ForESLintPlugins([]config.EslintPluginEntry{
 		{Prefix: "external", RuleNames: []string{"check"}},
 	})
 	entries := config.RslintConfig{

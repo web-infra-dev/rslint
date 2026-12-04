@@ -659,6 +659,7 @@ treegrid
 trimpath
 trippable
 trunc
+tsast
 tsconfiga
 tses
 tseslint

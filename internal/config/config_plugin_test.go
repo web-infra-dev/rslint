@@ -4,8 +4,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 // TestEslintPluginDeclNameAliases_PinnedForJSGuard pins the set of
@@ -60,34 +58,6 @@ func TestNormalizePluginName(t *testing.T) {
 		result := NormalizePluginName(tt.input)
 		if result != tt.expected {
 			t.Errorf("NormalizePluginName(%q) = %q, expected %q", tt.input, result, tt.expected)
-		}
-	}
-}
-
-func TestBundledPluginDeclarationsCoverCatalogNamespaces(t *testing.T) {
-	namespaces := make(map[string]bool, len(bundledPluginDeclarations))
-	for _, plugin := range bundledPluginDeclarations {
-		namespaces[plugin.ruleNamespace] = false
-	}
-	hasCoreRule := false
-	for ruleName := range baseRuleCatalog().AllRules() {
-		namespace := rule.Namespace(ruleName)
-		if namespace == "" {
-			hasCoreRule = true
-			continue
-		}
-		if _, known := namespaces[namespace]; !known {
-			t.Errorf("Go rule %q uses undeclared plugin namespace %q", ruleName, namespace)
-			continue
-		}
-		namespaces[namespace] = true
-	}
-	if !hasCoreRule {
-		t.Error("base rule catalog contains no core rules")
-	}
-	for namespace, hasRule := range namespaces {
-		if !hasRule {
-			t.Errorf("bundled plugin namespace %q contains no rules", namespace)
 		}
 	}
 }

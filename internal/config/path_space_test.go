@@ -9,7 +9,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/rules"
 )
 
 type pathSpaceTestFS struct {
@@ -159,14 +158,14 @@ func TestResolveConfigFilePathSpace(t *testing.T) {
 			Files: []string{"workspace/linked-src/*.ts"},
 			Rules: Rules{"rule": "error"},
 		}}
-		resolved := NewFileConfigResolverWithFS(entries, "C:/Repo", fs, rules.All()).ResolveTarget(PathIdentity{
+		resolved := NewFileConfigResolverWithFS(entries, "C:/Repo", fs, baseRuleCatalog()).ResolveTarget(PathIdentity{
 			Path: file, CanonicalPath: "C:/Physical/src/a.ts", CanonicalParentPath: "C:/Physical/src",
 		})
 		if resolved.MergedConfig == nil || resolved.MergedConfig.Rules["rule"] == nil {
 			t.Fatalf("drive spelling lost the lexical selector: %#v", resolved)
 		}
 		entries[0].Ignores = append(literalFileIgnoresForTest(8), "workspace/linked-src/a.ts")
-		ignored := NewFileConfigResolverWithFS(entries, "C:/Repo", fs, rules.All()).ResolveTarget(PathIdentity{
+		ignored := NewFileConfigResolverWithFS(entries, "C:/Repo", fs, baseRuleCatalog()).ResolveTarget(PathIdentity{
 			Path: file, CanonicalPath: "C:/Physical/src/a.ts", CanonicalParentPath: "C:/Physical/src",
 		})
 		if ignored.MergedConfig != nil {
@@ -196,7 +195,7 @@ func TestResolveConfigFilePathSpace(t *testing.T) {
 			Path: "/link/leaf.ts", CanonicalPath: "/outside/source.ts", CanonicalParentPath: "/real/sub",
 		}
 		entries := RslintConfig{{Files: []string{"sub/leaf.ts"}, Rules: Rules{"rule": "error"}}}
-		resolved := NewFileConfigResolverWithFS(entries, "/real", fs, rules.All()).ResolveTarget(identity)
+		resolved := NewFileConfigResolverWithFS(entries, "/real", fs, baseRuleCatalog()).ResolveTarget(identity)
 		if resolved.MergedConfig == nil || resolved.MergedConfig.Rules["rule"] == nil {
 			t.Fatalf("containing selector lost to leaf destination: %#v", resolved)
 		}
@@ -297,7 +296,7 @@ func TestResolveConfigFilePathSpace(t *testing.T) {
 			Files: []string{"../workspace/*.ts"},
 			Rules: Rules{"rule": "error"},
 		}}
-		if merged := NewFileConfigResolverWithFS(entries, "/alias/config", fs, rules.All()).
+		if merged := NewFileConfigResolverWithFS(entries, "/alias/config", fs, baseRuleCatalog()).
 			ConfigForFile("/real/workspace/visible.ts"); merged == nil || merged.Rules["rule"] == nil {
 			t.Fatalf("shared alias selector did not match: %#v", merged)
 		}
@@ -327,7 +326,7 @@ func TestResolveConfigFilePathSpace(t *testing.T) {
 			Files: []string{"../workspace/link.ts"},
 			Rules: Rules{"rule": "error"},
 		}}
-		if merged := NewFileConfigResolverWithFS(entries, "/alias/config", fs, rules.All()).
+		if merged := NewFileConfigResolverWithFS(entries, "/alias/config", fs, baseRuleCatalog()).
 			ConfigForFile("/real/workspace/link.ts"); merged == nil || merged.Rules["rule"] == nil {
 			t.Fatalf("shared alias file-symlink selector did not match: %#v", merged)
 		}
