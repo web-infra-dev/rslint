@@ -762,14 +762,14 @@ func (r *importRemovals) removesDeclaration(stmt *ast.Node) bool {
 	return r.namedCounts[namedBindings] == len(namedBindings.Elements())
 }
 
-// preservesModuleForAutomaticJSX reports whether deleting `removingDecl` would
-// strip the file's last external-module marker under an automatic JSX runtime
-// where JSX tags alone do not force module-ness (for example
-// `moduleDetection: "legacy"` with `jsx: "react-jsx"`, or `moduleDetection:
-// "auto"` with `jsx: "react"` and `/** @jsxRuntime automatic */`). In those
-// cases TypeScript still emits `_jsx(...)` without the implicit runtime import,
-// so the fix must replace the last import with `export {};`.
-func (r *importRemovals) preservesModuleForAutomaticJSX(ctx rule.RuleContext, removingDecl *ast.Node) bool {
+// breaksAutomaticJSXModule reports whether deleting `removingDecl` would strip
+// the file's last external-module marker under an automatic JSX runtime where
+// JSX tags alone do not force module-ness (for example `moduleDetection:
+// "legacy"` with `jsx: "react-jsx"`, or `moduleDetection: "auto"` with
+// `jsx: "react"` and `/** @jsxRuntime automatic */`). In those cases
+// TypeScript still emits `_jsx(...)` without the implicit runtime import, so
+// `--fix` withholds the deletion instead of breaking runtime code.
+func (r *importRemovals) breaksAutomaticJSXModule(ctx rule.RuleContext, removingDecl *ast.Node) bool {
 	file := ctx.SourceFile
 	if file == nil || removingDecl == nil || removingDecl.Parent != file.AsNode() {
 		return false
@@ -846,27 +846,22 @@ func fileContainsImportMeta(file *ast.SourceFile) bool {
 
 // getImportRemoveFix mirrors typescript-eslint's import fixer for an unused
 // binding: remove the whole declaration once all of its bindings are removed,
-// otherwise only the binding and its separating comma.
-func getImportRemoveFix(ctx rule.RuleContext, binding *ast.Node, removals *importRemovals) ([]rule.RuleFix, rule.RuleMessage) {
+// otherwise only the binding and its separating comma. When the fix deletes
+// the entire declaration, it also returns that declaration node.
+func getImportRemoveFix(ctx rule.RuleContext, binding *ast.Node, removals *importRemovals) ([]rule.RuleFix, rule.RuleMessage, *ast.Node) {
 	file := ctx.SourceFile
 	if binding.Kind == ast.KindImportEqualsDeclaration {
-		if removals.preservesModuleForAutomaticJSX(ctx, binding) {
-			return []rule.RuleFix{rule.RuleFixReplaceRange(utils.TrimNodeTextRange(file, binding), "export {};")}, buildRemoveUnusedImportMessage()
-		}
-		return []rule.RuleFix{removeNodeWithTrailingNewline(file, binding)}, buildRemoveUnusedImportMessage()
+		return []rule.RuleFix{removeNodeWithTrailingNewline(file, binding)}, buildRemoveUnusedImportMessage(), binding
 	}
 	importDecl := ast.FindAncestorKind(binding, ast.KindImportDeclaration)
 	if importDecl == nil || importDecl.AsImportDeclaration().ImportClause == nil {
-		return nil, rule.RuleMessage{}
+		return nil, rule.RuleMessage{}, nil
 	}
 	clause := importDecl.AsImportDeclaration().ImportClause
 	namedBindings := clause.AsImportClause().NamedBindings
 	keepsDefault := clause.Name() != nil && !removals.removes(clause, binding)
 	if !keepsDefault && removals.removesNamedBindings(namedBindings, binding) {
-		if removals.preservesModuleForAutomaticJSX(ctx, importDecl) {
-			return []rule.RuleFix{rule.RuleFixReplaceRange(utils.TrimNodeTextRange(file, importDecl), "export {};")}, buildRemoveUnusedImportMessage()
-		}
-		return []rule.RuleFix{removeNodeWithTrailingNewline(file, importDecl)}, buildRemoveUnusedImportMessage()
+		return []rule.RuleFix{removeNodeWithTrailingNewline(file, importDecl)}, buildRemoveUnusedImportMessage(), importDecl
 	}
 
 	// Each comma is located by scanning forward from the end of the node that
@@ -895,10 +890,10 @@ func getImportRemoveFix(ctx rule.RuleContext, binding *ast.Node, removals *impor
 		}
 	}
 	if !ok {
-		return nil, rule.RuleMessage{}
+		return nil, rule.RuleMessage{}, nil
 	}
 	return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(start, end))},
-		buildRemoveUnusedVarMessage(binding.Name().Text())
+		buildRemoveUnusedVarMessage(binding.Name().Text()), nil
 }
 
 // rangeWithComma extends nodeRange over the comma token that starts the first
@@ -1054,7 +1049,7 @@ func reportUnusedImport(
 			if !mayBeJSXFactory && !jsdocRefs.Has(bindingID) {
 				removals.add(binding)
 			}
-			fixes, suggestionMessage := getImportRemoveFix(ctx, binding, removals)
+			fixes, suggestionMessage, _ := getImportRemoveFix(ctx, binding, removals)
 			if len(fixes) == 0 {
 				return nil
 			}
@@ -1081,13 +1076,15 @@ func reportUnusedImport(
 		// Withhold the automatic removal, offering it as a suggestion, when an
 		// unseen tsconfig may name this value import as the JSX factory, when a
 		// JavaScript JSDoc comment references the imported name (so `--fix`
-		// does not break `checkJs`), or when the declaration header
-		// (`import` / `import type` / `import defer`), the binding itself, or
-		// the proposed edit range conflicts with a TypeScript comment
-		// directive. For a default import (`ImportClause`), checking the
-		// declaration header and `binding.Name()` separately guards diagnostics
-		// attached to `import type` / `import defer` without letting directives
-		// inside `{ ... }` block an independent default fix.
+		// does not break `checkJs`), when removing the declaration would strip
+		// the file's last external-module indicator under automatic JSX (so
+		// `--fix` does not drop the implicit `jsx-runtime` import), or when the
+		// declaration header (`import` / `import type` / `import defer`), the
+		// binding itself, or the proposed edit range conflicts with a
+		// TypeScript comment directive. For a default import (`ImportClause`),
+		// checking the declaration header and `binding.Name()` separately
+		// guards diagnostics attached to `import type` / `import defer` without
+		// letting directives inside `{ ... }` block an independent default fix.
 		bindingNode := binding
 		if binding.Kind == ast.KindImportClause && binding.Name() != nil {
 			bindingNode = binding.Name()
@@ -1099,8 +1096,11 @@ func reportUnusedImport(
 		if !withheld {
 			removals.add(binding)
 		}
-		fixes, suggestMsg = getImportRemoveFix(ctx, binding, removals)
-		if !withheld && len(fixes) > 0 && directives.overlapsRange(file, fixes[0].Range) {
+		var removedDecl *ast.Node
+		fixes, suggestMsg, removedDecl = getImportRemoveFix(ctx, binding, removals)
+		if !withheld && len(fixes) > 0 &&
+			(directives.overlapsRange(file, fixes[0].Range) ||
+				(removedDecl != nil && removals.breaksAutomaticJSXModule(ctx, removedDecl))) {
 			withheld = true
 			removals.remove(binding)
 		}

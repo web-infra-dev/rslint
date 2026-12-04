@@ -263,47 +263,84 @@ export namespace Example {
 				},
 			},
 		},
-		// react-jsx + moduleDetection: "legacy": removing the sole import must
-		// preserve module status with `export {};` so TypeScript still emits
-		// `import { jsx as _jsx } from "react/jsx-runtime"`.
+		// react-jsx + moduleDetection: "legacy": removing the sole import would
+		// turn the file into a script and drop TypeScript's implicit
+		// `jsx-runtime` import, so `--fix` withholds the deletion as a suggestion.
 		{
 			Code:     "import React from 'react';\nconsole.log(<div />);\n",
 			Tsx:      true,
 			TSConfig: reactJSXLegacyModuleConfig,
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
-			Output:   []string{"export {};\nconsole.log(<div />);\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unusedVar", Line: 1, Column: 8},
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "console.log(<div />);\n",
+					}},
+				},
 			},
 		},
 		// react + moduleDetection: "auto" + `@jsxRuntime automatic`: JSX tags do
-		// not force module-ness under `jsx: "react"`, so removing the sole import
-		// must preserve module status with `export {};` while keeping the pragma.
+		// not force module-ness under `jsx: "react"`, so `--fix` withholds
+		// deleting the sole import.
 		{
 			Code:     "/** @jsxRuntime automatic */\nimport React from 'react';\nconsole.log(<div />);\n",
 			Tsx:      true,
 			TSConfig: "tsconfig.react.json",
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
-			Output:   []string{"/** @jsxRuntime automatic */\nexport {};\nconsole.log(<div />);\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unusedVar", Line: 2, Column: 8},
+				{
+					MessageId: "unusedVar", Line: 2, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "/** @jsxRuntime automatic */\nconsole.log(<div />);\n",
+					}},
+				},
 			},
 		},
-		// Multiple unused imports under `moduleDetection: "legacy"`: delete earlier
-		// imports and replace only the final one with `export {};`.
+		// Multiple unused imports under `moduleDetection: "legacy"`: autofix
+		// deletes earlier imports and withholds only the final one that keeps
+		// the file a module.
 		{
 			Code:     "import React from 'react';\nimport Foo from './foo';\nconsole.log(<div />);\n",
 			Tsx:      true,
 			TSConfig: reactJSXLegacyModuleConfig,
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
-			Output:   []string{"export {};\nconsole.log(<div />);\n"},
+			Output:   []string{"import Foo from './foo';\nconsole.log(<div />);\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unusedVar", Line: 1, Column: 8},
-				{MessageId: "unusedVar", Line: 2, Column: 8},
+				{
+					MessageId: "unusedVar", Line: 2, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "import React from 'react';\nconsole.log(<div />);\n",
+					}},
+				},
+			},
+		},
+		// Combined default + named unused bindings in the sole import under
+		// `moduleDetection: "legacy"`: autofix removes the earlier binding and
+		// withholds the last binding that would delete the whole declaration.
+		{
+			Code:     "import React, { unused } from 'react';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: reactJSXLegacyModuleConfig,
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"import  { unused } from 'react';\nconsole.log(<div />);\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 8},
+				{
+					MessageId: "unusedVar", Line: 1, Column: 17,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "console.log(<div />);\n",
+					}},
+				},
 			},
 		},
 		// Under `moduleDetection: "legacy"`, when another side-effect import
-		// remains, delete the unused import normally without `export {};`.
+		// remains, delete the unused import normally with `--fix`.
 		{
 			Code:     "import React from 'react';\nimport './side-effect';\nconsole.log(<div />);\n",
 			Tsx:      true,
@@ -315,7 +352,7 @@ export namespace Example {
 			},
 		},
 		// Under default `moduleDetection: "auto"` + `jsx: "react-jsx"`, JSX tags
-		// already keep the file a module, so no `export {};` is needed.
+		// already keep the file a module, so `--fix` removes the sole import.
 		{
 			Code:     "import React from 'react';\nconsole.log(<div />);\n",
 			Tsx:      true,
