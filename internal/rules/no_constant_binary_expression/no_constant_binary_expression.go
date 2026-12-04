@@ -123,12 +123,10 @@ func isGlobalBuiltin(ctx *rule.RuleContext, node *ast.Node) bool {
 		return false
 	}
 	if ctx.Refs != nil {
-		if symbol := ctx.Refs.Resolve(node); symbol != nil {
-			return !utils.IsValueSymbolDeclaredInFile(symbol, ctx.SourceFile)
-		}
+		return ctx.Refs.IsGlobalReference(node)
 	}
-	// Retain the syntactic fallback for unresolved configured globals and
-	// direct/unit callers that do not provide a RefStore.
+	// Retain the syntactic fallback for direct/unit callers that do not
+	// provide a RefStore.
 	return !utils.IsShadowed(node, name)
 }
 
@@ -785,7 +783,7 @@ func hasConstantStrictBooleanComparison(ctx *rule.RuleContext, node *ast.Node) b
 		return true // strings are not booleans
 
 	case ast.KindIdentifier:
-		return node.Text() == "undefined"
+		return node.Text() == "undefined" && isGlobalBuiltin(ctx, node)
 
 	case ast.KindVoidExpression:
 		return true // undefined is not boolean
