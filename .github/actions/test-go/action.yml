@@ -149,9 +149,10 @@ runs:
 
         # On Windows full runs, split rule packages and core/whole-registry
         # consumers into two sequential waves on the same runner so Wave 1
-        # warms the Go build cache in bounded ~300-package chunks and Wave 2 links the
-        # whole-registry test binaries with a small cmd/go action graph and
-        # zero rule recompilation.
+        # warms part of the Go build cache (shared dependencies and external-test
+        # rule archives) in bounded ~300-package chunks and Wave 2 compiles any
+        # remaining ordinary package archives before linking the whole-registry
+        # test binaries with a small cmd/go action graph.
         $allPackages = @(go list ./cmd/... ./internal/... | Where-Object { $_.Trim() -ne '' })
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $ruleWave = @($allPackages | Where-Object { $_ -match '/rules/' })
