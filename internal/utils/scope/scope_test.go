@@ -5,6 +5,7 @@
 package scope
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -1162,6 +1163,16 @@ func TestCatchTypeAnnotationAndComputedEnumMemberReferences(t *testing.T) {
 			t.Fatalf("expected ConditionalType.FalseType EvaluationScope to skip infer scope, got %#v", s)
 		}
 
+		mSpace := build(t, `import { Model } from './model'; export function f(Model: number) { return "probe"; }`)
+		spaceProbe := findProbe(mSpace.SourceFile)
+		spaceScope := mSpace.EvaluationScope(spaceProbe)
+		if decls := mSpace.ResolveFromScope(spaceScope, spaceProbe.Pos(), "Model", ReferenceType); len(decls) == 0 || decls[0].Scope != mSpace.Global || decls[0].Kind != DefImport {
+			t.Fatalf("expected ReferenceType lookup to skip value-only parameter and resolve import, got %#v", decls)
+		}
+		if decls := mSpace.ResolveFromScope(spaceScope, spaceProbe.Pos(), "Model", ReferenceValue); len(decls) == 0 || decls[0].Scope != spaceScope || decls[0].Kind != DefParameter {
+			t.Fatalf("expected ReferenceValue lookup to resolve inner parameter, got %#v", decls)
+		}
+
 		// `getScope` acquires a method signature's own scope for its computed
 		// key, but scope-manager evaluates that key in the enclosing scope.
 		mSig := build(t, `type Shape = { ["probe"]<React>(): void };`)
@@ -1173,4 +1184,179 @@ func TestCatchTypeAnnotationAndComputedEnumMemberReferences(t *testing.T) {
 			t.Fatalf("expected EvaluationScope on a computed signature key to skip the signature scope, got %#v", s)
 		}
 	})
+}
+
+func TestBuildPrunesJSDocCommentSyntaxInJSFiles(t *testing.T) {
+	buildJS := func(t *testing.T, code string) *Manager {
+		t.Helper()
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/test.js",
+			Path:     "/test.js",
+		}, code, core.ScriptKindJS)
+		return Build(sf, Options{CollectReferences: true})
+	}
+
+	hasDecl := func(m *Manager, name string) bool {
+		for _, s := range m.Scopes {
+			if len(s.ByName[name]) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	hasRef := func(m *Manager, name string) bool {
+		for _, ref := range m.References {
+			if ref.Identifier.Text() == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("JSDoc template, extends, implements, type, param, returns, this, typedef, callback, import, overload", func(t *testing.T) {
+		m := buildJS(t, `
+import { Foo, Bar } from "./deps";
+
+/**
+ * @template {Foo} T, U
+ * @extends {Set<T>}
+ * @implements {Bar}
+ */
+export class C extends (Set) {
+  /** @type {Foo} */
+  prop = 1;
+  /** @satisfies {Bar} */
+  fn = () => {};
+  /**
+   * @overload
+   * @template M
+   * @param {Foo} x
+   * @returns {M}
+   */
+  /** @template M */
+  m(x) { return x; }
+}
+
+/** @template F */
+export function f(x) { return x; }
+
+/**
+ * @overload
+ * @template O
+ * @param {Foo} a
+ * @returns {Bar}
+ */
+/**
+ * @param {(inner: Foo) => Bar} a
+ * @returns {Bar}
+ * @this {Foo}
+ */
+export function g(a) { return a; }
+
+/** @typedef {Foo} SimpleAlias */
+/** @typedef {number} Dotted.Alias */
+/**
+ * @callback Cb
+ * @param {Foo} arg
+ * @returns {Bar}
+ */
+/** @import { Imported } from "./mod" */
+
+const bar = 1;
+/** @type {Foo} */
+export const typed = 1;
+/** @satisfies {Foo} */
+export const satisfied = bar;
+export const cast = /** @type {Foo} */ (bar);
+export const stacked = /** @type {Foo} @satisfies {Bar} */ (bar);
+export const arr = [
+  /** @typedef {number} ArrDotted.Alias */
+  bar,
+];
+`)
+		for _, forbiddenDecl := range []string{"T", "U", "M", "F", "O", "inner", "SimpleAlias", "Dotted", "Cb", "arg", "Imported", "ArrDotted"} {
+			if hasDecl(m, forbiddenDecl) {
+				t.Errorf("unexpected JSDoc-synthesized declaration %q in scope tree", forbiddenDecl)
+			}
+		}
+		for _, forbiddenRef := range []string{"T", "U", "M", "F", "O", "Foo", "Bar"} {
+			if hasRef(m, forbiddenRef) {
+				t.Errorf("unexpected JSDoc-synthesized reference %q in scope tree", forbiddenRef)
+			}
+		}
+		if !hasRef(m, "Set") {
+			t.Error("expected authored heritage expression Set to remain referenced")
+		}
+		if !hasRef(m, "bar") {
+			t.Error("expected authored runtime expression bar inside JSDoc casts to remain referenced")
+		}
+	})
+
+	t.Run("JSDoc satisfies on export default preserves dual reference space", func(t *testing.T) {
+		m := buildJS(t, `
+import { Foo } from "./deps";
+const val = 1;
+/** @satisfies {Foo} */
+export default val;
+`)
+		if hasRef(m, "Foo") {
+			t.Fatal("expected JSDoc @satisfies type Foo to be ignored")
+		}
+		ref := findReference(t, m, "val")
+		if !ref.IsValueReference() || !ref.IsTypeReference() {
+			t.Fatalf("expected dual reference space for export default val, got value=%v type=%v", ref.IsValueReference(), ref.IsTypeReference())
+		}
+	})
+
+	t.Run("source-authored TypeScript JSDoc nullable and non-nullable types remain referenced", func(t *testing.T) {
+		m := buildWithReferences(t, `type Foo = number; type Bar = string; export type Mixed = ?Foo | !Bar | *;`)
+		for _, name := range []string{"Foo", "Bar"} {
+			ref := findReference(t, m, name)
+			if ref.Resolved() == nil || ref.Resolved().Kind != DefType {
+				t.Fatalf("expected %s to resolve to DefType, got %#v", name, ref.Declarations)
+			}
+		}
+	})
+}
+
+func BenchmarkBuild(b *testing.B) {
+	var large strings.Builder
+	large.WriteString("import { depA, depB, depC } from './deps';\n")
+	for i := range 40 {
+		large.WriteString("export class Service")
+		large.WriteRune(rune('A' + i%26))
+		large.WriteString(" extends depA {\n")
+		large.WriteString("  value = depB;\n")
+		large.WriteString("  compute(a, b, { c = depC }) {\n")
+		large.WriteString("    let total = a + b + c;\n")
+		large.WriteString("    if (total > 0) { var hoisted = total * 2; total += hoisted; }\n")
+		large.WriteString("    for (let j = 0; j < 10; j++) { total += j + this.value; }\n")
+		large.WriteString("    const fn = (x) => x + total;\n")
+		large.WriteString("    return fn(a);\n")
+		large.WriteString("  }\n")
+		large.WriteString("}\n")
+	}
+
+	cases := []struct {
+		name string
+		code string
+	}{
+		{name: "reexport", code: `export { x, y } from './example';`},
+		{name: "identity", code: `export const id = x => x;`},
+		{name: "classes", code: large.String()},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/bench.ts",
+				Path:     "/bench.ts",
+			}, tc.code, core.ScriptKindTS)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				Build(sf, Options{CollectReferences: true})
+			}
+		})
+	}
 }

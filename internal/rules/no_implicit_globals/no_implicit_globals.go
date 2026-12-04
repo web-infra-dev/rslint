@@ -399,24 +399,36 @@ func isRestAssignmentRoot(node *ast.Node) bool {
 
 // isRecoveredInvalidPatternRoot distinguishes a standalone assignment buried
 // in an invalid pattern element from one evaluated while resolving a valid
-// member target. Default right-hand sides and computed property names already
-// return false from IsInDestructuringAssignment.
+// member target, default right-hand side, or computed property name.
 func isRecoveredInvalidPatternRoot(node *ast.Node) bool {
-	if !utils.IsInDestructuringAssignment(node) {
-		return false
-	}
-	for current := node.Parent; current != nil; current = current.Parent {
-		if ast.IsArrayLiteralOrObjectLiteralDestructuringPattern(current) {
+	for current := node; current != nil && current.Parent != nil; current = current.Parent {
+		parent := current.Parent
+		if parent.Kind == ast.KindComputedPropertyName {
+			return false
+		}
+		if parent.Kind == ast.KindBinaryExpression {
+			bin := parent.AsBinaryExpression()
+			if bin != nil && bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && bin.Right == current {
+				return false
+			}
+		}
+		if parent.Kind == ast.KindShorthandPropertyAssignment {
+			shorthand := parent.AsShorthandPropertyAssignment()
+			if shorthand != nil && shorthand.ObjectAssignmentInitializer == current {
+				return false
+			}
+		}
+		if ast.IsAssignmentPattern(parent) && utils.IsInDestructuringAssignment(parent) {
 			// Do not let a member expression outside this pattern container make
 			// its invalid contents look executable.
 			return true
 		}
-		if ast.IsAccessExpression(current) &&
-			!ast.IsOptionalChain(current) && assignmentTargetThroughAssertions(current) != nil {
+		if ast.IsAccessExpression(parent) &&
+			!ast.IsOptionalChain(parent) && assignmentTargetThroughAssertions(parent) != nil {
 			return false
 		}
 	}
-	return true
+	return false
 }
 
 // writeContextCache excludes identifiers in syntax that cannot contribute a

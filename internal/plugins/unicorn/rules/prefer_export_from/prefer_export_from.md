@@ -60,6 +60,11 @@ re-exported and unused bindings, the rule offers a suggestion for the re-exports
 - Re-exports inside `declare module` and re-exports of `import defer` bindings
   receive diagnostics only. Direct `eval()` also blocks edits that would remove
   a local binding it could read.
+- In JavaScript files, re-exports whose import or local `export const` alias is
+  only kept alive by JSDoc comments (for example `@type`, `@typedef`, `@see`, or
+  `{@link}`), as well as `export default` statements carrying a JSDoc `@type` or
+  `@satisfies` annotation, receive diagnostics without automatic edits so
+  `checkJs`, `noUnusedLocals`, and documentation links stay intact.
 - For files using legacy `assert { … }` import assertions, switch to
   `with { … }` import attributes before applying the rule.
 

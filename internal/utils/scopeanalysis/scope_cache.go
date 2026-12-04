@@ -13,6 +13,7 @@ type fileStateKey struct{}
 
 type managerKey struct {
 	collectReferences bool
+	includeJSDoc      bool
 	filtered          bool
 	names             string
 }
@@ -47,11 +48,13 @@ func (provider Provider) Get(options scope.Options) *scope.Manager {
 	}
 	manager := scope.Build(provider.ctx.SourceFile, options)
 	provider.state.managers[key] = manager
-	if options.CollectReferences && options.ReferenceNames == nil {
-		provider.state.completeReferences = manager
-		provider.state.declarations = manager
-	} else if provider.state.declarations == nil {
-		provider.state.declarations = manager
+	if !options.IncludeJSDoc {
+		if options.CollectReferences && options.ReferenceNames == nil {
+			provider.state.completeReferences = manager
+			provider.state.declarations = manager
+		} else if provider.state.declarations == nil {
+			provider.state.declarations = manager
+		}
 	}
 	return manager
 }
@@ -93,7 +96,10 @@ func newFileState() *fileState {
 }
 
 func keyFor(options scope.Options) managerKey {
-	key := managerKey{collectReferences: options.CollectReferences}
+	key := managerKey{
+		collectReferences: options.CollectReferences,
+		includeJSDoc:      options.IncludeJSDoc,
+	}
 	if !options.CollectReferences || options.ReferenceNames == nil {
 		return key
 	}

@@ -45,10 +45,10 @@ func (k DefKind) DeclaresValue() bool {
 	return true
 }
 
-// declaresType reports whether the binding exists in type space — whether a
+// DeclaresType reports whether the binding exists in type space — whether a
 // type annotation can name it. Mirrors eslint-scope's
 // `Definition#isTypeDefinition`.
-func (k DefKind) declaresType() bool {
+func (k DefKind) DeclaresType() bool {
 	switch k {
 	case DefClassName, DefClassInnerName, DefImport, DefType,
 		DefEnumName, DefEnumMember, DefNamespaceName, DefTypeParameter:
@@ -114,14 +114,9 @@ type Scope struct {
 
 	// GlobalAugmentation is true inside a `declare global { ... }` chain.
 	GlobalAugmentation bool
-}
 
-func newScope(kind Kind, block *ast.Node, parent *Scope) *Scope {
-	return &Scope{
-		Kind:   kind,
-		Block:  block,
-		Parent: parent,
-	}
+	varCount uint32
+	refCount uint32
 }
 
 // Add records a declaration in this scope.
@@ -238,6 +233,12 @@ type Options struct {
 	// collection remain complete, so filtering cannot change how retained
 	// references resolve.
 	ReferenceNames map[string]struct{}
+	// IncludeJSDoc retains TypeScript-Go's reparsed JSDoc declarations,
+	// annotations, and cast wrappers in JavaScript files instead of pruning
+	// them to match ESTree. Leave false for ESLint-compatible rule analysis;
+	// set true when inspecting whether a JavaScript binding is still referenced
+	// by TypeScript's JSDoc checker (`checkJs`).
+	IncludeJSDoc bool
 }
 
 // Manager owns a built scope tree.
@@ -266,6 +267,8 @@ func Build(sf *ast.SourceFile, opts Options) *Manager {
 	b := &builder{
 		manager:           m,
 		collectReferences: opts.CollectReferences,
+		isJSFile:          sf != nil && ast.IsInJSFile(sf.AsNode()),
+		pruneJSDoc:        !opts.IncludeJSDoc,
 		referenceNames:    opts.ReferenceNames,
 	}
 	m.Global = b.buildProgram(sf)
@@ -276,9 +279,22 @@ func Build(sf *ast.SourceFile, opts Options) *Manager {
 }
 
 // resolveReferences links each reference to the innermost enclosing scope that
-// declares its name in a way the reference can bind to.
+// declares its name in a way the reference can bind to, and populates each
+// scope's References slice from one contiguous backing slab.
 func (m *Manager) resolveReferences() {
+	if len(m.References) == 0 {
+		return
+	}
+	slab := make([]*Reference, len(m.References))
+	offset := 0
+	for _, s := range m.Scopes {
+		if n := int(s.refCount); n > 0 {
+			s.References = slab[offset : offset : offset+n]
+			offset += n
+		}
+	}
 	for _, ref := range m.References {
+		ref.From.References = append(ref.From.References, ref)
 		ref.Declarations, ref.implicitBinding = m.resolveName(
 			ref.From,
 			ref.Identifier.Pos(),
@@ -304,10 +320,17 @@ func (m *Manager) ResolveValueAt(node *ast.Node, name string) []*Variable {
 // source position `pos` starting from lexical scope `start`, applying the same
 // function-header visibility and implicit `arguments` rules as real references.
 func (m *Manager) ResolveValueFromScope(start *Scope, pos int, name string) []*Variable {
+	return m.ResolveFromScope(start, pos, name, ReferenceValue)
+}
+
+// ResolveFromScope resolves a synthetic lookup of `name` in `space` at source
+// position `pos` starting from lexical scope `start`, applying the same
+// function-header visibility and implicit `arguments` rules as real references.
+func (m *Manager) ResolveFromScope(start *Scope, pos int, name string, space ReferenceSpace) []*Variable {
 	if m == nil || start == nil || name == "" {
 		return nil
 	}
-	decls, _ := m.resolveName(start, pos, name, true, false)
+	decls, _ := m.resolveName(start, pos, name, space.IncludesValue(), space.IncludesType())
 	return decls
 }
 
@@ -357,7 +380,7 @@ func (s *Scope) bindsAt(pos int, isValue, isType bool, declarations []*Variable)
 			continue
 		}
 		if (isValue && declaration.Kind.DeclaresValue()) ||
-			(isType && declaration.Kind.declaresType()) {
+			(isType && declaration.Kind.DeclaresType()) {
 			return true
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	tsParser "github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
@@ -145,6 +146,175 @@ func TestDeclarationsReusesCompleteReferences(t *testing.T) {
 	if len(complete.References) == 0 {
 		t.Fatal("complete reference manager lost its references")
 	}
+
+	jsdocCtx := cacheContext()
+	withJSDoc := Get(jsdocCtx, scope.Options{CollectReferences: true, IncludeJSDoc: true})
+	withoutJSDoc := Get(jsdocCtx, scope.Options{CollectReferences: true})
+	if withJSDoc == withoutJSDoc {
+		t.Fatal("IncludeJSDoc manager collided with default ESTree manager")
+	}
+	if got := Declarations(jsdocCtx); got != withoutJSDoc {
+		t.Fatal("Declarations reused IncludeJSDoc manager instead of default manager")
+	}
+	if got := References(jsdocCtx, map[string]struct{}{"x": {}}); got != withoutJSDoc {
+		t.Fatal("References reused IncludeJSDoc manager instead of default manager")
+	}
+}
+
+func TestJSDocBindingIndex(t *testing.T) {
+	makeCtx := func(fileName, code string, kind core.ScriptKind) rule.RuleContext {
+		return rule.RuleContext{
+			SourceFile: tsParser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: fileName,
+				Path:     tspath.Path(fileName),
+			}, code, kind),
+		}.WithFileCache(rule.NewFileCache())
+	}
+
+	t.Run("non-JS and JSDoc-free fast paths", func(t *testing.T) {
+		tsCtx := makeCtx("/a.ts", "import {Foo} from 'm';\n/** @type {Foo} */\nexport const x = 1;", core.ScriptKindTS)
+		tsMgr := Get(tsCtx, scope.Options{CollectReferences: true})
+		tsIdx := NewJSDocImportIndex(tsCtx, tsMgr)
+		if tsIdx.Has(tsMgr.Global.Declarations("Foo")[0].ID) {
+			t.Fatal("expected TS file to return false")
+		}
+		if len(stateFor(tsCtx).managers) != 1 {
+			t.Fatal("expected TS file fast path to skip IncludeJSDoc build")
+		}
+
+		plainCtx := makeCtx("/a.js", "import {Foo} from 'm';\nexport const x = 1;", core.ScriptKindJS)
+		plainMgr := Get(plainCtx, scope.Options{CollectReferences: true})
+		plainIdx := NewJSDocImportIndex(plainCtx, plainMgr)
+		if plainIdx.Has(plainMgr.Global.Declarations("Foo")[0].ID) {
+			t.Fatal("expected JSDoc-free JS file to return false")
+		}
+		if len(stateFor(plainCtx).managers) != 1 {
+			t.Fatal("expected JSDoc-free JS file fast path to skip IncludeJSDoc build")
+		}
+	})
+
+	t.Run("merged typedef before import differentiates type, value, and namespace refs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+			want bool
+		}{
+			{
+				name: "type-only satisfied by local typedef",
+				code: "/** @typedef {string} Foo */\nimport {Foo} from 'm';\n/** @type {Foo} */\nexport const x = 1;",
+				want: false,
+			},
+			{
+				name: "typeof requires import",
+				code: "/** @typedef {string} Foo */\nimport {Foo} from 'm';\n/** @type {typeof Foo} */\nexport const x = 1;",
+				want: true,
+			},
+			{
+				name: "namespace root requires import",
+				code: "/** @typedef {string} Foo */\nimport {Foo} from 'm';\n/** @type {Foo.Item} */\nexport const x = 1;",
+				want: true,
+			},
+			{
+				name: "doc link requires import",
+				code: "/** @typedef {string} Foo */\nimport {Foo} from 'm';\n/** See {@link Foo} */\nexport const x = 1;",
+				want: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := makeCtx("/merged.js", tc.code, core.ScriptKindJS)
+				mgr := Get(ctx, scope.Options{CollectReferences: true})
+				idx := NewJSDocImportIndex(ctx, mgr)
+				got := idx.Has(mgr.Global.Declarations("Foo")[0].ID)
+				if got != tc.want {
+					t.Fatalf("got %v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("explicit local variable candidates respect value and namespace spaces", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+			want bool
+		}{
+			{
+				name: "typeof variable",
+				code: "export const alias = 1;\n/** @type {typeof alias} */\nlet x;",
+				want: true,
+			},
+			{
+				name: "type-only with local typedef does not require const",
+				code: "/** @typedef {string} alias */\nexport const alias = 1;\n/** @type {alias} */\nlet x;",
+				want: false,
+			},
+			{
+				name: "namespace root requires const when no dotted typedef namespace exists",
+				code: "/** @typedef {string} alias */\nexport const alias = {};\n/** @type {alias.Item} */\nlet x;",
+				want: true,
+			},
+			{
+				name: "dotted typedef namespace satisfies namespace root",
+				code: "/** @typedef {number} alias.Item */\nexport const alias = {};\n/** @type {alias.Item} */\nlet x;",
+				want: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := makeCtx("/var.js", tc.code, core.ScriptKindJS)
+				mgr := Get(ctx, scope.Options{CollectReferences: true})
+				aliasID := mgr.Global.Declarations("alias")[0].ID
+				idx := NewJSDocBindingIndex(ctx)
+				idx.Add(aliasID)
+				if got := idx.Has(aliasID); got != tc.want {
+					t.Fatalf("got %v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("detects comment-only JSDoc refs and nested dotted typedefs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+			want bool
+		}{
+			{
+				name: "bare @see",
+				code: "import {Model} from 'm';\n/** @see Model */\nexport const version = 1;\nexport {Model};",
+				want: true,
+			},
+			{
+				name: "inline {@link}",
+				code: "import {Model} from 'm';\n/** See {@link Model} */\nexport const version = 1;\nexport {Model};",
+				want: true,
+			},
+			{
+				name: "nested dotted @typedef A.B.C",
+				code: "import {Model} from 'm';\n/** @typedef {Model} A.B.C */\nexport {Model};",
+				want: true,
+			},
+			{
+				name: "attached @extends type argument",
+				code: "import {Base, Model} from 'm';\n/** @extends {Base<Model>} */\nexport class Sub extends Base {}\nexport {Model};",
+				want: true,
+			},
+			{
+				name: "unattached @extends on parenthesized base",
+				code: "import {Base, Model} from 'm';\n/** @extends {Base<Model>} */\nexport class Sub extends (Base) {}\nexport {Model};",
+				want: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := makeCtx("/refs.js", tc.code, core.ScriptKindJS)
+				mgr := Get(ctx, scope.Options{CollectReferences: true})
+				modelID := mgr.Global.Declarations("Model")[0].ID
+				idx := NewJSDocImportIndex(ctx, mgr)
+				if got := idx.Has(modelID); got != tc.want {
+					t.Fatalf("Has = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestProductionCodeUsesScopeAnalysisFacade(t *testing.T) {

@@ -7,9 +7,10 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
-func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, exportedText string) []rule.RuleFix {
+func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, exportedText string, jsdocRefs *scopeanalysis.JSDocBindingIndex) []rule.RuleFix {
 	file := ctx.SourceFile
 	importDecl := match.imported.DefNode.AsImportDeclaration()
 	exportStmt := match.statement()
@@ -25,6 +26,28 @@ func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.Ex
 		if utils.HasCommentInSpan(comments, span.Pos(), span.End()) {
 			return nil
 		}
+	}
+	// Removing a JSDoc-typed `export default` drops its `@type` / `@satisfies`
+	// annotation (or re-attaches it to a following statement) and can leave an
+	// import referenced only by that tag unused (`TS6133`).
+	if exportStmt.Kind == ast.KindExportAssignment {
+		if ea := exportStmt.AsExportAssignment(); ea != nil &&
+			(ea.Type != nil || utils.IsJSDocTypeCastWrapper(ea.Expression)) {
+			return nil
+		}
+	}
+	// Preserve local bindings still referenced by JavaScript JSDoc comments:
+	// - Rewriting `export const alias = Foo` always removes local `alias`.
+	// - When an import is otherwise only kept alive by JSDoc, deleting it
+	//   breaks `checkJs` / doc links, while retaining it alongside
+	//   `export ... from` can introduce `TS6133` under `noUnusedLocals` or
+	//   duplicate the module specifier under `checkUsedVariables: false`.
+	// Report the diagnostic without an automatic edit in both cases.
+	if match.node.Kind == ast.KindVariableStatement && jsdocRefs.Has(match.name) {
+		return nil
+	}
+	if match.removeImport && jsdocRefs.Has(match.imported.ID) {
+		return nil
 	}
 
 	sourceStart := utils.TrimNodeTextRange(file, importDecl.ModuleSpecifier).Pos()

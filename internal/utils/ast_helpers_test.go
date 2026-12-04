@@ -111,3 +111,88 @@ func TestESTreeMembers(t *testing.T) {
 		t.Fatal("filtering members mutated the AST-owned input slice")
 	}
 }
+
+func TestIsJSDocCommentSyntax(t *testing.T) {
+	t.Parallel()
+
+	if IsJSDocCommentSyntax(nil) {
+		t.Fatal("IsJSDocCommentSyntax(nil) = true, want false")
+	}
+
+	jsFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/case.js",
+		Path:     "/case.js",
+	}, `/**
+ * @template T
+ * @extends {Set<T>}
+ */
+export class C extends (Set) {}
+/** @type {Foo} */
+export const x = 1;
+/** @this {Foo} */
+export function f() {}
+`, core.ScriptKindJS)
+
+	var foundTemplateParam, foundReparsedType, foundThisParam bool
+	VisitDescendants(jsFile.AsNode(), func(node *ast.Node) bool {
+		switch node.Kind {
+		case ast.KindTypeParameter:
+			if !IsJSDocCommentSyntax(node) {
+				t.Fatal("expected reparsed JSDoc @template TypeParameter to match IsJSDocCommentSyntax")
+			}
+			foundTemplateParam = true
+		case ast.KindVariableDeclaration:
+			if typ := node.Type(); typ != nil {
+				if !IsJSDocCommentSyntax(typ) {
+					t.Fatal("expected reparsed JSDoc @type annotation to match IsJSDocCommentSyntax")
+				}
+				foundReparsedType = true
+			}
+		case ast.KindParameter:
+			if name := node.Name(); name != nil && name.Text() == "this" {
+				if !IsJSDocCommentSyntax(node) {
+					t.Fatal("expected reparsed JSDoc @this parameter to match IsJSDocCommentSyntax")
+				}
+				foundThisParam = true
+			}
+		case ast.KindClassDeclaration:
+			if IsJSDocCommentSyntax(node) {
+				t.Fatal("authored ClassDeclaration should not match IsJSDocCommentSyntax")
+			}
+		}
+		return true
+	})
+	if !foundTemplateParam || !foundReparsedType || !foundThisParam {
+		t.Fatalf("missing reparsed JSDoc nodes: template=%v type=%v this=%v", foundTemplateParam, foundReparsedType, foundThisParam)
+	}
+
+	tsFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/case.ts",
+		Path:     "/case.ts",
+	}, `type Foo = number; export type Bar = ?Foo | !Foo | *;`, core.ScriptKindTS)
+
+	var sawNullable, sawNonNullable, sawAll bool
+	VisitDescendants(tsFile.AsNode(), func(node *ast.Node) bool {
+		switch node.Kind {
+		case ast.KindJSDocNullableType:
+			sawNullable = true
+			if IsJSDocCommentSyntax(node) {
+				t.Fatal("source-authored ?Foo must not match IsJSDocCommentSyntax")
+			}
+		case ast.KindJSDocNonNullableType:
+			sawNonNullable = true
+			if IsJSDocCommentSyntax(node) {
+				t.Fatal("source-authored !Foo must not match IsJSDocCommentSyntax")
+			}
+		case ast.KindJSDocAllType:
+			sawAll = true
+			if IsJSDocCommentSyntax(node) {
+				t.Fatal("source-authored * must not match IsJSDocCommentSyntax")
+			}
+		}
+		return true
+	})
+	if !sawNullable || !sawNonNullable || !sawAll {
+		t.Fatalf("missing source-authored TS JSDoc types: nullable=%v nonNullable=%v all=%v", sawNullable, sawNonNullable, sawAll)
+	}
+}

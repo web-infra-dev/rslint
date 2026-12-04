@@ -546,6 +546,13 @@ func IsJSDocSyntaxNode(node *ast.Node) bool {
 	return node != nil && (node.Flags&(ast.NodeFlagsJSDoc|ast.NodeFlagsReparsed) != 0 || ast.IsJSDocNode(node))
 }
 
+// IsJSDocCommentSyntax reports whether node was parsed inside or reparsed from
+// a JSDoc comment. Unlike IsJSDocSyntaxNode, it keeps source-authored
+// TypeScript JSDoc type syntax such as `?T`, `!T`, and `*` intact.
+func IsJSDocCommentSyntax(node *ast.Node) bool {
+	return node != nil && node.Flags&(ast.NodeFlagsJSDoc|ast.NodeFlagsReparsed) != 0
+}
+
 // JSDocTypeCastExpression returns the authored runtime expression inside
 // a JavaScript JSDoc @type or @satisfies cast. ESTree exposes only that
 // expression, while tsgo inserts AsExpression/SatisfiesExpression wrappers and

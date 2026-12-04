@@ -236,14 +236,16 @@ func ESLintReferenceSpace(id *ast.Node) ReferenceSpace {
 		return ReferenceValue
 	}
 	parent := id.Parent
-	// TSESTree erases parentheses, so a parenthesized bare identifier remains
-	// the direct declaration of `export default (X)` / `export = (X)` there.
-	// Recover that shape before switching on the immediate tsgo parent.
-	if parent.Kind == ast.KindExportAssignment || parent.Kind == ast.KindParenthesizedExpression {
-		if exportParent := ast.WalkUpParenthesizedExpressions(parent); exportParent != nil &&
+	// TSESTree erases parentheses and JavaScript JSDoc cast wrappers, so a
+	// wrapped bare identifier remains the direct declaration of
+	// `export default (X)` / `export = (X)` there. Recover that shape before
+	// switching on the immediate tsgo parent.
+	switch parent.Kind {
+	case ast.KindExportAssignment, ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
+		if exportParent := utils.ESTreeParent(id); exportParent != nil &&
 			exportParent.Kind == ast.KindExportAssignment {
 			if assignment := exportParent.AsExportAssignment(); assignment != nil &&
-				ast.SkipParentheses(assignment.Expression) == id {
+				utils.ESTreeRuntimeExpression(assignment.Expression) == id {
 				return ReferenceDual
 			}
 		}

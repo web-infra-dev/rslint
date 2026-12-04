@@ -212,7 +212,17 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 			current = parent
 			continue
 
-		case ast.KindAsExpression, ast.KindTypeAssertionExpression:
+		case ast.KindAsExpression:
+			if parent.Expression() != current {
+				return assignmentReferenceNone
+			}
+			if !utils.IsJSDocTypeCastWrapper(parent) {
+				assertionLayers++
+			}
+			current = parent
+			continue
+
+		case ast.KindTypeAssertionExpression:
 			if parent.Expression() != current {
 				return assignmentReferenceNone
 			}
@@ -224,8 +234,10 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 			if parent.Expression() != current {
 				return assignmentReferenceNone
 			}
-			sawSatisfies = true
-			assertionLayers++
+			if !utils.IsJSDocTypeCastWrapper(parent) {
+				sawSatisfies = true
+				assertionLayers++
+			}
 			current = parent
 			continue
 
@@ -331,7 +343,9 @@ func isUnusedExpression(node *ast.Node) bool {
 		if ast.IsExpressionStatement(parent) {
 			return true
 		}
-		if parent.Kind == ast.KindParenthesizedExpression {
+		if parent.Kind == ast.KindParenthesizedExpression ||
+			((parent.Kind == ast.KindAsExpression || parent.Kind == ast.KindSatisfiesExpression) &&
+				utils.IsJSDocTypeCastWrapper(parent)) {
 			current = parent
 			continue
 		}
@@ -406,9 +420,12 @@ func hasDirectArrayDestructuredDef(lv *logicalVariable) bool {
 // intermediate ESTree node and intentionally do not match.
 func hasDirectArrayDestructuredRef(refs []classifiedReference) bool {
 	for _, ref := range refs {
-		id := ref.ref.Identifier
-		if id.Parent != nil && id.Parent.Kind == ast.KindArrayLiteralExpression &&
-			utils.IsInDestructuringAssignment(id.Parent) {
+		if !ref.isWrite {
+			continue
+		}
+		parent := utils.ESTreeParent(ref.ref.Identifier)
+		if parent != nil && parent.Kind == ast.KindArrayLiteralExpression &&
+			utils.IsInDestructuringAssignment(parent) {
 			return true
 		}
 	}
@@ -422,7 +439,7 @@ func hasRestSpreadSibling(lv *logicalVariable) bool {
 		}
 	}
 	for _, ref := range lv.refs {
-		if hasObjectRestSiblingRef(ref.ref.Identifier) {
+		if ref.isWrite && hasObjectRestSiblingRef(ref.ref.Identifier) {
 			return true
 		}
 	}
@@ -451,10 +468,13 @@ func hasObjectRestSiblingDef(def *scope.Variable) bool {
 }
 
 func hasObjectRestSiblingRef(id *ast.Node) bool {
-	if id == nil || id.Parent == nil {
+	if id == nil {
 		return false
 	}
-	prop := id.Parent
+	prop := utils.ESTreeParent(id)
+	if prop == nil {
+		return false
+	}
 	switch prop.Kind {
 	case ast.KindShorthandPropertyAssignment:
 		spa := prop.AsShorthandPropertyAssignment()
@@ -463,7 +483,7 @@ func hasObjectRestSiblingRef(id *ast.Node) bool {
 		}
 	case ast.KindPropertyAssignment:
 		pa := prop.AsPropertyAssignment()
-		if pa == nil || pa.Initializer != id {
+		if pa == nil || utils.ESTreeRuntimeExpression(pa.Initializer) != id {
 			return false
 		}
 	default:
@@ -899,19 +919,21 @@ func removeNodeWithTrailingNewline(file *ast.SourceFile, node *ast.Node) rule.Ru
 func reportUnusedImport(
 	ctx rule.RuleContext,
 	reportNode *ast.Node,
+	bindingID *ast.Node,
 	binding *ast.Node,
 	message rule.RuleMessage,
 	enableAutofix bool,
 	mayBeJSXFactory bool,
 	removals *importRemovals,
 	directives *commentDirectiveIndex,
+	jsdocRefs *scopeanalysis.JSDocBindingIndex,
 ) {
 	// Deferred builders execute synchronously when their artifact category is
 	// requested, so they observe the same incremental removals as the eager
 	// path while skipping directive/fix work when only diagnostics are needed.
 	if !enableAutofix {
 		ctx.ReportNodeWithDeferredSuggestions(reportNode, message, func() []rule.RuleSuggestion {
-			if !mayBeJSXFactory {
+			if !mayBeJSXFactory && !jsdocRefs.Has(bindingID) {
 				removals.add(binding)
 			}
 			fixes, suggestionMessage := getImportRemoveFix(ctx, binding, removals)
@@ -939,18 +961,21 @@ func reportUnusedImport(
 		computed = true
 		file := ctx.SourceFile
 		// Withhold the automatic removal, offering it as a suggestion, when an
-		// unseen tsconfig may name this value import as the JSX factory or when
-		// the declaration header (`import` / `import type` / `import defer`),
-		// the binding itself, or the proposed edit range conflicts with a
-		// TypeScript comment directive. For a default import (`ImportClause`),
-		// checking the declaration header and `binding.Name()` separately
-		// guards diagnostics attached to `import type` / `import defer` without
-		// letting directives inside `{ ... }` block an independent default fix.
+		// unseen tsconfig may name this value import as the JSX factory, when a
+		// JavaScript JSDoc comment references the imported name (so `--fix`
+		// does not break `checkJs`), or when the declaration header
+		// (`import` / `import type` / `import defer`), the binding itself, or
+		// the proposed edit range conflicts with a TypeScript comment
+		// directive. For a default import (`ImportClause`), checking the
+		// declaration header and `binding.Name()` separately guards diagnostics
+		// attached to `import type` / `import defer` without letting directives
+		// inside `{ ... }` block an independent default fix.
 		bindingNode := binding
 		if binding.Kind == ast.KindImportClause && binding.Name() != nil {
 			bindingNode = binding.Name()
 		}
 		withheld = mayBeJSXFactory ||
+			jsdocRefs.Has(bindingID) ||
 			directives.overlapsRange(file, utils.TrimNodeTextRange(file, bindingNode)) ||
 			importHeaderProtectedByDirective(file, binding, directives)
 		if !withheld {
@@ -1061,6 +1086,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	var (
 		removals   importRemovals
 		directives commentDirectiveIndex
+		jsdocRefs  = scopeanalysis.NewJSDocImportIndex(ctx, manager)
 	)
 
 	var (
@@ -1208,12 +1234,14 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 				reportUnusedImport(
 					ctx,
 					reportNode,
+					def.ID,
 					importNode,
 					msg,
 					opts.EnableAutofixRemoval.Imports,
 					mayBeJSXFactory,
 					&removals,
 					&directives,
+					&jsdocRefs,
 				)
 				continue
 			}
@@ -1233,7 +1261,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 				continue
 			}
 			for _, param := range s.Block.Parameters() {
-				if param == nil {
+				if param == nil || utils.IsJSDocCommentSyntax(param) {
 					continue
 				}
 				name := param.Name()

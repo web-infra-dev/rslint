@@ -329,7 +329,7 @@ func markImplicitUses(
 			continue
 		}
 		for _, param := range s.Block.Parameters() {
-			if param == nil {
+			if param == nil || utils.IsJSDocCommentSyntax(param) {
 				continue
 			}
 			if _, seen := visitedParams[param]; seen {
@@ -508,8 +508,23 @@ func markIdentifiersInPattern(
 	collected *collectedVariables,
 	visitedParams *map[*ast.Node]struct{},
 ) {
+	isJS := ast.IsInJSFile(param)
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
+		if isJS {
+			for node.Kind == ast.KindParenthesizedExpression ||
+				node.Kind == ast.KindAsExpression ||
+				node.Kind == ast.KindSatisfiesExpression {
+				unwrapped := utils.JSDocTypeCastExpression(node)
+				if unwrapped == nil {
+					break
+				}
+				node = unwrapped
+			}
+		}
+		if utils.IsJSDocCommentSyntax(node) {
+			return false
+		}
 		if node != param && node.Kind == ast.KindParameter {
 			if *visitedParams == nil {
 				*visitedParams = make(map[*ast.Node]struct{})
@@ -554,7 +569,7 @@ func visitAmbientModulesInStatements(
 	collected *collectedVariables,
 ) {
 	for _, stmt := range statements {
-		if stmt == nil || stmt.Kind != ast.KindModuleDeclaration {
+		if stmt == nil || stmt.Kind != ast.KindModuleDeclaration || utils.IsJSDocCommentSyntax(stmt) {
 			continue
 		}
 		visitAmbientModule(stmt, isDeclFile, insideAmbientNamespace, manager, collected)
@@ -602,7 +617,7 @@ func markAmbientContainerStatements(statements []*ast.Node, containerScope *scop
 		}
 	}
 	for _, stmt := range statements {
-		if stmt == nil {
+		if stmt == nil || utils.IsJSDocCommentSyntax(stmt) {
 			continue
 		}
 		switch stmt.Kind {
@@ -637,7 +652,7 @@ func markAmbientContainerStatements(statements []*ast.Node, containerScope *scop
 
 func hasOverridingExportStatement(statements []*ast.Node) bool {
 	for _, stmt := range statements {
-		if stmt == nil {
+		if stmt == nil || utils.IsJSDocCommentSyntax(stmt) {
 			continue
 		}
 		switch stmt.Kind {
@@ -652,7 +667,7 @@ func hasOverridingExportStatement(statements []*ast.Node) bool {
 				return true
 			}
 			if ea.Expression != nil {
-				if expr := ast.SkipParentheses(ea.Expression); expr != nil && expr.Kind == ast.KindIdentifier {
+				if expr := utils.ESTreeRuntimeExpression(ea.Expression); expr != nil && expr.Kind == ast.KindIdentifier {
 					return true
 				}
 			}
@@ -664,13 +679,13 @@ func hasOverridingExportStatement(statements []*ast.Node) bool {
 // isForInOfSingleReturnIdentifier reports whether `id` is the bare identifier
 // target of a single-return for-in/for-of loop (`for (key in obj) return;`).
 func isForInOfSingleReturnIdentifier(id *ast.Node) bool {
-	parent := ast.WalkUpParenthesizedExpressions(id.Parent)
+	parent := utils.ESTreeParent(id)
 	if parent == nil || !ast.IsForInOrOfStatement(parent) {
 		return false
 	}
 	stmt := parent.AsForInOrOfStatement()
 	return stmt != nil && stmt.Initializer != nil &&
-		ast.SkipParentheses(stmt.Initializer) == id &&
+		utils.ESTreeRuntimeExpression(stmt.Initializer) == id &&
 		forInBodyIsSingleReturn(stmt.Statement)
 }
 
@@ -743,6 +758,9 @@ func markClassicJSXFactoryUses(
 		if remainingFactory == 0 && remainingFragment == 0 {
 			return true
 		}
+		if utils.IsJSDocCommentSyntax(node) {
+			return false
+		}
 		switch node.Kind {
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
 			if remainingFactory > 0 && markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums) {
@@ -807,6 +825,9 @@ func markPragmaJSXFactoryUses(
 	visit = func(node *ast.Node) bool {
 		if !needFactory && !needFragment {
 			return true
+		}
+		if utils.IsJSDocCommentSyntax(node) {
+			return false
 		}
 		switch node.Kind {
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
@@ -1039,7 +1060,7 @@ func hasMeaningfulReadReference(lv *logicalVariable) bool {
 		case scope.DefVariable:
 			if varDecl := variableDeclarationOfDef(def); varDecl != nil {
 				if init := varDecl.AsVariableDeclaration().Initializer; init != nil {
-					unwrapped := ast.SkipParentheses(init)
+					unwrapped := utils.ESTreeRuntimeExpression(init)
 					if unwrapped != nil && ast.IsFunctionExpressionOrArrowFunction(unwrapped) {
 						addSelfScope(unwrapped)
 					}
@@ -1135,12 +1156,12 @@ func getRhsNode(ref classifiedReference, varScope *scope.Scope, prevRhsNode *ast
 	if !ref.isWrite {
 		return nil
 	}
-	assignParent := ast.WalkUpParenthesizedExpressions(id.Parent)
+	assignParent := utils.ESTreeParent(id)
 	if assignParent == nil || assignParent.Kind != ast.KindBinaryExpression {
 		return nil
 	}
 	bin := assignParent.AsBinaryExpression()
-	if bin == nil || !ast.IsAssignmentOperator(bin.OperatorToken.Kind) || ast.SkipParentheses(bin.Left) != id {
+	if bin == nil || !ast.IsAssignmentOperator(bin.OperatorToken.Kind) || utils.ESTreeRuntimeExpression(bin.Left) != id {
 		return nil
 	}
 	if !isUnusedExpression(assignParent) {
@@ -1159,7 +1180,7 @@ func isReadForItself(ref classifiedReference, rhsNode *ast.Node) bool {
 	}
 	id := ref.ref.Identifier
 	if ref.isWrite {
-		parent := ast.WalkUpParenthesizedExpressions(id.Parent)
+		parent := utils.ESTreeParent(id)
 		if parent != nil {
 			switch parent.Kind {
 			case ast.KindBinaryExpression:
@@ -1167,7 +1188,7 @@ func isReadForItself(ref classifiedReference, rhsNode *ast.Node) bool {
 				if bin != nil &&
 					ast.IsCompoundAssignment(bin.OperatorToken.Kind) &&
 					!ast.IsLogicalOrCoalescingAssignmentOperator(bin.OperatorToken.Kind) &&
-					ast.SkipParentheses(bin.Left) == id &&
+					utils.ESTreeRuntimeExpression(bin.Left) == id &&
 					isUnusedExpression(parent) {
 					return true
 				}
