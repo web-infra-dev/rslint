@@ -1,4 +1,3 @@
-// cspell:ignore jsxfrag jsxruntime jsximportsource
 package no_unused_vars
 
 import (
@@ -8,11 +7,11 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 //go:embed no_unused_vars.schema.json
@@ -1879,80 +1878,6 @@ func binderSymbolByName(node *ast.Node, name string, meaning ast.SymbolFlags) *a
 	return nil
 }
 
-type jsxFactoryNames struct {
-	factory  string
-	fragment string
-}
-
-// classicJsxFactories reads the transform inputs without requiring a checker.
-// Preserve-mode files need an explicit classic runtime, factory, or pragma;
-// merely having JSX does not make an otherwise-unused React binding used.
-func classicJsxFactories(ctx rule.RuleContext) jsxFactoryNames {
-	if ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
-		return jsxFactoryNames{}
-	}
-	options := &core.CompilerOptions{}
-	if ctx.Program() != nil {
-		options = ctx.Program().Options()
-	}
-	file := ctx.SourceFile
-	pragma := func(name string) string {
-		return ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(file, name), "factory")
-	}
-	reactSettings, _ := ctx.Settings["react"].(map[string]interface{})
-	setting := func(name string) string {
-		value, _ := reactSettings[name].(string)
-		return value
-	}
-	factoryPragma, fragmentPragma := pragma("jsx"), pragma("jsxfrag")
-	factorySetting, fragmentSetting := setting("pragma"), setting("fragment")
-
-	// Resolve an explicit runtime before using factory declarations to infer
-	// classic JSX. A stale factory never overrides an explicit automatic runtime.
-	// File pragmas override settings; settings override the project's transform.
-	runtime := pragma("jsxruntime")
-	if runtime != "classic" && runtime != "automatic" {
-		switch {
-		case pragma("jsximportsource") != "":
-			runtime = "automatic"
-		case setting("runtime") == "classic" || setting("runtime") == "automatic":
-			runtime = setting("runtime")
-		case ast.GetJSXImplicitImportBase(options, file) != "":
-			runtime = "automatic"
-		case options.Jsx == core.JsxEmitReact:
-			runtime = "classic"
-		case factoryPragma != "" || fragmentPragma != "" ||
-			factorySetting != "" || fragmentSetting != "" ||
-			options.JsxFactory != "" || options.JsxFragmentFactory != "" || options.ReactNamespace != "":
-			runtime = "classic"
-		}
-	}
-	if runtime != "classic" {
-		return jsxFactoryNames{}
-	}
-
-	namespace := options.ReactNamespace
-	if namespace == "" {
-		namespace = "React"
-	}
-	rootName := func(names ...string) string {
-		for _, name := range names {
-			if name == "" {
-				continue
-			}
-			if entity := parser.ParseIsolatedEntityName(name); entity != nil {
-				return ast.GetFirstIdentifier(entity).Text()
-			}
-			return ""
-		}
-		return ""
-	}
-	return jsxFactoryNames{
-		factory:  rootName(factoryPragma, factorySetting, options.JsxFactory, namespace+".createElement"),
-		fragment: rootName(fragmentPragma, fragmentSetting, options.JsxFragmentFactory, namespace+".Fragment"),
-	}
-}
-
 // collectLocalExportTargets adds the exact local symbols consumed by one named
 // export declaration. It deliberately ignores source-bearing re-exports: in
 // `export { A } from "mod"`, A does not refer to an in-scope declaration.
@@ -2005,7 +1930,7 @@ func collectLocalExportTargets(refs *rule.RefStore, node *ast.Node, targets map[
 //   - localExportTargets: local symbols consumed by named export declarations
 //   - globalRefsByName: references to tracked inline-global names that are not
 //     shadowed by a local declaration
-func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*ast.Symbol][]*ast.Node, writeRefs map[*ast.Symbol][]*ast.Node, localExportTargets map[*ast.Symbol]bool, globalRefsByName map[string][]*ast.Node, jsxFactories jsxFactoryNames) {
+func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*ast.Symbol][]*ast.Node, writeRefs map[*ast.Symbol][]*ast.Node, localExportTargets map[*ast.Symbol]bool, globalRefsByName map[string][]*ast.Node, jsxFactories scopeanalysis.JSXRuntime) {
 	sf := sourceFile.AsSourceFile()
 	addUsage := func(sym *ast.Symbol, node *ast.Node) {
 		if sym == nil {
@@ -2032,11 +1957,11 @@ func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*
 		collectLocalExportTargets(refs, node, localExportTargets)
 		switch node.Kind {
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
-			markJsxFactoryUsed(node, jsxFactories.factory)
+			markJsxFactoryUsed(node, jsxFactories.Factory)
 		case ast.KindJsxOpeningFragment:
-			markJsxFactoryUsed(node, jsxFactories.factory)
-			if jsxFactories.fragment != jsxFactories.factory {
-				markJsxFactoryUsed(node, jsxFactories.fragment)
+			markJsxFactoryUsed(node, jsxFactories.Factory)
+			if jsxFactories.Fragment != jsxFactories.Factory {
+				markJsxFactoryUsed(node, jsxFactories.Fragment)
 			}
 		}
 
@@ -2388,7 +2313,7 @@ func newRule() rule.Rule {
 				reporter:          reporter,
 			}
 			collected := false
-			jsxFactories := classicJsxFactories(ctx)
+			jsxFactories := scopeanalysis.ClassicJSXRuntimeWithReactSettings(ctx)
 
 			seenWithoutBodyFuncSymbols := make(map[*ast.Symbol]bool)
 

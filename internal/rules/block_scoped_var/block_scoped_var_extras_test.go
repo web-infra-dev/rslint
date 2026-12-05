@@ -6,8 +6,10 @@ package block_scoped_var
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func outOfScopeTSX(code string, errors ...rule_tester.InvalidTestCaseError) rule_tester.InvalidTestCase {
@@ -30,12 +32,44 @@ func scopeErrWithEnd(name string, defLine, defColumn, line, column, endColumn in
 }
 
 func TestBlockScopedVarExtras(t *testing.T) {
+	root := fixtures.GetRootDir()
+	const (
+		reactJSXDevConfig          = "tsconfig.react-jsxdev.json"
+		preserveImportSourceConfig = "tsconfig.preserve-import-source.json"
+		reactJSXStaleFactoryConfig = "tsconfig.react-jsx-stale-factory.json"
+		reactNamespaceConfig       = "tsconfig.react-namespace.json"
+		customFactoryNoFragConfig  = "tsconfig.custom-factory-no-frag.json"
+	)
+	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
+  "compilerOptions": { "jsx": "react-jsxdev", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, preserveImportSourceConfig): `{
+  "compilerOptions": { "jsx": "preserve", "jsxImportSource": "preact", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, reactJSXStaleFactoryConfig): `{
+  "compilerOptions": { "jsx": "react-jsx", "jsxFactory": "preact.h", "jsxFragmentFactory": "preact.Fragment", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, reactNamespaceConfig): `{
+  "compilerOptions": { "jsx": "react", "reactNamespace": "CustomNS", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, customFactoryNoFragConfig): `{
+  "compilerOptions": { "jsx": "react", "jsxFactory": "h", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+	})
 	rule_tester.RunRuleTester(
-		fixtures.GetRootDir(),
+		root,
 		"tsconfig.json",
 		t,
 		&BlockScopedVarRule,
 		[]rule_tester.ValidTestCase{
+			// ---- Automatic JSX runtimes emit no implicit React / factory reference ----
+			{Code: "if(x){var React;}else{var React;}<div/>", Tsx: true, TSConfig: "tsconfig.react-jsx.json"},
+			{Code: "if(x){var React;}else{var React;}<div/>", Tsx: true, TSConfig: reactJSXDevConfig},
+			{Code: "if(x){var React;}else{var React;}<div/>", Tsx: true, TSConfig: preserveImportSourceConfig},
+			{Code: "/** @jsxRuntime automatic */\nif(x){var React;}else{var React;}<div/>", Tsx: true, TSConfig: "tsconfig.react.json"},
+			{Code: "/** @jsxImportSource preact */\nif(x){var React;}else{var React;}<div/>", Tsx: true, TSConfig: "tsconfig.react.json"},
+			{Code: "if(x){var preact;}else{var preact;}<></>", Tsx: true, TSConfig: reactJSXStaleFactoryConfig},
 			// ---- Dimension 1: TS-specific wrappers on an in-scope read ----
 			{Code: "function f() { if (true) { var a = 1; (a).toString(); } }"},
 			{Code: "function f() { if (true) { var a = 1; a!.toString(); } }"},
@@ -333,6 +367,39 @@ func TestBlockScopedVarExtras(t *testing.T) {
 			// ---- React pseudo-reference, with definition-order-sensitive scopes.
 			outOfScopeTSX("if(x){var React;}else{var React;}<div/>",
 				scopeErr("React", 1, 27, 1, 11)),
+			{
+				Code:     "/** @jsxRuntime classic */\nif(x){var React;}else{var React;}<div/>",
+				Tsx:      true,
+				TSConfig: "tsconfig.react-jsx.json",
+				Errors: []rule_tester.InvalidTestCaseError{
+					scopeErr("React", 2, 27, 2, 11),
+				},
+			},
+			{
+				Code:     "/** @jsx h */\n/** @jsxFrag Frag */\nif(x){var h, Frag;}else{var h, Frag;}<></>",
+				Tsx:      true,
+				TSConfig: "tsconfig.react.json",
+				Errors: []rule_tester.InvalidTestCaseError{
+					scopeErr("h", 3, 29, 3, 11),
+					scopeErr("Frag", 3, 32, 3, 14),
+				},
+			},
+			{
+				Code:     "if(x){var CustomNS;}else{var CustomNS;}<div/>",
+				Tsx:      true,
+				TSConfig: reactNamespaceConfig,
+				Errors: []rule_tester.InvalidTestCaseError{
+					scopeErr("CustomNS", 1, 30, 1, 11),
+				},
+			},
+			{
+				Code:     "if(x){var React;}else{var React;}<></>",
+				Tsx:      true,
+				TSConfig: customFactoryNoFragConfig,
+				Errors: []rule_tester.InvalidTestCaseError{
+					scopeErr("React", 1, 27, 1, 11),
+				},
+			},
 			{
 				Code:     "if(x){var preact;}else{var preact;}<></>",
 				Tsx:      true,

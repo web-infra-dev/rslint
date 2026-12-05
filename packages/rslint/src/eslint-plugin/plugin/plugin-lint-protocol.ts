@@ -33,6 +33,15 @@ export interface EslintPluginLintRequest {
       settings?: Record<string, unknown>;
       typeServices?: PluginFileTypeServices;
       /**
+       * Pre-resolved JSX scope options projected by Go from tsconfig and
+       * leading file pragmas (`scopeanalysis.ResolveJSXRuntime`). Null values
+       * disable implicit factory/fragment references (e.g. automatic JSX).
+       */
+      jsxScope?: {
+        readonly pragma: string | null;
+        readonly fragment: string | null;
+      };
+      /**
        * The owning config's absolute filesystem directory in the same form the
        * host used as its `ConfigDescriptor.configDirectory`.
        * The worker uses it to pick the right `LoadedPlugins`. Empty when
@@ -104,6 +113,7 @@ export function buildPluginLintTasks(
     frame: f.frame,
     languageOptions: f.languageOptions as never,
     typeServices: f.typeServices,
+    jsxScope: f.jsxScope,
     settings: f.settings,
     rules: sharedRules,
     collectFixes,

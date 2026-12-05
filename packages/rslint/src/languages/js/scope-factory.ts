@@ -41,8 +41,11 @@ import type { GlobalAccess } from './types.js';
 type NormalizedGlobalAccess = 'readonly' | 'writable' | 'off';
 
 export interface ScopeCompilerOptions {
+  readonly jsx?: number;
   readonly jsxFactory?: string;
   readonly jsxFragmentFactory?: string;
+  readonly jsxImportSource?: string;
+  readonly reactNamespace?: string;
   readonly lib?: readonly string[];
   readonly target?: number;
 }
@@ -79,8 +82,8 @@ export interface ScopeFactoryOptions {
    * `nodejsScope` to eslint-scope.
    */
   globalReturn?: boolean;
-  jsxPragma?: string;
-  jsxFragmentName?: string;
+  jsxPragma?: string | null;
+  jsxFragmentName?: string | null;
   /**
    * Force the TypeScript scope analyzer even for `.js`/`.jsx` files (e.g.
    * when TypeScript parserServices are attached).
@@ -136,12 +139,19 @@ export function makeScopeManagerFactory(
 function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
   const ecmaVersion = normalizeEcmaVersion(opts.ecmaVersion);
   const program = opts.parserServices?.program;
-  const hasTsParserServices = opts.useTsScope === true || program !== undefined;
+  const hasTsParserServices =
+    opts.useTsScope === true ||
+    program !== undefined ||
+    opts.compilerOptions !== undefined;
   if (shouldUseTsScopeManager(opts.filePath) || hasTsParserServices) {
     const compiler = opts.compilerOptions ?? program?.getCompilerOptions();
     const tsScope = tsScopeManagerPkg as unknown as {
       analyze: (ast: object, options?: object) => unknown;
     };
+    const jsxOptions =
+      opts.jsxPragma !== undefined && opts.jsxFragmentName !== undefined
+        ? { jsxPragma: opts.jsxPragma, jsxFragmentName: opts.jsxFragmentName }
+        : resolveFallbackJsxScope(compiler, hasTsParserServices);
     const scopeManager = tsScope.analyze(ast, {
       sourceType: opts.sourceType ?? 'module',
       // eslint-scope (the JS-side analyzer) auto-enables nodejsScope
@@ -162,14 +172,12 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
       // strict, producing false-positives for `no-shadow-restricted-
       // names` and similar in legacy bundles.
       impliedStrict: opts.impliedStrict ?? false,
-      // A factory such as preact.h references the binding named preact.
-      jsxPragma: opts.jsxPragma ?? compiler?.jsxFactory?.split('.')[0].trim(),
-      // TypeScript files on the ordinary CLI historically use Fragment.
+      jsxPragma:
+        opts.jsxPragma !== undefined ? opts.jsxPragma : jsxOptions.jsxPragma,
       jsxFragmentName:
-        opts.jsxFragmentName ??
-        (!hasTsParserServices
-          ? 'Fragment'
-          : compiler?.jsxFragmentFactory?.split('.')[0].trim()),
+        opts.jsxFragmentName !== undefined
+          ? opts.jsxFragmentName
+          : jsxOptions.jsxFragmentName,
       lib: compiler && scopeLibs(compiler.lib, compiler.target),
     });
     return scopeManager;
@@ -613,4 +621,38 @@ function normalizeGlobalAccess(
       // validation cannot become an invalid eslintImplicitGlobalSetting.
       return undefined;
   }
+}
+
+// Matches TypeScript's JsxEmit numeric enum values (ReactJSX=4, ReactJSXDev=5).
+const JSX_EMIT_REACT_JSX = 4;
+const JSX_EMIT_REACT_JSX_DEV = 5;
+
+/**
+ * Fallback JSX scope defaults for standalone JS callers (tests and direct
+ * `lintFile` invocations without Go's pre-resolved `jsxScope`). Production CLI,
+ * API, and LSP runs receive authoritative `jsxPragma` / `jsxFragmentName` from
+ * Go's `scopeanalysis.ResolveJSXRuntime`.
+ */
+function resolveFallbackJsxScope(
+  compiler: ScopeCompilerOptions | undefined,
+  hasTsParserServices: boolean,
+): { jsxPragma: string | null; jsxFragmentName: string | null } {
+  if (
+    compiler?.jsx === JSX_EMIT_REACT_JSX ||
+    compiler?.jsx === JSX_EMIT_REACT_JSX_DEV ||
+    Boolean(compiler?.jsxImportSource)
+  ) {
+    return { jsxPragma: null, jsxFragmentName: null };
+  }
+  const namespace = compiler?.reactNamespace?.split('.')[0].trim() || 'React';
+  const factory =
+    compiler?.jsxFactory?.split('.')[0].trim() ||
+    (compiler?.jsxFactory ? 'React' : namespace);
+  let fragment: string | null = !hasTsParserServices
+    ? 'Fragment'
+    : compiler?.jsxFragmentFactory?.split('.')[0].trim() || null;
+  if (fragment === null && factory !== namespace) {
+    fragment = namespace;
+  }
+  return { jsxPragma: factory, jsxFragmentName: fragment };
 }

@@ -723,6 +723,39 @@ func TestEslintPluginWire_RoundTrip(t *testing.T) {
 			t.Errorf("request file JSON missing key %q", k)
 		}
 	}
+	if _, ok := f0["jsxScope"]; ok {
+		t.Error(`request file JSON unexpectedly contains "jsxScope" when nil`)
+	}
+
+	// Pin JSXScope wire serialization for both automatic (null/null) and classic
+	// (string/string) payloads against plugin-lint-protocol.ts.
+	h, frag := "h", "Frag"
+	jsxReq := EslintPluginLintRequest{
+		Files: []EslintPluginLintFile{
+			{Path: "/proj/auto.tsx", Frame: []byte("export {};"), JSXScope: &EslintPluginJSXScope{}},
+			{Path: "/proj/classic.tsx", Frame: []byte("export {};"), JSXScope: &EslintPluginJSXScope{Pragma: &h, Fragment: &frag}},
+		},
+	}
+	jsxData, err := json.Marshal(jsxReq)
+	if err != nil {
+		t.Fatalf("marshal jsxScope request: %v", err)
+	}
+	var jsxGot map[string]any
+	if err := json.Unmarshal(jsxData, &jsxGot); err != nil {
+		t.Fatalf("unmarshal jsxScope request: %v", err)
+	}
+	jsxFiles := jsxGot["files"].([]any)
+	autoScope := jsxFiles[0].(map[string]any)["jsxScope"].(map[string]any)
+	if v, ok := autoScope["pragma"]; !ok || v != nil {
+		t.Errorf("automatic jsxScope.pragma = %#v (present=%v), want explicit null", v, ok)
+	}
+	if v, ok := autoScope["fragment"]; !ok || v != nil {
+		t.Errorf("automatic jsxScope.fragment = %#v (present=%v), want explicit null", v, ok)
+	}
+	classicScope := jsxFiles[1].(map[string]any)["jsxScope"].(map[string]any)
+	if classicScope["pragma"] != "h" || classicScope["fragment"] != "Frag" {
+		t.Errorf("classic jsxScope = %#v, want pragma=h fragment=Frag", classicScope)
+	}
 	if _, ok := got["rules"].(map[string]any)["p/r"].(map[string]any)["options"]; !ok {
 		t.Error(`request rule JSON missing key "options"`)
 	}

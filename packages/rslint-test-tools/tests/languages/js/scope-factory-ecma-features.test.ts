@@ -18,6 +18,7 @@
 import { describe, test, expect } from 'rstack/test';
 
 import { lintFile } from '../../eslint-plugin/project-frame.js';
+import { lintFile as runLintFile } from '../../../../rslint/src/eslint-plugin/linter/ecma-language-plugin.js';
 import type { LoadedPlugins } from '../../../../rslint/src/eslint-plugin/plugin/plugin-loader.js';
 import type { RuleContext } from '../../../../rslint/src/eslint-plugin/linter/context.js';
 import type { ESTreeNode } from '../../../../rslint/src/languages/js/types.js';
@@ -26,7 +27,7 @@ import {
   seedEcmaGlobals,
   seedGlobals,
 } from '../../../../rslint/src/languages/js/scope-factory.js';
-import { projectSyntax } from './project-frame.js';
+import { projectFrame, projectSyntax } from './project-frame.js';
 
 interface Probe {
   globalScopeType?: string;
@@ -384,5 +385,204 @@ describe('scope-factory: global access aliases', () => {
     expect(variables).toContain(lexical);
     expect(lexical).not.toHaveProperty('writeable');
     expect(lexical).not.toHaveProperty('eslintImplicitGlobalSetting');
+  });
+});
+
+describe('scope-factory: JSX scope projection and compiler fallback', () => {
+  function referenceCountFor(
+    code: string,
+    bindingName: string,
+    options: {
+      filePath?: string;
+      compilerOptions?: {
+        jsx?: number;
+        jsxFactory?: string;
+        jsxFragmentFactory?: string;
+        jsxImportSource?: string;
+        reactNamespace?: string;
+      };
+      useTsScope?: boolean;
+      jsxPragma?: string | null;
+      jsxFragmentName?: string | null;
+    } = {},
+  ): number {
+    const filePath = options.filePath ?? 'view.tsx';
+    const ast = projectSyntax(filePath, code, 'module').ast;
+    const manager = makeScopeManagerFactory(ast, {
+      filePath,
+      sourceType: 'module',
+      useTsScope: options.useTsScope,
+      compilerOptions: options.compilerOptions,
+      jsxPragma: options.jsxPragma,
+      jsxFragmentName: options.jsxFragmentName,
+    })() as {
+      globalScope: {
+        childScopes: Array<{
+          set: Map<string, { references: unknown[] }>;
+        }>;
+      };
+    };
+    const moduleScope = manager.globalScope.childScopes[0];
+    return moduleScope?.set.get(bindingName)?.references.length ?? -1;
+  }
+
+  test('explicit jsxPragma / jsxFragmentName from Go take precedence over compilerOptions', () => {
+    const reactCode =
+      "import React from 'react';\nexport const el = <div />;\n";
+    expect(
+      referenceCountFor(reactCode, 'React', {
+        compilerOptions: { jsx: 2 },
+        jsxPragma: null,
+        jsxFragmentName: null,
+      }),
+    ).toBe(0);
+
+    const customCode =
+      "import { h, Frag } from 'preact';\nexport const el = <><div /></>;\n";
+    expect(
+      referenceCountFor(customCode, 'h', {
+        compilerOptions: { jsx: 4 },
+        jsxPragma: 'h',
+        jsxFragmentName: 'Frag',
+      }),
+    ).toBe(1);
+    expect(
+      referenceCountFor(customCode, 'Frag', {
+        compilerOptions: { jsx: 4 },
+        jsxPragma: 'h',
+        jsxFragmentName: 'Frag',
+      }),
+    ).toBe(1);
+  });
+
+  test('standalone compilerOptions fallback handles automatic and classic JSX', () => {
+    const reactCode =
+      "import React from 'react';\nexport const el = <div />;\n";
+    expect(
+      referenceCountFor(reactCode, 'React', { compilerOptions: { jsx: 4 } }),
+    ).toBe(0);
+    expect(
+      referenceCountFor(reactCode, 'React', { compilerOptions: { jsx: 5 } }),
+    ).toBe(0);
+    expect(
+      referenceCountFor(reactCode, 'React', {
+        compilerOptions: { jsx: 1, jsxImportSource: 'preact' },
+      }),
+    ).toBe(0);
+    expect(
+      referenceCountFor(reactCode, 'React', { compilerOptions: { jsx: 2 } }),
+    ).toBe(1);
+    expect(
+      referenceCountFor(
+        "import CustomNS from 'custom';\nexport const el = <div />;\n",
+        'CustomNS',
+        { compilerOptions: { jsx: 2, reactNamespace: 'CustomNS' } },
+      ),
+    ).toBe(1);
+    expect(
+      referenceCountFor(
+        "import React from 'react';\nimport { h } from 'preact';\nexport const el = <></>;\n",
+        'React',
+        { compilerOptions: { jsx: 2, jsxFactory: 'h' } },
+      ),
+    ).toBe(1);
+  });
+
+  test('lintFile forwards Go-projected jsxScope and compiler fallback to ScopeManager', () => {
+    const probeRefs = (
+      code: string,
+      bindingName: string,
+      opts: {
+        jsxScope?: {
+          readonly pragma: string | null;
+          readonly fragment: string | null;
+        };
+        compilerOptions?: {
+          jsx?: number;
+          jsxFactory?: string;
+          jsxFragmentFactory?: string;
+          jsxImportSource?: string;
+          reactNamespace?: string;
+        };
+      },
+    ): number => {
+      let count = -1;
+      const plugins: LoadedPlugins = {
+        plugins: [],
+        rules: new Map<string, unknown>([
+          [
+            'stub/jsx-refs',
+            {
+              meta: { name: 'jsx-refs' },
+              create(ctx: RuleContext) {
+                return {
+                  Program() {
+                    const sm = ctx.sourceCode.scopeManager as {
+                      globalScope: {
+                        childScopes: Array<{
+                          set: Map<string, { references: unknown[] }>;
+                        }>;
+                      };
+                    };
+                    count =
+                      sm.globalScope.childScopes[0]?.set.get(bindingName)
+                        ?.references.length ?? -1;
+                  },
+                };
+              },
+            },
+          ],
+        ]),
+      };
+      const result = runLintFile(
+        {
+          filePath: 'view.tsx',
+          frame: projectFrame('view.tsx', code, 'module'),
+          jsxScope: opts.jsxScope,
+          rules: { 'stub/jsx-refs': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        plugins,
+        opts.compilerOptions
+          ? () =>
+              ({
+                program: {
+                  getCompilerOptions: () => opts.compilerOptions,
+                },
+              }) as unknown as ReturnType<
+                NonNullable<Parameters<typeof runLintFile>[2]>
+              >
+          : undefined,
+      );
+      expect(result.ruleErrors).toBeUndefined();
+      return count;
+    };
+
+    const reactCode =
+      "import React from 'react';\nexport const el = <div />;\n";
+    // Pre-resolved jsxScope from Go overrides compilerOptions without re-parsing pragmas.
+    expect(
+      probeRefs(reactCode, 'React', {
+        jsxScope: { pragma: null, fragment: null },
+        compilerOptions: { jsx: 2 },
+      }),
+    ).toBe(0);
+    expect(
+      probeRefs(
+        "import { h, Frag } from 'preact';\nexport const el = <><div /></>;\n",
+        'Frag',
+        { jsxScope: { pragma: 'h', fragment: 'Frag' } },
+      ),
+    ).toBe(1);
+    // Standalone lintFile without jsxScope falls back to compilerOptions.
+    expect(probeRefs(reactCode, 'React', { compilerOptions: { jsx: 4 } })).toBe(
+      0,
+    );
+    expect(
+      probeRefs(reactCode, 'React', {
+        compilerOptions: { jsx: 1, jsxImportSource: 'preact' },
+      }),
+    ).toBe(0);
   });
 });

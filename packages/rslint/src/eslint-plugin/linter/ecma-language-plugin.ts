@@ -100,6 +100,11 @@ export interface RuleConfig {
 export interface LintFileRequest {
   filePath: string;
   typeServices?: PluginFileTypeServices;
+  /** Pre-resolved JSX scope options projected by Go (`EslintPluginJSXScope`). */
+  jsxScope?: {
+    readonly pragma: string | null;
+    readonly fragment: string | null;
+  };
   /** Workers materialize ordinary objects from owned bytes after the last native read. */
   frame: Uint8Array | SharedBytes;
   languageOptions?: LanguageOptions;
@@ -286,8 +291,11 @@ function lintFileBody(
     : undefined;
   const scopeCompilerOptions = compilerOptions
     ? {
+        jsx: compilerOptions.jsx,
         jsxFactory: compilerOptions.jsxFactory,
         jsxFragmentFactory: compilerOptions.jsxFragmentFactory,
+        jsxImportSource: compilerOptions.jsxImportSource,
+        reactNamespace: compilerOptions.reactNamespace,
         lib: compilerOptions.lib ? [...compilerOptions.lib] : undefined,
         target: compilerOptions.target,
       }
@@ -304,6 +312,8 @@ function lintFileBody(
     // are filled in by `scope-factory` to match ESLint v10.
     impliedStrict: ecmaFeatures?.impliedStrict,
     globalReturn: ecmaFeatures?.globalReturn,
+    jsxPragma: req.jsxScope?.pragma,
+    jsxFragmentName: req.jsxScope?.fragment,
     useTsScope: lazyWorkerServices
       ? workerHasTypedProgram
       : parserServices?.program !== undefined,

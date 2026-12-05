@@ -976,3 +976,73 @@ func TestPipelinePluginFailureAppliesToAllLoadedUnits(t *testing.T) {
 		})
 	}
 }
+
+func TestProgressivePluginPreservesJSXScope(t *testing.T) {
+	cases := []struct {
+		name         string
+		compilerOpts string
+		source       string
+		wantPragma   *string
+		wantFragment *string
+	}{
+		{
+			name:         "leading @jsx pragma",
+			compilerOpts: `{"jsx":"react","noLib":true}`,
+			source:       "/** @jsx h */\nimport { h } from './factory';\nexport const view = <div />;\n",
+			wantPragma:   new("h"),
+			wantFragment: new("React"),
+		},
+		{
+			name:         "automatic react-jsx",
+			compilerOpts: `{"jsx":"react-jsx","noLib":true}`,
+			source:       "import React from 'react';\nexport const view = <div />;\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{"app.tsx": tc.source}, tc.compilerOpts)
+			generation := Generation{
+				Native: NativeGeneration{
+					Programs:         wrapTestPrograms(raw),
+					TargetsByProgram: [][]string{{paths["app.tsx"]}},
+					Cwd:              raw.GetCurrentDirectory(),
+					RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{Name: "plugin/check", IsEslintPluginRule: true}}
+					},
+				},
+				Target: TargetProjection{ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil }},
+				Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig { return EslintPluginFileConfig{} }},
+			}
+			presentation := &pipelineProgressiveDiagnostics{}
+			if _, err := RunPipeline(t.Context(), NewProgressiveLintRequest(pipelineTestProvider(generation, nil), ArtifactDemand{}, presentation)); err != nil {
+				t.Fatal(err)
+			}
+			if presentation.run == nil {
+				t.Fatal("expected progressive deferred plugin run")
+			}
+			var gotScope *EslintPluginJSXScope
+			outcome, err := presentation.run.Run(t.Context(), EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+				if len(req.Files) != 1 {
+					return nil, fmt.Errorf("expected 1 file, got %d", len(req.Files))
+				}
+				gotScope = req.Files[0].JSXScope
+				return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+			}))
+			if err := errors.Join(err, outcome.DispatchError); err != nil {
+				t.Fatal(err)
+			}
+			if gotScope == nil {
+				t.Fatal("detached progressive plugin request dropped JSXScope")
+			}
+			equalPtr := func(a, b *string) bool {
+				if a == nil || b == nil {
+					return a == b
+				}
+				return *a == *b
+			}
+			if !equalPtr(gotScope.Pragma, tc.wantPragma) || !equalPtr(gotScope.Fragment, tc.wantFragment) {
+				t.Fatalf("JSXScope = {Pragma:%v, Fragment:%v}, want {Pragma:%v, Fragment:%v}", gotScope.Pragma, gotScope.Fragment, tc.wantPragma, tc.wantFragment)
+			}
+		})
+	}
+}

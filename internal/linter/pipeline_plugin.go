@@ -492,6 +492,7 @@ func detachPluginInput(input EslintPluginFileInput) (EslintPluginFileInput, erro
 		Settings:        settings,
 		Rules:           rules,
 		TypeServices:    input.TypeServices,
+		JSXScope:        cloneEslintPluginJSXScope(input.JSXScope),
 	}, nil
 }
 

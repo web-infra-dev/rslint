@@ -304,6 +304,9 @@ jsonline
 jsonschema
 jsxa
 jsxdev
+jsxfrag
+jsximportsource
+jsxruntime
 jsxtext
 jsxtransforms
 jsxtx

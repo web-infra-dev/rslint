@@ -19,9 +19,21 @@ import (
 
 func TestPreferExportFromExtras(t *testing.T) {
 	root := fixtures.GetRootDir()
-	const verbatimConfig = "tsconfig.verbatim.json"
+	const (
+		verbatimConfig             = "tsconfig.verbatim.json"
+		reactJSXConfig             = "tsconfig.react-jsx.json"
+		reactJSXDevConfig          = "tsconfig.react-jsxdev.json"
+		preserveImportSourceConfig = "tsconfig.preserve-import-source.json"
+		reactJSXStaleFactoryConfig = "tsconfig.react-jsx-stale-factory.json"
+		reactClassicConfig         = "tsconfig.react.json"
+	)
 	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
-		tspath.ResolvePath(root.Dir, verbatimConfig): `{"compilerOptions":{"module":"esnext","verbatimModuleSyntax":true}}`,
+		tspath.ResolvePath(root.Dir, verbatimConfig):             `{"compilerOptions":{"module":"esnext","verbatimModuleSyntax":true}}`,
+		tspath.ResolvePath(root.Dir, reactJSXConfig):             `{"compilerOptions":{"jsx":"react-jsx","target":"esnext","module":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, reactJSXDevConfig):          `{"compilerOptions":{"jsx":"react-jsxdev","target":"esnext","module":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, preserveImportSourceConfig): `{"compilerOptions":{"jsx":"preserve","jsxImportSource":"preact","target":"esnext","module":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, reactJSXStaleFactoryConfig): `{"compilerOptions":{"jsx":"react-jsx","jsxFactory":"h","jsxFragmentFactory":"Fragment","target":"esnext","module":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, reactClassicConfig):         `{"compilerOptions":{"jsx":"react","target":"esnext","module":"esnext","noLib":true}}`,
 	})
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &prefer_export_from.PreferExportFromRule,
 		[]rule_tester.ValidTestCase{
@@ -44,6 +56,55 @@ export const a = value, b = value;`},
 				Code: "import {factory} from 'm';\nexport const React = factory;\nconst element = <div />;",
 				Tsx:  true,
 			},
+			{
+				// `@jsxRuntime classic` overrides `react-jsx`, so React is still used by JSX.
+				Code:     "/** @jsxRuntime classic */\nimport React from 'react';\nexport const element = <div />;\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactJSXConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
+				// Parameter default JSX evaluates outside body declarations, keeping `import React` alive.
+				Code:     "import React from 'react';\nexport function f(a = <div />) { const React = {}; return [a, React]; }\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
+				// Switch discriminant JSX evaluates outside the switch body, keeping `import React` alive.
+				Code:     "import React from 'react';\nswitch (<div />) { case 1: const React = {}; void React; break; }\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
+				// Class expression decorator JSX evaluates outside the class scope, keeping `import React` alive.
+				Code:     "import React from 'react';\ndeclare function dec(x: unknown): ClassDecorator;\nexport const C = @dec(<div />) class React {};\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
+				// Computed method name JSX evaluates outside the method parameter scope, keeping `import React` alive.
+				Code:     "import React from 'react';\nexport class C { [String(<div />)](React: unknown) { return React; } }\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
+				// Non-instantiated namespace does not shadow outer classic JSX factory.
+				Code:     "import React from 'react';\nexport namespace N { namespace React { export type Foo = number; } export const el = <div />; export type U = React.Foo; }\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
+				// Ambient `declare const React` emits no local runtime binding, keeping `import React` alive.
+				Code:     "import * as React from './factory.js';\ntype Factory = typeof React;\nexport namespace Example { declare const React: Factory; export const view = <div />; }\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -65,6 +126,80 @@ export const a = value, b = value;`},
 				Options: map[string]any{"checkUsedVariables": true},
 				Output:  []string{"import React from 'react';\nconst element = <div />;\n\nexport {default as React} from 'react';"},
 				Errors:  []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				// Automatic JSX (`react-jsx`) in TSX does not consume React, so the import is removed.
+				Code:     "import React from 'react';\nexport const element = <div />;\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactJSXConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+				Output:   []string{"\nexport const element = <div />;\n\nexport {default as React} from 'react';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				Code:     "import React from 'react';\nexport const element = <div />;\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactJSXConfig,
+				Options:  map[string]any{"checkUsedVariables": true},
+				Output:   []string{"\nexport const element = <div />;\n\nexport {default as React} from 'react';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				Code:     "import React from 'react';\nexport const element = <div />;\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactJSXDevConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+				Output:   []string{"\nexport const element = <div />;\n\nexport {default as React} from 'react';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				Code:     "import React from 'react';\nexport const element = <div />;\nexport {React};",
+				Tsx:      true,
+				TSConfig: preserveImportSourceConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+				Output:   []string{"\nexport const element = <div />;\n\nexport {default as React} from 'react';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				// Per-file `@jsxRuntime automatic` and `@jsxImportSource` remove React even under classic `jsx: "react"`.
+				Code:     "/** @jsxRuntime automatic */\nimport React from 'react';\nexport const element = <></>;\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+				Output:   []string{"/** @jsxRuntime automatic */\n\nexport const element = <></>;\n\nexport {default as React} from 'react';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 4, 9, 4, 14)},
+			},
+			{
+				Code:     "/** @jsxImportSource preact */\nimport React from 'react';\nexport const element = <div />;\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+				Output:   []string{"/** @jsxImportSource preact */\n\nexport const element = <div />;\n\nexport {default as React} from 'react';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 4, 9, 4, 14)},
+			},
+			{
+				// `react-jsx` ignores stale `jsxFactory` and `jsxFragmentFactory` for both elements and fragments.
+				Code:     "import {h, Fragment} from 'preact';\nexport const element = <><div /></>;\nexport {h, Fragment};",
+				Tsx:      true,
+				TSConfig: reactJSXStaleFactoryConfig,
+				Options:  map[string]any{"checkUsedVariables": false},
+				Output: []string{
+					"import { Fragment} from 'preact';\nexport const element = <><div /></>;\nexport { Fragment};\nexport {h} from 'preact';",
+					"\nexport const element = <><div /></>;\n\nexport {h, Fragment} from 'preact';",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					reexportError("h", 3, 9, 3, 10),
+					reexportError("Fragment", 3, 12, 3, 20),
+				},
+			},
+			{
+				// Parameter default in classic mode keeps `import React` in place when checkUsedVariables is true.
+				Code:     "import React from 'react';\nexport function f(a = <div />) { const React = {}; return [a, React]; }\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Options:  map[string]any{"checkUsedVariables": true},
+				Output:   []string{"import React from 'react';\nexport function f(a = <div />) { const React = {}; return [a, React]; }\n\nexport {default as React} from 'react';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
 			},
 			{
 				Code: `import React from 'react';

@@ -1,13 +1,11 @@
 package block_scoped_var
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 // blockScopedVarReferenceMeaning mirrors RefStore's declaration-space model.
@@ -511,21 +509,14 @@ func (state *blockScopedVarState) addTSXFactoryReferences() {
 		return
 	}
 
-	factoryName := "React"
-	fragmentName := ""
-	if sourceProgram := state.ctx.Program(); sourceProgram != nil {
-		options := sourceProgram.Options()
-		if options.JsxFactory != "" {
-			factoryName = jsxFactoryRoot(options.JsxFactory)
-		}
-		if options.JsxFragmentFactory != "" {
-			fragmentName = jsxFactoryRoot(options.JsxFragmentFactory)
-		}
+	jsx := scopeanalysis.JSXRuntimeFor(state.ctx)
+	if jsx.Automatic {
+		return
 	}
 
 	timeline := jsxTimeline{state: state}
-	timeline.activateChannel(0, factoryName)
-	timeline.activateChannel(1, fragmentName)
+	timeline.activateChannel(0, jsx.Factory)
+	timeline.activateChannel(1, jsx.Fragment)
 	if !timeline.channels[0].active && !timeline.channels[1].active {
 		return
 	}
@@ -539,11 +530,6 @@ func (state *blockScopedVarState) addTSXFactoryReferences() {
 		timeline.popScope()
 	}
 	timeline.popScope()
-}
-
-func jsxFactoryRoot(factory string) string {
-	root, _, _ := strings.Cut(factory, ".")
-	return ecmascript.StringTrim(root)
 }
 
 func (timeline *jsxTimeline) activateChannel(channelIndex int, name string) {
