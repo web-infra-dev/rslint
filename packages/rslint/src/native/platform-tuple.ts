@@ -4,7 +4,7 @@
  * Shared by the native loader (`binding.ts`) and the packaged-isolation
  * test, so they always agree on which platform package to load vs. stage.
  */
-import { execSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 // musl detection (Linux only): a glibc `.node` and a musl `.node` are not
@@ -20,36 +20,68 @@ function isMuslFromFilesystem(): boolean | null {
 }
 
 function isMuslFromReport(): boolean | null {
-  const report = process.report;
-  if (typeof report?.getReport !== 'function') {
+  try {
+    const report = process.report;
+    if (typeof report?.getReport !== 'function') {
+      return null;
+    }
+    // Avoid permanently mutating the host process's `process.report` config
+    // (e.g. VS Code / Electron extension host).
+    const hadExcludeNetwork = 'excludeNetwork' in report;
+    const prevExcludeNetwork: unknown = Reflect.get(report, 'excludeNetwork');
+    let parsed: unknown;
+    try {
+      Reflect.set(report, 'excludeNetwork', true);
+      parsed = report.getReport();
+    } finally {
+      try {
+        if (hadExcludeNetwork) {
+          Reflect.set(report, 'excludeNetwork', prevExcludeNetwork);
+        } else {
+          Reflect.deleteProperty(report, 'excludeNetwork');
+        }
+      } catch {
+        // Ignore read-only or restricted report objects.
+      }
+    }
+    if (parsed === null || typeof parsed !== 'object') {
+      return null;
+    }
+    if ('header' in parsed) {
+      const header = parsed.header;
+      if (
+        header !== null &&
+        typeof header === 'object' &&
+        'glibcVersionRuntime' in header &&
+        header.glibcVersionRuntime
+      ) {
+        return false;
+      }
+    }
+    if ('sharedObjects' in parsed && Array.isArray(parsed.sharedObjects)) {
+      return parsed.sharedObjects.some(
+        (f: unknown) =>
+          typeof f === 'string' &&
+          (f.includes('libc.musl-') || f.includes('ld-musl-')),
+      );
+    }
+    return null;
+  } catch {
     return null;
   }
-  Object.assign(report, { excludeNetwork: true });
-  const parsed = report.getReport();
-  if ('header' in parsed) {
-    const header = parsed.header;
-    if (
-      header !== null &&
-      typeof header === 'object' &&
-      'glibcVersionRuntime' in header &&
-      header.glibcVersionRuntime
-    ) {
-      return false;
-    }
-  }
-  if ('sharedObjects' in parsed && Array.isArray(parsed.sharedObjects)) {
-    return parsed.sharedObjects.some(
-      (f: unknown) =>
-        typeof f === 'string' &&
-        (f.includes('libc.musl-') || f.includes('ld-musl-')),
-    );
-  }
-  return null;
 }
 
 function isMuslFromChildProcess(): boolean {
   try {
-    return execSync('ldd --version', { encoding: 'utf8' }).includes('musl');
+    // musl's `ldd --version` prints to stderr and exits with status 1, so pipe
+    // both streams via spawnSync instead of execSync (which throws and leaks
+    // stderr to the parent process).
+    const result = spawnSync('ldd', ['--version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+    return output.includes('musl');
   } catch {
     return false;
   }
@@ -58,6 +90,9 @@ function isMuslFromChildProcess(): boolean {
 let cachedMusl: boolean | undefined;
 
 export function isMusl(): boolean {
+  if (process.platform !== 'linux') {
+    return false;
+  }
   if (cachedMusl !== undefined) {
     return cachedMusl;
   }

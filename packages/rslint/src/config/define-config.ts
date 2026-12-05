@@ -10,10 +10,10 @@ export type RuleSeverity = 'off' | 'warn' | 'error' | 0 | 1 | 2;
  * `NATIVE_PLUGIN_RESERVED_NAMES` unions these prefixes with the alternate
  * `eslint-plugin-*` declaration names (`NATIVE_PLUGIN_DECL_ALIASES`), so a
  * ported plugin that also has such an alias must be added to BOTH lists here —
- * kept in sync with `internal/config/plugin_declarations.go` (a Go test guards
- * the drift).
+ * kept in sync with `internal/config/plugin_declarations.go` (guarded by
+ * `packages/rslint/tests/define-config.test.ts`).
  */
-const NATIVE_PLUGINS = [
+export const NATIVE_PLUGINS = [
   '@typescript-eslint',
   'import',
   'jest',
@@ -32,7 +32,7 @@ const NATIVE_PLUGINS = [
 // mounted under one of these either: Go would normalize the key
 // onto the bundled prefix, and the gate — which keys off the un-normalized
 // `<prefix>/<rule>` — would then silently drop the community rules.
-const NATIVE_PLUGIN_DECL_ALIASES = [
+export const NATIVE_PLUGIN_DECL_ALIASES = [
   'eslint-plugin-import',
   'eslint-plugin-jest',
   'eslint-plugin-jsx-a11y',

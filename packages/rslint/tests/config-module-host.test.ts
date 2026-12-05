@@ -226,12 +226,32 @@ describe('ConfigModuleHost', () => {
   test('omits eslintPlugins from loadConfigs wire entries while preserving activation metadata', async () => {
     const root = createTempDir();
     const withPlugin = candidate(root, 'with-plugin');
+    let toJsonCalls = 0;
+    const inheritedPluginsEntry = Object.assign(
+      Object.create({
+        plugins: { inherited: { rules: { check: {} } } },
+      }) as Record<string, unknown>,
+      { ignores: ['dist/**'] },
+    );
     const host = new ConfigModuleHost({
       loadCached: async () => [
         {
           plugins: { local: { rules: { ruleB: {}, ruleA: {} } } },
           rules: { 'local/ruleA': 'error' },
+          settings: {
+            marker: {
+              toJSON() {
+                toJsonCalls++;
+                return 'ok';
+              },
+            },
+          },
         },
+        {
+          files: ['src/**/*.ts'],
+          rules: { 'no-console': 'warn' },
+        },
+        inheritedPluginsEntry,
       ],
     });
 
@@ -239,6 +259,7 @@ describe('ConfigModuleHost', () => {
       const loaded = await host.loadConfigs(
         request('tx-wire-strip', [withPlugin]),
       );
+      expect(toJsonCalls).toBe(1);
       expect(loaded.results).toHaveLength(1);
       const first = loaded.results[0];
       expect(first.status).toBe('loaded');
@@ -247,9 +268,20 @@ describe('ConfigModuleHost', () => {
           {
             plugins: ['local'],
             rules: { 'local/ruleA': 'error' },
+            settings: { marker: 'ok' },
+          },
+          {
+            files: ['src/**/*.ts'],
+            rules: { 'no-console': 'warn' },
+          },
+          {
+            ignores: ['dist/**'],
+            plugins: ['inherited'],
           },
         ]);
-        expect('eslintPlugins' in first.entries[0]).toBe(false);
+        expect(
+          first.entries.every((entry) => !('eslintPlugins' in entry)),
+        ).toBe(true);
       }
 
       const { response, plan } = await activateWithPlan(host, 'tx-wire-strip', [
@@ -257,7 +289,17 @@ describe('ConfigModuleHost', () => {
       ]);
       expect(response.eslintPluginEntries).toEqual([
         { prefix: 'local', ruleNames: ['ruleA', 'ruleB'] },
+        { prefix: 'inherited', ruleNames: ['check'] },
       ]);
+      expect(plan.configs[0].entries[0]).toMatchObject({
+        eslintPlugins: { local: { ruleNames: ['ruleA', 'ruleB'] } },
+      });
+      expect('eslintPlugins' in plan.configs[0].entries[1]).toBe(false);
+      expect(plan.configs[0].entries[2]).toMatchObject({
+        ignores: ['dist/**'],
+        plugins: ['inherited'],
+        eslintPlugins: { inherited: { ruleNames: ['check'] } },
+      });
       expect(plan.pluginConfigs).toHaveLength(1);
       expect(plan.pluginConfigs[0].configPath).toBe(withPlugin.configPath);
     } finally {

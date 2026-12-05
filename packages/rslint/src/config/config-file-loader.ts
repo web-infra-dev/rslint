@@ -232,7 +232,7 @@ export function normalizeConfig(config: unknown): Record<string, unknown>[] {
         ? { languageOptions: entry.languageOptions }
         : {}),
       ...(entry.rules !== undefined ? { rules: entry.rules } : {}),
-      ...(hasPlugins ? { plugins } : {}),
+      ...(hasPlugins || pluginPrefixes.length > 0 ? { plugins } : {}),
       ...(entry.settings !== undefined
         ? { settings: entry.settings }
         : needsNonGlobalShapeMarker

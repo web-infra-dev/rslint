@@ -76,6 +76,7 @@ export class PluginHostLifecycle<
   readonly #staged = new Set<THost>();
   readonly #active = new Set<THost>();
   readonly #shutdowns = new WeakMap<THost, Promise<void>>();
+  readonly #pendingShutdowns = new Set<Promise<void>>();
 
   async trackBuild<T>(build: Promise<T>): Promise<T> {
     this.#pendingBuilds.add(build);
@@ -105,21 +106,37 @@ export class PluginHostLifecycle<
     this.#active.delete(host);
     let shutdown = this.#shutdowns.get(host);
     if (!shutdown) {
-      shutdown = host.shutdown();
-      this.#shutdowns.set(host, shutdown);
+      const pending = Promise.resolve().then(async () => {
+        await host.shutdown();
+      });
+      shutdown = pending;
+      this.#shutdowns.set(host, pending);
+      this.#pendingShutdowns.add(pending);
+      const clear = (): void => {
+        this.#pendingShutdowns.delete(pending);
+      };
+      void pending.then(clear, clear);
     }
     await shutdown;
   }
 
   async shutdownAll(): Promise<void> {
-    while (this.#pendingBuilds.size > 0) {
-      await Promise.allSettled([...this.#pendingBuilds]);
+    while (
+      this.#pendingBuilds.size > 0 ||
+      this.#staged.size > 0 ||
+      this.#active.size > 0 ||
+      this.#pendingShutdowns.size > 0
+    ) {
+      if (this.#pendingBuilds.size > 0) {
+        await Promise.allSettled([...this.#pendingBuilds]);
+      }
+      for (const host of new Set([...this.#staged, ...this.#active])) {
+        void this.shutdown(host).catch(() => undefined);
+      }
+      if (this.#pendingShutdowns.size > 0) {
+        await Promise.allSettled([...this.#pendingShutdowns]);
+      }
     }
-    const shutdowns: Promise<void>[] = [];
-    for (const host of new Set([...this.#staged, ...this.#active])) {
-      shutdowns.push(this.shutdown(host));
-    }
-    await Promise.allSettled(shutdowns);
   }
 }
 

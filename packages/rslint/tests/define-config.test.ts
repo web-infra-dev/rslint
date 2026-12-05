@@ -4,6 +4,8 @@ import { describe, test, expect } from 'rstack/test';
 import {
   defineConfig,
   globalIgnores,
+  NATIVE_PLUGINS,
+  NATIVE_PLUGIN_DECL_ALIASES,
   NATIVE_PLUGIN_RESERVED_NAMES,
 } from '../src/config/define-config.js';
 import type {
@@ -181,19 +183,37 @@ describe('NATIVE_PLUGIN_RESERVED_NAMES cross-language sync', () => {
       );
     }
 
-    const expectedNames = new Set<string>();
-    const lineRe =
-      /ruleNamespace:\s*"([^"]+)"\s*,\s*declarationNames:\s*\[\]string\{([^}]+)\}/g;
-    for (const match of blockMatch[1].matchAll(lineRe)) {
-      expectedNames.add(match[1]);
-      for (const nameMatch of match[2].matchAll(/"([^"]+)"/g)) {
-        expectedNames.add(nameMatch[1]);
+    const expectedNamespaces = new Set<string>();
+    const expectedAliases = new Set<string>();
+    const entryRe =
+      /\{\s*ruleNamespace:\s*"([^"]+)"\s*,\s*declarationNames:\s*\[\]string\{([^}]+)\}\s*,?\s*\}/g;
+    let remainder = blockMatch[1];
+    for (const match of blockMatch[1].matchAll(entryRe)) {
+      const namespace = match[1];
+      expectedNamespaces.add(namespace);
+      const rawNames = match[2];
+      let namesRemainder = rawNames;
+      for (const nameMatch of rawNames.matchAll(/"([^"]+)"/g)) {
+        if (nameMatch[1] !== namespace) {
+          expectedAliases.add(nameMatch[1]);
+        }
+        namesRemainder = namesRemainder.replace(nameMatch[0], '');
       }
+      // Reject unparsed tokens inside declarationNames (e.g. raw strings or constants).
+      expect(namesRemainder.replace(/[\s,]/g, '')).toBe('');
+      remainder = remainder.replace(match[0], '');
     }
 
-    expect(expectedNames.size).toBeGreaterThan(0);
+    // Reject unparsed struct entries (e.g. reordered fields or newly added fields)
+    // so the sync test cannot silently skip a Go entry.
+    expect(remainder.replace(/[\s,]/g, '')).toBe('');
+    expect(expectedNamespaces.size).toBeGreaterThan(0);
+    expect([...NATIVE_PLUGINS].sort()).toEqual([...expectedNamespaces].sort());
+    expect([...NATIVE_PLUGIN_DECL_ALIASES].sort()).toEqual(
+      [...expectedAliases].sort(),
+    );
     expect([...NATIVE_PLUGIN_RESERVED_NAMES].sort()).toEqual(
-      [...expectedNames].sort(),
+      [...new Set([...expectedNamespaces, ...expectedAliases])].sort(),
     );
   });
 });
