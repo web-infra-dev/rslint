@@ -56,5 +56,10 @@ export interface TypeServiceWorkerResponse {
   descriptor?: TypeServiceDescriptor;
   projection?: TypeServiceProjectionData & { tree: Uint8Array };
   packets?: readonly Uint8Array[];
-  source?: { fileName: string; path?: string; tree?: Uint8Array };
+  source?: {
+    fileName: string;
+    path?: string;
+    languageVersion?: number;
+    tree?: Uint8Array;
+  };
 }

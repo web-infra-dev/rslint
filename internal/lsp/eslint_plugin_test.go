@@ -2185,18 +2185,18 @@ func TestEditorPluginDiagnosticsAndFixAllPreserveJSXScope(t *testing.T) {
 	})
 	s.eslintPluginConfigGeneration = "jsx-scope-gen"
 
-	assertPragma := func(t *testing.T, label string, got *linter.EslintPluginJSXScope) {
+	assertPragma := func(t *testing.T, label string, got *linter.EslintPluginScope) {
 		t.Helper()
-		if got == nil || got.Pragma == nil || *got.Pragma != "h" {
-			t.Fatalf("%s: JSXScope = %+v, want Pragma=\"h\"", label, got)
+		if got == nil || !got.TypeScript || got.JSXPragma == nil || *got.JSXPragma != "h" {
+			t.Fatalf("%s: Scope = %+v, want TypeScript=true JSXPragma=\"h\"", label, got)
 		}
 	}
 
 	// 1. Editor push diagnostics path (detached progressive plugin run).
-	diagScopeCh := make(chan *linter.EslintPluginJSXScope, 1)
+	diagScopeCh := make(chan *linter.EslintPluginScope, 1)
 	s.eslintPluginDispatch = linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
 		if len(req.Files) == 1 {
-			diagScopeCh <- req.Files[0].JSXScope
+			diagScopeCh <- req.Files[0].Scope
 			return &linter.EslintPluginLintResult{Results: []linter.EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
 		}
 		return &linter.EslintPluginLintResult{}, nil
@@ -2212,10 +2212,10 @@ func TestEditorPluginDiagnosticsAndFixAllPreserveJSXScope(t *testing.T) {
 	}
 
 	// 2. Editor Fix All path (speculative autofix loop).
-	var fixAllScope *linter.EslintPluginJSXScope
+	var fixAllScope *linter.EslintPluginScope
 	s.eslintPluginDispatch = linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
 		if len(req.Files) == 1 {
-			fixAllScope = req.Files[0].JSXScope
+			fixAllScope = req.Files[0].Scope
 			return &linter.EslintPluginLintResult{Results: []linter.EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
 		}
 		return &linter.EslintPluginLintResult{}, nil

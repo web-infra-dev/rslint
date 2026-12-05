@@ -717,6 +717,7 @@ describe('original npm typed rules over Go type services', () => {
         const request = {
           filePath: file,
           frame,
+          scope: encoded.scope,
           rules: { [`community/${c.rule}`]: { options: c.options ?? [] } },
           collectFixes: true,
           suggestionsMode: 'eager' as const,

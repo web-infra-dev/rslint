@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 // ErrDeferredPluginRunAlreadyInvoked reports an executor contract violation.
@@ -492,7 +493,7 @@ func detachPluginInput(input EslintPluginFileInput) (EslintPluginFileInput, erro
 		Settings:        settings,
 		Rules:           rules,
 		TypeServices:    input.TypeServices,
-		JSXScope:        cloneEslintPluginJSXScope(input.JSXScope),
+		Scope:           scopeanalysis.ClonePluginScope(input.Scope),
 	}, nil
 }
 

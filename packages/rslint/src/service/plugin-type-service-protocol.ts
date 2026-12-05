@@ -22,7 +22,12 @@ export interface TypeServiceHostResponse {
   descriptor?: TypeServiceDescriptor;
   projection?: TypeServiceProjectionData & { tree: string | Uint8Array };
   packets?: readonly (string | Uint8Array)[];
-  source?: { fileName: string; path?: string; tree?: string | Uint8Array };
+  source?: {
+    fileName: string;
+    path?: string;
+    languageVersion?: number;
+    tree?: string | Uint8Array;
+  };
 }
 export type TypeServiceHostTransport = (
   request: TypeServiceHostRequest,

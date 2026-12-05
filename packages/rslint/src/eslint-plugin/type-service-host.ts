@@ -537,6 +537,7 @@ export class PluginTypeServices {
             source: {
               fileName: result.source.fileName,
               path: result.source.path,
+              languageVersion: result.source.languageVersion,
               tree: result.source.tree ? bytes(result.source.tree) : undefined,
             },
           }

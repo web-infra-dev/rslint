@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/ipc"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
@@ -15,9 +16,10 @@ type typeServiceProjectionAttachment struct {
 }
 
 type typeServiceSourceAttachment struct {
-	FileName       string `json:"fileName"`
-	Path           string `json:"path,omitempty"`
-	TreeAttachment *int   `json:"treeAttachment,omitempty"`
+	FileName        string            `json:"fileName"`
+	Path            string            `json:"path,omitempty"`
+	LanguageVersion core.ScriptTarget `json:"languageVersion,omitempty,omitzero"`
+	TreeAttachment  *int              `json:"treeAttachment,omitempty"`
 }
 
 type typeServiceWireResponse struct {
@@ -96,7 +98,11 @@ func encodeTypeServiceWireResponse(result *linter.EslintPluginTypeResult) any {
 		}
 	}
 	if result.Source != nil {
-		wire.Source = &typeServiceSourceAttachment{FileName: result.Source.FileName, Path: result.Source.Path}
+		wire.Source = &typeServiceSourceAttachment{
+			FileName:        result.Source.FileName,
+			Path:            result.Source.Path,
+			LanguageVersion: result.Source.LanguageVersion,
+		}
 		if len(result.Source.Tree) > 0 {
 			index := len(attachments)
 			wire.Source.TreeAttachment = &index

@@ -59,6 +59,7 @@ export {
 } from './plugin/plugin-lint-protocol.js';
 export type {
   EslintPluginLintRequest,
+  PluginFileScope,
   ResolvedEslintPluginLintRequest,
   EslintPluginLintResult,
 } from './plugin/plugin-lint-protocol.js';

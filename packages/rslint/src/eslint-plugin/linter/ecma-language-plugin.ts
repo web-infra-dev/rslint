@@ -26,6 +26,7 @@
 
 import { getNativeBinding } from '../../native/binding.js';
 import type { PluginFileTypeServices } from '../plugin/type-service-protocol.js';
+import type { PluginFileScope } from '../plugin/plugin-lint-protocol.js';
 import type { SharedBytes } from '../../native/types.js';
 import {
   decodeFrame,
@@ -35,7 +36,6 @@ import {
 import { buildUtf16ToByteMap } from '../../languages/js/positions.js';
 import {
   makeScopeManagerFactory,
-  type ScopeFactoryOptions,
   seedEcmaGlobals,
   seedGlobals,
 } from '../../languages/js/scope-factory.js';
@@ -100,11 +100,8 @@ export interface RuleConfig {
 export interface LintFileRequest {
   filePath: string;
   typeServices?: PluginFileTypeServices;
-  /** Pre-resolved JSX scope options projected by Go (`EslintPluginJSXScope`). */
-  jsxScope?: {
-    readonly pragma: string | null;
-    readonly fragment: string | null;
-  };
+  /** Pre-resolved scope options projected by Go (`EslintPluginScope`). */
+  scope?: PluginFileScope;
   /** Workers materialize ordinary objects from owned bytes after the last native read. */
   frame: Uint8Array | SharedBytes;
   languageOptions?: LanguageOptions;
@@ -178,8 +175,7 @@ function readFrame(req: LintFileRequest): ReturnType<typeof decodeFrame> {
   );
 }
 
-type ParserServices = object &
-  NonNullable<ScopeFactoryOptions['parserServices']>;
+type ParserServices = object & { readonly program?: unknown };
 
 type ParserOptions = NonNullable<
   LintFileRequest['languageOptions']
@@ -257,9 +253,9 @@ function lintFileBody(
   // ── 3. scope-manager factory (lazy) ──────────────────────────────
   // ESLint v10: sourceType / ecmaVersion / globals are top-level fields
   // of `languageOptions`. No legacy positions are accepted.
-  // Lazy SourceCode resources may outlive lintFile and a closed type-service
-  // client. Snapshot compiler options eagerly so deferred getScope() calls
-  // never touch the live Program.
+  // Go pre-projects scope options (`req.scope`), so lazy `getScope()` calls
+  // never touch `parserServices.program` and survive a closed type-service
+  // client without snapshotting compiler options in JS.
   // ESLint v10 guarantees `languageOptions.parserOptions` is an object when a
   // parser runs (e.g. `@typescript-eslint/no-deprecated` destructures it
   // directly). Default missing `parserOptions` to `{}` when parser services
@@ -271,35 +267,11 @@ function lintFileBody(
   const globals = languageOptions?.globals;
   const parserOptions = languageOptions?.parserOptions;
   const ecmaFeatures = parserOptions?.ecmaFeatures;
-  // Standalone lintFile callers pass eager parserServices whose Program may
-  // close before deferred getScope() runs; snapshot compiler options eagerly.
-  // Worker-bridged files carry lazy parserServices:
-  //   - syntaxOnly files have no TypeScript Program (even when parserOptions
-  //     explicitly set project:false / projectService:false), so scope
-  //     selection stays purely extension-based with default JSX Fragment handling.
-  //   - typed files force TS scope without eagerly invoking parserServices.program
-  //     (which would allocate a ProgramView facade even when no rule reads scope).
-  const lazyWorkerServices =
-    parserServices !== undefined && req.typeServices !== undefined;
-  const workerHasTypedProgram =
-    lazyWorkerServices && req.typeServices?.syntaxOnly !== true;
-  const hasTypedProgram = lazyWorkerServices
-    ? workerHasTypedProgram
-    : parserServices?.program != null;
-  const compilerOptions = !lazyWorkerServices
-    ? parserServices?.program?.getCompilerOptions()
-    : undefined;
-  const scopeCompilerOptions = compilerOptions
-    ? {
-        jsx: compilerOptions.jsx,
-        jsxFactory: compilerOptions.jsxFactory,
-        jsxFragmentFactory: compilerOptions.jsxFragmentFactory,
-        jsxImportSource: compilerOptions.jsxImportSource,
-        reactNamespace: compilerOptions.reactNamespace,
-        lib: compilerOptions.lib ? [...compilerOptions.lib] : undefined,
-        target: compilerOptions.target,
-      }
-    : undefined;
+  const scope = req.scope;
+  const hasTypedProgram = () =>
+    req.typeServices !== undefined
+      ? req.typeServices.syntaxOnly !== true
+      : parserServices?.program != null;
   const createScopeManager = makeScopeManagerFactory(ast, {
     filePath: req.filePath,
     sourceType: languageOptions?.sourceType ?? 'module',
@@ -312,11 +284,16 @@ function lintFileBody(
     // are filled in by `scope-factory` to match ESLint v10.
     impliedStrict: ecmaFeatures?.impliedStrict,
     globalReturn: ecmaFeatures?.globalReturn,
-    jsxPragma: req.jsxScope?.pragma,
-    jsxFragmentName: req.jsxScope?.fragment,
-    useTsScope: hasTypedProgram,
-    compilerOptions: scopeCompilerOptions,
-    parserServices: workerHasTypedProgram ? parserServices : undefined,
+    ...(scope !== undefined
+      ? {
+          useTsScope: scope.typescript === true,
+          jsxPragma: scope.jsxPragma ?? null,
+          jsxFragmentName: scope.jsxFragment ?? null,
+          lib: scope.lib,
+        }
+      : {
+          useTsScope: hasTypedProgram() || undefined,
+        }),
   });
   const scopeManagerFactory = () => {
     const sm = createScopeManager();
@@ -476,7 +453,7 @@ function lintFileBody(
       // `project: false`) have no Program. Skip standard `@typescript-eslint`
       // missing-type-info throws instead of failing the file, matching native
       // `RequiresTypeInfo` rule filtering.
-      if (!hasTypedProgram && isMissingTypeInfoError(err, message)) {
+      if (isMissingTypeInfoError(err, message) && !hasTypedProgram()) {
         continue;
       }
       ruleErrors.push({
@@ -531,7 +508,7 @@ function lintFileBody(
     onListenerError: ({ ruleName, selector, node, err }) => {
       if (err instanceof FrameCancelled) throw err;
       const message = (err as Error)?.message ?? String(err);
-      if (!hasTypedProgram && isMissingTypeInfoError(err, message)) {
+      if (isMissingTypeInfoError(err, message) && !hasTypedProgram()) {
         return;
       }
       // Structured rule-level attribution: write one ruleErrors entry

@@ -40,16 +40,6 @@ import type { GlobalAccess } from './types.js';
 
 type NormalizedGlobalAccess = 'readonly' | 'writable' | 'off';
 
-export interface ScopeCompilerOptions {
-  readonly jsx?: number;
-  readonly jsxFactory?: string;
-  readonly jsxFragmentFactory?: string;
-  readonly jsxImportSource?: string;
-  readonly reactNamespace?: string;
-  readonly lib?: readonly string[];
-  readonly target?: number;
-}
-
 /** Subset of options accepted by both analyzers. */
 export interface ScopeFactoryOptions {
   filePath: string;
@@ -85,29 +75,25 @@ export interface ScopeFactoryOptions {
   jsxPragma?: string | null;
   jsxFragmentName?: string | null;
   /**
-   * Force the TypeScript scope analyzer even for `.js`/`.jsx` files (e.g.
-   * when TypeScript parserServices are attached).
+   * Authoritative Go-projected selector between `@typescript-eslint/scope-manager`
+   * (`true`) and `eslint-scope` (`false`). When omitted (standalone JS callers),
+   * falls back to `shouldUseTsScopeManager(filePath)`.
    */
   useTsScope?: boolean;
   /**
-   * Snapshot of compiler options read eagerly from `parserServices.program`
-   * so lazy `getScope()` calls never depend on a live type-service client.
+   * Pre-resolved `@typescript-eslint/scope-manager` lib names projected by Go
+   * so `getScope()` never reads `parserServices.program` or mirrors tsgo's
+   * target-to-lib table in JS.
    */
-  compilerOptions?: ScopeCompilerOptions;
-  parserServices?: {
-    program?: {
-      getCompilerOptions(): ScopeCompilerOptions;
-    } | null;
-  };
+  lib?: readonly string[];
 }
 
 const TS_EXT = new Set(['.ts', '.tsx', '.mts', '.cts']);
 
 /**
- * Returns true when the file should be analyzed by the TS scope-manager.
- * Uses the literal extension; we intentionally don't sniff content to
- * keep this O(1) — if a file is named `.js` but contains TS syntax, that's
- * a parser problem, not a scope-manager-selection problem.
+ * Fallback extension check for standalone JS callers that do not pass Go's
+ * authoritative `useTsScope` flag. Production runs receive `scope.typescript`
+ * directly from Go (`scopeanalysis.ResolvePluginScope`).
  */
 export function shouldUseTsScopeManager(filePath: string): boolean {
   const dot = filePath.lastIndexOf('.');
@@ -138,21 +124,15 @@ export function makeScopeManagerFactory(
 
 function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
   const ecmaVersion = normalizeEcmaVersion(opts.ecmaVersion);
-  const program = opts.parserServices?.program;
-  const hasTsParserServices =
-    opts.useTsScope === true ||
-    program != null ||
-    opts.compilerOptions !== undefined;
-  if (shouldUseTsScopeManager(opts.filePath) || hasTsParserServices) {
-    const compiler = opts.compilerOptions ?? program?.getCompilerOptions();
+  const useTsScope =
+    opts.useTsScope !== undefined
+      ? opts.useTsScope
+      : shouldUseTsScopeManager(opts.filePath);
+  if (useTsScope) {
     const tsScope = tsScopeManagerPkg as unknown as {
       analyze: (ast: object, options?: object) => unknown;
     };
-    const jsxOptions =
-      opts.jsxPragma !== undefined && opts.jsxFragmentName !== undefined
-        ? { jsxPragma: opts.jsxPragma, jsxFragmentName: opts.jsxFragmentName }
-        : resolveFallbackJsxScope(compiler, hasTsParserServices);
-    const scopeManager = tsScope.analyze(ast, {
+    return tsScope.analyze(ast, {
       sourceType: opts.sourceType ?? 'module',
       // eslint-scope (the JS-side analyzer) auto-enables nodejsScope
       // when `sourceType === 'commonjs'` — see its `isImpliedStrict()`
@@ -172,15 +152,10 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
       // strict, producing false-positives for `no-shadow-restricted-
       // names` and similar in legacy bundles.
       impliedStrict: opts.impliedStrict ?? false,
-      jsxPragma:
-        opts.jsxPragma !== undefined ? opts.jsxPragma : jsxOptions.jsxPragma,
-      jsxFragmentName:
-        opts.jsxFragmentName !== undefined
-          ? opts.jsxFragmentName
-          : jsxOptions.jsxFragmentName,
-      lib: compiler && scopeLibs(compiler.lib, compiler.target),
+      jsxPragma: opts.jsxPragma,
+      jsxFragmentName: opts.jsxFragmentName,
+      lib: opts.lib,
     });
-    return scopeManager;
   }
 
   const eslintScope = eslintScopePkg as unknown as {
@@ -207,35 +182,6 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
     // nor the TS analyzer takes globals at construct time, so both paths seed
     // them post-analysis via seedGlobals below.
   });
-}
-
-// Matches TypeScript's ScriptTarget numeric enum (ES2015=2 .. ES2025=12, ESNext=99).
-// Kept local so scope-factory never reaches into @rslint/api internals.
-export const TARGET_DEFAULT_LIB: Readonly<Record<number, string>> = {
-  2: 'es6',
-  3: 'es2016.full',
-  4: 'es2017.full',
-  5: 'es2018.full',
-  6: 'es2019.full',
-  7: 'es2020.full',
-  8: 'es2021.full',
-  9: 'es2022.full',
-  10: 'es2023.full',
-  11: 'es2024.full',
-  12: 'es2025.full',
-  99: 'esnext.full',
-};
-
-function scopeLibs(
-  files: readonly string[] | undefined,
-  target = 12,
-): string[] {
-  if (files)
-    return files.flatMap(
-      (file) =>
-        /lib\.(.+)\.d\.[cm]?ts$/.exec(file.toLowerCase())?.slice(1) ?? [],
-    );
-  return [TARGET_DEFAULT_LIB[target] ?? 'lib'];
 }
 
 // Minimal shape of an eslint-scope Variable that the
@@ -621,38 +567,4 @@ function normalizeGlobalAccess(
       // validation cannot become an invalid eslintImplicitGlobalSetting.
       return undefined;
   }
-}
-
-// Matches TypeScript's JsxEmit numeric enum values (ReactJSX=4, ReactJSXDev=5).
-const JSX_EMIT_REACT_JSX = 4;
-const JSX_EMIT_REACT_JSX_DEV = 5;
-
-/**
- * Fallback JSX scope defaults for standalone JS callers (tests and direct
- * `lintFile` invocations without Go's pre-resolved `jsxScope`). Production CLI,
- * API, and LSP runs receive authoritative `jsxPragma` / `jsxFragmentName` from
- * Go's `scopeanalysis.ResolveJSXRuntime`.
- */
-function resolveFallbackJsxScope(
-  compiler: ScopeCompilerOptions | undefined,
-  hasTsParserServices: boolean,
-): { jsxPragma: string | null; jsxFragmentName: string | null } {
-  if (
-    compiler?.jsx === JSX_EMIT_REACT_JSX ||
-    compiler?.jsx === JSX_EMIT_REACT_JSX_DEV ||
-    Boolean(compiler?.jsxImportSource)
-  ) {
-    return { jsxPragma: null, jsxFragmentName: null };
-  }
-  const namespace = compiler?.reactNamespace?.split('.')[0].trim() || 'React';
-  const factory =
-    compiler?.jsxFactory?.split('.')[0].trim() ||
-    (compiler?.jsxFactory ? 'React' : namespace);
-  let fragment: string | null = !hasTsParserServices
-    ? 'Fragment'
-    : compiler?.jsxFragmentFactory?.split('.')[0].trim() || null;
-  if (fragment === null && factory !== namespace) {
-    fragment = namespace;
-  }
-  return { jsxPragma: factory, jsxFragmentName: fragment };
 }
