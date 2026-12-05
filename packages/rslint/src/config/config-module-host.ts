@@ -64,8 +64,10 @@ interface StoredCandidate {
 interface StoredLoadedResult {
   id: string;
   status: 'loaded';
-  /** JSON is the immutable session copy and exactly matches the wire shape. */
+  /** Full normalized entries kept Node-local for activation / collectPluginMeta. */
   entriesJSON: string;
+  /** Wire-safe entries sent to Go (omits Node-only `eslintPlugins` rule lists). */
+  wireEntriesJSON: string;
   sourceFingerprint: string;
 }
 
@@ -166,12 +168,22 @@ function clonePluginEntries(
   }));
 }
 
+function stripWireOnlyPluginMeta(
+  entries: readonly Record<string, unknown>[],
+): Record<string, unknown>[] {
+  return entries.map((entry) => {
+    if (!('eslintPlugins' in entry)) return entry;
+    const { eslintPlugins: _omitted, ...wireEntry } = entry;
+    return wireEntry;
+  });
+}
+
 function cloneStoredResult(result: StoredLoadResult): ConfigModuleLoadResult {
   if (result.status === 'loaded') {
     return {
       id: result.id,
       status: 'loaded',
-      entries: cloneEntries(result.entriesJSON),
+      entries: cloneEntries(result.wireEntriesJSON),
     };
   }
   return {
@@ -574,8 +586,15 @@ export class ConfigModuleHost {
       const normalized = normalizeConfig(rawConfig);
       // This is the cross-process serialization boundary. Keeping the canonical
       // JSON also prevents a caller mutating a response from corrupting session
-      // state used later by #summarizeEffectiveConfigs.
+      // state used later by #summarizeEffectiveConfigs. Go never consumes
+      // entry-level `eslintPlugins` on loadConfigs (only activateConfigs
+      // delivers plugin metadata), so strip it from wire entries.
       const entriesJSON = JSON.stringify(normalized);
+      const wireEntriesJSON = normalized.some(
+        (entry) => 'eslintPlugins' in entry,
+      )
+        ? JSON.stringify(stripWireOnlyPluginMeta(normalized))
+        : entriesJSON;
       const afterFingerprint = await this.#fingerprint(candidate.configPath);
       if (sourceFingerprint !== afterFingerprint) {
         throw new ConfigSourceChangedError(candidate.configPath);
@@ -584,6 +603,7 @@ export class ConfigModuleHost {
         id: candidate.id,
         status: 'loaded',
         entriesJSON,
+        wireEntriesJSON,
         sourceFingerprint: afterFingerprint,
       };
     } catch (error) {

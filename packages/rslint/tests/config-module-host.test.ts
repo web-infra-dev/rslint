@@ -212,9 +212,54 @@ describe('ConfigModuleHost', () => {
       expect(
         response.results.every(
           (result) =>
-            !('sourceFingerprint' in result) && !('eslintPlugins' in result),
+            !('sourceFingerprint' in result) &&
+            !('eslintPlugins' in result) &&
+            (result.status !== 'loaded' ||
+              result.entries.every((entry) => !('eslintPlugins' in entry))),
         ),
       ).toBe(true);
+    } finally {
+      await cleanupTempDir(root);
+    }
+  });
+
+  test('omits eslintPlugins from loadConfigs wire entries while preserving activation metadata', async () => {
+    const root = createTempDir();
+    const withPlugin = candidate(root, 'with-plugin');
+    const host = new ConfigModuleHost({
+      loadCached: async () => [
+        {
+          plugins: { local: { rules: { ruleB: {}, ruleA: {} } } },
+          rules: { 'local/ruleA': 'error' },
+        },
+      ],
+    });
+
+    try {
+      const loaded = await host.loadConfigs(
+        request('tx-wire-strip', [withPlugin]),
+      );
+      expect(loaded.results).toHaveLength(1);
+      const first = loaded.results[0];
+      expect(first.status).toBe('loaded');
+      if (first.status === 'loaded') {
+        expect(first.entries).toEqual([
+          {
+            plugins: ['local'],
+            rules: { 'local/ruleA': 'error' },
+          },
+        ]);
+        expect('eslintPlugins' in first.entries[0]).toBe(false);
+      }
+
+      const { response, plan } = await activateWithPlan(host, 'tx-wire-strip', [
+        withPlugin.id,
+      ]);
+      expect(response.eslintPluginEntries).toEqual([
+        { prefix: 'local', ruleNames: ['ruleA', 'ruleB'] },
+      ]);
+      expect(plan.pluginConfigs).toHaveLength(1);
+      expect(plan.pluginConfigs[0].configPath).toBe(withPlugin.configPath);
     } finally {
       await cleanupTempDir(root);
     }

@@ -1,5 +1,11 @@
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, test, expect } from 'rstack/test';
-import { defineConfig, globalIgnores } from '../src/config/define-config.js';
+import {
+  defineConfig,
+  globalIgnores,
+  NATIVE_PLUGIN_RESERVED_NAMES,
+} from '../src/config/define-config.js';
 import type {
   ParserOptions,
   RuleEntry,
@@ -150,5 +156,44 @@ describe('defineConfig languageOptions typing', () => {
       { languageOptions: { sourceType: 'script' } },
       { languageOptions: { sourceType: 'commonjs' } },
     ]);
+  });
+});
+
+describe('NATIVE_PLUGIN_RESERVED_NAMES cross-language sync', () => {
+  test('matches bundledPluginDeclarations in internal/config/plugin_declarations.go', () => {
+    const goFile = fileURLToPath(
+      new URL(
+        '../../../internal/config/plugin_declarations.go',
+        import.meta.url,
+      ),
+    );
+    const source = fs
+      .readFileSync(goFile, 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    const blockMatch =
+      /var bundledPluginDeclarations = \[\]bundledPluginDeclaration\{([\s\S]*?)\n\}/.exec(
+        source,
+      );
+    if (!blockMatch) {
+      throw new Error(
+        'bundledPluginDeclarations not found in plugin_declarations.go',
+      );
+    }
+
+    const expectedNames = new Set<string>();
+    const lineRe =
+      /ruleNamespace:\s*"([^"]+)"\s*,\s*declarationNames:\s*\[\]string\{([^}]+)\}/g;
+    for (const match of blockMatch[1].matchAll(lineRe)) {
+      expectedNames.add(match[1]);
+      for (const nameMatch of match[2].matchAll(/"([^"]+)"/g)) {
+        expectedNames.add(nameMatch[1]);
+      }
+    }
+
+    expect(expectedNames.size).toBeGreaterThan(0);
+    expect([...NATIVE_PLUGIN_RESERVED_NAMES].sort()).toEqual(
+      [...expectedNames].sort(),
+    );
   });
 });

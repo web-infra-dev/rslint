@@ -55,7 +55,12 @@ function isMuslFromChildProcess(): boolean {
   }
 }
 
-function isMusl(): boolean {
+let cachedMusl: boolean | undefined;
+
+export function isMusl(): boolean {
+  if (cachedMusl !== undefined) {
+    return cachedMusl;
+  }
   let musl = isMuslFromFilesystem();
   if (musl === null) {
     musl = isMuslFromReport();
@@ -63,7 +68,8 @@ function isMusl(): boolean {
   if (musl === null) {
     musl = isMuslFromChildProcess();
   }
-  return musl ?? false;
+  cachedMusl = musl ?? false;
+  return cachedMusl;
 }
 
 /** The platform tuple, e.g. `darwin-arm64`, `linux-x64-musl`, `win32-x64-msvc`. */
