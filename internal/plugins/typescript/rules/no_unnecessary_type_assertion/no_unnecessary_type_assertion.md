@@ -34,20 +34,18 @@ const x = 3 as const;
 
 ## Differences from upstream
 
-Rslint keeps assertions that your code relies on — including assertions that preserve inferred types or overload selection — so running `--fix` does not introduce new type errors or change behavior.
+Rslint keeps assertions that your code relies on. This helps avoid new type errors, lost type information, or changes in behavior after running `--fix`.
 
-Some assertions are reported without an automatic fix, so their diagnostics remain after `--fix`. This includes generic calls that need explicit type arguments and certain assertions split across lines with comments.
+Some assertions are reported without an automatic fix, so their diagnostics remain after `--fix`. This includes certain assertions split across lines with comments, as well as generic calls—including optional calls such as `db?.list() as Item[] | undefined`—where adding explicit type arguments may be needed instead of simply removing the assertion.
 
-For an assertion on a generic call without explicit type arguments:
+When removing an assertion on a generic call clearly cannot affect type inference (for example, when the call returns `number`), Rslint removes it directly with `--fix` instead of asking for explicit type arguments:
 
-- When removing the assertion does not change the call's inferred type or selected overload, Rslint removes it with `--fix` instead of asking you to add explicit type arguments:
+```typescript
+declare function count<T>(value: T): number;
+const total = count('value') as number; // fixed to `count('value')`
+```
 
-  ```typescript
-  declare function count<T>(value: T): number;
-  const total = count('value') as number; // fixed to `count('value')`
-  ```
-
-- Rslint only asks you to add explicit type arguments when the call actually matches a generic signature whose return type uses those type arguments, including optional calls such as `db?.list() as Item[] | undefined`. If an overloaded call could be affected by removing the assertion, Rslint leaves it in place instead of suggesting invalid type arguments.
+When an overloaded call resolves to a non-generic overload, Rslint does not suggest adding explicit type arguments and keeps the assertion if removing it may be unsafe.
 
 ## Original Documentation
 
