@@ -16,7 +16,7 @@
 //	│  forwards `output` requests/notifications to real stdout  │
 //	└───────────────────────────────────────────────────────────┘
 //
-// Pipeline: start ipc.Channel on the real stdin/stdout → parseLintFlags →
+// Pipeline: parseLintFlags → start ipc.Channel on the real stdin/stdout →
 // wait `init` (or signal) → redirect stdout through `output` frames →
 // dispatch on intent (--help / --init / lint) → run the shared
 // handleLintCommand with a typed Go-discovered catalog → drain output, send
@@ -40,6 +40,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -165,8 +166,9 @@ type runtimePayload struct {
 	// observe this itself (its own stdout is the IPC pipe). Absent (false)
 	// when unavailable (for example in the wasm fallback), which degrades to
 	// colorless output.
-	StdoutIsTTY    bool `json:"stdoutIsTTY,omitempty"`
-	SingleThreaded bool `json:"singleThreaded,omitempty"`
+	StdoutIsTTY    bool  `json:"stdoutIsTTY,omitempty"`
+	SingleThreaded bool  `json:"singleThreaded,omitempty"`
+	StartTimeMs    int64 `json:"startTimeMs,omitempty"`
 }
 
 // initDelivery carries the request and its acknowledgement to the command.
@@ -177,7 +179,7 @@ type initDelivery struct {
 }
 
 // runCLI owns the native CLI process and the connection to its Node host.
-func runCLI(args []string) int {
+func runCLI(args []string, explicitIPC bool) int {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
@@ -190,7 +192,7 @@ func runCLI(args []string) int {
 	defer ch.Close()
 
 	finished := make(chan int, 1)
-	go func() { finished <- runIPCCommand(ch, args) }()
+	go func() { finished <- runIPCCommand(ch, args, explicitIPC) }()
 
 	var exitCode int
 	select {
@@ -211,7 +213,15 @@ func runCLI(args []string) int {
 	return exitCode
 }
 
-func runIPCCommand(ch *ipc.Channel, args []string) int {
+func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
+	baseArgs, help, parseFatal := parseLintFlags(args)
+	if parseFatal != 0 && !explicitIPC {
+		// Direct invocations without `--cli` may have no IPC peer sending
+		// `init`; fail fast instead of blocking on the 60s init timeout.
+		return parseFatal
+	}
+	flagSingleThreaded := baseArgs.SingleThreaded
+
 	initCh := make(chan initDelivery, 1)
 	var initOnce sync.Once
 	ch.SetInboundHandler(func(session context.Context, msg *ipc.Message) (any, error) {
@@ -223,7 +233,11 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 			if err := msg.Decode(&p); err != nil {
 				return nil, fmt.Errorf("decode init: %w", err)
 			}
-			response, receipt := ipc.TrackResponse(map[string]any{"ok": true})
+			reply := map[string]any{"ok": true}
+			if parseFatal == 0 && (flagSingleThreaded || p.Runtime.SingleThreaded) {
+				reply["singleThreaded"] = true
+			}
+			response, receipt := ipc.TrackResponse(reply)
 			// Exactly-once: engine.ts sends one init; defensive vs a buggy peer.
 			initOnce.Do(func() {
 				initCh <- initDelivery{payload: &p, reply: receipt, session: session}
@@ -237,11 +251,6 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 	ch.SetSyncHandler(plugin.HandleSyncTypeServices)
 	ch.Start()
 
-	baseArgs, help, parseFatal := parseLintFlags(args)
-	if parseFatal != 0 {
-		return parseFatal // parseLintFlags already printed to stderr
-	}
-
 	const initTimeout = 60 * time.Second
 	initTimer := time.NewTimer(initTimeout)
 	defer initTimer.Stop()
@@ -250,8 +259,14 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 	select {
 	case delivery = <-initCh:
 	case <-ch.Done():
+		if parseFatal != 0 {
+			return parseFatal
+		}
 		return 2
 	case <-initTimer.C:
+		if parseFatal != 0 {
+			return parseFatal
+		}
 		fmt.Fprintf(os.Stderr, "rslint: timed out waiting for init after %s\n", initTimeout)
 		return 2
 	}
@@ -261,13 +276,27 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 	select {
 	case <-delivery.reply.Done():
 		if delivery.reply.Err() != nil {
+			if parseFatal != 0 {
+				return parseFatal
+			}
 			return 2
 		}
 	case <-ctx.Done():
+		if parseFatal != 0 {
+			return parseFatal
+		}
 		return 2
 	case <-initTimer.C:
+		if parseFatal != 0 {
+			return parseFatal
+		}
 		fmt.Fprintf(os.Stderr, "rslint: timed out waiting for init after %s\n", initTimeout)
 		return 2
+	}
+	if parseFatal != 0 {
+		// Returning after the init acknowledgement lets engine.ts observe the
+		// flag-parse exit code without printing a spurious "init failed" line.
+		return parseFatal
 	}
 	payload := delivery.payload
 
@@ -296,6 +325,9 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 	if payload.Runtime.SingleThreaded {
 		baseArgs.SingleThreaded = true
 	}
+	if payload.Runtime.StartTimeMs > 0 {
+		baseArgs.StartTimeMs = payload.Runtime.StartTimeMs
+	}
 	baseArgs.FS = utils.NewCachedDiskFS()
 
 	// Preserve help/init priority, then reject an invalid payload-authoritative
@@ -305,6 +337,24 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 2
 		}
+		if payload.ConfigDiscovery == nil {
+			payload.ConfigDiscovery = &configDiscoveryPayload{}
+		}
+		if baseArgs.ConfigPath != "" {
+			cwd, err := os.Getwd()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				shutdownPeer(ctx, ch)
+				return 1
+			}
+			resolvedConfigPath, err := validateExplicitConfigPath(baseArgs.ConfigPath, cwd)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				shutdownPeer(ctx, ch)
+				return 1
+			}
+			payload.ConfigDiscovery.ExplicitConfigPath = resolvedConfigPath
+		}
 	}
 
 	// The host sends only discovery intent. Go scans the reachable staged
@@ -312,10 +362,6 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 	// catalog into the shared lint pipeline input. Every lint invocation uses
 	// this path; --init is the only configuration operation that bypasses it.
 	if !help && !baseArgs.Init {
-		if payload.ConfigDiscovery == nil {
-			fmt.Fprintln(os.Stderr, "error: CLI host did not provide config discovery intent")
-			return 2
-		}
 		prepareErr := prepareCLIInputs(ctx, &baseArgs)
 		if prepareErr == nil {
 			prepareErr = discoverCLIConfigCatalog(ctx, &baseArgs, payload, ch)
@@ -389,6 +435,57 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 	}
 
 	return exitCode
+}
+
+// validateExplicitConfigPath resolves a CLI -c/--config path against cwd and
+// verifies that it points to an existing JS/TS config module before discovery.
+func validateExplicitConfigPath(rawPath string, cwd string) (string, error) {
+	resolved, err := resolvePathFromCwd(rawPath, cwd)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve config file %s: %w", rawPath, err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("config file not found: %s", resolved)
+		}
+		return "", fmt.Errorf("cannot access config file %s: %w", resolved, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("config path is a directory: %s", resolved)
+	}
+	if !discovery.IsSupportedConfigModulePath(resolved) {
+		migrationHint := ""
+		ext := filepath.Ext(resolved)
+		if strings.EqualFold(ext, ".json") || strings.EqualFold(ext, ".jsonc") {
+			migrationHint = " Run `rslint --init` to migrate a legacy JSON config."
+		}
+		return "", fmt.Errorf(
+			"unsupported config file: %s\nRslint configs must be JavaScript or TypeScript modules.%s",
+			resolved,
+			migrationHint,
+		)
+	}
+	return resolved, nil
+}
+
+func resolvePathFromCwd(rawPath string, cwd string) (string, error) {
+	if filepath.IsAbs(rawPath) {
+		return filepath.Clean(rawPath), nil
+	}
+	if vol := filepath.VolumeName(rawPath); vol != "" {
+		// Windows drive-relative path such as `C:foo.mjs`. Anchor against cwd
+		// when targeting the same drive; otherwise fall back to OS per-drive cwd.
+		if strings.EqualFold(vol, filepath.VolumeName(cwd)) {
+			return filepath.Join(cwd, rawPath[len(vol):]), nil
+		}
+		return filepath.Abs(rawPath)
+	}
+	if len(rawPath) > 0 && os.IsPathSeparator(rawPath[0]) {
+		// Windows root-relative path such as `\foo.mjs` or `/foo.mjs`.
+		return filepath.Join(filepath.VolumeName(cwd)+string(os.PathSeparator), rawPath), nil
+	}
+	return filepath.Join(cwd, rawPath), nil
 }
 
 // shutdownPeer waits for the host's stdout flush before deferred stderr.

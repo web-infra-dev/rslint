@@ -13,6 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/discovery"
+	"github.com/web-infra-dev/rslint/internal/output"
 	"github.com/web-infra-dev/rslint/internal/suppressions"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
@@ -21,6 +22,7 @@ import (
 // package so each entry point can build it: parseLintFlags from argv, and
 // runCLI additionally from the IPC init-handshake payload.
 type lintArgs struct {
+	ConfigPath     string
 	Init           bool
 	Fix            bool
 	TypeCheck      bool
@@ -145,6 +147,8 @@ func validateTypeCheckOnlyFlags(typeCheckOnly, fix bool, ruleFlags []string) (in
 }
 
 // parseLintFlags parses the lint CLI flags out of argv into a lintArgs.
+// Flags may appear before, after, or interspersed with positional file/glob
+// arguments; everything after "--" is treated verbatim as positional.
 // It uses a fresh FlagSet (not the global flag.CommandLine) so it is
 // callable more than once per process, and ContinueOnError so a bad flag
 // returns a fatal exit code instead of os.Exit-ing past caller cleanup.
@@ -158,9 +162,30 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	var ruleFlags repeatedFlag
 	var suppressRuleFlags repeatedFlag
 	var suppressAll, prune bool
+	var configSet bool
+	var timingSet bool
+	var timingValue string
+
+	setConfig := func(value string) error {
+		configSet = true
+		args.ConfigPath = value
+		return nil
+	}
+	fs.Func("config", "which JS/TS module config file to use", setConfig)
+	fs.Func("c", "which JS/TS module config file to use", setConfig)
 
 	fs.StringVar(&args.Format, "format", "default", "output format")
-	fs.BoolVar(&args.Init, "init", false, "initialize a default config in the current directory")
+	fs.BoolFunc("init", "initialize a default config in the current directory", func(value string) error {
+		switch value {
+		case "true":
+			args.Init = true
+		case "false":
+			args.Init = false
+		default:
+			return errors.New("expected true or false")
+		}
+		return nil
+	})
 	fs.BoolVar(&args.Fix, "fix", false, "automatically fix problems")
 	fs.BoolVar(&args.TypeCheck, "type-check", false, "enable TypeScript type checking")
 	fs.BoolVar(&args.TypeCheckOnly, "type-check-only", false, "run only TypeScript type checking (skip all lint rules)")
@@ -169,14 +194,16 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	fs.BoolVar(&args.NoColor, "no-color", false, "disable colored output")
 	fs.BoolVar(&args.ForceColor, "force-color", false, "force colored output")
 	fs.BoolVar(&args.Quiet, "quiet", false, "report errors only")
-	var timingValue string
-	fs.StringVar(&timingValue, "timing", "", "print a per-rule timing table: 'all' or a top rule count")
+	fs.Func("timing", "print a per-rule timing table: 'all' or a top rule count", func(value string) error {
+		timingSet = true
+		timingValue = value
+		return nil
+	})
 	fs.IntVar(&args.MaxWarnings, "max-warnings", -1, "Number of warnings to trigger nonzero exit code")
 
 	fs.StringVar(&args.TraceOut, "trace", "", "file to put trace to")
 	fs.StringVar(&args.CpuprofOut, "cpuprof", "", "file to put cpu profiling to")
 	fs.BoolVar(&args.SingleThreaded, "singleThreaded", false, "run in single threaded mode")
-	fs.Int64Var(&args.StartTimeMs, "start-time", 0, "internal: epoch milliseconds from Node.js entry point")
 	fs.Var(&ruleFlags, "rule", "rule override, e.g. 'no-console: error' (repeatable)")
 	suppressionBoolFlag(fs, &suppressAll, "suppress-all", "record all lint errors")
 	suppressionBoolFlag(fs, &prune, "prune-suppressions", "remove unused suppressions")
@@ -184,12 +211,41 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	fs.StringVar(&args.Suppressions.Location, "suppressions-location", "", "suppressions file or directory")
 	fs.Var(&suppressRuleFlags, "suppress-rule", "rule IDs to record (repeatable, a,b or \"[a,b]\")")
 
-	if err := fs.Parse(argv); err != nil {
+	flags, positionals, missingValueAt, missingValueErr := normalizeCLIArgs(fs, argv)
+	if missingValueErr != nil && !hasHelpOrInitFlag(flags) {
+		// Parse only flags preceding the missing-value flag so earlier syntax
+		// errors win left-to-right while later unknown/invalid tokens cannot
+		// mask the missing-value diagnostic with a full usage dump.
+		if err := fs.Parse(flags[:missingValueAt]); err != nil {
+			return args, help, 2
+		}
+		fmt.Fprintf(os.Stderr, "error: %v\n", missingValueErr)
+		return args, help, 2
+	}
+	if err := fs.Parse(flags); err != nil {
 		// ContinueOnError: fs already printed the diagnostic to stderr.
 		return args, help, 2
 	}
 	args.RuleFlags = []string(ruleFlags)
-	if !help && len(suppressRuleFlags) > 0 {
+	args.Positional = append(positionals, fs.Args()...)
+
+	// --help and --init take priority over unrelated lint-flag errors.
+	if help || args.Init {
+		return args, help, 0
+	}
+	if missingValueErr != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", missingValueErr)
+		return args, help, 2
+	}
+	if configSet && args.ConfigPath == "" {
+		fmt.Fprintln(os.Stderr, "error: expected a value for --config")
+		return args, help, 2
+	}
+	if _, err := output.ParseFormat(args.Format); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return args, help, 2
+	}
+	if len(suppressRuleFlags) > 0 {
 		rules := []string{}
 		for _, raw := range suppressRuleFlags {
 			parsed, err := parseSuppressRuleList(raw)
@@ -203,8 +259,6 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	}
 	suppressRuleSet := len(suppressRuleFlags) > 0
 	switch {
-	case help:
-		// The flag values were parsed above. Help does not run a suppression mode.
 	case suppressAll && suppressRuleSet || prune && (suppressAll || suppressRuleSet):
 		fmt.Fprintln(os.Stderr, "error: choose only one of --suppress-all, --suppress-rule and --prune-suppressions")
 		return args, help, 2
@@ -213,25 +267,24 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	case prune:
 		args.Suppressions.Mode = suppressions.Prune
 	}
-	if !help && args.TypeCheckOnly && args.Suppressions.Mode != suppressions.Check {
+	if args.TypeCheckOnly && args.Suppressions.Mode != suppressions.Check {
 		fmt.Fprintln(os.Stderr, "error: --type-check-only cannot record or prune lint suppressions")
 		return args, help, 2
 	}
 
-	// The Node.js entry point fills in the default "all" when the user
-	// passes a bare --timing, so the value is always present here.
-	switch {
-	case timingValue == "":
-	case strings.EqualFold(timingValue, "all"):
-		args.Timing = true
-	default:
-		n, err := strconv.Atoi(timingValue)
-		if err != nil || n <= 0 {
-			fmt.Fprintf(os.Stderr, "invalid value %q for flag -timing: expected \"all\" or a positive rule count\n", timingValue)
-			return args, help, 2
+	if timingSet {
+		switch {
+		case strings.EqualFold(timingValue, "all"):
+			args.Timing = true
+		default:
+			n, err := strconv.Atoi(timingValue)
+			if err != nil || n <= 0 {
+				fmt.Fprintf(os.Stderr, "invalid value %q for flag -timing: expected \"all\" or a positive rule count\n", timingValue)
+				return args, help, 2
+			}
+			args.Timing = true
+			args.TimingLimit = n
 		}
-		args.Timing = true
-		args.TimingLimit = n
 	}
 
 	// --type-check-only implies --type-check and skips all lint rules.
@@ -244,9 +297,154 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 		args.TypeCheck = true
 	}
 
-	args.Positional = fs.Args()
-
 	return args, help, 0
+}
+
+type boolFlagValue interface {
+	IsBoolFlag() bool
+}
+
+func isBoolFlag(f *flag.Flag) bool {
+	bf, ok := f.Value.(boolFlagValue)
+	return ok && bf.IsBoolFlag()
+}
+
+// normalizeCLIArgs separates flags from positional arguments using fs as the
+// single flag-definition table so Go's flag.FlagSet can parse flags regardless
+// of position relative to file/glob arguments. It also resolves optional-value
+// --timing ("all" or an integer) and detects missing flag values before
+// reordering can cause a trailing flag to swallow an earlier positional.
+func normalizeCLIArgs(fs *flag.FlagSet, argv []string) (flags []string, positionals []string, missingValueAt int, missingValueErr error) {
+	missingValueAt = -1
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if arg == "--" {
+			positionals = append(positionals, argv[i+1:]...)
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			positionals = append(positionals, arg)
+			continue
+		}
+		numMinuses := 1
+		if arg[1] == '-' {
+			numMinuses = 2
+		}
+		raw := arg[numMinuses:]
+		if len(raw) == 0 || raw[0] == '-' || raw[0] == '=' {
+			flags = append(flags, arg)
+			continue
+		}
+		name, hasValue := raw, false
+		if eq := strings.IndexByte(raw, '='); eq >= 0 {
+			name, hasValue = raw[:eq], true
+		}
+
+		// --timing takes an optional value ("all" or an integer count); a bare
+		// --timing defaults to "all" without consuming a following filename or
+		// flag, and never looks past "--".
+		if name == "timing" {
+			if hasValue {
+				flags = append(flags, arg)
+				continue
+			}
+			if i+1 < len(argv) && isTimingOptionalValue(argv[i+1]) {
+				flags = append(flags, arg, argv[i+1])
+				i++
+			} else {
+				flags = append(flags, "--timing=all")
+			}
+			continue
+		}
+
+		f := fs.Lookup(name)
+		if f == nil || isBoolFlag(f) || hasValue {
+			flags = append(flags, arg)
+			continue
+		}
+		if i+1 >= len(argv) || isMissingValueNextToken(argv[i+1], fs) {
+			if missingValueErr == nil {
+				missingValueErr = fmt.Errorf("expected a value for %s", arg)
+				missingValueAt = len(flags)
+			}
+			continue
+		}
+		flags = append(flags, arg, argv[i+1])
+		i++
+	}
+	return flags, positionals, missingValueAt, missingValueErr
+}
+
+func hasHelpOrInitFlag(flags []string) bool {
+	for _, tok := range flags {
+		if len(tok) < 2 || tok[0] != '-' {
+			continue
+		}
+		raw := tok[1:]
+		if raw[0] == '-' {
+			raw = raw[1:]
+		}
+		name, val, hasVal := raw, "", false
+		if eq := strings.IndexByte(raw, '='); eq >= 0 {
+			name, val, hasVal = raw[:eq], raw[eq+1:], true
+		}
+		switch name {
+		case "help", "h":
+			if !hasVal {
+				return true
+			}
+			if parsed, err := strconv.ParseBool(val); err == nil && parsed {
+				return true
+			}
+		case "init":
+			if !hasVal || val == "true" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isMissingValueNextToken reports whether the next argument after a
+// value-taking flag looks like another option rather than its value.
+// Hyphen-prefixed values like "-1" or "-cpu.pprof" remain allowed because
+// they are not registered flags.
+func isMissingValueNextToken(token string, fs *flag.FlagSet) bool {
+	if strings.HasPrefix(token, "--") {
+		return true
+	}
+	if len(token) >= 2 && token[0] == '-' {
+		raw := token[1:]
+		if eq := strings.IndexByte(raw, '='); eq >= 0 {
+			raw = raw[:eq]
+		}
+		if fs.Lookup(raw) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isTimingOptionalValue(token string) bool {
+	if strings.EqualFold(token, "all") {
+		return true
+	}
+	if token == "" {
+		return false
+	}
+	s := token
+	if s[0] == '-' {
+		s = s[1:]
+		if s == "" {
+			return false
+		}
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // parseSuppressRuleList parses one --suppress-rule occurrence. It accepts a
