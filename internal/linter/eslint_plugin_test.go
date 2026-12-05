@@ -2061,3 +2061,47 @@ func TestProjectPluginFrameSelectsTSESTreeForTypedJS(t *testing.T) {
 		})
 	}
 }
+
+func TestEslintPluginCwdBatchingAndPartRangeClamp(t *testing.T) {
+	text := "const a = 1;\n"
+	sfA := pluginSyntax("/ws-a/a.ts", text)
+	sfB := pluginSyntax("/ws-b/b.ts", text)
+	inputs := []EslintPluginFileInput{
+		{Path: "/ws-a/a.ts", ConfigKey: "/ws-a", Cwd: "/ws-a", Text: &text, SourceFile: sfA, Rules: []rule.ConfiguredRule{pluginRule("p/r", nil, rule.SeverityError)}},
+		{Path: "/ws-b/b.ts", ConfigKey: "/ws-a", Cwd: "/ws-b", Text: &text, SourceFile: sfB, Rules: []rule.ConfiguredRule{pluginRule("p/r", nil, rule.SeverityError)}},
+	}
+	var seenCwds []string
+	var mu sync.Mutex
+	err := DispatchEslintPluginRules(t.Context(), EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		mu.Lock()
+		seenCwds = append(seenCwds, req.Cwd)
+		mu.Unlock()
+		return &EslintPluginLintResult{
+			Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}},
+		}, nil
+	}), inputs, false, SuggestionsModeOff, nil, func(rule.RuleDiagnostic) {})
+	if err != nil {
+		t.Fatalf("DispatchEslintPluginRules: %v", err)
+	}
+	slices.Sort(seenCwds)
+	if !slices.Equal(seenCwds, []string{"/ws-a", "/ws-b"}) {
+		t.Fatalf("seenCwds = %#v, want [/ws-a /ws-b]", seenCwds)
+	}
+
+	// Out-of-bounds and inverted part.SourceRange must clamp safely without panicking.
+	clamp := func(p int) int {
+		return max(0, min(len(text), p))
+	}
+	rebuilt := rebuildEslintPluginFix(EslintPluginFix{
+		Range: [2]int{0, len(text)},
+		Parts: []EslintPluginFixPart{
+			{SourceRange: &[2]int{-5, 5}},
+			{Text: " b"},
+			{SourceRange: &[2]int{10, 4}},
+			{SourceRange: &[2]int{7, 999}},
+		},
+	}, text, clamp)
+	if rebuilt.Text != "const b = 1;\n" {
+		t.Fatalf("rebuilt.Text = %q, want %q", rebuilt.Text, "const b = 1;\n")
+	}
+}

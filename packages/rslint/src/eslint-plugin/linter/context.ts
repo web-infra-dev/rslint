@@ -96,6 +96,8 @@ export interface LanguageOptions {
 export interface CreateContextOptions {
   ruleName: string; // e.g. 'unicorn/no-null'
   filePath: string;
+  /** Working directory exposed as `context.cwd`; defaults to `process.cwd()`. */
+  cwd?: string;
   /** Raw user options (before schema defaults). */
   userOptions: readonly unknown[];
   /** rule.meta.schema for default-filling user options. */
@@ -232,7 +234,7 @@ export function createRuleContext(opts: CreateContextOptions): RuleContext {
   const diagnostics: Diagnostic[] = [];
 
   // Captured at construction so all callsites are stable references.
-  const cwd = process.cwd();
+  const cwd = opts.cwd || process.cwd();
 
   // Build the languageOptions view passed to plugin rules. The wrapper
   // is always present (never undefined) so a rule's

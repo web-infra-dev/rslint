@@ -33,6 +33,7 @@ import * as eslintScopePkg from 'eslint-scope';
 
 import { getVisitorKeys, VISITOR_KEYS } from './visitor-keys.js';
 import {
+  COMMONJS_GLOBALS,
   ECMASCRIPT_GLOBALS,
   LATEST_ECMASCRIPT_VERSION,
 } from './builtin-globals.js';
@@ -493,6 +494,7 @@ function resolveThroughReferences(gs: GlobalScopeLike): void {
 export function seedEcmaGlobals(
   scopeManager: unknown,
   ecmaVersion: number | 'latest' = 'latest',
+  sourceType?: 'module' | 'script' | 'commonjs',
 ): void {
   if (!scopeManager) return;
   const sm = scopeManager as { globalScope?: GlobalScopeLike };
@@ -514,6 +516,11 @@ export function seedEcmaGlobals(
       clearGlobalMode(variable);
     } else {
       demoteTypeScriptValueGlobal(gs, variable);
+    }
+  }
+  if (sourceType === 'commonjs') {
+    for (const [name, access] of COMMONJS_GLOBALS) {
+      ensureGlobal(gs, name, access);
     }
   }
   resolveThroughReferences(gs);

@@ -20,6 +20,8 @@ import type { PluginFileTypeServices } from './type-service-protocol.js';
 export interface EslintPluginLintRequest {
   /** LSP config/worker generation. Omitted by the CLI's single-host path. */
   generation?: string;
+  /** Working directory from Go (`NativeGeneration.Cwd`) exposed as `context.cwd`. */
+  cwd?: string;
   retiredTypeServices?: readonly string[];
   files: ReadonlyArray<
     {
@@ -104,12 +106,13 @@ export function buildPluginLintTasks(
       { options: v.options ?? [], meta: undefined },
     ]),
   );
-  const { collectFixes } = input;
+  const { collectFixes, cwd } = input;
   const suggestionsMode: 'off' | 'eager' = input.suggestionsMode ?? 'off';
   const collectTiming = input.collectTiming ?? false;
 
   return input.files.map((f) => ({
     filePath: f.path,
+    cwd,
     frame: f.frame,
     languageOptions: f.languageOptions as never,
     typeServices: f.typeServices,
