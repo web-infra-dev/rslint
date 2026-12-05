@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { describe, expect, test } from 'rstack/test';
 import { runCLI } from '../src/index.js';
+import { runEngine } from '../src/cli/engine.js';
+import { resolveRslintBinary } from '../src/internal/resolve-binary.js';
+import { PassThrough } from 'node:stream';
 import { cleanupTempDir } from './cleanup-temp-dir.js';
 
 describe('runCLI', () => {
@@ -100,4 +103,95 @@ describe('runCLI', () => {
     },
     300_000,
   );
+
+  test('propagates --singleThreaded parsed by Go back to Node plugin host', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'rslint-single-thread-'));
+    try {
+      fs.writeFileSync(path.join(cwd, 'input.ts'), 'const x = 1;\n');
+      fs.writeFileSync(
+        path.join(cwd, 'rslint.config.mjs'),
+        `export default [{
+          plugins: { local: { rules: { noop: { create() { return {}; } } } } },
+          rules: { 'local/noop': 'error' },
+        }];`,
+      );
+      let observedSingleThreaded: boolean | undefined;
+      const exitCode = await runEngine({
+        binPath: resolveRslintBinary(),
+        goArgs: ['--cli', 'input.ts', '--singleThreaded'],
+        cwd,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        createPluginLintHost: async (_configs, _onLog, singleThreaded) => {
+          observedSingleThreaded = singleThreaded;
+          return {
+            async lint(req: { files?: Array<{ path: string }> }) {
+              return {
+                results: (req.files ?? []).map((file) => ({
+                  filePath: file.path,
+                  diagnostics: [],
+                })),
+              };
+            },
+            async shutdown() {},
+          };
+        },
+      });
+      expect(exitCode).toBe(0);
+      expect(observedSingleThreaded).toBe(true);
+    } finally {
+      await cleanupTempDir(cwd);
+    }
+  });
+
+  test('validates flags and --config in Go with clean stderr and help priority', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'rslint-cli-flags-'));
+    const bin = fileURLToPath(new URL('../bin/rslint.js', import.meta.url));
+    try {
+      const dirAsConfig = path.join(cwd, 'config-dir');
+      fs.mkdirSync(dirAsConfig);
+
+      const helpWithMissingConfig = spawnSync(
+        process.execPath,
+        [bin, '--help', '--config', 'missing.json'],
+        { cwd, encoding: 'utf8', timeout: 30_000 },
+      );
+      expect(helpWithMissingConfig.status).toBe(0);
+      expect(helpWithMissingConfig.stderr).toContain('Usage:');
+      expect(helpWithMissingConfig.stderr).not.toContain(
+        'config file not found',
+      );
+
+      const badFormat = spawnSync(
+        process.execPath,
+        [bin, '--format', 'stylish'],
+        { cwd, encoding: 'utf8', timeout: 30_000 },
+      );
+      expect(badFormat.status).toBe(2);
+      expect(badFormat.stderr).toContain('invalid output format "stylish"');
+      expect(badFormat.stderr).not.toContain('init failed');
+
+      const dirConfig = spawnSync(
+        process.execPath,
+        [bin, '--config', dirAsConfig],
+        { cwd, encoding: 'utf8', timeout: 30_000 },
+      );
+      expect(dirConfig.status).toBe(1);
+      expect(dirConfig.stderr).toContain('is a directory');
+
+      // Passing --api or --lsp to the CLI wrapper must fail as an unknown CLI
+      // flag rather than hijacking the Go binary into API/LSP server mode.
+      for (const modeFlag of ['--api', '--lsp']) {
+        const result = spawnSync(process.execPath, [bin, modeFlag], {
+          cwd,
+          encoding: 'utf8',
+          timeout: 30_000,
+        });
+        expect(result.status).toBe(2);
+        expect(result.stderr).not.toContain('init failed');
+      }
+    } finally {
+      await cleanupTempDir(cwd);
+    }
+  });
 });
