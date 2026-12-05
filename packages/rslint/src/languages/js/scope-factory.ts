@@ -14,10 +14,10 @@
  * eslint-scope on `.ts` files would silently miscount `Variable.references`
  * for the TS-only constructs.
  *
- * TypeScript parser services select the TS analyzer even in JS files.
- * Otherwise selection is by file extension. languageOptions can override globals
- * (forwarded per-file in the wire request's `languageOptions`, which Go
- * computes via `GetConfigForFile`).
+ * Go pre-projects the TS/JS scope dialect, JSX runtime, and TS lib list into
+ * `PluginFileScope`; standalone JS callers fall back to file extension.
+ * languageOptions can override globals (forwarded per-file in the wire request's
+ * `languageOptions`, which Go computes via `GetConfigForFile`).
  */
 
 import type { ScopeManager as EslintScopeManager } from 'eslint-scope';

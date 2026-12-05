@@ -268,9 +268,18 @@ function lintFileBody(
   const parserOptions = languageOptions?.parserOptions;
   const ecmaFeatures = parserOptions?.ecmaFeatures;
   const scope = req.scope;
+  const typeServices = req.typeServices;
+  // Extract primitives before declaring any closure in `lintFileBody`: V8
+  // allocates one shared FunctionContext per scope, so capturing `req` inside
+  // any closure here would cause closures retained on `SourceCode`/`AST`
+  // (`scopeManagerFactory`, lazy token/comment getters) to pin `req.frame`.
+  const hasWorkerTypeServices =
+    parserServices !== undefined && typeServices !== undefined;
+  const workerHasTypedProgram =
+    hasWorkerTypeServices && typeServices.syntaxOnly !== true;
   const hasTypedProgram = () =>
-    req.typeServices !== undefined
-      ? req.typeServices.syntaxOnly !== true
+    hasWorkerTypeServices
+      ? workerHasTypedProgram
       : parserServices?.program != null;
   const createScopeManager = makeScopeManagerFactory(ast, {
     filePath: req.filePath,
@@ -293,6 +302,10 @@ function lintFileBody(
         }
       : {
           useTsScope: hasTypedProgram() || undefined,
+          jsxFragmentName:
+            !hasTypedProgram() && req.filePath.toLowerCase().endsWith('.tsx')
+              ? 'Fragment'
+              : undefined,
         }),
   });
   const scopeManagerFactory = () => {

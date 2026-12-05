@@ -33,9 +33,9 @@ func TestResolveScopeLibs(t *testing.T) {
 		{name: "ES2022 target", options: &core.CompilerOptions{Target: core.ScriptTargetES2022}, want: []string{"es2022.full"}},
 		{name: "ESNext target", options: &core.CompilerOptions{Target: core.ScriptTargetESNext}, want: []string{"esnext.full"}},
 		{
-			name:    "explicit libs mixed case and module dts",
-			options: &core.CompilerOptions{Lib: []string{"lib.ES2022.d.ts", "lib.dom.d.ts", "lib.es2023.d.mts", "lib.es2024.d.cts", "lib.d.ts", "custom.d.ts"}},
-			want:    []string{"es2022", "dom", "es2023", "es2024"},
+			name:    "explicit libs mixed case, short names, and module dts",
+			options: &core.CompilerOptions{Lib: []string{"lib.ES2022.d.ts", "dom", "ES2021", "lib.es2023.d.mts", "lib.es2024.d.cts", "lib.d.ts", "custom.d.ts"}},
+			want:    []string{"es2022", "dom", "es2021", "es2023", "es2024"},
 		},
 		{name: "explicit empty lib list", options: &core.CompilerOptions{Lib: []string{}}, want: []string{}},
 	}

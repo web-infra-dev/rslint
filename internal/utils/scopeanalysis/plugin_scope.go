@@ -34,6 +34,9 @@ func ResolveScopeLibs(options *core.CompilerOptions) []string {
 	if options != nil && options.Lib != nil {
 		libs := make([]string, 0, len(options.Lib))
 		for _, file := range options.Lib {
+			if mapped, ok := tsoptions.GetLibFileName(file); ok {
+				file = mapped
+			}
 			if name, ok := extractScopeLibName(file); ok {
 				libs = append(libs, name)
 			}

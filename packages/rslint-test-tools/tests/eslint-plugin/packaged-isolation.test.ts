@@ -643,6 +643,7 @@ function run() {
   const frame = Uint8Array.from(Buffer.from(${JSON.stringify(frame)}, 'base64'));
   const reference = new WeakRef(frame);
   const result = lintFile({filePath: 'a.js', frame, languageOptions,
+    scope: { typescript: false },
     rules: {'keep/ast': {options: []}}, collectFixes: false,
     suggestionsMode: 'off'}, loaded);
   assert.equal(result.parseError, undefined);

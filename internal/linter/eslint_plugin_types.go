@@ -295,7 +295,11 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 					IsolatedDeclarations:   isolatedDeclarations,
 				}
 				if !syntaxOnly {
-					item.input.Scope = scopeanalysis.ResolvePluginScopeWithLibs(options, item.file, true, scopeLibs)
+					if item.input.Scope != nil && item.input.Scope.TypeScript {
+						item.input.Scope.Lib = scopeLibs
+					} else {
+						item.input.Scope = scopeanalysis.ResolvePluginScopeWithLibs(options, item.file, true, scopeLibs)
+					}
 				}
 			}
 			registerPluginTypeSession(id, entry)
