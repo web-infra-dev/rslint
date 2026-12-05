@@ -136,7 +136,7 @@ export function buildUtf16ToByteMap(text: string): number[] {
  */
 export function offsetToLineColumn(
   offset: number,
-  lineStartOffsets: number[],
+  lineStartOffsets: readonly number[],
 ): LocPosition {
   let lo = 0;
   let hi = lineStartOffsets.length - 1;

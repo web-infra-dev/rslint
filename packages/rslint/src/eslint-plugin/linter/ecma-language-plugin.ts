@@ -635,7 +635,6 @@ function lintFileBody(
           comments: ruleContexts[0].ctx.sourceCode.getAllComments(),
           diagnostics: staged,
           lineStartOffsets: lso,
-          textLength: sourceText.length,
         });
 
   // ── 8. UTF-16 → UTF-8 conversion + wire push ────────────────────
