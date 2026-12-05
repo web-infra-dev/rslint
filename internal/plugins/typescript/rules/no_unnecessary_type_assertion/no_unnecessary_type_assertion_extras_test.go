@@ -793,6 +793,47 @@ declare const assertHandlers: Record<string, (value: unknown) => asserts value i
 function checkComputedAssert(value: unknown, key: string) {
   assertHandlers[key](value) as void;
 }
+type TextCheck = {
+  (value: unknown): value is string;
+  <T>(value: unknown, fallback: T): T;
+};
+declare const checkText: TextCheck | undefined;
+function collectOptionalGuard(value: string | number) {
+  if (checkText?.(value) as boolean | undefined) {
+    const values = [value];
+    values.push(42);
+  }
+}
+declare function required<T>(value: T): asserts value is NonNullable<T>;
+declare function required<T>(value: T, fallback: NonNullable<T>): NonNullable<T>;
+function collectOptionalAssert(value: string | null) {
+  required?.(value) as void;
+  const values = [value];
+  values.push(null);
+}
+declare function bail(value: unknown): never;
+function collectOptionalNever(value: string | number) {
+  if (typeof value === 'string') bail?.(value) as never;
+  const values = [value];
+  values.push('a');
+}
+declare function isNull(value: unknown): value is null;
+declare function isNull<T>(value: unknown, fallback: T): T;
+function isObject(value: unknown) {
+  return !((typeof value !== 'object' || isNull(value)) as boolean);
+}
+declare const rawItems: unknown[];
+const objects = rawItems.filter(isObject);
+objects.push(42);
+declare function readFlag(id: number): boolean;
+declare function readFlag<T>(name: string): T;
+function choices(enabled: boolean) {
+  const allowed = (enabled || readFlag(0)) as boolean;
+  if (allowed) return;
+  const flags = new Set([enabled] as const);
+  flags.add(true);
+  return flags;
+}
 `},
 			{Code: `
 declare function f<T>(fn: (x: T) => string): T;
@@ -1285,15 +1326,30 @@ export function multiReturn(value: string | null) {
 export function unrelatedCheck(value: string | null) {
   return (readVersion() === 2) as boolean;
 }
+export function negatedUnrelatedCheck(value: unknown) {
+  return !((readVersion() === 2) as boolean);
+}
 declare const handlers: Record<string, () => never>;
 export function collectNever(value: string | number, key: string) {
   if (typeof value === 'string') handlers[key]() as never;
   return [value];
 }
 declare const flag: boolean;
-export const flagCopy = flag as boolean;
+export const annotatedFlagCopy: boolean = flag as boolean;
+let mutableFlagCopy = flag as boolean;
 declare function getFlag(): boolean;
+export const callFlagCopy = getFlag() as boolean;
 if (getFlag() as boolean) {}
+declare function getOptions(): { enabled: boolean };
+export function mode() {
+  if (getOptions().enabled as boolean) return 'enabled';
+  return 'disabled';
+}
+declare function getMaybeOptions(): { enabled: boolean } | undefined;
+export function maybeMode() {
+  if (getMaybeOptions()?.enabled as boolean | undefined) return 'enabled';
+  return 'disabled';
+}
 `,
 				Output: []string{`
 declare const payload: unknown;
@@ -1316,17 +1372,37 @@ export function multiReturn(value: string | null) {
 export function unrelatedCheck(value: string | null) {
   return (readVersion() === 2);
 }
+export function negatedUnrelatedCheck(value: unknown) {
+  return !((readVersion() === 2));
+}
 declare const handlers: Record<string, () => never>;
 export function collectNever(value: string | number, key: string) {
   if (typeof value === 'string') handlers[key]();
   return [value];
 }
 declare const flag: boolean;
-export const flagCopy = flag;
+export const annotatedFlagCopy: boolean = flag;
+let mutableFlagCopy = flag;
 declare function getFlag(): boolean;
+export const callFlagCopy = getFlag();
 if (getFlag()) {}
+declare function getOptions(): { enabled: boolean };
+export function mode() {
+  if (getOptions().enabled) return 'enabled';
+  return 'disabled';
+}
+declare function getMaybeOptions(): { enabled: boolean } | undefined;
+export function maybeMode() {
+  if (getMaybeOptions()?.enabled) return 'enabled';
+  return 'disabled';
+}
 `},
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},

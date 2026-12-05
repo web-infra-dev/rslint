@@ -676,30 +676,66 @@ func assertionIsValidUniqueSymbolDeclaration(node *ast.Node) bool {
 	return false
 }
 
-type assertionFlowContextKind uint8
+type assertionFlowContext struct {
+	isCondition bool
+	returnFn    *ast.Node
+	returnStmt  *ast.Node
+	returnExpr  *ast.Node
+	negated     bool
+	compound    bool
+}
 
-const (
-	assertionFlowContextNone assertionFlowContextKind = iota
-	assertionFlowContextCondition
-	assertionFlowContextConstAlias
-)
+func assertionIsBooleanLikeCastType(castType *checker.Type) bool {
+	if castType == nil {
+		return false
+	}
+	flags := getUnionTypeFlags(castType)
+	return flags&checker.TypeFlagsBooleanLike != 0 &&
+		flags&^(checker.TypeFlagsBooleanLike|checker.TypeFlagsUndefined|checker.TypeFlagsNull) == 0
+}
 
-func assertionIsUnionDiscriminantAccess(typeChecker *checker.Checker, expression *ast.Node) bool {
-	for current := ast.SkipParentheses(expression); current != nil && ast.IsAccessExpression(current); current = ast.SkipParentheses(current.Expression()) {
-		receiverType := typeChecker.GetNonNullableType(typeChecker.GetTypeAtLocation(current.Expression()))
-		if receiverType != nil && receiverType.IsUnion() {
+// Matches TypeScript's isMatchingReference (flow.go:1597-1648): only chains
+// rooted at an identifier, private identifier, `this`, `super`, or meta-property
+// can be narrowed by control flow.
+func assertionIsNarrowableReference(node *ast.Node) bool {
+	for node != nil {
+		switch node.Kind {
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression,
+			ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+			node = node.Expression()
+		case ast.KindBinaryExpression:
+			binary := node.AsBinaryExpression()
+			if ast.IsAssignmentExpression(node, false) {
+				node = binary.Left
+			} else if binary.OperatorToken.Kind == ast.KindCommaToken {
+				node = binary.Right
+			} else {
+				return false
+			}
+		case ast.KindIdentifier, ast.KindPrivateIdentifier, ast.KindThisKeyword, ast.KindSuperKeyword, ast.KindMetaProperty:
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// Matches TypeScript's optionalChainContainsReference (flow.go:1851-1859):
+// an optional chain narrows any narrowable reference along its optional receivers.
+func assertionOptionalChainContainsNarrowableReference(source *ast.Node) bool {
+	for ast.IsOptionalChain(source) {
+		source = source.Expression()
+		if assertionIsNarrowableReference(source) {
 			return true
 		}
 	}
 	return false
 }
 
-// Matches TypeScript's narrowType dispatch (flow.go) for condition contexts.
-// In direct conditions, truthiness on identifiers/accesses can narrow; in
-// unannotated `const` alias initializers, only expressions that can narrow
-// another reference (predicates, comparisons, optional chains, union
-// discriminants, or nested const aliases) are treated as flow-affecting.
-func assertionExpressionCanNarrowInCondition(typeChecker *checker.Checker, expression *ast.Node, depth int, allowDirectTruthiness bool) bool {
+// Matches TypeScript's narrowType dispatch (flow.go:379-554) for conditions
+// and unannotated `const` aliases (flow.go:392 calls narrowType uniformly).
+func assertionExpressionCanNarrowInCondition(typeChecker *checker.Checker, expression *ast.Node, depth int) bool {
 	if depth > 5 {
 		return false
 	}
@@ -708,7 +744,7 @@ func assertionExpressionCanNarrowInCondition(typeChecker *checker.Checker, expre
 		if expression == nil {
 			return false
 		}
-		if ast.IsOptionalChain(expression) {
+		if assertionOptionalChainContainsNarrowableReference(expression) {
 			return true
 		}
 		switch expression.Kind {
@@ -723,7 +759,8 @@ func assertionExpressionCanNarrowInCondition(typeChecker *checker.Checker, expre
 			callee := expression.Expression()
 			if ast.IsPropertyAccessExpression(callee) && ast.IsIdentifier(callee.Name()) &&
 				callee.Name().Text() == "hasOwnProperty" && len(expression.Arguments()) == 1 &&
-				ast.IsStringLiteralLike(expression.Arguments()[0]) {
+				ast.IsStringLiteralLike(expression.Arguments()[0]) &&
+				assertionIsNarrowableReference(callee.Expression()) {
 				return true
 			}
 			return false
@@ -733,16 +770,16 @@ func assertionExpressionCanNarrowInCondition(typeChecker *checker.Checker, expre
 				decl := symbol.ValueDeclaration
 				if decl.Type() == nil && decl.Initializer() != nil &&
 					ast.IsVariableDeclarationList(decl.Parent) && decl.Parent.Flags&ast.NodeFlagsConst != 0 {
-					if assertionExpressionCanNarrowInCondition(typeChecker, decl.Initializer(), depth+1, allowDirectTruthiness) {
+					if assertionExpressionCanNarrowInCondition(typeChecker, decl.Initializer(), depth+1) {
 						return true
 					}
 				}
 			}
-			return allowDirectTruthiness
+			return true
 		case ast.KindThisKeyword, ast.KindSuperKeyword:
-			return allowDirectTruthiness
+			return true
 		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-			return allowDirectTruthiness || assertionIsUnionDiscriminantAccess(typeChecker, expression)
+			return assertionIsNarrowableReference(expression)
 		case ast.KindNonNullExpression, ast.KindSatisfiesExpression:
 			expression = expression.Expression()
 		case ast.KindPrefixUnaryExpression:
@@ -758,8 +795,8 @@ func assertionExpressionCanNarrowInCondition(typeChecker *checker.Checker, expre
 				ast.KindInstanceOfKeyword, ast.KindInKeyword:
 				return true
 			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
-				return assertionExpressionCanNarrowInCondition(typeChecker, binary.Left, depth, allowDirectTruthiness) ||
-					assertionExpressionCanNarrowInCondition(typeChecker, binary.Right, depth, allowDirectTruthiness)
+				return assertionExpressionCanNarrowInCondition(typeChecker, binary.Left, depth) ||
+					assertionExpressionCanNarrowInCondition(typeChecker, binary.Right, depth)
 			case ast.KindCommaToken, ast.KindEqualsToken, ast.KindBarBarEqualsToken,
 				ast.KindAmpersandAmpersandEqualsToken, ast.KindQuestionQuestionEqualsToken:
 				expression = binary.Right
@@ -768,8 +805,8 @@ func assertionExpressionCanNarrowInCondition(typeChecker *checker.Checker, expre
 			}
 		case ast.KindConditionalExpression:
 			conditional := expression.AsConditionalExpression()
-			return assertionExpressionCanNarrowInCondition(typeChecker, conditional.WhenTrue, depth, allowDirectTruthiness) ||
-				assertionExpressionCanNarrowInCondition(typeChecker, conditional.WhenFalse, depth, allowDirectTruthiness)
+			return assertionExpressionCanNarrowInCondition(typeChecker, conditional.WhenTrue, depth) ||
+				assertionExpressionCanNarrowInCondition(typeChecker, conditional.WhenFalse, depth)
 		default:
 			return false
 		}
@@ -777,7 +814,9 @@ func assertionExpressionCanNarrowInCondition(typeChecker *checker.Checker, expre
 	return false
 }
 
-func assertionConditionFlowContext(typeChecker *checker.Checker, node *ast.Node) (assertionFlowContextKind, *ast.Node) {
+func assertionConditionFlowContext(typeChecker *checker.Checker, node *ast.Node) assertionFlowContext {
+	negated := false
+	compound := false
 	for current := assertionWalkUpParentheses(node); current != nil && current.Parent != nil; {
 		parent := current.Parent
 		switch parent.Kind {
@@ -785,84 +824,98 @@ func assertionConditionFlowContext(typeChecker *checker.Checker, node *ast.Node)
 			current = parent
 		case ast.KindPrefixUnaryExpression:
 			if parent.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken {
-				return assertionFlowContextNone, nil
+				return assertionFlowContext{}
 			}
+			negated = !negated
 			current = parent
 		case ast.KindBinaryExpression:
 			binary := parent.AsBinaryExpression()
 			switch binary.OperatorToken.Kind {
 			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
 				if binary.Left == current {
-					return assertionFlowContextCondition, nil
+					return assertionFlowContext{isCondition: true}
 				}
+				compound = true
 				current = parent
 			case ast.KindCommaToken, ast.KindEqualsToken, ast.KindBarBarEqualsToken,
 				ast.KindAmpersandAmpersandEqualsToken, ast.KindQuestionQuestionEqualsToken:
 				if binary.Right != current {
-					return assertionFlowContextNone, nil
+					return assertionFlowContext{}
 				}
 				current = parent
 			case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
 				ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
-				other := binary.Right
-				if other == current {
-					other = binary.Left
+				other := ast.SkipParentheses(binary.Right)
+				if binary.Right == current {
+					other = ast.SkipParentheses(binary.Left)
 				}
-				if !ast.IsBooleanLiteral(ast.SkipParentheses(other)) {
-					return assertionFlowContextNone, nil
+				if !ast.IsBooleanLiteral(other) {
+					return assertionFlowContext{}
+				}
+				// Matches flow.narrowTypeByBooleanComparison: `=== false` or `!== true` flips polarity.
+				isNotEq := binary.OperatorToken.Kind == ast.KindExclamationEqualsToken ||
+					binary.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken
+				if (other.Kind == ast.KindFalseKeyword) != isNotEq {
+					negated = !negated
 				}
 				current = parent
 			default:
-				return assertionFlowContextNone, nil
+				return assertionFlowContext{}
 			}
 		case ast.KindConditionalExpression:
 			if parent.AsConditionalExpression().Condition == current {
-				return assertionFlowContextCondition, nil
+				return assertionFlowContext{isCondition: true}
 			}
+			compound = true
 			current = parent
 		case ast.KindIfStatement, ast.KindWhileStatement, ast.KindDoStatement, ast.KindCaseClause:
 			if parent.Expression() == current {
-				return assertionFlowContextCondition, nil
+				return assertionFlowContext{isCondition: true}
 			}
-			return assertionFlowContextNone, nil
+			return assertionFlowContext{}
 		case ast.KindForStatement:
 			if parent.AsForStatement().Condition == current {
-				return assertionFlowContextCondition, nil
+				return assertionFlowContext{isCondition: true}
 			}
-			return assertionFlowContextNone, nil
+			return assertionFlowContext{}
 		case ast.KindCallExpression:
 			resolved := typeChecker.GetResolvedSignature(parent)
 			if resolved == nil {
-				return assertionFlowContextNone, nil
+				return assertionFlowContext{}
 			}
 			predicate := typeChecker.GetTypePredicateOfSignature(resolved)
 			if predicate == nil || predicate.Kind() != checker.TypePredicateKindAssertsIdentifier || predicate.Type() != nil {
-				return assertionFlowContextNone, nil
+				return assertionFlowContext{}
 			}
 			paramIndex := int(predicate.ParameterIndex())
 			args := parent.Arguments()
 			if paramIndex >= 0 && paramIndex < len(args) && args[paramIndex] == current {
-				return assertionFlowContextCondition, nil
+				return assertionFlowContext{isCondition: true}
 			}
-			return assertionFlowContextNone, nil
+			return assertionFlowContext{}
 		case ast.KindVariableDeclaration:
 			if parent.Initializer() == current && parent.Type() == nil &&
 				ast.IsVariableDeclarationList(parent.Parent) && parent.Parent.Flags&ast.NodeFlagsConst != 0 {
-				return assertionFlowContextConstAlias, nil
+				return assertionFlowContext{isCondition: true}
 			}
-			return assertionFlowContextNone, nil
+			return assertionFlowContext{}
 		case ast.KindArrowFunction:
 			if parent.Body() == current {
-				return assertionFlowContextNone, parent
+				return assertionFlowContext{
+					returnFn:   parent,
+					returnExpr: current,
+					negated:    negated,
+					compound:   compound,
+				}
 			}
-			return assertionFlowContextNone, nil
+			return assertionFlowContext{}
 		case ast.KindReturnStatement:
 			if parent.Expression() != current {
-				return assertionFlowContextNone, nil
+				return assertionFlowContext{}
 			}
 			fn := ast.GetContainingFunction(parent)
 			if fn == nil || fn.Body() == nil || !ast.IsBlock(fn.Body()) {
-				return assertionFlowContextNone, nil
+				return assertionFlowContext{}
 			}
 			var singleReturn *ast.Node
 			bailedEarly := ast.ForEachReturnStatement(fn.Body(), func(returnStatement *ast.Node) bool {
@@ -873,20 +926,95 @@ func assertionConditionFlowContext(typeChecker *checker.Checker, node *ast.Node)
 				return false
 			})
 			if bailedEarly || singleReturn != parent || checker.Checker_functionHasImplicitReturn(typeChecker, fn) {
-				return assertionFlowContextNone, nil
+				return assertionFlowContext{}
 			}
-			return assertionFlowContextNone, fn
+			return assertionFlowContext{
+				returnFn:   fn,
+				returnStmt: parent,
+				returnExpr: current,
+				negated:    negated,
+				compound:   compound,
+			}
 		default:
-			return assertionFlowContextNone, nil
+			return assertionFlowContext{}
 		}
 	}
-	return assertionFlowContextNone, nil
+	return assertionFlowContext{}
+}
+
+// Matches TypeScript's checkIfExpressionRefinesAnyParameter (checker.go:20885-20926),
+// accounting for outer `!` polarity inversion and compound return wrappers.
+func assertionReturnExpressionRefinesParameter(typeChecker *checker.Checker, flowCtx assertionFlowContext, expression *ast.Node) bool {
+	fn := flowCtx.returnFn
+	if fn == nil || fn.Type() != nil || ast.GetFunctionFlags(fn) != ast.FunctionFlagsNormal {
+		return false
+	}
+	switch fn.Kind {
+	case ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
+		return false
+	}
+	returnType := typeChecker.GetTypeAtLocation(flowCtx.returnExpr)
+	if returnType == nil || !utils.IsTypeFlagSet(returnType, checker.TypeFlagsBoolean) {
+		return false
+	}
+	unwrapped := ast.SkipParentheses(expression)
+	if unwrapped == nil {
+		return false
+	}
+	var antecedent *ast.FlowNode
+	if flowData := unwrapped.FlowNodeData(); flowData != nil {
+		antecedent = flowData.FlowNode
+	}
+	if antecedent == nil && flowCtx.returnStmt != nil {
+		if flowData := flowCtx.returnStmt.FlowNodeData(); flowData != nil {
+			antecedent = flowData.FlowNode
+		}
+	}
+	if antecedent == nil {
+		antecedent = &ast.FlowNode{Flags: ast.FlowFlagsStart}
+	}
+	trueFlag := ast.FlowFlagsTrueCondition
+	falseFlag := ast.FlowFlagsFalseCondition
+	if flowCtx.negated {
+		trueFlag, falseFlag = falseFlag, trueFlag
+	}
+	trueCondition := &ast.FlowNode{Flags: trueFlag, Node: unwrapped, Antecedent: antecedent}
+	falseCondition := &ast.FlowNode{Flags: falseFlag, Node: unwrapped, Antecedent: antecedent}
+	for _, param := range fn.Parameters() {
+		symbol := param.Symbol()
+		if symbol == nil || !ast.IsIdentifier(param.Name()) ||
+			param.AsParameterDeclaration().DotDotDotToken != nil ||
+			checker.Checker_isSymbolAssigned(typeChecker, symbol) {
+			continue
+		}
+		initType := checker.Checker_getTypeOfSymbol(typeChecker, symbol)
+		if initType == nil || utils.IsTypeFlagSet(initType, checker.TypeFlagsBoolean) {
+			continue
+		}
+		if flowCtx.compound {
+			if checker.Checker_getFlowTypeOfReferenceEx(typeChecker, param.Name(), initType, initType, fn, trueCondition) != initType ||
+				checker.Checker_getFlowTypeOfReferenceEx(typeChecker, param.Name(), initType, initType, fn, falseCondition) != initType {
+				return true
+			}
+			continue
+		}
+		trueType := checker.Checker_getFlowTypeOfReferenceEx(typeChecker, param.Name(), initType, initType, fn, trueCondition)
+		if trueType == initType {
+			continue
+		}
+		falseSubtype := checker.Checker_getReducedType(typeChecker,
+			checker.Checker_getFlowTypeOfReferenceEx(typeChecker, param.Name(), initType, trueType, fn, falseCondition))
+		if utils.IsTypeFlagSet(falseSubtype, checker.TypeFlagsNever) {
+			return true
+		}
+	}
+	return false
 }
 
 // Matches TypeScript's binder.maybeBindExpressionFlowIfCall, checker.checkCallExpression,
-// and getTypeAtFlowCall for expression-statement and comma-expression calls.
+// and flow.getEffectsSignature / getTypeAtFlowCall for statement and comma calls.
 func assertionIsStatementFlowCall(typeChecker *checker.Checker, node, expression *ast.Node) bool {
-	if !ast.IsCallExpression(expression) || expression.QuestionDotToken() != nil {
+	if !ast.IsCallExpression(expression) {
 		return false
 	}
 	parent := node.Parent
@@ -904,12 +1032,20 @@ func assertionIsStatementFlowCall(typeChecker *checker.Checker, node, expression
 	}
 	callee := expression.Expression()
 	isDotted := callee.Kind != ast.KindSuperKeyword && ast.IsDottedName(callee)
+	if isDotted && isExprStmt && ast.IsOptionalChain(expression) {
+		// In an expression statement, getEffectsSignature uses getTypeOfDottedName,
+		// which yields no call signatures when the callee (or optional chain) is nullable.
+		calleeType := typeChecker.GetTypeAtLocation(callee)
+		if calleeType == nil || utils.IsNullableType(calleeType) {
+			isDotted = false
+		}
+	}
 	if predicate := typeChecker.GetTypePredicateOfSignature(resolved); predicate != nil &&
 		(predicate.Kind() == checker.TypePredicateKindAssertsIdentifier ||
 			predicate.Kind() == checker.TypePredicateKindAssertsThis) {
-		// In an expression statement, even a non-dotted assertion call triggers TS2776;
-		// in a comma expression, only dotted calls create a control-flow node.
-		return isExprStmt || isDotted
+		// In an expression statement, a non-optional non-dotted assertion call still
+		// triggers TS2776; otherwise dotted flow calls activate narrowing.
+		return (isExprStmt && expression.QuestionDotToken() == nil) || isDotted
 	}
 	return isDotted && utils.IsTypeFlagSet(checker.Checker_getReturnTypeOfSignature(typeChecker, resolved), checker.TypeFlagsNever)
 }
@@ -918,28 +1054,17 @@ func assertionCanAffectControlFlow(typeChecker *checker.Checker, node, expressio
 	if assertionIsStatementFlowCall(typeChecker, node, expression) {
 		return true
 	}
-	if castType == nil || !utils.IsTypeFlagSet(castType, checker.TypeFlagsBoolean) {
+	if !assertionIsBooleanLikeCastType(castType) {
 		return false
 	}
-	flowContext, returnFn := assertionConditionFlowContext(typeChecker, node)
-	if returnFn != nil {
-		if returnFn.Type() != nil || ast.GetFunctionFlags(returnFn) != ast.FunctionFlagsNormal {
-			return false
-		}
-		switch returnFn.Kind {
-		case ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
-			return false
-		}
-		return checker.Checker_checkIfExpressionRefinesAnyParameter(typeChecker, returnFn, expression) != nil
+	flowCtx := assertionConditionFlowContext(typeChecker, node)
+	if flowCtx.returnFn != nil {
+		return assertionReturnExpressionRefinesParameter(typeChecker, flowCtx, expression)
 	}
-	switch flowContext {
-	case assertionFlowContextCondition:
-		return assertionExpressionCanNarrowInCondition(typeChecker, expression, 0, true)
-	case assertionFlowContextConstAlias:
-		return assertionExpressionCanNarrowInCondition(typeChecker, expression, 0, false)
-	default:
-		return false
+	if flowCtx.isCondition {
+		return assertionExpressionCanNarrowInCondition(typeChecker, expression, 0)
 	}
+	return false
 }
 
 func assertionFunctionInfersVoidWithoutContext(fn *ast.Node) bool {

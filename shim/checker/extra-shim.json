@@ -59,7 +59,9 @@
       "getTypeAtPosition",
       "isContextSensitive",
       "functionHasImplicitReturn",
-      "checkIfExpressionRefinesAnyParameter"
+      "getFlowTypeOfReferenceEx",
+      "getReducedType",
+      "isSymbolAssigned"
     ]
   },
   "ExtraFields": {

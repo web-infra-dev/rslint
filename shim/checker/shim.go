@@ -147,11 +147,11 @@ func Checker_functionHasImplicitReturn(recv *checker.Checker, fn *ast.Node) bool
 //go:linkname Checker_createPromiseType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).createPromiseType
 func Checker_createPromiseType(recv *checker.Checker, promisedType *checker.Type) *checker.Type
 
-//go:linkname Checker_checkIfExpressionRefinesAnyParameter github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).checkIfExpressionRefinesAnyParameter
-func Checker_checkIfExpressionRefinesAnyParameter(recv *checker.Checker, fn *ast.Node, expr *ast.Node) *checker.TypePredicate
-
 //go:linkname Checker_getApparentType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getApparentType
 func Checker_getApparentType(recv *checker.Checker, t *checker.Type) *checker.Type
+
+//go:linkname Checker_getReducedType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getReducedType
+func Checker_getReducedType(recv *checker.Checker, t *checker.Type) *checker.Type
 
 //go:linkname Checker_getTypeArguments github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getTypeArguments
 func Checker_getTypeArguments(recv *checker.Checker, t *checker.Type) []*checker.Type
@@ -213,11 +213,17 @@ func Checker_isContextSensitive(recv *checker.Checker, node *ast.Node) bool
 //go:linkname Checker_getAwaitedType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getAwaitedType
 func Checker_getAwaitedType(recv *checker.Checker, t *checker.Type) *checker.Type
 
+//go:linkname Checker_getFlowTypeOfReferenceEx github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getFlowTypeOfReferenceEx
+func Checker_getFlowTypeOfReferenceEx(recv *checker.Checker, reference *ast.Node, declaredType *checker.Type, initialType *checker.Type, flowContainer *ast.Node, flowNode *ast.FlowNode) *checker.Type
+
 //go:linkname Checker_getAccessedPropertyName github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getAccessedPropertyName
 func Checker_getAccessedPropertyName(recv *checker.Checker, access *ast.Node) (string, bool)
 
 //go:linkname Checker_getPropertyNameForKnownSymbolName github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getPropertyNameForKnownSymbolName
 func Checker_getPropertyNameForKnownSymbolName(recv *checker.Checker, symbolName string) string
+
+//go:linkname Checker_isSymbolAssigned github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isSymbolAssigned
+func Checker_isSymbolAssigned(recv *checker.Checker, symbol *ast.Symbol) bool
 
 //go:linkname Checker_typePredicateToStringEx github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).typePredicateToStringEx
 func Checker_typePredicateToStringEx(recv *checker.Checker, typePredicate *checker.TypePredicate, enclosingDeclaration *ast.Node, flags checker.TypeFormatFlags) string
