@@ -104,7 +104,7 @@ JavaScript configurations also accept `null` to reset an inherited value to the 
 
 - **Type:** `string | string[] | false | null`
 
-Specifies explicit `tsconfig.json` or `jsconfig.json` paths. Glob patterns are supported for monorepos. Files included by these project configs — including JavaScript files listed in `files`, or matched by the project when `allowJs` is enabled (the default in `jsconfig.json`) — receive full type information, enabling type-aware rules such as `@typescript-eslint/no-floating-promises` and `@typescript-eslint/await-thenable`.
+Specifies explicit `tsconfig.json` or `jsconfig.json` paths. Glob patterns are supported for monorepos. Files included by these project configs — including JavaScript files when `allowJs` is enabled (the default in `jsconfig.json`, or implied by `checkJs: true` unless `allowJs` is `false`) — receive full type information, enabling type-aware rules such as `@typescript-eslint/no-floating-promises` and `@typescript-eslint/await-thenable`.
 
 Files outside all configured projects are still linted, but only rules that do not require type information run.
 
@@ -129,7 +129,7 @@ For linting, only configuration entries matching the file contribute settings. A
 
 Relative project paths and glob patterns resolve from the configuration entry's [`basePath`](/config/base-path), when set, or its usual configuration directory. An explicit `tsconfigRootDir` overrides that base. The `basePath` reference also covers API inline configuration and custom config path rules.
 
-When neither `project` nor `projectService` is enabled, lint still runs rules that do not require types. It does not automatically use a nearby `tsconfig.json`.
+When neither `project` nor `projectService` is enabled, lint still runs rules that do not require types. It does not automatically use a nearby `tsconfig.json` or `jsconfig.json`.
 
 The `--type-check` and `--type-check-only` commands check entire configured projects, including imported files. Disabling type-aware lint rules for a file does not exclude it from these TypeScript checks. See [what gets type-checked](/guide/type-checking#what-gets-type-checked).
 
@@ -199,5 +199,5 @@ Loaded maps are shared and cached, so compose and override them with object spre
 Flat config continues to merge individual global names in matching-entry order. Scope environment maps with `files`, and use a later explicit `{ process: 'off' }` when one inherited global must be removed.
 
 :::tip
-TypeScript's compiler and type-aware rules resolve declarations from `lib.dom.d.ts`, `@types/node`, and project `.d.ts` files. Built-in global rules such as `no-undef` and `no-global-assign` intentionally use your flat config's `globals` instead of TypeScript ambient declarations on both TypeScript and JavaScript files (the TypeScript presets disable `no-undef`, so configure runtime environments if you enable these rules). For third-party ESLint plugins, files included in a TypeScript or JavaScript project also inherit globals from the project's TypeScript `lib` (or `target` default), which you can override or disable with `languageOptions.globals`.
+TypeScript's compiler and type-aware rules resolve declarations from `lib.dom.d.ts`, `@types/node`, and project `.d.ts` files. Built-in global rules such as `no-undef` and `no-global-assign` intentionally use your flat config's `globals` instead of TypeScript ambient declarations on both TypeScript and JavaScript files (the TypeScript presets disable `no-undef` on TypeScript files; configure runtime environments whenever you enable these global rules). For third-party ESLint plugins, files included in a TypeScript or JavaScript project also inherit globals from the project's TypeScript `lib` (or `target` default), which you can override or disable with `languageOptions.globals`.
 :::
