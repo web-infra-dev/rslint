@@ -26,6 +26,7 @@ import {
   makeScopeManagerFactory,
   seedEcmaGlobals,
   seedGlobals,
+  shouldUseTsScopeManager,
 } from '../../../../rslint/src/languages/js/scope-factory.js';
 import { projectFrame, projectSyntax } from './project-frame.js';
 
@@ -584,5 +585,85 @@ describe('scope-factory: JSX scope projection and compiler fallback', () => {
         compilerOptions: { jsx: 1, jsxImportSource: 'preact' },
       }),
     ).toBe(0);
+  });
+
+  test('shouldUseTsScopeManager matches TS extensions case-insensitively', () => {
+    for (const filePath of [
+      'a.ts',
+      'a.tsx',
+      'a.mts',
+      'a.cts',
+      'a.d.ts',
+      'A.D.TS',
+      'A.TS',
+      'App.TSX',
+      'mod.MTS',
+      'mod.CTS',
+    ]) {
+      expect(shouldUseTsScopeManager(filePath)).toBe(true);
+    }
+    for (const filePath of [
+      'a.js',
+      'a.jsx',
+      'a.mjs',
+      'a.cjs',
+      'A.JS',
+      'App.JSX',
+      'A.MJS',
+      'A.CJS',
+      '/dir.ts/file',
+      'noext',
+    ]) {
+      expect(shouldUseTsScopeManager(filePath)).toBe(false);
+    }
+  });
+
+  test('syntax-only parserServices with program: null keeps JS files on eslint-scope and TS files on TS scope', () => {
+    const code =
+      'export const identity = (value) => value;\nexport const Example = class {};\n';
+    const jsAst = projectSyntax('probe.js', code, 'module').ast;
+    const jsManager = makeScopeManagerFactory(jsAst, {
+      filePath: 'probe.js',
+      sourceType: 'module',
+      parserServices: { program: null },
+    })() as {
+      globalScope: {
+        type: string;
+        set: Map<string, { isTypeVariable?: boolean }>;
+      };
+    };
+    expect(jsManager.globalScope.type).toBe('global');
+    // eslint-scope leaves globalScope empty before seedEcmaGlobals; TS scope populates lib variables.
+    expect(jsManager.globalScope.set.size).toBe(0);
+
+    const tsAst = projectSyntax('probe.ts', code, 'module').ast;
+    const tsManager = makeScopeManagerFactory(tsAst, {
+      filePath: 'probe.ts',
+      sourceType: 'module',
+      parserServices: { program: null },
+    })() as {
+      globalScope: {
+        type: string;
+        set: Map<string, { isTypeVariable?: boolean }>;
+      };
+    };
+    expect(tsManager.globalScope.type).toBe('global');
+    expect(tsManager.globalScope.set.get('Array')?.isTypeVariable).toBe(true);
+
+    const probe: Probe = {};
+    const result = runLintFile(
+      {
+        filePath: 'probe.js',
+        frame: projectFrame('probe.js', code, 'module'),
+        rules: { 'stub/scope-probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      makeProbePlugin(probe),
+      () => ({ program: null }),
+    );
+    expect(result.parseError).toBeUndefined();
+    expect(result.ruleErrors).toBeUndefined();
+    expect(probe.globalScopeType).toBe('global');
   });
 });

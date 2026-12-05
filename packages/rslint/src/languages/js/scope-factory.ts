@@ -112,7 +112,7 @@ const TS_EXT = new Set(['.ts', '.tsx', '.mts', '.cts']);
 export function shouldUseTsScopeManager(filePath: string): boolean {
   const dot = filePath.lastIndexOf('.');
   if (dot < 0) return false;
-  return TS_EXT.has(filePath.slice(dot));
+  return TS_EXT.has(filePath.slice(dot).toLowerCase());
 }
 
 /**
@@ -141,7 +141,7 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
   const program = opts.parserServices?.program;
   const hasTsParserServices =
     opts.useTsScope === true ||
-    program !== undefined ||
+    program != null ||
     opts.compilerOptions !== undefined;
   if (shouldUseTsScopeManager(opts.filePath) || hasTsParserServices) {
     const compiler = opts.compilerOptions ?? program?.getCompilerOptions();

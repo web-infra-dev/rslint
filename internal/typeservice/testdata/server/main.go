@@ -37,6 +37,7 @@ func main() {
 	scanner.Buffer(make([]byte, 4096), 32<<20)
 	output := json.NewEncoder(os.Stdout)
 	var session *typeservice.Session
+	var syntaxOnly bool
 	var p *program.Program
 	var projector estree.Builder
 	defer func() {
@@ -89,7 +90,8 @@ func main() {
 						eligible = append(eligible, f)
 					}
 				}
-				if req.SyntaxOnly {
+				syntaxOnly = req.SyntaxOnly
+				if syntaxOnly {
 					session, err = typeservice.NewSyntaxOnly(context.Background(), p, eligible)
 				} else {
 					session, err = typeservice.New(context.Background(), p, eligible)
@@ -113,7 +115,11 @@ func main() {
 					return
 				}
 				ctx := context.Background()
-				options := estree.Options{SourceType: "module", HasBOM: strings.HasPrefix(f.Text(), "\ufeff")}
+				options := estree.Options{
+					SourceType: "module",
+					HasBOM:     strings.HasPrefix(f.Text(), "\ufeff"),
+					TSESTree:   !syntaxOnly,
+				}
 				tree, table, encodeErr := encoder.EncodeSourceFile(f)
 				if encodeErr != nil {
 					err = encodeErr

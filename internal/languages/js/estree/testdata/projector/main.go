@@ -22,6 +22,7 @@ func main() {
 		Text       string `json:"text"`
 		SourceType string `json:"sourceType"`
 		TextBytes  []byte `json:"textBytes"`
+		TSESTree   bool   `json:"tsESTree"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil {
 		panic(err)
@@ -43,7 +44,7 @@ func main() {
 		os.Exit(1)
 	}
 	var builder estree.Builder
-	data, err := builder.Build(context.Background(), file, estree.Options{SourceType: input.SourceType, HasBOM: hasBOM})
+	data, err := builder.Build(context.Background(), file, estree.Options{SourceType: input.SourceType, HasBOM: hasBOM, TSESTree: input.TSESTree})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

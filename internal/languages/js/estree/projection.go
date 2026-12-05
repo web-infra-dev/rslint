@@ -81,6 +81,10 @@ type estreeProjector struct {
 type Options struct {
 	SourceType string
 	HasBOM     bool
+	// TSESTree projects JS/JSX sources using the TypeScript ESTree contract
+	// (matching @typescript-eslint/parser when a typed TypeScript Program is
+	// attached) instead of Espree's JS/JSX field omission rules.
+	TSESTree bool
 }
 
 // Keep the first reverse mapping reserved after its frame ID is reclaimed.
@@ -204,7 +208,7 @@ func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Optio
 	p.check()
 	p.file = file
 	p.text = file.Text()
-	p.isJS = file.ScriptKind == core.ScriptKindJS || file.ScriptKind == core.ScriptKindJSX
+	p.isJS = (file.ScriptKind == core.ScriptKindJS || file.ScriptKind == core.ScriptKindJSX) && !options.TSESTree
 	p.sourceType = options.SourceType
 	p.mapping = mapping
 	p.treeMode = false
@@ -252,7 +256,7 @@ func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Optio
 	}
 	initialTokenBytes := maxInitialFrameBytes - int(min(p.frameBytes, maxInitialFrameBytes))
 	b.tokens = slices.Grow(b.tokens[:0], min(max(16, file.NodeCount*2), initialTokenBytes/9))
-	b.tokens, b.comments = scanTokensAndCommentsInto(ctx, &p.scan, file, p.offsets, p.tokenCovers, b.tokens[:0], b.comments[:0], maxWireFrameSize-int(p.frameBytes))
+	b.tokens, b.comments = scanTokensAndCommentsInto(ctx, &p.scan, file, !p.isJS, p.offsets, p.tokenCovers, b.tokens[:0], b.comments[:0], maxWireFrameSize-int(p.frameBytes))
 	return b.encode(root, options.HasBOM, allocate)
 }
 

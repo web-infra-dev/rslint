@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -16,10 +17,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 
+	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
@@ -1045,4 +1048,113 @@ func TestProgressivePluginPreservesJSXScope(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPipelineTypedJSProjectsMatchingTSESTreeFrameAndOrigins(t *testing.T) {
+	const source = "export const identity = (value) => value;\nexport const Example = class { field = 1; method(arg) { return (arg, this.field, 2); } };\n"
+	raw, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{"app.js": source}, `{"allowJs":true,"noLib":true}`)
+	sf := raw.GetSourceFile(paths["app.js"])
+	if sf == nil {
+		t.Fatal("missing app.js source file")
+	}
+	var wantBuilder estree.Builder
+	wantFrame, wantOrigins, err := wantBuilder.BuildWithOrigins(
+		t.Context(),
+		sf,
+		estree.Options{SourceType: "module", TSESTree: true},
+		encoder.GetNodeIndexTable(sf),
+	)
+	if err != nil {
+		t.Fatalf("BuildWithOrigins baseline: %v", err)
+	}
+
+	makeGen := func() Generation {
+		return Generation{
+			Native: NativeGeneration{
+				Programs:         wrapTestPrograms(raw),
+				TargetsByProgram: [][]string{{paths["app.js"]}},
+				Cwd:              raw.GetCurrentDirectory(),
+				RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{Name: "plugin/check", IsEslintPluginRule: true}}
+				},
+			},
+			Target: TargetProjection{ReadText: func(_ string, s ast.SourceFileLike) (string, error) { return s.Text(), nil }},
+			Plugin: &PluginGeneration{
+				ConfigForFile: func(string) EslintPluginFileConfig {
+					return EslintPluginFileConfig{TypeServices: true}
+				},
+			},
+		}
+	}
+
+	verifyRequest := func(t *testing.T, ctx context.Context, req EslintPluginLintRequest) {
+		t.Helper()
+		if len(req.Files) != 1 {
+			t.Fatalf("expected 1 plugin file, got %d", len(req.Files))
+		}
+		f := req.Files[0]
+		if f.TypeServices == nil || f.TypeServices.SyntaxOnly {
+			t.Fatalf("expected typed TypeServices for allowJs file, got %+v", f.TypeServices)
+		}
+		if !reflect.DeepEqual(f.Frame, wantFrame) {
+			t.Fatal("dispatched typed .js frame did not match TSESTree baseline")
+		}
+		projected, queryErr := QueryEslintPluginTypes(ctx, EslintPluginTypeRequest{
+			Session:    f.TypeServices.Session,
+			Generation: f.TypeServices.Binding.Generation,
+			Projection: &f.TypeServices.Binding.SourceFileName,
+		})
+		if queryErr != nil {
+			t.Fatalf("QueryEslintPluginTypes projection: %v", queryErr)
+		}
+		if projected == nil || projected.Projection == nil {
+			t.Fatalf("missing projection reply: %+v", projected)
+		}
+		if !reflect.DeepEqual(projected.Projection.OriginTables, wantOrigins) {
+			t.Fatalf("QueryEslintPluginTypes origins diverged from TSESTree baseline:\ngot=%+v\nwant=%+v", projected.Projection.OriginTables, wantOrigins)
+		}
+	}
+
+	t.Run("joined", func(t *testing.T) {
+		called := false
+		dispatch := EslintPluginDispatchFunc(func(ctx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			if len(req.Files) == 0 {
+				return &EslintPluginLintResult{}, nil
+			}
+			called = true
+			verifyRequest(t, ctx, req)
+			return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+		})
+		if _, err := RunPipeline(t.Context(), NewLintRequest(pipelineTestProvider(makeGen(), nil), ObservationPolicy{}, dispatch)); err != nil {
+			t.Fatal(err)
+		}
+		if !called {
+			t.Fatal("joined dispatcher did not receive app.js")
+		}
+	})
+
+	t.Run("detached progressive", func(t *testing.T) {
+		presentation := &pipelineProgressiveDiagnostics{}
+		if _, err := RunPipeline(t.Context(), NewProgressiveLintRequest(pipelineTestProvider(makeGen(), nil), ArtifactDemand{}, presentation)); err != nil {
+			t.Fatal(err)
+		}
+		if presentation.run == nil {
+			t.Fatal("expected progressive deferred plugin run")
+		}
+		called := false
+		outcome, err := presentation.run.Run(t.Context(), EslintPluginDispatchFunc(func(ctx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			if len(req.Files) == 0 {
+				return &EslintPluginLintResult{}, nil
+			}
+			called = true
+			verifyRequest(t, ctx, req)
+			return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+		}))
+		if err := errors.Join(err, outcome.DispatchError); err != nil {
+			t.Fatal(err)
+		}
+		if !called {
+			t.Fatal("detached progressive dispatcher did not receive app.js")
+		}
+	})
 }

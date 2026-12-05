@@ -105,7 +105,7 @@ func TestSupportedSyntaxAndFrameOwnership(t *testing.T) {
 		}
 		var offsets utf16Offsets
 		offsets.reset(context.Background(), file.Text())
-		tokens, _ := scanTokensAndCommentsInto(context.Background(), scanner.NewScanner(), file, offsets, covers, nil, nil, maxWireFrameSize)
+		tokens, _ := scanTokensAndCommentsInto(context.Background(), scanner.NewScanner(), file, true, offsets, covers, nil, nil, maxWireFrameSize)
 		if len(tokens) != 4 || tokens[0].typeCode != tokenIdentifier || tokens[2].typeCode != tokenKeyword {
 			t.Fatalf("token cover precedence changed: %v", tokens)
 		}

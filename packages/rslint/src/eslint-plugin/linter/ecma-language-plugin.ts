@@ -314,9 +314,7 @@ function lintFileBody(
     globalReturn: ecmaFeatures?.globalReturn,
     jsxPragma: req.jsxScope?.pragma,
     jsxFragmentName: req.jsxScope?.fragment,
-    useTsScope: lazyWorkerServices
-      ? workerHasTypedProgram
-      : parserServices?.program !== undefined,
+    useTsScope: hasTypedProgram,
     compilerOptions: scopeCompilerOptions,
     parserServices: workerHasTypedProgram ? parserServices : undefined,
   });

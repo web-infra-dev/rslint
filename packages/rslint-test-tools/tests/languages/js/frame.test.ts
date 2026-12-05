@@ -976,6 +976,84 @@ describe('decoded data ownership', () => {
     expect(getQuasiRaws(jsTpl.ast)).toEqual(['a\n', 'b\nc']);
   });
 
+  test('TSESTree option aligns JS and JSX AST and tokens with @typescript-eslint/parser', () => {
+    const cases: Array<{
+      filePath: string;
+      sourceType: 'module' | 'script';
+      text: string;
+    }> = [
+      {
+        filePath: 'typed.js',
+        sourceType: 'module',
+        text: [
+          '// leading comment',
+          'export const identity = (value, { a } = {}, [b] = [], ...rest) => [value, a, b, rest];',
+          'export const Example = class {',
+          '  field = 1;',
+          '  accessor prop = 2;',
+          '  method(x, ...ys) { return [x, ys]; }',
+          '};',
+          'const kw = { static: 1, let: 2, yield: 3 };',
+          'kw.static; kw.let; kw.yield;',
+          'const tpl = `a\r\nb`;',
+        ].join('\n'),
+      },
+      {
+        filePath: 'script.js',
+        sourceType: 'script',
+        text: 'var let = 1, yield = 2, static = 3;',
+      },
+      {
+        filePath: 'typed.jsx',
+        sourceType: 'module',
+        text: 'export const App = (props) => <><ns:tag a:b="1">a&amp;b\r\nc</ns:tag><this />{props}</>;',
+      },
+    ];
+
+    for (const c of cases) {
+      const decoded = projectSyntax(c.filePath, c.text, c.sourceType, true);
+      const upstream = parseUpstream(c.text, {
+        filePath: c.filePath,
+        sourceType: c.sourceType,
+        ecmaVersion: 'latest',
+        range: true,
+        tokens: true,
+        ecmaFeatures: { jsx: c.filePath.endsWith('.jsx') },
+      });
+      expect(decoded.ast.range).toEqual(upstream.range);
+      const gotTokens = buildTokens(
+        decoded.tokenTypes,
+        decoded.tokenStarts,
+        decoded.tokenEnds,
+        decoded.text,
+        buildLineStartOffsets(decoded.text),
+      ).map(({ type, value, range }) => ({ type, value, range }));
+      const wantTokens = upstream.tokens!.map(({ type, value, range }) => ({
+        type,
+        value,
+        range,
+      }));
+      expect(gotTokens).toEqual(wantTokens);
+    }
+
+    // Empty or malformed JSDoc @extends/@augments type arguments must not leak
+    // bogus TSTypeParameterInstantiation nodes or abort TSESTree JS projection.
+    for (const text of [
+      '/** @extends {Base<>} */\nexport class Sub extends Base {}\n',
+      '/** @extends {Base<} */\nexport class Sub extends Base {}\n',
+      '/** @augments {Base<>} */\nexport class Sub extends Base {}\n',
+      '/** @implements {Foo} */\nexport class Sub extends Base { /** @private */ constructor(a) { super(a); } }\n',
+    ]) {
+      const decoded = projectSyntax('jsdoc.js', text, 'module', true);
+      const exportDecl = (decoded.ast.body as ESTreeNode[])[0];
+      const cls = exportDecl.declaration as ESTreeNode;
+      expect(cls.type).toBe('ClassDeclaration');
+      expect(cls.decorators).toEqual([]);
+      expect(cls.implements).toEqual([]);
+      expect(cls.superTypeArguments).toBeUndefined();
+    }
+  });
+
   test('strips exactly one BOM and checks cancellation before reading an invalid lease', () => {
     const decoded = projectSyntax('file.ts', '\ufeff\ufeffconst x = 1;');
     expect(decoded.hasBOM).toBe(true);

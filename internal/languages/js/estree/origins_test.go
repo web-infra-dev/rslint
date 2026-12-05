@@ -56,3 +56,111 @@ func TestBuildWithOriginsAndProjectOriginsParity(t *testing.T) {
 		t.Fatalf("expected ChainExpression aliases for optional chain")
 	}
 }
+
+func TestBuildWithOriginsAndProjectOriginsParityJSWithTSESTree(t *testing.T) {
+	cases := []struct {
+		name         string
+		fileName     string
+		scriptKind   core.ScriptKind
+		sourceType   string
+		sourceText   string
+		expectChains bool
+		expectMeta   bool
+		expectAlias  bool
+	}{
+		{
+			name:       "module js with params, classes, JSDoc and chains",
+			fileName:   "/test/typed.js",
+			scriptKind: core.ScriptKindJS,
+			sourceType: "module",
+			// No leading trivia so TSESTree vs Espree bytes differ strictly on TSESTree fields/tokens.
+			sourceText: `export const identity = (value, { a } = {}, [b] = [], ...rest) => [value, a, b, rest];
+export const Example = class {
+	field = 1;
+	accessor prop = 2;
+	method(arg) {
+		void import.meta;
+		const t = new.target;
+		const chain = arg?.b?.c;
+		return (arg, this.field, t, chain);
+	}
+};
+/** @implements {Foo} */
+/** @extends {Base<>} */
+export class Doc extends Base {
+	/** @private */
+	constructor(x) {
+		super(x);
+		this.x = x;
+	}
+}
+/** @extends {Base<} */
+export class MalformedJSDocExtends extends Base {}
+const kw = { static: 1, let: 2, yield: 3 };
+`,
+			expectChains: true,
+			expectMeta:   true,
+			expectAlias:  true,
+		},
+		{
+			name:       "commonjs cjs",
+			fileName:   "/test/common.cjs",
+			scriptKind: core.ScriptKindJS,
+			sourceType: "commonjs",
+			sourceText: `const identity = (value) => value;
+module.exports = { identity };
+`,
+		},
+		{
+			name:       "jsx with fragments, namespaced tags, this tag and entities",
+			fileName:   "/test/component.jsx",
+			scriptKind: core.ScriptKindJSX,
+			sourceType: "module",
+			sourceText: "export const App = (props) => <><ns:tag a:b=\"1\">a&amp;b\r\nc</ns:tag><this /></>;\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tc.fileName,
+				Path:     tspath.Path(tc.fileName),
+			}, tc.sourceText, tc.scriptKind)
+			table := encoder.GetNodeIndexTable(file)
+			tsOpts := estree.Options{SourceType: tc.sourceType, TSESTree: true}
+			jsOpts := estree.Options{SourceType: tc.sourceType}
+
+			var builder estree.Builder
+			tsFrame, withOrigins, err := builder.BuildWithOrigins(t.Context(), file, tsOpts, table)
+			if err != nil {
+				t.Fatal(err)
+			}
+			builder.Reset()
+			jsFrame, err := builder.Build(t.Context(), file, jsOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reflect.DeepEqual(tsFrame, jsFrame) {
+				t.Fatal("TSESTree=true on JS/JSX should emit TSESTree fields/tokens rather than Espree output")
+			}
+			builder.Reset()
+
+			projectedOnly, err := builder.ProjectOrigins(t.Context(), file, tsOpts, table)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(withOrigins, projectedOnly) {
+				t.Fatalf("ProjectOrigins diverged from BuildWithOrigins for TSESTree JS:\nwithOrigins=%+v\nprojectedOnly=%+v", withOrigins, projectedOnly)
+			}
+			if tc.expectMeta && len(withOrigins.FirstTokens) < 2 {
+				t.Fatalf("expected MetaProperty firstTokens, got %+v", withOrigins.FirstTokens)
+			}
+			if tc.expectAlias && len(withOrigins.Aliases) == 0 {
+				t.Fatalf("expected SequenceExpression aliases in TSESTree JS projection")
+			}
+			if tc.expectChains && len(withOrigins.ChainAliases) == 0 {
+				t.Fatalf("expected ChainExpression aliases in TSESTree JS projection")
+			}
+		})
+	}
+}

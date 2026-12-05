@@ -27,7 +27,7 @@ interface Case {
   options?: unknown[];
   reports: number;
   dependencies?: Record<string, string>;
-  extension?: 'js' | 'tsx';
+  extension?: 'js' | 'jsx' | 'tsx';
 }
 // Focused valid/invalid examples follow the original rule fixtures and exercise
 // their actual npm implementations, including real type-utils dependencies.
@@ -39,6 +39,35 @@ const cases: Case[] = [
     extension: 'js',
     code: 'export const item = item;',
     reports: 1,
+  },
+  {
+    name: 'JavaScript typed project supports parameters, patterns, accessors and classes in TS scope and rules',
+    plugin: typedPlugin,
+    rule: 'no-use-before-define',
+    extension: 'js',
+    code: [
+      'export const identity = (value, { a } = {}, [b] = [], ...rest) => [value, a, b, rest];',
+      'export const Example = class {',
+      '  field = 1;',
+      '  accessor prop = 2;',
+      '  method(arg, { x = 1 } = {}, [y] = [], ...more) {',
+      '    return [arg, x, y, more, this.field, this.prop];',
+      '  }',
+      '};',
+      'const before = new Later();',
+      'class Later {}',
+      'export { before };',
+    ].join('\n'),
+    reports: 1,
+  },
+  {
+    name: 'JSX typed project tracks factories and parameters under TSESTree',
+    plugin: typedPlugin,
+    rule: 'no-unused-vars',
+    extension: 'jsx',
+    dependencies: { 'factory.js': 'export const h = () => null, F = 0;' },
+    code: 'import { h, F } from "./factory.js"; export const View = (props) => <><div>{props}</div></>;',
+    reports: 0,
   },
   {
     name: 'local declarations shadow project library types and values',
@@ -654,9 +683,10 @@ describe('original npm typed rules over Go type services', () => {
           compilerOptions: {
             allowJs:
               extension === 'js' ||
+              extension === 'jsx' ||
               Object.keys(c.dependencies ?? {}).some((f) => f.endsWith('.js')),
-            checkJs: extension === 'js',
-            ...(extension === 'tsx' && {
+            checkJs: extension === 'js' || extension === 'jsx',
+            ...((extension === 'tsx' || extension === 'jsx') && {
               jsx: 'react',
               jsxFactory: 'h',
               jsxFragmentFactory: 'F',
