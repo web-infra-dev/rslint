@@ -1989,7 +1989,7 @@ inline as base64 through its existing JSON-RPC route. The host resolves bytes
 and forwards configuration keys; workers own configuration lookup. Neither the
 plugin adapter nor Node IPC performs a separate canonical base64 validation
 pass. Native mapping bounds, publication generations and exact release
-acknowledgements remain transport invariants. API protocol 5.0.0 requires
+acknowledgements remain transport invariants. API protocol 6.0.0 requires
 matching peers, with no old text-input negotiation or parser fallback.
 Source-only detached LSP continuations contain owned frames, diagnostic text and
 cloned JSON metadata, with no SourceFile, checker, mutable observer or native
@@ -2453,7 +2453,7 @@ type, symbol and signature identities across files in its Program generation.
 ### Integration Points
 
 - **Language Server**: `internal/lsp` exposes diagnostics and code actions
-- **JavaScript API**: `packages/rslint` talks to the `internal/api/server` handler composed by `cmd/rslint --api` through the versioned `3.1.0` protocol; the handshake negotiates reverse `pluginLint` support before third-party rules run
+- **JavaScript API**: `packages/rslint` talks to the `internal/api/server` handler composed by `cmd/rslint --api` through the versioned `6.0.0` protocol; the handshake negotiates reverse `pluginLint` support before third-party rules run
 - **WASM Playground**: `packages/rslint-wasm` runs the API server in a browser worker
 - **Rust Client**: `crates/tsgo-client` consumes `cmd/tsgo`
 

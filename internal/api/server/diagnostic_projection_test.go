@@ -235,11 +235,106 @@ func TestProjectLintFixesMergesMultiEditFixesAndSuggestions(t *testing.T) {
 				projection.fixableErrorCount, projection.fixableWarningCount)
 		}
 	})
+
+	t.Run("drops UndefinedTextRange [-1,-1] and handles EOF/empty/adjacent/mixed suggestions", func(t *testing.T) {
+		undefSingle := []rule.RuleFix{{Range: core.UndefinedTextRange(), Text: "bad"}}
+		undefMulti := []rule.RuleFix{
+			{Range: core.UndefinedTextRange(), Text: "bad"},
+			{Range: core.NewTextRange(0, 1), Text: "x"},
+		}
+		eofInsert := []rule.RuleFix{
+			{Range: core.NewTextRange(0, 0), Text: "a"},
+			{Range: core.NewTextRange(0, 0), Text: "b"},
+		}
+		adjacentAndNoop := []rule.RuleFix{
+			{Range: core.NewTextRange(0, 2), Text: "foo"},
+			{Range: core.NewTextRange(2, 2), Text: ""},
+			{Range: core.NewTextRange(2, 4), Text: "bar"},
+		}
+		outOfRange := []rule.RuleFix{
+			{Range: core.NewTextRange(1, 2), Text: "A"},
+			{Range: core.NewTextRange(100, 120), Text: "B"},
+		}
+		mixedSuggestions := []rule.RuleSuggestion{
+			{Message: rule.RuleMessage{Id: "bad", Description: "bad"}, FixesArr: undefSingle},
+			{Message: rule.RuleMessage{Id: "good", Description: "good"}, FixesArr: adjacentAndNoop},
+		}
+		projection := projectLintDiagnostics([]rule.RuleDiagnostic{
+			{
+				RuleName:   "test/undef-single",
+				Message:    rule.RuleMessage{Id: "msg", Description: "msg"},
+				FilePath:   "a.ts",
+				SourceFile: diagnosticProjectionSource{text: "abcd"},
+				Range:      core.NewTextRange(0, 4),
+				Severity:   rule.SeverityError,
+				FixesPtr:   &undefSingle,
+			},
+			{
+				RuleName:   "test/undef-multi",
+				Message:    rule.RuleMessage{Id: "msg", Description: "msg"},
+				FilePath:   "a.ts",
+				SourceFile: diagnosticProjectionSource{text: "abcd"},
+				Range:      core.NewTextRange(0, 4),
+				Severity:   rule.SeverityError,
+				FixesPtr:   &undefMulti,
+			},
+			{
+				RuleName:   "test/eof-empty-file",
+				Message:    rule.RuleMessage{Id: "msg", Description: "msg"},
+				FilePath:   "empty.ts",
+				SourceFile: diagnosticProjectionSource{text: ""},
+				Range:      core.NewTextRange(0, 0),
+				Severity:   rule.SeverityWarning,
+				FixesPtr:   &eofInsert,
+			},
+			{
+				RuleName:    "test/adjacent-and-mixed-suggestions",
+				Message:     rule.RuleMessage{Id: "msg", Description: "msg"},
+				FilePath:    "a.ts",
+				SourceFile:  diagnosticProjectionSource{text: "abcdef"},
+				Range:       core.NewTextRange(0, 4),
+				Severity:    rule.SeverityError,
+				FixesPtr:    &adjacentAndNoop,
+				Suggestions: &mixedSuggestions,
+			},
+			{
+				RuleName:   "test/out-of-range-clamped-gap",
+				Message:    rule.RuleMessage{Id: "msg", Description: "msg"},
+				FilePath:   "a.ts",
+				SourceFile: diagnosticProjectionSource{text: "abc"},
+				Range:      core.NewTextRange(0, 3),
+				Severity:   rule.SeverityWarning,
+				FixesPtr:   &outOfRange,
+			},
+		})
+		if len(projection.diagnostics[0].Fixes) != 0 || len(projection.diagnostics[1].Fixes) != 0 {
+			t.Fatalf("expected UndefinedTextRange fixes dropped: single=%+v multi=%+v",
+				projection.diagnostics[0].Fixes, projection.diagnostics[1].Fixes)
+		}
+		if got := projection.diagnostics[2].Fixes; len(got) != 1 || got[0] != (api.Fix{StartPos: 0, EndPos: 0, Text: "ab"}) {
+			t.Fatalf("empty-file EOF insert = %+v, want [0,0] \"ab\"", got)
+		}
+		if got := projection.diagnostics[3].Fixes; len(got) != 1 || got[0] != (api.Fix{StartPos: 0, EndPos: 4, Text: "foobar"}) {
+			t.Fatalf("adjacent+noop fix = %+v, want [0,4] \"foobar\"", got)
+		}
+		if got := projection.diagnostics[3].Suggestions; len(got) != 1 || got[0].MessageId != "good" || len(got[0].Fixes) != 1 || got[0].Fixes[0] != (api.Fix{StartPos: 0, EndPos: 4, Text: "foobar"}) {
+			t.Fatalf("mixed suggestions = %+v, want only valid suggestion", got)
+		}
+		if got := projection.diagnostics[4].Fixes; len(got) != 1 || got[0].Text != "AcB" {
+			t.Fatalf("out-of-range gap fix = %+v, want text \"AcB\"", got)
+		}
+		if projection.fixableErrorCount != 1 || projection.fixableWarningCount != 2 {
+			t.Fatalf("fixable counts = (%d, %d), want (1, 2)",
+				projection.fixableErrorCount, projection.fixableWarningCount)
+		}
+	})
 }
 
 func TestHandleLint_MergesMultiEditFixFromUTF16LEFile(t *testing.T) {
 	root := t.TempDir()
-	const source = "const f = (function () { return 1; }).bind(this);\n"
+	// Include a non-BMP emoji before the fix site so byte offsets and UTF-16
+	// code-unit offsets diverge (4 UTF-8 bytes vs 2 UTF-16 code units).
+	const source = "// 😀\nconst f = (function () { return 1; }).bind(this);\n"
 	targetPath := filepath.Join(root, "utf16.js")
 
 	// Encode UTF-16LE with BOM so only a decoder-aware reader sees valid JS text.
@@ -269,8 +364,9 @@ func TestHandleLint_MergesMultiEditFixFromUTF16LEFile(t *testing.T) {
 		t.Fatalf("fixes = %+v, want single Go-merged fix", fixes)
 	}
 	fix := fixes[0]
-	applied := source[:fix.StartPos] + fix.Text + source[fix.EndPos:]
-	const want = "const f = (function () { return 1; });\n"
+	sourceUTF16 := utf16.Encode([]rune(source))
+	applied := string(utf16.Decode(sourceUTF16[:fix.StartPos])) + fix.Text + string(utf16.Decode(sourceUTF16[fix.EndPos:]))
+	const want = "// 😀\nconst f = (function () { return 1; });\n"
 	if applied != want {
 		t.Fatalf("applied merged fix = %q, want %q (fix=%+v)", applied, want, fix)
 	}

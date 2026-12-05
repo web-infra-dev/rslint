@@ -206,11 +206,14 @@ export class Rslint {
         discoverySession?.handlers ?? {},
       );
       const results = this.#toLintResults(response, this.#cwd, [filePath]);
+      const targetKey = normalizeWindowsRootKey(filePath);
       // ESLint's lintText returns exactly one result — for the linted buffer. An
       // in-memory overlay dependency file (pulled into the program and matching
       // the config) can carry its own diagnostics; keep only the linted file so
       // they neither leak a second result nor get written back by outputFixes.
-      const primary = results.filter((r) => r.filePath === filePath);
+      const primary = results.filter(
+        (r) => normalizeWindowsRootKey(r.filePath) === targetKey,
+      );
       // ESLint: with no filePath, the result's path is the non-absolute "<text>"
       // sentinel, so outputFixes skips it. A user-supplied filePath stays
       // absolute, making outputFixes writing it back the caller's intent.
@@ -433,7 +436,7 @@ export class Rslint {
 
     const outputByPath = new Map<string, string>();
     for (const [filePath, fixed] of Object.entries(response.output ?? {})) {
-      outputByPath.set(toAbs(filePath), fixed);
+      outputByPath.set(normalizeWindowsRootKey(toAbs(filePath)), fixed);
     }
 
     // Every linted file gets a result, even with zero messages (ESLint shape).
@@ -443,16 +446,17 @@ export class Rslint {
     >();
     for (const file of files) {
       const filePath = normalizePath(file);
-      if (!byFile.has(filePath))
-        byFile.set(filePath, { filePath, messages: [] });
+      const key = normalizeWindowsRootKey(filePath);
+      if (!byFile.has(key)) byFile.set(key, { filePath, messages: [] });
     }
 
     for (const d of response.diagnostics ?? []) {
       const filePath = toAbs(d.filePath);
-      let bucket = byFile.get(filePath);
+      const key = normalizeWindowsRootKey(filePath);
+      let bucket = byFile.get(key);
       if (!bucket) {
         bucket = { filePath, messages: [] };
-        byFile.set(filePath, bucket);
+        byFile.set(key, bucket);
       }
       bucket.messages.push(toLintMessage(d));
     }
@@ -526,10 +530,45 @@ function toLintMessage(d: Diagnostic): LintMessage {
 }
 
 /** Map Go's already-merged flat UTF-16 fix to ESLint's `{ range, text }`. */
-function projectFix(fixes: Fix[] | undefined): LintMessageFix | undefined {
-  if (!fixes || fixes.length !== 1) return undefined;
+export function projectFix(
+  fixes: Fix[] | undefined,
+): LintMessageFix | undefined {
+  if (!fixes || fixes.length === 0) return undefined;
+  if (fixes.length > 1) {
+    throw new Error(
+      `rslint API protocol error: expected at most 1 pre-merged fix, received ${fixes.length}`,
+    );
+  }
   const fix = fixes[0];
   return { range: [fix.startPos, fix.endPos], text: fix.text };
+}
+
+/**
+ * Normalize Windows drive root (`C:\`) and UNC server root (`\\server\`) casing
+ * for map/comparison keys, mirroring Go's `tspath.GetPathComponentsRelativeTo`
+ * which compares root components case-insensitively even when
+ * `UseCaseSensitiveFileNames` is true.
+ *
+ * @internal Exported for unit tests; not part of `@rslint/core`'s package root.
+ */
+export function normalizeWindowsRootKey(
+  normalizedPath: string,
+  isWin32: boolean = process.platform === 'win32',
+): string {
+  if (!isWin32) return normalizedPath;
+  if (normalizedPath.length >= 2 && normalizedPath[1] === ':') {
+    return normalizedPath[0].toLowerCase() + normalizedPath.slice(1);
+  }
+  if (normalizedPath.startsWith('\\\\')) {
+    const serverEnd = normalizedPath.indexOf('\\', 2);
+    if (serverEnd > 2) {
+      return (
+        normalizedPath.slice(0, serverEnd).toLowerCase() +
+        normalizedPath.slice(serverEnd)
+      );
+    }
+  }
+  return normalizedPath;
 }
 
 function normalizePath(filePath: string): string {

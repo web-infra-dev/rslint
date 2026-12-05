@@ -92,15 +92,16 @@ func projectLintDiagnostic(diagnostic rule.RuleDiagnostic) api.Diagnostic {
 
 // projectLintFixes projects a diagnostic or suggestion's edits into ESLint's
 // single merged flat UTF-16 fix, filling gaps from the exact BOM-free source
-// text that was linted. Edits with inverted, below-BOM (<-1), or overlapping
-// byte ranges are dropped (returning nil) rather than emitting corrupt text.
+// text that was linted. Edits with inverted, below-BOM (<-1), negative-end
+// (including core.UndefinedTextRange() = [-1, -1]), or overlapping byte ranges
+// are dropped (returning nil) rather than emitting corrupt text.
 func projectLintFixes(text string, fixes []rule.RuleFix) []api.Fix {
 	if len(fixes) == 0 {
 		return nil
 	}
 	if len(fixes) == 1 {
 		fix := fixes[0]
-		if fix.Range.Pos() < -1 || fix.Range.Pos() > fix.Range.End() {
+		if fix.Range.Pos() < -1 || fix.Range.End() < 0 || fix.Range.Pos() > fix.Range.End() {
 			return nil
 		}
 		return []api.Fix{{
@@ -124,7 +125,7 @@ func projectLintFixes(text string, fixes []rule.RuleFix) []api.Fix {
 	for _, fix := range sorted {
 		pos := fix.Range.Pos()
 		end := fix.Range.End()
-		if pos < -1 || pos > end || pos < lastByte {
+		if pos < -1 || end < 0 || pos > end || pos < lastByte {
 			return nil
 		}
 		gapStart := min(max(lastByte, 0), len(text))
