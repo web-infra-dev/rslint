@@ -136,6 +136,22 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	enableVirtualTerminalProcessing()
 	timeBefore := resolveStartTime(startTimeMs)
 
+	currentDirectory, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error getting current directory: %v\n", err)
+		return 1
+	}
+	currentDirectory = tspath.NormalizePath(currentDirectory)
+	workingDirectory := currentDirectory
+
+	if init {
+		if err := rslintconfig.InitDefaultConfig(currentDirectory); err != nil {
+			fmt.Fprintf(os.Stderr, "error initializing config: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
 	// Explicit profiles cover this Go invocation's preparation as well as linting.
 	// Start before joining plugin activation and finalize on failure too; the
 	// requested output replaces any previous recording at the same path.
@@ -162,22 +178,6 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			return 1
 		}
 		defer pprof.StopCPUProfile()
-	}
-
-	currentDirectory, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error getting current directory: %v\n", err)
-		return 1
-	}
-	currentDirectory = tspath.NormalizePath(currentDirectory)
-	workingDirectory := currentDirectory
-
-	if init {
-		if err := rslintconfig.InitDefaultConfig(currentDirectory); err != nil {
-			fmt.Fprintf(os.Stderr, "error initializing config: %v\n", err)
-			return 1
-		}
-		return 0
 	}
 	if configCatalog == nil {
 		fmt.Fprintln(os.Stderr, "error: config discovery did not produce a catalog")

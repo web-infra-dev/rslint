@@ -3,13 +3,13 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { describe, expect, test } from 'rstack/test';
 import { runCLI } from '../src/index.js';
 import { runEngine } from '../src/cli/engine.js';
 import { resolveRslintBinary } from '../src/internal/resolve-binary.js';
-import { PassThrough } from 'node:stream';
 import { cleanupTempDir } from './cleanup-temp-dir.js';
 
 describe('runCLI', () => {
@@ -116,6 +116,7 @@ describe('runCLI', () => {
         }];`,
       );
       let observedSingleThreaded: boolean | undefined;
+      let shutdownCalls = 0;
       const exitCode = await runEngine({
         binPath: resolveRslintBinary(),
         goArgs: ['--cli', 'input.ts', '--singleThreaded'],
@@ -133,12 +134,15 @@ describe('runCLI', () => {
                 })),
               };
             },
-            async shutdown() {},
+            async shutdown() {
+              shutdownCalls++;
+            },
           };
         },
       });
       expect(exitCode).toBe(0);
       expect(observedSingleThreaded).toBe(true);
+      expect(shutdownCalls).toBe(1);
     } finally {
       await cleanupTempDir(cwd);
     }

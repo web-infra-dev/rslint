@@ -14,7 +14,7 @@ import (
 // wasm build (packages/rslint-wasm) reaches this binary through the same
 // cmd/rslint main entry, so we run the shared pipeline natively, exactly as
 // the removed runCMD did.
-func runCLI(args []string) int {
+func runCLI(args []string, _ bool) int {
 	parsed, help, fatal := parseLintFlags(args)
 	if fatal != 0 {
 		return fatal

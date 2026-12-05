@@ -653,8 +653,9 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
             runtime: {
               stdoutIsTTY,
               singleThreaded: opts.runtime?.singleThreaded,
-              ...(opts.runtime?.startTimeMs !== undefined
-                ? { startTimeMs: opts.runtime.startTimeMs }
+              ...(opts.runtime?.startTimeMs !== undefined &&
+              Number.isFinite(opts.runtime.startTimeMs)
+                ? { startTimeMs: Math.trunc(opts.runtime.startTimeMs) }
                 : {}),
             },
           }),

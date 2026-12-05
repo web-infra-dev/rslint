@@ -204,7 +204,6 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	fs.StringVar(&args.TraceOut, "trace", "", "file to put trace to")
 	fs.StringVar(&args.CpuprofOut, "cpuprof", "", "file to put cpu profiling to")
 	fs.BoolVar(&args.SingleThreaded, "singleThreaded", false, "run in single threaded mode")
-	fs.Int64Var(&args.StartTimeMs, "start-time", 0, "internal: epoch milliseconds from Node.js entry point")
 	fs.Var(&ruleFlags, "rule", "rule override, e.g. 'no-console: error' (repeatable)")
 	suppressionBoolFlag(fs, &suppressAll, "suppress-all", "record all lint errors")
 	suppressionBoolFlag(fs, &prune, "prune-suppressions", "remove unused suppressions")
@@ -212,7 +211,17 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	fs.StringVar(&args.Suppressions.Location, "suppressions-location", "", "suppressions file or directory")
 	fs.Var(&suppressRuleFlags, "suppress-rule", "rule IDs to record (repeatable, a,b or \"[a,b]\")")
 
-	flags, positionals, missingValueErr := normalizeCLIArgs(fs, argv)
+	flags, positionals, missingValueAt, missingValueErr := normalizeCLIArgs(fs, argv)
+	if missingValueErr != nil && !hasHelpOrInitFlag(flags) {
+		// Parse only flags preceding the missing-value flag so earlier syntax
+		// errors win left-to-right while later unknown/invalid tokens cannot
+		// mask the missing-value diagnostic with a full usage dump.
+		if err := fs.Parse(flags[:missingValueAt]); err != nil {
+			return args, help, 2
+		}
+		fmt.Fprintf(os.Stderr, "error: %v\n", missingValueErr)
+		return args, help, 2
+	}
 	if err := fs.Parse(flags); err != nil {
 		// ContinueOnError: fs already printed the diagnostic to stderr.
 		return args, help, 2
@@ -305,7 +314,8 @@ func isBoolFlag(f *flag.Flag) bool {
 // of position relative to file/glob arguments. It also resolves optional-value
 // --timing ("all" or an integer) and detects missing flag values before
 // reordering can cause a trailing flag to swallow an earlier positional.
-func normalizeCLIArgs(fs *flag.FlagSet, argv []string) (flags []string, positionals []string, missingValueErr error) {
+func normalizeCLIArgs(fs *flag.FlagSet, argv []string) (flags []string, positionals []string, missingValueAt int, missingValueErr error) {
+	missingValueAt = -1
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		if arg == "--" {
@@ -355,13 +365,44 @@ func normalizeCLIArgs(fs *flag.FlagSet, argv []string) (flags []string, position
 		if i+1 >= len(argv) || isMissingValueNextToken(argv[i+1], fs) {
 			if missingValueErr == nil {
 				missingValueErr = fmt.Errorf("expected a value for %s", arg)
+				missingValueAt = len(flags)
 			}
 			continue
 		}
 		flags = append(flags, arg, argv[i+1])
 		i++
 	}
-	return flags, positionals, missingValueErr
+	return flags, positionals, missingValueAt, missingValueErr
+}
+
+func hasHelpOrInitFlag(flags []string) bool {
+	for _, tok := range flags {
+		if len(tok) < 2 || tok[0] != '-' {
+			continue
+		}
+		raw := tok[1:]
+		if raw[0] == '-' {
+			raw = raw[1:]
+		}
+		name, val, hasVal := raw, "", false
+		if eq := strings.IndexByte(raw, '='); eq >= 0 {
+			name, val, hasVal = raw[:eq], raw[eq+1:], true
+		}
+		switch name {
+		case "help", "h":
+			if !hasVal {
+				return true
+			}
+			if parsed, err := strconv.ParseBool(val); err == nil && parsed {
+				return true
+			}
+		case "init":
+			if !hasVal || val == "true" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isMissingValueNextToken reports whether the next argument after a
@@ -369,7 +410,7 @@ func normalizeCLIArgs(fs *flag.FlagSet, argv []string) (flags []string, position
 // Hyphen-prefixed values like "-1" or "-cpu.pprof" remain allowed because
 // they are not registered flags.
 func isMissingValueNextToken(token string, fs *flag.FlagSet) bool {
-	if token == "--" || strings.HasPrefix(token, "--") {
+	if strings.HasPrefix(token, "--") {
 		return true
 	}
 	if len(token) >= 2 && token[0] == '-' {
