@@ -120,6 +120,17 @@ var destructureValid = []rule_tester.ValidTestCase{
 			return [a, b];
 		}
 	`, Tsx: true},
+	// A parenthesized function initializer is still the variable's own
+	// function (ESTree has no parentheses): without captures it is stable.
+	{Code: `
+			function Component() {
+				const log = (() => {});
+				useEffect(() => {
+					log();
+				}, []);
+				return null;
+			}
+		`, Tsx: true},
 }
 
 var destructureInvalid = []rule_tester.InvalidTestCase{
@@ -268,6 +279,170 @@ var destructureInvalid = []rule_tester.InvalidTestCase{
 			function MyHook() {
 				const { a: aliasA, b: aliasB } = useShape();
 				return useCallback(() => aliasA.name + aliasB.name, [aliasA.name, aliasB.name]);
+			}
+		`}},
+			},
+		},
+	},
+	// Function default in an object pattern: the value may come from props, so it
+	// is a dependency (the default is not the variable's own function).
+	{
+		Code: `
+			function Component(props) {
+				const { onDone = () => {}, value } = props;
+				useEffect(() => {
+					onDone(value);
+				}, []);
+				return null;
+			}
+		`,
+		Tsx: true,
+		Errors: []rule_tester.InvalidTestCaseError{
+			{
+				Message: "React Hook useEffect has missing dependencies: 'onDone' and 'value'. Either include them or remove the dependency array.",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{Output: `
+			function Component(props) {
+				const { onDone = () => {}, value } = props;
+				useEffect(() => {
+					onDone(value);
+				}, [onDone, value]);
+				return null;
+			}
+		`}},
+			},
+		},
+	},
+
+	// Function default in an array pattern.
+	{
+		Code: `
+			function Component(props) {
+				const [first = () => {}] = props.items;
+				useEffect(() => {
+					first();
+				}, []);
+				return null;
+			}
+		`,
+		Tsx: true,
+		Errors: []rule_tester.InvalidTestCaseError{
+			{
+				Message: "React Hook useEffect has a missing dependency: 'first'. Either include it or remove the dependency array.",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{Output: `
+			function Component(props) {
+				const [first = () => {}] = props.items;
+				useEffect(() => {
+					first();
+				}, [first]);
+				return null;
+			}
+		`}},
+			},
+		},
+	},
+
+	// Function default in a nested object pattern.
+	{
+		Code: `
+			function Component(props) {
+				const { handlers: { onSave = () => {} } } = props;
+				const save = useCallback(() => onSave(), []);
+				return save;
+			}
+		`,
+		Tsx: true,
+		Errors: []rule_tester.InvalidTestCaseError{
+			{
+				Message: "React Hook useCallback has a missing dependency: 'onSave'. Either include it or remove the dependency array.",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{Output: `
+			function Component(props) {
+				const { handlers: { onSave = () => {} } } = props;
+				const save = useCallback(() => onSave(), [onSave]);
+				return save;
+			}
+		`}},
+			},
+		},
+	},
+
+	// Destructured from an object literal: still a dependency.
+	{
+		Code: `
+			function Component() {
+				const { onDone } = { onDone: () => {} };
+				useEffect(() => {
+					onDone();
+				}, []);
+				return null;
+			}
+		`,
+		Tsx: true,
+		Errors: []rule_tester.InvalidTestCaseError{
+			{
+				Message: "React Hook useEffect has a missing dependency: 'onDone'. Either include it or remove the dependency array.",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{Output: `
+			function Component() {
+				const { onDone } = { onDone: () => {} };
+				useEffect(() => {
+					onDone();
+				}, [onDone]);
+				return null;
+			}
+		`}},
+			},
+		},
+	},
+
+	// A mapped type annotation has its own scope under the declaration; it is
+	// not the variable's function, so `onDone` from props stays a dependency.
+	{
+		Code: `
+			type Handlers = { onDone: () => void };
+			function Component(props: Handlers) {
+				const { onDone }: { [K in keyof Handlers]: Handlers[K] } = props;
+				useEffect(() => onDone(), []);
+				return null;
+			}
+		`,
+		Tsx: true,
+		Errors: []rule_tester.InvalidTestCaseError{
+			{
+				Message: "React Hook useEffect has a missing dependency: 'onDone'. Either include it or remove the dependency array.",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{Output: `
+			type Handlers = { onDone: () => void };
+			function Component(props: Handlers) {
+				const { onDone }: { [K in keyof Handlers]: Handlers[K] } = props;
+				useEffect(() => onDone(), [onDone]);
+				return null;
+			}
+		`}},
+			},
+		},
+	},
+
+	// An authored assertion is not transparent in ESTree: `log` is not the
+	// initializer function itself and stays a dependency.
+	{
+		Code: `
+			function Component() {
+				const log = (() => {}) as () => void;
+				useEffect(() => {
+					log();
+				}, []);
+				return null;
+			}
+		`,
+		Tsx: true,
+		Errors: []rule_tester.InvalidTestCaseError{
+			{
+				Message: "React Hook useEffect has a missing dependency: 'log'. Either include it or remove the dependency array.",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{Output: `
+			function Component() {
+				const log = (() => {}) as () => void;
+				useEffect(() => {
+					log();
+				}, [log]);
+				return null;
 			}
 		`}},
 			},
