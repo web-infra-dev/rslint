@@ -24,6 +24,10 @@ func runMain() int {
 		case "--api":
 			// run in API mode for JavaScript API
 			return runAPI()
+		case "--cli":
+			// explicit IPC CLI mode from the Node.js wrapper so user args like
+			// --lsp or --api cannot accidentally switch transport modes.
+			return runCLI(args[1:])
 		}
 	}
 	// Default: unified IPC CLI mode — the Node parent (cli.ts → engine.ts)

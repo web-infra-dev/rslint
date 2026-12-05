@@ -265,12 +265,12 @@ const SIGNAL_EXIT_CODES: Record<string, number> = {
 export interface EngineRunOptions {
   /** Path to the Go rslint binary. */
   binPath: string;
-  /** Args forwarded to the Go binary (user CLI flags, --start-time, files). */
+  /** Args forwarded to the Go binary (raw user CLI flags and targets). */
   goArgs: string[];
   /** Working directory (defaults to process.cwd()). */
   cwd?: string;
   /** Runtime hints forwarded in the `init` payload's `runtime` block. */
-  runtime?: { singleThreaded?: boolean };
+  runtime?: { singleThreaded?: boolean; startTimeMs?: number };
   /**
    * Extra fields merged into the `init` payload (positional files, --format,
    * --fix, workingDirectory). Pass-through so the engine stays unaware of CLI
@@ -382,6 +382,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
   // must stay a sibling so the worker's `import.meta.url` resolution finds
   // lint-worker.js. Resolves at runtime to dist/eslint-plugin/host.js.
   let pluginHost: CliPluginLintHost | null = null;
+  let singleThreaded: boolean | undefined = opts.runtime?.singleThreaded;
   let pendingPrewarmFiles = 0;
   const configModuleHost = opts.configModuleHost ?? new ConfigModuleHost();
   const configTransactions = new Set<string>();
@@ -428,7 +429,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         host = await opts.createPluginLintHost(
           pluginConfigs,
           onLog,
-          opts.runtime?.singleThreaded,
+          singleThreaded,
         );
       } else {
         // Resolve the standalone host beside the built CLI chunks. Importing
@@ -445,13 +446,13 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
           ? await mod.createPluginLintHostWithRpc(
               pluginConfigs,
               onLog,
-              opts.runtime?.singleThreaded,
+              singleThreaded,
               async () => (shuttingDown ? undefined : ipc.ensureRpcOpen()),
             )
           : await mod.createPluginLintHost(
               pluginConfigs,
               onLog,
-              opts.runtime?.singleThreaded,
+              singleThreaded,
             );
       }
       if (shuttingDown) {
@@ -557,6 +558,9 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
             throw new Error('engine: invalid loadConfigs request');
           }
           const request = msg.data;
+          if (request.singleThreaded === true) {
+            singleThreaded = true;
+          }
           configTransactions.add(request.transactionId);
           const response = await configModuleHost.loadConfigs(
             request,
@@ -621,7 +625,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
     ipc.registerNotification('prewarmPlugins', (msg: IpcMessage<unknown>) => {
       if (
         shuttingDown ||
-        opts.runtime?.singleThreaded ||
+        singleThreaded ||
         !isPrewarmPluginsNotification(msg.data)
       ) {
         return;
@@ -649,6 +653,9 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
             runtime: {
               stdoutIsTTY,
               singleThreaded: opts.runtime?.singleThreaded,
+              ...(opts.runtime?.startTimeMs !== undefined
+                ? { startTimeMs: opts.runtime.startTimeMs }
+                : {}),
             },
           }),
         );
@@ -686,6 +693,9 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         safeKillGo(child);
         await childExit;
         return 2;
+      }
+      if ('singleThreaded' in data && data.singleThreaded === true) {
+        singleThreaded = true;
       }
     }
 
