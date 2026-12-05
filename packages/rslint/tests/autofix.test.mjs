@@ -297,7 +297,7 @@ function f(value) {
     }
   });
 
-  test('lintFiles omits atomic multi-edits when their source disappears', async () => {
+  test('lintFiles preserves atomic multi-edits when the disk file disappears', async () => {
     const tmp = await mkdtemp(
       path.join(os.tmpdir(), 'rslint-api-edit-source-'),
     );
@@ -346,10 +346,21 @@ function f(value) {
         (message) => message.ruleId === 'no-prototype-builtins',
       );
       expect(autofix).toBeDefined();
-      expect(autofix.fix).toBeUndefined();
+      expect(autofix.fix).toBeDefined();
+      expect(
+        source.slice(0, autofix.fix.range[0]) +
+          autofix.fix.text +
+          source.slice(autofix.fix.range[1]),
+      ).toContain('const f = (function () { return 1; });');
       expect(suggestion).toBeDefined();
-      expect(suggestion.suggestions).toBeUndefined();
-      expect(result.fixableErrorCount).toBe(0);
+      expect(suggestion.suggestions).toHaveLength(1);
+      const suggestionFix = suggestion.suggestions[0].fix;
+      expect(
+        source.slice(0, suggestionFix.range[0]) +
+          suggestionFix.text +
+          source.slice(suggestionFix.range[1]),
+      ).toContain("Object.prototype.hasOwnProperty.call(value, 'key');");
+      expect(result.fixableErrorCount).toBe(1);
       expect(result.output).toBeUndefined();
     } finally {
       try {

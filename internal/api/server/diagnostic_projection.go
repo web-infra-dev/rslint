@@ -1,6 +1,10 @@
 package server
 
 import (
+	"cmp"
+	"slices"
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/api"
@@ -20,9 +24,10 @@ func projectLintDiagnostics(diagnostics []rule.RuleDiagnostic) lintDiagnosticPro
 		diagnostics: make([]api.Diagnostic, 0, len(diagnostics)),
 	}
 	for _, diagnostic := range diagnostics {
-		projection.diagnostics = append(projection.diagnostics, projectLintDiagnostic(diagnostic))
+		projected := projectLintDiagnostic(diagnostic)
+		projection.diagnostics = append(projection.diagnostics, projected)
 
-		hasFix := diagnostic.FixesPtr != nil && len(*diagnostic.FixesPtr) > 0
+		hasFix := len(projected.Fixes) > 0
 		switch diagnostic.Severity {
 		case rule.SeverityError:
 			projection.errorCount++
@@ -65,32 +70,76 @@ func projectLintDiagnostic(diagnostic rule.RuleDiagnostic) api.Diagnostic {
 		projected.Fixes = projectLintFixes(text, *diagnostic.FixesPtr)
 	}
 	if diagnostic.Suggestions != nil && len(*diagnostic.Suggestions) > 0 {
-		projected.Suggestions = make([]api.Suggestion, 0, len(*diagnostic.Suggestions))
+		suggestions := make([]api.Suggestion, 0, len(*diagnostic.Suggestions))
 		for _, suggestion := range *diagnostic.Suggestions {
-			projected.Suggestions = append(projected.Suggestions, api.Suggestion{
+			projectedFixes := projectLintFixes(text, suggestion.FixesArr)
+			if len(projectedFixes) == 0 {
+				continue
+			}
+			suggestions = append(suggestions, api.Suggestion{
 				MessageId: suggestion.Message.Id,
 				Message:   suggestion.Message.Description,
 				Data:      suggestion.Message.Data,
-				Fixes:     projectLintFixes(text, suggestion.FixesArr),
+				Fixes:     projectedFixes,
 			})
+		}
+		if len(suggestions) > 0 {
+			projected.Suggestions = suggestions
 		}
 	}
 	return projected
 }
 
+// projectLintFixes projects a diagnostic or suggestion's edits into ESLint's
+// single merged flat UTF-16 fix, filling gaps from the exact BOM-free source
+// text that was linted. Edits with inverted, below-BOM (<-1), negative-end
+// (including core.UndefinedTextRange() = [-1, -1]), or overlapping byte ranges
+// are dropped (returning nil) rather than emitting corrupt text.
 func projectLintFixes(text string, fixes []rule.RuleFix) []api.Fix {
 	if len(fixes) == 0 {
 		return nil
 	}
-	projected := make([]api.Fix, 0, len(fixes))
-	for _, fix := range fixes {
-		projected = append(projected, api.Fix{
+	if len(fixes) == 1 {
+		fix := fixes[0]
+		if fix.Range.Pos() < -1 || fix.Range.End() < 0 || fix.Range.Pos() > fix.Range.End() {
+			return nil
+		}
+		return []api.Fix{{
 			Text:     fix.Text,
 			StartPos: byteOffsetToUTF16(text, fix.Range.Pos()),
 			EndPos:   byteOffsetToUTF16(text, fix.Range.End()),
-		})
+		}}
 	}
-	return projected
+
+	sorted := slices.Clone(fixes)
+	slices.SortStableFunc(sorted, func(a, b rule.RuleFix) int {
+		if posCmp := cmp.Compare(a.Range.Pos(), b.Range.Pos()); posCmp != 0 {
+			return posCmp
+		}
+		return cmp.Compare(a.Range.End(), b.Range.End())
+	})
+
+	startByte := sorted[0].Range.Pos()
+	lastByte := startByte
+	var merged strings.Builder
+	for _, fix := range sorted {
+		pos := fix.Range.Pos()
+		end := fix.Range.End()
+		if pos < -1 || end < 0 || pos > end || pos < lastByte {
+			return nil
+		}
+		gapStart := min(max(lastByte, 0), len(text))
+		gapEnd := min(max(pos, gapStart), len(text))
+		merged.WriteString(text[gapStart:gapEnd])
+		merged.WriteString(fix.Text)
+		lastByte = end
+	}
+
+	return []api.Fix{{
+		Text:     merged.String(),
+		StartPos: byteOffsetToUTF16(text, startByte),
+		EndPos:   byteOffsetToUTF16(text, lastByte),
+	}}
 }
 
 // byteOffsetToUTF16 converts a byte offset within text to a flat UTF-16 code
