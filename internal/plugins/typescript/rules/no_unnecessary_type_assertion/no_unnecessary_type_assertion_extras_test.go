@@ -781,6 +781,27 @@ export function checkLength(read: Read | undefined) {
     return candidates;
   }
 }
+declare function summarize<T>(values: readonly T[]): { count: number };
+export function pending(values: string[] | undefined) {
+  if ((values && summarize(values)) as { count: number } | undefined) {
+    const queue = [values];
+    queue.push(undefined);
+    return queue;
+  }
+}
+declare function validate(value: unknown): asserts value is string;
+declare function validate<T>(value: T, report: (v: T) => void): { ok: boolean };
+const check = validate;
+export function validateInput(value: unknown) {
+  check(value) as void;
+}
+declare function stop(reason: string): never;
+declare function stop<T>(reason: T, recover: (value: T) => void): { handled: boolean };
+export function lookup(found: boolean) {
+  if (found) return 1;
+  stop('missing') as never;
+}
+export const emptyResult: ReturnType<typeof lookup> = undefined;
 `},
 			{Code: `
 const s = Symbol() as symbol;
@@ -1067,17 +1088,32 @@ export const awaited = (await asyncCount('value'));
 			},
 			{
 				Code: `
+type Result = { total: number };
+declare function countResult<T>(value: T): Result;
+declare function asyncCountResult<T>(value: T): Promise<Result>;
+export const a = countResult('value') as Result;
+export const b = (await asyncCountResult('value')) as Result;
+`,
+				Output: []string{`
+type Result = { total: number };
+declare function countResult<T>(value: T): Result;
+declare function asyncCountResult<T>(value: T): Promise<Result>;
+export const a = countResult('value');
+export const b = (await asyncCountResult('value'));
+`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+				},
+			},
+			{
+				Code: `
 declare function countObj<T>(value: T): { total: number };
 declare function makeHandler<T>(value: T): () => number;
 declare function asyncCountObj<T>(value: T): Promise<{ total: number }>;
 export const a = countObj('value') as { total: number };
 export const b = makeHandler('value') as () => number;
 export const c = (await asyncCountObj('value')) as { total: number };
-function demo() {
-  type Result = { total: number };
-  function localCount<T>(value: T): Result { return { total: 1 }; }
-  return localCount('value') as Result;
-}
 function outer<U>(u: U) {
   function inner<T>(x: T): U { return u; }
   return inner('value') as U;
@@ -1093,41 +1129,13 @@ class Holder<U> {
   }
 }
 `,
-				Output: []string{`
-declare function countObj<T>(value: T): { total: number };
-declare function makeHandler<T>(value: T): () => number;
-declare function asyncCountObj<T>(value: T): Promise<{ total: number }>;
-export const a = countObj('value');
-export const b = makeHandler('value');
-export const c = (await asyncCountObj('value'));
-function demo() {
-  type Result = { total: number };
-  function localCount<T>(value: T): Result { return { total: 1 }; }
-  return localCount('value');
-}
-function outer<U>(u: U) {
-  function inner<T>(x: T): U { return u; }
-  return inner('value');
-}
-class Holder<U> {
-  declare value: U;
-  logAndGet<T>(tag: T): U { return this.value; }
-  logAndSelf<T>(tag: T): this { return this; }
-  demo() {
-    const x = this.logAndGet('a');
-    const y = this.logAndSelf('a');
-    return [x, y];
-  }
-}
-`},
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "contextuallyInferredTypeArguments"},
+					{MessageId: "contextuallyInferredTypeArguments"},
+					{MessageId: "contextuallyInferredTypeArguments"},
+					{MessageId: "contextuallyInferredTypeArguments"},
+					{MessageId: "contextuallyInferredTypeArguments"},
+					{MessageId: "contextuallyInferredTypeArguments"},
 				},
 			},
 			{
@@ -1146,21 +1154,6 @@ export const v = g(x => x.toFixed()) as number;
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "contextuallyInferredTypeArguments"},
 				},
-			},
-			{
-				Code: `
-function outer<O>(obj: O, key: keyof O) {
-  const get = <U>(arg: U): O[keyof O] => obj[key];
-  return get('x') as O[keyof O];
-}
-`,
-				Output: []string{`
-function outer<O>(obj: O, key: keyof O) {
-  const get = <U>(arg: U): O[keyof O] => obj[key];
-  return get('x');
-}
-`},
-				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
 			},
 			{
 				Code: `

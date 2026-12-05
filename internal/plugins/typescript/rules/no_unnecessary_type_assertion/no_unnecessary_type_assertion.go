@@ -123,10 +123,7 @@ func assertionGetSignatureIdentity(signature *checker.Signature) assertionSignat
 	return assertionSignatureIdentity{signature: signature}
 }
 
-const (
-	maxAssertionTypeTraversalSteps = 10_000
-	maxReturnTypeParamWalkSteps    = 512
-)
+const maxAssertionTypeTraversalSteps = 10_000
 
 type assertionTypeWalkFrameKind uint8
 
@@ -305,132 +302,12 @@ func assertionHasGenericSignature(typeChecker *checker.Checker, t *checker.Type,
 	return false
 }
 
-func assertionSignatureReturnMayInferTypeParameters(typeChecker *checker.Checker, signature *checker.Signature) bool {
-	typeParams := signature.TypeParameters()
-	if len(typeParams) == 0 {
+func assertionSignatureCouldInferTypeArguments(typeChecker *checker.Checker, signature *checker.Signature) bool {
+	if signature == nil || len(signature.TypeParameters()) == 0 {
 		return false
 	}
 	returnType := checker.Checker_getReturnTypeOfSignature(typeChecker, signature)
-	couldContain := checker.Checker_couldContainTypeVariables(typeChecker)
-	if returnType == nil || !couldContain(returnType) {
-		return false
-	}
-	if slices.Contains(typeParams, returnType) {
-		return true
-	}
-	seen := make(map[*checker.Type]bool)
-	stack := []*checker.Type{returnType}
-	steps := 0
-	push := func(t *checker.Type) {
-		if t != nil && !seen[t] && couldContain(t) {
-			stack = append(stack, t)
-		}
-	}
-	for len(stack) > 0 {
-		t := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if seen[t] {
-			continue
-		}
-		steps++
-		if steps > maxReturnTypeParamWalkSteps {
-			return true
-		}
-		seen[t] = true
-		if slices.Contains(typeParams, t) {
-			return true
-		}
-		if utils.IsTypeParameter(t) {
-			// Outer-scope type parameters and polymorphic `this` are not
-			// inferred by this call signature.
-			continue
-		}
-		if utils.IsTypeFlagSet(t, checker.TypeFlagsInstantiable) {
-			switch {
-			case utils.IsTypeFlagSet(t, checker.TypeFlagsIndex):
-				push(t.AsIndexType().Target())
-			case utils.IsTypeFlagSet(t, checker.TypeFlagsIndexedAccess):
-				indexed := t.AsIndexedAccessType()
-				push(indexed.ObjectType())
-				push(indexed.IndexType())
-			case utils.IsTypeFlagSet(t, checker.TypeFlagsTemplateLiteral):
-				for _, part := range t.AsTemplateLiteralType().Types() {
-					push(part)
-				}
-			case utils.IsTypeFlagSet(t, checker.TypeFlagsStringMapping):
-				push(t.AsStringMappingType().Target())
-			case utils.IsTypeFlagSet(t, checker.TypeFlagsSubstitution):
-				subst := t.AsSubstitutionType()
-				push(subst.BaseType())
-				push(subst.SubstConstraint())
-			default:
-				// Conservatively fail closed on conditional types or other
-				// instantiable types whose branches may reference typeParams.
-				return true
-			}
-			continue
-		}
-		if alias := checker.Type_alias(t); alias != nil {
-			for _, arg := range alias.TypeArguments() {
-				push(arg)
-			}
-		}
-		if t.IsUnion() || t.IsIntersection() {
-			for _, part := range t.Types() {
-				push(part)
-			}
-			continue
-		}
-		if !utils.IsTypeFlagSet(t, checker.TypeFlagsObject) {
-			continue
-		}
-		objectFlags := checker.Type_objectFlags(t)
-		if objectFlags&(checker.ObjectFlagsMapped|
-			checker.ObjectFlagsReverseMapped|
-			checker.ObjectFlagsObjectRestType|
-			checker.ObjectFlagsInstantiationExpressionType) != 0 {
-			return true
-		}
-		if objectFlags&checker.ObjectFlagsReference != 0 {
-			refArguments := checker.Checker_getTypeArguments(typeChecker, t)
-			if len(refArguments) == 0 {
-				return true
-			}
-			for _, arg := range refArguments {
-				push(arg)
-			}
-			continue
-		}
-		if objectFlags&checker.ObjectFlagsAnonymous == 0 {
-			return true
-		}
-		for _, prop := range typeChecker.GetPropertiesOfType(t) {
-			push(checker.Checker_getTypeOfSymbol(typeChecker, prop))
-		}
-		for _, info := range checker.Checker_getIndexInfosOfType(typeChecker, t) {
-			push(info.KeyType())
-			push(info.ValueType())
-		}
-		for _, sig := range checker.Checker_getSignaturesOfType(typeChecker, t, checker.SignatureKindCall) {
-			push(checker.Checker_getReturnTypeOfSignature(typeChecker, sig))
-			if thisParam := sig.ThisParameter(); thisParam != nil {
-				push(checker.Checker_getTypeOfSymbol(typeChecker, thisParam))
-			}
-			for _, param := range checker.Signature_parameters(sig) {
-				push(checker.Checker_getTypeOfSymbol(typeChecker, param))
-			}
-			if pred := typeChecker.GetTypePredicateOfSignature(sig); pred != nil {
-				push(pred.Type())
-			}
-		}
-		for _, sig := range checker.Checker_getSignaturesOfType(typeChecker, t, checker.SignatureKindConstruct) {
-			push(checker.Checker_getReturnTypeOfSignature(typeChecker, sig))
-			for _, param := range checker.Signature_parameters(sig) {
-				push(checker.Checker_getTypeOfSymbol(typeChecker, param))
-			}
-		}
-	}
-	return false
+	return returnType != nil && checker.Checker_couldContainTypeVariables(typeChecker)(returnType)
 }
 
 func assertionCallCallee(call *ast.Node) (*ast.Node, checker.SignatureKind) {
@@ -461,7 +338,7 @@ func assertionCallMayInferTypeArguments(ctx rule.RuleContext, call *ast.Node) bo
 	// Removing the contextual type can change overload selection, so the
 	// currently resolved signature alone cannot establish removal safety.
 	for _, signature := range checker.Checker_getSignaturesOfType(ctx.TypeChecker, calleeType, kind) {
-		if assertionSignatureReturnMayInferTypeParameters(ctx.TypeChecker, signature) {
+		if assertionSignatureCouldInferTypeArguments(ctx.TypeChecker, signature) {
 			return true
 		}
 	}
@@ -511,10 +388,7 @@ func assertionShouldSuggestExplicitTypeArguments(ctx rule.RuleContext, expressio
 		return false
 	}
 	target := assertionResolvedTargetSignature(ctx.TypeChecker.GetResolvedSignature(call))
-	if target == nil || len(target.TypeParameters()) == 0 {
-		return false
-	}
-	return assertionSignatureReturnMayInferTypeParameters(ctx.TypeChecker, target)
+	return assertionSignatureCouldInferTypeArguments(ctx.TypeChecker, target)
 }
 
 func assertionIsGlobalSymbolCall(ctx rule.RuleContext, expression *ast.Node) bool {
