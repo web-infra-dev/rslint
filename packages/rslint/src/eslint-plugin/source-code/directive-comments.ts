@@ -64,8 +64,8 @@ export function parseInlineDirective(
 
   return {
     label: parsed.label,
-    value: parsed.value ?? '',
-    justification: parsed.justification ?? '',
+    value: parsed.value,
+    justification: parsed.justification,
     disableKind,
   };
 }

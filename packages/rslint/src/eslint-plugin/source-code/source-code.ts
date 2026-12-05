@@ -413,6 +413,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   // them. Caching the original error and re-throwing on every access
   // ensures each downstream consumer records its own `ruleErrors` entry.
   let _scopeError: Error | null = null;
+  let _inlineConfigNodes: Comment[] | null = null;
   let _disableDirectives: ReturnType<
     SourceCode['getDisableDirectives']
   > | null = null;
@@ -1363,10 +1364,12 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       // Single-sourced with `getDisableDirectives` and `applyDisableDirectives`
       // via `parseInlineDirective` (uses `@eslint/plugin-kit` for full Unicode
       // whitespace, skips Shebang, and restricts Line comments to line-scoped
-      // disable directives, matching ESLint v10).
-      return ensureComments().filter(
+      // disable directives, matching ESLint v10). Cached on first call.
+      if (_inlineConfigNodes != null) return _inlineConfigNodes;
+      _inlineConfigNodes = ensureComments().filter(
         (comment) => parseInlineDirective(comment) !== null,
       );
+      return _inlineConfigNodes;
     },
 
     /**

@@ -625,11 +625,11 @@ function lintFileBody(
   // tokenize per file (zero if a rule already called getAllComments /
   // similar during the visit pass).
   //
-  // Skip entirely when no rule contexts exist: zero rules → zero
-  // diagnostics → nothing to filter, and there's no SourceCode to pull
-  // comments from anyway.
+  // Skip entirely when no rule contexts or no staged diagnostics exist:
+  // zero diagnostics → nothing to filter, avoiding comment materialization on
+  // the clean-file hot path.
   const filteredDiagnostics =
-    ruleContexts.length === 0
+    ruleContexts.length === 0 || staged.length === 0
       ? staged
       : applyDisableDirectives({
           comments: ruleContexts[0].ctx.sourceCode.getAllComments(),

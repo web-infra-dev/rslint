@@ -14,6 +14,9 @@
  *
  * Block and line directives are independent: a line directive never clears an
  * active block disable, and a block enable never clears a line disable.
+ * Unused-directive reporting is intentionally omitted (making line-then-block
+ * suppression order-independent), and line lookup uses the diagnostic's clamped
+ * UTF-16 `startPos` to match Go's offset-based `DisableManager`.
  */
 
 import type { Comment } from '../../languages/js/token-builder.js';
