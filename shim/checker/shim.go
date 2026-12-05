@@ -141,17 +141,11 @@ func Checker_getSignaturesOfSymbol(recv *checker.Checker, symbol *ast.Symbol) []
 //go:linkname Checker_getReturnTypeOfSignature github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getReturnTypeOfSignature
 func Checker_getReturnTypeOfSignature(recv *checker.Checker, sig *checker.Signature) *checker.Type
 
-//go:linkname Checker_functionHasImplicitReturn github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).functionHasImplicitReturn
-func Checker_functionHasImplicitReturn(recv *checker.Checker, fn *ast.Node) bool
-
 //go:linkname Checker_createPromiseType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).createPromiseType
 func Checker_createPromiseType(recv *checker.Checker, promisedType *checker.Type) *checker.Type
 
 //go:linkname Checker_getApparentType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getApparentType
 func Checker_getApparentType(recv *checker.Checker, t *checker.Type) *checker.Type
-
-//go:linkname Checker_getReducedType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getReducedType
-func Checker_getReducedType(recv *checker.Checker, t *checker.Type) *checker.Type
 
 //go:linkname Checker_getTypeArguments github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getTypeArguments
 func Checker_getTypeArguments(recv *checker.Checker, t *checker.Type) []*checker.Type
@@ -207,23 +201,14 @@ func Checker_getContextualTypeForArgumentAtIndex(recv *checker.Checker, callTarg
 //go:linkname Checker_getApparentTypeOfContextualType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getApparentTypeOfContextualType
 func Checker_getApparentTypeOfContextualType(recv *checker.Checker, node *ast.Node, contextFlags checker.ContextFlags) *checker.Type
 
-//go:linkname Checker_isContextSensitive github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isContextSensitive
-func Checker_isContextSensitive(recv *checker.Checker, node *ast.Node) bool
-
 //go:linkname Checker_getAwaitedType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getAwaitedType
 func Checker_getAwaitedType(recv *checker.Checker, t *checker.Type) *checker.Type
-
-//go:linkname Checker_getFlowTypeOfReferenceEx github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getFlowTypeOfReferenceEx
-func Checker_getFlowTypeOfReferenceEx(recv *checker.Checker, reference *ast.Node, declaredType *checker.Type, initialType *checker.Type, flowContainer *ast.Node, flowNode *ast.FlowNode) *checker.Type
 
 //go:linkname Checker_getAccessedPropertyName github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getAccessedPropertyName
 func Checker_getAccessedPropertyName(recv *checker.Checker, access *ast.Node) (string, bool)
 
 //go:linkname Checker_getPropertyNameForKnownSymbolName github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getPropertyNameForKnownSymbolName
 func Checker_getPropertyNameForKnownSymbolName(recv *checker.Checker, symbolName string) string
-
-//go:linkname Checker_isSymbolAssigned github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isSymbolAssigned
-func Checker_isSymbolAssigned(recv *checker.Checker, symbol *ast.Symbol) bool
 
 //go:linkname Checker_typePredicateToStringEx github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).typePredicateToStringEx
 func Checker_typePredicateToStringEx(recv *checker.Checker, typePredicate *checker.TypePredicate, enclosingDeclaration *ast.Node, flags checker.TypeFormatFlags) string
@@ -240,17 +225,8 @@ func Checker_isTypeSubtypeOf(recv *checker.Checker, source *checker.Type, target
 //go:linkname Checker_isTypeStrictSubtypeOf github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isTypeStrictSubtypeOf
 func Checker_isTypeStrictSubtypeOf(recv *checker.Checker, source *checker.Type, target *checker.Type) bool
 
-//go:linkname Checker_getParameterCount github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getParameterCount
-func Checker_getParameterCount(recv *checker.Checker, signature *checker.Signature) int
-
 //go:linkname Checker_getMinArgumentCount github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getMinArgumentCount
 func Checker_getMinArgumentCount(recv *checker.Checker, signature *checker.Signature) int
-
-//go:linkname Checker_hasEffectiveRestParameter github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).hasEffectiveRestParameter
-func Checker_hasEffectiveRestParameter(recv *checker.Checker, signature *checker.Signature) bool
-
-//go:linkname Checker_getTypeAtPosition github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getTypeAtPosition
-func Checker_getTypeAtPosition(recv *checker.Checker, signature *checker.Signature, pos int) *checker.Type
 
 //go:linkname Checker_newTypePredicate github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).newTypePredicate
 func Checker_newTypePredicate(recv *checker.Checker, kind checker.TypePredicateKind, parameterName string, parameterIndex int32, t *checker.Type) *checker.TypePredicate

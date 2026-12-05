@@ -34,7 +34,7 @@ const x = 3 as const;
 
 ## Differences from upstream
 
-Rslint keeps assertions that your code relies on — including assertions that preserve inferred types, overload selection, or control-flow narrowing — so running `--fix` does not introduce new type errors or change behavior.
+Rslint keeps assertions that your code relies on — including assertions that preserve inferred types or overload selection — so running `--fix` does not introduce new type errors or change behavior.
 
 Some assertions are reported without an automatic fix, so their diagnostics remain after `--fix`. This includes generic calls that need explicit type arguments and certain assertions split across lines with comments.
 
@@ -47,7 +47,7 @@ For an assertion on a generic call without explicit type arguments:
   const total = count('value') as number; // fixed to `count('value')`
   ```
 
-- Rslint only asks you to add explicit type arguments when the call actually matches a generic signature whose return type uses those type arguments, including optional calls such as `db?.list() as Item[] | undefined`. If an assertion on an overloaded call is needed to keep the right overload selected, Rslint leaves it in place instead of suggesting invalid type arguments.
+- Rslint only asks you to add explicit type arguments when the call actually matches a generic signature whose return type uses those type arguments, including optional calls such as `db?.list() as Item[] | undefined`. If an overloaded call could be affected by removing the assertion, Rslint leaves it in place instead of suggesting invalid type arguments.
 
 ## Original Documentation
 

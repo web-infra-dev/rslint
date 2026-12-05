@@ -701,179 +701,25 @@ declare function take(s: Set<string> | Set<number>): void;
 take(make() as Set<string>);
 `},
 			{Code: `
-const assertTruthy = <T>(x: T): asserts x => {
-  if (!x) throw new Error();
-};
-declare const v: string | null;
-assertTruthy(v) as void;
-`},
-			{Code: `
-declare function isStr<T extends string>(x: string | number): x is T;
-declare const x: string | number;
-if (isStr(x) as boolean) {
-  if (typeof x === 'number') {
-    x.toFixed();
-  }
-}
-const ok = isStr(x) as boolean;
-if (ok) {}
-const chained = (isStr(x) as boolean) && x;
-const predicate = (v: string | number) => isStr(v) as boolean;
-declare function isText(value: unknown): value is string;
-declare const items: (string | number | null)[];
-const kept = items.filter(item => (item === null || isText(item)) as boolean);
-kept.push(42);
-declare function log(): void;
-if ((log(), isText(x) as boolean)) {
-  if (typeof x === 'number') {
-    x.toFixed();
-  }
-}
-const aliased = isText(x);
-if (aliased as boolean) {
-  if (typeof x === 'number') {
-    x.toFixed();
-  }
-}
-function makeQueue(value: string | number) {
-  switch (true) {
-    case isText(value) as boolean: {
-      const queue = [value];
-      queue.push(0);
-      return queue;
-    }
-  }
-}
-const nonNullItems = items.filter(item => (item !== null) as boolean);
-nonNullItems.push(null);
-if ((typeof x === 'string') as boolean) {
-  const queue = [x];
-  queue.push(0);
-}
-if ((isText(x) as boolean) === true) {
-  const queue = [x];
-  queue.push(0);
-}
-declare function assertCond(condition: unknown): asserts condition;
-assertCond(isText(x) as boolean);
-const assertedQueue = [x];
-assertedQueue.push(0);
-declare function fail(): never;
-function checkNever(value: string | number) {
-  if (typeof value === 'string') {
-    fail() as never;
-  }
-  const queue = [value];
-  queue.push('a');
-}
-declare function overloadedGuard(value: unknown): value is string;
-declare function overloadedGuard<T>(value: unknown): T;
-if (overloadedGuard(x) as boolean) {
-  const queue = [x];
-  queue.push(0);
-}
-type Row = { active: true } | { active: false };
-declare function setting(): boolean;
-declare function setting<T>(key: string): T;
-function queueRow(row: Row) {
-  if ((row.active || setting()) as boolean) return;
-  const pending = [row];
-  pending.push({ active: true });
-}
-function queueAliasedRow(row: Row) {
-  const active = row.active as boolean;
-  if (active) return;
-  const pending = [row];
-  pending.push({ active: true });
-}
-function isActiveRow(row: Row) {
-  return row.active as boolean;
-}
-declare const assertHandlers: Record<string, (value: unknown) => asserts value is string>;
-function checkComputedAssert(value: unknown, key: string) {
-  assertHandlers[key](value) as void;
-}
-type TextCheck = {
-  (value: unknown): value is string;
-  <T>(value: unknown, fallback: T): T;
-};
-declare const checkText: TextCheck | undefined;
-function collectOptionalGuard(value: string | number) {
-  if (checkText?.(value) as boolean | undefined) {
-    const values = [value];
-    values.push(42);
-  }
-}
-declare function required<T>(value: T): asserts value is NonNullable<T>;
-declare function required<T>(value: T, fallback: NonNullable<T>): NonNullable<T>;
-function collectOptionalAssert(value: string | null) {
-  required?.(value) as void;
-  const values = [value];
-  values.push(null);
-}
-declare function bail(value: unknown): never;
-function collectOptionalNever(value: string | number) {
-  if (typeof value === 'string') bail?.(value) as never;
-  const values = [value];
-  values.push('a');
-}
-declare function isNull(value: unknown): value is null;
-declare function isNull<T>(value: unknown, fallback: T): T;
-function isObject(value: unknown) {
-  return !((typeof value !== 'object' || isNull(value)) as boolean);
-}
-declare const rawItems: unknown[];
-const objects = rawItems.filter(isObject);
-objects.push(42);
-declare function readFlag(id: number): boolean;
-declare function readFlag<T>(name: string): T;
-function choices(enabled: boolean) {
-  const allowed = (enabled || readFlag(0)) as boolean;
-  if (allowed) return;
-  const flags = new Set([enabled] as const);
-  flags.add(true);
-  return flags;
-}
-type Check = {
-  (value: string): boolean;
-  <T>(value: string, defaultValue: T): T;
-};
-function register(check: Check | undefined) {
-  if ((check?.('ready') as boolean | undefined) !== undefined) {
-    const available = new Set([check]);
-    available.add(undefined);
-    return available;
-  }
-}
-function hasCheck(check: Check | undefined) {
-  return (check?.('ready') as boolean | undefined) !== undefined;
-}
-type Job = { code: 0; deferred: true } | { code: 1; started: true };
-declare function statusCode(id: number): number;
-declare function statusCode<T>(key: string): T;
-declare function assertOk(value: unknown): asserts value;
-function enqueue(job: Job) {
-  assertOk((job.code && statusCode(0)) as number);
-  const jobs = [job];
-  jobs.push({ code: 0, deferred: true });
-  return jobs;
-}
-function checkOperators(value: Error | string, obj: { a: number } | { b: number }) {
-  if (typeof (value as Error | string) === 'string') {
-    const arr = [value];
-    arr.push(new Error());
-  }
-  if ((value as Error | string) instanceof Error) {
-    const arr = [value];
-    arr.push('ok');
-  }
-  if ('a' in (obj as { a: number } | { b: number })) {
-    const arr = [obj];
-    arr.push({ b: 1 });
-  }
-}
-`},
-			{Code: `
+export const p = Promise.resolve() as Promise<void>;
+declare function op<T>(x: T): number;
+declare function op<T>(x: T, y: T): T;
+export const n = op('a') as number;
+declare function decode<T>(): T;
+declare function decode(text: string): number;
+export const decoded = decode('42') as number;
+declare function parse<T>(input: string, reviver: (v: unknown) => T): T;
+declare function parse(input: string): string;
+export const parsed = parse('hello') as string;
+declare function collect<T>(first: string, ...rest: string[]): T;
+declare function collect(): number;
+export const collected = collect() as number;
+declare function extract<T>(value: unknown): T;
+declare function extract(): number;
+export const fallback = extract() as number;
+declare function decodeByType(value: number): string;
+declare function decodeByType<T>(value: string): T;
+export const decodedByType = decodeByType(42) as string;
 declare function f<T>(fn: (x: T) => string): T;
 declare function f(fn: (x: string) => number): string;
 const value = f(x => x.length) as string;
@@ -892,6 +738,49 @@ declare function read(value: Code): string;
 declare function read<T = number>(value: T extends string ? never : number): T;
 export const readResult = read(id) as string;
 readResult.toUpperCase();
+`},
+			{Code: `
+type Job = { code: 0; queued: true } | { code: 1; active: true };
+declare function score(id: number): number;
+declare function score<T>(key: string): T;
+export function choose(job: Job) {
+  const ready = ((job.code && score(1)) as number) ? [job] : [];
+  ready.push({ code: 0, queued: true });
+  return ready;
+}
+export function schedule(job: Job, enabled: boolean) {
+  if (((job.code && score(1)) as number) && enabled) {
+    const ready = [job];
+    ready.push({ code: 0, queued: true });
+    return ready;
+  }
+}
+type Read = {
+  (key: string): string;
+  <T>(key: string, fallback: T): T;
+};
+declare function isText(value: unknown): value is string;
+declare function requireText(value: unknown): asserts value is string;
+export function checkRead(read: Read | undefined) {
+  if (isText(read?.('key') as string | undefined)) {
+    const candidates = [read];
+    candidates.push(undefined);
+    return candidates;
+  }
+}
+export function assertRead(read: Read | undefined) {
+  requireText(read?.('key') as string | undefined);
+  const candidates = [read];
+  candidates.push(undefined);
+  return candidates;
+}
+export function checkLength(read: Read | undefined) {
+  if ((read?.('key') as string | undefined)?.length) {
+    const candidates = [read];
+    candidates.push(undefined);
+    return candidates;
+  }
+}
 `},
 			{Code: `
 const s = Symbol() as symbol;
@@ -1250,66 +1139,6 @@ export const obj = makeObj() as { value: string };
 			},
 			{
 				Code: `
-export const p = Promise.resolve() as Promise<void>;
-declare function op<T>(x: T): number;
-declare function op<T>(x: T, y: T): T;
-export const n = op('a') as number;
-declare function decode<T>(): T;
-declare function decode(text: string): number;
-export const decoded = decode('42') as number;
-declare function parse<T>(input: string, reviver: (v: unknown) => T): T;
-declare function parse(input: string): string;
-export const parsed = parse('hello') as string;
-declare function collect<T>(first: string, ...rest: string[]): T;
-declare function collect(): number;
-export const collected = collect() as number;
-declare function extract<T>(value: unknown): T;
-declare function extract(): number;
-export const fallback = extract() as number;
-declare function pair<T>(...args: [string, string]): T;
-declare function pair(a: string, b: string, c: string): number;
-export const triple = pair('a', 'b', 'c') as number;
-declare function decodeByType(value: number): string;
-declare function decodeByType<T>(value: string): T;
-export const decodedByType = decodeByType(42) as string;
-`,
-				Output: []string{`
-export const p = Promise.resolve();
-declare function op<T>(x: T): number;
-declare function op<T>(x: T, y: T): T;
-export const n = op('a');
-declare function decode<T>(): T;
-declare function decode(text: string): number;
-export const decoded = decode('42');
-declare function parse<T>(input: string, reviver: (v: unknown) => T): T;
-declare function parse(input: string): string;
-export const parsed = parse('hello');
-declare function collect<T>(first: string, ...rest: string[]): T;
-declare function collect(): number;
-export const collected = collect();
-declare function extract<T>(value: unknown): T;
-declare function extract(): number;
-export const fallback = extract();
-declare function pair<T>(...args: [string, string]): T;
-declare function pair(a: string, b: string, c: string): number;
-export const triple = pair('a', 'b', 'c');
-declare function decodeByType(value: number): string;
-declare function decodeByType<T>(value: string): T;
-export const decodedByType = decodeByType(42);
-`},
-				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-					{MessageId: "unnecessaryAssertion"},
-				},
-			},
-			{
-				Code: `
 declare function g<T>(cb: (x: T) => string): T;
 declare function g(cb: (x: number) => number): number;
 export const v = g(x => x.toFixed()) as number;
@@ -1461,11 +1290,9 @@ export function keep(value: unknown) {
   return (isText(value) as boolean) as boolean;
 }
 const key = (Symbol() as symbol) as symbol;
-declare function fail(): never;
-function stopFlow(value: string | number) {
-  if (typeof value === 'string') fail() as never as never;
-  const values = [value];
-  values.push('a');
+declare const settings: { mode: string };
+export function isDev(_when: Date) {
+  return (settings.mode as string) === 'dev';
 }
 `,
 				Output: []string{`
@@ -1475,11 +1302,9 @@ export function keep(value: unknown) {
   return (isText(value) as boolean);
 }
 const key = (Symbol() as symbol);
-declare function fail(): never;
-function stopFlow(value: string | number) {
-  if (typeof value === 'string') fail() as never;
-  const values = [value];
-  values.push('a');
+declare const settings: { mode: string };
+export function isDev(_when: Date) {
+  return (settings.mode) === 'dev';
 }
 `},
 				Errors: []rule_tester.InvalidTestCaseError{

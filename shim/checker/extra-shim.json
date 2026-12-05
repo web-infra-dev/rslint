@@ -53,15 +53,7 @@
       "typePredicateToStringEx",
       "createPromiseType",
       "reorderCandidates",
-      "isTypeSubtypeOf",
-      "getParameterCount",
-      "hasEffectiveRestParameter",
-      "getTypeAtPosition",
-      "isContextSensitive",
-      "functionHasImplicitReturn",
-      "getFlowTypeOfReferenceEx",
-      "getReducedType",
-      "isSymbolAssigned"
+      "isTypeSubtypeOf"
     ]
   },
   "ExtraFields": {
