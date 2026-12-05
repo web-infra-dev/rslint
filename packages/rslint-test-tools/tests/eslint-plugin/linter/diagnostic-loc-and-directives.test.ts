@@ -447,4 +447,164 @@ describe('apply-disable-directives: final-line EOF offsets and line-boundary ord
       expect(result.diagnostics).toEqual([]);
     }
   });
+
+  test('merges multiple line disables on the same target line and keeps block enables independent', () => {
+    const makeIdentRule = (id: string) => ({
+      meta: { name: id },
+      create(ctx: RuleContext) {
+        return {
+          Identifier(node: unknown) {
+            ctx.report({ node: node as never, message: `hit:${id}` });
+          },
+        };
+      },
+    });
+    const loaded = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['stub/a', makeIdentRule('a')],
+        ['stub/b', makeIdentRule('b')],
+        ['stub/c', makeIdentRule('c')],
+      ]),
+    };
+    const allRules = {
+      'stub/a': { options: [] },
+      'stub/b': { options: [] },
+      'stub/c': { options: [] },
+    };
+
+    // Specific + specific merge on the same target line: both suppressed, third rule still fires.
+    const merged = lintFile(
+      {
+        filePath: 'merge.js',
+        text: '// eslint-disable-next-line stub/a\nfoo; // eslint-disable-line stub/b\n',
+        rules: allRules,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(merged.diagnostics.map((d) => d.ruleName)).toEqual(['stub/c']);
+
+    // Wildcard-then-specific and specific-then-wildcard both suppress all rules on that line.
+    for (const text of [
+      '// eslint-disable-next-line\nfoo; // eslint-disable-line stub/a\n',
+      '// eslint-disable-next-line stub/a\nfoo; // eslint-disable-line\n',
+    ]) {
+      const res = lintFile(
+        {
+          filePath: 'wildcard-merge.js',
+          text,
+          rules: allRules,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        loaded,
+      );
+      expect(res.diagnostics).toEqual([]);
+    }
+
+    // Block enable on the target line does not clear an active disable-next-line.
+    const blockIndependent = lintFile(
+      {
+        filePath: 'independent.js',
+        text: '/* eslint-disable-next-line stub/a */\n/* eslint-enable stub/a */ foo;\n',
+        rules: { 'stub/a': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(blockIndependent.diagnostics).toEqual([]);
+  });
+
+  test('ignores multiline disable-line directives and respects CR/LS/PS EOF terminators', () => {
+    let inlineFirst: unknown;
+    let inlineSecond: unknown;
+    let problems: Array<{ message: string }> = [];
+    const loaded = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        [
+          'stub/eol',
+          {
+            meta: { name: 'eol' },
+            create(ctx: RuleContext) {
+              return {
+                Program() {
+                  inlineFirst = ctx.sourceCode.getInlineConfigNodes();
+                  inlineSecond = ctx.sourceCode.getInlineConfigNodes();
+                  problems = ctx.sourceCode.getDisableDirectives().problems;
+                },
+                Identifier(node: unknown) {
+                  ctx.report({ node: node as never, message: 'hit' });
+                },
+              };
+            },
+          },
+        ],
+      ]),
+    };
+
+    const multiline = lintFile(
+      {
+        filePath: 'multiline.js',
+        text: 'foo; /* eslint-disable-line\n stub/eol */\n',
+        rules: { 'stub/eol': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    // getInlineConfigNodes is cached across calls and retains the malformed node.
+    expect(inlineFirst).toBe(inlineSecond);
+    expect(Array.isArray(inlineFirst) && inlineFirst.length).toBe(1);
+    expect(problems).toHaveLength(1);
+    expect(problems[0].message).toContain('should not span multiple lines');
+    expect(multiline.diagnostics).toHaveLength(1);
+
+    // Lone CR, U+2028 (LS), and U+2029 (PS) end lines identically at EOF.
+    for (const eol of ['\r', '\u2028', '\u2029']) {
+      const code = `const x = 1;${eol}// eslint-disable-next-line stub/eol${eol}`;
+      let reported = 0;
+      const eofRule = {
+        plugins: [],
+        rules: new Map<string, unknown>([
+          [
+            'stub/eol',
+            {
+              meta: { name: 'eol' },
+              create(ctx: RuleContext) {
+                return {
+                  'Program:exit'(node: unknown) {
+                    reported++;
+                    ctx.report({
+                      node: node as never,
+                      loc: {
+                        start: { line: 3, column: 0 },
+                        end: { line: 3, column: 0 },
+                      },
+                      message: 'eof',
+                    });
+                  },
+                };
+              },
+            },
+          ],
+        ]),
+      };
+      const res = lintFile(
+        {
+          filePath: 'unicode-eol.js',
+          text: code,
+          rules: { 'stub/eol': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        eofRule,
+      );
+      expect(reported).toBe(1);
+      expect(res.diagnostics).toEqual([]);
+    }
+  });
 });
