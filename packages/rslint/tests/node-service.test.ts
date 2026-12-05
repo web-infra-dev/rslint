@@ -7,6 +7,8 @@ import {
   NodeRslintService,
   readAttachmentBytes,
 } from '../src/internal/node.js';
+import { resolveBinaryTuples } from '../src/internal/resolve-binary.js';
+import { isMusl } from '../src/native/platform-tuple.js';
 import type { IpcClient } from '../src/ipc/client.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -284,4 +286,32 @@ suite('NodeRslintService reject-all-pending on crash/terminate', () => {
       child.kill('SIGKILL');
     }
   }, 10_000);
+});
+
+describe('resolveBinaryTuples', () => {
+  test('prioritizes matching Linux libc while preserving fallback', () => {
+    expect(resolveBinaryTuples('linux', 'x64', true)).toEqual([
+      'linux-x64-musl',
+      'linux-x64-gnu',
+    ]);
+    expect(resolveBinaryTuples('linux', 'arm64', false)).toEqual([
+      'linux-arm64-gnu',
+      'linux-arm64-musl',
+    ]);
+  });
+
+  test('resolves darwin and win32 tuples directly', () => {
+    expect(resolveBinaryTuples('darwin', 'arm64')).toEqual(['darwin-arm64']);
+    expect(resolveBinaryTuples('win32', 'x64')).toEqual(['win32-x64-msvc']);
+  });
+
+  test('isMusl returns false on non-Linux hosts without running probes', () => {
+    if (process.platform !== 'linux') {
+      expect(isMusl()).toBe(false);
+      expect(resolveBinaryTuples('linux', 'x64')).toEqual([
+        'linux-x64-gnu',
+        'linux-x64-musl',
+      ]);
+    }
+  });
 });

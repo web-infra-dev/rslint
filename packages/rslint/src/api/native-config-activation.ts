@@ -68,12 +68,15 @@ export async function loadPluginHostFactory(): Promise<CreatePluginLintHost> {
   return factory;
 }
 
-/** @internal Resource registry shared by activation and API close tests. */
-export class PluginHostLifecycle {
+/** @internal Resource registry shared by CLI engine, API activation, and lifecycle tests. */
+export class PluginHostLifecycle<
+  THost extends PluginLintHost = PluginLintHost,
+> {
   readonly #pendingBuilds = new Set<Promise<unknown>>();
-  readonly #staged = new Set<PluginLintHost>();
-  readonly #active = new Set<PluginLintHost>();
-  readonly #shutdowns = new WeakMap<PluginLintHost, Promise<void>>();
+  readonly #staged = new Set<THost>();
+  readonly #active = new Set<THost>();
+  readonly #shutdowns = new WeakMap<THost, Promise<void>>();
+  readonly #pendingShutdowns = new Set<Promise<void>>();
 
   async trackBuild<T>(build: Promise<T>): Promise<T> {
     this.#pendingBuilds.add(build);
@@ -85,35 +88,55 @@ export class PluginHostLifecycle {
     return result;
   }
 
-  stage(host: PluginLintHost): void {
+  stage(host: THost): void {
     this.#staged.add(host);
   }
 
-  publish(host: PluginLintHost): void {
+  stagedHosts(): Iterable<THost> {
+    return this.#staged;
+  }
+
+  publish(host: THost): void {
     this.#staged.delete(host);
     this.#active.add(host);
   }
 
-  async shutdown(host: PluginLintHost): Promise<void> {
+  async shutdown(host: THost): Promise<void> {
     this.#staged.delete(host);
     this.#active.delete(host);
     let shutdown = this.#shutdowns.get(host);
     if (!shutdown) {
-      shutdown = host.shutdown();
-      this.#shutdowns.set(host, shutdown);
+      const pending = Promise.resolve().then(async () => {
+        await host.shutdown();
+      });
+      shutdown = pending;
+      this.#shutdowns.set(host, pending);
+      this.#pendingShutdowns.add(pending);
+      const clear = (): void => {
+        this.#pendingShutdowns.delete(pending);
+      };
+      void pending.then(clear, clear);
     }
     await shutdown;
   }
 
   async shutdownAll(): Promise<void> {
-    while (this.#pendingBuilds.size > 0) {
-      await Promise.allSettled([...this.#pendingBuilds]);
+    while (
+      this.#pendingBuilds.size > 0 ||
+      this.#staged.size > 0 ||
+      this.#active.size > 0 ||
+      this.#pendingShutdowns.size > 0
+    ) {
+      if (this.#pendingBuilds.size > 0) {
+        await Promise.allSettled([...this.#pendingBuilds]);
+      }
+      for (const host of new Set([...this.#staged, ...this.#active])) {
+        void this.shutdown(host).catch(() => undefined);
+      }
+      if (this.#pendingShutdowns.size > 0) {
+        await Promise.allSettled([...this.#pendingShutdowns]);
+      }
     }
-    const shutdowns: Promise<void>[] = [];
-    for (const host of new Set([...this.#staged, ...this.#active])) {
-      shutdowns.push(this.shutdown(host));
-    }
-    await Promise.allSettled(shutdowns);
   }
 }
 

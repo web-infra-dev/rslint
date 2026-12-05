@@ -16,6 +16,7 @@
     "${configDir}/src/languages/js/**/*.ts",
     "${configDir}/src/native/**/*.ts",
     "${configDir}/src/config/config-source.ts",
+    "${configDir}/src/config/load-config-file.ts",
     "${configDir}/src/config/plugin-source.ts",
     "${configDir}/src/service/plugin-type-service-protocol.ts"
   ],

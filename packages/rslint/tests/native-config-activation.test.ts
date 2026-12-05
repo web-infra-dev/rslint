@@ -57,6 +57,48 @@ describe('native API config activation', () => {
     expect(shutdownCalls).toBe(1);
   });
 
+  test('shutdownAll awaits already-in-flight shutdown(host) calls', async () => {
+    const lifecycle = new PluginHostLifecycle();
+    let shutdownCalls = 0;
+    let markShutdownStarted!: () => void;
+    const shutdownStarted = new Promise<void>((resolve) => {
+      markShutdownStarted = resolve;
+    });
+    let releaseShutdown!: () => void;
+    const shutdownGate = new Promise<void>((resolve) => {
+      releaseShutdown = resolve;
+    });
+    const host = {
+      async lint() {
+        return { results: [] };
+      },
+      async shutdown() {
+        shutdownCalls++;
+        markShutdownStarted();
+        await shutdownGate;
+      },
+    };
+    lifecycle.stage(host);
+
+    const directShutdown = lifecycle.shutdown(host);
+    await shutdownStarted;
+
+    let shutdownAllSettled = false;
+    const shutdownAll = lifecycle.shutdownAll().finally(() => {
+      shutdownAllSettled = true;
+    });
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(shutdownAllSettled).toBe(false);
+      expect(shutdownCalls).toBe(1);
+    } finally {
+      releaseShutdown();
+    }
+    await Promise.all([directShutdown, shutdownAll]);
+    expect(shutdownAllSettled).toBe(true);
+    expect(shutdownCalls).toBe(1);
+  });
+
   test('shuts down a newly created plugin host when its config changes during creation', async () => {
     const root = fs.mkdtempSync(
       path.join(os.tmpdir(), 'rslint-api-config-activation-'),
