@@ -3598,3 +3598,381 @@ maybeFn?.(s);
   "ruleCount": 1,
 }
 `;
+
+exports[`no-unnecessary-type-assertion > invalid 107`] = `
+{
+  "code": "
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const color: Color;
+const other = color as Color;
+      ",
+  "diagnostics": [
+    {
+      "message": "This assertion is unnecessary since it does not change the type of the expression.",
+      "messageId": "unnecessaryAssertion",
+      "range": {
+        "end": {
+          "column": 29,
+          "line": 9,
+        },
+        "start": {
+          "column": 15,
+          "line": 9,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unnecessary-type-assertion",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "output": "
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const color: Color;
+const other = color;
+      ",
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unnecessary-type-assertion > invalid 108`] = `
+{
+  "code": "
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: number;
+const other = value as number;
+      ",
+  "diagnostics": [
+    {
+      "message": "This assertion is unnecessary since it does not change the type of the expression.",
+      "messageId": "unnecessaryAssertion",
+      "range": {
+        "end": {
+          "column": 30,
+          "line": 9,
+        },
+        "start": {
+          "column": 15,
+          "line": 9,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unnecessary-type-assertion",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "output": "
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: number;
+const other = value;
+      ",
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unnecessary-type-assertion > invalid 109`] = `
+{
+  "code": "
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: Color | number;
+const other = value as number;
+      ",
+  "diagnostics": [
+    {
+      "message": "This assertion is unnecessary since it does not change the type of the expression.",
+      "messageId": "unnecessaryAssertion",
+      "range": {
+        "end": {
+          "column": 30,
+          "line": 9,
+        },
+        "start": {
+          "column": 15,
+          "line": 9,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unnecessary-type-assertion",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "output": "
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: Color | number;
+const other = value;
+      ",
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unnecessary-type-assertion > invalid 110`] = `
+{
+  "code": "
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: number;
+const other = value as Color | number;
+      ",
+  "diagnostics": [
+    {
+      "message": "This assertion is unnecessary since it does not change the type of the expression.",
+      "messageId": "unnecessaryAssertion",
+      "range": {
+        "end": {
+          "column": 38,
+          "line": 9,
+        },
+        "start": {
+          "column": 15,
+          "line": 9,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unnecessary-type-assertion",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "output": "
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: number;
+const other = value;
+      ",
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unnecessary-type-assertion > invalid 111`] = `
+{
+  "code": "
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>>;
+};
+declare const db: Storage;
+const results = (await db.list()) as Map<string, Uint8Array>;
+      ",
+  "diagnostics": [
+    {
+      "message": "The type arguments for this generic call may be inferred from the assertion. Specify them explicitly instead.",
+      "messageId": "contextuallyInferredTypeArguments",
+      "range": {
+        "end": {
+          "column": 61,
+          "line": 6,
+        },
+        "start": {
+          "column": 17,
+          "line": 6,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unnecessary-type-assertion",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "output": null,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unnecessary-type-assertion > invalid 112`] = `
+{
+  "code": "
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>>;
+};
+declare const db: Storage;
+const results = (alert(), db.list()) as Promise<Map<string, Uint8Array>>;
+      ",
+  "diagnostics": [
+    {
+      "message": "The type arguments for this generic call may be inferred from the assertion. Specify them explicitly instead.",
+      "messageId": "contextuallyInferredTypeArguments",
+      "range": {
+        "end": {
+          "column": 73,
+          "line": 6,
+        },
+        "start": {
+          "column": 17,
+          "line": 6,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unnecessary-type-assertion",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "output": null,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unnecessary-type-assertion > invalid 113`] = `
+{
+  "code": "
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>>;
+};
+declare const db: Storage;
+const results = db?.list() as Promise<Map<string, Uint8Array>>;
+      ",
+  "diagnostics": [
+    {
+      "message": "The type arguments for this generic call may be inferred from the assertion. Specify them explicitly instead.",
+      "messageId": "contextuallyInferredTypeArguments",
+      "range": {
+        "end": {
+          "column": 63,
+          "line": 6,
+        },
+        "start": {
+          "column": 17,
+          "line": 6,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unnecessary-type-assertion",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "output": null,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unnecessary-type-assertion > invalid 114`] = `
+{
+  "code": "
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>>;
+};
+declare const db: Storage;
+const results = (await db?.list()) as Map<string, Uint8Array>;
+      ",
+  "diagnostics": [
+    {
+      "message": "The type arguments for this generic call may be inferred from the assertion. Specify them explicitly instead.",
+      "messageId": "contextuallyInferredTypeArguments",
+      "range": {
+        "end": {
+          "column": 62,
+          "line": 6,
+        },
+        "start": {
+          "column": 17,
+          "line": 6,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unnecessary-type-assertion",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "output": null,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unnecessary-type-assertion > invalid 115`] = `
+{
+  "code": "
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>> | undefined;
+};
+declare const db: Storage;
+const results = db.list()! as Promise<Map<string, Uint8Array>>;
+      ",
+  "diagnostics": [
+    {
+      "message": "The type arguments for this generic call may be inferred from the assertion. Specify them explicitly instead.",
+      "messageId": "contextuallyInferredTypeArguments",
+      "range": {
+        "end": {
+          "column": 63,
+          "line": 6,
+        },
+        "start": {
+          "column": 17,
+          "line": 6,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unnecessary-type-assertion",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "output": null,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unnecessary-type-assertion > invalid 116`] = `
+{
+  "code": "
+declare function get<T>(): T;
+const value = get<string>() as string;
+      ",
+  "diagnostics": [
+    {
+      "message": "This assertion is unnecessary since it does not change the type of the expression.",
+      "messageId": "unnecessaryAssertion",
+      "range": {
+        "end": {
+          "column": 38,
+          "line": 3,
+        },
+        "start": {
+          "column": 15,
+          "line": 3,
+        },
+      },
+      "ruleName": "@typescript-eslint/no-unnecessary-type-assertion",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "output": "
+declare function get<T>(): T;
+const value = get<string>();
+      ",
+  "ruleCount": 1,
+}
+`;

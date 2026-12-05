@@ -1,6 +1,6 @@
 // cspell:ignore Unioned aorb
 // TestNoUnnecessaryTypeAssertionUpstream migrates the complete valid/invalid
-// suite from typescript-eslint v8.68.0. rslint-specific cases live in
+// suite from typescript-eslint v8.74.0. rslint-specific cases live in
 // no_unnecessary_type_assertion_extras_test.go.
 package no_unnecessary_type_assertion
 
@@ -19,6 +19,11 @@ func TestNoUnnecessaryTypeAssertionUpstream(t *testing.T) {
 		&NoUnnecessaryTypeAssertionRule,
 		[]rule_tester.ValidTestCase{
 			{Code: `
+declare const source: { a: number };
+const value = { ...source } as const;
+export const mutable = value as { a: number };
+      `},
+			{Code: `
 type RecursiveMethod<Options = {}> = (<NewOptions = {}>(
   options: NewOptions,
 ) => RecursiveMethod<Options & NewOptions>) &
@@ -28,6 +33,26 @@ declare const recursiveMethod: RecursiveMethod;
 declare const value: object;
 
 value as unknown as typeof recursiveMethod;
+    `},
+			{Code: `
+type RecursiveMethod<Options = {}> = (<NewOptions = {}>(
+  options: NewOptions,
+) => RecursiveMethod<Options & NewOptions>) &
+  ((command: string) => Promise<void>);
+
+declare const value: object;
+
+value as unknown as RecursiveMethod & { extra: true };
+    `},
+			{Code: `
+type RecursiveMethod<Options = {}> = (<NewOptions = {}>(
+  options: NewOptions,
+) => RecursiveMethod<Options & NewOptions>) &
+  ((command: string) => Promise<void>);
+
+declare const recursiveMethod: RecursiveMethod;
+
+recursiveMethod as RecursiveMethod & {};
     `},
 			{Code: `
 function castToSubtype<T extends string>(value: string): T {
@@ -87,6 +112,13 @@ const foo = { hello: 'hello' } as PossibleTuple;
 			{Code: `
 type PossibleTuple = { 0: 'hello'; 5: 'hello' };
 const foo = { 0: 'hello', 5: 'hello' } as PossibleTuple;
+    `},
+			{Code: `
+const a = {};
+a as Record<string, string>;
+type Dict = Record<string, string>;
+a as Dict;
+a as { [key: string]: string };
     `},
 			{Code: `
 let bar: number | undefined = x;
@@ -799,6 +831,115 @@ enum E {
 }
 const x: E | undefined = o?.fn(n => n | 0, 0 as E);
     `},
+			{Code: `
+interface Obj {
+  id: number;
+}
+type Optional<T> = { [K in keyof T]?: T[K] };
+type ReadonlyOptional<T> = { [K in keyof Readonly<T>]?: Readonly<T>[K] };
+declare const obj: ReadonlyOptional<Obj>;
+const obj2 = obj as Optional<Obj>;
+    `},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const values: Record<Color, string>;
+declare const valueStr: string;
+values[+valueStr as Color] = 'updated';
+    `},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const values: Record<Color, string>;
+declare const valueStr: string;
+const color = +valueStr as Color;
+values[color] = 'updated';
+    `},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: number;
+const color = <Color>value;
+    `},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const color: Color;
+const value = color as number;
+    `},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: Color | number;
+const color = value as Color;
+    `},
+			{Code: `
+enum Direction {
+  Up = 1,
+  Down,
+}
+
+declare const value: number | undefined;
+const direction = value as Direction | undefined;
+    `},
+			{Code: `
+enum Computed {
+  Length = 'abc'.length,
+}
+
+declare const value: number;
+const computed = value as Computed;
+    `},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: Color | 5;
+const other = value as Color | number;
+    `},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: number;
+const other = value as Color | 5;
+    `},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: Color | 5;
+const other = value as number;
+    `},
 
 			// Intentional safety divergence: removing these assertions restores fresh
 			// literal widening when const/readonly values are later copied to let.
@@ -1241,6 +1382,82 @@ enum T {
 
 declare const a: T.Value1;
 const b = a;
+      `}},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const color: Color;
+const other = color as Color;
+      `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: `unnecessaryAssertion`, Line: 9, Column: 15, EndLine: 9, EndColumn: 29}}, Output: []string{`
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const color: Color;
+const other = color;
+      `}},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: number;
+const other = value as number;
+      `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: `unnecessaryAssertion`, Line: 9, Column: 15, EndLine: 9, EndColumn: 30}}, Output: []string{`
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: number;
+const other = value;
+      `}},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: Color | number;
+const other = value as number;
+      `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: `unnecessaryAssertion`, Line: 9, Column: 15, EndLine: 9, EndColumn: 30}}, Output: []string{`
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: Color | number;
+const other = value;
+      `}},
+			{Code: `
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: number;
+const other = value as Color | number;
+      `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: `unnecessaryAssertion`, Line: 9, Column: 15, EndLine: 9, EndColumn: 38}}, Output: []string{`
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+declare const value: number;
+const other = value;
       `}},
 			{Code: `
 const foo: unknown = {};
@@ -1724,6 +1941,50 @@ maybeFn?.(s as string | number);
 declare const maybeFn: ((arg: string | number) => void) | undefined;
 declare const s: string;
 maybeFn?.(s);
+      `}},
+			// Fixture tsconfig includes lib "DOM" which declares global `interface Storage`,
+			// so `export` keeps `Storage` module-scoped without altering error positions.
+			{Code: `
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>>;
+};
+declare const db: Storage;
+const results = (await db.list()) as Map<string, Uint8Array>;
+      `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: `contextuallyInferredTypeArguments`, Line: 6, Column: 17, EndLine: 6, EndColumn: 61}}},
+			{Code: `
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>>;
+};
+declare const db: Storage;
+const results = (alert(), db.list()) as Promise<Map<string, Uint8Array>>;
+      `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: `contextuallyInferredTypeArguments`, Line: 6, Column: 17, EndLine: 6, EndColumn: 73}}},
+			{Code: `
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>>;
+};
+declare const db: Storage;
+const results = db?.list() as Promise<Map<string, Uint8Array>>;
+      `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: `contextuallyInferredTypeArguments`, Line: 6, Column: 17, EndLine: 6, EndColumn: 63}}},
+			{Code: `
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>>;
+};
+declare const db: Storage;
+const results = (await db?.list()) as Map<string, Uint8Array>;
+      `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: `contextuallyInferredTypeArguments`, Line: 6, Column: 17, EndLine: 6, EndColumn: 62}}},
+			{Code: `
+export type Storage = {
+  list<T = unknown>(): Promise<Map<string, T>> | undefined;
+};
+declare const db: Storage;
+const results = db.list()! as Promise<Map<string, Uint8Array>>;
+      `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: `contextuallyInferredTypeArguments`, Line: 6, Column: 17, EndLine: 6, EndColumn: 63}}},
+			{Code: `
+declare function get<T>(): T;
+const value = get<string>() as string;
+      `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: `unnecessaryAssertion`, Line: 3, Column: 15, EndLine: 3, EndColumn: 38}}, Output: []string{`
+declare function get<T>(): T;
+const value = get<string>();
       `}},
 		},
 	)
