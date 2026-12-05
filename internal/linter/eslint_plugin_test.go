@@ -668,7 +668,7 @@ func TestEslintPluginWire_FrameAttachmentsPreserveBytesAndMetadata(t *testing.T)
 	for i, frame := range frames {
 		files[i] = EslintPluginLintFile{Path: strconv.Itoa(i), Frame: frame, ConfigKey: "config", Settings: map[string]any{"x": true}}
 	}
-	req := EslintPluginLintRequest{Files: files, Generation: "generation", CollectFixes: true}
+	req := EslintPluginLintRequest{Files: files, Generation: "generation", Cwd: "/proj", CollectFixes: true}
 	wire, attachments := req.WithFrameAttachments()
 	if !reflect.DeepEqual(attachments, frames) {
 		t.Fatal("frame bytes changed")
@@ -690,6 +690,7 @@ func TestEslintPluginWire_FrameAttachmentsPreserveBytesAndMetadata(t *testing.T)
 func TestEslintPluginWire_RoundTrip(t *testing.T) {
 	text := "const x = 1;"
 	req := EslintPluginLintRequest{
+		Cwd: "/proj",
 		Files: []EslintPluginLintFile{{
 			Path:            "/proj/a.ts",
 			Frame:           []byte(text),
@@ -709,7 +710,7 @@ func TestEslintPluginWire_RoundTrip(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatalf("unmarshal request: %v", err)
 	}
-	for _, k := range []string{"files", "rules", "collectFixes", "suggestionsMode"} {
+	for _, k := range []string{"cwd", "files", "rules", "collectFixes", "suggestionsMode"} {
 		if _, ok := got[k]; !ok {
 			t.Errorf("request JSON missing top-level key %q", k)
 		}
@@ -2059,5 +2060,32 @@ func TestProjectPluginFrameSelectsTSESTreeForTypedJS(t *testing.T) {
 				t.Fatalf("projectPluginFrame(%s) frame bytes did not match expected dialect", tc.name)
 			}
 		})
+	}
+}
+
+func TestEslintPluginCwdBatching(t *testing.T) {
+	text := "const a = 1;\n"
+	sfA := pluginSyntax("/ws-a/a.ts", text)
+	sfB := pluginSyntax("/ws-b/b.ts", text)
+	inputs := []EslintPluginFileInput{
+		{Path: "/ws-a/a.ts", ConfigKey: "/ws-a", Cwd: "/ws-a", Text: &text, SourceFile: sfA, Rules: []rule.ConfiguredRule{pluginRule("p/r", nil, rule.SeverityError)}},
+		{Path: "/ws-b/b.ts", ConfigKey: "/ws-a", Cwd: "/ws-b", Text: &text, SourceFile: sfB, Rules: []rule.ConfiguredRule{pluginRule("p/r", nil, rule.SeverityError)}},
+	}
+	var seenCwds []string
+	var mu sync.Mutex
+	err := DispatchEslintPluginRules(t.Context(), EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		mu.Lock()
+		seenCwds = append(seenCwds, req.Cwd)
+		mu.Unlock()
+		return &EslintPluginLintResult{
+			Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}},
+		}, nil
+	}), inputs, false, SuggestionsModeOff, nil, func(rule.RuleDiagnostic) {})
+	if err != nil {
+		t.Fatalf("DispatchEslintPluginRules: %v", err)
+	}
+	slices.Sort(seenCwds)
+	if !slices.Equal(seenCwds, []string{"/ws-a", "/ws-b"}) {
+		t.Fatalf("seenCwds = %#v, want [/ws-a /ws-b]", seenCwds)
 	}
 }

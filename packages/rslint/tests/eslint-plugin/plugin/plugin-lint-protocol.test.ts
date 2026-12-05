@@ -101,9 +101,11 @@ describe('buildPluginLintTasks', () => {
 
   test('rules / collectFixes / suggestionsMode defaults are sensible', () => {
     const tasks = buildPluginLintTasks({
+      cwd: '/workspace/pkg',
       files: [{ path: '/a.ts', frame: new Uint8Array([1]) }],
       collectFixes: false,
     });
+    expect(tasks[0].cwd).toBe('/workspace/pkg');
     expect(tasks[0].collectFixes).toBe(false);
     expect(tasks[0].suggestionsMode).toBe('off');
     expect(tasks[0].rules).toEqual({});

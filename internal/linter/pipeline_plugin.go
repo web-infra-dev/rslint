@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -282,6 +283,7 @@ func materializePluginTask(
 			})
 		}
 		input.Path = wirePath
+		input.Cwd = generation.Native.Cwd
 	}
 	readText := generation.Target.ReadText
 	read := func(i int) error {
@@ -488,6 +490,7 @@ func detachPluginInput(input EslintPluginFileInput) (EslintPluginFileInput, erro
 		Frame:           input.Frame,
 		FrameError:      input.FrameError,
 		ConfigKey:       input.ConfigKey,
+		Cwd:             strings.Clone(input.Cwd),
 		LanguageOptions: languageOptions,
 		Settings:        settings,
 		Rules:           rules,
