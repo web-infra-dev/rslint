@@ -13,7 +13,6 @@ import {
   type TypeServiceDescriptor,
 } from '../../../../rslint/src/languages/js/type-service.js';
 import { TypePacketReader } from '../../../../rslint/src/languages/js/type-service-codec.js';
-import { TARGET_DEFAULT_LIB } from '../../../../rslint/src/languages/js/scope-factory.js';
 import { lintFile } from '../../../../rslint/src/eslint-plugin/linter/ecma-language-plugin.js';
 import { decodeFrame } from '../../../../rslint/src/languages/js/frame.js';
 import { enums, useTypeServiceHarness } from './harness.js';
@@ -236,6 +235,7 @@ export class Consumer {
         {
           filePath: consumerFile,
           frame,
+          scope: encoded.scope,
           languageOptions: opts?.requestParserOptions
             ? { parserOptions: opts.requestParserOptions }
             : undefined,
@@ -264,7 +264,7 @@ export class Consumer {
   // Typed project: tsconfig is authoritative; conflicting per-file flags (either
   // passed via handle.parserServices or via lintFile request) MUST NOT override it.
   // Also verify lintFile passes req.languageOptions through untouched and
-  // snapshots compiler options eagerly so deferred getScope() survives client.close().
+  // Go-projected req.scope lets deferred getScope() survive client.close().
   const typedDefault = await runMode(withDecoratorsConfig, false, {
     probeContext: true,
   });
@@ -1184,14 +1184,6 @@ test('zero-byte fact cache uses single-pass reads without retaining pending reco
     zeroCacheClient?.close();
     await host.close();
   }
-});
-
-test('TARGET_DEFAULT_LIB aligns with TypeScript ScriptTarget', () => {
-  expect(TARGET_DEFAULT_LIB[ts.ScriptTarget.ES2015]).toBe('es6');
-  expect(TARGET_DEFAULT_LIB[ts.ScriptTarget.ES2016]).toBe('es2016.full');
-  expect(TARGET_DEFAULT_LIB[ts.ScriptTarget.ES2022]).toBe('es2022.full');
-  expect(TARGET_DEFAULT_LIB[ts.ScriptTarget.ES2025]).toBe('es2025.full');
-  expect(TARGET_DEFAULT_LIB[ts.ScriptTarget.ESNext]).toBe('esnext.full');
 });
 
 test('withFile supports sync/async callbacks and GC preserves live node maps', async () => {

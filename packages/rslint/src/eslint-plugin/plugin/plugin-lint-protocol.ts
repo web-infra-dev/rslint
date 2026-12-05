@@ -11,6 +11,21 @@ import type { PluginFileTypeServices } from './type-service-protocol.js';
 // ─────────────────────────────────────────────────────────────────────
 
 /**
+ * Pre-resolved scope-analysis options projected by Go (`EslintPluginScope`)
+ * so the JS worker never derives TS dialect, JSX runtime, or TypeScript
+ * standard libraries from file extensions or compiler-option RPCs.
+ *
+ * Inside a present object, omitted `jsxPragma` / `jsxFragment` mean `null`
+ * (disabled: non-JSX file, automatic JSX, or plain `eslint-scope`).
+ */
+export interface PluginFileScope {
+  readonly typescript?: boolean;
+  readonly jsxPragma?: string | null;
+  readonly jsxFragment?: string | null;
+  readonly lib?: readonly string[];
+}
+
+/**
  * Wire-format lint request as it leaves Go and arrives at the host.
  *
  * Mirrors Go's `internal/linter.EslintPluginLintRequest`. Field types
@@ -33,14 +48,9 @@ export interface EslintPluginLintRequest {
       settings?: Record<string, unknown>;
       typeServices?: PluginFileTypeServices;
       /**
-       * Pre-resolved JSX scope options projected by Go from tsconfig and
-       * leading file pragmas (`scopeanalysis.ResolveJSXRuntime`). Null values
-       * disable implicit factory/fragment references (e.g. automatic JSX).
+       * Pre-resolved scope options projected by Go (`scopeanalysis.ResolvePluginScope`).
        */
-      jsxScope?: {
-        readonly pragma: string | null;
-        readonly fragment: string | null;
-      };
+      scope?: PluginFileScope;
       /**
        * The owning config's absolute filesystem directory in the same form the
        * host used as its `ConfigDescriptor.configDirectory`.
@@ -113,7 +123,7 @@ export function buildPluginLintTasks(
     frame: f.frame,
     languageOptions: f.languageOptions as never,
     typeServices: f.typeServices,
-    jsxScope: f.jsxScope,
+    scope: f.scope,
     settings: f.settings,
     rules: sharedRules,
     collectFixes,

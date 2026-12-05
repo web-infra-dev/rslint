@@ -788,6 +788,7 @@ export class GenerationSyntaxViews {
         metadata = this.diagnosticMetadata.get(reply.fileName) ?? {
           fileName: reply.fileName,
           path: reply.path ?? filePath ?? reply.fileName,
+          languageVersion: reply.languageVersion,
           external: false,
           defaultLibrary: false,
           isDeclarationFile: false,
@@ -1154,14 +1155,11 @@ export class GenerationSyntaxViews {
       }
       if (key === 'hasNoDefaultLib') return false;
       if (key === 'languageVersion') {
-        const targets = this.typescript.ScriptTarget;
-        if (file.toLowerCase().endsWith('.json')) return targets.ES2015;
-        const value = this.descriptor.compilerOptions.target;
-        const target = typeof value === 'number' ? value : undefined;
-        if (this.descriptor.syntaxOnly) return target ?? targets.Latest;
-        return target === undefined || target === Number(targets.ES3)
-          ? targets.LatestStandard
-          : target;
+        return (
+          source.languageVersion ??
+          this.descriptor.languageVersion ??
+          this.typescript.ScriptTarget.Latest
+        );
       }
       if (key === 'update') {
         return args ? unsupported('SourceFile.update') : syntaxMethod(key);

@@ -14,7 +14,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
@@ -35,14 +34,9 @@ type EslintPluginRuleConfig struct {
 	Options []any `json:"options"`
 }
 
-// EslintPluginJSXScope carries Go's pre-resolved JSX scope options for
-// @typescript-eslint/scope-manager so JS plugins share the exact compiler
-// option and leading-pragma resolution as native Go rules. Nil fields
-// serialize as JSON null, disabling implicit factory or fragment references.
-type EslintPluginJSXScope struct {
-	Pragma   *string `json:"pragma"`
-	Fragment *string `json:"fragment"`
-}
+// EslintPluginScope carries Go's pre-resolved scope-analysis options for a
+// linted file (TS dialect, JSX runtime, and typed Program standard libraries).
+type EslintPluginScope = scopeanalysis.PluginScope
 
 type EslintPluginLintFile struct {
 	Path            string                        `json:"path"`
@@ -52,7 +46,7 @@ type EslintPluginLintFile struct {
 	LanguageOptions map[string]any                `json:"languageOptions,omitempty"`
 	Settings        map[string]any                `json:"settings,omitempty"`
 	TypeServices    *EslintPluginFileTypeServices `json:"typeServices,omitempty"`
-	JSXScope        *EslintPluginJSXScope         `json:"jsxScope,omitempty"`
+	Scope           *EslintPluginScope            `json:"scope,omitzero"`
 }
 
 type EslintPluginLintRequest struct {
@@ -201,7 +195,7 @@ type EslintPluginFileInput struct {
 	Settings            map[string]any
 	TypeServicesEnabled bool
 	TypeServices        *EslintPluginFileTypeServices
-	JSXScope            *EslintPluginJSXScope
+	Scope               *EslintPluginScope
 	// Rules are the plugin rules (IsEslintPluginRule) configured for this
 	// file, carrying Name / Options / Severity.
 	Rules []rule.ConfiguredRule
@@ -274,59 +268,15 @@ func BuildEslintPluginFileInputs(
 				filePlan.file,
 			)
 			input.TypeServicesEnabled = fileConfig.TypeServices
-			input.JSXScope = buildEslintPluginJSXScope(programPlan.program, filePlan.file)
+			var programOpts *core.CompilerOptions
+			if programPlan.program != nil {
+				programOpts = programPlan.program.Options()
+			}
+			input.Scope = scopeanalysis.ResolvePluginScope(programOpts, filePlan.file, false)
 			inputs = append(inputs, input)
 		}
 	}
 	return inputs
-}
-
-// buildEslintPluginJSXScope projects Go's single-source-of-truth JSX runtime
-// resolution onto the plugin lint wire payload for JSX/TSX files. Non-JSX
-// files omit the field.
-func buildEslintPluginJSXScope(program *lintprogram.Program, file *ast.SourceFile) *EslintPluginJSXScope {
-	if file == nil || file.LanguageVariant != core.LanguageVariantJSX {
-		return nil
-	}
-	var opts *core.CompilerOptions
-	if program != nil {
-		opts = program.Options()
-	}
-	jsx := scopeanalysis.ResolveJSXRuntime(opts, file)
-	if jsx.Automatic {
-		return &EslintPluginJSXScope{}
-	}
-	var pragma, fragment *string
-	if jsx.Factory != "" {
-		f := strings.Clone(jsx.Factory)
-		pragma = &f
-	}
-	if jsx.Fragment != "" {
-		frag := strings.Clone(jsx.Fragment)
-		fragment = &frag
-	} else if !jsx.Configured && !jsx.FactoryKnown && !jsx.FragmentKnown {
-		// Syntax-only files without a tsconfig or JSX pragmas retain default
-		// Fragment handling for community ESLint plugins.
-		frag := "Fragment"
-		fragment = &frag
-	}
-	return &EslintPluginJSXScope{Pragma: pragma, Fragment: fragment}
-}
-
-func cloneEslintPluginJSXScope(jsxScope *EslintPluginJSXScope) *EslintPluginJSXScope {
-	if jsxScope == nil {
-		return nil
-	}
-	cloned := &EslintPluginJSXScope{}
-	if jsxScope.Pragma != nil {
-		pragma := strings.Clone(*jsxScope.Pragma)
-		cloned.Pragma = &pragma
-	}
-	if jsxScope.Fragment != nil {
-		fragment := strings.Clone(*jsxScope.Fragment)
-		cloned.Fragment = &fragment
-	}
-	return cloned
 }
 
 // eslintPluginShutdownSentinel is the sole benign worker failure during a
@@ -1192,7 +1142,7 @@ func buildEslintPluginRequest(batch []EslintPluginFileInput, collectFixes bool, 
 			LanguageOptions: f.LanguageOptions,
 			Settings:        f.Settings,
 			TypeServices:    f.TypeServices,
-			JSXScope:        f.JSXScope,
+			Scope:           f.Scope,
 		})
 	}
 	return EslintPluginLintRequest{

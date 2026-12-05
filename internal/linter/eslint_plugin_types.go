@@ -10,9 +10,11 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 // The opaque session and binding identify the actual Program without loading
@@ -74,9 +76,10 @@ func PluginTypeFailure(err error) *EslintPluginTypeResult {
 }
 
 type EslintPluginTypeSource struct {
-	FileName string `json:"fileName"`
-	Path     string `json:"path,omitempty"`
-	Tree     []byte `json:"tree,omitempty"`
+	FileName        string            `json:"fileName"`
+	Path            string            `json:"path,omitempty"`
+	LanguageVersion core.ScriptTarget `json:"languageVersion,omitempty,omitzero"`
+	Tree            []byte            `json:"tree,omitempty"`
 }
 
 type pluginTypeSession struct {
@@ -257,6 +260,10 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 			emitDecoratorMetadata := !syntaxOnly && options != nil && options.EmitDecoratorMetadata.IsTrue()
 			experimentalDecorators := !syntaxOnly && options != nil && options.ExperimentalDecorators.IsTrue()
 			isolatedDeclarations := !syntaxOnly && options != nil && options.IsolatedDeclarations.IsTrue()
+			var scopeLibs []string
+			if !syntaxOnly {
+				scopeLibs = scopeanalysis.ResolveScopeLibs(options)
+			}
 			id := rand.Text()
 			entry := &pluginTypeSession{
 				syntaxOnly: syntaxOnly,
@@ -286,6 +293,13 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 					EmitDecoratorMetadata:  emitDecoratorMetadata,
 					ExperimentalDecorators: experimentalDecorators,
 					IsolatedDeclarations:   isolatedDeclarations,
+				}
+				if !syntaxOnly {
+					if item.input.Scope != nil && item.input.Scope.TypeScript {
+						item.input.Scope.Lib = scopeLibs
+					} else {
+						item.input.Scope = scopeanalysis.ResolvePluginScopeWithLibs(options, item.file, true, scopeLibs)
+					}
 				}
 			}
 			registerPluginTypeSession(id, entry)
@@ -418,13 +432,22 @@ func QueryEslintPluginTypes(ctx context.Context, req EslintPluginTypeRequest) (r
 			return nil, srcErr
 		}
 		if file != nil && req.MetadataOnly {
-			result.Source = &EslintPluginTypeSource{FileName: file.FileName(), Path: string(file.Path())}
+			result.Source = &EslintPluginTypeSource{
+				FileName:        file.FileName(),
+				Path:            string(file.Path()),
+				LanguageVersion: typeservice.SourceLanguageVersion(file),
+			}
 		} else if file != nil {
 			tree, _, encErr := encoder.EncodeSourceFile(file)
 			if encErr != nil {
 				return nil, encErr
 			}
-			result.Source = &EslintPluginTypeSource{FileName: file.FileName(), Path: string(file.Path()), Tree: tree}
+			result.Source = &EslintPluginTypeSource{
+				FileName:        file.FileName(),
+				Path:            string(file.Path()),
+				LanguageVersion: typeservice.SourceLanguageVersion(file),
+				Tree:            tree,
+			}
 		}
 		return result, nil
 	}

@@ -14,12 +14,14 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 type request struct {
@@ -127,13 +129,15 @@ func main() {
 				}
 				frame, origins, projectErr := projector.BuildWithOrigins(ctx, f, options, table)
 				projector.Reset()
+				scope := scopeanalysis.ResolvePluginScope(p.Options(), f, !syntaxOnly)
 				value = struct {
 					estree.OriginTables
-					Frame          []byte              `json:"frame"`
-					Tree           []byte              `json:"tree"`
-					SourceFileName string              `json:"sourceFileName"`
-					Binding        typeservice.Binding `json:"binding"`
-				}{origins, frame, tree, f.FileName(), binding}
+					Frame          []byte                     `json:"frame"`
+					Tree           []byte                     `json:"tree"`
+					SourceFileName string                     `json:"sourceFileName"`
+					Binding        typeservice.Binding        `json:"binding"`
+					Scope          *scopeanalysis.PluginScope `json:"scope,omitzero"`
+				}{origins, frame, tree, f.FileName(), binding, scope}
 				err = projectErr
 			case "source":
 				if session == nil {
@@ -146,20 +150,23 @@ func main() {
 					return
 				}
 				if f != nil {
+					langVer := typeservice.SourceLanguageVersion(f)
 					if req.MetadataOnly {
 						value = struct {
-							FileName string `json:"fileName"`
-							Path     string `json:"path"`
-						}{f.FileName(), string(f.Path())}
+							FileName        string            `json:"fileName"`
+							Path            string            `json:"path"`
+							LanguageVersion core.ScriptTarget `json:"languageVersion,omitempty,omitzero"`
+						}{f.FileName(), string(f.Path()), langVer}
 						return
 					}
 					tree, _, encodeErr := encoder.EncodeSourceFile(f)
 					err = encodeErr
 					value = struct {
-						FileName string `json:"fileName"`
-						Path     string `json:"path"`
-						Tree     []byte `json:"tree"`
-					}{f.FileName(), string(f.Path()), tree}
+						FileName        string            `json:"fileName"`
+						Path            string            `json:"path"`
+						LanguageVersion core.ScriptTarget `json:"languageVersion,omitempty,omitzero"`
+						Tree            []byte            `json:"tree"`
+					}{f.FileName(), string(f.Path()), langVer, tree}
 				}
 			case "query":
 				if session == nil {

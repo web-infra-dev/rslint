@@ -1023,19 +1023,19 @@ func TestProgressivePluginPreservesJSXScope(t *testing.T) {
 			if presentation.run == nil {
 				t.Fatal("expected progressive deferred plugin run")
 			}
-			var gotScope *EslintPluginJSXScope
+			var gotScope *EslintPluginScope
 			outcome, err := presentation.run.Run(t.Context(), EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
 				if len(req.Files) != 1 {
 					return nil, fmt.Errorf("expected 1 file, got %d", len(req.Files))
 				}
-				gotScope = req.Files[0].JSXScope
+				gotScope = req.Files[0].Scope
 				return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
 			}))
 			if err := errors.Join(err, outcome.DispatchError); err != nil {
 				t.Fatal(err)
 			}
 			if gotScope == nil {
-				t.Fatal("detached progressive plugin request dropped JSXScope")
+				t.Fatal("detached progressive plugin request dropped Scope")
 			}
 			equalPtr := func(a, b *string) bool {
 				if a == nil || b == nil {
@@ -1043,8 +1043,8 @@ func TestProgressivePluginPreservesJSXScope(t *testing.T) {
 				}
 				return *a == *b
 			}
-			if !equalPtr(gotScope.Pragma, tc.wantPragma) || !equalPtr(gotScope.Fragment, tc.wantFragment) {
-				t.Fatalf("JSXScope = {Pragma:%v, Fragment:%v}, want {Pragma:%v, Fragment:%v}", gotScope.Pragma, gotScope.Fragment, tc.wantPragma, tc.wantFragment)
+			if !gotScope.TypeScript || !equalPtr(gotScope.JSXPragma, tc.wantPragma) || !equalPtr(gotScope.JSXFragment, tc.wantFragment) {
+				t.Fatalf("Scope = {TypeScript:%v, JSXPragma:%v, JSXFragment:%v}, want {TypeScript:true, JSXPragma:%v, JSXFragment:%v}", gotScope.TypeScript, gotScope.JSXPragma, gotScope.JSXFragment, tc.wantPragma, tc.wantFragment)
 			}
 		})
 	}
