@@ -14,17 +14,12 @@
  * service; `close()` tears it down (mirrors RSLintService.close()).
  */
 import path from 'node:path';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 
 import { RSLintService } from '../service/service.js';
 import { NodeRslintService } from '../internal/node.js';
 import { openServiceRpc } from '../ipc/rpc-transport.js';
 import { ConfigModuleHost, normalizeConfig } from '../config/config-loader.js';
-import {
-  nativePathIdentity,
-  RunPathResolver,
-  type ResolvedFilesystemPath,
-} from './path-identity.js';
 import {
   loadPluginHostFactory,
   PluginHostLifecycle,
@@ -178,10 +173,9 @@ export class Rslint {
     code: string,
     options: { filePath?: string } = {},
   ): Promise<LintResult[]> {
-    const filePath = path.resolve(this.#cwd, options.filePath ?? '__text__.ts');
-    const pathResolver = new RunPathResolver();
-    const resolvedFile =
-      await pathResolver.resolveWithAncestorFallback(filePath);
+    const filePath = normalizePath(
+      path.resolve(this.#cwd, options.filePath ?? '__text__.ts'),
+    );
     const overrideConfig = this.#getNormalizedOverrideConfig() ?? [];
     const usesNativeDiscovery = this.#overrideConfigFile !== true;
     const discoverySession = usesNativeDiscovery
@@ -204,7 +198,6 @@ export class Rslint {
           configDirectory: usesNativeDiscovery ? undefined : this.#cwd,
           workingDirectory: this.#cwd,
           files: [filePath],
-          canonicalFiles: [resolvedFile.canonicalPath],
           // Overlay (in-memory tsconfig + deps) underlays the code buffer; a
           // same-path code entry wins so `lintText` always lints `code`.
           fileContents: { ...this.#resolveOverlay(), [filePath]: code },
@@ -212,26 +205,18 @@ export class Rslint {
         },
         discoverySession?.handlers ?? {},
       );
-      // Go strips a leading BOM from caller-supplied source before parsing, so
-      // fix ranges index the code without it; strip it here to match.
-      const results = this.#toLintResults(response, this.#cwd, [filePath], {
-        [filePath]: stripBOM(code),
-      });
+      const results = this.#toLintResults(response, this.#cwd, [filePath]);
       // ESLint's lintText returns exactly one result — for the linted buffer. An
       // in-memory overlay dependency file (pulled into the program and matching
       // the config) can carry its own diagnostics; keep only the linted file so
       // they neither leak a second result nor get written back by outputFixes.
-      const primary = results.filter((r) =>
-        nativePathIdentity.equals(r.filePath, filePath),
-      );
+      const primary = results.filter((r) => r.filePath === filePath);
       // ESLint: with no filePath, the result's path is the non-absolute "<text>"
       // sentinel, so outputFixes skips it. A user-supplied filePath stays
       // absolute, making outputFixes writing it back the caller's intent.
       if (options.filePath == null) {
         for (const r of primary) {
-          if (nativePathIdentity.equals(r.filePath, filePath)) {
-            r.filePath = '<text>';
-          }
+          r.filePath = '<text>';
         }
       }
       return primary;
@@ -247,7 +232,6 @@ export class Rslint {
    */
   async lintFiles(patterns: string | string[]): Promise<LintResult[]> {
     const inputs = Array.isArray(patterns) ? patterns : [patterns];
-    const pathResolver = new RunPathResolver();
     const overrideConfig = this.#getNormalizedOverrideConfig() ?? [];
     const usesNativeDiscovery = this.#overrideConfigFile !== true;
     const discoverySession = usesNativeDiscovery
@@ -277,22 +261,13 @@ export class Rslint {
         discoverySession?.handlers ?? {},
       );
       const linted = (response.lintedFiles ?? []).map((file) =>
-        path.isAbsolute(file)
-          ? path.normalize(file)
-          : path.resolve(this.#cwd, file),
+        normalizePath(
+          path.isAbsolute(file) ? file : path.resolve(this.#cwd, file),
+        ),
       );
-      const multiEditSources = await this.#resolveMultiEditSources(
-        response,
-        this.#cwd,
-        pathResolver,
-        overlay,
+      return this.#toLintResults(response, this.#cwd, linted).sort((a, b) =>
+        comparePaths(a.filePath, b.filePath),
       );
-      return this.#toLintResults(
-        response,
-        this.#cwd,
-        linted,
-        multiEditSources,
-      ).sort((a, b) => nativePathIdentity.compare(a.filePath, b.filePath));
     } finally {
       await discoverySession?.shutdown();
     }
@@ -448,142 +423,38 @@ export class Rslint {
     return this.#normalizedOverrideConfig;
   }
 
-  async #resolveMultiEditSources(
-    response: LintResponse,
-    configDirectory: string,
-    pathResolver: RunPathResolver,
-    overlay?: Record<string, string>,
-    resolvedFiles: readonly ResolvedFilesystemPath[] = [],
-  ): Promise<Record<string, string>> {
-    // Read only sources required to gap-fill multi-edit fixes or suggestions.
-    // Single edits need no source text, and an Output entry already carries the
-    // authoritative final generation.
-    const toAbs = (filePath: string): string =>
-      path.isAbsolute(filePath)
-        ? path.normalize(filePath)
-        : path.resolve(configDirectory, filePath);
-    const outputPaths = new Set(
-      Object.keys(response.output ?? {}).map((filePath) =>
-        nativePathIdentity.key(toAbs(filePath)),
-      ),
-    );
-    const diagnostics = (response.diagnostics ?? []).filter((diagnostic) => {
-      const needsSource =
-        (diagnostic.fixes?.length ?? 0) > 1 ||
-        diagnostic.suggestions?.some(
-          (suggestion) => (suggestion.fixes?.length ?? 0) > 1,
-        );
-      return (
-        needsSource &&
-        !outputPaths.has(nativePathIdentity.key(toAbs(diagnostic.filePath)))
-      );
-    });
-    if (diagnostics.length === 0) return {};
-
-    const overlayEntries = Object.entries(overlay ?? {});
-    const resolvedOverlayFiles = await pathResolver.resolveAll(
-      overlayEntries.map(([filePath]) => toAbs(filePath)),
-    );
-    const overlayByPath = new Map<string, string>();
-    for (const [index, [, source]] of overlayEntries.entries()) {
-      overlayByPath.set(resolvedOverlayFiles[index].lexicalKey, source);
-    }
-    for (const [index, [, source]] of overlayEntries.entries()) {
-      const canonicalKey = resolvedOverlayFiles[index].canonicalKey;
-      if (!overlayByPath.has(canonicalKey)) {
-        overlayByPath.set(canonicalKey, source);
-      }
-    }
-    if (resolvedFiles.length === 0) {
-      resolvedFiles = await pathResolver.resolveAll(
-        diagnostics.map((diagnostic) => toAbs(diagnostic.filePath)),
-      );
-    }
-    // Go materializes each selected lexical path through its canonical identity.
-    // Mirror that request-known equivalence here so a diagnostic projected back
-    // to a symlink alias still finds the exact virtual source that was linted.
-    // Canonical content wins when callers supplied conflicting alias entries,
-    // matching the Program's physical source identity.
-    for (const file of resolvedFiles) {
-      const source =
-        overlayByPath.get(file.canonicalKey) ??
-        overlayByPath.get(file.lexicalKey);
-      if (source !== undefined) {
-        overlayByPath.set(file.canonicalKey, source);
-        overlayByPath.set(file.lexicalKey, source);
-      }
-    }
-    const contents: Record<string, string> = {};
-    const contentPaths = new Set<string>();
-    for (const d of diagnostics) {
-      const abs = toAbs(d.filePath);
-      const key = nativePathIdentity.key(abs);
-      if (contentPaths.has(key)) continue;
-
-      const overlaySource = overlayByPath.get(key);
-      if (overlaySource !== undefined) {
-        contents[abs] = stripBOM(overlaySource);
-        contentPaths.add(key);
-        continue;
-      }
-      try {
-        // A BOM is never part of the text a fix range indexes — Go strips it
-        // and reports it separately, matching ESLint's SourceCode — so strip
-        // it here too and the gap-fill slices line up.
-        contents[abs] = stripBOM(await readFile(abs, 'utf8'));
-        contentPaths.add(key);
-      } catch {
-        // Unreadable (e.g. deleted) — mergeFixes omits the atomic multi-edit.
-      }
-    }
-    return contents;
-  }
-
   #toLintResults(
     response: LintResponse,
     configDirectory: string,
     files: string[],
-    contents?: Record<string, string>,
   ): LintResult[] {
     const toAbs = (p: string): string =>
-      path.isAbsolute(p) ? path.normalize(p) : path.resolve(configDirectory, p);
+      normalizePath(path.isAbsolute(p) ? p : path.resolve(configDirectory, p));
 
-    const contentByPath = new Map<string, string>();
-    for (const [filePath, source] of Object.entries(contents ?? {})) {
-      contentByPath.set(nativePathIdentity.key(filePath), source);
-    }
-
-    // Remaining diagnostics after a multi-round fix refer to the final source
-    // generation. Use that exact text (without its optional BOM) when merging
-    // multi-edit fixes and suggestions; never gap-fill from stale disk/input.
     const outputByPath = new Map<string, string>();
     for (const [filePath, fixed] of Object.entries(response.output ?? {})) {
-      const key = nativePathIdentity.key(toAbs(filePath));
-      outputByPath.set(key, fixed);
-      contentByPath.set(key, stripBOM(fixed));
+      outputByPath.set(toAbs(filePath), fixed);
     }
 
     // Every linted file gets a result, even with zero messages (ESLint shape).
-    // Identity keys coalesce path-casing variants on case-insensitive hosts.
     const byFile = new Map<
       string,
       { filePath: string; messages: LintMessage[] }
     >();
     for (const file of files) {
-      const filePath = path.normalize(file);
-      const key = nativePathIdentity.key(filePath);
-      if (!byFile.has(key)) byFile.set(key, { filePath, messages: [] });
+      const filePath = normalizePath(file);
+      if (!byFile.has(filePath))
+        byFile.set(filePath, { filePath, messages: [] });
     }
 
     for (const d of response.diagnostics ?? []) {
-      const abs = toAbs(d.filePath);
-      const key = nativePathIdentity.key(abs);
-      let bucket = byFile.get(key);
+      const filePath = toAbs(d.filePath);
+      let bucket = byFile.get(filePath);
       if (!bucket) {
-        bucket = { filePath: abs, messages: [] };
-        byFile.set(key, bucket);
+        bucket = { filePath, messages: [] };
+        byFile.set(filePath, bucket);
       }
-      bucket.messages.push(toLintMessage(d, contentByPath.get(key)));
+      bucket.messages.push(toLintMessage(d));
     }
 
     const results: LintResult[] = [];
@@ -622,7 +493,7 @@ export class Rslint {
 }
 
 /** Reshape a wire Diagnostic into an ESLint LintMessage. */
-function toLintMessage(d: Diagnostic, sourceText?: string): LintMessage {
+function toLintMessage(d: Diagnostic): LintMessage {
   const message: LintMessage = {
     ruleId: d.ruleName || null,
     severity: d.severity === 'error' ? 2 : 1,
@@ -634,12 +505,12 @@ function toLintMessage(d: Diagnostic, sourceText?: string): LintMessage {
   };
   // ESLint omits messageId when a rule reports a raw message; Go sends "" then.
   if (d.messageId) message.messageId = d.messageId;
-  const fix = mergeFixes(d.fixes, sourceText);
+  const fix = projectFix(d.fixes);
   if (fix) message.fix = fix;
   if (d.suggestions && d.suggestions.length > 0) {
     const suggestions: LintSuggestion[] = [];
     for (const s of d.suggestions) {
-      const sFix = mergeFixes(s.fixes, sourceText);
+      const sFix = projectFix(s.fixes);
       if (!sFix) continue;
       const suggestion: LintSuggestion = {
         desc: s.message,
@@ -654,53 +525,22 @@ function toLintMessage(d: Diagnostic, sourceText?: string): LintMessage {
   return message;
 }
 
-/**
- * Collapse rslint's per-diagnostic fix edits (possibly several) into ESLint's
- * single `{ range, text }`. A lone edit maps directly; multiple edits merge
- * into one span, filling gaps from sourceText (ESLint's mergeFixes). Without
- * sourceText (e.g. a diagnosed file whose source could not be read), omit the
- * whole atomic multi-edit rather than exposing a partial edit the rule never
- * returned.
- *
- * Offsets are flat UTF-16, in the same byte-order-mark-free space as Go's fix
- * ranges (matching ESLint v10, whose `fix.range` is relative to BOM-stripped
- * source). The caller passes a BOM-stripped sourceText so the gap-fill slices
- * line up. An edit can start at -1, where the mark sits, one position ahead of
- * the text; there is nothing to gap-fill from before position 0.
- */
-function mergeFixes(
-  fixes: Fix[] | undefined,
-  sourceText?: string,
-): LintMessageFix | undefined {
-  if (!fixes || fixes.length === 0) return undefined;
-  if (fixes.length === 1) {
-    return { range: [fixes[0].startPos, fixes[0].endPos], text: fixes[0].text };
-  }
-  const sorted = [...fixes].sort(
-    (a, b) => a.startPos - b.startPos || a.endPos - b.endPos,
-  );
-  const start = sorted[0].startPos;
-  const end = sorted[sorted.length - 1].endPos;
-  if (sourceText === undefined) {
-    return undefined;
-  }
-  let text = '';
-  let lastPos = start;
-  for (const f of sorted) {
-    // Skip an edit overlapping the previous one (ESLint drops overlapping fixes
-    // rather than emitting corrupt merged text); rslint rules emit
-    // non-overlapping edits per diagnostic, so this is a guard, not a path.
-    if (f.startPos < lastPos) continue;
-    // An edit can start ahead of the text at -1, where the byte order mark
-    // lives; there is nothing to gap-fill from before position 0.
-    text +=
-      sourceText.slice(Math.max(0, lastPos), Math.max(0, f.startPos)) + f.text;
-    lastPos = f.endPos;
-  }
-  return { range: [start, end], text };
+/** Map Go's already-merged flat UTF-16 fix to ESLint's `{ range, text }`. */
+function projectFix(fixes: Fix[] | undefined): LintMessageFix | undefined {
+  if (!fixes || fixes.length !== 1) return undefined;
+  const fix = fixes[0];
+  return { range: [fix.startPos, fix.endPos], text: fix.text };
 }
 
-/** Drop a leading byte order mark, which is never part of a fix's coordinates. */
-function stripBOM(text: string): string {
-  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+function normalizePath(filePath: string): string {
+  let normalized = path.normalize(filePath);
+  const root = path.parse(normalized).root;
+  while (normalized.length > root.length && normalized.endsWith(path.sep)) {
+    normalized = normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
+function comparePaths(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }

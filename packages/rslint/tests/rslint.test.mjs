@@ -2202,9 +2202,9 @@ module.exports = config;`
 
   test('multi-edit fix: merged message.fix applied equals Go output', async () => {
     // no-extra-bind emits TWO fix edits (drop `.bind` + the `(this)` arg);
-    // mergeFixes collapses them into one span. Applying that JS-merged fix to
-    // the source must equal Go's in-band output — exercises both the multi-edit
-    // merge branch and JS↔Go fix agreement.
+    // Go merges them into one span on projection. Applying that merged fix to
+    // the source must equal Go's in-band output — exercises both multi-edit
+    // projection and JS↔Go fix agreement.
     const code = 'const f = (function () { return 1; }).bind(this);';
     const options = {
       cwd: fixturesDir,
@@ -2234,6 +2234,35 @@ module.exports = config;`
       expect(fixed.messages).toEqual([]);
     } finally {
       await Promise.all([inspector.close(), fixer.close()]);
+    }
+  });
+
+  test('lintFiles multi-edit fix on a UTF-16LE BOM file merges without UTF-8 corruption', async () => {
+    const source = 'const f = (function () { return 1; }).bind(this);\n';
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'rslint-utf16le-multi-'));
+    try {
+      await writeFile(
+        path.join(tmp, 'utf16.js'),
+        Buffer.from(`\uFEFF${source}`, 'utf16le'),
+      );
+      const rslint = new Rslint({
+        cwd: tmp,
+        overrideConfigFile: true,
+        overrideConfig: [{ rules: { 'no-extra-bind': 'error' } }],
+      });
+      try {
+        const [result] = await rslint.lintFiles('utf16.js');
+        expect(result.messages).toHaveLength(1);
+        const fix = result.messages[0].fix;
+        expect(fix).toBeDefined();
+        const applied =
+          source.slice(0, fix.range[0]) + fix.text + source.slice(fix.range[1]);
+        expect(applied).toBe('const f = (function () { return 1; });\n');
+      } finally {
+        await rslint.close();
+      }
+    } finally {
+      await cleanupTempDir(tmp);
     }
   });
 

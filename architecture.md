@@ -2245,11 +2245,12 @@ Other invariants:
   the leaf file's destination, matching staged discovery without filesystem reads.
 - `Rslint.lintFiles()` sends raw inputs to Go; it does not enumerate, exclude,
   canonicalize, or assign config owners to targets in JavaScript. Go freezes
-  identities and rejects conflicting physical ownership before lint execution.
-  The exact-file API still accepts independent canonical hints, including for
-  `lintText()` virtual buffers. JavaScript resolves source aliases only when
-  required to assemble multi-edit fixes or suggestions; that memo stays local
-  to the call. Pattern inputs are combined as a union rather than interpreted as ordered
+  identities (including ancestor fallback for `lintText()` virtual buffers) and
+  rejects conflicting physical ownership before lint execution. Multi-edit fixes
+  and suggestions are merged in Go from the linted source text during diagnostic
+  projection, so JavaScript never re-reads files or resolves aliases to assemble
+  edits. Low-level exact-file requests still accept optional canonical hints.
+  Pattern inputs are combined as a union rather than interpreted as ordered
   exclusions; config `ignores` remains the exclusion mechanism.
 - LSP uses a different orchestration model and keeps document and Program access on its main
   dispatch loop. Its Program-source lookup follows the same exact lexical and

@@ -239,7 +239,13 @@ describe('unicorn/prefer-set-size exact diagnostics and fixes', () => {
         continue;
       }
 
-      expect(diagnostic.fixes).toHaveLength(2);
+      expect(diagnostic.fixes).toHaveLength(1);
+      const [mergedFix] = diagnostic.fixes!;
+      expect(
+        item.code.slice(0, mergedFix.startPos) +
+          mergedFix.text +
+          item.code.slice(mergedFix.endPos),
+      ).toBe(item.output);
       expect(result.fixableErrorCount).toBe(1);
       const fixed = await run(item.code, item.filename, true);
       expect(Object.values(fixed.output ?? {})).toEqual([item.output]);
