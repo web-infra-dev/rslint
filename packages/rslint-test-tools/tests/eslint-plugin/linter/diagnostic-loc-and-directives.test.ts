@@ -256,3 +256,195 @@ describe('sourceCode.getDisableDirectives: rslint-* prefix recognition', () => {
     ]);
   });
 });
+
+describe('apply-disable-directives: final-line EOF offsets and line-boundary ordering', () => {
+  function reportProgram(filePath: string, text: string) {
+    const loaded = makeReportingPlugin((ctx) => {
+      ctx.report({
+        node: ctx.sourceCode.ast as never,
+        message: 'program diagnostic',
+      });
+    });
+    return lintFile(
+      {
+        filePath,
+        text,
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+  }
+
+  function reportAtEOF(filePath: string, text: string) {
+    const loaded = makeReportingPlugin((ctx) => {
+      ctx.report({
+        loc: {
+          start: ctx.sourceCode.getLocFromIndex(text.length),
+          end: ctx.sourceCode.getLocFromIndex(text.length),
+        },
+        message: 'missing trailing newline',
+      });
+    });
+    return lintFile(
+      {
+        filePath,
+        text,
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+  }
+
+  test('eslint-disable-line on final line without trailing newline suppresses EOF diagnostics', () => {
+    // TSESTree Program range on comment-only files is [len, len].
+    expect(
+      reportProgram('comment-only.ts', '// eslint-disable-line stub/probe')
+        .diagnostics,
+    ).toHaveLength(0);
+    // eol-last-style EOF diagnostic at [len, len] on a code line without \n.
+    expect(
+      reportAtEOF('no-eol.js', 'const x = 1; // eslint-disable-line stub/probe')
+        .diagnostics,
+    ).toHaveLength(0);
+    // With a trailing newline, Program sits on line 2 col 0 — line 1's disable-line must NOT suppress it.
+    expect(
+      reportProgram('comment-only.ts', '// eslint-disable-line stub/probe\n')
+        .diagnostics,
+    ).toHaveLength(1);
+  });
+
+  test('eslint-disable-next-line targeting final line suppresses EOF, while past-EOF next-line does not', () => {
+    expect(
+      reportProgram(
+        'comment-only.ts',
+        '// eslint-disable-next-line stub/probe\n// comment',
+      ).diagnostics,
+    ).toHaveLength(0);
+    // With trailing newline, line 2 exists (Program at line 2 col 0) → suppressed.
+    expect(
+      reportProgram(
+        'comment-only.ts',
+        '// eslint-disable-next-line stub/probe\n',
+      ).diagnostics,
+    ).toHaveLength(0);
+    // No trailing newline: line 2 does not exist → must NOT suppress line 1 EOF diagnostic.
+    expect(
+      reportProgram('comment-only.ts', '// eslint-disable-next-line stub/probe')
+        .diagnostics,
+    ).toHaveLength(1);
+    expect(
+      reportAtEOF(
+        'no-eol.js',
+        'const x = 1; // eslint-disable-next-line stub/probe',
+      ).diagnostics,
+    ).toHaveLength(1);
+    // CRLF trailing terminator: multi-line disable-next-line suppresses EOF on line 4.
+    expect(
+      reportProgram(
+        'comment-only.ts',
+        '/* eslint-disable-next-line stub/probe --\r\n reason\r\n */\r\n',
+      ).diagnostics,
+    ).toHaveLength(0);
+  });
+
+  test('same-line disable-next-line followed by disable-line keeps next line suppressed', () => {
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        [
+          'stub/a',
+          {
+            meta: { name: 'a' },
+            create(ctx: RuleContext) {
+              return {
+                Identifier(node: unknown) {
+                  ctx.report({ node: node as never, message: 'no a' });
+                },
+              };
+            },
+          },
+        ],
+        [
+          'stub/b',
+          {
+            meta: { name: 'b' },
+            create(ctx: RuleContext) {
+              return {
+                Identifier(node: unknown) {
+                  ctx.report({ node: node as never, message: 'no b' });
+                },
+              };
+            },
+          },
+        ],
+      ]),
+    };
+    const result = lintFile(
+      {
+        filePath: 'both.js',
+        text: 'foo; /* eslint-disable-next-line stub/b */ // eslint-disable-line\nbar;\n',
+        rules: {
+          'stub/a': { options: [] },
+          'stub/b': { options: [] },
+        },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(result.parseError).toBeUndefined();
+    // Line 1 is unscoped-disabled (both a and b suppressed); line 2 has stub/b
+    // disabled while stub/a reports on `bar`.
+    expect(result.diagnostics.map((d) => d.ruleName)).toEqual(['stub/a']);
+  });
+
+  test('getInlineConfigNodes, getDisableDirectives, and suppression agree on Unicode whitespace', () => {
+    for (const sep of ['\u00a0', '\u2028', '\v', '\f']) {
+      let inlineCount = -1;
+      let disableTypes: string[] = [];
+      const loaded: LoadedPlugins = {
+        plugins: [],
+        rules: new Map<string, unknown>([
+          [
+            'stub/ws',
+            {
+              meta: { name: 'ws' },
+              create(ctx: RuleContext) {
+                return {
+                  Program() {
+                    inlineCount = ctx.sourceCode.getInlineConfigNodes().length;
+                    disableTypes = ctx.sourceCode
+                      .getDisableDirectives()
+                      .directives.map((d) => `${d.type}:${d.value}`);
+                  },
+                  Identifier(node: unknown) {
+                    ctx.report({ node: node as never, message: 'hit' });
+                  },
+                };
+              },
+            },
+          ],
+        ]),
+      };
+      const code = `/* eslint-disable${sep}stub/ws */\nfoo;\n`;
+      const result = lintFile(
+        {
+          filePath: 'ws.js',
+          text: code,
+          rules: { 'stub/ws': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        loaded,
+      );
+      expect(result.parseError).toBeUndefined();
+      expect(inlineCount).toBe(1);
+      expect(disableTypes).toEqual(['disable:stub/ws']);
+      expect(result.diagnostics).toEqual([]);
+    }
+  });
+});
