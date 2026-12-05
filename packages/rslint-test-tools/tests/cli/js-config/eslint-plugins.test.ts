@@ -1241,5 +1241,97 @@ export default [
     } finally {
       await cleanupTempDir(svc.dir);
     }
+
+    // Native `no-restricted-syntax` (`WithTree`) and plugin listeners must agree
+    // on TSESTree selectors and raw escaped-identifier tokens for typed JS vs gap JS.
+    const dialectPlugin = `export default {
+  rules: {
+    'import-kind': {
+      meta: { type: 'problem', schema: [] },
+      create(context) {
+        return {
+          'ImportDeclaration[importKind="value"]'(node) {
+            context.report({ node, message: 'plugin importKind=value' });
+          },
+        };
+      },
+    },
+    'escaped-tokens': {
+      meta: { type: 'problem', schema: [] },
+      create(context) {
+        const isGap = context.filename.endsWith('gap.js');
+        return {
+          Property(node) {
+            const tok = context.sourceCode.getFirstToken(node.key);
+            const want = isGap
+              ? { type: 'Keyword', value: 'static' }
+              : { type: 'Identifier', value: 'st\\\\u0061tic' };
+            if (!tok || tok.type !== want.type || tok.value !== want.value) {
+              context.report({
+                node: node.key,
+                message: 'unexpected property token ' + JSON.stringify(tok) + ' want ' + JSON.stringify(want),
+              });
+            }
+          },
+          VariableDeclarator(node) {
+            if (node.id?.type !== 'Identifier' || node.id.name !== 'foo') return;
+            const tok = context.sourceCode.getFirstToken(node.id);
+            const wantValue = isGap ? 'foo' : 'f\\\\u006fo';
+            if (!tok || tok.type !== 'Identifier' || tok.value !== wantValue) {
+              context.report({
+                node: node.id,
+                message: 'unexpected ident token ' + JSON.stringify(tok) + ' want ' + wantValue,
+              });
+            }
+          },
+        };
+      },
+    },
+  },
+};
+`;
+    const dialect = await lint(
+      {
+        'dialect-plugin.mjs': dialectPlugin,
+        'rslint.config.mjs': `import dialectPlugin from './dialect-plugin.mjs';
+export default [
+  {
+    files: ['**/*.js'],
+    languageOptions: { parserOptions: { project: ['./jsconfig.json'] } },
+    plugins: { dialect: dialectPlugin },
+    rules: {
+      'no-restricted-syntax': ['error', 'ImportDeclaration[importKind="value"]'],
+      'dialect/import-kind': 'error',
+      'dialect/escaped-tokens': 'error',
+    },
+  },
+];`,
+        'jsconfig.json': JSON.stringify({
+          compilerOptions: { allowJs: true },
+          include: ['fixtures/*.js'],
+        }),
+        'fixtures/typed.js':
+          "import 'node:path';\nexport const options = { st\\u0061tic: true };\nexport const f\\u006fo = 1;\n",
+        'gap.js':
+          "import 'node:path';\nexport const options = { st\\u0061tic: true };\nexport const f\\u006fo = 1;\n",
+      },
+      ['fixtures/typed.js', 'gap.js'],
+    );
+    try {
+      // On fixtures/typed.js both native no-restricted-syntax and plugin listener
+      // report ImportDeclaration[importKind="value"]; on gap.js neither reports.
+      // Escaped tokens match @typescript-eslint/parser on typed.js and Espree on gap.js.
+      expect(dialect.exitCode).toBe(1);
+      expect(
+        dialect.diags
+          .map((d) => [path.basename(d.filePath), d.ruleName])
+          .sort(),
+      ).toEqual([
+        ['typed.js', 'dialect/import-kind'],
+        ['typed.js', 'no-restricted-syntax'],
+      ]);
+    } finally {
+      await cleanupTempDir(dialect.dir);
+    }
   });
 });

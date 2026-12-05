@@ -135,6 +135,11 @@ const JS_CASES: ReadonlyArray<readonly [string, string, Lang]> = [
   // string / escapes
   ['string escapes raw', String.raw`const s = 'a\n\t', d = "x\"y"`, 'js'],
   ['identifier unicode escape', String.raw`const abc = 1; obj.\u{62}ar`, 'js'],
+  [
+    'escaped keyword-like property and private identifier',
+    String.raw`export const options = { st\u0061tic: true, l\u0065t: 2, y\u0069eld: 3, \u0069f: 4, tr\u0075e: 5, n\u0075ll: 6 }; class C { #f\u006fo = 1; m() { return this.#f\u006fo; } }`,
+    'js',
+  ],
   // optional chaining vs ternary-with-decimal
   ['optional chain `?.`', 'const a = obj?.prop', 'js'],
   ['`?.` before digit is `?` + `.5`', 'const a = cond ? .4 : .2', 'js'],
@@ -323,5 +328,24 @@ describe('token differential: Go frame token types for TypeScript (.ts)', () => 
     const t = tsTokens('class C { public x = 1; private y = 2 }');
     expect(t).toContain('Keyword:public');
     expect(t).toContain('Keyword:private');
+  });
+
+  test('escaped identifiers, keyword properties, and private identifiers stay raw in .ts', () => {
+    const src = String.raw`export const options = { st\u0061tic: true, l\u0065t: 2, y\u0069eld: 3, \u0069f: 4, tr\u0075e: 5, n\u0075ll: 6 }; const f\u006fo = 1; const b\u{61}r = 2; class C { #f\u006fo = 1; m() { return this.#f\u006fo; } }`;
+    const p = projectSyntax('t.ts', src, 'module');
+    const actual = buildTokens(
+      p.tokenTypes,
+      p.tokenStarts,
+      p.tokenEnds,
+      src,
+      buildLineStartOffsets(src),
+    );
+    const expected = parseUpstream(src, {
+      filePath: 't.ts',
+      range: true,
+      loc: true,
+      tokens: true,
+    });
+    expect(actual.map(fmt)).toEqual(expected.tokens!.map(fmt));
   });
 });

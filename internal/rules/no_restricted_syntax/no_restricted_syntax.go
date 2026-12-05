@@ -71,6 +71,7 @@ func evaluateFile(ctx rule.RuleContext, plan *rulePlan) {
 	}()
 	_ = builder.WithTree(ctx.SourceFile, estree.TreeOptions{
 		SourceType: ctx.LanguageOptions.EffectiveSourceType(),
+		TSESTree:   ctx.TypeServicesEnabled,
 	}, func(tree *estree.Tree) {
 		walkTree(tree, plan, &ctx)
 	})

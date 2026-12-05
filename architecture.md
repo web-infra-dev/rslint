@@ -1809,13 +1809,13 @@ it alongside tokens, preserving the last cover at repeated source positions.
 Parsed compound operators retain their full spans while TypeScript generic
 closers remain separate. JSX attribute strings use their parsed boundaries,
 including literal backslashes and line breaks.
-Wire-frame and origin projection follow Espree's JS/JSX data contract for
-untyped/syntax-only JS/JSX files and TypeScript ESTree's contract for TS/TSX
-files as well as JS/JSX files bound to a typed TypeScript Program (matching
-`@typescript-eslint/parser` and `@typescript-eslint/scope-manager`). This
-includes JSX entity values, token classifications, optional fields and template
-raw values; it does not change syntax admission, rule execution or
-diagnostic/fix policy.
+Wire-frame, origin and scoped `WithTree` projection follow Espree's JS/JSX data
+contract for untyped/syntax-only JS/JSX files and TypeScript ESTree's contract
+for TS/TSX files as well as JS/JSX files bound to a typed TypeScript Program
+(matching `@typescript-eslint/parser` and `@typescript-eslint/scope-manager`).
+This includes JSX entity values, token classifications and raw escape spelling,
+optional fields and template raw values; it does not change syntax admission,
+rule execution or diagnostic/fix policy.
 Unparenthesized comma chains produce one final expression list, without
 encoding intermediate prefixes. Parentheses retain nested sequences.
 Optional-chain operands reclaim replaced wrappers before encoding; parentheses

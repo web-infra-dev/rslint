@@ -693,6 +693,79 @@ func TestFileConfigResolver_ConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
+func TestConfiguredRulesPropagatesTypeServicesEnabled(t *testing.T) {
+	projectServiceTrue := true
+	cases := []struct {
+		name   string
+		config RslintConfig
+		want   bool
+	}{
+		{
+			name: "no parserOptions",
+			config: RslintConfig{{
+				Files: []string{"**/*.js"},
+				Rules: Rules{"no-console": "error"},
+			}},
+			want: false,
+		},
+		{
+			name: "explicit project",
+			config: RslintConfig{{
+				Files: []string{"**/*.js"},
+				LanguageOptions: &LanguageOptions{
+					ParserOptions: &ParserOptions{Project: ProjectPaths{"./jsconfig.json"}},
+				},
+				Rules: Rules{"no-console": "error"},
+			}},
+			want: true,
+		},
+		{
+			name: "projectService enabled",
+			config: RslintConfig{{
+				Files: []string{"**/*.js"},
+				LanguageOptions: &LanguageOptions{
+					ParserOptions: &ParserOptions{ProjectService: &projectServiceTrue},
+				},
+				Rules: Rules{"no-console": "error"},
+			}},
+			want: true,
+		},
+		{
+			name: "explicit project disabled",
+			config: RslintConfig{
+				{
+					Files: []string{"**/*.js"},
+					LanguageOptions: &LanguageOptions{
+						ParserOptions: &ParserOptions{Project: ProjectPaths{"./jsconfig.json"}},
+					},
+					Rules: Rules{"no-console": "error"},
+				},
+				{
+					Files: []string{"**/*.js"},
+					LanguageOptions: &LanguageOptions{
+						ParserOptions: &ParserOptions{ProjectDisabled: true},
+					},
+				},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rules, merged := ResolveEnabledRules(baseRuleCatalog(), tc.config, "/repo/input.js", "/repo")
+			if len(rules) != 1 || merged == nil {
+				t.Fatalf("expected 1 rule and merged config, got %d / %v", len(rules), merged)
+			}
+			if got := rules[0].Environment.TypeServicesEnabled; got != tc.want {
+				t.Fatalf("RuleEnvironment.TypeServicesEnabled = %v, want %v", got, tc.want)
+			}
+			if got := PluginTypeServicesEnabled(merged); got != tc.want {
+				t.Fatalf("PluginTypeServicesEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func ruleNames(rules []rule.ConfiguredRule) []string {
 	names := make([]string, len(rules))
 	for i, r := range rules {

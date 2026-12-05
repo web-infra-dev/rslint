@@ -31,6 +31,11 @@ type RuleEnvironment struct {
 	// Globals contains config-declared language globals. Inline declarations
 	// are merged once per source file during execution.
 	Globals map[string]utils.GlobalAccess
+	// TypeServicesEnabled reports whether this file's effective config enables a
+	// TypeScript project (`parserOptions.project` or `parserOptions.projectService`).
+	// Paired with Program checker capability, it aligns native ESTree projection
+	// (such as `no-restricted-syntax`) with typed ESLint plugin execution.
+	TypeServicesEnabled bool
 }
 
 // FilterNonTypeAwareRules returns the entries that do not require a checker.

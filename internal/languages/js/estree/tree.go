@@ -13,6 +13,9 @@ import (
 // TreeOptions configures in-memory ESTree projection via Builder.WithTree.
 type TreeOptions struct {
 	SourceType string
+	// TSESTree projects JS/JSX sources using the TypeScript ESTree contract
+	// (matching @typescript-eslint/parser) instead of Espree's JS/JSX shape.
+	TSESTree bool
 }
 
 // ValueKind discriminates the runtime value returned by Tree.Field.
@@ -127,7 +130,7 @@ func (b *Builder) projectTree(file *ast.SourceFile, options TreeOptions) (root u
 	p.ctx = nil
 	p.file = file
 	p.text = file.Text()
-	p.isJS = file.ScriptKind == core.ScriptKindJS || file.ScriptKind == core.ScriptKindJSX
+	p.isJS = (file.ScriptKind == core.ScriptKindJS || file.ScriptKind == core.ScriptKindJSX) && !options.TSESTree
 	p.sourceType = options.SourceType
 	if options.SourceType == "commonjs" && !p.isJS {
 		p.sourceType = "script"

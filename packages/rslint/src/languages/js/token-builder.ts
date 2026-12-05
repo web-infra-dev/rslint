@@ -44,11 +44,12 @@ export interface Comment {
   loc: SourceLocation;
 }
 
-// JSXText has two value modes: Espree's decoded JS text, and verbatim
-// attribute strings or TypeScript ESTree text. Both expose type "JSXText".
+// Identifier, PrivateIdentifier and JSXText each have two value modes:
+// Espree's decoded JS value, and TypeScript ESTree's verbatim source value
+// (plus verbatim JSX attribute strings).
 const TYPE_BY_CODE: readonly TokenType[] = [
-  'Identifier', // 0
-  'Keyword', // 1
+  'Identifier', // 0   Espree identifier → unicode-escape-decoded value
+  'Keyword', // 1      Keyword (incl. Espree escaped static/let/yield → decoded)
   'Punctuator', // 2
   'String', // 3
   'Numeric', // 4
@@ -56,17 +57,21 @@ const TYPE_BY_CODE: readonly TokenType[] = [
   'Template', // 6
   'Boolean', // 7
   'Null', // 8
-  'PrivateIdentifier', // 9
+  'PrivateIdentifier', // 9   Espree private identifier → '#' stripped, escapes decoded
   'JSXIdentifier', // 10
-  'JSXText', // 11  JsxText      → entity-decoded + CRLF-folded value
-  'JSXText', // 12  JSX attribute strings and TS text → verbatim source
+  'JSXText', // 11  Espree JsxText → entity-decoded + CRLF-folded value
+  'JSXText', // 12  JSX attribute strings and TSESTree JSXText → verbatim source
+  'Identifier', // 13  TSESTree identifier → verbatim source
+  'PrivateIdentifier', // 14  TSESTree private identifier → '#' stripped, verbatim source
 ];
 
 // Value side-paths keyed by code (everything else is a verbatim slice).
 const CODE_IDENTIFIER = 0;
+const CODE_KEYWORD = 1;
 const CODE_REGEXP = 5;
 const CODE_PRIVATE_IDENTIFIER = 9;
 const CODE_JSX_TEXT = 11;
+const CODE_PRIVATE_IDENTIFIER_RAW = 14;
 
 const REGEX_LITERAL_RE = /^\/(.*)\/([a-z]*)$/su;
 
@@ -104,10 +109,19 @@ export function buildToken(
   let regex: { pattern: string; flags: string } | undefined;
   switch (code) {
     case CODE_PRIVATE_IDENTIFIER:
-      value = raw.slice(1); // strip leading '#': espree's value excludes it
+      // Espree strips leading '#' and decodes unicode escapes (`#f\u006fo` → `foo`).
+      value = raw.slice(1);
+      if (value.includes('\\')) value = decodeIdentEscapes(value);
+      break;
+    case CODE_PRIVATE_IDENTIFIER_RAW:
+      // TSESTree strips leading '#' and keeps raw source spelling (`#f\u006fo` → `f\u006fo`).
+      value = raw.slice(1);
       break;
     case CODE_IDENTIFIER:
-      // espree decodes unicode escapes in identifier values (`abc` → `abc`).
+    case CODE_KEYWORD:
+      // Espree decodes unicode escapes in identifier values and in escaped
+      // `static`/`let`/`yield` keywords (`st\u0061tic` → `static`). Valid
+      // TSESTree keywords never contain escapes.
       if (raw.includes('\\')) value = decodeIdentEscapes(raw);
       break;
     case CODE_JSX_TEXT:
@@ -118,7 +132,7 @@ export function buildToken(
       regex = m ? { pattern: m[1], flags: m[2] } : { pattern: '', flags: '' };
       break;
     }
-    // default (incl. raw JSXText=12): value is the verbatim slice.
+    // default (incl. raw JSXText=12 and TSESTree Identifier=13): value is the verbatim slice.
   }
 
   const tok: Token = {

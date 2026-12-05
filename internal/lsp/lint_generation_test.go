@@ -184,6 +184,56 @@ func TestLSPSourceOnlyFallbackDoesNotAdmitPluginTypeServices(t *testing.T) {
 	}
 }
 
+func TestLSPSourceOnlyFallbackDoesNotAdmitNativeTypeServices(t *testing.T) {
+	directory, file, raw, fsys := programOver(t, "export const value = 1;\n")
+	sourceFile := sourceFileForPath(raw, file, fsys)
+	for _, tc := range []struct {
+		name             string
+		hasTypeInfo      bool
+		wantTypeServices bool
+		wantChecker      bool
+	}{
+		{name: "typed project", hasTypeInfo: true, wantTypeServices: true, wantChecker: true},
+		{name: "source-only fallback", hasTypeInfo: false, wantTypeServices: false, wantChecker: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ran bool
+			var gotTypeServices, gotChecker bool
+			generation := newLintGeneration(
+				raw,
+				sourceFile,
+				lspConfigTarget(file, directory, fsys),
+				directory,
+				tc.hasTypeInfo,
+				[]rule.ConfiguredRule{{
+					Name:        "probe/type-services",
+					Environment: &rule.RuleEnvironment{TypeServicesEnabled: true},
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						ran = true
+						gotTypeServices = ctx.TypeServicesEnabled
+						gotChecker = ctx.TypeChecker != nil
+						return nil
+					},
+				}},
+				nil,
+				nil,
+			)
+			_, err := linter.RunPipeline(t.Context(), linter.NewLintRequest(linter.GenerationProviderFunc(func(context.Context, linter.SourceSnapshot) (linter.Generation, linter.ReleaseFunc, error) {
+				return generation, nil, nil
+			}), linter.ObservationPolicy{}, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ran {
+				t.Fatal("probe rule did not run")
+			}
+			if gotTypeServices != tc.wantTypeServices || gotChecker != tc.wantChecker {
+				t.Fatalf("got (TypeServicesEnabled=%v, TypeChecker=%v), want (%v, %v)", gotTypeServices, gotChecker, tc.wantTypeServices, tc.wantChecker)
+			}
+		})
+	}
+}
+
 func runLSPGenerationForTest(
 	ctx context.Context,
 	generation linter.Generation,

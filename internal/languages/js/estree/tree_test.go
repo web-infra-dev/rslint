@@ -717,6 +717,151 @@ func TestWithTreeLiteralsTemplatesSparseAndUndefined(t *testing.T) {
 	}
 }
 
+func TestWithTreeTSESTreeJS(t *testing.T) {
+	var builder Builder
+	importKindField, ok := FieldIDByName("importKind")
+	if !ok {
+		t.Fatal("missing importKind field ID")
+	}
+	optionalField, ok := FieldIDByName("optional")
+	if !ok {
+		t.Fatal("missing optional field ID")
+	}
+	decoratorsField, ok := FieldIDByName("decorators")
+	if !ok {
+		t.Fatal("missing decorators field ID")
+	}
+	implementsField, ok := FieldIDByName("implements")
+	if !ok {
+		t.Fatal("missing implements field ID")
+	}
+	sourceTypeField, ok := FieldIDByName("sourceType")
+	if !ok {
+		t.Fatal("missing sourceType field ID")
+	}
+	valueField, ok := FieldIDByName("value")
+	if !ok {
+		t.Fatal("missing value field ID")
+	}
+
+	jsSrc := source("/typed.js", "import 'node:path';\nconst f = (x) => x;\nclass C {}\nconst s = `a\r\nb`;\n")
+	for _, tsESTree := range []bool{false, true} {
+		if err := builder.WithTree(jsSrc, TreeOptions{SourceType: "module", TSESTree: tsESTree}, func(tree *Tree) {
+			var sawImport, sawIdent, sawClass, sawTpl bool
+			var walk func(NodeID)
+			walk = func(id NodeID) {
+				switch tree.Type(id) {
+				case typeImportDeclaration:
+					sawImport = true
+					v := tree.Field(id, importKindField)
+					if tsESTree {
+						if v.Kind != ValueString || v.Str != "value" {
+							t.Fatalf("TSESTree JS ImportDeclaration.importKind = %+v, want \"value\"", v)
+						}
+					} else if v.Kind != ValueUndefined {
+						t.Fatalf("Espree JS ImportDeclaration.importKind = %+v, want undefined", v)
+					}
+				case typeIdentifier:
+					sawIdent = true
+					v := tree.Field(id, optionalField)
+					if tsESTree {
+						if v.Kind != ValueBool || v.Bool {
+							t.Fatalf("TSESTree JS Identifier.optional = %+v, want false", v)
+						}
+					} else if v.Kind != ValueUndefined {
+						t.Fatalf("Espree JS Identifier.optional = %+v, want undefined", v)
+					}
+				case typeClassDeclaration:
+					sawClass = true
+					dec := tree.Field(id, decoratorsField)
+					impl := tree.Field(id, implementsField)
+					if tsESTree {
+						if dec.Kind != ValueList || impl.Kind != ValueList {
+							t.Fatalf("TSESTree JS ClassDeclaration decorators/implements = (%+v, %+v), want lists", dec, impl)
+						}
+					} else if dec.Kind != ValueUndefined || impl.Kind != ValueUndefined {
+						t.Fatalf("Espree JS ClassDeclaration decorators/implements = (%+v, %+v), want undefined", dec, impl)
+					}
+				case typeTemplateElement:
+					sawTpl = true
+					_, _, raw, ok := tree.TemplateValue(id)
+					if !ok {
+						t.Fatal("TemplateValue returned ok=false")
+					}
+					want := "a\nb"
+					if tsESTree {
+						want = "a\r\nb"
+					}
+					if raw != want {
+						t.Fatalf("TSESTree=%v TemplateElement.value.raw = %q, want %q", tsESTree, raw, want)
+					}
+				}
+				tree.ForEachChild(id, func(child NodeID) bool {
+					walk(child)
+					return false
+				})
+			}
+			walk(tree.Root())
+			if !sawImport || !sawIdent || !sawClass || !sawTpl {
+				t.Fatalf("TSESTree=%v missing expected nodes: import=%v ident=%v class=%v tpl=%v", tsESTree, sawImport, sawIdent, sawClass, sawTpl)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	jsxSrc := source("/typed.jsx", "const el = <p>a&amp;b\r\nc</p>;")
+	for _, tc := range []struct {
+		tsESTree bool
+		wantText string
+	}{
+		{false, "a&b\nc"},
+		{true, "a&b\r\nc"},
+	} {
+		if err := builder.WithTree(jsxSrc, TreeOptions{SourceType: "module", TSESTree: tc.tsESTree}, func(tree *Tree) {
+			found := false
+			var walk func(NodeID)
+			walk = func(id NodeID) {
+				if tree.Type(id) == typeJSXText {
+					found = true
+					v := tree.Field(id, valueField)
+					if v.Kind != ValueString || v.Str != tc.wantText {
+						t.Fatalf("TSESTree=%v JSXText.value = %+v, want %q", tc.tsESTree, v, tc.wantText)
+					}
+				}
+				tree.ForEachChild(id, func(child NodeID) bool {
+					walk(child)
+					return false
+				})
+			}
+			walk(tree.Root())
+			if !found {
+				t.Fatalf("TSESTree=%v missing JSXText node", tc.tsESTree)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cjsSrc := source("/common.cjs", "module.exports = 1;")
+	for _, tc := range []struct {
+		tsESTree       bool
+		wantSourceType string
+	}{
+		{false, "commonjs"},
+		{true, "script"},
+	} {
+		if err := builder.WithTree(cjsSrc, TreeOptions{SourceType: "commonjs", TSESTree: tc.tsESTree}, func(tree *Tree) {
+			v := tree.Field(tree.Root(), sourceTypeField)
+			if v.Kind != ValueString || v.Str != tc.wantSourceType {
+				t.Fatalf("TSESTree=%v Program.sourceType = %+v, want %q", tc.tsESTree, v, tc.wantSourceType)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestTriggerKindsSoundness(t *testing.T) {
 	corpus := map[string]string{
 		"/js.js": `

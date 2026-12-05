@@ -59,9 +59,10 @@ func ConfiguredRules(
 		}
 		if environment == nil {
 			environment = &rule.RuleEnvironment{
-				Settings:        CloneSettings(mergedConfig.Settings),
-				LanguageOptions: ExtractLanguageOptions(mergedConfig.LanguageOptions),
-				Globals:         ExtractGlobals(mergedConfig.LanguageOptions),
+				Settings:            CloneSettings(mergedConfig.Settings),
+				LanguageOptions:     ExtractLanguageOptions(mergedConfig.LanguageOptions),
+				Globals:             ExtractGlobals(mergedConfig.LanguageOptions),
+				TypeServicesEnabled: PluginTypeServicesEnabled(mergedConfig),
 			}
 		}
 		ruleConfigCopy := ruleConfig

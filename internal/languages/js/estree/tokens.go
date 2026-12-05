@@ -203,16 +203,16 @@ func (p *estreeProjector) coverForNode(node *ast.Node, jsxName bool) (tokenCover
 		cover.typeCode = tokenPunctuator
 	case ast.KindIdentifier:
 		start = p.tokenStart(node)
-		cover.typeCode = tokenIdentifier
+		cover.typeCode = identTokenCode(!p.isJS)
 		if jsxName {
 			cover.typeCode = tokenJSXIdentifier
 			if !p.isJS && node.Parent != nil && node.Parent.Kind == ast.KindJsxNamespacedName {
-				cover.typeCode = tokenIdentifier
+				cover.typeCode = tokenIdentifierRaw
 			}
 		}
 	case ast.KindPrivateIdentifier:
 		start = p.tokenStart(node)
-		cover.typeCode = tokenPrivateIdentifier
+		cover.typeCode = privateIdentTokenCode(!p.isJS)
 	case ast.KindStringLiteral:
 		start = p.tokenStart(node)
 		cover.typeCode = tokenString
@@ -266,14 +266,30 @@ const (
 	tokenJSXIdentifier
 	tokenJSXText
 	tokenJSXTextRaw
+	tokenIdentifierRaw
+	tokenPrivateIdentifierRaw
 )
+
+func identTokenCode(isTypeScript bool) uint8 {
+	if isTypeScript {
+		return tokenIdentifierRaw
+	}
+	return tokenIdentifier
+}
+
+func privateIdentTokenCode(isTypeScript bool) uint8 {
+	if isTypeScript {
+		return tokenPrivateIdentifierRaw
+	}
+	return tokenPrivateIdentifier
+}
 
 func classifyTokenKind(kind ast.Kind, isTypeScript bool) uint8 {
 	switch kind {
 	case ast.KindIdentifier, ast.KindAwaitKeyword:
-		return tokenIdentifier
+		return identTokenCode(isTypeScript)
 	case ast.KindPrivateIdentifier:
-		return tokenPrivateIdentifier
+		return privateIdentTokenCode(isTypeScript)
 	case ast.KindStringLiteral:
 		return tokenString
 	case ast.KindNumericLiteral, ast.KindBigIntLiteral:
@@ -287,6 +303,9 @@ func classifyTokenKind(kind ast.Kind, isTypeScript bool) uint8 {
 	case ast.KindNullKeyword:
 		return tokenNull
 	case ast.KindJsxText, ast.KindJsxTextAllWhiteSpaces:
+		if isTypeScript {
+			return tokenJSXTextRaw
+		}
 		return tokenJSXText
 	case ast.KindEnumKeyword:
 		if isTypeScript {
@@ -295,7 +314,7 @@ func classifyTokenKind(kind ast.Kind, isTypeScript bool) uint8 {
 		return tokenIdentifier
 	}
 	if isContextualKeyword(kind) {
-		return tokenIdentifier
+		return identTokenCode(isTypeScript)
 	}
 	if isFutureReservedKeyword(kind) {
 		if isTypeScript {
