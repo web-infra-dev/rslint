@@ -655,6 +655,10 @@ func assertionIsGlobalSymbolCall(ctx rule.RuleContext, expression *ast.Node) boo
 
 func assertionIsValidUniqueSymbolDeclaration(node *ast.Node) bool {
 	semanticNode := assertionWalkUpParentheses(node)
+	for semanticNode.Parent != nil &&
+		(ast.IsParenthesizedExpression(semanticNode.Parent) || ast.IsAssertionExpression(semanticNode.Parent)) {
+		semanticNode = semanticNode.Parent
+	}
 	parent := semanticNode.Parent
 	if parent == nil {
 		return false
@@ -677,12 +681,15 @@ func assertionIsValidUniqueSymbolDeclaration(node *ast.Node) bool {
 }
 
 type assertionFlowContext struct {
-	isCondition bool
-	returnFn    *ast.Node
-	returnStmt  *ast.Node
-	returnExpr  *ast.Node
-	negated     bool
-	compound    bool
+	isStatementCondition bool
+	isBooleanCondition   bool
+	producesBoolean      bool
+	returnFn             *ast.Node
+	returnStmt           *ast.Node
+	returnExpr           *ast.Node
+	negated              bool
+	compound             bool
+	insideComparison     bool
 }
 
 func assertionIsBooleanLikeCastType(castType *checker.Type) bool {
@@ -817,23 +824,31 @@ func assertionExpressionCanNarrowInCondition(typeChecker *checker.Checker, expre
 func assertionConditionFlowContext(typeChecker *checker.Checker, node *ast.Node) assertionFlowContext {
 	negated := false
 	compound := false
+	producesBoolean := false
+	insideComparison := false
 	for current := assertionWalkUpParentheses(node); current != nil && current.Parent != nil; {
 		parent := current.Parent
 		switch parent.Kind {
-		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression:
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression,
+			ast.KindAsExpression, ast.KindTypeAssertionExpression:
+			current = parent
+		case ast.KindTypeOfExpression:
+			compound = true
+			insideComparison = true
 			current = parent
 		case ast.KindPrefixUnaryExpression:
 			if parent.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken {
 				return assertionFlowContext{}
 			}
 			negated = !negated
+			producesBoolean = true
 			current = parent
 		case ast.KindBinaryExpression:
 			binary := parent.AsBinaryExpression()
 			switch binary.OperatorToken.Kind {
 			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
 				if binary.Left == current {
-					return assertionFlowContext{isCondition: true}
+					return assertionFlowContext{isBooleanCondition: true, producesBoolean: producesBoolean}
 				}
 				compound = true
 				current = parent
@@ -849,33 +864,55 @@ func assertionConditionFlowContext(typeChecker *checker.Checker, node *ast.Node)
 				if binary.Right == current {
 					other = ast.SkipParentheses(binary.Left)
 				}
-				if !ast.IsBooleanLiteral(other) {
+				producesBoolean = true
+				if ast.IsBooleanLiteral(other) {
+					// Matches flow.narrowTypeByBooleanComparison: `=== false` or `!== true` flips polarity.
+					isNotEq := binary.OperatorToken.Kind == ast.KindExclamationEqualsToken ||
+						binary.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken
+					if (other.Kind == ast.KindFalseKeyword) != isNotEq {
+						negated = !negated
+					}
+				} else {
+					// Equality/inequality against a non-boolean value (e.g. `!== undefined`,
+					// `=== 'a'`) still narrows optional chains, discriminants, and references
+					// when the comparison sits in a flow condition or predicate return.
+					compound = true
+					insideComparison = true
+				}
+				current = parent
+			case ast.KindInstanceOfKeyword:
+				if binary.Left != current {
 					return assertionFlowContext{}
 				}
-				// Matches flow.narrowTypeByBooleanComparison: `=== false` or `!== true` flips polarity.
-				isNotEq := binary.OperatorToken.Kind == ast.KindExclamationEqualsToken ||
-					binary.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken
-				if (other.Kind == ast.KindFalseKeyword) != isNotEq {
-					negated = !negated
+				producesBoolean = true
+				compound = true
+				insideComparison = true
+				current = parent
+			case ast.KindInKeyword:
+				if binary.Right != current {
+					return assertionFlowContext{}
 				}
+				producesBoolean = true
+				compound = true
+				insideComparison = true
 				current = parent
 			default:
 				return assertionFlowContext{}
 			}
 		case ast.KindConditionalExpression:
 			if parent.AsConditionalExpression().Condition == current {
-				return assertionFlowContext{isCondition: true}
+				return assertionFlowContext{isBooleanCondition: true, producesBoolean: producesBoolean}
 			}
 			compound = true
 			current = parent
 		case ast.KindIfStatement, ast.KindWhileStatement, ast.KindDoStatement, ast.KindCaseClause:
 			if parent.Expression() == current {
-				return assertionFlowContext{isCondition: true}
+				return assertionFlowContext{isStatementCondition: true}
 			}
 			return assertionFlowContext{}
 		case ast.KindForStatement:
 			if parent.AsForStatement().Condition == current {
-				return assertionFlowContext{isCondition: true}
+				return assertionFlowContext{isStatementCondition: true}
 			}
 			return assertionFlowContext{}
 		case ast.KindCallExpression:
@@ -890,22 +927,23 @@ func assertionConditionFlowContext(typeChecker *checker.Checker, node *ast.Node)
 			paramIndex := int(predicate.ParameterIndex())
 			args := parent.Arguments()
 			if paramIndex >= 0 && paramIndex < len(args) && args[paramIndex] == current {
-				return assertionFlowContext{isCondition: true}
+				return assertionFlowContext{isStatementCondition: true}
 			}
 			return assertionFlowContext{}
 		case ast.KindVariableDeclaration:
 			if parent.Initializer() == current && parent.Type() == nil &&
 				ast.IsVariableDeclarationList(parent.Parent) && parent.Parent.Flags&ast.NodeFlagsConst != 0 {
-				return assertionFlowContext{isCondition: true}
+				return assertionFlowContext{isBooleanCondition: true, producesBoolean: producesBoolean}
 			}
 			return assertionFlowContext{}
 		case ast.KindArrowFunction:
 			if parent.Body() == current {
 				return assertionFlowContext{
-					returnFn:   parent,
-					returnExpr: current,
-					negated:    negated,
-					compound:   compound,
+					returnFn:         parent,
+					returnExpr:       current,
+					negated:          negated,
+					compound:         compound,
+					insideComparison: insideComparison,
 				}
 			}
 			return assertionFlowContext{}
@@ -929,11 +967,12 @@ func assertionConditionFlowContext(typeChecker *checker.Checker, node *ast.Node)
 				return assertionFlowContext{}
 			}
 			return assertionFlowContext{
-				returnFn:   fn,
-				returnStmt: parent,
-				returnExpr: current,
-				negated:    negated,
-				compound:   compound,
+				returnFn:         fn,
+				returnStmt:       parent,
+				returnExpr:       current,
+				negated:          negated,
+				compound:         compound,
+				insideComparison: insideComparison,
 			}
 		default:
 			return assertionFlowContext{}
@@ -996,6 +1035,9 @@ func assertionReturnExpressionRefinesParameter(typeChecker *checker.Checker, flo
 				checker.Checker_getFlowTypeOfReferenceEx(typeChecker, param.Name(), initType, initType, fn, falseCondition) != initType {
 				return true
 			}
+			if flowCtx.insideComparison && assertionExpressionCanNarrowInCondition(typeChecker, unwrapped, 0) {
+				return true
+			}
 			continue
 		}
 		trueType := checker.Checker_getFlowTypeOfReferenceEx(typeChecker, param.Name(), initType, initType, fn, trueCondition)
@@ -1018,6 +1060,9 @@ func assertionIsStatementFlowCall(typeChecker *checker.Checker, node, expression
 		return false
 	}
 	parent := node.Parent
+	for parent != nil && ast.IsAssertionExpression(parent) {
+		parent = parent.Parent
+	}
 	if parent == nil {
 		return false
 	}
@@ -1054,14 +1099,14 @@ func assertionCanAffectControlFlow(typeChecker *checker.Checker, node, expressio
 	if assertionIsStatementFlowCall(typeChecker, node, expression) {
 		return true
 	}
-	if !assertionIsBooleanLikeCastType(castType) {
-		return false
-	}
 	flowCtx := assertionConditionFlowContext(typeChecker, node)
 	if flowCtx.returnFn != nil {
 		return assertionReturnExpressionRefinesParameter(typeChecker, flowCtx, expression)
 	}
-	if flowCtx.isCondition {
+	if flowCtx.isStatementCondition {
+		return assertionExpressionCanNarrowInCondition(typeChecker, expression, 0)
+	}
+	if flowCtx.isBooleanCondition && (flowCtx.producesBoolean || assertionIsBooleanLikeCastType(castType)) {
 		return assertionExpressionCanNarrowInCondition(typeChecker, expression, 0)
 	}
 	return false

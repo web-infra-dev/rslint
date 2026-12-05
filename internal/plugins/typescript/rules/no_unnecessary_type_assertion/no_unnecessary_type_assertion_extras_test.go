@@ -834,6 +834,44 @@ function choices(enabled: boolean) {
   flags.add(true);
   return flags;
 }
+type Check = {
+  (value: string): boolean;
+  <T>(value: string, defaultValue: T): T;
+};
+function register(check: Check | undefined) {
+  if ((check?.('ready') as boolean | undefined) !== undefined) {
+    const available = new Set([check]);
+    available.add(undefined);
+    return available;
+  }
+}
+function hasCheck(check: Check | undefined) {
+  return (check?.('ready') as boolean | undefined) !== undefined;
+}
+type Job = { code: 0; deferred: true } | { code: 1; started: true };
+declare function statusCode(id: number): number;
+declare function statusCode<T>(key: string): T;
+declare function assertOk(value: unknown): asserts value;
+function enqueue(job: Job) {
+  assertOk((job.code && statusCode(0)) as number);
+  const jobs = [job];
+  jobs.push({ code: 0, deferred: true });
+  return jobs;
+}
+function checkOperators(value: Error | string, obj: { a: number } | { b: number }) {
+  if (typeof (value as Error | string) === 'string') {
+    const arr = [value];
+    arr.push(new Error());
+  }
+  if ((value as Error | string) instanceof Error) {
+    const arr = [value];
+    arr.push('ok');
+  }
+  if ('a' in (obj as { a: number } | { b: number })) {
+    const arr = [obj];
+    arr.push({ b: 1 });
+  }
+}
 `},
 			{Code: `
 declare function f<T>(fn: (x: T) => string): T;
@@ -1410,6 +1448,41 @@ export function maybeMode() {
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+					{MessageId: "unnecessaryAssertion"},
+				},
+			},
+			{
+				Code: `
+declare function isText(value: unknown): value is string;
+declare function isText<T>(value: unknown, fallback: T): T;
+export function keep(value: unknown) {
+  return (isText(value) as boolean) as boolean;
+}
+const key = (Symbol() as symbol) as symbol;
+declare function fail(): never;
+function stopFlow(value: string | number) {
+  if (typeof value === 'string') fail() as never as never;
+  const values = [value];
+  values.push('a');
+}
+`,
+				Output: []string{`
+declare function isText(value: unknown): value is string;
+declare function isText<T>(value: unknown, fallback: T): T;
+export function keep(value: unknown) {
+  return (isText(value) as boolean);
+}
+const key = (Symbol() as symbol);
+declare function fail(): never;
+function stopFlow(value: string | number) {
+  if (typeof value === 'string') fail() as never;
+  const values = [value];
+  values.push('a');
+}
+`},
+				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
 					{MessageId: "unnecessaryAssertion"},
