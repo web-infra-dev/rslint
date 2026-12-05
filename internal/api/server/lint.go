@@ -38,9 +38,17 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		if err != nil {
 			return nil, fmt.Errorf("error getting current directory: %w", err)
 		}
-		currentDirectory = cwd
+		currentDirectory = tspath.NormalizePath(cwd)
+	} else {
+		currentDirectory = tspath.NormalizePath(currentDirectory)
+		if !tspath.PathIsAbsolute(currentDirectory) {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return nil, fmt.Errorf("error getting current directory: %w", err)
+			}
+			currentDirectory = tspath.ResolvePath(tspath.NormalizePath(cwd), currentDirectory)
+		}
 	}
-	currentDirectory = tspath.NormalizePath(currentDirectory)
 
 	// Create filesystem
 	fs := utils.NewCachedDiskFS()

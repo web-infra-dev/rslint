@@ -905,7 +905,7 @@ describe('context.report({ loc }) shape tolerance', () => {
     const result = lintFile(
       {
         filePath: 'cli.cjs',
-        text: '#!/usr/bin/env node\n// note\nmodule.exports = require("fs");\n',
+        text: '#!/usr/bin/env node */\r\n// note\r\nmodule.exports = require("fs");\r\n',
         languageOptions: { sourceType: 'commonjs' },
         rules: { 'stub/probe': { options: [] } },
         collectFixes: false,
@@ -916,8 +916,8 @@ describe('context.report({ loc }) shape tolerance', () => {
     expect(result.parseError).toBeUndefined();
     expect(result.ruleErrors).toBeUndefined();
     expect(observed.comments).toEqual([
-      { type: 'Shebang', value: '/usr/bin/env node', range: [0, 19] },
-      { type: 'Line', value: ' note', range: [20, 27] },
+      { type: 'Shebang', value: '/usr/bin/env node */', range: [0, 22] },
+      { type: 'Line', value: ' note', range: [24, 31] },
     ]);
     // Matches ESLint v10: CommonJS defaults seed globalScope without mutating ctx.languageOptions.globals.
     expect(observed.langGlobals).toBeUndefined();

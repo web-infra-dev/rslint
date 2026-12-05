@@ -402,5 +402,23 @@ describe('edition-aware ECMAScript global data', () => {
         (reference) => reference.identifier?.name === 'require',
       ),
     ).toBe(true);
+
+    // Module and script sourceTypes must NOT receive CommonJS default globals.
+    for (const nonCjs of ['module', 'script'] as const) {
+      const nonCjsAst = projectSyntax(
+        'mod.js',
+        'exports; global; module; require;',
+        nonCjs,
+      ).ast;
+      const nonCjsSm = makeScopeManagerFactory(nonCjsAst, {
+        filePath: 'mod.js',
+        sourceType: nonCjs,
+        ecmaVersion: 2025,
+      })() as ProbeScopeManager;
+      seedEcmaGlobals(nonCjsSm, 2025, nonCjs);
+      for (const name of ['exports', 'global', 'module', 'require']) {
+        expect(nonCjsSm.globalScope.set.has(name)).toBe(false);
+      }
+    }
   });
 });

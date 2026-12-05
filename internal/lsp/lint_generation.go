@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 
 	"github.com/web-infra-dev/rslint/internal/config"
@@ -253,7 +254,7 @@ func newLintGeneration(
 			Programs:         []*lintprogram.Program{sourceProgram},
 			TargetsByProgram: [][]string{{sourcePath}},
 			SingleThreaded:   true,
-			Cwd:              processCwd,
+			Cwd:              tspath.NormalizePath(processCwd),
 			RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return servedRules
 			},
@@ -286,7 +287,7 @@ func pluginFileConfigForLintSnapshot(snapshot documentLintSnapshot) *linter.Esli
 
 func emptyLintGeneration(processCwd string) linter.Generation {
 	return linter.Generation{Native: linter.NativeGeneration{
-		Cwd:            processCwd,
+		Cwd:            tspath.NormalizePath(processCwd),
 		SingleThreaded: true,
 	}}
 }
