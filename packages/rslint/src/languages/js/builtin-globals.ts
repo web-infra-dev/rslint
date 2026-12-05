@@ -83,3 +83,18 @@ export const ECMASCRIPT_GLOBALS: readonly (readonly [string, number])[] = [
   ['SuppressedError', 2026],
   ['Temporal', 2026],
 ] as const;
+
+/**
+ * CommonJS language globals seeded for `sourceType: 'commonjs'` files
+ * (matching ESLint v10 and Go's `internal/rule/language_defaults.go`).
+ * Checked for drift by `builtin-globals.test.ts`.
+ */
+export const COMMONJS_GLOBALS: readonly (readonly [
+  string,
+  'readonly' | 'writable',
+])[] = [
+  ['exports', 'writable'],
+  ['global', 'readonly'],
+  ['module', 'readonly'],
+  ['require', 'readonly'],
+] as const;

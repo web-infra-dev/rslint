@@ -136,7 +136,7 @@ export interface DecodedFrame {
   tokenStarts: Uint32Array;
   tokenEnds: Uint32Array;
   comments: Array<{
-    type: 'Line' | 'Block';
+    type: 'Line' | 'Block' | 'Shebang';
     value: string;
     start: number;
     end: number;
@@ -449,9 +449,14 @@ export function decodeFrame(
       kind = u32(base),
       start = u32(base + 4),
       end = u32(base + 8);
+    const type = kind === 1 ? 'Block' : kind === 2 ? 'Shebang' : 'Line';
+    const valueEnd =
+      kind === 1 && end - start >= 4 && text.endsWith('*/', end)
+        ? end - 2
+        : end;
     comments.push({
-      type: kind ? 'Block' : 'Line',
-      value: text.slice(start + 2, kind ? end - 2 : end),
+      type,
+      value: text.slice(start + 2, valueEnd),
       start,
       end,
     });
@@ -462,7 +467,7 @@ export function decodeFrame(
     nodes,
     text,
     utf16ToByte,
-    hasBOM: flags === 1,
+    hasBOM: (flags & 1) !== 0,
     lineStarts,
     tokenTypes,
     tokenStarts,

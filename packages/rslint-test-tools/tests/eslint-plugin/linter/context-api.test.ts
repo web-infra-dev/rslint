@@ -842,4 +842,90 @@ describe('context.report({ loc }) shape tolerance', () => {
     // drain must NOT return the same items again.
     expect(probe.drainTwice).toHaveLength(0);
   });
+
+  test('RuleContext.cwd honors Go-provided cwd and falls back to process.cwd()', () => {
+    const seen: string[] = [];
+    const loaded = loadWithRule((ctx) => {
+      seen.push(ctx.cwd);
+      return {};
+    });
+    lintFile(
+      {
+        filePath: '/repo/sub/a.js',
+        cwd: '/repo/sub',
+        text: 'const a = 1;\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    lintFile(
+      {
+        filePath: '/repo/sub/b.js',
+        text: 'const b = 2;\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(seen).toEqual(['/repo/sub', process.cwd()]);
+  });
+
+  test('Go-projected Shebang frame comment and CommonJS default globals surface cleanly', () => {
+    const observed: {
+      comments?: Array<{
+        type: string;
+        value: string;
+        range: [number, number];
+      }>;
+      langGlobals?: unknown;
+      cjsVars?: Record<string, boolean | undefined>;
+    } = {};
+    const loaded = loadWithRule((ctx) => ({
+      Program(node: unknown) {
+        observed.comments = ctx.sourceCode.getAllComments().map((c) => ({
+          type: c.type,
+          value: c.value,
+          range: c.range,
+        }));
+        observed.langGlobals = ctx.languageOptions.globals;
+        const gs = ctx.sourceCode.getScope(node as never) as unknown as {
+          set: Map<string, { writeable?: boolean }>;
+        };
+        observed.cjsVars = {
+          exports: gs.set.get('exports')?.writeable,
+          global: gs.set.get('global')?.writeable,
+          module: gs.set.get('module')?.writeable,
+          require: gs.set.get('require')?.writeable,
+        };
+      },
+    }));
+    const result = lintFile(
+      {
+        filePath: 'cli.cjs',
+        text: '#!/usr/bin/env node\n// note\nmodule.exports = require("fs");\n',
+        languageOptions: { sourceType: 'commonjs' },
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(result.parseError).toBeUndefined();
+    expect(result.ruleErrors).toBeUndefined();
+    expect(observed.comments).toEqual([
+      { type: 'Shebang', value: '/usr/bin/env node', range: [0, 19] },
+      { type: 'Line', value: ' note', range: [20, 27] },
+    ]);
+    // Matches ESLint v10: CommonJS defaults seed globalScope without mutating ctx.languageOptions.globals.
+    expect(observed.langGlobals).toBeUndefined();
+    expect(observed.cjsVars).toEqual({
+      exports: true,
+      global: false,
+      module: false,
+      require: false,
+    });
+  });
 });

@@ -102,6 +102,8 @@ export interface RuleConfig {
 /** Per-file task carrying final syntax from the Go Program. */
 export interface LintFileRequest {
   filePath: string;
+  /** Working directory from Go (`NativeGeneration.Cwd`) exposed as `context.cwd`. */
+  cwd?: string;
   typeServices?: PluginFileTypeServices;
   /** Pre-resolved JSX scope options projected by Go (`EslintPluginJSXScope`). */
   jsxScope?: {
@@ -334,7 +336,11 @@ function lintFileBody(
     // This mirrors ESLint flat-config's behavior — without step 1,
     // rules built on `ReferenceTracker.iterateGlobalReferences` see
     // an empty global scope and silently never fire.
-    seedEcmaGlobals(sm, languageOptions?.ecmaVersion);
+    seedEcmaGlobals(
+      sm,
+      languageOptions?.ecmaVersion,
+      languageOptions?.sourceType,
+    );
     seedGlobals(sm, globals);
     return sm;
   };
@@ -445,6 +451,7 @@ function lintFileBody(
     const ctx = createRuleContext({
       ruleName,
       filePath: req.filePath,
+      cwd: req.cwd,
       userOptions: cfg.options ?? [],
       schema: ruleAny.meta?.schema as never,
       defaultOptions: ruleAny.meta?.defaultOptions,

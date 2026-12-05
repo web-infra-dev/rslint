@@ -96,6 +96,22 @@ func TestSchemaMatchesNodeDecoder(t *testing.T) {
 }
 
 func TestSupportedSyntaxAndFrameOwnership(t *testing.T) {
+	t.Run("shebang trivia is projected as comment kind 2 with UTF-16 range", func(t *testing.T) {
+		file := source("/cli.js", "#!/usr/bin/env node 😀\n// trailing\nconst x = 1;\n")
+		var offsets utf16Offsets
+		offsets.reset(context.Background(), file.Text())
+		_, comments := scanTokensAndCommentsInto(context.Background(), scanner.NewScanner(), file, false, offsets, nil, nil, nil, maxWireFrameSize)
+		if len(comments) != 2 {
+			t.Fatalf("comments = %#v, want 2 (shebang + line)", comments)
+		}
+		// "#!/usr/bin/env node 😀" is 20 ASCII code units + 2 UTF-16 surrogate code units = 22.
+		if comments[0] != (projectedComment{kind: 2, start: 0, end: 22}) {
+			t.Fatalf("shebang comment = %+v, want {kind:2 start:0 end:22}", comments[0])
+		}
+		if comments[1].kind != 0 || comments[1].start != 23 {
+			t.Fatalf("trailing comment = %+v, want kind=0 start=23", comments[1])
+		}
+	})
 	t.Run("token covers preserve source order and repeated positions", func(t *testing.T) {
 		file := source("/covers.ts", "first; second;")
 		covers := []tokenCover{

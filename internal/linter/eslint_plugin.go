@@ -58,6 +58,7 @@ type EslintPluginLintFile struct {
 type EslintPluginLintRequest struct {
 	RetiredTypeServices []string                          `json:"retiredTypeServices,omitempty"`
 	Generation          string                            `json:"generation,omitempty"`
+	Cwd                 string                            `json:"cwd,omitempty"`
 	Files               []EslintPluginLintFile            `json:"files"`
 	Rules               map[string]EslintPluginRuleConfig `json:"rules"`
 	CollectFixes        bool                              `json:"collectFixes"`
@@ -197,6 +198,7 @@ type EslintPluginFileInput struct {
 	Frame               []byte
 	FrameError          string
 	ConfigKey           string
+	Cwd                 string
 	LanguageOptions     map[string]any
 	Settings            map[string]any
 	TypeServicesEnabled bool
@@ -1167,8 +1169,9 @@ func eslintPluginBatchKey(f EslintPluginFileInput) string {
 	sort.Slice(sig, func(i, j int) bool { return sig[i].Name < sig[j].Name })
 	b, err := json.Marshal(struct {
 		ConfigKey string    `json:"configKey"`
+		Cwd       string    `json:"cwd,omitempty"`
 		Rules     []sigRule `json:"rules"`
-	}{f.ConfigKey, sig})
+	}{f.ConfigKey, f.Cwd, sig})
 	if err != nil {
 		// A non-serializable option value would break
 		// the batch key. Fall back to a per-file key so the file lints in its own
@@ -1196,6 +1199,7 @@ func buildEslintPluginRequest(batch []EslintPluginFileInput, collectFixes bool, 
 		})
 	}
 	return EslintPluginLintRequest{
+		Cwd:             batch[0].Cwd,
 		Files:           wireFiles,
 		Rules:           rules,
 		CollectFixes:    collectFixes,
@@ -1406,7 +1410,9 @@ func rebuildEslintPluginFix(fix EslintPluginFix, source string, clamp func(int) 
 		var builder strings.Builder
 		for _, part := range fix.Parts {
 			if part.SourceRange != nil {
-				builder.WriteString(source[part.SourceRange[0]:part.SourceRange[1]])
+				partStart := clamp(part.SourceRange[0])
+				partEnd := max(partStart, clamp(part.SourceRange[1]))
+				builder.WriteString(source[partStart:partEnd])
 			} else {
 				builder.WriteString(part.Text)
 			}

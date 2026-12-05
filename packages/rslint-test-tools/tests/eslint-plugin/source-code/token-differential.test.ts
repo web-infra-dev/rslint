@@ -238,15 +238,13 @@ describe('systematic token and comment conformance', () => {
           range: [comment.start, comment.end],
         })),
       ).toEqual(
-        // The frame excludes shebang metadata; the SDK comparison below
-        // exercises SourceCode's synthesized Shebang entry.
-        expected
-          .comments!.filter((comment) => comment.type !== 'Hashbang')
-          .map((comment) => ({
-            type: comment.type,
-            value: comment.value,
-            range: comment.range,
-          })),
+        // Go projects shebang trivia directly with ESLint's `Shebang` comment
+        // type (Espree reports the same leading entry as `Hashbang`).
+        expected.comments!.map((comment) => ({
+          type: comment.type === 'Hashbang' ? 'Shebang' : comment.type,
+          value: comment.value,
+          range: comment.range,
+        })),
       );
     });
   }

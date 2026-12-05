@@ -1024,15 +1024,20 @@ func TestProgressivePluginPreservesJSXScope(t *testing.T) {
 				t.Fatal("expected progressive deferred plugin run")
 			}
 			var gotScope *EslintPluginJSXScope
+			var gotCwd string
 			outcome, err := presentation.run.Run(t.Context(), EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
 				if len(req.Files) != 1 {
 					return nil, fmt.Errorf("expected 1 file, got %d", len(req.Files))
 				}
 				gotScope = req.Files[0].JSXScope
+				gotCwd = req.Cwd
 				return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
 			}))
 			if err := errors.Join(err, outcome.DispatchError); err != nil {
 				t.Fatal(err)
+			}
+			if gotCwd != raw.GetCurrentDirectory() {
+				t.Fatalf("detached progressive plugin request Cwd = %q, want %q", gotCwd, raw.GetCurrentDirectory())
 			}
 			if gotScope == nil {
 				t.Fatal("detached progressive plugin request dropped JSXScope")
