@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/web-infra-dev/rslint/internal/suppressions"
 )
@@ -63,6 +64,35 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 		if !slices.Equal(args.Positional, wantPos) {
 			t.Fatalf("positional = %v, want %v", args.Positional, wantPos)
 		}
+
+		// `--` before `--help` / `--init` treats them as positional filenames.
+		for _, argv := range [][]string{
+			{"--", "--help"},
+			{"--", "--init"},
+		} {
+			gotArgs, gotHelp, gotCode := parseLintFlags(argv)
+			if gotCode != 0 || gotHelp || gotArgs.Init || !slices.Equal(gotArgs.Positional, argv[1:]) {
+				t.Fatalf("parseLintFlags(%v) = help:%t init:%t pos:%v code:%d", argv, gotHelp, gotArgs.Init, gotArgs.Positional, gotCode)
+			}
+		}
+
+		// Trailing `--` with no positionals and negated suppression flags after positionals.
+		gotArgs, _, gotCode := parseLintFlags([]string{
+			"a.js", "--no-suppress-all", "--no-prune-suppressions=false", "--",
+		})
+		if gotCode != 0 || !slices.Equal(gotArgs.Positional, []string{"a.js"}) || gotArgs.Suppressions.Mode != suppressions.Prune {
+			t.Fatalf("unexpected trailing/negated result: args=%+v code=%d", gotArgs, gotCode)
+		}
+
+		// Repeated --config uses last value.
+		repArgs, _, repCode := parseLintFlags([]string{"--config", "a.mjs", "-c", "b.mjs"})
+		if repCode != 0 || repArgs.ConfigPath != "b.mjs" {
+			t.Fatalf("repeated --config = %q code=%d, want b.mjs/0", repArgs.ConfigPath, repCode)
+		}
+		repEmptyThenValid, _, repEmptyCode := parseLintFlags([]string{"--config=", "--config", "b.mjs"})
+		if repEmptyCode != 0 || repEmptyThenValid.ConfigPath != "b.mjs" {
+			t.Fatalf("--config= then --config b.mjs = %q code=%d, want b.mjs/0", repEmptyThenValid.ConfigPath, repEmptyCode)
+		}
 	})
 
 	t.Run("optional --timing value respects positionals and terminator", func(t *testing.T) {
@@ -92,10 +122,18 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 		for _, argv := range [][]string{
 			{"a.js", "--format"},
 			{"--format", "--fix", "a.js"},
+			{"--format", "--unknown"},
+			{"--unknown", "--format"},
 			{"--format", "-c", "a.js"},
 			{"--rule", "-quiet", "a.js"},
 			{"--cpuprof", "-fix", "a.js"},
+			{"a.js", "--max-warnings"},
+			{"--max-warnings", "--fix"},
+			{"a.js", "--trace"},
+			{"a.js", "--cpuprof"},
 			{"a.js", "--config"},
+			{"--config", "--", "a.js"},
+			{"--config", "a.mjs", "--config="},
 			{"a.js", "-c"},
 			{"--config="},
 			{"--config", ""},
@@ -106,6 +144,7 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 			{"--format", "stylish", "a.js"},
 			{"--init=maybe", "a.js"},
 			{"--init=1", "a.js"},
+			{"--start-time", "123"},
 		} {
 			if _, _, code := parseLintFlags(argv); code != 2 {
 				t.Errorf("parseLintFlags(%v) exit code = %d, want 2", argv, code)
@@ -199,5 +238,79 @@ func TestValidateExplicitConfigPath(t *testing.T) {
 	}
 	if _, err := validateExplicitConfigPath("notes.yaml", root); err == nil || !strings.Contains(err.Error(), "unsupported config file") || strings.Contains(err.Error(), "rslint --init") {
 		t.Fatalf("notes.yaml error = %v, want unsupported config file without JSON migration hint", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "rslint"), []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateExplicitConfigPath("rslint", root); err == nil || !strings.Contains(err.Error(), "unsupported config file") {
+		t.Fatalf("extensionless config error = %v, want unsupported config file", err)
+	}
+}
+
+func TestMissingValueErrorNotMaskedByLaterUnknownFlag(t *testing.T) {
+	// Capture stderr directly to ensure `--format --unknown` reports the
+	// missing value for `--format` rather than an unknown-flag + usage dump.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origStderr := os.Stderr
+	os.Stderr = w
+	_, _, code := parseLintFlags([]string{"--format", "--unknown"})
+	os.Stderr = origStderr
+	_ = w.Close()
+	buf := new(strings.Builder)
+	tmp := make([]byte, 4096)
+	for {
+		n, readErr := r.Read(tmp)
+		if n > 0 {
+			buf.Write(tmp[:n])
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	_ = r.Close()
+	if code != 2 {
+		t.Fatalf("code = %d, want 2", code)
+	}
+	got := buf.String()
+	if !strings.Contains(got, "expected a value for --format") {
+		t.Fatalf("stderr = %q, want missing value error for --format", got)
+	}
+	if strings.Contains(got, "flag provided but not defined") {
+		t.Fatalf("stderr = %q, later unknown flag masked missing-value error", got)
+	}
+}
+
+func TestRunIPCCommandDirectBadFlagFailsFastWithoutInit(t *testing.T) {
+	cli, _ := newCLIChannelPair(t)
+	done := make(chan int, 1)
+	go func() {
+		done <- runIPCCommand(cli, []string{"--not-a-real-flag"}, false)
+	}()
+	select {
+	case code := <-done:
+		if code != 2 {
+			t.Fatalf("code = %d, want 2", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("direct bad-flag runIPCCommand blocked waiting for init")
+	}
+}
+
+func TestInitSkipsProfilingSetup(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	code := handleLintCommand(lintArgs{
+		Init:       true,
+		TraceOut:   filepath.Join(dir, "nonexistent", "trace.out"),
+		CpuprofOut: filepath.Join(dir, "nonexistent", "cpu.prof"),
+	}, t.Context(), nil)
+	if code != 0 {
+		t.Fatalf("handleLintCommand(--init --trace ...) = %d, want 0", code)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "rslint.config.mjs")); err != nil {
+		t.Fatalf("expected rslint.config.mjs to be created: %v", err)
 	}
 }

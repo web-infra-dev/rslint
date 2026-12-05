@@ -27,7 +27,7 @@ func runMain() int {
 		case "--cli":
 			// explicit IPC CLI mode from the Node.js wrapper so user args like
 			// --lsp or --api cannot accidentally switch transport modes.
-			return runCLI(args[1:])
+			return runCLI(args[1:], true)
 		}
 	}
 	// Default: unified IPC CLI mode — the Node parent (cli.ts → engine.ts)
@@ -35,5 +35,5 @@ func runMain() int {
 	// child runs the init handshake + lint pipeline and forwards output /
 	// acks shutdown. On js/wasm this resolves to the native fallback
 	// (ipc_cli_js.go).
-	return runCLI(args)
+	return runCLI(args, false)
 }

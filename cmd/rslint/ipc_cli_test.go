@@ -899,7 +899,7 @@ func runCLIArgsForTest(
 	}()
 
 	codeCh := make(chan int, 1)
-	go func() { codeCh <- runCLI(argv) }()
+	go func() { codeCh <- runCLI(argv, true) }()
 
 	initRequest, err := ipc.NewMessage(kindInit, cliTestInitRequestID, payload)
 	if err != nil {

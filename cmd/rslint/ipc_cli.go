@@ -179,7 +179,7 @@ type initDelivery struct {
 }
 
 // runCLI owns the native CLI process and the connection to its Node host.
-func runCLI(args []string) int {
+func runCLI(args []string, explicitIPC bool) int {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
@@ -192,7 +192,7 @@ func runCLI(args []string) int {
 	defer ch.Close()
 
 	finished := make(chan int, 1)
-	go func() { finished <- runIPCCommand(ch, args) }()
+	go func() { finished <- runIPCCommand(ch, args, explicitIPC) }()
 
 	var exitCode int
 	select {
@@ -213,8 +213,13 @@ func runCLI(args []string) int {
 	return exitCode
 }
 
-func runIPCCommand(ch *ipc.Channel, args []string) int {
+func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
 	baseArgs, help, parseFatal := parseLintFlags(args)
+	if parseFatal != 0 && !explicitIPC {
+		// Direct invocations without `--cli` may have no IPC peer sending
+		// `init`; fail fast instead of blocking on the 60s init timeout.
+		return parseFatal
+	}
 	flagSingleThreaded := baseArgs.SingleThreaded
 
 	initCh := make(chan initDelivery, 1)
@@ -229,7 +234,7 @@ func runIPCCommand(ch *ipc.Channel, args []string) int {
 				return nil, fmt.Errorf("decode init: %w", err)
 			}
 			reply := map[string]any{"ok": true}
-			if flagSingleThreaded || p.Runtime.SingleThreaded {
+			if parseFatal == 0 && (flagSingleThreaded || p.Runtime.SingleThreaded) {
 				reply["singleThreaded"] = true
 			}
 			response, receipt := ipc.TrackResponse(reply)
@@ -468,8 +473,12 @@ func resolvePathFromCwd(rawPath string, cwd string) (string, error) {
 	if filepath.IsAbs(rawPath) {
 		return filepath.Clean(rawPath), nil
 	}
-	if filepath.VolumeName(rawPath) != "" {
-		// Windows drive-relative path such as `C:foo.mjs`.
+	if vol := filepath.VolumeName(rawPath); vol != "" {
+		// Windows drive-relative path such as `C:foo.mjs`. Anchor against cwd
+		// when targeting the same drive; otherwise fall back to OS per-drive cwd.
+		if strings.EqualFold(vol, filepath.VolumeName(cwd)) {
+			return filepath.Join(cwd, rawPath[len(vol):]), nil
+		}
 		return filepath.Abs(rawPath)
 	}
 	if len(rawPath) > 0 && os.IsPathSeparator(rawPath[0]) {
