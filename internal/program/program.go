@@ -98,6 +98,20 @@ func NewFromCompiler(raw *compiler.Program) *Program {
 	return &Program{source: backend, types: backend, cache: cache}
 }
 
+// NewSourceOnlyFromCompiler adapts a ts-go Program into a source-only rslint
+// Program facade without checker or program-diagnostics capabilities. Callers
+// use this when a compiler container holds a standalone fallback document (for
+// example LSP hasTypeInfo=false) so neither native rules nor plugins borrow
+// type services from it.
+func NewSourceOnlyFromCompiler(raw *compiler.Program) *Program {
+	if raw == nil {
+		return nil
+	}
+	cache := cacheForCompiler(raw)
+	backend := &compilerBackend{raw: raw, cache: cache}
+	return &Program{source: backend, cache: cache}
+}
+
 // NewFromCompilers adapts programs in stable input order.
 func NewFromCompilers(rawPrograms []*compiler.Program) []*Program {
 	programs := make([]*Program, len(rawPrograms))

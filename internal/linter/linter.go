@@ -199,8 +199,9 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 			Comments:        comments,
 			Refs:            refs,
 			BOM:             sourceBOM,
-			TypeChecker:     fileChecker,
-			DisableManager:  disableManager,
+			TypeChecker:         fileChecker,
+			DisableManager:      disableManager,
+			TypeServicesEnabled: environment.TypeServicesEnabled && filePlan.hasTypeChecker,
 		}).WithProgram(sourceProgram).WithFileCache(fileCache)
 
 		for ruleIndex, r := range rules {

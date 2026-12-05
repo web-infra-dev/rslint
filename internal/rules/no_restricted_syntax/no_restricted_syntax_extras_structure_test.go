@@ -6,12 +6,18 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	tsparser "github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // Regression expectations were checked against ESLint 10.10.0, esquery 1.7.0,
@@ -2325,4 +2331,87 @@ func TestNoRestrictedSyntaxSourceAuthoredTypeSyntax(t *testing.T) {
 				},
 			},
 		})
+}
+
+func TestNoRestrictedSyntaxTypedJSDialect(t *testing.T) {
+	rootDir := tspath.NormalizePath(t.TempDir())
+	filePath := tspath.ResolvePath(rootDir, "input.js")
+	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		tspath.ResolvePath(rootDir, "jsconfig.json"): `{"compilerOptions":{"allowJs":true},"include":["input.js"]}`,
+		filePath: "import 'node:path';\nfoo;\n",
+	})
+	host := utils.CreateCompilerHost(rootDir, fs)
+	rawProgram, err := utils.CreateProgram(true, fs, rootDir, "jsconfig.json", host)
+	if err != nil {
+		t.Fatalf("create program: %v", err)
+	}
+	sourceFile := rawProgram.GetSourceFile(filePath)
+	if sourceFile == nil {
+		t.Fatalf("missing source file %q", filePath)
+	}
+
+	options := rule.NormalizeOptions([]any{
+		`ImportDeclaration[importKind="value"]`,
+		`Identifier[optional]`,
+	})
+	for _, tc := range []struct {
+		name        string
+		program     *lintprogram.Program
+		envEnabled  bool
+		wantReports int
+	}{
+		{
+			name:        "typed JS project matches TSESTree selectors",
+			program:     lintprogram.NewFromCompiler(rawProgram),
+			envEnabled:  true,
+			wantReports: 2,
+		},
+		{
+			name:        "untyped JS config stays Espree even in compiler Program",
+			program:     lintprogram.NewFromCompiler(rawProgram),
+			envEnabled:  false,
+			wantReports: 0,
+		},
+		{
+			name:        "gap JS file in source-only Program stays Espree",
+			program:     lintprogram.NewSourceOnlyFromCompiler(rawProgram),
+			envEnabled:  true,
+			wantReports: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+				Programs:         []*lintprogram.Program{tc.program},
+				TargetsByProgram: [][]string{{sourceFile.FileName()}},
+				SingleThreaded:   true,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:        NoRestrictedSyntaxRule.Name,
+						Environment: &rule.RuleEnvironment{TypeServicesEnabled: tc.envEnabled},
+						Severity:    rule.SeverityError,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							return NoRestrictedSyntaxRule.Run(ctx, options)
+						},
+					}}
+				},
+			})
+			if err != nil {
+				t.Fatalf("PrepareLintPlan: %v", err)
+			}
+			reports := 0
+			if _, err := linter.RunLinter(linter.RunLinterOptions{
+				SingleThreaded: true,
+				LintPlan:       lintPlan,
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(rule.RuleDiagnostic) { reports++ },
+				},
+			}); err != nil {
+				t.Fatalf("RunLinter: %v", err)
+			}
+			if reports != tc.wantReports {
+				t.Fatalf("reports = %d, want %d", reports, tc.wantReports)
+			}
+		})
+	}
 }

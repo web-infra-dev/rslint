@@ -216,7 +216,12 @@ func newLintGeneration(
 	pluginConfig *linter.EslintPluginFileConfig,
 	readText func(targetPath string, source ast.SourceFileLike) (string, error),
 ) linter.Generation {
-	sourceProgram := lintprogram.NewFromCompiler(program)
+	var sourceProgram *lintprogram.Program
+	if hasTypeInfo {
+		sourceProgram = lintprogram.NewFromCompiler(program)
+	} else {
+		sourceProgram = lintprogram.NewSourceOnlyFromCompiler(program)
+	}
 	sourcePath := sourceFile.FileName()
 	servedRules := rulesServedToEditors(enabledRules)
 	if !hasTypeInfo {

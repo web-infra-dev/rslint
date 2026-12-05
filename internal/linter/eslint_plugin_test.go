@@ -2013,3 +2013,51 @@ func TestDispatchConcurrencyUsesEffectiveGOMAXPROCS(t *testing.T) {
 		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=2 = %d, want 3", got)
 	}
 }
+
+func TestProjectPluginFrameSelectsTSESTreeForTypedJS(t *testing.T) {
+	const text = "export const identity = (value) => value;\nexport const Example = class {};\n"
+	sourceText := text
+	sf := pluginSyntax("/repo/sample.js", sourceText)
+
+	var expectedBuilder estree.Builder
+	wantEspree, err := expectedBuilder.Build(t.Context(), sf, estree.Options{SourceType: "module"})
+	if err != nil {
+		t.Fatalf("build Espree baseline: %v", err)
+	}
+	expectedBuilder.Reset()
+	wantTSESTree, err := expectedBuilder.Build(t.Context(), sf, estree.Options{SourceType: "module", TSESTree: true})
+	if err != nil {
+		t.Fatalf("build TSESTree baseline: %v", err)
+	}
+	if reflect.DeepEqual(wantEspree, wantTSESTree) {
+		t.Fatal("Espree and TSESTree frames for JS parameter/class fixture must differ")
+	}
+
+	cases := []struct {
+		name         string
+		typeServices *EslintPluginFileTypeServices
+		want         []byte
+	}{
+		{name: "untyped", typeServices: nil, want: wantEspree},
+		{name: "syntax-only", typeServices: &EslintPluginFileTypeServices{SyntaxOnly: true}, want: wantEspree},
+		{name: "typed", typeServices: &EslintPluginFileTypeServices{SyntaxOnly: false}, want: wantTSESTree},
+	}
+	var builder estree.Builder
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := EslintPluginFileInput{
+				Path:         "/repo/sample.js",
+				Text:         &sourceText,
+				SourceFile:   sf,
+				TypeServices: tc.typeServices,
+			}
+			got, err := projectPluginFrame(t.Context(), &builder, &input, nil)
+			if err != nil {
+				t.Fatalf("projectPluginFrame(%s): %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("projectPluginFrame(%s) frame bytes did not match expected dialect", tc.name)
+			}
+		})
+	}
+}

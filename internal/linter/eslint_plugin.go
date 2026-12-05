@@ -1443,6 +1443,10 @@ func (input *EslintPluginFileInput) pluginSourceType() string {
 	return "module"
 }
 
+func (input *EslintPluginFileInput) usesTSESTree() bool {
+	return input.TypeServices != nil && !input.TypeServices.SyntaxOnly
+}
+
 func projectPluginFrame(ctx context.Context, builder *estree.Builder, input *EslintPluginFileInput, allocate func(int) []byte) ([]byte, error) {
 	if input.SourceFile == nil {
 		return nil, errors.New("plugin ESTree projection requires the Program SourceFile")
@@ -1455,5 +1459,9 @@ func projectPluginFrame(ctx context.Context, builder *estree.Builder, input *Esl
 	if strings.TrimPrefix(text, "\ufeff") != input.SourceFile.Text() {
 		return nil, errors.New("plugin source snapshot does not match Program syntax")
 	}
-	return builder.BuildInto(ctx, input.SourceFile, estree.Options{SourceType: input.pluginSourceType(), HasBOM: hasBOM}, allocate)
+	return builder.BuildInto(ctx, input.SourceFile, estree.Options{
+		SourceType: input.pluginSourceType(),
+		HasBOM:     hasBOM,
+		TSESTree:   input.usesTSESTree(),
+	}, allocate)
 }

@@ -395,7 +395,10 @@ func QueryEslintPluginTypes(ctx context.Context, req EslintPluginTypeRequest) (r
 				return nil, encErr
 			}
 			var builder estree.Builder
-			origins, projErr := builder.ProjectOrigins(queryCtx, sf, estree.Options{SourceType: target.sourceType}, table)
+			origins, projErr := builder.ProjectOrigins(queryCtx, sf, estree.Options{
+				SourceType: target.sourceType,
+				TSESTree:   !entry.syntaxOnly,
+			}, table)
 			if projErr != nil {
 				return nil, projErr
 			}

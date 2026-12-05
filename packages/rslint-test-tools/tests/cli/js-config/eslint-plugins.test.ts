@@ -1050,4 +1050,288 @@ export default [
       await cleanupTempDir(dir);
     }
   });
+
+  test('sourceCode.getScope() succeeds on JavaScript/JSX files covered by parserOptions.project', async () => {
+    const plugin = import.meta.resolve('@typescript-eslint/eslint-plugin');
+    const scopePlugin = `export default {
+  rules: {
+    scope: {
+      meta: { schema: [] },
+      create(context) {
+        const isGap = context.filename.endsWith('gap.js');
+        const assertRoundTrip = (node, label) => {
+          const services = context.sourceCode.parserServices;
+          const tsNode = services?.esTreeNodeToTSNodeMap?.get(node);
+          if (!tsNode || services?.tsNodeToESTreeNodeMap?.get(tsNode) !== node) {
+            context.report({ node, message: 'origin map mismatch on ' + label });
+          }
+        };
+        return {
+          Program(node) {
+            const scope = context.sourceCode.getScope(node);
+            if (!scope) {
+              context.report({ node, message: 'missing scope' });
+            }
+            const services = context.sourceCode.parserServices;
+            if (isGap) {
+              if (services?.program != null) {
+                context.report({ node, message: 'gap file unexpectedly got typed program' });
+              }
+              return;
+            }
+            if (services?.program == null) {
+              context.report({ node, message: 'typed fixture missing parserServices.program' });
+              return;
+            }
+            assertRoundTrip(node, 'Program');
+            if (context.filename.endsWith('common.cjs')) {
+              if (node.sourceType !== 'script') {
+                context.report({ node, message: 'expected TSESTree script sourceType for cjs' });
+              }
+              const bodyScope = context.sourceCode.getScope(node.body[0]);
+              if (bodyScope?.type !== 'function') {
+                context.report({ node, message: 'expected CJS function scope, got ' + bodyScope?.type });
+              }
+            }
+            if (context.filename.endsWith('component.jsx')) {
+              const tokens = context.sourceCode.getTokens(node);
+              const jsxText = tokens.find((t) => t.type === 'JSXText');
+              if (!jsxText || jsxText.value !== 'a&amp;b\\r\\nc') {
+                context.report({ node, message: 'expected verbatim TSESTree JSXText token' });
+              }
+              const nsToken = tokens.find((t) => t.value === 'ns');
+              const thisToken = tokens.find((t) => t.value === 'this');
+              if (nsToken?.type !== 'Identifier' || thisToken?.type !== 'Keyword') {
+                context.report({ node, message: 'unexpected TSESTree JSX token classifications' });
+              }
+            }
+          },
+          ArrowFunctionExpression(node) {
+            if (isGap) {
+              if (node.params[0]?.decorators !== undefined) {
+                context.report({ node, message: 'gap parameter unexpectedly has decorators' });
+              }
+              return;
+            }
+            assertRoundTrip(node, 'ArrowFunctionExpression');
+            if (node.params[0]) assertRoundTrip(node.params[0], 'Parameter');
+          },
+          ClassExpression(node) {
+            if (isGap && (node.decorators !== undefined || node.implements !== undefined)) {
+              context.report({ node, message: 'gap class unexpectedly has TSESTree fields' });
+            } else if (!isGap) {
+              assertRoundTrip(node, 'ClassExpression');
+            }
+          },
+          ClassDeclaration(node) {
+            if (!isGap) assertRoundTrip(node, 'ClassDeclaration');
+            if (context.filename.endsWith('jsdoc-class.js')) {
+              if (!Array.isArray(node.implements) || node.implements.length !== 0) {
+                context.report({ node, message: 'unexpected jsdoc implements' });
+              }
+              if (!Array.isArray(node.decorators) || node.decorators.length !== 0) {
+                context.report({ node, message: 'missing class decorators array' });
+              }
+              if (node.superTypeArguments !== undefined) {
+                context.report({ node, message: 'leaked jsdoc superTypeArguments' });
+              }
+              if (node.id?.name === 'Doc') {
+                const ctor = node.body.body[0];
+                if (!ctor || ctor.accessibility !== undefined || !Array.isArray(ctor.decorators)) {
+                  context.report({ node: ctor ?? node, message: 'unexpected jsdoc constructor shape' });
+                }
+                assertRoundTrip(ctor, 'MethodDefinition');
+              }
+            }
+          },
+          PropertyDefinition(node) {
+            if (!isGap) assertRoundTrip(node, 'PropertyDefinition');
+          },
+          MethodDefinition(node) {
+            if (!isGap) assertRoundTrip(node, 'MethodDefinition');
+          },
+        };
+      },
+    },
+  },
+};
+`;
+    const { dir, exitCode, diags } = await lint(
+      {
+        'scope-plugin.mjs': scopePlugin,
+        'rslint.config.mjs': `import scopePlugin from './scope-plugin.mjs';
+import tsPlugin from ${JSON.stringify(plugin)};
+export default [
+  {
+    files: ['**/*.{js,jsx,cjs}'],
+    languageOptions: { parserOptions: { project: ['./jsconfig.json'] } },
+    plugins: { repro: scopePlugin, community: tsPlugin },
+    rules: {
+      'repro/scope': 'error',
+      'community/no-unused-vars': 'error',
+    },
+  },
+];`,
+        'jsconfig.json': JSON.stringify({
+          compilerOptions: {
+            allowJs: true,
+            jsx: 'react-jsx',
+          },
+          include: ['fixtures/*.js', 'fixtures/*.jsx', 'fixtures/*.cjs'],
+        }),
+        'fixtures/parameter.js': 'export const identity = (value) => value;\n',
+        'fixtures/class.js': 'export const Example = class {};\n',
+        'fixtures/class-members.js':
+          'export class Box { value = 1; accessor count = 2; constructor(x) { this.value = x; } method(y, { a } = {}, ...rest) { return [y, a, rest, this.count]; } }\n',
+        'fixtures/jsdoc-class.js':
+          'class Base {}\n/** @implements {Foo} */\n/** @extends {Base<>} */\nexport class Doc extends Base { /** @private */ constructor(a) { super(a); this.a = a; } }\n/** @extends {Base<} */\nexport class Malformed extends Base {}\n',
+        'fixtures/common.cjs':
+          'const identity = (value) => value;\nif (false) return;\nmodule.exports = { identity };\n',
+        'fixtures/component.jsx':
+          "import React from 'react';\nexport const App = (props) => <><ns:tag>a&amp;b\r\nc</ns:tag><this />{props}</>;\n",
+        'gap.js':
+          'export const gapFn = (value) => value;\nexport const GapClass = class {};\n',
+      },
+      [
+        'fixtures/parameter.js',
+        'fixtures/class.js',
+        'fixtures/class-members.js',
+        'fixtures/jsdoc-class.js',
+        'fixtures/common.cjs',
+        'fixtures/component.jsx',
+        'gap.js',
+      ],
+    );
+    try {
+      // Only `import React` in component.jsx under jsx: "react-jsx" should report;
+      // zero listener/scope/origin-map/token errors on typed JS/JSX/CJS or untyped gap JS.
+      expect(exitCode).toBe(1);
+      expect(diags.map((d) => [path.basename(d.filePath), d.ruleName])).toEqual(
+        [['component.jsx', 'community/no-unused-vars']],
+      );
+    } finally {
+      await cleanupTempDir(dir);
+    }
+
+    // Also verify projectService: true discovers jsconfig.json and runs cleanly.
+    const svc = await lint(
+      {
+        'scope-plugin.mjs': scopePlugin,
+        'rslint.config.mjs': `import scopePlugin from './scope-plugin.mjs';
+export default [
+  {
+    files: ['**/*.js'],
+    languageOptions: { parserOptions: { projectService: true } },
+    plugins: { repro: scopePlugin },
+    rules: { 'repro/scope': 'error' },
+  },
+];`,
+        'jsconfig.json': JSON.stringify({
+          compilerOptions: { allowJs: true },
+          include: ['fixtures/*.js'],
+        }),
+        'fixtures/parameter.js': 'export const identity = (value) => value;\n',
+        'fixtures/class.js': 'export const Example = class {};\n',
+      },
+      ['fixtures/parameter.js', 'fixtures/class.js'],
+    );
+    try {
+      expect(svc.exitCode).toBe(0);
+      expect(svc.diags).toEqual([]);
+    } finally {
+      await cleanupTempDir(svc.dir);
+    }
+
+    // Native `no-restricted-syntax` (`WithTree`) and plugin listeners must agree
+    // on TSESTree selectors and raw escaped-identifier tokens for typed JS vs gap JS.
+    const dialectPlugin = `export default {
+  rules: {
+    'import-kind': {
+      meta: { type: 'problem', schema: [] },
+      create(context) {
+        return {
+          'ImportDeclaration[importKind="value"]'(node) {
+            context.report({ node, message: 'plugin importKind=value' });
+          },
+        };
+      },
+    },
+    'escaped-tokens': {
+      meta: { type: 'problem', schema: [] },
+      create(context) {
+        const isGap = context.filename.endsWith('gap.js');
+        return {
+          Property(node) {
+            const tok = context.sourceCode.getFirstToken(node.key);
+            const want = isGap
+              ? { type: 'Keyword', value: 'static' }
+              : { type: 'Identifier', value: 'st\\\\u0061tic' };
+            if (!tok || tok.type !== want.type || tok.value !== want.value) {
+              context.report({
+                node: node.key,
+                message: 'unexpected property token ' + JSON.stringify(tok) + ' want ' + JSON.stringify(want),
+              });
+            }
+          },
+          VariableDeclarator(node) {
+            if (node.id?.type !== 'Identifier' || node.id.name !== 'foo') return;
+            const tok = context.sourceCode.getFirstToken(node.id);
+            const wantValue = isGap ? 'foo' : 'f\\\\u006fo';
+            if (!tok || tok.type !== 'Identifier' || tok.value !== wantValue) {
+              context.report({
+                node: node.id,
+                message: 'unexpected ident token ' + JSON.stringify(tok) + ' want ' + wantValue,
+              });
+            }
+          },
+        };
+      },
+    },
+  },
+};
+`;
+    const dialect = await lint(
+      {
+        'dialect-plugin.mjs': dialectPlugin,
+        'rslint.config.mjs': `import dialectPlugin from './dialect-plugin.mjs';
+export default [
+  {
+    files: ['**/*.js'],
+    languageOptions: { parserOptions: { project: ['./jsconfig.json'] } },
+    plugins: { dialect: dialectPlugin },
+    rules: {
+      'no-restricted-syntax': ['error', 'ImportDeclaration[importKind="value"]'],
+      'dialect/import-kind': 'error',
+      'dialect/escaped-tokens': 'error',
+    },
+  },
+];`,
+        'jsconfig.json': JSON.stringify({
+          compilerOptions: { allowJs: true },
+          include: ['fixtures/*.js'],
+        }),
+        'fixtures/typed.js':
+          "import 'node:path';\nexport const options = { st\\u0061tic: true };\nexport const f\\u006fo = 1;\n",
+        'gap.js':
+          "import 'node:path';\nexport const options = { st\\u0061tic: true };\nexport const f\\u006fo = 1;\n",
+      },
+      ['fixtures/typed.js', 'gap.js'],
+    );
+    try {
+      // On fixtures/typed.js both native no-restricted-syntax and plugin listener
+      // report ImportDeclaration[importKind="value"]; on gap.js neither reports.
+      // Escaped tokens match @typescript-eslint/parser on typed.js and Espree on gap.js.
+      expect(dialect.exitCode).toBe(1);
+      expect(
+        dialect.diags
+          .map((d) => [path.basename(d.filePath), d.ruleName])
+          .sort(),
+      ).toEqual([
+        ['typed.js', 'dialect/import-kind'],
+        ['typed.js', 'no-restricted-syntax'],
+      ]);
+    } finally {
+      await cleanupTempDir(dialect.dir);
+    }
+  });
 });

@@ -6,6 +6,7 @@ export function projectFrame(
   filePath: string,
   text: string | Buffer,
   sourceType = 'module',
+  tsESTree = false,
 ): Buffer {
   const binary = process.env.RSLINT_ESTREE_PROJECTOR;
   if (!binary)
@@ -17,6 +18,7 @@ export function projectFrame(
         ? { text }
         : { textBytes: text.toString('base64') }),
       sourceType,
+      ...(tsESTree ? { tsESTree: true } : {}),
     }),
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -26,6 +28,7 @@ export function projectSyntax(
   filePath: string,
   text: string,
   sourceType = 'module',
+  tsESTree = false,
 ) {
-  return decodeFrame(projectFrame(filePath, text, sourceType));
+  return decodeFrame(projectFrame(filePath, text, sourceType, tsESTree));
 }

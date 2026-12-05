@@ -6,7 +6,6 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 )
 
@@ -85,6 +84,7 @@ func scanTokensAndCommentsInto(
 	ctx context.Context,
 	scan *scanner.Scanner,
 	file *ast.SourceFile,
+	isTypeScript bool,
 	offsets utf16Offsets,
 	covers []tokenCover,
 	tokens []projectedToken,
@@ -97,7 +97,6 @@ func scanTokensAndCommentsInto(
 		return int(a.start) - int(b.start)
 	})
 	coverIndex := 0
-	isTypeScript := file.ScriptKind == core.ScriptKindTS || file.ScriptKind == core.ScriptKindTSX
 	scan.SetText(file.Text())
 	scan.SetLanguageVariant(file.LanguageVariant)
 	scan.SetSkipTrivia(false)
@@ -165,12 +164,11 @@ func scanTokensAndCommentsInto(
 }
 
 func (p *estreeProjector) coverForNode(node *ast.Node, jsxName bool) (tokenCover, int, bool) {
-	file := p.file
 	start := node.Pos()
 	cover := tokenCover{kind: node.Kind, end: uint32(node.End())}
 	switch node.Kind {
 	case ast.KindThisKeyword:
-		if (file.ScriptKind != core.ScriptKindJS && file.ScriptKind != core.ScriptKindJSX) || !jsxName {
+		if !p.isJS || !jsxName {
 			return tokenCover{}, 0, false
 		}
 		start = p.tokenStart(node)
@@ -205,16 +203,16 @@ func (p *estreeProjector) coverForNode(node *ast.Node, jsxName bool) (tokenCover
 		cover.typeCode = tokenPunctuator
 	case ast.KindIdentifier:
 		start = p.tokenStart(node)
-		cover.typeCode = tokenIdentifier
+		cover.typeCode = identTokenCode(!p.isJS)
 		if jsxName {
 			cover.typeCode = tokenJSXIdentifier
-			if file.ScriptKind == core.ScriptKindTSX && node.Parent != nil && node.Parent.Kind == ast.KindJsxNamespacedName {
-				cover.typeCode = tokenIdentifier
+			if !p.isJS && node.Parent != nil && node.Parent.Kind == ast.KindJsxNamespacedName {
+				cover.typeCode = tokenIdentifierRaw
 			}
 		}
 	case ast.KindPrivateIdentifier:
 		start = p.tokenStart(node)
-		cover.typeCode = tokenPrivateIdentifier
+		cover.typeCode = privateIdentTokenCode(!p.isJS)
 	case ast.KindStringLiteral:
 		start = p.tokenStart(node)
 		cover.typeCode = tokenString
@@ -235,7 +233,7 @@ func (p *estreeProjector) coverForNode(node *ast.Node, jsxName bool) (tokenCover
 		cover.typeCode = tokenTemplate
 	case ast.KindJsxText, ast.KindJsxTextAllWhiteSpaces:
 		cover.typeCode = tokenJSXText
-		if file.ScriptKind == core.ScriptKindTSX {
+		if !p.isJS {
 			cover.typeCode = tokenJSXTextRaw
 		}
 	default:
@@ -268,14 +266,30 @@ const (
 	tokenJSXIdentifier
 	tokenJSXText
 	tokenJSXTextRaw
+	tokenIdentifierRaw
+	tokenPrivateIdentifierRaw
 )
+
+func identTokenCode(isTypeScript bool) uint8 {
+	if isTypeScript {
+		return tokenIdentifierRaw
+	}
+	return tokenIdentifier
+}
+
+func privateIdentTokenCode(isTypeScript bool) uint8 {
+	if isTypeScript {
+		return tokenPrivateIdentifierRaw
+	}
+	return tokenPrivateIdentifier
+}
 
 func classifyTokenKind(kind ast.Kind, isTypeScript bool) uint8 {
 	switch kind {
 	case ast.KindIdentifier, ast.KindAwaitKeyword:
-		return tokenIdentifier
+		return identTokenCode(isTypeScript)
 	case ast.KindPrivateIdentifier:
-		return tokenPrivateIdentifier
+		return privateIdentTokenCode(isTypeScript)
 	case ast.KindStringLiteral:
 		return tokenString
 	case ast.KindNumericLiteral, ast.KindBigIntLiteral:
@@ -289,6 +303,9 @@ func classifyTokenKind(kind ast.Kind, isTypeScript bool) uint8 {
 	case ast.KindNullKeyword:
 		return tokenNull
 	case ast.KindJsxText, ast.KindJsxTextAllWhiteSpaces:
+		if isTypeScript {
+			return tokenJSXTextRaw
+		}
 		return tokenJSXText
 	case ast.KindEnumKeyword:
 		if isTypeScript {
@@ -297,7 +314,7 @@ func classifyTokenKind(kind ast.Kind, isTypeScript bool) uint8 {
 		return tokenIdentifier
 	}
 	if isContextualKeyword(kind) {
-		return tokenIdentifier
+		return identTokenCode(isTypeScript)
 	}
 	if isFutureReservedKeyword(kind) {
 		if isTypeScript {

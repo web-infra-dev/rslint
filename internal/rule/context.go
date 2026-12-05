@@ -76,7 +76,12 @@ type RuleContext struct {
 	program        *program.Program
 	TypeChecker    *checker.Checker
 	DisableManager *DisableManager
-	reporter       ruleContextReporter
+	// TypeServicesEnabled reports whether this file is bound to an enabled
+	// TypeScript project (both config-level project admission and a checker-
+	// capable Program). Native ESTree consumers use it to project typed JS/JSX
+	// files under the TSESTree contract, matching ESLint plugins.
+	TypeServicesEnabled bool
+	reporter            ruleContextReporter
 }
 
 // Program returns the authoritative rslint source universe.

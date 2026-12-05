@@ -1992,7 +1992,14 @@ func (p *estreeProjector) heritageParts(node *ast.Node) (*ast.Node, *ast.NodeLis
 		return data.TypeName, data.TypeArguments, true
 	case ast.KindExpressionWithTypeArguments:
 		data := node.AsExpressionWithTypeArguments()
-		return data.Expression, data.TypeArguments, true
+		typeArgs := data.TypeArguments
+		if typeArgs != nil && data.Expression != nil && typeArgs.Pos() < data.Expression.End() {
+			// JSDoc @extends/@augments with empty or malformed type arguments
+			// (e.g. `/** @extends {Base<>} */`) attaches a zero-node list whose
+			// span lies inside the preceding comment rather than after the expression.
+			typeArgs = nil
+		}
+		return data.Expression, typeArgs, true
 	}
 	if p.treeMode {
 		return nil, nil, false
