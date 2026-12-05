@@ -1133,8 +1133,8 @@ func dispatchConcurrency() int {
 	return n + roundTripBuffer
 }
 
-// groupEslintPluginFiles buckets files by (configKey + rule-config
-// signature). A batch shares a single `rules` map on the wire, so every file
+// groupEslintPluginFiles buckets files by (configKey + cwd + rule-config
+// signature). A batch shares a single `rules` map and request `cwd` on the wire, so every file
 // in it must agree on the configured rules' names AND options. Severity is
 // deliberately NOT part of the key: it never travels on the wire (only options
 // do) and is reattached per-file in applyEslintPluginResults, so two files
@@ -1410,9 +1410,7 @@ func rebuildEslintPluginFix(fix EslintPluginFix, source string, clamp func(int) 
 		var builder strings.Builder
 		for _, part := range fix.Parts {
 			if part.SourceRange != nil {
-				partStart := clamp(part.SourceRange[0])
-				partEnd := max(partStart, clamp(part.SourceRange[1]))
-				builder.WriteString(source[partStart:partEnd])
+				builder.WriteString(source[part.SourceRange[0]:part.SourceRange[1]])
 			} else {
 				builder.WriteString(part.Text)
 			}

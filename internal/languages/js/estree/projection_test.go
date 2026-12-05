@@ -111,6 +111,23 @@ func TestSupportedSyntaxAndFrameOwnership(t *testing.T) {
 		if comments[1].kind != 0 || comments[1].start != 23 {
 			t.Fatalf("trailing comment = %+v, want kind=0 start=23", comments[1])
 		}
+		for _, tc := range []struct {
+			name    string
+			src     string
+			wantEnd uint32
+		}{
+			{name: "crlf", src: "#!/usr/bin/env node\r\nconst x = 1;\n", wantEnd: 19},
+			{name: "eof-only", src: "#!/usr/bin/env node", wantEnd: 19},
+			{name: "empty", src: "#!\n", wantEnd: 2},
+			{name: "ends-with-star-slash", src: "#!/usr/bin/env node */\nconst x = 1;\n", wantEnd: 22},
+		} {
+			f := source("/"+tc.name+".js", tc.src)
+			offsets.reset(context.Background(), f.Text())
+			_, c := scanTokensAndCommentsInto(context.Background(), scanner.NewScanner(), f, false, offsets, nil, nil, nil, maxWireFrameSize)
+			if len(c) != 1 || c[0] != (projectedComment{kind: 2, start: 0, end: tc.wantEnd}) {
+				t.Fatalf("%s: comments = %#v, want [{kind:2 start:0 end:%d}]", tc.name, c, tc.wantEnd)
+			}
+		}
 	})
 	t.Run("token covers preserve source order and repeated positions", func(t *testing.T) {
 		file := source("/covers.ts", "first; second;")

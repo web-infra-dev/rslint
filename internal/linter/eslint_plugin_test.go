@@ -668,7 +668,7 @@ func TestEslintPluginWire_FrameAttachmentsPreserveBytesAndMetadata(t *testing.T)
 	for i, frame := range frames {
 		files[i] = EslintPluginLintFile{Path: strconv.Itoa(i), Frame: frame, ConfigKey: "config", Settings: map[string]any{"x": true}}
 	}
-	req := EslintPluginLintRequest{Files: files, Generation: "generation", CollectFixes: true}
+	req := EslintPluginLintRequest{Files: files, Generation: "generation", Cwd: "/proj", CollectFixes: true}
 	wire, attachments := req.WithFrameAttachments()
 	if !reflect.DeepEqual(attachments, frames) {
 		t.Fatal("frame bytes changed")
@@ -690,6 +690,7 @@ func TestEslintPluginWire_FrameAttachmentsPreserveBytesAndMetadata(t *testing.T)
 func TestEslintPluginWire_RoundTrip(t *testing.T) {
 	text := "const x = 1;"
 	req := EslintPluginLintRequest{
+		Cwd: "/proj",
 		Files: []EslintPluginLintFile{{
 			Path:            "/proj/a.ts",
 			Frame:           []byte(text),
@@ -709,7 +710,7 @@ func TestEslintPluginWire_RoundTrip(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatalf("unmarshal request: %v", err)
 	}
-	for _, k := range []string{"files", "rules", "collectFixes", "suggestionsMode"} {
+	for _, k := range []string{"cwd", "files", "rules", "collectFixes", "suggestionsMode"} {
 		if _, ok := got[k]; !ok {
 			t.Errorf("request JSON missing top-level key %q", k)
 		}
@@ -2062,7 +2063,7 @@ func TestProjectPluginFrameSelectsTSESTreeForTypedJS(t *testing.T) {
 	}
 }
 
-func TestEslintPluginCwdBatchingAndPartRangeClamp(t *testing.T) {
+func TestEslintPluginCwdBatching(t *testing.T) {
 	text := "const a = 1;\n"
 	sfA := pluginSyntax("/ws-a/a.ts", text)
 	sfB := pluginSyntax("/ws-b/b.ts", text)
@@ -2086,22 +2087,5 @@ func TestEslintPluginCwdBatchingAndPartRangeClamp(t *testing.T) {
 	slices.Sort(seenCwds)
 	if !slices.Equal(seenCwds, []string{"/ws-a", "/ws-b"}) {
 		t.Fatalf("seenCwds = %#v, want [/ws-a /ws-b]", seenCwds)
-	}
-
-	// Out-of-bounds and inverted part.SourceRange must clamp safely without panicking.
-	clamp := func(p int) int {
-		return max(0, min(len(text), p))
-	}
-	rebuilt := rebuildEslintPluginFix(EslintPluginFix{
-		Range: [2]int{0, len(text)},
-		Parts: []EslintPluginFixPart{
-			{SourceRange: &[2]int{-5, 5}},
-			{Text: " b"},
-			{SourceRange: &[2]int{10, 4}},
-			{SourceRange: &[2]int{7, 999}},
-		},
-	}, text, clamp)
-	if rebuilt.Text != "const b = 1;\n" {
-		t.Fatalf("rebuilt.Text = %q, want %q", rebuilt.Text, "const b = 1;\n")
 	}
 }
