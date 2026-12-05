@@ -56,12 +56,8 @@ import {
   type Comment,
   type Token,
 } from '../../languages/js/token-builder.js';
-import { ConfigCommentParser } from '@eslint/plugin-kit';
 import type { ESTreeNode } from '../../languages/js/types.js';
-
-// Shared parser instance — `parseDirective` doesn't hold per-call state
-// (matches ESLint v10's internal usage in source-code.js).
-const directiveParser = new ConfigCommentParser();
+import { parseInlineDirective } from './directive-comments.js';
 
 // ─────────────────────────────────────────────────────────────────────
 // Types
@@ -417,6 +413,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   // them. Caching the original error and re-throwing on every access
   // ensures each downstream consumer records its own `ruleErrors` entry.
   let _scopeError: Error | null = null;
+  let _inlineConfigNodes: Comment[] | null = null;
   let _disableDirectives: ReturnType<
     SourceCode['getDisableDirectives']
   > | null = null;
@@ -1364,111 +1361,23 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
 
     // ── inline config ──
     getInlineConfigNodes() {
-      // ESLint v10's `sourceCode.getInlineConfigNodes()` returns *any*
-      // comment whose trimmed value is a recognized inline directive:
-      //
-      //   - `eslint-disable[-next-line]?` / `eslint-enable`
-      //   - `eslint <rule>: <severity>` — inline rule-config
-      //   - `global <name>[:rw]` / `globals <list>` — declared globals
-      //   - `exported <name>` — module-internal export-tracking helper
-      //
-      // The pre-fix shim recognized only the disable/enable family and
-      // silently dropped the rest; lint-config-walker tooling that uses
-      // `getInlineConfigNodes` to surface ALL directives (so users can
-      // see "global foo" annotations alongside disables) only saw a
-      // subset. Empirically pinned against ESLint v10.3.
-      const comments = ensureComments();
-      // ESLint v10's `directivesPattern` requires the label to be
-      // followed by whitespace or the end of the directive — bare
-      // `startsWith` lets `eslint-disable-foo` look like a real
-      // `eslint-disable` directive (no word boundary). Match the same
-      // boundary contract here so external linter / config-aware tools
-      // calling `getInlineConfigNodes()` don't surface bogus entries.
-      const LABELS = [
-        'eslint-disable-next-line',
-        'eslint-disable-line',
-        'eslint-disable',
-        'eslint-enable',
-        'rslint-disable-next-line',
-        'rslint-disable-line',
-        'rslint-disable',
-        'rslint-enable',
-        'eslint',
-        // ESLint v10 surfaces `eslint-env` via `getInlineConfigNodes()`
-        // (its `directivesPattern` matches it). Pre-fix the LABELS
-        // list missed it, so plugin rules that introspect environment
-        // declarations (e.g. checking for stray `/* eslint-env … */`
-        // entries in a flat-config-only project) never saw them.
-        'eslint-env',
-        'global',
-        'globals',
-        'exported',
-      ];
-      const isDirective = (v: string): boolean => {
-        for (const label of LABELS) {
-          if (!v.startsWith(label)) continue;
-          // Exact match (e.g. `/* eslint-disable */`) is fine.
-          if (v.length === label.length) return true;
-          // Otherwise the next char must be whitespace — `eslint-disable\nfoo`
-          // is a real directive (newline counts); `eslint-disable-foo` is not.
-          const next = v.charCodeAt(label.length);
-          if (next === 0x20 || next === 0x09 || next === 0x0a || next === 0x0d)
-            return true;
-        }
-        return false;
-      };
-      // Line-comment gate. ESLint v10
-      // (`lib/languages/js/source-code/source-code.js`, getInlineConfigNodes)
-      // ends its filter with:
-      //
-      //   comment.type !== "Line" || /^eslint-disable-(next-)?line$/u.test(label)
-      //
-      // i.e. a Line comment qualifies ONLY when its directive is
-      // `eslint-disable-line` / `eslint-disable-next-line`. A
-      // `// eslint-disable foo` (Line, but a BLOCK-only directive) is a
-      // mistake ESLint never treats as an inline-config node. Pre-fix
-      // rslint had no Line gate here, so it returned that bad Line node
-      // while `getDisableDirectives` (which re-applies the same gate)
-      // dropped it — the two surfaces disagreed about the same comment.
-      // We classify the label with the SAME `parseDirective` +
-      // `disable-line` regex `getDisableDirectives` uses below, so the
-      // two surfaces are now defined by one rule. `rslint-*` is accepted
-      // alongside `eslint-*` because the runner treats them as
-      // equivalent directive prefixes everywhere else.
-      const lineCommentSupported = (c: Comment): boolean => {
-        if (c.type !== 'Line') return true;
-        const parsed = directiveParser.parseDirective(c.value);
-        return (
-          parsed != null &&
-          /^(?:eslint|rslint)-disable-(?:next-)?line$/u.test(parsed.label)
-        );
-      };
-      return comments.filter(
-        // ESLint v10 explicitly skips Shebang comments here regardless
-        // of value (`getInlineConfigNodes` returns false for them).
-        // Pre-fix runner only filtered by label; in practice the
-        // Shebang `!/usr/bin/env …` value never matched any label, so
-        // no real-world regression — but matching v10's explicit gate
-        // keeps the surface stable against future Shebang values that
-        // happen to start with a directive-like word.
-        (c) =>
-          c.type !== 'Shebang' &&
-          isDirective(c.value.trim()) &&
-          lineCommentSupported(c),
+      // Single-sourced with `getDisableDirectives` and `applyDisableDirectives`
+      // via `parseInlineDirective` (uses `@eslint/plugin-kit` for full Unicode
+      // whitespace, skips Shebang, and restricts Line comments to line-scoped
+      // disable directives, matching ESLint v10). Cached on first call.
+      if (_inlineConfigNodes != null) return _inlineConfigNodes;
+      _inlineConfigNodes = ensureComments().filter(
+        (comment) => parseInlineDirective(comment) !== null,
       );
+      return _inlineConfigNodes;
     },
 
     /**
      * Mirrors ESLint v10's `SourceCode.getDisableDirectives()`. Parses
-     * each `eslint-disable*` / `eslint-enable` comment into a
+     * each `eslint-disable*` / `rslint-disable*` / `*-enable` comment into a
      * structured Directive (type / node / value / justification) and
-     * collects any parse problems (e.g. multi-line
-     * `eslint-disable-line` which ESLint rejects). Result is cached
-     * on first call — directive parsing is idempotent per file.
-     *
-     * The parser is `@eslint/plugin-kit`'s `parseDirective` — the same
-     * one ESLint v10 uses internally — so the structured shape (label,
-     * value, justification) is byte-identical.
+     * collects parse problems (e.g. multi-line `*-disable-line`). Cached on
+     * first call.
      */
     getDisableDirectives() {
       if (_disableDirectives != null) return _disableDirectives;
@@ -1484,68 +1393,28 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
         justification: string;
       }> = [];
 
-      for (const comment of sc.getInlineConfigNodes()) {
-        const parsed = directiveParser.parseDirective(comment.value);
-        if (!parsed) continue;
-        const { label, value, justification } = parsed;
+      for (const comment of ensureComments()) {
+        const parsed = parseInlineDirective(comment);
+        if (!parsed || parsed.disableKind === null) continue;
 
-        // Line comments are valid carriers only for line-flavored
-        // directives. Block comments accept any label. Accept both
-        // `eslint-*` and `rslint-*` prefixes (same rationale as the
-        // suffix-classification block below).
-        const lineCommentSupported =
-          /^(?:eslint|rslint)-disable-(?:next-)?line$/u.test(label);
-        if (comment.type === 'Line' && !lineCommentSupported) continue;
-
-        // `*-disable-line` is a SINGLE-LINE directive by spec — ESLint
-        // reports a problem on multi-line block comments carrying that
-        // label instead of treating them as a real suppression. Both
-        // `eslint-disable-line` and `rslint-disable-line` follow the
-        // same rule.
         if (
-          (label === 'eslint-disable-line' ||
-            label === 'rslint-disable-line') &&
+          parsed.disableKind === 'disable-line' &&
           comment.loc.start.line !== comment.loc.end.line
         ) {
           problems.push({
             ruleId: null,
-            message: `${label} comment should not span multiple lines.`,
+            message: `${parsed.label} comment should not span multiple lines.`,
             loc: comment.loc,
           });
           continue;
         }
 
-        // Accept BOTH `eslint-*` and `rslint-*` prefixes — the
-        // suppression engine (`apply-disable-directives.ts`) treats
-        // them as equivalent first-class kinds, and
-        // `getInlineConfigNodes` (above) already routes both into
-        // this loop. Without the parallel `rslint-*` arm here, plugin
-        // rules that introspect the directives via
-        // `sourceCode.getDisableDirectives()` (e.g.
-        // `unicorn/no-abusive-eslint-disable`) saw rslint-prefixed
-        // directives as missing while the engine still honored them
-        // — inspection API and engine view of the same comment
-        // disagreed.
-        const eslintSuffix = label.startsWith('eslint-')
-          ? label.slice('eslint-'.length)
-          : null;
-        const rslintSuffix = label.startsWith('rslint-')
-          ? label.slice('rslint-'.length)
-          : null;
-        const suffix = eslintSuffix ?? rslintSuffix;
-        if (
-          suffix === 'disable' ||
-          suffix === 'enable' ||
-          suffix === 'disable-next-line' ||
-          suffix === 'disable-line'
-        ) {
-          directives.push({
-            type: suffix,
-            node: comment,
-            value: value ?? '',
-            justification: justification ?? '',
-          });
-        }
+        directives.push({
+          type: parsed.disableKind,
+          node: comment,
+          value: parsed.value,
+          justification: parsed.justification,
+        });
       }
 
       _disableDirectives = { problems, directives };
