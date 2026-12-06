@@ -301,6 +301,8 @@ describe('runCLI', () => {
           },
         );
         expect(result.status, result.stderr).toBe(1);
+        expect(result.stdout).toContain('no-debugger');
+        expect(result.stdout).toContain('input.js');
       } finally {
         await cleanupTempDir(root);
       }
