@@ -193,13 +193,15 @@ func firstMarkdownH1(mdPath string) (string, error) {
 }
 
 // TestRuleStaticInvariants enforces rule implementation invariants via AST
-// inspection across internal/rules and internal/plugins:
+// inspection across internal/rules, internal/plugins, and shared helpers/rules
+// under internal/utils (mirroring .golangci.yml's rule/helper scope, excluding
+// low-level ECMAScript/minimatch3 ports):
 //   - rule.CreateRule is restricted to internal/plugins/typescript
 //   - utils.ForEachComment is not called on SourceFile.AsNode() (use ctx.Comments.All())
-//   - rule.NormalizeOptions is not called inside rules
-//   - scope.Build is not called directly (use scopeanalysis)
-//   - stdlib regexp is only used with static compile-time patterns (use esregexp for JS/dynamic patterns)
-//   - new rules must use deferred edit reporting (Report*WithDeferredFixes/Suggestions), not eager Report*WithFixes/Suggestions
+//   - rule.NormalizeOptions is not called inside rules or rule helpers
+//   - scope.Build is not called directly (outside internal/utils/scopeanalysis/scope_cache.go)
+//   - stdlib regexp is only used with compile-time constant string patterns (use esregexp for JS/dynamic patterns)
+//   - new/shared rules must use deferred edit reporting (Report*WithDeferredFixes/Suggestions), not eager Report*WithFixes/Suggestions
 func TestRuleStaticInvariants(t *testing.T) {
 	_, moduleRoot := findModule()
 	if moduleRoot == "" {
@@ -208,12 +210,20 @@ func TestRuleStaticInvariants(t *testing.T) {
 
 	legacyEagerEditFiles := loadRatchetList(t, filepath.Join(moduleRoot, "internal", "rules", "testdata", "legacy_eager_edit_files.txt"))
 	seenLegacyEager := make(map[string]bool, len(legacyEagerEditFiles))
+	// Pre-filter built once from QuoteMeta-escaped framework root names (not user input).
+	allowedQuoteMetaMustCompile := map[string]bool{
+		"internal/utils/test_framework/rules/no_commented_out_tests/no_commented_out_tests.go": true,
+	}
 
 	var violations []string
 	fset := token.NewFileSet()
 	pkgConstCache := map[string]map[constExprPos]bool{}
 
-	for _, relRoot := range []string{filepath.Join("internal", "rules"), filepath.Join("internal", "plugins")} {
+	for _, relRoot := range []string{
+		filepath.Join("internal", "rules"),
+		filepath.Join("internal", "plugins"),
+		filepath.Join("internal", "utils"),
+	} {
 		absRoot := filepath.Join(moduleRoot, relRoot)
 		err := filepath.WalkDir(absRoot, func(filePath string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -221,6 +231,9 @@ func TestRuleStaticInvariants(t *testing.T) {
 			}
 			if entry.IsDir() {
 				if entry.Name() == "testdata" || entry.Name() == "fixtures" {
+					return filepath.SkipDir
+				}
+				if relRoot == filepath.Join("internal", "utils") && (entry.Name() == "ecmascript" || entry.Name() == "minimatch3") {
 					return filepath.SkipDir
 				}
 				return nil
@@ -296,7 +309,7 @@ func TestRuleStaticInvariants(t *testing.T) {
 						violations = append(violations, fmt.Sprintf("%s:%d: Rule.Run already receives normalized options []any; do not call rule.NormalizeOptions", relSlash, line))
 					}
 				case "github.com/web-infra-dev/rslint/internal/utils/scope":
-					if fnName == "Build" {
+					if fnName == "Build" && relSlash != "internal/utils/scopeanalysis/scope_cache.go" {
 						violations = append(violations, fmt.Sprintf("%s:%d: obtain scope managers through internal/utils/scopeanalysis instead of calling scope.Build", relSlash, line))
 					}
 				case "github.com/web-infra-dev/rslint/internal/utils":
@@ -308,7 +321,7 @@ func TestRuleStaticInvariants(t *testing.T) {
 					case "Compile", "CompilePOSIX", "Match", "MatchString", "MatchReader":
 						violations = append(violations, fmt.Sprintf("%s:%d: use internal/utils/ecmascript/regexp (esregexp) instead of stdlib regexp.%s", relSlash, line, fnName))
 					case "MustCompile", "MustCompilePOSIX":
-						if len(call.Args) == 0 || !isStaticRegexpArg(filePath, fset, call.Args[0], pkgConstCache) {
+						if !allowedQuoteMetaMustCompile[relSlash] && (len(call.Args) == 0 || !isStaticRegexpArg(filePath, fset, call.Args[0], pkgConstCache)) {
 							violations = append(violations, fmt.Sprintf("%s:%d: stdlib regexp.%s requires a compile-time constant string pattern; use esregexp for dynamic/user patterns", relSlash, line, fnName))
 						}
 					}

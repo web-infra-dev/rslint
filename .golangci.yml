@@ -65,30 +65,43 @@ linters:
       enable:
         - nilness
     forbidigo:
+      analyze-types: true
       forbid:
         - pattern: '^strings\.ToLower$'
+          pkg: '^strings$'
           msg: 'A string a rule lowercases is lowercased the way JavaScript lowercases it. Use ecmascript.StringToLowerCase, which is the same answer for ASCII and the right one past it.'
         - pattern: '^strings\.ToUpper$'
+          pkg: '^strings$'
           msg: 'A string a rule uppercases is uppercased the way JavaScript uppercases it. Use ecmascript.StringToUpperCase, which grows the string where JavaScript grows it.'
         - pattern: '^strings\.TrimSpace$'
+          pkg: '^strings$'
           msg: 'The whitespace a rule trims is what JavaScript trims: ECMAScript WhiteSpace plus LineTerminator. Use ecmascript.StringTrim.'
         - pattern: '^strings\.EqualFold$'
+          pkg: '^strings$'
           msg: 'Two strings a rule compares without regard to case are compared the way whatever it is ported from compares them: use ecmascript.EqualsWhenUppercased where upstream writes toUpperCase (jsx-ast-utils looks a prop up that way) and ecmascript.EqualsWhenLowercased where it writes toLowerCase. strings.EqualFold is neither: it folds U+017F ſ onto `s` in both directions, and never folds U+0131 ı onto `i` although uppercasing does.'
         - pattern: '^unicode\.To(Upper|Lower|Title)?$'
+          pkg: '^unicode$'
           msg: 'Use ecmascript.StringToUpperCase or ecmascript.StringToLowerCase instead.'
         - pattern: '^unicode\.SimpleFold$'
+          pkg: '^unicode$'
           msg: 'Use esregexp.Canonicalize or esregexp.CaseEquivalents instead.'
         - pattern: '^unicode\.IsSpace$'
+          pkg: '^unicode$'
           msg: 'Use ecmascript.IsWhiteSpaceOrLineTerminator instead.'
         - pattern: '^strings\.ToTitle$'
+          pkg: '^strings$'
           msg: 'Use ecmascript.StringToUpperCase or ecmascript.StringToLowerCase instead.'
         - pattern: '^bytes\.(ToLower|ToUpper|EqualFold)$'
+          pkg: '^bytes$'
           msg: 'Use ecmascript string case helpers instead of Go byte case folding.'
         - pattern: '^regexp\.(Compile|CompilePOSIX|Match|MatchString|MatchReader)$'
+          pkg: '^regexp$'
           msg: 'Use internal/utils/ecmascript/regexp (esregexp) for dynamic or user-supplied JavaScript regexps; stdlib regexp is allowed only via MustCompile on static repository-authored patterns.'
         - pattern: '^rule\.NormalizeOptions$'
+          pkg: '^github\.com/web-infra-dev/rslint/internal/rule$'
           msg: 'Rule.Run already receives normalized options []any; do not call rule.NormalizeOptions inside a rule.'
         - pattern: '^scope\.Build$'
+          pkg: '^github\.com/web-infra-dev/rslint/internal/utils/scope$'
           msg: 'Obtain scope managers through internal/utils/scopeanalysis (Get, References, Declarations) rather than calling scope.Build directly.'
     depguard:
       rules:
@@ -193,7 +206,6 @@ linters:
           files:
             - '**/internal/utils/**'
             - '!**/internal/utils/**_test.go'
-            - '!**/internal/utils/test_framework/**'
           deny:
             - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
               desc: 'Shared internal/utils must not import concrete rules.'
