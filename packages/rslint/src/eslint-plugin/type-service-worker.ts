@@ -95,6 +95,7 @@ export class WorkerTypeServices {
   attachRpc(rpc: WorkerRpcDescriptor): void {
     this.rpc = rpc;
     this.rpcReqBuf = undefined;
+    this.rpcDisabled = false;
   }
 
   private ensureBridge(): WorkerBridge {

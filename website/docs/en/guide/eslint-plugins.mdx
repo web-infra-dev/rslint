@@ -1,5 +1,5 @@
 ---
-description: 'Run third-party ESLint plugin rules, including type-aware TypeScript rules, in Rslint.'
+description: 'Configure and run third-party ESLint plugin rules in Rslint, including type-aware parserServices rules (requiring TypeScript 6+), JavaScript API usage, and unsupported ESLint APIs.'
 ---
 
 # ESLint Plugin Compatibility
@@ -59,6 +59,7 @@ export default defineConfig([
 ```
 
 - **Standard `parserServices` API.** Rules read [`sourceCode.parserServices`](https://typescript-eslint.io/developers/custom-rules/#typed-rules) (`program`, `program.getTypeChecker()`, `esTreeNodeToTSNodeMap`, `tsNodeToESTreeNodeMap`), matching [typescript-eslint's typed linting API](https://typescript-eslint.io/getting-started/typed-linting/).
+- **TypeScript 6+ required for typed third-party plugins.** Third-party JavaScript ESLint plugins that read `parserServices` and compare compiler flags (such as `ts.TypeFlags` or `ts.ObjectFlags`) require `typescript >= 6` in the workspace. Rslint's type service emits TypeScript 6/7 (`tsgo`) enum values, whose bit positions changed in TypeScript 6.0 (for example, TS 6's `TypeFlags.Object` collides with TS 5.x's `TypeFlags.Union`). Built-in Go rules (including built-in `@typescript-eslint/*` type-aware rules) and `--type-check` / `--type-check-only` use Rslint's bundled Go compiler directly, and syntax-only third-party JS plugins do not inspect `parserServices` compiler enums — none of those require upgrading the workspace's `typescript` package.
 - **Project discovery and monorepos.** Use `projectService: true` for automatic `tsconfig.json` / `jsconfig.json` discovery, or pass explicit paths such as `project: ['./tsconfig.json']` or `project: ['./jsconfig.json']` (see [Type Checking](/guide/type-checking) for how projects match files and how [files outside a project](/guide/type-checking#gap-files) are handled).
 - **JavaScript files in a project.** JavaScript and JSX files included in a configured `tsconfig.json` or `jsconfig.json` use TypeScript-backed linting, matching typescript-eslint. For scope-based rules, the project's TypeScript `lib` (or `target` default) adds globals such as `URL`, while runtime names like `window` and `document` still require [`languageOptions.globals`](/config/language-options#languageoptionsglobals) — which can also override or disable `lib` globals in ESLint scope without changing what TypeScript type queries see. Files outside a project keep plain JavaScript behavior; to keep that behavior for specific scripts or config files, scope `project` or `projectService` with `files`, or disable both in a later entry with `project: false` and `projectService: false`.
 - **Files outside a project.** When no `tsconfig.json` or `jsconfig.json` matches a file (or neither `project` nor `projectService` is enabled), `esTreeNodeToTSNodeMap` and `tsNodeToESTreeNodeMap` are still available while `parserServices.program` is `null`. Custom rules should check `parserServices?.program` before running type queries.
@@ -97,6 +98,10 @@ These APIs are **not** supported in third-party plugin rules:
 | `onCodePath*` (`onCodePathStart`, `onCodePathEnd`, etc.) | ESLint code-path (control-flow) analysis is not implemented                                                               |
 | `Program.emit()` / `SourceFile.update()`                 | Read-only `Program`; emitting or mutating methods throw when called                                                       |
 | `parserOptions.project: true`                            | Use [`projectService: true`](/config/language-options#languageoptionsparseroptionsprojectservice) for automatic discovery |
+
+:::note
+Type-aware third-party JS plugins that inspect TypeScript compiler enums via `parserServices` require `typescript >= 6` in the workspace (see [Type-aware rules](#type-aware-rules)).
+:::
 
 ### Parser AST differences
 

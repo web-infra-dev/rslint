@@ -2160,3 +2160,62 @@ func (c *countingProgramVFS) GetAccessibleEntries(path string) vfs.Entries {
 	c.calls.Add(1)
 	return c.FS.GetAccessibleEntries(path)
 }
+
+func TestReclaimableCheckerPoolReplacesCanceledCheckerOnRelease(t *testing.T) {
+	const root = "/reclaimable-pool-cancel-test"
+	file := tspath.ResolvePath(root, "a.ts")
+	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		file: "export const value: number = 1;\n",
+	})
+	host := utils.CreateCompilerHost(root, fs)
+	cfg := tsoptions.NewParsedCommandLine(
+		&core.CompilerOptions{
+			Strict:       core.TSTrue,
+			NoEmit:       core.TSTrue,
+			SkipLibCheck: core.TSTrue,
+		},
+		[]string{file},
+		nil,
+		tspath.ComparePathsOptions{
+			UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
+			CurrentDirectory:          host.GetCurrentDirectory(),
+		},
+	)
+	raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false,
+		cfg,
+		host,
+		false,
+		lintprogram.NewReclaimableCheckerPoolFactory(1, []string{file}),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(raw)
+	sf := prog.GetSourceFile(file)
+	if sf == nil {
+		t.Fatal("source file missing")
+	}
+
+	c1, done1 := prog.TypeCheckerForFileExclusive(t.Context(), sf)
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	// Calling GetSuggestionDiagnostics with an already-canceled context sets c1.wasCanceled = true.
+	_ = c1.GetSuggestionDiagnostics(canceledCtx, sf)
+	if !c1.WasCanceled() {
+		done1()
+		t.Fatal("expected checker to record WasCanceled after canceled diagnostics call")
+	}
+	done1()
+
+	// Next lease MUST receive a fresh non-canceled checker and not panic on diagnostics.
+	c2, done2 := prog.TypeCheckerForFileExclusive(t.Context(), sf)
+	defer done2()
+	if c2 == c1 {
+		t.Fatal("expected reclaimableCheckerPool to replace canceled checker on release")
+	}
+	if c2.WasCanceled() {
+		t.Fatal("replacement checker unexpectedly marked WasCanceled")
+	}
+	_ = c2.GetSuggestionDiagnostics(t.Context(), sf)
+}

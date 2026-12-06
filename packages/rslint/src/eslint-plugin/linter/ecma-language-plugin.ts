@@ -529,6 +529,7 @@ function lintFileBody(
       });
     }
   }
+  const fatalTypeServiceRules = new Set<string>();
   const visitResult = visit(ast, mergedListeners, {
     cancelFlag: req.cancelFlag,
     onListenerError: ({ ruleName, selector, node, err }) => {
@@ -536,6 +537,12 @@ function lintFileBody(
       const message = (err as Error)?.message ?? String(err);
       if (!hasTypedProgram && isMissingTypeInfoError(err, message)) {
         return;
+      }
+      if (ruleName && isFatalTypeServiceError(err, message)) {
+        if (fatalTypeServiceRules.has(ruleName)) {
+          return;
+        }
+        fatalTypeServiceRules.add(ruleName);
       }
       // Structured rule-level attribution: write one ruleErrors entry
       // per (rule, listener-throw). This is what surfaces in the
@@ -776,6 +783,19 @@ function isMissingTypeInfoError(err: unknown, message: string): boolean {
       'You have used a rule which requires parserServices to be generated.',
     ) ||
     message === 'semantic queries require a typed project'
+  );
+}
+
+function isFatalTypeServiceError(err: unknown, message: string): boolean {
+  if (err instanceof Error && err.name === 'TypeServiceClosedError') {
+    return true;
+  }
+  return (
+    message === 'type service client is closed' ||
+    message.startsWith('type service session is closed') ||
+    message === 'type service session is stale or closed' ||
+    message === 'type service session is unusable after an internal panic' ||
+    message === 'file type services are closed'
   );
 }
 

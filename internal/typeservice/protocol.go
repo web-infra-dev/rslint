@@ -1,7 +1,9 @@
 package typeservice
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -283,6 +285,9 @@ func (q *Query) UnmarshalJSON(data []byte) error {
 		request = &ResolveNameRequest{}
 	default:
 		return fmt.Errorf("unsupported type service operation %q", wire.Op)
+	}
+	if bytes.Equal(bytes.TrimSpace(wire.Args), []byte("null")) {
+		return errors.New("type service request args cannot be null")
 	}
 	if err := json.Unmarshal(wire.Args, request); err != nil {
 		return err

@@ -1,6 +1,7 @@
 package typeservice
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -410,7 +412,19 @@ func (s *Session) extraSource(name string) *ast.SourceFile {
 	if f := s.extraSources[name]; f != nil {
 		return f
 	}
-	return s.extraSources[tspath.NormalizePath(name)]
+	if f := s.extraSources[tspath.NormalizePath(name)]; f != nil {
+		return f
+	}
+	if s.program != nil {
+		caseSensitive := true
+		if fs := s.program.FS(); fs != nil {
+			caseSensitive = fs.UseCaseSensitiveFileNames()
+		}
+		if path := string(tspath.ToPath(name, s.program.CurrentDirectory(), caseSensitive)); path != "" {
+			return s.extraSources[path]
+		}
+	}
+	return nil
 }
 
 // SetOnSyntaxParse installs an observer invoked the first time each syntax-only
@@ -626,7 +640,11 @@ func (s *Session) Descriptor() (Descriptor, error) {
 		}
 		return d, nil
 	}
-	options, err := json.Marshal(compilerOptions(s.program.Options()))
+	opts := s.program.Options()
+	if opts == nil {
+		opts = &core.CompilerOptions{}
+	}
+	options, err := json.Marshal(compilerOptions(opts))
 	if err != nil {
 		return Descriptor{}, err
 	}
@@ -643,12 +661,50 @@ func (s *Session) Descriptor() (Descriptor, error) {
 	return d, nil
 }
 
-// Embed the native options so nested maps such as paths retain their key order.
+// orderedPathsJSON marshals tsgo's OrderedMap[string, []string] under stdlib
+// encoding/json while preserving insertion key order. collections.OrderedMap
+// only implements go-json-experiment/json.MarshalerTo, so stdlib encoding/json
+// would otherwise serialize it as `{}`.
+type orderedPathsJSON struct {
+	m *collections.OrderedMap[string, []string]
+}
+
+func (p *orderedPathsJSON) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	first := true
+	for k, v := range p.m.Entries() {
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		kb, err := json.Marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		if v == nil {
+			v = []string{}
+		}
+		vb, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(kb)
+		buf.WriteByte(':')
+		buf.Write(vb)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+// Embed the native options and override enum/map fields whose Go JSON encoding
+// differs from TypeScript's JS CompilerOptions representation.
 type compilerOptionsJSON struct {
 	*core.CompilerOptions
-	JSX             string `json:"jsx,omitempty"`
-	ModuleDetection string `json:"moduleDetection,omitempty"`
-	NewLine         *int   `json:"newLine,omitempty"`
+	JSX             string            `json:"jsx,omitempty"`
+	ModuleDetection string            `json:"moduleDetection,omitempty"`
+	NewLine         *int              `json:"newLine,omitempty"`
+	Paths           *orderedPathsJSON `json:"paths,omitempty"`
 }
 
 func compilerOptions(opts *core.CompilerOptions) compilerOptionsJSON {
@@ -671,19 +727,32 @@ func compilerOptions(opts *core.CompilerOptions) compilerOptionsJSON {
 		value := int(opts.NewLine) - 1
 		options.NewLine = &value
 	}
+	if opts.Paths != nil {
+		options.Paths = &orderedPathsJSON{m: opts.Paths}
+	}
 	return options
 }
 
-var formatExtensions = []string{tspath.ExtensionMts, tspath.ExtensionMjs, tspath.ExtensionCts, tspath.ExtensionCjs}
+var formatExtensions = []string{
+	tspath.ExtensionMts,
+	tspath.ExtensionMjs,
+	tspath.ExtensionDmts,
+	tspath.ExtensionCts,
+	tspath.ExtensionCjs,
+	tspath.ExtensionDcts,
+}
 
 func (s *Session) source(f *ast.SourceFile) Source {
 	source := syntaxSource(f)
 	source.Packages = s.program.PackageNamesForSourceFile(f)
 	source.External = s.program.IsSourceFileFromExternalLibrary(f)
 	source.DefaultLibrary = s.program.IsSourceFileDefaultLibrary(f)
-	resolution := s.program.Options().GetModuleResolutionKind()
+	resolution := core.ModuleResolutionKindUnknown
+	if opts := s.program.Options(); opts != nil {
+		resolution = opts.GetModuleResolutionKind()
+	}
 	if resolution == core.ModuleResolutionKindNode16 || resolution == core.ModuleResolutionKindNodeNext ||
-		strings.Contains(source.FileName, "/node_modules/") || tspath.FileExtensionIsOneOf(source.FileName, formatExtensions) {
+		strings.Contains(strings.ToLower(source.FileName), "/node_modules/") || tspath.FileExtensionIsOneOf(source.FileName, formatExtensions) {
 		source.ImpliedNodeFormat = s.program.SourceFileMetadata(f).ImpliedNodeFormat
 	}
 	return source
@@ -713,9 +782,11 @@ func isNodeRecordRequest(req Request) (*NodeRequest, bool) {
 // Returned packet slices may alias immutable session cache entries and must be
 // treated as read-only by callers.
 func (s *Session) QueryBatch(ctx context.Context, queries []Query) (packets [][]byte, err error) {
+	// Only panics inside checkBatch (while holding checkMu) may touch or
+	// corrupt the checker and therefore poison the session. Panics outside
+	// checkBatch are still recovered as errors without poisoning s.checker.
 	defer func() {
 		if value := recover(); value != nil {
-			s.poisoned.Store(true)
 			packets = nil
 			err = fmt.Errorf("type service: %v", value)
 		}
@@ -731,14 +802,6 @@ func (s *Session) QueryBatch(ctx context.Context, queries []Query) (packets [][]
 	}
 	s.lifeMu.RLock()
 	defer s.lifeMu.RUnlock()
-	// Mark the session poisoned before releasing lifeMu so concurrent callers
-	// synchronized with lifeMu cannot miss a panic during unwind.
-	defer func() {
-		if value := recover(); value != nil {
-			s.poisoned.Store(true)
-			panic(value)
-		}
-	}()
 	if s.poisoned.Load() {
 		return nil, ErrPoisoned
 	}
@@ -765,6 +828,14 @@ func (s *Session) QueryBatch(ctx context.Context, queries []Query) (packets [][]
 			f := s.sourceFile(ref.File)
 			if s.syntaxOnly && f == nil {
 				return nil, errors.New("foreign syntax service source")
+			}
+			_, isNodeRec := isNodeRecordRequest(q.Request)
+			_, isProgram := q.Request.(*ProgramRequest)
+			if isNodeRec && ref.Token != nil {
+				return nil, errors.New("node record requires an indexed compiler node")
+			}
+			if !s.syntaxOnly && !isNodeRec && !isProgram && f != nil && p != nil && !p.OwnsSourceFile(f) {
+				return nil, errors.New("semantic queries require a source file in Program")
 			}
 			natives[i], err = resolveNode(f, *ref)
 			if err != nil {
@@ -801,7 +872,7 @@ func (s *Session) QueryBatch(ctx context.Context, queries []Query) (packets [][]
 			continue
 		}
 		if r, ok := queries[start].Request.(*ProgramRequest); ok {
-			results[start], err = programQuery(ctx, s, p, r, natives[start])
+			results[start], err = s.runProgramQuery(ctx, p, r, natives[start])
 			if err != nil {
 				return nil, err
 			}
@@ -974,13 +1045,16 @@ func (s *Session) checkBatch(ctx context.Context, queries []Query, natives []*as
 	if c == nil {
 		return errors.New("program cannot provide type services")
 	}
+	if c.WasCanceled() {
+		return fmt.Errorf("%w: type service checker was canceled", ErrClosed)
+	}
 	if s.checker == nil {
 		s.checker = c
 		s.types = make(map[uint32]*checker.Type)
 		s.symbols = make(map[uint32]*ast.Symbol)
 		s.signatures = make(map[uint32]*checker.Signature)
 	} else if c != s.checker {
-		return errors.New("type service checker identity changed")
+		return fmt.Errorf("%w: type service checker identity changed", ErrClosed)
 	}
 	for i, q := range queries {
 		if packets[i] != nil || results[i] != nil {
@@ -997,6 +1071,9 @@ func (s *Session) checkBatch(ctx context.Context, queries []Query, natives []*as
 		if err != nil {
 			return err
 		}
+		if c.WasCanceled() {
+			return fmt.Errorf("%w: type service checker was canceled", ErrClosed)
+		}
 		if tag, id, isRec := directRecordCacheKey(q.Request); isRec {
 			topCacheable[i] = s.isCacheableRecord(tag, id)
 		}
@@ -1008,6 +1085,21 @@ func (s *Session) checkBatch(ctx context.Context, queries []Query, natives []*as
 		}
 	}
 	return nil
+}
+
+// runProgramQuery isolates checker-backed Program diagnostics so a panic inside
+// tsgo's shared checker pool still poisons the session.
+func (s *Session) runProgramQuery(ctx context.Context, p *program.Program, r *ProgramRequest, native *ast.Node) (Result, error) {
+	switch r.Op {
+	case "globalDiagnostics", "semanticDiagnostics", "declarationDiagnostics":
+		defer func() {
+			if value := recover(); value != nil {
+				s.poisoned.Store(true)
+				panic(value)
+			}
+		}()
+	}
+	return programQuery(ctx, s, p, r, native)
 }
 
 func (s *Session) typeByID(id uint32) (*checker.Type, error) {

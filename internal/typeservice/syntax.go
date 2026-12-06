@@ -27,6 +27,9 @@ func nodeFacts(file *ast.SourceFile, node *ast.Node) NodeFacts {
 			return nil
 		}
 		ref := reference(n)
+		if ref == nil {
+			return nil
+		}
 		if int(ref.Index) < len(table.Nodes) {
 			n = table.Nodes[ref.Index]
 		}
@@ -59,6 +62,9 @@ func nodeFacts(file *ast.SourceFile, node *ast.Node) NodeFacts {
 	}
 	for current := node; current != nil; current = syntaxParent(current) {
 		current = add(current)
+		if current == nil {
+			break
+		}
 		add(syntaxName(current))
 	}
 	return facts
@@ -94,13 +100,13 @@ func nodeReference(p *program.Program, n *ast.Node) *NodeRef {
 	}
 	f := ast.GetSourceFileOfNode(n)
 	if f == nil || !p.OwnsSourceFile(f) {
-		panic("declaration is outside Program")
+		return nil
 	}
 	return indexedNodeReference(f, encoder.GetNodeIndexTable(f), n)
 }
 
 func indexedNodeReference(f *ast.SourceFile, table *encoder.NodeIndexTable, n *ast.Node) *NodeRef {
-	if n == nil {
+	if n == nil || f == nil || table == nil {
 		return nil
 	}
 	index := uint32(0)
@@ -111,7 +117,7 @@ func indexedNodeReference(f *ast.SourceFile, table *encoder.NodeIndexTable, n *a
 		index = table.GetIndex(n)
 	}
 	if index == 0 {
-		panic("declaration has no compiler node handle")
+		return nil
 	}
 	return &NodeRef{File: f.FileName(), Index: index}
 }
@@ -131,7 +137,7 @@ func resolveNode(f *ast.SourceFile, node NodeRef) (*ast.Node, error) {
 	token := node.Token
 	positions := f.GetPositionMap()
 	pos, end := positions.UTF16ToUTF8(token.Pos), positions.UTF16ToUTF8(token.End)
-	if pos < parent.Pos() || end < pos || end > parent.End() {
+	if pos < 0 || end > len(f.Text()) || pos < parent.Pos() || end < pos || end > parent.End() {
 		return nil, errors.New("invalid compiler token range")
 	}
 	if token.Kind == ast.KindSyntaxList {
@@ -142,93 +148,111 @@ func resolveNode(f *ast.SourceFile, node NodeRef) (*ast.Node, error) {
 	if !ast.IsTokenKind(token.Kind) {
 		return nil, errors.New("invalid compiler token kind")
 	}
-	tokenStart, flags, ok := scanValidatedToken(f, token.Kind, pos, end)
+	tokenStart, tokenValue, flags, ok := scanValidatedToken(f, token.Kind, pos, end)
 	if !ok {
 		return nil, errors.New("compiler token does not match source")
 	}
-	return createEphemeralToken(f, token.Kind, pos, tokenStart, end, parent, flags), nil
+	return createEphemeralToken(f, token.Kind, pos, tokenStart, end, tokenValue, parent, flags), nil
 }
 
 // scanValidatedToken verifies that a client-supplied token kind and range match
 // the actual source text without writing into the shared SourceFile tokenCache.
-func scanValidatedToken(f *ast.SourceFile, kind ast.Kind, pos, end int) (int, ast.TokenFlags, bool) {
+func scanValidatedToken(f *ast.SourceFile, kind ast.Kind, pos, end int) (int, string, ast.TokenFlags, bool) {
 	s := scanner.GetScannerForSourceFile(f, pos)
 	scanned := s.Token()
 	if (scanned == kind || (kind == ast.KindIdentifier && ast.IsKeywordKind(scanned))) && s.TokenEnd() == end {
-		return s.TokenStart(), s.TokenFlags(), true
+		return s.TokenStart(), s.TokenValue(), s.TokenFlags(), true
 	}
 	switch kind {
 	case ast.KindGreaterThanToken, ast.KindGreaterThanGreaterThanToken, ast.KindGreaterThanEqualsToken,
 		ast.KindGreaterThanGreaterThanEqualsToken, ast.KindGreaterThanGreaterThanGreaterThanToken,
 		ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
 		if s.ReScanGreaterThanToken() == kind && s.TokenEnd() == end {
-			return s.TokenStart(), s.TokenFlags(), true
+			return s.TokenStart(), s.TokenValue(), s.TokenFlags(), true
 		}
 	case ast.KindLessThanToken:
 		if s.ReScanLessThanToken() == kind && s.TokenEnd() == end {
-			return s.TokenStart(), s.TokenFlags(), true
+			return s.TokenStart(), s.TokenValue(), s.TokenFlags(), true
 		}
 	case ast.KindQuestionToken:
-		if s.ReScanQuestionToken() == kind && s.TokenEnd() == end {
-			return s.TokenStart(), s.TokenFlags(), true
+		if scanned == ast.KindQuestionQuestionToken && s.ReScanQuestionToken() == kind && s.TokenEnd() == end {
+			return s.TokenStart(), s.TokenValue(), s.TokenFlags(), true
 		}
 	case ast.KindRegularExpressionLiteral:
 		if s.ReScanSlashToken() == kind && s.TokenEnd() == end {
-			return s.TokenStart(), s.TokenFlags(), true
+			return s.TokenStart(), s.TokenValue(), s.TokenFlags(), true
 		}
 	case ast.KindTemplateMiddle, ast.KindTemplateTail:
-		if s.ReScanTemplateToken(false) == kind && s.TokenEnd() == end {
-			return s.TokenStart(), s.TokenFlags(), true
+		if scanned == ast.KindCloseBraceToken && s.ReScanTemplateToken(false) == kind && s.TokenEnd() == end {
+			return s.TokenStart(), s.TokenValue(), s.TokenFlags(), true
 		}
 	case ast.KindJsxText, ast.KindJsxTextAllWhiteSpaces, ast.KindLessThanSlashToken:
 		if s.ReScanJsxToken(true) == kind && s.TokenEnd() == end {
-			return s.TokenStart(), s.TokenFlags(), true
+			return s.TokenStart(), s.TokenValue(), s.TokenFlags(), true
 		}
 	case ast.KindHashToken:
 		if s.ReScanHashToken() == kind && s.TokenEnd() == end {
-			return s.TokenStart(), s.TokenFlags(), true
+			return s.TokenStart(), s.TokenValue(), s.TokenFlags(), true
 		}
-	case ast.KindAsteriskEqualsToken:
-		if s.ReScanAsteriskEqualsToken() == kind && s.TokenEnd() == end {
-			return s.TokenStart(), s.TokenFlags(), true
+	case ast.KindEqualsToken:
+		if scanned == ast.KindAsteriskEqualsToken && s.ReScanAsteriskEqualsToken() == kind && s.TokenEnd() == end {
+			return s.TokenStart(), s.TokenValue(), s.TokenFlags(), true
 		}
 	case ast.KindStringLiteral:
 		if s.ReScanJsxAttributeValue() == kind && s.TokenEnd() == end {
-			return s.TokenStart(), s.TokenFlags(), true
+			return s.TokenStart(), s.TokenValue(), s.TokenFlags(), true
 		}
 	}
-	return 0, ast.TokenFlagsNone, false
+	return 0, "", ast.TokenFlagsNone, false
+}
+
+// templateRawText strips template delimiters (` / } / ${) from a scanned token
+// slice, matching tsgo parser.getTemplateLiteralRawText.
+func templateRawText(raw string, endLen int, flags ast.TokenFlags) string {
+	if len(raw) < 1 {
+		return ""
+	}
+	if flags&ast.TokenFlagsUnterminated != 0 {
+		return raw[1:]
+	}
+	if len(raw) < 1+endLen {
+		return ""
+	}
+	return raw[1 : len(raw)-endLen]
 }
 
 // createEphemeralToken builds a request-local token node without mutating
 // SourceFile.tokenCache.
-func createEphemeralToken(f *ast.SourceFile, kind ast.Kind, pos, tokenStart, end int, parent *ast.Node, flags ast.TokenFlags) *ast.Node {
+func createEphemeralToken(f *ast.SourceFile, kind ast.Kind, pos, tokenStart, end int, tokenValue string, parent *ast.Node, flags ast.TokenFlags) *ast.Node {
 	factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
-	text := f.Text()[tokenStart:end]
+	rawText := ""
+	if tokenStart >= 0 && tokenStart <= end && end <= len(f.Text()) {
+		rawText = f.Text()[tokenStart:end]
+	}
 	var tok *ast.Node
 	switch kind {
 	case ast.KindNumericLiteral:
-		tok = factory.NewNumericLiteral(text, flags)
+		tok = factory.NewNumericLiteral(tokenValue, flags)
 	case ast.KindBigIntLiteral:
-		tok = factory.NewBigIntLiteral(text, flags)
+		tok = factory.NewBigIntLiteral(tokenValue, flags)
 	case ast.KindStringLiteral:
-		tok = factory.NewStringLiteral(text, flags)
+		tok = factory.NewStringLiteral(tokenValue, flags)
 	case ast.KindJsxText, ast.KindJsxTextAllWhiteSpaces:
-		tok = factory.NewJsxText(text, kind == ast.KindJsxTextAllWhiteSpaces)
+		tok = factory.NewJsxText(tokenValue, kind == ast.KindJsxTextAllWhiteSpaces)
 	case ast.KindRegularExpressionLiteral:
-		tok = factory.NewRegularExpressionLiteral(text, flags)
+		tok = factory.NewRegularExpressionLiteral(tokenValue, flags)
 	case ast.KindNoSubstitutionTemplateLiteral:
-		tok = factory.NewNoSubstitutionTemplateLiteral(text, flags)
+		tok = factory.NewNoSubstitutionTemplateLiteral(tokenValue, flags)
 	case ast.KindTemplateHead:
-		tok = factory.NewTemplateHead(text, "", flags)
+		tok = factory.NewTemplateHead(tokenValue, templateRawText(rawText, 2, flags), flags)
 	case ast.KindTemplateMiddle:
-		tok = factory.NewTemplateMiddle(text, "", flags)
+		tok = factory.NewTemplateMiddle(tokenValue, templateRawText(rawText, 2, flags), flags)
 	case ast.KindTemplateTail:
-		tok = factory.NewTemplateTail(text, "", flags)
+		tok = factory.NewTemplateTail(tokenValue, templateRawText(rawText, 1, flags), flags)
 	case ast.KindIdentifier:
-		tok = factory.NewIdentifier(text)
+		tok = factory.NewIdentifier(tokenValue)
 	case ast.KindPrivateIdentifier:
-		tok = factory.NewPrivateIdentifier(text)
+		tok = factory.NewPrivateIdentifier(tokenValue)
 	default:
 		tok = factory.NewToken(kind)
 	}

@@ -460,6 +460,8 @@ function forEachSyntaxChild(
   };
 
   const kind = node.kind;
+  // TypeScript's forEachChildInJSDocSignature intentionally ignores cbNodes
+  // and visits typeParameters/parameters elements individually via cbNode.
   if (kind === SyntaxKind.JSDocSignature) return node.forEachChild(visit);
   if (
     kind !== SyntaxKind.JSDoc &&
@@ -689,13 +691,16 @@ export class GenerationSyntaxViews {
               Number(this.translateKind(SyntaxKind[child.kind])) === tokenKind;
             let child = children.find(matches);
             if (!child) {
-              const list = children.find(
-                (n) =>
+              for (const n of children) {
+                if (
                   n.kind === SyntaxKind.SyntaxList &&
                   n.pos <= tokenPos &&
-                  tokenEnd <= n.end,
-              );
-              child = list?.getChildren().find(matches);
+                  tokenEnd <= n.end
+                ) {
+                  child = n.getChildren().find(matches);
+                  if (child) break;
+                }
+              }
             }
             if (child instanceof RemoteNode) return this.ref(child);
             if (child && child.parent instanceof RemoteNode) {
@@ -722,11 +727,13 @@ export class GenerationSyntaxViews {
   }
 
   parseTreeLocation(node: object | undefined): NodeRef | undefined {
-    if (!node) return undefined;
+    if (!isObject(node)) return undefined;
     const ref = this.sourceLocation(node);
     if (ref) return ref;
+    const seen = new Set<object>([node]);
     let original = getProp(node, 'original');
-    while (isObject(original)) {
+    while (isObject(original) && !seen.has(original)) {
+      seen.add(original);
       const source = this.sourceLocation(original);
       if (source) return source;
       original = getProp(original, 'original');
@@ -955,7 +962,9 @@ export class GenerationSyntaxViews {
         ? 'EndOfFileToken'
         : name === 'JSDocUnknownTag'
           ? 'JSDocTag'
-          : name;
+          : name === 'LastUnaryOperator'
+            ? 'TildeToken'
+            : name;
     const result = getProp(this.typescript.SyntaxKind, normalized);
     if (typeof result !== 'number') unsupported(`SyntaxKind.${normalized}`);
     return result;
@@ -1420,6 +1429,16 @@ export class GenerationSyntaxViews {
       const text = getProp(raw, 'text');
       if (typeof text !== 'string') return undefined;
       return text.startsWith('__') ? `_${text}` : text;
+    }
+    if (key === 'tokenFlags') {
+      const flags = getProp(raw, key);
+      // Mask to TypeScript 6's 16-bit TokenFlags range (strips tsgo-only bits >= 1<<16).
+      return typeof flags === 'number' ? flags & 0xffff : flags;
+    }
+    if (key === 'templateFlags') {
+      const flags = getProp(raw, key);
+      // Mask to TypeScript 6's TemplateLiteralLikeFlags (0x1c08, stripping Unterminated bit).
+      return typeof flags === 'number' ? flags & 0x1c08 : flags;
     }
     return getProp(raw, key);
   }

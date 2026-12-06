@@ -178,13 +178,12 @@ export function encodeBinaryTypeQuery(
     },
     kind: number,
   ): number => {
-    const presence =
-      (args.node !== undefined ? 1 : 0) | (args.flags !== undefined ? 2 : 0);
+    const presence = (args.node != null ? 1 : 0) | (args.flags != null ? 2 : 0);
     if (!w.u8(code) || !w.u32(args.id) || !w.u8(presence) || !w.u32(kind)) {
       return 0;
     }
-    if (args.flags !== undefined && !w.u32(args.flags)) return 0;
-    if (args.node !== undefined && !w.nodeRef(args.node, fileIndex)) return 0;
+    if (args.flags != null && !w.u32(args.flags)) return 0;
+    if (args.node != null && !w.nodeRef(args.node, fileIndex)) return 0;
     return w.pos;
   };
 

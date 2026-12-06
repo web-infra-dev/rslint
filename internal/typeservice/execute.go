@@ -186,6 +186,9 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 				native.Kind != ast.KindIdentifier {
 				return nil, errors.New("expected export specifier or identifier")
 			}
+			if hasUnboundJSDocContext(remapBoundNode(native)) {
+				return Handle(0), nil
+			}
 			return Handle(s.symbolID(c.GetExportSpecifierLocalTargetSymbol(native))), nil
 		case "propertySymbolOfDestructuringAssignment":
 			if native.Kind != ast.KindIdentifier || native.Parent == nil || native.Parent.Parent == nil {
@@ -195,23 +198,46 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 		case "jsxIntrinsicTagNamesAt":
 			return s.namedSymbols(c.GetJsxIntrinsicTagNamesAt(native)), nil
 		case "constantValue":
+			evaluate, err := validateConstantValueNode(native)
+			if err != nil {
+				return nil, err
+			}
+			if !evaluate {
+				return Literal{}, nil
+			}
 			return constantValue(c.GetConstantValue(native)), nil
 		case "isOptionalParameter":
-			return Boolean(checker.Checker_isOptionalParameter(c, native)), nil
+			target := remapBoundNode(native)
+			if !ast.IsParameterDeclaration(target) {
+				return Boolean(false), nil
+			}
+			if target.Initializer() != nil && !canGetSignatureFromDeclaration(target.Parent) {
+				return Boolean(false), nil
+			}
+			return Boolean(checker.Checker_isOptionalParameter(c, target)), nil
 		case "isImplementationOfOverload":
 			return overloadImplementation(c, native), nil
 		case "type":
-			switch native.Kind {
-			case ast.KindJSDocPropertyTag, ast.KindJSDocTypedefTag, ast.KindJSDocCallbackTag:
-				if bound := boundJSDocDeclaration(native); bound != nil {
-					native = bound
-				}
+			target := remapBoundNode(native)
+			if !isSafeSymbolLocation(target) ||
+				(ast.IsTypeDeclaration(target) && target.Symbol() == nil) {
+				return Handle(s.typeID(c.GetErrorType())), nil
 			}
-			return Handle(s.typeID(c.GetTypeAtLocation(native))), nil
+			return Handle(s.typeID(c.GetTypeAtLocation(target))), nil
 		case "fromTypeNode":
-			return Handle(s.typeID(c.GetTypeFromTypeNode(native))), nil
+			target := remapBoundNode(native)
+			if target.Parent == nil || target.Kind == ast.KindSourceFile || target.Kind == ast.KindEndOfFile {
+				return nil, errors.New("cannot resolve type from root or EOF node")
+			}
+			if hasUnboundJSDocContext(target) {
+				return Handle(s.typeID(c.GetErrorType())), nil
+			}
+			return Handle(s.typeID(c.GetTypeFromTypeNode(target))), nil
 		case "context":
-			if !ast.IsExpression(native) {
+			if native.Parent == nil || (!ast.IsExpression(native) && native.Kind != ast.KindJsxNamespacedName) {
+				return Handle(0), nil
+			}
+			if hasUnboundJSDocContext(remapBoundNode(native)) {
 				return Handle(0), nil
 			}
 			return Handle(s.typeID(c.GetContextualType(native, checker.ContextFlagsNone))), nil
@@ -221,18 +247,23 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 			if native.Kind == ast.KindSourceFile && !ast.IsExternalModule(native.AsSourceFile()) {
 				return Handle(0), nil
 			}
-			return Handle(s.symbolID(c.GetSymbolAtLocation(native))), nil
-		case "signature":
-			if native.Kind == ast.KindJSDocSignature {
-				if bound := boundJSDocDeclaration(native); bound != nil {
-					native = bound
-				}
-			}
-			if !ast.IsFunctionLike(native) {
+			if !isSafeSymbolLocation(remapBoundNode(native)) {
 				return Handle(0), nil
 			}
-			return Handle(s.signatureID(c.GetSignatureFromDeclaration(native))), nil
+			return Handle(s.symbolID(c.GetSymbolAtLocation(native))), nil
+		case "signature":
+			target := remapBoundNode(native)
+			if !ast.IsFunctionLike(target) {
+				return Handle(0), nil
+			}
+			if !canGetSignatureFromDeclaration(target) {
+				return nil, errors.New("signature declaration is unbound or missing required symbols")
+			}
+			return Handle(s.signatureID(c.GetSignatureFromDeclaration(target))), nil
 		case "shorthandValueSymbol":
+			if hasUnboundJSDocContext(remapBoundNode(native)) {
+				return Handle(0), nil
+			}
 			return Handle(s.symbolID(c.GetShorthandAssignmentValueSymbol(native))), nil
 		case "suggestionDiagnostics":
 			if native.Kind != ast.KindSourceFile {
@@ -263,15 +294,16 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 		case "validPropertyAccess":
 			switch native.Kind {
 			case ast.KindPropertyAccessExpression, ast.KindQualifiedName, ast.KindImportType:
+				if hasUnboundJSDocContext(remapBoundNode(native)) {
+					return Boolean(false), nil
+				}
 				return Boolean(c.IsValidPropertyAccess(native, string(r.Name))), nil
 			default:
 				return nil, errors.New("expected property access, qualified name, or import type")
 			}
 		case "parameterPropertySymbols":
-			if !ast.IsParameterPropertyDeclaration(native, native.Parent) ||
-				native.Parent == nil || native.Parent.Parent == nil ||
-				native.Parent.Locals() == nil || native.Parent.Parent.Symbol() == nil {
-				return nil, errors.New("parameter is not a parameter property declaration")
+			if !hasParameterPropertySymbols(native, string(r.Name)) {
+				return nil, errors.New("parameter is not a parameter property declaration with matching symbols")
 			}
 			param, prop := c.GetSymbolsOfParameterPropertyDeclaration(native, string(r.Name))
 			ids := Handles{}
@@ -286,6 +318,9 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 	case *ContextualArgumentRequest:
 		if !ast.IsCallLikeExpression(native) {
 			return Handle(0), nil
+		}
+		if r.Index < 0 {
+			return nil, errors.New("argument index must be non-negative")
 		}
 		return Handle(s.typeID(c.GetContextualTypeForArgumentAtIndex(native, r.Index))), nil
 	case *TypeRequest:
@@ -309,10 +344,11 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 		case "widened":
 			return Handle(s.typeID(c.GetWidenedType(t))), nil
 		case "baseTypes":
-			if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
-				t = t.Target()
+			target, ok := baseTypesTarget(t)
+			if !ok {
+				return Handles{}, nil
 			}
-			return s.typeIDs(c.GetBaseTypes(t)), nil
+			return s.typeIDs(c.GetBaseTypes(target)), nil
 		case "defaultType":
 			return Handle(s.typeID(c.GetDefaultFromTypeParameter(t))), nil
 		case "declaredIndexInfos":
@@ -326,7 +362,7 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 			}
 			return Handle(s.typeID(checker.InterfaceType_thisType(iface))), nil
 		case "mappedFields":
-			if t.ObjectFlags()&checker.ObjectFlagsMapped == 0 {
+			if !isMappedObjectType(t) {
 				return Handles(nil), nil
 			}
 			mapped := t.AsMappedType()
@@ -339,6 +375,9 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 		case "properties":
 			return s.namedSymbols(c.GetPropertiesOfType(t)), nil
 		case "typeArguments":
+			if !isTypeReferenceWithTarget(t) {
+				return Handles{}, nil
+			}
 			return s.typeIDs(c.GetTypeArguments(t)), nil
 		case "isArray":
 			return Boolean(c.IsArrayType(t)), nil
@@ -375,8 +414,14 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 		case "isUndefinedSymbol":
 			return Boolean(c.GetUndefinedSymbol() == sym), nil
 		case "aliasedSymbol":
+			if !canResolveAlias(sym) {
+				return nil, errors.New("symbol is not an alias")
+			}
 			return Handle(s.symbolID(c.GetAliasedSymbol(sym))), nil
 		case "immediateAliasedSymbol":
+			if !canResolveAlias(sym) {
+				return nil, errors.New("symbol is not an alias")
+			}
 			return Handle(s.symbolID(c.GetImmediateAliasedSymbol(sym))), nil
 		case "isUnknownSymbol":
 			return Boolean(c.IsUnknownSymbol(sym)), nil
@@ -399,7 +444,7 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 			return &SymbolFact{
 				Name:        symbolName(sym),
 				EscapedName: ast.EscapeSymbolName(sym.Name),
-				Flags:       uint32(sym.Flags),
+				Flags:       uint32(sym.Flags & publicSymbolFlagsMask),
 				CheckFlags:  jsCheckFlags(sym.CheckFlags),
 				nodes:       declarations,
 				valueNode:   value,
@@ -518,9 +563,15 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 		if err != nil {
 			return nil, err
 		}
+		if native != nil && (isDefaultClauseExpressionToken(native) ||
+			hasUnboundJSDocContext(remapBoundNode(native)) ||
+			(ast.IsDeclarationName(native) && native.Parent != nil &&
+				ast.IsSetAccessorDeclaration(native.Parent) && native.Parent.Symbol() == nil)) {
+			return Handle(s.typeID(c.GetTypeOfSymbol(sym))), nil
+		}
 		return Handle(s.typeID(c.GetTypeOfSymbolAtLocation(sym, native))), nil
 	case *ResolveNameRequest:
-		return Handle(s.symbolID(resolveName(c, string(r.Name), native, ast.SymbolFlags(r.Kind), r.ExcludeGlobals))), nil
+		return Handle(s.symbolID(resolveName(c, string(r.Name), native, ast.SymbolFlags(r.Kind)&publicSymbolFlagsMask, r.ExcludeGlobals))), nil
 	case *AssignableRequest:
 		source, err := s.typeByID(r.Source)
 		if err != nil {
@@ -549,8 +600,11 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 		}
 		return IndexInfos{s.indexInfo(info)}, nil
 	case *ScopeSymbolsRequest:
-		return s.namedSymbols(symbolsInScope(c, native, ast.SymbolFlags(r.Meaning))), nil
+		return s.namedSymbols(symbolsInScope(c, native, ast.SymbolFlags(r.Meaning)&publicSymbolFlagsMask)), nil
 	case *ParameterTypeRequest:
+		if r.Position < 0 {
+			return nil, errors.New("parameter position must be non-negative")
+		}
 		sig, err := s.signatureByID(r.ID)
 		if err != nil {
 			return nil, err
@@ -562,6 +616,9 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 		value := r.Value
 		switch r.NonFinite {
 		case "":
+			if value == 0 {
+				value = 0 // normalize -0 to +0
+			}
 		case "NaN":
 			value = math.NaN()
 		case "Infinity":
@@ -573,12 +630,11 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 		}
 		return Handle(s.typeID(checker.Checker_getNumberLiteralType(c, jsnum.Number(value)))), nil
 	case *BigIntLiteralRequest:
-		text := r.Base10Value
-		if text == "" {
-			text = "0"
+		pseudo, err := parseBigIntLiteral(r.Negative, r.Base10Value)
+		if err != nil {
+			return nil, err
 		}
-		negative := r.Negative && text != "0"
-		return Handle(s.typeID(checker.Checker_getBigIntLiteralType(c, jsnum.PseudoBigInt{Negative: negative, Base10Value: text}))), nil
+		return Handle(s.typeID(checker.Checker_getBigIntLiteralType(c, pseudo))), nil
 	case *NullableTypeRequest:
 		t, err := s.typeByID(r.ID)
 		if err != nil {
@@ -744,9 +800,9 @@ func (s *Session) executePrint(c *checker.Checker, r *PrintRequest, native *ast.
 		}
 		flags := checker.SymbolFormatFlagsAllowAnyNodeKind
 		if r.Flags != nil {
-			flags = checker.SymbolFormatFlags(*r.Flags)
+			flags = checker.SymbolFormatFlags(*r.Flags) & publicSymbolFormatFlagsMask
 		}
-		return Text(c.SymbolToStringEx(sym, native, ast.SymbolFlags(r.Kind), flags)), nil
+		return Text(c.SymbolToStringEx(sym, native, ast.SymbolFlags(r.Kind)&publicSymbolFlagsMask, flags)), nil
 	case "typeNode":
 		t, err := s.typeByID(r.ID)
 		if err != nil {
@@ -755,6 +811,11 @@ func (s *Session) executePrint(c *checker.Checker, r *PrintRequest, native *ast.
 		var builderFlags nodebuilder.Flags
 		if r.Flags != nil {
 			builderFlags = nodebuilder.Flags(*r.Flags)
+		}
+		if native == nil {
+			// Avoid nil contextFile deref in the node builder when formatting
+			// node_modules symbol specifiers under node16/nodenext.
+			builderFlags |= nodebuilder.FlagsAllowNodeModulesRelativePaths
 		}
 		builder := checker.NewNodeBuilder(c, printer.NewEmitContext())
 		node := builder.TypeToTypeNode(t, native, builderFlags, nodebuilder.InternalFlagsNone, nil)
@@ -888,8 +949,13 @@ func diagnosticFacts(diagnostics []*ast.Diagnostic) SuggestionDiagnostics {
 			d.FilePath = string(f.Path())
 			positions := f.GetPositionMap()
 			start := positions.UTF8ToUTF16(diagnostic.Pos())
-			d.Start = uint32(start)
-			d.Length = uint32(positions.UTF8ToUTF16(diagnostic.End()) - start)
+			end := positions.UTF8ToUTF16(diagnostic.End())
+			if start >= 0 {
+				d.Start = uint32(start)
+				if end >= start {
+					d.Length = uint32(end - start)
+				}
+			}
 		}
 		result[i] = d
 	}
