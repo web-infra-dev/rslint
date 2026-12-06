@@ -809,6 +809,35 @@ describe('apply-disable-directives: final-line EOF offsets and line-boundary ord
     );
     expect(line2ColMinusOneHalf.ruleErrors ?? []).toEqual([]);
     expect(line2ColMinusOneHalf.diagnostics).toEqual([]);
+
+    // NaN column matches ESLint's compareLocations: line 1's closing enable at
+    // (2, -1) does not fire because `-1 - NaN <= 0` is false, while line 2's
+    // disable at (2, 0) also does not fire (`0 - NaN <= 0` is false).
+    const nanColLine1Disabled = lintFile(
+      {
+        filePath: 'nan-col-line1.js',
+        text: 'first(); // eslint-disable-line stub/probe\nsecond();\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAt(2, Number.NaN),
+    );
+    expect(nanColLine1Disabled.ruleErrors ?? []).toEqual([]);
+    expect(nanColLine1Disabled.diagnostics).toEqual([]);
+
+    const nanColLine2Disabled = lintFile(
+      {
+        filePath: 'nan-col-line2.js',
+        text: 'first();\nsecond(); // eslint-disable-line stub/probe\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAt(2, Number.NaN),
+    );
+    expect(nanColLine2Disabled.ruleErrors ?? []).toEqual([]);
+    expect(nanColLine2Disabled.diagnostics).toHaveLength(1);
   });
 
   test('plugin mutations to comments, getDisableDirectives, or getInlineConfigNodes cannot alter suppression', () => {

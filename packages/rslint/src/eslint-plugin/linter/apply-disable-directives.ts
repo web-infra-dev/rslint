@@ -175,15 +175,19 @@ function isLineDisabled(
   loc: LocPosition,
   ruleName: string,
 ): boolean {
-  // ESLint's line-disable interval spans 0-based `[(L, 0), (L + 1, -1))`:
-  //   - `column >= 0` falls inside line `L`'s interval.
-  //   - `column < -1` precedes `(L, -1)` and still falls inside line `L - 1`.
-  //   - `[-1, 0)` (including `-1` and fractional values like `-0.5`) and `NaN`
-  //     fall outside both intervals and remain unsuppressed.
+  // Exact match to ESLint's `compareLocations(event, problem) <= 0` over line
+  // `L`'s disable at `(L, 0)` and closing enable at `(L + 1, -1)`:
+  //   - `loc.column >= 0`: line `L`'s disable has fired (and its enable on
+  //     `L + 1` has not), so consult `loc.line`.
+  //   - `!(loc.column >= -1)` (i.e. `< -1` or `NaN`): line `loc.line - 1`'s
+  //     disable has fired and its closing enable `(loc.line, -1)` has not, so
+  //     consult `loc.line - 1`.
+  //   - Otherwise (`[-1, 0)`): line `loc.line - 1` is already closed and
+  //     `loc.line` has not opened yet.
   let targetLine: number;
   if (loc.column >= 0) {
     targetLine = loc.line;
-  } else if (loc.column < -1) {
+  } else if (!(loc.column >= -1)) {
     targetLine = loc.line - 1;
   } else {
     return false;
