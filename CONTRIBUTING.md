@@ -1,5 +1,7 @@
 # Rslint contribution guide
 
+Thank you for your interest in contributing to Rslint! Before you start your contribution, please take a moment to read the following guidelines.
+
 ## Setup & full build
 
 Install [Node.js](https://nodejs.org/) and [Go](https://go.dev/). For a complete local build:
