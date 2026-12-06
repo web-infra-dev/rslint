@@ -67,16 +67,17 @@ const INLINE_CONFIG_LABELS = new Set<string>([
  *   - `Block` comments accept any recognized inline-config label.
  */
 export function parseInlineDirective(
-  comment: Comment,
+  type: Comment['type'],
+  value: string,
 ): ParsedInlineDirective | null {
-  if (comment.type !== 'Line' && comment.type !== 'Block') return null;
+  if (type !== 'Line' && type !== 'Block') return null;
 
-  const parsed = parser.parseDirective(comment.value);
+  const parsed = parser.parseDirective(value);
   if (!parsed || !INLINE_CONFIG_LABELS.has(parsed.label)) return null;
 
   const disableKind = DISABLE_LABEL_KIND.get(parsed.label) ?? null;
   if (
-    comment.type === 'Line' &&
+    type === 'Line' &&
     disableKind !== 'disable-line' &&
     disableKind !== 'disable-next-line'
   ) {

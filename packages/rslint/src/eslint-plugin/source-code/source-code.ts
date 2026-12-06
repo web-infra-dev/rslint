@@ -431,7 +431,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   // ensures each downstream consumer records its own `ruleErrors` entry.
   let _scopeError: Error | null = null;
   let _parsedInlineDirectives: Array<{
-    readonly comment: Comment;
+    readonly commentIndex: number;
     readonly parsed: ParsedInlineDirective;
     readonly startLine: number;
     readonly startColumn: number;
@@ -443,31 +443,50 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   > | null = null;
   let _engineDisableDirectives: readonly EngineDisableDirective[] | null = null;
   const ensureParsedInlineDirectives = (): ReadonlyArray<{
-    readonly comment: Comment;
+    readonly commentIndex: number;
     readonly parsed: ParsedInlineDirective;
     readonly startLine: number;
     readonly startColumn: number;
     readonly endLine: number;
   }> => {
     if (_parsedInlineDirectives != null) return _parsedInlineDirectives;
+    const parsedComments = input.parsedComments;
+    if (!parsedComments || parsedComments.length === 0) {
+      _parsedInlineDirectives = [];
+      return _parsedInlineDirectives;
+    }
+    const hasShebang =
+      text.charCodeAt(0) === 0x23 /* # */ &&
+      text.charCodeAt(1) === 0x21; /* ! */
+    const hasLeadingShebangEntry = hasShebang && parsedComments[0].start === 0;
+    const commentIndexOffset = hasShebang && !hasLeadingShebangEntry ? 1 : 0;
+    let lso: number[] | null = null;
     const entries: Array<{
-      readonly comment: Comment;
+      readonly commentIndex: number;
       readonly parsed: ParsedInlineDirective;
       readonly startLine: number;
       readonly startColumn: number;
       readonly endLine: number;
     }> = [];
-    for (const comment of ensureComments()) {
-      const parsed = parseInlineDirective(comment);
-      if (parsed !== null) {
-        entries.push({
-          comment,
-          parsed,
-          startLine: comment.loc.start.line,
-          startColumn: comment.loc.start.column,
-          endLine: comment.loc.end.line,
-        });
-      }
+    // Parse directly from the immutable Go-projected comment offsets/values so
+    // plugin mutations to `getAllComments()` / `ast.comments` (before or after
+    // any directive query) cannot alter engine suppression boundaries, and
+    // files without directives never materialize `Comment` AST nodes.
+    for (let i = 0; i < parsedComments.length; i++) {
+      if (hasLeadingShebangEntry && i === 0) continue;
+      const c = parsedComments[i];
+      const parsed = parseInlineDirective(c.type, c.value);
+      if (parsed === null) continue;
+      lso ??= getLso();
+      const startLoc = offsetToLineColumn(c.start, lso);
+      const endLoc = offsetToLineColumn(c.end, lso);
+      entries.push({
+        commentIndex: i + commentIndexOffset,
+        parsed,
+        startLine: startLoc.line,
+        startColumn: startLoc.column,
+        endLine: endLoc.line,
+      });
     }
     _parsedInlineDirectives = entries;
     return entries;
@@ -1421,9 +1440,13 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       // file for full Unicode whitespace, skips Shebang, and restricts Line
       // comments to line-scoped disable directives, matching ESLint v10).
       if (_inlineConfigNodes != null) return _inlineConfigNodes;
-      _inlineConfigNodes = ensureParsedInlineDirectives().map(
-        (entry) => entry.comment,
-      );
+      const entries = ensureParsedInlineDirectives();
+      if (entries.length === 0) {
+        _inlineConfigNodes = [];
+        return _inlineConfigNodes;
+      }
+      const comments = ensureComments();
+      _inlineConfigNodes = entries.map((entry) => comments[entry.commentIndex]);
       return _inlineConfigNodes;
     },
 
@@ -1440,14 +1463,12 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
         loc: { start: LocPosition; end: LocPosition };
       }> = [];
       const directives: DisableDirective[] = [];
+      const entries = ensureParsedInlineDirectives();
+      const comments = entries.length > 0 ? ensureComments() : [];
 
-      for (const {
-        comment,
-        parsed,
-        startLine,
-        endLine,
-      } of ensureParsedInlineDirectives()) {
+      for (const { commentIndex, parsed, startLine, endLine } of entries) {
         if (parsed.disableKind === null) continue;
+        const comment = comments[commentIndex];
 
         if (parsed.disableKind === 'disable-line' && startLine !== endLine) {
           problems.push({

@@ -177,11 +177,17 @@ function isLineDisabled(
 ): boolean {
   // ESLint's line-disable interval spans 0-based `[(L, 0), (L + 1, -1))`:
   //   - `column >= 0` falls inside line `L`'s interval.
-  //   - `column === -1` sits at the exclusive end of line `L - 1` and before
-  //     the start of line `L`, so neither line suppresses it.
   //   - `column < -1` precedes `(L, -1)` and still falls inside line `L - 1`.
-  if (loc.column === -1) return false;
-  const targetLine = loc.column >= 0 ? loc.line : loc.line - 1;
+  //   - `[-1, 0)` (including `-1` and fractional values like `-0.5`) and `NaN`
+  //     fall outside both intervals and remain unsuppressed.
+  let targetLine: number;
+  if (loc.column >= 0) {
+    targetLine = loc.line;
+  } else if (loc.column < -1) {
+    targetLine = loc.line - 1;
+  } else {
+    return false;
+  }
   const entry = lineDisabled.get(targetLine);
   if (entry === undefined) return false;
   return entry === null || entry.has(ruleName);
