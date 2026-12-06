@@ -46,7 +46,7 @@ func (provider Provider) Get(options scope.Options) *scope.Manager {
 	if manager := provider.state.managers[key]; manager != nil {
 		return manager
 	}
-	manager := scope.Build(provider.ctx.SourceFile, options)
+	manager := scope.Build(provider.ctx.SourceFile, options) //nolint:forbidigo // scopeanalysis is the sole authorized caller of scope.Build.
 	provider.state.managers[key] = manager
 	if !options.IncludeJSDoc {
 		if options.CollectReferences && options.ReferenceNames == nil {

@@ -1,4 +1,4 @@
-# jest/no-untyped-mock-factory
+# no-untyped-mock-factory
 
 Require a type argument on `jest.mock` and `jest.doMock`, or an explicit return type on their inline factories, so TypeScript can check the mocked module shape.
 

@@ -5,6 +5,9 @@ import (
 )
 
 // ShadowCache reuses name and declaration scans within one source file.
+// Prefer RuleContext.Refs.Resolve paired with utils.IsValueSymbolDeclaredInFile
+// (or Refs.ResolveInFile) for new or updated rules; ShadowCache is an older
+// syntactic fallback for callers without binder-backed reference resolution.
 type ShadowCache struct {
 	sourceFile *ast.SourceFile
 	names      map[string]bool

@@ -61,10 +61,12 @@ type RuleContext struct {
 	// later consumer for this file reuses it.
 	Comments *CommentStore
 	// Refs lazily provides the per-file identifier-reference index. Rules
-	// that need "all references to this declared symbol" should query this
-	// instead of walking the AST and calling TypeChecker.GetSymbolAtLocation
-	// per identifier. Keys are binder symbols (node.Symbol()); see RefStore.
-	// Manually assembled contexts may leave it nil.
+	// should query Refs.Resolve (paired with utils.IsValueSymbolDeclaredInFile
+	// for local value-shadowing checks, or Refs.ResolveInFile when excluding
+	// ambient/lib globals) and Refs.References instead of walking the AST or
+	// calling TypeChecker.GetSymbolAtLocation per identifier. Keys are binder
+	// symbols (node.Symbol()); see RefStore. Manually assembled contexts may
+	// leave it nil.
 	Refs *RefStore
 	// BOM lazily answers whether this file's source text began with a byte
 	// order mark. Rules read it through [RuleContext.HasBOM]; nil answers

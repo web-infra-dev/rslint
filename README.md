@@ -37,7 +37,7 @@ See [Guide](https://rslint.rs/guide/).
 
 ## 📖 Architecture Overview
 
-- [Architecture Overview](./architecture.md) - Comprehensive system architecture and implementation details
+- [Architecture Overview](./architecture.md) - System boundaries and cross-process contracts
 
 ## 🦀 Rstack
 
