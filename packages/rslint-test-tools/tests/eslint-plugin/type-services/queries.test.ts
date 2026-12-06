@@ -1211,7 +1211,7 @@ export { plain, sub, fn, negated, str, tpl, callVal };
     expect(() => checker.getImmediateAliasedSymbol(plainSym)).toThrow();
     expect(() => fnSig.getTypeParameterAtPosition(-1)).toThrow(TypeError);
     expect(() =>
-      checker.getContextualTypeForArgumentAtIndex(callExpr, -1),
+      client!.checker.getContextualTypeForArgumentAtIndex(callExpr, -1),
     ).toThrow(TypeError);
     expect(() =>
       checker.getTypeFromTypeNode(sf as unknown as ts.TypeNode),
