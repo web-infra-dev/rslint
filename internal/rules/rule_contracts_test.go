@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"os"
 	"path"
@@ -36,22 +38,39 @@ func bundledPluginDirNamespaces() map[string]string {
 	return m
 }
 
-func expectedRuleDir(name string, dirNamespaces map[string]string) (string, bool) {
+func expectedRuleDir(name string, dirNamespaces map[string]string) (relSlash, bareName string, ok bool) {
 	if !strings.Contains(name, "/") {
-		return "internal/rules/" + strings.ReplaceAll(name, "-", "_"), true
+		return "internal/rules/" + strings.ReplaceAll(name, "-", "_"), name, true
 	}
 	for pluginDir, prefix := range dirNamespaces {
-		if rest, ok := strings.CutPrefix(name, prefix); ok {
-			return "internal/plugins/" + pluginDir + "/rules/" + strings.ReplaceAll(rest, "-", "_"), true
+		if rest, cut := strings.CutPrefix(name, prefix); cut {
+			return "internal/plugins/" + pluginDir + "/rules/" + strings.ReplaceAll(rest, "-", "_"), rest, true
 		}
 	}
-	return "", false
+	return "", "", false
+}
+
+func dirHasNonTestGoFile(dirPath string) (bool, error) {
+	entries, err := os.ReadDir(dirPath)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // TestRuleSourceTreeMatchesCatalog enforces that every Go rule directory on
 // disk is registered in rules.All(), matches its expected catalog name and
-// plugin namespace, and ships a sibling markdown doc whose H1 omits the plugin
-// namespace prefix.
+// plugin namespace, and ships a sibling markdown doc whose H1 matches the bare
+// rule name (without plugin namespace prefix).
 func TestRuleSourceTreeMatchesCatalog(t *testing.T) {
 	_, moduleRoot := findModule()
 	if moduleRoot == "" {
@@ -70,7 +89,7 @@ func TestRuleSourceTreeMatchesCatalog(t *testing.T) {
 	sort.Strings(keys)
 
 	for _, name := range keys {
-		relSlash, ok := expectedRuleDir(name, dirNamespaces)
+		relSlash, bareName, ok := expectedRuleDir(name, dirNamespaces)
 		if !ok {
 			violations = append(violations, fmt.Sprintf("rule %q uses an unregistered plugin namespace (update internal/config/plugin_declarations.go)", name))
 			continue
@@ -83,7 +102,7 @@ func TestRuleSourceTreeMatchesCatalog(t *testing.T) {
 			continue
 		}
 
-		// Verify sibling <leaf>.md exists and uses a bare rule name in its H1.
+		// Verify sibling <leaf>.md exists and its H1 matches the bare catalog name.
 		leaf := filepath.Base(ruleDir)
 		mdPath := filepath.Join(ruleDir, leaf+".md")
 		h1, mdErr := firstMarkdownH1(mdPath)
@@ -91,14 +110,13 @@ func TestRuleSourceTreeMatchesCatalog(t *testing.T) {
 			violations = append(violations, fmt.Sprintf("%s: missing or unreadable rule doc %s: %v", relSlash, leaf+".md", mdErr))
 			continue
 		}
-		for _, prefix := range dirNamespaces {
-			if strings.Contains(h1, prefix) {
-				violations = append(violations, fmt.Sprintf("%s/%s.md: H1 %q must use the bare rule name without plugin prefix %q", relSlash, leaf, h1, prefix))
-			}
+		if h1 != bareName {
+			violations = append(violations, fmt.Sprintf("%s/%s.md: H1 %q must match bare rule name %q", relSlash, leaf, h1, bareName))
 		}
 	}
 
-	// Verify every rule directory on disk defining a rule.Rule is registered.
+	// Verify every Go rule package directory under rules/ is registered in rules.All(),
+	// independent of how the rule value is constructed (direct literal, helper factory, or rule.go).
 	scanRoots := []string{filepath.Join(moduleRoot, "internal", "rules")}
 	pluginsDir := filepath.Join(moduleRoot, "internal", "plugins")
 	pluginEntries, err := os.ReadDir(pluginsDir)
@@ -120,20 +138,18 @@ func TestRuleSourceTreeMatchesCatalog(t *testing.T) {
 			if err != nil || !entry.IsDir() {
 				return err
 			}
+			if dirPath == scanRoot {
+				return nil
+			}
 			leaf := entry.Name()
 			if leaf == "fixtures" || leaf == "testdata" {
 				return filepath.SkipDir
 			}
-			candidate := filepath.Join(dirPath, leaf+".go")
-			data, readErr := os.ReadFile(candidate)
-			if errors.Is(readErr, os.ErrNotExist) {
-				return nil
+			hasGo, checkErr := dirHasNonTestGoFile(dirPath)
+			if checkErr != nil {
+				return checkErr
 			}
-			if readErr != nil {
-				return readErr
-			}
-			src := string(data)
-			if !strings.Contains(src, "rule.Rule{") && !strings.Contains(src, "rule.CreateRule(") {
+			if !hasGo {
 				return nil
 			}
 			relDir, relErr := filepath.Rel(moduleRoot, dirPath)
@@ -142,7 +158,7 @@ func TestRuleSourceTreeMatchesCatalog(t *testing.T) {
 			}
 			relSlash := filepath.ToSlash(relDir)
 			if _, ok := registeredDirs[relSlash]; !ok {
-				violations = append(violations, relSlash+": rule directory defines a rule but is not registered in rules.All()")
+				violations = append(violations, relSlash+": rule directory defines a Go package but is not registered in rules.All()")
 			}
 			return nil
 		})
@@ -195,6 +211,7 @@ func TestRuleStaticInvariants(t *testing.T) {
 
 	var violations []string
 	fset := token.NewFileSet()
+	pkgConstCache := map[string]map[constExprPos]bool{}
 
 	for _, relRoot := range []string{filepath.Join("internal", "rules"), filepath.Join("internal", "plugins")} {
 		absRoot := filepath.Join(moduleRoot, relRoot)
@@ -236,7 +253,6 @@ func TestRuleStaticInvariants(t *testing.T) {
 				imports[alias] = impPath
 			}
 
-			constNames := collectFileStringConsts(parsed)
 			inTypeScriptPlugin := strings.HasPrefix(relSlash, "internal/plugins/typescript/")
 			fileUsesEagerEdits := false
 
@@ -292,8 +308,8 @@ func TestRuleStaticInvariants(t *testing.T) {
 					case "Compile", "CompilePOSIX", "Match", "MatchString", "MatchReader":
 						violations = append(violations, fmt.Sprintf("%s:%d: use internal/utils/ecmascript/regexp (esregexp) instead of stdlib regexp.%s", relSlash, line, fnName))
 					case "MustCompile", "MustCompilePOSIX":
-						if len(call.Args) == 0 || !isStaticStringExpr(call.Args[0], constNames) {
-							violations = append(violations, fmt.Sprintf("%s:%d: stdlib regexp.%s requires a static pattern literal; use esregexp for dynamic/user patterns", relSlash, line, fnName))
+						if len(call.Args) == 0 || !isStaticRegexpArg(filePath, fset, call.Args[0], pkgConstCache) {
+							violations = append(violations, fmt.Sprintf("%s:%d: stdlib regexp.%s requires a compile-time constant string pattern; use esregexp for dynamic/user patterns", relSlash, line, fnName))
 						}
 					}
 				}
@@ -387,14 +403,19 @@ func TestRuleTestFileLayout(t *testing.T) {
 			if err != nil || !entry.IsDir() {
 				return err
 			}
+			if dirPath == scanRoot {
+				return nil
+			}
 			leaf := entry.Name()
 			if leaf == "fixtures" || leaf == "testdata" {
 				return filepath.SkipDir
 			}
-			if _, statErr := os.Stat(filepath.Join(dirPath, leaf+".go")); errors.Is(statErr, os.ErrNotExist) {
+			hasGo, checkErr := dirHasNonTestGoFile(dirPath)
+			if checkErr != nil {
+				return checkErr
+			}
+			if !hasGo {
 				return nil
-			} else if statErr != nil {
-				return statErr
 			}
 			dirEntries, readErr := os.ReadDir(dirPath)
 			if readErr != nil {
@@ -450,50 +471,207 @@ func TestRuleTestFileLayout(t *testing.T) {
 	}
 }
 
+var adhocTestNameTokens = map[string]bool{
+	"regression":  true,
+	"regressions": true,
+	"fix":         true,
+	"fixes":       true,
+	"bug":         true,
+	"bugs":        true,
+	"repro":       true,
+	"probe":       true,
+	"issue":       true,
+	"pr":          true,
+}
+
 func isAdhocRegressionTestName(ruleLeaf, name string) bool {
 	if strings.HasPrefix(name, ruleLeaf+"_extras_") {
 		return false
 	}
 	stem := strings.TrimSuffix(name, "_test.go")
-	for _, suffix := range []string{"_regression", "_regressions", "_fix", "_fixes", "_bug", "_bugs", "_repro", "_probe"} {
-		if strings.HasSuffix(stem, suffix) {
+	rest := strings.TrimPrefix(stem, ruleLeaf+"_")
+	for tok := range strings.SplitSeq(rest, "_") {
+		if adhocTestNameTokens[tok] {
 			return true
 		}
 	}
-	return stem == "regression" || stem == "regressions" || stem == "probe"
+	return false
 }
 
-func collectFileStringConsts(file *ast.File) map[string]bool {
-	consts := map[string]bool{}
-	for _, decl := range file.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.CONST {
-			continue
-		}
-		for _, spec := range gen.Specs {
-			vs, ok := spec.(*ast.ValueSpec)
-			if !ok {
-				continue
-			}
-			for _, name := range vs.Names {
-				consts[name.Name] = true
-			}
-		}
-	}
-	return consts
+type constExprPos struct {
+	file  string
+	start int
+	end   int
 }
 
-func isStaticStringExpr(expr ast.Expr, consts map[string]bool) bool {
+func isPureStringLiteralExpr(expr ast.Expr) bool {
 	switch e := unwrapParens(expr).(type) {
 	case *ast.BasicLit:
 		return e.Kind == token.STRING
-	case *ast.Ident:
-		return consts[e.Name]
 	case *ast.BinaryExpr:
-		return e.Op == token.ADD && isStaticStringExpr(e.X, consts) && isStaticStringExpr(e.Y, consts)
+		return e.Op == token.ADD && isPureStringLiteralExpr(e.X) && isPureStringLiteralExpr(e.Y)
 	default:
 		return false
 	}
+}
+
+func isStaticRegexpArg(filePath string, fset *token.FileSet, arg ast.Expr, cache map[string]map[constExprPos]bool) bool {
+	arg = unwrapParens(arg)
+	if isPureStringLiteralExpr(arg) {
+		return true
+	}
+	dir := filepath.Dir(filePath)
+	constPositions, ok := cache[dir]
+	if !ok {
+		constPositions = collectDirStringConstExprs(dir)
+		cache[dir] = constPositions
+	}
+	return constPositions[constExprPos{
+		file:  filepath.Clean(filePath),
+		start: fset.Position(arg.Pos()).Offset,
+		end:   fset.Position(arg.End()).Offset,
+	}]
+}
+
+// collectDirStringConstExprs type-checks all non-test Go files in dir using
+// go/types so package-level, cross-file, and function-local string constants
+// are resolved in their true lexical scopes (rejecting runtime variables,
+// concatenated runtime values, and shadowed parameters).
+func collectDirStringConstExprs(dir string) map[constExprPos]bool {
+	result := map[constExprPos]bool{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return result
+	}
+	pkgFset := token.NewFileSet()
+	var files []*ast.File
+	pkgName := ""
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		fp := filepath.Join(dir, entry.Name())
+		parsed, parseErr := parser.ParseFile(pkgFset, fp, nil, 0)
+		if parseErr != nil {
+			continue
+		}
+		if pkgName == "" {
+			pkgName = parsed.Name.Name
+		}
+		if parsed.Name.Name == pkgName {
+			files = append(files, parsed)
+		}
+	}
+	if len(files) == 0 {
+		return result
+	}
+	info := &types.Info{
+		Types: map[ast.Expr]types.TypeAndValue{},
+	}
+	conf := types.Config{
+		// External imports do not need to be resolved to evaluate intra-package
+		// and function-local constant string expressions.
+		Error: func(error) {},
+	}
+	_, _ = conf.Check(pkgName, pkgFset, files, info)
+	for expr, tv := range info.Types {
+		if tv.Value != nil && tv.Value.Kind() == constant.String {
+			startPos := pkgFset.Position(expr.Pos())
+			endPos := pkgFset.Position(expr.End())
+			result[constExprPos{
+				file:  filepath.Clean(startPos.Filename),
+				start: startPos.Offset,
+				end:   endPos.Offset,
+			}] = true
+		}
+	}
+	return result
+}
+
+func TestRuleContractHelpers(t *testing.T) {
+	t.Run("static regexp constant scoping", func(t *testing.T) {
+		dir := t.TempDir()
+		helperPath := filepath.Join(dir, "constants.go")
+		mainPath := filepath.Join(dir, "rule.go")
+		if err := os.WriteFile(helperPath, []byte("package sample\nconst crossFilePattern = `^ok$`\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		src := `package sample
+
+import (
+	"regexp"
+	"github.com/example/unresolved/ast"
+)
+
+const pkgPattern = "^pkg$"
+
+func check(node *ast.Node, pkgPattern string, dynamic string) {
+	_ = node
+	const localPattern = "^local$"
+	_ = regexp.MustCompile(localPattern)           // want: true
+	_ = regexp.MustCompile((localPattern))         // want: true
+	_ = regexp.MustCompile(crossFilePattern + "$") // want: true
+	_ = regexp.MustCompile(pkgPattern)             // want: false (shadowed by param)
+	_ = regexp.MustCompile("^" + dynamic)          // want: false (mixed literal + var)
+	{
+		localPattern := dynamic
+		_ = regexp.MustCompile(localPattern) // want: false (shadowed by :=)
+	}
+}
+`
+		if err := os.WriteFile(mainPath, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fset := token.NewFileSet()
+		parsed, err := parser.ParseFile(fset, mainPath, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache := map[string]map[constExprPos]bool{}
+		var got []bool
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "MustCompile" {
+				return true
+			}
+			got = append(got, isStaticRegexpArg(mainPath, fset, call.Args[0], cache))
+			return true
+		})
+		want := []bool{true, true, true, false, false, false}
+		if len(got) != len(want) {
+			t.Fatalf("checked %d calls, want %d", len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("call[%d] static=%v, want %v", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("ad-hoc regression test filenames", func(t *testing.T) {
+		for _, tc := range []struct {
+			leaf string
+			name string
+			want bool
+		}{
+			{"max_params", "regression_2710_test.go", true},
+			{"max_params", "max_params_fix_123_test.go", true},
+			{"max_params", "issue_42_test.go", true},
+			{"max_params", "max_params_repro_test.go", true},
+			{"max_params", "max_params_extras_regression_test.go", false},
+			{"max_params", "max_params_upstream_test.go", false},
+			{"max_params", "helpers_test.go", false},
+			{"no_fix_bug", "no_fix_bug_upstream_test.go", false},
+		} {
+			if got := isAdhocRegressionTestName(tc.leaf, tc.name); got != tc.want {
+				t.Errorf("isAdhocRegressionTestName(%q, %q) = %v, want %v", tc.leaf, tc.name, got, tc.want)
+			}
+		}
+	})
 }
 
 func isSourceFileAsNodeCall(expr ast.Expr) bool {

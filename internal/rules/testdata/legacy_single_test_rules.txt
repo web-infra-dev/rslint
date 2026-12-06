@@ -9,6 +9,7 @@ internal/plugins/jest/rules/max_nested_describe/max_nested_describe_test.go
 internal/plugins/jest/rules/no_alias_methods/no_alias_methods_test.go
 internal/plugins/jest/rules/no_commented_out_tests/no_commented_out_tests_test.go
 internal/plugins/jest/rules/no_conditional_expect/no_conditional_expect_test.go
+internal/plugins/jest/rules/no_conditional_in_test/no_conditional_in_test_test.go
 internal/plugins/jest/rules/no_confusing_set_timeout/no_confusing_set_timeout_test.go
 internal/plugins/jest/rules/no_deprecated_functions/no_deprecated_functions_test.go
 internal/plugins/jest/rules/no_disabled_tests/no_disabled_tests_test.go
@@ -126,6 +127,7 @@ internal/plugins/rstest/rules/no_conditional_expect/no_conditional_expect_test.g
 internal/plugins/rstest/rules/no_disabled_tests/no_disabled_tests_test.go
 internal/plugins/rstest/rules/no_focused_tests/no_focused_tests_test.go
 internal/plugins/rstest/rules/no_identical_title/no_identical_title_test.go
+internal/plugins/rstest/rules/no_import_node_test/no_import_node_test_test.go
 internal/plugins/rstest/rules/no_interpolation_in_snapshots/no_interpolation_in_snapshots_test.go
 internal/plugins/rstest/rules/no_mocks_import/no_mocks_import_test.go
 internal/plugins/rstest/rules/no_restricted_rstest_methods/no_restricted_rstest_methods_test.go
