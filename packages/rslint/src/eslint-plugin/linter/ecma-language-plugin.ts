@@ -46,7 +46,10 @@ import {
   type ListenerFn,
   type RuleContext,
 } from './context.js';
-import { createSourceCode } from '../source-code/source-code.js';
+import {
+  createSourceCode,
+  getEngineDisableDirectives,
+} from '../source-code/source-code.js';
 import {
   takeFixParts,
   type Diagnostic,
@@ -632,8 +635,9 @@ function lintFileBody(
     ruleContexts.length === 0 || staged.length === 0
       ? staged
       : applyDisableDirectives({
-          directives:
-            ruleContexts[0].ctx.sourceCode.getDisableDirectives().directives,
+          directives: getEngineDisableDirectives(
+            ruleContexts[0].ctx.sourceCode,
+          ),
           diagnostics: staged,
           lineStartOffsets: lso,
         });

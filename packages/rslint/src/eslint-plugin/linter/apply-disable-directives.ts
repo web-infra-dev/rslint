@@ -9,14 +9,18 @@
  *      compared against each diagnostic's declared `(line, column)`.
  *   2. Line directives (`// eslint-disable-line`,
  *      `// eslint-disable-next-line`) are indexed directly by 1-based target
- *      line number (`Map<line, Set<ruleId> | null>`), matching reports with
- *      `column >= 0` on that line (preserving ESLint's `column: -1` bypass used
- *      by rules like `unicorn/no-abusive-eslint-disable` and
- *      `@eslint-community/eslint-comments/no-unlimited-disable`).
+ *      line number (`Map<line, Set<ruleId> | null>`), matching ESLint's
+ *      half-open 0-based interval `[(L, 0), (L + 1, -1))` (`column >= 0` on
+ *      line `L`, `column < -1` on line `L + 1`, while `column === -1` falls
+ *      between both intervals and stays unsuppressed — preserving ESLint's
+ *      `column: -1` bypass used by rules like `unicorn/no-abusive-eslint-disable`
+ *      and `@eslint-community/eslint-comments/no-unlimited-disable`).
  *
- * Directives are consumed directly from `sourceCode.getDisableDirectives()`
- * so comments are parsed at most once per file. Unused-directive reporting is
- * intentionally omitted (making line-then-block suppression order-independent).
+ * Directives are consumed via the engine-private `getEngineDisableDirectives()`
+ * snapshot so comments are parsed at most once per file and plugin mutations
+ * to `sourceCode.getDisableDirectives()` cannot affect suppression. Unused-directive
+ * reporting is intentionally omitted (making line-then-block suppression
+ * order-independent).
  */
 
 import {
@@ -29,7 +33,7 @@ import {
 } from '../../languages/js/positions.js';
 import {
   parseDirectiveRuleIds,
-  type DisableDirective,
+  type EngineDisableDirective,
 } from '../source-code/directive-comments.js';
 
 interface BlockDirective {
@@ -48,7 +52,7 @@ interface BlockDirective {
 type LineDisableEntry = Set<string> | null;
 
 export interface ApplyDisableOptions {
-  directives: readonly DisableDirective[];
+  directives: readonly EngineDisableDirective[];
   diagnostics: readonly Diagnostic[];
   lineStartOffsets: readonly number[];
 }
@@ -106,7 +110,7 @@ interface CollectedDirectives {
 }
 
 function collectDirectives(
-  directives: readonly DisableDirective[],
+  directives: readonly EngineDisableDirective[],
 ): CollectedDirectives {
   const blockDirectives: BlockDirective[] = [];
   const lineDisabled = new Map<number, LineDisableEntry>();
@@ -115,21 +119,13 @@ function collectDirectives(
     const ruleIds = parseDirectiveRuleIds(d.value);
 
     if (d.type === 'disable' || d.type === 'enable') {
-      pushPerRule(
-        blockDirectives,
-        d.type,
-        d.node.loc.start.line,
-        d.node.loc.start.column,
-        ruleIds,
-      );
+      pushPerRule(blockDirectives, d.type, d.startLine, d.startColumn, ruleIds);
     } else {
-      // `disable-next-line` anchors on `loc.end.line + 1` so a multi-line
-      // block comment suppresses the line after it closes; `disable-line`
-      // targets its own line (`loc.start.line`).
+      // `disable-next-line` anchors on `endLine + 1` so a multi-line block
+      // comment suppresses the line after it closes; `disable-line` targets
+      // its own line (`startLine`).
       const targetLine =
-        d.type === 'disable-line'
-          ? d.node.loc.start.line
-          : d.node.loc.end.line + 1;
+        d.type === 'disable-line' ? d.startLine : d.endLine + 1;
       addLineDisable(lineDisabled, targetLine, ruleIds);
     }
   }
@@ -179,10 +175,14 @@ function isLineDisabled(
   loc: LocPosition,
   ruleName: string,
 ): boolean {
-  // ESLint starts line-disable ranges at 0-based column 0 (1-based column 1),
-  // so `column: -1` diagnostics stay unsuppressed even on the disabled line.
-  if (loc.column < 0) return false;
-  const entry = lineDisabled.get(loc.line);
+  // ESLint's line-disable interval spans 0-based `[(L, 0), (L + 1, -1))`:
+  //   - `column >= 0` falls inside line `L`'s interval.
+  //   - `column === -1` sits at the exclusive end of line `L - 1` and before
+  //     the start of line `L`, so neither line suppresses it.
+  //   - `column < -1` precedes `(L, -1)` and still falls inside line `L - 1`.
+  if (loc.column === -1) return false;
+  const targetLine = loc.column >= 0 ? loc.line : loc.line - 1;
+  const entry = lineDisabled.get(targetLine);
   if (entry === undefined) return false;
   return entry === null || entry.has(ruleName);
 }

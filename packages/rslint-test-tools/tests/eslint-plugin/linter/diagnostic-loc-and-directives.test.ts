@@ -726,6 +726,136 @@ describe('apply-disable-directives: final-line EOF offsets and line-boundary ord
       reportAt(0, 0),
     );
     expect(lineZero.diagnostics).toHaveLength(1);
+    expect(lineZero.ruleErrors ?? []).toEqual([]);
+  });
+
+  test('columns below -1 fall inside the preceding line disable interval, matching ESLint', () => {
+    const reportAt = (line: number, column: number) =>
+      makeReportingPlugin((ctx) => {
+        ctx.report({
+          loc: { line, column },
+          message: 'negative-col',
+        });
+      });
+
+    // ESLint ends line 1's suppression at 0-based (line 2, column -1), so
+    // (line 2, column -2) still falls inside line 1's disable-line interval.
+    const line2ColMinus2 = lintFile(
+      {
+        filePath: 'neg-col-2.js',
+        text: 'value(); // eslint-disable-line stub/probe\nsecond();\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAt(2, -2),
+    );
+    expect(line2ColMinus2.ruleErrors ?? []).toEqual([]);
+    expect(line2ColMinus2.diagnostics).toEqual([]);
+
+    // Same boundary for disable-next-line (targets line 2, ends at (3, -1)).
+    const nextLineColMinus2 = lintFile(
+      {
+        filePath: 'neg-col-next.js',
+        text: '// eslint-disable-next-line stub/probe\nsecond();\nthird();\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAt(3, -2),
+    );
+    expect(nextLineColMinus2.ruleErrors ?? []).toEqual([]);
+    expect(nextLineColMinus2.diagnostics).toEqual([]);
+
+    // (line 1, column -2) has no preceding line 0 directive and stays unsuppressed.
+    const line1ColMinus2 = lintFile(
+      {
+        filePath: 'neg-col-1.js',
+        text: 'value(); // eslint-disable-line stub/probe\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAt(1, -2),
+    );
+    expect(line1ColMinus2.ruleErrors ?? []).toEqual([]);
+    expect(line1ColMinus2.diagnostics).toHaveLength(1);
+  });
+
+  test('plugin mutations to getDisableDirectives/getInlineConfigNodes cannot alter suppression', () => {
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        [
+          'demo/report',
+          {
+            meta: { name: 'report' },
+            create(ctx: RuleContext) {
+              return {
+                CallExpression(node: unknown) {
+                  ctx.report({ node: node as never, message: 'hit' });
+                },
+              };
+            },
+          },
+        ],
+        [
+          'demo/inspect',
+          {
+            meta: { name: 'inspect' },
+            create(ctx: RuleContext) {
+              return {
+                Program() {
+                  const { directives } = ctx.sourceCode.getDisableDirectives();
+                  // Mutate both the returned array and an entry's properties +
+                  // comment loc, and pop getInlineConfigNodes().
+                  directives.pop();
+                  if (directives[0]) {
+                    directives[0].type = 'enable';
+                    directives[0].value = 'other/rule';
+                    directives[0].node.loc.start.line = 999;
+                  }
+                  ctx.sourceCode.getInlineConfigNodes().pop();
+                },
+              };
+            },
+          },
+        ],
+      ]),
+    };
+
+    const rules = {
+      'demo/report': { options: [] },
+      'demo/inspect': { options: [] },
+    };
+
+    // Disable followed by enable: popping the enable entry must not hide the report.
+    const withEnable = lintFile(
+      {
+        filePath: 'mutate-enable.js',
+        text: '/* eslint-disable demo/report */\n/* eslint-enable demo/report */\ncall();\n',
+        rules,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(withEnable.ruleErrors ?? []).toEqual([]);
+    expect(withEnable.diagnostics).toHaveLength(1);
+
+    // Disable only: popping the disable entry must not expose the report.
+    const disableOnly = lintFile(
+      {
+        filePath: 'mutate-disable.js',
+        text: '/* eslint-disable demo/report */\ncall();\n',
+        rules,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(disableOnly.ruleErrors ?? []).toEqual([]);
+    expect(disableOnly.diagnostics).toEqual([]);
   });
 
   test('parses comments at most once across getInlineConfigNodes, getDisableDirectives, and suppression', () => {
@@ -735,6 +865,11 @@ describe('apply-disable-directives: final-line EOF offsets and line-boundary ord
     ).join('\n');
     const code = `${comments}\n/* eslint-disable */\nalert(1);\n`;
     let valueReads = 0;
+    let astCommentCount = 0;
+    let inline1: unknown[] | undefined;
+    let inline2: unknown[] | undefined;
+    let disables1: { directives: unknown[]; problems: unknown[] } | undefined;
+    let disables2: { directives: unknown[]; problems: unknown[] } | undefined;
     const loaded: LoadedPlugins = {
       plugins: [],
       rules: new Map<string, unknown>([
@@ -753,7 +888,7 @@ describe('apply-disable-directives: final-line EOF offsets and line-boundary ord
                       comments: Array<{ value: string }>;
                     }
                   ).comments;
-                  expect(astComments).toHaveLength(101);
+                  astCommentCount = astComments.length;
                   for (const comment of astComments) {
                     const raw = comment.value;
                     Object.defineProperty(comment, 'value', {
@@ -765,14 +900,10 @@ describe('apply-disable-directives: final-line EOF offsets and line-boundary ord
                       },
                     });
                   }
-                  const inline1 = ctx.sourceCode.getInlineConfigNodes();
-                  const inline2 = ctx.sourceCode.getInlineConfigNodes();
-                  expect(inline1).toBe(inline2);
-                  expect(inline1).toHaveLength(1);
-                  const disables1 = ctx.sourceCode.getDisableDirectives();
-                  const disables2 = ctx.sourceCode.getDisableDirectives();
-                  expect(disables1).toBe(disables2);
-                  expect(disables1.directives).toHaveLength(1);
+                  inline1 = ctx.sourceCode.getInlineConfigNodes();
+                  inline2 = ctx.sourceCode.getInlineConfigNodes();
+                  disables1 = ctx.sourceCode.getDisableDirectives();
+                  disables2 = ctx.sourceCode.getDisableDirectives();
                 },
                 CallExpression(node: unknown) {
                   ctx.report({ node: node as never, message: 'hit' });
@@ -793,7 +924,13 @@ describe('apply-disable-directives: final-line EOF offsets and line-boundary ord
       },
       loaded,
     );
+    expect(res.ruleErrors ?? []).toEqual([]);
     expect(res.diagnostics).toEqual([]);
+    expect(astCommentCount).toBe(101);
+    expect(inline1).toBe(inline2);
+    expect(inline1).toHaveLength(1);
+    expect(disables1).toBe(disables2);
+    expect(disables1?.directives).toHaveLength(1);
     // 100 ordinary block comments + 1 disable directive = 101 total parses
     // across getInlineConfigNodes, getDisableDirectives, and suppression.
     expect(valueReads).toBe(101);

@@ -23,6 +23,20 @@ export interface DisableDirective {
   justification: string;
 }
 
+/**
+ * Engine-private disable/enable directive snapshot with frozen coordinates.
+ * Kept separate from the plugin-visible `SourceCode.getDisableDirectives()`
+ * objects so mutating the public array or directive fields cannot alter
+ * suppression for other rules.
+ */
+export interface EngineDisableDirective {
+  readonly type: DisableDirectiveKind;
+  readonly value: string;
+  readonly startLine: number;
+  readonly startColumn: number;
+  readonly endLine: number;
+}
+
 const DISABLE_LABEL_KIND: ReadonlyMap<string, DisableDirectiveKind> = new Map([
   ['eslint-disable', 'disable'],
   ['rslint-disable', 'disable'],

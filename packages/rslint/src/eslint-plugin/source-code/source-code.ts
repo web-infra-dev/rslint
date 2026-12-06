@@ -60,8 +60,26 @@ import type { ESTreeNode } from '../../languages/js/types.js';
 import {
   parseInlineDirective,
   type DisableDirective,
+  type EngineDisableDirective,
   type ParsedInlineDirective,
 } from './directive-comments.js';
+
+const engineDisableDirectivesProviders = new WeakMap<
+  SourceCode,
+  () => readonly EngineDisableDirective[]
+>();
+
+/**
+ * Engine-internal accessor for a `SourceCode`'s parsed disable directives.
+ * Shares the same single-pass comment parse cache as `getInlineConfigNodes()`
+ * and `getDisableDirectives()`, while isolating suppression state from
+ * plugin mutations to the public return values.
+ */
+export function getEngineDisableDirectives(
+  sourceCode: SourceCode,
+): readonly EngineDisableDirective[] {
+  return engineDisableDirectivesProviders.get(sourceCode)?.() ?? [];
+}
 
 // ─────────────────────────────────────────────────────────────────────
 // Types
@@ -413,23 +431,43 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   // ensures each downstream consumer records its own `ruleErrors` entry.
   let _scopeError: Error | null = null;
   let _parsedInlineDirectives: Array<{
-    comment: Comment;
-    parsed: ParsedInlineDirective;
+    readonly comment: Comment;
+    readonly parsed: ParsedInlineDirective;
+    readonly startLine: number;
+    readonly startColumn: number;
+    readonly endLine: number;
   }> | null = null;
   let _inlineConfigNodes: Comment[] | null = null;
   let _disableDirectives: ReturnType<
     SourceCode['getDisableDirectives']
   > | null = null;
-  const ensureParsedInlineDirectives = (): Array<{
-    comment: Comment;
-    parsed: ParsedInlineDirective;
+  let _engineDisableDirectives: readonly EngineDisableDirective[] | null = null;
+  const ensureParsedInlineDirectives = (): ReadonlyArray<{
+    readonly comment: Comment;
+    readonly parsed: ParsedInlineDirective;
+    readonly startLine: number;
+    readonly startColumn: number;
+    readonly endLine: number;
   }> => {
     if (_parsedInlineDirectives != null) return _parsedInlineDirectives;
-    const entries: Array<{ comment: Comment; parsed: ParsedInlineDirective }> =
-      [];
+    const entries: Array<{
+      readonly comment: Comment;
+      readonly parsed: ParsedInlineDirective;
+      readonly startLine: number;
+      readonly startColumn: number;
+      readonly endLine: number;
+    }> = [];
     for (const comment of ensureComments()) {
       const parsed = parseInlineDirective(comment);
-      if (parsed !== null) entries.push({ comment, parsed });
+      if (parsed !== null) {
+        entries.push({
+          comment,
+          parsed,
+          startLine: comment.loc.start.line,
+          startColumn: comment.loc.start.column,
+          endLine: comment.loc.end.line,
+        });
+      }
     }
     _parsedInlineDirectives = entries;
     return entries;
@@ -1403,13 +1441,15 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       }> = [];
       const directives: DisableDirective[] = [];
 
-      for (const { comment, parsed } of ensureParsedInlineDirectives()) {
+      for (const {
+        comment,
+        parsed,
+        startLine,
+        endLine,
+      } of ensureParsedInlineDirectives()) {
         if (parsed.disableKind === null) continue;
 
-        if (
-          parsed.disableKind === 'disable-line' &&
-          comment.loc.start.line !== comment.loc.end.line
-        ) {
+        if (parsed.disableKind === 'disable-line' && startLine !== endLine) {
           problems.push({
             ruleId: null,
             message: `${parsed.label} comment should not span multiple lines.`,
@@ -1430,6 +1470,31 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       return _disableDirectives;
     },
   };
+
+  engineDisableDirectivesProviders.set(sc, () => {
+    if (_engineDisableDirectives != null) return _engineDisableDirectives;
+    const directives: EngineDisableDirective[] = [];
+    for (const {
+      parsed,
+      startLine,
+      startColumn,
+      endLine,
+    } of ensureParsedInlineDirectives()) {
+      if (parsed.disableKind === null) continue;
+      if (parsed.disableKind === 'disable-line' && startLine !== endLine) {
+        continue;
+      }
+      directives.push({
+        type: parsed.disableKind,
+        value: parsed.value,
+        startLine,
+        startColumn,
+        endLine,
+      });
+    }
+    _engineDisableDirectives = directives;
+    return _engineDisableDirectives;
+  });
 
   return sc;
 }
