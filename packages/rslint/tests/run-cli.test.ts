@@ -194,8 +194,116 @@ describe('runCLI', () => {
         expect(result.status).toBe(2);
         expect(result.stderr).not.toContain('init failed');
       }
+
+      // Attached `-cPATH` shorthand and help/init priority over typed flag errors.
+      fs.writeFileSync(
+        path.join(cwd, 'custom.mjs'),
+        'export default [{ rules: { "no-debugger": "error" } }];\n',
+      );
+      fs.writeFileSync(path.join(cwd, 'clean.js'), 'const ok = 1;\n');
+      const attachedShort = spawnSync(
+        process.execPath,
+        [bin, '-c./custom.mjs', 'clean.js'],
+        { cwd, encoding: 'utf8', timeout: 30_000 },
+      );
+      expect(attachedShort.status, attachedShort.stderr).toBe(0);
+
+      const helpWithBadInit = spawnSync(
+        process.execPath,
+        [bin, '--help', '--init=maybe'],
+        { cwd, encoding: 'utf8', timeout: 30_000 },
+      );
+      expect(helpWithBadInit.status, helpWithBadInit.stderr).toBe(0);
+      expect(helpWithBadInit.stderr).toContain('Usage:');
+
+      const initDir = path.join(cwd, 'init-priority');
+      fs.mkdirSync(initDir);
+      const initWithBadMaxWarnings = spawnSync(
+        process.execPath,
+        [bin, '--init', '--max-warnings=oops'],
+        { cwd: initDir, encoding: 'utf8', timeout: 30_000 },
+      );
+      expect(initWithBadMaxWarnings.status, initWithBadMaxWarnings.stderr).toBe(
+        0,
+      );
+      expect(fs.existsSync(path.join(initDir, 'rslint.config.mjs'))).toBe(true);
     } finally {
       await cleanupTempDir(cwd);
     }
   });
+
+  test('runCLI captures invocation cwd synchronously before process.chdir', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rslint-chdir-'));
+    const dirA = path.join(root, 'a');
+    const dirB = path.join(root, 'b');
+    const origCwd = process.cwd();
+    const origExitCode = process.exitCode;
+    try {
+      for (const dir of [dirA, dirB]) {
+        fs.mkdirSync(dir);
+        fs.writeFileSync(
+          path.join(dir, 'rslint.config.mjs'),
+          'export default [{ rules: { "no-var": "error" } }];\n',
+        );
+        fs.writeFileSync(path.join(dir, 'input.js'), 'var value = 1;\n');
+      }
+      process.chdir(dirA);
+      const pending = runCLI({
+        argv: ['node', 'rslint', '--fix', 'input.js'],
+      });
+      process.chdir(dirB);
+      await pending;
+      expect(process.exitCode).toBe(0);
+      expect(fs.readFileSync(path.join(dirA, 'input.js'), 'utf8')).toBe(
+        'let value = 1;\n',
+      );
+      expect(fs.readFileSync(path.join(dirB, 'input.js'), 'utf8')).toBe(
+        'var value = 1;\n',
+      );
+    } finally {
+      process.chdir(origCwd);
+      process.exitCode = origExitCode;
+      await cleanupTempDir(root);
+    }
+  });
+
+  test.skipIf(process.platform === 'win32')(
+    'resolves -c against physical invocation cwd when $PWD is a symlink',
+    async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rslint-symlink-c-'));
+      const bin = fileURLToPath(new URL('../bin/rslint.js', import.meta.url));
+      try {
+        const physicalParent = path.join(root, 'physical');
+        const physicalApp = path.join(physicalParent, 'app');
+        const logicalParent = path.join(root, 'logical');
+        const logicalApp = path.join(logicalParent, 'app');
+        fs.mkdirSync(physicalApp, { recursive: true });
+        fs.mkdirSync(logicalParent, { recursive: true });
+        fs.symlinkSync(physicalApp, logicalApp);
+        fs.writeFileSync(
+          path.join(physicalParent, 'custom.mjs'),
+          'export default [{ rules: { "no-debugger": "error" } }];\n',
+        );
+        fs.writeFileSync(
+          path.join(logicalParent, 'custom.mjs'),
+          'export default [{ rules: { "no-debugger": "off" } }];\n',
+        );
+        fs.writeFileSync(path.join(physicalApp, 'input.js'), 'debugger;\n');
+
+        const result = spawnSync(
+          process.execPath,
+          [bin, '-c', '../custom.mjs', 'input.js'],
+          {
+            cwd: logicalApp,
+            env: { ...process.env, PWD: logicalApp },
+            encoding: 'utf8',
+            timeout: 30_000,
+          },
+        );
+        expect(result.status, result.stderr).toBe(1);
+      } finally {
+        await cleanupTempDir(root);
+      }
+    },
+  );
 });

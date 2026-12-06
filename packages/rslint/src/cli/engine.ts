@@ -9,6 +9,7 @@
  * Exit codes propagate from the Go child (or 2 on a host-level failure).
  */
 import type { ChildProcess } from 'node:child_process';
+import path from 'node:path';
 import {
   spawnIpcProcess,
   type IpcProcessOptions,
@@ -299,10 +300,11 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
   // rslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
   const stdoutIsTTY = (stdout as Partial<NodeJS.WriteStream>).isTTY === true;
 
+  const cwd = opts.cwd !== undefined ? path.resolve(opts.cwd) : undefined;
   const { child, client: ipc } = spawnIpcProcess({
     binPath: opts.binPath,
     goArgs: opts.goArgs,
-    cwd: opts.cwd,
+    cwd,
     createMemoryTransport: opts.createMemoryTransport,
   });
 
@@ -649,6 +651,10 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
       try {
         outcome = await raceWithExit(
           ipc.sendRequest('init', {
+            ...(cwd !== undefined &&
+            opts.extraInit?.workingDirectory === undefined
+              ? { workingDirectory: cwd }
+              : {}),
             ...(opts.extraInit ?? {}),
             runtime: {
               stdoutIsTTY,

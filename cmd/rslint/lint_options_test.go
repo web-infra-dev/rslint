@@ -84,7 +84,7 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 			t.Fatalf("unexpected trailing/negated result: args=%+v code=%d", gotArgs, gotCode)
 		}
 
-		// Repeated --config uses last value.
+		// Repeated --config uses last value, and attached `-cPATH` (including `=`) works.
 		repArgs, _, repCode := parseLintFlags([]string{"--config", "a.mjs", "-c", "b.mjs"})
 		if repCode != 0 || repArgs.ConfigPath != "b.mjs" {
 			t.Fatalf("repeated --config = %q code=%d, want b.mjs/0", repArgs.ConfigPath, repCode)
@@ -92,6 +92,20 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 		repEmptyThenValid, _, repEmptyCode := parseLintFlags([]string{"--config=", "--config", "b.mjs"})
 		if repEmptyCode != 0 || repEmptyThenValid.ConfigPath != "b.mjs" {
 			t.Fatalf("--config= then --config b.mjs = %q code=%d, want b.mjs/0", repEmptyThenValid.ConfigPath, repEmptyCode)
+		}
+		for _, tc := range []struct {
+			arg  string
+			want string
+		}{
+			{"-c./custom.mjs", "./custom.mjs"},
+			{"-c./a=b.mjs", "./a=b.mjs"},
+			{"-c-foo.mjs", "-foo.mjs"},
+		} {
+			gotAttached, _, attachedCode := parseLintFlags([]string{tc.arg, "input.js"})
+			if attachedCode != 0 || gotAttached.ConfigPath != tc.want || !slices.Equal(gotAttached.Positional, []string{"input.js"}) {
+				t.Fatalf("parseLintFlags(%q) = config:%q pos:%v code:%d, want %q/[input.js]/0",
+					tc.arg, gotAttached.ConfigPath, gotAttached.Positional, attachedCode, tc.want)
+			}
 		}
 	})
 
@@ -144,6 +158,9 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 			{"--format", "stylish", "a.js"},
 			{"--init=maybe", "a.js"},
 			{"--init=1", "a.js"},
+			{"--init", "--init=maybe"},
+			{"--help", "--help=false", "--format", "--unknown"},
+			{"--c./custom.mjs", "a.js"},
 			{"--start-time", "123"},
 		} {
 			if _, _, code := parseLintFlags(argv); code != 2 {
@@ -177,6 +194,9 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 			{"--format", "-h", "a.js"},
 			{"--format", "-help", "a.js"},
 			{"--config", "-help"},
+			{"--help", "--init=maybe"},
+			{"--help", "--init"},
+			{"--init", "--help"},
 		} {
 			_, gotHelp, gotCode := parseLintFlags(argv)
 			if gotCode != 0 || !gotHelp {
@@ -189,6 +209,8 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 			{"--init", "--type-check-only", "--fix"},
 			{"--init", "--config"},
 			{"--config", "-init"},
+			{"--init", "--max-warnings=oops"},
+			{"--init", "--unknown"},
 		} {
 			gotArgs, _, gotCode := parseLintFlags(argv)
 			if gotCode != 0 || !gotArgs.Init {

@@ -174,15 +174,19 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	fs.Func("config", "which JS/TS module config file to use", setConfig)
 	fs.Func("c", "which JS/TS module config file to use", setConfig)
 
+	var initErr error
 	fs.StringVar(&args.Format, "format", "default", "output format")
 	fs.BoolFunc("init", "initialize a default config in the current directory", func(value string) error {
 		switch value {
 		case "true":
 			args.Init = true
+			initErr = nil
 		case "false":
 			args.Init = false
+			initErr = nil
 		default:
-			return errors.New("expected true or false")
+			args.Init = false
+			initErr = fmt.Errorf("invalid boolean value %q for -init: expected true or false", value)
 		}
 		return nil
 	})
@@ -211,30 +215,48 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	fs.StringVar(&args.Suppressions.Location, "suppressions-location", "", "suppressions file or directory")
 	fs.Var(&suppressRuleFlags, "suppress-rule", "rule IDs to record (repeatable, a,b or \"[a,b]\")")
 
-	flags, positionals, missingValueAt, missingValueErr := normalizeCLIArgs(fs, argv)
-	if missingValueErr != nil && !hasHelpOrInitFlag(flags) {
+	norm := normalizeCLIArgs(fs, argv)
+	// `--init` without `--help` takes priority over unrelated lint-flag errors
+	// (e.g. `--init --max-warnings=oops`), matching the previous CLI wrapper.
+	if norm.effectiveInit && !norm.effectiveHelp {
+		return lintArgs{Init: true}, false, 0
+	}
+	if norm.missingValueErr != nil && !norm.effectiveHelp {
 		// Parse only flags preceding the missing-value flag so earlier syntax
 		// errors win left-to-right while later unknown/invalid tokens cannot
 		// mask the missing-value diagnostic with a full usage dump.
-		if err := fs.Parse(flags[:missingValueAt]); err != nil {
+		if err := fs.Parse(norm.flags[:norm.missingValueAt]); err != nil {
 			return args, help, 2
 		}
-		fmt.Fprintf(os.Stderr, "error: %v\n", missingValueErr)
+		if initErr != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", initErr)
+			fs.Usage()
+			return args, help, 2
+		}
+		fmt.Fprintf(os.Stderr, "error: %v\n", norm.missingValueErr)
 		return args, help, 2
 	}
-	if err := fs.Parse(flags); err != nil {
+	if err := fs.Parse(norm.flags); err != nil {
 		// ContinueOnError: fs already printed the diagnostic to stderr.
 		return args, help, 2
 	}
 	args.RuleFlags = []string(ruleFlags)
-	args.Positional = append(positionals, fs.Args()...)
+	args.Positional = append(norm.positionals, fs.Args()...)
 
-	// --help and --init take priority over unrelated lint-flag errors.
-	if help || args.Init {
+	// --help takes priority over --init errors and unrelated lint-flag errors.
+	if help {
 		return args, help, 0
 	}
-	if missingValueErr != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", missingValueErr)
+	if initErr != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", initErr)
+		fs.Usage()
+		return args, help, 2
+	}
+	if args.Init {
+		return args, help, 0
+	}
+	if norm.missingValueErr != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", norm.missingValueErr)
 		return args, help, 2
 	}
 	if configSet && args.ConfigPath == "" {
@@ -309,21 +331,31 @@ func isBoolFlag(f *flag.Flag) bool {
 	return ok && bf.IsBoolFlag()
 }
 
+type normalizedCLIArgs struct {
+	flags           []string
+	positionals     []string
+	missingValueAt  int
+	missingValueErr error
+	effectiveHelp   bool
+	effectiveInit   bool
+}
+
 // normalizeCLIArgs separates flags from positional arguments using fs as the
 // single flag-definition table so Go's flag.FlagSet can parse flags regardless
 // of position relative to file/glob arguments. It also resolves optional-value
-// --timing ("all" or an integer) and detects missing flag values before
+// --timing ("all" or an integer), attached `-cPATH` shorthand, effective
+// last-write-wins `--help`/`--init` intent, and missing flag values before
 // reordering can cause a trailing flag to swallow an earlier positional.
-func normalizeCLIArgs(fs *flag.FlagSet, argv []string) (flags []string, positionals []string, missingValueAt int, missingValueErr error) {
-	missingValueAt = -1
+func normalizeCLIArgs(fs *flag.FlagSet, argv []string) normalizedCLIArgs {
+	out := normalizedCLIArgs{missingValueAt: -1}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		if arg == "--" {
-			positionals = append(positionals, argv[i+1:]...)
+			out.positionals = append(out.positionals, argv[i+1:]...)
 			break
 		}
 		if len(arg) < 2 || arg[0] != '-' {
-			positionals = append(positionals, arg)
+			out.positionals = append(out.positionals, arg)
 			continue
 		}
 		numMinuses := 1
@@ -332,12 +364,12 @@ func normalizeCLIArgs(fs *flag.FlagSet, argv []string) (flags []string, position
 		}
 		raw := arg[numMinuses:]
 		if len(raw) == 0 || raw[0] == '-' || raw[0] == '=' {
-			flags = append(flags, arg)
+			out.flags = append(out.flags, arg)
 			continue
 		}
-		name, hasValue := raw, false
+		name, val, hasValue := raw, "", false
 		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name, hasValue = raw[:eq], true
+			name, val, hasValue = raw[:eq], raw[eq+1:], true
 		}
 
 		// --timing takes an optional value ("all" or an integer count); a bare
@@ -345,64 +377,56 @@ func normalizeCLIArgs(fs *flag.FlagSet, argv []string) (flags []string, position
 		// flag, and never looks past "--".
 		if name == "timing" {
 			if hasValue {
-				flags = append(flags, arg)
+				out.flags = append(out.flags, arg)
 				continue
 			}
 			if i+1 < len(argv) && isTimingOptionalValue(argv[i+1]) {
-				flags = append(flags, arg, argv[i+1])
+				out.flags = append(out.flags, arg, argv[i+1])
 				i++
 			} else {
-				flags = append(flags, "--timing=all")
+				out.flags = append(out.flags, "--timing=all")
 			}
 			continue
 		}
 
 		f := fs.Lookup(name)
+		// Support attached short-option form `-cPATH` (including paths with `=`),
+		// after exact flag lookup so `-config` and `-cpuprof` keep winning.
+		if f == nil && numMinuses == 1 && len(raw) > 1 && raw[0] == 'c' {
+			out.flags = append(out.flags, "-c="+raw[1:])
+			continue
+		}
 		if f == nil || isBoolFlag(f) || hasValue {
-			flags = append(flags, arg)
+			switch name {
+			case "help", "h":
+				if !hasValue {
+					out.effectiveHelp = true
+				} else if parsed, err := strconv.ParseBool(val); err == nil {
+					out.effectiveHelp = parsed
+				} else {
+					out.effectiveHelp = false
+				}
+			case "init":
+				if !hasValue || val == "true" {
+					out.effectiveInit = true
+				} else {
+					out.effectiveInit = false
+				}
+			}
+			out.flags = append(out.flags, arg)
 			continue
 		}
 		if i+1 >= len(argv) || isMissingValueNextToken(argv[i+1], fs) {
-			if missingValueErr == nil {
-				missingValueErr = fmt.Errorf("expected a value for %s", arg)
-				missingValueAt = len(flags)
+			if out.missingValueErr == nil {
+				out.missingValueErr = fmt.Errorf("expected a value for %s", arg)
+				out.missingValueAt = len(out.flags)
 			}
 			continue
 		}
-		flags = append(flags, arg, argv[i+1])
+		out.flags = append(out.flags, arg, argv[i+1])
 		i++
 	}
-	return flags, positionals, missingValueAt, missingValueErr
-}
-
-func hasHelpOrInitFlag(flags []string) bool {
-	for _, tok := range flags {
-		if len(tok) < 2 || tok[0] != '-' {
-			continue
-		}
-		raw := tok[1:]
-		if raw[0] == '-' {
-			raw = raw[1:]
-		}
-		name, val, hasVal := raw, "", false
-		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name, val, hasVal = raw[:eq], raw[eq+1:], true
-		}
-		switch name {
-		case "help", "h":
-			if !hasVal {
-				return true
-			}
-			if parsed, err := strconv.ParseBool(val); err == nil && parsed {
-				return true
-			}
-		case "init":
-			if !hasVal || val == "true" {
-				return true
-			}
-		}
-	}
-	return false
+	return out
 }
 
 // isMissingValueNextToken reports whether the next argument after a

@@ -302,11 +302,18 @@ func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
 
 	// Apply the payload. Working directory and the positional file set are
 	// payload-authoritative; the rest supplement flag values.
+	var workingDir string
 	if payload.WorkingDirectory != "" {
+		var err error
+		workingDir, err = filepath.Abs(payload.WorkingDirectory)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "rslint: resolve working directory %q failed: %v\n", payload.WorkingDirectory, err)
+			return 2
+		}
 		// Hard-fail on chdir: every downstream path (config discovery, scope,
 		// lint-target matching) anchors at process cwd; the wrong dir would
 		// silently lint the wrong files.
-		if err := os.Chdir(payload.WorkingDirectory); err != nil {
+		if err := os.Chdir(workingDir); err != nil {
 			fmt.Fprintf(os.Stderr, "rslint: chdir to %q failed: %v\n", payload.WorkingDirectory, err)
 			return 2
 		}
@@ -330,41 +337,44 @@ func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
 	}
 	baseArgs.FS = utils.NewCachedDiskFS()
 
-	// Preserve help/init priority, then reject an invalid payload-authoritative
-	// format before config discovery can execute user JavaScript.
+	// Preserve help/init priority, reject an invalid payload-authoritative
+	// format, validate any explicit --config path against the invocation cwd,
+	// and run config discovery. --init is the only configuration operation that
+	// bypasses discovery.
 	if !help && !baseArgs.Init {
 		if _, err := output.ParseFormat(baseArgs.Format); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 2
 		}
-		if payload.ConfigDiscovery == nil {
-			payload.ConfigDiscovery = &configDiscoveryPayload{}
+		var explicitConfigPath string
+		if payload.ConfigDiscovery != nil {
+			explicitConfigPath = payload.ConfigDiscovery.ExplicitConfigPath
 		}
 		if baseArgs.ConfigPath != "" {
-			cwd, err := os.Getwd()
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "error: %v\n", err)
-				shutdownPeer(ctx, ch)
-				return 1
+			// Prefer the explicit workingDirectory sent by Node (physical
+			// `process.cwd()`): Go's `os.Getwd()` may still return a logical
+			// `$PWD` symlink even after `os.Chdir(workingDir)`.
+			configCwd := workingDir
+			if configCwd == "" {
+				var err error
+				configCwd, err = os.Getwd()
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", err)
+					shutdownPeer(ctx, ch)
+					return 1
+				}
 			}
-			resolvedConfigPath, err := validateExplicitConfigPath(baseArgs.ConfigPath, cwd)
+			resolvedConfigPath, err := validateExplicitConfigPath(baseArgs.ConfigPath, configCwd)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				shutdownPeer(ctx, ch)
 				return 1
 			}
-			payload.ConfigDiscovery.ExplicitConfigPath = resolvedConfigPath
+			explicitConfigPath = resolvedConfigPath
 		}
-	}
-
-	// The host sends only discovery intent. Go scans the reachable staged
-	// frontier, asks Node to evaluate exact candidates, and converts the final
-	// catalog into the shared lint pipeline input. Every lint invocation uses
-	// this path; --init is the only configuration operation that bypasses it.
-	if !help && !baseArgs.Init {
 		prepareErr := prepareCLIInputs(ctx, &baseArgs)
 		if prepareErr == nil {
-			prepareErr = discoverCLIConfigCatalog(ctx, &baseArgs, payload, ch)
+			prepareErr = discoverCLIConfigCatalog(ctx, &baseArgs, explicitConfigPath, ch)
 		}
 		if err := prepareErr; err != nil {
 			if ctx.Err() != nil {
@@ -544,10 +554,10 @@ func classifyPaths(paths []string) (files []string, dirs []string) {
 func discoverCLIConfigCatalog(
 	ctx context.Context,
 	args *lintArgs,
-	payload *initPayload,
+	explicitConfigPath string,
 	channel *ipc.Channel,
 ) error {
-	if args == nil || payload == nil || payload.ConfigDiscovery == nil {
+	if args == nil {
 		return nil
 	}
 	cwd, err := os.Getwd()
@@ -576,7 +586,7 @@ func discoverCLIConfigCatalog(
 	}
 	loader := &ipcConfigModuleLoader{channel: channel}
 	var catalog *discovery.ConfigCatalog
-	if payload.ConfigDiscovery.ExplicitConfigPath != "" {
+	if explicitConfigPath != "" {
 		targetFiles := append([]discovery.DiscoveryFile(nil), request.Files...)
 		targetDirectories := append([]rslintconfig.DirectoryIdentity(nil), request.Directories...)
 		catalog, err = discovery.LoadExplicitConfig(
@@ -585,7 +595,7 @@ func discoverCLIConfigCatalog(
 			loader,
 			discovery.ExplicitConfigRequest{
 				CWD:                       cwd,
-				ConfigPath:                payload.ConfigDiscovery.ExplicitConfigPath,
+				ConfigPath:                explicitConfigPath,
 				ProjectOnly:               args.TypeCheckOnly,
 				TargetFiles:               targetFiles,
 				TargetDirectories:         targetDirectories,

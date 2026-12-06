@@ -13,11 +13,15 @@ export async function run(
   argv: string[],
   startTime: number,
 ): Promise<number> {
+  // Capture invocation cwd synchronously before the dynamic import so a caller
+  // calling `process.chdir()` before awaiting `runCLI()` targets the original
+  // directory.
+  const cwd = process.cwd();
   const { runEngine } = await import('./engine.js');
   return runEngine({
     binPath,
     goArgs: ['--cli', ...argv],
-    cwd: process.cwd(),
+    cwd,
     runtime: { startTimeMs: startTime },
   });
 }
