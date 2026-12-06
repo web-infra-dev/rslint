@@ -32,7 +32,7 @@ var NoDuplicateCaseRule = rule.Rule{
 						continue
 					}
 
-					caseClause := clause.AsCaseOrDefaultClause()
+					caseClause := clause.AsCaseClause()
 					if caseClause == nil || caseClause.Expression == nil {
 						continue
 					}

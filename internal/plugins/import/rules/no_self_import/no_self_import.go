@@ -25,7 +25,7 @@ func isImportingSelf(ctx rule.RuleContext, source modules.Source) {
 	if utils.HasDefaultOnlyModuleView(source) {
 		return
 	}
-	filePath := ctx.SourceFile.FileName()
+	filePath := ctx.SourceFile.FileName().AsString()
 
 	if resolvedPath, _, ok := ctx.Program().ResolveModule(ctx.SourceFile, source); ok {
 		if /** filePath != "<text>" && */ filePath == resolvedPath {

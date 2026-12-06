@@ -79,7 +79,7 @@ var NoFallthroughRule = rule.Rule{
 				sourceText := ctx.SourceFile.Text()
 
 				for i := range len(clauses) - 1 {
-					currentClause := clauses[i].AsCaseOrDefaultClause()
+					currentClause := clauses[i].CaseOrDefaultClauseData()
 					if currentClause == nil {
 						continue
 					}

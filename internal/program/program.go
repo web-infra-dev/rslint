@@ -50,14 +50,14 @@ type sourceBackend interface {
 	projectReferenceDtsData() *projectReferenceDtsData
 	sourceFileForResolvedModule(fileName string) *ast.SourceFile
 	sourceFile(fileName string) *ast.SourceFile
-	sourceFileByPath(path tspath.Path) *ast.SourceFile
+	sourceFileByPath(path tspath.PathKey) *ast.SourceFile
 	knownSourceFileName(fileName string) string
 	sourceFileMetadata(file *ast.SourceFile) ast.SourceFileMetaData
 	syntacticDiagnostics(ctx context.Context, file *ast.SourceFile) []*ast.Diagnostic
 	isSourceFileDefaultLibrary(file *ast.SourceFile) bool
 	isSourceFileFromExternalLibrary(file *ast.SourceFile) bool
 	contentMapperExtensions() []string
-	packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string
+	packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string
 	sourceFilePackageNames() []PackageNameEntry
 }
 
@@ -76,8 +76,33 @@ type typeBackend interface {
 }
 
 type compilerBackend struct {
-	raw   *compiler.Program
-	cache *derivedCache
+	raw          *compiler.Program
+	cache        *derivedCache
+	resolverOnce sync.Once
+	resolver     *module.DefaultResolver
+}
+
+func tryToRootedPath(rawPath string, cwd tspath.RootedDirectoryPath) (tspath.RootedPath, bool) {
+	if rawPath == "" {
+		return "", false
+	}
+	if tspath.PathIsAbsolute(rawPath) {
+		return tspath.TryRootedPathFromAbsolute(rawPath)
+	}
+	if cwd == "" {
+		return "", false
+	}
+	return tspath.TryRootedPathFromAbsolute(tspath.GetNormalizedAbsolutePath(rawPath, cwd))
+}
+
+func tryToRootedFilePath(rawPath string, cwd tspath.RootedDirectoryPath) (tspath.RootedFilePath, bool) {
+	p, ok := tryToRootedPath(rawPath, cwd)
+	return tspath.RootedFilePathFromPath(p), ok
+}
+
+func tryToRootedDirectoryPath(rawPath string, cwd tspath.RootedDirectoryPath) (tspath.RootedDirectoryPath, bool) {
+	p, ok := tryToRootedPath(rawPath, cwd)
+	return tspath.RootedDirectoryPathFromPath(p), ok
 }
 
 // IsValid reports whether Program was created by this package. The zero value
@@ -181,8 +206,8 @@ func (p *Program) ownsSourceReference(source ast.HasFileName) bool {
 	if file, ok := source.(*ast.SourceFile); ok {
 		return p.OwnsSourceFile(file)
 	}
-	file := p.GetSourceFile(source.FileName())
-	return file != nil && file.Path() == source.Path()
+	file := p.GetSourceFile(source.FileName().AsString())
+	return file != nil && file.PathKey() == source.PathKey()
 }
 
 func (p *Program) Options() *core.CompilerOptions {
@@ -277,7 +302,7 @@ func (p *Program) GetSourceFileForResolvedModule(fileName string) *ast.SourceFil
 	if !p.IsValid() {
 		return nil
 	}
-	if file := p.source.sourceFileByPath(tspath.Path(fileName)); file != nil {
+	if file := p.source.sourceFileByPath(tspath.PathKey(fileName)); file != nil {
 		return file
 	}
 	if cached, ok := p.cache.resolvedModuleFiles.Load(fileName); ok {
@@ -293,7 +318,7 @@ func (p *Program) GetSourceFile(fileName string) *ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
-	if file := p.source.sourceFileByPath(tspath.Path(fileName)); file != nil {
+	if file := p.source.sourceFileByPath(tspath.PathKey(fileName)); file != nil {
 		return file
 	}
 	return p.source.sourceFile(fileName)
@@ -460,28 +485,32 @@ func (p *Program) IsSourceFileDefaultLibrary(file *ast.SourceFile) bool {
 		if options == nil || options.NoLib.IsTrue() || fs == nil {
 			return
 		}
-		cwd := p.CurrentDirectory()
-		caseSensitive := fs.UseCaseSensitiveFileNames()
+		cwd, _ := tryToRootedDirectoryPath(p.CurrentDirectory(), "")
+		caseSensitivity := fs.CaseSensitivity()
 		defaultLibDir := p.DefaultLibraryPath()
 		if options.Lib == nil {
 			lib := tspath.CombinePaths(defaultLibDir, tsoptions.GetDefaultLibFileName(options))
-			p.cache.defaultLibPaths = map[tspath.Path]struct{}{
-				tspath.ToPath(lib, cwd, caseSensitive): {},
+			if rooted, ok := tryToRootedPath(lib, cwd); ok {
+				p.cache.defaultLibPaths = map[tspath.PathKey]struct{}{
+					caseSensitivity.PathKey(rooted): {},
+				}
 			}
 			return
 		}
-		paths := make(map[tspath.Path]struct{}, len(options.Lib))
+		paths := make(map[tspath.PathKey]struct{}, len(options.Lib))
 		for _, library := range options.Lib {
 			if name, ok := tsoptions.GetLibFileName(library); ok {
 				lib := tspath.CombinePaths(defaultLibDir, name)
-				paths[tspath.ToPath(lib, cwd, caseSensitive)] = struct{}{}
+				if rooted, ok := tryToRootedPath(lib, cwd); ok {
+					paths[caseSensitivity.PathKey(rooted)] = struct{}{}
+				}
 			}
 		}
 		if len(paths) > 0 {
 			p.cache.defaultLibPaths = paths
 		}
 	})
-	_, ok := p.cache.defaultLibPaths[file.Path()]
+	_, ok := p.cache.defaultLibPaths[file.PathKey()]
 	return ok
 }
 
@@ -541,14 +570,15 @@ func (p *Program) FirstPartySourceFiles() []*ast.SourceFile {
 }
 
 func (p *Program) lookupRootSourceFile(fileName string) *ast.SourceFile {
-	if file := p.source.sourceFileByPath(tspath.Path(fileName)); file != nil {
+	if file := p.source.sourceFileByPath(tspath.PathKey(fileName)); file != nil {
 		return file
 	}
 	return p.source.sourceFileForResolvedModule(fileName)
 }
 
 func (p *Program) resolveRootSourceFile(root string, extraExtensions []string) *ast.SourceFile {
-	absPath := tspath.GetNormalizedAbsolutePath(root, p.CurrentDirectory())
+	cwd, _ := tryToRootedDirectoryPath(p.CurrentDirectory(), "")
+	absPath := tspath.GetNormalizedAbsolutePath(root, cwd)
 	if tspath.HasExtension(absPath) {
 		return p.lookupRootSourceFile(absPath)
 	}
@@ -581,7 +611,7 @@ type orderedPackageNamesCacheKey struct{}
 // PackageNameEntry maps a canonical source file path (including redirected
 // duplicate package installs) to its npm package name in discovery order.
 type PackageNameEntry struct {
-	Path tspath.Path
+	Path tspath.PathKey
 	Name string
 }
 
@@ -591,10 +621,10 @@ func (p *Program) PackageNamesForSourceFile(file *ast.SourceFile) []string {
 	if !p.OwnsSourceFile(file) {
 		return nil
 	}
-	names := Cached(p, packageNamesCacheKey{}, func() map[tspath.Path][]string {
+	names := Cached(p, packageNamesCacheKey{}, func() map[tspath.PathKey][]string {
 		return p.source.packageNamesBySourceFile(p.GetSourceFileForResolvedModule)
 	})
-	return names[file.Path()]
+	return names[file.PathKey()]
 }
 
 // SourceFilePackageNames returns canonical-path-to-package-name mappings in
@@ -609,19 +639,45 @@ func (p *Program) SourceFilePackageNames() []PackageNameEntry {
 	})
 }
 
+func (b *compilerBackend) getResolver() *module.DefaultResolver {
+	b.resolverOnce.Do(func() {
+		b.resolver = compiler.Program_newResolver(b.raw)
+	})
+	return b.resolver
+}
+
 func (b *compilerBackend) sourceFiles() []*ast.SourceFile { return b.raw.SourceFiles() }
-func (b *compilerBackend) rootFileNames() []string        { return b.raw.CommandLine().FileNames() }
+func (b *compilerBackend) rootFileNames() []string {
+	rawNames := b.raw.CommandLine().FileNames()
+	names := make([]string, len(rawNames))
+	for i, name := range rawNames {
+		names[i] = name.AsString()
+	}
+	return names
+}
 func (b *compilerBackend) ownsSourceFile(file *ast.SourceFile) bool {
-	return b.raw.GetSourceFileByPath(file.Path()) == file
+	return b.raw.GetSourceFileByPath(file.PathKey()) == file
 }
 func (b *compilerBackend) compilerOptions() *core.CompilerOptions { return b.raw.Options() }
 func (b *compilerBackend) fileSystem() vfs.FS                     { return b.raw.Host().FS() }
-func (b *compilerBackend) workingDirectory() string               { return b.raw.Host().GetCurrentDirectory() }
-func (b *compilerBackend) defaultLibraryPath() string             { return b.raw.Host().DefaultLibraryPath() }
-func (b *compilerBackend) nearestPackageJSONDirectory(directory string) string {
-	return b.raw.GetNearestAncestorDirectoryWithPackageJson(directory)
+func (b *compilerBackend) workingDirectory() string               { return b.raw.GetCurrentDirectory().AsString() }
+func (b *compilerBackend) defaultLibraryPath() string {
+	return b.raw.Host().DefaultLibraryPath().AsString()
 }
-func (b *compilerBackend) fileExists(path string) bool { return b.raw.FileExists(path) }
+func (b *compilerBackend) nearestPackageJSONDirectory(directory string) string {
+	dir, ok := tryToRootedDirectoryPath(directory, b.raw.GetCurrentDirectory())
+	if !ok {
+		return ""
+	}
+	return b.raw.GetNearestAncestorDirectoryWithPackageJson(dir).AsString()
+}
+func (b *compilerBackend) fileExists(path string) bool {
+	file, ok := tryToRootedFilePath(path, b.raw.GetCurrentDirectory())
+	if !ok {
+		return false
+	}
+	return b.raw.FileExists(file)
+}
 func (b *compilerBackend) modeForUsageLocation(file ast.HasFileName, location *ast.StringLiteralLike) core.ResolutionMode {
 	return b.raw.GetModeForUsageLocation(file, location)
 }
@@ -629,32 +685,48 @@ func (b *compilerBackend) resolvedModule(file ast.HasFileName, name string, mode
 	return b.raw.GetResolvedModule(file, name, mode)
 }
 func (b *compilerBackend) resolveModuleName(name string, containingFile string, mode core.ResolutionMode) *module.ResolvedModule {
-	return b.raw.ResolveModuleName(name, containingFile, mode)
+	file, ok := tryToRootedFilePath(containingFile, b.raw.GetCurrentDirectory())
+	if !ok {
+		return nil
+	}
+	resolved, _, _ := b.getResolver().ResolveModuleName(name, file, mode, nil)
+	return resolved
 }
 func (b *compilerBackend) resolutionRedirect(file *ast.SourceFile) (module.ResolvedProjectReference, string) {
 	var ref module.ResolvedProjectReference
 	if redirect := b.raw.GetRedirectForResolution(file); redirect != nil {
 		ref = redirect
 	}
-	return ref, b.raw.GetSourceOfProjectReferenceIfOutputIncluded(file)
+	return ref, b.raw.GetSourceOfProjectReferenceIfOutputIncluded(file).AsString()
 }
 func (b *compilerBackend) sourceFileForResolvedModule(fileName string) *ast.SourceFile {
-	return b.raw.GetSourceFileForResolvedModule(fileName)
+	file, ok := tryToRootedFilePath(fileName, b.raw.GetCurrentDirectory())
+	if !ok {
+		return nil
+	}
+	return b.raw.GetSourceFileForResolvedModule(&module.ResolvedModule{
+		ResolvedFileName: file,
+		ResolvedPath:     b.raw.PathKeyForFileName(file),
+	})
 }
 func (b *compilerBackend) sourceFile(fileName string) *ast.SourceFile {
-	return b.raw.GetSourceFile(fileName)
+	file, ok := tryToRootedFilePath(fileName, b.raw.GetCurrentDirectory())
+	if !ok {
+		return nil
+	}
+	return b.raw.GetSourceFile(file)
 }
-func (b *compilerBackend) sourceFileByPath(path tspath.Path) *ast.SourceFile {
+func (b *compilerBackend) sourceFileByPath(path tspath.PathKey) *ast.SourceFile {
 	return b.raw.GetSourceFileByPath(path)
 }
 func (b *compilerBackend) sourceFileMetadata(file *ast.SourceFile) ast.SourceFileMetaData {
-	return b.raw.GetSourceFileMetaData(file.Path())
+	return b.raw.GetSourceFileMetaData(file.PathKey())
 }
 func (b *compilerBackend) syntacticDiagnostics(ctx context.Context, file *ast.SourceFile) []*ast.Diagnostic {
 	return b.raw.GetSyntacticDiagnostics(ctx, file)
 }
 func (b *compilerBackend) isSourceFileDefaultLibrary(file *ast.SourceFile) bool {
-	return b.raw.IsSourceFileDefaultLibrary(file.Path())
+	return b.raw.IsSourceFileDefaultLibrary(file.PathKey())
 }
 func (b *compilerBackend) isSourceFileFromExternalLibrary(file *ast.SourceFile) bool {
 	return b.raw.IsSourceFileFromExternalLibrary(file)
@@ -751,82 +823,105 @@ func (s *parsedBackend) sourceFiles() []*ast.SourceFile { return s.files }
 func (s *parsedBackend) rootFileNames() []string {
 	roots := make([]string, len(s.files))
 	for index, file := range s.files {
-		roots[index] = file.FileName()
+		roots[index] = file.FileName().AsString()
 	}
 	return roots
 }
 func (s *parsedBackend) ownsSourceFile(file *ast.SourceFile) bool {
-	return s.sourcesByPath[file.Path()] == file
+	return s.sourcesByPath[file.PathKey()] == file
 }
 func (s *parsedBackend) compilerOptions() *core.CompilerOptions { return s.options }
 func (s *parsedBackend) fileSystem() vfs.FS                     { return s.fs }
-func (s *parsedBackend) workingDirectory() string               { return s.currentDirectory }
-func (s *parsedBackend) defaultLibraryPath() string             { return s.host.DefaultLibraryPath() }
+func (s *parsedBackend) workingDirectory() string               { return s.currentDirectory.AsString() }
+func (s *parsedBackend) defaultLibraryPath() string             { return s.host.DefaultLibraryPath().AsString() }
 func (s *parsedBackend) nearestPackageJSONDirectory(directory string) string {
-	scope := s.resolver.GetPackageScopeForPath(directory)
+	dir, ok := tryToRootedDirectoryPath(directory, s.currentDirectory)
+	if !ok {
+		return ""
+	}
+	scope := s.resolver.GetPackageScopeForPath(dir)
 	if scope.Exists() {
-		return scope.PackageDirectory
+		return scope.PackageDirectory.AsDirectoryPath().AsString()
 	}
 	return ""
 }
-func (s *parsedBackend) fileExists(path string) bool { return s.fs != nil && s.fs.FileExists(path) }
+func (s *parsedBackend) fileExists(path string) bool {
+	if s.fs == nil {
+		return false
+	}
+	file, ok := tryToRootedFilePath(path, s.currentDirectory)
+	if !ok {
+		return false
+	}
+	return s.fs.FileExists(file)
+}
 func (s *parsedBackend) modeForUsageLocation(file ast.HasFileName, location *ast.StringLiteralLike) core.ResolutionMode {
 	if file == nil {
 		return core.ResolutionModeNone
 	}
-	return compiler.GetModeForUsageLocation(file.FileName(), s.metadataByPath[file.Path()], location, s.options)
+	return compiler.GetModeForUsageLocation(file.FileName(), s.metadataByPath[file.PathKey()], location, s.options)
 }
 func (s *parsedBackend) resolvedModule(file ast.HasFileName, name string, mode core.ResolutionMode) *module.ResolvedModule {
 	if file == nil {
 		return nil
 	}
-	return s.resolvedModules[file.Path()][module.ModeAwareCacheKey{Name: name, Mode: mode}]
+	return s.resolvedModules[file.PathKey()][module.ModeAwareCacheKey{Name: name, Mode: mode}]
 }
 func (s *parsedBackend) resolveModuleName(name string, containingFile string, mode core.ResolutionMode) *module.ResolvedModule {
-	resolved, _ := s.resolver.ResolveModuleName(name, containingFile, mode, nil)
+	file, ok := tryToRootedFilePath(containingFile, s.currentDirectory)
+	if !ok {
+		return nil
+	}
+	resolved, _, _ := s.resolver.ResolveModuleName(name, file, mode, nil)
 	return resolved
 }
 func (s *parsedBackend) resolutionRedirect(file *ast.SourceFile) (module.ResolvedProjectReference, string) {
-	return nil, file.FileName()
+	return nil, file.FileName().AsString()
 }
 func (s *parsedBackend) sourceFileForResolvedModule(fileName string) *ast.SourceFile {
 	return s.sourceFile(fileName)
 }
-func (s *parsedBackend) sourceFileByPath(path tspath.Path) *ast.SourceFile {
+func (s *parsedBackend) sourceFileByPath(path tspath.PathKey) *ast.SourceFile {
 	return s.sourcesByPath[path]
 }
 func (s *parsedBackend) knownSourceFileName(fileName string) string {
 	if len(s.knownRootPaths) == 0 {
 		return ""
 	}
-	path := tspath.ToPath(fileName, s.currentDirectory, s.fs.UseCaseSensitiveFileNames())
-	return s.knownRootPaths[path]
+	rooted, ok := tryToRootedPath(fileName, s.currentDirectory)
+	if !ok {
+		return ""
+	}
+	return s.knownRootPaths[s.fs.CaseSensitivity().PathKey(rooted)]
 }
 func (s *parsedBackend) sourceFileMetadata(file *ast.SourceFile) ast.SourceFileMetaData {
-	return s.metadataByPath[file.Path()]
+	return s.metadataByPath[file.PathKey()]
 }
 func (s *parsedBackend) syntacticDiagnostics(_ context.Context, file *ast.SourceFile) []*ast.Diagnostic {
-	return s.syntacticDiagnosticsByPath[file.Path()]
+	return s.syntacticDiagnosticsByPath[file.PathKey()]
 }
 func (s *parsedBackend) isSourceFileDefaultLibrary(file *ast.SourceFile) bool {
 	if file == nil || len(s.defaultLibPaths) == 0 {
 		return false
 	}
-	_, ok := s.defaultLibPaths[file.Path()]
+	_, ok := s.defaultLibPaths[file.PathKey()]
 	return ok
 }
 func (s *parsedBackend) isSourceFileFromExternalLibrary(*ast.SourceFile) bool { return false }
 func (s *parsedBackend) contentMapperExtensions() []string                    { return nil }
-func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string {
+func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string {
 	return packageNamesFromResolutions(getSourceFile, s.resolvedModules, nil, nil, nil)
 }
 func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
 	if len(s.resolvedModules) == 0 {
 		return nil
 	}
-	caseSensitive := s.fs != nil && s.fs.UseCaseSensitiveFileNames()
+	cs := tspath.CaseInsensitive
+	if s.fs != nil {
+		cs = s.fs.CaseSensitivity()
+	}
 	var entries []PackageNameEntry
-	seen := make(map[tspath.Path]bool)
+	seen := make(map[tspath.PathKey]bool)
 	for _, file := range s.files {
 		for _, imp := range file.Imports() {
 			mode := s.modeForUsageLocation(file, imp)
@@ -834,7 +929,7 @@ func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
 			if res == nil || !res.IsResolved() || res.PackageId.Name == "" {
 				continue
 			}
-			path := tspath.ToPath(res.ResolvedFileName, s.currentDirectory, caseSensitive)
+			path := cs.PathKey(res.ResolvedFileName.AsPath())
 			if !seen[path] {
 				seen[path] = true
 				entries = append(entries, PackageNameEntry{

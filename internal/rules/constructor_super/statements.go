@@ -161,7 +161,7 @@ func (a *analyzer) switchStatement(n *ast.Node, s paths) flow {
 			defaultIndex = i
 			continue
 		}
-		s = a.expression(c.AsCaseOrDefaultClause().Expression, s)
+		s = a.expression(c.AsCaseClause().Expression, s)
 		entries[i] = s
 	}
 	out := flow{}
@@ -172,7 +172,7 @@ func (a *analyzer) switchStatement(n *ast.Node, s paths) flow {
 	}
 	fall := paths(0)
 	for i, c := range clauses {
-		f := a.statements(c.AsCaseOrDefaultClause().Statements.Nodes, entries[i]|fall)
+		f := a.statements(c.CaseOrDefaultClauseData().Statements.Nodes, entries[i]|fall)
 		fall = f.normal
 		f.normal = 0
 		out.normal |= f.takeJump(jump{target: n})

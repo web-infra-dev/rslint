@@ -2,6 +2,7 @@ package file_extension_in_import
 
 import (
 	_ "embed"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -9,7 +10,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -41,20 +41,27 @@ func existingExtensions(p *program.Program, filePath, basename string) []string 
 	directory = tspath.NormalizePath(directory)
 	names := program.Cached(p, directoryEntriesKey(directory), func() []string {
 		fs := p.FS()
-		entries := fs.GetAccessibleEntries(directory)
-		names := append(slices.Clone(entries.Files), entries.Directories...)
-		// Include broken symlinks and special entries, as readdir does.
-		// Accessible entries also supply files present only in editor overlays.
-		_ = fs.WalkDir(directory, func(path string, entry vfs.DirEntry, err error) error {
-			if err != nil || entry == nil || path == directory {
-				return err
-			}
-			names = append(names, entry.Name())
-			if entry.IsDir() {
-				return vfs.SkipDir
-			}
+		rootedDir, ok := tspath.TryRootedPathFromAbsolute(directory)
+		if !ok {
 			return nil
-		})
+		}
+		entries := fs.GetAccessibleEntries(tspath.RootedDirectoryPath(rootedDir))
+		names := append(slices.Clone(entries.Files), entries.Directories...)
+		// Include broken symlinks and special entries on OS-backed filesystems,
+		// as readdir does. Accessible entries also supply files present only in
+		// editor overlays, while vfs.WalkDir relies on GetAccessibleEntries and
+		// omits broken symlinks whose Stat fails.
+		if info := fs.Stat(rootedDir); info != nil && info.IsDir() && info.Sys() != nil {
+			readDir := rootedDir
+			if realDir := fs.Realpath(rootedDir); realDir != "" {
+				readDir = realDir
+			}
+			if dirEntries, err := os.ReadDir(filepath.FromSlash(readDir.AsString())); err == nil {
+				for _, entry := range dirEntries {
+					names = append(names, entry.Name())
+				}
+			}
+		}
 		slices.Sort(names)
 		return slices.Compact(names)
 	})
@@ -88,7 +95,7 @@ var FileExtensionInImportRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		p := ctx.Program()
-		if p == nil || ctx.SourceFile == nil || strings.HasPrefix(ctx.SourceFile.FileName(), "<") {
+		if p == nil || ctx.SourceFile == nil || strings.HasPrefix(ctx.SourceFile.FileName().AsString(), "<") {
 			return nil
 		}
 		defaultStyle := "always"
@@ -118,7 +125,7 @@ var FileExtensionInImportRule = rule.Rule{
 				resolutions[index] = &resolution
 			}
 			resolution := resolutions[index]
-			filePath := nodeutil.ImportFilePath(p, name, ctx.SourceFile.FileName(), typeOnly, *resolution)
+			filePath := nodeutil.ImportFilePath(p, name, ctx.SourceFile.FileName().AsString(), typeOnly, *resolution)
 			if filePath == "" {
 				return
 			}
@@ -127,7 +134,8 @@ var FileExtensionInImportRule = rule.Rule{
 			normalizedPath := tspath.NormalizePath(filePath)
 			// A literal POSIX backslash must not alias a slash-separated VFS path.
 			canProbe := filepath.Separator == '\\' || !strings.Contains(filePath, `\`)
-			if actualExt != "" && (!canProbe || !fs.FileExists(normalizedPath)) {
+			rootedPath, rootedOK := tspath.TryRootedPathFromAbsolute(normalizedPath)
+			if actualExt != "" && (!canProbe || !rootedOK || !fs.FileExists(tspath.RootedFilePath(rootedPath))) {
 				// A fallback such as utils.client may actually name utils.client.ts.
 				basename := filepath.Base(name)
 				if found := preferredExtension(existingExtensions(p, filePath, basename), resolution.Extensions); found != "" {
@@ -135,7 +143,7 @@ var FileExtensionInImportRule = rule.Rule{
 				}
 			}
 			isDirectory := false
-			if canProbe && fs.DirectoryExists(normalizedPath) {
+			if canProbe && rootedOK && fs.DirectoryExists(tspath.RootedDirectoryPath(rootedPath)) {
 				if found := preferredExtension(existingExtensions(p, filepath.Join(filePath, "index"), "index"), resolution.Extensions); found != "" {
 					isDirectory = true
 					actualExt = found

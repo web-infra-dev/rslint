@@ -109,10 +109,10 @@ func readExpression(ctx *rule.RuleContext, node *ast.Node) *ast.Node {
 			node = node.Expression()
 		case ast.KindIdentifier:
 			symbol := ctx.Refs.Resolve(node)
-			if symbol == nil || len(symbol.Declarations) != 1 {
+			if symbol == nil || len(symbol.Declarations()) != 1 {
 				return nil
 			}
-			declaration := symbol.Declarations[0]
+			declaration := symbol.Declarations()[0]
 			if !ast.IsVariableDeclaration(declaration) || !ast.IsIdentifier(declaration.Name()) ||
 				ast.GetSourceFileOfNode(declaration) != ctx.SourceFile ||
 				ast.GetCombinedModifierFlags(declaration)&ast.ModifierFlagsExport != 0 ||

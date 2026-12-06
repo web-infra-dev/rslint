@@ -434,7 +434,7 @@ func (b *builder) hoistVarOnlyChildren(stmt *ast.Node, s *Scope) {
 			}
 		}
 	case ast.KindCaseClause, ast.KindDefaultClause:
-		if c := stmt.AsCaseOrDefaultClause(); c != nil && c.Statements != nil {
+		if c := stmt.CaseOrDefaultClauseData(); c != nil && c.Statements != nil {
 			for _, child := range c.Statements.Nodes {
 				b.hoistVarOnly(child, s)
 			}
@@ -1492,7 +1492,7 @@ func (b *builder) visitSwitchCases(sw *ast.SwitchStatement, outer *Scope) {
 		if clause == nil {
 			continue
 		}
-		c := clause.AsCaseOrDefaultClause()
+		c := clause.CaseOrDefaultClauseData()
 		if c == nil || c.Statements == nil {
 			continue
 		}
@@ -1506,12 +1506,14 @@ func (b *builder) visitSwitchCases(sw *ast.SwitchStatement, outer *Scope) {
 		if clause == nil {
 			continue
 		}
-		c := clause.AsCaseOrDefaultClause()
+		if clause.Kind == ast.KindCaseClause {
+			if expr := clause.AsCaseClause().Expression; expr != nil {
+				b.visitExpression(expr, switchScope)
+			}
+		}
+		c := clause.CaseOrDefaultClauseData()
 		if c == nil {
 			continue
-		}
-		if c.Expression != nil {
-			b.visitExpression(c.Expression, switchScope)
 		}
 		if c.Statements != nil {
 			for _, s := range c.Statements.Nodes {

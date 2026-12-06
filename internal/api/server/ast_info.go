@@ -71,7 +71,9 @@ func (h *Handler) HandleGetAstInfo(req api.GetAstInfoRequest) (*api.GetAstInfoRe
 	// Otherwise, query the user's source file
 	var targetSourceFile *ast.SourceFile
 	if req.FileName != "" && req.FileName != userFileName {
-		targetSourceFile = program.GetSourceFile(req.FileName)
+		if rootedFile, ok := toRootedFilePath(req.FileName); ok {
+			targetSourceFile = program.GetSourceFile(rootedFile)
+		}
 		if targetSourceFile == nil {
 			return &api.GetAstInfoResponse{}, nil
 		}
@@ -180,7 +182,10 @@ func createAndCacheProgram(fileName, fileContent, compilerOptionsJSON string, co
 	}
 
 	// Get the source file
-	sourceFile := program.GetSourceFile(fileName)
+	var sourceFile *ast.SourceFile
+	if rootedFile, ok := toRootedFilePath(fileName); ok {
+		sourceFile = program.GetSourceFile(rootedFile)
+	}
 	if sourceFile == nil {
 		return nil, nil, errors.New("failed to get source file")
 	}
@@ -195,6 +200,13 @@ func createAndCacheProgram(fileName, fileContent, compilerOptionsJSON string, co
 	astInfoProgramCache.mu.Unlock()
 
 	return program, sourceFile, nil
+}
+
+func toRootedFilePath(fileName string) (tspath.RootedFilePath, bool) {
+	if rooted, ok := tspath.TryRootedFilePathFromNormalized(fileName); ok {
+		return rooted, true
+	}
+	return tspath.TryRootedFilePathFromAbsolute(fileName)
 }
 
 // buildTsConfigContent creates a tsconfig.json content string from compiler options

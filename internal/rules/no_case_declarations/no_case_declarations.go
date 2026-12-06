@@ -30,7 +30,7 @@ var NoCaseDeclarationsRule = rule.Rule{
 				// Scan a switch in one callback instead of dispatching one listener
 				// for every case/default clause.
 				for _, clauseNode := range caseBlock.Clauses.Nodes {
-					clause := clauseNode.AsCaseOrDefaultClause()
+					clause := clauseNode.CaseOrDefaultClauseData()
 					if clause == nil || clause.Statements == nil || len(clause.Statements.Nodes) == 0 {
 						continue
 					}

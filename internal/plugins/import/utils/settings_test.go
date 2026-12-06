@@ -341,7 +341,7 @@ func TestModuleSettingsIsExternalPathFromPackage(t *testing.T) {
 
 func TestModuleSettingsIsExternalModuleInFolder(t *testing.T) {
 	t.Parallel()
-	root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 	packagePath := tspath.ResolvePath(root, "packages/app")
 	for _, directory := range []string{
 		"packages/app/src",
@@ -435,7 +435,7 @@ func TestModuleSettingsIsExternalModuleInFolder(t *testing.T) {
 
 func TestModuleSettingsIsExternalModuleInFolderSymlinks(t *testing.T) {
 	t.Parallel()
-	root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 	packagePath := tspath.ResolvePath(root, "packages/app")
 	for _, directory := range []string{
 		"packages/app/dist/esm",
@@ -534,7 +534,7 @@ func TestModuleSettingsIsExternalModuleInFolderSymlinks(t *testing.T) {
 	}
 	probeThroughCandidate := func(candidate, target, fallback string) func(vfs.FS) string {
 		return func(fsys vfs.FS) string {
-			if fsys.FileExists(candidate) || fsys.DirectoryExists(candidate) {
+			if fsys.FileExists(tspath.RootedFilePathFromAbsolute(candidate)) || fsys.DirectoryExists(tspath.RootedDirectoryPathFromAbsolute(candidate)) {
 				return target
 			}
 			return fallback

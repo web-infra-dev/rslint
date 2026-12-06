@@ -365,7 +365,7 @@ console.log(usedGlobal);
 			var withTCDiags []rule.RuleDiagnostic
 			linter.LintSingleFile(linter.LintSingleFileOptions{
 				Program:         lintprogram.NewFromCompiler(compilerProg),
-				File:            compilerSF.FileName(),
+				File:            compilerSF.FileName().AsString(),
 				HasTypeInfo:     true,
 				GetRulesForFile: getRules,
 				Consumer: rule.DiagnosticConsumer{

@@ -181,7 +181,7 @@ func PrepareLintPlanContext(ctx context.Context, opts PrepareLintPlanOptions) (*
 		panicked   bool
 		panicValue any
 	)
-	work := core.NewWorkGroup(false)
+	work := core.NewWorkGroup(0)
 	for worker := range workerCount {
 		start := worker * chunkSize
 		end := min(start+chunkSize, len(refs))
@@ -402,7 +402,7 @@ func resolveExactProgramFiles(sourceProgram *program.Program, targets []string) 
 		if file == nil {
 			return nil, fmt.Errorf("%w: %q", errTargetNotInProgram, target)
 		}
-		fileName := file.FileName()
+		fileName := file.FileName().AsString()
 		if _, ok := seen[fileName]; ok {
 			continue
 		}

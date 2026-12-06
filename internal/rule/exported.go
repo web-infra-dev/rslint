@@ -100,7 +100,7 @@ func (ctx *RuleContext) IsGlobalScopeBinding(symbol *ast.Symbol, name string) bo
 		// source goal as the fallback, including the JS-only CommonJS wrapper.
 		sourceType := ctx.LanguageOptions.EffectiveSourceType()
 		if sourceType == "module" ||
-			(sourceType == "commonjs" && isJavaScriptSourceExtension(ctx.SourceFile.FileName())) {
+			(sourceType == "commonjs" && isJavaScriptSourceExtension(ctx.SourceFile.FileName().AsString())) {
 			return false
 		}
 	}
@@ -109,10 +109,10 @@ func (ctx *RuleContext) IsGlobalScopeBinding(symbol *ast.Symbol, name string) bo
 	// outward from its declaration; the fallback also covers declarations
 	// represented by a source-file export symbol.
 	if locals := source.Locals(); locals != nil {
-		local := locals[name]
+		local := locals.Get(name)
 		// A named default export's export facet is stored under "default",
 		// while its paired local retains name in this table.
-		if local == symbol || (local != nil && local.ExportSymbol == symbol) {
+		if local == symbol || (local != nil && local.ExportSymbol() == symbol) {
 			return true
 		}
 	}

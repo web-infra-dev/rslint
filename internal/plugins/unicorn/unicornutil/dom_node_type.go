@@ -89,7 +89,7 @@ func (c *domNodeTypeClassifier) checkedType(node *ast.Node) TypeClass {
 	return ClassifyType(c.ctx, c.ctx.TypeChecker.GetTypeAtLocation(node), TypeClassifierOptions{
 		IsTargetType: func(t *checker.Type) bool {
 			symbol := checker.Type_symbol(t)
-			return symbol != nil && domNodeTypeNames.Has(symbol.Name) && utils.IsSymbolFromDefaultLibrary(c.ctx.Program(), symbol)
+			return symbol != nil && domNodeTypeNames.Has(symbol.Name()) && utils.IsSymbolFromDefaultLibrary(c.ctx.Program(), symbol)
 		},
 		HeritageSymbolFlags: ast.SymbolFlagsClass | ast.SymbolFlagsInterface,
 	})
@@ -97,12 +97,12 @@ func (c *domNodeTypeClassifier) checkedType(node *ast.Node) TypeClass {
 
 func (c *domNodeTypeClassifier) identifier(node *ast.Node) TypeClass {
 	symbol := c.ctx.Refs.ResolveInFile(node)
-	if symbol == nil || len(symbol.Declarations) != 1 || !c.enter(symbol) {
+	if symbol == nil || len(symbol.Declarations()) != 1 || !c.enter(symbol) {
 		return TypeUnknown
 	}
 	defer delete(c.visiting, symbol)
 
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	if !ast.IsVariableDeclaration(declaration) && !ast.IsParameterDeclaration(declaration) {
 		return TypeUnknown
 	}
@@ -198,8 +198,8 @@ func (c *domNodeTypeClassifier) typeReference(name *ast.Node) TypeClass {
 		return TypeUnknown
 	}
 	symbol := c.ctx.Refs.ResolveInFileWithMeaning(name, ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias)
-	if symbol != nil && len(symbol.Declarations) > 0 {
-		declaration := symbol.Declarations[0]
+	if symbol != nil && len(symbol.Declarations()) > 0 {
+		declaration := symbol.Declarations()[0]
 		if ast.IsImportSpecifier(declaration) &&
 			(domNodeTypeNames.Has(declaration.PropertyNameOrName().Text()) || domNodeTypeNames.Has(name.Text())) {
 			if class := c.checkedType(name.Parent); class != TypeUnknown {
@@ -211,12 +211,12 @@ func (c *domNodeTypeClassifier) typeReference(name *ast.Node) TypeClass {
 	if domNodeTypeNames.Has(name.Text()) {
 		return TypeTarget
 	}
-	if symbol == nil || len(symbol.Declarations) == 0 || !c.enter(symbol) {
+	if symbol == nil || len(symbol.Declarations()) == 0 || !c.enter(symbol) {
 		return TypeUnknown
 	}
 	defer delete(c.visiting, symbol)
 
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	switch declaration.Kind {
 	case ast.KindTypeAliasDeclaration:
 		return c.annotation(declaration.Type())
@@ -259,7 +259,7 @@ func (c *domNodeTypeClassifier) classReference(node *ast.Node) TypeClass {
 		return TypeUnknown
 	}
 	symbol := c.ctx.Refs.ResolveInFileWithMeaning(node, ast.SymbolFlagsValue|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias)
-	if symbol == nil || len(symbol.Declarations) == 0 {
+	if symbol == nil || len(symbol.Declarations()) == 0 {
 		if domNodeTypeNames.Has(node.Text()) {
 			return TypeTarget
 		}
@@ -269,7 +269,7 @@ func (c *domNodeTypeClassifier) classReference(node *ast.Node) TypeClass {
 		return TypeUnknown
 	}
 	defer delete(c.visiting, symbol)
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	if ast.IsClassLike(declaration) {
 		return c.classReference(declaration)
 	}
@@ -284,10 +284,10 @@ func (c *domNodeTypeClassifier) callReturnType(callee *ast.Node) TypeClass {
 		return TypeUnknown
 	}
 	symbol := c.ctx.Refs.ResolveInFile(callee)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return TypeUnknown
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	function, ok := UnmodifiedFunctionValue(c.ctx, symbol)
 	if !ok {
 		return TypeUnknown

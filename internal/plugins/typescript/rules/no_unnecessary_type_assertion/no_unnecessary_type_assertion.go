@@ -705,7 +705,7 @@ func assertionValueMayAffectInference(ctx rule.RuleContext, expression *ast.Node
 					if symbol == nil {
 						return true
 					}
-					written := ctx.TypeChecker.GetPropertyOfType(objectType, symbol.Name)
+					written := ctx.TypeChecker.GetPropertyOfType(objectType, symbol.Name())
 					if written == nil || assertionMemberWriteMayWiden(ctx, value, original,
 						checker.Checker_getTypeOfSymbol(ctx.TypeChecker, written), retainedConst) {
 						return true
@@ -879,8 +879,8 @@ func assertionIsArgumentToOverloadedFunction(ctx rule.RuleContext, node *ast.Nod
 		}
 		parameter := parameters[argumentIndex]
 		parameterType := checker.Checker_getTypeOfSymbol(ctx.TypeChecker, parameter)
-		if parameter.ValueDeclaration != nil && ast.IsParameterDeclaration(parameter.ValueDeclaration) &&
-			parameter.ValueDeclaration.AsParameterDeclaration().DotDotDotToken != nil {
+		if parameter.ValueDeclaration() != nil && ast.IsParameterDeclaration(parameter.ValueDeclaration()) &&
+			parameter.ValueDeclaration().AsParameterDeclaration().DotDotDotToken != nil {
 			if typeArguments := assertionTypeArguments(ctx.TypeChecker, parameterType); len(typeArguments) > 0 {
 				parameterType = typeArguments[0]
 			}
@@ -923,7 +923,7 @@ func assertionGenericsMismatch(ctx rule.RuleContext, uncastType, contextualType 
 		if !assertionHasGenericSignature(ctx.TypeChecker, propertyType, checker.SignatureKindCall) {
 			continue
 		}
-		uncastProperty := ctx.TypeChecker.GetPropertyOfType(uncastType, property.Name)
+		uncastProperty := ctx.TypeChecker.GetPropertyOfType(uncastType, property.Name())
 		if uncastProperty == nil || !assertionHasGenericSignature(
 			ctx.TypeChecker,
 			checker.Checker_getTypeOfSymbol(ctx.TypeChecker, uncastProperty),
@@ -1389,8 +1389,8 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			}
 
 			info := identifierInfo{}
-			if len(symbol.Declarations) > 0 {
-				info.declaration = symbol.Declarations[0]
+			if len(symbol.Declarations()) > 0 {
+				info.declaration = symbol.Declarations()[0]
 			}
 			declaredType := ctx.TypeChecker.GetTypeOfSymbolAtLocation(symbol, nil)
 			if declaredType != nil {

@@ -19,7 +19,7 @@ func BindingNameSymbol(ident *ast.Node) *ast.Symbol {
 	if declaration.Parent != nil && ast.IsParameterPropertyDeclaration(declaration, declaration.Parent) && ast.IsIdentifier(ident) {
 		// A parameter property stores its class member symbol on the declaration.
 		// References to the parameter use the constructor's local symbol instead.
-		return declaration.Parent.Locals()[ident.Text()]
+		return declaration.Parent.Locals().Get(ident.Text())
 	}
 	return declaration.Symbol()
 }

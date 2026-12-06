@@ -25,7 +25,7 @@ var NoImportModuleExportsRule = rule.Rule{
 	Name:   "import/no-import-module-exports",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		fileName := tspath.NormalizePath(ctx.SourceFile.FileName())
+		fileName := tspath.NormalizePath(ctx.SourceFile.FileName().AsString())
 		if program := ctx.Program(); program != nil {
 			fileName = tspath.ResolvePath(program.CurrentDirectory(), fileName)
 		}
@@ -66,7 +66,7 @@ var NoImportModuleExportsRule = rule.Rule{
 				return
 			}
 			symbol := ctx.Refs.ResolveInFile(object)
-			hasCommonJSExport = symbol == nil || symbol.Flags&ast.SymbolFlagsModuleExports != 0
+			hasCommonJSExport = symbol == nil || symbol.Flags()&ast.SymbolFlagsModuleExports != 0
 		}
 
 		return rule.RuleListeners{
@@ -105,7 +105,7 @@ func packageEntryPoint(ctx rule.RuleContext) string {
 	if program == nil || ctx.SourceFile == nil {
 		return ""
 	}
-	pkg := packagejson.FindNearest(program, ctx.SourceFile.FileName())
+	pkg := packagejson.FindNearest(program, ctx.SourceFile.FileName().AsString())
 	if pkg == nil {
 		return ""
 	}
@@ -175,8 +175,10 @@ func nodeFile(program *program.Program, candidate string) string {
 	if !program.FileExists(candidate) {
 		return ""
 	}
-	if realPath := program.FS().Realpath(candidate); realPath != "" {
-		return tspath.NormalizePath(realPath)
+	if rooted, ok := tspath.TryRootedPathFromAbsolute(candidate); ok {
+		if realPath := program.FS().Realpath(rooted); realPath != "" {
+			return tspath.NormalizePath(realPath.AsString())
+		}
 	}
 	return tspath.NormalizePath(candidate)
 }

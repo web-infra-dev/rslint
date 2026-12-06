@@ -1719,7 +1719,7 @@ func lintNoUnnecessaryTypeConstraintWithDemand(
 	var diagnostics []rule.RuleDiagnostic
 	linter.LintSingleFile(linter.LintSingleFileOptions{
 		Program:         lintprogram.NewFromCompiler(program),
-		File:            sourceFile.FileName(),
+		File:            sourceFile.FileName().AsString(),
 		HasTypeInfo:     true,
 		GetRulesForFile: noUnnecessaryTypeConstraintConfiguredRules,
 		Consumer: rule.DiagnosticConsumer{
@@ -1740,13 +1740,14 @@ func createNoUnnecessaryTypeConstraintProgram(
 	t.Helper()
 
 	rootDir := fixtures.GetRootDir()
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{tspath.ResolvePath(rootDir.Dir, fileName): code})
+	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
+	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
 	host := utils.CreateCompilerHost(rootDir.Dir, fs)
 	program, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
 	}
-	sourceFile := program.GetSourceFile(fileName)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	if sourceFile == nil {
 		t.Fatalf("source file %q not found", fileName)
 	}

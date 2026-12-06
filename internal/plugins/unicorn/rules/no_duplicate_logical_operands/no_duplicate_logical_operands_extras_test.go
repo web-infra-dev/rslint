@@ -182,7 +182,7 @@ func TestNoDuplicateLogicalOperandsEditDemand(t *testing.T) {
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
 				linter.LintSingleFile(linter.LintSingleFileOptions{
-					Program: lintprogram.NewFromCompiler(program), File: source.FileName(),
+					Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
 							Name: no_duplicate_logical_operands.NoDuplicateLogicalOperandsRule.Name, Severity: rule.SeverityError,

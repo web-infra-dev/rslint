@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -112,7 +113,7 @@ func TestPrepareLintPlanContextDoesNotPublishCanceledPlan(t *testing.T) {
 			Programs:         wrapTestPrograms(raw),
 			TargetsByProgram: [][]string{{paths["a.ts"], paths["b.ts"]}},
 			GetRulesForFile: func(source *ast.SourceFile) []rule.ConfiguredRule {
-				switch source.FileName() {
+				switch source.FileName().AsString() {
 				case paths["a.ts"]:
 					<-secondResolverStarted
 					cancel()
@@ -176,7 +177,7 @@ func TestPrepareLintPlanDoesNotReapplyDefaultExclusions(t *testing.T) {
 	target := norm(dir, "node_modules/pkg/exact.ts")
 	writeTestFiles(t, dir, map[string]string{"node_modules/pkg/exact.ts": "export const exact = 1;"})
 	raw := gapProgram(t, dir, []string{target})
-	if raw.GetSourceFile(target) == nil {
+	if raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(target)) == nil {
 		t.Fatalf("fixture Program did not contain %q", target)
 	}
 	var ruleCalls atomic.Int32
@@ -279,7 +280,7 @@ func TestPreparedLintPlanFreezesProgramTypeCapability(t *testing.T) {
 	raw, paths := createTestProgramWithFiles(t, map[string]string{
 		"a.ts": "const a = 1;",
 	})
-	file := raw.GetSourceFile(paths["a.ts"])
+	file := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["a.ts"]))
 	if file == nil {
 		t.Fatal("fixture Program did not contain a.ts")
 	}

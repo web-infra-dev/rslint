@@ -352,7 +352,8 @@ func runUnicodeBom(t *testing.T, code string, demand rule.EditDemand) []rule.Rul
 
 	root := fixtures.GetRootDir()
 	fileName := "file.ts"
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, fileName): code})
+	filePath := tspath.ResolvePath(root.Dir, fileName)
+	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
 	host := utils.CreateCompilerHost(root.Dir, fs)
 
 	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
@@ -362,7 +363,7 @@ func runUnicodeBom(t *testing.T, code string, demand rule.EditDemand) []rule.Rul
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
 	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 		Programs:         programs,
-		TargetsByProgram: [][]string{{program.GetSourceFile(fileName).FileName()}},
+		TargetsByProgram: [][]string{{program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath)).FileName().AsString()}},
 		SingleThreaded:   true,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{

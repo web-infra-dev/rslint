@@ -55,11 +55,11 @@ var HandleCallbackErrRule = rule.Rule{
 				return
 			}
 			// Parameter properties also have a field symbol; use the local binding.
-			symbol := node.Locals()[first.Text()]
+			symbol := node.Locals().Get(first.Text())
 			// RefStore excludes declaration writes. ESLint counts defaults and
 			// initialized redeclarations as references, even without a read.
 			if symbol != nil {
-				for _, declaration := range symbol.Declarations {
+				for _, declaration := range symbol.Declarations() {
 					if hasInitialization(declaration, node, first.Text()) {
 						return
 					}

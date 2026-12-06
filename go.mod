@@ -20,6 +20,7 @@ replace (
 	github.com/microsoft/TypeScript/tsc/shim/ls => ./shim/ls
 	github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto => ./shim/lsp/lsproto
 	github.com/microsoft/TypeScript/tsc/shim/module => ./shim/module
+	github.com/microsoft/TypeScript/tsc/shim/nativepath => ./shim/nativepath
 	github.com/microsoft/TypeScript/tsc/shim/nodebuilder => ./shim/nodebuilder
 	github.com/microsoft/TypeScript/tsc/shim/packagejson => ./shim/packagejson
 	github.com/microsoft/TypeScript/tsc/shim/parser => ./shim/parser
@@ -61,6 +62,7 @@ require (
 	github.com/microsoft/TypeScript/tsc/shim/locale v0.0.0
 	github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto v0.0.0
 	github.com/microsoft/TypeScript/tsc/shim/module v0.0.0
+	github.com/microsoft/TypeScript/tsc/shim/nativepath v0.0.0
 	github.com/microsoft/TypeScript/tsc/shim/nodebuilder v0.0.0
 	github.com/microsoft/TypeScript/tsc/shim/packagejson v0.0.0
 	github.com/microsoft/TypeScript/tsc/shim/parser v0.0.0-00010101000000-000000000000
@@ -82,19 +84,19 @@ require (
 	github.com/zeebo/xxh3 v1.1.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
-	golang.org/x/text v0.41.0
-	golang.org/x/tools v0.49.0
+	golang.org/x/text v0.44.0
+	golang.org/x/tools v0.53.0
 	gotest.tools/v3 v3.5.2
 )
 
 require (
-	github.com/Microsoft/go-winio v0.6.2 // indirect
-	github.com/klauspost/compress v1.19.0 // indirect
+	github.com/Microsoft/go-winio v0.6.4 // indirect
+	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.10 // indirect
-	github.com/mackerelio/go-osstat v0.2.7 // indirect
+	github.com/mackerelio/go-osstat v0.2.8 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
-	github.com/microsoft/TypeScript/tsc v0.0.0-20260904213532-1f70213d4922 // indirect
+	github.com/microsoft/TypeScript/tsc v0.0.0-20261203234819-752806420946 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
-	golang.org/x/mod v0.39.0 // indirect
+	golang.org/x/mod v0.43.0 // indirect
 )

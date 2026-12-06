@@ -10,7 +10,6 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -218,7 +217,8 @@ bases:
 				view.blockedDirectory = view.physical(tspath.ResolvePath(base, name))
 			}
 			resolver := view.newResolver(p.CurrentDirectory())
-			result, _ := resolver.ResolveModuleName(name, tspath.ResolvePath(base, "__import__.js"), core.ResolutionModeCommonJS, nil)
+			containingFile := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(base, "__import__.js"))
+			result, _, _ := resolver.ResolveModuleName(name, containingFile, core.ResolutionModeCommonJS, nil)
 			if view.failure.Error != "" {
 				resolveError, recursive, terminal = view.failure.Error, view.failure.recursive, view.failure.terminal
 				break
@@ -231,7 +231,7 @@ bases:
 					resolveError = ""
 					continue bases
 				}
-				return Result{Path: view.Realpath(result.ResolvedFileName), ResourceSuffix: view.resourceSuffix}
+				return Result{Path: view.resolveRealpath(result.ResolvedFileName.AsString()), ResourceSuffix: view.resourceSuffix}
 			}
 			if view.exportsFile != "" {
 				terminal = true
@@ -311,16 +311,52 @@ type nodeResolutionFS struct {
 	importsKeys map[string]bool
 }
 
-func (f *nodeResolutionFS) newResolver(cwd string) *module.Resolver {
-	host := compiler.NewCompilerHost(cwd, f, "", nil, nil, nil)
-	return module.NewResolver(host, &core.CompilerOptions{
-		ModuleResolution: core.ModuleResolutionKindBundler,
-		NoDtsResolution:  core.TSTrue, ResolveJsonModule: core.TSTrue,
-		CustomConditions: f.options.Conditions,
-		// Keep probes in the projected namespace. The caller maps the selected
-		// file via Realpath; tsgo must not remap an already physical path.
-		PreserveSymlinks: core.TSTrue,
-	}, "", "", append(slices.Clone(f.options.Extensions), f.explicitExtension))
+type nodeResolutionHost struct {
+	fs  vfs.FS
+	cwd tspath.RootedDirectoryPath
+}
+
+func (h *nodeResolutionHost) FS() vfs.FS                                      { return h.fs }
+func (h *nodeResolutionHost) GetCurrentDirectory() tspath.RootedDirectoryPath { return h.cwd }
+
+func rootedDirOrRoot(cwd string) tspath.RootedDirectoryPath {
+	if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		return tspath.RootedDirectoryPathFromPath(dir)
+	}
+	return tspath.RootedDirectoryPathFromNormalized("/")
+}
+
+func (f *nodeResolutionFS) baseFileExists(name string) bool {
+	rooted, ok := tspath.TryRootedFilePathFromAbsolute(name)
+	return ok && f.FS.FileExists(rooted)
+}
+
+func (f *nodeResolutionFS) baseDirectoryExists(name string) bool {
+	rooted, ok := tspath.TryRootedPathFromAbsolute(name)
+	return ok && f.FS.DirectoryExists(tspath.RootedDirectoryPathFromPath(rooted))
+}
+
+func (f *nodeResolutionFS) baseReadFile(name string) (string, bool) {
+	rooted, ok := tspath.TryRootedFilePathFromAbsolute(name)
+	if !ok {
+		return "", false
+	}
+	return f.FS.ReadFile(rooted)
+}
+
+func (f *nodeResolutionFS) newResolver(cwd string) *module.DefaultResolver {
+	return module.NewResolver(module.ResolverOptions{
+		Host: &nodeResolutionHost{fs: f, cwd: rootedDirOrRoot(cwd)},
+		CompilerOptions: &core.CompilerOptions{
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			NoDtsResolution:  core.TSTrue, ResolveJsonModule: core.TSTrue,
+			CustomConditions: f.options.Conditions,
+			// Keep probes in the projected namespace. The caller maps the selected
+			// file via Realpath; tsgo must not remap an already physical path.
+			PreserveSymlinks: core.TSTrue,
+		},
+		ExtraExtensions: append(slices.Clone(f.options.Extensions), f.explicitExtension),
+	})
 }
 
 func (f *nodeResolutionFS) physical(name string) string {
@@ -361,7 +397,7 @@ func (f *nodeResolutionFS) probeCandidate(name string, applyAlias, allowExact bo
 		if !f.options.AliasPackageTargets {
 			return ""
 		}
-	} else if allowExact && f.FS.FileExists(name) {
+	} else if allowExact && f.baseFileExists(name) {
 		return name
 	}
 	if f.fullySpecified {
@@ -405,13 +441,14 @@ func (f *nodeResolutionFS) probeFile(name string) string {
 	if result, matched := f.aliasFile(name); matched {
 		return result
 	}
-	if f.FS.FileExists(name) {
+	if f.baseFileExists(name) {
 		return name
 	}
 	return ""
 }
 
-func (f *nodeResolutionFS) FileExists(name string) bool {
+func (f *nodeResolutionFS) FileExists(path tspath.RootedFilePath) bool {
+	name := path.AsString()
 	physical := f.physical(name)
 	var resolved string
 	switch {
@@ -419,12 +456,12 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 		f.builtin = true
 		return true
 	case strings.HasSuffix(physical, "/package.json"):
-		return f.FS.FileExists(physical)
+		return f.baseFileExists(physical)
 	case strings.HasSuffix(physical, nodeDirectoryExportSuffix):
 		if f.options.AliasPackageTargets && !f.options.NodeExports {
 			target := tspath.RemoveTrailingDirectorySeparator(strings.TrimSuffix(physical, nodeDirectoryExportSuffix))
 			resolved = f.probe(target, true)
-			if resolved == "" && !f.options.NoDirectory && !f.fullySpecified && f.FS.DirectoryExists(target) && !f.activeDirectories[target] {
+			if resolved == "" && !f.options.NoDirectory && !f.fullySpecified && f.baseDirectoryExists(target) && !f.activeDirectories[target] {
 				logicalTarget := tspath.RemoveTrailingDirectorySeparator(strings.TrimSuffix(name, nodeDirectoryExportSuffix))
 				if base := tspath.GetBaseFileName(logicalTarget); base != "" {
 					if f.activeDirectories == nil {
@@ -432,10 +469,10 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 					}
 					f.activeDirectories[target] = true
 					directory := tspath.GetDirectoryPath(logicalTarget)
-					result, _ := f.newResolver(directory).ResolveModuleName("./"+base, tspath.ResolvePath(directory, "__import__.js"), core.ResolutionModeCommonJS, nil)
+					result, _, _ := f.newResolver(directory).ResolveModuleName("./"+base, tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(directory, "__import__.js")), core.ResolutionModeCommonJS, nil)
 					delete(f.activeDirectories, target)
 					if result != nil && result.IsResolved() {
-						resolved = f.Realpath(result.ResolvedFileName)
+						resolved = f.resolveRealpath(result.ResolvedFileName.AsString())
 					}
 				}
 			}
@@ -478,7 +515,7 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 		} else {
 			resolved = f.probe(target, applyAlias)
 		}
-		if resolved == "" && !exactTarget && !f.options.NoDirectory && !f.fullySpecified && !strings.HasSuffix(target, "/") && f.FS.DirectoryExists(target) && !f.activeDirectories[target] {
+		if resolved == "" && !exactTarget && !f.options.NoDirectory && !f.fullySpecified && !strings.HasSuffix(target, "/") && f.baseDirectoryExists(target) && !f.activeDirectories[target] {
 			// enhanced-resolve permits directory exports. Ask tsgo to resolve
 			// their main/index using its regular relative-directory traversal.
 			// Guard package main cycles before creating a nested resolver.
@@ -488,10 +525,10 @@ func (f *nodeResolutionFS) FileExists(name string) bool {
 			f.activeDirectories[target] = true
 			logicalTarget := strings.TrimSuffix(strings.TrimSuffix(name, nodeTargetSuffix), nodeExportSuffix)
 			directory := tspath.GetDirectoryPath(logicalTarget)
-			result, _ := f.newResolver(directory).ResolveModuleName("./"+tspath.GetBaseFileName(logicalTarget), tspath.ResolvePath(directory, "__import__.js"), core.ResolutionModeCommonJS, nil)
+			result, _, _ := f.newResolver(directory).ResolveModuleName("./"+tspath.GetBaseFileName(logicalTarget), tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(directory, "__import__.js")), core.ResolutionModeCommonJS, nil)
 			delete(f.activeDirectories, target)
 			if result != nil && result.IsResolved() {
-				resolved = f.Realpath(result.ResolvedFileName)
+				resolved = f.resolveRealpath(result.ResolvedFileName.AsString())
 			}
 		}
 		if resolved == "" && strings.HasSuffix(physical, nodeExportSuffix) {
@@ -652,7 +689,8 @@ func (f *nodeResolutionFS) unexportedDirectory() bool {
 	return endsInSeparator(subpath) && !f.exportsKeys["."+subpath]
 }
 
-func (f *nodeResolutionFS) DirectoryExists(name string) bool {
+func (f *nodeResolutionFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	name := path.AsString()
 	if f.noModuleSearch && tspath.GetBaseFileName(name) == "node_modules" {
 		return false
 	}
@@ -666,10 +704,10 @@ func (f *nodeResolutionFS) DirectoryExists(name string) bool {
 			return false
 		}
 	}
-	return (f.blockedDirectory == "" || strings.TrimRight(physical, "/") != strings.TrimRight(f.blockedDirectory, "/")) && f.FS.DirectoryExists(physical)
+	return (f.blockedDirectory == "" || strings.TrimRight(physical, "/") != strings.TrimRight(f.blockedDirectory, "/")) && f.baseDirectoryExists(physical)
 }
 
-func (f *nodeResolutionFS) Realpath(name string) string {
+func (f *nodeResolutionFS) resolveRealpath(name string) string {
 	resolved := f.resolved[name]
 	if resolved == "" {
 		resolved = f.physical(name)
@@ -677,7 +715,18 @@ func (f *nodeResolutionFS) Realpath(name string) string {
 	if f.options.PreserveSymlinks {
 		return resolved
 	}
-	return f.FS.Realpath(resolved)
+	if rooted, ok := tspath.TryRootedPathFromAbsolute(resolved); ok {
+		return f.FS.Realpath(rooted).AsString()
+	}
+	return resolved
+}
+
+func (f *nodeResolutionFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	result := f.resolveRealpath(path.AsString())
+	if rooted, ok := tspath.TryRootedPathFromAbsolute(result); ok {
+		return rooted
+	}
+	return path
 }
 
 // Remember the selected request for diagnostics; tsgo still resolves its target.

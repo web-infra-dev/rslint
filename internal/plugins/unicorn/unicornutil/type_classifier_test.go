@@ -47,7 +47,7 @@ void inheritedClassConstructor;
 	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
 	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
 	assert.NilError(t, err)
-	sourceFile := program.GetSourceFile(filePath)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	assert.Assert(t, sourceFile != nil)
 	typeChecker, done := program.GetTypeChecker(t.Context())
 	defer done()
@@ -124,7 +124,7 @@ declare const plainString: string;
 	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
 	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
 	assert.NilError(t, err)
-	sourceFile := program.GetSourceFile(filePath)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	assert.Assert(t, sourceFile != nil)
 
 	ctx := rule.RuleContext{
@@ -178,7 +178,7 @@ function run(formatter, opts, limit) {
 	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
 	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
 	assert.NilError(t, err)
-	sourceFile := program.GetSourceFile(filePath)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	assert.Assert(t, sourceFile != nil)
 
 	ctx := rule.RuleContext{

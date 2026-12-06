@@ -110,13 +110,13 @@ func TestNoTopLevelAwaitExtras(t *testing.T) {
 
 type caseInsensitiveFS struct{ vfs.FS }
 
-func (caseInsensitiveFS) UseCaseSensitiveFileNames() bool { return false }
+func (caseInsensitiveFS) CaseSensitivity() tspath.CaseSensitivity { return tspath.CaseInsensitive }
 
 func TestNoTopLevelAwaitPathCasing(t *testing.T) {
 	root := awaitRoot(t, "testdata/extras.txtar")
 	first := tspath.ResolvePath(root.Dir, "files/src/first.mjs")
 	second := tspath.ResolvePath(root.Dir, "FILES/src/second.mjs")
-	metadata, ok := root.FS.ReadFile(tspath.ResolvePath(root.Dir, "files/package.json"))
+	metadata, ok := root.FS.ReadFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root.Dir, "files/package.json")))
 	if !ok {
 		t.Fatal("missing package fixture")
 	}

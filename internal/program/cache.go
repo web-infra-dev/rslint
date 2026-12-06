@@ -22,11 +22,11 @@ type derivedCache struct {
 	isolatedDeclMu sync.RWMutex
 
 	defaultLibOnce     sync.Once
-	defaultLibPaths    map[tspath.Path]struct{}
+	defaultLibPaths    map[tspath.PathKey]struct{}
 	nonDefaultLibCount atomic.Int32 // 0 = unset; stores count + 1
 
 	// resolvedModuleFiles lazily caches individual GetSourceFileForResolvedModule
-	// spellings that miss the compiler's canonical tspath.Path lookup (such as
+	// spellings that miss the compiler's canonical tspath.PathKey lookup (such as
 	// mixed-case paths on case-insensitive filesystems, project-reference
 	// redirects, or unloaded targets) without building a whole-program filename
 	// index on first lookup. Keys are path strings and values are *ast.SourceFile

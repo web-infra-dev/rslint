@@ -77,7 +77,7 @@ var javascriptSourceExtensions = []string{
 }
 
 func isJavaScriptSourceExtension(fileName string) bool {
-	ext := tspath.GetAnyExtensionFromPath(fileName, nil, false)
+	ext := tspath.GetAnyExtensionFromPath(fileName, nil, tspath.CaseSensitive)
 	return tspath.ExtensionIsOneOf(ext, javascriptSourceExtensions)
 }
 
@@ -97,7 +97,7 @@ func isJavaScriptSourceExtension(fileName string) bool {
 // when module syntax is present.
 func ResolveLanguageDefaults(fileName string, languageOptions LanguageOptions) (GlobalsInit, RefStoreInit, LanguageOptions) {
 	if languageOptions.SourceType == "" {
-		if tspath.GetAnyExtensionFromPath(fileName, nil, false) == tspath.ExtensionCjs {
+		if tspath.GetAnyExtensionFromPath(fileName, nil, tspath.CaseSensitive) == tspath.ExtensionCjs {
 			languageOptions.SourceType = "commonjs"
 		} else {
 			languageOptions.SourceType = "module"

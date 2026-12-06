@@ -66,7 +66,7 @@ func TestJSDocDocumentationAndInheritanceWithAndWithoutChecker(t *testing.T) {
 	tagsWithChecker := jsDocTags(c, decls, map[*ast.Symbol]bool{sym: true})
 	hasLinkTarget := false
 	for _, part := range docsWithChecker {
-		if part.Kind == "linkName" && part.Target != nil && part.Target.File == file.FileName() {
+		if part.Kind == "linkName" && part.Target != nil && part.Target.File == file.FileName().AsString() {
 			hasLinkTarget = true
 		}
 	}

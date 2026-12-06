@@ -144,7 +144,8 @@ func (h *ProgramHelper) CreateTestProgram(code string, fileName string, tsconfig
 		return nil, nil, err
 	}
 
-	sourceFile := program.GetSourceFile(fileName)
+	resolvedFileName, _ := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(h.Root.Dir, fileName))
+	sourceFile := program.GetSourceFile(resolvedFileName)
 	return program, sourceFile, nil
 }
 

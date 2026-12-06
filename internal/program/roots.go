@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
-	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
@@ -20,15 +19,54 @@ import (
 // RootFileNames are parsed exactly; imports may resolve to paths, but the
 // source Program does not recursively materialize an import closure.
 type RootOptions struct {
-	RootFileNames   []string
-	Host            compiler.CompilerHost
-	CompilerOptions *core.CompilerOptions
-	SingleThreaded  bool
+	RootFileNames    []string
+	Host             compiler.CompilerHost
+	CurrentDirectory string
+	CompilerOptions  *core.CompilerOptions
+	SingleThreaded   bool
 	// KnownRootPaths optionally records normalized file names from the complete
 	// unbound source universe when roots are streamed in batches, preserving
 	// relative path fallback resolution across batch boundaries without loading
 	// sibling ASTs.
-	KnownRootPaths map[tspath.Path]string
+	KnownRootPaths map[tspath.PathKey]string
+}
+
+type parsedResolutionHost struct {
+	fs               vfs.FS
+	currentDirectory tspath.RootedDirectoryPath
+}
+
+func (h *parsedResolutionHost) FS() vfs.FS { return h.fs }
+func (h *parsedResolutionHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
+	return h.currentDirectory
+}
+
+func resolveRootCurrentDirectory(explicit string, host compiler.CompilerHost, rootFileNames []string) tspath.RootedDirectoryPath {
+	if explicit != "" {
+		if dir, ok := tryToRootedDirectoryPath(explicit, ""); ok {
+			return dir
+		}
+	}
+	if h, ok := host.(interface {
+		GetCurrentDirectory() tspath.RootedDirectoryPath
+	}); ok {
+		if dir := h.GetCurrentDirectory(); dir != "" {
+			return dir
+		}
+	}
+	if h, ok := host.(interface{ GetCurrentDirectory() string }); ok {
+		if raw := h.GetCurrentDirectory(); raw != "" {
+			if dir, ok := tryToRootedDirectoryPath(raw, ""); ok {
+				return dir
+			}
+		}
+	}
+	for _, root := range rootFileNames {
+		if file, ok := tspath.TryRootedFilePathFromAbsolute(root); ok {
+			return file.Directory()
+		}
+	}
+	return tspath.RootedDirectoryPathFromNormalized("/")
 }
 
 // SourceOnlyCompilerOptions returns fresh settings for already-selected gap
@@ -51,16 +89,16 @@ func SourceOnlyCompilerOptions() *core.CompilerOptions {
 type parsedBackend struct {
 	host                       compiler.CompilerHost
 	fs                         vfs.FS
-	currentDirectory           string
+	currentDirectory           tspath.RootedDirectoryPath
 	options                    *core.CompilerOptions
-	resolver                   *module.Resolver
+	resolver                   *module.DefaultResolver
 	files                      []*ast.SourceFile
-	metadataByPath             map[tspath.Path]ast.SourceFileMetaData
-	sourcesByPath              map[tspath.Path]*ast.SourceFile
-	knownRootPaths             map[tspath.Path]string
-	defaultLibPaths            map[tspath.Path]struct{}
-	resolvedModules            map[tspath.Path]module.ModeAwareCache[*module.ResolvedModule]
-	syntacticDiagnosticsByPath map[tspath.Path][]*ast.Diagnostic
+	metadataByPath             map[tspath.PathKey]ast.SourceFileMetaData
+	sourcesByPath              map[tspath.PathKey]*ast.SourceFile
+	knownRootPaths             map[tspath.PathKey]string
+	defaultLibPaths            map[tspath.PathKey]struct{}
+	resolvedModules            map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule]
+	syntacticDiagnosticsByPath map[tspath.PathKey][]*ast.Diagnostic
 }
 
 type parsedResult struct {
@@ -85,7 +123,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 	if isNilInterface(fs) {
 		return nil, errors.New("program: root construction requires a filesystem")
 	}
-	currentDirectory := opts.Host.GetCurrentDirectory()
+	currentDirectory := resolveRootCurrentDirectory(opts.CurrentDirectory, opts.Host, opts.RootFileNames)
 	rootFileNames, err := normalizeRootFileNames(opts.RootFileNames, currentDirectory, fs)
 	if err != nil {
 		return nil, err
@@ -96,11 +134,14 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		fs:               fs,
 		currentDirectory: currentDirectory,
 		options:          opts.CompilerOptions,
-		resolver:         module.NewResolver(opts.Host, opts.CompilerOptions, "", "", nil),
-		metadataByPath:   make(map[tspath.Path]ast.SourceFileMetaData, len(rootFileNames)),
-		sourcesByPath:    make(map[tspath.Path]*ast.SourceFile, len(rootFileNames)),
-		knownRootPaths:   opts.KnownRootPaths,
-		resolvedModules:  make(map[tspath.Path]module.ModeAwareCache[*module.ResolvedModule], len(rootFileNames)),
+		resolver: module.NewResolver(module.ResolverOptions{
+			Host:            &parsedResolutionHost{fs: fs, currentDirectory: currentDirectory},
+			CompilerOptions: opts.CompilerOptions,
+		}),
+		metadataByPath:  make(map[tspath.PathKey]ast.SourceFileMetaData, len(rootFileNames)),
+		sourcesByPath:   make(map[tspath.PathKey]*ast.SourceFile, len(rootFileNames)),
+		knownRootPaths:  opts.KnownRootPaths,
+		resolvedModules: make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(rootFileNames)),
 	}
 	results := make([]parsedResult, len(rootFileNames))
 
@@ -129,7 +170,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		}
 	} else {
 		chunkSize := (len(results) + workerCount - 1) / workerCount
-		work := core.NewWorkGroup(false)
+		work := core.NewWorkGroup(0)
 		for worker := range workerCount {
 			start := worker * chunkSize
 			end := min(start+chunkSize, len(results))
@@ -150,11 +191,11 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		if result.err != nil {
 			return nil, result.err
 		}
-		if previous := backend.sourcesByPath[result.file.Path()]; previous != nil {
+		if previous := backend.sourcesByPath[result.file.PathKey()]; previous != nil {
 			if previous != result.file {
 				return nil, fmt.Errorf(
 					"program: source universe contains different ASTs for path %q",
-					result.file.Path(),
+					result.file.PathKey(),
 				)
 			}
 			continue
@@ -165,13 +206,13 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 	return &Program{source: backend, cache: &derivedCache{}}, nil
 }
 
-func normalizeRootFileNames(rootFileNames []string, currentDirectory string, fs vfs.FS) ([]string, error) {
-	normalized := make([]string, 0, len(rootFileNames))
-	seen := make(map[tspath.Path]string, len(rootFileNames))
-	useCaseSensitive := fs.UseCaseSensitiveFileNames()
+func normalizeRootFileNames(rootFileNames []string, currentDirectory tspath.RootedDirectoryPath, fs vfs.FS) ([]tspath.RootedFilePath, error) {
+	normalized := make([]tspath.RootedFilePath, 0, len(rootFileNames))
+	seen := make(map[tspath.PathKey]tspath.RootedFilePath, len(rootFileNames))
+	caseSensitivity := fs.CaseSensitivity()
 	for _, rootFileName := range rootFileNames {
-		absolute := tspath.GetNormalizedAbsolutePath(rootFileName, currentDirectory)
-		path := tspath.ToPath(absolute, currentDirectory, useCaseSensitive)
+		absolute := tspath.ToRootedFilePath(rootFileName, currentDirectory)
+		path := caseSensitivity.PathKey(absolute.AsPath())
 		if previous, duplicate := seen[path]; duplicate {
 			if previous != absolute {
 				return nil, fmt.Errorf(
@@ -226,17 +267,20 @@ func NewFromBoundSources(
 	if isNilInterface(fs) {
 		return nil, errors.New("program: bound-source construction requires a filesystem")
 	}
-	currentDirectory := host.GetCurrentDirectory()
+	currentDirectory := typeScript.GetCurrentDirectory()
 
 	backend := &parsedBackend{
 		host:             host,
 		fs:               fs,
 		currentDirectory: currentDirectory,
 		options:          options,
-		resolver:         module.NewResolver(host, options, "", "", nil),
-		metadataByPath:   make(map[tspath.Path]ast.SourceFileMetaData, len(files)),
-		sourcesByPath:    make(map[tspath.Path]*ast.SourceFile, len(files)),
-		resolvedModules:  make(map[tspath.Path]module.ModeAwareCache[*module.ResolvedModule], len(files)),
+		resolver: module.NewResolver(module.ResolverOptions{
+			Host:            &parsedResolutionHost{fs: fs, currentDirectory: currentDirectory},
+			CompilerOptions: options,
+		}),
+		metadataByPath:  make(map[tspath.PathKey]ast.SourceFileMetaData, len(files)),
+		sourcesByPath:   make(map[tspath.PathKey]*ast.SourceFile, len(files)),
+		resolvedModules: make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(files)),
 	}
 	normalized, err := normalizeSourceFiles(files)
 	if err != nil {
@@ -249,11 +293,11 @@ func NewFromBoundSources(
 		if typeScript.GetSourceFile(file.FileName()) != file {
 			return nil, fmt.Errorf("program: source services do not own source %q", file.FileName())
 		}
-		if typeScript.IsSourceFileDefaultLibrary(file.Path()) {
+		if typeScript.IsSourceFileDefaultLibrary(file.PathKey()) {
 			if backend.defaultLibPaths == nil {
-				backend.defaultLibPaths = make(map[tspath.Path]struct{})
+				backend.defaultLibPaths = make(map[tspath.PathKey]struct{})
 			}
-			backend.defaultLibPaths[file.Path()] = struct{}{}
+			backend.defaultLibPaths[file.PathKey()] = struct{}{}
 		}
 		metadata := backend.sourceFileMetaData(file.FileName())
 		backend.install(
@@ -269,12 +313,12 @@ func NewFromBoundSources(
 
 func normalizeSourceFiles(files []*ast.SourceFile) ([]*ast.SourceFile, error) {
 	normalized := make([]*ast.SourceFile, 0, len(files))
-	seenPaths := make(map[tspath.Path]*ast.SourceFile, len(files))
+	seenPaths := make(map[tspath.PathKey]*ast.SourceFile, len(files))
 	for _, file := range files {
 		if file == nil {
 			continue
 		}
-		path := file.Path()
+		path := file.PathKey()
 		if path == "" {
 			return nil, fmt.Errorf("program: source %q has no Path", file.FileName())
 		}
@@ -290,15 +334,16 @@ func normalizeSourceFiles(files []*ast.SourceFile) ([]*ast.SourceFile, error) {
 	return normalized, nil
 }
 
-func (p *parsedBackend) sourceFileMetaData(fileName string) ast.SourceFileMetaData {
-	packageJSONScope := p.resolver.GetPackageScopeForPath(tspath.GetDirectoryPath(fileName))
+func (p *parsedBackend) sourceFileMetaData(fileName tspath.RootedFilePath) ast.SourceFileMetaData {
+	packageJSONScope := p.resolver.GetPackageScopeForPath(fileName.Directory())
 	moduleResolutionKind := p.options.GetModuleResolutionKind()
 
-	var packageJSONType, packageJSONDirectory string
+	var packageJSONType string
+	var packageJSONDirectory tspath.RootedDirectoryPath
 	if packageJSONScope.Exists() {
-		packageJSONDirectory = packageJSONScope.PackageDirectory
+		packageJSONDirectory = packageJSONScope.PackageDirectory.AsDirectoryPath()
 		if value, ok := packageJSONScope.Contents.Type.GetValue(); ok {
-			hasExplicitFormat := tspath.FileExtensionIsOneOf(fileName, []string{
+			hasExplicitFormat := fileName.ExtensionIsOneOf([]string{
 				tspath.ExtensionMts,
 				tspath.ExtensionCts,
 				tspath.ExtensionMjs,
@@ -306,7 +351,7 @@ func (p *parsedBackend) sourceFileMetaData(fileName string) ast.SourceFileMetaDa
 			})
 			usesNodeFormat := core.ModuleResolutionKindNode16 <= moduleResolutionKind &&
 				moduleResolutionKind <= core.ModuleResolutionKindNodeNext
-			if (!hasExplicitFormat && usesNodeFormat) || strings.Contains(fileName, "/node_modules/") {
+			if (!hasExplicitFormat && usesNodeFormat) || fileName.ContainsLowercaseDirectorySequence("/node_modules/") {
 				packageJSONType = value
 			}
 		}
@@ -319,16 +364,11 @@ func (p *parsedBackend) sourceFileMetaData(fileName string) ast.SourceFileMetaDa
 	}
 }
 
-func (p *parsedBackend) parse(rootFileName string) (*ast.SourceFile, ast.SourceFileMetaData) {
-	fileName := tspath.GetNormalizedAbsolutePath(rootFileName, p.currentDirectory)
+func (p *parsedBackend) parse(fileName tspath.RootedFilePath) (*ast.SourceFile, ast.SourceFileMetaData) {
 	metadata := p.sourceFileMetaData(fileName)
 	file := p.host.GetSourceFile(ast.SourceFileParseOptions{
-		FileName: fileName,
-		Path: tspath.ToPath(
-			fileName,
-			p.currentDirectory,
-			p.fs.UseCaseSensitiveFileNames(),
-		),
+		FileName:                       fileName,
+		PathKey:                        p.fs.CaseSensitivity().PathKey(fileName.AsPath()),
 		ExternalModuleIndicatorOptions: ast.GetExternalModuleIndicatorOptions(fileName, p.options, metadata),
 	})
 	return file, metadata
@@ -355,7 +395,7 @@ func (p *parsedBackend) resolveImports(
 			continue
 		}
 		mode := compiler.GetModeForUsageLocation(file.FileName(), metadata, moduleName, p.options)
-		resolved, _ := p.resolver.ResolveModuleName(name, file.FileName(), mode, nil)
+		resolved, _, _ := p.resolver.ResolveModuleName(name, file.FileName(), mode, nil)
 		resolutions[module.ModeAwareCacheKey{Name: name, Mode: mode}] = resolved
 	}
 	return resolutions
@@ -367,16 +407,16 @@ func (p *parsedBackend) install(
 	resolvedModules module.ModeAwareCache[*module.ResolvedModule],
 	syntacticDiagnostics []*ast.Diagnostic,
 ) {
-	p.metadataByPath[file.Path()] = metadata
-	p.sourcesByPath[file.Path()] = file
+	p.metadataByPath[file.PathKey()] = metadata
+	p.sourcesByPath[file.PathKey()] = file
 	if resolvedModules != nil {
-		p.resolvedModules[file.Path()] = resolvedModules
+		p.resolvedModules[file.PathKey()] = resolvedModules
 	}
 	if len(syntacticDiagnostics) > 0 {
 		if p.syntacticDiagnosticsByPath == nil {
-			p.syntacticDiagnosticsByPath = make(map[tspath.Path][]*ast.Diagnostic)
+			p.syntacticDiagnosticsByPath = make(map[tspath.PathKey][]*ast.Diagnostic)
 		}
-		p.syntacticDiagnosticsByPath[file.Path()] = syntacticDiagnostics
+		p.syntacticDiagnosticsByPath[file.PathKey()] = syntacticDiagnostics
 	}
 }
 
@@ -390,6 +430,9 @@ func (p *parsedBackend) computeSyntacticDiagnostics(file *ast.SourceFile) []*ast
 }
 
 func (p *parsedBackend) sourceFile(fileName string) *ast.SourceFile {
-	path := tspath.ToPath(fileName, p.currentDirectory, p.fs.UseCaseSensitiveFileNames())
-	return p.sourcesByPath[path]
+	rooted, ok := tryToRootedPath(fileName, p.currentDirectory)
+	if !ok {
+		return nil
+	}
+	return p.sourcesByPath[p.fs.CaseSensitivity().PathKey(rooted)]
 }

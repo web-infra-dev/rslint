@@ -764,7 +764,7 @@ func getPreviousNode(node *ast.Node) *ast.Node {
 		}
 		list = sf.Statements.Nodes
 	case ast.KindCaseClause, ast.KindDefaultClause:
-		clause := parent.AsCaseOrDefaultClause()
+		clause := parent.CaseOrDefaultClauseData()
 		if clause == nil || clause.Statements == nil {
 			return nil
 		}

@@ -144,11 +144,11 @@ func TestExportSyntaxRebindsSharedSourceFiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return raw, (rule.RuleContext{SourceFile: raw.GetSourceFile(entry)}).WithProgram(lintprogram.NewFromCompiler(raw))
+		return raw, (rule.RuleContext{SourceFile: raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(entry))}).WithProgram(lintprogram.NewFromCompiler(raw))
 	}
 	first, firstCtx := build("first", `export * from "./syntax-target";`)
 	second, secondCtx := build("second", `export * from "./syntax-target";`)
-	if first.GetSourceFile(barrel) != second.GetSourceFile(barrel) {
+	if first.GetSourceFile(tspath.RootedFilePathFromAbsolute(barrel)) != second.GetSourceFile(tspath.RootedFilePathFromAbsolute(barrel)) {
 		t.Fatal("fixture did not reuse the exact barrel SourceFile")
 	}
 	var group sync.WaitGroup
@@ -168,7 +168,7 @@ func TestExportSyntaxRebindsSharedSourceFiles(t *testing.T) {
 	}
 	group.Wait()
 	replaced, replacedCtx := build("second", `export { second as renamed } from "./syntax-target";`)
-	if replaced.GetSourceFile(barrel) == first.GetSourceFile(barrel) {
+	if replaced.GetSourceFile(tspath.RootedFilePathFromAbsolute(barrel)) == first.GetSourceFile(tspath.RootedFilePathFromAbsolute(barrel)) {
 		t.Fatal("changed syntax retained the previous SourceFile")
 	}
 	exports, ok := import_utils.GetExportMap(replacedCtx, modules.SourceFromSpecifier(firstImportSpecifier(t, replacedCtx.SourceFile)))
@@ -214,7 +214,7 @@ func contextsForFilesWithCompiler(t *testing.T, files map[string]string, entries
 	sourceProgram := lintprogram.NewFromCompiler(program)
 	contexts := make([]rule.RuleContext, 0, len(entries))
 	for _, entry := range entries {
-		sourceFile := program.GetSourceFile(entry)
+		sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, entry)))
 		if sourceFile == nil {
 			t.Fatalf("entry %q was not parsed", entry)
 		}

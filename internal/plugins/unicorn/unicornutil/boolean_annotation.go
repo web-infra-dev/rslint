@@ -115,7 +115,7 @@ func closureCallableAnnotation(ctx rule.RuleContext, declaration *ast.Node) (*as
 						}
 					}
 				}
-				file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/annotation.ts", Path: "/annotation.ts"}, "/** @type {() => "+result+"} */ let value;", core.ScriptKindTS)
+				file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/annotation.ts", PathKey: "/annotation.ts"}, "/** @type {() => "+result+"} */ let value;", core.ScriptKindTS)
 				value := file.Statements.Nodes[0].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0]
 				adapted, _ := ValueTypeAnnotation(rule.RuleContext{SourceFile: file}, value)
 				if adapted != nil && adapted.Kind == ast.KindFunctionType {

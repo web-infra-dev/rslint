@@ -19,7 +19,7 @@ func reusesEnclosingParameter(function *ast.Node, symbol *ast.Symbol) bool {
 	}
 	enclosing := ast.GetContainingFunction(function)
 	return enclosing != nil && function.Parent == enclosing.Body() &&
-		slices.ContainsFunc(symbol.Declarations, func(decl *ast.Node) bool {
+		slices.ContainsFunc(symbol.Declarations(), func(decl *ast.Node) bool {
 			return ast.IsPartOfParameterDeclaration(decl) && ast.GetContainingFunction(decl) == enclosing
 		})
 }

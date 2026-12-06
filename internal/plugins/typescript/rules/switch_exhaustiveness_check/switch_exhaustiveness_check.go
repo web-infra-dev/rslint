@@ -163,16 +163,19 @@ func getSwitchMetadata(
 
 	symbolName := ""
 	if sym := discriminantType.Symbol(); sym != nil {
-		symbolName = sym.Name
+		symbolName = sym.Name()
 	}
 
 	containsNonLiteralType := doesTypeContainNonLiteralType(discriminantType)
 
 	caseTypes := map[*checker.Type]bool{}
 	for _, clause := range clauses {
-		clauseData := clause.AsCaseOrDefaultClause()
-		if clauseData == nil || clauseData.Expression == nil {
+		if clause.Kind != ast.KindCaseClause {
 			// A `default:` clause has no test expression.
+			continue
+		}
+		clauseData := clause.AsCaseClause()
+		if clauseData == nil || clauseData.Expression == nil {
 			continue
 		}
 		caseTypes[utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, ast.SkipParentheses(clauseData.Expression))] = true
@@ -338,7 +341,7 @@ func checkSwitchExhaustive(
 		if utils.IsTypeFlagSet(t, checker.TypeFlagsESSymbolLike) {
 			name := ""
 			if sym := t.Symbol(); sym != nil {
-				name = sym.Name
+				name = sym.Name()
 			}
 			parts[i] = "typeof " + name
 		} else {
@@ -473,7 +476,7 @@ func fixSwitch(
 		missingBranchName := ""
 		hasMissingBranchName := false
 		if sym := missingBranchType.Symbol(); sym != nil {
-			missingBranchName = sym.Name
+			missingBranchName = sym.Name()
 			hasMissingBranchName = true
 		}
 

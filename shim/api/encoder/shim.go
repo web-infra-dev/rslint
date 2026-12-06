@@ -11,6 +11,8 @@ import _ "unsafe"
 func BuildNodeIndexTable(sourceFile *ast.SourceFile) *encoder.NodeIndexTable
 //go:linkname DecodeNodes github.com/microsoft/TypeScript/tsc/internal/api/encoder.DecodeNodes
 func DecodeNodes(data []byte) (*ast.Node, error)
+//go:linkname DecodeNodesWithCallback github.com/microsoft/TypeScript/tsc/internal/api/encoder.DecodeNodesWithCallback
+func DecodeNodesWithCallback(data []byte, onNodeDecoded func(node *ast.Node, index int)) (*ast.Node, error)
 //go:linkname DecodeSourceFile github.com/microsoft/TypeScript/tsc/internal/api/encoder.DecodeSourceFile
 func DecodeSourceFile(data []byte) (*ast.SourceFile, error)
 //go:linkname EncodeNode github.com/microsoft/TypeScript/tsc/internal/api/encoder.EncodeNode
@@ -19,6 +21,7 @@ func EncodeNode(node *ast.Node, sourceFile *ast.SourceFile) ([]byte, *encoder.No
 func EncodeSourceFile(sourceFile *ast.SourceFile) ([]byte, *encoder.NodeIndexTable, error)
 //go:linkname GetNodeIndexTable github.com/microsoft/TypeScript/tsc/internal/api/encoder.GetNodeIndexTable
 func GetNodeIndexTable(sourceFile *ast.SourceFile) *encoder.NodeIndexTable
+const HeaderOffsetBinderData = encoder.HeaderOffsetBinderData
 const HeaderOffsetExtendedData = encoder.HeaderOffsetExtendedData
 const HeaderOffsetHashHi0 = encoder.HeaderOffsetHashHi0
 const HeaderOffsetHashHi1 = encoder.HeaderOffsetHashHi1
@@ -27,6 +30,8 @@ const HeaderOffsetHashLo1 = encoder.HeaderOffsetHashLo1
 const HeaderOffsetMetadata = encoder.HeaderOffsetMetadata
 const HeaderOffsetNodes = encoder.HeaderOffsetNodes
 const HeaderOffsetParseOptions = encoder.HeaderOffsetParseOptions
+const HeaderOffsetSourceFileID = encoder.HeaderOffsetSourceFileID
+const HeaderOffsetSourceFileLease = encoder.HeaderOffsetSourceFileLease
 const HeaderOffsetStringData = encoder.HeaderOffsetStringData
 const HeaderOffsetStringOffsets = encoder.HeaderOffsetStringOffsets
 const HeaderOffsetStructuredData = encoder.HeaderOffsetStructuredData
@@ -47,6 +52,10 @@ const NodeOffsetParent = encoder.NodeOffsetParent
 const NodeOffsetPos = encoder.NodeOffsetPos
 const NodeSize = encoder.NodeSize
 const ProtocolVersion = encoder.ProtocolVersion
+//go:linkname SetSourceFileID github.com/microsoft/TypeScript/tsc/internal/api/encoder.SetSourceFileID
+func SetSourceFileID(data []byte, id uint64)
+//go:linkname SetSourceFileLease github.com/microsoft/TypeScript/tsc/internal/api/encoder.SetSourceFileLease
+func SetSourceFileLease(data []byte, lease uint64)
 //go:linkname SourceFileHash github.com/microsoft/TypeScript/tsc/internal/api/encoder.SourceFileHash
 func SourceFileHash(sourceFile *ast.SourceFile) string
 const SyntaxKindNodeList = encoder.SyntaxKindNodeList

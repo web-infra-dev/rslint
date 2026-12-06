@@ -31,19 +31,20 @@ type packageJSON struct {
 	exportsKeys         map[string]bool
 }
 
-func (f *nodeResolutionFS) ReadFile(name string) (string, bool) {
+func (f *nodeResolutionFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	name := path.AsString()
 	physical := f.physical(name)
 	if f.options.NodeMain && f.resolver.mainTarget && strings.HasSuffix(name, "/package.json") {
 		// Node's LOAD_AS_DIRECTORY tries a main target as a file, then uses
 		// LOAD_INDEX. Nested package metadata does not participate, even when
 		// it is malformed. Hide it from tsgo without reading or caching it.
-		return "{}", f.FS.FileExists(physical)
+		return "{}", f.baseFileExists(physical)
 	}
 	if f.options.NoSelfReference && strings.HasSuffix(name, "/package.json") &&
-		tspath.ComparePaths(physical, tspath.CombinePaths(f.base, "package.json"), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}) == 0 {
-		return "{}", f.FS.FileExists(physical)
+		tspath.ComparePaths(physical, tspath.CombinePaths(f.base, "package.json"), f.CaseSensitivity()) == 0 {
+		return "{}", f.baseFileExists(physical)
 	}
-	text, ok := f.FS.ReadFile(physical)
+	text, ok := f.baseReadFile(physical)
 	if !ok || !strings.HasSuffix(name, "/package.json") {
 		return text, ok
 	}

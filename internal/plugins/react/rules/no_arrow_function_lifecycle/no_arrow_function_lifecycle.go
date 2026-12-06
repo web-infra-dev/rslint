@@ -234,22 +234,36 @@ func isExplicitReactComponentType(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
-	if node.Kind == ast.KindExpressionWithTypeArguments {
+	switch node.Kind {
+	case ast.KindExpressionWithTypeArguments:
 		expressionWithTypeArguments := node.AsExpressionWithTypeArguments()
 		if expressionWithTypeArguments.TypeArguments != nil && len(expressionWithTypeArguments.TypeArguments.Nodes) != 0 {
 			return false
 		}
 		return isExplicitReactComponentType(expressionWithTypeArguments.Expression)
-	}
-	if node.Kind != ast.KindPropertyAccessExpression {
+	case ast.KindTypeReference:
+		typeRef := node.AsTypeReferenceNode()
+		if typeRef.TypeArguments != nil && len(typeRef.TypeArguments.Nodes) != 0 {
+			return false
+		}
+		return isExplicitReactComponentType(typeRef.TypeName)
+	case ast.KindQualifiedName:
+		qualified := node.AsQualifiedName()
+		left := qualified.Left
+		right := qualified.Right
+		return left != nil && left.Kind == ast.KindIdentifier && left.AsIdentifier().Text == "React" &&
+			right != nil && right.Kind == ast.KindIdentifier &&
+			(right.AsIdentifier().Text == "Component" || right.AsIdentifier().Text == "PureComponent")
+	case ast.KindPropertyAccessExpression:
+		property := node.AsPropertyAccessExpression()
+		object := ast.SkipParentheses(property.Expression)
+		name := property.Name()
+		return object != nil && object.Kind == ast.KindIdentifier && object.AsIdentifier().Text == "React" &&
+			name != nil && name.Kind == ast.KindIdentifier &&
+			(name.AsIdentifier().Text == "Component" || name.AsIdentifier().Text == "PureComponent")
+	default:
 		return false
 	}
-	property := node.AsPropertyAccessExpression()
-	object := ast.SkipParentheses(property.Expression)
-	name := property.Name()
-	return object != nil && object.Kind == ast.KindIdentifier && object.AsIdentifier().Text == "React" &&
-		name != nil && name.Kind == ast.KindIdentifier &&
-		(name.AsIdentifier().Text == "Component" || name.AsIdentifier().Text == "PureComponent")
 }
 
 func parameterText(sf *ast.SourceFile, fn *ast.Node) string {

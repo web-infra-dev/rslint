@@ -4,6 +4,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -20,16 +21,17 @@ type caseInsensitiveRootFS struct {
 	*rootFileAliasFS
 }
 
-func (*caseInsensitiveRootFS) UseCaseSensitiveFileNames() bool {
-	return false
+func (*caseInsensitiveRootFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
 }
 
-func (fsys *rootFileAliasFS) Realpath(fileName string) string {
+func (fsys *rootFileAliasFS) Realpath(fileName tspath.RootedPath) tspath.RootedPath {
+	name := fileName.AsString()
 	fsys.realpathMu.Lock()
-	fsys.realpathCalls[fileName]++
+	fsys.realpathCalls[name]++
 	fsys.realpathMu.Unlock()
-	if realPath := fsys.realPaths[fileName]; realPath != "" {
-		return realPath
+	if realPath := fsys.realPaths[name]; realPath != "" {
+		return tspath.RootedPathFromAbsolute(realPath)
 	}
 	return fileName
 }

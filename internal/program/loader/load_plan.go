@@ -14,6 +14,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // unboundRootBatchSize bounds each streamed source-only Program when no target
@@ -85,18 +86,15 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	if request.Scope == AllDeclared {
 		projectCount = len(plan.specs)
 	}
-	useCaseSensitive := true
-	if fsys := s.FS(); fsys != nil {
-		useCaseSensitive = fsys.UseCaseSensitiveFileNames()
-	}
+	cs := utils.VFSCaseSensitivity(s.FS())
 	var unboundBatches [][]target.File
-	var knownUnboundPaths map[tspath.Path]string
+	var knownUnboundPaths map[tspath.PathKey]string
 	if !compilerRoots && !request.SkipLintBinding {
 		unboundBatches, knownUnboundPaths = partitionUnboundRootBatches(
 			filesByProject[-1],
 			request.Policies,
 			cwd,
-			useCaseSensitive,
+			cs,
 		)
 	}
 	if projectCount < 2 && len(unboundBatches) < 2 {
@@ -121,7 +119,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	// Resolve metadata eligibility before reading source or publishing loads.
 	independent := make([]bool, len(order))
 	errs := make([]error, len(order))
-	work := core.NewWorkGroup(request.SingleThreaded)
+	work := core.NewWorkGroup(core.WorkGroupConcurrency(request.SingleThreaded))
 	for i, owner := range order {
 		work.Queue(func() {
 			if owner < 0 {
@@ -165,7 +163,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			workers = 1
 		}
 		readable := make([]bool, workers)
-		reads := core.NewWorkGroup(request.SingleThreaded)
+		reads := core.NewWorkGroup(core.WorkGroupConcurrency(request.SingleThreaded))
 		fsys := s.context.compilerFS()
 		for worker := range workers {
 			reads.Queue(func() {
@@ -206,7 +204,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		}
 	}
 	cacheBatchSnapshots := !request.OneShot || projectCount > 0
-	var specIndexByConfigPath map[tspath.Path]int
+	var specIndexByConfigPath map[tspath.PathKey]int
 	for _, owner := range order {
 		files := filesByProject[owner]
 		if owner < 0 {
@@ -260,8 +258,8 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					for _, file := range files {
 						storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 					}
-					if !compilerRoots && allRootsSupportedByParser(files, s.FS().UseCaseSensitiveFileNames()) {
-						err = s.appendRootPrograms(&binding, groupUnboundTargets(files, cwd, s.FS().UseCaseSensitiveFileNames()), cwd, request.SingleThreaded)
+					if !compilerRoots && allRootsSupportedByParser(files, utils.VFSCaseSensitivity(s.FS())) {
+						err = s.appendRootPrograms(&binding, groupUnboundTargets(files, cwd, utils.VFSCaseSensitivity(s.FS())), cwd, request.SingleThreaded)
 					} else {
 						err = s.appendCompatibilityPrograms(&binding, files, cwd, request.SingleThreaded)
 					}
@@ -288,12 +286,12 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		rootFileCount := directRoots
 		if len(parsed.ProjectReferences()) > 0 {
 			if specIndexByConfigPath == nil {
-				specIndexByConfigPath = make(map[tspath.Path]int, len(plan.specs))
+				specIndexByConfigPath = make(map[tspath.PathKey]int, len(plan.specs))
 				for idx, candidate := range plan.specs {
-					specIndexByConfigPath[tspath.ToPath(candidate.tsconfigPath, "", useCaseSensitive)] = idx
+					specIndexByConfigPath[utils.PathKey(candidate.tsconfigPath, "", cs)] = idx
 				}
 			}
-			rootFileCount = estimatedConfiguredRootCount(owner, parsed, execution.slots, specIndexByConfigPath, useCaseSensitive)
+			rootFileCount = estimatedConfiguredRootCount(owner, parsed, execution.slots, specIndexByConfigPath, cs)
 		}
 		var plannedCheckers int
 		var poolFactory func(*compiler.Program) compiler.CheckerPool
@@ -541,8 +539,8 @@ func partitionUnboundRootBatches(
 	files []target.File,
 	policies map[target.File]rslintconfig.ProjectPolicy,
 	cwd string,
-	useCaseSensitive bool,
-) ([][]target.File, map[tspath.Path]string) {
+	cs tspath.CaseSensitivity,
+) ([][]target.File, map[tspath.PathKey]string) {
 	if len(files) <= unboundRootBatchSize || policies == nil {
 		return nil, nil
 	}
@@ -552,10 +550,10 @@ func partitionUnboundRootBatches(
 			return nil, nil
 		}
 	}
-	if !allRootsSupportedByParser(files, useCaseSensitive) {
+	if !allRootsSupportedByParser(files, cs) {
 		return nil, nil
 	}
-	groups := groupUnboundTargets(files, cwd, useCaseSensitive)
+	groups := groupUnboundTargets(files, cwd, cs)
 	if len(groups) != 1 {
 		return nil, nil
 	}
@@ -563,10 +561,19 @@ func partitionUnboundRootBatches(
 	sort.Slice(sorted, func(left, right int) bool {
 		return sorted[left].Path < sorted[right].Path
 	})
-	knownPaths := make(map[tspath.Path]string, len(sorted))
+	var cwdDir tspath.RootedDirectoryPath
+	if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		cwdDir = tspath.RootedDirectoryPathFromPath(rootedCwd)
+	}
+	knownPaths := make(map[tspath.PathKey]string, len(sorted))
 	for _, file := range sorted {
-		normalized := tspath.GetNormalizedAbsolutePath(file.Path, cwd)
-		knownPaths[tspath.ToPath(normalized, cwd, useCaseSensitive)] = normalized
+		var normalized string
+		if cwdDir != "" {
+			normalized = tspath.GetNormalizedAbsolutePath(file.Path, cwdDir)
+		} else {
+			normalized = tspath.ResolvePath(cwd, file.Path)
+		}
+		knownPaths[utils.PathKey(normalized, cwd, cs)] = normalized
 	}
 	batchCount := (len(sorted) + unboundRootBatchSize - 1) / unboundRootBatchSize
 	batches := make([][]target.File, 0, batchCount)
@@ -640,15 +647,17 @@ func (s *Session) hasIndependentRoots(parsed *tsoptions.ParsedCommandLine, files
 	}
 	options := parsed.CompilerOptions()
 	supported := tsoptions.GetSupportedExtensionsWithJsonIfResolveJsonModule(options, tsoptions.GetSupportedExtensions(options, nil))
+	cs := utils.VFSCaseSensitivity(s.FS())
 	roots := make(map[string]struct{}, len(parsed.FileNames()))
-	identities := make(map[tspath.Path]string, len(parsed.FileNames()))
+	identities := make(map[tspath.PathKey]string, len(parsed.FileNames()))
 	for _, name := range parsed.FileNames() {
-		identity := tspath.ToPath(name, "", s.FS().UseCaseSensitiveFileNames())
-		if previous, exists := identities[identity]; exists && previous != name {
+		nameStr := name.AsString()
+		identity := cs.PathKey(name.AsPath())
+		if previous, exists := identities[identity]; exists && previous != nameStr {
 			return false
 		}
-		identities[identity] = name
-		roots[name] = struct{}{}
+		identities[identity] = nameStr
+		roots[nameStr] = struct{}{}
 	}
 	for _, file := range files {
 		if _, direct := roots[file.Path]; !direct {
@@ -656,7 +665,7 @@ func (s *Session) hasIndependentRoots(parsed *tsoptions.ParsedCommandLine, files
 		}
 		if !sourceReferences && !options.AllowNonTsExtensions.IsTrue() {
 			accepted := false
-			name := tspath.GetCanonicalFileName(file.Path, s.FS().UseCaseSensitiveFileNames())
+			name := cs.Canonicalize(file.Path)
 			for _, extensions := range supported {
 				accepted = accepted || tspath.FileExtensionIsOneOf(name, extensions)
 			}
@@ -678,17 +687,17 @@ func (s *Session) hasIndependentRoots(parsed *tsoptions.ParsedCommandLine, files
 // reference mode. Unknown metadata retains the complete binding path and its
 // authoritative validation/error order.
 func (s *Session) referencesLeaveRootsUnchanged(parsed *tsoptions.ParsedCommandLine, files []target.File) bool {
-	useCaseSensitive := s.FS().UseCaseSensitiveFileNames()
-	selected := make(map[tspath.Path]struct{}, len(files))
+	cs := utils.VFSCaseSensitivity(s.FS())
+	selected := make(map[tspath.PathKey]struct{}, len(files))
 	for _, file := range files {
-		selected[tspath.ToPath(file.Path, "", useCaseSensitive)] = struct{}{}
+		selected[utils.PathKey(file.Path, "", cs)] = struct{}{}
 	}
-	root := tspath.ToPath(parsed.ConfigName(), "", useCaseSensitive)
-	seen := make(map[tspath.Path]struct{})
+	root := cs.PathKey(parsed.ConfigName().AsPath())
+	seen := make(map[tspath.PathKey]struct{})
 	var visit func(*tsoptions.ParsedCommandLine) bool
 	visit = func(parent *tsoptions.ParsedCommandLine) bool {
 		for _, name := range parent.ResolvedProjectReferencePaths() {
-			path := tspath.ToPath(name, "", useCaseSensitive)
+			path := cs.PathKey(name.AsPath())
 			// Ordinary construction can reparse a cycle's root with a distinct
 			// config identity, unlike the service's special root host.
 			if path == root {
@@ -698,13 +707,16 @@ func (s *Session) referencesLeaveRootsUnchanged(parsed *tsoptions.ParsedCommandL
 				continue
 			}
 			seen[path] = struct{}{}
-			child, err := s.context.parseConfig(tspath.GetDirectoryPath(name), name)
+			nameStr := name.AsString()
+			child, err := s.context.parseConfig(tspath.GetDirectoryPath(nameStr), nameStr)
 			if err != nil || child == nil || len(child.ContentMapperExtensions()) != 0 {
 				return false
 			}
-			for path := range child.FileNamesByPath() {
-				if _, overlaps := selected[path]; overlaps {
-					return false
+			if filePaths := child.FilePaths(); filePaths != nil {
+				for path := range filePaths.Keys() {
+					if _, overlaps := selected[path]; overlaps {
+						return false
+					}
 				}
 			}
 			if !visit(child) {
@@ -731,8 +743,8 @@ func estimatedConfiguredRootCount(
 	owner int,
 	parsed *tsoptions.ParsedCommandLine,
 	slots []targetedProjectSlot,
-	specIndexByConfigPath map[tspath.Path]int,
-	useCaseSensitive bool,
+	specIndexByConfigPath map[tspath.PathKey]int,
+	cs tspath.CaseSensitivity,
 ) int {
 	directRoots := len(parsed.FileNames())
 	if directRoots > thinRootReferenceThreshold || len(parsed.ProjectReferences()) == 0 || len(slots) == 0 {
@@ -749,7 +761,7 @@ func estimatedConfiguredRootCount(
 			if refRoots >= maxPreLoadReferenceRootBoost {
 				return
 			}
-			idx, ok := specIndexByConfigPath[tspath.ToPath(refPath, "", useCaseSensitive)]
+			idx, ok := specIndexByConfigPath[cs.PathKey(refPath.AsPath())]
 			if !ok || idx < 0 || idx >= len(slots) || visited[idx] {
 				continue
 			}

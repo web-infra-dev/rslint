@@ -263,7 +263,7 @@ func TestPreferBooleanReturnEditDemand(t *testing.T) {
 	for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 		var diagnostics []rule.RuleDiagnostic
 		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program: lintProgram, File: sourceFile.FileName(),
+			Program: lintProgram, File: sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{
 					Name: target.Name, Severity: rule.SeverityError,

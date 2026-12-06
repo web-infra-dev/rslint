@@ -118,8 +118,9 @@ func TestAssembleLintReportProjectsCountsAndOutcomeOnce(t *testing.T) {
 
 	var rendered bytes.Buffer
 	if err := output.Render(&rendered, report, output.Options{
-		Format:       output.FormatJSONLine,
-		ComparePaths: comparePaths,
+		Format:           output.FormatJSONLine,
+		CurrentDirectory: comparePaths,
+		CaseSensitivity:  tspath.CaseSensitive,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -231,8 +232,9 @@ func TestRenderLintReportStopsBeforeCompletedStatusAfterCancellation(t *testing.
 			cancelAfterWriteWriter{dst: &dst, cancel: cancel},
 			report,
 			output.Options{
-				Format:       output.FormatDefault,
-				ComparePaths: comparePaths,
+				Format:           output.FormatDefault,
+				CurrentDirectory: comparePaths,
+				CaseSensitivity:  tspath.CaseSensitive,
 			},
 		)
 		if !errors.Is(err, context.Canceled) {

@@ -3,6 +3,8 @@ package lsp
 import (
 	"fmt"
 	"testing"
+
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
 
 type caseInsensitiveConfigSnapshotFS struct {
@@ -10,13 +12,13 @@ type caseInsensitiveConfigSnapshotFS struct {
 	realpathCalls int
 }
 
-func (fsys *caseInsensitiveConfigSnapshotFS) UseCaseSensitiveFileNames() bool {
-	return false
+func (fsys *caseInsensitiveConfigSnapshotFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
 }
 
-func (fsys *caseInsensitiveConfigSnapshotFS) Realpath(filePath string) string {
+func (fsys *caseInsensitiveConfigSnapshotFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
 	fsys.realpathCalls++
-	return fmt.Sprintf("%s#%d", filePath, fsys.realpathCalls)
+	return tspath.RootedPath(fmt.Sprintf("%s#%d", filePath, fsys.realpathCalls))
 }
 
 func TestConfigSnapshotFSCaseInsensitiveRealpathIdentity(t *testing.T) {

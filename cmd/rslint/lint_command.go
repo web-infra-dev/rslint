@@ -33,17 +33,13 @@ func isBroadProjectLoadScope(
 	allowFiles []string,
 	allowDirs []string,
 	currentDirectory string,
-	useCaseSensitive bool,
+	cs tspath.CaseSensitivity,
 ) bool {
 	if len(allowDirs) == 0 {
 		return len(allowFiles) == 0
 	}
-	options := tspath.ComparePathsOptions{
-		CurrentDirectory:          currentDirectory,
-		UseCaseSensitiveFileNames: useCaseSensitive,
-	}
 	for _, directory := range allowDirs {
-		if tspath.ContainsPath(directory, currentDirectory, options) {
+		if tspath.ContainsPath(directory, currentDirectory, cs) {
 			return true
 		}
 	}
@@ -333,14 +329,14 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	// so it already holds the normalized CWD.
 	cwd := workingDirectory
 
-	comparePathOptions := tspath.ComparePathsOptions{
-		CurrentDirectory:          cwd,
-		UseCaseSensitiveFileNames: true,
+	var cwdDir tspath.RootedDirectoryPath
+	if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		cwdDir = tspath.RootedDirectoryPathFromPath(rootedCwd)
 	}
 	projectScope := loader.Targeted
 	if typeCheck || typeCheckOnly {
 		projectScope = loader.AllDeclared
-	} else if isBroadProjectLoadScope(allowFiles, allowDirs, cwd, fs.UseCaseSensitiveFileNames()) {
+	} else if isBroadProjectLoadScope(allowFiles, allowDirs, cwd, fs.CaseSensitivity()) {
 		projectScope = loader.ActiveOwners
 	}
 	// No args → implicit CWD scoping (same as `rslint .`), matching ESLint.
@@ -468,7 +464,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		if !typeCheckOnly {
 			fileConfigResolver = configResolver.WithSourceMappings(binding.LintTargetBySourcePath, generationFS, true)
 			rulesForFile = func(sourceFile *ast.SourceFile) []rule.ConfiguredRule {
-				return fileConfigResolver.EnabledRulesForSourcePath(sourceFile.FileName())
+				return fileConfigResolver.EnabledRulesForSourcePath(sourceFile.FileName().AsString())
 			}
 		}
 		targetPath := func(sourcePath string) string {
@@ -532,8 +528,10 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			for _, file := range files {
 				path := tspath.NormalizePath(file.Path)
 				overrides[path] = file.Text
-				if realPath := sourceFS.Realpath(path); realPath != "" {
-					overrides[tspath.NormalizePath(realPath)] = file.Text
+				if rooted, ok := tspath.TryRootedPathFromAbsolute(path); ok {
+					if realPath := sourceFS.Realpath(rooted); realPath != "" {
+						overrides[tspath.NormalizePath(realPath.AsString())] = file.Text
+					}
 				}
 			}
 			roundSession := loader.NewSession(utils.NewOverlayVFS(sourceFS, overrides))
@@ -645,7 +643,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	if !typeCheckOnly {
 		warnings := collectAllowFileWarnings(targetPlan.ExplicitFileOutcomes)
 		for _, w := range warnings {
-			fmt.Fprintln(os.Stderr, formatAllowFileWarning(w, comparePathOptions))
+			fmt.Fprintln(os.Stderr, formatAllowFileWarning(w, cwdDir, tspath.CaseSensitive))
 		}
 	}
 	scopeRestricted := len(allowFiles) > 0 || len(allowDirs) > 0
@@ -702,7 +700,8 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		)
 	}
 	outcome := report.Outcome()
-	outputOptions.ComparePaths = comparePathOptions
+	outputOptions.CurrentDirectory = cwdDir
+	outputOptions.CaseSensitivity = tspath.CaseSensitive
 	if err := renderLintReport(ctx, os.Stdout, report, outputOptions); err != nil {
 		return abortRun(
 			"writing lint report: "+err.Error(),

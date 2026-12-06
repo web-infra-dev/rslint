@@ -119,12 +119,12 @@ func (staticEvaluator *StaticStringEvaluator) isEmptyFunctionCall(node *ast.Node
 	}
 	if ast.IsIdentifier(node) {
 		symbol := staticEvaluator.referenceSymbol(node)
-		if symbol == nil || visiting[symbol] || len(symbol.Declarations) != 1 || staticEvaluator.hasWrites(symbol) {
+		if symbol == nil || visiting[symbol] || len(symbol.Declarations()) != 1 || staticEvaluator.hasWrites(symbol) {
 			return false
 		}
 		visiting[symbol] = true
 		defer delete(visiting, symbol)
-		node = symbol.Declarations[0]
+		node = symbol.Declarations()[0]
 		if node.Kind == ast.KindVariableDeclaration {
 			return staticEvaluator.isEmptyFunctionCall(node.AsVariableDeclaration().Initializer, visiting)
 		}
@@ -296,8 +296,8 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 			if latest != nil {
 				return
 			}
-			if len(symbol.Declarations) == 1 {
-				declaration := symbol.Declarations[0]
+			if len(symbol.Declarations()) == 1 {
+				declaration := symbol.Declarations()[0]
 				switch declaration.Kind {
 				case ast.KindVariableDeclaration:
 					visit(declaration.AsVariableDeclaration().Initializer, nested)

@@ -28,7 +28,7 @@ func exportExtensionAllowed(settings map[string]interface{}, fileName string) bo
 	if settings["import/extensions"] == nil {
 		return true
 	}
-	extension := tspath.GetAnyExtensionFromPath(fileName, nil, false)
+	extension := tspath.GetAnyExtensionFromPath(fileName, nil, tspath.CaseSensitive)
 	if slices.Contains(settingsStringList(settings, "import/extensions"), extension) {
 		return true
 	}
@@ -277,7 +277,7 @@ func (compiled *ModuleSettings) IsExternalResolvedImport(ctx rule.RuleContext, s
 		tspath.PathIsRelative(specifier) || nodeutil.IsAbsolutePath(specifier) {
 		return false
 	}
-	packagePath := ctx.Program().NearestPackageJSONDirectory(tspath.GetDirectoryPath(ctx.SourceFile.FileName()))
+	packagePath := ctx.Program().NearestPackageJSONDirectory(tspath.GetDirectoryPath(ctx.SourceFile.FileName().AsString()))
 	if packagePath == "" {
 		packagePath = ctx.Program().CurrentDirectory()
 	}
@@ -318,8 +318,8 @@ func (compiled *ModuleSettings) IsExternalPathFromPackage(packagePath, resolvedP
 	if compiled == nil || resolvedPath == "" {
 		return false
 	}
-	compareOptions := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: caseSensitive}
-	outsidePackage := packagePath != "" && !tspath.ContainsPath(packagePath, resolvedPath, compareOptions)
+	cs := rslintUtils.CaseSensitivityFromBool(caseSensitive)
+	outsidePackage := packagePath != "" && !tspath.ContainsPath(packagePath, resolvedPath, cs)
 	for _, folder := range compiled.externalFolders {
 		folderPath := folder
 		if !tspath.IsRootedDiskPath(folderPath) {
@@ -331,7 +331,7 @@ func (compiled *ModuleSettings) IsExternalPathFromPackage(packagePath, resolvedP
 			}
 			folderPath = tspath.ResolvePath(packagePath, folderPath)
 		}
-		if tspath.ContainsPath(folderPath, resolvedPath, compareOptions) {
+		if tspath.ContainsPath(folderPath, resolvedPath, cs) {
 			return true
 		}
 		if outsidePackage && !tspath.IsRootedDiskPath(folder) && pathContainsSegment(resolvedPath, folder) {
@@ -384,9 +384,10 @@ func (compiled *ModuleSettings) IsExternalModuleInFolder(
 		typesBase = module.GetTypesPackageName(base)
 	}
 	fsys := sourceProgram.FS()
-	caseSensitive := fsys.UseCaseSensitiveFileNames()
-	toCanonicalPath := func(path string) tspath.Path {
-		return tspath.Path(tspath.GetCanonicalFileName(rslintUtils.NormalizeAbsoluteDrive(path), caseSensitive))
+	cs := fsys.CaseSensitivity()
+	caseSensitive := cs.IsCaseSensitive()
+	toCanonicalPath := func(path string) tspath.PathKey {
+		return tspath.PathKey(cs.Canonicalize(rslintUtils.NormalizeAbsoluteDrive(path)))
 	}
 	// Every subpath of one installed package shares the same external-folder
 	// match. Share this filesystem lookup across files, scoped to the immutable
@@ -395,7 +396,8 @@ func (compiled *ModuleSettings) IsExternalModuleInFolder(
 		var result externalModuleMatch
 		check := func(directory, name string, sawSelfOrEnclosing *bool, recordSelf bool) bool {
 			candidate := tspath.ResolvePath(directory, name)
-			if !fsys.DirectoryExists(candidate) && !fsys.FileExists(candidate) {
+			rootedCandidate, ok := tspath.TryRootedPathFromAbsolute(candidate)
+			if !ok || (!fsys.DirectoryExists(tspath.RootedDirectoryPath(rootedCandidate)) && !fsys.FileExists(tspath.RootedFilePath(rootedCandidate))) {
 				return false
 			}
 			if result.realPackage == "" {
@@ -493,7 +495,7 @@ type externalModuleKey struct{ settings, packagePath, base string }
 type nonSelfHiddenFSKey struct {
 	settings    string
 	packagePath string
-	realPackage tspath.Path
+	realPackage tspath.PathKey
 }
 type selfExternalDecisionKey struct {
 	settings     string
@@ -504,9 +506,9 @@ type selfExternalDecisionKey struct {
 }
 
 type externalModuleMatch struct {
-	realPackage        tspath.Path
+	realPackage        tspath.PathKey
 	hasSelfOrEnclosing bool
-	externalTargets    []tspath.Path
+	externalTargets    []tspath.PathKey
 }
 
 // relativeExternalFolderParts normalizes a relative external-module folder
@@ -520,20 +522,20 @@ func relativeExternalFolderParts(folder string, caseSensitive bool) []string {
 	if normalized == "" || normalized == "." || normalized == ".." || strings.HasPrefix(normalized, "../") {
 		return nil
 	}
-	return strings.Split(tspath.GetCanonicalFileName(normalized, caseSensitive), "/")
+	return strings.Split(rslintUtils.CaseSensitivityFromBool(caseSensitive).Canonicalize(normalized), "/")
 }
 
 func (compiled *ModuleSettings) hasExternalPackagePath(
 	fsys vfs.FS,
 	normalizedPackagePath, normalizedResolvedPath, base, typesBase string,
-	realPackage tspath.Path,
+	realPackage tspath.PathKey,
 	caseSensitive bool,
-	toCanonicalPath func(string) tspath.Path,
+	toCanonicalPath func(string) tspath.PathKey,
 ) bool {
-	compareOptions := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: caseSensitive}
+	cs := rslintUtils.CaseSensitivityFromBool(caseSensitive)
 	var rel string
-	if tspath.ContainsPath(normalizedPackagePath, normalizedResolvedPath, compareOptions) {
-		rel = tspath.GetRelativePathFromDirectory(normalizedPackagePath, normalizedResolvedPath, compareOptions)
+	if tspath.ContainsPath(normalizedPackagePath, normalizedResolvedPath, cs) {
+		rel = tspath.GetRelativePathFromDirectory(normalizedPackagePath, normalizedResolvedPath, cs)
 	} else {
 		if realPackage == "" {
 			realPackage = toCanonicalPath(canonicalDiskPath(fsys, normalizedPackagePath))
@@ -542,7 +544,7 @@ func (compiled *ModuleSettings) hasExternalPackagePath(
 		if !realPackage.ContainsPath(canonicalResolved) {
 			return false
 		}
-		rel = tspath.GetRelativePathFromDirectory(string(realPackage), string(canonicalResolved), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
+		rel = tspath.GetRelativePathFromDirectory(string(realPackage), string(canonicalResolved), tspath.CaseSensitive)
 	}
 	if rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
 		return false
@@ -550,12 +552,12 @@ func (compiled *ModuleSettings) hasExternalPackagePath(
 	parts := strings.Split(rel, "/")
 	canonParts := make([]string, len(parts))
 	for i, part := range parts {
-		canonParts[i] = tspath.GetCanonicalFileName(part, caseSensitive)
+		canonParts[i] = cs.Canonicalize(part)
 	}
-	baseParts := strings.Split(tspath.GetCanonicalFileName(base, caseSensitive), "/")
+	baseParts := strings.Split(cs.Canonicalize(base), "/")
 	var typesParts []string
 	if typesBase != "" {
-		typesParts = strings.Split(tspath.GetCanonicalFileName(typesBase, caseSensitive), "/")
+		typesParts = strings.Split(cs.Canonicalize(typesBase), "/")
 	}
 	for _, folder := range compiled.externalFolders {
 		folderParts := relativeExternalFolderParts(folder, caseSensitive)
@@ -593,7 +595,7 @@ type nonSelfHiddenFS struct {
 	key             nonSelfHiddenFSKey
 	relativeFolders [][]string
 	rootedFolders   []string
-	realPackage     tspath.Path
+	realPackage     tspath.PathKey
 	caseSensitive   bool
 	hiddenCache     *collections.SyncMap[string, bool]
 }
@@ -615,7 +617,7 @@ func (f *nonSelfHiddenFS) withBaseFS(base vfs.FS) vfs.FS {
 	}
 }
 
-func (compiled *ModuleSettings) cachedNonSelfHiddenFS(sourceProgram *program.Program, fsys vfs.FS, packagePath string, realPackage tspath.Path, caseSensitive bool) *nonSelfHiddenFS {
+func (compiled *ModuleSettings) cachedNonSelfHiddenFS(sourceProgram *program.Program, fsys vfs.FS, packagePath string, realPackage tspath.PathKey, caseSensitive bool) *nonSelfHiddenFS {
 	key := nonSelfHiddenFSKey{settings: compiled.key, packagePath: packagePath, realPackage: realPackage}
 	return program.Cached(sourceProgram, key, func() *nonSelfHiddenFS {
 		var relativeFolders [][]string
@@ -630,7 +632,7 @@ func (compiled *ModuleSettings) cachedNonSelfHiddenFS(sourceProgram *program.Pro
 				rootedFolders = append(rootedFolders, realNorm)
 			}
 		}
-		compareOptions := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: caseSensitive}
+		cs := rslintUtils.CaseSensitivityFromBool(caseSensitive)
 		var realPackageDir string
 		for _, folder := range compiled.externalFolders {
 			if tspath.IsRootedDiskPath(folder) {
@@ -641,18 +643,19 @@ func (compiled *ModuleSettings) cachedNonSelfHiddenFS(sourceProgram *program.Pro
 				relativeFolders = append(relativeFolders, parts)
 				tspath.ForEachAncestorDirectory(packagePath, func(directory string) (struct{}, bool) {
 					candidate := tspath.ResolvePath(directory, folder)
-					if !fsys.DirectoryExists(candidate) {
+					rootedCandidate, ok := tspath.TryRootedPathFromAbsolute(candidate)
+					if !ok || !fsys.DirectoryExists(tspath.RootedDirectoryPath(rootedCandidate)) {
 						return struct{}{}, false
 					}
 					realTarget := canonicalDiskPath(fsys, candidate)
-					if realTarget == "" || tspath.ComparePaths(realTarget, candidate, compareOptions) == 0 {
+					if realTarget == "" || tspath.ComparePaths(realTarget, candidate, cs) == 0 {
 						return struct{}{}, false
 					}
 					realDir := canonicalDiskPath(fsys, directory)
-					if realDir != "" && tspath.ComparePaths(realDir, directory, compareOptions) != 0 {
-						rel := tspath.GetRelativePathFromDirectory(realDir, realTarget, compareOptions)
+					if realDir != "" && tspath.ComparePaths(realDir, directory, cs) != 0 {
+						rel := tspath.GetRelativePathFromDirectory(realDir, realTarget, cs)
 						logicalTarget := tspath.ResolvePath(directory, rel)
-						if tspath.ComparePaths(logicalTarget, candidate, compareOptions) == 0 {
+						if tspath.ComparePaths(logicalTarget, candidate, cs) == 0 {
 							return struct{}{}, false
 						}
 						addRooted(logicalTarget)
@@ -691,36 +694,36 @@ func (compiled *ModuleSettings) cachedNonSelfHiddenFS(sourceProgram *program.Pro
 	})
 }
 
-func (f *nonSelfHiddenFS) FileExists(path string) bool {
-	if f.isHidden(path) {
+func (f *nonSelfHiddenFS) FileExists(path tspath.RootedFilePath) bool {
+	if f.isHidden(path.AsString()) {
 		return false
 	}
 	return f.FS.FileExists(path)
 }
 
-func (f *nonSelfHiddenFS) DirectoryExists(path string) bool {
-	if f.isHidden(path) {
+func (f *nonSelfHiddenFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	if f.isHidden(path.AsString()) {
 		return false
 	}
 	return f.FS.DirectoryExists(path)
 }
 
-func (f *nonSelfHiddenFS) ReadFile(path string) (string, bool) {
-	if f.isHidden(path) {
+func (f *nonSelfHiddenFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if f.isHidden(path.AsString()) {
 		return "", false
 	}
 	return f.FS.ReadFile(path)
 }
 
-func (f *nonSelfHiddenFS) Stat(path string) vfs.FileInfo {
-	if f.isHidden(path) {
+func (f *nonSelfHiddenFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	if f.isHidden(path.AsString()) {
 		return nil
 	}
 	return f.FS.Stat(path)
 }
 
-func (f *nonSelfHiddenFS) GetAccessibleEntries(path string) vfs.Entries {
-	if f.isHidden(path) {
+func (f *nonSelfHiddenFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	if f.isHidden(path.AsString()) {
 		return vfs.Entries{}
 	}
 	return f.FS.GetAccessibleEntries(path)
@@ -731,12 +734,12 @@ func (f *nonSelfHiddenFS) isHidden(path string) bool {
 	if !tspath.PathIsAbsolute(normalized) {
 		return false
 	}
-	compareOptions := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.caseSensitive}
+	cs := rslintUtils.CaseSensitivityFromBool(f.caseSensitive)
 	for _, folderNorm := range f.rootedFolders {
-		if !tspath.ContainsPath(folderNorm, normalized, compareOptions) {
+		if !tspath.ContainsPath(folderNorm, normalized, cs) {
 			continue
 		}
-		rel := tspath.GetRelativePathFromDirectory(folderNorm, normalized, compareOptions)
+		rel := tspath.GetRelativePathFromDirectory(folderNorm, normalized, cs)
 		if rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
 			continue
 		}
@@ -775,10 +778,11 @@ func (f *nonSelfHiddenFS) hasHiddenRelativePackage(root string, parts, folderPar
 	if len(parts) <= len(folderParts) {
 		return false
 	}
+	cs := rslintUtils.CaseSensitivityFromBool(f.caseSensitive)
 	for i := 0; i <= len(parts)-len(folderParts)-1; i++ {
 		matched := true
 		for j, fp := range folderParts {
-			if tspath.GetCanonicalFileName(parts[i+j], f.caseSensitive) != fp {
+			if cs.Canonicalize(parts[i+j]) != fp {
 				matched = false
 				break
 			}
@@ -808,15 +812,17 @@ func (f *nonSelfHiddenFS) isNonSelfPackage(pkgRoot string) bool {
 	if hidden, ok := f.hiddenCache.Load(pkgRoot); ok {
 		return hidden
 	}
-	target := tspath.Path(tspath.GetCanonicalFileName(rslintUtils.NormalizeAbsoluteDrive(canonicalDiskPath(f.FS, pkgRoot)), f.caseSensitive))
+	target := tspath.PathKey(rslintUtils.CaseSensitivityFromBool(f.caseSensitive).Canonicalize(rslintUtils.NormalizeAbsoluteDrive(canonicalDiskPath(f.FS, pkgRoot))))
 	hidden := !target.ContainsPath(f.realPackage)
 	f.hiddenCache.Store(pkgRoot, hidden)
 	return hidden
 }
 
 func canonicalDiskPath(fsys vfs.FS, path string) string {
-	if realPath := fsys.Realpath(path); realPath != "" {
-		return tspath.GetNormalizedAbsolutePath(realPath, "")
+	if rooted, ok := tspath.TryRootedPathFromAbsolute(path); ok {
+		if realPath := fsys.Realpath(rooted); realPath != "" {
+			return tspath.GetNormalizedAbsolutePath(realPath.AsString(), "")
+		}
 	}
 	return path
 }
@@ -827,7 +833,11 @@ func canonicalResolvedPath(fsys vfs.FS, path string) string {
 	// symlinked ancestors unresolved. Resolve the nearest existing physical
 	// parent directory and reattach the remaining suffix verbatim.
 	if resolved, ok := tspath.ForEachAncestorDirectory(tspath.GetDirectoryPath(canonical), func(dir string) (string, bool) {
-		if info := fsys.Stat(dir); info == nil || !info.IsDir() {
+		rootedDir, ok := tspath.TryRootedPathFromAbsolute(dir)
+		if !ok {
+			return "", false
+		}
+		if info := fsys.Stat(rootedDir); info == nil || !info.IsDir() {
 			return "", false
 		}
 		canonicalDir := canonicalDiskPath(fsys, dir)

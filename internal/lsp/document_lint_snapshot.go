@@ -91,7 +91,7 @@ func uriToPath(uri lsproto.DocumentUri) string {
 	// Convert file:// URI to file path using net/url for proper percent-decoding.
 	// Handles spaces (%20), CJK characters, and other encoded chars in paths.
 	// file:///home/user       → /home/user  (Unix)
-	// file:///C:/Users        → c:/Users    (Windows — same drive spelling as tsgo)
+	// file:///C:/Users        → C:/Users    (Windows — same drive spelling as tsgo)
 	// file:///path%20name/f   → /path name/f
 	uriStr := string(uri)
 	if uriStr == "" {
@@ -105,10 +105,8 @@ func uriToPath(uri lsproto.DocumentUri) string {
 	if u.Host != "" {
 		return "//" + u.Host + p
 	}
-	if len(p) > 0 && p[0] == '/' {
-		if volume, path, ok := tspath.SplitVolumePath(p[1:]); ok {
-			return volume + path
-		}
+	if len(p) >= 3 && p[0] == '/' && tspath.IsVolumeCharacter(p[1]) && p[2] == ':' {
+		return p[1:]
 	}
 	return p
 }
@@ -116,9 +114,11 @@ func lspFilesystemPathID(filePath string, fs vfs.FS) string {
 	filePath = tspath.NormalizePath(filePath)
 	caseSensitive := true
 	if fs != nil {
-		caseSensitive = fs.UseCaseSensitiveFileNames()
-		if realPath := fs.Realpath(filePath); realPath != "" {
-			filePath = tspath.NormalizePath(realPath)
+		caseSensitive = fs.CaseSensitivity().IsCaseSensitive()
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(filePath); ok {
+			if realPath := fs.Realpath(rooted); realPath != "" {
+				filePath = tspath.NormalizePath(realPath.AsString())
+			}
 		}
 	}
 	return lspLexicalPathID(filePath, caseSensitive)
@@ -139,7 +139,7 @@ func lspConfigTarget(filePath string, configDirectory string, fs vfs.FS) target.
 func isDefaultExcludedLintPath(filePath string, cwd string, fs vfs.FS) bool {
 	useCaseSensitive := true
 	if fs != nil {
-		useCaseSensitive = fs.UseCaseSensitiveFileNames()
+		useCaseSensitive = fs.CaseSensitivity().IsCaseSensitive()
 	}
 	return config.IsDefaultExcludedPath(filePath, cwd, useCaseSensitive)
 }
@@ -360,7 +360,7 @@ func (s *Server) documentWorkspaceDirectory(file target.File, pathSpaces *config
 		if !contains {
 			continue
 		}
-		if candidateDepth := len(tspath.GetPathComponents(boundary, "")); candidateDepth > depth {
+		if candidateDepth := len(tspath.GetPathComponents(boundary)); candidateDepth > depth {
 			selected, depth = boundary, candidateDepth
 		}
 	}

@@ -135,12 +135,11 @@ func (p *estreeProjector) convertNode(node *ast.Node, pattern bool) uint32 {
 		return p.addNode(typeSwitchStatement, node,
 			nodeValue(p.convert(n.Expression, false)), p.convertList(clauses, false))
 	case ast.KindCaseClause, ast.KindDefaultClause:
-		n := node.AsCaseOrDefaultClause()
 		test := uint32(0)
 		if node.Kind == ast.KindCaseClause {
-			test = p.convert(n.Expression, false)
+			test = p.convert(node.AsCaseClause().Expression, false)
 		}
-		return p.addNode(typeSwitchCase, node, nodeValue(test), p.convertStatements(n.Statements, false))
+		return p.addNode(typeSwitchCase, node, nodeValue(test), p.convertStatements(node.CaseOrDefaultClauseData().Statements, false))
 	case ast.KindTryStatement:
 		n := node.AsTryStatement()
 		return p.addNode(typeTryStatement, node,

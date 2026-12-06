@@ -51,7 +51,7 @@ func runNoUnsafeArgumentLenientProgram(
 		t.Fatalf("create lenient program: %v", err)
 	}
 	entryPath := tspath.ResolvePath(root.Dir, entryFileName)
-	sourceFile := program.GetSourceFile(entryPath)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
 	if sourceFile == nil {
 		t.Fatalf("lenient program did not contain %s", entryFileName)
 	}
@@ -60,7 +60,7 @@ func runNoUnsafeArgumentLenientProgram(
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
 	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 		Programs:         programs,
-		TargetsByProgram: [][]string{{sourceFile.FileName()}},
+		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 		SingleThreaded:   true,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{
@@ -1594,7 +1594,7 @@ const mustBeNumber: number = "bad";
 				if err != nil {
 					t.Fatalf("create program: %v", err)
 				}
-				sourceFile := program.GetSourceFile(entryPath)
+				sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
 				if sourceFile == nil {
 					t.Fatalf("program did not contain %s", fileName)
 				}
@@ -1616,7 +1616,7 @@ const mustBeNumber: number = "bad";
 			program, lintProg, sourceFile := createProgram()
 			lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 				Programs:         []*lintprogram.Program{lintProg},
-				TargetsByProgram: [][]string{{sourceFile.FileName()}},
+				TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 				SingleThreaded:   true,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{

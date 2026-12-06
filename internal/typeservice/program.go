@@ -34,7 +34,7 @@ func programQuery(ctx context.Context, s *Session, p *program.Program, r *Progra
 
 func recordDiagnosticSources(s *Session, p *program.Program, ds []*ast.Diagnostic) {
 	for _, d := range ds {
-		if f := d.File(); f != nil && p.GetSourceFile(f.FileName()) == nil {
+		if f := d.File(); f != nil && p.GetSourceFile(f.FileName().AsString()) == nil {
 			s.recordExtraSource(f)
 		}
 		if related := d.RelatedInformation(); len(related) > 0 {

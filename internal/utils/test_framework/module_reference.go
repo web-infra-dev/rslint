@@ -199,7 +199,7 @@ func resolveIdentifierReferenceFromSymbolModules(
 	}
 
 	hasLocalDeclaration := false
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		if declaration == nil {
 			continue
 		}
@@ -249,7 +249,7 @@ func IsNamedESMImportSymbolModules(symbol *ast.Symbol, importModules, exportName
 	if symbol == nil {
 		return false
 	}
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		if declaration == nil || ast.IsTypeOnlyImportDeclaration(declaration) {
 			continue
 		}
@@ -279,7 +279,7 @@ func IsModuleNamespaceSymbolModules(symbol *ast.Symbol, importModules []string) 
 		return false
 	}
 
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		if declaration == nil {
 			continue
 		}
@@ -540,7 +540,7 @@ func lookupBoundLocal(container *ast.Node, name string) (decl *ast.Node, ambient
 		if sym == nil {
 			return
 		}
-		for _, d := range sym.Declarations {
+		for _, d := range sym.Declarations() {
 			if onlyImportEquals && (d == nil || d.Kind != ast.KindImportEqualsDeclaration) {
 				continue
 			}
@@ -569,14 +569,14 @@ func lookupBoundLocal(container *ast.Node, name string) (decl *ast.Node, ambient
 		// Use read-only container.Locals() rather than ast.GetLocals(container),
 		// which lazily mutates AST Locals maps and would race across workers.
 		if locals := container.Locals(); locals != nil {
-			inspectSym(locals[name], false)
+			inspectSym(locals.Get(name), false)
 		}
 	}
 	// `export import X = ...` is stored on the module/namespace symbol's
 	// Exports table rather than its Locals table.
 	if container.Kind == ast.KindSourceFile || container.Kind == ast.KindModuleDeclaration {
-		if sym := container.Symbol(); sym != nil && sym.Exports != nil {
-			inspectSym(sym.Exports[name], true)
+		if sym := container.Symbol(); sym != nil && sym.Exports() != nil {
+			inspectSym(sym.Exports().Get(name), true)
 		}
 	}
 	if runtimeDecl != nil {
@@ -704,7 +704,7 @@ func findInnermostDeclaration(node *ast.Node, name string) (decl *ast.Node, ambi
 		case ast.KindCaseBlock:
 			if cb := current.AsCaseBlock(); cb != nil && cb.Clauses != nil {
 				for _, clause := range cb.Clauses.Nodes {
-					if c := clause.AsCaseOrDefaultClause(); c != nil && c.Statements != nil {
+					if c := clause.CaseOrDefaultClauseData(); c != nil && c.Statements != nil {
 						if d, amb := findDeclInStatements(c.Statements.Nodes, name, false); record(d, amb) {
 							return d, false
 						}
@@ -901,7 +901,7 @@ func findHoistedVarOrFnInStatements(statements []*ast.Node, name string, include
 			}
 			if cb := node.AsCaseBlock(); cb != nil && cb.Clauses != nil {
 				for _, clause := range cb.Clauses.Nodes {
-					if c := clause.AsCaseOrDefaultClause(); c != nil && c.Statements != nil {
+					if c := clause.CaseOrDefaultClauseData(); c != nil && c.Statements != nil {
 						for _, s := range c.Statements.Nodes {
 							visit(s, true)
 							if found != nil && !foundAmbient {

@@ -59,7 +59,7 @@ func isSourceOnlyFile(ctx rule.RuleContext) bool {
 	if ctx.SourceFile == nil {
 		return true
 	}
-	name := ctx.SourceFile.FileName()
+	name := ctx.SourceFile.FileName().AsString()
 	if name == "" {
 		return true
 	}

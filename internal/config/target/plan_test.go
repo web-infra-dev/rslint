@@ -33,21 +33,23 @@ type retargetingExplicitOwnerFS struct {
 	parentCalls      int
 }
 
-func (fsys *retargetingExplicitOwnerFS) UseCaseSensitiveFileNames() bool { return false }
-func (fsys *retargetingExplicitOwnerFS) FileExists(filePath string) bool {
-	return tspath.NormalizePath(filePath) == "/repo/shared.ts"
+func (fsys *retargetingExplicitOwnerFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
 }
-func (fsys *retargetingExplicitOwnerFS) Realpath(filePath string) string {
-	filePath = tspath.NormalizePath(filePath)
-	switch filePath {
+func (fsys *retargetingExplicitOwnerFS) FileExists(filePath tspath.RootedFilePath) bool {
+	return tspath.NormalizePath(filePath.AsString()) == "/repo/shared.ts"
+}
+func (fsys *retargetingExplicitOwnerFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
+	switch normalized {
 	case tspath.CombinePaths("/repo/Project", tspath.GetBaseFileName(fsys.targetPath)):
-		return "/repo/shared.ts"
+		return tspath.RootedPathFromAbsolute("/repo/shared.ts")
 	case fsys.targetParentPath:
 		fsys.parentCalls++
 		if fsys.parentCalls <= 3 {
-			return "/repo/Project"
+			return tspath.RootedPathFromAbsolute("/repo/Project")
 		}
-		return "/moved"
+		return tspath.RootedPathFromAbsolute("/moved")
 	default:
 		return filePath
 	}
@@ -176,7 +178,7 @@ func TestTargetPlanExplicitFileExistenceUsesFrozenIdentity(t *testing.T) {
 			}
 			t.Run(aliasKind+"/"+name, func(t *testing.T) {
 				fsys := osvfs.FS()
-				root := tspath.NormalizePath(fsys.Realpath(t.TempDir()))
+				root := tspath.NormalizePath(fsys.Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 				first, replacement := tspath.ResolvePath(root, "first"), tspath.ResolvePath(root, "replacement")
 				for _, directory := range []string{first, replacement} {
 					if err := os.Mkdir(directory, 0o755); err != nil {
@@ -228,7 +230,7 @@ func TestTargetPlanExplicitFileExistenceUsesFrozenIdentity(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if fsys.FileExists(path) == exists || fsys.FileExists(firstFile) != exists {
+				if fsys.FileExists(tspath.RootedFilePathFromAbsolute(path)) == exists || fsys.FileExists(tspath.RootedFilePathFromAbsolute(firstFile)) != exists {
 					t.Fatal("alias and captured file must have opposite existence")
 				}
 				plan, err := Resolve(request)
@@ -530,7 +532,7 @@ func TestTargetPlanCarriesDiscoveryMatches(t *testing.T) {
 }
 
 func TestTargetPlanRetainsNestedRepositoryEntryUnderIgnoredAncestor(t *testing.T) {
-	root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 	nested := tspath.ResolvePath(root, "vendor/nested")
 	for path, content := range map[string]string{
 		".gitignore":             "vendor/\n",
@@ -592,8 +594,8 @@ type frozenDirectoryRequestFS struct {
 	frozen bool
 }
 
-func (fsys *frozenDirectoryRequestFS) Realpath(path string) string {
-	if fsys.frozen && tspath.NormalizePath(path) == fsys.root {
+func (fsys *frozenDirectoryRequestFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if fsys.frozen && tspath.NormalizePath(path.AsString()) == fsys.root {
 		panic("requested root resolved after freezing")
 	}
 	return fsys.FS.Realpath(path)

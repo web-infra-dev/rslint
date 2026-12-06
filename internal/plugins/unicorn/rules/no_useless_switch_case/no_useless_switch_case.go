@@ -76,7 +76,7 @@ var NoUselessSwitchCaseRule = rule.Rule{
 }
 
 func isEmptySwitchCase(node *ast.Node) bool {
-	clause := node.AsCaseOrDefaultClause()
+	clause := node.CaseOrDefaultClauseData()
 	if clause == nil || clause.Statements == nil {
 		return true
 	}
@@ -113,8 +113,10 @@ func isEmptyNode(node *ast.Node) bool {
 func switchCaseHeadRange(node *ast.Node, sourceFile *ast.SourceFile) core.TextRange {
 	start := scanner.GetTokenPosOfNode(node, sourceFile, false)
 	scanStart := start
-	if clause := node.AsCaseOrDefaultClause(); clause != nil && clause.Expression != nil {
-		scanStart = clause.Expression.End()
+	if node.Kind == ast.KindCaseClause {
+		if clause := node.AsCaseClause(); clause != nil && clause.Expression != nil {
+			scanStart = clause.Expression.End()
+		}
 	}
 
 	text := sourceFile.Text()

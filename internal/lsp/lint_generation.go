@@ -223,7 +223,7 @@ func newLintGeneration(
 	} else {
 		sourceProgram = lintprogram.NewSourceOnlyFromCompiler(program)
 	}
-	sourcePath := sourceFile.FileName()
+	sourcePath := sourceFile.FileName().AsString()
 	servedRules := rulesServedToEditors(enabledRules)
 	if !hasTypeInfo {
 		servedRules = rule.FilterNonTypeAwareRules(servedRules)

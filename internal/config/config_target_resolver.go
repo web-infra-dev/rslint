@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // configTargetResolver matches one immutable flat-config array while retaining
@@ -214,7 +215,7 @@ func newConfigTargetResolverWithBases(
 		config:           config,
 		gitPolicy:        gitPolicy,
 		fs:               fsys,
-		useCaseSensitive: fsys == nil || fsys.UseCaseSensitiveFileNames(),
+		useCaseSensitive: utils.VFSCaseSensitive(fsys),
 		entries:          make([]configTargetEntry, len(config)),
 	}
 	baseIndexByDirectory := make(map[string]int)
@@ -258,10 +259,8 @@ func newConfigTargetResolverWithBases(
 func freezeConfigTargetBase(directory string, fsys vfs.FS) configTargetBase {
 	directory = normalizeAuthoredBase(directory)
 	physicalDirectory := directory
-	if fsys != nil {
-		if realPath := fsys.Realpath(directory); realPath != "" {
-			physicalDirectory = tspath.NormalizePath(realPath)
-		}
+	if realPath := utils.VFSRealpath(fsys, directory); realPath != "" {
+		physicalDirectory = tspath.NormalizePath(realPath)
 	}
 	return configTargetBase{
 		directory:              directory,
@@ -380,7 +379,7 @@ func (resolver *configTargetResolver) resolvePathSpacesWithCanonicalParent(
 	if canonicalPath != "" {
 		canonicalPath = tspath.NormalizePath(canonicalPath)
 	} else if resolver.fs != nil && resolver.needsCanonicalPath(path) {
-		if realPath := resolver.fs.Realpath(path); realPath != "" {
+		if realPath := utils.VFSRealpath(resolver.fs, path); realPath != "" {
 			canonicalPath = tspath.NormalizePath(realPath)
 		}
 	}

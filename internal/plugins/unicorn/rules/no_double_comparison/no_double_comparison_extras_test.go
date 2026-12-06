@@ -178,7 +178,7 @@ func TestNoDoubleComparisonCrossFileRegExp(t *testing.T) {
 			}{{"case.ts", 1}, {"padded.ts", 1}, {"local.ts", 0}, {"unreachable.ts", 0}} {
 				t.Run(test.name, func(t *testing.T) {
 					path := tspath.ResolvePath(root.Dir, "global-regexp/"+test.name)
-					source := program.GetSourceFile(path)
+					source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(path))
 					if source == nil {
 						t.Fatalf("fixture file %q is missing", path)
 					}
@@ -253,7 +253,7 @@ func TestNoDoubleComparisonSuggestionsFollowDemand(t *testing.T) {
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
 				linter.LintSingleFile(linter.LintSingleFileOptions{
-					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName(),
+					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_double_comparison.NoDoubleComparisonRule.Name, Severity: rule.SeverityError,
 							Run: func(ctx rule.RuleContext) rule.RuleListeners {

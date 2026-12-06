@@ -79,7 +79,7 @@ var ConsistentTestFilenameRule = rule.Rule{
 		if ctx.SourceFile == nil {
 			return nil
 		}
-		fileName := ctx.SourceFile.FileName()
+		fileName := ctx.SourceFile.FileName().AsString()
 		if fileName == "" {
 			return nil
 		}

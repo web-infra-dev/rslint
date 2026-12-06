@@ -824,10 +824,11 @@ func normalizePath(filePath, cwd string) string {
 }
 
 func normalizePathWithCaseSensitivity(filePath, cwd string, useCaseSensitive bool) string {
-	return tspath.NormalizePath(tspath.ConvertToRelativePath(filePath, tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: useCaseSensitive,
-		CurrentDirectory:          cwd,
-	}))
+	var currentDir tspath.RootedDirectoryPath
+	if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		currentDir = tspath.RootedDirectoryPath(dir)
+	}
+	return tspath.NormalizePath(tspath.ConvertToRelativePath(filePath, currentDir, utils.CaseSensitivityFromBool(useCaseSensitive)))
 }
 
 // fileMatchPath keeps the path representations shared by config-entry

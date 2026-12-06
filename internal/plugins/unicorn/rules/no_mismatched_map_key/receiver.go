@@ -162,13 +162,13 @@ func (a *analyzer) sourceReceiverType(node *ast.Node, inferred map[*ast.Symbol]u
 		return classify(annotation)
 	case ast.KindIdentifier:
 		symbol := a.ctx.Refs.ResolveInFile(node)
-		if symbol == nil || len(symbol.Declarations) != 1 {
+		if symbol == nil || len(symbol.Declarations()) != 1 {
 			break
 		}
 		if class, known := inferred[symbol]; known {
 			return class
 		}
-		declaration := symbol.Declarations[0]
+		declaration := symbol.Declarations()[0]
 		if annotation, optional := unicornutil.ValueTypeAnnotation(a.ctx, declaration); annotation != nil {
 			class := classify(annotation)
 			if class == unicornutil.TypeNonTarget || class == unicornutil.TypeTarget && !optional {
@@ -185,7 +185,7 @@ func (a *analyzer) sourceReceiverType(node *ast.Node, inferred map[*ast.Symbol]u
 	case ast.KindCallExpression:
 		callee := utils.ESTreeCallCallee(node.Expression())
 		symbol := a.ctx.Refs.ResolveInFile(callee)
-		if symbol == nil || len(symbol.Declarations) != 1 {
+		if symbol == nil || len(symbol.Declarations()) != 1 {
 			break
 		}
 		function, ok := unicornutil.UnmodifiedFunctionValue(a.ctx, symbol)
@@ -195,7 +195,7 @@ func (a *analyzer) sourceReceiverType(node *ast.Node, inferred map[*ast.Symbol]u
 					return classify(annotation)
 				}
 			}
-			return classify(unicornutil.CallableReturnTypeAnnotation(a.ctx, symbol.Declarations[0]))
+			return classify(unicornutil.CallableReturnTypeAnnotation(a.ctx, symbol.Declarations()[0]))
 		}
 	case ast.KindNewExpression:
 		callee := utils.ESTreeCallCallee(node.Expression())

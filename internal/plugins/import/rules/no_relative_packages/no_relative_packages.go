@@ -55,7 +55,7 @@ var NoRelativePackagesRule = rule.Rule{
 				return
 			}
 			importName, importRoot := findNamedPackage(ctx.Program(), resolved)
-			contextName, _ := findNamedPackage(ctx.Program(), ctx.SourceFile.FileName())
+			contextName, _ := findNamedPackage(ctx.Program(), ctx.SourceFile.FileName().AsString())
 			if importName == "" || contextName == "" || importName == contextName {
 				return
 			}
@@ -66,7 +66,7 @@ var NoRelativePackagesRule = rule.Rule{
 				// Preserve the authored request's path within the named package, not
 				// the resolved entry's directory plus its original basename. This keeps
 				// directory requests, root main entries and file/root name collisions distinct.
-				requested := tspath.ResolvePath(tspath.GetDirectoryPath(ctx.SourceFile.FileName()), imported)
+				requested := tspath.ResolvePath(tspath.GetDirectoryPath(ctx.SourceFile.FileName().AsString()), imported)
 				relative, err := filepath.Rel(importRoot, requested)
 				if err != nil || relative == ".." || strings.HasPrefix(filepath.ToSlash(relative), "../") {
 					return nil
@@ -105,7 +105,11 @@ func findNamedPackage(p *program.Program, fileName string) (string, string) {
 		} else {
 			// readPkgUp strips a leading BOM. The shared metadata reader
 			// deliberately accepts only strict JSON, so adapt just that edge.
-			content, ok := p.FS().ReadFile(tspath.ResolvePath(root, "package.json"))
+			rootedPkg, ok := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(root, "package.json"))
+			var content string
+			if ok {
+				content, ok = p.FS().ReadFile(rootedPkg)
+			}
 			if !ok || !strings.HasPrefix(content, "\ufeff") {
 				return "", ""
 			}

@@ -77,8 +77,8 @@ func (a *BooleanAnalyzer) isBoolean(node *ast.Node, visiting map[*ast.Node]bool)
 	typedBoolean := func() bool { return isBooleanType(ctx, a.expressionType(node, make(map[*ast.Node]bool))) }
 	recur := func(child *ast.Node) bool { return a.isBoolean(child, visiting) }
 	if ast.IsIdentifier(node) && ctx.Refs != nil {
-		if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations) == 1 {
-			annotation, optional := booleanValueAnnotation(ctx, symbol.Declarations[0])
+		if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 {
+			annotation, optional := booleanValueAnnotation(ctx, symbol.Declarations()[0])
 			if utils.IsJSDocSyntaxNode(annotation) {
 				if !optional && booleanAnnotation(ctx, annotation, visiting) {
 					return true
@@ -89,7 +89,7 @@ func (a *BooleanAnalyzer) isBoolean(node *ast.Node, visiting map[*ast.Node]bool)
 			if !optional && booleanAnnotation(ctx, annotation, visiting) {
 				return true
 			}
-			if declaration := symbol.Declarations[0]; declaration.Kind == ast.KindVariableDeclaration && ast.IsVarConst(declaration.Parent) && recur(declaration.Initializer()) {
+			if declaration := symbol.Declarations()[0]; declaration.Kind == ast.KindVariableDeclaration && ast.IsVarConst(declaration.Parent) && recur(declaration.Initializer()) {
 				return true
 			}
 		}
@@ -196,8 +196,8 @@ func (a *BooleanAnalyzer) expressionType(node *ast.Node, visiting map[*ast.Node]
 	switch node.Kind {
 	case ast.KindIdentifier:
 		if ctx.Refs != nil {
-			if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations) == 1 {
-				declaration := symbol.Declarations[0]
+			if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 {
+				declaration := symbol.Declarations()[0]
 				if declaration.Type() != nil && !utils.IsJSDocSyntaxNode(declaration.Type()) {
 					return actual
 				}
@@ -216,8 +216,8 @@ func (a *BooleanAnalyzer) expressionType(node *ast.Node, visiting map[*ast.Node]
 		if !ast.IsOptionalChain(node) {
 			callee := utils.ESTreeCallCallee(node.Expression())
 			if callee != nil && ast.IsIdentifier(callee) && ctx.Refs != nil {
-				if symbol := ctx.Refs.ResolveInFile(callee); symbol != nil && len(symbol.Declarations) == 1 {
-					declaration := symbol.Declarations[0]
+				if symbol := ctx.Refs.ResolveInFile(callee); symbol != nil && len(symbol.Declarations()) == 1 {
+					declaration := symbol.Declarations()[0]
 					if overridesJSDocCallable(declaration) || callableHasWrites(ctx, symbol) {
 						return actual
 					}

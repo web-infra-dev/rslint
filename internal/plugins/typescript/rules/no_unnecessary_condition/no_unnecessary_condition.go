@@ -404,7 +404,7 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 				}
 				symbol = tc.GetSymbolAtLocation(argument)
 			}
-			if symbol == nil || symbol.Flags&ast.SymbolFlagsGetAccessor == 0 || symbol.Flags&ast.SymbolFlagsSetAccessor == 0 {
+			if symbol == nil || symbol.Flags()&ast.SymbolFlagsGetAccessor == 0 || symbol.Flags()&ast.SymbolFlagsSetAccessor == 0 {
 				return nil
 			}
 			readType := checker.Checker_getTypeOfSymbol(tc, symbol)
@@ -955,7 +955,7 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 				}
 			},
 			ast.KindCaseClause: func(node *ast.Node) {
-				caseClause := node.AsCaseOrDefaultClause()
+				caseClause := node.AsCaseClause()
 				if caseClause == nil || caseClause.Expression == nil {
 					return
 				}

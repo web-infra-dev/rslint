@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 
 	"github.com/web-infra-dev/rslint/internal/config"
 )
@@ -18,7 +19,12 @@ func (s *Server) handleDidOpen(ctx context.Context, params *lsproto.DidOpenTextD
 	s.documents[uri] = content
 	var affected []lsproto.DocumentUri
 	if s.lintPrograms != nil {
-		existedOnDisk := s.fs != nil && s.fs.FileExists(uriToPath(uri))
+		existedOnDisk := false
+		if s.fs != nil {
+			if rooted, ok := tspath.TryRootedFilePathFromAbsolute(uriToPath(uri)); ok {
+				existedOnDisk = s.fs.FileExists(rooted)
+			}
+		}
 		affected = s.lintPrograms.DidOpen(uri, content, existedOnDisk)
 	}
 	s.invalidateDocumentInputs(uri, affected)

@@ -710,13 +710,17 @@ func jsDocComponentName(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
-	if node.Kind == ast.KindExpressionWithTypeArguments {
+	switch node.Kind {
+	case ast.KindExpressionWithTypeArguments:
 		return jsDocComponentName(node.AsExpressionWithTypeArguments().Expression)
-	}
-	if node.Kind == ast.KindPropertyAccessExpression {
+	case ast.KindTypeReference:
+		return jsDocComponentName(node.AsTypeReferenceNode().TypeName)
+	case ast.KindQualifiedName:
+		right := node.AsQualifiedName().Right
+		return right != nil && right.Kind == ast.KindIdentifier && (right.AsIdentifier().Text == "Component" || right.AsIdentifier().Text == "PureComponent")
+	case ast.KindPropertyAccessExpression:
 		return reactutil.StaticPropertyName(node.AsPropertyAccessExpression().Name()) == "Component" || reactutil.StaticPropertyName(node.AsPropertyAccessExpression().Name()) == "PureComponent"
-	}
-	if node.Kind == ast.KindIdentifier {
+	case ast.KindIdentifier:
 		return node.AsIdentifier().Text == "Component" || node.AsIdentifier().Text == "PureComponent"
 	}
 	return false
@@ -1204,9 +1208,9 @@ var PropTypesRule = rule.Rule{
 		}
 		resolveInitializer := func(identifier *ast.Node) (*ast.Node, bool) {
 			if symbol := resolveSymbol(identifier); symbol != nil {
-				declaration := symbol.ValueDeclaration
-				if declaration == nil && len(symbol.Declarations) > 0 {
-					declaration = symbol.Declarations[0]
+				declaration := symbol.ValueDeclaration()
+				if declaration == nil && len(symbol.Declarations()) > 0 {
+					declaration = symbol.Declarations()[0]
 				}
 				if declaration != nil && declaration.Kind == ast.KindVariableDeclaration {
 					return declaration.AsVariableDeclaration().Initializer, true

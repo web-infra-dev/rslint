@@ -26,7 +26,7 @@ func LastReturnedExpression(statements []*ast.Node) *ast.Node {
 		if caseBlock == nil || caseBlock.Clauses == nil || len(caseBlock.Clauses.Nodes) == 0 {
 			continue
 		}
-		lastClause := caseBlock.Clauses.Nodes[len(caseBlock.Clauses.Nodes)-1].AsCaseOrDefaultClause()
+		lastClause := caseBlock.Clauses.Nodes[len(caseBlock.Clauses.Nodes)-1].CaseOrDefaultClauseData()
 		if lastClause == nil || lastClause.Statements == nil {
 			return nil
 		}

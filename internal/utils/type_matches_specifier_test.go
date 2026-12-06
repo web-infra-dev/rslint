@@ -35,12 +35,13 @@ type symlinkVFS struct {
 	target string
 }
 
-func (f *symlinkVFS) Realpath(path string) string {
-	if path == f.link {
-		return f.target
+func (f *symlinkVFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	p := path.AsString()
+	if p == f.link {
+		return tspath.RootedPathFromAbsolute(f.target)
 	}
-	if rest, linked := strings.CutPrefix(path, f.link+"/"); linked {
-		return f.target + "/" + rest
+	if rest, linked := strings.CutPrefix(p, f.link+"/"); linked {
+		return tspath.RootedPathFromAbsolute(f.target + "/" + rest)
 	}
 	return f.FS.Realpath(path)
 }
@@ -48,7 +49,7 @@ func (f *symlinkVFS) Realpath(path string) string {
 // typeOfLastAlias returns the type of the last type alias declared in fileName.
 func typeOfLastAlias(t *testing.T, program *compiler.Program, c *checker.Checker, fileName string) *checker.Type {
 	t.Helper()
-	sourceFile := program.GetSourceFile(fileName)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileName))
 	assert.Assert(t, sourceFile != nil, "expected %s in the program", fileName)
 
 	var alias *ast.Node
@@ -72,7 +73,7 @@ func typeOfTestAlias(t *testing.T, program *compiler.Program, c *checker.Checker
 
 func firstVariableInitializer(t *testing.T, program *compiler.Program, fileName string) *ast.Node {
 	t.Helper()
-	sourceFile := program.GetSourceFile(fileName)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileName))
 	assert.Assert(t, sourceFile != nil, "expected %s in the program", fileName)
 	for _, statement := range sourceFile.Statements.Nodes {
 		if statement.Kind != ast.KindVariableStatement {
@@ -181,7 +182,7 @@ type CustomType = Custom;`,
 	c, done := program.GetTypeChecker(t.Context())
 	defer done()
 	types := map[string]*checker.Type{}
-	for _, node := range program.GetSourceFile(filePath).Statements.Nodes {
+	for _, node := range program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath)).Statements.Nodes {
 		if ast.IsTypeAliasDeclaration(node) {
 			types[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
 		}
@@ -248,7 +249,7 @@ func TestTypeMatchesDeclarationSpecifierDefaultTypeRoots(t *testing.T) {
 // synthetic UNC roots to io/fs, whose paths cannot start with a slash.
 type declarationPathFS struct{ vfs.FS }
 
-func (declarationPathFS) FileExists(string) bool { return false }
+func (declarationPathFS) FileExists(tspath.RootedFilePath) bool { return false }
 
 func TestTypeMatchesDeclarationSpecifierPaths(t *testing.T) {
 	for _, test := range []struct {
@@ -314,17 +315,40 @@ func TestTypeMatchesDeclarationSpecifierPaths(t *testing.T) {
 			file := tspath.NormalizePath(test.file)
 			// All reads use exact fixture names; the flag controls the compiler's
 			// path identity without relying on the machine running this test.
-			fs := NewOverlayVFS(declarationPathFS{iovfs.From(fstest.MapFS{}, test.caseSensitive)}, map[string]string{
+			caseSensitivity := tspath.CaseInsensitive
+			if test.caseSensitive {
+				caseSensitivity = tspath.CaseSensitive
+			}
+			var typeRoots []tspath.RootedDirectoryPath
+			if test.typeRoots != nil {
+				typeRoots = make([]tspath.RootedDirectoryPath, len(test.typeRoots))
+				for i, tr := range test.typeRoots {
+					typeRoots[i] = tspath.RootedDirectoryPath(tr)
+				}
+			}
+			specifier, ok := ParseTypeOrValueSpecifier(map[string]any{"from": "file", "path": test.pattern})
+			assert.Assert(t, ok)
+			// tsgo v7.1+ rejects UNC/network paths in compiler.NewProgram
+			// (Network_path_0_is_not_supported); exercise the shared path-matching
+			// logic directly for synthetic UNC cases.
+			if strings.HasPrefix(directory, "//") || strings.HasPrefix(file, "//") {
+				assert.Equal(t, declarationFilesMatchFileSpecifier([]string{file}, directory, typeRoots, caseSensitivity, specifier), test.want)
+				if test.typeRoots != nil {
+					assert.Equal(t, declarationFilesMatchFileSpecifier([]string{file}, directory, typeRoots, caseSensitivity, TypeOrValueSpecifier{
+						From: TypeOrValueSpecifierFromFile,
+					}), test.want)
+				}
+				return
+			}
+			fs := NewOverlayVFS(declarationPathFS{iovfs.From(fstest.MapFS{}, caseSensitivity)}, map[string]string{
 				file: "class Demo {}\ntype Test = Demo;",
 			})
 			program, err := CreateProgramFromOptions(true, &core.CompilerOptions{
-				NoLib: core.TSTrue, Types: []string{}, TypeRoots: test.typeRoots,
+				NoLib: core.TSTrue, Types: []string{}, TypeRoots: typeRoots,
 			}, []string{file}, CreateCompilerHost(directory, fs))
 			assert.NilError(t, err)
 			c, done := program.GetTypeChecker(t.Context())
 			defer done()
-			specifier, ok := ParseTypeOrValueSpecifier(map[string]any{"from": "file", "path": test.pattern})
-			assert.Assert(t, ok)
 			assert.Equal(t, TypeMatchesDeclarationSpecifier(typeOfTestAlias(t, program, c, file), specifier, lintprogram.NewFromCompiler(program)), test.want)
 			if test.typeRoots != nil {
 				// Omitting the glob must retain the same type-root exclusion.
@@ -365,8 +389,8 @@ func TestTypeMatchesSomeSpecifierFromLinkedWorkspacePackage(t *testing.T) {
 
 	demo := typeOfTestAlias(t, program, c, filePath)
 
-	declaration := ast.GetSourceFileOfNode(checker.Type_symbol(demo).Declarations[0])
-	assert.Assert(t, !strings.Contains(declaration.FileName(), "/node_modules/"),
+	declaration := ast.GetSourceFileOfNode(checker.Type_symbol(demo).Declarations()[0])
+	assert.Assert(t, !strings.Contains(declaration.FileName().AsString(), "/node_modules/"),
 		"expected the declaration to resolve through the link, got %s", declaration.FileName())
 	assert.Equal(t, program.IsSourceFileFromExternalLibrary(declaration), true)
 

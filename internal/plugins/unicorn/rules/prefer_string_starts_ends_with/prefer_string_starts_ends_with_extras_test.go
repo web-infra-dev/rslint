@@ -447,7 +447,7 @@ func TestPreferStringStartsEndsWithEditDemand(t *testing.T) {
 	} {
 		t.Run(test.code, func(t *testing.T) {
 			t.Parallel()
-			source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/edit-demand.ts", Path: "/edit-demand.ts"}, test.code, core.ScriptKindTS)
+			source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/edit-demand.ts", PathKey: "/edit-demand.ts"}, test.code, core.ScriptKindTS)
 			run := func(demand rule.EditDemand) rule.RuleDiagnostic {
 				t.Helper()
 				var diagnostics []rule.RuleDiagnostic

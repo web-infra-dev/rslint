@@ -3,7 +3,6 @@ package program
 import (
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -17,12 +16,12 @@ import (
 
 func packageNamesFromResolutions(
 	getSourceFile func(string) *ast.SourceFile,
-	moduleResolutions map[tspath.Path]module.ModeAwareCache[*module.ResolvedModule],
-	typeResolutions map[tspath.Path]module.ModeAwareCache[*module.ResolvedTypeReferenceDirective],
-	resolveModulePackageID func(tspath.Path, module.ModeAwareCacheKey, *module.ResolvedModule) module.PackageId,
-	resolveTypePackageID func(tspath.Path, module.ModeAwareCacheKey, *module.ResolvedTypeReferenceDirective) module.PackageId,
-) map[tspath.Path][]string {
-	names := make(map[tspath.Path][]string)
+	moduleResolutions map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule],
+	typeResolutions map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedTypeReferenceDirective],
+	resolveModulePackageID func(tspath.PathKey, module.ModeAwareCacheKey, *module.ResolvedModule) module.PackageId,
+	resolveTypePackageID func(tspath.PathKey, module.ModeAwareCacheKey, *module.ResolvedTypeReferenceDirective) module.PackageId,
+) map[tspath.PathKey][]string {
+	names := make(map[tspath.PathKey][]string)
 	add := func(fileName string, packageID module.PackageId) {
 		if packageID.Name == "" {
 			return
@@ -32,8 +31,8 @@ func packageNamesFromResolutions(
 			return
 		}
 		name := packageID.PackageName()
-		if !slices.Contains(names[file.Path()], name) {
-			names[file.Path()] = append(names[file.Path()], name)
+		if !slices.Contains(names[file.PathKey()], name) {
+			names[file.PathKey()] = append(names[file.PathKey()], name)
 		}
 	}
 	for containingPath, resolutions := range moduleResolutions {
@@ -43,7 +42,7 @@ func packageNamesFromResolutions(
 				if resolveModulePackageID != nil {
 					pkgID = resolveModulePackageID(containingPath, key, resolution)
 				}
-				add(resolution.ResolvedFileName, pkgID)
+				add(resolution.ResolvedFileName.AsString(), pkgID)
 			}
 		}
 	}
@@ -54,7 +53,7 @@ func packageNamesFromResolutions(
 				if resolveTypePackageID != nil {
 					pkgID = resolveTypePackageID(containingPath, key, resolution)
 				}
-				add(resolution.ResolvedFileName, pkgID)
+				add(resolution.ResolvedFileName.AsString(), pkgID)
 			}
 		}
 	}
@@ -66,29 +65,35 @@ func packageNamesFromResolutions(
 // packages, and relative/paths directory packages), using only the
 // compiler Program's frozen in-memory package.json cache (zero FS I/O).
 type packageIDLookup struct {
-	raw           *compiler.Program
-	currDir       string
-	caseSensitive bool
-	compareOpts   tspath.ComparePathsOptions
-	pkgLoaded     bool
-	pkgByPath     map[tspath.Path]*packagejson.InfoCacheEntry
-	parsedPaths   map[*core.CompilerOptions]*module.ParsedPatterns
+	raw             *compiler.Program
+	currDir         tspath.RootedDirectoryPath
+	caseSensitivity tspath.CaseSensitivity
+	pkgLoaded       bool
+	pkgByPath       map[tspath.PathKey]*packagejson.InfoCacheEntry
+	parsedPaths     map[*core.CompilerOptions]*module.ParsedPatterns
 }
 
-func newPackageIDLookup(raw *compiler.Program, currDir string, caseSensitive bool) *packageIDLookup {
+func newPackageIDLookup(raw *compiler.Program, currDir tspath.RootedDirectoryPath, caseSensitivity tspath.CaseSensitivity) *packageIDLookup {
 	return &packageIDLookup{
-		raw:           raw,
-		currDir:       currDir,
-		caseSensitive: caseSensitive,
-		compareOpts: tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: caseSensitive,
-			CurrentDirectory:          currDir,
-		},
+		raw:             raw,
+		currDir:         currDir,
+		caseSensitivity: caseSensitivity,
 	}
 }
 
-func (l *packageIDLookup) toPath(fileName string) tspath.Path {
-	return tspath.ToPath(fileName, l.currDir, l.caseSensitive)
+func rootedDir(dir string) tspath.RootedDirectoryPath {
+	if rooted, ok := tspath.TryRootedPathFromAbsolute(dir); ok {
+		return tspath.RootedDirectoryPathFromPath(rooted)
+	}
+	return ""
+}
+
+func (l *packageIDLookup) toPath(fileName string) tspath.PathKey {
+	abs := tspath.GetNormalizedAbsolutePath(fileName, l.currDir)
+	if rooted, ok := tspath.TryRootedPathFromAbsolute(abs); ok {
+		return l.caseSensitivity.PathKey(rooted)
+	}
+	return tspath.PathKey(l.caseSensitivity.Canonicalize(abs))
 }
 
 func (l *packageIDLookup) load() {
@@ -96,8 +101,8 @@ func (l *packageIDLookup) load() {
 		return
 	}
 	l.pkgLoaded = true
-	l.pkgByPath = make(map[tspath.Path]*packagejson.InfoCacheEntry)
-	l.raw.PackageJsonCacheEntries(func(key tspath.Path, entry *packagejson.InfoCacheEntry) bool {
+	l.pkgByPath = make(map[tspath.PathKey]*packagejson.InfoCacheEntry)
+	l.raw.PackageJsonCacheEntries(func(key tspath.PathKey, entry *packagejson.InfoCacheEntry) bool {
 		if entry != nil && entry.Exists() {
 			l.pkgByPath[key] = entry
 		}
@@ -117,24 +122,15 @@ func (l *packageIDLookup) patternsFor(opts *core.CompilerOptions) *module.Parsed
 	return parsed
 }
 
-func isASCII(s string) bool {
-	for i := range len(s) {
-		if s[i] >= utf8.RuneSelf {
-			return false
-		}
-	}
-	return true
-}
-
-func resolvedTargetPath(resolvedFileName, originalPath string) string {
+func resolvedTargetPath(resolvedFileName, originalPath tspath.RootedFilePath) string {
 	if originalPath != "" {
-		return originalPath
+		return originalPath.AsString()
 	}
-	return resolvedFileName
+	return resolvedFileName.AsString()
 }
 
-func candidateFromTypeRoot(typeRoot, name, currDir string) string {
-	normRoot := tspath.GetNormalizedAbsolutePath(typeRoot, currDir)
+func candidateFromTypeRoot(typeRoot tspath.RootedDirectoryPath, name string, currDir tspath.RootedDirectoryPath) string {
+	normRoot := tspath.GetNormalizedAbsolutePath(typeRoot.AsString(), currDir)
 	nameForLookup := name
 	if strings.HasSuffix(normRoot, "/node_modules/@types") || strings.HasSuffix(normRoot, "/node_modules/@types/") {
 		nameForLookup = module.MangleScopedPackageName(name)
@@ -146,7 +142,7 @@ func packageIDFromEntry(
 	normTarget string,
 	pkgDir string,
 	entry *packagejson.InfoCacheEntry,
-	compareOpts tspath.ComparePathsOptions,
+	cs tspath.CaseSensitivity,
 ) module.PackageId {
 	if entry == nil || !entry.Exists() {
 		return module.PackageId{}
@@ -157,15 +153,11 @@ func packageIDFromEntry(
 		return module.PackageId{}
 	}
 	var subModuleName string
-	start := len(pkgDir)
-	if !strings.HasSuffix(pkgDir, "/") {
-		start++
-	}
-	if start < len(normTarget) {
-		if tspath.ContainsPath(pkgDir, normTarget, compareOpts) && utf8.ValidString(normTarget[start:]) {
-			subModuleName = normTarget[start:]
-		} else if isASCII(pkgDir) && isASCII(normTarget) {
-			subModuleName = normTarget[start:]
+	if targetPath, ok := tspath.TryRootedPathFromAbsolute(normTarget); ok {
+		if dirPath, ok := tspath.TryRootedPathFromAbsolute(pkgDir); ok {
+			if relative, ok := cs.RelativePathWithinDirectory(tspath.RootedDirectoryPathFromPath(dirPath), targetPath); ok {
+				subModuleName = relative.AsString()
+			}
 		}
 	}
 	return module.PackageId{
@@ -180,7 +172,7 @@ func (l *packageIDLookup) stemMatches(targetStem, baseStem string, opts *core.Co
 		return targetStem == baseStem
 	}
 	for _, suffix := range opts.ModuleSuffixes {
-		if tspath.ComparePaths(targetStem, baseStem+suffix, l.compareOpts) == 0 {
+		if tspath.ComparePaths(targetStem, baseStem+suffix, l.caseSensitivity) == 0 {
 			return true
 		}
 	}
@@ -215,7 +207,7 @@ func extensionGroup(ext string) int {
 }
 
 func (l *packageIDLookup) candidateFileMatches(opts *core.CompilerOptions, fileBase, normTarget string, esmMode bool) bool {
-	if tspath.ComparePaths(tspath.GetDirectoryPath(normTarget), tspath.GetDirectoryPath(fileBase), l.compareOpts) != 0 {
+	if tspath.ComparePaths(tspath.GetDirectoryPath(normTarget), tspath.GetDirectoryPath(fileBase), l.caseSensitivity) != 0 {
 		return false
 	}
 	targetPath := string(l.toPath(normTarget))
@@ -266,7 +258,7 @@ func packageManifestFile(opts *core.CompilerOptions, entry *packagejson.InfoCach
 
 func (l *packageIDLookup) fieldTargets(opts *core.CompilerOptions, candidate, rel, normTarget string, pkgESM bool) bool {
 	dirOnly := tspath.HasTrailingDirectorySeparator(tspath.NormalizeSlashes(rel))
-	resolved := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rel, candidate))
+	resolved := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rel, rootedDir(candidate)))
 	if !dirOnly && l.candidateFileMatches(opts, resolved, normTarget, pkgESM) {
 		return true
 	}
@@ -290,12 +282,12 @@ func (l *packageIDLookup) manifestMayTarget(
 		if paths := vp.GetPaths(); paths != nil && paths.Size() > 0 {
 			var absPkgFile string
 			if pkgFile != "" {
-				absPkgFile = tspath.GetNormalizedAbsolutePath(pkgFile, candidate)
+				absPkgFile = tspath.GetNormalizedAbsolutePath(pkgFile, rootedDir(candidate))
 			}
-			if absPkgFile == "" || tspath.ContainsPath(candidate, absPkgFile, l.compareOpts) {
+			if absPkgFile == "" || tspath.ContainsPath(candidate, absPkgFile, l.caseSensitivity) {
 				modName := "index"
 				if absPkgFile != "" {
-					modName = tspath.GetRelativePathFromDirectory(candidate, absPkgFile, l.compareOpts)
+					modName = tspath.GetRelativePathFromDirectory(candidate, absPkgFile, l.caseSensitivity)
 				}
 				if pattern := module.MatchPatternOrExact(module.TryParsePatterns(paths), modName); pattern.Text != "" {
 					if subs, ok := paths.Get(pattern.Text); ok {
@@ -351,19 +343,19 @@ func (l *packageIDLookup) packageIDFromCandidate(
 	if !allowDir {
 		return module.PackageId{}, false
 	}
-	entry := l.pkgByPath[l.toPath(tspath.CombinePaths(candidate, "package.json"))]
+	entry := l.pkgByPath[l.toPath(candidate)]
 	if l.candidateDirectoryMatches(opts, candidate, normTarget, entry, esmMode, isTypeRef) {
-		return packageIDFromEntry(normTarget, candidate, entry, l.compareOpts), true
+		return packageIDFromEntry(normTarget, candidate, entry, l.caseSensitivity), true
 	}
 	return module.PackageId{}, false
 }
 
-func matchedRootDir(rootDirs []string, candidate, currDir string, compareOpts tspath.ComparePathsOptions) string {
+func matchedRootDir(rootDirs []tspath.RootedDirectoryPath, candidate string, currDir tspath.RootedDirectoryPath, cs tspath.CaseSensitivity) string {
 	var best string
 	for _, rootDir := range rootDirs {
-		norm := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rootDir, currDir))
-		if tspath.ContainsPath(norm, candidate, compareOpts) &&
-			tspath.ComparePaths(norm, candidate, compareOpts) != 0 &&
+		norm := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rootDir.AsString(), currDir))
+		if tspath.ContainsPath(norm, candidate, cs) &&
+			tspath.ComparePaths(norm, candidate, cs) != 0 &&
 			len(norm) > len(best) {
 			best = norm
 		}
@@ -393,15 +385,15 @@ func (l *packageIDLookup) modulePackageID(
 	containingDir := tspath.GetDirectoryPath(tspath.NormalizePath(containingFile))
 	if tspath.IsExternalModuleNameRelative(moduleName) {
 		dirOnly := tspath.HasTrailingDirectorySeparator(tspath.NormalizeSlashes(moduleName))
-		cand := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(moduleName, containingDir))
+		cand := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(moduleName, rootedDir(containingDir)))
 		if pkgID, matched := l.packageIDFromCandidate(opts, cand, normTarget, !dirOnly, !esmMode, esmMode, false); matched {
 			return pkgID
 		}
 		if opts != nil && len(opts.RootDirs) > 0 {
-			if matchedRoot := matchedRootDir(opts.RootDirs, cand, l.currDir, l.compareOpts); matchedRoot != "" {
-				suffix := tspath.GetRelativePathFromDirectory(matchedRoot, cand, l.compareOpts)
+			if matchedRoot := matchedRootDir(opts.RootDirs, cand, l.currDir, l.caseSensitivity); matchedRoot != "" {
+				suffix := tspath.GetRelativePathFromDirectory(matchedRoot, cand, l.caseSensitivity)
 				for _, rootDir := range opts.RootDirs {
-					normRoot := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rootDir, l.currDir))
+					normRoot := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rootDir.AsString(), l.currDir))
 					if normRoot == matchedRoot {
 						continue
 					}
@@ -478,7 +470,7 @@ func (l *packageIDLookup) typeRefPackageID(
 	if !res.Primary && tspath.IsExternalModuleNameRelative(typeRefName) {
 		dirOnly := tspath.HasTrailingDirectorySeparator(tspath.NormalizeSlashes(typeRefName))
 		containingDir := tspath.GetDirectoryPath(tspath.NormalizePath(containingFile))
-		cand := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(typeRefName, containingDir))
+		cand := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(typeRefName, rootedDir(containingDir)))
 		if pkgID, matched := l.packageIDFromCandidate(opts, cand, normTarget, !dirOnly, !esmMode, esmMode, true); matched {
 			return pkgID
 		}
@@ -522,7 +514,7 @@ func (l *packageIDLookup) orderedAutomaticTypeDirectiveNames(
 		rootIdx := len(typeRoots)
 		for i, tr := range typeRoots {
 			cand := candidateFromTypeRoot(tr, key.Name, l.currDir)
-			entry := l.pkgByPath[l.toPath(tspath.CombinePaths(cand, "package.json"))]
+			entry := l.pkgByPath[l.toPath(cand)]
 			if entry != nil && entry.Contents.Typings.Null {
 				continue
 			}
@@ -571,39 +563,39 @@ func (l *packageIDLookup) orderedAutomaticTypeDirectiveNames(
 	return out
 }
 
-func (b *compilerBackend) resolutionContextForPath(path tspath.Path, defaultFile string) (*core.CompilerOptions, string) {
+func (b *compilerBackend) resolutionContextForPath(path tspath.PathKey, defaultFile string) (*core.CompilerOptions, string) {
 	if sf := b.raw.GetSourceFileByPath(path); sf != nil {
 		var redirect module.ResolvedProjectReference
 		if r := b.raw.GetRedirectForResolution(sf); r != nil {
 			redirect = r
 		}
-		containingFile := sf.FileName()
+		containingFile := sf.FileName().AsString()
 		if src := b.raw.GetSourceOfProjectReferenceIfOutputIncluded(sf); src != "" {
-			containingFile = src
+			containingFile = src.AsString()
 		}
 		return module.GetCompilerOptionsWithRedirect(b.raw.Options(), redirect), containingFile
 	}
 	return b.raw.Options(), defaultFile
 }
 
-func (b *compilerBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string {
-	currDir := b.raw.Host().GetCurrentDirectory()
-	caseSensitive := b.raw.Host().FS().UseCaseSensitiveFileNames()
-	autoDir := currDir
+func (b *compilerBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string {
+	currDir := b.raw.GetCurrentDirectory()
+	cs := b.raw.Host().FS().CaseSensitivity()
+	autoDir := currDir.AsString()
 	if opts := b.raw.Options(); opts != nil && opts.ConfigFilePath != "" {
-		autoDir = tspath.GetDirectoryPath(opts.ConfigFilePath)
+		autoDir = opts.ConfigFilePath.Directory().AsString()
 	}
 	autoContainingFile := tspath.CombinePaths(autoDir, module.InferredTypesContainingFile)
-	lookup := newPackageIDLookup(b.raw, currDir, caseSensitive)
+	lookup := newPackageIDLookup(b.raw, currDir, cs)
 	return packageNamesFromResolutions(
 		getSourceFile,
 		b.raw.GetResolvedModules(),
 		b.raw.GetResolvedTypeReferenceDirectives(),
-		func(containingPath tspath.Path, key module.ModeAwareCacheKey, res *module.ResolvedModule) module.PackageId {
+		func(containingPath tspath.PathKey, key module.ModeAwareCacheKey, res *module.ResolvedModule) module.PackageId {
 			opts, file := b.resolutionContextForPath(containingPath, autoContainingFile)
 			return lookup.modulePackageID(opts, file, key.Name, key.Mode, res)
 		},
-		func(containingPath tspath.Path, key module.ModeAwareCacheKey, res *module.ResolvedTypeReferenceDirective) module.PackageId {
+		func(containingPath tspath.PathKey, key module.ModeAwareCacheKey, res *module.ResolvedTypeReferenceDirective) module.PackageId {
 			opts, file := b.resolutionContextForPath(containingPath, autoContainingFile)
 			return lookup.typeRefPackageID(opts, file, key.Name, key.Mode, res)
 		},
@@ -623,18 +615,16 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 		maxDepth = *opts.MaxNodeModuleJsDepth
 	}
 
-	currDir := raw.Host().GetCurrentDirectory()
-	caseSensitive := raw.Host().FS().UseCaseSensitiveFileNames()
-	toPath := func(fileName string) tspath.Path {
-		return tspath.ToPath(fileName, currDir, caseSensitive)
-	}
-	autoDir := currDir
+	currDir := raw.GetCurrentDirectory()
+	cs := raw.Host().FS().CaseSensitivity()
+	lookup := newPackageIDLookup(raw, currDir, cs)
+	toPath := lookup.toPath
+	autoDir := currDir.AsString()
 	if opts := raw.Options(); opts != nil && opts.ConfigFilePath != "" {
-		autoDir = tspath.GetDirectoryPath(opts.ConfigFilePath)
+		autoDir = opts.ConfigFilePath.Directory().AsString()
 	}
 	autoContainingFile := tspath.CombinePaths(autoDir, module.InferredTypesContainingFile)
-	defaultLibDir := tspath.GetNormalizedAbsolutePath(raw.Host().DefaultLibraryPath(), currDir)
-	lookup := newPackageIDLookup(raw, currDir, caseSensitive)
+	defaultLibDir := raw.Host().DefaultLibraryPath().AsString()
 
 	libSourceFile := func(libFileName string) *ast.SourceFile {
 		if libFileName == "" {
@@ -645,7 +635,7 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 			if fileMods := resolvedModules[toPath(resolveFrom)]; len(fileMods) > 0 {
 				for _, res := range fileMods {
 					if res != nil && res.IsResolved() {
-						if sf := raw.GetSourceFileByPath(toPath(res.ResolvedFileName)); sf != nil {
+						if sf := raw.GetSourceFileByPath(toPath(res.ResolvedFileName.AsString())); sf != nil {
 							return sf
 						}
 					}
@@ -657,7 +647,7 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 
 	fileHint := len(raw.SourceFiles())
 	entries := make([]PackageNameEntry, 0, fileHint)
-	seenPaths := make(map[tspath.Path]bool, fileHint)
+	seenPaths := make(map[tspath.PathKey]bool, fileHint)
 	lowestDepth := make(map[*ast.SourceFile]int, fileHint)
 
 	var visitFile func(file *ast.SourceFile, depth int)
@@ -683,9 +673,9 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 			}
 		}
 		// Redirected duplicate package installs share target's SourceFile with
-		// target.Path() != path; neither TypeScript nor tsgo traverses subtasks
+		// target.PathKey() != path; neither TypeScript nor tsgo traverses subtasks
 		// through a redirected duplicate.
-		if target.Path() == path {
+		if target.PathKey() == path {
 			visitFile(target, depth)
 		}
 	}
@@ -701,10 +691,10 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 		if res == nil || !res.IsResolved() {
 			return
 		}
-		resolvedFileName := res.ResolvedFileName
+		resolvedFileName := res.ResolvedFileName.AsString()
 		isJsFile := !res.ResolvedUsingExtraExtensions &&
 			!tspath.FileExtensionIsOneOf(resolvedFileName, tspath.SupportedTSExtensionsWithJsonFlat) &&
-			raw.GetRedirectForResolution(ast.NewHasFileName(resolvedFileName, toPath(resolvedFileName))) == nil
+			raw.GetRedirectForResolution(ast.NewHasFileName(res.ResolvedFileName, toPath(resolvedFileName))) == nil
 		if isJsFile && (optionsForFile == nil || !optionsForFile.GetAllowJS()) {
 			return
 		}
@@ -738,7 +728,7 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 			nextDepth++
 		}
 		pkgID := lookup.typeRefPackageID(optionsForFile, containingFile, typeRefName, mode, res)
-		recordAndVisit(res.ResolvedFileName, pkgID, nextDepth)
+		recordAndVisit(res.ResolvedFileName.AsString(), pkgID, nextDepth)
 	}
 	visitImplicit := func(
 		file *ast.SourceFile,
@@ -750,7 +740,7 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 		if name == "" {
 			return
 		}
-		fileMods := resolvedModules[file.Path()]
+		fileMods := resolvedModules[file.PathKey()]
 		if len(fileMods) == 0 {
 			return
 		}
@@ -778,16 +768,16 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 			return
 		}
 		lowestDepth[file] = depth
-		seenPaths[file.Path()] = true
+		seenPaths[file.PathKey()] = true
 
 		var redirect module.ResolvedProjectReference
 		if r := raw.GetRedirectForResolution(file); r != nil {
 			redirect = r
 		}
 		optionsForFile := module.GetCompilerOptionsWithRedirect(raw.Options(), redirect)
-		containingFile := file.FileName()
+		containingFile := file.FileName().AsString()
 		if src := raw.GetSourceOfProjectReferenceIfOutputIncluded(file); src != "" {
-			containingFile = src
+			containingFile = src.AsString()
 		}
 		noResolve := optionsForFile != nil && optionsForFile.NoResolve.IsTrue()
 		if !noResolve {

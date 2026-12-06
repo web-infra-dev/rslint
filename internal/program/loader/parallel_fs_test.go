@@ -8,35 +8,36 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 )
 
 type parallelProgramTestFS struct {
 	vfs.FS
-	directoryExists func(string) bool
-	fileExists      func(string) bool
-	readFile        func(string) (string, bool)
-	realpath        func(string) string
-	writeFile       func(string, string) error
+	directoryExists func(tspath.RootedDirectoryPath) bool
+	fileExists      func(tspath.RootedFilePath) bool
+	readFile        func(tspath.RootedFilePath) (string, bool)
+	realpath        func(tspath.RootedPath) tspath.RootedPath
+	writeFile       func(tspath.RootedFilePath, string) error
 }
 
-func (f *parallelProgramTestFS) DirectoryExists(path string) bool {
+func (f *parallelProgramTestFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 	return f.directoryExists(path)
 }
 
-func (f *parallelProgramTestFS) FileExists(path string) bool {
+func (f *parallelProgramTestFS) FileExists(path tspath.RootedFilePath) bool {
 	return f.fileExists(path)
 }
 
-func (f *parallelProgramTestFS) ReadFile(path string) (string, bool) {
+func (f *parallelProgramTestFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	return f.readFile(path)
 }
 
-func (f *parallelProgramTestFS) Realpath(path string) string {
+func (f *parallelProgramTestFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	return f.realpath(path)
 }
 
-func (f *parallelProgramTestFS) WriteFile(path string, content string) error {
+func (f *parallelProgramTestFS) WriteFile(path tspath.RootedFilePath, content string) error {
 	return f.writeFile(path, content)
 }
 
@@ -52,7 +53,7 @@ func newBlockingRealpathQuery() *blockingRealpathQuery {
 	}
 }
 
-func (q *blockingRealpathQuery) run(path string) string {
+func (q *blockingRealpathQuery) run(path tspath.RootedPath) tspath.RootedPath {
 	q.calls.Add(1)
 	<-q.release
 	return path
@@ -74,7 +75,7 @@ func TestParallelProgramFSCoalescesConcurrentRealpathMisses(t *testing.T) {
 		start := make(chan struct{})
 		var ready sync.WaitGroup
 		ready.Add(workers)
-		results := make(chan string, workers)
+		results := make(chan tspath.RootedPath, workers)
 		for range workers {
 			go func() {
 				ready.Done()
@@ -115,7 +116,7 @@ func TestParallelProgramFSDoesNotSerializeDifferentPaths(t *testing.T) {
 		gate := newBlockingRealpathQuery()
 		defer gate.releaseAll()
 		cached := newParallelProgramFS(&parallelProgramTestFS{realpath: gate.run})
-		results := make(chan string, 2)
+		results := make(chan tspath.RootedPath, 2)
 		go func() { results <- cached.Realpath("/first") }()
 		go func() { results <- cached.Realpath("/second") }()
 
@@ -128,7 +129,7 @@ func TestParallelProgramFSDoesNotSerializeDifferentPaths(t *testing.T) {
 		}
 		gate.releaseAll()
 
-		seen := make(map[string]bool, 2)
+		seen := make(map[tspath.RootedPath]bool, 2)
 		for range 2 {
 			seen[<-results] = true
 		}
@@ -149,12 +150,12 @@ func TestParallelProgramFSPanicReleasesWaitersAndRetries(t *testing.T) {
 
 func testParallelProgramFSPanicRemovesFailedFlight(t *testing.T) {
 	const (
-		path          = "/panic-probe"
+		path          = tspath.RootedPath("/panic-probe")
 		injectedPanic = "injected filesystem panic"
 	)
 
 	cached := newParallelProgramFS(&parallelProgramTestFS{
-		realpath: func(string) string { panic(injectedPanic) },
+		realpath: func(tspath.RootedPath) tspath.RootedPath { panic(injectedPanic) },
 	})
 	var ownerPanic any
 	func() {
@@ -173,7 +174,7 @@ func testParallelProgramFSPanicRemovesFailedFlight(t *testing.T) {
 
 func testParallelProgramFSPanicReleasesWaiterAndRetries(t *testing.T) {
 	const (
-		path          = "/panic-waiter"
+		path          = tspath.RootedPath("/panic-waiter")
 		injectedPanic = "injected filesystem panic"
 	)
 
@@ -187,7 +188,7 @@ func testParallelProgramFSPanicReleasesWaiterAndRetries(t *testing.T) {
 		}
 	}()
 	base := &parallelProgramTestFS{
-		realpath: func(path string) string {
+		realpath: func(path tspath.RootedPath) tspath.RootedPath {
 			if calls.Add(1) == 1 {
 				close(firstStarted)
 				<-panicNow
@@ -213,14 +214,14 @@ func testParallelProgramFSPanicReleasesWaiterAndRetries(t *testing.T) {
 		t.Fatalf("owner cache entry = %T, want *realpathFlight", entry)
 	}
 
-	waiterResult := make(chan string, 1)
+	waiterResult := make(chan tspath.RootedPath, 1)
 	go func() { waiterResult <- cached.Realpath(path) }()
 	// Once the bubble is idle, an empty result, one underlying call, and the
 	// original cache entry prove that the waiter is blocked on ownerFlight.
 	synctest.Wait()
 
 	waiterReturnedEarly := false
-	var result string
+	var result tspath.RootedPath
 	select {
 	case result = <-waiterResult:
 		waiterReturnedEarly = true
@@ -267,8 +268,8 @@ func testParallelProgramFSPanicReleasesWaiterAndRetries(t *testing.T) {
 	if !loaded {
 		t.Fatal("successful retry was not cached")
 	}
-	if value, ok := cachedValue.(string); !ok || value != path {
-		t.Fatalf("cache entry after retry = %#v (%T), want plain string %q", cachedValue, cachedValue, path)
+	if value, ok := cachedValue.(tspath.RootedPath); !ok || value != path {
+		t.Fatalf("cache entry after retry = %#v (%T), want tspath.RootedPath %q", cachedValue, cachedValue, path)
 	}
 	if cached.Realpath(path) != path || calls.Load() != 2 {
 		t.Fatal("successful retry was not cached")
@@ -279,16 +280,16 @@ func TestParallelProgramFSUsesExactCrossPlatformPathKeys(t *testing.T) {
 	t.Parallel()
 
 	var mu sync.Mutex
-	calls := make(map[string]int)
+	calls := make(map[tspath.RootedPath]int)
 	cached := newParallelProgramFS(&parallelProgramTestFS{
-		realpath: func(path string) string {
+		realpath: func(path tspath.RootedPath) tspath.RootedPath {
 			mu.Lock()
 			calls[path]++
 			mu.Unlock()
 			return path
 		},
 	})
-	paths := []string{
+	paths := []tspath.RootedPath{
 		"/workspace/A.ts",
 		"/workspace/a.ts",
 		"/workspace/./a.ts",
@@ -319,7 +320,7 @@ func TestParallelProgramFSCachesEmptyRealpath(t *testing.T) {
 
 	var calls atomic.Int32
 	cached := newParallelProgramFS(&parallelProgramTestFS{
-		realpath: func(string) string {
+		realpath: func(tspath.RootedPath) tspath.RootedPath {
 			calls.Add(1)
 			return ""
 		},
@@ -343,19 +344,19 @@ func TestParallelProgramFSPreservesOtherVFSMethods(t *testing.T) {
 	fileExistsCalls := 0
 	readCalls := 0
 	base := &parallelProgramTestFS{
-		fileExists: func(string) bool {
+		fileExists: func(tspath.RootedFilePath) bool {
 			mu.Lock()
 			defer mu.Unlock()
 			fileExistsCalls++
 			return exists
 		},
-		readFile: func(string) (string, bool) {
+		readFile: func(tspath.RootedFilePath) (string, bool) {
 			mu.Lock()
 			defer mu.Unlock()
 			readCalls++
 			return "content", true
 		},
-		writeFile: func(string, string) error {
+		writeFile: func(tspath.RootedFilePath, string) error {
 			mu.Lock()
 			exists = true
 			mu.Unlock()

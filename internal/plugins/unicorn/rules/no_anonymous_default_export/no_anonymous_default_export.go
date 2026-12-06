@@ -112,7 +112,7 @@ func classHeadRange(source *ast.SourceFile, node *ast.Node) core.TextRange {
 }
 
 func suggestionName(ctx rule.RuleContext, node *ast.Node) string {
-	filename := ctx.SourceFile.FileName()
+	filename := ctx.SourceFile.FileName().AsString()
 	if filename == "<input>" || filename == "<text>" {
 		return ""
 	}

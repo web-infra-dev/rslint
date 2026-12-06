@@ -369,14 +369,14 @@ var NoUnreachableRule = rule.Rule{
 				checkStatements(block.Statements.Nodes)
 			},
 			ast.KindCaseClause: func(node *ast.Node) {
-				clause := node.AsCaseOrDefaultClause()
+				clause := node.CaseOrDefaultClauseData()
 				if clause == nil || clause.Statements == nil {
 					return
 				}
 				checkStatements(clause.Statements.Nodes)
 			},
 			ast.KindDefaultClause: func(node *ast.Node) {
-				clause := node.AsCaseOrDefaultClause()
+				clause := node.CaseOrDefaultClauseData()
 				if clause == nil || clause.Statements == nil {
 					return
 				}

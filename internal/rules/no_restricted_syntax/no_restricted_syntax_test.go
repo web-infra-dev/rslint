@@ -1779,7 +1779,7 @@ func TestNoRestrictedSyntaxDispatchMatchesFullMatcher(t *testing.T) {
 
 	sourceFile := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/dispatch-attack.ts",
-		Path:     "/dispatch-attack.ts",
+		PathKey:  "/dispatch-attack.ts",
 	}, `foo; bar; function foo() {} object.foo(); eval('x'); const f = function() {}; const g = function named() {};`, core.ScriptKindTS)
 
 	var builder estree.Builder

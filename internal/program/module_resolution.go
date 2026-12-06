@@ -56,7 +56,7 @@ func (p *Program) resolveOwnedModuleNameAt(sourceFile *ast.SourceFile, specifier
 
 	resolvedPath := ""
 	if cached := p.source.resolvedModule(sourceFile, specifier, mode); cached != nil {
-		resolvedPath = cached.ResolvedFileName
+		resolvedPath = cached.ResolvedFileName.AsString()
 	} else {
 		// A missing cache entry means TypeScript never collected this specifier,
 		// rather than that it tried and failed, so resolving it costs a walk
@@ -92,7 +92,7 @@ func (p *Program) GetResolvedModulePath(sourceFile ast.HasFileName, source modul
 	if resolved == nil {
 		return ""
 	}
-	return resolved.ResolvedFileName
+	return resolved.ResolvedFileName.AsString()
 }
 
 // ResolutionMode returns the module resolution mode for specifier within
@@ -151,11 +151,11 @@ func isRequireCall(node *ast.Node, kinds ast.OuterExpressionKinds) bool {
 // TypeScript did collect was resolved under. It goes through the Program's own
 // resolver, so a specifier several rules ask about is walked once.
 func resolveWithModuleResolver(sourceProgram *Program, sourceFile *ast.SourceFile, specifier string, mode core.ResolutionMode) string {
-	resolved := sourceProgram.source.resolveModuleName(specifier, sourceFile.FileName(), mode)
+	resolved := sourceProgram.source.resolveModuleName(specifier, sourceFile.FileName().AsString(), mode)
 	if resolved == nil || !resolved.IsResolved() {
 		return ""
 	}
-	return resolved.ResolvedFileName
+	return resolved.ResolvedFileName.AsString()
 }
 
 // resolveRelativeFromLoadedFiles finds the file a relative specifier names by
@@ -171,12 +171,12 @@ func resolveRelativeFromLoadedFiles(sourceProgram *Program, sourceFile *ast.Sour
 	if tspath.PathIsAbsolute(basePath) {
 		basePath = tspath.NormalizePath(basePath)
 	} else {
-		basePath = tspath.ResolvePath(tspath.GetDirectoryPath(sourceFile.FileName()), specifier)
+		basePath = tspath.ResolvePath(sourceFile.FileName().Directory().AsString(), specifier)
 	}
 
 	for _, candidate := range moduleResolutionFallbackCandidates(basePath) {
 		if target := sourceProgram.GetSourceFile(candidate); target != nil {
-			return target.FileName(), target
+			return target.FileName().AsString(), target
 		}
 		if sourceProgram.source != nil {
 			if knownPath := sourceProgram.source.knownSourceFileName(candidate); knownPath != "" {

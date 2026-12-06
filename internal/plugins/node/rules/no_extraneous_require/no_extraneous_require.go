@@ -23,7 +23,7 @@ var NoExtraneousRequireRule = rule.Rule{
 			return nil
 		}
 		p := ctx.Program()
-		fileName := ctx.SourceFile.FileName()
+		fileName := ctx.SourceFile.FileName().AsString()
 		if p == nil || fileName == "<input>" {
 			return nil
 		}

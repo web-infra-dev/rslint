@@ -229,12 +229,10 @@ func renderDefaultLineBreakFixture(
 	report := newTestReport([]Diagnostic{diagnostic}, Summary{})
 	var rendered bytes.Buffer
 	if err := Render(&rendered, report, Options{
-		Format:       FormatDefault,
-		ColorEnabled: colorEnabled,
-		ComparePaths: tspath.ComparePathsOptions{
-			CurrentDirectory:          "/repo",
-			UseCaseSensitiveFileNames: true,
-		},
+		Format:           FormatDefault,
+		ColorEnabled:     colorEnabled,
+		CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+		CaseSensitivity:  tspath.CaseSensitive,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -657,13 +655,17 @@ func TestMachineFormatsHaveNoLifecycleOutput(t *testing.T) {
 }
 
 func TestMachineFormatsHaveNoLeadingBlankLine(t *testing.T) {
-	diagnostic, paths := createOutputTestDiagnostic(t, SeverityWarning)
+	diagnostic, currentDir := createOutputTestDiagnostic(t, SeverityWarning)
 	report := newTestReport([]Diagnostic{diagnostic}, Summary{})
 
 	for _, format := range []Format{FormatJSONLine, FormatGitHub, FormatGitLab} {
 		t.Run(format.String(), func(t *testing.T) {
 			var buf bytes.Buffer
-			if err := renderTest(&buf, report, Outcome{Kind: OutcomePassed}, Options{Format: format, ComparePaths: paths}); err != nil {
+			if err := renderTest(&buf, report, Outcome{Kind: OutcomePassed}, Options{
+				Format:           format,
+				CurrentDirectory: currentDir,
+				CaseSensitivity:  tspath.CaseSensitive,
+			}); err != nil {
 				t.Fatal(err)
 			}
 			if len(buf.Bytes()) == 0 || buf.Bytes()[0] == '\n' {
@@ -677,13 +679,13 @@ func TestMachineFormatsHaveNoLeadingBlankLine(t *testing.T) {
 }
 
 func TestGitHubEscapesEveryWorkflowCommandField(t *testing.T) {
-	diagnostic, paths := createOutputTestDiagnostic(t, SeverityWarning)
+	diagnostic, currentDir := createOutputTestDiagnostic(t, SeverityWarning)
 	diagnostic.RuleName = "rule%,:\r\n::warning"
 	diagnostic.Message = "message%\r\n::error"
 
 	var buf bytes.Buffer
 	if err := renderTest(&buf, newTestReport([]Diagnostic{diagnostic}, Summary{}), Outcome{Kind: OutcomePassed}, Options{
-		Format: FormatGitHub, ComparePaths: paths,
+		Format: FormatGitHub, CurrentDirectory: currentDir, CaseSensitivity: tspath.CaseSensitive,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -695,12 +697,12 @@ func TestGitHubEscapesEveryWorkflowCommandField(t *testing.T) {
 }
 
 func TestJSONLineProtocol(t *testing.T) {
-	diagnostic, paths := createOutputTestDiagnostic(t, SeverityWarning)
+	diagnostic, currentDir := createOutputTestDiagnostic(t, SeverityWarning)
 	escaped := diagnostic
 	escaped.Message = "<>&\u2028"
 	var buf bytes.Buffer
 	if err := renderTest(&buf, newTestReport([]Diagnostic{escaped, diagnostic}, Summary{}), Outcome{Kind: OutcomePassed}, Options{
-		Format: FormatJSONLine, ComparePaths: paths,
+		Format: FormatJSONLine, CurrentDirectory: currentDir, CaseSensitivity: tspath.CaseSensitive,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -786,10 +788,10 @@ func TestGitLabEmptyAndFingerprintCollisions(t *testing.T) {
 		t.Fatalf("fingerprints = %q, want %q", fingerprints, want)
 	}
 
-	diagnostic, paths := createOutputTestDiagnostic(t, SeverityError)
+	diagnostic, currentDir := createOutputTestDiagnostic(t, SeverityError)
 	var rendered bytes.Buffer
 	if err := renderTest(&rendered, newTestReport([]Diagnostic{diagnostic}, Summary{}), Outcome{Kind: OutcomePassed}, Options{
-		Format: FormatGitLab, ComparePaths: paths,
+		Format: FormatGitLab, CurrentDirectory: currentDir, CaseSensitivity: tspath.CaseSensitive,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -811,7 +813,7 @@ func TestRenderDefaultRequiresSummary(t *testing.T) {
 }
 
 func TestRenderDefaultValidatesAllSourcesBeforeWriting(t *testing.T) {
-	valid, paths := createOutputTestDiagnostic(t, SeverityError)
+	valid, currentDir := createOutputTestDiagnostic(t, SeverityError)
 	start := valid.Range.Start
 	tests := []struct {
 		name   string
@@ -833,7 +835,7 @@ func TestRenderDefaultValidatesAllSourcesBeforeWriting(t *testing.T) {
 			test.mutate(&bad)
 			var buf bytes.Buffer
 			err := renderTest(&buf, newTestReport([]Diagnostic{valid, bad}, Summary{}), Outcome{Kind: OutcomePassed}, Options{
-				Format: FormatDefault, ComparePaths: paths,
+				Format: FormatDefault, CurrentDirectory: currentDir, CaseSensitivity: tspath.CaseSensitive,
 			})
 			if err == nil {
 				t.Fatal("expected invalid diagnostic to fail")
@@ -846,13 +848,17 @@ func TestRenderDefaultValidatesAllSourcesBeforeWriting(t *testing.T) {
 }
 
 func TestMachineFormatsConsumeProjectedLocationsWithoutSource(t *testing.T) {
-	diagnostic, paths := createOutputTestDiagnostic(t, SeverityError)
+	diagnostic, currentDir := createOutputTestDiagnostic(t, SeverityError)
 	diagnostic.Source = nil
 	report := newTestReport([]Diagnostic{diagnostic}, Summary{})
 	for _, format := range []Format{FormatJSONLine, FormatGitHub, FormatGitLab} {
 		t.Run(format.String(), func(t *testing.T) {
 			var rendered bytes.Buffer
-			if err := Render(&rendered, report, Options{Format: format, ComparePaths: paths}); err != nil {
+			if err := Render(&rendered, report, Options{
+				Format:           format,
+				CurrentDirectory: currentDir,
+				CaseSensitivity:  tspath.CaseSensitive,
+			}); err != nil {
 				t.Fatal(err)
 			}
 			if rendered.Len() == 0 {
@@ -863,7 +869,7 @@ func TestMachineFormatsConsumeProjectedLocationsWithoutSource(t *testing.T) {
 }
 
 func TestRenderValidatesAllProjectedLocationsBeforeWriting(t *testing.T) {
-	valid, paths := createOutputTestDiagnostic(t, SeverityError)
+	valid, currentDir := createOutputTestDiagnostic(t, SeverityError)
 	for _, test := range []struct {
 		name   string
 		mutate func(*Diagnostic)
@@ -880,7 +886,7 @@ func TestRenderValidatesAllProjectedLocationsBeforeWriting(t *testing.T) {
 					err := Render(
 						&rendered,
 						newTestReport([]Diagnostic{valid, invalid}, Summary{}),
-						Options{Format: format, ComparePaths: paths},
+						Options{Format: format, CurrentDirectory: currentDir, CaseSensitivity: tspath.CaseSensitive},
 					)
 					if err == nil {
 						t.Fatal("invalid projected location was accepted")
@@ -913,7 +919,7 @@ type failingWriter struct{ err error }
 
 func (w failingWriter) Write(_ []byte) (int, error) { return 0, w.err }
 
-func createOutputTestDiagnostic(t *testing.T, severity Severity) (Diagnostic, tspath.ComparePathsOptions) {
+func createOutputTestDiagnostic(t *testing.T, severity Severity) (Diagnostic, tspath.RootedDirectoryPath) {
 	t.Helper()
 	dir := t.TempDir()
 	source := "const value = 1;\n"
@@ -934,5 +940,5 @@ func createOutputTestDiagnostic(t *testing.T, severity Severity) (Diagnostic, ts
 		Source:   projectedSource,
 		Message:  "test message",
 		Severity: severity,
-	}, tspath.ComparePathsOptions{CurrentDirectory: dir, UseCaseSensitiveFileNames: true}
+	}, tspath.RootedDirectoryPathFromAbsolute(dir)
 }

@@ -96,8 +96,8 @@ func newBOMTrackingDiskFS(
 	}
 }
 
-func (f *bomTrackingDiskFS) ReadFile(path string) (string, bool) {
-	normalized, rootName, rest := splitDiskPath(path)
+func (f *bomTrackingDiskFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	normalized, rootName, rest := splitDiskPath(path.AsString())
 
 	startEpoch := f.currentEpoch()
 	b, err := f.readBytes(rootName, rest)
@@ -130,19 +130,19 @@ func (f *bomTrackingDiskFS) ReadSourceBOM(path string) (bool, error) {
 // the mutation so concurrent in-flight reads from an earlier epoch cannot
 // publish stale observations, symlink or hard-link aliases do not retain stale
 // BOM entries, and relative removals evict cached absolute keys.
-func (f *bomTrackingDiskFS) WriteFile(path string, data string) error {
+func (f *bomTrackingDiskFS) WriteFile(path tspath.RootedFilePath, data string) error {
 	f.invalidate()
 	defer f.invalidate()
 	return f.FS.WriteFile(path, data)
 }
 
-func (f *bomTrackingDiskFS) AppendFile(path string, data string) error {
+func (f *bomTrackingDiskFS) AppendFile(path tspath.RootedFilePath, data string) error {
 	f.invalidate()
 	defer f.invalidate()
 	return f.FS.AppendFile(path, data)
 }
 
-func (f *bomTrackingDiskFS) Remove(path string) error {
+func (f *bomTrackingDiskFS) Remove(path tspath.RootedPath) error {
 	f.invalidate()
 	defer f.invalidate()
 	return f.FS.Remove(path)

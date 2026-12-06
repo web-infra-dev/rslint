@@ -40,7 +40,7 @@ function unreachableForOf() { for (const value of (() => { throw 1; })()) { cons
 	if err != nil {
 		t.Fatal(err)
 	}
-	file := compilerProgram.GetSourceFile(fileName)
+	file := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileName))
 	if file == nil {
 		t.Fatal("compiler compatibility fixture was not included")
 		return

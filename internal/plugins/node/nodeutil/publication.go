@@ -23,7 +23,7 @@ type PublicationCheck struct {
 // NewPublicationCheck returns nil when the source is unpublished, belongs to an
 // ignored private package, or has no usable package metadata.
 func NewPublicationCheck(ctx rule.RuleContext, options map[string]any) *PublicationCheck {
-	p, fileName := ctx.Program(), ctx.SourceFile.FileName()
+	p, fileName := ctx.Program(), ctx.SourceFile.FileName().AsString()
 	if p == nil || fileName == "<input>" {
 		return nil
 	}
@@ -50,7 +50,7 @@ func (check *PublicationCheck) relativePath(target string) (string, bool) {
 	if !IsAbsolutePath(target) {
 		target = filepath.Join(filepath.FromSlash(check.cwd), target)
 	}
-	relative := tspath.GetRelativePathFromDirectory(check.pkg.Directory(), tspath.NormalizePath(target), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: check.program.FS().UseCaseSensitiveFileNames()})
+	relative := tspath.GetRelativePathFromDirectory(check.pkg.Directory(), tspath.NormalizePath(target), check.program.FS().CaseSensitivity())
 	return check.converter.convert(relative)
 }
 

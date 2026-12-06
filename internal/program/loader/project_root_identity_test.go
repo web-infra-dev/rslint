@@ -153,7 +153,7 @@ type projectRootDirectoryAccessFS struct {
 	calls int
 }
 
-func (fsys *projectRootDirectoryAccessFS) GetAccessibleEntries(directoryPath string) vfs.Entries {
+func (fsys *projectRootDirectoryAccessFS) GetAccessibleEntries(directoryPath tspath.RootedDirectoryPath) vfs.Entries {
 	fsys.mu.Lock()
 	fsys.calls++
 	fsys.mu.Unlock()
@@ -265,8 +265,8 @@ type concurrentProjectRootIdentityFS struct {
 	release       chan struct{}
 }
 
-func (fsys *concurrentProjectRootIdentityFS) Realpath(filePath string) string {
-	filePath = tspath.NormalizePath(filePath)
+func (fsys *concurrentProjectRootIdentityFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
 	fsys.concurrencyMu.Lock()
 	fsys.active++
 	fsys.maxActive = max(fsys.maxActive, fsys.active)
@@ -280,7 +280,7 @@ func (fsys *concurrentProjectRootIdentityFS) Realpath(filePath string) string {
 	fsys.concurrencyMu.Lock()
 	fsys.active--
 	fsys.concurrencyMu.Unlock()
-	return "/physical/" + tspath.GetBaseFileName(filePath)
+	return tspath.RootedPathFromAbsolute("/physical/" + tspath.GetBaseFileName(normalized))
 }
 
 func TestProjectRootIdentityResolverUsesBoundedWorkerPool(t *testing.T) {

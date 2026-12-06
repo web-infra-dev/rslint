@@ -285,7 +285,8 @@ func isStrictAncestorAutoJSConfigPath(filePath string, cwd string, fsys vfs.FS) 
 	if filePath == "" || cwd == "" || fsys == nil {
 		return false
 	}
-	caseSensitive := fsys.UseCaseSensitiveFileNames()
+	cs := fsys.CaseSensitivity()
+	caseSensitive := cs.IsCaseSensitive()
 	baseName := tspath.GetBaseFileName(tspath.NormalizePath(filePath))
 	isAutoConfig := false
 	for _, configName := range discovery.AutoJSConfigFileNames {
@@ -300,7 +301,7 @@ func isStrictAncestorAutoJSConfigPath(filePath string, cwd string, fsys vfs.FS) 
 	directory := tspath.GetDirectoryPath(tspath.NormalizePath(filePath))
 	workspace := tspath.NormalizePath(cwd)
 	return !pathStringsEqual(directory, workspace, caseSensitive) &&
-		tspath.StartsWithDirectory(workspace, directory, caseSensitive)
+		tspath.StartsWithDirectory(workspace, directory, cs)
 }
 
 func pathStringsEqual(left string, right string, caseSensitive bool) bool {

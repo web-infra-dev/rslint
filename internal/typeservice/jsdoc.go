@@ -3,7 +3,6 @@ package typeservice
 import (
 	"cmp"
 	"iter"
-	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -231,7 +230,7 @@ type jsDocIndices struct {
 var jsDocIndicesKey = ast.NewSourceFileDataKey[*jsDocIndices]()
 
 func fileJSDocIndices(file *ast.SourceFile, table *encoder.NodeIndexTable) *jsDocIndices {
-	return ast.GetOrComputeSourceFileData(file, jsDocIndicesKey, func(*ast.SourceFile) *jsDocIndices {
+	return file.GetOrComputeData(jsDocIndicesKey, func(*ast.SourceFile) *jsDocIndices {
 		var indices jsDocIndices
 		// The encoder also visits a shared comment on generated aliases. Keep
 		// its handles only when the comment is visited on its actual parent.
@@ -390,7 +389,7 @@ func jsDocLocalScopes(location *ast.Node, resolveTemplateNames bool) iter.Seq2[*
 					bound = ast.GetReparsedNodeForNode(n)
 				}
 			}
-			if bound != nil && bound != n && len(bound.Locals()) > 0 && !yield(n, bound.Locals()) {
+			if bound != nil && bound != n && bound.Locals().Len() > 0 && !yield(n, bound.Locals()) {
 				return
 			}
 		}
@@ -416,10 +415,10 @@ func scopeAnchor(location *ast.Node) *ast.Node {
 
 func resolveName(c *checker.Checker, name string, location *ast.Node, meaning ast.SymbolFlags, excludeGlobals bool) *ast.Symbol {
 	for source, locals := range jsDocLocalScopes(location, meaning&ast.SymbolFlagsTypeParameter != 0) {
-		if local := locals[name]; visibleJSDocLocal(local, meaning) {
+		if local := locals.Get(name); visibleJSDocLocal(local, meaning) {
 			// Name resolution inside a parameter or return annotation sees
 			// type parameters. Value parameters are visible on the signature itself.
-			if source.Kind == ast.KindJSDocSignature && source != location && local.Flags&ast.SymbolFlagsVariable != 0 {
+			if source.Kind == ast.KindJSDocSignature && source != location && local.Flags()&ast.SymbolFlagsVariable != 0 {
 				continue
 			}
 			// Inside a written function, mapped or conditional type, let the
@@ -446,25 +445,25 @@ func symbolsInScope(c *checker.Checker, location *ast.Node, meaning ast.SymbolFl
 	symbols := c.GetSymbolsInScope(anchor, meaning)
 	var inner ast.SymbolTable
 	for _, locals := range jsDocLocalScopes(location, false) {
-		for name, sym := range locals {
-			if visibleJSDocLocal(sym, meaning) && inner[name] == nil {
+		for name, sym := range locals.All() {
+			if visibleJSDocLocal(sym, meaning) && inner.Get(name) == nil {
 				if inner == nil {
-					inner = make(ast.SymbolTable)
+					inner = ast.NewSymbolTable()
 				}
-				inner[name] = sym
+				inner.Set(name, sym)
 			}
 		}
 	}
-	if len(inner) > 0 {
-		symbols = slices.DeleteFunc(symbols, func(sym *ast.Symbol) bool { return inner[sym.Name] != nil })
-		symbols = slices.AppendSeq(symbols, maps.Values(inner))
+	if inner.Len() > 0 {
+		symbols = slices.DeleteFunc(symbols, func(sym *ast.Symbol) bool { return inner.Get(sym.Name()) != nil })
+		symbols = slices.AppendSeq(symbols, inner.Values())
 	}
 	slices.SortFunc(symbols, c.CompareSymbols)
 	return symbols
 }
 
 func visibleJSDocLocal(symbol *ast.Symbol, meaning ast.SymbolFlags) bool {
-	return symbol != nil && symbol.Name != ast.InternalSymbolNameThis && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0
+	return symbol != nil && symbol.Name() != ast.InternalSymbolNameThis && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0
 }
 
 func isSourceJSDocNode(source, node *ast.Node) bool {
@@ -544,7 +543,7 @@ func inheritedDeclarations[T ~[]E, E any](c *checker.Checker, declarations []*as
 			if ast.HasStaticModifier(declaration) && t.Symbol() != nil {
 				t = c.GetTypeOfSymbol(t.Symbol())
 			}
-			symbol := c.GetPropertyOfType(t, member.Name)
+			symbol := c.GetPropertyOfType(t, member.Name())
 			if symbol == nil || seen[symbol] {
 				continue
 			}
@@ -745,5 +744,5 @@ func linkTarget(c *checker.Checker, name *ast.Node) *DisplayPartTarget {
 	if end > start {
 		length = uint32(end - start)
 	}
-	return &DisplayPartTarget{File: file.FileName(), Start: uint32(start), Length: length}
+	return &DisplayPartTarget{File: file.FileName().AsString(), Start: uint32(start), Length: length}
 }

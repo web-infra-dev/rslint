@@ -99,8 +99,8 @@ func (a *exitAnalysis) safeExpressionStatement(node *ast.Node) bool {
 		return false
 	}
 	symbol := a.ctx.Refs.ResolveInFile(target)
-	return symbol != nil && symbol.ValueDeclaration != nil &&
-		symbol.ValueDeclaration.Kind == ast.KindParameter && parameterReadIsSafe(target, symbol.ValueDeclaration)
+	return symbol != nil && symbol.ValueDeclaration() != nil &&
+		symbol.ValueDeclaration().Kind == ast.KindParameter && parameterReadIsSafe(target, symbol.ValueDeclaration())
 }
 
 func (a *exitAnalysis) skipsOptionalChain(expression *ast.Node) bool {

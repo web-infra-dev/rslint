@@ -40,8 +40,10 @@ func resolveLocationPath(cwd, location string) string {
 
 func resolvePhysicalDirectory(cwd string) string {
 	if runtime.GOOS == "windows" {
-		if resolved := osvfs.FS().Realpath(filepath.ToSlash(cwd)); resolved != "" {
-			return filepath.FromSlash(resolved)
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(filepath.ToSlash(cwd)); ok {
+			if resolved := osvfs.FS().Realpath(rooted); resolved != "" {
+				return filepath.FromSlash(resolved.AsString())
+			}
 		}
 		return cwd
 	}
@@ -127,7 +129,7 @@ func relativeToBase(base, path string) string {
 		// file and directory spellings that the rule actually received.
 		return tspath.GetRelativePathFromDirectory(
 			cmp.Or(filepath.ToSlash(base[len(from):]), "/"), cmp.Or(path[len(to):], "/"),
-			tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true},
+			tspath.CaseSensitive,
 		)
 	}
 	relative, err := filepath.Rel(base, path)

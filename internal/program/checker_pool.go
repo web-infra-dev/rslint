@@ -233,7 +233,7 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 		}
 		groups[idx] = append(groups[idx], indexedFile{index: i, file: sf})
 	}
-	wg := core.NewWorkGroup(false)
+	wg := core.NewWorkGroup(0)
 	for _, group := range groups {
 		if len(group) == 0 {
 			continue
@@ -316,7 +316,7 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 		checkerCount = 1
 	}
 	slots := make([]*checkerSlot, checkerCount)
-	wg := core.NewWorkGroup(p.program.SingleThreaded() || checkerCount == 1)
+	wg := core.NewWorkGroup(core.WorkGroupConcurrency(p.program.SingleThreaded() || checkerCount == 1))
 	for i := range checkerCount {
 		slot := &checkerSlot{}
 		slot.unlock = func() {
@@ -341,32 +341,39 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 	if checkerCount > 1 && len(files) > 0 {
 		var isTarget func(*ast.SourceFile) bool
 		if len(p.targetPaths) > 0 {
-			cwd := p.program.Host().GetCurrentDirectory()
+			cwd := p.program.GetCurrentDirectory()
 			fsys := p.program.Host().FS()
-			caseSensitive := fsys == nil || fsys.UseCaseSensitiveFileNames()
+			caseSensitivity := tspath.CaseSensitive
+			if fsys != nil {
+				caseSensitivity = fsys.CaseSensitivity()
+			}
 			targetFiles := make(map[*ast.SourceFile]struct{}, len(p.targetPaths))
 			var unmatched []string
 			for _, rawPath := range p.targetPaths {
 				if rawPath == "" {
 					continue
 				}
-				normalized := tspath.GetNormalizedAbsolutePath(rawPath, cwd)
-				if sf := p.program.GetSourceFileByPath(tspath.ToPath(normalized, cwd, caseSensitive)); sf != nil {
+				rooted, ok := tryToRootedPath(rawPath, cwd)
+				if !ok {
+					unmatched = append(unmatched, tspath.GetNormalizedAbsolutePath(rawPath, cwd))
+					continue
+				}
+				if sf := p.program.GetSourceFileByPath(caseSensitivity.PathKey(rooted)); sf != nil {
 					targetFiles[sf] = struct{}{}
 				} else {
-					unmatched = append(unmatched, normalized)
+					unmatched = append(unmatched, rooted.AsString())
 				}
 			}
 			if len(unmatched) > 0 && fsys != nil {
 				sourceByCanonical := make(map[string]*ast.SourceFile, len(files))
 				for _, sf := range files {
-					cid := rootFileCanonicalPathID(sf.FileName(), fsys, caseSensitive)
+					cid := rootFileCanonicalPathID(sf.FileName().AsString(), fsys, caseSensitivity)
 					if existing := sourceByCanonical[cid]; existing == nil || sf.FileName() < existing.FileName() {
 						sourceByCanonical[cid] = sf
 					}
 				}
 				for _, normalized := range unmatched {
-					if sf := sourceByCanonical[rootFileCanonicalPathID(normalized, fsys, caseSensitive)]; sf != nil {
+					if sf := sourceByCanonical[rootFileCanonicalPathID(normalized, fsys, caseSensitivity)]; sf != nil {
 						targetFiles[sf] = struct{}{}
 					}
 				}

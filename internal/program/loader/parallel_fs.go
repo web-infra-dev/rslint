@@ -3,6 +3,7 @@ package loader
 import (
 	"sync"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -23,7 +24,7 @@ type parallelProgramFS struct {
 
 type realpathFlight struct {
 	ready     sync.WaitGroup
-	value     string
+	value     tspath.RootedPath
 	completed bool
 }
 
@@ -44,7 +45,7 @@ func (f *parallelProgramFS) ReadSourceBOM(path string) (bool, error) {
 	return utils.ReadSourceBOM(f.FS, path)
 }
 
-func (f *parallelProgramFS) Realpath(path string) string {
+func (f *parallelProgramFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	for {
 		if cached, ok := f.realpathCache.Load(path); ok {
 			if value, completed := completedRealpath(cached); completed {
@@ -77,8 +78,8 @@ func (f *parallelProgramFS) Realpath(path string) string {
 	}
 }
 
-func completedRealpath(value any) (string, bool) {
-	result, ok := value.(string)
+func completedRealpath(value any) (tspath.RootedPath, bool) {
+	result, ok := value.(tspath.RootedPath)
 	return result, ok
 }
 
@@ -90,7 +91,7 @@ func mustRealpathFlight(value any) *realpathFlight {
 	return flight
 }
 
-func (f *parallelProgramFS) queryAndPublishRealpath(path string, flight *realpathFlight) (value string) {
+func (f *parallelProgramFS) queryAndPublishRealpath(path tspath.RootedPath, flight *realpathFlight) (value tspath.RootedPath) {
 	completed := false
 	defer func() {
 		if !completed {

@@ -112,8 +112,8 @@ func (snapshot *PathSpaceSnapshot) base(directory string) (configTargetBase, boo
 
 func normalizeAuthoredBase(directory string) string {
 	directory = tspath.NormalizePath(directory)
-	if len(directory) > tspath.GetRootLength(directory) {
-		directory = tspath.RemoveTrailingDirectorySeparators(directory)
+	for len(directory) > tspath.GetRootLength(directory) && tspath.HasTrailingDirectorySeparator(directory) {
+		directory = tspath.RemoveTrailingDirectorySeparator(directory)
 	}
 	return directory
 }
@@ -212,7 +212,7 @@ func PathsEqual(left string, right string, useCaseSensitive bool) bool {
 	return tspath.ComparePaths(
 		left,
 		right,
-		tspath.ComparePathsOptions{UseCaseSensitiveFileNames: useCaseSensitive},
+		utils.CaseSensitivityFromBool(useCaseSensitive),
 	) == 0
 }
 

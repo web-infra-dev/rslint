@@ -141,10 +141,10 @@ func (checker *globalReferenceChecker) mayShadow(name string) bool {
 			if data == nil {
 				break
 			}
-			if utils.IsValueSymbolDeclaredInFile(data.Locals["NaN"], checker.sourceFile) {
+			if utils.IsValueSymbolDeclaredInFile(data.Locals.Get("NaN"), checker.sourceFile) {
 				checker.mayShadowNaN = true
 			}
-			if utils.IsValueSymbolDeclaredInFile(data.Locals["Number"], checker.sourceFile) {
+			if utils.IsValueSymbolDeclaredInFile(data.Locals.Get("Number"), checker.sourceFile) {
 				checker.mayShadowNum = true
 			}
 			container = data.NextContainer
@@ -274,7 +274,7 @@ var UseIsNaNRule = rule.Rule{
 					if clause.Kind != ast.KindCaseClause {
 						continue
 					}
-					caseClause := clause.AsCaseOrDefaultClause()
+					caseClause := clause.AsCaseClause()
 					if caseClause == nil || caseClause.Expression == nil {
 						continue
 					}

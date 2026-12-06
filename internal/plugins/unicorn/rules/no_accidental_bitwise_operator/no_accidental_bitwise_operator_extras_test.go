@@ -59,7 +59,7 @@ func TestNoAccidentalBitwiseOperatorExtras(t *testing.T) {
 
 func TestNoAccidentalBitwiseOperatorEditDemand(t *testing.T) {
 	const code = "ready && value | '';"
-	source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/case.js", Path: "/case.js"}, code, core.ScriptKindJS)
+	source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/case.js", PathKey: "/case.js"}, code, core.ScriptKindJS)
 	node := source.Statements.Nodes[0].Expression().AsBinaryExpression().Right
 	definition := no_accidental_bitwise_operator.NoAccidentalBitwiseOperatorRule
 	diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic)

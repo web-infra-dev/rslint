@@ -240,7 +240,7 @@ func hasTypeDeclarationInScope(node *ast.Node, name string) bool {
 				return true
 			}
 		case ast.KindCaseClause, ast.KindDefaultClause:
-			clause := current.AsCaseOrDefaultClause()
+			clause := current.CaseOrDefaultClauseData()
 			if clause != nil && clause.Statements != nil && statementsHaveTypeDeclaration(clause.Statements.Nodes, name) {
 				return true
 			}
@@ -248,7 +248,7 @@ func hasTypeDeclarationInScope(node *ast.Node, name string) bool {
 			caseBlock := current.AsCaseBlock()
 			if caseBlock != nil && caseBlock.Clauses != nil {
 				for _, clauseNode := range caseBlock.Clauses.Nodes {
-					clause := clauseNode.AsCaseOrDefaultClause()
+					clause := clauseNode.CaseOrDefaultClauseData()
 					if clause != nil && clause.Statements != nil &&
 						statementsHaveTypeDeclaration(clause.Statements.Nodes, name) {
 						return true

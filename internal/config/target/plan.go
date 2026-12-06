@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // Plan is the stable projection of one lint-target discovery pass. Files
@@ -100,7 +101,7 @@ func Resolve(request Request) (Plan, error) {
 			request.GitPolicy,
 		)
 	}
-	useCaseSensitive := request.FS == nil || request.FS.UseCaseSensitiveFileNames()
+	useCaseSensitive := utils.VFSCaseSensitive(request.FS)
 	if explicitFiles != nil {
 		for _, explicitFile := range explicitFiles.byPath {
 			if !explicitFile.evaluated {
@@ -151,19 +152,15 @@ func normalizeLintTarget(target File, defaultConfigDirectory string, fsys vfs.FS
 	target.Path = tspath.NormalizePath(target.Path)
 	if target.CanonicalPath == "" {
 		target.CanonicalPath = target.Path
-		if fsys != nil {
-			if realPath := fsys.Realpath(target.CanonicalPath); realPath != "" {
-				target.CanonicalPath = realPath
-			}
+		if realPath := utils.VFSRealpath(fsys, target.CanonicalPath); realPath != "" {
+			target.CanonicalPath = realPath
 		}
 	}
 	target.CanonicalPath = tspath.NormalizePath(target.CanonicalPath)
 	if target.CanonicalParentPath == "" {
 		target.CanonicalParentPath = tspath.GetDirectoryPath(target.Path)
-		if fsys != nil {
-			if realPath := fsys.Realpath(target.CanonicalParentPath); realPath != "" {
-				target.CanonicalParentPath = realPath
-			}
+		if realPath := utils.VFSRealpath(fsys, target.CanonicalParentPath); realPath != "" {
+			target.CanonicalParentPath = realPath
 		}
 	}
 	target.CanonicalParentPath = tspath.NormalizePath(target.CanonicalParentPath)

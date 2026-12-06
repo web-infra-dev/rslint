@@ -382,7 +382,7 @@ var ForbidPropTypesRule = rule.Rule{
 						continue
 					}
 					last := cb.Clauses.Nodes[len(cb.Clauses.Nodes)-1]
-					cc := last.AsCaseOrDefaultClause()
+					cc := last.CaseOrDefaultClauseData()
 					if cc == nil || cc.Statements == nil {
 						continue
 					}

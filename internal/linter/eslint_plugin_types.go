@@ -435,8 +435,8 @@ func QueryEslintPluginTypes(ctx context.Context, req EslintPluginTypeRequest) (r
 		}
 		if file != nil && req.MetadataOnly {
 			result.Source = &EslintPluginTypeSource{
-				FileName:        file.FileName(),
-				Path:            string(file.Path()),
+				FileName:        file.FileName().AsString(),
+				Path:            string(file.PathKey()),
 				LanguageVersion: typeservice.SourceLanguageVersion(file),
 			}
 		} else if file != nil {
@@ -445,8 +445,8 @@ func QueryEslintPluginTypes(ctx context.Context, req EslintPluginTypeRequest) (r
 				return nil, encErr
 			}
 			result.Source = &EslintPluginTypeSource{
-				FileName:        file.FileName(),
-				Path:            string(file.Path()),
+				FileName:        file.FileName().AsString(),
+				Path:            string(file.PathKey()),
 				LanguageVersion: typeservice.SourceLanguageVersion(file),
 				Tree:            tree,
 			}

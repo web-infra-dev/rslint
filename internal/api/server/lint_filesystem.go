@@ -20,9 +20,15 @@ type canonicalPathVFS struct {
 	canonicalPaths map[string]string
 }
 
-func (fs *canonicalPathVFS) Realpath(filePath string) string {
-	if canonicalPath := fs.canonicalPaths[rslintconfig.ExactPathID(filePath)]; canonicalPath != "" {
-		return canonicalPath
+func (fs *canonicalPathVFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	if canonicalPath := fs.canonicalPaths[rslintconfig.ExactPathID(filePath.AsString())]; canonicalPath != "" {
+		if rooted, ok := tspath.TryRootedPathFromNormalized(canonicalPath); ok {
+			return rooted
+		}
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(canonicalPath); ok {
+			return rooted
+		}
+		return tspath.RootedPath(canonicalPath)
 	}
 	return fs.FS.Realpath(filePath)
 }
@@ -74,27 +80,24 @@ func addEquivalentFileContentPathsWithIndex(
 		return cmp.Compare(a.path, b.path)
 	})
 
-	comparePathOptions := tspath.ComparePathsOptions{
-		CurrentDirectory:          currentDirectory,
-		UseCaseSensitiveFileNames: true,
-	}
+	_ = currentDirectory
 	mapDirectoryPath := func(fromDir string, toDir string, filePath string) string {
-		if fromDir == "" || toDir == "" || !tspath.ContainsPath(fromDir, filePath, comparePathOptions) {
+		if fromDir == "" || toDir == "" || !tspath.ContainsPath(fromDir, filePath, tspath.CaseSensitive) {
 			return ""
 		}
-		relativePath := tspath.GetRelativePathFromDirectory(fromDir, filePath, comparePathOptions)
+		relativePath := tspath.GetRelativePathFromDirectory(fromDir, filePath, tspath.CaseSensitive)
 		if relativePath == "" {
 			return ""
 		}
 		return tspath.ResolvePath(toDir, relativePath)
 	}
 
-	realConfigDirectory := fs.Realpath(configDirectory)
+	realConfigDirectory := utils.VFSRealpath(fs, configDirectory)
 	if realConfigDirectory != "" {
 		realConfigDirectory = tspath.NormalizePath(realConfigDirectory)
 	}
 	hasSymlinkedConfigDir := realConfigDirectory != "" &&
-		tspath.ComparePaths(configDirectory, realConfigDirectory, comparePathOptions) != 0
+		tspath.ComparePaths(configDirectory, realConfigDirectory, tspath.CaseSensitive) != 0
 	var directPaths map[string]struct{}
 	if hasSymlinkedConfigDir {
 		directPaths = make(map[string]struct{}, len(entries))
@@ -334,8 +337,8 @@ func (f *trackingOverlayVFS) recordReadKey(key string) {
 	f.mu.Unlock()
 }
 
-func (f *trackingOverlayVFS) ReadFile(path string) (string, bool) {
-	if key, src, ok := f.ResolveVirtualFile(path); ok {
+func (f *trackingOverlayVFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if key, src, ok := f.ResolveVirtualFile(path.AsString()); ok {
 		f.recordReadKey(key)
 		return strings.TrimPrefix(src, utils.BOM), true
 	}
@@ -511,11 +514,11 @@ func newScopedOverrideVFS(
 	// buffer. Leaf symlinks (e.g. alias.ts -> real.ts) never override the
 	// backing file's own entry.
 	if rawFS != nil {
-		useCaseSensitive := rawFS.UseCaseSensitiveFileNames()
+		useCaseSensitive := rawFS.CaseSensitivity().IsCaseSensitive()
 		var parentRealCache map[string]string
 		resolveParent := func(parentDir string) string {
 			if len(mismatches) <= 1 {
-				return rawFS.Realpath(parentDir)
+				return utils.VFSRealpath(rawFS, parentDir)
 			}
 			if parentRealCache == nil {
 				parentRealCache = make(map[string]string)
@@ -523,12 +526,12 @@ func newScopedOverrideVFS(
 			if cached, ok := parentRealCache[parentDir]; ok {
 				return cached
 			}
-			resolved := rawFS.Realpath(parentDir)
+			resolved := utils.VFSRealpath(rawFS, parentDir)
 			parentRealCache[parentDir] = resolved
 			return resolved
 		}
 		addParentAlias := func(sourcePath string, content string) {
-			realPath := rawFS.Realpath(sourcePath)
+			realPath := utils.VFSRealpath(rawFS, sourcePath)
 			if realPath == "" || realPath == sourcePath {
 				return
 			}
@@ -592,29 +595,33 @@ func (f *scopedOverrideVFS) resolveVirtual(path string) (string, string, bool, b
 	if key, src, fromOverride, ok := f.resolveDirectVirtual(path); ok {
 		return key, src, fromOverride, true
 	}
-	realPath := f.FS.Realpath(path)
+	rooted, ok := tspath.TryRootedPathFromAbsolute(path)
+	if !ok {
+		return "", "", false, false
+	}
+	realPath := f.FS.Realpath(rooted).AsString()
 	if realPath == "" || realPath == path {
 		return "", "", false, false
 	}
 	return f.resolveDirectVirtual(realPath)
 }
 
-func (f *scopedOverrideVFS) FileExists(path string) bool {
-	if _, _, _, ok := f.resolveVirtual(path); ok {
+func (f *scopedOverrideVFS) FileExists(path tspath.RootedFilePath) bool {
+	if _, _, _, ok := f.resolveVirtual(path.AsString()); ok {
 		return true
 	}
 	return f.FS.FileExists(path)
 }
 
-func (f *scopedOverrideVFS) ReadFile(path string) (string, bool) {
-	if key, src, fromOverride, ok := f.resolveVirtual(path); ok {
+func (f *scopedOverrideVFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if key, src, fromOverride, ok := f.resolveVirtual(path.AsString()); ok {
 		if !fromOverride && f.readTracker != nil {
 			f.readTracker.recordReadKey(key)
 		}
 		return strings.TrimPrefix(src, utils.BOM), true
 	}
 	if f.snapshotSession != nil {
-		return f.snapshotSession.ReadSnapshotFile(path)
+		return f.snapshotSession.ReadSnapshotFile(path.AsString())
 	}
 	return f.FS.ReadFile(path)
 }
@@ -626,29 +633,29 @@ func (f *scopedOverrideVFS) ReadSourceBOM(path string) (bool, error) {
 	return utils.ReadSourceBOM(f.FS, path)
 }
 
-func (f *scopedOverrideVFS) DirectoryExists(path string) bool {
+func (f *scopedOverrideVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 	if f.baseOverlay != nil {
 		return f.baseOverlay.DirectoryExists(path)
 	}
 	return f.FS.DirectoryExists(path)
 }
 
-func (f *scopedOverrideVFS) GetAccessibleEntries(path string) vfs.Entries {
+func (f *scopedOverrideVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
 	if f.baseOverlay != nil {
 		return f.baseOverlay.GetAccessibleEntries(path)
 	}
 	return f.FS.GetAccessibleEntries(path)
 }
 
-func (f *scopedOverrideVFS) Stat(path string) vfs.FileInfo {
-	if _, src, _, ok := f.resolveVirtual(path); ok {
-		return utils.NewVirtualFileInfo(path, src)
+func (f *scopedOverrideVFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	if _, src, _, ok := f.resolveVirtual(path.AsString()); ok {
+		return utils.NewVirtualFileInfo(path.AsString(), src)
 	}
 	return f.FS.Stat(path)
 }
 
-func (f *scopedOverrideVFS) Realpath(path string) string {
-	if _, _, _, ok := f.resolveDirectVirtual(path); ok {
+func (f *scopedOverrideVFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if _, _, _, ok := f.resolveDirectVirtual(path.AsString()); ok {
 		if realPath := f.FS.Realpath(path); realPath != "" {
 			return realPath
 		}
@@ -657,22 +664,22 @@ func (f *scopedOverrideVFS) Realpath(path string) string {
 	return f.FS.Realpath(path)
 }
 
-func (f *scopedOverrideVFS) WriteFile(path string, data string) error {
-	if _, _, _, ok := f.resolveVirtual(path); ok {
+func (f *scopedOverrideVFS) WriteFile(path tspath.RootedFilePath, data string) error {
+	if _, _, _, ok := f.resolveVirtual(path.AsString()); ok {
 		panic("not implemented: cannot write to overlay file system")
 	}
 	return f.FS.WriteFile(path, data)
 }
 
-func (f *scopedOverrideVFS) AppendFile(path string, data string) error {
-	if _, _, _, ok := f.resolveVirtual(path); ok {
+func (f *scopedOverrideVFS) AppendFile(path tspath.RootedFilePath, data string) error {
+	if _, _, _, ok := f.resolveVirtual(path.AsString()); ok {
 		panic("not implemented: cannot append to overlay file system")
 	}
 	return f.FS.AppendFile(path, data)
 }
 
-func (f *scopedOverrideVFS) Remove(path string) error {
-	if _, _, _, ok := f.resolveVirtual(path); ok {
+func (f *scopedOverrideVFS) Remove(path tspath.RootedPath) error {
+	if _, _, _, ok := f.resolveVirtual(path.AsString()); ok {
 		panic("not implemented: cannot remove from overlay file system")
 	}
 	return f.FS.Remove(path)
@@ -768,8 +775,8 @@ func (o *programOverlay) ensureDepsByCanonical(diskFS vfs.FS, sourceFS vfs.FS) {
 		}
 		canonID := rslintconfig.ExactPathID(canon)
 		addDep(canonID, key)
-		if !diskFS.UseCaseSensitiveFileNames() && sourceFS != nil {
-			if folded := sourceFS.Realpath(canon); folded != "" &&
+		if !diskFS.CaseSensitivity().IsCaseSensitive() && sourceFS != nil {
+			if folded := utils.VFSRealpath(sourceFS, canon); folded != "" &&
 				rslintconfig.PathsEqual(canon, folded, false) {
 				if foldedID := rslintconfig.ExactPathID(folded); foldedID != canonID {
 					addDep(foldedID, key)
@@ -853,8 +860,8 @@ func (o *programOverlay) applyOverrides(
 			if len(o.depsByCanonical) > 0 {
 				canonIDs := [2]string{targetCanonID, ""}
 				nCanon := 1
-				if !diskFS.UseCaseSensitiveFileNames() && sourceFS != nil {
-					if folded := sourceFS.Realpath(targetCanon); folded != "" &&
+				if !diskFS.CaseSensitivity().IsCaseSensitive() && sourceFS != nil {
+					if folded := utils.VFSRealpath(sourceFS, targetCanon); folded != "" &&
 						rslintconfig.PathsEqual(targetCanon, folded, false) {
 						if foldedID := rslintconfig.ExactPathID(folded); foldedID != canonIDs[0] {
 							canonIDs[1] = foldedID

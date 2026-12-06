@@ -824,7 +824,7 @@ func TestHandleLint_UnsavedTargetBasenameDoesNotRewriteUnrelatedSymlinkedImport(
 		t.Fatalf("MkdirAll node_modules: %v", err)
 	}
 	writeProgramTestFiles(t, root, map[string]string{
-		"tsconfig.json":             `{"compilerOptions":{"target":"ES2022","module":"CommonJS","moduleResolution":"Node","strict":true},"include":["**/*.ts"]}`,
+		"tsconfig.json":              `{"compilerOptions":{"target":"ES2022","module":"CommonJS","moduleResolution":"Node","strict":true},"include":["**/*.ts"]}`,
 		"workspace/pkg/package.json": `{"name":"test-pkg","types":"index.ts"}`,
 		"workspace/shared.ts":        "export declare const v: { flag: number };\n",
 		"node_modules/shared.ts":     "export declare const v: any;\n",
@@ -886,7 +886,7 @@ func TestHandleLint_UnsavedTargetBasenameDoesNotRewriteUnrelatedSymlinkedImport(
 }
 
 func TestHandleLint_CaseOnlyPathDifferenceSelectsCallerBuffer(t *testing.T) {
-	if utils.NewCachedDiskFS().UseCaseSensitiveFileNames() {
+	if utils.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Skip("requires a case-insensitive filesystem")
 	}
 
@@ -1461,7 +1461,7 @@ type realpathCounterVFS struct {
 	calls atomic.Int64
 }
 
-func (f *realpathCounterVFS) Realpath(path string) string {
+func (f *realpathCounterVFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	f.calls.Add(1)
 	return f.FS.Realpath(path)
 }
@@ -1915,7 +1915,7 @@ type readCounterVFS struct {
 	reads atomic.Int64
 }
 
-func (f *readCounterVFS) ReadFile(path string) (string, bool) {
+func (f *readCounterVFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	f.reads.Add(1)
 	return f.FS.ReadFile(path)
 }
@@ -2137,10 +2137,10 @@ func TestHandleLint_AutofixImportedSymlinkToRealBuffer(t *testing.T) {
 	}]`)
 
 	for _, tc := range []struct {
-		name           string
-		importSpec     string
-		realBuf        string
-		wantMainDiags  bool
+		name          string
+		importSpec    string
+		realBuf       string
+		wantMainDiags bool
 	}{
 		{
 			name:          "import_real_identical_buffers_clears_diagnostics",
@@ -2244,7 +2244,7 @@ func TestTrackingOverlayVFS_DiskReadsRecordNoKeys(t *testing.T) {
 	tracker := newTrackingOverlayVFS(overlayFS, baseFS)
 
 	// Disk misses must never record keys or allocate tracker.readKeys.
-	if got, ok := tracker.ReadFile(normDisk); !ok || got != "export const disk = 1;\n" {
+	if got, ok := tracker.ReadFile(tspath.RootedFilePathFromAbsolute(normDisk)); !ok || got != "export const disk = 1;\n" {
 		t.Fatalf("ReadFile(disk) = (%q, %v), want disk contents", got, ok)
 	}
 	if keys := tracker.snapshotReadKeys(); len(keys) != 0 {
@@ -2252,7 +2252,7 @@ func TestTrackingOverlayVFS_DiskReadsRecordNoKeys(t *testing.T) {
 	}
 
 	// Reading through a symlink resolves and records the backing virtual key.
-	if got, ok := tracker.ReadFile(normLink); !ok || got != "export let v = 1;\n" {
+	if got, ok := tracker.ReadFile(tspath.RootedFilePathFromAbsolute(normLink)); !ok || got != "export let v = 1;\n" {
 		t.Fatalf("ReadFile(link) = (%q, %v), want virtual real.ts contents", got, ok)
 	}
 	if keys := tracker.snapshotReadKeys(); len(keys) != 1 || keys[0] != normReal {
@@ -2489,11 +2489,14 @@ type windowsDriveTestFS struct {
 	realPaths map[string]string
 }
 
-func (f *windowsDriveTestFS) UseCaseSensitiveFileNames() bool { return false }
+func (f *windowsDriveTestFS) CaseSensitivity() tspath.CaseSensitivity { return tspath.CaseInsensitive }
 
-func (f *windowsDriveTestFS) Realpath(path string) string {
-	if targetPath, ok := f.realPaths[rslintconfig.ExactPathID(path)]; ok {
-		return targetPath
+func (f *windowsDriveTestFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if targetPath, ok := f.realPaths[rslintconfig.ExactPathID(path.AsString())]; ok {
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(targetPath); ok {
+			return rooted
+		}
+		return tspath.RootedPath(targetPath)
 	}
 	return path
 }
@@ -2551,8 +2554,8 @@ func TestFindMismatchedTargetBindings_WindowsUppercaseDriveLetter(t *testing.T) 
 					},
 				},
 				Rules: rslintconfig.Rules{
-					"no-var":                                  "error",
-					"no-debugger":                             "error",
+					"no-var":      "error",
+					"no-debugger": "error",
 					"@typescript-eslint/no-floating-promises": "error",
 				},
 			}}
@@ -2742,12 +2745,12 @@ func TestHandleLint_UnrelatedConflictingBuffersKeepIndependentProjectLoads(t *te
 	// A case-variant extra buffer at p1/INDEX.ts (when p1/tsconfig lists exact
 	// p1/index.ts) must also preserve 4 independent 1-project loads.
 	caseVariantSame := map[string]string{
-		selectedFiles[0].Path:                    "Promise.resolve(1);\n",
-		filepath.Join(root, "p1", "INDEX.ts"):    "Promise.resolve(1);\n",
+		selectedFiles[0].Path:                 "Promise.resolve(1);\n",
+		filepath.Join(root, "p1", "INDEX.ts"): "Promise.resolve(1);\n",
 	}
 	caseVariantDifferent := map[string]string{
-		selectedFiles[0].Path:                    "Promise.resolve(1);\n",
-		filepath.Join(root, "p1", "INDEX.ts"):    "export const other = 1;\n",
+		selectedFiles[0].Path:                 "Promise.resolve(1);\n",
+		filepath.Join(root, "p1", "INDEX.ts"): "export const other = 1;\n",
 	}
 
 	config := json.RawMessage(fmt.Sprintf(`[{
@@ -2814,7 +2817,7 @@ func TestHandleLint_UnrelatedConflictingBuffersKeepIndependentProjectLoads(t *te
 }
 
 func TestHandleLint_AutofixDirectoryAliasAndCaseOverlapSelectsTargetBuffer(t *testing.T) {
-	if utils.NewCachedDiskFS().UseCaseSensitiveFileNames() {
+	if utils.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Skip("requires a case-insensitive filesystem")
 	}
 
@@ -2908,7 +2911,7 @@ func TestHandleLint_AutofixDirectoryAliasAndCaseOverlapSelectsTargetBuffer(t *te
 }
 
 func TestHandleLint_LibraryCaseAliasReconciliationDoesNotAffectConsumerProject(t *testing.T) {
-	if utils.NewCachedDiskFS().UseCaseSensitiveFileNames() {
+	if utils.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Skip("requires a case-insensitive filesystem")
 	}
 
@@ -2945,7 +2948,7 @@ func TestHandleLint_LibraryCaseAliasReconciliationDoesNotAffectConsumerProject(t
 		}]`)
 
 		fileContents := map[string]string{
-			filepath.Join(pDir, "entry.ts"):                 "export declare function read(): void;\n",
+			filepath.Join(pDir, "entry.ts"):                  "export declare function read(): void;\n",
 			filepath.Join(nodeModulesDir, "dep", "Entry.ts"): "export declare function read(): Promise<void>;\n",
 		}
 
@@ -3028,7 +3031,7 @@ func TestHandleLint_LibraryCaseAliasReconciliationDoesNotAffectConsumerProject(t
 		} {
 			t.Run(libBuf.name, func(t *testing.T) {
 				fileContents := map[string]string{
-					filepath.Join(pDir, "entry.ts"):                 libBuf.content,
+					filepath.Join(pDir, "entry.ts"):                  libBuf.content,
 					filepath.Join(nodeModulesDir, "dep", "Entry.ts"): "export declare function read(): string | null;\n",
 				}
 				response, err := (&Handler{}).HandleLintWithContext(context.Background(), api.LintRequest{
@@ -3163,7 +3166,7 @@ func BenchmarkScopedOverrideVFS_FourProjectsLargeOverlay(b *testing.B) {
 	for range b.N {
 		for i := range 4 {
 			fs := newScopedOverrideVFS(diskFS, baseFS, nil, nil, corrections[i], nil)
-			if _, ok := fs.ReadFile(fmt.Sprintf("%s/file_%05d.ts", root, i)); !ok {
+			if _, ok := fs.ReadFile(tspath.RootedFilePathFromAbsolute(fmt.Sprintf("%s/file_%05d.ts", root, i))); !ok {
 				b.Fatal("expected overridden file")
 			}
 		}
@@ -3321,7 +3324,7 @@ func TestHandleLint_ReconciledSymlinkImportPreservesTypeAndExplicitControl(t *te
 		}
 	})
 
-	if !utils.NewCachedDiskFS().UseCaseSensitiveFileNames() {
+	if !utils.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Run("patterns_case_variant_and_dir_symlink_unbuffered_third", func(t *testing.T) {
 			root := t.TempDir()
 			if resolved, err := filepath.EvalSymlinks(root); err == nil {
@@ -3602,8 +3605,8 @@ func (f *countingProbeVFS) matchesModuleProbe(path string) (matched bool, absent
 	return true, !strings.HasSuffix(rest, ".js")
 }
 
-func (f *countingProbeVFS) Realpath(path string) string {
-	if matched, absent := f.matchesModuleProbe(path); matched {
+func (f *countingProbeVFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if matched, absent := f.matchesModuleProbe(path.AsString()); matched {
 		f.realpath.Add(1)
 		if absent {
 			f.absentRealpath.Add(1)
@@ -3612,8 +3615,8 @@ func (f *countingProbeVFS) Realpath(path string) string {
 	return f.FS.Realpath(path)
 }
 
-func (f *countingProbeVFS) FileExists(path string) bool {
-	if matched, _ := f.matchesModuleProbe(path); matched {
+func (f *countingProbeVFS) FileExists(path tspath.RootedFilePath) bool {
+	if matched, _ := f.matchesModuleProbe(path.AsString()); matched {
 		f.fileExists.Add(1)
 	}
 	return f.FS.FileExists(path)
@@ -3764,8 +3767,8 @@ type parentCountingVFS struct {
 	parentCalls  int
 }
 
-func (f *parentCountingVFS) Realpath(path string) string {
-	if tspath.NormalizePath(path) == f.targetParent {
+func (f *parentCountingVFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if tspath.NormalizePath(path.AsString()) == f.targetParent {
 		f.parentCalls++
 	}
 	return f.FS.Realpath(path)
@@ -3812,13 +3815,14 @@ func TestScopedOverrideVFS_StatAllocationsAndBatchParentRealpath(t *testing.T) {
 	}
 
 	probePath := tspath.ResolvePath(normWork, "f00.ts")
-	info := scoped.Stat(probePath)
+	rootedProbe := tspath.RootedPathFromNormalized(probePath)
+	info := scoped.Stat(rootedProbe)
 	wantSize := int64(len("export const overridden = 12345;\n"))
 	if info == nil || info.Size() != wantSize {
 		t.Fatalf("Stat(%s) = %+v, want size %d", probePath, info, wantSize)
 	}
 	allocs := testing.AllocsPerRun(100, func() {
-		if got := scoped.Stat(probePath); got == nil || got.Size() != wantSize {
+		if got := scoped.Stat(rootedProbe); got == nil || got.Size() != wantSize {
 			t.Fatalf("Stat(%s) = %+v, want size %d", probePath, got, wantSize)
 		}
 	})
@@ -3828,7 +3832,7 @@ func TestScopedOverrideVFS_StatAllocationsAndBatchParentRealpath(t *testing.T) {
 }
 
 func TestHandleLint_ReconciledExactMatchDoesNotCrossDistinctUnicodeFiles(t *testing.T) {
-	if utils.NewCachedDiskFS().UseCaseSensitiveFileNames() {
+	if utils.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Skip("case-insensitive volume required")
 	}
 	promiseDecl := "export declare function read(): Promise<void>;\n"

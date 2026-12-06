@@ -165,8 +165,12 @@ type ruleTesterHost struct {
 	base    compiler.CompilerHost
 }
 
+func (h *ruleTesterHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
+	return utils.HostCurrentDirectory(h.CompilerHost)
+}
+
 func (h *ruleTesterHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
-	if h.base != nil && h.overlay != nil && !h.overlay.HasVirtualFile(opts.FileName) {
+	if h.base != nil && h.overlay != nil && !h.overlay.HasVirtualFile(opts.FileName.AsString()) {
 		return h.base.GetSourceFile(opts)
 	}
 	return h.CompilerHost.GetSourceFile(opts)
@@ -217,8 +221,9 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 		program, err := utils.CreateProgram(true, fs, root.Dir, tsconfigPath, host)
 		assert.NilError(t, err, "couldn't create program. code: "+code)
 
-		sourceFile := program.GetSourceFile(fileName)
-		allowedFiles := []string{sourceFile.FileName()}
+		resolvedFileName, _ := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(root.Dir, fileName))
+		sourceFile := program.GetSourceFile(resolvedFileName)
+		allowedFiles := []string{sourceFile.FileName().AsString()}
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
 		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 			Programs:         programs,

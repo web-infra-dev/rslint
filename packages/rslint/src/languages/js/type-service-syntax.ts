@@ -803,9 +803,10 @@ export class GenerationSyntaxViews {
       source && ref.index < source.nodes.length
         ? source.getOrCreateNodeAtIndex(ref.index)
         : undefined;
-    if (op === 'constantValue') return node?.kind === SyntaxKind.EnumMember;
+    if (!node) return false;
+    if (op === 'constantValue') return node.kind === SyntaxKind.EnumMember;
     return (
-      node?.kind === SyntaxKind.Identifier &&
+      node.kind === SyntaxKind.Identifier &&
       node.parent?.kind === SyntaxKind.VariableDeclaration &&
       getProp(node.parent, 'name') === node
     );

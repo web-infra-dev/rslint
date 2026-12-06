@@ -24,7 +24,7 @@ func TestBuildWithOriginsAndProjectOriginsParity(t *testing.T) {
 	`
 	file := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test/origins.ts",
-		Path:     tspath.Path("/test/origins.ts"),
+		PathKey:  tspath.PathKey("/test/origins.ts"),
 	}, sourceText, core.ScriptKindTS)
 	table := encoder.GetNodeIndexTable(file)
 	opts := estree.Options{SourceType: "module"}
@@ -123,8 +123,8 @@ module.exports = { identity };
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			file := parser.ParseSourceFile(ast.SourceFileParseOptions{
-				FileName: tc.fileName,
-				Path:     tspath.Path(tc.fileName),
+				FileName: tspath.RootedFilePath(tc.fileName),
+				PathKey:  tspath.PathKey(tc.fileName),
 			}, tc.sourceText, tc.scriptKind)
 			table := encoder.GetNodeIndexTable(file)
 			tsOpts := estree.Options{SourceType: tc.sourceType, TSESTree: true}

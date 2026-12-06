@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
+	"github.com/microsoft/TypeScript/tsc/shim/nativepath"
 	"github.com/microsoft/TypeScript/tsc/shim/project"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -47,30 +48,35 @@ func (fs *lintTrackingFS) drain() lintProgramLookups {
 	tracker := fs.FS
 	failedLookups := fs.failedLookups
 	fs.reset()
+	rawSeen := tracker.SeenFiles.ToSlice()
+	seenFiles := make([]string, len(rawSeen))
+	for i, path := range rawSeen {
+		seenFiles[i] = path.AsString()
+	}
 	return lintProgramLookups{
-		seenFiles:     tracker.SeenFiles.ToSlice(),
+		seenFiles:     seenFiles,
 		failedLookups: failedLookups.ToSlice(),
 	}
 }
 
-func (fs *lintTrackingFS) ReadFile(path string) (string, bool) {
+func (fs *lintTrackingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	content, ok := fs.FS.ReadFile(path)
 	if !ok {
-		fs.failedLookups.Add(path)
+		fs.failedLookups.Add(path.AsString())
 	}
 	return content, ok
 }
 
 // Source metadata must come from the same editor layer as ReadFile.
 func (fs *lintTrackingFS) ReadSourceBOM(path string) (bool, error) {
-	fs.SeenFiles.Add(path)
+	fs.SeenFiles.Add(lspToRootedPath(path))
 	return utils.ReadSourceBOM(fs.Inner, path)
 }
 
-func (fs *lintTrackingFS) FileExists(path string) bool {
+func (fs *lintTrackingFS) FileExists(path tspath.RootedFilePath) bool {
 	exists := fs.FS.FileExists(path)
 	if !exists {
-		fs.failedLookups.Add(path)
+		fs.failedLookups.Add(path.AsString())
 	}
 	return exists
 }
@@ -79,6 +85,10 @@ const lintProgramDirectoryWatchName = "__rslint_watch__"
 
 func lintProgramDirectoryWatchInput(path string) string {
 	return tspath.CombinePaths(path, lintProgramDirectoryWatchName)
+}
+
+func lintProgramDirectoryWatchRootedPath(path string) tspath.RootedPath {
+	return lspToRootedPath(lintProgramDirectoryWatchInput(path))
 }
 
 // containsPath includes failed file probes and directory enumeration. Opening an
@@ -102,60 +112,48 @@ func (lookups lintProgramLookups) containsPath(fileName string, fs vfs.FS) bool 
 	return false
 }
 
-func (fs *lintTrackingFS) DirectoryExists(path string) bool {
+func (fs *lintTrackingFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 	exists := fs.Inner.DirectoryExists(path)
 	if !exists {
-		fs.failedLookups.Add(path)
-		fs.SeenFiles.Add(lintProgramDirectoryWatchInput(path))
+		fs.failedLookups.Add(path.AsString())
+		fs.SeenFiles.Add(lintProgramDirectoryWatchRootedPath(path.AsString()))
 	}
 	return exists
 }
 
-func (fs *lintTrackingFS) GetAccessibleEntries(path string) vfs.Entries {
-	fs.SeenFiles.Add(lintProgramDirectoryWatchInput(path))
+func (fs *lintTrackingFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	fs.SeenFiles.Add(lintProgramDirectoryWatchRootedPath(path.AsString()))
 	return fs.Inner.GetAccessibleEntries(path)
 }
 
-func (fs *lintTrackingFS) Stat(path string) vfs.FileInfo {
+func isDiskPathRoot(path string) bool {
+	rootLength := tspath.GetEncodedRootLength(path)
+	return rootLength > 0 && rootLength == len(path)
+}
+
+func (fs *lintTrackingFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	info := fs.Inner.Stat(path)
 	if info != nil && info.IsDir() {
-		if !tspath.IsDiskPathRoot(path) {
-			fs.SeenFiles.Add(lintProgramDirectoryWatchInput(path))
+		if !isDiskPathRoot(path.AsString()) {
+			fs.SeenFiles.Add(lintProgramDirectoryWatchRootedPath(path.AsString()))
 		}
 	} else {
 		fs.SeenFiles.Add(path)
 		if info == nil {
-			fs.failedLookups.Add(path)
+			fs.failedLookups.Add(path.AsString())
 		}
 	}
 	return info
 }
 
-func (fs *lintTrackingFS) WalkDir(root string, walkFn vfs.WalkDirFunc) error {
-	fs.SeenFiles.Add(lintProgramDirectoryWatchInput(root))
-	fs.DirectoryExists(root)
-	return fs.Inner.WalkDir(root, func(
-		path string,
-		entry vfs.DirEntry,
-		err error,
-	) error {
-		if err == nil && entry != nil && entry.IsDir() {
-			fs.SeenFiles.Add(lintProgramDirectoryWatchInput(path))
-		} else {
-			fs.SeenFiles.Add(path)
-		}
-		return walkFn(path, entry, err)
-	})
-}
-
-func (fs *lintTrackingFS) Realpath(path string) string {
+func (fs *lintTrackingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	realPath := fs.Inner.Realpath(path)
-	if fs.Inner.DirectoryExists(path) {
-		if !tspath.IsDiskPathRoot(path) {
-			fs.SeenFiles.Add(lintProgramDirectoryWatchInput(path))
+	if fs.Inner.DirectoryExists(tspath.RootedDirectoryPathFromPath(path)) {
+		if !isDiskPathRoot(path.AsString()) {
+			fs.SeenFiles.Add(lintProgramDirectoryWatchRootedPath(path.AsString()))
 		}
-		if realPath != "" && !tspath.IsDiskPathRoot(realPath) {
-			fs.SeenFiles.Add(lintProgramDirectoryWatchInput(realPath))
+		if realPath != "" && !isDiskPathRoot(realPath.AsString()) {
+			fs.SeenFiles.Add(lintProgramDirectoryWatchRootedPath(realPath.AsString()))
 		}
 	} else {
 		fs.SeenFiles.Add(path)
@@ -223,30 +221,42 @@ func (c *lintProgramCoverage) ensure(
 	if len(seenFiles) == 0 {
 		return false, true, nil
 	}
+	if nativepath.IsNetworkPath(currentDirectory) {
+		return false, false, nil
+	}
 
-	inputs := &collections.SyncSet[tspath.Path]{}
-	caseSensitive := c.server.fs.UseCaseSensitiveFileNames()
-	currentDirectoryPath := tspath.ToPath(
-		currentDirectory,
-		currentDirectory,
-		caseSensitive,
-	)
+	inputs := &collections.SyncMap[tspath.PathKey, tspath.RootedFilePath]{}
+	cs := c.server.fs.CaseSensitivity()
+	currentDirectoryPath := utils.PathKey(currentDirectory, currentDirectory, cs)
 	watchKind := lsproto.WatchKindCreate |
 		lsproto.WatchKindChange |
 		lsproto.WatchKindDelete
 	exactWatchers := make([]*lsproto.FileSystemWatcher, 0)
 	for _, fileName := range seenFiles {
-		path := tspath.ToPath(fileName, currentDirectory, caseSensitive)
-		if tspath.IsDiskPathRoot(string(path)) {
+		resolvedName := tspath.NormalizePath(fileName)
+		if currentDirectory != "" && !tspath.IsRootedDiskPath(resolvedName) {
+			if _, ok := tspath.TryRootedFilePathFromNormalized(resolvedName); !ok {
+				resolvedName = tspath.ResolvePath(currentDirectory, fileName)
+			}
+		}
+		if nativepath.IsNetworkPath(resolvedName) {
+			return false, false, nil
+		}
+		rootedFile, ok := lspTryRootedFilePath(resolvedName)
+		if !ok {
+			continue
+		}
+		path := cs.PathKey(rootedFile.AsPath())
+		if isDiskPathRoot(path.AsString()) {
 			continue
 		}
 		// Module detection probes package.json through every ancestor. Keep
 		// those probes exact so an ancestor at the volume root does not force a
 		// recursive root watcher.
-		if tspath.GetBaseFileName(string(path)) == "package.json" &&
-			path.GetDirectoryPath().ContainsPath(currentDirectoryPath) {
+		if path.BaseName() == "package.json" &&
+			path.Parent().ContainsPath(currentDirectoryPath) {
 			watcher := fileSystemWatcher(
-				string(path.GetDirectoryPath()),
+				rootedFile.Directory().AsString(),
 				"package.json",
 				c.relativePatternSupport,
 			)
@@ -254,14 +264,20 @@ func (c *lintProgramCoverage) ensure(
 			exactWatchers = append(exactWatchers, watcher)
 			continue
 		}
-		inputs.Add(path)
+		inputs.Store(path, rootedFile)
 	}
 
+	toRootedDir := func(dir string) tspath.RootedDirectoryPath {
+		if dir == "" {
+			return ""
+		}
+		return tspath.RootedDirectoryPathFromPath(lspToRootedPath(dir))
+	}
 	mapPatterns := project.CreateResolutionLookupGlobMapper(
-		c.server.cwd,
-		c.server.defaultLibraryPath,
-		currentDirectory,
-		caseSensitive,
+		toRootedDir(c.server.cwd),
+		toRootedDir(c.server.defaultLibraryPath),
+		toRootedDir(currentDirectory),
+		cs,
 	)
 	watchers := project.NewWatchedFiles(
 		"rslint standalone programs",

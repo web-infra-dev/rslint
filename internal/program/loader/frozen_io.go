@@ -24,7 +24,7 @@ func WithFrozenIO(baseFS vfs.FS, pathSpaces *config.PathSpaceSnapshot, files []t
 		return nil, errors.New("program loader: frozen IO requires a filesystem")
 	}
 	directories := pathSpaces.DirectoryIdentities()
-	caseSensitive := baseFS.UseCaseSensitiveFileNames()
+	caseSensitive := baseFS.CaseSensitivity().IsCaseSensitive()
 
 	if canUseIdentityFastPath(caseSensitive, directories, files) {
 		view := &frozenIdentityFS{
@@ -109,7 +109,7 @@ func WithFrozenIO(baseFS vfs.FS, pathSpaces *config.PathSpaceSnapshot, files []t
 	}
 	if !caseSensitive {
 		view.keyPrefix = frozenKeyPrefix(view.files, view.parents)
-		view.foldedKeyPrefix = tspath.GetCanonicalFileName(view.keyPrefix, false)
+		view.foldedKeyPrefix = tspath.CaseInsensitive.Canonicalize(view.keyPrefix)
 		view.foldedFiles = foldedFrozenPaths(view.files, view.keyPrefix)
 		view.foldedParents = foldedFrozenPaths(view.parents, view.keyPrefix)
 	}
@@ -200,6 +200,19 @@ func (f *frozenIdentityFS) hasFrozenIdentityDirAncestor(dir string) bool {
 	return false
 }
 
+func toRootedPath(raw string) tspath.RootedPath {
+	if rooted, ok := tspath.TryRootedPathFromNormalized(raw); ok {
+		return rooted
+	}
+	if tspath.HasTrailingDirectorySeparator(raw) && len(raw) > tspath.GetRootLength(raw) {
+		return tspath.RootedPath(raw)
+	}
+	if rooted, ok := tspath.TryRootedPathFromAbsolute(raw); ok {
+		return rooted
+	}
+	return tspath.RootedPath(raw)
+}
+
 func (f *frozenIdentityFS) ioPath(path string) string {
 	normalized := tspath.NormalizePath(path)
 	if tspath.HasTrailingDirectorySeparator(normalized) && len(normalized) > tspath.GetRootLength(normalized) {
@@ -211,29 +224,59 @@ func (f *frozenIdentityFS) ioPath(path string) string {
 	return normalized
 }
 
-func (f *frozenIdentityFS) FileExists(path string) bool { return f.FS.FileExists(f.ioPath(path)) }
+func (f *frozenIdentityFS) ioFilePath(path tspath.RootedFilePath) tspath.RootedFilePath {
+	physical := f.ioPath(path.AsString())
+	if physical == path.AsString() {
+		return path
+	}
+	return tspath.RootedFilePathFromPath(toRootedPath(physical))
+}
 
-func (f *frozenIdentityFS) ReadFile(path string) (string, bool) { return f.FS.ReadFile(f.ioPath(path)) }
+func (f *frozenIdentityFS) ioDirPath(path tspath.RootedDirectoryPath) tspath.RootedDirectoryPath {
+	physical := f.ioPath(path.AsString())
+	if physical == path.AsString() {
+		return path
+	}
+	return tspath.RootedDirectoryPathFromPath(toRootedPath(physical))
+}
+
+func (f *frozenIdentityFS) ioRootedPath(path tspath.RootedPath) tspath.RootedPath {
+	physical := f.ioPath(path.AsString())
+	if physical == path.AsString() {
+		return path
+	}
+	return toRootedPath(physical)
+}
+
+func (f *frozenIdentityFS) FileExists(path tspath.RootedFilePath) bool {
+	return f.FS.FileExists(f.ioFilePath(path))
+}
+
+func (f *frozenIdentityFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	return f.FS.ReadFile(f.ioFilePath(path))
+}
 
 func (f *frozenIdentityFS) ReadSourceBOM(path string) (bool, error) {
 	return utils.ReadSourceBOM(f.FS, f.ioPath(path))
 }
 
-func (f *frozenIdentityFS) DirectoryExists(path string) bool {
-	return f.FS.DirectoryExists(f.ioPath(path))
+func (f *frozenIdentityFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	return f.FS.DirectoryExists(f.ioDirPath(path))
 }
 
-func (f *frozenIdentityFS) GetAccessibleEntries(path string) vfs.Entries {
-	return f.FS.GetAccessibleEntries(f.ioPath(path))
+func (f *frozenIdentityFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	return f.FS.GetAccessibleEntries(f.ioDirPath(path))
 }
 
-func (f *frozenIdentityFS) Stat(path string) vfs.FileInfo { return f.FS.Stat(f.ioPath(path)) }
+func (f *frozenIdentityFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	return f.FS.Stat(f.ioRootedPath(path))
+}
 
-func (f *frozenIdentityFS) Realpath(path string) string {
-	normalized := tspath.NormalizePath(path)
+func (f *frozenIdentityFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(path.AsString())
 	if len(f.files) > 0 {
 		if _, ok := f.files[normalized]; ok {
-			return normalized
+			return toRootedPath(normalized)
 		}
 	}
 	if tspath.HasTrailingDirectorySeparator(normalized) && len(normalized) > tspath.GetRootLength(normalized) {
@@ -242,33 +285,26 @@ func (f *frozenIdentityFS) Realpath(path string) string {
 			normalized = trimmed
 		}
 	}
-	return f.FS.Realpath(normalized)
-}
-
-func (f *frozenIdentityFS) WriteFile(path string, data string) error {
-	return f.FS.WriteFile(f.ioPath(path), data)
-}
-
-func (f *frozenIdentityFS) AppendFile(path string, data string) error {
-	return f.FS.AppendFile(f.ioPath(path), data)
-}
-
-func (f *frozenIdentityFS) Remove(path string) error { return f.FS.Remove(f.ioPath(path)) }
-
-func (f *frozenIdentityFS) Chtimes(path string, atime time.Time, mtime time.Time) error {
-	return f.FS.Chtimes(f.ioPath(path), atime, mtime)
-}
-
-func (f *frozenIdentityFS) WalkDir(root string, walkFn vfs.WalkDirFunc) error {
-	root = tspath.NormalizePath(root)
-	physicalRoot := f.ioPath(root)
-	if physicalRoot == root {
-		return f.FS.WalkDir(root, walkFn)
+	if normalized == path.AsString() {
+		return f.FS.Realpath(path)
 	}
-	return f.FS.WalkDir(physicalRoot, func(path string, entry vfs.DirEntry, err error) error {
-		relative := tspath.GetRelativePathFromDirectory(physicalRoot, tspath.NormalizePath(path), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
-		return walkFn(resolveRelativeChild(root, relative), entry, err)
-	})
+	return f.FS.Realpath(toRootedPath(normalized))
+}
+
+func (f *frozenIdentityFS) WriteFile(path tspath.RootedFilePath, data string) error {
+	return f.FS.WriteFile(f.ioFilePath(path), data)
+}
+
+func (f *frozenIdentityFS) AppendFile(path tspath.RootedFilePath, data string) error {
+	return f.FS.AppendFile(f.ioFilePath(path), data)
+}
+
+func (f *frozenIdentityFS) Remove(path tspath.RootedPath) error {
+	return f.FS.Remove(f.ioRootedPath(path))
+}
+
+func (f *frozenIdentityFS) Chtimes(path tspath.RootedPath, atime time.Time, mtime time.Time) error {
+	return f.FS.Chtimes(f.ioRootedPath(path), atime, mtime)
 }
 
 // frozenFileSystem projects immutable planning identities. Only path projection
@@ -341,7 +377,7 @@ func foldedFrozenPaths(paths map[string]string, prefix string) map[string]string
 	}
 	folded := make(map[string]string, len(paths))
 	for path, physical := range paths {
-		id := tspath.GetCanonicalFileName(strings.TrimPrefix(path, prefix), false)
+		id := tspath.CaseInsensitive.Canonicalize(strings.TrimPrefix(path, prefix))
 		if existing, ok := folded[id]; !ok {
 			folded[id] = physical
 		} else if config.ExactPathID(existing) != config.ExactPathID(physical) {
@@ -353,11 +389,11 @@ func foldedFrozenPaths(paths map[string]string, prefix string) map[string]string
 
 func (f *frozenFileSystem) foldedKey(path string) string {
 	if suffix, ok := strings.CutPrefix(path, f.keyPrefix); ok {
-		return tspath.GetCanonicalFileName(suffix, false)
+		return tspath.CaseInsensitive.Canonicalize(suffix)
 	}
 	// Fold before removing a differently-cased prefix: Unicode folding can
 	// change byte lengths, including inside the prefix itself.
-	folded := tspath.GetCanonicalFileName(path, false)
+	folded := tspath.CaseInsensitive.Canonicalize(path)
 	if suffix, ok := strings.CutPrefix(folded, f.foldedKeyPrefix); ok {
 		return suffix
 	}
@@ -510,7 +546,7 @@ func (f *frozenFileSystem) projectAncestors(path string, diskPath bool, id strin
 				}
 				return path
 			}
-			relative := tspath.GetRelativePathFromDirectory(directory, path, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
+			relative := tspath.GetRelativePathFromDirectory(directory, path, tspath.CaseSensitive)
 			return resolveRelativeChild(physical, relative)
 		}
 		parent := tspath.GetDirectoryPath(directory)
@@ -543,54 +579,77 @@ func (f *frozenFileSystem) projectAncestors(path string, diskPath bool, id strin
 	return path
 }
 
-func (f *frozenFileSystem) FileExists(path string) bool { return f.FS.FileExists(f.ioPath(path)) }
+func (f *frozenFileSystem) ioFilePath(path tspath.RootedFilePath) tspath.RootedFilePath {
+	physical := f.ioPath(path.AsString())
+	if physical == path.AsString() {
+		return path
+	}
+	return tspath.RootedFilePathFromPath(toRootedPath(physical))
+}
 
-func (f *frozenFileSystem) ReadFile(path string) (string, bool) { return f.FS.ReadFile(f.ioPath(path)) }
+func (f *frozenFileSystem) ioDirPath(path tspath.RootedDirectoryPath) tspath.RootedDirectoryPath {
+	physical := f.ioPath(path.AsString())
+	if physical == path.AsString() {
+		return path
+	}
+	return tspath.RootedDirectoryPathFromPath(toRootedPath(physical))
+}
+
+func (f *frozenFileSystem) ioRootedPath(path tspath.RootedPath) tspath.RootedPath {
+	physical := f.ioPath(path.AsString())
+	if physical == path.AsString() {
+		return path
+	}
+	return toRootedPath(physical)
+}
+
+func (f *frozenFileSystem) FileExists(path tspath.RootedFilePath) bool {
+	return f.FS.FileExists(f.ioFilePath(path))
+}
+
+func (f *frozenFileSystem) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	return f.FS.ReadFile(f.ioFilePath(path))
+}
 
 func (f *frozenFileSystem) ReadSourceBOM(path string) (bool, error) {
 	return utils.ReadSourceBOM(f.FS, f.ioPath(path))
 }
 
-func (f *frozenFileSystem) DirectoryExists(path string) bool {
-	return f.FS.DirectoryExists(f.ioPath(path))
+func (f *frozenFileSystem) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	return f.FS.DirectoryExists(f.ioDirPath(path))
 }
 
-func (f *frozenFileSystem) GetAccessibleEntries(path string) vfs.Entries {
-	return f.FS.GetAccessibleEntries(f.ioPath(path))
+func (f *frozenFileSystem) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	return f.FS.GetAccessibleEntries(f.ioDirPath(path))
 }
 
-func (f *frozenFileSystem) Stat(path string) vfs.FileInfo { return f.FS.Stat(f.ioPath(path)) }
+func (f *frozenFileSystem) Stat(path tspath.RootedPath) vfs.FileInfo {
+	return f.FS.Stat(f.ioRootedPath(path))
+}
 
-func (f *frozenFileSystem) Realpath(path string) string {
-	physical, frozenFile := f.resolvePath(path)
+func (f *frozenFileSystem) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	physical, frozenFile := f.resolvePath(path.AsString())
 	if frozenFile {
-		return physical
+		return toRootedPath(physical)
 	}
-	return f.FS.Realpath(physical)
-}
-
-func (f *frozenFileSystem) WriteFile(path string, data string) error {
-	return f.FS.WriteFile(f.ioPath(path), data)
-}
-
-func (f *frozenFileSystem) AppendFile(path string, data string) error {
-	return f.FS.AppendFile(f.ioPath(path), data)
-}
-
-func (f *frozenFileSystem) Remove(path string) error { return f.FS.Remove(f.ioPath(path)) }
-
-func (f *frozenFileSystem) Chtimes(path string, atime time.Time, mtime time.Time) error {
-	return f.FS.Chtimes(f.ioPath(path), atime, mtime)
-}
-
-func (f *frozenFileSystem) WalkDir(root string, walkFn vfs.WalkDirFunc) error {
-	root = tspath.NormalizePath(root)
-	physicalRoot := f.ioPath(root)
-	if physicalRoot == root {
-		return f.FS.WalkDir(root, walkFn)
+	if physical == path.AsString() {
+		return f.FS.Realpath(path)
 	}
-	return f.FS.WalkDir(physicalRoot, func(path string, entry vfs.DirEntry, err error) error {
-		relative := tspath.GetRelativePathFromDirectory(physicalRoot, tspath.NormalizePath(path), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
-		return walkFn(resolveRelativeChild(root, relative), entry, err)
-	})
+	return f.FS.Realpath(toRootedPath(physical))
+}
+
+func (f *frozenFileSystem) WriteFile(path tspath.RootedFilePath, data string) error {
+	return f.FS.WriteFile(f.ioFilePath(path), data)
+}
+
+func (f *frozenFileSystem) AppendFile(path tspath.RootedFilePath, data string) error {
+	return f.FS.AppendFile(f.ioFilePath(path), data)
+}
+
+func (f *frozenFileSystem) Remove(path tspath.RootedPath) error {
+	return f.FS.Remove(f.ioRootedPath(path))
+}
+
+func (f *frozenFileSystem) Chtimes(path tspath.RootedPath, atime time.Time, mtime time.Time) error {
+	return f.FS.Chtimes(f.ioRootedPath(path), atime, mtime)
 }

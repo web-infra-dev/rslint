@@ -503,7 +503,7 @@ func TestPreferExportFromEditDemand(t *testing.T) {
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var diagnostics []rule.RuleDiagnostic
 				linter.LintSingleFile(linter.LintSingleFileOptions{
-					Program: program.NewFromCompiler(compilerProgram), File: sourceFile.FileName(),
+					Program: program.NewFromCompiler(compilerProgram), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
 							Name: lintRule.Name, Severity: rule.SeverityError,
@@ -642,7 +642,7 @@ func TestPreferExportFromJSDocNoUnusedLocals(t *testing.T) {
 				if err != nil {
 					t.Fatalf("CreateProgram: %v", err)
 				}
-				sf := raw.GetSourceFile("case.js")
+				sf := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir, "case.js")))
 				return program.NewFromCompiler(raw), raw.GetSemanticDiagnostics(context.Background(), sf), sf
 			}
 
@@ -656,7 +656,7 @@ func TestPreferExportFromJSDocNoUnusedLocals(t *testing.T) {
 			var diagnostics []rule.RuleDiagnostic
 			linter.LintSingleFile(linter.LintSingleFileOptions{
 				Program: prog,
-				File:    sf.FileName(),
+				File:    sf.FileName().AsString(),
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{
 						Name:     lintRule.Name,

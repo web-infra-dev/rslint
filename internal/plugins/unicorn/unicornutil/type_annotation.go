@@ -179,13 +179,13 @@ func classifyTypeReference(
 	if bound, ok := walk.bindings[symbol]; ok {
 		return bound
 	}
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		if declaration != nil && declaration.Kind == ast.KindTypeAliasDeclaration && len(declaration.TypeParameters()) != 0 {
 			return classifyGenericTypeAlias(ctx, declaration, typeArguments, walk, options)
 		}
 	}
 	ref := annotationReference{symbol: symbol}
-	if symbol.Flags&ast.SymbolFlagsTypeParameter != 0 {
+	if symbol.Flags()&ast.SymbolFlagsTypeParameter != 0 {
 		// A nested function type's constraint can depend on alias arguments.
 		ref.arguments = walk.instantiation
 	}
@@ -231,7 +231,7 @@ func classifyGenericTypeAlias(ctx rule.RuleContext, declaration *ast.Node, typeA
 }
 
 func classifyTypeDeclaration(ctx rule.RuleContext, symbol *ast.Symbol, name string, walk *typeAnnotationWalk, options TypeClassifierOptions) TypeClass {
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		if declaration == nil {
 			continue
 		}
@@ -280,7 +280,7 @@ func classifyQualifiedTypeImport(ctx rule.RuleContext, name *ast.QualifiedName, 
 	}
 	symbol := ctx.Refs.ResolveInFileWithMeaning(name.Left, ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias)
 	if symbol != nil {
-		for _, declaration := range symbol.Declarations {
+		for _, declaration := range symbol.Declarations() {
 			if declaration.Kind == ast.KindNamespaceImport || declaration.Kind == ast.KindImportClause {
 				return classifyTypeImport(declaration, name.Right.Text(), classify)
 			}
@@ -304,10 +304,10 @@ func classifyTypeQuery(ctx rule.RuleContext, node *ast.Node, walk *typeAnnotatio
 		return TypeUnknown
 	}
 	symbol := ctx.Refs.ResolveInFileWithMeaning(name, ast.SymbolFlagsValue|ast.SymbolFlagsAlias)
-	if symbol == nil || symbol.ValueDeclaration == nil {
+	if symbol == nil || symbol.ValueDeclaration() == nil {
 		return TypeUnknown
 	}
-	declaration := symbol.ValueDeclaration
+	declaration := symbol.ValueDeclaration()
 	if declaration.Kind != ast.KindVariableDeclaration && declaration.Kind != ast.KindParameter {
 		return TypeUnknown
 	}
@@ -377,12 +377,12 @@ func classifyClassReference(ctx rule.RuleContext, node *ast.Node, visited map[*a
 		if visited[symbol] {
 			return typeCyclic
 		}
-		if len(symbol.Declarations) == 0 {
+		if len(symbol.Declarations()) == 0 {
 			return TypeUnknown
 		}
 		visited[symbol] = true
 		defer delete(visited, symbol)
-		declaration := symbol.Declarations[0]
+		declaration := symbol.Declarations()[0]
 		if ast.IsVariableDeclaration(declaration) && ast.IsIdentifier(declaration.Name()) && ast.IsVarConst(declaration) {
 			return classifyClassReference(ctx, declaration.AsVariableDeclaration().Initializer, visited, options)
 		}

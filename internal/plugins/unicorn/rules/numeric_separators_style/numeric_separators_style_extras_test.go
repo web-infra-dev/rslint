@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/numeric_separators_style"
@@ -149,7 +150,7 @@ func TestNumericSeparatorsStyleEditDemand(t *testing.T) {
 func lintNumericLiterals(t *testing.T, code string, demand rule.EditDemand) []rule.RuleDiagnostic {
 	t.Helper()
 	const filename = "/input.js"
-	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: filename, Path: filename}, code, core.ScriptKindJS)
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(filename), PathKey: tspath.PathKey(filename)}, code, core.ScriptKindJS)
 	comments := rule.NewCommentStore(sourceFile)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := rule.RuleContext{

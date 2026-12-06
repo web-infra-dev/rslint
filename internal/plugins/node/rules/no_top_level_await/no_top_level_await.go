@@ -29,7 +29,7 @@ var NoTopLevelAwaitRule = rule.Rule{
 			return nil
 		}
 		program := ctx.Program()
-		fileName := ctx.SourceFile.FileName()
+		fileName := ctx.SourceFile.FileName().AsString()
 		if program == nil || fileName == "<input>" {
 			return nil
 		}
@@ -37,7 +37,7 @@ var NoTopLevelAwaitRule = rule.Rule{
 		if pkg == nil {
 			return nil
 		}
-		relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), fileName, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
+		relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), fileName, tspath.CaseSensitive)
 		converted, ok := nodeutil.ConvertPath(relative, opts, ctx.Settings)
 		if !ok {
 			return nil

@@ -13,6 +13,7 @@ import (
 	"embed"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 )
@@ -27,6 +28,6 @@ type Root struct {
 func EmbedRoot(fsys embed.FS) Root {
 	return Root{
 		Dir: "/",
-		FS:  bundled.WrapFS(iovfs.From(fsys, true)),
+		FS:  bundled.WrapFS(iovfs.From(fsys, tspath.CaseSensitive)),
 	}
 }

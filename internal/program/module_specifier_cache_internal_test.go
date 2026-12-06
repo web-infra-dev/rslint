@@ -1,6 +1,7 @@
 package program_test
 
 import (
+	"context"
 	"runtime"
 	"testing"
 	"time"
@@ -75,7 +76,7 @@ func TestSourceFileModuleSpecifierCacheSeparatesSourceFiles(t *testing.T) {
 	if original == edited {
 		t.Fatal("the fixture programs share one file object; the test proves nothing")
 	}
-	if original.Path() != edited.Path() {
+	if original.PathKey() != edited.PathKey() {
 		t.Fatal("the fixture files disagree on their path; the test proves nothing")
 	}
 	syntax := lintprogram.ESModuleReferences | lintprogram.CommonJSReferences
@@ -166,13 +167,16 @@ func TestSourceFileModuleSpecifierCacheReleasesReplacedAndRemovedFiles(t *testin
 		specifierCacheReferences(program, target, specifierCacheESM)
 
 		files[specifierCacheImporter] = "export const used = 1;\n"
-		changed := tspath.ToPath(
+		changed := fs.CaseSensitivity().PathKey(tspath.ToRootedPath(
 			specifierCacheImporter,
 			program.GetCurrentDirectory(),
-			fs.UseCaseSensitiveFileNames(),
-		)
+		))
 		var reused bool
-		updated, _, reused = program.UpdateProgram(changed, program.Host(), nil)
+		var err error
+		updated, _, reused, err = program.UpdateProgram(context.Background(), changed, program.Host(), nil, nil)
+		if err != nil {
+			t.Fatalf("UpdateProgram failed: %v", err)
+		}
 		if updated == nil || reused {
 			t.Fatalf("the import graph change did not rebuild the program (reused=%v)", reused)
 		}
@@ -214,12 +218,14 @@ func TestCachedModuleGraphResolvesPerProgram(t *testing.T) {
 	file := specifierCacheFile(t, program)
 
 	files[specifierCacheTarget] = "export const value = 2;\n"
-	changed := tspath.ToPath(
+	changed := fs.CaseSensitivity().PathKey(tspath.ToRootedPath(
 		specifierCacheTarget,
 		program.GetCurrentDirectory(),
-		fs.UseCaseSensitiveFileNames(),
-	)
-	updated, _, reused := program.UpdateProgram(changed, program.Host(), nil)
+	))
+	updated, _, reused, err := program.UpdateProgram(context.Background(), changed, program.Host(), nil, nil)
+	if err != nil {
+		t.Fatalf("UpdateProgram failed: %v", err)
+	}
 	if updated == nil || !reused {
 		t.Fatalf("the fixture edit did not update the program in place (reused=%v)", reused)
 	}

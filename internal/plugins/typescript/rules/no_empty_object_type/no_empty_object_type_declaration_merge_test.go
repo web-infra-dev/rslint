@@ -37,7 +37,7 @@ func TestNoEmptyObjectTypeCrossFileDeclarationMergeSuggestions(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to create program: %v", err)
 			}
-			sourceFile := program.GetSourceFile(interfacePath)
+			sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(interfacePath))
 			if sourceFile == nil {
 				t.Fatalf("source file %q not found", interfacePath)
 			}
@@ -45,7 +45,7 @@ func TestNoEmptyObjectTypeCrossFileDeclarationMergeSuggestions(t *testing.T) {
 			var diagnostics []rule.RuleDiagnostic
 			linter.LintSingleFile(linter.LintSingleFileOptions{
 				Program:     lintprogram.NewFromCompiler(program),
-				File:        sourceFile.FileName(),
+				File:        sourceFile.FileName().AsString(),
 				HasTypeInfo: true,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{

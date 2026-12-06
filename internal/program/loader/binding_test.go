@@ -36,36 +36,39 @@ type bindingIndexTestFS struct {
 	caseSensitive bool
 }
 
-func (fsys *bindingIndexTestFS) UseCaseSensitiveFileNames() bool {
-	return fsys.caseSensitive
+func (fsys *bindingIndexTestFS) CaseSensitivity() tspath.CaseSensitivity {
+	if fsys.caseSensitive {
+		return tspath.CaseSensitive
+	}
+	return tspath.CaseInsensitive
 }
 
-func (fsys *bindingIndexTestFS) FileExists(filePath string) bool {
-	_, ok := fsys.files[tspath.NormalizePath(filePath)]
+func (fsys *bindingIndexTestFS) FileExists(filePath tspath.RootedFilePath) bool {
+	_, ok := fsys.files[tspath.NormalizePath(filePath.AsString())]
 	return ok
 }
 
-func (fsys *bindingIndexTestFS) ReadFile(filePath string) (string, bool) {
-	content, ok := fsys.files[tspath.NormalizePath(filePath)]
+func (fsys *bindingIndexTestFS) ReadFile(filePath tspath.RootedFilePath) (string, bool) {
+	content, ok := fsys.files[tspath.NormalizePath(filePath.AsString())]
 	return content, ok
 }
 
-func (fsys *bindingIndexTestFS) GetAccessibleEntries(directoryPath string) vfs.Entries {
-	if entries, ok := fsys.entries[tspath.NormalizePath(directoryPath)]; ok {
+func (fsys *bindingIndexTestFS) GetAccessibleEntries(directoryPath tspath.RootedDirectoryPath) vfs.Entries {
+	if entries, ok := fsys.entries[tspath.NormalizePath(directoryPath.AsString())]; ok {
 		return entries
 	}
 	return fsys.FS.GetAccessibleEntries(directoryPath)
 }
 
-func (fsys *bindingIndexTestFS) Realpath(filePath string) string {
-	filePath = tspath.NormalizePath(filePath)
+func (fsys *bindingIndexTestFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
 	fsys.mu.Lock()
-	fsys.calls[filePath]++
+	fsys.calls[normalized]++
 	fsys.mu.Unlock()
-	if realPath := fsys.realPaths[filePath]; realPath != "" {
-		return realPath
+	if realPath := fsys.realPaths[normalized]; realPath != "" {
+		return tspath.RootedPathFromAbsolute(realPath)
 	}
-	return filePath
+	return tspath.RootedPath(normalized)
 }
 
 func (fsys *bindingIndexTestFS) resetCalls() {
@@ -137,7 +140,7 @@ func TestExactProgramSourceFileKeepsLexicalBoundary(t *testing.T) {
 			})
 			fsys.caseSensitive = false
 			program := createBindingIndexTestProgram(t, fsys, test.source)
-			if test.caseFolded && program.GetSourceFile(test.candidate) == nil {
+			if test.caseFolded && program.GetSourceFile(tspath.RootedFilePathFromAbsolute(test.candidate)) == nil {
 				t.Fatal("fixture did not exercise a case-folded compiler hit")
 			}
 			fsys.resetCalls()
@@ -338,7 +341,7 @@ func TestProgramFileIndex_CanonicalizesRegularFilesByDirectory(t *testing.T) {
 		secondTarget: secondSource,
 	} {
 		sourceFile := index.sourceFile([]int{0}, 0, targetPath)
-		if sourceFile == nil || sourceFile.FileName() != sourcePath {
+		if sourceFile == nil || sourceFile.FileName().AsString() != sourcePath {
 			t.Fatalf("directory-derived canonical lookup for %q returned %v", targetPath, sourceFile)
 		}
 	}
@@ -547,16 +550,17 @@ func TestProgramFileIndex_PreservesLexicalAliasTieBreak(t *testing.T) {
 		false,
 	)
 	sourceFile := index.sourceFile([]int{0}, 0, targetPath)
-	if sourceFile == nil || sourceFile.FileName() != aliases[1] {
+	if sourceFile == nil || sourceFile.FileName().AsString() != aliases[1] {
 		t.Fatalf("canonical alias tie-break returned %v, want %q", sourceFile, aliases[1])
 	}
 }
 
 func TestProgramFileIndex_UsesTspathIdentityAcrossFilesystemRoots(t *testing.T) {
 	tests := []struct {
-		name       string
-		sourcePath string
-		targetPath string
+		name        string
+		sourcePath  string
+		targetPath  string
+		networkRoot bool
 	}{
 		{
 			name:       "drive",
@@ -564,9 +568,10 @@ func TestProgramFileIndex_UsesTspathIdentityAcrossFilesystemRoots(t *testing.T) 
 			targetPath: "C:/Physical/Alias.ts",
 		},
 		{
-			name:       "unc",
-			sourcePath: "//server/share/repo/Alias.ts",
-			targetPath: "//server/share/physical/Alias.ts",
+			name:        "unc",
+			sourcePath:  "//server/share/repo/Alias.ts",
+			targetPath:  "//server/share/physical/Alias.ts",
+			networkRoot: true,
 		},
 		{
 			name:       "drive to unc reparse target",
@@ -588,18 +593,29 @@ func TestProgramFileIndex_UsesTspathIdentityAcrossFilesystemRoots(t *testing.T) 
 				Files:    []string{"Alias.ts", "Other.ts"},
 				Symlinks: map[string]struct{}{},
 			}
-			program := createBindingIndexTestProgram(t, fsys, test.sourcePath, otherSource)
-			fsys.resetCalls()
+			if test.networkRoot {
+				// TypeScript-Go v7.1 rejects UNC network paths as Program roots
+				// (Network_path_0_is_not_supported), so exercise programFileIndex's
+				// tspath directory-identity logic directly for UNC sources.
+				index := newProgramFileIndex(nil, nil, fsys, true)
+				got := index.canonicalSourcePathIDs([]string{test.sourcePath, otherSource})
+				if len(got) != 2 || got[0] != exactPathID(test.targetPath) {
+					t.Fatalf("canonicalSourcePathIDs = %q, want first=%q", got, exactPathID(test.targetPath))
+				}
+			} else {
+				program := createBindingIndexTestProgram(t, fsys, test.sourcePath, otherSource)
+				fsys.resetCalls()
 
-			index := newProgramFileIndex(
-				[]*compiler.Program{program},
-				[]target.File{{PathIdentity: rslintconfig.PathIdentity{Path: test.targetPath, CanonicalPath: test.targetPath}}},
-				fsys,
-				true,
-			)
-			sourceFile := index.sourceFile([]int{0}, 0, test.targetPath)
-			if sourceFile == nil || sourceFile.FileName() != test.sourcePath {
-				t.Fatalf("lookup returned %v, want %q", sourceFile, test.sourcePath)
+				index := newProgramFileIndex(
+					[]*compiler.Program{program},
+					[]target.File{{PathIdentity: rslintconfig.PathIdentity{Path: test.targetPath, CanonicalPath: test.targetPath}}},
+					fsys,
+					true,
+				)
+				sourceFile := index.sourceFile([]int{0}, 0, test.targetPath)
+				if sourceFile == nil || sourceFile.FileName().AsString() != test.sourcePath {
+					t.Fatalf("lookup returned %v, want %q", sourceFile, test.sourcePath)
+				}
 			}
 			if calls := fsys.callCount(sourceDirectory); calls != 1 {
 				t.Fatalf("source directory resolved %d times, want 1", calls)

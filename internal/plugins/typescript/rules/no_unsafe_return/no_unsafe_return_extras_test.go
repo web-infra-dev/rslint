@@ -334,7 +334,7 @@ const mustBeNumber: number = "bad";
 			if err != nil {
 				t.Fatalf("create program: %v", err)
 			}
-			sourceFile := program.GetSourceFile(entryPath)
+			sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
 			if sourceFile == nil {
 				t.Fatalf("program did not contain %s", fileName)
 			}
@@ -342,7 +342,7 @@ const mustBeNumber: number = "bad";
 			lintProg := lintprogram.NewFromCompiler(program)
 			lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 				Programs:         []*lintprogram.Program{lintProg},
-				TargetsByProgram: [][]string{{sourceFile.FileName()}},
+				TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 				SingleThreaded:   true,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{

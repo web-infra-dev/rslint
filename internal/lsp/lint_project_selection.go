@@ -41,6 +41,14 @@ type lintProjectMetadata struct {
 	rootFiles   *lintprogram.RootFileIndex
 }
 
+func rootedFilePathsToStrings(paths []tspath.RootedFilePath) []string {
+	result := make([]string, len(paths))
+	for i, path := range paths {
+		result[i] = path.AsString()
+	}
+	return result
+}
+
 func newLintProjectMetadata(
 	configPath string,
 	commandLine *tsoptions.ParsedCommandLine,
@@ -53,7 +61,7 @@ func newLintProjectMetadata(
 		configPath:  tspath.NormalizePath(configPath),
 		commandLine: commandLine,
 		rootFiles: lintprogram.NewRootFileIndex(
-			commandLine.FileNames(),
+			rootedFilePathsToStrings(commandLine.FileNames()),
 			identityFS,
 		),
 	}
@@ -76,18 +84,19 @@ func parseStandaloneLintProject(
 	if parseFS == nil {
 		return nil, fmt.Errorf("cannot parse TypeScript config %q without a filesystem", tsConfigPath)
 	}
-	// URI decoding normalizes the Windows drive through this same tsgo
-	// helper. Parse from that base so equivalent snapshots also agree on
-	// resolved option paths, while retaining the declared metadata identity.
+	// Normalize the Windows drive before parsing so equivalent snapshots agree
+	// on resolved option paths, while retaining the declared metadata identity.
 	volume, path, _ := tspath.SplitVolumePath(tsConfigPath)
 	parsePath := volume + path
-	configDir := tspath.GetDirectoryPath(parsePath)
-	host := utils.CreateCompilerHost(configDir, parseFS)
+	rootedParsePath, ok := lspTryRootedFilePath(parsePath)
+	if !ok {
+		return nil, fmt.Errorf("invalid TypeScript config path %q", tsConfigPath)
+	}
 	parsed, _ := tsoptions.GetParsedCommandLineOfConfigFile(
-		parsePath,
+		rootedParsePath,
 		&core.CompilerOptions{},
 		nil,
-		host,
+		tsoptions.NewDefaultParseConfigHost(parseFS),
 		nil,
 	)
 	if parsed == nil {
@@ -148,14 +157,14 @@ func selectConfiguredLintProject(
 			if !available || metadata == nil {
 				return nil, fmt.Errorf("no parsed config returned for %q", configPath)
 			}
-			metadataByConfig[metadata.commandLine.ConfigName()] = metadata
+			metadataByConfig[metadata.commandLine.ConfigName().AsString()] = metadata
 			return metadata.commandLine, nil
 		})
 		parsed, err := discovery.Find(target.Path, serviceRootDirectory)
 		if err != nil || parsed == nil {
 			return selectedLintProject{}, false, err
 		}
-		return loadDirectLintProject(metadataByConfig[parsed.ConfigName()], target, loaders.program)
+		return loadDirectLintProject(metadataByConfig[parsed.ConfigName().AsString()], target, loaders.program)
 	}
 
 	if loaders.metadata != nil {
@@ -312,18 +321,22 @@ func (request *standaloneLintProjectRequest) loaders() lintProjectLoaders {
 // The immutable host never retains a request, its overlay supplier, or watchers.
 type lintProjectReferenceHost struct {
 	compiler.CompilerHost
-	configs map[tspath.Path]*tsoptions.ParsedCommandLine
+	configs map[tspath.PathKey]*tsoptions.ParsedCommandLine
 }
 
 func newLintProjectReferenceHost(host compiler.CompilerHost, projects map[string]*lintProjectMetadata) compiler.CompilerHost {
-	configs := make(map[tspath.Path]*tsoptions.ParsedCommandLine, len(projects))
+	configs := make(map[tspath.PathKey]*tsoptions.ParsedCommandLine, len(projects))
 	for _, metadata := range projects {
 		configs[lintProgramLexicalPathID(metadata.configPath, host.FS())] = metadata.commandLine
 	}
 	return &lintProjectReferenceHost{CompilerHost: host, configs: configs}
 }
 
-func (host *lintProjectReferenceHost) GetResolvedProjectReference(fileName string, path tspath.Path) *tsoptions.ParsedCommandLine {
+func (host *lintProjectReferenceHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
+	return utils.HostCurrentDirectory(host.CompilerHost)
+}
+
+func (host *lintProjectReferenceHost) GetResolvedProjectReference(fileName tspath.RootedFilePath, path tspath.PathKey) *tsoptions.ParsedCommandLine {
 	if config := host.configs[path]; config != nil {
 		return config
 	}
@@ -344,9 +357,11 @@ func lintProjectSnapshotsEqual(selected, built *tsoptions.ParsedCommandLine, fs 
 	samePath := func(a, b string) bool {
 		return lintProgramLexicalPathID(a, fs) == lintProgramLexicalPathID(b, fs)
 	}
-	return slices.EqualFunc(selected.FileNames(), built.FileNames(), samePath) &&
+	return slices.EqualFunc(selected.FileNames(), built.FileNames(), func(a, b tspath.RootedFilePath) bool {
+		return samePath(a.AsString(), b.AsString())
+	}) &&
 		slices.EqualFunc(selected.ProjectReferences(), built.ProjectReferences(), func(a, b *core.ProjectReference) bool {
-			return samePath(a.Path, b.Path) && a.Circular == b.Circular
+			return samePath(a.Path.AsString(), b.Path.AsString()) && a.Circular == b.Circular
 		})
 }
 

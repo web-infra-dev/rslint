@@ -752,6 +752,15 @@ func jsDocTypeRefMatchesComponent(node *ast.Node) bool {
 		return t == "Component" || t == "PureComponent"
 	case ast.KindExpressionWithTypeArguments:
 		return jsDocTypeRefMatchesComponent(node.AsExpressionWithTypeArguments().Expression)
+	case ast.KindTypeReference:
+		return jsDocTypeRefMatchesComponent(node.AsTypeReferenceNode().TypeName)
+	case ast.KindQualifiedName:
+		right := node.AsQualifiedName().Right
+		if right == nil || right.Kind != ast.KindIdentifier {
+			return false
+		}
+		t := right.AsIdentifier().Text
+		return t == "Component" || t == "PureComponent"
 	case ast.KindPropertyAccessExpression:
 		pa := node.AsPropertyAccessExpression()
 		name := pa.Name()

@@ -18,7 +18,7 @@ import (
 func parseTSXForJSXRuntime(code string) *ast.SourceFile {
 	return tsParser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/virtual/app.tsx",
-		Path:     "/virtual/app.tsx",
+		PathKey:  "/virtual/app.tsx",
 	}, code, core.ScriptKindTSX)
 }
 

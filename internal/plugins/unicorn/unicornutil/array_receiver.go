@@ -581,13 +581,13 @@ func classifyArrayIdentifier(
 		return arrayClassUnknown
 	}
 	symbol := ctx.Refs.ResolveInFile(idNode)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return arrayClassUnknown
 	}
 	if state.visiting[symbol] {
 		return arrayClassUnknown
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	if declaration == nil {
 		return arrayClassUnknown
 	}
@@ -679,12 +679,12 @@ func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNa
 			return arrayClassUnknown
 		}
 		symbol := ctx.Refs.ResolveInFile(callee)
-		if symbol == nil || len(symbol.Declarations) != 1 || state.visiting[symbol] {
+		if symbol == nil || len(symbol.Declarations()) != 1 || state.visiting[symbol] {
 			return arrayClassUnknown
 		}
 		state.visiting[symbol] = true
 		defer delete(state.visiting, symbol)
-		declaration := symbol.Declarations[0]
+		declaration := symbol.Declarations()[0]
 		if ast.IsVariableDeclaration(declaration) {
 			initializer, ok := arrayReceiverStaticEvaluator(ctx).ResolveIdentifierInitializer(callee)
 			if !ok || state.options.ReadJSDoc && hasContextDependentFactoryReturn(utils.SkipAssertionsAndParens(initializer)) {

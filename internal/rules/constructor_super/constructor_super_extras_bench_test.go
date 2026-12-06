@@ -38,7 +38,7 @@ func BenchmarkConstructorSuper(b *testing.B) {
 }
 func benchmarkConstructor(b *testing.B, source string, cold bool) {
 	prepare := func() (func(*ast.Node), *ast.Node) {
-		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/benchmark.js", Path: "/benchmark.js"}, source, core.ScriptKindJS)
+		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/benchmark.js", PathKey: "/benchmark.js"}, source, core.ScriptKindJS)
 		binder.BindSourceFile(file)
 		var constructor *ast.Node
 		var visit func(*ast.Node)

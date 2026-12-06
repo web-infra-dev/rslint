@@ -32,7 +32,7 @@ var NoExportsAssignRule = rule.Rule{
 			// implicit CommonJS exports binding and JSDoc declarations.
 			// Once scopes are built, reuse them without another fast-path query.
 			if scopes != nil || !isDirectProgramExpression(node) ||
-				(ctx.SourceFile.Locals[name] != nil && !ctx.Refs.IsGlobalNameReference(node, name, scope.ReferenceDual.DeclarationMeaning())) {
+				(ctx.SourceFile.Locals.Get(name) != nil && !ctx.Refs.IsGlobalNameReference(node, name, scope.ReferenceDual.DeclarationMeaning())) {
 				// Upstream's syntactic lookup includes type-only declarations and
 				// sees function-body bindings from parameter defaults. Ordinary
 				// reference resolution alone cannot model these nested scopes.

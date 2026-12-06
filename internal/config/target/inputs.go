@@ -9,6 +9,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // InputSelection preserves literal directories and each glob's independent scan
@@ -42,11 +43,11 @@ func SelectInputs(ctx context.Context, fsys vfs.FS, cwd string, inputs []string)
 			return nil, err
 		}
 		classified[index].path = absolute
-		if fsys.FileExists(absolute) {
+		if utils.VFSFileExists(fsys, absolute) {
 			classified[index].file = true
 			continue
 		}
-		if fsys.DirectoryExists(absolute) {
+		if utils.VFSDirectoryExists(fsys, absolute) {
 			classified[index].directory = true
 			continue
 		}
@@ -58,7 +59,7 @@ func SelectInputs(ctx context.Context, fsys vfs.FS, cwd string, inputs []string)
 				if err != nil {
 					return nil, err
 				}
-				if fsys.DirectoryExists(directory) {
+				if utils.VFSDirectoryExists(fsys, directory) {
 					pattern = strings.TrimRight(pattern, "/") + "/**/*"
 				}
 			}

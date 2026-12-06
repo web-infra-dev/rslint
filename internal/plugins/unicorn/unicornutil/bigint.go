@@ -69,10 +69,10 @@ func bigIntFromSyntax(ctx *rule.RuleContext, node *ast.Node, bindings map[*ast.N
 		return bigIntFromSyntax(ctx, node.Expression(), bindings)
 	case ast.KindIdentifier:
 		symbol := ctx.Refs.ResolveInFile(node)
-		if symbol == nil || len(symbol.Declarations) != 1 {
+		if symbol == nil || len(symbol.Declarations()) != 1 {
 			return false
 		}
-		declaration := symbol.Declarations[0]
+		declaration := symbol.Declarations()[0]
 		if result, ok := bindings[declaration]; ok {
 			return result == annotationBigInt
 		}
@@ -261,10 +261,10 @@ func bigIntCall(ctx *rule.RuleContext, node *ast.Node, bindings map[*ast.Node]bi
 		return true
 	}
 	symbol := ctx.Refs.ResolveInFile(callee)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return false
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	var function *ast.Node
 	switch declaration.Kind {
 	case ast.KindFunctionDeclaration:

@@ -2121,7 +2121,7 @@ func BenchmarkNoRestrictedSyntaxLargeSpecifierLists(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/bench.ts",
-				Path:     "/bench.ts",
+				PathKey:  "/bench.ts",
 			}, tc.code, core.ScriptKindTS)
 			compiled, err := parseSelector(tc.selector)
 			if err != nil {
@@ -2230,7 +2230,7 @@ func BenchmarkNoRestrictedSyntaxEndToEnd(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/bench.ts",
-				Path:     "/bench.ts",
+				PathKey:  "/bench.ts",
 			}, tc.code, core.ScriptKindTS)
 			b.ReportAllocs()
 			b.SetBytes(int64(len(tc.code)))
@@ -2345,7 +2345,7 @@ func TestNoRestrictedSyntaxTypedJSDialect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create program: %v", err)
 	}
-	sourceFile := rawProgram.GetSourceFile(filePath)
+	sourceFile := rawProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	if sourceFile == nil {
 		t.Fatalf("missing source file %q", filePath)
 	}
@@ -2382,7 +2382,7 @@ func TestNoRestrictedSyntaxTypedJSDialect(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 				Programs:         []*lintprogram.Program{tc.program},
-				TargetsByProgram: [][]string{{sourceFile.FileName()}},
+				TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 				SingleThreaded:   true,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{

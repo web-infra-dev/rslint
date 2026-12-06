@@ -208,7 +208,7 @@ func ReactVersionLessThan(settings map[string]interface{}, major, minor, patch i
 // lookups upstream performs the same way, such as `getFragmentFromContext`.
 func GetReactPragmaFromContext(ctx rule.RuleContext) string {
 	if ctx.SourceFile != nil {
-		annotation := ast.GetOrComputeSourceFileData(ctx.SourceFile, jsxPragmaAnnotationKey, jsxAnnotationPragma)
+		annotation := ctx.SourceFile.GetOrComputeData(jsxPragmaAnnotationKey, jsxAnnotationPragma)
 		if annotation.found {
 			if isJavaScriptIdentifier(annotation.name) {
 				return annotation.name

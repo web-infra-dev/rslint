@@ -137,6 +137,97 @@ export function makeScopeManagerFactory(
   };
 }
 
+const EMPTY_PROGRAM_AST = {
+  type: 'Program',
+  body: [],
+  sourceType: 'module',
+  range: [0, 0],
+  loc: {
+    start: { line: 1, column: 0 },
+    end: { line: 1, column: 0 },
+  },
+} as const;
+
+type TsScopeAnalyzer = {
+  readonly analyze: (ast: object, options?: object) => unknown;
+};
+
+const resolvedScopeLibCache = new Map<string, string | null>();
+
+function isScopeManagerLibSupported(
+  tsScope: TsScopeAnalyzer,
+  name: string,
+): boolean {
+  try {
+    tsScope.analyze(EMPTY_PROGRAM_AST, { lib: [name] });
+    return true;
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message.startsWith('Invalid value for lib provided:')
+    ) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+function fallbackCandidatesForLib(name: string): readonly string[] {
+  // Newer ES edition libs emitted by tsgo (e.g. ES2026 in v7.1+) may not yet
+  // exist in the bundled @typescript-eslint/scope-manager table. Fall back to
+  // the nearest supported edition/esnext lib until scope-manager catches up.
+  const match = /^es(\d{4})(?:\.(.+))?$/.exec(name);
+  if (match) {
+    const year = Number(match[1]);
+    const suffix = match[2];
+    const candidates: string[] = [];
+    if (suffix === undefined) {
+      for (let y = year - 1; y >= 2020; y--) candidates.push(`es${y}`);
+      candidates.push('esnext');
+    } else if (suffix === 'full') {
+      for (let y = year - 1; y >= 2020; y--) candidates.push(`es${y}.full`);
+      candidates.push('esnext.full');
+    } else {
+      candidates.push(`esnext.${suffix}`);
+      for (let y = year - 1; y >= 2020; y--) {
+        candidates.push(`es${y}.${suffix}`);
+      }
+    }
+    return candidates;
+  }
+  return [];
+}
+
+function resolveScopeManagerLibs(
+  tsScope: TsScopeAnalyzer,
+  libs: readonly string[] | undefined,
+): string[] | undefined {
+  if (libs === undefined) return undefined;
+  const resolved: string[] = [];
+  for (const raw of libs) {
+    const name = raw.toLowerCase();
+    let mapped = resolvedScopeLibCache.get(name);
+    if (mapped === undefined) {
+      if (isScopeManagerLibSupported(tsScope, name)) {
+        mapped = name;
+      } else {
+        mapped = null;
+        for (const candidate of fallbackCandidatesForLib(name)) {
+          if (isScopeManagerLibSupported(tsScope, candidate)) {
+            mapped = candidate;
+            break;
+          }
+        }
+      }
+      resolvedScopeLibCache.set(name, mapped);
+    }
+    if (mapped !== null && !resolved.includes(mapped)) {
+      resolved.push(mapped);
+    }
+  }
+  return resolved;
+}
+
 function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
   const ecmaVersion = normalizeEcmaVersion(opts.ecmaVersion);
   const useTsScope =
@@ -144,9 +235,7 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
       ? opts.useTsScope
       : shouldUseTsScopeManager(opts.filePath);
   if (useTsScope) {
-    const tsScope = tsScopeManagerPkg as unknown as {
-      analyze: (ast: object, options?: object) => unknown;
-    };
+    const tsScope = tsScopeManagerPkg as unknown as TsScopeAnalyzer;
     return tsScope.analyze(ast, {
       sourceType: opts.sourceType ?? 'module',
       // eslint-scope (the JS-side analyzer) auto-enables nodejsScope
@@ -169,7 +258,7 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
       impliedStrict: opts.impliedStrict ?? false,
       jsxPragma: opts.jsxPragma,
       jsxFragmentName: opts.jsxFragmentName,
-      lib: opts.lib,
+      lib: resolveScopeManagerLibs(tsScope, opts.lib),
     });
   }
 

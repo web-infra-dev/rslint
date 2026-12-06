@@ -152,7 +152,7 @@ func TestNoReturnArrayPushEditDemand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compiler.GetSourceFile(file) == nil {
+	if compiler.GetSourceFile(tspath.RootedFilePathFromAbsolute(file)) == nil {
 		t.Fatalf("missing source file %q", file)
 	}
 	sourceProgram := program.NewFromCompiler(compiler)

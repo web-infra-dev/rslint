@@ -19,15 +19,15 @@ type OverlayVFS struct {
 
 var _ vfs.FS = (*OverlayVFS)(nil)
 
-func (vfs *OverlayVFS) Chtimes(path string, atime time.Time, mtime time.Time) error {
+func (vfs *OverlayVFS) Chtimes(path tspath.RootedPath, atime time.Time, mtime time.Time) error {
 	return vfs.fs.Chtimes(path, atime, mtime)
 }
-func (vfs *OverlayVFS) UseCaseSensitiveFileNames() bool {
-	return vfs.fs.UseCaseSensitiveFileNames()
+func (vfs *OverlayVFS) CaseSensitivity() tspath.CaseSensitivity {
+	return vfs.fs.CaseSensitivity()
 }
 
-func (vfs *OverlayVFS) FileExists(path string) bool {
-	if _, ok := vfs.virtualFile(path); ok {
+func (vfs *OverlayVFS) FileExists(path tspath.RootedFilePath) bool {
+	if _, ok := vfs.virtualFile(path.AsString()); ok {
 		return true
 	}
 	return vfs.fs.FileExists(path)
@@ -40,8 +40,8 @@ func (vfs *OverlayVFS) HasVirtualFile(path string) bool {
 	return ok
 }
 
-func (vfs *OverlayVFS) ReadFile(path string) (contents string, ok bool) {
-	if src, ok := vfs.virtualFile(path); ok {
+func (vfs *OverlayVFS) ReadFile(path tspath.RootedFilePath) (contents string, ok bool) {
+	if src, ok := vfs.virtualFile(path.AsString()); ok {
 		return strings.TrimPrefix(src, BOM), ok
 	}
 	return vfs.fs.ReadFile(path)
@@ -56,8 +56,8 @@ func (vfs *OverlayVFS) ReadSourceBOM(path string) (bool, error) {
 	return ReadSourceBOM(vfs.fs, path)
 }
 
-func (vfs *OverlayVFS) DirectoryExists(path string) bool {
-	normalizedPath := tspath.NormalizePath(path)
+func (vfs *OverlayVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	normalizedPath := tspath.NormalizePath(path.AsString())
 	if !strings.HasSuffix(normalizedPath, "/") {
 		normalizedPath = normalizedPath + "/"
 	}
@@ -72,14 +72,14 @@ func (vfs *OverlayVFS) DirectoryExists(path string) bool {
 	return vfs.fs.DirectoryExists(path)
 }
 
-func (vfs *OverlayVFS) GetAccessibleEntries(path string) (result vfs.Entries) {
+func (vfs *OverlayVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) (result vfs.Entries) {
 	result = vfs.fs.GetAccessibleEntries(path)
 	// Cached filesystems can return shared slices. Append must allocate before
 	// adding overlay entries to either backing array.
 	result.Files = slices.Clip(result.Files)
 	result.Directories = slices.Clip(result.Directories)
 
-	normalizedPath := tspath.NormalizePath(path)
+	normalizedPath := tspath.NormalizePath(path.AsString())
 	if !strings.HasSuffix(normalizedPath, "/") {
 		normalizedPath = normalizedPath + "/"
 	}
@@ -156,20 +156,15 @@ func NewVirtualFileInfo(path string, rawContent string) vfs.FileInfo {
 	}
 }
 
-func (vfs *OverlayVFS) Stat(path string) vfs.FileInfo {
-	if src, ok := vfs.virtualFile(path); ok {
-		return NewVirtualFileInfo(path, src)
+func (vfs *OverlayVFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	if src, ok := vfs.virtualFile(path.AsString()); ok {
+		return NewVirtualFileInfo(path.AsString(), src)
 	}
 	return vfs.fs.Stat(path)
 }
 
-func (vfs *OverlayVFS) WalkDir(root string, walkFn vfs.WalkDirFunc) error {
-	// TODO: do we need to walk over virtual files here as well?
-	return vfs.fs.WalkDir(root, walkFn)
-}
-
-func (vfs *OverlayVFS) Realpath(path string) string {
-	if _, ok := vfs.directVirtualFile(path); ok {
+func (vfs *OverlayVFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if _, ok := vfs.directVirtualFile(path.AsString()); ok {
 		if realPath := vfs.fs.Realpath(path); realPath != "" {
 			return realPath
 		}
@@ -178,22 +173,22 @@ func (vfs *OverlayVFS) Realpath(path string) string {
 	return vfs.fs.Realpath(path)
 }
 
-func (vfs *OverlayVFS) WriteFile(path string, data string) error {
-	if _, ok := vfs.virtualFile(path); ok {
+func (vfs *OverlayVFS) WriteFile(path tspath.RootedFilePath, data string) error {
+	if _, ok := vfs.virtualFile(path.AsString()); ok {
 		panic("not implemented: cannot write to overlay file system")
 	}
 	return vfs.fs.WriteFile(path, data)
 }
 
-func (vfs *OverlayVFS) AppendFile(path string, data string) error {
-	if _, ok := vfs.virtualFile(path); ok {
+func (vfs *OverlayVFS) AppendFile(path tspath.RootedFilePath, data string) error {
+	if _, ok := vfs.virtualFile(path.AsString()); ok {
 		panic("not implemented: cannot append to overlay file system")
 	}
 	return vfs.fs.AppendFile(path, data)
 }
 
-func (vfs *OverlayVFS) Remove(path string) error {
-	if _, ok := vfs.virtualFile(path); ok {
+func (vfs *OverlayVFS) Remove(path tspath.RootedPath) error {
+	if _, ok := vfs.virtualFile(path.AsString()); ok {
 		panic("not implemented: cannot remove from overlay file system")
 	}
 	return vfs.fs.Remove(path)
@@ -209,11 +204,15 @@ func (vfs *OverlayVFS) ResolveVirtualFile(path string) (string, string, bool) {
 	if key, src, ok := vfs.ResolveDirectVirtualFile(path); ok {
 		return key, src, true
 	}
-	realPath := vfs.fs.Realpath(path)
-	if realPath == "" || realPath == path {
+	rooted, ok := tspath.TryRootedPathFromAbsolute(path)
+	if !ok {
 		return "", "", false
 	}
-	return vfs.ResolveDirectVirtualFile(realPath)
+	realPath := vfs.fs.Realpath(rooted)
+	if realPath == "" || realPath.AsString() == path {
+		return "", "", false
+	}
+	return vfs.ResolveDirectVirtualFile(realPath.AsString())
 }
 
 // ResolveDirectVirtualFile checks exact and Windows drive-case keys in

@@ -160,7 +160,7 @@ func lintBigIntSource(t *testing.T, source string, languageOptions rule.Language
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compiler.GetSourceFile(file) == nil {
+	if compiler.GetSourceFile(tspath.RootedFilePathFromAbsolute(file)) == nil {
 		t.Fatalf("missing source file %q", file)
 	}
 	sourceProgram := program.NewFromCompiler(compiler)

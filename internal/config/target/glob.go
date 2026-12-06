@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 )
 
@@ -87,7 +88,7 @@ func expandGlobs(ctx context.Context, fsys vfs.FS, cwd string, patterns []string
 			return nil, err
 		}
 		expansions[index].Root = root
-		if !fsys.DirectoryExists(root) {
+		if !utils.VFSDirectoryExists(fsys, root) {
 			continue
 		}
 		// Normalize both sides in authored syntax, so escapes in a returning
@@ -127,17 +128,37 @@ func expandGlobs(ctx context.Context, fsys vfs.FS, cwd string, patterns []string
 		matcher.inputs = append(matcher.inputs, index)
 	}
 	for _, group := range groups {
-		err := fsys.WalkDir(group.root, func(path string, entry vfs.DirEntry, walkErr error) error {
+		rootedGroupRoot, ok := tspath.TryRootedPathFromAbsolute(group.root)
+		if !ok {
+			continue
+		}
+		walkRoot := rootedGroupRoot
+		walkRootStr := group.root
+		if rootRealpath := fsys.Realpath(rootedGroupRoot); rootRealpath != "" {
+			parent := rootedGroupRoot.Directory()
+			if parent != tspath.RootedDirectoryPathFromPath(rootedGroupRoot) {
+				expected := tspath.RootedDirectoryPathFromPath(fsys.Realpath(parent.AsPath())).ResolveDirectory(rootedGroupRoot.BaseName()).AsPath()
+				if fsys.CaseSensitivity().ComparePaths(rootRealpath, expected) != 0 {
+					walkRoot = rootRealpath
+					walkRootStr = tspath.NormalizePath(rootRealpath.AsString())
+				}
+			}
+		}
+		err := vfs.WalkDir(fsys, walkRoot, func(walkPath tspath.RootedPath, entry vfs.DirEntry, walkErr error) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if walkErr != nil {
 				return vfs.SkipDir
 			}
-			path = tspath.NormalizePath(path)
-			relative := tspath.GetRelativePathFromDirectory(group.root, path, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
+			walkPathStr := tspath.NormalizePath(walkPath.AsString())
+			relative := tspath.GetRelativePathFromDirectory(walkRootStr, walkPathStr, tspath.CaseSensitive)
+			path := group.root
+			if relative != "" {
+				path = tspath.CombinePaths(group.root, relative)
+			}
 			if entry.IsDir() {
-				if rslintconfig.IsDefaultExcludedPath(path, group.root, fsys.UseCaseSensitiveFileNames()) {
+				if rslintconfig.IsDefaultExcludedPath(path, group.root, utils.VFSCaseSensitive(fsys)) {
 					return vfs.SkipDir
 				}
 				if path == group.root {
@@ -156,7 +177,7 @@ func expandGlobs(ctx context.Context, fsys vfs.FS, cwd string, patterns []string
 					continue
 				}
 				if !exists {
-					if !fsys.FileExists(path) {
+					if !utils.VFSFileExists(fsys, path) {
 						return nil
 					}
 					exists = true

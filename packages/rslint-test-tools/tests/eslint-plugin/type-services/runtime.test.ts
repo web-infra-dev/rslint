@@ -1876,9 +1876,11 @@ test('TypeServiceClient reads Go-projected languageVersion for typed, syntax-onl
     expect(syntaxLanguageVersion).toBe(ts.ScriptTarget.ES2022);
 
     const typedDefault = openClient(defaultConfig);
-    expect(typedDefault.descriptor.languageVersion).toBe(
-      ts.ScriptTarget.LatestStandard,
-    );
+    // tsgo v7.1 defaults omitted target to ScriptTarget.ES2026 (13), whereas
+    // JS typescript 6.0.x still defines LatestStandard as ES2025 (12).
+    const tsgoLatestStandard =
+      (ts.ScriptTarget as unknown as Record<string, number>).ES2026 ?? 13;
+    expect(typedDefault.descriptor.languageVersion).toBe(tsgoLatestStandard);
     const syntaxDefault = openClient(defaultConfig, true);
     expect(syntaxDefault.descriptor.languageVersion).toBe(
       ts.ScriptTarget.Latest,

@@ -120,8 +120,8 @@ func typeReferenceDeclaration(ctx rule.RuleContext, node *ast.Node) *ast.Node {
 		return nil
 	}
 	symbol := ctx.Refs.ResolveInFileWithMeaning(name, ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias)
-	if symbol != nil && len(symbol.Declarations) == 1 {
-		return symbol.Declarations[0]
+	if symbol != nil && len(symbol.Declarations()) == 1 {
+		return symbol.Declarations()[0]
 	}
 	return nil
 }
@@ -252,15 +252,15 @@ func (a *BooleanAnalyzer) isLocalBooleanFunction(node *ast.Node, visiting map[*a
 		return false
 	}
 	symbol := ctx.Refs.ResolveInFile(node)
-	if symbol == nil || len(symbol.Declarations) == 0 {
+	if symbol == nil || len(symbol.Declarations()) == 0 {
 		return false
 	}
-	if len(symbol.Declarations) > 1 {
+	if len(symbol.Declarations()) > 1 {
 		if callableHasWrites(ctx, symbol) {
 			return false
 		}
 		found := false
-		for _, declaration := range symbol.Declarations {
+		for _, declaration := range symbol.Declarations() {
 			if !ast.IsFunctionDeclaration(declaration) || !stableFunctionDeclaration(ctx, declaration) {
 				return false
 			}
@@ -274,7 +274,7 @@ func (a *BooleanAnalyzer) isLocalBooleanFunction(node *ast.Node, visiting map[*a
 		}
 		return found
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	annotation, optional := booleanValueAnnotation(ctx, declaration)
 	if annotation != nil && !utils.IsJSDocSyntaxNode(annotation) && !ast.IsFunctionLike(declaration) {
 		return booleanCallableAnnotation(ctx, annotation, visiting)
@@ -376,8 +376,8 @@ func builtinReceiver(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Nod
 	}
 	var annotation *ast.Node
 	if ast.IsIdentifier(node) && ctx.Refs != nil {
-		if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations) == 1 {
-			declaration := symbol.Declarations[0]
+		if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 {
+			declaration := symbol.Declarations()[0]
 			var optional bool
 			annotation, optional = booleanValueAnnotation(ctx, declaration)
 			if optional {
@@ -390,8 +390,8 @@ func builtinReceiver(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Nod
 	} else if node.Kind == ast.KindCallExpression && !ast.IsOptionalChain(node) && ctx.Refs != nil {
 		callee := utils.ESTreeCallCallee(node.Expression())
 		if callee != nil && ast.IsIdentifier(callee) {
-			if symbol := ctx.Refs.ResolveInFile(callee); symbol != nil && len(symbol.Declarations) == 1 && !callableHasWrites(ctx, symbol) {
-				declaration := symbol.Declarations[0]
+			if symbol := ctx.Refs.ResolveInFile(callee); symbol != nil && len(symbol.Declarations()) == 1 && !callableHasWrites(ctx, symbol) {
+				declaration := symbol.Declarations()[0]
 				if function := sourceFunction(ctx, declaration); function != nil && ast.IsFunctionLike(function) && ast.GetFunctionFlags(function)&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) == 0 {
 					annotation, _ = booleanValueAnnotation(ctx, function)
 				}

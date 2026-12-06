@@ -102,7 +102,7 @@ func TestRunRuleTesterParseCacheIsolation(t *testing.T) {
 					break
 				}
 			}
-			overlaySaw[ctx.SourceFile.FileName()+"|"+ctx.SourceFile.Text()] = ctx.SourceFile.Text()
+			overlaySaw[ctx.SourceFile.FileName().AsString()+"|"+ctx.SourceFile.Text()] = ctx.SourceFile.Text()
 			if ctx.SourceFile.FileName() != "/file.ts" {
 				if baseFile := ctx.Program().GetSourceFile("/file.ts"); baseFile != nil {
 					if len(baseFile.Text()) != 0 {

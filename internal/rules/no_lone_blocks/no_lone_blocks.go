@@ -36,7 +36,7 @@ var NoLoneBlocksRule = rule.Rule{
 			case ast.KindBlock, ast.KindSourceFile:
 				return true
 			case ast.KindCaseClause, ast.KindDefaultClause:
-				clause := parent.AsCaseOrDefaultClause()
+				clause := parent.CaseOrDefaultClauseData()
 				if clause == nil || clause.Statements == nil {
 					return false
 				}

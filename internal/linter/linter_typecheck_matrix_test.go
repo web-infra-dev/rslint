@@ -1,6 +1,7 @@
 package linter
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -225,10 +227,10 @@ export type T = typeof M;
 
 	// Baseline confirmation: program loaded both files (otherwise the test
 	// would pass trivially because the program is empty).
-	if program.GetSourceFile(filepath.Join(dir, "local.d.ts")) == nil {
+	if program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filepath.Join(dir, "local.d.ts"))) == nil {
 		t.Fatal("baseline: local.d.ts not loaded into program — test setup broken")
 	}
-	if program.GetSourceFile(filepath.Join(dir, "entry.ts")) == nil {
+	if program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filepath.Join(dir, "entry.ts"))) == nil {
 		t.Fatal("baseline: entry.ts not loaded into program — test setup broken")
 	}
 
@@ -648,14 +650,18 @@ func TestMatrix_NoEmitSemantics_SyntacticErrorStillShortCircuits(t *testing.T) {
 	dirAbs, _ := filepath.Abs(dir)
 	host := utils.CreateCompilerHost(dirAbs, bundled.WrapFS(cachedvfs.From(osvfs.FS())))
 	configParse, _ := tsoptions.GetParsedCommandLineOfConfigFile(
-		filepath.Join(dirAbs, "tsconfig.json"), &core.CompilerOptions{}, nil, host, nil)
-	program := compiler.NewProgram(compiler.ProgramOptions{
-		Config:         configParse,
-		SingleThreaded: core.TSTrue,
-		Host:           host,
+		tspath.RootedFilePathFromAbsolute(filepath.Join(dirAbs, "tsconfig.json")), &core.CompilerOptions{}, nil, tsoptions.NewDefaultParseConfigHost(host.FS()), nil)
+	program, err := compiler.NewProgram(context.Background(), compiler.ProgramOptions{
+		ProgramConfig: compiler.ProgramConfig{
+			Config:         configParse,
+			SingleThreaded: core.TSTrue,
+		},
+		ProgramHosts: compiler.ProgramHosts{
+			Host: host,
+		},
 	})
-	if program == nil {
-		t.Fatal("could not build program")
+	if err != nil || program == nil {
+		t.Fatalf("could not build program: %v", err)
 	}
 
 	diags := runProgramTypeCheck(t, program)

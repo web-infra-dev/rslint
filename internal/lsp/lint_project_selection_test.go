@@ -39,12 +39,19 @@ func lintProjectMetadataForTest(
 	if options == nil {
 		options = &core.CompilerOptions{}
 	}
+	rootedFiles := make([]tspath.RootedFilePath, len(rootFiles))
+	for i, file := range rootFiles {
+		rootedFiles[i] = tspath.RootedFilePathFromAbsolute(file)
+	}
 	return newLintProjectMetadata(
 		configPath,
-		tsoptions.NewParsedCommandLine(options, rootFiles, nil, tspath.ComparePathsOptions{
-			CurrentDirectory:          tspath.GetDirectoryPath(configPath),
-			UseCaseSensitiveFileNames: true,
-		}),
+		tsoptions.NewParsedCommandLine(
+			options,
+			rootedFiles,
+			nil,
+			tspath.RootedDirectoryPathFromAbsolute(tspath.GetDirectoryPath(configPath)),
+			tspath.CaseSensitive,
+		),
 		fs,
 	)
 }
@@ -212,8 +219,8 @@ type configReadCountingFS struct {
 	unreadable bool
 }
 
-func (fs *configReadCountingFS) ReadFile(path string) (string, bool) {
-	if lintProgramLexicalPathID(path, fs.FS) == lintProgramLexicalPathID(fs.target, fs.FS) {
+func (fs *configReadCountingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if lintProgramLexicalPathID(path.AsString(), fs.FS) == lintProgramLexicalPathID(fs.target, fs.FS) {
 		fs.reads++
 		if fs.unreadable {
 			return "", false
@@ -270,10 +277,10 @@ func TestStandaloneLintProjectRequestReusesParsedConfigSnapshot(t *testing.T) {
 	if got := metadata.commandLine.CompilerOptions().Checkers; got == nil || *got != 4 {
 		t.Fatal("Program construction changed the authored checker options")
 	}
-	if sourceFile == nil || lintProgramLexicalPathID(sourceFile.FileName(), fs) != lintProgramLexicalPathID(firstSource, fs) {
+	if sourceFile == nil || lintProgramLexicalPathID(sourceFile.FileName().AsString(), fs) != lintProgramLexicalPathID(firstSource, fs) {
 		t.Fatalf("Program did not use the selected parsed snapshot: %v", sourceFile)
 	}
-	if program.GetSourceFile(tspath.NormalizePath(secondSource)) != nil {
+	if program.GetSourceFile(tspath.RootedFilePathFromAbsolute(secondSource)) != nil {
 		t.Fatal("Program reparsed the changed config during the same selection request")
 	}
 	if fs.reads != 1 {
@@ -317,8 +324,8 @@ func TestStandaloneLintProjectRequestKeepsReferenceSnapshot(t *testing.T) {
 		t.Fatalf("Program source=%v error=%v", source, err)
 	}
 	found := false
-	program.RangeResolvedProjectReference(func(_ tspath.Path, parsed, _ *tsoptions.ParsedCommandLine, _ int) bool {
-		if parsed != nil && lintProgramLexicalPathID(parsed.ConfigName(), fsys) == lintProgramLexicalPathID(refPath, fsys) {
+	program.RangeResolvedProjectReference(func(_ tspath.PathKey, parsed, _ *tsoptions.ParsedCommandLine, _ int) bool {
+		if parsed != nil && lintProgramLexicalPathID(parsed.ConfigName().AsString(), fsys) == lintProgramLexicalPathID(refPath, fsys) {
 			found = true
 			if parsed != reference.commandLine {
 				t.Error("construction reparsed a selected reference snapshot")
@@ -575,7 +582,7 @@ func TestProjectServiceLSPGenerationParity(t *testing.T) {
 				if wantConfig != "" {
 					wantConfig = tspath.ResolvePath(directory, wantConfig)
 				}
-				if got := program.Options().ConfigFilePath; lintProgramLexicalPathID(got, fsys) != lintProgramLexicalPathID(wantConfig, fsys) {
+				if got := program.Options().ConfigFilePath; lintProgramLexicalPathID(got.AsString(), fsys) != lintProgramLexicalPathID(wantConfig, fsys) {
 					t.Fatalf("speculative=%v: config=%q, want %q", speculative, got, test.wantConfig)
 				}
 				if len(program.RootFileNames()) != test.wantRoots {
@@ -700,7 +707,7 @@ func TestLSPWindowsAbsoluteRootsKeepGenerationContext(t *testing.T) {
 					t.Fatalf("speculative=%v: Programs=%d error=%v", speculative, len(generation.Native.Programs), err)
 				}
 				program := generation.Native.Programs[0]
-				if got := program.Options().ConfigFilePath; config.ExactPathID(got) != config.ExactPathID(configPath) {
+				if got := program.Options().ConfigFilePath; config.ExactPathID(got.AsString()) != config.ExactPathID(configPath) {
 					t.Fatalf("speculative=%v: selected config=%q, want %q", speculative, got, configPath)
 				}
 				source := program.GetSourceFile(snapshot.target.Path)
@@ -783,7 +790,7 @@ func TestProjectServiceLSPDoesNotUseIndirectMembership(t *testing.T) {
 	server.cwd = directory
 	server.fs = bundled.WrapFS(osvfs.FS())
 	server.backgroundCtx = context.Background()
-	server.defaultLibraryPath = bundled.LibPath()
+	server.defaultLibraryPath = bundled.LibPath().AsString()
 	server.initializeParams = &lsproto.InitializeParams{}
 	if err := server.handleInitialized(context.Background(), &lsproto.InitializedParams{}); err != nil {
 		t.Fatal(err)
@@ -923,7 +930,7 @@ func TestProjectServiceLSPFrozenRootDirectory(t *testing.T) {
 						if wantTyped {
 							wantConfig = tspath.ResolvePath(directory, "tsconfig.json")
 						}
-						if lintProgramLexicalPathID(program.Options().ConfigFilePath, server.fs) != lintProgramLexicalPathID(wantConfig, server.fs) {
+						if lintProgramLexicalPathID(program.Options().ConfigFilePath.AsString(), server.fs) != lintProgramLexicalPathID(wantConfig, server.fs) {
 							t.Fatalf("speculative=%v: config=%q, want %q", speculative, program.Options().ConfigFilePath, wantConfig)
 						}
 						source := program.GetSourceFile(fileName)
@@ -973,7 +980,7 @@ func TestStandaloneFallbackProgramKeepsSourceBoundary(t *testing.T) {
 				if source == nil || !source.IsBound() || source.Text() != content {
 					t.Fatalf("generation %d lost its bound overlay source", generation)
 				}
-				if len(program.SourceFiles()) != 1 || program.GetSourceFile(dependency) != nil {
+				if len(program.SourceFiles()) != 1 || program.GetSourceFile(tspath.RootedFilePathFromAbsolute(dependency)) != nil {
 					t.Fatalf("generation %d materialized an import, reference or library outside the gap target", generation)
 				}
 				if diagnostics := program.GetSyntacticDiagnostics(context.Background(), source); len(diagnostics) != 0 {
@@ -982,7 +989,7 @@ func TestStandaloneFallbackProgramKeepsSourceBoundary(t *testing.T) {
 				specifier := source.Imports()[0]
 				mode := program.GetModeForUsageLocation(source, specifier)
 				resolved := program.GetResolvedModule(source, specifier.Text(), mode)
-				if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName != dependency {
+				if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != dependency {
 					t.Fatalf("generation %d lost direct import resolution: %+v", generation, resolved)
 				}
 				// One generation's compiler options must not become shared state.
@@ -1115,13 +1122,13 @@ func TestLSPDisabledProjectKeepsDiagnosticAndFixContext(t *testing.T) {
 			server.cwd = directory
 			server.fs = bundled.WrapFS(osvfs.FS())
 			server.backgroundCtx = context.Background()
-			server.defaultLibraryPath = bundled.LibPath()
+			server.defaultLibraryPath = bundled.LibPath().AsString()
 			server.initializeParams = &lsproto.InitializeParams{}
 			if err := server.handleInitialized(context.Background(), &lsproto.InitializedParams{}); err != nil {
 				t.Fatal(err)
 			}
 
-			content, ok := server.fs.ReadFile(fileName)
+			content, ok := server.fs.ReadFile(tspath.RootedFilePathFromAbsolute(fileName))
 			if !ok {
 				t.Fatal("missing target fixture")
 			}
@@ -1209,7 +1216,7 @@ func TestProjectServiceLSPConfigSnapshot(t *testing.T) {
 			server.cwd = directory
 			server.fs = bundled.WrapFS(osvfs.FS())
 			server.backgroundCtx = context.Background()
-			server.defaultLibraryPath = bundled.LibPath()
+			server.defaultLibraryPath = bundled.LibPath().AsString()
 			// Without dynamic watched-file registration, each lint request reads
 			// the current configuration instead of retaining a Program.
 			server.initializeParams = &lsproto.InitializeParams{}
@@ -1217,7 +1224,7 @@ func TestProjectServiceLSPConfigSnapshot(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			content, ok := server.fs.ReadFile(fileName)
+			content, ok := server.fs.ReadFile(tspath.RootedFilePathFromAbsolute(fileName))
 			if !ok {
 				t.Fatal("missing target fixture")
 			}
@@ -1372,7 +1379,7 @@ func TestLSPRootMembershipTypedGapTyped(t *testing.T) {
 						if phase.typed {
 							wantConfig = configPath
 						}
-						if lintProgramLexicalPathID(program.Options().ConfigFilePath, server.fs) != lintProgramLexicalPathID(wantConfig, server.fs) {
+						if lintProgramLexicalPathID(program.Options().ConfigFilePath.AsString(), server.fs) != lintProgramLexicalPathID(wantConfig, server.fs) {
 							t.Fatalf("speculative=%v: config=%s, want %s", speculative, program.Options().ConfigFilePath, wantConfig)
 						}
 						source := program.GetSourceFile(fileName)
@@ -1437,7 +1444,7 @@ func TestLSPUsesReferencedEditorSources(t *testing.T) {
 				server.cwd = directory
 				server.fs = bundled.WrapFS(osvfs.FS())
 				server.backgroundCtx = context.Background()
-				server.defaultLibraryPath = bundled.LibPath()
+				server.defaultLibraryPath = bundled.LibPath().AsString()
 				server.initializeParams = &lsproto.InitializeParams{}
 				if err := server.handleInitialized(context.Background(), &lsproto.InitializedParams{}); err != nil {
 					t.Fatal(err)
@@ -1531,7 +1538,7 @@ func TestDocumentServiceBoundaryUsesWorkspaceForDiagnosticsAndFixes(t *testing.T
 		for _, pkg := range []string{"pkg", "other"} {
 			path := root + "/" + pkg + "/target.ts"
 			uri := documentURIFromPath(path)
-			content, ok := server.fs.ReadFile(path)
+			content, ok := server.fs.ReadFile(tspath.RootedFilePathFromAbsolute(path))
 			if !ok {
 				t.Fatal("missing fixture source")
 			}
@@ -1622,7 +1629,7 @@ func TestDocumentServiceBoundaryDistinguishesFileAndDirectoryLinks(t *testing.T)
 			}
 			installJSConfigsForTest(server, map[string]config.RslintConfig{owner: entries})
 			uri := documentURIFromPath(path)
-			content, ok := server.fs.ReadFile(path)
+			content, ok := server.fs.ReadFile(tspath.RootedFilePathFromAbsolute(path))
 			if !ok {
 				t.Fatal("missing fixture source")
 			}
@@ -1704,6 +1711,15 @@ func TestDocumentServiceBoundaryVerifiesDirectoryCaseIdentity(t *testing.T) {
 					Rules:           config.Rules{"no-var": "error", "@typescript-eslint/no-unnecessary-type-assertion": "error"},
 				}}
 				installJSConfigsForTest(server, map[string]config.RslintConfig{root + "/app": entries})
+				if root == "//server/share/Repo" {
+					// TypeScript 7.1+ blocks UNC/network paths from compiler loading,
+					// so verify boundary resolution directly without running a Program.
+					snapshot := server.documentLintSnapshot(documentURIFromPath(file))
+					if snapshot.projectPolicy.ServiceRootDirectory != wantRoot {
+						t.Fatalf("ServiceRootDirectory = %q, want %q", snapshot.projectPolicy.ServiceRootDirectory, wantRoot)
+					}
+					return
+				}
 				assertDocumentServiceBoundaryForTest(t, server, file, wantRoot, !test.nested)
 			})
 		}
@@ -1775,7 +1791,7 @@ func TestDocumentServiceBoundaryUsesNativeDirectoryCaseIdentity(t *testing.T) {
 
 func assertDocumentServiceBoundaryForTest(t *testing.T, server *Server, file, wantRoot string, wantTyped bool) {
 	t.Helper()
-	content, ok := server.fs.ReadFile(file)
+	content, ok := server.fs.ReadFile(tspath.RootedFilePathFromAbsolute(file))
 	if !ok {
 		t.Fatal("missing fixture source")
 	}
@@ -1910,7 +1926,7 @@ func TestDocumentProjectPolicyUsesFlatConfigAndAuthoredBases(t *testing.T) {
 			server.cwd = directory
 			server.fs = bundled.WrapFS(osvfs.FS())
 			server.backgroundCtx = context.Background()
-			server.defaultLibraryPath = bundled.LibPath()
+			server.defaultLibraryPath = bundled.LibPath().AsString()
 			server.initializeParams = &lsproto.InitializeParams{}
 			if err := server.handleInitialized(context.Background(), &lsproto.InitializedParams{}); err != nil {
 				t.Fatal(err)
@@ -1974,7 +1990,7 @@ func TestDocumentProjectPolicyUsesFlatConfigAndAuthoredBases(t *testing.T) {
 					t.Fatalf("speculative=%v: Programs=%d error=%v", speculative, len(generation.Native.Programs), err)
 				}
 				program := generation.Native.Programs[0]
-				if !test.gap && lintProgramLexicalPathID(program.Options().ConfigFilePath, server.fs) != lintProgramLexicalPathID(tspath.ResolvePath(directory, test.wantConfig), server.fs) {
+				if !test.gap && lintProgramLexicalPathID(program.Options().ConfigFilePath.AsString(), server.fs) != lintProgramLexicalPathID(tspath.ResolvePath(directory, test.wantConfig), server.fs) {
 					t.Fatalf("speculative=%v: selected %q, want %s", speculative, program.Options().ConfigFilePath, test.wantConfig)
 				}
 				result, err := runLSPGenerationForTest(context.Background(), generation, release, linter.ArtifactDemand{})
@@ -2032,7 +2048,7 @@ func TestProjectServiceLSPLexicalAliases(t *testing.T) {
 		}
 		program := generation.Native.Programs[0]
 		wantConfig := tspath.ResolvePath(tspath.GetDirectoryPath(fileName), "tsconfig.json")
-		if lintProgramLexicalPathID(program.Options().ConfigFilePath, server.fs) != lintProgramLexicalPathID(wantConfig, server.fs) {
+		if lintProgramLexicalPathID(program.Options().ConfigFilePath.AsString(), server.fs) != lintProgramLexicalPathID(wantConfig, server.fs) {
 			t.Fatalf("%s: config=%q, want %q", fileName, program.Options().ConfigFilePath, wantConfig)
 		}
 		if program.Options().Strict.IsTrue() != (fileName == realFile) {

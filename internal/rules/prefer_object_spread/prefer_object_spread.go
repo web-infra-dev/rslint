@@ -150,7 +150,7 @@ func localBindingSymbol(node *ast.Node) *ast.Symbol {
 		if !ast.IsLocalsContainer(current) {
 			continue
 		}
-		if local := ast.GetLocals(current)[name]; local != nil {
+		if local := ast.GetLocals(current).Get(name); local != nil {
 			return local
 		}
 	}

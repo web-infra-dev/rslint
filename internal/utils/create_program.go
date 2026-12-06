@@ -27,9 +27,59 @@ func (e *SyntacticError) Error() string {
 	return e.msg
 }
 
+type cwdCompilerHost struct {
+	compiler.CompilerHost
+	currentDirectory tspath.RootedDirectoryPath
+}
+
+func (h *cwdCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
+	return h.currentDirectory
+}
+
+func HostCurrentDirectory(host compiler.CompilerHost) tspath.RootedDirectoryPath {
+	if h, ok := host.(interface {
+		GetCurrentDirectory() tspath.RootedDirectoryPath
+	}); ok {
+		if dir := h.GetCurrentDirectory(); dir != "" {
+			return dir
+		}
+	}
+	return tspath.RootedDirectoryPathFromNormalized("/")
+}
+
+func WithCurrentDirectory(host compiler.CompilerHost, cwd string) compiler.CompilerHost {
+	if host == nil || cwd == "" {
+		return host
+	}
+	if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		return &cwdCompilerHost{
+			CompilerHost:     host,
+			currentDirectory: tspath.RootedDirectoryPathFromPath(dir),
+		}
+	}
+	return host
+}
+
+func toRootedFilePaths(fileNames []string, cwd tspath.RootedDirectoryPath) []tspath.RootedFilePath {
+	result := make([]tspath.RootedFilePath, len(fileNames))
+	for i, name := range fileNames {
+		result[i] = tspath.ToRootedFilePath(name, cwd)
+	}
+	return result
+}
+
 func CreateCompilerHost(cwd string, fs vfs.FS) compiler.CompilerHost {
 	defaultLibraryPath := bundled.LibPath()
-	return compiler.NewCompilerHost(cwd, fs, defaultLibraryPath, nil, nil, nil)
+	base := compiler.NewCompilerHost(fs, defaultLibraryPath, nil, nil, nil)
+	if cwd != "" {
+		if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+			return &cwdCompilerHost{
+				CompilerHost:     base,
+				currentDirectory: tspath.RootedDirectoryPathFromPath(dir),
+			}
+		}
+	}
+	return base
 }
 
 func configNotFoundError(resolvedConfigPath string) error {
@@ -49,11 +99,12 @@ func CreateProgramUsingProjectReferenceSources(singleThreaded bool, fs vfs.FS, c
 
 func createProgram(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost, useSourceOfProjectReference bool) (*compiler.Program, error) {
 	resolvedConfigPath := tspath.ResolvePath(cwd, tsconfigPath)
-	if !fs.FileExists(resolvedConfigPath) {
+	rootedConfigPath, ok := tspath.TryRootedFilePathFromAbsolute(resolvedConfigPath)
+	if !ok || !fs.FileExists(rootedConfigPath) {
 		return nil, configNotFoundError(resolvedConfigPath)
 	}
 
-	configParseResult, _ := tsoptions.GetParsedCommandLineOfConfigFile(tsconfigPath, &core.CompilerOptions{}, nil, host, nil)
+	configParseResult, _ := tsoptions.GetParsedCommandLineOfConfigFile(rootedConfigPath, &core.CompilerOptions{}, nil, tsoptions.NewDefaultParseConfigHost(fs), nil)
 
 	return createProgramFromConfig(singleThreaded, configParseResult, host, useSourceOfProjectReference)
 }
@@ -63,11 +114,12 @@ func createProgram(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath stri
 // final target set decides which syntax diagnostics are user-visible.
 func CreateProgramLenient(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost) (*compiler.Program, error) {
 	resolvedConfigPath := tspath.ResolvePath(cwd, tsconfigPath)
-	if !fs.FileExists(resolvedConfigPath) {
+	rootedConfigPath, ok := tspath.TryRootedFilePathFromAbsolute(resolvedConfigPath)
+	if !ok || !fs.FileExists(rootedConfigPath) {
 		return nil, configNotFoundError(resolvedConfigPath)
 	}
 
-	configParseResult, _ := tsoptions.GetParsedCommandLineOfConfigFile(tsconfigPath, &core.CompilerOptions{}, nil, host, nil)
+	configParseResult, _ := tsoptions.GetParsedCommandLineOfConfigFile(rootedConfigPath, &core.CompilerOptions{}, nil, tsoptions.NewDefaultParseConfigHost(fs), nil)
 
 	return CreateProgramFromParsedConfigLenient(singleThreaded, configParseResult, host)
 }
@@ -75,10 +127,14 @@ func CreateProgramLenient(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPa
 // CreateProgramFromOptions creates a program from in-memory compiler options and root file names,
 // without requiring a tsconfig file on disk.
 func CreateProgramFromOptions(singleThreaded bool, compilerOptions *core.CompilerOptions, rootFileNames []string, host compiler.CompilerHost) (*compiler.Program, error) {
-	configParseResult := tsoptions.NewParsedCommandLine(compilerOptions, rootFileNames, nil, tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-		CurrentDirectory:          host.GetCurrentDirectory(),
-	})
+	cwd := HostCurrentDirectory(host)
+	configParseResult := tsoptions.NewParsedCommandLine(
+		compilerOptions,
+		toRootedFilePaths(rootFileNames, cwd),
+		nil,
+		cwd,
+		host.FS().CaseSensitivity(),
+	)
 
 	return createProgramFromConfig(singleThreaded, configParseResult, host, false)
 }
@@ -87,10 +143,14 @@ func CreateProgramFromOptions(singleThreaded bool, compilerOptions *core.Compile
 // CreateProgramFromOptions but leaves syntax-diagnostic admission to its
 // caller.
 func CreateProgramFromOptionsLenient(singleThreaded bool, compilerOptions *core.CompilerOptions, rootFileNames []string, host compiler.CompilerHost) (*compiler.Program, error) {
-	configParseResult := tsoptions.NewParsedCommandLine(compilerOptions, rootFileNames, nil, tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-		CurrentDirectory:          host.GetCurrentDirectory(),
-	})
+	cwd := HostCurrentDirectory(host)
+	configParseResult := tsoptions.NewParsedCommandLine(
+		compilerOptions,
+		toRootedFilePaths(rootFileNames, cwd),
+		nil,
+		cwd,
+		host.FS().CaseSensitivity(),
+	)
 
 	return CreateProgramFromParsedConfigLenient(singleThreaded, configParseResult, host)
 }
@@ -131,10 +191,14 @@ func CreateProgramFromParsedConfigLenientWithCheckerPool(
 		options.AllowNonTsExtensions = core.TSTrue
 		config = config.WithFileNames(config.FileNames())
 		config.SetCompilerOptions(&options)
+		var rootPath tspath.PathKey
+		if configName := config.ConfigName(); configName != "" {
+			rootPath = host.FS().CaseSensitivity().PathKey(configName.AsPath())
+		}
 		host = &rootProjectReferenceHost{
 			CompilerHost: host,
 			root:         config,
-			rootPath:     tspath.ToPath(config.ConfigName(), host.GetCurrentDirectory(), host.FS().UseCaseSensitiveFileNames()),
+			rootPath:     rootPath,
 		}
 	}
 	return createProgramFromParsedConfigLenient(singleThreaded, config, host, useSourceOfProjectReference, createCheckerPool)
@@ -147,10 +211,10 @@ func CreateProgramFromParsedConfigLenientWithCheckerPool(
 type rootProjectReferenceHost struct {
 	compiler.CompilerHost
 	root     *tsoptions.ParsedCommandLine
-	rootPath tspath.Path
+	rootPath tspath.PathKey
 }
 
-func (host *rootProjectReferenceHost) GetResolvedProjectReference(fileName string, path tspath.Path) *tsoptions.ParsedCommandLine {
+func (host *rootProjectReferenceHost) GetResolvedProjectReference(fileName tspath.RootedFilePath, path tspath.PathKey) *tsoptions.ParsedCommandLine {
 	if path == host.rootPath {
 		return host.root
 	}
@@ -165,16 +229,25 @@ func createProgramFromParsedConfigLenient(
 	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
 ) (*compiler.Program, error) {
 	opts := compiler.ProgramOptions{
-		Config:                      config,
-		SingleThreaded:              core.TSTrue,
-		Host:                        host,
-		UseSourceOfProjectReference: useSourceOfProjectReference,
-		CreateCheckerPool:           createCheckerPool,
+		ProgramConfig: compiler.ProgramConfig{
+			Config:                      config,
+			SingleThreaded:              core.TSTrue,
+			UseSourceOfProjectReference: useSourceOfProjectReference,
+		},
+		ProgramHosts: compiler.ProgramHosts{
+			Host: host,
+		},
+		ProgramFactories: compiler.ProgramFactories{
+			CreateCheckerPool: createCheckerPool,
+		},
 	}
 	if !singleThreaded {
 		opts.SingleThreaded = core.TSFalse
 	}
-	program := compiler.NewProgram(opts)
+	program, err := compiler.NewProgram(context.Background(), opts)
+	if err != nil {
+		return nil, err
+	}
 	if program == nil {
 		return nil, errors.New("couldn't create program")
 	}
@@ -185,15 +258,22 @@ func createProgramFromParsedConfigLenient(
 
 func createProgramFromConfig(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, useSourceOfProjectReference bool) (*compiler.Program, error) {
 	opts := compiler.ProgramOptions{
-		Config:                      config,
-		SingleThreaded:              core.TSTrue,
-		Host:                        host,
-		UseSourceOfProjectReference: useSourceOfProjectReference,
+		ProgramConfig: compiler.ProgramConfig{
+			Config:                      config,
+			SingleThreaded:              core.TSTrue,
+			UseSourceOfProjectReference: useSourceOfProjectReference,
+		},
+		ProgramHosts: compiler.ProgramHosts{
+			Host: host,
+		},
 	}
 	if !singleThreaded {
 		opts.SingleThreaded = core.TSFalse
 	}
-	program := compiler.NewProgram(opts)
+	program, err := compiler.NewProgram(context.Background(), opts)
+	if err != nil {
+		return nil, err
+	}
 	if program == nil {
 		return nil, errors.New("couldn't create program")
 	}

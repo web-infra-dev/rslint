@@ -102,7 +102,7 @@ func TestPipelineFreezesTextOnlyForFixableTargets(t *testing.T) {
 			Cwd:              root,
 			TypeCheck:        true,
 			RulesForFile: func(source *ast.SourceFile) []rule.ConfiguredRule {
-				if source.FileName() != fixablePath {
+				if source.FileName().AsString() != fixablePath {
 					return nil
 				}
 				return []rule.ConfiguredRule{{

@@ -111,7 +111,7 @@ func hasUnsafeLiftReference(ctx rule.RuleContext, test, body *ast.Node) bool {
 	visit = func(node *ast.Node) bool {
 		if node.Kind == ast.KindIdentifier {
 			if symbol := ctx.Refs.ResolveInFile(node); symbol != nil {
-				for _, declaration := range symbol.Declarations {
+				for _, declaration := range symbol.Declarations() {
 					root := ast.GetRootDeclaration(declaration)
 					if root.Kind == ast.KindVariableDeclaration && !ast.IsBlockOrCatchScoped(declaration) {
 						continue

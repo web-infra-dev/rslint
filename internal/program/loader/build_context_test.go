@@ -34,18 +34,19 @@ func newProgramMetadataTestFS(contents map[string]string) *programMetadataTestFS
 	}
 }
 
-func (f *programMetadataTestFS) ReadFile(path string) (string, bool) {
+func (f *programMetadataTestFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	key := path.AsString()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.reads[path]++
-	content, ok := f.contents[path]
+	f.reads[key]++
+	content, ok := f.contents[key]
 	return content, ok
 }
 
-func (f *programMetadataTestFS) WriteFile(path string, content string) error {
+func (f *programMetadataTestFS) WriteFile(path tspath.RootedFilePath, content string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.contents[path] = content
+	f.contents[path.AsString()] = content
 	return nil
 }
 
@@ -167,7 +168,7 @@ type blockingProgramMetadataFS struct {
 	release chan struct{}
 }
 
-func (f *blockingProgramMetadataFS) ReadFile(string) (string, bool) {
+func (f *blockingProgramMetadataFS) ReadFile(tspath.RootedFilePath) (string, bool) {
 	f.mu.Lock()
 	f.reads++
 	readNumber := f.reads
@@ -251,7 +252,7 @@ type panickingProgramMetadataFS struct {
 	vfs.FS
 }
 
-func (f *panickingProgramMetadataFS) ReadFile(string) (string, bool) {
+func (f *panickingProgramMetadataFS) ReadFile(tspath.RootedFilePath) (string, bool) {
 	panic("metadata read panic")
 }
 
@@ -287,9 +288,9 @@ type programReadCountingFS struct {
 	reads map[string]int
 }
 
-func (f *programReadCountingFS) ReadFile(path string) (string, bool) {
+func (f *programReadCountingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	f.mu.Lock()
-	f.reads[path]++
+	f.reads[path.AsString()]++
 	f.mu.Unlock()
 	return f.FS.ReadFile(path)
 }
@@ -358,7 +359,7 @@ func TestBuildContextMetadataDiscoveryPreservesParallelSourceReuse(t *testing.T)
 	if first.err != nil || second.err != nil {
 		t.Fatalf("build programs: first=%v second=%v", first.err, second.err)
 	}
-	firstSource, secondSource := first.program.GetSourceFile(fileName), second.program.GetSourceFile(fileName)
+	firstSource, secondSource := first.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileName)), second.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileName))
 	if firstSource == nil || secondSource == nil {
 		t.Fatal("shared source must be present in both Programs")
 	}
@@ -428,10 +429,10 @@ func TestBuildContextExtendedConfigCrossCycleDoesNotDeadlock(t *testing.T) {
 		host := context.newCompilerHostWithCache(root)
 		context.registerTSConfig(filepath.Join(root, name))
 		_, _ = tsoptions.GetParsedCommandLineOfConfigFile(
-			filepath.Join(root, name),
+			tspath.RootedFilePathFromAbsolute(tspath.NormalizePath(filepath.Join(root, name))),
 			nil,
 			nil,
-			host,
+			tsoptions.NewDefaultParseConfigHost(host.FS()),
 			context.extendedConfigCache,
 		)
 		done <- struct{}{}
@@ -502,7 +503,7 @@ func TestBuildContextWriteInvalidatesExtendedConfigGeneration(t *testing.T) {
 	}
 
 	basePath := tspath.NormalizePath(filepath.Join(root, "base.json"))
-	if err := context.FS().WriteFile(basePath, `{"compilerOptions":{"strict":false}}`); err != nil {
+	if err := context.FS().WriteFile(tspath.RootedFilePathFromAbsolute(basePath), `{"compilerOptions":{"strict":false}}`); err != nil {
 		t.Fatalf("write extended config: %v", err)
 	}
 	after, err := context.parseConfig(root, filepath.Join(root, "b.json"))

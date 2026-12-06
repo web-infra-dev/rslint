@@ -33,7 +33,7 @@ func BenchmarkNoCanvasToImageRepeatedReferences(b *testing.B) {
 			b.ResetTimer()
 			for b.Loop() {
 				linter.LintSingleFile(linter.LintSingleFileOptions{
-					Program: program, File: source.FileName(),
+					Program: program, File: source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
 							Name: no_canvas_to_image.NoCanvasToImageRule.Name, Severity: rule.SeverityError,
@@ -117,7 +117,7 @@ func TestNoCanvasToImageJSDocReferences(t *testing.T) {
 				t.Run(mode, func(t *testing.T) {
 					var diagnostics []rule.RuleDiagnostic
 					linter.LintSingleFile(linter.LintSingleFileOptions{
-						Program: program, File: source.FileName(),
+						Program: program, File: source.FileName().AsString(),
 						GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 							return []rule.ConfiguredRule{{
 								Name: no_canvas_to_image.NoCanvasToImageRule.Name, Severity: rule.SeverityError,

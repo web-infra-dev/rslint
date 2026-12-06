@@ -1,6 +1,9 @@
 package discovery
 
-import rslintconfig "github.com/web-infra-dev/rslint/internal/config"
+import (
+	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/utils"
+)
 
 // collectExplicitGitSources walks only the requested directory entries.
 // The config path has no role in Git boundary selection.
@@ -11,7 +14,7 @@ func (coordinator *discoveryCoordinator) collectExplicitGitSources(ownerDirector
 		if targetsByRoot != nil && targetsByRoot[directory.LexicalPath] == nil && !coordinator.recursiveDirectory(directory.LexicalPath) {
 			continue
 		}
-		if isDefaultDiscoveryExcluded(directory.LexicalPath, coordinator.request.CWD, coordinator.fs.UseCaseSensitiveFileNames()) {
+		if isDefaultDiscoveryExcluded(directory.LexicalPath, coordinator.request.CWD, utils.VFSCaseSensitive(coordinator.fs)) {
 			coordinator.walkStats.directoriesPruned++
 			continue
 		}

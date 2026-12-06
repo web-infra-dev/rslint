@@ -53,7 +53,7 @@ func checkReturn(ctx rule.RuleContext, node *ast.Node, getBindings func() *funct
 	// Upstream's scope lookup also stops at a same-named type declaration.
 	symbol := ctx.Refs.ResolveInFileWithMeaning(callee,
 		ast.SymbolFlagsValue|ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias)
-	if symbol == nil || (!slices.Contains(symbol.Declarations, function) && !reusesEnclosingParameter(function, symbol)) ||
+	if symbol == nil || (!slices.Contains(symbol.Declarations(), function) && !reusesEnclosingParameter(function, symbol)) ||
 		hasTryWithOrActiveUsing(node, function) {
 		return
 	}

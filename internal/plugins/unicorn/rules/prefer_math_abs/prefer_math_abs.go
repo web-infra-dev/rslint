@@ -158,7 +158,7 @@ func canBeBigInt(ctx *rule.RuleContext, evaluator *utils.StaticStringEvaluator, 
 	// when the expression cannot be statically evaluated at the use site.
 	symbol := ctx.Refs.ResolveInFile(utils.SkipAssertionsAndParens(node))
 	if symbol != nil {
-		for _, declaration := range symbol.Declarations {
+		for _, declaration := range symbol.Declarations() {
 			if (ast.IsVariableDeclaration(declaration) || ast.IsParameterDeclaration(declaration)) &&
 				ast.IsIdentifier(declaration.Name()) &&
 				(mentionsBigInt(declaration.Type()) || isBigIntExpression(ctx, evaluator, declaration.Initializer())) {

@@ -236,7 +236,7 @@ func TestBetterDomTraversingEditDemand(t *testing.T) {
 		var diagnostics []rule.RuleDiagnostic
 		linter.LintSingleFile(linter.LintSingleFileOptions{
 			Program: program,
-			File:    file.FileName(),
+			File:    file.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{
 					Name:     better_dom_traversing.BetterDomTraversingRule.Name,

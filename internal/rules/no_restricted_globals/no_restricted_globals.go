@@ -215,8 +215,8 @@ func sourceHasValueBinding(sourceFile *ast.SourceFile, name string) bool {
 		if data == nil {
 			return true
 		}
-		if len(data.Locals) != 0 &&
-			utils.IsValueSymbolDeclaredInFile(data.Locals[name], sourceFile) {
+		if data.Locals.Len() != 0 &&
+			utils.IsValueSymbolDeclaredInFile(data.Locals.Get(name), sourceFile) {
 			return true
 		}
 		if (container.Kind == ast.KindFunctionExpression || container.Kind == ast.KindClassExpression) &&

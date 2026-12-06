@@ -62,15 +62,13 @@ func IsDefaultExcludedPath(filePath string, scanRoot string, useCaseSensitive bo
 	if hasDefaultExcludedSegment(scanRoot, useCaseSensitive) {
 		return true
 	}
+	cs := utils.CaseSensitivityFromBool(useCaseSensitive)
 	if pathsEqual(filePath, scanRoot, useCaseSensitive) ||
-		tspath.StartsWithDirectory(filePath, scanRoot, useCaseSensitive) {
+		tspath.StartsWithDirectory(filePath, scanRoot, cs) {
 		relativePath := tspath.GetRelativePathFromDirectory(
 			scanRoot,
 			filePath,
-			tspath.ComparePathsOptions{
-				CurrentDirectory:          scanRoot,
-				UseCaseSensitiveFileNames: useCaseSensitive,
-			},
+			cs,
 		)
 		return hasDefaultExcludedSegment(relativePath, useCaseSensitive)
 	}

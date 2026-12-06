@@ -120,10 +120,12 @@ func programForResolutionFS(t testing.TB, files map[string]string, fileName stri
 // remaining FS behavior without touching the host filesystem.
 type resolutionFixtureBase struct{ vfs.FS }
 
-func (resolutionFixtureBase) FileExists(string) bool                  { return false }
-func (resolutionFixtureBase) ReadFile(string) (string, bool)          { return "", false }
-func (resolutionFixtureBase) DirectoryExists(string) bool             { return false }
-func (resolutionFixtureBase) GetAccessibleEntries(string) vfs.Entries { return vfs.Entries{} }
+func (resolutionFixtureBase) FileExists(tspath.RootedFilePath) bool           { return false }
+func (resolutionFixtureBase) ReadFile(tspath.RootedFilePath) (string, bool)   { return "", false }
+func (resolutionFixtureBase) DirectoryExists(tspath.RootedDirectoryPath) bool { return false }
+func (resolutionFixtureBase) GetAccessibleEntries(tspath.RootedDirectoryPath) vfs.Entries {
+	return vfs.Entries{}
+}
 
 func TestResolveModuleGenerationAndOptions(t *testing.T) {
 	archive := txtarfs.MustParseFile(t, "testdata/node_resolution.txtar")
@@ -224,7 +226,7 @@ func TestResolveModuleGenerationAndOptions(t *testing.T) {
 		}
 		fileName := tspath.ResolvePath(root, "input.ts")
 		p := programForResolution(t, map[string]string{fileName: "import 'linked';"}, fileName)
-		want := osvfs.FS().Realpath(tspath.ResolvePath(target, "lib/index.js"))
+		want := osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(target, "lib/index.js"))).AsString()
 
 		options := moduleresolver.Options{Modules: []string{"node_modules/custom"}, Aliases: []moduleresolver.Alias{{Name: "virtual", Targets: []string{"linked"}}}}
 		if got := moduleresolver.ResolveModule(p, "virtual", fileName, options); got != want {
@@ -232,7 +234,7 @@ func TestResolveModuleGenerationAndOptions(t *testing.T) {
 		}
 		replacement := tspath.ResolvePath(root, "node_modules/pkg/index.js")
 		options.Aliases = []moduleresolver.Alias{{Name: tspath.ResolvePath(root, "node_modules/custom/linked/lib/index.js"), Targets: []string{replacement}}}
-		if got := moduleresolver.ResolveModule(p, "linked", fileName, options); got != osvfs.FS().Realpath(replacement) {
+		if got := moduleresolver.ResolveModule(p, "linked", fileName, options); got != osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(replacement)).AsString() {
 			t.Errorf("alias before symlink resolution = %q", got)
 		}
 
@@ -693,7 +695,7 @@ func TestResolverEntryFields(t *testing.T) {
 				files[tspath.ResolvePath(root, name)] = strings.ReplaceAll(string(data), "@ROOT@", root)
 			}
 			// Missing virtual UNC paths must not probe a real network share.
-			base := resolutionFixtureBase{iovfs.From(fstest.MapFS{}, osvfs.FS().UseCaseSensitiveFileNames())}
+			base := resolutionFixtureBase{iovfs.From(fstest.MapFS{}, osvfs.FS().CaseSensitivity())}
 			p := programForResolutionFS(t, files, tspath.ResolvePath(root, "input.js"), base)
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
@@ -820,15 +822,15 @@ func TestResolverEntryFieldSymlinks(t *testing.T) {
 	} {
 		var options moduleresolver.Options
 		applyResolverConfig(&options, tc.config)
-		want := osvfs.FS().Realpath(tspath.ResolvePath(root, tc.want))
+		want := osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, tc.want))).AsString()
 		if got, err := moduleresolver.ResolveModuleWithError(p, tc.request, fileName, options); got != want || err != "" {
 			t.Errorf("symlink %q (%v) = %q, %s; want %q", tc.request, tc.config, got, err, want)
 		}
 	}
-	if !osvfs.FS().UseCaseSensitiveFileNames() {
+	if !osvfs.FS().CaseSensitivity().IsCaseSensitive() {
 		options := moduleresolver.Options{MainFields: []moduleresolver.MainField{{Name: []string{"module"}, ForceRelative: true}}}
-		want := osvfs.FS().Realpath(tspath.ResolvePath(root, "main/module.js"))
-		if got := moduleresolver.ResolveModule(p, "./MAIN", fileName, options); tspath.GetCanonicalFileName(got, false) != tspath.GetCanonicalFileName(want, false) {
+		want := osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "main/module.js"))).AsString()
+		if got := moduleresolver.ResolveModule(p, "./MAIN", fileName, options); tspath.CaseInsensitive.Canonicalize(got) != tspath.CaseInsensitive.Canonicalize(want) {
 			t.Errorf("case-insensitive package entry = %q, want %q", got, want)
 		}
 	}
@@ -878,7 +880,7 @@ func TestResolverPackageJSONRequestIsolation(t *testing.T) {
 				files[fmt.Sprintf("%s/src/caller%d/input.js", root, i)] = "export {};"
 			}
 			create := func() *program.Program {
-				return programForResolutionFS(t, files, root+"/input.js", resolutionFixtureBase{iovfs.From(fstest.MapFS{}, true)})
+				return programForResolutionFS(t, files, root+"/input.js", resolutionFixtureBase{iovfs.From(fstest.MapFS{}, tspath.CaseSensitive)})
 			}
 			// Independent cold resolutions also preserve exact error text, suffixes,
 			// and terminal failures when the shared cache is exercised below.
@@ -924,7 +926,7 @@ func TestResolverPackageJSONGenerationIsolation(t *testing.T) {
 	var wants []moduleresolver.Result
 	for _, metadata := range []string{`{"main":"./first.js"}`, `{"main":`, `{"main":"./second.js"}`} {
 		files["/package-cache/node_modules/dep/package.json"] = metadata
-		p := programForResolutionFS(t, files, "/package-cache/input.js", resolutionFixtureBase{iovfs.From(fstest.MapFS{}, true)})
+		p := programForResolutionFS(t, files, "/package-cache/input.js", resolutionFixtureBase{iovfs.From(fstest.MapFS{}, tspath.CaseSensitive)})
 		programs = append(programs, p)
 		wants = append(wants, moduleresolver.Resolve(p, "dep", "/package-cache/input.js", moduleresolver.Options{}))
 	}
@@ -968,7 +970,7 @@ func BenchmarkResolverPackageJSON(b *testing.B) {
 	}
 	options := moduleresolver.Options{Conditions: []string{"node", "import"}, NodeExports: true}
 	create := func(b *testing.B) *program.Program {
-		return programForResolutionFS(b, files, root+"/input.js", resolutionFixtureBase{FS: iovfs.From(fstest.MapFS{}, true)})
+		return programForResolutionFS(b, files, root+"/input.js", resolutionFixtureBase{FS: iovfs.From(fstest.MapFS{}, tspath.CaseSensitive)})
 	}
 	resolve := func(b *testing.B, p *program.Program, importer string) {
 		b.Helper()

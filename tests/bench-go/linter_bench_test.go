@@ -11,7 +11,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
-	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
@@ -250,7 +249,7 @@ func benchmarkRootSourceFiles(b *testing.B, program *compiler.Program) []*ast.So
 	rootFiles := program.CommandLine().FileNames()
 	sourceFiles := make([]*ast.SourceFile, 0, len(rootFiles))
 	for _, fileName := range rootFiles {
-		sourceFile := program.GetSourceFile(tspath.NormalizePath(fileName))
+		sourceFile := program.GetSourceFile(fileName)
 		if sourceFile == nil {
 			b.Fatalf("source file %s not found in program", fileName)
 		}
