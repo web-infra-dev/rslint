@@ -1158,4 +1158,92 @@ describe('apply-disable-directives: final-line EOF offsets and line-boundary ord
     );
     expect(prevLineDisable.diagnostics).toEqual([]);
   });
+
+  test('treats explicit column: null as 0 (distinct from omitted undefined) for disable directives and autofixes', () => {
+    const disabledCode =
+      '// eslint-disable-next-line demo/probe\nbefore();\nafter();\n';
+    const enabledCode = '// ordinary comment\nbefore();\nafter();\n';
+
+    const makeNullColumnPlugin = (
+      form: 'position' | 'range' | 'node',
+    ): LoadedPlugins => ({
+      plugins: [],
+      rules: new Map<string, unknown>([
+        [
+          'demo/probe',
+          {
+            meta: { name: 'probe', fixable: 'code' },
+            create(ctx: RuleContext) {
+              return {
+                Identifier(node: { name?: string; range?: [number, number] }) {
+                  if (node.name !== 'before') return;
+                  if (form === 'position') {
+                    ctx.report({
+                      loc: { line: 2, column: null } as never,
+                      message: 'rename before',
+                      fix: (fixer) =>
+                        fixer.replaceText(node as never, 'changed'),
+                    });
+                  } else if (form === 'range') {
+                    ctx.report({
+                      loc: {
+                        start: { line: 2, column: null },
+                        end: { line: 2, column: 6 },
+                      } as never,
+                      message: 'rename before',
+                      fix: (fixer) =>
+                        fixer.replaceText(node as never, 'changed'),
+                    });
+                  } else {
+                    ctx.report({
+                      node: {
+                        type: 'Identifier',
+                        loc: {
+                          start: { line: 2, column: null },
+                          end: { line: 2, column: 6 },
+                        },
+                      } as never,
+                      message: 'rename before',
+                      fix: (fixer) =>
+                        fixer.replaceText(node as never, 'changed'),
+                    });
+                  }
+                },
+              };
+            },
+          },
+        ],
+      ]),
+    });
+
+    for (const form of ['position', 'range', 'node'] as const) {
+      const suppressed = lintFile(
+        {
+          filePath: `null-col-disabled-${form}.ts`,
+          text: disabledCode,
+          rules: { 'demo/probe': { options: [] } },
+          collectFixes: true,
+          suggestionsMode: 'off',
+        },
+        makeNullColumnPlugin(form),
+      );
+      expect(suppressed.ruleErrors ?? []).toEqual([]);
+      expect(suppressed.diagnostics).toEqual([]);
+      expect(suppressed.fixes).toEqual([]);
+
+      const reported = lintFile(
+        {
+          filePath: `null-col-enabled-${form}.ts`,
+          text: enabledCode,
+          rules: { 'demo/probe': { options: [] } },
+          collectFixes: true,
+          suggestionsMode: 'off',
+        },
+        makeNullColumnPlugin(form),
+      );
+      expect(reported.ruleErrors ?? []).toEqual([]);
+      expect(reported.diagnostics).toHaveLength(1);
+      expect(reported.fixes).toHaveLength(1);
+    }
+  });
 });

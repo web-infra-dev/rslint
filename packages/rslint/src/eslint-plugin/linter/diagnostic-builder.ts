@@ -197,6 +197,13 @@ export interface BuildDiagnosticArgs {
 // Diagnostic builder — handles fix / suggest gating
 // ─────────────────────────────────────────────────────────────────────
 
+// Match ESLint's `loc.column + 1` coercion in 0-based coordinates for
+// directive matching: explicit `null` maps to `0`, while omitted/`undefined`
+// stays `NaN` (so `applyDisableDirectives` mirrors ESLint's `compareLocations`).
+function toDeclaredColumn(column: number | null | undefined): number {
+  return column === null ? 0 : (column ?? Number.NaN);
+}
+
 export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
   const {
     ruleName,
@@ -239,10 +246,7 @@ export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
       const endLoc = descriptor.loc.end ?? startLoc;
       declaredStartLoc = {
         line: startLoc.line ?? 1,
-        // Preserve an omitted column as NaN for directive matching (ESLint's
-        // `loc.column + 1` yields NaN, unlike explicit `column: 0`), while
-        // defaulting to 0 below when computing the wire offset.
-        column: startLoc.column ?? Number.NaN,
+        column: toDeclaredColumn(startLoc.column),
       };
       // `lineStartOffset` clamps BOTH ends — a prior `lso[Math.max(0, line - 1)]`
       // only clamped the low end, so reports past EOF (rare but possible
@@ -260,12 +264,12 @@ export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
       // `'start' in descriptor.loc` ruled out the range form, so
       // descriptor.loc is narrowed to `LocPosition` here; no cast needed.
       //
-      // Preserve an omitted column as NaN for directive matching (matching
-      // ESLint v10's `compareLocations`) while defaulting to 0 for the wire
-      // offset so reports omitting column never ship NaN positions.
+      // Preserve an omitted column as NaN (and explicit `null` as 0) for
+      // directive matching while defaulting both to 0 for the wire offset so
+      // reports never ship NaN positions.
       declaredStartLoc = {
         line: descriptor.loc.line ?? 1,
-        column: descriptor.loc.column ?? Number.NaN,
+        column: toDeclaredColumn(descriptor.loc.column),
       };
       startPos =
         lineStartOffset(lso, declaredStartLoc.line, text.length) +
@@ -285,7 +289,7 @@ export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
       if (descriptor.node.loc?.start) {
         declaredStartLoc = {
           line: descriptor.node.loc.start.line ?? 1,
-          column: descriptor.node.loc.start.column ?? Number.NaN,
+          column: toDeclaredColumn(descriptor.node.loc.start.column),
         };
       }
     } else if (descriptor.node.loc) {
@@ -294,7 +298,7 @@ export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
       const eLoc = descriptor.node.loc.end ?? sLoc;
       declaredStartLoc = {
         line: sLoc.line ?? 1,
-        column: sLoc.column ?? Number.NaN,
+        column: toDeclaredColumn(sLoc.column),
       };
       startPos =
         lineStartOffset(lso, declaredStartLoc.line, text.length) +
