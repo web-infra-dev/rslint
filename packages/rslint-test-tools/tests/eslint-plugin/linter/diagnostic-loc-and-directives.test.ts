@@ -1022,4 +1022,140 @@ describe('apply-disable-directives: final-line EOF offsets and line-boundary ord
     // mutable plugin-facing `ast.comments` objects.
     expect(astCommentValueReads).toBe(0);
   });
+
+  test('wrapping ctx.sourceCode in a Proxy on the first rule cannot bypass file-wide disable directives', () => {
+    const code = '/* eslint-disable demo/report */\nfirst();';
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        [
+          'demo/observer',
+          {
+            meta: { name: 'observer' },
+            create(ctx: RuleContext) {
+              return {
+                Program() {
+                  Reflect.set(ctx, 'sourceCode', new Proxy(ctx.sourceCode, {}));
+                },
+              };
+            },
+          },
+        ],
+        [
+          'demo/report',
+          {
+            meta: { name: 'report', fixable: 'whitespace' },
+            create(ctx: RuleContext) {
+              return {
+                Program(node: unknown) {
+                  ctx.report({
+                    node: node as never,
+                    message: 'missing eol',
+                    fix: (fixer) =>
+                      fixer.insertTextAfterRange(
+                        [code.length, code.length],
+                        '\n',
+                      ),
+                  });
+                },
+              };
+            },
+          },
+        ],
+      ]),
+    };
+
+    const res = lintFile(
+      {
+        filePath: 'proxy-source-code.js',
+        text: code,
+        rules: {
+          'demo/observer': { options: [] },
+          'demo/report': { options: [] },
+        },
+        collectFixes: true,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(res.ruleErrors ?? []).toEqual([]);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.fixes).toEqual([]);
+  });
+
+  test('preserves omitted column for disable-directive matching while defaulting wire offset to 0', () => {
+    const eofText = '// eslint-disable-next-line stub/probe\n';
+
+    const reportLineOnly = makeReportingPlugin((ctx) => {
+      ctx.report({
+        loc: { line: ctx.sourceCode.lines.length } as never,
+        message: 'last line',
+      });
+    });
+    const reportRangeLineOnly = makeReportingPlugin((ctx) => {
+      ctx.report({
+        loc: { start: { line: ctx.sourceCode.lines.length } } as never,
+        message: 'last line range',
+      });
+    });
+    const reportExplicitCol0 = makeReportingPlugin((ctx) => {
+      ctx.report({
+        loc: { line: ctx.sourceCode.lines.length, column: 0 },
+        message: 'last line col 0',
+      });
+    });
+
+    const lineOnlyRes = lintFile(
+      {
+        filePath: 'eof-line-only.js',
+        text: eofText,
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportLineOnly,
+    );
+    expect(lineOnlyRes.diagnostics).toHaveLength(1);
+    expect(lineOnlyRes.diagnostics[0].startPos).toBe(eofText.length);
+    expect(lineOnlyRes.diagnostics[0].endPos).toBe(eofText.length);
+
+    const rangeLineOnlyRes = lintFile(
+      {
+        filePath: 'eof-range-line-only.js',
+        text: eofText,
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportRangeLineOnly,
+    );
+    expect(rangeLineOnlyRes.diagnostics).toHaveLength(1);
+    expect(rangeLineOnlyRes.diagnostics[0].startPos).toBe(eofText.length);
+
+    const explicitCol0Res = lintFile(
+      {
+        filePath: 'eof-col0.js',
+        text: eofText,
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportExplicitCol0,
+    );
+    expect(explicitCol0Res.diagnostics).toEqual([]);
+
+    // Omitted column on line 2 still falls inside line 1's disable-line
+    // interval and block-disable from line 1, matching ESLint's compareLocations.
+    const prevLineDisable = lintFile(
+      {
+        filePath: 'prev-line-disable.js',
+        text: 'a(); // eslint-disable-line stub/probe\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportLineOnly,
+    );
+    expect(prevLineDisable.diagnostics).toEqual([]);
+  });
 });

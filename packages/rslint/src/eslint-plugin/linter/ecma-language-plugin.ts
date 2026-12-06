@@ -622,11 +622,10 @@ function lintFileBody(
 
   // ── 7. apply disable directives (UTF-16 units) ──────────────────
   //
-  // Pulls comments via the first rule's SourceCode — every ruleContext
-  // shares the same source text so any of them works. The lazy tokenize
-  // inside SourceCode is cached, so this triggers at most one extra
-  // tokenize per file (zero if a rule already called getAllComments /
-  // similar during the visit pass).
+  // Reads engine-private directives directly from the worker-owned
+  // `sharedSourceCode` rather than a rule's `ctx.sourceCode`, so a plugin
+  // that wraps or replaces `ctx.sourceCode` on its own context cannot bypass
+  // file-wide disable directives.
   //
   // Skip entirely when no rule contexts or no staged diagnostics exist:
   // zero diagnostics → nothing to filter, avoiding comment materialization on
@@ -635,9 +634,7 @@ function lintFileBody(
     ruleContexts.length === 0 || staged.length === 0
       ? staged
       : applyDisableDirectives({
-          directives: getEngineDisableDirectives(
-            ruleContexts[0].ctx.sourceCode,
-          ),
+          directives: getEngineDisableDirectives(sharedSourceCode),
           diagnostics: staged,
           lineStartOffsets: lso,
         });

@@ -239,7 +239,10 @@ export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
       const endLoc = descriptor.loc.end ?? startLoc;
       declaredStartLoc = {
         line: startLoc.line ?? 1,
-        column: startLoc.column ?? 0,
+        // Preserve an omitted column as NaN for directive matching (ESLint's
+        // `loc.column + 1` yields NaN, unlike explicit `column: 0`), while
+        // defaulting to 0 below when computing the wire offset.
+        column: startLoc.column ?? Number.NaN,
       };
       // `lineStartOffset` clamps BOTH ends — a prior `lso[Math.max(0, line - 1)]`
       // only clamped the low end, so reports past EOF (rare but possible
@@ -248,7 +251,7 @@ export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
       // zero-width position at EOF instead.
       startPos =
         lineStartOffset(lso, declaredStartLoc.line, text.length) +
-        declaredStartLoc.column;
+        (startLoc.column ?? 0);
       endPos =
         lineStartOffset(lso, endLoc.line ?? 1, text.length) +
         (endLoc.column ?? 0);
@@ -257,18 +260,16 @@ export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
       // `'start' in descriptor.loc` ruled out the range form, so
       // descriptor.loc is narrowed to `LocPosition` here; no cast needed.
       //
-      // `line ?? 1` + `column ?? 0` mirror the range-form branch above
-      // and ESLint v10's `lib/linter/file-report.js` defaults. Plugin
-      // code that reports `{ loc: { line: 5 } }` (omitting column) was
-      // otherwise computing `lineStartOffset(...) + undefined === NaN`
-      // and shipping NaN positions to the wire.
+      // Preserve an omitted column as NaN for directive matching (matching
+      // ESLint v10's `compareLocations`) while defaulting to 0 for the wire
+      // offset so reports omitting column never ship NaN positions.
       declaredStartLoc = {
         line: descriptor.loc.line ?? 1,
-        column: descriptor.loc.column ?? 0,
+        column: descriptor.loc.column ?? Number.NaN,
       };
       startPos =
         lineStartOffset(lso, declaredStartLoc.line, text.length) +
-        declaredStartLoc.column;
+        (descriptor.loc.column ?? 0);
       endPos = startPos;
     }
   } else if (descriptor.node) {
@@ -284,7 +285,7 @@ export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
       if (descriptor.node.loc?.start) {
         declaredStartLoc = {
           line: descriptor.node.loc.start.line ?? 1,
-          column: descriptor.node.loc.start.column ?? 0,
+          column: descriptor.node.loc.start.column ?? Number.NaN,
         };
       }
     } else if (descriptor.node.loc) {
@@ -293,11 +294,11 @@ export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
       const eLoc = descriptor.node.loc.end ?? sLoc;
       declaredStartLoc = {
         line: sLoc.line ?? 1,
-        column: sLoc.column ?? 0,
+        column: sLoc.column ?? Number.NaN,
       };
       startPos =
         lineStartOffset(lso, declaredStartLoc.line, text.length) +
-        declaredStartLoc.column;
+        (sLoc.column ?? 0);
       endPos =
         lineStartOffset(lso, eLoc.line, text.length) + (eLoc.column ?? 0);
     } else {
