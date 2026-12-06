@@ -57,7 +57,11 @@ import {
   type Token,
 } from '../../languages/js/token-builder.js';
 import type { ESTreeNode } from '../../languages/js/types.js';
-import { parseInlineDirective } from './directive-comments.js';
+import {
+  parseInlineDirective,
+  type DisableDirective,
+  type ParsedInlineDirective,
+} from './directive-comments.js';
 
 // ─────────────────────────────────────────────────────────────────────
 // Types
@@ -204,12 +208,7 @@ export interface SourceCode {
       message: string;
       loc: { start: LocPosition; end: LocPosition };
     }>;
-    directives: Array<{
-      type: 'disable' | 'enable' | 'disable-next-line' | 'disable-line';
-      node: Comment;
-      value: string;
-      justification: string;
-    }>;
+    directives: DisableDirective[];
   };
 }
 
@@ -413,10 +412,28 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   // them. Caching the original error and re-throwing on every access
   // ensures each downstream consumer records its own `ruleErrors` entry.
   let _scopeError: Error | null = null;
+  let _parsedInlineDirectives: Array<{
+    comment: Comment;
+    parsed: ParsedInlineDirective;
+  }> | null = null;
   let _inlineConfigNodes: Comment[] | null = null;
   let _disableDirectives: ReturnType<
     SourceCode['getDisableDirectives']
   > | null = null;
+  const ensureParsedInlineDirectives = (): Array<{
+    comment: Comment;
+    parsed: ParsedInlineDirective;
+  }> => {
+    if (_parsedInlineDirectives != null) return _parsedInlineDirectives;
+    const entries: Array<{ comment: Comment; parsed: ParsedInlineDirective }> =
+      [];
+    for (const comment of ensureComments()) {
+      const parsed = parseInlineDirective(comment);
+      if (parsed !== null) entries.push({ comment, parsed });
+    }
+    _parsedInlineDirectives = entries;
+    return entries;
+  };
   // Cache for the merged tokens+comments stream produced by
   // `streamFor(true)`. SourceCode is single-file/single-threaded; once
   // the stream is built it's immutable for the rest of the file's
@@ -1362,22 +1379,20 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     // ── inline config ──
     getInlineConfigNodes() {
       // Single-sourced with `getDisableDirectives` and `applyDisableDirectives`
-      // via `parseInlineDirective` (uses `@eslint/plugin-kit` for full Unicode
-      // whitespace, skips Shebang, and restricts Line comments to line-scoped
-      // disable directives, matching ESLint v10). Cached on first call.
+      // via `ensureParsedInlineDirectives` (uses `@eslint/plugin-kit` once per
+      // file for full Unicode whitespace, skips Shebang, and restricts Line
+      // comments to line-scoped disable directives, matching ESLint v10).
       if (_inlineConfigNodes != null) return _inlineConfigNodes;
-      _inlineConfigNodes = ensureComments().filter(
-        (comment) => parseInlineDirective(comment) !== null,
+      _inlineConfigNodes = ensureParsedInlineDirectives().map(
+        (entry) => entry.comment,
       );
       return _inlineConfigNodes;
     },
 
     /**
-     * Mirrors ESLint v10's `SourceCode.getDisableDirectives()`. Parses
-     * each `eslint-disable*` / `rslint-disable*` / `*-enable` comment into a
-     * structured Directive (type / node / value / justification) and
-     * collects parse problems (e.g. multi-line `*-disable-line`). Cached on
-     * first call.
+     * Mirrors ESLint v10's `SourceCode.getDisableDirectives()`. Reuses the
+     * per-file parsed inline directive cache and collects parse problems
+     * (e.g. multi-line `*-disable-line`). Cached on first call.
      */
     getDisableDirectives() {
       if (_disableDirectives != null) return _disableDirectives;
@@ -1386,16 +1401,10 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
         message: string;
         loc: { start: LocPosition; end: LocPosition };
       }> = [];
-      const directives: Array<{
-        type: 'disable' | 'enable' | 'disable-next-line' | 'disable-line';
-        node: Comment;
-        value: string;
-        justification: string;
-      }> = [];
+      const directives: DisableDirective[] = [];
 
-      for (const comment of ensureComments()) {
-        const parsed = parseInlineDirective(comment);
-        if (!parsed || parsed.disableKind === null) continue;
+      for (const { comment, parsed } of ensureParsedInlineDirectives()) {
+        if (parsed.disableKind === null) continue;
 
         if (
           parsed.disableKind === 'disable-line' &&

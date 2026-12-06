@@ -607,4 +607,195 @@ describe('apply-disable-directives: final-line EOF offsets and line-boundary ord
       expect(res.diagnostics).toEqual([]);
     }
   });
+
+  test('preserves column -1 diagnostics on disabled lines (no-abusive-eslint-disable / no-unlimited-disable)', () => {
+    // Line 1 wildcard disable-line: rules reporting at column -1 must survive
+    // with wire startPos clamped to 0, matching ESLint v10.
+    const reportAtNegCol = (line: number) =>
+      makeReportingPlugin((ctx) => {
+        ctx.report({
+          loc: {
+            start: { line, column: -1 },
+            end: { line, column: 20 },
+          },
+          message: 'unlimited disable',
+        });
+      });
+
+    const line1 = lintFile(
+      {
+        filePath: 'first-line.js',
+        text: 'value(); // eslint-disable-line\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAtNegCol(1),
+    );
+    expect(line1.diagnostics).toHaveLength(1);
+    expect(line1.diagnostics[0].startPos).toBe(0);
+
+    // Consecutive line disables: line 2's column -1 must not wrap onto line 1.
+    const line2 = lintFile(
+      {
+        filePath: 'second-line.js',
+        text: 'a(); // eslint-disable-line\nb(); // eslint-disable-line\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAtNegCol(2),
+    );
+    expect(line2.diagnostics).toHaveLength(1);
+
+    // First-line block disable: column -1 is before (1, 0), so it survives.
+    const block1 = lintFile(
+      {
+        filePath: 'block-first-line.js',
+        text: '/* eslint-disable */\nvalue();\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAtNegCol(1),
+    );
+    expect(block1.diagnostics).toHaveLength(1);
+    expect(block1.diagnostics[0].startPos).toBe(0);
+  });
+
+  test('matches declared line and column before wire clamping for out-of-range locs', () => {
+    const reportAt = (line: number, column: number) =>
+      makeReportingPlugin((ctx) => {
+        ctx.report({
+          loc: { line, column },
+          message: 'out-of-range',
+        });
+      });
+
+    // 1-line file without trailing newline: { line: 2, column: 0 } survives
+    // line 1's disable-line (wire startPos clamps to EOF), while disable-next-line
+    // targeting line 2 suppresses it.
+    const noEolDisableLine = 'value(); // eslint-disable-line stub/probe';
+    const survived = lintFile(
+      {
+        filePath: 'no-eol.js',
+        text: noEolDisableLine,
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAt(2, 0),
+    );
+    expect(survived.diagnostics).toHaveLength(1);
+    expect(survived.diagnostics[0].startPos).toBe(noEolDisableLine.length);
+
+    const suppressedByNextLine = lintFile(
+      {
+        filePath: 'no-eol-next.js',
+        text: 'value(); // eslint-disable-next-line stub/probe',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAt(2, 0),
+    );
+    expect(suppressedByNextLine.diagnostics).toEqual([]);
+
+    // { line: 1, column: 999 } stays on line 1 (not overflowed onto line 2).
+    const overflowCol = lintFile(
+      {
+        filePath: 'overflow-col.js',
+        text: 'a();\nb(); // eslint-disable-line stub/probe\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAt(1, 999),
+    );
+    expect(overflowCol.diagnostics).toHaveLength(1);
+
+    // { line: 0, column: 0 } is not collapsed onto line 1's disable-line.
+    const lineZero = lintFile(
+      {
+        filePath: 'line-zero.js',
+        text: 'a(); // eslint-disable-line stub/probe\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      reportAt(0, 0),
+    );
+    expect(lineZero.diagnostics).toHaveLength(1);
+  });
+
+  test('parses comments at most once across getInlineConfigNodes, getDisableDirectives, and suppression', () => {
+    const comments = Array.from(
+      { length: 100 },
+      (_, i) => `/* note ${i} */`,
+    ).join('\n');
+    const code = `${comments}\n/* eslint-disable */\nalert(1);\n`;
+    let valueReads = 0;
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        [
+          'stub/inspect',
+          {
+            meta: { name: 'inspect' },
+            create(ctx: RuleContext) {
+              return {
+                Program() {
+                  // Materialize comment objects before any directive parsing,
+                  // then instrument `.value` on each comment to count exact
+                  // parse passes across all three consumers.
+                  const astComments = (
+                    ctx.sourceCode.ast as unknown as {
+                      comments: Array<{ value: string }>;
+                    }
+                  ).comments;
+                  expect(astComments).toHaveLength(101);
+                  for (const comment of astComments) {
+                    const raw = comment.value;
+                    Object.defineProperty(comment, 'value', {
+                      configurable: true,
+                      enumerable: true,
+                      get() {
+                        valueReads++;
+                        return raw;
+                      },
+                    });
+                  }
+                  const inline1 = ctx.sourceCode.getInlineConfigNodes();
+                  const inline2 = ctx.sourceCode.getInlineConfigNodes();
+                  expect(inline1).toBe(inline2);
+                  expect(inline1).toHaveLength(1);
+                  const disables1 = ctx.sourceCode.getDisableDirectives();
+                  const disables2 = ctx.sourceCode.getDisableDirectives();
+                  expect(disables1).toBe(disables2);
+                  expect(disables1.directives).toHaveLength(1);
+                },
+                CallExpression(node: unknown) {
+                  ctx.report({ node: node as never, message: 'hit' });
+                },
+              };
+            },
+          },
+        ],
+      ]),
+    };
+    const res = lintFile(
+      {
+        filePath: 'single-pass.js',
+        text: code,
+        rules: { 'stub/inspect': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(res.diagnostics).toEqual([]);
+    // 100 ordinary block comments + 1 disable directive = 101 total parses
+    // across getInlineConfigNodes, getDisableDirectives, and suppression.
+    expect(valueReads).toBe(101);
+  });
 });

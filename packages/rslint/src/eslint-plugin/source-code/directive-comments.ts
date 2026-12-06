@@ -16,6 +16,13 @@ export interface ParsedInlineDirective {
   readonly disableKind: DisableDirectiveKind | null;
 }
 
+export interface DisableDirective {
+  type: DisableDirectiveKind;
+  node: Comment;
+  value: string;
+  justification: string;
+}
+
 const DISABLE_LABEL_KIND: ReadonlyMap<string, DisableDirectiveKind> = new Map([
   ['eslint-disable', 'disable'],
   ['rslint-disable', 'disable'],

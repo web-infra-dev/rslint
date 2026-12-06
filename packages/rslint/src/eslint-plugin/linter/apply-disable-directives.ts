@@ -1,35 +1,41 @@
 /**
  * Per-file `eslint-disable` / `rslint-disable` / `*-enable` diagnostic filter.
  *
- * Mirrors both ESLint v10's independent block/line suppression semantics and
- * Go's `internal/rule/disable_manager.go`:
+ * Mirrors ESLint v10's independent block/line suppression semantics using
+ * declared 1-based line / 0-based column locations:
  *
  *   1. Block directives (`/* eslint-disable rule *\/` ... `/* eslint-enable
  *      rule *\/`) form an ordered stream of open-ended disable/enable events
- *      compared against `diagnostic.startPos`.
+ *      compared against each diagnostic's declared `(line, column)`.
  *   2. Line directives (`// eslint-disable-line`,
  *      `// eslint-disable-next-line`) are indexed directly by 1-based target
- *      line number (`Map<line, Set<ruleId> | null>`), avoiding synthetic
- *      offset-interval clamping around EOF or same-line directive collisions.
+ *      line number (`Map<line, Set<ruleId> | null>`), matching reports with
+ *      `column >= 0` on that line (preserving ESLint's `column: -1` bypass used
+ *      by rules like `unicorn/no-abusive-eslint-disable` and
+ *      `@eslint-community/eslint-comments/no-unlimited-disable`).
  *
- * Block and line directives are independent: a line directive never clears an
- * active block disable, and a block enable never clears a line disable.
- * Unused-directive reporting is intentionally omitted (making line-then-block
- * suppression order-independent), and line lookup uses the diagnostic's clamped
- * UTF-16 `startPos` to match Go's offset-based `DisableManager`.
+ * Directives are consumed directly from `sourceCode.getDisableDirectives()`
+ * so comments are parsed at most once per file. Unused-directive reporting is
+ * intentionally omitted (making line-then-block suppression order-independent).
  */
 
-import type { Comment } from '../../languages/js/token-builder.js';
-import type { Diagnostic } from './diagnostic-builder.js';
-import { offsetToLineColumn } from '../../languages/js/positions.js';
+import {
+  getDiagnosticStartLoc,
+  type Diagnostic,
+} from './diagnostic-builder.js';
+import {
+  offsetToLineColumn,
+  type LocPosition,
+} from '../../languages/js/positions.js';
 import {
   parseDirectiveRuleIds,
-  parseInlineDirective,
+  type DisableDirective,
 } from '../source-code/directive-comments.js';
 
 interface BlockDirective {
   type: 'disable' | 'enable';
-  pos: number;
+  line: number;
+  column: number;
   // null = applies to all rules; otherwise the specific rule id this
   // directive targets.
   ruleId: string | null;
@@ -42,7 +48,7 @@ interface BlockDirective {
 type LineDisableEntry = Set<string> | null;
 
 export interface ApplyDisableOptions {
-  comments: readonly Comment[];
+  directives: readonly DisableDirective[];
   diagnostics: readonly Diagnostic[];
   lineStartOffsets: readonly number[];
 }
@@ -58,8 +64,9 @@ export function applyDisableDirectives(
   opts: ApplyDisableOptions,
 ): Diagnostic[] {
   if (opts.diagnostics.length === 0) return [];
+  if (opts.directives.length === 0) return opts.diagnostics.slice();
 
-  const { blockDirectives, lineDisabled } = collectDirectives(opts.comments);
+  const { blockDirectives, lineDisabled } = collectDirectives(opts.directives);
 
   if (blockDirectives.length === 0 && lineDisabled.size === 0) {
     return opts.diagnostics.slice();
@@ -67,13 +74,21 @@ export function applyDisableDirectives(
 
   const out: Diagnostic[] = [];
   for (const d of opts.diagnostics) {
+    const loc =
+      getDiagnosticStartLoc(d) ??
+      (opts.lineStartOffsets.length === 0
+        ? { line: 1, column: d.startPos }
+        : offsetToLineColumn(d.startPos, opts.lineStartOffsets));
     if (
       lineDisabled.size > 0 &&
-      isLineDisabled(lineDisabled, d, opts.lineStartOffsets)
+      isLineDisabled(lineDisabled, loc, d.ruleName)
     ) {
       continue;
     }
-    if (blockDirectives.length > 0 && isBlockDisabled(blockDirectives, d)) {
+    if (
+      blockDirectives.length > 0 &&
+      isBlockDisabled(blockDirectives, loc, d.ruleName)
+    ) {
       continue;
     }
     out.push(d);
@@ -90,56 +105,55 @@ interface CollectedDirectives {
   lineDisabled: Map<number, LineDisableEntry>;
 }
 
-function collectDirectives(comments: readonly Comment[]): CollectedDirectives {
+function collectDirectives(
+  directives: readonly DisableDirective[],
+): CollectedDirectives {
   const blockDirectives: BlockDirective[] = [];
   const lineDisabled = new Map<number, LineDisableEntry>();
 
-  for (const c of comments) {
-    const parsed = parseInlineDirective(c);
-    if (!parsed || parsed.disableKind === null) continue;
+  for (const d of directives) {
+    const ruleIds = parseDirectiveRuleIds(d.value);
 
-    if (
-      parsed.disableKind === 'disable-line' &&
-      c.loc.start.line !== c.loc.end.line
-    ) {
-      continue;
-    }
-
-    const ruleIds = parseDirectiveRuleIds(parsed.value);
-
-    if (parsed.disableKind === 'disable' || parsed.disableKind === 'enable') {
-      pushPerRule(blockDirectives, parsed.disableKind, c.range[0], ruleIds);
+    if (d.type === 'disable' || d.type === 'enable') {
+      pushPerRule(
+        blockDirectives,
+        d.type,
+        d.node.loc.start.line,
+        d.node.loc.start.column,
+        ruleIds,
+      );
     } else {
       // `disable-next-line` anchors on `loc.end.line + 1` so a multi-line
       // block comment suppresses the line after it closes; `disable-line`
       // targets its own line (`loc.start.line`).
       const targetLine =
-        parsed.disableKind === 'disable-line'
-          ? c.loc.start.line
-          : c.loc.end.line + 1;
+        d.type === 'disable-line'
+          ? d.node.loc.start.line
+          : d.node.loc.end.line + 1;
       addLineDisable(lineDisabled, targetLine, ruleIds);
     }
   }
 
-  blockDirectives.sort(byPos);
+  blockDirectives.sort(byLoc);
   return { blockDirectives, lineDisabled };
 }
 
-function byPos(a: BlockDirective, b: BlockDirective): number {
-  return a.pos - b.pos;
+function byLoc(a: BlockDirective, b: BlockDirective): number {
+  return a.line - b.line || a.column - b.column;
 }
 
 function pushPerRule(
   dst: BlockDirective[],
   type: 'disable' | 'enable',
-  pos: number,
+  line: number,
+  column: number,
   ruleIds: string[] | null,
 ): void {
   if (ruleIds === null) {
-    dst.push({ type, pos, ruleId: null });
+    dst.push({ type, line, column, ruleId: null });
     return;
   }
-  for (const r of ruleIds) dst.push({ type, pos, ruleId: r });
+  for (const r of ruleIds) dst.push({ type, line, column, ruleId: r });
 }
 
 function addLineDisable(
@@ -162,27 +176,32 @@ function addLineDisable(
 
 function isLineDisabled(
   lineDisabled: ReadonlyMap<number, LineDisableEntry>,
-  diagnostic: Diagnostic,
-  lineStartOffsets: readonly number[],
+  loc: LocPosition,
+  ruleName: string,
 ): boolean {
-  const line =
-    lineStartOffsets.length === 0
-      ? 1
-      : offsetToLineColumn(diagnostic.startPos, lineStartOffsets).line;
-  const entry = lineDisabled.get(line);
+  // ESLint starts line-disable ranges at 0-based column 0 (1-based column 1),
+  // so `column: -1` diagnostics stay unsuppressed even on the disabled line.
+  if (loc.column < 0) return false;
+  const entry = lineDisabled.get(loc.line);
   if (entry === undefined) return false;
-  return entry === null || entry.has(diagnostic.ruleName);
+  return entry === null || entry.has(ruleName);
 }
 
 function isBlockDisabled(
   sortedDirectives: readonly BlockDirective[],
-  diagnostic: Diagnostic,
+  loc: LocPosition,
+  ruleName: string,
 ): boolean {
   let active = 0;
   for (let i = 0; i < sortedDirectives.length; i++) {
     const dir = sortedDirectives[i];
-    if (dir.pos > diagnostic.startPos) break;
-    if (dir.ruleId === null || dir.ruleId === diagnostic.ruleName) {
+    if (!(
+      dir.line < loc.line ||
+      (dir.line === loc.line && dir.column <= loc.column)
+    )) {
+      break;
+    }
+    if (dir.ruleId === null || dir.ruleId === ruleName) {
       if (dir.type === 'disable') {
         active++;
       } else {

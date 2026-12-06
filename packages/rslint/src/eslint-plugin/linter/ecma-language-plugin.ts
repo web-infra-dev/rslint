@@ -632,7 +632,8 @@ function lintFileBody(
     ruleContexts.length === 0 || staged.length === 0
       ? staged
       : applyDisableDirectives({
-          comments: ruleContexts[0].ctx.sourceCode.getAllComments(),
+          directives:
+            ruleContexts[0].ctx.sourceCode.getDisableDirectives().directives,
           diagnostics: staged,
           lineStartOffsets: lso,
         });
