@@ -13,7 +13,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/discovery"
-	"github.com/web-infra-dev/rslint/internal/output"
 	"github.com/web-infra-dev/rslint/internal/suppressions"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
@@ -155,10 +154,6 @@ func validateTypeCheckOnlyFlags(typeCheckOnly, fix bool, ruleFlags []string) (in
 // A non-zero fatalExitCode means the caller should return it immediately
 // (the diagnostic was already printed to stderr).
 func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int) {
-	return parseLintFlagsWithOptions(argv, true)
-}
-
-func parseLintFlagsWithOptions(argv []string, validateFormat bool) (args lintArgs, help bool, fatalExitCode int) {
 	fs := flag.NewFlagSet("rslint", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
@@ -251,12 +246,6 @@ func parseLintFlagsWithOptions(argv []string, validateFormat bool) (args lintArg
 	if norm.missingValueErr != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", norm.missingValueErr)
 		return args, help, 2
-	}
-	if validateFormat {
-		if _, err := output.ParseFormat(args.Format); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return args, help, 2
-		}
 	}
 	if len(suppressRuleFlags) > 0 {
 		rules := []string{}

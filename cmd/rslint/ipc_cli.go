@@ -214,10 +214,10 @@ func runCLI(args []string, explicitIPC bool) int {
 }
 
 func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
-	// Explicit IPC sessions may override `format` via the `init` payload, so
-	// defer format validation until after the payload is merged below. Direct
-	// invocations validate immediately and fail fast without waiting for init.
-	baseArgs, help, parseFatal := parseLintFlagsWithOptions(args, !explicitIPC)
+	// Format validation runs once below after merging `init.format` (before
+	// config discovery) so both the default IPC entry and `--cli` honor host
+	// format overrides over an invalid argv `--format`.
+	baseArgs, help, parseFatal := parseLintFlags(args)
 	if parseFatal != 0 && !explicitIPC {
 		// Direct invocations without `--cli` may have no IPC peer sending
 		// `init`; fail fast instead of blocking on the 60s init timeout.

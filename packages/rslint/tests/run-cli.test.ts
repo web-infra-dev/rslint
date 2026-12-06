@@ -331,33 +331,60 @@ describe('runCLI', () => {
       }
 
       // IPC host startup format overrides an invalid argv format before
-      // format validation runs, matching main.
-      const stdout = new PassThrough();
-      const stderr = new PassThrough();
-      let out = '';
-      let err = '';
-      stdout.on('data', (chunk) => {
-        out += String(chunk);
-      });
-      stderr.on('data', (chunk) => {
-        err += String(chunk);
-      });
-      const exitCode = await runEngine({
-        binPath: resolveRslintBinary(),
-        goArgs: ['--cli', '--format=stylish', 'input.js'],
-        cwd,
-        stdout,
-        stderr,
-        extraInit: { format: 'jsonline' },
-      });
-      expect(exitCode, err).toBe(1);
-      const lines = out
-        .trim()
-        .split('\n')
-        .filter((line) => line.length > 0);
-      expect(lines.length).toBeGreaterThan(0);
-      const parsed = JSON.parse(lines[0]) as { ruleName?: string };
-      expect(parsed.ruleName).toBe('no-debugger');
+      // format validation runs on both the explicit `--cli` and default IPC
+      // entries, while invalid formats without an override still fail with exit 2.
+      for (const goArgs of [
+        ['--cli', '--format=stylish', 'input.js'],
+        ['--format=stylish', 'input.js'],
+      ]) {
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        let out = '';
+        let err = '';
+        stdout.on('data', (chunk) => {
+          out += String(chunk);
+        });
+        stderr.on('data', (chunk) => {
+          err += String(chunk);
+        });
+        const exitCode = await runEngine({
+          binPath: resolveRslintBinary(),
+          goArgs,
+          cwd,
+          stdout,
+          stderr,
+          extraInit: { format: 'jsonline' },
+        });
+        expect(exitCode, `${goArgs.join(' ')}: ${err}`).toBe(1);
+        const lines = out
+          .trim()
+          .split('\n')
+          .filter((line) => line.length > 0);
+        expect(lines.length).toBeGreaterThan(0);
+        const parsed = JSON.parse(lines[0]) as { ruleName?: string };
+        expect(parsed.ruleName).toBe('no-debugger');
+
+        const badStdout = new PassThrough();
+        const badStderr = new PassThrough();
+        let badOut = '';
+        let badErr = '';
+        badStdout.on('data', (chunk) => {
+          badOut += String(chunk);
+        });
+        badStderr.on('data', (chunk) => {
+          badErr += String(chunk);
+        });
+        const badExit = await runEngine({
+          binPath: resolveRslintBinary(),
+          goArgs,
+          cwd,
+          stdout: badStdout,
+          stderr: badStderr,
+        });
+        expect(badExit, `${goArgs.join(' ')} without override`).toBe(2);
+        expect(badOut).toBe('');
+        expect(badErr).toBe('');
+      }
     } finally {
       await cleanupTempDir(cwd);
     }

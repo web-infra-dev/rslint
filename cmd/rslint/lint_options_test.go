@@ -152,7 +152,6 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 			{"--rule", "--fix", "a.js"},
 			{"a.js", "--suppress-rule"},
 			{"a.js", "--suppressions-location"},
-			{"--format", "stylish", "a.js"},
 			{"--init=maybe", "a.js"},
 			{"--init=1", "a.js"},
 			{"--init", "--init=maybe"},
@@ -193,11 +192,11 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 				timingArgs.Timing, timingArgs.TimingLimit, timingArgs.Positional, timingCode)
 		}
 
-		// Deferred format validation allows an explicit IPC host to override an
-		// invalid argv format via init.format before validation runs.
-		deferredArgs, _, deferredCode := parseLintFlagsWithOptions([]string{"--format=stylish", "a.js"}, false)
+		// Format validation runs after merging init.format (before config
+		// discovery) so both IPC CLI entries honor host format overrides.
+		deferredArgs, _, deferredCode := parseLintFlags([]string{"--format=stylish", "a.js"})
 		if deferredCode != 0 || deferredArgs.Format != "stylish" || !slices.Equal(deferredArgs.Positional, []string{"a.js"}) {
-			t.Fatalf("parseLintFlagsWithOptions(deferred) = format:%q pos:%v code:%d",
+			t.Fatalf("parseLintFlags(--format=stylish a.js) = format:%q pos:%v code:%d",
 				deferredArgs.Format, deferredArgs.Positional, deferredCode)
 		}
 	})
