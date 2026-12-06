@@ -30,7 +30,7 @@ import {
   resolveTypeServiceReply,
   type NativeTypeServiceResponse,
 } from '../internal/plugin-type-service.js';
-import { PluginHostLifecycle } from '../api/native-config-activation.js';
+import { PluginHostLifecycle } from '../internal/plugin-host-lifecycle.js';
 
 interface CliPluginLintHost {
   lint(

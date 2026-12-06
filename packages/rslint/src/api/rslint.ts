@@ -25,9 +25,9 @@ import {
   RunPathResolver,
   type ResolvedFilesystemPath,
 } from './path-identity.js';
+import { PluginHostLifecycle } from '../internal/plugin-host-lifecycle.js';
 import {
   loadPluginHostFactory,
-  PluginHostLifecycle,
   stageNativeConfigActivation,
   type PluginLintHost,
 } from './native-config-activation.js';

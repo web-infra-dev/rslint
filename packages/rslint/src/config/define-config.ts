@@ -10,8 +10,8 @@ export type RuleSeverity = 'off' | 'warn' | 'error' | 0 | 1 | 2;
  * `NATIVE_PLUGIN_RESERVED_NAMES` unions these prefixes with the alternate
  * `eslint-plugin-*` declaration names (`NATIVE_PLUGIN_DECL_ALIASES`), so a
  * ported plugin that also has such an alias must be added to BOTH lists here —
- * kept in sync with `internal/config/plugin_declarations.go` (guarded by
- * `packages/rslint/tests/define-config.test.ts`).
+ * kept in sync with `internal/config/plugin_declarations.go` via the shared
+ * fixture `internal/config/testdata/bundled_plugins.json`.
  */
 export const NATIVE_PLUGINS = [
   '@typescript-eslint',

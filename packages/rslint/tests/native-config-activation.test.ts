@@ -4,10 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fingerprintConfigSource } from '../src/config/config-source.js';
 
-import {
-  PluginHostLifecycle,
-  stageNativeConfigActivation,
-} from '../src/api/native-config-activation.js';
+import { stageNativeConfigActivation } from '../src/api/native-config-activation.js';
+import { PluginHostLifecycle } from '../src/internal/plugin-host-lifecycle.js';
 import {
   CONFIG_DISCOVERY_PROTOCOL_VERSION,
   ConfigModuleHost,

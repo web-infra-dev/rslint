@@ -61,15 +61,11 @@ interface StoredCandidate {
   result: StoredLoadResult;
 }
 
-type EntryEslintPlugins = Record<string, { ruleNames: string[] }>;
-
 interface StoredLoadedResult {
   id: string;
   status: 'loaded';
-  /** Wire-safe entries sent to Go (omits Node-only `eslintPlugins` rule lists). */
+  /** Full normalized snapshot; `cloneWireEntries` drops Node-only `eslintPlugins` at the wire boundary. */
   entriesJSON: string;
-  /** Per-entry Node-only `eslintPlugins` retained for activation / collectPluginMeta. */
-  eslintPluginsByEntry: readonly (EntryEslintPlugins | undefined)[] | undefined;
   sourceFingerprint: string;
 }
 
@@ -170,68 +166,11 @@ function clonePluginEntries(
   }));
 }
 
-function cloneEntryEslintPlugins(
-  plugins: EntryEslintPlugins,
-): EntryEslintPlugins {
-  const cloned: EntryEslintPlugins = {};
-  for (const [prefix, meta] of Object.entries(plugins)) {
-    cloned[prefix] = { ruleNames: [...meta.ruleNames] };
-  }
-  return cloned;
-}
-
-function isEntryEslintPlugins(value: unknown): value is EntryEslintPlugins {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
-  for (const rawMeta of Object.values(value)) {
-    const meta: unknown = rawMeta;
-    if (
-      meta === null ||
-      typeof meta !== 'object' ||
-      !('ruleNames' in meta) ||
-      !Array.isArray(meta.ruleNames)
-    ) {
-      return false;
-    }
-    for (const name of meta.ruleNames) {
-      if (typeof name !== 'string') return false;
-    }
-  }
-  return true;
-}
-
-function extractWireEntriesAndPluginMeta(
-  entries: readonly Record<string, unknown>[],
-): {
-  wireEntries: Record<string, unknown>[];
-  eslintPluginsByEntry: readonly (EntryEslintPlugins | undefined)[] | undefined;
-} {
-  let eslintPluginsByEntry: (EntryEslintPlugins | undefined)[] | undefined;
-  const wireEntries = entries.map((entry, index) => {
-    if (!Object.hasOwn(entry, 'eslintPlugins')) return entry;
-    const { eslintPlugins, ...wireEntry } = entry;
-    if (isEntryEslintPlugins(eslintPlugins)) {
-      eslintPluginsByEntry ??= new Array<EntryEslintPlugins | undefined>(
-        entries.length,
-      );
-      eslintPluginsByEntry[index] = cloneEntryEslintPlugins(eslintPlugins);
-    }
-    return wireEntry;
-  });
-  return { wireEntries, eslintPluginsByEntry };
-}
-
-function cloneEntriesWithPluginMeta(
-  result: StoredLoadedResult,
-): Record<string, unknown>[] {
-  const entries = cloneEntries(result.entriesJSON);
-  const pluginMeta = result.eslintPluginsByEntry;
-  if (!pluginMeta) return entries;
-  for (let index = 0; index < entries.length; index++) {
-    const entryPlugins = pluginMeta[index];
-    if (entryPlugins) {
-      entries[index].eslintPlugins = cloneEntryEslintPlugins(entryPlugins);
+function cloneWireEntries(entriesJSON: string): Record<string, unknown>[] {
+  const entries = cloneEntries(entriesJSON);
+  for (const entry of entries) {
+    if (Object.hasOwn(entry, 'eslintPlugins')) {
+      delete entry.eslintPlugins;
     }
   }
   return entries;
@@ -242,7 +181,7 @@ function cloneStoredResult(result: StoredLoadResult): ConfigModuleLoadResult {
     return {
       id: result.id,
       status: 'loaded',
-      entries: cloneEntries(result.entriesJSON),
+      entries: cloneWireEntries(result.entriesJSON),
     };
   }
   return {
@@ -376,7 +315,7 @@ export class ConfigModuleHost {
         id: candidate.id,
         configPath: candidate.configPath,
         configDirectory: candidate.configDirectory,
-        entries: cloneEntriesWithPluginMeta(result),
+        entries: cloneEntries(result.entriesJSON),
         sourceFingerprint: result.sourceFingerprint,
       }));
       const { eslintPluginEntries, pluginConfigs } = collectPluginMeta(configs);
@@ -643,13 +582,11 @@ export class ConfigModuleHost {
         : this.#loadCached(candidate.configPath));
       failureCode = 'invalid';
       const normalized = normalizeConfig(rawConfig);
-      // This is the cross-process serialization boundary. Extract Node-only
-      // `eslintPlugins` before serializing once so getters / `toJSON()` run
-      // once, Go never receives wire-unused rule lists on `loadConfigs`, and
-      // caller mutations cannot corrupt session state.
-      const { wireEntries, eslintPluginsByEntry } =
-        extractWireEntriesAndPluginMeta(normalized);
-      const entriesJSON = JSON.stringify(wireEntries);
+      // This is the cross-process serialization boundary. Keeping one canonical
+      // JSON snapshot evaluates getters / `toJSON()` once and isolates session
+      // state from caller mutations; `cloneWireEntries` drops Node-only
+      // `eslintPlugins` rule lists when building `loadConfigs` wire responses.
+      const entriesJSON = JSON.stringify(normalized);
       const afterFingerprint = await this.#fingerprint(candidate.configPath);
       if (sourceFingerprint !== afterFingerprint) {
         throw new ConfigSourceChangedError(candidate.configPath);
@@ -658,7 +595,6 @@ export class ConfigModuleHost {
         id: candidate.id,
         status: 'loaded',
         entriesJSON,
-        eslintPluginsByEntry,
         sourceFingerprint: afterFingerprint,
       };
     } catch (error) {

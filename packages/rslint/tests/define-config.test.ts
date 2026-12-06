@@ -162,58 +162,26 @@ describe('defineConfig languageOptions typing', () => {
 });
 
 describe('NATIVE_PLUGIN_RESERVED_NAMES cross-language sync', () => {
-  test('matches bundledPluginDeclarations in internal/config/plugin_declarations.go', () => {
-    const goFile = fileURLToPath(
+  test('matches shared internal/config/testdata/bundled_plugins.json fixture', () => {
+    const fixtureFile = fileURLToPath(
       new URL(
-        '../../../internal/config/plugin_declarations.go',
+        '../../../internal/config/testdata/bundled_plugins.json',
         import.meta.url,
       ),
     );
-    const source = fs
-      .readFileSync(goFile, 'utf8')
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .replace(/\/\/[^\n]*/g, '');
-    const blockMatch =
-      /var bundledPluginDeclarations = \[\]bundledPluginDeclaration\{([\s\S]*?)\n\}/.exec(
-        source,
-      );
-    if (!blockMatch) {
-      throw new Error(
-        'bundledPluginDeclarations not found in plugin_declarations.go',
-      );
-    }
+    const fixture = JSON.parse(fs.readFileSync(fixtureFile, 'utf8')) as {
+      namespaces: string[];
+      aliases: string[];
+    };
 
-    const expectedNamespaces = new Set<string>();
-    const expectedAliases = new Set<string>();
-    const entryRe =
-      /\{\s*ruleNamespace:\s*"([^"]+)"\s*,\s*declarationNames:\s*\[\]string\{([^}]+)\}\s*,?\s*\}/g;
-    let remainder = blockMatch[1];
-    for (const match of blockMatch[1].matchAll(entryRe)) {
-      const namespace = match[1];
-      expectedNamespaces.add(namespace);
-      const rawNames = match[2];
-      let namesRemainder = rawNames;
-      for (const nameMatch of rawNames.matchAll(/"([^"]+)"/g)) {
-        if (nameMatch[1] !== namespace) {
-          expectedAliases.add(nameMatch[1]);
-        }
-        namesRemainder = namesRemainder.replace(nameMatch[0], '');
-      }
-      // Reject unparsed tokens inside declarationNames (e.g. raw strings or constants).
-      expect(namesRemainder.replace(/[\s,]/g, '')).toBe('');
-      remainder = remainder.replace(match[0], '');
-    }
-
-    // Reject unparsed struct entries (e.g. reordered fields or newly added fields)
-    // so the sync test cannot silently skip a Go entry.
-    expect(remainder.replace(/[\s,]/g, '')).toBe('');
-    expect(expectedNamespaces.size).toBeGreaterThan(0);
-    expect([...NATIVE_PLUGINS].sort()).toEqual([...expectedNamespaces].sort());
+    expect(fixture.namespaces.length).toBeGreaterThan(0);
+    expect(fixture.aliases.length).toBeGreaterThan(0);
+    expect([...NATIVE_PLUGINS].sort()).toEqual([...fixture.namespaces].sort());
     expect([...NATIVE_PLUGIN_DECL_ALIASES].sort()).toEqual(
-      [...expectedAliases].sort(),
+      [...fixture.aliases].sort(),
     );
     expect([...NATIVE_PLUGIN_RESERVED_NAMES].sort()).toEqual(
-      [...new Set([...expectedNamespaces, ...expectedAliases])].sort(),
+      [...new Set([...fixture.namespaces, ...fixture.aliases])].sort(),
     );
   });
 });
