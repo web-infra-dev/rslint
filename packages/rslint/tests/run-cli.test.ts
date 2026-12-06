@@ -308,4 +308,58 @@ describe('runCLI', () => {
       }
     },
   );
+
+  test('preserves empty --timing= and --config= values and allows IPC init.format to override argv format', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'rslint-empty-flags-'));
+    const bin = fileURLToPath(new URL('../bin/rslint.js', import.meta.url));
+    try {
+      fs.writeFileSync(
+        path.join(cwd, 'rslint.config.mjs'),
+        'export default [{ rules: { "no-debugger": "error" } }];\n',
+      );
+      fs.writeFileSync(path.join(cwd, 'input.js'), 'debugger;\n');
+
+      for (const flag of ['--timing=', '--config=']) {
+        const result = spawnSync(process.execPath, [bin, flag, 'input.js'], {
+          cwd,
+          encoding: 'utf8',
+          timeout: 30_000,
+        });
+        expect(result.status, `${flag}: ${result.stderr}`).toBe(1);
+        expect(result.stdout).toContain('no-debugger');
+        expect(result.stderr).toBe('');
+      }
+
+      // IPC host startup format overrides an invalid argv format before
+      // format validation runs, matching main.
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let out = '';
+      let err = '';
+      stdout.on('data', (chunk) => {
+        out += String(chunk);
+      });
+      stderr.on('data', (chunk) => {
+        err += String(chunk);
+      });
+      const exitCode = await runEngine({
+        binPath: resolveRslintBinary(),
+        goArgs: ['--cli', '--format=stylish', 'input.js'],
+        cwd,
+        stdout,
+        stderr,
+        extraInit: { format: 'jsonline' },
+      });
+      expect(exitCode, err).toBe(1);
+      const lines = out
+        .trim()
+        .split('\n')
+        .filter((line) => line.length > 0);
+      expect(lines.length).toBeGreaterThan(0);
+      const parsed = JSON.parse(lines[0]) as { ruleName?: string };
+      expect(parsed.ruleName).toBe('no-debugger');
+    } finally {
+      await cleanupTempDir(cwd);
+    }
+  });
 });

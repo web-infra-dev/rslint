@@ -147,10 +147,7 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 			{"a.js", "--cpuprof"},
 			{"a.js", "--config"},
 			{"--config", "--", "a.js"},
-			{"--config", "a.mjs", "--config="},
 			{"a.js", "-c"},
-			{"--config="},
-			{"--config", ""},
 			{"a.js", "--rule"},
 			{"--rule", "--fix", "a.js"},
 			{"a.js", "--suppress-rule"},
@@ -169,12 +166,39 @@ func TestParseLintFlagsOrderIndependentAndTerminator(t *testing.T) {
 		}
 	})
 
-	t.Run("empty string values remain allowed for suppression flags", func(t *testing.T) {
+	t.Run("empty string values remain allowed for suppression, config, and timing flags", func(t *testing.T) {
 		args, _, code := parseLintFlags([]string{
 			"a.js", "--suppressions-location", "", "--suppress-rule", "",
 		})
 		if code != 0 || args.Suppressions.Mode != suppressions.Record || args.Suppressions.Location != "" {
 			t.Fatalf("unexpected result: args=%+v code=%d", args, code)
+		}
+
+		for _, argv := range [][]string{
+			{"--config=", "a.js"},
+			{"--config", "", "a.js"},
+			{"--config", "a.mjs", "--config=", "a.js"},
+			{"-c=", "a.js"},
+		} {
+			cfgArgs, _, cfgCode := parseLintFlags(argv)
+			if cfgCode != 0 || cfgArgs.ConfigPath != "" || !slices.Equal(cfgArgs.Positional, []string{"a.js"}) {
+				t.Fatalf("parseLintFlags(%v) = config:%q pos:%v code:%d, want empty/[a.js]/0",
+					argv, cfgArgs.ConfigPath, cfgArgs.Positional, cfgCode)
+			}
+		}
+
+		timingArgs, _, timingCode := parseLintFlags([]string{"--timing=", "a.js"})
+		if timingCode != 0 || timingArgs.Timing || timingArgs.TimingLimit != 0 || !slices.Equal(timingArgs.Positional, []string{"a.js"}) {
+			t.Fatalf("parseLintFlags(--timing= a.js) = timing:%t limit:%d pos:%v code:%d",
+				timingArgs.Timing, timingArgs.TimingLimit, timingArgs.Positional, timingCode)
+		}
+
+		// Deferred format validation allows an explicit IPC host to override an
+		// invalid argv format via init.format before validation runs.
+		deferredArgs, _, deferredCode := parseLintFlagsWithOptions([]string{"--format=stylish", "a.js"}, false)
+		if deferredCode != 0 || deferredArgs.Format != "stylish" || !slices.Equal(deferredArgs.Positional, []string{"a.js"}) {
+			t.Fatalf("parseLintFlagsWithOptions(deferred) = format:%q pos:%v code:%d",
+				deferredArgs.Format, deferredArgs.Positional, deferredCode)
 		}
 	})
 

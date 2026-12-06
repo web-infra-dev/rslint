@@ -2797,7 +2797,8 @@ func TestParseLintFlagsTiming(t *testing.T) {
 		{name: "zero is rejected", argv: []string{"--timing", "0"}, wantExitCode: 2},
 		{name: "negative is rejected", argv: []string{"--timing", "-3"}, wantExitCode: 2},
 		{name: "inline non-numeric is rejected", argv: []string{"--timing=ten"}, wantExitCode: 2},
-		{name: "inline empty is rejected", argv: []string{"--timing="}, wantExitCode: 2},
+		{name: "inline empty disables timing", argv: []string{"--timing="}, wantExitCode: 0, wantEnabled: false},
+		{name: "inline empty after count disables timing", argv: []string{"--timing=10", "--timing="}, wantExitCode: 0, wantEnabled: false},
 	}
 	for _, c := range cases {
 		args, _, exitCode := parseLintFlags(c.argv)

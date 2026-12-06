@@ -701,9 +701,6 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         await childExit;
         return 2;
       }
-      if ('singleThreaded' in data && data.singleThreaded === true) {
-        singleThreaded = true;
-      }
     }
 
     // Output forwarding + shutdown ack happen in the handlers above. A closed

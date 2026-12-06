@@ -155,6 +155,10 @@ func validateTypeCheckOnlyFlags(typeCheckOnly, fix bool, ruleFlags []string) (in
 // A non-zero fatalExitCode means the caller should return it immediately
 // (the diagnostic was already printed to stderr).
 func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int) {
+	return parseLintFlagsWithOptions(argv, true)
+}
+
+func parseLintFlagsWithOptions(argv []string, validateFormat bool) (args lintArgs, help bool, fatalExitCode int) {
 	fs := flag.NewFlagSet("rslint", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
@@ -162,17 +166,10 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	var ruleFlags repeatedFlag
 	var suppressRuleFlags repeatedFlag
 	var suppressAll, prune bool
-	var configSet bool
-	var timingSet bool
 	var timingValue string
 
-	setConfig := func(value string) error {
-		configSet = true
-		args.ConfigPath = value
-		return nil
-	}
-	fs.Func("config", "which JS/TS module config file to use", setConfig)
-	fs.Func("c", "which JS/TS module config file to use", setConfig)
+	fs.StringVar(&args.ConfigPath, "config", "", "which JS/TS module config file to use")
+	fs.StringVar(&args.ConfigPath, "c", "", "which JS/TS module config file to use")
 
 	var initErr error
 	fs.StringVar(&args.Format, "format", "default", "output format")
@@ -198,11 +195,7 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	fs.BoolVar(&args.NoColor, "no-color", false, "disable colored output")
 	fs.BoolVar(&args.ForceColor, "force-color", false, "force colored output")
 	fs.BoolVar(&args.Quiet, "quiet", false, "report errors only")
-	fs.Func("timing", "print a per-rule timing table: 'all' or a top rule count", func(value string) error {
-		timingSet = true
-		timingValue = value
-		return nil
-	})
+	fs.StringVar(&timingValue, "timing", "", "print a per-rule timing table: 'all' or a top rule count")
 	fs.IntVar(&args.MaxWarnings, "max-warnings", -1, "Number of warnings to trigger nonzero exit code")
 
 	fs.StringVar(&args.TraceOut, "trace", "", "file to put trace to")
@@ -259,13 +252,11 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 		fmt.Fprintf(os.Stderr, "error: %v\n", norm.missingValueErr)
 		return args, help, 2
 	}
-	if configSet && args.ConfigPath == "" {
-		fmt.Fprintln(os.Stderr, "error: expected a value for --config")
-		return args, help, 2
-	}
-	if _, err := output.ParseFormat(args.Format); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return args, help, 2
+	if validateFormat {
+		if _, err := output.ParseFormat(args.Format); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return args, help, 2
+		}
 	}
 	if len(suppressRuleFlags) > 0 {
 		rules := []string{}
@@ -294,19 +285,20 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 		return args, help, 2
 	}
 
-	if timingSet {
-		switch {
-		case strings.EqualFold(timingValue, "all"):
-			args.Timing = true
-		default:
-			n, err := strconv.Atoi(timingValue)
-			if err != nil || n <= 0 {
-				fmt.Fprintf(os.Stderr, "invalid value %q for flag -timing: expected \"all\" or a positive rule count\n", timingValue)
-				return args, help, 2
-			}
-			args.Timing = true
-			args.TimingLimit = n
+	switch {
+	case timingValue == "":
+		// An empty `--timing=` disables timing (matching `--timing="$TIMING"`
+		// in shell scripts when the variable is unset/empty).
+	case strings.EqualFold(timingValue, "all"):
+		args.Timing = true
+	default:
+		n, err := strconv.Atoi(timingValue)
+		if err != nil || n <= 0 {
+			fmt.Fprintf(os.Stderr, "invalid value %q for flag -timing: expected \"all\" or a positive rule count\n", timingValue)
+			return args, help, 2
 		}
+		args.Timing = true
+		args.TimingLimit = n
 	}
 
 	// --type-check-only implies --type-check and skips all lint rules.

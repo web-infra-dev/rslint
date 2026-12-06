@@ -214,13 +214,15 @@ func runCLI(args []string, explicitIPC bool) int {
 }
 
 func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
-	baseArgs, help, parseFatal := parseLintFlags(args)
+	// Explicit IPC sessions may override `format` via the `init` payload, so
+	// defer format validation until after the payload is merged below. Direct
+	// invocations validate immediately and fail fast without waiting for init.
+	baseArgs, help, parseFatal := parseLintFlagsWithOptions(args, !explicitIPC)
 	if parseFatal != 0 && !explicitIPC {
 		// Direct invocations without `--cli` may have no IPC peer sending
 		// `init`; fail fast instead of blocking on the 60s init timeout.
 		return parseFatal
 	}
-	flagSingleThreaded := baseArgs.SingleThreaded
 
 	initCh := make(chan initDelivery, 1)
 	var initOnce sync.Once
@@ -233,11 +235,7 @@ func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
 			if err := msg.Decode(&p); err != nil {
 				return nil, fmt.Errorf("decode init: %w", err)
 			}
-			reply := map[string]any{"ok": true}
-			if parseFatal == 0 && (flagSingleThreaded || p.Runtime.SingleThreaded) {
-				reply["singleThreaded"] = true
-			}
-			response, receipt := ipc.TrackResponse(reply)
+			response, receipt := ipc.TrackResponse(map[string]any{"ok": true})
 			// Exactly-once: engine.ts sends one init; defensive vs a buggy peer.
 			initOnce.Do(func() {
 				initCh <- initDelivery{payload: &p, reply: receipt, session: session}
