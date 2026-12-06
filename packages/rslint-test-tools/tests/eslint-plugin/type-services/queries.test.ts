@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'rstack/test';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import tsParser from '@typescript-eslint/parser';
 import ts from 'typescript';
@@ -985,22 +985,42 @@ test('off-contract checker calls, syntax edge cases, frozen caches and fatal err
     resolve(root, 'packages/rslint-test-tools/.type-services-'),
   );
   const file = resolve(directory, 'off-contract.tsx');
+  const commonFile = resolve(directory, 'common.cts');
+  const jsonFile = resolve(directory, 'data.json');
+  const upperNMDir = resolve(directory, 'NODE_MODULES');
+  const upperNMFile = resolve(upperNMDir, 'file.ts');
+  const lowerNMDir = resolve(directory, 'node_modules/pkg');
+  const lowerNMFile = resolve(lowerNMDir, 'file.ts');
   const config = resolve(directory, 'tsconfig.json');
   const code = `
-interface IPlain { a: number; }
+interface IPlain { z: number; a: number; }
 interface IBase { b: string; }
 interface ISub extends IBase { c: number; }
 /** Documented symbol. @deprecated Use replacement. */
 declare const plain: IPlain;
 declare const sub: ISub;
+declare const emptyTup: [];
+declare const pairTup: [string, number];
 function fn(x: number, y?: string) { return x; }
 const negated = ~1;
 const str = 'single-quoted';
 const tpl = \`hello \\x41 \${1}\`;
 const callVal = fn(1);
-export { plain, sub, fn, negated, str, tpl, callVal };
+export async function load() {
+  const cjsMod = await import('./common.cjs');
+  const jsonMod = await import('./data.json');
+  return [cjsMod, jsonMod];
+}
+export { plain, sub, emptyTup, pairTup, fn, negated, str, tpl, callVal };
 `;
+  mkdirSync(upperNMDir, { recursive: true });
+  mkdirSync(lowerNMDir, { recursive: true });
   writeFileSync(file, code);
+  writeFileSync(commonFile, 'function marker() {}\nexport = marker;\n');
+  writeFileSync(jsonFile, '{"ok": true}\n');
+  writeFileSync(upperNMFile, 'export const upper = 1;\n');
+  writeFileSync(resolve(lowerNMDir, 'package.json'), '{}\n');
+  writeFileSync(lowerNMFile, 'export const lower = 1;\n');
   writeFileSync(
     config,
     JSON.stringify({
@@ -1009,6 +1029,8 @@ export { plain, sub, fn, negated, str, tpl, callVal };
         target: 'ES2022',
         module: 'ESNext',
         moduleResolution: 'Bundler',
+        esModuleInterop: true,
+        resolveJsonModule: true,
         jsx: 'react',
         paths: {
           '@z/*': ['./z/*'],
@@ -1016,7 +1038,12 @@ export { plain, sub, fn, negated, str, tpl, callVal };
         },
         types: [],
       },
-      include: ['*.tsx'],
+      files: [
+        'off-contract.tsx',
+        'common.cts',
+        'NODE_MODULES/file.ts',
+        'node_modules/pkg/file.ts',
+      ],
     }),
   );
   const host = harness.createHost();
@@ -1104,12 +1131,102 @@ export { plain, sub, fn, negated, str, tpl, callVal };
     expect(checker.getTypeArguments(plainType as ts.TypeReference)).toEqual([]);
     expect(checker.getTypeArguments(strType as ts.TypeReference)).toEqual([]);
 
-    // 5. TypeView, SymbolView and SignatureView cached arrays & inner objects are frozen.
-    expect(Object.isFrozen(plainType.getProperties())).toBe(true);
-    expect(Object.isFrozen(plainType.getApparentProperties())).toBe(true);
+    // 5. Mutable-array methods return shallow copies so rules can sort/mutate them
+    // without corrupting cached views, while readonly views remain frozen.
+    const sortedProps = plainType
+      .getProperties()
+      .sort((a, b) => a.name.localeCompare(b.name));
+    expect(sortedProps.map((s) => s.name)).toEqual(['a', 'z']);
+    expect(plainType.getProperties().map((s) => s.name)).toEqual(['z', 'a']);
+    const apparentProps = plainType.getApparentProperties();
+    apparentProps.reverse();
+    expect(plainType.getApparentProperties().map((s) => s.name)).toEqual([
+      'z',
+      'a',
+    ]);
+    const subBases = subType.getBaseTypes()!;
+    subBases.pop();
+    expect(subType.getBaseTypes()!.length).toBe(1);
     expect(Object.isFrozen(plainType.getCallSignatures())).toBe(true);
     expect(Object.isFrozen(plainType.getConstructSignatures())).toBe(true);
-    expect(Object.isFrozen(subType.getBaseTypes())).toBe(true);
+
+    // 5b. Tuple targets return their array base type, while instantiated tuple
+    // references return an empty list without panicking.
+    const emptyTupDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'emptyTup',
+    )!;
+    const pairTupDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'pairTup',
+    )!;
+    const emptyTupType = checker.getTypeAtLocation(
+      emptyTupDecl,
+    ) as ts.TypeReference;
+    const pairTupType = checker.getTypeAtLocation(
+      pairTupDecl,
+    ) as ts.TypeReference;
+    expect(
+      checker
+        .getBaseTypes(emptyTupType.target as ts.InterfaceType)
+        .map((t) => checker.typeToString(t)),
+    ).toEqual(['never[]']);
+    expect(
+      checker
+        .getBaseTypes(emptyTupType as unknown as ts.InterfaceType)
+        .map((t) => checker.typeToString(t)),
+    ).toEqual(['never[]']);
+    expect(
+      checker.getBaseTypes(pairTupType.target as ts.InterfaceType).length,
+    ).toBe(1);
+    expect(
+      checker.getBaseTypes(pairTupType as unknown as ts.InterfaceType),
+    ).toEqual([]);
+
+    // 5c. Compiler-generated synthetic default aliases resolve via getAliasedSymbol.
+    const cjsModDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'cjsMod',
+    )!;
+    const jsonModDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'jsonMod',
+    )!;
+    const cjsDefault = checker.getPropertyOfType(
+      checker.getTypeAtLocation(cjsModDecl),
+      'default',
+    )!;
+    const jsonDefault = checker.getPropertyOfType(
+      checker.getTypeAtLocation(jsonModDecl),
+      'default',
+    )!;
+    expect(checker.getAliasedSymbol(cjsDefault).name).toBe('marker');
+    expect(checker.getAliasedSymbol(jsonDefault).name).toBe('export=');
+    expect(() => checker.getImmediateAliasedSymbol(cjsDefault)).toThrow();
+
+    // 5d. Uppercase NODE_MODULES directory does not gain an impliedNodeFormat.
+    expect(
+      (
+        program.getSourceFile(upperNMFile) as unknown as {
+          impliedNodeFormat?: number;
+        }
+      )?.impliedNodeFormat,
+    ).toBeUndefined();
+    expect(
+      (
+        program.getSourceFile(lowerNMFile) as unknown as {
+          impliedNodeFormat?: number;
+        }
+      )?.impliedNodeFormat,
+    ).toBe(ts.ModuleKind.CommonJS);
 
     // 6. Print ops with enclosing = null (and getResolvedSignature with null candidatesOutArray).
     const plainSym = checker.getSymbolAtLocation(plainDecl.name)!;

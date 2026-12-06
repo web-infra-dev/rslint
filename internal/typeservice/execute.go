@@ -414,12 +414,12 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 		case "isUndefinedSymbol":
 			return Boolean(c.GetUndefinedSymbol() == sym), nil
 		case "aliasedSymbol":
-			if !canResolveAlias(sym) {
+			if !canResolveAlias(c, sym) {
 				return nil, errors.New("symbol is not an alias")
 			}
 			return Handle(s.symbolID(c.GetAliasedSymbol(sym))), nil
 		case "immediateAliasedSymbol":
-			if !canResolveAlias(sym) {
+			if !canResolveImmediateAlias(c, sym) {
 				return nil, errors.New("symbol is not an alias")
 			}
 			return Handle(s.symbolID(c.GetImmediateAliasedSymbol(sym))), nil

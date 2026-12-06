@@ -34,11 +34,15 @@ func isTypeReferenceWithTarget(t *checker.Type) bool {
 		t.Target() != nil
 }
 
-// baseTypesTarget unwraps a TypeReference and verifies that the target is a
-// non-tuple class or interface type before calling Checker.GetBaseTypes.
+// baseTypesTarget allows tuple targets directly (matching Checker.GetBaseTypes)
+// and unwraps non-tuple TypeReferences to verify that the target is a class or
+// interface type before calling Checker.GetBaseTypes.
 func baseTypesTarget(t *checker.Type) (*checker.Type, bool) {
 	if t == nil || t.Flags()&checker.TypeFlagsObject == 0 {
 		return nil, false
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsTuple != 0 {
+		return t, t.AsTupleType() != nil && t.AsInterfaceType() != nil
 	}
 	if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
 		t = t.Target()
@@ -65,10 +69,22 @@ func isMappedObjectType(t *checker.Type) bool {
 		t.AsMappedType() != nil
 }
 
-func canResolveAlias(sym *ast.Symbol) bool {
+func hasAliasDeclaration(sym *ast.Symbol) bool {
 	return sym != nil &&
 		sym.Flags&ast.SymbolFlagsAlias != 0 &&
 		slices.ContainsFunc(sym.Declarations, ast.IsAliasSymbolDeclaration)
+}
+
+func canResolveAlias(c *checker.Checker, sym *ast.Symbol) bool {
+	return sym != nil &&
+		sym.Flags&ast.SymbolFlagsAlias != 0 &&
+		(checker.Checker_hasAliasTarget(c, sym) || slices.ContainsFunc(sym.Declarations, ast.IsAliasSymbolDeclaration))
+}
+
+func canResolveImmediateAlias(c *checker.Checker, sym *ast.Symbol) bool {
+	return sym != nil &&
+		sym.Flags&ast.SymbolFlagsAlias != 0 &&
+		(checker.Checker_hasImmediateAliasTarget(c, sym) || slices.ContainsFunc(sym.Declarations, ast.IsAliasSymbolDeclaration))
 }
 
 // hasParameterPropertySymbols checks tsgo's precondition for
@@ -323,7 +339,7 @@ func isSafeSymbolLocation(target *ast.Node) bool {
 		}
 	}
 	if target.Parent != nil && ast.IsImportOrExportSpecifier(target.Parent) && target.Parent.PropertyName() == target {
-		if !canResolveAlias(target.Parent.Symbol()) {
+		if !hasAliasDeclaration(target.Parent.Symbol()) {
 			return false
 		}
 	}

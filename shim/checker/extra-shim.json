@@ -87,6 +87,7 @@
       "constraintType",
       "templateType",
       "modifiersType"
-    ]
+    ],
+    "AliasSymbolLinks": ["aliasTarget", "immediateTarget"]
   }
 }

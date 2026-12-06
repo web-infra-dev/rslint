@@ -1306,6 +1306,7 @@ declare const plainVal: IPlain;
 declare const subVal: ISub;
 declare const genVal: IGen<number>;
 declare const tupVal: [number, string];
+declare const emptyTupVal: [];
 declare const unionVal: string | number;
 declare const zeroBig: 0n;
 declare const zeroNum: 0;
@@ -1441,6 +1442,9 @@ const jsxNs = <svg:path d="M0 0" />;
 	tupIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
 		return ast.IsIdentifier(n) && n.Text() == "tupVal"
 	})
+	emptyTupIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "emptyTupVal"
+	})
 	unionIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
 		return ast.IsIdentifier(n) && n.Text() == "unionVal"
 	})
@@ -1448,6 +1452,7 @@ const jsxNs = <svg:path d="M0 0" />;
 	subTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: subIdx}}))
 	genTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: genIdx}}))
 	tupTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: tupIdx}}))
+	emptyTupTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: emptyTupIdx}}))
 	unionTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: unionIdx}}))
 	strTypeID := decodeHandlePacket(t, mustQuery(&CheckerRequest{Op: "stringType"}))
 
@@ -1462,9 +1467,20 @@ const jsxNs = <svg:path d="M0 0" />;
 			t.Fatalf("expected 0 mappedFields for type %d, got %v", id, fields)
 		}
 	}
-	// Tuple baseTypes must return empty; ISub baseTypes returns [IBase]; IGen<number> returns [number].
+	// Instantiated tuple reference baseTypes must return empty; tuple targets return [arrayBase];
+	// ISub baseTypes returns [IBase]; IGen<number> returns [number].
 	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: tupTypeID})); len(bases) != 0 {
-		t.Fatalf("expected 0 baseTypes for tuple type, got %v", bases)
+		t.Fatalf("expected 0 baseTypes for instantiated tuple reference, got %v", bases)
+	}
+	tupTargetID := readU32(mustQuery(&TypeRequest{Op: "typeRecord", ID: tupTypeID}), 44)
+	if tupTargetID == 0 || tupTargetID == tupTypeID {
+		t.Fatalf("expected distinct tuple target ID for tupVal, got %d", tupTargetID)
+	}
+	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: tupTargetID})); len(bases) != 1 {
+		t.Fatalf("expected 1 baseType for tuple target, got %v", bases)
+	}
+	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: emptyTupTypeID})); len(bases) != 1 {
+		t.Fatalf("expected 1 baseType for empty tuple target [], got %v", bases)
 	}
 	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: subTypeID})); len(bases) != 1 {
 		t.Fatalf("expected 1 baseType for ISub, got %v", bases)
@@ -1948,10 +1964,12 @@ func TestDescriptorCompilerOptionsPathsAndDeclarationModuleFormats(t *testing.T)
 		ModuleResolution: core.ModuleResolutionKindBundler,
 		Paths:            &paths,
 	}, map[string]string{
-		"entry.ts":    "export const x = 1;\n",
-		"types.d.mts": "export declare const m: number;\n",
-		"types.d.cts": "export declare const c: number;\n",
-	}, []string{"entry.ts", "types.d.mts", "types.d.cts"})
+		"entry.ts":                 "export const x = 1;\n",
+		"types.d.mts":              "export declare const m: number;\n",
+		"types.d.cts":              "export declare const c: number;\n",
+		"NODE_MODULES/file.ts":     "export const upper = 1;\n",
+		"node_modules/pkg/file.ts": "export const lower = 1;\n",
+	}, []string{"entry.ts", "types.d.mts", "types.d.cts", "NODE_MODULES/file.ts", "node_modules/pkg/file.ts"})
 
 	session, err := New(t.Context(), p, p.SourceFiles())
 	if err != nil {
@@ -1981,9 +1999,12 @@ func TestDescriptorCompilerOptionsPathsAndDeclarationModuleFormats(t *testing.T)
 		t.Fatalf("unexpected decoded paths: %#v", parsed.Paths)
 	}
 
-	// Verify .d.mts and .d.cts receive ImpliedNodeFormat under bundler resolution.
+	// Verify .d.mts and .d.cts receive ImpliedNodeFormat under bundler resolution,
+	// and /node_modules/ matching is case-sensitive (matching TypeScript).
 	dmtsFile := tspath.ResolvePath(root, "types.d.mts")
 	dctsFile := tspath.ResolvePath(root, "types.d.cts")
+	upperNMFile := tspath.ResolvePath(root, "NODE_MODULES/file.ts")
+	lowerNMFile := tspath.ResolvePath(root, "node_modules/pkg/file.ts")
 	formats := map[string]core.ResolutionMode{}
 	for _, src := range desc.Sources {
 		formats[src.FileName] = src.ImpliedNodeFormat
@@ -1993,6 +2014,83 @@ func TestDescriptorCompilerOptionsPathsAndDeclarationModuleFormats(t *testing.T)
 	}
 	if formats[dctsFile] != core.ModuleKindCommonJS {
 		t.Fatalf("expected .d.cts ImpliedNodeFormat=%v, got %v", core.ModuleKindCommonJS, formats[dctsFile])
+	}
+	if formats[upperNMFile] != core.ResolutionModeNone {
+		t.Fatalf("expected NODE_MODULES/file.ts ImpliedNodeFormat=None, got %v", formats[upperNMFile])
+	}
+	if formats[lowerNMFile] != core.ModuleKindCommonJS {
+		t.Fatalf("expected node_modules/pkg/file.ts ImpliedNodeFormat=%v, got %v", core.ModuleKindCommonJS, formats[lowerNMFile])
+	}
+}
+
+func TestSyntheticDefaultAliasResolution(t *testing.T) {
+	p, _, root := buildTestProgramWithOptions(t, &core.CompilerOptions{
+		NoLib:             core.TSTrue,
+		Strict:            core.TSTrue,
+		Target:            core.ScriptTargetES2022,
+		Module:            core.ModuleKindESNext,
+		ModuleResolution:  core.ModuleResolutionKindBundler,
+		ResolveJsonModule: core.TSTrue,
+	}, map[string]string{
+		"common.cts": "function marker() {}\nexport = marker;\n",
+		"data.json":  `{"ok": true}` + "\n",
+		"entry.ts": `declare global {
+	interface PromiseLike<T> { then<R = T>(onfulfilled?: ((v: T) => R | PromiseLike<R>) | null): PromiseLike<R>; }
+	interface Promise<T> extends PromiseLike<T> {}
+}
+export async function load() {
+	const cjsMod = await import('./common.cjs');
+	const jsonMod = await import('./data.json');
+	return [cjsMod, jsonMod];
+}
+`,
+	}, []string{"entry.ts", "common.cts"})
+	entryFile := tspath.ResolvePath(root, "entry.ts")
+	sf := p.GetSourceFile(entryFile)
+	session, err := New(t.Context(), p, []*ast.SourceFile{sf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := Scope{Generation: desc.Generation}
+	mustQuery := func(req Request) []byte {
+		t.Helper()
+		pkt, err := session.Query(t.Context(), Query{Scope: scope, Request: req})
+		if err != nil {
+			t.Fatalf("query %q failed: %v", req.operation(), err)
+		}
+		return pkt
+	}
+	for _, tc := range []struct {
+		varName  string
+		wantName string
+	}{
+		{"cjsMod", "marker"},
+		{"jsonMod", "export="},
+	} {
+		declIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+			return ast.IsVariableDeclaration(n) && n.Name() != nil && ast.IsIdentifier(n.Name()) && n.Name().Text() == tc.varName
+		})
+		modTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: entryFile, Index: declIdx}}))
+		defSymID := decodeHandlePacket(t, mustQuery(&PropertyRequest{Op: "property", ID: modTypeID, Name: "default"}))
+		if defSymID == 0 {
+			t.Fatalf("%s: expected default property symbol", tc.varName)
+		}
+		aliasedID := decodeHandlePacket(t, mustQuery(&SymbolRequest{Op: "aliasedSymbol", ID: defSymID}))
+		if aliasedID == 0 {
+			t.Fatalf("%s: expected non-zero aliasedSymbol for synthetic default alias", tc.varName)
+		}
+		rec := mustQuery(&SymbolRequest{Op: "symbolRecord", ID: aliasedID})
+		if got := readUTF16(t, rec, readU32(rec, 8)); got != tc.wantName {
+			t.Fatalf("%s: got aliased symbol name %q, want %q", tc.varName, got, tc.wantName)
+		}
+		if _, err := session.Query(t.Context(), Query{Scope: scope, Request: &SymbolRequest{Op: "immediateAliasedSymbol", ID: defSymID}}); err == nil || errors.Is(err, ErrPoisoned) {
+			t.Fatalf("%s: expected non-poisoning error from immediateAliasedSymbol on synthetic default alias, got %v", tc.varName, err)
+		}
 	}
 }
 

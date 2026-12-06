@@ -751,8 +751,8 @@ func (s *Session) source(f *ast.SourceFile) Source {
 	if opts := s.program.Options(); opts != nil {
 		resolution = opts.GetModuleResolutionKind()
 	}
-	if resolution == core.ModuleResolutionKindNode16 || resolution == core.ModuleResolutionKindNodeNext ||
-		strings.Contains(strings.ToLower(source.FileName), "/node_modules/") || tspath.FileExtensionIsOneOf(source.FileName, formatExtensions) {
+	if core.ModuleResolutionKindNode16 <= resolution && resolution <= core.ModuleResolutionKindNodeNext ||
+		strings.Contains(source.FileName, "/node_modules/") || tspath.FileExtensionIsOneOf(source.FileName, formatExtensions) {
 		source.ImpliedNodeFormat = s.program.SourceFileMetadata(f).ImpliedNodeFormat
 	}
 	return source

@@ -73,13 +73,13 @@ export interface TypeView {
   isIndexType(): boolean;
   getCallSignatures(): readonly SignatureView[];
   getConstructSignatures(): readonly SignatureView[];
-  getProperties(): readonly SymbolView[];
-  getApparentProperties(): readonly SymbolView[];
+  getProperties(): SymbolView[];
+  getApparentProperties(): SymbolView[];
   getProperty(name: string): SymbolView | undefined;
   getNonNullableType(): TypeView | undefined;
   getConstraint(): TypeView | undefined;
   getDefault(): TypeView | undefined;
-  getBaseTypes(): readonly TypeView[] | undefined;
+  getBaseTypes(): TypeView[] | undefined;
   getStringIndexType(): TypeView | undefined;
   getNumberIndexType(): TypeView | undefined;
 }
@@ -463,10 +463,10 @@ export function makeTypeFactory(
       return getConstructSignatures.call(this);
     }
     getProperties() {
-      return getProperties.call(this);
+      return getProperties.call(this).slice();
     }
     getApparentProperties() {
-      return getApparentProperties.call(this);
+      return getApparentProperties.call(this).slice();
     }
     getProperty(name: string) {
       return checker.getPropertyOfType(this, name);
@@ -481,7 +481,7 @@ export function makeTypeFactory(
       return getDefault.call(this);
     }
     getBaseTypes() {
-      return getBaseTypes.call(this);
+      return getBaseTypes.call(this)?.slice();
     }
     getStringIndexType() {
       return getStringIndexType.call(this);
