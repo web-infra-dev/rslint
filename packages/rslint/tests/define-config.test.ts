@@ -1,5 +1,13 @@
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, test, expect } from 'rstack/test';
-import { defineConfig, globalIgnores } from '../src/config/define-config.js';
+import {
+  defineConfig,
+  globalIgnores,
+  NATIVE_PLUGINS,
+  NATIVE_PLUGIN_DECL_ALIASES,
+  NATIVE_PLUGIN_RESERVED_NAMES,
+} from '../src/config/define-config.js';
 import type {
   ParserOptions,
   RuleEntry,
@@ -150,5 +158,30 @@ describe('defineConfig languageOptions typing', () => {
       { languageOptions: { sourceType: 'script' } },
       { languageOptions: { sourceType: 'commonjs' } },
     ]);
+  });
+});
+
+describe('NATIVE_PLUGIN_RESERVED_NAMES cross-language sync', () => {
+  test('matches shared internal/config/testdata/bundled_plugins.json fixture', () => {
+    const fixtureFile = fileURLToPath(
+      new URL(
+        '../../../internal/config/testdata/bundled_plugins.json',
+        import.meta.url,
+      ),
+    );
+    const fixture = JSON.parse(fs.readFileSync(fixtureFile, 'utf8')) as {
+      namespaces: string[];
+      aliases: string[];
+    };
+
+    expect(fixture.namespaces.length).toBeGreaterThan(0);
+    expect(fixture.aliases.length).toBeGreaterThan(0);
+    expect([...NATIVE_PLUGINS].sort()).toEqual([...fixture.namespaces].sort());
+    expect([...NATIVE_PLUGIN_DECL_ALIASES].sort()).toEqual(
+      [...fixture.aliases].sort(),
+    );
+    expect([...NATIVE_PLUGIN_RESERVED_NAMES].sort()).toEqual(
+      [...new Set([...fixture.namespaces, ...fixture.aliases])].sort(),
+    );
   });
 });

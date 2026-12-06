@@ -1,37 +1,54 @@
 package config
 
 import (
-	"reflect"
-	"strings"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 )
 
-// TestEslintPluginDeclNameAliases_PinnedForJSGuard pins the set of
-// `eslint-plugin-*` declaration names so the JS collision guard
-// (define-config.ts NATIVE_PLUGIN_DECL_ALIASES), a hand-maintained mirror of
-// this set, cannot silently drift. If a newly-ported plugin adds such an alias,
-// this fails — a prompt to mirror it on the JS side, else the gate would
-// silently drop community plugins mounted under that key.
-func TestEslintPluginDeclNameAliases_PinnedForJSGuard(t *testing.T) {
-	want := map[string]struct{}{
-		"eslint-plugin-import":      {},
-		"eslint-plugin-jest":        {},
-		"eslint-plugin-jsx-a11y":    {},
-		"eslint-plugin-node":        {},
-		"eslint-plugin-promise":     {},
-		"eslint-plugin-react-hooks": {},
-		"eslint-plugin-unicorn":     {},
+// TestBundledPluginDeclarations_MatchesSharedFixture compares Go's bundled
+// plugin namespaces and aliases against internal/config/testdata/bundled_plugins.json,
+// which packages/rslint/tests/define-config.test.ts also asserts against so
+// Go and JS cannot silently drift.
+func TestBundledPluginDeclarations_MatchesSharedFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "bundled_plugins.json"))
+	if err != nil {
+		t.Fatalf("read bundled_plugins.json: %v", err)
 	}
-	got := map[string]struct{}{}
+	var fixture struct {
+		Namespaces []string `json:"namespaces"`
+		Aliases    []string `json:"aliases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("unmarshal bundled_plugins.json: %v", err)
+	}
+	if len(fixture.Namespaces) == 0 || len(fixture.Aliases) == 0 {
+		t.Fatalf("bundled_plugins.json must contain non-empty namespaces and aliases: %+v", fixture)
+	}
+
+	gotNamespaces := BundledPluginNamespaces()
+	slices.Sort(gotNamespaces)
+	wantNamespaces := slices.Clone(fixture.Namespaces)
+	slices.Sort(wantNamespaces)
+	if !slices.Equal(gotNamespaces, wantNamespaces) {
+		t.Errorf("bundled plugin namespaces drifted:\n got  = %v\n want = %v\nUpdate internal/config/testdata/bundled_plugins.json and packages/rslint/src/config/define-config.ts.", gotNamespaces, wantNamespaces)
+	}
+
+	var gotAliases []string
 	for _, plugin := range bundledPluginDeclarations {
 		for _, declarationName := range plugin.declarationNames {
-			if strings.HasPrefix(declarationName, "eslint-plugin-") {
-				got[declarationName] = struct{}{}
+			if declarationName != plugin.ruleNamespace {
+				gotAliases = append(gotAliases, declarationName)
 			}
 		}
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("eslint-plugin-* declaration names drifted:\n got  = %v\n want = %v\nMirror them in packages/rslint/src/config/define-config.ts NATIVE_PLUGIN_DECL_ALIASES.", got, want)
+	slices.Sort(gotAliases)
+	wantAliases := slices.Clone(fixture.Aliases)
+	slices.Sort(wantAliases)
+	if !slices.Equal(gotAliases, wantAliases) {
+		t.Errorf("bundled plugin declaration aliases drifted:\n got  = %v\n want = %v\nUpdate internal/config/testdata/bundled_plugins.json and packages/rslint/src/config/define-config.ts.", gotAliases, wantAliases)
 	}
 }
 

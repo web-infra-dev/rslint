@@ -47,7 +47,7 @@ export interface ConfigModuleEslintPluginEntry {
 export interface LoadedConfigModuleResult {
   id: string;
   status: 'loaded';
-  /** Serializable normalizeConfig output. Live plugin objects never cross. */
+  /** Wire-safe normalizeConfig output (live plugins and Node-only eslintPlugins metadata never cross). */
   entries: Record<string, unknown>[];
 }
 

@@ -30,6 +30,7 @@ import {
   resolveTypeServiceReply,
   type NativeTypeServiceResponse,
 } from '../internal/plugin-type-service.js';
+import { PluginHostLifecycle } from '../internal/plugin-host-lifecycle.js';
 
 interface CliPluginLintHost {
   lint(
@@ -393,21 +394,13 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         ready: Promise<ActivateConfigsResponse>;
       }
     | undefined;
-  const pendingPluginHostBuilds = new Set<Promise<CliPluginLintHost | null>>();
-  const stagedPluginHosts = new Set<CliPluginLintHost>();
-  const pluginHostShutdowns = new WeakMap<CliPluginLintHost, Promise<void>>();
+  const pluginHosts = new PluginHostLifecycle<CliPluginLintHost>();
 
   const shutdownPluginHost = async (
     host: CliPluginLintHost | null,
   ): Promise<void> => {
     if (!host) return;
-    stagedPluginHosts.delete(host);
-    let shutdown = pluginHostShutdowns.get(host);
-    if (!shutdown) {
-      shutdown = host.shutdown();
-      pluginHostShutdowns.set(host, shutdown);
-    }
-    await shutdown;
+    await pluginHosts.shutdown(host);
   };
 
   const publishPluginHost = async (
@@ -418,7 +411,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
       await shutdownPluginHost(host).catch(() => undefined);
       return;
     }
-    stagedPluginHosts.delete(host);
+    pluginHosts.publish(host);
     pluginHost = host;
   };
 
@@ -465,19 +458,13 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         await shutdownPluginHost(host).catch(() => undefined);
         return null;
       }
-      stagedPluginHosts.add(host);
+      pluginHosts.stage(host);
       if (pendingPrewarmFiles > 0) {
         host.prewarm?.(pendingPrewarmFiles);
       }
       return host;
     })();
-    pendingPluginHostBuilds.add(build);
-    void build.then(
-      () => pendingPluginHostBuilds.delete(build),
-      () => pendingPluginHostBuilds.delete(build),
-    );
-    const host = await build;
-    return host;
+    return pluginHosts.trackBuild(build);
   };
 
   const activateConfigs = (request: ActivateConfigsRequest) => {
@@ -646,7 +633,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         pluginHost.prewarm?.(pendingPrewarmFiles);
         return;
       }
-      for (const host of stagedPluginHosts) {
+      for (const host of pluginHosts.stagedHosts()) {
         host.prewarm?.(pendingPrewarmFiles);
       }
     });
@@ -709,11 +696,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
   } finally {
     shuttingDown = true;
     configAbort.abort();
-    await Promise.allSettled([...pendingPluginHostBuilds]);
-    await Promise.allSettled([
-      shutdownPluginHost(pluginHost),
-      ...[...stagedPluginHosts].map(shutdownPluginHost),
-    ]);
+    await pluginHosts.shutdownAll();
     ipc.close();
     for (const transactionId of configTransactions) {
       configModuleHost.deleteSession(transactionId);

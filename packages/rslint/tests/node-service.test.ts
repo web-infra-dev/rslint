@@ -7,6 +7,7 @@ import {
   NodeRslintService,
   readAttachmentBytes,
 } from '../src/internal/node.js';
+import { isMusl } from '../src/native/platform-tuple.js';
 import type { IpcClient } from '../src/ipc/client.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -284,4 +285,12 @@ suite('NodeRslintService reject-all-pending on crash/terminate', () => {
       child.kill('SIGKILL');
     }
   }, 10_000);
+});
+
+describe('isMusl', () => {
+  test('returns false on non-Linux hosts without running probes', () => {
+    if (process.platform !== 'linux') {
+      expect(isMusl()).toBe(false);
+    }
+  });
 });

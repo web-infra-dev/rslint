@@ -64,7 +64,7 @@ interface StoredCandidate {
 interface StoredLoadedResult {
   id: string;
   status: 'loaded';
-  /** JSON is the immutable session copy and exactly matches the wire shape. */
+  /** Full normalized snapshot; `cloneWireEntries` drops Node-only `eslintPlugins` at the wire boundary. */
   entriesJSON: string;
   sourceFingerprint: string;
 }
@@ -166,12 +166,22 @@ function clonePluginEntries(
   }));
 }
 
+function cloneWireEntries(entriesJSON: string): Record<string, unknown>[] {
+  const entries = cloneEntries(entriesJSON);
+  for (const entry of entries) {
+    if (Object.hasOwn(entry, 'eslintPlugins')) {
+      delete entry.eslintPlugins;
+    }
+  }
+  return entries;
+}
+
 function cloneStoredResult(result: StoredLoadResult): ConfigModuleLoadResult {
   if (result.status === 'loaded') {
     return {
       id: result.id,
       status: 'loaded',
-      entries: cloneEntries(result.entriesJSON),
+      entries: cloneWireEntries(result.entriesJSON),
     };
   }
   return {
@@ -572,9 +582,10 @@ export class ConfigModuleHost {
         : this.#loadCached(candidate.configPath));
       failureCode = 'invalid';
       const normalized = normalizeConfig(rawConfig);
-      // This is the cross-process serialization boundary. Keeping the canonical
-      // JSON also prevents a caller mutating a response from corrupting session
-      // state used later by #summarizeEffectiveConfigs.
+      // This is the cross-process serialization boundary. Keeping one canonical
+      // JSON snapshot evaluates getters / `toJSON()` once and isolates session
+      // state from caller mutations; `cloneWireEntries` drops Node-only
+      // `eslintPlugins` rule lists when building `loadConfigs` wire responses.
       const entriesJSON = JSON.stringify(normalized);
       const afterFingerprint = await this.#fingerprint(candidate.configPath);
       if (sourceFingerprint !== afterFingerprint) {

@@ -27,85 +27,15 @@
  * clear message instead of a cryptic syntax/feature error later.
  */
 
-import path from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
 
 import type { ConfigDescriptor } from '../types.js';
 import { fingerprintConfigSource } from '../../config/config-source.js';
+import { loadConfigFile } from '../../config/load-config-file.js';
 import {
   selectPluginSource,
   unwrapPluginModule,
 } from '../../config/plugin-source.js';
-
-/**
- * Extension-aware config loader for worker init. Mirrors the strategy
- * `packages/rslint/src/config/config-file-loader.ts::loadConfigFile` uses on the
- * main thread so a `.ts`/`.mts`/`.cts` config file loads identically in both
- * places.
- *
- * The previous implementation directly called `await import(url)` for
- * every extension; on Node 20 (declared support floor) `.ts` configs
- * have no native loader and a workspace that uses
- * `rslint.config.ts` + object-form `plugins` would fail worker init even
- * though the main thread had already loaded the same file via jiti.
- *
- * Resolution order for `.ts`/`.mts`/`.cts`:
- *
- *   1. `process.features.typescript` (Node ≥ 22.6 with native TS) →
- *      native `import()`.
- *   2. Otherwise `jiti` (declared as optional peer in package.json).
- *   3. If jiti is unavailable, throw an actionable error pointing the
- *      user at either upgrading Node or `npm install -D jiti`.
- *
- * Cache-busting `?t=Date.now()`: NOT used here. Worker init imports
- * each config once per worker lifetime; long-running LSP sessions
- * rebuild the worker pool via PluginLintPool when configs change
- * (host-side mtime + size fingerprint), so the host already controls
- * staleness. Re-importing with `?t=` would mean every reconfigure
- * pays a fresh module-graph build (≈300 ms for unicorn /
- * typescript-eslint per worker) instead of relying on Node's ESM
- * module cache for unchanged dependencies.
- */
-async function importConfigFile(configFilePath: string): Promise<unknown> {
-  const ext = path.extname(configFilePath);
-  if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
-    const useNative = Boolean(
-      (process.features as { typescript?: boolean }).typescript,
-    );
-    if (useNative) {
-      return import(pathToFileURL(configFilePath).href);
-    }
-    let jiti;
-    try {
-      const { createJiti } = (await import('jiti')) as {
-        createJiti: (
-          base: string,
-          opts?: { interopDefault?: boolean },
-        ) => { import: (p: string) => Promise<unknown> };
-      };
-      jiti = createJiti(path.dirname(configFilePath), {
-        interopDefault: true,
-      });
-    } catch {
-      throw new Error(
-        `Failed to load TypeScript config file in worker: ${configFilePath}\n` +
-          `To load .ts/.mts/.cts config files, either:\n` +
-          `  1. Use Node.js >= 22.6 (with native TypeScript support), or\n` +
-          `  2. Install jiti as a dev dependency: npm install -D jiti\n` +
-          `(The main thread successfully loaded this file, so the worker ` +
-          `must use the same fallback to stay consistent.)`,
-      );
-    }
-    const resolved = await jiti.import(configFilePath);
-    // jiti returns the module namespace — wrap so the rest of
-    // `loadPluginsFromConfigFile` can keep its
-    // `(configMod as { default?: unknown }).default ?? configMod`
-    // unwrap.
-    return resolved;
-  }
-  return import(pathToFileURL(configFilePath).href);
-}
 
 /**
  * Minimum Node major. Mirrors `engines.node` in package.json — keep the
@@ -181,9 +111,9 @@ export async function loadPluginsFromConfigFile(
   const plugins: LoadedPlugin[] = [];
   const rules = new Map<string, unknown>();
 
-  let configMod: unknown;
+  let exportedDefault: unknown;
   try {
-    configMod = await importConfigFile(configFilePath);
+    exportedDefault = await loadConfigFile(configFilePath);
   } catch (err) {
     throw new PluginLoaderError(
       configFilePath,
@@ -198,8 +128,6 @@ export async function loadPluginsFromConfigFile(
   // to an array of entries, so one level of nesting is flattened here just as
   // `normalizeConfig` does on the host side — otherwise a plugin declared
   // inside a preset would be invisible to this worker.
-  const exportedDefault =
-    (configMod as { default?: unknown }).default ?? configMod;
   const configArray = Array.isArray(exportedDefault)
     ? exportedDefault.flat()
     : [];

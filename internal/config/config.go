@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // RslintConfig represents the top-level configuration array
@@ -403,7 +404,7 @@ func validateConfigGlobals(languageOptions *LanguageOptions) error {
 		return errors.New("key \"languageOptions.globals\": expected an object")
 	}
 	for name, access := range globals {
-		if name != strings.TrimSpace(name) {
+		if name != ecmascript.StringTrim(name) {
 			return fmt.Errorf("key \"languageOptions.globals\": global %q has leading or trailing whitespace", name)
 		}
 		if _, valid := utils.NormalizeGlobalAccess(access); !valid {

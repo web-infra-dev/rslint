@@ -1,0 +1,23 @@
+{
+  "namespaces": [
+    "@typescript-eslint",
+    "import",
+    "jest",
+    "jsx-a11y",
+    "node",
+    "promise",
+    "react",
+    "react-hooks",
+    "rstest",
+    "unicorn"
+  ],
+  "aliases": [
+    "eslint-plugin-import",
+    "eslint-plugin-jest",
+    "eslint-plugin-jsx-a11y",
+    "eslint-plugin-node",
+    "eslint-plugin-promise",
+    "eslint-plugin-react-hooks",
+    "eslint-plugin-unicorn"
+  ]
+}

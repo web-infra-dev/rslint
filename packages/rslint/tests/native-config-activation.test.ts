@@ -4,10 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fingerprintConfigSource } from '../src/config/config-source.js';
 
-import {
-  PluginHostLifecycle,
-  stageNativeConfigActivation,
-} from '../src/api/native-config-activation.js';
+import { stageNativeConfigActivation } from '../src/api/native-config-activation.js';
+import { PluginHostLifecycle } from '../src/internal/plugin-host-lifecycle.js';
 import {
   CONFIG_DISCOVERY_PROTOCOL_VERSION,
   ConfigModuleHost,
@@ -54,6 +52,48 @@ describe('native API config activation', () => {
     }
     await shutdownAll;
     expect(settled).toBe(true);
+    expect(shutdownCalls).toBe(1);
+  });
+
+  test('shutdownAll awaits already-in-flight shutdown(host) calls', async () => {
+    const lifecycle = new PluginHostLifecycle();
+    let shutdownCalls = 0;
+    let markShutdownStarted!: () => void;
+    const shutdownStarted = new Promise<void>((resolve) => {
+      markShutdownStarted = resolve;
+    });
+    let releaseShutdown!: () => void;
+    const shutdownGate = new Promise<void>((resolve) => {
+      releaseShutdown = resolve;
+    });
+    const host = {
+      async lint() {
+        return { results: [] };
+      },
+      async shutdown() {
+        shutdownCalls++;
+        markShutdownStarted();
+        await shutdownGate;
+      },
+    };
+    lifecycle.stage(host);
+
+    const directShutdown = lifecycle.shutdown(host);
+    await shutdownStarted;
+
+    let shutdownAllSettled = false;
+    const shutdownAll = lifecycle.shutdownAll().finally(() => {
+      shutdownAllSettled = true;
+    });
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(shutdownAllSettled).toBe(false);
+      expect(shutdownCalls).toBe(1);
+    } finally {
+      releaseShutdown();
+    }
+    await Promise.all([directShutdown, shutdownAll]);
+    expect(shutdownAllSettled).toBe(true);
     expect(shutdownCalls).toBe(1);
   });
 
