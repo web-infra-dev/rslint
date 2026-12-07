@@ -1797,8 +1797,41 @@ const cases: Case[] = [
     `,
     reports: 2,
   },
-  // Real community plugin rules exercising TS 6 compiler APIs
-  // (program.sourceFileToPackageName, node.symbol, implicit jsx-runtime/tslib, CJS JS).
+  // Real community plugin rules exercising program.sourceFileToPackageName
+  // (direct, nested duplicate, scoped, @types, ambient compilerOptions.types,
+  // implicit jsx-runtime/tslib) and checked CommonJS JS.
+  {
+    name: 'no-floating-promises allowForKnownSafePromises matches compilerOptions.types @types/ambient declarations',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    compilerOptions: {
+      types: ['ambient'],
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'ambient' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/@types/ambient/package.json': JSON.stringify({
+        name: '@types/ambient',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/ambient/index.d.ts': [
+        'interface SafeTask extends Promise<void> {}',
+        'declare function runAmbient(): SafeTask;',
+      ].join('\n'),
+    },
+    code: `
+      declare function runRaw(): Promise<void>;
+      runAmbient();
+      runRaw();
+    `,
+    reports: 1,
+  },
   {
     name: 'no-floating-promises allowForKnownSafePromises resolves direct and nested duplicate packages',
     plugin: typedPlugin,

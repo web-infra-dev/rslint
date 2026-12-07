@@ -2186,7 +2186,8 @@ test('TS 6 compiler APIs (isNullableType, getNonOptionalType, symbol.parent, nod
     const looseOwner = new TypeServiceClient(
       enums,
       looseDescriptor,
-      (query) => Buffer.from(host.request({ method: 'query', query }), 'base64'),
+      (query) =>
+        Buffer.from(host.request({ method: 'query', query }), 'base64'),
       host.source,
       { maxFactsBytes: 1 << 18 },
     );
@@ -2356,6 +2357,71 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
           'export declare function __assign(t: any, ...sources: any[]): any;\n',
       },
       wantValues: ['tslib/index.d.ts', 'foo/index.d.ts'],
+    },
+    {
+      name: 'compilerOptions.types @types/ambient entry',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: ['ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'main.ts': 'runAmbient();\n',
+        'node_modules/@types/ambient/package.json': JSON.stringify({
+          name: '@types/ambient',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/ambient/index.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      },
+      wantValues: ['@types/ambient/index.d.ts'],
+    },
+    {
+      name: 'compilerOptions.types package with noResolve: true',
+      compilerOptions: {
+        noResolve: true,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: ['ambient-lib'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'main.ts': 'export const x = 1;\n',
+        'node_modules/ambient-lib/package.json': JSON.stringify({
+          name: 'ambient-lib',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/ambient-lib/index.d.ts':
+          'declare const ambientGlobal: number;\n',
+      },
+      wantValues: ['ambient-lib/index.d.ts'],
+    },
+    {
+      name: 'maxNodeModuleJsDepth: 0 elides JS import before pre-listed root',
+      compilerOptions: {
+        allowJs: true,
+        maxNodeModuleJsDepth: 0,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts', 'node_modules/plain/index.js'],
+      contents: {
+        'main.ts': 'import { p } from "plain";\nexport const x = p;\n',
+        'node_modules/plain/package.json': JSON.stringify({
+          name: 'plain',
+          version: '1.0.0',
+          main: 'index.js',
+        }),
+        'node_modules/plain/index.js': 'export const p = 1;\n',
+      },
+      wantValues: [],
     },
   ];
 
