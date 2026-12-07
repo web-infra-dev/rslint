@@ -32,6 +32,7 @@ export interface SourceDescriptor {
   readonly path: string;
   readonly packages?: readonly string[];
   readonly impliedNodeFormat?: number;
+  readonly languageVersion?: number;
   readonly checkJsDirective?: {
     readonly pos: number;
     readonly end: number;
@@ -46,6 +47,7 @@ export interface TypeServiceDescriptor extends Scope {
   readonly syntaxOnly?: boolean;
   readonly currentDirectory: string;
   readonly compilerOptions: Readonly<Record<string, unknown>>;
+  readonly languageVersion: number;
   readonly sources: readonly SourceDescriptor[];
   readonly diagnosticSources?: readonly SourceDescriptor[];
 }
@@ -88,6 +90,7 @@ export type SyntaxSource = (
   | {
       readonly fileName: string;
       readonly path?: string;
+      readonly languageVersion?: number;
       readonly tree?: Uint8Array;
     }
   | undefined;

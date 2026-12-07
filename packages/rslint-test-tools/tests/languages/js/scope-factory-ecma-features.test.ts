@@ -16,6 +16,7 @@
  * plugin that reads `ctx.sourceCode.scopeManager`.
  */
 import { describe, test, expect } from 'rstack/test';
+import { builtinRules } from 'eslint/use-at-your-own-risk';
 
 import { lintFile } from '../../eslint-plugin/project-frame.js';
 import { lintFile as runLintFile } from '../../../../rslint/src/eslint-plugin/linter/ecma-language-plugin.js';
@@ -389,22 +390,16 @@ describe('scope-factory: global access aliases', () => {
   });
 });
 
-describe('scope-factory: JSX scope projection and compiler fallback', () => {
+describe('scope-factory: Go-projected scope options', () => {
   function referenceCountFor(
     code: string,
     bindingName: string,
     options: {
       filePath?: string;
-      compilerOptions?: {
-        jsx?: number;
-        jsxFactory?: string;
-        jsxFragmentFactory?: string;
-        jsxImportSource?: string;
-        reactNamespace?: string;
-      };
       useTsScope?: boolean;
       jsxPragma?: string | null;
       jsxFragmentName?: string | null;
+      lib?: readonly string[];
     } = {},
   ): number {
     const filePath = options.filePath ?? 'view.tsx';
@@ -413,9 +408,9 @@ describe('scope-factory: JSX scope projection and compiler fallback', () => {
       filePath,
       sourceType: 'module',
       useTsScope: options.useTsScope,
-      compilerOptions: options.compilerOptions,
       jsxPragma: options.jsxPragma,
       jsxFragmentName: options.jsxFragmentName,
+      lib: options.lib,
     })() as {
       globalScope: {
         childScopes: Array<{
@@ -427,12 +422,11 @@ describe('scope-factory: JSX scope projection and compiler fallback', () => {
     return moduleScope?.set.get(bindingName)?.references.length ?? -1;
   }
 
-  test('explicit jsxPragma / jsxFragmentName from Go take precedence over compilerOptions', () => {
+  test('explicit jsxPragma / jsxFragmentName from Go control implicit JSX references', () => {
     const reactCode =
       "import React from 'react';\nexport const el = <div />;\n";
     expect(
       referenceCountFor(reactCode, 'React', {
-        compilerOptions: { jsx: 2 },
         jsxPragma: null,
         jsxFragmentName: null,
       }),
@@ -442,92 +436,65 @@ describe('scope-factory: JSX scope projection and compiler fallback', () => {
       "import { h, Frag } from 'preact';\nexport const el = <><div /></>;\n";
     expect(
       referenceCountFor(customCode, 'h', {
-        compilerOptions: { jsx: 4 },
         jsxPragma: 'h',
         jsxFragmentName: 'Frag',
       }),
     ).toBe(1);
     expect(
       referenceCountFor(customCode, 'Frag', {
-        compilerOptions: { jsx: 4 },
         jsxPragma: 'h',
         jsxFragmentName: 'Frag',
       }),
     ).toBe(1);
   });
 
-  test('standalone compilerOptions fallback handles automatic and classic JSX', () => {
-    const reactCode =
-      "import React from 'react';\nexport const el = <div />;\n";
-    expect(
-      referenceCountFor(reactCode, 'React', { compilerOptions: { jsx: 4 } }),
-    ).toBe(0);
-    expect(
-      referenceCountFor(reactCode, 'React', { compilerOptions: { jsx: 5 } }),
-    ).toBe(0);
-    expect(
-      referenceCountFor(reactCode, 'React', {
-        compilerOptions: { jsx: 1, jsxImportSource: 'preact' },
-      }),
-    ).toBe(0);
-    expect(
-      referenceCountFor(reactCode, 'React', { compilerOptions: { jsx: 2 } }),
-    ).toBe(1);
-    expect(
-      referenceCountFor(
-        "import CustomNS from 'custom';\nexport const el = <div />;\n",
-        'CustomNS',
-        { compilerOptions: { jsx: 2, reactNamespace: 'CustomNS' } },
-      ),
-    ).toBe(1);
-    expect(
-      referenceCountFor(
-        "import React from 'react';\nimport { h } from 'preact';\nexport const el = <></>;\n",
-        'React',
-        { compilerOptions: { jsx: 2, jsxFactory: 'h' } },
-      ),
-    ).toBe(1);
-  });
-
-  test('lintFile forwards Go-projected jsxScope and compiler fallback to ScopeManager', () => {
-    const probeRefs = (
-      code: string,
-      bindingName: string,
-      opts: {
-        jsxScope?: {
-          readonly pragma: string | null;
-          readonly fragment: string | null;
-        };
-        compilerOptions?: {
-          jsx?: number;
-          jsxFactory?: string;
-          jsxFragmentFactory?: string;
-          jsxImportSource?: string;
-          reactNamespace?: string;
-        };
-      },
-    ): number => {
-      let count = -1;
+  test('lintFile forwards Go-projected scope (typescript, JSX pragma/fragment, lib) without opening program', () => {
+    const probeScope = (opts: {
+      filePath: string;
+      frameFilePath?: string;
+      code: string;
+      tsESTree?: boolean;
+      omitTypeServices?: boolean;
+      scope?: {
+        readonly typescript?: boolean;
+        readonly jsxPragma?: string | null;
+        readonly jsxFragment?: string | null;
+        readonly lib?: readonly string[];
+      };
+      bindingName?: string;
+    }) => {
+      let programReads = 0;
+      const observed: {
+        hasURL?: boolean;
+        hasRecord?: boolean;
+        bindingRefs?: number;
+        globalScopeType?: string;
+      } = {};
       const plugins: LoadedPlugins = {
         plugins: [],
         rules: new Map<string, unknown>([
           [
-            'stub/jsx-refs',
+            'stub/scope-probe',
             {
-              meta: { name: 'jsx-refs' },
+              meta: { name: 'scope-probe' },
               create(ctx: RuleContext) {
                 return {
-                  Program() {
-                    const sm = ctx.sourceCode.scopeManager as {
-                      globalScope: {
-                        childScopes: Array<{
-                          set: Map<string, { references: unknown[] }>;
-                        }>;
-                      };
+                  Program(node: ESTreeNode) {
+                    const sm = ctx.sourceCode.getScope(node) as unknown as {
+                      type: string;
+                      set: Map<string, unknown>;
+                      childScopes: Array<{
+                        set: Map<string, { references: unknown[] }>;
+                      }>;
                     };
-                    count =
-                      sm.globalScope.childScopes[0]?.set.get(bindingName)
-                        ?.references.length ?? -1;
+                    observed.globalScopeType = sm.type;
+                    observed.hasURL = sm.set.has('URL');
+                    observed.hasRecord = sm.set.has('Record');
+                    if (opts.bindingName) {
+                      observed.bindingRefs =
+                        sm.childScopes[0]?.set.get(opts.bindingName)?.references
+                          .length ?? -1;
+                    }
                   },
                 };
               },
@@ -535,56 +502,154 @@ describe('scope-factory: JSX scope projection and compiler fallback', () => {
           ],
         ]),
       };
+      const dummyBinding = {
+        generation: 1,
+        sourceFileName: opts.filePath,
+      } as never;
       const result = runLintFile(
         {
-          filePath: 'view.tsx',
-          frame: projectFrame('view.tsx', code, 'module'),
-          jsxScope: opts.jsxScope,
-          rules: { 'stub/jsx-refs': { options: [] } },
+          filePath: opts.filePath,
+          frame: projectFrame(
+            opts.frameFilePath ?? opts.filePath,
+            opts.code,
+            'module',
+            opts.tsESTree,
+          ),
+          typeServices: opts.omitTypeServices
+            ? undefined
+            : {
+                session: 's1',
+                binding: dummyBinding,
+              },
+          scope: opts.scope,
+          rules: { 'stub/scope-probe': { options: [] } },
           collectFixes: false,
           suggestionsMode: 'off',
         },
         plugins,
-        opts.compilerOptions
-          ? () =>
-              ({
-                program: {
-                  getCompilerOptions: () => opts.compilerOptions,
-                },
-              }) as unknown as ReturnType<
-                NonNullable<Parameters<typeof runLintFile>[2]>
-              >
-          : undefined,
+        () => ({
+          get program() {
+            programReads++;
+            throw new Error('getScope() must not open parserServices.program');
+          },
+        }),
       );
+      expect(result.parseError).toBeUndefined();
       expect(result.ruleErrors).toBeUndefined();
-      return count;
+      return { programReads, ...observed };
     };
 
-    const reactCode =
-      "import React from 'react';\nexport const el = <div />;\n";
-    // Pre-resolved jsxScope from Go overrides compilerOptions without re-parsing pragmas.
+    // Automatic JSX (.tsx) omits jsxPragma/jsxFragment => disabled (0 React refs), zero program reads.
     expect(
-      probeRefs(reactCode, 'React', {
-        jsxScope: { pragma: null, fragment: null },
-        compilerOptions: { jsx: 2 },
+      probeScope({
+        filePath: 'view.tsx',
+        code: "import React from 'react';\nexport const el = <div />;\n",
+        scope: { typescript: true, lib: ['es2022', 'dom'] },
+        bindingName: 'React',
       }),
-    ).toBe(0);
+    ).toEqual({
+      programReads: 0,
+      globalScopeType: 'global',
+      hasURL: true,
+      hasRecord: true,
+      bindingRefs: 0,
+    });
+
+    // Classic JSX with custom pragma/fragment.
     expect(
-      probeRefs(
-        "import { h, Frag } from 'preact';\nexport const el = <><div /></>;\n",
-        'Frag',
-        { jsxScope: { pragma: 'h', fragment: 'Frag' } },
-      ),
-    ).toBe(1);
-    // Standalone lintFile without jsxScope falls back to compilerOptions.
-    expect(probeRefs(reactCode, 'React', { compilerOptions: { jsx: 4 } })).toBe(
-      0,
-    );
-    expect(
-      probeRefs(reactCode, 'React', {
-        compilerOptions: { jsx: 1, jsxImportSource: 'preact' },
+      probeScope({
+        filePath: 'view.tsx',
+        code: "import { h, Frag } from 'preact';\nexport const el = <><div /></>;\n",
+        scope: {
+          typescript: true,
+          jsxPragma: 'h',
+          jsxFragment: 'Frag',
+          lib: ['es2022'],
+        },
+        bindingName: 'Frag',
       }),
-    ).toBe(0);
+    ).toEqual({
+      programReads: 0,
+      globalScopeType: 'global',
+      hasURL: false,
+      hasRecord: true,
+      bindingRefs: 1,
+    });
+
+    // Typed .ts with es2022 only: zero program reads, Record present, DOM URL absent.
+    expect(
+      probeScope({
+        filePath: 'probe.ts',
+        code: 'export const x = 1;\n',
+        scope: { typescript: true, lib: ['es2022'] },
+      }),
+    ).toEqual({
+      programReads: 0,
+      globalScopeType: 'global',
+      hasURL: false,
+      hasRecord: true,
+    });
+
+    // Typed .js with explicit empty lib `[]`: zero program reads, TS scope with no lib vars.
+    expect(
+      probeScope({
+        filePath: 'probe.js',
+        code: 'export const identity = (value) => value;\n',
+        tsESTree: true,
+        scope: { typescript: true, lib: [] },
+      }),
+    ).toEqual({
+      programReads: 0,
+      globalScopeType: 'global',
+      hasURL: false,
+      hasRecord: false,
+    });
+
+    // Non-standard extension parsed by Go as TypeScript: Go's scope.typescript=true wins without TS_EXT.
+    expect(
+      probeScope({
+        filePath: 'virtual-script',
+        frameFilePath: 'virtual-script.ts',
+        code: 'export const x = 1;\n',
+        tsESTree: true,
+        scope: { typescript: true, lib: ['es2022'] },
+      }),
+    ).toEqual({
+      programReads: 0,
+      globalScopeType: 'global',
+      hasURL: false,
+      hasRecord: true,
+    });
+
+    // Plain JS projected by Go (`scope: {}`) selects eslint-scope even with .ts path override.
+    expect(
+      probeScope({
+        filePath: 'plain.ts',
+        frameFilePath: 'plain.js',
+        code: 'export const x = 1;\n',
+        scope: {},
+      }),
+    ).toEqual({
+      programReads: 0,
+      globalScopeType: 'global',
+      hasURL: false,
+      hasRecord: false,
+    });
+
+    // When `req.scope` is present without `req.typeServices`, `parserServices.program` is still never read.
+    expect(
+      probeScope({
+        filePath: 'probe.ts',
+        code: 'export const x = 1;\n',
+        omitTypeServices: true,
+        scope: { typescript: true, lib: ['es2022'] },
+      }),
+    ).toEqual({
+      programReads: 0,
+      globalScopeType: 'global',
+      hasURL: false,
+      hasRecord: true,
+    });
   });
 
   test('shouldUseTsScopeManager matches TS extensions case-insensitively', () => {
@@ -618,14 +683,13 @@ describe('scope-factory: JSX scope projection and compiler fallback', () => {
     }
   });
 
-  test('syntax-only parserServices with program: null keeps JS files on eslint-scope and TS files on TS scope', () => {
+  test('standalone makeScopeManagerFactory and syntax-only lintFile keep JS files on eslint-scope and TS files on TS scope', () => {
     const code =
       'export const identity = (value) => value;\nexport const Example = class {};\n';
     const jsAst = projectSyntax('probe.js', code, 'module').ast;
     const jsManager = makeScopeManagerFactory(jsAst, {
       filePath: 'probe.js',
       sourceType: 'module',
-      parserServices: { program: null },
     })() as {
       globalScope: {
         type: string;
@@ -640,7 +704,6 @@ describe('scope-factory: JSX scope projection and compiler fallback', () => {
     const tsManager = makeScopeManagerFactory(tsAst, {
       filePath: 'probe.ts',
       sourceType: 'module',
-      parserServices: { program: null },
     })() as {
       globalScope: {
         type: string;
@@ -665,5 +728,281 @@ describe('scope-factory: JSX scope projection and compiler fallback', () => {
     expect(result.parseError).toBeUndefined();
     expect(result.ruleErrors).toBeUndefined();
     expect(probe.globalScopeType).toBe('global');
+  });
+
+  test('Go-projected scope libs accept canonical tsgo libs, honor empty/noLib lists, and never touch parserServices.program', () => {
+    const tsAst = projectSyntax(
+      'probe.ts',
+      'export const x = 1;\n',
+      'module',
+    ).ast;
+
+    // Empty lib list (Go-projected `noLib: true` or explicit `lib: []`)
+    // yields zero TypeScript standard-lib bindings (only scope-manager's
+    // built-in `const` type-assertion marker remains).
+    const noLibManager = makeScopeManagerFactory(tsAst, {
+      filePath: 'probe.ts',
+      sourceType: 'module',
+      useTsScope: true,
+      lib: [],
+    })() as {
+      globalScope: {
+        set: Map<string, unknown>;
+      };
+    };
+    expect([...noLibManager.globalScope.set.keys()]).toEqual(['const']);
+    expect(noLibManager.globalScope.set.has('Array')).toBe(false);
+    expect(noLibManager.globalScope.set.has('URL')).toBe(false);
+
+    // Every canonical edge lib produced by Go's tsoptions.GetLibFileName /
+    // GetDefaultLibFileName is accepted by @typescript-eslint/scope-manager.
+    const edgeLibs = [
+      'lib',
+      'es6',
+      'es2025.full',
+      'esnext.full',
+      'esnext.disposable',
+      'esnext.temporal',
+      'dom',
+      'webworker',
+      'decorators',
+      'decorators.legacy',
+    ] as const;
+    for (const libName of edgeLibs) {
+      const manager = makeScopeManagerFactory(tsAst, {
+        filePath: 'probe.ts',
+        sourceType: 'module',
+        useTsScope: true,
+        lib: [libName],
+      })() as {
+        globalScope: { type: string };
+      };
+      expect(manager.globalScope.type).toBe('global');
+    }
+
+    // End-to-end lintFile with Go-projected `scope` uses Go's JSX and lib
+    // decisions directly and never touches `parserServices.program`.
+    const code = [
+      "import React from 'react'",
+      'export const el = <div />',
+      "export const url = new URL('https://example.org')",
+      '',
+    ].join('\n');
+
+    let observedReactRefs = -1;
+    let urlInThrough = true;
+    let urlInGlobalScope = false;
+
+    const inspectPlugin: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        [
+          'stub/inspect',
+          {
+            meta: { type: 'problem' as const, schema: [] },
+            create(context: RuleContext) {
+              return {
+                Program(node: unknown) {
+                  const scope = context.sourceCode.getScope(
+                    node as ESTreeNode,
+                  ) as {
+                    variables: Array<{ name: string; references: unknown[] }>;
+                    childScopes?: Array<{
+                      variables: Array<{
+                        name: string;
+                        references: unknown[];
+                      }>;
+                    }>;
+                    through?: Array<{ identifier?: { name?: string } }>;
+                    set?: Map<string, unknown>;
+                  };
+                  const moduleScope = scope.childScopes?.[0] ?? scope;
+                  const reactVar =
+                    moduleScope.variables.find((v) => v.name === 'React') ??
+                    scope.variables.find((v) => v.name === 'React');
+                  observedReactRefs = reactVar?.references.length ?? -1;
+                  urlInGlobalScope = scope.set?.has('URL') === true;
+                  urlInThrough =
+                    scope.through?.some(
+                      (ref) => ref.identifier?.name === 'URL',
+                    ) === true;
+                },
+              };
+            },
+          },
+        ],
+      ]),
+    };
+
+    let programAccesses = 0;
+    const poisonedServices = () => ({
+      get program() {
+        programAccesses++;
+        throw new Error('getScope must not read parserServices.program');
+      },
+    });
+
+    const domResult = runLintFile(
+      {
+        filePath: 'App.tsx',
+        frame: projectFrame('App.tsx', code, 'module'),
+        scope: {
+          typescript: true,
+          jsxPragma: null,
+          jsxFragment: null,
+          lib: ['es2022', 'dom'],
+        },
+        rules: { 'stub/inspect': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      inspectPlugin,
+      poisonedServices,
+    );
+    expect(domResult.parseError).toBeUndefined();
+    expect(domResult.ruleErrors).toBeUndefined();
+    expect(programAccesses).toBe(0);
+    expect(observedReactRefs).toBe(0);
+    expect(urlInGlobalScope).toBe(true);
+    expect(urlInThrough).toBe(false);
+
+    const noLibResult = runLintFile(
+      {
+        filePath: 'App.tsx',
+        frame: projectFrame('App.tsx', code, 'module'),
+        scope: {
+          typescript: true,
+          jsxPragma: null,
+          jsxFragment: null,
+          lib: [],
+        },
+        rules: { 'stub/inspect': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      inspectPlugin,
+      poisonedServices,
+    );
+    expect(noLibResult.parseError).toBeUndefined();
+    expect(noLibResult.ruleErrors).toBeUndefined();
+    expect(programAccesses).toBe(0);
+    expect(observedReactRefs).toBe(0);
+    expect(urlInGlobalScope).toBe(false);
+    expect(urlInThrough).toBe(true);
+  });
+
+  test('lintFile honors Go-projected scope for core ESLint rules and keeps lazy parserServices.program cold', () => {
+    const filePath = '/virtual/view.tsx';
+    const text =
+      "import React from 'react';\nexport const el = <div />;\nexport const url = new URL('https://example.org');\n";
+    const frame = projectFrame(filePath, text, 'module', true);
+    const plugins: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['probe/no-unused-vars', builtinRules.get('no-unused-vars')],
+        ['probe/no-undef', builtinRules.get('no-undef')],
+      ]),
+    };
+
+    let programAccesses = 0;
+    const coldServices = () => ({
+      get program() {
+        programAccesses++;
+        throw new Error('lintFile scope setup must keep Program probes cold');
+      },
+    });
+
+    // 1. Go-projected automatic JSX + ['es2022', 'dom']: flags unused React, allows URL, never reads program.
+    const withDom = runLintFile(
+      {
+        filePath,
+        frame,
+        scope: { typescript: true, lib: ['es2022', 'dom'] },
+        rules: {
+          'probe/no-unused-vars': { options: [] },
+          'probe/no-undef': { options: [] },
+        },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      plugins,
+      coldServices,
+    );
+    expect(withDom.parseError).toBeUndefined();
+    expect(withDom.ruleErrors).toBeUndefined();
+    expect(programAccesses).toBe(0);
+    expect(withDom.diagnostics.map((d) => d.message)).toEqual([
+      "'React' is defined but never used.",
+    ]);
+
+    // 2. Go-projected noLib (`lib: []`): flags unused React AND undefined URL, never reads program.
+    const withoutLibs = runLintFile(
+      {
+        filePath,
+        frame,
+        scope: { typescript: true, lib: [] },
+        rules: {
+          'probe/no-unused-vars': { options: [] },
+          'probe/no-undef': { options: [] },
+        },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      plugins,
+      coldServices,
+    );
+    expect(withoutLibs.parseError).toBeUndefined();
+    expect(withoutLibs.ruleErrors).toBeUndefined();
+    expect(programAccesses).toBe(0);
+    expect(withoutLibs.diagnostics.map((d) => d.message)).toEqual([
+      "'React' is defined but never used.",
+      "'URL' is not defined.",
+    ]);
+
+    // 3. Even when `scope` is omitted with worker typeServices, `lintFile` keeps
+    //    `parserServices.program` cold and deferred `getScope()` stays usable.
+    let capturedSourceCode:
+      { ast: ESTreeNode; getScope: (node: ESTreeNode) => unknown } | undefined;
+    const capturePlugins: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        [
+          'probe/capture',
+          {
+            meta: { type: 'problem' as const, schema: [] },
+            create(ctx: RuleContext) {
+              capturedSourceCode = ctx.sourceCode as unknown as {
+                ast: ESTreeNode;
+                getScope: (node: ESTreeNode) => unknown;
+              };
+              return {};
+            },
+          },
+        ],
+      ]),
+    };
+    const coldProbe = runLintFile(
+      {
+        filePath,
+        frame,
+        typeServices: {
+          session: 's1',
+          binding: { generation: 1, sourceFileName: filePath } as never,
+        },
+        rules: { 'probe/capture': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      capturePlugins,
+      coldServices,
+    );
+    expect(coldProbe.parseError).toBeUndefined();
+    expect(coldProbe.ruleErrors).toBeUndefined();
+    expect(programAccesses).toBe(0);
+    const deferredScope = capturedSourceCode?.getScope(
+      capturedSourceCode.ast,
+    ) as { type?: string } | undefined;
+    expect(deferredScope?.type).toBe('global');
+    expect(programAccesses).toBe(0);
   });
 });

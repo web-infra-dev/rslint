@@ -10,7 +10,12 @@ export interface NativeTypeServiceResponse {
   projection?: TypeServiceProjectionData & { treeAttachment: number };
   packets?: readonly string[];
   packetAttachments?: number[];
-  source?: { fileName: string; path?: string; treeAttachment?: number };
+  source?: {
+    fileName: string;
+    path?: string;
+    languageVersion?: number;
+    treeAttachment?: number;
+  };
 }
 
 function readBinaryAttachment(
@@ -76,6 +81,7 @@ export function resolveTypeServiceReply(
       ? {
           fileName: data.source.fileName,
           path: data.source.path,
+          languageVersion: data.source.languageVersion,
           tree:
             data.source.treeAttachment === undefined
               ? undefined

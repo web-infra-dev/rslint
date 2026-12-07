@@ -106,6 +106,7 @@ export class Host {
       ? {
           fileName: reply.fileName,
           path: reply.path,
+          languageVersion: reply.languageVersion,
           tree: reply.tree ? Buffer.from(reply.tree, 'base64') : undefined,
         }
       : undefined;

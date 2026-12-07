@@ -1929,6 +1929,7 @@ describe('original npm typed rules over Go type services', () => {
         const request = {
           filePath: file,
           frame,
+          scope: encoded.scope,
           rules: { [`community/${c.rule}`]: { options: c.options ?? [] } },
           collectFixes: true,
           suggestionsMode: 'eager' as const,
@@ -2210,6 +2211,7 @@ export const used = plain.a;
             {
               filePath: file,
               frame: Buffer.from(encoded.frame, 'base64'),
+              scope: encoded.scope,
               rules: {
                 'custom/off-contract': { options: [] },
                 '@typescript-eslint/strict-boolean-expressions': {

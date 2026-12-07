@@ -16,14 +16,17 @@ import (
 	"time"
 	"weak"
 
+	jsonV2 "github.com/go-json-experiment/json"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func pluginRule(name string, opts []any, sev rule.DiagnosticSeverity) rule.ConfiguredRule {
@@ -724,38 +727,58 @@ func TestEslintPluginWire_RoundTrip(t *testing.T) {
 			t.Errorf("request file JSON missing key %q", k)
 		}
 	}
-	if _, ok := f0["jsxScope"]; ok {
-		t.Error(`request file JSON unexpectedly contains "jsxScope" when nil`)
+	if _, ok := f0["scope"]; ok {
+		t.Error(`request file JSON unexpectedly contains "scope" when nil`)
 	}
 
-	// Pin JSXScope wire serialization for both automatic (null/null) and classic
-	// (string/string) payloads against plugin-lint-protocol.ts.
+	// Pin Scope wire serialization across both encoding/json (CLI/API) and
+	// go-json-experiment/json (LSP) for plain JS ({}), automatic JSX (omitted
+	// pragma/fragment), and classic JSX (string pragma/fragment + libs).
 	h, frag := "h", "Frag"
-	jsxReq := EslintPluginLintRequest{
+	scopeReq := EslintPluginLintRequest{
 		Files: []EslintPluginLintFile{
-			{Path: "/proj/auto.tsx", Frame: []byte("export {};"), JSXScope: &EslintPluginJSXScope{}},
-			{Path: "/proj/classic.tsx", Frame: []byte("export {};"), JSXScope: &EslintPluginJSXScope{Pragma: &h, Fragment: &frag}},
+			{Path: "/proj/plain.js", Frame: []byte("export {};"), Scope: &EslintPluginScope{}},
+			{Path: "/proj/auto.tsx", Frame: []byte("export {};"), Scope: &EslintPluginScope{TypeScript: true, Lib: []string{}}},
+			{Path: "/proj/classic.tsx", Frame: []byte("export {};"), Scope: &EslintPluginScope{TypeScript: true, JSXPragma: &h, JSXFragment: &frag, Lib: []string{"es2022"}}},
 		},
 	}
-	jsxData, err := json.Marshal(jsxReq)
-	if err != nil {
-		t.Fatalf("marshal jsxScope request: %v", err)
-	}
-	var jsxGot map[string]any
-	if err := json.Unmarshal(jsxData, &jsxGot); err != nil {
-		t.Fatalf("unmarshal jsxScope request: %v", err)
-	}
-	jsxFiles := jsxGot["files"].([]any)
-	autoScope := jsxFiles[0].(map[string]any)["jsxScope"].(map[string]any)
-	if v, ok := autoScope["pragma"]; !ok || v != nil {
-		t.Errorf("automatic jsxScope.pragma = %#v (present=%v), want explicit null", v, ok)
-	}
-	if v, ok := autoScope["fragment"]; !ok || v != nil {
-		t.Errorf("automatic jsxScope.fragment = %#v (present=%v), want explicit null", v, ok)
-	}
-	classicScope := jsxFiles[1].(map[string]any)["jsxScope"].(map[string]any)
-	if classicScope["pragma"] != "h" || classicScope["fragment"] != "Frag" {
-		t.Errorf("classic jsxScope = %#v, want pragma=h fragment=Frag", classicScope)
+	for _, enc := range []struct {
+		name    string
+		marshal func(any) ([]byte, error)
+	}{
+		{name: "json-v1", marshal: json.Marshal},
+		{name: "json-v2", marshal: func(v any) ([]byte, error) { return jsonV2.Marshal(v) }},
+	} {
+		scopeData, err := enc.marshal(scopeReq)
+		if err != nil {
+			t.Fatalf("marshal scope request (%s): %v", enc.name, err)
+		}
+		var scopeGot map[string]any
+		if err := json.Unmarshal(scopeData, &scopeGot); err != nil {
+			t.Fatalf("unmarshal scope request (%s): %v", enc.name, err)
+		}
+		scopeFiles := scopeGot["files"].([]any)
+		plainScope, ok := scopeFiles[0].(map[string]any)["scope"].(map[string]any)
+		if !ok || len(plainScope) != 0 {
+			t.Errorf("%s: plain JS scope = %#v (present=%v), want explicit empty object {}", enc.name, scopeFiles[0].(map[string]any)["scope"], ok)
+		}
+		autoScope := scopeFiles[1].(map[string]any)["scope"].(map[string]any)
+		if autoScope["typescript"] != true {
+			t.Errorf("%s: automatic scope.typescript = %#v, want true", enc.name, autoScope["typescript"])
+		}
+		if _, ok := autoScope["jsxPragma"]; ok {
+			t.Errorf("%s: automatic scope.jsxPragma = %#v, want omitted", enc.name, autoScope["jsxPragma"])
+		}
+		if _, ok := autoScope["jsxFragment"]; ok {
+			t.Errorf("%s: automatic scope.jsxFragment = %#v, want omitted", enc.name, autoScope["jsxFragment"])
+		}
+		if libs, ok := autoScope["lib"].([]any); !ok || len(libs) != 0 {
+			t.Errorf("%s: automatic scope.lib = %#v, want explicit []", enc.name, autoScope["lib"])
+		}
+		classicScope := scopeFiles[2].(map[string]any)["scope"].(map[string]any)
+		if classicScope["typescript"] != true || classicScope["jsxPragma"] != "h" || classicScope["jsxFragment"] != "Frag" {
+			t.Errorf("%s: classic scope = %#v, want typescript=true jsxPragma=h jsxFragment=Frag", enc.name, classicScope)
+		}
 	}
 	if _, ok := got["rules"].(map[string]any)["p/r"].(map[string]any)["options"]; !ok {
 		t.Error(`request rule JSON missing key "options"`)
@@ -2088,4 +2111,98 @@ func TestEslintPluginCwdBatching(t *testing.T) {
 	if !slices.Equal(seenCwds, []string{"/ws-a", "/ws-b"}) {
 		t.Fatalf("seenCwds = %#v, want [/ws-a /ws-b]", seenCwds)
 	}
+}
+
+func TestBindPluginTypeServicesProjectsScope(t *testing.T) {
+	raw, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{
+		"typed.ts":     "export const a = 1;\n",
+		"syntax.ts":    "export const b = 2;\n",
+		"typed_js.js":  "/** @jsx h */\nexport const v = <div />;\n",
+		"syntax_js.js": "export const c = 3;\n",
+	}, `{"allowJs":true,"jsx":"react","lib":["es2022"]}`)
+	prog := lintprogram.NewFromCompiler(raw)
+	plan, err := PrepareLintPlan(PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{prog},
+		TargetsByProgram: [][]string{{paths["typed.ts"], paths["syntax.ts"], paths["typed_js.js"], paths["syntax_js.js"]}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{pluginRule("p/r", nil, rule.SeverityError)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("PrepareLintPlan: %v", err)
+	}
+	inputs := BuildEslintPluginFileInputs(plan, func(filePath string) EslintPluginFileConfig {
+		return EslintPluginFileConfig{TypeServices: filePath == paths["typed.ts"] || filePath == paths["typed_js.js"]}
+	})
+	lease, err := bindPluginTypeServices(t.Context(), plan, inputs)
+	if err != nil {
+		t.Fatalf("bindPluginTypeServices: %v", err)
+	}
+	defer lease.close()
+	byPath := make(map[string]EslintPluginFileInput, len(inputs))
+	for _, in := range inputs {
+		byPath[in.Path] = in
+	}
+
+	typedTS := byPath[paths["typed.ts"]]
+	if typedTS.Scope == nil || !typedTS.Scope.TypeScript || typedTS.Scope.JSXPragma != nil || typedTS.Scope.JSXFragment != nil || !slices.Equal(typedTS.Scope.Lib, []string{"es2022"}) {
+		t.Fatalf("typed.ts Scope = %+v, want TS scope with lib=[es2022] and no JSX pragma", typedTS.Scope)
+	}
+	syntaxTS := byPath[paths["syntax.ts"]]
+	if syntaxTS.Scope == nil || !syntaxTS.Scope.TypeScript || syntaxTS.Scope.Lib != nil {
+		t.Fatalf("syntax.ts Scope = %+v, want TS scope with nil Lib", syntaxTS.Scope)
+	}
+	typedJS := byPath[paths["typed_js.js"]]
+	if typedJS.Scope == nil || !typedJS.Scope.TypeScript || typedJS.Scope.JSXPragma == nil || *typedJS.Scope.JSXPragma != "h" || !slices.Equal(typedJS.Scope.Lib, []string{"es2022"}) {
+		t.Fatalf("typed_js.js Scope = %+v, want upgraded TS scope with jsxPragma=h and lib=[es2022]", typedJS.Scope)
+	}
+	syntaxJS := byPath[paths["syntax_js.js"]]
+	if syntaxJS.Scope == nil || syntaxJS.Scope.TypeScript || syntaxJS.Scope.JSXPragma != nil || syntaxJS.Scope.Lib != nil {
+		t.Fatalf("syntax_js.js Scope = %+v, want plain JS scope {}", syntaxJS.Scope)
+	}
+
+	t.Run("programmatic typed TSX clears syntax-only Fragment fallback and honors NoLib", func(t *testing.T) {
+		const root = "/programmatic-jsx"
+		tsxPath := tspath.ResolvePath(root, "view.tsx")
+		fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{
+			tsxPath: "export const v = <></>;\n",
+		})
+		rawProgrammatic, err := utils.CreateProgramFromOptions(
+			true,
+			&core.CompilerOptions{Jsx: core.JsxEmitReact, NoLib: core.TSTrue},
+			[]string{tsxPath},
+			utils.CreateCompilerHost(root, fs),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgramFromOptions: %v", err)
+		}
+		progProgrammatic := lintprogram.NewFromCompiler(rawProgrammatic)
+		planProgrammatic, err := PrepareLintPlan(PrepareLintPlanOptions{
+			Programs:         []*lintprogram.Program{progProgrammatic},
+			TargetsByProgram: [][]string{{tsxPath}},
+			SingleThreaded:   true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{pluginRule("p/r", nil, rule.SeverityError)}
+			},
+		})
+		if err != nil {
+			t.Fatalf("PrepareLintPlan: %v", err)
+		}
+		progInputs := BuildEslintPluginFileInputs(planProgrammatic, func(string) EslintPluginFileConfig {
+			return EslintPluginFileConfig{TypeServices: true}
+		})
+		if len(progInputs) != 1 || progInputs[0].Scope == nil || progInputs[0].Scope.JSXFragment == nil || *progInputs[0].Scope.JSXFragment != "Fragment" {
+			t.Fatalf("pre-bind Scope = %+v, want syntax-only Fragment fallback before typed binding", progInputs[0].Scope)
+		}
+		progLease, err := bindPluginTypeServices(t.Context(), planProgrammatic, progInputs)
+		if err != nil {
+			t.Fatalf("bindPluginTypeServices: %v", err)
+		}
+		defer progLease.close()
+		got := progInputs[0].Scope
+		if got == nil || !got.TypeScript || got.JSXPragma == nil || *got.JSXPragma != "React" || got.JSXFragment != nil || got.Lib == nil || len(got.Lib) != 0 {
+			t.Fatalf("post-bind Scope = %+v, want TypeScript=true, JSXPragma=React, JSXFragment=nil, Lib=[]", got)
+		}
+	})
 }

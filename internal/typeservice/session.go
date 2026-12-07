@@ -208,6 +208,7 @@ func directRecordCacheKey(req Request) (uint8, uint32, bool) {
 type syntaxSessionData struct {
 	currentDirectory string
 	compilerOptions  json.RawMessage
+	languageVersion  core.ScriptTarget
 	caseSensitive    bool
 	order            []string
 	files            map[string]*syntaxSourceEntry
@@ -256,16 +257,18 @@ func (d *syntaxSessionData) lookup(name string) *syntaxSourceEntry {
 }
 
 type Descriptor struct {
-	SyntaxOnly        bool            `json:"syntaxOnly,omitempty,omitzero"`
-	Generation        uint32          `json:"generation"`
-	CurrentDirectory  string          `json:"currentDirectory"`
-	CompilerOptions   json.RawMessage `json:"compilerOptions"`
-	Sources           []Source        `json:"sources"`
-	DiagnosticSources []Source        `json:"diagnosticSources,omitempty"`
+	SyntaxOnly        bool              `json:"syntaxOnly,omitempty,omitzero"`
+	Generation        uint32            `json:"generation"`
+	CurrentDirectory  string            `json:"currentDirectory"`
+	CompilerOptions   json.RawMessage   `json:"compilerOptions"`
+	LanguageVersion   core.ScriptTarget `json:"languageVersion,omitempty,omitzero"`
+	Sources           []Source          `json:"sources"`
+	DiagnosticSources []Source          `json:"diagnosticSources,omitempty"`
 }
 
 type Source struct {
 	ImpliedNodeFormat core.ResolutionMode `json:"impliedNodeFormat,omitempty,omitzero"`
+	LanguageVersion   core.ScriptTarget   `json:"languageVersion,omitempty,omitzero"`
 	CheckJSDirective  *checkJSDirective   `json:"checkJsDirective,omitempty"`
 	FileName          string              `json:"fileName"`
 	Path              string              `json:"path"`
@@ -306,11 +309,15 @@ func newSession(ctx context.Context, p *program.Program, eligible []*ast.SourceF
 	}
 	if syntaxOnly {
 		options := json.RawMessage("{}")
+		languageVersion := core.ScriptTargetLatest
 		if opts := p.Options(); opts != nil {
 			var err error
 			options, err = json.Marshal(compilerOptions(opts))
 			if err != nil {
 				return nil, err
+			}
+			if opts.Target != core.ScriptTargetNone {
+				languageVersion = opts.Target
 			}
 		}
 		currentDir := p.CurrentDirectory()
@@ -318,6 +325,7 @@ func newSession(ctx context.Context, p *program.Program, eligible []*ast.SourceF
 		data := &syntaxSessionData{
 			currentDirectory: currentDir,
 			compilerOptions:  options,
+			languageVersion:  languageVersion,
 			caseSensitive:    caseSensitive,
 			order:            make([]string, 0, len(eligible)),
 			files:            make(map[string]*syntaxSourceEntry, len(eligible)),
@@ -606,13 +614,25 @@ func (s *Session) syntaxDescriptor() Descriptor {
 		Generation:       s.generation,
 		CurrentDirectory: s.syntax.currentDirectory,
 		CompilerOptions:  s.syntax.compilerOptions,
+		LanguageVersion:  s.syntax.languageVersion,
 	}
+}
+
+// SourceLanguageVersion returns the per-source ScriptTarget override when f's
+// parsed ScriptKind dictates a distinct languageVersion (JSON -> ES2015,
+// matching TypeScript's parseJsonText), or 0 to inherit Descriptor.LanguageVersion.
+func SourceLanguageVersion(f *ast.SourceFile) core.ScriptTarget {
+	if f != nil && ast.IsJsonSourceFile(f) {
+		return core.ScriptTargetES2015
+	}
+	return core.ScriptTargetNone
 }
 
 func syntaxSource(f *ast.SourceFile) Source {
 	source := Source{
 		FileName:          f.FileName(),
 		Path:              string(f.Path()),
+		LanguageVersion:   SourceLanguageVersion(f),
 		IsDeclarationFile: f.IsDeclarationFile,
 	}
 	if directive := f.CheckJsDirective; directive != nil {
@@ -648,10 +668,12 @@ func (s *Session) Descriptor() (Descriptor, error) {
 	if err != nil {
 		return Descriptor{}, err
 	}
+	languageVersion := opts.GetEmitScriptTarget()
 	d := Descriptor{
 		Generation:        s.generation,
 		CurrentDirectory:  s.program.CurrentDirectory(),
 		CompilerOptions:   options,
+		LanguageVersion:   languageVersion,
 		Sources:           make([]Source, 0, len(s.sourceFiles)),
 		DiagnosticSources: s.diagnosticSources(),
 	}
