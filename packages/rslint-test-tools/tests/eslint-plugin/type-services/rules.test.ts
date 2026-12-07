@@ -7,6 +7,7 @@ import typedPlugin from '@typescript-eslint/eslint-plugin';
 import sonarPlugin from 'eslint-plugin-sonarjs';
 import effectorPlugin from 'eslint-plugin-effector';
 import esxPlugin from 'eslint-plugin-es-x';
+import tanstackQueryPlugin from '@tanstack/eslint-plugin-query';
 import ts from 'typescript';
 import {
   TypeServiceClient,
@@ -1308,6 +1309,493 @@ const cases: Case[] = [
       }
     `,
     reports: 1,
+  },
+  // Remaining @typescript-eslint type-aware rules (completing 60/61 coverage;
+  // consistent-return requires ESLint onCodePath* control-flow hooks which
+  // are not implemented in the JS plugin runtime).
+  {
+    name: 'naming-convention enforces type-filtered boolean prefixes and symbol kinds',
+    plugin: typedPlugin,
+    rule: 'naming-convention',
+    options: [
+      {
+        selector: 'variable',
+        types: ['boolean'],
+        format: ['PascalCase'],
+        prefix: ['is', 'has'],
+      },
+      {
+        selector: 'interface',
+        format: ['PascalCase'],
+      },
+      {
+        selector: 'enumMember',
+        format: ['UPPER_CASE'],
+      },
+    ],
+    code: `
+      export const isReady = true;
+      export const enabled = false;
+      export const count = 1;
+      export interface GoodShape { a: number; }
+      export interface bad_shape { a: number; }
+      export enum Kind { GOOD_KEY = 1, badKey = 2 }
+    `,
+    reports: 3,
+  },
+  {
+    name: 'no-array-delete flags deleting elements on arrays and tuples but not records',
+    plugin: typedPlugin,
+    rule: 'no-array-delete',
+    code: `
+      declare const arr: number[];
+      declare const tup: [string, number];
+      declare const rec: Record<number, string>;
+      delete arr[0];
+      delete tup[1];
+      delete rec[0];
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-duplicate-type-constituents flags duplicate union, intersection and optional undefined types',
+    plugin: typedPlugin,
+    rule: 'no-duplicate-type-constituents',
+    code: `
+      type Item = { a: number };
+      export type DupUnion = string | number | string;
+      export type DupInter = Item & Item;
+      export function opt(x?: string | undefined) { return x; }
+      export type Clean = string | number;
+    `,
+    reports: 3,
+  },
+  {
+    name: 'no-mixed-enums flags enums mixing numeric and string members',
+    plugin: typedPlugin,
+    rule: 'no-mixed-enums',
+    code: `
+      export enum Mixed { First = 0, Second = 'two' }
+      export enum Numeric { A = 0, B = 1 }
+      export enum Str { A = 'a', B = 'b' }
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-unnecessary-boolean-literal-compare distinguishes boolean from nullable boolean',
+    plugin: typedPlugin,
+    rule: 'no-unnecessary-boolean-literal-compare',
+    code: `
+      declare const flag: boolean;
+      declare const maybeFlag: boolean | undefined;
+      export const bad1 = flag === true;
+      export const bad2 = flag !== false;
+      export const good = maybeFlag === true;
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-unnecessary-template-expression flags string-only interpolations with autofix',
+    plugin: typedPlugin,
+    rule: 'no-unnecessary-template-expression',
+    code: `
+      declare const text: string;
+      declare const num: number;
+      export const bad = \`\${text}\`;
+      export const good1 = \`\${num}\`;
+      export const good2 = \`prefix-\${text}\`;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-unsafe-unary-minus flags non-numeric operands and allows number and bigint',
+    plugin: typedPlugin,
+    rule: 'no-unsafe-unary-minus',
+    code: `
+      declare const text: string;
+      declare const obj: { a: number };
+      declare const num: number;
+      declare const big: bigint;
+      export const bad1 = -text;
+      export const bad2 = -obj;
+      export const good1 = -num;
+      export const good2 = -big;
+    `,
+    reports: 2,
+  },
+  {
+    name: 'non-nullable-type-assertion-style suggests non-null assertion for nullable assertions',
+    plugin: typedPlugin,
+    rule: 'non-nullable-type-assertion-style',
+    code: `
+      declare const maybeStr: string | undefined;
+      declare const union: string | number;
+      export const bad = maybeStr as string;
+      export const good = union as string;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'prefer-destructuring respects type annotations and object/array property access',
+    plugin: typedPlugin,
+    rule: 'prefer-destructuring',
+    code: `
+      declare const obj: { value: string; count: number };
+      declare const arr: number[];
+      export const value = obj.value;
+      export const first = arr[0];
+      export const { count } = obj;
+    `,
+    reports: 2,
+  },
+  {
+    name: 'prefer-find flags array filter()[0] and ignores custom objects',
+    plugin: typedPlugin,
+    rule: 'prefer-find',
+    code: `
+      declare const nums: number[];
+      declare const custom: { filter(fn: (x: number) => boolean): number[] };
+      export const bad = nums.filter((n) => n > 0)[0];
+      export const good1 = nums.find((n) => n > 0);
+      export const good2 = custom.filter((n) => n > 0)[0];
+    `,
+    reports: 1,
+  },
+  {
+    name: 'prefer-includes flags indexOf comparisons on arrays and strings but not custom objects',
+    plugin: typedPlugin,
+    rule: 'prefer-includes',
+    code: `
+      declare const nums: number[];
+      declare const text: string;
+      declare const custom: { indexOf(v: number): number };
+      export const bad1 = nums.indexOf(1) !== -1;
+      export const bad2 = text.indexOf('a') === -1;
+      export const good = custom.indexOf(1) !== -1;
+    `,
+    reports: 2,
+  },
+  {
+    name: 'prefer-reduce-type-parameter flags asserted initial value on Array.prototype.reduce',
+    plugin: typedPlugin,
+    rule: 'prefer-reduce-type-parameter',
+    code: `
+      declare const nums: number[];
+      export const bad = nums.reduce(
+        (acc, n) => ({ ...acc, [n]: true }),
+        {} as Record<number, boolean>,
+      );
+      export const good = nums.reduce<Record<number, boolean>>(
+        (acc, n) => ({ ...acc, [n]: true }),
+        {},
+      );
+    `,
+    reports: 1,
+  },
+  {
+    name: 'prefer-regexp-exec flags non-global string.match calls and ignores global regexes',
+    plugin: typedPlugin,
+    rule: 'prefer-regexp-exec',
+    code: `
+      declare const text: string;
+      declare const custom: { match(re: RegExp): string[] | null };
+      export const bad = text.match(/foo/);
+      export const goodGlobal = text.match(/foo/g);
+      export const goodCustom = custom.match(/foo/);
+    `,
+    reports: 1,
+  },
+  {
+    name: 'prefer-string-starts-ends-with flags string prefix/suffix checks and ignores arrays',
+    plugin: typedPlugin,
+    rule: 'prefer-string-starts-ends-with',
+    code: `
+      declare const text: string;
+      declare const arr: string[];
+      export const bad1 = text.slice(0, 3) === 'foo';
+      export const bad2 = /^bar/.test(text);
+      export const bad3 = text[0] === 'a';
+      export const goodArr = arr[0] === 'a';
+      export const goodStarts = text.startsWith('foo');
+    `,
+    reports: 3,
+  },
+  {
+    name: 'promise-function-async flags non-async functions returning Promises',
+    plugin: typedPlugin,
+    rule: 'promise-function-async',
+    code: `
+      export function bad() {
+        return Promise.resolve(1);
+      }
+      export async function goodAsync() {
+        return 1;
+      }
+      export function goodSync() {
+        return 1;
+      }
+    `,
+    reports: 1,
+  },
+  // @tanstack/eslint-plugin-query — full 8/8 rule suite (including type-aware rules)
+  {
+    name: '@tanstack/query no-void-query-fn checks sync, async, union, nested Promise and method shorthand queryFn',
+    plugin: tanstackQueryPlugin,
+    rule: 'no-void-query-fn',
+    code: `
+      import { queryOptions, useQuery } from '@tanstack/react-query';
+      declare function ping(): void;
+      declare function pingAsync(): Promise<void>;
+      declare const cond: boolean;
+      export function useExamples() {
+        useQuery({ queryKey: ['sync-void'], queryFn: () => { ping(); } });
+        useQuery({ queryKey: ['async-void'], queryFn: async () => { await pingAsync(); } });
+        useQuery({ queryKey: ['maybe-undef'], queryFn: async () => (cond ? undefined : 42) });
+        useQuery({ queryKey: ['nested-void'], queryFn: () => Promise.resolve(pingAsync()) });
+        useQuery({ queryKey: ['method-void'], async queryFn() { await pingAsync(); } });
+        useQuery({ queryKey: ['ok-val'], queryFn: async () => ({ ok: true }) });
+        return queryOptions({ queryKey: ['ok-opts'], queryFn: () => 123 });
+      }
+    `,
+    reports: 5,
+  },
+  {
+    name: '@tanstack/query no-void-query-fn resolves cross-file imported queryFn signatures',
+    plugin: tanstackQueryPlugin,
+    rule: 'no-void-query-fn',
+    dependencies: {
+      'api.ts': [
+        'export async function fetchVoid(): Promise<void> {}',
+        'export async function fetchMaybe(flag: boolean): Promise<string | undefined> { return flag ? "ok" : undefined; }',
+        'export async function fetchUser(): Promise<{ id: number }> { return { id: 1 }; }',
+      ].join('\n'),
+    },
+    code: `
+      import { useInfiniteQuery, useSuspenseQuery } from '@tanstack/react-query';
+      import { fetchMaybe, fetchUser, fetchVoid } from './api';
+      export function useCrossFile() {
+        useSuspenseQuery({ queryKey: ['v'], queryFn: fetchVoid });
+        useSuspenseQuery({ queryKey: ['m'], queryFn: () => fetchMaybe(true) });
+        useSuspenseQuery({ queryKey: ['u'], queryFn: fetchUser });
+        useInfiniteQuery({
+          queryKey: ['inf'],
+          queryFn: () => fetchVoid(),
+          initialPageParam: 0,
+          getNextPageParam: () => undefined,
+        });
+      }
+    `,
+    reports: 3,
+  },
+  {
+    name: '@tanstack/query no-rest-destructuring flags direct hooks and useQueries array patterns',
+    plugin: tanstackQueryPlugin,
+    rule: 'no-rest-destructuring',
+    code: `
+      import { useInfiniteQuery, useQueries, useQuery, useSuspenseQuery } from '@tanstack/react-query';
+      export function useDirect() {
+        const { data: d1, ...rest1 } = useQuery({ queryKey: ['a'], queryFn: async () => 1 });
+        const { data: d2, ...rest2 } = useSuspenseQuery({ queryKey: ['b'], queryFn: async () => 2 });
+        const { data: d3, ...rest3 } = useInfiniteQuery({
+          queryKey: ['c'],
+          queryFn: async () => 3,
+          initialPageParam: 0,
+          getNextPageParam: () => undefined,
+        });
+        const [{ data: d4, ...rest4 }] = useQueries({
+          queries: [{ queryKey: ['d'], queryFn: async () => 4 }],
+        });
+        const { data: okData, isPending } = useQuery({ queryKey: ['ok'], queryFn: async () => 5 });
+        return [d1, rest1, d2, rest2, d3, rest3, d4, rest4, okData, isPending];
+      }
+    `,
+    reports: 4,
+  },
+  {
+    name: '@tanstack/query no-rest-destructuring detects custom wrapper hooks and reassigned query variables via type checker',
+    plugin: tanstackQueryPlugin,
+    rule: 'no-rest-destructuring',
+    dependencies: {
+      'hooks.ts': [
+        "import { useInfiniteQuery, useQuery, useSuspenseQuery } from '@tanstack/react-query';",
+        "export function useUserQuery() { return useQuery({ queryKey: ['user'], queryFn: async () => ({ id: 1 }) }); }",
+        "export function useSuspenseUser() { return useSuspenseQuery({ queryKey: ['su'], queryFn: async () => ({ id: 1 }) }); }",
+        "export function usePagedQuery() { return useInfiniteQuery({ queryKey: ['p'], queryFn: async () => 1, initialPageParam: 0, getNextPageParam: () => undefined }); }",
+        'export function useLocalState() { return { data: 1, loading: false, extra: true }; }',
+      ].join('\n'),
+    },
+    code: `
+      import { useLocalState, usePagedQuery, useSuspenseUser, useUserQuery } from './hooks';
+      export function useWrapped() {
+        const { data: u, ...restUser } = useUserQuery();
+        const { data: s, ...restSuspense } = useSuspenseUser();
+        const { data: p, ...restPaged } = usePagedQuery();
+        const query = useUserQuery();
+        const { data: qd, ...restVar } = query;
+        const { data: localData, ...restLocal } = useLocalState();
+        return [u, restUser, s, restSuspense, p, restPaged, qd, restVar, localData, restLocal];
+      }
+    `,
+    reports: 4,
+  },
+  {
+    name: '@tanstack/query exhaustive-deps checks missing keys, nested paths and queryOptions',
+    plugin: tanstackQueryPlugin,
+    rule: 'exhaustive-deps',
+    code: `
+      import { queryOptions, useQuery } from '@tanstack/react-query';
+      declare function fetchItem(id: string, filter: { page: number }): Promise<string>;
+      export function useItems(id: string, filter: { page: number }) {
+        useQuery({
+          queryKey: ['items'],
+          queryFn: () => fetchItem(id, filter),
+        });
+        useQuery({
+          queryKey: ['items', id, filter],
+          queryFn: () => fetchItem(id, filter),
+        });
+        return queryOptions({
+          queryKey: ['opt', id],
+          queryFn: () => fetchItem(id, filter),
+        });
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: '@tanstack/query exhaustive-deps honors allowlist variables and type annotations',
+    plugin: tanstackQueryPlugin,
+    rule: 'exhaustive-deps',
+    options: [
+      {
+        allowlist: {
+          variables: ['apiClient'],
+          types: ['StableService'],
+        },
+      },
+    ],
+    code: `
+      import { useQuery } from '@tanstack/react-query';
+      interface StableService { get(id: string): Promise<string>; }
+      interface ApiClient { fetch(id: string): Promise<string>; }
+      export function useAllowed(apiClient: ApiClient, service: StableService, id: string, missing: number) {
+        useQuery({
+          queryKey: ['allowed', id],
+          queryFn: () => Promise.all([apiClient.fetch(id), service.get(id)]),
+        });
+        useQuery({
+          queryKey: ['missing-dep', id],
+          queryFn: () => service.get(id + String(missing)),
+        });
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: '@tanstack/query stable-query-client flags unstable QueryClient creation inside components with autofix',
+    plugin: tanstackQueryPlugin,
+    rule: 'stable-query-client',
+    extension: 'tsx',
+    code: `
+      import { QueryClient } from '@tanstack/react-query';
+      import { useState } from 'react';
+      export const moduleClient = new QueryClient();
+      export function BadComponent() {
+        const queryClient = new QueryClient();
+        return <div>{String(Boolean(queryClient))}</div>;
+      }
+      export function GoodComponent() {
+        const [queryClient] = useState(() => new QueryClient());
+        return <div>{String(Boolean(queryClient))}</div>;
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: '@tanstack/query no-unstable-deps flags hooks depending on full useQuery and useMutation results',
+    plugin: tanstackQueryPlugin,
+    rule: 'no-unstable-deps',
+    code: `
+      import { useMutation, useQuery } from '@tanstack/react-query';
+      import { useCallback, useEffect } from 'react';
+      export function useEffects() {
+        const query = useQuery({ queryKey: ['k'], queryFn: async () => 1 });
+        const mutation = useMutation({ mutationFn: async (n: number) => n });
+        useEffect(() => {
+          void query.data;
+        }, [query]);
+        const trigger = useCallback(() => {
+          mutation.mutate(1);
+        }, [mutation]);
+        useEffect(() => {
+          void query.data;
+        }, [query.data]);
+        return trigger;
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: '@tanstack/query infinite-query-property-order enforces property order with autofix',
+    plugin: tanstackQueryPlugin,
+    rule: 'infinite-query-property-order',
+    code: `
+      import { infiniteQueryOptions, useInfiniteQuery } from '@tanstack/react-query';
+      export function usePaged() {
+        useInfiniteQuery({
+          queryKey: ['bad'],
+          getNextPageParam: () => undefined,
+          queryFn: async () => 1,
+          initialPageParam: 0,
+        });
+        return infiniteQueryOptions({
+          queryKey: ['good'],
+          queryFn: async () => 1,
+          initialPageParam: 0,
+          getNextPageParam: () => undefined,
+        });
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: '@tanstack/query mutation-property-order enforces callback order with autofix',
+    plugin: tanstackQueryPlugin,
+    rule: 'mutation-property-order',
+    code: `
+      import { useMutation } from '@tanstack/react-query';
+      export function useMut() {
+        useMutation({
+          mutationFn: async (v: number) => v,
+          onSettled: () => {},
+          onMutate: () => ({ prev: 1 }),
+          onError: (_e, _v, ctx) => ctx,
+        });
+        useMutation({
+          mutationFn: async (v: number) => v,
+          onMutate: () => ({ prev: 1 }),
+          onError: (_e, _v, ctx) => ctx,
+          onSettled: () => {},
+        });
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: '@tanstack/query prefer-query-options flags inline options on hooks and QueryClient methods vs queryOptions',
+    plugin: tanstackQueryPlugin,
+    rule: 'prefer-query-options',
+    code: `
+      import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query';
+      const userOpts = queryOptions({ queryKey: ['user'], queryFn: async () => 1 });
+      export function usePrefer() {
+        const qc = useQueryClient();
+        useQuery({ queryKey: ['inline'], queryFn: async () => 1 });
+        void qc.fetchQuery({ queryKey: ['inline-fetch'], queryFn: async () => 2 });
+        return useQuery(userOpts);
+      }
+    `,
+    reports: 2,
   },
 ];
 
