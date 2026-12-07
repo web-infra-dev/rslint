@@ -2853,6 +2853,121 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       },
       wantValues: ['ambient/index.d.ts'],
     },
+    {
+      name: 'wildcard types preserves multi-typeRoot discovery order',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./node_modules/one', './node_modules/two'],
+        types: ['*'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/one/zeta/package.json': JSON.stringify({
+          name: '@types/zeta',
+          version: '1.0.0',
+          types: '../../lib/safe/index.d.ts',
+        }),
+        'node_modules/two/alfa/package.json': JSON.stringify({
+          name: '@types/alfa',
+          version: '1.0.0',
+          types: '../../lib/safe/index.d.ts',
+        }),
+        'node_modules/lib/safe/index.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: ['@types/zeta/index.d.ts'],
+    },
+    {
+      name: 'wildcard types before explicit entry keeps first-seen wildcard position',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./node_modules/one'],
+        types: ['*', 'alfa'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/one/alfa/package.json': JSON.stringify({
+          name: '@types/alfa',
+          version: '1.0.0',
+          types: '../../lib/safe/index.d.ts',
+        }),
+        'node_modules/one/zeta/package.json': JSON.stringify({
+          name: '@types/zeta',
+          version: '1.0.0',
+          types: '../../lib/safe/index.d.ts',
+        }),
+        'node_modules/lib/safe/index.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: ['@types/alfa/index.d.ts'],
+    },
+    {
+      name: 'slicing through an emoji preserves the lone low UTF-16 surrogate for ambient types',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./types'],
+        types: ['a'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'types/a/package.json': JSON.stringify({
+          name: 'ambient',
+          version: '1.0.0',
+          types: '../x😀/index.d.ts',
+        }),
+        'types/x😀/index.d.ts': 'declare const SPLIT_EMOJI: number;\n',
+        'main.ts': 'export const x = SPLIT_EMOJI;\n',
+      },
+      wantValues: ['ambient/\uDE00/index.d.ts'],
+    },
+    {
+      name: 'slicing through an emoji preserves the lone low UTF-16 surrogate for node_modules',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/a/package.json': JSON.stringify({
+          name: 'a',
+          version: '1.0.0',
+          types: '../x😀/index.d.ts',
+        }),
+        'node_modules/x😀/index.d.ts':
+          'export declare const SPLIT_NM: number;\n',
+        'main.ts':
+          'import { SPLIT_NM } from "a";\nexport const x = SPLIT_NM;\n',
+      },
+      wantValues: ['a/\uDE00/index.d.ts'],
+    },
+    {
+      name: 'cross-directory Unicode node_modules manifest dir slices subpath in UTF-16 code units',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/包/package.json': JSON.stringify({
+          name: 'bao',
+          version: '1.0.0',
+          types: '../x/index.d.ts',
+        }),
+        'node_modules/x/index.d.ts': 'export declare const WIDE_NM: number;\n',
+        'main.ts': 'import { WIDE_NM } from "包";\nexport const x = WIDE_NM;\n',
+      },
+      wantValues: ['bao/index.d.ts'],
+    },
   ];
 
   for (const tc of cases) {

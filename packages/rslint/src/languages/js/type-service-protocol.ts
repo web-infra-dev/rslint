@@ -46,6 +46,7 @@ export interface SourceDescriptor {
 export interface PackageNameEntry {
   readonly path: string;
   readonly name: string;
+  readonly nameUtf16?: readonly number[];
 }
 
 export interface TypeServiceDescriptor extends Scope {
@@ -855,4 +856,16 @@ export function nameToUnits(name: string): number[] {
   const units: number[] = [];
   for (let i = 0; i < name.length; i++) units.push(name.charCodeAt(i));
   return units;
+}
+
+export function unitsToName(units: readonly number[]): string {
+  const chunkSize = 0x8000;
+  if (units.length <= chunkSize) {
+    return String.fromCharCode(...units);
+  }
+  const chunks: string[] = [];
+  for (let i = 0; i < units.length; i += chunkSize) {
+    chunks.push(String.fromCharCode(...units.slice(i, i + chunkSize)));
+  }
+  return chunks.join('');
 }

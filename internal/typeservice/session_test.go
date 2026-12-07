@@ -6,11 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
@@ -3247,6 +3249,104 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 		}, []string{"main.ts"})
 		if len(gotWideTarget) != 1 || gotWideTarget[0].Name != "ambient/index.d.ts" {
 			t.Fatalf("UTF-16 wide target PackageNames=%+v, want [ambient/index.d.ts]", gotWideTarget)
+		}
+	})
+
+	t.Run("preserves per-typeRoot and wildcard expansion order for types wildcard", func(t *testing.T) {
+		gotTwoRoots := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots: []string{
+				tspath.ResolvePath(root, "node_modules/one"),
+				tspath.ResolvePath(root, "node_modules/two"),
+			},
+			Types: []string{"*"},
+		}, map[string]string{
+			"node_modules/one/zeta/package.json": `{"name":"@types/zeta","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`,
+			"node_modules/two/alfa/package.json": `{"name":"@types/alfa","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`,
+			"node_modules/lib/safe/index.d.ts":   `declare const SAFE: number;`,
+			"main.ts":                            `export const x = SAFE;`,
+		}, []string{"main.ts"})
+		if len(gotTwoRoots) != 1 || gotTwoRoots[0].Name != "@types/zeta/index.d.ts" {
+			t.Fatalf("two-root wildcard PackageNames=%+v, want [@types/zeta/index.d.ts]", gotTwoRoots)
+		}
+
+		gotWildcardThenExplicit := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{tspath.ResolvePath(root, "node_modules/one")},
+			Types:            []string{"*", "alfa"},
+		}, map[string]string{
+			"node_modules/one/alfa/package.json": `{"name":"@types/alfa","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`,
+			"node_modules/one/zeta/package.json": `{"name":"@types/zeta","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`,
+			"node_modules/lib/safe/index.d.ts":   `declare const SAFE: number;`,
+			"main.ts":                            `export const x = SAFE;`,
+		}, []string{"main.ts"})
+		if len(gotWildcardThenExplicit) != 1 || gotWildcardThenExplicit[0].Name != "@types/alfa/index.d.ts" {
+			t.Fatalf("wildcard-then-explicit PackageNames=%+v, want [@types/alfa/index.d.ts]", gotWildcardThenExplicit)
+		}
+
+		gotTypingsNull := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{tspath.ResolvePath(root, "node_modules/one")},
+			Types:            []string{"*", "alfa"},
+		}, map[string]string{
+			"node_modules/one/alfa/package.json": `{"name":"@types/alfa","version":"1.0.0","typings":null,"types":"../../lib/safe/index.d.ts"}`,
+			"node_modules/one/zeta/package.json": `{"name":"@types/zeta","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`,
+			"node_modules/lib/safe/index.d.ts":   `declare const SAFE: number;`,
+			"main.ts":                            `export const x = SAFE;`,
+		}, []string{"main.ts"})
+		if len(gotTypingsNull) != 1 || gotTypingsNull[0].Name != "@types/zeta/index.d.ts" {
+			t.Fatalf("typings:null skipped during wildcard expansion PackageNames=%+v, want [@types/zeta/index.d.ts]", gotTypingsNull)
+		}
+	})
+
+	t.Run("preserves split UTF-16 surrogate pair in NameUTF16 for ambient and node_modules packages", func(t *testing.T) {
+		gotAmbient := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			Types:            []string{"a"},
+		}, map[string]string{
+			"types/a/package.json": `{"name":"ambient","version":"1.0.0","types":"../x😀/index.d.ts"}`,
+			"types/x😀/index.d.ts":  `declare const SPLIT_EMOJI: number;`,
+			"main.ts":              `export const x = SPLIT_EMOJI;`,
+		}, []string{"main.ts"})
+		wantAmbientUnits := append(append(utf16.Encode([]rune("ambient/")), 0xDE00), utf16.Encode([]rune("/index.d.ts"))...)
+		if len(gotAmbient) != 1 || gotAmbient[0].Name != "ambient/"+string(utf8.RuneError)+"/index.d.ts" || !slices.Equal(gotAmbient[0].NameUTF16, wantAmbientUnits) {
+			t.Fatalf("ambient split surrogate PackageNames=%+v, want NameUTF16=%v", gotAmbient, wantAmbientUnits)
+		}
+
+		gotNodeModule := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		}, map[string]string{
+			"node_modules/a/package.json": `{"name":"a","version":"1.0.0","types":"../x😀/index.d.ts"}`,
+			"node_modules/x😀/index.d.ts":  `export declare const SPLIT_NM: number;`,
+			"main.ts":                     `import { SPLIT_NM } from "a"; export const x = SPLIT_NM;`,
+		}, []string{"main.ts"})
+		wantNMUnits := append(append(utf16.Encode([]rune("a/")), 0xDE00), utf16.Encode([]rune("/index.d.ts"))...)
+		if len(gotNodeModule) != 1 || gotNodeModule[0].Name != "a/"+string(utf8.RuneError)+"/index.d.ts" || !slices.Equal(gotNodeModule[0].NameUTF16, wantNMUnits) {
+			t.Fatalf("node_modules split surrogate PackageNames=%+v, want NameUTF16=%v", gotNodeModule, wantNMUnits)
+		}
+
+		gotNodeModuleWide := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		}, map[string]string{
+			"node_modules/包/package.json": `{"name":"bao","version":"1.0.0","types":"../x/index.d.ts"}`,
+			"node_modules/x/index.d.ts":   `export declare const WIDE_NM: number;`,
+			"main.ts":                     `import { WIDE_NM } from "包"; export const x = WIDE_NM;`,
+		}, []string{"main.ts"})
+		if len(gotNodeModuleWide) != 1 || gotNodeModuleWide[0].Name != "bao/index.d.ts" || len(gotNodeModuleWide[0].NameUTF16) != 0 {
+			t.Fatalf("node_modules wide manifest PackageNames=%+v, want [bao/index.d.ts] with nil NameUTF16", gotNodeModuleWide)
 		}
 	})
 }

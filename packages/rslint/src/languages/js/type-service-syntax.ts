@@ -11,17 +11,18 @@ import {
 import type ts from 'typescript';
 import type { TypeServiceCompilerData } from './type-service-compiler-data.js';
 import { WeakObjectCache } from './type-service-cache.js';
-import type {
-  FileBinding,
-  GeneratedSyntax,
-  NodeFact,
-  NodeRef,
-  SourceDescriptor,
-  SyntaxSource,
-  TypeServiceDescriptor,
-  TypeServiceProjection,
-  SequenceAlias,
-  ChainAlias,
+import {
+  unitsToName,
+  type FileBinding,
+  type GeneratedSyntax,
+  type NodeFact,
+  type NodeRef,
+  type SourceDescriptor,
+  type SyntaxSource,
+  type TypeServiceDescriptor,
+  type TypeServiceProjection,
+  type SequenceAlias,
+  type ChainAlias,
 } from './type-service-protocol.js';
 import type { DecodedFrame } from './frame.js';
 import type { ESTreeNode } from './types.js';
@@ -917,7 +918,10 @@ export class GenerationSyntaxViews {
       const map = new Map<string, string>();
       if (this.descriptor.packageNames) {
         for (const entry of this.descriptor.packageNames) {
-          map.set(entry.path, entry.name);
+          map.set(
+            entry.path,
+            entry.nameUtf16 ? unitsToName(entry.nameUtf16) : entry.name,
+          );
         }
       } else {
         for (const source of this.descriptor.sources) {

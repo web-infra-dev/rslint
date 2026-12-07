@@ -2118,6 +2118,74 @@ const cases: Case[] = [
     reports: 2,
   },
   {
+    name: 'no-floating-promises wildcard typeRoots assigns shared declaration to first root package (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'zeta' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/one', './node_modules/two'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/one/zeta/package.json': JSON.stringify({
+        name: '@types/zeta',
+        version: '1.0.0',
+        types: '../../lib/safe/index.d.ts',
+      }),
+      'node_modules/two/alfa/package.json': JSON.stringify({
+        name: '@types/alfa',
+        version: '1.0.0',
+        types: '../../lib/safe/index.d.ts',
+      }),
+      'node_modules/lib/safe/index.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises wildcard typeRoots assigns shared declaration to first root package (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'alfa' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/one', './node_modules/two'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/one/zeta/package.json': JSON.stringify({
+        name: '@types/zeta',
+        version: '1.0.0',
+        types: '../../lib/safe/index.d.ts',
+      }),
+      'node_modules/two/alfa/package.json': JSON.stringify({
+        name: '@types/alfa',
+        version: '1.0.0',
+        types: '../../lib/safe/index.d.ts',
+      }),
+      'node_modules/lib/safe/index.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
     name: 'only-throw-error allow package specifier and Error subclasses',
     plugin: typedPlugin,
     rule: 'only-throw-error',

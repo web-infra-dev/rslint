@@ -257,8 +257,9 @@ func (d *syntaxSessionData) lookup(name string) *syntaxSourceEntry {
 }
 
 type PackageNameEntry struct {
-	Path string `json:"path"`
-	Name string `json:"name"`
+	Path      string   `json:"path"`
+	Name      string   `json:"name"`
+	NameUTF16 []uint16 `json:"nameUtf16,omitempty"`
 }
 
 type Descriptor struct {
@@ -691,8 +692,9 @@ func (s *Session) Descriptor() (Descriptor, error) {
 	d.PackageNames = make([]PackageNameEntry, len(pkgEntries))
 	for i, entry := range pkgEntries {
 		d.PackageNames[i] = PackageNameEntry{
-			Path: string(entry.Path),
-			Name: entry.Name,
+			Path:      string(entry.Path),
+			Name:      entry.Name,
+			NameUTF16: entry.NameUTF16,
 		}
 	}
 	return d, nil

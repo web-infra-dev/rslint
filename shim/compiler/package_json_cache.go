@@ -16,32 +16,37 @@ type PackageJsonMeta struct {
 	Exists           bool
 	Name             string
 	Version          string
+	TypingsNull      bool
 }
 
 // FrozenPackageJsonInfoCache snapshots every package.json lookup cached by a
 // compiler.Program during construction (both existing manifests and negative
-// lookups) into an immutable lookup table so recovery never reads mutated
-// manifests from a live filesystem.
+// lookups) into a single shared packagejson.InfoCache so recovery never reads
+// mutated manifests from a live filesystem and never copies the cache per
+// resolver.
 type FrozenPackageJsonInfoCache struct {
-	entries       map[tspath.Path]*packagejson.InfoCacheEntry
-	currDir       string
-	caseSensitive bool
+	cache *packagejson.InfoCache
 }
 
-func NewFrozenPackageJsonInfoCache(program *compiler.Program) *FrozenPackageJsonInfoCache {
+func NewFrozenPackageJsonInfoCache(
+	program *compiler.Program,
+	onDir func(key tspath.Path),
+) *FrozenPackageJsonInfoCache {
 	currDir := program.Host().GetCurrentDirectory()
 	caseSensitive := program.Host().FS().UseCaseSensitiveFileNames()
-	entries := make(map[tspath.Path]*packagejson.InfoCacheEntry)
+	cache := packagejson.NewInfoCache(currDir, caseSensitive)
 	program.PackageJsonCacheEntries(func(key tspath.Path, entry *packagejson.InfoCacheEntry) bool {
-		if entry != nil {
-			entries[key] = entry
+		if entry == nil {
+			return true
+		}
+		cache.Set(string(key), entry)
+		if onDir != nil && (entry.DirectoryExists || entry.Exists()) {
+			onDir(key)
 		}
 		return true
 	})
 	return &FrozenPackageJsonInfoCache{
-		entries:       entries,
-		currDir:       currDir,
-		caseSensitive: caseSensitive,
+		cache: cache,
 	}
 }
 
@@ -54,26 +59,27 @@ func entryToMeta(entry *packagejson.InfoCacheEntry) PackageJsonMeta {
 	if entry.Exists() {
 		meta.Name, _ = entry.Contents.Name.GetValue()
 		meta.Version, _ = entry.Contents.Version.GetValue()
+		meta.TypingsNull = entry.Contents.Typings.Null
 	}
 	return meta
 }
 
 func (f *FrozenPackageJsonInfoCache) Lookup(pkgJsonPath tspath.Path) (PackageJsonMeta, bool) {
-	if f == nil {
+	if f == nil || f.cache == nil {
 		return PackageJsonMeta{}, false
 	}
-	entry, ok := f.entries[pkgJsonPath]
-	if !ok || entry == nil {
+	entry := f.cache.Get(string(pkgJsonPath))
+	if entry == nil {
 		return PackageJsonMeta{}, false
 	}
 	return entryToMeta(entry), true
 }
 
 func (f *FrozenPackageJsonInfoCache) TypesVersionsSubstCount(pkgJsonPath tspath.Path, pattern string) int {
-	if f == nil {
+	if f == nil || f.cache == nil {
 		return 0
 	}
-	entry := f.entries[pkgJsonPath]
+	entry := f.cache.Get(string(pkgJsonPath))
 	if entry == nil || !entry.Exists() {
 		return 0
 	}
@@ -89,25 +95,22 @@ func (f *FrozenPackageJsonInfoCache) TypesVersionsSubstCount(pkgJsonPath tspath.
 }
 
 func (f *FrozenPackageJsonInfoCache) Range(fn func(key tspath.Path, meta PackageJsonMeta) bool) {
-	if f == nil {
+	if f == nil || f.cache == nil {
 		return
 	}
-	for k, v := range f.entries {
-		if !fn(k, entryToMeta(v)) {
-			return
+	f.cache.Range(func(k tspath.Path, v *packagejson.InfoCacheEntry) bool {
+		if v == nil {
+			return true
 		}
-	}
+		return fn(k, entryToMeta(v))
+	})
 }
 
 func (f *FrozenPackageJsonInfoCache) NewResolver(
 	host module.ResolutionHost,
 	options *core.CompilerOptions,
 ) *module.Resolver {
-	cache := packagejson.NewInfoCache(f.currDir, f.caseSensitive)
-	for k, v := range f.entries {
-		cache.Set(string(k), v)
-	}
 	return module.NewResolverWithOptions(host, options, "", "", module.ResolverOptions{
-		PackageJsonCache: cache,
+		PackageJsonCache: f.cache,
 	})
 }
