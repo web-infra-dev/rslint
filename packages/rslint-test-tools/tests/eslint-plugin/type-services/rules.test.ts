@@ -28,8 +28,11 @@ interface Case {
   options?: unknown[];
   reports: number;
   dependencies?: Record<string, string>;
-  extension?: 'js' | 'jsx' | 'tsx';
+  extension?: 'js' | 'jsx' | 'tsx' | 'mts' | 'cts';
+  fileName?: string;
   compilerOptions?: Record<string, unknown>;
+  include?: string[];
+  exclude?: string[];
 }
 // Focused valid/invalid examples follow the original rule fixtures and exercise
 // their actual npm implementations, including real type-utils dependencies.
@@ -877,6 +880,435 @@ const cases: Case[] = [
     `,
     reports: 1,
   },
+  // Real community plugin rules exercising PR #2709 hardening & edge cases
+  // (synthetic default aliases, empty tuple targets, base types, NodeNext,
+  // strict optional/indexed flags, es-x, SonarJS).
+  {
+    name: 'no-deprecated handles esModuleInterop and resolveJsonModule dynamic imports',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    compilerOptions: {
+      esModuleInterop: true,
+      resolveJsonModule: true,
+    },
+    dependencies: {
+      'common.cts': [
+        '/** @deprecated Use modern instead. */',
+        'function legacyCjs() { return 1; }',
+        'export = legacyCjs;',
+      ].join('\n'),
+      'data.json': '{"version": 1}\n',
+    },
+    include: ['**/*.ts', '**/*.cts', '**/*.json'],
+    code: `
+      import legacyDefault from './common.cjs';
+      export async function load() {
+        const dynamicCjs = await import('./common.cjs');
+        const dynamicJson = await import('./data.json');
+        return [legacyDefault(), dynamicCjs.default(), dynamicJson.default.version];
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-misused-spread handles empty tuple literals, tuples, classes, promises and strings',
+    plugin: typedPlugin,
+    rule: 'no-misused-spread',
+    code: `
+      class Box { value = 1; method() { return this.value; } }
+      declare const promise: Promise<number>;
+      declare const text: string;
+      const empty: [] = [];
+      const pair: [number, string] = [1, 'a'];
+      const plain = { a: 1 };
+      export const okEmpty = [...empty];
+      export const okPair = [...pair];
+      export const okPlain = { ...plain };
+      export const badPromise = { ...promise };
+      export const badClass = { ...new Box() };
+      export const badString = [...text];
+    `,
+    reports: 3,
+  },
+  {
+    name: 'strict-void-return walks class and interface base types',
+    plugin: typedPlugin,
+    rule: 'strict-void-return',
+    code: `
+      declare function hook(cb: () => void): void;
+      hook(() => 1);
+      hook(() => { return; });
+      interface Base { run(): void; }
+      class Sub implements Base { run() { return 42; } }
+      export { Sub };
+    `,
+    reports: 2,
+  },
+  {
+    name: 'only-throw-error walks Error subclass hierarchy via getBaseTypes',
+    plugin: typedPlugin,
+    rule: 'only-throw-error',
+    code: `
+      class CustomError extends Error {}
+      class DeepError extends CustomError {}
+      class Plain { message = 'nope'; }
+      export function run(kind: number) {
+        if (kind === 0) throw new Error('ok');
+        if (kind === 1) throw new DeepError('ok');
+        if (kind === 2) throw new Plain();
+        throw 'boom';
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'prefer-promise-reject-errors checks Error subclasses vs primitive rejections',
+    plugin: typedPlugin,
+    rule: 'prefer-promise-reject-errors',
+    code: `
+      class CustomError extends Error {}
+      export const ok1 = Promise.reject(new Error('ok'));
+      export const ok2 = Promise.reject(new CustomError('ok'));
+      export const bad1 = Promise.reject('boom');
+      export const bad2 = Promise.reject({ message: 'plain' });
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-useless-default-assignment on non-optional params, objects and tuples',
+    plugin: typedPlugin,
+    rule: 'no-useless-default-assignment',
+    code: `
+      export function params(req: number = 1, opt?: number) {
+        return req + (opt ?? 0);
+      }
+      export function destruct(obj: { req: number; opt?: number }, tup: [string]) {
+        const { req = 1, opt = 2 } = obj;
+        const [first = 'x'] = tup;
+        return [req, opt, first];
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'require-array-sort-compare distinguishes numeric arrays from string arrays and tuples',
+    plugin: typedPlugin,
+    rule: 'require-array-sort-compare',
+    code: `
+      declare const nums: number[];
+      declare const mixed: (string | number)[];
+      declare const strs: string[];
+      declare const tup: [number, number];
+      nums.sort();
+      nums.sort((a, b) => a - b);
+      mixed.sort();
+      strs.sort();
+      tup.sort();
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-unnecessary-condition with exactOptionalPropertyTypes and noUncheckedIndexedAccess',
+    plugin: typedPlugin,
+    rule: 'no-unnecessary-condition',
+    compilerOptions: {
+      exactOptionalPropertyTypes: true,
+      noUncheckedIndexedAccess: true,
+    },
+    code: `
+      interface Config { req: string; opt?: string; }
+      export function check(cfg: Config, list: string[], dict: Record<string, number>) {
+        const a = cfg.req?.trim();
+        const b = cfg.opt?.trim();
+        const c = cfg.opt !== undefined ? cfg.opt : '';
+        const d = cfg.opt !== null ? cfg.opt : '';
+        const e = list[0]?.toUpperCase();
+        const f = dict['k']?.toFixed();
+        return [a, b, c, d, e, f];
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'strict-boolean-expressions with strictNullChecks disabled',
+    plugin: typedPlugin,
+    rule: 'strict-boolean-expressions',
+    compilerOptions: {
+      strictNullChecks: false,
+    },
+    options: [
+      {
+        allowString: false,
+        allowNumber: false,
+        allowNullableObject: false,
+        allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing: true,
+      },
+    ],
+    code: `
+      declare const str: string;
+      declare const num: number;
+      declare const flag: boolean;
+      if (str) {}
+      if (num) {}
+      if (flag) {}
+    `,
+    reports: 2,
+  },
+  {
+    name: 'prefer-optional-chain on nested nullable properties and methods',
+    plugin: typedPlugin,
+    rule: 'prefer-optional-chain',
+    code: `
+      interface Node { next?: { label: string; format?: () => string } }
+      export function inspect(node: Node | null | undefined) {
+        const a = node && node.next && node.next.label;
+        const b = node != null && node.next != null && node.next.format ? node.next.format() : undefined;
+        return [a, b];
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'prefer-readonly distinguishes mutated vs unmutated private members',
+    plugin: typedPlugin,
+    rule: 'prefer-readonly',
+    code: `
+      export class Counter {
+        private neverMutated = 1;
+        private mutated = 0;
+        constructor() { this.neverMutated = 2; }
+        inc() { this.mutated += this.neverMutated; }
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: 'related-getter-setter-pairs checks class and interface accessor assignability',
+    plugin: typedPlugin,
+    rule: 'related-getter-setter-pairs',
+    code: `
+      export interface Good { get value(): string; set value(v: string | number); }
+      export interface Bad { get value(): string; set value(v: number); }
+      export class Impl {
+        get count(): number { return 1; }
+        set count(_v: boolean) {}
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-unsafe-call flags calling or constructing any values',
+    plugin: typedPlugin,
+    rule: 'no-unsafe-call',
+    code: `
+      declare const anyVal: any;
+      declare const fn: () => void;
+      anyVal();
+      new anyVal();
+      fn();
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-unsafe-member-access distinguishes any property chains from typed properties',
+    plugin: typedPlugin,
+    rule: 'no-unsafe-member-access',
+    code: `
+      declare const anyVal: any;
+      declare const typed: { prop: { leaf: number } };
+      export const bad = anyVal.prop;
+      export const good = typed.prop.leaf;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-unsafe-enum-comparison checks enum vs literal and cross-enum comparisons',
+    plugin: typedPlugin,
+    rule: 'no-unsafe-enum-comparison',
+    code: `
+      enum A { One = 1, Two = 2 }
+      enum B { One = 1 }
+      declare const a: A;
+      declare const n: number;
+      export const ok = a === A.One;
+      export const badNum = a === n;
+      export const badCross = a === (B.One as unknown as B);
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-deprecated under NodeNext with mts and cts modules',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    extension: 'mts',
+    compilerOptions: {
+      module: 'NodeNext',
+      moduleResolution: 'NodeNext',
+    },
+    dependencies: {
+      'helper.cts': [
+        '/** @deprecated Use v2 */',
+        'function legacy() { return 1; }',
+        'export = legacy;',
+      ].join('\n'),
+      'esm.mts': [
+        '/** @deprecated */',
+        'export function oldEsm() { return 2; }',
+        'export function freshEsm() { return 3; }',
+      ].join('\n'),
+    },
+    include: ['**/*.mts', '**/*.cts'],
+    code: `
+      import legacy from './helper.cjs';
+      import { oldEsm, freshEsm } from './esm.mjs';
+      export const out = [legacy(), oldEsm(), freshEsm()];
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-floating-promises under NodeNext in uppercase NODE_MODULES directory',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    fileName: 'NODE_MODULES/input.ts',
+    compilerOptions: {
+      module: 'NodeNext',
+      moduleResolution: 'NodeNext',
+    },
+    include: ['NODE_MODULES/input.ts'],
+    exclude: [],
+    dependencies: {
+      'package.json': JSON.stringify({ type: 'module' }),
+    },
+    code: `
+      export async function task() { return 1; }
+      task();
+      void task();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-array-prototype-flat distinguishes arrays from custom objects',
+    plugin: esxPlugin,
+    rule: 'no-array-prototype-flat',
+    options: [{ aggressive: false }],
+    code: `
+      declare const nested: number[][];
+      declare const custom: { flat(): number[] };
+      nested.flat();
+      custom.flat();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-array-prototype-tosorted distinguishes arrays from custom objects',
+    plugin: esxPlugin,
+    rule: 'no-array-prototype-tosorted',
+    options: [{ aggressive: false }],
+    compilerOptions: {
+      target: 'ES2023',
+    },
+    code: `
+      declare const list: number[];
+      declare const custom: { toSorted(): number[] };
+      list.toSorted();
+      custom.toSorted();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-string-prototype-at distinguishes strings from custom objects',
+    plugin: esxPlugin,
+    rule: 'no-string-prototype-at',
+    options: [{ aggressive: false }],
+    code: `
+      declare const text: string;
+      declare const custom: { at(index: number): string };
+      text.at(0);
+      custom.at(0);
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-promise-any distinguishes Promise.any from custom objects',
+    plugin: esxPlugin,
+    rule: 'no-promise-any',
+    code: `
+      declare const custom: { any<T>(items: T[]): T };
+      void Promise.any([Promise.resolve(1)]);
+      custom.any([1]);
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-object-hasown distinguishes Object.hasOwn from custom objects',
+    plugin: esxPlugin,
+    rule: 'no-object-hasown',
+    code: `
+      declare const custom: { hasOwn(obj: object, key: string): boolean };
+      Object.hasOwn({}, 'a');
+      custom.hasOwn({}, 'a');
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-misleading-array-reverse distinguishes mutating array calls from copies and custom classes',
+    plugin: sonarPlugin,
+    rule: 'no-misleading-array-reverse',
+    code: `
+      declare const items: number[];
+      declare const custom: { reverse(): number[] };
+      const bad = items.reverse();
+      const good = [...items].reverse();
+      const customRes = custom.reverse();
+      export { bad, good, customRes };
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-redundant-optional flags optional properties with explicit undefined',
+    plugin: sonarPlugin,
+    rule: 'no-redundant-optional',
+    code: `
+      export interface Shape { a?: string | undefined; b?: string; }
+      export function run(x?: number | undefined, y?: number) { return [x, y]; }
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-useless-intersection flags redundant never intersections',
+    plugin: sonarPlugin,
+    rule: 'no-useless-intersection',
+    code: `
+      export type BadNever = string & never;
+      export type BadDup = number & number;
+      export type GoodBrand = string & { readonly __brand: unique symbol };
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-in-misuse flags in operator on arrays vs plain objects',
+    plugin: sonarPlugin,
+    rule: 'no-in-misuse',
+    code: `
+      declare const arr: string[];
+      declare const obj: Record<string, number>;
+      export const bad = 'a' in arr;
+      export const good = 'a' in obj;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS void-use flags void operator on non-void vs void expressions',
+    plugin: sonarPlugin,
+    rule: 'void-use',
+    code: `
+      export function run(x: number) {
+        void x;
+        return void 0;
+      }
+    `,
+    reports: 1,
+  },
 ];
 
 function normMessages(messages: any[]) {
@@ -954,8 +1386,9 @@ describe('original npm typed rules over Go type services', () => {
         resolve(root, 'packages/rslint-test-tools/.type-services-'),
       );
       const extension = c.extension ?? 'ts';
-      const file = resolve(directory, `input.${extension}`),
+      const file = resolve(directory, c.fileName ?? `input.${extension}`),
         config = resolve(directory, 'tsconfig.json');
+      mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, c.code);
       for (const [name, text] of Object.entries(c.dependencies ?? {})) {
         const depPath = resolve(directory, name);
@@ -969,13 +1402,17 @@ describe('original npm typed rules over Go type services', () => {
             allowJs:
               extension === 'js' ||
               extension === 'jsx' ||
-              Object.keys(c.dependencies ?? {}).some((f) => f.endsWith('.js')),
+              Object.keys(c.dependencies ?? {}).some(
+                (f) =>
+                  f.endsWith('.js') || f.endsWith('.cjs') || f.endsWith('.mjs'),
+              ),
             checkJs: extension === 'js' || extension === 'jsx',
-            ...((extension === 'tsx' || extension === 'jsx') && {
-              jsx: 'react',
-              jsxFactory: 'h',
-              jsxFragmentFactory: 'F',
-            }),
+            ...((extension === 'tsx' || extension === 'jsx') &&
+              !c.compilerOptions?.jsx && {
+                jsx: 'react',
+                jsxFactory: 'h',
+                jsxFragmentFactory: 'F',
+              }),
             strict: true,
             target: 'ES2022',
             module: 'ESNext',
@@ -983,7 +1420,8 @@ describe('original npm typed rules over Go type services', () => {
             skipLibCheck: true,
             ...c.compilerOptions,
           },
-          include: [`**/*.${extension}`],
+          include: c.include ?? [`**/*.${extension}`],
+          ...(c.exclude !== undefined && { exclude: c.exclude }),
         }),
       );
       try {
@@ -1049,6 +1487,7 @@ describe('original npm typed rules over Go type services', () => {
           client.close();
         }
       } finally {
+        tsParser.clearCaches();
         await cleanupTempDir(directory);
       }
     });
