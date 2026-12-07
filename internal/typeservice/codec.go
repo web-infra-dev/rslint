@@ -305,7 +305,11 @@ func EncodePacket(result Result) ([]byte, error) {
 		}
 		w.put(8, offset)
 	case *SignatureFact:
-		w.put(8, w.ids(fact.Parameters))
+		params := fact.Parameters
+		if params == nil {
+			params = Handles{}
+		}
+		w.put(8, w.ids(params))
 		w.put(12, w.node(fact.Declaration))
 		w.put(16, w.ids(fact.TypeParameters))
 		w.put(20, fact.ThisParameter)
@@ -502,6 +506,9 @@ func EncodeReply(result Result, records []Record) ([]byte, error) {
 	if err != nil || len(records) == 0 {
 		return packet, err
 	}
+	if uint64(len(packet)) > math.MaxUint32 || uint64(len(records)) > math.MaxUint32 {
+		return nil, errors.New("semantic reply exceeds packet limit")
+	}
 	data := make([]byte, 0, 12+len(records)*16+len(packet))
 	data = append(data, make([]byte, 12+len(records)*16)...)
 	copy(data, "RTB1")
@@ -516,6 +523,9 @@ func EncodeReply(result Result, records []Record) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+		}
+		if uint64(len(encoded)) > math.MaxUint32 || uint64(len(data))+uint64(len(encoded)) > math.MaxUint32 {
+			return nil, errors.New("semantic reply exceeds packet limit")
 		}
 		at := 12 + i*16
 		tag := recordTag(record.Op)

@@ -18,3 +18,9 @@ TypeScript's Go compiler moved from the archived
 to [microsoft/TypeScript](https://github.com/microsoft/TypeScript). We therefore
 track bundled TypeScript versions from **Rslint v0.9.2** onward,
 without backfilling **v0.9.1 and earlier**.
+
+## Relationship to workspace `typescript`
+
+Rslint's built-in rules (including built-in type-aware rules) and `--type-check` / `--type-check-only` run on the bundled Go compiler listed above and do not depend on the `typescript` version installed in your project.
+
+If you run third-party JavaScript ESLint plugins with type-aware rules via `parserServices`, install **`typescript >= 6`** in the workspace so the compiler enum values imported by those plugins match Rslint's type service. See [ESLint Plugin Compatibility — Type-aware rules](/guide/eslint-plugins#type-aware-rules).

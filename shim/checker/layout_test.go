@@ -19,6 +19,8 @@ func TestCheckerMirrorLayout(t *testing.T) {
 		{reflect.TypeFor[upstream.LiteralType](), reflect.TypeFor[extra_LiteralType]()},
 		{reflect.TypeFor[upstream.Signature](), reflect.TypeFor[extra_Signature]()},
 		{reflect.TypeFor[upstream.InterfaceType](), reflect.TypeFor[extra_InterfaceType]()},
+		{reflect.TypeFor[upstream.MappedType](), reflect.TypeFor[extra_MappedType]()},
+		{reflect.TypeFor[upstream.AliasSymbolLinks](), reflect.TypeFor[extra_AliasSymbolLinks]()},
 	} {
 		t.Run(pair.original.Name(), func(t *testing.T) {
 			original, mirror := pair.original, pair.mirror

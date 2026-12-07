@@ -233,6 +233,15 @@ export class TypeServiceClient {
         this.type(this.query({ op, args: { id: this.id(t, 'type') } })),
       );
 
+    const isValidInt32 = (value: unknown): value is number =>
+      typeof value === 'number' &&
+      Number.isInteger(value) &&
+      value >= -0x80000000 &&
+      value <= 0x7fffffff;
+    const toIndexKind = (kind: unknown): 0 | 1 => (kind === 0 ? 0 : 1);
+    const optionalLocation = (node: object | null | undefined) =>
+      node ? this.syntax.parseTreeLocation(node) : undefined;
+
     this.checker = {
       getAnyType: () =>
         requiredType(() => this.query({ op: 'anyType', args: {} })),
@@ -266,29 +275,40 @@ export class TypeServiceClient {
         requiredType(() =>
           this.query({
             op: 'stringLiteralType',
-            args: { value: nameToUnits(value) },
+            args: {
+              value: nameToUnits(
+                typeof value === 'string' ? value : String(value),
+              ),
+            },
           }),
         ),
-      getNumberLiteralType: (value) =>
-        requiredType(() =>
+      getNumberLiteralType: (value) => {
+        const num = typeof value === 'number' ? value : Number(value);
+        return requiredType(() =>
           this.query({
             op: 'numberLiteralType',
-            args: Number.isNaN(value)
+            args: Number.isNaN(num)
               ? { value: 0, nonFinite: 'NaN' }
-              : value === Infinity
+              : num === Infinity
                 ? { value: 0, nonFinite: 'Infinity' }
-                : value === -Infinity
+                : num === -Infinity
                   ? { value: 0, nonFinite: '-Infinity' }
-                  : { value: Object.is(value, -0) ? 0 : value },
+                  : { value: Object.is(num, -0) ? 0 : num },
           }),
-        ),
+        );
+      },
       getBigIntLiteralType: (value) => {
-        const base10Value = value.base10Value || '0';
+        if (!value || typeof value !== 'object') {
+          throw new TypeError('expected PseudoBigInt');
+        }
+        const raw =
+          typeof value.base10Value === 'string' ? value.base10Value : '';
+        const base10Value = raw || '0';
         return requiredType(() =>
           this.query({
             op: 'bigIntLiteralType',
             args: {
-              negative: value.negative && base10Value !== '0',
+              negative: Boolean(value.negative) && base10Value !== '0',
               base10Value,
             },
           }),
@@ -340,31 +360,30 @@ export class TypeServiceClient {
           op: 'isUndefinedSymbol',
           args: { id: this.id(s, 'symbol') },
         }),
-      tryGetMemberInModuleExports: (name, moduleSymbol) =>
-        this.symbol(
+      tryGetMemberInModuleExports: (name, moduleSymbol) => {
+        const id = this.id(moduleSymbol, 'symbol');
+        if (typeof name !== 'string') return undefined;
+        return this.symbol(
           this.query({
             op: 'moduleMember',
-            args: {
-              id: this.id(moduleSymbol, 'symbol'),
-              name: nameToUnits(name),
-            },
+            args: { id, name: nameToUnits(name) },
           }),
-        ),
+        );
+      },
       isValidPropertyAccess: (n, name) => {
         const node = this.syntax.parseTreeLocation(n);
-        return node
-          ? this.query({
-              op: 'validPropertyAccess',
-              args: { node, name: nameToUnits(name) },
-            })
-          : false;
+        if (!node || typeof name !== 'string') return false;
+        return this.query({
+          op: 'validPropertyAccess',
+          args: { node, name: nameToUnits(name) },
+        });
       },
       getExportSpecifierLocalTargetSymbol: (n) =>
         this.symbol(nodeHandle('exportSpecifierLocalTargetSymbol', n)),
       getPropertySymbolOfDestructuringAssignment: (n) =>
         this.symbol(nodeHandle('propertySymbolOfDestructuringAssignment', n)),
       getJsxIntrinsicTagNamesAt: (n) => {
-        const node = this.syntax.sourceLocation(n);
+        const node = this.syntax.parseTreeLocation(n);
         if (!node) {
           unsupported(
             'getJsxIntrinsicTagNamesAt on a node without a source file',
@@ -394,14 +413,13 @@ export class TypeServiceClient {
       },
       getSymbolsOfParameterPropertyDeclaration: (parameter, parameterName) => {
         const node = this.syntax.parseTreeLocation(parameter);
-        return node
-          ? this.symbolsFor(
-              this.query({
-                op: 'parameterPropertySymbols',
-                args: { node, name: nameToUnits(parameterName) },
-              }),
-            )
-          : [];
+        if (!node || typeof parameterName !== 'string') return [];
+        return this.symbolsFor(
+          this.query({
+            op: 'parameterPropertySymbols',
+            args: { node, name: nameToUnits(parameterName) },
+          }),
+        );
       },
       runWithCancellationToken: (token, cb) => {
         ensure();
@@ -424,13 +442,15 @@ export class TypeServiceClient {
         this.withReplyRecords(() => this.type(nodeHandle('context', n))),
       getContextualTypeForArgumentAtIndex: (n, index) => {
         const node = this.syntax.parseTreeLocation(n);
-        return node
-          ? this.withReplyRecords(() =>
-              this.type(
-                this.query({ op: 'contextualArgument', args: { node, index } }),
-              ),
-            )
-          : undefined;
+        if (!node) return undefined;
+        if (!isValidInt32(index) || index < 0) {
+          throw new TypeError('invalid argument index');
+        }
+        return this.withReplyRecords(() =>
+          this.type(
+            this.query({ op: 'contextualArgument', args: { node, index } }),
+          ),
+        );
       },
       getFullyQualifiedName: (symbol) =>
         this.query({
@@ -443,7 +463,7 @@ export class TypeServiceClient {
           args: {
             id: this.id(s, 'symbol'),
             kind: (meaning ?? 0) >>> 0,
-            node: enclosing && this.syntax.parseTreeLocation(enclosing),
+            node: optionalLocation(enclosing),
             flags: flags === undefined ? undefined : flags >>> 0,
           },
         }),
@@ -452,7 +472,7 @@ export class TypeServiceClient {
           op: 'typeNode',
           args: {
             id: this.id(t, 'type'),
-            node: enclosing && this.syntax.parseTreeLocation(enclosing),
+            node: optionalLocation(enclosing),
             flags: flags === undefined ? undefined : flags >>> 0,
           },
         });
@@ -489,33 +509,52 @@ export class TypeServiceClient {
           op: 'typeString',
           args: {
             id: this.id(t, 'type'),
-            node: enclosing && this.syntax.parseTreeLocation(enclosing),
+            node: optionalLocation(enclosing),
             flags: flags === undefined ? undefined : flags >>> 0,
           },
         }),
-      typePredicateToString: (predicate, enclosing, flags) =>
-        this.query({
+      typePredicateToString: (predicate, enclosing, flags) => {
+        ensure();
+        if (!predicate || typeof predicate !== 'object') {
+          throw new TypeError('expected TypePredicate');
+        }
+        const kind =
+          predicate.kind === 1 || predicate.kind === 2 || predicate.kind === 3
+            ? predicate.kind
+            : 0;
+        const parameterIndex =
+          predicate.parameterIndex == null
+            ? undefined
+            : isValidInt32(predicate.parameterIndex)
+              ? predicate.parameterIndex
+              : 0;
+        return this.query({
           op: 'typePredicateString',
           args: {
-            kind: predicate.kind >>> 0,
+            kind,
             parameterName:
-              predicate.parameterName === undefined
+              predicate.parameterName == null
                 ? undefined
-                : nameToUnits(predicate.parameterName),
-            parameterIndex: predicate.parameterIndex,
+                : nameToUnits(
+                    typeof predicate.parameterName === 'string'
+                      ? predicate.parameterName
+                      : String(predicate.parameterName),
+                  ),
+            parameterIndex,
             type: predicate.type ? this.id(predicate.type, 'type') : 0,
-            node: enclosing && this.syntax.parseTreeLocation(enclosing),
+            node: optionalLocation(enclosing),
             flags: flags === undefined ? undefined : flags >>> 0,
           },
-        }),
+        });
+      },
       signatureToString: (s, enclosing, flags, kind = 0) =>
         this.query({
           op: 'signatureString',
           args: {
             id: this.id(s, 'signature'),
-            node: enclosing && this.syntax.parseTreeLocation(enclosing),
+            node: optionalLocation(enclosing),
             flags: flags === undefined ? undefined : flags >>> 0,
-            kind,
+            kind: kind === 1 ? 1 : 0,
           },
         }),
       getSymbolAtLocation: (n) => this.symbol(nodeHandle('symbol', n)),
@@ -530,18 +569,22 @@ export class TypeServiceClient {
             )
           : [];
       },
-      resolveName: (name, location, kind, excludeGlobals) =>
-        this.symbol(
+      resolveName: (name, location, kind, excludeGlobals) => {
+        ensure();
+        const node = optionalLocation(location);
+        if (typeof name !== 'string') return undefined;
+        return this.symbol(
           this.query({
             op: 'resolveName',
             args: {
               name: nameToUnits(name),
-              node: location && this.syntax.sourceLocation(location),
-              kind,
-              excludeGlobals,
+              node,
+              kind: kind | 0,
+              excludeGlobals: Boolean(excludeGlobals),
             },
           }),
-        ),
+        );
+      },
       getAliasedSymbol: (s) =>
         this.symbol(
           this.query({
@@ -610,29 +653,38 @@ export class TypeServiceClient {
         this.namedSymbolsFor(
           this.query({ op: 'properties', args: { id: this.id(t, 'type') } }),
         ),
-      getPropertyOfType: (t, name) =>
-        this.symbol(
+      getPropertyOfType: (t, name) => {
+        const id = this.id(t, 'type');
+        if (typeof name !== 'string') return undefined;
+        return this.symbol(
           this.query({
             op: 'property',
-            args: { id: this.id(t, 'type'), name: nameToUnits(name) },
+            args: { id, name: nameToUnits(name) },
           }),
-        ),
-      getTypeOfPropertyOfType: (t, name) =>
-        this.withReplyRecords(() =>
+        );
+      },
+      getTypeOfPropertyOfType: (t, name) => {
+        const id = this.id(t, 'type');
+        if (typeof name !== 'string') return undefined;
+        return this.withReplyRecords(() =>
           this.type(
             this.query({
               op: 'propertyType',
-              args: { id: this.id(t, 'type'), name: nameToUnits(name) },
+              args: { id, name: nameToUnits(name) },
             }),
           ),
-        ),
+        );
+      },
       getIndexTypeOfType: (t, kind) =>
-        typeType(kind === 0 ? 'stringIndexType' : 'numberIndexType', t),
+        typeType(
+          toIndexKind(kind) === 0 ? 'stringIndexType' : 'numberIndexType',
+          t,
+        ),
       getIndexInfoOfType: (t, kind) =>
         this.withReplyRecords(() => {
           const [info] = this.query({
             op: 'indexInfo',
-            args: { id: this.id(t, 'type'), kind },
+            args: { id: this.id(t, 'type'), kind: toIndexKind(kind) },
           });
           return info && this.indexInfo(info);
         }),
@@ -643,15 +695,19 @@ export class TypeServiceClient {
             args: { id: this.id(t, 'type') },
           }).map((info) => this.indexInfo(info)),
         ),
-      getTypeArguments: (t) =>
-        this.withReplyRecords(() =>
-          this.typesFor(
-            this.query({
-              op: 'typeArguments',
-              args: { id: this.id(t, 'type') },
-            }),
-          ),
-        ),
+      getTypeArguments: (t) => {
+        const id = this.id(t, 'type');
+        const view = this.types.get(id);
+        if (
+          ((view?.objectFlags ?? 0) & this.typescript.ObjectFlags.Reference) ===
+          0
+        ) {
+          return [];
+        }
+        return this.withReplyRecords(() =>
+          this.typesFor(this.query({ op: 'typeArguments', args: { id } })),
+        );
+      },
       isArrayType: (t) =>
         this.query({ op: 'isArray', args: { id: this.id(t, 'type') } }),
       isArrayLikeType: (t) =>
@@ -671,11 +727,11 @@ export class TypeServiceClient {
           op: 'resolvedSignature',
           args: {
             node,
-            withCandidates: candidatesOutArray !== undefined,
+            withCandidates: candidatesOutArray != null,
             argumentCount: count,
           },
         });
-        if (candidatesOutArray !== undefined) {
+        if (candidatesOutArray != null) {
           for (let i = 1; i < ids.length; i++) {
             const candidate = this.signature(ids[i]);
             if (candidate) candidatesOutArray.push(candidate);
@@ -700,13 +756,16 @@ export class TypeServiceClient {
           });
           return fact && { ...fact, type: this.type(fact.type) };
         }),
-      getSignaturesOfType: (t, kind) =>
-        this.signaturesFor(
+      getSignaturesOfType: (t, kind) => {
+        const id = this.id(t, 'type');
+        if (kind !== 0 && kind !== 1) return [];
+        return this.signaturesFor(
           this.query({
             op: 'signatures',
-            args: { id: this.id(t, 'type'), kind },
+            args: { id, kind },
           }),
-        ),
+        );
+      },
     };
 
     this.typeFactory = makeTypeFactory(this.checker, typescript, ensure);
@@ -739,18 +798,32 @@ export class TypeServiceClient {
       },
     };
 
-    const compilerOptions = memo(ensure, () =>
-      readCompilerOptions(typescript, descriptor.compilerOptions),
-    );
+    const compilerOptions = memo(ensure, () => {
+      const options: Record<string, unknown> = {
+        ...readCompilerOptions(typescript, descriptor.compilerOptions),
+      };
+      if (options.paths && typeof options.paths === 'object') {
+        const frozenPaths: Record<string, unknown> = {};
+        for (const [key, targets] of Object.entries(options.paths)) {
+          frozenPaths[key] = Array.isArray(targets)
+            ? Object.freeze(targets.slice())
+            : targets;
+        }
+        options.paths = Object.freeze(frozenPaths);
+      }
+      return Object.freeze(options);
+    });
     const rootFileNames = memo(ensure, () =>
-      this.query({ op: 'rootFileNames', args: {} }),
+      Object.freeze(this.query({ op: 'rootFileNames', args: {} })),
     );
     const sourceFiles = memo(ensure, () =>
-      descriptor.sources.map((s) => {
-        const source = this.syntax.sourceView(s.fileName);
-        if (!source) throw new Error('Program source unavailable');
-        return source;
-      }),
+      Object.freeze(
+        descriptor.sources.map((s) => {
+          const source = this.syntax.sourceView(s.fileName);
+          if (!source) throw new Error('Program source unavailable');
+          return source;
+        }),
+      ),
     );
 
     this.program = {
@@ -790,7 +863,12 @@ export class TypeServiceClient {
           args: { node: source && this.syntax.location(source) },
         }),
       getRootFileNames: rootFileNames,
-      getSourceFile: (name) => this.syntax.sourceView(name),
+      getSourceFile: (name) => {
+        ensure();
+        return typeof name === 'string' && name.length > 0
+          ? this.syntax.sourceView(name)
+          : undefined;
+      },
       getSourceFiles: sourceFiles,
       sourceFileToPackageName: {
         get: (path) => {

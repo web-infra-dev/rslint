@@ -40,8 +40,8 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		return b.raw.GetConfigFileParsingDiagnostics()
 	case OptionsDiagnostics:
 		ds := b.raw.GetProgramDiagnostics()
-		if config := b.raw.CommandLine().ConfigFile; config != nil {
-			ds = append(slices.Clone(ds), b.raw.GetIncludeProcessorDiagnostics(config.SourceFile)...)
+		if cmd := b.raw.CommandLine(); cmd != nil && cmd.ConfigFile != nil {
+			ds = append(slices.Clone(ds), b.raw.GetIncludeProcessorDiagnostics(cmd.ConfigFile.SourceFile)...)
 		}
 		return compiler.SortAndDeduplicateDiagnostics(ds)
 	case GlobalDiagnostics:
@@ -58,7 +58,7 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		}
 		c, release := pool.GetChecker(core.WithCheckerLifetime(ctx, core.CheckerLifetimeAPI), nil)
 		defer release()
-		if c != nil {
+		if c != nil && !c.WasCanceled() {
 			if fromAPI := c.GetGlobalDiagnostics(); len(fromAPI) > 0 {
 				globals = slices.Concat(globals, fromAPI)
 			}

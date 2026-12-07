@@ -298,3 +298,106 @@ func TestSessionQuerySlotsIsolationAndSentMaskDedupe(t *testing.T) {
 		t.Fatalf("expected respawned worker epoch to receive fresh RTB1 bundle, got %q", respawned[0].Packet[:4])
 	}
 }
+
+func TestBinaryRequestRejectsInvalidBooleanFlagAndSlotPanicIsolation(t *testing.T) {
+	// WithChecker byte > 1 must be rejected cleanly.
+	b := buildBinaryHeader("s", 1, false, 95)
+	b = binary.LittleEndian.AppendUint32(b, 42)
+	b = append(b, 2)
+	if _, err := DecodeBinaryQuery(b); err == nil {
+		t.Fatal("expected error for invalid boolean flag > 1 on symbolDocumentation")
+	}
+
+	p, _, root := buildTestProgram(t, map[string]string{
+		"a.ts": "export const x: number = 1;\nexport const y: string = 'ok';\n",
+	}, []string{"a.ts"})
+	sf := p.GetSourceFile(tspath.ResolvePath(root, "a.ts"))
+	session, err := New(t.Context(), p, []*ast.SourceFile{sf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	xIdx := findIdentifierIndex(t, sf, "x")
+	yIdx := findIdentifierIndex(t, sf, "y")
+
+	// A panic in slot 1 outside checkMu (IsCancelled callback) must fail ONLY slot 1,
+	// leave sibling slots 0 and 2 intact, and NOT poison the session.
+	results := session.QuerySlots(t.Context(), []SlotQuery{
+		{
+			Slot:        0,
+			WorkerEpoch: 1,
+			FileIdx:     BinaryInlineFileSentinel,
+			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName(), Index: xIdx}}},
+		},
+		{
+			Slot:        1,
+			WorkerEpoch: 1,
+			FileIdx:     BinaryInlineFileSentinel,
+			IsCancelled: func() bool { panic("slot-local callback panic") },
+			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName(), Index: yIdx}}},
+		},
+		{
+			Slot:        2,
+			WorkerEpoch: 1,
+			FileIdx:     BinaryInlineFileSentinel,
+			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName(), Index: yIdx}}},
+		},
+	})
+	if results[0].Err != nil || len(results[0].Packet) == 0 {
+		t.Fatalf("slot 0 should succeed despite slot 1 panic: %v", results[0].Err)
+	}
+	if results[1].Err == nil || !strings.Contains(results[1].Err.Error(), "slot-local callback panic") {
+		t.Fatalf("expected slot 1 panic error, got %v", results[1].Err)
+	}
+	if results[2].Err != nil || len(results[2].Packet) == 0 {
+		t.Fatalf("slot 2 should succeed despite slot 1 panic: %v", results[2].Err)
+	}
+	if session.poisoned.Load() {
+		t.Fatal("non-checkMu slot panic must not poison session")
+	}
+
+	// Post-check runSlotPhase panic (IsCancelled panicking on 3rd call, after checkSlots)
+	// must also isolate to slot 1 without failing sibling slots or poisoning the session.
+	calls := 0
+	postResults := session.QuerySlots(t.Context(), []SlotQuery{
+		{
+			Slot:        0,
+			WorkerEpoch: 2,
+			FileIdx:     BinaryInlineFileSentinel,
+			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName(), Index: xIdx}}},
+		},
+		{
+			Slot:        1,
+			WorkerEpoch: 2,
+			FileIdx:     BinaryInlineFileSentinel,
+			IsCancelled: func() bool {
+				calls++
+				if calls == 3 {
+					panic("post-check slot callback panic")
+				}
+				return false
+			},
+			Query: Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName(), Index: yIdx}}},
+		},
+	})
+	if postResults[0].Err != nil || len(postResults[0].Packet) == 0 {
+		t.Fatalf("slot 0 failed after post-check slot 1 panic: %v", postResults[0].Err)
+	}
+	if postResults[1].Err == nil || !strings.Contains(postResults[1].Err.Error(), "post-check slot callback panic") {
+		t.Fatalf("expected post-check slot 1 panic error, got %v", postResults[1].Err)
+	}
+	if session.poisoned.Load() {
+		t.Fatal("post-check slot panic must not poison session")
+	}
+	// Follow-up live query must still succeed.
+	if _, err := session.Query(t.Context(), Query{
+		Scope:   Scope{Generation: desc.Generation},
+		Request: &CheckerRequest{Op: "stringType"},
+	}); err != nil {
+		t.Fatalf("follow-up query failed after isolated slot panics: %v", err)
+	}
+}

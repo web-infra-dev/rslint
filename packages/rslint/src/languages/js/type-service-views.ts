@@ -73,13 +73,13 @@ export interface TypeView {
   isIndexType(): boolean;
   getCallSignatures(): readonly SignatureView[];
   getConstructSignatures(): readonly SignatureView[];
-  getProperties(): readonly SymbolView[];
-  getApparentProperties(): readonly SymbolView[];
+  getProperties(): SymbolView[];
+  getApparentProperties(): SymbolView[];
   getProperty(name: string): SymbolView | undefined;
   getNonNullableType(): TypeView | undefined;
   getConstraint(): TypeView | undefined;
   getDefault(): TypeView | undefined;
-  getBaseTypes(): readonly TypeView[] | undefined;
+  getBaseTypes(): TypeView[] | undefined;
   getStringIndexType(): TypeView | undefined;
   getNumberIndexType(): TypeView | undefined;
 }
@@ -381,13 +381,17 @@ export function makeTypeFactory(
       ? Object.freeze(checker.getTypeArguments(t))
       : undefined,
   );
-  const getCallSignatures = cached((t) => checker.getSignaturesOfType(t, 0));
-  const getConstructSignatures = cached((t) =>
-    checker.getSignaturesOfType(t, 1),
+  const getCallSignatures = cached((t) =>
+    Object.freeze(checker.getSignaturesOfType(t, 0)),
   );
-  const getProperties = cached((t) => checker.getPropertiesOfType(t));
+  const getConstructSignatures = cached((t) =>
+    Object.freeze(checker.getSignaturesOfType(t, 1)),
+  );
+  const getProperties = cached((t) =>
+    Object.freeze(checker.getPropertiesOfType(t)),
+  );
   const getApparentProperties = cached((t) =>
-    checker.getAugmentedPropertiesOfType(t),
+    Object.freeze(checker.getAugmentedPropertiesOfType(t)),
   );
   const getNonNullableType = cached((t) => checker.getNonNullableType(t));
   const getConstraint = cached((t) => checker.getBaseConstraintOfType(t));
@@ -395,7 +399,7 @@ export function makeTypeFactory(
     t.isTypeParameter() ? checker.getDefaultFromTypeParameter(t) : undefined,
   );
   const getBaseTypes = cached((t) =>
-    t.isClassOrInterface() ? checker.getBaseTypes(t) : undefined,
+    t.isClassOrInterface() ? Object.freeze(checker.getBaseTypes(t)) : undefined,
   );
   const getStringIndexType = cached((t) => checker.getIndexTypeOfType(t, 0));
   const getNumberIndexType = cached((t) => checker.getIndexTypeOfType(t, 1));
@@ -459,10 +463,10 @@ export function makeTypeFactory(
       return getConstructSignatures.call(this);
     }
     getProperties() {
-      return getProperties.call(this);
+      return getProperties.call(this).slice();
     }
     getApparentProperties() {
-      return getApparentProperties.call(this);
+      return getApparentProperties.call(this).slice();
     }
     getProperty(name: string) {
       return checker.getPropertyOfType(this, name);
@@ -477,7 +481,7 @@ export function makeTypeFactory(
       return getDefault.call(this);
     }
     getBaseTypes() {
-      return getBaseTypes.call(this);
+      return getBaseTypes.call(this)?.slice();
     }
     getStringIndexType() {
       return getStringIndexType.call(this);
@@ -732,6 +736,23 @@ export function createTypeView(
   return view;
 }
 
+function freezeDisplayParts(
+  parts: readonly ts.SymbolDisplayPart[],
+): readonly ts.SymbolDisplayPart[] {
+  for (const part of parts) Object.freeze(part);
+  return Object.freeze(parts);
+}
+
+function freezeJsDocTags(
+  tags: readonly ts.JSDocTagInfo[],
+): readonly ts.JSDocTagInfo[] {
+  for (const tag of tags) {
+    if (tag.text) freezeDisplayParts(tag.text);
+    Object.freeze(tag);
+  }
+  return Object.freeze(tags);
+}
+
 export function createSymbolView(
   host: Readonly<ViewHost>,
   id: number,
@@ -769,12 +790,14 @@ export function createSymbolView(
     }
     return map;
   };
-  const checkWithChecker = (checker: CheckerView | undefined): boolean => {
+  const checkWithChecker = (
+    checker: CheckerView | null | undefined,
+  ): boolean => {
     ensure();
-    if (checker !== undefined && checker !== host.checker) {
+    if (checker != null && checker !== host.checker) {
       throw new Error('foreign type service checker');
     }
-    return checker !== undefined;
+    return checker != null;
   };
 
   // Cache separately by `withChecker` so calls with/without checker never poison
@@ -832,14 +855,14 @@ export function createSymbolView(
     getDocumentationComment: (checker) => {
       const useChecker = checkWithChecker(checker);
       if (useChecker) {
-        return (docWithChecker ??= Object.freeze(
+        return (docWithChecker ??= freezeDisplayParts(
           host.query({
             op: 'symbolDocumentation',
             args: { id, withChecker: true },
           }),
         ));
       }
-      return (docWithoutChecker ??= Object.freeze(
+      return (docWithoutChecker ??= freezeDisplayParts(
         host.query({
           op: 'symbolDocumentation',
           args: { id, withChecker: false },
@@ -849,14 +872,14 @@ export function createSymbolView(
     getJsDocTags: (checker) => {
       const useChecker = checkWithChecker(checker);
       if (useChecker) {
-        return (tagsWithChecker ??= Object.freeze(
+        return (tagsWithChecker ??= freezeJsDocTags(
           host.query({
             op: 'symbolJSDocTags',
             args: { id, withChecker: true },
           }),
         ));
       }
-      return (tagsWithoutChecker ??= Object.freeze(
+      return (tagsWithoutChecker ??= freezeJsDocTags(
         host.query({
           op: 'symbolJSDocTags',
           args: { id, withChecker: false },
@@ -890,10 +913,12 @@ export function createSignatureView(
     ),
   );
   const documentation = memo(ensure, () =>
-    Object.freeze(host.query({ op: 'signatureDocumentation', args: { id } })),
+    freezeDisplayParts(
+      host.query({ op: 'signatureDocumentation', args: { id } }),
+    ),
   );
   const jsDocTags = memo(ensure, () =>
-    Object.freeze(host.query({ op: 'signatureJSDocTags', args: { id } })),
+    freezeJsDocTags(host.query({ op: 'signatureJSDocTags', args: { id } })),
   );
 
   return {
@@ -915,10 +940,20 @@ export function createSignatureView(
     },
     getParameters: parameters,
     getTypeParameters: typeParameters,
-    getTypeParameterAtPosition: (position) =>
-      host.withReplyRecords(() =>
+    getTypeParameterAtPosition: (position) => {
+      ensure();
+      if (
+        typeof position !== 'number' ||
+        !Number.isInteger(position) ||
+        position < 0 ||
+        position > 0x7fffffff
+      ) {
+        throw new TypeError('invalid parameter position');
+      }
+      return host.withReplyRecords(() =>
         host.type(host.query({ op: 'parameterType', args: { id, position } })),
-      ),
+      );
+    },
     getDeclaration: declaration,
     getReturnType: returnType,
     getDocumentationComment: documentation,

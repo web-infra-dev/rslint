@@ -1976,7 +1976,10 @@ The worker imports a checked-in generated TypeScript enum/metadata table
 `packages/rslint/src/languages/js/type-service-compiler-data.generated.ts`)
 verified by unit tests against the pinned `typescript` devDependency, so
 packaged bundles carry no custom build plugin and no runtime `typescript`
-dependency.
+dependency. `parserServices` exposes TypeScript 6+ enum layouts directly with
+no TypeScript 5.x runtime translation layer, so third-party JavaScript ESLint
+plugins that inspect compiler enums via `parserServices` require
+`typescript >= 6`.
 
 The listener dispatcher preserves one specificity-sorted order for simple and
 complex selectors. Only complex ESQuery matches prepare an ancestor array,

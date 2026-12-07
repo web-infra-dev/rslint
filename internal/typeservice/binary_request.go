@@ -449,6 +449,9 @@ func DecodeBinaryQuery(payload []byte) (DecodedBinaryQuery, error) {
 			if err != nil {
 				return DecodedBinaryQuery{}, err
 			}
+			if wc > 1 {
+				return DecodedBinaryQuery{}, errors.New("invalid binary query boolean flag")
+			}
 			op := Operation("symbolDocumentation")
 			if opCode == 96 {
 				op = "symbolJSDocTags"

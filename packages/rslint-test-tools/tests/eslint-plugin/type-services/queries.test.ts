@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'rstack/test';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import tsParser from '@typescript-eslint/parser';
 import ts from 'typescript';
@@ -977,5 +977,436 @@ test('public checker, Program, mapped types and declared index infos match TypeS
   } finally {
     closeOwner?.();
     await host.close();
+  }
+});
+
+test('off-contract checker calls, syntax edge cases, frozen caches and fatal error dedup', async () => {
+  const directory = mkdtempSync(
+    resolve(root, 'packages/rslint-test-tools/.type-services-'),
+  );
+  const file = resolve(directory, 'off-contract.tsx');
+  const commonFile = resolve(directory, 'common.cts');
+  const jsonFile = resolve(directory, 'data.json');
+  const upperNMDir = resolve(directory, 'NODE_MODULES');
+  const upperNMFile = resolve(upperNMDir, 'file.ts');
+  const lowerNMDir = resolve(directory, 'node_modules/pkg');
+  const lowerNMFile = resolve(lowerNMDir, 'file.ts');
+  const config = resolve(directory, 'tsconfig.json');
+  const code = `
+interface IPlain { z: number; a: number; }
+interface IBase { b: string; }
+interface ISub extends IBase { c: number; }
+/** Documented symbol. @deprecated Use replacement. */
+declare const plain: IPlain;
+declare const sub: ISub;
+declare const emptyTup: [];
+const emptyTupLit: [] = [];
+declare const pairTup: [string, number];
+function fn(x: number, y?: string) { return x; }
+const negated = ~1;
+const str = 'single-quoted';
+const tpl = \`hello \\x41 \${1}\`;
+const callVal = fn(1);
+export async function load() {
+  const cjsMod = await import('./common.cjs');
+  const jsonMod = await import('./data.json');
+  return [cjsMod, jsonMod];
+}
+export { plain, sub, emptyTup, emptyTupLit, pairTup, fn, negated, str, tpl, callVal };
+`;
+  mkdirSync(upperNMDir, { recursive: true });
+  mkdirSync(lowerNMDir, { recursive: true });
+  writeFileSync(file, code);
+  writeFileSync(commonFile, 'function marker() {}\nexport = marker;\n');
+  writeFileSync(jsonFile, '{"ok": true}\n');
+  writeFileSync(upperNMFile, 'export const upper = 1;\n');
+  writeFileSync(resolve(lowerNMDir, 'package.json'), '{}\n');
+  writeFileSync(lowerNMFile, 'export const lower = 1;\n');
+  writeFileSync(
+    config,
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        target: 'ES2022',
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        esModuleInterop: true,
+        resolveJsonModule: true,
+        jsx: 'react',
+        paths: {
+          '@z/*': ['./z/*'],
+          '@a/*': ['./a/*'],
+        },
+        types: [],
+      },
+      files: [
+        'off-contract.tsx',
+        'common.cts',
+        'NODE_MODULES/file.ts',
+        'node_modules/pkg/file.ts',
+      ],
+    }),
+  );
+  const host = harness.createHost();
+  let client: TypeServiceClient | undefined;
+  try {
+    const descriptor = host.request({
+      method: 'init',
+      config,
+    }) as TypeServiceDescriptor;
+    const encoded = host.request({ method: 'project', file });
+    const projection = {
+      ...encoded,
+      tree: Buffer.from(encoded.tree, 'base64'),
+    };
+    const frame = decodeFrame(Buffer.from(encoded.frame, 'base64'));
+    client = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host.request({ method: 'query', query }), 'base64'),
+      host.source,
+      { maxFactsBytes: 1 << 20 },
+    );
+    const handle = client.file(projection.binding);
+    const services = handle.parserServices(frame, projection, file);
+    expect(services.program).not.toBeNull();
+    const program = services.program as unknown as ts.Program;
+    const checker = program.getTypeChecker();
+    const sf = program.getSourceFile(file)!;
+
+    // 1. compilerOptions.paths preserves entries & key order, and is frozen.
+    const opts = program.getCompilerOptions();
+    expect(Object.keys(opts.paths ?? {})).toEqual(['@z/*', '@a/*']);
+    expect(opts.paths?.['@a/*']).toEqual(['./a/*']);
+    expect(Object.isFrozen(opts)).toBe(true);
+    expect(Object.isFrozen(opts.paths)).toBe(true);
+    expect(Object.isFrozen(opts.paths?.['@a/*'])).toBe(true);
+    expect(Object.isFrozen(program.getRootFileNames())).toBe(true);
+    expect(Object.isFrozen(program.getSourceFiles())).toBe(true);
+
+    // 2. ~x unary bitwise-not must translate operator & first token to TildeToken (not throw LastUnaryOperator).
+    const nodes: ts.Node[] = [];
+    const walk = (n: ts.Node) => {
+      nodes.push(n);
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
+    const prefixUnary = nodes.find(ts.isPrefixUnaryExpression)!;
+    expect(prefixUnary.operator).toBe(ts.SyntaxKind.TildeToken);
+    expect(prefixUnary.getFirstToken(sf)?.kind).toBe(ts.SyntaxKind.TildeToken);
+
+    // 3. tokenFlags & templateFlags mask out tsgo-only internal bits while keeping valid TS 6 bits.
+    const singleStr = nodes.find(
+      (n): n is ts.StringLiteral =>
+        ts.isStringLiteral(n) && n.text === 'single-quoted',
+    )!;
+    const rawTokenFlags = (singleStr as unknown as { tokenFlags?: number })
+      .tokenFlags;
+    expect(rawTokenFlags).toBeTypeOf('number');
+    expect(rawTokenFlags! & ~0xffff).toBe(0);
+
+    const tplHead = nodes.find(ts.isTemplateHead)!;
+    const rawTemplateFlags = (tplHead as unknown as { templateFlags?: number })
+      .templateFlags;
+    expect(rawTemplateFlags).toBeTypeOf('number');
+    expect(rawTemplateFlags! & ~0x1c08).toBe(0);
+    expect(rawTemplateFlags! & 0x1000).toBeTruthy(); // TokenFlags.HexEscape preserved
+
+    // 4. #2708: getTypeArguments on plain interface & primitive returns [] without poisoning.
+    const plainDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'plain',
+    )!;
+    const subDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'sub',
+    )!;
+    const plainType = checker.getTypeAtLocation(plainDecl);
+    const subType = checker.getTypeAtLocation(subDecl);
+    const strType = checker.getStringType();
+    expect(checker.getTypeArguments(plainType as ts.TypeReference)).toEqual([]);
+    expect(checker.getTypeArguments(strType as ts.TypeReference)).toEqual([]);
+
+    // 5. Mutable-array methods return shallow copies so rules can sort/mutate them
+    // without corrupting cached views, while readonly views remain frozen.
+    const sortedProps = plainType
+      .getProperties()
+      .sort((a, b) => a.name.localeCompare(b.name));
+    expect(sortedProps.map((s) => s.name)).toEqual(['a', 'z']);
+    expect(plainType.getProperties().map((s) => s.name)).toEqual(['z', 'a']);
+    const apparentProps = plainType.getApparentProperties();
+    apparentProps.reverse();
+    expect(plainType.getApparentProperties().map((s) => s.name)).toEqual([
+      'z',
+      'a',
+    ]);
+    const subBases = subType.getBaseTypes()!;
+    subBases.pop();
+    expect(subType.getBaseTypes()!.length).toBe(1);
+    expect(Object.isFrozen(plainType.getCallSignatures())).toBe(true);
+    expect(Object.isFrozen(plainType.getConstructSignatures())).toBe(true);
+
+    // 5b. Tuple targets return their array base type, while instantiated tuple
+    // references return an empty list without panicking.
+    const emptyTupDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'emptyTup',
+    )!;
+    const emptyTupLitDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'emptyTupLit',
+    )!;
+    const pairTupDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'pairTup',
+    )!;
+    const emptyTupType = checker.getTypeAtLocation(
+      emptyTupDecl,
+    ) as ts.TypeReference;
+    const emptyTupLitType = checker.getTypeAtLocation(
+      emptyTupLitDecl.initializer!,
+    ) as ts.TupleType;
+    const pairTupType = checker.getTypeAtLocation(
+      pairTupDecl,
+    ) as ts.TypeReference;
+    expect(
+      checker
+        .getBaseTypes(emptyTupType.target as ts.InterfaceType)
+        .map((t) => checker.typeToString(t)),
+    ).toEqual(['never[]']);
+    expect(
+      checker
+        .getBaseTypes(emptyTupType as unknown as ts.InterfaceType)
+        .map((t) => checker.typeToString(t)),
+    ).toEqual(['never[]']);
+    expect(
+      checker.getBaseTypes(emptyTupLitType).map((t) => checker.typeToString(t)),
+    ).toEqual(['never[]']);
+    expect(checker.typeToString(checker.getBooleanType())).toBe('boolean');
+    expect(
+      checker.getBaseTypes(pairTupType.target as ts.InterfaceType).length,
+    ).toBe(1);
+    expect(
+      checker.getBaseTypes(pairTupType as unknown as ts.InterfaceType),
+    ).toEqual([]);
+
+    // 5c. Compiler-generated synthetic default aliases resolve via getAliasedSymbol.
+    const cjsModDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'cjsMod',
+    )!;
+    const jsonModDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'jsonMod',
+    )!;
+    const cjsDefault = checker.getPropertyOfType(
+      checker.getTypeAtLocation(cjsModDecl),
+      'default',
+    )!;
+    const jsonDefault = checker.getPropertyOfType(
+      checker.getTypeAtLocation(jsonModDecl),
+      'default',
+    )!;
+    expect(checker.getAliasedSymbol(cjsDefault).name).toBe('marker');
+    expect(checker.getAliasedSymbol(jsonDefault).name).toBe('export=');
+    expect(() => checker.getImmediateAliasedSymbol(cjsDefault)).toThrow();
+
+    // 5d. Uppercase NODE_MODULES directory does not gain an impliedNodeFormat.
+    expect(
+      (
+        program.getSourceFile(upperNMFile) as unknown as {
+          impliedNodeFormat?: number;
+        }
+      )?.impliedNodeFormat,
+    ).toBeUndefined();
+    expect(
+      (
+        program.getSourceFile(lowerNMFile) as unknown as {
+          impliedNodeFormat?: number;
+        }
+      )?.impliedNodeFormat,
+    ).toBe(ts.ModuleKind.CommonJS);
+
+    // 6. Print ops with enclosing = null (and getResolvedSignature with null candidatesOutArray).
+    const plainSym = checker.getSymbolAtLocation(plainDecl.name)!;
+    const plainDocs = plainSym.getDocumentationComment(checker);
+    const plainTags = plainSym.getJsDocTags(checker);
+    expect(plainDocs.length).toBeGreaterThan(0);
+    expect(plainTags.length).toBeGreaterThan(0);
+    expect(Object.isFrozen(plainDocs)).toBe(true);
+    expect(Object.isFrozen(plainDocs[0])).toBe(true);
+    expect(Object.isFrozen(plainTags)).toBe(true);
+    expect(Object.isFrozen(plainTags[0])).toBe(true);
+    expect(Object.isFrozen(plainTags[0].text)).toBe(true);
+    const fnDecl = nodes.find(ts.isFunctionDeclaration)!;
+    const fnSig = checker.getSignatureFromDeclaration(fnDecl)!;
+    const callExpr = nodes.find(ts.isCallExpression)!;
+    expect(
+      checker.typeToString(
+        plainType,
+        null as unknown as ts.Node,
+        ts.TypeFormatFlags.NoTruncation,
+      ),
+    ).toBe('IPlain');
+    expect(
+      checker.symbolToString(
+        plainSym,
+        null as unknown as ts.Node,
+        ts.SymbolFlags.Value,
+        ts.SymbolFormatFlags.AllowAnyNodeKind,
+      ),
+    ).toBe('plain');
+    expect(
+      checker.signatureToString(
+        fnSig,
+        null as unknown as ts.Node,
+        ts.TypeFormatFlags.None,
+        ts.SignatureKind.Call,
+      ),
+    ).toContain('number');
+    expect(
+      checker.typeToTypeNode(
+        plainType,
+        null as unknown as ts.Node,
+        ts.NodeBuilderFlags.None,
+      ),
+    ).toBeDefined();
+    expect(
+      checker.getResolvedSignature(
+        callExpr,
+        null as unknown as ts.Signature[],
+        1,
+      ),
+    ).toBeDefined();
+
+    // 7. Off-contract null/invalid args match TS 6 without crashing or poisoning.
+    expect(
+      plainSym.getDocumentationComment(null as unknown as ts.TypeChecker)
+        .length,
+    ).toBeGreaterThan(0);
+    expect(
+      plainSym.getJsDocTags(null as unknown as ts.TypeChecker).length,
+    ).toBeGreaterThan(0);
+    expect(
+      checker.getSignaturesOfType(plainType, 99 as ts.SignatureKind),
+    ).toEqual([]);
+    const strNumIndex = checker.getIndexInfoOfType(
+      strType,
+      99 as ts.IndexKind,
+    )!;
+    expect(checker.typeToString(strNumIndex.type)).toBe('string');
+    expect(
+      checker.getPropertyOfType(plainType, 0 as unknown as string),
+    ).toBeUndefined();
+    expect(
+      program.getSourceFile(undefined as unknown as string),
+    ).toBeUndefined();
+    expect(
+      checker.resolveName(
+        'plain',
+        plainDecl,
+        0xffffffff as ts.SymbolFlags,
+        1 as unknown as boolean,
+      ),
+    ).toBeDefined();
+    expect(
+      checker.typePredicateToString(
+        { kind: 2, parameterName: null } as unknown as ts.TypePredicate,
+        null as unknown as ts.Node,
+      ),
+    ).toBeTypeOf('string');
+    expect(
+      checker.typePredicateToString(
+        { kind: 99, type: strType } as unknown as ts.TypePredicate,
+        null as unknown as ts.Node,
+      ),
+    ).toBe('this is string');
+
+    // 8. Off-contract throwing calls (non-alias, negative index, fromTypeNode(sf)) throw catchably without poisoning.
+    expect(() => checker.getAliasedSymbol(plainSym)).toThrow();
+    expect(() => checker.getImmediateAliasedSymbol(plainSym)).toThrow();
+    expect(() => fnSig.getTypeParameterAtPosition(-1)).toThrow(TypeError);
+    expect(() =>
+      client!.checker.getContextualTypeForArgumentAtIndex(callExpr, -1),
+    ).toThrow(TypeError);
+    expect(() =>
+      checker.getTypeFromTypeNode(sf as unknown as ts.TypeNode),
+    ).toThrow();
+
+    // Session remains healthy after every off-contract call above.
+    expect(checker.typeToString(checker.getTypeAtLocation(plainDecl))).toBe(
+      'IPlain',
+    );
+
+    // 9. Fatal TypeServiceClosedError is deduplicated to at most one ruleErrors entry per rule,
+    // while still reporting independently for each distinct failing rule.
+    handle.close();
+    const makeFailingRule = () => ({
+      create(context: any) {
+        return {
+          Identifier(node: ESTreeNode) {
+            context.sourceCode.parserServices.getTypeAtLocation(node);
+          },
+        };
+      },
+    });
+    const lintRes = lintFile(
+      {
+        filePath: file,
+        frame: Buffer.from(encoded.frame, 'base64'),
+        rules: {
+          'custom/closed-a': { options: [] },
+          'custom/closed-b': { options: [] },
+        },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      {
+        rules: new Map([
+          ['custom/closed-a', makeFailingRule()],
+          ['custom/closed-b', makeFailingRule()],
+        ]),
+      } as any,
+      () => services as any,
+    );
+    expect(lintRes.ruleErrors).toHaveLength(2);
+    expect(lintRes.ruleErrors?.map((e) => e.rule).sort()).toEqual([
+      'custom/closed-a',
+      'custom/closed-b',
+    ]);
+
+    // 10. Closed client enforces ensure() even on early-return/validation paths.
+    client.close();
+    expect(() =>
+      checker.resolveName(0 as unknown as string, undefined, 0, false),
+    ).toThrow('closed');
+    expect(() => program.getSourceFile(undefined as unknown as string)).toThrow(
+      'closed',
+    );
+    expect(() => fnSig.getTypeParameterAtPosition(-1)).toThrow('closed');
+    expect(() =>
+      checker.typePredicateToString({
+        kind: 99,
+      } as unknown as ts.TypePredicate),
+    ).toThrow('closed');
+  } finally {
+    client?.close();
+    await host.close();
+    await cleanupTempDir(directory);
   }
 });

@@ -32,6 +32,20 @@ const AccessFlagsSuppressNoImplicitAnyError = checker.AccessFlagsSuppressNoImpli
 const AccessFlagsWriting = checker.AccessFlagsWriting
 
 type AliasSymbolLinks = checker.AliasSymbolLinks
+type extra_AliasSymbolLinks struct {
+	immediateTarget     *ast.Symbol
+	aliasTarget         *ast.Symbol
+	referenced          bool
+	typeOnlyDeclaration *ast.Node
+}
+
+func AliasSymbolLinks_aliasTarget(v *checker.AliasSymbolLinks) *ast.Symbol {
+	return ((*extra_AliasSymbolLinks)(unsafe.Pointer(v))).aliasTarget
+}
+func AliasSymbolLinks_immediateTarget(v *checker.AliasSymbolLinks) *ast.Symbol {
+	return ((*extra_AliasSymbolLinks)(unsafe.Pointer(v))).immediateTarget
+}
+
 type ArrayLiteralLinks = checker.ArrayLiteralLinks
 type ArrayToSingleTypeMapper = checker.ArrayToSingleTypeMapper
 type ArrayTypeMapper = checker.ArrayTypeMapper

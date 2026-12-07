@@ -146,7 +146,7 @@ func jsDocCommentNodes(decl *ast.Node) []*ast.Node {
 			}
 		}
 	}
-	if ast.IsVariableLike(decl) {
+	if ast.IsVariableLike(decl) && ast.HasInitializer(decl) {
 		if initializer := decl.Initializer(); initializer != nil {
 			collect(initializer.JSDoc(nil))
 		}
@@ -170,9 +170,13 @@ func parameterTags(parameter *ast.Node) []*ast.Node {
 	name := parameter.Name()
 	tags := declarationTags(parameter.Parent)
 	if parameter.Kind == ast.KindTypeParameter {
+		if name == nil {
+			return matches
+		}
 		for _, tag := range tags {
 			if tag.Kind == ast.KindJSDocTemplateTag && slices.ContainsFunc(tag.TypeParameters(), func(decl *ast.Node) bool {
-				return decl.Name().Text() == name.Text()
+				declName := decl.Name()
+				return declName != nil && declName.Text() == name.Text()
 			}) {
 				matches = append(matches, tag)
 			}
@@ -303,6 +307,9 @@ func jsDocNodeIndex(node *ast.Node, file *ast.SourceFile, table *encoder.NodeInd
 func boundJSDocDeclaration(source *ast.Node) *ast.Node {
 	if source.Flags&ast.NodeFlagsJavaScriptFile != 0 {
 		file := ast.GetSourceFileOfNode(source)
+		if file == nil {
+			return nil
+		}
 		table := encoder.GetNodeIndexTable(file)
 		indices := fileJSDocIndices(file, table)
 		for _, idx := range jsDocAtPosition(indices.bound, table, jsDocLookupPos(source)) {
@@ -318,6 +325,9 @@ func sourceJSDocDeclaration(node *ast.Node) *ast.Node {
 	// Children cloned under a generated import can keep only the JSDoc flag.
 	if node.Flags&ast.NodeFlagsReparsed != 0 || node.Flags&ast.NodeFlagsJSDoc != 0 && node.Flags&ast.NodeFlagsJavaScriptFile != 0 {
 		file := ast.GetSourceFileOfNode(node)
+		if file == nil {
+			return node
+		}
 		table := encoder.GetNodeIndexTable(file)
 		if index := jsDocNodeIndex(node, file, table); index != 0 {
 			return table.Nodes[index]
@@ -356,6 +366,23 @@ func jsDocLocalScopes(location *ast.Node, resolveTemplateNames bool) iter.Seq2[*
 	}
 }
 
+// scopeAnchor walks past unbound JSDoc container declarations (such as
+// KindModuleDeclaration synthesized for `@typedef A.B` / `@callback A.B` or
+// unbound JSDoc ClassExpression) without skipping bound reparsed JSDoc nodes
+// or returning nil for a non-nil location.
+func scopeAnchor(location *ast.Node) *ast.Node {
+	if location == nil {
+		return nil
+	}
+	anchor := location
+	for cur := location; cur != nil && cur.Flags&ast.NodeFlagsJSDoc != 0; cur = cur.Parent {
+		if isUnboundScopeContainer(cur) && cur.Parent != nil {
+			anchor = cur.Parent
+		}
+	}
+	return anchor
+}
+
 func resolveName(c *checker.Checker, name string, location *ast.Node, meaning ast.SymbolFlags, excludeGlobals bool) *ast.Symbol {
 	for source, locals := range jsDocLocalScopes(location, meaning&ast.SymbolFlagsTypeParameter != 0) {
 		if local := locals[name]; visibleJSDocLocal(local, meaning) {
@@ -373,11 +400,19 @@ func resolveName(c *checker.Checker, name string, location *ast.Node, meaning as
 			return local
 		}
 	}
-	return c.ResolveName(name, location, meaning, excludeGlobals)
+	anchor := scopeAnchor(location)
+	if anchor != nil && isUnboundScopeContainer(anchor) {
+		return nil
+	}
+	return c.ResolveName(name, anchor, meaning, excludeGlobals)
 }
 
 func symbolsInScope(c *checker.Checker, location *ast.Node, meaning ast.SymbolFlags) []*ast.Symbol {
-	symbols := c.GetSymbolsInScope(location, meaning)
+	anchor := scopeAnchor(location)
+	if anchor == nil || isUnboundScopeContainer(anchor) {
+		return nil
+	}
+	symbols := c.GetSymbolsInScope(anchor, meaning)
 	var inner ast.SymbolTable
 	for _, locals := range jsDocLocalScopes(location, false) {
 		for name, sym := range locals {

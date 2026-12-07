@@ -17,6 +17,8 @@
     "@rslint/core": "workspace:*",
     "@rslint/rule-tester": "workspace:*",
     "@stylistic/eslint-plugin": "catalog:",
+    "@tanstack/eslint-plugin-query": "5.108.5",
+    "@tanstack/react-query": "5.108.5",
     "@types/node": "catalog:",
     "@typescript-eslint/eslint-plugin": "catalog:",
     "@typescript-eslint/parser": "catalog:",

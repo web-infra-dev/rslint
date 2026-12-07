@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'rstack/test';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { relative, resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
 import { Linter } from 'eslint';
 import tsParser from '@typescript-eslint/parser';
 import typedPlugin from '@typescript-eslint/eslint-plugin';
 import sonarPlugin from 'eslint-plugin-sonarjs';
 import effectorPlugin from 'eslint-plugin-effector';
+import esxPlugin from 'eslint-plugin-es-x';
+import tanstackQueryPlugin from '@tanstack/eslint-plugin-query';
 import ts from 'typescript';
 import {
   TypeServiceClient,
@@ -27,7 +29,11 @@ interface Case {
   options?: unknown[];
   reports: number;
   dependencies?: Record<string, string>;
-  extension?: 'js' | 'jsx' | 'tsx';
+  extension?: 'js' | 'jsx' | 'tsx' | 'mts' | 'cts';
+  fileName?: string;
+  compilerOptions?: Record<string, unknown>;
+  include?: string[];
+  exclude?: string[];
 }
 // Focused valid/invalid examples follow the original rule fixtures and exercise
 // their actual npm implementations, including real type-utils dependencies.
@@ -595,6 +601,1202 @@ const cases: Case[] = [
     code: 'import type { FC } from "react"; import { createEvent } from "effector"; const clicked = createEvent(); const Button: FC = () => { clicked(); return null; }; declare function render(callback: () => null): void; render(() => null);',
     reports: 1,
   },
+  // Broad community type-aware rules & regression cases
+  {
+    name: 'strict-boolean-expressions with plain interfaces, nullable unions and primitives',
+    plugin: typedPlugin,
+    rule: 'strict-boolean-expressions',
+    options: [{ allowString: false, allowNumber: false }],
+    code: `
+      interface IPlain { a: number; }
+      declare const plain: IPlain;
+      declare const maybePlain: IPlain | null;
+      declare const str: string;
+      declare const num: number;
+      declare const flag: boolean;
+      if (plain) {}
+      if (maybePlain) {}
+      if (str) {}
+      if (num) {}
+      if (flag) {}
+    `,
+    reports: 3,
+  },
+  {
+    name: 'no-floating-promises with void, await and catch chains',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    code: `
+      declare function asyncOp(): Promise<number>;
+      async function run() {
+        asyncOp();
+        void asyncOp();
+        await asyncOp();
+        asyncOp().catch(() => {});
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: 'prefer-nullish-coalescing on nullable vs boolean unions',
+    plugin: typedPlugin,
+    rule: 'prefer-nullish-coalescing',
+    code: `
+      declare const maybeStr: string | undefined;
+      declare const maybeNum: number | null;
+      declare const flag: boolean;
+      const a = maybeStr || 'fallback';
+      const b = maybeNum || 0;
+      const c = flag || true;
+    `,
+    reports: 2,
+  },
+  {
+    name: 'switch-exhaustiveness-check on discriminated union',
+    plugin: typedPlugin,
+    rule: 'switch-exhaustiveness-check',
+    code: `
+      type Shape = { kind: 'circle'; r: number } | { kind: 'square'; s: number };
+      function area(shape: Shape) {
+        switch (shape.kind) {
+          case 'circle':
+            return shape.r * shape.r;
+        }
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-base-to-string with plain interfaces and custom toString',
+    plugin: typedPlugin,
+    rule: 'no-base-to-string',
+    code: `
+      interface IPlain { a: number; }
+      class Custom { toString() { return 'ok'; } }
+      declare const plain: IPlain;
+      declare const custom: Custom;
+      const bad = \`\${plain}\`;
+      const good = \`\${custom}\`;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-redundant-type-constituents on unions and intersections',
+    plugin: typedPlugin,
+    rule: 'no-redundant-type-constituents',
+    code: `
+      type T1 = 'a' | string;
+      type T2 = number & unknown;
+      type T3 = string | number;
+    `,
+    reports: 2,
+  },
+  {
+    name: 'require-await flags async function without await',
+    plugin: typedPlugin,
+    rule: 'require-await',
+    code: `
+      async function bad() { return 1; }
+      async function good() { return await Promise.resolve(1); }
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-meaningless-void-operator on void vs number expressions',
+    plugin: typedPlugin,
+    rule: 'no-meaningless-void-operator',
+    code: `
+      declare function noop(): void;
+      declare function compute(): number;
+      void noop();
+      void compute();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-confusing-void-expression in arrow callbacks',
+    plugin: typedPlugin,
+    rule: 'no-confusing-void-expression',
+    code: `
+      declare function log(): void;
+      const bad = () => log();
+      const good = () => { log(); };
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-for-in-array on arrays, tuples and plain objects',
+    plugin: typedPlugin,
+    rule: 'no-for-in-array',
+    code: `
+      declare const arr: number[];
+      declare const tup: [string, number];
+      declare const rec: Record<string, number>;
+      for (const k in arr) {}
+      for (const k in tup) {}
+      for (const k in rec) {}
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-implied-eval on string vs callback timer arguments',
+    plugin: typedPlugin,
+    rule: 'no-implied-eval',
+    code: `
+      declare const fn: () => void;
+      declare const src: string;
+      setTimeout(src, 10);
+      setTimeout(fn, 10);
+    `,
+    reports: 1,
+  },
+  {
+    name: 'consistent-type-exports resolves tsconfig compilerOptions.paths aliases',
+    plugin: typedPlugin,
+    rule: 'consistent-type-exports',
+    compilerOptions: {
+      paths: {
+        '@models/*': ['./models/*'],
+      },
+    },
+    dependencies: {
+      'models/user.ts': 'export interface User { id: number; }',
+    },
+    code: `export { User } from '@models/user';`,
+    reports: 1,
+  },
+  {
+    name: 'no-deprecated handles namespaced JSX tags and object shorthand properties',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    extension: 'tsx',
+    code: `
+      /** @deprecated use replacement */
+      const oldValue = 1;
+      const current = 2;
+      export const obj = { oldValue, current };
+      export const svg = <svg:path d="M0 0" />;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-array-prototype-at distinguishes Array from custom class',
+    plugin: esxPlugin,
+    rule: 'no-array-prototype-at',
+    options: [{ aggressive: false }],
+    code: `
+      declare const list: number[];
+      declare const custom: { at(index: number): number };
+      list.at(0);
+      custom.at(0);
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-string-prototype-replaceall distinguishes string from custom object',
+    plugin: esxPlugin,
+    rule: 'no-string-prototype-replaceall',
+    options: [{ aggressive: false }],
+    code: `
+      declare const text: string;
+      declare const custom: { replaceAll(a: string, b: string): string };
+      text.replaceAll('a', 'b');
+      custom.replaceAll('a', 'b');
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-array-prototype-includes distinguishes readonly array from custom object',
+    plugin: esxPlugin,
+    rule: 'no-array-prototype-includes',
+    options: [{ aggressive: false }],
+    code: `
+      declare const items: readonly string[];
+      declare const custom: { includes(v: string): boolean };
+      items.includes('x');
+      custom.includes('x');
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-associative-arrays distinguishes arrays from records',
+    plugin: sonarPlugin,
+    rule: 'no-associative-arrays',
+    extension: 'js',
+    code: `
+      const arr = [];
+      const rec = {};
+      arr['foo'] = 1;
+      rec['foo'] = 1;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS in-operator-type-error checks right-hand primitive vs object',
+    plugin: sonarPlugin,
+    rule: 'in-operator-type-error',
+    code: `
+      declare const num: number;
+      declare const obj: { a: number };
+      'a' in num;
+      'a' in obj;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-array-delete distinguishes array vs object property deletion',
+    plugin: sonarPlugin,
+    rule: 'no-array-delete',
+    code: `
+      const arr = [1, 2, 3];
+      const obj: Record<number, number> = { 0: 1 };
+      delete arr[0];
+      delete obj[0];
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-use-of-empty-return-value flags void return usage',
+    plugin: sonarPlugin,
+    rule: 'no-use-of-empty-return-value',
+    code: `
+      function doNothing() { console.log('side effect'); }
+      function getValue(): number { return 1; }
+      const x = doNothing();
+      const y = getValue();
+      export { x, y };
+    `,
+    reports: 1,
+  },
+  {
+    name: 'Effector enforce-effect-naming-convention distinguishes createEffect from plain fn',
+    plugin: effectorPlugin,
+    rule: 'enforce-effect-naming-convention',
+    code: `
+      import { createEffect } from 'effector';
+      const fetchUser = createEffect(async () => 1);
+      const fetchPostFx = createEffect(async () => 2);
+      const plain = () => 3;
+      export { fetchUser, fetchPostFx, plain };
+    `,
+    reports: 1,
+  },
+  // Real community plugin rules exercising PR #2709 hardening & edge cases
+  // (synthetic default aliases, empty tuple targets, base types, NodeNext,
+  // strict optional/indexed flags, es-x, SonarJS).
+  {
+    name: 'no-deprecated handles esModuleInterop and resolveJsonModule dynamic imports',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    compilerOptions: {
+      esModuleInterop: true,
+      resolveJsonModule: true,
+    },
+    dependencies: {
+      'common.cts': [
+        '/** @deprecated Use modern instead. */',
+        'function legacyCjs() { return 1; }',
+        'export = legacyCjs;',
+      ].join('\n'),
+      'data.json': '{"version": 1}\n',
+    },
+    include: ['**/*.ts', '**/*.cts', '**/*.json'],
+    code: `
+      import legacyDefault from './common.cjs';
+      export async function load() {
+        const dynamicCjs = await import('./common.cjs');
+        const dynamicJson = await import('./data.json');
+        return [legacyDefault(), dynamicCjs.default(), dynamicJson.default.version];
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-misused-spread handles empty tuple literals, tuples, classes, promises and strings',
+    plugin: typedPlugin,
+    rule: 'no-misused-spread',
+    code: `
+      class Box { value = 1; method() { return this.value; } }
+      declare const promise: Promise<number>;
+      declare const text: string;
+      const empty: [] = [];
+      const pair: [number, string] = [1, 'a'];
+      const plain = { a: 1 };
+      export const okEmpty = [...empty];
+      export const okPair = [...pair];
+      export const okPlain = { ...plain };
+      export const badPromise = { ...promise };
+      export const badClass = { ...new Box() };
+      export const badString = [...text];
+    `,
+    reports: 3,
+  },
+  {
+    name: 'strict-void-return walks class and interface base types',
+    plugin: typedPlugin,
+    rule: 'strict-void-return',
+    code: `
+      declare function hook(cb: () => void): void;
+      hook(() => 1);
+      hook(() => { return; });
+      interface Base { run(): void; }
+      class Sub implements Base { run() { return 42; } }
+      export { Sub };
+    `,
+    reports: 2,
+  },
+  {
+    name: 'only-throw-error walks Error subclass hierarchy via getBaseTypes',
+    plugin: typedPlugin,
+    rule: 'only-throw-error',
+    code: `
+      class CustomError extends Error {}
+      class DeepError extends CustomError {}
+      class Plain { message = 'nope'; }
+      export function run(kind: number) {
+        if (kind === 0) throw new Error('ok');
+        if (kind === 1) throw new DeepError('ok');
+        if (kind === 2) throw new Plain();
+        throw 'boom';
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'prefer-promise-reject-errors checks Error subclasses vs primitive rejections',
+    plugin: typedPlugin,
+    rule: 'prefer-promise-reject-errors',
+    code: `
+      class CustomError extends Error {}
+      export const ok1 = Promise.reject(new Error('ok'));
+      export const ok2 = Promise.reject(new CustomError('ok'));
+      export const bad1 = Promise.reject('boom');
+      export const bad2 = Promise.reject({ message: 'plain' });
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-useless-default-assignment on non-optional params, objects and tuples',
+    plugin: typedPlugin,
+    rule: 'no-useless-default-assignment',
+    code: `
+      export function params(req: number = 1, opt?: number) {
+        return req + (opt ?? 0);
+      }
+      export function destruct(obj: { req: number; opt?: number }, tup: [string]) {
+        const { req = 1, opt = 2 } = obj;
+        const [first = 'x'] = tup;
+        return [req, opt, first];
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'require-array-sort-compare distinguishes numeric arrays from string arrays and tuples',
+    plugin: typedPlugin,
+    rule: 'require-array-sort-compare',
+    code: `
+      declare const nums: number[];
+      declare const mixed: (string | number)[];
+      declare const strs: string[];
+      declare const tup: [number, number];
+      nums.sort();
+      nums.sort((a, b) => a - b);
+      mixed.sort();
+      strs.sort();
+      tup.sort();
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-unnecessary-condition with exactOptionalPropertyTypes and noUncheckedIndexedAccess',
+    plugin: typedPlugin,
+    rule: 'no-unnecessary-condition',
+    compilerOptions: {
+      exactOptionalPropertyTypes: true,
+      noUncheckedIndexedAccess: true,
+    },
+    code: `
+      interface Config { req: string; opt?: string; }
+      export function check(cfg: Config, list: string[], dict: Record<string, number>) {
+        const a = cfg.req?.trim();
+        const b = cfg.opt?.trim();
+        const c = cfg.opt !== undefined ? cfg.opt : '';
+        const d = cfg.opt !== null ? cfg.opt : '';
+        const e = list[0]?.toUpperCase();
+        const f = dict['k']?.toFixed();
+        return [a, b, c, d, e, f];
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'strict-boolean-expressions with strictNullChecks disabled',
+    plugin: typedPlugin,
+    rule: 'strict-boolean-expressions',
+    compilerOptions: {
+      strictNullChecks: false,
+    },
+    options: [
+      {
+        allowString: false,
+        allowNumber: false,
+        allowNullableObject: false,
+        allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing: true,
+      },
+    ],
+    code: `
+      declare const str: string;
+      declare const num: number;
+      declare const flag: boolean;
+      if (str) {}
+      if (num) {}
+      if (flag) {}
+    `,
+    reports: 2,
+  },
+  {
+    name: 'prefer-optional-chain on nested nullable properties and methods',
+    plugin: typedPlugin,
+    rule: 'prefer-optional-chain',
+    code: `
+      interface Node { next?: { label: string; format?: () => string } }
+      export function inspect(node: Node | null | undefined) {
+        const a = node && node.next && node.next.label;
+        const b = node != null && node.next != null && node.next.format ? node.next.format() : undefined;
+        return [a, b];
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'prefer-readonly distinguishes mutated vs unmutated private members',
+    plugin: typedPlugin,
+    rule: 'prefer-readonly',
+    code: `
+      export class Counter {
+        private neverMutated = 1;
+        private mutated = 0;
+        constructor() { this.neverMutated = 2; }
+        inc() { this.mutated += this.neverMutated; }
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: 'related-getter-setter-pairs checks class and interface accessor assignability',
+    plugin: typedPlugin,
+    rule: 'related-getter-setter-pairs',
+    code: `
+      export interface Good { get value(): string; set value(v: string | number); }
+      export interface Bad { get value(): string; set value(v: number); }
+      export class Impl {
+        get count(): number { return 1; }
+        set count(_v: boolean) {}
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-unsafe-call flags calling or constructing any values',
+    plugin: typedPlugin,
+    rule: 'no-unsafe-call',
+    code: `
+      declare const anyVal: any;
+      declare const fn: () => void;
+      anyVal();
+      new anyVal();
+      fn();
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-unsafe-member-access distinguishes any property chains from typed properties',
+    plugin: typedPlugin,
+    rule: 'no-unsafe-member-access',
+    code: `
+      declare const anyVal: any;
+      declare const typed: { prop: { leaf: number } };
+      export const bad = anyVal.prop;
+      export const good = typed.prop.leaf;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-unsafe-enum-comparison checks enum vs literal and cross-enum comparisons',
+    plugin: typedPlugin,
+    rule: 'no-unsafe-enum-comparison',
+    code: `
+      enum A { One = 1, Two = 2 }
+      enum B { One = 1 }
+      declare const a: A;
+      declare const n: number;
+      export const ok = a === A.One;
+      export const badNum = a === n;
+      export const badCross = a === (B.One as unknown as B);
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-deprecated under NodeNext with mts and cts modules',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    extension: 'mts',
+    compilerOptions: {
+      module: 'NodeNext',
+      moduleResolution: 'NodeNext',
+    },
+    dependencies: {
+      'helper.cts': [
+        '/** @deprecated Use v2 */',
+        'function legacy() { return 1; }',
+        'export = legacy;',
+      ].join('\n'),
+      'esm.mts': [
+        '/** @deprecated */',
+        'export function oldEsm() { return 2; }',
+        'export function freshEsm() { return 3; }',
+      ].join('\n'),
+    },
+    include: ['**/*.mts', '**/*.cts'],
+    code: `
+      import legacy from './helper.cjs';
+      import { oldEsm, freshEsm } from './esm.mjs';
+      export const out = [legacy(), oldEsm(), freshEsm()];
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-floating-promises under NodeNext in uppercase NODE_MODULES directory',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    fileName: 'NODE_MODULES/input.ts',
+    compilerOptions: {
+      module: 'NodeNext',
+      moduleResolution: 'NodeNext',
+    },
+    include: ['NODE_MODULES/input.ts'],
+    exclude: [],
+    dependencies: {
+      'package.json': JSON.stringify({ type: 'module' }),
+    },
+    code: `
+      export async function task() { return 1; }
+      task();
+      void task();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-array-prototype-flat distinguishes arrays from custom objects',
+    plugin: esxPlugin,
+    rule: 'no-array-prototype-flat',
+    options: [{ aggressive: false }],
+    code: `
+      declare const nested: number[][];
+      declare const custom: { flat(): number[] };
+      nested.flat();
+      custom.flat();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-array-prototype-tosorted distinguishes arrays from custom objects',
+    plugin: esxPlugin,
+    rule: 'no-array-prototype-tosorted',
+    options: [{ aggressive: false }],
+    compilerOptions: {
+      target: 'ES2023',
+    },
+    code: `
+      declare const list: number[];
+      declare const custom: { toSorted(): number[] };
+      list.toSorted();
+      custom.toSorted();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-string-prototype-at distinguishes strings from custom objects',
+    plugin: esxPlugin,
+    rule: 'no-string-prototype-at',
+    options: [{ aggressive: false }],
+    code: `
+      declare const text: string;
+      declare const custom: { at(index: number): string };
+      text.at(0);
+      custom.at(0);
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-promise-any distinguishes Promise.any from custom objects',
+    plugin: esxPlugin,
+    rule: 'no-promise-any',
+    code: `
+      declare const custom: { any<T>(items: T[]): T };
+      void Promise.any([Promise.resolve(1)]);
+      custom.any([1]);
+    `,
+    reports: 1,
+  },
+  {
+    name: 'eslint-plugin-es-x no-object-hasown distinguishes Object.hasOwn from custom objects',
+    plugin: esxPlugin,
+    rule: 'no-object-hasown',
+    code: `
+      declare const custom: { hasOwn(obj: object, key: string): boolean };
+      Object.hasOwn({}, 'a');
+      custom.hasOwn({}, 'a');
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-misleading-array-reverse distinguishes mutating array calls from copies and custom classes',
+    plugin: sonarPlugin,
+    rule: 'no-misleading-array-reverse',
+    code: `
+      declare const items: number[];
+      declare const custom: { reverse(): number[] };
+      const bad = items.reverse();
+      const good = [...items].reverse();
+      const customRes = custom.reverse();
+      export { bad, good, customRes };
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-redundant-optional flags optional properties with explicit undefined',
+    plugin: sonarPlugin,
+    rule: 'no-redundant-optional',
+    code: `
+      export interface Shape { a?: string | undefined; b?: string; }
+      export function run(x?: number | undefined, y?: number) { return [x, y]; }
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-useless-intersection flags redundant never intersections',
+    plugin: sonarPlugin,
+    rule: 'no-useless-intersection',
+    code: `
+      export type BadNever = string & never;
+      export type BadDup = number & number;
+      export type GoodBrand = string & { readonly __brand: unique symbol };
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS no-in-misuse flags in operator on arrays vs plain objects',
+    plugin: sonarPlugin,
+    rule: 'no-in-misuse',
+    code: `
+      declare const arr: string[];
+      declare const obj: Record<string, number>;
+      export const bad = 'a' in arr;
+      export const good = 'a' in obj;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'SonarJS void-use flags void operator on non-void vs void expressions',
+    plugin: sonarPlugin,
+    rule: 'void-use',
+    code: `
+      export function run(x: number) {
+        void x;
+        return void 0;
+      }
+    `,
+    reports: 1,
+  },
+  // Remaining @typescript-eslint type-aware rules (completing 60/61 coverage;
+  // consistent-return requires ESLint onCodePath* control-flow hooks which
+  // are not implemented in the JS plugin runtime).
+  {
+    name: 'naming-convention enforces type-filtered boolean prefixes and symbol kinds',
+    plugin: typedPlugin,
+    rule: 'naming-convention',
+    options: [
+      {
+        selector: 'variable',
+        types: ['boolean'],
+        format: ['PascalCase'],
+        prefix: ['is', 'has'],
+      },
+      {
+        selector: 'interface',
+        format: ['PascalCase'],
+      },
+      {
+        selector: 'enumMember',
+        format: ['UPPER_CASE'],
+      },
+    ],
+    code: `
+      export const isReady = true;
+      export const enabled = false;
+      export const count = 1;
+      export interface GoodShape { a: number; }
+      export interface bad_shape { a: number; }
+      export enum Kind { GOOD_KEY = 1, badKey = 2 }
+    `,
+    reports: 3,
+  },
+  {
+    name: 'no-array-delete flags deleting elements on arrays and tuples but not records',
+    plugin: typedPlugin,
+    rule: 'no-array-delete',
+    code: `
+      declare const arr: number[];
+      declare const tup: [string, number];
+      declare const rec: Record<number, string>;
+      delete arr[0];
+      delete tup[1];
+      delete rec[0];
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-duplicate-type-constituents flags duplicate union, intersection and optional undefined types',
+    plugin: typedPlugin,
+    rule: 'no-duplicate-type-constituents',
+    code: `
+      type Item = { a: number };
+      export type DupUnion = string | number | string;
+      export type DupInter = Item & Item;
+      export function opt(x?: string | undefined) { return x; }
+      export type Clean = string | number;
+    `,
+    reports: 3,
+  },
+  {
+    name: 'no-mixed-enums flags enums mixing numeric and string members',
+    plugin: typedPlugin,
+    rule: 'no-mixed-enums',
+    code: `
+      export enum Mixed { First = 0, Second = 'two' }
+      export enum Numeric { A = 0, B = 1 }
+      export enum Str { A = 'a', B = 'b' }
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-unnecessary-boolean-literal-compare distinguishes boolean from nullable boolean',
+    plugin: typedPlugin,
+    rule: 'no-unnecessary-boolean-literal-compare',
+    code: `
+      declare const flag: boolean;
+      declare const maybeFlag: boolean | undefined;
+      export const bad1 = flag === true;
+      export const bad2 = flag !== false;
+      export const good = maybeFlag === true;
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-unnecessary-template-expression flags string-only interpolations with autofix',
+    plugin: typedPlugin,
+    rule: 'no-unnecessary-template-expression',
+    code: `
+      declare const text: string;
+      declare const num: number;
+      export const bad = \`\${text}\`;
+      export const good1 = \`\${num}\`;
+      export const good2 = \`prefix-\${text}\`;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-unsafe-unary-minus flags non-numeric operands and allows number and bigint',
+    plugin: typedPlugin,
+    rule: 'no-unsafe-unary-minus',
+    code: `
+      declare const text: string;
+      declare const obj: { a: number };
+      declare const num: number;
+      declare const big: bigint;
+      export const bad1 = -text;
+      export const bad2 = -obj;
+      export const good1 = -num;
+      export const good2 = -big;
+    `,
+    reports: 2,
+  },
+  {
+    name: 'non-nullable-type-assertion-style suggests non-null assertion for nullable assertions',
+    plugin: typedPlugin,
+    rule: 'non-nullable-type-assertion-style',
+    code: `
+      declare const maybeStr: string | undefined;
+      declare const union: string | number;
+      export const bad = maybeStr as string;
+      export const good = union as string;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'prefer-destructuring respects type annotations and object/array property access',
+    plugin: typedPlugin,
+    rule: 'prefer-destructuring',
+    code: `
+      declare const obj: { value: string; count: number };
+      declare const arr: number[];
+      export const value = obj.value;
+      export const first = arr[0];
+      export const { count } = obj;
+    `,
+    reports: 2,
+  },
+  {
+    name: 'prefer-find flags array filter()[0] and ignores custom objects',
+    plugin: typedPlugin,
+    rule: 'prefer-find',
+    code: `
+      declare const nums: number[];
+      declare const custom: { filter(fn: (x: number) => boolean): number[] };
+      export const bad = nums.filter((n) => n > 0)[0];
+      export const good1 = nums.find((n) => n > 0);
+      export const good2 = custom.filter((n) => n > 0)[0];
+    `,
+    reports: 1,
+  },
+  {
+    name: 'prefer-includes flags indexOf comparisons on arrays and strings but not custom objects',
+    plugin: typedPlugin,
+    rule: 'prefer-includes',
+    code: `
+      declare const nums: number[];
+      declare const text: string;
+      declare const custom: { indexOf(v: number): number };
+      export const bad1 = nums.indexOf(1) !== -1;
+      export const bad2 = text.indexOf('a') === -1;
+      export const good = custom.indexOf(1) !== -1;
+    `,
+    reports: 2,
+  },
+  {
+    name: 'prefer-reduce-type-parameter flags asserted initial value on Array.prototype.reduce',
+    plugin: typedPlugin,
+    rule: 'prefer-reduce-type-parameter',
+    code: `
+      declare const nums: number[];
+      export const bad = nums.reduce(
+        (acc, n) => ({ ...acc, [n]: true }),
+        {} as Record<number, boolean>,
+      );
+      export const good = nums.reduce<Record<number, boolean>>(
+        (acc, n) => ({ ...acc, [n]: true }),
+        {},
+      );
+    `,
+    reports: 1,
+  },
+  {
+    name: 'prefer-regexp-exec flags non-global string.match calls and ignores global regexes',
+    plugin: typedPlugin,
+    rule: 'prefer-regexp-exec',
+    code: `
+      declare const text: string;
+      declare const custom: { match(re: RegExp): string[] | null };
+      export const bad = text.match(/foo/);
+      export const goodGlobal = text.match(/foo/g);
+      export const goodCustom = custom.match(/foo/);
+    `,
+    reports: 1,
+  },
+  {
+    name: 'prefer-string-starts-ends-with flags string prefix/suffix checks and ignores arrays',
+    plugin: typedPlugin,
+    rule: 'prefer-string-starts-ends-with',
+    code: `
+      declare const text: string;
+      declare const arr: string[];
+      export const bad1 = text.slice(0, 3) === 'foo';
+      export const bad2 = /^bar/.test(text);
+      export const bad3 = text[0] === 'a';
+      export const goodArr = arr[0] === 'a';
+      export const goodStarts = text.startsWith('foo');
+    `,
+    reports: 3,
+  },
+  {
+    name: 'promise-function-async flags non-async functions returning Promises',
+    plugin: typedPlugin,
+    rule: 'promise-function-async',
+    code: `
+      export function bad() {
+        return Promise.resolve(1);
+      }
+      export async function goodAsync() {
+        return 1;
+      }
+      export function goodSync() {
+        return 1;
+      }
+    `,
+    reports: 1,
+  },
+  // @tanstack/eslint-plugin-query — full 8/8 rule suite (including type-aware rules)
+  {
+    name: '@tanstack/query no-void-query-fn checks sync, async, union, nested Promise and method shorthand queryFn',
+    plugin: tanstackQueryPlugin,
+    rule: 'no-void-query-fn',
+    code: `
+      import { queryOptions, useQuery } from '@tanstack/react-query';
+      declare function ping(): void;
+      declare function pingAsync(): Promise<void>;
+      declare const cond: boolean;
+      export function useExamples() {
+        useQuery({ queryKey: ['sync-void'], queryFn: () => { ping(); } });
+        useQuery({ queryKey: ['async-void'], queryFn: async () => { await pingAsync(); } });
+        useQuery({ queryKey: ['maybe-undef'], queryFn: async () => (cond ? undefined : 42) });
+        useQuery({ queryKey: ['nested-void'], queryFn: () => Promise.resolve(pingAsync()) });
+        useQuery({ queryKey: ['method-void'], async queryFn() { await pingAsync(); } });
+        useQuery({ queryKey: ['ok-val'], queryFn: async () => ({ ok: true }) });
+        return queryOptions({ queryKey: ['ok-opts'], queryFn: () => 123 });
+      }
+    `,
+    reports: 5,
+  },
+  {
+    name: '@tanstack/query no-void-query-fn resolves cross-file imported queryFn signatures',
+    plugin: tanstackQueryPlugin,
+    rule: 'no-void-query-fn',
+    dependencies: {
+      'api.ts': [
+        'export async function fetchVoid(): Promise<void> {}',
+        'export async function fetchMaybe(flag: boolean): Promise<string | undefined> { return flag ? "ok" : undefined; }',
+        'export async function fetchUser(): Promise<{ id: number }> { return { id: 1 }; }',
+      ].join('\n'),
+    },
+    code: `
+      import { useInfiniteQuery, useSuspenseQuery } from '@tanstack/react-query';
+      import { fetchMaybe, fetchUser, fetchVoid } from './api';
+      export function useCrossFile() {
+        useSuspenseQuery({ queryKey: ['v'], queryFn: fetchVoid });
+        useSuspenseQuery({ queryKey: ['m'], queryFn: () => fetchMaybe(true) });
+        useSuspenseQuery({ queryKey: ['u'], queryFn: fetchUser });
+        useInfiniteQuery({
+          queryKey: ['inf'],
+          queryFn: () => fetchVoid(),
+          initialPageParam: 0,
+          getNextPageParam: () => undefined,
+        });
+      }
+    `,
+    reports: 3,
+  },
+  {
+    name: '@tanstack/query no-rest-destructuring flags direct hooks and useQueries array patterns',
+    plugin: tanstackQueryPlugin,
+    rule: 'no-rest-destructuring',
+    code: `
+      import { useInfiniteQuery, useQueries, useQuery, useSuspenseQuery } from '@tanstack/react-query';
+      export function useDirect() {
+        const { data: d1, ...rest1 } = useQuery({ queryKey: ['a'], queryFn: async () => 1 });
+        const { data: d2, ...rest2 } = useSuspenseQuery({ queryKey: ['b'], queryFn: async () => 2 });
+        const { data: d3, ...rest3 } = useInfiniteQuery({
+          queryKey: ['c'],
+          queryFn: async () => 3,
+          initialPageParam: 0,
+          getNextPageParam: () => undefined,
+        });
+        const [{ data: d4, ...rest4 }] = useQueries({
+          queries: [{ queryKey: ['d'], queryFn: async () => 4 }],
+        });
+        const { data: okData, isPending } = useQuery({ queryKey: ['ok'], queryFn: async () => 5 });
+        return [d1, rest1, d2, rest2, d3, rest3, d4, rest4, okData, isPending];
+      }
+    `,
+    reports: 4,
+  },
+  {
+    name: '@tanstack/query no-rest-destructuring detects custom wrapper hooks and reassigned query variables via type checker',
+    plugin: tanstackQueryPlugin,
+    rule: 'no-rest-destructuring',
+    dependencies: {
+      'hooks.ts': [
+        "import { useInfiniteQuery, useQuery, useSuspenseQuery } from '@tanstack/react-query';",
+        "export function useUserQuery() { return useQuery({ queryKey: ['user'], queryFn: async () => ({ id: 1 }) }); }",
+        "export function useSuspenseUser() { return useSuspenseQuery({ queryKey: ['su'], queryFn: async () => ({ id: 1 }) }); }",
+        "export function usePagedQuery() { return useInfiniteQuery({ queryKey: ['p'], queryFn: async () => 1, initialPageParam: 0, getNextPageParam: () => undefined }); }",
+        'export function useLocalState() { return { data: 1, loading: false, extra: true }; }',
+      ].join('\n'),
+    },
+    code: `
+      import { useLocalState, usePagedQuery, useSuspenseUser, useUserQuery } from './hooks';
+      export function useWrapped() {
+        const { data: u, ...restUser } = useUserQuery();
+        const { data: s, ...restSuspense } = useSuspenseUser();
+        const { data: p, ...restPaged } = usePagedQuery();
+        const query = useUserQuery();
+        const { data: qd, ...restVar } = query;
+        const { data: localData, ...restLocal } = useLocalState();
+        return [u, restUser, s, restSuspense, p, restPaged, qd, restVar, localData, restLocal];
+      }
+    `,
+    reports: 4,
+  },
+  {
+    name: '@tanstack/query exhaustive-deps checks missing keys, nested paths and queryOptions',
+    plugin: tanstackQueryPlugin,
+    rule: 'exhaustive-deps',
+    code: `
+      import { queryOptions, useQuery } from '@tanstack/react-query';
+      declare function fetchItem(id: string, filter: { page: number }): Promise<string>;
+      export function useItems(id: string, filter: { page: number }) {
+        useQuery({
+          queryKey: ['items'],
+          queryFn: () => fetchItem(id, filter),
+        });
+        useQuery({
+          queryKey: ['items', id, filter],
+          queryFn: () => fetchItem(id, filter),
+        });
+        return queryOptions({
+          queryKey: ['opt', id],
+          queryFn: () => fetchItem(id, filter),
+        });
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: '@tanstack/query exhaustive-deps honors allowlist variables and type annotations',
+    plugin: tanstackQueryPlugin,
+    rule: 'exhaustive-deps',
+    options: [
+      {
+        allowlist: {
+          variables: ['apiClient'],
+          types: ['StableService'],
+        },
+      },
+    ],
+    code: `
+      import { useQuery } from '@tanstack/react-query';
+      interface StableService { get(id: string): Promise<string>; }
+      interface ApiClient { fetch(id: string): Promise<string>; }
+      export function useAllowed(apiClient: ApiClient, service: StableService, id: string, missing: number) {
+        useQuery({
+          queryKey: ['allowed', id],
+          queryFn: () => Promise.all([apiClient.fetch(id), service.get(id)]),
+        });
+        useQuery({
+          queryKey: ['missing-dep', id],
+          queryFn: () => service.get(id + String(missing)),
+        });
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: '@tanstack/query stable-query-client flags unstable QueryClient creation inside components with autofix',
+    plugin: tanstackQueryPlugin,
+    rule: 'stable-query-client',
+    extension: 'tsx',
+    code: `
+      import { QueryClient } from '@tanstack/react-query';
+      import { useState } from 'react';
+      export const moduleClient = new QueryClient();
+      export function BadComponent() {
+        const queryClient = new QueryClient();
+        return <div>{String(Boolean(queryClient))}</div>;
+      }
+      export function GoodComponent() {
+        const [queryClient] = useState(() => new QueryClient());
+        return <div>{String(Boolean(queryClient))}</div>;
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: '@tanstack/query no-unstable-deps flags hooks depending on full useQuery and useMutation results',
+    plugin: tanstackQueryPlugin,
+    rule: 'no-unstable-deps',
+    code: `
+      import { useMutation, useQuery } from '@tanstack/react-query';
+      import { useCallback, useEffect } from 'react';
+      export function useEffects() {
+        const query = useQuery({ queryKey: ['k'], queryFn: async () => 1 });
+        const mutation = useMutation({ mutationFn: async (n: number) => n });
+        useEffect(() => {
+          void query.data;
+        }, [query]);
+        const trigger = useCallback(() => {
+          mutation.mutate(1);
+        }, [mutation]);
+        useEffect(() => {
+          void query.data;
+        }, [query.data]);
+        return trigger;
+      }
+    `,
+    reports: 2,
+  },
+  {
+    name: '@tanstack/query infinite-query-property-order enforces property order with autofix',
+    plugin: tanstackQueryPlugin,
+    rule: 'infinite-query-property-order',
+    code: `
+      import { infiniteQueryOptions, useInfiniteQuery } from '@tanstack/react-query';
+      export function usePaged() {
+        useInfiniteQuery({
+          queryKey: ['bad'],
+          getNextPageParam: () => undefined,
+          queryFn: async () => 1,
+          initialPageParam: 0,
+        });
+        return infiniteQueryOptions({
+          queryKey: ['good'],
+          queryFn: async () => 1,
+          initialPageParam: 0,
+          getNextPageParam: () => undefined,
+        });
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: '@tanstack/query mutation-property-order enforces callback order with autofix',
+    plugin: tanstackQueryPlugin,
+    rule: 'mutation-property-order',
+    code: `
+      import { useMutation } from '@tanstack/react-query';
+      export function useMut() {
+        useMutation({
+          mutationFn: async (v: number) => v,
+          onSettled: () => {},
+          onMutate: () => ({ prev: 1 }),
+          onError: (_e, _v, ctx) => ctx,
+        });
+        useMutation({
+          mutationFn: async (v: number) => v,
+          onMutate: () => ({ prev: 1 }),
+          onError: (_e, _v, ctx) => ctx,
+          onSettled: () => {},
+        });
+      }
+    `,
+    reports: 1,
+  },
+  {
+    name: '@tanstack/query prefer-query-options flags inline options on hooks and QueryClient methods vs queryOptions',
+    plugin: tanstackQueryPlugin,
+    rule: 'prefer-query-options',
+    code: `
+      import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query';
+      const userOpts = queryOptions({ queryKey: ['user'], queryFn: async () => 1 });
+      export function usePrefer() {
+        const qc = useQueryClient();
+        useQuery({ queryKey: ['inline'], queryFn: async () => 1 });
+        void qc.fetchQuery({ queryKey: ['inline-fetch'], queryFn: async () => 2 });
+        return useQuery(userOpts);
+      }
+    `,
+    reports: 2,
+  },
 ];
 
 function normMessages(messages: any[]) {
@@ -672,11 +1874,15 @@ describe('original npm typed rules over Go type services', () => {
         resolve(root, 'packages/rslint-test-tools/.type-services-'),
       );
       const extension = c.extension ?? 'ts';
-      const file = resolve(directory, `input.${extension}`),
+      const file = resolve(directory, c.fileName ?? `input.${extension}`),
         config = resolve(directory, 'tsconfig.json');
+      mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, c.code);
-      for (const [name, text] of Object.entries(c.dependencies ?? {}))
-        writeFileSync(resolve(directory, name), text);
+      for (const [name, text] of Object.entries(c.dependencies ?? {})) {
+        const depPath = resolve(directory, name);
+        mkdirSync(dirname(depPath), { recursive: true });
+        writeFileSync(depPath, text);
+      }
       writeFileSync(
         config,
         JSON.stringify({
@@ -684,20 +1890,26 @@ describe('original npm typed rules over Go type services', () => {
             allowJs:
               extension === 'js' ||
               extension === 'jsx' ||
-              Object.keys(c.dependencies ?? {}).some((f) => f.endsWith('.js')),
+              Object.keys(c.dependencies ?? {}).some(
+                (f) =>
+                  f.endsWith('.js') || f.endsWith('.cjs') || f.endsWith('.mjs'),
+              ),
             checkJs: extension === 'js' || extension === 'jsx',
-            ...((extension === 'tsx' || extension === 'jsx') && {
-              jsx: 'react',
-              jsxFactory: 'h',
-              jsxFragmentFactory: 'F',
-            }),
+            ...((extension === 'tsx' || extension === 'jsx') &&
+              !c.compilerOptions?.jsx && {
+                jsx: 'react',
+                jsxFactory: 'h',
+                jsxFragmentFactory: 'F',
+              }),
             strict: true,
             target: 'ES2022',
             module: 'ESNext',
             moduleResolution: 'Bundler',
             skipLibCheck: true,
+            ...c.compilerOptions,
           },
-          include: [`*.${extension}`],
+          include: c.include ?? [`**/*.${extension}`],
+          ...(c.exclude !== undefined && { exclude: c.exclude }),
         }),
       );
       try {
@@ -763,6 +1975,7 @@ describe('original npm typed rules over Go type services', () => {
           client.close();
         }
       } finally {
+        tsParser.clearCaches();
         await cleanupTempDir(directory);
       }
     });
@@ -882,6 +2095,145 @@ test('type and declaration identity survive closing one file', async () => {
       expect(() => firstType.flags).toThrow('closed');
     } finally {
       owner.close();
+    }
+  } finally {
+    try {
+      await host.close();
+    } finally {
+      await cleanupTempDir(directory);
+    }
+  }
+});
+
+test('multi-rule multi-file resilience: off-contract plugin rule does not disrupt healthy typed rules', async () => {
+  const directory = mkdtempSync(
+    resolve(root, 'packages/rslint-test-tools/.type-services-'),
+  );
+  const config = resolve(directory, 'tsconfig.json');
+  const fileA = resolve(directory, 'a.ts');
+  const fileB = resolve(directory, 'b.ts');
+  const codeA = `
+interface IPlain { a: number; }
+declare const plain: IPlain;
+declare const text: string;
+if (text) {}
+export { plain };
+`;
+  const codeB = `
+import { plain } from './a';
+declare const count: number;
+if (count) {}
+export const used = plain.a;
+`;
+  writeFileSync(fileA, codeA);
+  writeFileSync(fileB, codeB);
+  writeFileSync(
+    config,
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        target: 'ES2022',
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        skipLibCheck: true,
+      },
+      include: ['**/*.ts'],
+    }),
+  );
+
+  // Mimics #2708 (calling getTypeArguments on non-reference types) alongside
+  // caught off-contract throwing calls on the same shared Go Session.
+  const offContractRule = {
+    create(context: any) {
+      const services = context.sourceCode.parserServices;
+      const checker = services.program.getTypeChecker() as ts.TypeChecker;
+      return {
+        Identifier(node: ESTreeNode) {
+          const tsNode = services.esTreeNodeToTSNodeMap.get(node);
+          if (!tsNode) return;
+          const type = checker.getTypeAtLocation(tsNode);
+          checker.getTypeArguments(type as ts.TypeReference);
+          const sym = checker.getSymbolAtLocation(tsNode);
+          if (sym) {
+            try {
+              checker.getAliasedSymbol(sym);
+            } catch {
+              // Catchable non-alias error must not poison the shared session.
+            }
+          }
+          try {
+            checker.getTypeFromTypeNode(
+              tsNode.getSourceFile() as unknown as ts.TypeNode,
+            );
+          } catch {
+            // Catchable root-node error must not poison the shared session.
+          }
+        },
+      };
+    },
+  };
+
+  const host = harness.createHost();
+  try {
+    const descriptor = host.request({
+      method: 'init',
+      config,
+    }) as TypeServiceDescriptor;
+    const client = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host.request({ method: 'query', query }), 'base64'),
+      host.source,
+      { maxFactsBytes: 1 << 20 },
+    );
+    try {
+      const rules = new Map<string, any>([
+        ['custom/off-contract', offContractRule],
+        [
+          '@typescript-eslint/strict-boolean-expressions',
+          typedPlugin.rules['strict-boolean-expressions'],
+        ],
+      ]);
+      for (const [file, expectedCount] of [
+        [fileA, 1],
+        [fileB, 1],
+      ] as const) {
+        const encoded = host.request({ method: 'project', file });
+        const projection = {
+          ...encoded,
+          tree: Buffer.from(encoded.tree, 'base64'),
+        };
+        const handle = client.file(projection.binding);
+        try {
+          const res = lintFile(
+            {
+              filePath: file,
+              frame: Buffer.from(encoded.frame, 'base64'),
+              rules: {
+                'custom/off-contract': { options: [] },
+                '@typescript-eslint/strict-boolean-expressions': {
+                  options: [{ allowString: false, allowNumber: false }],
+                },
+              },
+              collectFixes: false,
+              suggestionsMode: 'off',
+            },
+            { rules } as any,
+            handle.parserServicesFactory(projection),
+          );
+          expect(res.parseError).toBeUndefined();
+          expect(res.ruleErrors).toBeUndefined();
+          expect(res.diagnostics).toHaveLength(expectedCount);
+          expect(res.diagnostics[0].ruleName).toBe(
+            '@typescript-eslint/strict-boolean-expressions',
+          );
+        } finally {
+          handle.close();
+        }
+      }
+    } finally {
+      client.close();
     }
   } finally {
     try {

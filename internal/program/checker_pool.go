@@ -319,7 +319,14 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 	wg := core.NewWorkGroup(p.program.SingleThreaded() || checkerCount == 1)
 	for i := range checkerCount {
 		slot := &checkerSlot{}
-		slot.unlock = slot.mu.Unlock
+		slot.unlock = func() {
+			defer slot.mu.Unlock()
+			// A canceled tsgo checker is permanently tainted (subsequent
+			// checkNotCanceled calls panic), so replace it before releasing.
+			if slot.checker != nil && slot.checker.WasCanceled() {
+				slot.checker, _ = checker.NewChecker(p.program, nil)
+			}
+		}
 		slots[i] = slot
 		wg.Queue(func() {
 			// Ignore checker.NewChecker's returned internal mutex: EmitResolver

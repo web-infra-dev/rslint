@@ -38,9 +38,11 @@ func (s *Session) QuerySlots(ctx context.Context, reqs []SlotQuery) (out []SlotR
 			}
 		}
 	}
+	// Only panics inside checkSlots (while holding checkMu) may corrupt the
+	// checker and poison the session. Outer/per-slot panics recover without
+	// poisoning s.checker.
 	defer func() {
 		if value := recover(); value != nil {
-			s.poisoned.Store(true)
 			failAllUnset(fmt.Errorf("type service: %v", value))
 		}
 	}()
@@ -58,12 +60,6 @@ func (s *Session) QuerySlots(ctx context.Context, reqs []SlotQuery) (out []SlotR
 
 	s.lifeMu.RLock()
 	defer s.lifeMu.RUnlock()
-	defer func() {
-		if value := recover(); value != nil {
-			s.poisoned.Store(true)
-			panic(value)
-		}
-	}()
 	if s.poisoned.Load() {
 		failAllUnset(ErrPoisoned)
 		return out
@@ -86,56 +82,66 @@ func (s *Session) QuerySlots(ctx context.Context, reqs []SlotQuery) (out []SlotR
 	needChecker := false
 
 	for i, req := range reqs {
-		if req.IsCancelled != nil && req.IsCancelled() {
-			out[i].Err = context.Canceled
-			continue
-		}
-		q := req.Query
-		if q.Generation != s.generation {
-			out[i].Err = errors.New("stale or foreign type service handle")
-			continue
-		}
-		if q.Request == nil {
-			out[i].Err = errors.New("missing type service request")
-			continue
-		}
-		if _, isProgram := q.Request.(*ProgramRequest); isProgram {
-			out[i].Err = errors.New("program queries are not supported on binary RPC")
-			continue
-		}
-		if nr, ok := q.Request.(*NodeRequest); ok && nr.Op == "suggestionDiagnostics" {
-			out[i].Err = errors.New("suggestionDiagnostics is not supported on binary RPC")
-			continue
-		}
-		if ref := requestNode(q.Request); ref != nil {
-			var f *ast.SourceFile
-			if req.FileIdx != BinaryInlineFileSentinel {
-				if uint64(req.FileIdx) >= uint64(len(s.sourceFiles)) {
-					out[i].Err = errors.New("invalid type service file index")
-					continue
+		slotNeedChecker := false
+		if slotErr := runSlotPhase(func() error {
+			if req.IsCancelled != nil && req.IsCancelled() {
+				return context.Canceled
+			}
+			q := req.Query
+			if q.Generation != s.generation {
+				return errors.New("stale or foreign type service handle")
+			}
+			if q.Request == nil {
+				return errors.New("missing type service request")
+			}
+			if _, isProgram := q.Request.(*ProgramRequest); isProgram {
+				return errors.New("program queries are not supported on binary RPC")
+			}
+			if nr, ok := q.Request.(*NodeRequest); ok && nr.Op == "suggestionDiagnostics" {
+				return errors.New("suggestionDiagnostics is not supported on binary RPC")
+			}
+			if ref := requestNode(q.Request); ref != nil {
+				var f *ast.SourceFile
+				if req.FileIdx != BinaryInlineFileSentinel {
+					if uint64(req.FileIdx) >= uint64(len(s.sourceFiles)) {
+						return errors.New("invalid type service file index")
+					}
+					f = s.sourceFiles[req.FileIdx]
+				} else {
+					f = s.sourceFile(ref.File)
 				}
-				f = s.sourceFiles[req.FileIdx]
-			} else {
-				f = s.sourceFile(ref.File)
+				_, isNodeRec := isNodeRecordRequest(q.Request)
+				if isNodeRec && ref.Token != nil {
+					return errors.New("node record requires an indexed compiler node")
+				}
+				if !isNodeRec && f != nil && p != nil && !p.OwnsSourceFile(f) {
+					return errors.New("semantic queries require a source file in Program")
+				}
+				node, resolveErr := resolveNode(f, *ref)
+				if resolveErr != nil {
+					return resolveErr
+				}
+				natives[i] = node
+				if isNodeRec {
+					results[i] = nodeFacts(f, node)
+					return nil
+				}
 			}
-			node, resolveErr := resolveNode(f, *ref)
-			if resolveErr != nil {
-				out[i].Err = resolveErr
-				continue
+			if tag, id, isRec := directRecordCacheKey(q.Request); isRec {
+				if cached, ok := s.getCachedRecord(tag, id); ok {
+					out[i].Packet = cached.packet
+					return nil
+				}
 			}
-			natives[i] = node
-			if _, isNodeRec := isNodeRecordRequest(q.Request); isNodeRec {
-				results[i] = nodeFacts(f, node)
-				continue
-			}
+			slotNeedChecker = true
+			return nil
+		}); slotErr != nil {
+			out[i].Err = slotErr
+			continue
 		}
-		if tag, id, isRec := directRecordCacheKey(q.Request); isRec {
-			if cached, ok := s.getCachedRecord(tag, id); ok {
-				out[i].Packet = cached.packet
-				continue
-			}
+		if slotNeedChecker {
+			needChecker = true
 		}
-		needChecker = true
 	}
 
 	if needChecker {
@@ -169,62 +175,57 @@ func (s *Session) QuerySlots(ctx context.Context, reqs []SlotQuery) (out []SlotR
 			out[i].Err = err
 			continue
 		}
-		if req.IsCancelled != nil && req.IsCancelled() {
-			out[i].Err = context.Canceled
-			continue
-		}
-		if p != nil {
-			materializeReferences(p, results[i])
-			for j := range records[i] {
-				if records[i][j].packet == nil {
-					materializeReferences(p, records[i][j].Fact)
+		if slotErr := runSlotPhase(func() error {
+			if req.IsCancelled != nil && req.IsCancelled() {
+				return context.Canceled
+			}
+			if p != nil {
+				materializeReferences(p, results[i])
+				for j := range records[i] {
+					if records[i][j].packet == nil {
+						materializeReferences(p, records[i][j].Fact)
+					}
 				}
 			}
-		}
-		var encErr error
-		for j := range records[i] {
-			if records[i][j].packet != nil {
-				continue
+			for j := range records[i] {
+				if records[i][j].packet != nil {
+					continue
+				}
+				encoded, err := EncodePacket(records[i][j].Fact)
+				if err != nil {
+					return err
+				}
+				if records[i][j].cacheable {
+					s.putCachedRecord(recordTag(records[i][j].Op), records[i][j].ID, encoded, recordSubSymbols(records[i][j].Fact))
+				} else {
+					markPacketNonCacheable(encoded)
+				}
+				records[i][j].packet = encoded
 			}
-			encoded, err := EncodePacket(records[i][j].Fact)
+			packet, err := EncodeReply(results[i], records[i])
 			if err != nil {
-				encErr = err
-				break
+				return err
 			}
-			if records[i][j].cacheable {
-				s.putCachedRecord(recordTag(records[i][j].Op), records[i][j].ID, encoded, recordSubSymbols(records[i][j].Fact))
-			} else {
-				markPacketNonCacheable(encoded)
+			if tag, id, isRec := directRecordCacheKey(req.Query.Request); isRec && len(records[i]) == 0 {
+				if topCacheable[i] {
+					s.putCachedRecord(tag, id, packet, recordSubSymbols(results[i]))
+				} else {
+					markPacketNonCacheable(packet)
+				}
 			}
-			records[i][j].packet = encoded
-		}
-		if encErr != nil {
-			out[i].Err = encErr
-			continue
-		}
-		packet, err := EncodeReply(results[i], records[i])
-		if err != nil {
-			out[i].Err = err
-			continue
-		}
-		if tag, id, isRec := directRecordCacheKey(req.Query.Request); isRec && len(records[i]) == 0 {
-			if topCacheable[i] {
-				s.putCachedRecord(tag, id, packet, recordSubSymbols(results[i]))
-			} else {
-				markPacketNonCacheable(packet)
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-		}
-		if err := ctx.Err(); err != nil {
-			out[i].Err = err
-			continue
-		}
-		if req.IsCancelled != nil && req.IsCancelled() {
-			out[i].Err = context.Canceled
-			continue
-		}
-		out[i].Packet = packet
-		if len(pendingSent[i]) > 0 && req.Slot >= 0 && req.Slot < maxSentMaskSlots && req.WorkerEpoch != 0 {
-			commits = append(commits, sentCommit{slot: req.Slot, epoch: req.WorkerEpoch, keys: pendingSent[i]})
+			if req.IsCancelled != nil && req.IsCancelled() {
+				return context.Canceled
+			}
+			out[i].Packet = packet
+			if len(pendingSent[i]) > 0 && req.Slot >= 0 && req.Slot < maxSentMaskSlots && req.WorkerEpoch != 0 {
+				commits = append(commits, sentCommit{slot: req.Slot, epoch: req.WorkerEpoch, keys: pendingSent[i]})
+			}
+			return nil
+		}); slotErr != nil {
+			out[i].Err = slotErr
 		}
 	}
 
@@ -252,6 +253,18 @@ func (s *Session) QuerySlots(ctx context.Context, reqs []SlotQuery) (out []SlotR
 	}
 
 	return out
+}
+
+// runSlotPhase executes per-slot pre/post-check work with isolated panic
+// recovery so an unexpected panic outside checkMu fails only that slot without
+// affecting sibling slots or poisoning the checker.
+func runSlotPhase(fn func() error) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			err = fmt.Errorf("type service: %v", value)
+		}
+	}()
+	return fn()
 }
 
 func (s *Session) prepareSlotSentBit(slot int, workerEpoch uint32) uint64 {
@@ -321,13 +334,16 @@ func (s *Session) checkSlots(
 	if c == nil {
 		return errors.New("program cannot provide type services")
 	}
+	if c.WasCanceled() {
+		return fmt.Errorf("%w: type service checker was canceled", ErrClosed)
+	}
 	if s.checker == nil {
 		s.checker = c
 		s.types = make(map[uint32]*checker.Type)
 		s.symbols = make(map[uint32]*ast.Symbol)
 		s.signatures = make(map[uint32]*checker.Signature)
 	} else if c != s.checker {
-		return errors.New("type service checker identity changed")
+		return fmt.Errorf("%w: type service checker identity changed", ErrClosed)
 	}
 
 	for i, req := range reqs {
@@ -348,6 +364,9 @@ func (s *Session) checkSlots(
 		slotBit := s.prepareSlotSentBit(req.Slot, req.WorkerEpoch)
 
 		res, err := s.execute(ctx, c, req.Query.Request, natives[i])
+		if c.WasCanceled() {
+			return fmt.Errorf("%w: type service checker was canceled", ErrClosed)
+		}
 		if err != nil {
 			out[i].Err = err
 			continue

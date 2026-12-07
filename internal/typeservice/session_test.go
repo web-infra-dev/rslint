@@ -16,6 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
@@ -1211,5 +1212,937 @@ func TestSetOnSyntaxParseConcurrentWithClose(t *testing.T) {
 			session.Close()
 		}()
 		wg.Wait()
+	}
+}
+
+func buildTestProgramWithOptions(t *testing.T, opts *core.CompilerOptions, files map[string]string, roots []string) (*program.Program, *compiler.Program, string) {
+	t.Helper()
+	const root = "/type-service-test"
+	overlay := make(map[string]string, len(files))
+	for name, content := range files {
+		overlay[tspath.ResolvePath(root, name)] = content
+	}
+	resolvedRoots := make([]string, len(roots))
+	for i, name := range roots {
+		resolvedRoots[i] = tspath.ResolvePath(root, name)
+	}
+	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+	raw, err := utils.CreateProgramFromOptions(
+		false,
+		opts,
+		resolvedRoots,
+		utils.CreateCompilerHost(root, fs),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return program.NewFromCompiler(raw), raw, root
+}
+
+func findFirstNodeIndex(t *testing.T, sf *ast.SourceFile, match func(*ast.Node) bool) uint32 {
+	t.Helper()
+	table := encoder.GetNodeIndexTable(sf)
+	for i, n := range table.Nodes {
+		if n != nil && match(n) {
+			return uint32(i)
+		}
+	}
+	t.Fatalf("matching node not found in %s", sf.FileName())
+	return 0
+}
+
+func decodeHandlePacket(t *testing.T, pkt []byte) uint32 {
+	t.Helper()
+	if len(pkt) >= 12 && string(pkt[:4]) == "RTB1" {
+		primaryLen := readU32(pkt, 4)
+		numRecords := readU32(pkt, 8)
+		primaryStart := 12 + numRecords*16
+		pkt = pkt[primaryStart : primaryStart+primaryLen]
+	}
+	if len(pkt) < 12 || string(pkt[:4]) != "RTS5" {
+		t.Fatalf("unexpected packet header %q (len=%d)", pkt[:min(4, len(pkt))], len(pkt))
+	}
+	return readU32(pkt, 8)
+}
+
+func decodeHandlesPacket(t *testing.T, pkt []byte) []uint32 {
+	t.Helper()
+	if len(pkt) >= 12 && string(pkt[:4]) == "RTB1" {
+		primaryLen := readU32(pkt, 4)
+		numRecords := readU32(pkt, 8)
+		primaryStart := 12 + numRecords*16
+		pkt = pkt[primaryStart : primaryStart+primaryLen]
+	}
+	if len(pkt) < 12 || string(pkt[:4]) != "RTS5" {
+		t.Fatalf("unexpected packet header %q (len=%d)", pkt[:min(4, len(pkt))], len(pkt))
+	}
+	offset := readU32(pkt, 8)
+	if offset == 0 || int(offset+4) > len(pkt) {
+		return nil
+	}
+	count := readU32(pkt, offset)
+	out := make([]uint32, count)
+	for i := range count {
+		out[i] = readU32(pkt, offset+4+i*4)
+	}
+	return out
+}
+
+func decodeBoolPacket(t *testing.T, pkt []byte) bool {
+	t.Helper()
+	if len(pkt) < 12 || string(pkt[:4]) != "RTS5" {
+		t.Fatalf("unexpected bool packet header")
+	}
+	return readU32(pkt, 8) != 0
+}
+
+func TestOffContractQueriesDoNotPanicOrPoisonSession(t *testing.T) {
+	source := `
+interface IPlain { a: number; b?: string; }
+interface IBase { base: boolean; }
+interface ISub extends IBase { sub: number; }
+interface IGen<T> { value: T; }
+declare const plainVal: IPlain;
+declare const subVal: ISub;
+declare const genVal: IGen<number>;
+declare const tupVal: [number, string];
+declare const emptyTupVal: [];
+export const emptyTupLit: [] = [];
+declare const unionVal: string | number;
+declare const zeroBig: 0n;
+declare const zeroNum: 0;
+
+const enum ConstEnum { Answer = 42 }
+const enumRef = ConstEnum.Answer;
+
+class ParamPropClass {
+  constructor(public prop: number) {}
+}
+
+function overload<T>(a: number): T;
+function overload<T>(a: string, b: number): T;
+function overload(a: any, b?: any) { return a; }
+const callResult = overload(true as boolean);
+
+const a = 1;
+export const shorthandObj = { a };
+
+namespace OnlyConstEnum {
+  export const enum E { A = 1 }
+}
+
+function dec(target: any, ctx?: any): any { return target; }
+@dec
+class Decorated {}
+
+class BoundThisClass {
+  /** @type {(x: number) => typeof this} */
+  method() {}
+}
+
+/** @typedef {number} Ns.Leaf */
+/**
+ * @callback Cb
+ * @param {number} x
+ * @returns {string}
+ */
+/** @template T */
+export function withTemplate<T>(x: T) { return x; }
+/** @type {function(number): string} */
+export const jsdocSigVar = 1;
+/** @type {() => { [K in "a"]: number }} */
+export const jsdocZeroParamFn = 1;
+/** @type {(x = 1) => void} */
+export const jsdocOptParam = 1;
+/** @type {{ [K in "a"]: number }} */
+export const jsdocMapped = 1;
+/** @type {<T>(x: T extends string ? 1 : 2) => void} */
+export const jsdocCondInGeneric = 1;
+/** @type {{ m(x: number): typeof this }} */
+export const jsdocMethodTypeofThis = 1;
+/** @type {(x = function(p: number) { return this.foo; }) => void} */
+export const jsdocDefaultFnThis = 1;
+/** @type {(x = class Inner { m() { return a; } }) => void} */
+export const jsdocDefaultClass = 1;
+/** @type {(x: { [K in "a"]: number } = { a: 1 }) => void} */
+export const jsdocDefaultMappedCtx = 1;
+/** @type {{ set x(v: number) }} */
+export const jsdocSetter = 1;
+/** @import { foo as bar } from "./missing" */
+export const afterImport = 1;
+
+const deferred = import.defer("./missing");
+switch (a) {
+  default:
+    break;
+}
+let mul = 2;
+mul *= 3;
+declare global {
+  namespace JSX {
+    interface ElementChildrenAttribute {
+      children: {};
+    }
+  }
+}
+declare function Box<T>(props: T): T;
+const jsxOpen = <div>child</div>;
+const jsxComp = <Box>child</Box>;
+const jsxNs = <svg:path d="M0 0" />;
+`
+	p, _, root := buildTestProgramWithOptions(t, &core.CompilerOptions{
+		NoLib:  core.TSTrue,
+		Strict: core.TSTrue,
+		Module: core.ModuleKindESNext,
+		Jsx:    core.JsxEmitReact,
+	}, map[string]string{
+		"input.tsx": source,
+	}, []string{"input.tsx"})
+	fileName := tspath.ResolvePath(root, "input.tsx")
+	sf := p.GetSourceFile(fileName)
+	session, err := New(t.Context(), p, []*ast.SourceFile{sf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := Scope{Generation: desc.Generation}
+
+	mustQuery := func(req Request) []byte {
+		t.Helper()
+		pkt, err := session.Query(t.Context(), Query{Scope: scope, Request: req})
+		if err != nil {
+			t.Fatalf("unexpected error for %q: %v", req.operation(), err)
+		}
+		return pkt
+	}
+	mustFailNonPoison := func(req Request) {
+		t.Helper()
+		_, err := session.Query(t.Context(), Query{Scope: scope, Request: req})
+		if err == nil {
+			t.Fatalf("expected error for %q, got nil", req.operation())
+		}
+		if errors.Is(err, ErrPoisoned) {
+			t.Fatalf("query %q unexpectedly poisoned session: %v", req.operation(), err)
+		}
+	}
+
+	// #2708: typeArguments & baseTypes assert actual handle counts.
+	plainIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "plainVal"
+	})
+	subIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "subVal"
+	})
+	genIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "genVal"
+	})
+	tupIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "tupVal"
+	})
+	emptyTupIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "emptyTupVal"
+	})
+	emptyTupLitIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindArrayLiteralExpression && n.Parent != nil &&
+			ast.IsVariableDeclaration(n.Parent) && n.Parent.Name() != nil &&
+			ast.IsIdentifier(n.Parent.Name()) && n.Parent.Name().Text() == "emptyTupLit"
+	})
+	unionIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "unionVal"
+	})
+	plainTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: plainIdx}}))
+	subTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: subIdx}}))
+	genTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: genIdx}}))
+	tupTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: tupIdx}}))
+	emptyTupTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: emptyTupIdx}}))
+	emptyTupLitTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: emptyTupLitIdx}}))
+	unionTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: unionIdx}}))
+	strTypeID := decodeHandlePacket(t, mustQuery(&CheckerRequest{Op: "stringType"}))
+
+	for _, id := range []uint32{plainTypeID, unionTypeID, strTypeID} {
+		if args := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "typeArguments", ID: id})); len(args) != 0 {
+			t.Fatalf("expected 0 typeArguments for non-reference type %d, got %v", id, args)
+		}
+		if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: id})); len(bases) != 0 {
+			t.Fatalf("expected 0 baseTypes for type %d, got %v", id, bases)
+		}
+		if fields := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "mappedFields", ID: id})); len(fields) != 0 {
+			t.Fatalf("expected 0 mappedFields for type %d, got %v", id, fields)
+		}
+	}
+	// Instantiated tuple reference baseTypes must return empty; tuple targets return [arrayBase];
+	// ISub baseTypes returns [IBase]; IGen<number> returns [number].
+	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: tupTypeID})); len(bases) != 0 {
+		t.Fatalf("expected 0 baseTypes for instantiated tuple reference, got %v", bases)
+	}
+	tupTargetID := readU32(mustQuery(&TypeRequest{Op: "typeRecord", ID: tupTypeID}), 44)
+	if tupTargetID == 0 || tupTargetID == tupTypeID {
+		t.Fatalf("expected distinct tuple target ID for tupVal, got %d", tupTargetID)
+	}
+	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: tupTargetID})); len(bases) != 1 {
+		t.Fatalf("expected 1 baseType for tuple target, got %v", bases)
+	}
+	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: emptyTupTypeID})); len(bases) != 1 {
+		t.Fatalf("expected 1 baseType for empty tuple target [], got %v", bases)
+	}
+	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: emptyTupLitTypeID})); len(bases) != 1 {
+		t.Fatalf("expected 1 baseType for empty tuple literal initializer [], got %v", bases)
+	}
+	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: subTypeID})); len(bases) != 1 {
+		t.Fatalf("expected 1 baseType for ISub, got %v", bases)
+	}
+	if args := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "typeArguments", ID: genTypeID})); len(args) != 1 {
+		t.Fatalf("expected 1 typeArgument for IGen<number>, got %v", args)
+	}
+
+	// Non-alias symbol on aliasedSymbol / immediateAliasedSymbol -> non-poisoning error.
+	plainSymID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "symbol", Node: NodeRef{File: fileName, Index: plainIdx}}))
+	mustFailNonPoison(&SymbolRequest{Op: "aliasedSymbol", ID: plainSymID})
+	mustFailNonPoison(&SymbolRequest{Op: "immediateAliasedSymbol", ID: plainSymID})
+
+	// Negative index on contextualArgument and parameterType -> non-poisoning error.
+	callIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsCallExpression(n) && ast.IsIdentifier(n.Expression()) && n.Expression().Text() == "overload"
+	})
+	mustFailNonPoison(&ContextualArgumentRequest{Node: NodeRef{File: fileName, Index: callIdx}, Index: -1})
+	overloadFnIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsFunctionDeclaration(n) && n.Name() != nil && n.Name().Text() == "overload"
+	})
+	sigID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "signature", Node: NodeRef{File: fileName, Index: overloadFnIdx}}))
+	mustFailNonPoison(&ParameterTypeRequest{ID: sigID, Position: -1})
+
+	// fromTypeNode on SourceFile and EndOfFileToken -> non-poisoning error.
+	srcRef := NodeRef{File: fileName, Index: 1}
+	mustFailNonPoison(&NodeRequest{Op: "fromTypeNode", Node: srcRef})
+	eofIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool { return n.Kind == ast.KindEndOfFile })
+	mustFailNonPoison(&NodeRequest{Op: "fromTypeNode", Node: NodeRef{File: fileName, Index: eofIdx}})
+
+	// constantValue: KindJsxOpeningElement -> non-poisoning error; SourceFile -> empty literal (kind 0); ConstEnum.Answer -> number literal (kind 2).
+	jsxOpenIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindJsxOpeningElement
+	})
+	mustFailNonPoison(&NodeRequest{Op: "constantValue", Node: NodeRef{File: fileName, Index: jsxOpenIdx}})
+	if emptyLitPkt := mustQuery(&NodeRequest{Op: "constantValue", Node: srcRef}); readU32(emptyLitPkt, 8) != 0 {
+		t.Fatalf("expected empty literal kind 0 for SourceFile, got %d", readU32(emptyLitPkt, 8))
+	}
+	enumRefIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsPropertyAccessExpression(n) && n.Name().Text() == "Answer"
+	})
+	if enumLitPkt := mustQuery(&NodeRequest{Op: "constantValue", Node: NodeRef{File: fileName, Index: enumRefIdx}}); readU32(enumLitPkt, 8) != 2 {
+		t.Fatalf("expected numeric constant literal kind 2 for ConstEnum.Answer, got %d", readU32(enumLitPkt, 8))
+	}
+
+	// parameterPropertySymbols with missing parameter name -> non-poisoning error.
+	paramPropIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsParameterDeclaration(n) && n.Name() != nil && n.Name().Text() == "prop"
+	})
+	mustFailNonPoison(&NamedNodeRequest{Op: "parameterPropertySymbols", Node: NodeRef{File: fileName, Index: paramPropIdx}, Name: "doesNotExist"})
+
+	// ShorthandPropertyAssignment { a } documentation & JSDoc tags must not panic.
+	shorthandIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindShorthandPropertyAssignment
+	})
+	shorthandSymID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "declarationSymbol", Node: NodeRef{File: fileName, Index: shorthandIdx}}))
+	if shorthandSymID == 0 {
+		t.Fatal("expected declarationSymbol handle for ShorthandPropertyAssignment")
+	}
+	mustQuery(&SymbolDocsRequest{Op: "symbolDocumentation", ID: shorthandSymID, WithChecker: true})
+	mustQuery(&SymbolDocsRequest{Op: "symbolJSDocTags", ID: shorthandSymID, WithChecker: true})
+
+	// SymbolFlags must preserve public flags while stripping tsgo-internal bits >= 1<<28 (e.g. ConstEnumOnlyModule).
+	constEnumNsIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsModuleDeclaration(n) && n.Name() != nil && n.Name().Text() == "OnlyConstEnum"
+	})
+	constEnumNsSymID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "declarationSymbol", Node: NodeRef{File: fileName, Index: constEnumNsIdx}}))
+	if constEnumNsSymID == 0 {
+		t.Fatal("expected declarationSymbol handle for OnlyConstEnum namespace")
+	}
+	symRecPkt := mustQuery(&SymbolRequest{Op: "symbolRecord", ID: constEnumNsSymID})
+	if string(symRecPkt[:4]) != "RTS5" {
+		t.Fatalf("unexpected symbolRecord header %q", symRecPkt[:4])
+	}
+	flags := readU32(symRecPkt, 16)
+	if flags&^uint32(publicSymbolFlagsMask) != 0 {
+		t.Fatalf("symbolRecord leaked tsgo-internal SymbolFlags bits: 0x%x", flags)
+	}
+	if flags&uint32(ast.SymbolFlagsValueModule) == 0 {
+		t.Fatalf("expected public SymbolFlagsValueModule bit in symbolRecord flags, got 0x%x", flags)
+	}
+
+	// JSDoc @typedef Ns.Leaf symbolsInScope must not panic on unbound KindModuleDeclaration.
+	jsdocModIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindModuleDeclaration && n.Flags&ast.NodeFlagsJSDoc != 0
+	})
+	mustQuery(&ScopeSymbolsRequest{Node: NodeRef{File: fileName, Index: jsdocModIdx}, Meaning: -1})
+
+	// Unbound JSDoc signatures (including 0-param), optional params, TypeParameter, MappedType,
+	// ConditionalType inside unbound generic, typeof this in JSDoc MethodSignature, default fn this.foo,
+	// default ClassExpression, default mapped contextual type, SetAccessor, @import.
+	jsdocSigIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool { return n.Kind == ast.KindJSDocSignature })
+	mustFailNonPoison(&NodeRequest{Op: "signature", Node: NodeRef{File: fileName, Index: jsdocSigIdx}})
+	jsdocFnTypeIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindFunctionType && n.Flags&ast.NodeFlagsJSDoc != 0 && len(n.Parameters()) > 0
+	})
+	mustFailNonPoison(&NodeRequest{Op: "signature", Node: NodeRef{File: fileName, Index: jsdocFnTypeIdx}})
+	jsdocZeroParamFnIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindFunctionType && n.Flags&ast.NodeFlagsJSDoc != 0 && len(n.Parameters()) == 0
+	})
+	mustFailNonPoison(&NodeRequest{Op: "signature", Node: NodeRef{File: fileName, Index: jsdocZeroParamFnIdx}})
+
+	jsdocParamWithInitIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindParameter && n.Flags&ast.NodeFlagsJSDoc != 0 && n.Initializer() != nil
+	})
+	if decodeBoolPacket(t, mustQuery(&NodeRequest{Op: "isOptionalParameter", Node: NodeRef{File: fileName, Index: jsdocParamWithInitIdx}})) {
+		t.Fatal("expected false for unbound JSDoc optional parameter")
+	}
+	if decodeBoolPacket(t, mustQuery(&NodeRequest{Op: "isOptionalParameter", Node: srcRef})) {
+		t.Fatal("expected false for isOptionalParameter on SourceFile")
+	}
+	optParamIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsParameterDeclaration(n) && n.Flags&ast.NodeFlagsJSDoc == 0 && n.Name() != nil && n.Name().Text() == "b" && n.QuestionToken() != nil
+	})
+	if !decodeBoolPacket(t, mustQuery(&NodeRequest{Op: "isOptionalParameter", Node: NodeRef{File: fileName, Index: optParamIdx}})) {
+		t.Fatal("expected true for real optional parameter b?: any")
+	}
+
+	jsdocTPIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindTypeParameter && n.Flags&ast.NodeFlagsJSDoc != 0
+	})
+	if id := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: jsdocTPIdx}})); id == 0 {
+		t.Fatal("expected errorType handle for unbound JSDoc TypeParameter")
+	}
+
+	jsdocMappedIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindMappedType && n.Flags&ast.NodeFlagsJSDoc != 0
+	})
+	mappedTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "fromTypeNode", Node: NodeRef{File: fileName, Index: jsdocMappedIdx}}))
+	if mappedTypeID == 0 {
+		t.Fatal("expected non-zero errorType handle for unbound JSDoc MappedType")
+	}
+	mustQuery(&PrintRequest{Op: "typeString", ID: mappedTypeID})
+
+	// ConditionalType inside unbound JSDoc generic FunctionType must not pollute declaredTypeLinks[nil].
+	jsdocCondIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindConditionalType && n.Flags&ast.NodeFlagsJSDoc != 0
+	})
+	condTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "fromTypeNode", Node: NodeRef{File: fileName, Index: jsdocCondIdx}}))
+	mustQuery(&PrintRequest{Op: "typeString", ID: condTypeID})
+
+	// typeof this inside unbound JSDoc MethodSignature must not panic.
+	jsdocTypeQueryIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindTypeQuery && n.Flags&ast.NodeFlagsJSDoc != 0 &&
+			n.Parent != nil && n.Parent.Kind == ast.KindMethodSignature
+	})
+	mustQuery(&NodeRequest{Op: "fromTypeNode", Node: NodeRef{File: fileName, Index: jsdocTypeQueryIdx}})
+	mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: jsdocTypeQueryIdx}})
+
+	// Positive regression: `typeof this` inside FunctionType JSDoc attached to a real class method STILL resolves `this`.
+	boundMethodThisIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return (n.Kind == ast.KindThisKeyword || ast.IsThisInTypeQuery(n)) &&
+			n.Flags&ast.NodeFlagsJSDoc != 0 &&
+			n.Parent != nil && n.Parent.Kind == ast.KindTypeQuery &&
+			n.Parent.Parent != nil && n.Parent.Parent.Kind == ast.KindFunctionType
+	})
+	if symID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "symbol", Node: NodeRef{File: fileName, Index: boundMethodThisIdx}})); symID == 0 {
+		t.Fatal("expected valid symbol for `this` inside FunctionType JSDoc on BoundThisClass.method")
+	}
+
+	// `this.foo` inside unbound JSDoc default FunctionExpression must not panic on any op.
+	jsdocThisFooIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsPropertyAccessExpression(n) && n.Flags&ast.NodeFlagsJSDoc != 0 && n.Name().Text() == "foo"
+	})
+	mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: jsdocThisFooIdx}})
+	mustQuery(&NodeRequest{Op: "symbol", Node: NodeRef{File: fileName, Index: jsdocThisFooIdx}})
+	mustQuery(&NodeRequest{Op: "constantValue", Node: NodeRef{File: fileName, Index: jsdocThisFooIdx}})
+	mustQuery(&NamedNodeRequest{Op: "validPropertyAccess", Node: NodeRef{File: fileName, Index: jsdocThisFooIdx}, Name: "foo"})
+
+	// Unbound JSDoc default ClassExpression & inner identifier lookup must not panic.
+	jsdocClassExprIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindClassExpression && n.Flags&ast.NodeFlagsJSDoc != 0
+	})
+	mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: jsdocClassExprIdx}})
+	jsdocClassInnerAIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "a" && n.Flags&ast.NodeFlagsJSDoc != 0 &&
+			n.Parent != nil && n.Parent.Kind == ast.KindReturnStatement
+	})
+	mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: jsdocClassInnerAIdx}})
+	mustQuery(&NodeRequest{Op: "symbol", Node: NodeRef{File: fileName, Index: jsdocClassInnerAIdx}})
+	mustQuery(&NodeRequest{Op: "exportSpecifierLocalTargetSymbol", Node: NodeRef{File: fileName, Index: jsdocClassInnerAIdx}})
+	mustQuery(&ResolveNameRequest{Name: "a", Node: &NodeRef{File: fileName, Index: jsdocClassInnerAIdx}, Kind: -1})
+
+	// Contextual type on unbound JSDoc default initializer `{ a: 1 }` must not pollute declaredTypeLinks[nil].
+	jsdocDefaultObjIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindObjectLiteralExpression && n.Flags&ast.NodeFlagsJSDoc != 0
+	})
+	if h := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "context", Node: NodeRef{File: fileName, Index: jsdocDefaultObjIdx}})); h != 0 {
+		t.Fatalf("expected 0 handle for context on unbound JSDoc default initializer, got %d", h)
+	}
+
+	jsdocSetNameIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Parent != nil && n.Parent.Kind == ast.KindSetAccessor && n.Flags&ast.NodeFlagsJSDoc != 0
+	})
+	mustQuery(&SymbolTypeRequest{ID: plainSymID, Node: NodeRef{File: fileName, Index: jsdocSetNameIdx}})
+
+	jsdocImportPropIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "foo" && n.Parent != nil && ast.IsImportOrExportSpecifier(n.Parent)
+	})
+	mustQuery(&NodeRequest{Op: "symbol", Node: NodeRef{File: fileName, Index: jsdocImportPropIdx}})
+	mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: jsdocImportPropIdx}})
+
+	// import.defer MetaProperty symbol must not hit debug.Assert.
+	importDeferIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindMetaProperty
+	})
+	if h := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "symbol", Node: NodeRef{File: fileName, Index: importDeferIdx}})); h != 0 {
+		t.Fatalf("expected 0 symbol handle for import.defer, got %d", h)
+	}
+
+	// context on SourceFile returns 0; context on JsxNamespacedName (<svg:path />) returns non-zero type.
+	if h := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "context", Node: srcRef})); h != 0 {
+		t.Fatalf("expected 0 handle for context(SourceFile), got %d", h)
+	}
+	jsxNsIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindJsxNamespacedName
+	})
+	if h := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "context", Node: NodeRef{File: fileName, Index: jsxNsIdx}})); h == 0 {
+		t.Fatal("expected non-zero contextual type for JsxNamespacedName (<svg:path />)")
+	}
+
+	// Decorator contextual synthetic call signature (Parent == nil) must materialize with nil Declaration (no panic).
+	decExprIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "dec" && n.Parent != nil && n.Parent.Kind == ast.KindDecorator
+	})
+	decCtxTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "context", Node: NodeRef{File: fileName, Index: decExprIdx}}))
+	if decCtxTypeID == 0 {
+		t.Fatal("expected contextual type handle for decorator expression")
+	}
+	decSigs := decodeHandlesPacket(t, mustQuery(&SignaturesRequest{ID: decCtxTypeID, Kind: 0}))
+	if len(decSigs) == 0 {
+		t.Fatal("expected synthetic call signature on decorator contextual type")
+	}
+	decSigRec := mustQuery(&SignatureRequest{Op: "signatureRecord", ID: decSigs[0]})
+	if readU32(decSigRec, 12) != 0 {
+		t.Fatalf("expected synthetic decorator signature declaration offset 0, got %d", readU32(decSigRec, 12))
+	}
+
+	// JSX `children` prop synthetic declaration (in Program file, not indexed in table.Nodes) must materialize cleanly.
+	jsxBoxOpenIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindJsxOpeningElement &&
+			ast.IsIdentifier(n.AsJsxOpeningElement().TagName) && n.AsJsxOpeningElement().TagName.Text() == "Box"
+	})
+	boxSigs := decodeHandlesPacket(t, mustQuery(&ResolvedSignatureRequest{Node: NodeRef{File: fileName, Index: jsxBoxOpenIdx}}))
+	if len(boxSigs) == 0 || boxSigs[0] == 0 {
+		t.Fatal("expected resolved signature for <Box>child</Box>")
+	}
+	boxReturnTypeID := decodeHandlePacket(t, mustQuery(&SignatureRequest{Op: "returnType", ID: boxSigs[0]}))
+	childrenSymID := decodeHandlePacket(t, mustQuery(&PropertyRequest{Op: "property", ID: boxReturnTypeID, Name: "children"}))
+	if childrenSymID == 0 {
+		t.Fatal("expected synthetic children property symbol on <Box>child</Box> inferred return type")
+	}
+	childrenSymRec := mustQuery(&SymbolRequest{Op: "symbolRecord", ID: childrenSymID})
+	// Synthetic PropertySignature is not indexed in table.Nodes, so ValueDeclaration must encode as nil (offset 0) without panicking.
+	if readU32(childrenSymRec, 24) != 0 {
+		t.Fatalf("expected nil valueDeclaration offset 0 for synthetic JSX children symbol, got %d", readU32(childrenSymRec, 24))
+	}
+
+	// Ephemeral token edge cases: nodeRecord with Token != nil, DefaultClause identifier token, re-scan guards.
+	defaultIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool { return n.Kind == ast.KindDefaultClause })
+	defaultNode := encoder.GetNodeIndexTable(sf).Nodes[defaultIdx]
+	positions := sf.GetPositionMap()
+	defPos := positions.UTF8ToUTF16(defaultNode.Pos())
+	defEnd := positions.UTF8ToUTF16(defaultNode.End())
+	mustFailNonPoison(&NodeRequest{
+		Op: "nodeRecord",
+		Node: NodeRef{
+			File:  fileName,
+			Index: defaultIdx,
+			Token: &SyntaxToken{Kind: ast.KindSyntaxList, Pos: defPos, End: defEnd},
+		},
+	})
+	// Ephemeral KindIdentifier matching keyword `default` attached to DefaultClause must not panic in IsInExpressionContext.
+	defaultKwStart := strings.Index(sf.Text()[defaultNode.Pos():defaultNode.End()], "default")
+	if defaultKwStart < 0 {
+		t.Fatal("missing default keyword in DefaultClause")
+	}
+	defKwPos := positions.UTF8ToUTF16(defaultNode.Pos() + defaultKwStart)
+	defKwEnd := positions.UTF8ToUTF16(defaultNode.Pos() + defaultKwStart + len("default"))
+	defaultKwRef := NodeRef{
+		File:  fileName,
+		Index: defaultIdx,
+		Token: &SyntaxToken{Kind: ast.KindIdentifier, Pos: defKwPos, End: defKwEnd},
+	}
+	mustQuery(&NodeRequest{Op: "type", Node: defaultKwRef})
+	mustQuery(&NodeRequest{Op: "symbol", Node: defaultKwRef})
+	mustQuery(&SymbolTypeRequest{ID: plainSymID, Node: defaultKwRef})
+
+	// scanValidatedToken must reject mismatched QuestionToken, TemplateTail at EOF, and EqualsToken on non-*=.
+	eofPos := positions.UTF8ToUTF16(len(sf.Text()))
+	mustFailNonPoison(&NodeRequest{
+		Op:   "type",
+		Node: NodeRef{File: fileName, Index: 1, Token: &SyntaxToken{Kind: ast.KindTemplateTail, Pos: eofPos, End: eofPos}},
+	})
+	mustFailNonPoison(&NodeRequest{
+		Op:   "type",
+		Node: NodeRef{File: fileName, Index: 1, Token: &SyntaxToken{Kind: ast.KindQuestionToken, Pos: 0, End: 1}},
+	})
+	mustFailNonPoison(&NodeRequest{
+		Op:   "type",
+		Node: NodeRef{File: fileName, Index: 1, Token: &SyntaxToken{Kind: ast.KindEqualsToken, Pos: 0, End: 1}},
+	})
+	// Valid *= -> = re-scan via scanValidatedToken.
+	mulAssignOffset := strings.Index(sf.Text(), "*=")
+	if mulAssignOffset < 0 {
+		t.Fatal("missing *= token in fixture")
+	}
+	if _, _, _, ok := scanValidatedToken(sf, ast.KindEqualsToken, mulAssignOffset, mulAssignOffset+2); ok {
+		t.Fatal("expected *= re-scanned to = to have 1-byte token end, not 2")
+	}
+	if _, _, _, ok := scanValidatedToken(sf, ast.KindEqualsToken, mulAssignOffset, mulAssignOffset+1); !ok {
+		t.Fatal("expected valid *= -> = re-scan to succeed")
+	}
+
+	// Canonical BigInt 0n matches source-code 0n literal; -0 number literal matches 0 literal.
+	zeroBigIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "zeroBig"
+	})
+	zeroNumIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "zeroNum"
+	})
+	sourceZeroBigID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: zeroBigIdx}}))
+	apiZeroBigID := decodeHandlePacket(t, mustQuery(&BigIntLiteralRequest{Negative: true, Base10Value: "00"}))
+	if sourceZeroBigID != apiZeroBigID {
+		t.Fatalf("expected canonical 0n handle %d, got %d", sourceZeroBigID, apiZeroBigID)
+	}
+	mustFailNonPoison(&BigIntLiteralRequest{Base10Value: "abc"})
+
+	sourceZeroNumID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: zeroNumIdx}}))
+	negZero := 0.0
+	negZero = -negZero
+	apiZeroNumID := decodeHandlePacket(t, mustQuery(&NumberLiteralRequest{Value: negZero}))
+	if sourceZeroNumID != apiZeroNumID {
+		t.Fatalf("expected normalized 0 handle %d, got %d", sourceZeroNumID, apiZeroNumID)
+	}
+
+	// JSON "args": null must be rejected cleanly.
+	var badQuery Query
+	if err := json.Unmarshal([]byte(`{"generation":1,"op":"stringLiteralType","args":null}`), &badQuery); err == nil {
+		t.Fatal("expected error unmarshaling Query with null args")
+	}
+
+	// Session must remain completely healthy after every off-contract query above.
+	if session.poisoned.Load() {
+		t.Fatal("session was unexpectedly poisoned")
+	}
+	mustQuery(&CheckerRequest{Op: "stringType"})
+}
+
+func TestTypeNodeNodeNextNilEnclosingAndSymbolStringInternalFlags(t *testing.T) {
+	p, _, root := buildTestProgramWithOptions(t, &core.CompilerOptions{
+		NoLib:            core.TSTrue,
+		Strict:           core.TSTrue,
+		Module:           core.ModuleKindNodeNext,
+		ModuleResolution: core.ModuleResolutionKindNodeNext,
+	}, map[string]string{
+		"node_modules/pkg/package.json": `{"name":"pkg","type":"module","types":"index.d.ts"}`,
+		"node_modules/pkg/index.d.ts":   "export interface PkgType { id: number; }\n",
+		"a.ts":                          "export const key = 'k' as const;\nexport const obj = { [key]: 1 };\n",
+		"b.ts":                          "import type { PkgType } from 'pkg';\nimport { obj } from './a.js';\nexport declare const p: PkgType;\nexport const ref = obj;\n",
+	}, []string{"a.ts", "b.ts"})
+
+	fileB := tspath.ResolvePath(root, "b.ts")
+	sfB := p.GetSourceFile(fileB)
+	session, err := New(t.Context(), p, p.SourceFiles())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := Scope{Generation: desc.Generation}
+
+	// typeNode with native == nil under NodeNext for a node_modules symbol must not nil-deref contextFile.
+	pIdx := findFirstNodeIndex(t, sfB, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "p"
+	})
+	pkt, err := session.Query(t.Context(), Query{
+		Scope:   scope,
+		Request: &NodeRequest{Op: "type", Node: NodeRef{File: fileB, Index: pIdx}},
+	})
+	if err != nil {
+		t.Fatalf("query p type: %v", err)
+	}
+	pkgTypeID := decodeHandlePacket(t, pkt)
+	if _, err := session.Query(t.Context(), Query{
+		Scope:   scope,
+		Request: &PrintRequest{Op: "typeNode", ID: pkgTypeID},
+	}); err != nil {
+		t.Fatalf("typeNode with nil enclosing under NodeNext failed: %v", err)
+	}
+
+	// symbolString with @internal SymbolFormatFlagsWriteComputedProps (0x14) across files must not hit printer assert.
+	refIdx := findFirstNodeIndex(t, sfB, func(n *ast.Node) bool {
+		return ast.IsIdentifier(n) && n.Text() == "ref"
+	})
+	refTypePkt, err := session.Query(t.Context(), Query{
+		Scope:   scope,
+		Request: &NodeRequest{Op: "type", Node: NodeRef{File: fileB, Index: refIdx}},
+	})
+	if err != nil {
+		t.Fatalf("query ref type: %v", err)
+	}
+	propPkt, err := session.Query(t.Context(), Query{
+		Scope:   scope,
+		Request: &PropertyRequest{Op: "property", ID: decodeHandlePacket(t, refTypePkt), Name: "k"},
+	})
+	if err != nil {
+		t.Fatalf("query computed property symbol: %v", err)
+	}
+	propSymID := decodeHandlePacket(t, propPkt)
+	internalFlags := uint32(0x14)
+	if _, err := session.Query(t.Context(), Query{
+		Scope: scope,
+		Request: &PrintRequest{
+			Op:    "symbolString",
+			ID:    propSymID,
+			Node:  &NodeRef{File: fileB, Index: 1},
+			Flags: &internalFlags,
+		},
+	}); err != nil {
+		t.Fatalf("symbolString with internal flags failed: %v", err)
+	}
+	if session.poisoned.Load() {
+		t.Fatal("session was unexpectedly poisoned")
+	}
+}
+
+func TestSessionCanceledCheckerReturnsErrClosed(t *testing.T) {
+	p, _, root := buildTestProgram(t, map[string]string{
+		"input.ts": "export const value = 1;\n",
+	}, []string{"input.ts"})
+	fileName := tspath.ResolvePath(root, "input.ts")
+	sf := p.GetSourceFile(fileName)
+	session, err := New(t.Context(), p, []*ast.SourceFile{sf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := Scope{Generation: desc.Generation}
+
+	// Bind s.checker with a normal query.
+	if _, err := session.Query(t.Context(), Query{
+		Scope:   scope,
+		Request: &CheckerRequest{Op: "stringType"},
+	}); err != nil {
+		t.Fatalf("initial query failed: %v", err)
+	}
+
+	// Cancel the underlying checker via a canceled diagnostics call.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	c, release := p.TypeCheckerForFileExclusive(t.Context(), sf)
+	_ = c.GetSuggestionDiagnostics(canceledCtx, sf)
+	release()
+
+	// Next QueryBatch must observe c.WasCanceled() and return ErrClosed (not panic).
+	_, err = session.Query(t.Context(), Query{
+		Scope:   scope,
+		Request: &NodeRequest{Op: "suggestionDiagnostics", Node: NodeRef{File: fileName, Index: 1}},
+	})
+	if !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed on canceled checker, got %v", err)
+	}
+}
+
+func TestDescriptorCompilerOptionsPathsAndDeclarationModuleFormats(t *testing.T) {
+	var paths collections.OrderedMap[string, []string]
+	paths.Set("@z/*", []string{"src/z/*"})
+	paths.Set("@a/*", []string{"src/a/*", "fallback/a/*"})
+	p, _, root := buildTestProgramWithOptions(t, &core.CompilerOptions{
+		NoLib:            core.TSTrue,
+		Strict:           core.TSTrue,
+		Module:           core.ModuleKindESNext,
+		ModuleResolution: core.ModuleResolutionKindBundler,
+		Paths:            &paths,
+	}, map[string]string{
+		"entry.ts":                 "export const x = 1;\n",
+		"types.d.mts":              "export declare const m: number;\n",
+		"types.d.cts":              "export declare const c: number;\n",
+		"NODE_MODULES/file.ts":     "export const upper = 1;\n",
+		"node_modules/pkg/file.ts": "export const lower = 1;\n",
+	}, []string{"entry.ts", "types.d.mts", "types.d.cts", "NODE_MODULES/file.ts", "node_modules/pkg/file.ts"})
+
+	session, err := New(t.Context(), p, p.SourceFiles())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify paths is serialized with entries AND preserves insertion key order (@z/* before @a/*).
+	rawOpts := string(desc.CompilerOptions)
+	zPos := strings.Index(rawOpts, `"@z/*"`)
+	aPos := strings.Index(rawOpts, `"@a/*"`)
+	if zPos < 0 || aPos < 0 || zPos > aPos {
+		t.Fatalf("expected ordered paths in CompilerOptions JSON, got: %s", rawOpts)
+	}
+	var parsed struct {
+		Paths map[string][]string `json:"paths"`
+	}
+	if err := json.Unmarshal(desc.CompilerOptions, &parsed); err != nil {
+		t.Fatalf("unmarshal CompilerOptions: %v", err)
+	}
+	if len(parsed.Paths["@a/*"]) != 2 || parsed.Paths["@a/*"][0] != "src/a/*" {
+		t.Fatalf("unexpected decoded paths: %#v", parsed.Paths)
+	}
+
+	// Verify .d.mts and .d.cts receive ImpliedNodeFormat under bundler resolution,
+	// and /node_modules/ matching is case-sensitive (matching TypeScript).
+	dmtsFile := tspath.ResolvePath(root, "types.d.mts")
+	dctsFile := tspath.ResolvePath(root, "types.d.cts")
+	upperNMFile := tspath.ResolvePath(root, "NODE_MODULES/file.ts")
+	lowerNMFile := tspath.ResolvePath(root, "node_modules/pkg/file.ts")
+	formats := map[string]core.ResolutionMode{}
+	for _, src := range desc.Sources {
+		formats[src.FileName] = src.ImpliedNodeFormat
+	}
+	if formats[dmtsFile] != core.ModuleKindESNext {
+		t.Fatalf("expected .d.mts ImpliedNodeFormat=%v, got %v", core.ModuleKindESNext, formats[dmtsFile])
+	}
+	if formats[dctsFile] != core.ModuleKindCommonJS {
+		t.Fatalf("expected .d.cts ImpliedNodeFormat=%v, got %v", core.ModuleKindCommonJS, formats[dctsFile])
+	}
+	if formats[upperNMFile] != core.ResolutionModeNone {
+		t.Fatalf("expected NODE_MODULES/file.ts ImpliedNodeFormat=None, got %v", formats[upperNMFile])
+	}
+	if formats[lowerNMFile] != core.ModuleKindCommonJS {
+		t.Fatalf("expected node_modules/pkg/file.ts ImpliedNodeFormat=%v, got %v", core.ModuleKindCommonJS, formats[lowerNMFile])
+	}
+}
+
+func TestSyntheticDefaultAliasResolution(t *testing.T) {
+	p, _, root := buildTestProgramWithOptions(t, &core.CompilerOptions{
+		NoLib:             core.TSTrue,
+		Strict:            core.TSTrue,
+		Target:            core.ScriptTargetES2022,
+		Module:            core.ModuleKindESNext,
+		ModuleResolution:  core.ModuleResolutionKindBundler,
+		ResolveJsonModule: core.TSTrue,
+	}, map[string]string{
+		"common.cts": "function marker() {}\nexport = marker;\n",
+		"data.json":  `{"ok": true}` + "\n",
+		"entry.ts": `declare global {
+	interface PromiseLike<T> { then<R = T>(onfulfilled?: ((v: T) => R | PromiseLike<R>) | null): PromiseLike<R>; }
+	interface Promise<T> extends PromiseLike<T> {}
+}
+export async function load() {
+	const cjsMod = await import('./common.cjs');
+	const jsonMod = await import('./data.json');
+	return [cjsMod, jsonMod];
+}
+`,
+	}, []string{"entry.ts", "common.cts"})
+	entryFile := tspath.ResolvePath(root, "entry.ts")
+	sf := p.GetSourceFile(entryFile)
+	session, err := New(t.Context(), p, []*ast.SourceFile{sf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := Scope{Generation: desc.Generation}
+	mustQuery := func(req Request) []byte {
+		t.Helper()
+		pkt, err := session.Query(t.Context(), Query{Scope: scope, Request: req})
+		if err != nil {
+			t.Fatalf("query %q failed: %v", req.operation(), err)
+		}
+		return pkt
+	}
+	for _, tc := range []struct {
+		varName  string
+		wantName string
+	}{
+		{"cjsMod", "marker"},
+		{"jsonMod", "export="},
+	} {
+		declIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+			return ast.IsVariableDeclaration(n) && n.Name() != nil && ast.IsIdentifier(n.Name()) && n.Name().Text() == tc.varName
+		})
+		modTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: entryFile, Index: declIdx}}))
+		defSymID := decodeHandlePacket(t, mustQuery(&PropertyRequest{Op: "property", ID: modTypeID, Name: "default"}))
+		if defSymID == 0 {
+			t.Fatalf("%s: expected default property symbol", tc.varName)
+		}
+		aliasedID := decodeHandlePacket(t, mustQuery(&SymbolRequest{Op: "aliasedSymbol", ID: defSymID}))
+		if aliasedID == 0 {
+			t.Fatalf("%s: expected non-zero aliasedSymbol for synthetic default alias", tc.varName)
+		}
+		rec := mustQuery(&SymbolRequest{Op: "symbolRecord", ID: aliasedID})
+		if got := readUTF16(t, rec, readU32(rec, 8)); got != tc.wantName {
+			t.Fatalf("%s: got aliased symbol name %q, want %q", tc.varName, got, tc.wantName)
+		}
+		if _, err := session.Query(t.Context(), Query{Scope: scope, Request: &SymbolRequest{Op: "immediateAliasedSymbol", ID: defSymID}}); err == nil || errors.Is(err, ErrPoisoned) {
+			t.Fatalf("%s: expected non-poisoning error from immediateAliasedSymbol on synthetic default alias, got %v", tc.varName, err)
+		}
+	}
+}
+
+func TestExtraSourceRejectedForSemanticQueries(t *testing.T) {
+	p, _, root := buildTestProgram(t, map[string]string{
+		"input.ts": "export const x = 1;\n",
+	}, []string{"input.ts"})
+	fileName := tspath.ResolvePath(root, "input.ts")
+	sf := p.GetSourceFile(fileName)
+	session, err := New(t.Context(), p, []*ast.SourceFile{sf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register a synthetic extraSource (like tsconfig.json) outside Program.
+	tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+	tsconfigSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: tsconfigPath,
+		Path:     tspath.Path(strings.ToLower(tsconfigPath)),
+	}, `{"compilerOptions":{}}`, core.ScriptKindJSON)
+	session.recordExtraSource(tsconfigSF)
+
+	// Semantic queries against extraSource must fail cleanly without poisoning.
+	for _, op := range []Operation{"type", "suggestionDiagnostics"} {
+		_, err := session.Query(t.Context(), Query{
+			Scope:   Scope{Generation: desc.Generation},
+			Request: &NodeRequest{Op: op, Node: NodeRef{File: tsconfigPath, Index: 1}},
+		})
+		if err == nil || errors.Is(err, ErrPoisoned) {
+			t.Fatalf("expected non-poisoning error for %q on extraSource, got %v", op, err)
+		}
+	}
+	// Session remains healthy.
+	if _, err := session.Query(t.Context(), Query{
+		Scope:   Scope{Generation: desc.Generation},
+		Request: &CheckerRequest{Op: "stringType"},
+	}); err != nil {
+		t.Fatalf("session unhealthy after extraSource rejection: %v", err)
 	}
 }
