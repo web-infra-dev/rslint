@@ -55,6 +55,10 @@ describe('rstack-editor integration surface', () => {
       'number',
     );
     expect(exports.resolveRslintBinary, EDITOR_NOTE).toBe('function');
+    expect(exports.loadConfigFileFresh, EDITOR_NOTE).toBe('function');
+    expect(exports.loadConfigFile, EDITOR_NOTE).toBe('function');
+    expect(exports.collectPluginMeta, EDITOR_NOTE).toBe('function');
+    expect(exports.normalizeConfig, EDITOR_NOTE).toBe('function');
   });
 
   test('eslint-plugin public subpath resolves to dist and exports required pluginLint host APIs', () => {
@@ -76,16 +80,25 @@ describe('rstack-editor integration surface', () => {
       import {
         ConfigModuleHost,
         CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        collectPluginMeta,
+        loadConfigFile,
+        loadConfigFileFresh,
+        normalizeConfig,
         resolveRslintBinary,
         type ActivateConfigsRequest,
         type ActivateConfigsResponse,
+        type ConfigModuleActivationPlan,
         type ConfigModuleCandidate,
         type ConfigModuleEslintPluginEntry,
         type ConfigModuleHostOptions,
+        type ConfigModuleLoadMode,
         type ConfigModuleLoadResult,
+        type ConfigModulePluginDescriptor,
         type EffectiveConfigModule,
+        type FailedConfigModuleResult,
         type LoadConfigsRequest,
         type LoadConfigsResponse,
+        type LoadedConfigModuleResult,
         type PluginConfigDescriptor,
       } from '@rslint/core/config-loader';
       import {
@@ -108,16 +121,25 @@ describe('rstack-editor integration surface', () => {
       export type EditorContractSurface = [
         typeof ConfigModuleHost,
         typeof CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        typeof collectPluginMeta,
+        typeof loadConfigFile,
+        typeof loadConfigFileFresh,
+        typeof normalizeConfig,
         typeof resolveRslintBinary,
         ActivateConfigsRequest,
         ActivateConfigsResponse,
+        ConfigModuleActivationPlan,
         ConfigModuleCandidate,
         ConfigModuleEslintPluginEntry,
         ConfigModuleHostOptions,
+        ConfigModuleLoadMode,
         ConfigModuleLoadResult,
+        ConfigModulePluginDescriptor,
         EffectiveConfigModule,
+        FailedConfigModuleResult,
         LoadConfigsRequest,
         LoadConfigsResponse,
+        LoadedConfigModuleResult,
         PluginConfigDescriptor,
         typeof WorkerPool,
         typeof buildPluginLintResult,
@@ -175,16 +197,21 @@ describe('rstack-editor integration surface', () => {
       .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
     expect(diagnostics, EDITOR_NOTE).toEqual([]);
 
-    const loadedFiles = program
-      .getSourceFiles()
-      .map((sf) => sf.fileName.replace(/\\/g, '/'));
-    expect(
-      loadedFiles.some((f) => f.endsWith('/dist/config-loader.d.ts')),
-      EDITOR_NOTE,
-    ).toBe(true);
-    expect(
-      loadedFiles.some((f) => f.endsWith('/dist/eslint-plugin/index.d.ts')),
-      EDITOR_NOTE,
-    ).toBe(true);
+    const distPrefix = `${PACKAGE_ROOT.replace(/\\/g, '/')}/dist/`;
+    for (const specifier of [
+      '@rslint/core/config-loader',
+      '@rslint/core/eslint-plugin',
+    ]) {
+      const resolved = ts.resolveModuleName(
+        specifier,
+        virtualFile,
+        options,
+        host,
+      ).resolvedModule;
+      const normalizedResolved =
+        resolved?.resolvedFileName.replace(/\\/g, '/') ?? '';
+      expect(normalizedResolved.startsWith(distPrefix), EDITOR_NOTE).toBe(true);
+      expect(/\.d\.[cm]?ts$/.test(normalizedResolved), EDITOR_NOTE).toBe(true);
+    }
   });
 });

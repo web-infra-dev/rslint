@@ -675,9 +675,15 @@ func check(node *ast.Node, pkgPattern string, dynamic string) {
 }
 
 func isEagerEditReportCall(fnName string) bool {
-	return strings.HasPrefix(fnName, "Report") &&
-		!strings.Contains(fnName, "Deferred") &&
-		(strings.Contains(fnName, "Fixes") || strings.Contains(fnName, "Suggestions"))
+	switch fnName {
+	case "ReportNodeWithFixes", "ReportRangeWithFixes",
+		"ReportNodeWithSuggestions", "ReportRangeWithSuggestions",
+		"ReportNodeWithFixesAndSuggestions", "ReportRangeWithFixesAndSuggestions",
+		"ReportNodeWithFixesOrSuggestions":
+		return true
+	default:
+		return false
+	}
 }
 
 func isSourceFileAsNodeCall(expr ast.Expr) bool {
