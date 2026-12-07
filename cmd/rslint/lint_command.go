@@ -9,6 +9,7 @@ import (
 	"runtime/pprof"
 	"runtime/trace"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -136,12 +137,23 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	enableVirtualTerminalProcessing()
 	timeBefore := resolveStartTime(startTimeMs)
 
-	currentDirectory, err := os.Getwd()
+	rawCwd, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error getting current directory: %v\n", err)
 		return 1
 	}
-	currentDirectory = tspath.NormalizePath(currentDirectory)
+	pluginCwd := args.WorkingDirectory
+	if pluginCwd == "" {
+		if runtime.GOOS != "windows" {
+			if wd, wdErr := syscall.Getwd(); wdErr == nil && wd != "" {
+				pluginCwd = wd
+			}
+		}
+		if pluginCwd == "" {
+			pluginCwd = rawCwd
+		}
+	}
+	currentDirectory := tspath.NormalizePath(rawCwd)
 	workingDirectory := currentDirectory
 
 	if init {
@@ -468,6 +480,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		var plugin *linter.PluginGeneration
 		if hasEslintPlugins {
 			plugin = &linter.PluginGeneration{
+				Cwd: pluginCwd,
 				ConfigForFile: eslintPluginConfigResolver{
 					lintResolver: fileConfigResolver,
 				}.resolve,

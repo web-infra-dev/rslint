@@ -34,10 +34,9 @@ import {
 } from '../../languages/js/frame.js';
 import { buildUtf16ToByteMap } from '../../languages/js/positions.js';
 import {
+  applyDeclaredGlobals,
   makeScopeManagerFactory,
   type ScopeFactoryOptions,
-  seedEcmaGlobals,
-  seedGlobals,
 } from '../../languages/js/scope-factory.js';
 import { mergeListeners, visit } from './listener-merge.js';
 import {
@@ -49,6 +48,7 @@ import {
 import {
   createSourceCode,
   getEngineDisableDirectives,
+  getEngineInlineScopeConfig,
 } from '../source-code/source-code.js';
 import {
   takeFixParts,
@@ -102,6 +102,8 @@ export interface RuleConfig {
 /** Per-file task carrying final syntax from the Go Program. */
 export interface LintFileRequest {
   filePath: string;
+  /** Native OS working directory from Go (`PluginGeneration.Cwd`) exposed as `context.cwd`. */
+  cwd?: string;
   typeServices?: PluginFileTypeServices;
   /** Pre-resolved JSX scope options projected by Go (`EslintPluginJSXScope`). */
   jsxScope?: {
@@ -323,19 +325,20 @@ function lintFileBody(
   });
   const scopeManagerFactory = () => {
     const sm = createScopeManager();
-    // Seed lazily — only when the scope-manager is materialized.
-    // Order matters:
-    //   1. seedEcmaGlobals injects the ES built-in set (parseInt /
-    //      Array / NaN / ...) into globalScope.variables and
-    //      resolves matching `through` refs against them.
-    //   2. seedGlobals layers the user's `languageOptions.globals`
-    //      on top, possibly overriding readonly/writable mode and
-    //      re-running the resolve pass for any new refs.
-    // This mirrors ESLint flat-config's behavior — without step 1,
-    // rules built on `ReferenceTracker.iterateGlobalReferences` see
-    // an empty global scope and silently never fire.
-    seedEcmaGlobals(sm, languageOptions?.ecmaVersion);
-    seedGlobals(sm, globals);
+    // Seed lazily in a single pass matching ESLint v10 precedence:
+    //   ECMAScript version defaults < CommonJS defaults < languageOptions.globals
+    //   < file-level inline global declarations.
+    // Computing the effective global table before resolving `through`
+    // references preserves source order for disabled (`'off'`) names and lets
+    // inline declarations override CommonJS/config defaults.
+    const inlineScope = getEngineInlineScopeConfig(sharedSourceCode);
+    applyDeclaredGlobals(sm, {
+      ecmaVersion: languageOptions?.ecmaVersion,
+      sourceType: languageOptions?.sourceType,
+      globals,
+      inlineGlobals: inlineScope.inlineGlobals,
+      exportedVariables: inlineScope.exportedVariables,
+    });
     return sm;
   };
 
@@ -445,6 +448,7 @@ function lintFileBody(
     const ctx = createRuleContext({
       ruleName,
       filePath: req.filePath,
+      cwd: req.cwd,
       userOptions: cfg.options ?? [],
       schema: ruleAny.meta?.schema as never,
       defaultOptions: ruleAny.meta?.defaultOptions,

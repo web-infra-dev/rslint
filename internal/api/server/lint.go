@@ -6,8 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -498,7 +502,20 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		return session.LoadAPI(projects, targetPlan, configDirectory, false)
 	}
 
+	var resolvePluginCwd func() (string, error)
 	if len(pluginEntries) > 0 {
+		var pluginCwdOnce sync.Once
+		var pluginCwd string
+		var pluginCwdErr error
+		resolvePluginCwd = func() (string, error) {
+			pluginCwdOnce.Do(func() {
+				pluginCwd, pluginCwdErr = resolvePluginWorkingDirectory(req.WorkingDirectory)
+				if pluginCwdErr != nil {
+					pluginCwdErr = fmt.Errorf("error resolving working directory %q: %w", req.WorkingDirectory, pluginCwdErr)
+				}
+			})
+			return pluginCwd, pluginCwdErr
+		}
 		if pluginConfigKeyByOwner == nil {
 			wireConfigDirectory := req.PluginConfigDirectory
 			if wireConfigDirectory == "" {
@@ -526,6 +543,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		var plugin *linter.PluginGeneration
 		if len(pluginEntries) > 0 {
 			plugin = &linter.PluginGeneration{
+				ResolveCwd: resolvePluginCwd,
 				ConfigForFile: eslintPluginConfigResolver{
 					lintResolver:           fileConfigResolver,
 					pluginConfigKeyByOwner: pluginConfigKeyByOwner,
@@ -716,4 +734,47 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		response.EncodedSourceFiles = encodedSourceFiles
 	}
 	return response, nil
+}
+
+// resolvePluginWorkingDirectory resolves req.WorkingDirectory into a native
+// absolute OS path for ESLint plugins (`PluginGeneration.Cwd`) without altering
+// tsgo's normalized `currentDirectory` or response path formatting. Empty input
+// returns the kernel's physical cwd (`syscall.Getwd()` on non-Windows, matching
+// Node's `process.cwd()` and ESLint's default); explicit absolute paths are
+// cleaned verbatim (preserving explicit symlinks and POSIX literal
+// backslashes); relative paths anchor at the physical cwd.
+func resolvePluginWorkingDirectory(raw string) (string, error) {
+	if raw == "" {
+		return physicalGetwd()
+	}
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw), nil
+	}
+	base, err := physicalGetwd()
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "windows" {
+		if vol := filepath.VolumeName(raw); vol != "" {
+			if strings.EqualFold(vol, filepath.VolumeName(base)) {
+				return filepath.Join(base, raw[len(vol):]), nil
+			}
+			return filepath.Abs(raw)
+		}
+		if len(raw) > 0 && os.IsPathSeparator(raw[0]) {
+			if vol := filepath.VolumeName(base); vol != "" {
+				return filepath.Clean(vol + raw), nil
+			}
+		}
+	}
+	return filepath.Join(base, raw), nil
+}
+
+func physicalGetwd() (string, error) {
+	if runtime.GOOS != "windows" {
+		if wd, err := syscall.Getwd(); err == nil && wd != "" {
+			return wd, nil
+		}
+	}
+	return os.Getwd()
 }

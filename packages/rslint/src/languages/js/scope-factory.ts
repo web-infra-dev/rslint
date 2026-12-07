@@ -33,12 +33,26 @@ import * as eslintScopePkg from 'eslint-scope';
 
 import { getVisitorKeys, VISITOR_KEYS } from './visitor-keys.js';
 import {
+  COMMONJS_GLOBALS,
   ECMASCRIPT_GLOBALS,
   LATEST_ECMASCRIPT_VERSION,
 } from './builtin-globals.js';
 import type { GlobalAccess } from './types.js';
 
-type NormalizedGlobalAccess = 'readonly' | 'writable' | 'off';
+export type NormalizedGlobalAccess = 'readonly' | 'writable' | 'off';
+
+export interface InlineGlobalEntry {
+  readonly value: NormalizedGlobalAccess;
+  readonly comments?: unknown[];
+}
+
+export interface ApplyDeclaredGlobalsOptions {
+  readonly ecmaVersion?: number | 'latest';
+  readonly sourceType?: 'module' | 'script' | 'commonjs';
+  readonly globals?: Record<string, GlobalAccess>;
+  readonly inlineGlobals?: Readonly<Record<string, InlineGlobalEntry>>;
+  readonly exportedVariables?: ReadonlySet<string> | readonly string[];
+}
 
 export interface ScopeCompilerOptions {
   readonly jsx?: number;
@@ -241,7 +255,7 @@ function scopeLibs(
 // Minimal shape of an eslint-scope Variable that the
 // post-analyze resolution loop and downstream plugin rules read.
 interface GlobalReference {
-  identifier?: { name?: string };
+  identifier?: { name?: string; range?: readonly [number, number] };
   resolved?: unknown;
   isTypeReference?: boolean;
   isValueReference?: boolean;
@@ -253,7 +267,11 @@ interface SyntheticGlobal {
   identifiers: unknown[];
   references: GlobalReference[];
   writeable?: boolean;
-  eslintImplicitGlobalSetting?: 'readonly' | 'writable';
+  eslintImplicitGlobalSetting?: NormalizedGlobalAccess;
+  eslintExplicitGlobal?: boolean;
+  eslintExplicitGlobalComments?: unknown[];
+  eslintUsed?: boolean;
+  eslintExported?: boolean;
   scope: unknown;
   isTypeVariable?: boolean;
   isValueVariable?: boolean;
@@ -313,6 +331,8 @@ function clearGlobalMode(variable: SyntheticGlobal): void {
   // source value may remain resolved, but it must not masquerade as a builtin.
   Reflect.deleteProperty(variable, 'writeable');
   Reflect.deleteProperty(variable, 'eslintImplicitGlobalSetting');
+  Reflect.deleteProperty(variable, 'eslintExplicitGlobal');
+  Reflect.deleteProperty(variable, 'eslintExplicitGlobalComments');
 }
 
 function promoteTypeOnlySourceGlobal(variable: SyntheticGlobal): void {
@@ -354,6 +374,7 @@ function restoreUnresolvedReferences(
   if (variable.references.length === 0) return;
   const through = gs.through ?? (gs.through = []);
   const retained: GlobalReference[] = [];
+  let restored = 0;
   for (const reference of variable.references) {
     if (keepResolved(reference)) {
       retained.push(reference);
@@ -361,8 +382,15 @@ function restoreUnresolvedReferences(
     }
     reference.resolved = null;
     through.push(reference);
+    restored++;
   }
   variable.references = retained;
+  if (restored > 0 && through.length > 1) {
+    through.sort(
+      (a, b) =>
+        (a.identifier?.range?.[0] ?? 0) - (b.identifier?.range?.[0] ?? 0),
+    );
+  }
 }
 
 function demoteTypeScriptValueGlobal(
@@ -481,6 +509,136 @@ function resolveThroughReferences(gs: GlobalScopeLike): void {
   for (const r of remaining) through.push(r);
 }
 
+function disableGlobal(gs: GlobalScopeLike, name: string): void {
+  // 'off' explicitly removes the runtime binding. A TypeScript lib entry
+  // may also carry a type binding, so retain that half while restoring all
+  // value references to `through`.
+  const v = gs.set?.get(name);
+  if (
+    v &&
+    (promotedTypeOnlyGlobals.has(v) ||
+      (isTypeScriptImplicitLibVariable(v) && !hasRuntimeDefinition(v)))
+  ) {
+    demoteTypeScriptValueGlobal(gs, v);
+  } else if (v && syntheticGlobals.has(v)) {
+    restoreUnresolvedReferences(gs, v, () => false);
+    const idx = gs.variables.indexOf(v);
+    if (idx >= 0) gs.variables.splice(idx, 1);
+    gs.set?.delete(name);
+  } else if (v) {
+    // `off` removes only the configured/global-object meaning. Source
+    // declarations keep their value binding and references.
+    if (isTypeScriptImplicitLibVariable(v) && hasRuntimeDefinition(v)) {
+      v.isValueVariable = true;
+    }
+    clearGlobalMode(v);
+  }
+}
+
+/**
+ * Apply effective globals (ECMAScript version defaults, CommonJS defaults,
+ * flat-config `languageOptions.globals`, and file-level `/* global ... *\/`
+ * declarations) to `scopeManager.globalScope` in a single pass before
+ * resolving `through` references — mirroring ESLint v10's
+ * `applyLanguageOptions` + `applyInlineConfig` + `addDeclaredGlobals`.
+ *
+ * Resolving after the effective map is finalized ensures disabled globals
+ * (`'off'`) never temporarily resolve and reorder `globalScope.through`, and
+ * inline `/* global ... *\/` declarations override CommonJS/config defaults.
+ */
+export function applyDeclaredGlobals(
+  scopeManager: unknown,
+  options: ApplyDeclaredGlobalsOptions = {},
+): void {
+  if (!scopeManager) return;
+  const sm = scopeManager as { globalScope?: GlobalScopeLike };
+  const gs = sm.globalScope;
+  if (!gs) return;
+
+  const normalizedVersion = normalizeEcmaVersion(options.ecmaVersion);
+  const configGlobals: Record<string, NormalizedGlobalAccess> =
+    Object.create(null);
+  const excludedEcmaNames: string[] = [];
+
+  for (const [name, introducedIn] of ECMASCRIPT_GLOBALS) {
+    if (introducedIn <= normalizedVersion) {
+      configGlobals[name] = 'readonly';
+    } else {
+      excludedEcmaNames.push(name);
+    }
+  }
+  if (options.sourceType === 'commonjs') {
+    for (const [name, access] of COMMONJS_GLOBALS) {
+      configGlobals[name] = access;
+    }
+  }
+  if (options.globals) {
+    for (const [name, access] of Object.entries(options.globals)) {
+      const mode = normalizeGlobalAccess(access);
+      if (mode != null) {
+        configGlobals[name] = mode;
+      }
+    }
+  }
+
+  let effectiveGlobals = configGlobals;
+  const inlineGlobals = options.inlineGlobals;
+  if (inlineGlobals) {
+    const inlineEntries = Object.entries(inlineGlobals);
+    if (inlineEntries.length > 0) {
+      effectiveGlobals = Object.assign(Object.create(null), configGlobals);
+      for (const [name, entry] of inlineEntries) {
+        effectiveGlobals[name] = entry.value;
+      }
+    }
+  }
+
+  for (const name of excludedEcmaNames) {
+    const effective = effectiveGlobals[name];
+    if (effective === 'readonly' || effective === 'writable') continue;
+    const variable = gs.set?.get(name);
+    if (!variable || !isTypeScriptImplicitLibVariable(variable)) continue;
+    if (hasRuntimeDefinition(variable)) {
+      variable.isValueVariable = true;
+      clearGlobalMode(variable);
+    } else {
+      demoteTypeScriptValueGlobal(gs, variable);
+    }
+  }
+
+  for (const [name, mode] of Object.entries(effectiveGlobals)) {
+    if (mode === 'off') {
+      disableGlobal(gs, name);
+      continue;
+    }
+    const variable = ensureGlobal(gs, name, mode);
+    const implicitSetting = configGlobals[name];
+    if (implicitSetting !== undefined) {
+      variable.eslintImplicitGlobalSetting = implicitSetting;
+    } else {
+      Reflect.deleteProperty(variable, 'eslintImplicitGlobalSetting');
+    }
+    const inlineEntry =
+      inlineGlobals && Object.hasOwn(inlineGlobals, name)
+        ? inlineGlobals[name]
+        : undefined;
+    variable.eslintExplicitGlobal = Boolean(inlineEntry);
+    variable.eslintExplicitGlobalComments = inlineEntry?.comments;
+  }
+
+  resolveThroughReferences(gs);
+
+  if (options.exportedVariables) {
+    for (const name of options.exportedVariables) {
+      const variable = gs.set?.get(name);
+      if (variable) {
+        variable.eslintUsed = true;
+        variable.eslintExported = true;
+      }
+    }
+  }
+}
+
 /**
  * Seed the ECMAScript globals selected by `languageOptions.ecmaVersion` into
  * the global scope as `readonly` Variables. The versioned table is generated
@@ -493,30 +651,9 @@ function resolveThroughReferences(gs: GlobalScopeLike): void {
 export function seedEcmaGlobals(
   scopeManager: unknown,
   ecmaVersion: number | 'latest' = 'latest',
+  sourceType?: 'module' | 'script' | 'commonjs',
 ): void {
-  if (!scopeManager) return;
-  const sm = scopeManager as { globalScope?: GlobalScopeLike };
-  const gs = sm.globalScope;
-  if (!gs) return;
-
-  const normalizedVersion = normalizeEcmaVersion(ecmaVersion);
-  // The project library owns host globals such as URL. ecmaVersion governs
-  // only ECMAScript globals, and explicit languageOptions.globals apply last.
-  for (const [name, introducedIn] of ECMASCRIPT_GLOBALS) {
-    if (introducedIn <= normalizedVersion) {
-      ensureGlobal(gs, name, 'readonly');
-      continue;
-    }
-    const variable = gs.set?.get(name);
-    if (!variable || !isTypeScriptImplicitLibVariable(variable)) continue;
-    if (hasRuntimeDefinition(variable)) {
-      variable.isValueVariable = true;
-      clearGlobalMode(variable);
-    } else {
-      demoteTypeScriptValueGlobal(gs, variable);
-    }
-  }
-  resolveThroughReferences(gs);
+  applyDeclaredGlobals(scopeManager, { ecmaVersion, sourceType });
 }
 
 /**
@@ -541,9 +678,6 @@ export function seedGlobals(
   const gs = sm.globalScope;
   if (!gs) return;
   if (!globals) {
-    // Even with no user globals, we still want the resolution pass
-    // (in case `seedEcmaGlobals` already ran but new `through` refs
-    // appeared, or the caller chose to skip the ECMA seed).
     resolveThroughReferences(gs);
     return;
   }
@@ -552,45 +686,7 @@ export function seedGlobals(
     const mode = normalizeGlobalAccess(access);
     if (mode == null) continue;
     if (mode === 'off') {
-      // 'off' explicitly removes the runtime binding. A TypeScript lib entry
-      // may also carry a type binding, so retain that half while restoring all
-      // value references to `through`.
-      const v = gs.set?.get(name);
-      if (
-        v &&
-        (promotedTypeOnlyGlobals.has(v) ||
-          (isTypeScriptImplicitLibVariable(v) && !hasRuntimeDefinition(v)))
-      ) {
-        demoteTypeScriptValueGlobal(gs, v);
-      } else if (v && syntheticGlobals.has(v)) {
-        // Restore any references that `seedEcmaGlobals` previously
-        // moved from `gs.through` onto this Variable. Without this,
-        // every ref is left dangling on a deleted Variable —
-        // `Variable.references[]` still points at it, `ref.resolved`
-        // still references it, but the Variable itself is no longer
-        // in any scope. Plugin rules that walk
-        // `globalScope.variables` to find name='Array' see nothing
-        // AND plugins that walk `globalScope.through` for unresolved
-        // refs ALSO see nothing — `Array.from(...)` becomes invisible
-        // to every reference-tracking rule (`unicorn/prefer-number-
-        // properties`, `@typescript-eslint/no-unnecessary-type-
-        // assertion`, etc.). The semantically correct behavior for
-        // `{ Array: 'off' }` is "pretend Array isn't a known
-        // identifier" — i.e. its refs become unresolved-throughs,
-        // exactly the state they'd be in if seedEcmaGlobals had
-        // never added the Variable to begin with.
-        restoreUnresolvedReferences(gs, v, () => false);
-        const idx = gs.variables.indexOf(v);
-        if (idx >= 0) gs.variables.splice(idx, 1);
-        gs.set?.delete(name);
-      } else if (v) {
-        // `off` removes only the configured/global-object meaning. Source
-        // declarations keep their value binding and references.
-        if (isTypeScriptImplicitLibVariable(v) && hasRuntimeDefinition(v)) {
-          v.isValueVariable = true;
-        }
-        clearGlobalMode(v);
-      }
+      disableGlobal(gs, name);
       continue;
     }
     ensureGlobal(gs, name, mode);
@@ -598,8 +694,8 @@ export function seedGlobals(
   resolveThroughReferences(gs);
 }
 
-function normalizeGlobalAccess(
-  access: GlobalAccess,
+export function normalizeGlobalAccess(
+  access: boolean | string | null | undefined,
 ): NormalizedGlobalAccess | undefined {
   switch (access) {
     case true:

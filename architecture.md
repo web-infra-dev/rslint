@@ -2182,9 +2182,10 @@ transport request. Retaining SourceCode therefore does not retain an inline
 frame Buffer or a shared-memory capability after decoding.
 The decoder uses wire node IDs directly for parent assignment. Production
 transport supplies an owned Buffer; mapped bytes are copied before decoding.
-SourceCode's generic visitor fallback for caller-created nodes and its shebang
-comment API remain SDK behavior; framed production syntax accepts only the fixed
-schema.
+SourceCode's generic visitor fallback for caller-created nodes remains SDK
+behavior (leading shebang comments are projected by Go frames, with an SDK
+fallback for standalone callers); framed production syntax accepts only the
+fixed schema.
 
 Revocation removes the capability from the reader registry immediately. Active
 readers keep the revoked lease and all its slots occupied. Reuse is acknowledged

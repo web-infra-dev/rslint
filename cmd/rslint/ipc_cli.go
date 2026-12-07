@@ -39,6 +39,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -303,7 +304,7 @@ func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
 	var workingDir string
 	if payload.WorkingDirectory != "" {
 		var err error
-		workingDir, err = filepath.Abs(payload.WorkingDirectory)
+		workingDir, err = resolveIPCWorkingDirectory(payload.WorkingDirectory)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "rslint: resolve working directory %q failed: %v\n", payload.WorkingDirectory, err)
 			return 2
@@ -315,6 +316,7 @@ func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
 			fmt.Fprintf(os.Stderr, "rslint: chdir to %q failed: %v\n", payload.WorkingDirectory, err)
 			return 2
 		}
+		baseArgs.WorkingDirectory = workingDir
 	}
 	if len(payload.Files) > 0 {
 		baseArgs.AllowFiles, baseArgs.AllowDirs = classifyPaths(payload.Files)
@@ -751,4 +753,42 @@ func splitAtUTF8Boundary(buf []byte) (complete, incomplete []byte) {
 	}
 	// Entire 4-byte tail is continuation bytes (corrupt) or buf is empty.
 	return buf, nil
+}
+
+// resolveIPCWorkingDirectory resolves payload.WorkingDirectory in native OS
+// path space: explicit absolute paths are cleaned verbatim (preserving explicit
+// symlinks and POSIX literal backslashes), while relative paths anchor at the
+// kernel's physical cwd (`syscall.Getwd()` on non-Windows) so relative inputs
+// like "." match Node's `process.cwd()` instead of the shell's logical `$PWD`.
+func resolveIPCWorkingDirectory(raw string) (string, error) {
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw), nil
+	}
+	var base string
+	if runtime.GOOS != "windows" {
+		if wd, err := syscall.Getwd(); err == nil && wd != "" {
+			base = wd
+		}
+	}
+	if base == "" {
+		var err error
+		base, err = os.Getwd()
+		if err != nil {
+			return "", err
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if vol := filepath.VolumeName(raw); vol != "" {
+			if strings.EqualFold(vol, filepath.VolumeName(base)) {
+				return filepath.Join(base, raw[len(vol):]), nil
+			}
+			return filepath.Abs(raw)
+		}
+		if len(raw) > 0 && os.IsPathSeparator(raw[0]) {
+			if vol := filepath.VolumeName(base); vol != "" {
+				return filepath.Clean(vol + raw), nil
+			}
+		}
+	}
+	return filepath.Join(base, raw), nil
 }

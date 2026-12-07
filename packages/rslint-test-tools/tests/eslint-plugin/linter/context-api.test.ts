@@ -16,6 +16,7 @@
  */
 import { describe, test, expect } from 'rstack/test';
 import { Linter } from 'eslint';
+import { builtinRules } from 'eslint/use-at-your-own-risk';
 
 import { lintFile } from '../project-frame.js';
 import type { LoadedPlugins } from '../../../../rslint/src/eslint-plugin/plugin/plugin-loader.js';
@@ -841,5 +842,317 @@ describe('context.report({ loc }) shape tolerance', () => {
     // Critical: after the first drain, the source is empty — second
     // drain must NOT return the same items again.
     expect(probe.drainTwice).toHaveLength(0);
+  });
+
+  test('RuleContext.cwd honors Go-provided cwd and falls back to process.cwd()', () => {
+    const seen: string[] = [];
+    const loaded = loadWithRule((ctx) => {
+      seen.push(ctx.cwd);
+      return {};
+    });
+    lintFile(
+      {
+        filePath: '/repo/sub/a.js',
+        cwd: '/repo/sub',
+        text: 'const a = 1;\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    lintFile(
+      {
+        filePath: '/repo/sub/b.js',
+        text: 'const b = 2;\n',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(seen).toEqual(['/repo/sub', process.cwd()]);
+  });
+
+  test('Go-projected Shebang frame comment and CommonJS default globals surface cleanly', () => {
+    const observed: {
+      comments?: Array<{
+        type: string;
+        value: string;
+        range: [number, number];
+      }>;
+      langGlobals?: unknown;
+      cjsVars?: Record<string, boolean | undefined>;
+    } = {};
+    const loaded = loadWithRule((ctx) => ({
+      Program(node: unknown) {
+        observed.comments = ctx.sourceCode.getAllComments().map((c) => ({
+          type: c.type,
+          value: c.value,
+          range: c.range,
+        }));
+        observed.langGlobals = ctx.languageOptions.globals;
+        const gs = ctx.sourceCode.getScope(node as never) as unknown as {
+          set: Map<string, { writeable?: boolean }>;
+        };
+        observed.cjsVars = {
+          exports: gs.set.get('exports')?.writeable,
+          global: gs.set.get('global')?.writeable,
+          module: gs.set.get('module')?.writeable,
+          require: gs.set.get('require')?.writeable,
+        };
+      },
+    }));
+    const result = lintFile(
+      {
+        filePath: 'cli.cjs',
+        text: '#!/usr/bin/env node */\r\n// note\r\nmodule.exports = require("fs");\r\n',
+        languageOptions: { sourceType: 'commonjs' },
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(result.parseError).toBeUndefined();
+    expect(result.ruleErrors).toBeUndefined();
+    expect(observed.comments).toEqual([
+      { type: 'Shebang', value: '/usr/bin/env node */', range: [0, 22] },
+      { type: 'Line', value: ' note', range: [24, 31] },
+    ]);
+    // Matches ESLint v10: CommonJS defaults seed globalScope without mutating ctx.languageOptions.globals.
+    expect(observed.langGlobals).toBeUndefined();
+    expect(observed.cjsVars).toEqual({
+      exports: true,
+      global: false,
+      module: false,
+      require: false,
+    });
+  });
+
+  test('inline global declarations override CommonJS defaults for no-undef and no-global-assign', () => {
+    const code =
+      '/* global require:off, module:writable */\nrequire("fs");\nmodule = {};\n';
+    const noUndef = builtinRules.get('no-undef');
+    const noGlobalAssign = builtinRules.get('no-global-assign');
+    expect(noUndef).toBeDefined();
+    expect(noGlobalAssign).toBeDefined();
+
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['eslint/no-undef', noUndef],
+        ['eslint/no-global-assign', noGlobalAssign],
+      ]),
+    };
+    const rslintResult = lintFile(
+      {
+        filePath: 'mod.cjs',
+        text: code,
+        languageOptions: { sourceType: 'commonjs' },
+        rules: {
+          'eslint/no-undef': { options: [] },
+          'eslint/no-global-assign': { options: [] },
+        },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(rslintResult.parseError).toBeUndefined();
+    expect(rslintResult.ruleErrors).toBeUndefined();
+
+    const eslint = new Linter();
+    const eslintMessages = eslint.verify(
+      code,
+      [
+        {
+          files: ['**/*.cjs'],
+          languageOptions: { sourceType: 'commonjs' },
+          rules: {
+            'no-undef': 'error',
+            'no-global-assign': 'error',
+          },
+        },
+      ],
+      'mod.cjs',
+    );
+    expect(eslintMessages.map((m) => [m.ruleId, m.line])).toEqual([
+      ['no-undef', 2],
+    ]);
+    expect(
+      rslintResult.diagnostics.map((d) => [d.ruleName, d.message]),
+    ).toEqual([['eslint/no-undef', "'require' is not defined."]]);
+  });
+
+  test('disabling a CommonJS global preserves globalScope.through reference order', () => {
+    const code = 'require("fs");\nmissing();\n';
+    const firstThroughRule = {
+      meta: {},
+      create(ctx: RuleContext) {
+        return {
+          Program(node: ESTreeNode) {
+            const gs = ctx.sourceCode.getScope(node) as unknown as {
+              through: Array<{ identifier: ESTreeNode & { name: string } }>;
+            };
+            const first = gs.through[0]?.identifier;
+            if (first) {
+              ctx.report({ node: first, message: `first:${first.name}` });
+            }
+          },
+        };
+      },
+    };
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['stub/first-through', firstThroughRule],
+      ]),
+    };
+    const rslintResult = lintFile(
+      {
+        filePath: 'mod.cjs',
+        text: code,
+        languageOptions: {
+          sourceType: 'commonjs',
+          globals: { require: 'off' },
+        },
+        rules: { 'stub/first-through': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(rslintResult.parseError).toBeUndefined();
+    expect(rslintResult.ruleErrors).toBeUndefined();
+
+    const eslint = new Linter();
+    const eslintMessages = eslint.verify(
+      code,
+      [
+        {
+          files: ['**/*.cjs'],
+          plugins: {
+            stub: { rules: { 'first-through': firstThroughRule as never } },
+          },
+          languageOptions: {
+            sourceType: 'commonjs',
+            globals: { require: 'off' },
+          },
+          rules: { 'stub/first-through': 'error' },
+        },
+      ],
+      'mod.cjs',
+    );
+    expect(eslintMessages.map((m) => [m.message, m.line])).toEqual([
+      ['first:require', 1],
+    ]);
+    expect(rslintResult.diagnostics.map((d) => d.message)).toEqual([
+      'first:require',
+    ]);
+  });
+
+  test('inline exported directives mark globals and script declarations as used for no-unused-vars', () => {
+    const noUnusedVars = builtinRules.get('no-unused-vars');
+    expect(noUnusedVars).toBeDefined();
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['eslint/no-unused-vars', noUnusedVars],
+      ]),
+    };
+    const eslint = new Linter();
+
+    for (const code of [
+      '/* global api */\n/* exported api */\n',
+      '/* exported api */\n/* global api */\n',
+      '/* exported helper */\nvar helper = 1;\n',
+      '/* global unusedApi */\n',
+    ]) {
+      const rslintResult = lintFile(
+        {
+          filePath: 'script.js',
+          text: code,
+          languageOptions: { sourceType: 'script' },
+          rules: { 'eslint/no-unused-vars': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        loaded,
+      );
+      expect(rslintResult.parseError).toBeUndefined();
+      expect(rslintResult.ruleErrors).toBeUndefined();
+
+      const eslintMessages = eslint.verify(
+        code,
+        [
+          {
+            files: ['**/*.js'],
+            languageOptions: { sourceType: 'script' },
+            rules: { 'no-unused-vars': 'error' },
+          },
+        ],
+        'script.js',
+      );
+      expect(rslintResult.diagnostics.map((d) => d.message)).toEqual(
+        eslintMessages.map((m) => m.message),
+      );
+    }
+  });
+
+  test('inline global declarations match ESLint no-redeclare and no-global-assign metadata', () => {
+    const noRedeclare = builtinRules.get('no-redeclare');
+    const noGlobalAssign = builtinRules.get('no-global-assign');
+    expect(noRedeclare).toBeDefined();
+    expect(noGlobalAssign).toBeDefined();
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['eslint/no-redeclare', noRedeclare],
+        ['eslint/no-global-assign', noGlobalAssign],
+      ]),
+    };
+    const eslint = new Linter();
+
+    for (const code of [
+      '/* global foo */\nvar foo = 1;\n',
+      '/* global a */\n/* global a */\n',
+      '/* global Array:writable */\nArray = 1;\n',
+    ]) {
+      const rslintResult = lintFile(
+        {
+          filePath: 'script.js',
+          text: code,
+          languageOptions: { sourceType: 'script' },
+          rules: {
+            'eslint/no-redeclare': { options: [] },
+            'eslint/no-global-assign': { options: [] },
+          },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        loaded,
+      );
+      expect(rslintResult.parseError).toBeUndefined();
+      expect(rslintResult.ruleErrors).toBeUndefined();
+
+      const eslintMessages = eslint.verify(
+        code,
+        [
+          {
+            files: ['**/*.js'],
+            languageOptions: { sourceType: 'script' },
+            rules: {
+              'no-redeclare': 'error',
+              'no-global-assign': 'error',
+            },
+          },
+        ],
+        'script.js',
+      );
+      expect(rslintResult.diagnostics.map((d) => d.message)).toEqual(
+        eslintMessages.map((m) => m.message),
+      );
+    }
   });
 });

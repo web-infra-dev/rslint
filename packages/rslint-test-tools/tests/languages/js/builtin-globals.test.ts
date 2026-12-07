@@ -8,10 +8,12 @@ import path from 'node:path';
 import { describe, expect, test } from 'rstack/test';
 import { fileURLToPath } from 'node:url';
 import {
+  COMMONJS_GLOBALS,
   ECMASCRIPT_GLOBALS,
   LATEST_ECMASCRIPT_VERSION,
 } from '../../../../rslint/src/languages/js/builtin-globals.js';
 import {
+  applyDeclaredGlobals,
   makeScopeManagerFactory,
   seedEcmaGlobals,
   seedGlobals,
@@ -25,6 +27,9 @@ interface ProbeVariable {
   references: unknown[];
   writeable?: boolean;
   eslintImplicitGlobalSetting?: string;
+  eslintExplicitGlobal?: boolean;
+  eslintUsed?: boolean;
+  eslintExported?: boolean;
   isTypeVariable?: boolean;
   isValueVariable?: boolean;
 }
@@ -351,5 +356,134 @@ describe('edition-aware ECMAScript global data', () => {
         (reference) => reference.identifier?.name === 'Temporal',
       ),
     ).toBe(false);
+  });
+
+  test('COMMONJS_GLOBALS matches internal/rule/language_defaults.go and seeds sourceType: commonjs without polluting languageOptions', () => {
+    const testDirectory = path.dirname(fileURLToPath(import.meta.url));
+    const sourcePath = path.resolve(
+      testDirectory,
+      '../../../../../internal/rule/language_defaults.go',
+    );
+    const source = fs.readFileSync(sourcePath, 'utf8').replaceAll('\r\n', '\n');
+    const decl = 'var languageGlobalCatalog = []languageGlobal{';
+    const start = source.indexOf(decl);
+    const end = source.indexOf('\n}\n', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const entries = source
+      .slice(start + decl.length, end)
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith('//'))
+      .map((line) => {
+        const match = line.match(
+          /^\{name:\s*"([^"]+)",\s*access:\s*utils\.GlobalAccess(Readonly|Writable)\},$/,
+        );
+        expect(match).not.toBeNull();
+        return [match?.[1], match?.[2].toLowerCase()];
+      });
+    expect(COMMONJS_GLOBALS).toEqual(entries);
+
+    // Seeding commonjs resolves exports/global/module/require and lets user globals override/disable.
+    const ast = projectSyntax(
+      'mod.cjs',
+      'exports.x = require("fs"); module.exports = global;',
+      'commonjs',
+    ).ast;
+    const scopeManager = makeScopeManagerFactory(ast, {
+      filePath: 'mod.cjs',
+      sourceType: 'commonjs',
+      ecmaVersion: 2025,
+    })() as ProbeScopeManager;
+    seedEcmaGlobals(scopeManager, 2025, 'commonjs');
+    seedGlobals(scopeManager, { require: 'off', module: 'writable' });
+    expect(scopeManager.globalScope.set.get('exports')?.writeable).toBe(true);
+    expect(scopeManager.globalScope.set.get('global')?.writeable).toBe(false);
+    expect(scopeManager.globalScope.set.get('module')?.writeable).toBe(true);
+    expect(scopeManager.globalScope.set.has('require')).toBe(false);
+    expect(
+      scopeManager.globalScope.through.some(
+        (reference) => reference.identifier?.name === 'require',
+      ),
+    ).toBe(true);
+
+    // Module and script sourceTypes must NOT receive CommonJS default globals.
+    for (const nonCjs of ['module', 'script'] as const) {
+      const nonCjsAst = projectSyntax(
+        'mod.js',
+        'exports; global; module; require;',
+        nonCjs,
+      ).ast;
+      const nonCjsSm = makeScopeManagerFactory(nonCjsAst, {
+        filePath: 'mod.js',
+        sourceType: nonCjs,
+        ecmaVersion: 2025,
+      })() as ProbeScopeManager;
+      seedEcmaGlobals(nonCjsSm, 2025, nonCjs);
+      for (const name of ['exports', 'global', 'module', 'require']) {
+        expect(nonCjsSm.globalScope.set.has(name)).toBe(false);
+      }
+    }
+  });
+
+  test('applyDeclaredGlobals honors inline globals and preserves through order when CommonJS globals are disabled', () => {
+    const ast = projectSyntax(
+      'mod.cjs',
+      'require("fs");\nmissing();\nmodule = {};\n',
+      'commonjs',
+    ).ast;
+
+    // Single-pass applyDeclaredGlobals keeps `require` at through[0] when disabled
+    // and lets inline declarations override CommonJS readonly defaults.
+    const sm1 = makeScopeManagerFactory(ast, {
+      filePath: 'mod.cjs',
+      sourceType: 'commonjs',
+      ecmaVersion: 2025,
+    })() as ProbeScopeManager;
+    applyDeclaredGlobals(sm1, {
+      ecmaVersion: 2025,
+      sourceType: 'commonjs',
+      inlineGlobals: {
+        require: { value: 'off', comments: [] },
+        module: { value: 'writable', comments: [] },
+      },
+    });
+    expect(sm1.globalScope.through.map((ref) => ref.identifier?.name)).toEqual([
+      'require',
+      'missing',
+    ]);
+    expect(sm1.globalScope.set.get('module')?.writeable).toBe(true);
+    expect(sm1.globalScope.set.get('module')?.eslintImplicitGlobalSetting).toBe(
+      'readonly',
+    );
+    expect(sm1.globalScope.set.get('module')?.eslintExplicitGlobal).toBe(true);
+
+    // Exported variables are marked with eslintUsed + eslintExported after seeding.
+    const smExported = makeScopeManagerFactory(ast, {
+      filePath: 'mod.cjs',
+      sourceType: 'commonjs',
+      ecmaVersion: 2025,
+    })() as ProbeScopeManager;
+    applyDeclaredGlobals(smExported, {
+      ecmaVersion: 2025,
+      sourceType: 'commonjs',
+      inlineGlobals: { api: { value: 'readonly', comments: [] } },
+      exportedVariables: new Set(['api']),
+    });
+    expect(smExported.globalScope.set.get('api')?.eslintUsed).toBe(true);
+    expect(smExported.globalScope.set.get('api')?.eslintExported).toBe(true);
+
+    // Two-step seedEcmaGlobals + seedGlobals('off') also preserves source order.
+    const sm2 = makeScopeManagerFactory(ast, {
+      filePath: 'mod.cjs',
+      sourceType: 'commonjs',
+      ecmaVersion: 2025,
+    })() as ProbeScopeManager;
+    seedEcmaGlobals(sm2, 2025, 'commonjs');
+    seedGlobals(sm2, { require: 'off' });
+    expect(sm2.globalScope.through.map((ref) => ref.identifier?.name)).toEqual([
+      'require',
+      'missing',
+    ]);
   });
 });

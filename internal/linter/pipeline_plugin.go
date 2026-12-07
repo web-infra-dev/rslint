@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -252,6 +253,17 @@ func materializePluginTask(
 	if needsFixSources {
 		fixCandidates = make([]fixSourceCandidate, 0, len(inputs))
 	}
+	pluginCwd := generation.Plugin.Cwd
+	if len(inputs) > 0 && pluginCwd == "" && generation.Plugin.ResolveCwd != nil {
+		resolved, cwdErr := generation.Plugin.ResolveCwd()
+		if cwdErr != nil {
+			return pluginTask{}, cwdErr
+		}
+		pluginCwd = resolved
+	}
+	if pluginCwd == "" {
+		pluginCwd = generation.Native.Cwd
+	}
 	missing := make([]int, 0, len(inputs))
 	// Validate every path before calling the generation reader. Snapshot hits
 	// already contain complete text and never enter the read queue.
@@ -282,6 +294,7 @@ func materializePluginTask(
 			})
 		}
 		input.Path = wirePath
+		input.Cwd = pluginCwd
 	}
 	readText := generation.Target.ReadText
 	read := func(i int) error {
@@ -488,6 +501,7 @@ func detachPluginInput(input EslintPluginFileInput) (EslintPluginFileInput, erro
 		Frame:           input.Frame,
 		FrameError:      input.FrameError,
 		ConfigKey:       input.ConfigKey,
+		Cwd:             strings.Clone(input.Cwd),
 		LanguageOptions: languageOptions,
 		Settings:        settings,
 		Rules:           rules,

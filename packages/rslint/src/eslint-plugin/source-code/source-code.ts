@@ -58,15 +58,31 @@ import {
 } from '../../languages/js/token-builder.js';
 import type { ESTreeNode } from '../../languages/js/types.js';
 import {
+  parseExportedComment,
+  parseGlobalComment,
   parseInlineDirective,
   type DisableDirective,
   type EngineDisableDirective,
   type ParsedInlineDirective,
 } from './directive-comments.js';
+import {
+  normalizeGlobalAccess,
+  type InlineGlobalEntry,
+} from '../../languages/js/scope-factory.js';
+
+export interface EngineInlineScopeConfig {
+  readonly inlineGlobals?: Readonly<Record<string, InlineGlobalEntry>>;
+  readonly exportedVariables?: ReadonlySet<string>;
+}
 
 const engineDisableDirectivesProviders = new WeakMap<
   SourceCode,
   () => readonly EngineDisableDirective[]
+>();
+
+const engineInlineScopeConfigProviders = new WeakMap<
+  SourceCode,
+  () => EngineInlineScopeConfig
 >();
 
 /**
@@ -79,6 +95,18 @@ export function getEngineDisableDirectives(
   sourceCode: SourceCode,
 ): readonly EngineDisableDirective[] {
   return engineDisableDirectivesProviders.get(sourceCode)?.() ?? [];
+}
+
+/**
+ * Engine-internal accessor for a `SourceCode`'s file-level inline scope
+ * directives (`global` / `globals` and `exported`). Reuses the single-pass
+ * directive comment cache and isolates scope declarations from plugin comment
+ * mutations.
+ */
+export function getEngineInlineScopeConfig(
+  sourceCode: SourceCode,
+): EngineInlineScopeConfig {
+  return engineInlineScopeConfigProviders.get(sourceCode)?.() ?? {};
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -294,13 +322,13 @@ export interface SourceCodeBuildInput {
    * the full text tokenizer just to recover the same comments. Tokenize is
    * still invoked lazily if a rule asks for the full token stream.
    *
-   * Shape from the Go frame: `{ type: 'Line' | 'Block', value, start, end }`.
-   * The frame omits shebang comments — we synthesize a Shebang entry
-   * here when `text` starts with `#!`, matching ESLint's getAllComments
+   * Shape from the Go frame: `{ type: 'Line' | 'Block' | 'Shebang', value, start, end }`.
+   * Standalone callers that omit a leading shebang entry still get one
+   * synthesized when `text` starts with `#!`, matching ESLint's getAllComments
    * contract on shebang files.
    */
   parsedComments?: ReadonlyArray<{
-    type: 'Line' | 'Block';
+    type: 'Line' | 'Block' | 'Shebang';
     value: string;
     start: number;
     end: number;
@@ -335,23 +363,20 @@ export const LINE_TERMINATOR_RE = /\r\n|[\r\n\u2028\u2029]/g;
 /**
  * Build ESLint-shape `Comment[]` from the Go-projected compact comment list.
  *
- * Go projects `{ type: 'Line' | 'Block', value, start, end }`. ESLint
- * rules expect `{ type, value, range: [start, end], loc: {start, end} }`
+ * Go projects `{ type: 'Line' | 'Block' | 'Shebang', value, start, end }`.
+ * ESLint rules expect `{ type, value, range: [start, end], loc: {start, end} }`
  * where loc positions are 1-indexed line + 0-indexed column. Building
  * those four extra fields per comment is O(N_comments) and skips the
- * O(text_length) full text scan the a full-text scan would have
+ * O(text_length) full text scan that a full-text scan would have
  * paid for the same comment list.
  *
- * Shebang handling: Go excludes shebang trivia from the comment column
- * (they're file-preamble metadata in its grammar), but ESLint's
- * `getAllComments` contract treats shebang as a leading `Shebang`-type
- * comment so rules that inspect the entire comment stream see it. We
- * detect the shebang by literal `#!` prefix on the text and synthesize
- * one entry, matching ESLint's behaviour bit-for-bit.
+ * Shebang handling: Go frames project shebang trivia directly (`type: 'Shebang'`).
+ * Standalone `createSourceCode` callers that omit it fall back to detecting a
+ * leading `#!` prefix on `text` so `getAllComments` matches ESLint bit-for-bit.
  */
 function buildCommentsFromParsed(
   parsedComments: ReadonlyArray<{
-    type: 'Line' | 'Block';
+    type: 'Line' | 'Block' | 'Shebang';
     value: string;
     start: number;
     end: number;
@@ -360,10 +385,14 @@ function buildCommentsFromParsed(
   lso: number[],
 ): Comment[] {
   const out: Comment[] = [];
-  // The projected comment column excludes shebang trivia. SourceCode exposes
-  // the leading shebang as a comment, matching ESLint's public API.
+  // Go frames project shebang trivia directly (`type: 'Shebang'`). Keep the
+  // leading `#!` fallback only when a standalone caller omits it.
+  const hasProjectedShebang =
+    parsedComments.length > 0 && parsedComments[0].type === 'Shebang';
   const hasShebang =
-    text.charCodeAt(0) === 0x23 /* # */ && text.charCodeAt(1) === 0x21; /* ! */
+    !hasProjectedShebang &&
+    text.charCodeAt(0) === 0x23 /* # */ &&
+    text.charCodeAt(1) === 0x21; /* ! */
   for (let i = 0; i < parsedComments.length; i++) {
     const c = parsedComments[i];
     // SourceCode's direct API also accepts a caller-provided leading Line entry.
@@ -442,6 +471,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     SourceCode['getDisableDirectives']
   > | null = null;
   let _engineDisableDirectives: readonly EngineDisableDirective[] | null = null;
+  let _engineInlineScopeConfig: EngineInlineScopeConfig | null = null;
   const ensureParsedInlineDirectives = (): ReadonlyArray<{
     readonly commentIndex: number;
     readonly parsed: ParsedInlineDirective;
@@ -1515,6 +1545,54 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     }
     _engineDisableDirectives = directives;
     return _engineDisableDirectives;
+  });
+
+  engineInlineScopeConfigProviders.set(sc, () => {
+    if (_engineInlineScopeConfig != null) return _engineInlineScopeConfig;
+    const entries = ensureParsedInlineDirectives();
+    let inlineGlobals: Record<
+      string,
+      { value: InlineGlobalEntry['value']; comments: Comment[] }
+    > | null = null;
+    let exportedVariables: Set<string> | null = null;
+    let comments: Comment[] | null = null;
+    for (const { commentIndex, parsed } of entries) {
+      if (parsed.label === 'global' || parsed.label === 'globals') {
+        comments ??= ensureComments();
+        const comment = comments[commentIndex];
+        const parsedGlobals = parseGlobalComment(parsed.value);
+        for (const [name, rawSetting] of Object.entries(parsedGlobals)) {
+          const mode = normalizeGlobalAccess(rawSetting);
+          if (mode == null) continue;
+          if (inlineGlobals === null) {
+            inlineGlobals = Object.create(null) as Record<
+              string,
+              { value: InlineGlobalEntry['value']; comments: Comment[] }
+            >;
+          }
+          const existing = inlineGlobals[name];
+          if (existing) {
+            existing.comments.push(comment);
+            existing.value = mode;
+          } else {
+            inlineGlobals[name] = { value: mode, comments: [comment] };
+          }
+        }
+      } else if (parsed.label === 'exported') {
+        const names = parseExportedComment(parsed.value);
+        if (names.length > 0) {
+          exportedVariables ??= new Set<string>();
+          for (const name of names) {
+            exportedVariables.add(name);
+          }
+        }
+      }
+    }
+    _engineInlineScopeConfig = {
+      inlineGlobals: inlineGlobals ?? undefined,
+      exportedVariables: exportedVariables ?? undefined,
+    };
+    return _engineInlineScopeConfig;
   });
 
   return sc;

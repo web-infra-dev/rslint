@@ -103,6 +103,12 @@ func scanTokensAndCommentsInto(
 	if comments == nil {
 		comments = make([]projectedComment, 0, 8)
 	}
+	if shebang := scanner.GetShebang(file.Text()); shebang != "" {
+		if uint64(len(tokens))*9+uint64(len(comments)+1)*12 > uint64(budget) {
+			panic(errors.New("ESTree token columns do not fit frame encoding"))
+		}
+		comments = append(comments, projectedComment{kind: 2, start: 0, end: offsets.At(len(shebang))})
+	}
 	for kind := scan.Scan(); kind != ast.KindEndOfFile; kind = scan.Scan() {
 		if uint64(len(tokens))*9+uint64(len(comments))*12+18 > uint64(budget) {
 			panic(errors.New("ESTree token columns do not fit frame encoding"))

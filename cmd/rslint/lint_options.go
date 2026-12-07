@@ -52,6 +52,12 @@ type lintArgs struct {
 	Positional      []string
 	GlobRoots       []rslintconfig.DirectoryIdentity
 	ScanDirectories map[string][]string
+	// WorkingDirectory is the caller's native OS working directory from the IPC
+	// init payload (Node's physical `process.cwd()`). Kept un-normalized so
+	// plugin `context.cwd` preserves physical symlink resolution and native
+	// spellings (including literal backslashes on POSIX) even when `os.Getwd()`
+	// reflects a logical `$PWD`.
+	WorkingDirectory string
 	// FS is an optional run-scoped filesystem shared with Go config discovery.
 	// Native CLI supplies one cached instance so the later target/program phases
 	// reuse directory entries already read by the staged frontier.

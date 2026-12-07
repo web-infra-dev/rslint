@@ -1024,15 +1024,20 @@ func TestProgressivePluginPreservesJSXScope(t *testing.T) {
 				t.Fatal("expected progressive deferred plugin run")
 			}
 			var gotScope *EslintPluginJSXScope
+			var gotCwd string
 			outcome, err := presentation.run.Run(t.Context(), EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
 				if len(req.Files) != 1 {
 					return nil, fmt.Errorf("expected 1 file, got %d", len(req.Files))
 				}
 				gotScope = req.Files[0].JSXScope
+				gotCwd = req.Cwd
 				return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
 			}))
 			if err := errors.Join(err, outcome.DispatchError); err != nil {
 				t.Fatal(err)
+			}
+			if gotCwd != raw.GetCurrentDirectory() {
+				t.Fatalf("detached progressive plugin request Cwd = %q, want %q", gotCwd, raw.GetCurrentDirectory())
 			}
 			if gotScope == nil {
 				t.Fatal("detached progressive plugin request dropped JSXScope")
@@ -1047,6 +1052,41 @@ func TestProgressivePluginPreservesJSXScope(t *testing.T) {
 				t.Fatalf("JSXScope = {Pragma:%v, Fragment:%v}, want {Pragma:%v, Fragment:%v}", gotScope.Pragma, gotScope.Fragment, tc.wantPragma, tc.wantFragment)
 			}
 		})
+	}
+}
+
+func TestPipelinePluginGenerationCwdOverridesNativeCwd(t *testing.T) {
+	raw, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{"app.js": "const x = 1;\n"}, `{"allowJs":true,"noLib":true}`)
+	const nativePluginCwd = `/repo/with\slash`
+	generation := Generation{
+		Native: NativeGeneration{
+			Programs:         wrapTestPrograms(raw),
+			TargetsByProgram: [][]string{{paths["app.js"]}},
+			Cwd:              `/repo/with/slash`,
+			RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{Name: "plugin/check", IsEslintPluginRule: true}}
+			},
+		},
+		Target: TargetProjection{ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil }},
+		Plugin: &PluginGeneration{
+			Cwd:           nativePluginCwd,
+			ConfigForFile: func(string) EslintPluginFileConfig { return EslintPluginFileConfig{} },
+		},
+	}
+	var gotCwd string
+	_, err := RunPipeline(t.Context(), NewLintRequest(
+		pipelineTestProvider(generation, nil),
+		ObservationPolicy{Plugin: PluginConcurrentJoined},
+		EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			gotCwd = req.Cwd
+			return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+		}),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCwd != nativePluginCwd {
+		t.Fatalf("plugin request Cwd = %q, want %q", gotCwd, nativePluginCwd)
 	}
 }
 
