@@ -26,7 +26,10 @@
 
 import { describe, test, expect } from 'rstack/test';
 
-import { createSourceCode } from '../../../../rslint/src/eslint-plugin/source-code/source-code.js';
+import {
+  createSourceCode,
+  getEngineDisableDirectives,
+} from '../../../../rslint/src/eslint-plugin/source-code/source-code.js';
 import { createRuleContext } from '../../../../rslint/src/eslint-plugin/linter/context.js';
 import { buildDiagnostic } from '../../../../rslint/src/eslint-plugin/linter/diagnostic-builder.js';
 import { buildLineStartOffsets } from '../../../../rslint/src/languages/js/positions.js';
@@ -503,5 +506,82 @@ describe('buildDiagnostic reuses lsoCache for descriptor.loc path', () => {
     expect(diag).not.toBeNull();
     expect(diag!.startPos).toBe(0);
     expect(diag!.endPos).toBe(1);
+  });
+});
+
+describe('inline directive single-pass cache and immutable projection coordinates', () => {
+  test('parses projected comments exactly once across getInlineConfigNodes, getDisableDirectives, and getEngineDisableDirectives', () => {
+    const comments = Array.from(
+      { length: 100 },
+      (_, i) => `/* note ${i} */`,
+    ).join('\n');
+    const text = `${comments}\n/* eslint-disable */\nalert(1);\n`;
+    const parsed = projectSyntax('directives.js', text, 'module');
+    let valueReads = 0;
+    const instrumentedComments = parsed.comments.map((c) => {
+      const rawValue = c.value;
+      const entry = {
+        type: c.type,
+        start: c.start,
+        end: c.end,
+        value: rawValue,
+      };
+      Object.defineProperty(entry, 'value', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          valueReads++;
+          return rawValue;
+        },
+      });
+      return entry;
+    });
+
+    const sc = createSourceCode({
+      text,
+      ast: parsed.ast,
+      scopeManagerFactory: () => ({}),
+      parsedComments: instrumentedComments,
+    });
+
+    // Mutate plugin-facing Comment objects BEFORE any directive query.
+    const publicComments = sc.getAllComments();
+    expect(publicComments).toHaveLength(101);
+    publicComments[100].loc.start.line = 999;
+    publicComments[100].loc.end.line = 999;
+    publicComments[100].value = 'not-a-directive';
+    publicComments[100].type = 'Shebang';
+
+    // Reset counter after comment materialization so `valueReads` counts only
+    // directive-parsing reads across all three consumers.
+    valueReads = 0;
+
+    const inline1 = sc.getInlineConfigNodes();
+    const inline2 = sc.getInlineConfigNodes();
+    expect(inline1).toBe(inline2);
+    expect(inline1).toHaveLength(1);
+    expect(inline1[0]).toBe(publicComments[100]);
+
+    const disables1 = sc.getDisableDirectives();
+    const disables2 = sc.getDisableDirectives();
+    expect(disables1).toBe(disables2);
+    expect(disables1.directives).toHaveLength(1);
+    disables1.directives.pop();
+
+    const engineDirs1 = getEngineDisableDirectives(sc);
+    const engineDirs2 = getEngineDisableDirectives(sc);
+    expect(engineDirs1).toBe(engineDirs2);
+    expect(engineDirs1).toEqual([
+      {
+        type: 'disable',
+        value: '',
+        startLine: 101,
+        startColumn: 0,
+        endLine: 101,
+      },
+    ]);
+    // 100 ordinary comments + 1 disable comment = exactly 101 parse reads
+    // across all three consumers and repeated calls.
+    expect(valueReads).toBe(101);
   });
 });

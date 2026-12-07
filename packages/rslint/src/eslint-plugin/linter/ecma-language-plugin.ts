@@ -46,7 +46,10 @@ import {
   type ListenerFn,
   type RuleContext,
 } from './context.js';
-import { createSourceCode } from '../source-code/source-code.js';
+import {
+  createSourceCode,
+  getEngineDisableDirectives,
+} from '../source-code/source-code.js';
 import {
   takeFixParts,
   type Diagnostic,
@@ -619,23 +622,21 @@ function lintFileBody(
 
   // ── 7. apply disable directives (UTF-16 units) ──────────────────
   //
-  // Pulls comments via the first rule's SourceCode — every ruleContext
-  // shares the same source text so any of them works. The lazy tokenize
-  // inside SourceCode is cached, so this triggers at most one extra
-  // tokenize per file (zero if a rule already called getAllComments /
-  // similar during the visit pass).
+  // Reads engine-private directives directly from the worker-owned
+  // `sharedSourceCode` rather than a rule's `ctx.sourceCode`, so a plugin
+  // that wraps or replaces `ctx.sourceCode` on its own context cannot bypass
+  // file-wide disable directives.
   //
-  // Skip entirely when no rule contexts exist: zero rules → zero
-  // diagnostics → nothing to filter, and there's no SourceCode to pull
-  // comments from anyway.
+  // Skip entirely when no rule contexts or no staged diagnostics exist:
+  // zero diagnostics → nothing to filter, avoiding comment materialization on
+  // the clean-file hot path.
   const filteredDiagnostics =
-    ruleContexts.length === 0
+    ruleContexts.length === 0 || staged.length === 0
       ? staged
       : applyDisableDirectives({
-          comments: ruleContexts[0].ctx.sourceCode.getAllComments(),
+          directives: getEngineDisableDirectives(sharedSourceCode),
           diagnostics: staged,
           lineStartOffsets: lso,
-          textLength: sourceText.length,
         });
 
   // ── 8. UTF-16 → UTF-8 conversion + wire push ────────────────────
