@@ -3049,10 +3049,21 @@ func TestHandleLint_SymlinkedWorkspaceKeepsConfigAndPluginCwdConsistent(t *testi
 		wantPluginCwd  string
 	}{
 		{
-			name: "omitted workingDirectory keeps parent config and lexical cwd together",
+			name: "omitted workingDirectory keeps parent config discovery and physical plugin cwd",
 			req: api.LintRequest{
 				Patterns:        []string{"a.js"},
 				ConfigDiscovery: &api.ConfigDiscoveryRequest{},
+			},
+			wantConfigPath: parentConfig,
+			wantFilePath:   filepath.Join(logicalWorkspace, "a.js"),
+			wantPluginCwd:  physicalProject,
+		},
+		{
+			name: "explicit absolute symlink workingDirectory forwards symlink to plugins",
+			req: api.LintRequest{
+				WorkingDirectory: logicalWorkspace,
+				Patterns:         []string{"a.js"},
+				ConfigDiscovery:  &api.ConfigDiscoveryRequest{},
 			},
 			wantConfigPath: parentConfig,
 			wantFilePath:   filepath.Join(logicalWorkspace, "a.js"),
@@ -3132,11 +3143,12 @@ func TestHandleLint_SymlinkedWorkspaceKeepsConfigAndPluginCwdConsistent(t *testi
 		})
 	}
 
-	t.Run("resolvePluginWorkingDirectory anchors relative paths at physical cwd and preserves explicit absolute spellings", func(t *testing.T) {
+	t.Run("resolvePluginWorkingDirectory anchors omitted and relative paths at physical cwd and preserves explicit absolute spellings", func(t *testing.T) {
 		for _, tc := range []struct {
 			raw  string
 			want string
 		}{
+			{raw: "", want: physicalProject},
 			{raw: "../sibling", want: physicalSibling},
 			{raw: ".", want: physicalProject},
 			{raw: logicalWorkspace, want: logicalWorkspace},
@@ -3149,6 +3161,37 @@ func TestHandleLint_SymlinkedWorkspaceKeepsConfigAndPluginCwdConsistent(t *testi
 			if got != tc.want {
 				t.Fatalf("resolvePluginWorkingDirectory(%q) = %q, want %q", tc.raw, got, tc.want)
 			}
+		}
+	})
+
+	t.Run("built-in only request with relative workingDirectory succeeds after launch directory is removed", func(t *testing.T) {
+		launchDir := filepath.Join(baseDir, "ephemeral-launch")
+		projectDir := filepath.Join(baseDir, "builtin-project")
+		for _, dir := range []string{launchDir, projectDir} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", dir, err)
+			}
+		}
+		entry := filepath.Join(projectDir, "entry.js")
+		if err := os.WriteFile(entry, []byte("debugger;\n"), 0o644); err != nil {
+			t.Fatalf("write entry: %v", err)
+		}
+		t.Chdir(launchDir)
+		if err := os.Remove(launchDir); err != nil {
+			t.Fatalf("remove launch dir: %v", err)
+		}
+
+		resp, err := (&Handler{}).HandleLintWithContext(context.Background(), api.LintRequest{
+			Config:           json.RawMessage(`[{"files":["**/*.js"],"rules":{"no-debugger":"error"}}]`),
+			ConfigDirectory:  projectDir,
+			WorkingDirectory: ".",
+			Files:            []string{entry},
+		}, nil)
+		if err != nil {
+			t.Fatalf("HandleLintWithContext returned error after removing launch dir: %v", err)
+		}
+		if resp.ErrorCount != 1 || len(resp.Diagnostics) != 1 || resp.Diagnostics[0].RuleName != "no-debugger" {
+			t.Fatalf("diagnostics = %+v (errors=%d), want single no-debugger diagnostic", resp.Diagnostics, resp.ErrorCount)
 		}
 	})
 

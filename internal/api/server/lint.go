@@ -35,19 +35,15 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	// across requests (and race a future concurrent mode). Everything
 	// downstream (resolveRequestPath / config resolution / CreateCompilerHost /
 	// CreateProgram) takes this directory explicitly, so a local var suffices.
-	rawCwd := req.WorkingDirectory
-	if rawCwd == "" {
+	currentDirectory := req.WorkingDirectory
+	if currentDirectory == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return nil, fmt.Errorf("error getting current directory: %w", err)
 		}
-		rawCwd = cwd
+		currentDirectory = cwd
 	}
-	currentDirectory := tspath.NormalizePath(rawCwd)
-	pluginCwd, err := resolvePluginWorkingDirectory(rawCwd)
-	if err != nil {
-		return nil, fmt.Errorf("error resolving working directory %q: %w", rawCwd, err)
-	}
+	currentDirectory = tspath.NormalizePath(currentDirectory)
 
 	// Create filesystem
 	fs := utils.NewCachedDiskFS()
@@ -505,7 +501,13 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		return session.LoadAPI(projects, targetPlan, configDirectory, false)
 	}
 
+	var pluginCwd string
 	if len(pluginEntries) > 0 {
+		var err error
+		pluginCwd, err = resolvePluginWorkingDirectory(req.WorkingDirectory)
+		if err != nil {
+			return nil, fmt.Errorf("error resolving working directory %q: %w", req.WorkingDirectory, err)
+		}
 		if pluginConfigKeyByOwner == nil {
 			wireConfigDirectory := req.PluginConfigDirectory
 			if wireConfigDirectory == "" {
@@ -726,14 +728,17 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	return response, nil
 }
 
-// resolvePluginWorkingDirectory resolves a non-empty working directory into a
-// native absolute OS path for ESLint plugins (`PluginGeneration.Cwd`) without
-// altering tsgo's normalized `currentDirectory` or response path formatting.
-// Explicit absolute paths are cleaned verbatim (preserving explicit symlinks
-// and POSIX literal backslashes); relative paths anchor at the kernel's
-// physical cwd (`syscall.Getwd()` on non-Windows), matching Node's
-// `path.resolve()` and OS relative lookups.
+// resolvePluginWorkingDirectory resolves req.WorkingDirectory into a native
+// absolute OS path for ESLint plugins (`PluginGeneration.Cwd`) without altering
+// tsgo's normalized `currentDirectory` or response path formatting. Empty input
+// returns the kernel's physical cwd (`syscall.Getwd()` on non-Windows, matching
+// Node's `process.cwd()` and ESLint's default); explicit absolute paths are
+// cleaned verbatim (preserving explicit symlinks and POSIX literal
+// backslashes); relative paths anchor at the physical cwd.
 func resolvePluginWorkingDirectory(raw string) (string, error) {
+	if raw == "" {
+		return physicalGetwd()
+	}
 	if filepath.IsAbs(raw) {
 		return filepath.Clean(raw), nil
 	}

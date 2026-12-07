@@ -9,6 +9,7 @@ import (
 	"runtime/pprof"
 	"runtime/trace"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -143,7 +144,14 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	}
 	pluginCwd := args.WorkingDirectory
 	if pluginCwd == "" {
-		pluginCwd = rawCwd
+		if runtime.GOOS != "windows" {
+			if wd, wdErr := syscall.Getwd(); wdErr == nil && wd != "" {
+				pluginCwd = wd
+			}
+		}
+		if pluginCwd == "" {
+			pluginCwd = rawCwd
+		}
 	}
 	currentDirectory := tspath.NormalizePath(rawCwd)
 	workingDirectory := currentDirectory
