@@ -263,7 +263,7 @@ export function encodeBinaryTypeQuery(
     case 'isImplementationOfOverload':
       return nodeOp(33, query.args.node);
 
-    // TypeRequest (40..61)
+    // TypeRequest (40..63)
     case 'constraint':
       return idOp(40, query.args.id);
     case 'apparent':
@@ -308,6 +308,10 @@ export function encodeBinaryTypeQuery(
       return idOp(60, query.args.id);
     case 'classThisType':
       return idOp(61, query.args.id);
+    case 'isNullable':
+      return idOp(62, query.args.id);
+    case 'nonOptional':
+      return idOp(63, query.args.id);
 
     // SymbolRequest (65..79)
     case 'rootSymbols':

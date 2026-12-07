@@ -1797,6 +1797,330 @@ const cases: Case[] = [
     `,
     reports: 2,
   },
+  // Real community plugin rules exercising TS 6 compiler APIs
+  // (program.sourceFileToPackageName, node.symbol, implicit jsx-runtime/tslib, CJS JS).
+  {
+    name: 'no-floating-promises allowForKnownSafePromises resolves direct and nested duplicate packages',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'pkg-shared' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-shared/package.json': JSON.stringify({
+        name: 'pkg-shared',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-shared/index.d.ts':
+        'export interface SafeTask extends Promise<void> { readonly __shared: true; }\nexport declare function runDirect(): SafeTask;\n',
+      'node_modules/pkg-nested/package.json': JSON.stringify({
+        name: 'pkg-nested',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-nested/index.d.ts':
+        'import type { SafeTask } from "pkg-shared";\nexport declare function runNested(): SafeTask;\n',
+      'node_modules/pkg-nested/node_modules/pkg-shared/package.json':
+        JSON.stringify({
+          name: 'pkg-shared',
+          version: '2.0.0',
+          types: 'index.d.ts',
+        }),
+      'node_modules/pkg-nested/node_modules/pkg-shared/index.d.ts':
+        'export interface SafeTask extends Promise<void> { readonly __nested: true; }\n',
+      'node_modules/pkg-other/package.json': JSON.stringify({
+        name: 'pkg-other',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-other/index.d.ts':
+        'export interface SafeTask extends Promise<void> { readonly __other: true; }\nexport declare function runOther(): SafeTask;\n',
+    },
+    code: `
+      import { runDirect } from 'pkg-shared';
+      import { runNested } from 'pkg-nested';
+      import { runOther } from 'pkg-other';
+      interface SafeTask extends Promise<void> { readonly __local: true; }
+      declare function runLocal(): SafeTask;
+      runDirect();
+      runNested();
+      runOther();
+      runLocal();
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-floating-promises allowForKnownSafeCalls matches scoped package declarations',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafeCalls: [
+          { from: 'package', name: 'dispatch', package: '@acme/tasks' },
+          { from: 'package', name: 'enqueue', package: '@acme/jobs' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/@acme/tasks/package.json': JSON.stringify({
+        name: '@acme/tasks',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@acme/tasks/index.d.ts':
+        'export declare function dispatch(): Promise<void>;\nexport declare function unsafeRun(): Promise<void>;\n',
+      'node_modules/@types/acme__jobs/package.json': JSON.stringify({
+        name: '@types/acme__jobs',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/acme__jobs/index.d.ts':
+        'export declare function enqueue(): Promise<void>;\nexport declare function unsafeJob(): Promise<void>;\n',
+    },
+    code: `
+      import { dispatch, unsafeRun } from '@acme/tasks';
+      import { enqueue, unsafeJob } from '@acme/jobs';
+      dispatch();
+      unsafeRun();
+      enqueue();
+      unsafeJob();
+    `,
+    reports: 2,
+  },
+  {
+    name: 'only-throw-error allow package specifier and Error subclasses',
+    plugin: typedPlugin,
+    rule: 'only-throw-error',
+    options: [
+      {
+        allow: [{ from: 'package', name: 'AppError', package: 'pkg-err' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-err/package.json': JSON.stringify({
+        name: 'pkg-err',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-err/index.d.ts':
+        'export declare class AppError { code: string; }\n',
+    },
+    code: `
+      import { AppError } from 'pkg-err';
+      class SubError extends AppError {}
+      class CustomError extends Error {}
+      class Unrelated { code = 'x'; }
+      export function run(kind: number) {
+        if (kind === 0) throw new AppError();
+        if (kind === 1) throw new SubError();
+        if (kind === 2) throw new CustomError('ok');
+        if (kind === 3) throw new Unrelated();
+        throw 'boom';
+      }
+    `,
+    reports: 3,
+  },
+  {
+    name: 'prefer-promise-reject-errors allow package specifier',
+    plugin: typedPlugin,
+    rule: 'prefer-promise-reject-errors',
+    options: [
+      {
+        allow: [{ from: 'package', name: 'AppError', package: 'pkg-err' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-err/package.json': JSON.stringify({
+        name: 'pkg-err',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-err/index.d.ts':
+        'export declare class AppError { code: string; }\n',
+    },
+    code: `
+      import { AppError } from 'pkg-err';
+      export const ok1 = Promise.reject(new AppError());
+      export const ok2 = Promise.reject(new Error('ok'));
+      export const bad = Promise.reject('not-an-error');
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-misused-spread allow package specifier with class, promise, string and empty tuple',
+    plugin: typedPlugin,
+    rule: 'no-misused-spread',
+    options: [
+      {
+        allow: [{ from: 'package', name: 'SafeBag', package: 'pkg-bag' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-bag/package.json': JSON.stringify({
+        name: 'pkg-bag',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-bag/index.d.ts':
+        'export declare class SafeBag { count: number; }\n',
+    },
+    code: `
+      import { SafeBag } from 'pkg-bag';
+      class Box { value = 1; method() { return this.value; } }
+      declare const bag: SafeBag;
+      declare const promise: Promise<number>;
+      declare const text: string;
+      const empty: [] = [];
+      const plain = { a: 1 };
+      export const okBag = { ...bag };
+      export const okEmpty = [...empty];
+      export const okPlain = { ...plain };
+      export const badPromise = { ...promise };
+      export const badClass = { ...new Box() };
+      export const badString = [...text];
+    `,
+    reports: 3,
+  },
+  {
+    name: 'no-deprecated allow package specifier filters allowed vs disallowed package deprecations',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    options: [
+      {
+        allow: [{ from: 'package', name: 'LegacyApi', package: 'pkg-legacy' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-legacy/package.json': JSON.stringify({
+        name: 'pkg-legacy',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-legacy/index.d.ts': [
+        '/** @deprecated */',
+        'export declare function LegacyApi(): void;',
+        '/** @deprecated */',
+        'export declare function OtherOld(): void;',
+      ].join('\n'),
+    },
+    code: `
+      import { LegacyApi, OtherOld } from 'pkg-legacy';
+      LegacyApi();
+      OtherOld();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'restrict-template-expressions allow package specifier and subtype',
+    plugin: typedPlugin,
+    rule: 'restrict-template-expressions',
+    options: [
+      {
+        allow: [{ from: 'package', name: 'Formatted', package: 'pkg-fmt' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-fmt/package.json': JSON.stringify({
+        name: 'pkg-fmt',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-fmt/index.d.ts':
+        'export interface Formatted { raw: string; }\n',
+    },
+    code: `
+      import type { Formatted } from 'pkg-fmt';
+      interface SubFormatted extends Formatted { extra: number; }
+      interface Plain { a: number; }
+      declare const sub: SubFormatted;
+      declare const plain: Plain;
+      export const ok = \`\${sub}\`;
+      export const bad = \`\${plain}\`;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-deprecated with implicit react-jsx and importHelpers packages',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    extension: 'tsx',
+    compilerOptions: {
+      jsx: 'react-jsx',
+      importHelpers: true,
+      target: 'ES2017',
+    },
+    options: [
+      {
+        allow: [{ from: 'package', name: 'SafeLegacy', package: 'pkg-ui' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/react/package.json': JSON.stringify({
+        name: 'react',
+        version: '18.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/react/index.d.ts': 'export {};\n',
+      'node_modules/react/jsx-runtime.d.ts': [
+        'export declare function jsx(type: unknown, props: unknown): unknown;',
+        'export declare function jsxs(type: unknown, props: unknown): unknown;',
+        'export declare const Fragment: symbol;',
+        'export namespace JSX { interface IntrinsicElements { div: { title?: string }; } }',
+      ].join('\n'),
+      'node_modules/tslib/package.json': JSON.stringify({
+        name: 'tslib',
+        version: '2.6.0',
+        types: 'tslib.d.ts',
+      }),
+      'node_modules/tslib/tslib.d.ts':
+        'export declare function __assign(t: any, ...args: any[]): any;\n',
+      'node_modules/pkg-ui/package.json': JSON.stringify({
+        name: 'pkg-ui',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-ui/index.d.ts': [
+        '/** @deprecated */',
+        'export declare function SafeLegacy(): string;',
+        '/** @deprecated */',
+        'export declare function OldWidget(): string;',
+      ].join('\n'),
+    },
+    code: `
+      import { SafeLegacy, OldWidget } from 'pkg-ui';
+      export const view = <div title={SafeLegacy()}>{OldWidget()}</div>;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-deprecated in checked CommonJS JS with exports and function property assignments',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    extension: 'js',
+    dependencies: {
+      'legacy-cjs.js': [
+        'function widget() { return 1; }',
+        '/** @deprecated Use widget.v2 */',
+        'widget.v1 = 1;',
+        'widget.v2 = 2;',
+        '/** @deprecated Use fresh */',
+        'exports.oldHelper = function () { return 0; };',
+        'exports.widget = widget;',
+      ].join('\n'),
+    },
+    code: `
+      const cjs = require('./legacy-cjs.js');
+      export const a = cjs.oldHelper();
+      export const b = cjs.widget.v1;
+      export const c = cjs.widget.v2;
+    `,
+    reports: 2,
+  },
 ];
 
 function normMessages(messages: any[]) {
@@ -2243,5 +2567,172 @@ export const used = plain.a;
     } finally {
       await cleanupTempDir(directory);
     }
+  }
+});
+
+test('custom typed rule using TS 6 compiler APIs (isNullableType, getNonOptionalType, symbol.parent, node.symbol, sourceFileToPackageName) matches ESLint', async () => {
+  const directory = mkdtempSync(
+    resolve(root, 'packages/rslint-test-tools/.type-services-'),
+  );
+  const file = resolve(directory, 'input.ts');
+  const config = resolve(directory, 'tsconfig.json');
+  const code = [
+    'import { createStore } from "effector";',
+    'export interface Holder { req: { value: number }; opt?: { value: number }; }',
+    'export class Service {',
+    '  run(h: Holder | undefined) {',
+    '    const a = h?.req.value;',
+    '    const b = h?.opt?.value;',
+    '    return [a, b, createStore(1)];',
+    '  }',
+    '}',
+    'export enum Status { Active = 1 }',
+    'export const maybe: string | null = null;',
+  ].join('\n');
+  writeFileSync(file, code + '\n');
+  writeFileSync(
+    config,
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        target: 'ES2022',
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        skipLibCheck: true,
+      },
+      include: ['input.ts'],
+    }),
+  );
+
+  const customRule = {
+    meta: {
+      type: 'problem' as const,
+      schema: [],
+      messages: {
+        info: '{{text}}',
+      },
+    },
+    create(context: any) {
+      const services = context.sourceCode.parserServices;
+      const checker = services.program.getTypeChecker();
+      const report = (node: any, text: string) =>
+        context.report({ node, messageId: 'info', data: { text } });
+
+      return {
+        Program(node: any) {
+          const pkgMap = services.program
+            .sourceFileToPackageName as ReadonlyMap<string, string>;
+          const effectorEntries = [...pkgMap.entries()].filter(([, name]) =>
+            name.startsWith('effector'),
+          );
+          const hasAll = effectorEntries.every(
+            ([key, val]) => pkgMap.has(key) && pkgMap.get(key) === val,
+          );
+          report(
+            node,
+            `pkg:${pkgMap.size > 0}:${effectorEntries.length > 0}:${hasAll}`,
+          );
+        },
+        MethodDefinition(node: any) {
+          const tsNode = services.esTreeNodeToTSNodeMap.get(node);
+          const sym = tsNode.symbol;
+          report(
+            node,
+            `method:${sym?.name ?? 'none'}:parent=${sym?.parent?.name ?? 'none'}`,
+          );
+        },
+        TSEnumMember(node: any) {
+          const tsNode = services.esTreeNodeToTSNodeMap.get(node);
+          const sym = tsNode.symbol;
+          report(
+            node,
+            `enumMember:${sym?.name ?? 'none'}:parent=${sym?.parent?.name ?? 'none'}`,
+          );
+        },
+        MemberExpression(node: any) {
+          const tsNode = services.esTreeNodeToTSNodeMap.get(node);
+          const type = checker.getTypeAtLocation(tsNode);
+          const nonOpt = type.getNonOptionalType();
+          report(
+            node,
+            `member:${node.property.name}:nullable=${type.isNullableType()}:nonOptChanged=${nonOpt !== type}:nonOptNullable=${nonOpt.isNullableType()}`,
+          );
+        },
+        VariableDeclarator(node: any) {
+          if (node.id?.name !== 'maybe') return;
+          const tsNode = services.esTreeNodeToTSNodeMap.get(node);
+          const type = checker.getTypeAtLocation(tsNode);
+          report(
+            node,
+            `var:${tsNode.symbol?.name ?? 'none'}:nullable=${type.isNullableType()}`,
+          );
+        },
+      };
+    },
+  };
+
+  const host = harness.createHost();
+  try {
+    const descriptor = host.request({
+      method: 'init',
+      config,
+    }) as TypeServiceDescriptor;
+    const encoded = host.request({ method: 'project', file });
+    const frame = Buffer.from(encoded.frame, 'base64');
+    const projection = {
+      ...encoded,
+      tree: Buffer.from(encoded.tree, 'base64'),
+    };
+    const plugin = { rules: { 'ts6-apis': customRule } };
+    const eslint = new Linter();
+    const expected = eslint.verify(
+      code + '\n',
+      [
+        {
+          files: ['**/*.ts'],
+          languageOptions: {
+            parser: tsParser,
+            parserOptions: { project: config, tsconfigRootDir: directory },
+          },
+          plugins: { custom: plugin },
+          rules: { 'custom/ts6-apis': 'error' },
+        },
+      ],
+      { filename: file },
+    );
+    expect(expected.filter((m) => m.fatal)).toEqual([]);
+    expect(expected.length).toBeGreaterThanOrEqual(7);
+
+    const client = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host.request({ method: 'query', query }), 'base64'),
+      host.source,
+      { maxFactsBytes: 1 << 20 },
+    );
+    try {
+      const handle = client.file(projection.binding);
+      const result = lintFile(
+        {
+          filePath: file,
+          frame,
+          rules: { 'custom/ts6-apis': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        { rules: new Map([['custom/ts6-apis', customRule]]) } as any,
+        handle.parserServicesFactory(projection),
+      );
+      expect(result.parseError).toBeUndefined();
+      expect(result.ruleErrors).toBeUndefined();
+      expect(normResult(result, code + '\n')).toEqual(normMessages(expected));
+    } finally {
+      client.close();
+    }
+  } finally {
+    tsParser.clearCaches();
+    await host.close();
+    await cleanupTempDir(directory);
   }
 });

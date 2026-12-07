@@ -250,11 +250,11 @@ func (q *Query) UnmarshalJSON(data []byte) error {
 		request = &NullableTypeRequest{}
 	case "typePredicateString":
 		request = &TypePredicateStringRequest{}
-	case "constraint", "apparent", "baseLiteral", "nonNullable", "properties",
-		"augmentedPropertiesOfType", "typeArguments", "isArray", "isArrayLike", "isTuple",
-		"numberIndexType", "stringIndexType", "typeRecord", "typeDetails", "declaredIndexInfos",
-		"awaited", "widened", "baseTypes", "defaultType", "indexInfos", "mappedFields",
-		"classThisType":
+	case "constraint", "apparent", "baseLiteral", "nonNullable", "isNullable", "nonOptional",
+		"properties", "augmentedPropertiesOfType", "typeArguments", "isArray", "isArrayLike",
+		"isTuple", "numberIndexType", "stringIndexType", "typeRecord", "typeDetails",
+		"declaredIndexInfos", "awaited", "widened", "baseTypes", "defaultType", "indexInfos",
+		"mappedFields", "classThisType":
 		request = &TypeRequest{Op: wire.Op}
 	case "rootSymbols", "mergedSymbol", "isArgumentsSymbol", "isUndefinedSymbol",
 		"aliasedSymbol", "immediateAliasedSymbol", "isUnknownSymbol", "exportsOfModule",
@@ -379,6 +379,7 @@ type SymbolFact struct {
 	Name, EscapedName string
 	Flags             uint32
 	CheckFlags        uint32
+	Parent            uint32
 	Declarations      []NodeRef
 	ValueDeclaration  *NodeRef
 	nodes             []*ast.Node

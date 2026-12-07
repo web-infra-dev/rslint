@@ -1611,7 +1611,7 @@ test('decodes deep diagnostic message chains above 64 levels and rejects cyclic 
   // Crafted cyclic diagnostic packet (chain pointing to its own list at offset 12)
   // must still be rejected cleanly without overflowing the stack.
   const cyclic = Buffer.alloc(12 + 4 + 44 + 4);
-  cyclic.writeUInt32LE(0x35535452, 0); // "RTS5"
+  cyclic.writeUInt32LE(0x36535452, 0); // "RTS6"
   cyclic.writeUInt32LE(15, 4); // packetDiagnostics
   cyclic.writeUInt32LE(12, 8); // root list offset
   cyclic.writeUInt32LE(1, 12); // count = 1
@@ -1629,7 +1629,7 @@ test('decodes deep diagnostic message chains above 64 levels and rejects cyclic 
   const childOffset = 12 + 4 + 44;
   const strOffset = childOffset + 4 + 44;
   const diamond = Buffer.alloc(strOffset + 4);
-  diamond.writeUInt32LE(0x35535452, 0);
+  diamond.writeUInt32LE(0x36535452, 0);
   diamond.writeUInt32LE(15, 4);
   diamond.writeUInt32LE(12, 8);
   diamond.writeUInt32LE(1, 12); // root count = 1

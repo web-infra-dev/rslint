@@ -256,14 +256,20 @@ func (d *syntaxSessionData) lookup(name string) *syntaxSourceEntry {
 	return nil
 }
 
+type PackageNameEntry struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+}
+
 type Descriptor struct {
-	SyntaxOnly        bool              `json:"syntaxOnly,omitempty,omitzero"`
-	Generation        uint32            `json:"generation"`
-	CurrentDirectory  string            `json:"currentDirectory"`
-	CompilerOptions   json.RawMessage   `json:"compilerOptions"`
-	LanguageVersion   core.ScriptTarget `json:"languageVersion,omitempty,omitzero"`
-	Sources           []Source          `json:"sources"`
-	DiagnosticSources []Source          `json:"diagnosticSources,omitempty"`
+	SyntaxOnly        bool               `json:"syntaxOnly,omitempty,omitzero"`
+	Generation        uint32             `json:"generation"`
+	CurrentDirectory  string             `json:"currentDirectory"`
+	CompilerOptions   json.RawMessage    `json:"compilerOptions"`
+	LanguageVersion   core.ScriptTarget  `json:"languageVersion,omitempty,omitzero"`
+	Sources           []Source           `json:"sources"`
+	DiagnosticSources []Source           `json:"diagnosticSources,omitempty"`
+	PackageNames      []PackageNameEntry `json:"packageNames"`
 }
 
 type Source struct {
@@ -615,6 +621,7 @@ func (s *Session) syntaxDescriptor() Descriptor {
 		CurrentDirectory: s.syntax.currentDirectory,
 		CompilerOptions:  s.syntax.compilerOptions,
 		LanguageVersion:  s.syntax.languageVersion,
+		PackageNames:     []PackageNameEntry{},
 	}
 }
 
@@ -679,6 +686,14 @@ func (s *Session) Descriptor() (Descriptor, error) {
 	}
 	for _, f := range s.sourceFiles {
 		d.Sources = append(d.Sources, s.source(f))
+	}
+	pkgEntries := s.program.SourceFilePackageNames()
+	d.PackageNames = make([]PackageNameEntry, len(pkgEntries))
+	for i, entry := range pkgEntries {
+		d.PackageNames[i] = PackageNameEntry{
+			Path: string(entry.Path),
+			Name: entry.Name,
+		}
 	}
 	return d, nil
 }

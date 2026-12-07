@@ -80,7 +80,7 @@ const (
 	recordTagSymbol    uint8 = 2
 	recordTagSignature uint8 = 3
 
-	// packetNonCacheableBit marks an RTS5 packet whose underlying checker fact
+	// packetNonCacheableBit marks an RTS6 packet whose underlying checker fact
 	// may mutate later in the same Session (e.g. transient merged symbols or
 	// context-sensitive signatures). Downstream JS caches must not retain it.
 	packetNonCacheableBit uint32 = 1 << 31
@@ -100,7 +100,7 @@ func recordTag(op Operation) uint8 {
 }
 
 func markPacketNonCacheable(packet []byte) {
-	if len(packet) >= 8 && string(packet[:4]) == "RTS5" {
+	if len(packet) >= 8 && string(packet[:4]) == "RTS6" {
 		kind := binary.LittleEndian.Uint32(packet[4:8])
 		binary.LittleEndian.PutUint32(packet[4:8], kind|packetNonCacheableBit)
 	}
@@ -123,7 +123,7 @@ func EncodePacket(result Result) ([]byte, error) {
 	case *TypeFact:
 		kind, words = packetType, 13
 	case *SymbolFact:
-		kind, words = packetSymbol, 6
+		kind, words = packetSymbol, 7
 	case *SignatureFact:
 		kind, words = packetSignature, 5
 	case NodeFacts:
@@ -156,7 +156,7 @@ func EncodePacket(result Result) ([]byte, error) {
 		return nil, errors.New("unsupported semantic fact")
 	}
 	w := packetWriter{data: make([]byte, 8+words*4), strings: make(map[string]uint32)}
-	copy(w.data, "RTS5")
+	copy(w.data, "RTS6")
 	w.put(4, kind)
 	switch fact := result.(type) {
 	case Handle:
@@ -280,6 +280,7 @@ func EncodePacket(result Result) ([]byte, error) {
 		if fact.Flags&uint32(ast.SymbolFlagsTransient) != 0 {
 			w.put(28, fact.CheckFlags+1)
 		}
+		w.put(32, fact.Parent)
 	case *EncodedTypeNode:
 		w.put(8, uint32(len(fact.tree)))
 		w.data = append(w.data, fact.tree...)

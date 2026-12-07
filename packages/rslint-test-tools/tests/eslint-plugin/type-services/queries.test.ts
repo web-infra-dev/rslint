@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'rstack/test';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import tsParser from '@typescript-eslint/parser';
 import ts from 'typescript';
@@ -1408,5 +1408,1008 @@ export { plain, sub, emptyTup, emptyTupLit, pairTup, fn, negated, str, tpl, call
     client?.close();
     await host.close();
     await cleanupTempDir(directory);
+  }
+});
+
+test('TS 6 compiler APIs (isNullableType, getNonOptionalType, symbol.parent, node.symbol, sourceFileToPackageName, hasNoDefaultLib) match TypeScript', async () => {
+  const dir = mkdtempSync(
+    resolve(root, 'packages/rslint-test-tools/.ts6-apis-'),
+  );
+  const file = resolve(dir, 'input.ts');
+  const scriptFile = resolve(dir, 'script.ts');
+  const depFile = resolve(dir, 'dep.ts');
+  const jsDocFile = resolve(dir, 'jsdoc.js');
+  const config = resolve(dir, 'tsconfig.json');
+  const looseConfig = resolve(dir, 'tsconfig.loose.json');
+
+  const tsCode = [
+    '/// <reference no-default-lib="true"/>',
+    'import DefaultEffector, { createStore as aliasedStore } from "effector";',
+    'import * as depNs from "./dep";',
+    'import { DepClass } from "./dep";',
+    'export { aliasedStore };',
+    'export default 42;',
+    'export const expConst = 1;',
+    'const localConst = 2;',
+    'export type TStr = string;',
+    'export type TNull = null;',
+    'export type TUndef = undefined;',
+    'export type TVoid = void;',
+    'export type TNever = never;',
+    'export type TAny = any;',
+    'export type TUnknown = unknown;',
+    'export type TStrNull = string | null;',
+    'export type TStrUndef = string | undefined;',
+    'export type TStrBoth = string | null | undefined;',
+    'export interface ChainBox { req: { leaf: number }; nullableReq: { leaf: number } | null; opt?: { leaf: number }; }',
+    'export function fn<T, U extends string | null>(b: ChainBox | undefined, t: T, u: U, optParam?: number) {',
+    '  const reqLeaf = b?.req.leaf;',
+    '  const nullableReqLeaf = b?.nullableReq.leaf;',
+    '  const optLeaf = b?.opt?.leaf;',
+    '  const sum = 1 + 2;',
+    '  const inner = 1;',
+    '  return { reqLeaf, nullableReqLeaf, optLeaf, sum, inner, t, u, optParam };',
+    '}',
+    'export class Cls<C> {',
+    '  prop = 1;',
+    '  static sProp = 2;',
+    '  constructor(public paramProp: number) {}',
+    '  method(x: number) { return x; }',
+    '  get getter() { return 1; }',
+    '  set getter(v: number) {}',
+    '}',
+    'export interface Iface<I> {',
+    '  m(): void;',
+    '  p?: number;',
+    '  (x: number): string;',
+    '  new (): Iface<I>;',
+    '  [k: string]: unknown;',
+    '}',
+    'export enum En { A = 1, B }',
+    'export namespace Ns {',
+    '  export interface Inner { flag: boolean; }',
+    '  export const nsVal = 1;',
+    '}',
+    'export type Mapped<M> = { [K in keyof M]: M[K] };',
+    'export type LiteralObj = { x: number };',
+    'export interface MergedIface { a: number; }',
+    'export interface MergedIface { b: string; }',
+    'export function MergedFn() {}',
+    'export namespace MergedFn { export const extra = 1; }',
+    'export type UnionShared = { shared: number; onlyA: 1 } | { shared: string; onlyB: 2 };',
+    'export declare const unionSharedVal: UnionShared;',
+    'export type GenericBox<T> = { item: T };',
+    'export const genericBoxVal: GenericBox<number> = { item: 1 };',
+    'export const objLit = { k: 1, localConst, m() {} };',
+    'export const arrow = (p: number) => p;',
+    'export const fnExpr = function named(p: number) { return p; };',
+    'export const clsExpr = class NamedCls { f = 1; };',
+    'export const { a: destructured } = { a: 1 };',
+    'export const keepImports = [DefaultEffector, depNs, DepClass];',
+  ].join('\n');
+
+  const expandoFile = resolve(dir, 'expando.ts');
+  writeFileSync(
+    expandoFile,
+    'export function expandoFn() {}\nexpandoFn.tag = 1;\nexpandoFn["extra"] = 2;\n',
+  );
+
+  const defineFile = resolve(dir, 'define.js');
+  writeFileSync(
+    defineFile,
+    [
+      'function Factory() {}',
+      'Object.defineProperty(Factory, "answer", { value: 42 });',
+      'function helper(target) {',
+      '  Object.defineProperty(target, "ignored", { value: 1 });',
+      '}',
+      'class Box { constructor() { this.inst = 1; } }',
+      'exports.exportedProp = 1;',
+      'exports["bracketProp"] = 2;',
+      '',
+    ].join('\n'),
+  );
+
+  const bracketExportFile = resolve(dir, 'cjs-bracket.js');
+  writeFileSync(
+    bracketExportFile,
+    'function BracketTarget() {}\nmodule["exports"] = BracketTarget;\n',
+  );
+
+  const callsFile = resolve(dir, 'calls.ts');
+  writeFileSync(
+    callsFile,
+    [
+      'function f() { return 1; }',
+      'const box = { v: 1 };',
+      ...Array.from({ length: 100 }, () => 'f();'),
+      'let x = box.v;',
+      'x = 2;',
+      'export { x };',
+      '',
+    ].join('\n'),
+  );
+
+  // Nested duplicate package install: pkg-a -> (pkg-b, pkg-shared), pkg-c -> (second physical pkg-shared).
+  const pkgFiles: Record<string, string> = {
+    'node_modules/pkg-a/package.json': JSON.stringify({
+      name: 'pkg-a',
+      version: '1.0.0',
+      types: 'index.d.ts',
+    }),
+    'node_modules/pkg-a/index.d.ts':
+      'import { b } from "pkg-b";\nimport { s } from "pkg-shared";\nexport declare const a: [typeof b, typeof s];\n',
+    'node_modules/pkg-b/package.json': JSON.stringify({
+      name: 'pkg-b',
+      version: '1.0.0',
+      types: 'index.d.ts',
+    }),
+    'node_modules/pkg-b/index.d.ts': 'export declare const b: number;\n',
+    'node_modules/pkg-a/node_modules/pkg-shared/package.json': JSON.stringify({
+      name: 'pkg-shared',
+      version: '1.0.0',
+      types: 'index.d.ts',
+    }),
+    'node_modules/pkg-a/node_modules/pkg-shared/index.d.ts':
+      'export declare const s: string;\n',
+    'node_modules/pkg-c/package.json': JSON.stringify({
+      name: 'pkg-c',
+      version: '1.0.0',
+      types: 'index.d.ts',
+    }),
+    'node_modules/pkg-c/index.d.ts':
+      'import { s } from "pkg-shared";\nexport declare const c: typeof s;\n',
+    'node_modules/pkg-c/node_modules/pkg-shared/package.json': JSON.stringify({
+      name: 'pkg-shared',
+      version: '1.0.0',
+      types: 'index.d.ts',
+    }),
+    'node_modules/pkg-c/node_modules/pkg-shared/index.d.ts':
+      'export declare const s: string;\n',
+  };
+  for (const [relPath, content] of Object.entries(pkgFiles)) {
+    const absPath = resolve(dir, relPath);
+    mkdirSync(resolve(absPath, '..'), { recursive: true });
+    writeFileSync(absPath, content);
+  }
+  const nestedPkgEntryFile = resolve(dir, 'nested-pkgs.ts');
+  writeFileSync(
+    nestedPkgEntryFile,
+    'import { a } from "pkg-a";\nimport { c } from "pkg-c";\nexport const pkgTuple = [a, c];\n',
+  );
+
+  const jsCode = [
+    '/** @typedef {{ prop: number }} JsTypedef */',
+    '/**',
+    ' * @typedef {Object} ObjTypedef',
+    ' * @property {string} label',
+    ' */',
+    '/**',
+    ' * @typedef {Object[]} ArrTypedef',
+    ' * @property {number} x',
+    ' */',
+    '/** @callback JsCallback',
+    ' * @param {string} arg',
+    ' * @returns {void}',
+    ' */',
+    '/**',
+    ' * @returns {{ ok: boolean }}',
+    ' */',
+    'export function retDoc(/** doc */ a) { return { ok: Boolean(a) }; }',
+    'export const jsVal = 1;',
+  ].join('\n');
+
+  writeFileSync(file, tsCode + '\n');
+  writeFileSync(scriptFile, 'const onlyScript = 1;\n');
+  writeFileSync(
+    depFile,
+    'export class DepClass { depMethod() { return 1; } }\n',
+  );
+  writeFileSync(jsDocFile, jsCode + '\n');
+  writeFileSync(
+    config,
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        allowJs: true,
+        checkJs: true,
+        target: 'esnext',
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        lib: ['es2022'],
+        types: [],
+        skipLibCheck: true,
+      },
+      files: [
+        'input.ts',
+        'script.ts',
+        'dep.ts',
+        'jsdoc.js',
+        'expando.ts',
+        'define.js',
+        'cjs-bracket.js',
+        'calls.ts',
+        'nested-pkgs.ts',
+      ],
+    }),
+  );
+  writeFileSync(
+    looseConfig,
+    JSON.stringify({
+      compilerOptions: {
+        strictNullChecks: false,
+        target: 'esnext',
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        lib: ['es2022'],
+        types: [],
+        skipLibCheck: true,
+      },
+      files: ['input.ts'],
+    }),
+  );
+
+  const host = harness.createHost();
+  let closeOwner: (() => void) | undefined;
+  let closeLoose: (() => void) | undefined;
+  let closeSyntaxOnly: (() => void) | undefined;
+  let closeZeroBudget: (() => void) | undefined;
+  let declarationSymbolQueries = 0;
+  try {
+    const descriptor = host.request({ method: 'init', config });
+    let depSyntaxReads = 0;
+    const depFileLower = depFile.replaceAll('\\', '/').toLowerCase();
+    const trackingSource: typeof host.source = (scope, requested, metaOnly) => {
+      if (
+        requested.replaceAll('\\', '/').toLowerCase() === depFileLower &&
+        !metaOnly
+      ) {
+        depSyntaxReads++;
+      }
+      return host.source(scope, requested, metaOnly);
+    };
+    const owner = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) => {
+        if (query.op === 'declarationSymbol') declarationSymbolQueries++;
+        return Buffer.from(host.request({ method: 'query', query }), 'base64');
+      },
+      trackingSource,
+      { maxFactsBytes: 1 << 18 },
+    );
+    closeOwner = () => owner.close();
+
+    const parsed = ts.getParsedCommandLineOfConfigFile(
+      config,
+      {},
+      { ...ts.sys, onUnRecoverableConfigFileDiagnostic() {} },
+    )!;
+    const reference = ts.createProgram(parsed.fileNames, parsed.options);
+
+    const exercise = (p: ts.Program) => {
+      const c = p.getTypeChecker() as ts.TypeChecker & {
+        isNullableType(t: ts.Type): boolean;
+        getNonOptionalType(t: ts.Type): ts.Type;
+      };
+      const src = p.getSourceFile(file)!;
+      const scriptSrc = p.getSourceFile(scriptFile)!;
+      const jsSrc = p.getSourceFile(jsDocFile)!;
+
+      const aliases = [
+        'TStr',
+        'TNull',
+        'TUndef',
+        'TVoid',
+        'TNever',
+        'TAny',
+        'TUnknown',
+        'TStrNull',
+        'TStrUndef',
+        'TStrBoth',
+      ];
+      const findDecl = (sf: ts.SourceFile, name: string) =>
+        sf.statements.find((st) => {
+          const decl = ts.isVariableStatement(st)
+            ? st.declarationList.declarations[0]
+            : (st as ts.DeclarationStatement);
+          const n = ts.getNameOfDeclaration(decl);
+          return n && ts.isIdentifier(n) && n.text === name;
+        })!;
+
+      const nullability = aliases.map((name) => {
+        const t = c.getTypeAtLocation(findDecl(src, name)) as ts.Type & {
+          isNullableType(): boolean;
+          getNonOptionalType(): ts.Type;
+        };
+        return [
+          name,
+          t.isNullableType(),
+          c.isNullableType(t),
+          c.typeToString(t.getNonOptionalType()),
+          c.typeToString(c.getNonOptionalType(t)),
+        ];
+      });
+
+      const fnDecl = findDecl(src, 'fn') as ts.FunctionDeclaration;
+      const paramNullability = fnDecl.parameters.map((param) => {
+        const t = c.getTypeAtLocation(param) as ts.Type & {
+          isNullableType(): boolean;
+          getNonOptionalType(): ts.Type;
+        };
+        return [
+          (param.name as ts.Identifier).text,
+          t.isNullableType(),
+          c.typeToString(t.getNonOptionalType()),
+        ];
+      });
+
+      type TypeWithTS6Methods = ts.Type & {
+        isNullableType(): boolean;
+        getNonOptionalType(): TypeWithTS6Methods;
+      };
+      type SymbolWithParent = ts.Symbol & {
+        parent?: SymbolWithParent;
+      };
+      const chainResults: [string, boolean, string, boolean, boolean][] = [];
+      const walkChain = (node: ts.Node) => {
+        if (ts.isPropertyAccessExpression(node)) {
+          const t = c.getTypeAtLocation(node) as TypeWithTS6Methods;
+          const nonOpt = t.getNonOptionalType();
+          chainResults.push([
+            node.name.text,
+            t.isNullableType(),
+            c.typeToString(nonOpt),
+            nonOpt !== t,
+            nonOpt.isNullableType(),
+          ]);
+        }
+        ts.forEachChild(node, walkChain);
+      };
+      walkChain(fnDecl.body!);
+
+      const symbolWithParent = (sym: ts.Symbol | undefined) => {
+        const s = sym as SymbolWithParent | undefined;
+        return s
+          ? [s.name, s.parent?.name ?? null, s.parent?.parent?.name ?? null]
+          : null;
+      };
+
+      const clsDecl = findDecl(src, 'Cls') as ts.ClassDeclaration;
+      const ifaceDecl = findDecl(src, 'Iface') as ts.InterfaceDeclaration;
+      const enumDecl = findDecl(src, 'En') as ts.EnumDeclaration;
+      const nsDecl = findDecl(src, 'Ns') as ts.ModuleDeclaration;
+      const nsBody = nsDecl.body as ts.ModuleBlock;
+      const innerIface = nsBody.statements[0] as ts.InterfaceDeclaration;
+      const boxVar = (findDecl(src, 'genericBoxVal') as ts.VariableStatement)
+        .declarationList.declarations[0];
+      const boxItemProp = c.getTypeAtLocation(boxVar).getProperty('item');
+      const unionSharedVar = (
+        findDecl(src, 'unionSharedVal') as ts.VariableStatement
+      ).declarationList.declarations[0];
+      const unionSharedProp = c
+        .getTypeAtLocation(unionSharedVar)
+        .getProperty('shared');
+      const mergedIfaceSym = c.getSymbolAtLocation(
+        (findDecl(src, 'MergedIface') as ts.InterfaceDeclaration).name,
+      );
+      const mergedFnSym = c.getSymbolAtLocation(
+        (findDecl(src, 'MergedFn') as ts.FunctionDeclaration).name!,
+      );
+      const clsProtoSym = c
+        .getSymbolAtLocation(clsDecl.name!)
+        ?.exports?.get('prototype' as ts.__String);
+
+      const parents = {
+        cls: symbolWithParent(c.getSymbolAtLocation(clsDecl.name!)),
+        clsProto: symbolWithParent(clsProtoSym),
+        clsMembers: clsDecl.members.map((m) =>
+          symbolWithParent((m as ts.Node & { symbol?: ts.Symbol }).symbol),
+        ),
+        ifaceMembers: ifaceDecl.members.map((m) =>
+          symbolWithParent((m as ts.Node & { symbol?: ts.Symbol }).symbol),
+        ),
+        enumMembers: enumDecl.members.map((m) =>
+          symbolWithParent((m as ts.Node & { symbol?: ts.Symbol }).symbol),
+        ),
+        nsInner: symbolWithParent(c.getSymbolAtLocation(innerIface.name)),
+        nsInnerProp: symbolWithParent(
+          (innerIface.members[0] as ts.Node & { symbol?: ts.Symbol }).symbol,
+        ),
+        localConst: symbolWithParent(
+          c.getSymbolAtLocation(
+            (findDecl(src, 'localConst') as ts.VariableStatement)
+              .declarationList.declarations[0].name,
+          ),
+        ),
+        boxItemProp: symbolWithParent(boxItemProp),
+        unionSharedProp: symbolWithParent(unionSharedProp),
+        mergedIface: symbolWithParent(mergedIfaceSym),
+        mergedIfaceB: symbolWithParent(
+          mergedIfaceSym?.members?.get('b' as ts.__String),
+        ),
+        mergedFnExtra: symbolWithParent(
+          mergedFnSym?.exports?.get('extra' as ts.__String),
+        ),
+      };
+
+      // Walk all nodes in input.ts, script.ts, and jsdoc.js and record node.symbol names
+      const collectNodeSymbols = (sf: ts.SourceFile, includeJsDoc = false) => {
+        const entries: [string, string | null][] = [];
+        const visit = (node: ts.Node) => {
+          const sym = (node as ts.Node & { symbol?: ts.Symbol }).symbol;
+          if (sym) {
+            entries.push([ts.SyntaxKind[node.kind], sym.name]);
+          }
+          if (includeJsDoc) {
+            const docs = (node as ts.Node & { jsDoc?: readonly ts.Node[] })
+              .jsDoc;
+            if (docs) {
+              for (const doc of docs) visit(doc);
+            }
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(sf);
+        return entries;
+      };
+
+      // Program.sourceFileToPackageName ReadonlyMap parity (exact size, nested duplicate installs, and insertion order)
+      const pkgMap = (
+        p as ts.Program & {
+          sourceFileToPackageName: ReadonlyMap<string, string>;
+        }
+      ).sourceFileToPackageName;
+      const pkgEntries = [...pkgMap.entries()];
+      const pkgKeys = [...pkgMap.keys()];
+      const pkgValues = [...pkgMap.values()];
+      const forEachEntries: [string, string][] = [];
+      const marker = { tag: 'ctx' };
+      pkgMap.forEach(function (
+        this: typeof marker,
+        value: string,
+        key: string,
+        mapRef: ReadonlyMap<string, string>,
+      ) {
+        expect(this).toBe(marker);
+        expect(mapRef).toBe(pkgMap);
+        forEachEntries.push([key, value]);
+      }, marker);
+      const effectorPath = pkgEntries.find(([, v]) =>
+        v.startsWith('effector'),
+      )?.[0];
+      const nestedSharedPath = pkgEntries.find(([k]) =>
+        k.includes('/pkg-c/node_modules/pkg-shared/'),
+      )?.[0];
+
+      // Expando & defineProperty / CJS assignment symbol placement and reflection parity
+      const expandoSrc = p.getSourceFile(expandoFile)!;
+      const defineSrc = p.getSourceFile(defineFile)!;
+      const bracketExportSrc = p.getSourceFile(bracketExportFile)!;
+      const describeAssignment = (stmt: ts.Statement) => {
+        const bin = (stmt as ts.ExpressionStatement)
+          .expression as ts.BinaryExpression & { symbol?: ts.Symbol };
+        const left = bin.left as ts.Expression & { symbol?: ts.Symbol };
+        return {
+          leftSym: left.symbol?.name ?? null,
+          leftIn: 'symbol' in left,
+          leftHasOwn: Object.hasOwn(left, 'symbol'),
+          leftFirstDeclKind: left.symbol?.declarations?.[0]
+            ? ts.SyntaxKind[left.symbol.declarations[0].kind]
+            : null,
+          binSym: bin.symbol?.name ?? null,
+          binIn: 'symbol' in bin,
+          binHasOwn: Object.hasOwn(bin, 'symbol'),
+          binFirstDeclKind: bin.symbol?.declarations?.[0]
+            ? ts.SyntaxKind[bin.symbol.declarations[0].kind]
+            : null,
+        };
+      };
+      const defineCall = (defineSrc.statements[1] as ts.ExpressionStatement)
+        .expression as ts.CallExpression & { symbol?: ts.Symbol };
+      const helperFn = defineSrc.statements[2] as ts.FunctionDeclaration;
+      const unboundDefineCall = (
+        helperFn.body!.statements[0] as ts.ExpressionStatement
+      ).expression as ts.CallExpression & { symbol?: ts.Symbol };
+      const boxCls = defineSrc.statements[3] as ts.ClassDeclaration;
+      const boxCtor = boxCls.members[0] as ts.ConstructorDeclaration;
+      const thisAssignStmt = boxCtor.body!.statements[0];
+
+      return {
+        hasNoDefaultLib: src.hasNoDefaultLib,
+        nullability,
+        paramNullability,
+        chainResults,
+        parents,
+        tsNodeSymbols: collectNodeSymbols(src),
+        scriptNodeSymbols: collectNodeSymbols(scriptSrc),
+        jsDocNodeSymbols: collectNodeSymbols(jsSrc, true),
+        assignments: {
+          expandoProp: describeAssignment(expandoSrc.statements[1]),
+          expandoElem: describeAssignment(expandoSrc.statements[2]),
+          cjsProp: describeAssignment(defineSrc.statements[4]),
+          cjsElem: describeAssignment(defineSrc.statements[5]),
+          cjsBracketModuleExports: describeAssignment(
+            bracketExportSrc.statements[1],
+          ),
+          thisProp: describeAssignment(thisAssignStmt),
+          defineBound: {
+            name: defineCall.symbol?.name ?? null,
+            hasIn: 'symbol' in defineCall,
+            hasOwn: Object.hasOwn(defineCall, 'symbol'),
+            firstDeclKind: defineCall.symbol?.declarations?.[0]
+              ? ts.SyntaxKind[defineCall.symbol.declarations[0].kind]
+              : null,
+          },
+          defineUnbound: {
+            name: unboundDefineCall.symbol?.name ?? null,
+            hasIn: 'symbol' in unboundDefineCall,
+            hasOwn: Object.hasOwn(unboundDefineCall, 'symbol'),
+          },
+        },
+        nonDeclSymbols: [
+          (clsDecl.name as ts.Node & { symbol?: ts.Symbol }).symbol ?? null,
+          (fnDecl.body as ts.Node & { symbol?: ts.Symbol }).symbol ?? null,
+        ],
+        pkg: {
+          size: pkgMap.size,
+          hasEffector: effectorPath ? pkgMap.has(effectorPath) : false,
+          getEffector: effectorPath ? pkgMap.get(effectorPath) : undefined,
+          hasNestedShared: nestedSharedPath
+            ? pkgMap.has(nestedSharedPath)
+            : false,
+          getNestedShared: nestedSharedPath
+            ? pkgMap.get(nestedSharedPath)
+            : undefined,
+          hasInput: pkgMap.has((src as ts.SourceFile & { path: string }).path),
+          entries: pkgEntries,
+          keys: pkgKeys,
+          values: pkgValues,
+          forEachEntries,
+          iterEntries: [...pkgMap],
+        },
+      };
+    };
+
+    const actualProgram = owner.program as unknown as ts.Program;
+    const actualResult = exercise(actualProgram);
+    const referenceResult = exercise(reference);
+    expect(actualResult).toEqual(referenceResult);
+    expect(actualResult.pkg.hasNestedShared).toBe(true);
+    expect(actualResult.pkg.values.slice(-5)).toEqual([
+      'pkg-a/index.d.ts',
+      'pkg-b/index.d.ts',
+      'pkg-shared/index.d.ts',
+      'pkg-c/index.d.ts',
+      'pkg-shared/index.d.ts',
+    ]);
+    expect(actualResult.assignments.expandoProp.leftSym).toBe('tag');
+    expect(actualResult.assignments.expandoProp.binSym).toBeNull();
+    expect(actualResult.assignments.expandoProp.leftFirstDeclKind).toBe(
+      'PropertyAccessExpression',
+    );
+    expect(actualResult.assignments.expandoElem.leftSym).toBe('extra');
+    expect(actualResult.assignments.expandoElem.leftFirstDeclKind).toBe(
+      'ElementAccessExpression',
+    );
+    expect(actualResult.assignments.cjsBracketModuleExports.binSym).toBe(
+      'export=',
+    );
+    expect(actualResult.assignments.defineBound).toEqual({
+      name: 'answer',
+      hasIn: true,
+      hasOwn: true,
+      firstDeclKind: 'CallExpression',
+    });
+    expect(actualResult.assignments.defineUnbound).toEqual({
+      name: null,
+      hasIn: true,
+      hasOwn: true,
+    });
+
+    // Reading `.symbol` and checking `'symbol' in` / `Object.hasOwn` on 100 ordinary calls,
+    // property reads, and identifier assignments must perform 0 declarationSymbol RPCs.
+    const callsSrc = owner.program.getSourceFile(callsFile) as ts.SourceFile;
+    const beforeOrdinaryCallQueries = declarationSymbolQueries;
+    let ordinaryCallsSeen = 0;
+    const walkCalls = (node: ts.Node) => {
+      if (
+        ts.isCallExpression(node) ||
+        ts.isPropertyAccessExpression(node) ||
+        ts.isBinaryExpression(node)
+      ) {
+        if (ts.isCallExpression(node)) ordinaryCallsSeen++;
+        expect((node as ts.Node & { symbol?: unknown }).symbol).toBeUndefined();
+        expect('symbol' in node).toBe(true);
+        expect(Object.hasOwn(node, 'symbol')).toBe(true);
+      }
+      ts.forEachChild(node, walkCalls);
+    };
+    walkCalls(callsSrc);
+    expect(ordinaryCallsSeen).toBe(100);
+    expect(declarationSymbolQueries).toBe(beforeOrdinaryCallQueries);
+
+    // `'symbol' in node` reflects own symbol fields without triggering RPCs on ordinary expressions.
+    const actualSrc = owner.program.getSourceFile(file) as ts.SourceFile;
+    const actualCls = actualSrc.statements.find(ts.isClassDeclaration)!;
+    const actualFn = actualSrc.statements.find(
+      (st): st is ts.FunctionDeclaration =>
+        ts.isFunctionDeclaration(st) && st.name?.text === 'fn',
+    )!;
+    const sumStmt = actualFn.body!.statements[3] as ts.VariableStatement;
+    const sumBin = sumStmt.declarationList.declarations[0]
+      .initializer as ts.BinaryExpression & { symbol?: unknown };
+    expect('symbol' in actualSrc).toBe(true);
+    expect('symbol' in actualCls).toBe(true);
+    expect('symbol' in actualCls.name!).toBe(false);
+    expect('symbol' in sumBin).toBe(true);
+    expect(Object.hasOwn(sumBin, 'symbol')).toBe(true);
+    const beforeSpreadQueries = declarationSymbolQueries;
+    expect({ ...sumBin }).toBeDefined();
+    expect(sumBin.symbol).toBeUndefined();
+    expect(declarationSymbolQueries).toBe(beforeSpreadQueries);
+
+    // Ephemeral tokens and synthetic generated type nodes must not expose `'symbol'` or query Go.
+    const firstTok = actualCls.getFirstToken() as ts.Node & {
+      symbol?: unknown;
+    };
+    const beforeAuxQueries = declarationSymbolQueries;
+    expect('symbol' in firstTok).toBe(false);
+    expect(firstTok.symbol).toBeUndefined();
+    const generatedNode = owner.checker.typeToTypeNode(
+      owner.checker.getTypeAtLocation(
+        actualSrc.statements.find(
+          (st) =>
+            ts.isTypeAliasDeclaration(st) && st.name.text === 'LiteralObj',
+        )!,
+      )!,
+    ) as ts.TypeLiteralNode & { symbol?: unknown };
+    expect('symbol' in generatedNode).toBe(false);
+    expect(generatedNode.symbol).toBeUndefined();
+    expect(declarationSymbolQueries).toBe(beforeAuxQueries);
+
+    // Zero-budget client (`maxFactsBytes: 0`) must send `skipRecords: true` on `declarationSymbol`.
+    const zeroBudgetSkipRecords: boolean[] = [];
+    const zeroBudgetOwner = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) => {
+        if (query.op === 'declarationSymbol') {
+          zeroBudgetSkipRecords.push(Boolean(query.skipRecords));
+        }
+        return Buffer.from(host.request({ method: 'query', query }), 'base64');
+      },
+      host.source,
+      { maxFactsBytes: 0 },
+    );
+    closeZeroBudget = () => zeroBudgetOwner.close();
+    const zeroCls = (
+      zeroBudgetOwner.program.getSourceFile(file) as ts.SourceFile
+    ).statements.find(ts.isClassDeclaration) as ts.ClassDeclaration & {
+      symbol?: { name: string };
+    };
+    expect(zeroCls.symbol?.name).toBe('Cls');
+    expect(zeroBudgetSkipRecords).toEqual([true]);
+
+    // Reading node.symbol on an uncached dependency file declaration must NOT parse the dependency file.
+    const depImport = actualSrc.statements.find(
+      (st): st is ts.ImportDeclaration =>
+        ts.isImportDeclaration(st) &&
+        ts.isStringLiteral(st.moduleSpecifier) &&
+        st.moduleSpecifier.text === './dep' &&
+        st.importClause?.namedBindings !== undefined &&
+        ts.isNamedImports(st.importClause.namedBindings),
+    )!;
+    const depSpec = (depImport.importClause!.namedBindings as ts.NamedImports)
+      .elements[0];
+    const depAlias = owner.checker.getSymbolAtLocation(depSpec.name)!;
+    const depSym = owner.checker.getAliasedSymbol(depAlias)!;
+    const depDecl = depSym.declarations![0] as ts.ClassDeclaration & {
+      symbol?: { name: string; parent?: { name: string } };
+    };
+    depSyntaxReads = 0;
+    expect(depDecl.symbol?.name).toBe('DepClass');
+    expect(depDecl.symbol?.parent).toBeDefined();
+    expect(depSyntaxReads).toBe(0);
+
+    // syntaxOnly mode: node.symbol must be undefined without sending semantic queries.
+    const syntaxOnlyDescriptor: TypeServiceDescriptor = {
+      ...descriptor,
+      syntaxOnly: true,
+    };
+    const syntaxOnlyOwner = new TypeServiceClient(
+      enums,
+      syntaxOnlyDescriptor,
+      () => {
+        throw new Error('unexpected semantic query in syntaxOnly mode');
+      },
+      host.source,
+      { maxFactsBytes: 1 << 18 },
+    );
+    closeSyntaxOnly = () => syntaxOnlyOwner.close();
+    const syntaxSrc = syntaxOnlyOwner.program.getSourceFile(
+      file,
+    ) as ts.SourceFile & { symbol?: unknown };
+    expect('symbol' in syntaxSrc).toBe(false);
+    expect(syntaxSrc.symbol).toBeUndefined();
+    const syntaxCls = syntaxSrc.statements.find(ts.isClassDeclaration) as
+      (ts.ClassDeclaration & { symbol?: unknown }) | undefined;
+    expect('symbol' in syntaxCls!).toBe(false);
+    expect(syntaxCls?.symbol).toBeUndefined();
+    // Empty sourceFileToPackageName in syntaxOnly mode still throws TypeError on invalid forEach callback.
+    expect(() =>
+      syntaxOnlyOwner.program.sourceFileToPackageName.forEach(null as any),
+    ).toThrow(TypeError);
+
+    // sourceFileToPackageName is a frozen ReadonlyMap with Map reflection and post-close iterator guards.
+    const pkgMap = owner.program.sourceFileToPackageName;
+    expect(Object.isFrozen(pkgMap)).toBe(true);
+    expect(Object.prototype.toString.call(pkgMap)).toBe('[object Map]');
+    expect(Object.keys(pkgMap)).toEqual([]);
+    expect(pkgMap[Symbol.iterator]).toBe(pkgMap.entries);
+    expect(pkgMap.size).toBeGreaterThan(0);
+    // Non-matching fileName (different case from canonical path on case-insensitive FS) returns undefined when distinct.
+    const firstPkgPath = [...pkgMap.keys()][0]!;
+    const matchingSource = descriptor.sources.find(
+      (s: { path: string; fileName: string }) => s.path === firstPkgPath,
+    );
+    if (matchingSource && matchingSource.fileName !== matchingSource.path) {
+      expect(pkgMap.has(matchingSource.fileName)).toBe(false);
+      expect(pkgMap.get(matchingSource.fileName)).toBeUndefined();
+    }
+
+    // Grab an iterator before close() to verify `.next()` throws after close().
+    const preCloseIter = pkgMap.entries();
+    const preCloseKeys = pkgMap.keys();
+    const preCloseValues = pkgMap.values();
+    owner.close();
+    expect(() => preCloseIter.next()).toThrow('closed');
+    expect(() => preCloseKeys.next()).toThrow('closed');
+    expect(() => preCloseValues.next()).toThrow('closed');
+    expect(() => pkgMap.size).toThrow('closed');
+    expect(() => pkgMap.get(firstPkgPath)).toThrow('closed');
+    expect(() => pkgMap.has(firstPkgPath)).toThrow('closed');
+    expect(() => pkgMap.keys()).toThrow('closed');
+    expect(() => pkgMap.values()).toThrow('closed');
+    expect(() => pkgMap.entries()).toThrow('closed');
+    expect(() => pkgMap.forEach(() => {})).toThrow('closed');
+    expect(() => pkgMap[Symbol.iterator]()).toThrow('closed');
+
+    // strictNullChecks: false differential check for isNullableType & getNonOptionalType
+    // Reuses the single host sequentially after closing the strict session.
+    closeZeroBudget?.();
+    closeSyntaxOnly?.();
+    const looseDescriptor = host.request({
+      method: 'init',
+      config: looseConfig,
+    });
+    const looseOwner = new TypeServiceClient(
+      enums,
+      looseDescriptor,
+      (query) => Buffer.from(host.request({ method: 'query', query }), 'base64'),
+      host.source,
+      { maxFactsBytes: 1 << 18 },
+    );
+    closeLoose = () => looseOwner.close();
+    const looseParsed = ts.getParsedCommandLineOfConfigFile(
+      looseConfig,
+      {},
+      { ...ts.sys, onUnRecoverableConfigFileDiagnostic() {} },
+    )!;
+    const looseRef = ts.createProgram(
+      looseParsed.fileNames,
+      looseParsed.options,
+    );
+    const checkLoose = (p: ts.Program) => {
+      const c = p.getTypeChecker();
+      const s = p.getSourceFile(file)!;
+      return ['TStrNull', 'TNull', 'TUndef', 'TStr'].map((name) => {
+        const decl = s.statements.find(
+          (st) => ts.isTypeAliasDeclaration(st) && st.name.text === name,
+        )!;
+        const t = c.getTypeAtLocation(decl) as ts.Type & {
+          isNullableType(): boolean;
+          getNonOptionalType(): ts.Type;
+        };
+        return [
+          name,
+          t.isNullableType(),
+          c.typeToString(t.getNonOptionalType()),
+        ];
+      });
+    };
+    expect(checkLoose(looseOwner.program as unknown as ts.Program)).toEqual(
+      checkLoose(looseRef),
+    );
+  } finally {
+    closeZeroBudget?.();
+    closeSyntaxOnly?.();
+    closeLoose?.();
+    closeOwner?.();
+    await host.close();
+    await cleanupTempDir(dir);
+  }
+});
+
+test('sourceFileToPackageName matches TypeScript for excluded packages, pre-listed roots, and implicit imports', async () => {
+  const cases: {
+    name: string;
+    compilerOptions: Record<string, unknown>;
+    filesList: string[];
+    contents: Record<string, string>;
+    wantValues: string[];
+  }[] = [
+    {
+      name: 'js-only package with allowJs: false',
+      compilerOptions: {
+        allowJs: false,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'main.ts': 'import "js-only";\nexport const x = 1;\n',
+        'node_modules/js-only/package.json': JSON.stringify({
+          name: 'js-only',
+          version: '1.0.0',
+          main: 'index.js',
+        }),
+        'node_modules/js-only/index.js': 'export const y = 1;\n',
+      },
+      wantValues: [],
+    },
+    {
+      name: 'declaration-only package with noResolve: true',
+      compilerOptions: {
+        noResolve: true,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'main.ts': 'import { y } from "typed";\nexport const x = y;\n',
+        'node_modules/typed/package.json': JSON.stringify({
+          name: 'typed',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/typed/index.d.ts': 'export declare const y: number;\n',
+      },
+      wantValues: [],
+    },
+    {
+      name: 'pre-listed root file imported by package name',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['node_modules/typed/index.d.ts', 'main.ts'],
+      contents: {
+        'main.ts': 'import { y } from "typed";\nexport const x = y;\n',
+        'node_modules/typed/package.json': JSON.stringify({
+          name: 'typed',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/typed/index.d.ts': 'export declare const y: number;\n',
+      },
+      wantValues: [],
+    },
+    {
+      name: 'jsx: react-jsx implicit runtime before explicit import',
+      compilerOptions: {
+        jsx: 'react-jsx',
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['main.tsx'],
+      contents: {
+        'main.tsx':
+          'import { y } from "foo";\nexport const el = <div />;\nexport const x = y;\n',
+        'node_modules/foo/package.json': JSON.stringify({
+          name: 'foo',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/foo/index.d.ts': 'export declare const y: number;\n',
+        'node_modules/react/package.json': JSON.stringify({
+          name: 'react',
+          version: '1.0.0',
+        }),
+        'node_modules/react/jsx-runtime.d.ts':
+          'export namespace JSX { interface IntrinsicElements { div: {}; } }\nexport function jsx(type: any, props: any): any;\n',
+      },
+      wantValues: ['react/jsx-runtime.d.ts', 'foo/index.d.ts'],
+    },
+    {
+      name: 'importHelpers: true tslib before explicit import',
+      compilerOptions: {
+        importHelpers: true,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'main.ts': 'import { y } from "foo";\nexport const x = y;\n',
+        'node_modules/foo/package.json': JSON.stringify({
+          name: 'foo',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/foo/index.d.ts': 'export declare const y: number;\n',
+        'node_modules/tslib/package.json': JSON.stringify({
+          name: 'tslib',
+          version: '2.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/tslib/index.d.ts':
+          'export declare function __assign(t: any, ...sources: any[]): any;\n',
+      },
+      wantValues: ['tslib/index.d.ts', 'foo/index.d.ts'],
+    },
+  ];
+
+  for (const tc of cases) {
+    const dir = realpathSync(mkdtempSync(resolve(harness.temp, 'pkg-edge-')));
+    const host = harness.createHost();
+    let owner: TypeServiceClient | undefined;
+    try {
+      for (const [rel, content] of Object.entries(tc.contents)) {
+        const abs = resolve(dir, rel);
+        mkdirSync(resolve(abs, '..'), { recursive: true });
+        writeFileSync(abs, content);
+      }
+      const cfg = resolve(dir, 'tsconfig.json');
+      writeFileSync(
+        cfg,
+        JSON.stringify({
+          compilerOptions: tc.compilerOptions,
+          files: tc.filesList,
+        }),
+      );
+      const descriptor = host.request({ method: 'init', config: cfg });
+      owner = new TypeServiceClient(
+        enums,
+        descriptor,
+        (query) =>
+          Buffer.from(host.request({ method: 'query', query }), 'base64'),
+        host.source,
+        { maxFactsBytes: 1 << 16 },
+      );
+      const parsed = ts.getParsedCommandLineOfConfigFile(
+        cfg,
+        {},
+        { ...ts.sys, onUnRecoverableConfigFileDiagnostic() {} },
+      )!;
+      const refProg = ts.createProgram(
+        parsed.fileNames,
+        parsed.options,
+      ) as ts.Program & {
+        sourceFileToPackageName: ReadonlyMap<string, string>;
+      };
+      const actualEntries = [
+        ...owner.program.sourceFileToPackageName.entries(),
+      ];
+      const refEntries = [...refProg.sourceFileToPackageName.entries()];
+      expect(actualEntries, tc.name).toEqual(refEntries);
+      expect(
+        [...owner.program.sourceFileToPackageName.values()],
+        tc.name,
+      ).toEqual(tc.wantValues);
+    } finally {
+      owner?.close();
+      await host.close();
+      await cleanupTempDir(dir);
+    }
   }
 });

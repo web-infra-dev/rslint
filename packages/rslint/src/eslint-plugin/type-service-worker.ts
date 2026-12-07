@@ -10,6 +10,7 @@ import {
 } from '../languages/js/frame.js';
 import {
   TypeServiceClient,
+  createReadonlyMapView,
   syntaxOnlyParserServices,
   type ParserServiceOptions,
   type ProgramView,
@@ -235,9 +236,9 @@ export class WorkerTypeServices {
           load().isSourceFileFromExternalLibrary(...args),
         isSourceFileDefaultLibrary: (...args) =>
           load().isSourceFileDefaultLibrary(...args),
-        sourceFileToPackageName: {
-          get: (path) => load().sourceFileToPackageName.get(path),
-        },
+        sourceFileToPackageName: createReadonlyMapView(
+          () => load().sourceFileToPackageName,
+        ),
       },
     };
     this.sessions.set(id, session);

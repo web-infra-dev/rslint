@@ -43,6 +43,11 @@ export interface SourceDescriptor {
   readonly isDeclarationFile: boolean;
 }
 
+export interface PackageNameEntry {
+  readonly path: string;
+  readonly name: string;
+}
+
 export interface TypeServiceDescriptor extends Scope {
   readonly syntaxOnly?: boolean;
   readonly currentDirectory: string;
@@ -50,6 +55,7 @@ export interface TypeServiceDescriptor extends Scope {
   readonly languageVersion: number;
   readonly sources: readonly SourceDescriptor[];
   readonly diagnosticSources?: readonly SourceDescriptor[];
+  readonly packageNames?: readonly PackageNameEntry[];
 }
 
 export interface SequenceAlias {
@@ -148,6 +154,7 @@ export interface SymbolFact {
   readonly escapedName: string;
   readonly flags: number;
   readonly checkFlags: number | undefined;
+  readonly parent: number;
   readonly declarations: readonly NodeRef[] | undefined;
   readonly valueDeclaration: NodeRef | undefined;
 }
@@ -280,6 +287,8 @@ export interface QueryArguments {
   apparent: IDArgs;
   baseLiteral: IDArgs;
   nonNullable: IDArgs;
+  isNullable: IDArgs;
+  nonOptional: IDArgs;
   awaited: IDArgs;
   widened: IDArgs;
   baseTypes: IDArgs;
@@ -397,6 +406,8 @@ export interface QueryResults {
   apparent: number;
   baseLiteral: number;
   nonNullable: number;
+  isNullable: boolean;
+  nonOptional: number;
   awaited: number;
   widened: number;
   baseTypes: readonly number[];
@@ -517,6 +528,7 @@ export const DIRECT_RECORD_OPS: ReadonlySet<Operation> = new Set<Operation>([
   'apparent',
   'baseLiteral',
   'nonNullable',
+  'nonOptional',
   'errorType',
   'anyType',
   'unknownType',
@@ -674,6 +686,8 @@ export function typeQueryKey(q: TypeServiceQuery): string {
     case 'apparent':
     case 'baseLiteral':
     case 'nonNullable':
+    case 'isNullable':
+    case 'nonOptional':
     case 'awaited':
     case 'widened':
     case 'baseTypes':
@@ -772,6 +786,8 @@ export const SCALAR_KINDS: Readonly<Record<ScalarOperation, number>> = {
   apparent: 1,
   baseLiteral: 1,
   nonNullable: 1,
+  isNullable: 2,
+  nonOptional: 1,
   awaited: 1,
   widened: 1,
   baseTypes: 4,

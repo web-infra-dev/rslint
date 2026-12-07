@@ -26,7 +26,7 @@ export const isRecordBundle = (bytes: Readonly<Uint8Array>): boolean =>
   bytes[2] === 0x42 &&
   bytes[3] === 0x31;
 
-/** Returns false when Go stamped bit 31 on an RTS5 packet's kind word to mark
+/** Returns false when Go stamped bit 31 on an RTS6 packet's kind word to mark
  *  a mutable fact (transient merged symbol or context-sensitive signature). */
 export const isPacketCacheable = (bytes: Readonly<Uint8Array>): boolean => {
   if (
@@ -34,7 +34,7 @@ export const isPacketCacheable = (bytes: Readonly<Uint8Array>): boolean => {
     bytes[0] === 0x52 &&
     bytes[1] === 0x54 &&
     bytes[2] === 0x53 &&
-    bytes[3] === 0x35
+    bytes[3] === 0x36
   ) {
     return (bytes[7] & 0x80) === 0;
   }
@@ -52,7 +52,7 @@ export class TypePacketReader {
 
   constructor(bytes: Readonly<Uint8Array>) {
     this.bytes = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (bytes.length < 12 || this.word(0) !== 0x35535452) invalid();
+    if (bytes.length < 12 || this.word(0) !== 0x36535452) invalid();
     this.kind = this.word(4) & 0x7fff_ffff;
   }
 
@@ -202,6 +202,7 @@ export class TypePacketReader {
       escapedName: this.text(this.word(12)),
       flags: this.word(16),
       checkFlags: checkFlagsRaw ? checkFlagsRaw - 1 : undefined,
+      parent: this.word(32),
       declarations,
       valueDeclaration: this.node(this.word(24)),
     };
