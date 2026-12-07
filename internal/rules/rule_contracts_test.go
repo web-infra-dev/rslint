@@ -192,16 +192,14 @@ func firstMarkdownH1(mdPath string) (string, error) {
 	return "", errors.New("no '# ' H1 heading found")
 }
 
-// TestRuleStaticInvariants enforces rule implementation invariants via AST
-// inspection across internal/rules, internal/plugins, and shared helpers/rules
-// under internal/utils (mirroring .golangci.yml's rule/helper scope, excluding
-// low-level ECMAScript/minimatch3 ports):
+// TestRuleStaticInvariants enforces structural and ratchet rule invariants
+// that forbidigo cannot express (banned package functions like regexp.Compile,
+// regexp.MatchString, rule.NormalizeOptions, and scope.Build are enforced with
+// full Go type resolution by .golangci.yml's type-aware forbidigo):
 //   - rule.CreateRule is restricted to internal/plugins/typescript
 //   - utils.ForEachComment is not called on SourceFile.AsNode() (use ctx.Comments.All())
-//   - rule.NormalizeOptions is not called inside rules or rule helpers
-//   - scope.Build is not called directly (outside internal/utils/scopeanalysis/scope_cache.go)
-//   - stdlib regexp is only used with compile-time constant string patterns (use esregexp for JS/dynamic patterns)
-//   - new/shared rules must use deferred edit reporting (Report*WithDeferredFixes/Suggestions), not eager Report*WithFixes/Suggestions
+//   - stdlib regexp.MustCompile* requires a compile-time constant string pattern
+//   - new/shared rules must use deferred edit reporting (Report*WithDeferredFixes/Suggestions)
 func TestRuleStaticInvariants(t *testing.T) {
 	_, moduleRoot := findModule()
 	if moduleRoot == "" {
@@ -248,7 +246,7 @@ func TestRuleStaticInvariants(t *testing.T) {
 			}
 			relSlash := filepath.ToSlash(relPath)
 
-			parsed, err := parser.ParseFile(fset, filePath, nil, parser.SkipObjectResolution)
+			parsed, err := parser.ParseFile(fset, filePath, nil, 0)
 			if err != nil {
 				return err
 			}
@@ -281,10 +279,7 @@ func TestRuleStaticInvariants(t *testing.T) {
 				line := fset.Position(call.Pos()).Line
 				fnName := sel.Sel.Name
 
-				switch fnName {
-				case "ReportNodeWithFixes", "ReportRangeWithFixes",
-					"ReportNodeWithSuggestions", "ReportRangeWithSuggestions",
-					"ReportNodeWithFixesAndSuggestions", "ReportRangeWithFixesAndSuggestions":
+				if isEagerEditReportCall(fnName) {
 					fileUsesEagerEdits = true
 					if !legacyEagerEditFiles[relSlash] {
 						violations = append(violations, fmt.Sprintf("%s:%d: use Report*WithDeferredFixes/Suggestions instead of eager %s so diagnostics-only runs skip edit construction", relSlash, line, fnName))
@@ -292,7 +287,9 @@ func TestRuleStaticInvariants(t *testing.T) {
 				}
 
 				pkgIdent, ok := unwrapParens(sel.X).(*ast.Ident)
-				if !ok {
+				// Non-nil Obj means a file/function-local binding (e.g. a variable or
+				// parameter named `re`) shadows any import of the same name.
+				if !ok || pkgIdent.Obj != nil {
 					return true
 				}
 				impPath, known := imports[pkgIdent.Name]
@@ -305,22 +302,12 @@ func TestRuleStaticInvariants(t *testing.T) {
 					if fnName == "CreateRule" && !inTypeScriptPlugin {
 						violations = append(violations, fmt.Sprintf("%s:%d: rule.CreateRule adds @typescript-eslint/ prefix and may only be used in internal/plugins/typescript", relSlash, line))
 					}
-					if fnName == "NormalizeOptions" {
-						violations = append(violations, fmt.Sprintf("%s:%d: Rule.Run already receives normalized options []any; do not call rule.NormalizeOptions", relSlash, line))
-					}
-				case "github.com/web-infra-dev/rslint/internal/utils/scope":
-					if fnName == "Build" && relSlash != "internal/utils/scopeanalysis/scope_cache.go" {
-						violations = append(violations, fmt.Sprintf("%s:%d: obtain scope managers through internal/utils/scopeanalysis instead of calling scope.Build", relSlash, line))
-					}
 				case "github.com/web-infra-dev/rslint/internal/utils":
 					if fnName == "ForEachComment" && len(call.Args) > 0 && isSourceFileAsNodeCall(call.Args[0]) {
 						violations = append(violations, fmt.Sprintf("%s:%d: do not call utils.ForEachComment on SourceFile.AsNode(); use ctx.Comments.All()", relSlash, line))
 					}
 				case "regexp":
-					switch fnName {
-					case "Compile", "CompilePOSIX", "Match", "MatchString", "MatchReader":
-						violations = append(violations, fmt.Sprintf("%s:%d: use internal/utils/ecmascript/regexp (esregexp) instead of stdlib regexp.%s", relSlash, line, fnName))
-					case "MustCompile", "MustCompilePOSIX":
+					if fnName == "MustCompile" || fnName == "MustCompilePOSIX" {
 						if !allowedQuoteMetaMustCompile[relSlash] && (len(call.Args) == 0 || !isStaticRegexpArg(filePath, fset, call.Args[0], pkgConstCache)) {
 							violations = append(violations, fmt.Sprintf("%s:%d: stdlib regexp.%s requires a compile-time constant string pattern; use esregexp for dynamic/user patterns", relSlash, line, fnName))
 						}
@@ -687,6 +674,12 @@ func check(node *ast.Node, pkgPattern string, dynamic string) {
 	})
 }
 
+func isEagerEditReportCall(fnName string) bool {
+	return strings.HasPrefix(fnName, "Report") &&
+		!strings.Contains(fnName, "Deferred") &&
+		(strings.Contains(fnName, "Fixes") || strings.Contains(fnName, "Suggestions"))
+}
+
 func isSourceFileAsNodeCall(expr ast.Expr) bool {
 	call, ok := unwrapParens(expr).(*ast.CallExpr)
 	if !ok {
@@ -773,15 +766,21 @@ func TestVFSAndTsgoPathsNormalized(t *testing.T) {
 		ast.Inspect(parsed, func(n ast.Node) bool {
 			switch node := n.(type) {
 			case *ast.CallExpr:
-				sel, ok := unwrapParens(node.Fun).(*ast.SelectorExpr)
-				if !ok {
+				var fnName string
+				switch fun := unwrapParens(node.Fun).(type) {
+				case *ast.SelectorExpr:
+					fnName = fun.Sel.Name
+				case *ast.Ident:
+					// Match package-local calls like NewOverlayVFS inside package utils.
+					fnName = fun.Name
+				default:
 					return true
 				}
-				switch sel.Sel.Name {
+				switch fnName {
 				case "GetSourceFile", "NewOverlayVFSForFile":
 					if len(node.Args) > 0 && isRawFilepathJoin(node.Args[0]) {
 						line := fset.Position(node.Pos()).Line
-						violations = append(violations, fmt.Sprintf("%s:%d: pass tspath.NormalizePath(filepath.Join(...)) or tspath.ResolvePath(...) to %s", relSlash, line, sel.Sel.Name))
+						violations = append(violations, fmt.Sprintf("%s:%d: pass tspath.NormalizePath(filepath.Join(...)) or tspath.ResolvePath(...) to %s", relSlash, line, fnName))
 					}
 				case "NewOverlayVFS":
 					if len(node.Args) > 1 {

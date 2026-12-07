@@ -63,6 +63,7 @@ internal/plugins/unicorn/rules/no_instanceof_builtins/no_instanceof_builtins.go
 internal/plugins/unicorn/rules/prefer_array_flat_map/prefer_array_flat_map.go
 internal/plugins/unicorn/rules/require_array_join_separator/require_array_join_separator.go
 internal/plugins/unicorn/rules/require_number_to_fixed_digits_argument/require_number_to_fixed_digits_argument.go
+internal/rules/eqeqeq/eqeqeq.go
 internal/rules/no_empty_static_block/no_empty_static_block.go
 internal/rules/no_extra_bind/no_extra_bind.go
 internal/rules/no_extra_label/no_extra_label.go

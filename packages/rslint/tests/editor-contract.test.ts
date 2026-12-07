@@ -1,6 +1,7 @@
 /**
- * Contract test for the `@rslint/core` subpath exports consumed by the external
- * editor integration (`rstackjs/rstack-editor`).
+ * Contract test for the `@rslint/core` subpath exports (runtime bundles and
+ * `.d.ts` wire types) consumed by the external editor integration
+ * (`rstackjs/rstack-editor`).
  *
  * Ecosystem CI tests `rstack-editor` only after landing on `main` (or release
  * PRs). If a change breaks or alters these exports, open a matching change or
@@ -10,6 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'rstack/test';
+import ts from 'typescript';
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const EDITOR_NOTE =
@@ -37,14 +39,10 @@ function inspectBuiltSubpath(subpath: string): SubpathInspectResult {
   `;
   const stdout = execFileSync(
     process.execPath,
-    ['--input-type=module', '-e', script, specifierFor(subpath)],
+    ['--input-type=module', '-e', script, `@rslint/core/${subpath}`],
     { cwd: PACKAGE_ROOT, encoding: 'utf8' },
   );
   return JSON.parse(stdout) as SubpathInspectResult;
-}
-
-function specifierFor(subpath: string): string {
-  return `@rslint/core/${subpath}`;
 }
 
 describe('rstack-editor integration surface', () => {
@@ -67,5 +65,126 @@ describe('rstack-editor integration surface', () => {
     expect(exports.buildPluginLintTasks, EDITOR_NOTE).toBe('function');
     expect(exports.buildPluginLintResult, EDITOR_NOTE).toBe('function');
     expect(exports.WorkerPool, EDITOR_NOTE).toBe('function');
+  });
+
+  test('built public subpaths compile against editor wire type imports', () => {
+    const virtualFile = resolve(
+      PACKAGE_ROOT,
+      '__editor_contract_consumer__.mts',
+    );
+    const consumerSource = `
+      import {
+        ConfigModuleHost,
+        CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        resolveRslintBinary,
+        type ActivateConfigsRequest,
+        type ActivateConfigsResponse,
+        type ConfigModuleCandidate,
+        type ConfigModuleEslintPluginEntry,
+        type ConfigModuleHostOptions,
+        type ConfigModuleLoadResult,
+        type EffectiveConfigModule,
+        type LoadConfigsRequest,
+        type LoadConfigsResponse,
+        type PluginConfigDescriptor,
+      } from '@rslint/core/config-loader';
+      import {
+        WorkerPool,
+        buildPluginLintResult,
+        buildPluginLintTasks,
+        createPluginLintHost,
+        type ConfigDescriptor,
+        type EslintPluginLintRequest,
+        type EslintPluginLintResult,
+        type LintTask,
+        type PluginLintHost,
+        type ResolvedEslintPluginLintRequest,
+        type TypeServiceHostRequest,
+        type TypeServiceHostResponse,
+        type TypeServiceHostTransport,
+        type WorkerPoolOptions,
+      } from '@rslint/core/eslint-plugin';
+
+      export type EditorContractSurface = [
+        typeof ConfigModuleHost,
+        typeof CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        typeof resolveRslintBinary,
+        ActivateConfigsRequest,
+        ActivateConfigsResponse,
+        ConfigModuleCandidate,
+        ConfigModuleEslintPluginEntry,
+        ConfigModuleHostOptions,
+        ConfigModuleLoadResult,
+        EffectiveConfigModule,
+        LoadConfigsRequest,
+        LoadConfigsResponse,
+        PluginConfigDescriptor,
+        typeof WorkerPool,
+        typeof buildPluginLintResult,
+        typeof buildPluginLintTasks,
+        typeof createPluginLintHost,
+        ConfigDescriptor,
+        EslintPluginLintRequest,
+        EslintPluginLintResult,
+        LintTask,
+        PluginLintHost,
+        ResolvedEslintPluginLintRequest,
+        TypeServiceHostRequest,
+        TypeServiceHostResponse,
+        TypeServiceHostTransport,
+        WorkerPoolOptions,
+      ];
+    `;
+
+    const options: ts.CompilerOptions = {
+      module: ts.ModuleKind.NodeNext,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext,
+      target: ts.ScriptTarget.ES2022,
+      strict: true,
+      noEmit: true,
+      skipLibCheck: true,
+      customConditions: [],
+    };
+    const baseHost = ts.createCompilerHost(options);
+    const normalizedVirtual = virtualFile.replace(/\\/g, '/');
+    const host: ts.CompilerHost = {
+      ...baseHost,
+      fileExists: (fileName) =>
+        fileName.replace(/\\/g, '/') === normalizedVirtual ||
+        baseHost.fileExists(fileName),
+      readFile: (fileName) =>
+        fileName.replace(/\\/g, '/') === normalizedVirtual
+          ? consumerSource
+          : baseHost.readFile(fileName),
+      getSourceFile: (fileName, languageVersion, onError, shouldCreate) => {
+        if (fileName.replace(/\\/g, '/') === normalizedVirtual) {
+          return ts.createSourceFile(fileName, consumerSource, languageVersion);
+        }
+        return baseHost.getSourceFile(
+          fileName,
+          languageVersion,
+          onError,
+          shouldCreate,
+        );
+      },
+    };
+
+    const program = ts.createProgram([virtualFile], options, host);
+    const diagnostics = ts
+      .getPreEmitDiagnostics(program)
+      .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+    expect(diagnostics, EDITOR_NOTE).toEqual([]);
+
+    const loadedFiles = program
+      .getSourceFiles()
+      .map((sf) => sf.fileName.replace(/\\/g, '/'));
+    expect(
+      loadedFiles.some((f) => f.endsWith('/dist/config-loader.d.ts')),
+      EDITOR_NOTE,
+    ).toBe(true);
+    expect(
+      loadedFiles.some((f) => f.endsWith('/dist/eslint-plugin/index.d.ts')),
+      EDITOR_NOTE,
+    ).toBe(true);
   });
 });
