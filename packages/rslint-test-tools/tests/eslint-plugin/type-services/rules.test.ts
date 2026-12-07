@@ -1833,6 +1833,60 @@ const cases: Case[] = [
     reports: 1,
   },
   {
+    name: 'no-floating-promises allowForKnownSafePromises matches depth-limited JS package admitted via shorter import path',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    compilerOptions: {
+      allowJs: true,
+      maxNodeModuleJsDepth: 2,
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'leaf' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/outer/package.json': JSON.stringify({
+        name: 'outer',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/outer/index.d.ts': [
+        'import { run } from "middle";',
+        'export declare const outerVal: typeof run;',
+      ].join('\n'),
+      'node_modules/middle/package.json': JSON.stringify({
+        name: 'middle',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/index.d.ts': [
+        'import { run } from "leaf";',
+        'export { run };',
+      ].join('\n'),
+      'node_modules/leaf/package.json': JSON.stringify({
+        name: 'leaf',
+        version: '1.0.0',
+        main: 'index.js',
+      }),
+      'node_modules/leaf/index.js': [
+        'export class SafeTask extends Promise {}',
+        'export function run() { return new SafeTask((r) => r()); }',
+      ].join('\n'),
+    },
+    code: `
+      import { outerVal } from 'outer';
+      import { run } from 'middle';
+      declare function runRaw(): Promise<void>;
+      void outerVal;
+      run();
+      runRaw();
+    `,
+    reports: 1,
+  },
+  {
     name: 'no-floating-promises allowForKnownSafePromises resolves direct and nested duplicate packages',
     plugin: typedPlugin,
     rule: 'no-floating-promises',

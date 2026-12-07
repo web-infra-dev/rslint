@@ -2423,6 +2423,169 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       },
       wantValues: [],
     },
+    {
+      name: 'shorter import path revisits module at lower depth to admit depth-limited JS package',
+      compilerOptions: {
+        allowJs: true,
+        maxNodeModuleJsDepth: 2,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'main.ts':
+          'import { outerVal } from "outer";\nimport { run } from "middle";\nexport const out = [outerVal, run];\n',
+        'node_modules/outer/package.json': JSON.stringify({
+          name: 'outer',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/outer/index.d.ts':
+          'import { run } from "middle";\nexport declare const outerVal: typeof run;\n',
+        'node_modules/middle/package.json': JSON.stringify({
+          name: 'middle',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/middle/index.d.ts':
+          'import { run } from "leaf";\nexport { run };\n',
+        'node_modules/leaf/package.json': JSON.stringify({
+          name: 'leaf',
+          version: '1.0.0',
+          main: 'index.js',
+        }),
+        'node_modules/leaf/index.js':
+          'export class SafeTask extends Promise {}\nexport function run() { return new SafeTask((r) => r()); }\n',
+      },
+      wantValues: ['outer/index.d.ts', 'middle/index.d.ts', 'leaf/index.js'],
+    },
+    {
+      name: 'custom typeRoots directory with package.json manifest',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./types'],
+        types: ['ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'package.json': JSON.stringify({ name: 'root-app', version: '1.0.0' }),
+        'types/ambient/package.json': JSON.stringify({
+          name: 'ambient',
+          version: '1.0.0',
+          types: 'dist/index.d.ts',
+        }),
+        'types/ambient/dist/index.d.ts': 'declare const AMBIENT: number;\n',
+        'main.ts': 'export const x = AMBIENT;\n',
+      },
+      wantValues: ['ambient/dist/index.d.ts'],
+    },
+    {
+      name: 'custom typeRoots directory without package.json does not inherit root manifest',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./types'],
+        types: ['ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'package.json': JSON.stringify({ name: 'root-app', version: '1.0.0' }),
+        'types/ambient/index.d.ts': 'declare const AMBIENT: number;\n',
+        'main.ts': 'export const x = AMBIENT;\n',
+      },
+      wantValues: [],
+    },
+    {
+      name: 'custom typeRoots direct declaration file does not inherit root manifest',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./types'],
+        types: ['ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'package.json': JSON.stringify({ name: 'root-app', version: '1.0.0' }),
+        'types/ambient.d.ts': 'declare const AMBIENT: number;\n',
+        'main.ts': 'export const x = AMBIENT;\n',
+      },
+      wantValues: [],
+    },
+    {
+      name: 'module import resolved via custom typeRoots directory with package.json',
+      compilerOptions: {
+        module: 'commonjs',
+        moduleResolution: 'node10',
+        typeRoots: ['./types'],
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'package.json': JSON.stringify({ name: 'root-app', version: '1.0.0' }),
+        'types/ambient/package.json': JSON.stringify({
+          name: 'ambient',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'types/ambient/index.d.ts': 'export interface Foo { x: number; }\n',
+        'main.ts':
+          'import type { Foo } from "ambient";\nexport type Bar = Foo;\n',
+      },
+      wantValues: ['ambient/index.d.ts'],
+    },
+    {
+      name: 'relative directory import, paths directory alias, and relative types reference with package.json',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        paths: { '@aliased/*': ['./aliased/*'] },
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'package.json': JSON.stringify({ name: 'root-app', version: '1.0.0' }),
+        'local-types/package.json': JSON.stringify({
+          name: 'local-types',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'local-types/index.d.ts': 'declare const LOCAL: number;\n',
+        'vendor/pkg/package.json': JSON.stringify({
+          name: 'vendored-pkg',
+          version: '1.0.0',
+          types: 'dist/index.d.ts',
+        }),
+        'vendor/pkg/dist/index.d.ts': 'export declare const x: number;\n',
+        'vendor/pkg/direct.d.ts': 'export declare const d: number;\n',
+        'aliased/lib/package.json': JSON.stringify({
+          name: 'aliased-lib',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'aliased/lib/index.d.ts': 'export declare const a: number;\n',
+        'main.ts': [
+          '/// <reference types="./local-types" />',
+          'import { x } from "./vendor/pkg";',
+          'import { d } from "./vendor/pkg/direct";',
+          'import { a } from "@aliased/lib";',
+          'export const out = x + d + a + LOCAL;',
+          '',
+        ].join('\n'),
+      },
+      wantValues: [
+        'local-types/index.d.ts',
+        'vendored-pkg/dist/index.d.ts',
+        'aliased-lib/index.d.ts',
+      ],
+    },
   ];
 
   for (const tc of cases) {

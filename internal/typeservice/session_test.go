@@ -2722,16 +2722,16 @@ class Box {
 }
 exports.foo = 1;
 `,
-		tspath.ResolvePath(root, "node_modules/pkg-a/package.json"):                          `{"name":"pkg-a","version":"1.0.0","types":"index.d.ts"}`,
-		tspath.ResolvePath(root, "node_modules/pkg-a/index.d.ts"):                            `import { b } from "pkg-b"; import { s } from "pkg-shared"; export declare const a: [typeof b, typeof s];`,
-		tspath.ResolvePath(root, "node_modules/pkg-b/package.json"):                          `{"name":"pkg-b","version":"1.0.0","types":"index.d.ts"}`,
-		tspath.ResolvePath(root, "node_modules/pkg-b/index.d.ts"):                            `export declare const b: number;`,
-		tspath.ResolvePath(root, "node_modules/pkg-a/node_modules/pkg-shared/package.json"):  `{"name":"pkg-shared","version":"1.0.0","types":"index.d.ts"}`,
-		tspath.ResolvePath(root, "node_modules/pkg-a/node_modules/pkg-shared/index.d.ts"):    `export declare const s: string;`,
-		tspath.ResolvePath(root, "node_modules/pkg-c/package.json"):                          `{"name":"pkg-c","version":"1.0.0","types":"index.d.ts"}`,
-		tspath.ResolvePath(root, "node_modules/pkg-c/index.d.ts"):                            `import { s } from "pkg-shared"; export declare const c: typeof s;`,
-		tspath.ResolvePath(root, "node_modules/pkg-c/node_modules/pkg-shared/package.json"):  `{"name":"pkg-shared","version":"1.0.0","types":"index.d.ts"}`,
-		tspath.ResolvePath(root, "node_modules/pkg-c/node_modules/pkg-shared/index.d.ts"):    `export declare const s: string;`,
+		tspath.ResolvePath(root, "node_modules/pkg-a/package.json"):                         `{"name":"pkg-a","version":"1.0.0","types":"index.d.ts"}`,
+		tspath.ResolvePath(root, "node_modules/pkg-a/index.d.ts"):                           `import { b } from "pkg-b"; import { s } from "pkg-shared"; export declare const a: [typeof b, typeof s];`,
+		tspath.ResolvePath(root, "node_modules/pkg-b/package.json"):                         `{"name":"pkg-b","version":"1.0.0","types":"index.d.ts"}`,
+		tspath.ResolvePath(root, "node_modules/pkg-b/index.d.ts"):                           `export declare const b: number;`,
+		tspath.ResolvePath(root, "node_modules/pkg-a/node_modules/pkg-shared/package.json"): `{"name":"pkg-shared","version":"1.0.0","types":"index.d.ts"}`,
+		tspath.ResolvePath(root, "node_modules/pkg-a/node_modules/pkg-shared/index.d.ts"):   `export declare const s: string;`,
+		tspath.ResolvePath(root, "node_modules/pkg-c/package.json"):                         `{"name":"pkg-c","version":"1.0.0","types":"index.d.ts"}`,
+		tspath.ResolvePath(root, "node_modules/pkg-c/index.d.ts"):                           `import { s } from "pkg-shared"; export declare const c: typeof s;`,
+		tspath.ResolvePath(root, "node_modules/pkg-c/node_modules/pkg-shared/package.json"): `{"name":"pkg-shared","version":"1.0.0","types":"index.d.ts"}`,
+		tspath.ResolvePath(root, "node_modules/pkg-c/node_modules/pkg-shared/index.d.ts"):   `export declare const s: string;`,
 	}
 	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
 	raw, err := utils.CreateProgramFromOptions(
@@ -2789,11 +2789,11 @@ exports.foo = 1;
 
 	// 1. Static property & element assignments expose symbol on bin.Left, not BinaryExpression.
 	for _, tc := range []struct {
-		name      string
-		file      string
-		sf        *ast.SourceFile
-		leftKind  ast.Kind
-		wantSym   string
+		name     string
+		file     string
+		sf       *ast.SourceFile
+		leftKind ast.Kind
+		wantSym  string
 	}{
 		{"fn.tag", entryFile, entrySF, ast.KindPropertyAccessExpression, "tag"},
 		{"fn['extra']", entryFile, entrySF, ast.KindElementAccessExpression, "extra"},
@@ -2873,9 +2873,9 @@ exports.foo = 1;
 }
 
 func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
+	const root = "/type-service-pkg-edge"
 	run := func(t *testing.T, opts *core.CompilerOptions, files map[string]string, roots []string) []PackageNameEntry {
 		t.Helper()
-		const root = "/type-service-pkg-edge"
 		resolvedFiles := make(map[string]string, len(files))
 		for k, v := range files {
 			resolvedFiles[tspath.ResolvePath(root, k)] = v
@@ -2908,7 +2908,7 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
 		}, map[string]string{
-			"main.ts":                         `import "js-only"; export const x = 1;`,
+			"main.ts":                           `import "js-only"; export const x = 1;`,
 			"node_modules/js-only/package.json": `{"name":"js-only","version":"1.0.0","main":"index.js"}`,
 			"node_modules/js-only/index.js":     `export const y = 1;`,
 		}, []string{"main.ts"})
@@ -2924,7 +2924,7 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
 		}, map[string]string{
-			"main.ts":                       `import { y } from "typed"; export const x = y;`,
+			"main.ts":                         `import { y } from "typed"; export const x = y;`,
 			"node_modules/typed/package.json": `{"name":"typed","version":"1.0.0","types":"index.d.ts"}`,
 			"node_modules/typed/index.d.ts":   `export declare const y: number;`,
 		}, []string{"main.ts"})
@@ -2939,7 +2939,7 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
 		}, map[string]string{
-			"main.ts":                       `import { y } from "typed"; export const x = y;`,
+			"main.ts":                         `import { y } from "typed"; export const x = y;`,
 			"node_modules/typed/package.json": `{"name":"typed","version":"1.0.0","types":"index.d.ts"}`,
 			"node_modules/typed/index.d.ts":   `export declare const y: number;`,
 		}, []string{"node_modules/typed/index.d.ts", "main.ts"})
@@ -2974,7 +2974,7 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
 		}, map[string]string{
-			"main.ts":                       `import { y } from "foo"; export const x = y;`,
+			"main.ts":                         `import { y } from "foo"; export const x = y;`,
 			"node_modules/foo/package.json":   `{"name":"foo","version":"1.0.0","types":"index.d.ts"}`,
 			"node_modules/foo/index.d.ts":     `export declare const y: number;`,
 			"node_modules/tslib/package.json": `{"name":"tslib","version":"2.0.0","types":"index.d.ts"}`,
@@ -2983,6 +2983,113 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 		want := []string{"tslib/index.d.ts", "foo/index.d.ts"}
 		if len(got) != len(want) || got[0].Name != want[0] || got[1].Name != want[1] {
 			t.Fatalf("importHelpers PackageNames=%+v, want %v", got, want)
+		}
+	})
+
+	t.Run("revisits module at lower node_modules depth to admit depth-limited JS package", func(t *testing.T) {
+		depth := 2
+		got := run(t, &core.CompilerOptions{
+			NoLib:                core.TSTrue,
+			AllowJs:              core.TSTrue,
+			MaxNodeModuleJsDepth: &depth,
+			Module:               core.ModuleKindESNext,
+			ModuleResolution:     core.ModuleResolutionKindBundler,
+		}, map[string]string{
+			"main.ts":                          `import { outerVal } from "outer"; import { run } from "middle"; export const out = [outerVal, run];`,
+			"node_modules/outer/package.json":  `{"name":"outer","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/outer/index.d.ts":    `import { run } from "middle"; export declare const outerVal: typeof run;`,
+			"node_modules/middle/package.json": `{"name":"middle","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/middle/index.d.ts":   `import { run } from "leaf"; export { run };`,
+			"node_modules/leaf/package.json":   `{"name":"leaf","version":"1.0.0","main":"index.js"}`,
+			"node_modules/leaf/index.js":       `export function run() { return 1; }`,
+		}, []string{"main.ts"})
+		want := []string{"outer/index.d.ts", "middle/index.d.ts", "leaf/index.js"}
+		if len(got) != len(want) || got[0].Name != want[0] || got[1].Name != want[1] || got[2].Name != want[2] {
+			t.Fatalf("lower-depth revisit PackageNames=%+v, want %v", got, want)
+		}
+	})
+
+	t.Run("resolves PackageId for custom typeRoots with manifest and excludes missing-manifest or direct-file entries", func(t *testing.T) {
+		withManifest := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			Types:            []string{"ambient"},
+		}, map[string]string{
+			"package.json":               `{"name":"root-app","version":"1.0.0"}`,
+			"types/ambient/package.json": `{"name":"ambient","version":"1.0.0","types":"index.d.ts"}`,
+			"types/ambient/index.d.ts":   `declare const AMBIENT: number;`,
+			"main.ts":                    `export const x = AMBIENT;`,
+		}, []string{"main.ts"})
+		if len(withManifest) != 1 || withManifest[0].Name != "ambient/index.d.ts" {
+			t.Fatalf("custom typeRoots with manifest PackageNames=%+v, want [ambient/index.d.ts]", withManifest)
+		}
+
+		withoutManifest := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			Types:            []string{"ambient"},
+		}, map[string]string{
+			"package.json":             `{"name":"root-app","version":"1.0.0"}`,
+			"types/ambient/index.d.ts": `declare const AMBIENT: number;`,
+			"main.ts":                  `export const x = AMBIENT;`,
+		}, []string{"main.ts"})
+		if len(withoutManifest) != 0 {
+			t.Fatalf("custom typeRoots without manifest PackageNames=%+v, want []", withoutManifest)
+		}
+
+		directFile := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			Types:            []string{"ambient"},
+		}, map[string]string{
+			"package.json":       `{"name":"root-app","version":"1.0.0"}`,
+			"types/ambient.d.ts": `declare const AMBIENT: number;`,
+			"main.ts":            `export const x = AMBIENT;`,
+		}, []string{"main.ts"})
+		if len(directFile) != 0 {
+			t.Fatalf("custom typeRoots direct file PackageNames=%+v, want []", directFile)
+		}
+	})
+
+	t.Run("recovers PackageId for relative directory imports and custom typeRoots module imports", func(t *testing.T) {
+		relDir := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			Types:            []string{},
+		}, map[string]string{
+			"package.json":               `{"name":"root-app","version":"1.0.0"}`,
+			"vendor/pkg/package.json":    `{"name":"vendored-pkg","version":"1.0.0","types":"dist/index.d.ts"}`,
+			"vendor/pkg/dist/index.d.ts": `export declare const x: number;`,
+			"local-types/package.json":   `{"name":"local-types","version":"1.0.0","types":"index.d.ts"}`,
+			"local-types/index.d.ts":     `declare const LOCAL: number;`,
+			"main.ts":                    "/// <reference types=\"./local-types\" />\nimport { x } from \"./vendor/pkg\";\nexport const y = x + LOCAL;\n",
+		}, []string{"main.ts"})
+		wantRel := []string{"local-types/index.d.ts", "vendored-pkg/dist/index.d.ts"}
+		if len(relDir) != len(wantRel) || relDir[0].Name != wantRel[0] || relDir[1].Name != wantRel[1] {
+			t.Fatalf("relative directory PackageNames=%+v, want %v", relDir, wantRel)
+		}
+
+		typeRootMod := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindCommonJS,
+			ModuleResolution: core.ModuleResolutionKindNode10,
+			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			Types:            []string{},
+		}, map[string]string{
+			"package.json":               `{"name":"root-app","version":"1.0.0"}`,
+			"types/ambient/package.json": `{"name":"ambient","version":"1.0.0","types":"index.d.ts"}`,
+			"types/ambient/index.d.ts":   `export interface Foo { x: number; }`,
+			"main.ts":                    `import type { Foo } from "ambient"; export type Bar = Foo;`,
+		}, []string{"main.ts"})
+		if len(typeRootMod) != 1 || typeRootMod[0].Name != "ambient/index.d.ts" {
+			t.Fatalf("custom typeRoots module import PackageNames=%+v, want [ambient/index.d.ts]", typeRootMod)
 		}
 	})
 }
