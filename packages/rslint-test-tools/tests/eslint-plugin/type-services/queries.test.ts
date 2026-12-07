@@ -2765,6 +2765,94 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         '@types/ambient/index.d.ts',
       ],
     },
+    {
+      name: 'failed first typeRoot manifest does not bleed into standalone second typeRoot declaration',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./node_modules/first', './node_modules/second'],
+        types: ['ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/first/ambient/package.json': JSON.stringify({
+          name: 'ghost',
+          version: '1.0.0',
+          main: '../../second/ambient.mjs',
+        }),
+        'node_modules/second/ambient.mjs': 'export const x = 1;\n',
+        'node_modules/second/ambient.d.ts': 'declare const AMBIENT: number;\n',
+        'main.ts': 'export const x = AMBIENT;\n',
+      },
+      wantValues: [],
+    },
+    {
+      name: 'allowArbitraryExtensions with moduleSuffixes preserves @types package identity',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: ['ambient'],
+        moduleSuffixes: ['.native'],
+        allowArbitraryExtensions: true,
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/@types/ambient/package.json': JSON.stringify({
+          name: '@types/ambient',
+          version: '1.0.0',
+          main: './theme.css',
+        }),
+        'node_modules/@types/ambient/theme.css': '.root {}\n',
+        'node_modules/@types/ambient/theme.d.css.native.ts':
+          'declare const THEME: number;\n',
+        'main.ts': 'export const x = THEME;\n',
+      },
+      wantValues: ['@types/ambient/theme.d.css.native.ts'],
+    },
+    {
+      name: 'cross-directory Unicode manifest dir slices subpath in UTF-16 code units',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./types'],
+        types: ['包'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'types/包/package.json': JSON.stringify({
+          name: 'ambient',
+          version: '1.0.0',
+          types: '../x/index.d.ts',
+        }),
+        'types/x/index.d.ts': 'declare const WIDE_MANIFEST: number;\n',
+        'main.ts': 'export const x = WIDE_MANIFEST;\n',
+      },
+      wantValues: ['ambient/index.d.ts'],
+    },
+    {
+      name: 'cross-directory Unicode target dir slices subpath in UTF-16 code units',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./types'],
+        types: ['a'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'types/a/package.json': JSON.stringify({
+          name: 'ambient',
+          version: '1.0.0',
+          types: '../文/index.d.ts',
+        }),
+        'types/文/index.d.ts': 'declare const WIDE_TARGET: number;\n',
+        'main.ts': 'export const x = WIDE_TARGET;\n',
+      },
+      wantValues: ['ambient/index.d.ts'],
+    },
   ];
 
   for (const tc of cases) {

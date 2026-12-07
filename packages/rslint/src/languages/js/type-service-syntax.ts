@@ -234,194 +234,61 @@ const expressionSymbolKinds: ReadonlySet<SyntaxKind> = new Set<SyntaxKind>(
   expressionSymbolEntries.map((name) => SyntaxKind[name]),
 );
 
-function isIdentifierWithText(node: unknown, text: string): boolean {
-  return (
-    isCompilerNode(node) &&
-    node.kind === SyntaxKind.Identifier &&
-    getProp(node, 'text') === text
-  );
-}
-
-function isStringOrNumericLiteralLike(node: unknown): boolean {
-  return (
-    isCompilerNode(node) &&
-    (node.kind === SyntaxKind.StringLiteral ||
-      node.kind === SyntaxKind.NumericLiteral ||
-      node.kind === SyntaxKind.NoSubstitutionTemplateLiteral)
-  );
-}
-
-function isSignedNumericLiteral(node: unknown): boolean {
-  if (!isCompilerNode(node) || node.kind !== SyntaxKind.PrefixUnaryExpression) {
-    return false;
-  }
-  const op = getProp(node, 'operator');
-  if (op !== SyntaxKind.PlusToken && op !== SyntaxKind.MinusToken) {
-    return false;
-  }
-  const operand = getProp(node, 'operand');
-  return isCompilerNode(operand) && operand.kind === SyntaxKind.NumericLiteral;
-}
-
-function skipParens(node: unknown): Node | undefined {
-  let cur = isCompilerNode(node) ? node : undefined;
-  while (cur && cur.kind === SyntaxKind.ParenthesizedExpression) {
-    const expr = getProp(cur, 'expression');
-    cur = isCompilerNode(expr) ? expr : undefined;
-  }
-  return cur;
-}
-
-function getAccessNameText(node: Readonly<Node>): string | undefined {
-  if (node.kind === SyntaxKind.PropertyAccessExpression) {
-    const name = getProp(node, 'name');
-    if (isCompilerNode(name) && name.kind === SyntaxKind.Identifier) {
-      const text = getProp(name, 'text');
-      return typeof text === 'string' ? text : undefined;
-    }
-    return undefined;
-  }
-  if (node.kind === SyntaxKind.ElementAccessExpression) {
-    const arg = skipParens(getProp(node, 'argumentExpression'));
-    if (arg && isStringOrNumericLiteralLike(arg)) {
-      const text = getProp(arg, 'text');
-      return typeof text === 'string' ? text : undefined;
-    }
-  }
-  return undefined;
-}
-
-function isModuleExportsAccess(node: unknown): boolean {
-  return (
-    isCompilerNode(node) &&
-    (node.kind === SyntaxKind.PropertyAccessExpression ||
-      node.kind === SyntaxKind.ElementAccessExpression) &&
-    isIdentifierWithText(getProp(node, 'expression'), 'module') &&
-    getAccessNameText(node) === 'exports'
-  );
-}
-
-function isEntityNameExpr(node: unknown, allowJs: boolean): boolean {
-  if (!isCompilerNode(node)) return false;
-  if (node.kind === SyntaxKind.Identifier) return true;
-  if (node.kind === SyntaxKind.PropertyAccessExpression) {
-    const name = getProp(node, 'name');
-    return (
-      isCompilerNode(name) &&
-      name.kind === SyntaxKind.Identifier &&
-      isEntityNameExpr(getProp(node, 'expression'), allowJs)
-    );
-  }
-  if (!allowJs) return false;
-  if (node.kind === SyntaxKind.ThisKeyword) return true;
-  if (node.kind === SyntaxKind.ElementAccessExpression) {
-    return (
-      isStringOrNumericLiteralLike(getProp(node, 'argumentExpression')) &&
-      isEntityNameExpr(getProp(node, 'expression'), true)
-    );
-  }
-  return false;
-}
-
-function isBindableObjectDefinePropertyCall(node: Readonly<Node>): boolean {
-  if (
-    node.kind !== SyntaxKind.CallExpression ||
-    !(node.flags & NodeFlags.JavaScriptFile)
-  ) {
-    return false;
-  }
-  const args: unknown = getProp(node, 'arguments');
-  if (!Array.isArray(args) || args.length !== 3) return false;
-  const expr = getProp(node, 'expression');
-  if (
-    !isCompilerNode(expr) ||
-    expr.kind !== SyntaxKind.PropertyAccessExpression ||
-    !isIdentifierWithText(getProp(expr, 'expression'), 'Object') ||
-    !isIdentifierWithText(getProp(expr, 'name'), 'defineProperty')
-  ) {
-    return false;
-  }
-  return (
-    isStringOrNumericLiteralLike(args[1]) && isEntityNameExpr(args[0], true)
-  );
-}
-
-// Mirrors tsgo's ast.GetAssignmentDeclarationKind + ast.HasDynamicName:
-// returns 'left' for static property / exports property assignments (exposed on
-// bin.left in TS 6), 'binary' for module.exports / this.x / dynamic property
-// assignments (exposed on BinaryExpression in TS 6), or 'none'.
-function binaryAssignmentSymbolTarget(
-  bin: Readonly<Node>,
-): 'left' | 'binary' | 'none' {
-  if (bin.kind !== SyntaxKind.BinaryExpression) return 'none';
-  const op = getProp(bin, 'operatorToken');
-  if (!isCompilerNode(op) || op.kind !== SyntaxKind.EqualsToken) return 'none';
-  const left = getProp(bin, 'left');
-  if (
-    !isCompilerNode(left) ||
-    (left.kind !== SyntaxKind.PropertyAccessExpression &&
-      left.kind !== SyntaxKind.ElementAccessExpression)
-  ) {
-    return 'none';
-  }
-  const leftExpr = getProp(left, 'expression');
-  const leftName = getProp(left, 'name');
-  const inJs = (left.flags & NodeFlags.JavaScriptFile) !== 0;
-  if (inJs) {
-    if (
-      isModuleExportsAccess(left) &&
-      !isIdentifierWithText(getProp(bin, 'right'), 'exports')
-    ) {
-      return 'binary';
-    }
-    if (
-      (isModuleExportsAccess(leftExpr) ||
-        isIdentifierWithText(leftExpr, 'exports')) &&
-      (left.kind === SyntaxKind.PropertyAccessExpression
-        ? isCompilerNode(leftName) && leftName.kind === SyntaxKind.Identifier
-        : isStringOrNumericLiteralLike(
-            skipParens(getProp(left, 'argumentExpression')),
-          ))
-    ) {
-      return 'left';
-    }
-    if (isCompilerNode(leftExpr) && leftExpr.kind === SyntaxKind.ThisKeyword) {
-      return 'binary';
-    }
-  }
-  if (
-    (left.kind === SyntaxKind.PropertyAccessExpression &&
-      isEntityNameExpr(leftExpr, inJs) &&
-      isCompilerNode(leftName) &&
-      leftName.kind === SyntaxKind.Identifier) ||
-    (left.kind === SyntaxKind.ElementAccessExpression &&
-      isEntityNameExpr(leftExpr, inJs))
-  ) {
-    if (left.kind === SyntaxKind.ElementAccessExpression) {
-      const arg = skipParens(getProp(left, 'argumentExpression'));
-      if (!isStringOrNumericLiteralLike(arg) && !isSignedNumericLiteral(arg)) {
-        return 'binary';
-      }
-    }
-    return 'left';
-  }
-  return 'none';
-}
-
+// Cheap syntactic gate for expression kinds that can carry binder symbols
+// (assignment declarations and JS Object.defineProperty calls). Ordinary
+// calls, property reads, and non-assignment binary expressions return false
+// with 0 Go RPCs; Go's declarationSymbol query uses tsgo's authoritative
+// ast.GetAssignmentDeclarationKind / node.Symbol() for candidates.
 function isExpressionDeclarationSymbolCandidate(raw: Readonly<Node>): boolean {
   switch (publicSyntaxKind(raw)) {
-    case SyntaxKind.CallExpression:
-      return isBindableObjectDefinePropertyCall(raw);
-    case SyntaxKind.BinaryExpression:
-      return binaryAssignmentSymbolTarget(raw) === 'binary';
+    case SyntaxKind.CallExpression: {
+      if (!(raw.flags & NodeFlags.JavaScriptFile)) return false;
+      const args: unknown = getProp(raw, 'arguments');
+      if (!Array.isArray(args) || args.length !== 3) return false;
+      const expr = getProp(raw, 'expression');
+      if (
+        !isCompilerNode(expr) ||
+        expr.kind !== SyntaxKind.PropertyAccessExpression
+      ) {
+        return false;
+      }
+      const target = getProp(expr, 'expression');
+      const name = getProp(expr, 'name');
+      return (
+        isCompilerNode(target) &&
+        target.kind === SyntaxKind.Identifier &&
+        getProp(target, 'text') === 'Object' &&
+        isCompilerNode(name) &&
+        name.kind === SyntaxKind.Identifier &&
+        getProp(name, 'text') === 'defineProperty'
+      );
+    }
+    case SyntaxKind.BinaryExpression: {
+      const op = getProp(raw, 'operatorToken');
+      if (!isCompilerNode(op) || op.kind !== SyntaxKind.EqualsToken) {
+        return false;
+      }
+      const left = getProp(raw, 'left');
+      return (
+        isCompilerNode(left) &&
+        (left.kind === SyntaxKind.PropertyAccessExpression ||
+          left.kind === SyntaxKind.ElementAccessExpression)
+      );
+    }
     case SyntaxKind.PropertyAccessExpression:
     case SyntaxKind.ElementAccessExpression: {
       const parent = raw.parent;
+      if (
+        !isCompilerNode(parent) ||
+        parent.kind !== SyntaxKind.BinaryExpression
+      ) {
+        return false;
+      }
+      const op = getProp(parent, 'operatorToken');
       return (
-        isCompilerNode(parent) &&
-        parent.kind === SyntaxKind.BinaryExpression &&
-        getProp(parent, 'left') === raw &&
-        binaryAssignmentSymbolTarget(parent) === 'left'
+        isCompilerNode(op) &&
+        op.kind === SyntaxKind.EqualsToken &&
+        getProp(parent, 'left') === raw
       );
     }
     default:

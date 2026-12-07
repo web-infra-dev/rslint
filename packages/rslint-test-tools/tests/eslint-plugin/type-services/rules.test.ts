@@ -1958,6 +1958,73 @@ const cases: Case[] = [
     reports: 1,
   },
   {
+    name: 'no-floating-promises allowForKnownSafePromises does not bleed failed first typeRoot manifest into second typeRoot',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    compilerOptions: {
+      typeRoots: ['./node_modules/first', './node_modules/second'],
+      types: ['ambient'],
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'ghost' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/first/ambient/package.json': JSON.stringify({
+        name: 'ghost',
+        version: '1.0.0',
+        main: '../../second/ambient.mjs',
+      }),
+      'node_modules/second/ambient.mjs': 'export const x = 1;\n',
+      'node_modules/second/ambient.d.ts': [
+        'interface SafeTask extends Promise<void> {}',
+        'declare function runAmbient(): SafeTask;',
+      ].join('\n'),
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises allowForKnownSafePromises matches platform-specific arbitrary-extension declaration',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    compilerOptions: {
+      types: ['ambient'],
+      moduleSuffixes: ['.native'],
+      allowArbitraryExtensions: true,
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'ambient' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/@types/ambient/package.json': JSON.stringify({
+        name: '@types/ambient',
+        version: '1.0.0',
+        main: './theme.css',
+      }),
+      'node_modules/@types/ambient/theme.css': '.root {}\n',
+      'node_modules/@types/ambient/theme.d.css.native.ts': [
+        'interface SafeTask extends Promise<void> {}',
+        'declare function runAmbient(): SafeTask;',
+      ].join('\n'),
+    },
+    code: `
+      declare function runRaw(): Promise<void>;
+      runAmbient();
+      runRaw();
+    `,
+    reports: 1,
+  },
+  {
     name: 'no-floating-promises allowForKnownSafePromises resolves direct and nested duplicate packages',
     plugin: typedPlugin,
     rule: 'no-floating-promises',

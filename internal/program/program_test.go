@@ -2219,3 +2219,91 @@ func TestReclaimableCheckerPoolReplacesCanceledCheckerOnRelease(t *testing.T) {
 	}
 	_ = c2.GetSuggestionDiagnostics(t.Context(), sf)
 }
+
+func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
+	buildDiskProgram := func(t *testing.T) (string, *lintprogram.Program, string) {
+		t.Helper()
+		dir := t.TempDir()
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = realDir
+		}
+		write := func(rel, content string) string {
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return full
+		}
+		manifestPath := write("node_modules/@types/ambient/package.json", `{"name":"@types/ambient","version":"1.0.0","types":"index.d.ts"}`)
+		declPath := write("node_modules/@types/ambient/index.d.ts", `declare const AMBIENT: number;`+"\n")
+		write("node_modules/@types/ambient/other.d.ts", `declare const OTHER: number;`+"\n")
+		mainPath := write("main.ts", `export const x = AMBIENT;`+"\n")
+
+		normDir := tspath.NormalizePath(dir)
+		host := utils.CreateCompilerHost(normDir, osvfs.FS())
+		raw, err := utils.CreateProgramFromOptions(
+			false,
+			&core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				Types:            []string{"ambient"},
+			},
+			[]string{tspath.NormalizePath(mainPath)},
+			host,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return manifestPath, lintprogram.NewFromCompiler(raw), tspath.NormalizePath(declPath)
+	}
+
+	t.Run("PackageNamesForSourceFile before edit and SourceFilePackageNames after edit agree", func(t *testing.T) {
+		manifestPath, prog, declPath := buildDiskProgram(t)
+		sf := prog.GetSourceFile(declPath)
+		if sf == nil {
+			t.Fatalf("expected %s in program", declPath)
+		}
+		before := prog.PackageNamesForSourceFile(sf)
+		if len(before) != 1 || before[0] != "@types/ambient/index.d.ts" {
+			t.Fatalf("PackageNamesForSourceFile before edit = %v, want [@types/ambient/index.d.ts]", before)
+		}
+
+		// Mutate manifest on disk to point to other.d.ts and delete index.d.ts.
+		if err := os.WriteFile(manifestPath, []byte(`{"name":"@types/ambient","version":"1.0.0","types":"other.d.ts"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.FromSlash(declPath)); err != nil {
+			t.Fatal(err)
+		}
+
+		after := prog.SourceFilePackageNames()
+		if len(after) != 1 || after[0].Name != "@types/ambient/index.d.ts" {
+			t.Fatalf("SourceFilePackageNames after disk edit = %+v, want [@types/ambient/index.d.ts]", after)
+		}
+	})
+
+	t.Run("both queries run after disk edit still preserve Program-time package identity", func(t *testing.T) {
+		manifestPath, prog, declPath := buildDiskProgram(t)
+		sf := prog.GetSourceFile(declPath)
+		if sf == nil {
+			t.Fatalf("expected %s in program", declPath)
+		}
+
+		if err := os.WriteFile(manifestPath, []byte(`{"name":"@types/ambient","version":"1.0.0","types":"other.d.ts"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		byFile := prog.PackageNamesForSourceFile(sf)
+		if len(byFile) != 1 || byFile[0] != "@types/ambient/index.d.ts" {
+			t.Fatalf("PackageNamesForSourceFile after edit = %v, want [@types/ambient/index.d.ts]", byFile)
+		}
+		ordered := prog.SourceFilePackageNames()
+		if len(ordered) != 1 || ordered[0].Name != "@types/ambient/index.d.ts" {
+			t.Fatalf("SourceFilePackageNames after edit = %+v, want [@types/ambient/index.d.ts]", ordered)
+		}
+	})
+}

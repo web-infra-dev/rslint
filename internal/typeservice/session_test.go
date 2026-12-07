@@ -3177,4 +3177,76 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			t.Fatalf("triple-slash lib order PackageNames=%+v, want %v", gotRef, wantRef)
 		}
 	})
+
+	t.Run("does not bleed failed typeRoot manifest into a later standalone typeRoot declaration", func(t *testing.T) {
+		got := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots: []string{
+				tspath.ResolvePath(root, "node_modules/first"),
+				tspath.ResolvePath(root, "node_modules/second"),
+			},
+			Types: []string{"ambient"},
+		}, map[string]string{
+			"node_modules/first/ambient/package.json": `{"name":"ghost","version":"1.0.0","main":"../../second/ambient.mjs"}`,
+			"node_modules/second/ambient.mjs":         `export const x = 1;`,
+			"node_modules/second/ambient.d.ts":        `declare const AMBIENT: number;`,
+			"main.ts":                                 `export const x = AMBIENT;`,
+		}, []string{"main.ts"})
+		if len(got) != 0 {
+			t.Fatalf("failed typeRoot bleed PackageNames=%+v, want []", got)
+		}
+	})
+
+	t.Run("recovers PackageId for arbitrary-extension declaration with moduleSuffixes", func(t *testing.T) {
+		got := run(t, &core.CompilerOptions{
+			NoLib:                    core.TSTrue,
+			Module:                   core.ModuleKindESNext,
+			ModuleResolution:         core.ModuleResolutionKindBundler,
+			Types:                    []string{"ambient"},
+			ModuleSuffixes:           []string{".native"},
+			AllowArbitraryExtensions: core.TSTrue,
+		}, map[string]string{
+			"node_modules/@types/ambient/package.json":          `{"name":"@types/ambient","version":"1.0.0","main":"./theme.css"}`,
+			"node_modules/@types/ambient/theme.css":             `.root {}`,
+			"node_modules/@types/ambient/theme.d.css.native.ts": `declare const THEME: number;`,
+			"main.ts": `export const x = THEME;`,
+		}, []string{"main.ts"})
+		if len(got) != 1 || got[0].Name != "@types/ambient/theme.d.css.native.ts" {
+			t.Fatalf("arbitrary-extension moduleSuffixes PackageNames=%+v, want [@types/ambient/theme.d.css.native.ts]", got)
+		}
+	})
+
+	t.Run("slices cross-directory Unicode package sub-paths using UTF-16 code units", func(t *testing.T) {
+		gotWideManifest := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			Types:            []string{"包"},
+		}, map[string]string{
+			"types/包/package.json": `{"name":"ambient","version":"1.0.0","types":"../x/index.d.ts"}`,
+			"types/x/index.d.ts":   `declare const WIDE_MANIFEST: number;`,
+			"main.ts":              `export const x = WIDE_MANIFEST;`,
+		}, []string{"main.ts"})
+		if len(gotWideManifest) != 1 || gotWideManifest[0].Name != "ambient/index.d.ts" {
+			t.Fatalf("UTF-16 wide manifest PackageNames=%+v, want [ambient/index.d.ts]", gotWideManifest)
+		}
+
+		gotWideTarget := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			Types:            []string{"a"},
+		}, map[string]string{
+			"types/a/package.json": `{"name":"ambient","version":"1.0.0","types":"../文/index.d.ts"}`,
+			"types/文/index.d.ts":   `declare const WIDE_TARGET: number;`,
+			"main.ts":              `export const x = WIDE_TARGET;`,
+		}, []string{"main.ts"})
+		if len(gotWideTarget) != 1 || gotWideTarget[0].Name != "ambient/index.d.ts" {
+			t.Fatalf("UTF-16 wide target PackageNames=%+v, want [ambient/index.d.ts]", gotWideTarget)
+		}
+	})
 }
