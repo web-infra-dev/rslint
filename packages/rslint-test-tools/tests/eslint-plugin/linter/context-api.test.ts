@@ -1099,4 +1099,60 @@ describe('context.report({ loc }) shape tolerance', () => {
       );
     }
   });
+
+  test('inline global declarations match ESLint no-redeclare and no-global-assign metadata', () => {
+    const noRedeclare = builtinRules.get('no-redeclare');
+    const noGlobalAssign = builtinRules.get('no-global-assign');
+    expect(noRedeclare).toBeDefined();
+    expect(noGlobalAssign).toBeDefined();
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['eslint/no-redeclare', noRedeclare],
+        ['eslint/no-global-assign', noGlobalAssign],
+      ]),
+    };
+    const eslint = new Linter();
+
+    for (const code of [
+      '/* global foo */\nvar foo = 1;\n',
+      '/* global a */\n/* global a */\n',
+      '/* global Array:writable */\nArray = 1;\n',
+    ]) {
+      const rslintResult = lintFile(
+        {
+          filePath: 'script.js',
+          text: code,
+          languageOptions: { sourceType: 'script' },
+          rules: {
+            'eslint/no-redeclare': { options: [] },
+            'eslint/no-global-assign': { options: [] },
+          },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        loaded,
+      );
+      expect(rslintResult.parseError).toBeUndefined();
+      expect(rslintResult.ruleErrors).toBeUndefined();
+
+      const eslintMessages = eslint.verify(
+        code,
+        [
+          {
+            files: ['**/*.js'],
+            languageOptions: { sourceType: 'script' },
+            rules: {
+              'no-redeclare': 'error',
+              'no-global-assign': 'error',
+            },
+          },
+        ],
+        'script.js',
+      );
+      expect(rslintResult.diagnostics.map((d) => d.message)).toEqual(
+        eslintMessages.map((m) => m.message),
+      );
+    }
+  });
 });

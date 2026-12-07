@@ -2992,6 +2992,159 @@ func TestHandleLint_EslintPluginRelativeBackslashWorkingDirectoryResolvedAbs(t *
 	}
 }
 
+func TestHandleLint_SymlinkedWorkspaceKeepsConfigAndPluginCwdConsistent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX logical $PWD symlink semantics")
+	}
+	baseDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	logicalDir := filepath.Join(baseDir, "logical")
+	logicalWorkspace := filepath.Join(logicalDir, "workspace")
+	logicalSibling := filepath.Join(logicalDir, "sibling")
+	physicalProject := filepath.Join(baseDir, "physical", "project")
+	physicalSibling := filepath.Join(baseDir, "physical", "sibling")
+	for _, dir := range []string{logicalSibling, physicalProject, physicalSibling} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", dir, err)
+		}
+	}
+	if err := os.Symlink(filepath.Join("..", "physical", "project"), logicalWorkspace); err != nil {
+		t.Fatalf("symlink workspace: %v", err)
+	}
+	parentConfig := filepath.Join(logicalDir, "rslint.config.mjs")
+	logicalSiblingConfig := filepath.Join(logicalSibling, "rslint.config.mjs")
+	physicalSiblingConfig := filepath.Join(physicalSibling, "rslint.config.mjs")
+	for path, content := range map[string]string{
+		parentConfig:                           "export default [];\n",
+		logicalSiblingConfig:                   "export default [];\n",
+		physicalSiblingConfig:                  "export default [];\n",
+		filepath.Join(physicalProject, "a.js"): "debugger;\n",
+		filepath.Join(logicalSibling, "a.js"):  "debugger;\n",
+		filepath.Join(physicalSibling, "a.js"): "debugger;\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %q: %v", path, err)
+		}
+	}
+
+	t.Chdir(physicalProject)
+	t.Setenv("PWD", logicalWorkspace)
+
+	entries := rslintconfig.RslintConfig{{
+		Files:   []string{"**/*.js"},
+		Plugins: []string{"cwd-plugin"},
+		Rules: rslintconfig.Rules{
+			"no-debugger":      "error",
+			"cwd-plugin/probe": "error",
+		},
+	}}
+
+	for _, tc := range []struct {
+		name           string
+		req            api.LintRequest
+		wantConfigPath string
+		wantFilePath   string
+		wantPluginCwd  string
+	}{
+		{
+			name: "omitted workingDirectory keeps parent config and lexical cwd together",
+			req: api.LintRequest{
+				Patterns:        []string{"a.js"},
+				ConfigDiscovery: &api.ConfigDiscoveryRequest{},
+			},
+			wantConfigPath: parentConfig,
+			wantFilePath:   filepath.Join(logicalWorkspace, "a.js"),
+			wantPluginCwd:  logicalWorkspace,
+		},
+		{
+			name: "virtual workingDirectory keeps parent config and virtual cwd together",
+			req: api.LintRequest{
+				WorkingDirectory: "draft",
+				Files:            []string{"entry.js"},
+				FileContents:     map[string]string{"entry.js": "debugger;\n"},
+				ConfigDiscovery:  &api.ConfigDiscoveryRequest{},
+			},
+			wantConfigPath: parentConfig,
+			wantFilePath:   filepath.Join(logicalWorkspace, "draft", "entry.js"),
+			wantPluginCwd:  filepath.Join(logicalWorkspace, "draft"),
+		},
+		{
+			name: "relative sibling keeps config, file, and plugin cwd in one project",
+			req: api.LintRequest{
+				WorkingDirectory: "../sibling",
+				Patterns:         []string{"a.js"},
+				ConfigDiscovery:  &api.ConfigDiscoveryRequest{},
+			},
+			wantConfigPath: logicalSiblingConfig,
+			wantFilePath:   filepath.Join(logicalSibling, "a.js"),
+			wantPluginCwd:  logicalSibling,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var discoveredConfigs []string
+			var gotPluginCwd string
+			var gotPluginFile string
+			requester := apiRequesterFunc(func(_ context.Context, kind ipc.MessageKind, payload any) (*ipc.Message, error) {
+				switch kind {
+				case api.KindLoadConfigs:
+					req := payload.(discovery.ConfigLoadBatchRequest)
+					resp := discovery.ConfigLoadBatchResponse{TransactionID: req.TransactionID}
+					for _, candidate := range req.Candidates {
+						discoveredConfigs = append(discoveredConfigs, filepath.Clean(candidate.ConfigPath))
+						resp.Results = append(resp.Results, discovery.ConfigLoadResult{
+							ID:      candidate.ID,
+							Status:  "loaded",
+							Entries: entries,
+						})
+					}
+					return ipc.NewMessage(ipc.KindResponse, 1, resp)
+				case api.KindActivateConfigs:
+					req := payload.(discovery.ConfigActivationRequest)
+					return ipc.NewMessage(ipc.KindResponse, 1, discovery.ConfigActivationResponse{
+						TransactionID: req.TransactionID,
+						EslintPluginEntries: []rslintconfig.EslintPluginEntry{{
+							Prefix:    "cwd-plugin",
+							RuleNames: []string{"probe"},
+						}},
+					})
+				case api.KindPluginLint:
+					req := payload.(linter.EslintPluginLintRequest)
+					gotPluginCwd = req.Cwd
+					if len(req.Files) == 1 {
+						gotPluginFile = filepath.Clean(req.Files[0].Path)
+					}
+					results := make([]linter.EslintPluginFileResult, len(req.Files))
+					for i, file := range req.Files {
+						results[i] = linter.EslintPluginFileResult{FilePath: file.Path}
+					}
+					return ipc.NewMessage(ipc.KindResponse, 1, linter.EslintPluginLintResult{Results: results})
+				default:
+					return nil, fmt.Errorf("unexpected reverse request kind %q", kind)
+				}
+			})
+
+			response, err := (&Handler{}).HandleLintWithContext(context.Background(), tc.req, requester)
+			if err != nil {
+				t.Fatalf("HandleLintWithContext returned error: %v", err)
+			}
+			if !slices.Contains(discoveredConfigs, filepath.Clean(tc.wantConfigPath)) {
+				t.Fatalf("discovered configs = %v, want %q", discoveredConfigs, tc.wantConfigPath)
+			}
+			if response.ErrorCount != 1 || len(response.Diagnostics) != 1 || response.Diagnostics[0].RuleName != "no-debugger" {
+				t.Fatalf("diagnostics = %+v (errors=%d), want single no-debugger diagnostic", response.Diagnostics, response.ErrorCount)
+			}
+			if gotPluginFile != filepath.Clean(tc.wantFilePath) {
+				t.Fatalf("pluginLint file = %q, want %q", gotPluginFile, tc.wantFilePath)
+			}
+			if gotPluginCwd != tc.wantPluginCwd {
+				t.Fatalf("pluginLint Cwd = %q, want %q", gotPluginCwd, tc.wantPluginCwd)
+			}
+		})
+	}
+}
+
 func TestHandleLint_NoEslintPluginMetadataDoesNotDispatchStalePlaceholder(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "input.js")

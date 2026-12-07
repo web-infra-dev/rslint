@@ -622,10 +622,8 @@ export function applyDeclaredGlobals(
       inlineGlobals && Object.hasOwn(inlineGlobals, name)
         ? inlineGlobals[name]
         : undefined;
-    if (inlineEntry) {
-      variable.eslintExplicitGlobal = true;
-      variable.eslintExplicitGlobalComments = inlineEntry.comments;
-    }
+    variable.eslintExplicitGlobal = Boolean(inlineEntry);
+    variable.eslintExplicitGlobalComments = inlineEntry?.comments;
   }
 
   resolveThroughReferences(gs);
