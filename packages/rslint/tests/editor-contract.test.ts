@@ -207,6 +207,9 @@ describe('rstack-editor integration surface', () => {
         virtualFile,
         options,
         host,
+        undefined,
+        undefined,
+        ts.ModuleKind.ESNext,
       ).resolvedModule;
       const normalizedResolved =
         resolved?.resolvedFileName.replace(/\\/g, '/') ?? '';
