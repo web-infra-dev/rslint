@@ -16,6 +16,7 @@
  */
 import { describe, test, expect } from 'rstack/test';
 import { Linter } from 'eslint';
+import { builtinRules } from 'eslint/use-at-your-own-risk';
 
 import { lintFile } from '../project-frame.js';
 import type { LoadedPlugins } from '../../../../rslint/src/eslint-plugin/plugin/plugin-loader.js';
@@ -927,5 +928,127 @@ describe('context.report({ loc }) shape tolerance', () => {
       module: false,
       require: false,
     });
+  });
+
+  test('inline global declarations override CommonJS defaults for no-undef and no-global-assign', () => {
+    const code =
+      '/* global require:off, module:writable */\nrequire("fs");\nmodule = {};\n';
+    const noUndef = builtinRules.get('no-undef');
+    const noGlobalAssign = builtinRules.get('no-global-assign');
+    expect(noUndef).toBeDefined();
+    expect(noGlobalAssign).toBeDefined();
+
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['eslint/no-undef', noUndef],
+        ['eslint/no-global-assign', noGlobalAssign],
+      ]),
+    };
+    const rslintResult = lintFile(
+      {
+        filePath: 'mod.cjs',
+        text: code,
+        languageOptions: { sourceType: 'commonjs' },
+        rules: {
+          'eslint/no-undef': { options: [] },
+          'eslint/no-global-assign': { options: [] },
+        },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(rslintResult.parseError).toBeUndefined();
+    expect(rslintResult.ruleErrors).toBeUndefined();
+
+    const eslint = new Linter();
+    const eslintMessages = eslint.verify(
+      code,
+      [
+        {
+          files: ['**/*.cjs'],
+          languageOptions: { sourceType: 'commonjs' },
+          rules: {
+            'no-undef': 'error',
+            'no-global-assign': 'error',
+          },
+        },
+      ],
+      'mod.cjs',
+    );
+    expect(eslintMessages.map((m) => [m.ruleId, m.line])).toEqual([
+      ['no-undef', 2],
+    ]);
+    expect(
+      rslintResult.diagnostics.map((d) => [d.ruleName, d.message]),
+    ).toEqual([['eslint/no-undef', "'require' is not defined."]]);
+  });
+
+  test('disabling a CommonJS global preserves globalScope.through reference order', () => {
+    const code = 'require("fs");\nmissing();\n';
+    const firstThroughRule = {
+      meta: {},
+      create(ctx: RuleContext) {
+        return {
+          Program(node: ESTreeNode) {
+            const gs = ctx.sourceCode.getScope(node) as unknown as {
+              through: Array<{ identifier: ESTreeNode & { name: string } }>;
+            };
+            const first = gs.through[0]?.identifier;
+            if (first) {
+              ctx.report({ node: first, message: `first:${first.name}` });
+            }
+          },
+        };
+      },
+    };
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['stub/first-through', firstThroughRule],
+      ]),
+    };
+    const rslintResult = lintFile(
+      {
+        filePath: 'mod.cjs',
+        text: code,
+        languageOptions: {
+          sourceType: 'commonjs',
+          globals: { require: 'off' },
+        },
+        rules: { 'stub/first-through': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+    expect(rslintResult.parseError).toBeUndefined();
+    expect(rslintResult.ruleErrors).toBeUndefined();
+
+    const eslint = new Linter();
+    const eslintMessages = eslint.verify(
+      code,
+      [
+        {
+          files: ['**/*.cjs'],
+          plugins: {
+            stub: { rules: { 'first-through': firstThroughRule as never } },
+          },
+          languageOptions: {
+            sourceType: 'commonjs',
+            globals: { require: 'off' },
+          },
+          rules: { 'stub/first-through': 'error' },
+        },
+      ],
+      'mod.cjs',
+    );
+    expect(eslintMessages.map((m) => [m.message, m.line])).toEqual([
+      ['first:require', 1],
+    ]);
+    expect(rslintResult.diagnostics.map((d) => d.message)).toEqual([
+      'first:require',
+    ]);
   });
 });

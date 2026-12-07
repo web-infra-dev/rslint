@@ -13,6 +13,7 @@ import {
   LATEST_ECMASCRIPT_VERSION,
 } from '../../../../rslint/src/languages/js/builtin-globals.js';
 import {
+  applyDeclaredGlobals,
   makeScopeManagerFactory,
   seedEcmaGlobals,
   seedGlobals,
@@ -26,6 +27,7 @@ interface ProbeVariable {
   references: unknown[];
   writeable?: boolean;
   eslintImplicitGlobalSetting?: string;
+  eslintExplicitGlobal?: boolean;
   isTypeVariable?: boolean;
   isValueVariable?: boolean;
 }
@@ -420,5 +422,51 @@ describe('edition-aware ECMAScript global data', () => {
         expect(nonCjsSm.globalScope.set.has(name)).toBe(false);
       }
     }
+  });
+
+  test('applyDeclaredGlobals honors inline globals and preserves through order when CommonJS globals are disabled', () => {
+    const ast = projectSyntax(
+      'mod.cjs',
+      'require("fs");\nmissing();\nmodule = {};\n',
+      'commonjs',
+    ).ast;
+
+    // Single-pass applyDeclaredGlobals keeps `require` at through[0] when disabled
+    // and lets inline declarations override CommonJS readonly defaults.
+    const sm1 = makeScopeManagerFactory(ast, {
+      filePath: 'mod.cjs',
+      sourceType: 'commonjs',
+      ecmaVersion: 2025,
+    })() as ProbeScopeManager;
+    applyDeclaredGlobals(sm1, {
+      ecmaVersion: 2025,
+      sourceType: 'commonjs',
+      inlineGlobals: {
+        require: { value: 'off', comments: [] },
+        module: { value: 'writable', comments: [] },
+      },
+    });
+    expect(sm1.globalScope.through.map((ref) => ref.identifier?.name)).toEqual([
+      'require',
+      'missing',
+    ]);
+    expect(sm1.globalScope.set.get('module')?.writeable).toBe(true);
+    expect(sm1.globalScope.set.get('module')?.eslintImplicitGlobalSetting).toBe(
+      'readonly',
+    );
+    expect(sm1.globalScope.set.get('module')?.eslintExplicitGlobal).toBe(true);
+
+    // Two-step seedEcmaGlobals + seedGlobals('off') also preserves source order.
+    const sm2 = makeScopeManagerFactory(ast, {
+      filePath: 'mod.cjs',
+      sourceType: 'commonjs',
+      ecmaVersion: 2025,
+    })() as ProbeScopeManager;
+    seedEcmaGlobals(sm2, 2025, 'commonjs');
+    seedGlobals(sm2, { require: 'off' });
+    expect(sm2.globalScope.through.map((ref) => ref.identifier?.name)).toEqual([
+      'require',
+      'missing',
+    ]);
   });
 });

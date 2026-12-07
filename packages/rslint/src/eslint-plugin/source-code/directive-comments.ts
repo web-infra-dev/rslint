@@ -102,3 +102,14 @@ export function parseDirectiveRuleIds(value: string): string[] | null {
   const ids = Object.keys(parser.parseListConfig(trimmed));
   return ids.length === 0 ? null : ids;
 }
+
+/**
+ * Parse a `/* global ... *\/` / `/* globals ... *\/` directive's value into a
+ * map of global name to raw access string (or `null` when omitted, which
+ * ESLint normalizes to `'readonly'`).
+ */
+export function parseGlobalComment(
+  value: string,
+): Record<string, string | null> {
+  return parser.parseStringConfig(value);
+}

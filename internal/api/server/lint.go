@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -32,20 +33,23 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	// across requests (and race a future concurrent mode). Everything
 	// downstream (resolveRequestPath / config resolution / CreateCompilerHost /
 	// CreateProgram) takes this directory explicitly, so a local var suffices.
-	currentDirectory := req.WorkingDirectory
-	if currentDirectory == "" {
+	pluginCwd := req.WorkingDirectory
+	var currentDirectory string
+	if pluginCwd == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return nil, fmt.Errorf("error getting current directory: %w", err)
 		}
+		pluginCwd = cwd
 		currentDirectory = tspath.NormalizePath(cwd)
 	} else {
-		currentDirectory = tspath.NormalizePath(currentDirectory)
+		currentDirectory = tspath.NormalizePath(pluginCwd)
 		if !tspath.PathIsAbsolute(currentDirectory) {
 			cwd, err := os.Getwd()
 			if err != nil {
 				return nil, fmt.Errorf("error getting current directory: %w", err)
 			}
+			pluginCwd = filepath.Join(cwd, pluginCwd)
 			currentDirectory = tspath.ResolvePath(tspath.NormalizePath(cwd), currentDirectory)
 		}
 	}
@@ -534,6 +538,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		var plugin *linter.PluginGeneration
 		if len(pluginEntries) > 0 {
 			plugin = &linter.PluginGeneration{
+				Cwd: pluginCwd,
 				ConfigForFile: eslintPluginConfigResolver{
 					lintResolver:           fileConfigResolver,
 					pluginConfigKeyByOwner: pluginConfigKeyByOwner,

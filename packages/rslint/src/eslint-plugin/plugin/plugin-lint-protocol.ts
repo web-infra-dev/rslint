@@ -20,7 +20,7 @@ import type { PluginFileTypeServices } from './type-service-protocol.js';
 export interface EslintPluginLintRequest {
   /** LSP config/worker generation. Omitted by the CLI's single-host path. */
   generation?: string;
-  /** Working directory from Go (`NativeGeneration.Cwd`) exposed as `context.cwd`. */
+  /** Native OS working directory from Go (`PluginGeneration.Cwd`) exposed as `context.cwd`. */
   cwd?: string;
   retiredTypeServices?: readonly string[];
   files: ReadonlyArray<

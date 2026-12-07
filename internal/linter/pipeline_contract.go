@@ -174,6 +174,11 @@ type TargetProjection struct {
 // observations project inside their plugin goroutine. ConfigForFile and WirePath
 // must be deterministic and side-effect free for the generation's lifetime.
 type PluginGeneration struct {
+	// Cwd is the caller's native OS working directory exposed to plugin rules
+	// as `context.cwd`, preserving physical cwd resolution and native path
+	// spellings (e.g. literal backslashes on POSIX or Windows separators).
+	// When empty, plugin dispatch falls back to NativeGeneration.Cwd.
+	Cwd           string
 	ConfigForFile EslintPluginFileConfigResolver
 	WirePath      func(sourcePath string) string
 	// ReleaseOnOwner queues a delayed finalizer on an integration's owner loop.

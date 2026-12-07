@@ -650,6 +650,84 @@ func createWorkingDirectoryAlias(t *testing.T, target, alias string) {
 	})
 }
 
+func TestRunCLI_PluginCwdPreservesPhysicalAndNativeSpelling(t *testing.T) {
+	baseDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve physical temp directory: %v", err)
+	}
+	pluginEntries := []config.EslintPluginEntry{{
+		Prefix:    "stub",
+		RuleNames: []string{"probe"},
+	}}
+	loadedConfig := config.RslintConfig{{
+		Files:   []string{"**/*.js"},
+		Plugins: []string{"stub"},
+		Rules:   config.Rules{"stub/probe": "error"},
+	}}
+
+	t.Run("symlink alias with logical PWD forwards physical payload cwd", func(t *testing.T) {
+		realDir := filepath.Join(baseDir, "real", "project")
+		aliasDir := filepath.Join(baseDir, "alias")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatalf("mkdir real project: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(realDir, "index.js"), []byte("const x = 1;\n"), 0o644); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(realDir, "rslint.config.mjs"), []byte("export default [];\n"), 0o644); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		createWorkingDirectoryAlias(t, realDir, aliasDir)
+
+		t.Setenv("PWD", aliasDir)
+		t.Setenv("NO_COLOR", "1")
+		code, peerResult := runCLIWithPluginsForTest(t, map[string]any{
+			"workingDirectory": realDir,
+			"files":            []string{filepath.Join(realDir, "index.js")},
+			"configDiscovery":  map[string]any{},
+		}, loadedConfig, pluginEntries, nil)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; output: %q", code, peerResult.output)
+		}
+		if !slices.Equal(peerResult.pluginLintDirs, []string{realDir}) {
+			t.Fatalf("pluginLint working directories = %q, want [%q]", peerResult.pluginLintDirs, realDir)
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("literal backslash directory name is preserved verbatim", func(t *testing.T) {
+			slashParent := filepath.Join(baseDir, "backslash-case")
+			slashDir := filepath.Join(slashParent, `with\slash`)
+			if err := os.MkdirAll(slashDir, 0o755); err != nil {
+				t.Fatalf("mkdir backslash dir: %v", err)
+			}
+			// Keep config and target in the parent directory so tsgo's
+			// normalized path space locates them while cwd itself contains `\`.
+			targetFile := filepath.Join(slashParent, "index.js")
+			if err := os.WriteFile(targetFile, []byte("const x = 1;\n"), 0o644); err != nil {
+				t.Fatalf("write target: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(slashParent, "rslint.config.mjs"), []byte("export default [];\n"), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			t.Setenv("PWD", slashDir)
+			t.Setenv("NO_COLOR", "1")
+			code, peerResult := runCLIWithPluginsForTest(t, map[string]any{
+				"workingDirectory": slashDir,
+				"files":            []string{targetFile},
+				"configDiscovery":  map[string]any{},
+			}, loadedConfig, pluginEntries, nil)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0; output: %q", code, peerResult.output)
+			}
+			if !slices.Equal(peerResult.pluginLintDirs, []string{slashDir}) {
+				t.Fatalf("pluginLint working directories = %q, want [%q]", peerResult.pluginLintDirs, slashDir)
+			}
+		})
+	}
+}
+
 const cliTestInitRequestID = 1
 
 type cliTestPeerResult struct {
@@ -657,6 +735,7 @@ type cliTestPeerResult struct {
 	initReplies                int
 	acknowledgedOutputRequests int
 	prewarmCounts              []int
+	pluginLintDirs             []string
 	shutdownRequests           int
 	err                        error
 }
@@ -671,6 +750,7 @@ func serveCLITestPeer(
 	fromCLI io.Reader,
 	toCLI io.Writer,
 	loadedConfig config.RslintConfig,
+	eslintPlugins []config.EslintPluginEntry,
 ) cliTestPeerResult {
 	reader := bufio.NewReader(fromCLI)
 	var output bytes.Buffer
@@ -789,7 +869,8 @@ func serveCLITestPeer(
 				continue
 			}
 			response, err := ipc.NewMessage(ipc.KindResponse, msg.ID, discovery.ConfigActivationResponse{
-				TransactionID: request.TransactionID,
+				TransactionID:       request.TransactionID,
+				EslintPluginEntries: eslintPlugins,
 			})
 			if err != nil {
 				recordError(fmt.Errorf("build activateConfigs response: %w", err))
@@ -797,6 +878,28 @@ func serveCLITestPeer(
 			}
 			if err := ipc.WriteFrame(toCLI, response); err != nil {
 				recordError(fmt.Errorf("write activateConfigs response: %w", err))
+			}
+
+		case msg.ID > 0 && msg.Kind == kindPluginLint:
+			var request linter.EslintPluginLintRequest
+			if err := msg.Decode(&request); err != nil {
+				recordError(fmt.Errorf("decode pluginLint request: %w", err))
+				continue
+			}
+			result.pluginLintDirs = append(result.pluginLintDirs, request.Cwd)
+			fileResults := make([]linter.EslintPluginFileResult, len(request.Files))
+			for i, file := range request.Files {
+				fileResults[i] = linter.EslintPluginFileResult{FilePath: file.Path}
+			}
+			response, err := ipc.NewMessage(ipc.KindResponse, msg.ID, linter.EslintPluginLintResult{
+				Results: fileResults,
+			})
+			if err != nil {
+				recordError(fmt.Errorf("build pluginLint response: %w", err))
+				continue
+			}
+			if err := ipc.WriteFrame(toCLI, response); err != nil {
+				recordError(fmt.Errorf("write pluginLint response: %w", err))
 			}
 
 		case msg.ID == 0 && msg.Kind == kindPrewarmPlugins:
@@ -854,6 +957,79 @@ func runCLIInitForTest(
 	return runCLIArgsForTest(t, payload, loadedConfig, wantAcknowledgedOutputRequests, wantShutdown, nil)
 }
 
+func runCLIWithPluginsForTest(
+	t *testing.T,
+	payload any,
+	loadedConfig config.RslintConfig,
+	eslintPlugins []config.EslintPluginEntry,
+	argv []string,
+) (int, cliTestPeerResult) {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(wd)
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origStdin, origStdout := os.Stdin, os.Stdout
+	os.Stdin, os.Stdout = stdinR, stdoutW
+	t.Cleanup(func() {
+		os.Stdin, os.Stdout = origStdin, origStdout
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+	})
+
+	peerDone := make(chan cliTestPeerResult, 1)
+	go func() {
+		peerDone <- serveCLITestPeer(stdoutR, stdinW, loadedConfig, eslintPlugins)
+	}()
+
+	codeCh := make(chan int, 1)
+	go func() { codeCh <- runCLI(argv, true) }()
+
+	initRequest, err := ipc.NewMessage(kindInit, cliTestInitRequestID, payload)
+	if err != nil {
+		t.Fatalf("build init request: %v", err)
+	}
+	if err := ipc.WriteFrame(stdinW, initRequest); err != nil {
+		t.Fatalf("write init request: %v", err)
+	}
+
+	var code int
+	select {
+	case code = <-codeCh:
+	case <-time.After(60 * time.Second):
+		t.Fatal("runCLI did not return within 60s")
+	}
+
+	os.Stdin, os.Stdout = origStdin, origStdout
+	if err := stdoutW.Close(); err != nil {
+		t.Fatalf("close CLI stdout: %v", err)
+	}
+	var peerResult cliTestPeerResult
+	select {
+	case peerResult = <-peerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("test peer did not finish after CLI stdout closed")
+	}
+	if err := stdinW.Close(); err != nil {
+		t.Fatalf("close test peer output: %v", err)
+	}
+	if peerResult.err != nil {
+		t.Fatalf("test peer protocol error: %v", peerResult.err)
+	}
+	return code, peerResult
+}
+
 func runCLIArgsForTest(
 	t *testing.T,
 	payload any,
@@ -893,7 +1069,7 @@ func runCLIArgsForTest(
 
 	peerDone := make(chan cliTestPeerResult, 1)
 	go func() {
-		peerDone <- serveCLITestPeer(stdoutR, stdinW, loadedConfig)
+		peerDone <- serveCLITestPeer(stdoutR, stdinW, loadedConfig, nil)
 	}()
 
 	codeCh := make(chan int, 1)

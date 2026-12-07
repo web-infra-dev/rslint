@@ -58,15 +58,25 @@ import {
 } from '../../languages/js/token-builder.js';
 import type { ESTreeNode } from '../../languages/js/types.js';
 import {
+  parseGlobalComment,
   parseInlineDirective,
   type DisableDirective,
   type EngineDisableDirective,
   type ParsedInlineDirective,
 } from './directive-comments.js';
+import {
+  normalizeGlobalAccess,
+  type InlineGlobalEntry,
+} from '../../languages/js/scope-factory.js';
 
 const engineDisableDirectivesProviders = new WeakMap<
   SourceCode,
   () => readonly EngineDisableDirective[]
+>();
+
+const engineInlineGlobalsProviders = new WeakMap<
+  SourceCode,
+  () => Readonly<Record<string, InlineGlobalEntry>> | undefined
 >();
 
 /**
@@ -79,6 +89,17 @@ export function getEngineDisableDirectives(
   sourceCode: SourceCode,
 ): readonly EngineDisableDirective[] {
   return engineDisableDirectivesProviders.get(sourceCode)?.() ?? [];
+}
+
+/**
+ * Engine-internal accessor for a `SourceCode`'s file-level `/* global ... *\/`
+ * / `/* globals ... *\/` declarations. Reuses the single-pass directive comment
+ * cache and isolates global declarations from plugin comment mutations.
+ */
+export function getEngineInlineGlobals(
+  sourceCode: SourceCode,
+): Readonly<Record<string, InlineGlobalEntry>> | undefined {
+  return engineInlineGlobalsProviders.get(sourceCode)?.();
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -443,6 +464,9 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     SourceCode['getDisableDirectives']
   > | null = null;
   let _engineDisableDirectives: readonly EngineDisableDirective[] | null = null;
+  let _engineInlineGlobalsInit = false;
+  let _engineInlineGlobals:
+    Readonly<Record<string, InlineGlobalEntry>> | undefined;
   const ensureParsedInlineDirectives = (): ReadonlyArray<{
     readonly commentIndex: number;
     readonly parsed: ParsedInlineDirective;
@@ -1516,6 +1540,42 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     }
     _engineDisableDirectives = directives;
     return _engineDisableDirectives;
+  });
+
+  engineInlineGlobalsProviders.set(sc, () => {
+    if (_engineInlineGlobalsInit) return _engineInlineGlobals;
+    _engineInlineGlobalsInit = true;
+    const entries = ensureParsedInlineDirectives();
+    let inlineGlobals: Record<
+      string,
+      { value: InlineGlobalEntry['value']; comments: Comment[] }
+    > | null = null;
+    let comments: Comment[] | null = null;
+    for (const { commentIndex, parsed } of entries) {
+      if (parsed.label !== 'global' && parsed.label !== 'globals') continue;
+      comments ??= ensureComments();
+      const comment = comments[commentIndex];
+      const parsedGlobals = parseGlobalComment(parsed.value);
+      for (const [name, rawSetting] of Object.entries(parsedGlobals)) {
+        const mode = normalizeGlobalAccess(rawSetting);
+        if (mode == null) continue;
+        if (inlineGlobals === null) {
+          inlineGlobals = Object.create(null) as Record<
+            string,
+            { value: InlineGlobalEntry['value']; comments: Comment[] }
+          >;
+        }
+        const existing = inlineGlobals[name];
+        if (existing) {
+          existing.comments.push(comment);
+          existing.value = mode;
+        } else {
+          inlineGlobals[name] = { value: mode, comments: [comment] };
+        }
+      }
+    }
+    _engineInlineGlobals = inlineGlobals ?? undefined;
+    return _engineInlineGlobals;
   });
 
   return sc;

@@ -238,6 +238,7 @@ func newLintGeneration(
 		fileConfig := *pluginConfig
 		fileConfig.TypeServices = fileConfig.TypeServices && hasTypeInfo
 		plugin = &linter.PluginGeneration{
+			Cwd: processCwd,
 			ConfigForFile: func(string) linter.EslintPluginFileConfig {
 				return fileConfig
 			},

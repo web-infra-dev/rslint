@@ -253,6 +253,10 @@ func materializePluginTask(
 	if needsFixSources {
 		fixCandidates = make([]fixSourceCandidate, 0, len(inputs))
 	}
+	pluginCwd := generation.Plugin.Cwd
+	if pluginCwd == "" {
+		pluginCwd = generation.Native.Cwd
+	}
 	missing := make([]int, 0, len(inputs))
 	// Validate every path before calling the generation reader. Snapshot hits
 	// already contain complete text and never enter the read queue.
@@ -283,7 +287,7 @@ func materializePluginTask(
 			})
 		}
 		input.Path = wirePath
-		input.Cwd = generation.Native.Cwd
+		input.Cwd = pluginCwd
 	}
 	readText := generation.Target.ReadText
 	read := func(i int) error {

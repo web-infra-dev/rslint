@@ -315,6 +315,7 @@ func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
 			fmt.Fprintf(os.Stderr, "rslint: chdir to %q failed: %v\n", payload.WorkingDirectory, err)
 			return 2
 		}
+		baseArgs.WorkingDirectory = workingDir
 	}
 	if len(payload.Files) > 0 {
 		baseArgs.AllowFiles, baseArgs.AllowDirs = classifyPaths(payload.Files)

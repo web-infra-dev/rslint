@@ -1055,6 +1055,41 @@ func TestProgressivePluginPreservesJSXScope(t *testing.T) {
 	}
 }
 
+func TestPipelinePluginGenerationCwdOverridesNativeCwd(t *testing.T) {
+	raw, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{"app.js": "const x = 1;\n"}, `{"allowJs":true,"noLib":true}`)
+	const nativePluginCwd = `/repo/with\slash`
+	generation := Generation{
+		Native: NativeGeneration{
+			Programs:         wrapTestPrograms(raw),
+			TargetsByProgram: [][]string{{paths["app.js"]}},
+			Cwd:              `/repo/with/slash`,
+			RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{Name: "plugin/check", IsEslintPluginRule: true}}
+			},
+		},
+		Target: TargetProjection{ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil }},
+		Plugin: &PluginGeneration{
+			Cwd:           nativePluginCwd,
+			ConfigForFile: func(string) EslintPluginFileConfig { return EslintPluginFileConfig{} },
+		},
+	}
+	var gotCwd string
+	_, err := RunPipeline(t.Context(), NewLintRequest(
+		pipelineTestProvider(generation, nil),
+		ObservationPolicy{Plugin: PluginConcurrentJoined},
+		EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			gotCwd = req.Cwd
+			return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+		}),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCwd != nativePluginCwd {
+		t.Fatalf("plugin request Cwd = %q, want %q", gotCwd, nativePluginCwd)
+	}
+}
+
 func TestPipelineTypedJSProjectsMatchingTSESTreeFrameAndOrigins(t *testing.T) {
 	const source = "export const identity = (value) => value;\nexport const Example = class { field = 1; method(arg) { return (arg, this.field, 2); } };\n"
 	raw, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{"app.js": source}, `{"allowJs":true,"noLib":true}`)
