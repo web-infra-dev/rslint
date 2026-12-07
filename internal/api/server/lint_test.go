@@ -3182,10 +3182,17 @@ func TestHandleLint_SymlinkedWorkspaceKeepsConfigAndPluginCwdConsistent(t *testi
 		}
 
 		resp, err := (&Handler{}).HandleLintWithContext(context.Background(), api.LintRequest{
-			Config:           json.RawMessage(`[{"files":["**/*.js"],"rules":{"no-debugger":"error"}}]`),
+			Config: json.RawMessage(`[
+				{"files":["**/*.ts"],"plugins":["only-ts"],"rules":{"only-ts/probe":"error"}},
+				{"files":["**/*.js"],"rules":{"no-debugger":"error"}}
+			]`),
 			ConfigDirectory:  projectDir,
 			WorkingDirectory: ".",
 			Files:            []string{entry},
+			EslintPlugins: []api.EslintPluginEntry{{
+				Prefix:    "only-ts",
+				RuleNames: []string{"probe"},
+			}},
 		}, nil)
 		if err != nil {
 			t.Fatalf("HandleLintWithContext returned error after removing launch dir: %v", err)

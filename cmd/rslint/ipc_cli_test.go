@@ -694,6 +694,36 @@ func TestRunCLI_PluginCwdPreservesPhysicalAndNativeSpelling(t *testing.T) {
 		}
 	})
 
+	t.Run("relative dot payload with logical PWD forwards physical cwd", func(t *testing.T) {
+		realDir := filepath.Join(baseDir, "real-dot", "project")
+		aliasDir := filepath.Join(baseDir, "alias-dot")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatalf("mkdir real project: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(realDir, "index.js"), []byte("const x = 1;\n"), 0o644); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(realDir, "rslint.config.mjs"), []byte("export default [];\n"), 0o644); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		createWorkingDirectoryAlias(t, realDir, aliasDir)
+
+		t.Chdir(realDir)
+		t.Setenv("PWD", aliasDir)
+		t.Setenv("NO_COLOR", "1")
+		code, peerResult := runCLIWithPluginsForTest(t, map[string]any{
+			"workingDirectory": ".",
+			"files":            []string{filepath.Join(realDir, "index.js")},
+			"configDiscovery":  map[string]any{},
+		}, loadedConfig, pluginEntries, nil)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; output: %q", code, peerResult.output)
+		}
+		if !slices.Equal(peerResult.pluginLintDirs, []string{realDir}) {
+			t.Fatalf("pluginLint working directories = %q, want [%q]", peerResult.pluginLintDirs, realDir)
+		}
+	})
+
 	if runtime.GOOS != "windows" {
 		t.Run("literal backslash directory name is preserved verbatim", func(t *testing.T) {
 			slashParent := filepath.Join(baseDir, "backslash-case")

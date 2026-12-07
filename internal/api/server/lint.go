@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -501,12 +502,19 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		return session.LoadAPI(projects, targetPlan, configDirectory, false)
 	}
 
-	var pluginCwd string
+	var resolvePluginCwd func() (string, error)
 	if len(pluginEntries) > 0 {
-		var err error
-		pluginCwd, err = resolvePluginWorkingDirectory(req.WorkingDirectory)
-		if err != nil {
-			return nil, fmt.Errorf("error resolving working directory %q: %w", req.WorkingDirectory, err)
+		var pluginCwdOnce sync.Once
+		var pluginCwd string
+		var pluginCwdErr error
+		resolvePluginCwd = func() (string, error) {
+			pluginCwdOnce.Do(func() {
+				pluginCwd, pluginCwdErr = resolvePluginWorkingDirectory(req.WorkingDirectory)
+				if pluginCwdErr != nil {
+					pluginCwdErr = fmt.Errorf("error resolving working directory %q: %w", req.WorkingDirectory, pluginCwdErr)
+				}
+			})
+			return pluginCwd, pluginCwdErr
 		}
 		if pluginConfigKeyByOwner == nil {
 			wireConfigDirectory := req.PluginConfigDirectory
@@ -535,7 +543,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		var plugin *linter.PluginGeneration
 		if len(pluginEntries) > 0 {
 			plugin = &linter.PluginGeneration{
-				Cwd: pluginCwd,
+				ResolveCwd: resolvePluginCwd,
 				ConfigForFile: eslintPluginConfigResolver{
 					lintResolver:           fileConfigResolver,
 					pluginConfigKeyByOwner: pluginConfigKeyByOwner,

@@ -177,8 +177,11 @@ type PluginGeneration struct {
 	// Cwd is the caller's native OS working directory exposed to plugin rules
 	// as `context.cwd`, preserving physical cwd resolution and native path
 	// spellings (e.g. literal backslashes on POSIX or Windows separators).
-	// When empty, plugin dispatch falls back to NativeGeneration.Cwd.
+	// When empty, ResolveCwd (if set) is consulted only when at least one
+	// selected file has enabled plugin rules; otherwise plugin dispatch falls
+	// back to NativeGeneration.Cwd.
 	Cwd           string
+	ResolveCwd    func() (string, error)
 	ConfigForFile EslintPluginFileConfigResolver
 	WirePath      func(sourcePath string) string
 	// ReleaseOnOwner queues a delayed finalizer on an integration's owner loop.

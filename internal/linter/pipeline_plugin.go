@@ -254,6 +254,13 @@ func materializePluginTask(
 		fixCandidates = make([]fixSourceCandidate, 0, len(inputs))
 	}
 	pluginCwd := generation.Plugin.Cwd
+	if len(inputs) > 0 && pluginCwd == "" && generation.Plugin.ResolveCwd != nil {
+		resolved, cwdErr := generation.Plugin.ResolveCwd()
+		if cwdErr != nil {
+			return pluginTask{}, cwdErr
+		}
+		pluginCwd = resolved
+	}
 	if pluginCwd == "" {
 		pluginCwd = generation.Native.Cwd
 	}
