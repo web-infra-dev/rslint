@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2304,6 +2305,244 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 		ordered := prog.SourceFilePackageNames()
 		if len(ordered) != 1 || ordered[0].Name != "@types/ambient/index.d.ts" {
 			t.Fatalf("SourceFilePackageNames after edit = %+v, want [@types/ambient/index.d.ts]", ordered)
+		}
+	})
+}
+
+// cspell:ignore subé outeré aliasx ndex
+func TestProgramPackageNamesReviewRegressions(t *testing.T) {
+	buildProgram := func(t *testing.T, opts *core.CompilerOptions, rootRel string, files map[string]string) (string, *lintprogram.Program) {
+		t.Helper()
+		dir := t.TempDir()
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = realDir
+		}
+		for rel, content := range files {
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		normDir := tspath.NormalizePath(dir)
+		resolvedOpts := opts.Clone()
+		if len(resolvedOpts.TypeRoots) > 0 {
+			roots := make([]string, len(resolvedOpts.TypeRoots))
+			for i, root := range resolvedOpts.TypeRoots {
+				roots[i] = tspath.ResolvePath(normDir, root)
+			}
+			resolvedOpts.TypeRoots = roots
+		}
+		host := utils.CreateCompilerHost(normDir, osvfs.FS())
+		raw, err := utils.CreateProgramFromOptions(
+			false,
+			resolvedOpts,
+			[]string{tspath.ResolvePath(normDir, rootRel)},
+			host,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return normDir, lintprogram.NewFromCompiler(raw)
+	}
+
+	packageNames := func(prog *lintprogram.Program) []string {
+		entries := prog.SourceFilePackageNames()
+		out := make([]string, len(entries))
+		for i, e := range entries {
+			out[i] = e.Name
+		}
+		return out
+	}
+
+	t.Run("nested package in Unicode project path keeps child identity over parent export probe", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			module core.ModuleKind
+			res    core.ModuleResolutionKind
+		}{
+			{name: "Bundler", module: core.ModuleKindESNext, res: core.ModuleResolutionKindBundler},
+			{name: "Node16", module: core.ModuleKindNode16, res: core.ModuleResolutionKindNode16},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, prog := buildProgram(t, &core.CompilerOptions{
+					NoLib:            core.TSTrue,
+					Module:           tc.module,
+					ModuleResolution: tc.res,
+				}, "项目/main.ts", map[string]string{
+					"项目/node_modules/outer/package.json":     `{"name":"outer","version":"1.0.0"}`,
+					"项目/node_modules/outer/sub/package.json": `{"name":"child","version":"1.0.0","types":"../gen/index.d.ts"}`,
+					"项目/node_modules/outer/gen/index.d.ts":   "export interface SafeTask extends Promise<void> {}\nexport declare function runAmbient(): SafeTask;\n",
+					"项目/main.ts": "import { runAmbient } from 'outer/sub';\nexport const fn = runAmbient;\n",
+				})
+				got := packageNames(prog)
+				want := []string{"child/index.d.ts"}
+				if !slices.Equal(got, want) {
+					t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+				}
+			})
+		}
+
+		t.Run("Unicode nested package directory re-slices subpath in UTF-16 code units", func(t *testing.T) {
+			_, prog := buildProgram(t, &core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+			}, "项目/main.ts", map[string]string{
+				"项目/node_modules/outer/package.json":      `{"name":"outer","version":"1.0.0"}`,
+				"项目/node_modules/outer/subé/package.json": `{"name":"child","version":"1.0.0","types":"../gen/index.d.ts"}`,
+				"项目/node_modules/outer/gen/index.d.ts":    "export declare const VALUE: number;\n",
+				"项目/main.ts": "import { VALUE } from 'outer/subé';\nexport const v = VALUE;\n",
+			})
+			got := packageNames(prog)
+			want := []string{"child/ndex.d.ts"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+			}
+		})
+
+		t.Run("parent exports map overrides nested manifest in Unicode project path", func(t *testing.T) {
+			_, prog := buildProgram(t, &core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+			}, "项目/main.ts", map[string]string{
+				"项目/node_modules/outeré/package.json":     `{"name":"outer","version":"1.0.0","exports":{"./sub":"./gen/index.d.ts"}}`,
+				"项目/node_modules/outeré/sub/package.json": `{"name":"child","version":"1.0.0","types":"../gen/index.d.ts"}`,
+				"项目/node_modules/outeré/gen/index.d.ts":   "export declare const VALUE: number;\n",
+				"项目/main.ts": "import { VALUE } from 'outeré/sub';\nexport const v = VALUE;\n",
+			})
+			got := packageNames(prog)
+			want := []string{"outer/gen/index.d.ts"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+			}
+		})
+
+		t.Run("nested package with missing parent manifest keeps child identity", func(t *testing.T) {
+			_, prog := buildProgram(t, &core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+			}, "项目/main.ts", map[string]string{
+				"项目/node_modules/outer/sub/package.json": `{"name":"child","version":"1.0.0","types":"../gen/index.d.ts"}`,
+				"项目/node_modules/outer/gen/index.d.ts":   "export declare const VALUE: number;\n",
+				"项目/main.ts": "import { VALUE } from 'outer/sub';\nexport const v = VALUE;\n",
+			})
+			got := packageNames(prog)
+			want := []string{"child/index.d.ts"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+			}
+		})
+	})
+
+	t.Run("wildcard type discovery preserves standalone declarations and their imports", func(t *testing.T) {
+		t.Run("standalone declaration beside first root manifest", func(t *testing.T) {
+			_, prog := buildProgram(t, &core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				TypeRoots:        []string{"./node_modules/overrides", "./node_modules/@types"},
+				Types:            []string{"*"},
+			}, "main.ts", map[string]string{
+				"node_modules/overrides/package.json":      `{"name":"overrides","version":"1.0.0"}`,
+				"node_modules/overrides/ambient.d.ts":      "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
+				"node_modules/@types/ambient/package.json": `{"name":"@types/ambient","version":"1.0.0","types":"index.d.ts"}`,
+				"node_modules/@types/ambient/index.d.ts":   "declare const SHADOWED: number;\n",
+				"main.ts":                                  "export const fn = runAmbient;\n",
+			})
+			got := packageNames(prog)
+			want := []string{"overrides/ambient.d.ts"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+			}
+		})
+
+		t.Run("standalone declaration in custom typeRoot still traverses npm dependencies", func(t *testing.T) {
+			_, prog := buildProgram(t, &core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				TypeRoots:        []string{"./types", "./node_modules/@types"},
+				Types:            []string{"*"},
+			}, "main.ts", map[string]string{
+				"types/ambient.d.ts":                       "import { SafeTask } from 'tasks';\ndeclare global { function runAmbient(): SafeTask; }\n",
+				"node_modules/tasks/package.json":          `{"name":"tasks","version":"1.0.0","types":"index.d.ts"}`,
+				"node_modules/tasks/index.d.ts":            "export interface SafeTask extends Promise<void> {}\n",
+				"node_modules/@types/ambient/package.json": `{"name":"@types/ambient","version":"1.0.0","types":"index.d.ts"}`,
+				"node_modules/@types/ambient/index.d.ts":   "declare const SHADOWED: number;\n",
+				"main.ts":                                  "export const fn = runAmbient;\n",
+			})
+			got := packageNames(prog)
+			want := []string{"tasks/index.d.ts"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+			}
+		})
+
+		t.Run("standalone declaration importing later wildcard package preserves first-discovered order", func(t *testing.T) {
+			_, prog := buildProgram(t, &core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				TypeRoots:        []string{"./types", "./node_modules/@types"},
+				Types:            []string{"*"},
+			}, "main.ts", map[string]string{
+				"types/aaa.d.ts":                       "import { X } from 'zzz';\ndeclare global { const FROM_AAA: typeof X; }\n",
+				"node_modules/@types/aaa/package.json": `{"name":"@types/aaa","version":"1.0.0","types":"index.d.ts"}`,
+				"node_modules/@types/aaa/index.d.ts":   "declare const UNUSED: number;\n",
+				"node_modules/@types/zzz/package.json": `{"name":"@types/zzz","version":"1.0.0","types":"index.d.ts"}`,
+				"node_modules/@types/zzz/index.d.ts":   "export declare const X: number;\n",
+				"node_modules/zzz/package.json":        `{"name":"zzz","version":"1.0.0","types":"../@types/zzz/index.d.ts"}`,
+				"main.ts":                              "export const x = FROM_AAA;\n",
+			})
+			got := packageNames(prog)
+			// aaa runs first and imports zzz (`zzz/../@types/zzz/index.d.ts`), winning
+			// over the later automatic `@types/zzz` directive.
+			if len(got) != 1 || !strings.HasPrefix(got[0], "zzz/") {
+				t.Fatalf("SourceFilePackageNames = %v, want single zzz/* entry from aaa import", got)
+			}
+		})
+
+		t.Run("standalone declaration in Unicode project path preserves package identity", func(t *testing.T) {
+			_, prog := buildProgram(t, &core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				TypeRoots:        []string{"./项目/node_modules/overrides", "./项目/node_modules/@types"},
+				Types:            []string{"*"},
+			}, "项目/main.ts", map[string]string{
+				"项目/node_modules/overrides/package.json":      `{"name":"overrides","version":"1.0.0"}`,
+				"项目/node_modules/overrides/ambient.d.ts":      "declare const UNICODE_OVERRIDE: number;\n",
+				"项目/node_modules/@types/ambient/package.json": `{"name":"@types/ambient","version":"1.0.0","types":"index.d.ts"}`,
+				"项目/node_modules/@types/ambient/index.d.ts":   "declare const SHADOWED: number;\n",
+				"项目/main.ts": "export const x = UNICODE_OVERRIDE;\n",
+			})
+			got := packageNames(prog)
+			want := []string{"overrides/ambient.d.ts"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+			}
+		})
+	})
+
+	t.Run("matching directory suffix does not bypass Unicode subpath re-slicing", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		}, "main.ts", map[string]string{
+			"node_modules/aliasx/package.json": `{"name":"pkg","version":"1.0.0","types":"../é/pkg/index.d.ts"}`,
+			"node_modules/é/pkg/index.d.ts":    "export declare const VAL: number;\n",
+			"main.ts":                          "import { VAL } from 'aliasx';\nexport const v = VAL;\n",
+		})
+		got := packageNames(prog)
+		want := []string{"pkg/ndex.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
 		}
 	})
 }

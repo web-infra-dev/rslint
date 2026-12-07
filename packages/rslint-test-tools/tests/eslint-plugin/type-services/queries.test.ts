@@ -2968,6 +2968,134 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       },
       wantValues: ['bao/index.d.ts'],
     },
+    {
+      name: 'nested package in Unicode project path keeps child identity under Bundler',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        skipLibCheck: true,
+      },
+      filesList: ['项目/main.ts'],
+      contents: {
+        '项目/node_modules/outer/package.json': JSON.stringify({
+          name: 'outer',
+          version: '1.0.0',
+        }),
+        '项目/node_modules/outer/sub/package.json': JSON.stringify({
+          name: 'child',
+          version: '1.0.0',
+          types: '../gen/index.d.ts',
+        }),
+        '项目/node_modules/outer/gen/index.d.ts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function runAmbient(): SafeTask;\n',
+        '项目/main.ts':
+          'import { runAmbient } from "outer/sub";\nexport const fn = runAmbient;\n',
+      },
+      wantValues: ['child/index.d.ts'],
+    },
+    {
+      name: 'nested package in Unicode project path keeps child identity under Node16',
+      compilerOptions: {
+        module: 'node16',
+        moduleResolution: 'node16',
+        skipLibCheck: true,
+      },
+      filesList: ['项目/main.ts'],
+      contents: {
+        '项目/node_modules/outer/package.json': JSON.stringify({
+          name: 'outer',
+          version: '1.0.0',
+        }),
+        '项目/node_modules/outer/sub/package.json': JSON.stringify({
+          name: 'child',
+          version: '1.0.0',
+          types: '../gen/index.d.ts',
+        }),
+        '项目/node_modules/outer/gen/index.d.ts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function runAmbient(): SafeTask;\n',
+        '项目/main.ts':
+          'import { runAmbient } from "outer/sub";\nexport const fn = runAmbient;\n',
+      },
+      wantValues: ['child/index.d.ts'],
+    },
+    {
+      name: 'wildcard type discovery records standalone override declaration beside first root manifest',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./node_modules/overrides', './node_modules/@types'],
+        types: ['*'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/overrides/package.json': JSON.stringify({
+          name: 'overrides',
+          version: '1.0.0',
+        }),
+        'node_modules/overrides/ambient.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+        'node_modules/@types/ambient/package.json': JSON.stringify({
+          name: '@types/ambient',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/ambient/index.d.ts':
+          'declare const SHADOWED: number;\n',
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: ['overrides/ambient.d.ts'],
+    },
+    {
+      name: 'wildcard type discovery traverses dependencies of standalone declaration in custom typeRoot',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./types', './node_modules/@types'],
+        types: ['*'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'types/ambient.d.ts':
+          'import { SafeTask } from "tasks";\ndeclare global { function runAmbient(): SafeTask; }\n',
+        'node_modules/tasks/package.json': JSON.stringify({
+          name: 'tasks',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/tasks/index.d.ts':
+          'export interface SafeTask extends Promise<void> {}\n',
+        'node_modules/@types/ambient/package.json': JSON.stringify({
+          name: '@types/ambient',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/ambient/index.d.ts':
+          'declare const SHADOWED: number;\n',
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: ['tasks/index.d.ts'],
+    },
+    {
+      name: 'matching directory suffix does not bypass Unicode subpath reslicing',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/aliasx/package.json': JSON.stringify({
+          name: 'pkg',
+          version: '1.0.0',
+          types: '../é/pkg/index.d.ts',
+        }),
+        'node_modules/é/pkg/index.d.ts': 'export declare const VAL: number;\n',
+        'main.ts': 'import { VAL } from "aliasx";\nexport const x = VAL;\n',
+      },
+      wantValues: ['pkg/ndex.d.ts'],
+    },
   ];
 
   for (const tc of cases) {

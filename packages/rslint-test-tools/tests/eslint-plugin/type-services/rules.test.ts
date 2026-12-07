@@ -2186,6 +2186,143 @@ const cases: Case[] = [
     reports: 1,
   },
   {
+    name: 'no-floating-promises nested package in Unicode project path matches child package (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    fileName: '项目/input.ts',
+    include: ['项目/input.ts'],
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'child' },
+        ],
+      },
+    ],
+    dependencies: {
+      '项目/node_modules/outer/package.json': JSON.stringify({
+        name: 'outer',
+        version: '1.0.0',
+      }),
+      '项目/node_modules/outer/sub/package.json': JSON.stringify({
+        name: 'child',
+        version: '1.0.0',
+        types: '../gen/index.d.ts',
+      }),
+      '项目/node_modules/outer/gen/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      import { runAmbient } from 'outer/sub';
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises nested package in Unicode project path does not match parent package (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    fileName: '项目/input.ts',
+    include: ['项目/input.ts'],
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'outer' },
+        ],
+      },
+    ],
+    dependencies: {
+      '项目/node_modules/outer/package.json': JSON.stringify({
+        name: 'outer',
+        version: '1.0.0',
+      }),
+      '项目/node_modules/outer/sub/package.json': JSON.stringify({
+        name: 'child',
+        version: '1.0.0',
+        types: '../gen/index.d.ts',
+      }),
+      '项目/node_modules/outer/gen/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      import { runAmbient } from 'outer/sub';
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises wildcard typeRoots matches standalone declaration beside first root manifest',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'overrides' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/overrides', './node_modules/@types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/overrides/package.json': JSON.stringify({
+        name: 'overrides',
+        version: '1.0.0',
+      }),
+      'node_modules/overrides/ambient.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/@types/ambient/package.json': JSON.stringify({
+        name: '@types/ambient',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/ambient/index.d.ts':
+        'declare const SHADOWED: number;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises wildcard typeRoots traverses npm package imported by standalone declaration',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'tasks' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./types', './node_modules/@types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'types/ambient.d.ts':
+        'import { SafeTask } from "tasks";\ndeclare global { function runAmbient(): SafeTask; }\n',
+      'node_modules/tasks/package.json': JSON.stringify({
+        name: 'tasks',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/tasks/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\n',
+      'node_modules/@types/ambient/package.json': JSON.stringify({
+        name: '@types/ambient',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/ambient/index.d.ts':
+        'declare const SHADOWED: number;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
     name: 'only-throw-error allow package specifier and Error subclasses',
     plugin: typedPlugin,
     rule: 'only-throw-error',

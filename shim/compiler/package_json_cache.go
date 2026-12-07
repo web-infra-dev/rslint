@@ -1,12 +1,94 @@
 package compiler
 
 import (
+	"unicode/utf8"
+	_ "unsafe"
+
+	"github.com/microsoft/TypeScript/tsc/internal/ast"
 	"github.com/microsoft/TypeScript/tsc/internal/compiler"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
+	"github.com/microsoft/TypeScript/tsc/internal/diagnostics"
 	"github.com/microsoft/TypeScript/tsc/internal/module"
 	"github.com/microsoft/TypeScript/tsc/internal/packagejson"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 )
+
+//go:linkname fileIncludeReasonToDiagnostic github.com/microsoft/TypeScript/tsc/internal/compiler.(*FileIncludeReason).toDiagnostic
+func fileIncludeReasonToDiagnostic(reason *compiler.FileIncludeReason, program *compiler.Program, relativeFileName bool) *ast.Diagnostic
+
+func isASCIIString(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// HasNonASCIIPackageDirectory reports whether any cached package.json entry in
+// program has a non-ASCII PackageDirectory, without allocating a frozen copy of
+// the cache. When both the winning target path and all cached package
+// directories are pure ASCII, tsgo's UTF-8 byte slicing of SubModuleName is
+// guaranteed identical to TypeScript's UTF-16 slicing.
+func HasNonASCIIPackageDirectory(program *compiler.Program) bool {
+	found := false
+	program.PackageJsonCacheEntries(func(key tspath.Path, entry *packagejson.InfoCacheEntry) bool {
+		if entry != nil && entry.Exists() && (!isASCIIString(entry.PackageDirectory) || !isASCIIString(string(key))) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func automaticTypeDirectiveNameFromReason(program *compiler.Program, reason *compiler.FileIncludeReason) (string, bool) {
+	if reason == nil {
+		return "", false
+	}
+	diag := fileIncludeReasonToDiagnostic(reason, program, false)
+	if diag == nil {
+		return "", false
+	}
+	switch diag.MessageKey() {
+	case diagnostics.Entry_point_for_implicit_type_library_0.Key(),
+		diagnostics.Entry_point_for_implicit_type_library_0_with_packageId_1.Key(),
+		diagnostics.Entry_point_of_type_library_0_specified_in_compilerOptions.Key(),
+		diagnostics.Entry_point_of_type_library_0_specified_in_compilerOptions_with_packageId_1.Key():
+		args := diag.MessageArgs()
+		if len(args) > 0 {
+			return args[0], true
+		}
+	}
+	return "", false
+}
+
+// AutomaticTypeDirectiveFirstReason reports the automatic type directive name
+// that first introduced path into program, if its first include reason was an
+// automatic type directive.
+func AutomaticTypeDirectiveFirstReason(program *compiler.Program, path tspath.Path) (string, bool) {
+	reasons := program.GetIncludeReasons()[path]
+	if len(reasons) == 0 {
+		return "", false
+	}
+	return automaticTypeDirectiveNameFromReason(program, reasons[0])
+}
+
+// AutomaticTypeDirectiveReasons returns every automatic type directive name
+// recorded in program's include reasons for path, in discovery order.
+func AutomaticTypeDirectiveReasons(program *compiler.Program, path tspath.Path) []string {
+	reasons := program.GetIncludeReasons()[path]
+	if len(reasons) == 0 {
+		return nil
+	}
+	var names []string
+	for _, reason := range reasons {
+		if name, ok := automaticTypeDirectiveNameFromReason(program, reason); ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
 
 // PackageJsonMeta exposes the immutable package.json metadata needed by
 // internal/program without leaking tsgo's internal packagejson package.
