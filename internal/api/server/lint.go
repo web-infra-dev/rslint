@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -33,24 +35,19 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	// across requests (and race a future concurrent mode). Everything
 	// downstream (resolveRequestPath / config resolution / CreateCompilerHost /
 	// CreateProgram) takes this directory explicitly, so a local var suffices.
-	pluginCwd := req.WorkingDirectory
-	if pluginCwd == "" {
+	rawCwd := req.WorkingDirectory
+	if rawCwd == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return nil, fmt.Errorf("error getting current directory: %w", err)
 		}
-		pluginCwd = cwd
-	} else {
-		// Resolve natively before tsgo path normalization: on POSIX a literal
-		// leading backslash like `\pkg/..` is relative even though
-		// `tspath.NormalizePath` would turn it into `/pkg/..`.
-		absDir, err := filepath.Abs(pluginCwd)
-		if err != nil {
-			return nil, fmt.Errorf("error resolving working directory %q: %w", pluginCwd, err)
-		}
-		pluginCwd = absDir
+		rawCwd = cwd
 	}
-	currentDirectory := tspath.NormalizePath(pluginCwd)
+	currentDirectory := tspath.NormalizePath(rawCwd)
+	pluginCwd, err := resolvePluginWorkingDirectory(rawCwd)
+	if err != nil {
+		return nil, fmt.Errorf("error resolving working directory %q: %w", rawCwd, err)
+	}
 
 	// Create filesystem
 	fs := utils.NewCachedDiskFS()
@@ -727,4 +724,44 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		response.EncodedSourceFiles = encodedSourceFiles
 	}
 	return response, nil
+}
+
+// resolvePluginWorkingDirectory resolves a non-empty working directory into a
+// native absolute OS path for ESLint plugins (`PluginGeneration.Cwd`) without
+// altering tsgo's normalized `currentDirectory` or response path formatting.
+// Explicit absolute paths are cleaned verbatim (preserving explicit symlinks
+// and POSIX literal backslashes); relative paths anchor at the kernel's
+// physical cwd (`syscall.Getwd()` on non-Windows), matching Node's
+// `path.resolve()` and OS relative lookups.
+func resolvePluginWorkingDirectory(raw string) (string, error) {
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw), nil
+	}
+	base, err := physicalGetwd()
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "windows" {
+		if vol := filepath.VolumeName(raw); vol != "" {
+			if strings.EqualFold(vol, filepath.VolumeName(base)) {
+				return filepath.Join(base, raw[len(vol):]), nil
+			}
+			return filepath.Abs(raw)
+		}
+		if len(raw) > 0 && os.IsPathSeparator(raw[0]) {
+			if vol := filepath.VolumeName(base); vol != "" {
+				return filepath.Clean(vol + raw), nil
+			}
+		}
+	}
+	return filepath.Join(base, raw), nil
+}
+
+func physicalGetwd() (string, error) {
+	if runtime.GOOS != "windows" {
+		if wd, err := syscall.Getwd(); err == nil && wd != "" {
+			return wd, nil
+		}
+	}
+	return os.Getwd()
 }

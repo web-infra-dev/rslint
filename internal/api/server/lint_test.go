@@ -3059,21 +3059,9 @@ func TestHandleLint_SymlinkedWorkspaceKeepsConfigAndPluginCwdConsistent(t *testi
 			wantPluginCwd:  logicalWorkspace,
 		},
 		{
-			name: "virtual workingDirectory keeps parent config and virtual cwd together",
+			name: "explicit absolute logical sibling stays in logical sibling",
 			req: api.LintRequest{
-				WorkingDirectory: "draft",
-				Files:            []string{"entry.js"},
-				FileContents:     map[string]string{"entry.js": "debugger;\n"},
-				ConfigDiscovery:  &api.ConfigDiscoveryRequest{},
-			},
-			wantConfigPath: parentConfig,
-			wantFilePath:   filepath.Join(logicalWorkspace, "draft", "entry.js"),
-			wantPluginCwd:  filepath.Join(logicalWorkspace, "draft"),
-		},
-		{
-			name: "relative sibling keeps config, file, and plugin cwd in one project",
-			req: api.LintRequest{
-				WorkingDirectory: "../sibling",
+				WorkingDirectory: logicalSibling,
 				Patterns:         []string{"a.js"},
 				ConfigDiscovery:  &api.ConfigDiscoveryRequest{},
 			},
@@ -3143,6 +3131,104 @@ func TestHandleLint_SymlinkedWorkspaceKeepsConfigAndPluginCwdConsistent(t *testi
 			}
 		})
 	}
+
+	t.Run("resolvePluginWorkingDirectory anchors relative paths at physical cwd and preserves explicit absolute spellings", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want string
+		}{
+			{raw: "../sibling", want: physicalSibling},
+			{raw: ".", want: physicalProject},
+			{raw: logicalWorkspace, want: logicalWorkspace},
+			{raw: logicalSibling, want: logicalSibling},
+		} {
+			got, err := resolvePluginWorkingDirectory(tc.raw)
+			if err != nil {
+				t.Fatalf("resolvePluginWorkingDirectory(%q): %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolvePluginWorkingDirectory(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("in-memory buffer inside POSIX backslash workspace preserves relative response key", func(t *testing.T) {
+		parentDir := filepath.Join(baseDir, "lint-text-backslash")
+		workspaceDir := filepath.Join(parentDir, `app\site`)
+		if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", workspaceDir, err)
+		}
+		parentCfg := filepath.Join(parentDir, "rslint.config.mjs")
+		if err := os.WriteFile(parentCfg, []byte("export default [];\n"), 0o644); err != nil {
+			t.Fatalf("write parent config: %v", err)
+		}
+		bufferPath := filepath.Join(workspaceDir, "draft.js")
+		const source = "var live = 1;\ndebugger;\n"
+
+		rulesEntries := rslintconfig.RslintConfig{{
+			Files: []string{"**/*.js"},
+			Rules: rslintconfig.Rules{
+				"no-var":      "error",
+				"no-debugger": "error",
+			},
+		}}
+		requester := apiRequesterFunc(func(_ context.Context, kind ipc.MessageKind, payload any) (*ipc.Message, error) {
+			switch kind {
+			case api.KindLoadConfigs:
+				req := payload.(discovery.ConfigLoadBatchRequest)
+				resp := discovery.ConfigLoadBatchResponse{TransactionID: req.TransactionID}
+				for _, candidate := range req.Candidates {
+					resp.Results = append(resp.Results, discovery.ConfigLoadResult{
+						ID:      candidate.ID,
+						Status:  "loaded",
+						Entries: rulesEntries,
+					})
+				}
+				return ipc.NewMessage(ipc.KindResponse, 1, resp)
+			case api.KindActivateConfigs:
+				req := payload.(discovery.ConfigActivationRequest)
+				return ipc.NewMessage(ipc.KindResponse, 1, discovery.ConfigActivationResponse{
+					TransactionID: req.TransactionID,
+				})
+			default:
+				return nil, fmt.Errorf("unexpected reverse request kind %q", kind)
+			}
+		})
+
+		for _, fix := range []bool{false, true} {
+			resp, err := (&Handler{}).HandleLintWithContext(context.Background(), api.LintRequest{
+				WorkingDirectory: workspaceDir,
+				Files:            []string{bufferPath},
+				CanonicalFiles:   []string{bufferPath},
+				FileContents:     map[string]string{bufferPath: source},
+				ConfigDiscovery:  &api.ConfigDiscoveryRequest{ExplicitFiles: []bool{true}},
+				Fix:              fix,
+			}, requester)
+			if err != nil {
+				t.Fatalf("HandleLintWithContext(fix=%v) returned error: %v", fix, err)
+			}
+			if !slices.Equal(resp.LintedFiles, []string{"draft.js"}) {
+				t.Fatalf("fix=%v: LintedFiles = %v, want [\"draft.js\"]", fix, resp.LintedFiles)
+			}
+			for _, diag := range resp.Diagnostics {
+				if diag.FilePath != "draft.js" {
+					t.Fatalf("fix=%v: diag FilePath = %q, want \"draft.js\"", fix, diag.FilePath)
+				}
+			}
+			if !fix {
+				if resp.ErrorCount != 2 || len(resp.Diagnostics) != 2 {
+					t.Fatalf("fix=false: diagnostics = %+v (errors=%d), want 2 errors", resp.Diagnostics, resp.ErrorCount)
+				}
+			} else {
+				if resp.ErrorCount != 1 || len(resp.Diagnostics) != 1 || resp.Diagnostics[0].RuleName != "no-debugger" {
+					t.Fatalf("fix=true: diagnostics = %+v (errors=%d), want 1 no-debugger error", resp.Diagnostics, resp.ErrorCount)
+				}
+				if got := resp.Output["draft.js"]; got != "let live = 1;\ndebugger;\n" {
+					t.Fatalf("fix=true: Output = %v, want key \"draft.js\" -> %q", resp.Output, "let live = 1;\ndebugger;\n")
+				}
+			}
+		}
+	})
 }
 
 func TestHandleLint_NoEslintPluginMetadataDoesNotDispatchStalePlaceholder(t *testing.T) {
