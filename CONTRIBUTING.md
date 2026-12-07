@@ -34,7 +34,7 @@ Run only the checks covering changed packages and affected callers:
 Notes:
 
 - Root `test:go` and `lint:go` already include `./cmd/... ./internal/...`; appending paths does not narrow them—invoke `go test` / `golangci-lint run` directly.
-- Unfiltered `go test ./internal/rules` also runs all-rule compatibility and heritage suites; keep `-run` for registration-only checks.
+- Unfiltered `go test ./internal/rules` also runs all-rule compatibility and heritage suites; use `-run '^TestAllContainsEveryGoRuleExactlyOnce$'` for registration only, or `-run '^(TestAllContainsEveryGoRuleExactlyOnce|TestRuleSourceTreeMatchesCatalog|TestRuleStaticInvariants|TestRuleTestFileLayout|TestVFSAndTsgoPathsNormalized)$'` for the fast rule-contract checks.
 - `CI=true` makes Rstest fail on missing snapshots instead of creating them.
 - `rs fmt` honors `rstack.config.mts` exclusions (skip ignored-only paths such as `internal/**/rules/**/*.md`).
 - Pass explicit file paths to `check-spell` when editing hidden directories such as `.agents/`.
