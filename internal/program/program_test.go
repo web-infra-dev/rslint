@@ -2545,4 +2545,116 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
 		}
 	})
+
+	t.Run("wildcard type root sorts Unicode directories in UTF-16 order instead of UTF-8 order", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{"./types"},
+			Types:            []string{"*"},
+		}, "main.ts", map[string]string{
+			"types/𠀀/package.json": `{"name":"first","version":"1.0.0","types":"../common.d.ts"}`,
+			"types/Ａ/package.json": `{"name":"second","version":"1.0.0","types":"../common.d.ts"}`,
+			"types/common.d.ts":    "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
+			"main.ts":              "export const fn = runAmbient;\n",
+		})
+		got := packageNames(prog)
+		if len(got) != 1 || !strings.HasPrefix(got[0], "first/") {
+			t.Fatalf("SourceFilePackageNames = %v, want single first/* entry (UTF-16 U+20000 < U+FF21)", got)
+		}
+	})
+
+	t.Run("libReplacement triple-slash reference does not reorder automatic wildcard types behind later imports", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			Lib:              []string{"lib.es2015.d.ts", "lib.dom.d.ts"},
+			LibReplacement:   core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{"./node_modules/@types"},
+			Types:            []string{"*"},
+			SkipLibCheck:     core.TSTrue,
+		}, "main.ts", map[string]string{
+			"node_modules/@typescript/lib-dom/package.json": `{"name":"@typescript/lib-dom","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@typescript/lib-dom/index.d.ts":   "/// <reference types=\"alpha\" />\ndeclare const DOM_REPLACED: number;\n",
+			"node_modules/@types/alpha/package.json":        `{"name":"@types/alpha","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@types/alpha/index.d.ts":          "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
+			"node_modules/@types/beta/package.json":         `{"name":"@types/beta","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@types/beta/index.d.ts":           "import 'runtime-alias';\ndeclare const BETA: number;\n",
+			"node_modules/runtime-alias/package.json":       `{"name":"runtime-alias","version":"1.0.0","types":"../@types/alpha/index.d.ts"}`,
+			"main.ts": "export const fn = runAmbient;\n",
+		})
+		got := packageNames(prog)
+		if !slices.Contains(got, "@types/alpha/index.d.ts") {
+			t.Fatalf("SourceFilePackageNames = %v, want @types/alpha/index.d.ts", got)
+		}
+		for _, name := range got {
+			if strings.HasPrefix(name, "runtime-alias/") {
+				t.Fatalf("SourceFilePackageNames = %v, unexpectedly assigned alpha declaration to runtime-alias", got)
+			}
+		}
+	})
+
+	t.Run("same (name, version, byteLen) with different UTF-16 lengths falls back to trace re-slicing", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		}, "main.ts", map[string]string{
+			// "éa" is 3 UTF-8 bytes (2 UTF-16 units); "abc" is 3 UTF-8 bytes (3 UTF-16 units).
+			"node_modules/éa/package.json":  `{"name":"dup","version":"1.0.0","types":"../out1/index.d.ts"}`,
+			"node_modules/out1/index.d.ts":  "export declare const ONE: number;\n",
+			"node_modules/abc/package.json": `{"name":"dup","version":"1.0.0","types":"../out2/index.d.ts"}`,
+			"node_modules/out2/index.d.ts":  "export declare const TWO: number;\n",
+			"main.ts":                       "import { ONE } from 'éa';\nimport { TWO } from 'abc';\nexport const v = ONE + TWO;\n",
+		})
+		got := packageNames(prog)
+		// node_modules/éa (utf16Len + 1 = prefix + 3) slicing node_modules/out1/index.d.ts -> "1/index.d.ts"
+		// node_modules/abc (utf16Len + 1 = prefix + 4) slicing node_modules/out2/index.d.ts -> "/index.d.ts"
+		want := []string{"dup/1/index.d.ts", "dup//index.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+		}
+	})
+}
+
+func BenchmarkSourceFilePackageNamesMixedASCIIAndSingleUnicodePackage(b *testing.B) {
+	for _, helperDir := range []string{"feature", "功能"} {
+		b.Run(helperDir, func(b *testing.B) {
+			baseFS := bundled.WrapFS(osvfs.FS())
+			dir := "/virtual-mixed-pkg-bench"
+			const pkgCount = 2048
+			virtualFiles := make(map[string]string, pkgCount*2+6)
+			var imports strings.Builder
+			for i := range pkgCount {
+				name := fmt.Sprintf("pkg-%04d", i)
+				virtualFiles[tspath.ResolvePath(dir, "node_modules/"+name+"/package.json")] = fmt.Sprintf(`{"name":%q,"version":"1.0.0","types":"index.d.ts"}`, name)
+				virtualFiles[tspath.ResolvePath(dir, "node_modules/"+name+"/index.d.ts")] = fmt.Sprintf("export declare const v%d: number;\n", i)
+				fmt.Fprintf(&imports, "import { v%d } from '%s';\n", i, name)
+			}
+			virtualFiles[tspath.ResolvePath(dir, "src/"+helperDir+"/node_modules/marker/package.json")] = `{"name":"marker","version":"1.0.0","types":"index.d.ts"}`
+			virtualFiles[tspath.ResolvePath(dir, "src/"+helperDir+"/node_modules/marker/index.d.ts")] = "export declare const MARKER: number;\n"
+			virtualFiles[tspath.ResolvePath(dir, "src/"+helperDir+"/helper.ts")] = "import { MARKER } from 'marker';\nexport const m = MARKER;\n"
+			fmt.Fprintf(&imports, "import { m } from './src/%s/helper';\nexport const total = m + v0;\n", helperDir)
+			virtualFiles[tspath.ResolvePath(dir, "main.ts")] = imports.String()
+			virtualFiles[tspath.ResolvePath(dir, "tsconfig.json")] = `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["./main.ts"]}`
+			fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+			host := utils.CreateCompilerHost(dir, fsys)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				b.StopTimer()
+				cp, err := utils.CreateProgram(false, fsys, dir, "tsconfig.json", host)
+				if err != nil {
+					b.Fatalf("CreateProgram: %v", err)
+				}
+				prog := lintprogram.NewFromCompiler(cp)
+				b.StartTimer()
+				entries := prog.SourceFilePackageNames()
+				if len(entries) != pkgCount+1 {
+					b.Fatalf("len(SourceFilePackageNames) = %d, want %d", len(entries), pkgCount+1)
+				}
+			}
+		})
+	}
 }

@@ -3096,6 +3096,76 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       },
       wantValues: ['pkg/ndex.d.ts'],
     },
+    {
+      name: 'wildcard type root sorts Unicode directory names in UTF-16 code unit order',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./types'],
+        types: ['*'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'types/𠀀/package.json': JSON.stringify({
+          name: 'first',
+          version: '1.0.0',
+          types: '../common.d.ts',
+        }),
+        'types/Ａ/package.json': JSON.stringify({
+          name: 'second',
+          version: '1.0.0',
+          types: '../common.d.ts',
+        }),
+        'types/common.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: ['first/mon.d.ts'],
+    },
+    {
+      name: 'libReplacement triple-slash reference keeps automatic wildcard order ahead of later imports',
+      compilerOptions: {
+        lib: ['es2015', 'dom'],
+        libReplacement: true,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./node_modules/@types'],
+        types: ['*'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+          name: '@typescript/lib-dom',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@typescript/lib-dom/index.d.ts':
+          '/// <reference types="alpha" />\ndeclare const DOM_REPLACED: number;\n',
+        'node_modules/@types/alpha/package.json': JSON.stringify({
+          name: '@types/alpha',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/alpha/index.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+        'node_modules/@types/beta/package.json': JSON.stringify({
+          name: '@types/beta',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/beta/index.d.ts':
+          'import "runtime-alias";\ndeclare const BETA: number;\n',
+        'node_modules/runtime-alias/package.json': JSON.stringify({
+          name: 'runtime-alias',
+          version: '1.0.0',
+          types: '../@types/alpha/index.d.ts',
+        }),
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: ['@types/alpha/index.d.ts', '@types/beta/index.d.ts'],
+    },
   ];
 
   for (const tc of cases) {

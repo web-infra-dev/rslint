@@ -2323,6 +2323,174 @@ const cases: Case[] = [
     reports: 0,
   },
   {
+    name: 'no-floating-promises wildcard typeRoot assigns shared declaration by UTF-16 directory order (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'first' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/unicode-types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/unicode-types/𠀀/package.json': JSON.stringify({
+        name: 'first',
+        version: '1.0.0',
+        types: '../common.d.ts',
+      }),
+      'node_modules/unicode-types/Ａ/package.json': JSON.stringify({
+        name: 'second',
+        version: '1.0.0',
+        types: '../common.d.ts',
+      }),
+      'node_modules/unicode-types/common.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises wildcard typeRoot assigns shared declaration by UTF-16 directory order (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'second' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/unicode-types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/unicode-types/𠀀/package.json': JSON.stringify({
+        name: 'first',
+        version: '1.0.0',
+        types: '../common.d.ts',
+      }),
+      'node_modules/unicode-types/Ａ/package.json': JSON.stringify({
+        name: 'second',
+        version: '1.0.0',
+        types: '../common.d.ts',
+      }),
+      'node_modules/unicode-types/common.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises libReplacement does not reassign ambient alpha declaration to runtime-alias (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'alpha' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      lib: ['es2015', 'dom'],
+      libReplacement: true,
+      typeRoots: ['./node_modules/@types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+        name: '@typescript/lib-dom',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@typescript/lib-dom/index.d.ts':
+        '/// <reference types="alpha" />\ndeclare const DOM_REPLACED: number;\n',
+      'node_modules/@types/alpha/package.json': JSON.stringify({
+        name: '@types/alpha',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/alpha/index.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/@types/beta/package.json': JSON.stringify({
+        name: '@types/beta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/beta/index.d.ts':
+        'import "runtime-alias";\ndeclare const BETA: number;\n',
+      'node_modules/runtime-alias/package.json': JSON.stringify({
+        name: 'runtime-alias',
+        version: '1.0.0',
+        types: '../@types/alpha/index.d.ts',
+      }),
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises libReplacement does not reassign ambient alpha declaration to runtime-alias (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'runtime-alias' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      lib: ['es2015', 'dom'],
+      libReplacement: true,
+      typeRoots: ['./node_modules/@types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+        name: '@typescript/lib-dom',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@typescript/lib-dom/index.d.ts':
+        '/// <reference types="alpha" />\ndeclare const DOM_REPLACED: number;\n',
+      'node_modules/@types/alpha/package.json': JSON.stringify({
+        name: '@types/alpha',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/alpha/index.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/@types/beta/package.json': JSON.stringify({
+        name: '@types/beta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/beta/index.d.ts':
+        'import "runtime-alias";\ndeclare const BETA: number;\n',
+      'node_modules/runtime-alias/package.json': JSON.stringify({
+        name: 'runtime-alias',
+        version: '1.0.0',
+        types: '../@types/alpha/index.d.ts',
+      }),
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
     name: 'only-throw-error allow package specifier and Error subclasses',
     plugin: typedPlugin,
     rule: 'only-throw-error',
