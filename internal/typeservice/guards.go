@@ -34,7 +34,8 @@ func isTypeReferenceWithTarget(t *checker.Type) bool {
 		t.Target() != nil
 }
 
-// baseTypesTarget allows tuple targets directly (matching Checker.GetBaseTypes)
+// baseTypesTarget allows tuple targets (including tuple-flagged TypeReferences
+// such as an empty tuple literal `[]`, unwrapped to their TupleType target)
 // and unwraps non-tuple TypeReferences to verify that the target is a class or
 // interface type before calling Checker.GetBaseTypes.
 func baseTypesTarget(t *checker.Type) (*checker.Type, bool) {
@@ -42,7 +43,10 @@ func baseTypesTarget(t *checker.Type) (*checker.Type, bool) {
 		return nil, false
 	}
 	if t.ObjectFlags()&checker.ObjectFlagsTuple != 0 {
-		return t, t.AsTupleType() != nil && t.AsInterfaceType() != nil
+		if t.AsInterfaceType() == nil && t.AsTypeReference() != nil {
+			t = t.Target()
+		}
+		return t, t != nil && t.ObjectFlags()&checker.ObjectFlagsTuple != 0 && t.AsInterfaceType() != nil
 	}
 	if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
 		t = t.Target()
@@ -66,7 +70,7 @@ func isMappedObjectType(t *checker.Type) bool {
 	return t != nil &&
 		t.Flags()&checker.TypeFlagsObject != 0 &&
 		t.ObjectFlags()&checker.ObjectFlagsMapped != 0 &&
-		t.AsMappedType() != nil
+		t.ObjectFlags()&(checker.ObjectFlagsClassOrInterface|checker.ObjectFlagsTuple|checker.ObjectFlagsReference) == 0
 }
 
 func hasAliasDeclaration(sym *ast.Symbol) bool {

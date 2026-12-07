@@ -1000,6 +1000,7 @@ interface ISub extends IBase { c: number; }
 declare const plain: IPlain;
 declare const sub: ISub;
 declare const emptyTup: [];
+const emptyTupLit: [] = [];
 declare const pairTup: [string, number];
 function fn(x: number, y?: string) { return x; }
 const negated = ~1;
@@ -1011,7 +1012,7 @@ export async function load() {
   const jsonMod = await import('./data.json');
   return [cjsMod, jsonMod];
 }
-export { plain, sub, emptyTup, pairTup, fn, negated, str, tpl, callVal };
+export { plain, sub, emptyTup, emptyTupLit, pairTup, fn, negated, str, tpl, callVal };
 `;
   mkdirSync(upperNMDir, { recursive: true });
   mkdirSync(lowerNMDir, { recursive: true });
@@ -1158,6 +1159,12 @@ export { plain, sub, emptyTup, pairTup, fn, negated, str, tpl, callVal };
         ts.isIdentifier(n.name) &&
         n.name.text === 'emptyTup',
     )!;
+    const emptyTupLitDecl = nodes.find(
+      (n): n is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === 'emptyTupLit',
+    )!;
     const pairTupDecl = nodes.find(
       (n): n is ts.VariableDeclaration =>
         ts.isVariableDeclaration(n) &&
@@ -1167,6 +1174,9 @@ export { plain, sub, emptyTup, pairTup, fn, negated, str, tpl, callVal };
     const emptyTupType = checker.getTypeAtLocation(
       emptyTupDecl,
     ) as ts.TypeReference;
+    const emptyTupLitType = checker.getTypeAtLocation(
+      emptyTupLitDecl.initializer!,
+    ) as ts.TupleType;
     const pairTupType = checker.getTypeAtLocation(
       pairTupDecl,
     ) as ts.TypeReference;
@@ -1180,6 +1190,10 @@ export { plain, sub, emptyTup, pairTup, fn, negated, str, tpl, callVal };
         .getBaseTypes(emptyTupType as unknown as ts.InterfaceType)
         .map((t) => checker.typeToString(t)),
     ).toEqual(['never[]']);
+    expect(
+      checker.getBaseTypes(emptyTupLitType).map((t) => checker.typeToString(t)),
+    ).toEqual(['never[]']);
+    expect(checker.typeToString(checker.getBooleanType())).toBe('boolean');
     expect(
       checker.getBaseTypes(pairTupType.target as ts.InterfaceType).length,
     ).toBe(1);

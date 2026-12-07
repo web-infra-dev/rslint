@@ -1307,6 +1307,7 @@ declare const subVal: ISub;
 declare const genVal: IGen<number>;
 declare const tupVal: [number, string];
 declare const emptyTupVal: [];
+export const emptyTupLit: [] = [];
 declare const unionVal: string | number;
 declare const zeroBig: 0n;
 declare const zeroNum: 0;
@@ -1445,6 +1446,11 @@ const jsxNs = <svg:path d="M0 0" />;
 	emptyTupIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
 		return ast.IsIdentifier(n) && n.Text() == "emptyTupVal"
 	})
+	emptyTupLitIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+		return n.Kind == ast.KindArrayLiteralExpression && n.Parent != nil &&
+			ast.IsVariableDeclaration(n.Parent) && n.Parent.Name() != nil &&
+			ast.IsIdentifier(n.Parent.Name()) && n.Parent.Name().Text() == "emptyTupLit"
+	})
 	unionIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
 		return ast.IsIdentifier(n) && n.Text() == "unionVal"
 	})
@@ -1453,6 +1459,7 @@ const jsxNs = <svg:path d="M0 0" />;
 	genTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: genIdx}}))
 	tupTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: tupIdx}}))
 	emptyTupTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: emptyTupIdx}}))
+	emptyTupLitTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: emptyTupLitIdx}}))
 	unionTypeID := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: unionIdx}}))
 	strTypeID := decodeHandlePacket(t, mustQuery(&CheckerRequest{Op: "stringType"}))
 
@@ -1481,6 +1488,9 @@ const jsxNs = <svg:path d="M0 0" />;
 	}
 	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: emptyTupTypeID})); len(bases) != 1 {
 		t.Fatalf("expected 1 baseType for empty tuple target [], got %v", bases)
+	}
+	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: emptyTupLitTypeID})); len(bases) != 1 {
+		t.Fatalf("expected 1 baseType for empty tuple literal initializer [], got %v", bases)
 	}
 	if bases := decodeHandlesPacket(t, mustQuery(&TypeRequest{Op: "baseTypes", ID: subTypeID})); len(bases) != 1 {
 		t.Fatalf("expected 1 baseType for ISub, got %v", bases)
