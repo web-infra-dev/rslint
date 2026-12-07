@@ -1,5 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from 'rstack/test';
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { relative, resolve } from 'node:path';
 import tsParser from '@typescript-eslint/parser';
 import ts from 'typescript';
@@ -2238,6 +2244,7 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
     compilerOptions: Record<string, unknown>;
     filesList: string[];
     contents: Record<string, string>;
+    symlinks?: Record<string, string>;
     wantValues: string[];
   }[] = [
     {
@@ -2586,6 +2593,178 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         'aliased-lib/index.d.ts',
       ],
     },
+    {
+      name: 'unused paths directory fallback does not attach package identity to resolved direct file',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        paths: { alias: ['./vendor/pkg/src/direct.d.ts', './vendor/pkg'] },
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'main.ts': 'import { run } from "facade";\nexport const out = run;\n',
+        'node_modules/facade/package.json': JSON.stringify({
+          name: 'facade',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/facade/index.d.ts': 'export { run } from "alias";\n',
+        'vendor/pkg/package.json': JSON.stringify({
+          name: 'vendored',
+          version: '1.0.0',
+          types: 'src/direct.d.ts',
+        }),
+        'vendor/pkg/src/direct.d.ts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+      },
+      wantValues: ['facade/index.d.ts'],
+    },
+    {
+      name: '@types package manifest pointing outside manifest directory preserves package identity',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: ['ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/@types/ambient/package.json': JSON.stringify({
+          name: '@types/ambient',
+          version: '1.0.0',
+          types: '../emitted/index.d.ts',
+        }),
+        'node_modules/@types/emitted/index.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: ['@types/ambient/index.d.ts'],
+    },
+    {
+      name: 'in-package symlink uses pre-realpath subpath in package identity',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: ['ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/@types/ambient/package.json': JSON.stringify({
+          name: '@types/ambient',
+          version: '1.0.0',
+          types: 'emit/index.d.ts',
+        }),
+        'node_modules/@types/ambient/real/index.d.ts':
+          'declare const SYMLINKED_AMBIENT: number;\n',
+        'main.ts': 'export const x = SYMLINKED_AMBIENT;\n',
+      },
+      symlinks: {
+        'node_modules/@types/ambient/emit/index.d.ts':
+          'node_modules/@types/ambient/real/index.d.ts',
+      },
+      wantValues: ['@types/ambient/emit/index.d.ts'],
+    },
+    {
+      name: 'libReplacement dependencies from compilerOptions.lib appear after automatic types',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        libReplacement: true,
+        lib: ['dom'],
+        types: ['ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/@types/ambient/package.json': JSON.stringify({
+          name: '@types/ambient',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/ambient/index.d.ts':
+          'declare const AMBIENT: number;\n',
+        'node_modules/normal/package.json': JSON.stringify({
+          name: 'normal',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/normal/index.d.ts':
+          'export declare const normal: number;\n',
+        'node_modules/lib-helper/package.json': JSON.stringify({
+          name: 'lib-helper',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/lib-helper/index.d.ts':
+          'export declare const helper: number;\n',
+        'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+          name: '@typescript/lib-dom',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@typescript/lib-dom/index.d.ts':
+          'import { helper } from "lib-helper";\ndeclare const DOM_VAL: typeof helper;\n',
+        'main.ts':
+          'import { normal } from "normal";\nexport const x = normal;\n',
+      },
+      wantValues: [
+        'normal/index.d.ts',
+        '@types/ambient/index.d.ts',
+        'lib-helper/index.d.ts',
+      ],
+    },
+    {
+      name: 'libReplacement dependencies from triple-slash reference lib appear before root imports',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        libReplacement: true,
+        lib: [],
+        types: ['ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/@types/ambient/package.json': JSON.stringify({
+          name: '@types/ambient',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/ambient/index.d.ts':
+          'declare const AMBIENT: number;\n',
+        'node_modules/normal/package.json': JSON.stringify({
+          name: 'normal',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/normal/index.d.ts':
+          'export declare const normal: number;\n',
+        'node_modules/lib-helper/package.json': JSON.stringify({
+          name: 'lib-helper',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/lib-helper/index.d.ts':
+          'export declare const helper: number;\n',
+        'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+          name: '@typescript/lib-dom',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@typescript/lib-dom/index.d.ts':
+          'import { helper } from "lib-helper";\ndeclare const DOM_VAL: typeof helper;\n',
+        'main.ts':
+          '/// <reference lib="dom" />\nimport { normal } from "normal";\nexport const x = normal;\n',
+      },
+      wantValues: [
+        'lib-helper/index.d.ts',
+        'normal/index.d.ts',
+        '@types/ambient/index.d.ts',
+      ],
+    },
   ];
 
   for (const tc of cases) {
@@ -2597,6 +2776,20 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         const abs = resolve(dir, rel);
         mkdirSync(resolve(abs, '..'), { recursive: true });
         writeFileSync(abs, content);
+      }
+      if (tc.symlinks) {
+        let skipped = false;
+        for (const [linkRel, targetRel] of Object.entries(tc.symlinks)) {
+          const linkAbs = resolve(dir, linkRel);
+          mkdirSync(resolve(linkAbs, '..'), { recursive: true });
+          try {
+            symlinkSync(resolve(dir, targetRel), linkAbs);
+          } catch {
+            skipped = true;
+            break;
+          }
+        }
+        if (skipped) continue;
       }
       const cfg = resolve(dir, 'tsconfig.json');
       writeFileSync(

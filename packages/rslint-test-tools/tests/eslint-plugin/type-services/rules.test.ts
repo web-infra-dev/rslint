@@ -1887,6 +1887,77 @@ const cases: Case[] = [
     reports: 1,
   },
   {
+    name: 'no-floating-promises allowForKnownSafePromises ignores unused paths directory fallback',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    include: ['input.ts'],
+    compilerOptions: {
+      paths: { alias: ['./vendor/pkg/src/direct.d.ts', './vendor/pkg'] },
+      types: [],
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'vendored' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/facade/package.json': JSON.stringify({
+        name: 'facade',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/facade/index.d.ts': 'export { run } from "alias";\n',
+      'vendor/pkg/package.json': JSON.stringify({
+        name: 'vendored',
+        version: '1.0.0',
+        types: 'src/direct.d.ts',
+      }),
+      'vendor/pkg/src/direct.d.ts': [
+        'export interface SafeTask extends Promise<void> {}',
+        'export declare function run(): SafeTask;',
+      ].join('\n'),
+    },
+    code: `
+      import { run } from 'facade';
+      run();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises allowForKnownSafePromises matches @types manifest pointing to sibling directory',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    compilerOptions: {
+      types: ['ambient'],
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'ambient' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/@types/ambient/package.json': JSON.stringify({
+        name: '@types/ambient',
+        version: '1.0.0',
+        types: '../emitted/index.d.ts',
+      }),
+      'node_modules/@types/emitted/index.d.ts': [
+        'interface SafeTask extends Promise<void> {}',
+        'declare function runAmbient(): SafeTask;',
+      ].join('\n'),
+    },
+    code: `
+      declare function runRaw(): Promise<void>;
+      runAmbient();
+      runRaw();
+    `,
+    reports: 1,
+  },
+  {
     name: 'no-floating-promises allowForKnownSafePromises resolves direct and nested duplicate packages',
     plugin: typedPlugin,
     rule: 'no-floating-promises',

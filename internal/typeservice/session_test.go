@@ -3092,4 +3092,89 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			t.Fatalf("custom typeRoots module import PackageNames=%+v, want [ambient/index.d.ts]", typeRootMod)
 		}
 	})
+
+	t.Run("ignores unused paths fallback after direct file resolves", func(t *testing.T) {
+		paths := &collections.OrderedMap[string, []string]{}
+		paths.Set("alias", []string{"./vendor/pkg/src/direct.d.ts", "./vendor/pkg"})
+		got := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			Paths:            paths,
+			PathsBasePath:    root,
+			Types:            []string{},
+		}, map[string]string{
+			"main.ts":                          `import { run } from "facade"; export const out = run;`,
+			"node_modules/facade/package.json": `{"name":"facade","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/facade/index.d.ts":   `export { run } from "alias";`,
+			"vendor/pkg/package.json":          `{"name":"vendored","version":"1.0.0","types":"src/direct.d.ts"}`,
+			"vendor/pkg/src/direct.d.ts":       `export declare function run(): void;`,
+		}, []string{"main.ts"})
+		if len(got) != 1 || got[0].Name != "facade/index.d.ts" {
+			t.Fatalf("unused paths fallback PackageNames=%+v, want [facade/index.d.ts]", got)
+		}
+	})
+
+	t.Run("recovers PackageId for @types manifest pointing outside its directory", func(t *testing.T) {
+		got := run(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			Types:            []string{"ambient"},
+		}, map[string]string{
+			"node_modules/@types/ambient/package.json": `{"name":"@types/ambient","version":"1.0.0","types":"../emitted/index.d.ts"}`,
+			"node_modules/@types/emitted/index.d.ts":   `declare const AMBIENT: number;`,
+			"main.ts":                                  `export const x = AMBIENT;`,
+		}, []string{"main.ts"})
+		if len(got) != 1 || got[0].Name != "@types/ambient/index.d.ts" {
+			t.Fatalf("out-of-dir types PackageNames=%+v, want [@types/ambient/index.d.ts]", got)
+		}
+	})
+
+	t.Run("orders replacement library dependencies after automatic types or at triple-slash lib position", func(t *testing.T) {
+		baseFiles := map[string]string{
+			"node_modules/@types/ambient/package.json":      `{"name":"@types/ambient","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@types/ambient/index.d.ts":        `declare const AMBIENT: number;`,
+			"node_modules/normal/package.json":              `{"name":"normal","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/normal/index.d.ts":                `export declare const normal: number;`,
+			"node_modules/lib-helper/package.json":          `{"name":"lib-helper","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/lib-helper/index.d.ts":            `export declare const helper: number;`,
+			"node_modules/@typescript/lib-dom/package.json": `{"name":"@typescript/lib-dom","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@typescript/lib-dom/index.d.ts":   `import { helper } from "lib-helper"; declare const DOM_VAL: typeof helper;`,
+		}
+
+		fromLibOptFiles := make(map[string]string, len(baseFiles)+1)
+		for k, v := range baseFiles {
+			fromLibOptFiles[k] = v
+		}
+		fromLibOptFiles["main.ts"] = `import { normal } from "normal"; export const x = normal;`
+		gotOpt := run(t, &core.CompilerOptions{
+			LibReplacement:   core.TSTrue,
+			Lib:              []string{"dom"},
+			Types:            []string{"ambient"},
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		}, fromLibOptFiles, []string{"main.ts"})
+		wantOpt := []string{"normal/index.d.ts", "@types/ambient/index.d.ts", "lib-helper/index.d.ts"}
+		if len(gotOpt) != len(wantOpt) || gotOpt[0].Name != wantOpt[0] || gotOpt[1].Name != wantOpt[1] || gotOpt[2].Name != wantOpt[2] {
+			t.Fatalf("lib option order PackageNames=%+v, want %v", gotOpt, wantOpt)
+		}
+
+		fromRefFiles := make(map[string]string, len(baseFiles)+1)
+		for k, v := range baseFiles {
+			fromRefFiles[k] = v
+		}
+		fromRefFiles["main.ts"] = "/// <reference lib=\"dom\" />\nimport { normal } from \"normal\";\nexport const x = normal;\n"
+		gotRef := run(t, &core.CompilerOptions{
+			LibReplacement:   core.TSTrue,
+			Lib:              []string{},
+			Types:            []string{"ambient"},
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		}, fromRefFiles, []string{"main.ts"})
+		wantRef := []string{"lib-helper/index.d.ts", "normal/index.d.ts", "@types/ambient/index.d.ts"}
+		if len(gotRef) != len(wantRef) || gotRef[0].Name != wantRef[0] || gotRef[1].Name != wantRef[1] || gotRef[2].Name != wantRef[2] {
+			t.Fatalf("triple-slash lib order PackageNames=%+v, want %v", gotRef, wantRef)
+		}
+	})
 }
