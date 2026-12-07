@@ -256,8 +256,7 @@ func TestDiscoverCLISingleThreadedConfigPreparesPlugins(t *testing.T) {
 	cli.Start()
 	peer.Start()
 	args := lintArgs{FS: osvfs.FS(), SingleThreaded: true}
-	payload := initPayload{ConfigDiscovery: &configDiscoveryPayload{ExplicitConfigPath: configPath}}
-	if err := discoverCLIConfigCatalog(context.Background(), &args, &payload, cli); err != nil {
+	if err := discoverCLIConfigCatalog(context.Background(), &args, configPath, cli); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(kinds, []ipc.MessageKind{kindLoadConfigs, kindPrepareConfigs}) {

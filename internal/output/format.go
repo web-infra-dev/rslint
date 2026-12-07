@@ -7,8 +7,6 @@ import "fmt"
 // retain the CLI default.
 type Format uint8
 
-// Keep this list in sync with OUTPUT_FORMATS in
-// packages/rslint/src/utils/args.ts.
 const (
 	FormatDefault Format = iota
 	FormatJSONLine

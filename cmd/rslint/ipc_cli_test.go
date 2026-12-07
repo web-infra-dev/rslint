@@ -208,9 +208,7 @@ func TestDiscoverCLIExplicitConfigProjectsMixedTargetsOnly(t *testing.T) {
 			if test.noTargets {
 				args.AllowFiles, args.AllowDirs = nil, nil
 			}
-			payload := initPayload{ConfigDiscovery: &configDiscoveryPayload{ExplicitConfigPath: configPath}}
-
-			if err := discoverCLIConfigCatalog(context.Background(), &args, &payload, cli); err != nil {
+			if err := discoverCLIConfigCatalog(context.Background(), &args, configPath, cli); err != nil {
 				t.Fatalf("discoverCLIConfigCatalog: %v", err)
 			}
 			if args.ConfigCatalog == nil || !args.ConfigCatalog.Explicit {
@@ -899,7 +897,7 @@ func runCLIArgsForTest(
 	}()
 
 	codeCh := make(chan int, 1)
-	go func() { codeCh <- runCLI(argv) }()
+	go func() { codeCh <- runCLI(argv, true) }()
 
 	initRequest, err := ipc.NewMessage(kindInit, cliTestInitRequestID, payload)
 	if err != nil {
