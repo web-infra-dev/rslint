@@ -113,3 +113,11 @@ export function parseGlobalComment(
 ): Record<string, string | null> {
   return parser.parseStringConfig(value);
 }
+
+/**
+ * Parse an `/* exported ... *\/` directive's value into the declared global
+ * variable names (matching ESLint v10's `ConfigCommentParser.parseListConfig`).
+ */
+export function parseExportedComment(value: string): string[] {
+  return Object.keys(parser.parseListConfig(value));
+}

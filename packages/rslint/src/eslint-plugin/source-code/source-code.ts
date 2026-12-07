@@ -58,6 +58,7 @@ import {
 } from '../../languages/js/token-builder.js';
 import type { ESTreeNode } from '../../languages/js/types.js';
 import {
+  parseExportedComment,
   parseGlobalComment,
   parseInlineDirective,
   type DisableDirective,
@@ -69,14 +70,19 @@ import {
   type InlineGlobalEntry,
 } from '../../languages/js/scope-factory.js';
 
+export interface EngineInlineScopeConfig {
+  readonly inlineGlobals?: Readonly<Record<string, InlineGlobalEntry>>;
+  readonly exportedVariables?: ReadonlySet<string>;
+}
+
 const engineDisableDirectivesProviders = new WeakMap<
   SourceCode,
   () => readonly EngineDisableDirective[]
 >();
 
-const engineInlineGlobalsProviders = new WeakMap<
+const engineInlineScopeConfigProviders = new WeakMap<
   SourceCode,
-  () => Readonly<Record<string, InlineGlobalEntry>> | undefined
+  () => EngineInlineScopeConfig
 >();
 
 /**
@@ -92,14 +98,15 @@ export function getEngineDisableDirectives(
 }
 
 /**
- * Engine-internal accessor for a `SourceCode`'s file-level `/* global ... *\/`
- * / `/* globals ... *\/` declarations. Reuses the single-pass directive comment
- * cache and isolates global declarations from plugin comment mutations.
+ * Engine-internal accessor for a `SourceCode`'s file-level inline scope
+ * directives (`global` / `globals` and `exported`). Reuses the single-pass
+ * directive comment cache and isolates scope declarations from plugin comment
+ * mutations.
  */
-export function getEngineInlineGlobals(
+export function getEngineInlineScopeConfig(
   sourceCode: SourceCode,
-): Readonly<Record<string, InlineGlobalEntry>> | undefined {
-  return engineInlineGlobalsProviders.get(sourceCode)?.();
+): EngineInlineScopeConfig {
+  return engineInlineScopeConfigProviders.get(sourceCode)?.() ?? {};
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -464,9 +471,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     SourceCode['getDisableDirectives']
   > | null = null;
   let _engineDisableDirectives: readonly EngineDisableDirective[] | null = null;
-  let _engineInlineGlobalsInit = false;
-  let _engineInlineGlobals:
-    Readonly<Record<string, InlineGlobalEntry>> | undefined;
+  let _engineInlineScopeConfig: EngineInlineScopeConfig | null = null;
   const ensureParsedInlineDirectives = (): ReadonlyArray<{
     readonly commentIndex: number;
     readonly parsed: ParsedInlineDirective;
@@ -1542,40 +1547,52 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     return _engineDisableDirectives;
   });
 
-  engineInlineGlobalsProviders.set(sc, () => {
-    if (_engineInlineGlobalsInit) return _engineInlineGlobals;
-    _engineInlineGlobalsInit = true;
+  engineInlineScopeConfigProviders.set(sc, () => {
+    if (_engineInlineScopeConfig != null) return _engineInlineScopeConfig;
     const entries = ensureParsedInlineDirectives();
     let inlineGlobals: Record<
       string,
       { value: InlineGlobalEntry['value']; comments: Comment[] }
     > | null = null;
+    let exportedVariables: Set<string> | null = null;
     let comments: Comment[] | null = null;
     for (const { commentIndex, parsed } of entries) {
-      if (parsed.label !== 'global' && parsed.label !== 'globals') continue;
-      comments ??= ensureComments();
-      const comment = comments[commentIndex];
-      const parsedGlobals = parseGlobalComment(parsed.value);
-      for (const [name, rawSetting] of Object.entries(parsedGlobals)) {
-        const mode = normalizeGlobalAccess(rawSetting);
-        if (mode == null) continue;
-        if (inlineGlobals === null) {
-          inlineGlobals = Object.create(null) as Record<
-            string,
-            { value: InlineGlobalEntry['value']; comments: Comment[] }
-          >;
+      if (parsed.label === 'global' || parsed.label === 'globals') {
+        comments ??= ensureComments();
+        const comment = comments[commentIndex];
+        const parsedGlobals = parseGlobalComment(parsed.value);
+        for (const [name, rawSetting] of Object.entries(parsedGlobals)) {
+          const mode = normalizeGlobalAccess(rawSetting);
+          if (mode == null) continue;
+          if (inlineGlobals === null) {
+            inlineGlobals = Object.create(null) as Record<
+              string,
+              { value: InlineGlobalEntry['value']; comments: Comment[] }
+            >;
+          }
+          const existing = inlineGlobals[name];
+          if (existing) {
+            existing.comments.push(comment);
+            existing.value = mode;
+          } else {
+            inlineGlobals[name] = { value: mode, comments: [comment] };
+          }
         }
-        const existing = inlineGlobals[name];
-        if (existing) {
-          existing.comments.push(comment);
-          existing.value = mode;
-        } else {
-          inlineGlobals[name] = { value: mode, comments: [comment] };
+      } else if (parsed.label === 'exported') {
+        const names = parseExportedComment(parsed.value);
+        if (names.length > 0) {
+          exportedVariables ??= new Set<string>();
+          for (const name of names) {
+            exportedVariables.add(name);
+          }
         }
       }
     }
-    _engineInlineGlobals = inlineGlobals ?? undefined;
-    return _engineInlineGlobals;
+    _engineInlineScopeConfig = {
+      inlineGlobals: inlineGlobals ?? undefined,
+      exportedVariables: exportedVariables ?? undefined,
+    };
+    return _engineInlineScopeConfig;
   });
 
   return sc;

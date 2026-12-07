@@ -1051,4 +1051,52 @@ describe('context.report({ loc }) shape tolerance', () => {
       'first:require',
     ]);
   });
+
+  test('inline exported directives mark globals and script declarations as used for no-unused-vars', () => {
+    const noUnusedVars = builtinRules.get('no-unused-vars');
+    expect(noUnusedVars).toBeDefined();
+    const loaded: LoadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['eslint/no-unused-vars', noUnusedVars],
+      ]),
+    };
+    const eslint = new Linter();
+
+    for (const code of [
+      '/* global api */\n/* exported api */\n',
+      '/* exported api */\n/* global api */\n',
+      '/* exported helper */\nvar helper = 1;\n',
+      '/* global unusedApi */\n',
+    ]) {
+      const rslintResult = lintFile(
+        {
+          filePath: 'script.js',
+          text: code,
+          languageOptions: { sourceType: 'script' },
+          rules: { 'eslint/no-unused-vars': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        loaded,
+      );
+      expect(rslintResult.parseError).toBeUndefined();
+      expect(rslintResult.ruleErrors).toBeUndefined();
+
+      const eslintMessages = eslint.verify(
+        code,
+        [
+          {
+            files: ['**/*.js'],
+            languageOptions: { sourceType: 'script' },
+            rules: { 'no-unused-vars': 'error' },
+          },
+        ],
+        'script.js',
+      );
+      expect(rslintResult.diagnostics.map((d) => d.message)).toEqual(
+        eslintMessages.map((m) => m.message),
+      );
+    }
+  });
 });

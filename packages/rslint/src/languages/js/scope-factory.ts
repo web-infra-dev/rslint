@@ -51,6 +51,7 @@ export interface ApplyDeclaredGlobalsOptions {
   readonly sourceType?: 'module' | 'script' | 'commonjs';
   readonly globals?: Record<string, GlobalAccess>;
   readonly inlineGlobals?: Readonly<Record<string, InlineGlobalEntry>>;
+  readonly exportedVariables?: ReadonlySet<string> | readonly string[];
 }
 
 export interface ScopeCompilerOptions {
@@ -269,6 +270,8 @@ interface SyntheticGlobal {
   eslintImplicitGlobalSetting?: NormalizedGlobalAccess;
   eslintExplicitGlobal?: boolean;
   eslintExplicitGlobalComments?: unknown[];
+  eslintUsed?: boolean;
+  eslintExported?: boolean;
   scope: unknown;
   isTypeVariable?: boolean;
   isValueVariable?: boolean;
@@ -626,6 +629,16 @@ export function applyDeclaredGlobals(
   }
 
   resolveThroughReferences(gs);
+
+  if (options.exportedVariables) {
+    for (const name of options.exportedVariables) {
+      const variable = gs.set?.get(name);
+      if (variable) {
+        variable.eslintUsed = true;
+        variable.eslintExported = true;
+      }
+    }
+  }
 }
 
 /**

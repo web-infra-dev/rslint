@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -2944,6 +2945,50 @@ func TestHandleLint_EslintPluginSyntaxErrorSkipsDispatch(t *testing.T) {
 	}
 	if response.RuleCount != 0 {
 		t.Fatalf("syntax-error file must execute no rules, got %d", response.RuleCount)
+	}
+}
+
+func TestHandleLint_EslintPluginRelativeBackslashWorkingDirectoryResolvedAbs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("leading backslash is root-relative on Windows rather than a literal directory name")
+	}
+	serviceDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(serviceDir, `\pkg`), 0o755); err != nil {
+		t.Fatalf("mkdir \\pkg: %v", err)
+	}
+	target := filepath.Join(serviceDir, "input.js")
+	if err := os.WriteFile(target, []byte("const value = 1;\n"), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	t.Chdir(serviceDir)
+
+	var gotCwd string
+	requester := apiRequesterFunc(func(_ context.Context, _ ipc.MessageKind, payload any) (*ipc.Message, error) {
+		req := payload.(linter.EslintPluginLintRequest)
+		gotCwd = req.Cwd
+		return ipc.NewMessage(ipc.KindResponse, 1, linter.EslintPluginLintResult{
+			Results: []linter.EslintPluginFileResult{{FilePath: req.Files[0].Path}},
+		})
+	})
+
+	_, err = (&Handler{}).HandleLintWithContext(context.Background(), api.LintRequest{
+		Config:           json.RawMessage(`[{"plugins":["cwd-plugin"],"rules":{"cwd-plugin/probe":"error"}}]`),
+		ConfigDirectory:  serviceDir,
+		WorkingDirectory: `\pkg/..`,
+		Files:            []string{target},
+		EslintPlugins: []api.EslintPluginEntry{{
+			Prefix:    "cwd-plugin",
+			RuleNames: []string{"probe"},
+		}},
+	}, requester)
+	if err != nil {
+		t.Fatalf("HandleLintWithContext returned error: %v", err)
+	}
+	if !filepath.IsAbs(gotCwd) || gotCwd != serviceDir {
+		t.Fatalf("pluginLint Cwd = %q, want absolute serviceDir %q", gotCwd, serviceDir)
 	}
 }
 

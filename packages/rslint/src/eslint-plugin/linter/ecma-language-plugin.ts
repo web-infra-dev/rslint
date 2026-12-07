@@ -48,7 +48,7 @@ import {
 import {
   createSourceCode,
   getEngineDisableDirectives,
-  getEngineInlineGlobals,
+  getEngineInlineScopeConfig,
 } from '../source-code/source-code.js';
 import {
   takeFixParts,
@@ -331,11 +331,13 @@ function lintFileBody(
     // Computing the effective global table before resolving `through`
     // references preserves source order for disabled (`'off'`) names and lets
     // inline declarations override CommonJS/config defaults.
+    const inlineScope = getEngineInlineScopeConfig(sharedSourceCode);
     applyDeclaredGlobals(sm, {
       ecmaVersion: languageOptions?.ecmaVersion,
       sourceType: languageOptions?.sourceType,
       globals,
-      inlineGlobals: getEngineInlineGlobals(sharedSourceCode),
+      inlineGlobals: inlineScope.inlineGlobals,
+      exportedVariables: inlineScope.exportedVariables,
     });
     return sm;
   };

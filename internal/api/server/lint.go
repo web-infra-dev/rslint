@@ -34,25 +34,23 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	// downstream (resolveRequestPath / config resolution / CreateCompilerHost /
 	// CreateProgram) takes this directory explicitly, so a local var suffices.
 	pluginCwd := req.WorkingDirectory
-	var currentDirectory string
 	if pluginCwd == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return nil, fmt.Errorf("error getting current directory: %w", err)
 		}
 		pluginCwd = cwd
-		currentDirectory = tspath.NormalizePath(cwd)
 	} else {
-		currentDirectory = tspath.NormalizePath(pluginCwd)
-		if !tspath.PathIsAbsolute(currentDirectory) {
-			cwd, err := os.Getwd()
-			if err != nil {
-				return nil, fmt.Errorf("error getting current directory: %w", err)
-			}
-			pluginCwd = filepath.Join(cwd, pluginCwd)
-			currentDirectory = tspath.ResolvePath(tspath.NormalizePath(cwd), currentDirectory)
+		// Resolve natively before tsgo path normalization: on POSIX a literal
+		// leading backslash like `\pkg/..` is relative even though
+		// `tspath.NormalizePath` would turn it into `/pkg/..`.
+		absDir, err := filepath.Abs(pluginCwd)
+		if err != nil {
+			return nil, fmt.Errorf("error resolving working directory %q: %w", pluginCwd, err)
 		}
+		pluginCwd = absDir
 	}
+	currentDirectory := tspath.NormalizePath(pluginCwd)
 
 	// Create filesystem
 	fs := utils.NewCachedDiskFS()

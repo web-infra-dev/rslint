@@ -28,6 +28,8 @@ interface ProbeVariable {
   writeable?: boolean;
   eslintImplicitGlobalSetting?: string;
   eslintExplicitGlobal?: boolean;
+  eslintUsed?: boolean;
+  eslintExported?: boolean;
   isTypeVariable?: boolean;
   isValueVariable?: boolean;
 }
@@ -455,6 +457,21 @@ describe('edition-aware ECMAScript global data', () => {
       'readonly',
     );
     expect(sm1.globalScope.set.get('module')?.eslintExplicitGlobal).toBe(true);
+
+    // Exported variables are marked with eslintUsed + eslintExported after seeding.
+    const smExported = makeScopeManagerFactory(ast, {
+      filePath: 'mod.cjs',
+      sourceType: 'commonjs',
+      ecmaVersion: 2025,
+    })() as ProbeScopeManager;
+    applyDeclaredGlobals(smExported, {
+      ecmaVersion: 2025,
+      sourceType: 'commonjs',
+      inlineGlobals: { api: { value: 'readonly', comments: [] } },
+      exportedVariables: new Set(['api']),
+    });
+    expect(smExported.globalScope.set.get('api')?.eslintUsed).toBe(true);
+    expect(smExported.globalScope.set.get('api')?.eslintExported).toBe(true);
 
     // Two-step seedEcmaGlobals + seedGlobals('off') also preserves source order.
     const sm2 = makeScopeManagerFactory(ast, {
