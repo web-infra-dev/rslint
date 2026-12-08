@@ -14,7 +14,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 )
 
 // SyntacticError carries structured diagnostics for syntax errors.
@@ -165,11 +164,10 @@ func createProgramFromParsedConfigLenient(
 	useSourceOfProjectReference bool,
 	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
 ) (*compiler.Program, error) {
-	wrappedHost, takeSnapshot := wrapWildcardTypeRootsHost(config, host)
 	opts := compiler.ProgramOptions{
 		Config:                      config,
 		SingleThreaded:              core.TSTrue,
-		Host:                        wrappedHost,
+		Host:                        host,
 		UseSourceOfProjectReference: useSourceOfProjectReference,
 		CreateCheckerPool:           createCheckerPool,
 	}
@@ -177,11 +175,6 @@ func createProgramFromParsedConfigLenient(
 		opts.SingleThreaded = core.TSFalse
 	}
 	program := compiler.NewProgram(opts)
-	if takeSnapshot != nil {
-		if snap := takeSnapshot(); program != nil {
-			lintprogram.AttachWildcardTypeRootsFS(program, snap)
-		}
-	}
 	if program == nil {
 		return nil, errors.New("couldn't create program")
 	}
@@ -191,22 +184,16 @@ func createProgramFromParsedConfigLenient(
 }
 
 func createProgramFromConfig(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, useSourceOfProjectReference bool) (*compiler.Program, error) {
-	wrappedHost, takeSnapshot := wrapWildcardTypeRootsHost(config, host)
 	opts := compiler.ProgramOptions{
 		Config:                      config,
 		SingleThreaded:              core.TSTrue,
-		Host:                        wrappedHost,
+		Host:                        host,
 		UseSourceOfProjectReference: useSourceOfProjectReference,
 	}
 	if !singleThreaded {
 		opts.SingleThreaded = core.TSFalse
 	}
 	program := compiler.NewProgram(opts)
-	if takeSnapshot != nil {
-		if snap := takeSnapshot(); program != nil {
-			lintprogram.AttachWildcardTypeRootsFS(program, snap)
-		}
-	}
 	if program == nil {
 		return nil, errors.New("couldn't create program")
 	}

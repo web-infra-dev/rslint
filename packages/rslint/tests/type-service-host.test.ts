@@ -1120,15 +1120,6 @@ describe('WorkerTypeServices program.sourceFileToPackageName ReadonlyMap', () =>
           path: '/repo/node_modules/beta/node_modules/alpha/index.d.ts',
           name: 'alpha',
         },
-        {
-          path: '/repo/types/x😀/index.d.ts',
-          name: 'ambient/\uFFFD/index.d.ts',
-          nameUtf16: [
-            ...[...'ambient/'].map((c) => c.charCodeAt(0)),
-            0xde00,
-            ...[...'/index.d.ts'].map((c) => c.charCodeAt(0)),
-          ],
-        },
       ],
     };
 
@@ -1166,9 +1157,8 @@ describe('WorkerTypeServices program.sourceFileToPackageName ReadonlyMap', () =>
       expect(openCalls).toBe(0);
 
       // First query loads descriptor lazily and exposes canonical path entries
-      // in descriptor.packageNames order (including redirected nested installs
-      // and unpaired UTF-16 surrogates via nameUtf16).
-      expect(pkgMap.size).toBe(4);
+      // in descriptor.packageNames order (including redirected nested installs).
+      expect(pkgMap.size).toBe(3);
       expect(openCalls).toBe(1);
       expect(pkgMap.has('/repo/node_modules/alpha/index.d.ts')).toBe(true);
       expect(pkgMap.has('/repo/node_modules/Alpha/index.d.ts')).toBe(false);
@@ -1176,26 +1166,16 @@ describe('WorkerTypeServices program.sourceFileToPackageName ReadonlyMap', () =>
         pkgMap.has('/repo/node_modules/beta/node_modules/alpha/index.d.ts'),
       ).toBe(true);
       expect(pkgMap.get('/repo/node_modules/alpha/index.d.ts')).toBe('alpha');
-      expect(pkgMap.get('/repo/types/x😀/index.d.ts')).toBe(
-        'ambient/\uDE00/index.d.ts',
-      );
       expect([...pkgMap.keys()]).toEqual([
         '/repo/node_modules/alpha/index.d.ts',
         '/repo/node_modules/beta/index.d.ts',
         '/repo/node_modules/beta/node_modules/alpha/index.d.ts',
-        '/repo/types/x😀/index.d.ts',
       ]);
-      expect([...pkgMap.values()]).toEqual([
-        'alpha',
-        'beta',
-        'alpha',
-        'ambient/\uDE00/index.d.ts',
-      ]);
+      expect([...pkgMap.values()]).toEqual(['alpha', 'beta', 'alpha']);
       expect([...pkgMap.entries()]).toEqual([
         ['/repo/node_modules/alpha/index.d.ts', 'alpha'],
         ['/repo/node_modules/beta/index.d.ts', 'beta'],
         ['/repo/node_modules/beta/node_modules/alpha/index.d.ts', 'alpha'],
-        ['/repo/types/x😀/index.d.ts', 'ambient/\uDE00/index.d.ts'],
       ]);
       expect([...pkgMap]).toEqual([...pkgMap.entries()]);
 

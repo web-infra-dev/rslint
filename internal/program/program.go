@@ -95,7 +95,6 @@ func NewFromCompiler(raw *compiler.Program) *Program {
 		return nil
 	}
 	cache := cacheForCompiler(raw)
-	initDirectWildcardTypeNames(raw, cache)
 	backend := &compilerBackend{raw: raw, cache: cache}
 	return &Program{source: backend, types: backend, cache: cache}
 }
@@ -110,7 +109,6 @@ func NewSourceOnlyFromCompiler(raw *compiler.Program) *Program {
 		return nil
 	}
 	cache := cacheForCompiler(raw)
-	initDirectWildcardTypeNames(raw, cache)
 	backend := &compilerBackend{raw: raw, cache: cache}
 	return &Program{source: backend, cache: cache}
 }
@@ -140,7 +138,6 @@ func NewOwnedFromCompilers(rawPrograms []*compiler.Program) []*Program {
 		cache := caches[raw]
 		if cache == nil {
 			cache = &derivedCache{values: make(map[any]*derivedValue)}
-			initDirectWildcardTypeNames(raw, cache)
 			caches[raw] = cache
 		}
 		backend := &compilerBackend{raw: raw, cache: cache}
@@ -583,12 +580,9 @@ type orderedPackageNamesCacheKey struct{}
 
 // PackageNameEntry maps a canonical source file path (including redirected
 // duplicate package installs) to its npm package name in discovery order.
-// NameUTF16 is set only when UTF-16 subpath slicing leaves an unpaired
-// surrogate so JS consumers can reconstruct the exact code unit sequence.
 type PackageNameEntry struct {
-	Path      tspath.Path
-	Name      string
-	NameUTF16 []uint16
+	Path tspath.Path
+	Name string
 }
 
 // PackageNamesForSourceFile returns package identities reconstructed from the

@@ -9,7 +9,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 )
 
 // derivedCache belongs to one immutable source generation. Loader-assembled
@@ -41,14 +40,6 @@ type derivedCache struct {
 	noEmitReady  atomic.Bool
 	noEmitActive chan struct{}
 	noEmitDiags  []*ast.Diagnostic
-
-	// wildcardTypeNames caches resolved automatic type directive order for
-	// wildcard-`types` programs. Programs constructed through internal/utils
-	// attach a frozen in-memory typeRoots snapshot keyed by *compiler.Program
-	// so this is computed lazily from memory with zero extra filesystem calls;
-	// directly constructed compiler.Programs snapshot at adapter creation time.
-	wildcardTypeNamesOnce sync.Once
-	wildcardTypeNames     []string
 }
 
 type derivedValue struct {
@@ -56,48 +47,7 @@ type derivedValue struct {
 	value any
 }
 
-var (
-	compilerCaches            sync.Map // weak.Pointer[compiler.Program] -> *derivedCache
-	wildcardTypeRootSnapshots sync.Map // weak.Pointer[compiler.Program] -> vfs.FS
-)
-
-// AttachWildcardTypeRootsFS associates a frozen, purely in-memory typeRoots
-// snapshot captured during compiler.NewProgram with raw. The snapshot must not
-// hold any strong reference to raw or the live filesystem.
-func AttachWildcardTypeRootsFS(raw *compiler.Program, fs vfs.FS) {
-	if raw == nil || fs == nil {
-		return
-	}
-	key := weak.Make(raw)
-	if _, loaded := wildcardTypeRootSnapshots.LoadOrStore(key, fs); !loaded {
-		runtime.AddCleanup(raw, func(dead weak.Pointer[compiler.Program]) {
-			wildcardTypeRootSnapshots.Delete(dead)
-		}, key)
-	}
-}
-
-// CopyWildcardTypeRootsFS propagates src's frozen typeRoots snapshot to dst
-// when Program.UpdateProgram reuses src's source graph without rebuilding.
-func CopyWildcardTypeRootsFS(src, dst *compiler.Program) {
-	if src == nil || dst == nil {
-		return
-	}
-	if fs := wildcardTypeRootsSnapshot(src); fs != nil {
-		AttachWildcardTypeRootsFS(dst, fs)
-	}
-}
-
-func wildcardTypeRootsSnapshot(raw *compiler.Program) vfs.FS {
-	if raw == nil {
-		return nil
-	}
-	if stored, ok := wildcardTypeRootSnapshots.Load(weak.Make(raw)); ok {
-		if fs, ok := stored.(vfs.FS); ok {
-			return fs
-		}
-	}
-	return nil
-}
+var compilerCaches sync.Map // weak.Pointer[compiler.Program] -> *derivedCache
 
 func cacheForCompiler(raw *compiler.Program) *derivedCache {
 	key := weak.Make(raw)

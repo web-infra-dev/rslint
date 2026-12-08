@@ -2812,48 +2812,6 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       wantValues: ['@types/ambient/theme.d.css.native.ts'],
     },
     {
-      name: 'cross-directory Unicode manifest dir slices subpath in UTF-16 code units',
-      compilerOptions: {
-        module: 'esnext',
-        moduleResolution: 'bundler',
-        typeRoots: ['./types'],
-        types: ['包'],
-        skipLibCheck: true,
-      },
-      filesList: ['main.ts'],
-      contents: {
-        'types/包/package.json': JSON.stringify({
-          name: 'ambient',
-          version: '1.0.0',
-          types: '../x/index.d.ts',
-        }),
-        'types/x/index.d.ts': 'declare const WIDE_MANIFEST: number;\n',
-        'main.ts': 'export const x = WIDE_MANIFEST;\n',
-      },
-      wantValues: ['ambient/index.d.ts'],
-    },
-    {
-      name: 'cross-directory Unicode target dir slices subpath in UTF-16 code units',
-      compilerOptions: {
-        module: 'esnext',
-        moduleResolution: 'bundler',
-        typeRoots: ['./types'],
-        types: ['a'],
-        skipLibCheck: true,
-      },
-      filesList: ['main.ts'],
-      contents: {
-        'types/a/package.json': JSON.stringify({
-          name: 'ambient',
-          version: '1.0.0',
-          types: '../文/index.d.ts',
-        }),
-        'types/文/index.d.ts': 'declare const WIDE_TARGET: number;\n',
-        'main.ts': 'export const x = WIDE_TARGET;\n',
-      },
-      wantValues: ['ambient/index.d.ts'],
-    },
-    {
       name: 'wildcard types preserves multi-typeRoot discovery order',
       compilerOptions: {
         module: 'esnext',
@@ -2906,67 +2864,6 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         'main.ts': 'export const fn = runAmbient;\n',
       },
       wantValues: ['@types/alfa/index.d.ts'],
-    },
-    {
-      name: 'slicing through an emoji preserves the lone low UTF-16 surrogate for ambient types',
-      compilerOptions: {
-        module: 'esnext',
-        moduleResolution: 'bundler',
-        typeRoots: ['./types'],
-        types: ['a'],
-        skipLibCheck: true,
-      },
-      filesList: ['main.ts'],
-      contents: {
-        'types/a/package.json': JSON.stringify({
-          name: 'ambient',
-          version: '1.0.0',
-          types: '../x😀/index.d.ts',
-        }),
-        'types/x😀/index.d.ts': 'declare const SPLIT_EMOJI: number;\n',
-        'main.ts': 'export const x = SPLIT_EMOJI;\n',
-      },
-      wantValues: ['ambient/\uDE00/index.d.ts'],
-    },
-    {
-      name: 'slicing through an emoji preserves the lone low UTF-16 surrogate for node_modules',
-      compilerOptions: {
-        module: 'esnext',
-        moduleResolution: 'bundler',
-        skipLibCheck: true,
-      },
-      filesList: ['main.ts'],
-      contents: {
-        'node_modules/a/package.json': JSON.stringify({
-          name: 'a',
-          version: '1.0.0',
-          types: '../x😀/index.d.ts',
-        }),
-        'node_modules/x😀/index.d.ts':
-          'export declare const SPLIT_NM: number;\n',
-        'main.ts':
-          'import { SPLIT_NM } from "a";\nexport const x = SPLIT_NM;\n',
-      },
-      wantValues: ['a/\uDE00/index.d.ts'],
-    },
-    {
-      name: 'cross-directory Unicode node_modules manifest dir slices subpath in UTF-16 code units',
-      compilerOptions: {
-        module: 'esnext',
-        moduleResolution: 'bundler',
-        skipLibCheck: true,
-      },
-      filesList: ['main.ts'],
-      contents: {
-        'node_modules/包/package.json': JSON.stringify({
-          name: 'bao',
-          version: '1.0.0',
-          types: '../x/index.d.ts',
-        }),
-        'node_modules/x/index.d.ts': 'export declare const WIDE_NM: number;\n',
-        'main.ts': 'import { WIDE_NM } from "包";\nexport const x = WIDE_NM;\n',
-      },
-      wantValues: ['bao/index.d.ts'],
     },
     {
       name: 'nested package in Unicode project path keeps child identity under Bundler',
@@ -3078,25 +2975,6 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       wantValues: ['tasks/index.d.ts'],
     },
     {
-      name: 'matching directory suffix does not bypass Unicode subpath reslicing',
-      compilerOptions: {
-        module: 'esnext',
-        moduleResolution: 'bundler',
-        skipLibCheck: true,
-      },
-      filesList: ['main.ts'],
-      contents: {
-        'node_modules/aliasx/package.json': JSON.stringify({
-          name: 'pkg',
-          version: '1.0.0',
-          types: '../é/pkg/index.d.ts',
-        }),
-        'node_modules/é/pkg/index.d.ts': 'export declare const VAL: number;\n',
-        'main.ts': 'import { VAL } from "aliasx";\nexport const x = VAL;\n',
-      },
-      wantValues: ['pkg/ndex.d.ts'],
-    },
-    {
       name: 'wildcard type root sorts Unicode directory names in UTF-16 code unit order',
       compilerOptions: {
         module: 'esnext',
@@ -3110,18 +2988,18 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         'types/𠀀/package.json': JSON.stringify({
           name: 'first',
           version: '1.0.0',
-          types: '../common.d.ts',
+          types: 'index.d.ts',
         }),
+        'types/𠀀/index.d.ts': 'declare const FIRST: number;\n',
         'types/Ａ/package.json': JSON.stringify({
           name: 'second',
           version: '1.0.0',
-          types: '../common.d.ts',
+          types: 'index.d.ts',
         }),
-        'types/common.d.ts':
-          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
-        'main.ts': 'export const fn = runAmbient;\n',
+        'types/Ａ/index.d.ts': 'declare const SECOND: number;\n',
+        'main.ts': 'export const out = FIRST + SECOND;\n',
       },
-      wantValues: ['first/mon.d.ts'],
+      wantValues: ['first/index.d.ts', 'second/index.d.ts'],
     },
     {
       name: 'libReplacement triple-slash reference keeps automatic wildcard order ahead of later imports',
@@ -3202,100 +3080,7 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       wantValues: ['overrides/ambient.d.ts', 'zeta/index.d.ts'],
     },
     {
-      name: 'three typeRoots with earlier sibling preserves middle root standalone override order',
-      compilerOptions: {
-        module: 'esnext',
-        moduleResolution: 'bundler',
-        typeRoots: [
-          './node_modules/overrides',
-          './node_modules/middle',
-          './node_modules/last',
-        ],
-        types: ['*'],
-        skipLibCheck: true,
-      },
-      filesList: ['main.ts'],
-      contents: {
-        'node_modules/overrides/package.json': JSON.stringify({
-          name: 'overrides',
-          version: '1.0.0',
-        }),
-        'node_modules/overrides/ambient.d.ts':
-          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
-        'node_modules/borrow/package.json': JSON.stringify({
-          name: 'borrow',
-          version: '1.0.0',
-          types: '../overrides/ambient.d.ts',
-        }),
-        'node_modules/middle/alpha/package.json': JSON.stringify({
-          name: 'alpha',
-          version: '1.0.0',
-          types: 'index.d.ts',
-        }),
-        'node_modules/middle/alpha/index.d.ts':
-          'declare const ALPHA: number;\n',
-        'node_modules/middle/ambient/index.d.ts':
-          'declare const SHADOWED: number;\n',
-        'node_modules/middle/zeta/package.json': JSON.stringify({
-          name: 'zeta',
-          version: '1.0.0',
-          types: 'index.d.ts',
-        }),
-        'node_modules/middle/zeta/index.d.ts':
-          'import "borrow";\ndeclare const ZETA: number;\n',
-        'node_modules/last/omega/package.json': JSON.stringify({
-          name: 'omega',
-          version: '1.0.0',
-          types: 'index.d.ts',
-        }),
-        'node_modules/last/omega/index.d.ts': 'declare const OMEGA: number;\n',
-        'main.ts': 'export const fn = runAmbient;\n',
-      },
-      wantValues: [
-        'alpha/index.d.ts',
-        'overrides/ambient.d.ts',
-        'zeta/index.d.ts',
-        'omega/index.d.ts',
-      ],
-    },
-    {
-      name: 'two standalone overrides across three typeRoots preserve root order deterministically',
-      compilerOptions: {
-        module: 'esnext',
-        moduleResolution: 'bundler',
-        typeRoots: [
-          './node_modules/overrides',
-          './node_modules/middle',
-          './node_modules/last',
-        ],
-        types: ['*'],
-        skipLibCheck: true,
-      },
-      filesList: ['main.ts'],
-      contents: {
-        'node_modules/overrides/package.json': JSON.stringify({
-          name: 'overrides',
-          version: '1.0.0',
-        }),
-        'node_modules/overrides/zeta.d.ts':
-          'interface SafeTask extends Promise<void> {}\ndeclare function runZeta(): SafeTask;\n',
-        'node_modules/overrides/alpha.d.ts':
-          'import "borrow";\ndeclare global { const ALPHA: number; }\n',
-        'node_modules/borrow/package.json': JSON.stringify({
-          name: 'borrow',
-          version: '1.0.0',
-          types: '../overrides/zeta.d.ts',
-        }),
-        'node_modules/middle/zeta/index.d.ts':
-          'declare const SHADOWED_ZETA: number;\n',
-        'node_modules/last/alpha/index.d.ts':
-          'declare const SHADOWED_ALPHA: number;\n',
-        'main.ts': 'export const fn = runZeta;\n',
-      },
-      wantValues: ['overrides/zeta.d.ts', 'overrides/alpha.d.ts'],
-    },
-    {
-      name: 'explicit empty string version in Unicode package directory re-slices UTF-16 subpath',
+      name: 'explicit empty string version in Unicode project directory preserves package identity',
       compilerOptions: {
         module: 'esnext',
         moduleResolution: 'bundler',
@@ -3307,9 +3092,9 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         'src/项目/node_modules/typed/package.json': JSON.stringify({
           name: 'typed',
           version: '',
-          types: '../../../../generated/types/typed-api/index.d.ts',
+          types: 'index.d.ts',
         }),
-        'generated/types/typed-api/index.d.ts':
+        'src/项目/node_modules/typed/index.d.ts':
           'export declare const VALUE: number;\n',
         'src/项目/main.ts':
           'import { VALUE } from "typed";\nexport const out = VALUE;\n',

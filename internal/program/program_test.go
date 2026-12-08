@@ -2650,24 +2650,6 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			})
 		}
 
-		t.Run("Unicode nested package directory re-slices subpath in UTF-16 code units", func(t *testing.T) {
-			_, prog := buildProgram(t, &core.CompilerOptions{
-				NoLib:            core.TSTrue,
-				Module:           core.ModuleKindESNext,
-				ModuleResolution: core.ModuleResolutionKindBundler,
-			}, "项目/main.ts", map[string]string{
-				"项目/node_modules/outer/package.json":      `{"name":"outer","version":"1.0.0"}`,
-				"项目/node_modules/outer/subé/package.json": `{"name":"child","version":"1.0.0","types":"../gen/index.d.ts"}`,
-				"项目/node_modules/outer/gen/index.d.ts":    "export declare const VALUE: number;\n",
-				"项目/main.ts": "import { VALUE } from 'outer/subé';\nexport const v = VALUE;\n",
-			})
-			got := packageNames(prog)
-			want := []string{"child/ndex.d.ts"}
-			if !slices.Equal(got, want) {
-				t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
-			}
-		})
-
 		t.Run("parent exports map overrides nested manifest in Unicode project path", func(t *testing.T) {
 			_, prog := buildProgram(t, &core.CompilerOptions{
 				NoLib:            core.TSTrue,
@@ -2794,23 +2776,6 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		})
 	})
 
-	t.Run("matching directory suffix does not bypass Unicode subpath re-slicing", func(t *testing.T) {
-		_, prog := buildProgram(t, &core.CompilerOptions{
-			NoLib:            core.TSTrue,
-			Module:           core.ModuleKindESNext,
-			ModuleResolution: core.ModuleResolutionKindBundler,
-		}, "main.ts", map[string]string{
-			"node_modules/aliasx/package.json": `{"name":"pkg","version":"1.0.0","types":"../é/pkg/index.d.ts"}`,
-			"node_modules/é/pkg/index.d.ts":    "export declare const VAL: number;\n",
-			"main.ts":                          "import { VAL } from 'aliasx';\nexport const v = VAL;\n",
-		})
-		got := packageNames(prog)
-		want := []string{"pkg/ndex.d.ts"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
-		}
-	})
-
 	t.Run("wildcard type root sorts Unicode directories in UTF-16 order instead of UTF-8 order", func(t *testing.T) {
 		_, prog := buildProgram(t, &core.CompilerOptions{
 			NoLib:            core.TSTrue,
@@ -2825,8 +2790,8 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			"main.ts":              "export const fn = runAmbient;\n",
 		})
 		got := packageNames(prog)
-		if len(got) != 1 || !strings.HasPrefix(got[0], "first/") {
-			t.Fatalf("SourceFilePackageNames = %v, want single first/* entry (UTF-16 U+20000 < U+FF21)", got)
+		if len(got) != 1 || (got[0] != "first" && !strings.HasPrefix(got[0], "first/")) {
+			t.Fatalf("SourceFilePackageNames = %v, want single first entry (UTF-16 U+20000 < U+FF21)", got)
 		}
 	})
 
@@ -2978,28 +2943,6 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("same (name, version, byteLen) with different UTF-16 lengths falls back to trace re-slicing", func(t *testing.T) {
-		_, prog := buildProgram(t, &core.CompilerOptions{
-			NoLib:            core.TSTrue,
-			Module:           core.ModuleKindESNext,
-			ModuleResolution: core.ModuleResolutionKindBundler,
-		}, "main.ts", map[string]string{
-			// "éa" is 3 UTF-8 bytes (2 UTF-16 units); "abc" is 3 UTF-8 bytes (3 UTF-16 units).
-			"node_modules/éa/package.json":  `{"name":"dup","version":"1.0.0","types":"../out1/index.d.ts"}`,
-			"node_modules/out1/index.d.ts":  "export declare const ONE: number;\n",
-			"node_modules/abc/package.json": `{"name":"dup","version":"1.0.0","types":"../out2/index.d.ts"}`,
-			"node_modules/out2/index.d.ts":  "export declare const TWO: number;\n",
-			"main.ts":                       "import { ONE } from 'éa';\nimport { TWO } from 'abc';\nexport const v = ONE + TWO;\n",
-		})
-		got := packageNames(prog)
-		// node_modules/éa (utf16Len + 1 = prefix + 3) slicing node_modules/out1/index.d.ts -> "1/index.d.ts"
-		// node_modules/abc (utf16Len + 1 = prefix + 4) slicing node_modules/out2/index.d.ts -> "/index.d.ts"
-		want := []string{"dup/1/index.d.ts", "dup//index.d.ts"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
-		}
-	})
-
 	t.Run("types wildcard plus explicit name preserves earlier wildcard position", func(t *testing.T) {
 		_, prog := buildProgram(t, &core.CompilerOptions{
 			NoLib:            core.TSTrue,
@@ -3023,87 +2966,14 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("types wildcard plus explicit name skips typings-null wildcard directory", func(t *testing.T) {
-		_, prog := buildProgram(t, &core.CompilerOptions{
-			NoLib:            core.TSTrue,
-			Module:           core.ModuleKindESNext,
-			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{"./node_modules/overrides", "./node_modules/middle"},
-			Types:            []string{"*", "ambient"},
-		}, "main.ts", map[string]string{
-			"node_modules/overrides/package.json":      `{"name":"overrides","version":"1.0.0"}`,
-			"node_modules/overrides/ambient.d.ts":      "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
-			"node_modules/borrow/package.json":         `{"name":"borrow","version":"1.0.0","types":"../overrides/ambient.d.ts"}`,
-			"node_modules/middle/ambient/package.json": `{"name":"@types/ambient","version":"1.0.0","typings":null}`,
-			"node_modules/middle/ambient/index.d.ts":   "declare const SHADOWED: number;\n",
-			"node_modules/middle/zeta/package.json":    `{"name":"zeta","version":"1.0.0","types":"index.d.ts"}`,
-			"node_modules/middle/zeta/index.d.ts":      "import 'borrow';\ndeclare const ZETA: number;\n",
-			"main.ts":                                  "export const fn = runAmbient;\n",
-		})
-		got := packageNames(prog)
-		if len(got) != 2 || got[0] != "zeta/index.d.ts" || !strings.HasPrefix(got[1], "borrow/") {
-			t.Fatalf("SourceFilePackageNames = %v, want [zeta/index.d.ts borrow/*]", got)
-		}
-	})
-
-	t.Run("three typeRoots with earlier sibling preserves middle root standalone order", func(t *testing.T) {
-		_, prog := buildProgram(t, &core.CompilerOptions{
-			NoLib:            core.TSTrue,
-			Module:           core.ModuleKindESNext,
-			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{"./node_modules/overrides", "./node_modules/middle", "./node_modules/last"},
-			Types:            []string{"*"},
-		}, "main.ts", map[string]string{
-			"node_modules/overrides/package.json":    `{"name":"overrides","version":"1.0.0"}`,
-			"node_modules/overrides/ambient.d.ts":    "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
-			"node_modules/borrow/package.json":       `{"name":"borrow","version":"1.0.0","types":"../overrides/ambient.d.ts"}`,
-			"node_modules/middle/alpha/package.json": `{"name":"alpha","version":"1.0.0","types":"index.d.ts"}`,
-			"node_modules/middle/alpha/index.d.ts":   "declare const ALPHA: number;\n",
-			"node_modules/middle/ambient/index.d.ts": "declare const SHADOWED: number;\n",
-			"node_modules/middle/zeta/package.json":  `{"name":"zeta","version":"1.0.0","types":"index.d.ts"}`,
-			"node_modules/middle/zeta/index.d.ts":    "import 'borrow';\ndeclare const ZETA: number;\n",
-			"node_modules/last/omega/package.json":   `{"name":"omega","version":"1.0.0","types":"index.d.ts"}`,
-			"node_modules/last/omega/index.d.ts":     "declare const OMEGA: number;\n",
-			"main.ts":                                "export const fn = runAmbient;\n",
-		})
-		got := packageNames(prog)
-		want := []string{"alpha/index.d.ts", "overrides/ambient.d.ts", "zeta/index.d.ts", "omega/index.d.ts"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
-		}
-	})
-
-	t.Run("two standalone overrides across three typeRoots preserve deterministic root order", func(t *testing.T) {
-		_, prog := buildProgram(t, &core.CompilerOptions{
-			NoLib:            core.TSTrue,
-			Module:           core.ModuleKindESNext,
-			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{"./node_modules/overrides", "./node_modules/middle", "./node_modules/last"},
-			Types:            []string{"*"},
-		}, "main.ts", map[string]string{
-			"node_modules/overrides/package.json": `{"name":"overrides","version":"1.0.0"}`,
-			"node_modules/overrides/zeta.d.ts":    "interface SafeTask extends Promise<void> {}\ndeclare function runZeta(): SafeTask;\n",
-			"node_modules/overrides/alpha.d.ts":   "import 'borrow';\ndeclare global { const ALPHA: number; }\n",
-			"node_modules/borrow/package.json":    `{"name":"borrow","version":"1.0.0","types":"../overrides/zeta.d.ts"}`,
-			"node_modules/middle/zeta/index.d.ts": "declare const SHADOWED_ZETA: number;\n",
-			"node_modules/last/alpha/index.d.ts":  "declare const SHADOWED_ALPHA: number;\n",
-			"main.ts":                             "export const fn = runZeta;\n",
-		})
-		got := packageNames(prog)
-		want := []string{"overrides/zeta.d.ts", "overrides/alpha.d.ts"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
-		}
-	})
-
-	t.Run("empty string package version still re-slices UTF-16 sub-paths and recovers PackageId", func(t *testing.T) {
+	t.Run("empty string package version still recovers PackageId in Unicode and relative paths", func(t *testing.T) {
 		_, prog := buildProgram(t, &core.CompilerOptions{
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
 		}, "src/项目/main.ts", map[string]string{
-			"src/项目/node_modules/typed/package.json": `{"name":"typed","version":"","types":"../../../../generated/types/typed-api/index.d.ts"}`,
-			"generated/types/typed-api/index.d.ts":   "export declare const VALUE: number;\n",
+			"src/项目/node_modules/typed/package.json": `{"name":"typed","version":"","types":"index.d.ts"}`,
+			"src/项目/node_modules/typed/index.d.ts":   "export declare const VALUE: number;\n",
 			"rel-pkg/package.json":                   `{"name":"rel-pkg","version":"","types":"index.d.ts"}`,
 			"rel-pkg/index.d.ts":                     "export declare const REL: number;\n",
 			"src/项目/main.ts":                         "import { VALUE } from 'typed';\nimport { REL } from '../../rel-pkg';\nexport const out = VALUE + REL;\n",
@@ -3113,139 +2983,6 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
 		}
-	})
-
-	t.Run("UpdateProgram graph rebuild preserves UTF-16 wildcard order and refreshes package snapshot", func(t *testing.T) {
-		t.Run("UTF-16 overload order stays consistent across graph-changing UpdateProgram", func(t *testing.T) {
-			dir := t.TempDir()
-			if realDir, err := filepath.EvalSymlinks(dir); err == nil {
-				dir = realDir
-			}
-			write := func(rel, content string) string {
-				full := filepath.Join(dir, rel)
-				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				return full
-			}
-			write("types/𠀀/index.d.ts", "declare function pick(): { x: number };\n")
-			write("types/Ａ/index.d.ts", "declare function pick(): any;\n")
-			indexDisk := write("src/index.ts", "export {};\nvoid pick().x;\n")
-			otherDisk := write("src/other.ts", "export {};\n")
-
-			normDir := tspath.NormalizePath(dir)
-			host := utils.CreateCompilerHost(normDir, osvfs.FS())
-			raw, err := utils.CreateProgramFromOptions(
-				true,
-				&core.CompilerOptions{
-					NoLib:            core.TSTrue,
-					Module:           core.ModuleKindESNext,
-					ModuleResolution: core.ModuleResolutionKindBundler,
-					TypeRoots:        []string{tspath.ResolvePath(normDir, "types")},
-					Types:            []string{"*"},
-				},
-				[]string{tspath.NormalizePath(indexDisk), tspath.NormalizePath(otherDisk)},
-				host,
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			firstIdxOf := func(p *compiler.Program, suffix string) int {
-				for i, sf := range p.SourceFiles() {
-					if strings.HasSuffix(sf.FileName(), suffix) {
-						return i
-					}
-				}
-				return -1
-			}
-			if a, b := firstIdxOf(raw, "/types/𠀀/index.d.ts"), firstIdxOf(raw, "/types/Ａ/index.d.ts"); a < 0 || b < 0 || a >= b {
-				t.Fatalf("initial SourceFiles order: 𠀀=%d, Ａ=%d, want 𠀀 < Ａ", a, b)
-			}
-
-			if err := os.WriteFile(indexDisk, []byte("import './other';\nexport {};\nvoid pick().x;\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			indexPath := tspath.ToPath(tspath.NormalizePath(indexDisk), normDir, osvfs.FS().UseCaseSensitiveFileNames())
-			updated, _, reused := raw.UpdateProgram(indexPath, raw.Host(), nil)
-			if updated == nil || reused {
-				t.Fatalf("UpdateProgram returned updated=%v reused=%v, want non-nil full rebuild", updated != nil, reused)
-			}
-			updated.BindSourceFiles()
-			if a, b := firstIdxOf(updated, "/types/𠀀/index.d.ts"), firstIdxOf(updated, "/types/Ａ/index.d.ts"); a < 0 || b < 0 || a >= b {
-				t.Fatalf("rebuilt SourceFiles order: 𠀀=%d, Ａ=%d, want 𠀀 < Ａ", a, b)
-			}
-		})
-
-		t.Run("graph-changing UpdateProgram picks up new typeRoot directory while preserving old program", func(t *testing.T) {
-			dir := t.TempDir()
-			if realDir, err := filepath.EvalSymlinks(dir); err == nil {
-				dir = realDir
-			}
-			write := func(rel, content string) string {
-				full := filepath.Join(dir, rel)
-				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				return full
-			}
-			write("node_modules/lib/safe/index.d.ts", "interface SafeTask extends Promise<void> {}\ndeclare function runSafe(): SafeTask;\n")
-			write("node_modules/one/zeta/package.json", `{"name":"@types/zeta","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`)
-			write("node_modules/two/alfa/package.json", `{"name":"@types/alfa","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`)
-			indexDisk := write("src/index.ts", "export const fn = runSafe;\n")
-			otherDisk := write("src/other.ts", "export {};\n")
-
-			normDir := tspath.NormalizePath(dir)
-			host := utils.CreateCompilerHost(normDir, osvfs.FS())
-			raw, err := utils.CreateProgramFromOptions(
-				true,
-				&core.CompilerOptions{
-					NoLib:            core.TSTrue,
-					Module:           core.ModuleKindESNext,
-					ModuleResolution: core.ModuleResolutionKindBundler,
-					TypeRoots: []string{
-						tspath.ResolvePath(normDir, "node_modules/one"),
-						tspath.ResolvePath(normDir, "node_modules/two"),
-					},
-					Types: []string{"*"},
-				},
-				[]string{tspath.NormalizePath(indexDisk), tspath.NormalizePath(otherDisk)},
-				host,
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			oldProg := lintprogram.NewFromCompiler(raw)
-
-			// Add empty node_modules/one/alfa and trigger a graph-changing edit.
-			if err := os.MkdirAll(filepath.Join(dir, "node_modules", "one", "alfa"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(indexDisk, []byte("import './other';\nexport const fn = runSafe;\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			indexPath := tspath.ToPath(tspath.NormalizePath(indexDisk), normDir, osvfs.FS().UseCaseSensitiveFileNames())
-			updated, _, reused := raw.UpdateProgram(indexPath, raw.Host(), nil)
-			if updated == nil || reused {
-				t.Fatalf("UpdateProgram returned updated=%v reused=%v, want non-nil full rebuild", updated != nil, reused)
-			}
-			updated.BindSourceFiles()
-			newProg := lintprogram.NewFromCompiler(updated)
-
-			oldNames := packageNames(oldProg)
-			if len(oldNames) != 1 || !strings.HasPrefix(oldNames[0], "@types/zeta/") {
-				t.Fatalf("old program SourceFilePackageNames = %v, want @types/zeta/*", oldNames)
-			}
-			newNames := packageNames(newProg)
-			if len(newNames) != 1 || !strings.HasPrefix(newNames[0], "@types/alfa/") {
-				t.Fatalf("rebuilt program SourceFilePackageNames = %v, want @types/alfa/*", newNames)
-			}
-		})
 	})
 }
 

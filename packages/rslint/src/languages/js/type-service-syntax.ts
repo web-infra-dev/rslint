@@ -12,7 +12,6 @@ import type ts from 'typescript';
 import type { TypeServiceCompilerData } from './type-service-compiler-data.js';
 import { WeakObjectCache } from './type-service-cache.js';
 import {
-  unitsToName,
   type FileBinding,
   type GeneratedSyntax,
   type NodeFact,
@@ -918,10 +917,7 @@ export class GenerationSyntaxViews {
       const map = new Map<string, string>();
       if (this.descriptor.packageNames) {
         for (const entry of this.descriptor.packageNames) {
-          map.set(
-            entry.path,
-            entry.nameUtf16 ? unitsToName(entry.nameUtf16) : entry.name,
-          );
+          map.set(entry.path, entry.name);
         }
       } else {
         for (const source of this.descriptor.sources) {
