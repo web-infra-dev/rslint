@@ -68,7 +68,16 @@ func TestNamedExtras(t *testing.T) {
 			{Code: `import { default as value } from './stars.js'`, Errors: []rule_tester.InvalidTestCaseError{{Message: "default not found in './stars.js'", Line: 1, Column: 10, EndLine: 1, EndColumn: 17}}},
 			{Code: `import { missing } from './types'`, Errors: []rule_tester.InvalidTestCaseError{{Message: "missing not found in './types'", Line: 1, Column: 10, EndLine: 1, EndColumn: 17}}},
 			{Code: `import { outer as local } from './second.js'`, Errors: []rule_tester.InvalidTestCaseError{{Message: "outer not found via second.js -> first.js -> leaf.js", Line: 1, Column: 10, EndLine: 1, EndColumn: 15}}},
+			{Code: `import { outer as first, outer as second, directMissing } from './second.js'`, Errors: []rule_tester.InvalidTestCaseError{
+				{Message: "outer not found via second.js -> first.js -> leaf.js", Line: 1, Column: 10, EndLine: 1, EndColumn: 15},
+				{Message: "outer not found via second.js -> first.js -> leaf.js", Line: 1, Column: 26, EndLine: 1, EndColumn: 31},
+				{Message: "directMissing not found in './second.js'", Line: 1, Column: 43, EndLine: 1, EndColumn: 56},
+			}},
 			{Code: `export { outer as publicName } from './second.js'`, Errors: []rule_tester.InvalidTestCaseError{{Message: "outer not found via second.js -> first.js -> leaf.js", Line: 1, Column: 10, EndLine: 1, EndColumn: 15}}},
+			{Code: `export { outer as firstPublic, outer as secondPublic } from './second.js'`, Errors: []rule_tester.InvalidTestCaseError{
+				{Message: "outer not found via second.js -> first.js -> leaf.js", Line: 1, Column: 10, EndLine: 1, EndColumn: 15},
+				{Message: "outer not found via second.js -> first.js -> leaf.js", Line: 1, Column: 32, EndLine: 1, EndColumn: 37},
+			}},
 			{Code: `import { missing } from './cycle-named-a.js'`, Errors: []rule_tester.InvalidTestCaseError{{Message: "missing not found via cycle-named-a.js -> cycle-named-b.js -> cycle-named-a.js", Line: 1, Column: 10, EndLine: 1, EndColumn: 17}}},
 			{Code: `const { missing: alias = 1 } = require('./leaf.js')`, Options: []any{map[string]any{"commonjs": true}}, Errors: []rule_tester.InvalidTestCaseError{{Message: "missing not found in './leaf.js'", Line: 1, Column: 9, EndLine: 1, EndColumn: 16}}},
 			{Code: `const { missing = 1 } = require('./leaf.js')`, Options: []any{map[string]any{"commonjs": true}}, Errors: []rule_tester.InvalidTestCaseError{{Message: "missing not found in './leaf.js'", Line: 1, Column: 9, EndLine: 1, EndColumn: 16}}},

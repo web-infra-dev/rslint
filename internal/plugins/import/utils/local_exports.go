@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -109,10 +110,10 @@ type localExports struct {
 	// them in order reproduces what re-walking the statements would produce,
 	// including a later statement overwriting an earlier one.
 	Steps []exportStep
-	// Imports lists the file's import declarations that have an import
-	// clause, in source order, each with its resolved target. Resolving a
-	// locally re-exported namespace walks all of them, and the order matters
-	// because that walk builds their export maps along the way.
+	// Imports holds resolved namespace import bindings whose local identifier
+	// is directly re-exported by Steps, for module-local possibility queries.
+	// The full ordered list of clause-bearing imports is resolved lazily via
+	// resolvedImportsFor only when ExportMap evaluates a local re-export.
 	Imports []importedModule
 	// ImplicitDefault represents an `export =` assignment or CommonJS
 	// declaration available to default imports. Interop does not add a
@@ -120,6 +121,11 @@ type localExports struct {
 	// It is not an authored name for enumeration or namespace-member checks.
 	ImplicitDefault bool
 	DefaultDoc      *exportDocSource
+
+	sourceFile      *ast.SourceFile
+	importDecls     []*ast.ImportDeclaration
+	importsOnce     sync.Once
+	resolvedImports []importedModule
 }
 
 type exportStepKind uint8
@@ -188,11 +194,14 @@ func collectLocalExports(sourceProgram *program.Program, sourceFile *ast.SourceF
 		return local
 	}
 
+	var importDecls []*ast.ImportDeclaration
 	for _, syntax := range exportSyntaxFor(sourceFile) {
 		stmt := syntax.statement
 		switch stmt.Kind {
 		case ast.KindImportDeclaration:
-			local.Imports = append(local.Imports, importBinding(sourceProgram, sourceFile, settings, stmt.AsImportDeclaration()))
+			if decl := stmt.AsImportDeclaration(); decl != nil && decl.ImportClause != nil {
+				importDecls = append(importDecls, decl)
+			}
 			continue
 		case ast.KindExportAssignment:
 			assignment := stmt.AsExportAssignment()
@@ -218,6 +227,16 @@ func collectLocalExports(sourceProgram *program.Program, sourceFile *ast.SourceF
 				step.Link = resolveExportLink(sourceProgram, sourceFile, settings, modules.SourceFromSpecifier(stmt.AsExportDeclaration().ModuleSpecifier))
 			}
 			local.Steps = append(local.Steps, step)
+		}
+	}
+
+	if len(importDecls) > 0 && local.hasLocalIdentExport() {
+		local.sourceFile = sourceFile
+		local.importDecls = importDecls
+		for _, decl := range importDecls {
+			if ns := importNamespaceName(decl); ns != "" && local.exportsLocalIdent(ns) {
+				local.Imports = append(local.Imports, importBinding(sourceProgram, sourceFile, settings, decl))
+			}
 		}
 	}
 
@@ -340,22 +359,86 @@ func (local *localExports) appendExportDeclaration(exportDecl *ast.ExportDeclara
 	}
 }
 
-func importBinding(sourceProgram *program.Program, sourceFile *ast.SourceFile, settings *ModuleSettings, importDecl *ast.ImportDeclaration) importedModule {
-	binding := importedModule{}
-	if importDecl == nil || importDecl.ImportClause == nil {
-		return binding
+func (local *localExports) hasLocalIdentExport() bool {
+	for _, step := range local.Steps {
+		switch step.Kind {
+		case exportStepLocalDefault:
+			if step.Local != "" {
+				return true
+			}
+		case exportStepNamed:
+			if !step.FromModule {
+				for _, spec := range step.Specs {
+					if spec.LocalIdent != "" {
+						return true
+					}
+				}
+			}
+		}
 	}
-	binding.Link = resolveExportLink(sourceProgram, sourceFile, settings, modules.SourceFromSpecifier(importDecl.ModuleSpecifier))
+	return false
+}
 
+func (local *localExports) exportsLocalIdent(name string) bool {
+	for _, step := range local.Steps {
+		switch step.Kind {
+		case exportStepLocalDefault:
+			if step.Local == name {
+				return true
+			}
+		case exportStepNamed:
+			if !step.FromModule {
+				for _, spec := range step.Specs {
+					if spec.LocalIdent == name {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// resolvedImportsFor resolves the file's clause-bearing import declarations in
+// source order on first demand. Walking them in order when ExportMap evaluates
+// a local identifier export preserves upstream cyclic partial-map visibility.
+func (local *localExports) resolvedImportsFor(sourceProgram *program.Program, settings *ModuleSettings) []importedModule {
+	if local == nil || len(local.importDecls) == 0 {
+		return nil
+	}
+	local.importsOnce.Do(func() {
+		resolved := make([]importedModule, len(local.importDecls))
+		for i, decl := range local.importDecls {
+			resolved[i] = importBinding(sourceProgram, local.sourceFile, settings, decl)
+		}
+		local.resolvedImports = resolved
+	})
+	return local.resolvedImports
+}
+
+func importNamespaceName(importDecl *ast.ImportDeclaration) string {
+	if importDecl == nil || importDecl.ImportClause == nil {
+		return ""
+	}
 	importClause := importDecl.ImportClause.AsImportClause()
 	if importClause == nil || importClause.NamedBindings == nil || importClause.NamedBindings.Kind != ast.KindNamespaceImport {
-		return binding
+		return ""
 	}
 	namespaceImport := importClause.NamedBindings.AsNamespaceImport()
 	if namespaceImport != nil && namespaceImport.Name() != nil {
-		binding.NamespaceName = namespaceImport.Name().Text()
+		return namespaceImport.Name().Text()
 	}
-	return binding
+	return ""
+}
+
+func importBinding(sourceProgram *program.Program, sourceFile *ast.SourceFile, settings *ModuleSettings, importDecl *ast.ImportDeclaration) importedModule {
+	if importDecl == nil || importDecl.ImportClause == nil {
+		return importedModule{}
+	}
+	return importedModule{
+		Link:          resolveExportLink(sourceProgram, sourceFile, settings, modules.SourceFromSpecifier(importDecl.ModuleSpecifier)),
+		NamespaceName: importNamespaceName(importDecl),
+	}
 }
 
 // resolveExportLink answers what getExportMap would answer for one specifier,

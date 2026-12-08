@@ -3,6 +3,7 @@ package utils_test
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -191,12 +192,12 @@ func exportMapNames(exportMap *import_utils.ExportMap, candidates []string) map[
 // returns a context per entry file. Everything derived from a Program is
 // shared by every context over it, so these see each other's work the way two
 // files of one lint run do.
-func contextsForFiles(t *testing.T, files map[string]string, entries ...string) []rule.RuleContext {
+func contextsForFiles(t testing.TB, files map[string]string, entries ...string) []rule.RuleContext {
 	contexts, _ := contextsForFilesWithCompiler(t, files, entries...)
 	return contexts
 }
 
-func contextsForFilesWithCompiler(t *testing.T, files map[string]string, entries ...string) ([]rule.RuleContext, *compiler.Program) {
+func contextsForFilesWithCompiler(t testing.TB, files map[string]string, entries ...string) ([]rule.RuleContext, *compiler.Program) {
 	t.Helper()
 
 	rootDir := fixtures.GetRootDir()
@@ -223,7 +224,7 @@ func contextsForFilesWithCompiler(t *testing.T, files map[string]string, entries
 	return contexts, program
 }
 
-func firstImportSpecifier(t *testing.T, sourceFile *ast.SourceFile) *ast.Node {
+func firstImportSpecifier(t testing.TB, sourceFile *ast.SourceFile) *ast.Node {
 	t.Helper()
 	for _, stmt := range sourceFile.Statements.Nodes {
 		if stmt == nil || stmt.Kind != ast.KindImportDeclaration {
@@ -406,4 +407,176 @@ func TestIndexReleasesItsProgram(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("the import index outlived its program")
+}
+
+func diamondBarrelFiles(depth int) map[string]string {
+	files := map[string]string{
+		"diamond-entry.ts": `import { leafValue } from "./diamond-0";`,
+		"diamond-leaf.ts":  `export const leafValue = 1;`,
+	}
+	for level := range depth {
+		next := "diamond-leaf"
+		if level+1 < depth {
+			next = fmt.Sprintf("diamond-%d", level+1)
+		}
+		left := fmt.Sprintf("diamond-%d-left", level)
+		right := fmt.Sprintf("diamond-%d-right", level)
+		files[fmt.Sprintf("diamond-%d.ts", level)] = fmt.Sprintf("export * from './%s';\nexport * from './%s';\n", left, right)
+		files[left+".ts"] = fmt.Sprintf("export * from './%s';\n", next)
+		files[right+".ts"] = fmt.Sprintf("export * from './%s';\n", next)
+	}
+	return files
+}
+
+func TestHasExportDiamondBarrels(t *testing.T) {
+	t.Parallel()
+
+	// Depth 24 yields 2^24 paths if failed star branches unmark visited pairs.
+	files := diamondBarrelFiles(24)
+	files["diamond-0.ts"] += "export * from './diamond-cycle-a';\n"
+	files["diamond-cycle-a.ts"] = "export * from './diamond-cycle-b';\n"
+	files["diamond-cycle-b.ts"] = "export * from './diamond-0';\n"
+
+	ctx := contextsForFiles(t, files, "diamond-entry.ts")[0]
+	source := modules.SourceFromSpecifier(firstImportSpecifier(t, ctx.SourceFile))
+
+	if found, ok := import_utils.HasExport(ctx, source, "leafValue"); !ok || !found {
+		t.Fatalf("HasExport(leafValue) = (%v, %v), want (true, true)", found, ok)
+	}
+	if found, ok := import_utils.HasExport(ctx, source, "absent"); !ok || found {
+		t.Fatalf("HasExport(absent) = (%v, %v), want (false, true)", found, ok)
+	}
+	if found, ok := import_utils.HasDefaultExport(ctx, source); !ok || found {
+		t.Fatalf("HasDefaultExport = (%v, %v), want (false, true)", found, ok)
+	}
+}
+
+func BenchmarkHasExportDiamondBarrels(b *testing.B) {
+	ctx := contextsForFiles(b, diamondBarrelFiles(20), "diamond-entry.ts")[0]
+	source := modules.SourceFromSpecifier(firstImportSpecifier(b, ctx.SourceFile))
+
+	b.Run("Absent", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if found, ok := import_utils.HasExport(ctx, source, "absent"); !ok || found {
+				b.Fatalf("HasExport(absent) = (%v, %v)", found, ok)
+			}
+		}
+	})
+	b.Run("Present", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if found, ok := import_utils.HasExport(ctx, source, "leafValue"); !ok || !found {
+				b.Fatalf("HasExport(leafValue) = (%v, %v)", found, ok)
+			}
+		}
+	})
+}
+
+func TestLocalExportsLazyImportsConcurrencyAndParity(t *testing.T) {
+	t.Parallel()
+
+	files := map[string]string{
+		"lazy-entry.ts": `import * as mod from "./lazy-barrel";`,
+		"lazy-barrel.ts": `
+import { earlyValue } from "./lazy-early";
+import * as ns from "./lazy-leaf";
+const localConst = earlyValue;
+export { localConst as plain, ns as forwarded };
+export default ns;
+export const afterReexport = 2;
+`,
+		"lazy-early.ts": `export * from "./lazy-barrel"; export const earlyValue = 1;`,
+		"lazy-leaf.ts":  `export const member = 42;`,
+	}
+	ctx := contextsForFiles(t, files, "lazy-entry.ts")[0]
+	source := modules.SourceFromSpecifier(firstImportSpecifier(t, ctx.SourceFile))
+
+	var group sync.WaitGroup
+	for range 8 {
+		group.Go(func() {
+			if names := import_utils.GetLocalExportNames(ctx, source); !slices.Equal(names, []string{"plain", "forwarded", "default", "afterReexport"}) {
+				t.Errorf("GetLocalExportNames = %v", names)
+			}
+			if found, _ := import_utils.FindExport(ctx, source, "plain"); !found {
+				t.Error("FindExport(plain) = false, want true")
+			}
+			if !import_utils.MayHaveNamespaceExport(ctx, source, "forwarded") || !import_utils.MayHaveNamespaceExport(ctx, source, "default") {
+				t.Error("MayHaveNamespaceExport lost locally re-exported namespace")
+			}
+			if import_utils.MayHaveNamespaceExport(ctx, source, "plain") {
+				t.Error("MayHaveNamespaceExport failed to exclude non-namespace local export")
+			}
+			exports, ok := import_utils.GetExportMap(ctx, source)
+			if !ok {
+				t.Error("GetExportMap returned false")
+				return
+			}
+			if forwarded := exports.Get("forwarded"); forwarded == nil || forwarded.Namespace == nil || !forwarded.Namespace.Has("member") {
+				t.Error("forwarded export lost namespace metadata")
+			}
+			if def := exports.Get("default"); def == nil || def.Namespace == nil || !def.Namespace.Has("member") {
+				t.Error("default export lost namespace metadata")
+			}
+		})
+	}
+	group.Wait()
+}
+
+func TestResolveExportLookupMatchesFindExport(t *testing.T) {
+	t.Parallel()
+
+	rootDir := fixtures.GetRootDir()
+	files := map[string]string{
+		"batch-entry.ts": `
+import { present } from "./batch-barrel";
+import data from "./batch-barrel" with { type: "json" };
+import cjs from "./common";
+import missing from "./does-not-exist";
+`,
+		"batch-barrel.ts": `
+export const present = 1;
+export { missingOne as brokenA, missingTwo as brokenB } from "./batch-mid";
+export * from "./batch-star";
+`,
+		"batch-mid.ts":  `export { absent as missingOne, absent as missingTwo } from "./batch-leaf";`,
+		"batch-leaf.ts": `export const leafOnly = 1;`,
+		"batch-star.ts": `export const fromStar = 2;`,
+	}
+	ctx := contextsForFiles(t, files, "batch-entry.ts")[0]
+	var specifiers []*ast.Node
+	for _, stmt := range ctx.SourceFile.Statements.Nodes {
+		if stmt != nil && stmt.Kind == ast.KindImportDeclaration {
+			specifiers = append(specifiers, stmt.AsImportDeclaration().ModuleSpecifier)
+		}
+	}
+	if len(specifiers) != 4 {
+		t.Fatalf("expected 4 imports, got %d", len(specifiers))
+	}
+
+	names := []string{"present", "fromStar", "brokenA", "brokenB", "directMissing", "default"}
+	for _, spec := range specifiers {
+		source := modules.SourceFromSpecifier(spec)
+		lookup := import_utils.ResolveExportLookup(ctx, source)
+		for _, name := range names {
+			gotFound, gotPath := lookup.Find(name)
+			wantFound, wantPath := import_utils.FindExport(ctx, source, name)
+			if gotFound != wantFound || (gotPath == nil) != (wantPath == nil) || !slices.Equal(gotPath, wantPath) {
+				t.Fatalf("spec %s name %q: lookup.Find = (%v, %v), FindExport = (%v, %v)", spec.Text(), name, gotFound, gotPath, wantFound, wantPath)
+			}
+		}
+	}
+	// Ensure multi-hop failure paths are preserved independently across queries.
+	barrelLookup := import_utils.ResolveExportLookup(ctx, modules.SourceFromSpecifier(specifiers[0]))
+	wantChain := []string{
+		tspath.ResolvePath(rootDir.Dir, "batch-barrel.ts"),
+		tspath.ResolvePath(rootDir.Dir, "batch-mid.ts"),
+		tspath.ResolvePath(rootDir.Dir, "batch-leaf.ts"),
+	}
+	for _, broken := range []string{"brokenA", "brokenB"} {
+		found, path := barrelLookup.Find(broken)
+		if found || !slices.Equal(path, wantChain) {
+			t.Fatalf("barrelLookup.Find(%q) = (%v, %v), want (false, %v)", broken, found, path, wantChain)
+		}
+	}
 }

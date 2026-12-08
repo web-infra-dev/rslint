@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/module"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -31,34 +32,109 @@ type packageJSON struct {
 	exportsKeys         map[string]bool
 }
 
+type packageJSONCacheKey struct{}
+
+type packageJSONCache struct {
+	entries sync.Map // packageJSONKey -> *packageJSON
+}
+
+func packageJSONCacheFor(p *program.Program) *packageJSONCache {
+	if !p.IsValid() {
+		return nil
+	}
+	return program.Cached(p, packageJSONCacheKey{}, func() *packageJSONCache {
+		return &packageJSONCache{}
+	})
+}
+
+func encodeConditionsKey(conditions []string) string {
+	if conditions == nil {
+		return "null"
+	}
+	if len(conditions) == 0 {
+		return "[]"
+	}
+	totalLen := 2 + len(conditions) - 1
+	for _, cond := range conditions {
+		totalLen += len(cond) + 2
+		for i := range len(cond) {
+			b := cond[i]
+			if b < 0x20 || b >= 0x7f || b == '"' || b == '\\' || b == '<' || b == '>' || b == '&' {
+				encoded, _ := json.Marshal(conditions) //nolint:errchkjson // A string slice always has a JSON encoding.
+				return string(encoded)
+			}
+		}
+	}
+	var buf strings.Builder
+	buf.Grow(totalLen)
+	buf.WriteByte('[')
+	for i, cond := range conditions {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.WriteByte('"')
+		buf.WriteString(cond)
+		buf.WriteByte('"')
+	}
+	buf.WriteByte(']')
+	return buf.String()
+}
+
+func (f *nodeResolutionFS) packageJSONCacheKey(physical string) packageJSONKey {
+	return packageJSONKey{
+		path: physical, conditions: f.conditionsKey,
+		ignoreExports: f.options.IgnoreExports, nodeExports: f.options.NodeExports,
+		mainFields: f.options.MainFields != nil, mainFieldTarget: len(f.options.MainFields) != 0,
+	}
+}
+
+func (f *nodeResolutionFS) hasCachedPackageJSON(physical string) bool {
+	if f.packageCache == nil {
+		return false
+	}
+	_, ok := f.packageCache.entries.Load(f.packageJSONCacheKey(physical))
+	return ok
+}
+
 func (f *nodeResolutionFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	name := path.AsString()
 	physical := f.physical(name)
-	if f.options.NodeMain && f.resolver.mainTarget && strings.HasSuffix(name, "/package.json") {
+	if !strings.HasSuffix(name, "/package.json") {
+		return f.baseReadFile(physical)
+	}
+	if f.options.NodeMain && f.resolver.mainTarget {
 		// Node's LOAD_AS_DIRECTORY tries a main target as a file, then uses
 		// LOAD_INDEX. Nested package metadata does not participate, even when
 		// it is malformed. Hide it from tsgo without reading or caching it.
 		return "{}", f.baseFileExists(physical)
 	}
-	if f.options.NoSelfReference && strings.HasSuffix(name, "/package.json") &&
+	if f.options.NoSelfReference &&
 		tspath.ComparePaths(physical, tspath.CombinePaths(f.base, "package.json"), f.CaseSensitivity()) == 0 {
 		return "{}", f.baseFileExists(physical)
 	}
-	text, ok := f.baseReadFile(physical)
-	if !ok || !strings.HasSuffix(name, "/package.json") {
-		return text, ok
-	}
 	// Keep the exact underlying read path: realpath or case folding could
 	// merge distinct overlay entries. Failed reads remain uncached.
-	conditions, _ := json.Marshal(f.options.Conditions) //nolint:errchkjson // A string slice always has a JSON encoding.
-	key := packageJSONKey{
-		path: physical, conditions: string(conditions),
-		ignoreExports: f.options.IgnoreExports, nodeExports: f.options.NodeExports,
-		mainFields: f.options.MainFields != nil, mainFieldTarget: len(f.options.MainFields) != 0,
+	var pkg *packageJSON
+	if f.packageCache != nil {
+		key := f.packageJSONCacheKey(physical)
+		if cached, ok := f.packageCache.entries.Load(key); ok {
+			pkg, _ = cached.(*packageJSON)
+		} else {
+			text, ok := f.baseReadFile(physical)
+			if !ok {
+				return "", false
+			}
+			built := transformPackageJSON(text, f.options)
+			actual, _ := f.packageCache.entries.LoadOrStore(key, built)
+			pkg, _ = actual.(*packageJSON)
+		}
+	} else {
+		text, ok := f.baseReadFile(physical)
+		if !ok {
+			return "", false
+		}
+		pkg = transformPackageJSON(text, f.options)
 	}
-	pkg := program.Cached(f.resolver.program, key, func() *packageJSON {
-		return transformPackageJSON(text, f.options)
-	})
 	if pkg.invalid {
 		f.unresolved = true
 		f.failure = Result{Error: "Invalid package.json at " + physical, terminal: true}
