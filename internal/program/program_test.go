@@ -2487,8 +2487,8 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 		if got := counter.calls.Load(); got != 0 {
 			t.Fatalf("NewFromCompiler made %d VFS calls, want 0", got)
 		}
-		if prog.FS() != counter {
-			t.Fatal("expected prog.FS() to return original unwrapped VFS after compiler creation")
+		if prog.ResolutionFS() != prog.FS() {
+			t.Fatal("expected ResolutionFS to equal prog.FS() when source redirects are inactive")
 		}
 		entries := prog.SourceFilePackageNames()
 		if got := counter.calls.Load(); got != 0 {
@@ -2496,6 +2496,80 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 		}
 		if len(entries) != count*2 {
 			t.Fatalf("len(SourceFilePackageNames) = %d, want %d", len(entries), count*2)
+		}
+	})
+
+	t.Run("directly constructed compiler.NewProgram stays immutable when empty dir added before first query", func(t *testing.T) {
+		dir := t.TempDir()
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = realDir
+		}
+		write := func(rel, content string) string {
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return full
+		}
+		write("node_modules/lib/safe/index.d.ts", "interface SafeTask extends Promise<void> {}\ndeclare function runSafe(): SafeTask;\n")
+		write("node_modules/one/zeta/package.json", `{"name":"@types/zeta","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`)
+		write("node_modules/two/alfa/package.json", `{"name":"@types/alfa","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`)
+		mainPath := write("main.ts", "export const fn = runSafe;\n")
+
+		normDir := tspath.NormalizePath(dir)
+		counter := &countingProgramVFS{FS: osvfs.FS()}
+		buildDirect := func() *lintprogram.Program {
+			plainHost := compiler.NewCompilerHost(normDir, counter, bundled.LibPath(), nil, nil, nil)
+			cfg := tsoptions.NewParsedCommandLine(
+				&core.CompilerOptions{
+					NoLib:            core.TSTrue,
+					Module:           core.ModuleKindESNext,
+					ModuleResolution: core.ModuleResolutionKindBundler,
+					TypeRoots: []string{
+						tspath.ResolvePath(normDir, "node_modules/one"),
+						tspath.ResolvePath(normDir, "node_modules/two"),
+					},
+					Types: []string{"*"},
+				},
+				[]string{tspath.NormalizePath(mainPath)},
+				nil,
+				tspath.ComparePathsOptions{
+					UseCaseSensitiveFileNames: counter.UseCaseSensitiveFileNames(),
+					CurrentDirectory:          normDir,
+				},
+			)
+			raw := compiler.NewProgram(compiler.ProgramOptions{
+				Config:         cfg,
+				SingleThreaded: core.TSTrue,
+				Host:           plainHost,
+			})
+			raw.BindSourceFiles()
+			return lintprogram.NewFromCompiler(raw)
+		}
+
+		prog1 := buildDirect()
+		prog2 := buildDirect()
+
+		first := prog1.SourceFilePackageNames()
+		if len(first) != 1 || !strings.HasPrefix(first[0].Name, "@types/zeta/") {
+			t.Fatalf("first direct Program SourceFilePackageNames = %+v, want @types/zeta/*", first)
+		}
+
+		// Create empty node_modules/one/alfa after both Programs and adapters exist.
+		if err := os.MkdirAll(filepath.Join(dir, "node_modules", "one", "alfa"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		counter.calls.Store(0)
+		second := prog2.SourceFilePackageNames()
+		if got := counter.calls.Load(); got != 0 {
+			t.Fatalf("direct Program SourceFilePackageNames made %d VFS calls, want 0", got)
+		}
+		if len(second) != 1 || !strings.HasPrefix(second[0].Name, "@types/zeta/") {
+			t.Fatalf("second direct Program SourceFilePackageNames = %+v, want @types/zeta/*", second)
 		}
 	})
 }
@@ -2786,6 +2860,33 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("libReplacement triple-slash reference to later wildcard package preserves alphabetical Map insertion order", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			Lib:              []string{"lib.es2015.d.ts", "lib.dom.d.ts"},
+			LibReplacement:   core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{"./node_modules/@types"},
+			Types:            []string{"*"},
+			SkipLibCheck:     core.TSTrue,
+		}, "main.ts", map[string]string{
+			"node_modules/@typescript/lib-dom/package.json": `{"name":"@typescript/lib-dom","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@typescript/lib-dom/index.d.ts":   "/// <reference types=\"zeta\" />\ndeclare const DOM_REPLACED: number;\n",
+			"node_modules/@types/alpha/package.json":        `{"name":"@types/alpha","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@types/alpha/index.d.ts":          "declare const ALPHA: number;\n",
+			"node_modules/@types/beta/package.json":         `{"name":"@types/beta","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@types/beta/index.d.ts":           "declare const BETA: number;\n",
+			"node_modules/@types/zeta/package.json":         `{"name":"@types/zeta","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@types/zeta/index.d.ts":           "declare const ZETA: number;\n",
+			"main.ts":                                       "export const out = ALPHA + BETA + ZETA;\n",
+		})
+		got := packageNames(prog)
+		want := []string{"@types/alpha/index.d.ts", "@types/beta/index.d.ts", "@types/zeta/index.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("same (name, version, byteLen) with different UTF-16 lengths falls back to trace re-slicing", func(t *testing.T) {
 		_, prog := buildProgram(t, &core.CompilerOptions{
 			NoLib:            core.TSTrue,
@@ -2921,6 +3022,139 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
 		}
+	})
+
+	t.Run("UpdateProgram graph rebuild preserves UTF-16 wildcard order and refreshes package snapshot", func(t *testing.T) {
+		t.Run("UTF-16 overload order stays consistent across graph-changing UpdateProgram", func(t *testing.T) {
+			dir := t.TempDir()
+			if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+				dir = realDir
+			}
+			write := func(rel, content string) string {
+				full := filepath.Join(dir, rel)
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return full
+			}
+			write("types/𠀀/index.d.ts", "declare function pick(): { x: number };\n")
+			write("types/Ａ/index.d.ts", "declare function pick(): any;\n")
+			indexDisk := write("src/index.ts", "export {};\nvoid pick().x;\n")
+			otherDisk := write("src/other.ts", "export {};\n")
+
+			normDir := tspath.NormalizePath(dir)
+			host := utils.CreateCompilerHost(normDir, osvfs.FS())
+			raw, err := utils.CreateProgramFromOptions(
+				true,
+				&core.CompilerOptions{
+					NoLib:            core.TSTrue,
+					Module:           core.ModuleKindESNext,
+					ModuleResolution: core.ModuleResolutionKindBundler,
+					TypeRoots:        []string{tspath.ResolvePath(normDir, "types")},
+					Types:            []string{"*"},
+				},
+				[]string{tspath.NormalizePath(indexDisk), tspath.NormalizePath(otherDisk)},
+				host,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstIdxOf := func(p *compiler.Program, suffix string) int {
+				for i, sf := range p.SourceFiles() {
+					if strings.HasSuffix(sf.FileName(), suffix) {
+						return i
+					}
+				}
+				return -1
+			}
+			if a, b := firstIdxOf(raw, "/types/𠀀/index.d.ts"), firstIdxOf(raw, "/types/Ａ/index.d.ts"); a < 0 || b < 0 || a >= b {
+				t.Fatalf("initial SourceFiles order: 𠀀=%d, Ａ=%d, want 𠀀 < Ａ", a, b)
+			}
+
+			if err := os.WriteFile(indexDisk, []byte("import './other';\nexport {};\nvoid pick().x;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			indexPath := tspath.ToPath(tspath.NormalizePath(indexDisk), normDir, osvfs.FS().UseCaseSensitiveFileNames())
+			updated, _, reused := raw.UpdateProgram(indexPath, raw.Host(), nil)
+			if updated == nil || reused {
+				t.Fatalf("UpdateProgram returned updated=%v reused=%v, want non-nil full rebuild", updated != nil, reused)
+			}
+			updated.BindSourceFiles()
+			if a, b := firstIdxOf(updated, "/types/𠀀/index.d.ts"), firstIdxOf(updated, "/types/Ａ/index.d.ts"); a < 0 || b < 0 || a >= b {
+				t.Fatalf("rebuilt SourceFiles order: 𠀀=%d, Ａ=%d, want 𠀀 < Ａ", a, b)
+			}
+		})
+
+		t.Run("graph-changing UpdateProgram picks up new typeRoot directory while preserving old program", func(t *testing.T) {
+			dir := t.TempDir()
+			if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+				dir = realDir
+			}
+			write := func(rel, content string) string {
+				full := filepath.Join(dir, rel)
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return full
+			}
+			write("node_modules/lib/safe/index.d.ts", "interface SafeTask extends Promise<void> {}\ndeclare function runSafe(): SafeTask;\n")
+			write("node_modules/one/zeta/package.json", `{"name":"@types/zeta","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`)
+			write("node_modules/two/alfa/package.json", `{"name":"@types/alfa","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`)
+			indexDisk := write("src/index.ts", "export const fn = runSafe;\n")
+			otherDisk := write("src/other.ts", "export {};\n")
+
+			normDir := tspath.NormalizePath(dir)
+			host := utils.CreateCompilerHost(normDir, osvfs.FS())
+			raw, err := utils.CreateProgramFromOptions(
+				true,
+				&core.CompilerOptions{
+					NoLib:            core.TSTrue,
+					Module:           core.ModuleKindESNext,
+					ModuleResolution: core.ModuleResolutionKindBundler,
+					TypeRoots: []string{
+						tspath.ResolvePath(normDir, "node_modules/one"),
+						tspath.ResolvePath(normDir, "node_modules/two"),
+					},
+					Types: []string{"*"},
+				},
+				[]string{tspath.NormalizePath(indexDisk), tspath.NormalizePath(otherDisk)},
+				host,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldProg := lintprogram.NewFromCompiler(raw)
+
+			// Add empty node_modules/one/alfa and trigger a graph-changing edit.
+			if err := os.MkdirAll(filepath.Join(dir, "node_modules", "one", "alfa"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(indexDisk, []byte("import './other';\nexport const fn = runSafe;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			indexPath := tspath.ToPath(tspath.NormalizePath(indexDisk), normDir, osvfs.FS().UseCaseSensitiveFileNames())
+			updated, _, reused := raw.UpdateProgram(indexPath, raw.Host(), nil)
+			if updated == nil || reused {
+				t.Fatalf("UpdateProgram returned updated=%v reused=%v, want non-nil full rebuild", updated != nil, reused)
+			}
+			updated.BindSourceFiles()
+			newProg := lintprogram.NewFromCompiler(updated)
+
+			oldNames := packageNames(oldProg)
+			if len(oldNames) != 1 || !strings.HasPrefix(oldNames[0], "@types/zeta/") {
+				t.Fatalf("old program SourceFilePackageNames = %v, want @types/zeta/*", oldNames)
+			}
+			newNames := packageNames(newProg)
+			if len(newNames) != 1 || !strings.HasPrefix(newNames[0], "@types/alfa/") {
+				t.Fatalf("rebuilt program SourceFilePackageNames = %v, want @types/alfa/*", newNames)
+			}
+		})
 	})
 }
 

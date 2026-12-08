@@ -7022,4 +7022,64 @@ func TestBuildProjectsWildcardTypeRootsDoNotRepeatDiscovery(t *testing.T) {
 			t.Fatalf("shadowed manifest FileExists checks after SourceFilePackageNames = %d, want %d", afterChecks, count)
 		}
 	})
+
+	t.Run("Go-only project load with typings field does not repeat manifest reads", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		const count = 16
+		files := map[string]string{
+			"tsconfig.json": `{
+				"compilerOptions": {
+					"noLib": true,
+					"module": "esnext",
+					"moduleResolution": "bundler",
+					"typeRoots": ["./node_modules/@types"],
+					"types": ["*"]
+				},
+				"files": ["./main.ts"]
+			}`,
+			"main.ts": "export const x = P_0000;\n",
+		}
+		for i := range count {
+			name := fmt.Sprintf("p%04d", i)
+			files["node_modules/@types/"+name+"/package.json"] = fmt.Sprintf(`{"name":"@types/%s","version":"1.0.0","typings":"index.d.ts"}`, name)
+			files["node_modules/@types/"+name+"/index.d.ts"] = fmt.Sprintf("declare const P_%04d: number;\n", i)
+		}
+		writeProgramTestFiles(t, dir, files)
+
+		fileCounter := &secondListingMutatingFS{FS: bundled.WrapFS(osvfs.FS())}
+		mainFile := tspath.ResolvePath(dir, "main.ts")
+		decl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"tsconfig.json"},
+			BaseDirectory: dir,
+		}
+		lintTarget := testLintTarget(fileCounter, dir, mainFile)
+		session := NewSession(fileCounter)
+		projectSet, err := session.BuildProjects(ProjectBuildRequest{
+			Configs:        map[string]rslintconfig.RslintConfig{dir: projectConfig("./tsconfig.json")},
+			Targets:        target.Plan{Files: []target.File{lintTarget}},
+			Policies:       map[target.File]rslintconfig.ProjectPolicy{lintTarget: {ExplicitProject: decl}},
+			Scope:          ActiveOwners,
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects: %v", err)
+		}
+		beforeChecks := 0
+		for i := range count {
+			manifest := tspath.ResolvePath(dir, fmt.Sprintf("node_modules/@types/p%04d/package.json", i))
+			beforeChecks += fileCounter.fileChecks[manifest]
+		}
+		entries := projectSet.Programs()[0].SourceFilePackageNames()
+		if len(entries) != count {
+			t.Fatalf("len(SourceFilePackageNames) = %d, want %d", len(entries), count)
+		}
+		afterChecks := 0
+		for i := range count {
+			manifest := tspath.ResolvePath(dir, fmt.Sprintf("node_modules/@types/p%04d/package.json", i))
+			afterChecks += fileCounter.fileChecks[manifest]
+		}
+		if afterChecks != beforeChecks {
+			t.Fatalf("SourceFilePackageNames added %d extra manifest FileExists checks, want 0", afterChecks-beforeChecks)
+		}
+	})
 }

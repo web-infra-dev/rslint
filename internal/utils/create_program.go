@@ -164,11 +164,10 @@ func createProgramFromParsedConfigLenient(
 	useSourceOfProjectReference bool,
 	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
 ) (*compiler.Program, error) {
-	wrappedHost, freezeWildcard := wrapWildcardTypeRootsHost(config, host)
 	opts := compiler.ProgramOptions{
 		Config:                      config,
 		SingleThreaded:              core.TSTrue,
-		Host:                        wrappedHost,
+		Host:                        wrapWildcardTypeRootsHost(config, host),
 		UseSourceOfProjectReference: useSourceOfProjectReference,
 		CreateCheckerPool:           createCheckerPool,
 	}
@@ -176,9 +175,6 @@ func createProgramFromParsedConfigLenient(
 		opts.SingleThreaded = core.TSFalse
 	}
 	program := compiler.NewProgram(opts)
-	if freezeWildcard != nil {
-		freezeWildcard()
-	}
 	if program == nil {
 		return nil, errors.New("couldn't create program")
 	}
@@ -188,20 +184,16 @@ func createProgramFromParsedConfigLenient(
 }
 
 func createProgramFromConfig(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, useSourceOfProjectReference bool) (*compiler.Program, error) {
-	wrappedHost, freezeWildcard := wrapWildcardTypeRootsHost(config, host)
 	opts := compiler.ProgramOptions{
 		Config:                      config,
 		SingleThreaded:              core.TSTrue,
-		Host:                        wrappedHost,
+		Host:                        wrapWildcardTypeRootsHost(config, host),
 		UseSourceOfProjectReference: useSourceOfProjectReference,
 	}
 	if !singleThreaded {
 		opts.SingleThreaded = core.TSFalse
 	}
 	program := compiler.NewProgram(opts)
-	if freezeWildcard != nil {
-		freezeWildcard()
-	}
 	if program == nil {
 		return nil, errors.New("couldn't create program")
 	}

@@ -1,6 +1,7 @@
 package program
 
 import (
+	"bytes"
 	"errors"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/diagnostics"
+	"github.com/microsoft/TypeScript/tsc/shim/locale"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
 	"github.com/microsoft/TypeScript/tsc/shim/packagejson"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
@@ -252,60 +254,171 @@ type recoveredPackageID struct {
 
 var errReadOnlySnapshotFS = errors.New("program snapshot fs is read-only")
 
-// utf16TypeRootFS wraps a program host's VFS for
-// module.GetAutomaticTypeDirectiveNames: it sorts and deduplicates typeRoot
-// directory entries in JS UTF-16 code-unit order (matching TypeScript 6.0 and
-// avoiding OverlayVFS map order / osvfs UTF-8 order differences), filters to
-// directories corresponding to resolved automatic type directives, and serves
-// already-cached package.json lookups from the compiler's frozen cache.
-type utf16TypeRootFS struct {
-	vfs.FS
-	currDir       string
-	caseSensitive bool
-	resolvedAuto  map[string]bool
-	cachedPkg     map[tspath.Path]*packagejson.InfoCacheEntry
+var (
+	implicitTypeLibraryPrefix = []byte("   Entry point for implicit type library '")
+	fromFileMarker            = []byte(" from file '")
+)
+
+type explainAutoTypeWriter struct {
+	leadingSpaceFiles map[string]bool
+	libRelNames       map[string]bool
+	libPreemptedAuto  map[string]bool
+	lineToNames       map[string][]string
+	effectiveReason   int
+	seen              map[string]bool
+	firstDiscovery    []string
+	libPreemptedFirst []string
+	secondary         []string
 }
 
-func (f *utf16TypeRootFS) toPath(path string) tspath.Path {
-	return tspath.ToPath(path, f.currDir, f.caseSensitive)
-}
-
-func (f *utf16TypeRootFS) FileExists(path string) bool {
-	if entry, ok := f.cachedPkg[f.toPath(path)]; ok {
-		return entry.Exists() && entry.Contents.Typings.Null
+func isLibOriginatedReason(trimmed []byte, libRelNames map[string]bool) bool {
+	if bytes.HasPrefix(trimmed, []byte("   Library '")) || bytes.HasPrefix(trimmed, []byte("   Default library")) {
+		return true
 	}
-	return f.FS.FileExists(path)
+	if len(libRelNames) == 0 {
+		return false
+	}
+	idx := bytes.Index(trimmed, fromFileMarker)
+	if idx < 0 {
+		return false
+	}
+	rest := trimmed[idx+len(fromFileMarker):]
+	end := bytes.IndexByte(rest, '\'')
+	if end < 0 {
+		return false
+	}
+	return libRelNames[string(rest[:end])]
 }
 
-func (f *utf16TypeRootFS) ReadFile(path string) (string, bool) {
-	if entry, ok := f.cachedPkg[f.toPath(path)]; ok {
-		if entry.Exists() && entry.Contents.Typings.Null {
-			return `{"typings":null}`, true
+func (w *explainAutoTypeWriter) Write(p []byte) (int, error) {
+	trimmed := bytes.TrimSuffix(p, []byte("\n"))
+	if !bytes.HasPrefix(trimmed, []byte("   ")) ||
+		(len(w.leadingSpaceFiles) > 0 && w.leadingSpaceFiles[string(trimmed)]) {
+		w.effectiveReason = 0
+		return len(p), nil
+	}
+	if len(w.libRelNames) > 0 && isLibOriginatedReason(trimmed, w.libRelNames) {
+		return len(p), nil
+	}
+	if bytes.HasPrefix(trimmed, implicitTypeLibraryPrefix) {
+		if names := w.lineToNames[string(trimmed)]; len(names) > 0 {
+			for _, name := range names {
+				if w.seen[name] {
+					continue
+				}
+				w.seen[name] = true
+				if w.effectiveReason == 0 {
+					if w.libPreemptedAuto[name] {
+						w.libPreemptedFirst = append(w.libPreemptedFirst, name)
+					} else {
+						w.firstDiscovery = append(w.firstDiscovery, name)
+					}
+				} else {
+					w.secondary = append(w.secondary, name)
+				}
+			}
 		}
-		return "", false
 	}
-	return f.FS.ReadFile(path)
+	w.effectiveReason++
+	return len(p), nil
 }
 
-func (f *utf16TypeRootFS) GetAccessibleEntries(dir string) vfs.Entries {
-	entries := f.FS.GetAccessibleEntries(dir)
-	if len(entries.Directories) == 0 {
-		return vfs.Entries{}
-	}
-	dirs := make([]string, 0, len(entries.Directories))
-	for _, entry := range entries.Directories {
-		base := tspath.GetBaseFileName(tspath.NormalizePath(entry))
-		if strings.HasPrefix(base, ".") || !f.resolvedAuto[base] {
-			continue
+func collectLibReachableFiles(raw *compiler.Program) map[tspath.Path]bool {
+	var queue []*ast.SourceFile
+	for _, sf := range raw.SourceFiles() {
+		if !raw.IsSourceFileDefaultLibrary(sf.Path()) {
+			// tsgo places all libFiles ahead of regular source files.
+			break
 		}
-		dirs = append(dirs, entry)
+		if len(sf.ReferencedFiles) > 0 || len(sf.TypeReferenceDirectives) > 0 || len(sf.Imports()) > 0 {
+			queue = append(queue, sf)
+		}
 	}
-	if len(dirs) == 0 {
-		return vfs.Entries{}
+	if len(queue) == 0 {
+		return nil
 	}
-	slices.SortFunc(dirs, ecmascript.CompareStrings)
-	dirs = slices.Compact(dirs)
-	return vfs.Entries{Directories: dirs}
+	currDir := raw.Host().GetCurrentDirectory()
+	caseSensitive := raw.Host().FS().UseCaseSensitiveFileNames()
+	toPath := func(fileName string) tspath.Path {
+		return tspath.ToPath(fileName, currDir, caseSensitive)
+	}
+	visited := make(map[tspath.Path]bool, len(queue)*2)
+	enqueue := func(sf *ast.SourceFile) {
+		if sf == nil || visited[sf.Path()] {
+			return
+		}
+		visited[sf.Path()] = true
+		queue = append(queue, sf)
+	}
+	for _, sf := range queue {
+		visited[sf.Path()] = true
+	}
+	for len(queue) > 0 {
+		sf := queue[0]
+		queue = queue[1:]
+		for _, ref := range sf.ReferencedFiles {
+			enqueue(raw.GetSourceFileFromReference(sf, ref))
+		}
+		for _, ref := range sf.TypeReferenceDirectives {
+			if res := raw.GetResolvedTypeReferenceDirectiveFromTypeReferenceDirective(ref, sf); res != nil && res.IsResolved() {
+				enqueue(raw.GetSourceFileByPath(toPath(res.ResolvedFileName)))
+			}
+		}
+		for _, imp := range sf.Imports() {
+			if res := raw.GetResolvedModuleFromModuleSpecifier(sf, imp); res != nil && res.IsResolved() {
+				enqueue(raw.GetSourceFileByPath(toPath(res.ResolvedFileName)))
+			}
+		}
+	}
+	return visited
+}
+
+type wildcardOrderKey struct {
+	bucket   int
+	index    int
+	name     string
+	hasOrder bool
+}
+
+func wildcardKeyForAutoName(
+	name string,
+	res *module.ResolvedTypeReferenceDirective,
+	opts *core.CompilerOptions,
+	typeRootPrefixes []string,
+	currDir string,
+	caseSensitive bool,
+) wildcardOrderKey {
+	starIdx := slices.Index(opts.Types, "*")
+	explicitIdx := slices.Index(opts.Types, name)
+	if explicitIdx >= 0 && explicitIdx < starIdx {
+		return wildcardOrderKey{bucket: 0, index: explicitIdx, name: name, hasOrder: true}
+	}
+	if res != nil {
+		target := res.ResolvedFileName
+		if res.OriginalPath != "" {
+			target = res.OriginalPath
+		}
+		targetPath := string(tspath.ToPath(tspath.NormalizePath(target), currDir, caseSensitive))
+		for i, prefix := range typeRootPrefixes {
+			if strings.HasPrefix(targetPath, prefix) {
+				return wildcardOrderKey{bucket: 1, index: i, name: name, hasOrder: true}
+			}
+		}
+	}
+	if explicitIdx > starIdx {
+		return wildcardOrderKey{bucket: 2, index: explicitIdx, name: name, hasOrder: true}
+	}
+	return wildcardOrderKey{bucket: 3, name: name}
+}
+
+func compareWildcardOrderKey(a, b wildcardOrderKey) int {
+	if a.bucket != b.bucket {
+		return a.bucket - b.bucket
+	}
+	if a.index != b.index {
+		return a.index - b.index
+	}
+	return ecmascript.CompareStrings(a.name, b.name)
 }
 
 func initWildcardTypeNames(raw *compiler.Program, cache *derivedCache) {
@@ -317,18 +430,19 @@ func initWildcardTypeNames(raw *compiler.Program, cache *derivedCache) {
 		return
 	}
 	cache.wildcardTypeNamesOnce.Do(func() {
-		cache.wildcardTypeNames = snapshotWildcardTypeDirectiveNames(raw)
+		cache.wildcardTypeNames = wildcardAutoTypeDirectiveNames(raw)
 	})
 }
 
-// wildcardTypeDirectiveSnapshotHost is implemented by compiler hosts (such as
-// internal/utils's wildcard wrapper) that capture the typeRoots directory
-// listings and `"typings": null` manifests observed during compiler.NewProgram.
-type wildcardTypeDirectiveSnapshotHost interface {
-	WildcardTypeDirectiveSnapshotFS() vfs.FS
-}
-
-func snapshotWildcardTypeDirectiveNames(raw *compiler.Program) []string {
+// wildcardAutoTypeDirectiveNames extracts the exact resolved automatic type
+// directive order recorded inside raw's frozen file-include graph via
+// ExplainFiles, without touching the live filesystem. Because tsgo records
+// include reasons in collectFiles pre-order and appends each newly discovered
+// source file before moving to the next automatic type directive, every file
+// whose first non-lib include reason is an implicit type library entry point
+// appears in ExplainFiles in the exact discovery order used when raw was built
+// (including direct compiler.NewProgram and Program.UpdateProgram builds).
+func wildcardAutoTypeDirectiveNames(raw *compiler.Program) []string {
 	opts := raw.Options()
 	if opts == nil || !opts.UsesWildcardTypes() || raw.Host() == nil || raw.Host().FS() == nil {
 		return nil
@@ -344,59 +458,121 @@ func snapshotWildcardTypeDirectiveNames(raw *compiler.Program) []string {
 	if len(autoRes) == 0 {
 		return nil
 	}
-	resolvedAuto := make(map[string]bool, len(autoRes))
-	for key, res := range autoRes {
-		if key.Mode == core.ResolutionModeNone && res != nil && res.IsResolved() {
-			resolvedAuto[key.Name] = true
+	compareOpts := tspath.ComparePathsOptions{
+		UseCaseSensitiveFileNames: caseSensitive,
+		CurrentDirectory:          currDir,
+	}
+	libReachable := collectLibReachableFiles(raw)
+	var libRelNames map[string]bool
+	var libPreemptedAuto map[string]bool
+	if len(libReachable) > 0 {
+		libRelNames = make(map[string]bool, len(libReachable))
+		for p := range libReachable {
+			if sf := raw.GetSourceFileByPath(p); sf != nil {
+				libRelNames[tspath.GetRelativePathFromDirectory(currDir, sf.FileName(), compareOpts)] = true
+			}
 		}
 	}
-	if len(resolvedAuto) == 0 {
+	lineToNames := make(map[string][]string, len(autoRes))
+	resolvedCount := 0
+	for key, res := range autoRes {
+		if key.Mode != core.ResolutionModeNone || res == nil || !res.IsResolved() {
+			continue
+		}
+		resolvedCount++
+		if len(libReachable) > 0 {
+			resPath := tspath.ToPath(res.ResolvedFileName, currDir, caseSensitive)
+			if libReachable[resPath] {
+				if libPreemptedAuto == nil {
+					libPreemptedAuto = make(map[string]bool)
+				}
+				libPreemptedAuto[key.Name] = true
+			}
+		}
+		var line string
+		if res.PackageId.Name != "" {
+			line = "   Entry point for implicit type library '" + key.Name + "' with packageId '" + res.PackageId.String() + "'"
+		} else {
+			line = "   Entry point for implicit type library '" + key.Name + "'"
+		}
+		lineToNames[line] = append(lineToNames[line], key.Name)
+	}
+	if resolvedCount == 0 {
 		return nil
 	}
-	var host module.ResolutionHost
-	if snapHost, ok := raw.Host().(wildcardTypeDirectiveSnapshotHost); ok {
-		if snapFS := snapHost.WildcardTypeDirectiveSnapshotFS(); snapFS != nil {
-			host = &programSnapshotHost{
-				fs:      snapFS,
-				currDir: currDir,
+	for _, names := range lineToNames {
+		if len(names) > 1 {
+			slices.SortFunc(names, ecmascript.CompareStrings)
+		}
+	}
+	var leadingSpaceFiles map[string]bool
+	for _, sf := range raw.SourceFiles() {
+		if strings.Contains(sf.FileName(), "/   ") {
+			rel := tspath.GetRelativePathFromDirectory(currDir, sf.FileName(), compareOpts)
+			if strings.HasPrefix(rel, "   ") {
+				if leadingSpaceFiles == nil {
+					leadingSpaceFiles = make(map[string]bool)
+				}
+				leadingSpaceFiles[rel] = true
 			}
 		}
 	}
-	if host == nil {
-		// Fallback for callers that construct compiler.NewProgram directly
-		// without internal/utils's wildcard recording wrapper.
-		cachedPkg := make(map[tspath.Path]*packagejson.InfoCacheEntry)
-		raw.PackageJsonCacheEntries(func(key tspath.Path, entry *packagejson.InfoCacheEntry) bool {
-			if entry != nil {
-				cachedPkg[key] = entry
+	writer := explainAutoTypeWriter{
+		leadingSpaceFiles: leadingSpaceFiles,
+		libRelNames:       libRelNames,
+		libPreemptedAuto:  libPreemptedAuto,
+		lineToNames:       lineToNames,
+		seen:              make(map[string]bool, resolvedCount),
+		firstDiscovery:    make([]string, 0, resolvedCount),
+	}
+	raw.ExplainFiles(&writer, locale.Default)
+	result := make([]string, 0, resolvedCount)
+	if len(writer.libPreemptedFirst) == 0 {
+		result = append(result, writer.firstDiscovery...)
+	} else {
+		typeRoots, _ := opts.GetEffectiveTypeRoots(currDir)
+		typeRootPrefixes := make([]string, len(typeRoots))
+		for i, root := range typeRoots {
+			rp := string(tspath.ToPath(tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(root)), currDir, caseSensitive))
+			if !strings.HasSuffix(rp, "/") {
+				rp += "/"
 			}
-			return true
+			typeRootPrefixes[i] = rp
+		}
+		keyFor := func(name string) wildcardOrderKey {
+			return wildcardKeyForAutoName(
+				name,
+				autoRes[module.ModeAwareCacheKey{Name: name, Mode: core.ResolutionModeNone}],
+				opts,
+				typeRootPrefixes,
+				currDir,
+				caseSensitive,
+			)
+		}
+		slices.SortFunc(writer.libPreemptedFirst, func(a, b string) int {
+			return compareWildcardOrderKey(keyFor(a), keyFor(b))
 		})
-		host = &programSnapshotHost{
-			fs: &utf16TypeRootFS{
-				FS:            raw.Host().FS(),
-				currDir:       currDir,
-				caseSensitive: caseSensitive,
-				resolvedAuto:  resolvedAuto,
-				cachedPkg:     cachedPkg,
-			},
-			currDir: currDir,
+		i, j := 0, 0
+		for i < len(writer.firstDiscovery) && j < len(writer.libPreemptedFirst) {
+			kA := keyFor(writer.firstDiscovery[i])
+			kB := keyFor(writer.libPreemptedFirst[j])
+			if kA.hasOrder && compareWildcardOrderKey(kB, kA) < 0 {
+				result = append(result, writer.libPreemptedFirst[j])
+				j++
+			} else {
+				result = append(result, writer.firstDiscovery[i])
+				i++
+			}
 		}
+		result = append(result, writer.firstDiscovery[i:]...)
+		result = append(result, writer.libPreemptedFirst[j:]...)
 	}
-	discovered := module.GetAutomaticTypeDirectiveNames(opts, host)
-	result := make([]string, 0, len(resolvedAuto))
-	seen := make(map[string]bool, len(resolvedAuto))
-	for _, name := range discovered {
-		if resolvedAuto[name] && !seen[name] {
-			seen[name] = true
-			result = append(result, name)
-		}
-	}
-	if len(result) < len(resolvedAuto) {
-		missing := make([]string, 0, len(resolvedAuto)-len(result))
-		for name := range resolvedAuto {
-			if !seen[name] {
-				missing = append(missing, name)
+	result = append(result, writer.secondary...)
+	if len(result) < resolvedCount {
+		missing := make([]string, 0, resolvedCount-len(result))
+		for key, res := range autoRes {
+			if key.Mode == core.ResolutionModeNone && res != nil && res.IsResolved() && !writer.seen[key.Name] {
+				missing = append(missing, key.Name)
 			}
 		}
 		slices.SortFunc(missing, ecmascript.CompareStrings)
@@ -1612,7 +1788,7 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 					initWildcardTypeNames(raw, b.cache)
 					autoNames = b.cache.wildcardTypeNames
 				} else {
-					autoNames = snapshotWildcardTypeDirectiveNames(raw)
+					autoNames = wildcardAutoTypeDirectiveNames(raw)
 				}
 			} else {
 				autoNames = raw.Options().Types
