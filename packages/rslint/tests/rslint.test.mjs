@@ -8,6 +8,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  stat,
   cp,
   symlink,
 } from 'node:fs/promises';
@@ -2202,9 +2203,9 @@ module.exports = config;`
 
   test('multi-edit fix: merged message.fix applied equals Go output', async () => {
     // no-extra-bind emits TWO fix edits (drop `.bind` + the `(this)` arg);
-    // mergeFixes collapses them into one span. Applying that JS-merged fix to
-    // the source must equal Go's in-band output — exercises both the multi-edit
-    // merge branch and JS↔Go fix agreement.
+    // Go merges them into one span on projection. Applying that merged fix to
+    // the source must equal Go's in-band output — exercises both multi-edit
+    // projection and JS↔Go fix agreement.
     const code = 'const f = (function () { return 1; }).bind(this);';
     const options = {
       cwd: fixturesDir,
@@ -2234,6 +2235,529 @@ module.exports = config;`
       expect(fixed.messages).toEqual([]);
     } finally {
       await Promise.all([inspector.close(), fixer.close()]);
+    }
+  });
+
+  test('lintFiles multi-edit fix on a UTF-16LE BOM file merges without UTF-8 corruption', async () => {
+    const source =
+      'const f = ((function () { return 1; }).bind /* café 😀 */)(this);\n';
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'rslint-utf16le-multi-'));
+    try {
+      await writeFile(
+        path.join(tmp, 'utf16.js'),
+        Buffer.from(`\uFEFF${source}`, 'utf16le'),
+      );
+      const rslint = new Rslint({
+        cwd: tmp,
+        overrideConfigFile: true,
+        overrideConfig: [{ rules: { 'no-extra-bind': 'error' } }],
+      });
+      try {
+        const [result] = await rslint.lintFiles('utf16.js');
+        expect(result.messages).toHaveLength(1);
+        const fix = result.messages[0].fix;
+        expect(fix).toBeDefined();
+        expect(fix.text).toBe(' /* café 😀 */)');
+        const applied =
+          source.slice(0, fix.range[0]) + fix.text + source.slice(fix.range[1]);
+        expect(applied).toBe(
+          'const f = ((function () { return 1; }) /* café 😀 */);\n',
+        );
+      } finally {
+        await rslint.close();
+      }
+    } finally {
+      await cleanupTempDir(tmp);
+    }
+  });
+
+  test('lintFiles merges multi-edit fixes from the Go-linted virtual buffer across symlinks', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'rslint-symlink-gap-'));
+    try {
+      const realPath = path.join(tmp, 'real.ts');
+      const aliasPath = path.join(tmp, 'alias.ts');
+      await writeFile(
+        path.join(tmp, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: { target: 'ES2022', strict: false },
+          files: ['real.ts'],
+        }),
+      );
+      await writeFile(realPath, 'export const placeholder = 1;\n');
+      try {
+        await symlink(realPath, aliasPath, 'file');
+      } catch {
+        return;
+      }
+
+      const overrideConfig = [
+        {
+          files: ['**/*.ts'],
+          languageOptions: { parserOptions: { project: ['./tsconfig.json'] } },
+          rules: {
+            '@typescript-eslint/no-floating-promises': 'error',
+            'prefer-arrow-callback': 'error',
+          },
+        },
+      ];
+
+      // Dual overlay: tsconfig compiles `real.ts` (containing U+FFFD), while
+      // `alias.ts` carries a distinct virtual buffer ("Z"). Applying the
+      // diagnostic reported under `alias.ts` must merge from `real.ts`, never "Z".
+      const realReplacementCode =
+        '[undefined].map(function (value = "\uFFFD") { return value.charCodeAt(0); })[0];\n';
+      const aliasDifferentCode =
+        '[undefined].map(function (value = "Z") { return value.charCodeAt(0); })[0];\n';
+      const dualRslint = new Rslint({
+        cwd: tmp,
+        overrideConfigFile: true,
+        overrideConfig,
+        virtualFiles: {
+          'real.ts': realReplacementCode,
+          'alias.ts': aliasDifferentCode,
+        },
+      });
+      try {
+        const [result] = await dualRslint.lintFiles('alias.ts');
+        const msg = result.messages.find(
+          (m) => m.ruleId === 'prefer-arrow-callback',
+        );
+        expect(msg?.fix).toBeDefined();
+        const applied =
+          realReplacementCode.slice(0, msg.fix.range[0]) +
+          msg.fix.text +
+          realReplacementCode.slice(msg.fix.range[1]);
+        expect(applied).toBe(
+          '[undefined].map((value = "\uFFFD") => { return value.charCodeAt(0); })[0];\n',
+        );
+        expect(applied.charCodeAt(applied.indexOf('"') + 1)).toBe(0xfffd);
+      } finally {
+        await dualRslint.close();
+      }
+
+      // `lintText` on symlink `alias.ts` must override an underlay entry in
+      // `virtualFiles['real.ts']` even when tsconfig compiles `real.ts`.
+      const lintTextCode =
+        '[undefined].map(function (v = "A") { return v; })[0];\n';
+      const underlayCode =
+        '[undefined].map(function (v = "Z") { return v; })[0];\n';
+      const textRslint = new Rslint({
+        cwd: tmp,
+        overrideConfigFile: true,
+        overrideConfig,
+        virtualFiles: {
+          'real.ts': underlayCode,
+        },
+      });
+      try {
+        const [result] = await textRslint.lintText(lintTextCode, {
+          filePath: 'alias.ts',
+        });
+        const msg = result.messages.find(
+          (m) => m.ruleId === 'prefer-arrow-callback',
+        );
+        expect(msg?.fix).toBeDefined();
+        const applied =
+          lintTextCode.slice(0, msg.fix.range[0]) +
+          msg.fix.text +
+          lintTextCode.slice(msg.fix.range[1]);
+        expect(applied).toBe(
+          '[undefined].map((v = "A") => { return v; })[0];\n',
+        );
+      } finally {
+        await textRslint.close();
+      }
+    } finally {
+      await cleanupTempDir(tmp);
+    }
+  });
+
+  test('lintFiles deterministically resolves competing symlink overlays when the target file is omitted', async () => {
+    const tmp = await mkdtemp(
+      path.join(os.tmpdir(), 'rslint-symlink-tiebreak-'),
+    );
+    try {
+      const realPath = path.join(tmp, 'real.ts');
+      const aPath = path.join(tmp, 'a.ts');
+      const zPath = path.join(tmp, 'z.ts');
+      const codeA = '[undefined].map(function (v = "A") { return v; })[0];\n';
+      const codeZ = '[undefined].map(function (v = "Z") { return v; })[0];\n';
+      await writeFile(realPath, codeA);
+      try {
+        await symlink(realPath, aPath);
+        await symlink(realPath, zPath);
+      } catch {
+        return;
+      }
+
+      const rslint = new Rslint({
+        cwd: tmp,
+        overrideConfigFile: true,
+        overrideConfig: [
+          {
+            files: ['**/*.ts'],
+            rules: { 'prefer-arrow-callback': 'error' },
+          },
+        ],
+        virtualFiles: {
+          [aPath]: codeA,
+          [zPath]: codeZ,
+        },
+      });
+      try {
+        for (let i = 0; i < 16; i++) {
+          const [result] = await rslint.lintFiles('real.ts');
+          const msg = result.messages.find(
+            (m) => m.ruleId === 'prefer-arrow-callback',
+          );
+          expect(msg?.fix).toBeDefined();
+          const applied =
+            codeA.slice(0, msg.fix.range[0]) +
+            msg.fix.text +
+            codeA.slice(msg.fix.range[1]);
+          expect(applied).toBe(
+            '[undefined].map((v = "A") => { return v; })[0];\n',
+          );
+        }
+      } finally {
+        await rslint.close();
+      }
+    } finally {
+      await cleanupTempDir(tmp);
+    }
+  });
+
+  test('lintText overrides a stale sibling symlink virtualFiles entry under a symlinked working directory', async () => {
+    const tmp = await mkdtemp(
+      path.join(os.tmpdir(), 'rslint-symlink-dir-sibling-'),
+    );
+    try {
+      const actualDir = path.join(tmp, 'actual');
+      const workDir = path.join(tmp, 'work');
+      await mkdir(actualDir, { recursive: true });
+      const actualRealPath = path.join(actualDir, 'real.ts');
+      const actualSiblingPath = path.join(actualDir, 'sibling.ts');
+      const callerCode =
+        '[undefined].map(function (v = "A") { return v; })[0];\n';
+      const staleSiblingCode =
+        '[undefined].map(function (v = "S") { return v; })[0];\n';
+
+      await writeFile(actualRealPath, callerCode);
+      await writeFile(
+        path.join(actualDir, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: { target: 'ES2022' },
+          files: ['sibling.ts'],
+        }),
+      );
+      try {
+        await symlink(actualRealPath, actualSiblingPath);
+        await symlink(actualDir, workDir);
+      } catch {
+        return;
+      }
+
+      const overrideConfig = [
+        {
+          files: ['**/*.ts'],
+          plugins: ['@typescript-eslint'],
+          languageOptions: {
+            parserOptions: { project: ['./tsconfig.json'] },
+          },
+          rules: {
+            'prefer-arrow-callback': 'error',
+            '@typescript-eslint/no-floating-promises': 'error',
+          },
+        },
+      ];
+
+      const lintRslint = new Rslint({
+        cwd: workDir,
+        overrideConfigFile: true,
+        overrideConfig,
+        virtualFiles: {
+          [actualSiblingPath]: staleSiblingCode,
+        },
+      });
+      try {
+        for (let i = 0; i < 8; i++) {
+          const [result] = await lintRslint.lintText(callerCode, {
+            filePath: 'real.ts',
+          });
+          const msg = result.messages.find(
+            (m) => m.ruleId === 'prefer-arrow-callback',
+          );
+          expect(msg?.fix).toBeDefined();
+          const applied =
+            callerCode.slice(0, msg.fix.range[0]) +
+            msg.fix.text +
+            callerCode.slice(msg.fix.range[1]);
+          expect(applied).toBe(
+            '[undefined].map((v = "A") => { return v; })[0];\n',
+          );
+        }
+      } finally {
+        await lintRslint.close();
+      }
+
+      const fixRslint = new Rslint({
+        cwd: workDir,
+        fix: true,
+        overrideConfigFile: true,
+        overrideConfig,
+        virtualFiles: {
+          [actualSiblingPath]: staleSiblingCode,
+        },
+      });
+      try {
+        const [result] = await fixRslint.lintText(callerCode, {
+          filePath: 'real.ts',
+        });
+        expect(result.output).toBe(
+          '[undefined].map((v = "A") => { return v; })[0];\n',
+        );
+        expect(result.messages).toHaveLength(0);
+      } finally {
+        await fixRslint.close();
+      }
+    } finally {
+      await cleanupTempDir(tmp);
+    }
+  });
+
+  test('lintText unsaved filename matching a symlinked dependency basename preserves import resolution', async () => {
+    const tmp = await mkdtemp(
+      path.join(os.tmpdir(), 'rslint-unsaved-basename-import-'),
+    );
+    try {
+      const workspacePkgDir = path.join(tmp, 'workspace', 'pkg');
+      const nodeModulesDir = path.join(tmp, 'node_modules');
+      const testPkgLink = path.join(nodeModulesDir, 'test-pkg');
+      await mkdir(workspacePkgDir, { recursive: true });
+      await mkdir(nodeModulesDir, { recursive: true });
+      await writeFile(
+        path.join(tmp, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: {
+            target: 'ES2022',
+            module: 'CommonJS',
+            moduleResolution: 'Node',
+            strict: true,
+          },
+          include: ['**/*.ts'],
+        }),
+      );
+      await writeFile(
+        path.join(workspacePkgDir, 'package.json'),
+        JSON.stringify({ name: 'test-pkg', types: 'index.ts' }),
+      );
+      await writeFile(
+        path.join(tmp, 'workspace', 'shared.ts'),
+        'export declare const v: { flag: number };\n',
+      );
+      await writeFile(
+        path.join(nodeModulesDir, 'shared.ts'),
+        'export declare const v: any;\n',
+      );
+      try {
+        await symlink(workspacePkgDir, testPkgLink);
+      } catch {
+        return;
+      }
+
+      const source = 'import { v } from "test-pkg";\nvoid v.flag;\n';
+      const rslint = new Rslint({
+        cwd: tmp,
+        overrideConfigFile: true,
+        overrideConfig: [
+          {
+            files: ['**/*.ts'],
+            plugins: ['@typescript-eslint'],
+            languageOptions: {
+              parserOptions: { project: ['./tsconfig.json'] },
+            },
+            rules: {
+              '@typescript-eslint/no-unsafe-member-access': 'error',
+            },
+          },
+        ],
+        virtualFiles: {
+          [path.join(testPkgLink, 'index.ts')]:
+            'export { v } from "../shared";\n',
+        },
+      });
+      try {
+        const [unsavedEntry] = await rslint.lintText(source, {
+          filePath: 'entry.ts',
+        });
+        expect(
+          unsavedEntry.messages.some(
+            (m) => m.ruleId === '@typescript-eslint/no-unsafe-member-access',
+          ),
+        ).toBe(true);
+
+        const [unsavedIndex] = await rslint.lintText(source, {
+          filePath: 'index.ts',
+        });
+        expect(
+          unsavedIndex.messages.some(
+            (m) => m.ruleId === '@typescript-eslint/no-unsafe-member-access',
+          ),
+        ).toBe(true);
+
+        await writeFile(path.join(tmp, 'index.ts'), source);
+        const [savedIndex] = await rslint.lintText(source, {
+          filePath: 'index.ts',
+        });
+        expect(
+          savedIndex.messages.some(
+            (m) => m.ruleId === '@typescript-eslint/no-unsafe-member-access',
+          ),
+        ).toBe(true);
+      } finally {
+        await rslint.close();
+      }
+    } finally {
+      await cleanupTempDir(tmp);
+    }
+  });
+
+  test('lintText selects the caller buffer over a case-only virtualFiles spelling on case-insensitive volumes', async () => {
+    const tmp = await mkdtemp(
+      path.join(os.tmpdir(), 'rslint-case-only-overlay-'),
+    );
+    try {
+      const probePath = path.join(tmp, 'probe.txt');
+      await writeFile(probePath, 'ok');
+      const isCaseInsensitive = await readFile(path.join(tmp, 'PROBE.TXT'))
+        .then(() => true)
+        .catch(() => false);
+      if (!isCaseInsensitive) {
+        return;
+      }
+
+      const srcDir = path.join(tmp, 'src');
+      await mkdir(srcDir, { recursive: true });
+      await writeFile(
+        path.join(tmp, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: { strict: true },
+          files: ['src/Index.ts'],
+        }),
+      );
+
+      const overrideConfig = [
+        {
+          files: ['**/*.ts'],
+          plugins: ['@typescript-eslint'],
+          languageOptions: {
+            parserOptions: { project: ['./tsconfig.json'] },
+          },
+          rules: {
+            'no-debugger': 'error',
+            'prefer-arrow-callback': 'error',
+            '@typescript-eslint/no-floating-promises': 'error',
+          },
+        },
+      ];
+
+      for (const saved of [false, true]) {
+        if (saved) {
+          await writeFile(path.join(srcDir, 'index.ts'), 'export {};\n');
+        }
+
+        const rslintDebugger = new Rslint({
+          cwd: tmp,
+          overrideConfigFile: true,
+          overrideConfig,
+          virtualFiles: { 'src/Index.ts': 'void 0;\n' },
+        });
+        try {
+          const [res] = await rslintDebugger.lintText('debugger;\n', {
+            filePath: 'src/index.ts',
+          });
+          expect(res.messages.map((m) => m.ruleId)).toContain('no-debugger');
+        } finally {
+          await rslintDebugger.close();
+        }
+
+        const rslintClean = new Rslint({
+          cwd: tmp,
+          overrideConfigFile: true,
+          overrideConfig,
+          virtualFiles: { 'src/Index.ts': 'debugger;\n' },
+        });
+        try {
+          const [res] = await rslintClean.lintText('void 0;\n', {
+            filePath: 'src/index.ts',
+          });
+          expect(res.messages).toHaveLength(0);
+        } finally {
+          await rslintClean.close();
+        }
+
+        const codeA = '[undefined].map(function (v = "A") { return v; })[0];\n';
+        const codeS = '[undefined].map(function (v = "S") { return v; })[0];\n';
+        const rslintFix = new Rslint({
+          cwd: tmp,
+          fix: true,
+          overrideConfigFile: true,
+          overrideConfig,
+          virtualFiles: { 'src/Index.ts': codeS },
+        });
+        try {
+          const [res] = await rslintFix.lintText(codeA, {
+            filePath: 'src/index.ts',
+          });
+          expect(res.output).toBe(
+            '[undefined].map((v = "A") => { return v; })[0];\n',
+          );
+        } finally {
+          await rslintFix.close();
+        }
+      }
+    } finally {
+      await cleanupTempDir(tmp);
+    }
+  });
+
+  test('lintText input takes precedence over a colliding backslash virtualFiles key', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'rslint-backslash-key-'));
+    try {
+      const code =
+        '[undefined].map(function (v = "A" /* . */) { return v; })[0];\n';
+      const other =
+        '[undefined].map(function (v = "Z" /* \uFFFD */) { return v; })[0];\n';
+      const rslint = new Rslint({
+        cwd: tmp,
+        overrideConfigFile: true,
+        overrideConfig: [{ rules: { 'prefer-arrow-callback': 'error' } }],
+        virtualFiles: {
+          'src\\case.ts': other,
+        },
+      });
+      try {
+        for (let i = 0; i < 6; i++) {
+          const [result] = await rslint.lintText(code, {
+            filePath: 'src/case.ts',
+          });
+          const msg = result.messages.find(
+            (m) => m.ruleId === 'prefer-arrow-callback',
+          );
+          expect(msg?.fix).toBeDefined();
+          const applied =
+            code.slice(0, msg.fix.range[0]) +
+            msg.fix.text +
+            code.slice(msg.fix.range[1]);
+          expect(applied).toBe(
+            '[undefined].map((v = "A" /* . */) => { return v; })[0];\n',
+          );
+        }
+      } finally {
+        await rslint.close();
+      }
+    } finally {
+      await cleanupTempDir(tmp);
     }
   });
 
@@ -4025,6 +4549,146 @@ module.exports = config;`
       expect(r.warningCount).toBe(1);
       expect(r.fixableErrorCount).toBe(1); // array-type is fixable
       expect(r.fixableWarningCount).toBe(0); // no-for-in-array has no fix
+    } finally {
+      await rslint.close();
+    }
+  });
+
+  // On normalization-insensitive filesystems (e.g. macOS), NFC and NFD
+  // spellings name the same on-disk inode. lintText must preserve type-aware
+  // diagnostics regardless of whether the requested filename or containing
+  // directory differs in Unicode normalization from the on-disk entry and
+  // tsconfig.json, including with normal rslint.config.mjs discovery.
+  test('lintText preserves type-aware diagnostics across Unicode-equivalent paths', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'rslint-unicode-path-'));
+    try {
+      const storedName = 'caf\u00e9.ts';
+      const requestedName = 'cafe\u0301.ts';
+      const storedPath = path.join(tmp, storedName);
+      const requestedPath = path.join(tmp, requestedName);
+      const code = 'debugger;\nPromise.resolve(1);\n';
+      await writeFile(storedPath, 'export const placeholder = 1;\n');
+
+      // Only normalization-insensitive filesystems alias NFC and NFD to the
+      // same inode; skip cleanly where the OS treats them as distinct entries.
+      let sameInode = false;
+      try {
+        const [a, b] = await Promise.all([
+          stat(storedPath),
+          stat(requestedPath),
+        ]);
+        sameInode = a.dev === b.dev && a.ino === b.ino;
+      } catch {
+        sameInode = false;
+      }
+      if (!sameInode) {
+        return;
+      }
+
+      // Case 1: Unicode-equivalent filename with discovered rslint.config.mjs.
+      await writeFile(
+        path.join(tmp, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: { strict: true },
+          files: [`./${storedName}`],
+        }),
+      );
+      await writeFile(
+        path.join(tmp, 'rslint.config.mjs'),
+        `export default [
+  {
+    files: ['**/*.ts'],
+    languageOptions: { parserOptions: { project: ['./tsconfig.json'] } },
+    plugins: ['@typescript-eslint'],
+    rules: {
+      'no-debugger': 'error',
+      '@typescript-eslint/no-floating-promises': 'error',
+    },
+  },
+];
+`,
+      );
+
+      const fileLint = new Rslint({ cwd: tmp });
+      try {
+        const [sameSpelling] = await fileLint.lintText(code, {
+          filePath: storedName,
+        });
+        const [equivalentSpelling] = await fileLint.lintText(code, {
+          filePath: requestedName,
+        });
+        expect(sameSpelling.messages.map((m) => m.ruleId).sort()).toEqual([
+          '@typescript-eslint/no-floating-promises',
+          'no-debugger',
+        ]);
+        expect(equivalentSpelling.messages.map((m) => m.ruleId).sort()).toEqual(
+          ['@typescript-eslint/no-floating-promises', 'no-debugger'],
+        );
+      } finally {
+        await fileLint.close();
+      }
+
+      // Case 2: Unicode-equivalent directory name with discovered rslint.config.mjs.
+      const dirRoot = path.join(tmp, 'dir-case');
+      const storedSubdir = 'caf\u00e9';
+      const requestedSubdir = 'cafe\u0301';
+      await mkdir(path.join(dirRoot, storedSubdir), { recursive: true });
+      await writeFile(
+        path.join(dirRoot, storedSubdir, 'index.ts'),
+        'export const placeholder = 1;\n',
+      );
+      await writeFile(
+        path.join(dirRoot, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: { strict: true },
+          files: [`./${storedSubdir}/index.ts`],
+        }),
+      );
+      await writeFile(
+        path.join(dirRoot, 'rslint.config.mjs'),
+        `export default [
+  {
+    files: ['**/*.ts'],
+    languageOptions: { parserOptions: { project: ['./tsconfig.json'] } },
+    plugins: ['@typescript-eslint'],
+    rules: {
+      'no-debugger': 'error',
+      '@typescript-eslint/no-floating-promises': 'error',
+    },
+  },
+];
+`,
+      );
+
+      const dirLint = new Rslint({ cwd: dirRoot });
+      try {
+        const [result] = await dirLint.lintText(code, {
+          filePath: path.join(requestedSubdir, 'index.ts'),
+        });
+        expect(result.messages.map((m) => m.ruleId).sort()).toEqual([
+          '@typescript-eslint/no-floating-promises',
+          'no-debugger',
+        ]);
+      } finally {
+        await dirLint.close();
+      }
+    } finally {
+      await cleanupTempDir(tmp);
+    }
+  });
+
+  test('lintText preserves NUL-prefixed virtual filenames when native realpath rejects them', async () => {
+    const rslint = new Rslint({
+      cwd: fixturesDir,
+      overrideConfigFile: true,
+      overrideConfig: [{ rules: { 'no-debugger': 'error' } }],
+    });
+    try {
+      const [result] = await rslint.lintText('debugger;\n', {
+        filePath: '\0virtual.ts',
+      });
+      expect(result.filePath).toBe(path.resolve(fixturesDir, '\0virtual.ts'));
+      expect(result.messages.map((m) => m.ruleId)).toEqual(['no-debugger']);
     } finally {
       await rslint.close();
     }

@@ -443,3 +443,93 @@ func TestApplyRuleFixes_DuplicateInsertionRegression(t *testing.T) {
 		t.Error("Regression: duplicate insertions were not prevented!")
 	}
 }
+
+func TestNormalizeRuleFixes_ValidationAndStability(t *testing.T) {
+	t.Run("preserves relative order of 13 alternating same-position insertions without mutating input", func(t *testing.T) {
+		input := []rule.RuleFix{
+			newInsertFix(0, "0,"), newInsertFix(2, "1,"),
+			newInsertFix(0, "2,"), newInsertFix(2, "3,"),
+			newInsertFix(0, "4,"), newInsertFix(2, "5,"),
+			newInsertFix(0, "6,"), newInsertFix(2, "7,"),
+			newInsertFix(0, "8,"), newInsertFix(2, "9,"),
+			newInsertFix(0, "10,"), newInsertFix(2, "11,"),
+			newInsertFix(0, "12,"),
+		}
+		origSnapshot := append([]rule.RuleFix(nil), input...)
+
+		normalized, ok := NormalizeRuleFixes(2, input)
+		if !ok {
+			t.Fatal("NormalizeRuleFixes() returned ok=false, want true")
+		}
+		for i := range input {
+			if input[i] != origSnapshot[i] {
+				t.Fatalf("input slice mutated at index %d: got %+v, want %+v", i, input[i], origSnapshot[i])
+			}
+		}
+		if len(normalized) != len(input) {
+			t.Fatalf("len(normalized) = %d, want %d", len(normalized), len(input))
+		}
+
+		result, unapplied, fixed := ApplyRuleFixes("ab", []mockDiagnostic{newMockDiagnostic(input...)})
+		want := "0,2,4,6,8,10,12,ab1,3,5,7,9,11,"
+		if result != want || len(unapplied) != 0 || !fixed {
+			t.Fatalf("ApplyRuleFixes() = (%q, unapplied=%d, fixed=%v), want (%q, 0, true)",
+				result, len(unapplied), fixed, want)
+		}
+	})
+
+	t.Run("rejects past-EOF, undefined, inverted, and intra-overlapping ranges cleanly", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			code  string
+			fixes []rule.RuleFix
+		}{
+			{
+				name:  "single past-EOF replacement",
+				code:  "abc",
+				fixes: []rule.RuleFix{newReplaceFix(1, 10, "X")},
+			},
+			{
+				name:  "multi-edit with second past-EOF",
+				code:  "abc",
+				fixes: []rule.RuleFix{newReplaceFix(1, 2, "A"), newReplaceFix(100, 120, "B")},
+			},
+			{
+				name:  "single UndefinedTextRange",
+				code:  "abc",
+				fixes: []rule.RuleFix{{Range: core.UndefinedTextRange(), Text: "bad"}},
+			},
+			{
+				name: "multi-edit with UndefinedTextRange",
+				code: "abc",
+				fixes: []rule.RuleFix{
+					{Range: core.UndefinedTextRange(), Text: "bad"},
+					newReplaceFix(0, 1, "x"),
+				},
+			},
+			{
+				name:  "intra-diagnostic overlapping edits",
+				code:  "abcdef",
+				fixes: []rule.RuleFix{newReplaceFix(0, 4, "A"), newReplaceFix(2, 5, "B")},
+			},
+			{
+				name:  "below BOM sentinel",
+				code:  "abc",
+				fixes: []rule.RuleFix{newReplaceFix(-2, 0, "")},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if normalized, ok := NormalizeRuleFixes(len(tc.code), tc.fixes); ok || normalized != nil {
+					t.Fatalf("NormalizeRuleFixes() = (%+v, %v), want (nil, false)", normalized, ok)
+				}
+				result, unapplied, fixed := ApplyRuleFixes(tc.code, []mockDiagnostic{newMockDiagnostic(tc.fixes...)})
+				if result != tc.code || len(unapplied) != 1 || fixed {
+					t.Fatalf("ApplyRuleFixes() = (%q, unapplied=%d, fixed=%v), want (%q, 1, false)",
+						result, len(unapplied), fixed, tc.code)
+				}
+			})
+		}
+	})
+}

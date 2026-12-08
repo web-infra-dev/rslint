@@ -2,6 +2,7 @@ import { describe, expect, test } from 'rstack/test';
 
 import { RSLintService } from '../src/service/service.js';
 import { API_REVERSE_CONFIG_LOAD_CAPABILITY } from '../src/service/protocol.js';
+import { normalizeWindowsRootKey, projectFix } from '../src/api/rslint.js';
 import type { IpcAttachment } from '../src/ipc/protocol.js';
 import type {
   InboundRequestHandler,
@@ -27,7 +28,7 @@ class ReverseLintBackend implements RslintServiceInterface {
     if (kind === 'handshake') {
       this.handshakes.push([...(data.capabilities ?? [])]);
       return {
-        version: '5.0.0',
+        version: '6.0.0',
         ok: true,
         capabilities: ['reversePluginLint'],
       };
@@ -208,7 +209,7 @@ class ReverseConfigBackend extends ReverseLintBackend {
     if (kind === 'handshake') {
       this.handshakeCapabilities = [...(data.capabilities ?? [])];
       return {
-        version: '5.0.0',
+        version: '6.0.0',
         ok: true,
         capabilities: [API_REVERSE_CONFIG_LOAD_CAPABILITY],
       };
@@ -365,7 +366,7 @@ describe('RSLintService reverse lint request scoping', () => {
     };
     const service = new RSLintService(backend);
     await expect(service.lint({ files: ['a.ts'] })).rejects.toThrow(
-      /protocol mismatch.*5\.0\.0.*1\.0\.0/,
+      /protocol mismatch.*6\.0\.0.*1\.0\.0/,
     );
     await service.close();
   });
@@ -374,7 +375,7 @@ describe('RSLintService reverse lint request scoping', () => {
     const backend = new ReverseLintBackend();
     backend.sendMessage = async (kind: string, data: any): Promise<any> => {
       if (kind === 'handshake') {
-        return { version: '5.0.0', ok: true, capabilities: [] };
+        return { version: '6.0.0', ok: true, capabilities: [] };
       }
       return ReverseLintBackend.prototype.sendMessage.call(backend, kind, data);
     };
@@ -483,5 +484,37 @@ describe('RSLintService reverse lint request scoping', () => {
     expect(backend.exitRequests).toBe(0);
     expect(captured.timers[0]?.fired).toBe(true);
     expect(captured.timers[0]?.cleared).toBe(true);
+  });
+});
+
+describe('Rslint API fix projection and Windows root key normalization', () => {
+  test('projectFix rejects unmerged multi-edit wire payloads loudly', () => {
+    expect(projectFix(undefined)).toBeUndefined();
+    expect(projectFix([])).toBeUndefined();
+    expect(projectFix([{ startPos: 0, endPos: 3, text: 'bar' }])).toEqual({
+      range: [0, 3],
+      text: 'bar',
+    });
+    expect(() =>
+      projectFix([
+        { startPos: 0, endPos: 1, text: 'a' },
+        { startPos: 2, endPos: 3, text: 'b' },
+      ]),
+    ).toThrow(/protocol error.*at most 1 pre-merged fix/);
+  });
+
+  test('normalizeWindowsRootKey folds drive and UNC server roots only on win32', () => {
+    expect(normalizeWindowsRootKey('C:\\Repo\\Src\\a.ts', true)).toBe(
+      'c:\\Repo\\Src\\a.ts',
+    );
+    expect(normalizeWindowsRootKey('c:\\Repo\\Src\\a.ts', true)).toBe(
+      'c:\\Repo\\Src\\a.ts',
+    );
+    expect(normalizeWindowsRootKey('\\\\SERVER\\Share\\Repo\\a.ts', true)).toBe(
+      '\\\\server\\Share\\Repo\\a.ts',
+    );
+    expect(normalizeWindowsRootKey('C:\\Repo\\Src\\a.ts', false)).toBe(
+      'C:\\Repo\\Src\\a.ts',
+    );
   });
 });

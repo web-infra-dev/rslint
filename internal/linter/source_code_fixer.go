@@ -1,6 +1,7 @@
 package linter
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -10,6 +11,48 @@ import (
 
 type LintMessage interface {
 	Fixes() []rule.RuleFix
+}
+
+// NormalizeRuleFixes validates and stably orders a single diagnostic or
+// suggestion's edits against a BOM-free source of length textLen.
+//
+// Edits are rejected (returning nil, false) when empty, below the BOM sentinel
+// (-1), negative-end (including core.UndefinedTextRange() = [-1, -1]),
+// inverted (pos > end), past EOF (pos > textLen or end > textLen), or
+// overlapping within the same edit list. Caller slices are never mutated.
+func NormalizeRuleFixes(textLen int, fixes []rule.RuleFix) ([]rule.RuleFix, bool) {
+	if len(fixes) == 0 {
+		return nil, false
+	}
+	if len(fixes) == 1 {
+		fix := fixes[0]
+		pos, end := fix.Range.Pos(), fix.Range.End()
+		if pos < -1 || end < 0 || pos > end || pos > textLen || end > textLen {
+			return nil, false
+		}
+		return fixes, true
+	}
+
+	sorted := slices.Clone(fixes)
+	slices.SortStableFunc(sorted, func(a, b rule.RuleFix) int {
+		if posCmp := cmp.Compare(a.Range.Pos(), b.Range.Pos()); posCmp != 0 {
+			return posCmp
+		}
+		return cmp.Compare(a.Range.End(), b.Range.End())
+	})
+
+	lastEnd := -1
+	for i, fix := range sorted {
+		pos, end := fix.Range.Pos(), fix.Range.End()
+		if pos < -1 || end < 0 || pos > end || pos > textLen || end > textLen {
+			return nil, false
+		}
+		if i > 0 && pos < lastEnd {
+			return nil, false
+		}
+		lastEnd = end
+	}
+	return sorted, true
 }
 
 // ApplyRuleFixes applies non-conflicting fixes to a file's original text and
@@ -28,34 +71,32 @@ func ApplyRuleFixes[M LintMessage](code string, diagnostics []M) (string, []M, b
 		text = text[len(utils.BOM):]
 	}
 
+	type normalizedDiagnostic struct {
+		diagnostic M
+		fixes      []rule.RuleFix
+	}
+
 	unapplied := []M{}
-	withFixes := []M{}
+	withFixes := make([]normalizedDiagnostic, 0, len(diagnostics))
 
 	fixed := false
 
 	for _, diagnostic := range diagnostics {
-		if len(diagnostic.Fixes()) > 0 {
-			slices.SortFunc(diagnostic.Fixes(), func(a rule.RuleFix, b rule.RuleFix) int {
-				start := a.Range.Pos() - b.Range.Pos()
-				if start == 0 {
-					return a.Range.End() - b.Range.End()
-				}
-				return start
+		if fixes, ok := NormalizeRuleFixes(len(text), diagnostic.Fixes()); ok {
+			withFixes = append(withFixes, normalizedDiagnostic{
+				diagnostic: diagnostic,
+				fixes:      fixes,
 			})
-			withFixes = append(withFixes, diagnostic)
 		} else {
 			unapplied = append(unapplied, diagnostic)
 		}
 	}
 
-	slices.SortFunc(withFixes, func(a M, b M) int {
-		aFixes, bFixes := a.Fixes(), b.Fixes()
-
-		start := aFixes[0].Range.Pos() - bFixes[0].Range.Pos()
-		if start == 0 {
-			return aFixes[len(aFixes)-1].Range.End() - bFixes[len(bFixes)-1].Range.End()
+	slices.SortStableFunc(withFixes, func(a, b normalizedDiagnostic) int {
+		if start := cmp.Compare(a.fixes[0].Range.Pos(), b.fixes[0].Range.Pos()); start != 0 {
+			return start
 		}
-		return start
+		return cmp.Compare(a.fixes[len(a.fixes)-1].Range.End(), b.fixes[len(b.fixes)-1].Range.End())
 	})
 
 	var builder strings.Builder
@@ -64,8 +105,8 @@ func ApplyRuleFixes[M LintMessage](code string, diagnostics []M) (string, []M, b
 	// the first fix is never mistaken for an overlap.
 	lastFixEnd := -1
 	lastWasInsertion := false
-	for _, diagnostic := range withFixes {
-		fixes := diagnostic.Fixes()
+	for _, entry := range withFixes {
+		fixes := entry.fixes
 		firstFix := fixes[0]
 
 		isCurrentFixInsertion := firstFix.Range.Pos() == firstFix.Range.End()
@@ -83,13 +124,8 @@ func ApplyRuleFixes[M LintMessage](code string, diagnostics []M) (string, []M, b
 			lastFixEnd == firstFix.Range.Pos() &&
 			(isCurrentFixInsertion || lastWasInsertion)
 
-		// An inverted range is not a range this fixer can honor.
-		isInverted := slices.ContainsFunc(fixes, func(fix rule.RuleFix) bool {
-			return fix.Range.Pos() > fix.Range.End()
-		})
-
-		if isOverlapping || isAdjacentConflict || isInverted {
-			unapplied = append(unapplied, diagnostic)
+		if isOverlapping || isAdjacentConflict {
+			unapplied = append(unapplied, entry.diagnostic)
 			continue
 		}
 

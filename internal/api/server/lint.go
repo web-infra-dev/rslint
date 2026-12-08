@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -46,7 +47,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	}
 	currentDirectory = tspath.NormalizePath(currentDirectory)
 
-	// Create filesystem
+	// Create filesystem (shared with CLI and LSP).
 	fs := utils.NewCachedDiskFS()
 	programBaseFS := fs
 	var allowedFiles []string
@@ -89,13 +90,33 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			addAllowedFile(filePath)
 		}
 	}
-	// Apply file contents if provided
-	var fileContents map[string]string
+	// Apply file contents if provided. Resolve collisions in a single pass
+	// without sorting unique overlays or indexing req.Files unless a collision
+	// actually occurs: exact `req.Files` spellings win first, then
+	// already-normalized paths, then lexicographical raw key order.
+	var directFileContents map[string]string
 	if len(req.FileContents) > 0 {
 		if allowedFiles == nil {
 			allowedFiles = make([]string, 0, len(req.FileContents))
 		}
-		fileContents = make(map[string]string, len(req.FileContents))
+		var exactRequestedFiles map[string]struct{}
+		rankForKey := func(rawKey string, normalized string) int {
+			if len(req.Files) > 0 && exactRequestedFiles == nil {
+				exactRequestedFiles = make(map[string]struct{}, len(req.Files))
+				for _, filePath := range req.Files {
+					exactRequestedFiles[filePath] = struct{}{}
+				}
+			}
+			if _, isExactRequest := exactRequestedFiles[rawKey]; isExactRequest {
+				return 0
+			}
+			if rawKey == normalized {
+				return 1
+			}
+			return 2
+		}
+		directFileContents = make(map[string]string, len(req.FileContents))
+		winningRawKey := make(map[string]string, len(req.FileContents))
 		for k, v := range req.FileContents {
 			normalizedPath := resolveRequestPath(k)
 			// Preserve the low-level IPC contract: when Files is omitted,
@@ -105,7 +126,15 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			if req.Files == nil && req.Patterns == nil {
 				addAllowedFile(normalizedPath)
 			}
-			fileContents[normalizedPath] = v
+			if prevKey, exists := winningRawKey[normalizedPath]; exists {
+				newRank := rankForKey(k, normalizedPath)
+				prevRank := rankForKey(prevKey, normalizedPath)
+				if newRank > prevRank || (newRank == prevRank && k >= prevKey) {
+					continue
+				}
+			}
+			directFileContents[normalizedPath] = v
+			winningRawKey[normalizedPath] = k
 		}
 	}
 
@@ -138,9 +167,10 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			configDirectory,
 		)
 	}
-	if len(fileContents) > 0 {
-		addEquivalentFileContentPaths(fileContents, configDirectory, currentDirectory, fs, canonicalPaths)
-		fs = utils.NewOverlayVFS(fs, fileContents)
+	if len(directFileContents) > 0 {
+		discoveryFileContents := maps.Clone(directFileContents)
+		addEquivalentFileContentPaths(discoveryFileContents, configDirectory, currentDirectory, fs, canonicalPaths)
+		fs = utils.NewOverlayVFS(fs, discoveryFileContents)
 	}
 	var inputDirectories, globRoots []string
 	scanDirectories := make(map[string][]string)
@@ -476,30 +506,57 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	// Keep exact request buffers above physical IO projection, including when
 	// callers supply different contents under two spellings of the same file.
 	// Discovery uses its composed view; Program caches see this final view.
-	sourceFS, err := loader.WithFrozenIO(programBaseFS, targetPlan.PathSpaces(), targetPlan.Files)
+	frozenSourceFS, err := loader.WithFrozenIO(programBaseFS, targetPlan.PathSpaces(), targetPlan.Files)
 	if err != nil {
 		return nil, err
 	}
 	if len(canonicalPaths) > 0 {
-		sourceFS = &canonicalPathVFS{FS: sourceFS, canonicalPaths: canonicalPaths}
+		frozenSourceFS = &canonicalPathVFS{FS: frozenSourceFS, canonicalPaths: canonicalPaths}
 	}
-	if len(fileContents) > 0 {
-		sourceFS = utils.NewOverlayVFS(sourceFS, fileContents)
+	var initialOverlay programOverlay
+	var overlayBuilt bool
+	var initialOverlayFS *utils.OverlayVFS
+	sourceFS := frozenSourceFS
+	if len(directFileContents) > 0 {
+		initialOverlay = buildProgramOverlay(
+			directFileContents,
+			targetPlan.Files,
+			programBaseFS,
+			configDirectory,
+			currentDirectory,
+			canonicalPaths,
+			req.Fix,
+		)
+		overlayBuilt = true
+		if len(initialOverlay.files) > 0 {
+			initialOverlayFS, _ = utils.NewOverlayVFS(frozenSourceFS, initialOverlay.files).(*utils.OverlayVFS)
+			if req.Fix {
+				initialOverlay.readTracker = newTrackingOverlayVFS(initialOverlayFS, frozenSourceFS)
+				sourceFS = initialOverlay.readTracker
+			} else {
+				sourceFS = initialOverlayFS
+			}
+		}
 	}
 	programSession := loader.NewSession(sourceFS)
 	// A plain API lint only needs type information when at least one target is
 	// selected. The stable target/config plan is reused while each source
 	// snapshot gets a fresh request-local Program generation.
-	buildBinding := func(session *loader.Session) (loader.LoadResult, error) {
+	buildBindingFor := func(session *loader.Session, buildReq loader.ProjectBuildRequest, plan target.Plan, invalidateSnapshots bool) (loader.LoadResult, error) {
 		defer func() {
 			session.ReleaseBuildCache()
-			session.InvalidateSourceSnapshots()
+			if invalidateSnapshots {
+				session.InvalidateSourceSnapshots()
+			}
 		}()
-		projects, buildErr := session.BuildProjects(projectRequest)
+		projects, buildErr := session.BuildProjects(buildReq)
 		if buildErr != nil {
 			return loader.LoadResult{}, buildErr
 		}
-		return session.LoadAPI(projects, targetPlan, configDirectory, false)
+		return session.LoadAPI(projects, plan, configDirectory, false)
+	}
+	buildBinding := func(session *loader.Session) (loader.LoadResult, error) {
+		return buildBindingFor(session, projectRequest, targetPlan, false)
 	}
 
 	var resolvePluginCwd func() (string, error)
@@ -532,13 +589,48 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			})
 		}
 	}
+	var initialSourcePathsByTarget map[string][]string
+	var initialReconciledTargets map[string]struct{}
+	var recordedInitialTargets bool
+	recordInitialTargetSources := func(
+		binding loader.LoadResult,
+		targetPathForSourcePath func(string) string,
+	) {
+		for _, sourcePaths := range binding.TargetsByProgram {
+			for _, sourcePath := range sourcePaths {
+				normSource := tspath.NormalizePath(sourcePath)
+				normTarget := tspath.NormalizePath(targetPathForSourcePath(sourcePath))
+				if normSource == normTarget {
+					continue
+				}
+				// Targets reconciled with a project-local override keep their
+				// competing sourcePath untouched in the shared overlay so other
+				// projects continue seeing their own dependency buffer across
+				// autofix rounds.
+				if _, locallyReconciled := initialReconciledTargets[rslintconfig.ExactPathID(normTarget)]; locallyReconciled {
+					continue
+				}
+				if initialSourcePathsByTarget == nil {
+					initialSourcePathsByTarget = make(map[string][]string)
+				}
+				initialSourcePathsByTarget[normTarget] = append(initialSourcePathsByTarget[normTarget], normSource)
+			}
+		}
+	}
 	generationForBinding := func(binding loader.LoadResult, generationFS vfs.FS) linter.Generation {
+		if h != nil && h.onGenerationBinding != nil {
+			h.onGenerationBinding(len(binding.Programs))
+		}
 		fileConfigResolver := configResolver.WithSourceMappings(binding.LintTargetBySourcePath, generationFS, true)
 		targetPathForSourcePath := func(sourcePath string) string {
 			if lintTarget, bound := fileConfigResolver.TargetForSourcePath(sourcePath); bound {
 				return lintTarget.Path
 			}
 			return sourcePath
+		}
+		if req.Fix && !recordedInitialTargets {
+			recordedInitialTargets = true
+			recordInitialTargetSources(binding, targetPathForSourcePath)
 		}
 		var plugin *linter.PluginGeneration
 		if len(pluginEntries) > 0 {
@@ -569,12 +661,106 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			Plugin: plugin,
 		}
 	}
+	reconcileBinding := func(
+		session *loader.Session,
+		baseOverlay *utils.OverlayVFS,
+		readTracker *trackingOverlayVFS,
+		binding loader.LoadResult,
+		currentDirect map[string]string,
+	) (loader.LoadResult, map[string]struct{}, error) {
+		if len(currentDirect) == 0 {
+			return binding, nil, nil
+		}
+		sessionFS := session.FS()
+		var selectedDirect map[string]struct{}
+		var reconciledTargets map[string]struct{}
+		for programIndex := range binding.Programs {
+			mismatches := findMismatchedProgramTargets(
+				binding,
+				programIndex,
+				currentDirect,
+				targetPlan.Files,
+				&selectedDirect,
+				initialOverlay.protectedCanonical,
+				sessionFS,
+				len(req.Files) > 0,
+			)
+			if len(mismatches) == 0 {
+				continue
+			}
+			programTargets := make([]target.File, 0, len(binding.TargetsByProgram[programIndex]))
+			seenTarget := make(map[string]struct{}, len(binding.TargetsByProgram[programIndex]))
+			for _, sourcePath := range binding.TargetsByProgram[programIndex] {
+				lintTarget, ok := binding.LintTargetBySourcePath[sourcePath]
+				if !ok {
+					lintTarget, ok = target.LookupSourceTarget(binding.LintTargetBySourcePath, sourcePath, sessionFS)
+				}
+				if !ok {
+					continue
+				}
+				id := rslintconfig.ExactPathID(lintTarget.Path)
+				if _, dup := seenTarget[id]; dup {
+					continue
+				}
+				seenTarget[id] = struct{}{}
+				programTargets = append(programTargets, lintTarget)
+			}
+			if len(programTargets) == 0 {
+				continue
+			}
+			localFS := newScopedOverrideVFS(
+				frozenSourceFS,
+				baseOverlay,
+				session,
+				readTracker,
+				mismatches,
+				currentDirect,
+			)
+			localSession := loader.NewSession(localFS)
+			subPlan := targetPlan
+			subPlan.Files = programTargets
+			subReq := projectRequest
+			subReq.Targets = subPlan
+			reconciled, reconcileErr := buildBindingFor(localSession, subReq, subPlan, true)
+			if reconcileErr != nil {
+				return loader.LoadResult{}, nil, reconcileErr
+			}
+			if len(reconciled.Programs) > 0 {
+				binding.Programs[programIndex] = reconciled.Programs[0]
+				binding.TargetsByProgram[programIndex] = reconciled.TargetsByProgram[0]
+				for extraIndex := 1; extraIndex < len(reconciled.Programs); extraIndex++ {
+					binding.Programs = append(binding.Programs, reconciled.Programs[extraIndex])
+					binding.TargetsByProgram = append(binding.TargetsByProgram, reconciled.TargetsByProgram[extraIndex])
+				}
+				if binding.LintTargetBySourcePath == nil {
+					binding.LintTargetBySourcePath = make(map[string]target.File, len(reconciled.LintTargetBySourcePath))
+				}
+				maps.Copy(binding.LintTargetBySourcePath, reconciled.LintTargetBySourcePath)
+			}
+			if reconciledTargets == nil {
+				reconciledTargets = make(map[string]struct{}, len(mismatches))
+			}
+			for _, targetBuf := range mismatches {
+				reconciledTargets[rslintconfig.ExactPathID(targetBuf.path)] = struct{}{}
+			}
+		}
+		return binding, reconciledTargets, nil
+	}
 	provider := &apiGenerationProvider{
 		initial: func(context.Context) (linter.Generation, error) {
+			defer programSession.InvalidateSourceSnapshots()
 			binding, err := buildBinding(programSession)
 			if err != nil {
 				return linter.Generation{}, err
 			}
+			if h != nil && h.beforeReconcileInitial != nil {
+				h.beforeReconcileInitial()
+			}
+			binding, reconciledTargets, err := reconcileBinding(programSession, initialOverlayFS, initialOverlay.readTracker, binding, directFileContents)
+			if err != nil {
+				return linter.Generation{}, err
+			}
+			initialReconciledTargets = reconciledTargets
 			return generationForBinding(binding, programSession.FS()), nil
 		},
 		rebuild: func(ctx context.Context, snapshot linter.SourceSnapshot) (linter.Generation, error) {
@@ -582,15 +768,49 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 				return linter.Generation{}, err
 			}
 			files := snapshot.Files()
-			overrides := make(map[string]string, len(files)*2)
+			overrides := make(map[string]string, len(files))
 			for _, file := range files {
 				overrides[tspath.NormalizePath(file.Path)] = file.Text
 			}
-			addEquivalentFileContentPaths(overrides, configDirectory, currentDirectory, sourceFS, canonicalPaths)
-			roundSession := loader.NewSession(utils.NewOverlayVFS(sourceFS, overrides))
+			if !overlayBuilt {
+				protectedCanonical, hasDistinct := buildProtectedCanonical(targetPlan.Files, canonicalPaths)
+				initialOverlay = programOverlay{
+					protectedCanonical:            protectedCanonical,
+					hasDistinctProtectedCanonical: hasDistinct,
+				}
+				overlayBuilt = true
+			}
+			roundFiles := initialOverlay.applyOverrides(
+				overrides,
+				initialSourcePathsByTarget,
+				initialOverlayFS,
+				programBaseFS,
+				frozenSourceFS,
+				configDirectory,
+				currentDirectory,
+			)
+			roundOverlayFS, _ := utils.NewOverlayVFS(frozenSourceFS, roundFiles).(*utils.OverlayVFS)
+			roundSession := loader.NewSession(roundOverlayFS)
+			defer roundSession.InvalidateSourceSnapshots()
 			roundBinding, rebuildErr := buildBinding(roundSession)
 			if rebuildErr != nil {
 				return linter.Generation{}, rebuildErr
+			}
+			if len(initialReconciledTargets) > 0 {
+				roundDirect := maps.Clone(directFileContents)
+				if roundDirect == nil {
+					roundDirect = make(map[string]string, len(overrides))
+				}
+				for targetPath, text := range overrides {
+					if existingKey, _, ok := lookupDirectFileContent(roundDirect, targetPath); ok && existingKey != targetPath {
+						roundDirect[existingKey] = text
+					}
+					roundDirect[targetPath] = text
+				}
+				roundBinding, _, rebuildErr = reconcileBinding(roundSession, roundOverlayFS, nil, roundBinding, roundDirect)
+				if rebuildErr != nil {
+					return linter.Generation{}, rebuildErr
+				}
 			}
 			if err := ctx.Err(); err != nil {
 				return linter.Generation{}, err
@@ -603,6 +823,19 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			loads, err := programSession.PlanLoads(projectRequest, configDirectory, true)
 			if err != nil {
 				return nil, err
+			}
+			if len(directFileContents) > 0 {
+				for index := range loads {
+					loadFn := loads[index].Load
+					loads[index].Load = func() (loader.LoadResult, error) {
+						binding, loadErr := loadFn()
+						if loadErr != nil {
+							return loader.LoadResult{}, loadErr
+						}
+						binding, _, loadErr = reconcileBinding(programSession, initialOverlayFS, nil, binding, directFileContents)
+						return binding, loadErr
+					}
+				}
 			}
 			lintLoader.ReleaseSnapshotsWhenComplete(loads, programSession)
 			return lintLoader.GenerationLoads(loads, programSession.FS(), generationForBinding), nil
@@ -668,9 +901,6 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		sourceFiles[responsePath] = lintedFile.SourceFile
 	}
 
-	linter.StableSortDiagnosticsByFileAndStart(diagnostics)
-	diagnosticProjection := projectLintDiagnostics(diagnostics)
-
 	// The core applies every bounded round to request-local memory and returns a
 	// final observation over the resulting source. This adapter maps every
 	// successfully fixed file's complete final source into Output; the JS API
@@ -691,6 +921,9 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			output = nil
 		}
 	}
+
+	linter.StableSortDiagnosticsByFileAndStart(diagnostics)
+	diagnosticProjection := projectLintDiagnostics(diagnostics)
 
 	// The files actually linted (target discovery already excluded global
 	// ignores and gitignore entries). sourceFiles comes from the prepared plan's

@@ -1293,3 +1293,42 @@ func TestReadDiskFileWithBOM(t *testing.T) {
 		ReadDiskFileWithBOM("relative/file.ts")
 	})
 }
+
+type realpathCountingTestFS struct {
+	vfs.FS
+	realpathCalls int
+}
+
+func (f *realpathCountingTestFS) Realpath(path string) string {
+	f.realpathCalls++
+	return f.FS.Realpath(path)
+}
+
+func TestOverlayVFS_EmptyOverlaySkipsRealpath(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	diskPath := writeTestFile(t, dir, "disk.ts", []byte("export const x = 1;\n"))
+	counter := &realpathCountingTestFS{FS: osvfs.FS()}
+	files := map[string]string{}
+	overlay := NewOverlayVFS(counter, files)
+
+	if !overlay.FileExists(diskPath) {
+		t.Fatalf("FileExists(%q) = false, want true", diskPath)
+	}
+	if overlay.Stat(diskPath) == nil {
+		t.Fatalf("Stat(%q) = nil, want FileInfo", diskPath)
+	}
+	if got, ok := overlay.ReadFile(diskPath); !ok || got != "export const x = 1;\n" {
+		t.Fatalf("ReadFile(%q) = (%q, %v), want disk content", diskPath, got, ok)
+	}
+	if counter.realpathCalls != 0 {
+		t.Fatalf("empty overlay Realpath calls = %d, want 0", counter.realpathCalls)
+	}
+
+	// Mutating the caller's map after construction must still be observed live.
+	files[diskPath] = "export const x = 2;\n"
+	if got, ok := overlay.ReadFile(diskPath); !ok || got != "export const x = 2;\n" {
+		t.Fatalf("ReadFile(%q) after live insert = (%q, %v), want virtual content", diskPath, got, ok)
+	}
+}

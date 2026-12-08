@@ -34,6 +34,7 @@ export interface Suggestion {
   messageId: string;
   message: string;
   data?: Record<string, string>;
+  // At most one Go-merged fix in flat UTF-16 coordinates.
   fixes?: Fix[];
 }
 
@@ -44,6 +45,7 @@ export interface Diagnostic {
   filePath: string;
   range: Range;
   severity?: string;
+  // At most one Go-merged fix in flat UTF-16 coordinates.
   fixes?: Fix[];
   suggestions?: Suggestion[];
 }

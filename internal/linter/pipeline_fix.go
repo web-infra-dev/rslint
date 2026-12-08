@@ -34,7 +34,7 @@ func planFixes(diagnostics []rule.RuleDiagnostic, texts fixTextSnapshot) ([]File
 		if diagnostic.FilePath == "" {
 			return nil, errors.New("linter pipeline: fix diagnostic path must not be empty")
 		}
-		byPath[diagnostic.FilePath] = append(byPath[diagnostic.FilePath], cloneDiagnosticFixes(diagnostic))
+		byPath[diagnostic.FilePath] = append(byPath[diagnostic.FilePath], diagnostic)
 	}
 	paths := make([]string, 0, len(byPath))
 	for path := range byPath {
@@ -60,15 +60,6 @@ func planFixes(diagnostics []rule.RuleDiagnostic, texts fixTextSnapshot) ([]File
 		})
 	}
 	return changes, nil
-}
-
-func cloneDiagnosticFixes(diagnostic rule.RuleDiagnostic) rule.RuleDiagnostic {
-	if diagnostic.FixesPtr == nil {
-		return diagnostic
-	}
-	fixes := append([]rule.RuleFix(nil), (*diagnostic.FixesPtr)...)
-	diagnostic.FixesPtr = &fixes
-	return diagnostic
 }
 
 func validateCommitResult(

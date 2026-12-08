@@ -1992,7 +1992,7 @@ inline as base64 through its existing JSON-RPC route. The host resolves bytes
 and forwards configuration keys; workers own configuration lookup. Neither the
 plugin adapter nor Node IPC performs a separate canonical base64 validation
 pass. Native mapping bounds, publication generations and exact release
-acknowledgements remain transport invariants. API protocol 5.0.0 requires
+acknowledgements remain transport invariants. API protocol 6.0.0 requires
 matching peers, with no old text-input negotiation or parser fallback.
 Source-only detached LSP continuations contain owned frames, diagnostic text and
 cloned JSON metadata, with no SourceFile, checker, mutable observer or native
@@ -2256,9 +2256,11 @@ Other invariants:
   canonicalize, or assign config owners to targets in JavaScript. Go freezes
   identities and rejects conflicting physical ownership before lint execution.
   The exact-file API still accepts independent canonical hints, including for
-  `lintText()` virtual buffers. JavaScript resolves source aliases only when
-  required to assemble multi-edit fixes or suggestions; that memo stays local
-  to the call. Pattern inputs are combined as a union rather than interpreted as ordered
+  `lintText()` virtual buffers (resolved with Node's native `realpath` and
+  ancestor fallback). Multi-edit fixes and suggestions are merged in Go from
+  the linted source text during diagnostic projection, so JavaScript never
+  re-reads files or resolves aliases to assemble edits. Pattern inputs are
+  combined as a union rather than interpreted as ordered
   exclusions; config `ignores` remains the exclusion mechanism.
 - LSP uses a different orchestration model and keeps document and Program access on its main
   dispatch loop. Its Program-source lookup follows the same exact lexical and
@@ -2461,7 +2463,7 @@ type, symbol and signature identities across files in its Program generation.
 ### Integration Points
 
 - **Language Server**: `internal/lsp` exposes diagnostics and code actions
-- **JavaScript API**: `packages/rslint` talks to the `internal/api/server` handler composed by `cmd/rslint --api` through the versioned `3.1.0` protocol; the handshake negotiates reverse `pluginLint` support before third-party rules run
+- **JavaScript API**: `packages/rslint` talks to the `internal/api/server` handler composed by `cmd/rslint --api` through the versioned `6.0.0` protocol; the handshake negotiates reverse `pluginLint` support before third-party rules run
 - **WASM Playground**: `packages/rslint-wasm` runs the API server in a browser worker
 - **Rust Client**: `crates/tsgo-client` consumes `cmd/tsgo`
 

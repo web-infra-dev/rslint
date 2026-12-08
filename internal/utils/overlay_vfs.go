@@ -147,12 +147,18 @@ func (fi *overlayVFSFileInfo) Type() fs.FileMode {
 	return fi.mode.Type()
 }
 
+// NewVirtualFileInfo constructs a vfs.FileInfo for a resolved virtual file
+// whose raw contents (including any leading UTF-8 BOM) are already known.
+func NewVirtualFileInfo(path string, rawContent string) vfs.FileInfo {
+	return &overlayVFSFileInfo{
+		name: path,
+		size: int64(len(strings.TrimPrefix(rawContent, BOM))),
+	}
+}
+
 func (vfs *OverlayVFS) Stat(path string) vfs.FileInfo {
 	if src, ok := vfs.virtualFile(path); ok {
-		return &overlayVFSFileInfo{
-			name: path,
-			size: int64(len(strings.TrimPrefix(src, BOM))),
-		}
+		return NewVirtualFileInfo(path, src)
 	}
 	return vfs.fs.Stat(path)
 }
@@ -193,28 +199,50 @@ func (vfs *OverlayVFS) Remove(path string) error {
 	return vfs.fs.Remove(path)
 }
 
-func (vfs *OverlayVFS) virtualFile(path string) (string, bool) {
-	if src, ok := vfs.directVirtualFile(path); ok {
-		return src, true
+// ResolveVirtualFile returns the exact VirtualFiles key and raw contents that
+// supply path under OverlayVFS precedence (direct path, Windows drive-case
+// alternate, then underlying Realpath).
+func (vfs *OverlayVFS) ResolveVirtualFile(path string) (string, string, bool) {
+	if len(vfs.VirtualFiles) == 0 {
+		return "", "", false
+	}
+	if key, src, ok := vfs.ResolveDirectVirtualFile(path); ok {
+		return key, src, true
 	}
 	realPath := vfs.fs.Realpath(path)
 	if realPath == "" || realPath == path {
-		return "", false
+		return "", "", false
 	}
-	return vfs.directVirtualFile(realPath)
+	return vfs.ResolveDirectVirtualFile(realPath)
+}
+
+// ResolveDirectVirtualFile checks exact and Windows drive-case keys in
+// VirtualFiles without consulting the underlying filesystem's Realpath.
+func (vfs *OverlayVFS) ResolveDirectVirtualFile(path string) (string, string, bool) {
+	if len(vfs.VirtualFiles) == 0 {
+		return "", "", false
+	}
+	if src, ok := vfs.VirtualFiles[path]; ok {
+		return path, src, true
+	}
+	if alternatePath := alternateAbsoluteDrivePath(path); alternatePath != "" {
+		if src, ok := vfs.VirtualFiles[alternatePath]; ok {
+			return alternatePath, src, true
+		}
+	}
+	return "", "", false
+}
+
+func (vfs *OverlayVFS) virtualFile(path string) (string, bool) {
+	_, src, ok := vfs.ResolveVirtualFile(path)
+	return src, ok
 }
 
 // directVirtualFile keeps the caller's map live and gives exact entries
 // precedence. Drive aliases need no filesystem proof, including unsaved files.
 func (vfs *OverlayVFS) directVirtualFile(path string) (string, bool) {
-	if src, ok := vfs.VirtualFiles[path]; ok {
-		return src, true
-	}
-	if alternatePath := alternateAbsoluteDrivePath(path); alternatePath != "" {
-		src, ok := vfs.VirtualFiles[alternatePath]
-		return src, ok
-	}
-	return "", false
+	_, src, ok := vfs.ResolveDirectVirtualFile(path)
+	return src, ok
 }
 
 // alternateAbsoluteDrivePath lets raw overlay maps accept either spelling

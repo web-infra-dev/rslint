@@ -10,7 +10,15 @@ import (
 )
 
 // Handler implements rslint's concrete API requests.
-type Handler struct{}
+type Handler struct {
+	// onGenerationBinding is an optional test hook invoked with len(binding.Programs)
+	// each time handleLint projects a loaded binding into a linter.Generation.
+	onGenerationBinding func(programCount int)
+	// beforeReconcileInitial is an optional test hook invoked in provider.initial
+	// after building initial Programs and immediately before per-program target
+	// reconciliation.
+	beforeReconcileInitial func()
+}
 
 func (h *Handler) HandlePluginTypeServices(ctx context.Context, msg *ipc.Message) (any, error) {
 	return plugin.HandleTypeServices(ctx, msg)
