@@ -6834,3 +6834,192 @@ func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
 		t.Fatalf("BuildProjects probed Realpath on unselected dependency %d times, want 0", got)
 	}
 }
+
+type secondListingMutatingFS struct {
+	vfs.FS
+	mu         sync.Mutex
+	watchDir   string
+	extraDir   string
+	dirCalls   int
+	fileChecks map[string]int
+}
+
+func (f *secondListingMutatingFS) GetAccessibleEntries(path string) vfs.Entries {
+	norm := tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(path))
+	entries := f.FS.GetAccessibleEntries(path)
+	if norm == f.watchDir {
+		f.mu.Lock()
+		f.dirCalls++
+		call := f.dirCalls
+		f.mu.Unlock()
+		if call >= 2 {
+			dirs := make([]string, len(entries.Directories)+1)
+			copy(dirs, entries.Directories)
+			dirs[len(entries.Directories)] = f.extraDir
+			entries.Directories = dirs
+		}
+	}
+	return entries
+}
+
+func (f *secondListingMutatingFS) FileExists(path string) bool {
+	norm := tspath.NormalizePath(path)
+	f.mu.Lock()
+	if f.fileChecks == nil {
+		f.fileChecks = make(map[string]int)
+	}
+	f.fileChecks[norm]++
+	f.mu.Unlock()
+	return f.FS.FileExists(path)
+}
+
+func (f *secondListingMutatingFS) ReadSourceBOM(path string) (bool, error) {
+	return utils.ReadSourceBOM(f.FS, path)
+}
+
+func TestBuildProjectsWildcardTypeRootsDoNotRepeatDiscovery(t *testing.T) {
+	t.Run("empty directory visible on second listing does not change shared declaration owner", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"tsconfig.json": `{
+				"compilerOptions": {
+					"noLib": true,
+					"module": "esnext",
+					"moduleResolution": "bundler",
+					"typeRoots": ["./node_modules/one", "./node_modules/two"],
+					"types": ["*"]
+				},
+				"files": ["./main.ts"]
+			}`,
+			"node_modules/lib/safe/index.d.ts":   "interface SafeTask extends Promise<void> {}\ndeclare function runSafe(): SafeTask;\n",
+			"node_modules/one/zeta/package.json": `{"name":"@types/zeta","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`,
+			"node_modules/two/alfa/package.json": `{"name":"@types/alfa","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`,
+			"main.ts":                            "export const fn = runSafe;\n",
+		})
+		oneDir := tspath.ResolvePath(dir, "node_modules/one")
+		mutFS := &secondListingMutatingFS{
+			FS:       bundled.WrapFS(osvfs.FS()),
+			watchDir: oneDir,
+			extraDir: "alfa",
+		}
+		mainFile := tspath.ResolvePath(dir, "main.ts")
+		decl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"tsconfig.json"},
+			BaseDirectory: dir,
+		}
+		lintTarget := testLintTarget(mutFS, dir, mainFile)
+		session := NewSession(mutFS)
+		projectSet, err := session.BuildProjects(ProjectBuildRequest{
+			Configs:        map[string]rslintconfig.RslintConfig{dir: projectConfig("./tsconfig.json")},
+			Targets:        target.Plan{Files: []target.File{lintTarget}},
+			Policies:       map[target.File]rslintconfig.ProjectPolicy{lintTarget: {ExplicitProject: decl}},
+			Scope:          ActiveOwners,
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects: %v", err)
+		}
+		if mutFS.dirCalls != 1 {
+			t.Fatalf("GetAccessibleEntries(%q) called %d times during BuildProjects, want 1", oneDir, mutFS.dirCalls)
+		}
+		if len(projectSet.Programs()) != 1 {
+			t.Fatalf("len(Programs) = %d, want 1", len(projectSet.Programs()))
+		}
+		entries := projectSet.Programs()[0].SourceFilePackageNames()
+		if mutFS.dirCalls != 1 {
+			t.Fatalf("GetAccessibleEntries(%q) called %d times after SourceFilePackageNames, want 1", oneDir, mutFS.dirCalls)
+		}
+		if len(entries) != 1 || !strings.HasPrefix(entries[0].Name, "@types/zeta/") {
+			t.Fatalf("SourceFilePackageNames = %+v, want single @types/zeta/* entry", entries)
+		}
+	})
+
+	t.Run("Go-only project load lists each typeRoot once and checks shadowed manifests once", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		const count = 16
+		files := map[string]string{
+			"tsconfig.json": `{
+				"compilerOptions": {
+					"noLib": true,
+					"module": "esnext",
+					"moduleResolution": "bundler",
+					"typeRoots": ["./node_modules/overrides", "./node_modules/middle", "./node_modules/last"],
+					"types": ["*"]
+				},
+				"files": ["./main.ts"]
+			}`,
+			"node_modules/overrides/package.json": `{"name":"overrides","version":"1.0.0"}`,
+			"main.ts":                             "export const x = H_0000 + V_0000;\n",
+		}
+		for i := range count {
+			hName := fmt.Sprintf("h%04d", i)
+			files["node_modules/overrides/"+hName+".d.ts"] = fmt.Sprintf("declare const H_%04d: number;\n", i)
+			vName := fmt.Sprintf("v%04d", i)
+			files["node_modules/middle/"+vName+"/package.json"] = fmt.Sprintf(`{"name":%q,"version":"1.0.0","types":"index.d.ts"}`, vName)
+			files["node_modules/middle/"+vName+"/index.d.ts"] = fmt.Sprintf("declare const V_%04d: number;\n", i)
+		}
+		writeProgramTestFiles(t, dir, files)
+		for i := range count {
+			hName := fmt.Sprintf("h%04d", i)
+			if err := os.MkdirAll(filepath.Join(filepath.FromSlash(dir), "node_modules", "middle", hName), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(filepath.FromSlash(dir), "node_modules", "last"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		dirCounter := &dirEntriesCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+		fileCounter := &secondListingMutatingFS{FS: dirCounter}
+		mainFile := tspath.ResolvePath(dir, "main.ts")
+		decl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"tsconfig.json"},
+			BaseDirectory: dir,
+		}
+		lintTarget := testLintTarget(fileCounter, dir, mainFile)
+		session := NewSession(fileCounter)
+		projectSet, err := session.BuildProjects(ProjectBuildRequest{
+			Configs:        map[string]rslintconfig.RslintConfig{dir: projectConfig("./tsconfig.json")},
+			Targets:        target.Plan{Files: []target.File{lintTarget}},
+			Policies:       map[target.File]rslintconfig.ProjectPolicy{lintTarget: {ExplicitProject: decl}},
+			Scope:          ActiveOwners,
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects: %v", err)
+		}
+
+		overridesDir := tspath.ResolvePath(dir, "node_modules/overrides")
+		middleDir := tspath.ResolvePath(dir, "node_modules/middle")
+		lastDir := tspath.ResolvePath(dir, "node_modules/last")
+		typeRootListings := dirCounter.count(overridesDir) + dirCounter.count(middleDir) + dirCounter.count(lastDir)
+		if typeRootListings != 3 {
+			t.Fatalf("type-root directory listings during BuildProjects = %d, want 3", typeRootListings)
+		}
+		shadowedManifestChecks := 0
+		for i := range count {
+			manifest := tspath.ResolvePath(dir, fmt.Sprintf("node_modules/middle/h%04d/package.json", i))
+			shadowedManifestChecks += fileCounter.fileChecks[manifest]
+		}
+		if shadowedManifestChecks != count {
+			t.Fatalf("shadowed manifest FileExists checks during BuildProjects = %d, want %d", shadowedManifestChecks, count)
+		}
+
+		entries := projectSet.Programs()[0].SourceFilePackageNames()
+		if len(entries) != count*2 {
+			t.Fatalf("len(SourceFilePackageNames) = %d, want %d", len(entries), count*2)
+		}
+		afterListings := dirCounter.count(overridesDir) + dirCounter.count(middleDir) + dirCounter.count(lastDir)
+		if afterListings != 3 {
+			t.Fatalf("type-root directory listings after SourceFilePackageNames = %d, want 3", afterListings)
+		}
+		afterChecks := 0
+		for i := range count {
+			manifest := tspath.ResolvePath(dir, fmt.Sprintf("node_modules/middle/h%04d/package.json", i))
+			afterChecks += fileCounter.fileChecks[manifest]
+		}
+		if afterChecks != count {
+			t.Fatalf("shadowed manifest FileExists checks after SourceFilePackageNames = %d, want %d", afterChecks, count)
+		}
+	})
+}

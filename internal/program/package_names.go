@@ -321,6 +321,13 @@ func initWildcardTypeNames(raw *compiler.Program, cache *derivedCache) {
 	})
 }
 
+// wildcardTypeDirectiveSnapshotHost is implemented by compiler hosts (such as
+// internal/utils's wildcard wrapper) that capture the typeRoots directory
+// listings and `"typings": null` manifests observed during compiler.NewProgram.
+type wildcardTypeDirectiveSnapshotHost interface {
+	WildcardTypeDirectiveSnapshotFS() vfs.FS
+}
+
 func snapshotWildcardTypeDirectiveNames(raw *compiler.Program) []string {
 	opts := raw.Options()
 	if opts == nil || !opts.UsesWildcardTypes() || raw.Host() == nil || raw.Host().FS() == nil {
@@ -346,22 +353,35 @@ func snapshotWildcardTypeDirectiveNames(raw *compiler.Program) []string {
 	if len(resolvedAuto) == 0 {
 		return nil
 	}
-	cachedPkg := make(map[tspath.Path]*packagejson.InfoCacheEntry)
-	raw.PackageJsonCacheEntries(func(key tspath.Path, entry *packagejson.InfoCacheEntry) bool {
-		if entry != nil {
-			cachedPkg[key] = entry
+	var host module.ResolutionHost
+	if snapHost, ok := raw.Host().(wildcardTypeDirectiveSnapshotHost); ok {
+		if snapFS := snapHost.WildcardTypeDirectiveSnapshotFS(); snapFS != nil {
+			host = &programSnapshotHost{
+				fs:      snapFS,
+				currDir: currDir,
+			}
 		}
-		return true
-	})
-	host := &programSnapshotHost{
-		fs: &utf16TypeRootFS{
-			FS:            raw.Host().FS(),
-			currDir:       currDir,
-			caseSensitive: caseSensitive,
-			resolvedAuto:  resolvedAuto,
-			cachedPkg:     cachedPkg,
-		},
-		currDir: currDir,
+	}
+	if host == nil {
+		// Fallback for callers that construct compiler.NewProgram directly
+		// without internal/utils's wildcard recording wrapper.
+		cachedPkg := make(map[tspath.Path]*packagejson.InfoCacheEntry)
+		raw.PackageJsonCacheEntries(func(key tspath.Path, entry *packagejson.InfoCacheEntry) bool {
+			if entry != nil {
+				cachedPkg[key] = entry
+			}
+			return true
+		})
+		host = &programSnapshotHost{
+			fs: &utf16TypeRootFS{
+				FS:            raw.Host().FS(),
+				currDir:       currDir,
+				caseSensitive: caseSensitive,
+				resolvedAuto:  resolvedAuto,
+				cachedPkg:     cachedPkg,
+			},
+			currDir: currDir,
+		}
 	}
 	discovered := module.GetAutomaticTypeDirectiveNames(opts, host)
 	result := make([]string, 0, len(resolvedAuto))

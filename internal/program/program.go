@@ -95,7 +95,6 @@ func NewFromCompiler(raw *compiler.Program) *Program {
 		return nil
 	}
 	cache := cacheForCompiler(raw)
-	initWildcardTypeNames(raw, cache)
 	backend := &compilerBackend{raw: raw, cache: cache}
 	return &Program{source: backend, types: backend, cache: cache}
 }
@@ -110,7 +109,6 @@ func NewSourceOnlyFromCompiler(raw *compiler.Program) *Program {
 		return nil
 	}
 	cache := cacheForCompiler(raw)
-	initWildcardTypeNames(raw, cache)
 	backend := &compilerBackend{raw: raw, cache: cache}
 	return &Program{source: backend, cache: cache}
 }
@@ -140,7 +138,6 @@ func NewOwnedFromCompilers(rawPrograms []*compiler.Program) []*Program {
 		cache := caches[raw]
 		if cache == nil {
 			cache = &derivedCache{values: make(map[any]*derivedValue)}
-			initWildcardTypeNames(raw, cache)
 			caches[raw] = cache
 		}
 		backend := &compilerBackend{raw: raw, cache: cache}

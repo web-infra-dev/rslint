@@ -41,10 +41,11 @@ type derivedCache struct {
 	noEmitActive chan struct{}
 	noEmitDiags  []*ast.Diagnostic
 
-	// wildcardTypeNames snapshots the UTF-16-ordered resolved automatic type
-	// directive names for programs configured with wildcard `types` (`"*"`) at
-	// Program facade construction time, before later disk mutations can alter
-	// typeRoot directory listings.
+	// wildcardTypeNames lazily caches UTF-16-ordered resolved automatic type
+	// directive names for wildcard-`types` programs when SourceFilePackageNames
+	// runs. Programs built through internal/utils capture a frozen typeRoots
+	// snapshot during compiler.NewProgram and populate this purely from memory
+	// with zero extra filesystem calls.
 	wildcardTypeNamesOnce sync.Once
 	wildcardTypeNames     []string
 }

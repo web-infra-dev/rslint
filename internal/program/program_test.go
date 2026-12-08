@@ -2368,6 +2368,136 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 			t.Fatalf("SourceFilePackageNames after typeRoot deletion = %v, want %v", got, want)
 		}
 	})
+
+	t.Run("empty directory added between compiler creation and adapter does not change package owner", func(t *testing.T) {
+		dir := t.TempDir()
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = realDir
+		}
+		write := func(rel, content string) string {
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return full
+		}
+		write("node_modules/lib/safe/index.d.ts", "interface SafeTask extends Promise<void> {}\ndeclare function runSafe(): SafeTask;\n")
+		write("node_modules/one/zeta/package.json", `{"name":"@types/zeta","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`)
+		write("node_modules/two/alfa/package.json", `{"name":"@types/alfa","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`)
+		mainPath := write("main.ts", "export const fn = runSafe;\n")
+
+		normDir := tspath.NormalizePath(dir)
+		host := utils.CreateCompilerHost(normDir, osvfs.FS())
+		raw, err := utils.CreateProgramFromOptions(
+			false,
+			&core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				TypeRoots: []string{
+					tspath.ResolvePath(normDir, "node_modules/one"),
+					tspath.ResolvePath(normDir, "node_modules/two"),
+				},
+				Types: []string{"*"},
+			},
+			[]string{tspath.NormalizePath(mainPath)},
+			host,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Create an empty directory in the first typeRoot after compiler.NewProgram
+		// and before NewFromCompiler adapts the program.
+		if err := os.MkdirAll(filepath.Join(dir, "node_modules", "one", "alfa"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		prog := lintprogram.NewFromCompiler(raw)
+		entries := prog.SourceFilePackageNames()
+		got := make([]string, len(entries))
+		for i, entry := range entries {
+			got[i] = entry.Name
+		}
+		if len(got) != 1 || !strings.HasPrefix(got[0], "@types/zeta/") {
+			t.Fatalf("SourceFilePackageNames after mid-gap empty dir = %v, want single @types/zeta/* entry", got)
+		}
+	})
+
+	t.Run("wildcard types adaptation and package map perform zero extra filesystem operations", func(t *testing.T) {
+		dir := t.TempDir()
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = realDir
+		}
+		write := func(rel, content string) string {
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return full
+		}
+		const count = 16
+		write("node_modules/overrides/package.json", `{"name":"overrides","version":"1.0.0"}`)
+		for i := range count {
+			hName := fmt.Sprintf("h%04d", i)
+			write("node_modules/overrides/"+hName+".d.ts", fmt.Sprintf("declare const H_%04d: number;\n", i))
+			if err := os.MkdirAll(filepath.Join(dir, "node_modules", "middle", hName), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			vName := fmt.Sprintf("v%04d", i)
+			write("node_modules/middle/"+vName+"/package.json", fmt.Sprintf(`{"name":%q,"version":"1.0.0","types":"index.d.ts"}`, vName))
+			write("node_modules/middle/"+vName+"/index.d.ts", fmt.Sprintf("declare const V_%04d: number;\n", i))
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "node_modules", "last"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mainPath := write("main.ts", "export const x = H_0000 + V_0000;\n")
+
+		normDir := tspath.NormalizePath(dir)
+		counter := &countingProgramVFS{FS: osvfs.FS()}
+		host := utils.CreateCompilerHost(normDir, counter)
+		raw, err := utils.CreateProgramFromOptions(
+			true,
+			&core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				TypeRoots: []string{
+					tspath.ResolvePath(normDir, "node_modules/overrides"),
+					tspath.ResolvePath(normDir, "node_modules/middle"),
+					tspath.ResolvePath(normDir, "node_modules/last"),
+				},
+				Types: []string{"*"},
+			},
+			[]string{tspath.NormalizePath(mainPath)},
+			host,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		counter.calls.Store(0)
+		prog := lintprogram.NewFromCompiler(raw)
+		if got := counter.calls.Load(); got != 0 {
+			t.Fatalf("NewFromCompiler made %d VFS calls, want 0", got)
+		}
+		if prog.FS() != counter {
+			t.Fatal("expected prog.FS() to return original unwrapped VFS after compiler creation")
+		}
+		entries := prog.SourceFilePackageNames()
+		if got := counter.calls.Load(); got != 0 {
+			t.Fatalf("SourceFilePackageNames made %d VFS calls, want 0", got)
+		}
+		if len(entries) != count*2 {
+			t.Fatalf("len(SourceFilePackageNames) = %d, want %d", len(entries), count*2)
+		}
+	})
 }
 
 // cspell:ignore subé outeré aliasx ndex
