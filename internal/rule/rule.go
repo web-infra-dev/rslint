@@ -72,24 +72,34 @@ func NormalizeOptions(raw any) []any {
 }
 
 const (
-	lastTokenKind                        ast.Kind = 1000
-	lastOnExitTokenKind                  ast.Kind = 2000
-	lastOnAllowPatternTokenKind          ast.Kind = 3000
-	lastOnAllowPatternOnExitTokenKind    ast.Kind = 4000
-	lastOnNotAllowPatternTokenKind       ast.Kind = 5000
-	lastOnNotAllowPatternOnExitTokenKind ast.Kind = 6000
+	listenerPhaseStrideShift = 9
+	// ListenerPhaseStride separates the six listener dispatch phases
+	// (enter, exit, allow-pattern enter/exit, not-allow-pattern enter/exit)
+	// in synthetic ast.Kind space.
+	ListenerPhaseStride ast.Kind = 1 << listenerPhaseStrideShift
+	ListenerPhaseCount           = 6
+	ListenerSlotCount            = ListenerPhaseCount << listenerPhaseStrideShift
+)
+
+// Compile-time check that native ast.Kind values fit strictly within one phase stride.
+const _ = uint(ListenerPhaseStride - ast.KindCount - 1)
+
+const (
+	listenerOnExitOffset            ast.Kind = ListenerPhaseStride
+	listenerOnAllowPatternOffset    ast.Kind = 2 * ListenerPhaseStride
+	listenerOnNotAllowPatternOffset ast.Kind = 4 * ListenerPhaseStride
 )
 
 func ListenerOnExit(kind ast.Kind) ast.Kind {
-	return kind + 1000
+	return kind + listenerOnExitOffset
 }
 
 // TODO(port): better name
 func ListenerOnAllowPattern(kind ast.Kind) ast.Kind {
-	return kind + lastOnExitTokenKind
+	return kind + listenerOnAllowPatternOffset
 }
 func ListenerOnNotAllowPattern(kind ast.Kind) ast.Kind {
-	return kind + lastOnAllowPatternOnExitTokenKind
+	return kind + listenerOnNotAllowPatternOffset
 }
 
 type RuleListeners map[ast.Kind](func(node *ast.Node))

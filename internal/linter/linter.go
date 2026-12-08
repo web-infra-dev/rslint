@@ -73,40 +73,103 @@ type programLintResult struct {
 	executedRules   map[string]struct{}
 }
 
+const (
+	listenerSlotCount = rule.ListenerSlotCount
+	listenerMaskWords = (listenerSlotCount + 63) / 64
+)
+
 type listenerRegistry struct {
-	byKind      map[ast.Kind][]func(node *ast.Node)
-	activeKinds []ast.Kind
+	mask          [listenerMaskWords]uint64
+	activeKinds   []ast.Kind
+	overflow      map[ast.Kind][]func(node *ast.Node)
+	overflowKinds []ast.Kind
+	byKind        [listenerSlotCount][]func(node *ast.Node)
 }
 
-func newListenerRegistry() listenerRegistry {
-	return listenerRegistry{
-		byKind:      make(map[ast.Kind][]func(node *ast.Node), 20),
-		activeKinds: make([]ast.Kind, 0, 20),
+func newListenerRegistry() *listenerRegistry {
+	return &listenerRegistry{
+		activeKinds: make([]ast.Kind, 0, 64),
 	}
 }
 
 func (r *listenerRegistry) add(kind ast.Kind, listener func(node *ast.Node)) {
-	listeners := r.byKind[kind]
-	if len(listeners) == 0 {
-		r.activeKinds = append(r.activeKinds, kind)
+	idx := uint(kind)
+	if idx < listenerSlotCount {
+		word := idx >> 6
+		bit := uint64(1) << (idx & 63)
+		if r.mask[word]&bit == 0 {
+			r.mask[word] |= bit
+			r.activeKinds = append(r.activeKinds, kind)
+		}
+		r.byKind[idx] = append(r.byKind[idx], listener)
+		return
 	}
-	r.byKind[kind] = append(listeners, listener)
+	r.addOverflow(kind, listener)
+}
+
+func (r *listenerRegistry) addOverflow(kind ast.Kind, listener func(node *ast.Node)) {
+	if r.overflow == nil {
+		r.overflow = make(map[ast.Kind][]func(node *ast.Node))
+	}
+	listeners := r.overflow[kind]
+	if len(listeners) == 0 {
+		r.overflowKinds = append(r.overflowKinds, kind)
+	}
+	r.overflow[kind] = append(listeners, listener)
 }
 
 func (r *listenerRegistry) listeners(kind ast.Kind) []func(node *ast.Node) {
-	return r.byKind[kind]
+	idx := uint(kind)
+	if idx < listenerSlotCount {
+		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+			return nil
+		}
+		return r.byKind[idx]
+	}
+	if r.overflow == nil {
+		return nil
+	}
+	return r.overflow[kind]
+}
+
+func (r *listenerRegistry) run(kind ast.Kind, node *ast.Node) {
+	idx := uint(kind)
+	if idx < listenerSlotCount {
+		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+			return
+		}
+		for _, listener := range r.byKind[idx] {
+			listener(node)
+		}
+		return
+	}
+	for _, listener := range r.overflow[kind] {
+		listener(node)
+	}
 }
 
 // reset releases every listener closure from the completed file while
-// retaining the sparse registry's backing storage for the next file in the
-// same checker-shard task.
+// retaining the registry's backing storage for the next file in the same
+// checker-shard task.
 func (r *listenerRegistry) reset() {
 	for _, kind := range r.activeKinds {
-		listeners := r.byKind[kind]
-		clear(listeners)
-		r.byKind[kind] = listeners[:0]
+		idx := uint(kind)
+		if idx < listenerSlotCount {
+			listeners := r.byKind[idx]
+			clear(listeners)
+			r.byKind[idx] = listeners[:0]
+		}
 	}
+	clear(r.mask[:])
 	r.activeKinds = r.activeKinds[:0]
+	if len(r.overflowKinds) != 0 {
+		for _, kind := range r.overflowKinds {
+			listeners := r.overflow[kind]
+			clear(listeners)
+			r.overflow[kind] = listeners[:0]
+		}
+		r.overflowKinds = r.overflowKinds[:0]
+	}
 }
 
 // runLintRulesInProgram executes the files and rules already frozen for one
@@ -234,12 +297,6 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 			}
 		}
 
-		runListeners := func(kind ast.Kind, node *ast.Node) {
-			for _, listener := range registeredListeners.listeners(kind) {
-				listener(node)
-			}
-		}
-
 		/* convert.ts -> allowPattern:
 		catch name
 		variabledeclaration name
@@ -264,9 +321,9 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 			if utils.IsJSDocSyntaxNode(node) {
 				return
 			}
-			runListeners(node.Kind, node)
+			registeredListeners.run(node.Kind, node)
 			kind := rule.ListenerOnAllowPattern(node.Kind)
-			runListeners(kind, node)
+			registeredListeners.run(kind, node)
 
 			switch node.Kind {
 			case ast.KindArrayLiteralExpression:
@@ -293,8 +350,8 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 				node.ForEachChild(childVisitor)
 			}
 
-			runListeners(rule.ListenerOnExit(kind), node)
-			runListeners(rule.ListenerOnExit(node.Kind), node)
+			registeredListeners.run(rule.ListenerOnExit(kind), node)
+			registeredListeners.run(rule.ListenerOnExit(node.Kind), node)
 		}
 		childVisitor = func(node *ast.Node) bool {
 			if expression := utils.JSDocTypeCastExpression(node); expression != nil {
@@ -304,14 +361,14 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 			if utils.IsJSDocSyntaxNode(node) {
 				return false
 			}
-			runListeners(node.Kind, node)
+			registeredListeners.run(node.Kind, node)
 
 			switch node.Kind {
 			case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression:
 				kind := rule.ListenerOnNotAllowPattern(node.Kind)
-				runListeners(kind, node)
+				registeredListeners.run(kind, node)
 				node.ForEachChild(childVisitor)
-				runListeners(rule.ListenerOnExit(kind), node)
+				registeredListeners.run(rule.ListenerOnExit(kind), node)
 			default:
 				if ast.IsAssignmentExpression(node, true) {
 					expr := node.AsBinaryExpression()
@@ -323,7 +380,7 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 				}
 			}
 
-			runListeners(rule.ListenerOnExit(node.Kind), node)
+			registeredListeners.run(rule.ListenerOnExit(node.Kind), node)
 
 			return false
 		}
@@ -428,7 +485,7 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 				defer done()
 			}
 			for _, task := range shard.files {
-				lintFile(task, chk, &registeredListeners)
+				lintFile(task, chk, registeredListeners)
 			}
 		})
 	}
