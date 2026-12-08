@@ -1797,6 +1797,1463 @@ const cases: Case[] = [
     `,
     reports: 2,
   },
+  // Real community plugin rules exercising program.sourceFileToPackageName
+  // (direct, nested duplicate, scoped, @types, ambient compilerOptions.types,
+  // implicit jsx-runtime/tslib) and checked CommonJS JS.
+  {
+    name: 'no-floating-promises allowForKnownSafePromises matches compilerOptions.types @types/ambient declarations',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    compilerOptions: {
+      types: ['ambient'],
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'ambient' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/@types/ambient/package.json': JSON.stringify({
+        name: '@types/ambient',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/ambient/index.d.ts': [
+        'interface SafeTask extends Promise<void> {}',
+        'declare function runAmbient(): SafeTask;',
+      ].join('\n'),
+    },
+    code: `
+      declare function runRaw(): Promise<void>;
+      runAmbient();
+      runRaw();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises allowForKnownSafePromises matches depth-limited JS package admitted via shorter import path',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    compilerOptions: {
+      allowJs: true,
+      maxNodeModuleJsDepth: 2,
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'leaf' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/outer/package.json': JSON.stringify({
+        name: 'outer',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/outer/index.d.ts': [
+        'import { run } from "middle";',
+        'export declare const outerVal: typeof run;',
+      ].join('\n'),
+      'node_modules/middle/package.json': JSON.stringify({
+        name: 'middle',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/index.d.ts': [
+        'import { run } from "leaf";',
+        'export { run };',
+      ].join('\n'),
+      'node_modules/leaf/package.json': JSON.stringify({
+        name: 'leaf',
+        version: '1.0.0',
+        main: 'index.js',
+      }),
+      'node_modules/leaf/index.js': [
+        'export class SafeTask extends Promise {}',
+        'export function run() { return new SafeTask((r) => r()); }',
+      ].join('\n'),
+    },
+    code: `
+      import { outerVal } from 'outer';
+      import { run } from 'middle';
+      declare function runRaw(): Promise<void>;
+      void outerVal;
+      run();
+      runRaw();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises allowForKnownSafePromises ignores unused paths directory fallback',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    include: ['input.ts'],
+    compilerOptions: {
+      paths: { alias: ['./vendor/pkg/src/direct.d.ts', './vendor/pkg'] },
+      types: [],
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'vendored' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/facade/package.json': JSON.stringify({
+        name: 'facade',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/facade/index.d.ts': 'export { run } from "alias";\n',
+      'vendor/pkg/package.json': JSON.stringify({
+        name: 'vendored',
+        version: '1.0.0',
+        types: 'src/direct.d.ts',
+      }),
+      'vendor/pkg/src/direct.d.ts': [
+        'export interface SafeTask extends Promise<void> {}',
+        'export declare function run(): SafeTask;',
+      ].join('\n'),
+    },
+    code: `
+      import { run } from 'facade';
+      run();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises allowForKnownSafePromises matches @types manifest pointing to sibling directory',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    compilerOptions: {
+      types: ['ambient'],
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'ambient' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/@types/ambient/package.json': JSON.stringify({
+        name: '@types/ambient',
+        version: '1.0.0',
+        types: '../emitted/index.d.ts',
+      }),
+      'node_modules/@types/emitted/index.d.ts': [
+        'interface SafeTask extends Promise<void> {}',
+        'declare function runAmbient(): SafeTask;',
+      ].join('\n'),
+    },
+    code: `
+      declare function runRaw(): Promise<void>;
+      runAmbient();
+      runRaw();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises allowForKnownSafePromises does not bleed failed first typeRoot manifest into second typeRoot',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    compilerOptions: {
+      typeRoots: ['./node_modules/first', './node_modules/second'],
+      types: ['ambient'],
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'ghost' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/first/ambient/package.json': JSON.stringify({
+        name: 'ghost',
+        version: '1.0.0',
+        main: '../../second/ambient.mjs',
+      }),
+      'node_modules/second/ambient.mjs': 'export const x = 1;\n',
+      'node_modules/second/ambient.d.ts': [
+        'interface SafeTask extends Promise<void> {}',
+        'declare function runAmbient(): SafeTask;',
+      ].join('\n'),
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises allowForKnownSafePromises matches platform-specific arbitrary-extension declaration',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    compilerOptions: {
+      types: ['ambient'],
+      moduleSuffixes: ['.native'],
+      allowArbitraryExtensions: true,
+    },
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'ambient' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/@types/ambient/package.json': JSON.stringify({
+        name: '@types/ambient',
+        version: '1.0.0',
+        main: './theme.css',
+      }),
+      'node_modules/@types/ambient/theme.css': '.root {}\n',
+      'node_modules/@types/ambient/theme.d.css.native.ts': [
+        'interface SafeTask extends Promise<void> {}',
+        'declare function runAmbient(): SafeTask;',
+      ].join('\n'),
+    },
+    code: `
+      declare function runRaw(): Promise<void>;
+      runAmbient();
+      runRaw();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises allowForKnownSafePromises resolves direct and nested duplicate packages',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'pkg-shared' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-shared/package.json': JSON.stringify({
+        name: 'pkg-shared',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-shared/index.d.ts':
+        'export interface SafeTask extends Promise<void> { readonly __shared: true; }\nexport declare function runDirect(): SafeTask;\n',
+      'node_modules/pkg-nested/package.json': JSON.stringify({
+        name: 'pkg-nested',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-nested/index.d.ts':
+        'import type { SafeTask } from "pkg-shared";\nexport declare function runNested(): SafeTask;\n',
+      'node_modules/pkg-nested/node_modules/pkg-shared/package.json':
+        JSON.stringify({
+          name: 'pkg-shared',
+          version: '2.0.0',
+          types: 'index.d.ts',
+        }),
+      'node_modules/pkg-nested/node_modules/pkg-shared/index.d.ts':
+        'export interface SafeTask extends Promise<void> { readonly __nested: true; }\n',
+      'node_modules/pkg-other/package.json': JSON.stringify({
+        name: 'pkg-other',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-other/index.d.ts':
+        'export interface SafeTask extends Promise<void> { readonly __other: true; }\nexport declare function runOther(): SafeTask;\n',
+    },
+    code: `
+      import { runDirect } from 'pkg-shared';
+      import { runNested } from 'pkg-nested';
+      import { runOther } from 'pkg-other';
+      interface SafeTask extends Promise<void> { readonly __local: true; }
+      declare function runLocal(): SafeTask;
+      runDirect();
+      runNested();
+      runOther();
+      runLocal();
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-floating-promises allowForKnownSafeCalls matches scoped package declarations',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafeCalls: [
+          { from: 'package', name: 'dispatch', package: '@acme/tasks' },
+          { from: 'package', name: 'enqueue', package: '@acme/jobs' },
+        ],
+      },
+    ],
+    dependencies: {
+      'node_modules/@acme/tasks/package.json': JSON.stringify({
+        name: '@acme/tasks',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@acme/tasks/index.d.ts':
+        'export declare function dispatch(): Promise<void>;\nexport declare function unsafeRun(): Promise<void>;\n',
+      'node_modules/@types/acme__jobs/package.json': JSON.stringify({
+        name: '@types/acme__jobs',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/acme__jobs/index.d.ts':
+        'export declare function enqueue(): Promise<void>;\nexport declare function unsafeJob(): Promise<void>;\n',
+    },
+    code: `
+      import { dispatch, unsafeRun } from '@acme/tasks';
+      import { enqueue, unsafeJob } from '@acme/jobs';
+      dispatch();
+      unsafeRun();
+      enqueue();
+      unsafeJob();
+    `,
+    reports: 2,
+  },
+  {
+    name: 'no-floating-promises wildcard typeRoots assigns shared declaration to first root package (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'zeta' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/one', './node_modules/two'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/one/zeta/package.json': JSON.stringify({
+        name: '@types/zeta',
+        version: '1.0.0',
+        types: '../../lib/safe/index.d.ts',
+      }),
+      'node_modules/two/alfa/package.json': JSON.stringify({
+        name: '@types/alfa',
+        version: '1.0.0',
+        types: '../../lib/safe/index.d.ts',
+      }),
+      'node_modules/lib/safe/index.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises wildcard typeRoots assigns shared declaration to first root package (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'alfa' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/one', './node_modules/two'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/one/zeta/package.json': JSON.stringify({
+        name: '@types/zeta',
+        version: '1.0.0',
+        types: '../../lib/safe/index.d.ts',
+      }),
+      'node_modules/two/alfa/package.json': JSON.stringify({
+        name: '@types/alfa',
+        version: '1.0.0',
+        types: '../../lib/safe/index.d.ts',
+      }),
+      'node_modules/lib/safe/index.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises nested package in Unicode project path matches child package (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    fileName: '项目/input.ts',
+    include: ['项目/input.ts'],
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'child' },
+        ],
+      },
+    ],
+    dependencies: {
+      '项目/node_modules/outer/package.json': JSON.stringify({
+        name: 'outer',
+        version: '1.0.0',
+      }),
+      '项目/node_modules/outer/sub/package.json': JSON.stringify({
+        name: 'child',
+        version: '1.0.0',
+        types: '../gen/index.d.ts',
+      }),
+      '项目/node_modules/outer/gen/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      import { runAmbient } from 'outer/sub';
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises nested package in Unicode project path does not match parent package (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    fileName: '项目/input.ts',
+    include: ['项目/input.ts'],
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'outer' },
+        ],
+      },
+    ],
+    dependencies: {
+      '项目/node_modules/outer/package.json': JSON.stringify({
+        name: 'outer',
+        version: '1.0.0',
+      }),
+      '项目/node_modules/outer/sub/package.json': JSON.stringify({
+        name: 'child',
+        version: '1.0.0',
+        types: '../gen/index.d.ts',
+      }),
+      '项目/node_modules/outer/gen/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      import { runAmbient } from 'outer/sub';
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises wildcard typeRoots matches standalone declaration beside first root manifest',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'overrides' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/overrides', './node_modules/@types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/overrides/package.json': JSON.stringify({
+        name: 'overrides',
+        version: '1.0.0',
+      }),
+      'node_modules/overrides/ambient.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/@types/ambient/package.json': JSON.stringify({
+        name: '@types/ambient',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/ambient/index.d.ts':
+        'declare const SHADOWED: number;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises wildcard typeRoots traverses npm package imported by standalone declaration',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'tasks' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./types', './node_modules/@types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'types/ambient.d.ts':
+        'import { SafeTask } from "tasks";\ndeclare global { function runAmbient(): SafeTask; }\n',
+      'node_modules/tasks/package.json': JSON.stringify({
+        name: 'tasks',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/tasks/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\n',
+      'node_modules/@types/ambient/package.json': JSON.stringify({
+        name: '@types/ambient',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/ambient/index.d.ts':
+        'declare const SHADOWED: number;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises wildcard typeRoot assigns shared declaration by UTF-16 directory order (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'first' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/unicode-types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/unicode-types/𠀀/package.json': JSON.stringify({
+        name: 'first',
+        version: '1.0.0',
+        types: '../common.d.ts',
+      }),
+      'node_modules/unicode-types/Ａ/package.json': JSON.stringify({
+        name: 'second',
+        version: '1.0.0',
+        types: '../common.d.ts',
+      }),
+      'node_modules/unicode-types/common.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises wildcard typeRoot assigns shared declaration by UTF-16 directory order (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'second' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/unicode-types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/unicode-types/𠀀/package.json': JSON.stringify({
+        name: 'first',
+        version: '1.0.0',
+        types: '../common.d.ts',
+      }),
+      'node_modules/unicode-types/Ａ/package.json': JSON.stringify({
+        name: 'second',
+        version: '1.0.0',
+        types: '../common.d.ts',
+      }),
+      'node_modules/unicode-types/common.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises libReplacement does not reassign ambient alpha declaration to runtime-alias (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'alpha' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      lib: ['es2015', 'dom'],
+      libReplacement: true,
+      typeRoots: ['./node_modules/@types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+        name: '@typescript/lib-dom',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@typescript/lib-dom/index.d.ts':
+        '/// <reference types="alpha" />\ndeclare const DOM_REPLACED: number;\n',
+      'node_modules/@types/alpha/package.json': JSON.stringify({
+        name: '@types/alpha',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/alpha/index.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/@types/beta/package.json': JSON.stringify({
+        name: '@types/beta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/beta/index.d.ts':
+        'import "runtime-alias";\ndeclare const BETA: number;\n',
+      'node_modules/runtime-alias/package.json': JSON.stringify({
+        name: 'runtime-alias',
+        version: '1.0.0',
+        types: '../@types/alpha/index.d.ts',
+      }),
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises libReplacement does not reassign ambient alpha declaration to runtime-alias (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'runtime-alias' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      lib: ['es2015', 'dom'],
+      libReplacement: true,
+      typeRoots: ['./node_modules/@types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+        name: '@typescript/lib-dom',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@typescript/lib-dom/index.d.ts':
+        '/// <reference types="alpha" />\ndeclare const DOM_REPLACED: number;\n',
+      'node_modules/@types/alpha/package.json': JSON.stringify({
+        name: '@types/alpha',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/alpha/index.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/@types/beta/package.json': JSON.stringify({
+        name: '@types/beta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/beta/index.d.ts':
+        'import "runtime-alias";\ndeclare const BETA: number;\n',
+      'node_modules/runtime-alias/package.json': JSON.stringify({
+        name: 'runtime-alias',
+        version: '1.0.0',
+        types: '../@types/alpha/index.d.ts',
+      }),
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises explicit standalone declaration stays after wildcard expansion',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/company-types'],
+      types: ['*', 'alpha'],
+    },
+    dependencies: {
+      'node_modules/company-types/alpha.d.ts':
+        '/// <reference path="../sdk/index.d.ts" />\ndeclare const ALPHA: number;\n',
+      'node_modules/company-types/zeta/index.d.ts':
+        'import { SafeTask } from "sdk";\ndeclare global { function runSafe(): SafeTask; }\n',
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/sdk/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\n',
+    },
+    code: `
+      runSafe();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises paths manifest ts entry substituted to shipped d.ts preserves sdk package',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      paths: { 'sdk-api': ['./node_modules/sdk'] },
+    },
+    dependencies: {
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: './dist/api.ts',
+      }),
+      'node_modules/sdk/dist/api.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+    },
+    code: `
+      import { run } from 'sdk-api';
+      run();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises allowJs package types pointing to js entry preserves sdk package (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      allowJs: true,
+      maxNodeModuleJsDepth: 1,
+      paths: { 'sdk-api': ['./node_modules/sdk'] },
+    },
+    dependencies: {
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: './dist/api.js',
+        main: './other.js',
+      }),
+      'node_modules/sdk/dist/api.js':
+        '/** @extends {Promise<void>} */\nexport class SafeTask extends Promise {}\n/** @returns {SafeTask} */\nexport function run() { return new SafeTask(() => {}); }\n',
+      'node_modules/sdk/other.js': 'export const other = 1;\n',
+    },
+    code: `
+      import { run } from 'sdk-api';
+      run();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises allowJs package types pointing to js entry preserves sdk package (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'other-pkg' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      allowJs: true,
+      maxNodeModuleJsDepth: 1,
+      paths: { 'sdk-api': ['./node_modules/sdk'] },
+    },
+    dependencies: {
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: './dist/api.js',
+        main: './other.js',
+      }),
+      'node_modules/sdk/dist/api.js':
+        '/** @extends {Promise<void>} */\nexport class SafeTask extends Promise {}\n/** @returns {SafeTask} */\nexport function run() { return new SafeTask(() => {}); }\n',
+      'node_modules/sdk/other.js': 'export const other = 1;\n',
+    },
+    code: `
+      import { run } from 'sdk-api';
+      run();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises NodeNext ESM import skips directory candidate before explicit file substitution',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'preview' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      module: 'NodeNext',
+      moduleResolution: 'NodeNext',
+      paths: { 'sdk-api': ['./overrides', './overrides/index.js'] },
+    },
+    include: ['input.ts'],
+    dependencies: {
+      'overrides/package.json': JSON.stringify({
+        name: 'preview',
+        version: '1.0.0',
+      }),
+      'overrides/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+      'node_modules/esm-dep/package.json': JSON.stringify({
+        name: 'esm-dep',
+        version: '1.0.0',
+        type: 'module',
+        types: 'index.d.ts',
+      }),
+      'node_modules/esm-dep/index.d.ts': 'export { run } from "sdk-api";\n',
+    },
+    code: `
+      import { run } from 'esm-dep';
+      run();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises three typeRoots with earlier sibling preserves middle root standalone override (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'overrides' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: [
+        './node_modules/overrides',
+        './node_modules/middle',
+        './node_modules/last',
+      ],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/overrides/package.json': JSON.stringify({
+        name: 'overrides',
+        version: '1.0.0',
+      }),
+      'node_modules/overrides/ambient.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/borrow/package.json': JSON.stringify({
+        name: 'borrow',
+        version: '1.0.0',
+        types: '../overrides/ambient.d.ts',
+      }),
+      'node_modules/middle/alpha/package.json': JSON.stringify({
+        name: 'alpha',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/alpha/index.d.ts': 'declare const ALPHA: number;\n',
+      'node_modules/middle/ambient/index.d.ts':
+        'declare const SHADOWED: number;\n',
+      'node_modules/middle/zeta/package.json': JSON.stringify({
+        name: 'zeta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/zeta/index.d.ts':
+        'import "borrow";\ndeclare const ZETA: number;\n',
+      'node_modules/last/omega/package.json': JSON.stringify({
+        name: 'omega',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/last/omega/index.d.ts': 'declare const OMEGA: number;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises three typeRoots with earlier sibling preserves middle root standalone override (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'borrow' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: [
+        './node_modules/overrides',
+        './node_modules/middle',
+        './node_modules/last',
+      ],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/overrides/package.json': JSON.stringify({
+        name: 'overrides',
+        version: '1.0.0',
+      }),
+      'node_modules/overrides/ambient.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/borrow/package.json': JSON.stringify({
+        name: 'borrow',
+        version: '1.0.0',
+        types: '../overrides/ambient.d.ts',
+      }),
+      'node_modules/middle/alpha/package.json': JSON.stringify({
+        name: 'alpha',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/alpha/index.d.ts': 'declare const ALPHA: number;\n',
+      'node_modules/middle/ambient/index.d.ts':
+        'declare const SHADOWED: number;\n',
+      'node_modules/middle/zeta/package.json': JSON.stringify({
+        name: 'zeta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/zeta/index.d.ts':
+        'import "borrow";\ndeclare const ZETA: number;\n',
+      'node_modules/last/omega/package.json': JSON.stringify({
+        name: 'omega',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/last/omega/index.d.ts': 'declare const OMEGA: number;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises libReplacement preserves alpha package when declaration lives outside typeRoot (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'alpha' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      lib: ['es2015', 'dom'],
+      libReplacement: true,
+      typeRoots: ['./node_modules/@types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+        name: '@typescript/lib-dom',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@typescript/lib-dom/index.d.ts':
+        '/// <reference types="alpha" />\ndeclare const DOM_REPLACED: number;\n',
+      'node_modules/@types/alpha/package.json': JSON.stringify({
+        name: '@types/alpha',
+        version: '1.0.0',
+        types: '../../generated/alpha/index.d.ts',
+      }),
+      'node_modules/generated/alpha/index.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/@types/beta/package.json': JSON.stringify({
+        name: '@types/beta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/beta/index.d.ts':
+        'import "runtime-alias";\ndeclare const BETA: number;\n',
+      'node_modules/runtime-alias/package.json': JSON.stringify({
+        name: 'runtime-alias',
+        version: '1.0.0',
+        types: '../generated/alpha/index.d.ts',
+      }),
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises libReplacement preserves alpha package when declaration lives outside typeRoot (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'runtime-alias' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      lib: ['es2015', 'dom'],
+      libReplacement: true,
+      typeRoots: ['./node_modules/@types'],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+        name: '@typescript/lib-dom',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@typescript/lib-dom/index.d.ts':
+        '/// <reference types="alpha" />\ndeclare const DOM_REPLACED: number;\n',
+      'node_modules/@types/alpha/package.json': JSON.stringify({
+        name: '@types/alpha',
+        version: '1.0.0',
+        types: '../../generated/alpha/index.d.ts',
+      }),
+      'node_modules/generated/alpha/index.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/@types/beta/package.json': JSON.stringify({
+        name: '@types/beta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/beta/index.d.ts':
+        'import "runtime-alias";\ndeclare const BETA: number;\n',
+      'node_modules/runtime-alias/package.json': JSON.stringify({
+        name: 'runtime-alias',
+        version: '1.0.0',
+        types: '../generated/alpha/index.d.ts',
+      }),
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises unsuccessful paths candidate with exports does not steal sdk ownership (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      paths: {
+        client: ['./overrides/client', './node_modules/sdk'],
+      },
+    },
+    dependencies: {
+      'overrides/client/package.json': JSON.stringify({
+        name: 'preview',
+        version: '1.0.0',
+        types: './dist/index.d.ts',
+        exports: { '.': { types: './dist/index.d.ts' } },
+      }),
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/sdk/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+    },
+    code: `
+      import { run } from 'client';
+      run();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises unsuccessful paths candidate with exports does not steal sdk ownership (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'preview' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      paths: {
+        client: ['./overrides/client', './node_modules/sdk'],
+      },
+    },
+    dependencies: {
+      'overrides/client/package.json': JSON.stringify({
+        name: 'preview',
+        version: '1.0.0',
+        types: './dist/index.d.ts',
+        exports: { '.': { types: './dist/index.d.ts' } },
+      }),
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/sdk/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+    },
+    code: `
+      import { run } from 'client';
+      run();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises relative import entering rootDirs virtual root preserves sdk package',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      rootDirs: ['./node_modules/gateway/views', './generated/views'],
+    },
+    include: ['input.ts'],
+    dependencies: {
+      'node_modules/gateway/package.json': JSON.stringify({
+        name: 'gateway',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/gateway/index.d.ts': 'export { run } from "./views/sdk";\n',
+      'generated/views/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'generated/views/sdk/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+    },
+    code: `
+      import { run } from 'gateway';
+      run();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises explicit type-package subpath stays after wildcard expansion',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      types: ['*', 'alpha/extra'],
+    },
+    dependencies: {
+      'node_modules/@types/alpha/package.json': JSON.stringify({
+        name: '@types/alpha',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/alpha/index.d.ts': 'declare const ALPHA: number;\n',
+      'node_modules/@types/alpha/extra/index.d.ts':
+        '/// <reference path="../../../sdk/index.d.ts" />\ndeclare const EXTRA: number;\n',
+      'node_modules/@types/zeta/package.json': JSON.stringify({
+        name: '@types/zeta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/zeta/index.d.ts':
+        'import { SafeTask } from "sdk";\ndeclare global { function runSafe(): SafeTask; }\n',
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/sdk/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\n',
+    },
+    code: `
+      runSafe();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'only-throw-error allow package specifier and Error subclasses',
+    plugin: typedPlugin,
+    rule: 'only-throw-error',
+    options: [
+      {
+        allow: [{ from: 'package', name: 'AppError', package: 'pkg-err' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-err/package.json': JSON.stringify({
+        name: 'pkg-err',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-err/index.d.ts':
+        'export declare class AppError { code: string; }\n',
+    },
+    code: `
+      import { AppError } from 'pkg-err';
+      class SubError extends AppError {}
+      class CustomError extends Error {}
+      class Unrelated { code = 'x'; }
+      export function run(kind: number) {
+        if (kind === 0) throw new AppError();
+        if (kind === 1) throw new SubError();
+        if (kind === 2) throw new CustomError('ok');
+        if (kind === 3) throw new Unrelated();
+        throw 'boom';
+      }
+    `,
+    reports: 3,
+  },
+  {
+    name: 'prefer-promise-reject-errors allow package specifier',
+    plugin: typedPlugin,
+    rule: 'prefer-promise-reject-errors',
+    options: [
+      {
+        allow: [{ from: 'package', name: 'AppError', package: 'pkg-err' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-err/package.json': JSON.stringify({
+        name: 'pkg-err',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-err/index.d.ts':
+        'export declare class AppError { code: string; }\n',
+    },
+    code: `
+      import { AppError } from 'pkg-err';
+      export const ok1 = Promise.reject(new AppError());
+      export const ok2 = Promise.reject(new Error('ok'));
+      export const bad = Promise.reject('not-an-error');
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-misused-spread allow package specifier with class, promise, string and empty tuple',
+    plugin: typedPlugin,
+    rule: 'no-misused-spread',
+    options: [
+      {
+        allow: [{ from: 'package', name: 'SafeBag', package: 'pkg-bag' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-bag/package.json': JSON.stringify({
+        name: 'pkg-bag',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-bag/index.d.ts':
+        'export declare class SafeBag { count: number; }\n',
+    },
+    code: `
+      import { SafeBag } from 'pkg-bag';
+      class Box { value = 1; method() { return this.value; } }
+      declare const bag: SafeBag;
+      declare const promise: Promise<number>;
+      declare const text: string;
+      const empty: [] = [];
+      const plain = { a: 1 };
+      export const okBag = { ...bag };
+      export const okEmpty = [...empty];
+      export const okPlain = { ...plain };
+      export const badPromise = { ...promise };
+      export const badClass = { ...new Box() };
+      export const badString = [...text];
+    `,
+    reports: 3,
+  },
+  {
+    name: 'no-deprecated allow package specifier filters allowed vs disallowed package deprecations',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    options: [
+      {
+        allow: [{ from: 'package', name: 'LegacyApi', package: 'pkg-legacy' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-legacy/package.json': JSON.stringify({
+        name: 'pkg-legacy',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-legacy/index.d.ts': [
+        '/** @deprecated */',
+        'export declare function LegacyApi(): void;',
+        '/** @deprecated */',
+        'export declare function OtherOld(): void;',
+      ].join('\n'),
+    },
+    code: `
+      import { LegacyApi, OtherOld } from 'pkg-legacy';
+      LegacyApi();
+      OtherOld();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'restrict-template-expressions allow package specifier and subtype',
+    plugin: typedPlugin,
+    rule: 'restrict-template-expressions',
+    options: [
+      {
+        allow: [{ from: 'package', name: 'Formatted', package: 'pkg-fmt' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/pkg-fmt/package.json': JSON.stringify({
+        name: 'pkg-fmt',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-fmt/index.d.ts':
+        'export interface Formatted { raw: string; }\n',
+    },
+    code: `
+      import type { Formatted } from 'pkg-fmt';
+      interface SubFormatted extends Formatted { extra: number; }
+      interface Plain { a: number; }
+      declare const sub: SubFormatted;
+      declare const plain: Plain;
+      export const ok = \`\${sub}\`;
+      export const bad = \`\${plain}\`;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-deprecated with implicit react-jsx and importHelpers packages',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    extension: 'tsx',
+    compilerOptions: {
+      jsx: 'react-jsx',
+      importHelpers: true,
+      target: 'ES2017',
+    },
+    options: [
+      {
+        allow: [{ from: 'package', name: 'SafeLegacy', package: 'pkg-ui' }],
+      },
+    ],
+    dependencies: {
+      'node_modules/react/package.json': JSON.stringify({
+        name: 'react',
+        version: '18.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/react/index.d.ts': 'export {};\n',
+      'node_modules/react/jsx-runtime.d.ts': [
+        'export declare function jsx(type: unknown, props: unknown): unknown;',
+        'export declare function jsxs(type: unknown, props: unknown): unknown;',
+        'export declare const Fragment: symbol;',
+        'export namespace JSX { interface IntrinsicElements { div: { title?: string }; } }',
+      ].join('\n'),
+      'node_modules/tslib/package.json': JSON.stringify({
+        name: 'tslib',
+        version: '2.6.0',
+        types: 'tslib.d.ts',
+      }),
+      'node_modules/tslib/tslib.d.ts':
+        'export declare function __assign(t: any, ...args: any[]): any;\n',
+      'node_modules/pkg-ui/package.json': JSON.stringify({
+        name: 'pkg-ui',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/pkg-ui/index.d.ts': [
+        '/** @deprecated */',
+        'export declare function SafeLegacy(): string;',
+        '/** @deprecated */',
+        'export declare function OldWidget(): string;',
+      ].join('\n'),
+    },
+    code: `
+      import { SafeLegacy, OldWidget } from 'pkg-ui';
+      export const view = <div title={SafeLegacy()}>{OldWidget()}</div>;
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-deprecated in checked CommonJS JS with exports and function property assignments',
+    plugin: typedPlugin,
+    rule: 'no-deprecated',
+    extension: 'js',
+    dependencies: {
+      'legacy-cjs.js': [
+        'function widget() { return 1; }',
+        '/** @deprecated Use widget.v2 */',
+        'widget.v1 = 1;',
+        'widget.v2 = 2;',
+        '/** @deprecated Use fresh */',
+        'exports.oldHelper = function () { return 0; };',
+        'exports.widget = widget;',
+      ].join('\n'),
+    },
+    code: `
+      const cjs = require('./legacy-cjs.js');
+      export const a = cjs.oldHelper();
+      export const b = cjs.widget.v1;
+      export const c = cjs.widget.v2;
+    `,
+    reports: 2,
+  },
 ];
 
 function normMessages(messages: any[]) {
@@ -2243,5 +3700,172 @@ export const used = plain.a;
     } finally {
       await cleanupTempDir(directory);
     }
+  }
+});
+
+test('custom typed rule using TS 6 compiler APIs (isNullableType, getNonOptionalType, symbol.parent, node.symbol, sourceFileToPackageName) matches ESLint', async () => {
+  const directory = mkdtempSync(
+    resolve(root, 'packages/rslint-test-tools/.type-services-'),
+  );
+  const file = resolve(directory, 'input.ts');
+  const config = resolve(directory, 'tsconfig.json');
+  const code = [
+    'import { createStore } from "effector";',
+    'export interface Holder { req: { value: number }; opt?: { value: number }; }',
+    'export class Service {',
+    '  run(h: Holder | undefined) {',
+    '    const a = h?.req.value;',
+    '    const b = h?.opt?.value;',
+    '    return [a, b, createStore(1)];',
+    '  }',
+    '}',
+    'export enum Status { Active = 1 }',
+    'export const maybe: string | null = null;',
+  ].join('\n');
+  writeFileSync(file, code + '\n');
+  writeFileSync(
+    config,
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        target: 'ES2022',
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        skipLibCheck: true,
+      },
+      include: ['input.ts'],
+    }),
+  );
+
+  const customRule = {
+    meta: {
+      type: 'problem' as const,
+      schema: [],
+      messages: {
+        info: '{{text}}',
+      },
+    },
+    create(context: any) {
+      const services = context.sourceCode.parserServices;
+      const checker = services.program.getTypeChecker();
+      const report = (node: any, text: string) =>
+        context.report({ node, messageId: 'info', data: { text } });
+
+      return {
+        Program(node: any) {
+          const pkgMap = services.program
+            .sourceFileToPackageName as ReadonlyMap<string, string>;
+          const effectorEntries = [...pkgMap.entries()].filter(([, name]) =>
+            name.startsWith('effector'),
+          );
+          const hasAll = effectorEntries.every(
+            ([key, val]) => pkgMap.has(key) && pkgMap.get(key) === val,
+          );
+          report(
+            node,
+            `pkg:${pkgMap.size > 0}:${effectorEntries.length > 0}:${hasAll}`,
+          );
+        },
+        MethodDefinition(node: any) {
+          const tsNode = services.esTreeNodeToTSNodeMap.get(node);
+          const sym = tsNode.symbol;
+          report(
+            node,
+            `method:${sym?.name ?? 'none'}:parent=${sym?.parent?.name ?? 'none'}`,
+          );
+        },
+        TSEnumMember(node: any) {
+          const tsNode = services.esTreeNodeToTSNodeMap.get(node);
+          const sym = tsNode.symbol;
+          report(
+            node,
+            `enumMember:${sym?.name ?? 'none'}:parent=${sym?.parent?.name ?? 'none'}`,
+          );
+        },
+        MemberExpression(node: any) {
+          const tsNode = services.esTreeNodeToTSNodeMap.get(node);
+          const type = checker.getTypeAtLocation(tsNode);
+          const nonOpt = type.getNonOptionalType();
+          report(
+            node,
+            `member:${node.property.name}:nullable=${type.isNullableType()}:nonOptChanged=${nonOpt !== type}:nonOptNullable=${nonOpt.isNullableType()}`,
+          );
+        },
+        VariableDeclarator(node: any) {
+          if (node.id?.name !== 'maybe') return;
+          const tsNode = services.esTreeNodeToTSNodeMap.get(node);
+          const type = checker.getTypeAtLocation(tsNode);
+          report(
+            node,
+            `var:${tsNode.symbol?.name ?? 'none'}:nullable=${type.isNullableType()}`,
+          );
+        },
+      };
+    },
+  };
+
+  const host = harness.createHost();
+  try {
+    const descriptor = host.request({
+      method: 'init',
+      config,
+    }) as TypeServiceDescriptor;
+    const encoded = host.request({ method: 'project', file });
+    const frame = Buffer.from(encoded.frame, 'base64');
+    const projection = {
+      ...encoded,
+      tree: Buffer.from(encoded.tree, 'base64'),
+    };
+    const plugin = { rules: { 'ts6-apis': customRule } };
+    const eslint = new Linter();
+    const expected = eslint.verify(
+      code + '\n',
+      [
+        {
+          files: ['**/*.ts'],
+          languageOptions: {
+            parser: tsParser,
+            parserOptions: { project: config, tsconfigRootDir: directory },
+          },
+          plugins: { custom: plugin },
+          rules: { 'custom/ts6-apis': 'error' },
+        },
+      ],
+      { filename: file },
+    );
+    expect(expected.filter((m) => m.fatal)).toEqual([]);
+    expect(expected.length).toBeGreaterThanOrEqual(7);
+
+    const client = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host.request({ method: 'query', query }), 'base64'),
+      host.source,
+      { maxFactsBytes: 1 << 20 },
+    );
+    try {
+      const handle = client.file(projection.binding);
+      const result = lintFile(
+        {
+          filePath: file,
+          frame,
+          rules: { 'custom/ts6-apis': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        { rules: new Map([['custom/ts6-apis', customRule]]) } as any,
+        handle.parserServicesFactory(projection),
+      );
+      expect(result.parseError).toBeUndefined();
+      expect(result.ruleErrors).toBeUndefined();
+      expect(normResult(result, code + '\n')).toEqual(normMessages(expected));
+    } finally {
+      client.close();
+    }
+  } finally {
+    tsParser.clearCaches();
+    await host.close();
+    await cleanupTempDir(directory);
   }
 });

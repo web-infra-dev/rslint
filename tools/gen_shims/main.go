@@ -86,6 +86,7 @@ func main() {
 		"locale",
 		"module",
 		"nodebuilder",
+		"packagejson",
 		"printer",
 		"project",
 		"project/logging",

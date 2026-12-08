@@ -27,7 +27,7 @@ func documentation(c *checker.Checker, declarations []*ast.Node, active map[*ast
 		if isJSDocTypeAlias(decl) {
 			nodes = []*ast.Node{decl, decl.Parent}
 		}
-		if decl.Kind == ast.KindJSDocSignature && decl.Parent != nil && decl.Parent.Kind == ast.KindJSDocOverloadTag && decl.Parent.Parent != nil {
+		if isJSDocOverloadSignature(decl) && decl.Parent.Parent != nil {
 			nodes = []*ast.Node{decl.Parent.Parent}
 		}
 		for _, node := range nodes {
@@ -252,7 +252,7 @@ func fileJSDocIndices(file *ast.SourceFile, table *encoder.NodeIndexTable) *jsDo
 				inDoc = n.Flags&ast.NodeFlagsReparsed == 0
 				authored = pending[n]
 				delete(pending, n)
-			} else if n.Flags&ast.NodeFlagsJSDoc == 0 {
+			} else if n.Flags&ast.NodeFlagsJSDoc == 0 || n.Flags&ast.NodeFlagsReparsed != 0 {
 				inDoc = false
 			}
 			if inDoc && authored {
@@ -271,7 +271,7 @@ func fileJSDocIndices(file *ast.SourceFile, table *encoder.NodeIndexTable) *jsDo
 }
 
 func jsDocLookupPos(node *ast.Node) int {
-	if node.Kind == ast.KindJSDocSignature && node.Parent != nil && node.Parent.Kind == ast.KindJSDocOverloadTag {
+	if isJSDocOverloadSignature(node) {
 		return node.Parent.TagName().Pos()
 	}
 	return node.Pos()
@@ -319,6 +319,37 @@ func boundJSDocDeclaration(source *ast.Node) *ast.Node {
 		}
 	}
 	return nil
+}
+
+func boundJSDocSymbol(source *ast.Node) *ast.Symbol {
+	if reparsed := ast.GetReparsedNodeForNode(source); reparsed != source {
+		if sym := reparsed.Symbol(); sym != nil {
+			return sym
+		}
+	}
+	// tsgo reparses `@overload` tags into function/method/constructor declarations
+	// whose symbol is the host function (not TypeScript 6's synthetic `__type`
+	// literal symbol), so do not misreport the host function symbol here.
+	if isJSDocOverloadSignature(source) {
+		return nil
+	}
+	bound := boundJSDocDeclaration(source)
+	if bound == nil {
+		return nil
+	}
+	// Array JSDocTypeLiteral (`@typedef {Object[]}`) reparses to
+	// ArrayTypeNode(ElementType: TypeLiteralNode) at the same Loc; the
+	// __type symbol lives on the inner TypeLiteralNode.
+	if source.Kind == ast.KindJSDocTypeLiteral && bound.Kind == ast.KindArrayType {
+		if elem := bound.AsArrayTypeNode().ElementType; elem != nil {
+			bound = elem
+		}
+	}
+	return bound.Symbol()
+}
+
+func isJSDocOverloadSignature(node *ast.Node) bool {
+	return node.Kind == ast.KindJSDocSignature && node.Parent != nil && node.Parent.Kind == ast.KindJSDocOverloadTag
 }
 
 func sourceJSDocDeclaration(node *ast.Node) *ast.Node {
@@ -437,7 +468,7 @@ func visibleJSDocLocal(symbol *ast.Symbol, meaning ast.SymbolFlags) bool {
 }
 
 func isSourceJSDocNode(source, node *ast.Node) bool {
-	if source.Kind == ast.KindJSDocSignature && source.Parent != nil && source.Parent.Kind == ast.KindJSDocOverloadTag {
+	if isJSDocOverloadSignature(source) {
 		// The native overload declaration uses just the @overload tag name's range.
 		if ast.IsFunctionLike(node) && node.Loc == source.Parent.TagName().Loc {
 			return true

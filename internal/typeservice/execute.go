@@ -47,7 +47,7 @@ var publicObjectFlags = [...]struct {
 
 func directRecordKind(op Operation) Operation {
 	switch op {
-	case "type", "fromTypeNode", "context", "constraint", "apparent", "baseLiteral", "nonNullable",
+	case "type", "fromTypeNode", "context", "constraint", "apparent", "baseLiteral", "nonNullable", "nonOptional",
 		"errorType", "anyType", "unknownType", "stringType", "numberType", "booleanType",
 		"bigIntType", "eSSymbolType", "nonPrimitiveType", "neverType", "nullType", "undefinedType",
 		"trueType", "falseType", "stringLiteralType", "numberLiteralType", "bigIntLiteralType",
@@ -242,7 +242,19 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 			}
 			return Handle(s.typeID(c.GetContextualType(native, checker.ContextFlagsNone))), nil
 		case "declarationSymbol":
-			return Handle(s.symbolID(native.Symbol())), nil
+			if isLeftBoundAssignment(native) {
+				return Handle(0), nil
+			}
+			sym := native.Symbol()
+			if sym == nil && (native.Kind == ast.KindPropertyAccessExpression || native.Kind == ast.KindElementAccessExpression) &&
+				native.Parent != nil && native.Parent.Kind == ast.KindBinaryExpression &&
+				native.Parent.AsBinaryExpression().Left == native && isLeftBoundAssignment(native.Parent) {
+				sym = native.Parent.Symbol()
+			}
+			if sym == nil && native.Flags&ast.NodeFlagsJSDoc != 0 {
+				sym = boundJSDocSymbol(native)
+			}
+			return Handle(s.symbolID(sym)), nil
 		case "symbol":
 			if native.Kind == ast.KindSourceFile && !ast.IsExternalModule(native.AsSourceFile()) {
 				return Handle(0), nil
@@ -339,6 +351,10 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 			return Handle(s.typeID(c.GetBaseTypeOfLiteralType(t))), nil
 		case "nonNullable":
 			return Handle(s.typeID(c.GetNonNullableType(t))), nil
+		case "isNullable":
+			return Boolean(c.IsNullableType(t)), nil
+		case "nonOptional":
+			return Handle(s.typeID(c.GetNonOptionalType(t))), nil
 		case "awaited":
 			return Handle(s.typeID(checker.Checker_getAwaitedType(c, t))), nil
 		case "widened":
@@ -441,11 +457,16 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 			return Handle(s.typeID(c.GetTypeOfSymbol(sym))), nil
 		case "symbolRecord":
 			declarations, value := symbolDeclarations(sym, true)
+			for i, decl := range declarations {
+				declarations[i] = publicDeclarationNode(decl)
+			}
+			value = publicDeclarationNode(value)
 			return &SymbolFact{
 				Name:        symbolName(sym),
 				EscapedName: ast.EscapeSymbolName(sym.Name),
 				Flags:       uint32(sym.Flags & publicSymbolFlagsMask),
 				CheckFlags:  jsCheckFlags(sym.CheckFlags),
+				Parent:      s.symbolID(sym.Parent),
 				nodes:       declarations,
 				valueNode:   value,
 			}, nil

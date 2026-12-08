@@ -58,6 +58,7 @@ type sourceBackend interface {
 	isSourceFileFromExternalLibrary(file *ast.SourceFile) bool
 	contentMapperExtensions() []string
 	packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string
+	sourceFilePackageNames() []PackageNameEntry
 }
 
 // typeBackend is an optional private capability adapter. Its absence is not a
@@ -575,6 +576,14 @@ func (p *Program) IsSourceFileFromExternalLibrary(file *ast.SourceFile) bool {
 }
 
 type packageNamesCacheKey struct{}
+type orderedPackageNamesCacheKey struct{}
+
+// PackageNameEntry maps a canonical source file path (including redirected
+// duplicate package installs) to its npm package name in discovery order.
+type PackageNameEntry struct {
+	Path tspath.Path
+	Name string
+}
 
 // PackageNamesForSourceFile returns package identities reconstructed from the
 // source generation's module and type-reference resolution caches.
@@ -588,40 +597,16 @@ func (p *Program) PackageNamesForSourceFile(file *ast.SourceFile) []string {
 	return names[file.Path()]
 }
 
-func packageNamesFromResolutions(
-	getSourceFile func(string) *ast.SourceFile,
-	moduleResolutions map[tspath.Path]module.ModeAwareCache[*module.ResolvedModule],
-	typeResolutions map[tspath.Path]module.ModeAwareCache[*module.ResolvedTypeReferenceDirective],
-) map[tspath.Path][]string {
-	names := make(map[tspath.Path][]string)
-	add := func(fileName string, packageID module.PackageId) {
-		if packageID.Name == "" {
-			return
-		}
-		file := getSourceFile(fileName)
-		if file == nil {
-			return
-		}
-		name := packageID.PackageName()
-		if !slices.Contains(names[file.Path()], name) {
-			names[file.Path()] = append(names[file.Path()], name)
-		}
+// SourceFilePackageNames returns canonical-path-to-package-name mappings in
+// program discovery order (matching TypeScript's sourceFileToPackageName),
+// preserving redirected duplicate package installs alongside retained files.
+func (p *Program) SourceFilePackageNames() []PackageNameEntry {
+	if !p.IsValid() {
+		return nil
 	}
-	for _, resolutions := range moduleResolutions {
-		for _, resolution := range resolutions {
-			if resolution != nil {
-				add(resolution.ResolvedFileName, resolution.PackageId)
-			}
-		}
-	}
-	for _, resolutions := range typeResolutions {
-		for _, resolution := range resolutions {
-			if resolution != nil {
-				add(resolution.ResolvedFileName, resolution.PackageId)
-			}
-		}
-	}
-	return names
+	return Cached(p, orderedPackageNamesCacheKey{}, func() []PackageNameEntry {
+		return p.source.sourceFilePackageNames()
+	})
 }
 
 func (b *compilerBackend) sourceFiles() []*ast.SourceFile { return b.raw.SourceFiles() }
@@ -678,13 +663,6 @@ func (b *compilerBackend) contentMapperExtensions() []string {
 	return b.raw.CommandLine().ContentMapperExtensions()
 }
 func (b *compilerBackend) knownSourceFileName(string) string { return "" }
-func (b *compilerBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string {
-	return packageNamesFromResolutions(
-		getSourceFile,
-		b.raw.GetResolvedModules(),
-		b.raw.GetResolvedTypeReferenceDirectives(),
-	)
-}
 
 // tsgo's DeclarationTransformer calls unlocked EmitResolver.*Unsafe methods
 // when isolatedDeclarations is enabled. Gate checker borrows with a shared
@@ -840,5 +818,31 @@ func (s *parsedBackend) isSourceFileDefaultLibrary(file *ast.SourceFile) bool {
 func (s *parsedBackend) isSourceFileFromExternalLibrary(*ast.SourceFile) bool { return false }
 func (s *parsedBackend) contentMapperExtensions() []string                    { return nil }
 func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.Path][]string {
-	return packageNamesFromResolutions(getSourceFile, s.resolvedModules, nil)
+	return packageNamesFromResolutions(getSourceFile, s.resolvedModules, nil, nil, nil)
+}
+func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
+	if len(s.resolvedModules) == 0 {
+		return nil
+	}
+	caseSensitive := s.fs != nil && s.fs.UseCaseSensitiveFileNames()
+	var entries []PackageNameEntry
+	seen := make(map[tspath.Path]bool)
+	for _, file := range s.files {
+		for _, imp := range file.Imports() {
+			mode := s.modeForUsageLocation(file, imp)
+			res := s.resolvedModule(file, imp.Text(), mode)
+			if res == nil || !res.IsResolved() || res.PackageId.Name == "" {
+				continue
+			}
+			path := tspath.ToPath(res.ResolvedFileName, s.currentDirectory, caseSensitive)
+			if !seen[path] {
+				seen[path] = true
+				entries = append(entries, PackageNameEntry{
+					Path: path,
+					Name: res.PackageId.PackageName(),
+				})
+			}
+		}
+	}
+	return entries
 }

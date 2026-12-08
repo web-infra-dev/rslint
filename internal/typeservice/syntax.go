@@ -302,22 +302,46 @@ func isJSDocOverloadDeclaration(decl *ast.Node) bool {
 	return decl.Flags&ast.NodeFlagsReparsed != 0 && (ast.IsFunctionDeclaration(decl) || ast.IsMethodDeclaration(decl) || ast.IsConstructorDeclaration(decl))
 }
 
+// isLeftBoundAssignment reports whether tsgo binds an assignment symbol on the
+// BinaryExpression where TypeScript 6 exposes it on bin.Left (static property
+// and CommonJS exports property assignments).
+func isLeftBoundAssignment(node *ast.Node) bool {
+	if node == nil || node.Kind != ast.KindBinaryExpression {
+		return false
+	}
+	switch ast.GetAssignmentDeclarationKind(node) {
+	case ast.JSDeclarationKindExportsProperty:
+		return true
+	case ast.JSDeclarationKindProperty:
+		return !ast.HasDynamicName(node)
+	default:
+		return false
+	}
+}
+
+func publicDeclarationNode(decl *ast.Node) *ast.Node {
+	if isLeftBoundAssignment(decl) {
+		return decl.AsBinaryExpression().Left
+	}
+	return decl
+}
+
 // Choose the authored value, or the first declaration for a type-only link.
 func symbolTargetDeclaration(symbol *ast.Symbol) *ast.Node {
 	value := symbol.ValueDeclaration
 	if value != nil && !isJSDocOverloadDeclaration(value) {
-		return value
+		return publicDeclarationNode(value)
 	}
 	afterValue := value == nil
 	for _, decl := range symbol.Declarations {
 		if afterValue && !isJSDocOverloadDeclaration(decl) {
-			return decl
+			return publicDeclarationNode(decl)
 		}
 		if decl == value {
 			afterValue = true
 		}
 	}
-	return value
+	return publicDeclarationNode(value)
 }
 
 func symbolDeclarations(symbol *ast.Symbol, snapshot bool) ([]*ast.Node, *ast.Node) {

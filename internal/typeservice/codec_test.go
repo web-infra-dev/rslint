@@ -34,6 +34,7 @@ func TestEncodePacketSymbolFactSymmetricNodes(t *testing.T) {
 		EscapedName:      "Widget",
 		Flags:            uint32(ast.SymbolFlagsInterface | ast.SymbolFlagsTransient),
 		CheckFlags:       42,
+		Parent:           99,
 		Declarations:     []NodeRef{declA, declB},
 		ValueDeclaration: &declB,
 	}
@@ -41,7 +42,7 @@ func TestEncodePacketSymbolFactSymmetricNodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(pkt[:4]) != "RTS5" || readU32(pkt, 4) != packetSymbol {
+	if string(pkt[:4]) != "RTS6" || readU32(pkt, 4) != packetSymbol {
 		t.Fatalf("unexpected header: %q kind=%d", pkt[:4], readU32(pkt, 4))
 	}
 	if got := readUTF16(t, pkt, readU32(pkt, 8)); got != "Widget" {
@@ -50,7 +51,13 @@ func TestEncodePacketSymbolFactSymmetricNodes(t *testing.T) {
 	if got := readU32(pkt, 28); got != 43 {
 		t.Fatalf("checkFlags+1=%d, want 43", got)
 	}
+	if got := readU32(pkt, 32); got != 99 {
+		t.Fatalf("parent=%d, want 99", got)
+	}
 	declAt := readU32(pkt, 20)
+	if declAt < 36 {
+		t.Fatalf("variable section offset %d overlaps 36-byte SymbolFact header", declAt)
+	}
 	if count := readU32(pkt, declAt); count != 2 {
 		t.Fatalf("decl count=%d, want 2", count)
 	}
@@ -98,6 +105,27 @@ func TestEncodePacketOptionalCollectionsAndLiterals(t *testing.T) {
 	}
 	if got := math.Float64frombits(binary.LittleEndian.Uint64(numLit[12:20])); got != 3.5 {
 		t.Fatalf("number literal=%v, want 3.5", got)
+	}
+
+	symWithParent, err := EncodePacket(&SymbolFact{
+		Name:        "member",
+		EscapedName: "member",
+		Flags:       4,
+		Parent:      77,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readU32(symWithParent, 4) != packetSymbol || readU32(symWithParent, 32) != 77 {
+		t.Fatalf("unexpected SymbolFact parent encoding: kind=%d parent=%d", readU32(symWithParent, 4), readU32(symWithParent, 32))
+	}
+
+	symNoParent, err := EncodePacket(&SymbolFact{Name: "local", EscapedName: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readU32(symNoParent, 32) != 0 {
+		t.Fatalf("expected 0 parent ID for top-level SymbolFact, got %d", readU32(symNoParent, 32))
 	}
 }
 

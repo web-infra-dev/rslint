@@ -8,6 +8,8 @@ import { encodeBinaryTypeQuery } from '../src/languages/js/type-service-request-
 import { createPluginLintHostWithRpc } from '../src/eslint-plugin/host.js';
 import * as workerPoolMod from '../src/eslint-plugin/worker-pool.js';
 import { PluginTypeServices } from '../src/eslint-plugin/type-service-host.js';
+import { WorkerTypeServices } from '../src/eslint-plugin/type-service-worker.js';
+import { MessageChannel, type MessagePort } from 'node:worker_threads';
 import { resolveTypeServiceReply } from '../src/internal/plugin-type-service.js';
 import type {
   TypeServiceHostRequest,
@@ -625,14 +627,14 @@ describe('PluginTypeServices', () => {
     });
   });
 
-  test('respects Go non-cacheable RTS5 bit-31 flag, detaches base64 slabs, preserves close() precedence, and aborts in-flight queries', async () => {
+  test('respects Go non-cacheable RTS6 bit-31 flag, detaches base64 slabs, preserves close() precedence, and aborts in-flight queries', async () => {
     const host = new PluginTypeServices();
     const ac = new AbortController();
 
-    // Build an RTS5 packet with bit 31 set (non-cacheable mutable symbolRecord).
+    // Build an RTS6 packet with bit 31 set (non-cacheable mutable symbolRecord).
     const nonCacheable = new Uint8Array(12);
     const ncView = new DataView(nonCacheable.buffer);
-    ncView.setUint32(0, 0x35535452, true); // "RTS5"
+    ncView.setUint32(0, 0x36535452, true); // "RTS6"
     ncView.setUint32(4, 6 | 0x80000000, true); // packetSymbol | non-cacheable
     ncView.setUint32(8, 0, true);
 
@@ -902,6 +904,8 @@ describe('encodeBinaryTypeQuery', () => {
       33,
     );
     expectOpCode({ generation: 1, op: 'classThisType', args: { id: 7 } }, 61);
+    expectOpCode({ generation: 1, op: 'isNullable', args: { id: 7 } }, 62);
+    expectOpCode({ generation: 1, op: 'nonOptional', args: { id: 7 } }, 63);
     expectOpCode({ generation: 1, op: 'symbolRecord', args: { id: 8 } }, 79);
     expectOpCode(
       { generation: 1, op: 'signatureJSDocTags', args: { id: 9 } },
@@ -1068,6 +1072,153 @@ describe('createPluginLintHostWithRpc lazy RPC activation', () => {
     } finally {
       spyAttach.mockRestore();
       spyPool.mockRestore();
+    }
+  });
+});
+
+describe('WorkerTypeServices program.sourceFileToPackageName ReadonlyMap', () => {
+  test('exposes full frozen ReadonlyMap with lazy load, Map reflection, and post-retire iterator guards', () => {
+    const { port1: parentPort, port2: hostPort } = new MessageChannel();
+    const worker = new WorkerTypeServices(parentPort);
+
+    let openCalls = 0;
+    let hostBridgePort: MessagePort | undefined;
+    const workerDesc = {
+      generation: 1,
+      currentDirectory: '/repo',
+      compilerOptions: {},
+      sources: [
+        {
+          fileName: '/repo/src/index.ts',
+          path: '/repo/src/index.ts',
+          packages: [],
+          external: false,
+          defaultLibrary: false,
+          isDeclarationFile: false,
+        },
+        {
+          fileName: '/repo/node_modules/Alpha/index.d.ts',
+          path: '/repo/node_modules/alpha/index.d.ts',
+          packages: ['alpha/index.d.ts'],
+          external: true,
+          defaultLibrary: false,
+          isDeclarationFile: true,
+        },
+        {
+          fileName: '/repo/node_modules/Beta/index.d.ts',
+          path: '/repo/node_modules/beta/index.d.ts',
+          packages: ['beta/index.d.ts'],
+          external: true,
+          defaultLibrary: false,
+          isDeclarationFile: true,
+        },
+      ],
+      packageNames: [
+        { path: '/repo/node_modules/alpha/index.d.ts', name: 'alpha' },
+        { path: '/repo/node_modules/beta/index.d.ts', name: 'beta' },
+        {
+          path: '/repo/node_modules/beta/node_modules/alpha/index.d.ts',
+          name: 'alpha',
+        },
+      ],
+    };
+
+    // Intercept bridge initialization and pre-queue the `open` reply for reqId 1
+    // so synchronous `receiveMessageOnPort` completes immediately on the same thread.
+    parentPort.postMessage = ((msg: any) => {
+      if (msg?.kind === 'type-bridge' && msg.port) {
+        openCalls++;
+        hostBridgePort = msg.port as MessagePort;
+        hostBridgePort.postMessage({
+          reqId: 1,
+          result: { descriptor: workerDesc },
+        });
+      }
+    }) as typeof parentPort.postMessage;
+
+    const lease = worker.file(
+      {
+        session: 's-pkg',
+        binding: { generation: 1, sourceFileName: '/repo/src/index.ts' },
+      },
+      1,
+    );
+    try {
+      const services = lease.services({} as any);
+      const prog = services.program!;
+      const pkgMap = prog.sourceFileToPackageName;
+
+      // Lazy: merely reading `program.sourceFileToPackageName` must not trigger open().
+      expect(openCalls).toBe(0);
+      expect(Object.isFrozen(pkgMap)).toBe(true);
+      expect(Object.prototype.toString.call(pkgMap)).toBe('[object Map]');
+      expect(Object.keys(pkgMap)).toEqual([]);
+      expect(pkgMap[Symbol.iterator]).toBe(pkgMap.entries);
+      expect(openCalls).toBe(0);
+
+      // First query loads descriptor lazily and exposes canonical path entries
+      // in descriptor.packageNames order (including redirected nested installs).
+      expect(pkgMap.size).toBe(3);
+      expect(openCalls).toBe(1);
+      expect(pkgMap.has('/repo/node_modules/alpha/index.d.ts')).toBe(true);
+      expect(pkgMap.has('/repo/node_modules/Alpha/index.d.ts')).toBe(false);
+      expect(
+        pkgMap.has('/repo/node_modules/beta/node_modules/alpha/index.d.ts'),
+      ).toBe(true);
+      expect(pkgMap.get('/repo/node_modules/alpha/index.d.ts')).toBe('alpha');
+      expect([...pkgMap.keys()]).toEqual([
+        '/repo/node_modules/alpha/index.d.ts',
+        '/repo/node_modules/beta/index.d.ts',
+        '/repo/node_modules/beta/node_modules/alpha/index.d.ts',
+      ]);
+      expect([...pkgMap.values()]).toEqual(['alpha', 'beta', 'alpha']);
+      expect([...pkgMap.entries()]).toEqual([
+        ['/repo/node_modules/alpha/index.d.ts', 'alpha'],
+        ['/repo/node_modules/beta/index.d.ts', 'beta'],
+        ['/repo/node_modules/beta/node_modules/alpha/index.d.ts', 'alpha'],
+      ]);
+      expect([...pkgMap]).toEqual([...pkgMap.entries()]);
+
+      const seen: [string, string][] = [];
+      const ctx = { tag: 'worker' };
+      pkgMap.forEach(function (
+        this: typeof ctx,
+        value: string,
+        key: string,
+        mapRef: ReadonlyMap<string, string>,
+      ) {
+        expect(this).toBe(ctx);
+        expect(mapRef).toBe(pkgMap);
+        seen.push([key, value]);
+      }, ctx);
+      expect(seen).toEqual([...pkgMap.entries()]);
+      expect(() => pkgMap.forEach(null as any)).toThrow(TypeError);
+
+      // Iterator obtained before retire() must throw on .next() after retire().
+      const liveIter = pkgMap.entries();
+      expect(liveIter.next().value).toEqual([
+        '/repo/node_modules/alpha/index.d.ts',
+        'alpha',
+      ]);
+      worker.retire(['s-pkg']);
+      expect(() => liveIter.next()).toThrow('closed');
+      expect(() => pkgMap.size).toThrow('closed');
+      expect(() => pkgMap.get('/repo/node_modules/alpha/index.d.ts')).toThrow(
+        'closed',
+      );
+      expect(() => pkgMap.has('/repo/node_modules/alpha/index.d.ts')).toThrow(
+        'closed',
+      );
+      expect(() => pkgMap.keys()).toThrow('closed');
+      expect(() => pkgMap.values()).toThrow('closed');
+      expect(() => pkgMap.entries()).toThrow('closed');
+      expect(() => pkgMap.forEach(() => undefined)).toThrow('closed');
+    } finally {
+      lease.close();
+      worker.close();
+      parentPort.close();
+      hostPort.close();
+      hostBridgePort?.close();
     }
   });
 });

@@ -76,7 +76,9 @@ export interface TypeView {
   getProperties(): SymbolView[];
   getApparentProperties(): SymbolView[];
   getProperty(name: string): SymbolView | undefined;
+  isNullableType(): boolean;
   getNonNullableType(): TypeView | undefined;
+  getNonOptionalType(): TypeView | undefined;
   getConstraint(): TypeView | undefined;
   getDefault(): TypeView | undefined;
   getBaseTypes(): TypeView[] | undefined;
@@ -89,6 +91,7 @@ export interface SymbolView {
   readonly name: string;
   readonly escapedName: string;
   readonly flags: number;
+  readonly parent: SymbolView | undefined;
   readonly declarations: readonly object[] | undefined;
   readonly valueDeclaration: object | undefined;
   readonly exports: ReadonlyMap<string, SymbolView> | undefined;
@@ -214,6 +217,8 @@ export interface CheckerView {
   getApparentType(t: object): TypeView | undefined;
   getBaseTypeOfLiteralType(t: object): TypeView | undefined;
   getNonNullableType(t: object): TypeView | undefined;
+  isNullableType(t: object): boolean;
+  getNonOptionalType(t: object): TypeView | undefined;
   getAwaitedType(t: object): TypeView | undefined;
   getWidenedType(t: object): TypeView | undefined;
   getBaseTypes(t: object): readonly TypeView[];
@@ -289,9 +294,7 @@ export interface ProgramView {
   getSourceFileByPath(path: string): object | undefined;
   getSourceFile(name: string): object | undefined;
   getSourceFiles(): readonly object[];
-  readonly sourceFileToPackageName: {
-    get(path: string): string | undefined;
-  };
+  readonly sourceFileToPackageName: ReadonlyMap<string, string>;
   isSourceFileFromExternalLibrary(source: object): boolean;
   isSourceFileDefaultLibrary(source: object): boolean;
 }
@@ -326,6 +329,88 @@ export function memo<T>(ensure: () => void, read: () => T): () => T {
     ensure();
     return (cached ??= { value: read() }).value;
   };
+}
+
+function* guardMapIterator<T>(
+  read: () => unknown,
+  inner: IterableIterator<T>,
+): MapIterator<T> {
+  while (true) {
+    read();
+    const step = inner.next();
+    if (step.done) return undefined;
+    yield step.value;
+  }
+}
+
+class ReadonlyMapView<K, V> implements ReadonlyMap<K, V> {
+  readonly #read: () => ReadonlyMap<K, V>;
+
+  constructor(read: () => ReadonlyMap<K, V>) {
+    this.#read = read;
+  }
+
+  get [Symbol.toStringTag](): string {
+    return 'Map';
+  }
+
+  get size(): number {
+    return this.#read().size;
+  }
+
+  get(key: K): V | undefined {
+    return this.#read().get(key);
+  }
+
+  has(key: K): boolean {
+    return this.#read().has(key);
+  }
+
+  keys(): MapIterator<K> {
+    return guardMapIterator(this.#read, this.#read().keys());
+  }
+
+  values(): MapIterator<V> {
+    return guardMapIterator(this.#read, this.#read().values());
+  }
+
+  entries(): MapIterator<[K, V]> {
+    return guardMapIterator(this.#read, this.#read().entries());
+  }
+
+  forEach(
+    callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void,
+    thisArg?: unknown,
+  ): void {
+    const map = this.#read();
+    if (typeof callbackfn !== 'function') {
+      throw new TypeError(`${String(callbackfn)} is not a function`);
+    }
+    for (const [key, value] of map.entries()) {
+      this.#read();
+      callbackfn.call(thisArg, value, key, this);
+    }
+  }
+
+  declare [Symbol.iterator]: () => MapIterator<[K, V]>;
+}
+
+const readonlyMapEntriesDescriptor = Object.getOwnPropertyDescriptor(
+  ReadonlyMapView.prototype,
+  'entries',
+);
+if (readonlyMapEntriesDescriptor) {
+  Object.defineProperty(
+    ReadonlyMapView.prototype,
+    Symbol.iterator,
+    readonlyMapEntriesDescriptor,
+  );
+}
+
+export function createReadonlyMapView<K, V>(
+  read: () => ReadonlyMap<K, V>,
+): ReadonlyMap<K, V> {
+  return Object.freeze(new ReadonlyMapView(read));
 }
 
 function unsupportedFlag(name: string): never {
@@ -393,7 +478,9 @@ export function makeTypeFactory(
   const getApparentProperties = cached((t) =>
     Object.freeze(checker.getAugmentedPropertiesOfType(t)),
   );
+  const isNullableType = cached((t) => checker.isNullableType(t));
   const getNonNullableType = cached((t) => checker.getNonNullableType(t));
+  const getNonOptionalType = cached((t) => checker.getNonOptionalType(t));
   const getConstraint = cached((t) => checker.getBaseConstraintOfType(t));
   const getDefault = cached((t) =>
     t.isTypeParameter() ? checker.getDefaultFromTypeParameter(t) : undefined,
@@ -471,8 +558,14 @@ export function makeTypeFactory(
     getProperty(name: string) {
       return checker.getPropertyOfType(this, name);
     }
+    isNullableType() {
+      return isNullableType.call(this);
+    }
     getNonNullableType() {
       return getNonNullableType.call(this);
+    }
+    getNonOptionalType() {
+      return getNonOptionalType.call(this);
     }
     getConstraint() {
       return getConstraint.call(this);
@@ -765,6 +858,7 @@ export function createSymbolView(
   const name = memo(ensure, () => knownName() ?? fact().name);
   const escapedName = memo(ensure, () => fact().escapedName);
   const flags = memo(ensure, () => fact().flags);
+  const parent = memo(ensure, () => host.symbol(fact().parent));
   const declarations = memo(ensure, () => {
     const refs = fact().declarations;
     if (!refs) return undefined;
@@ -818,6 +912,9 @@ export function createSymbolView(
     },
     get flags() {
       return flags();
+    },
+    get parent() {
+      return parent();
     },
     get declarations() {
       return declarations();

@@ -34,6 +34,7 @@ import {
 import {
   createDiagnosticView,
   createIndexInfoView,
+  createReadonlyMapView,
   createSignatureView,
   createSymbolView,
   createTypeView,
@@ -57,6 +58,7 @@ export type {
   TypeServiceProjection,
   TypeServiceQuery,
 } from './type-service-protocol.js';
+export { createReadonlyMapView } from './type-service-views.js';
 export type {
   CheckerView,
   ConditionalRootView,
@@ -222,6 +224,7 @@ export class TypeServiceClient {
         | 'apparent'
         | 'baseLiteral'
         | 'nonNullable'
+        | 'nonOptional'
         | 'awaited'
         | 'widened'
         | 'defaultType'
@@ -487,6 +490,9 @@ export class TypeServiceClient {
       getApparentType: (t) => typeType('apparent', t),
       getBaseTypeOfLiteralType: (t) => typeType('baseLiteral', t),
       getNonNullableType: (t) => typeType('nonNullable', t),
+      isNullableType: (t) =>
+        this.query({ op: 'isNullable', args: { id: this.id(t, 'type') } }),
+      getNonOptionalType: (t) => typeType('nonOptional', t),
       getAwaitedType: (t) => typeType('awaited', t),
       getWidenedType: (t) => typeType('widened', t),
       getDefaultFromTypeParameter: (t) => typeType('defaultType', t),
@@ -870,12 +876,9 @@ export class TypeServiceClient {
           : undefined;
       },
       getSourceFiles: sourceFiles,
-      sourceFileToPackageName: {
-        get: (path) => {
-          this.ensure();
-          return this.syntax.packageName(path);
-        },
-      },
+      sourceFileToPackageName: createReadonlyMapView(() =>
+        this.syntax.packageNames(),
+      ),
       isSourceFileFromExternalLibrary: (source) =>
         this.syntax.metadata(source).external,
       isSourceFileDefaultLibrary: (source) =>

@@ -81,6 +81,8 @@ var (
 		59: "indexInfos",
 		60: "mappedFields",
 		61: "classThisType",
+		62: "isNullable",
+		63: "nonOptional",
 	}
 
 	binarySymbolIDOps = map[byte]Operation{

@@ -182,6 +182,34 @@ func TestDecodeBinaryQueryShapesAndEdgeCases(t *testing.T) {
 			t.Fatalf("expected truncated payload at %d to fail", cut)
 		}
 	}
+
+	// 7. TypeRequest opcodes 62 (isNullable) and 63 (nonOptional) in binary and JSON.
+	for _, tc := range []struct {
+		opcode byte
+		op     Operation
+	}{
+		{62, "isNullable"},
+		{63, "nonOptional"},
+	} {
+		payload := buildBinaryHeader("s", 3, false, tc.opcode)
+		payload = binary.LittleEndian.AppendUint32(payload, 123)
+		decoded, err := DecodeBinaryQuery(payload)
+		if err != nil {
+			t.Fatalf("decode %s: %v", tc.op, err)
+		}
+		tr, ok := decoded.Query.Request.(*TypeRequest)
+		if !ok || tr.Op != tc.op || tr.ID != 123 {
+			t.Fatalf("unexpected decoded TypeRequest for %s: %#v", tc.op, decoded.Query.Request)
+		}
+		var jsonQuery Query
+		if err := json.Unmarshal([]byte(`{"generation":3,"op":"`+string(tc.op)+`","args":{"id":123}}`), &jsonQuery); err != nil {
+			t.Fatalf("unmarshal json %s: %v", tc.op, err)
+		}
+		jtr, ok := jsonQuery.Request.(*TypeRequest)
+		if !ok || jtr.Op != tc.op || jtr.ID != 123 {
+			t.Fatalf("unexpected JSON TypeRequest for %s: %#v", tc.op, jsonQuery.Request)
+		}
+	}
 }
 
 func findIdentifierIndex(t *testing.T, sf *ast.SourceFile, name string) uint32 {
@@ -266,7 +294,7 @@ func TestSessionQuerySlotsIsolationAndSentMaskDedupe(t *testing.T) {
 		t.Fatalf("expected first call on slot 0 to carry RTB1 bundle, got %q", results[0].Packet[:4])
 	}
 	// Second call for same `number` type on slot 0 at same epoch should suppress
-	// already-delivered supplemental record and return bare RTS5 handle packet (12B).
+	// already-delivered supplemental record and return bare RTS6 handle packet (12B).
 	second := session.QuerySlots(context.Background(), []SlotQuery{
 		{
 			Slot:        0,
@@ -278,8 +306,8 @@ func TestSessionQuerySlotsIsolationAndSentMaskDedupe(t *testing.T) {
 	if second[0].Err != nil {
 		t.Fatalf("second slot 0 query failed: %v", second[0].Err)
 	}
-	if string(second[0].Packet[:4]) != "RTS5" {
-		t.Fatalf("expected second call on slot 0 to suppress duplicate supplemental record (RTS5), got %q", second[0].Packet[:4])
+	if string(second[0].Packet[:4]) != "RTS6" {
+		t.Fatalf("expected second call on slot 0 to suppress duplicate supplemental record (RTS6), got %q", second[0].Packet[:4])
 	}
 
 	// Worker respawn (WorkerEpoch = 2) on slot 0 MUST reset sentMask bit 0 and resend RTB1.

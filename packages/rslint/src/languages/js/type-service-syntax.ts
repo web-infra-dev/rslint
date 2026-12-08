@@ -11,17 +11,17 @@ import {
 import type ts from 'typescript';
 import type { TypeServiceCompilerData } from './type-service-compiler-data.js';
 import { WeakObjectCache } from './type-service-cache.js';
-import type {
-  FileBinding,
-  GeneratedSyntax,
-  NodeFact,
-  NodeRef,
-  SourceDescriptor,
-  SyntaxSource,
-  TypeServiceDescriptor,
-  TypeServiceProjection,
-  SequenceAlias,
-  ChainAlias,
+import {
+  type FileBinding,
+  type GeneratedSyntax,
+  type NodeFact,
+  type NodeRef,
+  type SourceDescriptor,
+  type SyntaxSource,
+  type TypeServiceDescriptor,
+  type TypeServiceProjection,
+  type SequenceAlias,
+  type ChainAlias,
 } from './type-service-protocol.js';
 import type { DecodedFrame } from './frame.js';
 import type { ESTreeNode } from './types.js';
@@ -154,10 +154,150 @@ function publicSyntaxKind(node: Readonly<Node>): SyntaxKind {
   return node.kind;
 }
 
+// Declaration/container kinds that can carry a binder `Symbol` on bound AST
+// nodes (matches bound tsgo declarations plus reparsed JSDoc declaration tags).
+const declarationSymbolOwnFieldEntries = [
+  'SourceFile',
+  'VariableDeclaration',
+  'Parameter',
+  'BindingElement',
+  'FunctionDeclaration',
+  'ClassDeclaration',
+  'ClassExpression',
+  'InterfaceDeclaration',
+  'TypeAliasDeclaration',
+  'EnumMember',
+  'EnumDeclaration',
+  'NamespaceImport',
+  'ExportAssignment',
+  'NamespaceExportDeclaration',
+  'NamespaceExport',
+  'ExportSpecifier',
+  'CallSignature',
+  'ConstructSignature',
+  'Constructor',
+  'GetAccessor',
+  'SetAccessor',
+  'IndexSignature',
+  'MethodSignature',
+  'MethodDeclaration',
+  'PropertySignature',
+  'PropertyDeclaration',
+  'ArrowFunction',
+  'FunctionExpression',
+  'ObjectLiteralExpression',
+  'PropertyAssignment',
+  'ShorthandPropertyAssignment',
+  'MappedType',
+  'TypeLiteral',
+  'JsxAttributes',
+  'JsxAttribute',
+  'JSDocSignature',
+  'ModuleDeclaration',
+  'ImportEqualsDeclaration',
+  'ExportDeclaration',
+  'ImportClause',
+  'ImportSpecifier',
+  'TypeParameter',
+  'JSDocTypeLiteral',
+  'FunctionType',
+  'ConstructorType',
+  'JSDocTypedefTag',
+  'JSDocCallbackTag',
+  'JSDocParameterTag',
+  'JSDocPropertyTag',
+] as const;
+
+// Expressions that expose an own enumerable `symbol` field in TypeScript 6
+// (`createBaseDeclaration`) and can carry assignment-bound / JS defineProperty
+// symbols; `canHaveDeclarationSymbol` gates Go RPCs syntactically so ordinary
+// calls, accesses, and assignments still perform 0 RPCs on `.symbol` reads or
+// object spreads.
+const expressionSymbolEntries = [
+  'BinaryExpression',
+  'CallExpression',
+  'PropertyAccessExpression',
+  'ElementAccessExpression',
+] as const;
+
+const declarationSymbolKindNames: ReadonlySet<string> = new Set<string>([
+  ...declarationSymbolOwnFieldEntries,
+  ...expressionSymbolEntries,
+]);
+
+const declarationSymbolOwnFieldKinds: ReadonlySet<SyntaxKind> =
+  new Set<SyntaxKind>(
+    declarationSymbolOwnFieldEntries.map((name) => SyntaxKind[name]),
+  );
+
+const expressionSymbolKinds: ReadonlySet<SyntaxKind> = new Set<SyntaxKind>(
+  expressionSymbolEntries.map((name) => SyntaxKind[name]),
+);
+
+// Cheap syntactic gate for expression kinds that can carry binder symbols
+// (assignment declarations and JS Object.defineProperty calls). Ordinary
+// calls, property reads, and non-assignment binary expressions return false
+// with 0 Go RPCs; Go's declarationSymbol query uses tsgo's authoritative
+// ast.GetAssignmentDeclarationKind / node.Symbol() for candidates.
+function isExpressionDeclarationSymbolCandidate(raw: Readonly<Node>): boolean {
+  switch (publicSyntaxKind(raw)) {
+    case SyntaxKind.CallExpression: {
+      if (!(raw.flags & NodeFlags.JavaScriptFile)) return false;
+      const args: unknown = getProp(raw, 'arguments');
+      if (!Array.isArray(args) || args.length !== 3) return false;
+      const expr = getProp(raw, 'expression');
+      if (
+        !isCompilerNode(expr) ||
+        expr.kind !== SyntaxKind.PropertyAccessExpression
+      ) {
+        return false;
+      }
+      const target = getProp(expr, 'expression');
+      const name = getProp(expr, 'name');
+      return (
+        isCompilerNode(target) &&
+        target.kind === SyntaxKind.Identifier &&
+        getProp(target, 'text') === 'Object' &&
+        isCompilerNode(name) &&
+        name.kind === SyntaxKind.Identifier &&
+        getProp(name, 'text') === 'defineProperty'
+      );
+    }
+    case SyntaxKind.BinaryExpression: {
+      const op = getProp(raw, 'operatorToken');
+      if (!isCompilerNode(op) || op.kind !== SyntaxKind.EqualsToken) {
+        return false;
+      }
+      const left = getProp(raw, 'left');
+      return (
+        isCompilerNode(left) &&
+        (left.kind === SyntaxKind.PropertyAccessExpression ||
+          left.kind === SyntaxKind.ElementAccessExpression)
+      );
+    }
+    case SyntaxKind.PropertyAccessExpression:
+    case SyntaxKind.ElementAccessExpression: {
+      const parent = raw.parent;
+      if (
+        !isCompilerNode(parent) ||
+        parent.kind !== SyntaxKind.BinaryExpression
+      ) {
+        return false;
+      }
+      const op = getProp(parent, 'operatorToken');
+      return (
+        isCompilerNode(op) &&
+        op.kind === SyntaxKind.EqualsToken &&
+        getProp(parent, 'left') === raw
+      );
+    }
+    default:
+      return false;
+  }
+}
+
 // The compiler's child table excludes scalar fields exposed by the JS AST.
 const scalarFields: Readonly<Partial<Record<SyntaxKind, readonly string[]>>> = {
-  [SyntaxKind.MethodDeclaration]: ['symbol'],
-  [SyntaxKind.MethodSignature]: ['symbol'],
   [SyntaxKind.Identifier]: ['escapedText'],
   [SyntaxKind.StringLiteral]: ['hasExtendedUnicodeEscape'],
   [SyntaxKind.PrivateIdentifier]: ['escapedText'],
@@ -213,7 +353,11 @@ const fieldAliases: Readonly<
   },
 };
 
-function syntaxFields(raw: Readonly<Node>, jsDocKinds: JsDocKinds): string[] {
+function syntaxFields(
+  raw: Readonly<Node>,
+  jsDocKinds: JsDocKinds,
+  canExposeSymbol: boolean,
+): string[] {
   const kind = publicSyntaxKind(raw);
   const aliases = fieldAliases[kind];
   const fields = [
@@ -225,6 +369,13 @@ function syntaxFields(raw: Readonly<Node>, jsDocKinds: JsDocKinds): string[] {
     'original',
     ...(scalarFields[kind] ?? []),
   ];
+  if (
+    canExposeSymbol &&
+    (declarationSymbolOwnFieldKinds.has(kind) ||
+      expressionSymbolKinds.has(kind))
+  ) {
+    fields.push('symbol');
+  }
   for (const key of childProperties[kind] ?? []) {
     if (key === undefined || aliases?.[key] === false) continue;
     if (key === 'postfixToken') {
@@ -325,6 +476,7 @@ function syntaxView(
   ensure: () => void,
   jsDocKinds: JsDocKinds,
   target: object = {},
+  canExposeSymbol = false,
 ): object {
   const proxy: object = new Proxy(target, {
     get(t, key, receiver) {
@@ -353,7 +505,7 @@ function syntaxView(
       const node = load();
       if (key === 'assertHasRealPosition') return needsRealPosition(node);
       return (
-        syntaxFields(node, jsDocKinds).includes(String(key)) ||
+        syntaxFields(node, jsDocKinds, canExposeSymbol).includes(String(key)) ||
         (key === 'text' &&
           (node.kind === SyntaxKind.Identifier ||
             node.kind === SyntaxKind.PrivateIdentifier)) ||
@@ -364,7 +516,7 @@ function syntaxView(
       ensure();
       return [
         ...new Set([
-          ...syntaxFields(load(), jsDocKinds),
+          ...syntaxFields(load(), jsDocKinds, canExposeSymbol),
           ...Reflect.ownKeys(t),
         ]),
       ];
@@ -373,7 +525,7 @@ function syntaxView(
       ensure();
       return (
         Reflect.getOwnPropertyDescriptor(t, key) ??
-        (syntaxFields(load(), jsDocKinds).includes(String(key))
+        (syntaxFields(load(), jsDocKinds, canExposeSymbol).includes(String(key))
           ? {
               configurable: true,
               enumerable: true,
@@ -590,6 +742,7 @@ export class GenerationSyntaxViews {
   private readonly sourceOrdinals = new Map<string, number>();
   private readonly metadataByName = new Map<string, SourceDescriptor>();
   private readonly diagnosticMetadata = new Map<string, SourceDescriptor>();
+  private packageNameMap: Map<string, string> | undefined;
   private sourceBytes = 0;
   private summaryBytes = 0;
 
@@ -758,9 +911,25 @@ export class GenerationSyntaxViews {
     return metadata;
   }
 
-  packageName(path: string): string | undefined {
+  packageNames(): ReadonlyMap<string, string> {
     this.ensure();
-    return this.metadataByName.get(path)?.packages?.[0];
+    if (!this.packageNameMap) {
+      const map = new Map<string, string>();
+      if (this.descriptor.packageNames) {
+        for (const entry of this.descriptor.packageNames) {
+          map.set(entry.path, entry.name);
+        }
+      } else {
+        for (const source of this.descriptor.sources) {
+          const pkg = source.packages?.[0];
+          if (pkg !== undefined) {
+            map.set(source.path, pkg);
+          }
+        }
+      }
+      this.packageNameMap = map;
+    }
+    return this.packageNameMap;
   }
 
   sourceByPath(path: string): object | undefined {
@@ -983,11 +1152,17 @@ export class GenerationSyntaxViews {
   private wrapRef(identity: SyntaxRef, cacheKey: string): object {
     const old = this.wrapped.get(cacheKey);
     if (old) return old;
+    const canExposeSymbol =
+      !this.descriptor.syntaxOnly &&
+      !isSyntheticRef(identity) &&
+      this.metadataByName.has(identity.file);
     const proxy = syntaxView(
       () => this.rawSyntax(identity),
       (key, view, args) => this.get(identity, key, view, args),
       this.ensure,
       this.typescript.jsDocKinds,
+      undefined,
+      canExposeSymbol,
     );
     this.identities.set(proxy, identity);
     this.wrapped.set(cacheKey, proxy);
@@ -1074,6 +1249,22 @@ export class GenerationSyntaxViews {
     return value;
   }
 
+  private canHaveDeclarationSymbol(ref: NodeRef): boolean {
+    if (ref.token !== undefined || !this.metadataByName.has(ref.file)) {
+      return false;
+    }
+    if (ref.index === 1) return true;
+    if (this.cachedSource(ref.file)) {
+      const raw = this.rawNode(ref);
+      const kind = publicSyntaxKind(raw);
+      return (
+        declarationSymbolOwnFieldKinds.has(kind) ||
+        isExpressionDeclarationSymbolCandidate(raw)
+      );
+    }
+    return declarationSymbolKindNames.has(this.summary(ref).kind);
+  }
+
   private get(
     ref: SyntaxRef,
     key: string | symbol,
@@ -1121,7 +1312,7 @@ export class GenerationSyntaxViews {
     if (key === 'symbol') {
       return real &&
         !this.descriptor.syntaxOnly &&
-        scalarFields[publicSyntaxKind(this.rawNode(real))]?.includes(key)
+        this.canHaveDeclarationSymbol(real)
         ? this.readDeclarationSymbol(real)
         : undefined;
     }
@@ -1581,6 +1772,7 @@ export class GenerationSyntaxViews {
 
   close(): void {
     this.lookup = undefined;
+    this.packageNameMap = undefined;
     this.children = new WeakMap();
     this.activeSources.clear();
     this.oversizedSource = undefined;
