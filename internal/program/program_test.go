@@ -2343,7 +2343,7 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 					tspath.ResolvePath(normDir, "node_modules/overrides"),
 					tspath.ResolvePath(normDir, "node_modules/middle"),
 				},
-				Types: []string{"*", "ambient"},
+				Types: []string{"*"},
 			},
 			[]string{tspath.NormalizePath(mainPath)},
 			host,
@@ -2950,24 +2950,22 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("types wildcard plus explicit name preserves earlier wildcard position", func(t *testing.T) {
+	t.Run("explicit standalone declaration in types stays after wildcard expansion", func(t *testing.T) {
 		_, prog := buildProgram(t, &core.CompilerOptions{
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{"./node_modules/overrides", "./node_modules/middle"},
-			Types:            []string{"*", "ambient"},
+			TypeRoots:        []string{"./node_modules/company-types"},
+			Types:            []string{"*", "alpha"},
 		}, "main.ts", map[string]string{
-			"node_modules/overrides/package.json":    `{"name":"overrides","version":"1.0.0"}`,
-			"node_modules/overrides/ambient.d.ts":    "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
-			"node_modules/borrow/package.json":       `{"name":"borrow","version":"1.0.0","types":"../overrides/ambient.d.ts"}`,
-			"node_modules/middle/ambient/index.d.ts": "declare const SHADOWED: number;\n",
-			"node_modules/middle/zeta/package.json":  `{"name":"zeta","version":"1.0.0","types":"index.d.ts"}`,
-			"node_modules/middle/zeta/index.d.ts":    "import 'borrow';\ndeclare const ZETA: number;\n",
-			"main.ts":                                "export const fn = runAmbient;\n",
+			"node_modules/company-types/alpha.d.ts":      "/// <reference path=\"../sdk/index.d.ts\" />\ndeclare const ALPHA: number;\n",
+			"node_modules/company-types/zeta/index.d.ts": "import { SafeTask } from 'sdk';\ndeclare global { function runSafe(): SafeTask; }\n",
+			"node_modules/sdk/package.json":              `{"name":"sdk","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/sdk/index.d.ts":                "export interface SafeTask extends Promise<void> {}\n",
+			"main.ts":                                    "export const fn = runSafe;\n",
 		})
 		got := packageNames(prog)
-		want := []string{"overrides/ambient.d.ts", "zeta/index.d.ts"}
+		want := []string{"sdk/index.d.ts"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
 		}
@@ -3086,6 +3084,91 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		want := []string{"@types/alpha/index.d.ts", "@types/zeta/index.d.ts", "sdk/index.d.ts"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("paths manifest extension substitution and JS types entry preserve package identity", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			tsconfig string
+			files    map[string]string
+			want     []string
+		}{
+			{
+				name:     "ts manifest entry resolves shipped d.ts",
+				tsconfig: `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","paths":{"sdk-api":["./node_modules/sdk"]}},"files":["./main.ts"]}`,
+				files: map[string]string{
+					"node_modules/sdk/package.json":  `{"name":"sdk","version":"1.0.0","types":"./dist/api.ts"}`,
+					"node_modules/sdk/dist/api.d.ts": "export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n",
+					"main.ts":                        "import { run } from 'sdk-api';\nexport const fn = run;\n",
+				},
+				want: []string{"sdk/dist/api.d.ts"},
+			},
+			{
+				name:     "d.ts manifest entry resolves shipped ts",
+				tsconfig: `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","paths":{"sdk-api":["./node_modules/sdk"]}},"files":["./main.ts"]}`,
+				files: map[string]string{
+					"node_modules/sdk/package.json": `{"name":"sdk","version":"1.0.0","types":"./dist/api.d.ts"}`,
+					"node_modules/sdk/dist/api.ts":  "export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n",
+					"main.ts":                       "import { run } from 'sdk-api';\nexport const fn = run;\n",
+				},
+				want: []string{"sdk/dist/api.ts"},
+			},
+			{
+				name:     "allowJs package types pointing to js entry preserves sdk identity",
+				tsconfig: `{"compilerOptions":{"noLib":true,"allowJs":true,"maxNodeModuleJsDepth":1,"module":"esnext","moduleResolution":"bundler","paths":{"sdk-api":["./node_modules/sdk"]}},"files":["./main.ts"]}`,
+				files: map[string]string{
+					"node_modules/sdk/package.json": `{"name":"sdk","version":"1.0.0","types":"./dist/api.js","main":"./other.js"}`,
+					"node_modules/sdk/dist/api.js":  "export class SafeTask extends Promise {}\nexport function run() { return new SafeTask(() => {}); }\n",
+					"node_modules/sdk/other.js":     "export const other = 1;\n",
+					"main.ts":                       "import { run } from 'sdk-api';\nexport const fn = run;\n",
+				},
+				want: []string{"sdk/dist/api.js"},
+			},
+			{
+				name:     "NodeNext ESM import skips directory candidate before explicit file substitution",
+				tsconfig: `{"compilerOptions":{"noLib":true,"module":"nodenext","moduleResolution":"nodenext","paths":{"sdk-api":["./overrides","./overrides/index.js"]}},"files":["./main.ts"]}`,
+				files: map[string]string{
+					"overrides/package.json":            `{"name":"preview","version":"1.0.0"}`,
+					"overrides/index.d.ts":              "export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n",
+					"node_modules/esm-dep/package.json": `{"name":"esm-dep","version":"1.0.0","type":"module","types":"index.d.ts"}`,
+					"node_modules/esm-dep/index.d.ts":   "export { run } from 'sdk-api';\n",
+					"main.ts":                           "import { run } from 'esm-dep';\nexport const fn = run;\n",
+				},
+				want: []string{"esm-dep/index.d.ts"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+					dir = realDir
+				}
+				write := func(rel, content string) {
+					full := filepath.Join(dir, filepath.FromSlash(rel))
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for rel, content := range tc.files {
+					write(rel, content)
+				}
+				write("tsconfig.json", tc.tsconfig)
+
+				normDir := tspath.NormalizePath(dir)
+				fsys := bundled.WrapFS(osvfs.FS())
+				host := utils.CreateCompilerHost(normDir, fsys)
+				raw, err := utils.CreateProgram(false, fsys, normDir, "tsconfig.json", host)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := packageNames(lintprogram.NewFromCompiler(raw))
+				if !slices.Equal(got, tc.want) {
+					t.Fatalf("SourceFilePackageNames = %v, want %v", got, tc.want)
+				}
+			})
 		}
 	})
 }

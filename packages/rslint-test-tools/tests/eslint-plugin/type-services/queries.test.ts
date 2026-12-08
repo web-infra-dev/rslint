@@ -3045,39 +3045,124 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       wantValues: ['@types/alpha/index.d.ts', '@types/beta/index.d.ts'],
     },
     {
-      name: 'types wildcard plus explicit name preserves earlier wildcard position for standalone override',
+      name: 'explicit standalone declaration in types stays after wildcard expansion',
       compilerOptions: {
         module: 'esnext',
         moduleResolution: 'bundler',
-        typeRoots: ['./node_modules/overrides', './node_modules/middle'],
-        types: ['*', 'ambient'],
+        typeRoots: ['./node_modules/company-types'],
+        types: ['*', 'alpha'],
         skipLibCheck: true,
       },
       filesList: ['main.ts'],
       contents: {
-        'node_modules/overrides/package.json': JSON.stringify({
-          name: 'overrides',
-          version: '1.0.0',
-        }),
-        'node_modules/overrides/ambient.d.ts':
-          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
-        'node_modules/borrow/package.json': JSON.stringify({
-          name: 'borrow',
-          version: '1.0.0',
-          types: '../overrides/ambient.d.ts',
-        }),
-        'node_modules/middle/ambient/index.d.ts':
-          'declare const SHADOWED: number;\n',
-        'node_modules/middle/zeta/package.json': JSON.stringify({
-          name: 'zeta',
+        'node_modules/company-types/alpha.d.ts':
+          '/// <reference path="../sdk/index.d.ts" />\ndeclare const ALPHA: number;\n',
+        'node_modules/company-types/zeta/index.d.ts':
+          'import { SafeTask } from "sdk";\ndeclare global { function runSafe(): SafeTask; }\n',
+        'node_modules/sdk/package.json': JSON.stringify({
+          name: 'sdk',
           version: '1.0.0',
           types: 'index.d.ts',
         }),
-        'node_modules/middle/zeta/index.d.ts':
-          'import "borrow";\ndeclare const ZETA: number;\n',
-        'main.ts': 'export const fn = runAmbient;\n',
+        'node_modules/sdk/index.d.ts':
+          'export interface SafeTask extends Promise<void> {}\n',
+        'main.ts': 'export const fn = runSafe;\n',
       },
-      wantValues: ['overrides/ambient.d.ts', 'zeta/index.d.ts'],
+      wantValues: ['sdk/index.d.ts'],
+    },
+    {
+      name: 'paths manifest ts entry substituted to shipped d.ts preserves package name',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        paths: { 'sdk-api': ['./node_modules/sdk'] },
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/sdk/package.json': JSON.stringify({
+          name: 'sdk',
+          version: '1.0.0',
+          types: './dist/api.ts',
+        }),
+        'node_modules/sdk/dist/api.d.ts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+        'main.ts': 'import { run } from "sdk-api";\nexport const fn = run;\n',
+      },
+      wantValues: ['sdk/dist/api.d.ts'],
+    },
+    {
+      name: 'paths manifest d.ts entry substituted to shipped ts preserves package name',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        paths: { 'sdk-api': ['./node_modules/sdk'] },
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/sdk/package.json': JSON.stringify({
+          name: 'sdk',
+          version: '1.0.0',
+          types: './dist/api.d.ts',
+        }),
+        'node_modules/sdk/dist/api.ts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+        'main.ts': 'import { run } from "sdk-api";\nexport const fn = run;\n',
+      },
+      wantValues: ['sdk/dist/api.ts'],
+    },
+    {
+      name: 'allowJs package types pointing to js entry preserves package name over main',
+      compilerOptions: {
+        allowJs: true,
+        maxNodeModuleJsDepth: 1,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        paths: { 'sdk-api': ['./node_modules/sdk'] },
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/sdk/package.json': JSON.stringify({
+          name: 'sdk',
+          version: '1.0.0',
+          types: './dist/api.js',
+          main: './other.js',
+        }),
+        'node_modules/sdk/dist/api.js':
+          'export class SafeTask extends Promise {}\nexport function run() { return new SafeTask(() => {}); }\n',
+        'node_modules/sdk/other.js': 'export const other = 1;\n',
+        'main.ts': 'import { run } from "sdk-api";\nexport const fn = run;\n',
+      },
+      wantValues: ['sdk/dist/api.js'],
+    },
+    {
+      name: 'NodeNext ESM import skips directory candidate before explicit file substitution',
+      compilerOptions: {
+        module: 'nodenext',
+        moduleResolution: 'nodenext',
+        paths: { 'sdk-api': ['./overrides', './overrides/index.js'] },
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'overrides/package.json': JSON.stringify({
+          name: 'preview',
+          version: '1.0.0',
+        }),
+        'overrides/index.d.ts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+        'node_modules/esm-dep/package.json': JSON.stringify({
+          name: 'esm-dep',
+          version: '1.0.0',
+          type: 'module',
+          types: 'index.d.ts',
+        }),
+        'node_modules/esm-dep/index.d.ts': 'export { run } from "sdk-api";\n',
+        'main.ts': 'import { run } from "esm-dep";\nexport const fn = run;\n',
+      },
+      wantValues: ['esm-dep/index.d.ts'],
     },
     {
       name: 'explicit empty string version in Unicode project directory preserves package identity',

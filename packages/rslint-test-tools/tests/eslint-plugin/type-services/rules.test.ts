@@ -2491,86 +2491,168 @@ const cases: Case[] = [
     reports: 1,
   },
   {
-    name: 'no-floating-promises types wildcard plus explicit name preserves standalone override package (allowed)',
+    name: 'no-floating-promises explicit standalone declaration stays after wildcard expansion',
     plugin: typedPlugin,
     rule: 'no-floating-promises',
     options: [
       {
         allowForKnownSafePromises: [
-          { from: 'package', name: 'SafeTask', package: 'overrides' },
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
         ],
       },
     ],
     compilerOptions: {
-      typeRoots: ['./node_modules/overrides', './node_modules/middle'],
-      types: ['*', 'ambient'],
+      typeRoots: ['./node_modules/company-types'],
+      types: ['*', 'alpha'],
     },
     dependencies: {
-      'node_modules/overrides/package.json': JSON.stringify({
-        name: 'overrides',
-        version: '1.0.0',
-      }),
-      'node_modules/overrides/ambient.d.ts':
-        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
-      'node_modules/borrow/package.json': JSON.stringify({
-        name: 'borrow',
-        version: '1.0.0',
-        types: '../overrides/ambient.d.ts',
-      }),
-      'node_modules/middle/ambient/index.d.ts':
-        'declare const SHADOWED: number;\n',
-      'node_modules/middle/zeta/package.json': JSON.stringify({
-        name: 'zeta',
+      'node_modules/company-types/alpha.d.ts':
+        '/// <reference path="../sdk/index.d.ts" />\ndeclare const ALPHA: number;\n',
+      'node_modules/company-types/zeta/index.d.ts':
+        'import { SafeTask } from "sdk";\ndeclare global { function runSafe(): SafeTask; }\n',
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
         version: '1.0.0',
         types: 'index.d.ts',
       }),
-      'node_modules/middle/zeta/index.d.ts':
-        'import "borrow";\ndeclare const ZETA: number;\n',
+      'node_modules/sdk/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\n',
     },
     code: `
-      runAmbient();
+      runSafe();
     `,
     reports: 0,
   },
   {
-    name: 'no-floating-promises types wildcard plus explicit name preserves standalone override package (disallowed)',
+    name: 'no-floating-promises paths manifest ts entry substituted to shipped d.ts preserves sdk package',
     plugin: typedPlugin,
     rule: 'no-floating-promises',
     options: [
       {
         allowForKnownSafePromises: [
-          { from: 'package', name: 'SafeTask', package: 'borrow' },
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
         ],
       },
     ],
     compilerOptions: {
-      typeRoots: ['./node_modules/overrides', './node_modules/middle'],
-      types: ['*', 'ambient'],
+      paths: { 'sdk-api': ['./node_modules/sdk'] },
     },
     dependencies: {
-      'node_modules/overrides/package.json': JSON.stringify({
-        name: 'overrides',
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
         version: '1.0.0',
+        types: './dist/api.ts',
       }),
-      'node_modules/overrides/ambient.d.ts':
-        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
-      'node_modules/borrow/package.json': JSON.stringify({
-        name: 'borrow',
-        version: '1.0.0',
-        types: '../overrides/ambient.d.ts',
-      }),
-      'node_modules/middle/ambient/index.d.ts':
-        'declare const SHADOWED: number;\n',
-      'node_modules/middle/zeta/package.json': JSON.stringify({
-        name: 'zeta',
-        version: '1.0.0',
-        types: 'index.d.ts',
-      }),
-      'node_modules/middle/zeta/index.d.ts':
-        'import "borrow";\ndeclare const ZETA: number;\n',
+      'node_modules/sdk/dist/api.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
     },
     code: `
-      runAmbient();
+      import { run } from 'sdk-api';
+      run();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises allowJs package types pointing to js entry preserves sdk package (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      allowJs: true,
+      maxNodeModuleJsDepth: 1,
+      paths: { 'sdk-api': ['./node_modules/sdk'] },
+    },
+    dependencies: {
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: './dist/api.js',
+        main: './other.js',
+      }),
+      'node_modules/sdk/dist/api.js':
+        '/** @extends {Promise<void>} */\nexport class SafeTask extends Promise {}\n/** @returns {SafeTask} */\nexport function run() { return new SafeTask(() => {}); }\n',
+      'node_modules/sdk/other.js': 'export const other = 1;\n',
+    },
+    code: `
+      import { run } from 'sdk-api';
+      run();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises allowJs package types pointing to js entry preserves sdk package (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'other-pkg' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      allowJs: true,
+      maxNodeModuleJsDepth: 1,
+      paths: { 'sdk-api': ['./node_modules/sdk'] },
+    },
+    dependencies: {
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: './dist/api.js',
+        main: './other.js',
+      }),
+      'node_modules/sdk/dist/api.js':
+        '/** @extends {Promise<void>} */\nexport class SafeTask extends Promise {}\n/** @returns {SafeTask} */\nexport function run() { return new SafeTask(() => {}); }\n',
+      'node_modules/sdk/other.js': 'export const other = 1;\n',
+    },
+    code: `
+      import { run } from 'sdk-api';
+      run();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises NodeNext ESM import skips directory candidate before explicit file substitution',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'preview' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      module: 'NodeNext',
+      moduleResolution: 'NodeNext',
+      paths: { 'sdk-api': ['./overrides', './overrides/index.js'] },
+    },
+    include: ['input.ts'],
+    dependencies: {
+      'overrides/package.json': JSON.stringify({
+        name: 'preview',
+        version: '1.0.0',
+      }),
+      'overrides/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+      'node_modules/esm-dep/package.json': JSON.stringify({
+        name: 'esm-dep',
+        version: '1.0.0',
+        type: 'module',
+        types: 'index.d.ts',
+      }),
+      'node_modules/esm-dep/index.d.ts': 'export { run } from "sdk-api";\n',
+    },
+    code: `
+      import { run } from 'esm-dep';
+      run();
     `,
     reports: 1,
   },
