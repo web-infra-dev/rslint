@@ -3187,6 +3187,104 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       },
       wantValues: ['@types/alpha/index.d.ts', '@types/beta/index.d.ts'],
     },
+    {
+      name: 'unsuccessful paths candidate with exports does not steal ownership from later sdk candidate',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        paths: {
+          client: ['./overrides/client', './node_modules/sdk'],
+        },
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'overrides/client/package.json': JSON.stringify({
+          name: 'preview',
+          version: '1.0.0',
+          types: './dist/index.d.ts',
+          exports: { '.': { types: './dist/index.d.ts' } },
+        }),
+        'node_modules/sdk/package.json': JSON.stringify({
+          name: 'sdk',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/sdk/index.d.ts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+        'main.ts': 'import { run } from "client";\nexport const fn = run;\n',
+      },
+      wantValues: ['sdk/index.d.ts'],
+    },
+    {
+      name: 'relative import entering a rootDirs virtual root records generated package name',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        rootDirs: ['./node_modules/gateway/views', './generated/views'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/gateway/package.json': JSON.stringify({
+          name: 'gateway',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/gateway/index.d.ts':
+          'export { run } from "./views/sdk";\n',
+        'generated/views/sdk/package.json': JSON.stringify({
+          name: 'sdk',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'generated/views/sdk/index.d.ts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+        'main.ts': 'import { run } from "gateway";\nexport const fn = run;\n',
+      },
+      wantValues: ['gateway/index.d.ts', 'sdk/index.d.ts'],
+    },
+    {
+      name: 'explicit type-package subpath in types stays after wildcard expansion',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: ['*', 'alpha/extra'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/@types/alpha/package.json': JSON.stringify({
+          name: '@types/alpha',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/alpha/index.d.ts':
+          'declare const ALPHA: number;\n',
+        'node_modules/@types/alpha/extra/index.d.ts':
+          '/// <reference path="../../../sdk/index.d.ts" />\ndeclare const EXTRA: number;\n',
+        'node_modules/@types/zeta/package.json': JSON.stringify({
+          name: '@types/zeta',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/zeta/index.d.ts':
+          'import { SafeTask } from "sdk";\ndeclare global { function runSafe(): SafeTask; }\n',
+        'node_modules/sdk/package.json': JSON.stringify({
+          name: 'sdk',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/sdk/index.d.ts':
+          'export interface SafeTask extends Promise<void> {}\n',
+        'main.ts': 'export const fn = runSafe;\n',
+      },
+      wantValues: [
+        '@types/alpha/index.d.ts',
+        '@types/zeta/index.d.ts',
+        'sdk/index.d.ts',
+      ],
+    },
   ];
 
   for (const tc of cases) {

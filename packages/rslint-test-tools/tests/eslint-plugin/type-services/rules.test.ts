@@ -2791,6 +2791,159 @@ const cases: Case[] = [
     reports: 1,
   },
   {
+    name: 'no-floating-promises unsuccessful paths candidate with exports does not steal sdk ownership (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      paths: {
+        client: ['./overrides/client', './node_modules/sdk'],
+      },
+    },
+    dependencies: {
+      'overrides/client/package.json': JSON.stringify({
+        name: 'preview',
+        version: '1.0.0',
+        types: './dist/index.d.ts',
+        exports: { '.': { types: './dist/index.d.ts' } },
+      }),
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/sdk/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+    },
+    code: `
+      import { run } from 'client';
+      run();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises unsuccessful paths candidate with exports does not steal sdk ownership (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'preview' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      paths: {
+        client: ['./overrides/client', './node_modules/sdk'],
+      },
+    },
+    dependencies: {
+      'overrides/client/package.json': JSON.stringify({
+        name: 'preview',
+        version: '1.0.0',
+        types: './dist/index.d.ts',
+        exports: { '.': { types: './dist/index.d.ts' } },
+      }),
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/sdk/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+    },
+    code: `
+      import { run } from 'client';
+      run();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises relative import entering rootDirs virtual root preserves sdk package',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      rootDirs: ['./node_modules/gateway/views', './generated/views'],
+    },
+    include: ['input.ts'],
+    dependencies: {
+      'node_modules/gateway/package.json': JSON.stringify({
+        name: 'gateway',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/gateway/index.d.ts': 'export { run } from "./views/sdk";\n',
+      'generated/views/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'generated/views/sdk/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+    },
+    code: `
+      import { run } from 'gateway';
+      run();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises explicit type-package subpath stays after wildcard expansion',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'sdk' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      types: ['*', 'alpha/extra'],
+    },
+    dependencies: {
+      'node_modules/@types/alpha/package.json': JSON.stringify({
+        name: '@types/alpha',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/alpha/index.d.ts': 'declare const ALPHA: number;\n',
+      'node_modules/@types/alpha/extra/index.d.ts':
+        '/// <reference path="../../../sdk/index.d.ts" />\ndeclare const EXTRA: number;\n',
+      'node_modules/@types/zeta/package.json': JSON.stringify({
+        name: '@types/zeta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/zeta/index.d.ts':
+        'import { SafeTask } from "sdk";\ndeclare global { function runSafe(): SafeTask; }\n',
+      'node_modules/sdk/package.json': JSON.stringify({
+        name: 'sdk',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/sdk/index.d.ts':
+        'export interface SafeTask extends Promise<void> {}\n',
+    },
+    code: `
+      runSafe();
+    `,
+    reports: 0,
+  },
+  {
     name: 'only-throw-error allow package specifier and Error subclasses',
     plugin: typedPlugin,
     rule: 'only-throw-error',

@@ -2600,6 +2600,13 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			}
 			resolvedOpts.TypeRoots = roots
 		}
+		if len(resolvedOpts.RootDirs) > 0 {
+			roots := make([]string, len(resolvedOpts.RootDirs))
+			for i, root := range resolvedOpts.RootDirs {
+				roots[i] = tspath.ResolvePath(normDir, root)
+			}
+			resolvedOpts.RootDirs = roots
+		}
 		host := utils.CreateCompilerHost(normDir, osvfs.FS())
 		raw, err := utils.CreateProgramFromOptions(
 			false,
@@ -2980,6 +2987,103 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		})
 		got := packageNames(prog)
 		want := []string{"typed/index.d.ts", "rel-pkg/index.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("unsuccessful paths candidate with exports or non-matching typesVersions does not steal package identity", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			manifest string
+		}{
+			{
+				name:     "exports pointing to missing files",
+				manifest: `{"name":"preview","version":"1.0.0","types":"./dist/index.d.ts","exports":{".":{"types":"./dist/index.d.ts"}}}`,
+			},
+			{
+				name:     "non-matching typesVersions range",
+				manifest: `{"name":"preview","version":"1.0.0","types":"./dist/index.d.ts","typesVersions":{"<4.0":{"*":["./legacy/*"]}}}`,
+			},
+			{
+				name:     "matching typesVersions pointing to missing files",
+				manifest: `{"name":"preview","version":"1.0.0","typesVersions":{"*":{"*":["./missing/*"]}}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+					dir = realDir
+				}
+				write := func(rel, content string) {
+					full := filepath.Join(dir, filepath.FromSlash(rel))
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				write("overrides/client/package.json", tc.manifest)
+				write("node_modules/sdk/package.json", `{"name":"sdk","version":"1.0.0","types":"index.d.ts"}`)
+				write("node_modules/sdk/index.d.ts", "export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n")
+				write("main.ts", "import { run } from 'client';\nexport const fn = run;\n")
+				write("tsconfig.json", `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","paths":{"client":["./overrides/client","./node_modules/sdk"]}},"files":["./main.ts"]}`)
+
+				normDir := tspath.NormalizePath(dir)
+				fsys := bundled.WrapFS(osvfs.FS())
+				host := utils.CreateCompilerHost(normDir, fsys)
+				raw, err := utils.CreateProgram(false, fsys, normDir, "tsconfig.json", host)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := packageNames(lintprogram.NewFromCompiler(raw))
+				want := []string{"sdk/index.d.ts"}
+				if !slices.Equal(got, want) {
+					t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("relative import entering a rootDirs virtual root recovers package name", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			RootDirs:         []string{"./node_modules/gateway/views", "./generated/views"},
+		}, "main.ts", map[string]string{
+			"node_modules/gateway/package.json": `{"name":"gateway","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/gateway/index.d.ts":   "export { run } from './views/sdk';\n",
+			"generated/views/sdk/package.json":  `{"name":"sdk","version":"1.0.0","types":"index.d.ts"}`,
+			"generated/views/sdk/index.d.ts":    "export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n",
+			"main.ts":                           "import { run } from 'gateway';\nexport const fn = run;\n",
+		})
+		got := packageNames(prog)
+		want := []string{"gateway/index.d.ts", "sdk/index.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("explicit type-package subpath in types stays after wildcard expansion", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			Types:            []string{"*", "alpha/extra"},
+		}, "main.ts", map[string]string{
+			"node_modules/@types/alpha/package.json":     `{"name":"@types/alpha","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@types/alpha/index.d.ts":       "declare const ALPHA: number;\n",
+			"node_modules/@types/alpha/extra/index.d.ts": "/// <reference path=\"../../../sdk/index.d.ts\" />\ndeclare const EXTRA: number;\n",
+			"node_modules/@types/zeta/package.json":      `{"name":"@types/zeta","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/@types/zeta/index.d.ts":        "import { SafeTask } from 'sdk';\ndeclare global { function runSafe(): SafeTask; }\n",
+			"node_modules/sdk/package.json":              `{"name":"sdk","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/sdk/index.d.ts":                "export interface SafeTask extends Promise<void> {}\n",
+			"main.ts":                                    "export const fn = runSafe;\n",
+		})
+		got := packageNames(prog)
+		want := []string{"@types/alpha/index.d.ts", "@types/zeta/index.d.ts", "sdk/index.d.ts"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
 		}

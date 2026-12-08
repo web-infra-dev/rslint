@@ -175,29 +175,44 @@ func packageIDFromEntry(
 	}
 }
 
-func (l *packageIDLookup) isDirectFileMatch(opts *core.CompilerOptions, candidate, normTarget string) bool {
-	if tspath.ComparePaths(tspath.GetDirectoryPath(normTarget), tspath.GetDirectoryPath(candidate), l.compareOpts) != 0 {
-		return false
-	}
-	targetPath := string(l.toPath(normTarget))
-	candPath := string(l.toPath(candidate))
-	if targetPath == candPath {
+func (l *packageIDLookup) stemMatches(targetStem, baseStem string, opts *core.CompilerOptions) bool {
+	if targetStem == baseStem {
 		return true
-	}
-	targetStem := tspath.RemoveExtension(targetPath, tspath.TryGetExtensionFromPath(targetPath))
-	if targetStem == candPath {
-		return true
-	}
-	if candExt := tspath.TryGetExtensionFromPath(candPath); candExt != "" {
-		if targetStem == tspath.RemoveExtension(candPath, candExt) {
-			return true
-		}
 	}
 	if opts != nil && len(opts.ModuleSuffixes) > 0 {
 		for _, suffix := range opts.ModuleSuffixes {
-			if suffix != "" && tspath.ComparePaths(targetStem, candPath+suffix, l.compareOpts) == 0 {
+			if suffix != "" && tspath.ComparePaths(targetStem, baseStem+suffix, l.compareOpts) == 0 {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func (l *packageIDLookup) candidateFileMatches(opts *core.CompilerOptions, fileBase, normTarget string) bool {
+	if tspath.ComparePaths(tspath.GetDirectoryPath(normTarget), tspath.GetDirectoryPath(fileBase), l.compareOpts) != 0 {
+		return false
+	}
+	targetPath := string(l.toPath(normTarget))
+	basePath := string(l.toPath(fileBase))
+	if targetPath == basePath {
+		return true
+	}
+	targetExt := tspath.TryGetExtensionFromPath(targetPath)
+	targetStem := tspath.RemoveExtension(targetPath, targetExt)
+	if baseExt := tspath.TryGetExtensionFromPath(basePath); baseExt != "" {
+		baseStem := tspath.RemoveExtension(basePath, baseExt)
+		return packageFieldExtensionMatches(basePath, targetPath) && l.stemMatches(targetStem, baseStem, opts)
+	}
+	if l.stemMatches(targetStem, basePath, opts) {
+		return true
+	}
+	if opts != nil && opts.AllowArbitraryExtensions.IsTrue() &&
+		(targetExt == tspath.ExtensionTs || targetExt == tspath.ExtensionMts || targetExt == tspath.ExtensionCts) {
+		baseName := tspath.GetBaseFileName(basePath)
+		if dot := strings.LastIndexByte(baseName, '.'); dot > 0 && dot < len(baseName)-1 {
+			arbBase := basePath[:len(basePath)-len(baseName)] + baseName[:dot] + ".d." + baseName[dot+1:]
+			return l.stemMatches(targetStem, arbBase, opts)
 		}
 	}
 	return false
@@ -224,36 +239,76 @@ func packageFieldExtensionMatches(fieldPath, targetPath string) bool {
 	}
 }
 
-func (l *packageIDLookup) manifestMayTarget(candidate, normTarget string, entry *packagejson.InfoCacheEntry) bool {
-	if entry == nil || !entry.Exists() || entry.Contents.Typings.Null {
+func (l *packageIDLookup) fieldTargets(opts *core.CompilerOptions, candidate, rel, normTarget string) bool {
+	resolved := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rel, candidate))
+	return l.candidateFileMatches(opts, resolved, normTarget) ||
+		l.candidateFileMatches(opts, tspath.CombinePaths(resolved, "index"), normTarget)
+}
+
+func (l *packageIDLookup) manifestMayTarget(
+	opts *core.CompilerOptions,
+	candidate string,
+	normTarget string,
+	entry *packagejson.InfoCacheEntry,
+) bool {
+	if entry == nil || !entry.Exists() {
 		return false
 	}
-	if entry.Contents.TypesVersions.Type != packagejson.JSONValueTypeNotPresent ||
-		entry.Contents.Exports.Type != packagejson.JSONValueTypeNotPresent {
-		return true
+	var pkgFile string
+	if !tspath.HasJSFileExtension(normTarget) {
+		if v, ok := entry.Contents.Typings.GetValue(); ok && v != "" {
+			pkgFile = v
+		} else if v, ok := entry.Contents.Types.GetValue(); ok && v != "" {
+			pkgFile = v
+		}
 	}
-	targetPath := string(l.toPath(normTarget))
-	targetStem := string(l.toPath(tspath.RemoveExtension(normTarget, tspath.TryGetExtensionFromPath(normTarget))))
-	for _, field := range [...]packagejson.Expected[string]{
-		entry.Contents.Types,
-		entry.Contents.Typings,
-		entry.Contents.Main,
-	} {
-		rel, ok := field.GetValue()
-		if !ok || rel == "" {
-			continue
+	if pkgFile == "" {
+		if v, ok := entry.Contents.Main.GetValue(); ok && v != "" {
+			pkgFile = v
 		}
-		resolved := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rel, candidate))
-		resolvedPath := string(l.toPath(resolved))
-		resolvedStem := string(l.toPath(tspath.RemoveExtension(resolved, tspath.TryGetExtensionFromPath(resolved))))
-		if resolvedPath == targetPath ||
-			strings.HasPrefix(targetPath, resolvedPath+".") ||
-			tspath.ContainsPath(resolved, normTarget, l.compareOpts) ||
-			(resolvedStem == targetStem && packageFieldExtensionMatches(resolved, normTarget)) {
-			return true
+	}
+	if vp := entry.Contents.GetVersionPaths(nil); vp.Exists() {
+		if paths := vp.GetPaths(); paths != nil && paths.Size() > 0 {
+			var absPkgFile string
+			if pkgFile != "" {
+				absPkgFile = tspath.GetNormalizedAbsolutePath(pkgFile, candidate)
+			}
+			if absPkgFile == "" || tspath.ContainsPath(candidate, absPkgFile, l.compareOpts) {
+				modName := "index"
+				if absPkgFile != "" {
+					modName = tspath.GetRelativePathFromDirectory(candidate, absPkgFile, l.compareOpts)
+				}
+				if pattern := module.MatchPatternOrExact(module.TryParsePatterns(paths), modName); pattern.Text != "" {
+					if subs, ok := paths.Get(pattern.Text); ok {
+						matchedStar := pattern.MatchedText(modName)
+						for _, sub := range subs {
+							substituted := sub
+							if pattern.StarIndex != -1 {
+								substituted = strings.Replace(sub, "*", matchedStar, 1)
+							}
+							if l.fieldTargets(opts, candidate, substituted, normTarget) {
+								return true
+							}
+						}
+					}
+				}
+			}
 		}
+	}
+	if pkgFile != "" {
+		return l.fieldTargets(opts, candidate, pkgFile, normTarget)
 	}
 	return false
+}
+
+func (l *packageIDLookup) candidateDirectoryMatches(
+	opts *core.CompilerOptions,
+	candidate string,
+	normTarget string,
+	entry *packagejson.InfoCacheEntry,
+) bool {
+	return l.manifestMayTarget(opts, candidate, normTarget, entry) ||
+		l.candidateFileMatches(opts, tspath.CombinePaths(candidate, "index"), normTarget)
 }
 
 func (l *packageIDLookup) packageIDFromCandidate(
@@ -262,24 +317,23 @@ func (l *packageIDLookup) packageIDFromCandidate(
 	normTarget string,
 	checkDirectFile bool,
 ) (module.PackageId, bool) {
-	if checkDirectFile && l.isDirectFileMatch(opts, candidate, normTarget) {
+	if checkDirectFile && l.candidateFileMatches(opts, candidate, normTarget) {
 		return module.PackageId{}, true
 	}
 	entry := l.pkgByPath[l.toPath(tspath.CombinePaths(candidate, "package.json"))]
-	if tspath.ContainsPath(candidate, normTarget, l.compareOpts) {
-		return packageIDFromEntry(normTarget, candidate, entry, l.compareOpts), true
-	}
-	if l.manifestMayTarget(candidate, normTarget, entry) {
+	if l.candidateDirectoryMatches(opts, candidate, normTarget, entry) {
 		return packageIDFromEntry(normTarget, candidate, entry, l.compareOpts), true
 	}
 	return module.PackageId{}, false
 }
 
-func matchedRootDir(rootDirs []string, containingDir string, compareOpts tspath.ComparePathsOptions) string {
+func matchedRootDir(rootDirs []string, candidate, currDir string, compareOpts tspath.ComparePathsOptions) string {
 	var best string
 	for _, rootDir := range rootDirs {
-		norm := tspath.NormalizePath(rootDir)
-		if tspath.ContainsPath(norm, containingDir, compareOpts) && len(norm) > len(best) {
+		norm := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rootDir, currDir))
+		if tspath.ContainsPath(norm, candidate, compareOpts) &&
+			tspath.ComparePaths(norm, candidate, compareOpts) != 0 &&
+			len(norm) > len(best) {
 			best = norm
 		}
 	}
@@ -310,10 +364,10 @@ func (l *packageIDLookup) modulePackageID(
 			return pkgID
 		}
 		if opts != nil && len(opts.RootDirs) > 0 {
-			if matchedRoot := matchedRootDir(opts.RootDirs, containingDir, l.compareOpts); matchedRoot != "" {
+			if matchedRoot := matchedRootDir(opts.RootDirs, cand, l.currDir, l.compareOpts); matchedRoot != "" {
 				suffix := tspath.GetRelativePathFromDirectory(matchedRoot, cand, l.compareOpts)
 				for _, rootDir := range opts.RootDirs {
-					normRoot := tspath.NormalizePath(rootDir)
+					normRoot := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rootDir, l.currDir))
 					if normRoot == matchedRoot {
 						continue
 					}
@@ -394,6 +448,10 @@ func (l *packageIDLookup) typeRefPackageID(
 	return module.PackageId{}
 }
 
+func isWildcardTypePackageName(name string) bool {
+	return name != "" && !strings.HasPrefix(name, ".") && !strings.ContainsAny(name, "/\\")
+}
+
 func (l *packageIDLookup) orderedAutomaticTypeDirectiveNames(
 	opts *core.CompilerOptions,
 	autoRes module.ModeAwareCache[*module.ResolvedTypeReferenceDirective],
@@ -413,16 +471,19 @@ func (l *packageIDLookup) orderedAutomaticTypeDirectiveNames(
 	}
 	var wildcard []autoCandidate
 	for key, res := range autoRes {
-		if key.Mode != core.ResolutionModeNone || res == nil || !res.IsResolved() {
+		if key.Mode != core.ResolutionModeNone || res == nil || !res.IsResolved() || !isWildcardTypePackageName(key.Name) {
 			continue
 		}
 		normTarget := tspath.NormalizePath(resolvedTargetPath(res.ResolvedFileName, res.OriginalPath))
 		rootIdx := len(typeRoots)
 		for i, tr := range typeRoots {
 			cand := candidateFromTypeRoot(tr, key.Name, l.currDir)
-			if (fromConfig && l.isDirectFileMatch(opts, cand, normTarget)) ||
-				tspath.ContainsPath(cand, normTarget, l.compareOpts) ||
-				l.manifestMayTarget(cand, normTarget, l.pkgByPath[l.toPath(tspath.CombinePaths(cand, "package.json"))]) {
+			entry := l.pkgByPath[l.toPath(tspath.CombinePaths(cand, "package.json"))]
+			if entry != nil && entry.Contents.Typings.Null {
+				continue
+			}
+			if (fromConfig && l.candidateFileMatches(opts, cand, normTarget)) ||
+				l.candidateDirectoryMatches(opts, cand, normTarget, entry) {
 				rootIdx = i
 				break
 			}
