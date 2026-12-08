@@ -66,7 +66,7 @@ const (
 )
 
 // Version is the IPC protocol version.
-const Version = "5.0.0"
+const Version = "6.0.0"
 
 const CapabilityReversePluginLint = "reversePluginLint"
 const CapabilityReverseConfigLoad = "reverseConfigLoadV1"
@@ -201,12 +201,14 @@ type Range struct {
 
 // Diagnostic represents a single lint diagnostic
 type Diagnostic struct {
-	RuleName    string       `json:"ruleName"`
-	Message     string       `json:"message"`
-	FilePath    string       `json:"filePath"`
-	Range       Range        `json:"range"`
-	Severity    string       `json:"severity,omitempty"`
-	MessageId   string       `json:"messageId"`
+	RuleName  string `json:"ruleName"`
+	Message   string `json:"message"`
+	FilePath  string `json:"filePath"`
+	Range     Range  `json:"range"`
+	Severity  string `json:"severity,omitempty"`
+	MessageId string `json:"messageId"`
+	// Fixes carries at most one ESLint-merged fix in flat UTF-16 coordinates
+	// (relative to BOM-free source text, with -1 addressing a leading BOM).
 	Fixes       []Fix        `json:"fixes,omitempty"`
 	Suggestions []Suggestion `json:"suggestions,omitempty"`
 }
@@ -226,7 +228,8 @@ type Suggestion struct {
 	MessageId string            `json:"messageId"`
 	Message   string            `json:"message"`
 	Data      map[string]string `json:"data,omitempty"`
-	Fixes     []Fix             `json:"fixes,omitempty"`
+	// Fixes carries at most one ESLint-merged fix in flat UTF-16 coordinates.
+	Fixes []Fix `json:"fixes,omitempty"`
 }
 
 // Handler defines the interface for handling IPC messages
