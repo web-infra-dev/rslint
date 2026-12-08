@@ -124,6 +124,161 @@ export function buildUtf16ToByteMap(text: string): number[] {
   return map;
 }
 
+export interface Utf16ToByteMapper {
+  toByte(u16Offset: number): number;
+  isSplitScalar(u16Offset: number): boolean;
+}
+
+const BLOCK_SHIFT = 4; // 16 UTF-16 code units per cumulative byte checkpoint
+const BLOCK_MASK = (1 << BLOCK_SHIFT) - 1;
+const neverSplitScalar = (): boolean => false;
+
+function clampUtf16Offset(pos: number, max: number): number {
+  if (pos > 0 && pos <= max) return Math.trunc(pos);
+  return pos > max ? max : 0;
+}
+
+/**
+ * Build a compact UTF-16-code-unit → UTF-8-byte mapper for the source.
+ *
+ * Pure ASCII sources allocate no lookup buffer and retain no reference to
+ * `text`. Non-ASCII sources scan code units directly (avoiding `RegExp` so
+ * V8's static `RegExp.input` slot never retains `text`) into a fixed
+ * 16-code-unit cumulative prefix table (`Uint32Array((len >>> 4) + 1)`),
+ * paired with a 2-slot recent-endpoint register cache so repeated diagnostic
+ * + autofix `[start, end]` conversions hit in O(1) and misses scan at most
+ * 15 code units — matching `buildUtf16ToByteMap` at every offset, including
+ * surrogate pairs straddling block boundaries and lone surrogates.
+ */
+export function createUtf16ToByteMapper(text: string): Utf16ToByteMapper {
+  const len = text.length;
+  let firstNonAscii = -1;
+  for (let i = 0; i < len; i++) {
+    if (text.charCodeAt(i) >= 0x80) {
+      firstNonAscii = i;
+      break;
+    }
+  }
+  if (firstNonAscii < 0) {
+    return {
+      toByte: (u16Offset) => clampUtf16Offset(u16Offset, len),
+      isSplitScalar: neverSplitScalar,
+    };
+  }
+
+  const blockBytes = new Uint32Array((len >>> BLOCK_SHIFT) + 1);
+  const firstBlock = firstNonAscii >>> BLOCK_SHIFT;
+  for (let b = 0; b <= firstBlock; b++) {
+    blockBytes[b] = b << BLOCK_SHIFT;
+  }
+
+  let byteIdx = firstNonAscii;
+  let i = firstNonAscii;
+  while (i < len) {
+    if ((i & BLOCK_MASK) === 0) {
+      blockBytes[i >>> BLOCK_SHIFT] = byteIdx;
+    }
+    const c = text.charCodeAt(i);
+    if (c < 0x80) {
+      byteIdx += 1;
+      i++;
+    } else if (c < 0x800) {
+      byteIdx += 2;
+      i++;
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        if (((i + 1) & BLOCK_MASK) === 0) {
+          blockBytes[(i + 1) >>> BLOCK_SHIFT] = byteIdx;
+        }
+        byteIdx += 4;
+        i += 2;
+      } else {
+        byteIdx += 3;
+        i++;
+      }
+    } else {
+      byteIdx += 3;
+      i++;
+    }
+  }
+  if ((len & BLOCK_MASK) === 0) {
+    blockBytes[len >>> BLOCK_SHIFT] = byteIdx;
+  }
+  const totalBytes = byteIdx;
+
+  let prevU0 = -1;
+  let prevB0 = 0;
+  let prevU1 = -1;
+  let prevB1 = 0;
+
+  return {
+    toByte(u16Offset: number): number {
+      const u = clampUtf16Offset(u16Offset, len);
+      if (u <= firstNonAscii) return u;
+      if (u === len) return totalBytes;
+      if (u === prevU0) return prevB0;
+      if (u === prevU1) return prevB1;
+      const b = u >>> BLOCK_SHIFT;
+      let idx = b << BLOCK_SHIFT;
+      let bytes = blockBytes[b];
+      if (u !== idx) {
+        if (prevU1 > idx && prevU1 < u) {
+          idx = prevU1;
+          bytes = prevB1;
+        }
+        if (prevU0 > idx && prevU0 < u) {
+          idx = prevU0;
+          bytes = prevB0;
+        }
+        if (
+          idx > 0 &&
+          (text.charCodeAt(idx) & 0xfc00) === 0xdc00 &&
+          (text.charCodeAt(idx - 1) & 0xfc00) === 0xd800
+        ) {
+          bytes += 4;
+          idx++;
+        }
+        while (idx < u) {
+          const c = text.charCodeAt(idx);
+          if (c < 0x80) {
+            bytes += 1;
+            idx++;
+          } else if (c < 0x800) {
+            bytes += 2;
+            idx++;
+          } else if (c >= 0xd800 && c <= 0xdbff && idx + 1 < len) {
+            const next = text.charCodeAt(idx + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+              if (idx + 1 === u) break;
+              bytes += 4;
+              idx += 2;
+            } else {
+              bytes += 3;
+              idx++;
+            }
+          } else {
+            bytes += 3;
+            idx++;
+          }
+        }
+      }
+      prevU1 = prevU0;
+      prevB1 = prevB0;
+      prevU0 = u;
+      prevB0 = bytes;
+      return bytes;
+    },
+    isSplitScalar(u16Offset: number): boolean {
+      if (!(u16Offset > 0 && u16Offset < len)) return false;
+      return (
+        (text.charCodeAt(u16Offset - 1) & 0xfc00) === 0xd800 &&
+        (text.charCodeAt(u16Offset) & 0xfc00) === 0xdc00
+      );
+    },
+  };
+}
+
 /**
  * Convert a UTF-16 code-unit offset into a 1-indexed line / 0-indexed
  * column pair using `lineStartOffsets`. Binary search; O(log N) per
@@ -146,6 +301,89 @@ export function offsetToLineColumn(
     else hi = mid - 1;
   }
   return { line: lo + 1, column: offset - lineStartOffsets[lo] };
+}
+
+export interface LineCursor {
+  locate(offset: number): LocPosition;
+  locFromRange(start: number, end: number): SourceLocation;
+}
+
+/**
+ * Stateful cursor over `lineStartOffsets` for sequential AST/token `loc`
+ * resolution. Maintains the active `[curStart, nextStart)` line window,
+ * checks 1-line forward/backward steps in O(1), and falls back to bounded
+ * binary search over the remaining prefix or suffix.
+ */
+export function createLineCursor(
+  lineStartOffsets: readonly number[],
+): LineCursor {
+  const lastIdx = lineStartOffsets.length - 1;
+  let lineIdx = 0;
+  let curStart = lineStartOffsets[0] ?? 0;
+  let nextStart = lastIdx > 0 ? lineStartOffsets[1] : Infinity;
+
+  const locate = (offset: number): LocPosition => {
+    if (offset >= curStart && offset < nextStart) {
+      return { line: lineIdx + 1, column: offset - curStart };
+    }
+    if (offset >= nextStart && lineIdx < lastIdx) {
+      const nextIdx = lineIdx + 1;
+      const afterNext =
+        nextIdx < lastIdx ? lineStartOffsets[nextIdx + 1] : Infinity;
+      if (nextIdx === lastIdx || offset < afterNext) {
+        lineIdx = nextIdx;
+        curStart = nextStart;
+        nextStart = afterNext;
+        return { line: nextIdx + 1, column: offset - curStart };
+      }
+      let lo = nextIdx + 1;
+      let hi = lastIdx;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineStartOffsets[mid] <= offset) lo = mid;
+        else hi = mid - 1;
+      }
+      lineIdx = lo;
+      curStart = lineStartOffsets[lo];
+      nextStart = lo < lastIdx ? lineStartOffsets[lo + 1] : Infinity;
+      return { line: lo + 1, column: offset - curStart };
+    }
+    if (lineIdx > 0 && !(offset >= curStart)) {
+      const prevIdx = lineIdx - 1;
+      const prevStart = lineStartOffsets[prevIdx];
+      if (prevIdx === 0 || offset >= prevStart) {
+        lineIdx = prevIdx;
+        nextStart = curStart;
+        curStart = prevStart;
+        return { line: prevIdx + 1, column: offset - prevStart };
+      }
+      let lo = 0;
+      let hi = prevIdx - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineStartOffsets[mid] <= offset) lo = mid;
+        else hi = mid - 1;
+      }
+      lineIdx = lo;
+      curStart = lineStartOffsets[lo];
+      nextStart = lineStartOffsets[lo + 1];
+      return { line: lo + 1, column: offset - curStart };
+    }
+    return { line: lineIdx + 1, column: offset - curStart };
+  };
+
+  const locFromRange = (start: number, end: number): SourceLocation => {
+    const startLoc = locate(start);
+    return {
+      start: startLoc,
+      end:
+        end >= curStart && end < nextStart
+          ? { line: startLoc.line, column: end - curStart }
+          : locate(end),
+    };
+  };
+
+  return { locate, locFromRange };
 }
 
 // ─────────────────────────────────────────────────────────────────────

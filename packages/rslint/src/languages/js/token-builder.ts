@@ -7,7 +7,12 @@
  * SourceCode builds queried tokens on demand and uses the full rebuild when
  * exposing a complete array. Files whose rules never touch tokens pay nothing here.
  */
-import { offsetToLineColumn, type SourceLocation } from './positions.js';
+import {
+  createLineCursor,
+  offsetToLineColumn,
+  type LineCursor,
+  type SourceLocation,
+} from './positions.js';
 import { decodeJsxText } from './decode-entities.js';
 
 export type TokenType =
@@ -85,12 +90,21 @@ export function buildTokens(
   starts: Uint32Array,
   ends: Uint32Array,
   text: string,
-  lso: number[],
+  lso: readonly number[],
 ): Token[] {
   const n = types.length;
   const out: Token[] = new Array(n);
+  const cursor = createLineCursor(lso);
   for (let i = 0; i < n; i++) {
-    out[i] = buildToken(types[i], starts[i], ends[i], text, lso);
+    const start = starts[i];
+    const end = ends[i];
+    out[i] = materializeToken(
+      types[i],
+      start,
+      end,
+      text,
+      cursor.locFromRange(start, end),
+    );
   }
   return out;
 }
@@ -101,7 +115,34 @@ export function buildToken(
   start: number,
   end: number,
   text: string,
-  lso: number[],
+  lso: readonly number[],
+  cursor?: LineCursor,
+): Token {
+  let loc: SourceLocation;
+  if (cursor !== undefined) {
+    loc = cursor.locFromRange(start, end);
+  } else {
+    const startLoc = offsetToLineColumn(start, lso);
+    const lineIdx = startLoc.line - 1;
+    const curStart = lso[lineIdx];
+    const nextStart = lineIdx + 1 < lso.length ? lso[lineIdx + 1] : Infinity;
+    loc = {
+      start: startLoc,
+      end:
+        end >= curStart && end < nextStart
+          ? { line: startLoc.line, column: end - curStart }
+          : offsetToLineColumn(end, lso),
+    };
+  }
+  return materializeToken(code, start, end, text, loc);
+}
+
+function materializeToken(
+  code: number,
+  start: number,
+  end: number,
+  text: string,
+  loc: SourceLocation,
 ): Token {
   const raw = text.slice(start, end);
 
@@ -139,10 +180,7 @@ export function buildToken(
     type: TYPE_BY_CODE[code],
     value,
     range: [start, end],
-    loc: {
-      start: offsetToLineColumn(start, lso),
-      end: offsetToLineColumn(end, lso),
-    },
+    loc,
   };
   if (regex !== undefined) tok.regex = regex;
   return tok;

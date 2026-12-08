@@ -11,6 +11,7 @@ import { PluginTypeServices } from '../src/eslint-plugin/type-service-host.js';
 import { WorkerTypeServices } from '../src/eslint-plugin/type-service-worker.js';
 import { MessageChannel, type MessagePort } from 'node:worker_threads';
 import { resolveTypeServiceReply } from '../src/internal/plugin-type-service.js';
+import { TypeServiceClient } from '../src/languages/js/type-service.js';
 import type {
   TypeServiceHostRequest,
   TypeServiceHostResponse,
@@ -1219,6 +1220,115 @@ describe('WorkerTypeServices program.sourceFileToPackageName ReadonlyMap', () =>
       parentPort.close();
       hostPort.close();
       hostBridgePort?.close();
+    }
+  });
+});
+
+describe('TypeServiceClient packet buffer detachment', () => {
+  test('TypeServiceClient detaches Buffer/SharedArrayBuffer packet slices via Uint8Array.prototype.slice', () => {
+    // Build an RTB1 bundle inside a SharedArrayBuffer-backed Node Buffer so
+    // Buffer.prototype.slice() would NOT detach, verifying copyPacketBytes
+    // invokes Uint8Array.prototype.slice and detaches from mutable transport memory.
+    function makeTypeRecordPacket(intrinsicName: string): Uint8Array {
+      // RTS6 packet layout for packetType (kind = 5):
+      // [0..4]: 0x36535452 ("RTS6")
+      // [4..8]: 5 (packetType)
+      // [8..52]: 11 u32 fields (flagsOff, symbol, aliasSymbol, intrinsicOff, escapedOff,
+      //          objFlagsOff, literalKind, literalOff, operandsOff, target, aliasArgsOff, typeParamsOff, hasTuple)
+      // Wait: check exact packetType header size: 12 + 13*4 = 64 bytes + string/list payloads.
+      const buf = new Uint8Array(128);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, 0x36535452, true); // "RTS6"
+      dv.setUint32(4, 5, true); // packetType
+      // flags list at offset 64: count=1, strOff=72 ("String")
+      dv.setUint32(8, 64, true); // flags list offset
+      dv.setUint32(20, 92, true); // intrinsicName string offset
+      dv.setUint32(64, 1, true); // 1 flag
+      dv.setUint32(68, 72, true); // flag[0] at 72
+      const writeUtf16 = (off: number, s: string) => {
+        dv.setUint32(off, s.length, true);
+        for (let i = 0; i < s.length; i++) {
+          dv.setUint16(off + 4 + i * 2, s.charCodeAt(i), true);
+        }
+      };
+      writeUtf16(72, 'String'); // 4 + 12 = 16 bytes -> 72..88
+      writeUtf16(92, intrinsicName);
+      return buf;
+    }
+
+    // Scalar ID reply packet (kind = 1, value = 42) + supplemental typeRecords id=42 & id=43
+    const makeScalarHandle = (id: number): Uint8Array => {
+      const p = new Uint8Array(16);
+      const dv = new DataView(p.buffer);
+      dv.setUint32(0, 0x36535452, true);
+      dv.setUint32(4, 1, true); // kind 1 = uint32 handle
+      dv.setUint32(8, id, true);
+      return p;
+    };
+
+    const primary42 = makeScalarHandle(42);
+    const primary43 = makeScalarHandle(43);
+    const supp42 = makeTypeRecordPacket('string');
+    const supp43 = makeTypeRecordPacket('number');
+
+    const sab = new SharedArrayBuffer(1024);
+    const bundleLen =
+      12 + 32 + primary42.length + supp42.length + supp43.length;
+    const bundleBuf = Buffer.from(sab, 16, bundleLen);
+    const bdv = new DataView(
+      bundleBuf.buffer,
+      bundleBuf.byteOffset,
+      bundleBuf.byteLength,
+    );
+    bdv.setUint32(0, 0x31425452, true); // "RTB1"
+    bdv.setUint32(4, primary42.length, true);
+    bdv.setUint32(8, 2, true); // 2 supplemental records
+    const pStart = 12 + 32;
+    const s42Start = pStart + primary42.length;
+    const s43Start = s42Start + supp42.length;
+    bdv.setUint32(12, 1, true); // tag 1 = typeRecord
+    bdv.setUint32(16, 42, true);
+    bdv.setUint32(20, s42Start, true);
+    bdv.setUint32(24, supp42.length, true);
+    bdv.setUint32(28, 1, true); // tag 1 = typeRecord
+    bdv.setUint32(32, 43, true);
+    bdv.setUint32(36, s43Start, true);
+    bdv.setUint32(40, supp43.length, true);
+    bundleBuf.set(primary42, pStart);
+    bundleBuf.set(supp42, s42Start);
+    bundleBuf.set(supp43, s43Start);
+
+    const ops: string[] = [];
+    const client = new TypeServiceClient(
+      TYPESCRIPT_COMPILER_DATA,
+      {
+        generation: 1,
+        currentDirectory: '/repo',
+        compilerOptions: {},
+        sources: [],
+      },
+      (q) => {
+        ops.push(q.op);
+        if (q.op === 'stringType') return bundleBuf;
+        if (q.op === 'numberType') return primary43;
+        throw new Error(`unexpected op: ${q.op}`);
+      },
+      () => undefined,
+      { maxFactsBytes: 64 * 1024 },
+    );
+    try {
+      expect(client.checker.getStringType().intrinsicName).toBe('string');
+      expect(ops).toEqual(['stringType']);
+      // Wipe the SharedArrayBuffer transport slot completely.
+      // Supplemental typeRecord(43) has NOT been decoded into a TypeView yet —
+      // it only lives in `this.facts` via `store()`. If `store()` had used
+      // `Buffer.prototype.slice()` instead of `Uint8Array.prototype.slice`,
+      // decoding id=43 below would read zeroed bytes and throw!
+      new Uint8Array(sab).fill(0);
+      expect(client.checker.getNumberType().intrinsicName).toBe('number');
+      expect(ops).toEqual(['stringType', 'numberType']);
+    } finally {
+      client.close();
     }
   });
 });

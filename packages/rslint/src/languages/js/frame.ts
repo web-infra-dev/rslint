@@ -2,11 +2,16 @@
 /** Decode final ESTree records into ordinary, worker-owned JavaScript objects. */
 import { FRAME_FALLBACK_CHILD_KEYS, FRAME_SCHEMAS } from './frame-schema.js';
 import { VISITOR_KEYS } from './visitor-keys.js';
-import { buildLineStartOffsets, offsetToLineColumn } from './positions.js';
+import {
+  buildLineStartOffsets,
+  createLineCursor,
+  type SourceLocation,
+} from './positions.js';
 import type { ESTreeNode } from './types.js';
 
 const HEADER = 40;
 const MASK = 0x1fffffff;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 // Structural fields use the canonical visitor order. Wire node IDs already
 // provide identity; materialization needs no second object-to-ID index.
@@ -20,7 +25,7 @@ type FrameNode = ESTreeNode & Record<string, unknown>;
 type NodeConstructor = new (
   start: number,
   end: number,
-  lineStarts: number[],
+  loc: SourceLocation,
   view: DataView,
   base: number,
 ) => FrameNode;
@@ -37,7 +42,7 @@ function makeNodeConstructor(
     this: FrameNode,
     start: number,
     end: number,
-    lineStarts: number[],
+    loc: SourceLocation,
     view: DataView,
     base: number,
   ): void {
@@ -45,10 +50,7 @@ function makeNodeConstructor(
     this.start = start;
     this.end = end;
     this.range = [start, end];
-    this.loc = {
-      start: offsetToLineColumn(start, lineStarts),
-      end: offsetToLineColumn(end, lineStarts),
-    };
+    this.loc = loc;
     for (let index = 0; index < fields.length; index++) {
       if (
         fixed ||
@@ -290,19 +292,24 @@ export function decodeFrame(
     if (cached !== undefined) return cached;
     const base = strings + stringOffsets[id],
       encoded = view.getInt32(base, true);
-    let value = '';
+    let value: string;
     if (encoded < 0) {
       const length = ~encoded;
       const start = source + u32(base + 4),
         end = start + length;
       // Decode source spans into owned strings, never slices of the full text
       // or views of transport bytes. Chunk boundaries stay on UTF-8 scalars.
-      for (let offset = start; offset < end;) {
-        checkFrameCancellation(cancelFlag);
-        let next = Math.min(end, offset + 8192);
-        while (next < end && (bytes[next] & 0xc0) === 0x80) next--;
-        value += stringData.toString('utf8', offset, next);
-        offset = next;
+      if (length < 8192) {
+        value = length === 0 ? '' : stringData.toString('utf8', start, end);
+      } else {
+        value = '';
+        for (let offset = start; offset < end;) {
+          checkFrameCancellation(cancelFlag);
+          let next = Math.min(end, offset + 8192);
+          while (next < end && (bytes[next] & 0xc0) === 0x80) next--;
+          value += stringData.toString('utf8', offset, next);
+          offset = next;
+        }
       }
       stringCache[id] = value;
       return value;
@@ -310,24 +317,39 @@ export function decodeFrame(
     const length = encoded;
     // Decode UTF-16 code units into owned JS strings, including unpaired
     // surrogates. Chunking keeps cancellation observable for large literals.
-    for (let start = 0; start < length; start += 4096) {
-      checkFrameCancellation(cancelFlag);
-      value += stringData.toString(
-        'utf16le',
-        base + 4 + start * 2,
-        base + 4 + Math.min(length, start + 4096) * 2,
-      );
+    if (length < 4096) {
+      value =
+        length === 0
+          ? ''
+          : stringData.toString('utf16le', base + 4, base + 4 + length * 2);
+    } else {
+      value = '';
+      for (let start = 0; start < length; start += 4096) {
+        checkFrameCancellation(cancelFlag);
+        value += stringData.toString(
+          'utf16le',
+          base + 4 + start * 2,
+          base + 4 + Math.min(length, start + 4096) * 2,
+        );
+      }
     }
     stringCache[id] = value;
     return value;
   };
+  const lineCursor = createLineCursor(lineStarts);
   for (let id = 1; id <= count; id++) {
     poll(id);
     const start = u32(starts + (id - 1) * 4),
       end = u32(ends + (id - 1) * 4);
     const base = values + u32(valueStarts + (id - 1) * 4) * 4;
     const Constructor = constructorFor(typeAt(id - 1), view, base, id !== root);
-    nodes[id] = new Constructor(start, end, lineStarts, view, base);
+    nodes[id] = new Constructor(
+      start,
+      end,
+      lineCursor.locFromRange(start, end),
+      view,
+      base,
+    );
   }
   const readValue = (encoded: number): unknown => {
     const payload = encoded & MASK;
@@ -433,14 +455,30 @@ export function decodeFrame(
   const tokenTypes = new Uint8Array(tokenCount),
     tokenStarts = new Uint32Array(tokenCount),
     tokenEnds = new Uint32Array(tokenCount);
-  for (let index = 0; index < tokenCount; index++) {
-    poll(index);
-    const type = bytes[tokenTypesOffset + index],
-      start = u32(tokenStartsOffset + index * 4),
-      end = u32(tokenEndsOffset + index * 4);
-    tokenTypes[index] = type;
-    tokenStarts[index] = start;
-    tokenEnds[index] = end;
+  tokenTypes.set(
+    bytes.subarray(tokenTypesOffset, tokenTypesOffset + tokenCount),
+  );
+  if (IS_LITTLE_ENDIAN && (bytes.byteOffset + tokenStartsOffset) % 4 === 0) {
+    tokenStarts.set(
+      new Uint32Array(
+        bytes.buffer,
+        bytes.byteOffset + tokenStartsOffset,
+        tokenCount,
+      ),
+    );
+    tokenEnds.set(
+      new Uint32Array(
+        bytes.buffer,
+        bytes.byteOffset + tokenEndsOffset,
+        tokenCount,
+      ),
+    );
+  } else {
+    for (let index = 0; index < tokenCount; index++) {
+      poll(index);
+      tokenStarts[index] = u32(tokenStartsOffset + index * 4);
+      tokenEnds[index] = u32(tokenEndsOffset + index * 4);
+    }
   }
   const comments: DecodedFrame['comments'] = [];
   for (let index = 0; index < commentCount; index++) {

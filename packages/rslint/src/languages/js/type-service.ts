@@ -75,6 +75,14 @@ function unsupported(surface: string): never {
   throw new Error(`unsupported TypeScript operation: ${surface}`);
 }
 
+function copyPacketBytes(bytes: Readonly<Uint8Array>): Uint8Array {
+  return new Uint8Array(
+    bytes.buffer,
+    bytes.byteOffset,
+    bytes.byteLength,
+  ).slice();
+}
+
 type ObjectKind = 'type' | 'symbol' | 'signature';
 interface ObjectBrand {
   readonly kind: ObjectKind;
@@ -1020,7 +1028,7 @@ export class TypeServiceClient {
     if (existing) return existing;
     const size = key.length * 2 + bytes.byteLength;
     if (size > this.maxFactsBytes) return new TypePacketReader(bytes);
-    const reader = new TypePacketReader(Uint8Array.from(bytes));
+    const reader = new TypePacketReader(copyPacketBytes(bytes));
     while (this.factBytes + size > this.maxFactsBytes) {
       const oldest = this.facts.entries().next().value;
       if (!oldest) break;
@@ -1052,7 +1060,7 @@ export class TypeServiceClient {
         // Keep uncached type records only for the enclosing eager view build
         // so zero-budget clients avoid re-querying without retaining memory.
         if (this.replyRecords && record.op === 'typeRecord') {
-          this.replyRecords.set(key, Uint8Array.from(record.packet));
+          this.replyRecords.set(key, copyPacketBytes(record.packet));
         }
       }
     }
