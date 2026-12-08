@@ -28,7 +28,7 @@
     "effector": "23.5.2",
     "eslint": "catalog:",
     "eslint-plugin-cypress": "catalog:",
-    "eslint-plugin-effector": "0.17.0",
+    "eslint-plugin-effector": "0.20.0",
     "eslint-plugin-es-x": "catalog:",
     "eslint-plugin-playwright": "catalog:",
     "eslint-plugin-promise": "catalog:",
