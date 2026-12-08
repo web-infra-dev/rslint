@@ -170,8 +170,21 @@ export function normalizeFilterOpts(
  * empty and padding inflates symmetrically around that gap — matching
  * the cursor's index arithmetic.
  */
+export interface SparseTokenStream {
+  readonly length: number;
+  indexAtOrAfter(offset: number): number;
+  indexEndingAtOrBefore(offset: number): number;
+  slice(start: number, endExclusive: number): Token[];
+}
+
+function isTokenArray(
+  tokens: readonly Token[] | SparseTokenStream,
+): tokens is readonly Token[] {
+  return Array.isArray(tokens);
+}
+
 export function paddedTokenSlice(
-  tokens: readonly Token[],
+  tokens: readonly Token[] | SparseTokenStream,
   startLoc: number,
   endLoc: number,
   beforeCount: number,
@@ -182,10 +195,14 @@ export function paddedTokenSlice(
   // getFirstIndex: first token whose start is at/after startLoc. `-1`
   // (no such token) means the range opens past EOF — keep the `len`
   // sentinel the padding arithmetic below expects.
-  const firstAtOrAfter = spanIndexStartingAtOrAfter(tokens, startLoc);
+  const firstAtOrAfter = isTokenArray(tokens)
+    ? spanIndexStartingAtOrAfter(tokens, startLoc)
+    : tokens.indexAtOrAfter(startLoc);
   const firstIdx = firstAtOrAfter < 0 ? len : firstAtOrAfter;
   // getLastIndex: last token whose end is at/before endLoc (-1 if none).
-  const lastIdx = spanIndexEndingAtOrBefore(tokens, endLoc);
+  const lastIdx = isTokenArray(tokens)
+    ? spanIndexEndingAtOrBefore(tokens, endLoc)
+    : tokens.indexEndingAtOrBefore(endLoc);
   const start = Math.max(0, firstIdx - beforeCount);
   const end = Math.min(len - 1, lastIdx + afterCount);
   if (start > end) return [];
@@ -304,8 +321,10 @@ export function markVariableAsUsedInScopeChain(
   // — different lookup semantics, matched against ESLint's actual
   // `lib/languages/js/source-code/source-code.js`.
   const startNode = refNode ?? ast;
+  type VariableView = { name: string; eslintUsed?: boolean };
   type ScopeView = {
-    variables?: Array<{ name: string; eslintUsed?: boolean }>;
+    set?: Map<string, VariableView>;
+    variables?: VariableView[];
     upper?: unknown;
   };
   // Resolve the starting scope by walking startNode → parent → ...
@@ -341,7 +360,10 @@ export function markVariableAsUsedInScopeChain(
     scope = sm.globalScope ?? null;
   }
   while (scope) {
-    const variable = scope.variables?.find((v) => v.name === name);
+    const variable =
+      typeof scope.set?.get === 'function'
+        ? scope.set.get(name)
+        : scope.variables?.find((v) => v.name === name);
     if (variable) {
       variable.eslintUsed = true;
       return true;

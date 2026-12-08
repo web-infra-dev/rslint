@@ -49,3 +49,296 @@ describe('SourceCode#isESTree', () => {
     expect(sc.isESTree).toBe(false);
   });
 });
+
+function mkSpanNode(
+  type: string,
+  start: number,
+  end: number,
+  extra: Record<string, unknown> = {},
+): ESTreeNode {
+  return {
+    type,
+    range: [start, end],
+    loc: {
+      start: { line: 1, column: start },
+      end: { line: 1, column: end },
+    },
+    start,
+    end,
+    ...extra,
+  };
+}
+
+describe('SourceCode#getNodeByRangeIndex', () => {
+  test('binary-searches monotonic child arrays (>= 16) and handles gaps/bounds', () => {
+    // 32 monotonic statements at [0..3], [4..7], ..., [124..127] with 1-char gaps.
+    const statements: ESTreeNode[] = [];
+    const innerIds: ESTreeNode[] = [];
+    for (let i = 0; i < 32; i++) {
+      const base = i * 4;
+      const id = mkSpanNode('Identifier', base + 1, base + 2, {
+        name: `v${i}`,
+      });
+      const stmt = mkSpanNode('ExpressionStatement', base, base + 3, {
+        expression: id,
+      });
+      id.parent = stmt;
+      innerIds.push(id);
+      statements.push(stmt);
+    }
+    const totalLen = 32 * 4;
+    const text = 'x'.repeat(totalLen);
+    const program = mkSpanNode('Program', 0, totalLen, { body: statements });
+    for (const s of statements) s.parent = program;
+
+    const sc = createSourceCode({
+      text,
+      ast: program,
+      scopeManagerFactory: () => ({}),
+    });
+
+    // Out-of-range and NaN indices return null.
+    expect(sc.getNodeByRangeIndex(-1)).toBeNull();
+    expect(sc.getNodeByRangeIndex(totalLen)).toBeNull();
+    expect(sc.getNodeByRangeIndex(Number.NaN)).toBeNull();
+
+    // First pass populates WeakMap monotonicity cache; second pass reuses it.
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < 32; i++) {
+        const base = i * 4;
+        expect(sc.getNodeByRangeIndex(base)).toBe(statements[i]);
+        expect(sc.getNodeByRangeIndex(base + 1)).toBe(innerIds[i]);
+        expect(sc.getNodeByRangeIndex(base + 2)).toBe(statements[i]);
+        // Gap between statements falls back to enclosing Program.
+        expect(sc.getNodeByRangeIndex(base + 3)).toBe(program);
+      }
+    }
+  });
+
+  test('picks the last matching child in forward visitorKeys and non-monotonic array order', () => {
+    // BinaryExpression visitorKeys order is ['left', 'right']. When synthetic
+    // ranges overlap at index 6, ESLint's forward Traverser visits `left` then
+    // `right`, keeping `right` (whereas a LIFO stack overwrote `right` with `left`).
+    const left = mkSpanNode('Identifier', 0, 10, { name: 'left' });
+    const right = mkSpanNode('Identifier', 5, 15, { name: 'right' });
+    const bin = mkSpanNode('BinaryExpression', 0, 15, {
+      operator: '+',
+      left,
+      right,
+    });
+    // ArrayExpression with >= 16 elements and a `null` hole triggers linear fallback.
+    const elements: Array<ESTreeNode | null> = [null];
+    for (let i = 0; i < 18; i++) {
+      elements.push(
+        mkSpanNode('Literal', 20 + i * 2, 21 + i * 2, { value: i }),
+      );
+    }
+    const arr = mkSpanNode('ArrayExpression', 19, 60, { elements });
+    const program = mkSpanNode('Program', 0, 60, { body: [bin, arr] });
+
+    const sc = createSourceCode({
+      text: 'x'.repeat(60),
+      ast: program,
+      scopeManagerFactory: () => ({}),
+    });
+
+    expect(sc.getNodeByRangeIndex(6)).toBe(right);
+    expect(sc.getNodeByRangeIndex(24)).toBe(elements[3]);
+  });
+});
+
+describe('SourceCode lazy comments, backward cursors, padded slices, and scope caches', () => {
+  // Source: `a + b * c - d;`
+  // Tokens:
+  //   0: `a` [0, 1]     1: `+` [2, 3]     2: `b` [4, 5]     3: `*` [6, 7]
+  //   4: `c` [8, 9]     5: `-` [10, 11]   6: `d` [12, 13]   7: `;` [13, 14]
+  // Comment: `/*mid*/` placed in a second fixture.
+  function makeInstrumentedSC() {
+    const text = 'a + /*c1*/ b * /*c2*/ c - d;';
+    // Token offsets in `text`:
+    //   0: `a` [0,1]   1: `+` [2,3]   (/*c1*/ [4,10])   2: `b` [11,12]
+    //   3: `*` [13,14] (/*c2*/ [15,21]) 4: `c` [22,23]  5: `-` [24,25]
+    //   6: `d` [26,27] 7: `;` [27,28]
+    const starts = new Uint32Array([0, 2, 11, 13, 22, 24, 26, 27]);
+    const ends = new Uint32Array([1, 3, 12, 14, 23, 25, 27, 28]);
+    // Codes: 0 = Identifier, 2 = Punctuator
+    const types = new Uint8Array([0, 2, 0, 2, 0, 2, 0, 2]);
+
+    let commentReads = 0;
+    const rawComments = [
+      { type: 'Block' as const, value: 'c1', start: 4, end: 10 },
+      { type: 'Block' as const, value: 'c2', start: 15, end: 21 },
+    ];
+    const parsedComments = rawComments.map((c) => {
+      const entry = { ...c };
+      Object.defineProperty(entry, 'value', {
+        enumerable: true,
+        get() {
+          commentReads++;
+          return c.value;
+        },
+      });
+      return entry;
+    });
+
+    const sc = createSourceCode({
+      text,
+      ast: mkSpanNode('Program', 0, text.length),
+      scopeManagerFactory: () => ({}),
+      parsedTokens: { types, starts, ends },
+      parsedComments,
+    });
+    return { sc, getCommentReads: () => commentReads };
+  }
+
+  test('pure token queries and padded slices do not materialize comments', () => {
+    const { sc, getCommentReads } = makeInstrumentedSC();
+    const left = mkSpanNode('Identifier', 0, 1); // `a`
+    const mid = mkSpanNode('Identifier', 11, 12); // `b`
+    const right = mkSpanNode('Identifier', 26, 27); // `d`
+
+    expect(sc.getFirstToken(mid)?.value).toBe('b');
+    expect(sc.getTokenBefore(mid)?.value).toBe('+');
+    expect(sc.getTokenAfter(mid)?.value).toBe('*');
+    expect(sc.getLastTokenBetween(left, right)?.value).toBe('-');
+    expect(sc.getLastTokenBetween(left, right, 1)?.value).toBe('c');
+    expect(sc.getLastTokensBetween(left, right, 3).map((t) => t.value)).toEqual(
+      ['*', 'c', '-'],
+    );
+    // Padded slices use sparse token columns without materializing comments
+    // and share token object identity with singular queries.
+    const padded = sc.getTokens(mid, 1, 1);
+    expect(padded.map((t) => t.value)).toEqual(['+', 'b', '*']);
+    expect(padded[1]).toBe(sc.getFirstToken(mid));
+    expect(sc.getTokensBetween(left, mid, 1).map((t) => t.value)).toEqual([
+      'a',
+      '+',
+      'b',
+    ]);
+    expect(getCommentReads()).toBe(0);
+
+    // Explicitly requesting comments now materializes them and interleaves accurately.
+    expect(
+      sc
+        .getLastTokensBetween(left, right, { count: 3, includeComments: true })
+        .map((t) => t.value),
+    ).toEqual(['c2', 'c', '-']);
+    expect(getCommentReads()).toBe(2);
+  });
+
+  test('getLastTokenBetween and getLastTokensBetween walk backward with early exit', () => {
+    const { sc } = makeInstrumentedSC();
+    const left = mkSpanNode('Identifier', 0, 1); // `a`
+    const right = mkSpanNode('Identifier', 26, 27); // `d`
+    // Gap tokens between `a` and `d`: `+`, `b`, `*`, `c`, `-`
+
+    const visitedByLast: string[] = [];
+    const found = sc.getLastTokenBetween(left, right, {
+      skip: 1,
+      filter: (t) => {
+        visitedByLast.push(t.value);
+        return t.type === 'Identifier';
+      },
+    });
+    expect(found?.value).toBe('b');
+    // Walks backward (`-`, `c` [match 0], `*`, `b` [match 1 -> stop!]); `+` is never visited.
+    expect(visitedByLast).toEqual(['-', 'c', '*', 'b']);
+
+    const visitedByLastMany: string[] = [];
+    const lastTwo = sc.getLastTokensBetween(left, right, {
+      count: 2,
+      filter: (t) => {
+        visitedByLastMany.push(t.value);
+        return t.type === 'Punctuator';
+      },
+    });
+    // Returned in forward source order (`*`, `-`), filtered in backward order (`-`, `c`, `*`), stopping before `b` and `+`.
+    expect(lastTwo.map((t) => t.value)).toEqual(['*', '-']);
+    expect(visitedByLastMany).toEqual(['-', 'c', '*']);
+
+    // Zero count and inverted ranges short-circuit cleanly.
+    expect(sc.getLastTokensBetween(left, right, 0)).toEqual([]);
+    expect(sc.getLastTokenBetween(right, left)).toBeNull();
+    expect(sc.getLastTokensBetween(right, left, 2)).toEqual([]);
+  });
+
+  test('getAncestors, getScope cache, markVariableAsUsed fast set, and isGlobalReference WeakSet', () => {
+    const leaf = mkSpanNode('Identifier', 10, 13, { name: ' URL ' });
+    leaf.name = 'URL';
+    const propKey = mkSpanNode('Identifier', 15, 18, { name: 'URL' });
+    const stmt = mkSpanNode('ExpressionStatement', 10, 19, {
+      expression: leaf,
+    });
+    const program = mkSpanNode('Program', 0, 20, { body: [stmt] });
+    stmt.parent = program;
+    leaf.parent = stmt;
+    propKey.parent = stmt;
+
+    let acquireCalls = 0;
+    let refReads = 0;
+    const globalVar = {
+      name: 'URL',
+      defs: [] as unknown[],
+      eslintUsed: false,
+      references: [
+        {
+          get identifier() {
+            refReads++;
+            return leaf;
+          },
+        },
+      ],
+    };
+    const localVar = { name: 'localHelper', defs: [{}], eslintUsed: false };
+    const globalScope = {
+      type: 'global',
+      set: new Map<string, unknown>([['URL', globalVar]]),
+      variables: [globalVar],
+      upper: null,
+    };
+    const moduleScope = {
+      type: 'module',
+      set: new Map<string, unknown>([['localHelper', localVar]]),
+      // Deliberately empty `variables` array to prove `scope.set.get(name)` fast path is used.
+      variables: [] as Array<{ name: string; eslintUsed?: boolean }>,
+      upper: globalScope,
+    };
+
+    const sc = createSourceCode({
+      text: 'x'.repeat(20),
+      ast: program,
+      scopeManagerFactory: () => ({
+        scopes: [globalScope, moduleScope],
+        globalScope,
+        acquire(n: ESTreeNode, inner?: boolean) {
+          acquireCalls++;
+          if (n === program) return inner ? moduleScope : globalScope;
+          return undefined;
+        },
+      }),
+    });
+
+    expect(sc.getAncestors(leaf)).toEqual([program, stmt]);
+    expect(sc.getAncestors(program)).toEqual([]);
+    // @ts-expect-error testing runtime TypeError on missing node
+    expect(() => sc.getAncestors(undefined)).toThrow(TypeError);
+
+    // getScope caches per node in a WeakMap.
+    expect(sc.getScope(leaf)).toBe(moduleScope);
+    const firstAcquireCount = acquireCalls;
+    expect(firstAcquireCount).toBeGreaterThan(0);
+    expect(sc.getScope(leaf)).toBe(moduleScope);
+    expect(acquireCalls).toBe(firstAcquireCount);
+
+    // markVariableAsUsed resolves via `scope.set.get(name)` in O(1).
+    expect(sc.markVariableAsUsed('localHelper', leaf)).toBe(true);
+    expect(localVar.eslintUsed).toBe(true);
+    expect(sc.markVariableAsUsed('missing', leaf)).toBe(false);
+
+    // isGlobalReference indexes `variable.references` into a WeakSet once.
+    expect(sc.isGlobalReference(leaf)).toBe(true);
+    expect(sc.isGlobalReference(propKey)).toBe(false);
+    expect(sc.isGlobalReference(leaf)).toBe(true);
+    expect(refReads).toBe(1);
+  });
+});
