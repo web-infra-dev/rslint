@@ -40,6 +40,13 @@ type derivedCache struct {
 	noEmitReady  atomic.Bool
 	noEmitActive chan struct{}
 	noEmitDiags  []*ast.Diagnostic
+
+	// wildcardTypeNames snapshots the UTF-16-ordered resolved automatic type
+	// directive names for programs configured with wildcard `types` (`"*"`) at
+	// Program facade construction time, before later disk mutations can alter
+	// typeRoot directory listings.
+	wildcardTypeNamesOnce sync.Once
+	wildcardTypeNames     []string
 }
 
 type derivedValue struct {

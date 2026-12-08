@@ -3166,6 +3166,156 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       },
       wantValues: ['@types/alpha/index.d.ts', '@types/beta/index.d.ts'],
     },
+    {
+      name: 'types wildcard plus explicit name preserves earlier wildcard position for standalone override',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./node_modules/overrides', './node_modules/middle'],
+        types: ['*', 'ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/overrides/package.json': JSON.stringify({
+          name: 'overrides',
+          version: '1.0.0',
+        }),
+        'node_modules/overrides/ambient.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+        'node_modules/borrow/package.json': JSON.stringify({
+          name: 'borrow',
+          version: '1.0.0',
+          types: '../overrides/ambient.d.ts',
+        }),
+        'node_modules/middle/ambient/index.d.ts':
+          'declare const SHADOWED: number;\n',
+        'node_modules/middle/zeta/package.json': JSON.stringify({
+          name: 'zeta',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/middle/zeta/index.d.ts':
+          'import "borrow";\ndeclare const ZETA: number;\n',
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: ['overrides/ambient.d.ts', 'zeta/index.d.ts'],
+    },
+    {
+      name: 'three typeRoots with earlier sibling preserves middle root standalone override order',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: [
+          './node_modules/overrides',
+          './node_modules/middle',
+          './node_modules/last',
+        ],
+        types: ['*'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/overrides/package.json': JSON.stringify({
+          name: 'overrides',
+          version: '1.0.0',
+        }),
+        'node_modules/overrides/ambient.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+        'node_modules/borrow/package.json': JSON.stringify({
+          name: 'borrow',
+          version: '1.0.0',
+          types: '../overrides/ambient.d.ts',
+        }),
+        'node_modules/middle/alpha/package.json': JSON.stringify({
+          name: 'alpha',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/middle/alpha/index.d.ts':
+          'declare const ALPHA: number;\n',
+        'node_modules/middle/ambient/index.d.ts':
+          'declare const SHADOWED: number;\n',
+        'node_modules/middle/zeta/package.json': JSON.stringify({
+          name: 'zeta',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/middle/zeta/index.d.ts':
+          'import "borrow";\ndeclare const ZETA: number;\n',
+        'node_modules/last/omega/package.json': JSON.stringify({
+          name: 'omega',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/last/omega/index.d.ts': 'declare const OMEGA: number;\n',
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: [
+        'alpha/index.d.ts',
+        'overrides/ambient.d.ts',
+        'zeta/index.d.ts',
+        'omega/index.d.ts',
+      ],
+    },
+    {
+      name: 'two standalone overrides across three typeRoots preserve root order deterministically',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: [
+          './node_modules/overrides',
+          './node_modules/middle',
+          './node_modules/last',
+        ],
+        types: ['*'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/overrides/package.json': JSON.stringify({
+          name: 'overrides',
+          version: '1.0.0',
+        }),
+        'node_modules/overrides/zeta.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runZeta(): SafeTask;\n',
+        'node_modules/overrides/alpha.d.ts':
+          'import "borrow";\ndeclare global { const ALPHA: number; }\n',
+        'node_modules/borrow/package.json': JSON.stringify({
+          name: 'borrow',
+          version: '1.0.0',
+          types: '../overrides/zeta.d.ts',
+        }),
+        'node_modules/middle/zeta/index.d.ts':
+          'declare const SHADOWED_ZETA: number;\n',
+        'node_modules/last/alpha/index.d.ts':
+          'declare const SHADOWED_ALPHA: number;\n',
+        'main.ts': 'export const fn = runZeta;\n',
+      },
+      wantValues: ['overrides/zeta.d.ts', 'overrides/alpha.d.ts'],
+    },
+    {
+      name: 'explicit empty string version in Unicode package directory re-slices UTF-16 subpath',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        types: [],
+        skipLibCheck: true,
+      },
+      filesList: ['src/项目/main.ts'],
+      contents: {
+        'src/项目/node_modules/typed/package.json': JSON.stringify({
+          name: 'typed',
+          version: '',
+          types: '../../../../generated/types/typed-api/index.d.ts',
+        }),
+        'generated/types/typed-api/index.d.ts':
+          'export declare const VALUE: number;\n',
+        'src/项目/main.ts':
+          'import { VALUE } from "typed";\nexport const out = VALUE;\n',
+      },
+      wantValues: ['typed/index.d.ts'],
+    },
   ];
 
   for (const tc of cases) {

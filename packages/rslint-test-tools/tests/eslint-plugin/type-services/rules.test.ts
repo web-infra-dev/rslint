@@ -2491,6 +2491,206 @@ const cases: Case[] = [
     reports: 1,
   },
   {
+    name: 'no-floating-promises types wildcard plus explicit name preserves standalone override package (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'overrides' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/overrides', './node_modules/middle'],
+      types: ['*', 'ambient'],
+    },
+    dependencies: {
+      'node_modules/overrides/package.json': JSON.stringify({
+        name: 'overrides',
+        version: '1.0.0',
+      }),
+      'node_modules/overrides/ambient.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/borrow/package.json': JSON.stringify({
+        name: 'borrow',
+        version: '1.0.0',
+        types: '../overrides/ambient.d.ts',
+      }),
+      'node_modules/middle/ambient/index.d.ts':
+        'declare const SHADOWED: number;\n',
+      'node_modules/middle/zeta/package.json': JSON.stringify({
+        name: 'zeta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/zeta/index.d.ts':
+        'import "borrow";\ndeclare const ZETA: number;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises types wildcard plus explicit name preserves standalone override package (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'borrow' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: ['./node_modules/overrides', './node_modules/middle'],
+      types: ['*', 'ambient'],
+    },
+    dependencies: {
+      'node_modules/overrides/package.json': JSON.stringify({
+        name: 'overrides',
+        version: '1.0.0',
+      }),
+      'node_modules/overrides/ambient.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/borrow/package.json': JSON.stringify({
+        name: 'borrow',
+        version: '1.0.0',
+        types: '../overrides/ambient.d.ts',
+      }),
+      'node_modules/middle/ambient/index.d.ts':
+        'declare const SHADOWED: number;\n',
+      'node_modules/middle/zeta/package.json': JSON.stringify({
+        name: 'zeta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/zeta/index.d.ts':
+        'import "borrow";\ndeclare const ZETA: number;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
+    name: 'no-floating-promises three typeRoots with earlier sibling preserves middle root standalone override (allowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'overrides' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: [
+        './node_modules/overrides',
+        './node_modules/middle',
+        './node_modules/last',
+      ],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/overrides/package.json': JSON.stringify({
+        name: 'overrides',
+        version: '1.0.0',
+      }),
+      'node_modules/overrides/ambient.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/borrow/package.json': JSON.stringify({
+        name: 'borrow',
+        version: '1.0.0',
+        types: '../overrides/ambient.d.ts',
+      }),
+      'node_modules/middle/alpha/package.json': JSON.stringify({
+        name: 'alpha',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/alpha/index.d.ts': 'declare const ALPHA: number;\n',
+      'node_modules/middle/ambient/index.d.ts':
+        'declare const SHADOWED: number;\n',
+      'node_modules/middle/zeta/package.json': JSON.stringify({
+        name: 'zeta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/zeta/index.d.ts':
+        'import "borrow";\ndeclare const ZETA: number;\n',
+      'node_modules/last/omega/package.json': JSON.stringify({
+        name: 'omega',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/last/omega/index.d.ts': 'declare const OMEGA: number;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 0,
+  },
+  {
+    name: 'no-floating-promises three typeRoots with earlier sibling preserves middle root standalone override (disallowed)',
+    plugin: typedPlugin,
+    rule: 'no-floating-promises',
+    options: [
+      {
+        allowForKnownSafePromises: [
+          { from: 'package', name: 'SafeTask', package: 'borrow' },
+        ],
+      },
+    ],
+    compilerOptions: {
+      typeRoots: [
+        './node_modules/overrides',
+        './node_modules/middle',
+        './node_modules/last',
+      ],
+      types: ['*'],
+    },
+    dependencies: {
+      'node_modules/overrides/package.json': JSON.stringify({
+        name: 'overrides',
+        version: '1.0.0',
+      }),
+      'node_modules/overrides/ambient.d.ts':
+        'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+      'node_modules/borrow/package.json': JSON.stringify({
+        name: 'borrow',
+        version: '1.0.0',
+        types: '../overrides/ambient.d.ts',
+      }),
+      'node_modules/middle/alpha/package.json': JSON.stringify({
+        name: 'alpha',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/alpha/index.d.ts': 'declare const ALPHA: number;\n',
+      'node_modules/middle/ambient/index.d.ts':
+        'declare const SHADOWED: number;\n',
+      'node_modules/middle/zeta/package.json': JSON.stringify({
+        name: 'zeta',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/middle/zeta/index.d.ts':
+        'import "borrow";\ndeclare const ZETA: number;\n',
+      'node_modules/last/omega/package.json': JSON.stringify({
+        name: 'omega',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/last/omega/index.d.ts': 'declare const OMEGA: number;\n',
+    },
+    code: `
+      runAmbient();
+    `,
+    reports: 1,
+  },
+  {
     name: 'only-throw-error allow package specifier and Error subclasses',
     plugin: typedPlugin,
     rule: 'only-throw-error',

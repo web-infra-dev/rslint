@@ -130,7 +130,7 @@ func (idx *packageDirUTF16Index) hasNonASCIIPackageDirectory(name, version strin
 			}
 			pkgName, okName := entry.Contents.Name.GetValue()
 			pkgVer, okVer := entry.Contents.Version.GetValue()
-			if !okName || !okVer || pkgName == "" || pkgVer == "" {
+			if !okName || !okVer || pkgName == "" {
 				return true
 			}
 			if idx.nonASCIIByNameVer == nil {
@@ -161,7 +161,7 @@ func recordStartCodeUnits(m map[pkgDirByteKey]int, name, version, pkgDir string)
 }
 
 func (idx *packageDirUTF16Index) lookupStartCodeUnits(name, version string, byteLen int) (int, bool) {
-	if name == "" || version == "" || byteLen < 0 {
+	if name == "" || byteLen < 0 {
 		return -1, false
 	}
 	// First lookup scans without allocating a full map (zero map overhead when
@@ -217,7 +217,7 @@ func (idx *packageDirUTF16Index) lookupStartCodeUnits(name, version string, byte
 			}
 			pkgName, okName := entry.Contents.Name.GetValue()
 			pkgVer, okVer := entry.Contents.Version.GetValue()
-			if !okName || !okVer || pkgName == "" || pkgVer == "" {
+			if !okName || !okVer || pkgName == "" {
 				return true
 			}
 			recordStartCodeUnits(idx.startCodeUnits, pkgName, pkgVer, entry.PackageDirectory)
@@ -252,10 +252,142 @@ type recoveredPackageID struct {
 
 var errReadOnlySnapshotFS = errors.New("program snapshot fs is read-only")
 
+// utf16TypeRootFS wraps a program host's VFS for
+// module.GetAutomaticTypeDirectiveNames: it sorts and deduplicates typeRoot
+// directory entries in JS UTF-16 code-unit order (matching TypeScript 6.0 and
+// avoiding OverlayVFS map order / osvfs UTF-8 order differences), filters to
+// directories corresponding to resolved automatic type directives, and serves
+// already-cached package.json lookups from the compiler's frozen cache.
+type utf16TypeRootFS struct {
+	vfs.FS
+	currDir       string
+	caseSensitive bool
+	resolvedAuto  map[string]bool
+	cachedPkg     map[tspath.Path]*packagejson.InfoCacheEntry
+}
+
+func (f *utf16TypeRootFS) toPath(path string) tspath.Path {
+	return tspath.ToPath(path, f.currDir, f.caseSensitive)
+}
+
+func (f *utf16TypeRootFS) FileExists(path string) bool {
+	if entry, ok := f.cachedPkg[f.toPath(path)]; ok {
+		return entry.Exists() && entry.Contents.Typings.Null
+	}
+	return f.FS.FileExists(path)
+}
+
+func (f *utf16TypeRootFS) ReadFile(path string) (string, bool) {
+	if entry, ok := f.cachedPkg[f.toPath(path)]; ok {
+		if entry.Exists() && entry.Contents.Typings.Null {
+			return `{"typings":null}`, true
+		}
+		return "", false
+	}
+	return f.FS.ReadFile(path)
+}
+
+func (f *utf16TypeRootFS) GetAccessibleEntries(dir string) vfs.Entries {
+	entries := f.FS.GetAccessibleEntries(dir)
+	if len(entries.Directories) == 0 {
+		return vfs.Entries{}
+	}
+	dirs := make([]string, 0, len(entries.Directories))
+	for _, entry := range entries.Directories {
+		base := tspath.GetBaseFileName(tspath.NormalizePath(entry))
+		if strings.HasPrefix(base, ".") || !f.resolvedAuto[base] {
+			continue
+		}
+		dirs = append(dirs, entry)
+	}
+	if len(dirs) == 0 {
+		return vfs.Entries{}
+	}
+	slices.SortFunc(dirs, ecmascript.CompareStrings)
+	dirs = slices.Compact(dirs)
+	return vfs.Entries{Directories: dirs}
+}
+
+func initWildcardTypeNames(raw *compiler.Program, cache *derivedCache) {
+	if raw == nil || cache == nil {
+		return
+	}
+	opts := raw.Options()
+	if opts == nil || !opts.UsesWildcardTypes() {
+		return
+	}
+	cache.wildcardTypeNamesOnce.Do(func() {
+		cache.wildcardTypeNames = snapshotWildcardTypeDirectiveNames(raw)
+	})
+}
+
+func snapshotWildcardTypeDirectiveNames(raw *compiler.Program) []string {
+	opts := raw.Options()
+	if opts == nil || !opts.UsesWildcardTypes() || raw.Host() == nil || raw.Host().FS() == nil {
+		return nil
+	}
+	currDir := raw.Host().GetCurrentDirectory()
+	caseSensitive := raw.Host().FS().UseCaseSensitiveFileNames()
+	autoContainingDir := currDir
+	if opts.ConfigFilePath != "" {
+		autoContainingDir = tspath.GetDirectoryPath(opts.ConfigFilePath)
+	}
+	autoPath := tspath.ToPath(tspath.CombinePaths(autoContainingDir, module.InferredTypesContainingFile), currDir, caseSensitive)
+	autoRes := raw.GetResolvedTypeReferenceDirectives()[autoPath]
+	if len(autoRes) == 0 {
+		return nil
+	}
+	resolvedAuto := make(map[string]bool, len(autoRes))
+	for key, res := range autoRes {
+		if key.Mode == core.ResolutionModeNone && res != nil && res.IsResolved() {
+			resolvedAuto[key.Name] = true
+		}
+	}
+	if len(resolvedAuto) == 0 {
+		return nil
+	}
+	cachedPkg := make(map[tspath.Path]*packagejson.InfoCacheEntry)
+	raw.PackageJsonCacheEntries(func(key tspath.Path, entry *packagejson.InfoCacheEntry) bool {
+		if entry != nil {
+			cachedPkg[key] = entry
+		}
+		return true
+	})
+	host := &programSnapshotHost{
+		fs: &utf16TypeRootFS{
+			FS:            raw.Host().FS(),
+			currDir:       currDir,
+			caseSensitive: caseSensitive,
+			resolvedAuto:  resolvedAuto,
+			cachedPkg:     cachedPkg,
+		},
+		currDir: currDir,
+	}
+	discovered := module.GetAutomaticTypeDirectiveNames(opts, host)
+	result := make([]string, 0, len(resolvedAuto))
+	seen := make(map[string]bool, len(resolvedAuto))
+	for _, name := range discovered {
+		if resolvedAuto[name] && !seen[name] {
+			seen[name] = true
+			result = append(result, name)
+		}
+	}
+	if len(result) < len(resolvedAuto) {
+		missing := make([]string, 0, len(resolvedAuto)-len(result))
+		for name := range resolvedAuto {
+			if !seen[name] {
+				missing = append(missing, name)
+			}
+		}
+		slices.SortFunc(missing, ecmascript.CompareStrings)
+		result = append(result, missing...)
+	}
+	return result
+}
+
 // programSnapshotFS implements vfs.FS purely from a compiler.Program's frozen
 // in-memory state (loaded source files, symlink original paths, and cached
-// package.json entries) so PackageId recovery and automatic type directive
-// discovery never read live disk state.
+// package.json entries) so PackageId recovery never reads live disk state.
 type programSnapshotFS struct {
 	raw            *compiler.Program
 	currDir        string
@@ -264,9 +396,6 @@ type programSnapshotFS struct {
 	extraFiles     map[tspath.Path]bool
 	knownDirs      map[tspath.Path]bool
 	realPaths      map[tspath.Path]string
-	origPaths      []string
-	childDirsBuilt bool
-	childDirs      map[tspath.Path][]string
 }
 
 func newProgramSnapshotFS(
@@ -329,7 +458,6 @@ func (s *programSnapshotFS) addSymlinkFile(originalPath string, resolvedFileName
 	}
 	if !s.extraFiles[p] {
 		s.extraFiles[p] = true
-		s.origPaths = append(s.origPaths, norm)
 		s.addDirPath(tspath.Path(tspath.GetDirectoryPath(string(p))))
 	}
 	s.realPaths[p] = resolvedFileName
@@ -350,159 +478,6 @@ func (s *programSnapshotFS) addDirPath(dir tspath.Path) {
 	}
 }
 
-func (s *programSnapshotFS) ensureChildDirs() {
-	if s.childDirsBuilt {
-		return
-	}
-	s.childDirsBuilt = true
-	s.childDirs = make(map[tspath.Path][]string)
-	seen := make(map[tspath.Path]bool, len(s.knownDirs))
-	addChildDirs := func(dir string) {
-		if dir == "" {
-			return
-		}
-		cur := tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(dir))
-		for cur != "" {
-			p := s.toPath(cur)
-			if seen[p] {
-				return
-			}
-			seen[p] = true
-			parent := tspath.RemoveTrailingDirectorySeparator(tspath.GetDirectoryPath(cur))
-			if parent == cur {
-				return
-			}
-			parentPath := s.toPath(parent)
-			s.childDirs[parentPath] = append(s.childDirs[parentPath], tspath.GetBaseFileName(cur))
-			cur = parent
-		}
-	}
-	addChildDirs(s.currDir)
-	for _, sf := range s.raw.SourceFiles() {
-		addChildDirs(tspath.GetDirectoryPath(tspath.NormalizePath(sf.FileName())))
-	}
-	for _, orig := range s.origPaths {
-		addChildDirs(tspath.GetDirectoryPath(orig))
-	}
-	s.frozenPkgCache.Range(func(key tspath.Path, entry *packagejson.InfoCacheEntry) bool {
-		// Record entry.PackageDirectory before falling back to key so childDirs
-		// keeps original directory casing on case-insensitive filesystems.
-		if entry != nil && (entry.DirectoryExists || entry.Exists()) {
-			if entry.PackageDirectory != "" {
-				addChildDirs(entry.PackageDirectory)
-			} else {
-				addChildDirs(tspath.GetDirectoryPath(string(key)))
-			}
-		}
-		return true
-	})
-
-	// Wildcard type discovery (`types: ["*"]`) can discover a directory in a
-	// later typeRoot (e.g. `@types/ambient`) while ResolveTypeReferenceDirective
-	// wins with a standalone declaration file in an earlier typeRoot (e.g.
-	// `overrides/ambient.d.ts`). That triggering directory never loads a source
-	// file or package.json into the cache, so restore it into childDirs from the
-	// Program's frozen automatic type resolutions.
-	if opts := s.raw.Options(); opts != nil && opts.UsesWildcardTypes() {
-		autoContainingDir := s.currDir
-		if opts.ConfigFilePath != "" {
-			autoContainingDir = tspath.GetDirectoryPath(opts.ConfigFilePath)
-		}
-		autoPath := s.toPath(tspath.CombinePaths(autoContainingDir, module.InferredTypesContainingFile))
-		if autoRes := s.raw.GetResolvedTypeReferenceDirectives()[autoPath]; len(autoRes) > 0 {
-			typeRoots, _ := opts.GetEffectiveTypeRoots(s.currDir)
-			rootPaths := make([]tspath.Path, len(typeRoots))
-			for i, root := range typeRoots {
-				rootPaths[i] = s.toPath(tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(root)))
-			}
-			knownNames := make(map[string]bool)
-			for i, rp := range rootPaths {
-				for _, dirName := range s.childDirs[rp] {
-					entry := s.frozenPkgCache.Get(string(s.toPath(tspath.CombinePaths(typeRoots[i], dirName, "package.json"))))
-					if entry != nil && entry.Exists() && entry.Contents.Typings.Null {
-						continue
-					}
-					knownNames[dirName] = true
-				}
-			}
-			explicit := make(map[string]bool, len(opts.Types))
-			for _, t := range opts.Types {
-				if t != "*" {
-					explicit[t] = true
-				}
-			}
-			var fileIndex map[tspath.Path]int
-			for key, res := range autoRes {
-				if key.Mode != core.ResolutionModeNone || res == nil || !res.IsResolved() {
-					continue
-				}
-				if knownNames[key.Name] || explicit[key.Name] {
-					continue
-				}
-				target := res.ResolvedFileName
-				if res.OriginalPath != "" {
-					target = res.OriginalPath
-				}
-				targetDir := s.toPath(tspath.RemoveTrailingDirectorySeparator(tspath.GetDirectoryPath(tspath.NormalizePath(target))))
-				winIdx := -1
-				for i, rp := range rootPaths {
-					if rp == targetDir {
-						winIdx = i
-						break
-					}
-				}
-				if winIdx < 0 {
-					continue
-				}
-				k := winIdx
-				if winIdx+1 < len(rootPaths) {
-					k = winIdx + 1
-					if sf := s.raw.GetSourceFileByPath(s.toPath(res.ResolvedFileName)); sf != nil {
-						if fileIndex == nil {
-							sfs := s.raw.SourceFiles()
-							fileIndex = make(map[tspath.Path]int, len(sfs))
-							for idx, f := range sfs {
-								fileIndex[f.Path()] = idx
-							}
-						}
-						lastRootIdx := -1
-						for _, rootName := range s.raw.CommandLine().FileNames() {
-							if rootSF := s.raw.GetSourceFile(rootName); rootSF != nil {
-								if idx, ok := fileIndex[rootSF.Path()]; ok && idx > lastRootIdx {
-									lastRootIdx = idx
-								}
-							}
-						}
-						if myIdx, ok := fileIndex[sf.Path()]; ok && myIdx > lastRootIdx {
-							for r := winIdx + 1; r < len(rootPaths)-1; r++ {
-								for otherKey, otherRes := range autoRes {
-									if otherKey.Mode != core.ResolutionModeNone || otherRes == nil || !otherRes.IsResolved() || otherKey.Name == key.Name {
-										continue
-									}
-									if !slices.Contains(s.childDirs[rootPaths[r]], otherKey.Name) {
-										continue
-									}
-									if otherSF := s.raw.GetSourceFileByPath(s.toPath(otherRes.ResolvedFileName)); otherSF != nil {
-										if otherIdx, ok := fileIndex[otherSF.Path()]; ok && otherIdx > lastRootIdx && otherIdx < myIdx {
-											if r+1 > k {
-												k = r + 1
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-				rp := rootPaths[k]
-				s.addDirPath(rp)
-				s.childDirs[rp] = append(s.childDirs[rp], key.Name)
-				knownNames[key.Name] = true
-			}
-		}
-	}
-}
-
 func (s *programSnapshotFS) UseCaseSensitiveFileNames() bool { return s.caseSensitive }
 func (s *programSnapshotFS) FileExists(path string) bool {
 	p := s.toPath(path)
@@ -516,15 +491,7 @@ func (s *programSnapshotFS) FileExists(path string) bool {
 	}
 	return false
 }
-func (s *programSnapshotFS) ReadFile(path string) (string, bool) {
-	p := s.toPath(path)
-	if strings.HasSuffix(string(p), "/package.json") {
-		if entry := s.frozenPkgCache.Get(string(p)); entry != nil && entry.Exists() && entry.Contents.Typings.Null {
-			return `{"typings":null}`, true
-		}
-	}
-	return "", false
-}
+func (s *programSnapshotFS) ReadFile(string) (string, bool)  { return "", false }
 func (s *programSnapshotFS) WriteFile(string, string) error  { return errReadOnlySnapshotFS }
 func (s *programSnapshotFS) AppendFile(string, string) error { return errReadOnlySnapshotFS }
 func (s *programSnapshotFS) Remove(string) error             { return errReadOnlySnapshotFS }
@@ -532,28 +499,11 @@ func (s *programSnapshotFS) Chtimes(string, time.Time, time.Time) error {
 	return errReadOnlySnapshotFS
 }
 func (s *programSnapshotFS) DirectoryExists(path string) bool {
-	p := s.toPath(tspath.RemoveTrailingDirectorySeparator(path))
-	if s.knownDirs[p] {
-		return true
-	}
-	if !s.childDirsBuilt && s.raw.Options() != nil && s.raw.Options().UsesWildcardTypes() {
-		s.ensureChildDirs()
-		return s.knownDirs[p]
-	}
-	return false
+	return s.knownDirs[s.toPath(tspath.RemoveTrailingDirectorySeparator(path))]
 }
-func (s *programSnapshotFS) GetAccessibleEntries(dir string) vfs.Entries {
-	s.ensureChildDirs()
-	dirs := s.childDirs[s.toPath(tspath.RemoveTrailingDirectorySeparator(dir))]
-	if len(dirs) == 0 {
-		return vfs.Entries{}
-	}
-	out := slices.Clone(dirs)
-	slices.SortFunc(out, ecmascript.CompareStrings)
-	return vfs.Entries{Directories: out}
-}
-func (s *programSnapshotFS) Stat(string) vfs.FileInfo              { return nil }
-func (s *programSnapshotFS) WalkDir(string, vfs.WalkDirFunc) error { return nil }
+func (s *programSnapshotFS) GetAccessibleEntries(string) vfs.Entries { return vfs.Entries{} }
+func (s *programSnapshotFS) Stat(string) vfs.FileInfo                { return nil }
+func (s *programSnapshotFS) WalkDir(string, vfs.WalkDirFunc) error   { return nil }
 func (s *programSnapshotFS) Realpath(path string) string {
 	if len(s.realPaths) == 0 {
 		return path
@@ -608,11 +558,6 @@ func (r *packageIDRecoverer) ensureSnapshot() {
 		fs:      snapshotFS,
 		currDir: r.compareOpts.CurrentDirectory,
 	}
-}
-
-func (r *packageIDRecoverer) getSnapshotHost() module.ResolutionHost {
-	r.ensureSnapshot()
-	return r.snapshotHost
 }
 
 func (r *packageIDRecoverer) toPath(fileName string) tspath.Path {
@@ -1258,7 +1203,7 @@ func (r *packageIDRecoverer) packageIDFromTrace(
 	}
 	name, okName := entry.Contents.Name.GetValue()
 	version, okVer := entry.Contents.Version.GetValue()
-	if !okName || !okVer || name == "" || version == "" {
+	if !okName || !okVer || name == "" {
 		return recoveredPackageID{}
 	}
 	// Match TypeScript's withPackageId: `r.path.slice(pkgDir.length + 1)` using
@@ -1643,7 +1588,12 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 		if autoRes := typeResolutions[autoPath]; len(autoRes) > 0 && raw.Options() != nil {
 			var autoNames []string
 			if raw.Options().UsesWildcardTypes() {
-				autoNames = module.GetAutomaticTypeDirectiveNames(raw.Options(), recoverer.getSnapshotHost())
+				if b.cache != nil {
+					initWildcardTypeNames(raw, b.cache)
+					autoNames = b.cache.wildcardTypeNames
+				} else {
+					autoNames = snapshotWildcardTypeDirectiveNames(raw)
+				}
 			} else {
 				autoNames = raw.Options().Types
 			}

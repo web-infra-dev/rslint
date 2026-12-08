@@ -2307,6 +2307,67 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 			t.Fatalf("SourceFilePackageNames after edit = %+v, want [@types/ambient/index.d.ts]", ordered)
 		}
 	})
+
+	t.Run("wildcard types snapshot remains immutable across post-construction typeRoot edits", func(t *testing.T) {
+		dir := t.TempDir()
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = realDir
+		}
+		write := func(rel, content string) string {
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return full
+		}
+		write("node_modules/overrides/package.json", `{"name":"overrides","version":"1.0.0"}`)
+		write("node_modules/overrides/ambient.d.ts", "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n")
+		write("node_modules/borrow/package.json", `{"name":"borrow","version":"1.0.0","types":"../overrides/ambient.d.ts"}`)
+		write("node_modules/middle/ambient/index.d.ts", "declare const SHADOWED: number;\n")
+		write("node_modules/middle/zeta/package.json", `{"name":"zeta","version":"1.0.0","types":"index.d.ts"}`)
+		write("node_modules/middle/zeta/index.d.ts", "import 'borrow';\ndeclare const ZETA: number;\n")
+		mainPath := write("main.ts", "export const fn = runAmbient;\n")
+
+		normDir := tspath.NormalizePath(dir)
+		host := utils.CreateCompilerHost(normDir, osvfs.FS())
+		raw, err := utils.CreateProgramFromOptions(
+			false,
+			&core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				TypeRoots: []string{
+					tspath.ResolvePath(normDir, "node_modules/overrides"),
+					tspath.ResolvePath(normDir, "node_modules/middle"),
+				},
+				Types: []string{"*", "ambient"},
+			},
+			[]string{tspath.NormalizePath(mainPath)},
+			host,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+
+		// Remove the triggering directory after Program construction.
+		if err := os.RemoveAll(filepath.Join(dir, "node_modules", "middle", "ambient")); err != nil {
+			t.Fatal(err)
+		}
+
+		entries := prog.SourceFilePackageNames()
+		got := make([]string, len(entries))
+		for i, entry := range entries {
+			got[i] = entry.Name
+		}
+		want := []string{"overrides/ambient.d.ts", "zeta/index.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames after typeRoot deletion = %v, want %v", got, want)
+		}
+	})
 }
 
 // cspell:ignore subé outeré aliasx ndex
@@ -2616,6 +2677,183 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
 		}
 	})
+
+	t.Run("types wildcard plus explicit name preserves earlier wildcard position", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{"./node_modules/overrides", "./node_modules/middle"},
+			Types:            []string{"*", "ambient"},
+		}, "main.ts", map[string]string{
+			"node_modules/overrides/package.json":    `{"name":"overrides","version":"1.0.0"}`,
+			"node_modules/overrides/ambient.d.ts":    "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
+			"node_modules/borrow/package.json":       `{"name":"borrow","version":"1.0.0","types":"../overrides/ambient.d.ts"}`,
+			"node_modules/middle/ambient/index.d.ts": "declare const SHADOWED: number;\n",
+			"node_modules/middle/zeta/package.json":  `{"name":"zeta","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/middle/zeta/index.d.ts":    "import 'borrow';\ndeclare const ZETA: number;\n",
+			"main.ts":                                "export const fn = runAmbient;\n",
+		})
+		got := packageNames(prog)
+		want := []string{"overrides/ambient.d.ts", "zeta/index.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("types wildcard plus explicit name skips typings-null wildcard directory", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{"./node_modules/overrides", "./node_modules/middle"},
+			Types:            []string{"*", "ambient"},
+		}, "main.ts", map[string]string{
+			"node_modules/overrides/package.json":      `{"name":"overrides","version":"1.0.0"}`,
+			"node_modules/overrides/ambient.d.ts":      "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
+			"node_modules/borrow/package.json":         `{"name":"borrow","version":"1.0.0","types":"../overrides/ambient.d.ts"}`,
+			"node_modules/middle/ambient/package.json": `{"name":"@types/ambient","version":"1.0.0","typings":null}`,
+			"node_modules/middle/ambient/index.d.ts":   "declare const SHADOWED: number;\n",
+			"node_modules/middle/zeta/package.json":    `{"name":"zeta","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/middle/zeta/index.d.ts":      "import 'borrow';\ndeclare const ZETA: number;\n",
+			"main.ts":                                  "export const fn = runAmbient;\n",
+		})
+		got := packageNames(prog)
+		if len(got) != 2 || got[0] != "zeta/index.d.ts" || !strings.HasPrefix(got[1], "borrow/") {
+			t.Fatalf("SourceFilePackageNames = %v, want [zeta/index.d.ts borrow/*]", got)
+		}
+	})
+
+	t.Run("three typeRoots with earlier sibling preserves middle root standalone order", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{"./node_modules/overrides", "./node_modules/middle", "./node_modules/last"},
+			Types:            []string{"*"},
+		}, "main.ts", map[string]string{
+			"node_modules/overrides/package.json":    `{"name":"overrides","version":"1.0.0"}`,
+			"node_modules/overrides/ambient.d.ts":    "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
+			"node_modules/borrow/package.json":       `{"name":"borrow","version":"1.0.0","types":"../overrides/ambient.d.ts"}`,
+			"node_modules/middle/alpha/package.json": `{"name":"alpha","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/middle/alpha/index.d.ts":   "declare const ALPHA: number;\n",
+			"node_modules/middle/ambient/index.d.ts": "declare const SHADOWED: number;\n",
+			"node_modules/middle/zeta/package.json":  `{"name":"zeta","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/middle/zeta/index.d.ts":    "import 'borrow';\ndeclare const ZETA: number;\n",
+			"node_modules/last/omega/package.json":   `{"name":"omega","version":"1.0.0","types":"index.d.ts"}`,
+			"node_modules/last/omega/index.d.ts":     "declare const OMEGA: number;\n",
+			"main.ts":                                "export const fn = runAmbient;\n",
+		})
+		got := packageNames(prog)
+		want := []string{"alpha/index.d.ts", "overrides/ambient.d.ts", "zeta/index.d.ts", "omega/index.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("two standalone overrides across three typeRoots preserve deterministic root order", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+			TypeRoots:        []string{"./node_modules/overrides", "./node_modules/middle", "./node_modules/last"},
+			Types:            []string{"*"},
+		}, "main.ts", map[string]string{
+			"node_modules/overrides/package.json": `{"name":"overrides","version":"1.0.0"}`,
+			"node_modules/overrides/zeta.d.ts":    "interface SafeTask extends Promise<void> {}\ndeclare function runZeta(): SafeTask;\n",
+			"node_modules/overrides/alpha.d.ts":   "import 'borrow';\ndeclare global { const ALPHA: number; }\n",
+			"node_modules/borrow/package.json":    `{"name":"borrow","version":"1.0.0","types":"../overrides/zeta.d.ts"}`,
+			"node_modules/middle/zeta/index.d.ts": "declare const SHADOWED_ZETA: number;\n",
+			"node_modules/last/alpha/index.d.ts":  "declare const SHADOWED_ALPHA: number;\n",
+			"main.ts":                             "export const fn = runZeta;\n",
+		})
+		got := packageNames(prog)
+		want := []string{"overrides/zeta.d.ts", "overrides/alpha.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("empty string package version still re-slices UTF-16 sub-paths and recovers PackageId", func(t *testing.T) {
+		_, prog := buildProgram(t, &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		}, "src/项目/main.ts", map[string]string{
+			"src/项目/node_modules/typed/package.json": `{"name":"typed","version":"","types":"../../../../generated/types/typed-api/index.d.ts"}`,
+			"generated/types/typed-api/index.d.ts":   "export declare const VALUE: number;\n",
+			"rel-pkg/package.json":                   `{"name":"rel-pkg","version":"","types":"index.d.ts"}`,
+			"rel-pkg/index.d.ts":                     "export declare const REL: number;\n",
+			"src/项目/main.ts":                         "import { VALUE } from 'typed';\nimport { REL } from '../../rel-pkg';\nexport const out = VALUE + REL;\n",
+		})
+		got := packageNames(prog)
+		want := []string{"typed/index.d.ts", "rel-pkg/index.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+		}
+	})
+}
+
+func BenchmarkSourceFilePackageNamesThreeTypeRootsStandaloneOverrides(b *testing.B) {
+	dir := b.TempDir()
+	if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = realDir
+	}
+	write := func(rel, content string) string {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		return full
+	}
+	const count = 512
+	write("node_modules/overrides/package.json", `{"name":"overrides","version":"1.0.0"}`)
+	for i := range count {
+		hName := fmt.Sprintf("h%04d", i)
+		write("node_modules/overrides/"+hName+".d.ts", fmt.Sprintf("declare const H_%04d: number;\n", i))
+		if err := os.MkdirAll(filepath.Join(dir, "node_modules", "middle", hName), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		vName := fmt.Sprintf("v%04d", i)
+		write("node_modules/middle/"+vName+"/package.json", fmt.Sprintf(`{"name":%q,"version":"1.0.0","types":"index.d.ts"}`, vName))
+		write("node_modules/middle/"+vName+"/index.d.ts", fmt.Sprintf("declare const V_%04d: number;\n", i))
+	}
+	write("node_modules/last/omega/package.json", `{"name":"omega","version":"1.0.0","types":"index.d.ts"}`)
+	write("node_modules/last/omega/index.d.ts", "declare const OMEGA: number;\n")
+	mainPath := write("main.ts", "export const x = H_0000 + V_0000 + OMEGA;\n")
+
+	normDir := tspath.NormalizePath(dir)
+	host := utils.CreateCompilerHost(normDir, osvfs.FS())
+	opts := &core.CompilerOptions{
+		NoLib:            core.TSTrue,
+		Module:           core.ModuleKindESNext,
+		ModuleResolution: core.ModuleResolutionKindBundler,
+		TypeRoots: []string{
+			tspath.ResolvePath(normDir, "node_modules/overrides"),
+			tspath.ResolvePath(normDir, "node_modules/middle"),
+			tspath.ResolvePath(normDir, "node_modules/last"),
+		},
+		Types: []string{"*"},
+	}
+	roots := []string{tspath.NormalizePath(mainPath)}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		cp, err := utils.CreateProgramFromOptions(false, opts, roots, host)
+		if err != nil {
+			b.Fatalf("CreateProgramFromOptions: %v", err)
+		}
+		b.StartTimer()
+		prog := lintprogram.NewFromCompiler(cp)
+		entries := prog.SourceFilePackageNames()
+		if len(entries) != count*2+1 {
+			b.Fatalf("len(SourceFilePackageNames) = %d, want %d", len(entries), count*2+1)
+		}
+	}
 }
 
 func BenchmarkSourceFilePackageNamesMixedASCIIAndSingleUnicodePackage(b *testing.B) {
