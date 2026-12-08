@@ -3137,6 +3137,59 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 				},
 				want: []string{"esm-dep/index.d.ts"},
 			},
+			{
+				name:     "moduleSuffixes without empty string does not let skipped explicit file claim package entry",
+				tsconfig: `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","moduleSuffixes":[".native"],"paths":{"sdk-api":["./node_modules/sdk/run.native.ts","./node_modules/sdk"]}},"files":["./main.ts"]}`,
+				files: map[string]string{
+					"node_modules/sdk/package.json":    `{"name":"sdk","version":"1.0.0","types":"run"}`,
+					"node_modules/sdk/run.native.d.ts": "export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n",
+					"main.ts":                          "import { run } from 'sdk-api';\nexport const fn = run;\n",
+				},
+				want: []string{"sdk/run.native.d.ts"},
+			},
+			{
+				name:     "CSS candidate does not claim later mts arbitrary-extension package entry",
+				tsconfig: `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","paths":{"sdk-api":["./node_modules/sdk/theme.css","./node_modules/sdk"]}},"files":["./main.ts"]}`,
+				files: map[string]string{
+					"node_modules/sdk/package.json":    `{"name":"sdk","version":"1.0.0","types":"theme.d.css.mts"}`,
+					"node_modules/sdk/theme.d.css.mts": "export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n",
+					"main.ts":                          "import { run } from 'sdk-api';\nexport const fn = run;\n",
+				},
+				want: []string{"sdk/theme.d.css.mts"},
+			},
+			{
+				name:     "trailing slash directory-only paths candidate does not claim sibling file",
+				tsconfig: `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","paths":{"sdk-api":["./node_modules/sdk/dist/","./node_modules/sdk"]}},"files":["./main.ts"]}`,
+				files: map[string]string{
+					"node_modules/sdk/package.json":     `{"name":"sdk","version":"1.0.0","types":"dist.d.ts"}`,
+					"node_modules/sdk/dist.d.ts":        "export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n",
+					"node_modules/sdk/dist/helper.d.ts": "export declare const H: number;\n",
+					"main.ts":                           "import { run } from 'sdk-api';\nexport const fn = run;\n",
+				},
+				want: []string{"sdk/dist.d.ts"},
+			},
+			{
+				name:     "trailing slash directory-only manifest entry does not claim sibling file",
+				tsconfig: `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","paths":{"sdk-api":["./preview","./node_modules/sdk"]}},"files":["./main.ts"]}`,
+				files: map[string]string{
+					"preview/package.json":              `{"name":"preview","version":"1.0.0","types":"../node_modules/sdk/dist/"}`,
+					"node_modules/sdk/package.json":     `{"name":"sdk","version":"1.0.0","types":"dist.d.ts"}`,
+					"node_modules/sdk/dist.d.ts":        "export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n",
+					"node_modules/sdk/dist/helper.d.ts": "export declare const H: number;\n",
+					"main.ts":                           "import { run } from 'sdk-api';\nexport const fn = run;\n",
+				},
+				want: []string{"sdk/dist.d.ts"},
+			},
+			{
+				name:     "type-reference primary lookup does not mistake sibling ts implementation file for standalone declaration",
+				tsconfig: `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","typeRoots":["./node_modules/company-types"],"types":["ambient"]},"files":["./main.ts"]}`,
+				files: map[string]string{
+					"node_modules/company-types/ambient.ts":           "interface SafeTask extends Promise<void> {}\ndeclare function run(): SafeTask;\n",
+					"node_modules/company-types/ambient/package.json": `{"name":"sdk","version":"1.0.0","types":"../ambient.ts"}`,
+					"main.ts": "export const fn = run;\n",
+				},
+				want: []string{"sdk/ts"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				dir := t.TempDir()

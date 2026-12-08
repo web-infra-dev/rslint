@@ -3165,6 +3165,109 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       wantValues: ['esm-dep/index.d.ts'],
     },
     {
+      name: 'moduleSuffixes without empty string does not let skipped file claim package entry',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        moduleSuffixes: ['.native'],
+        paths: {
+          'sdk-api': ['./node_modules/sdk/run.native.ts', './node_modules/sdk'],
+        },
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/sdk/package.json': JSON.stringify({
+          name: 'sdk',
+          version: '1.0.0',
+          types: 'run',
+        }),
+        'node_modules/sdk/run.native.d.ts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+        'main.ts': 'import { run } from "sdk-api";\nexport const fn = run;\n',
+      },
+      wantValues: ['sdk/run.native.d.ts'],
+    },
+    {
+      name: 'CSS candidate does not claim later mts arbitrary-extension package entry',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        paths: {
+          'sdk-api': ['./node_modules/sdk/theme.css', './node_modules/sdk'],
+        },
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/sdk/package.json': JSON.stringify({
+          name: 'sdk',
+          version: '1.0.0',
+          types: 'theme.d.css.mts',
+        }),
+        'node_modules/sdk/theme.d.css.mts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+        'main.ts': 'import { run } from "sdk-api";\nexport const fn = run;\n',
+      },
+      wantValues: ['sdk/theme.d.css.mts'],
+    },
+    {
+      name: 'trailing slash directory-only paths and manifest entries do not claim sibling file',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        paths: {
+          'sdk-api': [
+            './node_modules/sdk/dist/',
+            './preview',
+            './node_modules/sdk',
+          ],
+        },
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'preview/package.json': JSON.stringify({
+          name: 'preview',
+          version: '1.0.0',
+          types: '../node_modules/sdk/dist/',
+        }),
+        'node_modules/sdk/package.json': JSON.stringify({
+          name: 'sdk',
+          version: '1.0.0',
+          types: 'dist.d.ts',
+        }),
+        'node_modules/sdk/dist.d.ts':
+          'export interface SafeTask extends Promise<void> {}\nexport declare function run(): SafeTask;\n',
+        'node_modules/sdk/dist/helper.d.ts':
+          'export declare const H: number;\n',
+        'main.ts': 'import { run } from "sdk-api";\nexport const fn = run;\n',
+      },
+      wantValues: ['sdk/dist.d.ts'],
+    },
+    {
+      name: 'type-reference primary lookup preserves manifest package over sibling ts file',
+      compilerOptions: {
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./node_modules/company-types'],
+        types: ['ambient'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/company-types/ambient.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function run(): SafeTask;\n',
+        'node_modules/company-types/ambient/package.json': JSON.stringify({
+          name: 'sdk',
+          version: '1.0.0',
+          types: '../ambient.ts',
+        }),
+        'main.ts': 'export const fn = run;\n',
+      },
+      wantValues: ['sdk/ts'],
+    },
+    {
       name: 'explicit empty string version in Unicode project directory preserves package identity',
       compilerOptions: {
         module: 'esnext',

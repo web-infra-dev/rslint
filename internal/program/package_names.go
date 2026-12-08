@@ -176,14 +176,12 @@ func packageIDFromEntry(
 }
 
 func (l *packageIDLookup) stemMatches(targetStem, baseStem string, opts *core.CompilerOptions) bool {
-	if targetStem == baseStem {
-		return true
+	if opts == nil || len(opts.ModuleSuffixes) == 0 {
+		return targetStem == baseStem
 	}
-	if opts != nil && len(opts.ModuleSuffixes) > 0 {
-		for _, suffix := range opts.ModuleSuffixes {
-			if suffix != "" && tspath.ComparePaths(targetStem, baseStem+suffix, l.compareOpts) == 0 {
-				return true
-			}
+	for _, suffix := range opts.ModuleSuffixes {
+		if tspath.ComparePaths(targetStem, baseStem+suffix, l.compareOpts) == 0 {
+			return true
 		}
 	}
 	return false
@@ -222,7 +220,7 @@ func (l *packageIDLookup) candidateFileMatches(opts *core.CompilerOptions, fileB
 	}
 	targetPath := string(l.toPath(normTarget))
 	basePath := string(l.toPath(fileBase))
-	if targetPath == basePath {
+	if targetPath == basePath && (opts == nil || len(opts.ModuleSuffixes) == 0 || slices.Contains(opts.ModuleSuffixes, "")) {
 		return true
 	}
 	targetExt := tspath.TryGetExtensionFromPath(targetPath)
@@ -241,7 +239,7 @@ func (l *packageIDLookup) candidateFileMatches(opts *core.CompilerOptions, fileB
 	if !esmMode && extensionGroup(targetExt) == 3 && l.stemMatches(targetStem, basePath, opts) {
 		return true
 	}
-	if targetExt == tspath.ExtensionTs || targetExt == tspath.ExtensionMts || targetExt == tspath.ExtensionCts {
+	if targetExt == tspath.ExtensionTs {
 		baseName := tspath.GetBaseFileName(basePath)
 		if dot := strings.LastIndexByte(baseName, '.'); dot > 0 && dot < len(baseName)-1 {
 			arbBase := basePath[:len(basePath)-len(baseName)] + baseName[:dot] + ".d." + baseName[dot+1:]
@@ -267,8 +265,9 @@ func packageManifestFile(opts *core.CompilerOptions, entry *packagejson.InfoCach
 }
 
 func (l *packageIDLookup) fieldTargets(opts *core.CompilerOptions, candidate, rel, normTarget string, pkgESM bool) bool {
+	dirOnly := tspath.HasTrailingDirectorySeparator(tspath.NormalizeSlashes(rel))
 	resolved := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(rel, candidate))
-	if l.candidateFileMatches(opts, resolved, normTarget, pkgESM) {
+	if !dirOnly && l.candidateFileMatches(opts, resolved, normTarget, pkgESM) {
 		return true
 	}
 	return !pkgESM && l.candidateFileMatches(opts, tspath.CombinePaths(resolved, "index"), normTarget, false)
@@ -332,7 +331,8 @@ func (l *packageIDLookup) candidateDirectoryMatches(
 	if l.manifestMayTarget(opts, candidate, normTarget, entry, esmMode, isTypeRef) {
 		return true
 	}
-	return !esmMode && l.candidateFileMatches(opts, tspath.CombinePaths(candidate, "index"), normTarget, false)
+	return !esmMode && (!isTypeRef || tspath.IsDeclarationFileName(normTarget)) &&
+		l.candidateFileMatches(opts, tspath.CombinePaths(candidate, "index"), normTarget, false)
 }
 
 func (l *packageIDLookup) packageIDFromCandidate(
@@ -344,7 +344,8 @@ func (l *packageIDLookup) packageIDFromCandidate(
 	esmMode bool,
 	isTypeRef bool,
 ) (module.PackageId, bool) {
-	if checkDirectFile && l.candidateFileMatches(opts, candidate, normTarget, esmMode) {
+	if checkDirectFile && (!isTypeRef || tspath.IsDeclarationFileName(normTarget)) &&
+		l.candidateFileMatches(opts, candidate, normTarget, esmMode) {
 		return module.PackageId{}, true
 	}
 	if !allowDir {
@@ -391,8 +392,9 @@ func (l *packageIDLookup) modulePackageID(
 	normTarget := tspath.NormalizePath(resolvedTargetPath(res.ResolvedFileName, res.OriginalPath))
 	containingDir := tspath.GetDirectoryPath(tspath.NormalizePath(containingFile))
 	if tspath.IsExternalModuleNameRelative(moduleName) {
+		dirOnly := tspath.HasTrailingDirectorySeparator(tspath.NormalizeSlashes(moduleName))
 		cand := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(moduleName, containingDir))
-		if pkgID, matched := l.packageIDFromCandidate(opts, cand, normTarget, true, !esmMode, esmMode, false); matched {
+		if pkgID, matched := l.packageIDFromCandidate(opts, cand, normTarget, !dirOnly, !esmMode, esmMode, false); matched {
 			return pkgID
 		}
 		if opts != nil && len(opts.RootDirs) > 0 {
@@ -404,7 +406,7 @@ func (l *packageIDLookup) modulePackageID(
 						continue
 					}
 					altCand := tspath.RemoveTrailingDirectorySeparator(tspath.CombinePaths(normRoot, suffix))
-					if pkgID, matched := l.packageIDFromCandidate(opts, altCand, normTarget, true, !esmMode, esmMode, false); matched {
+					if pkgID, matched := l.packageIDFromCandidate(opts, altCand, normTarget, !dirOnly, !esmMode, esmMode, false); matched {
 						return pkgID
 					}
 				}
@@ -423,8 +425,9 @@ func (l *packageIDLookup) modulePackageID(
 						if pattern.StarIndex != -1 {
 							substituted = strings.Replace(sub, "*", matchedStar, 1)
 						}
+						dirOnly := tspath.HasTrailingDirectorySeparator(tspath.NormalizeSlashes(substituted))
 						cand := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(substituted, pathsBase))
-						if pkgID, matched := l.packageIDFromCandidate(opts, cand, normTarget, true, !esmMode, esmMode, false); matched {
+						if pkgID, matched := l.packageIDFromCandidate(opts, cand, normTarget, !dirOnly, !esmMode, esmMode, false); matched {
 							return pkgID
 						}
 					}
@@ -473,9 +476,10 @@ func (l *packageIDLookup) typeRefPackageID(
 		return module.PackageId{}
 	}
 	if !res.Primary && tspath.IsExternalModuleNameRelative(typeRefName) {
+		dirOnly := tspath.HasTrailingDirectorySeparator(tspath.NormalizeSlashes(typeRefName))
 		containingDir := tspath.GetDirectoryPath(tspath.NormalizePath(containingFile))
 		cand := tspath.RemoveTrailingDirectorySeparator(tspath.GetNormalizedAbsolutePath(typeRefName, containingDir))
-		if pkgID, matched := l.packageIDFromCandidate(opts, cand, normTarget, true, !esmMode, esmMode, true); matched {
+		if pkgID, matched := l.packageIDFromCandidate(opts, cand, normTarget, !dirOnly, !esmMode, esmMode, true); matched {
 			return pkgID
 		}
 	}
