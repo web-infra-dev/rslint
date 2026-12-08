@@ -286,7 +286,7 @@ func (r *lintProgramRequest) load(
 			return r.rebuild(configFileName, state.metadata)
 		}
 		updated, newSourceFile, graphReused :=
-			program.UpdateProgram(dirtyPath, program.Host(), nil)
+			utils.UpdateProgram(program, dirtyPath, program.Host(), nil)
 		if updated == nil {
 			return r.rebuild(configFileName, state.metadata)
 		}

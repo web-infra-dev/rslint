@@ -2887,6 +2887,97 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("libReplacement preserves alpha package when declaration lives outside typeRoot or lib filename contains apostrophe", func(t *testing.T) {
+		t.Run("declaration outside typeRoot", func(t *testing.T) {
+			_, prog := buildProgram(t, &core.CompilerOptions{
+				Lib:              []string{"lib.es2015.d.ts", "lib.dom.d.ts"},
+				LibReplacement:   core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				TypeRoots:        []string{"./node_modules/@types"},
+				Types:            []string{"*"},
+				SkipLibCheck:     core.TSTrue,
+			}, "main.ts", map[string]string{
+				"node_modules/@typescript/lib-dom/package.json": `{"name":"@typescript/lib-dom","version":"1.0.0","types":"index.d.ts"}`,
+				"node_modules/@typescript/lib-dom/index.d.ts":   "/// <reference types=\"alpha\" />\ndeclare const DOM_REPLACED: number;\n",
+				"node_modules/@types/alpha/package.json":        `{"name":"@types/alpha","version":"1.0.0","types":"../../generated/alpha/index.d.ts"}`,
+				"node_modules/generated/alpha/index.d.ts":       "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
+				"node_modules/@types/beta/package.json":         `{"name":"@types/beta","version":"1.0.0","types":"index.d.ts"}`,
+				"node_modules/@types/beta/index.d.ts":           "import 'runtime-alias';\ndeclare const BETA: number;\n",
+				"node_modules/runtime-alias/package.json":       `{"name":"runtime-alias","version":"1.0.0","types":"../generated/alpha/index.d.ts"}`,
+				"main.ts": "export const fn = runAmbient;\n",
+			})
+			got := packageNames(prog)
+			if len(got) != 2 || !strings.HasPrefix(got[0], "@types/alpha") || got[1] != "@types/beta/index.d.ts" {
+				t.Fatalf("SourceFilePackageNames = %v, want [@types/alpha* @types/beta/index.d.ts]", got)
+			}
+		})
+
+		t.Run("replacement lib filename contains apostrophe", func(t *testing.T) {
+			_, prog := buildProgram(t, &core.CompilerOptions{
+				Lib:              []string{"lib.es2015.d.ts", "lib.dom.d.ts"},
+				LibReplacement:   core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				TypeRoots:        []string{"./node_modules/@types"},
+				Types:            []string{"*"},
+				SkipLibCheck:     core.TSTrue,
+			}, "main.ts", map[string]string{
+				"node_modules/@typescript/lib-dom/package.json":    `{"name":"@typescript/lib-dom","version":"1.0.0","types":"it's-a-lib.d.ts"}`,
+				"node_modules/@typescript/lib-dom/it's-a-lib.d.ts": "/// <reference types=\"alpha\" />\ndeclare const DOM_REPLACED: number;\n",
+				"node_modules/@types/alpha/package.json":           `{"name":"@types/alpha","version":"1.0.0","types":"index.d.ts"}`,
+				"node_modules/@types/alpha/index.d.ts":             "interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n",
+				"node_modules/@types/beta/package.json":            `{"name":"@types/beta","version":"1.0.0","types":"index.d.ts"}`,
+				"node_modules/@types/beta/index.d.ts":              "import 'runtime-alias';\ndeclare const BETA: number;\n",
+				"node_modules/runtime-alias/package.json":          `{"name":"runtime-alias","version":"1.0.0","types":"../@types/alpha/index.d.ts"}`,
+				"main.ts": "export const fn = runAmbient;\n",
+			})
+			got := packageNames(prog)
+			if len(got) != 2 || got[0] != "@types/alpha/index.d.ts" || got[1] != "@types/beta/index.d.ts" {
+				t.Fatalf("SourceFilePackageNames = %v, want [@types/alpha/index.d.ts @types/beta/index.d.ts]", got)
+			}
+		})
+	})
+
+	t.Run("custom non-comparable value-struct vfs.FS does not panic with wildcard types", func(t *testing.T) {
+		type mapFieldFS struct {
+			vfs.FS
+			meta map[string]bool
+		}
+		dir := t.TempDir()
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = realDir
+		}
+		write := func(rel, content string) string {
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return full
+		}
+		write("node_modules/@types/ambient/package.json", `{"name":"@types/ambient","version":"1.0.0","types":"index.d.ts"}`)
+		write("node_modules/@types/ambient/index.d.ts", "declare const AMBIENT: number;\n")
+		write("main.ts", "export const x = AMBIENT;\n")
+		write("tsconfig.json", `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","types":["*"]},"files":["./main.ts"]}`)
+
+		normDir := tspath.NormalizePath(dir)
+		fsys := mapFieldFS{FS: bundled.WrapFS(osvfs.FS()), meta: map[string]bool{"ok": true}}
+		host := utils.CreateCompilerHost(normDir, fsys)
+		raw, err := utils.CreateProgram(true, fsys, normDir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("CreateProgram with non-comparable value-struct vfs.FS: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+		got := packageNames(prog)
+		want := []string{"@types/ambient/index.d.ts"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("same (name, version, byteLen) with different UTF-16 lengths falls back to trace re-slicing", func(t *testing.T) {
 		_, prog := buildProgram(t, &core.CompilerOptions{
 			NoLib:            core.TSTrue,
@@ -3216,6 +3307,42 @@ func BenchmarkSourceFilePackageNamesThreeTypeRootsStandaloneOverrides(b *testing
 		entries := prog.SourceFilePackageNames()
 		if len(entries) != count*2+1 {
 			b.Fatalf("len(SourceFilePackageNames) = %d, want %d", len(entries), count*2+1)
+		}
+	}
+}
+
+func BenchmarkSourceFilePackageNamesTwoThousandRootFilesOneWildcard(b *testing.B) {
+	baseFS := bundled.WrapFS(osvfs.FS())
+	dir := "/virtual-2k-roots-wildcard-bench"
+	const rootCount = 2000
+	virtualFiles := make(map[string]string, rootCount+4)
+	filesJSON := make([]string, rootCount)
+	for i := range rootCount {
+		rel := fmt.Sprintf("./src/f%04d.ts", i)
+		filesJSON[i] = fmt.Sprintf("%q", rel)
+		virtualFiles[tspath.ResolvePath(dir, fmt.Sprintf("src/f%04d.ts", i))] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+	}
+	virtualFiles[tspath.ResolvePath(dir, "node_modules/@types/ambient/package.json")] = `{"name":"@types/ambient","version":"1.0.0","types":"index.d.ts"}`
+	virtualFiles[tspath.ResolvePath(dir, "node_modules/@types/ambient/index.d.ts")] = "declare const AMBIENT: number;\n"
+	virtualFiles[tspath.ResolvePath(dir, "tsconfig.json")] = fmt.Sprintf(
+		`{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","types":["*"]},"files":[%s]}`,
+		strings.Join(filesJSON, ","),
+	)
+	fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+	host := utils.CreateCompilerHost(dir, fsys)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		cp, err := utils.CreateProgram(true, fsys, dir, "tsconfig.json", host)
+		if err != nil {
+			b.Fatalf("CreateProgram: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(cp)
+		b.StartTimer()
+		entries := prog.SourceFilePackageNames()
+		if len(entries) != 1 || entries[0].Name != "@types/ambient/index.d.ts" {
+			b.Fatalf("SourceFilePackageNames = %+v, want [@types/ambient/index.d.ts]", entries)
 		}
 	}
 }

@@ -3316,6 +3316,92 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
       },
       wantValues: ['typed/index.d.ts'],
     },
+    {
+      name: 'libReplacement preserves alpha package when declaration lives outside typeRoot',
+      compilerOptions: {
+        lib: ['es2015', 'dom'],
+        libReplacement: true,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./node_modules/@types'],
+        types: ['*'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+          name: '@typescript/lib-dom',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@typescript/lib-dom/index.d.ts':
+          '/// <reference types="alpha" />\ndeclare const DOM_REPLACED: number;\n',
+        'node_modules/@types/alpha/package.json': JSON.stringify({
+          name: '@types/alpha',
+          version: '1.0.0',
+          types: '../../generated/alpha/index.d.ts',
+        }),
+        'node_modules/generated/alpha/index.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+        'node_modules/@types/beta/package.json': JSON.stringify({
+          name: '@types/beta',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/beta/index.d.ts':
+          'import "runtime-alias";\ndeclare const BETA: number;\n',
+        'node_modules/runtime-alias/package.json': JSON.stringify({
+          name: 'runtime-alias',
+          version: '1.0.0',
+          types: '../generated/alpha/index.d.ts',
+        }),
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: ['@types/alpha/ha/index.d.ts', '@types/beta/index.d.ts'],
+    },
+    {
+      name: 'libReplacement preserves alpha package when replacement lib filename contains apostrophe',
+      compilerOptions: {
+        lib: ['es2015', 'dom'],
+        libReplacement: true,
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        typeRoots: ['./node_modules/@types'],
+        types: ['*'],
+        skipLibCheck: true,
+      },
+      filesList: ['main.ts'],
+      contents: {
+        'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+          name: '@typescript/lib-dom',
+          version: '1.0.0',
+          types: "it's-a-lib.d.ts",
+        }),
+        "node_modules/@typescript/lib-dom/it's-a-lib.d.ts":
+          '/// <reference types="alpha" />\ndeclare const DOM_REPLACED: number;\n',
+        'node_modules/@types/alpha/package.json': JSON.stringify({
+          name: '@types/alpha',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/alpha/index.d.ts':
+          'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
+        'node_modules/@types/beta/package.json': JSON.stringify({
+          name: '@types/beta',
+          version: '1.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/@types/beta/index.d.ts':
+          'import "runtime-alias";\ndeclare const BETA: number;\n',
+        'node_modules/runtime-alias/package.json': JSON.stringify({
+          name: 'runtime-alias',
+          version: '1.0.0',
+          types: '../@types/alpha/index.d.ts',
+        }),
+        'main.ts': 'export const fn = runAmbient;\n',
+      },
+      wantValues: ['@types/alpha/index.d.ts', '@types/beta/index.d.ts'],
+    },
   ];
 
   for (const tc of cases) {
