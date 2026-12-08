@@ -54,6 +54,8 @@ git -C typescript-go checkout --detach FETCH_HEAD
 bash tools/update-typescript-go.sh
 ```
 
+`tools/update-typescript-go.sh` resolves the submodule commit to a Go pseudo-version, regenerates shims, tidies modules, builds both Go entrypoints, and checks the unsafe checker mirror's field layout.
+
 ## Sync release information
 
 After bumping to a new stable version:

@@ -20,7 +20,7 @@ pnpm run version <major|minor|patch>
 pnpm sync:version-info
 ```
 
-- `pnpm run version` is **not idempotent**: skip it if the intended bump is already applied; retry only `pnpm sync:version-info` after a metadata lookup failure.
+- `pnpm run version` is **not idempotent**: skip it if the intended bump is already applied; retry only `pnpm sync:version-info` after a metadata lookup failure. `scripts/version.mjs` selects the root manifest, `packages/*/package.json` except `packages/tsgo/package.json`, and `npm/rslint/*/package.json` (including private workspace packages), and bumps from the highest base version among them—inspect those versions before predicting the result.
 - Preparing a release does **not** imply upgrading the `typescript-go` submodule. Stage any separately authorized submodule revision change before syncing; `sync:version-info` reads the indexed gitlink without initializing the submodule.
 - Use incremental `pnpm sync:version-info` (reserve `full` for explicit historical repair). It skips when the package version matches the latest stable tag; an unexpected skip is not success—check package versions and fetched tags.
 
@@ -32,7 +32,7 @@ pnpm sync:version-info
   - New rule IDs are unique, sorted, and match rules registered in core/plugin `all.go` since the previous stable tag (excluding earlier releases and helper/fixture directories). Zero new rules is valid.
   - `typescript.commit` equals the indexed gitlink; `typescript.releaseVersion` is an exact upstream tag match (including peeled annotated tags) or `null`—never substitute the latest upstream release.
   - A second `pnpm sync:version-info` run leaves `website/releases.json` unchanged.
-- **Verification**: For version/metadata-only PRs, run `pnpm run check-spell <changed-files>` (explicit paths), `pnpm run format:check`, and `git diff --check`. Ignore the generic `install`/`build`/`test` suggestions printed by `version.mjs`.
+- **Verification**: For version/metadata-only PRs, run `pnpm run check-spell <changed-files>` (explicit paths), `pnpm run format:check`, and `git diff --check`. Ignore the generic `install`/`build`/`test` suggestions printed by `version.mjs`. Apply `AGENTS.md`'s affected-package verification rules if source or build behavior also changes.
 
 ## 4. Deliver the PR
 

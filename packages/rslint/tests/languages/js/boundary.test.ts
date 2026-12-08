@@ -87,6 +87,12 @@ function collectModuleSpecifiers(fileName: string, text: string): string[] {
 function findBoundaryViolations(file: string, text: string): string[] {
   const violations: string[] = [];
   for (const spec of collectModuleSpecifiers(file, text)) {
+    if (spec === '@rslint/core' || spec.startsWith('@rslint/core/')) {
+      violations.push(
+        `${relative(SRC_ROOT, file)} imports forbidden package self-entry ${spec}`,
+      );
+      continue;
+    }
     if (!spec.startsWith('.')) continue;
     const resolved = resolve(dirname(file), spec);
     const relToSrc = relative(SRC_ROOT, resolved).replace(/\\/g, '/');
@@ -111,15 +117,17 @@ describe('languages/js dependency boundary', () => {
     expect(violations).toEqual([]);
   });
 
-  test('detects side-effect imports, dynamic imports, and forbidden re-exports', () => {
+  test('detects side-effect imports, dynamic imports, package self-imports, and forbidden re-exports', () => {
     const sampleFile = join(LANG_JS_ROOT, 'sample.ts');
     const sample = `
       import '../../config/config-loader.js';
+      import type { ConfigModuleHost } from '@rslint/core/config-loader';
+      import type { Program } from '@rslint/api';
       export { ok } from './scope-factory.js';
       export * from '../../native/binding.js';
       export const load = () => import('../../eslint-plugin/index.js');
     `;
     const violations = findBoundaryViolations(sampleFile, sample);
-    expect(violations).toHaveLength(3);
+    expect(violations).toHaveLength(4);
   });
 });
