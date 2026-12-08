@@ -20,6 +20,8 @@
     "@tanstack/eslint-plugin-query": "5.108.5",
     "@tanstack/react-query": "5.108.5",
     "@types/node": "catalog:",
+    "@types/node24": "npm:@types/node@24.19.0",
+    "@types/react18": "npm:@types/react@18.3.31",
     "@typescript-eslint/eslint-plugin": "catalog:",
     "@typescript-eslint/parser": "catalog:",
     "@typescript-eslint/rule-tester": "workspace:*",

@@ -1,0 +1,10 @@
+-- tsconfig.json --
+{"compilerOptions":{"allowJs":true,"checkJs":true,"target":"esnext","module":"commonjs","strict":true,"types":[]}}
+-- box.js --
+export function Box() {}
+-- patch.js --
+import { Box } from './box.js';
+/** @deprecated old */
+Box.prototype.legacy = function () {};
+export function Marker() {}
+Marker.prototype.ping = function () {};
