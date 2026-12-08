@@ -13,7 +13,6 @@ import {
   type TypeServiceDescriptor,
 } from '../../../../rslint/src/languages/js/type-service.js';
 import { TypePacketReader } from '../../../../rslint/src/languages/js/type-service-codec.js';
-import { TARGET_DEFAULT_LIB } from '../../../../rslint/src/languages/js/scope-factory.js';
 import { lintFile } from '../../../../rslint/src/eslint-plugin/linter/ecma-language-plugin.js';
 import { decodeFrame } from '../../../../rslint/src/languages/js/frame.js';
 import { enums, useTypeServiceHarness } from './harness.js';
@@ -236,6 +235,7 @@ export class Consumer {
         {
           filePath: consumerFile,
           frame,
+          scope: encoded.scope,
           languageOptions: opts?.requestParserOptions
             ? { parserOptions: opts.requestParserOptions }
             : undefined,
@@ -264,7 +264,7 @@ export class Consumer {
   // Typed project: tsconfig is authoritative; conflicting per-file flags (either
   // passed via handle.parserServices or via lintFile request) MUST NOT override it.
   // Also verify lintFile passes req.languageOptions through untouched and
-  // snapshots compiler options eagerly so deferred getScope() survives client.close().
+  // Go-projected req.scope lets deferred getScope() survive client.close().
   const typedDefault = await runMode(withDecoratorsConfig, false, {
     probeContext: true,
   });
@@ -1186,14 +1186,6 @@ test('zero-byte fact cache uses single-pass reads without retaining pending reco
   }
 });
 
-test('TARGET_DEFAULT_LIB aligns with TypeScript ScriptTarget', () => {
-  expect(TARGET_DEFAULT_LIB[ts.ScriptTarget.ES2015]).toBe('es6');
-  expect(TARGET_DEFAULT_LIB[ts.ScriptTarget.ES2016]).toBe('es2016.full');
-  expect(TARGET_DEFAULT_LIB[ts.ScriptTarget.ES2022]).toBe('es2022.full');
-  expect(TARGET_DEFAULT_LIB[ts.ScriptTarget.ES2025]).toBe('es2025.full');
-  expect(TARGET_DEFAULT_LIB[ts.ScriptTarget.ESNext]).toBe('esnext.full');
-});
-
 test('withFile supports sync/async callbacks and GC preserves live node maps', async () => {
   v8.setFlagsFromString('--expose_gc');
   const runGC = vm.runInNewContext('gc') as () => void;
@@ -1746,5 +1738,153 @@ test('Host.close surfaces post-request broker crashes and unexpected exits witho
     await Promise.allSettled(
       hosts.map((instance) => instance.worker.terminate()),
     );
+  }
+});
+
+test('TypeServiceClient reads Go-projected languageVersion for typed, syntax-only, and JSON extraSource files', async () => {
+  const dir = mkdtempSync(resolve(harness.temp, 'go-lang-version-'));
+  const tsFile = resolve(dir, 'example.ts');
+  const jsonFile = resolve(dir, 'data.json');
+  const config = resolve(dir, 'tsconfig.json');
+  const defaultConfig = resolve(dir, 'tsconfig.default.json');
+  writeFileSync(tsFile, "import data from './data.json';\nexport { data };\n");
+  writeFileSync(jsonFile, '{"ok": true}\n');
+  writeFileSync(
+    config,
+    JSON.stringify(
+      {
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ESNext',
+          moduleResolution: 'Bundler',
+          resolveJsonModule: true,
+          inlineSources: true,
+          skipLibCheck: true,
+        },
+        files: ['example.ts'],
+      },
+      null,
+      2,
+    ) + '\n',
+  );
+  writeFileSync(
+    defaultConfig,
+    JSON.stringify(
+      {
+        compilerOptions: {
+          skipLibCheck: true,
+        },
+        files: ['example.ts'],
+      },
+      null,
+      2,
+    ) + '\n',
+  );
+
+  const hosts: ReturnType<typeof harness.createHost>[] = [];
+  const clients: TypeServiceClient[] = [];
+  const openClient = (targetConfig: string, syntaxOnly = false) => {
+    const host = harness.createHost();
+    hosts.push(host);
+    const descriptor = host.request({
+      method: 'init',
+      config: targetConfig,
+      ...(syntaxOnly ? { syntaxOnly: true } : undefined),
+    }) as TypeServiceDescriptor;
+    const client = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host.request({ method: 'query', query }), 'base64'),
+      host.source,
+      { maxFactsBytes: 1 << 20 },
+    );
+    clients.push(client);
+    return { host, descriptor, client };
+  };
+
+  try {
+    // 1. Typed session projects target ES2022 for TS and ES2015 for both
+    //    JSON program files and JSON extraSource diagnostic files (tsconfig.json).
+    const typed = openClient(config);
+    expect(typed.descriptor.languageVersion).toBe(ts.ScriptTarget.ES2022);
+    const program = typed.client.program as unknown as ts.Program;
+    expect(program.getSourceFile(tsFile)?.languageVersion).toBe(
+      ts.ScriptTarget.ES2022,
+    );
+    expect(program.getSourceFile(jsonFile)?.languageVersion).toBe(
+      ts.ScriptTarget.ES2015,
+    );
+    const configDiag = ts
+      .getPreEmitDiagnostics(program)
+      .find((d) => d.file?.fileName.endsWith('/tsconfig.json'));
+    expect(configDiag?.file?.languageVersion).toBe(ts.ScriptTarget.ES2015);
+
+    // 2. Syntax-only session preserves explicit target when set and defaults to
+    //    ScriptTarget.Latest when omitted (while typed defaults to LatestStandard).
+    const syntaxWithTarget = openClient(config, true);
+    expect(syntaxWithTarget.descriptor.languageVersion).toBe(
+      ts.ScriptTarget.ES2022,
+    );
+    const encoded = syntaxWithTarget.host.request({
+      method: 'project',
+      file: tsFile,
+    });
+    const projection = {
+      ...encoded,
+      tree: Buffer.from(encoded.tree, 'base64'),
+    };
+    const handle = syntaxWithTarget.client.file(projection.binding);
+    let syntaxLanguageVersion: number | undefined;
+    try {
+      const lintResult = lintFile(
+        {
+          filePath: tsFile,
+          frame: Buffer.from(encoded.frame, 'base64'),
+          scope: encoded.scope,
+          rules: { 'probe/lang-version': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          rules: new Map([
+            [
+              'probe/lang-version',
+              {
+                create(context: any) {
+                  return {
+                    Program(node: unknown) {
+                      const sf =
+                        context.sourceCode.parserServices.esTreeNodeToTSNodeMap.get(
+                          node,
+                        );
+                      syntaxLanguageVersion = sf?.languageVersion;
+                    },
+                  };
+                },
+              },
+            ],
+          ]),
+        } as any,
+        handle.parserServicesFactory(projection),
+      );
+      expect(lintResult.parseError).toBeUndefined();
+      expect(lintResult.ruleErrors).toBeUndefined();
+    } finally {
+      handle.close();
+    }
+    expect(syntaxLanguageVersion).toBe(ts.ScriptTarget.ES2022);
+
+    const typedDefault = openClient(defaultConfig);
+    expect(typedDefault.descriptor.languageVersion).toBe(
+      ts.ScriptTarget.LatestStandard,
+    );
+    const syntaxDefault = openClient(defaultConfig, true);
+    expect(syntaxDefault.descriptor.languageVersion).toBe(
+      ts.ScriptTarget.Latest,
+    );
+  } finally {
+    for (const client of clients) client.close();
+    await Promise.allSettled(hosts.map((host) => host.close()));
   }
 });

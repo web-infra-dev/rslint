@@ -111,10 +111,10 @@ describe('buildPluginLintTasks', () => {
     expect(tasks[0].rules).toEqual({});
   });
 
-  test('languageOptions, settings, and jsxScope pass through opaquely', () => {
+  test('languageOptions, settings, and scope pass through opaquely', () => {
     const langOpts = { parserOptions: { ecmaVersion: 2024 as const } };
     const settings = { react: { version: '19.0.0' } };
-    const jsxScope = { pragma: null, fragment: null };
+    const scope = { typescript: true, lib: ['es2022'] };
     const tasks = buildPluginLintTasks(
       input([
         {
@@ -122,13 +122,13 @@ describe('buildPluginLintTasks', () => {
           frame: new Uint8Array([1]),
           languageOptions: langOpts,
           settings,
-          jsxScope,
+          scope,
         },
       ]),
     );
     expect(tasks[0].languageOptions).toBe(langOpts);
     expect(tasks[0].settings).toBe(settings);
-    expect(tasks[0].jsxScope).toBe(jsxScope);
+    expect(tasks[0].scope).toBe(scope);
   });
 });
 

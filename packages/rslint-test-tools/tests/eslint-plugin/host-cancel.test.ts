@@ -128,6 +128,7 @@ export default [{plugins:{typed:{rules:{probe:{meta:{schema:[]},create(context){
             generation: 1,
             currentDirectory: directory,
             compilerOptions: { experimentalDecorators: true },
+            languageVersion: 99,
             sources: [],
           },
         }));
@@ -301,6 +302,7 @@ export default [{plugins:{typed:{rules:{probe:{meta:{schema:[]},create(context){
             generation: number;
             currentDirectory: string;
             compilerOptions: Record<string, unknown>;
+            languageVersion: number;
             sources: [];
           };
         }) => void;
@@ -317,6 +319,7 @@ export default [{plugins:{typed:{rules:{probe:{meta:{schema:[]},create(context){
                 generation: number;
                 currentDirectory: string;
                 compilerOptions: Record<string, unknown>;
+                languageVersion: number;
                 sources: [];
               };
             }>((resolve) => {
@@ -328,6 +331,7 @@ export default [{plugins:{typed:{rules:{probe:{meta:{schema:[]},create(context){
               generation: 1,
               currentDirectory: directory,
               compilerOptions: { target: 99 },
+              languageVersion: 99,
               sources: [],
             },
           };
@@ -365,6 +369,7 @@ export default [{plugins:{typed:{rules:{probe:{meta:{schema:[]},create(context){
             generation: 1,
             currentDirectory: directory,
             compilerOptions: { target: 1 },
+            languageVersion: 1,
             sources: [],
           },
         });

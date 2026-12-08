@@ -67,6 +67,7 @@ describe('PluginTypeServices', () => {
     generation: 1,
     currentDirectory: '/repo',
     compilerOptions: {},
+    languageVersion: ts.ScriptTarget.LatestStandard,
     sources: [],
   };
 

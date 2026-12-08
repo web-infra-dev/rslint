@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/ipc"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
@@ -110,7 +111,7 @@ func TestEncodeTypeServiceWireResponseInlineAndAttachments(t *testing.T) {
 			Descriptor: &typeservice.Descriptor{Generation: 3},
 			Projection: projection,
 			Packets:    [][]byte{large},
-			Source:     &linter.EslintPluginTypeSource{FileName: "/a.ts", Path: "/a.ts", Tree: srcTree},
+			Source:     &linter.EslintPluginTypeSource{FileName: "/a.json", Path: "/a.json", LanguageVersion: core.ScriptTargetES2015, Tree: srcTree},
 		})
 		frame := roundTripIPCResponse(t, encoded)
 		if len(frame.Attachments) != 3 {
@@ -151,7 +152,7 @@ func TestEncodeTypeServiceWireResponseInlineAndAttachments(t *testing.T) {
 		if len(wire.Packets) != 0 || len(wire.PacketAttachments) != 1 || wire.PacketAttachments[0] != 1 || frame.Attachments[1].Bytes == nil || !bytes.Equal(*frame.Attachments[1].Bytes, large) {
 			t.Fatalf("packet attachment mismatch: %+v", wire.PacketAttachments)
 		}
-		if wire.Source == nil || wire.Source.TreeAttachment == nil || *wire.Source.TreeAttachment != 2 || frame.Attachments[2].Bytes == nil || !bytes.Equal(*frame.Attachments[2].Bytes, srcTree) {
+		if wire.Source == nil || wire.Source.LanguageVersion != core.ScriptTargetES2015 || wire.Source.TreeAttachment == nil || *wire.Source.TreeAttachment != 2 || frame.Attachments[2].Bytes == nil || !bytes.Equal(*frame.Attachments[2].Bytes, srcTree) {
 			t.Fatalf("source attachment mismatch: %+v", wire.Source)
 		}
 	})

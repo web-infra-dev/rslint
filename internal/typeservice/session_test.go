@@ -2146,3 +2146,95 @@ func TestExtraSourceRejectedForSemanticQueries(t *testing.T) {
 		t.Fatalf("session unhealthy after extraSource rejection: %v", err)
 	}
 }
+
+func TestDescriptorAndSourceLanguageVersion(t *testing.T) {
+	t.Run("typed session projects GetEmitScriptTarget and JSON source override", func(t *testing.T) {
+		const root = "/type-service-language-version"
+		overlay := map[string]string{
+			tspath.ResolvePath(root, "input.ts"):  "import data from './data.json';\nexport const x = data;\n",
+			tspath.ResolvePath(root, "data.json"): `{"ok":true}`,
+		}
+		fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+		raw, err := utils.CreateProgramFromOptions(
+			false,
+			&core.CompilerOptions{
+				NoLib:             core.TSTrue,
+				Target:            core.ScriptTargetES2022,
+				Module:            core.ModuleKindESNext,
+				ResolveJsonModule: core.TSTrue,
+			},
+			[]string{tspath.ResolvePath(root, "input.ts")},
+			utils.CreateCompilerHost(root, fs),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := program.NewFromCompiler(raw)
+		tsFile := p.GetSourceFile(tspath.ResolvePath(root, "input.ts"))
+		if tsFile == nil {
+			t.Fatal("input.ts missing")
+		}
+		session, err := New(t.Context(), p, []*ast.SourceFile{tsFile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+		desc, err := session.Descriptor()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if desc.LanguageVersion != core.ScriptTargetES2022 {
+			t.Fatalf("Descriptor.LanguageVersion = %d, want %d", desc.LanguageVersion, core.ScriptTargetES2022)
+		}
+		var sawTS, sawJSON bool
+		for _, src := range desc.Sources {
+			switch {
+			case strings.HasSuffix(src.FileName, "/input.ts"):
+				sawTS = true
+				if src.LanguageVersion != core.ScriptTargetNone {
+					t.Fatalf("TS source LanguageVersion = %d, want 0 (inherit descriptor)", src.LanguageVersion)
+				}
+			case strings.HasSuffix(src.FileName, "/data.json"):
+				sawJSON = true
+				if src.LanguageVersion != core.ScriptTargetES2015 {
+					t.Fatalf("JSON source LanguageVersion = %d, want %d", src.LanguageVersion, core.ScriptTargetES2015)
+				}
+			}
+		}
+		if !sawTS || !sawJSON {
+			t.Fatalf("expected both TS and JSON sources (sawTS=%v sawJSON=%v)", sawTS, sawJSON)
+		}
+	})
+
+	t.Run("omitted target defaults to LatestStandard for typed and Latest for syntax-only", func(t *testing.T) {
+		p, _, root := buildTestProgram(t, map[string]string{
+			"input.ts": "export const x = 1;\n",
+		}, []string{"input.ts"})
+		tsFile := p.GetSourceFile(tspath.ResolvePath(root, "input.ts"))
+		typed, err := New(t.Context(), p, []*ast.SourceFile{tsFile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer typed.Close()
+		typedDesc, err := typed.Descriptor()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if typedDesc.LanguageVersion != core.ScriptTargetLatestStandard {
+			t.Fatalf("typed Descriptor.LanguageVersion = %d, want %d", typedDesc.LanguageVersion, core.ScriptTargetLatestStandard)
+		}
+
+		syntax, err := NewSyntaxOnly(t.Context(), p, []*ast.SourceFile{tsFile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syntax.Close()
+		syntaxDesc, err := syntax.Descriptor()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if syntaxDesc.LanguageVersion != core.ScriptTargetLatest {
+			t.Fatalf("syntax-only Descriptor.LanguageVersion = %d, want %d", syntaxDesc.LanguageVersion, core.ScriptTargetLatest)
+		}
+	})
+}

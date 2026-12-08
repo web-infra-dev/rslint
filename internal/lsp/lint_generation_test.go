@@ -540,6 +540,9 @@ func TestLSPTypeServiceJSONv2OmitsZeroFields(t *testing.T) {
 	if strings.Contains(encoded, "syntaxOnly") {
 		t.Fatalf("JSON v2 marshaled false SyntaxOnly: %s", encoded)
 	}
+	if strings.Contains(encoded, "languageVersion") {
+		t.Fatalf("JSON v2 marshaled zero LanguageVersion: %s", encoded)
+	}
 	if !isBlockingMethod(lsproto.MethodShutdown) {
 		t.Fatal("shutdown must run serially on dispatchLoop")
 	}

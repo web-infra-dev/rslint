@@ -2178,8 +2178,13 @@ The SDK's private native-copy read and decode call ends before SourceCode
 construction and rule execution, so its temporary Buffer is no longer a stack
 root during rule callbacks. Caller-owned inline frames keep their ownership.
 Lazy scope resources capture language metadata and the owned AST, never the
-transport request. Retaining SourceCode therefore does not retain an inline
-frame Buffer or a shared-memory capability after decoding.
+transport request. Go is the single source of truth for each file's
+`PluginScope` (`typescript`, JSX runtime, and TypeScript `lib` list) and for
+`Descriptor` / `Source` `languageVersion`, so JavaScript scope analysis and
+syntax views never query `parserServices.program` or mirror tsgo target/lib
+tables.
+Retaining SourceCode therefore does not retain an inline frame Buffer or a
+shared-memory capability after decoding.
 The decoder uses wire node IDs directly for parent assignment. Production
 transport supplies an owned Buffer; mapped bytes are copied before decoding.
 SourceCode's generic visitor fallback for caller-created nodes remains SDK
