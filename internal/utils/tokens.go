@@ -18,7 +18,40 @@ type SourceToken struct {
 	Text       string
 }
 
-var sourceTokenIndexKey = ast.NewSourceFileDataKey[[]SourceToken]()
+type tokenSpan struct {
+	start int32
+	end   int32
+	kind  ast.Kind
+}
+
+func (s tokenSpan) sourceToken(sourceText string) SourceToken {
+	return SourceToken{
+		Kind:  s.kind,
+		Start: int(s.start),
+		End:   int(s.end),
+		Text:  sourceText[s.start:s.end],
+	}
+}
+
+var sourceTokenIndexKey = ast.NewSourceFileDataKey[[]tokenSpan]()
+
+func sourceTokenIndex(sourceFile *ast.SourceFile) []tokenSpan {
+	return sourceFile.GetOrComputeData(sourceTokenIndexKey, func(sourceFile *ast.SourceFile) []tokenSpan {
+		spans := []tokenSpan{}
+		ForEachToken(sourceFile.AsNode(), func(token *ast.Node) {
+			trimmed := TrimNodeTextRange(sourceFile, token)
+			if trimmed.Pos() >= trimmed.End() {
+				return
+			}
+			spans = append(spans, tokenSpan{
+				start: int32(trimmed.Pos()),
+				end:   int32(trimmed.End()),
+				kind:  token.Kind,
+			})
+		}, sourceFile)
+		return spans
+	})
+}
 
 // Range returns the token's source span.
 func (t SourceToken) Range() core.TextRange {
@@ -75,32 +108,42 @@ func TokenAtOrAfter(sourceFile *ast.SourceFile, pos int) (SourceToken, bool) {
 // not after pos. Reading the parsed tree preserves lexical context across
 // templates and recognizes regular-expression literals as single tokens.
 func TokenBeforePosition(sourceFile *ast.SourceFile, pos int) (SourceToken, bool) {
-	tokens := sourceFile.GetOrComputeData(sourceTokenIndexKey, func(sourceFile *ast.SourceFile) []SourceToken {
-		return TokensOfNode(sourceFile, sourceFile.AsNode())
-	})
-	index := sort.Search(len(tokens), func(index int) bool {
-		return tokens[index].End > pos
+	spans := sourceTokenIndex(sourceFile)
+	index := sort.Search(len(spans), func(index int) bool {
+		return int(spans[index].end) > pos
 	})
 	if index == 0 {
 		return SourceToken{}, false
 	}
-	return tokens[index-1], true
+	return spans[index-1].sourceToken(sourceFile.Text()), true
 }
 
 // PreviousTokenBefore returns the last token in node whose end is not after pos.
 func PreviousTokenBefore(sourceFile *ast.SourceFile, node *ast.Node, pos int) (SourceToken, bool) {
-	var previous SourceToken
-	found := false
-	for _, token := range TokensOfNode(sourceFile, node) {
-		if token.Start >= pos {
-			break
-		}
-		if token.End <= pos {
-			previous = token
-			found = true
-		}
+	if node == nil {
+		return SourceToken{}, false
 	}
-	return previous, found
+	nodeStart := node.Pos()
+	nodeEnd := node.End()
+	if nodeStart >= nodeEnd {
+		return SourceToken{}, false
+	}
+	searchPos := min(pos, nodeEnd)
+	if searchPos <= nodeStart {
+		return SourceToken{}, false
+	}
+	spans := sourceTokenIndex(sourceFile)
+	index := sort.Search(len(spans), func(index int) bool {
+		return int(spans[index].end) > searchPos
+	})
+	if index == 0 {
+		return SourceToken{}, false
+	}
+	span := spans[index-1]
+	if int(span.start) < nodeStart {
+		return SourceToken{}, false
+	}
+	return span.sourceToken(sourceFile.Text()), true
 }
 
 // SafeReplacementText adds a single leading or trailing space when replacing
