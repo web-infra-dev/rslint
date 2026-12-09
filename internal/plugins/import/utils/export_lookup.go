@@ -3,6 +3,7 @@ package utils
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -256,6 +257,8 @@ func hasExport(origin *ast.SourceFile, source modules.Source, exportName string,
 	return sourceFileHasExport(link.Target, exportName, builder)
 }
 
+var resolveModuleObserver atomic.Pointer[func(*program.Program, *ast.SourceFile, modules.Source)]
+
 // resolveExportLinkForLookup is the name-lookup counterpart of
 // resolveExportLink: it stops before the is-an-ES-module test, which
 // sourceFileHasExport applies itself.
@@ -263,6 +266,9 @@ func resolveExportLinkForLookup(sourceProgram *program.Program, origin *ast.Sour
 	view := moduleViewFor(source.Attributes())
 	if view == moduleViewUnknown {
 		return exportLink{}
+	}
+	if observe := resolveModuleObserver.Load(); observe != nil {
+		(*observe)(sourceProgram, origin, source)
 	}
 	path, sourceFile, ok := sourceProgram.ResolveModule(origin, source)
 	if !ok {

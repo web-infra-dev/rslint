@@ -1,8 +1,13 @@
 package utils
 
 import (
+	"sync"
+	"testing"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
 // CompileModuleSettings gives external tests the compiled form of raw
@@ -22,4 +27,30 @@ func ExportLookupRootLocalForTest(lookup ExportLookup) any {
 		return nil
 	}
 	return lookup.rootLocal
+}
+
+var (
+	resolveObserversOnce sync.Once
+	resolveObservers     collections.SyncMap[*program.Program, func(*ast.SourceFile, modules.Source)]
+)
+
+// ObserveModuleResolutionsForTest invokes fn for every Program.ResolveModule
+// call made by import/utils against sourceProgram during t.
+func ObserveModuleResolutionsForTest(
+	t testing.TB,
+	sourceProgram *program.Program,
+	fn func(origin *ast.SourceFile, source modules.Source),
+) {
+	resolveObserversOnce.Do(func() {
+		dispatch := func(prog *program.Program, origin *ast.SourceFile, source modules.Source) {
+			if observer, ok := resolveObservers.Load(prog); ok && observer != nil {
+				observer(origin, source)
+			}
+		}
+		resolveModuleObserver.Store(&dispatch)
+	})
+	resolveObservers.Store(sourceProgram, fn)
+	t.Cleanup(func() {
+		resolveObservers.Delete(sourceProgram)
+	})
 }
