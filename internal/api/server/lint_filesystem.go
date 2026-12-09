@@ -345,6 +345,9 @@ func (f *trackingOverlayVFS) NextSourceFS() vfs.FS {
 	return newTrackingOverlayVFS(overlay, base)
 }
 
+// Tracking observes which virtual keys were read without changing their bytes.
+func (f *trackingOverlayVFS) SourceSnapshotFS() vfs.FS { return f.OverlayVFS }
+
 func (f *trackingOverlayVFS) recordReadKey(key string) {
 	if f == nil || key == "" {
 		return

@@ -3208,7 +3208,8 @@ func TestLoadProgramsKeepsGapAfterImportGraphChange(t *testing.T) {
 	dir = tspath.NormalizePath(dir)
 	config := projectConfig("./tsconfig.json")
 	fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	buildContext := newBuildContext(fsys)
+	session := NewSession(fsys)
+	buildContext := session.context
 	set, err := buildProjectsForConfig(dir, config, true, buildContext)
 	if err != nil {
 		t.Fatalf("initial buildProjectsForConfig: %v", err)
@@ -3231,7 +3232,7 @@ func TestLoadProgramsKeepsGapAfterImportGraphChange(t *testing.T) {
 	// Replacing the source-snapshot generation before rebuilding makes the new
 	// text/hash visible while retaining content-keyed AST entries for unchanged
 	// files.
-	buildContext.invalidateSourceSnapshots()
+	session.InvalidateSourceSnapshots()
 	rebuilt, err := buildProjectsForConfig(dir, config, true, buildContext)
 	if err != nil {
 		t.Fatalf("rebuilt buildProjectsForConfig: %v", err)

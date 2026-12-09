@@ -8,7 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
@@ -34,32 +36,158 @@ import (
 // or concurrent-query coalescing, and tsconfig extends parsing uses the upstream
 // no-cache path. ParseCache keeps its own independent escape hatch.
 type buildContext struct {
-	parseCache *utils.ParseCache // content-keyed ASTs survive source changes
-	current    atomic.Pointer[sourceGeneration]
+	hasJSONOverlay bool
+	parseCache     *utils.ParseCache
+	current        atomic.Pointer[sourceGeneration]
+	request        *requestSources
 }
 
-// The source reader and its filesystem are published together. Disabling
-// compiler metadata caching does not change the lifetime of disk observations.
+// Sessions sharing disk snapshots also share invalidation. Source reads and
+// compiler hosts retain the generation they acquired before a rotation.
+type requestSources struct {
+	mu    sync.Mutex
+	epoch uint64
+}
+
 type sourceGeneration struct {
 	*programSourceFS
-	sources *utils.ParseCache
-	read    func(string) (string, bool)
+	baseSources *utils.ParseCache
+	sources     *utils.ParseCache
+	read        func(string) (string, bool)
+	probe       *overlayProbe
+	epoch       uint64
 }
 
-// Callers compose path projections and overlays before constructing a context.
 func newBuildContext(fs vfs.FS) *buildContext {
-	c := &buildContext{parseCache: utils.NewParseCache()}
-	c.current.Store(c.newGeneration(fs, os.Getenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE") == ""))
+	return newOverlayBuildContext(fs, nil, nil)
+}
+
+func overlayAddsNewFileOrPackageJSON(overlay *utils.OverlayVFS) bool {
+	if overlay == nil || len(overlay.VirtualFiles) == 0 {
+		return false
+	}
+	baseFS := overlay.BaseFS()
+	if baseFS == nil {
+		return true
+	}
+	// A virtual name can resolve to an existing file even when one of its
+	// parent directories is missing. OverlayVFS exposes all those parents to
+	// module and config lookup. Check each directory at most once per view.
+	var checked collections.Set[tspath.RootedDirectoryPath]
+	checkParent := func(dir tspath.RootedDirectoryPath) (missing, stop bool) {
+		if !checked.AddIfAbsent(dir) {
+			return false, true
+		}
+		missing = !baseFS.DirectoryExists(dir)
+		return missing, missing
+	}
+	for virtualPath := range overlay.VirtualFiles {
+		if isPackageJSONPath(virtualPath) {
+			return true
+		}
+		rooted, ok := tspath.TryRootedFilePathFromAbsolute(tspath.NormalizePath(virtualPath))
+		if !ok || !baseFS.FileExists(rooted) {
+			return true
+		}
+		if missing, _ := rooted.Directory().ForEachAncestorDirectory(checkParent); missing {
+			return true
+		}
+	}
+	return false
+}
+
+// overlayProbe memoizes per-overlay invalidation queries across buildContext,
+// Session.WithOverlay, plannedProjectFallback, and programMetadataFS so each
+// overlaid file's base existence and each queried config/manifest path's
+// Realpath is probed at most once across serial and parallel callers.
+type overlayProbe struct {
+	overlay              *utils.OverlayVFS
+	newOrPkgMu           sync.Mutex
+	checkedNewOrPkg      bool
+	addsNewOrPackageJSON bool
+	touchedPaths         sync.Map // exact path string -> bool or pending path query
+}
+
+func newOverlayProbe(overlay *utils.OverlayVFS) *overlayProbe {
+	if overlay == nil {
+		return nil
+	}
+	return &overlayProbe{overlay: overlay}
+}
+
+func (p *overlayProbe) hasEntries() bool {
+	return p != nil && p.overlay != nil && len(p.overlay.VirtualFiles) > 0
+}
+
+func (p *overlayProbe) addsNewFileOrPackageJSON() bool {
+	if !p.hasEntries() {
+		return false
+	}
+	p.newOrPkgMu.Lock()
+	defer p.newOrPkgMu.Unlock()
+	if !p.checkedNewOrPkg {
+		adds := overlayAddsNewFileOrPackageJSON(p.overlay)
+		p.addsNewOrPackageJSON = adds
+		p.checkedNewOrPkg = true
+	}
+	return p.addsNewOrPackageJSON
+}
+
+func (p *overlayProbe) hasVirtualFile(path string) bool {
+	if !p.hasEntries() || path == "" {
+		return false
+	}
+	return cachedPathQuery(&p.touchedPaths, path, p.overlay.HasVirtualFile)
+}
+
+func (g *sourceGeneration) overlay() *utils.OverlayVFS {
+	if g.probe != nil {
+		return g.probe.overlay
+	}
+	return nil
+}
+func (g *sourceGeneration) baseFS() vfs.FS {
+	if g.probe != nil {
+		return g.probe.overlay.BaseFS()
+	}
+	return g.FS
+}
+
+func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildContext) *buildContext {
+	c := &buildContext{hasJSONOverlay: overlay.HasJSONVirtualFile() || (parent != nil && parent.hasJSONOverlay)}
+	var previous *sourceGeneration
+	if parent == nil {
+		c.parseCache = utils.NewParseCache()
+		c.request = &requestSources{}
+	} else {
+		c.parseCache = parent.parseCache
+		c.request = parent.request
+		previous = parent.current.Load()
+	}
+	c.current.Store(c.newGeneration(fs, os.Getenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE") == "", overlay, previous))
 	return c
 }
 
-func (c *buildContext) newGeneration(base vfs.FS, cacheMetadata bool) *sourceGeneration {
+func (c *buildContext) newGeneration(fs vfs.FS, cacheMetadata bool, overlay *utils.OverlayVFS, parent *sourceGeneration) *sourceGeneration {
 	g := &sourceGeneration{
-		programSourceFS: &programSourceFS{FS: base, current: &c.current},
-		sources:         utils.NewParseCache(),
+		programSourceFS: &programSourceFS{FS: fs, current: &c.current},
+		probe:           newOverlayProbe(overlay),
 	}
+	if parent == nil {
+		g.baseSources = utils.NewParseCache()
+	} else {
+		g.baseSources = parent.baseSources
+		g.epoch = parent.epoch
+	}
+	g.sources = g.baseSources.OverlaySources(overlay)
 	if cacheMetadata {
-		g.metadata = newMetadataView(g.programSourceFS)
+		var base *programMetadataState
+		if parent != nil && parent.metadata != nil {
+			base = parent.metadata.baseState
+		} else {
+			base = newProgramMetadataState(g.baseFS())
+		}
+		g.metadata = newMetadataView(g.programSourceFS, base, g.probe)
 	}
 	g.read = g.sources.SnapshotReader(g.fs())
 	return g
@@ -179,15 +307,25 @@ func (c *buildContext) retainOnlySourceFiles(programs []*compiler.Program) {
 	c.parseCache.RetainOnly(programs)
 }
 
+func (c *buildContext) retainOnlyFileGroups(groups [][]*ast.SourceFile) {
+	c.parseCache.RetainOnlyFileGroups(groups)
+}
+
 func (c *buildContext) setWeakASTs(weakASTs bool) {
 	c.parseCache.SetWeakASTs(weakASTs)
 }
 
-// Publish one complete generation. Previously returned Programs retain their
-// own filesystem and config reads. Source text is released after the swap.
-func (c *buildContext) invalidateSourceSnapshots() {
+// Callers hold the request lock. Rebuild the filesystem and metadata together
+// so a previous compiler never observes a later generation's config cache.
+func (c *buildContext) rotateSources() {
 	previous := c.current.Load()
-	next := c.newGeneration(utils.NextSourceFS(previous.FS), previous.metadata != nil)
+	fs := utils.NextSourceFS(previous.FS)
+	var overlay *utils.OverlayVFS
+	if previous.probe != nil {
+		overlay, _ = utils.SourceSnapshotIdentity(fs).(*utils.OverlayVFS)
+	}
+	next := c.newGeneration(fs, previous.metadata != nil, overlay, nil)
+	next.epoch = c.request.epoch
 	if previous.metadata != nil && previous.metadata.parallelFS.Load() != nil {
 		next.metadata.enableParallel()
 	}
@@ -282,10 +420,23 @@ func mustExtendedConfigCacheEntry(value any) *tsoptions.ExtendedConfigCacheEntry
 // inspect a cross-platform basename, but it never cleans, case-folds, resolves,
 // or resolves the key to a real path; lexical, symlink, case, and overlay
 // aliases therefore cannot be merged accidentally.
+//
+// The shared state owns its original reader. A child may be layered over
+// the parent's metadata wrapper, which would otherwise reenter the same read.
+// Any metadata read that resolves to an overlay entry (directly or via symlink
+// Realpath) is isolated inside the generation-local state so intermediate
+// autofix rounds can never leak overlay bytes into shared metadata caches.
 type programMetadataFS struct {
 	*programSourceFS
-	parallelFS               atomic.Pointer[parallelProgramFS]
-	extended                 programExtendedConfigCache
+	*programMetadataState
+	baseState  *programMetadataState
+	parallelFS atomic.Pointer[parallelProgramFS]
+	extended   programExtendedConfigCache
+	probe      *overlayProbe
+}
+
+type programMetadataState struct {
+	source                   vfs.FS
 	configPaths              sync.Map // exact fileName -> struct{}
 	generation               atomic.Pointer[programMetadataGeneration]
 	extendedConfigGeneration atomic.Pointer[programExtendedConfigGeneration]
@@ -304,24 +455,49 @@ type programMetadataRead struct {
 
 var _ vfs.FS = (*programMetadataFS)(nil)
 
-func newMetadataView(base *programSourceFS) *programMetadataFS {
-	f := &programMetadataFS{programSourceFS: base}
+func newProgramMetadataState(source vfs.FS) *programMetadataState {
+	state := &programMetadataState{source: source}
+	state.generation.Store(&programMetadataGeneration{})
+	state.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
+	return state
+}
+
+func newMetadataView(source *programSourceFS, base *programMetadataState, probe *overlayProbe) *programMetadataFS {
+	f := &programMetadataFS{programSourceFS: source, programMetadataState: base, baseState: base, probe: probe}
+	if probe != nil {
+		f.programMetadataState = newProgramMetadataState(source.FS)
+	}
 	f.extended.metadataFS = f
-	f.generation.Store(&programMetadataGeneration{})
-	f.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
 	return f
 }
 
+func (f *programSourceFS) SourceSnapshotFS() vfs.FS {
+	return f.FS
+}
+
+func (f *programMetadataFS) isOverlaid(fileName string) bool {
+	return f.probe.hasVirtualFile(fileName)
+}
+
 func (f *programMetadataFS) registerTSConfig(fileName string) {
-	f.configPaths.Store(fileName, struct{}{})
+	f.programMetadataState.configPaths.Store(fileName, struct{}{})
+	if f.baseState != f.programMetadataState && !f.isOverlaid(fileName) {
+		f.baseState.configPaths.Store(fileName, struct{}{})
+	}
 }
 
 func (f *programMetadataFS) shouldCache(fileName string) bool {
 	if isPackageJSONPath(fileName) {
 		return true
 	}
-	_, registered := f.configPaths.Load(fileName)
-	return registered
+	if _, registered := f.programMetadataState.configPaths.Load(fileName); registered {
+		return true
+	}
+	if f.baseState != f.programMetadataState {
+		_, registered := f.baseState.configPaths.Load(fileName)
+		return registered
+	}
+	return false
 }
 
 func isPackageJSONPath(fileName string) bool {
@@ -337,6 +513,16 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 		return f.FS.ReadFile(fileName)
 	}
 
+	overlaid := f.isOverlaid(key)
+	state := f.baseState
+	if overlaid {
+		state = f.programMetadataState
+	}
+	return state.read(fileName)
+}
+
+func (f *programMetadataState) read(fileName tspath.RootedFilePath) (string, bool) {
+	key := fileName.AsString()
 	generation := f.generation.Load()
 	for {
 		actual, ok := generation.entries.Load(key)
@@ -379,7 +565,7 @@ func mustProgramMetadataRead(value any) *programMetadataRead {
 	return read
 }
 
-func (f *programMetadataFS) readAndPublish(
+func (f *programMetadataState) readAndPublish(
 	generation *programMetadataGeneration,
 	fileName tspath.RootedFilePath,
 	read *programMetadataRead,
@@ -394,7 +580,7 @@ func (f *programMetadataFS) readAndPublish(
 		}
 	}()
 
-	content, ok = f.FS.ReadFile(fileName)
+	content, ok = f.source.ReadFile(fileName)
 	read.content = content
 	read.ok = ok
 	read.completed = true
@@ -445,6 +631,11 @@ func (f *programMetadataFS) invalidate(timestampsOnly bool) {
 	}
 	// Retire the parsed-config cache last. An in-flight parse using an old
 	// file or existence observation may only populate the old config cache.
+	if f.probe != nil {
+		f.probe.touchedPaths.Clear()
+		f.baseState.generation.Store(&programMetadataGeneration{})
+		f.baseState.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
+	}
 	f.generation.Store(&programMetadataGeneration{})
 	if parallel := f.parallelFS.Load(); parallel != nil {
 		parallel.invalidate()

@@ -529,7 +529,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		)
 		overlayBuilt = true
 		if len(initialOverlay.files) > 0 {
-			initialOverlayFS, _ = utils.NewOverlayVFS(frozenSourceFS, initialOverlay.files).(*utils.OverlayVFS)
+			initialOverlayFS = utils.NewTypedOverlayVFS(frozenSourceFS, initialOverlay.files)
 			if req.Fix {
 				initialOverlay.readTracker = newTrackingOverlayVFS(initialOverlayFS, frozenSourceFS)
 				sourceFS = initialOverlay.readTracker
@@ -538,17 +538,29 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			}
 		}
 	}
-	programSession := loader.NewSession(sourceFS)
+	var programSession *loader.Session
+	if req.Fix {
+		programSession = loader.NewOverlaySession(sourceFS, initialOverlayFS)
+		programSession.EnableASTReuse()
+		defer func() {
+			programSession.ReleaseBuildCache()
+			programSession.InvalidateSourceSnapshots()
+		}()
+	} else {
+		programSession = loader.NewSession(sourceFS)
+	}
 	// A plain API lint only needs type information when at least one target is
 	// selected. The stable target/config plan is reused while each source
 	// snapshot gets a fresh request-local Program generation.
-	buildBindingFor := func(session *loader.Session, buildReq loader.ProjectBuildRequest, plan target.Plan, invalidateSnapshots bool) (loader.LoadResult, error) {
-		defer func() {
-			session.ReleaseBuildCache()
-			if invalidateSnapshots {
-				session.InvalidateSourceSnapshots()
-			}
-		}()
+	buildBindingFor := func(session *loader.Session, buildReq loader.ProjectBuildRequest, plan target.Plan, retainCache bool, invalidateSnapshots bool) (loader.LoadResult, error) {
+		if !retainCache {
+			defer func() {
+				session.ReleaseBuildCache()
+				if invalidateSnapshots {
+					session.InvalidateSourceSnapshots()
+				}
+			}()
+		}
 		projects, buildErr := session.BuildProjects(buildReq)
 		if buildErr != nil {
 			return loader.LoadResult{}, buildErr
@@ -556,7 +568,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		return session.LoadAPI(projects, plan, configDirectory, false)
 	}
 	buildBinding := func(session *loader.Session) (loader.LoadResult, error) {
-		return buildBindingFor(session, projectRequest, targetPlan, false)
+		return buildBindingFor(session, projectRequest, targetPlan, req.Fix, false)
 	}
 
 	var resolvePluginCwd func() (string, error)
@@ -721,7 +733,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			subPlan.Files = programTargets
 			subReq := projectRequest
 			subReq.Targets = subPlan
-			reconciled, reconcileErr := buildBindingFor(localSession, subReq, subPlan, true)
+			reconciled, reconcileErr := buildBindingFor(localSession, subReq, subPlan, false, true)
 			if reconcileErr != nil {
 				return loader.LoadResult{}, nil, reconcileErr
 			}
@@ -748,7 +760,9 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	}
 	provider := &apiGenerationProvider{
 		initial: func(context.Context) (linter.Generation, error) {
-			defer programSession.InvalidateSourceSnapshots()
+			if !req.Fix {
+				defer programSession.InvalidateSourceSnapshots()
+			}
 			binding, err := buildBinding(programSession)
 			if err != nil {
 				return linter.Generation{}, err
@@ -789,9 +803,8 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 				configDirectory,
 				currentDirectory,
 			)
-			roundOverlayFS, _ := utils.NewOverlayVFS(frozenSourceFS, roundFiles).(*utils.OverlayVFS)
-			roundSession := loader.NewSession(roundOverlayFS)
-			defer roundSession.InvalidateSourceSnapshots()
+			roundOverlayFS := utils.NewTypedOverlayVFS(frozenSourceFS, roundFiles)
+			roundSession := programSession.WithOverlay(roundOverlayFS, roundOverlayFS)
 			roundBinding, rebuildErr := buildBinding(roundSession)
 			if rebuildErr != nil {
 				return linter.Generation{}, rebuildErr
@@ -868,6 +881,10 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		pipelineRequest = linter.NewLintRequest(provider, policy, dispatch)
 	}
 	pipelineResult, err := linter.RunPipeline(ctx, pipelineRequest)
+	if req.Fix {
+		programSession.ReleaseBuildCache()
+		programSession.InvalidateSourceSnapshots()
+	}
 	for _, pluginRecord := range pipelineResult.PluginOutcomes() {
 		reportEslintPluginDispatchOutcome(linter.EslintPluginDispatchOutcome{
 			Notices:       pluginRecord.Notices,

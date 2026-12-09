@@ -13,6 +13,7 @@ func runAutofixPipeline(
 	request PipelineRequest,
 	result PipelineResult,
 	initial observationExecution,
+	autofixCache *autofixNativeCache,
 ) (PipelineResult, error) {
 	state := newAutofixState()
 	initialObservation := initial.observation
@@ -76,6 +77,7 @@ func runAutofixPipeline(
 		if lastAllowedRound && !request.autofix.VerifyAfterLastRound {
 			return commitFinalChanges(ctx, request, result, state)
 		}
+		autofixCache.advanceRound(round.ChangedPaths)
 		policy := request.policy
 		planNextChanges := true
 		if lastAllowedRound {
@@ -91,6 +93,7 @@ func runAutofixPipeline(
 			current.observation.Index+1,
 			planNextChanges,
 			request.autofix.StopOnTargetSyntaxErrors,
+			autofixCache,
 		)
 		recordPluginDispatch(&result, next)
 		if observeErr != nil {

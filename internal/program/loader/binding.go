@@ -488,6 +488,11 @@ func (s *Session) LoadAPI(
 	if err := s.appendCompatibilityPrograms(&binding, unbound, currentDirectory, singleThreaded); err != nil {
 		return LoadResult{}, err
 	}
+	if s.reuseASTsEnabled() {
+		s.retainPrograms(binding.Programs)
+	} else {
+		s.retainCompilerPrograms(binding.compilerPrograms)
+	}
 	finalizeResult(&binding)
 	return binding, nil
 }
@@ -520,11 +525,12 @@ func (s *Session) appendRootPrograms(
 	currentDirectory string,
 	singleThreaded bool,
 ) error {
+	cacheASTs := s.reuseASTsEnabled()
 	for _, group := range groups {
 		sort.Slice(group, func(left, right int) bool {
 			return group[left].Path < group[right].Path
 		})
-		if err := s.appendSortedRootGroup(binding, group, nil, currentDirectory, singleThreaded, true); err != nil {
+		if err := s.appendSortedRootGroupWithCache(binding, group, nil, currentDirectory, singleThreaded, true, cacheASTs); err != nil {
 			return err
 		}
 	}
@@ -547,12 +553,34 @@ func (s *Session) appendSortedRootGroup(
 	singleThreaded bool,
 	cacheSnapshots bool,
 ) error {
+	return s.appendSortedRootGroupWithCache(
+		binding,
+		group,
+		knownRootPaths,
+		currentDirectory,
+		singleThreaded,
+		cacheSnapshots,
+		false,
+	)
+}
+
+func (s *Session) appendSortedRootGroupWithCache(
+	binding *LoadResult,
+	group []target.File,
+	knownRootPaths map[tspath.PathKey]string,
+	currentDirectory string,
+	singleThreaded bool,
+	cacheSnapshots bool,
+	cacheASTs bool,
+) error {
 	rootFileNames := make([]string, len(group))
 	for index, target := range group {
 		rootFileNames[index] = target.Path
 	}
 	host := s.context.newCompilerHost(currentDirectory)
-	if cacheSnapshots {
+	if cacheASTs {
+		host = s.context.newCompilerHostWithCache(currentDirectory)
+	} else if cacheSnapshots {
 		host = s.context.newTransientCompilerHost(currentDirectory)
 	}
 	rootProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
@@ -595,17 +623,26 @@ func (s *Session) LoadCLI(
 		}
 	} else {
 		groups := groupUnboundTargets(unbound, currentDirectory, cs)
-		// Project ASTs that were parsed while building broad tsconfigs but retained
-		// by no current compiler Program are evicted before root parsing. The root
-		// backend shares source snapshots, not bound compiler AST objects.
-		s.retainCompilerPrograms(binding.compilerPrograms)
+		if !s.reuseASTsEnabled() {
+			// Project ASTs that were parsed while building broad tsconfigs but retained
+			// by no current compiler Program are evicted before root parsing. The root
+			// backend shares source snapshots, not bound compiler AST objects.
+			s.retainCompilerPrograms(binding.compilerPrograms)
+		}
 		if err := s.appendRootPrograms(&binding, groups, currentDirectory, singleThreaded); err != nil {
 			return LoadResult{}, err
+		}
+		if s.reuseASTsEnabled() {
+			s.retainPrograms(binding.Programs)
 		}
 		finalizeResult(&binding)
 		return binding, nil
 	}
-	s.retainCompilerPrograms(binding.compilerPrograms)
+	if s.reuseASTsEnabled() {
+		s.retainPrograms(binding.Programs)
+	} else {
+		s.retainCompilerPrograms(binding.compilerPrograms)
+	}
 	finalizeResult(&binding)
 	return binding, nil
 }

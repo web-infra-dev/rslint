@@ -637,3 +637,57 @@ func attachmentFrameText(t *testing.T, attachments []ipc.Attachment) string {
 	data := *values[0].Bytes
 	return estree.SourceText(t, data)
 }
+
+func TestHandleLint_FixMultiProjectPreservesUntouchedDiagnosticsAndEncodedASTs(t *testing.T) {
+	dir := t.TempDir()
+	for rel, content := range map[string]string{
+		"pkg-a/tsconfig.json": `{"files":["a.ts","helper.ts"]}`,
+		"pkg-a/a.ts":          "import { helper } from './helper';\nexport let items: Array<string> = [helper];\n",
+		"pkg-a/helper.ts":     "export const helper = 'ok';\n",
+		"pkg-b/tsconfig.json": `{"files":["b.ts"]}`,
+		"pkg-b/b.ts":          "export const untouched: any = 1;\n",
+	} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	config := json.RawMessage(`[{
+		"files": ["pkg-a/**/*.ts", "pkg-b/**/*.ts"],
+		"languageOptions": { "parserOptions": { "project": ["./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"] } },
+		"plugins": ["@typescript-eslint"],
+		"rules": {
+			"prefer-const": "error",
+			"@typescript-eslint/array-type": "error",
+			"@typescript-eslint/no-explicit-any": "error"
+		}
+	}]`)
+
+	response, err := (&Handler{}).HandleLint(api.LintRequest{
+		Config:                    config,
+		ConfigDirectory:           dir,
+		WorkingDirectory:          dir,
+		Fix:                       true,
+		IncludeEncodedSourceFiles: true,
+	})
+	if err != nil {
+		t.Fatalf("HandleLint: %v", err)
+	}
+	wantFixed := "import { helper } from './helper';\nexport const items: string[] = [helper];\n"
+	if got := response.Output["pkg-a/a.ts"]; got != wantFixed {
+		t.Fatalf("pkg-a/a.ts fixed output = %q, want %q", got, wantFixed)
+	}
+	if len(response.Diagnostics) != 1 || response.Diagnostics[0].FilePath != "pkg-b/b.ts" ||
+		response.Diagnostics[0].RuleName != "@typescript-eslint/no-explicit-any" {
+		t.Fatalf("final diagnostics = %+v, want single pkg-b/b.ts no-explicit-any error", response.Diagnostics)
+	}
+	for _, rel := range []string{"pkg-a/a.ts", "pkg-a/helper.ts", "pkg-b/b.ts"} {
+		if len(response.EncodedSourceFiles[rel]) == 0 {
+			t.Fatalf("missing encoded AST for %s after multi-round fix", rel)
+		}
+	}
+}

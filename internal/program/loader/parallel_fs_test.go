@@ -281,9 +281,9 @@ func testParallelProgramFSPanicReleasesWaiterAndRetries(t *testing.T) {
 	if !loaded {
 		t.Fatal("owner flight is missing from the cache")
 	}
-	ownerFlight, ok := entry.(*realpathFlight)
+	ownerFlight, ok := entry.(*sync.WaitGroup)
 	if !ok {
-		t.Fatalf("owner cache entry = %T, want *realpathFlight", entry)
+		t.Fatalf("owner cache entry = %T, want *sync.WaitGroup", entry)
 	}
 
 	waiterResult := make(chan tspath.RootedPath, 1)
