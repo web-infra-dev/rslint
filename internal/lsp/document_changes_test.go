@@ -2,10 +2,14 @@ package lsp
 
 import (
 	"context"
+	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -179,6 +183,218 @@ func TestApplyDocumentChanges(t *testing.T) {
 			want:    "abc",
 			wantErr: true,
 		},
+		{
+			name:    "CRLF split at offset 2 followed by line 1 start edit",
+			content: "a\r\nb",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 2, 0, 2, "X"),
+				partialDocumentChange(0, 0, 1, 0, "Y"),
+			},
+			want: "YX\nb",
+		},
+		{
+			name:    "standalone CR merged with inserted LF shifts line 1 start",
+			content: "a\rb",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 0, 1, 0, "\nc"),
+				partialDocumentChange(0, 0, 1, 0, "Z"),
+			},
+			want: "Zcb",
+		},
+		{
+			name:    "clamped end at prevStart after tail insertion uses updated line length",
+			content: "ab",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 2, 0, 2, "cdef"),
+				partialDocumentChange(0, 1, 0, 5, "X"),
+			},
+			want: "aXf",
+		},
+		{
+			name:    "incomplete UTF-8 lead byte before prevStart completed by preceding edit",
+			content: "\xe0a",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 1, 0, 2, "\xa0\x80"),
+				partialDocumentChange(0, 0, 0, 1, "Z"),
+			},
+			want: "Z",
+		},
+		{
+			name:    "reversed range before later WholeDocument still fails transactionally",
+			content: "a\nb",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 0, 0, 0, "bad"),
+				wholeDocumentChange("ignored"),
+			},
+			want:    "a\nb",
+			wantErr: true,
+		},
+		{
+			name:    "missing change kind before later WholeDocument fails transactionally",
+			content: "a\nb",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				{},
+				wholeDocumentChange("ignored"),
+			},
+			want:    "a\nb",
+			wantErr: true,
+		},
+		{
+			name:    "reversed range in reverse-ordered batch rolls back to original",
+			content: "a\nb\nc\nd",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(3, 0, 3, 1, "D"),
+				partialDocumentChange(2, 0, 1, 0, "bad"),
+			},
+			want:    "a\nb\nc\nd",
+			wantErr: true,
+		},
+		{
+			name:    "single partial no-op and full-range replacement",
+			content: "hello\nworld",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 2, 1, 2, ""),
+			},
+			want: "hello\nworld",
+		},
+		{
+			name:    "single partial replacing entire content",
+			content: "hello\nworld",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 0, 99, 99, "replaced"),
+			},
+			want: "replaced",
+		},
+		{
+			name:    "single partial same out-of-bounds line different characters clamps to end",
+			content: "abc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(99, 1, 99, 5, "d"),
+			},
+			want: "abcd",
+		},
+		{
+			name:    "single partial same line reversed characters fails",
+			content: "abc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 2, 0, 1, "bad"),
+			},
+			want:    "abc",
+			wantErr: true,
+		},
+		{
+			name:    "single partial same line both overflowing characters succeeds",
+			content: "abc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 10, 0, 5, "d"),
+			},
+			want: "abcd",
+		},
+		{
+			name:    "single partial distinct out-of-bounds lines ascending clamps to end",
+			content: "abc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(10, 0, 20, 0, "d"),
+			},
+			want: "abcd",
+		},
+		{
+			name:    "single partial distinct out-of-bounds lines descending clamps to end",
+			content: "abc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(20, 0, 10, 0, "d"),
+			},
+			want: "abcd",
+		},
+		{
+			name:    "single partial reversed lines fails",
+			content: "a\nb",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 0, 0, 0, "bad"),
+			},
+			want:    "a\nb",
+			wantErr: true,
+		},
+		{
+			name:    "single partial out-of-bounds start line to valid end line fails",
+			content: "abc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(5, 0, 0, 1, "bad"),
+			},
+			want:    "abc",
+			wantErr: true,
+		},
+		{
+			name:    "multi-edit batch deleting entire buffer returns empty string",
+			content: "abc\ndef",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 0, 0, 4, ""),
+				partialDocumentChange(0, 0, 0, 3, ""),
+			},
+			want: "",
+		},
+		{
+			name:    "mixed forward partials then WholeDocument then multiple partials reuses buffer",
+			content: "abcdef",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 0, 0, 1, "A"),
+				partialDocumentChange(0, 1, 0, 2, "B"),
+				wholeDocumentChange("xy"),
+				partialDocumentChange(0, 0, 0, 1, "X"),
+				partialDocumentChange(0, 1, 0, 2, "Y"),
+			},
+			want: "XY",
+		},
+		{
+			name:    "reverse-ordered prefix followed by forward partial transitions multi-span prefix cleanly",
+			content: "a\nb\nc\n",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(2, 0, 2, 1, "C"),
+				partialDocumentChange(1, 0, 1, 1, "B"),
+				partialDocumentChange(2, 0, 2, 1, "c2"),
+			},
+			want: "a\nB\nc2\n",
+		},
+		{
+			name:    "missing change kind after valid first partial fails transactionally",
+			content: "a\nb",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 0, 1, 1, "B"),
+				{},
+			},
+			want:    "a\nb",
+			wantErr: true,
+		},
+		{
+			name:    "missing change kind in incremental phase fails transactionally",
+			content: "a\nb",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 0, 0, 1, "A"),
+				partialDocumentChange(1, 0, 1, 1, "B"),
+				{},
+			},
+			want:    "a\nb",
+			wantErr: true,
+		},
+		{
+			name:    "leading WholeDocuments only",
+			content: "old",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				wholeDocumentChange("mid"),
+				wholeDocumentChange("final"),
+			},
+			want: "final",
+		},
+		{
+			name:    "reverse-ordered prefix followed by trailing WholeDocument",
+			content: "a\nb\nc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(2, 0, 2, 1, "C"),
+				partialDocumentChange(1, 0, 1, 1, "B"),
+				wholeDocumentChange("reset"),
+			},
+			want: "reset",
+		},
 	}
 
 	for _, tt := range tests {
@@ -191,7 +407,376 @@ func TestApplyDocumentChanges(t *testing.T) {
 			if got != tt.want {
 				t.Fatalf("applyDocumentChanges() = %q, want %q", got, tt.want)
 			}
+
+			refGot, refErr := applyDocumentChangesReference(tt.content, tt.changes)
+			if (err != nil) != (refErr != nil) {
+				t.Fatalf("error parity mismatch: got %v, ref %v", err, refErr)
+			}
+			if err != nil && err.Error() != refErr.Error() {
+				t.Fatalf("error message mismatch: got %q, ref %q", err.Error(), refErr.Error())
+			}
+			if got != refGot {
+				t.Fatalf("output parity mismatch: got %q, ref %q", got, refGot)
+			}
 		})
+	}
+}
+
+func applyDocumentChangesReference(
+	content string,
+	changes []lsproto.TextDocumentContentChangePartialOrWholeDocument,
+) (string, error) {
+	original := content
+	for i, change := range changes {
+		if (change.Partial == nil) == (change.WholeDocument == nil) {
+			return original, fmt.Errorf("content change %d must contain exactly one change kind", i)
+		}
+
+		if whole := change.WholeDocument; whole != nil {
+			content = whole.Text
+			continue
+		}
+
+		partial := change.Partial
+		lineStarts := computeLSPLineStartsReference(content)
+		start := lspUTF16PositionToOffsetReference(content, lineStarts, partial.Range.Start)
+		end := lspUTF16PositionToOffsetReference(content, lineStarts, partial.Range.End)
+		if start > end {
+			return original, fmt.Errorf("content change %d has reversed range", i)
+		}
+
+		var updated strings.Builder
+		updated.Grow(len(content) - (end - start) + len(partial.Text))
+		updated.WriteString(content[:start])
+		updated.WriteString(partial.Text)
+		updated.WriteString(content[end:])
+		content = updated.String()
+	}
+
+	return content, nil
+}
+
+func lspUTF16PositionToOffsetReference(content string, lineStarts []int, position lsproto.Position) int {
+	line := uint64(position.Line)
+	if line >= uint64(len(lineStarts)) {
+		return len(content)
+	}
+
+	lineIndex := int(line)
+	lineStart := lineStarts[lineIndex]
+	lineEnd := len(content)
+	if line+1 < uint64(len(lineStarts)) {
+		lineEnd = lineStarts[lineIndex+1]
+	}
+
+	offset := lineStart
+	character := uint64(position.Character)
+	var utf16Offset uint64
+	for offset < lineEnd {
+		r, size := utf8.DecodeRuneInString(content[offset:lineEnd])
+		units := uint64(utf16.RuneLen(r))
+		if utf16Offset+units > character {
+			break
+		}
+		utf16Offset += units
+		offset += size
+	}
+	return offset
+}
+
+func computeLSPLineStartsReference(content string) []int {
+	lineStarts := make([]int, 1, strings.Count(content, "\n")+1)
+	for offset := 0; offset < len(content); {
+		switch content[offset] {
+		case '\r':
+			offset++
+			if offset < len(content) && content[offset] == '\n' {
+				offset++
+			}
+			lineStarts = append(lineStarts, offset)
+		case '\n':
+			offset++
+			lineStarts = append(lineStarts, offset)
+		default:
+			offset++
+		}
+	}
+	return lineStarts
+}
+
+func randomLSPFragment(rng *rand.Rand, allowInvalidUTF8 bool, maxTokens int) string {
+	tokens := []string{
+		"", "a", "bc", "XYZ", " ", "\t",
+		"\n", "\r", "\r\n", "\r\r\n", "\n\r",
+		"\u2028", "\u2029",
+		"甲", "乙丙", "😀", "🧪🚀", "a😀\r\nb",
+	}
+	invalidTokens := []string{
+		"\x80", "\xc0", "\xe0", "\xe0\xa0", "\xa0\x80", "\xf0\x9f", "\xff",
+	}
+	count := rng.IntN(maxTokens + 1)
+	var b strings.Builder
+	for range count {
+		if allowInvalidUTF8 && rng.IntN(5) == 0 {
+			b.WriteString(invalidTokens[rng.IntN(len(invalidTokens))])
+		} else {
+			b.WriteString(tokens[rng.IntN(len(tokens))])
+		}
+	}
+	return b.String()
+}
+
+func byteOffsetToExactLSPPosition(content string, lineStarts []int, targetOffset int) (lsproto.Position, bool) {
+	if targetOffset < 0 || targetOffset > len(content) {
+		return lsproto.Position{}, false
+	}
+	lineIdx, found := slices.BinarySearch(lineStarts, targetOffset)
+	if !found {
+		lineIdx--
+	}
+	// If targetOffset == len(content) and lineStarts ends with len(content), BinarySearch finds it.
+	lineStart := lineStarts[lineIdx]
+	var utf16Col uint32
+	off := lineStart
+	for off < targetOffset {
+		r, size := utf8.DecodeRuneInString(content[off:targetOffset])
+		if off+size > targetOffset {
+			return lsproto.Position{}, false
+		}
+		utf16Col += uint32(utf16.RuneLen(r))
+		off += size
+	}
+	pos := lsproto.Position{Line: uint32(lineIdx), Character: utf16Col}
+	if lspUTF16PositionToOffsetReference(content, lineStarts, pos) != targetOffset {
+		return lsproto.Position{}, false
+	}
+	return pos, true
+}
+
+func TestApplyDocumentChangesDifferentialRandomized(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(0x20261209, 0x52534c494e54))
+	const totalSequences = 3000
+
+	for seq := range totalSequences {
+		regime := seq % 5
+		allowInvalid := regime == 3 || (regime == 4 && rng.IntN(3) == 0)
+		initial := randomLSPFragment(rng, allowInvalid, 40)
+
+		var changes []lsproto.TextDocumentContentChangePartialOrWholeDocument
+
+		switch regime {
+		case 0:
+			// Reverse-sorted non-overlapping partial edits (up to 70 edits so
+			// stackSpans -> heapSpans promotion is exercised).
+			lineStarts := computeLSPLineStartsReference(initial)
+			var validOffsets []int
+			for off := 0; off <= len(initial); off++ {
+				if _, ok := byteOffsetToExactLSPPosition(initial, lineStarts, off); ok {
+					validOffsets = append(validOffsets, off)
+				}
+			}
+			k := 1 + rng.IntN(70)
+			cursor := len(validOffsets) - 1
+			for range k {
+				if cursor < 0 {
+					break
+				}
+				endIdx := rng.IntN(cursor + 1)
+				startIdx := rng.IntN(endIdx + 1)
+				sPos, _ := byteOffsetToExactLSPPosition(initial, lineStarts, validOffsets[startIdx])
+				ePos, _ := byteOffsetToExactLSPPosition(initial, lineStarts, validOffsets[endIdx])
+				rep := randomLSPFragment(rng, false, 8)
+				changes = append(changes, partialDocumentChange(sPos.Line, sPos.Character, ePos.Line, ePos.Character, rep))
+				// Allow adjacent edits (end_next == start_prev) half the time.
+				if rng.IntN(2) == 0 {
+					cursor = startIdx
+				} else {
+					cursor = startIdx - 1
+				}
+			}
+
+		case 1:
+			// Forward-ordered sequential edits evaluated against evolving document.
+			sim := initial
+			k := 1 + rng.IntN(50)
+			prevLine := uint32(0)
+			for range k {
+				ls := computeLSPLineStartsReference(sim)
+				totalLines := uint32(len(ls))
+				sLine := prevLine
+				if sLine < totalLines {
+					sLine += uint32(rng.IntN(int(totalLines - sLine)))
+				}
+				eLine := sLine + uint32(rng.IntN(3))
+				sChar := uint32(rng.IntN(10))
+				eChar := sChar + uint32(rng.IntN(6))
+				if eLine > sLine {
+					eChar = uint32(rng.IntN(10))
+				}
+				rep := randomLSPFragment(rng, false, 10)
+				ch := partialDocumentChange(sLine, sChar, eLine, eChar, rep)
+				nextSim, err := applyDocumentChangesReference(sim, []lsproto.TextDocumentContentChangePartialOrWholeDocument{ch})
+				if err == nil {
+					changes = append(changes, ch)
+					sim = nextSim
+					prevLine = sLine
+				}
+			}
+
+		case 2:
+			// Arbitrary overlapping, boundary-clamping, CRLF-splitting, and large
+			// multi-newline insertions (overflowing stackWin [16]int).
+			k := 1 + rng.IntN(55)
+			for range k {
+				maxLine := uint32(12)
+				if rng.IntN(8) == 0 {
+					maxLine = 50
+				}
+				sLine := uint32(rng.IntN(int(maxLine)))
+				eLine := sLine
+				if rng.IntN(3) == 0 {
+					eLine = sLine + uint32(rng.IntN(4))
+				}
+				sChar := uint32(rng.IntN(12))
+				eChar := sChar + uint32(rng.IntN(8))
+				if eLine > sLine {
+					eChar = uint32(rng.IntN(12))
+				}
+				maxTok := 8
+				if rng.IntN(10) == 0 {
+					maxTok = 45 // Exercise >16 newlines in a single edit window.
+				}
+				rep := randomLSPFragment(rng, false, maxTok)
+				changes = append(changes, partialDocumentChange(sLine, sChar, eLine, eChar, rep))
+			}
+
+		case 3:
+			// Invalid UTF-8 + emojis + CRLF boundary soup.
+			k := 1 + rng.IntN(40)
+			for range k {
+				sLine := uint32(rng.IntN(10))
+				eLine := sLine + uint32(rng.IntN(3))
+				sChar := uint32(rng.IntN(10))
+				eChar := sChar + uint32(rng.IntN(6))
+				if eLine > sLine {
+					eChar = uint32(rng.IntN(10))
+				}
+				rep := randomLSPFragment(rng, true, 8)
+				changes = append(changes, partialDocumentChange(sLine, sChar, eLine, eChar, rep))
+			}
+
+		case 4:
+			// Mixed WholeDocument + Partial + injected malformed/reversed entries.
+			k := rng.IntN(35)
+			for range k {
+				roll := rng.IntN(20)
+				switch {
+				case roll < 3:
+					changes = append(changes, wholeDocumentChange(randomLSPFragment(rng, allowInvalid, 25)))
+				case roll == 3:
+					// Potentially reversed range.
+					changes = append(changes, partialDocumentChange(
+						uint32(1+rng.IntN(8)), uint32(rng.IntN(8)),
+						uint32(rng.IntN(4)), uint32(rng.IntN(4)),
+						randomLSPFragment(rng, allowInvalid, 4),
+					))
+				case roll == 4 && rng.IntN(4) == 0:
+					// Missing kind.
+					changes = append(changes, lsproto.TextDocumentContentChangePartialOrWholeDocument{})
+				case roll == 5 && rng.IntN(4) == 0:
+					// Ambiguous kind.
+					changes = append(changes, lsproto.TextDocumentContentChangePartialOrWholeDocument{
+						Partial:       partialDocumentChange(0, 0, 0, 0, "x").Partial,
+						WholeDocument: wholeDocumentChange("y").WholeDocument,
+					})
+				default:
+					sLine := uint32(rng.IntN(8))
+					eLine := sLine + uint32(rng.IntN(3))
+					sChar := uint32(rng.IntN(8))
+					eChar := sChar + uint32(rng.IntN(6))
+					if eLine > sLine {
+						eChar = uint32(rng.IntN(8))
+					}
+					changes = append(changes, partialDocumentChange(
+						sLine, sChar, eLine, eChar,
+						randomLSPFragment(rng, allowInvalid, 8),
+					))
+				}
+			}
+		}
+
+		want, wantErr := applyDocumentChangesReference(initial, changes)
+		got, gotErr := applyDocumentChanges(initial, changes)
+
+		if (gotErr != nil) != (wantErr != nil) {
+			t.Fatalf("seq %d (regime %d): error mismatch: gotErr=%v, wantErr=%v", seq, regime, gotErr, wantErr)
+		}
+		if gotErr != nil {
+			if gotErr.Error() != wantErr.Error() {
+				t.Fatalf("seq %d (regime %d): error string mismatch: got %q, want %q", seq, regime, gotErr.Error(), wantErr.Error())
+			}
+			if got != initial {
+				t.Fatalf("seq %d (regime %d): failed batch did not roll back to original", seq, regime)
+			}
+		}
+		if got != want {
+			t.Fatalf("seq %d (regime %d): content mismatch:\ngot:  %q\nwant: %q", seq, regime, got, want)
+		}
+	}
+}
+
+func TestUpdateLSPLineStartsIncrementalDifferential(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(0x99887766, 0x11223344))
+	const sequences = 2000
+
+	for seq := range sequences {
+		initial := randomLSPFragment(rng, true, 30)
+		buf := []byte(initial)
+		lineStarts := computeLSPLineStarts(initial)
+		if wantLS := computeLSPLineStartsReference(initial); !slices.Equal(lineStarts, wantLS) {
+			t.Fatalf("seq %d initial lineStarts = %v, want %v", seq, lineStarts, wantLS)
+		}
+
+		for step := range 15 {
+			sPos := lsproto.Position{
+				Line:      uint32(rng.IntN(len(lineStarts) + 3)),
+				Character: uint32(rng.IntN(12)),
+			}
+			ePos := lsproto.Position{
+				Line:      sPos.Line + uint32(rng.IntN(4)),
+				Character: uint32(rng.IntN(12)),
+			}
+			if rng.IntN(3) == 0 {
+				ePos.Line = sPos.Line
+				ePos.Character = sPos.Character + uint32(rng.IntN(6))
+			}
+
+			start := lspUTF16PositionToOffsetBytes(buf, lineStarts, sPos)
+			end := lspUTF16PositionToOffsetBytes(buf, lineStarts, ePos)
+			if start > end {
+				continue
+			}
+
+			maxTok := 8
+			if rng.IntN(12) == 0 {
+				maxTok = 40
+			}
+			rep := randomLSPFragment(rng, true, maxTok)
+			buf = replaceBytes(buf, start, end, rep)
+			lineStarts = updateLSPLineStarts(buf, lineStarts, sPos.Line, start, ePos.Line, end, len(rep))
+
+			wantLS := computeLSPLineStartsReference(string(buf))
+			if !slices.Equal(lineStarts, wantLS) {
+				t.Fatalf(
+					"seq %d step %d: incremental lineStarts = %v, want %v (buf=%q, start=%d, end=%d, rep=%q)",
+					seq, step, lineStarts, wantLS, string(buf), start, end, rep,
+				)
+			}
+		}
 	}
 }
 
@@ -225,26 +810,42 @@ func FuzzApplyDocumentChanges(f *testing.F) {
 		endLine uint32,
 		endCharacter uint32,
 	) {
-		if !utf8.ValidString(content) || !utf8.ValidString(replacement) {
-			t.Skip()
-		}
-
-		updated, err := applyDocumentChanges(content, []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+		changes := []lsproto.TextDocumentContentChangePartialOrWholeDocument{
 			partialDocumentChange(startLine, startCharacter, endLine, endCharacter, replacement),
-		})
+		}
+		want, wantErr := applyDocumentChangesReference(content, changes)
+		updated, err := applyDocumentChanges(content, changes)
+		if (err != nil) != (wantErr != nil) {
+			t.Fatalf("error mismatch: got %v, want %v", err, wantErr)
+		}
 		if err != nil {
 			if updated != content {
 				t.Fatalf("failed change returned partial content %q, want original %q", updated, content)
 			}
 			return
 		}
-		if !utf8.ValidString(updated) {
+		if updated != want {
+			t.Fatalf("updated = %q, want %q", updated, want)
+		}
+		if utf8.ValidString(content) && utf8.ValidString(replacement) && !utf8.ValidString(updated) {
 			t.Fatalf("valid inputs produced invalid UTF-8: %q", updated)
 		}
 	})
 }
 
 var benchmarkDocumentContent string
+
+func buildBenchmark150KBDocument() (string, int) {
+	const lineTemplate = "export const value_%04d = computeItem(%d, 'alpha');\n"
+	var b strings.Builder
+	b.Grow(160 << 10)
+	lines := 0
+	for b.Len() < 150*1024 {
+		fmt.Fprintf(&b, lineTemplate, lines, lines*7)
+		lines++
+	}
+	return b.String(), lines
+}
 
 func BenchmarkApplyDocumentChanges(b *testing.B) {
 	for _, tt := range []struct {
@@ -270,6 +871,71 @@ func BenchmarkApplyDocumentChanges(b *testing.B) {
 				benchmarkDocumentContent = updated
 			}
 		})
+	}
+}
+
+func BenchmarkApplyDocumentChanges_SingleKeystroke(b *testing.B) {
+	content, _ := buildBenchmark150KBDocument()
+	change := []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+		partialDocumentChange(50, 18, 50, 18, "x"),
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(content)))
+	b.ResetTimer()
+	for range b.N {
+		updated, err := applyDocumentChanges(content, change)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkDocumentContent = updated
+	}
+}
+
+func BenchmarkApplyDocumentChanges_ReverseBatch300(b *testing.B) {
+	content, totalLines := buildBenchmark150KBDocument()
+	const editCount = 300
+	step := totalLines / editCount
+	changes := make([]lsproto.TextDocumentContentChangePartialOrWholeDocument, 0, editCount)
+	for i := editCount - 1; i >= 0; i-- {
+		line := uint32(i * step)
+		changes = append(changes, partialDocumentChange(line, 7, line, 12, "let"))
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(content)))
+	b.ResetTimer()
+	for range b.N {
+		updated, err := applyDocumentChanges(content, changes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkDocumentContent = updated
+	}
+}
+
+func BenchmarkApplyDocumentChanges_ForwardOverlappingBatch300(b *testing.B) {
+	content, totalLines := buildBenchmark150KBDocument()
+	const editCount = 300
+	step := totalLines / editCount
+	changes := make([]lsproto.TextDocumentContentChangePartialOrWholeDocument, 0, editCount)
+	for i := range editCount {
+		line := uint32(i * step)
+		if i%3 == 1 && i > 0 {
+			// Overlap / re-edit the line just modified by the preceding edit.
+			prevLine := uint32((i - 1) * step)
+			changes = append(changes, partialDocumentChange(prevLine, 7, prevLine, 10, "const /*updated*/"))
+		} else {
+			changes = append(changes, partialDocumentChange(line, 7, line, 12, "let"))
+		}
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(content)))
+	b.ResetTimer()
+	for range b.N {
+		updated, err := applyDocumentChanges(content, changes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkDocumentContent = updated
 	}
 }
 
