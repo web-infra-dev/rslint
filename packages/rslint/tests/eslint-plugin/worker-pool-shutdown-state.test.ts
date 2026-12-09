@@ -1,8 +1,27 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { describe, expect, test } from 'rstack/test';
 
-import { WorkerPool } from '../../src/eslint-plugin/worker-pool.js';
+import {
+  WorkerPool,
+  setWorkerEntryForTests,
+  type LintTask,
+} from '../../src/eslint-plugin/worker-pool.js';
+import {
+  HOST_MAX_CONTEXTS,
+  SLOT_MAX_CONTEXTS,
+} from '../../src/eslint-plugin/worker-context.js';
+import { cleanupTempDir } from '../cleanup-temp-dir.js';
+
+setWorkerEntryForTests(
+  fileURLToPath(
+    new URL('../../dist/eslint-plugin/lint-worker.js', import.meta.url),
+  ),
+);
 
 class FakePipe {
   constructor(
@@ -762,5 +781,609 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     const withoutPrewarmAttempts = await runSequence(false);
     expect(withoutPrewarmAttempts).toBe(1);
     expect(withPrewarmAttempts).toBe(withoutPrewarmAttempts);
+  });
+});
+
+function makeEmptyProgramFrame(source = 'const x = null;\n'): Uint8Array {
+  const srcBytes = Buffer.from(source, 'utf8');
+  const count = 1;
+  const valueCount = 3;
+  const listWords = 1;
+  const types = 40;
+  const starts = 44;
+  const ends = 48;
+  const valueStarts = 52;
+  const values = 56;
+  const lists = 68;
+  const sourceOffset = 72;
+
+  const raw = new Uint8Array(sourceOffset + srcBytes.length);
+  const view = new DataView(raw.buffer);
+  view.setUint32(4, 1, true);
+  view.setUint32(8, count, true);
+  view.setUint32(12, valueCount, true);
+  view.setUint32(16, listWords, true);
+  view.setUint16(types, 0, true);
+  view.setUint32(starts, 0, true);
+  view.setUint32(ends, source.length, true);
+  view.setUint32(valueStarts, 0, true);
+  view.setUint32(values, (2 << 29) | 0, true);
+  view.setUint32(values + 4, 7 << 29, true);
+  view.setUint32(values + 8, 7 << 29, true);
+  view.setUint32(lists, 0, true);
+  raw.set(srcBytes, sourceOffset);
+  return raw;
+}
+
+describe('WorkerPool config-context interning protocol and resilience', () => {
+  test('sends registerContext once per worker slot, separates distinct configs under same/different configKey, and resets on respawn', async () => {
+    const worker0 = new FakeWorker([]);
+    const worker1 = new FakeWorker([]);
+    const respawnedWorker0 = new FakeWorker([]);
+    const { pool, state, slots } = makePool(worker0, worker1);
+    const internals = pool as any;
+
+    const wireAutoReply = (w: FakeWorker) => {
+      w.onPostMessage = () => {
+        const last = w.posted.at(-1) as
+          | {
+              kind?: string;
+              taskId?: number;
+              request?: { filePath: string };
+            }
+          | undefined;
+        if (!last) return;
+        if (last.kind === 'shutdown') {
+          w.emit('exit', 0);
+          return;
+        }
+        if (last.kind === 'task' && last.taskId !== undefined) {
+          const taskId = last.taskId;
+          const filePath = last.request?.filePath ?? '';
+          setImmediate(() => {
+            w.emit('message', {
+              kind: 'result',
+              taskId,
+              result: {
+                filePath,
+                diagnostics: [],
+                fixes: [],
+                suggestionsCount: 0,
+                cancelled: false,
+              },
+            });
+          });
+        }
+      };
+    };
+
+    wireAutoReply(worker0);
+    wireAutoReply(worker1);
+    wireAutoReply(respawnedWorker0);
+    internals.attachOngoingHandlers(slots[0]);
+    internals.attachOngoingHandlers(slots[1]);
+
+    const sharedRules = {
+      'plug/a': { options: [{ check: true }] },
+    };
+    const sharedLangOpts = {
+      ecmaVersion: 2024 as const,
+      sourceType: 'module' as const,
+      globals: { window: 'readonly' as const },
+    };
+    const sharedSettings = { react: { version: '19.0' } };
+    const frame = new Uint8Array([1]);
+
+    // Batch 1: 6 files sharing the same config context across 2 workers.
+    await pool.lintBatch(
+      Array.from({ length: 6 }, (_, i) => ({
+        filePath: `f${i}.ts`,
+        cwd: '/repo',
+        frame,
+        configKey: '/repo',
+        rules: sharedRules,
+        languageOptions: sharedLangOpts,
+        settings: sharedSettings,
+        collectFixes: false,
+        suggestionsMode: 'off' as const,
+      })),
+    );
+
+    const w0Tasks = worker0.posted.filter(
+      (m: any) => m.kind === 'task',
+    ) as any[];
+    const w1Tasks = worker1.posted.filter(
+      (m: any) => m.kind === 'task',
+    ) as any[];
+    expect(w0Tasks.length).toBeGreaterThan(1);
+    expect(w1Tasks.length).toBeGreaterThan(1);
+
+    // First task on each slot carries inline registerContext; subsequent tasks omit it
+    // and strip heavy config fields from `request`.
+    expect(w0Tasks[0].registerContext).toBeDefined();
+    expect(w0Tasks[0].contextId).toBe(1);
+    expect(w1Tasks[0].registerContext).toBeDefined();
+    expect(w1Tasks[0].contextId).toBe(1);
+    for (const subsequent of [...w0Tasks.slice(1), ...w1Tasks.slice(1)]) {
+      expect(subsequent.contextId).toBe(1);
+      expect(subsequent.registerContext).toBeUndefined();
+      expect('rules' in subsequent.request).toBe(false);
+      expect('languageOptions' in subsequent.request).toBe(false);
+      expect('settings' in subsequent.request).toBe(false);
+    }
+
+    // Batch 2: freshly allocated objects with identical structural values reuse contextId 1
+    // (zero registerContext sent!), while distinct rules/languageOptions/settings under the
+    // SAME configKey OR different configKey get distinct contextIds.
+    const prevW0Len = worker0.posted.length;
+    const prevW1Len = worker1.posted.length;
+    await pool.lintBatch([
+      {
+        filePath: 'same-struct.ts',
+        cwd: '/repo',
+        frame,
+        configKey: '/repo',
+        rules: { 'plug/a': { options: [{ check: true }] } },
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: { window: 'readonly' },
+        },
+        settings: { react: { version: '19.0' } },
+        collectFixes: true,
+        suggestionsMode: 'eager',
+      },
+      {
+        filePath: 'same-cfg-diff-rules.ts',
+        cwd: '/repo',
+        frame,
+        configKey: '/repo',
+        rules: { 'plug/a': { options: [{ check: false }] } },
+        languageOptions: sharedLangOpts,
+        settings: sharedSettings,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      {
+        filePath: 'same-cfg-diff-globals.ts',
+        cwd: '/repo',
+        frame,
+        configKey: '/repo',
+        rules: sharedRules,
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: { window: 'writable' },
+        },
+        settings: sharedSettings,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      {
+        filePath: 'diff-cfg.ts',
+        cwd: '/repo/sub',
+        frame,
+        configKey: '/repo/sub',
+        rules: sharedRules,
+        languageOptions: sharedLangOpts,
+        settings: sharedSettings,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+    ]);
+
+    const newMessages = [
+      ...worker0.posted.slice(prevW0Len),
+      ...worker1.posted.slice(prevW1Len),
+    ] as any[];
+    const sameStructMsg = newMessages.find(
+      (m) => m.request.filePath === 'same-struct.ts',
+    );
+    const diffRulesMsg = newMessages.find(
+      (m) => m.request.filePath === 'same-cfg-diff-rules.ts',
+    );
+    const diffGlobalsMsg = newMessages.find(
+      (m) => m.request.filePath === 'same-cfg-diff-globals.ts',
+    );
+    const diffCfgMsg = newMessages.find(
+      (m) => m.request.filePath === 'diff-cfg.ts',
+    );
+
+    expect(sameStructMsg.contextId).toBe(1);
+    expect(sameStructMsg.registerContext).toBeUndefined();
+    expect(
+      new Set([
+        sameStructMsg.contextId,
+        diffRulesMsg.contextId,
+        diffGlobalsMsg.contextId,
+        diffCfgMsg.contextId,
+      ]).size,
+    ).toBe(4);
+
+    // Crash worker 0 -> replacement slot resets knownContexts and re-sends registerContext for contextId 1!
+    const replacementSlot = makeSlot(respawnedWorker0, 0);
+    internals.attachOngoingHandlers(replacementSlot);
+    internals.spawnWorker = async () => replacementSlot;
+    worker0.emit('exit', 1);
+    await Promise.all([...internals.respawns]);
+    expect(state.workers[0]).toBe(replacementSlot);
+
+    await pool.lintBatch([
+      {
+        filePath: 'after-respawn-a.ts',
+        cwd: '/repo',
+        frame,
+        configKey: '/repo',
+        rules: sharedRules,
+        languageOptions: sharedLangOpts,
+        settings: sharedSettings,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      {
+        filePath: 'after-respawn-b.ts',
+        cwd: '/repo',
+        frame,
+        configKey: '/repo',
+        rules: sharedRules,
+        languageOptions: sharedLangOpts,
+        settings: sharedSettings,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+    ]);
+    expect(respawnedWorker0.posted.length).toBeGreaterThanOrEqual(1);
+    const respawnedFirst = respawnedWorker0.posted[0] as any;
+    expect(respawnedFirst.contextId).toBe(1);
+    expect(respawnedFirst.registerContext).toBeDefined();
+
+    // Bounded LRU eviction: pushing > HOST_MAX_CONTEXTS distinct contexts caps host and slot maps.
+    for (let c = 0; c < HOST_MAX_CONTEXTS + 20; c++) {
+      await pool.lintBatch([
+        {
+          filePath: `lru-${c}.ts`,
+          frame,
+          configKey: '/repo',
+          rules: { 'plug/a': { options: [{ idx: c }] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+    }
+    expect(internals.hostContexts.size).toBeLessThanOrEqual(HOST_MAX_CONTEXTS);
+    for (const s of state.workers) {
+      expect((s as any).knownContexts?.size ?? 0).toBeLessThanOrEqual(
+        SLOT_MAX_CONTEXTS,
+      );
+    }
+
+    await pool.shutdown();
+    expect(internals.hostContexts.size).toBe(0);
+  });
+
+  test('objects with Symbol keys or Symbol values fall back to direct postMessage instead of colliding with interned empty objects', async () => {
+    const worker = new FakeWorker([]);
+    const { pool, slots } = makePool(worker);
+    const internals = pool as any;
+    worker.onPostMessage = () => {
+      const last = worker.posted.at(-1) as
+        | { kind?: string; taskId?: number; request?: { filePath: string } }
+        | undefined;
+      if (!last) return;
+      if (last.kind === 'shutdown') {
+        worker.emit('exit', 0);
+        return;
+      }
+      if (last.kind === 'task' && last.taskId !== undefined) {
+        const taskId = last.taskId;
+        const filePath = last.request?.filePath ?? '';
+        setImmediate(() => {
+          worker.emit('message', {
+            kind: 'result',
+            taskId,
+            result: {
+              filePath,
+              diagnostics: [],
+              fixes: [],
+              suggestionsCount: 0,
+              cancelled: false,
+            },
+          });
+        });
+      }
+    };
+    internals.attachOngoingHandlers(slots[0]);
+
+    const frame = new Uint8Array([1]);
+    // 1. Prime worker slot with interned `settings: {}` -> contextId = 1.
+    await pool.lintBatch([
+      {
+        filePath: 'primed.ts',
+        frame,
+        configKey: '/repo',
+        rules: { 'plug/a': { options: [] } },
+        settings: {},
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+    ]);
+    expect((worker.posted[0] as any).contextId).toBe(1);
+    expect((slots[0] as any).knownContexts?.has(1)).toBe(true);
+
+    // 2. Subsequent tasks carrying Symbol keys on plain objects, Arrays, RegExps,
+    //    the task itself, or Symbol property values MUST NOT collide with contextId = 1
+    //    and MUST fall back to direct un-interned postMessage (`contextId === undefined`).
+    const symKeyedSettings: Record<PropertyKey, unknown> = {
+      [Symbol('tag')]: () => {},
+    };
+    const symValuedSettings: Record<string, unknown> = {
+      a: Symbol('bad'),
+    };
+    const symKeyedArray = Object.assign([] as unknown[], {
+      [Symbol('arr')]: () => {},
+    });
+    const symKeyedRegex = Object.assign(/foo/, {
+      [Symbol('re')]: () => {},
+    });
+    const symKeyedTask = Object.assign(
+      {
+        filePath: 'sym-task.ts',
+        frame,
+        configKey: '/repo',
+        rules: { 'plug/a': { options: [] } },
+        settings: {},
+        collectFixes: false,
+        suggestionsMode: 'off' as const,
+      },
+      { [Symbol('taskTag')]: () => {} },
+    );
+
+    await pool.lintBatch([
+      {
+        filePath: 'sym-key-obj.ts',
+        frame,
+        configKey: '/repo',
+        rules: { 'plug/a': { options: [] } },
+        settings: symKeyedSettings as Record<string, unknown>,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      {
+        filePath: 'sym-val.ts',
+        frame,
+        configKey: '/repo',
+        rules: { 'plug/a': { options: [] } },
+        settings: symValuedSettings,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      {
+        filePath: 'sym-key-arr.ts',
+        frame,
+        configKey: '/repo',
+        rules: { 'plug/a': { options: symKeyedArray } },
+        settings: {},
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      {
+        filePath: 'sym-key-re.ts',
+        frame,
+        configKey: '/repo',
+        rules: { 'plug/a': { options: [] } },
+        settings: { pattern: symKeyedRegex },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      symKeyedTask,
+    ]);
+
+    const fallbackMsgs = worker.posted.slice(1) as any[];
+    expect(fallbackMsgs).toHaveLength(5);
+    for (const msg of fallbackMsgs) {
+      expect(msg.contextId).toBeUndefined();
+      expect(msg.registerContext).toBeUndefined();
+      expect('rules' in msg.request).toBe(true);
+      expect('settings' in msg.request).toBe(true);
+    }
+
+    await pool.shutdown();
+  });
+
+  test('end-to-end real worker_threads: context interning, frozen options/settings, multi-config, DataCloneError parity, and crash respawn', async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-worker-intern-'),
+    );
+    const pluginPath = path.join(tmpDir, 'plugin.mjs');
+    const configPath = path.join(tmpDir, 'rslint.config.mjs');
+    try {
+      fs.writeFileSync(
+        pluginPath,
+        `export default {
+  meta: { name: 'intern', version: '1.0.0' },
+  rules: {
+    probe: {
+      meta: {
+        defaultOptions: [{ tag: 'default', list: ['base'] }],
+        schema: [{
+          type: 'object',
+          properties: {
+            tag: { type: 'string', default: 'default' },
+            list: { type: 'array', default: ['base'] },
+            crash: { type: 'boolean', default: false },
+          },
+        }],
+      },
+      create(ctx) {
+        const opt = ctx.options[0];
+        if (opt.crash) {
+          process.exit(2);
+        }
+        const frozenCheck =
+          Object.isFrozen(ctx.options) &&
+          Object.isFrozen(opt) &&
+          Object.isFrozen(opt.list) &&
+          Object.isFrozen(ctx.settings) &&
+          Object.isFrozen(ctx.languageOptions);
+        // Attempt sloppy/Reflect mutations — must never leak to subsequent files!
+        Reflect.set(opt, 'tag', 'MUTATED');
+        Reflect.set(ctx.settings, 'env', 'MUTATED');
+        return {
+          Program(node) {
+            const gs = ctx.sourceCode.getScope(node);
+            const hasCustomGlobal = gs.set.has('__CUSTOM_GLOB_999__');
+            ctx.report({
+              node,
+              message: [
+                opt.tag,
+                opt.list.join(','),
+                ctx.settings.env ?? 'none',
+                hasCustomGlobal ? 'glob:yes' : 'glob:no',
+                frozenCheck ? 'frozen:yes' : 'frozen:no',
+              ].join('|'),
+            });
+          },
+        };
+      },
+    },
+  },
+};
+`,
+      );
+      fs.writeFileSync(
+        configPath,
+        `import intern from './plugin.mjs';
+export default [{ plugins: { intern } }];
+`,
+      );
+
+      const globals: Record<string, 'readonly' | 'writable'> = {};
+      for (let i = 0; i < 1100; i++) {
+        globals[`__CUSTOM_GLOB_${i}__`] = i % 2 === 0 ? 'readonly' : 'writable';
+      }
+
+      const pool = new WorkerPool({
+        configs: [{ configPath, configDirectory: tmpDir }],
+        workerCount: 1,
+      });
+      await pool.init();
+
+      const frame = makeEmptyProgramFrame();
+      const baseTask = (filePath: string): LintTask => ({
+        filePath,
+        cwd: tmpDir,
+        frame,
+        configKey: tmpDir,
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals,
+        },
+        settings: { env: 'prod' },
+        rules: { 'intern/probe': { options: [{ tag: 'alpha' }] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      });
+
+      // 1. Multi-file batch + distinct override under same configKey + DataCloneError poison tasks (function & Proxy)
+      const poisonFnTask: LintTask = {
+        ...baseTask('poison-fn.ts'),
+        rules: {
+          'intern/probe': {
+            options: [{ tag: 'alpha' }],
+            meta: { bad: () => 'unserializable' } as never,
+          },
+        },
+      };
+      const poisonProxyTask: LintTask = {
+        ...baseTask('poison-proxy.ts'),
+        settings: new Proxy({ env: 'prod' }, {}),
+      };
+      const overrideTask: LintTask = {
+        ...baseTask('override.ts'),
+        languageOptions: { ecmaVersion: 2024, sourceType: 'module' },
+        settings: { env: 'staging' },
+        rules: {
+          'intern/probe': { options: [{ tag: 'beta', list: ['custom'] }] },
+        },
+      };
+
+      const batch1 = await pool.lintBatch([
+        baseTask('f1.ts'),
+        baseTask('f2.ts'),
+        poisonFnTask,
+        overrideTask,
+        poisonProxyTask,
+        baseTask('f3.ts'),
+      ]);
+
+      expect(batch1[0].diagnostics[0]?.message).toBe(
+        'alpha|base|prod|glob:yes|frozen:yes',
+      );
+      expect(batch1[1].diagnostics[0]?.message).toBe(
+        'alpha|base|prod|glob:yes|frozen:yes',
+      );
+      expect(batch1[2].parseError).toMatch(/postMessage_failed/);
+      expect(batch1[3].diagnostics[0]?.message).toBe(
+        'beta|custom|staging|glob:no|frozen:yes',
+      );
+      expect(batch1[4].parseError).toMatch(/postMessage_failed/);
+      expect(batch1[5].diagnostics[0]?.message).toBe(
+        'alpha|base|prod|glob:yes|frozen:yes',
+      );
+
+      // 1b. Prime `settings: {}` on the real 1-worker pool, then verify both
+      //     `settings: { [Symbol('tag')]: () => {} }` and `settings: { a: Symbol('bad') }`
+      //     fall back to native postMessage instead of reusing `settings: {}`'s contextId.
+      const emptySettingsTask: LintTask = {
+        ...baseTask('empty-settings.ts'),
+        settings: {},
+      };
+      const symbolKeySettingsTask: LintTask = {
+        ...baseTask('symbol-key-settings.ts'),
+        settings: { [Symbol('tag')]: () => {} } as Record<string, unknown>,
+      };
+      const symbolValSettingsTask: LintTask = {
+        ...baseTask('symbol-val-settings.ts'),
+        settings: { a: Symbol('bad') },
+      };
+      const symBatch = await pool.lintBatch([
+        emptySettingsTask,
+        symbolKeySettingsTask,
+        symbolValSettingsTask,
+      ]);
+      expect(symBatch[0].parseError).toBeUndefined();
+      expect(symBatch[0].diagnostics[0]?.message).toBe(
+        'alpha|base|none|glob:yes|frozen:yes',
+      );
+      // Native postMessage ignores own Symbol keys on plain objects and throws DataCloneError on Symbol values.
+      expect(symBatch[1].parseError).toBeUndefined();
+      expect(symBatch[2].parseError).toMatch(/postMessage_failed/);
+
+      // 2. Trigger a real worker crash -> automatic respawn -> previously interned context re-registers cleanly!
+      const crashBatch = await pool.lintBatch([
+        {
+          ...baseTask('crash.ts'),
+          rules: { 'intern/probe': { options: [{ crash: true }] } },
+        },
+      ]);
+      expect(crashBatch[0].parseError).toMatch(/worker_crashed/);
+
+      const afterCrash = await pool.lintBatch([
+        baseTask('recovered-1.ts'),
+        baseTask('recovered-2.ts'),
+      ]);
+      expect(afterCrash[0].parseError).toBeUndefined();
+      expect(afterCrash[0].diagnostics[0]?.message).toBe(
+        'alpha|base|prod|glob:yes|frozen:yes',
+      );
+      expect(afterCrash[1].diagnostics[0]?.message).toBe(
+        'alpha|base|prod|glob:yes|frozen:yes',
+      );
+
+      await pool.shutdown();
+    } finally {
+      await cleanupTempDir(tmpDir);
+    }
   });
 });
