@@ -17,7 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-func pipelineTestProgram(t *testing.T, root string, fileName string, text string) *program.Program {
+func pipelineTestProgram(t testing.TB, root string, fileName string, text string) *program.Program {
 	t.Helper()
 	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: text})
 	result, err := program.NewFromRoots(program.RootOptions{
@@ -33,7 +33,7 @@ func pipelineTestProgram(t *testing.T, root string, fileName string, text string
 }
 
 func pipelineTestGeneration(
-	t *testing.T,
+	t testing.TB,
 	root string,
 	fileName string,
 	text string,

@@ -489,20 +489,26 @@ func registerTransientCapturingListeners(registry *listenerRegistry, syntheticKi
 
 func assertRegistryFullyCleared(t *testing.T, registry *listenerRegistry) {
 	t.Helper()
-	if len(registry.activeKinds) != 0 {
-		t.Fatalf("activeKinds has %d entries after reset, want 0", len(registry.activeKinds))
+	if registry.activeWordsLen != 0 {
+		t.Fatalf("activeWordsLen = %d after reset, want 0", registry.activeWordsLen)
 	}
 	if registry.mask != ([listenerMaskWords]uint64{}) {
 		t.Fatalf("registry bitmask retained non-zero bits after reset: %v", registry.mask)
 	}
-	for kind := range registry.byKind {
-		listeners := registry.byKind[kind]
-		if len(listeners) != 0 {
-			t.Fatalf("listeners for kind %d have length %d after reset, want 0", kind, len(listeners))
+	for pageIndex, page := range registry.pages {
+		if page == nil {
+			continue
 		}
-		for index, listener := range listeners[:cap(listeners)] {
-			if listener != nil {
-				t.Fatalf("listener slot %d for kind %d retained a closure after reset", index, kind)
+		for slot := range page {
+			listeners := page[slot]
+			kind := pageIndex*listenerPageSize + slot
+			if len(listeners) != 0 {
+				t.Fatalf("listeners for kind %d have length %d after reset, want 0", kind, len(listeners))
+			}
+			for index, listener := range listeners[:cap(listeners)] {
+				if listener != nil {
+					t.Fatalf("listener slot %d for kind %d retained a closure after reset", index, kind)
+				}
 			}
 		}
 	}
@@ -523,28 +529,55 @@ func assertRegistryFullyCleared(t *testing.T, registry *listenerRegistry) {
 
 func TestListenerRegistryResetReleasesAndReusesListeners(t *testing.T) {
 	registry := newListenerRegistry()
-	if size := unsafe.Sizeof(*registry); size > 100*1024 {
-		t.Fatalf("sizeof(listenerRegistry) = %d bytes, want <= 100 KiB", size)
+	if size := unsafe.Sizeof(*registry); size > 2*1024 {
+		t.Fatalf("sizeof(listenerRegistry) = %d bytes, want <= 2 KiB", size)
+	}
+	if pageSize := unsafe.Sizeof(listenerPage{}); pageSize > 512 {
+		t.Fatalf("sizeof(listenerPage) = %d bytes, want <= 512 B no-malloc-header class", pageSize)
 	}
 
 	var calls []string
+	// Register two kinds within the same 64-bit mask word (0..63) that land in
+	// distinct 16-slot pages (pages 1 and 2) while sibling pages 0 and 3 remain nil,
+	// plus an exit listener in another mask word.
+	const sameWordPage1Kind = ast.Kind(listenerPageSize + 1)
+	const sameWordPage2Kind = ast.Kind(2*listenerPageSize + 3)
+	const sameWordUnallocatedPageKind = ast.Kind(3*listenerPageSize + 5)
+
 	registry.add(ast.KindIdentifier, func(*ast.Node) { calls = append(calls, "first") })
 	registry.add(ast.KindIdentifier, func(*ast.Node) { calls = append(calls, "second") })
 	registry.add(ast.KindIdentifier, func(*ast.Node) { calls = append(calls, "third") })
+	registry.add(sameWordPage1Kind, func(*ast.Node) { calls = append(calls, "w0p1") })
+	registry.add(sameWordPage2Kind, func(*ast.Node) { calls = append(calls, "w0p2") })
 	registry.add(rule.ListenerOnExit(ast.KindIdentifier), func(*ast.Node) { calls = append(calls, "exit") })
 
-	if len(registry.activeKinds) != 2 {
-		t.Fatalf("activeKinds has %d entries, want 2", len(registry.activeKinds))
+	if registry.pages[0] != nil || registry.pages[3] != nil {
+		t.Fatal("untouched sibling pages within an active 64-bit mask word must remain nil")
 	}
-	identifierCapacity := cap(registry.byKind[ast.KindIdentifier])
+	registry.run(sameWordUnallocatedPageKind, nil)
+	if got := registry.listeners(sameWordUnallocatedPageKind); got != nil {
+		t.Fatalf("unexpected listeners on unallocated sibling page: %v", got)
+	}
+
+	allocatedPages := 0
+	for _, page := range registry.pages {
+		if page != nil {
+			allocatedPages++
+		}
+	}
+	if allocatedPages != 4 {
+		t.Fatalf("allocatedPages = %d, want 4 sparse pages", allocatedPages)
+	}
+	identifierCapacity := cap(registry.listeners(ast.KindIdentifier))
 	registry.reset()
 	assertRegistryFullyCleared(t, registry)
 
 	// Reuse with fewer listeners than capacity to verify clear() never leaves
-	// stale closures in high-water backing slots across cycles.
+	// stale closures in high-water backing slots across cycles, and previously
+	// allocated pages are retained without re-allocating.
 	registry.add(ast.KindIdentifier, func(*ast.Node) { calls = append(calls, "replacement") })
-	if cap(registry.byKind[ast.KindIdentifier]) != identifierCapacity {
-		t.Fatalf("identifier listener capacity = %d after reuse, want %d", cap(registry.byKind[ast.KindIdentifier]), identifierCapacity)
+	if cap(registry.listeners(ast.KindIdentifier)) != identifierCapacity {
+		t.Fatalf("identifier listener capacity = %d after reuse, want %d", cap(registry.listeners(ast.KindIdentifier)), identifierCapacity)
 	}
 	registry.run(ast.KindIdentifier, nil)
 	registry.run(rule.ListenerOnExit(ast.KindIdentifier), nil)
@@ -1017,4 +1050,65 @@ func BenchmarkListenerRegistry(b *testing.B) {
 			registry.reset()
 		}
 	})
+
+	b.Run("FreshShardSingleRule", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			registry := newListenerRegistry()
+			registry.add(ast.KindDebuggerStatement, noop)
+			for _, kind := range probeStream {
+				registry.run(kind, nil)
+			}
+			registry.reset()
+		}
+	})
+
+	b.Run("FreshShardMultiRule", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			registry := newListenerRegistry()
+			populate(registry)
+			for _, kind := range probeStream {
+				registry.run(kind, nil)
+			}
+			registry.reset()
+		}
+	})
+}
+
+func BenchmarkRunPipelineSingleDocument(b *testing.B) {
+	root := tspath.NormalizePath(b.TempDir())
+	path := tspath.ResolvePath(root, "input.ts")
+	configured := rule.ConfiguredRule{
+		Name:     "no-debugger",
+		Severity: rule.SeverityError,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			return rule.RuleListeners{
+				ast.KindDebuggerStatement: func(node *ast.Node) {
+					ctx.ReportNode(node, rule.RuleMessage{
+						Id:          "unexpected",
+						Description: "Unexpected 'debugger' statement.",
+					})
+				},
+			}
+		},
+	}
+	generation := pipelineTestGeneration(b, root, path, "debugger;\n", []rule.ConfiguredRule{configured}, nil)
+	presentation := &pipelineProgressiveDiagnostics{}
+	request := NewProgressiveLintRequest(
+		pipelineTestProvider(generation, nil),
+		ArtifactDemand{Native: rule.EditDemandAll, Plugin: rule.EditDemandAll},
+		presentation,
+	)
+	ctx := b.Context()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := RunPipeline(ctx, request); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if len(presentation.baseline) != 1 || presentation.baseline[0].RuleName != "no-debugger" {
+		b.Fatalf("wrong native diagnostics: %v", presentation.baseline)
+	}
 }

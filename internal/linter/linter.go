@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"runtime"
 	"time"
 
@@ -76,32 +77,49 @@ type programLintResult struct {
 const (
 	listenerSlotCount = rule.ListenerSlotCount
 	listenerMaskWords = (listenerSlotCount + 63) / 64
+
+	// 16 slice headers per page = 384 B on 64-bit platforms, landing on an exact
+	// Go <=512 B no-malloc-header size class while keeping the top-level page
+	// directory compact enough (~2 KiB total struct) for stack allocation.
+	listenerPageShift = 4
+	listenerPageSize  = 1 << listenerPageShift
+	listenerPageMask  = listenerPageSize - 1
+	listenerPageCount = (listenerSlotCount + listenerPageSize - 1) >> listenerPageShift
 )
 
+type listenerPage [listenerPageSize][]func(node *ast.Node)
+
 type listenerRegistry struct {
-	mask          [listenerMaskWords]uint64
-	activeKinds   []ast.Kind
-	overflow      map[ast.Kind][]func(node *ast.Node)
-	overflowKinds []ast.Kind
-	byKind        [listenerSlotCount][]func(node *ast.Node)
+	mask           [listenerMaskWords]uint64
+	pages          [listenerPageCount]*listenerPage
+	overflow       map[ast.Kind][]func(node *ast.Node)
+	overflowKinds  []ast.Kind
+	activeWordsLen int
+	activeWords    [listenerMaskWords]uint8
 }
 
 func newListenerRegistry() *listenerRegistry {
-	return &listenerRegistry{
-		activeKinds: make([]ast.Kind, 0, 64),
-	}
+	return &listenerRegistry{}
 }
 
 func (r *listenerRegistry) add(kind ast.Kind, listener func(node *ast.Node)) {
 	idx := uint(kind)
 	if idx < listenerSlotCount {
-		word := idx >> 6
-		bit := uint64(1) << (idx & 63)
-		if r.mask[word]&bit == 0 {
-			r.mask[word] |= bit
-			r.activeKinds = append(r.activeKinds, kind)
+		pageIdx := idx >> listenerPageShift
+		page := r.pages[pageIdx]
+		if page == nil {
+			page = new(listenerPage)
+			r.pages[pageIdx] = page
 		}
-		r.byKind[idx] = append(r.byKind[idx], listener)
+		word := idx >> 6
+		old := r.mask[word]
+		if old == 0 {
+			r.activeWords[r.activeWordsLen] = uint8(word)
+			r.activeWordsLen++
+		}
+		r.mask[word] = old | (uint64(1) << (idx & 63))
+		slot := idx & listenerPageMask
+		page[slot] = append(page[slot], listener)
 		return
 	}
 	r.addOverflow(kind, listener)
@@ -124,7 +142,7 @@ func (r *listenerRegistry) listeners(kind ast.Kind) []func(node *ast.Node) {
 		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
 			return nil
 		}
-		return r.byKind[idx]
+		return r.pages[idx>>listenerPageShift][idx&listenerPageMask]
 	}
 	if r.overflow == nil {
 		return nil
@@ -138,30 +156,39 @@ func (r *listenerRegistry) run(kind ast.Kind, node *ast.Node) {
 		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
 			return
 		}
-		for _, listener := range r.byKind[idx] {
+		for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
 			listener(node)
 		}
 		return
 	}
-	for _, listener := range r.overflow[kind] {
-		listener(node)
+	if r.overflow != nil {
+		for _, listener := range r.overflow[kind] {
+			listener(node)
+		}
 	}
 }
 
 // reset releases every listener closure from the completed file while
-// retaining the registry's backing storage for the next file in the same
+// retaining allocated pages and slice capacities for the next file in the same
 // checker-shard task.
 func (r *listenerRegistry) reset() {
-	for _, kind := range r.activeKinds {
-		idx := uint(kind)
-		if idx < listenerSlotCount {
-			listeners := r.byKind[idx]
-			clear(listeners)
-			r.byKind[idx] = listeners[:0]
+	for _, word := range r.activeWords[:r.activeWordsLen] {
+		active := r.mask[word]
+		r.mask[word] = 0
+		baseIdx := uint(word) << 6
+		for active != 0 {
+			idx := baseIdx + uint(bits.TrailingZeros64(active)&63)
+			if idx < listenerSlotCount {
+				page := r.pages[idx>>listenerPageShift]
+				slot := idx & listenerPageMask
+				listeners := page[slot]
+				clear(listeners)
+				page[slot] = listeners[:0]
+			}
+			active &= active - 1
 		}
 	}
-	clear(r.mask[:])
-	r.activeKinds = r.activeKinds[:0]
+	r.activeWordsLen = 0
 	if len(r.overflowKinds) != 0 {
 		for _, kind := range r.overflowKinds {
 			listeners := r.overflow[kind]
