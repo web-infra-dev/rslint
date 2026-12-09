@@ -33,7 +33,7 @@ import {
   FrameCancelled,
   checkFrameCancellation,
 } from '../../languages/js/frame.js';
-import { buildUtf16ToByteMap } from '../../languages/js/positions.js';
+import { createUtf16ToByteMapper } from '../../languages/js/positions.js';
 import {
   applyDeclaredGlobals,
   makeScopeManagerFactory,
@@ -648,38 +648,35 @@ function lintFileBody(
   // ~60% of files on a clean codebase), every byte of that map is
   // unused. Gate the build on having something to convert.
   if (filteredDiagnostics.length > 0) {
-    const hasParsedUtf16ToByte = parsed.utf16ToByte !== undefined;
-    const u16ToByte = parsed.utf16ToByte ?? buildUtf16ToByteMap(sourceText);
-    // `u16ToByte` indexes from 0 to `sourceText.length` inclusive (the
-    // sentinel at `[length]` is the total byte count for one-past-end
-    // `endPos`). Clamp every offset before lookup so a plugin that
-    // reports `{ loc: { line: 9999, column: 5 } }` (or fixes that
-    // reference a stale node range) gets a deterministic in-range byte
-    // offset instead of `u16ToByte[undefined] === undefined` leaking
-    // onto the wire and confusing Go's decoder.
+    const parsedUtf16ToByte = parsed.utf16ToByte;
+    const hasParsedUtf16ToByte = parsedUtf16ToByte !== undefined;
+    const mapper =
+      parsedUtf16ToByte !== undefined
+        ? {
+            toByte: (pos: number): number => parsedUtf16ToByte[pos],
+            isSplitScalar: (off: number): boolean =>
+              off > 0 && parsedUtf16ToByte[off] === parsedUtf16ToByte[off - 1],
+          }
+        : createUtf16ToByteMapper(sourceText);
+    // Offsets index from 0 to `sourceText.length` inclusive (one-past-end
+    // `endPos` maps to the total UTF-8 byte length). Clamp every offset
+    // before lookup so a plugin that reports `{ loc: { line: 9999, column: 5 } }`
+    // (or fixes that reference a stale node range) gets a deterministic
+    // in-range byte offset instead of `undefined` leaking onto the wire.
     const clamp = (pos: number): number => {
       if (!Number.isFinite(pos) || pos < 0) return 0;
       if (pos > sourceText.length) return sourceText.length;
-      // Truncate to an integer before indexing into `u16ToByte`.
-      // Pre-fix a finite decimal (e.g. 2.5) passed through unchanged
-      // and `u16ToByte[2.5] === undefined` leaked onto the wire,
-      // contradicting the "no undefined past this point" contract the
-      // wider comment block claims. `Math.trunc` is the right choice
-      // (vs floor/ceil) so negatives can't surprise us — `pos < 0`
-      // is already short-circuited above.
       return Math.trunc(pos);
     };
-    const toByte = (pos: number): number => u16ToByte[clamp(pos)];
+    const toByte = (pos: number): number => mapper.toByte(clamp(pos));
     const convertFix = (fix: DiagnosticFix): DiagnosticFix => {
       const sourceParts = takeFixParts(fix);
       let start = clamp(fix.range[0]),
         end = clamp(fix.range[1]);
       // Byte ranges cannot split a scalar. Carry its retained UTF-16 half
       // in the replacement text and expand the range to the scalar edges.
-      const splitScalar = (offset: number): boolean =>
-        offset > 0 && u16ToByte[offset] === u16ToByte[offset - 1];
-      const prefix = splitScalar(start) ? sourceText[--start] : '';
-      const suffix = splitScalar(end) ? sourceText[end++] : '';
+      const prefix = mapper.isSplitScalar(start) ? sourceText[--start] : '';
+      const suffix = mapper.isSplitScalar(end) ? sourceText[end++] : '';
       let parts: FixTextPart[] | undefined;
       if (hasParsedUtf16ToByte && sourceParts) {
         // Source spans are copied by Go from the exact frozen bytes. Only
@@ -702,12 +699,13 @@ function lintFileBody(
           let from = clamp(part[0]),
             to = clamp(part[1]);
           if (from === to) continue;
-          if (splitScalar(from)) pending += sourceText[from++];
-          const trailing = to > from && splitScalar(to) ? sourceText[--to] : '';
+          if (mapper.isSplitScalar(from)) pending += sourceText[from++];
+          const trailing =
+            to > from && mapper.isSplitScalar(to) ? sourceText[--to] : '';
           if (from < to) {
             flush();
             sourceFragments.push({
-              sourceRange: [u16ToByte[from], u16ToByte[to]],
+              sourceRange: [mapper.toByte(from), mapper.toByte(to)],
             });
           }
           pending += trailing;
@@ -723,7 +721,10 @@ function lintFileBody(
         UNPAIRED_SURROGATE,
         '\ufffd',
       );
-      const range: [number, number] = [u16ToByte[start], u16ToByte[end]];
+      const range: [number, number] = [
+        mapper.toByte(start),
+        mapper.toByte(end),
+      ];
       // Plugin fixes may be frozen, shared or carry arbitrary metadata.
       // Only framework-owned source fragments belong in the wire result.
       return parts ? { range, text, parts } : { range, text };
