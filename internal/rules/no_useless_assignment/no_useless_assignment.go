@@ -4,10 +4,13 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 func buildMessage(name string) rule.RuleMessage {
@@ -82,10 +85,11 @@ func reportAssignments(
 	if isModule {
 		exportedSymbols = collectLocallyExportedSymbols(ctx)
 	}
+	jsxReads := collectClassicJSXFactoryReads(ctx, byRoot, isModule, exportedSymbols)
 
 	var reports []*ast.Node
 	for _, root := range rootOrder {
-		reports = append(reports, analyzeRoot(ctx, root, byRoot[root], isModule, exportedSymbols)...)
+		reports = append(reports, analyzeRoot(ctx, root, byRoot[root], isModule, exportedSymbols, jsxReads)...)
 	}
 
 	// ESLint verifies one code path at a time and its reports are ordered by
@@ -201,6 +205,7 @@ func analyzeRoot(
 	raws []rawAssignment,
 	isModule bool,
 	exportedSymbols map[*ast.Symbol]bool,
+	jsxReads map[*ast.Symbol][]*ast.Node,
 ) []*ast.Node {
 	readNodes := make(map[*ast.Node]int)
 	// Nonnegative indices identify tracked variables in the liveness bit sets;
@@ -221,6 +226,9 @@ func analyzeRoot(
 				// any time, so no assignment to the variable can be proven
 				// unused.
 				readsScratch = appendReadReferences(readsScratch[:0], ctx, raw.sym)
+				if extra := jsxReads[raw.sym]; len(extra) > 0 {
+					readsScratch = append(readsScratch, extra...)
+				}
 				reads := readsScratch
 				if len(reads) == 0 {
 					// An entirely unread variable is `no-unused-vars`' business.
@@ -380,6 +388,126 @@ func appendReadReferences(reads []*ast.Node, ctx *rule.RuleContext, sym *ast.Sym
 		}
 	}
 	return reads
+}
+
+// collectClassicJSXFactoryReads resolves implicit classic JSX factory and
+// fragment-factory reads for trackable assigned symbols whose name matches the
+// active classic runtime. Each read is attached to a distinct AST node visited
+// by the CFG before JSX attributes and children (`JsxOpeningElement`,
+// `JsxSelfClosingElement`, `JsxFragment`, and `JsxOpeningFragment` for an
+// explicit fragment factory), so CFG liveness reflects classic JSX evaluation
+// order and closure capture.
+func collectClassicJSXFactoryReads(
+	ctx *rule.RuleContext,
+	byRoot map[*ast.Node][]rawAssignment,
+	isModule bool,
+	exportedSymbols map[*ast.Symbol]bool,
+) map[*ast.Symbol][]*ast.Node {
+	sourceFile := ctx.SourceFile
+	if sourceFile == nil || sourceFile.LanguageVariant != core.LanguageVariantJSX {
+		return nil
+	}
+	jsx := scopeanalysis.ClassicJSXRuntimeWithReactSettings(*ctx)
+	factory, fragment := jsx.Factory, jsx.Fragment
+	if fragment == factory {
+		fragment = ""
+	}
+	if factory == "" && fragment == "" {
+		return nil
+	}
+
+	var declToSym map[*ast.Node]*ast.Symbol
+	var seenSymbols map[*ast.Symbol]struct{}
+	for root, raws := range byRoot {
+		for _, raw := range raws {
+			name := raw.sym.Name()
+			if name != factory && name != fragment {
+				continue
+			}
+			if _, seen := seenSymbols[raw.sym]; seen {
+				continue
+			}
+			if !isTrackable(ctx, raw.sym, root, isModule, exportedSymbols) {
+				continue
+			}
+			if seenSymbols == nil {
+				seenSymbols = make(map[*ast.Symbol]struct{})
+				declToSym = make(map[*ast.Node]*ast.Symbol)
+			}
+			seenSymbols[raw.sym] = struct{}{}
+			for _, decl := range raw.sym.Declarations() {
+				declToSym[decl] = raw.sym
+				if declName := decl.Name(); declName != nil {
+					declToSym[declName] = raw.sym
+				}
+			}
+		}
+	}
+	if len(declToSym) == 0 || sourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
+		return nil
+	}
+
+	manager := scopeanalysis.Declarations(*ctx)
+	var readsBySym map[*ast.Symbol][]*ast.Node
+	record := func(readNode *ast.Node, resolveNode *ast.Node, name string) {
+		var emitted, ambient []*scope.Variable
+		resolved := scopeanalysis.WalkJSXFactoryBindings(manager, resolveNode, name, jsx.PreserveConstEnums, func(decls []*scope.Variable, isEmitted bool) {
+			if isEmitted {
+				emitted = decls
+			} else if ambient == nil {
+				ambient = decls
+			}
+		})
+		// Prefer the runtime-emitted binding; fall back to the nearest ambient
+		// (`declare`) binding only when lookup did not terminate at an emitted
+		// binding or an implicit non-arrow `arguments` binding.
+		targetDecls := emitted
+		if !resolved {
+			targetDecls = ambient
+		}
+		for _, decl := range targetDecls {
+			sym := declToSym[decl.ID]
+			if sym == nil {
+				sym = declToSym[decl.DefNode]
+			}
+			if sym == nil {
+				continue
+			}
+			if readsBySym == nil {
+				readsBySym = make(map[*ast.Symbol][]*ast.Node)
+			}
+			readsBySym[sym] = append(readsBySym[sym], readNode)
+			return
+		}
+	}
+
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if utils.IsJSDocCommentSyntax(node) {
+			return false
+		}
+		switch node.Kind {
+		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
+			if factory != "" {
+				record(node, node, factory)
+			}
+		case ast.KindJsxFragment:
+			if factory != "" {
+				record(node, node, factory)
+			}
+			if fragment != "" {
+				if opening := node.AsJsxFragment().OpeningFragment; opening != nil {
+					record(opening, node, fragment)
+				}
+			}
+		}
+		if node.SubtreeFacts()&ast.SubtreeContainsJsx != 0 {
+			node.ForEachChild(visit)
+		}
+		return false
+	}
+	sourceFile.AsNode().ForEachChild(visit)
+	return readsBySym
 }
 
 func isReadWriteReference(node *ast.Node) bool {

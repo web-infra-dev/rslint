@@ -1893,6 +1893,10 @@ func fixSyntaxOnlyTSX(t *testing.T, code string) string {
 // lintSyntaxOnlyTSX lints app.tsx through a tsconfig-less source-only Program,
 // as `parserOptions.project: false` does, with import autofix removal enabled.
 func lintSyntaxOnlyTSX(t *testing.T, code string) []rule.RuleDiagnostic {
+	return lintSyntaxOnlyTSXWithSettings(t, code, nil)
+}
+
+func lintSyntaxOnlyTSXWithSettings(t *testing.T, code string, settings map[string]any) []rule.RuleDiagnostic {
 	t.Helper()
 	root := "/virtual-syntax-only-jsx"
 	fileName := tspath.ResolvePath(root, "app.tsx")
@@ -1913,8 +1917,9 @@ func lintSyntaxOnlyTSX(t *testing.T, code string) []rule.RuleDiagnostic {
 		File:    fileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{
-				Name:     NoUnusedVarsRule.Name,
-				Severity: rule.SeverityError,
+				Name:        NoUnusedVarsRule.Name,
+				Severity:    rule.SeverityError,
+				Environment: &rule.RuleEnvironment{Settings: settings},
 				Run: func(ctx rule.RuleContext) rule.RuleListeners {
 					return NoUnusedVarsRule.Run(ctx, []any{map[string]any{
 						"enableAutofixRemoval": map[string]any{"imports": true},
@@ -1928,4 +1933,23 @@ func lintSyntaxOnlyTSX(t *testing.T, code string) []rule.RuleDiagnostic {
 		},
 	})
 	return diags
+}
+
+func TestNoUnusedVarsSyntaxOnlyReactSettings(t *testing.T) {
+	// Without a tsconfig (`Configured == false`), `settings.react.runtime: "automatic"`
+	// flags unused `React` and withholds `--fix` on the sole import (downgrading to a
+	// suggestion) to avoid breaking an unseen `react-jsx` + `moduleDetection: "legacy"` tsconfig.
+	code := "import React from 'react';\nconsole.log(<div />);\n"
+	diags := lintSyntaxOnlyTSXWithSettings(t, code, map[string]any{
+		"react": map[string]any{"runtime": "automatic"},
+	})
+	if len(diags) != 1 {
+		t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diags), diags)
+	}
+	if len(diags[0].Fixes()) != 0 {
+		t.Fatalf("expected autofix to be withheld on unconfigured automatic sole import, got %+v", diags[0].Fixes())
+	}
+	if diags[0].Suggestions == nil || len(*diags[0].Suggestions) != 1 {
+		t.Fatalf("expected 1 suggestion, got %+v", diags[0].Suggestions)
+	}
 }

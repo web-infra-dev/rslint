@@ -96,11 +96,13 @@ earlier default-only or default-plus-namespace value import from the same module
 causes the pinned upstream implementation to suppress its fix.
 
 For JSX files, rslint derives implicit factory and fragment references directly
-from `tsconfig.json` (`jsx`, `jsxFactory`, `jsxFragmentFactory`,
-`jsxImportSource`, `reactNamespace`) and leading file pragmas (`@jsxRuntime`,
-`@jsxImportSource`, `@jsx`, `@jsxFrag`). Under automatic JSX runtimes, JSX does
-not treat `React` (or stale classic factory bindings) as a runtime value use, so
-type-only `React` imports are flagged and rewritten to `import type`.
+from leading file pragmas (`@jsxRuntime`, `@jsxImportSource`, `@jsx`,
+`@jsxFrag`), explicit `settings.react` overrides (`runtime`, `pragma`,
+`fragment`), and `tsconfig.json` (`jsx`, `jsxFactory`, `jsxFragmentFactory`,
+`jsxImportSource`, `reactNamespace`), in that order. Under automatic JSX
+runtimes, JSX does not treat `React` (or stale classic factory bindings) as a
+runtime value use, so type-only `React` imports are flagged and rewritten to
+`import type`.
 
 ## Original Documentation
 

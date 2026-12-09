@@ -217,7 +217,7 @@ func TestBinderVariableLivenessGenerated(t *testing.T) {
 func checkVariableQuery(t *testing.T, root *ast.Node, reads map[*ast.Node]int, writes []VariableWrite, supported bool, source string) {
 	t.Helper()
 	want := make(map[*ast.Node]bool)
-	for _, node := range deadWritesFromCFG(root, reads, writes, 1) {
+	for _, node := range deadWritesFromCFG(root, reads, writes, 1, false) {
 		want[node] = true
 	}
 	fromBinder, gotSupport := deadWritesFromBinder(root, reads, writes)
@@ -331,4 +331,198 @@ func variableQueryFixture(t *testing.T, source string) (*ast.Node, map[*ast.Node
 		assignments = append(assignments, VariableWrite{Node: node, Variable: variable})
 	}
 	return root, reads, assignments
+}
+
+func TestDeadWritesExpressionReadOrder(t *testing.T) {
+	// A non-identifier read on a JSX expression fires before its attributes and
+	// children, mirroring classic `h("div", { prop: h = make2() })`.
+	const source = `function f(make1, make2) {
+  let h = make1();
+  const el = <div prop={(h = make2())} />;
+  return el;
+}`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/jsx.tsx", PathKey: "/jsx.tsx"}, source, core.ScriptKindTSX)
+	binder.BindSourceFile(sf)
+
+	var fnRoot, jsxSelfClosing, initID, propAssignID *ast.Node
+	var walk func(*ast.Node)
+	walk = func(n *ast.Node) {
+		switch n.Kind {
+		case ast.KindFunctionDeclaration:
+			fnRoot = n
+		case ast.KindJsxSelfClosingElement:
+			jsxSelfClosing = n
+		case ast.KindIdentifier:
+			if n.Text() == "h" {
+				switch n.Parent.Kind {
+				case ast.KindVariableDeclaration:
+					initID = n
+				case ast.KindBinaryExpression:
+					propAssignID = n
+				}
+			}
+		}
+		n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+	}
+	walk(sf.AsNode())
+	if fnRoot == nil || jsxSelfClosing == nil || initID == nil || propAssignID == nil {
+		t.Fatalf("failed to locate fixture nodes")
+	}
+
+	reads := map[*ast.Node]int{jsxSelfClosing: 0}
+	writes := []VariableWrite{
+		{Node: initID, Variable: 0},
+		{Node: propAssignID, Variable: 0},
+	}
+	// Binder flow must reject non-identifier reads without panicking.
+	if _, ok := deadWritesFromBinder(fnRoot, reads, writes); ok {
+		t.Fatal("expected deadWritesFromBinder to fall back on non-identifier read")
+	}
+	dead := DeadWrites(fnRoot, reads, writes, 1)
+	if len(dead) != 1 || dead[0] != propAssignID {
+		t.Fatalf("DeadWrites = %v, want only propAssignID (%v)", dead, propAssignID)
+	}
+}
+
+func TestDeadWritesJSXOpeningFragmentAndMixedReads(t *testing.T) {
+	// Pin CFG visitation of JsxOpeningElement, JsxFragment, JsxOpeningFragment,
+	// mixed Identifier + non-Identifier reads, loop back-edges, finally copies,
+	// and unreachable expression reads.
+	t.Run("fragment factory and fragment opening plus opening element", func(t *testing.T) {
+		const source = `function f(m1, m2, f1, f2, cond) {
+  let h = m1();
+  let Frag = f1();
+  while (cond()) {
+    const a = <div prop={(h = m2())}><span>ok</span></div>;
+    const b = <><div prop={(Frag = f2())} /></>;
+    if (a && b) break;
+  }
+}`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/frag.tsx", PathKey: "/frag.tsx"}, source, core.ScriptKindTSX)
+		binder.BindSourceFile(sf)
+
+		var fnRoot *ast.Node
+		reads := make(map[*ast.Node]int)
+		var writes []VariableWrite
+		var hInit, fragInit *ast.Node
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
+				reads[n] = 0
+			case ast.KindJsxFragment:
+				reads[n] = 0
+				reads[n.AsJsxFragment().OpeningFragment] = 1
+			case ast.KindIdentifier:
+				switch n.Text() {
+				case "h":
+					switch n.Parent.Kind {
+					case ast.KindVariableDeclaration:
+						hInit = n
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					case ast.KindBinaryExpression:
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					}
+				case "Frag":
+					switch n.Parent.Kind {
+					case ast.KindVariableDeclaration:
+						fragInit = n
+						writes = append(writes, VariableWrite{Node: n, Variable: 1})
+					case ast.KindBinaryExpression:
+						writes = append(writes, VariableWrite{Node: n, Variable: 1})
+					}
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		if fnRoot == nil || hInit == nil || fragInit == nil {
+			t.Fatal("failed to locate fixture nodes")
+		}
+		// Both `h = m2()` (read by inner `<span>` and `<></>`) and `Frag = f2()`
+		// (read on loop back-edge by `<></>`) are live.
+		if dead := DeadWrites(fnRoot, reads, writes, 2); len(dead) != 0 {
+			t.Fatalf("DeadWrites = %v, want empty", dead)
+		}
+	})
+
+	t.Run("mixed identifier and expression reads plus unreachable and finally copies", func(t *testing.T) {
+		const source = `function f(m1, m2, cond) {
+  let H = m1();
+  try {
+    if (cond) {
+      H = m2();
+      return <H />;
+    }
+    return 0;
+  } finally {
+    const el = <div />;
+    void el;
+  }
+}`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/mixed.tsx", PathKey: "/mixed.tsx"}, source, core.ScriptKindTSX)
+		binder.BindSourceFile(sf)
+
+		var fnRoot *ast.Node
+		reads := make(map[*ast.Node]int)
+		var writes []VariableWrite
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindJsxSelfClosingElement:
+				reads[n] = 0
+			case ast.KindIdentifier:
+				if n.Text() == "H" {
+					switch n.Parent.Kind {
+					case ast.KindVariableDeclaration, ast.KindBinaryExpression:
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					case ast.KindJsxSelfClosingElement:
+						reads[n] = 0
+					}
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		// Both writes to H are live (H = m1() read in finally on cond=false path;
+		// H = m2() read by <H /> and finally on cond=true path).
+		if dead := DeadWrites(fnRoot, reads, writes, 1); len(dead) != 0 {
+			t.Fatalf("DeadWrites = %v, want empty", dead)
+		}
+	})
+
+	t.Run("unreachable expression read does not keep write live", func(t *testing.T) {
+		const source = `function f(m1) {
+  let h = m1();
+  return 0;
+  return <div />;
+}`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/unreachable.tsx", PathKey: "/unreachable.tsx"}, source, core.ScriptKindTSX)
+		binder.BindSourceFile(sf)
+
+		var fnRoot, jsxNode, initID *ast.Node
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindJsxSelfClosingElement:
+				jsxNode = n
+			case ast.KindIdentifier:
+				if n.Text() == "h" && n.Parent.Kind == ast.KindVariableDeclaration {
+					initID = n
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		dead := DeadWrites(fnRoot, map[*ast.Node]int{jsxNode: 0}, []VariableWrite{{Node: initID, Variable: 0}}, 1)
+		if len(dead) != 1 || dead[0] != initID {
+			t.Fatalf("DeadWrites = %v, want [initID]", dead)
+		}
+	})
 }

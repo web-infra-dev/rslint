@@ -41,6 +41,9 @@ func deadWritesFromBinder(
 	}
 	pending := make([]*ast.FlowNode, 0, len(reads))
 	for read := range reads {
+		if read.Kind != ast.KindIdentifier {
+			return nil, false
+		}
 		flow := read.AsIdentifier().FlowNode
 		if flow == nil {
 			return nil, false

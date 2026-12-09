@@ -105,6 +105,21 @@ export const a = value, b = value;`},
 				TSConfig: reactClassicConfig,
 				Options:  map[string]any{"checkUsedVariables": false},
 			},
+			{
+				// settings.react pragma + fragment keep factory imports alive under preserve mode.
+				Code:     "import {h, Fragment} from 'preact';\nexport const view = <><div /></>;\nexport {h, Fragment};",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"pragma": "h", "fragment": "Fragment"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
+				// settings.react.runtime: "classic" + pragma overrides automatic react-jsx.
+				Code:     "import {h} from 'preact';\nexport const view = <div />;\nexport {h};",
+				Tsx:      true,
+				TSConfig: reactJSXConfig,
+				Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -126,6 +141,16 @@ export const a = value, b = value;`},
 				Options: map[string]any{"checkUsedVariables": true},
 				Output:  []string{"import React from 'react';\nconst element = <div />;\n\nexport {default as React} from 'react';"},
 				Errors:  []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				// settings.react.runtime: "automatic" overrides classic tsconfig, allowing direct re-export.
+				Code:     "import React from 'react';\nconst element = <div />;\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+				Output:   []string{"\nconst element = <div />;\n\nexport {default as React} from 'react';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
 			},
 			{
 				// Automatic JSX (`react-jsx`) in TSX does not consume React, so the import is removed.
