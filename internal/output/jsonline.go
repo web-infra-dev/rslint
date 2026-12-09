@@ -2,6 +2,7 @@ package output
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 )
 
@@ -25,11 +26,22 @@ type jsonDiagnostic struct {
 
 type jsonLineFormatter struct {
 	row jsonDiagnostic
+	buf bytes.Buffer
+	enc *json.Encoder
+}
+
+func newJSONLineFormatter() *jsonLineFormatter {
+	f := &jsonLineFormatter{}
+	f.enc = json.NewEncoder(&f.buf)
+	return f
 }
 
 func (*jsonLineFormatter) begin(_ *bufio.Writer, _ Report, _ bool) error { return nil }
 
 func (f *jsonLineFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, relativePath string) error {
+	if f.enc == nil {
+		f.enc = json.NewEncoder(&f.buf)
+	}
 	f.row = jsonDiagnostic{
 		RuleName: diagnostic.RuleName,
 		Message:  diagnostic.Message,
@@ -41,13 +53,12 @@ func (f *jsonLineFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, 
 		Severity: diagnostic.Severity.String(),
 	}
 
-	encoded, err := json.Marshal(&f.row)
-	if err != nil {
+	f.buf.Reset()
+	if err := f.enc.Encode(&f.row); err != nil {
 		return err
 	}
-	w.Write(encoded)
-	w.WriteByte('\n')
-	return nil
+	_, err := w.Write(f.buf.Bytes())
+	return err
 }
 
 func (*jsonLineFormatter) finish(_ *bufio.Writer, _ Report) error { return nil }

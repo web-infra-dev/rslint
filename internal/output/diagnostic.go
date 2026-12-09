@@ -63,6 +63,6 @@ func validateDiagnostic(
 }
 
 func (source *DiagnosticSource) lineContains(line, offset int) bool {
-	return source.lineStarts[line] <= offset &&
-		(line+1 == len(source.lineStarts) || offset < source.lineStarts[line+1])
+	return int(source.lineStarts[line]) <= offset &&
+		(line+1 == len(source.lineStarts) || offset < int(source.lineStarts[line+1]))
 }

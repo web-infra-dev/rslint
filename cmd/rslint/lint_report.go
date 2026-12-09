@@ -42,30 +42,36 @@ func renderLintReport(
 }
 
 type lintReportInput struct {
-	Mode          output.Mode
-	Diagnostics   []rule.RuleDiagnostic
-	Summary       *output.Summary
-	MaxWarnings   int
-	Failed        bool
-	IncludeSource bool
+	Mode               output.Mode
+	Diagnostics        []rule.RuleDiagnostic
+	Summary            *output.Summary
+	MaxWarnings        int
+	Failed             bool
+	IncludeSource      bool
+	ConsumeDiagnostics bool
 }
 
 // assembleLintReport is the command-owned projection from completed linter
 // diagnostics to the presentation contract. It performs no filesystem or
 // Program queries: every run-level fact must already be frozen by its owner.
 func assembleLintReport(input lintReportInput) (output.Report, error) {
-	diagnostics := make([]output.Diagnostic, len(input.Diagnostics))
-	var sourcesByPath map[string]lintReportSourceProjection
+	var diagnostics []output.Diagnostic
+	if len(input.Diagnostics) > 0 {
+		diagnostics = make([]output.Diagnostic, len(input.Diagnostics))
+	}
+	var sourceCache *lintReportSourceCache
 	if input.IncludeSource {
-		sourcesByPath = make(map[string]lintReportSourceProjection)
+		sourceCache = &lintReportSourceCache{
+			byPath: make(map[string]lintReportSourceProjection),
+		}
 	}
 	counts := output.Counts{}
-	for index, diagnostic := range input.Diagnostics {
-		projected, err := projectLintReportDiagnostic(diagnostic, sourcesByPath)
+	for index := range input.Diagnostics {
+		diagnostic := &input.Diagnostics[index]
+		projected, err := projectLintReportDiagnostic(diagnostic, sourceCache)
 		if err != nil {
 			return output.Report{}, err
 		}
-		diagnostics[index] = projected
 		typeScriptOrigin, err := lintReportDiagnosticHasTypeScriptOrigin(diagnostic.Origin)
 		if err != nil {
 			return output.Report{}, fmt.Errorf(
@@ -75,6 +81,10 @@ func assembleLintReport(input lintReportInput) (output.Report, error) {
 				err,
 			)
 		}
+		if input.ConsumeDiagnostics {
+			*diagnostic = rule.RuleDiagnostic{}
+		}
+		diagnostics[index] = projected
 		switch projected.Severity {
 		case output.SeverityError:
 			counts.Errors++
@@ -90,7 +100,7 @@ func assembleLintReport(input lintReportInput) (output.Report, error) {
 	if input.Failed && outcome.Kind == output.OutcomePassed {
 		outcome.Kind = output.OutcomeFailed
 	}
-	return output.NewReport(input.Mode, diagnostics, counts, input.Summary, outcome), nil
+	return output.NewReportFromOwnedDiagnostics(input.Mode, diagnostics, counts, input.Summary, outcome), nil
 }
 
 type lintReportSourceProjection struct {
@@ -98,9 +108,50 @@ type lintReportSourceProjection struct {
 	source *output.DiagnosticSource
 }
 
+type lintReportSourceCache struct {
+	lastFilePath string
+	lastText     string
+	lastSource   *output.DiagnosticSource
+	byPath       map[string]lintReportSourceProjection
+}
+
+func (c *lintReportSourceCache) resolve(
+	diagnostic *rule.RuleDiagnostic,
+	text string,
+) (*output.DiagnosticSource, error) {
+	if c.lastSource != nil && diagnostic.FilePath == c.lastFilePath && text == c.lastText {
+		return c.lastSource, nil
+	}
+	sourceProjection, cached := c.byPath[diagnostic.FilePath]
+	var projectedSource *output.DiagnosticSource
+	if !cached || sourceProjection.text != text {
+		compilerLineStarts := scanner.GetECMALineStarts(diagnostic.SourceFile)
+		var err error
+		projectedSource, err = output.NewDiagnosticSource(text, compilerLineStarts)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"diagnostic %q for %q has invalid source metadata: %w",
+				diagnostic.RuleName,
+				diagnostic.FilePath,
+				err,
+			)
+		}
+		c.byPath[diagnostic.FilePath] = lintReportSourceProjection{
+			text:   text,
+			source: projectedSource,
+		}
+	} else {
+		projectedSource = sourceProjection.source
+	}
+	c.lastFilePath = diagnostic.FilePath
+	c.lastText = text
+	c.lastSource = projectedSource
+	return projectedSource, nil
+}
+
 func projectLintReportDiagnostic(
-	diagnostic rule.RuleDiagnostic,
-	sourcesByPath map[string]lintReportSourceProjection,
+	diagnostic *rule.RuleDiagnostic,
+	sourceCache *lintReportSourceCache,
 ) (output.Diagnostic, error) {
 	if diagnostic.SourceFile == nil {
 		return output.Diagnostic{}, fmt.Errorf(
@@ -133,26 +184,10 @@ func projectLintReportDiagnostic(
 	startLine, startColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(diagnostic.SourceFile, start)
 	endLine, endColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(diagnostic.SourceFile, end)
 	var projectedSource *output.DiagnosticSource
-	if sourcesByPath != nil {
-		sourceProjection, cached := sourcesByPath[diagnostic.FilePath]
-		if !cached || sourceProjection.text != text {
-			compilerLineStarts := scanner.GetECMALineStarts(diagnostic.SourceFile)
-			projectedSource, err = output.NewDiagnosticSource(text, compilerLineStarts)
-			if err != nil {
-				return output.Diagnostic{}, fmt.Errorf(
-					"diagnostic %q for %q has invalid source metadata: %w",
-					diagnostic.RuleName,
-					diagnostic.FilePath,
-					err,
-				)
-			}
-			sourceProjection = lintReportSourceProjection{
-				text:   text,
-				source: projectedSource,
-			}
-			sourcesByPath[diagnostic.FilePath] = sourceProjection
-		} else {
-			projectedSource = sourceProjection.source
+	if sourceCache != nil {
+		projectedSource, err = sourceCache.resolve(diagnostic, text)
+		if err != nil {
+			return output.Diagnostic{}, err
 		}
 	}
 	return output.Diagnostic{

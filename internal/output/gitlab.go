@@ -2,6 +2,7 @@ package output
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -9,13 +10,47 @@ import (
 	"strconv"
 )
 
+type gitlabPosition struct {
+	Line   int `json:"line"`
+	Column int `json:"column"`
+}
+
+type gitlabPositions struct {
+	Begin gitlabPosition `json:"begin"`
+	End   gitlabPosition `json:"end"`
+}
+
+type gitlabLines struct {
+	Begin int `json:"begin"`
+	End   int `json:"end"`
+}
+
+type gitlabLocation struct {
+	Path      string          `json:"path"`
+	Lines     gitlabLines     `json:"lines"`
+	Positions gitlabPositions `json:"positions"`
+}
+
+type gitlabIssue struct {
+	Description string         `json:"description"`
+	CheckName   string         `json:"check_name"`
+	Fingerprint string         `json:"fingerprint"`
+	Severity    string         `json:"severity"`
+	Location    gitlabLocation `json:"location"`
+}
+
 type gitlabFormatter struct {
 	wrote        int
 	fingerprints gitlabFingerprintState
+	issue        gitlabIssue
+	buf          bytes.Buffer
+	enc          *json.Encoder
 }
 
 func newGitLabFormatter() *gitlabFormatter {
-	return &gitlabFormatter{fingerprints: newGitLabFingerprintState()}
+	f := &gitlabFormatter{fingerprints: newGitLabFingerprintState()}
+	f.enc = json.NewEncoder(&f.buf)
+	return f
 }
 
 func (f *gitlabFormatter) begin(w *bufio.Writer, _ Report, _ bool) error {
@@ -23,31 +58,9 @@ func (f *gitlabFormatter) begin(w *bufio.Writer, _ Report, _ bool) error {
 }
 
 func (f *gitlabFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, relativePath string) error {
-	type gitlabPosition struct {
-		Line   int `json:"line"`
-		Column int `json:"column"`
+	if f.enc == nil {
+		f.enc = json.NewEncoder(&f.buf)
 	}
-	type gitlabPositions struct {
-		Begin gitlabPosition `json:"begin"`
-		End   gitlabPosition `json:"end"`
-	}
-	type gitlabLines struct {
-		Begin int `json:"begin"`
-		End   int `json:"end"`
-	}
-	type gitlabLocation struct {
-		Path      string          `json:"path"`
-		Lines     gitlabLines     `json:"lines"`
-		Positions gitlabPositions `json:"positions"`
-	}
-	type gitlabIssue struct {
-		Description string         `json:"description"`
-		CheckName   string         `json:"check_name"`
-		Fingerprint string         `json:"fingerprint"`
-		Severity    string         `json:"severity"`
-		Location    gitlabLocation `json:"location"`
-	}
-
 	severity := "info"
 	switch diagnostic.Severity {
 	case SeverityError:
@@ -58,7 +71,7 @@ func (f *gitlabFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, re
 
 	beginLine, beginColumn := diagnostic.Start.Line+1, diagnostic.Start.Column+1
 	endLine, endColumn := diagnostic.End.Line+1, diagnostic.End.Column+1
-	issue := gitlabIssue{
+	f.issue = gitlabIssue{
 		Description: diagnostic.Message,
 		CheckName:   diagnostic.RuleName,
 		Fingerprint: f.fingerprints.fingerprint(relativePath, diagnostic.RuleName, diagnostic.Message, beginLine, beginColumn, endLine, endColumn),
@@ -73,14 +86,18 @@ func (f *gitlabFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, re
 		},
 	}
 
-	encoded, err := json.Marshal(issue)
-	if err != nil {
+	f.buf.Reset()
+	if err := f.enc.Encode(&f.issue); err != nil {
 		return err
 	}
 	if f.wrote > 0 {
-		w.WriteByte(',')
+		if err := w.WriteByte(','); err != nil {
+			return err
+		}
 	}
-	w.Write(encoded)
+	if _, err := w.Write(bytes.TrimSuffix(f.buf.Bytes(), []byte{'\n'})); err != nil {
+		return err
+	}
 	f.wrote++
 	return nil
 }

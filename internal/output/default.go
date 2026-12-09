@@ -365,14 +365,15 @@ func (f *defaultFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, r
 		if content := strings.TrimRightFunc(lineText(line), unicode.IsSpace); content != "" {
 			// Cut only at a decoded character boundary. An invalid byte occupies
 			// one position, just as it does when scanning the indentation.
-			lineTextStart := lineMap[line]
+			lineStart := int(lineMap[line])
+			lineTextStart := lineStart
 			for offset := range content {
 				if offset > indentSize {
 					break
 				}
-				lineTextStart = lineMap[line] + offset
+				lineTextStart = lineStart + offset
 			}
-			lineTextEnd := lineMap[line] + len(content)
+			lineTextEnd := lineStart + len(content)
 			underlineStart := max(lineTextStart, diagnosticStart)
 			if diagnosticStartLine < line {
 				underlineStart = lineTextEnd - len(strings.TrimLeftFunc(content, unicode.IsSpace))

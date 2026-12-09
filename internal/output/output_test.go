@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -85,6 +86,24 @@ func TestNewReportOwnsDiagnosticSnapshot(t *testing.T) {
 		report.diagnostics[0].Source.lineStarts[0] != 0 {
 		t.Fatalf("report changed after caller mutation: diagnostic=%+v counts=%+v", report.diagnostics[0], report.Counts())
 	}
+
+	owned := []Diagnostic{{RuleName: "owned-rule", Source: source, Severity: SeverityWarning}}
+	ownedSummary := Summary{Files: 3, Rules: 5, Threads: 2}
+	ownedCounts := Counts{Warnings: 1}
+	ownedReport := NewReportFromOwnedDiagnostics(
+		ModeLint,
+		owned,
+		ownedCounts,
+		&ownedSummary,
+		Outcome{Kind: OutcomePassed},
+	)
+	ownedSummary.Files = 99
+	if &ownedReport.diagnostics[0] != &owned[0] {
+		t.Fatal("NewReportFromOwnedDiagnostics cloned an owned diagnostic slice")
+	}
+	if ownedReport.summary.Files != 3 || ownedReport.Counts() != ownedCounts {
+		t.Fatalf("owned report lost summary snapshot or counts: summary=%+v counts=%+v", ownedReport.summary, ownedReport.Counts())
+	}
 }
 
 func TestNewDiagnosticSourceValidatesStructuralLineStarts(t *testing.T) {
@@ -124,10 +143,22 @@ func TestNewDiagnosticSourceValidatesStructuralLineStarts(t *testing.T) {
 		{name: "producer metadata", text: "a\nb", lineStarts: []int{0, 3}},
 	} {
 		t.Run("valid "+test.name, func(t *testing.T) {
-			if _, err := NewDiagnosticSource(test.text, test.lineStarts); err != nil {
+			source, err := NewDiagnosticSource(test.text, test.lineStarts)
+			if err != nil {
 				t.Fatalf("valid line starts were rejected: %v", err)
 			}
+			wantLineStarts := make([]int32, len(test.lineStarts))
+			for i, start := range test.lineStarts {
+				wantLineStarts[i] = int32(start)
+			}
+			if !slices.Equal(source.lineStarts, wantLineStarts) {
+				t.Fatalf("compact lineStarts = %v, want %v", source.lineStarts, wantLineStarts)
+			}
 		})
+	}
+
+	if _, err := newDiagnosticSource("0123456789", []int32{0, 5}, 8); err == nil {
+		t.Fatal("oversized source text was accepted")
 	}
 }
 
@@ -711,6 +742,111 @@ func TestJSONLineProtocol(t *testing.T) {
 	if got := buf.String(); got != want {
 		t.Fatalf("JSON line output:\n got: %q\nwant: %q", got, want)
 	}
+
+	parityCases := []struct {
+		name       string
+		ruleName   string
+		filePath   string
+		message    string
+		severity   Severity
+		start, end Position
+	}{
+		{
+			name:     "html and quotes",
+			ruleName: `plugin/<rule>&"quote"`,
+			filePath: `dir/"file"&<1>.tsx`,
+			message:  `<div class="a">'single' & \backslash\</div>`,
+			severity: SeverityError,
+			start:    Position{Line: 0, Column: 0},
+			end:      Position{Line: 2, Column: 14},
+		},
+		{
+			name:     "control characters",
+			ruleName: "ctrl-rule",
+			filePath: "src/ctrl.ts",
+			message:  "\x00\x01\x07\b\f\n\r\t\x1f\x7f",
+			severity: SeverityWarning,
+			start:    Position{Line: 4, Column: 1},
+			end:      Position{Line: 4, Column: 9},
+		},
+		{
+			name:     "line separators and surrogate-pair emojis",
+			ruleName: "unicode-rule",
+			filePath: "src/日本語/🧪.ts",
+			message:  "line\u2028sep\u2029emoji 😀 🧪 𝌆 end",
+			severity: SeverityOff,
+			start:    Position{Line: 10, Column: 3},
+			end:      Position{Line: 12, Column: 8},
+		},
+	}
+
+	formatter := newJSONLineFormatter()
+	for _, tc := range parityCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := Diagnostic{
+				RuleName: tc.ruleName,
+				FilePath: tc.filePath,
+				Message:  tc.message,
+				Severity: tc.severity,
+				Start:    tc.start,
+				End:      tc.end,
+			}
+			var gotBuf bytes.Buffer
+			writer := bufio.NewWriter(&gotBuf)
+			if err := formatter.diagnostic(writer, &d, tc.filePath); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Flush(); err != nil {
+				t.Fatal(err)
+			}
+
+			expectedRow := jsonDiagnostic{
+				RuleName: tc.ruleName,
+				Message:  tc.message,
+				FilePath: tc.filePath,
+				Range: jsonRange{
+					Start: jsonLocation{Line: tc.start.Line + 1, Column: tc.start.Column + 1},
+					End:   jsonLocation{Line: tc.end.Line + 1, Column: tc.end.Column + 1},
+				},
+				Severity: tc.severity.String(),
+			}
+			marshaled, err := json.Marshal(&expectedRow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantBytes := append(marshaled, '\n')
+			if !bytes.Equal(gotBuf.Bytes(), wantBytes) {
+				t.Fatalf("parity mismatch:\n got: %q\nwant: %q", gotBuf.Bytes(), wantBytes)
+			}
+		})
+	}
+
+	if !raceDetectorEnabled() {
+		discardWriter := bufio.NewWriterSize(io.Discard, outputBufferSize)
+		if err := formatter.diagnostic(discardWriter, &escaped, "index.ts"); err != nil {
+			t.Fatal(err)
+		}
+		if allocs := testing.AllocsPerRun(100, func() {
+			if err := formatter.diagnostic(discardWriter, &escaped, "index.ts"); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("jsonLineFormatter.diagnostic allocated %.1f objects/call, want 0", allocs)
+		}
+	}
+}
+
+func raceDetectorEnabled() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" {
+			return setting.Value == "true"
+		}
+	}
+	return false
 }
 
 func TestQuietFiltersRenderingButNotCounts(t *testing.T) {
@@ -941,4 +1077,52 @@ func createOutputTestDiagnostic(t *testing.T, severity Severity) (Diagnostic, ts
 		Message:  "test message",
 		Severity: severity,
 	}, tspath.RootedDirectoryPathFromAbsolute(dir)
+}
+
+func BenchmarkJSONLineFormatter(b *testing.B) {
+	diagnostic := Diagnostic{
+		RuleName: "@typescript-eslint/no-unused-vars",
+		FilePath: "/repo/packages/app/src/components/App.tsx",
+		Range:    TextRange{Start: 42, End: 55},
+		Start:    Position{Line: 3, Column: 8},
+		End:      Position{Line: 3, Column: 21},
+		Message:  "Unexpected '<div class=\"app\">' & unused value in component\u2028render.",
+		Severity: SeverityWarning,
+	}
+	b.Run("row", func(b *testing.B) {
+		formatter, err := newFormatter(Options{Format: FormatJSONLine})
+		if err != nil {
+			b.Fatal(err)
+		}
+		writer := bufio.NewWriterSize(io.Discard, outputBufferSize)
+		if err := formatter.diagnostic(writer, &diagnostic, "packages/app/src/components/App.tsx"); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := formatter.diagnostic(writer, &diagnostic, "packages/app/src/components/App.tsx"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("render_2000", func(b *testing.B) {
+		diagnostics := make([]Diagnostic, 2000)
+		for i := range diagnostics {
+			diagnostics[i] = diagnostic
+		}
+		report := NewReport(ModeLint, diagnostics, Counts{Warnings: len(diagnostics)}, nil, Outcome{Kind: OutcomePassed})
+		options := Options{
+			Format:           FormatJSONLine,
+			CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+			CaseSensitivity:  tspath.CaseSensitive,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := Render(io.Discard, report, options); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

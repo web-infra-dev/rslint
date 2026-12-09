@@ -89,7 +89,7 @@ func newFormatter(options Options) (formatter, error) {
 	case FormatDefault:
 		return &defaultFormatter{colors: newColorScheme(options.ColorEnabled)}, nil
 	case FormatJSONLine:
-		return &jsonLineFormatter{}, nil
+		return newJSONLineFormatter(), nil
 	case FormatGitHub:
 		return githubFormatter{}, nil
 	case FormatGitLab:
