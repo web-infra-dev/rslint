@@ -5,10 +5,19 @@
 package prefer_readonly_parameter_types
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func extraReadonlyError(column, endColumn int) rule_tester.InvalidTestCaseError {
@@ -149,4 +158,72 @@ func TestPreferReadonlyParameterTypesExtras(t *testing.T) {
 		// ---- Real-user: #8013 mutable Set remains rejected beside ReadonlySet ----
 		{Code: `function f(value: Set<string>) {}`, Options: map[string]any{"treatMethodsAsReadonly": false}, Errors: []rule_tester.InvalidTestCaseError{extraReadonlyError(12, 30)}},
 	})
+}
+
+func BenchmarkReadonlyParameterDeclarations(b *testing.B) {
+	var source strings.Builder
+	for i := range 1000 {
+		fmt.Fprintf(&source, "export declare function consume%d(values: number[]): void;\n", i)
+	}
+	rootDir := fixtures.GetRootDir()
+	virtualFiles := map[string]string{
+		tspath.ResolvePath(rootDir.Dir, "main.ts"): source.String(),
+	}
+	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := utils.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatalf("failed to create program: %v", err)
+	}
+	sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+	if sf == nil {
+		b.Fatal("failed to resolve main.ts")
+	}
+	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         programs,
+		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     "prefer-readonly-parameter-types",
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return PreferReadonlyParameterTypesRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatalf("PrepareLintPlan: %v", err)
+	}
+
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+	}); err != nil {
+		b.Fatalf("warmup RunLinter: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		count := 0
+		_, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Report: func(_ rule.RuleDiagnostic) {
+					count++
+				},
+			},
+		})
+		if err != nil {
+			b.Fatalf("RunLinter: %v", err)
+		}
+		if count != 1000 {
+			b.Fatalf("expected 1000 diagnostics, got %d", count)
+		}
+	}
 }

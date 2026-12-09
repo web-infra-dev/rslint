@@ -352,9 +352,7 @@ interface CleanCycleB {
 		t.Parallel()
 		files := map[string]string{
 			"types.ts": `
-export interface MutableOnlyType {
-  mutable: string[];
-}
+export const value = 1;
 `,
 			"mod.ts": `
 export type * from './types';
@@ -565,4 +563,52 @@ func BenchmarkIsTypeReadonly(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkReadonlyParameterShapes(b *testing.B) {
+	const source = `
+type MutableArray = number[];
+type ReadonlyArrayParam = readonly number[];
+type MutableTuple = [number, string];
+type ReadonlyTuple = readonly [number, string];
+type PrimitiveUnion = string | number | undefined;
+type Callback = (x: number) => void;
+interface OneMutable { value: number }
+interface OneReadonly { readonly value: number }
+interface Self { readonly next: Self }
+interface Shared { readonly a: Self; readonly b: Self }
+`
+	fixture := compileTypesFixture(b, map[string]string{"main.ts": source}, "main.ts")
+	defer fixture.release()
+
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"MutableArray", false},
+		{"ReadonlyArrayParam", true},
+		{"MutableTuple", false},
+		{"ReadonlyTuple", true},
+		{"PrimitiveUnion", true},
+		{"Callback", true},
+		{"OneMutable", false},
+		{"OneReadonly", true},
+		{"Self", true},
+		{"Shared", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			typ := fixture.typesByName[tc.name]
+			if typ == nil {
+				b.Fatalf("missing type %s", tc.name)
+			}
+			opts := ReadonlynessOptions{}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if got := IsTypeReadonly(fixture.typeChecker, typ, opts, fixture.sourceProgram); got != tc.want {
+					b.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+				}
+			}
+		})
+	}
 }

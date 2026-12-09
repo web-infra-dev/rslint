@@ -347,6 +347,19 @@ function fnBodyOnly(a: string): string { return a; }
 	}
 
 	for _, kind := range kinds {
+		for _, name := range []string{"varNoReasonFirst", "'varNoReasonFirst'"} {
+			gotDep, gotReason := state.lookup(kind, name, 0, false)
+			wantDep, wantReason := referenceSourceLookup(tc, sf, kind, name, 0, false, false)
+			if gotDep != wantDep || gotReason != wantReason {
+				t.Fatalf("first-target kind=%d name=%q: got (%v, %q), want (%v, %q)", kind, name, gotDep, gotReason, wantDep, wantReason)
+			}
+		}
+	}
+	if !state.hasFirstTarget || state.indexed {
+		t.Fatalf("expected first distinct target to use direct scan without building file index (hasFirstTarget=%v, indexed=%v)", state.hasFirstTarget, state.indexed)
+	}
+
+	for _, kind := range kinds {
 		for _, name := range names {
 			for _, matchArgCount := range []bool{false, true} {
 				maxArgs := 0
@@ -384,6 +397,70 @@ function fnBodyOnly(a: string): string { return a; }
 
 	if !state.indexed {
 		t.Fatal("expected index to be built once after non-empty lookups")
+	}
+	if _, ok := state.declsByName["freshVar"]; ok {
+		t.Fatal("expected non-deprecated declaration name freshVar not to be stored in declsByName")
+	}
+	if len(state.declsByName["propNonDeprecatedFirst"]) != 2 {
+		t.Fatalf("expected mixed-deprecation name propNonDeprecatedFirst to retain all declarations, got %d", len(state.declsByName["propNonDeprecatedFirst"]))
+	}
+}
+
+func TestSourceDeprecationStateZeroNegativeCacheBloat(t *testing.T) {
+	t.Parallel()
+
+	const code = `
+/** Regular JSDoc without deprecation tag. */
+function helperA(x: number): number { return x + 1; }
+/** Another non-deprecated doc comment. */
+const valueA = helperA(1);
+export const catalog = {
+  sku0: valueA,
+  sku1: 2,
+  sku2: 3,
+};
+export const serialized = JSON.stringify(catalog);
+export const keys = Object.keys(catalog);
+`
+	rootDir := fixtures.GetRootDir()
+	virtualFiles := map[string]string{
+		tspath.ResolvePath(rootDir.Dir, "main.ts"): code,
+	}
+	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := utils.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("failed to create program: %v", err)
+	}
+	sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+	if sf == nil {
+		t.Fatal("failed to resolve main.ts")
+	}
+	tc, release := compilerProgram.GetTypeCheckerForFile(t.Context(), sf)
+	defer release()
+
+	state := newSourceDeprecationState(tc, sf)
+	for _, stmt := range sf.Statements.Nodes {
+		if state.isDeclarationDeprecated(stmt) {
+			t.Fatalf("unexpected deprecated statement: %v", stmt.Kind)
+		}
+	}
+	if state.deprecatedDecls != nil || state.reasonMemo != nil {
+		t.Fatal("expected negative declaration checks not to allocate deprecatedDecls or reasonMemo")
+	}
+
+	if dep, reason := state.lookup(sourceDeprecationVariable, "JSON", 0, false); dep || reason != "" {
+		t.Fatalf("unexpected JSON deprecation: (%v, %q)", dep, reason)
+	}
+	if state.indexed || state.declsByName != nil || state.sourceDeprecationCache != nil {
+		t.Fatal("expected first fallback lookup not to build index or allocate lookup cache map")
+	}
+
+	if dep, reason := state.lookup(sourceDeprecationVariable, "Object", 0, false); dep || reason != "" {
+		t.Fatalf("unexpected Object deprecation: (%v, %q)", dep, reason)
+	}
+	if !state.indexed || state.declsByName != nil || state.sourceDeprecationCache != nil || state.deprecatedDecls != nil {
+		t.Fatal("expected file without @deprecated tags to leave declsByName, sourceDeprecationCache, and deprecatedDecls nil")
 	}
 }
 
@@ -498,6 +575,14 @@ function legacyLocal(x: number): number { return x; }
 		b.Fatalf("PrepareLintPlan: %v", err)
 	}
 
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+	}); err != nil {
+		b.Fatalf("warmup RunLinter: %v", err)
+	}
+
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
@@ -518,4 +603,101 @@ function legacyLocal(x: number): number { return x; }
 			b.Fatalf("expected 1 diagnostic, got %d", count)
 		}
 	}
+}
+
+func benchmarkNoDeprecatedSingleFile(b *testing.B, source string, wantDiagnostics int) {
+	b.Helper()
+	rootDir := fixtures.GetRootDir()
+	virtualFiles := map[string]string{
+		tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
+	}
+	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := utils.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatalf("failed to create program: %v", err)
+	}
+	sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+	if sf == nil {
+		b.Fatal("failed to resolve main.ts")
+	}
+	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         programs,
+		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     "no-deprecated",
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return NoDeprecatedRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatalf("PrepareLintPlan: %v", err)
+	}
+
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+	}); err != nil {
+		b.Fatalf("warmup RunLinter: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		count := 0
+		_, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Report: func(_ rule.RuleDiagnostic) {
+					count++
+				},
+			},
+		})
+		if err != nil {
+			b.Fatalf("RunLinter: %v", err)
+		}
+		if count != wantDiagnostics {
+			b.Fatalf("expected %d diagnostics, got %d", wantDiagnostics, count)
+		}
+	}
+}
+
+func BenchmarkNoDeprecatedCatalog(b *testing.B) {
+	var catalog strings.Builder
+	catalog.WriteString("export const catalog = {\n")
+	for i := range 2000 {
+		fmt.Fprintf(&catalog, "  sku%d: %d,\n", i, i)
+	}
+	catalog.WriteString("};\nexport const snapshot = JSON.stringify(catalog);\n")
+	benchmarkNoDeprecatedSingleFile(b, catalog.String(), 0)
+}
+
+func BenchmarkNoDeprecatedCatalogMultipleFallbacks(b *testing.B) {
+	var catalog strings.Builder
+	catalog.WriteString("/** @deprecated Use currentHelper instead. */\nfunction legacyHelper(): number { return 1; }\n")
+	catalog.WriteString("export const catalog = {\n")
+	for i := range 2000 {
+		fmt.Fprintf(&catalog, "  sku%d: %d,\n", i, i)
+	}
+	catalog.WriteString("};\n")
+	catalog.WriteString("export const snapshot = JSON.stringify(catalog);\n")
+	catalog.WriteString("export const keys = Object.keys(catalog);\n")
+	catalog.WriteString("export const maxKeyCount = Math.max(keys.length, legacyHelper());\n")
+	benchmarkNoDeprecatedSingleFile(b, catalog.String(), 1)
+}
+
+func BenchmarkNoDeprecatedOneOffCalls(b *testing.B) {
+	var source strings.Builder
+	for i := range 1000 {
+		fmt.Fprintf(&source, "function f%d() {} f%d();\n", i, i)
+	}
+	benchmarkNoDeprecatedSingleFile(b, source.String(), 0)
 }

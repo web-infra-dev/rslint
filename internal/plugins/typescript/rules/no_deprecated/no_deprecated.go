@@ -50,19 +50,20 @@ type sourceDeprecationInfo struct {
 	reason       string
 }
 
-type declDeprecationMemo struct {
-	deprecatedChecked bool
-	isDeprecated      bool
-	reasonChecked     bool
-	reason            string
-}
-
 type sourceDeprecationState struct {
 	typeChecker            *checker.Checker
 	sourceFile             *ast.SourceFile
+	hasFirstTarget         bool
+	firstTargetName        string
+	firstTargetNodes       []*ast.Node
+	firstTargetBuf         [4]*ast.Node
+	hasFirstLookup         bool
+	firstLookupKey         sourceDeprecationLookupKey
+	firstLookupInfo        sourceDeprecationInfo
 	indexed                bool
 	declsByName            map[string][]*ast.Node
-	declMemo               map[*ast.Node]declDeprecationMemo
+	deprecatedDecls        map[*ast.Node]struct{}
+	reasonMemo             map[*ast.Node]string
 	sourceDeprecationCache map[sourceDeprecationLookupKey]sourceDeprecationInfo
 }
 
@@ -80,17 +81,18 @@ func (s *sourceDeprecationState) isDeclarationDeprecated(node *ast.Node) bool {
 	if s == nil {
 		return isDeclarationDeprecated(nil, node)
 	}
-	if entry, ok := s.declMemo[node]; ok && entry.deprecatedChecked {
-		return entry.isDeprecated
+	if s.deprecatedDecls != nil {
+		if _, ok := s.deprecatedDecls[node]; ok {
+			return true
+		}
 	}
 	deprecated := isDeclarationDeprecated(s.typeChecker, node)
-	if s.declMemo == nil {
-		s.declMemo = make(map[*ast.Node]declDeprecationMemo)
+	if deprecated {
+		if s.deprecatedDecls == nil {
+			s.deprecatedDecls = make(map[*ast.Node]struct{})
+		}
+		s.deprecatedDecls[node] = struct{}{}
 	}
-	entry := s.declMemo[node]
-	entry.deprecatedChecked = true
-	entry.isDeprecated = deprecated
-	s.declMemo[node] = entry
 	return deprecated
 }
 
@@ -101,17 +103,16 @@ func (s *sourceDeprecationState) deprecatedReasonFromDeclaration(node *ast.Node)
 	if s == nil {
 		return deprecatedReasonFromDeclaration(nil, node)
 	}
-	if entry, ok := s.declMemo[node]; ok && entry.reasonChecked {
-		return entry.reason
+	if s.reasonMemo != nil {
+		if reason, ok := s.reasonMemo[node]; ok {
+			return reason
+		}
 	}
 	reason := deprecatedReasonFromDeclaration(s.typeChecker, node)
-	if s.declMemo == nil {
-		s.declMemo = make(map[*ast.Node]declDeprecationMemo)
+	if s.reasonMemo == nil {
+		s.reasonMemo = make(map[*ast.Node]string)
 	}
-	entry := s.declMemo[node]
-	entry.reasonChecked = true
-	entry.reason = reason
-	s.declMemo[node] = entry
+	s.reasonMemo[node] = reason
 	return reason
 }
 
@@ -422,6 +423,9 @@ func hasDeprecatedTagInSource(node *ast.Node) bool {
 	if strings.Contains(comment[:len(comment)-2], "*/") {
 		return false
 	}
+	if !strings.Contains(comment, "@deprecated") {
+		return false
+	}
 	return deprecatedReasonPattern.MatchString(comment)
 }
 
@@ -439,6 +443,9 @@ func hasDeprecatedLeadingCommentAt(text string, anchor int) bool {
 		return false
 	}
 	comment := trimmed[:commentEnd+2]
+	if !strings.Contains(comment, "@deprecated") {
+		return false
+	}
 	return deprecatedReasonPattern.MatchString(comment)
 }
 
@@ -658,6 +665,9 @@ func deprecatedReasonFromDeclaration(typeChecker *checker.Checker, declaration *
 		windowEnd = len(text)
 	}
 	snippet := text[windowStart:windowEnd]
+	if !strings.Contains(snippet, "@deprecated") {
+		return ""
+	}
 	matches := deprecatedReasonPattern.FindAllStringSubmatch(snippet, -1)
 	if len(matches) == 0 {
 		return ""
@@ -1549,6 +1559,38 @@ func declarationNameNode(node *ast.Node) *ast.Node {
 	return node.Name()
 }
 
+func (s *sourceDeprecationState) scanTargetName(targetName string) []*ast.Node {
+	if s.sourceFile == nil {
+		return nil
+	}
+	var nodes []*ast.Node
+	hasDeprecated := false
+	walkAst(s.sourceFile.AsNode(), func(node *ast.Node) bool {
+		if node == nil {
+			return false
+		}
+		nameNode := declarationNameNode(node)
+		if nameNode == nil {
+			return false
+		}
+		if normalizeComparableName(nodeNameText(nameNode)) != targetName {
+			return false
+		}
+		if nodes == nil {
+			nodes = s.firstTargetBuf[:0]
+		}
+		nodes = append(nodes, node)
+		if !hasDeprecated && s.isDeclarationDeprecated(node) {
+			hasDeprecated = true
+		}
+		return false
+	})
+	if !hasDeprecated {
+		return nil
+	}
+	return nodes
+}
+
 func (s *sourceDeprecationState) ensureIndexed() {
 	if s.indexed {
 		return
@@ -1557,8 +1599,31 @@ func (s *sourceDeprecationState) ensureIndexed() {
 	if s.sourceFile == nil {
 		return
 	}
-	declsByName := make(map[string][]*ast.Node)
-	walkAst(s.sourceFile.AsNode(), func(node *ast.Node) bool {
+	var deprecatedNames map[string]struct{}
+	root := s.sourceFile.AsNode()
+	walkAst(root, func(node *ast.Node) bool {
+		if node == nil {
+			return false
+		}
+		nameNode := declarationNameNode(node)
+		if nameNode == nil || !s.isDeclarationDeprecated(node) {
+			return false
+		}
+		key := normalizeComparableName(nodeNameText(nameNode))
+		if key == "" {
+			return false
+		}
+		if deprecatedNames == nil {
+			deprecatedNames = make(map[string]struct{})
+		}
+		deprecatedNames[key] = struct{}{}
+		return false
+	})
+	if len(deprecatedNames) == 0 {
+		return
+	}
+	declsByName := make(map[string][]*ast.Node, len(deprecatedNames))
+	walkAst(root, func(node *ast.Node) bool {
 		if node == nil {
 			return false
 		}
@@ -1568,6 +1633,9 @@ func (s *sourceDeprecationState) ensureIndexed() {
 		}
 		key := normalizeComparableName(nodeNameText(nameNode))
 		if key == "" {
+			return false
+		}
+		if _, ok := deprecatedNames[key]; !ok {
 			return false
 		}
 		declsByName[key] = append(declsByName[key], node)
@@ -1580,12 +1648,27 @@ func (s *sourceDeprecationState) nodesForTargetName(targetName string) []*ast.No
 	if s == nil || s.typeChecker == nil || s.sourceFile == nil || targetName == "" {
 		return nil
 	}
+	if s.indexed {
+		return s.declsByName[targetName]
+	}
+	if !s.hasFirstTarget {
+		s.hasFirstTarget = true
+		s.firstTargetName = targetName
+		s.firstTargetNodes = s.scanTargetName(targetName)
+		return s.firstTargetNodes
+	}
+	if targetName == s.firstTargetName {
+		return s.firstTargetNodes
+	}
 	s.ensureIndexed()
 	return s.declsByName[targetName]
 }
 
 func (s *sourceDeprecationState) deprecatedInfoByTargetName(targetName string, propertyOnly bool) (bool, string) {
-	nodes := s.nodesForTargetName(targetName)
+	return s.deprecatedInfoFromNodes(s.nodesForTargetName(targetName), propertyOnly)
+}
+
+func (s *sourceDeprecationState) deprecatedInfoFromNodes(nodes []*ast.Node, propertyOnly bool) (bool, string) {
 	found := false
 	reason := ""
 	for _, node := range nodes {
@@ -1606,8 +1689,7 @@ func (s *sourceDeprecationState) deprecatedInfoByTargetName(targetName string, p
 	return found, reason
 }
 
-func (s *sourceDeprecationState) deprecatedVariableInfoByTargetName(targetName string) (bool, string) {
-	nodes := s.nodesForTargetName(targetName)
+func (s *sourceDeprecationState) deprecatedVariableInfoFromNodes(nodes []*ast.Node) (bool, string) {
 	found := false
 	reason := ""
 	for _, node := range nodes {
@@ -1628,8 +1710,7 @@ func (s *sourceDeprecationState) deprecatedVariableInfoByTargetName(targetName s
 	return found, reason
 }
 
-func (s *sourceDeprecationState) deprecatedStructuralPropertyInfoByTargetName(targetName string) (bool, string) {
-	nodes := s.nodesForTargetName(targetName)
+func (s *sourceDeprecationState) deprecatedStructuralPropertyInfoFromNodes(nodes []*ast.Node) (bool, string) {
 	found := false
 	allDeprecated := true
 	reason := ""
@@ -1654,8 +1735,7 @@ func (s *sourceDeprecationState) deprecatedStructuralPropertyInfoByTargetName(ta
 	return found && allDeprecated, reason
 }
 
-func (s *sourceDeprecationState) deprecatedMethodInfoByTargetName(targetName string, argCount int, matchArgCount bool) (bool, string) {
-	nodes := s.nodesForTargetName(targetName)
+func (s *sourceDeprecationState) deprecatedMethodInfoFromNodes(nodes []*ast.Node, argCount int, matchArgCount bool) (bool, string) {
 	hasSignature := false
 	for _, node := range nodes {
 		if node.Kind != ast.KindMethodDeclaration && node.Kind != ast.KindMethodSignature {
@@ -1694,8 +1774,7 @@ func (s *sourceDeprecationState) deprecatedMethodInfoByTargetName(targetName str
 	return found && allDeprecated, reason
 }
 
-func (s *sourceDeprecationState) deprecatedFunctionInfoByTargetName(targetName string, argCount int, matchArgCount bool) (bool, string) {
-	nodes := s.nodesForTargetName(targetName)
+func (s *sourceDeprecationState) deprecatedFunctionInfoFromNodes(nodes []*ast.Node, argCount int, matchArgCount bool) (bool, string) {
 	hasSignature := false
 	for _, node := range nodes {
 		if node.Kind != ast.KindFunctionDeclaration {
@@ -1734,8 +1813,7 @@ func (s *sourceDeprecationState) deprecatedFunctionInfoByTargetName(targetName s
 	return found && allDeprecated, reason
 }
 
-func (s *sourceDeprecationState) deprecatedPropertyInfoByTargetName(targetName string) (bool, string) {
-	nodes := s.nodesForTargetName(targetName)
+func (s *sourceDeprecationState) deprecatedPropertyInfoFromNodes(nodes []*ast.Node) (bool, string) {
 	found := false
 	allDeprecated := true
 	reason := ""
@@ -1762,6 +1840,9 @@ func (s *sourceDeprecationState) lookup(kind sourceDeprecationLookupKind, name s
 	if s == nil || s.typeChecker == nil || s.sourceFile == nil || name == "" {
 		return false, ""
 	}
+	if s.indexed && len(s.declsByName) == 0 {
+		return false, ""
+	}
 	targetName := normalizeComparableName(name)
 	if targetName == "" {
 		return false, ""
@@ -1775,23 +1856,43 @@ func (s *sourceDeprecationState) lookup(kind sourceDeprecationLookupKind, name s
 		argCount:      argCount,
 		matchArgCount: matchArgCount,
 	}
-	if info, ok := s.sourceDeprecationCache[key]; ok {
-		return info.isDeprecated, info.reason
+	if s.hasFirstLookup && s.firstLookupKey == key {
+		return s.firstLookupInfo.isDeprecated, s.firstLookupInfo.reason
+	}
+	if s.sourceDeprecationCache != nil {
+		if info, ok := s.sourceDeprecationCache[key]; ok {
+			return info.isDeprecated, info.reason
+		}
+	}
+	nodes := s.nodesForTargetName(targetName)
+	if len(nodes) == 0 {
+		if !s.hasFirstLookup {
+			s.hasFirstLookup = true
+			s.firstLookupKey = key
+			s.firstLookupInfo = sourceDeprecationInfo{}
+		}
+		return false, ""
 	}
 	info := sourceDeprecationInfo{}
 	switch kind {
 	case sourceDeprecationAny:
-		info.isDeprecated, info.reason = s.deprecatedInfoByTargetName(targetName, false)
+		info.isDeprecated, info.reason = s.deprecatedInfoFromNodes(nodes, false)
 	case sourceDeprecationVariable:
-		info.isDeprecated, info.reason = s.deprecatedVariableInfoByTargetName(targetName)
+		info.isDeprecated, info.reason = s.deprecatedVariableInfoFromNodes(nodes)
 	case sourceDeprecationStructuralProperty:
-		info.isDeprecated, info.reason = s.deprecatedStructuralPropertyInfoByTargetName(targetName)
+		info.isDeprecated, info.reason = s.deprecatedStructuralPropertyInfoFromNodes(nodes)
 	case sourceDeprecationMethod:
-		info.isDeprecated, info.reason = s.deprecatedMethodInfoByTargetName(targetName, argCount, matchArgCount)
+		info.isDeprecated, info.reason = s.deprecatedMethodInfoFromNodes(nodes, argCount, matchArgCount)
 	case sourceDeprecationFunction:
-		info.isDeprecated, info.reason = s.deprecatedFunctionInfoByTargetName(targetName, argCount, matchArgCount)
+		info.isDeprecated, info.reason = s.deprecatedFunctionInfoFromNodes(nodes, argCount, matchArgCount)
 	case sourceDeprecationProperty:
-		info.isDeprecated, info.reason = s.deprecatedPropertyInfoByTargetName(targetName)
+		info.isDeprecated, info.reason = s.deprecatedPropertyInfoFromNodes(nodes)
+	}
+	if !s.hasFirstLookup {
+		s.hasFirstLookup = true
+		s.firstLookupKey = key
+		s.firstLookupInfo = info
+		return info.isDeprecated, info.reason
 	}
 	if s.sourceDeprecationCache == nil {
 		s.sourceDeprecationCache = make(map[sourceDeprecationLookupKey]sourceDeprecationInfo)
