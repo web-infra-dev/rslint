@@ -41,3 +41,11 @@ func HasInitializedReclaimableCheckersForTest(t *testing.T, raw *compiler.Progra
 	}
 	return pool.view.Load() != nil
 }
+
+func HasCachedResolvedModuleFileForTest(p *Program, fileName string) bool {
+	if !p.IsValid() {
+		return false
+	}
+	_, ok := p.cache.resolvedModuleFiles.Load(fileName)
+	return ok
+}

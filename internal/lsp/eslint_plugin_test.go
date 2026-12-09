@@ -1040,9 +1040,9 @@ type retargetingConfigEvaluationFS struct {
 	configCalls      int
 }
 
-func (fsys *retargetingConfigEvaluationFS) Realpath(filePath string) string {
-	filePath = tspath.NormalizePath(filePath)
-	switch filePath {
+func (fsys *retargetingConfigEvaluationFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
+	switch normalized {
 	case fsys.targetPath:
 		return "/owner-a/src/index.ts"
 	case fsys.targetParentPath:
@@ -1054,7 +1054,7 @@ func (fsys *retargetingConfigEvaluationFS) Realpath(filePath string) string {
 		}
 		return "/owner-b"
 	default:
-		return filePath
+		return tspath.RootedPath(normalized)
 	}
 }
 
@@ -1152,17 +1152,17 @@ func TestNativeFixPassUsesFrozenTargetOverlay(t *testing.T) {
 	}
 }
 
-func (fsys *retargetingDocumentFS) Realpath(filePath string) string {
-	filePath = tspath.NormalizePath(filePath)
-	if filePath != fsys.targetPath {
-		return filePath
+func (fsys *retargetingDocumentFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
+	if normalized != fsys.targetPath {
+		return tspath.RootedPath(normalized)
 	}
 	index := fsys.targetCall
 	fsys.targetCall++
 	if index >= len(fsys.targets) {
 		index = len(fsys.targets) - 1
 	}
-	return fsys.targets[index]
+	return tspath.RootedPath(fsys.targets[index])
 }
 
 func TestComputeFixAllContentSharesFrozenTargetWithNativeAndPlugin(t *testing.T) {
@@ -2161,7 +2161,7 @@ func TestEditorPluginDiagnosticsAndFixAllPreserveJSXScope(t *testing.T) {
 	s := newTestServer()
 	s.cwd = root
 	s.fs = bundled.WrapFS(osvfs.FS())
-	s.defaultLibraryPath = bundled.LibPath()
+	s.defaultLibraryPath = bundled.LibPath().AsString()
 	s.initializeParams = &lsproto.InitializeParams{}
 	s.backgroundCtx = context.Background()
 	queue := make(chan *lsproto.Message, 10)

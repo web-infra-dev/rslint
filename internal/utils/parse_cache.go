@@ -13,6 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/project"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/zeebo/xxh3"
 )
@@ -342,14 +343,18 @@ func (c *ParseCache) bindSourceSnapshotFS(fs vfs.FS) bool {
 	return c.sourceFS == fs
 }
 
-// cachingCompilerHost overrides only GetSourceFile; the remaining
-// CompilerHost methods (FS, DefaultLibraryPath, GetCurrentDirectory, Trace,
+// cachingCompilerHost overrides GetSourceFile and forwards GetCurrentDirectory;
+// the remaining CompilerHost methods (FS, DefaultLibraryPath, Trace,
 // GetResolvedProjectReference) are delegated through interface embedding.
 type cachingCompilerHost struct {
 	compiler.CompilerHost
 	cache              *ParseCache
 	useSourceSnapshots bool
 	cacheAST           bool
+}
+
+func (h *cachingCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
+	return HostCurrentDirectory(h.CompilerHost)
 }
 
 // WithParseCache wraps host with the shared parse cache. A nil cache returns
@@ -397,7 +402,11 @@ func WithSourceSnapshots(host compiler.CompilerHost, cache *ParseCache) compiler
 // later consumed by compiler hosts. It does not parse or retain an AST.
 func (c *ParseCache) ReadSourceText(fsys vfs.FS, fileName string) (string, bool) {
 	if c == nil || !c.bindSourceSnapshotFS(fsys) {
-		return fsys.ReadFile(fileName)
+		rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
+		if !ok {
+			return "", false
+		}
+		return fsys.ReadFile(rooted)
 	}
 	snapshot, ok := c.acquireSourceSnapshot(fsys, c.currentSourceGeneration(), fileName)
 	return snapshot.text, ok
@@ -406,7 +415,7 @@ func (c *ParseCache) ReadSourceText(fsys vfs.FS, fileName string) (string, bool)
 func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
 	if h.useSourceSnapshots {
 		generation := h.cache.currentSourceGeneration() // I7: capture exactly one generation
-		snapshot, ok := h.cache.acquireSourceSnapshot(h.FS(), generation, opts.FileName)
+		snapshot, ok := h.cache.acquireSourceSnapshot(h.FS(), generation, opts.FileName.AsString())
 		if !ok {
 			return nil // I1: failed reads are never published
 		}
@@ -479,7 +488,11 @@ func (c *ParseCache) readAndPublishSourceSnapshot(
 		}
 	}()
 
-	text, ok := fsys.ReadFile(fileName)
+	rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
+	var text string
+	if ok {
+		text, ok = fsys.ReadFile(rooted)
+	}
 	if !ok {
 		flight.completed = true
 		completed = true

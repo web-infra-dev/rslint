@@ -14,7 +14,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // FinalCompilerOptions contains resolved values for consumers checking compiler
@@ -82,8 +81,13 @@ func runConfig(args []string, stdout, stderr io.Writer) int {
 	}
 	cwd = tspath.NormalizePath(cwd)
 	configPath = tspath.ResolvePath(cwd, configPath)
-	host := utils.CreateCompilerHost(cwd, cachedvfs.From(osvfs.FS()))
-	config, diagnostics := tsoptions.GetParsedCommandLineOfConfigFile(configPath, &core.CompilerOptions{}, nil, host, nil)
+	rootedConfigPath, ok := tspath.TryRootedFilePathFromAbsolute(configPath)
+	if !ok {
+		fmt.Fprintf(stderr, "invalid config path: %s\n", configPath)
+		return 1
+	}
+	host := tsoptions.NewDefaultParseConfigHost(cachedvfs.From(osvfs.FS()))
+	config, diagnostics := tsoptions.GetParsedCommandLineOfConfigFile(rootedConfigPath, &core.CompilerOptions{}, nil, host, nil)
 	if config != nil {
 		diagnostics = append(diagnostics, config.GetConfigFileParsingDiagnostics()...)
 	}
@@ -91,7 +95,7 @@ func runConfig(args []string, stdout, stderr io.Writer) int {
 		for _, diagnostic := range diagnostics {
 			path := configPath
 			if diagnostic.File() != nil {
-				path = diagnostic.File().FileName()
+				path = diagnostic.File().FileName().AsString()
 			}
 			fmt.Fprintf(stderr, "%s: TS%d: %s\n", path, diagnostic.Code(), diagnostic.String())
 		}

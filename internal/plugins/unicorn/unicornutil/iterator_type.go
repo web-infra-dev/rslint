@@ -88,13 +88,13 @@ func classifyIteratorSourceType(ctx *rule.RuleContext, expression *ast.Node, opt
 		}
 	case ast.KindIdentifier:
 		binding = ctx.Refs.ResolveInFile(node)
-		if binding == nil || len(binding.Declarations) != 1 {
+		if binding == nil || len(binding.Declarations()) != 1 {
 			return TypeUnknown
 		}
 		if class, ok := aliases[binding]; ok {
 			return class
 		}
-		declaration := binding.Declarations[0]
+		declaration := binding.Declarations()[0]
 		if declaration.Kind == ast.KindParameter || declaration.Kind == ast.KindVariableDeclaration {
 			annotation, _ = ValueTypeAnnotation(*ctx, declaration)
 		}
@@ -118,7 +118,7 @@ func classifyIteratorSourceType(ctx *rule.RuleContext, expression *ast.Node, opt
 
 // Follow an unchanged const after encountering an inconclusive annotation.
 func classifyIteratorConstInitializer(ctx *rule.RuleContext, symbol *ast.Symbol, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass) TypeClass {
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	if !ast.IsVariableDeclaration(declaration) || !ast.IsVarConst(declaration) {
 		return TypeUnknown
 	}
@@ -152,10 +152,10 @@ func classifyIteratorAlternatives(ctx *rule.RuleContext, left, right *ast.Node, 
 
 func iteratorReturnAnnotation(ctx *rule.RuleContext, callee *ast.Node) *ast.Node {
 	symbol := ctx.Refs.ResolveInFile(callee)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return nil
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	var function *ast.Node
 	switch declaration.Kind {
 	case ast.KindFunctionDeclaration, ast.KindFunctionExpression:

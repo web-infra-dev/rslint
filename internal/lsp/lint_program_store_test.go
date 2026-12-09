@@ -65,7 +65,7 @@ func TestClosedFirstBorrowFinalizerDoesNotInvalidateOrWatch(t *testing.T) {
 	// Record a missing-config probe on discoveryFS so finalize() would register a watcher
 	// and invalidate the store if updateOwner did not check document openness.
 	uncoveredProbe := tspath.ResolvePath(fixture.server.cwd, "uncovered-tsconfig.json")
-	request.discoveryFS.FileExists(uncoveredProbe)
+	request.discoveryFS.FileExists(tspath.RootedFilePathFromAbsolute(uncoveredProbe))
 
 	watchCallsBefore := fixture.watchCalls
 	generationBefore := fixture.store.generation
@@ -103,7 +103,7 @@ func TestStaleGenerationFinalizerDoesNotClaimOwner(t *testing.T) {
 		lspConfigTarget(fixture.sourcePath, fixture.server.cwd, fixture.server.fs),
 	)
 	r1.prepareOverlay()
-	r1.discoveryFS.FileExists(tspath.ResolvePath(fixture.server.cwd, "stale-probe.json"))
+	r1.discoveryFS.FileExists(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(fixture.server.cwd, "stale-probe.json")))
 
 	fixture.store.Invalidate()
 	replacement := fixture.load(t)
@@ -178,7 +178,7 @@ func newLintProgramStoreFixture(t *testing.T, source string) *lintProgramStoreFi
 	server := newTestServer()
 	server.cwd = root
 	server.fs = bundled.WrapFS(osvfs.FS())
-	server.defaultLibraryPath = bundled.LibPath()
+	server.defaultLibraryPath = bundled.LibPath().AsString()
 	server.initializeParams = &lsproto.InitializeParams{}
 	sourceURI := documentURIFromPath(sourcePath)
 	server.documents[sourceURI] = source
@@ -255,7 +255,7 @@ func TestLintProgramStoreReusesAndUpdatesSource(t *testing.T) {
 	if updated.Host() != first.Host() {
 		t.Fatal("source-only update replaced the stable compiler host")
 	}
-	sourceFile := updated.GetSourceFile(fixture.sourcePath)
+	sourceFile := updated.GetSourceFile(tspath.RootedFilePathFromAbsolute(fixture.sourcePath))
 	if sourceFile == nil {
 		t.Fatal("updated Program does not contain the lint target")
 	}
@@ -312,16 +312,18 @@ func TestLintProgramStorePreservesBorrowedDocumentSnapshot(t *testing.T) {
 	if oldState.tracker.FS != oldTracker {
 		t.Fatal("a second document replaced the borrowed filesystem tracker")
 	}
+	otherFile := tspath.RootedFilePathFromAbsolute(otherPath)
 	for _, check := range []struct {
 		program *compiler.Program
 		text    string
 	}{{first, initial}, {current, changed}} {
-		text, ok := check.program.Host().FS().ReadFile(otherPath)
-		if !ok || text != check.text || check.program.GetSourceFile(otherPath).Text() != check.text {
+		text, ok := check.program.Host().FS().ReadFile(otherFile)
+		if !ok || text != check.text || check.program.GetSourceFile(otherFile).Text() != check.text {
 			t.Fatal("a document observed another generation's source snapshot")
 		}
 	}
-	if current.GetSourceFile(fixture.sourcePath) != first.GetSourceFile(fixture.sourcePath) {
+	sourceFile := tspath.RootedFilePathFromAbsolute(fixture.sourcePath)
+	if current.GetSourceFile(sourceFile) != first.GetSourceFile(sourceFile) {
 		t.Fatal("rebuilding the host discarded safe unchanged-AST sharing")
 	}
 	finalizeOther()
@@ -446,7 +448,8 @@ func TestLintProgramStoreVirtualDependencyDirectoryAliasChangesTypes(t *testing.
 						t.Fatal("virtual dependency was selected as a lint root")
 					}
 				}
-				if diagnostics := first.GetSemanticDiagnostics(context.Background(), first.GetSourceFile(fixture.sourcePath)); len(diagnostics) != 0 {
+				rootedSource := tspath.RootedFilePathFromAbsolute(fixture.sourcePath)
+				if diagnostics := first.GetSemanticDiagnostics(context.Background(), first.GetSourceFile(rootedSource)); len(diagnostics) != 0 {
 					t.Fatalf("initial consumer diagnostics = %v", diagnostics)
 				}
 				const changed = "export const value = 123;\n"
@@ -454,7 +457,7 @@ func TestLintProgramStoreVirtualDependencyDirectoryAliasChangesTypes(t *testing.
 				fixture.store.DidChange(virtualURI, changed)
 				updated := load()
 				foundMismatch := false
-				for _, diagnostic := range updated.GetSemanticDiagnostics(context.Background(), updated.GetSourceFile(fixture.sourcePath)) {
+				for _, diagnostic := range updated.GetSemanticDiagnostics(context.Background(), updated.GetSourceFile(rootedSource)) {
 					foundMismatch = foundMismatch || diagnostic.Code() == 2322
 				}
 				if !foundMismatch {
@@ -463,14 +466,14 @@ func TestLintProgramStoreVirtualDependencyDirectoryAliasChangesTypes(t *testing.
 				fixture.server.documents[virtualURI] = original
 				fixture.store.DidChange(virtualURI, original)
 				restored := load()
-				if diagnostics := restored.GetSemanticDiagnostics(context.Background(), restored.GetSourceFile(fixture.sourcePath)); len(diagnostics) != 0 {
+				if diagnostics := restored.GetSemanticDiagnostics(context.Background(), restored.GetSourceFile(rootedSource)); len(diagnostics) != 0 {
 					t.Fatalf("consumer retained diagnostics after restoring dependency: %v", diagnostics)
 				}
 				delete(fixture.server.documents, virtualURI)
 				fixture.store.DidClose(virtualURI)
 				closed := load()
 				foundMissing := false
-				for _, diagnostic := range closed.GetSemanticDiagnostics(context.Background(), closed.GetSourceFile(fixture.sourcePath)) {
+				for _, diagnostic := range closed.GetSemanticDiagnostics(context.Background(), closed.GetSourceFile(rootedSource)) {
 					foundMissing = foundMissing || diagnostic.Code() == 2307
 				}
 				if !foundMissing {
@@ -506,7 +509,7 @@ func TestLintProgramStoreVirtualTargetDirectoryAliasReusesHost(t *testing.T) {
 	if updated == first || updated.Host() != first.Host() {
 		t.Fatal("virtual target edit did not update through the resident compiler host")
 	}
-	sourceFile := updated.GetSourceFile(fixture.sourcePath)
+	sourceFile := updated.GetSourceFile(tspath.RootedFilePathFromAbsolute(fixture.sourcePath))
 	if sourceFile == nil || sourceFile.Text() != changed {
 		t.Fatalf("virtual target source did not update: %v", sourceFile)
 	}
@@ -549,10 +552,11 @@ func TestLintProgramStoreSharesEditorProgramAcrossSelectionModes(t *testing.T) {
 	fixture.server.documents[fixture.sourceURI] = changed
 	fixture.store.DidChange(fixture.sourceURI, changed)
 	updated := loadService()
-	if updated == first || updated.GetSourceFile(fixture.sourcePath).Text() != changed {
+	rootedSource := tspath.RootedFilePathFromAbsolute(fixture.sourcePath)
+	if updated == first || updated.GetSourceFile(rootedSource).Text() != changed {
 		t.Fatal("service cache did not advance to the editor generation")
 	}
-	if first.GetSourceFile(fixture.sourcePath).Text() != original {
+	if first.GetSourceFile(rootedSource).Text() != original {
 		t.Fatal("updating the service cache mutated a previous Program")
 	}
 	if !fixture.store.Invalidate() || len(fixture.store.programs) != 0 {
@@ -626,10 +630,11 @@ func TestLintProgramStoreProjectServiceIgnoresPreviouslyLoadedReferences(t *test
 	if speculative.Options().ConfigFilePath != "" || !speculative.Options().NoResolve.IsTrue() {
 		t.Fatal("speculative generation bypassed disabled reference traversal")
 	}
-	if speculative.GetSourceFile(fileName).Text() != fixedContent || speculative.GetSourceFile(fileName) == first.GetSourceFile(fileName) {
+	rootedFile := tspath.RootedFilePathFromAbsolute(fileName)
+	if speculative.GetSourceFile(fileName).Text() != fixedContent || speculative.GetSourceFile(fileName) == first.GetSourceFile(rootedFile) {
 		t.Fatal("speculative generation reused resident text")
 	}
-	if first.GetSourceFile(fileName).Text() != server.documents[uri] {
+	if first.GetSourceFile(rootedFile).Text() != server.documents[uri] {
 		t.Fatal("speculative generation changed resident source text")
 	}
 }
@@ -642,7 +647,7 @@ func TestLintProgramStoreProjectServiceReselectsAfterConfigChanges(t *testing.T)
 	server := newTestServer()
 	server.cwd = directory
 	server.fs = bundled.WrapFS(osvfs.FS())
-	server.documents[uri], _ = server.fs.ReadFile(fileName)
+	server.documents[uri], _ = server.fs.ReadFile(tspath.RootedFilePathFromAbsolute(fileName))
 	store := newLintProgramStore(server)
 	store.coverage.watchFiles = func(context.Context, project.WatcherID, []*lsproto.FileSystemWatcher) error { return nil }
 	load := func(rootDir string) (selectedLintProject, error) {
@@ -706,7 +711,7 @@ func TestLintProgramStoreProjectServiceFinalizesSelectedProject(t *testing.T) {
 		t.Fatalf("built a Program beyond the metadata-selected project: selected=%s Programs=%v", selected.configPath, store.programs)
 	}
 	// Emulate a checker's lazy dependency read outside the existing coverage.
-	selected.program.Host().FS().FileExists(tspath.NormalizePath(filepath.Join(t.TempDir(), "lazy.d.ts")))
+	selected.program.Host().FS().FileExists(tspath.RootedFilePathFromAbsolute(filepath.Join(t.TempDir(), "lazy.d.ts")))
 	request.finalize()
 	if store.programs[selectedKey] != nil {
 		t.Fatal("selected fallback retained lazy reads predating watcher coverage")
@@ -740,28 +745,30 @@ func TestLintProgramStoreProjectServiceUpdatesReferencedSources(t *testing.T) {
 		return selected.program
 	}
 	first := load()
-	if first.GetSourceFile(referencePath).Text() != original {
+	rootedRef := tspath.RootedFilePathFromAbsolute(referencePath)
+	rootedFile := tspath.RootedFilePathFromAbsolute(fileName)
+	if first.GetSourceFile(rootedRef).Text() != original {
 		t.Fatal("initial service Program did not use referenced editor source")
 	}
-	if diagnostics := first.GetSemanticDiagnostics(context.Background(), first.GetSourceFile(fileName)); len(diagnostics) != 0 {
+	if diagnostics := first.GetSemanticDiagnostics(context.Background(), first.GetSourceFile(rootedFile)); len(diagnostics) != 0 {
 		t.Fatalf("initial semantic diagnostics=%v", diagnostics)
 	}
 	const changed = "export const value = false;\n"
 	server.documents[referenceURI] = changed
 	store.DidChange(referenceURI, changed)
 	updated := load()
-	if updated == first || updated.GetSourceFile(referencePath).Text() != changed {
+	if updated == first || updated.GetSourceFile(rootedRef).Text() != changed {
 		t.Fatal("referenced editor change did not advance the consuming Program")
 	}
-	if first.GetSourceFile(referencePath).Text() != original {
+	if first.GetSourceFile(rootedRef).Text() != original {
 		t.Fatal("reference update mutated the prior Program")
 	}
-	if !updated.IsSourceFromProjectReference(updated.GetSourceFile(referencePath).Path()) ||
-		updated.GetSourceFile(tspath.ResolvePath(directory, "lib/dist/value.d.ts")) != nil {
+	if !updated.IsSourceFromProjectReference(updated.GetSourceFile(rootedRef).PathKey()) ||
+		updated.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(directory, "lib/dist/value.d.ts"))) != nil {
 		t.Fatal("incremental update lost project source-reference semantics")
 	}
 	foundMismatch := false
-	for _, diagnostic := range updated.GetSemanticDiagnostics(context.Background(), updated.GetSourceFile(fileName)) {
+	for _, diagnostic := range updated.GetSemanticDiagnostics(context.Background(), updated.GetSourceFile(rootedFile)) {
 		foundMismatch = foundMismatch || diagnostic.Code() == 2322
 	}
 	if !foundMismatch {
@@ -877,7 +884,7 @@ func TestLintProgramStoreProjectServiceCaseInsensitiveIdentity(t *testing.T) {
 	store.coverage.watchFiles = func(context.Context, project.WatcherID, []*lsproto.FileSystemWatcher) error { return nil }
 	load := func(relativePath string) selectedLintProject {
 		fileName := tspath.ResolvePath(directory, relativePath)
-		server.documents[documentURIFromPath(fileName)], _ = server.fs.ReadFile(fileName)
+		server.documents[documentURIFromPath(fileName)], _ = server.fs.ReadFile(tspath.RootedFilePathFromAbsolute(fileName))
 		request := store.request(context.Background(), documentURIFromPath(fileName), lspConfigTarget(fileName, directory, server.fs))
 		defer request.finalize()
 		selected, err := selectLintProgramRequestForTest(request, directory)
@@ -1094,7 +1101,7 @@ func TestLintProgramStoreProjectServiceTracksMissingReferences(t *testing.T) {
 	store.coverage.watchFiles = func(context.Context, project.WatcherID, []*lsproto.FileSystemWatcher) error { return nil }
 	target := lspConfigTarget(tspath.ResolvePath(directory, "app/target.ts"), server.cwd, server.fs)
 	uri := documentURIFromPath(target.Path)
-	server.documents[uri], _ = server.fs.ReadFile(target.Path)
+	server.documents[uri], _ = server.fs.ReadFile(tspath.RootedFilePathFromAbsolute(target.Path))
 	load := func() (*compiler.Program, *lintProgramState) {
 		t.Helper()
 		request := store.request(context.Background(), uri, target)
@@ -1130,8 +1137,8 @@ func TestLintProgramStoreProjectServiceTracksMissingReferences(t *testing.T) {
 		t.Fatal("new reference reused the Program from its missing-config generation")
 	}
 	found := false
-	second.RangeResolvedProjectReference(func(_ tspath.Path, parsed, _ *tsoptions.ParsedCommandLine, _ int) bool {
-		if parsed != nil && lintProgramLexicalPathID(parsed.ConfigName(), server.fs) == lintProgramLexicalPathID(refPath, server.fs) {
+	second.RangeResolvedProjectReference(func(_ tspath.PathKey, parsed, _ *tsoptions.ParsedCommandLine, _ int) bool {
+		if parsed != nil && lintProgramLexicalPathID(parsed.ConfigName().AsString(), server.fs) == lintProgramLexicalPathID(refPath, server.fs) {
 			found = true
 		}
 		return true
@@ -1163,7 +1170,7 @@ func TestLintProgramStoreRebuildsForGraphChange(t *testing.T) {
 		t.Fatal("graph-changing edit retained the old Program")
 	}
 	if source := updated.GetSourceFile(
-		tspath.NormalizePath(dependencyPath),
+		tspath.RootedFilePathFromAbsolute(dependencyPath),
 	); source == nil {
 		t.Fatal("graph-changing edit did not load the new dependency")
 	}
@@ -1177,7 +1184,7 @@ func TestLintProgramStoreRebuildsForGraphChange(t *testing.T) {
 		Type: lsproto.FileChangeTypeChanged,
 	}})
 	reloaded := fixture.load(t)
-	dependency := reloaded.GetSourceFile(tspath.NormalizePath(dependencyPath))
+	dependency := reloaded.GetSourceFile(tspath.RootedFilePathFromAbsolute(dependencyPath))
 	if dependency == nil || dependency.Text() != changedDependency {
 		t.Fatal("watched dependency change was not visible after rebuild")
 	}
@@ -1253,7 +1260,7 @@ func TestLintProgramStoreWatchesMissingProjectConfig(t *testing.T) {
 	}}) {
 		t.Fatal("new config did not request a refresh")
 	}
-	if selected := load(); selected.program == nil || selected.program.GetSourceFile(fixture.sourcePath) == nil {
+	if selected := load(); selected.program == nil || selected.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fixture.sourcePath)) == nil {
 		t.Fatal("new project was not selected")
 	}
 }
@@ -1519,7 +1526,7 @@ func TestLintProgramStoreWatcherFailureFallsBackToFreshPrograms(t *testing.T) {
 			failed := false
 			fixture.store.coverage.watchFiles = func(_ context.Context, _ project.WatcherID, watchers []*lsproto.FileSystemWatcher) error {
 				for _, watcher := range watchers {
-					if phase == "metadata" || project.FileSystemWatcherGlobString(watcher) == bundled.LibPath()+"/**/*" {
+					if phase == "metadata" || project.FileSystemWatcherGlobString(watcher) == bundled.LibPath().AsString()+"/**/*" {
 						failed = true
 						return errors.New("watch registration failed")
 					}
@@ -1557,7 +1564,7 @@ func TestLintProgramStoreCancellationKeepsCacheRecoverable(t *testing.T) {
 				shouldCancel := phase == "metadata" || phase == "dependency" && counted.reads.Load() > 0 || finalizing
 				if phase == "preparation" {
 					for _, watcher := range watchers {
-						shouldCancel = shouldCancel || project.FileSystemWatcherGlobString(watcher) == bundled.LibPath()+"/**/*"
+						shouldCancel = shouldCancel || project.FileSystemWatcherGlobString(watcher) == bundled.LibPath().AsString()+"/**/*"
 					}
 				}
 				if shouldCancel {
@@ -1577,7 +1584,7 @@ func TestLintProgramStoreCancellationKeepsCacheRecoverable(t *testing.T) {
 				t.Fatal(err)
 			}
 			if strings.HasSuffix(phase, "finalization") {
-				probe := tspath.ResolvePath(tspath.NormalizePath(t.TempDir()), "missing.ts")
+				probe := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(tspath.NormalizePath(t.TempDir()), "missing.ts"))
 				if phase == "discovery finalization" {
 					request.discoveryFS.FileExists(probe)
 				} else {
@@ -1650,7 +1657,7 @@ func TestLintProgramStoreOpeningNewIncludedFileRebuilds(t *testing.T) {
 	if rebuilt == first {
 		t.Fatal("newly included source did not rebuild the Program")
 	}
-	if sourceFile == nil || lintProgramLexicalPathID(sourceFile.FileName(), fixture.server.fs) != lintProgramLexicalPathID(newPath, fixture.server.fs) {
+	if sourceFile == nil || lintProgramLexicalPathID(sourceFile.FileName().AsString(), fixture.server.fs) != lintProgramLexicalPathID(newPath, fixture.server.fs) {
 		t.Fatalf("newly included source missing from rebuilt Program: %v", sourceFile)
 	}
 }
@@ -1699,7 +1706,7 @@ func TestLintProgramStoreOpeningNewImportedFileRebuildsBeforeWatchEvent(t *testi
 		t.Fatal("newly resolved import did not rebuild the Program")
 	}
 	if sourceFile == nil ||
-		lintProgramLexicalPathID(sourceFile.FileName(), fixture.server.fs) != lintProgramLexicalPathID(importedPath, fixture.server.fs) {
+		lintProgramLexicalPathID(sourceFile.FileName().AsString(), fixture.server.fs) != lintProgramLexicalPathID(importedPath, fixture.server.fs) {
 		t.Fatalf("newly resolved import missing from rebuilt Program: %v", sourceFile)
 	}
 }
@@ -1740,7 +1747,7 @@ type realpathCountingFS struct {
 	calls int
 }
 
-func (fs *realpathCountingFS) Realpath(path string) string {
+func (fs *realpathCountingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	fs.calls++
 	return fs.FS.Realpath(path)
 }
@@ -1753,22 +1760,22 @@ type retargetingLintProgramFS struct {
 	targetCall int
 }
 
-func (fs *retargetingLintProgramFS) Realpath(filePath string) string {
-	if tspath.NormalizePath(filePath) != fs.targetPath {
+func (fs *retargetingLintProgramFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	if tspath.NormalizePath(filePath.AsString()) != fs.targetPath {
 		return fs.FS.Realpath(filePath)
 	}
 	fs.targetCall++
 	if fs.targetCall == 1 {
-		return fs.firstPath
+		return tspath.RootedPath(fs.firstPath)
 	}
-	return fs.laterPath
+	return tspath.RootedPath(fs.laterPath)
 }
 
 func TestLintProgramStoreReusesFrozenTargetForResidentAndRebuild(t *testing.T) {
 	const content = "export const value = 1;\n"
 	fixture := newLintProgramStoreFixture(t, content)
 	fixture.load(t)
-	canonicalPath := tspath.NormalizePath(fixture.server.fs.Realpath(fixture.sourcePath))
+	canonicalPath := tspath.NormalizePath(fixture.server.fs.Realpath(tspath.RootedPathFromAbsolute(fixture.sourcePath)).AsString())
 	laterPath := tspath.NormalizePath(filepath.Join(filepath.Dir(fixture.sourcePath), "moved.ts"))
 	if err := os.WriteFile(laterPath, []byte("export const moved = 2;\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1877,8 +1884,8 @@ func TestLintProgramStoreColdLookupsKeepFrozenOverlaysAndRefreshDisk(t *testing.
 	// An unrelated change takes the canonical fallback in both Programs. Their
 	// disk cache is shared, but the moved source's frozen identities must differ.
 	fixture.store.DidChange(queryURI, content)
-	firstCanonical := tspath.NormalizePath(fixture.server.fs.Realpath(firstPath))
-	secondCanonical := tspath.NormalizePath(fixture.server.fs.Realpath(secondPath))
+	firstCanonical := tspath.NormalizePath(fixture.server.fs.Realpath(tspath.RootedPathFromAbsolute(firstPath)).AsString())
+	secondCanonical := tspath.NormalizePath(fixture.server.fs.Realpath(tspath.RootedPathFromAbsolute(secondPath)).AsString())
 	for _, test := range []struct {
 		configPath, own, other string
 		program                *compiler.Program
@@ -1887,11 +1894,11 @@ func TestLintProgramStoreColdLookupsKeepFrozenOverlaysAndRefreshDisk(t *testing.
 		{secondConfig, secondCanonical, firstCanonical, second},
 	} {
 		state := fixture.store.programs[lintProgramLexicalPathID(test.configPath, fixture.server.fs)]
-		if state == nil || test.program.GetSourceFile(test.own) != nil {
+		if state == nil || test.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(test.own)) != nil {
 			t.Fatal("fixture must retain the lexical source and require canonical lookup")
 		}
 		source := state.sources.CanonicalSourceFile(test.own)
-		if source == nil || source != test.program.GetSourceFile(fixture.sourcePath) || source.Text() != content {
+		if source == nil || source != test.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fixture.sourcePath)) || source.Text() != content {
 			t.Fatalf("project %q lost its own frozen source binding", test.configPath)
 		}
 		if state.sources.CanonicalSourceFile(test.other) != nil {
@@ -2005,7 +2012,7 @@ func TestLintProgramStoreWatchesExternalEmptyIncludeDirectory(t *testing.T) {
 	server := newTestServer()
 	server.cwd = workspace
 	server.fs = bundled.WrapFS(osvfs.FS())
-	server.defaultLibraryPath = bundled.LibPath()
+	server.defaultLibraryPath = bundled.LibPath().AsString()
 	server.initializeParams = &lsproto.InitializeParams{}
 	sourceURI := documentURIFromPath(sourcePath)
 	server.documents[sourceURI] = content
@@ -2038,8 +2045,8 @@ func TestLintProgramStoreWatchesExternalEmptyIncludeDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	finalize()
-	if realPath := server.fs.Realpath(shared); realPath != "" {
-		shared = realPath
+	if realPath := server.fs.Realpath(tspath.RootedPathFromAbsolute(shared)); realPath != "" {
+		shared = realPath.AsString()
 	}
 	shared = strings.ToLower(filepath.ToSlash(shared))
 	for _, glob := range watcherGlobs {
@@ -2062,8 +2069,8 @@ type lintProgramSourceCountingFS struct {
 	reads  atomic.Int32
 }
 
-func (fs *lintProgramSourceCountingFS) ReadFile(path string) (string, bool) {
-	if lintProgramLexicalPathID(path, fs.FS) == lintProgramLexicalPathID(fs.source, fs.FS) {
+func (fs *lintProgramSourceCountingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if lintProgramLexicalPathID(path.AsString(), fs.FS) == lintProgramLexicalPathID(fs.source, fs.FS) {
 		fs.reads.Add(1)
 	}
 	return fs.FS.ReadFile(path)
@@ -2086,7 +2093,7 @@ func TestLintProgramStorePreparesBeforeSourceReads(t *testing.T) {
 	prepared := false
 	fixture.store.coverage.watchFiles = func(_ context.Context, _ project.WatcherID, watchers []*lsproto.FileSystemWatcher) error {
 		for _, watcher := range watchers {
-			if project.FileSystemWatcherGlobString(watcher) == bundled.LibPath()+"/**/*" {
+			if project.FileSystemWatcherGlobString(watcher) == bundled.LibPath().AsString()+"/**/*" {
 				if counted.reads.Load() != 0 {
 					t.Fatal("prepared coverage after reading sources")
 				}
@@ -2104,7 +2111,7 @@ func TestLintProgramStorePreparesBeforeSourceReads(t *testing.T) {
 	if reads != 1 {
 		t.Fatalf("got %d source reads after first load; want 1", reads)
 	}
-	source := program.GetSourceFile(dependency)
+	source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(dependency))
 	if source == nil || source.Text() != "export const value = 2;\n" {
 		t.Fatal("first build missed a change during preparation")
 	}
@@ -2162,7 +2169,7 @@ func TestLintProgramStoreUnpredictedCoverage(t *testing.T) {
 				}
 				return
 			}
-			source := program.GetSourceFile(external)
+			source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(external))
 			if source == nil || source.Text() != want {
 				t.Fatal("retry did not observe the registration-gap change")
 			}
@@ -2173,7 +2180,7 @@ func TestLintProgramStoreUnpredictedCoverage(t *testing.T) {
 				if len(fixture.store.programs) != 0 {
 					t.Fatal("retained a Program built before its final coverage")
 				}
-				if source := program.GetSourceFile(next); source == nil || source.Text() != changed {
+				if source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(next)); source == nil || source.Text() != changed {
 					t.Fatal("second build omitted the new dependency")
 				}
 			} else if len(fixture.store.programs) != 1 {
@@ -2190,7 +2197,7 @@ func TestLintProgramCoveragePreparationPaths(t *testing.T) {
 				server := newTestServer()
 				server.cwd = root + "/repo"
 				server.fs = &mockFS{}
-				server.defaultLibraryPath = bundled.LibPath()
+				server.defaultLibraryPath = bundled.LibPath().AsString()
 				coverage := newLintProgramCoverage(server)
 				coverage.relativePatternSupport = relative
 				calls := 0
@@ -2205,14 +2212,20 @@ func TestLintProgramCoveragePreparationPaths(t *testing.T) {
 				for range 2 {
 					coverage.prepareProgram(context.Background(), server.cwd+"/app")
 				}
-				want := []string{root + "/repo/**/*", root + "/node_modules/**/*", bundled.LibPath() + "/**/*"}
+				if root == "//server/share/work" {
+					// TypeScript 7.1+ blocks network/UNC paths from watcher registration.
+					added, safe, err := coverage.ensure(context.Background(), []string{server.cwd + "/app/index.ts"}, server.cwd+"/app")
+					if err != nil || added || safe || calls != 0 {
+						t.Fatalf("network path ensure: added=%v safe=%v err=%v calls=%d patterns=%v", added, safe, err, calls, got)
+					}
+					return
+				}
+				want := []string{root + "/repo/**/*", root + "/node_modules/**/*", bundled.LibPath().AsString() + "/**/*"}
 				switch root {
 				case "/work":
 					want = append(want, "/node_modules/**/*")
 				case "C:/work":
 					want = append(want, "C:/node_modules/**/*")
-				default:
-					want = append(want, "//server/share/node_modules/**/*", "//server/node_modules/**/*")
 				}
 				if calls != 1 || len(got) != len(want) {
 					t.Fatalf("registrations=%d patterns=%v; want one registration of %v", calls, got, want)
@@ -2236,7 +2249,7 @@ func TestLintProgramStorePreparationFailureIsOptional(t *testing.T) {
 	fixture.store.coverage.watchFiles = func(_ context.Context, _ project.WatcherID, watchers []*lsproto.FileSystemWatcher) error {
 		for _, watcher := range watchers {
 			// This noLib project never reads the predicted default-library location.
-			if project.FileSystemWatcherGlobString(watcher) == bundled.LibPath()+"/**/*" {
+			if project.FileSystemWatcherGlobString(watcher) == bundled.LibPath().AsString()+"/**/*" {
 				rejected = true
 				return errors.New("predicted location unavailable")
 			}

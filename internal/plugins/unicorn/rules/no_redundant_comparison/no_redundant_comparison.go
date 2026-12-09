@@ -185,8 +185,8 @@ func hasStableEvaluation(ctx rule.RuleContext, node *ast.Node, evaluator *utils.
 		if symbol == nil {
 			return false
 		}
-		if !ctx.Refs.HasNonGlobalProgramScope() && symbol.Flags&(ast.SymbolFlagsFunctionScopedVariable|ast.SymbolFlagsFunction) != 0 {
-			for _, declaration := range symbol.Declarations {
+		if !ctx.Refs.HasNonGlobalProgramScope() && symbol.Flags()&(ast.SymbolFlagsFunctionScopedVariable|ast.SymbolFlagsFunction) != 0 {
+			for _, declaration := range symbol.Declarations() {
 				if scope := utils.FindEnclosingScope(declaration); scope != nil && scope.Kind == ast.KindSourceFile {
 					return false
 				}

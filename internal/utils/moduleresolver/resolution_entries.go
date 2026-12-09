@@ -67,9 +67,7 @@ func (resolver *nodeResolver) aliasField(request, directory string, file bool) (
 			return Result{}, false
 		}
 		absolute := tspath.ResolvePath(directory, request)
-		inner = tspath.GetRelativePathFromDirectory(pkg.Directory(), absolute, tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: resolver.filesystem().UseCaseSensitiveFileNames(),
-		})
+		inner = tspath.GetRelativePathFromDirectory(pkg.Directory(), absolute, resolver.filesystem().CaseSensitivity())
 		if file {
 			inner = "./" + inner
 		}
@@ -110,7 +108,7 @@ func (f *nodeResolutionFS) isDirectoryIndex(logical, physical string) bool {
 		return true
 	}
 	canonical := func(name string) string {
-		return tspath.GetCanonicalFileName(tspath.NormalizePath(name), f.UseCaseSensitiveFileNames())
+		return f.CaseSensitivity().Canonicalize(tspath.NormalizePath(name))
 	}
 	request := canonical(f.request)
 	if tspath.IsExternalModuleNameRelative(f.request) {
@@ -157,7 +155,7 @@ func hasExplicitTargetExtension(request string) bool {
 
 func (f *nodeResolutionFS) matchesTSTarget(logical, rawRequest, suffix string) bool {
 	canonical := func(name string) string {
-		return tspath.GetCanonicalFileName(tspath.NormalizePath(name), f.UseCaseSensitiveFileNames())
+		return f.CaseSensitivity().Canonicalize(tspath.NormalizePath(name))
 	}
 	isDirProbe := strings.HasPrefix(suffix, "/")
 	if !isDirProbe && (len(f.activeDirectories) != 0 || tspath.HasTrailingDirectorySeparator(rawRequest)) {

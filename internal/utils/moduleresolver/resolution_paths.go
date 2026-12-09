@@ -8,7 +8,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/module"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -17,7 +16,7 @@ import (
 type PathAliasResolver struct {
 	program  *program.Program
 	patterns *module.ParsedPatterns
-	resolver *module.Resolver
+	resolver *module.DefaultResolver
 }
 
 func NewPathAliasResolver(p *program.Program) *PathAliasResolver {
@@ -49,20 +48,22 @@ func (r *PathAliasResolver) HasAliasAt(sourceFile *ast.SourceFile, name string, 
 		aliasOptions := options.Clone()
 		aliasOptions.Paths = nil
 		aliasOptions.RootDirs = nil
-		host := utils.CreateCompilerHost(p.CurrentDirectory(), p.FS())
-		r.resolver = module.NewResolver(host, aliasOptions, "", "", nil)
+		r.resolver = module.NewResolver(module.ResolverOptions{
+			Host:            &nodeResolutionHost{fs: p.FS(), cwd: rootedDirOrRoot(p.CurrentDirectory())},
+			CompilerOptions: aliasOptions,
+		})
 	}
 	fileName := sourceFile.FileName()
 	if options.PreserveSymlinks != core.TSTrue {
-		if realPath := p.FS().Realpath(fileName); realPath != "" {
-			fileName = realPath
+		if realPath := p.FS().Realpath(fileName.AsPath()); realPath != "" {
+			fileName = tspath.RootedFilePathFromPath(realPath)
 		}
 	}
 	mode := p.GetModeForUsageLocation(sourceFile, source.Specifier())
-	base := options.GetPathsBasePath(p.CurrentDirectory())
+	base := options.GetPathsBasePath(rootedDirOrRoot(p.CurrentDirectory()))
 	for _, target := range options.Paths.GetOrZero(pattern.Text) {
-		candidate := tspath.ResolvePath(base, strings.Replace(target, "*", pattern.MatchedText(name), 1))
-		if resolved, _ := r.resolver.ResolveModuleName(candidate, fileName, mode, nil); resolved.IsResolved() {
+		candidate := tspath.ResolvePath(base.AsString(), strings.Replace(target, "*", pattern.MatchedText(name), 1))
+		if resolved, _, _ := r.resolver.ResolveModuleName(candidate, fileName, mode, nil); resolved.IsResolved() {
 			return true
 		}
 	}

@@ -17,7 +17,7 @@ func TestStaticCallEscapeScanCost(t *testing.T) {
 	for _, length := range []int{8, 16, 32, 64, 128} {
 		t.Run(strconv.Itoa(length), func(t *testing.T) {
 			code := "unknown" + strings.Repeat(".slice()", length) + ";"
-			source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/chain.ts", Path: "/chain.ts"}, code, core.ScriptKindTS)
+			source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/chain.ts", PathKey: "/chain.ts"}, code, core.ScriptKindTS)
 			resolver := &countingStaticReferenceResolver{}
 			evaluator := NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver)
 			evaluator.ensureReferenceFlags()
@@ -46,7 +46,7 @@ func TestStaticReferenceScanCacheIsolation(t *testing.T) {
 	fs := NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
 	program, err := CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", CreateCompilerHost(rootDir.Dir, fs))
 	assert.NilError(t, err, "couldn't create program")
-	source := program.GetSourceFile(filePath)
+	source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	assert.Assert(t, source != nil)
 	typeChecker, done := program.GetTypeChecker(t.Context())
 	defer done()

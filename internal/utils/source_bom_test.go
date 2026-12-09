@@ -98,10 +98,10 @@ func TestSourceHasBOMFromOverlay(t *testing.T) {
 
 	// The text handed to the parser never carries the mark, whichever side it
 	// came from, so offsets measured against it agree across both shapes.
-	if text, _ := fs.ReadFile(cleanOnDisk); text != "let a = 1;\n" {
+	if text, _ := fs.ReadFile(tspath.RootedFilePathFromAbsolute(cleanOnDisk)); text != "let a = 1;\n" {
 		t.Errorf("overlay ReadFile = %q, want the text without its mark", text)
 	}
-	if size := fs.Stat(cleanOnDisk).Size(); size != int64(len("let a = 1;\n")) {
+	if size := fs.Stat(tspath.RootedPathFromAbsolute(cleanOnDisk)).Size(); size != int64(len("let a = 1;\n")) {
 		t.Errorf("overlay Stat size = %d, want the size without the mark", size)
 	}
 
@@ -530,13 +530,13 @@ func TestBOMTrackingDiskFSParityAndZeroReopen(t *testing.T) {
 	for i, tc := range cases {
 		path := writeTestFile(t, dir, tc.fileName, tc.raw)
 
-		wantFile, wantFileOK := baselineFS.ReadFile(path)
+		wantFile, wantFileOK := baselineFS.ReadFile(tspath.RootedFilePathFromAbsolute(path))
 		wantDiskBOM, wantDiskBOMErr := ReadSourceBOM(baselineFS, path)
 		if !wantFileOK || wantDiskBOMErr != nil {
 			t.Fatalf("%s: baseline osvfs failed: ok=%v err=%v", tc.name, wantFileOK, wantDiskBOMErr)
 		}
 
-		gotText, gotOK := fsys.ReadFile(path)
+		gotText, gotOK := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(path))
 		if !gotOK || gotText != tc.wantText || gotText != wantFile {
 			t.Fatalf("%s: ReadFile = (%q, %v), want (%q, true) and osvfs %q", tc.name, gotText, gotOK, tc.wantText, wantFile)
 		}
@@ -614,13 +614,13 @@ func TestBOMTrackingDiskFSUnreadFallbackAndErrors(t *testing.T) {
 
 	// Missing files and directories return ok=false on ReadFile and do not error
 	// on missing-file ReadSourceBOM.
-	if _, ok := fsys.ReadFile(missing); ok {
+	if _, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(missing)); ok {
 		t.Fatal("ReadFile succeeded for missing file")
 	}
 	if has, err := ReadSourceBOM(fsys, missing); has || err != nil {
 		t.Fatalf("missing ReadSourceBOM = (%v, %v), want (false, nil)", has, err)
 	}
-	if _, ok := fsys.ReadFile(tspath.NormalizePath(dir)); ok {
+	if _, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(tspath.NormalizePath(dir))); ok {
 		t.Fatal("ReadFile succeeded for directory")
 	}
 
@@ -647,7 +647,7 @@ func TestBOMTrackingDiskFSUnreadFallbackAndErrors(t *testing.T) {
 
 		// Failed initial ReadFile must not cache false and mask the error.
 		failNext = true
-		if _, ok := wrapped.ReadFile(marked); ok {
+		if _, ok := wrapped.ReadFile(tspath.RootedFilePathFromAbsolute(marked)); ok {
 			t.Fatal("ReadFile unexpectedly succeeded while failing")
 		}
 		if text, err := RestoreSourceBOM(wrapped, marked, "let x = 1;\n"); text != "" || !errors.Is(err, syscall.EMFILE) {
@@ -656,7 +656,7 @@ func TestBOMTrackingDiskFSUnreadFallbackAndErrors(t *testing.T) {
 
 		// Successful ReadFile caches BOM; a later failed ReadFile invalidates it.
 		failNext = false
-		if text, ok := wrapped.ReadFile(marked); !ok || text != "let x = 1;\n" {
+		if text, ok := wrapped.ReadFile(tspath.RootedFilePathFromAbsolute(marked)); !ok || text != "let x = 1;\n" {
 			t.Fatalf("ReadFile = (%q, %v), want success", text, ok)
 		}
 		if text, err := RestoreSourceBOM(wrapped, marked, "let x = 1;\n"); text != BOM+"let x = 1;\n" || err != nil {
@@ -664,7 +664,7 @@ func TestBOMTrackingDiskFSUnreadFallbackAndErrors(t *testing.T) {
 		}
 
 		failNext = true
-		if _, ok := wrapped.ReadFile(marked); ok {
+		if _, ok := wrapped.ReadFile(tspath.RootedFilePathFromAbsolute(marked)); ok {
 			t.Fatal("second ReadFile unexpectedly succeeded while failing")
 		}
 		if text, err := RestoreSourceBOM(wrapped, marked, "let x = 1;\n"); text != "" || !errors.Is(err, syscall.EMFILE) {
@@ -691,8 +691,8 @@ func TestBundledFSReadSourceBOM(t *testing.T) {
 	fsys := BundledFS(CachedFS(failingBOMSource{FS: osvfs.FS(), err: sentinel}))
 
 	if bundled.Embedded {
-		libFile := tspath.CombinePaths(bundled.LibPath(), "lib.d.ts")
-		if _, ok := fsys.ReadFile(libFile); !ok {
+		libFile := tspath.CombinePaths(bundled.LibPath().AsString(), "lib.d.ts")
+		if _, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(libFile)); !ok {
 			t.Fatalf("ReadFile(%q) failed", libFile)
 		}
 		if has, err := ReadSourceBOM(fsys, libFile); has || err != nil {
@@ -728,7 +728,7 @@ func TestBOMTrackingDiskFSInvalidationAndFixGenerations(t *testing.T) {
 	}
 
 	// Trailing-slash ReadFile normalizes to the same key.
-	if _, ok := fsys.ReadFile(fileB + "/"); !ok {
+	if _, ok := fsys.ReadFile(tspath.RootedFilePath(fileB + "/")); !ok {
 		t.Fatal("ReadFile(fileB/) failed")
 	}
 	if has, err := ReadSourceBOM(fsys, fileB); !has || err != nil || fallback.calls.Load() != 0 {
@@ -736,19 +736,19 @@ func TestBOMTrackingDiskFSInvalidationAndFixGenerations(t *testing.T) {
 	}
 
 	// WriteFile invalidates cached BOM in both directions.
-	if _, ok := fsys.ReadFile(fileA); !ok {
+	if _, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(fileA)); !ok {
 		t.Fatal("ReadFile(fileA) failed")
 	}
 	if has, err := ReadSourceBOM(fsys, fileA); !has || err != nil {
 		t.Fatalf("initial ReadSourceBOM(fileA) = (%v, %v), want (true, nil)", has, err)
 	}
-	if err := fsys.WriteFile(fileA, "let a = 1;\n"); err != nil {
+	if err := fsys.WriteFile(tspath.RootedFilePathFromAbsolute(fileA), "let a = 1;\n"); err != nil {
 		t.Fatalf("WriteFile(fileA) unmarked: %v", err)
 	}
 	if has, err := ReadSourceBOM(fsys, fileA); has || err != nil {
 		t.Fatalf("post-WriteFile unmarked ReadSourceBOM(fileA) = (%v, %v), want (false, nil)", has, err)
 	}
-	if err := fsys.WriteFile(fileA, BOM+"let a = 1;\n"); err != nil {
+	if err := fsys.WriteFile(tspath.RootedFilePathFromAbsolute(fileA), BOM+"let a = 1;\n"); err != nil {
 		t.Fatalf("WriteFile(fileA) marked: %v", err)
 	}
 	if has, err := ReadSourceBOM(fsys, fileA); !has || err != nil {
@@ -756,13 +756,13 @@ func TestBOMTrackingDiskFSInvalidationAndFixGenerations(t *testing.T) {
 	}
 
 	// AppendFile invalidates cached BOM (empty file gaining a BOM).
-	if _, ok := fsys.ReadFile(emptyFile); !ok {
+	if _, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(emptyFile)); !ok {
 		t.Fatal("ReadFile(emptyFile) failed")
 	}
 	if has, err := ReadSourceBOM(fsys, emptyFile); has || err != nil {
 		t.Fatalf("initial ReadSourceBOM(emptyFile) = (%v, %v), want (false, nil)", has, err)
 	}
-	if err := fsys.AppendFile(emptyFile, BOM+"const x = 1;\n"); err != nil {
+	if err := fsys.AppendFile(tspath.RootedFilePathFromAbsolute(emptyFile), BOM+"const x = 1;\n"); err != nil {
 		t.Fatalf("AppendFile(emptyFile): %v", err)
 	}
 	if has, err := ReadSourceBOM(fsys, emptyFile); !has || err != nil {
@@ -770,13 +770,13 @@ func TestBOMTrackingDiskFSInvalidationAndFixGenerations(t *testing.T) {
 	}
 
 	// Remove invalidates both direct files and descendants of a removed directory.
-	if _, ok := fsys.ReadFile(nestedFile); !ok {
+	if _, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(nestedFile)); !ok {
 		t.Fatal("ReadFile(nestedFile) failed")
 	}
 	if has, err := ReadSourceBOM(fsys, nestedFile); !has || err != nil {
 		t.Fatalf("initial ReadSourceBOM(nestedFile) = (%v, %v), want (true, nil)", has, err)
 	}
-	if err := fsys.Remove(tspath.NormalizePath(subDir)); err != nil {
+	if err := fsys.Remove(tspath.RootedPathFromAbsolute(tspath.NormalizePath(subDir))); err != nil {
 		t.Fatalf("Remove(subDir): %v", err)
 	}
 	if has, err := ReadSourceBOM(fsys, nestedFile); has || err != nil {
@@ -787,10 +787,10 @@ func TestBOMTrackingDiskFSInvalidationAndFixGenerations(t *testing.T) {
 	// for edited files while preserving pass 1's snapshot for unedited siblings,
 	// and a fresh generation observes newly written disk contents.
 	gen1 := NewCachedDiskFS()
-	if _, ok := gen1.ReadFile(fileA); !ok {
+	if _, ok := gen1.ReadFile(tspath.RootedFilePathFromAbsolute(fileA)); !ok {
 		t.Fatal("gen1 ReadFile(fileA) failed")
 	}
-	if _, ok := gen1.ReadFile(fileB); !ok {
+	if _, ok := gen1.ReadFile(tspath.RootedFilePathFromAbsolute(fileB)); !ok {
 		t.Fatal("gen1 ReadFile(fileB) failed")
 	}
 
@@ -808,7 +808,7 @@ func TestBOMTrackingDiskFSInvalidationAndFixGenerations(t *testing.T) {
 		t.Fatalf("commit fileA: %v", err)
 	}
 	gen2 := NewCachedDiskFS()
-	if text, ok := gen2.ReadFile(fileA); !ok || text != "let a = 1;\n" {
+	if text, ok := gen2.ReadFile(tspath.RootedFilePathFromAbsolute(fileA)); !ok || text != "let a = 1;\n" {
 		t.Fatalf("gen2 ReadFile(fileA) = (%q, %v), want unmarked committed text", text, ok)
 	}
 	if has, err := ReadSourceBOM(gen2, fileA); has || err != nil {
@@ -821,8 +821,11 @@ type stubCaseSensitivityFS struct {
 	caseSensitive bool
 }
 
-func (f stubCaseSensitivityFS) UseCaseSensitiveFileNames() bool {
-	return f.caseSensitive
+func (f stubCaseSensitivityFS) CaseSensitivity() tspath.CaseSensitivity {
+	if f.caseSensitive {
+		return tspath.CaseSensitive
+	}
+	return tspath.CaseInsensitive
 }
 
 func TestBOMTrackingDiskFSCaseSensitivityAndWindowsPaths(t *testing.T) {
@@ -989,8 +992,8 @@ func TestBOMTrackingDiskFSConcurrent(t *testing.T) {
 			if round%2 == 0 {
 				content = BOM + content
 			}
-			_ = fsys.WriteFile(mutablePath, content)
-			_, _ = fsys.ReadFile(mutablePath)
+			_ = fsys.WriteFile(tspath.RootedFilePathFromAbsolute(mutablePath), content)
+			_, _ = fsys.ReadFile(tspath.RootedFilePathFromAbsolute(mutablePath))
 			_, _ = ReadSourceBOM(fsys, mutablePath)
 		}
 	}()
@@ -1002,7 +1005,7 @@ func TestBOMTrackingDiskFSConcurrent(t *testing.T) {
 				idx := (worker + round) % fileCount
 				path := paths[idx]
 				wantBOM := idx%2 == 0
-				text, ok := fsys.ReadFile(path)
+				text, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(path))
 				if !ok || text != "export const v = 1;\n" {
 					t.Errorf("worker %d ReadFile(%s) = (%q, %v)", worker, path, text, ok)
 					return
@@ -1051,12 +1054,12 @@ func TestBOMTrackingDiskFSConcurrentMutationRace(t *testing.T) {
 		}
 		done := make(chan readResult, 1)
 		go func() {
-			text, ok := tracker.ReadFile(path)
+			text, ok := tracker.ReadFile(tspath.RootedFilePathFromAbsolute(path))
 			done <- readResult{text: text, ok: ok}
 		}()
 
 		<-readStarted
-		if err := tracker.WriteFile(path, "let a = 2;\n"); err != nil {
+		if err := tracker.WriteFile(tspath.RootedFilePathFromAbsolute(path), "let a = 2;\n"); err != nil {
 			t.Fatalf("WriteFile: %v", err)
 		}
 		close(releaseRead)
@@ -1087,12 +1090,12 @@ func TestBOMTrackingDiskFSConcurrentMutationRace(t *testing.T) {
 
 		done := make(chan bool, 1)
 		go func() {
-			_, ok := tracker.ReadFile(path)
+			_, ok := tracker.ReadFile(tspath.RootedFilePathFromAbsolute(path))
 			done <- ok
 		}()
 
 		<-readStarted
-		if err := tracker.Remove(path); err != nil {
+		if err := tracker.Remove(tspath.RootedPathFromAbsolute(path)); err != nil {
 			t.Fatalf("Remove: %v", err)
 		}
 		close(releaseRead)
@@ -1126,15 +1129,15 @@ func TestBOMTrackingDiskFSConcurrentMutationRace(t *testing.T) {
 
 		done := make(chan bool, 1)
 		go func() {
-			_, ok := tracker.ReadFile(path)
+			_, ok := tracker.ReadFile(tspath.RootedFilePathFromAbsolute(path))
 			done <- ok
 		}()
 
 		<-readStarted
-		if err := tracker.WriteFile(path, BOM+"let created = 1;\n"); err != nil {
+		if err := tracker.WriteFile(tspath.RootedFilePathFromAbsolute(path), BOM+"let created = 1;\n"); err != nil {
 			t.Fatalf("WriteFile: %v", err)
 		}
-		if text, ok := tracker.ReadFile(path); !ok || text != "let created = 1;\n" {
+		if text, ok := tracker.ReadFile(tspath.RootedFilePathFromAbsolute(path)); !ok || text != "let created = 1;\n" {
 			t.Fatalf("newer ReadFile = (%q, %v), want success", text, ok)
 		}
 		close(releaseRead)
@@ -1162,14 +1165,14 @@ func TestBOMTrackingDiskFSSymlinkAliasInvalidation(t *testing.T) {
 	}
 
 	fsys := NewCachedDiskFS()
-	if text, ok := fsys.ReadFile(linkPath); !ok || text != "let a = 1;\n" {
+	if text, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(linkPath)); !ok || text != "let a = 1;\n" {
 		t.Fatalf("ReadFile(linkPath) = (%q, %v), want (%q, true)", text, ok, "let a = 1;\n")
 	}
 	if has, err := ReadSourceBOM(fsys, linkPath); !has || err != nil {
 		t.Fatalf("initial ReadSourceBOM(linkPath) = (%v, %v), want (true, nil)", has, err)
 	}
 
-	if err := fsys.WriteFile(realPath, "let a = 2;\n"); err != nil {
+	if err := fsys.WriteFile(tspath.RootedFilePathFromAbsolute(realPath), "let a = 2;\n"); err != nil {
 		t.Fatalf("WriteFile(realPath): %v", err)
 	}
 	if has, err := ReadSourceBOM(fsys, linkPath); has || err != nil {
@@ -1188,7 +1191,7 @@ func TestBOMTrackingDiskFSRelativeRemoveInvalidation(t *testing.T) {
 	t.Chdir(dir)
 
 	fsys := NewCachedDiskFS()
-	if text, ok := fsys.ReadFile(childPath); !ok || text != "export const x = 1;\n" {
+	if text, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(childPath)); !ok || text != "export const x = 1;\n" {
 		t.Fatalf("ReadFile(childPath) = (%q, %v), want success", text, ok)
 	}
 	if has, err := ReadSourceBOM(fsys, childPath); !has || err != nil {
@@ -1299,7 +1302,7 @@ type realpathCountingTestFS struct {
 	realpathCalls int
 }
 
-func (f *realpathCountingTestFS) Realpath(path string) string {
+func (f *realpathCountingTestFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	f.realpathCalls++
 	return f.FS.Realpath(path)
 }
@@ -1309,17 +1312,18 @@ func TestOverlayVFS_EmptyOverlaySkipsRealpath(t *testing.T) {
 
 	dir := t.TempDir()
 	diskPath := writeTestFile(t, dir, "disk.ts", []byte("export const x = 1;\n"))
+	rootedFile := tspath.RootedFilePathFromAbsolute(diskPath)
 	counter := &realpathCountingTestFS{FS: osvfs.FS()}
 	files := map[string]string{}
 	overlay := NewOverlayVFS(counter, files)
 
-	if !overlay.FileExists(diskPath) {
+	if !overlay.FileExists(rootedFile) {
 		t.Fatalf("FileExists(%q) = false, want true", diskPath)
 	}
-	if overlay.Stat(diskPath) == nil {
+	if overlay.Stat(rootedFile.AsPath()) == nil {
 		t.Fatalf("Stat(%q) = nil, want FileInfo", diskPath)
 	}
-	if got, ok := overlay.ReadFile(diskPath); !ok || got != "export const x = 1;\n" {
+	if got, ok := overlay.ReadFile(rootedFile); !ok || got != "export const x = 1;\n" {
 		t.Fatalf("ReadFile(%q) = (%q, %v), want disk content", diskPath, got, ok)
 	}
 	if counter.realpathCalls != 0 {
@@ -1328,7 +1332,7 @@ func TestOverlayVFS_EmptyOverlaySkipsRealpath(t *testing.T) {
 
 	// Mutating the caller's map after construction must still be observed live.
 	files[diskPath] = "export const x = 2;\n"
-	if got, ok := overlay.ReadFile(diskPath); !ok || got != "export const x = 2;\n" {
+	if got, ok := overlay.ReadFile(rootedFile); !ok || got != "export const x = 2;\n" {
 		t.Fatalf("ReadFile(%q) after live insert = (%q, %v), want virtual content", diskPath, got, ok)
 	}
 }

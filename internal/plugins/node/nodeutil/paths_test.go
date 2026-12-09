@@ -28,12 +28,12 @@ func packageRoot(t testing.TB) rule_tester.Root {
 
 func TestBinAliases(t *testing.T) {
 	for _, bin := range []any{[]any{"bin/test"}, map[string]any{"cli": "bin/test"}, "bin/test"} {
-		if !isBinFile("/pkg/bin/test.js", bin, "/pkg", true) {
+		if !isBinFile("/pkg/bin/test.js", bin, "/pkg", tspath.CaseSensitive) {
 			t.Errorf("bin resolution failed: %#v", bin)
 		}
 	}
 	for _, bin := range []any{nil, false, 42, "", map[string]any{"cli": false}} {
-		if isBinFile("/pkg/bin/test.js", bin, "/pkg", true) {
+		if isBinFile("/pkg/bin/test.js", bin, "/pkg", tspath.CaseSensitive) {
 			t.Errorf("invalid bin matched: %#v", bin)
 		}
 	}
@@ -60,7 +60,11 @@ func TestBinAliases(t *testing.T) {
 			{"//server/share/pkg", "//SERVER/share/pkg/bin/cli.js", "bin/cli.js", true},
 			{"//server/share/pkg", "//server/other/pkg/bin/cli.js", "bin/cli.js", false},
 		} {
-			if got := isBinFile(test.file, test.bin, test.directory, sensitive); got != test.want {
+			cs := tspath.CaseInsensitive
+			if sensitive {
+				cs = tspath.CaseSensitive
+			}
+			if got := isBinFile(test.file, test.bin, test.directory, cs); got != test.want {
 				t.Errorf("bin %q matching %q (case sensitive %v) = %v, want %v", test.bin, test.file, sensitive, got, test.want)
 			}
 		}
@@ -255,10 +259,15 @@ type publicationFS struct {
 	caseSensitive bool
 }
 
-func (fs *publicationFS) UseCaseSensitiveFileNames() bool { return fs.caseSensitive }
+func (fs *publicationFS) CaseSensitivity() tspath.CaseSensitivity {
+	if fs.caseSensitive {
+		return tspath.CaseSensitive
+	}
+	return tspath.CaseInsensitive
+}
 
-func (fs *publicationFS) ReadFile(name string) (string, bool) {
-	text, ok := fs.files[tspath.GetCanonicalFileName(name, fs.caseSensitive)]
+func (fs *publicationFS) ReadFile(name tspath.RootedFilePath) (string, bool) {
+	text, ok := fs.files[fs.CaseSensitivity().Canonicalize(name.AsString())]
 	return text, ok
 }
 
@@ -278,7 +287,7 @@ func TestPublicationCrossPlatformPaths(t *testing.T) {
 					"lib/blocked/.npmignore":     "!restored.js\r\n",
 					"lib/中文 space[1]/.npmignore": "ignored.js\r\n",
 				} {
-					fs.files[tspath.GetCanonicalFileName(tspath.ResolvePath(directory, relative), caseSensitive)] = text
+					fs.files[fs.CaseSensitivity().Canonicalize(tspath.ResolvePath(directory, relative))] = text
 				}
 				p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 					Host: utils.CreateCompilerHost(directory, fs), CompilerOptions: &core.CompilerOptions{},

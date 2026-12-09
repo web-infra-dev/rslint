@@ -85,6 +85,7 @@ func main() {
 		"ls",
 		"locale",
 		"module",
+		"nativepath",
 		"nodebuilder",
 		"packagejson",
 		"printer",
@@ -246,6 +247,7 @@ func main() {
 		for name := range extraShim.ExtraFields {
 			matchedExtraFields[name] = false
 		}
+		emittedExtraStructs := map[string]bool{}
 
 		scope := pkg.Types.Scope()
 		for _, name := range scope.Names() {
@@ -348,62 +350,154 @@ func main() {
 					importPackage("unsafe", true)
 
 					matchedExtraFields[name] = true
+					var containsUnexported func(t types.Type, seen map[types.Type]bool) bool
+					containsUnexported = func(t types.Type, seen map[types.Type]bool) bool {
+						if seen[t] {
+							return false
+						}
+						seen[t] = true
+						switch t := t.(type) {
+						case *types.Alias:
+							if !t.Obj().Exported() {
+								return true
+							}
+							return containsUnexported(types.Unalias(t), seen)
+						case *types.Named:
+							if !t.Obj().Exported() {
+								return true
+							}
+							for arg := range t.TypeArgs().Types() {
+								if containsUnexported(arg, seen) {
+									return true
+								}
+							}
+							return false
+						case *types.Pointer:
+							return containsUnexported(t.Elem(), seen)
+						case *types.Slice:
+							return containsUnexported(t.Elem(), seen)
+						case *types.Array:
+							return containsUnexported(t.Elem(), seen)
+						case *types.Map:
+							return containsUnexported(t.Key(), seen) || containsUnexported(t.Elem(), seen)
+						case *types.Chan:
+							return containsUnexported(t.Elem(), seen)
+						case *types.Struct:
+							for field := range t.Fields() {
+								if containsUnexported(field.Type(), seen) {
+									return true
+								}
+							}
+							return false
+						case *types.Signature:
+							for param := range t.Params().Variables() {
+								if containsUnexported(param.Type(), seen) {
+									return true
+								}
+							}
+							for res := range t.Results().Variables() {
+								if containsUnexported(res.Type(), seen) {
+									return true
+								}
+							}
+							return false
+						case *types.Interface:
+							for i := range t.NumEmbeddeds() {
+								if containsUnexported(t.EmbeddedType(i), seen) {
+									return true
+								}
+							}
+							for i := range t.NumExplicitMethods() {
+								if containsUnexported(t.ExplicitMethod(i).Type(), seen) {
+									return true
+								}
+							}
+							return false
+						default:
+							return false
+						}
+					}
+
+					var renderMirrorType func(t types.Type) string
+					renderMirrorType = func(t types.Type) string {
+						if !containsUnexported(t, map[types.Type]bool{}) {
+							return types.TypeString(t, qualifierOnlyPackageName)
+						}
+						switch t := t.(type) {
+						case *types.Alias:
+							return renderMirrorType(types.Unalias(t))
+						case *types.Named:
+							if !t.Obj().Exported() {
+								return renderMirrorType(t.Underlying())
+							}
+							if args := t.TypeArgs(); args != nil && args.Len() > 0 {
+								var b strings.Builder
+								b.WriteString(qualifierOnlyPackageName(t.Obj().Pkg()))
+								b.WriteByte('.')
+								b.WriteString(t.Obj().Name())
+								b.WriteByte('[')
+								for i := range args.Len() {
+									if i > 0 {
+										b.WriteString(", ")
+									}
+									b.WriteString(renderMirrorType(args.At(i)))
+								}
+								b.WriteByte(']')
+								return b.String()
+							}
+							return types.TypeString(t, qualifierOnlyPackageName)
+						case *types.Pointer:
+							importPackage("unsafe", true)
+							return "unsafe.Pointer"
+						case *types.Slice:
+							return "[]" + renderMirrorType(t.Elem())
+						case *types.Array:
+							return fmt.Sprintf("[%d]%s", t.Len(), renderMirrorType(t.Elem()))
+						case *types.Map:
+							return "map[" + renderMirrorType(t.Key()) + "]" + renderMirrorType(t.Elem())
+						case *types.Chan:
+							return "chan struct{}"
+						case *types.Signature:
+							return "func()"
+						case *types.Interface:
+							return "any"
+						case *types.Struct:
+							var b strings.Builder
+							b.WriteString("struct {")
+							for field := range t.Fields() {
+								b.WriteByte(' ')
+								b.WriteString(field.Name())
+								b.WriteByte(' ')
+								b.WriteString(renderMirrorType(field.Type()))
+								b.WriteByte(';')
+							}
+							b.WriteString(" }")
+							return b.String()
+						default:
+							return types.TypeString(t, qualifierOnlyPackageName)
+						}
+					}
+
 					var emitExtraStruct func(name string, s *types.Struct)
 					emitExtraStruct = func(name string, s *types.Struct) {
+						if emittedExtraStructs[name] {
+							return
+						}
+						emittedExtraStructs[name] = true
 						shimBuilder.WriteString("type extra_")
 						shimBuilder.WriteString(name)
 						shimBuilder.WriteString(" struct {")
 
-						dependencies := [](struct {
-							string
-							*types.Struct
-						}){}
 						for field := range s.Fields() {
 							shimBuilder.WriteString("\n  ")
-							if !field.Embedded() {
+							canEmbed := field.Embedded() && !containsUnexported(field.Type(), map[types.Type]bool{})
+							if !canEmbed {
 								shimBuilder.WriteString(field.Name())
 								shimBuilder.WriteByte(' ')
 							}
-
-							// Private struct values (including instantiated generic stores)
-							// need an anonymous mirror with the same layout. Their names
-							// cannot be referenced from this shim's package.
-							if named, ok := field.Type().(*types.Named); ok && !named.Obj().Exported() {
-								if structType, ok := named.Underlying().(*types.Struct); ok {
-									shimBuilder.WriteString(types.TypeString(structType, qualifierOnlyPackageName))
-									continue
-								}
-							}
-
-							ptrType, ok := field.Type().(*types.Pointer)
-							if ok {
-								named, ok := ptrType.Elem().(*types.Named)
-								if ok && !named.Obj().Exported() {
-									structType, ok := named.Underlying().(*types.Struct)
-									if ok {
-										n := named.Obj().Name()
-										dependencies = append(dependencies, struct {
-											string
-											*types.Struct
-										}{n, structType})
-										shimBuilder.WriteString("*extra_")
-										shimBuilder.WriteString(n)
-										continue
-									}
-								}
-							}
-
-							// TODO: move to extra-shim.json
-							typeStr := types.TypeString(field.Type(), qualifierOnlyPackageName)
-							typeStr = strings.ReplaceAll(typeStr, "checker.thisAssignmentDeclarationKind", "int32")
-							typeStr = strings.ReplaceAll(typeStr, "checker.symbolTableID", "uint64")
-							shimBuilder.WriteString(typeStr)
+							shimBuilder.WriteString(renderMirrorType(field.Type()))
 						}
 						shimBuilder.WriteString("\n}\n")
-
-						for _, dep := range dependencies {
-							emitExtraStruct(dep.string, dep.Struct)
-						}
 					}
 
 					structType, ok := named.Underlying().(*types.Struct)

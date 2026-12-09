@@ -51,7 +51,7 @@ func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
 						other, otherPaths := createTestProgramWithFilesAndCompilerOptions(t,
 							map[string]string{"other.ts": "const other = 1;"}, `{"noLib":true}`)
 						completedProgram = weak.Make(completed)
-						completedSource = weak.Make(completed.GetSourceFile(completedPaths["completed.ts"]))
+						completedSource = weak.Make(completed.GetSourceFile(tspath.RootedFilePathFromAbsolute(completedPaths["completed.ts"])))
 						// A plugin rule may carry Go-only fields in the prepared plan.
 						// Its wire projection must never keep this native closure.
 						pluginRun := func(rule.RuleContext) rule.RuleListeners {
@@ -65,7 +65,7 @@ func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
 								TargetsByProgram: [][]string{{otherPaths["other.ts"]}, {completedPaths["completed.ts"]}},
 								SingleThreaded:   singleThreaded,
 								RulesForFile: func(file *ast.SourceFile) []rule.ConfiguredRule {
-									if strings.HasSuffix(file.FileName(), "/other.ts") {
+									if strings.HasSuffix(file.FileName().AsString(), "/other.ts") {
 										return []rule.ConfiguredRule{{Name: "native/wait", Run: func(rule.RuleContext) rule.RuleListeners {
 											close(otherStarted)
 											<-resume
@@ -172,7 +172,7 @@ func TestPipelineCompletesTypeCheckBeforeReleasingProgram(t *testing.T) {
 		other, otherPaths := createTestProgramWithFilesAndCompilerOptions(t,
 			map[string]string{"other.ts": `export const value = 1;`}, `{}`)
 		completedProgram = weak.Make(completed)
-		completedSource = weak.Make(completed.GetSourceFile(paths["completed.ts"]))
+		completedSource = weak.Make(completed.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["completed.ts"])))
 		return Generation{Native: NativeGeneration{
 			Programs: wrapTestPrograms(other, completed),
 			// The zero-target Program must still run type checking. The
@@ -236,7 +236,7 @@ func TestConcurrentPipelineJoinsPluginBatchesBeforeReleaseOnPanic(t *testing.T) 
 			SingleThreaded:   true,
 			RulesForFile: func(file *ast.SourceFile) []rule.ConfiguredRule {
 				name := "plugin/panic"
-				if file.FileName() == waitPath {
+				if file.FileName().AsString() == waitPath {
 					name = "plugin/wait"
 				}
 				return []rule.ConfiguredRule{{Name: name, IsEslintPluginRule: true}}
@@ -313,11 +313,11 @@ func TestConcurrentPipelineJoinsNativeShardsBeforeReleaseOnPanic(t *testing.T) {
 	const marker = "native shard failed"
 	run := func(ctx rule.RuleContext) rule.RuleListeners {
 		switch {
-		case strings.HasSuffix(ctx.SourceFile.FileName(), "/file-000.ts"):
+		case strings.HasSuffix(ctx.SourceFile.FileName().AsString(), "/file-000.ts"):
 			<-waitStarted
 			close(panicTriggered)
 			panic(marker)
-		case strings.HasSuffix(ctx.SourceFile.FileName(), "/file-128.ts"):
+		case strings.HasSuffix(ctx.SourceFile.FileName().AsString(), "/file-128.ts"):
 			close(waitStarted)
 			<-resume
 			if !ctx.Program().IsValid() || ctx.SourceFile.Text() != "const value = 1;" {
@@ -332,7 +332,7 @@ func TestConcurrentPipelineJoinsNativeShardsBeforeReleaseOnPanic(t *testing.T) {
 	plan := options.LintPlan.programs[0]
 	paths := make([]string, len(plan.files))
 	for index, file := range plan.files {
-		paths[index] = file.file.FileName()
+		paths[index] = file.file.FileName().AsString()
 	}
 	generation := Generation{Native: NativeGeneration{
 		Programs:         []*program.Program{plan.program},
@@ -393,7 +393,7 @@ func TestPipelineSharedCompilerRemainsValidUntilLastProjectCompletes(t *testing.
 			SingleThreaded:   true,
 			RulesForFile: func(file *ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: "native/shared", Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					if strings.HasSuffix(ctx.SourceFile.FileName(), "/second.ts") {
+					if strings.HasSuffix(ctx.SourceFile.FileName().AsString(), "/second.ts") {
 						close(blocked)
 						<-resume
 						if !ctx.Program().IsValid() || len(ctx.Program().SourceFiles()) != 2 || ctx.TypeChecker == nil {
@@ -994,7 +994,7 @@ func TestPipelineAdmitsLoadingAndReclaimsBeforeNextLoad(t *testing.T) {
 					cp, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{"file.ts": "const value = 1;"}, `{"noLib":true}`)
 					if index == 0 {
 						completed = weak.Make(cp)
-						source = weak.Make(cp.GetSourceFile(paths["file.ts"]))
+						source = weak.Make(cp.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["file.ts"])))
 					}
 					generation := Generation{Native: NativeGeneration{
 						Programs: []*program.Program{program.NewFromCompiler(cp)}, TargetsByProgram: [][]string{{paths["file.ts"]}},
@@ -2645,7 +2645,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 											return nil
 										},
 									}
-									if sf.FileName() == pluginTarget {
+									if sf.FileName().AsString() == pluginTarget {
 										return []rule.ConfiguredRule{
 											nativeRule,
 											{Name: "plugin/syntax", IsEslintPluginRule: true, Severity: rule.SeverityError},
@@ -2805,7 +2805,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 								Programs:         wrapTestPrograms(cp0),
 								TargetsByProgram: [][]string{targets0},
 								RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
-									if sf.FileName() == pluginTarget0 {
+									if sf.FileName().AsString() == pluginTarget0 {
 										return []rule.ConfiguredRule{
 											{
 												Name: "native/hold0",
@@ -3003,7 +3003,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 										nativeRule := rule.ConfiguredRule{
 											Name: "native/count0",
 											Run: func(rule.RuleContext) rule.RuleListeners {
-												if sf.FileName() == holdTarget0 {
+												if sf.FileName().AsString() == holdTarget0 {
 													markP0Native()
 													<-releaseNative0
 												}
@@ -3176,7 +3176,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 										nativeRule := rule.ConfiguredRule{
 											Name: "native/count0",
 											Run: func(rule.RuleContext) rule.RuleListeners {
-												if sf.FileName() == pluginTarget0 {
+												if sf.FileName().AsString() == pluginTarget0 {
 													markP0Native()
 													<-releaseNative0
 												}
@@ -3184,7 +3184,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 												return nil
 											},
 										}
-										if sf.FileName() == pluginTarget0 {
+										if sf.FileName().AsString() == pluginTarget0 {
 											return []rule.ConfiguredRule{
 												nativeRule,
 												{Name: "plugin/one", IsEslintPluginRule: true, Severity: rule.SeverityError},
@@ -3410,7 +3410,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 											nativeRule := rule.ConfiguredRule{
 												Name: "native/so",
 												Run: func(rule.RuleContext) rule.RuleListeners {
-													if sf.FileName() == soPluginTarget {
+													if sf.FileName().AsString() == soPluginTarget {
 														markSONative()
 														<-releaseSONative
 													}
@@ -3418,7 +3418,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 													return nil
 												},
 											}
-											if sf.FileName() == soPluginTarget {
+											if sf.FileName().AsString() == soPluginTarget {
 												return []rule.ConfiguredRule{
 													nativeRule,
 													{Name: "plugin/so_one", IsEslintPluginRule: true, Severity: rule.SeverityError},
@@ -3567,7 +3567,7 @@ func TestScheduledSyntaxPluginReclaimsProjectedASTsBeforeLastReply(t *testing.T)
 				for i := range fileCount {
 					p := paths[fmt.Sprintf("f_%03d.ts", i)]
 					targets = append(targets, p)
-					weakSources[i] = weak.Make(cp.GetSourceFile(p))
+					weakSources[i] = weak.Make(cp.GetSourceFile(tspath.RootedFilePathFromAbsolute(p)))
 				}
 				return Generation{
 					Native: NativeGeneration{
@@ -3790,7 +3790,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 											{
 												Name: "native/plugin_unit",
 												Run: func(rule.RuleContext) rule.RuleListeners {
-													if sf.FileName() == pausedPath {
+													if sf.FileName().AsString() == pausedPath {
 														markPluginNative()
 														<-releasePluginNative
 													}
@@ -4047,7 +4047,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 											{
 												Name: "native/plugin_hold",
 												Run: func(rule.RuleContext) rule.RuleListeners {
-													if sf.FileName() == holdTarget {
+													if sf.FileName().AsString() == holdTarget {
 														markPlugin()
 														<-releasePluginNative
 													}
@@ -4286,7 +4286,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 										{
 											Name: "native/plugin_unit",
 											Run: func(rule.RuleContext) rule.RuleListeners {
-												if sf.FileName() == holdTarget {
+												if sf.FileName().AsString() == holdTarget {
 													markPlugin()
 													<-releasePluginNative
 												}
@@ -4513,10 +4513,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 										}
 										fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
 										host := utils.CreateCompilerHost(mixedDir, fsys)
-										cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, mixedTargets, nil, tspath.ComparePathsOptions{
-											UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-											CurrentDirectory:          host.GetCurrentDirectory(),
-										})
+										cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, mixedTargets, host)
 										var poolErr error
 										activeMixed, poolErr = utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 											false,
@@ -4750,10 +4747,7 @@ func TestPipelineReclaimablePoolShrinksTypedPluginCheckersAndUnblocksBudget(t *t
 			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 				fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), firstOverlay)
 				host := utils.CreateCompilerHost(firstRoot, fsys)
-				cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, firstNames, nil, tspath.ComparePathsOptions{
-					UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-					CurrentDirectory:          host.GetCurrentDirectory(),
-				})
+				cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, firstNames, host)
 				cp, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 					false,
 					cfg,
@@ -4782,7 +4776,7 @@ func TestPipelineReclaimablePoolShrinksTypedPluginCheckersAndUnblocksBudget(t *t
 						Programs:         []*program.Program{prog},
 						TargetsByProgram: [][]string{firstNames},
 						RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
-							if sf.FileName() == firstNames[0] {
+							if sf.FileName().AsString() == firstNames[0] {
 								return []rule.ConfiguredRule{
 									{
 										Name:             "native/typed",
@@ -4965,10 +4959,7 @@ func TestPipelineSingleLoadReclaimablePoolShrinksCheckersBeforeTypedPlugin(t *te
 		Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 			fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
 			host := utils.CreateCompilerHost(root, fsys)
-			cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, nil, tspath.ComparePathsOptions{
-				UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-				CurrentDirectory:          host.GetCurrentDirectory(),
-			})
+			cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
 			cp, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
@@ -5001,7 +4992,7 @@ func TestPipelineSingleLoadReclaimablePoolShrinksCheckersBeforeTypedPlugin(t *te
 								return nil
 							},
 						}}
-						if sf.FileName() == names[len(names)-1] {
+						if sf.FileName().AsString() == names[len(names)-1] {
 							rules = append(rules, rule.ConfiguredRule{
 								Name:               "plugin/typed",
 								IsEslintPluginRule: true,
@@ -5107,10 +5098,7 @@ func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t 
 	buildSharedOneChecker := func(parseCache *utils.ParseCache) (*program.Program, error) {
 		fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
 		host := utils.WithParseCache(utils.CreateCompilerHost(sharedRoot, fsys), parseCache)
-		cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, roots, nil, tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-			CurrentDirectory:          host.GetCurrentDirectory(),
-		})
+		cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, roots, host)
 		cp, poolErr := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
@@ -5469,4 +5457,13 @@ func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t 
 			}
 		})
 	})
+}
+
+func testLinterParsedCommandLine(options *core.CompilerOptions, fileNames []string, host compiler.CompilerHost) *tsoptions.ParsedCommandLine {
+	cwd := utils.HostCurrentDirectory(host)
+	rooted := make([]tspath.RootedFilePath, len(fileNames))
+	for i, name := range fileNames {
+		rooted[i] = tspath.ToRootedFilePath(name, cwd)
+	}
+	return tsoptions.NewParsedCommandLine(options, rooted, nil, cwd, host.FS().CaseSensitivity())
 }

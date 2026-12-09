@@ -51,7 +51,7 @@ var JsxFilenameExtensionRule = rule.Rule{
 			return false
 		}
 
-		fileName := ctx.SourceFile.FileName()
+		fileName := ctx.SourceFile.FileName().AsString()
 
 		// Skip virtual files like <text>
 		if strings.HasPrefix(fileName, "<") {

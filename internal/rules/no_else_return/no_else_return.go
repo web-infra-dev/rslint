@@ -447,7 +447,7 @@ func directStatements(target *ast.Node) []*ast.Node {
 			return block.Statements.Nodes
 		}
 	case ast.KindCaseClause, ast.KindDefaultClause:
-		if clause := target.AsCaseOrDefaultClause(); clause != nil && clause.Statements != nil {
+		if clause := target.CaseOrDefaultClauseData(); clause != nil && clause.Statements != nil {
 			return clause.Statements.Nodes
 		}
 	case ast.KindClassStaticBlockDeclaration:

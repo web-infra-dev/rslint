@@ -11,7 +11,7 @@ import (
 func TestIsWriteReferenceThroughSatisfiesExpression(t *testing.T) {
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/write-reference.ts",
-		Path:     "/write-reference.ts",
+		PathKey:  "/write-reference.ts",
 	}, `(callback satisfies (() => void)) = replacement;`, core.ScriptKindTS)
 
 	var callback *ast.Node
@@ -95,7 +95,7 @@ func TestIsInDestructuringAssignmentWithJSDocCasts(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/case.js",
-				Path:     "/case.js",
+				PathKey:  "/case.js",
 			}, test.code, core.ScriptKindJS)
 
 			var container *ast.Node

@@ -15,9 +15,13 @@ type sourceMappingFS struct {
 	observed  []string
 }
 
-func (fs *sourceMappingFS) Realpath(path string) string {
-	fs.observed = append(fs.observed, path)
-	return fs.realPaths[path]
+func (fs *sourceMappingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	p := path.AsString()
+	fs.observed = append(fs.observed, p)
+	if realPath := fs.realPaths[p]; realPath != "" {
+		return tspath.RootedPathFromAbsolute(realPath)
+	}
+	return ""
 }
 
 func TestLookupSourceTargetPrefersExactThenCanonicalIdentity(t *testing.T) {

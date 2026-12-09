@@ -186,7 +186,7 @@ func resolveWithTypeScriptAliases(p *program.Program, name, fileName string, opt
 			for name, targets := range config.Paths.Entries() {
 				alias := moduleresolver.Alias{Name: strings.TrimRight(name, `/\*`)}
 				for _, target := range targets {
-					alias.Targets = append(alias.Targets, tspath.ResolvePath(tspath.GetDirectoryPath(config.ConfigFilePath), strings.TrimRight(target, `/\*`)))
+					alias.Targets = append(alias.Targets, tspath.ResolvePath(tspath.GetDirectoryPath(config.ConfigFilePath.AsString()), strings.TrimRight(target, `/\*`)))
 				}
 				options.Aliases = append(options.Aliases, alias)
 			}
@@ -207,7 +207,7 @@ func ImportResolutionOptions(ctx rule.RuleContext, typeOnly bool, options map[st
 }
 
 func importResolutionOptions(ctx rule.RuleContext, conditions []string, options map[string]any) moduleresolver.Options {
-	p, fileName, settings := ctx.Program(), ctx.SourceFile.FileName(), ctx.Settings
+	p, fileName, settings := ctx.Program(), ctx.SourceFile.FileName().AsString(), ctx.Settings
 	result := moduleresolver.Options{
 		Extensions: StringListSetting("tryExtensions", options, settings),
 		Paths:      StringListSetting("resolvePaths", options, settings),

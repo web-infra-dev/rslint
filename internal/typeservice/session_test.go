@@ -312,11 +312,11 @@ func TestConfigDiagnosticSourceAvailableWithoutLeakingIntoProgramSources(t *test
 	if err != nil {
 		t.Fatalf("Source(tsconfig): %v", err)
 	}
-	if cfgSrc == nil || cfgSrc.FileName() != configName {
+	if cfgSrc == nil || cfgSrc.FileName().AsString() != configName {
 		t.Fatalf("expected tsconfig SourceFile %q, got %v", configName, cfgSrc)
 	}
-	if len(desc.DiagnosticSources) != 1 || desc.DiagnosticSources[0].FileName != configName || desc.DiagnosticSources[0].Path != string(cfgSrc.Path()) {
-		t.Fatalf("expected DiagnosticSources to contain tsconfig with compiler path %q, got %+v", cfgSrc.Path(), desc.DiagnosticSources)
+	if len(desc.DiagnosticSources) != 1 || desc.DiagnosticSources[0].FileName != configName || desc.DiagnosticSources[0].Path != string(cfgSrc.PathKey()) {
+		t.Fatalf("expected DiagnosticSources to contain tsconfig with compiler path %q, got %+v", cfgSrc.PathKey(), desc.DiagnosticSources)
 	}
 
 	// Cold nodeRecord queries against a config diagnostic source must succeed.
@@ -333,7 +333,7 @@ type caseSensitiveFS struct {
 	vfs.FS
 }
 
-func (caseSensitiveFS) UseCaseSensitiveFileNames() bool { return true }
+func (caseSensitiveFS) CaseSensitivity() tspath.CaseSensitivity { return tspath.CaseSensitive }
 
 func TestConfigDiagnosticSourcePreservesCaseSensitivePath(t *testing.T) {
 	const root = "/type-service-case-sensitive"
@@ -687,8 +687,8 @@ func TestProtocolOperationsMatchTypeScriptTables(t *testing.T) {
 	}
 	const virtualPath = "/type-service-protocol.ts"
 	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: virtualPath,
-		Path:     tspath.Path(virtualPath),
+		FileName: tspath.RootedFilePath(virtualPath),
+		PathKey:  tspath.PathKey(virtualPath),
 	}, string(raw), core.ScriptKindTS)
 
 	var scalarInit, directInit *ast.Node
@@ -968,9 +968,9 @@ func TestSessionRecordCacheImmutabilityAndGuards(t *testing.T) {
 	// while transient merged symbols and context-sensitive arrow signatures are NEVER cached.
 	var cachedTypeID, cachedSymID, cachedSigID, transientSymID, arrowSigID uint32
 	for id, sym := range session.symbols {
-		if sym.Flags&ast.SymbolFlagsTransient != 0 {
+		if sym.Flags()&ast.SymbolFlagsTransient != 0 {
 			transientSymID = id
-		} else if sym.Name == "makeBox" {
+		} else if sym.Name() == "makeBox" {
 			cachedSymID = id
 		}
 	}
@@ -2123,8 +2123,8 @@ func TestExtraSourceRejectedForSemanticQueries(t *testing.T) {
 	// Register a synthetic extraSource (like tsconfig.json) outside Program.
 	tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
 	tsconfigSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: tsconfigPath,
-		Path:     tspath.Path(strings.ToLower(tsconfigPath)),
+		FileName: tspath.RootedFilePathFromAbsolute(tsconfigPath),
+		PathKey:  tspath.PathKey(strings.ToLower(tsconfigPath)),
 	}, `{"compilerOptions":{}}`, core.ScriptKindJSON)
 	session.recordExtraSource(tsconfigSF)
 
@@ -2857,7 +2857,7 @@ exports.foo = 1;
 	if len(desc.PackageNames) != len(wantOrder) {
 		t.Fatalf("PackageNames len=%d (%+v), want %d (%v)", len(desc.PackageNames), desc.PackageNames, len(wantOrder), wantOrder)
 	}
-	nestedSharedPath := string(tspath.ToPath(tspath.ResolvePath(root, "node_modules/pkg-c/node_modules/pkg-shared/index.d.ts"), root, fs.UseCaseSensitiveFileNames()))
+	nestedSharedPath := fs.CaseSensitivity().PathKey(tspath.RootedPath(tspath.ResolvePath(root, "node_modules/pkg-c/node_modules/pkg-shared/index.d.ts"))).AsString()
 	hasNested := false
 	for i, entry := range desc.PackageNames {
 		if entry.Name != wantOrder[i] {
@@ -3014,7 +3014,7 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			TypeRoots:        []tspath.RootedDirectoryPath{tspath.RootedDirectoryPath(tspath.ResolvePath(root, "types"))},
 			Types:            []string{"ambient"},
 		}, map[string]string{
 			"package.json":               `{"name":"root-app","version":"1.0.0"}`,
@@ -3030,7 +3030,7 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			TypeRoots:        []tspath.RootedDirectoryPath{tspath.RootedDirectoryPath(tspath.ResolvePath(root, "types"))},
 			Types:            []string{"ambient"},
 		}, map[string]string{
 			"package.json":             `{"name":"root-app","version":"1.0.0"}`,
@@ -3045,7 +3045,7 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			TypeRoots:        []tspath.RootedDirectoryPath{tspath.RootedDirectoryPath(tspath.ResolvePath(root, "types"))},
 			Types:            []string{"ambient"},
 		}, map[string]string{
 			"package.json":       `{"name":"root-app","version":"1.0.0"}`,
@@ -3080,7 +3080,7 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindCommonJS,
 			ModuleResolution: core.ModuleResolutionKindNode10,
-			TypeRoots:        []string{tspath.ResolvePath(root, "types")},
+			TypeRoots:        []tspath.RootedDirectoryPath{tspath.RootedDirectoryPath(tspath.ResolvePath(root, "types"))},
 			Types:            []string{},
 		}, map[string]string{
 			"package.json":               `{"name":"root-app","version":"1.0.0"}`,
@@ -3101,7 +3101,7 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
 			Paths:            paths,
-			PathsBasePath:    root,
+			PathsBasePath:    tspath.RootedDirectoryPath(root),
 			Types:            []string{},
 		}, map[string]string{
 			"main.ts":                          `import { run } from "facade"; export const out = run;`,
@@ -3126,8 +3126,8 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			"node_modules/@types/emitted/index.d.ts":   `declare const AMBIENT: number;`,
 			"main.ts":                                  `export const x = AMBIENT;`,
 		}, []string{"main.ts"})
-		if len(got) != 1 || got[0].Name != "@types/ambient/index.d.ts" {
-			t.Fatalf("out-of-dir types PackageNames=%+v, want [@types/ambient/index.d.ts]", got)
+		if len(got) != 1 || got[0].Name != "@types/ambient" {
+			t.Fatalf("out-of-dir types PackageNames=%+v, want [@types/ambient]", got)
 		}
 	})
 
@@ -3183,9 +3183,9 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots: []string{
-				tspath.ResolvePath(root, "node_modules/first"),
-				tspath.ResolvePath(root, "node_modules/second"),
+			TypeRoots: []tspath.RootedDirectoryPath{
+				tspath.RootedDirectoryPath(tspath.ResolvePath(root, "node_modules/first")),
+				tspath.RootedDirectoryPath(tspath.ResolvePath(root, "node_modules/second")),
 			},
 			Types: []string{"ambient"},
 		}, map[string]string{
@@ -3223,9 +3223,9 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots: []string{
-				tspath.ResolvePath(root, "node_modules/one"),
-				tspath.ResolvePath(root, "node_modules/two"),
+			TypeRoots: []tspath.RootedDirectoryPath{
+				tspath.RootedDirectoryPath(tspath.ResolvePath(root, "node_modules/one")),
+				tspath.RootedDirectoryPath(tspath.ResolvePath(root, "node_modules/two")),
 			},
 			Types: []string{"*"},
 		}, map[string]string{
@@ -3234,15 +3234,15 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			"node_modules/lib/safe/index.d.ts":   `declare const SAFE: number;`,
 			"main.ts":                            `export const x = SAFE;`,
 		}, []string{"main.ts"})
-		if len(gotTwoRoots) != 1 || gotTwoRoots[0].Name != "@types/zeta/index.d.ts" {
-			t.Fatalf("two-root wildcard PackageNames=%+v, want [@types/zeta/index.d.ts]", gotTwoRoots)
+		if len(gotTwoRoots) != 1 || gotTwoRoots[0].Name != "@types/zeta" {
+			t.Fatalf("two-root wildcard PackageNames=%+v, want [@types/zeta]", gotTwoRoots)
 		}
 
 		gotWildcardThenExplicit := run(t, &core.CompilerOptions{
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{tspath.ResolvePath(root, "node_modules/one")},
+			TypeRoots:        []tspath.RootedDirectoryPath{tspath.RootedDirectoryPath(tspath.ResolvePath(root, "node_modules/one"))},
 			Types:            []string{"*", "alfa"},
 		}, map[string]string{
 			"node_modules/one/alfa/package.json": `{"name":"@types/alfa","version":"1.0.0","types":"../../lib/safe/index.d.ts"}`,
@@ -3250,15 +3250,15 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			"node_modules/lib/safe/index.d.ts":   `declare const SAFE: number;`,
 			"main.ts":                            `export const x = SAFE;`,
 		}, []string{"main.ts"})
-		if len(gotWildcardThenExplicit) != 1 || gotWildcardThenExplicit[0].Name != "@types/alfa/index.d.ts" {
-			t.Fatalf("wildcard-then-explicit PackageNames=%+v, want [@types/alfa/index.d.ts]", gotWildcardThenExplicit)
+		if len(gotWildcardThenExplicit) != 1 || gotWildcardThenExplicit[0].Name != "@types/alfa" {
+			t.Fatalf("wildcard-then-explicit PackageNames=%+v, want [@types/alfa]", gotWildcardThenExplicit)
 		}
 
 		gotTypingsNull := run(t, &core.CompilerOptions{
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{tspath.ResolvePath(root, "node_modules/one")},
+			TypeRoots:        []tspath.RootedDirectoryPath{tspath.RootedDirectoryPath(tspath.ResolvePath(root, "node_modules/one"))},
 			Types:            []string{"*", "alfa"},
 		}, map[string]string{
 			"node_modules/one/alfa/package.json": `{"name":"@types/alfa","version":"1.0.0","typings":null,"types":"../../lib/safe/index.d.ts"}`,
@@ -3266,8 +3266,8 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 			"node_modules/lib/safe/index.d.ts":   `declare const SAFE: number;`,
 			"main.ts":                            `export const x = SAFE;`,
 		}, []string{"main.ts"})
-		if len(gotTypingsNull) != 1 || gotTypingsNull[0].Name != "@types/zeta/index.d.ts" {
-			t.Fatalf("typings:null skipped during wildcard expansion PackageNames=%+v, want [@types/zeta/index.d.ts]", gotTypingsNull)
+		if len(gotTypingsNull) != 1 || gotTypingsNull[0].Name != "@types/zeta" {
+			t.Fatalf("typings:null skipped during wildcard expansion PackageNames=%+v, want [@types/zeta]", gotTypingsNull)
 		}
 	})
 }

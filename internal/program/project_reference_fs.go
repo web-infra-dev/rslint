@@ -1,8 +1,6 @@
 package program
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
@@ -18,15 +16,14 @@ type resolutionFSKey struct{}
 // declaration map in memory without performing filesystem I/O or retaining
 // *compiler.Program.
 type projectReferenceDtsData struct {
-	outputDtsToSource map[tspath.Path]string
-	dtsDirectories    []tspath.Path
-	currentDirectory  string
-	caseSensitive     bool
+	outputDtsToSource map[tspath.PathKey]tspath.RootedFilePath
+	dtsDirectories    []tspath.PathKey
+	caseSensitivity   tspath.CaseSensitivity
 }
 
 type knownDirectoryLink struct {
-	real     string
-	realPath tspath.Path
+	real     tspath.RootedDirectoryPath
+	realPath tspath.PathKey
 }
 
 // projectReferenceDtsFakingVfs mirrors tsgo's projectReferenceDtsFakingVfs so
@@ -35,10 +32,10 @@ type knownDirectoryLink struct {
 type projectReferenceDtsFakingVfs struct {
 	vfs.FS
 	data                *projectReferenceDtsData
-	knownDirectoryLinks collections.SyncMap[tspath.Path, knownDirectoryLink]
+	knownDirectoryLinks collections.SyncMap[tspath.PathKey, knownDirectoryLink]
 	// Keyed by exact normalized absolute path so case-insensitive filesystems
 	// preserve the caller's requested spelling across import orderings.
-	knownFileLinks collections.SyncMap[string, string]
+	knownFileLinks collections.SyncMap[tspath.RootedFilePath, tspath.RootedFilePath]
 }
 
 var _ vfs.FS = (*projectReferenceDtsFakingVfs)(nil)
@@ -50,14 +47,13 @@ func (b *compilerBackend) projectReferenceDtsData() *projectReferenceDtsData {
 	if opts := b.raw.Options(); opts != nil && opts.DisableSourceOfProjectReferenceRedirect.IsTrue() {
 		return nil
 	}
-	cwd := b.raw.Host().GetCurrentDirectory()
-	caseSensitive := b.raw.Host().FS().UseCaseSensitiveFileNames()
-	var outputDtsToSource map[tspath.Path]string
-	var dtsDirectories []tspath.Path
-	var seenDirs map[tspath.Path]struct{}
+	caseSensitivity := b.raw.Host().FS().CaseSensitivity()
+	var outputDtsToSource map[tspath.PathKey]tspath.RootedFilePath
+	var dtsDirectories []tspath.PathKey
+	var seenDirs map[tspath.PathKey]struct{}
 	activeChecked := false
 	active := false
-	b.raw.RangeResolvedProjectReference(func(_ tspath.Path, config *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
+	b.raw.RangeResolvedProjectReference(func(_ tspath.PathKey, config *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
 		if config == nil {
 			return true
 		}
@@ -76,7 +72,7 @@ func (b *compilerBackend) projectReferenceDtsData() *projectReferenceDtsData {
 				continue
 			}
 			if outputDtsToSource == nil {
-				outputDtsToSource = make(map[tspath.Path]string)
+				outputDtsToSource = make(map[tspath.PathKey]tspath.RootedFilePath)
 			}
 			outputDtsToSource[outputPath] = entry.Source
 		}
@@ -86,9 +82,9 @@ func (b *compilerBackend) projectReferenceDtsData() *projectReferenceDtsData {
 				declDir = refOpts.OutDir
 			}
 			if declDir != "" {
-				dirPath := tspath.ToPath(declDir, cwd, caseSensitive)
+				dirPath := caseSensitivity.PathKey(declDir.AsPath())
 				if seenDirs == nil {
-					seenDirs = make(map[tspath.Path]struct{})
+					seenDirs = make(map[tspath.PathKey]struct{})
 				}
 				if _, ok := seenDirs[dirPath]; !ok {
 					seenDirs[dirPath] = struct{}{}
@@ -104,78 +100,76 @@ func (b *compilerBackend) projectReferenceDtsData() *projectReferenceDtsData {
 	return &projectReferenceDtsData{
 		outputDtsToSource: outputDtsToSource,
 		dtsDirectories:    dtsDirectories,
-		currentDirectory:  cwd,
-		caseSensitive:     caseSensitive,
+		caseSensitivity:   caseSensitivity,
 	}
 }
 
 func (s *parsedBackend) projectReferenceDtsData() *projectReferenceDtsData { return nil }
 
-func (fs *projectReferenceDtsFakingVfs) toPath(path string) tspath.Path {
-	return tspath.ToPath(path, fs.data.currentDirectory, fs.data.caseSensitive)
+func (fs *projectReferenceDtsFakingVfs) toPathKey(path tspath.RootedPath) tspath.PathKey {
+	return fs.data.caseSensitivity.PathKey(path)
 }
 
-func (fs *projectReferenceDtsFakingVfs) FileExists(path string) bool {
+func (fs *projectReferenceDtsFakingVfs) FileExists(path tspath.RootedFilePath) bool {
 	if fs.FS.FileExists(path) {
 		return true
 	}
-	if !tspath.IsDeclarationFileName(path) {
+	if !path.IsDeclarationFile() {
 		return false
 	}
-	return fs.fileOrDirectoryExistsUsingSource(path, true)
+	return fs.fileOrDirectoryExistsUsingSource(path.AsPath(), true)
 }
 
-func (fs *projectReferenceDtsFakingVfs) DirectoryExists(path string) bool {
+func (fs *projectReferenceDtsFakingVfs) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 	if fs.FS.DirectoryExists(path) {
 		fs.handleDirectoryCouldBeSymlink(path)
 		return true
 	}
-	return fs.fileOrDirectoryExistsUsingSource(path, false)
+	return fs.fileOrDirectoryExistsUsingSource(path.AsPath(), false)
 }
 
-func (fs *projectReferenceDtsFakingVfs) Realpath(path string) string {
-	absolutePath := tspath.GetNormalizedAbsolutePath(path, fs.data.currentDirectory)
-	if result, ok := fs.knownFileLinks.Load(absolutePath); ok {
-		return result
+func (fs *projectReferenceDtsFakingVfs) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	file := tspath.RootedFilePathFromPath(path)
+	if result, ok := fs.knownFileLinks.Load(file); ok {
+		return result.AsPath()
 	}
-	filePath := fs.toPath(path)
-	if tspath.IsDeclarationFileName(path) && strings.Contains(string(filePath), "/node_modules/") && !fs.FS.FileExists(path) {
+	filePath := fs.toPathKey(path)
+	if file.IsDeclarationFile() && filePath.ContainsLowercaseDirectorySequence("/node_modules/") && !fs.FS.FileExists(file) {
 		if fs.fileOrDirectoryExistsUsingSource(path, true) {
-			if result, ok := fs.knownFileLinks.Load(absolutePath); ok {
-				return result
+			if result, ok := fs.knownFileLinks.Load(file); ok {
+				return result.AsPath()
 			}
 		}
 	}
 	return fs.FS.Realpath(path)
 }
 
-func (fs *projectReferenceDtsFakingVfs) handleDirectoryCouldBeSymlink(directory string) {
-	if tspath.ContainsIgnoredPath(directory) {
+func (fs *projectReferenceDtsFakingVfs) handleDirectoryCouldBeSymlink(directory tspath.RootedDirectoryPath) {
+	if tspath.ContainsIgnoredDirectory(directory) {
 		return
 	}
-	rawPath := fs.toPath(directory)
-	if !strings.Contains(string(rawPath), "/node_modules/") {
+	directoryPath := fs.toPathKey(directory.AsPath())
+	if !directoryPath.ContainsLowercaseDirectorySequence("/node_modules/") {
 		return
 	}
-	directoryPath := tspath.Path(tspath.EnsureTrailingDirectorySeparator(string(rawPath)))
 	if _, ok := fs.knownDirectoryLinks.Load(directoryPath); ok {
 		return
 	}
-	realDirectory := fs.FS.Realpath(directory)
+	realDirectory := tspath.RootedDirectoryPathFromPath(fs.FS.Realpath(directory.AsPath()))
 	if realDirectory == "" || realDirectory == directory {
 		return
 	}
-	realPath := tspath.Path(tspath.EnsureTrailingDirectorySeparator(string(fs.toPath(realDirectory))))
+	realPath := fs.toPathKey(realDirectory.AsPath())
 	if realPath == directoryPath {
 		return
 	}
 	fs.knownDirectoryLinks.Store(directoryPath, knownDirectoryLink{
-		real:     tspath.EnsureTrailingDirectorySeparator(realDirectory),
+		real:     realDirectory,
 		realPath: realPath,
 	})
 }
 
-func (fs *projectReferenceDtsFakingVfs) fileOrDirectoryExistsUsingSource(fileOrDirectory string, isFile bool) bool {
+func (fs *projectReferenceDtsFakingVfs) fileOrDirectoryExistsUsingSource(fileOrDirectory tspath.RootedPath, isFile bool) bool {
 	check := fs.directoryExistsIfProjectReferenceDeclDir
 	if isFile {
 		check = fs.fileExistsIfProjectReferenceDts
@@ -184,36 +178,43 @@ func (fs *projectReferenceDtsFakingVfs) fileOrDirectoryExistsUsingSource(fileOrD
 		return result == core.TSTrue
 	}
 
-	fileOrDirectoryPath := fs.toPath(fileOrDirectory)
-	if !strings.Contains(string(fileOrDirectoryPath), "/node_modules/") {
+	fileOrDirectoryPath := fs.toPathKey(fileOrDirectory)
+	if !fileOrDirectoryPath.ContainsLowercaseDirectorySequence("/node_modules/") {
 		return false
 	}
-	if packageRoot := module.ParseNodeModuleFromPath(fileOrDirectory, true /*isFolder*/); packageRoot != "" {
+	var packageRoot tspath.RootedDirectoryPath
+	if isFile {
+		packageRoot = module.NodeModulePackageRootForFile(tspath.RootedFilePathFromPath(fileOrDirectory))
+	} else {
+		packageRoot = module.NodeModulePackageRootForDirectory(tspath.RootedDirectoryPathFromPath(fileOrDirectory))
+	}
+	if packageRoot != "" {
 		fs.handleDirectoryCouldBeSymlink(packageRoot)
 	}
 	if fs.knownDirectoryLinks.Size() == 0 {
 		return false
 	}
-	absolutePath := tspath.GetNormalizedAbsolutePath(fileOrDirectory, fs.data.currentDirectory)
+	fileKey := tspath.RootedFilePathFromPath(fileOrDirectory)
 	if isFile {
-		if _, ok := fs.knownFileLinks.Load(absolutePath); ok {
+		if _, ok := fs.knownFileLinks.Load(fileKey); ok {
 			return true
 		}
 	}
 
 	var exists bool
-	fs.knownDirectoryLinks.Range(func(directoryPath tspath.Path, link knownDirectoryLink) bool {
-		relative, hasPrefix := strings.CutPrefix(string(fileOrDirectoryPath), string(directoryPath))
-		if !hasPrefix {
+	fs.knownDirectoryLinks.Range(func(directoryPath tspath.PathKey, link knownDirectoryLink) bool {
+		if directoryPath == fileOrDirectoryPath || !directoryPath.ContainsPath(fileOrDirectoryPath) {
 			return true
 		}
-		if exists = check(string(link.realPath) + relative).IsTrue(); exists {
+		dirPrefix := tspath.EnsureTrailingDirectorySeparator(directoryPath.AsString())
+		relative, ok := fs.data.caseSensitivity.TrimPrefix(fileOrDirectory.AsString(), dirPrefix)
+		if !ok {
+			return true
+		}
+		realTarget := tspath.ToRootedPath(relative, link.real)
+		if exists = check(realTarget).IsTrue(); exists {
 			if isFile {
-				tail := relative
-				if len(absolutePath) >= len(directoryPath) {
-					tail = absolutePath[len(directoryPath):]
-				}
-				fs.knownFileLinks.Store(absolutePath, link.real+tail)
+				fs.knownFileLinks.Store(fileKey, tspath.RootedFilePathFromPath(realTarget))
 			}
 			return false
 		}
@@ -222,8 +223,8 @@ func (fs *projectReferenceDtsFakingVfs) fileOrDirectoryExistsUsingSource(fileOrD
 	return exists
 }
 
-func (fs *projectReferenceDtsFakingVfs) fileExistsIfProjectReferenceDts(file string) core.Tristate {
-	if source, ok := fs.data.outputDtsToSource[fs.toPath(file)]; ok {
+func (fs *projectReferenceDtsFakingVfs) fileExistsIfProjectReferenceDts(file tspath.RootedPath) core.Tristate {
+	if source, ok := fs.data.outputDtsToSource[fs.toPathKey(file)]; ok {
 		if fs.FS.FileExists(source) {
 			return core.TSTrue
 		}
@@ -232,8 +233,8 @@ func (fs *projectReferenceDtsFakingVfs) fileExistsIfProjectReferenceDts(file str
 	return core.TSUnknown
 }
 
-func (fs *projectReferenceDtsFakingVfs) directoryExistsIfProjectReferenceDeclDir(dir string) core.Tristate {
-	dirPath := fs.toPath(dir)
+func (fs *projectReferenceDtsFakingVfs) directoryExistsIfProjectReferenceDeclDir(dir tspath.RootedPath) core.Tristate {
+	dirPath := fs.toPathKey(dir)
 	for _, declDirPath := range fs.data.dtsDirectories {
 		if dirPath.ContainsPath(declDirPath) || declDirPath.ContainsPath(dirPath) {
 			return core.TSTrue

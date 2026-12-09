@@ -13,7 +13,7 @@ import (
 
 func configProgram(t testing.TB, files map[string]string, fileName string) *program.Program {
 	t.Helper()
-	fs := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, true), files)
+	fs := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
 	p, err := program.NewFromRoots(program.RootOptions{Host: utils.CreateCompilerHost(tspath.GetDirectoryPath(fileName), fs), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue}})
 	if err != nil {
 		t.Fatal(err)

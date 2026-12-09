@@ -340,7 +340,7 @@ func isContextualKeyword(kind ast.Kind) bool {
 		ast.KindAssertsKeyword, ast.KindAssertKeyword, ast.KindAnyKeyword,
 		ast.KindAsyncKeyword, ast.KindAwaitKeyword, ast.KindBooleanKeyword,
 		ast.KindConstructorKeyword, ast.KindDeclareKeyword, ast.KindGetKeyword,
-		ast.KindImmediateKeyword, ast.KindInferKeyword, ast.KindIntrinsicKeyword,
+		ast.KindInferKeyword, ast.KindIntrinsicKeyword,
 		ast.KindIsKeyword, ast.KindKeyOfKeyword, ast.KindModuleKeyword,
 		ast.KindNamespaceKeyword, ast.KindNeverKeyword, ast.KindOutKeyword,
 		ast.KindReadonlyKeyword, ast.KindRequireKeyword, ast.KindNumberKeyword,
@@ -349,7 +349,7 @@ func isContextualKeyword(kind ast.Kind) bool {
 		ast.KindUndefinedKeyword, ast.KindUniqueKeyword, ast.KindUnknownKeyword,
 		ast.KindUsingKeyword, ast.KindFromKeyword, ast.KindGlobalKeyword,
 		ast.KindBigIntKeyword, ast.KindOverrideKeyword, ast.KindOfKeyword,
-		ast.KindDeferKeyword,
+		ast.KindDeferKeyword, ast.KindSourceKeyword,
 	}
 	for _, value := range values {
 		if kind == value {

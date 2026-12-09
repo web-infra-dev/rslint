@@ -230,7 +230,7 @@ func usesCallbackContext(ctx rule.RuleContext, callback, value *ast.Node) bool {
 		case ast.KindIdentifier:
 			if node.Text() == "arguments" && scope.IsReferenceIdentifier(node) && ast.GetThisContainer(node, false, false) == callback {
 				binding := ctx.Refs.ResolveInFileWithMeaning(node, ast.SymbolFlagsValue)
-				return binding == nil || len(binding.Declarations) == 0
+				return binding == nil || len(binding.Declarations()) == 0
 			}
 		}
 		return node.ForEachChild(visit)

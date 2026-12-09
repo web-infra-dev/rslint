@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // physicalDirectory freezes non-input directory identities on first use.
@@ -28,7 +29,7 @@ func (coordinator *discoveryCoordinator) physicalDirectory(directory string) str
 			}
 		}
 	}
-	if realPath := coordinator.fs.Realpath(physical); realPath != "" {
+	if realPath := utils.VFSRealpath(coordinator.fs, physical); realPath != "" {
 		physical = tspath.NormalizePath(realPath)
 	}
 	coordinator.physicalDirectories[directory] = physical
@@ -69,19 +70,17 @@ func isSymlinkDirectoryChild(
 ) bool {
 	if entries.Symlinks != nil {
 		for symlink := range entries.Symlinks {
-			if symlink == name || (!fsys.UseCaseSensitiveFileNames() && strings.EqualFold(symlink, name)) {
+			if symlink == name || (!utils.VFSCaseSensitive(fsys) && strings.EqualFold(symlink, name)) {
 				return true
 			}
 		}
 		return false
 	}
 	childDirectory := tspath.CombinePaths(parentDirectory, name)
-	childRealPath := fsys.Realpath(childDirectory)
+	childRealPath := utils.VFSRealpath(fsys, childDirectory)
 	if parentRealPath == "" || childRealPath == "" {
 		return false
 	}
 	expectedRealPath := tspath.CombinePaths(parentRealPath, name)
-	return tspath.ComparePaths(childRealPath, expectedRealPath, tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: fsys.UseCaseSensitiveFileNames(),
-	}) != 0
+	return tspath.ComparePaths(childRealPath, expectedRealPath, fsys.CaseSensitivity()) != 0
 }

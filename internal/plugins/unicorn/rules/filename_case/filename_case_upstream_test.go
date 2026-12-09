@@ -269,8 +269,8 @@ func TestLatestUpstreamPathBehavior(t *testing.T) {
 func runFilenameCaseForPath(t *testing.T, cwd string, fileName string, options []any) []rule.RuleDiagnostic {
 	t.Helper()
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: fileName,
-		Path:     tspath.Path(fileName),
+		FileName: tspath.RootedFilePath(fileName),
+		PathKey:  tspath.PathKey(fileName),
 	}, "export {};", core.ScriptKindTS)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := (rule.RuleContext{

@@ -572,7 +572,7 @@ func newImportClassifier(ctx rule.RuleContext) *importClassifier {
 		caseSensitive:    true,
 	}
 	if sourceProgram := ctx.Program(); sourceProgram != nil && sourceProgram.IsValid() && sourceProgram.FS() != nil {
-		classifier.caseSensitive = sourceProgram.FS().UseCaseSensitiveFileNames()
+		classifier.caseSensitive = sourceProgram.FS().CaseSensitivity().IsCaseSensitive()
 		classifier.canResolve = ctx.SourceFile != nil && sourceProgram.OwnsSourceFile(ctx.SourceFile)
 	}
 	return classifier
@@ -678,7 +678,7 @@ func (classifier *importClassifier) externalResolutionCacheKey(sourceProgram *pr
 	redirect, _, effectiveFileName := sourceProgram.ResolutionProjectFor(classifier.ctx.SourceFile)
 	projectConfig := ""
 	if redirect != nil {
-		projectConfig = redirect.ConfigName()
+		projectConfig = redirect.ConfigName().AsString()
 	}
 	var mode core.ResolutionMode
 	if specNode := modules.SourceFromSpecifier(specifier).Specifier(); specNode != nil {
@@ -686,7 +686,7 @@ func (classifier *importClassifier) externalResolutionCacheKey(sourceProgram *pr
 	}
 	return import_utils.ExternalResolutionCacheKey{
 		Resolver:       resolverKey,
-		SourceDir:      tspath.GetDirectoryPath(classifier.ctx.SourceFile.FileName()),
+		SourceDir:      tspath.GetDirectoryPath(classifier.ctx.SourceFile.FileName().AsString()),
 		EffectiveDir:   tspath.GetDirectoryPath(effectiveFileName),
 		ProjectConfig:  projectConfig,
 		ResolutionMode: mode,
@@ -731,7 +731,7 @@ func (classifier *importClassifier) contextPackagePath() string {
 	classifier.packagePathLoaded = true
 	start := ""
 	if classifier.ctx.SourceFile != nil {
-		start = tspath.GetDirectoryPath(classifier.ctx.SourceFile.FileName())
+		start = tspath.GetDirectoryPath(classifier.ctx.SourceFile.FileName().AsString())
 	}
 	if sourceProgram := classifier.ctx.Program(); sourceProgram != nil && start != "" {
 		if packageDir := sourceProgram.NearestPackageJSONDirectory(start); packageDir != "" {

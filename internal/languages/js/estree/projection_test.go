@@ -24,7 +24,7 @@ import (
 )
 
 func source(path, text string) *ast.SourceFile {
-	return parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: path, Path: tspath.Path(path)}, text, core.GetScriptKindFromFileName(path))
+	return parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(path), PathKey: tspath.PathKey(path)}, text, core.GetScriptKindFromFileName(tspath.RootedFilePath(path)))
 }
 
 type nativeSyntaxState struct {

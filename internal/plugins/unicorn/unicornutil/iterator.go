@@ -113,10 +113,10 @@ func isGlobalName(ctx *rule.RuleContext, node *ast.Node, name string) bool {
 
 func immutableValue(ctx *rule.RuleContext, identifier *ast.Node) *ast.Node {
 	symbol := ctx.Refs.ResolveInFile(identifier)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return nil
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	switch declaration.Kind {
 	case ast.KindFunctionDeclaration:
 		if bindingIsUnchanged(ctx, symbol) {

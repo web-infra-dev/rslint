@@ -23,10 +23,10 @@ func hasNonStringJSDocReceiver(ctx rule.RuleContext, receiver *ast.Node) bool {
 		reference = utils.ESTreeCallCallee(receiver.Expression())
 	}
 	symbol := ctx.Refs.ResolveInFile(reference)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return false
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	binding := ast.IsParameterDeclaration(declaration) || ast.IsVariableDeclaration(declaration)
 	if call {
 		if !binding && !ast.IsFunctionDeclaration(declaration) {

@@ -82,7 +82,7 @@ func parameterBinding(symbol *ast.Symbol) (parameter, binding *ast.Node) {
 	if symbol == nil {
 		return nil, nil
 	}
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		switch declaration.Kind {
 		case ast.KindParameter:
 			return declaration, declaration.Name()

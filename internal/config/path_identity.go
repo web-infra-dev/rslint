@@ -46,10 +46,8 @@ func ResolveDirectoryIdentities(directories []string, fsys vfs.FS) []DirectoryId
 	for _, directory := range directories {
 		lexicalPath := tspath.NormalizePath(directory)
 		canonicalPath := lexicalPath
-		if fsys != nil {
-			if realPath := fsys.Realpath(lexicalPath); realPath != "" {
-				canonicalPath = tspath.NormalizePath(realPath)
-			}
+		if realPath := utils.VFSRealpath(fsys, lexicalPath); realPath != "" {
+			canonicalPath = tspath.NormalizePath(realPath)
 		}
 		resolved = append(resolved, DirectoryIdentity{
 			LexicalPath:   lexicalPath,
@@ -81,7 +79,7 @@ func canonicalDirectoryPathOrSelf(directory string, fsys vfs.FS) string {
 	}
 	canonical := canonicalPathOrSelf(directory, fsys)
 	// Overlay directories can satisfy DirectoryExists without a disk entry.
-	if canonical != directory || fsys.Stat(directory) != nil {
+	if canonical != directory || utils.VFSStat(fsys, directory) != nil {
 		return canonical
 	}
 	rootLength := tspath.GetRootLength(directory)
@@ -95,7 +93,7 @@ func canonicalDirectoryPathOrSelf(directory string, fsys vfs.FS) string {
 	}
 	for ancestor := tspath.GetDirectoryPath(directory); ancestor != "" && ancestor != directory && len(ancestor) >= rootLength; ancestor = tspath.GetDirectoryPath(ancestor) {
 		canonical = canonicalPathOrSelf(ancestor, fsys)
-		if canonical != ancestor || fsys.Stat(ancestor) != nil {
+		if canonical != ancestor || utils.VFSStat(fsys, ancestor) != nil {
 			return tspath.CombinePaths(canonical, strings.TrimPrefix(directory[len(ancestor):], "/"))
 		}
 		if len(ancestor) <= rootLength {
@@ -106,10 +104,8 @@ func canonicalDirectoryPathOrSelf(directory string, fsys vfs.FS) string {
 }
 
 func canonicalPathOrSelf(path string, fsys vfs.FS) string {
-	if fsys != nil {
-		if canonical := fsys.Realpath(path); canonical != "" {
-			return tspath.NormalizePath(canonical)
-		}
+	if canonical := utils.VFSRealpath(fsys, path); canonical != "" {
+		return tspath.NormalizePath(canonical)
 	}
 	return tspath.NormalizePath(path)
 }

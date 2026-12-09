@@ -1723,15 +1723,16 @@ func TestDestructuringAssignmentEditDemand(t *testing.T) {
 	const fileName = "react.tsx"
 
 	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, fileName)
 	fs := utils.NewOverlayVFS(root.FS, map[string]string{
-		tspath.ResolvePath(root.Dir, fileName): source,
+		filePath: source,
 	})
 	host := utils.CreateCompilerHost(root.Dir, fs)
 	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sourceFile := program.GetSourceFile(fileName)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	if sourceFile == nil {
 		t.Fatalf("source file %q was not created", fileName)
 	}
@@ -1757,7 +1758,7 @@ func TestDestructuringAssignmentEditDemand(t *testing.T) {
 			programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
 			lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 				Programs:         programs,
-				TargetsByProgram: [][]string{{sourceFile.FileName()}},
+				TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 				SingleThreaded:   true,
 				GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{

@@ -137,7 +137,7 @@ func main() {
 					SourceFileName string                     `json:"sourceFileName"`
 					Binding        typeservice.Binding        `json:"binding"`
 					Scope          *scopeanalysis.PluginScope `json:"scope,omitzero"`
-				}{origins, frame, tree, f.FileName(), binding, scope}
+				}{origins, frame, tree, f.FileName().AsString(), binding, scope}
 				err = projectErr
 			case "source":
 				if session == nil {
@@ -156,7 +156,7 @@ func main() {
 							FileName        string            `json:"fileName"`
 							Path            string            `json:"path"`
 							LanguageVersion core.ScriptTarget `json:"languageVersion,omitempty,omitzero"`
-						}{f.FileName(), string(f.Path()), langVer}
+						}{f.FileName().AsString(), string(f.PathKey()), langVer}
 						return
 					}
 					tree, _, encodeErr := encoder.EncodeSourceFile(f)
@@ -166,7 +166,7 @@ func main() {
 						Path            string            `json:"path"`
 						LanguageVersion core.ScriptTarget `json:"languageVersion,omitempty,omitzero"`
 						Tree            []byte            `json:"tree"`
-					}{f.FileName(), string(f.Path()), langVer, tree}
+					}{f.FileName().AsString(), string(f.PathKey()), langVer, tree}
 				}
 			case "query":
 				if session == nil {

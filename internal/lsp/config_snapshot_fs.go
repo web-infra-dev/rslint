@@ -13,18 +13,18 @@ import (
 type configSnapshotFS struct {
 	vfs.FS
 	mu               sync.Mutex
-	realpathSnapshot map[string]string
+	realpathSnapshot map[string]tspath.RootedPath
 	caseSensitive    bool
 }
 
 func newConfigSnapshotFS(fsys vfs.FS) *configSnapshotFS {
 	caseSensitive := true
 	if fsys != nil {
-		caseSensitive = fsys.UseCaseSensitiveFileNames()
+		caseSensitive = fsys.CaseSensitivity().IsCaseSensitive()
 	}
 	return &configSnapshotFS{
 		FS:               fsys,
-		realpathSnapshot: make(map[string]string),
+		realpathSnapshot: make(map[string]tspath.RootedPath),
 		caseSensitive:    caseSensitive,
 	}
 }
@@ -35,11 +35,11 @@ func newConfigSnapshotFS(fsys vfs.FS) *configSnapshotFS {
 // Target capture anchors leaf resolution in one physical parent. Owner
 // selection, Git projection, and authored-base matching that follow it must
 // agree on the config directory's identity throughout this transaction.
-func (fsys *configSnapshotFS) Realpath(filePath string) string {
+func (fsys *configSnapshotFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
 	if fsys == nil || fsys.FS == nil {
 		return ""
 	}
-	key := fsys.snapshotKey(filePath)
+	key := fsys.snapshotKey(filePath.AsString())
 	fsys.mu.Lock()
 	defer fsys.mu.Unlock()
 	if realPath, ok := fsys.realpathSnapshot[key]; ok {

@@ -23,7 +23,7 @@ func TestResolveModuleImportSpecifierTypeOnlyPolicy(t *testing.T) {
 		t.Run(code, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/test.ts",
-				Path:     "/test.ts",
+				PathKey:  "/test.ts",
 			}, code, core.ScriptKindTS)
 			specifier := findFirstNodeOfKind(sourceFile, ast.KindImportSpecifier)
 			if specifier == nil {
@@ -150,7 +150,7 @@ func TestIsModuleRequireCallModulesIgnoresShadowedRequire(t *testing.T) {
 			t.Run("shadowed/"+mode+"/"+code, func(t *testing.T) {
 				sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 					FileName: "/test.ts",
-					Path:     "/test.ts",
+					PathKey:  "/test.ts",
 				}, code, core.ScriptKindTS)
 				if bind {
 					binder.BindSourceFile(sourceFile)
@@ -201,7 +201,7 @@ func TestIsModuleRequireCallModulesIgnoresShadowedRequire(t *testing.T) {
 			t.Run("genuine/"+mode+"/"+code, func(t *testing.T) {
 				sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 					FileName: "/test.ts",
-					Path:     "/test.ts",
+					PathKey:  "/test.ts",
 				}, code, core.ScriptKindTS)
 				if bind {
 					binder.BindSourceFile(sourceFile)
@@ -230,7 +230,7 @@ func TestIsModuleRequireCallModulesLinearScalingInBoundFunction(t *testing.T) {
 
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/scaling.ts",
-		Path:     "/scaling.ts",
+		PathKey:  "/scaling.ts",
 	}, b.String(), core.ScriptKindTS)
 	binder.BindSourceFile(sourceFile)
 
@@ -269,7 +269,7 @@ func TestIsModuleRequireCallModulesJSDocTypedefBound(t *testing.T) {
 	code := "/** @typedef {{ foo: number }} require */\nconst r = require('@rstest/core');\n"
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.js",
-		Path:     "/test.js",
+		PathKey:  "/test.js",
 	}, code, core.ScriptKindJS)
 	binder.BindSourceFile(sourceFile)
 	reqCall := findRequireCallForModule(sourceFile, "@rstest/core")
@@ -299,7 +299,7 @@ func TestResolveModuleRequireBinding(t *testing.T) {
 		t.Run(tc.code, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/test.ts",
-				Path:     "/test.ts",
+				PathKey:  "/test.ts",
 			}, tc.code, core.ScriptKindTS)
 			var lastBinding *ast.Node
 			var visit func(*ast.Node)

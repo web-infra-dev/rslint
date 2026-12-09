@@ -244,10 +244,10 @@ func hasGenericIgnoredTypeName(t *checker.Type, ignoredTypeNames []string) bool 
 	if symbol == nil {
 		symbol = checker.Type_symbol(t)
 	}
-	if symbol == nil || len(symbol.Declarations) == 0 || !slices.Contains(ignoredTypeNames, symbol.Name) {
+	if symbol == nil || len(symbol.Declarations()) == 0 || !slices.Contains(ignoredTypeNames, symbol.Name()) {
 		return false
 	}
-	decl := symbol.Declarations[0]
+	decl := symbol.Declarations()[0]
 	return decl != nil && canHaveTypeParameters(decl) && len(decl.TypeParameters()) > 0
 }
 
@@ -264,10 +264,10 @@ func (c *baseToStringChecker) collectObjectToStringCertainty(t *checker.Type) us
 	foundFallbackOnObject := false
 	for _, propName := range [...]string{"toLocaleString", "toString", "valueOf"} {
 		candidate := checker.Checker_getPropertyOfType(c.ctx.TypeChecker, t, propName)
-		if candidate == nil || len(candidate.Declarations) == 0 {
+		if candidate == nil || len(candidate.Declarations()) == 0 {
 			continue
 		}
-		for _, decl := range candidate.Declarations {
+		for _, decl := range candidate.Declarations() {
 			if !isObjectInterfaceMember(decl) {
 				return usefulnessAlways
 			}
@@ -278,7 +278,7 @@ func (c *baseToStringChecker) collectObjectToStringCertainty(t *checker.Type) us
 	if foundFallbackOnObject {
 		// An explicit [Symbol.toPrimitive] declaration is always user-defined.
 		for _, prop := range checker.Checker_getPropertiesOfType(c.ctx.TypeChecker, t) {
-			if c.isSymbolToPrimitiveMethod(prop.ValueDeclaration) {
+			if c.isSymbolToPrimitiveMethod(prop.ValueDeclaration()) {
 				return usefulnessAlways
 			}
 		}

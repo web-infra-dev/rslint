@@ -176,7 +176,8 @@ func localModuleExists(sourceProgram *program.Program, fileName, specifier strin
 	}
 	for _, extension := range append([]string{""}, extensions...) {
 		candidate := tspath.NormalizePath(base + extension)
-		if fs.FileExists(candidate) || fs.DirectoryExists(candidate) {
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(candidate); ok &&
+			(fs.FileExists(tspath.RootedFilePath(rooted)) || fs.DirectoryExists(tspath.RootedDirectoryPath(rooted))) {
 			return true
 		}
 	}
@@ -202,7 +203,7 @@ var ValidMockModulePathRule = rule.Rule{
 		}
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		moduleFileExtensions := parseModuleFileExtensions(options)
-		fileName := ctx.SourceFile.FileName()
+		fileName := ctx.SourceFile.FileName().AsString()
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {

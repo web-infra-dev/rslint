@@ -85,7 +85,7 @@ func TestPreferMathConstantsEditDemand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compiler.GetSourceFile(fileName) == nil {
+	if compiler.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileName)) == nil {
 		t.Fatal("missing edit-demand source file")
 	}
 	r := prefer_math_constants.PreferMathConstantsRule

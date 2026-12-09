@@ -6905,13 +6905,14 @@ if (!foo) {
 
 	rootDir := fixtures.GetRootDir()
 	fileName := "edit-demand.ts"
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{tspath.ResolvePath(rootDir.Dir, fileName): source})
+	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
+	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: source})
 	host := utils.CreateCompilerHost(rootDir.Dir, fs)
 	program, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
 	}
-	sourceFile := program.GetSourceFile(fileName)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	if sourceFile == nil {
 		t.Fatalf("source file %q not found", fileName)
 	}
@@ -6920,7 +6921,7 @@ if (!foo) {
 		var diagnostics []rule.RuleDiagnostic
 		linter.LintSingleFile(linter.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(program),
-			File:        sourceFile.FileName(),
+			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{

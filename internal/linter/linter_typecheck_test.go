@@ -584,7 +584,7 @@ const x: Foo = { a: 'hello' };
 func TestTypeCheckDedupeKeyIncludesMessageChainAndRelatedInformation(t *testing.T) {
 	program, paths := createTestProgramWithFiles(t, map[string]string{"a.ts": "export const value = 1;"})
 	sourceProgram := lintprogram.NewFromCompiler(program)
-	sourceFile := program.GetSourceFile(paths["a.ts"])
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["a.ts"]))
 	if sourceFile == nil {
 		t.Fatal("expected a.ts source file")
 	}
@@ -672,7 +672,7 @@ func TestCompleteProgramsPreservesDuplicateInputsAndReusablePlan(t *testing.T) {
 		}
 		_, typeDiagnostics := execution.run(consumer)
 		emitDeduplicatedTypeCheckDiagnostics(typeDiagnostics, consumer.Report)
-		if len(diagnostics) != 1 || diagnostics[0].SourceFile != raw.GetSourceFile(paths["source.ts"]) || len(plan.programs) != 3 {
+		if len(diagnostics) != 1 || diagnostics[0].SourceFile != raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["source.ts"])) || len(plan.programs) != 3 {
 			t.Fatalf("mode %d changed dedupe, source identity, or the reusable input plan: %+v", mode, diagnostics)
 		}
 	}
@@ -696,10 +696,12 @@ type caseInsensitiveTypeCheckFS struct {
 	realPaths map[string]string
 }
 
-func (fs *caseInsensitiveTypeCheckFS) UseCaseSensitiveFileNames() bool { return false }
-func (fs *caseInsensitiveTypeCheckFS) Realpath(filePath string) string {
-	if realPath := fs.realPaths[tspath.NormalizePath(filePath)]; realPath != "" {
-		return realPath
+func (fs *caseInsensitiveTypeCheckFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
+}
+func (fs *caseInsensitiveTypeCheckFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	if realPath := fs.realPaths[tspath.NormalizePath(filePath.AsString())]; realPath != "" {
+		return tspath.RootedPathFromAbsolute(realPath)
 	}
 	return fs.FS.Realpath(filePath)
 }

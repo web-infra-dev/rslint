@@ -265,7 +265,7 @@ func TestBuildProjectsSeparatesProjectPolicies(t *testing.T) {
 		} else if len(program.CommandLine().FileNames()) != 3 {
 			t.Fatal("single-target lint truncated the owning project's roots")
 		}
-		if program.Options().ConfigFilePath != wantConfig || !program.Options().Strict.IsTrue() {
+		if program.Options().ConfigFilePath.AsString() != wantConfig || !program.Options().Strict.IsTrue() {
 			t.Fatalf("wrong project/options: %+v", program.Options())
 		}
 	}
@@ -298,7 +298,7 @@ func TestBuildProjectsKeepsServiceGapsSourceOnly(t *testing.T) {
 				// Those files must retain their own service policy's miss.
 				var overlap bool
 				for _, program := range projects.compilerPrograms {
-					overlap = overlap || program.GetSourceFile(files[2]) != nil
+					overlap = overlap || program.GetSourceFile(tspath.RootedFilePathFromAbsolute(files[2])) != nil
 				}
 				if !overlap {
 					t.Fatal("fixture did not create overlapping project membership")
@@ -343,16 +343,16 @@ type serviceBoundaryFS struct {
 	dirs  map[string]int
 }
 
-func (fsys *serviceBoundaryFS) ReadFile(path string) (string, bool) {
+func (fsys *serviceBoundaryFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	fsys.mu.Lock()
-	fsys.reads[path]++
+	fsys.reads[path.AsString()]++
 	fsys.mu.Unlock()
 	return fsys.FS.ReadFile(path)
 }
 
-func (fsys *serviceBoundaryFS) GetAccessibleEntries(path string) vfs.Entries {
+func (fsys *serviceBoundaryFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
 	fsys.mu.Lock()
-	fsys.dirs[path]++
+	fsys.dirs[path.AsString()]++
 	fsys.mu.Unlock()
 	return fsys.FS.GetAccessibleEntries(path)
 }
@@ -484,7 +484,7 @@ func TestBuildProjectsKeepsProgramModesSeparate(t *testing.T) {
 					programForFile := make(map[string]*compiler.Program)
 					for index, sources := range binding.TargetsByProgram {
 						program := projects.compilerPrograms[index]
-						if program.Options().ConfigFilePath != tspath.ResolvePath(dir, "tsconfig.json") || len(program.CommandLine().FileNames()) != 3 {
+						if program.Options().ConfigFilePath.AsString() != tspath.ResolvePath(dir, "tsconfig.json") || len(program.CommandLine().FileNames()) != 3 {
 							t.Fatal("selected project lost its config identity or complete roots")
 						}
 						for _, file := range sources {
@@ -493,7 +493,7 @@ func TestBuildProjectsKeepsProgramModesSeparate(t *testing.T) {
 							}
 							programForFile[file] = program
 						}
-						if program.GetSourceFile(tspath.ResolvePath(dir, "c.ts")) == nil {
+						if program.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(dir, "c.ts"))) == nil {
 							t.Fatal("sibling outside lint targets must remain in the type context")
 						}
 					}
@@ -505,13 +505,13 @@ func TestBuildProjectsKeepsProgramModesSeparate(t *testing.T) {
 						if program == nil {
 							t.Fatalf("target %s has no Program", file)
 						}
-						usesSource := program.GetSourceFile(tspath.ResolvePath(dir, "lib/value.ts")) != nil
-						usesDeclaration := program.GetSourceFile(tspath.ResolvePath(dir, "dist/value.d.ts")) != nil
+						usesSource := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(dir, "lib/value.ts"))) != nil
+						usesDeclaration := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(dir, "dist/value.d.ts"))) != nil
 						if usesSource != serviceForFile[index] || usesDeclaration != (!serviceForFile[index] && output == "stale") {
 							t.Fatalf("target %s borrowed the wrong reference context: source=%v, declaration=%v", file, usesSource, usesDeclaration)
 						}
 						var codes []int
-						for _, diagnostic := range program.GetSemanticDiagnostics(context.Background(), program.GetSourceFile(file)) {
+						for _, diagnostic := range program.GetSemanticDiagnostics(context.Background(), program.GetSourceFile(tspath.RootedFilePathFromAbsolute(file))) {
 							codes = append(codes, int(diagnostic.Code()))
 						}
 						var wantCodes []int
@@ -662,7 +662,7 @@ func TestBuildProjectsSkipsOwnersWithoutTargets(t *testing.T) {
 				}
 				foundProject := false
 				for _, program := range projects.compilerPrograms {
-					foundProject = foundProject || program.Options().ConfigFilePath == tspath.ResolvePath(projectOwner, "missing.json")
+					foundProject = foundProject || program.Options().ConfigFilePath.AsString() == tspath.ResolvePath(projectOwner, "missing.json")
 				}
 				if foundProject {
 					t.Fatal("an owner without targets loaded its project declaration")
@@ -801,7 +801,7 @@ type projectGlobCountingFS struct {
 	calls int
 }
 
-func (fsys *projectGlobCountingFS) DirectoryExists(path string) bool {
+func (fsys *projectGlobCountingFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 	fsys.calls++
 	return fsys.FS.DirectoryExists(path)
 }
@@ -976,10 +976,10 @@ func TestBuildProjectsPreservesProjectDeclarationOrder(t *testing.T) {
 							t.Fatal("target lost its configured Program")
 						}
 						program := projects.compilerPrograms[selected]
-						if program.Options().ConfigFilePath != tspath.ResolvePath(dir, wantConfig) {
+						if program.Options().ConfigFilePath.AsString() != tspath.ResolvePath(dir, wantConfig) {
 							t.Fatalf("target selected %q, want %s", program.Options().ConfigFilePath, wantConfig)
 						}
-						codes := program.GetSemanticDiagnostics(context.Background(), program.GetSourceFile(file))
+						codes := program.GetSemanticDiagnostics(context.Background(), program.GetSourceFile(tspath.RootedFilePathFromAbsolute(file)))
 						if wantConfig == "tsconfig.safe.json" && (len(codes) != 1 || codes[0].Code() != 2322) || wantConfig == "tsconfig.unsafe.json" && len(codes) != 0 {
 							t.Fatalf("wrong typed context after policy merge: %v", codes)
 						}
@@ -1002,7 +1002,7 @@ func TestBuildProjectsPreservesRawProjectBases(t *testing.T) {
 				t.Fatal(err)
 			}
 			projects, err := NewSession(fsys).buildProjectsWithOptionsForTest(t, map[string]rslintconfig.RslintConfig{dir: config}, plan, Targeted, true)
-			if err != nil || projects.Len() != 1 || projects.compilerPrograms[0].Options().ConfigFilePath != tspath.ResolvePath(dir, "tsconfig.unsafe.json") {
+			if err != nil || projects.Len() != 1 || projects.compilerPrograms[0].Options().ConfigFilePath.AsString() != tspath.ResolvePath(dir, "tsconfig.unsafe.json") {
 				t.Fatalf("literal directory was treated as a project glob: count=%d error=%v", projects.Len(), err)
 			}
 		})
@@ -1031,7 +1031,7 @@ func TestBuildProjectsPreservesRawProjectBases(t *testing.T) {
 		for index, files := range binding.TargetsByProgram {
 			for _, file := range files {
 				want := tspath.ResolvePath(tspath.GetDirectoryPath(tspath.GetDirectoryPath(file)), "tsconfig.json")
-				if index >= projects.Len() || projects.compilerPrograms[index].Options().ConfigFilePath != want {
+				if index >= projects.Len() || projects.compilerPrograms[index].Options().ConfigFilePath.AsString() != want {
 					t.Fatalf("%s borrowed another entry's raw project base", file)
 				}
 			}
@@ -1078,12 +1078,12 @@ func TestBuildProjectsRootContextsShareExecution(t *testing.T) {
 							if file == files[1] {
 								root = roots[1]
 							}
-							if index >= projects.Len() || projects.compilerPrograms[index].Options().ConfigFilePath != tspath.ResolvePath(root, "config.json") {
+							if index >= projects.Len() || projects.compilerPrograms[index].Options().ConfigFilePath.AsString() != tspath.ResolvePath(root, "config.json") {
 								t.Fatalf("%s borrowed the other root's Program: %v", file, binding.TargetsByProgram)
 							}
 							if file == files[1] {
 								program := projects.compilerPrograms[index]
-								diagnostics := program.GetSemanticDiagnostics(context.Background(), program.GetSourceFile(file))
+								diagnostics := program.GetSemanticDiagnostics(context.Background(), program.GetSourceFile(tspath.RootedFilePathFromAbsolute(file)))
 								if len(diagnostics) != 1 || diagnostics[0].Code() != 2322 {
 									t.Fatalf("later root lost its distinct typed context: %v", diagnostics)
 								}
@@ -1128,7 +1128,7 @@ func TestBuildProjectsWithoutEffectiveProjectsKeepTargetsUnbound(t *testing.T) {
 				if err != nil || projects.Len() != wantProjects {
 					t.Fatalf("implicit project scope: count=%d, want %d, error=%v", projects.Len(), wantProjects, err)
 				}
-				if wantProjects > 0 && projects.compilerPrograms[0].GetSourceFile(files[1]) == nil {
+				if wantProjects > 0 && projects.compilerPrograms[0].GetSourceFile(tspath.RootedFilePathFromAbsolute(files[1])) == nil {
 					t.Fatal("fixture must contain the disabled target in the ordinary Program")
 				}
 				for _, load := range []func(ProjectSet, target.Plan, string, bool) (LoadResult, error){session.LoadCLI, session.LoadAPI} {
@@ -1174,7 +1174,7 @@ func TestBuildProjectsAllDeclaredKeepsRootForServiceAndClear(t *testing.T) {
 			if mode == "service" {
 				want = 2
 			}
-			if projects.Len() != want || projects.compilerPrograms[0].Options().ConfigFilePath != tspath.ResolvePath(root, "config.json") {
+			if projects.Len() != want || projects.compilerPrograms[0].Options().ConfigFilePath.AsString() != tspath.ResolvePath(root, "config.json") {
 				t.Fatalf("%s changed the raw declaration's root: count=%d", mode, projects.Len())
 			}
 			binding, err := session.LoadAPI(projects, plan, owner, true)
@@ -1213,7 +1213,7 @@ func TestBuildProjectsAllDeclaredWithoutTargets(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || projects.Len() != 1 || projects.compilerPrograms[0].Options().ConfigFilePath != tspath.ResolvePath(dir, "tsconfig.json") {
+			if err != nil || projects.Len() != 1 || projects.compilerPrograms[0].Options().ConfigFilePath.AsString() != tspath.ResolvePath(dir, "tsconfig.json") {
 				t.Fatalf("zero targets changed program-wide default loading: %d, %v", projects.Len(), err)
 			}
 		})
@@ -1310,11 +1310,11 @@ type retargetingFrozenTargetFS struct {
 	targetCalls       int
 }
 
-func (fsys *retargetingFrozenTargetFS) Realpath(filePath string) string {
-	filePath = tspath.NormalizePath(filePath)
-	if filePath == fsys.targetPath {
+func (fsys *retargetingFrozenTargetFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
+	if normalized == fsys.targetPath {
 		fsys.targetCalls++
-		return fsys.liveCanonicalPath
+		return tspath.RootedPathFromAbsolute(fsys.liveCanonicalPath)
 	}
 	return fsys.FS.Realpath(filePath)
 }
@@ -1347,19 +1347,19 @@ type unreadableProjectConfigFS struct {
 	configPath string
 }
 
-func (fsys *unreadableProjectConfigFS) ReadFile(filePath string) (string, bool) {
-	if tspath.NormalizePath(filePath) == fsys.configPath {
+func (fsys *unreadableProjectConfigFS) ReadFile(filePath tspath.RootedFilePath) (string, bool) {
+	if tspath.NormalizePath(filePath.AsString()) == fsys.configPath {
 		return "", false
 	}
 	return fsys.FS.ReadFile(filePath)
 }
 
-func (fsys *streamingTargetProjectFS) ReadFile(filePath string) (string, bool) {
-	filePath = tspath.NormalizePath(filePath)
-	if filePath == fsys.firstSource {
+func (fsys *streamingTargetProjectFS) ReadFile(filePath tspath.RootedFilePath) (string, bool) {
+	normalized := tspath.NormalizePath(filePath.AsString())
+	if normalized == fsys.firstSource {
 		fsys.sourceOnce.Do(func() { close(fsys.sourceRead) })
 	}
-	if filePath == fsys.laterConfig {
+	if normalized == fsys.laterConfig {
 		fsys.waitOnce.Do(func() { close(fsys.laterWaiting) })
 		select {
 		case <-fsys.sourceRead:
@@ -1369,8 +1369,8 @@ func (fsys *streamingTargetProjectFS) ReadFile(filePath string) (string, bool) {
 	return fsys.FS.ReadFile(filePath)
 }
 
-func (f *blockingProgramConfigFS) ReadFile(filePath string) (string, bool) {
-	if _, blocks := f.paths[tspath.NormalizePath(filePath)]; !blocks {
+func (f *blockingProgramConfigFS) ReadFile(filePath tspath.RootedFilePath) (string, bool) {
+	if _, blocks := f.paths[tspath.NormalizePath(filePath.AsString())]; !blocks {
 		return f.FS.ReadFile(filePath)
 	}
 
@@ -1398,10 +1398,10 @@ func (f *blockingProgramConfigFS) peakConcurrency() int {
 	return f.peak
 }
 
-func (f *targetPlanRealpathCountingFS) Realpath(filePath string) string {
-	filePath = tspath.NormalizePath(filePath)
+func (f *targetPlanRealpathCountingFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
 	f.mu.Lock()
-	f.calls[filePath]++
+	f.calls[normalized]++
 	f.mu.Unlock()
 	return f.FS.Realpath(filePath)
 }
@@ -1785,8 +1785,8 @@ func TestLoadProgramsBindsRealpathTargetToProgramSourceName(t *testing.T) {
 
 	var sourceName string
 	for _, sf := range programs[0].GetSourceFiles() {
-		if strings.HasSuffix(sf.FileName(), "/src/a.ts") {
-			sourceName = sf.FileName()
+		if strings.HasSuffix(sf.FileName().AsString(), "/src/a.ts") {
+			sourceName = sf.FileName().AsString()
 			break
 		}
 	}
@@ -1971,8 +1971,8 @@ func TestLoadProgramsBindsFileSymlinkOutsideProgramRoot(t *testing.T) {
 	}
 	var sourceName string
 	for _, sourceFile := range set.compilerPrograms[0].GetSourceFiles() {
-		if strings.HasSuffix(sourceFile.FileName(), "/linked.ts") || sourceFile.FileName() == realTarget {
-			sourceName = sourceFile.FileName()
+		if strings.HasSuffix(sourceFile.FileName().AsString(), "/linked.ts") || sourceFile.FileName().AsString() == realTarget {
+			sourceName = sourceFile.FileName().AsString()
 			break
 		}
 	}
@@ -2002,8 +2002,8 @@ func TestLoadProgramsBindsFileSymlinkOutsideProgramRoot(t *testing.T) {
 func testLintTarget(fsys vfs.FS, ownerDir string, filePath string) target.File {
 	filePath = tspath.NormalizePath(filePath)
 	canonicalPath := filePath
-	if realPath := fsys.Realpath(filePath); realPath != "" {
-		canonicalPath = tspath.NormalizePath(realPath)
+	if realPath := fsys.Realpath(tspath.RootedPathFromAbsolute(filePath)); realPath != "" {
+		canonicalPath = tspath.NormalizePath(realPath.AsString())
 	}
 	return target.File{PathIdentity: rslintconfig.PathIdentity{Path: filePath,
 		CanonicalPath: canonicalPath}, ConfigDirectory: tspath.NormalizePath(ownerDir),
@@ -2211,7 +2211,7 @@ func TestBuildProjectsBoundsParallelBuildsAndPreservesOrder(t *testing.T) {
 	}
 	for index, program := range got.set.compilerPrograms {
 		want := tspath.ResolvePath(rootDir, projects[index])
-		if got := tspath.NormalizePath(program.Options().ConfigFilePath); got != want {
+		if got := tspath.NormalizePath(program.Options().ConfigFilePath.AsString()); got != want {
 			t.Fatalf("Program %d config path = %q, want %q", index, got, want)
 		}
 	}
@@ -2349,7 +2349,7 @@ func TestBuildProjectsPreservesSymlinkedTsconfigBase(t *testing.T) {
 	}
 	programByConfigPath := make(map[string]*compiler.Program, len(set.compilerPrograms))
 	for _, program := range set.compilerPrograms {
-		programByConfigPath[exactPathID(program.Options().ConfigFilePath)] = program
+		programByConfigPath[exactPathID(program.Options().ConfigFilePath.AsString())] = program
 	}
 	aliasConfigPath := tspath.ResolvePath(aliasDir, "tsconfig.json")
 	realConfigPath := tspath.ResolvePath(realDir, "tsconfig.json")
@@ -2361,10 +2361,10 @@ func TestBuildProjectsPreservesSymlinkedTsconfigBase(t *testing.T) {
 	}
 	aliasSource := tspath.ResolvePath(aliasDir, "src/alias.ts")
 	realSource := tspath.ResolvePath(realDir, "src/real.ts")
-	if aliasProgram.GetSourceFile(aliasSource) == nil || aliasProgram.GetSourceFile(realSource) != nil {
+	if aliasProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(aliasSource)) == nil || aliasProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(realSource)) != nil {
 		t.Fatalf("symlinked tsconfig must resolve includes from %q", aliasDir)
 	}
-	if realProgram.GetSourceFile(realSource) == nil || realProgram.GetSourceFile(aliasSource) != nil {
+	if realProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(realSource)) == nil || realProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(aliasSource)) != nil {
 		t.Fatalf("real tsconfig must resolve includes from %q", realDir)
 	}
 }
@@ -2404,7 +2404,7 @@ func TestLoadProgramsUsesGoverningConfigProjectOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTargetProject: %v", err)
 	}
-	if targeted.Len() != 1 || tspath.NormalizePath(targeted.compilerPrograms[0].Options().ConfigFilePath) != tspath.ResolvePath(dir, "tsconfig-a.json") {
+	if targeted.Len() != 1 || tspath.NormalizePath(targeted.compilerPrograms[0].Options().ConfigFilePath.AsString()) != tspath.ResolvePath(dir, "tsconfig-a.json") {
 		t.Fatalf("targeted overlap did not retain only the first direct project")
 	}
 }
@@ -2444,7 +2444,7 @@ func TestLoadProgramsPrefersLaterDirectRootOverEarlierImport(t *testing.T) {
 		t.Fatalf("targeted build produced %d Programs, want one direct project", set.Len())
 	}
 	wantConfig := tspath.ResolvePath(dir, "tsconfig-direct.json")
-	if got := tspath.NormalizePath(set.compilerPrograms[0].Options().ConfigFilePath); got != wantConfig {
+	if got := tspath.NormalizePath(set.compilerPrograms[0].Options().ConfigFilePath.AsString()); got != wantConfig {
 		t.Fatalf("selected project = %q, want direct project %q", got, wantConfig)
 	}
 	implicitRoot := tspath.ResolvePath(dir, "implicit-main.ts")
@@ -2500,7 +2500,7 @@ func TestBuildTargetProjectPredictionCannotOverrideEarlierDirectRoot(t *testing.
 		t.Fatalf("selected Programs = %d, want one", set.Len())
 	}
 	wantConfig := tspath.ResolvePath(dir, "tsconfig-first.json")
-	if got := tspath.NormalizePath(set.compilerPrograms[0].Options().ConfigFilePath); got != wantConfig {
+	if got := tspath.NormalizePath(set.compilerPrograms[0].Options().ConfigFilePath.AsString()); got != wantConfig {
 		t.Fatalf("predicted nested project overrode declaration order: got %q, want %q", got, wantConfig)
 	}
 }
@@ -2641,7 +2641,7 @@ func TestBuildProjectsPreservesBroadRootFallback(t *testing.T) {
 							if test.wantProject != "" {
 								wantProject = tspath.ResolvePath(dir, test.wantProject)
 							}
-							if sourceName != file.Path || program.Options().ConfigFilePath != wantProject ||
+							if sourceName != file.Path || program.Options().ConfigFilePath.AsString() != wantProject ||
 								program.CanProvideTypeChecker(program.GetSourceFile(sourceName)) != (test.wantProject != "") {
 								t.Fatalf("scope=%d: wrong binding: source=%q project=%q, want %q", scope, sourceName, program.Options().ConfigFilePath, wantProject)
 							}
@@ -3035,9 +3035,9 @@ func TestBuildTargetProjectUsesFrozenTargetIdentityForMembership(t *testing.T) {
 			writeProgramTestFiles(t, projectDir, test.files)
 			baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 			frozenCanonicalPath := tspath.NormalizePath(
-				baseFS.Realpath(tspath.ResolvePath(projectDir, "target.ts")),
+				baseFS.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(projectDir, "target.ts"))).AsString(),
 			)
-			frozenCanonicalParent := tspath.NormalizePath(baseFS.Realpath(projectDir))
+			frozenCanonicalParent := tspath.NormalizePath(baseFS.Realpath(tspath.RootedPathFromAbsolute(projectDir)).AsString())
 
 			requestDir := tspath.NormalizePath(t.TempDir())
 			requestedPath := tspath.ResolvePath(requestDir, "target.ts")
@@ -3049,7 +3049,7 @@ func TestBuildTargetProjectUsesFrozenTargetIdentityForMembership(t *testing.T) {
 				FS:         baseFS,
 				targetPath: requestedPath,
 				liveCanonicalPath: tspath.NormalizePath(
-					baseFS.Realpath(tspath.ResolvePath(liveDir, "target.ts")),
+					baseFS.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(liveDir, "target.ts"))).AsString(),
 				),
 			}
 			plan := target.Plan{Files: []target.File{{PathIdentity: rslintconfig.PathIdentity{Path: requestedPath,
@@ -3329,34 +3329,39 @@ type exactCaseProgramFS struct {
 	files map[string]string
 }
 
-func (fs *exactCaseProgramFS) UseCaseSensitiveFileNames() bool { return false }
-func (fs *exactCaseProgramFS) FileExists(filePath string) bool {
-	if _, ok := fs.files[tspath.NormalizePath(filePath)]; ok {
+func (fs *exactCaseProgramFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
+}
+func (fs *exactCaseProgramFS) FileExists(filePath tspath.RootedFilePath) bool {
+	if _, ok := fs.files[tspath.NormalizePath(filePath.AsString())]; ok {
 		return true
 	}
 	return fs.FS.FileExists(filePath)
 }
-func (fs *exactCaseProgramFS) ReadFile(filePath string) (string, bool) {
-	if content, ok := fs.files[tspath.NormalizePath(filePath)]; ok {
+func (fs *exactCaseProgramFS) ReadFile(filePath tspath.RootedFilePath) (string, bool) {
+	if content, ok := fs.files[tspath.NormalizePath(filePath.AsString())]; ok {
 		return content, true
 	}
 	return fs.FS.ReadFile(filePath)
 }
-func (fs *exactCaseProgramFS) Realpath(filePath string) string {
-	filePath = tspath.NormalizePath(filePath)
-	if _, ok := fs.files[filePath]; ok {
-		return filePath
+func (fs *exactCaseProgramFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
+	if _, ok := fs.files[normalized]; ok {
+		return tspath.RootedPath(normalized)
 	}
 	return fs.FS.Realpath(filePath)
 }
 
-func (fs *canonicalIdentityTestFS) UseCaseSensitiveFileNames() bool { return false }
-func (fs *canonicalIdentityTestFS) FileExists(string) bool          { return true }
-func (fs *canonicalIdentityTestFS) Realpath(filePath string) string {
-	if realPath := fs.realPaths[tspath.NormalizePath(filePath)]; realPath != "" {
-		return realPath
+func (fs *canonicalIdentityTestFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
+}
+func (fs *canonicalIdentityTestFS) FileExists(tspath.RootedFilePath) bool { return true }
+func (fs *canonicalIdentityTestFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
+	if realPath := fs.realPaths[normalized]; realPath != "" {
+		return tspath.RootedPathFromAbsolute(realPath)
 	}
-	return tspath.NormalizePath(filePath)
+	return tspath.RootedPath(normalized)
 }
 
 func TestTargetResolve_UsesCanonicalIdentityInsteadOfGlobalCaseFlag(t *testing.T) {
@@ -3413,7 +3418,7 @@ func TestLoadProgramsRejectsCaseFoldedSourceWithDifferentCanonicalIdentity(t *te
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptionsLenient: %v", err)
 	}
-	if source := program.GetSourceFile(lower); source == nil || source.FileName() != upper {
+	if source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(lower)); source == nil || source.FileName().AsString() != upper {
 		t.Fatalf("fixture must exercise case-folded Program lookup, got %v", source)
 	}
 
@@ -3437,7 +3442,7 @@ func TestLoadProgramsRejectsCaseFoldedSourceWithDifferentCanonicalIdentity(t *te
 }
 
 func TestBuildProjectsRejectsCaseFoldedServiceSourceWithDifferentCanonicalIdentity(t *testing.T) {
-	configDir := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+	configDir := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 	upper := tspath.ResolvePath(configDir, "Source.ts")
 	lower := tspath.ResolvePath(configDir, "source.ts")
 	safe := tspath.ResolvePath(configDir, "safe/file.ts")
@@ -3518,7 +3523,7 @@ func TestLoadProgramsSplitsCompatibilityProgramsForCaseFoldedPathCollisions(t *t
 func TestProgramInputsKeepFrozenDirectoryAcrossGenerations(t *testing.T) {
 	for _, mode := range []string{"explicit", "service", "root override", "source only API", "source only CLI", "type-check-only"} {
 		t.Run(mode, func(t *testing.T) {
-			root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+			root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 			first, replacement := tspath.ResolvePath(root, "first"), tspath.ResolvePath(root, "replacement")
 			const firstSource = "export const fromFirst: string = 1; debugger;\n"
 			const replacementSource = "export const fromReplacement = 2;\n"
@@ -3578,7 +3583,7 @@ func TestProgramInputsKeepFrozenDirectoryAcrossGenerations(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, directory := range []string{alias, alias + "/"} {
-				if got := frozen.Realpath(directory); got != first {
+				if got := frozen.Realpath(tspath.RootedPath(directory)); got.AsString() != first {
 					t.Fatalf("directory spelling escaped frozen input: Realpath(%q) = %q, want %q", directory, got, first)
 				}
 			}
@@ -3605,11 +3610,11 @@ func TestProgramInputsKeepFrozenDirectoryAcrossGenerations(t *testing.T) {
 				found := false
 				for _, program := range programs {
 					for _, source := range program.SourceFiles() {
-						if tspath.GetBaseFileName(source.FileName()) != "source.ts" {
+						if tspath.GetBaseFileName(source.FileName().AsString()) != "source.ts" {
 							continue
 						}
 						found = true
-						if source.Text() != want || source.FileName() != input.Path {
+						if source.Text() != want || source.FileName().AsString() != input.Path {
 							t.Errorf("generation crossed frozen input: source=%q text=%q; want source=%q text=%q", source.FileName(), source.Text(), input.Path, want)
 						}
 					}
@@ -3628,7 +3633,7 @@ func TestProgramInputsKeepFrozenDirectoryAcrossGenerations(t *testing.T) {
 					}
 				}
 			}
-			if got, _ := fsys.ReadFile(tspath.ResolvePath(replacement, "source.ts")); got != replacementSource {
+			if got, _ := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(replacement, "source.ts"))); got != replacementSource {
 				t.Fatalf("memory generations changed replacement disk source: %q", got)
 			}
 		})
@@ -3638,7 +3643,7 @@ func TestProgramInputsKeepFrozenDirectoryAcrossGenerations(t *testing.T) {
 func TestProgramInputsKeepFrozenLeafAndAuthoredLanguage(t *testing.T) {
 	for _, mode := range []string{"source only API", "source only CLI", "physical project root"} {
 		t.Run(mode, func(t *testing.T) {
-			root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+			root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 			owner, original, replacement := tspath.ResolvePath(root, "owner"), tspath.ResolvePath(root, "original"), tspath.ResolvePath(root, "replacement")
 			const text = "export const value: number = 1;\n"
 			writeProgramTestFiles(t, owner, map[string]string{"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["source.ts"]}`})
@@ -3678,11 +3683,11 @@ func TestProgramInputsKeepFrozenLeafAndAuthoredLanguage(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, path := range []string{input.Path, leaf, input.CanonicalPath} {
-				if got, ok := frozen.ReadFile(path); !ok || got != text || frozen.Realpath(path) != input.CanonicalPath {
-					t.Errorf("frozen leaf IO for %q = %q, %v, %q", path, got, ok, frozen.Realpath(path))
+				if got, ok := frozen.ReadFile(tspath.RootedFilePathFromAbsolute(path)); !ok || got != text || frozen.Realpath(tspath.RootedPathFromAbsolute(path)).AsString() != input.CanonicalPath {
+					t.Errorf("frozen leaf IO for %q = %q, %v, %q", path, got, ok, frozen.Realpath(tspath.RootedPathFromAbsolute(path)))
 				}
 			}
-			if got, _ := frozen.ReadFile(tspath.ResolvePath(replacement, "sibling.ts")); got != "replacement sibling" {
+			if got, _ := frozen.ReadFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(replacement, "sibling.ts"))); got != "replacement sibling" {
 				t.Fatalf("canonical file identity leaked into unrelated directory mapping: %q", got)
 			}
 			assertGeneration := func(generationFS vfs.FS, want string) {
@@ -3706,14 +3711,14 @@ func TestProgramInputsKeepFrozenLeafAndAuthoredLanguage(t *testing.T) {
 					wantName = leaf
 				}
 				source := binding.Programs[0].GetSourceFile(wantName)
-				if source == nil || source.Text() != strings.TrimPrefix(want, utils.BOM) || source.FileName() != wantName {
+				if source == nil || source.Text() != strings.TrimPrefix(want, utils.BOM) || source.FileName().AsString() != wantName {
 					t.Fatalf("authored .ts root lost its source/name: %v", source)
 				}
 				if diagnostics := binding.Programs[0].SyntacticDiagnostics(context.Background(), source); len(diagnostics) != 0 {
 					t.Fatalf("authored .ts root was parsed using canonical .txt language: %v", diagnostics)
 				}
 				for _, path := range []string{input.Path, leaf, input.CanonicalPath} {
-					if got, ok := session.FS().ReadFile(path); !ok || got != source.Text() || utils.SourceHasBOM(session.FS(), path) != strings.HasPrefix(want, utils.BOM) {
+					if got, ok := session.FS().ReadFile(tspath.RootedFilePathFromAbsolute(path)); !ok || got != source.Text() || utils.SourceHasBOM(session.FS(), path) != strings.HasPrefix(want, utils.BOM) {
 						t.Errorf("generation lost frozen leaf text/BOM at %q: text=%q readable=%v", path, got, ok)
 					}
 				}
@@ -3729,7 +3734,7 @@ func TestProgramInputsKeepFrozenLeafAndAuthoredLanguage(t *testing.T) {
 }
 
 func TestProgramInputsPreserveLexicalTsconfigExtendsSibling(t *testing.T) {
-	root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 	physical := tspath.ResolvePath(root, "physical/project")
 	lexical := tspath.ResolvePath(root, "lexical/project")
 	writeProgramTestFiles(t, physical, map[string]string{
@@ -3752,17 +3757,17 @@ func TestProgramInputsPreserveLexicalTsconfigExtendsSibling(t *testing.T) {
 		t.Fatalf("build aliased config: programs=%d error=%v", projects.Len(), err)
 	}
 	program := projects.Programs()[0]
-	if program.Options().Strict != core.TSTrue || program.Options().ConfigFilePath != tspath.ResolvePath(lexical, "tsconfig.json") {
+	if program.Options().Strict != core.TSTrue || program.Options().ConfigFilePath.AsString() != tspath.ResolvePath(lexical, "tsconfig.json") {
 		t.Fatalf("extends used physical sibling or flattened config name: strict=%v config=%q", program.Options().Strict, program.Options().ConfigFilePath)
 	}
 }
 
 func TestProgramInputsKeepFrozenNativeCaseAliases(t *testing.T) {
 	fsys := bundled.WrapFS(osvfs.FS())
-	if fsys.UseCaseSensitiveFileNames() {
+	if fsys.CaseSensitivity().IsCaseSensitive() {
 		t.Skip("filesystem is case-sensitive")
 	}
-	root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 	first, second := tspath.ResolvePath(root, "first"), tspath.ResolvePath(root, "second")
 	writeProgramTestFiles(t, first, map[string]string{"tsconfig.json": "FIRST", "only-first.ts": ""})
 	writeProgramTestFiles(t, second, map[string]string{"tsconfig.json": "SECOND", "source.ts": "SECOND SOURCE", "only-second.ts": ""})
@@ -3778,10 +3783,10 @@ func TestProgramInputsKeepFrozenNativeCaseAliases(t *testing.T) {
 	if err := os.Symlink(first, alias); err != nil {
 		t.Skipf("directory symlink unavailable: %v", err)
 	}
-	if got, ok := fsys.ReadFile(tspath.ResolvePath(alias, "tsconfig.json")); !ok || got != "FIRST" {
+	if got, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(alias, "tsconfig.json"))); !ok || got != "FIRST" {
 		t.Fatalf("initial alias does not read the first directory: %q, %v", got, ok)
 	}
-	if got, ok := fsys.ReadFile(tspath.ResolvePath(alternate, "tsconfig.json")); !ok || got != "FIRST" {
+	if got, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(alternate, "tsconfig.json"))); !ok || got != "FIRST" {
 		t.Skip("filesystem does not resolve the two alias spellings equivalently")
 	}
 	spaces := rslintconfig.NewPathSpaceSnapshot(map[string]rslintconfig.RslintConfig{alias: {{}}}, fsys)
@@ -3807,25 +3812,25 @@ func TestProgramInputsKeepFrozenNativeCaseAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{alias, alternate, alias + "/", alternate + "/"} {
-		if got := tspath.NormalizePath(fsys.Realpath(path)); got != second {
+		if got := tspath.NormalizePath(fsys.Realpath(tspath.RootedPath(path)).AsString()); got != second {
 			t.Fatalf("alias did not move to the second directory: %q", got)
 		}
-		if got, ok := fsys.ReadFile(tspath.ResolvePath(path, "tsconfig.json")); !ok || got != "SECOND" {
+		if got, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(path, "tsconfig.json"))); !ok || got != "SECOND" {
 			t.Fatalf("unfrozen control did not read the replacement: %q, %v", got, ok)
 		}
 		for _, frozen := range []vfs.FS{withoutTargets, withTargets} {
-			if got, ok := frozen.ReadFile(tspath.ResolvePath(path, "tsconfig.json")); !ok || got != "FIRST" {
+			if got, ok := frozen.ReadFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(path, "tsconfig.json"))); !ok || got != "FIRST" {
 				t.Errorf("case spelling escaped frozen directory: %q = %q, %v", path, got, ok)
 			}
-			entries := frozen.GetAccessibleEntries(path)
-			if !slices.Contains(entries.Files, "only-first.ts") || slices.Contains(entries.Files, "only-second.ts") || frozen.Realpath(path) != first {
-				t.Errorf("case spelling escaped frozen directory metadata: %q entries=%v realpath=%q", path, entries.Files, frozen.Realpath(path))
+			entries := frozen.GetAccessibleEntries(tspath.RootedDirectoryPath(path))
+			if !slices.Contains(entries.Files, "only-first.ts") || slices.Contains(entries.Files, "only-second.ts") || frozen.Realpath(tspath.RootedPath(path)).AsString() != first {
+				t.Errorf("case spelling escaped frozen directory metadata: %q entries=%v realpath=%q", path, entries.Files, frozen.Realpath(tspath.RootedPath(path)))
 			}
 		}
 	}
 	mixedSource := tspath.ResolvePath(alternate, "SOURCE.ts")
-	if got, ok := withTargets.ReadFile(mixedSource); !ok || got != "FIRST SOURCE" || withTargets.Realpath(mixedSource) != input.CanonicalPath {
-		t.Fatalf("case spelling escaped frozen leaf identity: text=%q readable=%v realpath=%q", got, ok, withTargets.Realpath(mixedSource))
+	if got, ok := withTargets.ReadFile(tspath.RootedFilePathFromAbsolute(mixedSource)); !ok || got != "FIRST SOURCE" || withTargets.Realpath(tspath.RootedPathFromAbsolute(mixedSource)).AsString() != input.CanonicalPath {
+		t.Fatalf("case spelling escaped frozen leaf identity: text=%q readable=%v realpath=%q", got, ok, withTargets.Realpath(tspath.RootedPathFromAbsolute(mixedSource)))
 	}
 }
 
@@ -3834,7 +3839,12 @@ type frozenCaseFlagFS struct {
 	caseSensitive bool
 }
 
-func (fs *frozenCaseFlagFS) UseCaseSensitiveFileNames() bool { return fs.caseSensitive }
+func (fs *frozenCaseFlagFS) CaseSensitivity() tspath.CaseSensitivity {
+	if fs.caseSensitive {
+		return tspath.CaseSensitive
+	}
+	return tspath.CaseInsensitive
+}
 
 func TestProgramInputsOnlyFoldUnambiguousNativeCaseIdentities(t *testing.T) {
 	for _, caseSensitive := range []bool{true, false} {
@@ -4221,10 +4231,15 @@ type frozenRealpathSpyFS struct {
 	realpathCalls map[string]int
 }
 
-func (fs *frozenRealpathSpyFS) UseCaseSensitiveFileNames() bool { return fs.caseSensitive }
+func (fs *frozenRealpathSpyFS) CaseSensitivity() tspath.CaseSensitivity {
+	if fs.caseSensitive {
+		return tspath.CaseSensitive
+	}
+	return tspath.CaseInsensitive
+}
 
-func (fs *frozenRealpathSpyFS) Realpath(filePath string) string {
-	normalized := tspath.NormalizePath(filePath)
+func (fs *frozenRealpathSpyFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
 	fs.mu.Lock()
 	if fs.realpathCalls != nil {
 		fs.realpathCalls[normalized]++
@@ -4232,7 +4247,7 @@ func (fs *frozenRealpathSpyFS) Realpath(filePath string) string {
 	override := fs.realPaths[normalized]
 	fs.mu.Unlock()
 	if override != "" {
-		return override
+		return tspath.RootedPathFromAbsolute(override)
 	}
 	return fs.FS.Realpath(filePath)
 }
@@ -4240,7 +4255,7 @@ func (fs *frozenRealpathSpyFS) Realpath(filePath string) string {
 func TestProgramInputsIdentityFastPath(t *testing.T) {
 	for _, caseSensitive := range []bool{true, false} {
 		t.Run(fmt.Sprintf("caseSensitive=%v", caseSensitive), func(t *testing.T) {
-			root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+			root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 			writeProgramTestFiles(t, root, map[string]string{
 				"src/source.ts": utils.BOM + "export const value = 1;\n",
 				"src/other.ts":  "export const other = 2;\n",
@@ -4266,7 +4281,7 @@ func TestProgramInputsIdentityFastPath(t *testing.T) {
 			if !ok || emptyView.files != nil || emptyView.identityDirs != nil {
 				t.Fatalf("empty identity view allocated unexpected state: isIdentity=%v view=%#v", ok, emptyFrozen)
 			}
-			if got := emptyFrozen.Realpath(otherPath); got != "/live/other.ts" {
+			if got := emptyFrozen.Realpath(tspath.RootedPathFromAbsolute(otherPath)); got != "/live/other.ts" {
 				t.Fatalf("empty identity Realpath(%q) = %q, want /live/other.ts", otherPath, got)
 			}
 			if got := emptyFrozen.Realpath(`C:\Repo\missing.ts`); got != "C:/Repo/missing.ts" {
@@ -4302,32 +4317,32 @@ func TestProgramInputsIdentityFastPath(t *testing.T) {
 			}
 
 			// Verify every VFS read/metadata/walk operation matches live FS.
-			if !frozen.DirectoryExists(sourceDir) || !frozen.DirectoryExists(sourceDir+"/") {
+			if !frozen.DirectoryExists(tspath.RootedDirectoryPathFromAbsolute(sourceDir)) || !frozen.DirectoryExists(tspath.RootedDirectoryPath(sourceDir+"/")) {
 				t.Fatal("DirectoryExists failed on identity directory")
 			}
-			if !frozen.FileExists(sourcePath) || frozen.FileExists(tspath.ResolvePath(root, "src/missing.ts")) {
+			if !frozen.FileExists(tspath.RootedFilePathFromAbsolute(sourcePath)) || frozen.FileExists(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "src/missing.ts"))) {
 				t.Fatal("FileExists returned unexpected result on identity view")
 			}
-			if text, ok := frozen.ReadFile(sourcePath); !ok || text != "export const value = 1;\n" {
+			if text, ok := frozen.ReadFile(tspath.RootedFilePathFromAbsolute(sourcePath)); !ok || text != "export const value = 1;\n" {
 				t.Fatalf("ReadFile(%q) = %q, %v", sourcePath, text, ok)
 			}
 			if !utils.SourceHasBOM(frozen, sourcePath) {
 				t.Fatalf("ReadSourceBOM lost BOM for %q", sourcePath)
 			}
-			if info := frozen.Stat(sourcePath); info == nil || info.IsDir() {
+			if info := frozen.Stat(tspath.RootedPathFromAbsolute(sourcePath)); info == nil || info.IsDir() {
 				t.Fatalf("Stat(%q) = %v", sourcePath, info)
 			}
-			entries := frozen.GetAccessibleEntries(sourceDir)
+			entries := frozen.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(sourceDir))
 			if !slices.Contains(entries.Files, "source.ts") || !slices.Contains(entries.Files, "other.ts") {
 				t.Fatalf("GetAccessibleEntries(%q) = %v", sourceDir, entries.Files)
 			}
 			var walked []string
-			if err := frozen.WalkDir(sourceDir, func(path string, entry vfs.DirEntry, err error) error {
+			if err := vfs.WalkDir(frozen, tspath.RootedPathFromAbsolute(sourceDir), func(path tspath.RootedPath, entry vfs.DirEntry, err error) error {
 				if err != nil {
 					return err
 				}
 				if !entry.IsDir() {
-					walked = append(walked, tspath.GetBaseFileName(path))
+					walked = append(walked, tspath.GetBaseFileName(path.AsString()))
 				}
 				return nil
 			}); err != nil {
@@ -4371,7 +4386,7 @@ func TestProgramInputsIdentityFastPath(t *testing.T) {
 			linkDir := tspath.ResolvePath(root, "link")
 			if err := os.Symlink(tspath.ResolvePath(root, "target/sub"), linkDir); err == nil {
 				unnormalized := linkDir + "/../outside.ts"
-				if text, ok := frozen.ReadFile(unnormalized); !ok || text != "export const lexical = 1;\n" {
+				if text, ok := frozen.ReadFile(tspath.RootedFilePath(unnormalized)); !ok || text != "export const lexical = 1;\n" {
 					t.Fatalf("ReadFile(%q) = %q, %v, want lexical sibling", unnormalized, text, ok)
 				}
 				if !utils.SourceHasBOM(frozen, unnormalized) {
@@ -4387,7 +4402,7 @@ func TestProgramInputsIdentityFastPath(t *testing.T) {
 			spy.realPaths[otherPath] = "/live/other-v1.ts"
 			spy.mu.Unlock()
 
-			if got := frozen.Realpath(sourcePath); got != sourcePath {
+			if got := frozen.Realpath(tspath.RootedPathFromAbsolute(sourcePath)); got.AsString() != sourcePath {
 				t.Fatalf("Realpath(%q) = %q, want %q", sourcePath, got, sourcePath)
 			}
 			spy.mu.Lock()
@@ -4409,22 +4424,22 @@ func TestProgramInputsIdentityFastPath(t *testing.T) {
 			if got := view.ioPath(sourceAltCase); got != wantAltIO {
 				t.Fatalf("identity ioPath(%q) = %q, want %q", sourceAltCase, got, wantAltIO)
 			}
-			if got := frozen.Realpath(sourceAltCase); got != wantAltRealpath {
+			if got := frozen.Realpath(tspath.RootedPathFromAbsolute(sourceAltCase)); got.AsString() != wantAltRealpath {
 				t.Fatalf("Realpath(%q) = %q, want %q", sourceAltCase, got, wantAltRealpath)
 			}
 			// Trailing slash on a frozen file path misses f.files before trimming,
 			// delegating to baseFS.Realpath identically on *frozenIdentityFS and *frozenFileSystem.
-			if got := frozen.Realpath(sourcePath + "/"); got != "/replacement/source.ts" {
+			if got := frozen.Realpath(tspath.RootedPath(sourcePath + "/")); got != "/replacement/source.ts" {
 				t.Fatalf("Realpath(%q) = %q, want /replacement/source.ts", sourcePath+"/", got)
 			}
 			// Non-frozen paths observe live Realpath updates.
-			if got := frozen.Realpath(otherPath); got != "/live/other-v1.ts" {
+			if got := frozen.Realpath(tspath.RootedPathFromAbsolute(otherPath)); got != "/live/other-v1.ts" {
 				t.Fatalf("non-frozen Realpath = %q, want /live/other-v1.ts", got)
 			}
 			spy.mu.Lock()
 			spy.realPaths[otherPath] = "/live/other-v2.ts"
 			spy.mu.Unlock()
-			if got := frozen.Realpath(otherPath); got != "/live/other-v2.ts" {
+			if got := frozen.Realpath(tspath.RootedPathFromAbsolute(otherPath)); got != "/live/other-v2.ts" {
 				t.Fatalf("updated non-frozen Realpath = %q, want /live/other-v2.ts", got)
 			}
 
@@ -4446,13 +4461,13 @@ func TestProgramInputsIdentityFastPath(t *testing.T) {
 							if got := raceView.ioPath(sourceDir + "/"); got != sourceDir {
 								t.Errorf("concurrent trailing-slash ioPath = %q, want %q", got, sourceDir)
 							}
-							if got := raceFrozen.Realpath(sourceAltCase); got != wantAltRealpath {
+							if got := raceFrozen.Realpath(tspath.RootedPathFromAbsolute(sourceAltCase)); got.AsString() != wantAltRealpath {
 								t.Errorf("concurrent alt-case Realpath = %q, want %q", got, wantAltRealpath)
 							}
-							if got := raceFrozen.Realpath(sourcePath); got != sourcePath {
+							if got := raceFrozen.Realpath(tspath.RootedPathFromAbsolute(sourcePath)); got.AsString() != sourcePath {
 								t.Errorf("concurrent frozen Realpath = %q, want %q", got, sourcePath)
 							}
-							if got := raceFrozen.Realpath(otherPath); got != "/live/other-v2.ts" {
+							if got := raceFrozen.Realpath(tspath.RootedPathFromAbsolute(otherPath)); got != "/live/other-v2.ts" {
 								t.Errorf("concurrent live Realpath = %q, want /live/other-v2.ts", got)
 							}
 						}
@@ -4680,33 +4695,35 @@ type mixedCaseVolumeFS struct {
 	files map[string]string
 }
 
-func (f *mixedCaseVolumeFS) UseCaseSensitiveFileNames() bool { return false }
+func (f *mixedCaseVolumeFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
+}
 
-func (f *mixedCaseVolumeFS) DirectoryExists(path string) bool {
-	if _, ok := f.dirs[tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(path))]; ok {
+func (f *mixedCaseVolumeFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	if _, ok := f.dirs[tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(path.AsString()))]; ok {
 		return true
 	}
 	return f.FS.DirectoryExists(path)
 }
 
-func (f *mixedCaseVolumeFS) FileExists(path string) bool {
-	if _, ok := f.files[tspath.NormalizePath(path)]; ok {
+func (f *mixedCaseVolumeFS) FileExists(path tspath.RootedFilePath) bool {
+	if _, ok := f.files[tspath.NormalizePath(path.AsString())]; ok {
 		return true
 	}
 	return f.FS.FileExists(path)
 }
 
-func (f *mixedCaseVolumeFS) ReadFile(path string) (string, bool) {
-	if content, ok := f.files[tspath.NormalizePath(path)]; ok {
+func (f *mixedCaseVolumeFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if content, ok := f.files[tspath.NormalizePath(path.AsString())]; ok {
 		return content, true
 	}
 	return f.FS.ReadFile(path)
 }
 
-func (f *mixedCaseVolumeFS) Realpath(path string) string {
-	normalized := tspath.NormalizePath(path)
+func (f *mixedCaseVolumeFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(path.AsString())
 	if _, ok := f.files[normalized]; ok {
-		return normalized
+		return tspath.RootedPath(normalized)
 	}
 	return f.FS.Realpath(path)
 }
@@ -4718,15 +4735,20 @@ type frozenWriteRecorderFS struct {
 	writePaths    []string
 }
 
-func (f *frozenWriteRecorderFS) UseCaseSensitiveFileNames() bool { return f.caseSensitive }
+func (f *frozenWriteRecorderFS) CaseSensitivity() tspath.CaseSensitivity {
+	if f.caseSensitive {
+		return tspath.CaseSensitive
+	}
+	return tspath.CaseInsensitive
+}
 
-func (f *frozenWriteRecorderFS) AppendFile(path string, _ string) error {
-	f.appendPaths = append(f.appendPaths, path)
+func (f *frozenWriteRecorderFS) AppendFile(path tspath.RootedFilePath, _ string) error {
+	f.appendPaths = append(f.appendPaths, path.AsString())
 	return nil
 }
 
-func (f *frozenWriteRecorderFS) WriteFile(path string, _ string) error {
-	f.writePaths = append(f.writePaths, path)
+func (f *frozenWriteRecorderFS) WriteFile(path tspath.RootedFilePath, _ string) error {
+	f.writePaths = append(f.writePaths, path.AsString())
 	return nil
 }
 
@@ -4760,18 +4782,18 @@ func TestProgramInputsReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Both Realpath and ReadFile for model.ts must resolve to frozen Model.ts.
-		if got := frozen.Realpath(modelLower); got != modelUpper {
+		if got := frozen.Realpath(tspath.RootedPathFromAbsolute(modelLower)); got.AsString() != modelUpper {
 			t.Fatalf("Realpath(%q) = %q, want %q", modelLower, got, modelUpper)
 		}
-		if content, ok := frozen.ReadFile(modelLower); !ok || content != base.files[modelUpper] {
+		if content, ok := frozen.ReadFile(tspath.RootedFilePathFromAbsolute(modelLower)); !ok || content != base.files[modelUpper] {
 			t.Fatalf("ReadFile(%q) = (%q, %v), want frozen Model.ts content", modelLower, content, ok)
 		}
-		host := compiler.NewCompilerHost(root, frozen, bundled.LibPath(), nil, nil, nil)
+		host := utils.CreateCompilerHost(root, frozen)
 		prog, err := utils.CreateProgram(true, frozen, root, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
-		sf := prog.GetSourceFile(modelLower)
+		sf := prog.GetSourceFile(tspath.RootedFilePathFromAbsolute(modelLower))
 		if sf == nil {
 			t.Fatal("missing model.ts in Program")
 		}
@@ -4809,10 +4831,10 @@ func TestProgramInputsReviewRegressions(t *testing.T) {
 						t.Fatalf("frozenIdentityFS = %v, want %v", isIdentity, want)
 					}
 					wantPath := external + "/"
-					if err := frozen.AppendFile(wantPath, "data"); err != nil {
+					if err := frozen.AppendFile(tspath.RootedFilePath(wantPath), "data"); err != nil {
 						t.Fatalf("AppendFile(%q): %v", wantPath, err)
 					}
-					if err := frozen.WriteFile(wantPath, "data"); err != nil {
+					if err := frozen.WriteFile(tspath.RootedFilePath(wantPath), "data"); err != nil {
 						t.Fatalf("WriteFile(%q): %v", wantPath, err)
 					}
 					if !slices.Equal(recorder.appendPaths, []string{wantPath}) {
@@ -4829,7 +4851,7 @@ func TestProgramInputsReviewRegressions(t *testing.T) {
 	t.Run("WalkDir with trailing slash on identity directory preserves root spelling", func(t *testing.T) {
 		for _, caseSensitive := range []bool{true, false} {
 			t.Run(fmt.Sprintf("caseSensitive=%v", caseSensitive), func(t *testing.T) {
-				root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+				root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 				writeProgramTestFiles(t, root, map[string]string{
 					"dir/inside.ts": "export const x = 1;\n",
 				})
@@ -4848,12 +4870,12 @@ func TestProgramInputsReviewRegressions(t *testing.T) {
 				}
 				var visited []string
 				rootWithSlash := dir + "/"
-				if err := frozen.WalkDir(rootWithSlash, func(path string, entry vfs.DirEntry, err error) error {
+				if err := vfs.WalkDir(frozen, tspath.RootedPath(rootWithSlash), func(path tspath.RootedPath, entry vfs.DirEntry, err error) error {
 					if err != nil {
 						return err
 					}
-					visited = append(visited, path)
-					if entry.IsDir() && path != rootWithSlash {
+					visited = append(visited, path.AsString())
+					if entry.IsDir() && path.AsString() != rootWithSlash {
 						return vfs.SkipDir
 					}
 					return nil
@@ -4938,15 +4960,15 @@ func TestProgramInputsReviewRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if content, ok := frozen.ReadFile(lowerDep); !ok || content != base.files[upperDep] {
+		if content, ok := frozen.ReadFile(tspath.RootedFilePathFromAbsolute(lowerDep)); !ok || content != base.files[upperDep] {
 			t.Fatalf("ReadFile(%q) = (%q, %v), want frozen /repo/Src/dep.ts content", lowerDep, content, ok)
 		}
-		host := compiler.NewCompilerHost(root, frozen, bundled.LibPath(), nil, nil, nil)
+		host := utils.CreateCompilerHost(root, frozen)
 		prog, err := utils.CreateProgram(true, frozen, root, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
-		sf := prog.GetSourceFile(lowerDep)
+		sf := prog.GetSourceFile(tspath.RootedFilePathFromAbsolute(lowerDep))
 		if sf == nil {
 			t.Fatal("missing src/dep.ts in Program")
 		}
@@ -5041,7 +5063,7 @@ func TestProgramInputsReviewRegressions(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("colon directory names are POSIX-specific")
 		}
-		workDir := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+		workDir := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 		realDir := filepath.Join(workDir, "real")
 		aliasDir := filepath.Join(workDir, "alias")
 		colonDir := filepath.Join(realDir, "src", "c:")
@@ -5064,14 +5086,14 @@ func TestProgramInputsReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		aliasColonDir := lexicalAlias + "/src/c:"
-		if !frozen.DirectoryExists(aliasColonDir) {
+		if !frozen.DirectoryExists(tspath.RootedDirectoryPathFromAbsolute(aliasColonDir)) {
 			t.Fatalf("DirectoryExists(%q) = false, want true", aliasColonDir)
 		}
-		if !frozen.DirectoryExists(aliasColonDir + "/") {
+		if !frozen.DirectoryExists(tspath.RootedDirectoryPath(aliasColonDir + "/")) {
 			t.Fatalf("DirectoryExists(%q) = false, want true", aliasColonDir+"/")
 		}
 		aliasIndexFile := aliasColonDir + "/index.ts"
-		if content, ok := frozen.ReadFile(aliasIndexFile); !ok || content != "export const c = 1;\n" {
+		if content, ok := frozen.ReadFile(tspath.RootedFilePathFromAbsolute(aliasIndexFile)); !ok || content != "export const c = 1;\n" {
 			t.Fatalf("ReadFile(%q) = (%q, %v), want index.ts content", aliasIndexFile, content, ok)
 		}
 	})
@@ -5156,7 +5178,7 @@ func TestProgramLoadsPreserveCompleteBindings(t *testing.T) {
 				for index, program := range binding.Programs {
 					sources := make([]string, 0)
 					for _, source := range program.SourceFiles() {
-						sources = append(sources, source.FileName())
+						sources = append(sources, source.FileName().AsString())
 					}
 					targets := append([]string(nil), binding.TargetsByProgram[index]...)
 					slices.Sort(targets)
@@ -5264,7 +5286,7 @@ func TestProgramLoadsAllDeclaredWithoutLintTargets(t *testing.T) {
 			t.Fatalf("load %d: binding=%+v, error=%v", index, binding, err)
 		}
 		want := tspath.ResolvePath(dir, []string{"a.json", "b.json"}[index])
-		if binding.Programs[0].Options().ConfigFilePath != want {
+		if binding.Programs[0].Options().ConfigFilePath.AsString() != want {
 			t.Fatalf("declaration order changed: got %q, want %q", binding.Programs[0].Options().ConfigFilePath, want)
 		}
 		programs = append(programs, binding.Programs...)
@@ -6017,8 +6039,8 @@ type dirEntriesCountingFS struct {
 	counts map[string]int
 }
 
-func (f *dirEntriesCountingFS) GetAccessibleEntries(path string) vfs.Entries {
-	normalized := tspath.NormalizePath(path)
+func (f *dirEntriesCountingFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	normalized := tspath.NormalizePath(path.AsString())
 	f.mu.Lock()
 	if f.counts == nil {
 		f.counts = make(map[string]int)
@@ -6194,7 +6216,7 @@ func TestPlannedProjectFallbackInvalidationAndMultiProjectFallbacks(t *testing.T
 		if err != nil || set.Len() != 1 {
 			t.Fatalf("BuildProjects len=%d err=%v", set.Len(), err)
 		}
-		if got, want := set.Programs()[0].Options().ConfigFilePath, tspath.ResolvePath(dir, "b.json"); got != want {
+		if got, want := set.Programs()[0].Options().ConfigFilePath.AsString(), tspath.ResolvePath(dir, "b.json"); got != want {
 			t.Fatalf("in-place Configs mutation reused stale fallback: got %q, want %q", got, want)
 		}
 
@@ -6223,7 +6245,7 @@ func TestPlannedProjectFallbackInvalidationAndMultiProjectFallbacks(t *testing.T
 		if err != nil || set2.Len() != 1 {
 			t.Fatalf("BuildProjects after pattern mutation len=%d err=%v", set2.Len(), err)
 		}
-		if got, want := set2.Programs()[0].Options().ConfigFilePath, tspath.ResolvePath(dir, "b.json"); got != want {
+		if got, want := set2.Programs()[0].Options().ConfigFilePath.AsString(), tspath.ResolvePath(dir, "b.json"); got != want {
 			t.Fatalf("in-place ExplicitProject.Patterns mutation reused stale fallback: got %q, want %q", got, want)
 		}
 
@@ -6524,7 +6546,7 @@ func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t 
 			Programs:         binding.Programs,
 			TargetsByProgram: binding.TargetsByProgram,
 			GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
-				return mapped.EnabledRulesForSourcePath(sf.FileName())
+				return mapped.EnabledRulesForSourcePath(sf.FileName().AsString())
 			},
 		})
 		if planErr != nil {
@@ -6545,7 +6567,7 @@ func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t 
 			!strings.Contains(diags[0].Message.Description, "missing") {
 			t.Fatalf("expected 1 import/named diagnostic for missing export on %q, got %+v", importerPath, diags)
 		}
-		if sf, ok := diags[0].SourceFile.(*ast.SourceFile); !ok || sf.FileName() != importerPath {
+		if sf, ok := diags[0].SourceFile.(*ast.SourceFile); !ok || sf.FileName().AsString() != importerPath {
 			t.Fatalf("diagnostic SourceFile = %T (%v), want %q", diags[0].SourceFile, diags[0].SourceFile, importerPath)
 		}
 	}

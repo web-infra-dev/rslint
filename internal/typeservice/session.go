@@ -18,6 +18,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 var nextGeneration atomic.Uint32
@@ -65,6 +66,7 @@ type Session struct {
 	generation       uint32
 	types            map[uint32]*checker.Type
 	symbols          map[uint32]*ast.Symbol
+	symbolHandles    map[*ast.Symbol]uint32
 	signatures       map[uint32]*checker.Signature
 	indexInfoIDs     map[*checker.IndexInfo]uint32
 	recordCache      map[recordCacheKey]cachedRecord
@@ -136,7 +138,7 @@ func (s *Session) isCacheableRecord(tag uint8, id uint32) bool {
 		return s.types[id] != nil
 	case recordTagSymbol:
 		sym := s.symbols[id]
-		return sym != nil && sym.Flags&ast.SymbolFlagsTransient == 0
+		return sym != nil && sym.Flags()&ast.SymbolFlagsTransient == 0
 	case recordTagSignature:
 		return s.isCacheableSignature(s.signatures[id])
 	default:
@@ -209,7 +211,7 @@ type syntaxSessionData struct {
 	currentDirectory string
 	compilerOptions  json.RawMessage
 	languageVersion  core.ScriptTarget
-	caseSensitive    bool
+	caseSensitivity  tspath.CaseSensitivity
 	order            []string
 	files            map[string]*syntaxSourceEntry
 	byKey            map[string]string
@@ -218,7 +220,7 @@ type syntaxSessionData struct {
 
 type syntaxSourceEntry struct {
 	fileName     string
-	path         tspath.Path
+	path         tspath.PathKey
 	text         string
 	parseOptions ast.SourceFileParseOptions
 	scriptKind   core.ScriptKind
@@ -250,7 +252,7 @@ func (d *syntaxSessionData) lookup(name string) *syntaxSourceEntry {
 	if canonical, ok := d.byKey[tspath.NormalizePath(name)]; ok {
 		return d.files[canonical]
 	}
-	if canonical, ok := d.byKey[string(tspath.ToPath(name, d.currentDirectory, d.caseSensitive))]; ok {
+	if canonical, ok := d.byKey[utils.PathKey(name, d.currentDirectory, d.caseSensitivity).AsString()]; ok {
 		return d.files[canonical]
 	}
 	return nil
@@ -327,12 +329,15 @@ func newSession(ctx context.Context, p *program.Program, eligible []*ast.SourceF
 			}
 		}
 		currentDir := p.CurrentDirectory()
-		caseSensitive := p.FS() != nil && p.FS().UseCaseSensitiveFileNames()
+		caseSensitivity := tspath.CaseInsensitive
+		if p.FS() != nil {
+			caseSensitivity = p.FS().CaseSensitivity()
+		}
 		data := &syntaxSessionData{
 			currentDirectory: currentDir,
 			compilerOptions:  options,
 			languageVersion:  languageVersion,
-			caseSensitive:    caseSensitive,
+			caseSensitivity:  caseSensitivity,
 			order:            make([]string, 0, len(eligible)),
 			files:            make(map[string]*syntaxSourceEntry, len(eligible)),
 			byKey:            make(map[string]string, len(eligible)*3),
@@ -341,13 +346,13 @@ func newSession(ctx context.Context, p *program.Program, eligible []*ast.SourceF
 			if !p.OwnsSourceFile(f) {
 				return nil, errors.New("ineligible or foreign type service source")
 			}
-			fileName := f.FileName()
+			fileName := f.FileName().AsString()
 			if _, exists := data.files[fileName]; exists {
 				continue
 			}
 			entry := &syntaxSourceEntry{
 				fileName:     fileName,
-				path:         f.Path(),
+				path:         f.PathKey(),
 				text:         f.Text(),
 				parseOptions: f.ParseOptions(),
 				scriptKind:   f.ScriptKind,
@@ -356,10 +361,10 @@ func newSession(ctx context.Context, p *program.Program, eligible []*ast.SourceF
 			data.order = append(data.order, fileName)
 			data.files[fileName] = entry
 			data.byKey[tspath.NormalizePath(fileName)] = fileName
-			if pathKey := string(f.Path()); pathKey != "" {
+			if pathKey := string(f.PathKey()); pathKey != "" {
 				data.byKey[pathKey] = fileName
 			}
-			data.byKey[string(tspath.ToPath(fileName, currentDir, caseSensitive))] = fileName
+			data.byKey[utils.PathKey(fileName, currentDir, caseSensitivity).AsString()] = fileName
 		}
 		slices.Sort(data.order)
 		if err := ctx.Err(); err != nil {
@@ -408,11 +413,12 @@ func (s *Session) recordExtraSource(f *ast.SourceFile) {
 	if s.extraSources == nil {
 		s.extraSources = make(map[string]*ast.SourceFile)
 	}
-	s.extraSources[f.FileName()] = f
-	if path := string(f.Path()); path != "" {
+	fileName := f.FileName().AsString()
+	s.extraSources[fileName] = f
+	if path := string(f.PathKey()); path != "" {
 		s.extraSources[path] = f
 	}
-	if norm := tspath.NormalizePath(f.FileName()); norm != "" {
+	if norm := tspath.NormalizePath(fileName); norm != "" {
 		s.extraSources[norm] = f
 	}
 }
@@ -430,11 +436,8 @@ func (s *Session) extraSource(name string) *ast.SourceFile {
 		return f
 	}
 	if s.program != nil {
-		caseSensitive := true
-		if fs := s.program.FS(); fs != nil {
-			caseSensitive = fs.UseCaseSensitiveFileNames()
-		}
-		if path := string(tspath.ToPath(name, s.program.CurrentDirectory(), caseSensitive)); path != "" {
+		cs := utils.VFSCaseSensitivity(s.program.FS())
+		if path := utils.PathKey(name, s.program.CurrentDirectory(), cs).AsString(); path != "" {
 			return s.extraSources[path]
 		}
 	}
@@ -487,7 +490,7 @@ func (s *Session) diagnosticSources() []Source {
 		}
 	}
 	slices.SortFunc(files, func(a, b *ast.SourceFile) int {
-		return strings.Compare(a.FileName(), b.FileName())
+		return strings.Compare(a.FileName().AsString(), b.FileName().AsString())
 	})
 	sources := make([]Source, len(files))
 	for i, f := range files {
@@ -512,6 +515,7 @@ func (s *Session) Close() {
 	s.extraMu.Unlock()
 	s.types = nil
 	s.symbols = nil
+	s.symbolHandles = nil
 	s.signatures = nil
 	s.indexInfoIDs = nil
 	s.sentMu.Lock()
@@ -546,8 +550,8 @@ func (s *Session) BindTarget(file *ast.SourceFile) (Binding, error) {
 		if file == nil {
 			return Binding{}, errors.New("source is not eligible for typed rules")
 		}
-		entry := s.syntax.files[file.FileName()]
-		if entry == nil || entry.path != file.Path() {
+		entry := s.syntax.files[file.FileName().AsString()]
+		if entry == nil || entry.path != file.PathKey() {
 			return Binding{}, errors.New("source is not eligible for typed rules")
 		}
 		return Binding{Scope{Generation: s.generation}, entry.fileName}, nil
@@ -555,7 +559,7 @@ func (s *Session) BindTarget(file *ast.SourceFile) (Binding, error) {
 	if !s.eligible[file] {
 		return Binding{}, errors.New("source is not eligible for typed rules")
 	}
-	return Binding{Scope{Generation: s.generation}, file.FileName()}, nil
+	return Binding{Scope{Generation: s.generation}, file.FileName().AsString()}, nil
 }
 
 // Source returns the exact immutable Program source for a valid generation.
@@ -585,8 +589,8 @@ func (s *Session) SyntaxDescriptor(file *ast.SourceFile) (Descriptor, error) {
 	if !s.syntaxOnly || file == nil {
 		return Descriptor{}, errors.New("foreign syntax projection target")
 	}
-	entry := s.syntax.files[file.FileName()]
-	if entry == nil || entry.path != file.Path() {
+	entry := s.syntax.files[file.FileName().AsString()]
+	if entry == nil || entry.path != file.PathKey() {
 		return Descriptor{}, errors.New("foreign syntax projection target")
 	}
 	d := s.syntaxDescriptor()
@@ -637,8 +641,8 @@ func SourceLanguageVersion(f *ast.SourceFile) core.ScriptTarget {
 
 func syntaxSource(f *ast.SourceFile) Source {
 	source := Source{
-		FileName:          f.FileName(),
-		Path:              string(f.Path()),
+		FileName:          f.FileName().AsString(),
+		Path:              string(f.PathKey()),
 		LanguageVersion:   SourceLanguageVersion(f),
 		IsDeclarationFile: f.IsDeclarationFile,
 	}
@@ -1176,7 +1180,14 @@ func (s *Session) symbolID(v *ast.Symbol) uint32 {
 	if v == nil {
 		return 0
 	}
-	id := uint32(ast.GetSymbolId(v))
+	if s.symbolHandles == nil {
+		s.symbolHandles = make(map[*ast.Symbol]uint32)
+	}
+	if id, ok := s.symbolHandles[v]; ok {
+		return id
+	}
+	id := uint32(len(s.symbolHandles)) + 1
+	s.symbolHandles[v] = id
 	s.symbols[id] = v
 	return id
 }

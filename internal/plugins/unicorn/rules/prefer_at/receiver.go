@@ -55,8 +55,8 @@ func classifyDOMExpression(ctx rule.RuleContext, node *ast.Node, visiting map[*a
 	case ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindExpressionWithTypeArguments:
 		return classifyDOMExpression(ctx, node.Expression(), visiting)
 	case ast.KindIdentifier:
-		if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations) == 1 && !visiting[symbol] {
-			declaration := symbol.Declarations[0]
+		if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 && !visiting[symbol] {
+			declaration := symbol.Declarations()[0]
 			if declaration.Kind == ast.KindVariableDeclaration || declaration.Kind == ast.KindParameter {
 				annotation, _ := unicornutil.ValueTypeAnnotation(ctx, declaration)
 				if class := classifyDOMAnnotation(ctx, annotation); class != unicornutil.TypeUnknown {
@@ -104,10 +104,10 @@ func callReturnAnnotation(ctx rule.RuleContext, call *ast.Node) *ast.Node {
 		return nil
 	}
 	symbol := ctx.Refs.ResolveInFile(callee)
-	if symbol == nil || len(symbol.Declarations) != 1 || slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference) {
+	if symbol == nil || len(symbol.Declarations()) != 1 || slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference) {
 		return nil
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	switch declaration.Kind {
 	case ast.KindFunctionDeclaration:
 	case ast.KindParameter, ast.KindVariableDeclaration:
@@ -155,8 +155,8 @@ func isDOMExpression(node *ast.Node) bool {
 func isObviouslyUnsupportedReceiver(ctx rule.RuleContext, node *ast.Node) bool {
 	node = unwrapped(node)
 	if node != nil && ast.IsIdentifier(node) {
-		if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations) == 1 {
-			node = unwrapped(constInitializer(symbol.Declarations[0]))
+		if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 {
+			node = unwrapped(constInitializer(symbol.Declarations()[0]))
 		}
 	}
 	if node == nil {

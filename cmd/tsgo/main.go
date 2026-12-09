@@ -26,7 +26,7 @@ type CheckResult = struct {
 	ModuleList      []string            `json:"module_list"`
 	SourceFiles     []EncodedSourceFile `json:"source_files"`
 	RootFiles       []string            `json:"root_files"`
-	ModuleExports   [][]ast.SymbolId    `json:"module_exports"`
+	ModuleExports   [][]SymbolId        `json:"module_exports"`
 	Semantic        Semantic            `json:"semantic"`
 	Diagnostics     []Diagnostics       `json:"diagnostics"`
 	SourceFileExtra []SourceFileExtra   `json:"source_file_extra"`
@@ -78,7 +78,7 @@ func getDiagnostics(diagnostics []*ast.Diagnostic, fileMap *map[string]int32) []
 		diags = append(diags, Diagnostics{
 			Message:  diag.String(),
 			Category: int32(diag.Category()),
-			File:     (*fileMap)[diag.File().FileName()],
+			File:     (*fileMap)[diag.File().FileName().AsString()],
 			Loc: Location{
 				Start: int32(positionMap.UTF8ToUTF16(diag.Pos())),
 				End:   int32(positionMap.UTF8ToUTF16(diag.End())),
@@ -225,7 +225,9 @@ func runProject(args []string, stdout, stderr io.Writer) int {
 	defer done()
 
 	checkResult := CheckResult{}
-	checkResult.RootFiles = append(checkResult.RootFiles, program.CommandLine().FileNames()...)
+	for _, fileName := range program.CommandLine().FileNames() {
+		checkResult.RootFiles = append(checkResult.RootFiles, fileName.AsString())
+	}
 	checkResult.Semantic = NewSemantic()
 	checkResult.SourceFileExtra = []SourceFileExtra{}
 
@@ -238,16 +240,17 @@ func runProject(args []string, stdout, stderr io.Writer) int {
 		sourceFileIds[file] = sourcefileId
 	}
 	for sourcefileId, file := range sourceFiles {
-		fileMap[file.FileName()] = int32(sourcefileId)
-		checkResult.ModuleList = append(checkResult.ModuleList, file.FileName())
+		fileName := file.FileName().AsString()
+		fileMap[fileName] = int32(sourcefileId)
+		checkResult.ModuleList = append(checkResult.ModuleList, fileName)
 		sourceFile := file.AsSourceFile()
-		if !sourceFile.IsDeclarationFile && program.IsSourceFromProjectReference(sourceFile.Path()) {
-			checkResult.RootFiles = append(checkResult.RootFiles, sourceFile.FileName())
+		if !sourceFile.IsDeclarationFile && program.IsSourceFromProjectReference(sourceFile.PathKey()) {
+			checkResult.RootFiles = append(checkResult.RootFiles, sourceFile.FileName().AsString())
 		}
 
 		encodedSourceFile, _, err := encoder.EncodeSourceFile(sourceFile)
 		if err != nil {
-			log.Printf("error encoding source file %v: %v", file.Path(), err)
+			log.Printf("error encoding source file %v: %v", file.PathKey(), err)
 			return 1
 		}
 		checkResult.SourceFileExtra = append(checkResult.SourceFileExtra, SourceFileExtra{
@@ -257,10 +260,10 @@ func runProject(args []string, stdout, stderr io.Writer) int {
 		checkResult.SourceFiles = append(checkResult.SourceFiles, encodedSourceFile)
 
 		CollectSemanticInFile(program, tc, file, &checkResult.Semantic, sourcefileId, sourceFileIds)
-		exports := []ast.SymbolId{}
+		exports := []SymbolId{}
 		if sourceFile.Symbol != nil {
 			for _, symbol := range tc.GetExportsOfModule(sourceFile.Symbol) {
-				if symbol.Flags&ast.SymbolFlagsAlias != 0 {
+				if symbol.Flags()&ast.SymbolFlagsAlias != 0 {
 					if tc.GetTypeOnlyAliasDeclaration(symbol) != nil {
 						continue
 					}
@@ -268,10 +271,10 @@ func runProject(args []string, stdout, stderr io.Writer) int {
 						symbol = target
 					}
 				}
-				if symbol.Flags&ast.SymbolFlagsValue == 0 {
+				if symbol.Flags()&ast.SymbolFlagsValue == 0 {
 					continue
 				}
-				exports = append(exports, ast.GetSymbolId(symbol))
+				exports = append(exports, checkResult.Semantic.symbolID(symbol))
 			}
 		}
 		checkResult.ModuleExports = append(checkResult.ModuleExports, exports)

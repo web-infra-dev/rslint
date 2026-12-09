@@ -229,10 +229,10 @@ func (a *analyzer) constantKeyInitializer(node *ast.Node) *ast.Node {
 	seen := map[*ast.Symbol]bool{}
 	for node != nil && ast.IsIdentifier(node) {
 		symbol := a.ctx.Refs.ResolveInFile(node)
-		if symbol == nil || len(symbol.Declarations) != 1 || seen[symbol] {
+		if symbol == nil || len(symbol.Declarations()) != 1 || seen[symbol] {
 			return nil
 		}
-		declaration := symbol.Declarations[0]
+		declaration := symbol.Declarations()[0]
 		if !ast.IsVariableDeclaration(declaration) || !ast.IsVarConst(declaration) {
 			return nil
 		}

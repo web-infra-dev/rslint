@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func normalizeStopWalkDirs(configDir string, stopDirs []string, useCaseSensitive bool) []string {
@@ -12,19 +13,16 @@ func normalizeStopWalkDirs(configDir string, stopDirs []string, useCaseSensitive
 		return nil
 	}
 
-	compareOptions := tspath.ComparePathsOptions{
-		CurrentDirectory:          configDir,
-		UseCaseSensitiveFileNames: useCaseSensitive,
-	}
+	cs := utils.CaseSensitivityFromBool(useCaseSensitive)
 	seen := make(map[string]struct{}, len(stopDirs))
 	normalized := make([]string, 0, len(stopDirs))
 	for _, rawDir := range stopDirs {
 		dir := tspath.NormalizePath(rawDir)
 		if pathsEqual(dir, configDir, useCaseSensitive) ||
-			!tspath.StartsWithDirectory(dir, configDir, useCaseSensitive) {
+			!tspath.StartsWithDirectory(dir, configDir, cs) {
 			continue
 		}
-		rel := tspath.NormalizePath(tspath.GetRelativePathFromDirectory(configDir, dir, compareOptions))
+		rel := tspath.NormalizePath(tspath.GetRelativePathFromDirectory(configDir, dir, cs))
 		if rel == "" || rel == "." {
 			continue
 		}
@@ -78,9 +76,10 @@ func isStoppedWalkPath(walkPath string, stopWalkDirs []string, useCaseSensitive 
 	if walkPath == "" || walkPath == "." {
 		return false
 	}
+	cs := utils.CaseSensitivityFromBool(useCaseSensitive)
 	for _, stopDir := range stopWalkDirs {
 		if pathsEqual(walkPath, stopDir, useCaseSensitive) ||
-			tspath.StartsWithDirectory(walkPath, stopDir, useCaseSensitive) {
+			tspath.StartsWithDirectory(walkPath, stopDir, cs) {
 			return true
 		}
 	}

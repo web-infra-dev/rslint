@@ -42,8 +42,8 @@ func (types *expressionTypes) expression(node *ast.Node) expressionType {
 	case ast.KindIdentifier:
 		if types.ctx.Refs != nil {
 			symbol := types.ctx.Refs.ResolveInFile(node)
-			if symbol != nil && len(symbol.Declarations) == 1 && !types.visiting[symbol] {
-				declaration := symbol.Declarations[0]
+			if symbol != nil && len(symbol.Declarations()) == 1 && !types.visiting[symbol] {
+				declaration := symbol.Declarations()[0]
 				if declaration.Kind == ast.KindParameter || declaration.Kind == ast.KindVariableDeclaration || declaration.Kind == ast.KindBindingElement {
 					if result := annotationType(declaration.Type()); result != typeUnknown {
 						return result
@@ -209,7 +209,7 @@ func checkerType(ctx rule.RuleContext, t *checker.Type) expressionType {
 	if name, ok := unicornutil.TypeSymbolName(t); ok && name == "RegExp" {
 		return typeRegExp
 	}
-	if symbol := checker.Type_symbol(t); symbol != nil && symbol.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 && checker.Type_objectFlags(t)&(checker.ObjectFlagsClassOrInterface|checker.ObjectFlagsReference) != 0 {
+	if symbol := checker.Type_symbol(t); symbol != nil && symbol.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 && checker.Type_objectFlags(t)&(checker.ObjectFlagsClassOrInterface|checker.ObjectFlagsReference) != 0 {
 		for _, base := range ctx.TypeChecker.GetBaseTypes(checker.Checker_getDeclaredTypeOfSymbol(ctx.TypeChecker, symbol)) {
 			if checkerType(ctx, base) == typeRegExp {
 				return typeRegExp

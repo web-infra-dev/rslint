@@ -13,7 +13,7 @@ type exportStatement struct {
 var exportSyntaxKey = ast.NewSourceFileDataKey[[]exportStatement]()
 
 func exportSyntaxFor(file *ast.SourceFile) []exportStatement {
-	return ast.GetOrComputeSourceFileData(file, exportSyntaxKey, func(file *ast.SourceFile) []exportStatement {
+	return file.GetOrComputeData(exportSyntaxKey, func(file *ast.SourceFile) []exportStatement {
 		var syntax []exportStatement
 		for _, stmt := range file.Statements.Nodes {
 			if stmt == nil {

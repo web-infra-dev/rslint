@@ -15,10 +15,11 @@ import (
 )
 
 func parseFixtureFile(fileName, source string) *ast.SourceFile {
+	rooted := tspath.RootedFilePath(fileName)
 	return parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: fileName,
-		Path:     tspath.Path(fileName),
-	}, source, core.GetScriptKindFromFileName(fileName))
+		FileName: rooted,
+		PathKey:  tspath.PathKey(fileName),
+	}, source, core.GetScriptKindFromFileName(rooted))
 }
 
 func TestResolveScopeLibs(t *testing.T) {
@@ -27,13 +28,15 @@ func TestResolveScopeLibs(t *testing.T) {
 		options *core.CompilerOptions
 		want    []string
 	}{
-		{name: "nil options default", options: nil, want: []string{"es2025.full"}},
-		{name: "omitted target default", options: &core.CompilerOptions{}, want: []string{"es2025.full"}},
+		{name: "nil options default", options: nil, want: []string{"es2026.full"}},
+		{name: "omitted target default", options: &core.CompilerOptions{}, want: []string{"es2026.full"}},
 		{name: "noLib with omitted libs", options: &core.CompilerOptions{NoLib: core.TSTrue}, want: []string{}},
 		{name: "noLib overrides explicit libs", options: &core.CompilerOptions{NoLib: core.TSTrue, Lib: []string{"es2022"}}, want: []string{}},
 		{name: "ES5 target", options: &core.CompilerOptions{Target: core.ScriptTargetES5}, want: []string{"lib"}},
 		{name: "ES2015 target", options: &core.CompilerOptions{Target: core.ScriptTargetES2015}, want: []string{"es6"}},
 		{name: "ES2022 target", options: &core.CompilerOptions{Target: core.ScriptTargetES2022}, want: []string{"es2022.full"}},
+		{name: "ES2025 target", options: &core.CompilerOptions{Target: core.ScriptTargetES2025}, want: []string{"es2025.full"}},
+		{name: "ES2026 target", options: &core.CompilerOptions{Target: core.ScriptTargetES2026}, want: []string{"es2026.full"}},
 		{name: "ESNext target", options: &core.CompilerOptions{Target: core.ScriptTargetESNext}, want: []string{"esnext.full"}},
 		{
 			name:    "explicit libs filter unknown entries and deduplicate canonical names",

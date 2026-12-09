@@ -58,9 +58,9 @@ func newFunctionSignature(
 	parameters := checker.Signature_parameters(signature)
 	restIndex := -1
 	for i, param := range parameters {
-		decl := param.ValueDeclaration
-		if decl == nil && len(param.Declarations) != 0 {
-			decl = param.Declarations[0]
+		decl := param.ValueDeclaration()
+		if decl == nil && len(param.Declarations()) != 0 {
+			decl = param.Declarations()[0]
 		}
 		if decl != nil && utils.IsRestParameterDeclaration(decl) {
 			restIndex = i

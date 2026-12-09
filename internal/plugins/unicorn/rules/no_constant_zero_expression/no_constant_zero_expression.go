@@ -86,8 +86,8 @@ func withinEvaluationBudget(ctx rule.RuleContext, node *ast.Node) bool {
 			if ctx.Refs == nil {
 				return false
 			}
-			if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations) == 1 {
-				declaration := symbol.Declarations[0]
+			if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 {
+				declaration := symbol.Declarations()[0]
 				if declaration.Kind == ast.KindVariableDeclaration && declaration.Parent != nil && ast.IsVarConst(declaration.Parent) {
 					return visit(declaration.AsVariableDeclaration().Initializer)
 				}

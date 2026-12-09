@@ -71,7 +71,7 @@ var HashbangRule = rule.Rule{
 		if program == nil || ctx.SourceFile.FileName() == "<input>" {
 			return nil
 		}
-		fileName := ctx.SourceFile.FileName()
+		fileName := ctx.SourceFile.FileName().AsString()
 		pkg := packagejson.FindNearestValid(program, fileName)
 		if pkg == nil {
 			return nil
@@ -80,7 +80,7 @@ var HashbangRule = rule.Rule{
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)
 		}
-		relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), fileName, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: program.FS().UseCaseSensitiveFileNames()})
+		relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), fileName, program.FS().CaseSensitivity())
 		converted, ok := nodeutil.ConvertPath(relative, opts, ctx.Settings)
 		if !ok {
 			return nil

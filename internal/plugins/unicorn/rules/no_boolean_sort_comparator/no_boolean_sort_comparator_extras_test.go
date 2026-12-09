@@ -96,7 +96,7 @@ func TestNoBooleanSortComparatorEditDemand(t *testing.T) {
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var diagnostics []rule.RuleDiagnostic
 		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program: sourceProgram, File: file.FileName(),
+			Program: sourceProgram, File: file.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{
 					Name: no_boolean_sort_comparator.NoBooleanSortComparatorRule.Name, Severity: rule.SeverityError,

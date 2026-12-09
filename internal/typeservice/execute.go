@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -265,7 +264,7 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 			return Handle(s.symbolID(c.GetSymbolAtLocation(native))), nil
 		case "signature":
 			target := remapBoundNode(native)
-			if !ast.IsFunctionLike(target) {
+			if !isFunctionLikeOrJSDocSignature(target) {
 				return Handle(0), nil
 			}
 			if !canGetSignatureFromDeclaration(target) {
@@ -463,10 +462,10 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 			value = publicDeclarationNode(value)
 			return &SymbolFact{
 				Name:        symbolName(sym),
-				EscapedName: ast.EscapeSymbolName(sym.Name),
-				Flags:       uint32(sym.Flags & publicSymbolFlagsMask),
-				CheckFlags:  jsCheckFlags(sym.CheckFlags),
-				Parent:      s.symbolID(sym.Parent),
+				EscapedName: ast.EscapeSymbolName(sym.Name()),
+				Flags:       uint32(sym.Flags() & publicSymbolFlagsMask),
+				CheckFlags:  jsCheckFlags(sym.CheckFlags()),
+				Parent:      s.symbolID(sym.Parent()),
 				nodes:       declarations,
 				valueNode:   value,
 			}, nil
@@ -704,28 +703,28 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 }
 
 func (s *Session) symbolTable(c *checker.Checker, sym *ast.Symbol, exports bool) OptionalNamedSymbols {
-	table := sym.Members
+	table := sym.Members()
 	expectedFlags := ast.SymbolFlagsClass | ast.SymbolFlagsInterface | ast.SymbolFlagsTypeLiteral | ast.SymbolFlagsObjectLiteral
 	if exports {
-		table = sym.Exports
+		table = sym.Exports()
 		expectedFlags = ast.SymbolFlagsClass | ast.SymbolFlagsEnum | ast.SymbolFlagsModule | ast.SymbolFlagsVariable
 	}
 	present := table != nil
-	if !present && len(sym.Declarations) != 0 {
+	if !present && len(sym.Declarations()) != 0 {
 		// TypeScript's binder creates empty member/export maps for container symbols.
-		bound := sym.Declarations[0].Symbol()
-		if (bound == sym || c.GetMergedSymbol(bound) == sym) && sym.Flags&expectedFlags != 0 {
+		bound := sym.Declarations()[0].Symbol()
+		if (bound == sym || c.GetMergedSymbol(bound) == sym) && sym.Flags()&expectedFlags != 0 {
 			present = true
 		}
 	}
 	if !present {
 		return OptionalNamedSymbols{}
 	}
-	members := slices.Collect(maps.Values(table))
+	members := slices.Collect(table.Values())
 	slices.SortFunc(members, c.CompareSymbols)
 	result := make(NamedSymbols, len(members))
 	for i, member := range members {
-		result[i] = NamedSymbol{ID: s.symbolID(member), Name: ast.EscapeSymbolName(member.Name)}
+		result[i] = NamedSymbol{ID: s.symbolID(member), Name: ast.EscapeSymbolName(member.Name())}
 	}
 	return OptionalNamedSymbols{Present: true, Symbols: result}
 }
@@ -966,8 +965,8 @@ func diagnosticFacts(diagnostics []*ast.Diagnostic) SuggestionDiagnostics {
 			Related:     diagnosticFacts(diagnostic.RelatedInformation()),
 		}
 		if f := diagnostic.File(); f != nil {
-			d.File = f.FileName()
-			d.FilePath = string(f.Path())
+			d.File = f.FileName().AsString()
+			d.FilePath = string(f.PathKey())
 			positions := f.GetPositionMap()
 			start := positions.UTF8ToUTF16(diagnostic.Pos())
 			end := positions.UTF8ToUTF16(diagnostic.End())

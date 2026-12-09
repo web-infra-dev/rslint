@@ -36,7 +36,11 @@ func readEntry(p *program.Program, directory string) *packageEntry {
 	}
 	directory = tspath.ResolvePath(p.CurrentDirectory(), directory)
 	return program.Cached(p, packageEntryKey(directory), func() *packageEntry {
-		text, ok := p.FS().ReadFile(tspath.ResolvePath(directory, "package.json"))
+		pkgPath, ok := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(directory, "package.json"))
+		if !ok {
+			return &packageEntry{directory: directory}
+		}
+		text, ok := p.FS().ReadFile(pkgPath)
 		return &packageEntry{directory: directory, text: text, ok: ok}
 	})
 }

@@ -1098,8 +1098,8 @@ func TestBuildEslintPluginFileInputsUsesPreparedPlan(t *testing.T) {
 		"native.ts": "export const native = 1;\n",
 		"plugin.ts": "export const plugin = 1;\n",
 	})
-	nativeFile := compilerProgram.GetSourceFile(paths["native.ts"])
-	pluginFile := compilerProgram.GetSourceFile(paths["plugin.ts"])
+	nativeFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["native.ts"]))
+	pluginFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["plugin.ts"]))
 	if nativeFile == nil || pluginFile == nil {
 		t.Fatalf("prepared plan fixtures are missing: native=%v plugin=%v", nativeFile != nil, pluginFile != nil)
 	}
@@ -1420,7 +1420,7 @@ func TestDispatchEslintPluginReleasesProjectedFrameAfterTransfer(t *testing.T) {
 }
 
 func pluginSyntax(path, text string) *ast.SourceFile {
-	return parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: path, Path: tspath.Path(tspath.NormalizePath(path))}, strings.TrimPrefix(text, "\ufeff"), core.GetScriptKindFromFileName(path))
+	return parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(path), PathKey: tspath.PathKey(tspath.NormalizePath(path))}, strings.TrimPrefix(text, "\ufeff"), core.GetScriptKindFromFileName(tspath.RootedFilePath(path)))
 }
 
 // Policy tests treat frozen frames as opaque bytes. Projection and output

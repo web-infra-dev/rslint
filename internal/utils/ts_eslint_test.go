@@ -61,7 +61,7 @@ func TestGetStaticPropertyNameNumericLiteral(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/test.ts",
-				Path:     "/test.ts",
+				PathKey:  "/test.ts",
 			}, tt.code, core.ScriptKindTS)
 			property := findFirstNodeOfKind(t, sourceFile, ast.KindPropertyAssignment)
 			nameNode := property.Name()
@@ -89,7 +89,7 @@ func TestGetStaticPropertyNameDetachedNumericLiteral(t *testing.T) {
 func TestGetStaticPropertyNameRegularExpressionLiteral(t *testing.T) {
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.ts",
-		Path:     "/test.ts",
+		PathKey:  "/test.ts",
 	}, `({ [/a/mi]: 0 })`, core.ScriptKindTS)
 	property := findFirstNodeOfKind(t, sourceFile, ast.KindPropertyAssignment)
 	nameNode := property.Name()
@@ -224,7 +224,7 @@ func TestGetFunctionNameWithKindCore(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/test.ts",
-				Path:     "/test.ts",
+				PathKey:  "/test.ts",
 			}, tt.code, core.ScriptKindTS)
 			node := findFirstNodeOfKind(t, sourceFile, tt.kind)
 			if got := GetFunctionNameWithKindCore(node); got != tt.want {
@@ -306,7 +306,7 @@ func TestIsGuaranteedSafeLiteral(t *testing.T) {
 	t.Run("source file root has nil parent", func(t *testing.T) {
 		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 			FileName: "/test.ts",
-			Path:     "/test.ts",
+			PathKey:  "/test.ts",
 		}, `const x = 1;`, core.ScriptKindTS)
 		if IsGuaranteedSafeLiteral(sourceFile.AsNode()) {
 			t.Fatal("IsGuaranteedSafeLiteral(sourceFile) = true, want false")
@@ -449,12 +449,12 @@ func TestIsGuaranteedSafeLiteral(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			opts := ast.SourceFileParseOptions{
 				FileName: "/test.ts",
-				Path:     "/test.ts",
+				PathKey:  "/test.ts",
 			}
 			scriptKind := core.ScriptKindTS
 			if tt.tsx {
 				opts.FileName = "/test.tsx"
-				opts.Path = "/test.tsx"
+				opts.PathKey = "/test.tsx"
 				scriptKind = core.ScriptKindTSX
 			}
 			sourceFile := parser.ParseSourceFile(opts, tt.code, scriptKind)

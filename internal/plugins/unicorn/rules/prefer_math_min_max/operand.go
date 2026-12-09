@@ -133,7 +133,7 @@ func (a *operandAnalyzer) skipOperand(operand *ast.Node) bool {
 	if binding == nil {
 		return false
 	}
-	for _, definition := range binding.Declarations {
+	for _, definition := range binding.Declarations() {
 		switch definition.Kind {
 		case ast.KindVariableDeclaration:
 			// A destructuring initializer describes the container, not the extracted value.
@@ -310,14 +310,14 @@ func (a *operandAnalyzer) classifyNumberTarget(
 	switch node.Kind {
 	case ast.KindIdentifier:
 		if a.ctx.Refs != nil {
-			if symbol := a.ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations) == 1 && !visited[symbol] {
+			if symbol := a.ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 && !visited[symbol] {
 				if visited == nil {
 					visited = make(map[*ast.Symbol]bool)
 				}
 				visited[symbol] = true
 				defer delete(visited, symbol)
 
-				declaration := symbol.Declarations[0]
+				declaration := symbol.Declarations()[0]
 				annotation, optional := unicornutil.ValueTypeAnnotation(*a.ctx, declaration)
 				if annotation != nil {
 					class := unicornutil.ClassifyTypeAnnotation(*a.ctx, annotation, options)
@@ -436,7 +436,7 @@ func (a *operandAnalyzer) classifyNumberFunctionReturn(callee *ast.Node, options
 		return unicornutil.TypeUnknown
 	}
 	symbol := a.ctx.Refs.ResolveInFile(callee)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return unicornutil.TypeUnknown
 	}
 	function, ok := unicornutil.UnmodifiedFunctionValue(*a.ctx, symbol)
@@ -448,7 +448,7 @@ func (a *operandAnalyzer) classifyNumberFunctionReturn(callee *ast.Node, options
 			return unicornutil.ClassifyTypeAnnotation(*a.ctx, annotation, options)
 		}
 	}
-	if annotation := unicornutil.CallableReturnTypeAnnotation(*a.ctx, symbol.Declarations[0]); annotation != nil {
+	if annotation := unicornutil.CallableReturnTypeAnnotation(*a.ctx, symbol.Declarations()[0]); annotation != nil {
 		return unicornutil.ClassifyTypeAnnotation(*a.ctx, annotation, options)
 	}
 	return unicornutil.TypeUnknown
@@ -490,7 +490,7 @@ func (a *operandAnalyzer) hasDirectNumberAnnotation(node *ast.Node) bool {
 	if symbol == nil {
 		return false
 	}
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		if declaration == nil || ast.HasQuestionToken(declaration) {
 			continue
 		}
@@ -649,14 +649,14 @@ func (a *operandAnalyzer) isNamedBuiltin(
 		return true
 	}
 	if ast.IsIdentifier(node) && a.ctx.Refs != nil {
-		if symbol := a.ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations) == 1 && !visited[symbol] {
+		if symbol := a.ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 && !visited[symbol] {
 			if visited == nil {
 				visited = make(map[*ast.Symbol]bool)
 			}
 			visited[symbol] = true
 			defer delete(visited, symbol)
 
-			declaration := symbol.Declarations[0]
+			declaration := symbol.Declarations()[0]
 			annotation, optional := unicornutil.ValueTypeAnnotation(*a.ctx, declaration)
 			if annotation != nil {
 				if optional {
@@ -680,7 +680,7 @@ func (a *operandAnalyzer) isNamedBuiltin(
 		unicornutil.ClassifyType(*a.ctx, a.ctx.TypeChecker.GetTypeAtLocation(node), unicornutil.TypeClassifierOptions{
 			IsTargetType: func(t *checker.Type) bool {
 				symbol := checker.Type_symbol(t)
-				if symbol == nil || !options.TargetTypeNames.Has(symbol.Name) {
+				if symbol == nil || !options.TargetTypeNames.Has(symbol.Name()) {
 					return false
 				}
 				program := a.ctx.Program()

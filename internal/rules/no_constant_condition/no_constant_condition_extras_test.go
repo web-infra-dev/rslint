@@ -23,7 +23,7 @@ func TestNoConstantConditionExtras(t *testing.T) {
 			if withoutChecker {
 				testedRule.Run = func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 					ctx.TypeChecker = nil
-					_, refs, _ := rule.ResolveLanguageDefaults(ctx.SourceFile.FileName(), ctx.LanguageOptions)
+					_, refs, _ := rule.ResolveLanguageDefaults(ctx.SourceFile.FileName().AsString(), ctx.LanguageOptions)
 					ctx.Refs = rule.NewRefStore(ctx.SourceFile, &core.CompilerOptions{}, nil, refs)
 					return NoConstantConditionRule.Run(ctx, options)
 				}

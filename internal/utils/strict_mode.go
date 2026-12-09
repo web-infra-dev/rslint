@@ -18,7 +18,7 @@ import (
 // the class.
 func IsInStrictMode(node *ast.Node, sourceFile *ast.SourceFile) bool {
 	sourceType := "script"
-	if tspath.GetAnyExtensionFromPath(sourceFile.FileName(), nil, false) == tspath.ExtensionCjs {
+	if sourceFile.FileName().AnyExtension(nil, tspath.CaseInsensitive) == tspath.ExtensionCjs {
 		sourceType = "commonjs"
 	} else if ast.IsExternalModule(sourceFile) {
 		sourceType = "module"

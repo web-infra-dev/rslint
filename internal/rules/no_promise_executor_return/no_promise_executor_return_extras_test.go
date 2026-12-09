@@ -941,7 +941,7 @@ func lintNoPromiseExecutorReturnWithDemand(
 	var diagnostics []rule.RuleDiagnostic
 	linter.LintSingleFile(linter.LintSingleFileOptions{
 		Program:         lintprogram.NewFromCompiler(program),
-		File:            sourceFile.FileName(),
+		File:            sourceFile.FileName().AsString(),
 		HasTypeInfo:     true,
 		GetRulesForFile: noPromiseExecutorReturnConfiguredRules(options),
 		Consumer: rule.DiagnosticConsumer{
@@ -970,13 +970,14 @@ func createNoPromiseExecutorReturnProgram(t testing.TB, fileName string, code st
 	t.Helper()
 
 	root := fixtures.GetRootDir()
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, fileName): code})
+	filePath := tspath.ResolvePath(root.Dir, fileName)
+	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
 	host := utils.CreateCompilerHost(root.Dir, fs)
 	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
 	}
-	sourceFile := program.GetSourceFile(fileName)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	if sourceFile == nil {
 		t.Fatalf("source file %q not found", fileName)
 	}

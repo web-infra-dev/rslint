@@ -296,7 +296,7 @@ func TestPreferGlobalThisArtifactsFollowDemand(t *testing.T) {
 			results := make(map[rule.EditDemand][]rule.RuleDiagnostic)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				linter.LintSingleFile(linter.LintSingleFileOptions{
-					Program: lintprogram.NewFromCompiler(program), File: source.FileName(),
+					Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
 							Name: prefer_global_this.PreferGlobalThisRule.Name, Severity: rule.SeverityError,

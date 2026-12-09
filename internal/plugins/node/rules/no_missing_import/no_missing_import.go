@@ -18,7 +18,7 @@ var NoMissingImportRule = rule.Rule{
 	Name:   "node/no-missing-import",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		fileName := ctx.SourceFile.FileName()
+		fileName := ctx.SourceFile.FileName().AsString()
 		if fileName == "<input>" {
 			return nil
 		}

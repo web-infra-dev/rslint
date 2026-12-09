@@ -37,7 +37,7 @@ func AllowsDependency(p *program.Program, pkg *packagejson.Package, name string)
 			if ancestor == nil {
 				break
 			}
-			relative := tspath.GetRelativePathFromDirectory(ancestor.Directory(), pkg.Directory(), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
+			relative := tspath.GetRelativePathFromDirectory(ancestor.Directory(), pkg.Directory(), tspath.CaseSensitive)
 			if matchesWorkspace(relative, ancestor.Field("workspaces")) {
 				add(ancestor)
 				break

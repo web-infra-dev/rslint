@@ -1131,8 +1131,8 @@ func isExported(ctx rule.RuleContext, varInfo *VariableInfo, localExportTargets 
 		// Declaration merging: if ANY declaration of the symbol is exported,
 		// the variable is considered exported (e.g., `interface Foo {} export const Foo = ...`)
 		sym := binderDeclarationSymbol(varInfo.Variable, varInfo.Definition)
-		if sym != nil && len(sym.Declarations) > 1 {
-			for _, decl := range sym.Declarations {
+		if sym != nil && len(sym.Declarations()) > 1 {
+			for _, decl := range sym.Declarations() {
 				if ast.GetSourceFileOfNode(decl) != ctx.SourceFile {
 					// Keep module augmentation declarations local to this file, as
 					// ESLint's scope manager does.
@@ -1674,7 +1674,7 @@ func binderDeclarationSymbol(nameNode *ast.Node, definition *ast.Node) *ast.Symb
 		if !ast.IsLocalsContainer(current) {
 			continue
 		}
-		if symbol := ast.GetLocals(current)[name]; symbolOwnsDefinition(symbol, definition) {
+		if symbol := ast.GetLocals(current).Get(name); symbolOwnsDefinition(symbol, definition) {
 			return symbol
 		}
 	}
@@ -1686,7 +1686,7 @@ func symbolOwnsDefinition(symbol *ast.Symbol, definition *ast.Node) bool {
 		return false
 	}
 	root := ast.GetRootDeclaration(definition)
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		if declaration == definition || declaration == root ||
 			ast.GetRootDeclaration(declaration) == root {
 			return true
@@ -1726,7 +1726,7 @@ func symbolIsVisibleInFunctionSignature(symbol *ast.Symbol, function *ast.Node) 
 	if symbol == nil {
 		return false
 	}
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		if declaration == nil {
 			continue
 		}
@@ -1808,7 +1808,7 @@ func binderReferenceSymbol(node *ast.Node) *ast.Symbol {
 			return symbol
 		}
 		if ast.IsLocalsContainer(current) {
-			symbol := ast.GetLocals(current)[name]
+			symbol := ast.GetLocals(current).Get(name)
 			if symbol != nil {
 				if ast.IsFunctionLike(current) && referenceIsInFunctionSignature(node, current) &&
 					!symbolIsVisibleInFunctionSignature(symbol, current) {
@@ -1860,7 +1860,7 @@ func binderSymbolByName(node *ast.Node, name string, meaning ast.SymbolFlags) *a
 			return symbol
 		}
 		if ast.IsLocalsContainer(current) {
-			symbol := ast.GetLocals(current)[name]
+			symbol := ast.GetLocals(current).Get(name)
 			if matchesMeaning(symbol) {
 				if ast.IsFunctionLike(current) && referenceIsInFunctionSignature(node, current) &&
 					!symbolIsVisibleInFunctionSignature(symbol, current) {
@@ -1976,7 +1976,7 @@ func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*
 					// synthetic symbol must not make an inline `/* global module */` look
 					// shadowed.
 					if sym == nil ||
-						sym.Flags&ast.SymbolFlagsModuleExports != 0 ||
+						sym.Flags()&ast.SymbolFlagsModuleExports != 0 ||
 						!utils.IsSymbolDeclaredInFile(sym, sf) {
 						globalRefsByName[name] = append(globalRefsByName[name], node)
 					}
@@ -2078,7 +2078,7 @@ func processVariable(ctx rule.RuleContext, nameNode *ast.Node, name string, defi
 
 	sym := binderDeclarationSymbol(nameNode, definition)
 	// For declaration merging (interface + const, etc.), only process once.
-	if sym != nil && len(sym.Declarations) > 1 {
+	if sym != nil && len(sym.Declarations()) > 1 {
 		if ac.seenMergedSymbols[sym] {
 			return
 		}
@@ -2124,8 +2124,8 @@ func processVariable(ctx rule.RuleContext, nameNode *ast.Node, name string, defi
 		// collect all declarations so self-references in ANY declaration body
 		// are correctly filtered out.
 		allDecls := []*ast.Node{definition}
-		if len(sym.Declarations) > 1 {
-			allDecls = sym.Declarations
+		if len(sym.Declarations()) > 1 {
+			allDecls = sym.Declarations()
 		}
 		if exists {
 			varInfo.References = usageNodes

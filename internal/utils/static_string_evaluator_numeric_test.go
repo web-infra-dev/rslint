@@ -62,7 +62,7 @@ func TestStaticMathBuiltinComposition(t *testing.T) {
 	fs := NewOverlayVFS(rootDir.FS, map[string]string{filePath: code.String()})
 	program, err := CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", CreateCompilerHost(rootDir.Dir, fs))
 	assert.NilError(t, err, "couldn't create program")
-	source := program.GetSourceFile(filePath)
+	source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	assert.Assert(t, source != nil)
 	typeChecker, done := program.GetTypeChecker(t.Context())
 	defer done()

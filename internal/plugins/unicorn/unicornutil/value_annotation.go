@@ -82,7 +82,7 @@ func valueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node, recoverJSD
 // be used without a checker. A nil function with ok set can still have a JSDoc
 // callable annotation on the binding. Pass a symbol with one declaration.
 func UnmodifiedFunctionValue(ctx rule.RuleContext, symbol *ast.Symbol) (function *ast.Node, ok bool) {
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	if declaration.Kind != ast.KindFunctionDeclaration && declaration.Type() != nil && !utils.IsJSDocSyntaxNode(declaration.Type()) {
 		return nil, false
 	}
@@ -184,10 +184,10 @@ func HasJSDocTypeReference(ctx rule.RuleContext, node *ast.Node, visited map[*as
 			return false
 		}
 		symbol := ctx.Refs.ResolveInFile(node)
-		if symbol == nil || len(symbol.Declarations) != 1 {
+		if symbol == nil || len(symbol.Declarations()) != 1 {
 			return false
 		}
-		declaration := symbol.Declarations[0]
+		declaration := symbol.Declarations()[0]
 		if annotation, _ := ValueTypeAnnotation(ctx, declaration); annotation != nil && utils.IsJSDocSyntaxNode(annotation) {
 			return true
 		}
@@ -348,7 +348,7 @@ func callableJSDoc(ctx rule.RuleContext, host *ast.Node) ([]*ast.Node, string) {
 }
 
 func parseCallableJSDoc(comment string, scope *ast.Node) []*ast.Node {
-	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/annotation.js", Path: "/annotation.js"},
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/annotation.js", PathKey: "/annotation.js"},
 		comment+"\nconst documented = 0;", core.ScriptKindJS)
 	docs := file.Statements.Nodes[0].JSDoc(file)
 	for _, doc := range docs {

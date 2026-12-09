@@ -22,7 +22,7 @@ func TestPreferAtUpstream(t *testing.T) {
 	testRule := PreferAtRule
 	testRule.Run = func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// ESLint exercises both the syntax-only parser and parser services.
-		if path.Base(ctx.SourceFile.FileName()) != typedFile {
+		if path.Base(ctx.SourceFile.FileName().AsString()) != typedFile {
 			ctx.TypeChecker = nil
 		}
 		return PreferAtRule.Run(ctx, options)

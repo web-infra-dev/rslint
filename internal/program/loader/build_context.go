@@ -105,7 +105,8 @@ func (c *buildContext) newTransientCompilerHost(cwd string) compiler.CompilerHos
 }
 
 func (c *buildContext) newCompilerHost(cwd string) compiler.CompilerHost {
-	host := compiler.NewCompilerHost(cwd, c.compilerFS(), bundled.LibPath(), c.extendedConfigCacheInterface(), nil, nil)
+	host := compiler.NewCompilerHost(c.compilerFS(), bundled.LibPath(), c.extendedConfigCacheInterface(), nil, nil)
+	host = utils.WithCurrentDirectory(host, cwd)
 	if c.metadataFS != nil {
 		host = &programBuildCompilerHost{
 			CompilerHost: host,
@@ -129,17 +130,17 @@ func (c *buildContext) createProjectProgram(singleThreaded bool, cwd string, tsc
 // Program construction chooses its serial or parallel view before doing that.
 func (c *buildContext) parseConfig(cwd string, tsconfigPath string) (*tsoptions.ParsedCommandLine, error) {
 	resolvedConfigPath := tspath.ResolvePath(cwd, tsconfigPath)
-	if !c.compilerFS().FileExists(resolvedConfigPath) {
+	rootedConfigPath, ok := tspath.TryRootedFilePathFromAbsolute(resolvedConfigPath)
+	if !ok || !c.compilerFS().FileExists(rootedConfigPath) {
 		return nil, fmt.Errorf("couldn't read tsconfig at %v", resolvedConfigPath)
 	}
 	c.registerTSConfig(resolvedConfigPath)
 
-	host := c.newCompilerHost(cwd)
 	config, _ := tsoptions.GetParsedCommandLineOfConfigFile(
-		tsconfigPath,
+		rootedConfigPath,
 		&core.CompilerOptions{},
 		nil,
-		host,
+		tsoptions.NewDefaultParseConfigHost(c.compilerFS()),
 		c.extendedConfigCacheInterface(),
 	)
 	return config, nil
@@ -201,14 +202,18 @@ type programBuildCompilerHost struct {
 	context *buildContext
 }
 
-func (h *programBuildCompilerHost) GetResolvedProjectReference(fileName string, path tspath.Path) *tsoptions.ParsedCommandLine {
-	h.context.registerTSConfig(fileName)
+func (h *programBuildCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
+	return utils.HostCurrentDirectory(h.CompilerHost)
+}
+
+func (h *programBuildCompilerHost) GetResolvedProjectReference(fileName tspath.RootedFilePath, path tspath.PathKey) *tsoptions.ParsedCommandLine {
+	h.context.registerTSConfig(fileName.AsString())
 	commandLine, _ := tsoptions.GetParsedCommandLineOfConfigFilePath(
 		fileName,
 		path,
 		nil,
 		nil,
-		h,
+		tsoptions.NewDefaultParseConfigHost(h.FS()),
 		h.context.extendedConfigCacheInterface(),
 	)
 	return commandLine
@@ -231,19 +236,20 @@ type programExtendedConfigGeneration struct {
 var _ tsoptions.ExtendedConfigCache = (*programExtendedConfigCache)(nil)
 
 func (c *programExtendedConfigCache) GetExtendedConfig(
-	fileName string,
-	path tspath.Path,
-	resolutionStack []tspath.Path,
-	host tsoptions.ParseConfigHost,
+	fileName tspath.RootedFilePath,
+	path tspath.PathKey,
+	resolutionStack []tspath.PathKey,
+	fs vfs.FS,
 ) *tsoptions.ExtendedConfigCacheEntry {
-	c.metadataFS.registerTSConfig(fileName)
+	key := fileName.AsString()
+	c.metadataFS.registerTSConfig(key)
 	generation := c.metadataFS.currentExtendedConfigGeneration()
-	if cached, ok := generation.entries.Load(fileName); ok {
+	if cached, ok := generation.entries.Load(key); ok {
 		return mustExtendedConfigCacheEntry(cached)
 	}
 
-	candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, host, c)
-	actual, _ := generation.entries.LoadOrStore(fileName, candidate)
+	candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, fs, c)
+	actual, _ := generation.entries.LoadOrStore(key, candidate)
 	return mustExtendedConfigCacheEntry(actual)
 }
 
@@ -308,14 +314,15 @@ func isPackageJSONPath(fileName string) bool {
 	return fileName == "package.json"
 }
 
-func (f *programMetadataFS) ReadFile(fileName string) (string, bool) {
-	if !f.shouldCache(fileName) {
+func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bool) {
+	key := fileName.AsString()
+	if !f.shouldCache(key) {
 		return f.FS.ReadFile(fileName)
 	}
 
 	generation := f.currentGeneration()
 	candidate := &programMetadataRead{ready: make(chan struct{})}
-	actual, loaded := generation.entries.LoadOrStore(fileName, candidate)
+	actual, loaded := generation.entries.LoadOrStore(key, candidate)
 	if loaded {
 		read := mustProgramMetadataRead(actual)
 		<-read.ready
@@ -342,14 +349,15 @@ func mustProgramMetadataRead(value any) *programMetadataRead {
 
 func (f *programMetadataFS) readAndPublish(
 	generation *programMetadataGeneration,
-	fileName string,
+	fileName tspath.RootedFilePath,
 	read *programMetadataRead,
 ) (content string, ok bool) {
+	key := fileName.AsString()
 	completed := false
 	defer func() {
 		if !completed {
 			// A panicking underlying VFS must not strand concurrent waiters.
-			generation.entries.CompareAndDelete(fileName, read)
+			generation.entries.CompareAndDelete(key, read)
 			close(read.ready)
 		}
 	}()
@@ -360,7 +368,7 @@ func (f *programMetadataFS) readAndPublish(
 	if !ok {
 		// Failures are observations, not snapshots. A later call may recover
 		// after an overlay or transient filesystem condition changes.
-		generation.entries.CompareAndDelete(fileName, read)
+		generation.entries.CompareAndDelete(key, read)
 	}
 	close(read.ready)
 	completed = true
@@ -406,19 +414,19 @@ func (f *programMetadataFS) invalidate() {
 // callers. Swap generations both before and after the mutation: an in-flight
 // old read may complete, while every read begun after the write returns does
 // so against a fresh generation.
-func (f *programMetadataFS) WriteFile(path string, data string) error {
+func (f *programMetadataFS) WriteFile(path tspath.RootedFilePath, data string) error {
 	f.invalidate()
 	defer f.invalidate()
 	return f.FS.WriteFile(path, data)
 }
 
-func (f *programMetadataFS) AppendFile(path string, data string) error {
+func (f *programMetadataFS) AppendFile(path tspath.RootedFilePath, data string) error {
 	f.invalidate()
 	defer f.invalidate()
 	return f.FS.AppendFile(path, data)
 }
 
-func (f *programMetadataFS) Remove(path string) error {
+func (f *programMetadataFS) Remove(path tspath.RootedPath) error {
 	f.invalidate()
 	defer f.invalidate()
 	return f.FS.Remove(path)

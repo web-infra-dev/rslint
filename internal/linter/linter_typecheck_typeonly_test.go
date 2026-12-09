@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -273,7 +274,7 @@ func TestTypeCheckOnly_SkipsSourceOnlyProgram(t *testing.T) {
 	program, paths := createTestProgramWithFiles(t, map[string]string{
 		"a.ts": "const x: number = 'hello';",
 	})
-	file := program.GetSourceFile(paths["a.ts"])
+	file := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["a.ts"]))
 	if file == nil {
 		t.Fatal("fixture Program did not contain a.ts")
 	}

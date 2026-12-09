@@ -80,10 +80,10 @@ func hasNonIndexedJSDocType(ctx rule.RuleContext, input *ast.Node) bool {
 	seen := make(map[*ast.Symbol]bool)
 	for isIdentifier(input) {
 		symbol := ctx.Refs.ResolveInFile(input)
-		if symbol == nil || len(symbol.Declarations) != 1 || seen[symbol] {
+		if symbol == nil || len(symbol.Declarations()) != 1 || seen[symbol] {
 			return false
 		}
-		declaration := symbol.Declarations[0]
+		declaration := symbol.Declarations()[0]
 		if !ast.IsParameterDeclaration(declaration) && !ast.IsVariableDeclaration(declaration) {
 			return false
 		}
@@ -114,10 +114,10 @@ func localCallReturnAnnotation(ctx rule.RuleContext, call *ast.Node) *ast.Node {
 		return nil
 	}
 	symbol := ctx.Refs.ResolveInFile(callee)
-	if symbol == nil || len(symbol.Declarations) != 1 || slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference) {
+	if symbol == nil || len(symbol.Declarations()) != 1 || slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference) {
 		return nil
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	var function *ast.Node
 	switch declaration.Kind {
 	case ast.KindFunctionDeclaration:
@@ -342,7 +342,7 @@ type inputBinding struct {
 
 func bindingOf(ctx rule.RuleContext, node *ast.Node) inputBinding {
 	binding := inputBinding{symbol: ctx.Refs.ResolveInFile(node)}
-	if node.Text() == "arguments" && binding.symbol != nil && len(binding.symbol.Declarations) == 0 {
+	if node.Text() == "arguments" && binding.symbol != nil && len(binding.symbol.Declarations()) == 0 {
 		// The binder shares an implicit arguments symbol across functions.
 		binding.argumentsOwner = ast.GetThisContainer(node, false, false)
 	}
@@ -379,7 +379,7 @@ func collectReads(ctx rule.RuleContext, body *ast.Node, index *ast.Symbol, input
 			access := node.AsElementAccessExpression()
 			object := utils.ESTreeRuntimeExpression(access.Expression)
 			key := utils.ESTreeRuntimeExpression(access.ArgumentExpression)
-			if isIdentifier(object) && isIdentifier(key) && key.Text() == index.Name {
+			if isIdentifier(object) && isIdentifier(key) && key.Text() == index.Name() {
 				if input := byName[object.Text()]; input != nil && bindingOf(ctx, object) == input.binding &&
 					ctx.Refs.ResolveInFile(key) == index {
 					if ast.IsOptionalChain(node) || isCaptured(node, body) || !isElementRead(node) {
@@ -392,7 +392,7 @@ func collectReads(ctx rule.RuleContext, body *ast.Node, index *ast.Symbol, input
 		case ast.KindIdentifier:
 			name := node.Text()
 			input := byName[name]
-			if (name == index.Name || input != nil) && scope.IsReferenceIdentifier(node) {
+			if (name == index.Name() || input != nil) && scope.IsReferenceIdentifier(node) {
 				binding := bindingOf(ctx, node)
 				return binding.symbol == index || (input != nil && binding == input.binding)
 			}

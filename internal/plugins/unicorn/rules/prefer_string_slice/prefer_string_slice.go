@@ -260,10 +260,10 @@ func isKnownNonStringReceiver(ctx rule.RuleContext, node *ast.Node) bool {
 		return false
 	}
 	symbol := ctx.Refs.ResolveInFile(node)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return false
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	if declaration.Kind == ast.KindVariableDeclaration {
 		value := utils.ESTreeRuntimeExpression(declaration.AsVariableDeclaration().Initializer)
 		for value != nil && (value.Kind == ast.KindNonNullExpression || value.Kind == ast.KindSatisfiesExpression) {

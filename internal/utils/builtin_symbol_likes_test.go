@@ -21,7 +21,7 @@ func TestIsSymbolFromDefaultLibrary(t *testing.T) {
 
 		program, err := CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", CreateCompilerHost(rootDir.Dir, fs))
 		assert.NilError(t, err, "couldn't create program")
-		sourceFile := program.GetSourceFile(filePath)
+		sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 		c, done := program.GetTypeChecker(t.Context())
 		defer done()
 		t := c.GetTypeAtLocation(sourceFile.Statements.Nodes[0].AsTypeAliasDeclaration().Name())
@@ -137,7 +137,7 @@ function genericFn<T extends Function, U>(a: T, b: U) {
 	fs := NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
 	program, err := CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", CreateCompilerHost(rootDir.Dir, fs))
 	assert.NilError(t, err, "couldn't create program")
-	sourceFile := program.GetSourceFile(filePath)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	c, done := program.GetTypeChecker(t.Context())
 	defer done()
 	lp := lintprogram.NewFromCompiler(program)

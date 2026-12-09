@@ -2245,6 +2245,10 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
     filesList: string[];
     contents: Record<string, string>;
     symlinks?: Record<string, string>;
+    // TypeScript 7.1 (tsgo) uses RelativeTo when computing PackageId.SubModuleName
+    // and leaves SubModuleName empty when a manifest resolves outside its package
+    // directory, whereas TypeScript 6 unconditionally slices resolvedFileName.
+    outOfDirPackageId?: boolean;
     wantValues: string[];
   }[] = [
     {
@@ -2640,7 +2644,8 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
           'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
         'main.ts': 'export const fn = runAmbient;\n',
       },
-      wantValues: ['@types/ambient/index.d.ts'],
+      outOfDirPackageId: true,
+      wantValues: ['@types/ambient'],
     },
     {
       name: 'in-package symlink uses pre-realpath subpath in package identity',
@@ -2836,7 +2841,8 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
           'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
         'main.ts': 'export const fn = runAmbient;\n',
       },
-      wantValues: ['@types/zeta/index.d.ts'],
+      outOfDirPackageId: true,
+      wantValues: ['@types/zeta'],
     },
     {
       name: 'wildcard types before explicit entry keeps first-seen wildcard position',
@@ -2863,7 +2869,8 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
           'interface SafeTask extends Promise<void> {}\ndeclare function runAmbient(): SafeTask;\n',
         'main.ts': 'export const fn = runAmbient;\n',
       },
-      wantValues: ['@types/alfa/index.d.ts'],
+      outOfDirPackageId: true,
+      wantValues: ['@types/alfa'],
     },
     {
       name: 'nested package in Unicode project path keeps child identity under Bundler',
@@ -2888,7 +2895,8 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         '项目/main.ts':
           'import { runAmbient } from "outer/sub";\nexport const fn = runAmbient;\n',
       },
-      wantValues: ['child/index.d.ts'],
+      outOfDirPackageId: true,
+      wantValues: ['child'],
     },
     {
       name: 'nested package in Unicode project path keeps child identity under Node16',
@@ -2913,7 +2921,8 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         '项目/main.ts':
           'import { runAmbient } from "outer/sub";\nexport const fn = runAmbient;\n',
       },
-      wantValues: ['child/index.d.ts'],
+      outOfDirPackageId: true,
+      wantValues: ['child'],
     },
     {
       name: 'wildcard type discovery records standalone override declaration beside first root manifest',
@@ -3265,7 +3274,8 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         }),
         'main.ts': 'export const fn = run;\n',
       },
-      wantValues: ['sdk/ts'],
+      outOfDirPackageId: true,
+      wantValues: ['sdk'],
     },
     {
       name: 'explicit empty string version in Unicode project directory preserves package identity',
@@ -3330,7 +3340,8 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         }),
         'main.ts': 'export const fn = runAmbient;\n',
       },
-      wantValues: ['@types/alpha/ha/index.d.ts', '@types/beta/index.d.ts'],
+      outOfDirPackageId: true,
+      wantValues: ['@types/alpha', '@types/beta/index.d.ts'],
     },
     {
       name: 'libReplacement preserves alpha package when replacement lib filename contains apostrophe',
@@ -3531,7 +3542,22 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
         ...owner.program.sourceFileToPackageName.entries(),
       ];
       const refEntries = [...refProg.sourceFileToPackageName.entries()];
-      expect(actualEntries, tc.name).toEqual(refEntries);
+      if (tc.outOfDirPackageId) {
+        expect(
+          actualEntries.map(([k]) => k),
+          tc.name,
+        ).toEqual(refEntries.map(([k]) => k));
+        for (let i = 0; i < actualEntries.length; i++) {
+          const actualVal = actualEntries[i]![1];
+          const refVal = refEntries[i]![1];
+          expect(
+            refVal === actualVal || refVal.startsWith(`${actualVal}/`),
+            `${tc.name} [${i}]: ref=${refVal} actual=${actualVal}`,
+          ).toBe(true);
+        }
+      } else {
+        expect(actualEntries, tc.name).toEqual(refEntries);
+      }
       expect(
         [...owner.program.sourceFileToPackageName.values()],
         tc.name,

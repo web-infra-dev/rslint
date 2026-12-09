@@ -241,7 +241,7 @@ func TestSessionQuerySlotsIsolationAndSentMaskDedupe(t *testing.T) {
 	}
 	fileIdx := BinaryInlineFileSentinel
 	for i, src := range desc.Sources {
-		if src.FileName == sf.FileName() {
+		if src.FileName == sf.FileName().AsString() {
 			fileIdx = uint32(i)
 			break
 		}
@@ -359,20 +359,20 @@ func TestBinaryRequestRejectsInvalidBooleanFlagAndSlotPanicIsolation(t *testing.
 			Slot:        0,
 			WorkerEpoch: 1,
 			FileIdx:     BinaryInlineFileSentinel,
-			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName(), Index: xIdx}}},
+			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName().AsString(), Index: xIdx}}},
 		},
 		{
 			Slot:        1,
 			WorkerEpoch: 1,
 			FileIdx:     BinaryInlineFileSentinel,
 			IsCancelled: func() bool { panic("slot-local callback panic") },
-			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName(), Index: yIdx}}},
+			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName().AsString(), Index: yIdx}}},
 		},
 		{
 			Slot:        2,
 			WorkerEpoch: 1,
 			FileIdx:     BinaryInlineFileSentinel,
-			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName(), Index: yIdx}}},
+			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName().AsString(), Index: yIdx}}},
 		},
 	})
 	if results[0].Err != nil || len(results[0].Packet) == 0 {
@@ -396,7 +396,7 @@ func TestBinaryRequestRejectsInvalidBooleanFlagAndSlotPanicIsolation(t *testing.
 			Slot:        0,
 			WorkerEpoch: 2,
 			FileIdx:     BinaryInlineFileSentinel,
-			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName(), Index: xIdx}}},
+			Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName().AsString(), Index: xIdx}}},
 		},
 		{
 			Slot:        1,
@@ -409,7 +409,7 @@ func TestBinaryRequestRejectsInvalidBooleanFlagAndSlotPanicIsolation(t *testing.
 				}
 				return false
 			},
-			Query: Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName(), Index: yIdx}}},
+			Query: Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName().AsString(), Index: yIdx}}},
 		},
 	})
 	if postResults[0].Err != nil || len(postResults[0].Packet) == 0 {

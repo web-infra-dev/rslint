@@ -34,11 +34,11 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	path := tspath.ResolvePath(tspath.NormalizePath(cwd), input.FilePath)
+	path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(tspath.NormalizePath(cwd), input.FilePath))
 	kind := core.GetScriptKindFromFileName(path)
 	hasBOM := strings.HasPrefix(input.Text, "\ufeff")
 	text := strings.TrimPrefix(input.Text, "\ufeff")
-	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: path, Path: tspath.Path(path)}, text, kind)
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: path, PathKey: tspath.CaseSensitive.PathKey(path.AsPath())}, text, kind)
 	if len(file.Diagnostics()) != 0 {
 		fmt.Fprintln(os.Stderr, "test source contains syntax errors")
 		os.Exit(1)

@@ -18,7 +18,7 @@ func build(t *testing.T, source string) *Manager {
 	t.Helper()
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.ts",
-		Path:     "/test.ts",
+		PathKey:  "/test.ts",
 	}, source, core.ScriptKindTS)
 	return Build(sourceFile, Options{})
 }
@@ -311,7 +311,7 @@ func buildWithReferences(t *testing.T, source string) *Manager {
 	t.Helper()
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.tsx",
-		Path:     "/test.tsx",
+		PathKey:  "/test.tsx",
 	}, source, core.ScriptKindTSX)
 	return Build(sourceFile, Options{CollectReferences: true})
 }
@@ -358,7 +358,7 @@ func TestBuildCollectsReferencesOnlyWhenAsked(t *testing.T) {
 func TestBuildFiltersCollectedReferencesWithoutChangingResolution(t *testing.T) {
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.ts",
-		Path:     "/test.ts",
+		PathKey:  "/test.ts",
 	}, `const kept = 1, skipped = 2; kept; skipped; missing;`, core.ScriptKindTS)
 	m := Build(sourceFile, Options{
 		CollectReferences: true,
@@ -417,7 +417,7 @@ func TestBuildReferenceIdentifierPositions(t *testing.T) {
 func TestBuildJsxReferencesExcludeEspreeClosingTags(t *testing.T) {
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.jsx",
-		Path:     "/test.jsx",
+		PathKey:  "/test.jsx",
 	}, `<App></App>; <ns.Widget></ns.Widget>; <foo:bar></foo:bar>;`, core.ScriptKindJSX)
 	m := Build(sourceFile, Options{CollectReferences: true})
 	got := referencedNames(m)
@@ -804,7 +804,7 @@ func TestIsReferenceIdentifierRejectsReExportAndImportTypeNames(t *testing.T) {
 	} {
 		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 			FileName: "/test.ts",
-			Path:     "/test.ts",
+			PathKey:  "/test.ts",
 		}, source, core.ScriptKindTS)
 		for _, identifier := range identifiersWithText(sourceFile.AsNode(), "Subject") {
 			if IsReferenceIdentifier(identifier) {
@@ -833,7 +833,7 @@ func TestIsReferenceIdentifierMatchesTypeScriptParserEdges(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/test.ts",
-				Path:     "/test.ts",
+				PathKey:  "/test.ts",
 			}, test.source, core.ScriptKindTS)
 			identifiers := identifiersWithText(sourceFile.AsNode(), test.identifier)
 			if len(identifiers) != 1 {
@@ -863,8 +863,8 @@ func TestIsTypeScriptJsxThisReference(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
-				FileName: test.fileName,
-				Path:     tspath.Path(test.fileName),
+				FileName: tspath.RootedFilePath(test.fileName),
+				PathKey:  tspath.PathKey(test.fileName),
 			}, test.source, test.scriptKind)
 			var got []bool
 			var visit func(*ast.Node) bool
@@ -1191,7 +1191,7 @@ func TestBuildPrunesJSDocCommentSyntaxInJSFiles(t *testing.T) {
 		t.Helper()
 		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
 			FileName: "/test.js",
-			Path:     "/test.js",
+			PathKey:  "/test.js",
 		}, code, core.ScriptKindJS)
 		return Build(sf, Options{CollectReferences: true})
 	}
@@ -1350,7 +1350,7 @@ func BenchmarkBuild(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/bench.ts",
-				Path:     "/bench.ts",
+				PathKey:  "/bench.ts",
 			}, tc.code, core.ScriptKindTS)
 			b.ReportAllocs()
 			b.ResetTimer()

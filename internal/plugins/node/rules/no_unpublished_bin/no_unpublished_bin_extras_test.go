@@ -3,6 +3,7 @@ package no_unpublished_bin
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
@@ -181,7 +182,12 @@ type unpublishedBinTestFS struct {
 	caseSensitive bool
 }
 
-func (fs unpublishedBinTestFS) UseCaseSensitiveFileNames() bool { return fs.caseSensitive }
+func (fs unpublishedBinTestFS) CaseSensitivity() tspath.CaseSensitivity {
+	if fs.caseSensitive {
+		return tspath.CaseSensitive
+	}
+	return tspath.CaseInsensitive
+}
 
 func TestNoUnpublishedBinFilesystemCase(t *testing.T) {
 	for _, sensitive := range []bool{true, false} {

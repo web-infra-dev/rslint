@@ -1017,7 +1017,7 @@ type workerPanic struct {
 }
 
 func newLintWorkGroup(singleThreaded bool) *lintWorkGroup {
-	return &lintWorkGroup{work: core.NewWorkGroup(singleThreaded)}
+	return &lintWorkGroup{work: core.NewWorkGroup(core.WorkGroupConcurrency(singleThreaded))}
 }
 
 func (w *lintWorkGroup) Queue(run func()) {

@@ -33,7 +33,7 @@ func typedPluginTestGeneration(t *testing.T, options string) Generation {
 	raw, paths := createTestProgramWithFilesAndCompilerOptions(t,
 		map[string]string{"value.ts": "export const value = { count: 1 };"}, options)
 	return Generation{
-		Native: NativeGeneration{Programs: wrapTestPrograms(raw), TargetsByProgram: [][]string{{paths["value.ts"]}}, Cwd: raw.GetCurrentDirectory(), RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+		Native: NativeGeneration{Programs: wrapTestPrograms(raw), TargetsByProgram: [][]string{{paths["value.ts"]}}, Cwd: raw.GetCurrentDirectory().AsString(), RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{Name: "plugin/check", IsEslintPluginRule: true}}
 		}},
 		Target: TargetProjection{ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil }},
@@ -398,7 +398,7 @@ func TestPluginSourceReadsShareBudgetAndPreserveOrder(t *testing.T) {
 					native := NativeGeneration{
 						Programs:         []*program.Program{program.NewFromCompiler(cp)},
 						TargetsByProgram: [][]string{targets},
-						Cwd:              cp.GetCurrentDirectory(),
+						Cwd:              cp.GetCurrentDirectory().AsString(),
 						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 							return []rule.ConfiguredRule{{Name: "plugin/check", Severity: rule.SeverityError, IsEslintPluginRule: true}}
 						},
@@ -786,7 +786,7 @@ func TestPipelineFreezesCompletePluginInputAfterMemoryChanges(t *testing.T) {
 				Cwd:              root,
 				RulesForFile: func(source *ast.SourceFile) []rule.ConfiguredRule {
 					rules := []rule.ConfiguredRule{{Name: "plugin/check", IsEslintPluginRule: true}}
-					if source.FileName() == paths[0] && source.Text() == "a" {
+					if source.FileName().AsString() == paths[0] && source.Text() == "a" {
 						rules = append(rules, rule.ConfiguredRule{
 							Name: "native/fix",
 							Run: func(ruleCtx rule.RuleContext) rule.RuleListeners {
@@ -1008,7 +1008,7 @@ func TestProgressivePluginPreservesJSXScope(t *testing.T) {
 				Native: NativeGeneration{
 					Programs:         wrapTestPrograms(raw),
 					TargetsByProgram: [][]string{{paths["app.tsx"]}},
-					Cwd:              raw.GetCurrentDirectory(),
+					Cwd:              raw.GetCurrentDirectory().AsString(),
 					RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: "plugin/check", IsEslintPluginRule: true}}
 					},
@@ -1036,7 +1036,7 @@ func TestProgressivePluginPreservesJSXScope(t *testing.T) {
 			if err := errors.Join(err, outcome.DispatchError); err != nil {
 				t.Fatal(err)
 			}
-			if gotCwd != raw.GetCurrentDirectory() {
+			if gotCwd != raw.GetCurrentDirectory().AsString() {
 				t.Fatalf("detached progressive plugin request Cwd = %q, want %q", gotCwd, raw.GetCurrentDirectory())
 			}
 			if gotScope == nil {
@@ -1093,7 +1093,7 @@ func TestPipelinePluginGenerationCwdOverridesNativeCwd(t *testing.T) {
 func TestPipelineTypedJSProjectsMatchingTSESTreeFrameAndOrigins(t *testing.T) {
 	const source = "export const identity = (value) => value;\nexport const Example = class { field = 1; method(arg) { return (arg, this.field, 2); } };\n"
 	raw, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{"app.js": source}, `{"allowJs":true,"noLib":true}`)
-	sf := raw.GetSourceFile(paths["app.js"])
+	sf := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["app.js"]))
 	if sf == nil {
 		t.Fatal("missing app.js source file")
 	}
@@ -1113,7 +1113,7 @@ func TestPipelineTypedJSProjectsMatchingTSESTreeFrameAndOrigins(t *testing.T) {
 			Native: NativeGeneration{
 				Programs:         wrapTestPrograms(raw),
 				TargetsByProgram: [][]string{{paths["app.js"]}},
-				Cwd:              raw.GetCurrentDirectory(),
+				Cwd:              raw.GetCurrentDirectory().AsString(),
 				RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{Name: "plugin/check", IsEslintPluginRule: true}}
 				},

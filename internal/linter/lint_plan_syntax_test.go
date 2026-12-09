@@ -9,6 +9,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -68,7 +69,7 @@ func TestLintPlanSyntacticDiagnosticsRespectsProgramCoverage(t *testing.T) {
 		t.Errorf("compiler-backed diagnostics were duplicated by the lint projection: %v", diagnostics)
 	}
 
-	sourceFile := compilerProgram.GetSourceFile(targetPath)
+	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(targetPath))
 	if sourceFile == nil {
 		t.Fatalf("compiler Program does not contain %q", targetPath)
 	}
@@ -200,7 +201,7 @@ func TestLintPlanParallelSyntacticDiagnosticsPreserveTargetOrder(t *testing.T) {
 			Programs:         programs,
 			TargetsByProgram: [][]string{{earlyValid, earlyBroken}, {lateBroken, lateValid}},
 			GetRulesForFile: func(file *ast.SourceFile) []rule.ConfiguredRule {
-				switch file.FileName() {
+				switch file.FileName().AsString() {
 				case earlyValid:
 					close(earlyBlocked)
 					<-releaseEarly
@@ -244,7 +245,7 @@ func TestLintPlanParallelSyntacticDiagnosticsPreserveTargetOrder(t *testing.T) {
 
 func TestCollectFileSyntacticDiagnosticsProjectsTypeScriptFields(t *testing.T) {
 	compilerProgram, targetPath := syntaxDiagnosticTestProgram(t)
-	sourceFile := compilerProgram.GetSourceFile(targetPath)
+	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(targetPath))
 	if sourceFile == nil {
 		t.Fatalf("compiler Program does not contain %q", targetPath)
 	}

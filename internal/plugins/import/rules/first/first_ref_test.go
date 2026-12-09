@@ -14,13 +14,14 @@ func parseStatements(t *testing.T, code string) []*ast.Node {
 	t.Helper()
 	rootDir := fixtures.GetRootDir()
 	fileName := "file.ts"
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{tspath.ResolvePath(rootDir.Dir, fileName): code})
+	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
+	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
 	host := utils.CreateCompilerHost(rootDir.Dir, fs)
 	program, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
 	}
-	sf := program.GetSourceFile(fileName)
+	sf := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	if sf == nil || sf.Statements == nil {
 		t.Fatal("source file has no statements")
 	}

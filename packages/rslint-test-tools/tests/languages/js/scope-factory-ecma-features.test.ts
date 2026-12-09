@@ -755,14 +755,25 @@ describe('scope-factory: Go-projected scope options', () => {
     expect(noLibManager.globalScope.set.has('URL')).toBe(false);
 
     // Every canonical edge lib produced by Go's tsoptions.GetLibFileName /
-    // GetDefaultLibFileName is accepted by @typescript-eslint/scope-manager.
+    // GetDefaultLibFileName (including TS 7.1 ES2026 libs) is accepted by
+    // scope-factory without throwing.
     const edgeLibs = [
       'lib',
       'es6',
       'es2025.full',
+      'es2026',
+      'es2026.full',
+      'es2026.array',
+      'es2026.collection',
+      'es2026.error',
+      'es2026.iterator',
+      'es2026.json',
+      'es2026.math',
+      'es2026.typedarrays',
       'esnext.full',
       'esnext.disposable',
       'esnext.temporal',
+      'esnext.modulesource',
       'dom',
       'webworker',
       'decorators',
@@ -775,9 +786,13 @@ describe('scope-factory: Go-projected scope options', () => {
         useTsScope: true,
         lib: [libName],
       })() as {
-        globalScope: { type: string };
+        globalScope: { type: string; set: Map<string, unknown> };
       };
       expect(manager.globalScope.type).toBe('global');
+      if (libName === 'es2026.full') {
+        expect(manager.globalScope.set.has('Array')).toBe(true);
+        expect(manager.globalScope.set.has('URL')).toBe(true);
+      }
     }
 
     // End-to-end lintFile with Go-projected `scope` uses Go's JSX and lib

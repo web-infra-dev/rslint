@@ -48,13 +48,13 @@ func hasConflictingStringBinding(ctx rule.RuleContext, node *ast.Node, evaluator
 	recur := func(child *ast.Node) bool { return hasConflictingStringBinding(ctx, child, evaluator, state) }
 	if ast.IsIdentifier(node) && ctx.Refs != nil {
 		symbol := ctx.Refs.ResolveInFile(node)
-		if symbol == nil || len(symbol.Declarations) != 1 {
+		if symbol == nil || len(symbol.Declarations()) != 1 {
 			return false
 		}
 		// Script declarations can collide with lib globals. A proof about the
 		// ambient constructor must not override the local runtime binding.
 		resolved := ctx.TypeChecker.GetSymbolAtLocation(node)
-		if resolved == nil || (resolved != symbol && resolved != symbol.ExportSymbol) {
+		if resolved == nil || (resolved != symbol && resolved != symbol.ExportSymbol()) {
 			return true
 		}
 		if classifyRequiredStringType(ctx, node) == TypeTarget {
@@ -63,7 +63,7 @@ func hasConflictingStringBinding(ctx rule.RuleContext, node *ast.Node, evaluator
 			if classifyRequiredStringCheckerType(ctx, ctx.TypeChecker.GetTypeOfSymbol(symbol)) != TypeTarget {
 				return false
 			}
-			if annotation, _ := ValueTypeAnnotation(ctx, symbol.Declarations[0]); annotation != nil && utils.IsJSDocSyntaxNode(annotation) && !isStringValueType(ctx, annotation) {
+			if annotation, _ := ValueTypeAnnotation(ctx, symbol.Declarations()[0]); annotation != nil && utils.IsJSDocSyntaxNode(annotation) && !isStringValueType(ctx, annotation) {
 				return true
 			}
 		}
@@ -81,7 +81,7 @@ func hasConflictingStringBinding(ctx rule.RuleContext, node *ast.Node, evaluator
 				state.memo[symbol] = TypeNonTarget
 			}
 		}()
-		declaration := symbol.Declarations[0]
+		declaration := symbol.Declarations()[0]
 		if ast.IsVariableDeclaration(declaration) && declaration.AsVariableDeclaration().Initializer != nil {
 			if !ast.IsVarConst(declaration.Parent) {
 				if _, stable := evaluator.ResolveIdentifierInitializer(node); !stable {
@@ -141,10 +141,10 @@ func isString(ctx rule.RuleContext, node *ast.Node, evaluator *utils.StaticStrin
 		return false
 	}
 	symbol := ctx.Refs.ResolveInFile(node)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return false
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	if declaration.Kind != ast.KindVariableDeclaration || declaration.Parent == nil || declaration.Parent.Kind != ast.KindVariableDeclarationList ||
 		ast.IsVarConst(declaration.Parent) || ast.IsVarUsing(declaration.Parent) || ast.IsVarAwaitUsing(declaration.Parent) {
 		return false
@@ -197,7 +197,7 @@ func isStringValue(ctx rule.RuleContext, node *ast.Node, evaluator *utils.Static
 	case ast.KindIdentifier:
 		if ctx.Refs != nil {
 			symbol := ctx.Refs.ResolveInFile(node)
-			if symbol != nil && len(symbol.Declarations) == 1 && !state.visiting[symbol] {
+			if symbol != nil && len(symbol.Declarations()) == 1 && !state.visiting[symbol] {
 				if cached, known := state.memo[symbol]; known {
 					return cached == TypeTarget
 				}
@@ -209,7 +209,7 @@ func isStringValue(ctx rule.RuleContext, node *ast.Node, evaluator *utils.Static
 						state.memo[symbol] = TypeTarget
 					}
 				}()
-				declaration := symbol.Declarations[0]
+				declaration := symbol.Declarations()[0]
 
 				annotation, optional := ValueTypeAnnotation(ctx, declaration)
 				if optional {
@@ -302,12 +302,12 @@ func isStringBuiltinValue(ctx rule.RuleContext, node *ast.Node, name string, vis
 		return false
 	}
 	symbol := ctx.Refs.ResolveInFile(node)
-	if symbol == nil || len(symbol.Declarations) != 1 || visiting[symbol] {
+	if symbol == nil || len(symbol.Declarations()) != 1 || visiting[symbol] {
 		return false
 	}
 	visiting[symbol] = true
 	defer delete(visiting, symbol)
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	annotation, optional := ValueTypeAnnotation(ctx, declaration)
 	if optional {
 		return false
@@ -352,7 +352,7 @@ func classifyStringFunctionReturn(ctx rule.RuleContext, callee *ast.Node) (class
 		return TypeUnknown
 	}
 	symbol := ctx.Refs.ResolveInFile(callee)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return TypeUnknown
 	}
 	cache := rule.CachedByFile(ctx, stringFunctionReturnCacheKey{}, func() map[*ast.Symbol]TypeClass {
@@ -362,7 +362,7 @@ func classifyStringFunctionReturn(ctx rule.RuleContext, callee *ast.Node) (class
 		return cached
 	}
 	defer func() { cache[symbol] = class }()
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	function, ok := UnmodifiedFunctionValue(ctx, symbol)
 	if !ok {
 		return TypeUnknown

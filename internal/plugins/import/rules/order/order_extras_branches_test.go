@@ -556,7 +556,7 @@ func alphabetizeOptionsForDemand() []any {
 func lintOrderWithDemand(program *compiler.Program, sourceFile *ast.SourceFile, demand rule.EditDemand, options []any) []rule.RuleDiagnostic {
 	var diagnostics []rule.RuleDiagnostic
 	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName(), HasTypeInfo: true,
+		Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(), HasTypeInfo: true,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{
 				Name: order.OrderRule.Name, Severity: rule.SeverityError,
@@ -573,7 +573,8 @@ func lintOrderWithDemand(program *compiler.Program, sourceFile *ast.SourceFile, 
 func createOrderProgram(t testing.TB, fileName, code string) (*compiler.Program, *ast.SourceFile) {
 	t.Helper()
 	root := fixtures.GetRootDir()
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, fileName): code})
+	filePath := tspath.ResolvePath(root.Dir, fileName)
+	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
 	host := utils.CreateCompilerHost(root.Dir, fs)
 	tsconfig := "tsconfig.json"
 	if strings.HasSuffix(fileName, ".js") {
@@ -583,7 +584,7 @@ func createOrderProgram(t testing.TB, fileName, code string) (*compiler.Program,
 	if err != nil {
 		t.Fatalf("create program: %v", err)
 	}
-	sourceFile := program.GetSourceFile(fileName)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	if sourceFile == nil {
 		t.Fatalf("source file %q not found", fileName)
 	}
@@ -749,7 +750,7 @@ func TestOrderWorkspacePackages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			source := program.GetSourceFile(tspath.ResolvePath(directory, "input.ts"))
+			source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(directory, "input.ts")))
 			if source == nil {
 				t.Fatal("missing input.ts")
 			}
@@ -1755,7 +1756,7 @@ func TestOrderSelfReferenceSymlink(t *testing.T) {
 				if err != nil {
 					t.Fatalf("create parent program: %v", err)
 				}
-				source := prog.GetSourceFile(childFile)
+				source := prog.GetSourceFile(tspath.RootedFilePathFromAbsolute(childFile))
 				if source == nil {
 					t.Fatalf("child source file %q not loaded by parent program", childFile)
 				}
@@ -1813,8 +1814,8 @@ func TestOrderSelfReferenceSymlink(t *testing.T) {
 				if err != nil {
 					t.Fatalf("create program: %v", err)
 				}
-				clientSource := prog.GetSourceFile(clientFile)
-				serverSource := prog.GetSourceFile(serverFile)
+				clientSource := prog.GetSourceFile(tspath.RootedFilePathFromAbsolute(clientFile))
+				serverSource := prog.GetSourceFile(tspath.RootedFilePathFromAbsolute(serverFile))
 				if clientSource == nil || serverSource == nil {
 					t.Fatalf("expected both referenced sources loaded (client=%v, server=%v)", clientSource != nil, serverSource != nil)
 				}
@@ -1919,7 +1920,7 @@ func TestOrderSelfReferenceSymlink(t *testing.T) {
 					if err != nil {
 						t.Fatalf("%s: create program: %v", label, err)
 					}
-					source := prog.GetSourceFile(inputFile)
+					source := prog.GetSourceFile(tspath.RootedFilePathFromAbsolute(inputFile))
 					if source == nil {
 						t.Fatalf("%s: missing source file %q", label, inputFile)
 					}
@@ -2026,33 +2027,33 @@ func (c *countingVFS) reset() {
 
 func (c *countingVFS) total() int64 { return c.calls.Load() }
 
-func (c *countingVFS) FileExists(path string) bool {
+func (c *countingVFS) FileExists(path tspath.RootedFilePath) bool {
 	c.calls.Add(1)
 	return c.FS.FileExists(path)
 }
 
-func (c *countingVFS) DirectoryExists(path string) bool {
+func (c *countingVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 	c.calls.Add(1)
 	return c.FS.DirectoryExists(path)
 }
 
-func (c *countingVFS) ReadFile(path string) (string, bool) {
+func (c *countingVFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	c.calls.Add(1)
 	c.reads.Add(1)
 	return c.FS.ReadFile(path)
 }
 
-func (c *countingVFS) Stat(path string) vfs.FileInfo {
+func (c *countingVFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	c.calls.Add(1)
 	return c.FS.Stat(path)
 }
 
-func (c *countingVFS) Realpath(path string) string {
+func (c *countingVFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	c.calls.Add(1)
 	return c.FS.Realpath(path)
 }
 
-func (c *countingVFS) GetAccessibleEntries(path string) vfs.Entries {
+func (c *countingVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
 	c.calls.Add(1)
 	return c.FS.GetAccessibleEntries(path)
 }

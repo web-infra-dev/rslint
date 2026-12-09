@@ -11,10 +11,11 @@ import (
 const outputBufferSize = 4096 * 100
 
 type Options struct {
-	Format       Format
-	ComparePaths tspath.ComparePathsOptions
-	Quiet        bool
-	ColorEnabled bool
+	Format           Format
+	CurrentDirectory tspath.RootedDirectoryPath
+	CaseSensitivity  tspath.CaseSensitivity
+	Quiet            bool
+	ColorEnabled     bool
 }
 
 type formatter interface {
@@ -60,7 +61,7 @@ func Render(dst io.Writer, report Report, options Options) error {
 		}
 		if diagnostic.FilePath != lastPath {
 			lastPath = diagnostic.FilePath
-			relativePath = tspath.ConvertToRelativePath(lastPath, options.ComparePaths)
+			relativePath = tspath.ConvertToRelativePath(lastPath, options.CurrentDirectory, options.CaseSensitivity)
 		}
 
 		if err := selected.diagnostic(w, diagnostic, relativePath); err != nil {

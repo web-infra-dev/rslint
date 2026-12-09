@@ -137,7 +137,7 @@ func isZodStringCall(ctx rule.RuleContext, node *ast.Node) bool {
 	if symbol == nil {
 		return false
 	}
-	for _, binding := range symbol.Declarations {
+	for _, binding := range symbol.Declarations() {
 		declaration := binding
 		if direct {
 			if binding.Kind != ast.KindImportSpecifier || binding.PropertyNameOrName().Text() != "string" {

@@ -646,10 +646,7 @@ func getPathSegmentsWithTspath(fileName string, cwd string) []string {
 	if (tspath.GetRootLength(cwd) > 0) != (tspath.GetRootLength(resolved) > 0) {
 		return []string{basename}
 	}
-	relative := tspath.GetRelativePathFromDirectory(cwd, resolved, tspath.ComparePathsOptions{
-		CurrentDirectory:          cwd,
-		UseCaseSensitiveFileNames: true,
-	})
+	relative := tspath.GetRelativePathFromDirectory(cwd, resolved, tspath.CaseSensitive)
 	if !isInsideCwd(relative) {
 		return []string{basename}
 	}
@@ -685,7 +682,7 @@ var FilenameCaseRule = rule.Rule{
 		if ctx.SourceFile == nil {
 			return nil
 		}
-		fileName := ctx.SourceFile.FileName()
+		fileName := ctx.SourceFile.FileName().AsString()
 		if fileName == "" {
 			return nil
 		}

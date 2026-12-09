@@ -11,6 +11,10 @@ import {
   getCurrentRuleIds,
   getRuleIdsAtRef,
 } from '../../../scripts/sync-version-info/release.js';
+import {
+  compareVersions,
+  getTypeScriptBinding,
+} from '../../../scripts/sync-version-info/version.js';
 import { cleanupTempDir } from './cleanup-temp-dir.js';
 
 async function withFixture<T>(
@@ -250,5 +254,58 @@ const invalid: RulesRecord = {
           ),
       ).toEqual([]);
     });
+  });
+
+  test('getTypeScriptBinding resolves two-part prerelease tags like v7.1-rc', () => {
+    const commit = '75280642094620aaa7fa01077be1f456d0178655';
+    const otherCommit = '3e9236361fa97a9e6c685f4833ac457ae2d8c50a';
+    const makeGit = (tagsOutput: string) => (args: string[]) => {
+      if (args[0] === 'ls-files') return `160000 ${commit} 0\ttypescript-go`;
+      if (args[0] === 'diff') return '';
+      if (args[0] === 'ls-remote') return tagsOutput;
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    };
+
+    expect(
+      getTypeScriptBinding(
+        makeGit(
+          [
+            `${otherCommit}\trefs/tags/v7.1-beta`,
+            `${commit}\trefs/tags/v7.1-rc`,
+          ].join('\n'),
+        ),
+      ),
+    ).toEqual({ commit, releaseVersion: '7.1-rc' });
+
+    expect(
+      getTypeScriptBinding(
+        makeGit(
+          [
+            `${commit}\trefs/tags/v7.1-beta`,
+            `${commit}\trefs/tags/v7.1-rc`,
+          ].join('\n'),
+        ),
+      ),
+    ).toEqual({ commit, releaseVersion: '7.1-rc' });
+
+    expect(
+      getTypeScriptBinding(
+        makeGit(
+          [
+            `${commit}\trefs/tags/v7.1-rc`,
+            `${otherCommit}\trefs/tags/v7.1.0`,
+            `${commit}\trefs/tags/v7.1.0^{}`,
+          ].join('\n'),
+        ),
+      ),
+    ).toEqual({ commit, releaseVersion: '7.1.0' });
+
+    expect(
+      getTypeScriptBinding(makeGit(`${otherCommit}\trefs/tags/v7.1-beta`)),
+    ).toEqual({ commit, releaseVersion: null });
+
+    expect(compareVersions('7.1', '7.0.2')).toBeGreaterThan(0);
+    expect(compareVersions('7.1', '7.1.0')).toBe(0);
+    expect(compareVersions('7.1', '7.1.1')).toBeLessThan(0);
   });
 });

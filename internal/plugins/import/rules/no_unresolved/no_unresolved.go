@@ -49,7 +49,7 @@ var NoUnresolvedRule = rule.Rule{
 		var resolver *import_utils.ImportResolver
 		reportedResolverError := false
 		strict := opts["caseSensitiveStrict"] == true
-		checkCase := !ctx.Program().FS().UseCaseSensitiveFileNames() && (strict || opts["caseSensitive"] != false)
+		checkCase := !ctx.Program().FS().CaseSensitivity().IsCaseSensitive() && (strict || opts["caseSensitive"] != false)
 		for _, ref := range modules.Collect(ctx.SourceFile, kinds) {
 			source := unresolvedSource(ref)
 			if source == nil || slices.ContainsFunc(ignored, func(re *esregexp.RegExp) bool { return re.TestOrTimeout(source.Text()) }) {
@@ -115,7 +115,11 @@ func pathHasExactCase(ctx rule.RuleContext, path string, strict bool) bool {
 			if directory == path || directory == "" {
 				return true
 			}
-			entries := ctx.Program().FS().GetAccessibleEntries(directory)
+			rootedDir, ok := tspath.TryRootedPathFromAbsolute(directory)
+			if !ok {
+				return false
+			}
+			entries := ctx.Program().FS().GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
 			name := tspath.GetBaseFileName(path)
 			if !slices.Contains(entries.Files, name) && !slices.Contains(entries.Directories, name) {
 				return false

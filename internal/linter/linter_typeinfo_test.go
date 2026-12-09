@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -61,7 +62,7 @@ func TestSourceOnlyProgramWithholdsTypeChecker(t *testing.T) {
 	raw, paths := createTestProgramWithFiles(t, map[string]string{
 		"a.ts": "const x = 1;",
 	})
-	file := raw.GetSourceFile(paths["a.ts"])
+	file := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["a.ts"]))
 	if file == nil {
 		t.Fatal("fixture Program did not contain a.ts")
 	}
@@ -79,7 +80,7 @@ func TestSourceOnlyProgramFiltersTypeAwareRule(t *testing.T) {
 	raw, paths := createTestProgramWithFiles(t, map[string]string{
 		"a.ts": "const x = 1;",
 	})
-	file := raw.GetSourceFile(paths["a.ts"])
+	file := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["a.ts"]))
 	if file == nil {
 		t.Fatal("fixture Program did not contain a.ts")
 	}

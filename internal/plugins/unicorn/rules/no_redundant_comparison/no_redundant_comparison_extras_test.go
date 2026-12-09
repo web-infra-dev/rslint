@@ -38,7 +38,7 @@ func TestNoRedundantComparisonTemplateBoundsProgramModes(t *testing.T) {
 			var diagnostics []rule.RuleDiagnostic
 			var hasChecker bool
 			linter.LintSingleFile(linter.LintSingleFileOptions{
-				Program: sourceProgram, File: source.FileName(),
+				Program: sourceProgram, File: source.FileName().AsString(),
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{Name: no_redundant_comparison.NoRedundantComparisonRule.Name, Severity: rule.SeverityError,
 						Run: func(ctx rule.RuleContext) rule.RuleListeners {
@@ -91,7 +91,7 @@ func TestNoRedundantComparisonEditsFollowDemand(t *testing.T) {
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
 				linter.LintSingleFile(linter.LintSingleFileOptions{
-					Program: lintprogram.NewFromCompiler(program), File: source.FileName(),
+					Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_redundant_comparison.NoRedundantComparisonRule.Name, Severity: rule.SeverityError,
 							Run: func(ctx rule.RuleContext) rule.RuleListeners {

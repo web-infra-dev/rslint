@@ -18,7 +18,7 @@ var NoUnpublishedImportRule = rule.Rule{
 	Name:   "node/no-unpublished-import",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		p, fileName := ctx.Program(), ctx.SourceFile.FileName()
+		p, fileName := ctx.Program(), ctx.SourceFile.FileName().AsString()
 		var opts map[string]any
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)

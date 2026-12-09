@@ -256,7 +256,7 @@ func TestPreferModernMathApisEditDemand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compilerProgram.GetSourceFile(fileName) == nil {
+	if compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileName)) == nil {
 		t.Fatal("missing edit-demand source file")
 	}
 	results := make(map[rule.EditDemand][]rule.RuleDiagnostic)

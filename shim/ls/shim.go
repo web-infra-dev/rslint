@@ -9,10 +9,10 @@ import "github.com/microsoft/TypeScript/tsc/internal/checker"
 import "github.com/microsoft/TypeScript/tsc/internal/compiler"
 import "github.com/microsoft/TypeScript/tsc/internal/core"
 import "github.com/microsoft/TypeScript/tsc/internal/ls"
+import "github.com/microsoft/TypeScript/tsc/internal/ls/autoimport"
 import "github.com/microsoft/TypeScript/tsc/internal/ls/lsconv"
 import "github.com/microsoft/TypeScript/tsc/internal/ls/lsutil"
 import "github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto"
-import "github.com/microsoft/TypeScript/tsc/internal/tspath"
 import _ "unsafe"
 
 type CallHierarchyDeclaration = ls.CallHierarchyDeclaration
@@ -91,7 +91,7 @@ const ModuleReferenceKindImplicit = ls.ModuleReferenceKindImplicit
 const ModuleReferenceKindImport = ls.ModuleReferenceKindImport
 const ModuleReferenceKindReference = ls.ModuleReferenceKindReference
 //go:linkname NewLanguageService github.com/microsoft/TypeScript/tsc/internal/ls.NewLanguageService
-func NewLanguageService(projectPath tspath.Path, program *compiler.Program, host ls.Host, activeFile string) *ls.LanguageService
+func NewLanguageService(projectID autoimport.ProjectID, program *compiler.Program, host ls.Host, activeFile string) *ls.LanguageService
 //go:linkname ObjectLiteralPropertySortText github.com/microsoft/TypeScript/tsc/internal/ls.ObjectLiteralPropertySortText
 func ObjectLiteralPropertySortText(presetSortText ls.SortText, symbolDisplayName string) ls.SortText
 type PossibleTypeArgumentInfo = ls.PossibleTypeArgumentInfo
@@ -127,3 +127,4 @@ const SourceThisProperty = ls.SourceThisProperty
 const SourceTypeOnlyAlias = ls.SourceTypeOnlyAlias
 type SymbolAndEntries = ls.SymbolAndEntries
 type SymbolAndEntriesData = ls.SymbolAndEntriesData
+type WorkspaceFolder = ls.WorkspaceFolder

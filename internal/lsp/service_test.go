@@ -800,8 +800,8 @@ type cancelingDiagnosticFS struct {
 	cancel context.CancelFunc
 }
 
-func (fs *cancelingDiagnosticFS) ReadFile(path string) (string, bool) {
-	if lintProgramLexicalPathID(path, fs.FS) == lintProgramLexicalPathID(fs.path, fs.FS) {
+func (fs *cancelingDiagnosticFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if lintProgramLexicalPathID(path.AsString(), fs.FS) == lintProgramLexicalPathID(fs.path, fs.FS) {
 		fs.cancel()
 	}
 	return fs.FS.ReadFile(path)
@@ -1738,7 +1738,7 @@ func TestDocumentURIFromPath_WindowsDriveRoundTrip(t *testing.T) {
 	if uri != "file:///C:/Users/Test%20User/project/index.ts" {
 		t.Fatalf("documentURIFromPath(%q) = %q", filePath, uri)
 	}
-	if got := uriToPath(uri); got != uri.FileName() {
+	if got := uriToPath(uri); got != uri.FileName().AsString() {
 		t.Fatalf("uriToPath(%q) = %q, want tsgo filename %q", uri, got, uri.FileName())
 	}
 }
@@ -1751,13 +1751,13 @@ func TestUriToPath(t *testing.T) {
 		// Unix
 		{"file:///home/user/project", "/home/user/project"},
 		{"file:///project/src/index.ts", "/project/src/index.ts"},
-		// Windows (uppercase and lowercase drive letters)
-		{"file:///C:/Users/project", "c:/Users/project"},
-		{"file:///D:/src/index.ts", "d:/src/index.ts"},
+		// Windows (uppercase and lowercase drive letters preserve casing, matching tsgo v7.1+)
+		{"file:///C:/Users/project", "C:/Users/project"},
+		{"file:///D:/src/index.ts", "D:/src/index.ts"},
 		{"file:///c:/Users/project", "c:/Users/project"},
 		// Percent-encoded paths (spaces, CJK, VS Code colon encoding)
 		{"file:///path%20with%20spaces/file.ts", "/path with spaces/file.ts"},
-		{"file:///C%3A/Users/project", "c:/Users/project"},
+		{"file:///C%3A/Users/project", "C:/Users/project"},
 		{"file:///project/%E4%B8%AD%E6%96%87/file.ts", "/project/中文/file.ts"},
 		{"file:///Users/John%20Doe/my%20project/src/index.ts", "/Users/John Doe/my project/src/index.ts"},
 		// Edge cases
@@ -2009,7 +2009,7 @@ func TestLSPActiveRulesForFile_RespectsFiles(t *testing.T) {
 			Program: lintprogram.NewFromCompiler(program),
 			File:    file,
 			GetRulesForFile: func(sourceFile *ast.SourceFile) []rule.ConfiguredRule {
-				targetPath := sourceFile.FileName()
+				targetPath := sourceFile.FileName().AsString()
 				return configuredRulesForLSPTest(
 					cfg,
 					target.File{
@@ -2053,23 +2053,25 @@ type exactCaseLSPProgramFS struct {
 	files map[string]string
 }
 
-func (fs *exactCaseLSPProgramFS) UseCaseSensitiveFileNames() bool { return false }
-func (fs *exactCaseLSPProgramFS) FileExists(filePath string) bool {
-	if _, ok := fs.files[tspath.NormalizePath(filePath)]; ok {
+func (fs *exactCaseLSPProgramFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
+}
+func (fs *exactCaseLSPProgramFS) FileExists(filePath tspath.RootedFilePath) bool {
+	if _, ok := fs.files[tspath.NormalizePath(filePath.AsString())]; ok {
 		return true
 	}
 	return fs.FS.FileExists(filePath)
 }
-func (fs *exactCaseLSPProgramFS) ReadFile(filePath string) (string, bool) {
-	if content, ok := fs.files[tspath.NormalizePath(filePath)]; ok {
+func (fs *exactCaseLSPProgramFS) ReadFile(filePath tspath.RootedFilePath) (string, bool) {
+	if content, ok := fs.files[tspath.NormalizePath(filePath.AsString())]; ok {
 		return content, true
 	}
 	return fs.FS.ReadFile(filePath)
 }
-func (fs *exactCaseLSPProgramFS) Realpath(filePath string) string {
-	filePath = tspath.NormalizePath(filePath)
-	if _, ok := fs.files[filePath]; ok {
-		return filePath
+func (fs *exactCaseLSPProgramFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
+	if _, ok := fs.files[normalized]; ok {
+		return tspath.RootedPath(normalized)
 	}
 	return fs.FS.Realpath(filePath)
 }
@@ -2091,7 +2093,7 @@ func TestSourceFileForPath_RejectsCaseFoldedDifferentFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptionsLenient: %v", err)
 	}
-	if source := program.GetSourceFile(lower); source == nil || source.FileName() != upper {
+	if source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(lower)); source == nil || source.FileName().AsString() != upper {
 		t.Fatalf("fixture must exercise case-folded Program lookup, got %v", source)
 	}
 	if source := sourceFileForPath(program, lower, fsys); source != nil {
@@ -2123,8 +2125,9 @@ func TestSourceFileForPath_FindsProgramFileSymlinkFromRealTarget(t *testing.T) {
 	}
 	sourceName := ""
 	for _, sourceFile := range program.GetSourceFiles() {
-		if sourceFile.FileName() == linkedPath || sourceFile.FileName() == realTarget {
-			sourceName = sourceFile.FileName()
+		name := sourceFile.FileName().AsString()
+		if name == linkedPath || name == realTarget {
+			sourceName = name
 			break
 		}
 	}
@@ -2134,7 +2137,7 @@ func TestSourceFileForPath_FindsProgramFileSymlinkFromRealTarget(t *testing.T) {
 	if sourceName == realTarget {
 		t.Skip("compiler canonicalized the file symlink before Program lookup")
 	}
-	if source := sourceFileForPath(program, realTarget, fsys); source == nil || source.FileName() != sourceName {
+	if source := sourceFileForPath(program, realTarget, fsys); source == nil || source.FileName().AsString() != sourceName {
 		t.Fatalf("real target did not bind to Program source %q: %v", sourceName, source)
 	}
 }
@@ -2172,7 +2175,7 @@ func TestAcquireLintProgramUsesDeclaredProjectOrderAndGapFallback(t *testing.T) 
 	s := NewServer(&ServerOptions{
 		Cwd:                dir,
 		FS:                 fsys,
-		DefaultLibraryPath: bundled.LibPath(),
+		DefaultLibraryPath: bundled.LibPath().AsString(),
 	})
 	s.backgroundCtx = ctx
 	s.initializeParams = &lsproto.InitializeParams{}
@@ -2218,7 +2221,7 @@ func TestAcquireLintProgramUsesDeclaredProjectOrderAndGapFallback(t *testing.T) 
 	if !hasTypeInfo {
 		t.Fatal("expected source to have type information")
 	}
-	if got := lspFilesystemPathID(program.Options().ConfigFilePath, fsys); got != lspFilesystemPathID(secondConfig, fsys) {
+	if got := lspFilesystemPathID(program.Options().ConfigFilePath.AsString(), fsys); got != lspFilesystemPathID(secondConfig, fsys) {
 		t.Fatalf("expected first declared containing project %q, got %q", secondConfig, program.Options().ConfigFilePath)
 	}
 
@@ -2235,7 +2238,7 @@ func TestAcquireLintProgramUsesDeclaredProjectOrderAndGapFallback(t *testing.T) 
 	if !directHasTypeInfo {
 		t.Fatal("direct project lost type information")
 	}
-	if got := lspFilesystemPathID(directProgram.Options().ConfigFilePath, fsys); got != lspFilesystemPathID(firstConfig, fsys) {
+	if got := lspFilesystemPathID(directProgram.Options().ConfigFilePath.AsString(), fsys); got != lspFilesystemPathID(firstConfig, fsys) {
 		t.Fatalf("expected direct project %q to outrank importing project %q, got %q", firstConfig, importConfig, directProgram.Options().ConfigFilePath)
 	}
 	if _, err := speculativePipelineResultForTest(
@@ -2273,7 +2276,7 @@ func TestAcquireLintProgramUsesDeclaredProjectOrderAndGapFallback(t *testing.T) 
 	if gapHasTypeInfo {
 		t.Fatal("file outside every declared project must not have type information")
 	}
-	if gapProgram.GetSourceFile(tspath.NormalizePath(gapPath)) == nil {
+	if gapProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(gapPath)) == nil {
 		t.Fatal("gap fallback program must contain the open file")
 	}
 }
@@ -2392,11 +2395,11 @@ type realpathAliasLSPTestFS struct {
 	realRoot  string
 }
 
-func (fs *realpathAliasLSPTestFS) Realpath(filePath string) string {
-	filePath = tspath.NormalizePath(filePath)
+func (fs *realpathAliasLSPTestFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	normalized := tspath.NormalizePath(filePath.AsString())
 	aliasRoot := tspath.NormalizePath(fs.aliasRoot)
-	if relative, within := config.RelativePathWithinConfigRoot(filePath, aliasRoot, true); within {
-		return tspath.ResolvePath(tspath.NormalizePath(fs.realRoot), relative)
+	if relative, within := config.RelativePathWithinConfigRoot(normalized, aliasRoot, true); within {
+		return tspath.RootedPath(tspath.ResolvePath(tspath.NormalizePath(fs.realRoot), relative))
 	}
 	return fs.FS.Realpath(filePath)
 }
@@ -2408,7 +2411,7 @@ func TestRunConfiguredLintForContent_OverlaysLexicalTargetIntoDefaultExcludedRea
 			name = "Windows drive aliases"
 		}
 		t.Run(name, func(t *testing.T) {
-			root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+			root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 			if portableWindows {
 				root = "C:/Repo"
 			}
@@ -2453,7 +2456,7 @@ func TestRunConfiguredLintForContent_OverlaysLexicalTargetIntoDefaultExcludedRea
 
 			editorOverlay := s.currentEditorOverlayFSForTarget(uri, lspConfigTarget(aliasFile, aliasRoot, s.fs))
 			for _, filePath := range []string{aliasFile, realFile} {
-				if got, ok := editorOverlay.ReadFile(filePath); !ok || got != openContent {
+				if got, ok := editorOverlay.ReadFile(tspath.RootedFilePathFromAbsolute(filePath)); !ok || got != openContent {
 					t.Fatalf("editor overlay read %q = %q, %v; want open content", filePath, got, ok)
 				}
 			}
@@ -2848,9 +2851,11 @@ type caseInsensitiveLSPTestFS struct {
 	mockFS
 }
 
-func (f *caseInsensitiveLSPTestFS) UseCaseSensitiveFileNames() bool { return false }
-func (f *caseInsensitiveLSPTestFS) Realpath(filePath string) string {
-	return strings.ToLower(tspath.NormalizePath(filePath))
+func (f *caseInsensitiveLSPTestFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
+}
+func (f *caseInsensitiveLSPTestFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	return tspath.RootedPath(strings.ToLower(tspath.NormalizePath(filePath.AsString())))
 }
 
 func TestLSPActiveRulesForFile_NoTsconfigFiltersTypeAwareNativeRules(t *testing.T) {
@@ -2898,7 +2903,7 @@ func TestRunLint_IgnoredFileShortCircuits(t *testing.T) {
 	s := newTestServer()
 	s.cwd = cwd
 	s.fs = bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	caseSensitive := s.fs.UseCaseSensitiveFileNames()
+	cs := s.fs.CaseSensitivity()
 	cfg := config.RslintConfig{
 		// Global ignores entry: hides everything under lib/.
 		{Ignores: []string{"lib/**"}},
@@ -2944,7 +2949,7 @@ func TestRunLint_IgnoredFileShortCircuits(t *testing.T) {
 			if projectRequests != 1 || len(diags) != 1 || diags[0].RuleName != "no-debugger" {
 				t.Fatalf("non-ignored file requested projects %d times and produced diagnostics: %+v", projectRequests, diags)
 			}
-			if tspath.ToPath(diags[0].FilePath, "", caseSensitive) != tspath.ToPath(filePath, "", caseSensitive) {
+			if utils.PathKey(diags[0].FilePath, "", cs) != utils.PathKey(filePath, "", cs) {
 				t.Fatalf("diagnostic path = %q, want %q", diags[0].FilePath, filePath)
 			}
 		})
@@ -3159,7 +3164,7 @@ func TestRunConfiguredLintForContent_VirtualProjectDirectoryAliases(t *testing.T
 		for _, ownerAlias := range []bool{false, true} {
 			for _, documentAlias := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/ownerAlias=%v/documentAlias=%v", selector, ownerAlias, documentAlias), func(t *testing.T) {
-					root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+					root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 					physical := tspath.ResolvePath(root, "real")
 					if err := os.MkdirAll(tspath.ResolvePath(physical, ".git"), 0o755); err != nil {
 						t.Fatal(err)
@@ -3230,7 +3235,7 @@ func TestRunConfiguredLintForContent_VirtualProjectDirectoryAliases(t *testing.T
 func TestEditorOverlayKeepsMovedTargetAndIndependentAliases(t *testing.T) {
 	for _, replacementExists := range []bool{false, true} {
 		t.Run(fmt.Sprintf("replacementExists=%v", replacementExists), func(t *testing.T) {
-			root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+			root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 			first, replacement := tspath.ResolvePath(root, "first"), tspath.ResolvePath(root, "replacement")
 			for _, directory := range []string{first, tspath.ResolvePath(replacement, "virtual/deep")} {
 				if err := os.MkdirAll(directory, 0o755); err != nil {
@@ -3273,24 +3278,28 @@ func TestEditorOverlayKeepsMovedTargetAndIndependentAliases(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, file := range []string{path, target.CanonicalPath, tspath.ResolvePath(owner, "virtual/deep/new.ts")} {
-				if text, ok := overlay.ReadFile(file); !ok || text != strings.TrimPrefix(content, utils.BOM) {
+				rootedFile := tspath.RootedFilePathFromAbsolute(file)
+				rootedPath := rootedFile.AsPath()
+				rootedDir := rootedFile.Directory()
+				if text, ok := overlay.ReadFile(rootedFile); !ok || text != strings.TrimPrefix(content, utils.BOM) {
 					t.Fatalf("selected alias read %q = %q, %v", file, text, ok)
 				}
-				if !overlay.FileExists(file) || overlay.Stat(file) == nil || overlay.Stat(file).Size() != int64(len(strings.TrimPrefix(content, utils.BOM))) || !utils.SourceHasBOM(overlay, file) || overlay.Realpath(file) != target.CanonicalPath {
+				if !overlay.FileExists(rootedFile) || overlay.Stat(rootedPath) == nil || overlay.Stat(rootedPath).Size() != int64(len(strings.TrimPrefix(content, utils.BOM))) || !utils.SourceHasBOM(overlay, file) || overlay.Realpath(rootedPath).AsString() != target.CanonicalPath {
 					t.Fatalf("selected alias metadata changed after retargeting: %q", file)
 				}
-				if !overlay.DirectoryExists(tspath.GetDirectoryPath(file)) || !slices.Contains(overlay.GetAccessibleEntries(tspath.GetDirectoryPath(file)).Files, "new.ts") {
+				if !overlay.DirectoryExists(rootedDir) || !slices.Contains(overlay.GetAccessibleEntries(rootedDir).Files, "new.ts") {
 					t.Fatalf("selected buffer disappeared from alias directory: %q", file)
 				}
 			}
 			dependencyPath := tspath.ResolvePath(alternate, "virtual/deep/dependency.ts")
-			if text, ok := overlay.ReadFile(dependencyPath); !ok || text != strings.TrimPrefix(dependencyContent, utils.BOM) || !overlay.FileExists(dependencyPath) || overlay.Stat(dependencyPath) == nil || !utils.SourceHasBOM(overlay, dependencyPath) || overlay.Realpath(dependencyPath) != tspath.ResolvePath(replacement, "virtual/deep/dependency.ts") {
+			rootedDependency := tspath.RootedFilePathFromAbsolute(dependencyPath)
+			if text, ok := overlay.ReadFile(rootedDependency); !ok || text != strings.TrimPrefix(dependencyContent, utils.BOM) || !overlay.FileExists(rootedDependency) || overlay.Stat(rootedDependency.AsPath()) == nil || !utils.SourceHasBOM(overlay, dependencyPath) || overlay.Realpath(rootedDependency.AsPath()).AsString() != tspath.ResolvePath(replacement, "virtual/deep/dependency.ts") {
 				t.Fatalf("independent dependency alias lost its own ancestry: %q, %v", text, ok)
 			}
-			if text, ok := overlay.ReadFile(tspath.ResolvePath(moved, "virtual/deep/other.ts")); !ok || text != "other disk" {
+			if text, ok := overlay.ReadFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(moved, "virtual/deep/other.ts"))); !ok || text != "other disk" {
 				t.Fatalf("other disk file was redirected to the selected target's old root: %q, %v", text, ok)
 			}
-			entries := overlay.GetAccessibleEntries(moved)
+			entries := overlay.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(moved))
 			if slices.Contains(entries.Files, "first-only.ts") || !slices.Contains(entries.Files, "replacement-only.ts") || !slices.Contains(entries.Directories, "virtual") {
 				t.Fatalf("directory projection mixed disk roots or lost the frozen buffer: %+v", entries)
 			}
@@ -3303,7 +3312,9 @@ type sharedEditorEntriesFS struct {
 	entries vfs.Entries
 }
 
-func (fs *sharedEditorEntriesFS) GetAccessibleEntries(string) vfs.Entries { return fs.entries }
+func (fs *sharedEditorEntriesFS) GetAccessibleEntries(tspath.RootedDirectoryPath) vfs.Entries {
+	return fs.entries
+}
 
 func TestEditorOverlayAliasEntriesDoNotMutateSharedBacking(t *testing.T) {
 	files, directories := make([]string, 16), make([]string, 16)

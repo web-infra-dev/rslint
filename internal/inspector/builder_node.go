@@ -26,7 +26,7 @@ func (b *Builder) BuildShallowNodeInfo(node *ast.Node) *NodeInfo {
 	nodeFile := ast.GetSourceFileOfNode(node)
 	if nodeFile != nil && nodeFile != b.sourceFile {
 		// External file - set FileName for fetching from that file
-		info.FileName = nodeFile.FileName()
+		info.FileName = nodeFile.FileName().AsString()
 	}
 	// Get text for identifiers and literals
 	if text := GetNodeText(node); text != "" {
@@ -79,12 +79,12 @@ func (b *Builder) buildLocals(node *ast.Node, info *NodeInfo) {
 		locals = node.Locals()
 	}()
 
-	if len(locals) == 0 {
+	if locals.Len() == 0 {
 		return
 	}
 
-	info.Locals = make([]*SymbolInfo, 0, len(locals))
-	for _, symbol := range locals {
+	info.Locals = make([]*SymbolInfo, 0, locals.Len())
+	for _, symbol := range locals.All() {
 		if symbolInfo := b.BuildSymbolInfo(symbol); symbolInfo != nil {
 			info.Locals = append(info.Locals, symbolInfo)
 		}

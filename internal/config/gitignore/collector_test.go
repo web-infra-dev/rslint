@@ -410,34 +410,42 @@ type readerTestFS struct {
 	beforeMarker  func(string)
 }
 
-func (fsys *readerTestFS) UseCaseSensitiveFileNames() bool { return fsys.caseSensitive }
-func (fsys *readerTestFS) DirectoryExists(path string) bool {
-	if fsys.beforeMarker != nil {
-		fsys.beforeMarker(path)
+func (fsys *readerTestFS) CaseSensitivity() tspath.CaseSensitivity {
+	if fsys.caseSensitive {
+		return tspath.CaseSensitive
 	}
-	fsys.mu.Lock()
-	defer fsys.mu.Unlock()
-	fsys.markerCalls[path]++
-	return fsys.directories[path]
+	return tspath.CaseInsensitive
 }
-func (fsys *readerTestFS) FileExists(path string) bool {
+func (fsys *readerTestFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	p := path.AsString()
 	if fsys.beforeMarker != nil {
-		fsys.beforeMarker(path)
+		fsys.beforeMarker(p)
 	}
 	fsys.mu.Lock()
 	defer fsys.mu.Unlock()
-	fsys.markerCalls[path]++
-	_, ok := fsys.files[path]
+	fsys.markerCalls[p]++
+	return fsys.directories[p]
+}
+func (fsys *readerTestFS) FileExists(path tspath.RootedFilePath) bool {
+	p := path.AsString()
+	if fsys.beforeMarker != nil {
+		fsys.beforeMarker(p)
+	}
+	fsys.mu.Lock()
+	defer fsys.mu.Unlock()
+	fsys.markerCalls[p]++
+	_, ok := fsys.files[p]
 	return ok
 }
-func (fsys *readerTestFS) ReadFile(path string) (string, bool) {
+func (fsys *readerTestFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	p := path.AsString()
 	if fsys.beforeRead != nil {
-		fsys.beforeRead(path)
+		fsys.beforeRead(p)
 	}
 	fsys.mu.Lock()
 	defer fsys.mu.Unlock()
-	fsys.readCalls[path]++
-	content, ok := fsys.files[path]
+	fsys.readCalls[p]++
+	content, ok := fsys.files[p]
 	return content, ok
 }
 

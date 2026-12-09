@@ -8,10 +8,10 @@ import (
 // fsImport returns the module and the imported name. A namespace import has
 // no imported name, and a default import has the name "default".
 func fsImport(symbol *ast.Symbol) (module, imported string) {
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return "", ""
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	switch declaration.Kind {
 	case ast.KindImportClause:
 		imported = "default"

@@ -40,14 +40,15 @@ type globWalkRecorder struct {
 	roots        []string
 }
 
-func (f *globWalkRecorder) WalkDir(root string, fn vfs.WalkDirFunc) error {
-	f.roots = append(f.roots, root)
-	return f.FS.WalkDir(root, func(path string, entry vfs.DirEntry, err error) error {
-		if err == nil && !entry.IsDir() {
-			f.filesVisited++
-		}
-		return fn(path, entry, err)
-	})
+func (f *globWalkRecorder) Stat(path tspath.RootedPath) vfs.FileInfo {
+	f.roots = append(f.roots, path.AsString())
+	return f.FS.Stat(path)
+}
+
+func (f *globWalkRecorder) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	entries := f.FS.GetAccessibleEntries(path)
+	f.filesVisited += len(entries.Files)
+	return entries
 }
 
 func TestExpandGlobPrunesShallowDirectories(t *testing.T) {
@@ -74,7 +75,7 @@ func TestSelectInputsPreservesLiteralAndScanRoles(t *testing.T) {
 		"project/src/b.ts":      &fstest.MapFile{},
 		"project/src/[ab].ts":   &fstest.MapFile{},
 		"project/other/deep.ts": &fstest.MapFile{},
-	}, true)
+	}, tspath.CaseSensitive)
 	for _, inputs := range [][]string{
 		{"src/@(a|b).ts", "src/*.ts", "src/./*.ts", "src/[ab].ts", "other", "missing*.ts"},
 		{"src/[ab].ts", "src/*.ts", "other", "src/@(a|b).ts", "missing*.ts"},
@@ -99,7 +100,7 @@ func TestSelectInputsDecodedPatterns(t *testing.T) {
 		"project/src/[ab].ts":         &fstest.MapFile{},
 		"project/src/[dir]/a.ts":      &fstest.MapFile{},
 		"project/src/[dir]/deep/b.ts": &fstest.MapFile{},
-	}, true)
+	}, tspath.CaseSensitive)
 	for _, test := range []struct {
 		pattern string
 		root    string
@@ -250,7 +251,7 @@ func TestExpandGlobsPreservesNegationContext(t *testing.T) {
 		"project/src/(b)/a.ts":      &fstest.MapFile{},
 		"project/src/b/a.ts":        &fstest.MapFile{},
 		"project/src/selected/a.ts": &fstest.MapFile{},
-	}, true)
+	}, tspath.CaseSensitive)
 	bang := []string{"/project/src/!important.ts"}
 	negated := []string{"/project/src/(b)/a.ts", "/project/src/b/a.ts", "/project/src/selected/a.ts", "/project/src/unrelated.js"}
 	for _, test := range []struct {
@@ -372,7 +373,7 @@ func setupDiscoveryTxtarFixture(t *testing.T, name string) (string, map[string]s
 	if err != nil {
 		t.Fatal(err)
 	}
-	configDir := osvfs.FS().Realpath(tspath.NormalizePath(archive.Materialize(t, name)))
+	configDir := osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(tspath.NormalizePath(archive.Materialize(t, name)))).AsString()
 	paths := make(map[string]string, len(names))
 	for _, relativeName := range names {
 		paths[relativeName] = tspath.ResolvePath(configDir, relativeName)

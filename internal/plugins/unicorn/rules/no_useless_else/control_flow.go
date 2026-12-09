@@ -116,7 +116,7 @@ func (a *exitAnalysis) safeRead(node *ast.Node) bool {
 		}
 		return false
 	}
-	decl := symbol.ValueDeclaration
+	decl := symbol.ValueDeclaration()
 	if decl == nil {
 		return false
 	}

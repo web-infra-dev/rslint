@@ -21,7 +21,7 @@ var NoExtraneousImportRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		p := ctx.Program()
-		fileName := ctx.SourceFile.FileName()
+		fileName := ctx.SourceFile.FileName().AsString()
 		if p == nil || fileName == "<input>" {
 			return nil
 		}

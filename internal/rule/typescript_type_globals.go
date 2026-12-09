@@ -273,7 +273,7 @@ func DefaultLibraryTypeGlobalsFor(p *program.Program, chk *checker.Checker) Defa
 			}
 			isExternal := ast.IsExternalModule(sf)
 			collectDefaultLibTypeNames(sf.Statements.Nodes, names, isExternal)
-			if sf.IsDeclarationFile && isExternal && len(sf.GlobalExports) > 0 {
+			if sf.IsDeclarationFile && isExternal && sf.GlobalExports.Len() > 0 {
 				umdFiles = append(umdFiles, sf)
 			}
 		}
@@ -285,7 +285,7 @@ func DefaultLibraryTypeGlobalsFor(p *program.Program, chk *checker.Checker) Defa
 				defer done()
 			}
 			for _, sf := range umdFiles {
-				for name, sym := range sf.GlobalExports {
+				for name, sym := range sf.GlobalExports.All() {
 					if umdGlobalSuppliesType(p, umdChecker, name, sym) {
 						names[name] = struct{}{}
 					}
@@ -397,13 +397,13 @@ func symbolSuppliesTargetType(p *program.Program, globalName string, target *ast
 		}
 		return false
 	}
-	if len(target.Declarations) == 0 && (target.ExportSymbol == nil || len(target.ExportSymbol.Declarations) == 0) {
+	if len(target.Declarations()) == 0 && (target.ExportSymbol() == nil || len(target.ExportSymbol().Declarations()) == 0) {
 		return true
 	}
-	if hasTargetTypeDecl(target.Declarations) {
+	if hasTargetTypeDecl(target.Declarations()) {
 		return true
 	}
-	return target.ExportSymbol != nil && target.ExportSymbol != target && hasTargetTypeDecl(target.ExportSymbol.Declarations)
+	return target.ExportSymbol() != nil && target.ExportSymbol() != target && hasTargetTypeDecl(target.ExportSymbol().Declarations())
 }
 
 func declSuppliesTypeOrNamespace(decl *ast.Node) bool {
@@ -436,7 +436,7 @@ func resolveUMDTarget(p *program.Program, chk *checker.Checker, globalName strin
 	if symbolSuppliesTargetType(p, globalName, sym) {
 		return sym
 	}
-	if sym.Flags&ast.SymbolFlagsAlias == 0 {
+	if sym.Flags()&ast.SymbolFlagsAlias == 0 {
 		return sym
 	}
 	if seen == nil {
@@ -459,9 +459,9 @@ func resolveUMDTarget(p *program.Program, chk *checker.Checker, globalName strin
 			}
 		}
 	}
-	visitDecls(sym.Declarations)
-	if found == nil && sym.ExportSymbol != nil && sym.ExportSymbol != sym {
-		visitDecls(sym.ExportSymbol.Declarations)
+	visitDecls(sym.Declarations())
+	if found == nil && sym.ExportSymbol() != nil && sym.ExportSymbol() != sym {
+		visitDecls(sym.ExportSymbol().Declarations())
 	}
 	if found != nil {
 		return found
@@ -477,7 +477,7 @@ func resolveUMDAliasDecl(p *program.Program, chk *checker.Checker, globalName st
 		if modSym == nil || chk.IsUnknownSymbol(modSym) {
 			return nil
 		}
-		if exportEq := modSym.Exports[ast.InternalSymbolNameExportEquals]; exportEq != nil {
+		if exportEq := modSym.Exports().Get(ast.InternalSymbolNameExportEquals); exportEq != nil {
 			return resolveUMDTarget(p, chk, globalName, exportEq, seen)
 		}
 		return modSym
@@ -493,7 +493,7 @@ func resolveUMDAliasDecl(p *program.Program, chk *checker.Checker, globalName st
 		if member := chk.TryGetMemberInModuleExports(memberName, modSym); member != nil {
 			return resolveUMDTarget(p, chk, globalName, member, seen)
 		}
-		if exportEq := modSym.Exports[ast.InternalSymbolNameExportEquals]; exportEq != nil {
+		if exportEq := modSym.Exports().Get(ast.InternalSymbolNameExportEquals); exportEq != nil {
 			if memberName == ast.InternalSymbolNameDefault {
 				return resolveUMDTarget(p, chk, globalName, exportEq, seen)
 			}

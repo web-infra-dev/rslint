@@ -350,7 +350,7 @@ func (graph *moduleGraph) populateNode(sourceGraph program.ModuleGraph, nodeIdx 
 // be absolute and nonempty. IsExternalPath only consults the specifier for an
 // empty path, so every reference resolving to this file has the same answer.
 func fileIsExcluded(settings *import_utils.ModuleSettings, opts ruleOptions, file *ast.SourceFile) bool {
-	fileName := file.FileName()
+	fileName := file.FileName().AsString()
 	if settings.IsIgnoredPath(fileName) {
 		return true
 	}

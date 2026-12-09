@@ -123,7 +123,7 @@ func TestRunCLIQuotedGlobs(t *testing.T) {
 }
 
 func TestDiscoverCLIExplicitConfigProjectsMixedTargetsOnly(t *testing.T) {
-	root := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 	t.Chdir(root)
 	selectedDir := filepath.Join(root, "selected")
 	unrelatedDir := tspath.NormalizePath(filepath.Join(root, "unrelated"))
@@ -224,7 +224,7 @@ func TestDiscoverCLIExplicitConfigProjectsMixedTargetsOnly(t *testing.T) {
 				}
 			} else {
 				for _, accessed := range spy.accessedDirs {
-					if accessed == unrelatedDir || tspath.StartsWithDirectory(accessed, unrelatedDir, true) {
+					if accessed == unrelatedDir || tspath.StartsWithDirectory(accessed, unrelatedDir, tspath.CaseSensitive) {
 						t.Fatalf("explicit CLI projection entered unrelated directory %q", accessed)
 					}
 				}
@@ -1176,7 +1176,7 @@ func TestWriteConfigDiscoveryFailures(t *testing.T) {
 }
 
 func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testing.T) {
-	dir := tspath.NormalizePath(osvfs.FS().Realpath(t.TempDir()))
+	dir := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 	pluginDir := filepath.Join(dir, "plugin")
 	nativeDir := filepath.Join(dir, "native")
 	for _, sub := range []string{pluginDir, nativeDir} {

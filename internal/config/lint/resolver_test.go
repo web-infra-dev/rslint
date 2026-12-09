@@ -161,9 +161,11 @@ type caseInsensitiveResolverFS struct {
 	vfs.FS
 }
 
-func (fs *caseInsensitiveResolverFS) UseCaseSensitiveFileNames() bool { return false }
-func (fs *caseInsensitiveResolverFS) Realpath(filePath string) string {
-	return strings.ToLower(tspath.NormalizePath(filePath))
+func (fs *caseInsensitiveResolverFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
+}
+func (fs *caseInsensitiveResolverFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	return tspath.RootedPathFromAbsolute(strings.ToLower(tspath.NormalizePath(filePath.AsString())))
 }
 
 func TestResolverSourceMappingsUseCanonicalFilesystemIdentity(t *testing.T) {
@@ -244,10 +246,11 @@ type ownerAliasResolverFS struct {
 	root string
 }
 
-func (fs *ownerAliasResolverFS) Realpath(path string) string {
+func (fs *ownerAliasResolverFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	p := path.AsString()
 	alias := fs.root + "/symlink"
-	if path == alias || strings.HasPrefix(path, alias+"/") {
-		return fs.root + "/real" + strings.TrimPrefix(path, alias)
+	if p == alias || strings.HasPrefix(p, alias+"/") {
+		return tspath.RootedPathFromAbsolute(fs.root + "/real" + strings.TrimPrefix(p, alias))
 	}
 	return path
 }
@@ -483,9 +486,13 @@ type projectPolicyResolverFS struct {
 	realpath func(string) string
 }
 
-func (fs *projectPolicyResolverFS) Realpath(path string) string {
+func (fs *projectPolicyResolverFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	if fs.realpath != nil {
-		return fs.realpath(path)
+		resolved := fs.realpath(path.AsString())
+		if resolved == "" {
+			return ""
+		}
+		return tspath.RootedPathFromAbsolute(resolved)
 	}
 	return path
 }

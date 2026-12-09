@@ -138,7 +138,7 @@ func (c *domNodeTypeClassifier) recoverClosureFunction(tag, declaration *ast.Nod
 		name = raw[end:]
 	}
 	text := "/** @param {" + normalized + "}" + name + " */ function annotated(value) {}"
-	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/annotation.js", Path: "/annotation.js"}, text, core.ScriptKindJS)
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/annotation.js", PathKey: "/annotation.js"}, text, core.ScriptKindJS)
 	parsed := file.Statements.Nodes[0].JSDoc(file)[0].AsJSDoc().Tags.Nodes[0]
 	expression = parsed.TypeExpression()
 	if expression == nil {

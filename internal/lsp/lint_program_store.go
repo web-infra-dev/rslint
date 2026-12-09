@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
+	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
@@ -30,21 +31,21 @@ type lintProgramStore struct {
 	observedRootConfigs map[string]struct{}
 }
 
-type lintProgramKey = tspath.Path
+type lintProgramKey = tspath.PathKey
 
 type lintProgramState struct {
 	program    *compiler.Program
 	tracker    *lintTrackingFS
 	sources    *utils.ProgramSourceLookup
 	overlayFS  *frozenLintTargetOverlayFS
-	dirtyFiles map[tspath.Path]struct{}
+	dirtyFiles map[tspath.PathKey]struct{}
 	// A detached typed request keeps the compiler host's filesystem immutable
 	// until its finalizer returns to the dispatch loop.
 	borrowers int
 	// Failed lookups close the gap between a file appearing and the client's
 	// corresponding watcher notification.
-	failedLookups            map[tspath.Path]struct{}
-	selectedSourceIdentities map[tspath.Path]tspath.Path
+	failedLookups            map[tspath.PathKey]struct{}
+	selectedSourceIdentities map[tspath.PathKey]tspath.PathKey
 	metadata                 *lintProjectMetadata
 }
 
@@ -285,8 +286,14 @@ func (r *lintProgramRequest) load(
 		if oldSourceFile == nil {
 			return r.rebuild(configFileName, state.metadata)
 		}
-		updated, newSourceFile, graphReused :=
-			program.UpdateProgram(dirtyPath, program.Host(), nil)
+		updated, newSourceFile, graphReused, err :=
+			program.UpdateProgram(r.ctx, dirtyPath, program.Host(), nil, nil)
+		if err != nil {
+			if r.ctx.Err() != nil {
+				return nil, nil, err
+			}
+			return r.rebuild(configFileName, state.metadata)
+		}
 		if updated == nil {
 			return r.rebuild(configFileName, state.metadata)
 		}
@@ -399,9 +406,9 @@ func (r *lintProgramRequest) rebuild(
 			tracker:                  tracker,
 			sources:                  utils.NewProgramSourceLookup(program, r.overlayFS),
 			overlayFS:                r.overlayFS,
-			dirtyFiles:               make(map[tspath.Path]struct{}),
-			failedLookups:            make(map[tspath.Path]struct{}),
-			selectedSourceIdentities: make(map[tspath.Path]tspath.Path),
+			dirtyFiles:               make(map[tspath.PathKey]struct{}),
+			failedLookups:            make(map[tspath.PathKey]struct{}),
+			selectedSourceIdentities: make(map[tspath.PathKey]tspath.PathKey),
 			metadata:                 metadata,
 		}
 		sourceFile := state.sources.SourceFileForTarget(
@@ -477,7 +484,7 @@ func (r *lintProgramRequest) cover(state *lintProgramState) (added bool, safe bo
 func (r *lintProgramRequest) coverWithContext(ctx context.Context, state *lintProgramState) (added bool, safe bool) {
 	lookups := state.tracker.drain()
 	state.recordFailedLookups(lookups, r.store.server.fs)
-	return r.store.ensureCoverage(ctx, lookups.seenFiles, state.program.GetCurrentDirectory())
+	return r.store.ensureCoverage(ctx, lookups.seenFiles, state.program.GetCurrentDirectory().AsString())
 }
 
 // finalizeCtx detaches delayed finalization from a completed per-request
@@ -617,12 +624,18 @@ func (s *lintProgramStore) DidSave(uri lsproto.DocumentUri, open bool) {
 func (s *lintProgramStore) DidClose(uri lsproto.DocumentUri) []lsproto.DocumentUri {
 	delete(s.documentPrograms, uri)
 	defer s.prune()
-	content, ok := s.server.fs.ReadFile(uriToPath(uri))
+	filePath := uriToPath(uri)
+	rooted, ok := lspTryRootedFilePath(filePath)
 	if !ok {
 		s.Invalidate()
 		return nil
 	}
-	return s.markContent(uriToPath(uri), content, false)
+	content, ok := s.server.fs.ReadFile(rooted)
+	if !ok {
+		s.Invalidate()
+		return nil
+	}
+	return s.markContent(filePath, content, false)
 }
 
 // DidChangeWatchedFiles returns whether diagnostics need to be refreshed. A
@@ -675,6 +688,24 @@ func (s *lintProgramStore) Invalidate() bool {
 	return hadState
 }
 
+func commandLinePossiblyMatchesFileName(
+	commandLine *tsoptions.ParsedCommandLine,
+	fileName string,
+) bool {
+	if commandLine == nil {
+		return false
+	}
+	if rooted, ok := lspTryRootedFilePath(fileName); ok && commandLine.PossiblyMatchesFileName(rooted) {
+		return true
+	}
+	if normalized := utils.NormalizeAbsoluteDrive(fileName); normalized != fileName {
+		if rooted, ok := lspTryRootedFilePath(normalized); ok && commandLine.PossiblyMatchesFileName(rooted) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *lintProgramStore) markContent(
 	fileName string,
 	content string,
@@ -686,15 +717,14 @@ func (s *lintProgramStore) markContent(
 	}
 	if invalidatePossibleNewSource {
 		for configFileName, metadata := range s.projectMetadata {
-			if metadata != nil && metadata.commandLine != nil &&
-				metadata.commandLine.PossiblyMatchesFileName(fileName) {
+			if metadata != nil && commandLinePossiblyMatchesFileName(metadata.commandLine, fileName) {
 				delete(s.projectMetadata, configFileName)
 			}
 		}
 	}
 	lexicalID := lintProgramLexicalPathID(fileName, s.server.fs)
-	var physicalID tspath.Path
-	physicalPathID := func() tspath.Path {
+	var physicalID tspath.PathKey
+	physicalPathID := func() tspath.PathKey {
 		if physicalID == "" {
 			// An unsaved dependency can live beneath a directory alias even
 			// when its missing suffix cannot be resolved by disk Realpath.
@@ -738,7 +768,7 @@ func (s *lintProgramStore) markContent(
 			continue
 		}
 		if invalidatePossibleNewSource &&
-			(state.program.CommandLine().PossiblyMatchesFileName(fileName) ||
+			(commandLinePossiblyMatchesFileName(state.program.CommandLine(), fileName) ||
 				state.failedLookupMatches(fileName, s.server.fs)) {
 			delete(s.programs, configFileName)
 			changed[configFileName] = struct{}{}
@@ -768,10 +798,13 @@ func (s *lintProgramStore) sourceFileForOpen(
 		return sourceFile
 	}
 	if s.server.fs != nil {
-		if realPath := s.server.fs.Realpath(fileName); realPath != "" &&
-			tspath.NormalizePath(realPath) != fileName {
-			realPath = tspath.NormalizePath(realPath)
-			return state.sources.SourceFileForCandidate(realPath, realPath)
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(fileName); ok {
+			if realPath := s.server.fs.Realpath(rooted); realPath != "" {
+				realPathStr := tspath.NormalizePath(realPath.AsString())
+				if realPathStr != fileName {
+					return state.sources.SourceFileForCandidate(realPathStr, realPathStr)
+				}
+			}
 		}
 	}
 	return nil
@@ -786,11 +819,11 @@ func (s *lintProgramStore) markStateSourceContent(
 		return false
 	}
 	if sourceFile.Text() == content {
-		_, wasDirty := state.dirtyFiles[sourceFile.Path()]
-		delete(state.dirtyFiles, sourceFile.Path())
+		_, wasDirty := state.dirtyFiles[sourceFile.PathKey()]
+		delete(state.dirtyFiles, sourceFile.PathKey())
 		return wasDirty
 	} else {
-		state.dirtyFiles[sourceFile.Path()] = struct{}{}
+		state.dirtyFiles[sourceFile.PathKey()] = struct{}{}
 		return true
 	}
 }
@@ -799,58 +832,56 @@ func (s *lintProgramState) recordFailedLookups(
 	lookups lintProgramLookups,
 	fs vfs.FS,
 ) {
-	caseSensitive := true
-	if fs != nil {
-		caseSensitive = fs.UseCaseSensitiveFileNames()
-	}
-	currentDirectory := s.program.GetCurrentDirectory()
+	cs := utils.VFSCaseSensitivity(fs)
+	currentDirectory := s.program.GetCurrentDirectory().AsString()
 	for _, fileName := range lookups.failedLookups {
 		if fileName != "" {
-			s.failedLookups[tspath.ToPath(
+			s.failedLookups[utils.PathKey(
 				fileName,
 				currentDirectory,
-				caseSensitive,
+				cs,
 			)] = struct{}{}
 		}
 	}
 }
 
 func (s *lintProgramState) failedLookupMatches(fileName string, fs vfs.FS) bool {
-	caseSensitive := true
-	if fs != nil {
-		caseSensitive = fs.UseCaseSensitiveFileNames()
-	}
-	currentDirectory := s.program.GetCurrentDirectory()
-	if s.failedLookupPathMatches(tspath.ToPath(
+	cs := utils.VFSCaseSensitivity(fs)
+	currentDirectory := s.program.GetCurrentDirectory().AsString()
+	if s.failedLookupPathMatches(utils.PathKey(
 		fileName,
 		currentDirectory,
-		caseSensitive,
+		cs,
 	)) {
 		return true
 	}
 	if fs == nil {
 		return false
 	}
-	realPath := fs.Realpath(fileName)
+	rooted, ok := tspath.TryRootedPathFromAbsolute(fileName)
+	if !ok {
+		return false
+	}
+	realPath := fs.Realpath(rooted)
 	if realPath == "" {
 		return false
 	}
-	return s.failedLookupPathMatches(tspath.ToPath(
-		realPath,
+	return s.failedLookupPathMatches(utils.PathKey(
+		realPath.AsString(),
 		currentDirectory,
-		caseSensitive,
+		cs,
 	))
 }
 
-func (s *lintProgramState) failedLookupPathMatches(path tspath.Path) bool {
+func (s *lintProgramState) failedLookupPathMatches(path tspath.PathKey) bool {
 	if _, ok := s.failedLookups[path]; ok {
 		return true
 	}
-	for directory := path.GetDirectoryPath(); directory != ""; {
+	for directory := path.Parent(); directory != ""; {
 		if _, ok := s.failedLookups[directory]; ok {
 			return true
 		}
-		parent := directory.GetDirectoryPath()
+		parent := directory.Parent()
 		if parent == directory {
 			break
 		}
@@ -867,22 +898,14 @@ func (s *lintProgramState) rememberSelectedTarget(
 	if canonicalPath == "" {
 		canonicalPath = target.Path
 	}
-	caseSensitive := true
-	if fs != nil {
-		caseSensitive = fs.UseCaseSensitiveFileNames()
-	}
 	s.selectedSourceIdentities[lintProgramLexicalPathID(target.Path, fs)] =
-		tspath.Path(lspLexicalPathID(canonicalPath, caseSensitive))
+		utils.PathKey(canonicalPath, "", utils.VFSCaseSensitivity(fs))
 }
 
-func lintProgramLexicalPathID(fileName string, fs vfs.FS) tspath.Path {
-	caseSensitive := true
-	if fs != nil {
-		caseSensitive = fs.UseCaseSensitiveFileNames()
-	}
-	return tspath.Path(lspLexicalPathID(fileName, caseSensitive))
+func lintProgramLexicalPathID(fileName string, fs vfs.FS) tspath.PathKey {
+	return utils.PathKey(fileName, "", utils.VFSCaseSensitivity(fs))
 }
 
-func sortedLintProgramPaths(values map[tspath.Path]struct{}) []tspath.Path {
+func sortedLintProgramPaths(values map[tspath.PathKey]struct{}) []tspath.PathKey {
 	return slices.Sorted(maps.Keys(values))
 }

@@ -784,7 +784,7 @@ func hasExportedDeclaration(sym *ast.Symbol) bool {
 	if sym == nil {
 		return false
 	}
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if decl == nil {
 			continue
 		}
@@ -885,7 +885,7 @@ func hasSameFileRuntimeValueDecl(symbol *ast.Symbol, sf *ast.SourceFile) bool {
 	if symbol == nil {
 		return false
 	}
-	for _, decl := range symbol.Declarations {
+	for _, decl := range symbol.Declarations() {
 		if isSameFileRuntimeValueDecl(decl, sf) {
 			return true
 		}
@@ -1062,7 +1062,7 @@ func (analysis *RstestCallAnalysis) evaluateExpectConfigSymbolOnce(symbol *ast.S
 		out |= expectConfigExpect
 	}
 
-	for _, decl := range symbol.Declarations {
+	for _, decl := range symbol.Declarations() {
 		if decl == nil {
 			continue
 		}
@@ -1432,7 +1432,7 @@ func (analysis *RstestCallAnalysis) isUnconditionallyKilledBeforeRead(symbol *as
 		return false
 	}
 	lhs := ast.SkipParentheses(bin.Left)
-	if lhs == nil || lhs.Kind != ast.KindIdentifier || lhs.AsIdentifier().Text != symbol.Name ||
+	if lhs == nil || lhs.Kind != ast.KindIdentifier || lhs.AsIdentifier().Text != symbol.Name() ||
 		resolveRstestRootSymbol(analysis.ctx, lhs) != symbol {
 		return false
 	}
@@ -1490,14 +1490,14 @@ func (analysis *RstestCallAnalysis) isShallowCopyPropKilled(recvExpr *ast.Node, 
 		return false
 	}
 	sym := resolveRstestRootSymbol(analysis.ctx, recvExpr)
-	if sym == nil || len(sym.Declarations) != 1 {
+	if sym == nil || len(sym.Declarations()) != 1 {
 		return false
 	}
 	if cached, ok := analysis.shallowCopyKilledProps[sym]; ok {
 		return cached[propName]
 	}
 
-	decl := sym.Declarations[0]
+	decl := sym.Declarations()[0]
 	if decl == nil || decl.Kind != ast.KindBindingElement || decl.AsBindingElement().DotDotDotToken == nil || !isConstBindingElement(decl) {
 		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
@@ -1541,7 +1541,7 @@ func (analysis *RstestCallAnalysis) isShallowCopyPropKilled(recvExpr *ast.Node, 
 		return false
 	}
 	obj := ast.SkipParentheses(lhs.Expression())
-	if obj == nil || obj.Kind != ast.KindIdentifier || obj.AsIdentifier().Text != sym.Name ||
+	if obj == nil || obj.Kind != ast.KindIdentifier || obj.AsIdentifier().Text != sym.Name() ||
 		resolveRstestRootSymbol(analysis.ctx, obj) != sym {
 		analysis.cacheShallowCopyKilledProps(sym, nil)
 		return false
@@ -1962,7 +1962,7 @@ func (analysis *RstestCallAnalysis) indexSourceFile() {
 			return false
 		})
 	}
-	visit(analysis.ctx.SourceFile.Node.AsNode())
+	visit(analysis.ctx.SourceFile.AsNode())
 
 	for changed := true; changed; {
 		changed = false

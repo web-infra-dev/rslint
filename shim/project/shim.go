@@ -14,21 +14,30 @@ import "github.com/microsoft/TypeScript/tsc/internal/tspath"
 import "github.com/zeebo/xxh3"
 import _ "unsafe"
 
+type APICreateProgramRequest = project.APICreateProgramRequest
+type APIReconfigureProgramRequest = project.APIReconfigureProgramRequest
 type APISnapshotRequest = project.APISnapshotRequest
 type APIState = project.APIState
 type ATAStateChange = project.ATAStateChange
 type CheckerPoolOptions = project.CheckerPoolOptions
 type Client = project.Client
 type ConfigFileRegistry = project.ConfigFileRegistry
+type ConfiguredProjectID = project.ConfiguredProjectID
+//go:linkname ConfiguredProjectIDFromPathKey github.com/microsoft/TypeScript/tsc/internal/project.ConfiguredProjectIDFromPathKey
+func ConfiguredProjectIDFromPathKey(value tspath.PathKey) project.ConfiguredProjectID
 type ContentMappedParseCache = project.ContentMappedParseCache
 type ContentMappedParseCacheKey = project.ContentMappedParseCacheKey
 type ContentMapperContributions = project.ContentMapperContributions
+//go:linkname ContentMapperExtensionPattern github.com/microsoft/TypeScript/tsc/internal/project.ContentMapperExtensionPattern
+func ContentMapperExtensionPattern(extension string) string
+type ContentMapperSelector = project.ContentMapperSelector
 type CreateProgramResult = project.CreateProgramResult
 var ErrNoProjectForUnknownScriptKind = project.ErrNoProjectForUnknownScriptKind
 type ExtendedConfigCache = project.ExtendedConfigCache
 type ExtendedConfigCacheEntry = project.ExtendedConfigCacheEntry
 type ExtendedConfigParseArgs = project.ExtendedConfigParseArgs
 type FileChange = project.FileChange
+type FileChangeExpander = project.FileChangeExpander
 type FileChangeKind = project.FileChangeKind
 const FileChangeKindChange = project.FileChangeKindChange
 const FileChangeKindClose = project.FileChangeKindClose
@@ -40,37 +49,52 @@ const FileChangeKindWatchDelete = project.FileChangeKindWatchDelete
 type FileChangeSummary = project.FileChangeSummary
 type FileContent = project.FileContent
 type FileHandle = project.FileHandle
+type FileHandleSource = project.FileHandleSource
 type FileSource = project.FileSource
+type Handle = project.Handle
+type ID = project.ID
+type InferredProjectID = project.InferredProjectID
 type Kind = project.Kind
 const KindConfigured = project.KindConfigured
 const KindInferred = project.KindInferred
+const KindSynthetic = project.KindSynthetic
+type LayeredFileSystem = project.LayeredFileSystem
+type ModuleResolverFactory = project.ModuleResolverFactory
+//go:linkname NewCachedFileHandle github.com/microsoft/TypeScript/tsc/internal/project.NewCachedFileHandle
+func NewCachedFileHandle(fileName tspath.RootedFilePath, content string) project.FileHandle
 //go:linkname NewConfiguredProject github.com/microsoft/TypeScript/tsc/internal/project.NewConfiguredProject
-func NewConfiguredProject(configFileName string, configFilePath tspath.Path, builder *project.ProjectCollectionBuilder, logger *logging.LogTree) *project.Project
+func NewConfiguredProject(configFileName tspath.RootedFilePath, configFilePath tspath.PathKey, builder *project.ProjectCollectionBuilder, logger *logging.LogTree) *project.Project
 //go:linkname NewContentMappedParseCache github.com/microsoft/TypeScript/tsc/internal/project.NewContentMappedParseCache
 func NewContentMappedParseCache(options project.RefCountCacheOptions) *project.ContentMappedParseCache
 //go:linkname NewExtendedConfigCache github.com/microsoft/TypeScript/tsc/internal/project.NewExtendedConfigCache
 func NewExtendedConfigCache() *project.ExtendedConfigCache
 //go:linkname NewInferredProject github.com/microsoft/TypeScript/tsc/internal/project.NewInferredProject
-func NewInferredProject(currentDirectory string, compilerOptions *core.CompilerOptions, rootFileNames []string, projectReferences []*core.ProjectReference, contentMappers []*contentmapper.Mapper, builder *project.ProjectCollectionBuilder, logger *logging.LogTree) *project.Project
+func NewInferredProject(projectDirectory tspath.RootedDirectoryPath, compilerOptions *core.CompilerOptions, rootFileNames []tspath.RootedFilePath, projectReferences []*core.ProjectReference, contentMappers []*contentmapper.Mapper, builder *project.ProjectCollectionBuilder, logger *logging.LogTree) *project.Project
 //go:linkname NewParseCache github.com/microsoft/TypeScript/tsc/internal/project.NewParseCache
 func NewParseCache(options project.RefCountCacheOptions) *project.ParseCache
 //go:linkname NewParseCacheKey github.com/microsoft/TypeScript/tsc/internal/project.NewParseCacheKey
 func NewParseCacheKey(options ast.SourceFileParseOptions, hash xxh3.Uint128, scriptKind core.ScriptKind) project.ParseCacheKey
 //go:linkname NewProject github.com/microsoft/TypeScript/tsc/internal/project.NewProject
-func NewProject(configFileName string, kind project.Kind, currentDirectory string, builder *project.ProjectCollectionBuilder, logger *logging.LogTree) *project.Project
+func NewProject(id project.ID, kind project.Kind, projectDirectory tspath.RootedDirectoryPath, builder *project.ProjectCollectionBuilder, logger *logging.LogTree) *project.Project
 //go:linkname NewSession github.com/microsoft/TypeScript/tsc/internal/project.NewSession
 func NewSession(init *project.SessionInit) *project.Session
 //go:linkname NewSnapshotHost github.com/microsoft/TypeScript/tsc/internal/project.NewSnapshotHost
 func NewSnapshotHost(init *project.SessionInit) *project.SnapshotHost
+//go:linkname NewSyntheticProjectID github.com/microsoft/TypeScript/tsc/internal/project.NewSyntheticProjectID
+func NewSyntheticProjectID(id int) project.SyntheticProjectID
 func NewWatchedFiles[T any](name string, watchKind lsproto.WatchKind, hasRelativePatternCapability bool, computeGlobPatterns func(input T) project.PatternsAndIgnored) *project.WatchedFiles[T] {
 	return project.NewWatchedFiles[T](name, watchKind, hasRelativePatternCapability, computeGlobPatterns)
 }
 //go:linkname NewWatchedFilesForPaths github.com/microsoft/TypeScript/tsc/internal/project.NewWatchedFilesForPaths
-func NewWatchedFilesForPaths(name string, watchKind lsproto.WatchKind, hasRelativePatternCapability bool, workspaceDirectory string, currentDirectory string, useCaseSensitiveFileNames bool) *project.WatchedFiles[[]string]
+func NewWatchedFilesForPaths(name string, watchKind lsproto.WatchKind, hasRelativePatternCapability bool, workspaceDirectory tspath.RootedDirectoryPath, caseSensitivity tspath.CaseSensitivity) *project.WatchedFiles[[]tspath.RootedFilePath]
 type Overlay = project.Overlay
 type OwnerCache[K comparable, V, LoadArgs any] = project.OwnerCache[K,V,LoadArgs]
 type ParseCache = project.ParseCache
 type ParseCacheKey = project.ParseCacheKey
+//go:linkname ParseConfiguredProjectID github.com/microsoft/TypeScript/tsc/internal/project.ParseConfiguredProjectID
+func ParseConfiguredProjectID(value tspath.PathKey) (project.ConfiguredProjectID, bool)
+//go:linkname ParseSyntheticProjectID github.com/microsoft/TypeScript/tsc/internal/project.ParseSyntheticProjectID
+func ParseSyntheticProjectID(value string) (project.SyntheticProjectID, bool)
 type PatternsAndIgnored = project.PatternsAndIgnored
 type PendingReload = project.PendingReload
 const PendingReloadFileNames = project.PendingReloadFileNames
@@ -85,6 +109,7 @@ type Project = project.Project
 type ProjectCollection = project.ProjectCollection
 type ProjectCollectionBuilder = project.ProjectCollectionBuilder
 type ProjectTreeRequest = project.ProjectTreeRequest
+type RebasableFileSystem = project.RebasableFileSystem
 type RefCountCache[K comparable, V, AcquireArgs any] = project.RefCountCache[K,V,AcquireArgs]
 type RefCountCacheOptions = project.RefCountCacheOptions
 type ResourceRequest = project.ResourceRequest
@@ -95,6 +120,8 @@ type Snapshot = project.Snapshot
 type SnapshotChange = project.SnapshotChange
 type SnapshotFS = project.SnapshotFS
 type SnapshotHost = project.SnapshotHost
+type SourceFileLease = project.SourceFileLease
+type SyntheticProjectID = project.SyntheticProjectID
 type TestConfigEntry = project.TestConfigEntry
 type TestConfigFileNamesEntry = project.TestConfigFileNamesEntry
 type UpdateReason = project.UpdateReason
@@ -115,6 +142,6 @@ type WatchedFiles[T any] = project.WatchedFiles[T]
 type WatcherID = project.WatcherID
 type Watchers = project.Watchers
 //go:linkname CreateResolutionLookupGlobMapper github.com/microsoft/TypeScript/tsc/internal/project.createResolutionLookupGlobMapper
-func CreateResolutionLookupGlobMapper(workspaceDirectory string, libDirectory string, currentDirectory string, useCaseSensitiveFileNames bool) func(data *collections.SyncSet[tspath.Path]) project.PatternsAndIgnored
+func CreateResolutionLookupGlobMapper(workspaceDirectory tspath.RootedDirectoryPath, libDirectory tspath.RootedDirectoryPath, projectDirectory tspath.RootedDirectoryPath, caseSensitivity tspath.CaseSensitivity) func(data *collections.SyncMap[tspath.PathKey, tspath.RootedFilePath]) project.PatternsAndIgnored
 //go:linkname FileSystemWatcherGlobString github.com/microsoft/TypeScript/tsc/internal/project.fileSystemWatcherGlobString
 func FileSystemWatcherGlobString(w *lsproto.FileSystemWatcher) string

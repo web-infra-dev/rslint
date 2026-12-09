@@ -19,14 +19,14 @@ type readCountingFS struct {
 	reads atomic.Int64
 }
 
-func (f *readCountingFS) ReadFile(p string) (string, bool) {
+func (f *readCountingFS) ReadFile(p tspath.RootedFilePath) (string, bool) {
 	f.reads.Add(1)
 	return f.FS.ReadFile(p)
 }
 
 func metadataProgram(t testing.TB, files map[string]string) *program.Program {
 	t.Helper()
-	fs := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, true), files)
+	fs := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
 	p, err := program.NewFromRoots(program.RootOptions{
 		Host: utils.CreateCompilerHost("/package-metadata", fs), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
 	})
@@ -112,7 +112,7 @@ func TestNearestPackagePolicies(t *testing.T) {
 }
 
 func TestReadTextSharesCacheWithRead(t *testing.T) {
-	base := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, true), map[string]string{
+	base := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
 		"/package-metadata/package.json":            `{"name":"demo","scripts":{"build":"tsc"}}`,
 		"/package-metadata/invalid/package.json":    "{",
 		"/package-metadata/concurrent/package.json": `{"name":"conc","exports":"./index.js"}`,

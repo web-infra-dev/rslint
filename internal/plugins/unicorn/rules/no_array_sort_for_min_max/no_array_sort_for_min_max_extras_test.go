@@ -153,7 +153,7 @@ const last = array.toSorted((a, b) => a - b).at(/* keep */ -1);
 	}
 	options := linter.LintSingleFileOptions{
 		Program: lintprogram.NewFromCompiler(program),
-		File:    sourceFile.FileName(),
+		File:    sourceFile.FileName().AsString(),
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{Name: NoArraySortForMinMaxRule.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
 				return NoArraySortForMinMaxRule.Run(ctx, nil)

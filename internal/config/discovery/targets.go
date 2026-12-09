@@ -7,13 +7,14 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // discoveryTargetTrie bounds a directory walk to branches that can govern an
 // invocation target. A nil trie means the current subtree is unbounded. A
 // leaf still visits that directory so its sources can govern files within it.
 type discoveryTargetTrie struct {
-	children          map[tspath.Path]*discoveryTargetTrie
+	children          map[tspath.PathKey]*discoveryTargetTrie
 	files             []*rslintconfig.PathIdentity
 	hasScannedFiles   bool
 	hasScannedSubtree bool
@@ -41,9 +42,9 @@ func addDiscoveryTarget(
 	}
 	for _, component := range splitDiscoveryPath(relative) {
 		if node.children == nil {
-			node.children = make(map[tspath.Path]*discoveryTargetTrie)
+			node.children = make(map[tspath.PathKey]*discoveryTargetTrie)
 		}
-		identity := tspath.ToPath(component, "", useCaseSensitive)
+		identity := utils.PathKey(component, "", utils.CaseSensitivityFromBool(useCaseSensitive))
 		child := node.children[identity]
 		if child == nil {
 			child = &discoveryTargetTrie{}
@@ -66,8 +67,8 @@ func (coordinator *discoveryCoordinator) normalizedDirectoryRoots() []rslintconf
 	if len(raw) == 0 && len(coordinator.request.Files) == 0 && coordinator.request.ImplicitCWD {
 		raw = rslintconfig.ResolveDirectoryIdentities([]string{coordinator.request.CWD}, coordinator.fs)
 	}
-	useCaseSensitive := coordinator.fs.UseCaseSensitiveFileNames()
-	byIdentity := make(map[tspath.Path]rslintconfig.DirectoryIdentity, len(raw))
+	useCaseSensitive := utils.VFSCaseSensitive(coordinator.fs)
+	byIdentity := make(map[tspath.PathKey]rslintconfig.DirectoryIdentity, len(raw))
 	for _, directory := range raw {
 		directory.LexicalPath = normalizeDiscoveryPath(directory.LexicalPath, coordinator.request.CWD)
 		if directory.CanonicalPath == "" {
@@ -75,7 +76,7 @@ func (coordinator *discoveryCoordinator) normalizedDirectoryRoots() []rslintconf
 		} else {
 			directory.CanonicalPath = normalizeDiscoveryPath(directory.CanonicalPath, coordinator.request.CWD)
 		}
-		identity := tspath.ToPath(directory.LexicalPath, "", useCaseSensitive)
+		identity := utils.PathKey(directory.LexicalPath, "", utils.CaseSensitivityFromBool(useCaseSensitive))
 		if current, exists := byIdentity[identity]; !exists || directory.LexicalPath < current.LexicalPath {
 			byIdentity[identity] = directory
 		}
@@ -90,7 +91,7 @@ func (coordinator *discoveryCoordinator) normalizedDirectoryRoots() []rslintconf
 
 func (coordinator *discoveryCoordinator) recursiveDirectory(path string) bool {
 	return slices.ContainsFunc(coordinator.request.RecursiveDirectories, func(directory rslintconfig.DirectoryIdentity) bool {
-		return discoveryPathsEqual(path, directory.LexicalPath, coordinator.fs.UseCaseSensitiveFileNames())
+		return discoveryPathsEqual(path, directory.LexicalPath, utils.VFSCaseSensitive(coordinator.fs))
 	})
 }
 
@@ -146,7 +147,7 @@ func (coordinator *discoveryCoordinator) targetAncestorTries(
 	files []DiscoveryFile,
 ) map[string]*discoveryTargetTrie {
 	tries := make(map[string]*discoveryTargetTrie, len(roots))
-	useCaseSensitive := coordinator.fs.UseCaseSensitiveFileNames()
+	useCaseSensitive := utils.VFSCaseSensitive(coordinator.fs)
 	for index := range files {
 		file := &files[index]
 		for _, directory := range roots {
@@ -172,7 +173,7 @@ func (trie *discoveryTargetTrie) child(name string, useCaseSensitive bool) *disc
 	if trie == nil || len(trie.children) == 0 {
 		return nil
 	}
-	return trie.children[tspath.ToPath(name, "", useCaseSensitive)]
+	return trie.children[utils.PathKey(name, "", utils.CaseSensitivityFromBool(useCaseSensitive))]
 }
 func splitDiscoveryPath(path string) []string {
 	path = strings.ReplaceAll(tspath.NormalizePath(path), "\\", "/")

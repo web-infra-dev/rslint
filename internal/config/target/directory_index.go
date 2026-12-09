@@ -6,11 +6,12 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 type configDirectoryIndex struct {
 	configKeyByPath          map[string]string
-	caseFoldedConfigKeys     map[tspath.Path][]string
+	caseFoldedConfigKeys     map[tspath.PathKey][]string
 	canonicalConfigKeyByPath map[string]string
 	ambiguousCanonicalPaths  map[string]struct{}
 	normalizedByKey          map[string]string
@@ -25,7 +26,7 @@ func newConfigDirectoryIndexWithPathSpaces(
 ) *configDirectoryIndex {
 	index := &configDirectoryIndex{
 		configKeyByPath:          make(map[string]string, len(configMap)),
-		caseFoldedConfigKeys:     make(map[tspath.Path][]string, len(configMap)),
+		caseFoldedConfigKeys:     make(map[tspath.PathKey][]string, len(configMap)),
 		canonicalConfigKeyByPath: make(map[string]string, len(configMap)),
 		ambiguousCanonicalPaths:  make(map[string]struct{}),
 		normalizedByKey:          make(map[string]string, len(configMap)),
@@ -39,15 +40,15 @@ func newConfigDirectoryIndexWithPathSpaces(
 	sort.Strings(configKeys)
 	for _, configKey := range configKeys {
 		normalized := tspath.NormalizePath(configKey)
-		if len(normalized) > tspath.GetRootLength(normalized) {
-			normalized = tspath.RemoveTrailingDirectorySeparators(normalized)
+		for len(normalized) > tspath.GetRootLength(normalized) && tspath.HasTrailingDirectorySeparator(normalized) {
+			normalized = tspath.RemoveTrailingDirectorySeparator(normalized)
 		}
 		index.normalizedByKey[configKey] = normalized
 		pathID := rslintconfig.ExactPathID(normalized)
 		if _, exists := index.configKeyByPath[pathID]; !exists {
 			index.configKeyByPath[pathID] = configKey
 		}
-		foldedPathID := tspath.ToPath(normalized, "", false)
+		foldedPathID := utils.PathKey(normalized, "", tspath.CaseInsensitive)
 		index.caseFoldedConfigKeys[foldedPathID] = append(index.caseFoldedConfigKeys[foldedPathID], configKey)
 
 		canonical, frozen := pathSpaces.PhysicalDirectory(normalized)
@@ -139,7 +140,7 @@ func (index *configDirectoryIndex) nearestConfigForIdentity(
 			return configKey, true
 		}
 		if canonicalParent != "" {
-			candidates := index.caseFoldedConfigKeys[tspath.ToPath(lexicalDirectory, "", false)]
+			candidates := index.caseFoldedConfigKeys[utils.PathKey(lexicalDirectory, "", tspath.CaseInsensitive)]
 			for _, configKey := range candidates {
 				if rslintconfig.ExactPathID(canonicalParent) ==
 					rslintconfig.ExactPathID(index.canonicalByKey[configKey]) {
@@ -187,11 +188,11 @@ func (index *configDirectoryIndex) configKeyForLexicalDirectory(
 	if fsys == nil {
 		return "", false
 	}
-	candidates := index.caseFoldedConfigKeys[tspath.ToPath(directory, "", false)]
+	candidates := index.caseFoldedConfigKeys[utils.PathKey(directory, "", tspath.CaseInsensitive)]
 	if len(candidates) == 0 {
 		return "", false
 	}
-	canonicalDirectory := fsys.Realpath(directory)
+	canonicalDirectory := utils.VFSRealpath(fsys, directory)
 	if canonicalDirectory == "" {
 		return "", false
 	}

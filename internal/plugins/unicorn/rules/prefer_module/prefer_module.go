@@ -20,7 +20,7 @@ var PreferModuleRule = rule.Rule{
 	Name:   "unicorn/prefer-module",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		filename := ecmascript.StringToLowerCase(ctx.SourceFile.FileName())
+		filename := ecmascript.StringToLowerCase(ctx.SourceFile.FileName().AsString())
 		if strings.HasSuffix(filename, ".cjs") {
 			return nil
 		}

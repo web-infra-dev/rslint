@@ -66,10 +66,10 @@ func directExpressionOrOneUseConst(ctx rule.RuleContext, node *ast.Node, singleR
 		return node
 	}
 	symbol := ctx.Refs.ResolveInFile(node)
-	if symbol == nil || len(symbol.Declarations) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return nil
 	}
-	declaration := symbol.Declarations[0]
+	declaration := symbol.Declarations()[0]
 	if !ast.IsVariableDeclaration(declaration) || !ast.IsIdentifier(declaration.Name()) ||
 		!ast.IsVarConst(declaration) || declaration.Name().Pos() > node.Pos() {
 		return nil

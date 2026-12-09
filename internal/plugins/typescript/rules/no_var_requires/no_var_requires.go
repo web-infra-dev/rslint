@@ -92,7 +92,7 @@ var NoVarRequiresRule = rule.CreateRule(rule.Rule{
 					// file so ambient globals from other files never hide reports.
 					symbol := ctx.Refs.ResolveInFileWithMeaning(callee,
 						ast.SymbolFlagsValue|ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias)
-					if symbol != nil && len(symbol.Declarations) > 0 {
+					if symbol != nil && len(symbol.Declarations()) > 0 {
 						return
 					}
 					ctx.ReportNode(node, rule.RuleMessage{

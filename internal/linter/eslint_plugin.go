@@ -255,7 +255,7 @@ func BuildEslintPluginFileInputs(
 			if filePlan.rules == nil || len(filePlan.rules.plugins) == 0 {
 				continue
 			}
-			filePath := filePlan.file.FileName()
+			filePath := filePlan.file.FileName().AsString()
 			var fileConfig EslintPluginFileConfig
 			if resolveConfig != nil {
 				fileConfig = resolveConfig(filePath)

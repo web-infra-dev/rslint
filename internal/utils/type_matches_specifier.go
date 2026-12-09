@@ -156,7 +156,7 @@ func specifierNameMatchesWithCalleeNames(
 		symbol = alias.Symbol()
 	}
 
-	if symbol != nil && slices.Contains(names, symbol.Name) {
+	if symbol != nil && slices.Contains(names, symbol.Name()) {
 		return true
 	}
 
@@ -206,18 +206,22 @@ func typeDeclaredInFile(
 	program *program.Program,
 ) bool {
 	cwd := program.CurrentDirectory()
-	useCaseSensitiveFileNames := program.FS().UseCaseSensitiveFileNames()
+	caseSensitivity := program.FS().CaseSensitivity()
 	canonical := func(fileName string) string {
-		return tspath.GetCanonicalFileName(fileName, useCaseSensitiveFileNames)
+		return caseSensitivity.Canonicalize(fileName)
 	}
 	if !pathProvided {
 		return Some(declarationFiles, func(f *ast.SourceFile) bool {
-			return strings.HasPrefix(canonical(f.FileName()), canonical(cwd))
+			return strings.HasPrefix(canonical(f.FileName().AsString()), canonical(cwd))
 		})
 	}
-	absPath := canonical(tspath.GetNormalizedAbsolutePath(relativePath, cwd))
+	var rootedCwd tspath.RootedDirectoryPath
+	if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		rootedCwd = tspath.RootedDirectoryPathFromPath(dir)
+	}
+	absPath := canonical(tspath.GetNormalizedAbsolutePath(relativePath, rootedCwd))
 	return Some(declarationFiles, func(f *ast.SourceFile) bool {
-		return canonical(f.FileName()) == absPath
+		return canonical(f.FileName().AsString()) == absPath
 	})
 }
 
@@ -345,7 +349,7 @@ func typeMatchesSpecifier(
 		}
 		var declarations []*ast.Node
 		if symbol != nil {
-			declarations = symbol.Declarations
+			declarations = symbol.Declarations()
 		}
 		declarationFiles := Map(declarations, func(d *ast.Node) *ast.SourceFile {
 			return ast.GetSourceFileOfNode(d)
@@ -386,7 +390,7 @@ func typeMatchesSpecifier(
 func TypeMatchesDeclarationSpecifier(t *checker.Type, specifier TypeOrValueSpecifier, program *program.Program) bool {
 	var declarations []*ast.Node
 	if symbol := checker.Type_symbol(t); symbol != nil {
-		declarations = symbol.Declarations
+		declarations = symbol.Declarations()
 	}
 	files := Map(declarations, ast.GetSourceFileOfNode)
 	isLib := typeDeclaredInLib(files, program)
@@ -412,17 +416,37 @@ func TypeMatchesDeclarationSpecifier(t *checker.Type, specifier TypeOrValueSpeci
 	if specifier.From != TypeOrValueSpecifierFromFile || isPackage {
 		return false
 	}
-	canonical := func(name string) string {
-		return tspath.GetCanonicalFileName(tspath.NormalizePath(name), program.FS().UseCaseSensitiveFileNames())
+	caseSensitivity := program.FS().CaseSensitivity()
+	var rootedCwd tspath.RootedDirectoryPath
+	if dir, ok := tspath.TryRootedPathFromAbsolute(program.CurrentDirectory()); ok {
+		rootedCwd = tspath.RootedDirectoryPathFromPath(dir)
 	}
-	cwd := canonical(program.CurrentDirectory())
-	typeRoots, _ := program.Options().GetEffectiveTypeRoots(program.CurrentDirectory())
-	pathOptions := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: program.FS().UseCaseSensitiveFileNames()}
+	typeRoots, _ := program.Options().GetEffectiveTypeRoots(rootedCwd)
+	fileNames := make([]string, len(files))
+	for i, file := range files {
+		fileNames[i] = file.FileName().AsString()
+	}
+	return declarationFilesMatchFileSpecifier(fileNames, program.CurrentDirectory(), typeRoots, caseSensitivity, specifier)
+}
+
+func declarationFilesMatchFileSpecifier(
+	fileNames []string,
+	currentDirectory string,
+	typeRoots []tspath.RootedDirectoryPath,
+	caseSensitivity tspath.CaseSensitivity,
+	specifier TypeOrValueSpecifier,
+) bool {
+	canonical := func(name string) string {
+		return caseSensitivity.Canonicalize(tspath.NormalizePath(name))
+	}
+	cwd := canonical(currentDirectory)
 	// Picomatch treats whitespace in a configured pattern literally.
 	globOptions := minimatch3.Options{PreserveWhitespace: true}
-	for _, file := range files {
-		name := canonical(file.FileName())
-		if Some(typeRoots, func(root string) bool { return tspath.ContainsPath(canonical(root), name, pathOptions) }) {
+	for _, fileName := range fileNames {
+		name := canonical(fileName)
+		if Some(typeRoots, func(root tspath.RootedDirectoryPath) bool {
+			return tspath.ContainsPath(canonical(root.AsString()), name, caseSensitivity)
+		}) {
 			continue
 		}
 		if !specifier.pathProvided && specifier.Path == "" {
@@ -431,10 +455,10 @@ func TypeMatchesDeclarationSpecifier(t *checker.Type, specifier TypeOrValueSpeci
 			}
 			continue
 		}
-		if !tspath.ContainsPath(cwd, name, pathOptions) {
+		if !tspath.ContainsPath(cwd, name, caseSensitivity) {
 			continue
 		}
-		relative := tspath.GetRelativePathFromDirectory(cwd, name, pathOptions)
+		relative := tspath.GetRelativePathFromDirectory(cwd, name, caseSensitivity)
 		if minimatch3.Match(specifier.Path, name, globOptions) || minimatch3.Match(specifier.Path, "./"+relative, globOptions) {
 			return true
 		}
@@ -504,7 +528,7 @@ func valueMatchesSpecifier(
 	}
 	var declarations []*ast.Node
 	if symbol != nil {
-		declarations = symbol.Declarations
+		declarations = symbol.Declarations()
 	}
 	declarationFiles := Map(declarations, func(d *ast.Node) *ast.SourceFile {
 		return ast.GetSourceFileOfNode(d)

@@ -60,7 +60,7 @@ func baseTypesTarget(t *checker.Type) (*checker.Type, bool) {
 		return nil, false
 	}
 	sym := t.Symbol()
-	if sym == nil || sym.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) == 0 {
+	if sym == nil || sym.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) == 0 {
 		return nil, false
 	}
 	return t, true
@@ -75,20 +75,20 @@ func isMappedObjectType(t *checker.Type) bool {
 
 func hasAliasDeclaration(sym *ast.Symbol) bool {
 	return sym != nil &&
-		sym.Flags&ast.SymbolFlagsAlias != 0 &&
-		slices.ContainsFunc(sym.Declarations, ast.IsAliasSymbolDeclaration)
+		sym.Flags()&ast.SymbolFlagsAlias != 0 &&
+		slices.ContainsFunc(sym.Declarations(), ast.IsAliasSymbolDeclaration)
 }
 
 func canResolveAlias(c *checker.Checker, sym *ast.Symbol) bool {
 	return sym != nil &&
-		sym.Flags&ast.SymbolFlagsAlias != 0 &&
-		(checker.Checker_hasAliasTarget(c, sym) || slices.ContainsFunc(sym.Declarations, ast.IsAliasSymbolDeclaration))
+		sym.Flags()&ast.SymbolFlagsAlias != 0 &&
+		(checker.Checker_hasAliasTarget(c, sym) || slices.ContainsFunc(sym.Declarations(), ast.IsAliasSymbolDeclaration))
 }
 
 func canResolveImmediateAlias(c *checker.Checker, sym *ast.Symbol) bool {
 	return sym != nil &&
-		sym.Flags&ast.SymbolFlagsAlias != 0 &&
-		(checker.Checker_hasImmediateAliasTarget(c, sym) || slices.ContainsFunc(sym.Declarations, ast.IsAliasSymbolDeclaration))
+		sym.Flags()&ast.SymbolFlagsAlias != 0 &&
+		(checker.Checker_hasImmediateAliasTarget(c, sym) || slices.ContainsFunc(sym.Declarations(), ast.IsAliasSymbolDeclaration))
 }
 
 // hasParameterPropertySymbols checks tsgo's precondition for
@@ -101,13 +101,17 @@ func hasParameterPropertySymbols(native *ast.Node, name string) bool {
 	}
 	locals := native.Parent.Locals()
 	classSym := native.Parent.Parent.Symbol()
-	if locals == nil || classSym == nil || classSym.Members == nil {
+	if locals == nil || classSym == nil {
 		return false
 	}
-	paramSym := locals[name]
-	propSym := classSym.Members[name]
-	return paramSym != nil && paramSym.Flags&ast.SymbolFlagsValue != 0 &&
-		propSym != nil && propSym.Flags&ast.SymbolFlagsValue != 0
+	members := classSym.Members()
+	if members == nil {
+		return false
+	}
+	paramSym := locals.Get(name)
+	propSym := members.Get(name)
+	return paramSym != nil && paramSym.Flags()&ast.SymbolFlagsValue != 0 &&
+		propSym != nil && propSym.Flags()&ast.SymbolFlagsValue != 0
 }
 
 // remapBoundNode resolves an authored JSDoc node to its bound reparsed
@@ -128,11 +132,18 @@ func remapBoundNode(native *ast.Node) *ast.Node {
 	return native
 }
 
+// isFunctionLikeOrJSDocSignature matches function-like declarations as well as
+// KindJSDocSignature (which tsgo v7.1+ excluded from ast.IsFunctionLikeKind
+// while TypeScript 6 still treats it as a signature declaration).
+func isFunctionLikeOrJSDocSignature(node *ast.Node) bool {
+	return node != nil && (ast.IsFunctionLike(node) || node.Kind == ast.KindJSDocSignature)
+}
+
 // canGetSignatureFromDeclaration checks tsgo's invariants for
 // Checker.GetSignatureFromDeclaration so unbound JSDoc function-like nodes or
 // malformed constructors/accessors cannot nil-deref or pollute declaredTypeLinks[nil].
 func canGetSignatureFromDeclaration(decl *ast.Node) bool {
-	if decl == nil || !ast.IsFunctionLike(decl) {
+	if !isFunctionLikeOrJSDocSignature(decl) {
 		return false
 	}
 	if decl.Flags&ast.NodeFlagsJSDoc != 0 && decl.Symbol() == nil {
@@ -143,9 +154,9 @@ func canGetSignatureFromDeclaration(decl *ast.Node) bool {
 		if paramSym == nil {
 			return false
 		}
-		if paramSym.Flags&ast.SymbolFlagsProperty != 0 && !ast.IsBindingPattern(param.Name()) {
+		if paramSym.Flags()&ast.SymbolFlagsProperty != 0 && !ast.IsBindingPattern(param.Name()) {
 			locals := decl.Locals()
-			if locals == nil || locals[paramSym.Name] == nil {
+			if locals == nil || locals.Get(paramSym.Name()) == nil {
 				return false
 			}
 		}
@@ -200,7 +211,7 @@ func isUnboundJSDocNode(node *ast.Node) bool {
 		tp := node.AsInferTypeNode().TypeParameter
 		return tp == nil || tp.Symbol() == nil
 	default:
-		if ast.IsFunctionLike(node) && !canGetSignatureFromDeclaration(node) {
+		if isFunctionLikeOrJSDocSignature(node) && !canGetSignatureFromDeclaration(node) {
 			return true
 		}
 	}
@@ -265,7 +276,7 @@ func hasUnboundJSDocContext(node *ast.Node) bool {
 				return true
 			}
 		default:
-			if ast.IsFunctionLike(cur) && !canGetSignatureFromDeclaration(cur) {
+			if isFunctionLikeOrJSDocSignature(cur) && !canGetSignatureFromDeclaration(cur) {
 				return true
 			}
 		}

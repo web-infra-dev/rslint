@@ -11,8 +11,8 @@ import (
 
 func parseMethodCallTestSource(fileName, code string, scriptKind core.ScriptKind) *ast.SourceFile {
 	return parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: fileName,
-		Path:     tspath.Path(fileName),
+		FileName: tspath.RootedFilePath(fileName),
+		PathKey:  tspath.PathKey(fileName),
 	}, code, scriptKind)
 }
 

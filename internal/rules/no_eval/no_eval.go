@@ -294,13 +294,13 @@ func isGlobalObjectSymbol(symbol *ast.Symbol, sourceFile *ast.SourceFile) bool {
 	// top-level binding, handled above) shadows that candidate. The binder's
 	// SourceFile.Locals identity also handles a `var` nested syntactically in a
 	// block but hoisted into the script's global scope.
-	topLevel := sourceFile.Locals[symbol.Name]
+	topLevel := sourceFile.Locals.Get(symbol.Name())
 	if topLevel == symbol {
 		return true
 	}
 	if topLevel != nil {
-		for _, declaration := range symbol.Declarations {
-			for _, topLevelDeclaration := range topLevel.Declarations {
+		for _, declaration := range symbol.Declarations() {
+			for _, topLevelDeclaration := range topLevel.Declarations() {
 				if declaration == topLevelDeclaration {
 					return true
 				}
@@ -350,8 +350,8 @@ func sourceHasValueBinding(sourceFile *ast.SourceFile, name string) bool {
 		if data == nil {
 			return true
 		}
-		if len(data.Locals) != 0 &&
-			utils.IsValueSymbolDeclaredInFile(data.Locals[name], sourceFile) {
+		if data.Locals.Len() != 0 &&
+			utils.IsValueSymbolDeclaredInFile(data.Locals.Get(name), sourceFile) {
 			return true
 		}
 		if (container.Kind == ast.KindFunctionExpression || container.Kind == ast.KindClassExpression) &&

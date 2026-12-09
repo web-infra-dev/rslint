@@ -613,7 +613,7 @@ func analyzeSwitchStmt(stmt *ast.Node, state pathState, rCtx *ruleCtx, label str
 
 	hasDefault := false
 	for _, clause := range cb.Clauses.Nodes {
-		if clause != nil && clause.AsCaseOrDefaultClause().Expression == nil {
+		if clause != nil && clause.Kind == ast.KindDefaultClause {
 			hasDefault = true
 			break
 		}
@@ -635,15 +635,16 @@ func analyzeSwitchStmt(stmt *ast.Node, state pathState, rCtx *ruleCtx, label str
 		if clause == nil {
 			continue
 		}
-		cc := clause.AsCaseOrDefaultClause()
-		if cc.Expression != nil {
-			state = analyzeExprForResolvers(cc.Expression, state, rCtx)
+		if clause.Kind == ast.KindCaseClause {
+			if expr := clause.AsCaseClause().Expression; expr != nil {
+				state = analyzeExprForResolvers(expr, state, rCtx)
+			}
 		}
 
 		caseEntryState := mergeStates(state, fallthroughState)
 
 		caseExitState := caseEntryState
-		for _, caseStmt := range cc.Statements.Nodes {
+		for _, caseStmt := range clause.CaseOrDefaultClauseData().Statements.Nodes {
 			if caseExitState.dead {
 				break
 			}

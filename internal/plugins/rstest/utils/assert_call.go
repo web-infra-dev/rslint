@@ -109,7 +109,7 @@ func classifyRstestAssertRoot(
 ) rstestExpectRootKind {
 	ctx := analysis.ctx
 	initializations := 0
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		switch declaration.Kind {
 		case ast.KindVariableDeclaration, ast.KindBindingElement:
 			if internalUtils.IsVariableWriteReference(declaration.Name()) {

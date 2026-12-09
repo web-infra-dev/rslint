@@ -560,7 +560,7 @@ consume(outer);
 		Program:                sourceProgram,
 		ExcludedPathSubstrings: testutil.DefaultExcludedPathSubstrings,
 		GetRulesForFile: func(sourceFile *ast.SourceFile) []rule.ConfiguredRule {
-			if sourceFile.FileName() != filePath {
+			if sourceFile.FileName().AsString() != filePath {
 				return nil
 			}
 			return []rule.ConfiguredRule{{
@@ -1311,7 +1311,7 @@ export const obj = { method(view = <div />) { const React = factory; return view
 					Program:                sourceProgram,
 					ExcludedPathSubstrings: testutil.DefaultExcludedPathSubstrings,
 					GetRulesForFile: func(sourceFile *ast.SourceFile) []rule.ConfiguredRule {
-						if sourceFile.FileName() != filePath {
+						if sourceFile.FileName().AsString() != filePath {
 							return nil
 						}
 						return []rule.ConfiguredRule{{

@@ -295,7 +295,7 @@ func clausesTerminateFrom(clauses []*ast.Node, start int, switchNode *ast.Node) 
 		if clause == nil {
 			continue
 		}
-		caseOrDefault := clause.AsCaseOrDefaultClause()
+		caseOrDefault := clause.CaseOrDefaultClauseData()
 		if caseOrDefault == nil || caseOrDefault.Statements == nil {
 			continue
 		}

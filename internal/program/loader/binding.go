@@ -30,12 +30,18 @@ type LoadResult struct {
 	ProgramRootIdentities []string
 }
 
+func rootedFilePathsToStrings(paths []tspath.RootedFilePath) []string {
+	result := make([]string, len(paths))
+	for i, path := range paths {
+		result[i] = path.AsString()
+	}
+	return result
+}
+
 func authoritativePath(filePath string, fsys vfs.FS) string {
 	filePath = tspath.NormalizePath(filePath)
-	if fsys != nil {
-		if realPath := fsys.Realpath(filePath); realPath != "" {
-			return tspath.NormalizePath(realPath)
-		}
+	if realPath := utils.VFSRealpath(fsys, filePath); realPath != "" {
+		return tspath.NormalizePath(realPath)
 	}
 	return filePath
 }
@@ -172,14 +178,14 @@ type programDirectoryIdentity struct {
 	entries       vfs.Entries
 }
 
-func regularFileNameFromEntries(entries vfs.Entries, fileName string, useCaseSensitive bool) (string, bool) {
+func regularFileNameFromEntries(entries vfs.Entries, fileName string, cs tspath.CaseSensitivity) (string, bool) {
 	if entries.Symlinks == nil {
 		return "", false
 	}
-	canonicalFileName := tspath.GetCanonicalFileName(fileName, useCaseSensitive)
+	canonicalFileName := cs.Canonicalize(fileName)
 	match := ""
 	for _, entryName := range entries.Files {
-		if tspath.GetCanonicalFileName(entryName, useCaseSensitive) != canonicalFileName {
+		if cs.Canonicalize(entryName) != canonicalFileName {
 			continue
 		}
 		if match != "" && match != entryName {
@@ -224,15 +230,15 @@ func (index *programFileIndex) canonicalSourcePathIDs(sourcePaths []string) []st
 	sort.Strings(directoryIDs)
 	pendingIdentities := make([]programDirectoryIdentity, len(directoryIDs))
 	hasPendingIdentity := make([]bool, len(directoryIDs))
-	useCaseSensitive := index.fsys.UseCaseSensitiveFileNames()
-	work := core.NewWorkGroup(index.singleThreaded)
+	cs := index.fsys.CaseSensitivity()
+	work := core.NewWorkGroup(core.WorkGroupConcurrency(index.singleThreaded))
 	queueSource := func(sourceIndex int, directory programDirectoryIdentity) {
 		work.Queue(func() {
 			sourcePath := sourcePaths[sourceIndex]
 			fileName, regular := regularFileNameFromEntries(
 				directory.entries,
 				tspath.GetBaseFileName(sourcePath),
-				useCaseSensitive,
+				cs,
 			)
 			if regular {
 				canonicalIDs[sourceIndex] = exactPathID(
@@ -260,9 +266,13 @@ func (index *programFileIndex) canonicalSourcePathIDs(sourcePaths []string) []st
 		} else {
 			work.Queue(func() {
 				directoryPath := directoryPathByID[directoryID]
+				var entries vfs.Entries
+				if rootedDir, ok := tspath.TryRootedPathFromAbsolute(directoryPath); ok {
+					entries = index.fsys.GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
+				}
 				directory = programDirectoryIdentity{
 					canonicalPath: authoritativePath(directoryPath, index.fsys),
-					entries:       index.fsys.GetAccessibleEntries(directoryPath),
+					entries:       entries,
 				}
 				pendingIdentities[directoryIndex] = directory
 				hasPendingIdentity[directoryIndex] = true
@@ -303,7 +313,7 @@ func (index *programFileIndex) buildPrograms(programIndexes []int) {
 			continue
 		}
 		for _, sourceFile := range program.GetSourceFiles() {
-			sourcePath := tspath.NormalizePath(sourceFile.FileName())
+			sourcePath := tspath.NormalizePath(sourceFile.FileName().AsString())
 			sourcePathID := exactPathID(sourcePath)
 			canonicalID, known := index.canonicalBySourcePath[sourcePathID]
 			sourceIndex := -1
@@ -354,16 +364,16 @@ func (index *programFileIndex) buildPrograms(programIndexes []int) {
 func groupUnboundTargets(
 	targets []target.File,
 	currentDirectory string,
-	useCaseSensitive bool,
+	cs tspath.CaseSensitivity,
 ) [][]target.File {
 	if len(targets) == 0 {
 		return nil
 	}
 
 	groups := make([][]target.File, 0, 1)
-	keysByGroup := make([]map[tspath.Path]struct{}, 0, 1)
+	keysByGroup := make([]map[tspath.PathKey]struct{}, 0, 1)
 	for _, target := range targets {
-		key := tspath.ToPath(target.Path, currentDirectory, useCaseSensitive)
+		key := utils.PathKey(target.Path, currentDirectory, cs)
 		groupIndex := -1
 		for i, keys := range keysByGroup {
 			if _, exists := keys[key]; !exists {
@@ -374,7 +384,7 @@ func groupUnboundTargets(
 		if groupIndex == -1 {
 			groupIndex = len(groups)
 			groups = append(groups, nil)
-			keysByGroup = append(keysByGroup, make(map[tspath.Path]struct{}))
+			keysByGroup = append(keysByGroup, make(map[tspath.PathKey]struct{}))
 		}
 		groups[groupIndex] = append(groups[groupIndex], target)
 		keysByGroup[groupIndex][key] = struct{}{}
@@ -412,12 +422,8 @@ func (s *Session) appendCompatibilityPrograms(
 	if len(targets) == 0 {
 		return nil
 	}
-	fsys := s.FS()
-	useCaseSensitive := true
-	if fsys != nil {
-		useCaseSensitive = fsys.UseCaseSensitiveFileNames()
-	}
-	for _, group := range groupUnboundTargets(targets, currentDirectory, useCaseSensitive) {
+	cs := utils.VFSCaseSensitivity(s.FS())
+	for _, group := range groupUnboundTargets(targets, currentDirectory, cs) {
 		rootFileNames := make([]string, 0, len(group))
 		for _, target := range group {
 			rootFileNames = append(rootFileNames, target.Path)
@@ -447,7 +453,7 @@ func (s *Session) appendCompatibilityPrograms(
 			if sourceFile == nil {
 				return fmt.Errorf("program did not contain lint target %q", target.Path)
 			}
-			sourcePath := sourceFile.FileName()
+			sourcePath := sourceFile.FileName().AsString()
 			binding.TargetsByProgram[programIndex] = append(binding.TargetsByProgram[programIndex], sourcePath)
 			storeSourceTargetMapping(binding.LintTargetBySourcePath, sourcePath, target.CanonicalPath, target)
 		}
@@ -486,14 +492,14 @@ func (s *Session) LoadAPI(
 	return binding, nil
 }
 
-func allRootsSupportedByParser(targets []target.File, useCaseSensitive bool) bool {
+func allRootsSupportedByParser(targets []target.File, cs tspath.CaseSensitivity) bool {
 	options := lintprogram.SourceOnlyCompilerOptions()
 	supportedExtensions := tsoptions.GetSupportedExtensionsWithJsonIfResolveJsonModule(options, tspath.AllSupportedExtensions)
 	for _, target := range targets {
 		if !tspath.HasExtension(target.Path) {
 			return false
 		}
-		fileName := tspath.GetCanonicalFileName(target.Path, useCaseSensitive)
+		fileName := cs.Canonicalize(target.Path)
 		supported := false
 		for _, extensions := range supportedExtensions {
 			if tspath.FileExtensionIsOneOf(fileName, extensions) {
@@ -536,7 +542,7 @@ func (s *Session) appendRootPrograms(
 func (s *Session) appendSortedRootGroup(
 	binding *LoadResult,
 	group []target.File,
-	knownRootPaths map[tspath.Path]string,
+	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
 	cacheSnapshots bool,
@@ -563,7 +569,7 @@ func (s *Session) appendSortedRootGroup(
 	files := rootProgram.SourceFiles()
 	targets := make([]string, len(files))
 	for index, file := range files {
-		targets[index] = file.FileName()
+		targets[index] = file.FileName().AsString()
 	}
 	binding.TargetsByProgram = append(binding.TargetsByProgram, targets)
 	return nil
@@ -582,16 +588,13 @@ func (s *Session) LoadCLI(
 		return LoadResult{}, err
 	}
 	binding, unbound := s.bindTargetsToProjects(set, plan, singleThreaded)
-	useCaseSensitive := true
-	if fsys := s.FS(); fsys != nil {
-		useCaseSensitive = fsys.UseCaseSensitiveFileNames()
-	}
-	if !allRootsSupportedByParser(unbound, useCaseSensitive) {
+	cs := utils.VFSCaseSensitivity(s.FS())
+	if !allRootsSupportedByParser(unbound, cs) {
 		if err := s.appendCompatibilityPrograms(&binding, unbound, currentDirectory, singleThreaded); err != nil {
 			return LoadResult{}, err
 		}
 	} else {
-		groups := groupUnboundTargets(unbound, currentDirectory, useCaseSensitive)
+		groups := groupUnboundTargets(unbound, currentDirectory, cs)
 		// Project ASTs that were parsed while building broad tsconfigs but retained
 		// by no current compiler Program are evicted before root parsing. The root
 		// backend shares source snapshots, not bound compiler AST objects.

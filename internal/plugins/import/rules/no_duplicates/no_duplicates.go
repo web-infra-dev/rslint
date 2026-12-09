@@ -278,7 +278,7 @@ func (r *importResolver) resolveExistingFile(sourcePath string) (string, bool) {
 	if !r.ctx.Program().IsValid() || !tspath.IsExternalModuleNameRelative(sourcePath) {
 		return "", false
 	}
-	fileName := r.physicalPath(r.ctx.SourceFile.FileName())
+	fileName := r.physicalPath(r.ctx.SourceFile.FileName().AsString())
 	filePath := tspath.ResolvePath(tspath.GetDirectoryPath(fileName), sourcePath)
 	if !r.ctx.Program().FileExists(filePath) {
 		return "", false
@@ -287,14 +287,16 @@ func (r *importResolver) resolveExistingFile(sourcePath string) (string, bool) {
 }
 
 func (r *importResolver) canonicalPath(filePath string) string {
-	return tspath.GetCanonicalFileName(r.physicalPath(filePath), r.ctx.Program().FS().UseCaseSensitiveFileNames())
+	return r.ctx.Program().FS().CaseSensitivity().Canonicalize(r.physicalPath(filePath))
 }
 
 func (r *importResolver) physicalPath(filePath string) string {
 	program := r.ctx.Program()
 	if program.Options().PreserveSymlinks != core.TSTrue {
-		if realPath := program.FS().Realpath(filePath); realPath != "" {
-			filePath = realPath
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(filePath); ok {
+			if realPath := program.FS().Realpath(rooted); realPath != "" {
+				filePath = realPath.AsString()
+			}
 		}
 	}
 	return filePath
@@ -368,7 +370,7 @@ func (r *importResolver) resolveModule(importDecl *ast.ImportDeclaration, source
 	if !program.IsValid() {
 		return moduleIdentity{}, false
 	}
-	fileName := r.physicalPath(r.ctx.SourceFile.FileName())
+	fileName := r.physicalPath(r.ctx.SourceFile.FileName().AsString())
 	relative := tspath.IsExternalModuleNameRelative(sourcePath)
 	if !relative && !r.hasPathAlias(importDecl, sourcePath) || relative && mode == core.ResolutionModeCommonJS {
 		// Package entry points can share declarations while loading distinct
@@ -388,7 +390,7 @@ func (r *importResolver) resolveModule(importDecl *ast.ImportDeclaration, source
 
 	// A symlinked importer can run from a different directory than the one
 	// used by the compiler cache. That cache cannot prove runtime identity.
-	if tspath.GetDirectoryPath(fileName) != r.physicalPath(tspath.GetDirectoryPath(r.ctx.SourceFile.FileName())) {
+	if tspath.GetDirectoryPath(fileName) != r.physicalPath(tspath.GetDirectoryPath(r.ctx.SourceFile.FileName().AsString())) {
 		return moduleIdentity{}, false
 	}
 

@@ -113,7 +113,7 @@ func TestResolveNodePackageEntry(t *testing.T) {
 				}
 				files[fileName] = ""
 			}
-			fs := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, true), files)
+			fs := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
 			p, err := program.NewFromRoots(program.RootOptions{
 				Host: utils.CreateCompilerHost(root, fs), CompilerOptions: program.SourceOnlyCompilerOptions(),
 				SingleThreaded: true,

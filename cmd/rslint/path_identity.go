@@ -12,8 +12,10 @@ import (
 func authoritativeFilesystemPath(filePath string, fsys vfs.FS) string {
 	filePath = tspath.NormalizePath(filePath)
 	if fsys != nil {
-		if realPath := fsys.Realpath(filePath); realPath != "" {
-			return tspath.NormalizePath(realPath)
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(filePath); ok {
+			if realPath := fsys.Realpath(rooted); realPath != "" {
+				return tspath.NormalizePath(realPath.AsString())
+			}
 		}
 	}
 	return filePath

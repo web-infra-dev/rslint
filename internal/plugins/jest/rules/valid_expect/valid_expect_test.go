@@ -4745,7 +4745,7 @@ func TestJestValidExpectBoundedUnionTraversal(t *testing.T) {
 		var diags []rule.RuleDiagnostic
 		linter.LintSingleFile(linter.LintSingleFileOptions{
 			Program:         lintprogram.NewFromCompiler(prog),
-			File:            sf.FileName(),
+			File:            sf.FileName().AsString(),
 			HasTypeInfo:     true,
 			GetRulesForFile: rules,
 			Consumer: rule.DiagnosticConsumer{

@@ -29,15 +29,17 @@ func (lookup *ProgramSourceLookup) UpdateProgramForReusedGraph(program *compiler
 	lookup.program = program
 	lookup.fs = fs
 	for canonicalID, sourceFile := range lookup.canonicalSources {
-		lookup.canonicalSources[canonicalID] = program.GetSourceFileByPath(sourceFile.Path())
+		lookup.canonicalSources[canonicalID] = program.GetSourceFileByPath(sourceFile.PathKey())
 	}
 }
 
 func canonicalSourcePathID(filePath string, fs vfs.FS) string {
 	filePath = tspath.NormalizePath(filePath)
 	if fs != nil {
-		if realPath := fs.Realpath(filePath); realPath != "" {
-			filePath = tspath.NormalizePath(realPath)
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(filePath); ok {
+			if realPath := fs.Realpath(rooted); realPath != "" {
+				filePath = tspath.NormalizePath(realPath.AsString())
+			}
 		}
 	}
 	return ExactPathID(filePath)
@@ -51,17 +53,21 @@ func (lookup *ProgramSourceLookup) SourceFileForCandidate(candidate string, cano
 		return nil
 	}
 	candidate = tspath.NormalizePath(candidate)
-	sourceFile := lookup.program.GetSourceFile(candidate)
+	rootedCandidate, ok := tspath.TryRootedFilePathFromAbsolute(candidate)
+	if !ok {
+		return nil
+	}
+	sourceFile := lookup.program.GetSourceFile(rootedCandidate)
 	if sourceFile == nil {
 		return nil
 	}
-	if ExactPathID(sourceFile.FileName()) == ExactPathID(candidate) {
+	if ExactPathID(sourceFile.FileName().AsString()) == ExactPathID(candidate) {
 		return sourceFile
 	}
 	if canonicalTarget == "" {
 		return nil
 	}
-	if canonicalSourcePathID(sourceFile.FileName(), lookup.fs) == canonicalSourcePathID(canonicalTarget, lookup.fs) {
+	if canonicalSourcePathID(sourceFile.FileName().AsString(), lookup.fs) == canonicalSourcePathID(canonicalTarget, lookup.fs) {
 		return sourceFile
 	}
 	return nil
@@ -88,7 +94,7 @@ func (lookup *ProgramSourceLookup) canonicalSourceFileByID(canonicalID string, i
 		lookup.canonicalIndexBuilt = true
 		lookup.canonicalSources = make(map[string]*ast.SourceFile)
 		for _, sourceFile := range lookup.program.GetSourceFiles() {
-			canonicalID := canonicalSourcePathID(sourceFile.FileName(), fs)
+			canonicalID := canonicalSourcePathID(sourceFile.FileName().AsString(), fs)
 			existing := lookup.canonicalSources[canonicalID]
 			if existing == nil || sourceFile.FileName() < existing.FileName() {
 				lookup.canonicalSources[canonicalID] = sourceFile
@@ -115,14 +121,18 @@ func (lookup *ProgramSourceLookup) SourceFileForTarget(filePath string, canonica
 	}
 	canonicalPath = tspath.NormalizePath(canonicalPath)
 	canonicalID := ExactPathID(canonicalPath)
-	if sourceFile := lookup.program.GetSourceFile(filePath); sourceFile != nil &&
-		canonicalSourcePathID(sourceFile.FileName(), lookup.fs) == canonicalID {
-		return sourceFile
+	if rootedFile, ok := tspath.TryRootedFilePathFromAbsolute(filePath); ok {
+		if sourceFile := lookup.program.GetSourceFile(rootedFile); sourceFile != nil &&
+			canonicalSourcePathID(sourceFile.FileName().AsString(), lookup.fs) == canonicalID {
+			return sourceFile
+		}
 	}
 	if ExactPathID(canonicalPath) != ExactPathID(filePath) {
-		if sourceFile := lookup.program.GetSourceFile(canonicalPath); sourceFile != nil &&
-			canonicalSourcePathID(sourceFile.FileName(), lookup.fs) == canonicalID {
-			return sourceFile
+		if rootedCanonical, ok := tspath.TryRootedFilePathFromAbsolute(canonicalPath); ok {
+			if sourceFile := lookup.program.GetSourceFile(rootedCanonical); sourceFile != nil &&
+				canonicalSourcePathID(sourceFile.FileName().AsString(), lookup.fs) == canonicalID {
+				return sourceFile
+			}
 		}
 	}
 	return lookup.canonicalSourceFileByID(canonicalID, nil)
@@ -143,8 +153,10 @@ func (lookup *ProgramSourceLookup) SourceFileForPath(filePath string, indexFS fu
 
 	canonicalPath := filePath
 	if lookup.fs != nil {
-		if realPath := lookup.fs.Realpath(filePath); realPath != "" {
-			canonicalPath = tspath.NormalizePath(realPath)
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(filePath); ok {
+			if realPath := lookup.fs.Realpath(rooted); realPath != "" {
+				canonicalPath = tspath.NormalizePath(realPath.AsString())
+			}
 		}
 	}
 	if sourceFile := lookup.SourceFileForCandidate(filePath, canonicalPath); sourceFile != nil {

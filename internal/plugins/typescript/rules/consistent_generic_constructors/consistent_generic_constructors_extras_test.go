@@ -563,7 +563,7 @@ func TestTypeArgumentsRangeRejectsMissingDelimiters(t *testing.T) {
 		{code: "type X = Foo<<T>() => T /* > */;"},
 	} {
 		t.Run(tt.code, func(t *testing.T) {
-			file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/range.ts", Path: "/range.ts"}, tt.code, core.ScriptKindTS)
+			file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/range.ts", PathKey: "/range.ts"}, tt.code, core.ScriptKindTS)
 			var args *ast.NodeList
 			var visit func(*ast.Node) bool
 			visit = func(node *ast.Node) bool {
@@ -800,20 +800,20 @@ func TestConsistentGenericConstructorsProgramOptions(t *testing.T) {
 			if raw.Options().IsolatedDeclarations.IsTrue() != config.isolated {
 				t.Fatal("fixture compiler option was not loaded")
 			}
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{file.FileName(): code})
+			fs := utils.NewOverlayVFS(root.FS, map[string]string{file.FileName().AsString(): code})
 			host := utils.CreateCompilerHost(root.Dir, fs)
-			sourceOnly, err := lintprogram.NewFromRoots(lintprogram.RootOptions{RootFileNames: []string{file.FileName()}, Host: host, CompilerOptions: raw.Options().Clone(), SingleThreaded: true})
+			sourceOnly, err := lintprogram.NewFromRoots(lintprogram.RootOptions{RootFileNames: []string{file.FileName().AsString()}, Host: host, CompilerOptions: raw.Options().Clone(), SingleThreaded: true})
 			if err != nil {
 				t.Fatal(err)
 			}
 			programs := []*lintprogram.Program{lintprogram.NewFromCompiler(raw), sourceOnly}
 			for index, sourceProgram := range programs {
 				t.Run(config.name+"/"+style+"/"+[]string{"compiler", "source-only"}[index], func(t *testing.T) {
-					if index == 1 && sourceProgram.CanProvideTypeChecker(sourceProgram.GetSourceFile(file.FileName())) {
+					if index == 1 && sourceProgram.CanProvideTypeChecker(sourceProgram.GetSourceFile(file.FileName().AsString())) {
 						t.Fatal("source-only fixture unexpectedly provides a checker")
 					}
 					var diagnostics []rule.RuleDiagnostic
-					linter.LintSingleFile(linter.LintSingleFileOptions{Program: sourceProgram, File: file.FileName(), HasTypeInfo: false,
+					linter.LintSingleFile(linter.LintSingleFileOptions{Program: sourceProgram, File: file.FileName().AsString(), HasTypeInfo: false,
 						GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 							return []rule.ConfiguredRule{{Name: ConsistentGenericConstructorsRule.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
 								if index == 1 && ctx.TypeChecker != nil {
@@ -853,7 +853,7 @@ func TestConsistentGenericConstructorsProgramOptions(t *testing.T) {
 
 func TestConsistentGenericConstructorsWithoutProgram(t *testing.T) {
 	code := "const x: Foo<string> = new Foo();"
-	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/without-program.ts", Path: "/without-program.ts"}, code, core.ScriptKindTS)
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/without-program.ts", PathKey: "/without-program.ts"}, code, core.ScriptKindTS)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := rule.RuleContext{SourceFile: file, Comments: rule.NewCommentStore(file)}.WithDiagnosticConsumer(ConsistentGenericConstructorsRule.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: rule.EditDemandAll, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }})
 	listeners := ConsistentGenericConstructorsRule.Run(ctx, nil)

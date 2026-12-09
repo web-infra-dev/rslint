@@ -175,8 +175,8 @@ func TestSourceOnlyProgramOwnsBoundUniverseWithoutCheckerCapability(t *testing.T
 		t.Fatalf("CreateProgramFromOptions: %v", err)
 	}
 
-	a := raw.GetSourceFile(tspath.ResolvePath(root, "a.ts"))
-	b := raw.GetSourceFile(tspath.ResolvePath(root, "b.ts"))
+	a := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "a.ts")))
+	b := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "b.ts")))
 	if a == nil || b == nil {
 		t.Fatal("fixture Program did not contain both roots")
 	}
@@ -188,7 +188,7 @@ func TestSourceOnlyProgramOwnsBoundUniverseWithoutCheckerCapability(t *testing.T
 		t.Fatal("source-only Program exposed a checker capability")
 	}
 	for _, file := range sourceProgram.SourceFiles() {
-		if !file.IsBound() || !sourceProgram.OwnsSourceFile(file) || sourceProgram.GetSourceFile(file.FileName()) != file {
+		if !file.IsBound() || !sourceProgram.OwnsSourceFile(file) || sourceProgram.GetSourceFile(file.FileName().AsString()) != file {
 			t.Fatalf("source Program lost exact source identity for %q", file.FileName())
 		}
 	}
@@ -197,7 +197,7 @@ func TestSourceOnlyProgramOwnsBoundUniverseWithoutCheckerCapability(t *testing.T
 	}
 	foreign := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: a.FileName(),
-		Path:     a.Path(),
+		PathKey:  a.PathKey(),
 	}, a.Text(), core.ScriptKindTS)
 	importSpecifier := a.Imports()[0]
 	mode := sourceProgram.GetModeForUsageLocation(a, importSpecifier)
@@ -223,13 +223,13 @@ func TestSourceOnlyProgramRejectsInvalidSourceGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptions: %v", err)
 	}
-	owned := raw.GetSourceFile(fileName)
+	owned := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileName))
 	if owned == nil {
 		t.Fatal("fixture Program did not contain a.ts")
 	}
 	reparsed := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: owned.FileName(),
-		Path:     owned.Path(),
+		PathKey:  owned.PathKey(),
 	}, owned.Text(), core.ScriptKindTS)
 	if _, err := lintprogram.NewFromBoundSources(raw, []*ast.SourceFile{reparsed}); err == nil ||
 		err.Error() != "program: source \"/program-source-only-invalid-test/a.ts\" is not bound" {
@@ -241,7 +241,7 @@ func TestSourceOnlyProgramRejectsInvalidSourceGeneration(t *testing.T) {
 		t.Fatalf("foreign source generation error = %v", err)
 	}
 	if _, err := lintprogram.NewFromBoundSources(raw, []*ast.SourceFile{reparsed, owned}); err == nil ||
-		err.Error() != fmt.Sprintf("program: source universe contains different ASTs for path %q", owned.Path()) {
+		err.Error() != fmt.Sprintf("program: source universe contains different ASTs for path %q", owned.PathKey()) {
 		t.Fatalf("same-path source conflict error = %v", err)
 	}
 }
@@ -314,13 +314,13 @@ type caseSensitiveFS struct {
 	vfs.FS
 }
 
-func (caseSensitiveFS) UseCaseSensitiveFileNames() bool { return true }
+func (caseSensitiveFS) CaseSensitivity() tspath.CaseSensitivity { return tspath.CaseSensitive }
 
 type caseInsensitiveFS struct {
 	vfs.FS
 }
 
-func (caseInsensitiveFS) UseCaseSensitiveFileNames() bool { return false }
+func (caseInsensitiveFS) CaseSensitivity() tspath.CaseSensitivity { return tspath.CaseInsensitive }
 
 func TestSourceFileLookupFastPathCaseSensitivityAndConcurrency(t *testing.T) {
 	t.Parallel()
@@ -370,7 +370,7 @@ func TestSourceFileLookupFastPathCaseSensitivityAndConcurrency(t *testing.T) {
 			} {
 				t.Run(name, func(t *testing.T) {
 					wantTarget := prog.GetSourceFile(upperPath)
-					if wantTarget == nil || wantTarget.FileName() != upperPath {
+					if wantTarget == nil || wantTarget.FileName().AsString() != upperPath {
 						t.Fatalf("exact lookup(%q) = %v, want Target.ts", upperPath, wantTarget)
 					}
 
@@ -454,8 +454,11 @@ func TestResolvedModuleFileCacheIsolatesProgramGenerations(t *testing.T) {
 	}
 
 	files[specifierCacheTarget] = "export const value = 2;\n"
-	changed := tspath.ToPath(specifierCacheTarget, raw.GetCurrentDirectory(), fs.UseCaseSensitiveFileNames())
-	updated, _, reused := raw.UpdateProgram(changed, raw.Host(), nil)
+	changed := fs.CaseSensitivity().PathKey(tspath.ToRootedPath(specifierCacheTarget, raw.GetCurrentDirectory()))
+	updated, _, reused, err := raw.UpdateProgram(context.Background(), changed, raw.Host(), nil, nil)
+	if err != nil {
+		t.Fatalf("UpdateProgram failed: %v", err)
+	}
 	if updated == nil || !reused {
 		t.Fatalf("UpdateProgram reused=%v, want true", reused)
 	}
@@ -483,9 +486,12 @@ type countingCaseFS struct {
 	calls         atomic.Int64
 }
 
-func (f *countingCaseFS) UseCaseSensitiveFileNames() bool {
+func (f *countingCaseFS) CaseSensitivity() tspath.CaseSensitivity {
 	f.calls.Add(1)
-	return f.caseSensitive
+	if f.caseSensitive {
+		return tspath.CaseSensitive
+	}
+	return tspath.CaseInsensitive
 }
 
 func TestCaseInsensitiveResolvedModuleLookupOrder(t *testing.T) {
@@ -523,8 +529,8 @@ func TestCaseInsensitiveResolvedModuleLookupOrder(t *testing.T) {
 		compilerProg := lintprogram.NewFromCompiler(raw)
 
 		wantTarget := rootProg.SourceFiles()[0]
-		if wantTarget.FileName() != mixedPath || string(wantTarget.Path()) != lowerPath {
-			t.Fatalf("unexpected fixture fileName=%q path=%q", wantTarget.FileName(), wantTarget.Path())
+		if wantTarget.FileName().AsString() != mixedPath || string(wantTarget.PathKey()) != lowerPath {
+			t.Fatalf("unexpected fixture fileName=%q path=%q", wantTarget.FileName(), wantTarget.PathKey())
 		}
 
 		// Canonical lowercase path hits sourceFileByPath directly with 0 fallback calls.
@@ -612,13 +618,19 @@ func TestCaseInsensitiveResolvedModuleLookupOrder(t *testing.T) {
 		if calls := counter.calls.Load(); calls != 0 {
 			t.Fatalf("compiler canonical-lowercase lookup made %d calls, want 0", calls)
 		}
+		if lintprogram.HasCachedResolvedModuleFileForTest(compilerProg, lowerPath) {
+			t.Fatalf("compiler canonical-lowercase lookup unexpectedly populated resolvedModuleFiles for %q", lowerPath)
+		}
 		for _, probe := range []string{mixedPath, upperPath} {
+			if lintprogram.HasCachedResolvedModuleFileForTest(compilerProg, probe) {
+				t.Fatalf("compiler resolvedModuleFiles unexpectedly pre-populated for %q", probe)
+			}
 			counter.calls.Store(0)
 			if got := compilerProg.GetSourceFileForResolvedModule(probe); got != wantCompilerTarget {
 				t.Fatalf("compiler GetSourceFileForResolvedModule(%q) = %v, want %v", probe, got, wantCompilerTarget)
 			}
-			if calls := counter.calls.Load(); calls != 1 {
-				t.Fatalf("compiler first lookup(%q) made %d calls, want 1", probe, calls)
+			if !lintprogram.HasCachedResolvedModuleFileForTest(compilerProg, probe) {
+				t.Fatalf("compiler first lookup(%q) did not populate resolvedModuleFiles", probe)
 			}
 			counter.calls.Store(0)
 			if got := compilerProg.GetSourceFileForResolvedModule(probe); got != wantCompilerTarget {
@@ -628,12 +640,15 @@ func TestCaseInsensitiveResolvedModuleLookupOrder(t *testing.T) {
 				t.Fatalf("compiler cached lookup(%q) made %d calls, want 0", probe, calls)
 			}
 		}
+		if lintprogram.HasCachedResolvedModuleFileForTest(compilerProg, missingPath) {
+			t.Fatalf("compiler resolvedModuleFiles unexpectedly pre-populated for %q", missingPath)
+		}
 		counter.calls.Store(0)
 		if got := compilerProg.GetSourceFileForResolvedModule(missingPath); got != nil {
 			t.Fatalf("compiler GetSourceFileForResolvedModule(%q) = %v, want nil", missingPath, got)
 		}
-		if calls := counter.calls.Load(); calls == 0 {
-			t.Fatalf("compiler first missing lookup made 0 calls, expected cold fallback")
+		if !lintprogram.HasCachedResolvedModuleFileForTest(compilerProg, missingPath) {
+			t.Fatalf("compiler first missing lookup(%q) did not cache nil in resolvedModuleFiles", missingPath)
 		}
 		counter.calls.Store(0)
 		if got := compilerProg.GetSourceFileForResolvedModule(missingPath); got != nil {
@@ -709,7 +724,7 @@ func TestCaseInsensitiveFirstResolvedModuleLookupAvoidsWholeProgramIndex(t *test
 		t.Fatalf("CreateProgramFromOptions: %v", err)
 	}
 	targetName := roots[0]
-	want := raw.GetSourceFile(targetName)
+	want := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(targetName))
 	if want == nil {
 		t.Fatal("missing target source file")
 	}
@@ -826,15 +841,15 @@ func TestCompilerQueriesDeclarationDiagnosticsDoesNotDeadlockWithSingleSlotPool(
 		// Non-program files (JSON and TS) must return nil without panicking on
 		// either DeclarationDiagnostics or SemanticDiagnostics.
 		foreignJSON := parser.ParseSourceFile(ast.SourceFileParseOptions{
-			FileName: tspath.ResolvePath(root, "tsconfig.json"),
-			Path:     tspath.Path(tspath.ResolvePath(root, "tsconfig.json")),
+			FileName: tspath.RootedFilePath(tspath.ResolvePath(root, "tsconfig.json")),
+			PathKey:  tspath.PathKey(tspath.ResolvePath(root, "tsconfig.json")),
 		}, "{}", core.ScriptKindJSON)
 		if diags := p.CompilerQueries().Diagnostics(ctx, lintprogram.DeclarationDiagnostics, foreignJSON); len(diags) != 0 {
 			t.Fatalf("expected nil declaration diagnostics for non-program JSON file, got %d", len(diags))
 		}
 		foreignTS := parser.ParseSourceFile(ast.SourceFileParseOptions{
-			FileName: tspath.ResolvePath(root, "foreign.ts"),
-			Path:     tspath.Path(tspath.ResolvePath(root, "foreign.ts")),
+			FileName: tspath.RootedFilePath(tspath.ResolvePath(root, "foreign.ts")),
+			PathKey:  tspath.PathKey(tspath.ResolvePath(root, "foreign.ts")),
 		}, "export const x = 1;\n", core.ScriptKindTS)
 		if diags := p.CompilerQueries().Diagnostics(ctx, lintprogram.SemanticDiagnostics, foreignTS); len(diags) != 0 {
 			t.Fatalf("expected nil semantic diagnostics for non-program TS file, got %d", len(diags))
@@ -895,13 +910,22 @@ func TestCompilerQueriesDeclarationDiagnosticsDoesNotDeadlockWithSingleSlotPool(
 	})
 
 	t.Run("single-slot external pool", func(t *testing.T) {
-		raw := compiler.NewProgram(compiler.ProgramOptions{
-			Config: base.CommandLine(),
-			Host:   host,
-			CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
-				return &singleSlotExternalCheckerPool{program: prog, sem: make(chan struct{}, 1)}
+		raw, err := compiler.NewProgram(context.Background(), compiler.ProgramOptions{
+			ProgramConfig: compiler.ProgramConfig{
+				Config: base.CommandLine(),
+			},
+			ProgramHosts: compiler.ProgramHosts{
+				Host: host,
+			},
+			ProgramFactories: compiler.ProgramFactories{
+				CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
+					return &singleSlotExternalCheckerPool{program: prog, sem: make(chan struct{}, 1)}
+				},
 			},
 		})
+		if err != nil {
+			t.Fatalf("compiler.NewProgram: %v", err)
+		}
 		p := lintprogram.NewFromCompiler(raw)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -917,14 +941,23 @@ func TestCompilerQueriesDeclarationDiagnosticsDoesNotDeadlockWithSingleSlotPool(
 
 	t.Run("program-wide diagnostics clear request affinity", func(t *testing.T) {
 		var pool *requestIDCheckingPool
-		raw := compiler.NewProgram(compiler.ProgramOptions{
-			Config: base.CommandLine(),
-			Host:   host,
-			CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
-				pool = &requestIDCheckingPool{program: prog, sem: make(chan struct{}, 1)}
-				return pool
+		raw, err := compiler.NewProgram(context.Background(), compiler.ProgramOptions{
+			ProgramConfig: compiler.ProgramConfig{
+				Config: base.CommandLine(),
+			},
+			ProgramHosts: compiler.ProgramHosts{
+				Host: host,
+			},
+			ProgramFactories: compiler.ProgramFactories{
+				CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
+					pool = &requestIDCheckingPool{program: prog, sem: make(chan struct{}, 1)}
+					return pool
+				},
 			},
 		})
+		if err != nil {
+			t.Fatalf("compiler.NewProgram: %v", err)
+		}
 		p := lintprogram.NewFromCompiler(raw)
 		ctx, cancel := context.WithTimeout(core.WithRequestID(t.Context(), "lsp-req-1"), 5*time.Second)
 		defer cancel()
@@ -974,7 +1007,7 @@ getCallback()(eventName);
 
 	hasTS2322 := func(diags []*ast.Diagnostic) bool {
 		for _, d := range diags {
-			if d != nil && d.Code() == 2322 && d.File() != nil && d.File().FileName() == errorFile {
+			if d != nil && d.Code() == 2322 && d.File() != nil && d.File().FileName().AsString() == errorFile {
 				return true
 			}
 		}
@@ -1099,7 +1132,7 @@ func TestNoEmitDiagnosticsWaiterRespectsContextDeadlineAndLeaderCancel(t *testin
 	}
 	hasTS2322 := func(diags []*ast.Diagnostic) bool {
 		for _, d := range diags {
-			if d != nil && d.Code() == 2322 && d.File() != nil && d.File().FileName() == errorFile {
+			if d != nil && d.Code() == 2322 && d.File() != nil && d.File().FileName().AsString() == errorFile {
 				return true
 			}
 		}
@@ -1114,14 +1147,23 @@ func TestNoEmitDiagnosticsWaiterRespectsContextDeadlineAndLeaderCancel(t *testin
 		}
 		var releaseOnce sync.Once
 		unblock := func() { releaseOnce.Do(func() { close(pool.release) }) }
-		raw := compiler.NewProgram(compiler.ProgramOptions{
-			Config: base.CommandLine(),
-			Host:   host,
-			CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
-				pool.program = prog
-				return pool
+		raw, err := compiler.NewProgram(context.Background(), compiler.ProgramOptions{
+			ProgramConfig: compiler.ProgramConfig{
+				Config: base.CommandLine(),
+			},
+			ProgramHosts: compiler.ProgramHosts{
+				Host: host,
+			},
+			ProgramFactories: compiler.ProgramFactories{
+				CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
+					pool.program = prog
+					return pool
+				},
 			},
 		})
+		if err != nil {
+			t.Fatalf("compiler.NewProgram: %v", err)
+		}
 		p := lintprogram.NewFromCompiler(raw)
 
 		leaderDone := make(chan []*ast.Diagnostic, 1)
@@ -1175,14 +1217,23 @@ func TestNoEmitDiagnosticsWaiterRespectsContextDeadlineAndLeaderCancel(t *testin
 		}
 		var releaseOnce sync.Once
 		unblock := func() { releaseOnce.Do(func() { close(pool.release) }) }
-		raw := compiler.NewProgram(compiler.ProgramOptions{
-			Config: base.CommandLine(),
-			Host:   host,
-			CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
-				pool.program = prog
-				return pool
+		raw, err := compiler.NewProgram(context.Background(), compiler.ProgramOptions{
+			ProgramConfig: compiler.ProgramConfig{
+				Config: base.CommandLine(),
+			},
+			ProgramHosts: compiler.ProgramHosts{
+				Host: host,
+			},
+			ProgramFactories: compiler.ProgramFactories{
+				CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
+					pool.program = prog
+					return pool
+				},
 			},
 		})
+		if err != nil {
+			t.Fatalf("compiler.NewProgram: %v", err)
+		}
 		p := lintprogram.NewFromCompiler(raw)
 
 		leaderCtx, cancelLeader := context.WithCancel(context.Background())
@@ -1350,15 +1401,16 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 		if got := len(progMixed.FirstPartySourceFiles()); got != 33 {
 			t.Fatalf("mixed-case dir len(FirstPartySourceFiles()) = %d, want 33", got)
 		}
-		// Root scanning must NOT populate resolvedModuleFiles: the first subsequent
-		// GetSourceFileForResolvedModule call on a mixed-case root must still miss
-		// the cache and invoke the case-sensitivity check once.
-		counter.calls.Store(0)
+		// Root scanning must NOT populate resolvedModuleFiles: the cache must
+		// remain empty until an explicit GetSourceFileForResolvedModule call.
+		if lintprogram.HasCachedResolvedModuleFileForTest(progMixed, "/workspace/App/f_00.ts") {
+			t.Fatal("FirstPartySourceFiles scan polluted resolvedModuleFiles cache for /workspace/App/f_00.ts")
+		}
 		if got := progMixed.GetSourceFileForResolvedModule("/workspace/App/f_00.ts"); got == nil {
 			t.Fatal("expected /workspace/App/f_00.ts to resolve")
 		}
-		if calls := counter.calls.Load(); calls != 1 {
-			t.Fatalf("post-scan GetSourceFileForResolvedModule made %d case-sensitivity calls, want 1 (unpolluted cache)", calls)
+		if !lintprogram.HasCachedResolvedModuleFileForTest(progMixed, "/workspace/App/f_00.ts") {
+			t.Fatal("GetSourceFileForResolvedModule did not populate resolvedModuleFiles for /workspace/App/f_00.ts")
 		}
 	})
 
@@ -1390,7 +1442,7 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 	t.Run("roots-backed fallback prepares default-library paths once", func(t *testing.T) {
 		baseFS := bundled.WrapFS(osvfs.FS())
 		host := utils.CreateCompilerHost("/virtual-roots", baseFS)
-		defaultLibFile := tspath.CombinePaths(host.DefaultLibraryPath(), "lib.es2022.d.ts")
+		defaultLibFile := tspath.CombinePaths(host.DefaultLibraryPath().AsString(), "lib.es2022.d.ts")
 		virtualFiles := map[string]string{
 			"/virtual-roots/user.d.ts": "export declare const u: number;",
 			"/virtual-roots/index.ts":  "export const x = 1;",
@@ -1439,7 +1491,7 @@ func TestNewFromBoundSourcesPreservesDefaultLibraryFlag(t *testing.T) {
 	}
 	defaultLibCount := 0
 	for _, sf := range cp.SourceFiles() {
-		want := cp.IsSourceFileDefaultLibrary(sf.Path())
+		want := cp.IsSourceFileDefaultLibrary(sf.PathKey())
 		got := boundProg.IsSourceFileDefaultLibrary(sf)
 		if got != want {
 			t.Fatalf("boundProg.IsSourceFileDefaultLibrary(%q) = %t, want %t", sf.FileName(), got, want)
@@ -1489,7 +1541,18 @@ type caseInsensitiveTestFS struct {
 	vfs.FS
 }
 
-func (f *caseInsensitiveTestFS) UseCaseSensitiveFileNames() bool { return false }
+func (f *caseInsensitiveTestFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
+}
+
+func testParsedCommandLine(opts *core.CompilerOptions, fileNames []string, host compiler.CompilerHost) *tsoptions.ParsedCommandLine {
+	cwd := utils.HostCurrentDirectory(host)
+	rooted := make([]tspath.RootedFilePath, len(fileNames))
+	for i, name := range fileNames {
+		rooted[i] = tspath.ToRootedFilePath(name, cwd)
+	}
+	return tsoptions.NewParsedCommandLine(opts, rooted, nil, cwd, host.FS().CaseSensitivity())
+}
 
 func TestPlannedCheckerCountRightSizesByDemandAndGraphScale(t *testing.T) {
 	explicitThree := 3
@@ -1560,10 +1623,7 @@ func TestReclaimableCheckerPoolZeroAllocDeclarationDiagnosticsAndShrink(t *testi
 		if isolatedDecls {
 			opts.IsolatedDeclarations = core.TSTrue
 		}
-		cfg := tsoptions.NewParsedCommandLine(opts, names, nil, tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-			CurrentDirectory:          host.GetCurrentDirectory(),
-		})
+		cfg := testParsedCommandLine(opts, names, host)
 		raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
@@ -1700,14 +1760,10 @@ func TestReclaimableCheckerPoolTargetPartitioningAndBoundedWholeProgramDiagnosti
 	}
 	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
 	host := utils.CreateCompilerHost(root, fsys)
-	compareOpts := tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-		CurrentDirectory:          host.GetCurrentDirectory(),
-	}
 
 	t.Run("balances 64 selected targets across all 4 checkers in 256-file program", func(t *testing.T) {
 		targetSlice := names[:selectedTargets]
-		cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, nil, compareOpts)
+		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
 		raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
@@ -1747,7 +1803,7 @@ func TestReclaimableCheckerPoolTargetPartitioningAndBoundedWholeProgramDiagnosti
 	})
 
 	t.Run("whole-program SemanticDiagnostics with 1 held checker bounds waiters to caller", func(t *testing.T) {
-		cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, nil, compareOpts)
+		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
 		raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
@@ -1802,10 +1858,7 @@ func TestReclaimableCheckerPoolConcurrentQueriesDuringShrink(t *testing.T) {
 	}
 	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
 	host := utils.CreateCompilerHost(root, fsys)
-	cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, nil, tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-		CurrentDirectory:          host.GetCurrentDirectory(),
-	})
+	cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
 	raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		cfg,
@@ -1869,10 +1922,7 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 		cwd := tspath.NormalizePath(tmp)
 		fsys := bundled.WrapFS(osvfs.FS())
 		host := utils.CreateCompilerHost(cwd, fsys)
-		cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, rootNames, nil, tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-			CurrentDirectory:          cwd,
-		})
+		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, rootNames, host)
 		raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
@@ -1920,13 +1970,10 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 		fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
 		host := utils.CreateCompilerHost(root, fsys)
 		for _, shrinkFirst := range []bool{false, true} {
-			cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{
+			cfg := testParsedCommandLine(&core.CompilerOptions{
 				NoLib:   core.TSTrue,
 				NoCheck: core.TSTrue,
-			}, names, nil, tspath.ComparePathsOptions{
-				UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-				CurrentDirectory:          host.GetCurrentDirectory(),
-			})
+			}, names, host)
 			raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
@@ -1970,10 +2017,7 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 		}
 		fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
 		host := utils.CreateCompilerHost(root, fsys)
-		cfg := tsoptions.NewParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, nil, tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-			CurrentDirectory:          host.GetCurrentDirectory(),
-		})
+		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
 
 		buildAndPartition := func() (*lintprogram.Program, func(*compiler.Program) compiler.CheckerPool, weak.Pointer[byte]) {
 			heapTarget := strings.Clone(strings.Repeat("/", 512) + strings.TrimPrefix(names[0], "/"))
@@ -2041,13 +2085,13 @@ func TestProgramResolutionFSProjectReferenceRedirects(t *testing.T) {
 		if resFS == nil || resFS == prog.FS() {
 			t.Fatal("expected ResolutionFS to wrap p.FS() when project-reference redirects are active")
 		}
-		if !resFS.DirectoryExists(distDir) {
+		if !resFS.DirectoryExists(tspath.RootedDirectoryPathFromAbsolute(distDir)) {
 			t.Fatalf("ResolutionFS.DirectoryExists(%q) = false, want true", distDir)
 		}
-		if !resFS.FileExists(dtsFile) {
+		if !resFS.FileExists(tspath.RootedFilePathFromAbsolute(dtsFile)) {
 			t.Fatalf("ResolutionFS.FileExists(%q) = false, want true", dtsFile)
 		}
-		if resFS.FileExists(tspath.ResolvePath(root, "dist/missing.d.ts")) {
+		if resFS.FileExists(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "dist/missing.d.ts"))) {
 			t.Fatal("ResolutionFS reported nonexistent declaration file")
 		}
 		if prog.ResolutionFS() != resFS {
@@ -2105,18 +2149,18 @@ func TestProgramResolutionFSProjectReferenceRedirects(t *testing.T) {
 		if got := counter.calls.Load(); got != 0 {
 			t.Fatalf("ResolutionFS() init made %d VFS calls, want 0", got)
 		}
-		if !resFS.UseCaseSensitiveFileNames() {
+		if !resFS.CaseSensitivity().IsCaseSensitive() {
 			good := tspath.ResolvePath(rootDir, "node_modules/lib/dist/feature.d.ts")
 			bad := tspath.ResolvePath(rootDir, "node_modules/lib/dist/Feature.d.ts")
-			if !resFS.FileExists(good) || !resFS.FileExists(bad) {
+			if !resFS.FileExists(tspath.RootedFilePathFromAbsolute(good)) || !resFS.FileExists(tspath.RootedFilePathFromAbsolute(bad)) {
 				t.Fatal("expected symlinked un-emitted declaration to exist via ResolutionFS")
 			}
 			wantGood := tspath.ResolvePath(rootDir, "dist/feature.d.ts")
 			wantBad := tspath.ResolvePath(rootDir, "dist/Feature.d.ts")
-			if got := resFS.Realpath(good); got != wantGood {
+			if got := resFS.Realpath(tspath.RootedPathFromAbsolute(good)); got.AsString() != wantGood {
 				t.Fatalf("Realpath(%q) = %q, want %q", good, got, wantGood)
 			}
-			if got := resFS.Realpath(bad); got != wantBad {
+			if got := resFS.Realpath(tspath.RootedPathFromAbsolute(bad)); got.AsString() != wantBad {
 				t.Fatalf("Realpath(%q) = %q, want %q", bad, got, wantBad)
 			}
 		}
@@ -2132,7 +2176,7 @@ func TestProgramResolutionFSProjectReferenceRedirects(t *testing.T) {
 	if progNoRedirect.ResolutionFS() != progNoRedirect.FS() {
 		t.Fatal("expected ResolutionFS to equal p.FS() when source redirects are inactive")
 	}
-	if progNoRedirect.ResolutionFS().FileExists(dtsFile) {
+	if progNoRedirect.ResolutionFS().FileExists(tspath.RootedFilePathFromAbsolute(dtsFile)) {
 		t.Fatal("expected un-emitted declaration file to remain absent when source redirects are inactive")
 	}
 }
@@ -2142,22 +2186,22 @@ type countingProgramVFS struct {
 	calls atomic.Int64
 }
 
-func (c *countingProgramVFS) FileExists(path string) bool {
+func (c *countingProgramVFS) FileExists(path tspath.RootedFilePath) bool {
 	c.calls.Add(1)
 	return c.FS.FileExists(path)
 }
 
-func (c *countingProgramVFS) DirectoryExists(path string) bool {
+func (c *countingProgramVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 	c.calls.Add(1)
 	return c.FS.DirectoryExists(path)
 }
 
-func (c *countingProgramVFS) Realpath(path string) string {
+func (c *countingProgramVFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	c.calls.Add(1)
 	return c.FS.Realpath(path)
 }
 
-func (c *countingProgramVFS) GetAccessibleEntries(path string) vfs.Entries {
+func (c *countingProgramVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
 	c.calls.Add(1)
 	return c.FS.GetAccessibleEntries(path)
 }
@@ -2175,12 +2219,10 @@ func TestReclaimableCheckerPoolReplacesCanceledCheckerOnRelease(t *testing.T) {
 			NoEmit:       core.TSTrue,
 			SkipLibCheck: core.TSTrue,
 		},
-		[]string{file},
+		[]tspath.RootedFilePath{tspath.RootedFilePathFromAbsolute(file)},
 		nil,
-		tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-			CurrentDirectory:          host.GetCurrentDirectory(),
-		},
+		utils.HostCurrentDirectory(host),
+		host.FS().CaseSensitivity(),
 	)
 	raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
@@ -2339,9 +2381,9 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 				NoLib:            core.TSTrue,
 				Module:           core.ModuleKindESNext,
 				ModuleResolution: core.ModuleResolutionKindBundler,
-				TypeRoots: []string{
-					tspath.ResolvePath(normDir, "node_modules/overrides"),
-					tspath.ResolvePath(normDir, "node_modules/middle"),
+				TypeRoots: []tspath.RootedDirectoryPath{
+					tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/overrides")),
+					tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/middle")),
 				},
 				Types: []string{"*"},
 			},
@@ -2397,9 +2439,9 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 				NoLib:            core.TSTrue,
 				Module:           core.ModuleKindESNext,
 				ModuleResolution: core.ModuleResolutionKindBundler,
-				TypeRoots: []string{
-					tspath.ResolvePath(normDir, "node_modules/one"),
-					tspath.ResolvePath(normDir, "node_modules/two"),
+				TypeRoots: []tspath.RootedDirectoryPath{
+					tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/one")),
+					tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/two")),
 				},
 				Types: []string{"*"},
 			},
@@ -2422,8 +2464,8 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 		for i, entry := range entries {
 			got[i] = entry.Name
 		}
-		if len(got) != 1 || !strings.HasPrefix(got[0], "@types/zeta/") {
-			t.Fatalf("SourceFilePackageNames after mid-gap empty dir = %v, want single @types/zeta/* entry", got)
+		if len(got) != 1 || got[0] != "@types/zeta" {
+			t.Fatalf("SourceFilePackageNames after mid-gap empty dir = %v, want single @types/zeta entry", got)
 		}
 	})
 
@@ -2468,10 +2510,10 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 				NoLib:            core.TSTrue,
 				Module:           core.ModuleKindESNext,
 				ModuleResolution: core.ModuleResolutionKindBundler,
-				TypeRoots: []string{
-					tspath.ResolvePath(normDir, "node_modules/overrides"),
-					tspath.ResolvePath(normDir, "node_modules/middle"),
-					tspath.ResolvePath(normDir, "node_modules/last"),
+				TypeRoots: []tspath.RootedDirectoryPath{
+					tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/overrides")),
+					tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/middle")),
+					tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/last")),
 				},
 				Types: []string{"*"},
 			},
@@ -2522,30 +2564,31 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 		normDir := tspath.NormalizePath(dir)
 		counter := &countingProgramVFS{FS: osvfs.FS()}
 		buildDirect := func() *lintprogram.Program {
-			plainHost := compiler.NewCompilerHost(normDir, counter, bundled.LibPath(), nil, nil, nil)
+			plainHost := compiler.NewCompilerHost(counter, bundled.LibPath(), nil, nil, nil)
 			cfg := tsoptions.NewParsedCommandLine(
 				&core.CompilerOptions{
 					NoLib:            core.TSTrue,
 					Module:           core.ModuleKindESNext,
 					ModuleResolution: core.ModuleResolutionKindBundler,
-					TypeRoots: []string{
-						tspath.ResolvePath(normDir, "node_modules/one"),
-						tspath.ResolvePath(normDir, "node_modules/two"),
+					TypeRoots: []tspath.RootedDirectoryPath{
+						tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/one")),
+						tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/two")),
 					},
 					Types: []string{"*"},
 				},
-				[]string{tspath.NormalizePath(mainPath)},
+				[]tspath.RootedFilePath{tspath.RootedFilePath(tspath.NormalizePath(mainPath))},
 				nil,
-				tspath.ComparePathsOptions{
-					UseCaseSensitiveFileNames: counter.UseCaseSensitiveFileNames(),
-					CurrentDirectory:          normDir,
-				},
+				tspath.RootedDirectoryPath(normDir),
+				counter.CaseSensitivity(),
 			)
-			raw := compiler.NewProgram(compiler.ProgramOptions{
+			raw, progErr := compiler.NewProgram(t.Context(), compiler.ProgramOptions{
 				Config:         cfg,
 				SingleThreaded: core.TSTrue,
 				Host:           plainHost,
 			})
+			if progErr != nil {
+				t.Fatal(progErr)
+			}
 			raw.BindSourceFiles()
 			return lintprogram.NewFromCompiler(raw)
 		}
@@ -2554,8 +2597,8 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 		prog2 := buildDirect()
 
 		first := prog1.SourceFilePackageNames()
-		if len(first) != 1 || !strings.HasPrefix(first[0].Name, "@types/zeta/") {
-			t.Fatalf("first direct Program SourceFilePackageNames = %+v, want @types/zeta/*", first)
+		if len(first) != 1 || first[0].Name != "@types/zeta" {
+			t.Fatalf("first direct Program SourceFilePackageNames = %+v, want @types/zeta", first)
 		}
 
 		// Create empty node_modules/one/alfa after both Programs and adapters exist.
@@ -2568,8 +2611,8 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 		if got := counter.calls.Load(); got != 0 {
 			t.Fatalf("direct Program SourceFilePackageNames made %d VFS calls, want 0", got)
 		}
-		if len(second) != 1 || !strings.HasPrefix(second[0].Name, "@types/zeta/") {
-			t.Fatalf("second direct Program SourceFilePackageNames = %+v, want @types/zeta/*", second)
+		if len(second) != 1 || second[0].Name != "@types/zeta" {
+			t.Fatalf("second direct Program SourceFilePackageNames = %+v, want @types/zeta", second)
 		}
 	})
 }
@@ -2594,16 +2637,16 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 		normDir := tspath.NormalizePath(dir)
 		resolvedOpts := opts.Clone()
 		if len(resolvedOpts.TypeRoots) > 0 {
-			roots := make([]string, len(resolvedOpts.TypeRoots))
+			roots := make([]tspath.RootedDirectoryPath, len(resolvedOpts.TypeRoots))
 			for i, root := range resolvedOpts.TypeRoots {
-				roots[i] = tspath.ResolvePath(normDir, root)
+				roots[i] = tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, string(root)))
 			}
 			resolvedOpts.TypeRoots = roots
 		}
 		if len(resolvedOpts.RootDirs) > 0 {
-			roots := make([]string, len(resolvedOpts.RootDirs))
+			roots := make([]tspath.RootedDirectoryPath, len(resolvedOpts.RootDirs))
 			for i, root := range resolvedOpts.RootDirs {
-				roots[i] = tspath.ResolvePath(normDir, root)
+				roots[i] = tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, string(root)))
 			}
 			resolvedOpts.RootDirs = roots
 		}
@@ -2650,7 +2693,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 					"项目/main.ts": "import { runAmbient } from 'outer/sub';\nexport const fn = runAmbient;\n",
 				})
 				got := packageNames(prog)
-				want := []string{"child/index.d.ts"}
+				want := []string{"child"}
 				if !slices.Equal(got, want) {
 					t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
 				}
@@ -2686,7 +2729,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 				"项目/main.ts": "import { VALUE } from 'outer/sub';\nexport const v = VALUE;\n",
 			})
 			got := packageNames(prog)
-			want := []string{"child/index.d.ts"}
+			want := []string{"child"}
 			if !slices.Equal(got, want) {
 				t.Fatalf("SourceFilePackageNames = %v, want %v", got, want)
 			}
@@ -2699,7 +2742,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 				NoLib:            core.TSTrue,
 				Module:           core.ModuleKindESNext,
 				ModuleResolution: core.ModuleResolutionKindBundler,
-				TypeRoots:        []string{"./node_modules/overrides", "./node_modules/@types"},
+				TypeRoots:        []tspath.RootedDirectoryPath{"./node_modules/overrides", "./node_modules/@types"},
 				Types:            []string{"*"},
 			}, "main.ts", map[string]string{
 				"node_modules/overrides/package.json":      `{"name":"overrides","version":"1.0.0"}`,
@@ -2720,7 +2763,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 				NoLib:            core.TSTrue,
 				Module:           core.ModuleKindESNext,
 				ModuleResolution: core.ModuleResolutionKindBundler,
-				TypeRoots:        []string{"./types", "./node_modules/@types"},
+				TypeRoots:        []tspath.RootedDirectoryPath{"./types", "./node_modules/@types"},
 				Types:            []string{"*"},
 			}, "main.ts", map[string]string{
 				"types/ambient.d.ts":                       "import { SafeTask } from 'tasks';\ndeclare global { function runAmbient(): SafeTask; }\n",
@@ -2742,7 +2785,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 				NoLib:            core.TSTrue,
 				Module:           core.ModuleKindESNext,
 				ModuleResolution: core.ModuleResolutionKindBundler,
-				TypeRoots:        []string{"./types", "./node_modules/@types"},
+				TypeRoots:        []tspath.RootedDirectoryPath{"./types", "./node_modules/@types"},
 				Types:            []string{"*"},
 			}, "main.ts", map[string]string{
 				"types/aaa.d.ts":                       "import { X } from 'zzz';\ndeclare global { const FROM_AAA: typeof X; }\n",
@@ -2756,8 +2799,8 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			got := packageNames(prog)
 			// aaa runs first and imports zzz (`zzz/../@types/zzz/index.d.ts`), winning
 			// over the later automatic `@types/zzz` directive.
-			if len(got) != 1 || !strings.HasPrefix(got[0], "zzz/") {
-				t.Fatalf("SourceFilePackageNames = %v, want single zzz/* entry from aaa import", got)
+			if len(got) != 1 || got[0] != "zzz" {
+				t.Fatalf("SourceFilePackageNames = %v, want single zzz entry from aaa import", got)
 			}
 		})
 
@@ -2766,7 +2809,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 				NoLib:            core.TSTrue,
 				Module:           core.ModuleKindESNext,
 				ModuleResolution: core.ModuleResolutionKindBundler,
-				TypeRoots:        []string{"./项目/node_modules/overrides", "./项目/node_modules/@types"},
+				TypeRoots:        []tspath.RootedDirectoryPath{"./项目/node_modules/overrides", "./项目/node_modules/@types"},
 				Types:            []string{"*"},
 			}, "项目/main.ts", map[string]string{
 				"项目/node_modules/overrides/package.json":      `{"name":"overrides","version":"1.0.0"}`,
@@ -2788,7 +2831,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{"./types"},
+			TypeRoots:        []tspath.RootedDirectoryPath{"./types"},
 			Types:            []string{"*"},
 		}, "main.ts", map[string]string{
 			"types/𠀀/package.json": `{"name":"first","version":"1.0.0","types":"../common.d.ts"}`,
@@ -2808,7 +2851,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			LibReplacement:   core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{"./node_modules/@types"},
+			TypeRoots:        []tspath.RootedDirectoryPath{"./node_modules/@types"},
 			Types:            []string{"*"},
 			SkipLibCheck:     core.TSTrue,
 		}, "main.ts", map[string]string{
@@ -2826,7 +2869,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			t.Fatalf("SourceFilePackageNames = %v, want @types/alpha/index.d.ts", got)
 		}
 		for _, name := range got {
-			if strings.HasPrefix(name, "runtime-alias/") {
+			if name == "runtime-alias" || strings.HasPrefix(name, "runtime-alias/") {
 				t.Fatalf("SourceFilePackageNames = %v, unexpectedly assigned alpha declaration to runtime-alias", got)
 			}
 		}
@@ -2838,7 +2881,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			LibReplacement:   core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{"./node_modules/@types"},
+			TypeRoots:        []tspath.RootedDirectoryPath{"./node_modules/@types"},
 			Types:            []string{"*"},
 			SkipLibCheck:     core.TSTrue,
 		}, "main.ts", map[string]string{
@@ -2866,7 +2909,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 				LibReplacement:   core.TSTrue,
 				Module:           core.ModuleKindESNext,
 				ModuleResolution: core.ModuleResolutionKindBundler,
-				TypeRoots:        []string{"./node_modules/@types"},
+				TypeRoots:        []tspath.RootedDirectoryPath{"./node_modules/@types"},
 				Types:            []string{"*"},
 				SkipLibCheck:     core.TSTrue,
 			}, "main.ts", map[string]string{
@@ -2880,8 +2923,8 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 				"main.ts": "export const fn = runAmbient;\n",
 			})
 			got := packageNames(prog)
-			if len(got) != 2 || !strings.HasPrefix(got[0], "@types/alpha") || got[1] != "@types/beta/index.d.ts" {
-				t.Fatalf("SourceFilePackageNames = %v, want [@types/alpha* @types/beta/index.d.ts]", got)
+			if len(got) != 2 || got[0] != "@types/alpha" || got[1] != "@types/beta/index.d.ts" {
+				t.Fatalf("SourceFilePackageNames = %v, want [@types/alpha @types/beta/index.d.ts]", got)
 			}
 		})
 
@@ -2891,7 +2934,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 				LibReplacement:   core.TSTrue,
 				Module:           core.ModuleKindESNext,
 				ModuleResolution: core.ModuleResolutionKindBundler,
-				TypeRoots:        []string{"./node_modules/@types"},
+				TypeRoots:        []tspath.RootedDirectoryPath{"./node_modules/@types"},
 				Types:            []string{"*"},
 				SkipLibCheck:     core.TSTrue,
 			}, "main.ts", map[string]string{
@@ -2955,7 +2998,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			TypeRoots:        []string{"./node_modules/company-types"},
+			TypeRoots:        []tspath.RootedDirectoryPath{"./node_modules/company-types"},
 			Types:            []string{"*", "alpha"},
 		}, "main.ts", map[string]string{
 			"node_modules/company-types/alpha.d.ts":      "/// <reference path=\"../sdk/index.d.ts\" />\ndeclare const ALPHA: number;\n",
@@ -3049,7 +3092,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
-			RootDirs:         []string{"./node_modules/gateway/views", "./generated/views"},
+			RootDirs:         []tspath.RootedDirectoryPath{"./node_modules/gateway/views", "./generated/views"},
 		}, "main.ts", map[string]string{
 			"node_modules/gateway/package.json": `{"name":"gateway","version":"1.0.0","types":"index.d.ts"}`,
 			"node_modules/gateway/index.d.ts":   "export { run } from './views/sdk';\n",
@@ -3188,7 +3231,7 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 					"node_modules/company-types/ambient/package.json": `{"name":"sdk","version":"1.0.0","types":"../ambient.ts"}`,
 					"main.ts": "export const fn = run;\n",
 				},
-				want: []string{"sdk/ts"},
+				want: []string{"sdk"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -3263,10 +3306,10 @@ func BenchmarkSourceFilePackageNamesThreeTypeRootsStandaloneOverrides(b *testing
 		NoLib:            core.TSTrue,
 		Module:           core.ModuleKindESNext,
 		ModuleResolution: core.ModuleResolutionKindBundler,
-		TypeRoots: []string{
-			tspath.ResolvePath(normDir, "node_modules/overrides"),
-			tspath.ResolvePath(normDir, "node_modules/middle"),
-			tspath.ResolvePath(normDir, "node_modules/last"),
+		TypeRoots: []tspath.RootedDirectoryPath{
+			tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/overrides")),
+			tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/middle")),
+			tspath.RootedDirectoryPath(tspath.ResolvePath(normDir, "node_modules/last")),
 		},
 		Types: []string{"*"},
 	}

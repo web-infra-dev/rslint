@@ -157,7 +157,7 @@ func TestNoUnnecessaryStringTrimEditDemand(t *testing.T) {
 	const source = `value.trim().endsWith("-");`
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/edit-demand.js",
-		Path:     "/edit-demand.js",
+		PathKey:  "/edit-demand.js",
 	}, source, core.ScriptKindJS)
 	comments := rule.NewCommentStore(sourceFile)
 	lintRule := no_unnecessary_string_trim.NoUnnecessaryStringTrimRule

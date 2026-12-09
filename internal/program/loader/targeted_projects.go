@@ -194,7 +194,7 @@ func (execution *targetedProjectExecution) rootFileIndex(index int) (*lintprogra
 		return nil, err
 	}
 	slot.rootFilesOnce.Do(func() {
-		slot.rootFiles = lintprogram.NewRootFileIndex(slot.config.FileNames(), execution.session.FS())
+		slot.rootFiles = lintprogram.NewRootFileIndex(rootedFilePathsToStrings(slot.config.FileNames()), execution.session.FS())
 	})
 	return slot.rootFiles, nil
 }
@@ -280,16 +280,12 @@ func (execution *targetedProjectExecution) predictedProjectPosition(
 	orderedProjectIndexes []int,
 	target target.File,
 ) int {
-	useCaseSensitive := true
-	if fsys := execution.session.FS(); fsys != nil {
-		useCaseSensitive = fsys.UseCaseSensitiveFileNames()
-	}
-	options := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: useCaseSensitive}
+	cs := utils.VFSCaseSensitivity(execution.session.FS())
 	bestPosition := -1
 	bestDirectoryLength := -1
 	for position, projectIndex := range orderedProjectIndexes {
 		directory := execution.plan.specs[projectIndex].programCwd
-		if !tspath.ContainsPath(directory, target.Path, options) {
+		if !tspath.ContainsPath(directory, target.Path, cs) {
 			continue
 		}
 		if len(directory) > bestDirectoryLength {
@@ -633,7 +629,7 @@ func (execution *targetedProjectExecution) validateActiveConfigs() error {
 func (execution *targetedProjectExecution) activeRootOwners(files []target.File, groups []projectTargetGroup) ([]int, []int) {
 	roots := make([][]string, len(execution.slots))
 	for index := range roots {
-		roots[index] = execution.slots[index].config.FileNames()
+		roots[index] = rootedFilePathsToStrings(execution.slots[index].config.FileNames())
 	}
 	// Ranking filters its groups, so retain the caller's complete projection.
 	rawOwners := directRootOwners(roots, files, execution.plan.targetProjects,

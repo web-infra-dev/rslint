@@ -57,7 +57,7 @@ var NoRestrictedPathsRule = rule.Rule{
 		// volume on macOS still gets a case-sensitive compare.
 		windows := runtime.GOOS == "windows"
 
-		currentFilename := ctx.SourceFile.FileName()
+		currentFilename := ctx.SourceFile.FileName().AsString()
 		matchingZones := make([]zone, 0, len(opts.zones))
 		for _, z := range opts.zones {
 			if isMatchingZone(z, basePath, currentFilename, windows) {
@@ -122,7 +122,10 @@ func resolveBasePath(ctx rule.RuleContext, configured string) string {
 	if configured == "" {
 		return tspath.NormalizePath(cwd)
 	}
-	return tspath.GetNormalizedAbsolutePath(configured, cwd)
+	if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		return tspath.GetNormalizedAbsolutePath(configured, tspath.RootedDirectoryPathFromPath(rootedCwd))
+	}
+	return tspath.ResolvePath(cwd, configured)
 }
 
 func parseOptions(options []any) ruleOptions {
@@ -378,7 +381,7 @@ func equalPathComponent(a string, b string, windows bool) bool {
 // pathComponents splits a path into its root plus segments, dropping the empty
 // trailing segment a path written with a trailing separator would produce.
 func pathComponents(p string) []string {
-	components := tspath.GetPathComponents(p, "")
+	components := tspath.GetPathComponents(p)
 	for len(components) > 1 && components[len(components)-1] == "" {
 		components = components[:len(components)-1]
 	}

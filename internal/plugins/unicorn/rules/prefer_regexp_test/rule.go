@@ -243,7 +243,7 @@ func (autofix *regexpAutofix) wasCompiled(node *ast.Node) bool {
 			continue
 		}
 		visited[current] = true
-		for _, declaration := range current.Declarations {
+		for _, declaration := range current.Declarations() {
 			if ast.IsVariableDeclaration(declaration) {
 				initializer := utils.SkipAssertionsAndParens(declaration.AsVariableDeclaration().Initializer)
 				if initializer != nil && ast.IsIdentifier(initializer) {

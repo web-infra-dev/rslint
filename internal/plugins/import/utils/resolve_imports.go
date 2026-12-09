@@ -3,6 +3,7 @@ package utils
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -81,19 +82,19 @@ type singlePackageImportFS struct {
 	probedTSX   []string
 }
 
-func (f *singlePackageImportFS) ReadFile(p string) (string, bool) {
-	if tspath.ComparePaths(p, f.pkgJSONPath, tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}) == 0 {
+func (f *singlePackageImportFS) ReadFile(p tspath.RootedFilePath) (string, bool) {
+	if tspath.ComparePaths(p.AsString(), f.pkgJSONPath, f.CaseSensitivity()) == 0 {
 		return f.pkgJSONText, true
 	}
-	if tspath.GetBaseFileName(p) == "package.json" {
-		return packagejson.ReadText(f.p, tspath.GetDirectoryPath(p))
+	if tspath.GetBaseFileName(p.AsString()) == "package.json" {
+		return packagejson.ReadText(f.p, tspath.GetDirectoryPath(p.AsString()))
 	}
 	return f.FS.ReadFile(p)
 }
 
-func (f *singlePackageImportFS) FileExists(p string) bool {
-	if tspath.FileExtensionIs(p, tspath.ExtensionTsx) {
-		f.probedTSX = append(f.probedTSX, p)
+func (f *singlePackageImportFS) FileExists(p tspath.RootedFilePath) bool {
+	if tspath.FileExtensionIs(p.AsString(), tspath.ExtensionTsx) {
+		f.probedTSX = append(f.probedTSX, p.AsString())
 	}
 	return f.FS.FileExists(p)
 }
@@ -103,9 +104,9 @@ func (f *singlePackageImportFS) probedTSXForStem(stem string) bool {
 		return false
 	}
 	target := stem + tspath.ExtensionTsx
-	compareOpts := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.UseCaseSensitiveFileNames()}
+	cs := f.CaseSensitivity()
 	for _, p := range f.probedTSX {
-		if tspath.ComparePaths(p, target, compareOpts) == 0 {
+		if tspath.ComparePaths(p, target, cs) == 0 {
 			return true
 		}
 	}
@@ -362,29 +363,41 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 	}
 	host := resolutionHost{
 		fs:               importFS,
-		currentDirectory: r.p.CurrentDirectory(),
+		currentDirectory: rootedDirectoryPath(r.p.CurrentDirectory()),
 	}
-	resolver := module.NewResolver(host, cloned, "", "", nil)
-	pkgAnchor := tspath.CombinePaths(r.pkgDir, "__rslint__.ts")
-	resolved, _ := resolver.ResolveModuleName(request, pkgAnchor, r.mode, nil)
+	resolver := module.NewResolver(module.ResolverOptions{
+		Host:            host,
+		CompilerOptions: cloned,
+	})
+	pkgAnchor, ok := tspath.TryRootedFilePathFromAbsolute(tspath.CombinePaths(r.pkgDir, "__rslint__.ts"))
+	if !ok {
+		return "", "", false
+	}
+	resolved, _, _ := resolver.ResolveModuleName(request, pkgAnchor, r.mode, nil)
 	if resolved == nil || !resolved.IsResolved() || r.isDisallowedArbitraryExtension(resolved.Extension) {
 		return "", "", false
 	}
-	logicalPath := resolved.OriginalPath
+	logicalPath := resolved.OriginalPath.AsString()
 	if logicalPath == "" {
-		logicalPath = resolved.ResolvedFileName
+		logicalPath = resolved.ResolvedFileName.AsString()
 	}
 	if alignJSX && len(importFS.probedTSX) > 0 && resolved.Extension == tspath.ExtensionTs && tspath.FileExtensionIs(logicalPath, tspath.ExtensionTs) && !tspath.FileExtensionIsOneOf(logicalPath, tspath.SupportedDeclarationExtensions) {
 		stem := tspath.RemoveExtension(logicalPath, tspath.ExtensionTs)
 		if importFS.probedTSXForStem(stem) {
 			dtsSibling := stem + tspath.ExtensionDts
 			jsxSibling := stem + tspath.ExtensionJsx
-			hasDTS := r.p.FS().FileExists(dtsSibling)
-			hasJSX := r.p.FS().FileExists(jsxSibling)
+			hasDTS := false
+			if rooted, ok := tspath.TryRootedFilePathFromAbsolute(dtsSibling); ok {
+				hasDTS = r.p.FS().FileExists(rooted)
+			}
+			hasJSX := false
+			if rooted, ok := tspath.TryRootedFilePathFromAbsolute(jsxSibling); ok {
+				hasJSX = r.p.FS().FileExists(rooted)
+			}
 			if hasDTS || hasJSX {
 				cloned.TraceResolution = core.TSTrue
-				_, traces := resolver.ResolveModuleName(request, pkgAnchor, r.mode, nil)
-				if resolvedFromJSXTarget(traces, logicalPath, r.options.ModuleSuffixes, r.p.FS().UseCaseSensitiveFileNames()) {
+				_, traces, _ := resolver.ResolveModuleName(request, pkgAnchor, r.mode, nil)
+				if resolvedFromJSXTarget(traces, logicalPath, r.options.ModuleSuffixes, r.p.FS().CaseSensitivity()) {
 					sibling := jsxSibling
 					ext := tspath.ExtensionJsx
 					if hasDTS {
@@ -399,25 +412,41 @@ func (r *hashImportState) resolveTSImportValue(request, key string, value hujson
 			}
 		}
 	}
+	resolvedFileName := resolved.ResolvedFileName.AsString()
 	if !r.options.PreserveSymlinks.IsTrue() {
-		return resolveSymlinkPreservingCase(r.p, resolved.ResolvedFileName), resolved.Extension, true
+		return resolveSymlinkPreservingCase(r.p, resolvedFileName), resolved.Extension, true
 	}
-	return resolved.ResolvedFileName, resolved.Extension, true
+	return resolvedFileName, resolved.Extension, true
+}
+
+func traceArgPath(arg any) string {
+	switch v := arg.(type) {
+	case string:
+		return v
+	case tspath.RootedFilePath:
+		return v.AsString()
+	case tspath.RootedPath:
+		return v.AsString()
+	case tspath.RootedDirectoryPath:
+		return v.AsString()
+	case fmt.Stringer:
+		return v.String()
+	}
+	return ""
 }
 
 // resolvedFromJSXTarget reports whether tsgo resolved logicalPath by stripping
 // a `.jsx` extension from that same file stem (covering direct paths, package
 // exports, main, and typesVersions while excluding directory index lookups and
 // appended extensions such as `view.jsx.ts`).
-func resolvedFromJSXTarget(traces []module.DiagAndArgs, logicalPath string, moduleSuffixes []string, caseSensitive bool) bool {
-	compareOpts := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: caseSensitive}
+func resolvedFromJSXTarget(traces []module.DiagAndArgs, logicalPath string, moduleSuffixes []string, cs tspath.CaseSensitivity) bool {
 	resolvedStem := tspath.RemoveExtension(logicalPath, tspath.ExtensionTs)
 	matchesStem := func(strippedStem string) bool {
-		if tspath.ComparePaths(resolvedStem, strippedStem, compareOpts) == 0 {
+		if tspath.ComparePaths(resolvedStem, strippedStem, cs) == 0 {
 			return true
 		}
 		for _, suffix := range moduleSuffixes {
-			if suffix != "" && tspath.ComparePaths(resolvedStem, strippedStem+suffix, compareOpts) == 0 {
+			if suffix != "" && tspath.ComparePaths(resolvedStem, strippedStem+suffix, cs) == 0 {
 				return true
 			}
 		}
@@ -428,15 +457,19 @@ func resolvedFromJSXTarget(traces []module.DiagAndArgs, logicalPath string, modu
 		switch entry.Message {
 		case diagnostics.File_name_0_has_a_1_extension_stripping_it:
 			if len(entry.Args) >= 2 {
-				candidate, _ := entry.Args[0].(string)
+				candidate := traceArgPath(entry.Args[0])
 				strippedExt, _ = entry.Args[1].(string)
-				strippedStem = tspath.RemoveExtension(candidate, strippedExt)
+				if strippedExt != "" && len(candidate) >= len(strippedExt) {
+					strippedStem = tspath.RemoveExtension(candidate, strippedExt)
+				} else {
+					strippedExt, strippedStem = "", ""
+				}
 			}
 		case diagnostics.File_0_does_not_exist:
 			// Still probing extensions for the same stripped candidate.
 		case diagnostics.File_0_exists_use_it_as_a_name_resolution_result:
 			if len(entry.Args) >= 1 {
-				if file, _ := entry.Args[0].(string); tspath.ComparePaths(file, logicalPath, compareOpts) == 0 {
+				if file := traceArgPath(entry.Args[0]); tspath.ComparePaths(file, logicalPath, cs) == 0 {
 					return strippedExt == tspath.ExtensionJsx && matchesStem(strippedStem)
 				}
 			}
@@ -500,7 +533,7 @@ func (r *hashImportState) eval(value hujson.Value) (string, importTargetState) {
 }
 
 func hasInvalidRelativeSegments(target string) bool {
-	parts := tspath.GetPathComponents(target, "")
+	parts := tspath.GetPathComponents(target)
 	return len(parts) > 2 && (slices.Contains(parts[2:], "..") || slices.Contains(parts[2:], ".") || slices.Contains(parts[2:], "node_modules"))
 }
 
@@ -515,7 +548,7 @@ func (r *hashImportState) evalString(target string) (string, importTargetState) 
 		if hasInvalidRelativeSegments(stripFragment(stripQuery(target))) {
 			return "", importTargetInvalid
 		}
-		subpathParts := tspath.GetPathComponents(stripFragment(stripQuery(r.subpath)), "")
+		subpathParts := tspath.GetPathComponents(stripFragment(stripQuery(r.subpath)))
 		if slices.Contains(subpathParts, "..") || slices.Contains(subpathParts, ".") || slices.Contains(subpathParts, "node_modules") {
 			return "", importTargetInvalid
 		}
@@ -640,23 +673,24 @@ func resolveExactNodeModulesFile(p *program.Program, pkgDir, pkgReq string, opti
 		tspath.FileExtensionIsOneOf(pkgReq, tspath.SupportedJSExtensionsFlat) {
 		return "", false
 	}
-	compareOpts := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: p.FS().UseCaseSensitiveFileNames()}
+	cs := p.FS().CaseSensitivity()
 	found, _ := tspath.ForEachAncestorDirectory(pkgDir, func(dir string) (string, bool) {
 		if tspath.GetBaseFileName(dir) == "node_modules" {
 			return "", false
 		}
 		pkgRoot := tspath.NormalizePath(tspath.CombinePaths(dir, "node_modules", packageName))
-		if !p.FS().DirectoryExists(pkgRoot) {
+		rootedPkgRoot, ok := tspath.TryRootedPathFromAbsolute(pkgRoot)
+		if !ok || !p.FS().DirectoryExists(tspath.RootedDirectoryPath(rootedPkgRoot)) {
 			return "", false
 		}
 		if packageHasExports(p, pkgRoot) {
 			return "", true
 		}
 		candidate := tspath.NormalizePath(tspath.CombinePaths(dir, "node_modules", pkgReq))
-		if !tspath.ContainsPath(pkgRoot, candidate, compareOpts) {
+		if !tspath.ContainsPath(pkgRoot, candidate, cs) {
 			return "", true
 		}
-		if p.FS().FileExists(candidate) {
+		if rootedCandidate, ok := tspath.TryRootedFilePathFromAbsolute(candidate); ok && p.FS().FileExists(rootedCandidate) {
 			if options != nil && options.PreserveSymlinks.IsTrue() {
 				return candidate, true
 			}

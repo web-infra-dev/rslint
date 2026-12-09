@@ -214,7 +214,7 @@ type projectTargetConfig struct {
 func (resolver *Resolver) resolveProjectTargetConfigs(files []target.File, workers int) []projectTargetConfig {
 	configs := make([]projectTargetConfig, len(files))
 	chunkSize := (len(files) + workers - 1) / workers
-	work := core.NewWorkGroup(false)
+	work := core.NewWorkGroup(0)
 	for start := 0; start < len(files); start += chunkSize {
 		end := min(start+chunkSize, len(files))
 		work.Queue(func() {
@@ -268,8 +268,10 @@ func normalizeSourceTargetMappings(
 func authoritativePath(filePath string, fsys vfs.FS) string {
 	filePath = tspath.NormalizePath(filePath)
 	if fsys != nil {
-		if realPath := fsys.Realpath(filePath); realPath != "" {
-			return tspath.NormalizePath(realPath)
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(filePath); ok {
+			if realPath := fsys.Realpath(rooted); realPath != "" {
+				return tspath.NormalizePath(realPath.AsString())
+			}
 		}
 	}
 	return filePath

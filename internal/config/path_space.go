@@ -41,10 +41,8 @@ func ResolveConfigFilePathSpaceForTarget(
 		return filePath, ""
 	}
 	physicalConfigDir := configDir
-	if fsys != nil {
-		if realPath := fsys.Realpath(configDir); realPath != "" {
-			physicalConfigDir = tspath.NormalizePath(realPath)
-		}
+	if realPath := utils.VFSRealpath(fsys, configDir); realPath != "" {
+		physicalConfigDir = tspath.NormalizePath(realPath)
 	}
 
 	return resolveConfigPathSpaceWithCanonicalParent(
@@ -72,13 +70,11 @@ func ResolveConfigDirectoryPathSpace(directory string, configDir string, fsys vf
 	}
 	physicalConfigDir := configDir
 	canonicalDirectory := directory
-	if fsys != nil {
-		if realPath := fsys.Realpath(configDir); realPath != "" {
-			physicalConfigDir = tspath.NormalizePath(realPath)
-		}
-		if realPath := fsys.Realpath(directory); realPath != "" {
-			canonicalDirectory = tspath.NormalizePath(realPath)
-		}
+	if realPath := utils.VFSRealpath(fsys, configDir); realPath != "" {
+		physicalConfigDir = tspath.NormalizePath(realPath)
+	}
+	if realPath := utils.VFSRealpath(fsys, directory); realPath != "" {
+		canonicalDirectory = tspath.NormalizePath(realPath)
 	}
 	// A requested directory that physically contains the config root selects
 	// that complete config-owned tree. Retain the physical containment pair so
@@ -110,7 +106,7 @@ func ResolveConfigDirectoryPathSpace(directory string, configDir string, fsys vf
 func verifiedConfigAliasAncestors(configDir string, physicalConfigDir string, fsys vfs.FS) []string {
 	var lookup func(string) string
 	if fsys != nil {
-		lookup = fsys.Realpath
+		lookup = func(path string) string { return utils.VFSRealpath(fsys, path) }
 	}
 	return verifiedConfigAliasAncestorsWithLookup(configDir, physicalConfigDir, fsys, lookup)
 }
@@ -233,11 +229,11 @@ func resolveConfigPathSpaceWithCanonicalParent(
 			for remaining := relative; remaining != ""; remaining = tspath.GetDirectoryPath(remaining) {
 				aliasRoot = tspath.GetDirectoryPath(aliasRoot)
 			}
-			if realRoot := fsys.Realpath(aliasRoot); realRoot != "" &&
+			if realRoot := utils.VFSRealpath(fsys, aliasRoot); realRoot != "" &&
 				tspath.ComparePaths(
 					tspath.NormalizePath(realRoot),
 					physicalConfigDir,
-					tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true},
+					tspath.CaseSensitive,
 				) == 0 {
 				return tspath.ResolvePath(physicalConfigDir, relative), physicalConfigDir
 			}
@@ -250,10 +246,8 @@ func resolveConfigPathSpaceWithCanonicalParent(
 	}
 	if physicalFilePath == "" {
 		physicalFilePath = filePath
-		if fsys != nil {
-			if realPath := fsys.Realpath(filePath); realPath != "" {
-				physicalFilePath = tspath.NormalizePath(realPath)
-			}
+		if realPath := utils.VFSRealpath(fsys, filePath); realPath != "" {
+			physicalFilePath = tspath.NormalizePath(realPath)
 		}
 	}
 	if _, caseAlias := RelativePathWithinConfigRoot(filePath, configDir, false); caseAlias {
@@ -319,7 +313,7 @@ func expectedPhysicalFileFromLexicalPathWithCanonicalParent(
 	expectedPhysicalFile := filePath
 	physicalParent := canonicalParentPath
 	if physicalParent == "" && fsys != nil {
-		physicalParent = fsys.Realpath(tspath.GetDirectoryPath(filePath))
+		physicalParent = utils.VFSRealpath(fsys, tspath.GetDirectoryPath(filePath))
 	}
 	if physicalParent == "" {
 		return expectedPhysicalFile
@@ -347,7 +341,7 @@ func hasDistinctFileIdentityWithCanonicalParent(
 			fsys,
 		),
 		canonicalPath,
-		tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true},
+		tspath.CaseSensitive,
 	) != 0
 }
 
@@ -370,17 +364,14 @@ func RelativePathWithinConfigRoot(filePath string, configDir string, useCaseSens
 	}
 	filePath = utils.NormalizeAbsoluteDrive(filePath)
 	configDir = utils.NormalizeAbsoluteDrive(configDir)
-	options := tspath.ComparePathsOptions{
-		CurrentDirectory:          configDir,
-		UseCaseSensitiveFileNames: useCaseSensitive,
-	}
-	if tspath.ComparePaths(filePath, configDir, options) == 0 {
+	cs := utils.CaseSensitivityFromBool(useCaseSensitive)
+	if tspath.ComparePaths(filePath, configDir, cs) == 0 {
 		return "", true
 	}
-	if !tspath.StartsWithDirectory(filePath, configDir, useCaseSensitive) {
+	if !tspath.StartsWithDirectory(filePath, configDir, cs) {
 		return "", false
 	}
-	return tspath.GetRelativePathFromDirectory(configDir, filePath, options), true
+	return tspath.GetRelativePathFromDirectory(configDir, filePath, cs), true
 }
 
 // isPathWithinNormalizedRoot checks containment for already-normalized paths,
@@ -388,5 +379,5 @@ func RelativePathWithinConfigRoot(filePath string, configDir string, useCaseSens
 func isPathWithinNormalizedRoot(filePath string, root string) bool {
 	filePath = utils.NormalizeAbsoluteDrive(filePath)
 	root = utils.NormalizeAbsoluteDrive(root)
-	return filePath == root || tspath.StartsWithDirectory(filePath, root, true)
+	return filePath == root || tspath.StartsWithDirectory(filePath, root, tspath.CaseSensitive)
 }

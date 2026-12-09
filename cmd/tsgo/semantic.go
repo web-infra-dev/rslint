@@ -26,6 +26,11 @@ func getAliasedSymbol(recv *checker.Checker, symbol *ast.Symbol) *ast.Symbol
 type CString = []byte
 type SourceFileId = int
 
+// SymbolId is a dense per-program wire identifier (1..N; 0 means absent).
+// TypeScript 7.1's SymbolIdGenerator assigns 49-bit block IDs (>= 0x1_0000_0000_0000),
+// so cmd/tsgo assigns compact 32-bit IDs to keep the CBOR wire format and tsgo-client u32 API stable.
+type SymbolId = uint32
+
 // NodeReference uniquely identifies a node by file name and span.
 type NodeReference struct {
 	SourceFileId SourceFileId `json:"sourcefile_id"`
@@ -33,23 +38,23 @@ type NodeReference struct {
 	End          int          `json:"end"`
 }
 type SymbolInfo struct {
-	Id         ast.SymbolId `json:"id"`
-	Name       CString      `json:"name"`
-	Flags      int          `json:"flags"`
-	CheckFlags int          `json:"check_flags"`
+	Id         SymbolId `json:"id"`
+	Name       CString  `json:"name"`
+	Flags      int      `json:"flags"`
+	CheckFlags int      `json:"check_flags"`
 	// Declaration node reference (if available)
 	Decl *NodeReference `json:"decl,omitempty"`
 }
 type ExternalSymbol struct {
-	SymbolId  ast.SymbolId `json:"symbol_id"`
-	Namespace CString      `json:"namespace"`
-	Name      CString      `json:"name"`
+	SymbolId  SymbolId `json:"symbol_id"`
+	Namespace CString  `json:"namespace"`
+	Name      CString  `json:"name"`
 }
 type TypeInfo struct {
 	Id          checker.TypeId `json:"id"`
 	Flags       int            `json:"flags"`
 	ObjectFlags int            `json:"object_flags,omitempty"`
-	Symbol      ast.SymbolId   `json:"symbol,omitempty"`
+	Symbol      SymbolId       `json:"symbol,omitempty"`
 }
 type SymbolTable = map[NodeReference]SymbolInfo
 type TypeTable = map[NodeReference]TypeInfo
@@ -139,14 +144,14 @@ type PrimTypes struct {
 	Never     checker.TypeId `json:"never"`
 }
 type Semantic struct {
-	Symtab       map[ast.SymbolId]SymbolInfo     `json:"symtab"`
-	Typetab      map[checker.TypeId]TypeInfo     `json:"typetab"`
-	Sym2type     map[ast.SymbolId]checker.TypeId `json:"sym2type"`
-	AliasSymbols map[ast.SymbolId]ast.SymbolId   `json:"alias_symbols"`
+	Symtab       map[SymbolId]SymbolInfo     `json:"symtab"`
+	Typetab      map[checker.TypeId]TypeInfo `json:"typetab"`
+	Sym2type     map[SymbolId]checker.TypeId `json:"sym2type"`
+	AliasSymbols map[SymbolId]SymbolId       `json:"alias_symbols"`
 	// SymbolTargets maps instantiated symbols to their original merged declarations.
 	// Node2sym and Sym2type retain the instantiated symbol and its concrete type.
-	SymbolTargets map[ast.SymbolId]ast.SymbolId  `json:"symbol_targets"`
-	Node2sym      map[NodeReference]ast.SymbolId `json:"node2sym"`
+	SymbolTargets map[SymbolId]SymbolId      `json:"symbol_targets"`
+	Node2sym      map[NodeReference]SymbolId `json:"node2sym"`
 	// Node2module maps import specifiers without module symbols to resolved source file IDs.
 	Node2module map[NodeReference]SourceFileId   `json:"node2module"`
 	Node2type   map[NodeReference]checker.TypeId `json:"node2type"`
@@ -154,36 +159,55 @@ type Semantic struct {
 	Primtypes   PrimTypes                        `json:"primtypes"`
 	// ShorthandSymbols maps node reference to the value symbol for shorthand property assignments
 	// (node -> value_symbol_id)
-	ShorthandSymbols map[NodeReference]ast.SymbolId `json:"shorthand_symbols"`
+	ShorthandSymbols map[NodeReference]SymbolId `json:"shorthand_symbols"`
 	// ShorthandBindingSymbols maps local shorthand object binding symbols to the property symbols they read.
-	ShorthandBindingSymbols map[ast.SymbolId]ast.SymbolId `json:"shorthand_binding_symbols"`
+	ShorthandBindingSymbols map[SymbolId]SymbolId `json:"shorthand_binding_symbols"`
 	// ParameterPropertySymbols maps a parameter property name node to the other symbol declared at that location.
 	// The primary symbol remains recorded in Node2sym.
-	ParameterPropertySymbols map[NodeReference]ast.SymbolId `json:"parameter_property_symbols"`
+	ParameterPropertySymbols map[NodeReference]SymbolId `json:"parameter_property_symbols"`
 	// ExternalSymbols contains shallow global names and qualified external declarations.
 	// External declarations include standard library interface and constructor members.
 	// Dependency declarations include private module, namespace and class members.
 	// Dependency namespaces use package names, without import subpath suffixes.
 	// Multiple entries can refer to the same symbol ID through aliases or re-exports.
 	ExternalSymbols []ExternalSymbol `json:"external_symbols"`
+
+	symbolIDs    map[*ast.Symbol]SymbolId
+	nextSymbolID SymbolId
+}
+
+func (s *Semantic) symbolID(symbol *ast.Symbol) SymbolId {
+	if symbol == nil {
+		return 0
+	}
+	if s.symbolIDs == nil {
+		s.symbolIDs = make(map[*ast.Symbol]SymbolId)
+	}
+	if id, ok := s.symbolIDs[symbol]; ok {
+		return id
+	}
+	s.nextSymbolID++
+	s.symbolIDs[symbol] = s.nextSymbolID
+	return s.nextSymbolID
 }
 
 func NewSemantic() Semantic {
 	return Semantic{
-		Symtab:                   make(map[ast.SymbolId]SymbolInfo),
+		Symtab:                   make(map[SymbolId]SymbolInfo),
 		Typetab:                  make(map[checker.TypeId]TypeInfo),
-		Sym2type:                 make(map[ast.SymbolId]checker.TypeId),
-		AliasSymbols:             make(map[ast.SymbolId]ast.SymbolId),
-		SymbolTargets:            make(map[ast.SymbolId]ast.SymbolId),
-		Node2sym:                 make(map[NodeReference]ast.SymbolId),
+		Sym2type:                 make(map[SymbolId]checker.TypeId),
+		AliasSymbols:             make(map[SymbolId]SymbolId),
+		SymbolTargets:            make(map[SymbolId]SymbolId),
+		Node2sym:                 make(map[NodeReference]SymbolId),
 		Node2module:              make(map[NodeReference]SourceFileId),
 		Node2type:                make(map[NodeReference]checker.TypeId),
 		NodeFlags:                make(map[NodeReference]uint32),
-		ShorthandSymbols:         make(map[NodeReference]ast.SymbolId),
-		ShorthandBindingSymbols:  make(map[ast.SymbolId]ast.SymbolId),
-		ParameterPropertySymbols: make(map[NodeReference]ast.SymbolId),
+		ShorthandSymbols:         make(map[NodeReference]SymbolId),
+		ShorthandBindingSymbols:  make(map[SymbolId]SymbolId),
+		ParameterPropertySymbols: make(map[NodeReference]SymbolId),
 		ExternalSymbols:          []ExternalSymbol{},
 		Primtypes:                PrimTypes{},
+		symbolIDs:                make(map[*ast.Symbol]SymbolId),
 	}
 }
 func initPrimitiveTypes(tc *checker.Checker, semantic *Semantic) {
@@ -248,22 +272,22 @@ func CollectSemanticInFile(program *compiler.Program, tc *checker.Checker, file 
 	// Type symbols such as anonymous type literals are not necessarily returned by
 	// GetSymbolAtLocation while walking the AST. Record them when they are reached
 	// through a type so every non-zero TypeInfo.Symbol has a Symtab entry.
-	var recordSymbolInfo func(symbol *ast.Symbol) ast.SymbolId
-	recordSymbolInfo = func(symbol *ast.Symbol) ast.SymbolId {
+	var recordSymbolInfo func(symbol *ast.Symbol) SymbolId
+	recordSymbolInfo = func(symbol *ast.Symbol) SymbolId {
 		if symbol == nil {
 			return 0
 		}
 
-		symbolID := ast.GetSymbolId(symbol)
+		symbolID := semantic.symbolID(symbol)
 		if _, exists := semantic.Symtab[symbolID]; !exists {
 			semantic.Symtab[symbolID] = SymbolInfo{
 				Id:         symbolID,
-				Name:       sanitizeSymbolName(symbol.Name),
-				Flags:      int(symbol.Flags),
-				CheckFlags: int(symbol.CheckFlags),
-				Decl:       nodeReference(symbol.ValueDeclaration),
+				Name:       sanitizeSymbolName(symbol.Name()),
+				Flags:      int(symbol.Flags()),
+				CheckFlags: int(symbol.CheckFlags()),
+				Decl:       nodeReference(symbol.ValueDeclaration()),
 			}
-			if symbol.CheckFlags&ast.CheckFlagsInstantiated != 0 {
+			if symbol.CheckFlags()&ast.CheckFlagsInstantiated != 0 {
 				target := tc.GetMergedSymbol(tc.GetTargetSymbol(symbol))
 				if target != nil && target != symbol {
 					semantic.SymbolTargets[symbolID] = recordSymbolInfo(target)
@@ -279,7 +303,7 @@ func CollectSemanticInFile(program *compiler.Program, tc *checker.Checker, file 
 		}
 
 		typeID := ty.Id()
-		var symbolID ast.SymbolId
+		var symbolID SymbolId
 		if symbol := ty.Symbol(); symbol != nil {
 			symbolID = recordSymbolInfo(symbol)
 		}
@@ -302,12 +326,12 @@ func CollectSemanticInFile(program *compiler.Program, tc *checker.Checker, file 
 
 		return typeID
 	}
-	recordSymbol := func(symbol *ast.Symbol) (ast.SymbolId, checker.TypeId, bool) {
+	recordSymbol := func(symbol *ast.Symbol) (SymbolId, checker.TypeId, bool) {
 		if symbol == nil {
 			return 0, 0, false
 		}
 
-		symbolID := ast.GetSymbolId(symbol)
+		symbolID := semantic.symbolID(symbol)
 		if typeID, exists := semantic.Sym2type[symbolID]; exists {
 			recordSymbolInfo(symbol)
 			return symbolID, typeID, true
@@ -354,9 +378,9 @@ func CollectSemanticInFile(program *compiler.Program, tc *checker.Checker, file 
 
 					// A merged symbol can contain both a local value and an imported type.
 					// Value references must keep the local symbol instead of resolving the alias.
-					if symbol.Flags&ast.SymbolFlagsAlias != 0 && symbol.Flags&ast.SymbolFlagsValue == 0 {
+					if symbol.Flags()&ast.SymbolFlagsAlias != 0 && symbol.Flags()&ast.SymbolFlagsValue == 0 {
 						if aliasedSymbol := getAliasedSymbol(tc, symbol); aliasedSymbol != nil {
-							aliased_id := ast.GetSymbolId(aliasedSymbol)
+							aliased_id := semantic.symbolID(aliasedSymbol)
 							if aliased_id != sym_id {
 								semantic.AliasSymbols[sym_id] = aliased_id
 								if _, _, ok := recordSymbol(aliasedSymbol); !ok {
@@ -374,7 +398,7 @@ func CollectSemanticInFile(program *compiler.Program, tc *checker.Checker, file 
 				node.Parent.ModuleSpecifier() == node {
 				resolved := program.GetResolvedModuleFromModuleSpecifier(file, node)
 				if resolved != nil && resolved.IsResolved() {
-					if target := program.GetSourceFileForResolvedModule(resolved.ResolvedFileName); target != nil {
+					if target := program.GetSourceFileForResolvedModule(resolved); target != nil {
 						if targetID, ok := sourceFileIds[target]; ok {
 							semantic.Node2module[key] = targetID
 						}
@@ -384,7 +408,7 @@ func CollectSemanticInFile(program *compiler.Program, tc *checker.Checker, file 
 
 			// Collect shorthand assignment value symbol
 			if valueSymbol := tc.GetShorthandAssignmentValueSymbol(node); valueSymbol != nil {
-				value_sym_id := ast.GetSymbolId(valueSymbol)
+				value_sym_id := semantic.symbolID(valueSymbol)
 				semantic.ShorthandSymbols[key] = value_sym_id
 				recordSymbol(valueSymbol)
 			}
@@ -399,7 +423,7 @@ func CollectSemanticInFile(program *compiler.Program, tc *checker.Checker, file 
 					node.Parent.Name() == node && ast.IsObjectBindingPattern(pattern) {
 					if patternType := tc.GetTypeAtLocation(pattern); patternType != nil {
 						if propertySymbol := tc.GetPropertyOfType(patternType, node.Text()); propertySymbol != nil {
-							propertySymbolID := ast.GetSymbolId(propertySymbol)
+							propertySymbolID := semantic.symbolID(propertySymbol)
 							if localSymbolID, ok := semantic.Node2sym[key]; ok {
 								semantic.ShorthandBindingSymbols[localSymbolID] = propertySymbolID
 							}
@@ -415,7 +439,7 @@ func CollectSemanticInFile(program *compiler.Program, tc *checker.Checker, file 
 					if nameKey := nodeReference(name); nameKey != nil {
 						parameterSymbol, _ := tc.GetSymbolsOfParameterPropertyDeclaration(node, name.Text())
 						if parameterSymbol != nil {
-							parameterSymbolID := ast.GetSymbolId(parameterSymbol)
+							parameterSymbolID := semantic.symbolID(parameterSymbol)
 							semantic.ParameterPropertySymbols[*nameKey] = parameterSymbolID
 							recordSymbol(parameterSymbol)
 						}

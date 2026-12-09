@@ -443,9 +443,9 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		// The low-level Config API keeps its ConfigDirectory-relative contract.
 		responsePathBase = currentDirectory
 	}
-	comparePathOptions := tspath.ComparePathsOptions{
-		CurrentDirectory:          responsePathBase,
-		UseCaseSensitiveFileNames: true,
+	var responsePathBaseDir tspath.RootedDirectoryPath
+	if rootedBase, ok := tspath.TryRootedPathFromAbsolute(responsePathBase); ok {
+		responsePathBaseDir = tspath.RootedDirectoryPathFromPath(rootedBase)
 	}
 
 	// Resolve the exact lint target set and load one unified Program sequence.
@@ -649,7 +649,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 				SingleThreaded:   false, // Don't use single-threaded mode for IPC
 				Cwd:              currentDirectory,
 				RulesForFile: func(sourceFile *ast.SourceFile) []rule.ConfiguredRule {
-					return fileConfigResolver.EnabledRulesForSourcePath(sourceFile.FileName())
+					return fileConfigResolver.EnabledRulesForSourcePath(sourceFile.FileName().AsString())
 				},
 			},
 			Target: linter.TargetProjection{
@@ -890,14 +890,14 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	// The shared result uses absolute stable target identities. Copy it into the
 	// API's caller-visible relative path space only after all producers joined.
 	for index := range diagnostics {
-		diagnostics[index].FilePath = tspath.ConvertToRelativePath(diagnostics[index].FilePath, comparePathOptions)
+		diagnostics[index].FilePath = tspath.ConvertToRelativePath(diagnostics[index].FilePath, responsePathBaseDir, tspath.CaseSensitive)
 	}
 
 	// Track every selected target, including syntax-error and zero-rule files,
 	// from the prepared plan rather than diagnostic/GetRules side effects.
 	sourceFiles := make(map[string]*ast.SourceFile, len(pipelineResult.Observation.Native.Files))
 	for _, lintedFile := range pipelineResult.Observation.Native.Files {
-		responsePath := tspath.ConvertToRelativePath(lintedFile.Path, comparePathOptions)
+		responsePath := tspath.ConvertToRelativePath(lintedFile.Path, responsePathBaseDir, tspath.CaseSensitive)
 		sourceFiles[responsePath] = lintedFile.SourceFile
 	}
 
@@ -914,7 +914,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		if len(applied.FinalSources) > 0 {
 			output = make(map[string]string, len(applied.FinalSources))
 			for _, source := range applied.FinalSources {
-				output[tspath.ConvertToRelativePath(source.Path, comparePathOptions)] = source.Text
+				output[tspath.ConvertToRelativePath(source.Path, responsePathBaseDir, tspath.CaseSensitive)] = source.Text
 			}
 		}
 		if len(output) == 0 {

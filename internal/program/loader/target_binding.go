@@ -123,7 +123,7 @@ func directRootProgramOwners(
 	roots := make([][]string, len(set.compilerPrograms))
 	for index, program := range set.compilerPrograms {
 		if program != nil && program.CommandLine() != nil {
-			roots[index] = program.CommandLine().FileNames()
+			roots[index] = rootedFilePathsToStrings(program.CommandLine().FileNames())
 		}
 	}
 	return directRootOwners(roots, targets, set.targetProjects, groups, fsys, singleThreaded)
@@ -319,7 +319,7 @@ func bindTargetToProgram(
 	if sourceFile == nil {
 		return false
 	}
-	sourcePath := sourceFile.FileName()
+	sourcePath := sourceFile.FileName().AsString()
 	binding.TargetsByProgram[programIndex] = append(binding.TargetsByProgram[programIndex], sourcePath)
 	storeSourceTargetMapping(binding.LintTargetBySourcePath, sourcePath, target.CanonicalPath, target)
 	return true

@@ -119,7 +119,7 @@ func indexedNodeReference(f *ast.SourceFile, table *encoder.NodeIndexTable, n *a
 	if index == 0 {
 		return nil
 	}
-	return &NodeRef{File: f.FileName(), Index: index}
+	return &NodeRef{File: f.FileName().AsString(), Index: index}
 }
 
 func resolveNode(f *ast.SourceFile, node NodeRef) (*ast.Node, error) {
@@ -328,12 +328,12 @@ func publicDeclarationNode(decl *ast.Node) *ast.Node {
 
 // Choose the authored value, or the first declaration for a type-only link.
 func symbolTargetDeclaration(symbol *ast.Symbol) *ast.Node {
-	value := symbol.ValueDeclaration
+	value := symbol.ValueDeclaration()
 	if value != nil && !isJSDocOverloadDeclaration(value) {
 		return publicDeclarationNode(value)
 	}
 	afterValue := value == nil
-	for _, decl := range symbol.Declarations {
+	for _, decl := range symbol.Declarations() {
 		if afterValue && !isJSDocOverloadDeclaration(decl) {
 			return publicDeclarationNode(decl)
 		}
@@ -345,8 +345,8 @@ func symbolTargetDeclaration(symbol *ast.Symbol) *ast.Node {
 }
 
 func symbolDeclarations(symbol *ast.Symbol, snapshot bool) ([]*ast.Node, *ast.Node) {
-	nodes := symbol.Declarations
-	value := symbol.ValueDeclaration
+	nodes := symbol.Declarations()
+	value := symbol.ValueDeclaration()
 	var kept []*ast.Node
 	start := 0
 	useImplementation := false

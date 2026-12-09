@@ -40,23 +40,24 @@ type countingFS struct {
 	srcTSChecks  atomic.Int64
 }
 
-func (f *countingFS) FileExists(p string) bool {
+func (f *countingFS) FileExists(p tspath.RootedFilePath) bool {
 	f.fileChecks.Add(1)
-	if strings.Contains(p, "/node_modules/") && tspath.GetBaseFileName(p) == "package.json" {
+	raw := p.AsString()
+	if strings.Contains(raw, "/node_modules/") && tspath.GetBaseFileName(raw) == "package.json" {
 		f.depPkgChecks.Add(1)
 	}
-	if tspath.FileExtensionIs(p, tspath.ExtensionTs) && !tspath.FileExtensionIs(p, tspath.ExtensionDts) {
+	if tspath.FileExtensionIs(raw, tspath.ExtensionTs) && !tspath.FileExtensionIs(raw, tspath.ExtensionDts) {
 		f.srcTSChecks.Add(1)
 	}
 	return f.FS.FileExists(p)
 }
 
-func (f *countingFS) DirectoryExists(p string) bool {
+func (f *countingFS) DirectoryExists(p tspath.RootedDirectoryPath) bool {
 	f.dirChecks.Add(1)
 	return f.FS.DirectoryExists(p)
 }
 
-func (f *countingFS) ReadFile(p string) (string, bool) {
+func (f *countingFS) ReadFile(p tspath.RootedFilePath) (string, bool) {
 	f.readCount.Add(1)
 	return f.FS.ReadFile(p)
 }

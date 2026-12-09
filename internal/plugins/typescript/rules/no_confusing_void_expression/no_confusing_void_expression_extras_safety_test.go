@@ -645,7 +645,7 @@ return <button /> ? console.log(1) : console.log(2); }`,
 				kind = core.ScriptKindTSX
 			}
 			for _, code := range append([]string{item.test.Code}, item.test.Output...) {
-				file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: filename, Path: tspath.Path(filename)}, code, kind)
+				file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(filename), PathKey: tspath.PathKey(filename)}, code, kind)
 				if len(file.Diagnostics()) != 0 {
 					t.Fatalf("safety fixture must parse without errors: %v\n%s", file.Diagnostics(), code)
 				}

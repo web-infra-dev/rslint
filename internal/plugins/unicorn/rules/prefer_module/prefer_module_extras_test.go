@@ -539,7 +539,7 @@ const arguments = require("w");`, FileName: "review.js", LanguageOptions: rule.L
 // them directly so that upstream's case-insensitive filename gate is tested.
 func TestPreferModuleFilenameSuffix(t *testing.T) {
 	for _, filename := range []string{"/example.cjs", "/example.cjS", "/example.CJS"} {
-		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: filename, Path: tspath.Path(filename)}, `"use strict"; require("x"); __dirname;`, core.ScriptKindJS)
+		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(filename), PathKey: tspath.PathKey(filename)}, `"use strict"; require("x"); __dirname;`, core.ScriptKindJS)
 		if listeners := prefer_module.PreferModuleRule.Run(rule.RuleContext{SourceFile: file}, nil); len(listeners) != 0 {
 			t.Errorf("%s: expected no listeners", filename)
 		}
@@ -561,7 +561,7 @@ func TestPreferModuleArtifactsFollowDemand(t *testing.T) {
 		{`let file = require("x");`, "/demand.js", "", 0},
 	} {
 		t.Run(test.code+test.filename, func(t *testing.T) {
-			file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: test.filename, Path: tspath.Path(test.filename)}, test.code, core.ScriptKindJS)
+			file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(test.filename), PathKey: tspath.PathKey(test.filename)}, test.code, core.ScriptKindJS)
 			globals := make(map[string]utils.GlobalAccess)
 			for name := range commonJSGlobals() {
 				globals[name] = utils.GlobalAccessReadonly

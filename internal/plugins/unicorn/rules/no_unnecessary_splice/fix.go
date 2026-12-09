@@ -197,6 +197,6 @@ func readsObjectLiteralGetter(effects *utils.StaticStringEvaluator, access *ast.
 	if !ok {
 		return false
 	}
-	member := object.Symbol().Members[key]
-	return member != nil && member.Flags&ast.SymbolFlagsGetAccessor != 0
+	member := object.Symbol().Members().Get(key)
+	return member != nil && member.Flags()&ast.SymbolFlagsGetAccessor != 0
 }

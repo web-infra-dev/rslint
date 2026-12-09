@@ -397,7 +397,7 @@ func (r *AsyncAssertionResolver) hasSameFileValueDecl(sym *ast.Symbol, includeAm
 		sf = r.sourceFile
 	}
 	found := false
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if isSameFileValueDecl(decl, sf, includeAmbient) {
 			found = true
 			break
@@ -447,7 +447,7 @@ func isSymbolTypedConstExpr(r *AsyncAssertionResolver, expr *ast.Node) bool {
 		}
 	}
 	res := false
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if decl == nil || decl.Kind != ast.KindVariableDeclaration {
 			continue
 		}
@@ -2209,7 +2209,7 @@ func (r *AsyncAssertionResolver) singleSameFileValueDecl(sym *ast.Symbol) *ast.N
 		sf = r.sourceFile
 	}
 	var found *ast.Node
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if !isSameFileRuntimeValueDecl(decl, sf) {
 			continue
 		}
@@ -3175,7 +3175,7 @@ func (r *AsyncAssertionResolver) isSourceOnlySafeNodeModuleExpr(expr *ast.Node, 
 		return false
 	}
 	matched := false
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if !isSameFileValueDecl(decl, r.sourceFile, true) {
 			continue
 		}
@@ -3243,7 +3243,7 @@ func (r *AsyncAssertionResolver) isSourceOnlySafeCreateRequireExpr(expr *ast.Nod
 		return false
 	}
 	matched := false
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if !isSameFileValueDecl(decl, r.sourceFile, true) {
 			continue
 		}
@@ -3312,7 +3312,7 @@ func (r *AsyncAssertionResolver) isSourceOnlySafeRequireSymbol(sym *ast.Symbol) 
 	}
 	safe := true
 	runtimeCount := 0
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if !isSameFileValueDecl(decl, sf, true) {
 			continue
 		}
@@ -3434,7 +3434,7 @@ func (r *AsyncAssertionResolver) testFrameworkNamespaceModuleSpec(node *ast.Node
 		}
 	}
 	var res cachedFrameworkNamespace
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if decl == nil {
 			continue
 		}
@@ -3506,7 +3506,7 @@ func (r *AsyncAssertionResolver) frameworkExportFlags(sym *ast.Symbol) uint8 {
 		}
 	}
 	var flags uint8
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if decl == nil {
 			continue
 		}
@@ -4168,7 +4168,7 @@ func (r *AsyncAssertionResolver) getGlobalGenericType(name string) *checker.Type
 		return nil
 	}
 	sym := r.typeChecker.GetGlobalSymbol(name, ast.SymbolFlagsType, nil)
-	if sym == nil || sym.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) == 0 {
+	if sym == nil || sym.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) == 0 {
 		return nil
 	}
 	t := r.typeChecker.GetDeclaredTypeOfSymbol(sym)
@@ -4343,7 +4343,7 @@ func isOptionalParamSymbol(sym *ast.Symbol) bool {
 	if sym == nil {
 		return false
 	}
-	decl := sym.ValueDeclaration
+	decl := sym.ValueDeclaration()
 	if decl == nil || decl.Kind != ast.KindParameter {
 		return false
 	}
@@ -4396,7 +4396,7 @@ func callableTypeHasIncompatibleExtraMembers(tc *checker.Checker, fnType *checke
 		if prop == nil {
 			continue
 		}
-		if prop.Flags&ast.SymbolFlagsOptional == 0 || (fnType != nil && tc.GetPropertyOfType(fnType, prop.Name) != nil) {
+		if prop.Flags()&ast.SymbolFlagsOptional == 0 || (fnType != nil && tc.GetPropertyOfType(fnType, prop.Name()) != nil) {
 			return true
 		}
 	}
@@ -4559,8 +4559,8 @@ func paramTypeNeverAcceptsFunction(tc *checker.Checker, fnType *checker.Type, t 
 			if prop == nil {
 				continue
 			}
-			existsOnFn := tc.GetPropertyOfType(fnType, prop.Name) != nil
-			if !existsOnFn && prop.Flags&ast.SymbolFlagsOptional == 0 {
+			existsOnFn := tc.GetPropertyOfType(fnType, prop.Name()) != nil
+			if !existsOnFn && prop.Flags()&ast.SymbolFlagsOptional == 0 {
 				hasRequiredMissing = true
 				break
 			}
@@ -4998,8 +4998,8 @@ func hasImplicitIndexSignature(tc *checker.Checker, t *checker.Type) bool {
 		return true
 	}
 	if sym := t.Symbol(); sym != nil &&
-		sym.Flags&(ast.SymbolFlagsObjectLiteral|ast.SymbolFlagsTypeLiteral|ast.SymbolFlagsEnum|ast.SymbolFlagsValueModule) != 0 &&
-		sym.Flags&ast.SymbolFlagsClass == 0 &&
+		sym.Flags()&(ast.SymbolFlagsObjectLiteral|ast.SymbolFlagsTypeLiteral|ast.SymbolFlagsEnum|ast.SymbolFlagsValueModule) != 0 &&
+		sym.Flags()&ast.SymbolFlagsClass == 0 &&
 		len(internalUtils.GetCallSignatures(tc, t)) == 0 &&
 		len(tc.GetSignaturesOfType(t, checker.SignatureKindConstruct)) == 0 {
 		return true
@@ -5083,12 +5083,12 @@ func (c *observableTypeComparator) symbolHasInternalAnnotation(sym *ast.Symbol) 
 	if c.resolver != nil {
 		return c.resolver.cachedSymbolHasInternalAnnotation(sym)
 	}
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if declHasInternalAnnotation(decl) {
 			return true
 		}
 	}
-	return sym.ValueDeclaration != nil && declHasInternalAnnotation(sym.ValueDeclaration)
+	return sym.ValueDeclaration() != nil && declHasInternalAnnotation(sym.ValueDeclaration())
 }
 
 func (c *observableTypeComparator) memberSymbolIsDeprecated(sym *ast.Symbol) bool {
@@ -5098,14 +5098,14 @@ func (c *observableTypeComparator) memberSymbolIsDeprecated(sym *ast.Symbol) boo
 	if c.resolver != nil {
 		return c.resolver.cachedMemberSymbolIsDeprecated(sym)
 	}
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if decl != nil && decl.Kind != ast.KindBindingElement && memberDeclIsDeprecated(decl) {
 			return true
 		}
 	}
-	return sym.ValueDeclaration != nil &&
-		sym.ValueDeclaration.Kind != ast.KindBindingElement &&
-		memberDeclIsDeprecated(sym.ValueDeclaration)
+	return sym.ValueDeclaration() != nil &&
+		sym.ValueDeclaration().Kind != ast.KindBindingElement &&
+		memberDeclIsDeprecated(sym.ValueDeclaration())
 }
 
 // isPureInlineTypeMember reports whether `decl` is a structural member or
@@ -5140,15 +5140,15 @@ func isPureInlineTypeMember(decl *ast.Node) bool {
 }
 
 func symbolIsPureInlineTypeMember(sym *ast.Symbol) bool {
-	if sym == nil || len(sym.Declarations) == 0 {
+	if sym == nil || len(sym.Declarations()) == 0 {
 		return false
 	}
-	for _, d := range sym.Declarations {
+	for _, d := range sym.Declarations() {
 		if !isPureInlineTypeMember(d) {
 			return false
 		}
 	}
-	return sym.ValueDeclaration == nil || isPureInlineTypeMember(sym.ValueDeclaration)
+	return sym.ValueDeclaration() == nil || isPureInlineTypeMember(sym.ValueDeclaration())
 }
 
 // symbolsInternalEmitCompatible reports whether switching emitted declaration
@@ -5186,7 +5186,7 @@ func nominalObjectSymbol(t *checker.Type) *ast.Symbol {
 	if sym == nil {
 		return nil
 	}
-	if sym.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface|ast.SymbolFlagsModule|ast.SymbolFlagsEnum) != 0 {
+	if sym.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface|ast.SymbolFlagsModule|ast.SymbolFlagsEnum) != 0 {
 		return sym
 	}
 	return nil
@@ -5382,8 +5382,8 @@ func (c *observableTypeComparator) equalObjectPropertiesAndIndexInfos(a *checker
 		if propA == nil {
 			continue
 		}
-		propB := c.tc.GetPropertyOfType(b, propA.Name)
-		if propB == nil || (propA.Flags&ast.SymbolFlagsOptional != 0) != (propB.Flags&ast.SymbolFlagsOptional != 0) {
+		propB := c.tc.GetPropertyOfType(b, propA.Name())
+		if propB == nil || (propA.Flags()&ast.SymbolFlagsOptional != 0) != (propB.Flags()&ast.SymbolFlagsOptional != 0) {
 			return false
 		}
 		readA := c.tc.GetTypeOfSymbol(propA)
@@ -5622,7 +5622,7 @@ func (r *AsyncAssertionResolver) cachedIsSymbolEmitAccessible(
 }
 
 func (t *declarationEmitTracker) TrackSymbol(symbol *ast.Symbol, enclosingDeclaration *ast.Node, meaning ast.SymbolFlags) bool {
-	if symbol == nil || symbol.Flags&ast.SymbolFlagsTypeParameter != 0 {
+	if symbol == nil || symbol.Flags()&ast.SymbolFlagsTypeParameter != 0 {
 		return false
 	}
 	t.symbols = append(t.symbols, symbol)
@@ -5756,13 +5756,13 @@ func (r *AsyncAssertionResolver) symbolSameFileNamespaces(sym *ast.Symbol) cache
 		scopes = append(scopes, ns)
 		return true
 	}
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if !add(decl) {
 			break
 		}
 	}
 	if ok {
-		add(sym.ValueDeclaration)
+		add(sym.ValueDeclaration())
 	}
 	res := cachedSameFileNamespaces{scopes: scopes, ok: ok}
 	if !ok {
@@ -7460,14 +7460,14 @@ func (r *AsyncAssertionResolver) cachedSymbolHasInternalAnnotation(sym *ast.Symb
 		}
 	}
 	res := false
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if r.cachedDeclHasInternalAnnotation(decl) {
 			res = true
 			break
 		}
 	}
-	if !res && sym.ValueDeclaration != nil {
-		res = r.cachedDeclHasInternalAnnotation(sym.ValueDeclaration)
+	if !res && sym.ValueDeclaration() != nil {
+		res = r.cachedDeclHasInternalAnnotation(sym.ValueDeclaration())
 	}
 	if r != nil {
 		if r.symbolInternalCache == nil {
@@ -7507,14 +7507,14 @@ func (r *AsyncAssertionResolver) cachedMemberSymbolIsDeprecated(sym *ast.Symbol)
 		}
 	}
 	res := false
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if decl != nil && decl.Kind != ast.KindBindingElement && r.cachedMemberDeclIsDeprecated(decl) {
 			res = true
 			break
 		}
 	}
-	if !res && sym.ValueDeclaration != nil && sym.ValueDeclaration.Kind != ast.KindBindingElement {
-		res = r.cachedMemberDeclIsDeprecated(sym.ValueDeclaration)
+	if !res && sym.ValueDeclaration() != nil && sym.ValueDeclaration().Kind != ast.KindBindingElement {
+		res = r.cachedMemberDeclIsDeprecated(sym.ValueDeclaration())
 	}
 	if r != nil {
 		if r.memberSymbolDeprecatedCache == nil {
@@ -8682,7 +8682,7 @@ func (r *AsyncAssertionResolver) containerTypeShadowFlags(cur *ast.Node) uint8 {
 				if clause == nil {
 					continue
 				}
-				if cc := clause.AsCaseOrDefaultClause(); cc != nil && cc.Statements != nil {
+				if cc := clause.CaseOrDefaultClauseData(); cc != nil && cc.Statements != nil {
 					stmts = append(stmts, cc.Statements.Nodes...)
 				}
 			}
@@ -9082,8 +9082,8 @@ func (r *AsyncAssertionResolver) hasExplicitNonPromiseReturnType(fn *ast.Node) b
 	}
 	// Check overload signatures on the same symbol so adding `async` never
 	// breaks `function f(x: number): void; function f(x: number) { ... }`.
-	if sym := fn.Symbol(); sym != nil && len(sym.Declarations) > 1 {
-		for _, decl := range sym.Declarations {
+	if sym := fn.Symbol(); sym != nil && len(sym.Declarations()) > 1 {
+		for _, decl := range sym.Declarations() {
 			if decl != nil && decl != fn && r.hasNonPromiseReturnTypeAnnotation(decl) {
 				return true
 			}

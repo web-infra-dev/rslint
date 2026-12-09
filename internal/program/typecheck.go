@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
 
 // collectNoEmitDiagnostics mirrors compiler.GetDiagnosticsOfAnyProgram while
@@ -56,7 +57,7 @@ func collectNoEmitDiagnostics(ctx context.Context, b *compilerBackend) []*ast.Di
 	return all
 }
 
-func filterShortCircuitDiagnostics(diagnostics []*ast.Diagnostic, configFilePath string) []*ast.Diagnostic {
+func filterShortCircuitDiagnostics(diagnostics []*ast.Diagnostic, configFilePath tspath.RootedFilePath) []*ast.Diagnostic {
 	filtered := make([]*ast.Diagnostic, 0, len(diagnostics))
 	for _, diagnostic := range diagnostics {
 		file := diagnostic.File()

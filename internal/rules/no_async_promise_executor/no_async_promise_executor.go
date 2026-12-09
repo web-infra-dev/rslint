@@ -50,7 +50,7 @@ func sourceHasPromiseBinding(ctx rule.RuleContext) bool {
 		if data == nil {
 			return true
 		}
-		if len(data.Locals) != 0 && data.Locals["Promise"] != nil {
+		if data.Locals.Len() != 0 && data.Locals.Get("Promise") != nil {
 			return true
 		}
 		if (container.Kind == ast.KindFunctionExpression || container.Kind == ast.KindClassExpression) &&
@@ -65,7 +65,7 @@ func sourceHasPromiseBinding(ctx rule.RuleContext) bool {
 func isGlobalPromiseReference(ctx rule.RuleContext, identifier *ast.Node) bool {
 	compilerOptions := ctx.Program().Options()
 	if compilerOptions != nil && ctx.SourceFile != nil && ctx.SourceFile.IsBound() {
-		if ast.IsGlobalSourceFile(ctx.SourceFile.AsNode()) && ctx.SourceFile.Locals["Promise"] != nil {
+		if ast.IsGlobalSourceFile(ctx.SourceFile.AsNode()) && ctx.SourceFile.Locals.Get("Promise") != nil {
 			// ESLint stores user declarations and configured globals in one
 			// global-scope variable. Any source definition, including a type-only
 			// one, makes isGlobalReference return false for that name.
