@@ -72,7 +72,7 @@ catalog:
   '@rspress/core': '2.1.2'
   '@rstackjs/maintainer-skills': ^1.0.0
   '@rstackjs/skills': ^1.0.0
-  '@rstackjs/doc-ui': 1.14.12
+  '@rstackjs/doc-ui': 1.15.0
   '@tailwindcss/postcss': ^4.3.5
   '@types/dagre': ^0.7.54
   '@types/react-dom': ^19.2.3
