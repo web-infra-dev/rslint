@@ -4,8 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"unsafe"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
@@ -468,43 +471,204 @@ func TestRunLinter_ExecutedRulesEmpty(t *testing.T) {
 	}
 }
 
-func TestListenerRegistryResetReleasesAndReusesListeners(t *testing.T) {
-	registry := newListenerRegistry()
-	var calls []string
+//go:noinline
+func registerTransientCapturingListeners(registry *listenerRegistry, syntheticKind ast.Kind) (weak.Pointer[ast.Node], weak.Pointer[ast.Node]) {
+	capturedStandard := new(ast.Node)
+	capturedOverflow := new(ast.Node)
+	wStandard := weak.Make(capturedStandard)
+	wOverflow := weak.Make(capturedOverflow)
 
-	registry.add(ast.KindIdentifier, func(*ast.Node) { calls = append(calls, "first") })
-	registry.add(ast.KindIdentifier, func(*ast.Node) { calls = append(calls, "second") })
-	registry.add(rule.ListenerOnExit(ast.KindIdentifier), func(*ast.Node) { calls = append(calls, "exit") })
+	registry.add(ast.KindIdentifier, func(*ast.Node) {
+		_ = capturedStandard.Kind
+	})
+	registry.add(syntheticKind, func(*ast.Node) {
+		_ = capturedOverflow.Kind
+	})
+	return wStandard, wOverflow
+}
 
-	if len(registry.activeKinds) != 2 {
-		t.Fatalf("activeKinds has %d entries, want 2", len(registry.activeKinds))
+func assertRegistryFullyCleared(t *testing.T, registry *listenerRegistry) {
+	t.Helper()
+	if registry.activeWordsLen != 0 {
+		t.Fatalf("activeWordsLen = %d after reset, want 0", registry.activeWordsLen)
 	}
-	identifierCapacity := cap(registry.byKind[ast.KindIdentifier])
-	registry.reset()
-
-	if len(registry.activeKinds) != 0 {
-		t.Fatalf("activeKinds has %d entries after reset, want 0", len(registry.activeKinds))
+	if registry.mask != ([listenerMaskWords]uint64{}) {
+		t.Fatalf("registry bitmask retained non-zero bits after reset: %v", registry.mask)
 	}
-	for kind, listeners := range registry.byKind {
-		if len(listeners) != 0 {
-			t.Fatalf("listeners for kind %d have length %d after reset, want 0", kind, len(listeners))
+	for pageIndex, page := range registry.pages {
+		if page == nil {
+			continue
 		}
-		for index, listener := range listeners[:cap(listeners)] {
-			if listener != nil {
-				t.Fatalf("listener slot %d for kind %d retained a closure after reset", index, kind)
+		for slot := range page {
+			listeners := page[slot]
+			kind := pageIndex*listenerPageSize + slot
+			if len(listeners) != 0 {
+				t.Fatalf("listeners for kind %d have length %d after reset, want 0", kind, len(listeners))
+			}
+			for index, listener := range listeners[:cap(listeners)] {
+				if listener != nil {
+					t.Fatalf("listener slot %d for kind %d retained a closure after reset", index, kind)
+				}
 			}
 		}
 	}
+	if len(registry.overflowKinds) != 0 {
+		t.Fatalf("overflowKinds has %d entries after reset, want 0", len(registry.overflowKinds))
+	}
+	for kind, listeners := range registry.overflow {
+		if len(listeners) != 0 {
+			t.Fatalf("overflow listeners for kind %d have length %d after reset, want 0", kind, len(listeners))
+		}
+		for index, listener := range listeners[:cap(listeners)] {
+			if listener != nil {
+				t.Fatalf("overflow listener slot %d for kind %d retained a closure after reset", index, kind)
+			}
+		}
+	}
+}
 
+func TestListenerRegistryResetReleasesAndReusesListeners(t *testing.T) {
+	registry := newListenerRegistry()
+	if size := unsafe.Sizeof(*registry); size > 2*1024 {
+		t.Fatalf("sizeof(listenerRegistry) = %d bytes, want <= 2 KiB", size)
+	}
+	if pageSize := unsafe.Sizeof(listenerPage{}); pageSize > 512 {
+		t.Fatalf("sizeof(listenerPage) = %d bytes, want <= 512 B no-malloc-header class", pageSize)
+	}
+
+	var calls []string
+	// Register two kinds within the same 64-bit mask word (0..63) that land in
+	// distinct 16-slot pages (pages 1 and 2) while sibling pages 0 and 3 remain nil,
+	// plus an exit listener in another mask word.
+	const sameWordPage1Kind = ast.Kind(listenerPageSize + 1)
+	const sameWordPage2Kind = ast.Kind(2*listenerPageSize + 3)
+	const sameWordUnallocatedPageKind = ast.Kind(3*listenerPageSize + 5)
+
+	registry.add(ast.KindIdentifier, func(*ast.Node) { calls = append(calls, "first") })
+	registry.add(ast.KindIdentifier, func(*ast.Node) { calls = append(calls, "second") })
+	registry.add(ast.KindIdentifier, func(*ast.Node) { calls = append(calls, "third") })
+	registry.add(sameWordPage1Kind, func(*ast.Node) { calls = append(calls, "w0p1") })
+	registry.add(sameWordPage2Kind, func(*ast.Node) { calls = append(calls, "w0p2") })
+	registry.add(rule.ListenerOnExit(ast.KindIdentifier), func(*ast.Node) { calls = append(calls, "exit") })
+
+	if registry.pages[0] != nil || registry.pages[3] != nil {
+		t.Fatal("untouched sibling pages within an active 64-bit mask word must remain nil")
+	}
+	registry.run(sameWordUnallocatedPageKind, nil)
+	if got := registry.listeners(sameWordUnallocatedPageKind); got != nil {
+		t.Fatalf("unexpected listeners on unallocated sibling page: %v", got)
+	}
+
+	allocatedPages := 0
+	for _, page := range registry.pages {
+		if page != nil {
+			allocatedPages++
+		}
+	}
+	if allocatedPages != 4 {
+		t.Fatalf("allocatedPages = %d, want 4 sparse pages", allocatedPages)
+	}
+	identifierCapacity := cap(registry.listeners(ast.KindIdentifier))
+	registry.reset()
+	assertRegistryFullyCleared(t, registry)
+
+	// Reuse with fewer listeners than capacity to verify clear() never leaves
+	// stale closures in high-water backing slots across cycles, and previously
+	// allocated pages are retained without re-allocating.
 	registry.add(ast.KindIdentifier, func(*ast.Node) { calls = append(calls, "replacement") })
-	if cap(registry.byKind[ast.KindIdentifier]) != identifierCapacity {
-		t.Fatalf("identifier listener capacity = %d after reuse, want %d", cap(registry.byKind[ast.KindIdentifier]), identifierCapacity)
+	if cap(registry.listeners(ast.KindIdentifier)) != identifierCapacity {
+		t.Fatalf("identifier listener capacity = %d after reuse, want %d", cap(registry.listeners(ast.KindIdentifier)), identifierCapacity)
 	}
-	for _, listener := range registry.listeners(ast.KindIdentifier) {
-		listener(nil)
-	}
+	registry.run(ast.KindIdentifier, nil)
+	registry.run(rule.ListenerOnExit(ast.KindIdentifier), nil)
 	if !reflect.DeepEqual(calls, []string{"replacement"}) {
 		t.Fatalf("calls after registry reuse = %v, want only the replacement listener", calls)
+	}
+	registry.reset()
+	assertRegistryFullyCleared(t, registry)
+
+	// Verify captured AST pointers become unreachable to the GC after reset().
+	const syntheticOutOfBounds = ast.Kind(rule.ListenerSlotCount + 99)
+	wStandard, wOverflow := registerTransientCapturingListeners(registry, syntheticOutOfBounds)
+	registry.reset()
+	assertRegistryFullyCleared(t, registry)
+	runtime.GC()
+	runtime.GC()
+	runtime.KeepAlive(registry)
+	if wStandard.Value() != nil {
+		t.Fatal("standard slot retained GC reference to captured AST node after reset")
+	}
+	if wOverflow.Value() != nil {
+		t.Fatal("overflow slot retained GC reference to captured AST node after reset")
+	}
+}
+
+func TestListenerRegistryMultiPhaseOrderAcrossResetsAndOverflow(t *testing.T) {
+	registry := newListenerRegistry()
+	allPhases := []struct {
+		label string
+		kind  ast.Kind
+	}{
+		{"enter", ast.KindObjectLiteralExpression},
+		{"exit", rule.ListenerOnExit(ast.KindObjectLiteralExpression)},
+		{"allow", rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression)},
+		{"allowExit", rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression))},
+		{"notAllow", rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression)},
+		{"notAllowExit", rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression))},
+		{"overflowNeg", ast.Kind(-7)},
+		{"overflowHigh", ast.Kind(rule.ListenerSlotCount + 42)},
+	}
+
+	for cycle, rules := range [][]string{
+		{"r1", "r2", "r3"},
+		{"rB", "rA"},
+		{"rOnly"},
+	} {
+		var gotRun []string
+		for _, ruleName := range rules {
+			for _, phase := range allPhases {
+				entry := ruleName + ":" + phase.label
+				registry.add(phase.kind, func(*ast.Node) {
+					gotRun = append(gotRun, entry)
+				})
+			}
+		}
+
+		// Untouched kinds must return nil and execute nothing.
+		if got := registry.listeners(ast.KindIdentifier); got != nil {
+			t.Fatalf("cycle %d: unexpected listeners for unregistered kind: %v", cycle, got)
+		}
+		registry.run(ast.KindIdentifier, nil)
+		registry.run(ast.Kind(rule.ListenerSlotCount+999), nil)
+
+		var want []string
+		for _, phase := range allPhases {
+			registry.run(phase.kind, nil)
+			for _, ruleName := range rules {
+				want = append(want, ruleName+":"+phase.label)
+			}
+		}
+		if !reflect.DeepEqual(gotRun, want) {
+			t.Fatalf("cycle %d invocation order = %v, want %v", cycle, gotRun, want)
+		}
+		registry.reset()
+		assertRegistryFullyCleared(t, registry)
+	}
+
+	// Verify steady-state per-file reuse performs zero heap allocations.
+	noop := func(*ast.Node) {}
+	allocs := testing.AllocsPerRun(100, func() {
+		for _, phase := range allPhases[:6] {
+			registry.add(phase.kind, noop)
+			registry.add(phase.kind, noop)
+		}
+		for _, phase := range allPhases[:6] {
+			registry.run(phase.kind, nil)
+		}
+		registry.reset()
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-state registry reuse allocated %.2f objects/op, want 0", allocs)
 	}
 }
 
@@ -762,5 +926,189 @@ func TestRunLinterCachesOncePerFileAcrossRules(t *testing.T) {
 	}
 	if first[0] == second[0] {
 		t.Fatal("different files shared a cached value")
+	}
+}
+
+func BenchmarkListenerRegistry(b *testing.B) {
+	noop := func(*ast.Node) {}
+	activeRegistrations := []struct {
+		kind  ast.Kind
+		count int
+	}{
+		{ast.KindIdentifier, 12},
+		{ast.KindCallExpression, 10},
+		{ast.KindPropertyAccessExpression, 8},
+		{ast.KindBinaryExpression, 6},
+		{ast.KindVariableDeclaration, 6},
+		{ast.KindFunctionDeclaration, 5},
+		{ast.KindArrowFunction, 5},
+		{ast.KindReturnStatement, 4},
+		{ast.KindIfStatement, 4},
+		{ast.KindStringLiteral, 3},
+		{ast.KindObjectLiteralExpression, 3},
+		{ast.KindArrayLiteralExpression, 2},
+		{rule.ListenerOnExit(ast.KindFunctionDeclaration), 3},
+		{rule.ListenerOnExit(ast.KindArrowFunction), 3},
+		{rule.ListenerOnExit(ast.KindCallExpression), 2},
+		{rule.ListenerOnExit(ast.KindSourceFile), 4},
+		{rule.ListenerOnAllowPattern(ast.KindIdentifier), 2},
+		{rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier)), 1},
+		{rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression), 2},
+		{rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindArrayLiteralExpression)), 1},
+	}
+
+	probeStream := []ast.Kind{
+		ast.KindVariableStatement,
+		ast.KindVariableDeclarationList,
+		ast.KindVariableDeclaration,
+		ast.KindIdentifier,
+		rule.ListenerOnExit(ast.KindIdentifier),
+		ast.KindCallExpression,
+		ast.KindPropertyAccessExpression,
+		ast.KindIdentifier,
+		rule.ListenerOnExit(ast.KindIdentifier),
+		ast.KindIdentifier,
+		rule.ListenerOnExit(ast.KindIdentifier),
+		rule.ListenerOnExit(ast.KindPropertyAccessExpression),
+		ast.KindStringLiteral,
+		rule.ListenerOnExit(ast.KindStringLiteral),
+		ast.KindNumericLiteral,
+		rule.ListenerOnExit(ast.KindNumericLiteral),
+		rule.ListenerOnExit(ast.KindCallExpression),
+		rule.ListenerOnExit(ast.KindVariableDeclaration),
+		rule.ListenerOnExit(ast.KindVariableDeclarationList),
+		rule.ListenerOnExit(ast.KindVariableStatement),
+		ast.KindExpressionStatement,
+		ast.KindBinaryExpression,
+		ast.KindObjectLiteralExpression,
+		rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression),
+		ast.KindPropertyAssignment,
+		ast.KindIdentifier,
+		rule.ListenerOnExit(ast.KindIdentifier),
+		ast.KindIdentifier,
+		rule.ListenerOnAllowPattern(ast.KindIdentifier),
+		rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier)),
+		rule.ListenerOnExit(ast.KindIdentifier),
+		rule.ListenerOnExit(ast.KindPropertyAssignment),
+		rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression)),
+		rule.ListenerOnExit(ast.KindObjectLiteralExpression),
+		ast.KindEqualsToken,
+		rule.ListenerOnExit(ast.KindEqualsToken),
+		ast.KindObjectLiteralExpression,
+		rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression),
+		rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression)),
+		rule.ListenerOnExit(ast.KindObjectLiteralExpression),
+		rule.ListenerOnExit(ast.KindBinaryExpression),
+		rule.ListenerOnExit(ast.KindExpressionStatement),
+	}
+
+	populate := func(r *listenerRegistry) {
+		for _, reg := range activeRegistrations {
+			for range reg.count {
+				r.add(reg.kind, noop)
+			}
+		}
+	}
+
+	b.Run("Dispatch", func(b *testing.B) {
+		registry := newListenerRegistry()
+		populate(registry)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			for _, kind := range probeStream {
+				registry.run(kind, nil)
+			}
+		}
+	})
+
+	b.Run("ListenersSlice", func(b *testing.B) {
+		registry := newListenerRegistry()
+		populate(registry)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			for _, kind := range probeStream {
+				for _, listener := range registry.listeners(kind) {
+					listener(nil)
+				}
+			}
+		}
+	})
+
+	b.Run("FileReuse", func(b *testing.B) {
+		registry := newListenerRegistry()
+		populate(registry)
+		registry.reset()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			populate(registry)
+			for _, kind := range probeStream {
+				registry.run(kind, nil)
+			}
+			registry.reset()
+		}
+	})
+
+	b.Run("FreshShardSingleRule", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			registry := newListenerRegistry()
+			registry.add(ast.KindDebuggerStatement, noop)
+			for _, kind := range probeStream {
+				registry.run(kind, nil)
+			}
+			registry.reset()
+		}
+	})
+
+	b.Run("FreshShardMultiRule", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			registry := newListenerRegistry()
+			populate(registry)
+			for _, kind := range probeStream {
+				registry.run(kind, nil)
+			}
+			registry.reset()
+		}
+	})
+}
+
+func BenchmarkRunPipelineSingleDocument(b *testing.B) {
+	root := tspath.NormalizePath(b.TempDir())
+	path := tspath.ResolvePath(root, "input.ts")
+	configured := rule.ConfiguredRule{
+		Name:     "no-debugger",
+		Severity: rule.SeverityError,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			return rule.RuleListeners{
+				ast.KindDebuggerStatement: func(node *ast.Node) {
+					ctx.ReportNode(node, rule.RuleMessage{
+						Id:          "unexpected",
+						Description: "Unexpected 'debugger' statement.",
+					})
+				},
+			}
+		},
+	}
+	generation := pipelineTestGeneration(b, root, path, "debugger;\n", []rule.ConfiguredRule{configured}, nil)
+	presentation := &pipelineProgressiveDiagnostics{}
+	request := NewProgressiveLintRequest(
+		pipelineTestProvider(generation, nil),
+		ArtifactDemand{Native: rule.EditDemandAll, Plugin: rule.EditDemandAll},
+		presentation,
+	)
+	ctx := b.Context()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := RunPipeline(ctx, request); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if len(presentation.baseline) != 1 || presentation.baseline[0].RuleName != "no-debugger" {
+		b.Fatalf("wrong native diagnostics: %v", presentation.baseline)
 	}
 }

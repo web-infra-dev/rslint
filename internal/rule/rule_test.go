@@ -3,6 +3,8 @@ package rule
 import (
 	"reflect"
 	"testing"
+
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 )
 
 func TestNormalizeOptions(t *testing.T) {
@@ -44,5 +46,33 @@ func TestNormalizeOptions(t *testing.T) {
 	nested := NormalizeOptions([]interface{}{[]interface{}{"a", "b"}})
 	if len(nested) != 1 || !reflect.DeepEqual(nested[0], []interface{}{"a", "b"}) {
 		t.Errorf("lone array option → [[a,b]], got %v", nested)
+	}
+}
+
+func TestListenerPhaseEncodingDisjointAndBounded(t *testing.T) {
+	seen := make(map[ast.Kind]string, ListenerPhaseCount*int(ast.KindCount))
+	phases := []struct {
+		name   string
+		encode func(ast.Kind) ast.Kind
+	}{
+		{"enter", func(k ast.Kind) ast.Kind { return k }},
+		{"exit", ListenerOnExit},
+		{"allowPattern", ListenerOnAllowPattern},
+		{"allowPatternExit", func(k ast.Kind) ast.Kind { return ListenerOnExit(ListenerOnAllowPattern(k)) }},
+		{"notAllowPattern", ListenerOnNotAllowPattern},
+		{"notAllowPatternExit", func(k ast.Kind) ast.Kind { return ListenerOnExit(ListenerOnNotAllowPattern(k)) }},
+	}
+
+	for _, phase := range phases {
+		for kind := ast.Kind(0); kind < ast.KindCount; kind++ {
+			encoded := phase.encode(kind)
+			if encoded < 0 || int(encoded) >= ListenerSlotCount {
+				t.Fatalf("%s(%v) = %d, outside [0, %d)", phase.name, kind, encoded, ListenerSlotCount)
+			}
+			if prev, exists := seen[encoded]; exists {
+				t.Fatalf("%s(%v) = %d collides with %s", phase.name, kind, encoded, prev)
+			}
+			seen[encoded] = phase.name
+		}
 	}
 }
