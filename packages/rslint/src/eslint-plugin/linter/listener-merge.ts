@@ -216,18 +216,15 @@ function compileSelector(raw: string): SelectorCompilation {
 
   const rawHasClauses: CompiledHasClause[] = [];
   selector = rewriteHasSelectors(selector, rawHasClauses);
-  const hasClauses =
-    rawHasClauses.length === 0
-      ? EMPTY_HAS_CLAUSES
-      : Object.freeze(rawHasClauses);
 
   // Parsed selector trees can contain arrays and RegExp instances. Freeze the
   // complete tree (and any extracted `:has` sub-selector trees) before sharing
   // across files so the cache cannot acquire matcher or caller state.
   deepFreezeSelectorValue(selector);
-  for (let i = 0; i < hasClauses.length; i++) {
-    deepFreezeSelectorValue(hasClauses[i]);
-  }
+  const hasClauses =
+    rawHasClauses.length === 0
+      ? EMPTY_HAS_CLAUSES
+      : (deepFreezeSelectorValue(rawHasClauses), rawHasClauses);
   return Object.freeze({
     kind: 'compiled',
     selector,
@@ -265,7 +262,7 @@ function rewriteHasSelectors(
     const id = `${HAS_CLASS_PREFIX}${nextHasClauseId++})`;
     clauses.push({
       id,
-      selectors: Object.freeze(subs.slice()),
+      selectors: subs.slice(),
       usesAncestry,
     });
     const replacement: EsqSelector = { type: 'class', name: id };

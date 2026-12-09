@@ -222,10 +222,16 @@ export function paddedTokenSlice(
     : tokens.indexEndingAtOrBefore(endLoc);
   const before = beforeCount | 0;
   const after = afterCount | 0;
-  const start = Math.max(0, firstIdx - before);
-  const end = Math.min(len - 1, lastIdx + after);
-  if (start > end) return [];
-  return tokens.slice(start, end + 1);
+  const start = Math.min(len, Math.max(0, firstIdx - before));
+  // ESLint's `ForwardTokenCursor#getAllTokens` delegates `this.indexEnd + 1`
+  // directly to `Array.prototype.slice(this.index, this.indexEnd + 1)`, where
+  // a negative exclusive end counts backward from `tokens.length` (`len + rawEnd`).
+  // Mirror `Array.prototype.slice` normalization before the empty-range check
+  // so cold sparse columns and materialized arrays behave identically.
+  const rawEnd = Math.min(len - 1, lastIdx + after) + 1;
+  const endExclusive = rawEnd < 0 ? Math.max(0, len + rawEnd) : rawEnd;
+  if (endExclusive <= start) return [];
+  return tokens.slice(start, endExclusive);
 }
 
 // ─────────────────────────────────────────────────────────────────────

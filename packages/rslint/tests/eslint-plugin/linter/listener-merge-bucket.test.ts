@@ -1207,4 +1207,79 @@ describe('ESQUERY_OPTIONS, alwaysMatches, and usesAncestry classification', () =
     expect(hits.hook).toBe(2);
     expect(hits.hookExit).toBe(2);
   });
+
+  test('deeply freezes extracted :has(...) sub-selectors and RegExp values against cross-file mutation', () => {
+    const raw = 'Program:has(Identifier[name=/^foo$/])';
+    const nestedRaw =
+      'Program:has(BlockStatement:has(Identifier[name=/^foo$/]))';
+
+    const first = mergeListeners([
+      {
+        ruleName: 'first-file',
+        listeners: {
+          [raw]: () => {},
+          [nestedRaw]: () => {},
+        },
+      },
+    ]);
+
+    const assertDeepFrozen = (value: unknown): void => {
+      if (value == null || typeof value !== 'object') return;
+      expect(Object.isFrozen(value)).toBe(true);
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        assertDeepFrozen(child);
+      }
+    };
+
+    const entries = first.esqueryByType.enter.get('Program') ?? [];
+    expect(entries).toHaveLength(2);
+    for (const entry of entries) {
+      assertDeepFrozen(entry.selector);
+      assertDeepFrozen(entry.hasClauses);
+    }
+
+    // Attempting to overwrite the cached RegExp inside `:has(...)` throws TypeError
+    // and cannot corrupt subsequent merges on later files.
+    const directEntry = entries.find((e) => e.raw === raw)!;
+    const compound = directEntry.hasClauses[0].selectors[0] as {
+      selectors: Array<{ value?: { value?: RegExp } }>;
+    };
+    const attrValue = compound.selectors[1].value!;
+    expect(attrValue.value).toBeInstanceOf(RegExp);
+    expect(Object.isFrozen(attrValue.value)).toBe(true);
+    expect(() => {
+      attrValue.value = /^bar$/;
+    }).toThrow(TypeError);
+
+    const fooProgram = {
+      type: 'Program',
+      sourceType: 'module',
+      body: [
+        {
+          type: 'BlockStatement',
+          body: [
+            {
+              type: 'ExpressionStatement',
+              expression: { type: 'Identifier', name: 'foo' },
+            },
+          ],
+        },
+      ],
+    } as unknown as ESTreeNode;
+
+    let directMatches = 0;
+    let nestedMatches = 0;
+    const second = mergeListeners([
+      {
+        ruleName: 'second-file',
+        listeners: {
+          [raw]: () => directMatches++,
+          [nestedRaw]: () => nestedMatches++,
+        },
+      },
+    ]);
+    visit(fooProgram, second);
+    expect(directMatches).toBe(1);
+    expect(nestedMatches).toBe(1);
+  });
 });

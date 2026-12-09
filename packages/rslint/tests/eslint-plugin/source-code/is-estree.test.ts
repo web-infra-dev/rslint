@@ -586,4 +586,83 @@ describe('SourceCode lazy comments, backward cursors, padded slices, and scope c
     expect(runSuite(false)).toEqual(expected);
     expect(runSuite(true)).toEqual(expected);
   });
+
+  test('negative trailing padding mirrors ESLint Array.prototype.slice negative end indices on cold and materialized streams', () => {
+    // Source: ` /*c*/ a;`
+    // Comment: `/*c*/` [1, 6]; Tokens: `a` [7, 8], `;` [8, 9] (length = 2).
+    // For `id` (`a`, firstIdx = 0, lastIdx = 0):
+    //   after =  0 -> slice(0,  1) -> ['a']
+    //   after = -1 -> slice(0,  0) -> []
+    //   after = -2 -> slice(0, -1) -> ['a'] (counts backward from len = 2!)
+    //   after = -3 -> slice(0, -2) -> []
+    // For leading 0-token comment span [1, 6] (firstIdx = 0, lastIdx = -1):
+    //   after =  0 -> slice(0,  0) -> []
+    //   after = -1 -> slice(0, -1) -> ['a']
+    //   after = -2 -> slice(0, -2) -> []
+    const text = ' /*c*/ a;';
+    const makeShortSC = () => {
+      const id = mkSpanNode('Identifier', 7, 8, { name: 'a' });
+      const stmt = mkSpanNode('ExpressionStatement', 7, 9, { expression: id });
+      id.parent = stmt;
+      const ast = mkSpanNode('Program', 0, text.length, {
+        sourceType: 'module',
+        body: [stmt],
+      });
+      stmt.parent = ast;
+      const leadingZeroTokenSpan = mkSpanNode('Block', 1, 6);
+      const sc = createSourceCode({
+        text,
+        ast,
+        scopeManagerFactory: () => ({}),
+        parsedTokens: {
+          types: new Uint8Array([0, 2]),
+          starts: new Uint32Array([7, 8]),
+          ends: new Uint32Array([8, 9]),
+        },
+        parsedComments: [{ type: 'Block', value: 'c', start: 1, end: 6 }],
+      });
+      return { sc, id, leadingZeroTokenSpan };
+    };
+
+    const runNegativeEndSuite = (materializeFirst: boolean) => {
+      const { sc, id, leadingZeroTokenSpan } = makeShortSC();
+      if (materializeFirst) {
+        expect(sc.tokensAndComments.map((t) => t.value)).toEqual([
+          'c',
+          'a',
+          ';',
+        ]);
+      }
+      return {
+        idAfter0: sc.getTokens(id, 0, 0).map((t) => t.value),
+        idAfterNeg1: sc.getTokens(id, 0, -1).map((t) => t.value),
+        idAfterNeg2: sc.getTokens(id, 0, -2).map((t) => t.value),
+        idAfterNeg3: sc.getTokens(id, 0, -3).map((t) => t.value),
+        idAfterNeg4: sc.getTokens(id, 0, -4).map((t) => t.value),
+        zeroAfter0: sc
+          .getTokens(leadingZeroTokenSpan, 0, 0)
+          .map((t) => t.value),
+        zeroAfterNeg1: sc
+          .getTokens(leadingZeroTokenSpan, 0, -1)
+          .map((t) => t.value),
+        zeroAfterNeg2: sc
+          .getTokens(leadingZeroTokenSpan, 0, -2)
+          .map((t) => t.value),
+      };
+    };
+
+    const expected = {
+      idAfter0: ['a'],
+      idAfterNeg1: [],
+      idAfterNeg2: ['a'],
+      idAfterNeg3: [],
+      idAfterNeg4: [],
+      zeroAfter0: [],
+      zeroAfterNeg1: ['a'],
+      zeroAfterNeg2: [],
+    };
+
+    expect(runNegativeEndSuite(false)).toEqual(expected);
+    expect(runNegativeEndSuite(true)).toEqual(expected);
+  });
 });
