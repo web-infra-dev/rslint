@@ -10,7 +10,7 @@ Variables, functions, and function parameters that are declared but never used a
 - Recognizes type-level declarations (interfaces, type aliases, enums) and imports as validly used when referenced in type positions
 - Handles declaration merging (e.g., interface + const with the same name)
 - Respects ambient declarations (`declare module`, `.d.ts` files)
-- Marks JSX factory and fragment factory imports as used when JSX elements are present, following `@jsx` / `@jsxFrag` pragmas and `jsxFactory` / `jsxFragmentFactory` / `reactNamespace` (every mode except an automatic JSX runtime)
+- Marks JSX factory and fragment factory imports as used when JSX elements are present, following leading `@jsx` / `@jsxFrag` / `@jsxRuntime` / `@jsxImportSource` pragmas, `settings.react` (`runtime`, `pragma`, `fragment`), and `jsx` / `jsxFactory` / `jsxFragmentFactory` / `jsxImportSource` / `reactNamespace` (every mode except an automatic JSX runtime)
 
 ## Options
 
@@ -98,22 +98,26 @@ scope, so their top-level bindings can be marked by the comment.
 
 ## Differences from upstream
 
-- **Automatic `tsconfig.json` integration**: Rslint reads `jsx`, `jsxFactory`,
-  `jsxFragmentFactory`, `jsxImportSource`, `reactNamespace`, `lib`,
-  `libReplacement`, and `noLib` directly from your `tsconfig.json` (along with
-  per-file `@jsx`, `@jsxFrag`, `@jsxRuntime`, and `@jsxImportSource` comments),
-  so you do not need to duplicate them in ESLint `parserOptions`. Under
-  automatic JSX runtimes (`react-jsx`, `react-jsxdev`, `jsxImportSource`,
-  `@jsxRuntime automatic`, or `@jsxImportSource`, unless overridden by
-  `@jsxRuntime classic`), JSX never marks local factory or fragment bindings as
-  used (ignoring stale classic `jsxFactory` / `jsxFragmentFactory` options just
-  as TypeScript emit does). In classic and bare `preserve` JSX modes, factory
+- **Automatic `tsconfig.json` and `settings.react` integration**: Rslint reads
+  `jsx`, `jsxFactory`, `jsxFragmentFactory`, `jsxImportSource`,
+  `reactNamespace`, `lib`, `libReplacement`, and `noLib` directly from your
+  `tsconfig.json`, alongside per-file `@jsx`, `@jsxFrag`, `@jsxRuntime`, and
+  `@jsxImportSource` comments and explicit `settings.react` overrides
+  (`runtime`, `pragma`, and `fragment`), so you do not need to duplicate them in
+  ESLint `parserOptions`. File pragmas take precedence over `settings.react`,
+  which in turn override project compiler options. Under automatic JSX runtimes
+  (`react-jsx`, `react-jsxdev`, `jsxImportSource`, `@jsxRuntime automatic`,
+  `@jsxImportSource`, or `settings.react.runtime: "automatic"`, unless
+  overridden by a higher-precedence classic directive), JSX never marks local
+  factory or fragment bindings as used (ignoring stale classic factories just as
+  TypeScript emit does). In classic and bare `preserve` JSX modes, factory
   imports are preserved across nested scopes and even when declared after JSX
   usage. When no `tsconfig.json` applies to a file, rslint falls back to
   TypeScript's default `esnext` built-in types and `React` factory while still
-  honoring per-file JSX comments.
+  honoring per-file JSX comments and `settings.react`.
 - **Safer autofix when a JSX factory cannot be determined**: With
-  `enableAutofixRemoval.imports`, linting a JSX file without a `tsconfig.json`
+  `enableAutofixRemoval.imports`, linting a JSX file without a `tsconfig.json`,
+  without `settings.react` (`runtime: "automatic"`, `pragma`, or `fragment`),
   and without `@jsxRuntime automatic` / `@jsxImportSource` or `@jsx` /
   `@jsxFrag` comments for the JSX in the file still reports unused value imports
   as usual, but offers their removal as a suggestion rather than applying it
@@ -133,11 +137,13 @@ scope, so their top-level bindings can be marked by the comment.
   example `moduleDetection: "legacy"` with `jsx: "react-jsx"`,
   `jsx: "preserve"` / `"react-native"` with `jsxImportSource`, or
   `moduleDetection: "auto"` with `jsx: "react"` and
-  `/** @jsxRuntime automatic */`), rslint withholds `--fix` removal, and when
-  this is known from `tsconfig.json`, also omits the whole-declaration removal
-  suggestion. This prevents both `--fix` and editor quick fixes from turning
-  the file into a script and dropping TypeScript's implicit `jsx-runtime`
-  import or JSX type resolution (`TS2875` / `TS7026`).
+  `/** @jsxRuntime automatic */`, as well as unconfigured files using
+  `settings.react.runtime: "automatic"`), rslint withholds `--fix` removal, and
+  when TypeScript's automatic runtime is known from `tsconfig.json`, also omits
+  the whole-declaration removal suggestion. This prevents both `--fix` and
+  editor quick fixes from turning the file into a script and dropping
+  TypeScript's implicit `jsx-runtime` import or JSX type resolution (`TS2875` /
+  `TS7026`).
 
 - **Preserving `// @ts-expect-error` and `// @ts-ignore` directives**: With
   `enableAutofixRemoval.imports`, if removing an unused import or specifier

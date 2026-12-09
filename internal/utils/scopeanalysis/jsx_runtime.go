@@ -10,15 +10,20 @@ import (
 
 type jsxRuntimeKey struct{}
 
+type compilerJSXRuntimeKey struct{}
+
+type classicJSXRuntimeKey struct{}
+
 // JSXRuntime describes how a file's JSX elements and fragments resolve
-// implicit factory and fragment-factory bindings according to TypeScript's
-// compiler options and leading file pragmas.
+// implicit factory and fragment-factory bindings according to file pragmas,
+// optional `settings.react` overrides, and TypeScript compiler options.
 type JSXRuntime struct {
-	// Automatic reports whether TypeScript resolves JSX via an implicit
-	// runtime import (`react-jsx`, `react-jsxdev`, `jsxImportSource`,
-	// `@jsxImportSource`, or `@jsxRuntime automatic`, unless overridden by
-	// `@jsxRuntime classic`). When true, JSX never consumes local factory or
-	// fragment bindings, so Factory and Fragment are empty.
+	// Automatic reports whether JSX resolves via an implicit runtime import
+	// (`react-jsx`, `react-jsxdev`, `jsxImportSource`, `@jsxImportSource`,
+	// `@jsxRuntime automatic`, or `settings.react.runtime: "automatic"`,
+	// unless overridden by a higher-precedence classic directive). When true,
+	// JSX never consumes local factory or fragment bindings, so Factory and
+	// Fragment are empty.
 	Automatic bool
 	// Factory is the root identifier consumed implicitly by JSX elements and
 	// fragments in non-automatic modes (for example "React" or "h"), or empty
@@ -31,8 +36,9 @@ type JSXRuntime struct {
 	// Configured reports whether the owning Program came from a tsconfig.
 	Configured bool
 	// FactoryKnown and FragmentKnown report whether Factory / Fragment were
-	// determined by a loaded tsconfig, an explicit automatic runtime, or a
-	// parsed `@jsx` / `@jsxFrag` pragma rather than a tsconfig-less fallback.
+	// determined by a loaded tsconfig, an explicit automatic runtime, explicit
+	// `settings.react` factories, or a parsed `@jsx` / `@jsxFrag` pragma rather
+	// than an unconfigured fallback.
 	FactoryKnown       bool
 	FragmentKnown      bool
 	PreserveConstEnums bool
@@ -51,20 +57,30 @@ func JSXFactoryRoot(raw string) string {
 	return ""
 }
 
-// JSXRuntimeFor returns the cached TypeScript JSX runtime configuration for
-// the current file.
+// JSXRuntimeFor returns the cached effective JSX runtime configuration for
+// TypeScript-aligned lint rules on the current file, honoring leading file
+// pragmas, explicit `settings.react` overrides, and project compiler options,
+// with a conservative classic `"React"` fallback in bare `preserve` or
+// unconfigured files.
 func JSXRuntimeFor(ctx rule.RuleContext) JSXRuntime {
 	return rule.CachedByFile(ctx, jsxRuntimeKey{}, func() JSXRuntime {
-		var opts *core.CompilerOptions
-		if program := ctx.Program(); program != nil {
-			opts = program.Options()
-		}
-		return ResolveJSXRuntime(opts, ctx.SourceFile)
+		return resolveJSXRuntime(compilerOptionsFor(ctx), ctx.SourceFile, ctx.Settings, false)
 	})
 }
 
-// ResolveJSXRuntime resolves the effective JSX runtime and implicit factory
-// bindings for `(opts, file)` following TypeScript's checker and JSX emit:
+// CompilerJSXRuntimeFor returns the cached TypeScript compiler JSX runtime for
+// the current file, derived solely from compiler options and leading file
+// pragmas (ignoring lint-only `settings.react` overrides). Use this only when
+// reasoning about TypeScript's own emit or type-checking behavior.
+func CompilerJSXRuntimeFor(ctx rule.RuleContext) JSXRuntime {
+	return rule.CachedByFile(ctx, compilerJSXRuntimeKey{}, func() JSXRuntime {
+		return ResolveJSXRuntime(compilerOptionsFor(ctx), ctx.SourceFile)
+	})
+}
+
+// ResolveJSXRuntime resolves the effective TypeScript compiler JSX runtime and
+// implicit factory bindings for `(opts, file)` following TypeScript's checker
+// and JSX emit:
 //
 //   - Any automatic runtime (`ast.GetJSXImplicitImportBase(opts, file) != ""`,
 //     covering `react-jsx`, `react-jsxdev`, `jsxImportSource`,
@@ -75,67 +91,117 @@ func JSXRuntimeFor(ctx rule.RuleContext) JSXRuntime {
 //     `@jsx` / `@jsxFrag` pragmas first, then `jsxFactory` /
 //     `jsxFragmentFactory`, then `reactNamespace` / `"React"`.
 func ResolveJSXRuntime(opts *core.CompilerOptions, file *ast.SourceFile) JSXRuntime {
+	return resolveJSXRuntime(opts, file, nil, false)
+}
+
+func compilerOptionsFor(ctx rule.RuleContext) *core.CompilerOptions {
+	if program := ctx.Program(); program != nil {
+		return program.Options()
+	}
+	return nil
+}
+
+func resolveJSXRuntime(
+	opts *core.CompilerOptions,
+	file *ast.SourceFile,
+	settings map[string]interface{},
+	requireExplicitClassic bool,
+) JSXRuntime {
 	if opts == nil {
 		opts = &core.CompilerOptions{}
 	}
 	configured := opts.ConfigFilePath != ""
 	preserveConstEnums := opts.ShouldPreserveConstEnums()
 
-	if ast.GetJSXImplicitImportBase(opts, file) != "" {
+	reactSettings, _ := settings["react"].(map[string]interface{})
+	setting := func(name string) string {
+		value, _ := reactSettings[name].(string)
+		return value
+	}
+	factoryPragma, fragmentPragma := jsxPragmaArg(file, "jsx"), jsxPragmaArg(file, "jsxfrag")
+	factorySettingRoot := JSXFactoryRoot(setting("pragma"))
+	fragmentSettingRoot := JSXFactoryRoot(setting("fragment"))
+
+	// Resolve runtime before using factory declarations to infer classic JSX.
+	// A stale classic factory never overrides an explicit automatic runtime.
+	// Precedence: file pragmas -> explicit settings.react -> compiler options.
+	runtime := jsxPragmaArg(file, "jsxruntime")
+	if runtime != "classic" && runtime != "automatic" {
+		compilerAutomatic := opts.Jsx == core.JsxEmitReactJSX ||
+			opts.Jsx == core.JsxEmitReactJSXDev ||
+			opts.JsxImportSource != ""
+		switch {
+		case jsxPragma(file, "jsximportsource") != nil:
+			runtime = "automatic"
+		case setting("runtime") == "classic" || setting("runtime") == "automatic":
+			runtime = setting("runtime")
+		case compilerAutomatic:
+			runtime = "automatic"
+		case opts.Jsx == core.JsxEmitReact:
+			runtime = "classic"
+		case factoryPragma != "" || fragmentPragma != "" ||
+			factorySettingRoot != "" || fragmentSettingRoot != "" ||
+			opts.JsxFactory != "" || opts.JsxFragmentFactory != "" || opts.ReactNamespace != "":
+			runtime = "classic"
+		case !requireExplicitClassic:
+			runtime = "classic"
+		}
+	}
+	if runtime != "classic" {
+		automatic := runtime == "automatic"
 		return JSXRuntime{
-			Automatic:          true,
+			Automatic:          automatic,
 			Configured:         configured,
-			FactoryKnown:       true,
-			FragmentKnown:      true,
+			FactoryKnown:       automatic || configured,
+			FragmentKnown:      automatic || configured,
 			PreserveConstEnums: preserveConstEnums,
 		}
 	}
 
+	// In classic/preserved/syntax-only modes, per-file `@jsx` and `@jsxFrag`
+	// directives override settings and compiler options (matching TypeScript
+	// checker's getJsxNamespace and getJsxFragmentFactoryEntity). An
+	// unparseable `@jsx` falls back to settings, then compiler options; when
+	// `jsxFactory` is specified (even if unparseable), TypeScript ignores
+	// `reactNamespace` (TS5053) and falls back to `"React"`. Any `@jsxFrag`
+	// suppresses `settings.react.fragment` and `jsxFragmentFactory`.
 	namespace := JSXFactoryRoot(opts.ReactNamespace)
 	if namespace == "" {
 		namespace = "React"
 	}
-
-	// In classic/preserved/syntax-only modes, per-file `@jsx` and `@jsxFrag`
-	// directives override compiler options (matching TypeScript checker's
-	// getJsxNamespace and getJsxFragmentFactoryEntity). An unparseable `@jsx`
-	// falls back to compiler options; when `jsxFactory` is specified (even if
-	// unparseable), TypeScript ignores `reactNamespace` (TS5053) and falls back
-	// to `"React"`. Any `@jsxFrag` suppresses `jsxFragmentFactory`.
-	factoryPragma := JSXFactoryRoot(jsxPragmaArg(file, "jsx"))
-	factory := factoryPragma
-	if factory == "" {
-		if opts.JsxFactory != "" {
-			factory = JSXFactoryRoot(opts.JsxFactory)
-			if factory == "" {
-				factory = "React"
-			}
+	compilerFactory := namespace
+	if opts.JsxFactory != "" {
+		if root := JSXFactoryRoot(opts.JsxFactory); root != "" {
+			compilerFactory = root
 		} else {
-			factory = namespace
+			compilerFactory = "React"
 		}
 	}
+	factoryPragmaRoot := JSXFactoryRoot(factoryPragma)
+	factory := firstNonEmpty(factoryPragmaRoot, factorySettingRoot, compilerFactory)
 
 	var fragment string
-	if fragPragma := ast.GetPragmaFromSourceFile(file, "jsxfrag"); fragPragma != nil {
+	var fragmentExplicit bool
+	if fragPragma := jsxPragma(file, "jsxfrag"); fragPragma != nil {
 		fragment = JSXFactoryRoot(ast.GetPragmaArgument(fragPragma, "factory"))
+		fragmentExplicit = fragment != ""
+	} else if fragmentSettingRoot != "" {
+		fragment = fragmentSettingRoot
+		fragmentExplicit = true
 	} else {
 		fragment = JSXFactoryRoot(opts.JsxFragmentFactory)
 	}
-
-	factoryKnown := configured || factoryPragma != ""
-	fragmentKnown := configured || fragment != ""
 	if fragment == "" && factory != namespace {
 		// Under classic emit without an explicit fragment factory, TypeScript
 		// emits `factory(<namespace>.Fragment, null)`.
 		fragment = namespace
 	}
-
 	return JSXRuntime{
 		Factory:            factory,
 		Fragment:           fragment,
 		Configured:         configured,
-		FactoryKnown:       factoryKnown,
-		FragmentKnown:      fragmentKnown,
+		FactoryKnown:       configured || factoryPragmaRoot != "" || factorySettingRoot != "",
+		FragmentKnown:      configured || fragmentExplicit,
 		PreserveConstEnums: preserveConstEnums,
 	}
 }
@@ -260,99 +326,18 @@ func (r JSXRuntime) RequiresUnknownName(file *ast.SourceFile) bool {
 }
 
 // ClassicJSXRuntimeWithReactSettings resolves implicit JSX factory bindings for
-// core JavaScript rules (such as ESLint's `no-unused-vars`) that honor
-// `settings.react` overrides and require an explicit classic runtime or factory
-// declaration in preserve-mode files rather than marking `React` implicitly.
+// core JavaScript rules (such as ESLint's `no-unused-vars` and
+// `no-useless-assignment`) that honor `settings.react` overrides and require an
+// explicit classic runtime or factory declaration in preserve-mode files rather
+// than marking `React` implicitly.
 func ClassicJSXRuntimeWithReactSettings(ctx rule.RuleContext) JSXRuntime {
 	file := ctx.SourceFile
-	if file == nil || file.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
+	if file == nil || file.LanguageVariant != core.LanguageVariantJSX {
 		return JSXRuntime{}
 	}
-	opts := &core.CompilerOptions{}
-	if program := ctx.Program(); program != nil && program.Options() != nil {
-		opts = program.Options()
-	}
-	configured := opts.ConfigFilePath != ""
-	preserveConstEnums := opts.ShouldPreserveConstEnums()
-
-	reactSettings, _ := ctx.Settings["react"].(map[string]interface{})
-	setting := func(name string) string {
-		value, _ := reactSettings[name].(string)
-		return value
-	}
-	factoryPragma, fragmentPragma := jsxPragmaArg(file, "jsx"), jsxPragmaArg(file, "jsxfrag")
-	factorySetting, fragmentSetting := setting("pragma"), setting("fragment")
-
-	// Resolve an explicit runtime before using factory declarations to infer
-	// classic JSX. A stale factory never overrides an explicit automatic
-	// runtime. File pragmas override settings; settings override compiler
-	// options.
-	runtime := jsxPragmaArg(file, "jsxruntime")
-	if runtime != "classic" && runtime != "automatic" {
-		switch {
-		case jsxPragmaArg(file, "jsximportsource") != "":
-			runtime = "automatic"
-		case setting("runtime") == "classic" || setting("runtime") == "automatic":
-			runtime = setting("runtime")
-		case ast.GetJSXImplicitImportBase(opts, file) != "":
-			runtime = "automatic"
-		case opts.Jsx == core.JsxEmitReact:
-			runtime = "classic"
-		case factoryPragma != "" || fragmentPragma != "" ||
-			factorySetting != "" || fragmentSetting != "" ||
-			opts.JsxFactory != "" || opts.JsxFragmentFactory != "" || opts.ReactNamespace != "":
-			runtime = "classic"
-		}
-	}
-	if runtime != "classic" {
-		automatic := runtime == "automatic"
-		return JSXRuntime{
-			Automatic:          automatic,
-			Configured:         configured,
-			FactoryKnown:       automatic || configured,
-			FragmentKnown:      automatic || configured,
-			PreserveConstEnums: preserveConstEnums,
-		}
-	}
-
-	namespace := JSXFactoryRoot(opts.ReactNamespace)
-	if namespace == "" {
-		namespace = "React"
-	}
-	compilerFactory := namespace
-	if opts.JsxFactory != "" {
-		if root := JSXFactoryRoot(opts.JsxFactory); root != "" {
-			compilerFactory = root
-		} else {
-			compilerFactory = "React"
-		}
-	}
-	factoryPragmaRoot := JSXFactoryRoot(factoryPragma)
-	factorySettingRoot := JSXFactoryRoot(factorySetting)
-	factory := firstNonEmpty(factoryPragmaRoot, factorySettingRoot, compilerFactory)
-
-	var fragment string
-	var fragmentExplicit bool
-	if fragPragma := ast.GetPragmaFromSourceFile(file, "jsxfrag"); fragPragma != nil {
-		fragment = JSXFactoryRoot(ast.GetPragmaArgument(fragPragma, "factory"))
-		fragmentExplicit = fragment != ""
-	} else if fragmentSettingRoot := JSXFactoryRoot(fragmentSetting); fragmentSettingRoot != "" {
-		fragment = fragmentSettingRoot
-		fragmentExplicit = true
-	} else {
-		fragment = JSXFactoryRoot(opts.JsxFragmentFactory)
-	}
-	if fragment == "" && factory != namespace {
-		fragment = namespace
-	}
-	return JSXRuntime{
-		Factory:            factory,
-		Fragment:           fragment,
-		Configured:         configured,
-		FactoryKnown:       configured || factoryPragmaRoot != "" || factorySettingRoot != "",
-		FragmentKnown:      configured || fragmentExplicit,
-		PreserveConstEnums: preserveConstEnums,
-	}
+	return rule.CachedByFile(ctx, classicJSXRuntimeKey{}, func() JSXRuntime {
+		return resolveJSXRuntime(compilerOptionsFor(ctx), file, ctx.Settings, true)
+	})
 }
 
 func firstNonEmpty(values ...string) string {
@@ -364,8 +349,15 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func jsxPragma(file *ast.SourceFile, name string) *ast.Pragma {
+	if file == nil {
+		return nil
+	}
+	return ast.GetPragmaFromSourceFile(file, name)
+}
+
 func jsxPragmaArg(file *ast.SourceFile, name string) string {
-	return ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(file, name), "factory")
+	return ast.GetPragmaArgument(jsxPragma(file, name), "factory")
 }
 
 func containsJSXFragment(root *ast.Node) bool {

@@ -142,6 +142,18 @@ export namespace Example {
 			FileName: "test.tsx",
 			TSConfig: reactVerbatimConfig,
 		},
+		// ---- settings.react overrides for JSX factories ----
+		{
+			Code:     "import { h, Fragment } from 'preact'; export type H = typeof h; export type F = typeof Fragment; export const el = <><div /></>;",
+			FileName: "test.tsx",
+			Settings: map[string]any{"react": map[string]any{"pragma": "h", "fragment": "Fragment"}},
+		},
+		{
+			Code:     "import { h } from 'preact'; export type H = typeof h; export const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react-jsx.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+		},
 	}, []rule_tester.InvalidTestCase{
 		// ---- ECMAScript trim: a BOM between the default binding and comma is whitespace ----
 		{
@@ -300,6 +312,23 @@ import Value from 'foo'; Value(); type T = Type.Foo;`},
 			FileName: "test.tsx",
 			TSConfig: "tsconfig.react.json",
 			Output:   []string{"import type React from 'react'; export type T = React.FC; export class C { static { const React = {}; void (<div />); void React; } }"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		// ---- settings.react.runtime: "automatic" overrides classic / preserve JSX ----
+		{
+			Code:     "import React from 'react';\nexport type T = React.Component;\nexport const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Output:   []string{"import type React from 'react';\nexport type T = React.Component;\nexport const el = <div />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code:     "import { h } from 'preact';\nexport type H = typeof h;\nexport const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react-jsx.json",
+			Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+			Output:   []string{"import type { h } from 'preact';\nexport type H = typeof h;\nexport const el = <div />;"},
 			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
 		},
 	})

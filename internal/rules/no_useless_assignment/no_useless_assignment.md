@@ -87,6 +87,13 @@ function fn() {
   `const pipe = {}; class C { handler(@Body(pipe) body) {} }`. ESLint reports
   `const pipe = {}` here — a known false positive
   ([eslint/eslint#20947](https://github.com/eslint/eslint/issues/20947)).
+- For classic JSX configured via leading file pragmas (`@jsx`, `@jsxFrag`,
+  `@jsxRuntime`), `settings.react` (`runtime`, `pragma`, `fragment`), or project
+  compiler options (`jsx: "react"`, `jsxFactory`, `jsxFragmentFactory`,
+  `reactNamespace`), JSX elements and shorthand fragments count as runtime reads
+  of their resolved factory bindings at the JSX evaluation site (before
+  evaluating attributes and children). Under automatic JSX runtimes, JSX does
+  not read local factory bindings.
 - For deeply nested `try`/`catch`/`switch` combinations, this rule's control
   flow modeling can occasionally diverge from ESLint's own, which has open,
   accepted-but-unfixed bugs in the same area

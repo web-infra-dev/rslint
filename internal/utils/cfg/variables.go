@@ -18,28 +18,39 @@ type variableEvent struct {
 type variableBlock = Block[variableEvent]
 
 // DeadWrites returns the reachable assignments whose values are never read
-// before being overwritten or leaving root. Reads and writes associate identifier
-// nodes with caller-resolved variable indices in [0, variableCount). References
+// before being overwritten or leaving root. Reads map each read site to at most
+// one caller-resolved variable index in [0, variableCount); sites may be
+// identifier nodes or non-identifier AST nodes visited via Builder.expr before
+// their children (such as JSX opening/fragment nodes for implicit factory
+// reads). Writes associate identifier nodes with variable indices. References
 // must belong to root; binding, export and capture policy stays with the caller.
 // Repeated input nodes and CFG copies of a write share one result; unreachable
 // writes are excluded. The result order is unspecified. Inputs and compiler
 // data are not modified.
 //
-// Restricted single-variable queries reuse binder flow. Other queries use the
-// shared CFG's evaluation order and batched backward liveness.
+// Restricted single-variable queries with identifier-only reads reuse binder
+// flow. Other queries use the shared CFG's evaluation order and batched
+// backward liveness.
 func DeadWrites(root *ast.Node, reads map[*ast.Node]int, writes []VariableWrite, variableCount int) []*ast.Node {
 	if len(writes) == 0 {
 		return nil
 	}
-	if variableCount == 1 {
+	hasExpressionReads := false
+	for read := range reads {
+		if read.Kind != ast.KindIdentifier {
+			hasExpressionReads = true
+			break
+		}
+	}
+	if variableCount == 1 && !hasExpressionReads {
 		if dead, ok := deadWritesFromBinder(root, reads, writes); ok {
 			return dead
 		}
 	}
-	return deadWritesFromCFG(root, reads, writes, variableCount)
+	return deadWritesFromCFG(root, reads, writes, variableCount, hasExpressionReads)
 }
 
-func deadWritesFromCFG(root *ast.Node, reads map[*ast.Node]int, writes []VariableWrite, variableCount int) []*ast.Node {
+func deadWritesFromCFG(root *ast.Node, reads map[*ast.Node]int, writes []VariableWrite, variableCount int, hasExpressionReads bool) []*ast.Node {
 	// Only the last occurrence of a repeated input node is used. All CFG copies
 	// of that write point at one flag, so a read from any copy keeps it live.
 	indices := make(map[*ast.Node]int, len(writes))
@@ -47,7 +58,7 @@ func deadWritesFromCFG(root *ast.Node, reads map[*ast.Node]int, writes []Variabl
 	for index, write := range writes {
 		indices[write.Node] = index
 	}
-	graph := Build(root, Hooks[variableEvent]{
+	hooks := Hooks[variableEvent]{
 		Read: func(b *Builder[variableEvent], node *ast.Node) {
 			if b.Current().Reachable {
 				if variable, ok := reads[node]; ok {
@@ -63,7 +74,17 @@ func deadWritesFromCFG(root *ast.Node, reads map[*ast.Node]int, writes []Variabl
 				}
 			}
 		},
-	})
+	}
+	if hasExpressionReads {
+		hooks.Expression = func(b *Builder[variableEvent], node *ast.Node) {
+			if node.Kind != ast.KindIdentifier && b.Current().Reachable {
+				if variable, ok := reads[node]; ok {
+					b.Emit(variableEvent{variable: variable})
+				}
+			}
+		}
+	}
+	graph := Build(root, hooks)
 	solveWriteLiveness(graph, variableCount)
 	var result []*ast.Node
 	for index, write := range writes {

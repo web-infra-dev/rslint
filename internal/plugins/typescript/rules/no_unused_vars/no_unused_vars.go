@@ -837,8 +837,12 @@ func automaticJSXModuleImports(ctx rule.RuleContext) ([]*ast.Node, bool) {
 	// `jsx: "react-native"` with `jsxImportSource`, because TypeScript only
 	// resolves implicit `jsx-runtime` types for external modules (`TS2875` /
 	// `TS7026`) in addition to omitting `_jsx` runtime imports on emit.
-	jsx := scopeanalysis.JSXRuntimeFor(ctx)
-	if !jsx.Automatic {
+	// Inspect the TypeScript compiler runtime so configured projects track
+	// `tsc` rather than lint-only `settings.react` overrides; when no tsconfig
+	// is loaded (`!compiler.Configured`), also guard `settings.react.runtime:
+	// "automatic"` against an unseen automatic+legacy tsconfig.
+	compiler := scopeanalysis.CompilerJSXRuntimeFor(ctx)
+	if !compiler.Automatic && (compiler.Configured || !scopeanalysis.JSXRuntimeFor(ctx).Automatic) {
 		return nil, false
 	}
 	emi := file.ParseOptions().ExternalModuleIndicatorOptions
@@ -867,7 +871,7 @@ func automaticJSXModuleImports(ctx rule.RuleContext) ([]*ast.Node, bool) {
 			imports = append(imports, stmt)
 		}
 	}
-	return imports, jsx.Configured
+	return imports, compiler.Configured
 }
 
 func fileContainsImportMeta(file *ast.SourceFile) bool {

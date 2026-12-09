@@ -759,3 +759,379 @@ func TestNoUselessAssignmentReporting(t *testing.T) {
 		})
 	}
 }
+
+func TestNoUselessAssignmentClassicJSXFactory(t *testing.T) {
+	valid := []rule_tester.ValidTestCase{
+		// File @jsx pragma: reassignment read by self-closing and opening JSX elements.
+		{
+			Code: `/** @jsx h */
+function render(make1: any, make2: any) {
+  let h = make1();
+  console.log(h);
+  h = make2();
+  return <div />;
+}`,
+			Tsx: true,
+		},
+		{
+			Code: `/** @jsx h */
+function render(make1: any, make2: any) {
+  let h = make1();
+  console.log(h);
+  h = make2();
+  return <div>hello</div>;
+}`,
+			Tsx: true,
+		},
+		// Classic tsconfig `jsx: "react"` reads React on JSX elements.
+		{
+			Code: `function render(make1: any, make2: any) {
+  let React = make1();
+  console.log(React);
+  React = make2();
+  return <div />;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react.json",
+		},
+		// settings.react pragma + fragment keep both factory and fragment assignments live.
+		{
+			Code: `function render(make1: any, make2: any, frag1: any, frag2: any) {
+  let h = make1();
+  let Frag = frag1();
+  console.log(h, Frag);
+  h = make2();
+  Frag = frag2();
+  return <><div /></>;
+}`,
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"pragma": "h", "fragment": "Frag"}},
+		},
+		// settings.react.runtime: "classic" + pragma overrides automatic react-jsx.
+		{
+			Code: `function render(make1: any, make2: any) {
+  let h = make1();
+  console.log(h);
+  h = make2();
+  return <div />;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+		},
+		// Closure capture: JSX in a nested function reads outer `h`, so later reassignment is observable.
+		{
+			Code: `/** @jsx h */
+function setup(make1: any, make2: any) {
+  let h = make1();
+  const render = () => <div />;
+  h = make2();
+  return render();
+}`,
+			Tsx: true,
+		},
+		// Destructured binding matching the factory name.
+		{
+			Code: `/** @jsx h */
+function render(o1: any, o2: any) {
+  let { h } = o1;
+  console.log(h);
+  ({ h } = o2);
+  return <div />;
+}`,
+			Tsx: true,
+		},
+		// JSX element is the sole read of `h`, keeping the initial write live.
+		{
+			Code: `/** @jsx h */
+function render(make: any) {
+  let h = make();
+  return <div />;
+}`,
+			Tsx: true,
+		},
+		// Ambient `declare let h` binding is credited by WalkJSXFactoryBindings fallback.
+		{
+			Code: `/** @jsx h */
+declare let h: any;
+declare function make1(): any;
+declare function make2(): any;
+h = make1();
+console.log(h);
+h = make2();
+export const el = <div />;`,
+			Tsx: true,
+		},
+		// Prop reassignment is kept live when a child JSX element evaluates `h` afterward.
+		{
+			Code: `/** @jsx h */
+function render(make1: any, make2: any) {
+  let h = make1();
+  return <div prop={(h = make2())}><span /></div>;
+}`,
+			Tsx: true,
+		},
+		// Loop back-edge keeps prop reassignment live for the next iteration's JSX evaluation.
+		{
+			Code: `/** @jsx h */
+function render(make1: any, make2: any, cond: any) {
+  let h = make1();
+  let el: any;
+  while (cond()) {
+    el = <div prop={(h = make2())} />;
+  }
+  return el;
+}`,
+			Tsx: true,
+		},
+		// Factory and fragment sharing root (`@jsx h` + `@jsxFrag h.Fragment`) work cleanly.
+		{
+			Code: `/** @jsx h */
+/** @jsxFrag h.Fragment */
+function render(make1: any, make2: any) {
+  let h = make1();
+  console.log(h);
+  h = make2();
+  return <><div /></>;
+}`,
+			Tsx: true,
+		},
+		// Custom `@jsx h` without `@jsxFrag` still reads default `React` on shorthand fragments.
+		{
+			Code: `/** @jsx h */
+function render(h: any, make1: any, make2: any) {
+  let React = make1();
+  console.log(React);
+  React = make2();
+  return <><div /></>;
+}`,
+			Tsx: true,
+		},
+		// Class field initializer captures outer `h` across code-path roots.
+		{
+			Code: `/** @jsx h */
+function setup(make1: any, make2: any) {
+  let h = make1();
+  class C { el = <div />; }
+  h = make2();
+  return new C();
+}`,
+			Tsx: true,
+		},
+		// Same-root computed method name reads `h` in the enclosing root.
+		{
+			Code: `/** @jsx h */
+function setup(make1: any, make2: any) {
+  let h = make1();
+  console.log(h);
+  h = make2();
+  class C { [String(<div />)]() {} }
+  return C;
+}`,
+			Tsx: true,
+		},
+		// Plain `.jsx` file with `settings.react.pragma`.
+		{
+			Code: `function render(make1, make2) {
+  let h = make1();
+  console.log(h);
+  h = make2();
+  return <div />;
+}`,
+			FileName: "app.jsx",
+			TSConfig: "tsconfig.allowJs.json",
+			Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+		},
+	}
+
+	invalid := []rule_tester.InvalidTestCase{
+		// Initial write overwritten before JSX is genuinely dead; second write is live.
+		{
+			Code: `/** @jsx h */
+function render(make1: any, make2: any) {
+  let h = make1();
+  h = make2();
+  return <div />;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 3, Column: 7},
+			},
+		},
+		// Reassignment after JSX is dead.
+		{
+			Code: `/** @jsx h */
+function render(make1: any, make2: any) {
+  let h = make1();
+  const el = <div />;
+  h = make2();
+  return el;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 5, Column: 3},
+			},
+		},
+		// Classic JSX evaluates callee `h` before prop expressions: `h = make2()` is dead.
+		{
+			Code: `/** @jsx h */
+function render(make1: any, make2: any) {
+  let h = make1();
+  const el = <div prop={(h = make2())} />;
+  return el;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 4, Column: 26},
+			},
+		},
+		// Classic JSX fragment evaluates `h` and `Frag` before children: `Frag = frag2()` in child prop is dead.
+		{
+			Code: `function render(make: any, frag1: any, frag2: any) {
+  let h = make();
+  let Frag = frag1();
+  const el = <><div prop={(Frag = frag2())} /></>;
+  return el;
+}`,
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"pragma": "h", "fragment": "Frag"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 4, Column: 28},
+			},
+		},
+		// Automatic `jsx: "react-jsx"` does not read `React`.
+		{
+			Code: `function render(make1: any, make2: any) {
+  let React = make1();
+  console.log(React);
+  React = make2();
+  return <div />;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 4, Column: 3},
+			},
+		},
+		// `settings.react.runtime: "automatic"` overrides classic `jsx: "react"`.
+		{
+			Code: `function render(make1: any, make2: any) {
+  let React = make1();
+  console.log(React);
+  React = make2();
+  return <div />;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 4, Column: 3},
+			},
+		},
+		// Stale `settings.react.pragma` without `runtime: "classic"` is ignored under `jsx: "react-jsx"`.
+		{
+			Code: `function render(make1: any, make2: any) {
+  let h = make1();
+  console.log(h);
+  h = make2();
+  return <div />;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 4, Column: 3},
+			},
+		},
+		// Bare `preserve` without explicit classic runtime/factory does not read `React` (matching core no-unused-vars).
+		{
+			Code: `function render(make1: any, make2: any) {
+  let React = make1();
+  console.log(React);
+  React = make2();
+  return <div />;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 4, Column: 3},
+			},
+		},
+		// Shadowed factory in inner block does not keep outer reassignment live.
+		{
+			Code: `/** @jsx h */
+function render(make1: any, make2: any) {
+  let h = make1();
+  console.log(h);
+  h = make2();
+  {
+    const h = make1();
+    console.log(<div />);
+    void h;
+  }
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 5, Column: 3},
+			},
+		},
+		// Parameter default JSX resolves outer `h`, not body `let h`, so body reassignment is dead.
+		{
+			Code: `/** @jsx h */
+function outer(h: any, make1: any, make2: any) {
+  function inner(view = <div />) {
+    let h = make1();
+    console.log(h);
+    h = make2();
+    return view;
+  }
+  return inner();
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 6, Column: 5},
+			},
+		},
+		// Factory matching an uppercase component tag (`<H />`): prop write happens after both callee and tag reads.
+		{
+			Code: `/** @jsx H */
+function render(make1: any, make2: any) {
+  let H = make1();
+  const el = <H prop={(H = make2())} />;
+  return el;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 4, Column: 24},
+			},
+		},
+		// Unreachable JSX after `return` does not keep the earlier assignment live.
+		{
+			Code: `/** @jsx h */
+function render(make1: any) {
+  let h = make1();
+  return 0;
+  return <div />;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 3, Column: 7},
+			},
+		},
+		// Whitespace-only `settings.react.pragma` does not activate classic `React` reads.
+		{
+			Code: `function render(make1: any, make2: any) {
+  let React = make1();
+  console.log(React);
+  React = make2();
+  return <div />;
+}`,
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"pragma": "   "}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 4, Column: 3},
+			},
+		},
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUselessAssignmentRule, valid, invalid)
+}
