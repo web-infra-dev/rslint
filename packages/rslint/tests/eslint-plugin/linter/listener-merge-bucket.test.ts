@@ -1023,4 +1023,188 @@ describe('ESQUERY_OPTIONS, alwaysMatches, and usesAncestry classification', () =
       'ExpressionStatement ~ ReturnStatement': 1,
     });
   });
+
+  test('standalone :expression and :pattern exclude import.meta Identifiers without other ancestry selectors', () => {
+    const importMetaAst = linkParents({
+      type: 'Program',
+      sourceType: 'module',
+      body: [
+        {
+          type: 'ExpressionStatement',
+          expression: {
+            type: 'MetaProperty',
+            meta: { type: 'Identifier', name: 'import' },
+            property: { type: 'Identifier', name: 'meta' },
+          },
+        },
+      ],
+    } as unknown as ESTreeNode);
+
+    // Register ONLY `:expression` (and separately `:Pattern` case-insensitively)
+    // so `needsAncestry` depends solely on `selectorUsesAncestry` for `class`.
+    const exprMatchedTypes: string[] = [];
+    const exprMerged = mergeListeners([
+      {
+        ruleName: 'only-expression',
+        listeners: {
+          ':expression': (n) => exprMatchedTypes.push(n.type),
+        },
+      },
+    ]);
+    visit(importMetaAst, exprMerged);
+    expect(exprMatchedTypes).toEqual(['MetaProperty']);
+
+    const patternMatchedTypes: string[] = [];
+    const patternMerged = mergeListeners([
+      {
+        ruleName: 'only-pattern-upper',
+        listeners: {
+          ':Pattern': (n) => patternMatchedTypes.push(n.type),
+        },
+      },
+    ]);
+    visit(importMetaAst, patternMerged);
+    expect(patternMatchedTypes).toEqual(['MetaProperty']);
+  });
+
+  test('zero-copy :has(...) supports nested :has, leading combinators, :exit, RegExp, :expression on import.meta, and cache eviction', () => {
+    const ast = linkParents({
+      type: 'Program',
+      sourceType: 'module',
+      body: [
+        {
+          type: 'FunctionDeclaration',
+          id: { type: 'Identifier', name: 'useCounter' },
+          params: [],
+          body: {
+            type: 'BlockStatement',
+            body: [
+              {
+                type: 'VariableDeclaration',
+                kind: 'const',
+                declarations: [
+                  {
+                    type: 'VariableDeclarator',
+                    id: {
+                      type: 'ArrayPattern',
+                      elements: [
+                        { type: 'Identifier', name: 'count' },
+                        { type: 'Identifier', name: 'setCount' },
+                      ],
+                    },
+                    init: {
+                      type: 'CallExpression',
+                      callee: { type: 'Identifier', name: 'useState' },
+                      arguments: [{ type: 'Literal', value: 0 }],
+                      optional: false,
+                    },
+                  },
+                ],
+              },
+              {
+                type: 'ExpressionStatement',
+                expression: {
+                  type: 'MetaProperty',
+                  meta: { type: 'Identifier', name: 'import' },
+                  property: { type: 'Identifier', name: 'meta' },
+                },
+              },
+              {
+                type: 'ReturnStatement',
+                argument: { type: 'Identifier', name: 'count' },
+              },
+            ],
+          },
+        },
+      ],
+    } as unknown as ESTreeNode);
+
+    const hits: Record<string, number> = {};
+    const record = (k: string) => () => {
+      hits[k] = (hits[k] ?? 0) + 1;
+    };
+    const errors: string[] = [];
+
+    const hookSelector =
+      'VariableDeclarator[init.type="CallExpression"]:has(ArrayPattern[elements.length=2][elements.0.type="Identifier"][elements.1.type="Identifier"])';
+
+    const merged = mergeListeners([
+      {
+        ruleName: 'has-suite',
+        listeners: {
+          [hookSelector]: record('hook'),
+          [`${hookSelector}:exit`]: record('hookExit'),
+          // Nested :has inside :has
+          'FunctionDeclaration:has(BlockStatement:has(ReturnStatement > Identifier[name=/^count$/]))':
+            record('nestedHas'),
+          // Leading child combinator inside :has (`exactNode` relies on empty root subAncestry)
+          'VariableDeclarator:has(> ArrayPattern)': record('leadingChildHas'),
+          'VariableDeclarator:has(> ArrayPattern:has(> Identifier[name="setCount"]))':
+            record('nestedLeadingChildHas'),
+          // Sibling combinator inside :has
+          'BlockStatement:has(ExpressionStatement + ReturnStatement)':
+            record('adjacentInHas'),
+          // Built-in :expression inside :has must still exclude MetaProperty.meta / .property
+          'MetaProperty:has(Identifier:expression)': record(
+            'metaHasIdExpression',
+          ),
+          // Built-in :statement co-occurring with :has in the same selector
+          ':statement:has(MetaProperty)': record('statementHasMeta'),
+          // Unknown class co-occurring with :has (including Object.prototype keys like
+          // `:constructor`) still reports `Unknown class name: ...`
+          'ReturnStatement:has(Identifier):bad-has-class': record('badClass'),
+          ':has(Identifier):constructor': record('badConstructorClass'),
+        },
+      },
+    ]);
+
+    // Specificity of outer selector ignores identifiers inside `:has(...)`, matching ESLint v10.
+    const hookEntry = merged.esqueryByType.enter
+      .get('VariableDeclarator')
+      ?.find((e) => e.raw === hookSelector);
+    expect(hookEntry?.identifierCount).toBe(1);
+    expect(hookEntry?.attributeCount).toBe(1);
+
+    // Count `Object.assign` calls during visit to verify zero VISITOR_KEYS table copies.
+    const origAssign = Object.assign;
+    let visitorKeysAssignCopies = 0;
+    Object.assign = function (...args: [object, ...unknown[]]) {
+      if (args.includes(VISITOR_KEYS)) visitorKeysAssignCopies++;
+      return origAssign.apply(this, args);
+    } as typeof Object.assign;
+    try {
+      visit(ast, merged, {
+        onListenerError: ({ err }) => {
+          errors.push(err instanceof Error ? err.message : String(err));
+        },
+      });
+    } finally {
+      Object.assign = origAssign;
+    }
+
+    expect(visitorKeysAssignCopies).toBe(0);
+    expect(errors.sort()).toEqual([
+      'Unknown class name: bad-has-class',
+      'Unknown class name: constructor',
+    ]);
+    expect(hits).toEqual({
+      hook: 1,
+      hookExit: 1,
+      nestedHas: 1,
+      leadingChildHas: 1,
+      nestedLeadingChildHas: 1,
+      adjacentInHas: 1,
+      // FunctionDeclaration, BlockStatement, and ExpressionStatement contain MetaProperty
+      statementHasMeta: 3,
+    });
+
+    // Even if >2048 later selectors evict `hookSelector` from `selectorCompilationCache`,
+    // an already-merged listener table retains its own `:has()` clauses cleanly.
+    for (let i = 0; i < 2055; i++) {
+      compiledSelectorFor(`Identifier[name="__rslint_has_evict_${i}"]`);
+    }
+    visit(ast, merged);
+    expect(hits.hook).toBe(2);
+    expect(hits.hookExit).toBe(2);
+  });
 });

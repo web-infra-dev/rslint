@@ -379,7 +379,8 @@ function isMonotonicNodeArray(arr: readonly unknown[]): boolean {
       !el ||
       typeof el !== 'object' ||
       typeof el.type !== 'string' ||
-      !el.range
+      el.type.length === 0 ||
+      !Array.isArray(el.range)
     ) {
       monotonic = false;
       break;
@@ -500,7 +501,10 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   // ensures each downstream consumer records its own `ruleErrors` entry.
   let _scopeError: Error | null = null;
   let _scopeCache: WeakMap<ESTreeNode, unknown> | null = null;
-  let _globalRefCache: WeakMap<object, WeakSet<ESTreeNode>> | null = null;
+  let _globalRefCache: WeakMap<
+    object,
+    { refs: unknown; count: number; set: WeakSet<ESTreeNode> }
+  > | null = null;
   let _parsedInlineDirectives: Array<{
     readonly commentIndex: number;
     readonly parsed: ParsedInlineDirective;
@@ -780,7 +784,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     slice: (start: number, endExclusive: number): Token[] => {
       if (_tokens) return _tokens.slice(start, endExclusive);
       const len = endExclusive - start;
-      if (len <= 0) return [];
+      if (!(len > 0)) return [];
       const out = new Array<Token>(len);
       for (let i = 0; i < len; i++) {
         out[i] = tokenAt(start + i);
@@ -969,9 +973,12 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
         // Mirror the main visitor's child enumeration: consult
         // `RUNNER_VISITOR_KEYS[cur.type]` first (O(1)) and fall back to
         // `getVisitorKeys(cur)` for synthetic / nonstandard node types.
-        // Scan keys in forward order and keep the last matching child so
-        // overlapping visitor keys match ESLint's forward `Traverser.traverse`
-        // (`enter` overwrites `result` on the last visited node containing `index`).
+        // Descend into the FIRST containing child in forward visitor order:
+        // ESLint's `Traverser.traverse` skips non-containing subtrees and
+        // calls `this.break()` in `leave(node)` when `node === result`,
+        // stopping immediately upon leaving the first deepest containing
+        // descendant without visiting later overlapping siblings (such as
+        // `Property.value` after `Property.key` in shorthand destructuring).
         const keys = RUNNER_VISITOR_KEYS[cur.type] ?? getVisitorKeys(cur);
         let next: ESTreeNode | null = null;
         for (let i = 0; i < keys.length; i++) {
@@ -1011,21 +1018,25 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
                 if (
                   c &&
                   typeof c === 'object' &&
-                  c.type &&
+                  typeof c.type === 'string' &&
+                  c.type.length > 0 &&
                   c.range[0] <= index &&
                   index < c.range[1]
                 ) {
                   next = c;
+                  break;
                 }
               }
             }
           } else if (
-            (v as ESTreeNode).type &&
+            typeof (v as ESTreeNode).type === 'string' &&
+            (v as ESTreeNode).type.length > 0 &&
             (v as ESTreeNode).range[0] <= index &&
             index < (v as ESTreeNode).range[1]
           ) {
             next = v as ESTreeNode;
           }
+          if (next !== null) break;
         }
         if (next === null) return cur;
         cur = next;
@@ -1142,13 +1153,16 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       // `beforeCount` tokens before the node range + `afterCount` after,
       // clamped to the token array. Slice directly from the sparse code
       // token stream without materializing the entire file's tokens/comments.
-      if (padding != null) {
+      if (
+        padding != null ||
+        (opts === undefined && typeof afterCount === 'number')
+      ) {
         return paddedTokenSlice(
           codeStream,
           node.range[0],
           node.range[1],
-          padding,
-          Math.max(0, Math.trunc(afterCount ?? 0)),
+          padding ?? 0,
+          (afterCount ?? 0) | 0,
         );
       }
       const stream = streamFor(includeComments);
@@ -1574,19 +1588,32 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       ) {
         return false;
       }
-      let refSet = _globalRefCache?.get(variable);
-      if (refSet === undefined) {
-        refSet = new WeakSet<ESTreeNode>();
-        const refs = variable.references;
+      const refs = variable.references;
+      let cached = _globalRefCache?.get(variable);
+      if (
+        cached === undefined ||
+        cached.refs !== refs ||
+        refs.length < cached.count
+      ) {
+        const set = new WeakSet<ESTreeNode>();
         for (let i = 0; i < refs.length; i++) {
           const id = refs[i].identifier;
           if (id && typeof id === 'object') {
-            refSet.add(id as ESTreeNode);
+            set.add(id as ESTreeNode);
           }
         }
-        (_globalRefCache ??= new WeakMap()).set(variable, refSet);
+        cached = { refs, count: refs.length, set };
+        (_globalRefCache ??= new WeakMap()).set(variable, cached);
+      } else if (refs.length > cached.count) {
+        for (let i = cached.count; i < refs.length; i++) {
+          const id = refs[i].identifier;
+          if (id && typeof id === 'object') {
+            cached.set.add(id as ESTreeNode);
+          }
+        }
+        cached.count = refs.length;
       }
-      return refSet.has(node);
+      return cached.set.has(node);
     },
 
     // ── inline config ──

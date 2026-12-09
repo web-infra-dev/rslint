@@ -12,6 +12,7 @@
 import { describe, test, expect } from 'rstack/test';
 
 import { createSourceCode } from '../../../src/eslint-plugin/source-code/source-code.js';
+import { makeScopeManagerFactory } from '../../../src/languages/js/scope-factory.js';
 import type { ESTreeNode } from '../../../src/languages/js/types.js';
 
 /** Minimal root node — only `type`/`range`/`loc` matter for `isESTree`. */
@@ -115,10 +116,11 @@ describe('SourceCode#getNodeByRangeIndex', () => {
     }
   });
 
-  test('picks the last matching child in forward visitorKeys and non-monotonic array order', () => {
-    // BinaryExpression visitorKeys order is ['left', 'right']. When synthetic
-    // ranges overlap at index 6, ESLint's forward Traverser visits `left` then
-    // `right`, keeping `right` (whereas a LIFO stack overwrote `right` with `left`).
+  test('picks the first matching child in forward visitorKeys and non-monotonic array order', () => {
+    // BinaryExpression visitorKeys order is ['left', 'right']. When ranges
+    // overlap at index 6, ESLint 10.14.0's `Traverser.traverse` calls
+    // `this.break()` upon leaving `left` (`node === result`), returning `left`
+    // without ever visiting `right`.
     const left = mkSpanNode('Identifier', 0, 10, { name: 'left' });
     const right = mkSpanNode('Identifier', 5, 15, { name: 'right' });
     const bin = mkSpanNode('BinaryExpression', 0, 15, {
@@ -126,24 +128,98 @@ describe('SourceCode#getNodeByRangeIndex', () => {
       left,
       right,
     });
-    // ArrayExpression with >= 16 elements and a `null` hole triggers linear fallback.
+    // ArrayExpression with >= 16 elements and overlapping spans triggers linear
+    // fallback and must also pick the first containing element.
     const elements: Array<ESTreeNode | null> = [null];
-    for (let i = 0; i < 18; i++) {
+    const firstOverlap = mkSpanNode('Literal', 24, 28, { value: 'first' });
+    const secondOverlap = mkSpanNode('Literal', 24, 28, { value: 'second' });
+    elements.push(firstOverlap, secondOverlap);
+    for (let i = 0; i < 16; i++) {
       elements.push(
-        mkSpanNode('Literal', 20 + i * 2, 21 + i * 2, { value: i }),
+        mkSpanNode('Literal', 30 + i * 2, 31 + i * 2, { value: i }),
       );
     }
-    const arr = mkSpanNode('ArrayExpression', 19, 60, { elements });
-    const program = mkSpanNode('Program', 0, 60, { body: [bin, arr] });
+    const arr = mkSpanNode('ArrayExpression', 19, 70, { elements });
+    const program = mkSpanNode('Program', 0, 70, { body: [bin, arr] });
 
     const sc = createSourceCode({
-      text: 'x'.repeat(60),
+      text: 'x'.repeat(70),
       ast: program,
       scopeManagerFactory: () => ({}),
     });
 
-    expect(sc.getNodeByRangeIndex(6)).toBe(right);
-    expect(sc.getNodeByRangeIndex(24)).toBe(elements[3]);
+    expect(sc.getNodeByRangeIndex(6)).toBe(left);
+    expect(sc.getNodeByRangeIndex(12)).toBe(right);
+    expect(sc.getNodeByRangeIndex(25)).toBe(firstOverlap);
+  });
+
+  test('returns Property.key for shorthand destructuring with default (`const {foo = 0} = source;`)', () => {
+    const text = 'const {foo = 0} = source;';
+    // Offsets: `const ` [0..6], `{foo = 0}` [6..15], `foo` [7..10], `0` [13..14], `source` [18..24]
+    const key = mkSpanNode('Identifier', 7, 10, { name: 'foo' });
+    const valLeft = mkSpanNode('Identifier', 7, 10, { name: 'foo' });
+    const valRight = mkSpanNode('Literal', 13, 14, { value: 0, raw: '0' });
+    const assignPattern = mkSpanNode('AssignmentPattern', 7, 14, {
+      left: valLeft,
+      right: valRight,
+    });
+    valLeft.parent = assignPattern;
+    valRight.parent = assignPattern;
+
+    const prop = mkSpanNode('Property', 7, 14, {
+      kind: 'init',
+      method: false,
+      shorthand: true,
+      computed: false,
+      key,
+      value: assignPattern,
+    });
+    key.parent = prop;
+    assignPattern.parent = prop;
+
+    const objPattern = mkSpanNode('ObjectPattern', 6, 15, {
+      properties: [prop],
+    });
+    prop.parent = objPattern;
+
+    const initId = mkSpanNode('Identifier', 18, 24, { name: 'source' });
+    const declarator = mkSpanNode('VariableDeclarator', 6, 24, {
+      id: objPattern,
+      init: initId,
+    });
+    objPattern.parent = declarator;
+    initId.parent = declarator;
+
+    const decl = mkSpanNode('VariableDeclaration', 0, 25, {
+      kind: 'const',
+      declarations: [declarator],
+    });
+    declarator.parent = decl;
+
+    const program = mkSpanNode('Program', 0, 25, {
+      sourceType: 'module',
+      body: [decl],
+    });
+    decl.parent = program;
+
+    const sc = createSourceCode({
+      text,
+      ast: program,
+      scopeManagerFactory: () => ({}),
+    });
+
+    // At `foo` [7..10), ESLint 10.14.0 stops upon leaving `Property.key` (parent: Property),
+    // never overwriting with `Property.value.left` (parent: AssignmentPattern).
+    for (const offset of [7, 8, 9]) {
+      const hit = sc.getNodeByRangeIndex(offset);
+      expect(hit).toBe(key);
+      expect(hit?.parent).toBe(prop);
+      expect(hit?.parent?.type).toBe('Property');
+    }
+    // Offsets in ` = 0` outside `key` still advance to `Property.value`.
+    expect(sc.getNodeByRangeIndex(11)).toBe(assignPattern);
+    expect(sc.getNodeByRangeIndex(13)).toBe(valRight);
+    expect(sc.getNodeByRangeIndex(18)).toBe(initId);
   });
 });
 
@@ -335,10 +411,179 @@ describe('SourceCode lazy comments, backward cursors, padded slices, and scope c
     expect(localVar.eslintUsed).toBe(true);
     expect(sc.markVariableAsUsed('missing', leaf)).toBe(false);
 
-    // isGlobalReference indexes `variable.references` into a WeakSet once.
+    // isGlobalReference indexes `variable.references` into a WeakSet once
+    // and incrementally indexes newly appended references without re-reading earlier ones.
     expect(sc.isGlobalReference(leaf)).toBe(true);
     expect(sc.isGlobalReference(propKey)).toBe(false);
     expect(sc.isGlobalReference(leaf)).toBe(true);
     expect(refReads).toBe(1);
+
+    const dynamicLeaf = mkSpanNode('Identifier', 0, 3, { name: 'URL' });
+    globalVar.references.push({
+      get identifier() {
+        refReads++;
+        return dynamicLeaf;
+      },
+    });
+    expect(sc.isGlobalReference(dynamicLeaf)).toBe(true);
+    expect(refReads).toBe(2);
+  });
+
+  test('isGlobalReference observes value references resolved later by scopeManager.addGlobals', () => {
+    // `type Settings = Record<string, number>; Record();`
+    const text = 'type Settings = Record<string, number>; Record();';
+    const settingsId = mkSpanNode('Identifier', 5, 13, { name: 'Settings' });
+    const typeRecordId = mkSpanNode('Identifier', 16, 22, { name: 'Record' });
+    const strKw = mkSpanNode('TSStringKeyword', 23, 29);
+    const numKw = mkSpanNode('TSNumberKeyword', 31, 37);
+    const typeParams = mkSpanNode('TSTypeParameterInstantiation', 22, 38, {
+      params: [strKw, numKw],
+    });
+    strKw.parent = typeParams;
+    numKw.parent = typeParams;
+
+    const typeRef = mkSpanNode('TSTypeReference', 16, 38, {
+      typeName: typeRecordId,
+      typeArguments: typeParams,
+    });
+    typeRecordId.parent = typeRef;
+    typeParams.parent = typeRef;
+
+    const typeAlias = mkSpanNode('TSTypeAliasDeclaration', 0, 39, {
+      id: settingsId,
+      typeAnnotation: typeRef,
+      declare: false,
+    });
+    settingsId.parent = typeAlias;
+    typeRef.parent = typeAlias;
+
+    const callRecordId = mkSpanNode('Identifier', 40, 46, { name: 'Record' });
+    const callExpr = mkSpanNode('CallExpression', 40, 48, {
+      callee: callRecordId,
+      arguments: [],
+      optional: false,
+    });
+    callRecordId.parent = callExpr;
+
+    const callStmt = mkSpanNode('ExpressionStatement', 40, 49, {
+      expression: callExpr,
+    });
+    callExpr.parent = callStmt;
+
+    const program = mkSpanNode('Program', 0, text.length, {
+      sourceType: 'module',
+      body: [typeAlias, callStmt],
+    });
+    typeAlias.parent = program;
+    callStmt.parent = program;
+
+    const sc = createSourceCode({
+      text,
+      ast: program,
+      scopeManagerFactory: makeScopeManagerFactory(program, {
+        filePath: 'settings.ts',
+        useTsScope: true,
+      }),
+    });
+
+    // 1. Type reference to TS lib `Record` resolves immediately and primes the cache.
+    expect(sc.isGlobalReference(typeRecordId)).toBe(true);
+    // 2. Dynamically registering `Record` as a value global appends `callRecordId`
+    //    onto the same global Variable's `references` array.
+    (sc.scopeManager as { addGlobals: (names: string[]) => void }).addGlobals([
+      'Record',
+    ]);
+    expect(sc.isGlobalReference(callRecordId)).toBe(true);
+  });
+
+  test('numeric token padding with NaN/float/negative/Infinity matches across cold and materialized streams', () => {
+    const text = 'a + b;';
+    const makeSimpleSC = () => {
+      const aNode = mkSpanNode('Identifier', 0, 1, { name: 'a' });
+      const bNode = mkSpanNode('Identifier', 4, 5, { name: 'b' });
+      const bin = mkSpanNode('BinaryExpression', 0, 5, {
+        operator: '+',
+        left: aNode,
+        right: bNode,
+      });
+      aNode.parent = bin;
+      bNode.parent = bin;
+      const stmt = mkSpanNode('ExpressionStatement', 0, 6, { expression: bin });
+      bin.parent = stmt;
+      const ast = mkSpanNode('Program', 0, 6, {
+        sourceType: 'module',
+        body: [stmt],
+      });
+      stmt.parent = ast;
+      const sc = createSourceCode({
+        text,
+        ast,
+        scopeManagerFactory: () => ({}),
+        parsedTokens: {
+          types: new Uint8Array([0, 2, 0, 2]),
+          starts: new Uint32Array([0, 2, 4, 5]),
+          ends: new Uint32Array([1, 3, 5, 6]),
+        },
+        parsedComments: [],
+      });
+      return { sc, aNode, bNode };
+    };
+
+    const runSuite = (materializeFirst: boolean) => {
+      const { sc, aNode, bNode } = makeSimpleSC();
+      if (materializeFirst) {
+        expect(sc.tokensAndComments.map((t) => t.value)).toEqual([
+          'a',
+          '+',
+          'b',
+          ';',
+        ]);
+      }
+      return {
+        astNaN: sc.getTokens(sc.ast, Number.NaN).map((t) => t.value),
+        astNaNBoth: sc
+          .getTokens(sc.ast, Number.NaN, Number.NaN)
+          .map((t) => t.value),
+        bBefore1AfterNaN: sc
+          .getTokens(bNode, 1, Number.NaN)
+          .map((t) => t.value),
+        aUndefAfter1: sc.getTokens(aNode, undefined, 1).map((t) => t.value),
+        aFloat: sc.getTokens(aNode, 1.9, 1.9).map((t) => t.value),
+        shrinkNeg1: sc.getTokens(sc.ast, -1, -1).map((t) => t.value),
+        bInfinity: sc
+          .getTokens(bNode, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY)
+          .map((t) => t.value),
+        betweenNaN: sc
+          .getTokensBetween(aNode, bNode, Number.NaN)
+          .map((t) => t.value),
+        betweenNeg1: sc.getTokensBetween(aNode, bNode, -1).map((t) => t.value),
+        firstTokensNaN: sc
+          .getFirstTokens(sc.ast, Number.NaN)
+          .map((t) => t.value),
+        firstTokensFloat: sc.getFirstTokens(sc.ast, 1.9).map((t) => t.value),
+        firstTokenNaN: sc.getFirstToken(sc.ast, Number.NaN)?.value,
+        firstTokenFloat: sc.getFirstToken(sc.ast, 1.9)?.value,
+      };
+    };
+
+    const expected = {
+      astNaN: ['a', '+', 'b', ';'],
+      astNaNBoth: ['a', '+', 'b', ';'],
+      bBefore1AfterNaN: ['+', 'b'],
+      aUndefAfter1: ['a', '+'],
+      aFloat: ['a', '+'],
+      shrinkNeg1: ['+', 'b'],
+      bInfinity: ['b'],
+      betweenNaN: ['+'],
+      betweenNeg1: [],
+      firstTokensNaN: [],
+      firstTokensFloat: ['a'],
+      firstTokenNaN: 'a',
+      firstTokenFloat: '+',
+    };
+
+    // Cold sparse token stream and materialized array stream must behave identically.
+    expect(runSuite(false)).toEqual(expected);
+    expect(runSuite(true)).toEqual(expected);
   });
 });
