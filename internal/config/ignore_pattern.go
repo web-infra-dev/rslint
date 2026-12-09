@@ -18,15 +18,19 @@ type GlobalIgnoreMatcher struct {
 
 func NewGlobalIgnoreMatcher(config RslintConfig, configDir string, fsys vfs.FS) GlobalIgnoreMatcher {
 	return GlobalIgnoreMatcher{
-		resolver: newConfigTargetResolver(config, configDir, fsys),
+		resolver: newGlobalIgnoreTargetResolver(config, configDir, fsys, nil),
 	}
 }
 
 // NewGlobalIgnoreMatcherWithPathSpaces reuses authored bases already frozen by
 // the config discovery transaction.
 func NewGlobalIgnoreMatcherWithPathSpaces(config RslintConfig, configDir string, fsys vfs.FS, spaces *PathSpaceSnapshot) (GlobalIgnoreMatcher, error) {
-	matcher, err := NewTargetMatcherWithPathSpaces(config, configDir, fsys, spaces, nil)
-	return GlobalIgnoreMatcher{resolver: matcher.resolver}, err
+	if err := validateConfigPathSpaces(config, configDir, spaces); err != nil {
+		return GlobalIgnoreMatcher{}, err
+	}
+	return GlobalIgnoreMatcher{
+		resolver: newGlobalIgnoreTargetResolver(config, configDir, fsys, spaces.bases),
+	}, nil
 }
 
 // BlocksDirectory reports whether global ignores form an absolute traversal

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -581,4 +583,110 @@ func TestGitPolicyVolumeRootRulesApplyToFilesAndDirectories(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGitPolicyDirectoryPlanMatchesUncachedEvaluation(t *testing.T) {
+	for _, caseSensitive := range []bool{true, false} {
+		t.Run(fmt.Sprintf("caseSensitive=%v", caseSensitive), func(t *testing.T) {
+			rootCursor := gitignore.NewCursor("/Repo", caseSensitive)
+			pkgCursor, rootPatterns := rootCursor.AppendSourcePatterns("/Repo", strings.Join([]string{
+				"node_modules/",
+				"dist/",
+				"coverage/**",
+				"*.log",
+				"*.generated.ts",
+				"!important.generated.ts",
+				"/root-only.ts",
+				"packages/*/build/",
+			}, "\n"))
+			_, pkgPatterns := pkgCursor.AppendSourcePatterns("/Repo/packages/core", strings.Join([]string{
+				"local-temp/",
+				"*.snap",
+				"!keep.snap",
+				"src/secret/*.ts",
+			}, "\n"))
+			policy := NewGitPolicy(gitignore.Snapshot{
+				UseCaseSensitive: caseSensitive,
+				Roots:            []string{"/Repo"},
+				Sources: []gitignore.Source{
+					{Directory: "/Repo", Patterns: rootPatterns},
+					{Directory: "/Repo/packages/core", Patterns: pkgPatterns},
+				},
+			})
+
+			paths := []string{
+				"/Repo/index.ts",
+				"/Repo/root-only.ts",
+				"/Repo/debug.log",
+				"/Repo/.eslintrc.js",
+				"/Repo/.github/workflows/ci.ts",
+				"/Repo/dist/bundle.js",
+				"/Repo/coverage/sub/report.ts",
+				"/Repo/packages/core/src/components/Button/Button.tsx",
+				"/Repo/packages/core/src/components/Button/Button.test.tsx",
+				"/Repo/packages/core/src/components/Button/Button.generated.ts",
+				"/Repo/packages/core/src/components/Button/important.generated.ts",
+				"/Repo/packages/core/src/components/Button/Button.snap",
+				"/Repo/packages/core/src/components/Button/keep.snap",
+				"/Repo/packages/core/src/secret/token.ts",
+				"/Repo/packages/core/local-temp/a.ts",
+				"/Repo/packages/core/build/out.ts",
+				"/repo/packages/core/src/components/Button/Button.tsx",
+				"/repo/packages/core/src/components/Button/Button.GENERATED.TS",
+				"/Outside/file.ts",
+				"/Repo",
+				"/Repo/packages/core/",
+			}
+
+			var wg sync.WaitGroup
+			for _, candidate := range paths {
+				wg.Go(func() {
+					got := policy.ignored(candidate)
+					want := policy.ignoredUncached(candidate)
+					if got != want {
+						t.Errorf("ignored(%q) = %v, want %v", candidate, got, want)
+					}
+				})
+			}
+			wg.Wait()
+		})
+	}
+}
+
+func BenchmarkGitPolicyIgnored(b *testing.B) {
+	cursor := gitignore.NewCursor("/repo", true)
+	_, patterns := cursor.AppendSourcePatterns("/repo", strings.Join([]string{
+		"node_modules/",
+		"dist/",
+		"build/",
+		"coverage/",
+		".turbo/",
+		"*.log",
+		"*.tsbuildinfo",
+		".DS_Store",
+		"*.generated.ts",
+		"!keep.generated.ts",
+	}, "\n"))
+	policy := NewGitPolicy(gitignore.Snapshot{
+		UseCaseSensitive: true,
+		Roots:            []string{"/repo"},
+		Sources:          []gitignore.Source{{Directory: "/repo", Patterns: patterns}},
+	})
+	files := make([]string, 16)
+	for i := range files {
+		files[i] = fmt.Sprintf("/repo/packages/core/src/components/Button/file_%d.tsx", i)
+	}
+
+	b.Run("cached", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			policy.ignored(files[i&15])
+		}
+	})
+	b.Run("uncached", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			policy.ignoredUncached(files[i&15])
+		}
+	})
 }

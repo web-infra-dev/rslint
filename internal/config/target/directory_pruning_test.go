@@ -96,10 +96,12 @@ func TestSelectInputsPreservesLiteralAndScanRoles(t *testing.T) {
 
 func TestSelectInputsDecodedPatterns(t *testing.T) {
 	fsys := iovfs.From(fstest.MapFS{
-		"project/src/1.ts":            &fstest.MapFile{},
-		"project/src/[ab].ts":         &fstest.MapFile{},
-		"project/src/[dir]/a.ts":      &fstest.MapFile{},
-		"project/src/[dir]/deep/b.ts": &fstest.MapFile{},
+		"project/src/1.ts":             &fstest.MapFile{},
+		"project/src/[ab].ts":          &fstest.MapFile{},
+		"project/src/[dir]/a.ts":       &fstest.MapFile{},
+		"project/src/[dir]/deep/b.ts":  &fstest.MapFile{},
+		"project/src/foo|extra-bar.ts": &fstest.MapFile{},
+		"project/src/foo-extra|bar.ts": &fstest.MapFile{},
 	}, tspath.CaseSensitive)
 	for _, test := range []struct {
 		pattern string
@@ -109,6 +111,7 @@ func TestSelectInputsDecodedPatterns(t *testing.T) {
 		{"src/{1..1}.ts", "/project/src", []string{"/project/src/1.ts"}},
 		{`src/\[ab\].ts`, "/project/src", []string{"/project/src/[ab].ts"}},
 		{`src/\[dir\]`, "/project/src/[dir]", []string{"/project/src/[dir]/a.ts", "/project/src/[dir]/deep/b.ts"}},
+		{"src/foo*|bar.ts", "/project/src", []string{"/project/src/foo|extra-bar.ts"}},
 	} {
 		t.Run(test.pattern, func(t *testing.T) {
 			if runtime.GOOS == "windows" && strings.Contains(test.pattern, `\`) {

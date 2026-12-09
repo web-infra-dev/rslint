@@ -1054,3 +1054,409 @@ func FuzzTargetMatchReuse(f *testing.F) {
 		}
 	})
 }
+
+func preReuseEntryMatched(filePath string, entry ConfigEntry, cwd string) bool {
+	for _, pattern := range entry.Files {
+		if preReuseSingleFilePatternMatched(filePath, pattern, cwd) {
+			return true
+		}
+	}
+	for _, group := range entry.FilePatternGroups {
+		matched := true
+		for _, pattern := range group {
+			if !preReuseSingleFilePatternMatched(filePath, pattern, cwd) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCompiledEntrySelectorsMatchLegacyEvaluation(t *testing.T) {
+	entries := []ConfigEntry{
+		{Files: []string{"**"}},
+		{Files: []string{"**/*.ts"}},
+		{Files: []string{"**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}"}},
+		{Files: []string{"src/**/*.{ts,tsx}", "packages/{core,{cli,utils}}/**/*.ts"}},
+		{Files: []string{"src/**{/index.ts,/index.tsx}"}},
+		{Files: []string{"src/{**,lib}/index.ts"}},
+		{Files: []string{"src/{/**,lib}"}},
+		{Files: []string{"src/**/{,foo}"}},
+		{Files: []string{"*{.ts,.tsx}"}},
+		{Files: []string{"a/{,**/}b", "src/{,/}index.ts"}},
+		{Files: []string{"src/**", "**/app.ts", "*.config.js", "!*.cjs", "!!src/**/*.test.ts", "!!!**/*.spec.ts"}},
+		{Files: []string{"src/{}", "src/{a,}", "src/{", "src/}", `src/\*.ts`, "src/[ab]*.ts", "src/\ufffd.ts", "src/\xff.ts", ""}},
+		{FilePatternGroups: [][]string{{}}},
+		{FilePatternGroups: [][]string{{"src/**", "**/*.{ts,tsx}", "!**/*.test.ts"}}},
+	}
+	targets := []struct{ path, cwd string }{
+		{"/repo/src/app.ts", "/repo"},
+		{"/repo/src/app.test.ts", "/repo"},
+		{"/repo/src/index.ts", "/repo"},
+		{"/repo/src/lib/index.ts", "/repo"},
+		{"/repo/src/lib/nested/index.ts", "/repo"},
+		{"/repo/src/nested/Button.tsx", "/repo"},
+		{"/repo/packages/cli/index.ts", "/repo"},
+		{"/repo/rslint.config.js", "/repo"},
+		{"/repo/rslint.config.cjs", "/repo"},
+		{"/repo/src", "/repo"},
+		{"/repo/src/", "/repo"},
+		{"/repo/src/lib", "/repo"},
+		{"/repo/src/a/foo", "/repo"},
+		{"/repo/a/b", "/repo"},
+		{"/repo/src/*.ts", "/repo"},
+		{"/repo/src/\xff.ts", "/repo"},
+		{"/other/src/app.ts", "/repo"},
+		{"", ""},
+		{`src\windows\app.ts`, ""},
+		{`C:\Users\Project\src\App.ts`, `c:\users\project`},
+		{"//SERVER/Share/Repo/src/App.ts", "//server/share/repo"},
+	}
+
+	for entryIdx, entry := range entries {
+		compiled := compileEntrySelectors(entry)
+		for _, target := range targets {
+			gotPath := newFileMatchPath(target.path, target.cwd)
+			entryPath := newFileMatchPath(target.path, target.cwd)
+			got := compiled.matches(&gotPath)
+			entryGot := entryPath.matchesConfigEntry(entry)
+			want := preReuseEntryMatched(target.path, entry, target.cwd)
+			if got != want || entryGot != want {
+				t.Fatalf("entry[%d]=%+v target=%+v: compiled=%v matchesConfigEntry=%v doublestar=%v",
+					entryIdx, entry, target, got, entryGot, want)
+			}
+			if gotPath.ready != entryPath.ready {
+				t.Fatalf("entry[%d] target=%+v: lazy normalization changed (got ready=%v, want %v)",
+					entryIdx, target, gotPath.ready, entryPath.ready)
+			}
+		}
+	}
+}
+
+func TestBraceWildcardBoundaryParityAcrossResolvers(t *testing.T) {
+	cases := []struct {
+		pattern string
+		relPath string
+		want    bool
+	}{
+		{"src/**{/index.ts,/index.tsx}", "src/index.ts", false},
+		{"src/**{/index.ts,/index.tsx}", "src/lib/index.ts", true},
+		{"src/**{/index.ts,/index.tsx}", "src/lib/nested/index.ts", false},
+		{"src/{**,lib}/index.ts", "src/index.ts", true},
+		{"src/{**,lib}/index.ts", "src/lib/index.ts", true},
+		{"src/{**,lib}/index.ts", "src/lib/nested/index.ts", true},
+		{"src/{**,lib.ts}", "src", false},
+		{"src/**/{,foo.ts}", "src", false},
+		{"*{.ts,.tsx}", "index.ts", true},
+		{"*{.ts,.tsx}", "src/index.ts", false},
+		{"**/*.{ts,tsx}", "index.ts", true},
+		{"**/*.{ts,tsx}", "src/index.tsx", true},
+		{"**/*.{ts,tsx}", "src/lib/nested/index.ts", true},
+		{"**/*.{ts,tsx}", "src/index.js", false},
+		{"a/{,**/}b", "a/b", true},
+		{"a/{,**/}b", "a/x/y/b", true},
+		{"src/{,/}index.ts", "src/index.ts", true},
+	}
+
+	basePath := "packages/core"
+	for _, tc := range cases {
+		if doublestarWant := utils.MatchGlob(tc.pattern, tc.relPath); doublestarWant != tc.want {
+			t.Fatalf("MatchGlob(%q, %q) = %v, expected %v", tc.pattern, tc.relPath, doublestarWant, tc.want)
+		}
+		cfg := RslintConfig{{
+			Files: []string{tc.pattern},
+			Rules: Rules{"no-console": "error"},
+		}}
+		resolver := NewFileConfigResolver(cfg, "/repo", baseRuleCatalog())
+		fullPath := "/repo/" + tc.relPath
+		gotDirect := cfg.GetConfigForFile(fullPath, "/repo") != nil
+		gotResolver := resolver.ConfigForFile(fullPath) != nil
+		if gotDirect != tc.want || gotResolver != tc.want {
+			t.Fatalf("pattern=%q path=%q: GetConfigForFile=%v ConfigForFile=%v, want %v",
+				tc.pattern, tc.relPath, gotDirect, gotResolver, tc.want)
+		}
+
+		scopedCfg := RslintConfig{{
+			BasePath: &basePath,
+			Files:    []string{tc.pattern},
+			Rules:    Rules{"no-console": "error"},
+		}}
+		scopedResolver := NewFileConfigResolver(scopedCfg, "/repo", baseRuleCatalog())
+		scopedPath := "/repo/packages/core/" + tc.relPath
+		gotScopedDirect := scopedCfg.GetConfigForFile(scopedPath, "/repo") != nil
+		gotScopedResolver := scopedResolver.ConfigForFile(scopedPath) != nil
+		if gotScopedDirect != tc.want || gotScopedResolver != tc.want {
+			t.Fatalf("scoped pattern=%q path=%q: GetConfigForFile=%v ConfigForFile=%v, want %v",
+				tc.pattern, tc.relPath, gotScopedDirect, gotScopedResolver, tc.want)
+		}
+	}
+}
+
+func TestDirectGetConfigForFileDoesNotPrecompileBraces(t *testing.T) {
+	t.Run("unscoped_direct_lookup", func(t *testing.T) {
+		withBraces := RslintConfig{{
+			Files: []string{"packages/core/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}"},
+			Rules: Rules{"no-console": "error"},
+		}}
+		withoutBraces := RslintConfig{{
+			Files: []string{"packages/core/**/*.ts"},
+			Rules: Rules{"no-console": "error"},
+		}}
+		braceAllocs := testing.AllocsPerRun(100, func() {
+			if got := withBraces.GetConfigForFile("/repo/src/app.ts", "/repo"); got != nil {
+				t.Fatalf("unexpected match: %#v", got)
+			}
+		})
+		plainAllocs := testing.AllocsPerRun(100, func() {
+			if got := withoutBraces.GetConfigForFile("/repo/src/app.ts", "/repo"); got != nil {
+				t.Fatalf("unexpected match: %#v", got)
+			}
+		})
+		if braceAllocs > plainAllocs {
+			t.Fatalf("direct GetConfigForFile allocated extra brace slices on prefix miss: braces=%.1f plain=%.1f", braceAllocs, plainAllocs)
+		}
+	})
+
+	t.Run("basePath_direct_lookup", func(t *testing.T) {
+		basePath := "packages/core"
+		withBraces := RslintConfig{{
+			BasePath: &basePath,
+			Files:    []string{"src/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}"},
+			Rules:    Rules{"no-console": "error"},
+		}}
+		withoutBraces := RslintConfig{{
+			BasePath: &basePath,
+			Files:    []string{"src/**/*.ts"},
+			Rules:    Rules{"no-console": "error"},
+		}}
+		braceAllocs := testing.AllocsPerRun(100, func() {
+			if got := withBraces.GetConfigForFile("/repo/packages/core/test/app.ts", "/repo"); got != nil {
+				t.Fatalf("unexpected match: %#v", got)
+			}
+		})
+		plainAllocs := testing.AllocsPerRun(100, func() {
+			if got := withoutBraces.GetConfigForFile("/repo/packages/core/test/app.ts", "/repo"); got != nil {
+				t.Fatalf("unexpected match: %#v", got)
+			}
+		})
+		if braceAllocs > plainAllocs {
+			t.Fatalf("basePath GetConfigForFile allocated extra brace slices on prefix miss: braces=%.1f plain=%.1f", braceAllocs, plainAllocs)
+		}
+	})
+
+	t.Run("global_ignore_matcher_with_path_spaces", func(t *testing.T) {
+		withBraces := RslintConfig{
+			{Ignores: []string{"dist/**"}},
+			{
+				Files: []string{"src/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}"},
+				Rules: Rules{"no-console": "error"},
+			},
+		}
+		withoutBraces := RslintConfig{
+			{Ignores: []string{"dist/**"}},
+			{
+				Files: []string{"src/**/*.ts"},
+				Rules: Rules{"no-console": "error"},
+			},
+		}
+		spaces := NewPathSpaceSnapshot(map[string]RslintConfig{"/repo": withBraces}, nil)
+		if _, err := NewGlobalIgnoreMatcherWithPathSpaces(withBraces, "/repo", nil, nil); err == nil {
+			t.Fatal("expected nil snapshot error")
+		}
+		braceAllocs := testing.AllocsPerRun(100, func() {
+			matcher, err := NewGlobalIgnoreMatcherWithPathSpaces(withBraces, "/repo", nil, spaces)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !matcher.BlocksDirectory("/repo/dist", "") {
+				t.Fatal("expected dist to be blocked")
+			}
+		})
+		plainAllocs := testing.AllocsPerRun(100, func() {
+			matcher, err := NewGlobalIgnoreMatcherWithPathSpaces(withoutBraces, "/repo", nil, spaces)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !matcher.BlocksDirectory("/repo/dist", "") {
+				t.Fatal("expected dist to be blocked")
+			}
+		})
+		if braceAllocs > plainAllocs {
+			t.Fatalf("NewGlobalIgnoreMatcherWithPathSpaces compiled file selectors: braces=%.1f plain=%.1f", braceAllocs, plainAllocs)
+		}
+	})
+}
+
+func BenchmarkGetConfigForFileDirectBraceMiss(b *testing.B) {
+	cfg := RslintConfig{{
+		Files: []string{"packages/core/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}"},
+		Rules: Rules{"no-console": "error"},
+	}}
+	b.ReportAllocs()
+	for b.Loop() {
+		cfg.GetConfigForFile("/repo/src/app.ts", "/repo")
+	}
+}
+
+func BenchmarkGetConfigForFileBasePathBraceMiss(b *testing.B) {
+	basePath := "packages/core"
+	cfg := RslintConfig{{
+		BasePath: &basePath,
+		Files:    []string{"src/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}"},
+		Rules:    Rules{"no-console": "error"},
+	}}
+	b.ReportAllocs()
+	for b.Loop() {
+		cfg.GetConfigForFile("/repo/packages/core/test/app.ts", "/repo")
+	}
+}
+
+func BenchmarkNewGlobalIgnoreMatcherWithPathSpacesBraceEntry(b *testing.B) {
+	cfg := RslintConfig{
+		{Ignores: []string{"dist/**"}},
+		{
+			Files: []string{"src/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}"},
+			Rules: Rules{"no-console": "error"},
+		},
+	}
+	spaces := NewPathSpaceSnapshot(map[string]RslintConfig{"/repo": cfg}, nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		_, err := NewGlobalIgnoreMatcherWithPathSpaces(cfg, "/repo", nil, spaces)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestSparseCompiledSelectorsAllocation(t *testing.T) {
+	rulesOnly := make(RslintConfig, 64)
+	sparse := make(RslintConfig, 64)
+	for i := range 64 {
+		entry := ConfigEntry{Rules: Rules{"no-console": "off"}}
+		rulesOnly[i] = entry
+		sparse[i] = entry
+	}
+	sparse[63] = ConfigEntry{
+		Files: []string{"src/**/*.ts"},
+		Rules: Rules{"no-console": "error"},
+	}
+	catalog := baseRuleCatalog()
+
+	resolver := NewFileConfigResolver(sparse, "/repo", catalog)
+	for i := range 63 {
+		if resolver.targetResolver.entries[i].selectors != nil {
+			t.Fatalf("entry[%d] without files unexpectedly allocated compiled selectors", i)
+		}
+	}
+	if resolver.targetResolver.entries[63].selectors == nil {
+		t.Fatal("entry[63] with files expected compiled selectors")
+	}
+	if got := resolver.ConfigForFile("/repo/src/app.ts"); got == nil || got.Rules["no-console"].Level != "error" {
+		t.Fatalf("unexpected resolved config for /repo/src/app.ts: %#v", got)
+	}
+	if got := resolver.ConfigForFile("/repo/test/app.ts"); got == nil || got.Rules["no-console"].Level != "off" {
+		t.Fatalf("unexpected resolved config for /repo/test/app.ts: %#v", got)
+	}
+
+	baseBench := testing.Benchmark(func(b *testing.B) {
+		for b.Loop() {
+			NewFileConfigResolver(rulesOnly, "/repo", catalog)
+		}
+	})
+	sparseBench := testing.Benchmark(func(b *testing.B) {
+		for b.Loop() {
+			NewFileConfigResolver(sparse, "/repo", catalog)
+		}
+	})
+	if delta := sparseBench.AllocedBytesPerOp() - baseBench.AllocedBytesPerOp(); delta > 512 {
+		t.Fatalf("sparse compiled selectors over-allocated empty slots: rulesOnly=%d B sparse=%d B (delta=%d B)",
+			baseBench.AllocedBytesPerOp(), sparseBench.AllocedBytesPerOp(), delta)
+	}
+}
+
+func BenchmarkNewFileConfigResolverSparseSelectors(b *testing.B) {
+	rulesOnly := make(RslintConfig, 64)
+	sparse := make(RslintConfig, 64)
+	for i := range 64 {
+		entry := ConfigEntry{Rules: Rules{"no-console": "off"}}
+		rulesOnly[i] = entry
+		sparse[i] = entry
+	}
+	sparse[63] = ConfigEntry{
+		Files: []string{"src/**/*.ts"},
+		Rules: Rules{"no-console": "error"},
+	}
+	catalog := baseRuleCatalog()
+
+	b.Run("rules_only_64", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			NewFileConfigResolver(rulesOnly, "/repo", catalog)
+		}
+	})
+	b.Run("sparse_1_of_64", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			NewFileConfigResolver(sparse, "/repo", catalog)
+		}
+	})
+}
+
+func BenchmarkCompiledEntrySelectors(b *testing.B) {
+	entry := ConfigEntry{
+		Files:             []string{"**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}"},
+		FilePatternGroups: [][]string{{"src/**", "**/*.{ts,tsx}", "!**/*.test.tsx"}},
+	}
+	compiled := compileEntrySelectors(entry)
+	target := "/repo/packages/core/src/components/Button/Button.tsx"
+
+	b.Run("compiled", func(b *testing.B) {
+		b.ReportAllocs()
+		matchPath := newFileMatchPath(target, "/repo")
+		matchPath.normalizedPaths()
+		for b.Loop() {
+			compiled.matches(&matchPath)
+		}
+	})
+	b.Run("legacy", func(b *testing.B) {
+		b.ReportAllocs()
+		matchPath := newFileMatchPath(target, "/repo")
+		matchPath.normalizedPaths()
+		for b.Loop() {
+			matchPath.matchesConfigEntry(entry)
+		}
+	})
+}
+
+func TestDefaultExcludedSegmentsParity(t *testing.T) {
+	for _, tc := range []struct {
+		path          string
+		caseSensitive bool
+		want          bool
+	}{
+		{"packages/core/src/Button.tsx", true, false},
+		{"packages/node_modules/pkg/index.js", true, true},
+		{"packages/NODE_MODULES/pkg/index.js", true, false},
+		{"packages/NODE_MODULES/pkg/index.js", false, true},
+		{".git/config", true, true},
+		{".GIT/config", true, false},
+		{".GIT/config", false, true},
+		{"node_module\u017f/pkg/index.js", false, pathsEqual("node_module\u017f", "node_modules", false)},
+	} {
+		if got := hasDefaultExcludedSegment(tc.path, tc.caseSensitive); got != tc.want {
+			t.Fatalf("hasDefaultExcludedSegment(%q, %v) = %v, want %v", tc.path, tc.caseSensitive, got, tc.want)
+		}
+	}
+}
+
+func BenchmarkHasDefaultExcludedSegment(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		hasDefaultExcludedSegment("packages/core/src/components/Button/Button.tsx", true)
+	}
+}
