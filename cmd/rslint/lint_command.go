@@ -420,6 +420,13 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		return abortRun(err.Error(), fmt.Sprintf("error: %v", err))
 	}
 	programSession := loader.NewSession(sourceFS)
+	if fix {
+		programSession.EnableASTReuse()
+		defer func() {
+			programSession.ReleaseBuildCache()
+			programSession.InvalidateSourceSnapshots()
+		}()
+	}
 	activate := func() error {
 		if completeActivation == nil {
 			return nil
@@ -432,11 +439,13 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	// Rebuild ts-go Programs against a caller-supplied immutable VFS generation
 	// and bind the original stable target plan again. A target can move between
 	// rslint Programs when in-memory fixes change the import graph.
-	createPrograms := func(session *loader.Session, request loader.ProjectBuildRequest) (loader.LoadResult, error) {
-		defer func() {
-			session.ReleaseBuildCache()
-			session.InvalidateSourceSnapshots()
-		}()
+	createPrograms := func(session *loader.Session, request loader.ProjectBuildRequest, retainBuildCache bool) (loader.LoadResult, error) {
+		if !retainBuildCache {
+			defer func() {
+				session.ReleaseBuildCache()
+				session.InvalidateSourceSnapshots()
+			}()
+		}
 		rebuilt, err := session.BuildProjects(request)
 		if err != nil {
 			return loader.LoadResult{}, err
@@ -510,7 +519,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	provider := &cliGenerationProvider{
 		typeCheckPaths: preferredCallerPaths,
 		initial: func(ctx context.Context) (loader.LoadResult, vfs.FS, error) {
-			binding, err := createPrograms(programSession, projectRequest)
+			binding, err := createPrograms(programSession, projectRequest, fix)
 			if err != nil {
 				return loader.LoadResult{}, nil, err
 			}
@@ -534,10 +543,11 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 					}
 				}
 			}
-			roundSession := loader.NewSession(utils.NewOverlayVFS(sourceFS, overrides))
+			overlayFS := utils.NewTypedOverlayVFS(sourceFS, overrides)
+			roundSession := programSession.WithOverlay(overlayFS, overlayFS)
 			roundRequest := projectRequest
 			roundRequest.IncludeProgramRootIdentities = false
-			binding, err := createPrograms(roundSession, roundRequest)
+			binding, err := createPrograms(roundSession, roundRequest, true)
 			if err != nil {
 				return loader.LoadResult{}, nil, err
 			}
@@ -608,6 +618,10 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		)
 		{
 			pipelineResult, err := linter.RunPipeline(ctx, pipelineRequest)
+			if fix {
+				programSession.ReleaseBuildCache()
+				programSession.InvalidateSourceSnapshots()
+			}
 			var loadError *linter.GenerationLoadError
 			if _, fixing := pipelineResult.AppliedFixes(); !fixing && errors.As(err, &loadError) {
 				return abortRun(loadError.Error(), fmt.Sprintf("error: %v", loadError))

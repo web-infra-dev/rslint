@@ -459,7 +459,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 
 	oneShot := request.OneShot && request.Scope != AllDeclared
 	execution.oneShot = oneShot
-	hasCachedOwners := fallback != nil && fallback.execution != nil && fallback.hasOwners
+	hasCachedOwners := fallback != nil && fallback.hasOwners
 	if hasCachedOwners {
 		groups = fallback.groups
 		directProjectByTarget = fallback.rootOwners
@@ -560,6 +560,28 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 	set := execution.projectSet(keep, directProjectByTarget, targetPlan.Files)
 	if oneShot && len(set.programs) > 0 {
 		execution.configureReclaimablePools(&set, groups, keep, directProjectByTarget, rejectedRoots, targetPlan.Files)
+	}
+	if fallback == nil && s != nil && s.reuseState != nil &&
+		s.reuseState.projectPlan == nil && s.context != nil && !s.context.hasJSONOverlay {
+		reusablePlan := plan
+		if len(plan.specs) > 0 {
+			specs := make([]projectSpec, len(plan.specs))
+			copy(specs, plan.specs)
+			for i := range specs {
+				if specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
+					specs[i].parsed = execution.slots[i].config
+				}
+			}
+			reusablePlan.specs = specs
+		}
+		s.storeReusableProjectPlan(
+			request,
+			reusablePlan,
+			true,
+			groups,
+			append([]int(nil), directProjectByTarget...),
+			nil,
+		)
 	}
 	return set, nil
 }

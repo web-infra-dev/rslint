@@ -284,6 +284,32 @@ func (c *ParseCache) RetainOnly(programs []*compiler.Program) {
 			live[sf] = struct{}{}
 		}
 	}
+	c.retainLiveSet(live)
+}
+
+// RetainOnlyFileGroups evicts every entry whose SourceFile is absent from all
+// supplied file slices (covering both compiler-backed and source-only root
+// Programs without requiring callers to retain *compiler.Program instances).
+func (c *ParseCache) RetainOnlyFileGroups(groups [][]*ast.SourceFile) {
+	if c == nil {
+		return
+	}
+	total := 0
+	for _, group := range groups {
+		total += len(group)
+	}
+	live := make(map[*ast.SourceFile]struct{}, total)
+	for _, group := range groups {
+		for _, sf := range group {
+			if sf != nil {
+				live[sf] = struct{}{}
+			}
+		}
+	}
+	c.retainLiveSet(live)
+}
+
+func (c *ParseCache) retainLiveSet(live map[*ast.SourceFile]struct{}) {
 	c.m.Range(func(k, v any) bool {
 		sourceFile := cachedSourceFile(v)
 		if _, ok := live[sourceFile]; !ok {
@@ -410,6 +436,87 @@ func (c *ParseCache) ReadSourceText(fsys vfs.FS, fileName string) (string, bool)
 	}
 	snapshot, ok := c.acquireSourceSnapshot(fsys, c.currentSourceGeneration(), fileName)
 	return snapshot.text, ok
+}
+
+// OverlaySnapshotView scopes one immutable overlay generation above a
+// ParseCache's base filesystem. Overlaid paths (direct, drive-alias, or
+// symlink Realpath) snapshot through host.FS().ReadFile into this view's
+// private generation so overlay trackers and per-round in-memory edits stay
+// isolated, while non-overlaid paths share the base ParseCache's immutable
+// disk source-snapshot generation and content-addressed AST cache.
+type OverlaySnapshotView struct {
+	cache      *ParseCache
+	overlay    *OverlayVFS
+	generation *sourceSnapshotGeneration
+	shareBase  bool
+}
+
+// NewOverlayView creates an isolated source-snapshot view for overlay above c.
+func (c *ParseCache) NewOverlayView(overlay *OverlayVFS) *OverlaySnapshotView {
+	if c == nil || overlay == nil {
+		return nil
+	}
+	return &OverlaySnapshotView{
+		cache:      c,
+		overlay:    overlay,
+		generation: &sourceSnapshotGeneration{},
+		shareBase:  c.bindSourceSnapshotFS(overlay.BaseFS()),
+	}
+}
+
+func (v *OverlaySnapshotView) acquireSnapshot(fsys vfs.FS, fileName string) (sourceSnapshot, bool) {
+	if !v.shareBase || v.overlay.HasVirtualFile(fileName) {
+		return v.cache.acquireSourceSnapshot(fsys, v.generation, fileName)
+	}
+	return v.cache.acquireSourceSnapshot(fsys, v.cache.currentSourceGeneration(), fileName)
+}
+
+// ReadSourceText reads fileName through v's overlay-or-base source snapshot
+// view without parsing or retaining an AST.
+func (v *OverlaySnapshotView) ReadSourceText(fsys vfs.FS, fileName string) (string, bool) {
+	if v == nil || v.cache == nil {
+		rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
+		if !ok {
+			return "", false
+		}
+		return fsys.ReadFile(rooted)
+	}
+	snapshot, ok := v.acquireSnapshot(fsys, fileName)
+	return snapshot.text, ok
+}
+
+type overlayCachingCompilerHost struct {
+	compiler.CompilerHost
+	view     *OverlaySnapshotView
+	cacheAST bool
+}
+
+func (h *overlayCachingCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
+	return HostCurrentDirectory(h.CompilerHost)
+}
+
+func (h *overlayCachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
+	snapshot, ok := h.view.acquireSnapshot(h.FS(), opts.FileName.AsString())
+	if !ok {
+		return nil
+	}
+	if h.cacheAST {
+		return h.view.cache.acquireSnapshot(opts, snapshot)
+	}
+	return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
+}
+
+// WithOverlayParseCache wraps host with an overlay-scoped source snapshot view
+// backed by view's shared ParseCache.
+func WithOverlayParseCache(host compiler.CompilerHost, view *OverlaySnapshotView, cacheAST bool) compiler.CompilerHost {
+	if view == nil || view.cache == nil {
+		return host
+	}
+	return &overlayCachingCompilerHost{
+		CompilerHost: host,
+		view:         view,
+		cacheAST:     cacheAST,
+	}
 }
 
 func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {

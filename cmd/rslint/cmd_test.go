@@ -2812,3 +2812,220 @@ func TestParseLintFlagsTiming(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIFixReusesDiskReadsAcrossMultiRoundMultiProjectFix(t *testing.T) {
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
+	files := map[string]string{
+		"pkg-a/tsconfig.json": `{"compilerOptions":{"strict":true},"files":["exporter.ts","importer.ts","types.d.ts"]}`,
+		"pkg-a/types.d.ts":    "export interface SharedRecord { readonly id: string; }\n",
+		"pkg-a/exporter.ts":   "import type { SharedRecord } from './types';\n/** @deprecated use replacement */\nexport let legacyList: Array<SharedRecord> = [];\n",
+		"pkg-a/importer.ts":   "import { legacyList } from './exporter';\nexport const count = legacyList.length;\n",
+		"pkg-b/tsconfig.json": `{"compilerOptions":{"strict":true},"files":["stay1.ts","stay2.ts"]}`,
+		"pkg-b/stay1.ts":      "export const stay1 = 'unchanged';\n",
+		"pkg-b/stay2.ts":      "import { stay1 } from './stay1';\nexport const stay2 = stay1;\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configEntries := rslintconfig.RslintConfig{{
+		Files: []string{"pkg-a/**/*.ts", "pkg-b/**/*.ts"},
+		LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{
+				Project: rslintconfig.ProjectPaths{"./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"},
+			},
+		},
+		Plugins: []string{"@typescript-eslint"},
+		Rules: rslintconfig.Rules{
+			"prefer-const":                     "error",
+			"@typescript-eslint/array-type":    "error",
+			"@typescript-eslint/no-deprecated": "error",
+		},
+	}}
+
+	countingFS := &commandReadCountingFS{
+		FS:    utils.NewCachedDiskFS(),
+		reads: make(map[string]int),
+	}
+	code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+		ConfigCatalog: explicitConfigCatalogForTest(root, configEntries),
+		Fix:           true,
+		Format:        "jsonline",
+		FS:            countingFS,
+	})
+	// importer.ts still reports unfixable @typescript-eslint/no-deprecated -> exit code 1.
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout+stderr, "@typescript-eslint/no-deprecated") {
+		t.Fatalf("expected cross-file @typescript-eslint/no-deprecated diagnostic on importer.ts, got stdout=%q stderr=%q", stdout, stderr)
+	}
+	fixedExporter, err := os.ReadFile(filepath.Join(root, "pkg-a", "exporter.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantExporter := "import type { SharedRecord } from './types';\n/** @deprecated use replacement */\nexport const legacyList: SharedRecord[] = [];\n"
+	if string(fixedExporter) != wantExporter {
+		t.Fatalf("fixed exporter.ts = %q, want %q", string(fixedExporter), wantExporter)
+	}
+
+	// Unchanged .ts and .d.ts files must be read through the VFS only once
+	// across the multi-round autofix rebuilds.
+	for _, rel := range []string{
+		"pkg-a/types.d.ts",
+		"pkg-a/importer.ts",
+		"pkg-b/stay1.ts",
+		"pkg-b/stay2.ts",
+	} {
+		full := tspath.ResolvePath(root, rel)
+		if got := countingFS.readCount(full); got != 1 {
+			t.Fatalf("VFS read count for unchanged %s = %d, want 1", rel, got)
+		}
+	}
+}
+
+func setupAutofixBenchmarkWorkspace(b *testing.B) (root string, catalog *discovery.ConfigCatalog, dirtyFileA string, dirtyContentA string) {
+	b.Helper()
+	root = tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(b.TempDir())).AsString())
+	write := func(rel, content string) string {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		return full
+	}
+
+	configEntries := rslintconfig.RslintConfig{{
+		Files: []string{"pkg-a/**/*.ts", "pkg-b/**/*.ts"},
+		LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{
+				Project: rslintconfig.ProjectPaths{"./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"},
+			},
+		},
+		Plugins: []string{"@typescript-eslint"},
+		Rules: rslintconfig.Rules{
+			"prefer-const":                       "error",
+			"no-var":                             "error",
+			"@typescript-eslint/array-type":      "error",
+			"@typescript-eslint/no-explicit-any": "warn",
+		},
+	}}
+	catalog = explicitConfigCatalogForTest(root, configEntries)
+
+	var pkgAFiles, pkgBFiles []string
+	var dtsBuilder strings.Builder
+	for i := range 80 {
+		fmt.Fprintf(&dtsBuilder, "export interface BenchModel%d { readonly id: number; readonly tags: readonly string[]; readonly next?: BenchModel%d; }\n", i, (i+1)%80)
+	}
+	write("pkg-a/types.d.ts", dtsBuilder.String())
+	write("pkg-b/types.d.ts", dtsBuilder.String())
+	pkgAFiles = append(pkgAFiles, `"types.d.ts"`, `"dirty.ts"`)
+	pkgBFiles = append(pkgBFiles, `"types.d.ts"`)
+
+	dirtyContentA = "import type { BenchModel0 } from './types';\nexport let activeItems: Array<Array<BenchModel0>> = [];\n"
+	dirtyFileA = write("pkg-a/dirty.ts", dirtyContentA)
+
+	makeCleanModule := func(idx int) string {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "import type { BenchModel%d } from './types';\n", idx%80)
+		for fn := range 12 {
+			fmt.Fprintf(&sb, "export function compute_%d_%d(items: readonly BenchModel%d[]): number {\n", idx, fn, idx%80)
+			sb.WriteString("  let total = 0;\n  for (const item of items) {\n    total += item.id + item.tags.length;\n  }\n  return total;\n}\n")
+		}
+		return sb.String()
+	}
+	for i := range 15 {
+		name := fmt.Sprintf("mod_%02d.ts", i)
+		write("pkg-a/"+name, makeCleanModule(i))
+		pkgAFiles = append(pkgAFiles, fmt.Sprintf("%q", name))
+	}
+	for i := range 15 {
+		name := fmt.Sprintf("mod_%02d.ts", i)
+		write("pkg-b/"+name, makeCleanModule(i+20))
+		pkgBFiles = append(pkgBFiles, fmt.Sprintf("%q", name))
+	}
+	write("pkg-a/tsconfig.json", fmt.Sprintf(`{"compilerOptions":{"strict":true},"files":[%s]}`, strings.Join(pkgAFiles, ",")))
+	write("pkg-b/tsconfig.json", fmt.Sprintf(`{"compilerOptions":{"strict":true},"files":[%s]}`, strings.Join(pkgBFiles, ",")))
+	return root, catalog, dirtyFileA, dirtyContentA
+}
+
+func BenchmarkCLIMultiRoundAutofix(b *testing.B) {
+	root, catalog, dirtyFileA, dirtyContentA := setupAutofixBenchmarkWorkspace(b)
+	b.Chdir(root)
+	baseArgs := lintArgs{
+		ConfigCatalog: catalog,
+		Fix:           true,
+		Format:        "jsonline",
+	}
+	prepareCommandCatalogForTest(root, &baseArgs)
+
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer devNull.Close()
+	origStdout, origStderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = devNull, devNull
+	defer func() {
+		os.Stdout, os.Stderr = origStdout, origStderr
+	}()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		b.StopTimer()
+		if err := os.WriteFile(dirtyFileA, []byte(dirtyContentA), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		args := baseArgs
+		args.FS = utils.NewCachedDiskFS()
+		b.StartTimer()
+
+		if code := handleLintCommand(args, context.Background(), nil); code != 0 {
+			b.Fatalf("handleLintCommand(--fix) exit code = %d, want 0", code)
+		}
+	}
+}
+
+func BenchmarkCLISinglePassNoFix(b *testing.B) {
+	root, catalog, dirtyFileA, _ := setupAutofixBenchmarkWorkspace(b)
+	if err := os.WriteFile(dirtyFileA, []byte("import type { BenchModel0 } from './types';\nexport const activeItems: BenchModel0[] = [];\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	b.Chdir(root)
+	baseArgs := lintArgs{
+		ConfigCatalog: catalog,
+		Fix:           false,
+		Format:        "jsonline",
+	}
+	prepareCommandCatalogForTest(root, &baseArgs)
+
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer devNull.Close()
+	origStdout, origStderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = devNull, devNull
+	defer func() {
+		os.Stdout, os.Stderr = origStdout, origStderr
+	}()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		args := baseArgs
+		args.FS = utils.NewCachedDiskFS()
+		if code := handleLintCommand(args, context.Background(), nil); code != 0 {
+			b.Fatalf("handleLintCommand exit code = %d, want 0", code)
+		}
+	}
+}

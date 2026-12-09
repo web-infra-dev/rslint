@@ -41,6 +41,7 @@ func executeObservation(
 	index int,
 	planChanges bool,
 	stopOnTargetSyntaxErrors bool,
+	autofixCache *autofixNativeCache,
 ) (observationExecution, error) {
 	if err := ctx.Err(); err != nil {
 		return observationExecution{}, err
@@ -97,12 +98,16 @@ func executeObservation(
 		)
 	}
 	needsScheduling := !plan.SingleThreaded && len(loads) > 1
+	var unitAutofixCache *autofixNativeCache
+	if len(loads) == 1 {
+		unitAutofixCache = autofixCache
+	}
 	prepare := func(i int, reservation *programReservation) (preparedObservation, error) {
 		load := loads[i]
 		loads[i] = GenerationLoad{}
 		collectWeight := needsScheduling && (reservation != nil || stopOnTargetSyntaxErrors)
 		prepared, err := prepareObservation(ctx, load.Acquire, snapshot, policy, dispatcher,
-			planChanges, stopOnTargetSyntaxErrors, collectWeight, reservation, sourceReads)
+			planChanges, stopOnTargetSyntaxErrors, collectWeight, reservation, sourceReads, unitAutofixCache)
 		if err != nil {
 			reservation.finishBuild(0)
 			return prepared, err
@@ -250,6 +255,10 @@ func executeObservation(
 		if err != nil {
 			return result, err
 		}
+	}
+	if len(results) == 1 && results[0].native.autofixRecorder != nil {
+		results[0].native.autofixRecorder.commit()
+		results[0].native.autofixRecorder = nil
 	}
 	transferred = true
 	return result, nil

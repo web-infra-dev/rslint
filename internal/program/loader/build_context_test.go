@@ -3,10 +3,13 @@ package loader
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -15,6 +18,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -637,10 +641,192 @@ func TestSessionRejectsNilFilesystemBeforeLoading(t *testing.T) {
 	}
 }
 
-func TestSessionRecordsEmptyInitialCompilerGeneration(t *testing.T) {
-	session := &Session{context: &buildContext{parseCache: utils.NewParseCache()}}
-	session.retainCompilerPrograms(nil)
-	if !session.initialProgramsSet {
-		t.Fatal("empty initial compiler generation was not recorded")
+func TestSessionRetainDoesNotPinSupersededCompilerPrograms(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	writeProgramBuildFixture(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"a.ts":          "export const a = 1;\n",
+	})
+	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	session := NewSession(baseFS)
+	session.EnableASTReuse()
+
+	firstProg, err := session.context.createProjectProgram(true, root, filepath.Join(root, "tsconfig.json"))
+	if err != nil {
+		t.Fatalf("create first Program: %v", err)
 	}
+	session.retainCompilerPrograms([]*compiler.Program{firstProg})
+
+	aPath := tspath.ResolvePath(root, "a.ts")
+	overlay := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+		aPath: "export const a = 2;\n",
+	})
+	roundSession := session.WithOverlay(overlay, overlay)
+	secondProg, err := roundSession.context.createProjectProgram(true, root, filepath.Join(root, "tsconfig.json"))
+	if err != nil {
+		t.Fatalf("create second Program: %v", err)
+	}
+	roundSession.retainCompilerPrograms([]*compiler.Program{secondProg})
+
+	// Drop firstProg and verify Session does not pin superseded *compiler.Program
+	// instances or their old ASTs across autofix rounds.
+	firstSource := firstProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(aPath))
+	if firstSource == nil || secondProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(aPath)) == firstSource {
+		t.Fatal("expected distinct AST after overlay update")
+	}
+	session.retainCompilerPrograms(nil)
+}
+
+func TestSessionWithOverlay_ReusesASTsSnapshotsAndProjectPlanAcrossAutofixRounds(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	writeProgramBuildFixture(t, root, map[string]string{
+		"package.json":        `{"name":"fixture","type":"module"}`,
+		"pkg-a/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":true},"files":["a.ts","unchanged.ts"]}`,
+		"pkg-a/a.ts":          "import { keep } from './unchanged';\nexport let a = keep;\n",
+		"pkg-a/unchanged.ts":  "export const keep = 1;\n",
+		"pkg-b/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":true},"files":["b.ts"]}`,
+		"pkg-b/b.ts":          "export const b = 2;\n",
+		"scripts/untyped.js":  "export const untyped = 3;\n",
+	})
+
+	aPath := tspath.ResolvePath(root, "pkg-a/a.ts")
+	unchangedPath := tspath.ResolvePath(root, "pkg-a/unchanged.ts")
+	bPath := tspath.ResolvePath(root, "pkg-b/b.ts")
+	untypedPath := tspath.ResolvePath(root, "scripts/untyped.js")
+	tsconfigA := tspath.ResolvePath(root, "pkg-a/tsconfig.json")
+	tsconfigB := tspath.ResolvePath(root, "pkg-b/tsconfig.json")
+
+	rawFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	aTarget := testLintTarget(rawFS, root, aPath)
+	unchangedTarget := testLintTarget(rawFS, root, unchangedPath)
+	bTarget := testLintTarget(rawFS, root, bPath)
+	untypedTarget := testLintTarget(rawFS, root, untypedPath)
+	targetPlan := target.Plan{
+		Files: []target.File{aTarget, unchangedTarget, bTarget, untypedTarget},
+	}
+	declaration := &rslintconfig.ProjectDeclaration{
+		Patterns:      rslintconfig.ProjectPaths{"./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"},
+		BaseDirectory: root,
+	}
+	cfg := rslintconfig.RslintConfig{{
+		Files: []string{"pkg-a/**/*.ts", "pkg-b/**/*.ts"},
+		LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{
+				Project: rslintconfig.ProjectPaths{"./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"},
+			},
+		},
+	}, {
+		Files: []string{"scripts/**/*.js"},
+	}}
+	req := ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{root: cfg},
+		Targets: targetPlan,
+		Policies: map[target.File]rslintconfig.ProjectPolicy{
+			aTarget:         {ExplicitProject: declaration},
+			unchangedTarget: {ExplicitProject: declaration},
+			bTarget:         {ExplicitProject: declaration},
+			untypedTarget:   {DefaultProjectDisabled: true},
+		},
+		Scope:          ActiveOwners,
+		SingleThreaded: true,
+	}
+
+	baseFS := &programReadCountingFS{
+		FS:    rawFS,
+		reads: make(map[string]int),
+	}
+	session := NewSession(baseFS)
+	session.EnableASTReuse()
+
+	var weakProg0 weak.Pointer[compiler.Program]
+	var weakA0 weak.Pointer[ast.SourceFile]
+	var unchanged0, b0, untyped0 *ast.SourceFile
+	func() {
+		projects0, err := session.BuildProjects(req)
+		if err != nil {
+			t.Fatalf("round 0 BuildProjects: %v", err)
+		}
+		weakProg0 = weak.Make(projects0.compilerPrograms[0])
+		binding0, err := session.LoadCLI(projects0, targetPlan, root, true)
+		if err != nil {
+			t.Fatalf("round 0 LoadCLI: %v", err)
+		}
+		findSource := func(path string) *ast.SourceFile {
+			for _, prog := range binding0.Programs {
+				if sf := prog.GetSourceFile(path); sf != nil {
+					return sf
+				}
+			}
+			t.Fatalf("source %s missing from round 0 binding", path)
+			return nil
+		}
+		weakA0 = weak.Make(findSource(aPath))
+		unchanged0 = findSource(unchangedPath)
+		b0 = findSource(bPath)
+		untyped0 = findSource(untypedPath)
+	}()
+
+	readsAfterRound0 := map[string]int{
+		unchangedPath: baseFS.readCount(unchangedPath),
+		bPath:         baseFS.readCount(bPath),
+		untypedPath:   baseFS.readCount(untypedPath),
+		tsconfigA:     baseFS.readCount(tsconfigA),
+		tsconfigB:     baseFS.readCount(tsconfigB),
+	}
+	for path, count := range readsAfterRound0 {
+		if count != 1 {
+			t.Fatalf("round 0 read count for %s = %d, want 1", path, count)
+		}
+	}
+
+	// Round 1 modifies only pkg-a/a.ts in memory.
+	overlay1 := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+		aPath: "import { keep } from './unchanged';\nexport const a = keep + 1;\n",
+	})
+	round1 := session.WithOverlay(overlay1, overlay1)
+	projects1, err := round1.BuildProjects(req)
+	if err != nil {
+		t.Fatalf("round 1 BuildProjects: %v", err)
+	}
+	binding1, err := round1.LoadCLI(projects1, targetPlan, root, true)
+	if err != nil {
+		t.Fatalf("round 1 LoadCLI: %v", err)
+	}
+	findSource1 := func(path string) *ast.SourceFile {
+		for _, prog := range binding1.Programs {
+			if sf := prog.GetSourceFile(path); sf != nil {
+				return sf
+			}
+		}
+		t.Fatalf("source %s missing from round 1 binding", path)
+		return nil
+	}
+	if findSource1(unchangedPath) != unchanged0 {
+		t.Fatal("unchanged.ts AST was reparsed instead of reused in round 1")
+	}
+	if findSource1(bPath) != b0 {
+		t.Fatal("pkg-b/b.ts AST was reparsed instead of reused in round 1")
+	}
+	if findSource1(untypedPath) != untyped0 {
+		t.Fatal("untyped.js AST was reparsed instead of reused in round 1")
+	}
+	for path, want := range readsAfterRound0 {
+		if got := baseFS.readCount(path); got != want {
+			t.Fatalf("round 1 performed extra disk read on %s: got %d, want %d", path, got, want)
+		}
+	}
+
+	// Superseded Round 0 *compiler.Program and modified pkg-a/a.ts AST must be
+	// garbage-collectible immediately without waiting for ReleaseBuildCache().
+	deadline := time.Now().Add(5 * time.Second)
+	for weakProg0.Value() != nil || weakA0.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("round 0 resources retained across rounds: prog=%v ast=%v", weakProg0.Value() != nil, weakA0.Value() != nil)
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+
+	session.ReleaseBuildCache()
+	session.InvalidateSourceSnapshots()
 }

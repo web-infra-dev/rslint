@@ -11,12 +11,14 @@ import (
 // ordered projections without selecting or copying rules again. File contexts,
 // checker instances, language defaults and plugin routing remain per-file.
 type preparedRuleSet struct {
-	all     []rule.ConfiguredRule
-	native  []rule.ConfiguredRule
-	plugins []rule.ConfiguredRule
+	sourceKey ruleSetKey
+	all       []rule.ConfiguredRule
+	native    []rule.ConfiguredRule
+	plugins   []rule.ConfiguredRule
 
 	environment           *rule.RuleEnvironment
 	pluginLanguageOptions rule.LanguageOptions
+	hasCrossFileAST       bool
 }
 
 // ruleSetBuilder belongs only to plan preparation. Its identity table is
@@ -49,13 +51,17 @@ func (builder *ruleSetBuilder) prepare(rules []rule.ConfiguredRule, hasTypeCheck
 }
 
 func prepareRuleSet(rules []rule.ConfiguredRule, hasTypeChecker bool) *preparedRuleSet {
+	if len(rules) == 0 {
+		return nil
+	}
+	sourceKey := ruleSetKey{first: &rules[0], length: len(rules), hasTypeChecker: hasTypeChecker}
 	if !hasTypeChecker {
 		rules = rule.FilterNonTypeAwareRules(rules)
 	}
 	if len(rules) == 0 {
 		return nil
 	}
-	prepared := &preparedRuleSet{all: rules}
+	prepared := &preparedRuleSet{sourceKey: sourceKey, all: rules}
 	nativeCount := 0
 	for _, configured := range rules {
 		// Preserve the plugin projection's last configured environment, while
@@ -67,6 +73,9 @@ func prepareRuleSet(rules []rule.ConfiguredRule, hasTypeChecker bool) *preparedR
 			nativeCount++
 			if prepared.environment == nil {
 				prepared.environment = configured.Environment
+			}
+			if configured.RequiresCrossFileAST {
+				prepared.hasCrossFileAST = true
 			}
 		}
 	}

@@ -445,7 +445,7 @@ func (f *plannedProjectFallback) matches(request ProjectBuildRequest) bool {
 	return true
 }
 
-func (s *Session) storePlannedFallback(
+func (s *Session) buildPlannedFallback(
 	request ProjectBuildRequest,
 	plan projectPlan,
 	execution *targetedProjectExecution,
@@ -453,16 +453,15 @@ func (s *Session) storePlannedFallback(
 	groups []projectTargetGroup,
 	rootOwners []int,
 	allDeclaredDirectOwners []int,
-) {
-	if s == nil {
-		return
-	}
+) *plannedProjectFallback {
 	if execution != nil {
-		for i := range plan.specs {
-			if plan.specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
-				plan.specs[i].parsed = execution.slots[i].config
+		specs := slices.Clone(plan.specs)
+		for i := range specs {
+			if specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
+				specs[i].parsed = execution.slots[i].config
 			}
 		}
+		plan.specs = specs
 		execution.plan = plan
 	}
 	var clonedDecls map[*rslintconfig.ProjectDeclaration]*rslintconfig.ProjectDeclaration
@@ -489,7 +488,7 @@ func (s *Session) storePlannedFallback(
 	if request.Scope == AllDeclared {
 		declaredProjects = rslintconfig.SnapshotDeclaredProjects(request.Configs)
 	}
-	s.plannedFallback = &plannedProjectFallback{
+	return &plannedProjectFallback{
 		scope:                   request.Scope,
 		singleThreaded:          request.SingleThreaded,
 		skipLintBinding:         request.SkipLintBinding,
@@ -505,16 +504,70 @@ func (s *Session) storePlannedFallback(
 	}
 }
 
+func (s *Session) storePlannedFallback(
+	request ProjectBuildRequest,
+	plan projectPlan,
+	execution *targetedProjectExecution,
+	hasOwners bool,
+	groups []projectTargetGroup,
+	rootOwners []int,
+	allDeclaredDirectOwners []int,
+) {
+	if s == nil {
+		return
+	}
+	s.plannedFallback = s.buildPlannedFallback(
+		request,
+		plan,
+		execution,
+		hasOwners,
+		groups,
+		rootOwners,
+		allDeclaredDirectOwners,
+	)
+}
+
+func (s *Session) storeReusableProjectPlan(
+	request ProjectBuildRequest,
+	plan projectPlan,
+	hasOwners bool,
+	groups []projectTargetGroup,
+	rootOwners []int,
+	allDeclaredDirectOwners []int,
+) {
+	if s == nil || s.reuseState == nil || (s.context != nil && s.context.hasJSONOverlay) {
+		return
+	}
+	// Never retain *targetedProjectExecution across generations: execution slots
+	// hold built *compiler.Program references and session-specific VFS pointers.
+	s.reuseState.projectPlan = s.buildPlannedFallback(
+		request,
+		plan,
+		nil,
+		hasOwners,
+		groups,
+		rootOwners,
+		allDeclaredDirectOwners,
+	)
+}
+
 func (s *Session) takePlannedFallback(request ProjectBuildRequest) *plannedProjectFallback {
-	if s == nil || s.plannedFallback == nil {
+	if s == nil {
 		return nil
 	}
-	fallback := s.plannedFallback
-	s.plannedFallback = nil
-	if !fallback.matches(request) {
-		return nil
+	if s.plannedFallback != nil {
+		fallback := s.plannedFallback
+		s.plannedFallback = nil
+		if fallback.matches(request) {
+			return fallback
+		}
 	}
-	return fallback
+	if s.reuseState != nil && s.reuseState.projectPlan != nil && (s.context == nil || !s.context.hasJSONOverlay) {
+		if s.reuseState.projectPlan.matches(request) {
+			return s.reuseState.projectPlan
+		}
+	}
+	return nil
 }
 
 func mayHaveUnboundRootBatches(

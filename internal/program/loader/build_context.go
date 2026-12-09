@@ -3,10 +3,12 @@ package loader
 import (
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -35,6 +37,9 @@ import (
 type buildContext struct {
 	fs                  vfs.FS
 	parseCache          *utils.ParseCache
+	overlay             *utils.OverlayVFS
+	overlayView         *utils.OverlaySnapshotView
+	hasJSONOverlay      bool
 	metadataFS          *programMetadataFS
 	extendedConfigCache *programExtendedConfigCache
 	parallelFSOnce      sync.Once
@@ -45,15 +50,37 @@ type buildContext struct {
 // Callers must apply overlays and canonical-path wrappers before constructing
 // the context so cached bytes can never bypass request-local file contents.
 func newBuildContext(fs vfs.FS) *buildContext {
+	return newOverlayBuildContext(fs, nil, nil)
+}
+
+func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildContext) *buildContext {
+	var parseCache *utils.ParseCache
+	if parent != nil {
+		parseCache = parent.parseCache
+	} else {
+		parseCache = utils.NewParseCache()
+	}
+	hasJSONOverlay := overlay.HasJSONVirtualFile()
+	if parent != nil && parent.hasJSONOverlay {
+		hasJSONOverlay = true
+	}
 	context := &buildContext{
-		fs:         fs,
-		parseCache: utils.NewParseCache(),
+		fs:             fs,
+		parseCache:     parseCache,
+		overlay:        overlay,
+		overlayView:    parseCache.NewOverlayView(overlay),
+		hasJSONOverlay: hasJSONOverlay,
 	}
 	if os.Getenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE") != "" {
 		return context
 	}
 
-	metadataFS := newProgramMetadataFS(fs)
+	var metadataFS *programMetadataFS
+	if parent != nil && parent.metadataFS != nil && !hasJSONOverlay {
+		metadataFS = newSharedProgramMetadataFS(fs, parent.metadataFS.state)
+	} else {
+		metadataFS = newProgramMetadataFS(fs)
+	}
 	context.fs = metadataFS
 	context.metadataFS = metadataFS
 	context.extendedConfigCache = &programExtendedConfigCache{
@@ -94,6 +121,9 @@ func (c *buildContext) compilerFS() vfs.FS {
 // configs are registered by programExtendedConfigCache.
 func (c *buildContext) newCompilerHostWithCache(cwd string) compiler.CompilerHost {
 	host := c.newCompilerHost(cwd)
+	if c.overlayView != nil {
+		return utils.WithOverlayParseCache(host, c.overlayView, true)
+	}
 	return utils.WithParseCache(host, c.parseCache)
 }
 
@@ -101,7 +131,17 @@ func (c *buildContext) newCompilerHostWithCache(cwd string) compiler.CompilerHos
 // without publishing its bound ASTs into the project-owned parse cache.
 func (c *buildContext) newTransientCompilerHost(cwd string) compiler.CompilerHost {
 	host := c.newCompilerHost(cwd)
+	if c.overlayView != nil {
+		return utils.WithOverlayParseCache(host, c.overlayView, false)
+	}
 	return utils.WithSourceSnapshots(host, c.parseCache)
+}
+
+func (c *buildContext) readSnapshotFile(path string) (string, bool) {
+	if c.overlayView != nil {
+		return c.overlayView.ReadSourceText(c.compilerFS(), path)
+	}
+	return c.parseCache.ReadSourceText(c.compilerFS(), path)
 }
 
 func (c *buildContext) newCompilerHost(cwd string) compiler.CompilerHost {
@@ -167,6 +207,10 @@ func (c *buildContext) createCompatibilityProgram(
 // objects still retained by the supplied Programs.
 func (c *buildContext) retainOnlySourceFiles(programs []*compiler.Program) {
 	c.parseCache.RetainOnly(programs)
+}
+
+func (c *buildContext) retainOnlyFileGroups(groups [][]*ast.SourceFile) {
+	c.parseCache.RetainOnlyFileGroups(groups)
 }
 
 func (c *buildContext) setWeakASTs(weakASTs bool) {
@@ -271,6 +315,10 @@ func mustExtendedConfigCacheEntry(value any) *tsoptions.ExtendedConfigCacheEntry
 // aliases therefore cannot be merged accidentally.
 type programMetadataFS struct {
 	vfs.FS
+	state *programMetadataState
+}
+
+type programMetadataState struct {
 	configPaths              sync.Map // exact fileName -> struct{}
 	generation               atomic.Pointer[programMetadataGeneration]
 	extendedConfigGeneration atomic.Pointer[programExtendedConfigGeneration]
@@ -288,22 +336,40 @@ type programMetadataRead struct {
 
 var _ vfs.FS = (*programMetadataFS)(nil)
 
+func newProgramMetadataState() *programMetadataState {
+	state := &programMetadataState{}
+	state.generation.Store(&programMetadataGeneration{})
+	state.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
+	return state
+}
+
 func newProgramMetadataFS(fs vfs.FS) *programMetadataFS {
-	result := &programMetadataFS{FS: fs}
-	result.generation.Store(&programMetadataGeneration{})
-	result.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
-	return result
+	return &programMetadataFS{FS: fs, state: newProgramMetadataState()}
+}
+
+func newSharedProgramMetadataFS(fs vfs.FS, state *programMetadataState) *programMetadataFS {
+	if state == nil {
+		return newProgramMetadataFS(fs)
+	}
+	return &programMetadataFS{FS: fs, state: state}
+}
+
+func (f *programMetadataFS) SourceSnapshotFS() vfs.FS {
+	if f.FS != nil && reflect.TypeOf(f.FS).Kind() == reflect.Pointer {
+		return f.FS
+	}
+	return f
 }
 
 func (f *programMetadataFS) registerTSConfig(fileName string) {
-	f.configPaths.Store(fileName, struct{}{})
+	f.state.configPaths.Store(fileName, struct{}{})
 }
 
 func (f *programMetadataFS) shouldCache(fileName string) bool {
 	if isPackageJSONPath(fileName) {
 		return true
 	}
-	_, registered := f.configPaths.Load(fileName)
+	_, registered := f.state.configPaths.Load(fileName)
 	return registered
 }
 
@@ -377,11 +443,11 @@ func (f *programMetadataFS) readAndPublish(
 
 func (f *programMetadataFS) currentGeneration() *programMetadataGeneration {
 	for {
-		if generation := f.generation.Load(); generation != nil {
+		if generation := f.state.generation.Load(); generation != nil {
 			return generation
 		}
 		generation := &programMetadataGeneration{}
-		if f.generation.CompareAndSwap(nil, generation) {
+		if f.state.generation.CompareAndSwap(nil, generation) {
 			return generation
 		}
 	}
@@ -389,11 +455,11 @@ func (f *programMetadataFS) currentGeneration() *programMetadataGeneration {
 
 func (f *programMetadataFS) currentExtendedConfigGeneration() *programExtendedConfigGeneration {
 	for {
-		if generation := f.extendedConfigGeneration.Load(); generation != nil {
+		if generation := f.state.extendedConfigGeneration.Load(); generation != nil {
 			return generation
 		}
 		generation := &programExtendedConfigGeneration{}
-		if f.extendedConfigGeneration.CompareAndSwap(nil, generation) {
+		if f.state.extendedConfigGeneration.CompareAndSwap(nil, generation) {
 			return generation
 		}
 	}
@@ -405,8 +471,8 @@ func (f *programMetadataFS) invalidate() {
 	// generation, but its result is discarded when the parsed generation is
 	// replaced below. Publishing in the opposite order could let an old raw
 	// read populate the new parsed generation.
-	f.generation.Store(&programMetadataGeneration{})
-	f.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
+	f.state.generation.Store(&programMetadataGeneration{})
+	f.state.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
 }
 
 // Writes are not used by the current CLI/API Program pipeline, but delegating

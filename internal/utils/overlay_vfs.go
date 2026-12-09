@@ -26,6 +26,28 @@ func (vfs *OverlayVFS) CaseSensitivity() tspath.CaseSensitivity {
 	return vfs.fs.CaseSensitivity()
 }
 
+// BaseFS returns the underlying filesystem wrapped by this overlay.
+func (vfs *OverlayVFS) BaseFS() vfs.FS {
+	if vfs == nil {
+		return nil
+	}
+	return vfs.fs
+}
+
+// HasJSONVirtualFile reports whether any virtual entry targets a JSON file
+// (such as package.json or tsconfig.json).
+func (vfs *OverlayVFS) HasJSONVirtualFile() bool {
+	if vfs == nil {
+		return false
+	}
+	for virtualFilePath := range vfs.VirtualFiles {
+		if tspath.HasJSONFileExtension(virtualFilePath) {
+			return true
+		}
+	}
+	return false
+}
+
 func (vfs *OverlayVFS) FileExists(path tspath.RootedFilePath) bool {
 	if _, ok := vfs.virtualFile(path.AsString()); ok {
 		return true
@@ -258,6 +280,10 @@ func alternateAbsoluteDrivePath(path string) string {
 }
 
 func NewOverlayVFS(baseFS vfs.FS, virtualFiles map[string]string) vfs.FS {
+	return NewTypedOverlayVFS(baseFS, virtualFiles)
+}
+
+func NewTypedOverlayVFS(baseFS vfs.FS, virtualFiles map[string]string) *OverlayVFS {
 	return &OverlayVFS{
 		baseFS,
 		virtualFiles,

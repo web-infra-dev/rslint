@@ -58,6 +58,7 @@ func prepareObservation(
 	collectWeight bool,
 	reservation *programReservation,
 	sourceReads pluginSourceReadSlots,
+	autofixCache *autofixNativeCache,
 ) (preparedObservation, error) {
 	if err := ctx.Err(); err != nil {
 		return preparedObservation{}, err
@@ -124,7 +125,15 @@ func prepareObservation(
 	if len(pluginWork.inputs) > 0 && policy.Plugin != pluginProgressiveAfterNative && dispatcher == nil {
 		return preparedObservation{}, errors.New("linter pipeline: joined plugin work requires a dispatcher")
 	}
-	nativeWork, err := prepareNativeObservation(generation, plan, policy.Demand.Native, lintedFiles, planChanges, policy.ProgramExecution)
+	nativeWork, err := prepareNativeObservation(
+		generation,
+		plan,
+		policy.Demand.Native,
+		lintedFiles,
+		planChanges,
+		policy.ProgramExecution,
+		autofixCache,
+	)
 	if err != nil {
 		return preparedObservation{}, err
 	}
