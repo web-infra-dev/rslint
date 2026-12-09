@@ -780,22 +780,55 @@ type jsDocHeritageOptions struct {
 	noUncheckedIndexedAccess bool
 }
 
-func isBindableStaticAccessExpression(node *ast.Node) bool {
-	if node == nil {
+// isDefaultedAssignmentDeclaration mirrors TypeScript 6's
+// getAssignmentDeclarationKind(expr) !== None for `lhs = lhs || rhs` and
+// `lhs = lhs ?? rhs` assignments. Prototype and CommonJS export assignments
+// are only recognized in JS files, whereas ordinary property assignments
+// (including through literal element accesses like `api["my-lib"].Widget`)
+// apply in both JS and TS files.
+func isDefaultedAssignmentDeclaration(expr *ast.Node) bool {
+	if expr == nil || expr.Kind != ast.KindBinaryExpression {
 		return false
 	}
-	switch node.Kind {
-	case ast.KindPropertyAccessExpression:
-		return ast.IsIdentifier(node.Name()) && isBindableStaticNameExpression(node.Expression())
-	case ast.KindElementAccessExpression:
-		arg := node.AsElementAccessExpression().ArgumentExpression
-		return arg != nil && ast.IsStringOrNumericLiteralLike(arg) && isBindableStaticNameExpression(node.Expression())
+	bin := expr.AsBinaryExpression()
+	if bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken ||
+		bin.Left == nil || !ast.IsAccessExpression(bin.Left) {
+		return false
 	}
-	return false
-}
-
-func isBindableStaticNameExpression(node *ast.Node) bool {
-	return node != nil && (ast.IsEntityNameExpression(node) || isBindableStaticAccessExpression(node))
+	isJS := ast.IsInJSFile(expr)
+	lhs := bin.Left
+	if lhs.Expression() == nil {
+		return false
+	}
+	if lhs.Expression().Kind == ast.KindThisKeyword {
+		return isJS
+	}
+	if ast.IsModuleExportsAccessExpression(lhs) {
+		return isJS
+	}
+	if !ast.IsBindableStaticNameExpression(lhs.Expression(), true /*excludeThisKeyword*/) {
+		return false
+	}
+	if ast.IsPrototypeAccess(lhs.Expression()) {
+		return isJS
+	}
+	nextToLast := lhs
+	for nextToLast.Expression() != nil && !ast.IsIdentifier(nextToLast.Expression()) {
+		nextToLast = nextToLast.Expression()
+	}
+	if id := nextToLast.Expression(); id != nil && ast.IsIdentifier(id) {
+		isExportsRoot := id.Text() == "exports"
+		if !isExportsRoot && id.Text() == "module" && ast.IsAccessExpression(nextToLast) {
+			if name := ast.GetElementOrPropertyAccessName(nextToLast); name != nil && name.Text() == "exports" {
+				isExportsRoot = true
+			}
+		}
+		if isExportsRoot && ast.IsBindableStaticAccessExpression(lhs, false /*excludeThisKeyword*/) {
+			return isJS
+		}
+	}
+	return ast.IsBindableStaticNameExpression(lhs, true /*excludeThisKeyword*/) ||
+		(ast.IsElementAccessExpression(lhs) && ast.IsDynamicName(lhs))
 }
 
 // effectiveJSDocHost mirrors TypeScript 6's getEffectiveJSDocHost for checking
@@ -815,14 +848,7 @@ func effectiveJSDocHost(node *ast.Node) *ast.Node {
 		if expr != nil && expr.Kind == ast.KindBinaryExpression {
 			bin := expr.AsBinaryExpression()
 			if bin.OperatorToken != nil {
-				// Mirror TS 6's getAssignmentDeclarationKind: property assignments
-				// through literal element accesses (e.g. api["my-lib"].Widget = ...)
-				// qualify as JSDeclarationKindProperty in both .js and .ts files,
-				// whereas tsgo's GetAssignmentDeclarationKind restricts element
-				// access prefixes to JS files.
-				isAssignmentDecl := ast.GetAssignmentDeclarationKind(expr) != ast.JSDeclarationKindNone ||
-					(bin.OperatorToken.Kind == ast.KindEqualsToken && isBindableStaticAccessExpression(bin.Left))
-				if isAssignmentDecl &&
+				if isDefaultedAssignmentDeclaration(expr) &&
 					bin.Right != nil && bin.Right.Kind == ast.KindBinaryExpression {
 					rhs := bin.Right.AsBinaryExpression()
 					if rhs.OperatorToken != nil &&

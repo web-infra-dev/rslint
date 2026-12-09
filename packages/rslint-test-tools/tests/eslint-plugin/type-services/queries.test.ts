@@ -3972,6 +3972,7 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
     const depFile = resolve(dir, 'dep.ts');
     const mainFile = resolve(dir, 'main.js');
     const tsFile = resolve(dir, 'main.ts');
+    const ctsFile = resolve(dir, 'cjs.cts');
     const cfg = resolve(dir, 'tsconfig.json');
     const uncheckedCfg = resolve(dir, 'tsconfig.unchecked.json');
     const nonStrictCfg = resolve(dir, 'tsconfig.nonstrict.json');
@@ -4032,6 +4033,12 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
         'const defaultedHost = {};',
         '/** @extends {ValueCtor} */',
         'defaultedHost.Prop = defaultedHost.Prop || class {};',
+        'class JsFactory {}',
+        '/** @extends {ValueCtor} */',
+        'JsFactory["prototype"].Widget = JsFactory["prototype"].Widget ?? class {};',
+        'const jsMod = { exports: {} };',
+        '/** @extends {ValueCtor} */',
+        'jsMod["exports"].Widget = jsMod["exports"].Widget ?? class {};',
         '',
         '/** @param {{ Base: typeof Root } | undefined} maybeReg */',
         'function extendMaybe(maybeReg) {',
@@ -4190,10 +4197,44 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
         'const dynApi: Record<string, { Widget?: typeof LocalValueOnly }> = {};',
         '/** @extends {LocalValueOnly} */',
         'dynApi[dynKey].Widget = dynApi[dynKey].Widget ?? class extends LocalValueOnly {};',
+        'const dynTarget: Record<string, typeof LocalValueOnly> = {};',
+        '/** @extends {LocalValueOnly} */',
+        'dynTarget[dynKey] = dynTarget[dynKey] ?? class extends LocalValueOnly {};',
+        'class Host { declare Widget?: typeof LocalValueOnly; }',
+        'const hosts = { "my-lib": Host };',
+        '/** @extends {LocalValueOnly} */',
+        'hosts["my-lib"].prototype.Widget = hosts["my-lib"].prototype.Widget ?? class extends LocalValueOnly {};',
+        'declare class Factory { Widget?: typeof LocalValueOnly; }',
+        '/** @extends {LocalValueOnly} */',
+        'Factory["prototype"].Widget = Factory["prototype"].Widget ?? class extends LocalValueOnly {};',
+        '/** @extends {LocalValueOnly} */',
+        'Factory.prototype.Widget = Factory.prototype.Widget ?? class extends LocalValueOnly {};',
+        'declare const module: { exports: { Widget?: typeof LocalValueOnly } };',
+        '/** @extends {LocalValueOnly} */',
+        'module["exports"].Widget = module["exports"].Widget ?? class extends LocalValueOnly {};',
+        '/** @extends {LocalValueOnly} */',
+        'module.exports.Widget = module.exports.Widget ?? class extends LocalValueOnly {};',
+        'declare const exports: Record<string, typeof LocalValueOnly>;',
+        '/** @extends {LocalValueOnly} */',
+        'exports.Widget = exports.Widget ?? class extends LocalValueOnly {};',
+        '/** @extends {LocalValueOnly} */',
+        'exports["Widget"] = exports["Widget"] ?? class extends LocalValueOnly {};',
+        '/** @extends {LocalValueOnly} */',
+        'exports[dynKey] = exports[dynKey] ?? class extends LocalValueOnly {};',
         'let plainVar: typeof LocalValueOnly | undefined;',
         '/** @extends {LocalValueOnly} */',
         'plainVar = plainVar ?? class extends LocalValueOnly {};',
-        'void [api, nestedApi, dynApi, plainVar];',
+        'void [api, nestedApi, dynApi, dynTarget, hosts, plainVar];',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      ctsFile,
+      [
+        'const Base = class {};',
+        'declare const module: { exports: { Widget?: typeof Base } };',
+        '/** @extends {Base} */',
+        'module["exports"].Widget = module["exports"].Widget ?? class extends Base {};',
         '',
       ].join('\n'),
     );
@@ -4212,14 +4253,14 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
       cfg,
       JSON.stringify({
         compilerOptions: baseOptions,
-        files: ['dep.ts', 'main.js', 'main.ts'],
+        files: ['dep.ts', 'main.js', 'main.ts', 'cjs.cts'],
       }),
     );
     writeFileSync(
       uncheckedCfg,
       JSON.stringify({
         compilerOptions: { ...baseOptions, noUncheckedIndexedAccess: true },
-        files: ['dep.ts', 'main.js', 'main.ts'],
+        files: ['dep.ts', 'main.js', 'main.ts', 'cjs.cts'],
       }),
     );
     writeFileSync(
@@ -4231,7 +4272,7 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
           strictNullChecks: false,
           exactOptionalPropertyTypes: false,
         },
-        files: ['dep.ts', 'main.js', 'main.ts'],
+        files: ['dep.ts', 'main.js', 'main.ts', 'cjs.cts'],
       }),
     );
 
@@ -4327,7 +4368,7 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
       )!;
       const reference = ts.createProgram(parsed.fileNames, parsed.options);
       const actualProgram = activeClient.program as unknown as ts.Program;
-      for (const file of [mainFile, tsFile]) {
+      for (const file of [mainFile, tsFile, ctsFile]) {
         const actualSf = actualProgram.getSourceFile(file)!;
         const refSf = reference.getSourceFile(file)!;
         const actualTags = collectAllTags(
