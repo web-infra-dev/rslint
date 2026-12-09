@@ -1,4 +1,4 @@
-# rstest/no-untyped-mock-factory
+# no-untyped-mock-factory
 
 ## Rule Details
 

@@ -55,10 +55,24 @@ runs:
             ./internal/... \
             github.com/microsoft/TypeScript/tsc/shim/checker > "$targets"
         fi
-        rm -f "$changed" "$metadata"
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
-        echo "Go tests: mode=$mode ($(wc -l < "$targets" | tr -d ' ') target entries)"
+        run_rule_contracts=false
+        if [[ "$GO_TEST_MODE" == affected && "$mode" != full ]] &&
+           grep -q '^internal/' "$changed" &&
+           ! grep -qx 'github.com/web-infra-dev/rslint/internal/rules' "$targets"; then
+          run_rule_contracts=true
+        fi
+        echo "run-rule-contracts=$run_rule_contracts" >> "$GITHUB_OUTPUT"
+        rm -f "$changed" "$metadata"
+        echo "Go tests: mode=$mode, run-rule-contracts=$run_rule_contracts ($(wc -l < "$targets" | tr -d ' ') target entries)"
         cat "$targets"
+
+    - name: Rule contracts (Linux)
+      if: runner.os == 'Linux' && steps.selection.outputs.run-rule-contracts == 'true'
+      shell: bash
+      run: |
+        go test -gcflags=all=-dwarf=false '-ldflags=-s -w' -vet=off -count=1 ./internal/rules \
+          -run '^(TestAllContainsEveryGoRuleExactlyOnce|TestBundledPluginDeclarationsCoverCatalogNamespaces|TestRuleSourceTreeMatchesCatalog|TestRuleStaticInvariants|TestRuleTestFileLayout|TestVFSAndTsgoPathsNormalized)$'
 
     - name: Unit Test (Linux / Darwin)
       if: runner.os != 'Windows' && steps.selection.outputs.mode != 'skip'

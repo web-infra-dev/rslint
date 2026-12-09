@@ -65,21 +65,44 @@ linters:
       enable:
         - nilness
     forbidigo:
+      analyze-types: true
       forbid:
         - pattern: '^strings\.ToLower$'
+          pkg: '^strings$'
           msg: 'A string a rule lowercases is lowercased the way JavaScript lowercases it. Use ecmascript.StringToLowerCase, which is the same answer for ASCII and the right one past it.'
         - pattern: '^strings\.ToUpper$'
+          pkg: '^strings$'
           msg: 'A string a rule uppercases is uppercased the way JavaScript uppercases it. Use ecmascript.StringToUpperCase, which grows the string where JavaScript grows it.'
         - pattern: '^strings\.TrimSpace$'
+          pkg: '^strings$'
           msg: 'The whitespace a rule trims is what JavaScript trims: ECMAScript WhiteSpace plus LineTerminator. Use ecmascript.StringTrim.'
         - pattern: '^strings\.EqualFold$'
+          pkg: '^strings$'
           msg: 'Two strings a rule compares without regard to case are compared the way whatever it is ported from compares them: use ecmascript.EqualsWhenUppercased where upstream writes toUpperCase (jsx-ast-utils looks a prop up that way) and ecmascript.EqualsWhenLowercased where it writes toLowerCase. strings.EqualFold is neither: it folds U+017F ſ onto `s` in both directions, and never folds U+0131 ı onto `i` although uppercasing does.'
         - pattern: '^unicode\.To(Upper|Lower|Title)?$'
+          pkg: '^unicode$'
           msg: 'Use ecmascript.StringToUpperCase or ecmascript.StringToLowerCase instead.'
         - pattern: '^unicode\.SimpleFold$'
+          pkg: '^unicode$'
           msg: 'Use esregexp.Canonicalize or esregexp.CaseEquivalents instead.'
         - pattern: '^unicode\.IsSpace$'
+          pkg: '^unicode$'
           msg: 'Use ecmascript.IsWhiteSpaceOrLineTerminator instead.'
+        - pattern: '^strings\.ToTitle$'
+          pkg: '^strings$'
+          msg: 'Use ecmascript.StringToUpperCase or ecmascript.StringToLowerCase instead.'
+        - pattern: '^bytes\.(ToLower|ToUpper|EqualFold)$'
+          pkg: '^bytes$'
+          msg: 'Use ecmascript string case helpers instead of Go byte case folding.'
+        - pattern: '^regexp\.(Compile|CompilePOSIX|Match|MatchString|MatchReader)$'
+          pkg: '^regexp$'
+          msg: 'Use internal/utils/ecmascript/regexp (esregexp) for dynamic or user-supplied JavaScript regexps; stdlib regexp is allowed only via MustCompile on static repository-authored patterns.'
+        - pattern: '^rule\.NormalizeOptions$'
+          pkg: '^github\.com/web-infra-dev/rslint/internal/rule$'
+          msg: 'Rule.Run already receives normalized options []any; do not call rule.NormalizeOptions inside a rule.'
+        - pattern: '^scope\.Build$'
+          pkg: '^github\.com/web-infra-dev/rslint/internal/utils/scope$'
+          msg: 'Obtain scope managers through internal/utils/scopeanalysis (Get, References, Declarations) rather than calling scope.Build directly.'
     depguard:
       rules:
         config-rule-boundary:
@@ -94,6 +117,178 @@ linters:
               desc: 'Configuration depends on internal/rule abstractions; concrete Go rule aggregation belongs to internal/rules.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
               desc: 'Configuration depends on internal/rule abstractions; concrete Go rule aggregation belongs to internal/rules.'
+        config-root-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/config/*.go'
+            - '!**/internal/config/*_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config/target'
+              desc: 'Root internal/config owns shared models and matchers; target planning imports it, not vice versa.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config/discovery'
+              desc: 'Root internal/config owns shared models and matchers; discovery imports it, not vice versa.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config/lint'
+              desc: 'Root internal/config owns shared models and matchers; config/lint imports it, not vice versa.'
+        config-target-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/config/target/**'
+            - '!**/internal/config/target/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config/discovery'
+              desc: 'Target planning must not import config discovery.'
+        rule-isolation:
+          list-mode: lax
+          files:
+            - '**/internal/rules/**'
+            - '**/internal/plugins/**'
+            - '!**/internal/rules/**_test.go'
+            - '!**/internal/plugins/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
+              desc: 'Rules depend on internal/rule and internal/program, not linter orchestration.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
+              desc: 'Rules read RuleContext.Settings/LanguageOptions/Globals, not internal/config.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
+              desc: 'Rules consume ctx.Program(), not program loading.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
+              desc: 'Rules must not depend on API transport.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
+              desc: 'Rules must not depend on LSP server.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/output'
+              desc: 'Rules must not depend on CLI output formatting.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/ipc'
+              desc: 'Rules must not depend on IPC transport.'
+        rule-framework-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/rule/**'
+            - '!**/internal/rule/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
+              desc: 'internal/rule is a lower layer than internal/linter.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
+              desc: 'internal/rule must not import internal/config.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
+              desc: 'internal/rule must not import concrete rules.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
+              desc: 'internal/rule must not import concrete plugins.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
+              desc: 'internal/rule must not import internal/api.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
+              desc: 'internal/rule must not import internal/lsp.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/output'
+              desc: 'internal/rule must not import internal/output.'
+        program-facade-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/program/*.go'
+            - '!**/internal/program/*_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
+              desc: 'internal/program must not import internal/linter.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
+              desc: 'internal/program must not import internal/config.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
+              desc: 'internal/program must not import concrete rules.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
+              desc: 'internal/program must not import concrete plugins.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
+              desc: 'internal/program must not import internal/api.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
+              desc: 'internal/program must not import internal/lsp.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/output'
+              desc: 'internal/program must not import internal/output.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
+              desc: 'internal/program facade must not import internal/program/loader.'
+        utils-layer-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/utils/**'
+            - '!**/internal/utils/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
+              desc: 'Shared internal/utils must not import concrete rules.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
+              desc: 'Shared internal/utils must not import concrete plugins.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
+              desc: 'Shared internal/utils must not import internal/config.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
+              desc: 'Shared internal/utils must not import internal/linter.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
+              desc: 'Shared internal/utils must not import program loader.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/ipc'
+              desc: 'Shared internal/utils must not import IPC transport.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
+              desc: 'Shared internal/utils must not import internal/lsp.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
+              desc: 'Shared internal/utils must not import internal/api.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/output'
+              desc: 'Shared internal/utils must not import internal/output.'
+        estree-projection-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/languages/js/estree/**'
+            - '!**/internal/languages/js/estree/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
+              desc: 'ESTree projection must not import rules.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
+              desc: 'ESTree projection must not import plugins.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
+              desc: 'ESTree projection must not import config.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
+              desc: 'ESTree projection must not import linter.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
+              desc: 'ESTree projection must not import lsp.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
+              desc: 'ESTree projection must not import api.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program'
+              desc: 'ESTree projection operates on SourceFile, not Program.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/ipc'
+              desc: 'ESTree projection must not import IPC transport.'
+        ipc-layer-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/ipc/**'
+            - '!**/internal/ipc/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
+              desc: 'Generic IPC transport must not import linter.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rule'
+              desc: 'Generic IPC transport must not import rule.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
+              desc: 'Generic IPC transport must not import rules.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
+              desc: 'Generic IPC transport must not import plugins.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
+              desc: 'Generic IPC transport must not import config.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program'
+              desc: 'Generic IPC transport must not import program.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
+              desc: 'Generic IPC transport must not import lsp.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
+              desc: 'Generic IPC transport must not import api.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/output'
+              desc: 'Generic IPC transport must not import output.'
+        api-wire-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/api/*.go'
+            - '!**/internal/api/*_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
+              desc: 'internal/api defines wire types/protocol; concrete handlers belong in internal/api/server.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
+              desc: 'internal/api defines wire types/protocol; concrete config handling belongs in internal/api/server.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
+              desc: 'internal/api must not import program loader.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
+              desc: 'internal/api must not import rules.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
+              desc: 'internal/api must not import plugins.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
+              desc: 'internal/api must not import lsp.'
         js-semantics:
           # Lax so that only the listed dependencies are denied.
           list-mode: lax
