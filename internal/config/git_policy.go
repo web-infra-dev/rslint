@@ -2,6 +2,7 @@ package config
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -9,9 +10,25 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+type gitCompiledFileRule struct {
+	glob            compiledGlob
+	negated         bool
+	caseInsensitive bool
+	basenameOnly    bool
+}
+
 type gitPolicySource struct {
 	patterns      []IgnorePattern
 	negationReach negReach
+	fileRules     []gitCompiledFileRule
+}
+
+type gitDirectoryPlan struct {
+	outsideRepo     bool
+	fallback        bool
+	ancestorIgnored bool
+	root            string
+	fileRuleGroups  [][]gitCompiledFileRule
 }
 
 // GitPolicy is the immutable Git observation and matcher generation shared by
@@ -23,6 +40,7 @@ type GitPolicy struct {
 	sources          map[tspath.PathKey]gitPolicySource
 	covered          map[tspath.PathKey]struct{}
 	blockedEntries   map[tspath.PathKey]struct{}
+	dirPlans         sync.Map
 }
 
 func NewGitPolicy(snapshot gitignore.Snapshot) *GitPolicy {
@@ -42,7 +60,9 @@ func NewGitPolicy(snapshot gitignore.Snapshot) *GitPolicy {
 		}
 		patterns := parseCollectedGitignorePatterns(source.Patterns, !snapshot.UseCaseSensitive)
 		policy.sources[policy.pathID(source.Directory)] = gitPolicySource{
-			patterns: patterns, negationReach: buildNegReach(patterns),
+			patterns:      patterns,
+			negationReach: buildNegReach(patterns),
+			fileRules:     compileGitFileRules(patterns),
 		}
 	}
 	for _, directory := range snapshot.CoveredDirectories {
@@ -115,7 +135,246 @@ func (policy *GitPolicy) repository(physicalPath string, directory bool) (string
 	return "", ""
 }
 
+func compileGitFileRules(patterns []IgnorePattern) []gitCompiledFileRule {
+	var rules []gitCompiledFileRule
+	for i := len(patterns) - 1; i >= 0; i-- {
+		pattern := &patterns[i]
+		if pattern.GitDirectoryOnly {
+			continue
+		}
+		if basenameGlob, ok := gitIgnoreRootBasenameGlob(pattern); ok {
+			rules = append(rules, gitCompiledFileRule{
+				glob:            compileDoublestarGlob(basenameGlob),
+				negated:         pattern.Negated,
+				caseInsensitive: pattern.CaseInsensitive,
+				basenameOnly:    true,
+			})
+			continue
+		}
+		targetGlob := gitIgnoreNodeGlob(pattern)
+		if pattern.GitContentsOnly {
+			targetGlob = pattern.Glob
+		}
+		rules = append(rules, gitCompiledFileRule{
+			glob:            compileDoublestarGlob(targetGlob),
+			negated:         pattern.Negated,
+			caseInsensitive: pattern.CaseInsensitive,
+			basenameOnly:    false,
+		})
+	}
+	return rules
+}
+
+func cleanGitFileDirectoryAndBase(physicalPath string) (string, string, bool) {
+	if strings.IndexByte(physicalPath, '\\') >= 0 {
+		return "", "", false
+	}
+	lastSlash := strings.LastIndexByte(physicalPath, '/')
+	if lastSlash < 0 {
+		return "", "", false
+	}
+	baseName := physicalPath[lastSlash+1:]
+	if baseName == "" || baseName == "." || baseName == ".." {
+		return "", "", false
+	}
+	check := physicalPath
+	if strings.HasPrefix(check, "//") {
+		check = check[1:]
+	}
+	if strings.Contains(check, "//") ||
+		strings.Contains(physicalPath, "/./") ||
+		strings.Contains(physicalPath, "/../") ||
+		strings.HasPrefix(physicalPath, "./") ||
+		strings.HasPrefix(physicalPath, "../") {
+		return "", "", false
+	}
+	directory := tspath.GetDirectoryPath(physicalPath)
+	if directory == "" || directory == physicalPath {
+		return "", "", false
+	}
+	return directory, baseName, true
+}
+
+func fastRelativeWithinRoot(physicalPath, root string, useCaseSensitive bool) (string, bool) {
+	if root == "/" && strings.HasPrefix(physicalPath, "/") {
+		return physicalPath[1:], true
+	}
+	if len(physicalPath) > len(root) && physicalPath[len(root)] == '/' && strings.HasPrefix(physicalPath, root) {
+		return physicalPath[len(root)+1:], true
+	}
+	return RelativePathWithinConfigRoot(physicalPath, root, useCaseSensitive)
+}
+
+func (policy *GitPolicy) buildDirectoryPlan(directory string) gitDirectoryPlan {
+	var root string
+	for current := directory; current != ""; current = gitignore.ParentDirectory(current) {
+		if r, exists := policy.roots[policy.pathID(current)]; exists {
+			root = r
+			break
+		}
+	}
+	if root == "" {
+		return gitDirectoryPlan{outsideRepo: true}
+	}
+	dirRelative, within := RelativePathWithinConfigRoot(directory, root, policy.useCaseSensitive)
+	if !within {
+		return gitDirectoryPlan{fallback: true}
+	}
+	if dirRelative == "." ||
+		strings.HasPrefix(dirRelative, "./") ||
+		strings.HasPrefix(dirRelative, "../") ||
+		strings.Contains(dirRelative, "//") ||
+		strings.Contains(dirRelative, "/./") ||
+		strings.Contains(dirRelative, "/../") ||
+		strings.HasSuffix(dirRelative, "/") ||
+		strings.HasSuffix(dirRelative, "/.") ||
+		strings.HasSuffix(dirRelative, "/..") ||
+		strings.IndexByte(dirRelative, '\\') >= 0 {
+		return gitDirectoryPlan{fallback: true}
+	}
+
+	dirDepth := -1
+	if dirRelative != "" {
+		dirDepth = strings.Count(dirRelative, "/")
+	}
+	fileDepth := dirDepth + 1
+
+	type activeSource struct {
+		source       gitPolicySource
+		minimumDepth int
+	}
+	var active []activeSource
+	minimumDepth := fileDepth
+	rootID := policy.pathID(root)
+	for current := directory; current != ""; current = gitignore.ParentDirectory(current) {
+		id := policy.pathID(current)
+		if source, exists := policy.sources[id]; exists {
+			active = append(active, activeSource{
+				source:       source,
+				minimumDepth: minimumDepth,
+			})
+		}
+		if id == rootID {
+			break
+		}
+		minimumDepth--
+	}
+	if len(active) == 0 {
+		return gitDirectoryPlan{root: root}
+	}
+
+	if dirDepth >= 0 {
+		dirState := newGitIgnorePathState(dirRelative + "/x")
+		dirState.resolveDepth(dirState.fileDepth)
+		for _, item := range active {
+			if item.minimumDepth > dirDepth {
+				continue
+			}
+			dirState.minimumDepth = item.minimumDepth
+			if dirState.evaluate(item.source.patterns) {
+				return gitDirectoryPlan{ancestorIgnored: true}
+			}
+			if dirState.unresolved == 0 {
+				break
+			}
+		}
+	}
+
+	var groups [][]gitCompiledFileRule
+	for _, item := range active {
+		if len(item.source.fileRules) > 0 {
+			groups = append(groups, item.source.fileRules)
+		}
+	}
+	return gitDirectoryPlan{
+		root:           root,
+		fileRuleGroups: groups,
+	}
+}
+
+func (policy *GitPolicy) directoryPlan(directory string) *gitDirectoryPlan {
+	if cached, ok := policy.dirPlans.Load(directory); ok {
+		return cached.(*gitDirectoryPlan) //nolint:forcetypeassert
+	}
+	return policy.initDirectoryPlan(directory)
+}
+
+func (policy *GitPolicy) initDirectoryPlan(directory string) *gitDirectoryPlan {
+	plan := policy.buildDirectoryPlan(directory)
+	actual, _ := policy.dirPlans.LoadOrStore(directory, &plan)
+	return actual.(*gitDirectoryPlan) //nolint:forcetypeassert
+}
+
 func (policy *GitPolicy) ignored(physicalPath string) bool {
+	if policy == nil {
+		return false
+	}
+	directory, baseName, ok := cleanGitFileDirectoryAndBase(physicalPath)
+	if !ok {
+		return policy.ignoredUncached(physicalPath)
+	}
+	plan := policy.directoryPlan(directory)
+	if plan.fallback {
+		return policy.ignoredUncached(physicalPath)
+	}
+	if plan.outsideRepo {
+		return false
+	}
+	if plan.ancestorIgnored {
+		return true
+	}
+	if len(plan.fileRuleGroups) == 0 {
+		return false
+	}
+
+	var (
+		lowerBase     string
+		lowerBaseInit bool
+		relative      string
+		relativeInit  bool
+		lowerRel      string
+		lowerRelInit  bool
+	)
+	for _, rules := range plan.fileRuleGroups {
+		for i := range rules {
+			rule := &rules[i]
+			var candidate string
+			if rule.basenameOnly {
+				candidate = baseName
+				if rule.caseInsensitive {
+					if !lowerBaseInit {
+						lowerBase = strings.ToLower(baseName)
+						lowerBaseInit = true
+					}
+					candidate = lowerBase
+				}
+			} else {
+				if !relativeInit {
+					var within bool
+					relative, within = fastRelativeWithinRoot(physicalPath, plan.root, policy.useCaseSensitive)
+					if !within {
+						return false
+					}
+					relativeInit = true
+				}
+				candidate = relative
+				if rule.caseInsensitive {
+					if !lowerRelInit {
+						lowerRel = strings.ToLower(relative)
+						lowerRelInit = true
+					}
+					candidate = lowerRel
+				}
+			}
+			if rule.glob.match(candidate) {
+				return !rule.negated
+			}
+		}
+	}
+	return false
+}
+
+func (policy *GitPolicy) ignoredUncached(physicalPath string) bool {
 	root, directory := policy.repository(physicalPath, false)
 	if root == "" {
 		return false

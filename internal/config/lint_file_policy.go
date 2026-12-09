@@ -37,7 +37,7 @@ func isDefaultLintFile(filePath string) bool {
 // extends it only for paths not excluded by that same entry's `ignores`.
 func isFileSelectedByConfig(config RslintConfig, filePath string, configDir string) bool {
 	if configNeedsTargetResolver(config) {
-		decision := newConfigTargetResolver(config, configDir, nil).resolve(filePath, "")
+		decision := newOneShotConfigTargetResolver(config, configDir, nil).resolve(filePath, "")
 		return decision.selected && !decision.globallyIgnored
 	}
 	if isDefaultLintFile(filePath) {
@@ -76,7 +76,25 @@ func IsDefaultExcludedPath(filePath string, scanRoot string, useCaseSensitive bo
 }
 
 func IsDefaultExcludedDirectoryName(name string, useCaseSensitive bool) bool {
-	for excluded := range defaultExcludeDirs {
+	if !strings.ContainsAny(name, `/\:`) {
+		if useCaseSensitive {
+			for _, excluded := range utils.DefaultExcludeDirNames {
+				if name == excluded {
+					return true
+				}
+			}
+			return false
+		}
+		if isASCIIPathSegment(name) {
+			for _, excluded := range utils.DefaultExcludeDirNames {
+				if strings.EqualFold(name, excluded) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	for _, excluded := range utils.DefaultExcludeDirNames {
 		if pathsEqual(name, excluded, useCaseSensitive) {
 			return true
 		}
@@ -84,19 +102,24 @@ func IsDefaultExcludedDirectoryName(name string, useCaseSensitive bool) bool {
 	return false
 }
 
-func hasDefaultExcludedSegment(walkPath string, useCaseSensitive bool) bool {
-	for _, segment := range strings.Split(walkPath, "/") {
-		if IsDefaultExcludedDirectoryName(segment, useCaseSensitive) {
-			return true
+func isASCIIPathSegment(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
-var defaultExcludeDirs = func() map[string]struct{} {
-	m := make(map[string]struct{}, len(utils.DefaultExcludeDirNames))
-	for _, name := range utils.DefaultExcludeDirNames {
-		m[name] = struct{}{}
+func hasDefaultExcludedSegment(walkPath string, useCaseSensitive bool) bool {
+	for {
+		slash := strings.IndexByte(walkPath, '/')
+		if slash < 0 {
+			return IsDefaultExcludedDirectoryName(walkPath, useCaseSensitive)
+		}
+		if IsDefaultExcludedDirectoryName(walkPath[:slash], useCaseSensitive) {
+			return true
+		}
+		walkPath = walkPath[slash+1:]
 	}
-	return m
-}()
+}

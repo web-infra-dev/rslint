@@ -599,6 +599,120 @@ func TestNoCaseLiteralMatchesRegexp(t *testing.T) {
 	}
 }
 
+func TestAffixStarMatchesRegexpAndMakeRe(t *testing.T) {
+	cases := []struct {
+		affix string
+		regex string
+	}{
+		{"*.ts", "*.[t]s"},
+		{"*.test.tsx", "*.[t]est.tsx"},
+		{"prefix*", "[p]refix*"},
+		{"pre*suf", "[p]re*suf"},
+		{"ab*bc", "[a]b*bc"},
+		{"*a*b*", "*[a]*b*"},
+		{"a**b***c", "[a]**b***c"},
+		{"*Test-1.TS", "*[T]est-1.TS"},
+		{".*.ts", ".*.[t]s"},
+		{"😀*中", "@(😀*中)"},
+	}
+	pair := string([]byte{0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80})
+	names := []string{
+		"", ".", "..", "...", ".ts", ".hidden.ts", ".a.ts",
+		"a.ts", "A.TS", "button.test.tsx", "BUTTON.TEST.TSX",
+		"prefix", "prefix123", "PREFIX123",
+		"presuf", "preXsuf", "abc", "abbc",
+		"ab", "xaybz", "XAYBZ", "xbzay", "ac", "aXbc", "aXbYc",
+		"fooTest-1.ts", "fooKest-1.ts", "fooſest-1.ts",
+		"\n.ts", "\r.ts", "\u2028.ts", "\u2029.ts", "a\n.ts",
+		"😀x中", pair + "x中", "😀中",
+	}
+	optionSets := []minimatch3.Options{
+		{},
+		{Dot: true},
+		{NoCase: true},
+		{Dot: true, NoCase: true},
+	}
+
+	for _, tc := range cases {
+		for _, opts := range optionSets {
+			affixMatcher := minimatch3.New(tc.affix, opts)
+			regexMatcher := minimatch3.New(tc.regex, opts)
+			if _, ok := affixMatcher.Literal(); ok {
+				t.Fatalf("Literal(%q) unexpectedly succeeded", tc.affix)
+			}
+			affixRe := affixMatcher.MakeRe()
+			regexRe := regexMatcher.MakeRe()
+			for _, name := range names {
+				if got, want := affixMatcher.Match(name), regexMatcher.Match(name); got != want {
+					t.Errorf("Match(%q vs %q, %+v) on %q: got %v, want %v", tc.affix, tc.regex, opts, name, got, want)
+				}
+				if got, want := affixRe.Test(name), regexRe.Test(name); got != want {
+					t.Errorf("MakeRe(%q vs %q, %+v) on %q: got %v, want %v", tc.affix, tc.regex, opts, name, got, want)
+				}
+			}
+		}
+		for _, allowDots := range []bool{false, true} {
+			for _, allowEmpty := range []bool{false, true} {
+				for _, noCase := range []bool{false, true} {
+					if strings.HasPrefix(tc.regex, "@(") {
+						continue
+					}
+					partOpts := minimatch3.PartOptions{
+						NoCase:     noCase,
+						NoExt:      true,
+						AllowDots:  allowDots,
+						AllowEmpty: allowEmpty,
+					}
+					affixPart, ok1 := minimatch3.CompilePart(tc.affix, partOpts)
+					regexPart, ok2 := minimatch3.CompilePart(tc.regex, partOpts)
+					if !ok1 || !ok2 {
+						t.Fatalf("CompilePart failed for %q / %q", tc.affix, tc.regex)
+					}
+					for _, name := range names {
+						if got, want := affixPart.Match(name), regexPart.Match(name); got != want {
+							t.Errorf("CompilePart(%q vs %q, %+v) on %q: got %v, want %v", tc.affix, tc.regex, partOpts, name, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Verify paths deeper than the stack split buffer (64 segments) still match identically.
+	deepPath := strings.Repeat("dir/", 80) + "button.test.tsx"
+	if !minimatch3.New("**/*.test.tsx", minimatch3.Options{}).Match(deepPath) {
+		t.Fatalf("expected deep path (>64 segments) to match **/*.test.tsx")
+	}
+
+	// Verify literal `|`, `)`, `]` immediately after `*` preserve minimatch 3.1.5's
+	// pre-clearStateChar emission order when extglobs are enabled, and normal
+	// immediate-flush order when NoExt is true, matching MakeRe().Test on both.
+	for _, tc := range []struct {
+		pattern string
+		name    string
+		noExt   bool
+		want    bool
+	}{
+		{"foo*|bar.ts", "foo|extra-bar.ts", false, true},
+		{"foo*|bar.ts", "foo-extra|bar.ts", false, false},
+		{"foo*|bar.ts", "foo|extra-bar.ts", true, false},
+		{"foo*|bar.ts", "foo-extra|bar.ts", true, true},
+		{"foo*)bar.ts", "foo)extra-bar.ts", false, true},
+		{"foo*)bar.ts", "foo-extra)bar.ts", false, false},
+		{"foo*]bar.ts", "foo]extra-bar.ts", false, true},
+		{"foo*]bar.ts", "foo-extra]bar.ts", false, false},
+	} {
+		opts := minimatch3.Options{NoExt: tc.noExt}
+		m := minimatch3.New(tc.pattern, opts)
+		if got := m.Match(tc.name); got != tc.want {
+			t.Errorf("Match(%q, %q, NoExt=%v) = %v, want %v", tc.pattern, tc.name, tc.noExt, got, tc.want)
+		}
+		if got := m.MakeRe().Test(tc.name); got != tc.want {
+			t.Errorf("MakeRe(%q, NoExt=%v).Test(%q) = %v, want %v", tc.pattern, tc.noExt, tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestMatchOverLongPattern(t *testing.T) {
 	longest := strings.Repeat("a/", 32767) + "a"
 	tooLong := strings.Repeat("a/", 32768) + "a"

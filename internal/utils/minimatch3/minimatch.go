@@ -42,6 +42,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/dlclark/regexp2"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -124,6 +125,11 @@ var braceShortcut = boundMatching(regexp2.MustCompile(`\{(?:(?!\{)`+nonTerminato
 // a character past the end of the string.
 var neverMatches = regexp2.MustCompile(`\z.`, regexp2.None)
 
+// affixStarPlaceholder marks a wildcard patternPart handled by affixStar so
+// Literal() and MakeRe() treat it as a non-literal part with part.source
+// without compiling a per-segment regexp2 state machine.
+var affixStarPlaceholder = boundMatching(&regexp2.Regexp{})
+
 // boundMatching holds a compiled pattern to matchTimeout.
 func boundMatching(re *regexp2.Regexp) *regexp2.Regexp {
 	re.MatchTimeout = matchTimeout
@@ -131,11 +137,12 @@ func boundMatching(re *regexp2.Regexp) *regexp2.Regexp {
 }
 
 // patternPart is one path part of a compiled pattern: a `**`, a literal name,
-// or a regexp when the part carries wildcards.
+// an affixStar wildcard matcher, or a regexp when the part carries general glob syntax.
 type patternPart struct {
 	globstar bool
 	literal  string
 	re       *regexp2.Regexp
+	affix    *affixStar
 	// source is the unanchored part used by minimatch's makeRe API.
 	source string
 	// ASCII literals under /i need neither a regexp nor UTF-16 allocation.
@@ -143,6 +150,20 @@ type patternPart struct {
 	// Fast paths for bare `*` single-segment matchers with AllowDots && NoExt.
 	matchAny      bool
 	matchNonEmpty bool
+}
+
+// affixStar matches a single path segment built only from literal characters
+// and `*` wildcards in O(|name|) without regexp2 VM execution or []rune allocation.
+type affixStar struct {
+	prefix      string
+	suffix      string
+	middles     []string
+	minLen      int
+	asciiNoCase bool
+	allowEmpty  bool
+	noDotPrefix bool
+	noDotDirs   bool
+	pureASCII   bool
 }
 
 // Part is a compiled matcher for a single slash-free path segment.
@@ -197,7 +218,7 @@ func CompilePart(segment string, options PartOptions) (Part, bool) {
 			NoComment:  true,
 		},
 	}
-	part, ok := m.parsePartWithOptions(segment, options.AllowDots, options.AllowEmpty, options.RejectMalformedClass)
+	part, ok := m.parsePartWithOptions(segment, options.AllowDots, options.AllowEmpty, options.RejectMalformedClass, false)
 	if !ok {
 		return Part{}, false
 	}
@@ -419,10 +440,10 @@ func (m *Matcher) parsePart(pattern string) (patternPart, bool) {
 		}
 		pattern = "*"
 	}
-	return m.parsePartWithOptions(pattern, false, false, false)
+	return m.parsePartWithOptions(pattern, false, false, false, true)
 }
 
-func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpty bool, rejectMalformedClass bool) (patternPart, bool) {
+func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpty bool, rejectMalformedClass bool, needSource bool) (patternPart, bool) {
 	if overMaxPatternLength(pattern) {
 		return patternPart{}, false
 	}
@@ -440,6 +461,10 @@ func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpt
 		if isPureASCII(pattern) {
 			return patternPart{literal: pattern, asciiNoCase: true}, true
 		}
+	}
+
+	if part, ok, eligible := m.tryCompileAffixStar(pattern, allowDots, allowEmpty, rejectMalformedClass, needSource); eligible {
+		return part, ok
 	}
 
 	source, hasMagic, ok := m.parseSource(pattern, false, allowDots, allowEmpty, rejectMalformedClass)
@@ -1043,7 +1068,8 @@ func (m *Matcher) Match(path string) bool {
 		return true
 	}
 
-	parts := splitSlashes(path)
+	var partsBuf [64]string
+	parts := splitSlashesInto(path, partsBuf[:0])
 
 	// the basename is the last non-empty part
 	basename := ""
@@ -1054,12 +1080,14 @@ func (m *Matcher) Match(path string) bool {
 		}
 	}
 
+	var baseBuf [1]string
 	// Just one of the pattern rows needs to match. If negating, one match
 	// means we have failed. Either way, return on the first hit.
 	for _, row := range m.set {
 		file := parts
 		if m.options.MatchBase && len(row) == 1 {
-			file = []string{basename}
+			baseBuf[0] = basename
+			file = baseBuf[:]
 		}
 		if m.matchOne(file, row) {
 			if m.options.FlipNegate {
@@ -1236,7 +1264,7 @@ func (m *Matcher) matchOneFrom(file []string, row []patternPart, fi int, pi int,
 				return true
 			}
 			if failed == nil {
-				failed = make([]bool, fl*(pl+1))
+				return m.matchGlobStarFrom(file, row, fi, pi)
 			}
 			for fr := fi; fr < fl; fr++ {
 				if state := fr*(pl+1) + pi + 1; !failed[state] {
@@ -1277,12 +1305,255 @@ func (m *Matcher) matchOneFrom(file []string, row []patternPart, fi int, pi int,
 	}
 }
 
+func (m *Matcher) matchGlobStarFrom(file []string, row []patternPart, fi int, pi int) bool {
+	need := len(file) * (len(row) + 1)
+	var failedBuf [256]bool
+	var failed []bool
+	if need <= len(failedBuf) {
+		failed = failedBuf[:need]
+	} else {
+		failed = make([]bool, need)
+	}
+	return m.matchOneFrom(file, row, fi, pi, failed)
+}
+
+func (m *Matcher) tryCompileAffixStar(
+	pattern string,
+	allowDots bool,
+	allowEmpty bool,
+	rejectMalformedClass bool,
+	needSource bool,
+) (patternPart, bool, bool) {
+	firstStar := strings.IndexByte(pattern, '*')
+	if firstStar < 0 {
+		return patternPart{}, false, false
+	}
+	specialChars := "/?[]\\!+@()|\r\n"
+	if m.options.NoExt && allowEmpty {
+		specialChars = "/?[]\\"
+	}
+	if strings.ContainsAny(pattern, specialChars) {
+		return patternPart{}, false, false
+	}
+	pureASCII := isPureASCII(pattern)
+	if m.options.NoCase && !pureASCII {
+		return patternPart{}, false, false
+	}
+	if !pureASCII && (!utf8.ValidString(pattern) || strings.ContainsRune(pattern, utf8.RuneError)) {
+		return patternPart{}, false, false
+	}
+
+	var source string
+	if needSource {
+		var ok bool
+		source, _, ok = m.parseSource(pattern, false, allowDots, allowEmpty, rejectMalformedClass)
+		if !ok {
+			return patternPart{}, false, true
+		}
+	}
+
+	affix := &affixStar{
+		asciiNoCase: m.options.NoCase,
+		allowEmpty:  allowEmpty,
+		pureASCII:   pureASCII,
+		prefix:      pattern[:firstStar],
+	}
+	if !allowDots && pattern[0] != '.' {
+		if m.options.Dot {
+			affix.noDotDirs = true
+		} else {
+			affix.noDotPrefix = true
+		}
+	}
+
+	pos := firstStar + 1
+	for pos < len(pattern) && pattern[pos] == '*' {
+		pos++
+	}
+	rem := pattern[pos:]
+	for len(rem) > 0 {
+		nextStar := strings.IndexByte(rem, '*')
+		if nextStar < 0 {
+			affix.suffix = rem
+			break
+		}
+		mid := rem[:nextStar]
+		afterStars := nextStar + 1
+		for afterStars < len(rem) && rem[afterStars] == '*' {
+			afterStars++
+		}
+		affix.middles = append(affix.middles, mid)
+		rem = rem[afterStars:]
+	}
+
+	affix.minLen = len(affix.prefix) + len(affix.suffix)
+	for _, mid := range affix.middles {
+		affix.minLen += len(mid)
+	}
+	if m.options.NoCase {
+		affix.prefix = toASCIIUpper(affix.prefix)
+		affix.suffix = toASCIIUpper(affix.suffix)
+		for i, mid := range affix.middles {
+			affix.middles[i] = toASCIIUpper(mid)
+		}
+	}
+	return patternPart{
+		re:     affixStarPlaceholder,
+		affix:  affix,
+		source: source,
+	}, true, true
+}
+
+func (a *affixStar) match(name string) bool {
+	if !a.allowEmpty {
+		if len(name) == 0 || name[0] == '\n' || name[0] == '\r' {
+			return false
+		}
+		if name[0] == 0xE2 && len(name) >= 3 && name[1] == 0x80 && (name[2] == 0xA8 || name[2] == 0xA9) {
+			return false
+		}
+	}
+	if a.noDotPrefix {
+		if len(name) > 0 && name[0] == '.' {
+			return false
+		}
+	} else if a.noDotDirs {
+		if name == "." || name == ".." {
+			return false
+		}
+	}
+	if !a.pureASCII && strings.IndexByte(name, 0xED) >= 0 {
+		name = ecmascript.CombineSurrogatePairs(name)
+	}
+	if len(name) < a.minLen {
+		return false
+	}
+	if a.asciiNoCase {
+		if !asciiHasPrefixUpper(name, a.prefix) || !asciiHasSuffixUpper(name, a.suffix) {
+			return false
+		}
+		if len(a.middles) > 0 {
+			rest := name[len(a.prefix) : len(name)-len(a.suffix)]
+			for _, mid := range a.middles {
+				idx := asciiIndexUpper(rest, mid)
+				if idx < 0 {
+					return false
+				}
+				rest = rest[idx+len(mid):]
+			}
+		}
+		return true
+	}
+	if !strings.HasPrefix(name, a.prefix) || !strings.HasSuffix(name, a.suffix) {
+		return false
+	}
+	if len(a.middles) > 0 {
+		rest := name[len(a.prefix) : len(name)-len(a.suffix)]
+		for _, mid := range a.middles {
+			idx := strings.Index(rest, mid)
+			if idx < 0 {
+				return false
+			}
+			rest = rest[idx+len(mid):]
+		}
+	}
+	return true
+}
+
+func asciiUpperByte(b byte) byte {
+	if b >= 'a' && b <= 'z' {
+		return b - ('a' - 'A')
+	}
+	return b
+}
+
+func toASCIIUpper(s string) string {
+	hasLower := false
+	for i := range len(s) {
+		if s[i] >= 'a' && s[i] <= 'z' {
+			hasLower = true
+			break
+		}
+	}
+	if !hasLower {
+		return s
+	}
+	buf := make([]byte, len(s))
+	for i := range len(s) {
+		buf[i] = asciiUpperByte(s[i])
+	}
+	return string(buf)
+}
+
+func asciiHasPrefixUpper(s, upperPrefix string) bool {
+	if len(s) < len(upperPrefix) {
+		return false
+	}
+	for i := range len(upperPrefix) {
+		if asciiUpperByte(s[i]) != upperPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiHasSuffixUpper(s, upperSuffix string) bool {
+	offset := len(s) - len(upperSuffix)
+	if offset < 0 {
+		return false
+	}
+	for i := range len(upperSuffix) {
+		if asciiUpperByte(s[offset+i]) != upperSuffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiIndexUpper(s, upperNeedle string) int {
+	n := len(upperNeedle)
+	if n == 0 {
+		return 0
+	}
+	if len(s) < n {
+		return -1
+	}
+	first := upperNeedle[0]
+	limit := len(s) - n
+	if first < 'A' || first > 'Z' {
+		for i := 0; i <= limit; {
+			idx := strings.IndexByte(s[i:limit+1], first)
+			if idx < 0 {
+				return -1
+			}
+			pos := i + idx
+			if asciiHasPrefixUpper(s[pos+1:], upperNeedle[1:]) {
+				return pos
+			}
+			i = pos + 1
+		}
+		return -1
+	}
+	lower := first + ('a' - 'A')
+	for i := 0; i <= limit; i++ {
+		if c := s[i]; c == first || c == lower {
+			if asciiHasPrefixUpper(s[i+1:], upperNeedle[1:]) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 func (p patternPart) match(name string) bool {
 	if p.matchAny {
 		return true
 	}
 	if p.matchNonEmpty {
 		return name != ""
+	}
+	if p.affix != nil {
+		return p.affix.match(name)
 	}
 	if p.asciiNoCase {
 		if name == p.literal {
@@ -1313,19 +1584,24 @@ func (m *Matcher) isDotPart(part string) bool {
 
 // splitSlashes splits a path on runs of `/`, the way minimatch's `/\/+/` does.
 func splitSlashes(path string) []string {
-	parts := []string{}
+	return splitSlashesInto(path, nil)
+}
+
+func splitSlashesInto(path string, parts []string) []string {
 	start := 0
-	for i := 0; i <= len(path); i++ {
-		if i < len(path) && path[i] != '/' {
-			continue
+	for {
+		slash := strings.IndexByte(path[start:], '/')
+		if slash < 0 {
+			return append(parts, path[start:])
 		}
-		parts = append(parts, path[start:i])
-		for i+1 < len(path) && path[i+1] == '/' {
-			i++
+		end := start + slash
+		parts = append(parts, path[start:end])
+		end++
+		for end < len(path) && path[end] == '/' {
+			end++
 		}
-		start = i + 1
+		start = end
 	}
-	return parts
 }
 
 // globUnescape drops the backslashes a pattern used to escape a character, so

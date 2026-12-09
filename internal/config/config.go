@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -899,8 +900,8 @@ func extractConfigIgnores(config RslintConfig) []IgnorePattern {
 // by tsconfig membership instead.
 func (config RslintConfig) IsFileIgnored(filePath string, cwd string) bool {
 	if configNeedsTargetResolver(config) {
-		return newConfigTargetResolver(config, cwd, nil).
-			resolve(filePath, "").globallyIgnored
+		return NewGlobalIgnoreMatcher(config, cwd, nil).
+			IgnoresFile(PathIdentity{Path: filePath})
 	}
 	patterns := extractConfigIgnores(config)
 	if len(patterns) == 0 {
@@ -924,7 +925,7 @@ func (config RslintConfig) IsFileIgnored(filePath string, cwd string) bool {
 // cwd is the directory the config lives in; file paths are resolved relative to it.
 func (config RslintConfig) GetConfigForFile(filePath string, cwd string) *MergedConfig {
 	if configNeedsTargetResolver(config) {
-		decision := newConfigTargetResolver(config, cwd, nil).resolve(filePath, "")
+		decision := newOneShotConfigTargetResolver(config, cwd, nil).resolve(filePath, "")
 		if !decision.matched || !decision.selected || decision.globallyIgnored {
 			return nil
 		}
@@ -1082,6 +1083,307 @@ func (path *fileMatchPath) matchesPositive(pattern string) bool {
 	}
 	if unixPath != normalizedPath {
 		if utils.MatchGlob(normalizedPattern, unixPath) {
+			return true
+		}
+	}
+	return false
+}
+
+type compiledGlobKind uint8
+
+const (
+	compiledGlobFallback compiledGlobKind = iota
+	compiledGlobAny
+	compiledGlobLiteral
+	compiledGlobSubtree
+	compiledGlobStarSuffix
+	compiledGlobAnyDepthSuffix
+	compiledGlobAnyDepthBasename
+	compiledGlobDirAnyDepthSuffix
+)
+
+// compiledGlob precompiles common normalized doublestar patterns into
+// zero-allocation string checks with exact doublestar.MatchUnvalidated parity.
+type compiledGlob struct {
+	kind   compiledGlobKind
+	prefix string
+	suffix string
+}
+
+func isExactDoublestarLiteral(s string) bool {
+	if strings.ContainsAny(s, "*?[]{}\\") {
+		return false
+	}
+	return utf8.ValidString(s) && !strings.ContainsRune(s, utf8.RuneError)
+}
+
+func compileDoublestarGlob(normalizedPattern string) compiledGlob {
+	if normalizedPattern == "**" {
+		return compiledGlob{kind: compiledGlobAny}
+	}
+	if isExactDoublestarLiteral(normalizedPattern) {
+		return compiledGlob{kind: compiledGlobLiteral, prefix: normalizedPattern}
+	}
+	if strings.HasPrefix(normalizedPattern, "**/*") {
+		suffix := normalizedPattern[4:]
+		if !strings.ContainsRune(suffix, '/') && isExactDoublestarLiteral(suffix) {
+			return compiledGlob{kind: compiledGlobAnyDepthSuffix, suffix: suffix}
+		}
+	}
+	if strings.HasPrefix(normalizedPattern, "**/") {
+		base := normalizedPattern[3:]
+		if base != "" && !strings.ContainsRune(base, '/') && isExactDoublestarLiteral(base) {
+			return compiledGlob{kind: compiledGlobAnyDepthBasename, suffix: base}
+		}
+	}
+	if strings.HasPrefix(normalizedPattern, "*") {
+		suffix := normalizedPattern[1:]
+		if !strings.ContainsRune(suffix, '/') && isExactDoublestarLiteral(suffix) {
+			return compiledGlob{kind: compiledGlobStarSuffix, suffix: suffix}
+		}
+	}
+	if strings.HasSuffix(normalizedPattern, "/**") {
+		prefix := normalizedPattern[:len(normalizedPattern)-3]
+		if prefix != "" && !strings.HasSuffix(prefix, "/") && isExactDoublestarLiteral(prefix) {
+			return compiledGlob{kind: compiledGlobSubtree, prefix: prefix}
+		}
+	}
+	if idx := strings.Index(normalizedPattern, "/**/*"); idx > 0 {
+		prefix := normalizedPattern[:idx]
+		suffix := normalizedPattern[idx+5:]
+		if !strings.HasSuffix(prefix, "/") && !strings.ContainsRune(suffix, '/') &&
+			isExactDoublestarLiteral(prefix) && isExactDoublestarLiteral(suffix) {
+			return compiledGlob{kind: compiledGlobDirAnyDepthSuffix, prefix: prefix, suffix: suffix}
+		}
+	}
+	return compiledGlob{kind: compiledGlobFallback, prefix: normalizedPattern}
+}
+
+func (g compiledGlob) match(candidate string) bool {
+	switch g.kind {
+	case compiledGlobAny:
+		return true
+	case compiledGlobLiteral:
+		return candidate == g.prefix
+	case compiledGlobSubtree:
+		return candidate == g.prefix ||
+			(len(candidate) > len(g.prefix) && candidate[len(g.prefix)] == '/' && strings.HasPrefix(candidate, g.prefix))
+	case compiledGlobStarSuffix:
+		return strings.IndexByte(candidate, '/') < 0 && strings.HasSuffix(candidate, g.suffix)
+	case compiledGlobAnyDepthSuffix:
+		return len(candidate) > 0 && strings.HasSuffix(candidate, g.suffix)
+	case compiledGlobAnyDepthBasename:
+		return candidate == g.suffix ||
+			(len(candidate) > len(g.suffix) && candidate[len(candidate)-len(g.suffix)-1] == '/' && strings.HasSuffix(candidate, g.suffix))
+	case compiledGlobDirAnyDepthSuffix:
+		if len(candidate) <= len(g.prefix)+1 || candidate[len(g.prefix)] != '/' || !strings.HasPrefix(candidate, g.prefix) {
+			return false
+		}
+		return strings.HasSuffix(candidate[len(g.prefix)+1:], g.suffix)
+	default:
+		return utils.MatchGlob(g.prefix, candidate)
+	}
+}
+
+const maxExpandedSelectorAlts = 32
+
+// expandSimpleDoublestarBraces pre-expands balanced `{a,b}` alternatives only
+// when expansion is provably boundary-preserving under doublestar.Match:
+//   - No `[` or `\`, and valid UTF-8 so brace delimiters never split runes or
+//     suppress character-class/escape errors.
+//   - `before` does not end with `*` and `after` does not start with `*`, so
+//     single-segment `**{` / `*{` / `} *` cannot coalesce into `**/` or `**`.
+//   - Alternatives are non-empty and contain no `*` or `?`, so expansion cannot
+//     synthesize `/**`, `**/`, or `/**/` suffixes for isZeroLengthPattern.
+func expandSimpleDoublestarBraces(pattern string) ([]string, bool) {
+	if strings.IndexByte(pattern, '{') < 0 || strings.ContainsAny(pattern, "[\\") || !utf8.ValidString(pattern) {
+		return nil, false
+	}
+	depth := 0
+	for i := range len(pattern) {
+		switch pattern[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth < 0 {
+				return nil, false
+			}
+		}
+	}
+	if depth != 0 {
+		return nil, false
+	}
+	out, ok := appendExpandedBraces(nil, pattern, maxExpandedSelectorAlts)
+	if !ok || len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func appendExpandedBraces(dst []string, pattern string, limit int) ([]string, bool) {
+	open := strings.IndexByte(pattern, '{')
+	if open < 0 {
+		if len(dst) >= limit {
+			return nil, false
+		}
+		return append(dst, pattern), true
+	}
+	depth := 1
+	closeIdx := -1
+	for i := open + 1; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				closeIdx = i
+			}
+		}
+		if closeIdx >= 0 {
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return nil, false
+	}
+	before := pattern[:open]
+	body := pattern[open+1 : closeIdx]
+	after := pattern[closeIdx+1:]
+	if strings.HasSuffix(before, "*") || strings.HasPrefix(after, "*") || strings.ContainsAny(body, "*?") {
+		return nil, false
+	}
+	start := 0
+	innerDepth := 0
+	for i := 0; i <= len(body); i++ {
+		if i < len(body) {
+			switch body[i] {
+			case '{':
+				innerDepth++
+				continue
+			case '}':
+				innerDepth--
+				continue
+			case ',':
+				if innerDepth > 0 {
+					continue
+				}
+			default:
+				continue
+			}
+		}
+		alt := body[start:i]
+		if alt == "" {
+			return nil, false
+		}
+		var ok bool
+		dst, ok = appendExpandedBraces(dst, before+alt+after, limit)
+		if !ok {
+			return nil, false
+		}
+		start = i + 1
+	}
+	return dst, true
+}
+
+type compiledFileSelector struct {
+	negated bool
+	single  compiledGlob
+	alts    []compiledGlob
+}
+
+func compileFileSelector(raw string) compiledFileSelector {
+	negated := false
+	pattern := raw
+	for strings.HasPrefix(pattern, "!") {
+		negated = !negated
+		pattern = pattern[1:]
+	}
+	normalized := normalizePattern(pattern)
+	if expanded, ok := expandSimpleDoublestarBraces(normalized); ok {
+		alts := make([]compiledGlob, len(expanded))
+		for i, alt := range expanded {
+			alts[i] = compileDoublestarGlob(alt)
+		}
+		return compiledFileSelector{negated: negated, alts: alts}
+	}
+	return compiledFileSelector{
+		negated: negated,
+		single:  compileDoublestarGlob(normalized),
+	}
+}
+
+func (s *compiledFileSelector) matchCandidate(candidate string) bool {
+	if len(s.alts) == 0 {
+		return s.single.match(candidate)
+	}
+	for i := range s.alts {
+		if s.alts[i].match(candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *compiledFileSelector) matches(path *fileMatchPath) bool {
+	normalizedPath, unixPath := path.normalizedPaths()
+	matched := s.matchCandidate(normalizedPath) ||
+		(normalizedPath != path.original && s.matchCandidate(path.original)) ||
+		(unixPath != normalizedPath && s.matchCandidate(unixPath))
+	if s.negated {
+		return !matched
+	}
+	return matched
+}
+
+type compiledEntrySelectors struct {
+	files  []compiledFileSelector
+	groups [][]compiledFileSelector
+}
+
+func compileEntrySelectors(entry ConfigEntry) compiledEntrySelectors {
+	if !hasFileSelectors(entry) {
+		return compiledEntrySelectors{}
+	}
+	var out compiledEntrySelectors
+	if len(entry.Files) > 0 {
+		out.files = make([]compiledFileSelector, len(entry.Files))
+		for i, pattern := range entry.Files {
+			out.files[i] = compileFileSelector(pattern)
+		}
+	}
+	if len(entry.FilePatternGroups) > 0 {
+		out.groups = make([][]compiledFileSelector, len(entry.FilePatternGroups))
+		for i, group := range entry.FilePatternGroups {
+			if len(group) == 0 {
+				continue
+			}
+			compiledGroup := make([]compiledFileSelector, len(group))
+			for j, pattern := range group {
+				compiledGroup[j] = compileFileSelector(pattern)
+			}
+			out.groups[i] = compiledGroup
+		}
+	}
+	return out
+}
+
+func (s *compiledEntrySelectors) matches(path *fileMatchPath) bool {
+	for i := range s.files {
+		if s.files[i].matches(path) {
+			return true
+		}
+	}
+	for _, group := range s.groups {
+		matched := true
+		for i := range group {
+			if !group[i].matches(path) {
+				matched = false
+				break
+			}
+		}
+		if matched {
 			return true
 		}
 	}

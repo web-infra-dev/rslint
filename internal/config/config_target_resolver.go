@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -13,6 +14,17 @@ import (
 // config directory; API overrideConfig entries may instead use invocation cwd.
 // Each distinct base resolves the target identity once per decision, so target
 // selection and effective config merging cannot drift onto different spaces.
+type targetResolverMode uint8
+
+const (
+	targetResolverReusable targetResolverMode = iota
+	targetResolverOneShot
+	// targetResolverGlobalIgnoresOnly freezes authored bases and global-ignore
+	// coordinate groups for GlobalIgnoreMatcher without compiling per-entry
+	// file selectors or entry-local ignores.
+	targetResolverGlobalIgnoresOnly
+)
+
 type configTargetResolver struct {
 	config             RslintConfig
 	fs                 vfs.FS
@@ -31,8 +43,9 @@ type configTargetBase struct {
 }
 
 type configTargetEntry struct {
-	baseIndex            int
-	configArrayBaseIndex int
+	baseIndex            int32
+	configArrayBaseIndex int32
+	selectors            *compiledEntrySelectors
 	fileIgnores          fileIgnoreMatcher
 	ignorePatternGroups  []ignorePatternCoordinateGroup
 }
@@ -162,7 +175,7 @@ func (resolver *configTargetResolver) entryDirectoryRelation(
 
 func (resolver *configTargetResolver) targetContainsBase(
 	match *configTargetMatch,
-	baseIndex int,
+	baseIndex int32,
 	target configTargetIdentity,
 ) bool {
 	if _, containsBase := RelativePathWithinConfigRoot(
@@ -201,7 +214,41 @@ type configTargetDecision struct {
 }
 
 func newConfigTargetResolver(config RslintConfig, defaultDirectory string, fsys vfs.FS) *configTargetResolver {
-	return newConfigTargetResolverWithBases(config, defaultDirectory, fsys, nil, nil)
+	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, nil, nil, targetResolverReusable)
+}
+
+func newOneShotConfigTargetResolver(config RslintConfig, defaultDirectory string, fsys vfs.FS) *configTargetResolver {
+	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, nil, nil, targetResolverOneShot)
+}
+
+func newGlobalIgnoreTargetResolver(
+	config RslintConfig,
+	defaultDirectory string,
+	fsys vfs.FS,
+	frozenBases map[string]configTargetBase,
+) *configTargetResolver {
+	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, frozenBases, nil, targetResolverGlobalIgnoresOnly)
+}
+
+func validateConfigPathSpaces(config RslintConfig, configDirectory string, pathSpaces *PathSpaceSnapshot) error {
+	if pathSpaces == nil {
+		return errors.New("path-space snapshot is required")
+	}
+	if _, err := pathSpaces.requireBase(configDirectory); err != nil {
+		return err
+	}
+	for _, entry := range config {
+		origin := configEntryPathOrigin(entry, configDirectory)
+		if _, err := pathSpaces.requireBase(origin.directory); err != nil {
+			return err
+		}
+		if origin.basePathScoped {
+			if _, err := pathSpaces.requireBase(origin.configArrayBase); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func newConfigTargetResolverWithBases(
@@ -211,6 +258,17 @@ func newConfigTargetResolverWithBases(
 	frozenBases map[string]configTargetBase,
 	gitPolicy *GitPolicy,
 ) *configTargetResolver {
+	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, frozenBases, gitPolicy, targetResolverReusable)
+}
+
+func newConfigTargetResolverWithOptions(
+	config RslintConfig,
+	defaultDirectory string,
+	fsys vfs.FS,
+	frozenBases map[string]configTargetBase,
+	gitPolicy *GitPolicy,
+	mode targetResolverMode,
+) *configTargetResolver {
 	resolver := &configTargetResolver{
 		config:           config,
 		gitPolicy:        gitPolicy,
@@ -218,8 +276,8 @@ func newConfigTargetResolverWithBases(
 		useCaseSensitive: utils.VFSCaseSensitive(fsys),
 		entries:          make([]configTargetEntry, len(config)),
 	}
-	baseIndexByDirectory := make(map[string]int)
-	addBase := func(directory string) int {
+	baseIndexByDirectory := make(map[string]int32)
+	addBase := func(directory string) int32 {
 		directory = normalizeAuthoredBase(directory)
 		baseID := authoredBaseID(directory)
 		if baseIndex, exists := baseIndexByDirectory[baseID]; exists {
@@ -229,27 +287,47 @@ func newConfigTargetResolverWithBases(
 		if !frozen {
 			frozenBase = freezeConfigTargetBase(directory, fsys)
 		}
-		baseIndex := len(resolver.bases)
+		baseIndex := int32(len(resolver.bases))
 		baseIndexByDirectory[baseID] = baseIndex
 		resolver.bases = append(resolver.bases, frozenBase)
 		return baseIndex
 	}
+	var compiled []compiledEntrySelectors
+	if mode == targetResolverReusable {
+		selectorEntryCount := 0
+		for _, entry := range config {
+			if !isGlobalIgnoreEntry(entry) && hasFileSelectors(entry) {
+				selectorEntryCount++
+			}
+		}
+		if selectorEntryCount > 0 {
+			compiled = make([]compiledEntrySelectors, selectorEntryCount)
+		}
+	}
+	nextSelectorSlot := 0
 	for index, entry := range config {
 		origin := configEntryPathOrigin(entry, defaultDirectory)
 		baseIndex := addBase(origin.directory)
-		configArrayBaseIndex := -1
+		configArrayBaseIndex := int32(-1)
 		if origin.basePathScoped {
 			configArrayBaseIndex = addBase(origin.configArrayBase)
 		}
-		patterns := configEntryIgnorePatterns(entry)
 		resolver.entries[index] = configTargetEntry{
 			baseIndex:            baseIndex,
 			configArrayBaseIndex: configArrayBaseIndex,
 		}
 		if isGlobalIgnoreEntry(entry) {
+			patterns := configEntryIgnorePatterns(entry)
 			resolver.entries[index].ignorePatternGroups = buildIgnorePatternCoordinateGroups(patterns)
 			resolver.globalEntryIndexes = append(resolver.globalEntryIndexes, index)
-		} else {
+		} else if mode != targetResolverGlobalIgnoresOnly {
+			if compiled != nil && hasFileSelectors(entry) {
+				slot := nextSelectorSlot
+				nextSelectorSlot++
+				compiled[slot] = compileEntrySelectors(entry)
+				resolver.entries[index].selectors = &compiled[slot]
+			}
+			patterns := configEntryIgnorePatterns(entry)
 			resolver.entries[index].fileIgnores = newFileIgnoreMatcher(patterns)
 		}
 	}
@@ -337,15 +415,24 @@ func (resolver *configTargetResolver) resolveTargetWithGitEntryBlock(discovered 
 		if prepared.configArrayBaseIndex >= 0 && !resolver.entryAppliesTo(prepared, matches, false) {
 			continue
 		}
-		if hasFileSelectors(entry) && !match.matcher.matchesConfigEntry(entry) {
-			continue
+		hasSelectors := hasFileSelectors(entry)
+		if hasSelectors {
+			var selectorMatched bool
+			if prepared.selectors != nil {
+				selectorMatched = prepared.selectors.matches(&match.matcher)
+			} else {
+				selectorMatched = match.matcher.matchesConfigEntry(entry)
+			}
+			if !selectorMatched {
+				continue
+			}
 		}
 		if prepared.fileIgnores.isIgnored(&match.matcher) {
 			continue
 		}
 
 		decision.matched = true
-		if hasFileSelectors(entry) {
+		if hasSelectors {
 			decision.selected = true
 		}
 		decision.key.add(index, tail)
