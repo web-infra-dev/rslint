@@ -53,7 +53,9 @@
       "typePredicateToStringEx",
       "createPromiseType",
       "reorderCandidates",
-      "isTypeSubtypeOf"
+      "isTypeSubtypeOf",
+      "getApplicableIndexSymbol",
+      "getApplicableIndexInfoForName"
     ]
   },
   "ExtraFields": {

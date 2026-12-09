@@ -222,7 +222,7 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 				(ast.IsTypeDeclaration(target) && target.Symbol() == nil) {
 				return Handle(s.typeID(c.GetErrorType())), nil
 			}
-			return Handle(s.typeID(jsDocHeritageType(c, native, target))), nil
+			return Handle(s.typeID(jsDocHeritageType(c, native, target, s.noUncheckedIndexedAccess()))), nil
 		case "fromTypeNode":
 			target := remapBoundNode(native)
 			if target.Parent == nil || target.Kind == ast.KindSourceFile || target.Kind == ast.KindEndOfFile {
@@ -261,7 +261,7 @@ func (s *Session) execute(ctx context.Context, c *checker.Checker, request Reque
 			if !isSafeSymbolLocation(remapBoundNode(native)) {
 				return Handle(0), nil
 			}
-			return Handle(s.symbolID(jsDocHeritageSymbol(c, native))), nil
+			return Handle(s.symbolID(jsDocHeritageSymbol(c, native, s.noUncheckedIndexedAccess()))), nil
 		case "signature":
 			target := remapBoundNode(native)
 			if !isFunctionLikeOrJSDocSignature(target) {

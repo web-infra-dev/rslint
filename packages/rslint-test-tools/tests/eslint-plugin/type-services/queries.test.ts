@@ -3956,3 +3956,391 @@ test('JSDoc @extends and @implements project tag.class as ExpressionWithTypeArgu
     }
   }
 });
+
+test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable receivers, and index signatures', async () => {
+  const dir = mkdtempSync(
+    resolve(root, 'packages/rslint-test-tools/.jsdoc-heritage-parity-'),
+  );
+  let host: Host | undefined;
+  let uncheckedHost: Host | undefined;
+  let client: TypeServiceClient | undefined;
+  let uncheckedClient: TypeServiceClient | undefined;
+  try {
+    host = harness.createHost();
+    const depFile = resolve(dir, 'dep.ts');
+    const mainFile = resolve(dir, 'main.js');
+    const tsFile = resolve(dir, 'main.ts');
+    const cfg = resolve(dir, 'tsconfig.json');
+    const uncheckedCfg = resolve(dir, 'tsconfig.unchecked.json');
+
+    writeFileSync(
+      depFile,
+      [
+        'export declare class Root {}',
+        'export const ImportedValueOnly = class {};',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      mainFile,
+      [
+        "import { Root, ImportedValueOnly } from './dep';",
+        '',
+        'class Alt {}',
+        'const ValueCtor = class {};',
+        'const ValNs = { ValueCtor: class {} };',
+        '',
+        '/** @implements {ValueCtor} */',
+        'class ImplValueOnly {}',
+        '',
+        '/** @implements {ImportedValueOnly} */',
+        'class ImplImportedValueOnly {}',
+        '',
+        '/** @implements {ImportedValueOnly} */',
+        'const ExprImplImportedValueOnly = class {};',
+        '',
+        '/** @implements {ImportedValueOnly} */',
+        '/** trailing doc */',
+        'class DetachedImplImportedValueOnly {}',
+        '',
+        '/** @extends {ImportedValueOnly} */',
+        'function NonClassExtendsImportedValueOnly() {}',
+        '',
+        '/** @extends {ValueCtor} */',
+        'class ExtendsValueOnly {}',
+        '',
+        '/** @extends {ValueCtor} */',
+        'const ExprExtendsValueOnly = class {};',
+        '',
+        '/** @extends {ValueCtor} */',
+        'function NonClassExtendsValueOnly() {}',
+        '',
+        '/** @extends {ValueCtor} */',
+        '/** trailing doc */',
+        'class DetachedExtendsValueOnly {}',
+        '',
+        '/** @implements {ValNs.ValueCtor} */',
+        'class ImplDottedValueOnly {}',
+        '',
+        'const assignedHost = {};',
+        '/** @extends {ValueCtor} */',
+        'assignedHost.Prop = class {};',
+        '',
+        'const defaultedHost = {};',
+        '/** @extends {ValueCtor} */',
+        'defaultedHost.Prop = defaultedHost.Prop || class {};',
+        '',
+        '/** @param {{ Base: typeof Root } | undefined} maybeReg */',
+        'function extendMaybe(maybeReg) {',
+        '  /** @extends {maybeReg.Base} */',
+        '  class MaybeBase {}',
+        '  void MaybeBase;',
+        '}',
+        '',
+        '/** @param {{ Base: typeof Root } | null} nullReg */',
+        'function extendNull(nullReg) {',
+        '  /** @extends {nullReg.Base} */',
+        '  class NullBase {}',
+        '  void NullBase;',
+        '}',
+        '',
+        '/** @param {{ [name: string]: typeof Root } | undefined} maybeIndex */',
+        'function extendMaybeIndex(maybeIndex) {',
+        '  /** @extends {maybeIndex.Widget} */',
+        '  class MaybeIndexBase {}',
+        '  void MaybeIndexBase;',
+        '}',
+        '',
+        '/** @param {{ [name: string]: typeof Root }} constructors */',
+        'function extendIndex(constructors) {',
+        '  /** @extends {constructors.Widget} */',
+        '  class Dynamic extends constructors.Widget {}',
+        '  /** @implements {constructors.Widget} */',
+        '  class DynamicImpl {}',
+        '  void [Dynamic, DynamicImpl];',
+        '}',
+        '',
+        '/** @param {{ [name: `C_${string}`]: typeof Root }} prefixed */',
+        'function extendTemplateIndex(prefixed) {',
+        '  /** @extends {prefixed.C_Widget} */',
+        '  class MatchingPrefix {}',
+        '  /** @extends {prefixed.Other} */',
+        '  class NonMatchingPrefix {}',
+        '  void [MatchingPrefix, NonMatchingPrefix];',
+        '}',
+        '',
+        '/** @param {{ [k: string]: { Widget: typeof Root } }} maps */',
+        'function extendNestedIndex(maps) {',
+        '  /** @extends {maps.A.Widget} */',
+        '  class NestedIndex {}',
+        '  void NestedIndex;',
+        '}',
+        '',
+        '/** @param {{ [K in string]: { Widget: typeof Root } }} mapped */',
+        'function extendMappedIndex(mapped) {',
+        '  /** @extends {mapped.A.Widget} */',
+        '  class MappedIndex {}',
+        '  void MappedIndex;',
+        '}',
+        '',
+        '/** @param {{ [k: string]: { Widget: typeof Root } } | { [k: string]: { Widget: typeof Alt } }} unionMaps */',
+        'function extendUnionIndex(unionMaps) {',
+        '  /** @extends {unionMaps.A.Widget} */',
+        '  class UnionIndex {}',
+        '  void UnionIndex;',
+        '}',
+        '',
+        '/** @param {{ [k: string]: { Widget: typeof Root } } & { [k: string]: { Extra: number } }} interMaps */',
+        'function extendIntersectionIndex(interMaps) {',
+        '  /** @extends {interMaps.A.Widget} */',
+        '  class IntersectionIndex {}',
+        '  void IntersectionIndex;',
+        '}',
+        '',
+        '/** @param {{ [name: string]: typeof Root } | { Widget: typeof Root }} mixed */',
+        'function extendMixedUnion(mixed) {',
+        '  /** @extends {mixed.Widget} */',
+        '  class MixedUnion {}',
+        '  void MixedUnion;',
+        '}',
+        '',
+        '/** @param {{ [name: string]: typeof Root } | { [name: string]: typeof Alt }} twoIndex */',
+        'function extendTwoIndexUnion(twoIndex) {',
+        '  /** @extends {twoIndex.Widget} */',
+        '  class TwoIndexUnion {}',
+        '  void TwoIndexUnion;',
+        '}',
+        '',
+        'void [',
+        '  ImplValueOnly, ImplImportedValueOnly, ExprImplImportedValueOnly,',
+        '  DetachedImplImportedValueOnly, NonClassExtendsImportedValueOnly,',
+        '  ExtendsValueOnly, ExprExtendsValueOnly, NonClassExtendsValueOnly,',
+        '  DetachedExtendsValueOnly, ImplDottedValueOnly, extendMaybe, extendNull,',
+        '  extendMaybeIndex, extendIndex, extendTemplateIndex, extendNestedIndex,',
+        '  extendMappedIndex, extendUnionIndex, extendIntersectionIndex,',
+        '  extendMixedUnion, extendTwoIndexUnion,',
+        '];',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      tsFile,
+      [
+        "import { ImportedValueOnly } from './dep';",
+        'const LocalValueOnly = class {};',
+        '/** @implements {ImportedValueOnly} */',
+        'export class TsImplImported {}',
+        '/** @implements {LocalValueOnly} */',
+        'export class TsImplLocal {}',
+        '',
+      ].join('\n'),
+    );
+    const baseOptions = {
+      allowJs: true,
+      checkJs: true,
+      strict: true,
+      target: 'esnext',
+      module: 'esnext',
+      moduleResolution: 'bundler',
+      noEmit: true,
+      types: [],
+    };
+    writeFileSync(
+      cfg,
+      JSON.stringify({
+        compilerOptions: baseOptions,
+        files: ['dep.ts', 'main.js', 'main.ts'],
+      }),
+    );
+    writeFileSync(
+      uncheckedCfg,
+      JSON.stringify({
+        compilerOptions: { ...baseOptions, noUncheckedIndexedAccess: true },
+        files: ['dep.ts', 'main.js', 'main.ts'],
+      }),
+    );
+
+    const describeSym = (sym: ts.Symbol | undefined, isRef: boolean) => {
+      if (!sym) return null;
+      let flags = sym.flags;
+      // tsgo creates synthetic __index symbols with SymbolFlags.Property
+      // (matching its own native PropertyAccessExpression), whereas TS 6 sets
+      // SymbolFlags.Signature. Remap only TS 6's Signature bit to Property so
+      // every actual __index symbol is still asserted to have Property.
+      if (isRef && sym.name === '__index') {
+        expect(flags & ts.SymbolFlags.Signature).toBe(ts.SymbolFlags.Signature);
+        flags = (flags & ~ts.SymbolFlags.Signature) | ts.SymbolFlags.Property;
+      }
+      return {
+        name: sym.name,
+        flags,
+        decls: (sym.declarations ?? []).map((d) => ts.SyntaxKind[d.kind]),
+      };
+    };
+
+    const describeExpr = (
+      expr: ts.Node,
+      checker: ts.TypeChecker,
+      isRef: boolean,
+    ): unknown => {
+      const base = {
+        kind: ts.SyntaxKind[expr.kind],
+        text: expr.getText(),
+        symbol: describeSym(checker.getSymbolAtLocation(expr), isRef),
+        type: checker.typeToString(checker.getTypeAtLocation(expr)),
+      };
+      if (ts.isPropertyAccessExpression(expr)) {
+        return {
+          ...base,
+          name: expr.name.text,
+          nameSymbol: describeSym(
+            checker.getSymbolAtLocation(expr.name),
+            isRef,
+          ),
+          nameType: checker.typeToString(checker.getTypeAtLocation(expr.name)),
+          expression: describeExpr(expr.expression, checker, isRef),
+        };
+      }
+      return base;
+    };
+
+    const collectAllTags = (
+      sf: ts.SourceFile,
+      checker: ts.TypeChecker,
+      isRef: boolean,
+    ) => {
+      const out: unknown[] = [];
+      const visit = (node: ts.Node) => {
+        const jsDocs = (node as unknown as { jsDoc?: readonly ts.JSDoc[] })
+          .jsDoc;
+        if (jsDocs) {
+          for (const doc of jsDocs) {
+            if (!doc.tags) continue;
+            for (const tag of doc.tags) {
+              if (ts.isJSDocAugmentsTag(tag) || ts.isJSDocImplementsTag(tag)) {
+                out.push({
+                  pos: tag.pos,
+                  tagKind: ts.SyntaxKind[tag.kind],
+                  classText: tag.class.getText(),
+                  classType: checker.typeToString(
+                    checker.getTypeAtLocation(tag.class),
+                  ),
+                  expression: describeExpr(
+                    tag.class.expression,
+                    checker,
+                    isRef,
+                  ),
+                });
+              }
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+      return out;
+    };
+
+    const assertParity = (
+      configPath: string,
+      activeClient: TypeServiceClient,
+    ) => {
+      const parsed = ts.getParsedCommandLineOfConfigFile(
+        configPath,
+        {},
+        { ...ts.sys, onUnRecoverableConfigFileDiagnostic() {} },
+      )!;
+      const reference = ts.createProgram(parsed.fileNames, parsed.options);
+      const actualProgram = activeClient.program as unknown as ts.Program;
+      for (const file of [mainFile, tsFile]) {
+        const actualSf = actualProgram.getSourceFile(file)!;
+        const refSf = reference.getSourceFile(file)!;
+        const actualTags = collectAllTags(
+          actualSf,
+          actualProgram.getTypeChecker(),
+          false,
+        );
+        const refTags = collectAllTags(refSf, reference.getTypeChecker(), true);
+        expect(actualTags.length).toBeGreaterThan(0);
+        expect(actualTags).toEqual(refTags);
+      }
+      return actualProgram;
+    };
+
+    const descriptor = host.request({ method: 'init', config: cfg });
+    client = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host!.request({ method: 'query', query }), 'base64'),
+      host.source,
+      { maxFactsBytes: 1 << 16 },
+    );
+    const actualProgram = assertParity(cfg, client);
+
+    // Also verify noUncheckedIndexedAccess: true preserves `| undefined` on
+    // intermediate index-signature types while still resolving child properties.
+    uncheckedHost = harness.createHost();
+    const uncheckedDescriptor = uncheckedHost.request({
+      method: 'init',
+      config: uncheckedCfg,
+    });
+    uncheckedClient = new TypeServiceClient(
+      enums,
+      uncheckedDescriptor,
+      (query) =>
+        Buffer.from(
+          uncheckedHost!.request({ method: 'query', query }),
+          'base64',
+        ),
+      uncheckedHost.source,
+      { maxFactsBytes: 1 << 16 },
+    );
+    assertParity(uncheckedCfg, uncheckedClient);
+
+    // Verify JSDoc `@extends {constructors.Widget}` returns the exact same
+    // __index symbol metadata as tsgo's native `extends constructors.Widget`.
+    const actualChecker = actualProgram.getTypeChecker();
+    const actualSf = actualProgram.getSourceFile(mainFile)!;
+    let dynamicClass: ts.ClassDeclaration | undefined;
+    const findDynamic = (node: ts.Node) => {
+      if (ts.isClassDeclaration(node) && node.name?.text === 'Dynamic') {
+        dynamicClass = node;
+        return;
+      }
+      ts.forEachChild(node, findDynamic);
+    };
+    findDynamic(actualSf);
+    expect(dynamicClass).toBeDefined();
+    const nativeExtendsExpr = dynamicClass!.heritageClauses![0]!.types[0]!
+      .expression as ts.PropertyAccessExpression;
+    const tagExtendsExpr = ts.getJSDocAugmentsTag(dynamicClass!)!.class
+      .expression as ts.PropertyAccessExpression;
+    for (const [tagNode, nativeNode] of [
+      [tagExtendsExpr, nativeExtendsExpr],
+      [tagExtendsExpr.name, nativeExtendsExpr.name],
+    ] as const) {
+      const nativeIdxSym = actualChecker.getSymbolAtLocation(nativeNode);
+      const tagIdxSym = actualChecker.getSymbolAtLocation(tagNode);
+      expect(nativeIdxSym?.name).toBe('__index');
+      expect(tagIdxSym?.name).toBe('__index');
+      expect(tagIdxSym?.flags).toBe(nativeIdxSym?.flags);
+      expect(tagIdxSym?.flags! & ts.SymbolFlags.Property).toBe(
+        ts.SymbolFlags.Property,
+      );
+      expect(
+        (tagIdxSym?.declarations ?? []).map((d) => ts.SyntaxKind[d.kind]),
+      ).toEqual(
+        (nativeIdxSym?.declarations ?? []).map((d) => ts.SyntaxKind[d.kind]),
+      );
+    }
+  } finally {
+    try {
+      uncheckedClient?.close();
+      client?.close();
+      await Promise.all([uncheckedHost?.close(), host?.close()]);
+    } finally {
+      await cleanupTempDir(dir);
+    }
+  }
+});

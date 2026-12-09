@@ -799,6 +799,14 @@ func (s *Session) source(f *ast.SourceFile) Source {
 	return source
 }
 
+func (s *Session) noUncheckedIndexedAccess() bool {
+	if s.program == nil {
+		return false
+	}
+	opts := s.program.Options()
+	return opts != nil && opts.NoUncheckedIndexedAccess == core.TSTrue
+}
+
 // Query returns one authoritative answer, with shallow facts for its direct handles.
 // Returned packet slices may alias immutable session cache entries and must be
 // treated as read-only by callers.
