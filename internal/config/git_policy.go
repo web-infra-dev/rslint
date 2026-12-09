@@ -571,6 +571,9 @@ func parseCollectedGitignorePatterns(collected []gitignore.Pattern, caseInsensit
 			continue
 		}
 		pattern.GitNodeGlobEnd = len(nodeGlob)
+		if caseInsensitive {
+			pattern = compileIgnorePattern(pattern)
+		}
 		patterns = append(patterns, pattern)
 	}
 	return patterns

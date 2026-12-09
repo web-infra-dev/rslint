@@ -1092,7 +1092,8 @@ func (path *fileMatchPath) matchesPositive(pattern string) bool {
 type compiledGlobKind uint8
 
 const (
-	compiledGlobFallback compiledGlobKind = iota
+	compiledGlobUnset compiledGlobKind = iota
+	compiledGlobFallback
 	compiledGlobAny
 	compiledGlobLiteral
 	compiledGlobSubtree
@@ -1100,6 +1101,8 @@ const (
 	compiledGlobAnyDepthSuffix
 	compiledGlobAnyDepthBasename
 	compiledGlobDirAnyDepthSuffix
+	compiledGlobAnyDepthSubtree
+	compiledGlobAnyDepthDirSuffix
 )
 
 // compiledGlob precompiles common normalized doublestar patterns into
@@ -1131,9 +1134,23 @@ func compileDoublestarGlob(normalizedPattern string) compiledGlob {
 		}
 	}
 	if strings.HasPrefix(normalizedPattern, "**/") {
-		base := normalizedPattern[3:]
-		if base != "" && !strings.ContainsRune(base, '/') && isExactDoublestarLiteral(base) {
-			return compiledGlob{kind: compiledGlobAnyDepthBasename, suffix: base}
+		rest := normalizedPattern[3:]
+		if rest != "" && !strings.ContainsRune(rest, '/') && isExactDoublestarLiteral(rest) {
+			return compiledGlob{kind: compiledGlobAnyDepthBasename, suffix: rest}
+		}
+		if strings.HasSuffix(rest, "/**") {
+			lit := rest[:len(rest)-3]
+			if lit != "" && !strings.HasPrefix(lit, "/") && !strings.HasSuffix(lit, "/") && isExactDoublestarLiteral(lit) {
+				return compiledGlob{kind: compiledGlobAnyDepthSubtree, prefix: lit}
+			}
+		}
+		if idx := strings.Index(rest, "/**/*"); idx > 0 {
+			lit := rest[:idx]
+			suffix := rest[idx+5:]
+			if !strings.HasPrefix(lit, "/") && !strings.HasSuffix(lit, "/") && !strings.ContainsRune(suffix, '/') &&
+				isExactDoublestarLiteral(lit) && isExactDoublestarLiteral(suffix) {
+				return compiledGlob{kind: compiledGlobAnyDepthDirSuffix, prefix: lit, suffix: suffix}
+			}
 		}
 	}
 	if strings.HasPrefix(normalizedPattern, "*") {
@@ -1180,6 +1197,40 @@ func (g compiledGlob) match(candidate string) bool {
 			return false
 		}
 		return strings.HasSuffix(candidate[len(g.prefix)+1:], g.suffix)
+	case compiledGlobAnyDepthSubtree:
+		for offset := 0; offset <= len(candidate)-len(g.prefix); {
+			idx := strings.Index(candidate[offset:], g.prefix)
+			if idx < 0 {
+				return false
+			}
+			pos := offset + idx
+			if pos == 0 || candidate[pos-1] == '/' {
+				end := pos + len(g.prefix)
+				if end == len(candidate) || candidate[end] == '/' {
+					return true
+				}
+			}
+			offset = pos + 1
+		}
+		return false
+	case compiledGlobAnyDepthDirSuffix:
+		minAfter := max(1, len(g.suffix))
+		if len(candidate) < len(g.prefix)+1+minAfter || !strings.HasSuffix(candidate, g.suffix) {
+			return false
+		}
+		searchEnd := len(candidate) - 1 - minAfter
+		for offset := 0; offset <= searchEnd-len(g.prefix); {
+			idx := strings.Index(candidate[offset:searchEnd], g.prefix)
+			if idx < 0 {
+				return false
+			}
+			pos := offset + idx
+			if (pos == 0 || candidate[pos-1] == '/') && candidate[pos+len(g.prefix)] == '/' {
+				return true
+			}
+			offset = pos + 1
+		}
+		return false
 	default:
 		return utils.MatchGlob(g.prefix, candidate)
 	}

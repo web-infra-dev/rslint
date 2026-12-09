@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"gotest.tools/v3/assert"
 )
 
@@ -570,4 +571,465 @@ func TestBuildNegReach_MetacharAndDoubleSlash(t *testing.T) {
 	for i := range want {
 		assert.Equal(t, got[i], want[i], "entry %d", i)
 	}
+}
+
+func TestIgnorePatternCompiledGlobParity(t *testing.T) {
+	patterns := []string{
+		"",
+		"*",
+		"**",
+		"**/*",
+		"*.js",
+		"**/*.js",
+		"**/*.test.ts",
+		"**/*_foo",
+		"**/foo",
+		"**/.git",
+		"**/a.js",
+		"dir",
+		"dir/",
+		"/dir",
+		"/dir/",
+		"/",
+		"//",
+		"a/b",
+		"a//b",
+		`a\b`,
+		"dir/*",
+		"dir/**",
+		"dir/**/*",
+		"dir/**/*.js",
+		"dir/**/*_foo",
+		"a/b/**",
+		"a/b/**/*",
+		"a/b/**/*.test.ts",
+		"/dir/**",
+		"/dir/**/*",
+		"/dir/**/*.js",
+		"a//b/**",
+		"a//b/**/*",
+		"**/dist/**",
+		"**/dist/**/*",
+		"**/dist/**/*.ts",
+		"**/a/b/**",
+		"**/a/b/**/*",
+		"**/a/b/**/*.ts",
+		"**/a/a/**",
+		"**/a/a/**/*",
+		"**/aa/**",
+		"**/aa/**/*",
+		"**//dist/**",
+		"**/dist//**",
+		"**//dist/**/*",
+		"**/dist///**/*",
+		"/**",
+		"/**/*",
+		"/**/foo",
+		"**/**",
+		"dir/**/**",
+		"dir/[ab]*",
+		"dir/{a,b}",
+		"dir/?.js",
+		`dir/\*.js`,
+		".env",
+		".git/**",
+		".vscode/**/*",
+		"src/\ufffd.ts",
+		"src/\xff.ts",
+		"**/*\ufffd",
+		"**/*\xff",
+		"DIR/**",
+		"**/FOO",
+		"DIR/**/*.JS",
+		"İ/**",
+		"**/İ",
+		"İ/**/*",
+	}
+	candidates := []string{
+		"",
+		"/",
+		"//",
+		"a",
+		"a.js",
+		"A.JS",
+		".js",
+		"/.js",
+		"foo",
+		"FOO",
+		"foo/",
+		"/foo",
+		"/foo/",
+		"a/foo",
+		"a/FOO",
+		"a/foo/",
+		"a//foo",
+		"dir",
+		"DIR",
+		"dir/",
+		"dir//",
+		"/dir",
+		"/dir/",
+		"/dir/a",
+		"/dir/a.js",
+		"/dir/a/",
+		"dir/a",
+		"dir/a/",
+		"dir/a.js",
+		"DIR/A.JS",
+		"dir/.js",
+		"dir//.js",
+		"dir/foo",
+		"dir/test_foo",
+		"dir/sub",
+		"dir/sub/",
+		"dir/sub/a",
+		"dir/sub/a.js",
+		"dir/sub/test_foo",
+		"a/b",
+		"a/b/",
+		"a/b/c",
+		"a/b/c.js",
+		"a/b/c.test.ts",
+		"a/b/sub/",
+		"a//b",
+		"a//b/",
+		"a//b/c.js",
+		"dist",
+		"dist/",
+		"/dist",
+		"/dist/",
+		"/dist/a",
+		"/dist/a.ts",
+		"a/dist",
+		"a/dist/",
+		"a/dist/a.ts",
+		"a/dist/.ts",
+		"a/dist/sub/",
+		"a/dist/sub/a.ts",
+		"a/dist/dist/",
+		"prefix_dist/dist/a.js",
+		"prefix_dist/dist/a.ts",
+		"dist_old/prefix_dist/dist",
+		"dist_old/prefix_dist/dist/",
+		"dist_old/prefix_dist/dist/a.ts",
+		"x/a/b",
+		"x/a/b/",
+		"x/a/b/c.ts",
+		"xa/a/a",
+		"xa/a/a/",
+		"xa/a/a/b.ts",
+		"aaa/aa",
+		"aaa/aa/",
+		"aaa/aa/x",
+		`a\b`,
+		`dir\a.js`,
+		`dir/a\b.js`,
+		"./dir/a.js",
+		".env",
+		"dir/.env",
+		".git",
+		".git/",
+		".git/config",
+		"a/.git",
+		"a/.git/",
+		"\xff",
+		"dir/\xff",
+		"dir/\xff.js",
+		"src/\xff.ts",
+		"\ufffd",
+		"dir/\ufffd.js",
+		"src/\ufffd.ts",
+		"İ",
+		"İ/a.js",
+		"i\u0307/a.js",
+	}
+
+	if (IgnorePattern{Glob: "dist/**"}).compiled.kind != compiledGlobUnset {
+		t.Fatal("direct IgnorePattern struct literal must have compiledGlobUnset zero value")
+	}
+	if compileDoublestarGlob("**/dist/**").kind != compiledGlobAnyDepthSubtree {
+		t.Fatalf("expected compiledGlobAnyDepthSubtree for **/dist/**, got %d", compileDoublestarGlob("**/dist/**").kind)
+	}
+	if compileDoublestarGlob("**/dist/**/*").kind != compiledGlobAnyDepthDirSuffix {
+		t.Fatalf("expected compiledGlobAnyDepthDirSuffix for **/dist/**/*, got %d", compileDoublestarGlob("**/dist/**/*").kind)
+	}
+	if compileDoublestarGlob("**/dist/**/*.ts").kind != compiledGlobAnyDepthDirSuffix {
+		t.Fatalf("expected compiledGlobAnyDepthDirSuffix for **/dist/**/*.ts, got %d", compileDoublestarGlob("**/dist/**/*.ts").kind)
+	}
+
+	foldedGit := parseCollectedGitignorePatterns([]gitignore.Pattern{
+		{Glob: "**/.DS_Store/**/*", NodeGlob: "**/.DS_Store"},
+		{Glob: "**/Dist/**/*", NodeGlob: "**/Dist", DirectoryOnly: true},
+	}, true)
+	for _, gp := range foldedGit {
+		if gp.compiled.kind == compiledGlobUnset || gp.compiledFor != gp.Glob {
+			t.Fatalf("folded gitignore pattern %q was not recompiled after case fold: kind=%d compiledFor=%q", gp.Glob, gp.compiled.kind, gp.compiledFor)
+		}
+		if gp.compiled.kind != compiledGlobAnyDepthDirSuffix {
+			t.Fatalf("folded gitignore pattern %q expected compiledGlobAnyDepthDirSuffix, got %d", gp.Glob, gp.compiled.kind)
+		}
+	}
+
+	for _, pat := range patterns {
+		cg := compileDoublestarGlob(pat)
+		parsed := ParseIgnorePattern(pat)
+		compiledCS := compileIgnorePattern(IgnorePattern{Glob: pat})
+		compiledCI := compileIgnorePattern(IgnorePattern{Glob: pat, CaseInsensitive: true})
+		literalCS := IgnorePattern{Glob: pat}
+		literalCI := IgnorePattern{Glob: pat, CaseInsensitive: true}
+
+		mutatedToCI := ParseIgnorePattern(pat)
+		mutatedToCI.CaseInsensitive = true
+
+		mutatedToCS := compileIgnorePattern(IgnorePattern{Glob: pat, CaseInsensitive: true})
+		mutatedToCS.CaseInsensitive = false
+
+		mutatedGlob := ParseIgnorePattern("other/initial/**")
+		mutatedGlob.Glob = pat
+
+		for _, cand := range candidates {
+			wantCS := utils.MatchGlob(pat, cand)
+			if got := cg.match(cand); got != wantCS {
+				t.Fatalf("compileDoublestarGlob(%q) [kind=%d].match(%q) = %v, want %v", pat, cg.kind, cand, got, wantCS)
+			}
+			if got := ignorePatternMatches(compiledCS, cand); got != wantCS {
+				t.Fatalf("compiledCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+			}
+			if got := ignorePatternMatches(literalCS, cand); got != wantCS {
+				t.Fatalf("literalCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+			}
+			if got := ignorePatternMatches(mutatedToCS, cand); got != wantCS {
+				t.Fatalf("mutatedToCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+			}
+			if got := ignorePatternMatches(mutatedGlob, cand); got != wantCS {
+				t.Fatalf("mutatedGlob(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+			}
+
+			wantParsed := utils.MatchGlob(parsed.Glob, cand)
+			if got := ignorePatternMatches(parsed, cand); got != wantParsed {
+				t.Fatalf("ParseIgnorePattern(%q) [Glob=%q].matches(%q) = %v, want %v", pat, parsed.Glob, cand, got, wantParsed)
+			}
+
+			wantCI := utils.MatchGlob(strings.ToLower(pat), strings.ToLower(cand))
+			if got := ignorePatternMatches(compiledCI, cand); got != wantCI {
+				t.Fatalf("compiledCI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
+			}
+			if got := ignorePatternMatches(literalCI, cand); got != wantCI {
+				t.Fatalf("literalCI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
+			}
+
+			wantMutatedCI := utils.MatchGlob(strings.ToLower(mutatedToCI.Glob), strings.ToLower(cand))
+			if got := ignorePatternMatches(mutatedToCI, cand); got != wantMutatedCI {
+				t.Fatalf("mutatedToCI(%q, %q) = %v, want %v", pat, cand, got, wantMutatedCI)
+			}
+		}
+	}
+}
+
+func FuzzIgnorePatternCompiledGlobParity(f *testing.F) {
+	seeds := [][2]string{
+		{"", ""},
+		{"**", ""},
+		{"**", "/"},
+		{"**/*", ""},
+		{"**/*", "/"},
+		{"**/*", "dir/"},
+		{"**/*.js", ".js"},
+		{"**/*.js", "dir/"},
+		{"**/foo", "foo"},
+		{"**/foo", "foo/"},
+		{"**/foo", "/foo"},
+		{"*", ""},
+		{"*", "/"},
+		{"*.js", ".js"},
+		{"dir/**", "dir"},
+		{"dir/**", "dir/"},
+		{"dir/**/*", "dir"},
+		{"dir/**/*", "dir/"},
+		{"dir/**/*", "dir/sub/"},
+		{"dir/**/*.js", "dir/.js"},
+		{"/dir/**", "/dir"},
+		{"/dir/**/*", "/dir/a"},
+		{"src/\ufffd.ts", "src/\xff.ts"},
+		{`a\b`, `a\b`},
+		{"SRC/GENERATED/**", "src/generated/file.ts"},
+		{"İ/**/*", "i\u0307/file.ts"},
+		{"**/dist/**", "prefix_dist/dist/a.js"},
+		{"**/dist/**/*", "dist_old/prefix_dist/dist"},
+		{"**/dist/**/*", "a/dist/sub/"},
+		{"**/a/a/**", "xa/a/a"},
+	}
+	for _, s := range seeds {
+		f.Add(s[0], s[1])
+	}
+	f.Fuzz(func(t *testing.T, a, b string) {
+		if len(a) > 128 || len(b) > 128 {
+			t.Skip()
+		}
+		shapes := []string{
+			a,
+			"**/*" + a,
+			"**/" + a,
+			"*" + a,
+			a + "/**",
+			a + "/**/*",
+			a + "/**/*" + b,
+			"**/" + a + "/**",
+			"**/" + a + "/**/*",
+			"**/" + a + "/**/*" + b,
+			normalizePattern(a),
+		}
+		candidates := []string{
+			b,
+			"",
+			"/",
+			a,
+			a + "/",
+			"/" + a,
+			a + "/" + b,
+			a + "//" + b,
+			"x" + a + "/" + a + "/" + b,
+			a + "_old/x" + a + "/" + a,
+		}
+		for _, pat := range shapes {
+			parsed := ParseIgnorePattern(pat)
+			compiledCS := compileIgnorePattern(IgnorePattern{Glob: pat})
+			compiledCI := compileIgnorePattern(IgnorePattern{Glob: pat, CaseInsensitive: true})
+			literalCS := IgnorePattern{Glob: pat}
+			literalCI := IgnorePattern{Glob: pat, CaseInsensitive: true}
+			mutatedCI := parsed
+			mutatedCI.CaseInsensitive = true
+
+			for _, cand := range candidates {
+				wantCS := utils.MatchGlob(pat, cand)
+				if got := ignorePatternMatches(compiledCS, cand); got != wantCS {
+					t.Fatalf("compiledCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+				}
+				if got := ignorePatternMatches(literalCS, cand); got != wantCS {
+					t.Fatalf("literalCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+				}
+
+				wantParsed := utils.MatchGlob(parsed.Glob, cand)
+				if got := ignorePatternMatches(parsed, cand); got != wantParsed {
+					t.Fatalf("parsed(%q -> %q, %q) = %v, want %v", pat, parsed.Glob, cand, got, wantParsed)
+				}
+
+				wantCI := utils.MatchGlob(strings.ToLower(pat), strings.ToLower(cand))
+				if got := ignorePatternMatches(compiledCI, cand); got != wantCI {
+					t.Fatalf("compiledCI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
+				}
+				if got := ignorePatternMatches(literalCI, cand); got != wantCI {
+					t.Fatalf("literalCI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
+				}
+
+				wantMutatedCI := utils.MatchGlob(strings.ToLower(mutatedCI.Glob), strings.ToLower(cand))
+				if got := ignorePatternMatches(mutatedCI, cand); got != wantMutatedCI {
+					t.Fatalf("mutatedCI(%q -> %q, %q) = %v, want %v", pat, mutatedCI.Glob, cand, got, wantMutatedCI)
+				}
+			}
+		}
+	})
+}
+
+func TestParseIgnorePatternZeroExtraAllocs(t *testing.T) {
+	allocs := testing.AllocsPerRun(100, func() {
+		p := ParseIgnorePattern("packages/legacy/**/*")
+		if !ignorePatternMatches(p, "packages/legacy/src/index.ts") {
+			t.Fatal("expected match")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ParseIgnorePattern + ignorePatternMatches allocated %.1f allocs/op, want 0", allocs)
+	}
+}
+
+func BenchmarkIgnorePatternMatches(b *testing.B) {
+	patterns := ParseIgnorePatterns([]string{
+		"**/node_modules/**",
+		"**/dist/**",
+		"coverage/**",
+		"packages/legacy/**/*",
+		"**/*.generated.ts",
+		"**/*.snap",
+		"*.log",
+		"**/__snapshots__",
+		"scripts/internal/build.mjs",
+		"packages/*/.turbo/**",
+	})
+	paths := []string{
+		"packages/core/src/components/Button/Button.tsx",
+		"packages/core/src/components/Button/Button.test.tsx",
+		"packages/cli/src/commands/lint.ts",
+		"packages/utils/src/path/normalize.ts",
+	}
+
+	b.Run("case_sensitive", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			path := paths[i&3]
+			for j := range patterns {
+				ignorePatternMatches(patterns[j], path)
+			}
+		}
+	})
+
+	ciPatterns := append([]IgnorePattern(nil), patterns...)
+	for i := range ciPatterns {
+		ciPatterns[i].CaseInsensitive = true
+		ciPatterns[i] = compileIgnorePattern(ciPatterns[i])
+	}
+	b.Run("case_insensitive", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			path := paths[i&3]
+			for j := range ciPatterns {
+				ignorePatternMatches(ciPatterns[j], path)
+			}
+		}
+	})
+}
+
+func BenchmarkDirectoryPruningBlockedAboveFloor(b *testing.B) {
+	dirs := []string{
+		"packages/workbench/src/contrib/chat/browser/actions",
+		"packages/editor/src/browser/widget/diffEditor/components",
+		"packages/platform/src/instantiation/common/extensions",
+		"packages/base/src/common/observableInternal/reactions",
+	}
+	b.Run("compiled_shapes", func(b *testing.B) {
+		patterns := ParseIgnorePatterns([]string{
+			"node_modules/**",
+			"dist/**",
+			"build/**",
+			"coverage/**",
+			"out/**",
+			".next/**",
+			".turbo/**",
+			"**/__fixtures__",
+			"packages/deprecated/**",
+			"**/*.generated.ts",
+		})
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			isDirAbsolutelyBlockedAboveFloor(dirs[i&3], patterns, 1)
+		}
+	})
+	b.Run("any_depth_subtrees", func(b *testing.B) {
+		patterns := ParseIgnorePatterns([]string{
+			"**/node_modules/**",
+			"**/dist/**",
+			"build/**",
+			"coverage/**",
+			"out/**",
+			".next/**",
+			".turbo/**",
+			"**/__fixtures__/**",
+			"packages/deprecated/**",
+			"vendor/**",
+		})
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			isDirAbsolutelyBlockedAboveFloor(dirs[i&3], patterns, 1)
+		}
+	})
 }
