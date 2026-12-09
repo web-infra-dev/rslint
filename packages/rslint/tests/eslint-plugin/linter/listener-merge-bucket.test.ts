@@ -31,6 +31,10 @@ import {
   mergeListeners,
   visit,
 } from '../../../src/eslint-plugin/linter/listener-merge.js';
+import {
+  VISITOR_KEYS,
+  getVisitorKeys,
+} from '../../../src/languages/js/visitor-keys.js';
 import type { ESTreeNode } from '../../../src/languages/js/types.js';
 
 const require = createRequire(import.meta.url);
@@ -766,5 +770,516 @@ describe('visit — no-ESQuery fast path', () => {
     visit(program, merged);
     expect(seen).toContain('Program');
     expect(seen).toContain('direct-expr-stmt');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// ESQUERY_OPTIONS on TypeScript / JSX ASTs + alwaysMatches / usesAncestry
+// ─────────────────────────────────────────────────────────────────────
+
+function linkParents(root: ESTreeNode): ESTreeNode {
+  const walk = (node: ESTreeNode, parent?: ESTreeNode): void => {
+    node.parent = parent;
+    const keys = VISITOR_KEYS[node.type] ?? getVisitorKeys(node);
+    for (const k of keys) {
+      const v = node[k];
+      if (Array.isArray(v)) {
+        for (const item of v) {
+          if (item && typeof item === 'object' && (item as ESTreeNode).type) {
+            walk(item as ESTreeNode, node);
+          }
+        }
+      } else if (v && typeof v === 'object' && (v as ESTreeNode).type) {
+        walk(v as ESTreeNode, node);
+      }
+    }
+  };
+  walk(root);
+  return root;
+}
+
+describe('ESQUERY_OPTIONS, alwaysMatches, and usesAncestry classification', () => {
+  test(':has(...) and sibling selectors on parent-linked TypeScript/JSX ASTs never leak along .parent', () => {
+    // `Component` contains a `TSTypeAnnotation` and `JSXElement` with `.parent`
+    // back-pointers, while a sibling statement later in `Program.body` contains
+    // `Identifier[name="outside"]`. Without `ESQUERY_OPTIONS`, esquery's
+    // estraverse fallback (`Object.keys`) walks `TSTypeAnnotation.parent` back
+    // up to `Program` and either infinite-recurses or falsely matches `outside`.
+    const ast = linkParents({
+      type: 'Program',
+      sourceType: 'module',
+      body: [
+        {
+          type: 'FunctionDeclaration',
+          id: { type: 'Identifier', name: 'Component' },
+          params: [
+            {
+              type: 'Identifier',
+              name: 'props',
+              typeAnnotation: {
+                type: 'TSTypeAnnotation',
+                typeAnnotation: {
+                  type: 'TSTypeReference',
+                  typeName: { type: 'Identifier', name: 'Props' },
+                },
+              },
+            },
+          ],
+          body: {
+            type: 'BlockStatement',
+            body: [
+              {
+                type: 'ReturnStatement',
+                argument: {
+                  type: 'JSXElement',
+                  openingElement: {
+                    type: 'JSXOpeningElement',
+                    name: { type: 'JSXIdentifier', name: 'Badge' },
+                    attributes: [],
+                    selfClosing: true,
+                  },
+                  closingElement: null,
+                  children: [],
+                },
+              },
+            ],
+          },
+        },
+        {
+          type: 'ExpressionStatement',
+          expression: { type: 'Identifier', name: 'outside' },
+        },
+      ],
+    } as unknown as ESTreeNode);
+
+    const hits: Record<string, number> = {};
+    const count = (key: string) => () => {
+      hits[key] = (hits[key] ?? 0) + 1;
+    };
+    const merged = mergeListeners([
+      {
+        ruleName: 'ts-jsx-esquery',
+        listeners: {
+          'FunctionDeclaration:has(Identifier[name="Props"])':
+            count('hasProps'),
+          'FunctionDeclaration:has(Identifier[name="outside"])':
+            count('hasOutside'),
+          'FunctionDeclaration:has(JSXIdentifier[name="Badge"])':
+            count('hasBadge'),
+          'JSXElement:has(Identifier)': count('jsxHasId'),
+        },
+      },
+    ]);
+
+    expect(visit(ast, merged).cancelled).toBe(false);
+    expect(hits).toEqual({
+      hasProps: 1,
+      hasBadge: 1,
+    });
+  });
+
+  test('classifies alwaysMatches vs non-ancestry vs ancestry-using selectors accurately', () => {
+    const ast = linkParents({
+      type: 'Program',
+      sourceType: 'module',
+      body: [
+        {
+          type: 'FunctionDeclaration',
+          id: { type: 'Identifier', name: 'fn' },
+          async: true,
+          params: [],
+          body: {
+            type: 'BlockStatement',
+            body: [
+              {
+                type: 'ExpressionStatement',
+                expression: {
+                  type: 'CallExpression',
+                  optional: false,
+                  callee: { type: 'Identifier', name: 'run' },
+                  arguments: [
+                    {
+                      type: 'MetaProperty',
+                      meta: { type: 'Identifier', name: 'new' },
+                      property: { type: 'Identifier', name: 'target' },
+                    },
+                  ],
+                },
+              },
+              {
+                type: 'ReturnStatement',
+                argument: null,
+              },
+            ],
+          },
+        },
+      ],
+    } as unknown as ESTreeNode);
+
+    const alwaysMatchSelectors = [
+      'Identifier',
+      '*',
+      ':function',
+      ':matches(Identifier, CallExpression, :function)',
+    ];
+    const nonAncestrySelectors = [
+      ':statement',
+      ':declaration',
+      'CallExpression[callee.name="run"]',
+      'Identifier:not([name="run"])',
+      'FunctionDeclaration:has(MetaProperty)',
+    ];
+    const ancestrySelectors = [
+      ':expression',
+      ':pattern',
+      'CallExpression > .callee',
+      'FunctionDeclaration CallExpression',
+      'Program > FunctionDeclaration',
+      'ExpressionStatement + ReturnStatement',
+      'ExpressionStatement ~ ReturnStatement',
+    ];
+
+    const hits: Record<string, number> = {};
+    const all = [
+      ...alwaysMatchSelectors,
+      ...nonAncestrySelectors,
+      ...ancestrySelectors,
+    ];
+    const merged = mergeListeners([
+      {
+        ruleName: 'classification',
+        listeners: Object.fromEntries(
+          all.map((s) => [
+            s,
+            () => {
+              hits[s] = (hits[s] ?? 0) + 1;
+            },
+          ]),
+        ),
+      },
+    ]);
+
+    const byRaw = new Map(merged.esqueryList.enter.map((e) => [e.raw, e]));
+    for (const s of alwaysMatchSelectors) {
+      expect(byRaw.get(s)?.alwaysMatches).toBe(true);
+      expect(byRaw.get(s)?.usesAncestry).toBe(false);
+    }
+    for (const s of nonAncestrySelectors) {
+      expect(byRaw.get(s)?.alwaysMatches).toBe(false);
+      expect(byRaw.get(s)?.usesAncestry).toBe(false);
+    }
+    for (const s of ancestrySelectors) {
+      expect(byRaw.get(s)?.alwaysMatches).toBe(false);
+      expect(byRaw.get(s)?.usesAncestry).toBe(true);
+    }
+
+    // Non-ancestry merge (`alwaysMatches` + attribute / `:not` / `:has` / `:statement`)
+    // runs cleanly with `needsAncestry === false` (`EMPTY_ANCESTRY`).
+    const nonAncestryHits: Record<string, number> = {};
+    const nonAncestryMerged = mergeListeners([
+      {
+        ruleName: 'no-ancestry',
+        listeners: Object.fromEntries(
+          [...alwaysMatchSelectors, ...nonAncestrySelectors].map((s) => [
+            s,
+            () => {
+              nonAncestryHits[s] = (nonAncestryHits[s] ?? 0) + 1;
+            },
+          ]),
+        ),
+      },
+    ]);
+    expect(visit(ast, nonAncestryMerged).visitedNodes).toBe(11);
+    expect(nonAncestryHits).toEqual({
+      Identifier: 4,
+      '*': 11,
+      ':function': 1,
+      ':matches(Identifier, CallExpression, :function)': 6,
+      ':statement': 4,
+      ':declaration': 1,
+      'CallExpression[callee.name="run"]': 1,
+      'Identifier:not([name="run"])': 3,
+      'FunctionDeclaration:has(MetaProperty)': 1,
+    });
+
+    visit(ast, merged);
+    expect(hits).toEqual({
+      Identifier: 4, // fn, run, new, target
+      '*': 11,
+      ':function': 1,
+      ':matches(Identifier, CallExpression, :function)': 6,
+      ':statement': 4, // FunctionDeclaration, BlockStatement, ExpressionStatement, ReturnStatement
+      ':declaration': 1,
+      'CallExpression[callee.name="run"]': 1,
+      'Identifier:not([name="run"])': 3,
+      'FunctionDeclaration:has(MetaProperty)': 1,
+      // `new` and `target` under `MetaProperty` are excluded by `:expression` / `:pattern`.
+      ':expression': 4, // CallExpression, run, MetaProperty, fn
+      ':pattern': 4,
+      'CallExpression > .callee': 1,
+      'FunctionDeclaration CallExpression': 1,
+      'Program > FunctionDeclaration': 1,
+      'ExpressionStatement + ReturnStatement': 1,
+      'ExpressionStatement ~ ReturnStatement': 1,
+    });
+  });
+
+  test('standalone :expression and :pattern exclude import.meta Identifiers without other ancestry selectors', () => {
+    const importMetaAst = linkParents({
+      type: 'Program',
+      sourceType: 'module',
+      body: [
+        {
+          type: 'ExpressionStatement',
+          expression: {
+            type: 'MetaProperty',
+            meta: { type: 'Identifier', name: 'import' },
+            property: { type: 'Identifier', name: 'meta' },
+          },
+        },
+      ],
+    } as unknown as ESTreeNode);
+
+    // Register ONLY `:expression` (and separately `:Pattern` case-insensitively)
+    // so `needsAncestry` depends solely on `selectorUsesAncestry` for `class`.
+    const exprMatchedTypes: string[] = [];
+    const exprMerged = mergeListeners([
+      {
+        ruleName: 'only-expression',
+        listeners: {
+          ':expression': (n) => exprMatchedTypes.push(n.type),
+        },
+      },
+    ]);
+    visit(importMetaAst, exprMerged);
+    expect(exprMatchedTypes).toEqual(['MetaProperty']);
+
+    const patternMatchedTypes: string[] = [];
+    const patternMerged = mergeListeners([
+      {
+        ruleName: 'only-pattern-upper',
+        listeners: {
+          ':Pattern': (n) => patternMatchedTypes.push(n.type),
+        },
+      },
+    ]);
+    visit(importMetaAst, patternMerged);
+    expect(patternMatchedTypes).toEqual(['MetaProperty']);
+  });
+
+  test('zero-copy :has(...) supports nested :has, leading combinators, :exit, RegExp, :expression on import.meta, and cache eviction', () => {
+    const ast = linkParents({
+      type: 'Program',
+      sourceType: 'module',
+      body: [
+        {
+          type: 'FunctionDeclaration',
+          id: { type: 'Identifier', name: 'useCounter' },
+          params: [],
+          body: {
+            type: 'BlockStatement',
+            body: [
+              {
+                type: 'VariableDeclaration',
+                kind: 'const',
+                declarations: [
+                  {
+                    type: 'VariableDeclarator',
+                    id: {
+                      type: 'ArrayPattern',
+                      elements: [
+                        { type: 'Identifier', name: 'count' },
+                        { type: 'Identifier', name: 'setCount' },
+                      ],
+                    },
+                    init: {
+                      type: 'CallExpression',
+                      callee: { type: 'Identifier', name: 'useState' },
+                      arguments: [{ type: 'Literal', value: 0 }],
+                      optional: false,
+                    },
+                  },
+                ],
+              },
+              {
+                type: 'ExpressionStatement',
+                expression: {
+                  type: 'MetaProperty',
+                  meta: { type: 'Identifier', name: 'import' },
+                  property: { type: 'Identifier', name: 'meta' },
+                },
+              },
+              {
+                type: 'ReturnStatement',
+                argument: { type: 'Identifier', name: 'count' },
+              },
+            ],
+          },
+        },
+      ],
+    } as unknown as ESTreeNode);
+
+    const hits: Record<string, number> = {};
+    const record = (k: string) => () => {
+      hits[k] = (hits[k] ?? 0) + 1;
+    };
+    const errors: string[] = [];
+
+    const hookSelector =
+      'VariableDeclarator[init.type="CallExpression"]:has(ArrayPattern[elements.length=2][elements.0.type="Identifier"][elements.1.type="Identifier"])';
+
+    const merged = mergeListeners([
+      {
+        ruleName: 'has-suite',
+        listeners: {
+          [hookSelector]: record('hook'),
+          [`${hookSelector}:exit`]: record('hookExit'),
+          // Nested :has inside :has
+          'FunctionDeclaration:has(BlockStatement:has(ReturnStatement > Identifier[name=/^count$/]))':
+            record('nestedHas'),
+          // Leading child combinator inside :has (`exactNode` relies on empty root subAncestry)
+          'VariableDeclarator:has(> ArrayPattern)': record('leadingChildHas'),
+          'VariableDeclarator:has(> ArrayPattern:has(> Identifier[name="setCount"]))':
+            record('nestedLeadingChildHas'),
+          // Sibling combinator inside :has
+          'BlockStatement:has(ExpressionStatement + ReturnStatement)':
+            record('adjacentInHas'),
+          // Built-in :expression inside :has must still exclude MetaProperty.meta / .property
+          'MetaProperty:has(Identifier:expression)': record(
+            'metaHasIdExpression',
+          ),
+          // Built-in :statement co-occurring with :has in the same selector
+          ':statement:has(MetaProperty)': record('statementHasMeta'),
+          // Unknown class co-occurring with :has (including Object.prototype keys like
+          // `:constructor`) still reports `Unknown class name: ...`
+          'ReturnStatement:has(Identifier):bad-has-class': record('badClass'),
+          ':has(Identifier):constructor': record('badConstructorClass'),
+        },
+      },
+    ]);
+
+    // Specificity of outer selector ignores identifiers inside `:has(...)`, matching ESLint v10.
+    const hookEntry = merged.esqueryByType.enter
+      .get('VariableDeclarator')
+      ?.find((e) => e.raw === hookSelector);
+    expect(hookEntry?.identifierCount).toBe(1);
+    expect(hookEntry?.attributeCount).toBe(1);
+
+    // Count `Object.assign` calls during visit to verify zero VISITOR_KEYS table copies.
+    const origAssign = Object.assign;
+    let visitorKeysAssignCopies = 0;
+    Object.assign = ((...args: Parameters<typeof Object.assign>) => {
+      if ((args as unknown[]).includes(VISITOR_KEYS)) visitorKeysAssignCopies++;
+      return origAssign(...args);
+    }) as typeof Object.assign;
+    try {
+      visit(ast, merged, {
+        onListenerError: ({ err }) => {
+          errors.push(err instanceof Error ? err.message : String(err));
+        },
+      });
+    } finally {
+      Object.assign = origAssign;
+    }
+
+    expect(visitorKeysAssignCopies).toBe(0);
+    expect(errors.sort()).toEqual([
+      'Unknown class name: bad-has-class',
+      'Unknown class name: constructor',
+    ]);
+    expect(hits).toEqual({
+      hook: 1,
+      hookExit: 1,
+      nestedHas: 1,
+      leadingChildHas: 1,
+      nestedLeadingChildHas: 1,
+      adjacentInHas: 1,
+      // FunctionDeclaration, BlockStatement, and ExpressionStatement contain MetaProperty
+      statementHasMeta: 3,
+    });
+
+    // Even if >2048 later selectors evict `hookSelector` from `selectorCompilationCache`,
+    // an already-merged listener table retains its own `:has()` clauses cleanly.
+    for (let i = 0; i < 2055; i++) {
+      compiledSelectorFor(`Identifier[name="__rslint_has_evict_${i}"]`);
+    }
+    visit(ast, merged);
+    expect(hits.hook).toBe(2);
+    expect(hits.hookExit).toBe(2);
+  });
+
+  test('deeply freezes extracted :has(...) sub-selectors and RegExp values against cross-file mutation', () => {
+    const raw = 'Program:has(Identifier[name=/^foo$/])';
+    const nestedRaw =
+      'Program:has(BlockStatement:has(Identifier[name=/^foo$/]))';
+
+    const first = mergeListeners([
+      {
+        ruleName: 'first-file',
+        listeners: {
+          [raw]: () => {},
+          [nestedRaw]: () => {},
+        },
+      },
+    ]);
+
+    const assertDeepFrozen = (value: unknown): void => {
+      if (value == null || typeof value !== 'object') return;
+      expect(Object.isFrozen(value)).toBe(true);
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        assertDeepFrozen(child);
+      }
+    };
+
+    const entries = first.esqueryByType.enter.get('Program') ?? [];
+    expect(entries).toHaveLength(2);
+    for (const entry of entries) {
+      assertDeepFrozen(entry.selector);
+      assertDeepFrozen(entry.hasClauses);
+    }
+
+    // Attempting to overwrite the cached RegExp inside `:has(...)` throws TypeError
+    // and cannot corrupt subsequent merges on later files.
+    const directEntry = entries.find((e) => e.raw === raw)!;
+    const compound = directEntry.hasClauses[0].selectors[0] as {
+      selectors: Array<{ value?: { value?: RegExp } }>;
+    };
+    const attrValue = compound.selectors[1].value!;
+    expect(attrValue.value).toBeInstanceOf(RegExp);
+    expect(Object.isFrozen(attrValue.value)).toBe(true);
+    expect(() => {
+      attrValue.value = /^bar$/;
+    }).toThrow(TypeError);
+
+    const fooProgram = {
+      type: 'Program',
+      sourceType: 'module',
+      body: [
+        {
+          type: 'BlockStatement',
+          body: [
+            {
+              type: 'ExpressionStatement',
+              expression: { type: 'Identifier', name: 'foo' },
+            },
+          ],
+        },
+      ],
+    } as unknown as ESTreeNode;
+
+    let directMatches = 0;
+    let nestedMatches = 0;
+    const second = mergeListeners([
+      {
+        ruleName: 'second-file',
+        listeners: {
+          [raw]: () => directMatches++,
+          [nestedRaw]: () => nestedMatches++,
+        },
+      },
+    ]);
+    visit(fooProgram, second);
+    expect(directMatches).toBe(1);
+    expect(nestedMatches).toBe(1);
   });
 });

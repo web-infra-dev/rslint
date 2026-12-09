@@ -360,6 +360,47 @@ export interface SourceCodeBuildInput {
  */
 export const LINE_TERMINATOR_RE = /\r\n|[\r\n\u2028\u2029]/g;
 
+const MONOTONIC_CHILD_ARRAY_MIN_LEN = 16;
+const monotonicChildArrays = new WeakMap<readonly unknown[], boolean>();
+
+/**
+ * Verify once per AST child array whether all elements are valid AST nodes
+ * with non-overlapping monotonic ranges (`prev.range[1] <= cur.range[0]`),
+ * enabling O(log M) binary search in `getNodeByRangeIndex`.
+ */
+function isMonotonicNodeArray(arr: readonly unknown[]): boolean {
+  const cached = monotonicChildArrays.get(arr);
+  if (cached !== undefined) return cached;
+  let prevEnd = -Infinity;
+  let monotonic = true;
+  for (let i = 0; i < arr.length; i++) {
+    const el = arr[i] as ESTreeNode | null | undefined;
+    if (
+      !el ||
+      typeof el !== 'object' ||
+      typeof el.type !== 'string' ||
+      el.type.length === 0 ||
+      !Array.isArray(el.range)
+    ) {
+      monotonic = false;
+      break;
+    }
+    const start = el.range[0];
+    const end = el.range[1];
+    if (
+      typeof start !== 'number' ||
+      typeof end !== 'number' ||
+      !(prevEnd <= start && start <= end)
+    ) {
+      monotonic = false;
+      break;
+    }
+    prevEnd = end;
+  }
+  monotonicChildArrays.set(arr, monotonic);
+  return monotonic;
+}
+
 /**
  * Build ESLint-shape `Comment[]` from the Go-projected compact comment list.
  *
@@ -459,6 +500,11 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   // them. Caching the original error and re-throwing on every access
   // ensures each downstream consumer records its own `ruleErrors` entry.
   let _scopeError: Error | null = null;
+  let _scopeCache: WeakMap<ESTreeNode, unknown> | null = null;
+  let _globalRefCache: WeakMap<
+    object,
+    { refs: unknown; count: number; set: WeakSet<ESTreeNode> }
+  > | null = null;
   let _parsedInlineDirectives: Array<{
     readonly commentIndex: number;
     readonly parsed: ParsedInlineDirective;
@@ -541,7 +587,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     return _lso;
   };
 
-  const ensureTokens = (): { tokens: Token[]; comments: Comment[] } => {
+  const ensureTokens = (): Token[] => {
     if (_tokens == null) {
       // Lazily rebuild Token[] from the Go-projected columnar token stream;
       // value is sliced from the original `text`, loc is line/column from `getLso()`. A
@@ -573,7 +619,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
         _mergedIndices = null;
       }
     }
-    return { tokens: _tokens, comments: ensureComments() };
+    return _tokens;
   };
 
   /**
@@ -649,6 +695,12 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       ? tokenStart(entry)
       : ensureComments()[-entry - 1].range[0];
   };
+  const streamEnd = (index: number, include: boolean): number => {
+    if (!include) return tokenEnd(index);
+    if (_mergedStream) return _mergedStream[index].range[1];
+    const entry = mergedIndices()[index];
+    return entry >= 0 ? tokenEnd(entry) : ensureComments()[-entry - 1].range[1];
+  };
   const streamAt = (index: number, include: boolean): Token => {
     if (!include) return tokenAt(index);
     if (_mergedStream) return _mergedStream[index];
@@ -658,14 +710,28 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       : (ensureComments()[-entry - 1] as unknown as Token);
   };
   const tokenIndexAtOrAfter = (offset: number, include = false): number => {
+    const count = streamCount(include);
     let lo = 0,
-      hi = streamCount(include);
+      hi = count;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       if (streamStart(mid, include) < offset) lo = mid + 1;
       else hi = mid;
     }
-    return lo < streamCount(include) ? lo : -1;
+    return lo < count ? lo : -1;
+  };
+  const tokenIndexEndingAtOrBefore = (
+    offset: number,
+    include = false,
+  ): number => {
+    let lo = 0,
+      hi = streamCount(include);
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (streamEnd(mid, include) <= offset) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo - 1;
   };
 
   /**
@@ -678,9 +744,10 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
    * avoiding the merge cost on the hot path.
    */
   const fullStreamFor = (include: boolean): readonly Token[] => {
-    if (!include) return ensureTokens().tokens;
+    const tokens = ensureTokens();
+    if (!include) return tokens;
     if (_mergedStream != null) return _mergedStream;
-    const { tokens, comments } = ensureTokens();
+    const comments = ensureComments();
     if (_mergedStream != null) return _mergedStream;
     if (comments.length === 0) {
       _mergedStream = tokens;
@@ -709,23 +776,42 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       return streamCount(false);
     },
     at: (index: number): Token => streamAt(index, false),
+    startAt: (index: number): number => streamStart(index, false),
+    endAt: (index: number): number => streamEnd(index, false),
     indexAtOrAfter: (offset: number): number => tokenIndexAtOrAfter(offset),
+    indexEndingAtOrBefore: (offset: number): number =>
+      tokenIndexEndingAtOrBefore(offset),
+    slice: (start: number, endExclusive: number): Token[] => {
+      if (_tokens) return _tokens.slice(start, endExclusive);
+      const len = endExclusive - start;
+      if (!(len > 0)) return [];
+      const out = new Array<Token>(len);
+      for (let i = 0; i < len; i++) {
+        out[i] = tokenAt(start + i);
+      }
+      return out;
+    },
   };
   const commentStream = {
     get length(): number {
       return streamCount(true);
     },
     at: (index: number): Token => streamAt(index, true),
+    startAt: (index: number): number => streamStart(index, true),
+    endAt: (index: number): number => streamEnd(index, true),
     indexAtOrAfter: (offset: number): number =>
       tokenIndexAtOrAfter(offset, true),
+    indexEndingAtOrBefore: (offset: number): number =>
+      tokenIndexEndingAtOrBefore(offset, true),
   };
-  const streamFor = (include: boolean): typeof codeStream => {
+  const streamFor = (include: boolean): typeof commentStream => {
+    if (!include) return codeStream;
     ensureComments();
-    if (include && _mergedStream == null) {
+    if (_mergedStream == null) {
       if (_tokens != null) fullStreamFor(true);
       else mergedIndices();
     }
-    return include ? commentStream : codeStream;
+    return commentStream;
   };
 
   // Scope — lazy
@@ -869,52 +955,92 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       return node.loc;
     },
     getAncestors(node: ESTreeNode): ESTreeNode[] {
-      const out: ESTreeNode[] = [];
-      let p = node.parent;
-      while (p) {
-        out.unshift(p);
-        p = p.parent;
+      if (node == null) {
+        throw new TypeError('Missing required argument: node.');
       }
-      return out;
+      const out: ESTreeNode[] = [];
+      for (let p = node.parent; p; p = p.parent) {
+        out.push(p);
+      }
+      return out.reverse();
     },
     getNodeByRangeIndex(index: number): ESTreeNode | null {
-      let best: ESTreeNode | null = null;
-      const stack: ESTreeNode[] = [ast];
-      while (stack.length > 0) {
-        const cur = stack.pop()!;
-        if (cur.range[0] <= index && index < cur.range[1]) {
-          best = cur;
-          // Mirror the main visitor's child enumeration (see
-          // `listener-merge.ts:520`): consult `visitorKeys[type]` so the
-          // recursion set matches ESLint / espree / typescript-eslint
-          // exactly. A prior `Object.keys + parent/loc/range blacklist`
-          // recursed into non-AST properties and allocated a fresh keys
-          // array per node. Uses the TS-aware key table so TS bodies
-          // (TSEnumDeclaration members, TSInterfaceDeclaration body,
-          // etc.) get visited — without this, `getNodeByRangeIndex`
-          // on an offset inside a TS construct stopped at the wrapper
-          // node instead of descending to the actual child.
-          // Fall back to `getVisitorKeys` for types not in the static
-          // table, matching the listener traversal. The static table covers the common
-          // case path; the helper handles parser-specific node types
-          // that may not be enumerated upfront (nonstandard nodes,
-          // future TS additions). Pre-fix the bare `?? []` made the
-          // walk stop at unknown nodes, mismatching the main visitor.
-          const keys = RUNNER_VISITOR_KEYS[cur.type] ?? getVisitorKeys(cur);
-          for (let i = 0; i < keys.length; i++) {
-            const v = cur[keys[i]];
-            if (Array.isArray(v)) {
-              for (const c of v as unknown[]) {
-                if (c && typeof c === 'object' && (c as ESTreeNode).type)
-                  stack.push(c as ESTreeNode);
-              }
-            } else if (v && typeof v === 'object' && (v as ESTreeNode).type) {
-              stack.push(v as ESTreeNode);
-            }
-          }
-        }
+      if (!(ast.range[0] <= index && index < ast.range[1])) {
+        return null;
       }
-      return best;
+      let cur: ESTreeNode = ast;
+      while (true) {
+        // Mirror the main visitor's child enumeration: consult
+        // `RUNNER_VISITOR_KEYS[cur.type]` first (O(1)) and fall back to
+        // `getVisitorKeys(cur)` for synthetic / nonstandard node types.
+        // Descend into the FIRST containing child in forward visitor order:
+        // ESLint's `Traverser.traverse` skips non-containing subtrees and
+        // calls `this.break()` in `leave(node)` when `node === result`,
+        // stopping immediately upon leaving the first deepest containing
+        // descendant without visiting later overlapping siblings (such as
+        // `Property.value` after `Property.key` in shorthand destructuring).
+        const keys = RUNNER_VISITOR_KEYS[cur.type] ?? getVisitorKeys(cur);
+        let next: ESTreeNode | null = null;
+        for (let i = 0; i < keys.length; i++) {
+          const v = cur[keys[i]];
+          if (!v || typeof v !== 'object') continue;
+          if (Array.isArray(v)) {
+            const len = v.length;
+            if (len === 0) continue;
+            if (
+              len >= MONOTONIC_CHILD_ARRAY_MIN_LEN &&
+              isMonotonicNodeArray(v)
+            ) {
+              if (
+                index < (v[0] as ESTreeNode).range[0] ||
+                index >= (v[len - 1] as ESTreeNode).range[1]
+              ) {
+                continue;
+              }
+              let lo = 0;
+              let hi = len - 1;
+              while (lo <= hi) {
+                const mid = (lo + hi) >>> 1;
+                const candidate = v[mid] as ESTreeNode;
+                const r = candidate.range;
+                if (index < r[0]) {
+                  hi = mid - 1;
+                } else if (index >= r[1]) {
+                  lo = mid + 1;
+                } else {
+                  next = candidate;
+                  break;
+                }
+              }
+            } else {
+              for (let j = 0; j < len; j++) {
+                const c = v[j] as ESTreeNode | null | undefined;
+                if (
+                  c &&
+                  typeof c === 'object' &&
+                  typeof c.type === 'string' &&
+                  c.type.length > 0 &&
+                  c.range[0] <= index &&
+                  index < c.range[1]
+                ) {
+                  next = c;
+                  break;
+                }
+              }
+            }
+          } else if (
+            typeof (v as ESTreeNode).type === 'string' &&
+            (v as ESTreeNode).type.length > 0 &&
+            (v as ESTreeNode).range[0] <= index &&
+            index < (v as ESTreeNode).range[1]
+          ) {
+            next = v as ESTreeNode;
+          }
+          if (next !== null) break;
+        }
+        if (next === null) return cur;
+        cur = next;
+      }
     },
 
     // ── tokens ──
@@ -938,8 +1064,8 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
         i >= 0;
         i--
       ) {
+        if (stream.endAt(i) > targetStart) continue;
         const t = stream.at(i);
-        if (t.range[1] > targetStart) continue;
         if (filter && !filter(t)) continue;
         if (skipped < skip) {
           skipped++;
@@ -972,14 +1098,15 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     getFirstToken(node, opts) {
       const { skip, filter, includeComments } = normalizeSkipOpts(opts);
       const stream = streamFor(includeComments);
+      const nodeEnd = node.range[1];
       // Binary search to the first token starting inside the node's
       // range; from there every token has `range[0] >= node.range[0]`.
       const start = stream.indexAtOrAfter(node.range[0]);
       if (start < 0) return null;
       let skipped = 0;
       for (let i = start; i < stream.length; i++) {
+        if (stream.endAt(i) > nodeEnd) break;
         const t = stream.at(i);
-        if (t.range[1] > node.range[1]) break;
         if (filter && !filter(t)) continue;
         if (skipped < skip) {
           skipped++;
@@ -992,19 +1119,21 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     getLastToken(node, opts) {
       const { skip, filter, includeComments } = normalizeSkipOpts(opts);
       const stream = streamFor(includeComments);
+      const nodeStart = node.range[0];
+      const nodeEnd = node.range[1];
       // Binary-search the first token starting at/after the node's end;
       // the backward scan starts just before it. Only a token that
       // straddles `node.range[1]` can still trip the range guard below.
-      const idxAfter = stream.indexAtOrAfter(node.range[1]);
+      const idxAfter = stream.indexAtOrAfter(nodeEnd);
       let skipped = 0;
       for (
         let i = idxAfter < 0 ? stream.length - 1 : idxAfter - 1;
         i >= 0;
         i--
       ) {
+        if (stream.endAt(i) > nodeEnd) continue;
+        if (stream.startAt(i) < nodeStart) break;
         const t = stream.at(i);
-        if (t.range[1] > node.range[1]) continue;
-        if (t.range[0] < node.range[0]) break;
         if (filter && !filter(t)) continue;
         if (skipped < skip) {
           skipped++;
@@ -1017,38 +1146,36 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     getTokens(node, opts, afterCount) {
       // ESLint v10's `sourceCode.getTokens(node, { includeComments })`
       // honors `includeComments` to splice comment tokens into the
-      // returned stream. The previous implementation used `filterFn`
-      // (which only extracts `.filter`) and walked the code-only
-      // token array, silently dropping the option — `@stylistic` /
-      // `eslint-plugin-unicorn` rules that pass `includeComments:
-      // true` would miss comment tokens. `normalizeFilterOpts` +
-      // `streamFor(includeComments)` matches the contract.
+      // returned stream.
       const { filter, includeComments, padding } = normalizeFilterOpts(opts);
       // Numeric form `getTokens(node, beforeCount, afterCount)`: ESLint
       // routes this through a `PaddedTokenCursor` over the CODE tokens —
       // `beforeCount` tokens before the node range + `afterCount` after,
-      // clamped to the token array. `padding` here is `beforeCount`; the
-      // 3rd positional arg is `afterCount` (default 0, same as ESLint's
-      // `afterCount | 0`). No filter / comments on this overload.
-      if (padding != null) {
+      // clamped to the token array. Slice directly from the sparse code
+      // token stream without materializing the entire file's tokens/comments.
+      if (
+        padding != null ||
+        (opts === undefined && typeof afterCount === 'number')
+      ) {
         return paddedTokenSlice(
-          ensureTokens().tokens,
+          codeStream,
           node.range[0],
           node.range[1],
-          padding,
-          Math.max(0, Math.trunc(afterCount ?? 0)),
+          padding ?? 0,
+          (afterCount ?? 0) | 0,
         );
       }
       const stream = streamFor(includeComments);
       const out: Token[] = [];
+      const nodeEnd = node.range[1];
       // Binary search to the node's start; stop once tokens begin at/after
       // the node's end (no non-empty token starting there can be contained).
       const start = stream.indexAtOrAfter(node.range[0]);
       if (start < 0) return out;
       for (let i = start; i < stream.length; i++) {
-        const t = stream.at(i);
-        if (t.range[0] >= node.range[1]) break;
-        if (t.range[1] <= node.range[1]) {
+        if (stream.startAt(i) >= nodeEnd) break;
+        if (stream.endAt(i) <= nodeEnd) {
+          const t = stream.at(i);
           if (!filter || filter(t)) out.push(t);
         }
       }
@@ -1062,7 +1189,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       // each side. (before === after === padding.)
       if (padding != null) {
         return paddedTokenSlice(
-          ensureTokens().tokens,
+          codeStream,
           left.range[1],
           right.range[0],
           padding,
@@ -1071,12 +1198,13 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       }
       const stream = streamFor(includeComments);
       const out: Token[] = [];
+      const rightStart = right.range[0];
       const start = stream.indexAtOrAfter(left.range[1]);
       if (start < 0) return out;
       for (let i = start; i < stream.length; i++) {
-        const t = stream.at(i);
-        if (t.range[0] >= right.range[0]) break;
-        if (t.range[1] <= right.range[0]) {
+        if (stream.startAt(i) >= rightStart) break;
+        if (stream.endAt(i) <= rightStart) {
+          const t = stream.at(i);
           if (!filter || filter(t)) out.push(t);
         }
       }
@@ -1084,166 +1212,175 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     },
     // ESLint v10 between-pair singular/plural getters. Implementations
     // delegate to the existing stream + normalize helpers used by
-    // getFirstToken / getFirstTokens so skip / filter / includeComments
-    // semantics match exactly (ESLint's token-store uses the same
-    // option shapes — empirically pinned).
+    // getFirstToken / getFirstTokens / getLastToken / getLastTokens so
+    // skip / count / filter / includeComments semantics match exactly.
     getFirstTokenBetween(left, right, opts) {
       const { skip, filter, includeComments } = normalizeSkipOpts(opts);
+      const leftEnd = left.range[1];
+      const rightStart = right.range[0];
+      if (leftEnd > rightStart) return null;
       const stream = streamFor(includeComments);
-      const start = stream.indexAtOrAfter(left.range[1]);
+      const start = stream.indexAtOrAfter(leftEnd);
       if (start < 0) return null;
-      let matched = 0;
+      let skipped = 0;
       for (let i = start; i < stream.length; i++) {
+        if (stream.endAt(i) > rightStart) break;
         const t = stream.at(i);
-        if (t.range[1] > right.range[0]) break;
         if (filter && !filter(t)) continue;
-        if (matched++ < skip) continue;
+        if (skipped < skip) {
+          skipped++;
+          continue;
+        }
         return t;
       }
       return null;
     },
     getFirstTokensBetween(left, right, opts) {
       const { count, filter, includeComments } = normalizeCountOpts(opts);
-      const stream = streamFor(includeComments);
       const out: Token[] = [];
-      const start = stream.indexAtOrAfter(left.range[1]);
+      const leftEnd = left.range[1];
+      const rightStart = right.range[0];
+      if (count <= 0 || leftEnd > rightStart) return out;
+      const stream = streamFor(includeComments);
+      const start = stream.indexAtOrAfter(leftEnd);
       if (start < 0) return out;
       for (let i = start; i < stream.length; i++) {
+        if (stream.endAt(i) > rightStart) break;
         const t = stream.at(i);
-        if (t.range[1] > right.range[0]) break;
         if (filter && !filter(t)) continue;
-        // Check cap BEFORE push so count:0 returns [] (not [t]). count
-        // is Infinity when caller omits the cap, so omitted-opts paths
-        // never short-circuit here.
-        if (out.length >= count) break;
         out.push(t);
+        if (out.length >= count) break;
       }
       return out;
     },
     getLastTokenBetween(left, right, opts) {
       const { skip, filter, includeComments } = normalizeSkipOpts(opts);
+      const leftEnd = left.range[1];
+      const rightStart = right.range[0];
+      if (leftEnd > rightStart) return null;
       const stream = streamFor(includeComments);
-      // Collect all candidates first, then walk from the end.
-      const matches: Token[] = [];
-      const start = stream.indexAtOrAfter(left.range[1]);
-      if (start < 0) return null;
-      for (let i = start; i < stream.length; i++) {
+      const idxAfter = stream.indexAtOrAfter(rightStart);
+      let skipped = 0;
+      for (
+        let i = idxAfter < 0 ? stream.length - 1 : idxAfter - 1;
+        i >= 0;
+        i--
+      ) {
+        if (stream.endAt(i) > rightStart) continue;
+        if (stream.startAt(i) < leftEnd) break;
         const t = stream.at(i);
-        if (t.range[1] > right.range[0]) break;
         if (filter && !filter(t)) continue;
-        matches.push(t);
+        if (skipped < skip) {
+          skipped++;
+          continue;
+        }
+        return t;
       }
-      const idx = matches.length - 1 - skip;
-      return idx >= 0 ? matches[idx] : null;
+      return null;
     },
     getLastTokensBetween(left, right, opts) {
       const { count, filter, includeComments } = normalizeCountOpts(opts);
+      const out: Token[] = [];
+      const leftEnd = left.range[1];
+      const rightStart = right.range[0];
+      if (count <= 0 || leftEnd > rightStart) return out;
       const stream = streamFor(includeComments);
-      const matches: Token[] = [];
-      const start = stream.indexAtOrAfter(left.range[1]);
-      if (start < 0) return matches;
-      for (let i = start; i < stream.length; i++) {
+      const idxAfter = stream.indexAtOrAfter(rightStart);
+      for (
+        let i = idxAfter < 0 ? stream.length - 1 : idxAfter - 1;
+        i >= 0;
+        i--
+      ) {
+        if (stream.endAt(i) > rightStart) continue;
+        if (stream.startAt(i) < leftEnd) break;
         const t = stream.at(i);
-        if (t.range[1] > right.range[0]) break;
         if (filter && !filter(t)) continue;
-        matches.push(t);
+        out.push(t);
+        if (out.length >= count) break;
       }
-      if (count >= matches.length) return matches;
-      return matches.slice(matches.length - count);
+      return out.reverse();
     },
     getFirstTokens(node, opts) {
       const { count, filter, includeComments } = normalizeCountOpts(opts);
-      const stream = streamFor(includeComments);
       const out: Token[] = [];
+      if (count <= 0) return out;
+      const stream = streamFor(includeComments);
+      const nodeEnd = node.range[1];
       const start = stream.indexAtOrAfter(node.range[0]);
       if (start < 0) return out;
       for (let i = start; i < stream.length; i++) {
+        if (stream.endAt(i) > nodeEnd) break;
         const t = stream.at(i);
-        if (t.range[1] > node.range[1]) break;
         if (filter && !filter(t)) continue;
-        // Check cap BEFORE push so count:0 returns [] (not [t]). count
-        // is Infinity when caller omits the cap, so omitted-opts paths
-        // never short-circuit here.
-        if (out.length >= count) break;
         out.push(t);
+        if (out.length >= count) break;
       }
       return out;
     },
     getLastTokens(node, opts) {
       const { count, filter, includeComments } = normalizeCountOpts(opts);
-      const stream = streamFor(includeComments);
       const out: Token[] = [];
-      const idxAfter = stream.indexAtOrAfter(node.range[1]);
+      if (count <= 0) return out;
+      const stream = streamFor(includeComments);
+      const nodeStart = node.range[0];
+      const nodeEnd = node.range[1];
+      const idxAfter = stream.indexAtOrAfter(nodeEnd);
       for (
         let i = idxAfter < 0 ? stream.length - 1 : idxAfter - 1;
         i >= 0;
         i--
       ) {
+        if (stream.endAt(i) > nodeEnd) continue;
+        if (stream.startAt(i) < nodeStart) break;
         const t = stream.at(i);
-        if (t.range[1] > node.range[1]) continue;
-        if (t.range[0] < node.range[0]) break;
         if (filter && !filter(t)) continue;
-        // Building the result back-to-front so we can short-circuit on
-        // the count cap; reverse once at the end. Check BEFORE push so
-        // count:0 returns []; Infinity (omitted opts) never trips.
-        if (out.length >= count) break;
         out.push(t);
+        if (out.length >= count) break;
       }
       return out.reverse();
     },
     getTokensBefore(node, opts) {
       const { count, filter, includeComments } = normalizeCountOpts(opts);
-      const stream = streamFor(includeComments);
       const out: Token[] = [];
-      const idxAfter = stream.indexAtOrAfter(node.range[0]);
+      if (count <= 0) return out;
+      const stream = streamFor(includeComments);
+      const targetStart = node.range[0];
+      const idxAfter = stream.indexAtOrAfter(targetStart);
       for (
         let i = idxAfter < 0 ? stream.length - 1 : idxAfter - 1;
         i >= 0;
         i--
       ) {
+        if (stream.endAt(i) > targetStart) continue;
         const t = stream.at(i);
-        if (t.range[1] > node.range[0]) continue;
         if (filter && !filter(t)) continue;
-        // Check cap BEFORE push so count:0 returns [] (not [t]). count
-        // is Infinity when caller omits the cap, so omitted-opts paths
-        // never short-circuit here.
-        if (out.length >= count) break;
         out.push(t);
+        if (out.length >= count) break;
       }
       return out.reverse();
     },
     getTokensAfter(node, opts) {
       const { count, filter, includeComments } = normalizeCountOpts(opts);
-      const stream = streamFor(includeComments);
       const out: Token[] = [];
+      if (count <= 0) return out;
+      const stream = streamFor(includeComments);
       const start = stream.indexAtOrAfter(node.range[1]);
       if (start < 0) return out;
       for (let i = start; i < stream.length; i++) {
         const t = stream.at(i);
         if (filter && !filter(t)) continue;
-        // Check cap BEFORE push so count:0 returns [] (not [t]). count
-        // is Infinity when caller omits the cap, so omitted-opts paths
-        // never short-circuit here.
-        if (out.length >= count) break;
         out.push(t);
+        if (out.length >= count) break;
       }
       return out;
     },
     getTokenByRangeStart(start, opts) {
       // ESLint v10 honors `{ includeComments: true }` so callers can
-      // find a comment that begins at a specific offset (e.g. a
-      // JSDoc-bridging rule pinning a comment to a node's range
-      // start). Pre-fix the runner ignored the opts entirely and only
-      // searched the code-token stream, returning null for any
-      // comment-starting offset.
+      // find a comment that begins at a specific offset.
       const stream = streamFor(opts?.includeComments === true);
-      // Stream is sorted by range[0]; binary search to the candidate
-      // index, then verify exact match (range[0] could equal `start - 1`
-      // if `start` lands in a gap).
       const idx = stream.indexAtOrAfter(start);
-      if (idx < 0) return null;
-      const t = stream.at(idx);
-      return t.range[0] === start ? t : null;
+      if (idx < 0 || stream.startAt(idx) !== start) return null;
+      return stream.at(idx);
     },
 
     // ── comments ──
@@ -1399,15 +1536,19 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
     // ── scope ──
     getScope(node?: ESTreeNode) {
       // ESLint v10 throws on no-arg `sourceCode.getScope()` — see
-      // `lib/languages/js/source-code/source-code.js`. Pre-fix the
-      // runner silently returned globalScope, which would mask plugin
-      // bugs (the rule meant to pass a node and got the wrong scope
-      // back with no signal). Loudly surfacing the misuse keeps
-      // plugin authors honest and matches the v10 contract.
+      // `lib/languages/js/source-code/source-code.js`.
       if (node == null) {
         throw new TypeError('Missing required argument: node.');
       }
-      return getScopeForNode(getScopeManager(), node);
+      if (_scopeCache !== null) {
+        const cached = _scopeCache.get(node);
+        if (cached !== undefined) return cached;
+      }
+      const scope = getScopeForNode(getScopeManager(), node);
+      if (scope !== null) {
+        (_scopeCache ??= new WeakMap()).set(node, scope);
+      }
+      return scope;
     },
     getDeclaredVariables(node: ESTreeNode) {
       return getDeclaredVariablesFromScopeManager(getScopeManager(), node);
@@ -1421,18 +1562,6 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       // that resolves to a variable in the program's global scope
       // whose name has no in-source definition (i.e. a "leaked-in"
       // global from `languageOptions.globals` or the host).
-      //
-      // Critical for community rules. Confirmed callers in widely
-      // installed plugins (sampled from the test-tools node_modules):
-      //   - eslint-plugin-unicorn:
-      //       no-typeof-undefined, no-useless-error-capture-stack-trace,
-      //       prefer-module, prefer-prototype-methods, error-message
-      //   - eslint (core): no-setter-return, no-implied-eval,
-      //       prefer-regex-literals, no-promise-executor-return
-      // Without this method a rule calling
-      // `sourceCode.isGlobalReference(node)` crashes with
-      // `TypeError: ... is not a function`. The method previously
-      // wasn't on the SourceCode surface at all.
       if (node == null) {
         throw new TypeError('sourceCode.isGlobalReference: node is required');
       }
@@ -1451,16 +1580,40 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       if (typeof name !== 'string') return false;
       const variable = globalScope.set.get(name);
       // ESLint: a variable with any in-source definition is NOT a
-      // "global reference" — it's a locally-shadowing binding. Only
-      // names that resolve in the global scope with zero defs (i.e.
-      // injected via `languageOptions.globals` or host environment)
-      // count.
-      if (!variable || variable.defs.length > 0) return false;
-      // ESLint walks `variable.references` to confirm `node` is among
-      // them. Skipping this check would yield true for every
-      // Identifier matching a global name, even when the Identifier
-      // is, e.g., a property key in `{ foo: 1 }` (those aren't refs).
-      return variable.references.some((r) => r.identifier === node);
+      // "global reference" — it's a locally-shadowing binding.
+      if (
+        !variable ||
+        variable.defs.length > 0 ||
+        variable.references.length === 0
+      ) {
+        return false;
+      }
+      const refs = variable.references;
+      let cached = _globalRefCache?.get(variable);
+      if (
+        cached === undefined ||
+        cached.refs !== refs ||
+        refs.length < cached.count
+      ) {
+        const set = new WeakSet<ESTreeNode>();
+        for (let i = 0; i < refs.length; i++) {
+          const id = refs[i].identifier;
+          if (id && typeof id === 'object') {
+            set.add(id as ESTreeNode);
+          }
+        }
+        cached = { refs, count: refs.length, set };
+        (_globalRefCache ??= new WeakMap()).set(variable, cached);
+      } else if (refs.length > cached.count) {
+        for (let i = cached.count; i < refs.length; i++) {
+          const id = refs[i].identifier;
+          if (id && typeof id === 'object') {
+            cached.set.add(id as ESTreeNode);
+          }
+        }
+        cached.count = refs.length;
+      }
+      return cached.set.has(node);
     },
 
     // ── inline config ──

@@ -38,13 +38,20 @@ export function normalizeSkipOpts(opts: TokenSkipOpts | undefined): {
 } {
   if (opts == null) return { skip: 0, filter: null, includeComments: false };
   if (typeof opts === 'number') {
-    return { skip: Math.max(0, opts), filter: null, includeComments: false };
+    return {
+      skip: Math.max(0, Math.trunc(opts) || 0),
+      filter: null,
+      includeComments: false,
+    };
   }
   if (typeof opts === 'function') {
     return { skip: 0, filter: opts, includeComments: false };
   }
   return {
-    skip: typeof opts.skip === 'number' ? Math.max(0, opts.skip) : 0,
+    skip:
+      typeof opts.skip === 'number'
+        ? Math.max(0, Math.trunc(opts.skip) || 0)
+        : 0,
     filter: typeof opts.filter === 'function' ? opts.filter : null,
     includeComments: opts.includeComments === true,
   };
@@ -77,13 +84,20 @@ export function normalizeCountOpts(opts: TokenCountOpts | undefined): {
     return { count: Infinity, filter: null, includeComments: false };
   }
   if (typeof opts === 'number') {
-    return { count: Math.max(0, opts), filter: null, includeComments: false };
+    return {
+      count: Math.max(0, Math.trunc(opts) || 0),
+      filter: null,
+      includeComments: false,
+    };
   }
   if (typeof opts === 'function') {
     return { count: Infinity, filter: opts, includeComments: false };
   }
   return {
-    count: typeof opts.count === 'number' ? Math.max(0, opts.count) : Infinity,
+    count:
+      typeof opts.count === 'number'
+        ? Math.max(0, Math.trunc(opts.count) || 0)
+        : Infinity,
     filter: typeof opts.filter === 'function' ? opts.filter : null,
     includeComments: opts.includeComments === true,
   };
@@ -111,11 +125,14 @@ export function normalizeCountOpts(opts: TokenCountOpts | undefined): {
  * ForwardTokenCursor`, which iterates the TOKENS array only — so the
  * numeric form never interleaves comments (`includeComments` stays
  * false) and never carries a `filter`. `beforeCount | 0` in ESLint
- * coerces the count to a 32-bit int and clamps negatives via the
- * cursor's `Math.max(0, …)`; we reproduce that with `Math.trunc` +
- * `Math.max(0, …)`. Pre-fix this helper had no numeric branch (unlike
- * `normalizeSkipOpts` / `normalizeCountOpts`), so a numeric padding arg
- * was silently dropped and the padded call returned the unpadded slice.
+ * coerces the count to a 32-bit signed int (turning `NaN`, `-0`, and
+ * `±Infinity` into `0`, truncating floats, and preserving negative
+ * offsets so `PaddedTokenCursor`'s `Math.max(0, index - beforeCount)` /
+ * `Math.min(tokens.length - 1, indexEnd + afterCount)` can shrink or
+ * expand the slice identically). Pre-fix this helper had no numeric
+ * branch (unlike `normalizeSkipOpts` / `normalizeCountOpts`), so a
+ * numeric padding arg was silently dropped and the padded call returned
+ * the unpadded slice.
  */
 export function normalizeFilterOpts(
   opts: import('./source-code.js').TokenFilterOpts | undefined,
@@ -130,7 +147,7 @@ export function normalizeFilterOpts(
     return {
       filter: null,
       includeComments: false,
-      padding: Math.max(0, Math.trunc(opts)),
+      padding: opts | 0,
     };
   }
   if (typeof opts === 'function')
@@ -170,8 +187,21 @@ export function normalizeFilterOpts(
  * empty and padding inflates symmetrically around that gap — matching
  * the cursor's index arithmetic.
  */
+export interface SparseTokenStream {
+  readonly length: number;
+  indexAtOrAfter(offset: number): number;
+  indexEndingAtOrBefore(offset: number): number;
+  slice(start: number, endExclusive: number): Token[];
+}
+
+function isTokenArray(
+  tokens: readonly Token[] | SparseTokenStream,
+): tokens is readonly Token[] {
+  return Array.isArray(tokens);
+}
+
 export function paddedTokenSlice(
-  tokens: readonly Token[],
+  tokens: readonly Token[] | SparseTokenStream,
   startLoc: number,
   endLoc: number,
   beforeCount: number,
@@ -182,14 +212,26 @@ export function paddedTokenSlice(
   // getFirstIndex: first token whose start is at/after startLoc. `-1`
   // (no such token) means the range opens past EOF — keep the `len`
   // sentinel the padding arithmetic below expects.
-  const firstAtOrAfter = spanIndexStartingAtOrAfter(tokens, startLoc);
+  const firstAtOrAfter = isTokenArray(tokens)
+    ? spanIndexStartingAtOrAfter(tokens, startLoc)
+    : tokens.indexAtOrAfter(startLoc);
   const firstIdx = firstAtOrAfter < 0 ? len : firstAtOrAfter;
   // getLastIndex: last token whose end is at/before endLoc (-1 if none).
-  const lastIdx = spanIndexEndingAtOrBefore(tokens, endLoc);
-  const start = Math.max(0, firstIdx - beforeCount);
-  const end = Math.min(len - 1, lastIdx + afterCount);
-  if (start > end) return [];
-  return tokens.slice(start, end + 1);
+  const lastIdx = isTokenArray(tokens)
+    ? spanIndexEndingAtOrBefore(tokens, endLoc)
+    : tokens.indexEndingAtOrBefore(endLoc);
+  const before = beforeCount | 0;
+  const after = afterCount | 0;
+  const start = Math.min(len, Math.max(0, firstIdx - before));
+  // ESLint's `ForwardTokenCursor#getAllTokens` delegates `this.indexEnd + 1`
+  // directly to `Array.prototype.slice(this.index, this.indexEnd + 1)`, where
+  // a negative exclusive end counts backward from `tokens.length` (`len + rawEnd`).
+  // Mirror `Array.prototype.slice` normalization before the empty-range check
+  // so cold sparse columns and materialized arrays behave identically.
+  const rawEnd = Math.min(len - 1, lastIdx + after) + 1;
+  const endExclusive = rawEnd < 0 ? Math.max(0, len + rawEnd) : rawEnd;
+  if (endExclusive <= start) return [];
+  return tokens.slice(start, endExclusive);
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -304,8 +346,10 @@ export function markVariableAsUsedInScopeChain(
   // — different lookup semantics, matched against ESLint's actual
   // `lib/languages/js/source-code/source-code.js`.
   const startNode = refNode ?? ast;
+  type VariableView = { name: string; eslintUsed?: boolean };
   type ScopeView = {
-    variables?: Array<{ name: string; eslintUsed?: boolean }>;
+    set?: Map<string, VariableView>;
+    variables?: VariableView[];
     upper?: unknown;
   };
   // Resolve the starting scope by walking startNode → parent → ...
@@ -341,7 +385,10 @@ export function markVariableAsUsedInScopeChain(
     scope = sm.globalScope ?? null;
   }
   while (scope) {
-    const variable = scope.variables?.find((v) => v.name === name);
+    const variable =
+      typeof scope.set?.get === 'function'
+        ? scope.set.get(name)
+        : scope.variables?.find((v) => v.name === name);
     if (variable) {
       variable.eslintUsed = true;
       return true;

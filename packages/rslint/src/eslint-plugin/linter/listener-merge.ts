@@ -39,8 +39,20 @@ import {
 // bundles it into the worker — consumers don't need esquery at runtime. The
 // matcher only runs inside the synchronous visitor hot path, so a dynamic
 // `import()` (async) isn't an option here.
+const ESQUERY_OPTIONS = Object.freeze({
+  visitorKeys: VISITOR_KEYS,
+  fallback: getVisitorKeys,
+});
+
+const EMPTY_ANCESTRY: readonly ESTreeNode[] = Object.freeze([]);
+
 const esqueryApi = esqueryPkg as unknown as {
-  matches: (node: object, selector: object, ancestry: object[]) => boolean;
+  matches: (
+    node: object,
+    selector: object,
+    ancestry: readonly object[],
+    options?: object,
+  ) => boolean;
   parse: (s: string) => object;
 };
 function esquery() {
@@ -89,17 +101,58 @@ interface EsqSelector {
   selectors?: EsqSelector[];
   left?: EsqSelector;
   right?: EsqSelector;
+  subject?: boolean;
 }
+
+/**
+ * Compiled `:has(...)` clause extracted out of a parsed `esquery` selector.
+ *
+ * Inside `esquery@1.7.0`, `case "has":` invokes bundled `estraverse.traverse`
+ * with `{ keys: options.visitorKeys }`, whose `__initialize` copies all ~170
+ * entries of `VISITOR_KEYS` via `Object.assign` on EVERY `:has()` candidate.
+ * Rewriting `{ type: 'has', selectors }` to a synthetic `:class` node whose
+ * name cannot collide with grammar-valid class names (`(` and `)` are
+ * disallowed in `esquery`'s identifier token) lets `esquery`'s official
+ * `options.matchClass` hook run a zero-copy DFS directly over `VISITOR_KEYS`
+ * while delegating every sub-selector back to `esquery().matches`.
+ */
+interface CompiledHasClause {
+  readonly id: string;
+  readonly selectors: readonly EsqSelector[];
+  readonly usesAncestry: boolean;
+}
+
+const HAS_CLASS_PREFIX = '__rslint_has(';
+const EMPTY_HAS_CLAUSES: readonly CompiledHasClause[] = Object.freeze([]);
+let nextHasClauseId = 0;
+
+const BUILTIN_CLASS_SELECTORS: Readonly<
+  Record<string, EsqSelector | undefined>
+> = Object.freeze(
+  Object.assign(Object.create(null) as Record<string, EsqSelector>, {
+    statement: Object.freeze({ type: 'class', name: 'statement' }),
+    declaration: Object.freeze({ type: 'class', name: 'declaration' }),
+    pattern: Object.freeze({ type: 'class', name: 'pattern' }),
+    expression: Object.freeze({ type: 'class', name: 'expression' }),
+    function: Object.freeze({ type: 'class', name: 'function' }),
+  }),
+);
 
 /** File-independent result of compiling one non-bare raw selector string. */
 interface CompiledSelectorMetadata {
   readonly kind: 'compiled';
-  /** Canonical `esquery.parse` result, deeply frozen before publication. */
+  /** Canonical `esquery.parse` result (with `:has` rewritten), deeply frozen. */
   readonly selector: EsqSelector;
   readonly attributeCount: number;
   readonly identifierCount: number;
   /** Conservative node-type anchors; `null` means the wildcard bucket. */
   readonly anchorTypes: readonly string[] | null;
+  /** True when node-type bucketing already guarantees a 100% match. */
+  readonly alwaysMatches: boolean;
+  /** True when `esquery.matches` reads the `ancestry` array for this selector. */
+  readonly usesAncestry: boolean;
+  /** Extracted `:has(...)` clauses owned by this compiled selector. */
+  readonly hasClauses: readonly CompiledHasClause[];
 }
 
 /** A parse failure caches only its stable message; attribution stays per merge. */
@@ -153,22 +206,190 @@ function compileSelector(raw: string): SelectorCompilation {
   // Keep analysis outside the parse catch: only canonical esquery parse
   // failures are invalid selectors. An internal analysis bug must retain the
   // existing behavior of propagating rather than being mislabeled as plugin
-  // input.
+  // input. All four static analyses run on the unmodified parse tree before
+  // `:has(...)` nodes are rewritten to synthetic `:class` hooks.
   const { attributeCount, identifierCount } = analyzeSpecificity(selector);
   const anchors = extractAnchorTypes(selector);
   const anchorTypes = anchors == null ? null : Object.freeze([...anchors]);
+  const alwaysMatches = isAlwaysMatchingSelector(selector);
+  const usesAncestry = alwaysMatches ? false : selectorUsesAncestry(selector);
+
+  const rawHasClauses: CompiledHasClause[] = [];
+  selector = rewriteHasSelectors(selector, rawHasClauses);
 
   // Parsed selector trees can contain arrays and RegExp instances. Freeze the
-  // complete tree before sharing it across files so the cache cannot acquire
-  // matcher or caller state (notably RegExp.lastIndex).
+  // complete tree (and any extracted `:has` sub-selector trees) before sharing
+  // across files so the cache cannot acquire matcher or caller state.
   deepFreezeSelectorValue(selector);
+  const hasClauses =
+    rawHasClauses.length === 0
+      ? EMPTY_HAS_CLAUSES
+      : (deepFreezeSelectorValue(rawHasClauses), rawHasClauses);
   return Object.freeze({
     kind: 'compiled',
     selector,
     attributeCount,
     identifierCount,
     anchorTypes,
+    alwaysMatches,
+    usesAncestry,
+    hasClauses,
   });
+}
+
+/**
+ * Bottom-up rewrite of `{ type: 'has', selectors }` into synthetic `:class`
+ * hooks so nested `:has(... :has(...))` clauses are rewritten inner-first.
+ */
+function rewriteHasSelectors(
+  node: EsqSelector,
+  clauses: CompiledHasClause[],
+): EsqSelector {
+  if (Array.isArray(node.selectors)) {
+    for (let i = 0; i < node.selectors.length; i++) {
+      node.selectors[i] = rewriteHasSelectors(node.selectors[i], clauses);
+    }
+  }
+  if (node.left) {
+    node.left = rewriteHasSelectors(node.left, clauses);
+  }
+  if (node.right) {
+    node.right = rewriteHasSelectors(node.right, clauses);
+  }
+  if (node.type === 'has') {
+    const subs = Array.isArray(node.selectors) ? node.selectors : [];
+    const usesAncestry = subs.some(selectorUsesAncestry);
+    const id = `${HAS_CLASS_PREFIX}${nextHasClauseId++})`;
+    clauses.push({
+      id,
+      selectors: subs.slice(),
+      usesAncestry,
+    });
+    const replacement: EsqSelector = { type: 'class', name: id };
+    if (node.subject) replacement.subject = true;
+    return replacement;
+  }
+  return node;
+}
+
+/**
+ * Evaluate a `:has(...)` clause via a zero-copy DFS over `VISITOR_KEYS`,
+ * matching `esquery`'s exact `estraverse.traverse` contract:
+ *   1. `rootNode` itself is tested first with empty `subAncestry` (`[]`),
+ *      so leading combinators like `:has(> Child)` match at depth 1 via
+ *      `exactNode` (`ancestry.length === 0`) and self-attributes match too.
+ *   2. Descending into children prepends the parent so `subAncestry[0]` is
+ *      the immediate parent, short-circuiting on the first `true`.
+ *   3. When none of the sub-selectors read `ancestry`, `EMPTY_ANCESTRY` is
+ *      passed directly with zero array allocations.
+ */
+function evaluateHasClause(
+  clause: CompiledHasClause,
+  rootNode: ESTreeNode,
+  options: object,
+): boolean {
+  const subs = clause.selectors;
+  const subCount = subs.length;
+  if (subCount === 0) return false;
+
+  if (!clause.usesAncestry) {
+    const walkNoAncestry = (cur: ESTreeNode): boolean => {
+      for (let i = 0; i < subCount; i++) {
+        if (esquery().matches(cur, subs[i], EMPTY_ANCESTRY, options)) {
+          return true;
+        }
+      }
+      const keys =
+        VISITOR_KEYS[(cur as { type: string }).type] ?? getVisitorKeys(cur);
+      for (let i = 0; i < keys.length; i++) {
+        const v = (cur as Record<string, unknown>)[keys[i]];
+        if (v == null) continue;
+        if (Array.isArray(v)) {
+          for (let j = 0; j < v.length; j++) {
+            const c = v[j];
+            if (
+              c &&
+              typeof c === 'object' &&
+              typeof (c as ESTreeNode).type === 'string'
+            ) {
+              if (walkNoAncestry(c as ESTreeNode)) return true;
+            }
+          }
+        } else if (
+          typeof v === 'object' &&
+          typeof (v as ESTreeNode).type === 'string'
+        ) {
+          if (walkNoAncestry(v as ESTreeNode)) return true;
+        }
+      }
+      return false;
+    };
+    return walkNoAncestry(rootNode);
+  }
+
+  const subAncestry: ESTreeNode[] = [];
+  const walkWithAncestry = (cur: ESTreeNode): boolean => {
+    for (let i = 0; i < subCount; i++) {
+      if (esquery().matches(cur, subs[i], subAncestry, options)) {
+        return true;
+      }
+    }
+    const keys =
+      VISITOR_KEYS[(cur as { type: string }).type] ?? getVisitorKeys(cur);
+    if (keys.length > 0) {
+      subAncestry.unshift(cur);
+      for (let i = 0; i < keys.length; i++) {
+        const v = (cur as Record<string, unknown>)[keys[i]];
+        if (v == null) continue;
+        if (Array.isArray(v)) {
+          for (let j = 0; j < v.length; j++) {
+            const c = v[j];
+            if (
+              c &&
+              typeof c === 'object' &&
+              typeof (c as ESTreeNode).type === 'string'
+            ) {
+              if (walkWithAncestry(c as ESTreeNode)) return true;
+            }
+          }
+        } else if (
+          typeof v === 'object' &&
+          typeof (v as ESTreeNode).type === 'string'
+        ) {
+          if (walkWithAncestry(v as ESTreeNode)) return true;
+        }
+      }
+      subAncestry.shift();
+    }
+    return false;
+  };
+  return walkWithAncestry(rootNode);
+}
+
+function createHasEsqueryOptions(
+  hasClauseMap: ReadonlyMap<string, CompiledHasClause>,
+): object {
+  const options = Object.freeze({
+    visitorKeys: VISITOR_KEYS,
+    fallback: getVisitorKeys,
+    matchClass(
+      className: string,
+      node: ESTreeNode,
+      ancestry: readonly ESTreeNode[],
+    ): boolean {
+      const clause = hasClauseMap.get(className);
+      if (clause !== undefined) {
+        return evaluateHasClause(clause, node, options);
+      }
+      // Delegate standard (`:statement`, `:declaration`, `:pattern`,
+      // `:expression`, `:function`) and unknown (`Unknown class name: ...`)
+      // pseudo-classes back to `esquery` without `matchClass`.
+      const builtin = BUILTIN_CLASS_SELECTORS[className.toLowerCase()];
+      const classSelector = builtin ?? { type: 'class', name: className };
+      return esquery().matches(node, classSelector, ancestry);
+    },
+  });
+  return options;
 }
 
 function deepFreezeSelectorValue(value: unknown): void {
@@ -210,6 +431,12 @@ interface EsqEntry {
   anchorTypes: readonly string[] | null;
   /** True for bare-type selectors — skip `esquery.matches` and fire directly. */
   isSimple: boolean;
+  /** True when dispatch bucketing guarantees a match with no `esquery.matches` call. */
+  alwaysMatches: boolean;
+  /** True when evaluating `selector` via `esquery.matches` reads `ancestry`. */
+  usesAncestry: boolean;
+  /** Extracted `:has(...)` clauses used by this entry (`[]` when none). */
+  hasClauses: readonly CompiledHasClause[];
 }
 
 /**
@@ -261,6 +488,8 @@ interface MergedListeners {
     selector: string;
     message: string;
   }>;
+  /** Per-merge `esquery` options with `matchClass` bound when `:has()` is present. */
+  hasEsqueryOptions?: object;
 }
 
 /**
@@ -337,6 +566,9 @@ export function mergeListeners(
           anchorTypes: null,
           listeners: [...tagged],
           isSimple: true,
+          alwaysMatches: true,
+          usesAncestry: false,
+          hasClauses: EMPTY_HAS_CLAUSES,
         };
       } else {
         const compilation = getSelectorCompilation(cleanSelector);
@@ -356,6 +588,9 @@ export function mergeListeners(
           anchorTypes: compilation.anchorTypes,
           listeners: [...tagged],
           isSimple: false,
+          alwaysMatches: compilation.alwaysMatches,
+          usesAncestry: compilation.usesAncestry,
+          hasClauses: compilation.hasClauses,
         };
       }
       byRaw.set(cleanSelector, entry);
@@ -375,6 +610,19 @@ export function mergeListeners(
   merged.esqueryByType.exit = exitBuckets.byType;
   merged.esqueryByType.enterWildcard = enterBuckets.wildcard;
   merged.esqueryByType.exitWildcard = exitBuckets.wildcard;
+
+  let hasClauseMap: Map<string, CompiledHasClause> | null = null;
+  for (const list of [merged.esqueryList.enter, merged.esqueryList.exit]) {
+    for (let i = 0; i < list.length; i++) {
+      const clauses = list[i].hasClauses;
+      for (let j = 0; j < clauses.length; j++) {
+        (hasClauseMap ??= new Map()).set(clauses[j].id, clauses[j]);
+      }
+    }
+  }
+  if (hasClauseMap !== null) {
+    merged.hasEsqueryOptions = createHasEsqueryOptions(hasClauseMap);
+  }
 
   return merged;
 }
@@ -412,7 +660,7 @@ export function extractAnchorTypes(
 ): readonly string[] | null {
   switch (selector.type) {
     case 'identifier':
-      return selector.value != null ? [selector.value] : null;
+      return typeof selector.value === 'string' ? [selector.value] : null;
 
     case 'wildcard':
       return null;
@@ -601,6 +849,70 @@ function analyzeSpecificity(selector: EsqSelector): {
 }
 
 /**
+ * Selectors whose `extractAnchorTypes` dispatch bucket already guarantees a
+ * 100% match: `*` (matches all nodes in wildcard), single `identifier`
+ * (dispatched only to `[value]`), `:function` (dispatched only to the three
+ * function node types), and `:matches(...)` unions thereof.
+ */
+function isAlwaysMatchingSelector(selector: EsqSelector): boolean {
+  switch (selector.type) {
+    case 'wildcard':
+      return true;
+    case 'identifier':
+      return typeof selector.value === 'string';
+    case 'class':
+      return selector.name === 'function';
+    case 'matches': {
+      const subs = selector.selectors;
+      return (
+        Array.isArray(subs) &&
+        subs.length > 0 &&
+        subs.every(isAlwaysMatchingSelector)
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+/**
+ * Determine whether `esquery.matches(node, selector, ancestry, ESQUERY_OPTIONS)`
+ * can read `ancestry`. Mirrors `esquery`'s `generateMatcher`:
+ *   - `wildcard`, `identifier`, `attribute`, and `has` (which traverses downward
+ *     from `node` with its own fresh stack) never inspect outer `ancestry`;
+ *   - `:function`, `:declaration`, and `:statement` inspect only `node.type`
+ *     (`:expression` and `:pattern` inspect `ancestry[0]` for `MetaProperty`);
+ *   - `matches`, `compound`, and `not` use ancestry iff any branch does;
+ *   - combinators (`>`, ` `, `+`, `~`), `:nth-child`, `:nth-last-child`,
+ *     `.field`, `exactNode`, and unknown nodes conservatively require `ancestry`.
+ */
+function selectorUsesAncestry(selector: EsqSelector): boolean {
+  switch (selector.type) {
+    case 'wildcard':
+    case 'identifier':
+    case 'attribute':
+    case 'has':
+      return false;
+    case 'class': {
+      if (typeof selector.name !== 'string') return true;
+      if (selector.name.startsWith(HAS_CLASS_PREFIX)) return false;
+      const lower = selector.name.toLowerCase();
+      return (
+        lower !== 'function' && lower !== 'declaration' && lower !== 'statement'
+      );
+    }
+    case 'matches':
+    case 'compound':
+    case 'not':
+      return Array.isArray(selector.selectors)
+        ? selector.selectors.some(selectorUsesAncestry)
+        : true;
+    default:
+      return true;
+  }
+}
+
+/**
  * Linear merge of two pre-sorted EsqEntry arrays by specificity. Both
  * inputs are already sorted at `mergeListeners` time via
  * `compareSpecificity`; this merge keeps the combined sequence sorted
@@ -701,26 +1013,31 @@ export function visit(
   let reportedMatchErrors: Map<EsqEntry, Set<string>> | undefined;
   const cancelFlag = opts.cancelFlag;
 
-  // No-ESQuery fast path. When the merged set contains no esquery
-  // selectors at all — every registered selector is a bare node type
-  // — the DFS does not need to maintain an ancestor stack, because
-  // ancestry is consumed ONLY by `esquery.matches`. Skipping the
-  // per-node `ancestry.push(node)` / `ancestry.pop()` removes one
-  // array op pair per node visit (≈O(N) over the AST). Modelled on
-  // ESLint v10's NodeEventGenerator which similarly elides ancestry
-  // maintenance when its `currentSelectors` list is empty. The
-  // typescript-eslint rule set is dominated by bare-type selectors,
-  // so this branch fires for most real-world configs.
-  const hasEsquery =
-    merged.esqueryList.enter.some((entry) => !entry.isSimple) ||
-    merged.esqueryList.exit.some((entry) => !entry.isSimple);
+  // Elide per-node `ancestry.push` / `ancestry.pop` whenever no active
+  // selector reads `ancestry` (`isSimple`, `alwaysMatches`, `[attr=...]`,
+  // `:has(...)`, `:statement`, `:declaration`, and `:not`/`:matches` thereof).
+  // `esquery` already WeakMap-caches a compiled matcher closure per frozen
+  // selector AST (`MATCHER_CACHE`), so non-ancestry selectors pass
+  // `EMPTY_ANCESTRY` directly without maintaining or reversing `ancestry`.
+  const needsAncestry =
+    merged.esqueryList.enter.some((entry) => entry.usesAncestry) ||
+    merged.esqueryList.exit.some((entry) => entry.usesAncestry);
+
+  const hasEsqueryOptions = merged.hasEsqueryOptions;
 
   // One dispatcher per visit keeps node-specific closures out of the hot path.
   const fire = (entry: EsqEntry, node: ESTreeNode): void => {
-    if (!entry.isSimple) {
+    if (!entry.alwaysMatches) {
       let matched: boolean;
       try {
-        matched = esquery().matches(node, entry.selector!, reversedAncestry());
+        matched = esquery().matches(
+          node,
+          entry.selector!,
+          entry.usesAncestry ? reversedAncestry() : EMPTY_ANCESTRY,
+          entry.hasClauses.length > 0 && hasEsqueryOptions !== undefined
+            ? hasEsqueryOptions
+            : ESQUERY_OPTIONS,
+        );
       } catch (err) {
         if (!errH) return;
         // Different branches of one selector can fail for different reasons.
@@ -739,7 +1056,9 @@ export function visit(
       }
       if (!matched) return;
     }
-    for (const listener of entry.listeners) {
+    const listeners = entry.listeners;
+    for (let i = 0; i < listeners.length; i++) {
+      const listener = listeners[i];
       try {
         listener.fn(node);
       } catch (err) {
@@ -753,32 +1072,56 @@ export function visit(
     }
   };
 
-  const fireEnter = (node: ESTreeNode): void => {
-    const byType = merged.esqueryByType.enter.get(node.type);
-    const wild = merged.esqueryByType.enterWildcard;
-    if ((byType && byType.length > 0) || wild.length > 0) {
-      reversedReady = false;
-      mergeByLinearMerge(byType, wild, node, fire);
-    }
-  };
+  const enterMap = merged.esqueryByType.enter;
+  const exitMap = merged.esqueryByType.exit;
+  const enterWild = merged.esqueryByType.enterWildcard;
+  const exitWild = merged.esqueryByType.exitWildcard;
+  const hasEnterWild = enterWild.length > 0;
+  const hasExitWild = exitWild.length > 0;
+  const hasAnyExit = exitMap.size > 0 || hasExitWild;
 
-  const fireExit = (node: ESTreeNode): void => {
-    const byType = merged.esqueryByType.exit.get(node.type);
-    const wild = merged.esqueryByType.exitWildcard;
-    if ((byType && byType.length > 0) || wild.length > 0) {
-      reversedReady = false;
-      mergeByLinearMerge(byType, wild, node, fire);
-    }
-  };
+  const fireEnter = hasEnterWild
+    ? (node: ESTreeNode): void => {
+        const byType = enterMap.get(node.type);
+        reversedReady = false;
+        if (byType !== undefined && byType.length > 0) {
+          mergeByLinearMerge(byType, enterWild, node, fire);
+        } else {
+          for (let j = 0; j < enterWild.length; j++) fire(enterWild[j], node);
+        }
+      }
+    : (node: ESTreeNode): void => {
+        const byType = enterMap.get(node.type);
+        if (byType !== undefined) {
+          reversedReady = false;
+          for (let i = 0; i < byType.length; i++) fire(byType[i], node);
+        }
+      };
+
+  const fireExit = !hasAnyExit
+    ? undefined
+    : hasExitWild
+      ? (node: ESTreeNode): void => {
+          const byType = exitMap.get(node.type);
+          reversedReady = false;
+          if (byType !== undefined && byType.length > 0) {
+            mergeByLinearMerge(byType, exitWild, node, fire);
+          } else {
+            for (let j = 0; j < exitWild.length; j++) fire(exitWild[j], node);
+          }
+        }
+      : (node: ESTreeNode): void => {
+          const byType = exitMap.get(node.type);
+          if (byType !== undefined) {
+            reversedReady = false;
+            for (let i = 0; i < byType.length; i++) fire(byType[i], node);
+          }
+        };
 
   // Child-key lookup mirrors ESLint v10's `lib/shared/traverser.js`
   // exactly: `visitorKeys[node.type]` is consulted first (O(1));
   // unknown types fall back to `getVisitorKeys` which delegates to
-  // `eslint-visitor-keys`'s enumerable-key filter. This both
-  //   (a) aligns the runner's recursion order with espree /
-  //       @typescript-eslint/parser bit-for-bit, and
-  //   (b) eliminates the prior `Object.keys + 'parent'/'loc'/'range'`
-  //       blacklist per node, removing ~N short-lived allocs per file.
+  // `eslint-visitor-keys`'s enumerable-key filter.
   const dfs = (node: ESTreeNode): boolean /* keep going */ => {
     // Per-node cancel check. The Atomics.load is cheap enough to run
     // unconditionally, so we don't bother amortizing across node count.
@@ -793,12 +1136,7 @@ export function visit(
     const keys =
       VISITOR_KEYS[(node as { type: string }).type] ?? getVisitorKeys(node);
     if (keys.length > 0) {
-      // `hasEsquery` is hoisted from the enclosing closure and constant
-      // for the entire walk; V8's JIT promotes it to a hot constant so
-      // the per-node branch is effectively free (verified empirically
-      // — pure simple-selector configs see net wins, mixed configs no
-      // measurable regression).
-      if (hasEsquery) ancestry.push(node);
+      if (needsAncestry) ancestry.push(node);
       for (let i = 0; i < keys.length; i++) {
         const v = (node as Record<string, unknown>)[keys[i]];
         if (v == null) continue;
@@ -807,22 +1145,22 @@ export function visit(
             const c = v[j];
             if (c && typeof c === 'object' && (c as ESTreeNode).type) {
               if (!dfs(c as ESTreeNode)) {
-                if (hasEsquery) ancestry.pop();
+                if (needsAncestry) ancestry.pop();
                 return false;
               }
             }
           }
         } else if (typeof v === 'object' && (v as ESTreeNode).type) {
           if (!dfs(v as ESTreeNode)) {
-            if (hasEsquery) ancestry.pop();
+            if (needsAncestry) ancestry.pop();
             return false;
           }
         }
       }
-      if (hasEsquery) ancestry.pop();
+      if (needsAncestry) ancestry.pop();
     }
 
-    fireExit(node);
+    if (fireExit !== undefined) fireExit(node);
     return true;
   };
 
