@@ -3,6 +3,7 @@ package unified_signatures
 import (
 	_ "embed"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -74,11 +75,30 @@ func parseOptions(options []any) unifiedSignaturesOptions {
 }
 
 func (a *overloadAnalyzer) checkScope(scope *ast.Node) {
-	overloadIndexes := make(map[string]int)
-	overloads := make([][]*ast.Node, 0)
-	for _, candidate := range scopeChildren(scope) {
+	children := scopeChildren(scope)
+	if len(children) < 2 {
+		return
+	}
+
+	var (
+		firstCandidate  *ast.Node
+		overloadIndexes map[string]int
+		overloads       [][]*ast.Node
+	)
+	for _, candidate := range children {
 		if !isOverloadSignature(candidate) {
 			continue
+		}
+		if firstCandidate == nil {
+			firstCandidate = candidate
+			continue
+		}
+		if overloadIndexes == nil {
+			overloadIndexes = make(map[string]int, 4)
+			if firstKey, ok := a.overloadKey(firstCandidate); ok {
+				overloadIndexes[firstKey] = 0
+				overloads = append(overloads, []*ast.Node{firstCandidate})
+			}
 		}
 		if key, ok := a.overloadKey(candidate); ok {
 			if index, exists := overloadIndexes[key]; exists {
@@ -89,16 +109,150 @@ func (a *overloadAnalyzer) checkScope(scope *ast.Node) {
 			}
 		}
 	}
-	var outerTypeParameters []*ast.Node
-	if scope.Kind == ast.KindClassDeclaration || scope.Kind == ast.KindInterfaceDeclaration {
-		outerTypeParameters = scope.TypeParameters()
+	if len(overloads) == 0 {
+		return
 	}
+
+	hasMultiGroup := false
 	for _, group := range overloads {
-		for i := range group {
-			for j := i + 1; j < len(group); j++ {
-				if result, ok := a.compareSignatures(group[i], group[j], outerTypeParameters); ok {
-					a.report(result, len(group) == 2)
+		if len(group) >= 2 {
+			hasMultiGroup = true
+			break
+		}
+	}
+	if !hasMultiGroup {
+		return
+	}
+
+	var outerTypeParamNames map[string]struct{}
+	if scope.Kind == ast.KindClassDeclaration || scope.Kind == ast.KindInterfaceDeclaration {
+		outerTypeParameters := scope.TypeParameters()
+		if len(outerTypeParameters) > 0 {
+			outerTypeParamNames = make(map[string]struct{}, len(outerTypeParameters))
+			for _, parameter := range outerTypeParameters {
+				outerTypeParamNames[parameter.Name().Text()] = struct{}{}
+			}
+		}
+	}
+
+	for _, group := range overloads {
+		switch len(group) {
+		case 0, 1:
+			continue
+		case 2:
+			if result, ok := a.compareSignatures(group[0], group[1], outerTypeParamNames); ok {
+				a.report(result, true)
+			}
+		default:
+			a.checkOverloadGroup(group, outerTypeParamNames)
+		}
+	}
+}
+
+type signatureMeta struct {
+	paramCount         int
+	typeParamCount     int
+	firstTypeParamName string
+	hasReturnType      bool
+	specialReturn      bool
+	returnTypeKey      string
+	usesOuterTypeParam bool
+	comment            string
+	hasThisParam       bool
+	hasThisVoid        bool
+	lastNonMissingIdx  int
+}
+
+func (a *overloadAnalyzer) buildSignatureMeta(sig *ast.Node, outerTypeParamNames map[string]struct{}) signatureMeta {
+	params := sig.Parameters()
+	typeParams := sig.TypeParameters()
+	firstTP := ""
+	if len(typeParams) > 0 {
+		firstTP = typeParams[0].Name().Text()
+	}
+	hasRet, specialRet, retKey := canonicalReturnTypeKey(a.ctx.SourceFile, sig.Type())
+	comment := ""
+	if a.options.ignoreOverloadsWithDifferentJSDoc {
+		comment = a.blockCommentValue(sig)
+	}
+	firstParam := firstParameter(params)
+	lastNonMissing := -1
+	for idx := len(params) - 1; idx >= 0; idx-- {
+		if !parameterMayBeMissing(params[idx]) {
+			lastNonMissing = idx
+			break
+		}
+	}
+	return signatureMeta{
+		paramCount:         len(params),
+		typeParamCount:     len(typeParams),
+		firstTypeParamName: firstTP,
+		hasReturnType:      hasRet,
+		specialReturn:      specialRet,
+		returnTypeKey:      retKey,
+		usesOuterTypeParam: signatureUsesOuterTypeParameterNames(sig, outerTypeParamNames),
+		comment:            comment,
+		hasThisParam:       isThisParameter(firstParam),
+		hasThisVoid:        isThisVoidParameter(firstParam),
+		lastNonMissingIdx:  lastNonMissing,
+	}
+}
+
+func canonicalReturnTypeKey(sourceFile *ast.SourceFile, node *ast.Node) (hasType bool, special bool, key string) {
+	node = skipParenthesizedType(node)
+	if node == nil {
+		return false, false, ""
+	}
+	if ast.NodeIsMissing(node) || ast.NodeIsSynthesized(node) ||
+		node.Flags&ast.NodeFlagsJSDoc != 0 || ast.IsJSDocNode(node) {
+		return true, true, ""
+	}
+	text := sourceFile.Text()
+	start := scanner.GetTokenPosOfNode(node, sourceFile, false)
+	return true, false, text[start:node.End()]
+}
+
+func (a *overloadAnalyzer) checkOverloadGroup(group []*ast.Node, outerTypeParamNames map[string]struct{}) {
+	meta := make([]signatureMeta, len(group))
+	for i, sig := range group {
+		meta[i] = a.buildSignatureMeta(sig, outerTypeParamNames)
+	}
+
+	for i := range group {
+		mi := &meta[i]
+		if mi.hasThisVoid {
+			continue
+		}
+		for j := i + 1; j < len(group); j++ {
+			mj := &meta[j]
+			if mj.hasThisVoid ||
+				mi.typeParamCount != mj.typeParamCount ||
+				mi.firstTypeParamName != mj.firstTypeParamName ||
+				mi.usesOuterTypeParam != mj.usesOuterTypeParam ||
+				mi.comment != mj.comment {
+				continue
+			}
+			returnEqualChecked := false
+			if !mi.specialReturn && !mj.specialReturn {
+				if mi.hasReturnType != mj.hasReturnType || mi.returnTypeKey != mj.returnTypeKey {
+					continue
 				}
+				returnEqualChecked = true
+			}
+			if mi.paramCount != mj.paramCount {
+				if mi.hasThisParam != mj.hasThisParam {
+					continue
+				}
+				if mi.paramCount < mj.paramCount {
+					if mj.lastNonMissingIdx > mi.paramCount {
+						continue
+					}
+				} else if mi.lastNonMissingIdx > mj.paramCount {
+					continue
+				}
+			}
+			if result, ok := a.compareSignaturesWithMeta(group[i], group[j], returnEqualChecked); ok {
+				a.report(result, false)
 			}
 		}
 	}
@@ -229,8 +383,8 @@ func (a *overloadAnalyzer) methodOverloadKey(node *ast.Node) (string, bool) {
 	}
 }
 
-func (a *overloadAnalyzer) compareSignatures(left, right *ast.Node, outerTypeParameters []*ast.Node) (unifyResult, bool) {
-	if !a.signaturesCanBeUnified(left, right, outerTypeParameters) {
+func (a *overloadAnalyzer) compareSignatures(left, right *ast.Node, outerTypeParamNames map[string]struct{}) (unifyResult, bool) {
+	if !a.signaturesCanBeUnified(left, right, outerTypeParamNames) {
 		return unifyResult{}, false
 	}
 	if len(left.Parameters()) == len(right.Parameters()) {
@@ -239,7 +393,28 @@ func (a *overloadAnalyzer) compareSignatures(left, right *ast.Node, outerTypePar
 	return signaturesDifferByOptionalOrRestParameter(a.ctx.SourceFile, left, right)
 }
 
-func (a *overloadAnalyzer) signaturesCanBeUnified(left, right *ast.Node, outerTypeParameters []*ast.Node) bool {
+func (a *overloadAnalyzer) compareSignaturesWithMeta(left, right *ast.Node, returnEqualChecked bool) (unifyResult, bool) {
+	leftParams, rightParams := left.Parameters(), right.Parameters()
+	if a.options.ignoreDifferentlyNamedParameters {
+		for i := range min(len(leftParams), len(rightParams)) {
+			if parametersHaveSameESTreeShape(leftParams[i], rightParams[i]) && staticParameterName(leftParams[i]) != staticParameterName(rightParams[i]) {
+				return unifyResult{}, false
+			}
+		}
+	}
+	if !returnEqualChecked && !typesAreEqual(a.ctx.SourceFile, left.Type(), right.Type()) {
+		return unifyResult{}, false
+	}
+	if !typeParametersAreEqual(a.ctx.SourceFile, left.TypeParameters(), right.TypeParameters()) {
+		return unifyResult{}, false
+	}
+	if len(leftParams) == len(rightParams) {
+		return a.signaturesHaveSameAmountOfParameters(left, right)
+	}
+	return signaturesDifferByOptionalOrRestParameter(a.ctx.SourceFile, left, right)
+}
+
+func (a *overloadAnalyzer) signaturesCanBeUnified(left, right *ast.Node, outerTypeParamNames map[string]struct{}) bool {
 	leftParams, rightParams := left.Parameters(), right.Parameters()
 	if a.options.ignoreDifferentlyNamedParameters {
 		for i := range min(len(leftParams), len(rightParams)) {
@@ -253,7 +428,7 @@ func (a *overloadAnalyzer) signaturesCanBeUnified(left, right *ast.Node, outerTy
 	}
 	return typesAreEqual(a.ctx.SourceFile, left.Type(), right.Type()) &&
 		typeParametersAreEqual(a.ctx.SourceFile, left.TypeParameters(), right.TypeParameters()) &&
-		signatureUsesOuterTypeParameter(left, outerTypeParameters) == signatureUsesOuterTypeParameter(right, outerTypeParameters)
+		signatureUsesOuterTypeParameterNames(left, outerTypeParamNames) == signatureUsesOuterTypeParameterNames(right, outerTypeParamNames)
 }
 
 func (a *overloadAnalyzer) signaturesHaveSameAmountOfParameters(left, right *ast.Node) (unifyResult, bool) {
@@ -428,11 +603,24 @@ func unionMembers(node *ast.Node) []*ast.Node {
 }
 
 func (a *overloadAnalyzer) blockCommentValue(node *ast.Node) string {
+	if len(a.comments) == 0 {
+		return ""
+	}
 	start, end := node.Pos(), scanner.SkipTrivia(a.ctx.SourceFile.Text(), node.Pos())
+	// Comments are ordered by non-decreasing Pos(); binary search for the first
+	// comment starting past end, then walk backwards across trivia [start, end].
+	upper := sort.Search(len(a.comments), func(i int) bool {
+		return a.comments[i].Pos() > end
+	})
 	var found *ast.CommentRange
-	for _, comment := range a.comments {
-		if comment.Pos() >= start && comment.End() <= end && comment.Kind == ast.KindMultiLineCommentTrivia {
+	for i := upper - 1; i >= 0; i-- {
+		comment := a.comments[i]
+		if comment.Pos() < start {
+			break
+		}
+		if comment.End() <= end && comment.Kind == ast.KindMultiLineCommentTrivia {
 			found = comment
+			break
 		}
 	}
 	if found == nil {
@@ -568,13 +756,9 @@ func skipParenthesizedType(node *ast.Node) *ast.Node {
 	return node
 }
 
-func signatureUsesOuterTypeParameter(signature *ast.Node, outerTypeParameters []*ast.Node) bool {
-	if len(outerTypeParameters) == 0 {
+func signatureUsesOuterTypeParameterNames(signature *ast.Node, names map[string]struct{}) bool {
+	if len(names) == 0 {
 		return false
-	}
-	names := make(map[string]struct{}, len(outerTypeParameters))
-	for _, parameter := range outerTypeParameters {
-		names[parameter.Name().Text()] = struct{}{}
 	}
 	for _, parameter := range signature.Parameters() {
 		if typeContainsTypeParameter(parameterTypeAnnotation(parameter), names) {

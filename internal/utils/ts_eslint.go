@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -1037,7 +1036,14 @@ func FindFunctionKeywordPos(sourceFile *ast.SourceFile, node *ast.Node) int {
 	return scanner.SkipTrivia(sourceFile.Text(), start)
 }
 
-var arrayPredicateFunctions = []string{"every", "filter", "find", "findIndex", "findLast", "findLastIndex", "some"}
+func isArrayPredicateFunctionName(name string) bool {
+	switch name {
+	case "every", "filter", "find", "findIndex", "findLast", "findLastIndex", "some":
+		return true
+	default:
+		return false
+	}
+}
 
 func IsArrayMethodCallWithPredicate(
 	typeChecker *checker.Checker,
@@ -1047,8 +1053,21 @@ func IsArrayMethodCallWithPredicate(
 		return false
 	}
 
-	propertyName, ok := checker.Checker_getAccessedPropertyName(typeChecker, node.Expression)
-	if !ok || !slices.Contains(arrayPredicateFunctions, propertyName) {
+	var propertyName string
+	if ast.IsPropertyAccessExpression(node.Expression) {
+		nameNode := node.Expression.Name()
+		if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
+			return false
+		}
+		propertyName = nameNode.Text()
+	} else {
+		var ok bool
+		propertyName, ok = checker.Checker_getAccessedPropertyName(typeChecker, node.Expression)
+		if !ok {
+			return false
+		}
+	}
+	if !isArrayPredicateFunctionName(propertyName) {
 		return false
 	}
 

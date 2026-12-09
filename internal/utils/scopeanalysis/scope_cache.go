@@ -35,6 +35,17 @@ func For(ctx rule.RuleContext) Provider {
 	return Provider{ctx: ctx, state: stateFor(ctx)}
 }
 
+// HasFileCache reports whether provider is attached to a shared per-file cache.
+func (provider Provider) HasFileCache() bool {
+	return provider.ctx.HasFileCache()
+}
+
+// CachedByFile shares file-derived values across callers using provider's file
+// cache. Unbound providers call build directly.
+func CachedByFile[T any](provider Provider, key any, build func() T) T {
+	return rule.CachedByFile(provider.ctx, key, build)
+}
+
 // Get shares read-only scope graphs without widening filtered reference requests.
 func Get(ctx rule.RuleContext, options scope.Options) *scope.Manager {
 	return For(ctx).Get(options)

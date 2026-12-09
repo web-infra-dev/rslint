@@ -1,11 +1,15 @@
 package reactutil
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 func TestGetJsxStringLiteralValue(t *testing.T) {
@@ -42,4 +46,87 @@ func TestGetJsxStringLiteralValue(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFunctionReturnsJSXSharedFileCache(t *testing.T) {
+	t.Parallel()
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/comp.tsx", PathKey: "/comp.tsx"},
+		`function NullComp() { return null; }
+function PragmaComp() { return h.createElement("div", null); }`,
+		core.ScriptKindTSX,
+	)
+	var fns []*ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if n.Kind == ast.KindFunctionDeclaration {
+			fns = append(fns, n)
+		}
+		return false
+	})
+	if len(fns) != 2 {
+		t.Fatalf("expected 2 functions, got %d", len(fns))
+	}
+
+	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+	scopes := scopeAnalysis.For(ctx)
+
+	if !FunctionReturnsJSXOrNull(fns[0], "", scopes) {
+		t.Fatal("FunctionReturnsJSXOrNull should accept null return")
+	}
+	if FunctionReturnsJSX(fns[0], "React", scopes) {
+		t.Fatal("FunctionReturnsJSX must not reuse acceptNull=true result")
+	}
+	if FunctionReturnsJSX(fns[1], "React", scopes) {
+		t.Fatal("FunctionReturnsJSX with pragma React should not match h.createElement")
+	}
+	if !FunctionReturnsJSX(fns[1], "h", scopes) {
+		t.Fatal("FunctionReturnsJSX with pragma h must not collide with pragma React")
+	}
+}
+
+func BenchmarkFunctionReturnsJSXRepeated(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("export function BigComponent(props: any) {\n")
+	for i := range 40 {
+		fmt.Fprintf(&sb, "  const v%d = compute(%d, props.a, props.b);\n", i, i)
+	}
+	sb.WriteString("  return <div>{v0}</div>;\n}\n")
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/big.tsx", PathKey: "/big.tsx"},
+		sb.String(),
+		core.ScriptKindTSX,
+	)
+	var fn *ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if ast.IsFunctionLike(n) {
+			fn = n
+			return true
+		}
+		return false
+	})
+
+	b.Run("unbound", func(b *testing.B) {
+		var scopes scopeAnalysis.Provider
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if !FunctionReturnsJSXOrNull(fn, "React", scopes) {
+				b.Fatal("expected true")
+			}
+		}
+	})
+
+	b.Run("file_cached_10_rules", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+			scopes := scopeAnalysis.For(ctx)
+			for range 10 {
+				if !IsStatelessReactComponent(fn, "React", scopes) {
+					b.Fatal("expected true")
+				}
+			}
+		}
+	})
 }

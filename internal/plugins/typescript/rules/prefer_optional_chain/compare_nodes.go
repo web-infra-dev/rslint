@@ -18,13 +18,76 @@ func skipDownwards(node *ast.Node) *ast.Node {
 	return ast.SkipOuterExpressions(node, ast.OEKParentheses|ast.OEKNonNullAssertions)
 }
 
-func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult {
+// compareMemoThreshold defers map allocation until a single logical chain
+// performs enough structural node comparisons to amortize it, keeping shallow
+// chains like `a && a.b` at zero extra heap allocations.
+const compareMemoThreshold = 16
+
+type nodeComparator struct {
+	calls int
+	memo  map[[2]*ast.Node]NodeComparisonResult
+}
+
+func (c *nodeComparator) resetChain() {
+	c.calls = 0
+	if len(c.memo) > 512 {
+		clear(c.memo)
+	}
+}
+
+func (c *nodeComparator) compareNodes(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult {
 	a := skipDownwards(nodeA)
 	b := skipDownwards(nodeB)
 
+	key := [2]*ast.Node{a, b}
+	if c.memo != nil {
+		if cached, ok := c.memo[key]; ok {
+			return cached
+		}
+	}
+
+	c.calls++
+	useMemo := c.memo != nil
+	if !useMemo && c.calls > compareMemoThreshold {
+		c.memo = make(map[[2]*ast.Node]NodeComparisonResult, 64)
+		useMemo = true
+	}
+
+	res := c.compareNodesNormalized(a, b)
+	if useMemo {
+		c.memo[key] = res
+	}
+	return res
+}
+
+// chainSpineDepth counts PropertyAccess, ElementAccess, and CallExpression
+// steps along node's left spine (unwrapping parentheses and non-null
+// assertions via skipDownwards). Any pair (x, y) for which compareNodes returns
+// NodeComparisonEqual has chainSpineDepth(x) == chainSpineDepth(y).
+func chainSpineDepth(node *ast.Node) int {
+	n := skipDownwards(node)
+	depth := 0
+	for {
+		switch n.Kind {
+		case ast.KindPropertyAccessExpression:
+			depth++
+			n = skipDownwards(n.AsPropertyAccessExpression().Expression)
+		case ast.KindElementAccessExpression:
+			depth++
+			n = skipDownwards(n.AsElementAccessExpression().Expression)
+		case ast.KindCallExpression:
+			depth++
+			n = skipDownwards(n.AsCallExpression().Expression)
+		default:
+			return depth
+		}
+	}
+}
+
+func (c *nodeComparator) compareNodesNormalized(a *ast.Node, b *ast.Node) NodeComparisonResult {
 	if a.Kind != b.Kind {
 		// Check if a is a prefix/subset of b's chain
-		if isChainPrefix(a, b) {
+		if c.isChainPrefix(a, b) {
 			return NodeComparisonSubset
 		}
 		return NodeComparisonInvalid
@@ -58,7 +121,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 
 		if propA.Name().Text() != propB.Name().Text() {
 			// Names differ - but a might still be a prefix of b
-			if isChainPrefix(a, b) {
+			if c.isChainPrefix(a, b) {
 				return NodeComparisonSubset
 			}
 			return NodeComparisonInvalid
@@ -70,12 +133,12 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 			return NodeComparisonInvalid
 		}
 
-		exprResult := compareNodesUncached(propA.Expression, propB.Expression)
+		exprResult := c.compareNodes(propA.Expression, propB.Expression)
 		if exprResult != NodeComparisonEqual {
 			// Names match but expressions differ (e.g., foo.x vs foo.y.x).
 			// Don't propagate Subset — matching terminal names doesn't mean
 			// one is a prefix of the other. Use isChainPrefix for a proper check.
-			if isChainPrefix(a, b) {
+			if c.isChainPrefix(a, b) {
 				return NodeComparisonSubset
 			}
 			return NodeComparisonInvalid
@@ -83,7 +146,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		return NodeComparisonEqual
 
 	case ast.KindAwaitExpression:
-		return compareNodesUncached(a.AsAwaitExpression().Expression, b.AsAwaitExpression().Expression)
+		return c.compareNodes(a.AsAwaitExpression().Expression, b.AsAwaitExpression().Expression)
 
 	case ast.KindElementAccessExpression:
 		elemA := a.AsElementAccessExpression()
@@ -94,15 +157,15 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		}
 
 		// Check if a is a prefix of b first (different arguments)
-		argResult := compareNodesUncached(elemA.ArgumentExpression, elemB.ArgumentExpression)
+		argResult := c.compareNodes(elemA.ArgumentExpression, elemB.ArgumentExpression)
 		if argResult != NodeComparisonEqual {
-			if isChainPrefix(a, b) {
+			if c.isChainPrefix(a, b) {
 				return NodeComparisonSubset
 			}
 			return NodeComparisonInvalid
 		}
 
-		exprResult := compareNodesUncached(elemA.Expression, elemB.Expression)
+		exprResult := c.compareNodes(elemA.Expression, elemB.Expression)
 		if exprResult != NodeComparisonEqual {
 			return exprResult
 		}
@@ -125,15 +188,15 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 			typeArgsB = callB.TypeArguments.Nodes
 		}
 		if len(typeArgsA) != len(typeArgsB) {
-			if isChainPrefix(a, b) {
+			if c.isChainPrefix(a, b) {
 				return NodeComparisonSubset
 			}
 			return NodeComparisonInvalid
 		}
 		for i := range typeArgsA {
-			taResult := compareNodesUncached(typeArgsA[i], typeArgsB[i])
+			taResult := c.compareNodes(typeArgsA[i], typeArgsB[i])
 			if taResult != NodeComparisonEqual {
-				if isChainPrefix(a, b) {
+				if c.isChainPrefix(a, b) {
 					return NodeComparisonSubset
 				}
 				return NodeComparisonInvalid
@@ -148,23 +211,23 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 			argsB = callB.Arguments.Nodes
 		}
 		if len(argsA) != len(argsB) {
-			if isChainPrefix(a, b) {
+			if c.isChainPrefix(a, b) {
 				return NodeComparisonSubset
 			}
 			return NodeComparisonInvalid
 		}
 
 		for i := range argsA {
-			argResult := compareNodesUncached(argsA[i], argsB[i])
+			argResult := c.compareNodes(argsA[i], argsB[i])
 			if argResult != NodeComparisonEqual {
-				if isChainPrefix(a, b) {
+				if c.isChainPrefix(a, b) {
 					return NodeComparisonSubset
 				}
 				return NodeComparisonInvalid
 			}
 		}
 
-		exprResult := compareNodesUncached(callA.Expression, callB.Expression)
+		exprResult := c.compareNodes(callA.Expression, callB.Expression)
 		if exprResult != NodeComparisonEqual {
 			return exprResult
 		}
@@ -183,7 +246,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 	case ast.KindTypeReference:
 		refA := a.AsTypeReferenceNode()
 		refB := b.AsTypeReferenceNode()
-		nameResult := compareNodesUncached(refA.TypeName, refB.TypeName)
+		nameResult := c.compareNodes(refA.TypeName, refB.TypeName)
 		if nameResult != NodeComparisonEqual {
 			return NodeComparisonInvalid
 		}
@@ -198,7 +261,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 			return NodeComparisonInvalid
 		}
 		for i := range typeArgsA {
-			if compareNodesUncached(typeArgsA[i], typeArgsB[i]) != NodeComparisonEqual {
+			if c.compareNodes(typeArgsA[i], typeArgsB[i]) != NodeComparisonEqual {
 				return NodeComparisonInvalid
 			}
 		}
@@ -207,11 +270,11 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 	case ast.KindQualifiedName:
 		qualA := a.AsQualifiedName()
 		qualB := b.AsQualifiedName()
-		leftResult := compareNodesUncached(qualA.Left, qualB.Left)
+		leftResult := c.compareNodes(qualA.Left, qualB.Left)
 		if leftResult != NodeComparisonEqual {
 			return NodeComparisonInvalid
 		}
-		return compareNodesUncached(qualA.Right, qualB.Right)
+		return c.compareNodes(qualA.Right, qualB.Right)
 
 	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindNoSubstitutionTemplateLiteral:
 		if a.Text() == b.Text() {
@@ -225,17 +288,17 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		if binA.OperatorToken.Kind != binB.OperatorToken.Kind {
 			return NodeComparisonInvalid
 		}
-		if compareNodesUncached(binA.Left, binB.Left) != NodeComparisonEqual {
+		if c.compareNodes(binA.Left, binB.Left) != NodeComparisonEqual {
 			return NodeComparisonInvalid
 		}
-		return compareNodesUncached(binA.Right, binB.Right)
+		return c.compareNodes(binA.Right, binB.Right)
 
 	case ast.KindTypeOfExpression:
-		return compareNodesUncached(a.AsTypeOfExpression().Expression, b.AsTypeOfExpression().Expression)
+		return c.compareNodes(a.AsTypeOfExpression().Expression, b.AsTypeOfExpression().Expression)
 
 	case ast.KindAsExpression:
 		// Compare only the expression, ignore the type annotation
-		return compareNodesUncached(a.Expression(), b.Expression())
+		return c.compareNodes(a.Expression(), b.Expression())
 
 	case ast.KindTemplateExpression:
 		teA := a.AsTemplateExpression()
@@ -258,7 +321,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		for i := range spansA {
 			spanA := spansA[i].AsTemplateSpan()
 			spanB := spansB[i].AsTemplateSpan()
-			if compareNodesUncached(spanA.Expression, spanB.Expression) != NodeComparisonEqual {
+			if c.compareNodes(spanA.Expression, spanB.Expression) != NodeComparisonEqual {
 				return NodeComparisonInvalid
 			}
 			if spanA.Literal.Text() != spanB.Literal.Text() {
@@ -273,7 +336,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		if preA.Operator != preB.Operator {
 			return NodeComparisonInvalid
 		}
-		return compareNodesUncached(preA.Operand, preB.Operand)
+		return c.compareNodes(preA.Operand, preB.Operand)
 
 	case ast.KindNewExpression,
 		ast.KindObjectLiteralExpression,
@@ -287,9 +350,9 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 	return NodeComparisonInvalid
 }
 
-func isChainPrefix(prefix *ast.Node, chain *ast.Node) bool {
+func (c *nodeComparator) isChainPrefix(prefix *ast.Node, chain *ast.Node) bool {
 	p := skipDownwards(prefix)
-	c := skipDownwards(chain)
+	cur := skipDownwards(chain)
 
 	// Only an expression that can itself head a chain can be a prefix of one,
 	// so `this && this.foo` is left alone while `this.a && this.a.b` folds.
@@ -300,48 +363,51 @@ func isChainPrefix(prefix *ast.Node, chain *ast.Node) bool {
 		return false
 	}
 
-	// Walk down the left spine of the chain until we find a match
-	for {
-		switch c.Kind {
+	prefixDepth := chainSpineDepth(p)
+	candDepth := chainSpineDepth(cur)
+	if candDepth <= prefixDepth {
+		return false
+	}
+
+	// compareNodes(p, expr) == NodeComparisonEqual requires
+	// chainSpineDepth(p) == chainSpineDepth(expr). Because each step down cur's
+	// left spine decreases chainSpineDepth by 1, only the step at
+	// steps == candDepth - prefixDepth can possibly match; earlier steps still
+	// enforce the private-identifier and parenthesized-optional-chain guards.
+	steps := candDepth - prefixDepth
+	for step := 1; step <= steps; step++ {
+		var expr *ast.Node
+		switch cur.Kind {
 		case ast.KindPropertyAccessExpression:
-			prop := c.AsPropertyAccessExpression()
+			prop := cur.AsPropertyAccessExpression()
 			// A private member cannot take `?.`, so no prefix of it can be
 			// folded into a chain that would have to pass through it.
-			if ast.IsPrivateIdentifier(prop.Name()) {
+			if ast.IsPrivateIdentifier(prop.Name()) || isParenthesizedOptionalChain(prop.Expression) {
 				return false
 			}
-			if isParenthesizedOptionalChain(prop.Expression) {
-				return false
-			}
-			if compareNodesUncached(p, prop.Expression) == NodeComparisonEqual {
-				return true
-			}
-			c = skipDownwards(prop.Expression)
-			continue
+			expr = prop.Expression
 
 		case ast.KindElementAccessExpression:
-			elem := c.AsElementAccessExpression()
+			elem := cur.AsElementAccessExpression()
 			if isParenthesizedOptionalChain(elem.Expression) {
 				return false
 			}
-			if compareNodesUncached(p, elem.Expression) == NodeComparisonEqual {
-				return true
-			}
-			c = skipDownwards(elem.Expression)
-			continue
+			expr = elem.Expression
 
 		case ast.KindCallExpression:
-			call := c.AsCallExpression()
+			call := cur.AsCallExpression()
 			if isParenthesizedOptionalChain(call.Expression) {
 				return false
 			}
-			if compareNodesUncached(p, call.Expression) == NodeComparisonEqual {
-				return true
-			}
-			c = skipDownwards(call.Expression)
-			continue
+			expr = call.Expression
+
+		default:
+			return false
 		}
-		break
+		if step == steps {
+			return c.compareNodes(p, expr) == NodeComparisonEqual
+		}
+		cur = skipDownwards(expr)
 	}
 	return false
 }

@@ -1,6 +1,9 @@
 package cfg
 
 import (
+	"fmt"
+	"math/rand/v2"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -275,4 +278,308 @@ func buildPathTestGraph(t *testing.T, code string) (*Graph[string], map[string][
 		}
 	}
 	return graph, locations
+}
+
+type baselineCycleAnalyzer[E any] struct {
+	graph  *Graph[E]
+	blocks []pathBlockState
+	state  []cycleBlockState
+	path   []int
+}
+
+func newBaselineCycleAnalyzer[E any](graph *Graph[E]) *baselineCycleAnalyzer[E] {
+	blockCount := len(graph.Blocks)
+	blocks := make([]pathBlockState, blockCount)
+	for _, block := range graph.ThrownBlocks {
+		if block != nil && block.Reachable {
+			blocks[block.Index()].flags |= pathThrown | pathExit
+		}
+	}
+	for _, block := range graph.FinalBlocks {
+		if block != nil && block.Reachable {
+			blocks[block.Index()].flags |= pathExit
+			if blocks[block.Index()].flags&pathThrown != 0 {
+				continue
+			}
+			blocks[block.Index()].flags |= pathFinal
+		}
+	}
+	cp := newCyclePaths(graph, blocks)
+	b := &baselineCycleAnalyzer[E]{
+		graph:  graph,
+		blocks: blocks,
+		state:  cp.state,
+		path:   cp.path,
+	}
+	b.countToEnd(0)
+	return b
+}
+
+func (b *baselineCycleAnalyzer[E]) countToEnd(index int) bool {
+	return b.count(index, -1)
+}
+
+func (b *baselineCycleAnalyzer[E]) isCyclic(block *Block[E]) bool {
+	b.countToEnd(block.Index())
+	return b.blocks[block.Index()].flags&pathCyclic != 0
+}
+
+func (b *baselineCycleAnalyzer[E]) count(index int, barrierStart int) bool {
+	if active := b.state[index].activeAt; active >= 0 {
+		cycleStart := int(active) + 1
+		cycleEnd := len(b.path)
+		if barrierStart > int(active) {
+			cycleEnd = barrierStart
+		}
+		for _, member := range b.path[cycleStart:cycleEnd] {
+			b.blocks[member].flags |= pathCyclic
+		}
+		return false
+	}
+	if b.state[index].flags&cycleToKnown != 0 {
+		return b.state[index].flags&cycleToEnd != 0
+	}
+
+	b.state[index].activeAt = int32(len(b.path))
+	b.path = append(b.path, index)
+	hasPath := false
+	block := b.graph.Blocks[index]
+	traverse := b.state[index].flags&cycleThrown == 0
+	if !traverse {
+		for _, successor := range block.Successors {
+			if successor != nil && successor.Reachable {
+				traverse = true
+				break
+			}
+		}
+	}
+	if traverse {
+		hasPath = b.blocks[index].flags&pathFinal != 0
+		hasSuccessor := false
+		for successorIndex, successor := range block.Successors {
+			if successor == nil || !successor.Reachable {
+				continue
+			}
+			hasSuccessor = true
+			nextBarrier := barrierStart
+			if successorIndex < len(block.cycleBarrier) && block.cycleBarrier[successorIndex] {
+				nextBarrier = len(b.path)
+			}
+			if b.count(successor.Index(), nextBarrier) {
+				hasPath = true
+			}
+		}
+		if !hasSuccessor && b.state[index].flags&cycleThrown == 0 {
+			hasPath = true
+		}
+	}
+	b.path = b.path[:len(b.path)-1]
+	b.state[index].activeAt = -1
+
+	if hasPath || !b.graph.Blocks[index].Reachable {
+		b.state[index].flags |= cycleToKnown
+		if hasPath {
+			b.state[index].flags |= cycleToEnd
+		} else {
+			b.state[index].flags &^= cycleToEnd
+		}
+	} else {
+		b.state[index].flags &^= cycleToKnown
+	}
+	return hasPath
+}
+
+func TestCycleEntryHeadDeadEndIsMarkedFromInsideCycle(t *testing.T) {
+	t.Parallel()
+	// 0 -> 1 <-> 2 -> 3 (thrown dead-end).
+	// During AnalyzePaths (countToEnd(0)), block 1 is the cycle entry head so
+	// cycleStart = active(1)+1 marks only block 2 as cyclic. Block 1 MUST NOT
+	// cache cycleToKnown (minActiveReached == 1 != math.MaxInt) so a subsequent
+	// IsCyclic(block 1) after IsCyclic(block 2) marks block 1 as cyclic.
+	blocks := make([]*Block[int], 4)
+	for i := range blocks {
+		blocks[i] = &Block[int]{Reachable: true, index: int32(i)}
+	}
+	blocks[0].Successors = []*Block[int]{blocks[1]}
+	blocks[1].Successors = []*Block[int]{blocks[2]}
+	blocks[2].Successors = []*Block[int]{blocks[1], blocks[3]}
+	graph := &Graph[int]{
+		Blocks:       blocks,
+		ThrownBlocks: []*Block[int]{blocks[3]},
+	}
+
+	got := AnalyzePaths(graph)
+	want := newBaselineCycleAnalyzer(graph)
+	for _, idx := range []int{2, 1, 0, 3} {
+		if gotC, wantC := got.IsCyclic(blocks[idx]), want.isCyclic(blocks[idx]); gotC != wantC {
+			t.Fatalf("block %d IsCyclic = %v, want %v", idx, gotC, wantC)
+		}
+	}
+	if !got.IsCyclic(blocks[1]) {
+		t.Fatal("cycle entry head leading only to throw should be cyclic once queried from inside cycle")
+	}
+}
+
+func TestCyclePathsDifferentialFuzz(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(0x5eed1234, 0x99887766))
+
+	for graphIdx := range 1000 {
+		// Keep n <= 12 so the un-memoized exponential baseline reference finishes quickly.
+		n := 2 + rng.IntN(11)
+		blocks := make([]*Block[int], n)
+		for i := range n {
+			reachable := i == 0 || rng.IntN(8) != 0
+			blocks[i] = &Block[int]{
+				Reachable: reachable,
+				index:     int32(i),
+			}
+		}
+
+		var finals, thrownBlocks []*Block[int]
+		for i := range n {
+			deg := rng.IntN(4)
+			if deg > 0 {
+				successors := make([]*Block[int], 0, deg)
+				var barriers []bool
+				for s := range deg {
+					target := blocks[rng.IntN(n)]
+					successors = append(successors, target)
+					if rng.IntN(6) == 0 {
+						if barriers == nil {
+							barriers = make([]bool, deg)
+						}
+						barriers[s] = true
+					}
+				}
+				blocks[i].Successors = successors
+				blocks[i].cycleBarrier = barriers
+			}
+			if rng.IntN(5) == 0 {
+				thrownBlocks = append(thrownBlocks, blocks[i])
+			}
+			if rng.IntN(5) == 0 {
+				finals = append(finals, blocks[i])
+			}
+		}
+
+		graph := &Graph[int]{
+			Blocks:       blocks,
+			FinalBlocks:  finals,
+			ThrownBlocks: thrownBlocks,
+		}
+
+		// Check three distinct query schedules (forward, reverse, random permutation)
+		// because cyclePaths memoization order is intentionally order-sensitive.
+		for schedule := range 3 {
+			got := AnalyzePaths(graph)
+			want := newBaselineCycleAnalyzer(graph)
+
+			for i := range n {
+				gotHas := got.cyclePaths.state[i].flags&cycleToEnd != 0
+				wantHas := want.state[i].flags&cycleToEnd != 0
+				if gotHas != wantHas {
+					t.Fatalf("graph %d schedule %d initial block %d cycleToEnd = %v, want %v", graphIdx, schedule, i, gotHas, wantHas)
+				}
+				gotFlag := got.blocks[i].flags&pathCyclic != 0
+				wantFlag := want.blocks[i].flags&pathCyclic != 0
+				if gotFlag != wantFlag {
+					t.Fatalf("graph %d schedule %d initial block %d pathCyclic = %v, want %v", graphIdx, schedule, i, gotFlag, wantFlag)
+				}
+			}
+
+			order := make([]int, n)
+			for i := range n {
+				switch schedule {
+				case 0:
+					order[i] = i
+				case 1:
+					order[i] = n - 1 - i
+				default:
+					order[i] = i
+				}
+			}
+			if schedule == 2 {
+				rng.Shuffle(n, func(i, j int) { order[i], order[j] = order[j], order[i] })
+			}
+
+			for _, idx := range order {
+				gotEnd := got.cyclePaths.countToEnd(idx)
+				wantEnd := want.countToEnd(idx)
+				if gotEnd != wantEnd {
+					t.Fatalf("graph %d schedule %d countToEnd(%d) = %v, want %v", graphIdx, schedule, idx, gotEnd, wantEnd)
+				}
+				gotC := got.IsCyclic(blocks[idx])
+				wantC := want.isCyclic(blocks[idx])
+				if gotC != wantC {
+					t.Fatalf("graph %d schedule %d IsCyclic(%d) = %v, want %v", graphIdx, schedule, idx, gotC, wantC)
+				}
+			}
+		}
+	}
+}
+
+func buildDiamondThrowGraph(b testing.TB, diamonds int, endWithThrow bool) *Graph[string] {
+	b.Helper()
+	var sb strings.Builder
+	sb.WriteString("function f(x) {\n")
+	for i := range diamonds {
+		fmt.Fprintf(&sb, "  if (x[%d]) step(%d); else other(%d);\n", i, i, i)
+	}
+	if endWithThrow {
+		sb.WriteString("  throw new Error('boom');\n}\n")
+	} else {
+		sb.WriteString("  return x;\n}\n")
+	}
+	source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/bench.ts",
+		PathKey:  "/bench.ts",
+	}, sb.String(), core.ScriptKindTS)
+	var root *ast.Node
+	source.AsNode().ForEachChild(func(node *ast.Node) bool {
+		if ast.IsFunctionLike(node) {
+			root = node
+			return true
+		}
+		return false
+	})
+	if root == nil {
+		b.Fatal("benchmark source has no function root")
+	}
+	return Build(root, Hooks[string]{})
+}
+
+func TestAnalyzePaths22DiamondThrow(t *testing.T) {
+	t.Parallel()
+	graph := buildDiamondThrowGraph(t, 22, true)
+	analysis := AnalyzePaths(graph)
+	for _, blk := range graph.Blocks {
+		if analysis.IsCyclic(blk) {
+			t.Fatalf("acyclic diamond-throw block %d reported cyclic", blk.Index())
+		}
+	}
+}
+
+func BenchmarkAnalyzePathsNormal4Diamonds(b *testing.B) {
+	graph := buildDiamondThrowGraph(b, 4, false)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		analysis := AnalyzePaths(graph)
+		for _, blk := range graph.Blocks {
+			_ = analysis.IsCyclic(blk)
+		}
+	}
+}
+
+func BenchmarkAnalyzePaths22DiamondThrow(b *testing.B) {
+	graph := buildDiamondThrowGraph(b, 22, true)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		analysis := AnalyzePaths(graph)
+		for _, blk := range graph.Blocks {
+			_ = analysis.IsCyclic(blk)
+		}
+	}
 }

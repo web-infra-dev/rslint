@@ -5,9 +5,15 @@ package unified_signatures
 // lives in unified_signatures_upstream_test.go.
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -600,4 +606,107 @@ interface I {
 	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &UnifiedSignaturesRule, valid, invalid)
+}
+
+func build40OverloadsInterfaceSource(unifiableLastPair bool) string {
+	var sb strings.Builder
+	for i := range 50 {
+		fmt.Fprintf(&sb, "// leading file comment %d\n", i)
+	}
+	sb.WriteString("interface Registry<T> {\n")
+	for i := range 39 {
+		fmt.Fprintf(&sb, "  /** doc for overload %d */\n", i)
+		if i%3 == 0 {
+			fmt.Fprintf(&sb, "  handle(key: 'k%d', item: T): R%d;\n", i, i)
+		} else {
+			fmt.Fprintf(&sb, "  handle(key: 'k%d', count: number): R%d;\n", i, i)
+		}
+	}
+	if unifiableLastPair {
+		sb.WriteString("  /** doc for overload 38 */\n")
+		sb.WriteString("  handle(key: 'k39', count: number): R38;\n")
+	} else {
+		sb.WriteString("  /** doc for overload 39 */\n")
+		sb.WriteString("  handle(key: 'k39', count: number): R39;\n")
+	}
+	sb.WriteString("}\n")
+	return sb.String()
+}
+
+func TestUnifiedSignatures40OverloadsJSDocAndGeneric(t *testing.T) {
+	opts := []any{map[string]any{"ignoreOverloadsWithDifferentJSDoc": true}}
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&UnifiedSignaturesRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:    build40OverloadsInterfaceSource(false),
+				Options: opts,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    build40OverloadsInterfaceSource(true),
+				Options: opts,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "singleParameterDifference"},
+				},
+			},
+		},
+	)
+}
+
+func BenchmarkUnifiedSignaturesColdNoOverloads(b *testing.B) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/cold.ts",
+		PathKey:  "/cold.ts",
+	}, `interface Plain { a(x: string): void; b(y: number): number; c: boolean; }`, core.ScriptKindTS)
+	var iface *ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if n.Kind == ast.KindInterfaceDeclaration {
+			iface = n
+			return true
+		}
+		return false
+	})
+	ctx := rule.RuleContext{SourceFile: sf}
+	listeners := UnifiedSignaturesRule.Run(ctx, nil)
+	onExit := listeners[rule.ListenerOnExit(ast.KindInterfaceDeclaration)]
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		onExit(iface)
+	}
+}
+
+func BenchmarkUnifiedSignatures40OverloadsJSDoc(b *testing.B) {
+	src := build40OverloadsInterfaceSource(false)
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/overloads.ts",
+		PathKey:  "/overloads.ts",
+	}, src, core.ScriptKindTS)
+	var iface *ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if n.Kind == ast.KindInterfaceDeclaration {
+			iface = n
+			return true
+		}
+		return false
+	})
+	opts := []any{map[string]any{"ignoreOverloadsWithDifferentJSDoc": true}}
+	ctx := rule.RuleContext{
+		SourceFile: sf,
+		Comments:   rule.NewCommentStore(sf),
+	}
+	_ = ctx.Comments.All()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := UnifiedSignaturesRule.Run(ctx, opts)
+		listeners[rule.ListenerOnExit(ast.KindInterfaceDeclaration)](iface)
+	}
 }

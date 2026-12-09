@@ -1,5 +1,7 @@
 package cfg
 
+import "math"
+
 // PathAnalysis answers graph-shape questions shared by rules that consume an
 // ESLint-style code path. Thrown exits are deliberately excluded from final
 // paths, matching ESLint analyses that treat thrown segments separately.
@@ -237,10 +239,11 @@ func newCyclePaths[E any](graph *Graph[E], blocks []pathBlockState) *cyclePaths[
 }
 
 func (p *cyclePaths[E]) countToEnd(index int) bool {
-	return p.count(index, -1)
+	hasPath, _ := p.count(index, -1)
+	return hasPath
 }
 
-func (p *cyclePaths[E]) count(index int, barrierStart int) bool {
+func (p *cyclePaths[E]) count(index int, barrierStart int) (bool, int) {
 	if active := p.state[index].activeAt; active >= 0 {
 		// ESLint records the segment after its loop context as the start of the
 		// cycle, then marks only the later segments in pathArray. Excluding the
@@ -254,15 +257,16 @@ func (p *cyclePaths[E]) count(index int, barrierStart int) bool {
 		for _, member := range p.path[cycleStart:cycleEnd] {
 			p.blocks[member].flags |= pathCyclic
 		}
-		return false
+		return false, int(active)
 	}
 	if p.state[index].flags&cycleToKnown != 0 {
-		return p.state[index].flags&cycleToEnd != 0
+		return p.state[index].flags&cycleToEnd != 0, math.MaxInt
 	}
 
 	p.state[index].activeAt = int32(len(p.path))
 	p.path = append(p.path, index)
 	hasPath := false
+	minActiveReached := math.MaxInt
 	// An uncaught throw is not a path to a normal exit. A yield is different:
 	// it also has a reachable resumption successor, which must still be walked
 	// to discover a loop back edge.
@@ -288,8 +292,12 @@ func (p *cyclePaths[E]) count(index int, barrierStart int) bool {
 			if successorIndex < len(block.cycleBarrier) && block.cycleBarrier[successorIndex] {
 				nextBarrier = len(p.path)
 			}
-			if p.count(successor.Index(), nextBarrier) {
+			childHasPath, childMinActive := p.count(successor.Index(), nextBarrier)
+			if childHasPath {
 				hasPath = true
+			}
+			if childMinActive < minActiveReached {
+				minActiveReached = childMinActive
 			}
 		}
 		if !hasSuccessor && p.state[index].flags&cycleThrown == 0 {
@@ -299,7 +307,15 @@ func (p *cyclePaths[E]) count(index int, barrierStart int) bool {
 	p.path = p.path[:len(p.path)-1]
 	p.state[index].activeAt = -1
 
-	if hasPath || !p.graph.Blocks[index].Reachable {
+	// A dead-end block (!hasPath) can safely cache cycleToEnd=false only when its
+	// entire explored reachable subgraph encountered zero back-edges
+	// (minActiveReached == math.MaxInt), proving that its reachable subgraph is a
+	// finite DAG that can never reach any active ancestor or cycle member on
+	// subsequent IsCyclic queries. Note that minActiveReached >= myDepth would be
+	// unsound because at == myDepth this block is a cycle entry head excluded by
+	// cycleStart = active + 1 and must still be traversed when queried from inside
+	// the cycle.
+	if hasPath || !block.Reachable || minActiveReached == math.MaxInt {
 		p.state[index].flags |= cycleToKnown
 		if hasPath {
 			p.state[index].flags |= cycleToEnd
@@ -309,7 +325,7 @@ func (p *cyclePaths[E]) count(index int, barrierStart int) bool {
 	} else {
 		p.state[index].flags &^= cycleToKnown
 	}
-	return hasPath
+	return hasPath, minActiveReached
 }
 
 // findFinalPathDominators adds one synthetic exit reached by every final block
