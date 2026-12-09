@@ -3,6 +3,7 @@ package utils
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -16,6 +17,80 @@ import (
 // declared name does not resolve. ExportMap separately enumerates declared names
 // and namespace metadata, even for broken re-exports.
 
+// ExportLookup holds the pre-resolved target of one authored module request so
+// multiple imported or re-exported names can be checked without repeating
+// module resolution and target-file validation.
+type ExportLookup struct {
+	builder     exportBuilder
+	settings    map[string]interface{}
+	link        exportLink
+	rootLocal   *localExports
+	skipExports bool
+}
+
+// ResolveExportLookup resolves source from ctx.SourceFile once for repeated
+// Find queries. It is equivalent to calling FindExport for each name.
+func ResolveExportLookup(ctx rule.RuleContext, source modules.Source) ExportLookup {
+	if !ctx.Program().IsValid() || ctx.SourceFile == nil {
+		return ExportLookup{}
+	}
+	return IndexFor(ctx).ResolveExportLookup(ctx, source)
+}
+
+// ResolveExportLookup resolves source using an existing ModuleIndex for ctx.
+func (index *ModuleIndex) ResolveExportLookup(ctx rule.RuleContext, source modules.Source) ExportLookup {
+	sourceProgram := ctx.Program()
+	if index == nil || !sourceProgram.IsValid() || ctx.SourceFile == nil {
+		return ExportLookup{}
+	}
+	link := resolveExportLink(sourceProgram, ctx.SourceFile, index.settings, source)
+	if !link.Resolved {
+		return ExportLookup{}
+	}
+	if link.View == moduleViewDefaultOnly {
+		return ExportLookup{link: link}
+	}
+	file := link.Target
+	// File extensions and moduleDetection can make tsgo mark a CommonJS file
+	// as external. Upstream requires an authored import/export declaration;
+	// neither a forced SourceFile marker nor import.meta establishes that.
+	if file.ExternalModuleIndicator == nil || !ast.IsExternalModuleIndicator(file.ExternalModuleIndicator) {
+		return ExportLookup{link: link, skipExports: true}
+	}
+	// As with other import rules, dependency parser errors are not translated
+	// into ESLint parser messages. Do not diagnose exports from a partial AST.
+	if !exportExtensionAllowed(ctx.Settings, file.FileName().AsString()) || len(sourceProgram.SyntacticDiagnostics(context.Background(), file)) != 0 {
+		return ExportLookup{link: link, skipExports: true}
+	}
+	return ExportLookup{
+		builder:  exportBuilder{index: index, sourceProgram: sourceProgram},
+		settings: ctx.Settings,
+		link:     link,
+	}
+}
+
+// Find follows name through explicit and star re-exports of the pre-resolved
+// module request, returning the same (found, path) result as FindExport.
+func (lookup *ExportLookup) Find(name string) (bool, []string) {
+	if !lookup.link.Resolved {
+		return false, nil
+	}
+	if lookup.link.View == moduleViewDefaultOnly {
+		return name == defaultExportName, []string{lookup.link.Path}
+	}
+	if lookup.skipExports {
+		return true, nil
+	}
+	if name == defaultExportName && lookup.link.NodeDefault {
+		return true, []string{lookup.link.Path}
+	}
+	if lookup.rootLocal == nil {
+		lookup.rootLocal = lookup.builder.index.localExportsOf(lookup.builder.program(), lookup.link.Target)
+	}
+	clear(lookup.builder.seen)
+	return lookup.builder.findExportInResolvedFile(lookup.link, lookup.rootLocal, name, lookup.settings)
+}
+
 // FindExport follows a name through explicit and star re-exports. The path
 // contains resolved filenames, starting with the imported module; a nil path
 // means that module cannot be inspected. Missing explicit re-exports preserve
@@ -24,21 +99,13 @@ import (
 // FindExport follows an export through the effective module view of
 // one authored request, including its import attributes.
 func FindExport(ctx rule.RuleContext, source modules.Source, name string) (bool, []string) {
-	if !ctx.Program().IsValid() || ctx.SourceFile == nil {
-		return false, nil
-	}
-	index := IndexFor(ctx)
-	link := resolveExportLink(ctx.Program(), ctx.SourceFile, index.settings, source)
-	if !link.Resolved {
-		return false, nil
-	}
-	return newExportBuilder(index, ctx.Program()).findExport(link, name, ctx.Settings)
+	lookup := ResolveExportLookup(ctx, source)
+	return lookup.Find(name)
 }
 
 func (builder *exportBuilder) findExport(link exportLink, name string, settings map[string]interface{}) (bool, []string) {
-	path := []string{link.Path}
 	if link.View == moduleViewDefaultOnly {
-		return name == defaultExportName, path
+		return name == defaultExportName, []string{link.Path}
 	}
 	file := link.Target
 	// File extensions and moduleDetection can make tsgo mark a CommonJS file
@@ -52,22 +119,29 @@ func (builder *exportBuilder) findExport(link exportLink, name string, settings 
 	if !exportExtensionAllowed(settings, file.FileName().AsString()) || len(builder.program().SyntacticDiagnostics(context.Background(), file)) != 0 {
 		return true, nil
 	}
+	return builder.findExportInResolvedFile(link, nil, name, settings)
+}
+
+func (builder *exportBuilder) findExportInResolvedFile(link exportLink, local *localExports, name string, settings map[string]interface{}) (bool, []string) {
+	path := []string{link.Path}
 	if name == defaultExportName && link.NodeDefault {
 		return true, path
 	}
+	file := link.Target
 	key := exportKey{file: file, name: name}
 	if builder.seen[key] {
 		return false, path
 	}
-	if builder.seen == nil {
-		builder.seen = make(map[exportKey]bool)
+	if builder.seen != nil {
+		builder.seen[key] = true
 	}
-	builder.seen[key] = true
 	// Keep visited pairs for this entire lookup. An unsuccessful star branch
 	// cannot reveal a new export when reached again through another barrel.
 	// This bounds traversal of shared dependencies as well as cycles.
 
-	local := builder.index.localExportsOf(builder.program(), file)
+	if local == nil {
+		local = builder.index.localExportsOf(builder.program(), file)
+	}
 	if name == defaultExportName && local.ImplicitDefault {
 		return true, path
 	}
@@ -98,6 +172,12 @@ func (builder *exportBuilder) findExport(link exportLink, name string, settings 
 			}
 		}
 	}
+	markSeen := func() {
+		if builder.seen == nil {
+			builder.seen = make(map[exportKey]bool)
+		}
+		builder.seen[key] = true
+	}
 	if reexport != nil {
 		if !reexport.Link.Resolved {
 			return true, path
@@ -105,6 +185,7 @@ func (builder *exportBuilder) findExport(link exportLink, name string, settings 
 		if reexport.Link.Target == file && importedName == name {
 			return false, path
 		}
+		markSeen()
 		found, dependencyPath := builder.findExport(reexport.Link, importedName, settings)
 		return found, append(path, dependencyPath...)
 	}
@@ -116,6 +197,7 @@ func (builder *exportBuilder) findExport(link exportLink, name string, settings 
 			if !step.Link.Resolved {
 				return true, path
 			}
+			markSeen()
 			if found, dependencyPath := builder.findExport(step.Link, name, settings); found {
 				return true, append(path, dependencyPath...)
 			}
@@ -175,6 +257,8 @@ func hasExport(origin *ast.SourceFile, source modules.Source, exportName string,
 	return sourceFileHasExport(link.Target, exportName, builder)
 }
 
+var resolveModuleObserver atomic.Pointer[func(*program.Program, *ast.SourceFile, modules.Source)]
+
 // resolveExportLinkForLookup is the name-lookup counterpart of
 // resolveExportLink: it stops before the is-an-ES-module test, which
 // sourceFileHasExport applies itself.
@@ -182,6 +266,9 @@ func resolveExportLinkForLookup(sourceProgram *program.Program, origin *ast.Sour
 	view := moduleViewFor(source.Attributes())
 	if view == moduleViewUnknown {
 		return exportLink{}
+	}
+	if observe := resolveModuleObserver.Load(); observe != nil {
+		(*observe)(sourceProgram, origin, source)
 	}
 	path, sourceFile, ok := sourceProgram.ResolveModule(origin, source)
 	if !ok {
@@ -233,7 +320,8 @@ func sourceFileHasExport(sourceFile *ast.SourceFile, exportName string, builder 
 		builder.seen = make(map[exportKey]bool)
 	}
 	builder.seen[key] = true
-	defer delete(builder.seen, key)
+	// Keep visited pairs for this entire query. Re-walking a failed star or
+	// named re-export branch through another barrel cannot reveal exportName.
 
 	statements := sourceFile.Statements
 	if statements == nil {

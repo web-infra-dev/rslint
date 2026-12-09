@@ -28,19 +28,33 @@ var NamedRule = rule.Rule{
 				commonjs, _ = option["commonjs"].(bool)
 			}
 		}
-		check := func(source, name *ast.Node) {
-			found, path := import_utils.FindExport(ctx, modules.SourceFromSpecifier(source), name.Text())
+		var index *import_utils.ModuleIndex
+		lookupFor := func(source *ast.Node) import_utils.ExportLookup {
+			if !ctx.Program().IsValid() || ctx.SourceFile == nil {
+				return import_utils.ExportLookup{}
+			}
+			if index == nil {
+				index = import_utils.IndexFor(ctx)
+			}
+			return index.ResolveExportLookup(ctx, modules.SourceFromSpecifier(source))
+		}
+		check := func(lookup *import_utils.ExportLookup, source, name *ast.Node) {
+			found, path := lookup.Find(name.Text())
 			if found || len(path) == 0 {
 				return
 			}
 			message := fmt.Sprintf("%s not found in '%s'", name.Text(), source.Text())
 			if len(path) > 1 {
+				relPath := make([]string, len(path))
+				baseDir := filepath.Dir(ctx.SourceFile.FileName().AsString())
 				for i, file := range path {
-					if relative, err := filepath.Rel(filepath.Dir(ctx.SourceFile.FileName().AsString()), file); err == nil {
-						path[i] = relative
+					if relative, err := filepath.Rel(baseDir, file); err == nil {
+						relPath[i] = relative
+					} else {
+						relPath[i] = file
 					}
 				}
-				message = fmt.Sprintf("%s not found via %s", name.Text(), strings.Join(path, " -> "))
+				message = fmt.Sprintf("%s not found via %s", name.Text(), strings.Join(relPath, " -> "))
 			}
 			// Upstream uses literal messages and has no message IDs.
 			ctx.ReportNode(name, rule.RuleMessage{Description: message})
@@ -54,9 +68,15 @@ var NamedRule = rule.Rule{
 			if clause.IsTypeOnly() || clause.NamedBindings == nil || clause.NamedBindings.Kind != ast.KindNamedImports {
 				return
 			}
+			var lookup import_utils.ExportLookup
+			resolved := false
 			for _, node := range clause.NamedBindings.AsNamedImports().Elements.Nodes {
 				if !node.AsImportSpecifier().IsTypeOnly {
-					check(decl.ModuleSpecifier, node.PropertyNameOrName())
+					if !resolved {
+						lookup = lookupFor(decl.ModuleSpecifier)
+						resolved = true
+					}
+					check(&lookup, decl.ModuleSpecifier, node.PropertyNameOrName())
 				}
 			}
 		}
@@ -68,10 +88,15 @@ var NamedRule = rule.Rule{
 				if decl.IsTypeOnly || decl.ModuleSpecifier == nil || decl.ExportClause == nil || decl.ExportClause.Kind != ast.KindNamedExports {
 					return
 				}
-				for _, specifier := range decl.ExportClause.AsNamedExports().Elements.Nodes {
+				elements := decl.ExportClause.AsNamedExports().Elements.Nodes
+				if len(elements) == 0 {
+					return
+				}
+				lookup := lookupFor(decl.ModuleSpecifier)
+				for _, specifier := range elements {
 					// Upstream skips declaration-level type exports, but still
 					// checks inline `export { type Name } from` specifiers.
-					check(decl.ModuleSpecifier, specifier.PropertyNameOrName())
+					check(&lookup, decl.ModuleSpecifier, specifier.PropertyNameOrName())
 				}
 			},
 		}
@@ -89,6 +114,8 @@ var NamedRule = rule.Rule{
 				if source == nil {
 					return
 				}
+				var lookup import_utils.ExportLookup
+				resolved := false
 				for _, node := range decl.Name().AsBindingPattern().Elements.Nodes {
 					binding := node.AsBindingElement()
 					if binding.DotDotDotToken != nil {
@@ -99,7 +126,11 @@ var NamedRule = rule.Rule{
 						key = utils.ESTreeRuntimeExpression(key.AsComputedPropertyName().Expression)
 					}
 					if key.Kind == ast.KindIdentifier {
-						check(source, key)
+						if !resolved {
+							lookup = lookupFor(source)
+							resolved = true
+						}
+						check(&lookup, source, key)
 					}
 				}
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -109,10 +110,10 @@ type localExports struct {
 	// them in order reproduces what re-walking the statements would produce,
 	// including a later statement overwriting an earlier one.
 	Steps []exportStep
-	// Imports lists the file's import declarations that have an import
-	// clause, in source order, each with its resolved target. Resolving a
-	// locally re-exported namespace walks all of them, and the order matters
-	// because that walk builds their export maps along the way.
+	// Imports holds resolved namespace import bindings whose local identifier
+	// is directly re-exported by Steps, for module-local possibility queries.
+	// The full ordered list of clause-bearing imports is resolved lazily via
+	// resolvedImportsFor only when ExportMap evaluates a local re-export.
 	Imports []importedModule
 	// ImplicitDefault represents an `export =` assignment or CommonJS
 	// declaration available to default imports. Interop does not add a
@@ -120,6 +121,12 @@ type localExports struct {
 	// It is not an authored name for enumeration or namespace-member checks.
 	ImplicitDefault bool
 	DefaultDoc      *exportDocSource
+
+	sourceFile      *ast.SourceFile
+	importDecls     []*ast.ImportDeclaration
+	resolvedIndices []int
+	importsOnce     sync.Once
+	resolvedImports []importedModule
 }
 
 type exportStepKind uint8
@@ -188,11 +195,28 @@ func collectLocalExports(sourceProgram *program.Program, sourceFile *ast.SourceF
 		return local
 	}
 
-	for _, syntax := range exportSyntaxFor(sourceFile) {
+	syntaxList := exportSyntaxFor(sourceFile)
+	importCount := 0
+	namespaceImportCount := 0
+	firstNamespaceIdx := -1
+	var firstNamespaceName string
+	var firstNamespaceDecl *ast.ImportDeclaration
+
+	for _, syntax := range syntaxList {
 		stmt := syntax.statement
 		switch stmt.Kind {
 		case ast.KindImportDeclaration:
-			local.Imports = append(local.Imports, importBinding(sourceProgram, sourceFile, settings, stmt.AsImportDeclaration()))
+			if decl := stmt.AsImportDeclaration(); decl != nil && decl.ImportClause != nil {
+				if ns := importNamespaceName(decl); ns != "" {
+					if namespaceImportCount == 0 {
+						firstNamespaceIdx = importCount
+						firstNamespaceName = ns
+						firstNamespaceDecl = decl
+					}
+					namespaceImportCount++
+				}
+				importCount++
+			}
 			continue
 		case ast.KindExportAssignment:
 			assignment := stmt.AsExportAssignment()
@@ -219,6 +243,20 @@ func collectLocalExports(sourceProgram *program.Program, sourceFile *ast.SourceF
 			}
 			local.Steps = append(local.Steps, step)
 		}
+	}
+
+	if importCount > 0 && local.hasLocalIdentExport() {
+		local.populateImports(
+			sourceProgram,
+			sourceFile,
+			settings,
+			syntaxList,
+			importCount,
+			namespaceImportCount,
+			firstNamespaceIdx,
+			firstNamespaceName,
+			firstNamespaceDecl,
+		)
 	}
 
 	// CommonJS declarations can describe module.exports with named exports,
@@ -340,22 +378,245 @@ func (local *localExports) appendExportDeclaration(exportDecl *ast.ExportDeclara
 	}
 }
 
-func importBinding(sourceProgram *program.Program, sourceFile *ast.SourceFile, settings *ModuleSettings, importDecl *ast.ImportDeclaration) importedModule {
-	binding := importedModule{}
-	if importDecl == nil || importDecl.ImportClause == nil {
-		return binding
+func (local *localExports) hasLocalIdentExport() bool {
+	for _, step := range local.Steps {
+		switch step.Kind {
+		case exportStepLocalDefault:
+			if step.Local != "" {
+				return true
+			}
+		case exportStepNamed:
+			if !step.FromModule {
+				for _, spec := range step.Specs {
+					if spec.LocalIdent != "" {
+						return true
+					}
+				}
+			}
+		}
 	}
-	binding.Link = resolveExportLink(sourceProgram, sourceFile, settings, modules.SourceFromSpecifier(importDecl.ModuleSpecifier))
+	return false
+}
 
+type namespaceImportDecl struct {
+	declIdx int
+	name    string
+	decl    *ast.ImportDeclaration
+}
+
+func (local *localExports) populateImports(
+	sourceProgram *program.Program,
+	sourceFile *ast.SourceFile,
+	settings *ModuleSettings,
+	syntaxList []exportStatement,
+	importCount int,
+	namespaceImportCount int,
+	firstNamespaceIdx int,
+	firstNamespaceName string,
+	firstNamespaceDecl *ast.ImportDeclaration,
+) {
+	switch namespaceImportCount {
+	case 0:
+		local.sourceFile = sourceFile
+		local.importDecls = collectImportDecls(syntaxList, importCount)
+	case 1:
+		if local.exportsLocalIdent(firstNamespaceName) {
+			local.Imports = []importedModule{importBinding(sourceProgram, sourceFile, settings, firstNamespaceDecl)}
+			if importCount == 1 {
+				local.resolvedImports = local.Imports
+				return
+			}
+			local.resolvedIndices = []int{firstNamespaceIdx}
+		} else if importCount == 1 {
+			local.sourceFile = sourceFile
+			local.importDecls = []*ast.ImportDeclaration{firstNamespaceDecl}
+			return
+		}
+		local.sourceFile = sourceFile
+		local.importDecls = collectImportDecls(syntaxList, importCount)
+	default:
+		nsDecls := make([]namespaceImportDecl, 0, namespaceImportCount)
+		matchedNames := make(map[string]bool, namespaceImportCount)
+		var importDecls []*ast.ImportDeclaration
+		if namespaceImportCount < importCount {
+			importDecls = make([]*ast.ImportDeclaration, 0, importCount)
+		}
+		declIdx := 0
+		for _, syntax := range syntaxList {
+			if syntax.statement.Kind != ast.KindImportDeclaration {
+				continue
+			}
+			decl := syntax.statement.AsImportDeclaration()
+			if decl == nil || decl.ImportClause == nil {
+				continue
+			}
+			if importDecls != nil {
+				importDecls = append(importDecls, decl)
+			}
+			if ns := importNamespaceName(decl); ns != "" {
+				nsDecls = append(nsDecls, namespaceImportDecl{declIdx: declIdx, name: ns, decl: decl})
+				matchedNames[ns] = false
+			}
+			declIdx++
+		}
+		if local.markExportedNames(matchedNames) {
+			matchedSlots := 0
+			for _, slot := range nsDecls {
+				if matchedNames[slot.name] {
+					matchedSlots++
+				}
+			}
+			local.Imports = make([]importedModule, 0, matchedSlots)
+			if matchedSlots < importCount {
+				local.resolvedIndices = make([]int, 0, matchedSlots)
+			}
+			for _, slot := range nsDecls {
+				if !matchedNames[slot.name] {
+					continue
+				}
+				local.Imports = append(local.Imports, importBinding(sourceProgram, sourceFile, settings, slot.decl))
+				if matchedSlots < importCount {
+					local.resolvedIndices = append(local.resolvedIndices, slot.declIdx)
+				}
+			}
+			if matchedSlots == importCount {
+				local.resolvedImports = local.Imports
+				return
+			}
+		}
+		if importDecls == nil {
+			importDecls = make([]*ast.ImportDeclaration, len(nsDecls))
+			for i, slot := range nsDecls {
+				importDecls[i] = slot.decl
+			}
+		}
+		local.sourceFile = sourceFile
+		local.importDecls = importDecls
+	}
+}
+
+func collectImportDecls(syntaxList []exportStatement, importCount int) []*ast.ImportDeclaration {
+	decls := make([]*ast.ImportDeclaration, 0, importCount)
+	for _, syntax := range syntaxList {
+		if syntax.statement.Kind != ast.KindImportDeclaration {
+			continue
+		}
+		if decl := syntax.statement.AsImportDeclaration(); decl != nil && decl.ImportClause != nil {
+			decls = append(decls, decl)
+		}
+	}
+	return decls
+}
+
+func (local *localExports) exportsLocalIdent(ident string) bool {
+	for _, step := range local.Steps {
+		switch step.Kind {
+		case exportStepLocalDefault:
+			if step.Local == ident {
+				return true
+			}
+		case exportStepNamed:
+			if !step.FromModule {
+				for _, spec := range step.Specs {
+					if spec.LocalIdent == ident {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (local *localExports) markExportedNames(matchedNames map[string]bool) bool {
+	remaining := len(matchedNames)
+	anyMatched := false
+	for _, step := range local.Steps {
+		switch step.Kind {
+		case exportStepLocalDefault:
+			if step.Local != "" {
+				if matched, ok := matchedNames[step.Local]; ok && !matched {
+					matchedNames[step.Local] = true
+					anyMatched = true
+					remaining--
+					if remaining == 0 {
+						return true
+					}
+				}
+			}
+		case exportStepNamed:
+			if !step.FromModule {
+				for _, spec := range step.Specs {
+					if spec.LocalIdent == "" {
+						continue
+					}
+					if matched, ok := matchedNames[spec.LocalIdent]; ok && !matched {
+						matchedNames[spec.LocalIdent] = true
+						anyMatched = true
+						remaining--
+						if remaining == 0 {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return anyMatched
+}
+
+// resolvedImportsFor resolves the file's clause-bearing import declarations in
+// source order on first demand, reusing any re-exported namespace bindings
+// already resolved during collectLocalExports. Walking them in order when
+// ExportMap evaluates a local identifier export preserves upstream cyclic
+// partial-map visibility.
+func (local *localExports) resolvedImportsFor(sourceProgram *program.Program, settings *ModuleSettings) []importedModule {
+	if local == nil {
+		return nil
+	}
+	if len(local.importDecls) == 0 {
+		return local.resolvedImports
+	}
+	local.importsOnce.Do(func() {
+		resolved := make([]importedModule, len(local.importDecls))
+		preIdx := 0
+		for i, decl := range local.importDecls {
+			if preIdx < len(local.resolvedIndices) && local.resolvedIndices[preIdx] == i {
+				resolved[i] = local.Imports[preIdx]
+				preIdx++
+				continue
+			}
+			resolved[i] = importBinding(sourceProgram, local.sourceFile, settings, decl)
+		}
+		local.resolvedImports = resolved
+		local.resolvedIndices = nil
+	})
+	return local.resolvedImports
+}
+
+func importNamespaceName(importDecl *ast.ImportDeclaration) string {
+	if importDecl == nil || importDecl.ImportClause == nil {
+		return ""
+	}
 	importClause := importDecl.ImportClause.AsImportClause()
 	if importClause == nil || importClause.NamedBindings == nil || importClause.NamedBindings.Kind != ast.KindNamespaceImport {
-		return binding
+		return ""
 	}
 	namespaceImport := importClause.NamedBindings.AsNamespaceImport()
 	if namespaceImport != nil && namespaceImport.Name() != nil {
-		binding.NamespaceName = namespaceImport.Name().Text()
+		return namespaceImport.Name().Text()
 	}
-	return binding
+	return ""
+}
+
+func importBinding(sourceProgram *program.Program, sourceFile *ast.SourceFile, settings *ModuleSettings, importDecl *ast.ImportDeclaration) importedModule {
+	if importDecl == nil || importDecl.ImportClause == nil {
+		return importedModule{}
+	}
+	return importedModule{
+		Link:          resolveExportLink(sourceProgram, sourceFile, settings, modules.SourceFromSpecifier(importDecl.ModuleSpecifier)),
+		NamespaceName: importNamespaceName(importDecl),
+	}
 }
 
 // resolveExportLink answers what getExportMap would answer for one specifier,

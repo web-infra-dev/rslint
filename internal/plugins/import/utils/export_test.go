@@ -1,5 +1,56 @@
 package utils
 
+import (
+	"sync"
+	"testing"
+
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
+	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/utils/modules"
+)
+
 // CompileModuleSettings gives external tests the compiled form of raw
 // `import/` settings, which production callers reach through SettingsFor.
 var CompileModuleSettings = compileModuleSettings
+
+// CollectLocalExportsForTest exercises collectLocalExports directly in
+// benchmarks without growing the Program-scoped ModuleIndex cache.
+func CollectLocalExportsForTest(sourceProgram *program.Program, sourceFile *ast.SourceFile, settings *ModuleSettings) int {
+	return len(collectLocalExports(sourceProgram, sourceFile, settings).Imports)
+}
+
+// ExportLookupRootLocalForTest returns lookup's cached root *localExports (or
+// untyped nil when rootLocal has not been loaded yet).
+func ExportLookupRootLocalForTest(lookup ExportLookup) any {
+	if lookup.rootLocal == nil {
+		return nil
+	}
+	return lookup.rootLocal
+}
+
+var (
+	resolveObserversOnce sync.Once
+	resolveObservers     collections.SyncMap[*program.Program, func(*ast.SourceFile, modules.Source)]
+)
+
+// ObserveModuleResolutionsForTest invokes fn for every Program.ResolveModule
+// call made by import/utils against sourceProgram during t.
+func ObserveModuleResolutionsForTest(
+	t testing.TB,
+	sourceProgram *program.Program,
+	fn func(origin *ast.SourceFile, source modules.Source),
+) {
+	resolveObserversOnce.Do(func() {
+		dispatch := func(prog *program.Program, origin *ast.SourceFile, source modules.Source) {
+			if observer, ok := resolveObservers.Load(prog); ok && observer != nil {
+				observer(origin, source)
+			}
+		}
+		resolveModuleObserver.Store(&dispatch)
+	})
+	resolveObservers.Store(sourceProgram, fn)
+	t.Cleanup(func() {
+		resolveObservers.Delete(sourceProgram)
+	})
+}

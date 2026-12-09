@@ -152,6 +152,11 @@ func (resolver *nodeResolver) resolveRequest(name string) Result {
 		// Module search directories govern bare packages, not local files.
 		folders = []string{"node_modules"}
 	}
+	conditionsKey := encodeConditionsKey(options.Conditions)
+	var packageCache *packageJSONCache
+	if resolver.fs == nil {
+		packageCache = packageJSONCacheFor(p)
+	}
 	var resolveError string
 	var recursive bool
 	var terminal bool
@@ -191,6 +196,7 @@ bases:
 		for _, folder := range folders {
 			view := &nodeResolutionFS{
 				FS: resolver.filesystem(), folder: folder, base: base, options: options, resolver: resolver,
+				conditionsKey: conditionsKey, packageCache: packageCache,
 				explicitExtension: path.Ext(name), resolved: map[string]string{},
 				request:        name,
 				noModuleSearch: len(options.Modules) == 0 && !tspath.IsExternalModuleNameRelative(name),
@@ -241,11 +247,7 @@ bases:
 				}
 				packageName, _ := module.ParsePackageName(request)
 				subpath := "." + strings.TrimPrefix(request, packageName)
-				conditions, err := json.Marshal(options.Conditions)
-				if err != nil {
-					return Result{Error: err.Error()}
-				}
-				resolveError = `"` + subpath + `" is not exported under the conditions ` + string(conditions) + " from package " + tspath.GetDirectoryPath(view.exportsFile) + " (see exports field in " + view.exportsFile + ")"
+				resolveError = `"` + subpath + `" is not exported under the conditions ` + conditionsKey + " from package " + tspath.GetDirectoryPath(view.exportsFile) + " (see exports field in " + view.exportsFile + ")"
 				if view.unresolved {
 					missingExport = true
 					resolveError = "Package path " + subpath + " is exported from package " + tspath.GetDirectoryPath(view.exportsFile) + ", but no valid target file was found (see exports field in " + view.exportsFile + ")"
@@ -288,6 +290,8 @@ type nodeResolutionFS struct {
 	base              string
 	options           Options
 	resolver          *nodeResolver
+	conditionsKey     string
+	packageCache      *packageJSONCache
 	resourceSuffix    string
 	failure           Result
 	explicitExtension string
@@ -456,7 +460,7 @@ func (f *nodeResolutionFS) FileExists(path tspath.RootedFilePath) bool {
 		f.builtin = true
 		return true
 	case strings.HasSuffix(physical, "/package.json"):
-		return f.baseFileExists(physical)
+		return f.hasCachedPackageJSON(physical) || f.baseFileExists(physical)
 	case strings.HasSuffix(physical, nodeDirectoryExportSuffix):
 		if f.options.AliasPackageTargets && !f.options.NodeExports {
 			target := tspath.RemoveTrailingDirectorySeparator(strings.TrimSuffix(physical, nodeDirectoryExportSuffix))

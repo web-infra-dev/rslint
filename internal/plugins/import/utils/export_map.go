@@ -382,7 +382,7 @@ func (builder *exportBuilder) namespaceImportMeta(local *localExports, localName
 	if localName == "" {
 		return nil, false
 	}
-	for _, binding := range local.Imports {
+	for _, binding := range local.resolvedImportsFor(builder.program(), builder.index.settings) {
 		if !binding.Link.Resolved {
 			continue
 		}

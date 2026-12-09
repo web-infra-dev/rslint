@@ -3,7 +3,10 @@ package utils_test
 import (
 	"fmt"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"weak"
@@ -191,12 +194,12 @@ func exportMapNames(exportMap *import_utils.ExportMap, candidates []string) map[
 // returns a context per entry file. Everything derived from a Program is
 // shared by every context over it, so these see each other's work the way two
 // files of one lint run do.
-func contextsForFiles(t *testing.T, files map[string]string, entries ...string) []rule.RuleContext {
+func contextsForFiles(t testing.TB, files map[string]string, entries ...string) []rule.RuleContext {
 	contexts, _ := contextsForFilesWithCompiler(t, files, entries...)
 	return contexts
 }
 
-func contextsForFilesWithCompiler(t *testing.T, files map[string]string, entries ...string) ([]rule.RuleContext, *compiler.Program) {
+func contextsForFilesWithCompiler(t testing.TB, files map[string]string, entries ...string) ([]rule.RuleContext, *compiler.Program) {
 	t.Helper()
 
 	rootDir := fixtures.GetRootDir()
@@ -223,7 +226,7 @@ func contextsForFilesWithCompiler(t *testing.T, files map[string]string, entries
 	return contexts, program
 }
 
-func firstImportSpecifier(t *testing.T, sourceFile *ast.SourceFile) *ast.Node {
+func firstImportSpecifier(t testing.TB, sourceFile *ast.SourceFile) *ast.Node {
 	t.Helper()
 	for _, stmt := range sourceFile.Statements.Nodes {
 		if stmt == nil || stmt.Kind != ast.KindImportDeclaration {
@@ -406,4 +409,556 @@ func TestIndexReleasesItsProgram(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("the import index outlived its program")
+}
+
+func diamondBarrelFiles(depth int) map[string]string {
+	files := map[string]string{
+		"diamond-entry.ts": `import { leafValue } from "./diamond-0";`,
+		"diamond-leaf.ts":  `export const leafValue = 1;`,
+	}
+	for level := range depth {
+		next := "diamond-leaf"
+		if level+1 < depth {
+			next = fmt.Sprintf("diamond-%d", level+1)
+		}
+		left := fmt.Sprintf("diamond-%d-left", level)
+		right := fmt.Sprintf("diamond-%d-right", level)
+		files[fmt.Sprintf("diamond-%d.ts", level)] = fmt.Sprintf("export * from './%s';\nexport * from './%s';\n", left, right)
+		files[left+".ts"] = fmt.Sprintf("export * from './%s';\n", next)
+		files[right+".ts"] = fmt.Sprintf("export * from './%s';\n", next)
+	}
+	return files
+}
+
+func TestHasExportDiamondBarrels(t *testing.T) {
+	t.Parallel()
+
+	// Depth 24 yields 2^24 paths if failed star branches unmark visited pairs.
+	files := diamondBarrelFiles(24)
+	files["diamond-0.ts"] += "export * from './diamond-cycle-a';\n"
+	files["diamond-cycle-a.ts"] = "export * from './diamond-cycle-b';\n"
+	files["diamond-cycle-b.ts"] = "export * from './diamond-0';\n"
+
+	ctx := contextsForFiles(t, files, "diamond-entry.ts")[0]
+	source := modules.SourceFromSpecifier(firstImportSpecifier(t, ctx.SourceFile))
+
+	if found, ok := import_utils.HasExport(ctx, source, "leafValue"); !ok || !found {
+		t.Fatalf("HasExport(leafValue) = (%v, %v), want (true, true)", found, ok)
+	}
+	if found, ok := import_utils.HasExport(ctx, source, "absent"); !ok || found {
+		t.Fatalf("HasExport(absent) = (%v, %v), want (false, true)", found, ok)
+	}
+	if found, ok := import_utils.HasDefaultExport(ctx, source); !ok || found {
+		t.Fatalf("HasDefaultExport = (%v, %v), want (false, true)", found, ok)
+	}
+}
+
+func BenchmarkHasExportDiamondBarrels(b *testing.B) {
+	ctx := contextsForFiles(b, diamondBarrelFiles(20), "diamond-entry.ts")[0]
+	source := modules.SourceFromSpecifier(firstImportSpecifier(b, ctx.SourceFile))
+
+	b.Run("Absent", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if found, ok := import_utils.HasExport(ctx, source, "absent"); !ok || found {
+				b.Fatalf("HasExport(absent) = (%v, %v)", found, ok)
+			}
+		}
+	})
+	b.Run("Present", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if found, ok := import_utils.HasExport(ctx, source, "leafValue"); !ok || !found {
+				b.Fatalf("HasExport(leafValue) = (%v, %v)", found, ok)
+			}
+		}
+	})
+}
+
+func TestLocalExportsLazyImportsConcurrencyAndParity(t *testing.T) {
+	t.Parallel()
+
+	files := map[string]string{
+		"lazy-entry.ts": `import * as mod from "./lazy-barrel";`,
+		"lazy-barrel.ts": `
+import { earlyValue } from "./lazy-early";
+import * as ns from "./lazy-leaf";
+const localConst = earlyValue;
+export { localConst as plain, ns as forwarded };
+export default ns;
+export const afterReexport = 2;
+`,
+		"lazy-early.ts": `export * from "./lazy-barrel"; export const earlyValue = 1;`,
+		"lazy-leaf.ts":  `export const member = 42;`,
+	}
+	ctx := contextsForFiles(t, files, "lazy-entry.ts")[0]
+	source := modules.SourceFromSpecifier(firstImportSpecifier(t, ctx.SourceFile))
+
+	var group sync.WaitGroup
+	for range 8 {
+		group.Go(func() {
+			if names := import_utils.GetLocalExportNames(ctx, source); !slices.Equal(names, []string{"plain", "forwarded", "default", "afterReexport"}) {
+				t.Errorf("GetLocalExportNames = %v", names)
+			}
+			if found, _ := import_utils.FindExport(ctx, source, "plain"); !found {
+				t.Error("FindExport(plain) = false, want true")
+			}
+			if !import_utils.MayHaveNamespaceExport(ctx, source, "forwarded") || !import_utils.MayHaveNamespaceExport(ctx, source, "default") {
+				t.Error("MayHaveNamespaceExport lost locally re-exported namespace")
+			}
+			if import_utils.MayHaveNamespaceExport(ctx, source, "plain") {
+				t.Error("MayHaveNamespaceExport failed to exclude non-namespace local export")
+			}
+			exports, ok := import_utils.GetExportMap(ctx, source)
+			if !ok {
+				t.Error("GetExportMap returned false")
+				return
+			}
+			if forwarded := exports.Get("forwarded"); forwarded == nil || forwarded.Namespace == nil || !forwarded.Namespace.Has("member") {
+				t.Error("forwarded export lost namespace metadata")
+			}
+			if def := exports.Get("default"); def == nil || def.Namespace == nil || !def.Namespace.Has("member") {
+				t.Error("default export lost namespace metadata")
+			}
+		})
+	}
+	group.Wait()
+}
+
+func TestResolveExportLookupMatchesFindExport(t *testing.T) {
+	t.Parallel()
+
+	rootDir := fixtures.GetRootDir()
+	files := map[string]string{
+		"batch-entry.ts": `
+import { present } from "./batch-barrel";
+import data from "./batch-barrel" with { type: "json" };
+import cjs from "./common";
+import missing from "./does-not-exist";
+`,
+		"batch-barrel.ts": `
+export const present = 1;
+export { missingOne as brokenA, missingTwo as brokenB } from "./batch-mid";
+export * from "./batch-star";
+`,
+		"batch-mid.ts":  `export { absent as missingOne, absent as missingTwo } from "./batch-leaf";`,
+		"batch-leaf.ts": `export const leafOnly = 1;`,
+		"batch-star.ts": `export const fromStar = 2;`,
+	}
+	ctx := contextsForFiles(t, files, "batch-entry.ts")[0]
+	var specifiers []*ast.Node
+	for _, stmt := range ctx.SourceFile.Statements.Nodes {
+		if stmt != nil && stmt.Kind == ast.KindImportDeclaration {
+			specifiers = append(specifiers, stmt.AsImportDeclaration().ModuleSpecifier)
+		}
+	}
+	if len(specifiers) != 4 {
+		t.Fatalf("expected 4 imports, got %d", len(specifiers))
+	}
+
+	names := []string{"present", "fromStar", "brokenA", "brokenB", "directMissing", "default"}
+	for _, spec := range specifiers {
+		source := modules.SourceFromSpecifier(spec)
+		lookup := import_utils.ResolveExportLookup(ctx, source)
+		for _, name := range names {
+			gotFound, gotPath := lookup.Find(name)
+			wantFound, wantPath := import_utils.FindExport(ctx, source, name)
+			if gotFound != wantFound || (gotPath == nil) != (wantPath == nil) || !slices.Equal(gotPath, wantPath) {
+				t.Fatalf("spec %s name %q: lookup.Find = (%v, %v), FindExport = (%v, %v)", spec.Text(), name, gotFound, gotPath, wantFound, wantPath)
+			}
+		}
+	}
+	// Ensure multi-hop failure paths are preserved independently across queries.
+	barrelLookup := import_utils.ResolveExportLookup(ctx, modules.SourceFromSpecifier(specifiers[0]))
+	wantChain := []string{
+		tspath.ResolvePath(rootDir.Dir, "batch-barrel.ts"),
+		tspath.ResolvePath(rootDir.Dir, "batch-mid.ts"),
+		tspath.ResolvePath(rootDir.Dir, "batch-leaf.ts"),
+	}
+	for _, broken := range []string{"brokenA", "brokenB"} {
+		found, path := barrelLookup.Find(broken)
+		if found || !slices.Equal(path, wantChain) {
+			t.Fatalf("barrelLookup.Find(%q) = (%v, %v), want (false, %v)", broken, found, path, wantChain)
+		}
+	}
+}
+
+func namespaceReexportBarrelFiles(count int) map[string]string {
+	files := make(map[string]string, count+2)
+	files["ns-entry.ts"] = `import * as all from "./ns-barrel";`
+	var imports strings.Builder
+	var specs strings.Builder
+	specs.WriteString("export { ")
+	for i := range count {
+		leaf := fmt.Sprintf("ns-leaf-%d", i)
+		name := fmt.Sprintf("ns%04d", i)
+		files[leaf+".ts"] = fmt.Sprintf("export const value%d = %d;", i, i)
+		fmt.Fprintf(&imports, "import * as %s from './%s';\n", name, leaf)
+		if i > 0 {
+			specs.WriteString(", ")
+		}
+		specs.WriteString(name)
+	}
+	specs.WriteString(" };\nexport default ns0000;\n")
+	files["ns-barrel.ts"] = imports.String() + specs.String()
+	return files
+}
+
+func TestLocalExportsManyNamespaceReexports(t *testing.T) {
+	t.Parallel()
+
+	const count = 256
+	ctx := contextsForFiles(t, namespaceReexportBarrelFiles(count), "ns-entry.ts")[0]
+	source := modules.SourceFromSpecifier(firstImportSpecifier(t, ctx.SourceFile))
+
+	for _, name := range []string{"ns0000", "ns0127", "ns0255", "default"} {
+		if !import_utils.MayHaveNamespaceExport(ctx, source, name) {
+			t.Fatalf("MayHaveNamespaceExport(%q) = false, want true", name)
+		}
+	}
+	exports, ok := import_utils.GetExportMap(ctx, source)
+	if !ok {
+		t.Fatal("GetExportMap returned false")
+	}
+	if meta := exports.Get("ns0255"); meta == nil || meta.Namespace == nil || !meta.Namespace.Has("value255") {
+		t.Fatal("ns0255 lost namespace metadata")
+	}
+	if def := exports.Get("default"); def == nil || def.Namespace == nil || !def.Namespace.Has("value0") {
+		t.Fatal("default export lost namespace metadata")
+	}
+}
+
+func BenchmarkCollectLocalExportsNamespaceReexports(b *testing.B) {
+	const count = 2048
+	contexts, raw := contextsForFilesWithCompiler(b, namespaceReexportBarrelFiles(count), "ns-entry.ts")
+	rootDir := fixtures.GetRootDir()
+	barrel := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "ns-barrel.ts")))
+	if barrel == nil {
+		b.Fatal("ns-barrel.ts was not parsed")
+	}
+	settings := import_utils.SettingsFor(contexts[0])
+	// Warm syntax and module resolution caches once before timing collection.
+	if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != count {
+		b.Fatalf("warm CollectLocalExportsForTest = %d, want %d", got, count)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != count {
+			b.Fatalf("CollectLocalExportsForTest = %d, want %d", got, count)
+		}
+	}
+}
+
+func TestResolveExportLookupNodeDefaultSkipsBarrelReexports(t *testing.T) {
+	t.Parallel()
+
+	root := fixtures.GetRootDir()
+	entryPath := tspath.ResolvePath(root.Dir, "node-default-entry.mts")
+	barrelPath := tspath.ResolvePath(root.Dir, "node-default-barrel.cts")
+	leafPrefix := tspath.ResolvePath(root.Dir, "node-default-leaf-")
+
+	const leaves = 128
+	overlay := map[string]string{
+		entryPath: `export { default } from "./node-default-barrel.cjs";`,
+	}
+	roots := []string{entryPath, barrelPath}
+	var barrelCode strings.Builder
+	barrelCode.WriteString("export const directNamed = 1;\n")
+	for i := range leaves {
+		fmt.Fprintf(&barrelCode, "export * from './node-default-leaf-%d.cjs';\n", i)
+		leafPath := fmt.Sprintf("%s%d.cts", leafPrefix, i)
+		overlay[leafPath] = fmt.Sprintf("export const leafExport%d = %d;\n", i, i)
+		roots = append(roots, leafPath)
+	}
+	overlay[barrelPath] = barrelCode.String()
+
+	fs := rslint_utils.NewOverlayVFS(root.FS, overlay)
+	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames: roots,
+		Host:          rslint_utils.CreateCompilerHost(root.Dir, fs),
+		CompilerOptions: &core.CompilerOptions{
+			Module: core.ModuleKindNodeNext,
+			NoLib:  core.TSTrue,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+	entryFile := sourceProgram.GetSourceFile(entryPath)
+	if entryFile == nil || entryFile.Statements == nil || len(entryFile.Statements.Nodes) == 0 {
+		t.Fatal("entry.mts was not parsed")
+	}
+	exportSpec := entryFile.Statements.Nodes[0].AsExportDeclaration().ModuleSpecifier
+
+	ctx := (rule.RuleContext{SourceFile: entryFile}).WithProgram(sourceProgram)
+	lookup := import_utils.ResolveExportLookup(ctx, modules.SourceFromSpecifier(exportSpec))
+	if got := import_utils.ExportLookupRootLocalForTest(lookup); got != nil {
+		t.Fatalf("ResolveExportLookup eagerly loaded rootLocal: %v", got)
+	}
+
+	found, path := lookup.Find("default")
+	if !found || !slices.Equal(path, []string{barrelPath}) {
+		t.Fatalf("lookup.Find(default) = (%v, %v), want (true, [%s])", found, path, barrelPath)
+	}
+	if got := import_utils.ExportLookupRootLocalForTest(lookup); got != nil {
+		t.Fatalf("NodeDefault lookup loaded barrel rootLocal (%v), resolving outgoing re-exports unnecessarily", got)
+	}
+
+	// Subsequent named queries on the same lookup lazily populate and reuse rootLocal.
+	if found, _ := lookup.Find("leafExport127"); !found {
+		t.Fatal("lookup.Find(leafExport127) = false, want true")
+	}
+	loaded := import_utils.ExportLookupRootLocalForTest(lookup)
+	if loaded == nil {
+		t.Fatal("expected named lookup on barrel to populate rootLocal")
+	}
+	if found, _ := lookup.Find("directNamed"); !found {
+		t.Fatal("lookup.Find(directNamed) = false, want true")
+	}
+	if afterSecond := import_utils.ExportLookupRootLocalForTest(lookup); afterSecond != loaded {
+		t.Fatalf("second named lookup replaced cached rootLocal (%p -> %p)", loaded, afterSecond)
+	}
+}
+
+func mixedNamespaceReexportBarrelFiles(namespaceCount int, namedFirst bool) map[string]string {
+	files := make(map[string]string, namespaceCount+3)
+	files["mixed-entry.ts"] = `import * as all from "./mixed-barrel";`
+	files["mixed-helper.ts"] = `export const helper = 99;`
+
+	var imports strings.Builder
+	if namedFirst {
+		imports.WriteString("import { helper } from './mixed-helper';\n")
+	}
+	var specs strings.Builder
+	specs.WriteString("export { ")
+	for i := range namespaceCount {
+		leaf := fmt.Sprintf("mixed-leaf-%d", i)
+		name := fmt.Sprintf("ns%04d", i)
+		files[leaf+".ts"] = fmt.Sprintf("export const value%d = %d;", i, i)
+		fmt.Fprintf(&imports, "import * as %s from './%s';\n", name, leaf)
+		if i > 0 {
+			specs.WriteString(", ")
+		}
+		specs.WriteString(name)
+	}
+	if !namedFirst {
+		imports.WriteString("import { helper } from './mixed-helper';\n")
+	}
+	specs.WriteString(" };\nexport const stamp = helper;\n")
+	files["mixed-barrel.ts"] = imports.String() + specs.String()
+	return files
+}
+
+func TestMixedNamespaceReexportResolvesEachImportOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name           string
+		namespaceCount int
+		namedFirst     bool
+	}{
+		{name: "single-namespace-first", namespaceCount: 1, namedFirst: false},
+		{name: "single-namespace-after-named", namespaceCount: 1, namedFirst: true},
+		{name: "many-namespaces-and-named", namespaceCount: 128, namedFirst: false},
+		{name: "many-namespaces-after-named", namespaceCount: 128, namedFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			contexts, raw := contextsForFilesWithCompiler(t, mixedNamespaceReexportBarrelFiles(tc.namespaceCount, tc.namedFirst), "mixed-entry.ts")
+			ctx := contexts[0]
+			rootDir := fixtures.GetRootDir()
+			barrel := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "mixed-barrel.ts")))
+			if barrel == nil {
+				t.Fatal("mixed-barrel.ts was not parsed")
+			}
+
+			var barrelResolutions atomic.Int64
+			var mu sync.Mutex
+			perSpecifier := make(map[string]int, tc.namespaceCount+1)
+			import_utils.ObserveModuleResolutionsForTest(t, ctx.Program(), func(origin *ast.SourceFile, source modules.Source) {
+				if origin != barrel {
+					return
+				}
+				barrelResolutions.Add(1)
+				if spec := source.Specifier(); spec != nil {
+					mu.Lock()
+					perSpecifier[spec.Text()]++
+					mu.Unlock()
+				}
+			})
+
+			source := modules.SourceFromSpecifier(firstImportSpecifier(t, ctx.SourceFile))
+			lastNS := fmt.Sprintf("ns%04d", tc.namespaceCount-1)
+			if !import_utils.MayHaveNamespaceExport(ctx, source, lastNS) {
+				t.Fatalf("MayHaveNamespaceExport(%q) = false, want true", lastNS)
+			}
+			if got := barrelResolutions.Load(); got != int64(tc.namespaceCount) {
+				t.Fatalf("resolutions from barrel during MayHaveNamespaceExport = %d, want %d", got, tc.namespaceCount)
+			}
+
+			exports, ok := import_utils.GetExportMap(ctx, source)
+			if !ok {
+				t.Fatal("GetExportMap returned false")
+			}
+			wantMember := fmt.Sprintf("value%d", tc.namespaceCount-1)
+			if meta := exports.Get(lastNS); meta == nil || meta.Namespace == nil || !meta.Namespace.Has(wantMember) {
+				t.Fatalf("%s lost namespace member %q", lastNS, wantMember)
+			}
+			if !exports.Has("stamp") {
+				t.Fatal("export map missing stamp")
+			}
+			wantTotal := int64(tc.namespaceCount + 1)
+			if got := barrelResolutions.Load(); got != wantTotal {
+				t.Fatalf("total resolutions from barrel across MayHaveNamespaceExport + GetExportMap = %d, want %d", got, wantTotal)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for spec, count := range perSpecifier {
+				if count != 1 {
+					t.Fatalf("specifier %q resolved %d times from barrel, want 1", spec, count)
+				}
+			}
+		})
+	}
+}
+
+func privateNamespaceExportFiles(namespaceImports, exportCount int) map[string]string {
+	files := make(map[string]string, namespaceImports+2)
+	files["private-ns-entry.ts"] = `import * as all from "./private-ns-barrel";`
+
+	var code strings.Builder
+	for i := range namespaceImports {
+		helperFile := fmt.Sprintf("private-ns-helper-%d", i)
+		files[helperFile+".ts"] = "export function make(n: number) { return n; }"
+		fmt.Fprintf(&code, "import * as helpers%d from './%s';\n", i, helperFile)
+	}
+	var specs strings.Builder
+	specs.WriteString("export { ")
+	for i := range exportCount {
+		name := fmt.Sprintf("value%04d", i)
+		if namespaceImports > 0 {
+			fmt.Fprintf(&code, "const %s = helpers0.make(%d);\n", name, i)
+		} else {
+			fmt.Fprintf(&code, "const %s = %d;\n", name, i)
+		}
+		if i > 0 {
+			specs.WriteString(", ")
+		}
+		specs.WriteString(name)
+	}
+	specs.WriteString(" };\n")
+	code.WriteString(specs.String())
+	files["private-ns-barrel.ts"] = code.String()
+	return files
+}
+
+func TestCollectLocalExportsPrivateNamespace(t *testing.T) {
+	t.Parallel()
+
+	for _, nsCount := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("namespaces-%d", nsCount), func(t *testing.T) {
+			t.Parallel()
+
+			const exportCount = 2048
+			contexts, raw := contextsForFilesWithCompiler(t, privateNamespaceExportFiles(nsCount, exportCount), "private-ns-entry.ts")
+			ctx := contexts[0]
+			rootDir := fixtures.GetRootDir()
+			barrel := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "private-ns-barrel.ts")))
+			if barrel == nil {
+				t.Fatal("private-ns-barrel.ts was not parsed")
+			}
+			settings := import_utils.SettingsFor(ctx)
+			// Warm syntax cache once before observing collection behavior.
+			if got := import_utils.CollectLocalExportsForTest(ctx.Program(), barrel, settings); got != 0 {
+				t.Fatalf("warm CollectLocalExportsForTest = %d, want 0", got)
+			}
+
+			var barrelResolutions atomic.Int64
+			import_utils.ObserveModuleResolutionsForTest(t, ctx.Program(), func(origin *ast.SourceFile, _ modules.Source) {
+				if origin == barrel {
+					barrelResolutions.Add(1)
+				}
+			})
+			if got := import_utils.CollectLocalExportsForTest(ctx.Program(), barrel, settings); got != 0 {
+				t.Fatalf("CollectLocalExportsForTest = %d, want 0", got)
+			}
+			if got := barrelResolutions.Load(); got != 0 {
+				t.Fatalf("collectLocalExports resolved %d private imports, want 0", got)
+			}
+
+			source := modules.SourceFromSpecifier(firstImportSpecifier(t, ctx.SourceFile))
+			if import_utils.MayHaveNamespaceExport(ctx, source, "value0000") {
+				t.Fatal("MayHaveNamespaceExport(value0000) = true, want false")
+			}
+			if !import_utils.MayHaveExport(ctx, source, "value2047") {
+				t.Fatal("MayHaveExport(value2047) = false, want true")
+			}
+			exports, ok := import_utils.GetExportMap(ctx, source)
+			if !ok || exports.Size() != exportCount {
+				t.Fatalf("GetExportMap size = %d (ok=%v), want %d", exports.Size(), ok, exportCount)
+			}
+		})
+	}
+}
+
+func TestCollectLocalExportsPrivateNamespaceAllocs(t *testing.T) {
+	// Intentionally non-parallel so TotalAlloc reflects only this goroutine.
+	const (
+		exportCount = 2048
+		runs        = 64
+	)
+	for _, nsCount := range []int{0, 1, 2} {
+		contexts, raw := contextsForFilesWithCompiler(t, privateNamespaceExportFiles(nsCount, exportCount), "private-ns-entry.ts")
+		rootDir := fixtures.GetRootDir()
+		barrel := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "private-ns-barrel.ts")))
+		if barrel == nil {
+			t.Fatal("private-ns-barrel.ts was not parsed")
+		}
+		settings := import_utils.SettingsFor(contexts[0])
+		if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != 0 {
+			t.Fatalf("warm CollectLocalExportsForTest = %d, want 0", got)
+		}
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range runs {
+			if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != 0 {
+				t.Fatalf("CollectLocalExportsForTest = %d, want 0", got)
+			}
+		}
+		runtime.ReadMemStats(&after)
+		bytesPerRun := (after.TotalAlloc - before.TotalAlloc) / runs
+		// Indexing all 2,048 local exports allocated >100 KB per collection;
+		// indexing only namespace imports keeps collection under ~400 B (even with -race).
+		if bytesPerRun > 4096 {
+			t.Fatalf("nsCount=%d allocated %d B/op for %d local exports, want <= 4096 B/op", nsCount, bytesPerRun, exportCount)
+		}
+	}
+}
+
+func BenchmarkCollectLocalExportsPrivateNamespace(b *testing.B) {
+	const exportCount = 2048
+	for _, nsCount := range []int{0, 1, 2} {
+		b.Run(fmt.Sprintf("Namespaces%d", nsCount), func(b *testing.B) {
+			contexts, raw := contextsForFilesWithCompiler(b, privateNamespaceExportFiles(nsCount, exportCount), "private-ns-entry.ts")
+			rootDir := fixtures.GetRootDir()
+			barrel := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "private-ns-barrel.ts")))
+			if barrel == nil {
+				b.Fatal("private-ns-barrel.ts was not parsed")
+			}
+			settings := import_utils.SettingsFor(contexts[0])
+			if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != 0 {
+				b.Fatalf("warm CollectLocalExportsForTest = %d, want 0", got)
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != 0 {
+					b.Fatalf("CollectLocalExportsForTest = %d, want 0", got)
+				}
+			}
+		})
+	}
 }

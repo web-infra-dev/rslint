@@ -146,6 +146,7 @@ var importUtilsCrossFileFuncs = map[string]struct{}{
 	"IndexFor":                    {},
 	"MayHaveExport":               {},
 	"MayHaveNamespaceExport":      {},
+	"ResolveExportLookup":         {},
 }
 
 var importUtilsSingleFileFuncs = map[string]struct{}{
