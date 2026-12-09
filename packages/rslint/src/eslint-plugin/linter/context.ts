@@ -100,6 +100,12 @@ export interface CreateContextOptions {
   cwd?: string;
   /** Raw user options (before schema defaults). */
   userOptions: readonly unknown[];
+  /**
+   * Pre-normalized, deeply-frozen options array computed once for an interned
+   * worker context. When supplied, `createRuleContext` skips per-file
+   * `applyOptionDefaults` cloning and schema filling.
+   */
+  resolvedOptions?: readonly unknown[];
   /** rule.meta.schema for default-filling user options. */
   schema?: RuleSchema;
   /**
@@ -205,6 +211,8 @@ export type ListenerFn = (node: ESTreeNode) => void;
 // RuleContext factory
 // ─────────────────────────────────────────────────────────────────────
 
+const EMPTY_MESSAGES: MessagesMap = Object.freeze({});
+
 /**
  * Build a RuleContext for one rule on one file. The context captures a
  * private diagnostic collector; the runner drains it via
@@ -217,12 +225,10 @@ export type ListenerFn = (node: ESTreeNode) => void;
 export function createRuleContext(opts: CreateContextOptions): RuleContext {
   const { ruleName, filePath, settings, text, collectFixes, suggestionsMode } =
     opts;
-  const messages = opts.messages ?? {};
-  const finalOptions = applyOptionDefaults(
-    opts.userOptions,
-    opts.schema,
-    opts.defaultOptions,
-  );
+  const messages = opts.messages ?? EMPTY_MESSAGES;
+  const finalOptions =
+    opts.resolvedOptions ??
+    applyOptionDefaults(opts.userOptions, opts.schema, opts.defaultOptions);
 
   // lintFile builds one SourceCode per file (carrying the Go-projected token/comment
   // streams) and passes the same instance to every rule's createRuleContext, so the lazy

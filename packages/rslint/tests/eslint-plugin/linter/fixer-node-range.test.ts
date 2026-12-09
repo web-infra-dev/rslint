@@ -21,13 +21,33 @@
 import { describe, test, expect } from 'rstack/test';
 
 import { makeFixer } from '../../../src/eslint-plugin/linter/fixer.js';
-import { lintFile } from '../../../src/eslint-plugin/linter/ecma-language-plugin.js';
+import {
+  lintFile,
+  lintFileWithContext,
+  prepareLintContext,
+} from '../../../src/eslint-plugin/linter/ecma-language-plugin.js';
+import { applyDisableDirectives } from '../../../src/eslint-plugin/linter/apply-disable-directives.js';
+import {
+  buildDiagnostic,
+  getDiagnosticStartLoc,
+  type Diagnostic,
+} from '../../../src/eslint-plugin/linter/diagnostic-builder.js';
+import {
+  parseDirectiveRuleIds,
+  type EngineDisableDirective,
+} from '../../../src/eslint-plugin/source-code/directive-comments.js';
+import {
+  applyDeclaredGlobals,
+  makeScopeManagerFactory,
+  prepareConfigGlobals,
+} from '../../../src/languages/js/scope-factory.js';
 import {
   buildLineStartOffsets,
   buildUtf16ToByteMap,
   createLineCursor,
   createUtf16ToByteMapper,
   offsetToLineColumn,
+  type LocPosition,
 } from '../../../src/languages/js/positions.js';
 import { decodeFrame } from '../../../src/languages/js/frame.js';
 import {
@@ -461,5 +481,611 @@ describe('createLineCursor and decodeFrame bulk token copy', () => {
         end: { line: 2, column: 1 },
       });
     }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// Reference linear applyDisableDirectives oracle + 2,000-case fuzz test
+// ─────────────────────────────────────────────────────────────────────
+
+function referenceApplyDisableDirectives(opts: {
+  directives: readonly EngineDisableDirective[];
+  diagnostics: readonly Diagnostic[];
+  lineStartOffsets: readonly number[];
+}): Diagnostic[] {
+  if (opts.diagnostics.length === 0) return [];
+  if (opts.directives.length === 0) return opts.diagnostics.slice();
+
+  interface RefBlock {
+    type: 'disable' | 'enable';
+    line: number;
+    column: number;
+    ruleId: string | null;
+  }
+  const blockDirectives: RefBlock[] = [];
+  const lineDisabled = new Map<number, Set<string> | null>();
+
+  for (const d of opts.directives) {
+    const ruleIds = parseDirectiveRuleIds(d.value);
+    if (d.type === 'disable' || d.type === 'enable') {
+      if (ruleIds === null) {
+        blockDirectives.push({
+          type: d.type,
+          line: d.startLine,
+          column: d.startColumn,
+          ruleId: null,
+        });
+      } else {
+        for (const r of ruleIds) {
+          blockDirectives.push({
+            type: d.type,
+            line: d.startLine,
+            column: d.startColumn,
+            ruleId: r,
+          });
+        }
+      }
+    } else {
+      const targetLine =
+        d.type === 'disable-line' ? d.startLine : d.endLine + 1;
+      if (ruleIds === null) {
+        lineDisabled.set(targetLine, null);
+      } else {
+        const existing = lineDisabled.get(targetLine);
+        if (existing !== null) {
+          if (existing === undefined) {
+            lineDisabled.set(targetLine, new Set(ruleIds));
+          } else {
+            for (const r of ruleIds) existing.add(r);
+          }
+        }
+      }
+    }
+  }
+  blockDirectives.sort((a, b) => a.line - b.line || a.column - b.column);
+
+  if (blockDirectives.length === 0 && lineDisabled.size === 0) {
+    return opts.diagnostics.slice();
+  }
+
+  const refIsLineDisabled = (loc: LocPosition, ruleName: string): boolean => {
+    let targetLine: number;
+    if (loc.column >= 0) {
+      targetLine = loc.line;
+    } else if (!(loc.column >= -1)) {
+      targetLine = loc.line - 1;
+    } else {
+      return false;
+    }
+    const entry = lineDisabled.get(targetLine);
+    if (entry === undefined) return false;
+    return entry === null || entry.has(ruleName);
+  };
+
+  const refIsBlockDisabled = (loc: LocPosition, ruleName: string): boolean => {
+    let active = 0;
+    for (let i = 0; i < blockDirectives.length; i++) {
+      const dir = blockDirectives[i];
+      if (!(
+        dir.line < loc.line ||
+        (dir.line === loc.line && dir.column <= loc.column)
+      )) {
+        break;
+      }
+      if (dir.ruleId === null || dir.ruleId === ruleName) {
+        if (dir.type === 'disable') {
+          active++;
+        } else {
+          active = 0;
+        }
+      }
+    }
+    return active > 0;
+  };
+
+  const out: Diagnostic[] = [];
+  for (const d of opts.diagnostics) {
+    const loc =
+      getDiagnosticStartLoc(d) ??
+      (opts.lineStartOffsets.length === 0
+        ? { line: 1, column: d.startPos }
+        : offsetToLineColumn(d.startPos, opts.lineStartOffsets));
+    if (lineDisabled.size > 0 && refIsLineDisabled(loc, d.ruleName)) {
+      continue;
+    }
+    if (blockDirectives.length > 0 && refIsBlockDisabled(loc, d.ruleName)) {
+      continue;
+    }
+    out.push(d);
+  }
+  return out;
+}
+
+describe('applyDisableDirectives rule-bucketed binary search differential parity', () => {
+  test('wildcard disable followed by specific enable (and vice versa) matches ESLint state machine', () => {
+    const lso = [0, 20, 40, 60, 80, 100];
+    const directives: EngineDisableDirective[] = [
+      {
+        type: 'disable',
+        value: '',
+        startLine: 1,
+        startColumn: 0,
+        endLine: 1,
+      },
+      {
+        type: 'enable',
+        value: 'no-console',
+        startLine: 2,
+        startColumn: 0,
+        endLine: 2,
+      },
+      {
+        type: 'disable',
+        value: 'no-console, no-alert',
+        startLine: 4,
+        startColumn: 5,
+        endLine: 4,
+      },
+      {
+        type: 'enable',
+        value: '',
+        startLine: 5,
+        startColumn: 0,
+        endLine: 5,
+      },
+      {
+        type: 'disable',
+        value: 'no-debugger',
+        startLine: 6,
+        startColumn: 0,
+        endLine: 6,
+      },
+    ];
+    const diagnostics: Diagnostic[] = [
+      // Line 3: no-console re-enabled by specific enable, no-alert still suppressed by wildcard!
+      { ruleName: 'no-console', message: 'c3', startPos: 42, endPos: 45 },
+      { ruleName: 'no-alert', message: 'a3', startPos: 42, endPos: 45 },
+      // Line 4 col 4 (before col 5 disable): no-console still enabled!
+      { ruleName: 'no-console', message: 'c4-pre', startPos: 64, endPos: 65 },
+      // Line 4 col 5 (exact boundary): no-console disabled again!
+      { ruleName: 'no-console', message: 'c4-at', startPos: 65, endPos: 66 },
+      // Line 5 col 2 (after wildcard enable): both no-console and no-alert re-enabled!
+      { ruleName: 'no-console', message: 'c5', startPos: 82, endPos: 84 },
+      { ruleName: 'no-alert', message: 'a5', startPos: 82, endPos: 84 },
+    ];
+
+    const actual = applyDisableDirectives({
+      directives,
+      diagnostics,
+      lineStartOffsets: lso,
+    });
+    const expected = referenceApplyDisableDirectives({
+      directives,
+      diagnostics,
+      lineStartOffsets: lso,
+    });
+    expect(actual).toEqual(expected);
+    expect(actual.map((d) => d.message)).toEqual(['c3', 'c4-pre', 'c5', 'a5']);
+  });
+
+  test('2,000 randomized directive + diagnostic streams have 0 differences vs linear oracle', () => {
+    let seed = 0x9e3779b9;
+    const nextRand = (): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const pick = <T>(arr: readonly T[]): T => arr[nextRand() % arr.length];
+
+    const rules = [
+      'plugin/r0',
+      'plugin/r1',
+      'plugin/r2',
+      'plugin/r3',
+      'plugin/r4',
+      'plugin/r5',
+      'other/unmentioned',
+    ] as const;
+    const dirKinds = [
+      'disable',
+      'enable',
+      'disable',
+      'enable',
+      'disable-line',
+      'disable-next-line',
+    ] as const;
+    const specialCols = [-2, -1.5, -1, -0.5, 0, 1, 5, 12, 999];
+    const fixer = makeFixer();
+    const dummyText = Array.from(
+      { length: 30 },
+      (_, i) => `const line_${i} = ${i};`,
+    ).join('\n');
+    const lso = buildLineStartOffsets(dummyText);
+
+    for (let caseIdx = 0; caseIdx < 2000; caseIdx++) {
+      // Span fast-path (0..4) and indexed binary-search (5..45) directive counts.
+      const dirCount =
+        caseIdx < 200 ? caseIdx % 7 : (nextRand() % 42) + (caseIdx % 5);
+      const diagCount =
+        caseIdx < 200 ? (caseIdx * 3) % 6 : (nextRand() % 45) + 1;
+
+      const directives: EngineDisableDirective[] = [];
+      for (let i = 0; i < dirCount; i++) {
+        const type = pick(dirKinds);
+        // Cluster lines/columns tightly on odd cases to force same-(line, col) ties.
+        const maxLines = caseIdx % 2 === 0 ? 28 : 6;
+        const startLine = (nextRand() % maxLines) + 1;
+        const startColumn =
+          caseIdx % 2 === 0 ? nextRand() % 20 : (nextRand() % 3) * 4;
+        const endLine =
+          type === 'disable-next-line' && nextRand() % 5 === 0
+            ? startLine + (nextRand() % 3)
+            : startLine;
+
+        const mode = nextRand() % 5;
+        let value: string;
+        if (mode === 0) {
+          value = nextRand() % 2 === 0 ? '' : '   ';
+        } else if (mode === 1) {
+          value = pick(rules);
+        } else if (mode === 2) {
+          value = `${pick(rules)}, ${pick(rules)}`;
+        } else if (mode === 3) {
+          value = `${pick(rules)}, ${pick(rules)}, ${pick(rules)} -- reason`;
+        } else {
+          value = '-- justification-only wildcard';
+        }
+
+        directives.push({
+          type,
+          value,
+          startLine,
+          startColumn,
+          endLine,
+        });
+      }
+
+      const diagnostics: Diagnostic[] = [];
+      for (let j = 0; j < diagCount; j++) {
+        const ruleName = pick(rules);
+        const locKind = nextRand() % 5;
+        if (locKind === 0) {
+          // Raw offset diagnostic
+          const pos = nextRand() % (dummyText.length + 1);
+          diagnostics.push({
+            ruleName,
+            message: `m${j}`,
+            startPos: pos,
+            endPos: pos,
+          });
+        } else if (locKind === 1) {
+          // Special column (including -1, -2, -0.5, 999)
+          const line = (nextRand() % 32) - 1; // includes 0 and past-EOF
+          const col = pick(specialCols);
+          const built = buildDiagnostic({
+            ruleName,
+            descriptor: { loc: { line, column: col }, message: `m${j}` },
+            text: dummyText,
+            messages: {},
+            fixer,
+            collectFixes: false,
+            suggestionsMode: 'off',
+            lsoCache: lso,
+          });
+          if (built) diagnostics.push(built);
+        } else if (locKind === 2) {
+          // Omitted column -> declaredStartLoc.column === NaN
+          const line = (nextRand() % 30) + 1;
+          const built = buildDiagnostic({
+            ruleName,
+            descriptor: { loc: { line } as never, message: `m${j}` },
+            text: dummyText,
+            messages: {},
+            fixer,
+            collectFixes: false,
+            suggestionsMode: 'off',
+            lsoCache: lso,
+          });
+          if (built) diagnostics.push(built);
+        } else if (locKind === 3) {
+          // Explicit null column -> coerced to 0
+          const line = (nextRand() % 30) + 1;
+          const built = buildDiagnostic({
+            ruleName,
+            descriptor: {
+              loc: { line, column: null } as never,
+              message: `m${j}`,
+            },
+            text: dummyText,
+            messages: {},
+            fixer,
+            collectFixes: false,
+            suggestionsMode: 'off',
+            lsoCache: lso,
+          });
+          if (built) diagnostics.push(built);
+        } else {
+          // Exact tie probe on an existing directive's (startLine, startColumn)
+          const refDir = directives.length > 0 ? pick(directives) : undefined;
+          const line = refDir ? refDir.startLine : 1;
+          const col = refDir ? refDir.startColumn + ((nextRand() % 3) - 1) : 0;
+          const built = buildDiagnostic({
+            ruleName,
+            descriptor: { loc: { line, column: col }, message: `m${j}` },
+            text: dummyText,
+            messages: {},
+            fixer,
+            collectFixes: false,
+            suggestionsMode: 'off',
+            lsoCache: lso,
+          });
+          if (built) diagnostics.push(built);
+        }
+      }
+
+      const useEmptyLso = caseIdx % 37 === 0;
+      const effectiveLso = useEmptyLso ? [] : lso;
+      const actual = applyDisableDirectives({
+        directives,
+        diagnostics,
+        lineStartOffsets: effectiveLso,
+      });
+      const expected = referenceApplyDisableDirectives({
+        directives,
+        diagnostics,
+        lineStartOffsets: effectiveLso,
+      });
+      expect(actual).toEqual(expected);
+    }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// Pre-computed config globals + deeply-frozen PreparedLintContext tests
+// ─────────────────────────────────────────────────────────────────────
+
+describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
+  test('prepareConfigGlobals caches frozen globals maps and preserves inline global overrides', () => {
+    const frozenGlobals = Object.freeze({
+      window: 'readonly' as const,
+      CustomWritable: 'writable' as const,
+      Array: 'off' as const,
+    });
+    const p1 = prepareConfigGlobals(2024, 'commonjs', frozenGlobals);
+    const p2 = prepareConfigGlobals(2024, 'commonjs', frozenGlobals);
+    expect(p1).toBe(p2);
+    expect(Object.isFrozen(p1)).toBe(true);
+    expect(Object.isFrozen(p1.map)).toBe(true);
+    expect(Object.isFrozen(p1.entries)).toBe(true);
+
+    // Mutable globals objects are NOT memoized across in-place mutations.
+    const mutableGlobals: Record<string, 'readonly' | 'writable'> = {
+      Alpha: 'readonly',
+    };
+    const m1 = prepareConfigGlobals(2024, 'module', mutableGlobals);
+    mutableGlobals.Beta = 'writable';
+    const m2 = prepareConfigGlobals(2024, 'module', mutableGlobals);
+    expect(m1.map.Beta).toBeUndefined();
+    expect(m2.map.Beta).toBe('writable');
+
+    // Equivalence of applyDeclaredGlobals with and without preparedGlobals + inlineGlobals.
+    const src = 'const x = 1;';
+    const decoded = decodeFrame(
+      makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length),
+    );
+    const smPrepared = makeScopeManagerFactory(decoded.ast, {
+      filePath: 'a.cjs',
+      sourceType: 'commonjs',
+      ecmaVersion: 2024,
+      useTsScope: false,
+    })();
+    const smDirect = makeScopeManagerFactory(decoded.ast, {
+      filePath: 'a.cjs',
+      sourceType: 'commonjs',
+      ecmaVersion: 2024,
+      useTsScope: false,
+    })();
+
+    const inlineGlobals = {
+      require: { value: 'off' as const },
+      InlineAdded: { value: 'writable' as const, comments: ['c1'] },
+    };
+    applyDeclaredGlobals(smPrepared, {
+      preparedGlobals: p1,
+      inlineGlobals,
+      exportedVariables: ['InlineAdded'],
+    });
+    applyDeclaredGlobals(smDirect, {
+      ecmaVersion: 2024,
+      sourceType: 'commonjs',
+      globals: frozenGlobals,
+      inlineGlobals,
+      exportedVariables: ['InlineAdded'],
+    });
+
+    const summarize = (sm: unknown) => {
+      const gs = (
+        sm as {
+          globalScope: {
+            variables: Array<{
+              name: string;
+              writeable?: boolean;
+              eslintImplicitGlobalSetting?: string;
+              eslintExplicitGlobal?: boolean;
+              eslintExported?: boolean;
+              eslintUsed?: boolean;
+            }>;
+          };
+        }
+      ).globalScope;
+      return gs.variables.map((v) => ({
+        name: v.name,
+        writeable: v.writeable,
+        implicit: v.eslintImplicitGlobalSetting,
+        explicit: v.eslintExplicitGlobal,
+        exported: v.eslintExported,
+        used: v.eslintUsed,
+      }));
+    };
+    expect(summarize(smPrepared)).toEqual(summarize(smDirect));
+    // Shared prepared table was not mutated by inlineGlobals overlay.
+    expect(p1.map.require).toBe('readonly');
+    expect(p1.map.InlineAdded).toBeUndefined();
+  });
+
+  test('PreparedLintContext deep-freezes options, settings, and languageOptions against cross-file plugin mutation', () => {
+    const observations: Array<{
+      file: string;
+      allow: unknown;
+      mode: unknown;
+      reactVersion: unknown;
+      globalWin: unknown;
+    }> = [];
+
+    const mutatingRule = {
+      meta: {
+        defaultOptions: [{ allow: ['safe'] }],
+        schema: [
+          {
+            type: 'object',
+            properties: {
+              allow: { type: 'array', default: ['safe'] },
+              mode: { type: 'string', default: 'auto' },
+            },
+          },
+        ],
+      },
+      create(ctx: {
+        filename: string;
+        options: readonly unknown[];
+        settings: Record<string, unknown>;
+        languageOptions: {
+          globals?: Record<string, unknown>;
+          ecmaVersion?: unknown;
+        };
+      }) {
+        const opt0 = ctx.options[0] as { allow: string[]; mode: string };
+        const react = ctx.settings.react as { version: string };
+        observations.push({
+          file: ctx.filename,
+          allow: [...opt0.allow],
+          mode: opt0.mode,
+          reactVersion: react.version,
+          globalWin: ctx.languageOptions.globals?.window,
+        });
+
+        // Both non-throwing Reflect.set (simulating sloppy-mode CJS mutation)
+        // and strict assignment attempts must fail to mutate shared state.
+        expect(Object.isFrozen(ctx.options)).toBe(true);
+        expect(Object.isFrozen(opt0)).toBe(true);
+        expect(Object.isFrozen(opt0.allow)).toBe(true);
+        expect(Object.isFrozen(ctx.settings)).toBe(true);
+        expect(Object.isFrozen(react)).toBe(true);
+        expect(Object.isFrozen(ctx.languageOptions)).toBe(true);
+        expect(Object.isFrozen(ctx.languageOptions.globals)).toBe(true);
+
+        expect(Reflect.set(opt0, 'mode', 'corrupted')).toBe(false);
+        expect(Reflect.set(react, 'version', '0.0.0')).toBe(false);
+        expect(Reflect.set(ctx.languageOptions.globals!, 'window', 'off')).toBe(
+          false,
+        );
+        expect(() => {
+          opt0.allow.push('injected');
+        }).toThrow(TypeError);
+        return {};
+      },
+    };
+
+    // Also include a rule whose in-process `meta.defaultOptions` embeds a
+    // stateful `/g` RegExp to verify per-rule fallback avoids freezing `lastIndex`.
+    const statefulRegexRule = {
+      meta: {
+        defaultOptions: [{ pattern: /alpha/g }],
+      },
+      create(ctx: {
+        options: readonly unknown[];
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        const { pattern } = ctx.options[0] as { pattern: RegExp };
+        if (pattern.test('alpha')) {
+          ctx.report({ loc: { line: 1, column: 0 }, message: 'regex-ok' });
+        }
+        return {};
+      },
+    };
+
+    const loadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['test/mutator', mutatingRule],
+        ['test/stateful-regex', statefulRegexRule],
+      ]),
+    };
+
+    const prepared = prepareLintContext(
+      {
+        cwd: '/workspace',
+        rules: {
+          'test/mutator': { options: [{}] },
+          'test/stateful-regex': { options: [] },
+        },
+        settings: { react: { version: '19.1.0' } },
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: { window: 'readonly' },
+        },
+      },
+      loadedPlugins,
+    );
+
+    const src = 'const alpha = 1;';
+    const frame = makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length);
+
+    const res1 = lintFileWithContext(
+      {
+        filePath: 'file1.ts',
+        frame,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      undefined,
+      loadedPlugins,
+      prepared,
+    );
+    const res2 = lintFileWithContext(
+      {
+        filePath: 'file2.ts',
+        frame,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      undefined,
+      loadedPlugins,
+      prepared,
+    );
+
+    expect(res1.ruleErrors).toBeUndefined();
+    expect(res2.ruleErrors).toBeUndefined();
+    expect(res1.diagnostics.map((d) => d.message)).toEqual(['regex-ok']);
+    expect(res2.diagnostics.map((d) => d.message)).toEqual(['regex-ok']);
+    expect(observations).toEqual([
+      {
+        file: 'file1.ts',
+        allow: ['safe'],
+        mode: 'auto',
+        reactVersion: '19.1.0',
+        globalWin: 'readonly',
+      },
+      {
+        file: 'file2.ts',
+        allow: ['safe'],
+        mode: 'auto',
+        reactVersion: '19.1.0',
+        globalWin: 'readonly',
+      },
+    ]);
   });
 });
