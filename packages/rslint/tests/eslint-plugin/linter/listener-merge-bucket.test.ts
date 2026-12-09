@@ -778,7 +778,7 @@ describe('visit — no-ESQuery fast path', () => {
 // ─────────────────────────────────────────────────────────────────────
 
 function linkParents(root: ESTreeNode): ESTreeNode {
-  const walk = (node: ESTreeNode, parent: ESTreeNode | null): void => {
+  const walk = (node: ESTreeNode, parent?: ESTreeNode): void => {
     node.parent = parent;
     const keys = VISITOR_KEYS[node.type] ?? getVisitorKeys(node);
     for (const k of keys) {
@@ -794,7 +794,7 @@ function linkParents(root: ESTreeNode): ESTreeNode {
       }
     }
   };
-  walk(root, null);
+  walk(root);
   return root;
 }
 
@@ -1168,10 +1168,10 @@ describe('ESQUERY_OPTIONS, alwaysMatches, and usesAncestry classification', () =
     // Count `Object.assign` calls during visit to verify zero VISITOR_KEYS table copies.
     const origAssign = Object.assign;
     let visitorKeysAssignCopies = 0;
-    Object.assign = function (...args: [object, ...unknown[]]) {
-      if (args.includes(VISITOR_KEYS)) visitorKeysAssignCopies++;
-      return origAssign.apply(this, args);
-    } as typeof Object.assign;
+    Object.assign = ((...args: Parameters<typeof Object.assign>) => {
+      if ((args as unknown[]).includes(VISITOR_KEYS)) visitorKeysAssignCopies++;
+      return origAssign(...args);
+    }) as typeof Object.assign;
     try {
       visit(ast, merged, {
         onListenerError: ({ err }) => {
