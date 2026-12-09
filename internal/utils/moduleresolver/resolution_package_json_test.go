@@ -26,12 +26,14 @@ func (emptyResolutionBase) GetAccessibleEntries(tspath.RootedDirectoryPath) vfs.
 
 type countingOverlayFS struct {
 	vfs.FS
-	base     vfs.FS
-	mu       sync.Mutex
-	files    map[string]string
-	overlay  vfs.FS
-	failRead map[string]bool
-	reads    map[string]int
+	base         vfs.FS
+	mu           sync.Mutex
+	files        map[string]string
+	overlay      vfs.FS
+	failRead     map[string]bool
+	reads        map[string]int
+	onFileExists func(path string)
+	onReadFile   func(path string)
 }
 
 func newCountingOverlayFS(initial map[string]string) *countingOverlayFS {
@@ -87,7 +89,15 @@ func (f *countingOverlayFS) currentOverlay() vfs.FS {
 }
 
 func (f *countingOverlayFS) FileExists(path tspath.RootedFilePath) bool {
-	return f.currentOverlay().FileExists(path)
+	f.mu.Lock()
+	hook := f.onFileExists
+	overlay := f.overlay
+	f.mu.Unlock()
+	exists := overlay.FileExists(path)
+	if hook != nil {
+		hook(tspath.NormalizePath(path.AsString()))
+	}
+	return exists
 }
 
 func (f *countingOverlayFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
@@ -108,6 +118,12 @@ func (f *countingOverlayFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 
 func (f *countingOverlayFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	norm := tspath.NormalizePath(path.AsString())
+	f.mu.Lock()
+	hook := f.onReadFile
+	f.mu.Unlock()
+	if hook != nil {
+		hook(norm)
+	}
 	f.mu.Lock()
 	f.reads[norm]++
 	fail := f.failRead[norm]
@@ -238,6 +254,118 @@ func TestPackageJSONPositiveCacheSkipsRepeatedReadFileAndPreservesOverlaySafety(
 	maskedResult := prepared.ResolveWithFS(p, maskedFS, "dep", root+"/src/dir2/index.js")
 	if maskedResult.Path != "" || maskedResult.Error == "" {
 		t.Fatalf("ResolveWithFS leaked positive Program cache across masked FS: %+v", maskedResult)
+	}
+}
+
+func TestPackageJSONConcurrentColdMissDeduplicationAndFailedRetry(t *testing.T) {
+	t.Parallel()
+
+	const root = "/pkg-concurrent-cold"
+	const workers = 8
+	depPkg := root + "/node_modules/dep/package.json"
+	retryPkg := root + "/node_modules/retry/package.json"
+
+	initial := map[string]string{
+		root + "/entry.js":                    "export {};",
+		depPkg:                                `{"name":"dep","exports":{".":{"import":"./esm.js"}}}`,
+		root + "/node_modules/dep/esm.js":     "export {};",
+		retryPkg:                              `{"name":"retry","main":"./main.js"}`,
+		root + "/node_modules/retry/index.js": "export {};",
+		root + "/node_modules/retry/main.js":  "export {};",
+	}
+	importers := make([]string, workers)
+	for i := range importers {
+		importers[i] = fmt.Sprintf("%s/src/worker%d/index.js", root, i)
+		initial[importers[i]] = "export {};"
+	}
+
+	fsys := newCountingOverlayFS(initial)
+	p := programForCountingFS(t, fsys, root, root+"/entry.js")
+	fsys.mu.Lock()
+	clear(fsys.reads)
+	fsys.mu.Unlock()
+
+	installBarrier := func(targetPkg string) {
+		arrived := make(chan struct{})
+		var count int
+		var barrierMu sync.Mutex
+		fsys.mu.Lock()
+		fsys.onFileExists = func(path string) {
+			if path != targetPkg {
+				return
+			}
+			barrierMu.Lock()
+			count++
+			if count == workers {
+				close(arrived)
+			}
+			barrierMu.Unlock()
+		}
+		fsys.onReadFile = func(path string) {
+			if path == targetPkg {
+				<-arrived
+			}
+		}
+		fsys.mu.Unlock()
+	}
+	clearBarrier := func() {
+		fsys.mu.Lock()
+		fsys.onFileExists = nil
+		fsys.onReadFile = nil
+		fsys.mu.Unlock()
+	}
+
+	// 1. Eight concurrent cold requests on a valid manifest read and transform it exactly once.
+	installBarrier(depPkg)
+	opts := Options{Conditions: []string{"node", "import"}, NodeExports: true}
+	var group sync.WaitGroup
+	for _, importer := range importers {
+		group.Go(func() {
+			got := Resolve(p, "dep", importer, opts)
+			if got.Error != "" || got.Path != root+"/node_modules/dep/esm.js" {
+				t.Errorf("Resolve(dep from %s) = %+v", importer, got)
+			}
+		})
+	}
+	group.Wait()
+	clearBarrier()
+	if reads := fsys.readCount(depPkg); reads != 1 {
+		t.Fatalf("concurrent cold dep/package.json ReadFile+transform count = %d, want 1", reads)
+	}
+
+	// 2. Eight concurrent cold requests on a failing manifest do not cache failure and succeed on retry.
+	fsys.setFailRead(retryPkg, true)
+	installBarrier(retryPkg)
+	for _, importer := range importers {
+		group.Go(func() {
+			got := Resolve(p, "retry", importer, Options{})
+			if got.Error != "" || got.Path != root+"/node_modules/retry/index.js" {
+				t.Errorf("Resolve(retry fallback from %s) = %+v", importer, got)
+			}
+		})
+	}
+	group.Wait()
+	clearBarrier()
+
+	fsys.mu.Lock()
+	readsDuringFailure := fsys.reads[retryPkg]
+	fsys.mu.Unlock()
+	if readsDuringFailure == 0 {
+		t.Fatal("expected ReadFile attempt during concurrent failed read")
+	}
+
+	fsys.setFailRead(retryPkg, false)
+	retried := Resolve(p, "retry", root+"/src/after-retry/index.js", Options{})
+	if retried.Error != "" || retried.Path != root+"/node_modules/retry/main.js" {
+		t.Fatalf("retry after failed concurrent read = %+v, want %s/node_modules/retry/main.js", retried, root)
+	}
+	readsAfterSuccess := fsys.readCount(retryPkg)
+	cachedAfterSuccess := Resolve(p, "retry", root+"/src/after-retry-2/index.js", Options{})
+	if cachedAfterSuccess.Error != "" || cachedAfterSuccess.Path != root+"/node_modules/retry/main.js" {
+		t.Fatalf("cached resolution after retry = %+v", cachedAfterSuccess)
+	}
+	if reads := fsys.readCount(retryPkg); reads != readsAfterSuccess {
+		t.Fatalf("retry/package.json ReadFile count after positive cache = %d, want %d", reads, readsAfterSuccess)
 	}
 }
 

@@ -231,12 +231,24 @@ func collectLocalExports(sourceProgram *program.Program, sourceFile *ast.SourceF
 	}
 
 	if len(importDecls) > 0 && local.hasLocalIdentExport() {
-		local.sourceFile = sourceFile
-		local.importDecls = importDecls
+		var exportedNames map[string]struct{}
 		for _, decl := range importDecls {
-			if ns := importNamespaceName(decl); ns != "" && local.exportsLocalIdent(ns) {
+			ns := importNamespaceName(decl)
+			if ns == "" {
+				continue
+			}
+			if exportedNames == nil {
+				exportedNames = local.localIdentExports()
+			}
+			if _, ok := exportedNames[ns]; ok {
 				local.Imports = append(local.Imports, importBinding(sourceProgram, sourceFile, settings, decl))
 			}
+		}
+		if len(local.Imports) == len(importDecls) {
+			local.resolvedImports = local.Imports
+		} else {
+			local.sourceFile = sourceFile
+			local.importDecls = importDecls
 		}
 	}
 
@@ -379,32 +391,49 @@ func (local *localExports) hasLocalIdentExport() bool {
 	return false
 }
 
-func (local *localExports) exportsLocalIdent(name string) bool {
+func (local *localExports) localIdentExports() map[string]struct{} {
+	count := 0
 	for _, step := range local.Steps {
 		switch step.Kind {
 		case exportStepLocalDefault:
-			if step.Local == name {
-				return true
+			if step.Local != "" {
+				count++
+			}
+		case exportStepNamed:
+			if !step.FromModule {
+				count += len(step.Specs)
+			}
+		}
+	}
+	names := make(map[string]struct{}, count)
+	for _, step := range local.Steps {
+		switch step.Kind {
+		case exportStepLocalDefault:
+			if step.Local != "" {
+				names[step.Local] = struct{}{}
 			}
 		case exportStepNamed:
 			if !step.FromModule {
 				for _, spec := range step.Specs {
-					if spec.LocalIdent == name {
-						return true
+					if spec.LocalIdent != "" {
+						names[spec.LocalIdent] = struct{}{}
 					}
 				}
 			}
 		}
 	}
-	return false
+	return names
 }
 
 // resolvedImportsFor resolves the file's clause-bearing import declarations in
 // source order on first demand. Walking them in order when ExportMap evaluates
 // a local identifier export preserves upstream cyclic partial-map visibility.
 func (local *localExports) resolvedImportsFor(sourceProgram *program.Program, settings *ModuleSettings) []importedModule {
-	if local == nil || len(local.importDecls) == 0 {
+	if local == nil {
 		return nil
+	}
+	if len(local.importDecls) == 0 {
+		return local.resolvedImports
 	}
 	local.importsOnce.Do(func() {
 		resolved := make([]importedModule, len(local.importDecls))

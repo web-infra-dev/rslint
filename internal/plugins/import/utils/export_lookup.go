@@ -62,10 +62,9 @@ func (index *ModuleIndex) ResolveExportLookup(ctx rule.RuleContext, source modul
 		return ExportLookup{link: link, skipExports: true}
 	}
 	return ExportLookup{
-		builder:   exportBuilder{index: index, sourceProgram: sourceProgram},
-		settings:  ctx.Settings,
-		link:      link,
-		rootLocal: index.localExportsOf(sourceProgram, file),
+		builder:  exportBuilder{index: index, sourceProgram: sourceProgram},
+		settings: ctx.Settings,
+		link:     link,
 	}
 }
 
@@ -80,6 +79,12 @@ func (lookup *ExportLookup) Find(name string) (bool, []string) {
 	}
 	if lookup.skipExports {
 		return true, nil
+	}
+	if name == defaultExportName && lookup.link.NodeDefault {
+		return true, []string{lookup.link.Path}
+	}
+	if lookup.rootLocal == nil {
+		lookup.rootLocal = lookup.builder.index.localExportsOf(lookup.builder.program(), lookup.link.Target)
 	}
 	clear(lookup.builder.seen)
 	return lookup.builder.findExportInResolvedFile(lookup.link, lookup.rootLocal, name, lookup.settings)

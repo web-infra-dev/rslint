@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -578,5 +579,143 @@ export * from "./batch-star";
 		if found || !slices.Equal(path, wantChain) {
 			t.Fatalf("barrelLookup.Find(%q) = (%v, %v), want (false, %v)", broken, found, path, wantChain)
 		}
+	}
+}
+
+func namespaceReexportBarrelFiles(count int) map[string]string {
+	files := make(map[string]string, count+2)
+	files["ns-entry.ts"] = `import * as all from "./ns-barrel";`
+	var imports strings.Builder
+	var specs strings.Builder
+	specs.WriteString("export { ")
+	for i := range count {
+		leaf := fmt.Sprintf("ns-leaf-%d", i)
+		name := fmt.Sprintf("ns%04d", i)
+		files[leaf+".ts"] = fmt.Sprintf("export const value%d = %d;", i, i)
+		fmt.Fprintf(&imports, "import * as %s from './%s';\n", name, leaf)
+		if i > 0 {
+			specs.WriteString(", ")
+		}
+		specs.WriteString(name)
+	}
+	specs.WriteString(" };\nexport default ns0000;\n")
+	files["ns-barrel.ts"] = imports.String() + specs.String()
+	return files
+}
+
+func TestLocalExportsManyNamespaceReexports(t *testing.T) {
+	t.Parallel()
+
+	const count = 256
+	ctx := contextsForFiles(t, namespaceReexportBarrelFiles(count), "ns-entry.ts")[0]
+	source := modules.SourceFromSpecifier(firstImportSpecifier(t, ctx.SourceFile))
+
+	for _, name := range []string{"ns0000", "ns0127", "ns0255", "default"} {
+		if !import_utils.MayHaveNamespaceExport(ctx, source, name) {
+			t.Fatalf("MayHaveNamespaceExport(%q) = false, want true", name)
+		}
+	}
+	exports, ok := import_utils.GetExportMap(ctx, source)
+	if !ok {
+		t.Fatal("GetExportMap returned false")
+	}
+	if meta := exports.Get("ns0255"); meta == nil || meta.Namespace == nil || !meta.Namespace.Has("value255") {
+		t.Fatal("ns0255 lost namespace metadata")
+	}
+	if def := exports.Get("default"); def == nil || def.Namespace == nil || !def.Namespace.Has("value0") {
+		t.Fatal("default export lost namespace metadata")
+	}
+}
+
+func BenchmarkCollectLocalExportsNamespaceReexports(b *testing.B) {
+	const count = 2048
+	contexts, raw := contextsForFilesWithCompiler(b, namespaceReexportBarrelFiles(count), "ns-entry.ts")
+	rootDir := fixtures.GetRootDir()
+	barrel := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "ns-barrel.ts")))
+	if barrel == nil {
+		b.Fatal("ns-barrel.ts was not parsed")
+	}
+	settings := import_utils.SettingsFor(contexts[0])
+	// Warm syntax and module resolution caches once before timing collection.
+	if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != count {
+		b.Fatalf("warm CollectLocalExportsForTest = %d, want %d", got, count)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != count {
+			b.Fatalf("CollectLocalExportsForTest = %d, want %d", got, count)
+		}
+	}
+}
+
+func TestResolveExportLookupNodeDefaultSkipsBarrelReexports(t *testing.T) {
+	t.Parallel()
+
+	root := fixtures.GetRootDir()
+	entryPath := tspath.ResolvePath(root.Dir, "node-default-entry.mts")
+	barrelPath := tspath.ResolvePath(root.Dir, "node-default-barrel.cts")
+	leafPrefix := tspath.ResolvePath(root.Dir, "node-default-leaf-")
+
+	const leaves = 128
+	overlay := map[string]string{
+		entryPath: `export { default } from "./node-default-barrel.cjs";`,
+	}
+	roots := []string{entryPath, barrelPath}
+	var barrelCode strings.Builder
+	barrelCode.WriteString("export const directNamed = 1;\n")
+	for i := range leaves {
+		fmt.Fprintf(&barrelCode, "export * from './node-default-leaf-%d.cjs';\n", i)
+		leafPath := fmt.Sprintf("%s%d.cts", leafPrefix, i)
+		overlay[leafPath] = fmt.Sprintf("export const leafExport%d = %d;\n", i, i)
+		roots = append(roots, leafPath)
+	}
+	overlay[barrelPath] = barrelCode.String()
+
+	fs := rslint_utils.NewOverlayVFS(root.FS, overlay)
+	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames: roots,
+		Host:          rslint_utils.CreateCompilerHost(root.Dir, fs),
+		CompilerOptions: &core.CompilerOptions{
+			Module: core.ModuleKindNodeNext,
+			NoLib:  core.TSTrue,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+	entryFile := sourceProgram.GetSourceFile(entryPath)
+	if entryFile == nil || entryFile.Statements == nil || len(entryFile.Statements.Nodes) == 0 {
+		t.Fatal("entry.mts was not parsed")
+	}
+	exportSpec := entryFile.Statements.Nodes[0].AsExportDeclaration().ModuleSpecifier
+
+	ctx := (rule.RuleContext{SourceFile: entryFile}).WithProgram(sourceProgram)
+	lookup := import_utils.ResolveExportLookup(ctx, modules.SourceFromSpecifier(exportSpec))
+	if got := import_utils.ExportLookupRootLocalForTest(lookup); got != nil {
+		t.Fatalf("ResolveExportLookup eagerly loaded rootLocal: %v", got)
+	}
+
+	found, path := lookup.Find("default")
+	if !found || !slices.Equal(path, []string{barrelPath}) {
+		t.Fatalf("lookup.Find(default) = (%v, %v), want (true, [%s])", found, path, barrelPath)
+	}
+	if got := import_utils.ExportLookupRootLocalForTest(lookup); got != nil {
+		t.Fatalf("NodeDefault lookup loaded barrel rootLocal (%v), resolving outgoing re-exports unnecessarily", got)
+	}
+
+	// Subsequent named queries on the same lookup lazily populate and reuse rootLocal.
+	if found, _ := lookup.Find("leafExport127"); !found {
+		t.Fatal("lookup.Find(leafExport127) = false, want true")
+	}
+	loaded := import_utils.ExportLookupRootLocalForTest(lookup)
+	if loaded == nil {
+		t.Fatal("expected named lookup on barrel to populate rootLocal")
+	}
+	if found, _ := lookup.Find("directNamed"); !found {
+		t.Fatal("lookup.Find(directNamed) = false, want true")
+	}
+	if afterSecond := import_utils.ExportLookupRootLocalForTest(lookup); afterSecond != loaded {
+		t.Fatalf("second named lookup replaced cached rootLocal (%p -> %p)", loaded, afterSecond)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/module"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -34,8 +35,13 @@ type packageJSON struct {
 
 type packageJSONCacheKey struct{}
 
+type packageJSONCacheEntry struct {
+	once sync.Once
+	pkg  atomic.Pointer[packageJSON]
+}
+
 type packageJSONCache struct {
-	entries sync.Map // packageJSONKey -> *packageJSON
+	entries sync.Map // packageJSONKey -> *packageJSONCacheEntry
 }
 
 func packageJSONCacheFor(p *program.Program) *packageJSONCache {
@@ -92,8 +98,39 @@ func (f *nodeResolutionFS) hasCachedPackageJSON(physical string) bool {
 	if f.packageCache == nil {
 		return false
 	}
-	_, ok := f.packageCache.entries.Load(f.packageJSONCacheKey(physical))
-	return ok
+	cached, ok := f.packageCache.entries.Load(f.packageJSONCacheKey(physical))
+	if !ok {
+		return false
+	}
+	entry, ok := cached.(*packageJSONCacheEntry)
+	return ok && entry.pkg.Load() != nil
+}
+
+func (f *nodeResolutionFS) loadCachedPackageJSON(physical string) (*packageJSON, bool) {
+	key := f.packageJSONCacheKey(physical)
+	if cached, ok := f.packageCache.entries.Load(key); ok {
+		if entry, ok := cached.(*packageJSONCacheEntry); ok {
+			if pkg := entry.pkg.Load(); pkg != nil {
+				return pkg, true
+			}
+		}
+	}
+	actual, _ := f.packageCache.entries.LoadOrStore(key, &packageJSONCacheEntry{})
+	entry, _ := actual.(*packageJSONCacheEntry)
+	entry.once.Do(func() {
+		text, ok := f.baseReadFile(physical)
+		if !ok {
+			f.packageCache.entries.CompareAndDelete(key, entry)
+			return
+		}
+		entry.pkg.Store(transformPackageJSON(text, f.options))
+	})
+	pkg := entry.pkg.Load()
+	if pkg == nil {
+		f.packageCache.entries.CompareAndDelete(key, entry)
+		return nil, false
+	}
+	return pkg, true
 }
 
 func (f *nodeResolutionFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
@@ -116,17 +153,10 @@ func (f *nodeResolutionFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	// merge distinct overlay entries. Failed reads remain uncached.
 	var pkg *packageJSON
 	if f.packageCache != nil {
-		key := f.packageJSONCacheKey(physical)
-		if cached, ok := f.packageCache.entries.Load(key); ok {
-			pkg, _ = cached.(*packageJSON)
-		} else {
-			text, ok := f.baseReadFile(physical)
-			if !ok {
-				return "", false
-			}
-			built := transformPackageJSON(text, f.options)
-			actual, _ := f.packageCache.entries.LoadOrStore(key, built)
-			pkg, _ = actual.(*packageJSON)
+		var ok bool
+		pkg, ok = f.loadCachedPackageJSON(physical)
+		if !ok {
+			return "", false
 		}
 	} else {
 		text, ok := f.baseReadFile(physical)
