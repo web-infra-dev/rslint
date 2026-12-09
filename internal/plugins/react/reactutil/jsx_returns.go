@@ -61,6 +61,23 @@ func FunctionReturnsJSXWithChecker(
 	return functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
 }
 
+type jsxReturnCacheKey struct{}
+
+type jsxReturnQuery struct {
+	fn         *ast.Node
+	pragma     string
+	tc         *checker.Checker
+	acceptNull bool
+}
+
+type jsxReturnCache struct {
+	entries map[jsxReturnQuery]bool
+}
+
+func newJSXReturnCache() *jsxReturnCache {
+	return &jsxReturnCache{entries: make(map[jsxReturnQuery]bool, 8)}
+}
+
 func functionReturnsJSXInternal(
 	fn *ast.Node,
 	acceptNull bool,
@@ -71,6 +88,34 @@ func functionReturnsJSXInternal(
 	if fn == nil {
 		return false
 	}
+	if pragma == "" {
+		pragma = DefaultReactPragma
+	}
+	if !scopes.HasFileCache() {
+		return computeFunctionReturnsJSX(fn, acceptNull, pragma, tc, scopes)
+	}
+	cache := scopeAnalysis.CachedByFile(scopes, jsxReturnCacheKey{}, newJSXReturnCache)
+	query := jsxReturnQuery{
+		fn:         fn,
+		pragma:     pragma,
+		tc:         tc,
+		acceptNull: acceptNull,
+	}
+	if result, ok := cache.entries[query]; ok {
+		return result
+	}
+	result := computeFunctionReturnsJSX(fn, acceptNull, pragma, tc, scopes)
+	cache.entries[query] = result
+	return result
+}
+
+func computeFunctionReturnsJSX(
+	fn *ast.Node,
+	acceptNull bool,
+	pragma string,
+	tc *checker.Checker,
+	scopes scopeAnalysis.Provider,
+) bool {
 	var body *ast.Node
 	switch fn.Kind {
 	case ast.KindFunctionDeclaration:

@@ -16,6 +16,7 @@ type ChainAnalyzer struct {
 	opts       PreferOptionalChainOptions
 	subChain   []Operand
 	chainParts []chainPart
+	comparator nodeComparator
 }
 
 func NewChainAnalyzer(ctx rule.RuleContext, opts PreferOptionalChainOptions) *ChainAnalyzer {
@@ -92,6 +93,7 @@ func (ca *ChainAnalyzer) AnalyzeChain(
 	operator ast.Kind,
 	parentNode *ast.Node,
 ) {
+	ca.comparator.resetChain()
 	// An invalid operand breaks the chain that precedes it; a last-chain
 	// operand closes it. Everything between those boundaries is a run of
 	// guards that may collapse into one optional chain.
@@ -167,7 +169,7 @@ func (ca *ChainAnalyzer) analyzeRun(
 			if prev != nil &&
 				(operand.ComparisonType == ComparisonStrictEqualUndefined ||
 					operand.ComparisonType == ComparisonNotStrictEqualUndefined) &&
-				compareNodesUncached(prev.ComparedNode, operand.ComparedNode) == NodeComparisonSubset {
+				ca.comparator.compareNodes(prev.ComparedNode, operand.ComparedNode) == NodeComparisonSubset {
 				lastChain = &chain[i]
 			}
 			reportThenReset(nil)
@@ -184,7 +186,7 @@ func (ca *ChainAnalyzer) analyzeRun(
 		}
 		// Compare against the last operand of the group: the earlier ones check
 		// the same access, so `foo !== null && foo !== undefined` stays one unit.
-		switch compareNodesUncached(prev.ComparedNode, group[len(group)-1].ComparedNode) {
+		switch ca.comparator.compareNodes(prev.ComparedNode, group[len(group)-1].ComparedNode) {
 		case NodeComparisonSubset:
 			subChain = append(subChain, group[0])
 			links++
@@ -211,7 +213,7 @@ func (ca *ChainAnalyzer) analyzeGuard(chain []Operand, index int, operator ast.K
 	pairsWith := func(want NullishComparisonType) bool {
 		return hasMore &&
 			chain[index+1].ComparisonType == want &&
-			compareNodesUncached(operand.ComparedNode, chain[index+1].ComparedNode) == NodeComparisonEqual
+			ca.comparator.compareNodes(operand.ComparedNode, chain[index+1].ComparedNode) == NodeComparisonEqual
 	}
 
 	if operator == ast.KindAmpersandAmpersandToken {
@@ -284,7 +286,7 @@ func (ca *ChainAnalyzer) resolveLastChainOperand(
 		return Operand{}, false
 	}
 
-	comparedNode, comparisonValue, isYoda, ok := resolveOperandSubset(prev, last)
+	comparedNode, comparisonValue, isYoda, ok := ca.resolveOperandSubset(prev, last)
 	if !ok {
 		return Operand{}, false
 	}
@@ -302,13 +304,13 @@ func (ca *ChainAnalyzer) resolveLastChainOperand(
 // chain. When both sides are member-based the ambiguity is resolved by which
 // one is a subset of the preceding guard — if both are, or neither is, the
 // chain cannot be folded.
-func resolveOperandSubset(prev, last Operand) (comparedNode, comparisonValue *ast.Node, isYoda, ok bool) {
-	nameIsSubset := compareNodesUncached(prev.ComparedNode, last.ComparedNode) == NodeComparisonSubset
+func (ca *ChainAnalyzer) resolveOperandSubset(prev, last Operand) (comparedNode, comparisonValue *ast.Node, isYoda, ok bool) {
+	nameIsSubset := ca.comparator.compareNodes(prev.ComparedNode, last.ComparedNode) == NodeComparisonSubset
 	if last.Yoda != YodaUnknown {
 		return last.ComparedNode, last.ComparisonValue, last.Yoda == YodaYes, nameIsSubset
 	}
 
-	valueIsSubset := compareNodesUncached(prev.ComparedNode, last.ComparisonValue) == NodeComparisonSubset
+	valueIsSubset := ca.comparator.compareNodes(prev.ComparedNode, last.ComparisonValue) == NodeComparisonSubset
 	switch {
 	case nameIsSubset && !valueIsSubset:
 		return last.ComparedNode, last.ComparisonValue, false, true

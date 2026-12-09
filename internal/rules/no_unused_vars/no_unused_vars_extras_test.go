@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -627,5 +628,26 @@ func extraUsedIgnoredError(name string, additional string, line int, column int,
 		Column:    column,
 		EndLine:   line,
 		EndColumn: endColumn,
+	}
+}
+
+func TestNoUnusedVarsOptionsCachedByEnvironment(t *testing.T) {
+	raw, _, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(`const _unused = 1;`, "file.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := program.NewFromCompiler(raw)
+	env := &rule.RuleEnvironment{}
+	ctx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+	opts := []any{map[string]any{"varsIgnorePattern": "^_"}}
+
+	first := parseOptionsForContext(ctx, opts)
+	second := parseOptionsForContext(ctx, opts)
+	if first != second {
+		t.Fatal("same environment and options should reuse compiled Config")
+	}
+	otherEnvCtx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", &rule.RuleEnvironment{}))
+	if parseOptionsForContext(otherEnvCtx, opts) == first {
+		t.Fatal("different environments must not share compiled Config")
 	}
 }

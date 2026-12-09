@@ -36,6 +36,11 @@ func (ctx RuleContext) WithFileCache(cache *FileCache) RuleContext {
 	return ctx
 }
 
+// HasFileCache reports whether ctx is attached to a shared per-file cache.
+func (ctx RuleContext) HasFileCache() bool {
+	return ctx.fileCache != nil
+}
+
 // CachedByFile returns the value stored for the current file under key,
 // calling build on the first request. A manually constructed RuleContext with
 // no file cache calls build every time, preserving direct rule-test behavior.

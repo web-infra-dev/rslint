@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -253,6 +254,42 @@ type VariableInfo struct {
 	Definition     *ast.Node
 }
 
+type configEnvironmentKey struct {
+	first  *any
+	length int
+}
+
+var defaultConfig = Config{
+	Vars:         "all",
+	Args:         "after-used",
+	CaughtErrors: "all",
+}
+
+const maxCachedPatterns = 64
+
+var patternCache = struct {
+	sync.RWMutex
+	entries map[string]*esregexp.RegExp
+	order   []string
+}{
+	entries: make(map[string]*esregexp.RegExp),
+	order:   make([]string, 0, maxCachedPatterns),
+}
+
+func parseOptionsForContext(ctx rule.RuleContext, options []any) *Config {
+	if len(options) == 0 {
+		return &defaultConfig
+	}
+	key := configEnvironmentKey{
+		first:  &options[0],
+		length: len(options),
+	}
+	return rule.CachedByEnvironment(ctx, key, func() *Config {
+		parsed := parseOptions(options)
+		return &parsed
+	})
+}
+
 func parseOptions(options []any) Config {
 	config := Config{
 		Vars:         "all",
@@ -315,19 +352,39 @@ func parseOptionsFromMap(optsMap map[string]any, config *Config) {
 }
 
 func compilePatterns(config Config) Config {
-	if config.VarsIgnorePattern != "" {
-		config.varsIgnoreRe, _ = esregexp.Compile(config.VarsIgnorePattern, "u")
-	}
-	if config.ArgsIgnorePattern != "" {
-		config.argsIgnoreRe, _ = esregexp.Compile(config.ArgsIgnorePattern, "u")
-	}
-	if config.CaughtErrorsIgnorePattern != "" {
-		config.caughtErrorsIgnoreRe, _ = esregexp.Compile(config.CaughtErrorsIgnorePattern, "u")
-	}
-	if config.DestructuredArrayIgnorePattern != "" {
-		config.destructuredArrayIgnoreRe, _ = esregexp.Compile(config.DestructuredArrayIgnorePattern, "u")
-	}
+	config.varsIgnoreRe = cachedPattern(config.VarsIgnorePattern)
+	config.argsIgnoreRe = cachedPattern(config.ArgsIgnorePattern)
+	config.caughtErrorsIgnoreRe = cachedPattern(config.CaughtErrorsIgnorePattern)
+	config.destructuredArrayIgnoreRe = cachedPattern(config.DestructuredArrayIgnorePattern)
 	return config
+}
+
+func cachedPattern(pattern string) *esregexp.RegExp {
+	if pattern == "" {
+		return nil
+	}
+	patternCache.RLock()
+	cached, ok := patternCache.entries[pattern]
+	patternCache.RUnlock()
+	if ok {
+		return cached
+	}
+	re, _ := esregexp.Compile(pattern, "u")
+	patternCache.Lock()
+	if cached, ok := patternCache.entries[pattern]; ok {
+		patternCache.Unlock()
+		return cached
+	}
+	if len(patternCache.order) == maxCachedPatterns {
+		delete(patternCache.entries, patternCache.order[0])
+		copy(patternCache.order, patternCache.order[1:])
+		patternCache.order[len(patternCache.order)-1] = pattern
+	} else {
+		patternCache.order = append(patternCache.order, pattern)
+	}
+	patternCache.entries[pattern] = re
+	patternCache.Unlock()
+	return re
 }
 
 // isPartOfAssignment checks if an identifier is a write-only target in an
@@ -2283,8 +2340,7 @@ func newRule() rule.Rule {
 			if ctx.SourceFile == nil {
 				return rule.RuleListeners{}
 			}
-			parsedOptions := parseOptions(options)
-			opts := &parsedOptions
+			opts := parseOptionsForContext(ctx, options)
 			reporter := &diagnosticReporter{ctx: ctx}
 			inlineGlobals := ctx.Globals.InlineDeclarations()
 			var globalRefsByName map[string][]*ast.Node
