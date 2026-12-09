@@ -346,17 +346,15 @@ function fnBodyOnly(a: string): string { return a; }
 		sourceDeprecationProperty,
 	}
 
-	for _, kind := range kinds {
-		for _, name := range []string{"varNoReasonFirst", "'varNoReasonFirst'"} {
-			gotDep, gotReason := state.lookup(kind, name, 0, false)
-			wantDep, wantReason := referenceSourceLookup(tc, sf, kind, name, 0, false, false)
-			if gotDep != wantDep || gotReason != wantReason {
-				t.Fatalf("first-target kind=%d name=%q: got (%v, %q), want (%v, %q)", kind, name, gotDep, gotReason, wantDep, wantReason)
-			}
+	for _, name := range []string{"varNoReasonFirst", "'varNoReasonFirst'"} {
+		gotDep, gotReason := state.lookup(sourceDeprecationAny, name, 0, false)
+		wantDep, wantReason := referenceSourceLookup(tc, sf, sourceDeprecationAny, name, 0, false, false)
+		if gotDep != wantDep || gotReason != wantReason {
+			t.Fatalf("first-lookup name=%q: got (%v, %q), want (%v, %q)", name, gotDep, gotReason, wantDep, wantReason)
 		}
 	}
-	if !state.hasFirstTarget || state.indexed {
-		t.Fatalf("expected first distinct target to use direct scan without building file index (hasFirstTarget=%v, indexed=%v)", state.hasFirstTarget, state.indexed)
+	if !state.hasFirstLookup || state.indexed {
+		t.Fatalf("expected first distinct lookup key to stream without building file index (hasFirstLookup=%v, indexed=%v)", state.hasFirstLookup, state.indexed)
 	}
 
 	for _, kind := range kinds {
@@ -367,15 +365,29 @@ function fnBodyOnly(a: string): string { return a; }
 					maxArgs = 3
 				}
 				for argCount := 0; argCount <= maxArgs; argCount++ {
-					gotDep, gotReason := state.lookup(kind, name, argCount, matchArgCount)
 					wantDep, wantReason := referenceSourceLookup(tc, sf, kind, name, argCount, matchArgCount, false)
+
+					// Verify zero-slice first-lookup streaming path on a fresh state.
+					freshState := newSourceDeprecationState(tc, sf)
+					streamDep, streamReason := freshState.lookup(kind, name, argCount, matchArgCount)
+					if streamDep != wantDep || streamReason != wantReason {
+						t.Fatalf(
+							"stream kind=%d name=%q argCount=%d matchArg=%v: got (%v, %q), want (%v, %q)",
+							kind, name, argCount, matchArgCount, streamDep, streamReason, wantDep, wantReason,
+						)
+					}
+					if freshState.indexed {
+						t.Fatalf("expected single lookup on freshState not to build index for kind=%d name=%q", kind, name)
+					}
+
+					// Verify indexed multi-lookup path and cache hit path on shared state.
+					gotDep, gotReason := state.lookup(kind, name, argCount, matchArgCount)
 					if gotDep != wantDep || gotReason != wantReason {
 						t.Fatalf(
-							"kind=%d name=%q argCount=%d matchArg=%v: got (%v, %q), want (%v, %q)",
+							"indexed kind=%d name=%q argCount=%d matchArg=%v: got (%v, %q), want (%v, %q)",
 							kind, name, argCount, matchArgCount, gotDep, gotReason, wantDep, wantReason,
 						)
 					}
-					// Exercise cache hit path as well.
 					cachedDep, cachedReason := state.lookup(kind, name, argCount, matchArgCount)
 					if cachedDep != wantDep || cachedReason != wantReason {
 						t.Fatalf("cache hit mismatch for kind=%d name=%q", kind, name)
@@ -462,6 +474,133 @@ export const keys = Object.keys(catalog);
 	if !state.indexed || state.declsByName != nil || state.sourceDeprecationCache != nil || state.deprecatedDecls != nil {
 		t.Fatal("expected file without @deprecated tags to leave declsByName, sourceDeprecationCache, and deprecatedDecls nil")
 	}
+}
+
+func countEagerJSDoc(sf *ast.SourceFile) int {
+	total := 0
+	walkAst(sf.AsNode(), func(node *ast.Node) bool {
+		if node != nil {
+			total += len(node.EagerJSDoc(sf))
+		}
+		return false
+	})
+	return total
+}
+
+func TestNoDeprecatedDoesNotParseUnrelatedJSDoc(t *testing.T) {
+	t.Parallel()
+
+	t.Run("full-lint-1000-documented-interface-fields", func(t *testing.T) {
+		t.Parallel()
+		var source strings.Builder
+		source.WriteString("export interface DocumentedFields {\n")
+		for i := range 1000 {
+			fmt.Fprintf(&source, "  /** Documentation for field %d. */\n  f%d: string;\n", i, i)
+		}
+		source.WriteString("}\n")
+		source.WriteString("const keys = Object.keys({});\n")
+		source.WriteString("export const serialized = JSON.stringify(keys);\n")
+
+		rootDir := fixtures.GetRootDir()
+		virtualFiles := map[string]string{
+			tspath.ResolvePath(rootDir.Dir, "main.ts"): source.String(),
+		}
+		fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := utils.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("failed to create program: %v", err)
+		}
+		sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+		if sf == nil {
+			t.Fatal("failed to resolve main.ts")
+		}
+
+		if before := countEagerJSDoc(sf); before != 0 {
+			t.Fatalf("expected 0 JSDoc comments parsed before lint, got %d", before)
+		}
+
+		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
+		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			Programs:         programs,
+			TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+			SingleThreaded:   true,
+			GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "no-deprecated",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoDeprecatedRule.Run(ctx, nil)
+					},
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("PrepareLintPlan: %v", err)
+		}
+
+		diagCount := 0
+		if _, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Report: func(rule.RuleDiagnostic) {
+					diagCount++
+				},
+			},
+		}); err != nil {
+			t.Fatalf("RunLinter: %v", err)
+		}
+		if diagCount != 0 {
+			t.Fatalf("expected 0 diagnostics, got %d", diagCount)
+		}
+		if after := countEagerJSDoc(sf); after != 0 {
+			t.Fatalf("expected 0 JSDoc comments parsed after lint, got %d", after)
+		}
+	})
+
+	t.Run("ensureIndexed-defers-jsdoc-parse-even-for-deprecated-candidates", func(t *testing.T) {
+		t.Parallel()
+		var source strings.Builder
+		source.WriteString("/** @deprecated Use replacement instead. */\n")
+		source.WriteString("export function unusedDeprecatedHelper(): void {}\n")
+		source.WriteString("export interface DocumentedFields {\n")
+		for i := range 200 {
+			fmt.Fprintf(&source, "  /** Documentation for field %d. */\n  f%d: string;\n", i, i)
+		}
+		source.WriteString("}\n")
+
+		rootDir := fixtures.GetRootDir()
+		virtualFiles := map[string]string{
+			tspath.ResolvePath(rootDir.Dir, "main.ts"): source.String(),
+		}
+		fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := utils.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("failed to create program: %v", err)
+		}
+		sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+		if sf == nil {
+			t.Fatal("failed to resolve main.ts")
+		}
+		tc, release := compilerProgram.GetTypeCheckerForFile(t.Context(), sf)
+		defer release()
+
+		state := newSourceDeprecationState(tc, sf)
+		if dep, _ := state.lookup(sourceDeprecationVariable, "Object", 0, false); dep {
+			t.Fatal("unexpected Object deprecation")
+		}
+		if dep, _ := state.lookup(sourceDeprecationVariable, "JSON", 0, false); dep {
+			t.Fatal("unexpected JSON deprecation")
+		}
+		if !state.indexed || len(state.declsByName["unusedDeprecatedHelper"]) != 1 {
+			t.Fatalf("expected unusedDeprecatedHelper candidate to be indexed without JSDoc parse (indexed=%v, len=%d)", state.indexed, len(state.declsByName["unusedDeprecatedHelper"]))
+		}
+		if afterIndex := countEagerJSDoc(sf); afterIndex != 0 {
+			t.Fatalf("expected 0 JSDoc comments parsed after ensureIndexed, got %d", afterIndex)
+		}
+	})
 }
 
 func TestNoDeprecatedJsxClosingTagSpine(t *testing.T) {
@@ -699,5 +838,29 @@ func BenchmarkNoDeprecatedOneOffCalls(b *testing.B) {
 	for i := range 1000 {
 		fmt.Fprintf(&source, "function f%d() {} f%d();\n", i, i)
 	}
+	benchmarkNoDeprecatedSingleFile(b, source.String(), 0)
+}
+
+func BenchmarkNoDeprecatedDocumentedInterfaceFields(b *testing.B) {
+	var source strings.Builder
+	source.WriteString("export interface DocumentedFields {\n")
+	for i := range 1000 {
+		fmt.Fprintf(&source, "  /** Documentation for field %d. */\n  f%d: string;\n", i, i)
+	}
+	source.WriteString("}\n")
+	source.WriteString("const keys = Object.keys({});\n")
+	source.WriteString("export const serialized = JSON.stringify(keys);\n")
+	benchmarkNoDeprecatedSingleFile(b, source.String(), 0)
+}
+
+func BenchmarkNoDeprecatedCommonNameRecords(b *testing.B) {
+	var source strings.Builder
+	source.WriteString("declare const location: { readonly href: string };\n")
+	source.WriteString("export const records = [\n")
+	for i := range 2000 {
+		fmt.Fprintf(&source, "  { location: 'loc-%d' },\n", i)
+	}
+	source.WriteString("];\n")
+	source.WriteString("export const currentHref = location.href;\n")
 	benchmarkNoDeprecatedSingleFile(b, source.String(), 0)
 }

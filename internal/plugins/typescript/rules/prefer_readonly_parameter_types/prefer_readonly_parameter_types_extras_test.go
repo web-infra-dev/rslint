@@ -160,14 +160,11 @@ func TestPreferReadonlyParameterTypesExtras(t *testing.T) {
 	})
 }
 
-func BenchmarkReadonlyParameterDeclarations(b *testing.B) {
-	var source strings.Builder
-	for i := range 1000 {
-		fmt.Fprintf(&source, "export declare function consume%d(values: number[]): void;\n", i)
-	}
+func benchmarkPreferReadonlyParameters(b *testing.B, source string, options []any, wantDiagnostics int) {
+	b.Helper()
 	rootDir := fixtures.GetRootDir()
 	virtualFiles := map[string]string{
-		tspath.ResolvePath(rootDir.Dir, "main.ts"): source.String(),
+		tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
 	}
 	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
 	host := utils.CreateCompilerHost(rootDir.Dir, fs)
@@ -189,7 +186,7 @@ func BenchmarkReadonlyParameterDeclarations(b *testing.B) {
 				Name:     "prefer-readonly-parameter-types",
 				Severity: rule.SeverityError,
 				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return PreferReadonlyParameterTypesRule.Run(ctx, nil)
+					return PreferReadonlyParameterTypesRule.Run(ctx, options)
 				},
 			}}
 		},
@@ -222,8 +219,26 @@ func BenchmarkReadonlyParameterDeclarations(b *testing.B) {
 		if err != nil {
 			b.Fatalf("RunLinter: %v", err)
 		}
-		if count != 1000 {
-			b.Fatalf("expected 1000 diagnostics, got %d", count)
+		if count != wantDiagnostics {
+			b.Fatalf("expected %d diagnostics, got %d", wantDiagnostics, count)
 		}
 	}
+}
+
+func BenchmarkReadonlyParameterDeclarations(b *testing.B) {
+	var source strings.Builder
+	for i := range 1000 {
+		fmt.Fprintf(&source, "export declare function consume%d(values: number[]): void;\n", i)
+	}
+	benchmarkPreferReadonlyParameters(b, source.String(), nil, 1000)
+}
+
+func BenchmarkReadonlyIntersectionParametersWithAllow(b *testing.B) {
+	var source strings.Builder
+	source.WriteString("interface Left { a: number }\ninterface Right { b: string }\ntype Both = Left & Right;\n")
+	for i := range 1000 {
+		fmt.Fprintf(&source, "export declare function consume%d(value: Both): void;\n", i)
+	}
+	options := []any{map[string]any{"allow": []any{"Date"}}}
+	benchmarkPreferReadonlyParameters(b, source.String(), options, 1000)
 }

@@ -116,6 +116,7 @@ func IsTypeReadonly(
 		typeChecker:   typeChecker,
 		options:       options,
 		sourceProgram: sourceProgram,
+		skipRootAllow: len(options.Allow) > 0,
 	}
 	return c.check(t) == readonlynessReadonly
 }
@@ -168,6 +169,7 @@ func isRootObjectReadonly(
 			typeChecker:   typeChecker,
 			options:       options,
 			sourceProgram: sourceProgram,
+			skipRootAllow: len(options.Allow) > 0,
 		}
 		c.pushActive(t)
 		result, _ := c.checkObjectValuesFrom(t, properties, directSymbolSafe, i, propertyType)
@@ -197,6 +199,7 @@ func isRootObjectReadonly(
 			typeChecker:   typeChecker,
 			options:       options,
 			sourceProgram: sourceProgram,
+			skipRootAllow: len(options.Allow) > 0,
 		}
 		c.pushActive(t)
 		result, _ := c.checkIndexInfosFrom(t, indexInfos, i, math.MaxInt)
@@ -216,6 +219,7 @@ type typeReadonlyChecker struct {
 	options       ReadonlynessOptions
 	sourceProgram *program.Program
 	persistMemo   bool
+	skipRootAllow bool
 	stackLen      int
 	inlineStack   [16]*checker.Type
 	spillStack    []*checker.Type
@@ -405,7 +409,7 @@ func (r *typeReadonlyChecker) visit(t *checker.Type) (readonlyness, int) {
 }
 
 func (r *typeReadonlyChecker) compute(t *checker.Type) (readonlyness, int) {
-	if len(r.options.Allow) > 0 && isAllowedReadonlyType(t, r.options.Allow, r.sourceProgram) {
+	if len(r.options.Allow) > 0 && (!r.skipRootAllow || r.stackLen > 1) && isAllowedReadonlyType(t, r.options.Allow, r.sourceProgram) {
 		return readonlynessReadonly, math.MaxInt
 	}
 

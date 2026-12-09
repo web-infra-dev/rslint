@@ -396,6 +396,44 @@ type Filtered = { [K in keyof Base as K extends 'keep' ? K : never]: Base[K] };
 			}
 		}
 	})
+
+	t.Run("allowlist-root-miss-and-child-hit", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+interface Left { a: number }
+interface Right { b: string }
+interface ReadonlyRight { readonly b: string }
+interface AllowedLeaf { mutable: string[] }
+type Both = Left & Right;
+type AllowedBoth = Left & Right;
+type UnionWithAllowed = AllowedLeaf | ReadonlyRight;
+type ReadonlyArrayOfAllowed = readonly AllowedLeaf[];
+interface ObjectWithAllowed { readonly leaf: AllowedLeaf }
+`
+		fixture := compileTypesFixture(t, map[string]string{"main.ts": code}, "main.ts")
+		defer fixture.release()
+
+		opts := ReadonlynessOptions{
+			Allow: utils.ParseTypeOrValueSpecifiers([]any{"AllowedBoth", "AllowedLeaf"}),
+		}
+		for _, name := range []string{
+			"Both",
+			"AllowedBoth",
+			"UnionWithAllowed",
+			"ReadonlyArrayOfAllowed",
+			"ObjectWithAllowed",
+		} {
+			typ := fixture.typesByName[name]
+			if typ == nil {
+				t.Fatalf("missing type %s", name)
+			}
+			want := referenceIsTypeReadonly(fixture.typeChecker, typ, opts, fixture.sourceProgram, make(map[*checker.Type]struct{})) == readonlynessReadonly
+			got := IsTypeReadonly(fixture.typeChecker, typ, opts, fixture.sourceProgram)
+			if got != want {
+				t.Fatalf("%s: got %v, want %v", name, got, want)
+			}
+		}
+	})
 }
 
 func generateRandomCyclicTypeGraph(seed uint64, nodeCount int) (string, []string) {
