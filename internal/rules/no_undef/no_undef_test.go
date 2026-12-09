@@ -1317,7 +1317,9 @@ func TestNoUndefTypeScriptReferenceParity(t *testing.T) {
 		[]rule_tester.ValidTestCase{
 			{
 				Code: `type A = Record<string, AsyncIterator<number>>;
-type B = IteratorObjectConstructor;
+type B = IteratorConstructor;
+type Json = RawJSON;
+type Source = AbstractModuleSource;
 const value = {} as const;
 type C = const;`,
 				FileName: "default-esnext-type-globals.ts",
@@ -1328,7 +1330,7 @@ type C = const;`,
 				LanguageOptions: rule.LanguageOptions{ECMAVersion: 5},
 			},
 			{
-				Code:     `export { IteratorObjectConstructor };`,
+				Code:     `export { IteratorConstructor };`,
 				FileName: "default-esnext-dual-export.ts",
 			},
 			{
@@ -1512,7 +1514,7 @@ type C = const;`,
 				},
 			},
 			{
-				Code:     `type T = IteratorConstructor;`,
+				Code:     `type T = IteratorObjectConstructor;`,
 				FileName: "non-default-type-global.ts",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "undef", Line: 1, Column: 10},
@@ -1527,11 +1529,19 @@ type C = const;`,
 				},
 			},
 			{
-				Code:     `IteratorObjectConstructor; type T = typeof IteratorObjectConstructor;`,
+				Code:     `IteratorConstructor; type T = typeof IteratorConstructor;`,
 				FileName: "type-only-default-global-in-value-space.ts",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "undef", Line: 1, Column: 1},
-					{MessageId: "undef", Line: 1, Column: 44},
+					{MessageId: "undef", Line: 1, Column: 38},
+				},
+			},
+			{
+				Code:     `RawJSON; AbstractModuleSource;`,
+				FileName: "ts71-type-only-default-globals-in-value-space.ts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "undef", Line: 1, Column: 1},
+					{MessageId: "undef", Line: 1, Column: 10},
 				},
 			},
 			{

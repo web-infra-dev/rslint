@@ -282,10 +282,8 @@ func (state *blockScopedVarState) implicitTypeGlobalGroups() map[string]*varGrou
 	if sourceProgram != nil && state.ctx.TypeChecker != nil {
 		utils.AddDefaultLibraryTypeGlobalNames(activeTypeGlobals, sourceProgram, state.ctx.TypeChecker)
 	}
-	// Without a Program, scope-manager 8.65 seeds its generated esnext
-	// catalog. With a Program it derives the catalog from target and, notably,
-	// ignores noLib; reuse that same public catalog for the ESNext/noLib case
-	// that the checker omits.
+	// Without a Program, or when noLib + ESNext omits default library files from
+	// the checker, fall back to tsgo's bundled esnext type-global catalog.
 	defaultESNext := sourceProgram == nil ||
 		(sourceProgram.Options().NoLib.IsTrue() &&
 			sourceProgram.Options().GetEmitScriptTarget() == core.ScriptTargetESNext)

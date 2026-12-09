@@ -29,12 +29,12 @@ func TestTypeScriptImplicitBuiltinsDoNotRequireProgram(t *testing.T) {
 		builtinGlobalsTypeScriptLibs,
 	)
 
-	for _, name := range []string{"Record", "ImportMeta", "IteratorObjectConstructor"} {
+	for _, name := range []string{"Record", "ImportMeta", "IteratorConstructor", "RawJSON", "AbstractModuleSource"} {
 		if !declarations.isImplicitBuiltin(name) {
 			t.Errorf("expected default TypeScript type global %q to be an implicit builtin", name)
 		}
 	}
-	for _, name := range []string{"NodeListOf", "HTMLElement", "AbortController"} {
+	for _, name := range []string{"NodeListOf", "HTMLElement", "AbortController", "IteratorObjectConstructor"} {
 		if declarations.isImplicitBuiltin(name) {
 			t.Errorf("did not expect host-library name %q to be an implicit builtin", name)
 		}

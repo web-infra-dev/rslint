@@ -746,3 +746,97 @@ func linkTarget(c *checker.Checker, name *ast.Node) *DisplayPartTarget {
 	}
 	return &DisplayPartTarget{File: file.FileName().AsString(), Start: uint32(start), Length: length}
 }
+
+// jsDocHeritageEntityName reports whether node is an entity name (or right-hand
+// identifier of one) inside a JSDoc @extends/@augments/@implements tag's
+// ClassName TypeReference. tsgo parses those tags as TypeReference rather than
+// ExpressionWithTypeArguments, so symbol/type queries need heritage-aware
+// handling for namespace prefixes, value-only constructors, and unresolved names.
+func jsDocHeritageEntityName(node *ast.Node) (entity *ast.Node, isOuterName bool) {
+	if node == nil || (node.Kind != ast.KindIdentifier && node.Kind != ast.KindQualifiedName) {
+		return nil, false
+	}
+	for node.Parent != nil && ast.IsRightSideOfQualifiedNameOrPropertyAccess(node) {
+		node = node.Parent
+	}
+	cur := node
+	for cur.Parent != nil && cur.Parent.Kind == ast.KindQualifiedName {
+		cur = cur.Parent
+	}
+	if cur.Parent == nil || cur.Parent.Kind != ast.KindTypeReference ||
+		cur.Parent.AsTypeReferenceNode().TypeName != cur {
+		return nil, false
+	}
+	tag := cur.Parent.Parent
+	if tag == nil || (tag.Kind != ast.KindJSDocAugmentsTag && tag.Kind != ast.KindJSDocImplementsTag) {
+		return nil, false
+	}
+	return node, node == cur
+}
+
+func isResolvedJSDocHeritageSymbol(c *checker.Checker, sym *ast.Symbol) bool {
+	return sym != nil && !c.IsUnknownSymbol(sym) && sym.CheckFlags()&ast.CheckFlagsUnresolved == 0
+}
+
+func safeTypeOfSymbolAtLocation(c *checker.Checker, sym *ast.Symbol, location *ast.Node) *checker.Type {
+	if sym == nil || (sym.Flags()&ast.SymbolFlagsAlias != 0 && !canResolveAlias(c, sym)) {
+		return c.GetErrorType()
+	}
+	return c.GetTypeOfSymbolAtLocation(sym, location)
+}
+
+func jsDocHeritageSymbol(c *checker.Checker, native *ast.Node) *ast.Symbol {
+	sym := c.GetSymbolAtLocation(native)
+	entity, _ := jsDocHeritageEntityName(native)
+	if entity == nil {
+		return sym
+	}
+	if isResolvedJSDocHeritageSymbol(c, sym) {
+		return sym
+	}
+	switch entity.Kind {
+	case ast.KindIdentifier:
+		if valSym := resolveName(c, entity.Text(), entity, ast.SymbolFlagsValue|ast.SymbolFlagsAlias, false); isResolvedJSDocHeritageSymbol(c, valSym) {
+			return valSym
+		}
+	case ast.KindQualifiedName:
+		qn := entity.AsQualifiedName()
+		leftSym := jsDocHeritageSymbol(c, qn.Left)
+		if leftSym == nil {
+			return nil
+		}
+		if leftType := safeTypeOfSymbolAtLocation(c, leftSym, qn.Left); leftType != nil && leftType != c.GetErrorType() {
+			if prop := c.GetPropertyOfType(leftType, qn.Right.Text()); isResolvedJSDocHeritageSymbol(c, prop) {
+				return prop
+			}
+		}
+	}
+	return nil
+}
+
+func isUnresolvedIntrinsicType(t *checker.Type) bool {
+	return t != nil && t.Flags()&checker.TypeFlagsIntrinsic != 0 && t.AsIntrinsicType().IntrinsicName() == "unresolved"
+}
+
+func jsDocHeritageType(c *checker.Checker, native *ast.Node, target *ast.Node) *checker.Type {
+	if entity, isOuter := jsDocHeritageEntityName(native); entity != nil {
+		if !isOuter {
+			if sym := jsDocHeritageSymbol(c, native); sym != nil {
+				return safeTypeOfSymbolAtLocation(c, sym, target)
+			}
+			return c.GetErrorType()
+		}
+		t := c.GetTypeAtLocation(target)
+		if isUnresolvedIntrinsicType(t) {
+			return c.GetErrorType()
+		}
+		return t
+	}
+	t := c.GetTypeAtLocation(target)
+	if native.Kind == ast.KindTypeReference && native.Parent != nil &&
+		(native.Parent.Kind == ast.KindJSDocAugmentsTag || native.Parent.Kind == ast.KindJSDocImplementsTag) &&
+		isUnresolvedIntrinsicType(t) {
+		return c.GetErrorType()
+	}
+	return t
+}

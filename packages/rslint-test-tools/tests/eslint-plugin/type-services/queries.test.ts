@@ -3569,3 +3569,390 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
     }
   }
 });
+
+test('JSDoc @extends and @implements project tag.class as ExpressionWithTypeArguments matching TypeScript', async () => {
+  const dir = mkdtempSync(
+    resolve(root, 'packages/rslint-test-tools/.jsdoc-heritage-'),
+  );
+  let host: Host | undefined;
+  let syntaxHost: Host | undefined;
+  let client: TypeServiceClient | undefined;
+  let summaryClient: TypeServiceClient | undefined;
+  let syntaxClient: TypeServiceClient | undefined;
+  try {
+    host = harness.createHost();
+    const subFile = resolve(dir, 'sub.js');
+    const baseFile = resolve(dir, 'base.js');
+    const childFile = resolve(dir, 'child.js');
+    const cfg = resolve(dir, 'tsconfig.json');
+
+    writeFileSync(
+      subFile,
+      [
+        '/** @template T */',
+        'export class GenericIface {',
+        '  /** @param {T} value */',
+        '  constructor(value) { this.value = value; }',
+        '}',
+        '/** @template T */',
+        'export class GenericBase {',
+        '  /** @param {T} value */',
+        '  constructor(value) { this.value = value; }',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      baseFile,
+      [
+        '/** @typedef {{ Inner: number }} TypeOnlyObj */',
+        'export class Base {}',
+        'export class Iface {}',
+        'export class Arg {}',
+        'export const BaseVar = class {};',
+        "export * as Sub from './sub.js';",
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      childFile,
+      [
+        "import * as Ns from './base.js';",
+        "import { Base, BaseVar } from './base.js';",
+        '',
+        '/** @extends {Ns.Base} */',
+        'export class Child extends Ns.Base {}',
+        '',
+        '/** @extends Ns.Base */',
+        'export class UnbracedChild extends Ns.Base {}',
+        '',
+        '/** @extends {Base} */',
+        'export class SimpleChild extends Base {}',
+        '',
+        '/** @augments {Ns.Sub.GenericBase<Ns.Arg>} see {@link Ns.Arg} */',
+        'export class GenericChild extends Ns.Sub.GenericBase {}',
+        '',
+        '/** @implements {Ns.Iface} */',
+        'export class ImplChild {}',
+        '',
+        '/** @implements Ns.Iface */',
+        'export class UnbracedImplChild {}',
+        '',
+        '/** @implements {Ns.Sub.GenericIface<Ns.Arg>} */',
+        'export class NestedImplChild {}',
+        '',
+        '/** @extends {Ns.Base} */',
+        'export const ExprChild = class extends Ns.Base {};',
+        '',
+        '/** @extends {UnknownBase} */',
+        'export class UnresolvedChild extends UnknownBase {}',
+        '',
+        '/** @extends {Ns.DoesNotExist} */',
+        'export class UnresolvedMemberChild extends Ns.DoesNotExist {}',
+        '',
+        '/** @extends {Ns.BaseVar} */',
+        'export class ValueCtorChild extends Ns.BaseVar {}',
+        '',
+        '/** @extends {BaseVar} */',
+        'export class DirectValueCtorChild extends BaseVar {}',
+        '',
+        '/** @extends {Ns.TypeOnlyObj.Inner} */',
+        'export class TypeOnlyPrefixChild {}',
+        '',
+        '/** @implements {UnknownUnhosted} */',
+        'export const UnhostedImpl = class {};',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      cfg,
+      JSON.stringify({
+        compilerOptions: {
+          allowJs: true,
+          checkJs: true,
+          target: 'esnext',
+          module: 'esnext',
+          noEmit: true,
+          types: [],
+        },
+        files: ['sub.js', 'base.js', 'child.js'],
+      }),
+    );
+
+    const descriptor = host.request({ method: 'init', config: cfg });
+    const encoded = host.request({ method: 'project', file: childFile });
+    const projection = {
+      ...encoded,
+      tree: Buffer.from(encoded.tree, 'base64'),
+    };
+    const frame = decodeFrame(Buffer.from(encoded.frame, 'base64'));
+    client = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host!.request({ method: 'query', query }), 'base64'),
+      host.source,
+      { maxFactsBytes: 1 << 16 },
+    );
+    const services = client
+      .file(projection.binding)
+      .parserServices(frame, projection, projection.binding.sourceFileName) as {
+      esTreeNodeToTSNodeMap: { get(node: unknown): ts.Node | undefined };
+    };
+
+    const parsed = ts.getParsedCommandLineOfConfigFile(
+      cfg,
+      {},
+      { ...ts.sys, onUnRecoverableConfigFileDiagnostic() {} },
+    )!;
+    const reference = ts.createProgram(parsed.fileNames, parsed.options);
+
+    const describeExpr = (expr: ts.Node, checker: ts.TypeChecker): unknown => {
+      const sym = checker.getSymbolAtLocation(expr);
+      const base = {
+        kind: ts.SyntaxKind[expr.kind],
+        text: expr.getText(),
+        symbol: sym ? `${sym.name}:${sym.flags}` : null,
+        type: checker.typeToString(checker.getTypeAtLocation(expr)),
+      };
+      if (ts.isPropertyAccessExpression(expr)) {
+        return {
+          ...base,
+          hasExpression: 'expression' in expr,
+          hasName: 'name' in expr,
+          hasLeft: 'left' in expr,
+          hasRight: 'right' in expr,
+          leftProp: (expr as unknown as Record<string, unknown>).left,
+          rightProp: (expr as unknown as Record<string, unknown>).right,
+          expression: describeExpr(expr.expression, checker),
+          name: expr.name.text,
+        };
+      }
+      return base;
+    };
+
+    const describeTypeArg = (arg: ts.TypeNode) => {
+      const ref = arg as ts.TypeReferenceNode;
+      const typeName = ref.typeName as ts.QualifiedName;
+      return {
+        kind: ts.SyntaxKind[arg.kind],
+        typeNameKind: ts.SyntaxKind[typeName.kind],
+        left: (typeName.left as ts.Identifier).text,
+        right: typeName.right.text,
+      };
+    };
+
+    const describeCommentLinks = (
+      comment: ts.JSDocTag['comment'],
+    ): readonly string[] => {
+      if (!Array.isArray(comment)) return [];
+      const kinds: string[] = [];
+      for (const part of comment) {
+        if (ts.isJSDocLink(part) && part.name) {
+          kinds.push(ts.SyntaxKind[part.name.kind]);
+        }
+      }
+      return kinds;
+    };
+
+    const describeClassTag = (
+      tag: ts.JSDocAugmentsTag | ts.JSDocImplementsTag,
+      checker: ts.TypeChecker,
+    ) => {
+      const cls = tag.class;
+      const childKinds: string[] = [];
+      cls.forEachChild((child) => {
+        childKinds.push(ts.SyntaxKind[child.kind]);
+      });
+      return {
+        tagKind: ts.SyntaxKind[tag.kind],
+        parentMatchesTag: cls.parent === tag,
+        isExprWithTypeArgs: ts.isExpressionWithTypeArguments(cls),
+        classKind: ts.SyntaxKind[cls.kind],
+        hasExpression: 'expression' in cls,
+        hasTypeName: 'typeName' in cls,
+        ownKeysHasExpression: Object.keys(cls).includes('expression'),
+        ownKeysHasTypeName: Object.keys(cls).includes('typeName'),
+        typeNameProp: (cls as unknown as Record<string, unknown>).typeName,
+        expression: describeExpr(cls.expression, checker),
+        typeArguments: cls.typeArguments?.map(describeTypeArg) ?? null,
+        commentLinkNameKinds: describeCommentLinks(tag.comment),
+        childKinds,
+        tokenChildKinds: cls.getChildren().map((c) => ts.SyntaxKind[c.kind]),
+        classType: checker.typeToString(checker.getTypeAtLocation(cls)),
+      };
+    };
+
+    const getEffectiveBaseTypeNode = (
+      ts as unknown as {
+        getEffectiveBaseTypeNode: (
+          node: ts.ClassLikeDeclaration,
+        ) => ts.ExpressionWithTypeArguments | undefined;
+      }
+    ).getEffectiveBaseTypeNode;
+
+    const collect = (
+      nodes: ReadonlyMap<string, ts.Node>,
+      checker: ts.TypeChecker,
+    ) => {
+      const out: Record<string, unknown> = {};
+      for (const [name, node] of nodes) {
+        const aug = ts.getJSDocAugmentsTag(node);
+        const impls = ts.getJSDocImplementsTags(node);
+        const effBase = ts.isClassLike(node)
+          ? getEffectiveBaseTypeNode(node)
+          : undefined;
+        out[name] = {
+          augments: aug ? describeClassTag(aug, checker) : null,
+          implements: impls.map((tag) => describeClassTag(tag, checker)),
+          effectiveBaseExprKind: effBase
+            ? ts.SyntaxKind[effBase.expression.kind]
+            : null,
+          effectiveBaseExprText: effBase ? effBase.expression.getText() : null,
+        };
+      }
+      return out;
+    };
+
+    // Map ESTree declarations through parserServices.esTreeNodeToTSNodeMap.
+    const actualNodes = new Map<string, ts.Node>();
+    for (const stmt of frame.ast.body as readonly any[]) {
+      if (stmt.type !== 'ExportNamedDeclaration') continue;
+      if (stmt.declaration?.type === 'ClassDeclaration') {
+        actualNodes.set(
+          stmt.declaration.id.name,
+          services.esTreeNodeToTSNodeMap.get(stmt.declaration)!,
+        );
+      } else if (stmt.declaration?.type === 'VariableDeclaration') {
+        const decl = stmt.declaration.declarations[0];
+        actualNodes.set(
+          decl.id.name,
+          services.esTreeNodeToTSNodeMap.get(stmt.declaration)!,
+        );
+      }
+    }
+
+    const refNodes = new Map<string, ts.Node>();
+    for (const stmt of reference.getSourceFile(childFile)!.statements) {
+      if (ts.isClassDeclaration(stmt) && stmt.name) {
+        refNodes.set(stmt.name.text, stmt);
+      } else if (ts.isVariableStatement(stmt)) {
+        const decl = stmt.declarationList.declarations[0];
+        if (decl && ts.isIdentifier(decl.name)) {
+          refNodes.set(decl.name.text, stmt);
+        }
+      }
+    }
+
+    const actualProgram = client.program as unknown as ts.Program;
+    expect(collect(actualNodes, actualProgram.getTypeChecker())).toEqual(
+      collect(refNodes, reference.getTypeChecker()),
+    );
+
+    // Also verify the uncached summary fast path (`isHeritage`) for BOTH
+    // JSDocAugmentsTag and JSDocImplementsTag after evicting child.js.
+    let childSourceFetches = 0;
+    const spiedSource: typeof host.source = (scope, file, metadataOnly) => {
+      if (file === projection.binding.sourceFileName && !metadataOnly) {
+        childSourceFetches++;
+      }
+      return host!.source(scope, file, metadataOnly);
+    };
+    summaryClient = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host!.request({ method: 'query', query }), 'base64'),
+      spiedSource,
+      { maxSyntaxBytes: 1, maxFactsBytes: 1 << 16 },
+    );
+    const summaryProgram = summaryClient.program as unknown as ts.Program;
+    const summaryChildSf = summaryProgram.getSourceFile(childFile)!;
+    const summaryBaseSf = summaryProgram.getSourceFile(baseFile)!;
+    const summarySubSf = summaryProgram.getSourceFile(subFile)!;
+    const findClass = (name: string) =>
+      summaryChildSf.statements.find(
+        (s): s is ts.ClassDeclaration =>
+          ts.isClassDeclaration(s) && s.name?.text === name,
+      )!;
+    const augClass = ts.getJSDocAugmentsTag(findClass('Child'))!.class;
+    const augExpr = augClass.expression as ts.PropertyAccessExpression;
+    const genericClass = ts.getJSDocAugmentsTag(
+      findClass('GenericChild'),
+    )!.class;
+    const genericExpr = genericClass.expression as ts.PropertyAccessExpression;
+    const genericSubExpr =
+      genericExpr.expression as ts.PropertyAccessExpression;
+    const genericTypeArg = genericClass
+      .typeArguments![0] as ts.TypeReferenceNode;
+    const genericTypeArgName = genericTypeArg.typeName as ts.QualifiedName;
+    const implClass = ts.getJSDocImplementsTags(findClass('ImplChild'))[0]!
+      .class;
+    const implExpr = implClass.expression as ts.PropertyAccessExpression;
+
+    // Evict child.js from oversizedSource by reading base.js.
+    expect(childSourceFetches).toBe(1);
+    expect(summaryBaseSf.statements.length).toBeGreaterThan(0);
+    childSourceFetches = 0;
+    // Read all `.kind` properties BEFORE any `.name` read so every check runs
+    // on the uncached summary fast path without re-fetching child.js.
+    expect(augClass.kind).toBe(ts.SyntaxKind.ExpressionWithTypeArguments);
+    expect(augExpr.kind).toBe(ts.SyntaxKind.PropertyAccessExpression);
+    expect(genericClass.kind).toBe(ts.SyntaxKind.ExpressionWithTypeArguments);
+    expect(genericExpr.kind).toBe(ts.SyntaxKind.PropertyAccessExpression);
+    expect(genericSubExpr.kind).toBe(ts.SyntaxKind.PropertyAccessExpression);
+    expect(genericTypeArg.kind).toBe(ts.SyntaxKind.TypeReference);
+    expect(genericTypeArgName.kind).toBe(ts.SyntaxKind.QualifiedName);
+    expect(implClass.kind).toBe(ts.SyntaxKind.ExpressionWithTypeArguments);
+    expect(implExpr.kind).toBe(ts.SyntaxKind.PropertyAccessExpression);
+    expect(childSourceFetches).toBe(0);
+
+    // Reading `.name` on a heritage QualifiedName must still resolve `right`
+    // from an evicted state for both @extends and @implements.
+    expect(augExpr.name.text).toBe('Base');
+    expect(childSourceFetches).toBe(1);
+    expect(summarySubSf.statements.length).toBeGreaterThan(0);
+    expect(implExpr.name.text).toBe('Iface');
+    expect(childSourceFetches).toBe(2);
+
+    // Also verify syntax-only mode projects tag.class consistently.
+    syntaxHost = harness.createHost();
+    const syntaxDescriptor = syntaxHost.request({
+      method: 'init',
+      config: cfg,
+      syntaxOnly: true,
+    });
+    syntaxClient = new TypeServiceClient(
+      enums,
+      syntaxDescriptor,
+      (query) =>
+        Buffer.from(syntaxHost!.request({ method: 'query', query }), 'base64'),
+      syntaxHost.source,
+      { maxFactsBytes: 1 << 16 },
+    );
+    const syntaxChildSf = (
+      syntaxClient.program as unknown as ts.Program
+    ).getSourceFile(childFile)!;
+    const syntaxChildDecl = syntaxChildSf.statements.find(
+      (s): s is ts.ClassDeclaration =>
+        ts.isClassDeclaration(s) && s.name?.text === 'Child',
+    )!;
+    const syntaxAugClass = ts.getJSDocAugmentsTag(syntaxChildDecl)!.class;
+    expect(syntaxAugClass.kind).toBe(ts.SyntaxKind.ExpressionWithTypeArguments);
+    expect(syntaxAugClass.expression.kind).toBe(
+      ts.SyntaxKind.PropertyAccessExpression,
+    );
+    expect(
+      (syntaxAugClass.expression as ts.PropertyAccessExpression).name.text,
+    ).toBe('Base');
+  } finally {
+    try {
+      syntaxClient?.close();
+      summaryClient?.close();
+      client?.close();
+      await Promise.all([syntaxHost?.close(), host?.close()]);
+    } finally {
+      await cleanupTempDir(dir);
+    }
+  }
+});
