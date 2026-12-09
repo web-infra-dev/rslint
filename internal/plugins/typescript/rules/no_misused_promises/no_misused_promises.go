@@ -15,18 +15,27 @@ import (
 var schemaJSON []byte
 
 // Unknown expressions, spreads and assertions keep the callee-first path.
-// These literal forms usually make checking the arguments cheaper instead.
+// These literal forms usually make checking the expression cheaper instead.
+func isCheapLiteralArgument(expr *ast.Node) bool {
+	if expr == nil {
+		return false
+	}
+	expr = ast.SkipParentheses(expr)
+	switch expr.Kind {
+	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
+		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
+		ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression,
+		ast.KindObjectLiteralExpression, ast.KindVoidExpression,
+		ast.KindTypeOfExpression, ast.KindDeleteExpression:
+		return true
+	default:
+		return false
+	}
+}
+
 func preferArgumentTypeCheck(arguments []*ast.Node) bool {
 	for _, argument := range arguments {
-		argument = ast.SkipParentheses(argument)
-		switch argument.Kind {
-		case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
-			ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
-			ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression,
-			ast.KindObjectLiteralExpression, ast.KindVoidExpression,
-			ast.KindTypeOfExpression, ast.KindDeleteExpression:
-			continue
-		default:
+		if !isCheapLiteralArgument(argument) {
 			return false
 		}
 	}
@@ -167,16 +176,34 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			node *ast.Node,
 			t *checker.Type,
 		) bool {
-			return utils.Some(utils.GetCallSignatures(ctx.TypeChecker, t), func(sig *checker.Signature) bool {
-				return utils.IsThenableType(ctx.TypeChecker, node, checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, sig))
-			})
+			for _, sig := range utils.GetCallSignatures(ctx.TypeChecker, t) {
+				if utils.IsThenableType(ctx.TypeChecker, node, checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, sig)) {
+					return true
+				}
+			}
+			return false
+		}
+
+		isThenableReturningFunctionType := func(
+			node *ast.Node,
+			t *checker.Type,
+		) bool {
+			if utils.IsUnionType(t) {
+				for _, part := range t.Types() {
+					if anySignatureIsThenableType(node, part) {
+						return true
+					}
+				}
+				return false
+			}
+			return anySignatureIsThenableType(node, t)
 		}
 
 		returnsThenable := func(node *ast.Node) bool {
-			t := checker.Checker_getApparentType(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(node))
-			return utils.Some(utils.UnionTypeParts(t), func(t *checker.Type) bool {
-				return anySignatureIsThenableType(node, t)
-			})
+			return isThenableReturningFunctionType(
+				node,
+				checker.Checker_getApparentType(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(node)),
+			)
 		}
 
 		checkArrayPredicates := func(node *ast.Node) {
@@ -329,8 +356,8 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			t *checker.Type,
 		) bool {
 			hadVoidReturn := false
-			for _, t := range utils.UnionTypeParts(t) {
-				for _, sig := range utils.GetCallSignatures(ctx.TypeChecker, t) {
+			checkPart := func(part *checker.Type) bool {
+				for _, sig := range utils.GetCallSignatures(ctx.TypeChecker, part) {
 					returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, sig)
 					// If a certain positional argument accepts both thenable and void returns,
 					// a promise-returning function is valid
@@ -340,6 +367,18 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 
 					hadVoidReturn = hadVoidReturn || utils.IsTypeFlagSet(returnType, checker.TypeFlagsVoid)
 				}
+				return true
+			}
+			if utils.IsUnionType(t) {
+				for _, part := range t.Types() {
+					if !checkPart(part) {
+						return false
+					}
+				}
+				return hadVoidReturn
+			}
+			if !checkPart(t) {
+				return false
 			}
 			return hadVoidReturn
 		}
@@ -376,6 +415,19 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			}
 			expressionContainer := node.Initializer.AsJsxExpression()
 			expression := expressionContainer.Expression
+			if expression == nil {
+				return
+			}
+			if isCheapLiteralArgument(expression) {
+				if !returnsThenable(expression) {
+					return
+				}
+				contextualType := checker.Checker_getContextualType(ctx.TypeChecker, node.Initializer, checker.ContextFlagsNone)
+				if contextualType != nil && isVoidReturningFunctionType(node.Initializer, contextualType) {
+					ctx.ReportNode(node.Initializer, buildVoidReturnAttributeMessage())
+				}
+				return
+			}
 			contextualType := checker.Checker_getContextualType(ctx.TypeChecker, node.Initializer, checker.ContextFlagsNone)
 			if contextualType != nil && isVoidReturningFunctionType(node.Initializer, contextualType) && returnsThenable(expression) {
 				ctx.ReportNode(node.Initializer, buildVoidReturnAttributeMessage())
@@ -385,51 +437,6 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 		checkSpread := func(node *ast.Node) {
 			if utils.IsThenableType(ctx.TypeChecker, node.Expression(), nil) {
 				ctx.ReportNode(node.Expression(), buildSpreadMessage())
-			}
-		}
-
-		isThenableReturningFunctionType := func(
-			node *ast.Node,
-			t *checker.Type,
-		) bool {
-			return utils.Some(utils.UnionTypeParts(t), func(t *checker.Type) bool {
-				return anySignatureIsThenableType(node, t)
-			})
-		}
-
-		var checkThenableOrVoidArgument func(
-			node *ast.Expression,
-			t *checker.Type,
-			index int,
-			thenableReturnIndices *[]int,
-			voidReturnIndices *[]int,
-		)
-		checkThenableOrVoidArgument = func(
-			node *ast.Expression,
-			t *checker.Type,
-			index int,
-			thenableReturnIndices *[]int,
-			voidReturnIndices *[]int,
-		) {
-			if isThenableReturningFunctionType(node.Expression(), t) {
-				(*thenableReturnIndices) = append(*thenableReturnIndices, index)
-			} else if isVoidReturningFunctionType(node.Expression(), t) &&
-				// If a certain argument accepts both thenable and void returns,
-				// a promise-returning function is valid
-				!slices.Contains(*thenableReturnIndices, index) {
-
-				(*voidReturnIndices) = append(*voidReturnIndices, index)
-			}
-			contextualType := checker.Checker_getContextualTypeForArgumentAtIndex(ctx.TypeChecker, node, index)
-
-			if contextualType != t {
-				checkThenableOrVoidArgument(
-					node,
-					contextualType,
-					index,
-					thenableReturnIndices,
-					voidReturnIndices,
-				)
 			}
 		}
 
@@ -443,71 +450,102 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			node *ast.Expression,
 		) []int {
 			// 'new' can be used without any arguments, as in 'let b = new Object;'
-			// In this case, there are no argument positions to check, so return early.
-			if node.Arguments() == nil {
-				return []int{}
+			// Zero-argument calls like 'fn()' and 'new Foo()' also have no argument positions to check.
+			args := node.Arguments()
+			if len(args) == 0 {
+				return nil
 			}
-			thenableReturnIndices := []int{}
-			voidReturnIndices := []int{}
-			t := ctx.TypeChecker.GetTypeAtLocation(node.Expression())
+			var thenableReturnIndices []int
+			var voidReturnIndices []int
+			callee := node.Expression()
+
+			classifyCandidateType := func(paramType *checker.Type, argIndex int) {
+				if paramType == nil || slices.Contains(thenableReturnIndices, argIndex) {
+					return
+				}
+				if isThenableReturningFunctionType(callee, paramType) {
+					thenableReturnIndices = append(thenableReturnIndices, argIndex)
+				} else if !slices.Contains(voidReturnIndices, argIndex) && isVoidReturningFunctionType(callee, paramType) {
+					voidReturnIndices = append(voidReturnIndices, argIndex)
+				}
+			}
+
+			var touchedStack [8]bool
+			var seenTypeStack [8]*checker.Type
+			var touched []bool
+			var seenType []*checker.Type
+			if len(args) <= len(touchedStack) {
+				touched = touchedStack[:len(args)]
+				seenType = seenTypeStack[:len(args)]
+			} else {
+				touched = make([]bool, len(args))
+				seenType = make([]*checker.Type, len(args))
+			}
+
+			recordAndClassify := func(paramType *checker.Type, argIndex int) {
+				touched[argIndex] = true
+				if paramType == nil || paramType == seenType[argIndex] {
+					return
+				}
+				seenType[argIndex] = paramType
+				classifyCandidateType(paramType, argIndex)
+			}
+
+			t := ctx.TypeChecker.GetTypeAtLocation(callee)
 
 			// We can't use checker.getResolvedSignature because it prefers an early '() => void' over a later '() => Promise<void>'
 			// See https://github.com/microsoft/TypeScript/issues/48077
 
+			isCall := ast.IsCallExpression(node)
 			for _, subType := range utils.UnionTypeParts(t) {
 				// Standard function calls and `new` have two different types of signatures
 				var signatures []*checker.Signature
-				if ast.IsCallExpression(node) {
+				if isCall {
 					signatures = utils.GetCallSignatures(ctx.TypeChecker, subType)
 				} else {
 					signatures = utils.GetConstructSignatures(ctx.TypeChecker, subType)
 				}
 				for _, signature := range signatures {
 					for index, parameter := range checker.Signature_parameters(signature) {
+						if index >= len(args) {
+							break
+						}
 						decl := parameter.ValueDeclaration()
-						t := ctx.TypeChecker.GetTypeOfSymbolAtLocation(parameter, node.Expression())
+						paramType := ctx.TypeChecker.GetTypeOfSymbolAtLocation(parameter, callee)
 
 						// If this is a array 'rest' parameter, check all of the argument indices
 						// from the current argument to the end.
 						if decl != nil && utils.IsRestParameterDeclaration(decl) {
-							if checker.Checker_isArrayType(ctx.TypeChecker, t) {
+							if checker.Checker_isArrayType(ctx.TypeChecker, paramType) {
 								// Unwrap 'Array<MaybeVoidFunction>' to 'MaybeVoidFunction',
 								// so that we'll handle it in the same way as a non-rest
 								// 'param: MaybeVoidFunction'
-								t = checker.Checker_getTypeArguments(ctx.TypeChecker, t)[0]
-								for i := index; i < len(node.Arguments()); i++ {
-									checkThenableOrVoidArgument(
-										node,
-										t,
-										i,
-										&thenableReturnIndices,
-										&voidReturnIndices,
-									)
+								elemType := checker.Checker_getTypeArguments(ctx.TypeChecker, paramType)[0]
+								for i := index; i < len(args); i++ {
+									recordAndClassify(elemType, i)
 								}
-							} else if checker.IsTupleType(t) {
+							} else if checker.IsTupleType(paramType) {
 								// Check each type in the tuple - for example, [boolean, () => void] would
 								// add the index of the second tuple parameter to 'voidReturnIndices'
-								typeArgs := checker.Checker_getTypeArguments(ctx.TypeChecker, t)
-								for i := index; i < len(node.Arguments()) && i-index < len(typeArgs); i++ {
-									checkThenableOrVoidArgument(
-										node,
-										typeArgs[i-index],
-										i,
-										&thenableReturnIndices,
-										&voidReturnIndices,
-									)
+								typeArgs := checker.Checker_getTypeArguments(ctx.TypeChecker, paramType)
+								for i := index; i < len(args) && i-index < len(typeArgs); i++ {
+									recordAndClassify(typeArgs[i-index], i)
 								}
 							}
 						} else {
-							checkThenableOrVoidArgument(
-								node,
-								t,
-								index,
-								&thenableReturnIndices,
-								&voidReturnIndices,
-							)
+							recordAndClassify(paramType, index)
 						}
 					}
+				}
+			}
+
+			for i, wasTouched := range touched {
+				if !wasTouched || slices.Contains(thenableReturnIndices, i) {
+					continue
+				}
+				contextualType := checker.Checker_getContextualTypeForArgumentAtIndex(ctx.TypeChecker, node, i)
+				if contextualType != nil && contextualType != seenType[i] {
+					classifyCandidateType(contextualType, i)
 				}
 			}
 
@@ -774,19 +812,26 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			}
 
 			// syntactically ignore some known-good cases to avoid touching type info
-			functionNode := (func() *ast.Node {
-				current := node.Parent
-				for current != nil && !ast.IsFunctionLike(current) {
-					current = current.Parent
-				}
-				return current
-			})()
-
+			functionNode := node.Parent
+			for functionNode != nil && !ast.IsFunctionLike(functionNode) {
+				functionNode = functionNode.Parent
+			}
 			if functionNode == nil {
 				return
 			}
 
-			if functionNode.Type() != nil && !isPossiblyFunctionType(functionNode.Type()) {
+			if functionNode.Type() != nil {
+				if !isPossiblyFunctionType(functionNode.Type()) {
+					return
+				}
+			} else if isCheapLiteralArgument(node.Expression) {
+				if !returnsThenable(node.Expression) {
+					return
+				}
+				contextualType := checker.Checker_getContextualType(ctx.TypeChecker, node.Expression, checker.ContextFlagsNone)
+				if contextualType != nil && isVoidReturningFunctionType(node.Expression, contextualType) {
+					ctx.ReportNode(node.Expression, buildVoidReturnReturnValueMessage())
+				}
 				return
 			}
 

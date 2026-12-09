@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -356,8 +357,56 @@ func TestNoDuplicatesSymlinkIdentities(t *testing.T) {
 	}
 	t.Run("importer/compiler cache directory differs", func(t *testing.T) {
 		caseRoot := noDuplicatesSymlinkOptions(t, root, false)
-		code := fmt.Sprintf("import { value as first } from './only.js';\nimport { value as second } from %q;\n", tspath.ResolvePath(root.Dir, "only.ts"))
+		code := fmt.Sprintf("import { value as first } from './only.js';\nimport { value as second } from %q;\nimport { value as third } from './text.js';\n", tspath.ResolvePath(root.Dir, "only.ts"))
 		assertNoDuplicatesRuntimeResult(t, caseRoot, code, nil, 0, code)
+	})
+	t.Run("importer/multiple duplicates in symlinked importer", func(t *testing.T) {
+		caseRoot := noDuplicatesSymlinkOptions(t, root, false)
+		const code = "import { value as first } from './text.js';\nimport { value as second } from './sub/../text.js';\nimport type { Only } from './only.ts';\n"
+		const output = "import { value as first , value as second } from './text.js';\nimport type { Only } from './only.ts';\n"
+		assertNoDuplicatesRuntimeResult(t, caseRoot, code, nil, 2, output)
+	})
+}
+
+func TestNoDuplicatesCategoryBucketing(t *testing.T) {
+	root := noDuplicatesRuntimeRoot(t)
+
+	t.Run("single import in every category", func(t *testing.T) {
+		const code = `import { value } from './coexisting/text.js';
+import * as ns from './coexisting/text.js';
+import type DefaultVal from './coexisting/text.js';
+import type { Value } from './coexisting/text.js';
+declare module 'scoped' {
+  import { value as inner } from './coexisting/text.js';
+  import type { Value as InnerType } from './coexisting/text.js';
+}
+`
+		assertNoDuplicatesRuntimeResult(t, root, code, nil, 0, code)
+	})
+
+	t.Run("prefer-inline merges single value and single type import", func(t *testing.T) {
+		const code = "import type { Value } from './substitution/text.ts';\nimport { value } from './substitution/text.ts';\n"
+		const output = "import { type Value , value } from './substitution/text.ts';\n"
+		assertNoDuplicatesRuntimeResult(t, root, code, []any{map[string]any{"prefer-inline": true}}, 2, output)
+	})
+
+	t.Run("more than eight imports in category with late duplicate", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("import { value as first } from './coexisting/text.js';\n")
+		for i := range 10 {
+			fmt.Fprintf(&sb, "import { v%d } from './unknown-%d';\n", i, i)
+		}
+		sb.WriteString("import { value as dup } from './coexisting/sub/../text.js';\n")
+		sb.WriteString("import type { SingleType } from './coexisting/text.ts';\n")
+
+		var want strings.Builder
+		want.WriteString("import { value as first , value as dup } from './coexisting/text.js';\n")
+		for i := range 10 {
+			fmt.Fprintf(&want, "import { v%d } from './unknown-%d';\n", i, i)
+		}
+		want.WriteString("import type { SingleType } from './coexisting/text.ts';\n")
+
+		assertNoDuplicatesRuntimeResult(t, root, sb.String(), nil, 2, want.String())
 	})
 }
 
@@ -858,4 +907,89 @@ func TestNoDuplicatesTypeOnlyMerge(t *testing.T) {
 			},
 		},
 	)
+}
+
+func BenchmarkNoDuplicates(b *testing.B) {
+	b.Run("SingleCategoryImports", func(b *testing.B) {
+		archive := txtarfs.MustParseFile(b, "testdata/runtime-paths.txtar")
+		directory := archive.Materialize(b, "")
+		dirPath := tspath.NormalizePath(directory)
+		entryPath := tspath.ResolvePath(dirPath, "entry.ts")
+		const code = `import { value } from './coexisting/text.js';
+import * as ns from './substitution/text.js';
+import type DefaultType from 'shared-runtime/first';
+import type { First } from 'shared-types/first';
+
+declare module 'ambient-mod' {
+  import { value as inner } from 'shared-types/second';
+}
+export { value, ns, type DefaultType, type First };
+`
+		if err := os.WriteFile(filepath.Join(directory, "entry.ts"), []byte(code), 0o600); err != nil {
+			b.Fatal(err)
+		}
+		fs := bundled.WrapFS(osvfs.FS())
+		rawProg, err := utils.CreateProgram(true, fs, dirPath, "tsconfig.json", utils.CreateCompilerHost(dirPath, fs))
+		if err != nil {
+			b.Fatal(err)
+		}
+		prog := lintprogram.NewFromCompiler(rawProg)
+		sf := rawProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
+		if sf == nil {
+			b.Fatalf("source file %q not loaded", entryPath)
+		}
+		ctx := (rule.RuleContext{SourceFile: sf}).WithProgram(prog)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			no_duplicates.NoDuplicatesRule.Run(ctx, nil)
+		}
+	})
+
+	b.Run("ManyImportsMaterializedFS", func(b *testing.B) {
+		archive := txtarfs.MustParseFile(b, "testdata/runtime-paths.txtar")
+		directory := archive.Materialize(b, "")
+		dirPath := tspath.NormalizePath(directory)
+		var code strings.Builder
+		var files []string
+		for i := range 24 {
+			depName := fmt.Sprintf("dep_%02d.ts", i)
+			if err := os.WriteFile(filepath.Join(directory, depName), []byte(fmt.Sprintf("export const v%d = %d;\n", i, i)), 0o600); err != nil {
+				b.Fatal(err)
+			}
+			files = append(files, fmt.Sprintf("%q", depName))
+			fmt.Fprintf(&code, "import { v%d } from './dep_%02d';\n", i, i)
+		}
+		code.WriteString("import type { First } from 'shared-types/first';\n")
+		code.WriteString("import * as sub from './substitution/text.js';\n")
+		code.WriteString("export { type First, sub };\n")
+
+		entryPath := tspath.ResolvePath(dirPath, "entry.ts")
+		if err := os.WriteFile(filepath.Join(directory, "entry.ts"), []byte(code.String()), 0o600); err != nil {
+			b.Fatal(err)
+		}
+		tsconfig := fmt.Sprintf(`{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler"}, "files": ["entry.ts", %s]}`, strings.Join(files, ", "))
+		if err := os.WriteFile(filepath.Join(directory, "tsconfig.json"), []byte(tsconfig), 0o600); err != nil {
+			b.Fatal(err)
+		}
+
+		fs := bundled.WrapFS(osvfs.FS())
+		rawProg, err := utils.CreateProgram(true, fs, dirPath, "tsconfig.json", utils.CreateCompilerHost(dirPath, fs))
+		if err != nil {
+			b.Fatal(err)
+		}
+		prog := lintprogram.NewFromCompiler(rawProg)
+		sf := rawProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
+		if sf == nil {
+			b.Fatalf("source file %q not loaded", entryPath)
+		}
+		ctx := (rule.RuleContext{SourceFile: sf}).WithProgram(prog)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			no_duplicates.NoDuplicatesRule.Run(ctx, nil)
+		}
+	})
 }
