@@ -57,15 +57,13 @@ func (cache *ShadowCache) declaresName(name string) bool {
 	if cache.names == nil {
 		cache.names = map[string]bool{}
 		if cache.sourceFile != nil {
-			var visit func(*ast.Node)
-			visit = func(node *ast.Node) {
+			var visit func(*ast.Node) bool
+			visit = func(node *ast.Node) bool {
 				if node.Kind == ast.KindIdentifier && ast.IsDeclarationName(node) && bindsDeclaredName(node) {
 					cache.names[node.Text()] = true
 				}
-				node.ForEachChild(func(child *ast.Node) bool {
-					visit(child)
-					return false
-				})
+				node.ForEachChild(visit)
+				return false
 			}
 			visit(cache.sourceFile.AsNode())
 		}

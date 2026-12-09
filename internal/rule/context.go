@@ -122,6 +122,58 @@ func (ctx *RuleContext) ProcessCurrentDirectory() string {
 	return ctx.fileCache.processCurrentDirectory
 }
 
+type (
+	shadowCacheFileKey                      struct{}
+	staticStringEvaluatorFileKey            struct{}
+	staticStringEvaluatorCallEscapesFileKey struct{}
+)
+
+func (ctx RuleContext) staticReferenceResolver() utils.StaticReferenceResolver {
+	if ctx.Refs == nil {
+		return nil
+	}
+	return ctx.Refs
+}
+
+// ShadowCache returns the per-file scope-shadowing cache for SourceFile.
+// Contexts without a FileCache construct a fresh cache.
+func (ctx RuleContext) ShadowCache() *utils.ShadowCache {
+	return CachedByFile(ctx, shadowCacheFileKey{}, func() *utils.ShadowCache {
+		return utils.NewShadowCache(ctx.SourceFile)
+	})
+}
+
+// StaticStringEvaluator returns the per-file static expression evaluator wired
+// with TypeChecker, SourceFile, Refs, and Globals.Access. Contexts without a
+// FileCache construct a fresh evaluator.
+func (ctx RuleContext) StaticStringEvaluator() *utils.StaticStringEvaluator {
+	return CachedByFile(ctx, staticStringEvaluatorFileKey{}, func() *utils.StaticStringEvaluator {
+		evaluator := utils.NewStaticStringEvaluatorWithReferenceResolver(
+			ctx.TypeChecker,
+			ctx.SourceFile,
+			ctx.staticReferenceResolver(),
+		)
+		evaluator.GlobalAccess = ctx.Globals.Access
+		return evaluator
+	})
+}
+
+// StaticStringEvaluatorWithCallEscapes returns the per-file static expression
+// evaluator with conservative call-escape tracking enabled, wired with
+// TypeChecker, SourceFile, Refs, and Globals.Access. Contexts without a
+// FileCache construct a fresh evaluator.
+func (ctx RuleContext) StaticStringEvaluatorWithCallEscapes() *utils.StaticStringEvaluator {
+	return CachedByFile(ctx, staticStringEvaluatorCallEscapesFileKey{}, func() *utils.StaticStringEvaluator {
+		evaluator := utils.NewStaticStringEvaluatorWithCallEscapes(
+			ctx.TypeChecker,
+			ctx.SourceFile,
+			ctx.staticReferenceResolver(),
+		)
+		evaluator.GlobalAccess = ctx.Globals.Access
+		return evaluator
+	})
+}
+
 // Severity returns the configured severity of the rule bound to this context.
 // Rules that arbitrate between several enabled rules over the same source
 // position need it so a warning-level rule cannot displace an error-level one.

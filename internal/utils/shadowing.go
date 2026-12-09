@@ -1016,8 +1016,10 @@ func IsVarKeyword(node *ast.Node) bool {
 }
 
 // HasHoistedVarDeclaration recursively scans a subtree for `var` declarations
-// with the given name. It stops at nested function boundaries and module
-// declarations since `var` does not hoist past them.
+// with the given name. Without crossing a function-like, class static block, or
+// module declaration boundary (none of which `var` hoists past), a hoisted
+// `var` can only reside in statement-bearing containers, so expression,
+// declaration, and type subtrees are pruned directly.
 func HasHoistedVarDeclaration(node *ast.Node, name string) bool {
 	if node == nil {
 		return false
@@ -1026,47 +1028,105 @@ func HasHoistedVarDeclaration(node *ast.Node, name string) bool {
 	switch node.Kind {
 	case ast.KindVariableStatement:
 		varStmt := node.AsVariableStatement()
-		if varStmt != nil && varStmt.DeclarationList != nil && IsVarKeyword(varStmt.DeclarationList) {
-			if HasVarDeclListWithName(varStmt.DeclarationList, name) {
-				return true
-			}
-		}
-		return false
+		return varStmt != nil && varStmt.DeclarationList != nil &&
+			IsVarKeyword(varStmt.DeclarationList) &&
+			HasVarDeclListWithName(varStmt.DeclarationList, name)
+
+	case ast.KindSourceFile:
+		sf := node.AsSourceFile()
+		return sf != nil && hasHoistedVarDeclarationInNodeList(sf.Statements, name)
+
+	case ast.KindBlock:
+		block := node.AsBlock()
+		return block != nil && hasHoistedVarDeclarationInNodeList(block.Statements, name)
+
+	case ast.KindModuleBlock:
+		block := node.AsModuleBlock()
+		return block != nil && hasHoistedVarDeclarationInNodeList(block.Statements, name)
+
+	case ast.KindCaseBlock:
+		caseBlock := node.AsCaseBlock()
+		return caseBlock != nil && hasHoistedVarDeclarationInNodeList(caseBlock.Clauses, name)
+
+	case ast.KindCaseClause, ast.KindDefaultClause:
+		clause := node.CaseOrDefaultClauseData()
+		return clause != nil && hasHoistedVarDeclarationInNodeList(clause.Statements, name)
+
+	case ast.KindIfStatement:
+		ifStmt := node.AsIfStatement()
+		return ifStmt != nil &&
+			(HasHoistedVarDeclaration(ifStmt.ThenStatement, name) ||
+				HasHoistedVarDeclaration(ifStmt.ElseStatement, name))
+
+	case ast.KindDoStatement:
+		doStmt := node.AsDoStatement()
+		return doStmt != nil && HasHoistedVarDeclaration(doStmt.Statement, name)
+
+	case ast.KindWhileStatement:
+		whileStmt := node.AsWhileStatement()
+		return whileStmt != nil && HasHoistedVarDeclaration(whileStmt.Statement, name)
+
+	case ast.KindWithStatement:
+		withStmt := node.AsWithStatement()
+		return withStmt != nil && HasHoistedVarDeclaration(withStmt.Statement, name)
+
+	case ast.KindLabeledStatement:
+		labeledStmt := node.AsLabeledStatement()
+		return labeledStmt != nil && HasHoistedVarDeclaration(labeledStmt.Statement, name)
 
 	case ast.KindForStatement:
 		forStmt := node.AsForStatement()
-		if forStmt != nil && forStmt.Initializer != nil &&
+		if forStmt == nil {
+			return false
+		}
+		if forStmt.Initializer != nil &&
 			forStmt.Initializer.Kind == ast.KindVariableDeclarationList &&
 			IsVarKeyword(forStmt.Initializer) &&
 			HasVarDeclListWithName(forStmt.Initializer, name) {
 			return true
 		}
+		return HasHoistedVarDeclaration(forStmt.Statement, name)
 
 	case ast.KindForInStatement, ast.KindForOfStatement:
 		stmt := node.AsForInOrOfStatement()
-		if stmt != nil && stmt.Initializer != nil &&
+		if stmt == nil {
+			return false
+		}
+		if stmt.Initializer != nil &&
 			stmt.Initializer.Kind == ast.KindVariableDeclarationList &&
 			IsVarKeyword(stmt.Initializer) &&
 			HasVarDeclListWithName(stmt.Initializer, name) {
 			return true
 		}
+		return HasHoistedVarDeclaration(stmt.Statement, name)
 
-	// var does not hoist past function, static block, or module boundaries.
-	case ast.KindModuleDeclaration:
-		return false
-	default:
-		if ast.IsFunctionLikeOrClassStaticBlockDeclaration(node) {
-			return false
-		}
+	case ast.KindSwitchStatement:
+		switchStmt := node.AsSwitchStatement()
+		return switchStmt != nil && HasHoistedVarDeclaration(switchStmt.CaseBlock, name)
+
+	case ast.KindTryStatement:
+		tryStmt := node.AsTryStatement()
+		return tryStmt != nil &&
+			(HasHoistedVarDeclaration(tryStmt.TryBlock, name) ||
+				HasHoistedVarDeclaration(tryStmt.CatchClause, name) ||
+				HasHoistedVarDeclaration(tryStmt.FinallyBlock, name))
+
+	case ast.KindCatchClause:
+		catchClause := node.AsCatchClause()
+		return catchClause != nil && HasHoistedVarDeclaration(catchClause.Block, name)
 	}
 
-	found := false
-	node.ForEachChild(func(child *ast.Node) bool {
+	return false
+}
+
+func hasHoistedVarDeclarationInNodeList(list *ast.NodeList, name string) bool {
+	if list == nil {
+		return false
+	}
+	for _, child := range list.Nodes {
 		if HasHoistedVarDeclaration(child, name) {
-			found = true
 			return true
 		}
-		return false
-	})
-	return found
+	}
+	return false
 }

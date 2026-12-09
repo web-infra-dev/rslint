@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -442,4 +443,223 @@ func TestScopeManagerShadowPackageHelpersDoNotAllocateCaches(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("package-level shadow helpers allocated %.2f objects per run, want 0", allocs)
 	}
+}
+
+func hasHoistedVarDeclarationOracle(node *ast.Node, name string) bool {
+	if node == nil {
+		return false
+	}
+
+	switch node.Kind {
+	case ast.KindVariableStatement:
+		varStmt := node.AsVariableStatement()
+		if varStmt != nil && varStmt.DeclarationList != nil && IsVarKeyword(varStmt.DeclarationList) {
+			if HasVarDeclListWithName(varStmt.DeclarationList, name) {
+				return true
+			}
+		}
+		return false
+
+	case ast.KindForStatement:
+		forStmt := node.AsForStatement()
+		if forStmt != nil && forStmt.Initializer != nil &&
+			forStmt.Initializer.Kind == ast.KindVariableDeclarationList &&
+			IsVarKeyword(forStmt.Initializer) &&
+			HasVarDeclListWithName(forStmt.Initializer, name) {
+			return true
+		}
+
+	case ast.KindForInStatement, ast.KindForOfStatement:
+		stmt := node.AsForInOrOfStatement()
+		if stmt != nil && stmt.Initializer != nil &&
+			stmt.Initializer.Kind == ast.KindVariableDeclarationList &&
+			IsVarKeyword(stmt.Initializer) &&
+			HasVarDeclListWithName(stmt.Initializer, name) {
+			return true
+		}
+
+	case ast.KindModuleDeclaration:
+		return false
+	default:
+		if ast.IsFunctionLikeOrClassStaticBlockDeclaration(node) {
+			return false
+		}
+	}
+
+	found := false
+	node.ForEachChild(func(child *ast.Node) bool {
+		if hasHoistedVarDeclarationOracle(child, name) {
+			found = true
+			return true
+		}
+		return false
+	})
+	return found
+}
+
+func TestHasHoistedVarDeclarationMatchesFullTreeOracle(t *testing.T) {
+	corpus := []struct {
+		name string
+		code string
+	}{
+		{
+			name: "statement-containers-and-boundaries",
+			code: `
+import defImport, { namedImport as aliasedImport } from "pkg";
+export var exportedVar = (() => { var insideInitArrow = 1; return insideInitArrow; })();
+declare var ambientVar: Record<string, { nested: number }>;
+let topLet = 1;
+const topConst = 2;
+using topUsing = getDisposable();
+
+if ((() => { var inIfCond = 1; return Boolean(inIfCond); })())
+	var inUnbracedThen = 1;
+else {
+	var { a: [inDestructuredElse, { deep = (() => { var inDefaultArrow = 1; })() }] } = source;
+}
+
+do var inDoBody = 1; while ((() => { var inDoCond = 1; return false; })());
+while ((() => { var inWhileCond = 1; return false; })()) { var inWhileBody = 1; }
+with (({ get x() { var inWithExprGetter = 1; return inWithExprGetter; } })) var inWithBody = 1;
+outerLabel: innerLabel: var inLabeled = 1;
+
+for (var inForInit = 0; (() => { var inForCond = 1; return inForCond < 2; })(); (() => { var inForInc = 1; })())
+	var inForBody = 1;
+for (let blockFor = 0; blockFor < 1; blockFor++) var inLetForBody = 1;
+for (var inForIn in ({ k: (() => { var inForInExpr = 1; })() })) var inForInBody = 1;
+for (var [inForOf] of [(() => { var inForOfExpr = 1; })()]) { var inForOfBody = 1; }
+
+switch ((() => { var inSwitchExpr = 1; return inSwitchExpr; })()) {
+	case (() => { var inCaseExpr = 1; return inCaseExpr; })():
+		var inCaseClause = 1;
+		break;
+	default:
+		{ var inDefaultBlock = 1; }
+}
+
+try {
+	var inTryBlock = 1;
+} catch ({ message: catchParam }) {
+	var inCatchBlock = 1;
+} finally {
+	var inFinallyBlock = 1;
+}
+
+function fnBoundary() { var insideFn = 1; }
+const arrowBoundary = () => { var insideArrow = 1; };
+class ClassBoundary {
+	prop = (() => { var insidePropInit = 1; })();
+	static { var insideStaticBlock = 1; }
+	method() { var insideMethod = 1; }
+	get val() { var insideGetter = 1; return 0; }
+	set val(v: number) { var insideSetter = v; }
+}
+namespace NsBoundary {
+	var insideNamespace = 1;
+	if (true) { var hoistedInNamespace = 1; }
+}
+declare global {
+	var insideDeclareGlobal: string;
+}
+interface Iface { prop: string; }
+type Alias<T> = T extends string ? { value: T } : never;
+enum EnumDecl { A = 1 }
+const jsxView = <section data-x={(() => { var insideJsxAttr = 1; return insideJsxAttr; })()}><span>{(() => { var insideJsxChild = 1; })()}</span></section>;
+`,
+		},
+		{
+			name: "incomplete-recovery-constructs",
+			code: `
+try { var inIncompleteTry = 1; }
+switch (x) { case 1: var inUnclosedSwitch = 1;
+if (cond) for (var inNestedRecovery of items) var inNestedRecoveryBody = 1;
+`,
+		},
+	}
+
+	names := []string{
+		"defImport", "aliasedImport", "exportedVar", "insideInitArrow", "ambientVar",
+		"topLet", "topConst", "topUsing",
+		"inIfCond", "inUnbracedThen", "inDestructuredElse", "inDefaultArrow",
+		"inDoBody", "inDoCond", "inWhileCond", "inWhileBody",
+		"inWithExprGetter", "inWithBody", "inLabeled",
+		"inForInit", "inForCond", "inForInc", "inForBody", "blockFor", "inLetForBody",
+		"inForIn", "inForInExpr", "inForInBody", "inForOf", "inForOfExpr", "inForOfBody",
+		"inSwitchExpr", "inCaseExpr", "inCaseClause", "inDefaultBlock",
+		"inTryBlock", "catchParam", "inCatchBlock", "inFinallyBlock",
+		"insideFn", "insideArrow", "insidePropInit", "insideStaticBlock",
+		"insideMethod", "insideGetter", "insideSetter",
+		"insideNamespace", "hoistedInNamespace", "insideDeclareGlobal",
+		"insideJsxAttr", "insideJsxChild",
+		"inIncompleteTry", "inUnclosedSwitch", "inNestedRecovery", "inNestedRecoveryBody",
+		"missingName",
+	}
+
+	if HasHoistedVarDeclaration(nil, "exportedVar") != hasHoistedVarDeclarationOracle(nil, "exportedVar") {
+		t.Fatal("nil node mismatch")
+	}
+
+	for _, entry := range corpus {
+		t.Run(entry.name, func(t *testing.T) {
+			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/test.tsx",
+				PathKey:  "/test.tsx",
+			}, entry.code, core.ScriptKindTSX)
+
+			var nodes []*ast.Node
+			var collect func(*ast.Node) bool
+			collect = func(node *ast.Node) bool {
+				nodes = append(nodes, node)
+				node.ForEachChild(collect)
+				return false
+			}
+			collect(sourceFile.AsNode())
+
+			for _, node := range nodes {
+				for _, name := range names {
+					got := HasHoistedVarDeclaration(node, name)
+					want := hasHoistedVarDeclarationOracle(node, name)
+					if got != want {
+						t.Fatalf("HasHoistedVarDeclaration(kind=%v pos=%d, %q) = %v, oracle = %v",
+							node.Kind, node.Pos(), name, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkHasHoistedVarDeclarationExpressionHeavy(b *testing.B) {
+	code := "function work() {\n" +
+		strings.Repeat(
+			"  transform({ a: [1, 2, 3], b: call(x + y * z, `tpl ${k}`) } as Record<string, Array<{ id: string; count: number }>>);\n",
+			200,
+		) +
+		"  if (ready) { try { for (const k of keys) { consume(k); } } catch (e) { report(e); } }\n" +
+		"}\n"
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/bench.ts",
+		PathKey:  "/bench.ts",
+	}, code, core.ScriptKindTS)
+	fnBody := sourceFile.Statements.Nodes[0].Body()
+
+	b.Run("pruned", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if HasHoistedVarDeclaration(fnBody, "Promise") {
+				b.Fatal("unexpected var declaration")
+			}
+		}
+	})
+
+	b.Run("full-tree-oracle", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if hasHoistedVarDeclarationOracle(fnBody, "Promise") {
+				b.Fatal("unexpected var declaration")
+			}
+		}
+	})
 }
