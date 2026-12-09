@@ -4,6 +4,7 @@ package rules_test
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -72,6 +73,7 @@ func dirHasNonTestGoFile(dirPath string) (bool, error) {
 // plugin namespace, and ships a sibling markdown doc whose H1 matches the bare
 // rule name (without plugin namespace prefix).
 func TestRuleSourceTreeMatchesCatalog(t *testing.T) {
+	t.Parallel()
 	_, moduleRoot := findModule()
 	if moduleRoot == "" {
 		t.Fatal("could not locate module root")
@@ -201,6 +203,7 @@ func firstMarkdownH1(mdPath string) (string, error) {
 //   - stdlib regexp.MustCompile* requires a compile-time constant string pattern
 //   - new/shared rules must use deferred edit reporting (Report*WithDeferredFixes/Suggestions)
 func TestRuleStaticInvariants(t *testing.T) {
+	t.Parallel()
 	_, moduleRoot := findModule()
 	if moduleRoot == "" {
 		t.Fatal("could not locate module root")
@@ -240,13 +243,21 @@ func TestRuleStaticInvariants(t *testing.T) {
 				return nil
 			}
 
+			src, err := os.ReadFile(filePath)
+			if err != nil {
+				return err
+			}
+			if !mightContainStaticInvariant(src) {
+				return nil
+			}
+
 			relPath, err := filepath.Rel(moduleRoot, filePath)
 			if err != nil {
 				return err
 			}
 			relSlash := filepath.ToSlash(relPath)
 
-			parsed, err := parser.ParseFile(fset, filePath, nil, 0)
+			parsed, err := parser.ParseFile(fset, filePath, src, 0)
 			if err != nil {
 				return err
 			}
@@ -372,6 +383,7 @@ var legacyAdhocRuleTests = map[string]bool{
 //   - New rules must split Go tests into <rule>_upstream_test.go and
 //     <rule>_extras_test.go rather than creating a bare <rule>_test.go.
 func TestRuleTestFileLayout(t *testing.T) {
+	t.Parallel()
 	_, moduleRoot := findModule()
 	if moduleRoot == "" {
 		t.Fatal("could not locate module root")
@@ -589,7 +601,9 @@ func collectDirStringConstExprs(dir string) map[constExprPos]bool {
 }
 
 func TestRuleContractHelpers(t *testing.T) {
+	t.Parallel()
 	t.Run("static regexp constant scoping", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		helperPath := filepath.Join(dir, "constants.go")
 		mainPath := filepath.Join(dir, "rule.go")
@@ -653,6 +667,7 @@ func check(node *ast.Node, pkgPattern string, dynamic string) {
 	})
 
 	t.Run("ad-hoc regression test filenames", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			leaf string
 			name string
@@ -672,6 +687,77 @@ func check(node *ast.Node, pkgPattern string, dynamic string) {
 			}
 		}
 	})
+
+	t.Run("byte pre-filters never miss contract triggers", func(t *testing.T) {
+		t.Parallel()
+		for _, sample := range []string{
+			`ctx.ReportNodeWithFixes(node, msg, fix)`,
+			`ctx.ReportRangeWithSuggestions(rng, msg, sug)`,
+			`ctx.ReportNodeWithFixesOrSuggestions(node, msg, fix, sug)`,
+			`rule.CreateRule(rule.Rule{})`,
+			`utils.ForEachComment(sf.AsNode(), fn)`,
+			`regexp.MustCompile(pattern)`,
+			`regexp.MustCompilePOSIX(pattern)`,
+		} {
+			if !mightContainStaticInvariant([]byte(sample)) {
+				t.Errorf("mightContainStaticInvariant(%q) = false, want true", sample)
+			}
+		}
+		if mightContainStaticInvariant([]byte("package p\nfunc f() { _ = ctx.ReportNode(n, m) }\n")) {
+			t.Errorf("mightContainStaticInvariant unexpectedly matched plain rule file")
+		}
+		for _, sample := range []string{
+			"import \"path/filepath\"\nprog.GetSourceFile(filepath.Join(a, b))",
+			"import fp `path/filepath`\nNewOverlayVFS(fs, map[string]string{fp.Join(a, b): ``})",
+			"import \"path/filepath\"\nutils.NewOverlayVFSForFile(filepath.Join(a, b), ``)",
+			"import \"path/filepath\"\nopts := RootOptions{RootFileNames: []string{filepath.Join(a, b)}}",
+		} {
+			if !mightContainUnnormalizedVFSPath([]byte(sample)) {
+				t.Errorf("mightContainUnnormalizedVFSPath(%q) = false, want true", sample)
+			}
+		}
+		if mightContainUnnormalizedVFSPath([]byte("import \"path/filepath\"\n_ = filepath.Join(a, b)\n")) {
+			t.Errorf("mightContainUnnormalizedVFSPath unexpectedly matched file with no VFS/tsgo target")
+		}
+	})
+}
+
+var (
+	staticInvariantNeedles = [][]byte{
+		[]byte("WithFixes"),
+		[]byte("WithSuggestions"),
+		[]byte("CreateRule"),
+		[]byte("ForEachComment"),
+		[]byte("MustCompile"),
+	}
+	vfsPathImportNeedle = []byte("path/filepath")
+	vfsPathJoinNeedle   = []byte("Join")
+	vfsPathTargetNeedle = [][]byte{
+		[]byte("GetSourceFile"),
+		[]byte("NewOverlayVFS"),
+		[]byte("RootFileNames"),
+	}
+)
+
+func mightContainStaticInvariant(src []byte) bool {
+	for _, needle := range staticInvariantNeedles {
+		if bytes.Contains(src, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func mightContainUnnormalizedVFSPath(src []byte) bool {
+	if !bytes.Contains(src, vfsPathImportNeedle) || !bytes.Contains(src, vfsPathJoinNeedle) {
+		return false
+	}
+	for _, needle := range vfsPathTargetNeedle {
+		if bytes.Contains(src, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func isEagerEditReportCall(fnName string) bool {
@@ -709,6 +795,7 @@ func isSourceFileAsNodeCall(expr ast.Expr) bool {
 // TestVFSAndTsgoPathsNormalized enforces that raw filepath.Join results are
 // not passed directly to tsgo/VFS path-keyed APIs without tspath.NormalizePath.
 func TestVFSAndTsgoPathsNormalized(t *testing.T) {
+	t.Parallel()
 	_, moduleRoot := findModule()
 	if moduleRoot == "" {
 		t.Fatal("could not locate module root")
@@ -732,7 +819,15 @@ func TestVFSAndTsgoPathsNormalized(t *testing.T) {
 			return nil
 		}
 
-		parsed, err := parser.ParseFile(fset, filePath, nil, parser.SkipObjectResolution)
+		src, err := os.ReadFile(filePath)
+		if err != nil {
+			return err
+		}
+		if !mightContainUnnormalizedVFSPath(src) {
+			return nil
+		}
+
+		parsed, err := parser.ParseFile(fset, filePath, src, parser.SkipObjectResolution)
 		if err != nil {
 			return err
 		}
