@@ -207,7 +207,7 @@ func TestShadowCacheDeclaresName(t *testing.T) {
 	}
 }
 
-func TestShadowCacheFastRejectAndUnicodeEscapedBindings(t *testing.T) {
+func TestShadowCacheUnicodeEscapedBindingsAndStringLiteralCalls(t *testing.T) {
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/unicode.ts",
 		PathKey:  "/unicode.ts",
@@ -219,19 +219,106 @@ func TestShadowCacheFastRejectAndUnicodeEscapedBindings(t *testing.T) {
 		t.Fatal("expected identifier nodes")
 	}
 
-	if cache.DeclaresName("undefined") || cache.IsShadowed(identifiers[0], "undefined") {
-		t.Fatal("absent identifier should fast-reject")
-	}
-	if cache.names != nil {
-		t.Fatal("HasIdentifier fast-reject should skip declaration-index walk when queried name is absent")
-	}
-
-	for _, name := range []string{"a", "Promise", "run", "missing"} {
+	for _, name := range []string{"a", "Promise", "run", "undefined", "missing"} {
 		for _, ident := range identifiers {
 			if got, want := cache.IsShadowed(ident, name), IsShadowed(ident, name); got != want {
 				t.Fatalf("cache.IsShadowed(%q at %d, %q) = %v, want %v",
 					ident.Text(), ident.Pos(), name, got, want)
 			}
+		}
+	}
+
+	// Regression for review Finding 2: a freshly parsed file containing string
+	// literal `"undefined"` plus 1,000 unrelated calls must index only the
+	// declared binding names (`f`, `value`) and must not allocate a second
+	// compiler-wide identifier+literal set across all 1,000 calls.
+	var b strings.Builder
+	b.WriteString("function f(value) { return typeof value === \"undefined\"; }\n")
+	for i := range 1000 {
+		fmt.Fprintf(&b, "record(\"event-%d\");\n", i)
+	}
+	typeofCode := b.String()
+	parseFresh := func() (*ast.SourceFile, *ast.Node) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/typeof.js",
+			PathKey:  "/typeof.js",
+		}, typeofCode, core.ScriptKindJS)
+		expr := sf.Statements.Nodes[0].Body().AsBlock().Statements.Nodes[0].AsReturnStatement().Expression
+		return sf, expr
+	}
+
+	typeofFile, binaryExpr := parseFresh()
+	typeofCache := NewShadowCache(typeofFile)
+	if typeofCache.IsShadowed(binaryExpr, "undefined") {
+		t.Fatal("expected undefined not to be shadowed")
+	}
+	if len(typeofCache.names) != 2 || !typeofCache.names["f"] || !typeofCache.names["value"] {
+		t.Fatalf("declaration index = %v, want only {f, value}", typeofCache.names)
+	}
+
+	const runs = 10
+	type coldShadowTarget struct {
+		sf   *ast.SourceFile
+		expr *ast.Node
+	}
+	fresh := make([]coldShadowTarget, 0, runs+1)
+	for range runs + 1 {
+		sf, expr := parseFresh()
+		fresh = append(fresh, coldShadowTarget{sf: sf, expr: expr})
+	}
+	cursor := 0
+	allocs := testing.AllocsPerRun(runs, func() {
+		target := fresh[cursor]
+		cursor++
+		c := NewShadowCache(target.sf)
+		if c.IsShadowed(target.expr, "undefined") {
+			panic("unexpected shadow")
+		}
+	})
+	if allocs > 6 {
+		t.Fatalf("cold ShadowCache lookup on fresh 1,000-call file allocated %.1f objects/op, want <= 6 (no file-wide literal index)", allocs)
+	}
+}
+
+func BenchmarkShadowCacheSingleTypeofUndefinedIn1000CallFile(b *testing.B) {
+	var src strings.Builder
+	src.WriteString("function f(value) { return typeof value === \"undefined\"; }\n")
+	for i := range 1000 {
+		fmt.Fprintf(&src, "record(\"event-%d\");\n", i)
+	}
+	code := src.String()
+
+	const batchSize = 64
+	type coldShadowTarget struct {
+		sf   *ast.SourceFile
+		expr *ast.Node
+	}
+	batch := make([]coldShadowTarget, 0, batchSize)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if i%batchSize == 0 {
+			b.StopTimer()
+			clear(batch)
+			batch = batch[:0]
+			count := min(batchSize, b.N-i)
+			for range count {
+				sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+					FileName: "/typeof.js",
+					PathKey:  "/typeof.js",
+				}, code, core.ScriptKindJS)
+				batch = append(batch, coldShadowTarget{
+					sf:   sf,
+					expr: sf.Statements.Nodes[0].Body().AsBlock().Statements.Nodes[0].AsReturnStatement().Expression,
+				})
+			}
+			b.StartTimer()
+		}
+		target := batch[i%batchSize]
+		cache := NewShadowCache(target.sf)
+		if cache.IsShadowed(target.expr, "undefined") {
+			b.Fatal("unexpected shadow")
 		}
 	}
 }

@@ -54,25 +54,19 @@ func (cache *ShadowCache) DeclaresName(name string) bool {
 }
 
 func (cache *ShadowCache) declaresName(name string) bool {
-	if cache.names != nil {
-		return cache.names[name]
-	}
-	if cache.sourceFile != nil && !cache.sourceFile.HasIdentifier(name) {
-		return false
-	}
-	cache.names = map[string]bool{}
-	if cache.sourceFile != nil {
-		var visit func(*ast.Node)
-		visit = func(node *ast.Node) {
-			if node.Kind == ast.KindIdentifier && ast.IsDeclarationName(node) && bindsDeclaredName(node) {
-				cache.names[node.Text()] = true
-			}
-			node.ForEachChild(func(child *ast.Node) bool {
-				visit(child)
+	if cache.names == nil {
+		cache.names = map[string]bool{}
+		if cache.sourceFile != nil {
+			var visit func(*ast.Node) bool
+			visit = func(node *ast.Node) bool {
+				if node.Kind == ast.KindIdentifier && ast.IsDeclarationName(node) && bindsDeclaredName(node) {
+					cache.names[node.Text()] = true
+				}
+				node.ForEachChild(visit)
 				return false
-			})
+			}
+			visit(cache.sourceFile.AsNode())
 		}
-		visit(cache.sourceFile.AsNode())
 	}
 	return cache.names[name]
 }

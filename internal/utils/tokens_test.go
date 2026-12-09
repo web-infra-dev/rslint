@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -172,32 +173,44 @@ func TestPreviousTokenBeforeMatchesTokensOfNodeExhaustive(t *testing.T) {
 			}
 			collect(sourceFile.AsNode())
 
-			for _, node := range nodes {
-				oracleTokens := TokensOfNode(sourceFile, node)
-				oracleAt := func(pos int) (SourceToken, bool) {
-					var prev SourceToken
-					found := false
-					for _, token := range oracleTokens {
-						if token.Start >= pos {
-							break
+			checkAllNodes := func(mode string) {
+				for _, node := range nodes {
+					oracleTokens := TokensOfNode(sourceFile, node)
+					oracleAt := func(pos int) (SourceToken, bool) {
+						var prev SourceToken
+						found := false
+						for _, token := range oracleTokens {
+							if token.Start >= pos {
+								break
+							}
+							if token.End <= pos {
+								prev = token
+								found = true
+							}
 						}
-						if token.End <= pos {
-							prev = token
-							found = true
-						}
+						return prev, found
 					}
-					return prev, found
-				}
-				for pos := -1; pos <= len(file.code)+1; pos++ {
-					got, gotOK := PreviousTokenBefore(sourceFile, node, pos)
-					want, wantOK := oracleAt(pos)
-					if gotOK != wantOK || got != want {
-						t.Fatalf("PreviousTokenBefore(kind=%v [%d,%d), pos=%d) = (%#v, %v), want (%#v, %v)",
-							node.Kind, node.Pos(), node.End(), pos, got, gotOK, want, wantOK)
+					for pos := -1; pos <= len(file.code)+1; pos++ {
+						got, gotOK := PreviousTokenBefore(sourceFile, node, pos)
+						want, wantOK := oracleAt(pos)
+						if gotOK != wantOK || got != want {
+							t.Fatalf("%s PreviousTokenBefore(kind=%v [%d,%d), pos=%d) = (%#v, %v), want (%#v, %v)",
+								mode, node.Kind, node.Pos(), node.End(), pos, got, gotOK, want, wantOK)
+						}
 					}
 				}
 			}
 
+			// Verify non-root nodes on a cold file token index first (local node walk).
+			nodes = nodes[1:]
+			checkAllNodes("cold")
+			if _, ready := peekSourceTokenIndex(sourceFile); ready {
+				t.Fatal("non-root PreviousTokenBefore lookups unexpectedly built the whole-file token index")
+			}
+
+			// Warm the whole-file token index via TokenBeforePosition and verify the
+			// binary-search path agrees on every node (including root) and position.
+			nodes = append([]*ast.Node{sourceFile.AsNode()}, nodes...)
 			rootOracle := previousTokenBeforeOracle
 			for pos := -1; pos <= len(file.code)+1; pos++ {
 				got, gotOK := TokenBeforePosition(sourceFile, pos)
@@ -207,6 +220,7 @@ func TestPreviousTokenBeforeMatchesTokensOfNodeExhaustive(t *testing.T) {
 						pos, got, gotOK, want, wantOK)
 				}
 			}
+			checkAllNodes("warm")
 		})
 	}
 }
@@ -237,26 +251,121 @@ func TestTokenLookupsZeroAllocsWhenIndexed(t *testing.T) {
 	}
 }
 
-func BenchmarkPreviousTokenBefore(b *testing.B) {
-	code := "function large() {\n" +
-		strings.Repeat("  if (alpha && beta) { return gamma(delta + epsilon, [1, 2, 3], { k: `v${n}` }); }\n", 200) +
-		"}\n"
-	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/bench.ts",
-		PathKey:  "/bench.ts",
-	}, code, core.ScriptKindTS)
-	fnBody := sourceFile.Statements.Nodes[0].Body()
-	midStmt := fnBody.AsBlock().Statements.Nodes[100]
-	queryPos := midStmt.End()
-
-	// Warm the per-file index so the benchmark measures per-call lookup cost.
-	_, _ = PreviousTokenBefore(sourceFile, fnBody, queryPos)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		if _, ok := PreviousTokenBefore(sourceFile, fnBody, queryPos); !ok {
-			b.Fatal("expected token")
-		}
+func TestPreviousTokenBeforeColdSingleLookupDoesNotIndexWholeFile(t *testing.T) {
+	var src strings.Builder
+	src.WriteString("function f(ok) { if (ok) return 1; else return 2; }\n")
+	for i := range 1000 {
+		fmt.Fprintf(&src, "record(\"event-%d\");\n", i)
 	}
+	code := src.String()
+	elseStart := strings.Index(code, "else")
+	parseFresh := func() (*ast.SourceFile, *ast.Node) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/cold.js",
+			PathKey:  "/cold.js",
+		}, code, core.ScriptKindJS)
+		return sf, sf.Statements.Nodes[0].Body().AsBlock().Statements.Nodes[0]
+	}
+
+	sourceFile, ifStmt := parseFresh()
+	tok, ok := PreviousTokenBefore(sourceFile, ifStmt, elseStart)
+	if !ok || tok.Text != ";" {
+		t.Fatalf("PreviousTokenBefore() = %#v, %v; want ';', true", tok, ok)
+	}
+	if _, ready := peekSourceTokenIndex(sourceFile); ready {
+		t.Fatal("single local PreviousTokenBefore lookup should not build the whole-file token index")
+	}
+
+	const runs = 10
+	type coldTarget struct {
+		sf     *ast.SourceFile
+		ifStmt *ast.Node
+	}
+	fresh := make([]coldTarget, 0, runs+1)
+	for range runs + 1 {
+		sf, stmt := parseFresh()
+		fresh = append(fresh, coldTarget{sf: sf, ifStmt: stmt})
+	}
+	cursor := 0
+	allocs := testing.AllocsPerRun(runs, func() {
+		target := fresh[cursor]
+		cursor++
+		got, gotOK := PreviousTokenBefore(target.sf, target.ifStmt, elseStart)
+		if !gotOK || got.Text != ";" {
+			panic("unexpected PreviousTokenBefore result")
+		}
+	})
+	if allocs > 64 {
+		t.Fatalf("cold single lookup on fresh 1,000-call file allocated %.1f objects/op, want <= 64", allocs)
+	}
+}
+
+func BenchmarkPreviousTokenBefore(b *testing.B) {
+	b.Run("warm-index", func(b *testing.B) {
+		code := "function large() {\n" +
+			strings.Repeat("  if (alpha && beta) { return gamma(delta + epsilon, [1, 2, 3], { k: `v${n}` }); }\n", 200) +
+			"}\n"
+		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/bench.ts",
+			PathKey:  "/bench.ts",
+		}, code, core.ScriptKindTS)
+		fnBody := sourceFile.Statements.Nodes[0].Body()
+		midStmt := fnBody.AsBlock().Statements.Nodes[100]
+		queryPos := midStmt.End()
+
+		// Warm the file-wide token index via TokenBeforePosition.
+		_, _ = TokenBeforePosition(sourceFile, queryPos)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if _, ok := PreviousTokenBefore(sourceFile, fnBody, queryPos); !ok {
+				b.Fatal("expected token")
+			}
+		}
+	})
+
+	b.Run("cold-single-lookup-1000-calls", func(b *testing.B) {
+		var src strings.Builder
+		src.WriteString("function f(ok) { if (ok) return 1; else return 2; }\n")
+		for i := range 1000 {
+			fmt.Fprintf(&src, "record(\"event-%d\");\n", i)
+		}
+		code := src.String()
+		elseStart := strings.Index(code, "else")
+
+		const batchSize = 64
+		type coldTarget struct {
+			sf     *ast.SourceFile
+			ifStmt *ast.Node
+		}
+		batch := make([]coldTarget, 0, batchSize)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			if i%batchSize == 0 {
+				b.StopTimer()
+				clear(batch)
+				batch = batch[:0]
+				count := min(batchSize, b.N-i)
+				for range count {
+					sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+						FileName: "/cold.js",
+						PathKey:  "/cold.js",
+					}, code, core.ScriptKindJS)
+					batch = append(batch, coldTarget{
+						sf:     sf,
+						ifStmt: sf.Statements.Nodes[0].Body().AsBlock().Statements.Nodes[0],
+					})
+				}
+				b.StartTimer()
+			}
+			target := batch[i%batchSize]
+			tok, ok := PreviousTokenBefore(target.sf, target.ifStmt, elseStart)
+			if !ok || tok.Text != ";" {
+				b.Fatalf("PreviousTokenBefore() = %#v, %v", tok, ok)
+			}
+		}
+	})
 }

@@ -2,6 +2,8 @@ package utils
 
 import (
 	"sort"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -33,10 +35,23 @@ func (s tokenSpan) sourceToken(sourceText string) SourceToken {
 	}
 }
 
-var sourceTokenIndexKey = ast.NewSourceFileDataKey[[]tokenSpan]()
+type tokenSpanCache struct {
+	once  sync.Once
+	ready atomic.Bool
+	spans []tokenSpan
+}
+
+var sourceTokenIndexKey = ast.NewSourceFileDataKey[*tokenSpanCache]()
+
+func tokenSpanCacheForFile(sourceFile *ast.SourceFile) *tokenSpanCache {
+	return sourceFile.GetOrComputeData(sourceTokenIndexKey, func(*ast.SourceFile) *tokenSpanCache {
+		return &tokenSpanCache{}
+	})
+}
 
 func sourceTokenIndex(sourceFile *ast.SourceFile) []tokenSpan {
-	return sourceFile.GetOrComputeData(sourceTokenIndexKey, func(sourceFile *ast.SourceFile) []tokenSpan {
+	cache := tokenSpanCacheForFile(sourceFile)
+	cache.once.Do(func() {
 		spans := []tokenSpan{}
 		ForEachToken(sourceFile.AsNode(), func(token *ast.Node) {
 			trimmed := TrimNodeTextRange(sourceFile, token)
@@ -49,8 +64,18 @@ func sourceTokenIndex(sourceFile *ast.SourceFile) []tokenSpan {
 				kind:  token.Kind,
 			})
 		}, sourceFile)
-		return spans
+		cache.spans = spans
+		cache.ready.Store(true)
 	})
+	return cache.spans
+}
+
+func peekSourceTokenIndex(sourceFile *ast.SourceFile) ([]tokenSpan, bool) {
+	cache := tokenSpanCacheForFile(sourceFile)
+	if !cache.ready.Load() {
+		return nil, false
+	}
+	return cache.spans, true
 }
 
 // Range returns the token's source span.
@@ -104,21 +129,31 @@ func TokenAtOrAfter(sourceFile *ast.SourceFile, pos int) (SourceToken, bool) {
 	}, true
 }
 
-// TokenBeforePosition returns the last non-trivia parser token whose end is
-// not after pos. Reading the parsed tree preserves lexical context across
-// templates and recognizes regular-expression literals as single tokens.
-func TokenBeforePosition(sourceFile *ast.SourceFile, pos int) (SourceToken, bool) {
-	spans := sourceTokenIndex(sourceFile)
+func searchTokenSpanBefore(spans []tokenSpan, minStart int, searchPos int, sourceText string) (SourceToken, bool) {
 	index := sort.Search(len(spans), func(index int) bool {
-		return int(spans[index].end) > pos
+		return int(spans[index].end) > searchPos
 	})
 	if index == 0 {
 		return SourceToken{}, false
 	}
-	return spans[index-1].sourceToken(sourceFile.Text()), true
+	span := spans[index-1]
+	if int(span.start) < minStart {
+		return SourceToken{}, false
+	}
+	return span.sourceToken(sourceText), true
+}
+
+// TokenBeforePosition returns the last non-trivia parser token whose end is
+// not after pos. Reading the parsed tree preserves lexical context across
+// templates and recognizes regular-expression literals as single tokens.
+func TokenBeforePosition(sourceFile *ast.SourceFile, pos int) (SourceToken, bool) {
+	return searchTokenSpanBefore(sourceTokenIndex(sourceFile), 0, pos, sourceFile.Text())
 }
 
 // PreviousTokenBefore returns the last token in node whose end is not after pos.
+// It reuses the compact file token index in O(log N) when already built, and
+// otherwise scans only within node up to pos so a single local lookup does not
+// index the whole file.
 func PreviousTokenBefore(sourceFile *ast.SourceFile, node *ast.Node, pos int) (SourceToken, bool) {
 	if node == nil {
 		return SourceToken{}, false
@@ -132,18 +167,39 @@ func PreviousTokenBefore(sourceFile *ast.SourceFile, node *ast.Node, pos int) (S
 	if searchPos <= nodeStart {
 		return SourceToken{}, false
 	}
-	spans := sourceTokenIndex(sourceFile)
-	index := sort.Search(len(spans), func(index int) bool {
-		return int(spans[index].end) > searchPos
-	})
-	if index == 0 {
+	if node == sourceFile.AsNode() {
+		return searchTokenSpanBefore(sourceTokenIndex(sourceFile), nodeStart, searchPos, sourceFile.Text())
+	}
+	if spans, ok := peekSourceTokenIndex(sourceFile); ok {
+		return searchTokenSpanBefore(spans, nodeStart, searchPos, sourceFile.Text())
+	}
+	var previous tokenSpan
+	found := false
+	forEachToken(node, func(token *ast.Node) bool {
+		if token.Pos() >= searchPos {
+			return true
+		}
+		trimmed := TrimNodeTextRange(sourceFile, token)
+		if trimmed.Pos() >= trimmed.End() {
+			return false
+		}
+		if trimmed.Pos() >= searchPos {
+			return true
+		}
+		if trimmed.End() <= searchPos {
+			previous = tokenSpan{
+				start: int32(trimmed.Pos()),
+				end:   int32(trimmed.End()),
+				kind:  token.Kind,
+			}
+			found = true
+		}
+		return false
+	}, sourceFile)
+	if !found {
 		return SourceToken{}, false
 	}
-	span := spans[index-1]
-	if int(span.start) < nodeStart {
-		return SourceToken{}, false
-	}
-	return span.sourceToken(sourceFile.Text()), true
+	return previous.sourceToken(sourceFile.Text()), true
 }
 
 // SafeReplacementText adds a single leading or trailing space when replacing

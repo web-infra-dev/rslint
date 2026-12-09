@@ -632,10 +632,10 @@ if (cond) for (var inNestedRecovery of items) var inNestedRecoveryBody = 1;
 func BenchmarkHasHoistedVarDeclarationExpressionHeavy(b *testing.B) {
 	code := "function work() {\n" +
 		strings.Repeat(
-			"  const item: Record<string, Array<{ id: string; count: number }>> = transform({ a: [1, 2, 3], b: call(x + y * z, `tpl ${k}`) });\n",
+			"  transform({ a: [1, 2, 3], b: call(x + y * z, `tpl ${k}`) } as Record<string, Array<{ id: string; count: number }>>);\n",
 			200,
 		) +
-		"  if (ready) { try { for (const k of keys) { consume(item[k]); } } catch (e) { report(e); } }\n" +
+		"  if (ready) { try { for (const k of keys) { consume(k); } } catch (e) { report(e); } }\n" +
 		"}\n"
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/bench.ts",
@@ -643,11 +643,23 @@ func BenchmarkHasHoistedVarDeclarationExpressionHeavy(b *testing.B) {
 	}, code, core.ScriptKindTS)
 	fnBody := sourceFile.Statements.Nodes[0].Body()
 
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		if HasHoistedVarDeclaration(fnBody, "Promise") {
-			b.Fatal("unexpected var declaration")
+	b.Run("pruned", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if HasHoistedVarDeclaration(fnBody, "Promise") {
+				b.Fatal("unexpected var declaration")
+			}
 		}
-	}
+	})
+
+	b.Run("full-tree-oracle", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if hasHoistedVarDeclarationOracle(fnBody, "Promise") {
+				b.Fatal("unexpected var declaration")
+			}
+		}
+	})
 }
