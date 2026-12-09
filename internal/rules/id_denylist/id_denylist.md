@@ -113,9 +113,9 @@ The rule takes one or more strings: the names of the denied identifiers.
 - TypeScript 6 rejects legacy `assert` import attributes before lint rules run.
   ESLint can still lint that syntax with parser versions that accept it. Current
   `with` import attributes, including import types, are checked normally.
-- Implicit TypeScript type globals use scope-manager's default `esnext`
-  catalog. An explicitly customized `parserOptions.lib` does not change that
-  catalog in rslint, so additional host-library types may still be reported.
+- Implicit TypeScript type globals use tsgo's bundled `esnext` catalog.
+  An explicitly customized `parserOptions.lib` does not change that catalog in
+  rslint, so additional host-library types may still be reported.
 
 ## Original Documentation
 

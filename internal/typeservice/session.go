@@ -799,6 +799,20 @@ func (s *Session) source(f *ast.SourceFile) Source {
 	return source
 }
 
+func (s *Session) jsDocHeritageOptions() jsDocHeritageOptions {
+	if s.program == nil {
+		return jsDocHeritageOptions{}
+	}
+	opts := s.program.Options()
+	if opts == nil {
+		return jsDocHeritageOptions{}
+	}
+	return jsDocHeritageOptions{
+		strictNullChecks:         opts.GetStrictOptionValue(opts.StrictNullChecks),
+		noUncheckedIndexedAccess: opts.NoUncheckedIndexedAccess == core.TSTrue,
+	}
+}
+
 // Query returns one authoritative answer, with shallow facts for its direct handles.
 // Returned packet slices may alias immutable session cache entries and must be
 // treated as read-only by callers.

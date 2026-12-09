@@ -17,8 +17,8 @@ var schemaJSON []byte
 // Like ESLint, this rule is deliberately independent of TypeScript's checker
 // environment. It resolves declarations in the current file, then applies the
 // versioned globals selected by languageOptions and the config/inline globals
-// exposed on RuleContext. For TypeScript syntax, it also mirrors the parser's
-// default esnext type-space globals. DOM, Node, ambient .d.ts, and cross-file
+// exposed on RuleContext. For TypeScript syntax, it also seeds tsgo's bundled
+// esnext type-space globals. DOM, Node, ambient .d.ts, and cross-file
 // declarations are not silently supplied by a TypeChecker.
 
 type options struct {
@@ -86,13 +86,13 @@ func reportUndefinedReference(ctx *rule.RuleContext, node *ast.Node, name string
 	if ctx.Refs.HasImplicitWrapperBinding(name) {
 		return
 	}
-	// typescript-eslint's scope manager seeds its default `esnext`
-	// library in a separate type namespace. A name such as `Record`
-	// therefore resolves in `type T = Record<string, unknown>`, but the
-	// same spelling in `Record;` remains undefined. Keep this check after
-	// same-file resolution so authored declarations retain normal scope
-	// behavior, and do not consult the TypeChecker: ambient, cross-file,
-	// and host-library symbols are outside core no-undef's inputs.
+	// TypeScript's default `esnext` library is seeded in a separate type
+	// namespace. A name such as `Record` therefore resolves in
+	// `type T = Record<string, unknown>`, but the same spelling in `Record;`
+	// remains undefined. Keep this check after same-file resolution so authored
+	// declarations retain normal scope behavior, and do not consult the
+	// TypeChecker: ambient, cross-file, and host-library symbols are outside
+	// core no-undef's inputs.
 	if referenceSpace.IncludesType() && rule.IsDefaultTypeScriptTypeGlobal(name) {
 		return
 	}

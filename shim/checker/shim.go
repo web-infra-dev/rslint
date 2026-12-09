@@ -124,6 +124,8 @@ func Checker_getSignaturesOfType(recv *checker.Checker, t *checker.Type, kind ch
 func Checker_getIndexInfosOfType(recv *checker.Checker, t *checker.Type) []*checker.IndexInfo
 //go:linkname Checker_getIndexTypeOfType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getIndexTypeOfType
 func Checker_getIndexTypeOfType(recv *checker.Checker, t *checker.Type, keyType *checker.Type) *checker.Type
+//go:linkname Checker_getApplicableIndexInfoForName github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getApplicableIndexInfoForName
+func Checker_getApplicableIndexInfoForName(recv *checker.Checker, t *checker.Type, name string) *checker.IndexInfo
 //go:linkname Checker_getBaseTypes github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getBaseTypes
 func Checker_getBaseTypes(recv *checker.Checker, t *checker.Type) []*checker.Type
 //go:linkname Checker_getSignaturesOfSymbol github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getSignaturesOfSymbol
@@ -172,6 +174,8 @@ func Checker_getContextualTypeForArgumentAtIndex(recv *checker.Checker, callTarg
 func Checker_getApparentTypeOfContextualType(recv *checker.Checker, node *ast.Node, contextFlags checker.ContextFlags) *checker.Type
 //go:linkname Checker_getAwaitedType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getAwaitedType
 func Checker_getAwaitedType(recv *checker.Checker, t *checker.Type) *checker.Type
+//go:linkname Checker_getApplicableIndexSymbol github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getApplicableIndexSymbol
+func Checker_getApplicableIndexSymbol(recv *checker.Checker, t *checker.Type, keyType *checker.Type) *ast.Symbol
 //go:linkname Checker_getAccessedPropertyName github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getAccessedPropertyName
 func Checker_getAccessedPropertyName(recv *checker.Checker, access *ast.Node) (string, bool)
 //go:linkname Checker_getPropertyNameForKnownSymbolName github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getPropertyNameForKnownSymbolName

@@ -10,11 +10,12 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 )
 
-// defaultTypeScriptTypeGlobals matches the type-capable implicit variables
-// seeded by @typescript-eslint/scope-manager 8.69's default esnext library,
-// plus its special implicit `const` type used for const assertions.
-// Keep it aligned when that dependency is upgraded.
+// defaultTypeScriptTypeGlobals matches the type-capable global declarations
+// in tsgo's bundled esnext library, plus the implicit `const` type used for
+// const assertions. TestDefaultTypeScriptTypeGlobals verifies it stays synced
+// with the bundled esnext libraries whenever typescript-go is upgraded.
 var defaultTypeScriptTypeGlobals = [...]string{
+	"AbstractModuleSource",
 	"AggregateError",
 	"AggregateErrorConstructor",
 	"Array",
@@ -109,8 +110,8 @@ var defaultTypeScriptTypeGlobals = [...]string{
 	"Iterable",
 	"IterableIterator",
 	"Iterator",
+	"IteratorConstructor",
 	"IteratorObject",
-	"IteratorObjectConstructor",
 	"IteratorResult",
 	"IteratorReturnResult",
 	"IteratorYieldResult",
@@ -150,6 +151,7 @@ var defaultTypeScriptTypeGlobals = [...]string{
 	"ProxyHandler",
 	"RangeError",
 	"RangeErrorConstructor",
+	"RawJSON",
 	"Readonly",
 	"ReadonlyArray",
 	"ReadonlyMap",
@@ -212,7 +214,7 @@ var defaultTypeScriptTypeGlobals = [...]string{
 }
 
 // IsDefaultTypeScriptTypeGlobal reports whether name is a type-capable
-// implicit variable in typescript-eslint's default TypeScript scope.
+// global in tsgo's bundled esnext library (or the implicit `const` type).
 func IsDefaultTypeScriptTypeGlobal(name string) bool {
 	_, found := slices.BinarySearch(defaultTypeScriptTypeGlobals[:], name)
 	return found

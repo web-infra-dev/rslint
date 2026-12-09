@@ -617,8 +617,8 @@ func TestNoRedeclareRule(t *testing.T) {
 					{MessageId: "redeclaredBySyntax", Message: "'document' is already defined by a variable declaration.", Line: 1, Column: 28, EndLine: 1, EndColumn: 36},
 				},
 			},
-			// Name-level parity includes scope-manager's default esnext type
-			// globals and legal interface augmentations.
+			// Name-level parity includes tsgo's bundled esnext type globals
+			// and legal interface augmentations.
 			{
 				Code:            "type Record = 1;",
 				LanguageOptions: scriptLanguageOptions,
@@ -627,10 +627,24 @@ func TestNoRedeclareRule(t *testing.T) {
 				},
 			},
 			{
-				Code:            "type IteratorObjectConstructor = 1;",
+				Code:            "type IteratorConstructor = 1;",
 				LanguageOptions: scriptLanguageOptions,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "redeclaredAsBuiltin", Line: 1, Column: 6, EndLine: 1, EndColumn: 31},
+					{MessageId: "redeclaredAsBuiltin", Line: 1, Column: 6, EndLine: 1, EndColumn: 25},
+				},
+			},
+			{
+				Code:            "type RawJSON = 1;",
+				LanguageOptions: scriptLanguageOptions,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "redeclaredAsBuiltin", Line: 1, Column: 6, EndLine: 1, EndColumn: 13},
+				},
+			},
+			{
+				Code:            "type AbstractModuleSource = 1;",
+				LanguageOptions: scriptLanguageOptions,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "redeclaredAsBuiltin", Line: 1, Column: 6, EndLine: 1, EndColumn: 26},
 				},
 			},
 			{

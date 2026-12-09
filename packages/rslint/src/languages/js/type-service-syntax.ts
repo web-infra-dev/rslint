@@ -135,6 +135,14 @@ const sourceProperties = [
   'externalModuleIndicator',
 ] as const;
 
+function isHeritageParentKind(kind: SyntaxKind): boolean {
+  return (
+    kind === SyntaxKind.HeritageClause ||
+    kind === SyntaxKind.JSDocAugmentsTag ||
+    kind === SyntaxKind.JSDocImplementsTag
+  );
+}
+
 function publicSyntaxKind(node: Readonly<Node>): SyntaxKind {
   if (
     node.kind === SyntaxKind.QualifiedName ||
@@ -144,7 +152,8 @@ function publicSyntaxKind(node: Readonly<Node>): SyntaxKind {
     while (parent?.kind === SyntaxKind.QualifiedName) parent = parent.parent;
     if (
       parent?.kind === SyntaxKind.TypeReference &&
-      parent.parent?.kind === SyntaxKind.HeritageClause
+      parent.parent !== undefined &&
+      isHeritageParentKind(parent.parent.kind)
     ) {
       return node.kind === SyntaxKind.TypeReference
         ? SyntaxKind.ExpressionWithTypeArguments
@@ -1120,10 +1129,12 @@ export class GenerationSyntaxViews {
     while (fact.kind === 'QualifiedName' && fact.parent) {
       fact = this.summary(fact.parent);
     }
-    return Boolean(
-      fact.kind === 'TypeReference' &&
-      fact.parent &&
-      this.summary(fact.parent).kind === 'HeritageClause',
+    if (fact.kind !== 'TypeReference' || !fact.parent) return false;
+    const parentKind = this.summary(fact.parent).kind;
+    return (
+      parentKind === 'HeritageClause' ||
+      parentKind === 'JSDocAugmentsTag' ||
+      parentKind === 'JSDocImplementsTag'
     );
   }
 

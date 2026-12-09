@@ -3569,3 +3569,918 @@ test('sourceFileToPackageName matches TypeScript for excluded packages, pre-list
     }
   }
 });
+
+test('JSDoc @extends and @implements project tag.class as ExpressionWithTypeArguments matching TypeScript', async () => {
+  const dir = mkdtempSync(
+    resolve(root, 'packages/rslint-test-tools/.jsdoc-heritage-'),
+  );
+  let host: Host | undefined;
+  let syntaxHost: Host | undefined;
+  let client: TypeServiceClient | undefined;
+  let summaryClient: TypeServiceClient | undefined;
+  let syntaxClient: TypeServiceClient | undefined;
+  try {
+    host = harness.createHost();
+    const subFile = resolve(dir, 'sub.js');
+    const baseFile = resolve(dir, 'base.js');
+    const childFile = resolve(dir, 'child.js');
+    const cfg = resolve(dir, 'tsconfig.json');
+
+    writeFileSync(
+      subFile,
+      [
+        '/** @template T */',
+        'export class GenericIface {',
+        '  /** @param {T} value */',
+        '  constructor(value) { this.value = value; }',
+        '}',
+        '/** @template T */',
+        'export class GenericBase {',
+        '  /** @param {T} value */',
+        '  constructor(value) { this.value = value; }',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      baseFile,
+      [
+        '/** @typedef {{ Inner: number }} TypeOnlyObj */',
+        'export class Base {}',
+        'export class Iface {}',
+        'export class Arg {}',
+        'export const BaseVar = class {};',
+        "export * as Sub from './sub.js';",
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      childFile,
+      [
+        "import * as Ns from './base.js';",
+        "import { Base, BaseVar } from './base.js';",
+        '',
+        '/** @extends {Ns.Base} */',
+        'export class Child extends Ns.Base {}',
+        '',
+        '/** @extends Ns.Base */',
+        'export class UnbracedChild extends Ns.Base {}',
+        '',
+        '/** @extends {Base} */',
+        'export class SimpleChild extends Base {}',
+        '',
+        '/** @augments {Ns.Sub.GenericBase<Ns.Arg>} see {@link Ns.Arg} */',
+        'export class GenericChild extends Ns.Sub.GenericBase {}',
+        '',
+        '/** @implements {Ns.Iface} */',
+        'export class ImplChild {}',
+        '',
+        '/** @implements Ns.Iface */',
+        'export class UnbracedImplChild {}',
+        '',
+        '/** @implements {Ns.Sub.GenericIface<Ns.Arg>} */',
+        'export class NestedImplChild {}',
+        '',
+        '/** @extends {Ns.Base} */',
+        'export const ExprChild = class extends Ns.Base {};',
+        '',
+        '/** @extends {UnknownBase} */',
+        'export class UnresolvedChild extends UnknownBase {}',
+        '',
+        '/** @extends {Ns.DoesNotExist} */',
+        'export class UnresolvedMemberChild extends Ns.DoesNotExist {}',
+        '',
+        '/** @extends {Ns.BaseVar} */',
+        'export class ValueCtorChild extends Ns.BaseVar {}',
+        '',
+        '/** @extends {BaseVar} */',
+        'export class DirectValueCtorChild extends BaseVar {}',
+        '',
+        '/** @extends {Ns.TypeOnlyObj.Inner} */',
+        'export class TypeOnlyPrefixChild {}',
+        '',
+        '/** @implements {UnknownUnhosted} */',
+        'export const UnhostedImpl = class {};',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      cfg,
+      JSON.stringify({
+        compilerOptions: {
+          allowJs: true,
+          checkJs: true,
+          target: 'esnext',
+          module: 'esnext',
+          noEmit: true,
+          types: [],
+        },
+        files: ['sub.js', 'base.js', 'child.js'],
+      }),
+    );
+
+    const descriptor = host.request({ method: 'init', config: cfg });
+    const encoded = host.request({ method: 'project', file: childFile });
+    const projection = {
+      ...encoded,
+      tree: Buffer.from(encoded.tree, 'base64'),
+    };
+    const frame = decodeFrame(Buffer.from(encoded.frame, 'base64'));
+    client = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host!.request({ method: 'query', query }), 'base64'),
+      host.source,
+      { maxFactsBytes: 1 << 16 },
+    );
+    const services = client
+      .file(projection.binding)
+      .parserServices(frame, projection, projection.binding.sourceFileName) as {
+      esTreeNodeToTSNodeMap: { get(node: unknown): ts.Node | undefined };
+    };
+
+    const parsed = ts.getParsedCommandLineOfConfigFile(
+      cfg,
+      {},
+      { ...ts.sys, onUnRecoverableConfigFileDiagnostic() {} },
+    )!;
+    const reference = ts.createProgram(parsed.fileNames, parsed.options);
+
+    const describeExpr = (expr: ts.Node, checker: ts.TypeChecker): unknown => {
+      const sym = checker.getSymbolAtLocation(expr);
+      const base = {
+        kind: ts.SyntaxKind[expr.kind],
+        text: expr.getText(),
+        symbol: sym ? `${sym.name}:${sym.flags}` : null,
+        type: checker.typeToString(checker.getTypeAtLocation(expr)),
+      };
+      if (ts.isPropertyAccessExpression(expr)) {
+        return {
+          ...base,
+          hasExpression: 'expression' in expr,
+          hasName: 'name' in expr,
+          hasLeft: 'left' in expr,
+          hasRight: 'right' in expr,
+          leftProp: (expr as unknown as Record<string, unknown>).left,
+          rightProp: (expr as unknown as Record<string, unknown>).right,
+          expression: describeExpr(expr.expression, checker),
+          name: expr.name.text,
+        };
+      }
+      return base;
+    };
+
+    const describeTypeArg = (arg: ts.TypeNode) => {
+      const ref = arg as ts.TypeReferenceNode;
+      const typeName = ref.typeName as ts.QualifiedName;
+      return {
+        kind: ts.SyntaxKind[arg.kind],
+        typeNameKind: ts.SyntaxKind[typeName.kind],
+        left: (typeName.left as ts.Identifier).text,
+        right: typeName.right.text,
+      };
+    };
+
+    const describeCommentLinks = (
+      comment: ts.JSDocTag['comment'],
+    ): readonly string[] => {
+      if (!Array.isArray(comment)) return [];
+      const kinds: string[] = [];
+      for (const part of comment) {
+        if (ts.isJSDocLink(part) && part.name) {
+          kinds.push(ts.SyntaxKind[part.name.kind]);
+        }
+      }
+      return kinds;
+    };
+
+    const describeClassTag = (
+      tag: ts.JSDocAugmentsTag | ts.JSDocImplementsTag,
+      checker: ts.TypeChecker,
+    ) => {
+      const cls = tag.class;
+      const childKinds: string[] = [];
+      cls.forEachChild((child) => {
+        childKinds.push(ts.SyntaxKind[child.kind]);
+      });
+      return {
+        tagKind: ts.SyntaxKind[tag.kind],
+        parentMatchesTag: cls.parent === tag,
+        isExprWithTypeArgs: ts.isExpressionWithTypeArguments(cls),
+        classKind: ts.SyntaxKind[cls.kind],
+        hasExpression: 'expression' in cls,
+        hasTypeName: 'typeName' in cls,
+        ownKeysHasExpression: Object.keys(cls).includes('expression'),
+        ownKeysHasTypeName: Object.keys(cls).includes('typeName'),
+        typeNameProp: (cls as unknown as Record<string, unknown>).typeName,
+        expression: describeExpr(cls.expression, checker),
+        typeArguments: cls.typeArguments?.map(describeTypeArg) ?? null,
+        commentLinkNameKinds: describeCommentLinks(tag.comment),
+        childKinds,
+        tokenChildKinds: cls.getChildren().map((c) => ts.SyntaxKind[c.kind]),
+        classType: checker.typeToString(checker.getTypeAtLocation(cls)),
+      };
+    };
+
+    const getEffectiveBaseTypeNode = (
+      ts as unknown as {
+        getEffectiveBaseTypeNode: (
+          node: ts.ClassLikeDeclaration,
+        ) => ts.ExpressionWithTypeArguments | undefined;
+      }
+    ).getEffectiveBaseTypeNode;
+
+    const collect = (
+      nodes: ReadonlyMap<string, ts.Node>,
+      checker: ts.TypeChecker,
+    ) => {
+      const out: Record<string, unknown> = {};
+      for (const [name, node] of nodes) {
+        const aug = ts.getJSDocAugmentsTag(node);
+        const impls = ts.getJSDocImplementsTags(node);
+        const effBase = ts.isClassLike(node)
+          ? getEffectiveBaseTypeNode(node)
+          : undefined;
+        out[name] = {
+          augments: aug ? describeClassTag(aug, checker) : null,
+          implements: impls.map((tag) => describeClassTag(tag, checker)),
+          effectiveBaseExprKind: effBase
+            ? ts.SyntaxKind[effBase.expression.kind]
+            : null,
+          effectiveBaseExprText: effBase ? effBase.expression.getText() : null,
+        };
+      }
+      return out;
+    };
+
+    // Map ESTree declarations through parserServices.esTreeNodeToTSNodeMap.
+    const actualNodes = new Map<string, ts.Node>();
+    for (const stmt of frame.ast.body as readonly any[]) {
+      if (stmt.type !== 'ExportNamedDeclaration') continue;
+      if (stmt.declaration?.type === 'ClassDeclaration') {
+        actualNodes.set(
+          stmt.declaration.id.name,
+          services.esTreeNodeToTSNodeMap.get(stmt.declaration)!,
+        );
+      } else if (stmt.declaration?.type === 'VariableDeclaration') {
+        const decl = stmt.declaration.declarations[0];
+        actualNodes.set(
+          decl.id.name,
+          services.esTreeNodeToTSNodeMap.get(stmt.declaration)!,
+        );
+      }
+    }
+
+    const refNodes = new Map<string, ts.Node>();
+    for (const stmt of reference.getSourceFile(childFile)!.statements) {
+      if (ts.isClassDeclaration(stmt) && stmt.name) {
+        refNodes.set(stmt.name.text, stmt);
+      } else if (ts.isVariableStatement(stmt)) {
+        const decl = stmt.declarationList.declarations[0];
+        if (decl && ts.isIdentifier(decl.name)) {
+          refNodes.set(decl.name.text, stmt);
+        }
+      }
+    }
+
+    const actualProgram = client.program as unknown as ts.Program;
+    expect(collect(actualNodes, actualProgram.getTypeChecker())).toEqual(
+      collect(refNodes, reference.getTypeChecker()),
+    );
+
+    // Also verify the uncached summary fast path (`isHeritage`) for BOTH
+    // JSDocAugmentsTag and JSDocImplementsTag after evicting child.js.
+    let childSourceFetches = 0;
+    const spiedSource: typeof host.source = (scope, file, metadataOnly) => {
+      if (file === projection.binding.sourceFileName && !metadataOnly) {
+        childSourceFetches++;
+      }
+      return host!.source(scope, file, metadataOnly);
+    };
+    summaryClient = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host!.request({ method: 'query', query }), 'base64'),
+      spiedSource,
+      { maxSyntaxBytes: 1, maxFactsBytes: 1 << 16 },
+    );
+    const summaryProgram = summaryClient.program as unknown as ts.Program;
+    const summaryChildSf = summaryProgram.getSourceFile(childFile)!;
+    const summaryBaseSf = summaryProgram.getSourceFile(baseFile)!;
+    const summarySubSf = summaryProgram.getSourceFile(subFile)!;
+    const findClass = (name: string) =>
+      summaryChildSf.statements.find(
+        (s): s is ts.ClassDeclaration =>
+          ts.isClassDeclaration(s) && s.name?.text === name,
+      )!;
+    const augClass = ts.getJSDocAugmentsTag(findClass('Child'))!.class;
+    const augExpr = augClass.expression as ts.PropertyAccessExpression;
+    const genericClass = ts.getJSDocAugmentsTag(
+      findClass('GenericChild'),
+    )!.class;
+    const genericExpr = genericClass.expression as ts.PropertyAccessExpression;
+    const genericSubExpr =
+      genericExpr.expression as ts.PropertyAccessExpression;
+    const genericTypeArg = genericClass
+      .typeArguments![0] as ts.TypeReferenceNode;
+    const genericTypeArgName = genericTypeArg.typeName as ts.QualifiedName;
+    const implClass = ts.getJSDocImplementsTags(findClass('ImplChild'))[0]!
+      .class;
+    const implExpr = implClass.expression as ts.PropertyAccessExpression;
+
+    // Evict child.js from oversizedSource by reading base.js.
+    expect(childSourceFetches).toBe(1);
+    expect(summaryBaseSf.statements.length).toBeGreaterThan(0);
+    childSourceFetches = 0;
+    // Read all `.kind` properties BEFORE any `.name` read so every check runs
+    // on the uncached summary fast path without re-fetching child.js.
+    expect(augClass.kind).toBe(ts.SyntaxKind.ExpressionWithTypeArguments);
+    expect(augExpr.kind).toBe(ts.SyntaxKind.PropertyAccessExpression);
+    expect(genericClass.kind).toBe(ts.SyntaxKind.ExpressionWithTypeArguments);
+    expect(genericExpr.kind).toBe(ts.SyntaxKind.PropertyAccessExpression);
+    expect(genericSubExpr.kind).toBe(ts.SyntaxKind.PropertyAccessExpression);
+    expect(genericTypeArg.kind).toBe(ts.SyntaxKind.TypeReference);
+    expect(genericTypeArgName.kind).toBe(ts.SyntaxKind.QualifiedName);
+    expect(implClass.kind).toBe(ts.SyntaxKind.ExpressionWithTypeArguments);
+    expect(implExpr.kind).toBe(ts.SyntaxKind.PropertyAccessExpression);
+    expect(childSourceFetches).toBe(0);
+
+    // Reading `.name` on a heritage QualifiedName must still resolve `right`
+    // from an evicted state for both @extends and @implements.
+    expect(augExpr.name.text).toBe('Base');
+    expect(childSourceFetches).toBe(1);
+    expect(summarySubSf.statements.length).toBeGreaterThan(0);
+    expect(implExpr.name.text).toBe('Iface');
+    expect(childSourceFetches).toBe(2);
+
+    // Also verify syntax-only mode projects tag.class consistently.
+    syntaxHost = harness.createHost();
+    const syntaxDescriptor = syntaxHost.request({
+      method: 'init',
+      config: cfg,
+      syntaxOnly: true,
+    });
+    syntaxClient = new TypeServiceClient(
+      enums,
+      syntaxDescriptor,
+      (query) =>
+        Buffer.from(syntaxHost!.request({ method: 'query', query }), 'base64'),
+      syntaxHost.source,
+      { maxFactsBytes: 1 << 16 },
+    );
+    const syntaxChildSf = (
+      syntaxClient.program as unknown as ts.Program
+    ).getSourceFile(childFile)!;
+    const syntaxChildDecl = syntaxChildSf.statements.find(
+      (s): s is ts.ClassDeclaration =>
+        ts.isClassDeclaration(s) && s.name?.text === 'Child',
+    )!;
+    const syntaxAugClass = ts.getJSDocAugmentsTag(syntaxChildDecl)!.class;
+    expect(syntaxAugClass.kind).toBe(ts.SyntaxKind.ExpressionWithTypeArguments);
+    expect(syntaxAugClass.expression.kind).toBe(
+      ts.SyntaxKind.PropertyAccessExpression,
+    );
+    expect(
+      (syntaxAugClass.expression as ts.PropertyAccessExpression).name.text,
+    ).toBe('Base');
+  } finally {
+    try {
+      syntaxClient?.close();
+      summaryClient?.close();
+      client?.close();
+      await Promise.all([syntaxHost?.close(), host?.close()]);
+    } finally {
+      await cleanupTempDir(dir);
+    }
+  }
+});
+
+test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable receivers, and index signatures', async () => {
+  const dir = mkdtempSync(
+    resolve(root, 'packages/rslint-test-tools/.jsdoc-heritage-parity-'),
+  );
+  let host: Host | undefined;
+  let uncheckedHost: Host | undefined;
+  let nonStrictHost: Host | undefined;
+  let client: TypeServiceClient | undefined;
+  let uncheckedClient: TypeServiceClient | undefined;
+  let nonStrictClient: TypeServiceClient | undefined;
+  try {
+    host = harness.createHost();
+    const depFile = resolve(dir, 'dep.ts');
+    const mainFile = resolve(dir, 'main.js');
+    const tsFile = resolve(dir, 'main.ts');
+    const ctsFile = resolve(dir, 'cjs.cts');
+    const cfg = resolve(dir, 'tsconfig.json');
+    const uncheckedCfg = resolve(dir, 'tsconfig.unchecked.json');
+    const nonStrictCfg = resolve(dir, 'tsconfig.nonstrict.json');
+
+    writeFileSync(
+      depFile,
+      [
+        'export declare class Root {}',
+        'export const ImportedValueOnly = class {};',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      mainFile,
+      [
+        "import { Root, ImportedValueOnly } from './dep';",
+        '',
+        'class Alt {}',
+        'const ValueCtor = class {};',
+        'const ValNs = { ValueCtor: class {} };',
+        '',
+        '/** @implements {ValueCtor} */',
+        'class ImplValueOnly {}',
+        '',
+        '/** @implements {ImportedValueOnly} */',
+        'class ImplImportedValueOnly {}',
+        '',
+        '/** @implements {ImportedValueOnly} */',
+        'const ExprImplImportedValueOnly = class {};',
+        '',
+        '/** @implements {ImportedValueOnly} */',
+        '/** trailing doc */',
+        'class DetachedImplImportedValueOnly {}',
+        '',
+        '/** @extends {ImportedValueOnly} */',
+        'function NonClassExtendsImportedValueOnly() {}',
+        '',
+        '/** @extends {ValueCtor} */',
+        'class ExtendsValueOnly {}',
+        '',
+        '/** @extends {ValueCtor} */',
+        'const ExprExtendsValueOnly = class {};',
+        '',
+        '/** @extends {ValueCtor} */',
+        'function NonClassExtendsValueOnly() {}',
+        '',
+        '/** @extends {ValueCtor} */',
+        '/** trailing doc */',
+        'class DetachedExtendsValueOnly {}',
+        '',
+        '/** @implements {ValNs.ValueCtor} */',
+        'class ImplDottedValueOnly {}',
+        '',
+        'const assignedHost = {};',
+        '/** @extends {ValueCtor} */',
+        'assignedHost.Prop = class {};',
+        '',
+        'const defaultedHost = {};',
+        '/** @extends {ValueCtor} */',
+        'defaultedHost.Prop = defaultedHost.Prop || class {};',
+        'class JsFactory {}',
+        '/** @extends {ValueCtor} */',
+        'JsFactory["prototype"].Widget = JsFactory["prototype"].Widget ?? class {};',
+        'const jsMod = { exports: {} };',
+        '/** @extends {ValueCtor} */',
+        'jsMod["exports"].Widget = jsMod["exports"].Widget ?? class {};',
+        '',
+        '/** @param {{ Base: typeof Root } | undefined} maybeReg */',
+        'function extendMaybe(maybeReg) {',
+        '  /** @extends {maybeReg.Base} */',
+        '  class MaybeBase {}',
+        '  void MaybeBase;',
+        '}',
+        '',
+        '/** @param {{ Base: typeof Root } | null} nullReg */',
+        'function extendNull(nullReg) {',
+        '  /** @extends {nullReg.Base} */',
+        '  class NullBase {}',
+        '  void NullBase;',
+        '}',
+        '',
+        '/** @param {{ [name: string]: typeof Root } | undefined} maybeIndex */',
+        'function extendMaybeIndex(maybeIndex) {',
+        '  /** @extends {maybeIndex.Widget} */',
+        '  class MaybeIndexBase {}',
+        '  void MaybeIndexBase;',
+        '}',
+        '',
+        '/** @param {{ [name: string]: typeof Root }} constructors */',
+        'function extendIndex(constructors) {',
+        '  /** @extends {constructors.Widget} */',
+        '  class Dynamic extends constructors.Widget {}',
+        '  /** @implements {constructors.Widget} */',
+        '  class DynamicImpl {}',
+        '  void [Dynamic, DynamicImpl];',
+        '}',
+        '',
+        '/** @param {{ [name: `C_${string}`]: typeof Root }} prefixed */',
+        'function extendTemplateIndex(prefixed) {',
+        '  /** @extends {prefixed.C_Widget} */',
+        '  class MatchingPrefix {}',
+        '  /** @extends {prefixed.Other} */',
+        '  class NonMatchingPrefix {}',
+        '  void [MatchingPrefix, NonMatchingPrefix];',
+        '}',
+        '',
+        '/** @param {{ [k: string]: { Widget: typeof Root } }} maps */',
+        'function extendNestedIndex(maps) {',
+        '  /** @extends {maps.A.Widget} */',
+        '  class NestedIndex {}',
+        '  void NestedIndex;',
+        '}',
+        '',
+        '/** @param {{ [K in string]: { Widget: typeof Root } }} mapped */',
+        'function extendMappedIndex(mapped) {',
+        '  /** @extends {mapped.A.Widget} */',
+        '  class MappedIndex {}',
+        '  void MappedIndex;',
+        '}',
+        '',
+        '/** @param {{ [k: string]: { Widget: typeof Root } } | { [k: string]: { Widget: typeof Alt } }} unionMaps */',
+        'function extendUnionIndex(unionMaps) {',
+        '  /** @extends {unionMaps.A.Widget} */',
+        '  class UnionIndex {}',
+        '  void UnionIndex;',
+        '}',
+        '',
+        '/** @param {{ [k: string]: { Widget: typeof Root } } & { [k: string]: { Extra: number } }} interMaps */',
+        'function extendIntersectionIndex(interMaps) {',
+        '  /** @extends {interMaps.A.Widget} */',
+        '  class IntersectionIndex {}',
+        '  void IntersectionIndex;',
+        '}',
+        '',
+        '/** @param {{ [name: string]: typeof Root } | { Widget: typeof Root }} mixed */',
+        'function extendMixedUnion(mixed) {',
+        '  /** @extends {mixed.Widget} */',
+        '  class MixedUnion {}',
+        '  void MixedUnion;',
+        '}',
+        '',
+        '/** @param {{ [name: string]: typeof Root } | { [name: string]: typeof Alt }} twoIndex */',
+        'function extendTwoIndexUnion(twoIndex) {',
+        '  /** @extends {twoIndex.Widget} */',
+        '  class TwoIndexUnion {}',
+        '  void TwoIndexUnion;',
+        '}',
+        '',
+        '/** @param {unknown} source */',
+        'function extendUnknown(source) {',
+        '  /** @extends {source.constructor} */',
+        '  class UnknownCtor extends source.constructor {}',
+        '  /** @extends {source.constructor.Sub} */',
+        '  class UnknownDeep {}',
+        '  void [UnknownCtor, UnknownDeep];',
+        '}',
+        '',
+        '/**',
+        ' * @template T',
+        ' * @param {T} source',
+        ' */',
+        'function extendUnconstrainedGeneric(source) {',
+        '  /** @extends {source.constructor} */',
+        '  class GenericCtor {}',
+        '  void GenericCtor;',
+        '}',
+        '',
+        '/**',
+        ' * @template {{ Base: typeof Root }} T',
+        ' * @param {T} source',
+        ' */',
+        'function extendConstrainedGeneric(source) {',
+        '  /** @extends {source.Base} */',
+        '  class ConstrainedGenericBase {}',
+        '  void ConstrainedGenericBase;',
+        '}',
+        '',
+        '/** @param {Record<string, { adapter?: { Base: typeof Root } }>} plugins */',
+        'function extendIndexedOptional(plugins) {',
+        '  /** @extends {plugins.example.adapter.Base} */',
+        '  class IndexedOptionalChild extends plugins.example.adapter.Base {}',
+        '  void IndexedOptionalChild;',
+        '}',
+        '',
+        '/** @param {{ adapter?: { Base: typeof Root } }} plugin */',
+        'function extendDirectOptional(plugin) {',
+        '  /** @extends {plugin.adapter.Base} */',
+        '  class DirectOptionalChild {}',
+        '  void DirectOptionalChild;',
+        '}',
+        '',
+        'void [',
+        '  ImplValueOnly, ImplImportedValueOnly, ExprImplImportedValueOnly,',
+        '  DetachedImplImportedValueOnly, NonClassExtendsImportedValueOnly,',
+        '  ExtendsValueOnly, ExprExtendsValueOnly, NonClassExtendsValueOnly,',
+        '  DetachedExtendsValueOnly, ImplDottedValueOnly, extendMaybe, extendNull,',
+        '  extendMaybeIndex, extendIndex, extendTemplateIndex, extendNestedIndex,',
+        '  extendMappedIndex, extendUnionIndex, extendIntersectionIndex,',
+        '  extendMixedUnion, extendTwoIndexUnion, extendUnknown,',
+        '  extendUnconstrainedGeneric, extendConstrainedGeneric,',
+        '  extendIndexedOptional, extendDirectOptional,',
+        '];',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      tsFile,
+      [
+        "import { ImportedValueOnly } from './dep';",
+        'const LocalValueOnly = class {};',
+        '/** @implements {ImportedValueOnly} */',
+        'export class TsImplImported {}',
+        '/** @implements {LocalValueOnly} */',
+        'export class TsImplLocal {}',
+        'const api: { "my-lib": { Widget?: typeof LocalValueOnly } } = { "my-lib": {} };',
+        '/** @extends {LocalValueOnly} */',
+        'api["my-lib"].Widget = api["my-lib"].Widget ?? class extends LocalValueOnly {};',
+        'const nestedApi: { a: { b?: typeof LocalValueOnly } } = { a: {} };',
+        '/** @extends {LocalValueOnly} */',
+        'nestedApi["a"]["b"] = nestedApi["a"]["b"] || class extends LocalValueOnly {};',
+        'const dynKey = "my-lib";',
+        'const dynApi: Record<string, { Widget?: typeof LocalValueOnly }> = {};',
+        '/** @extends {LocalValueOnly} */',
+        'dynApi[dynKey].Widget = dynApi[dynKey].Widget ?? class extends LocalValueOnly {};',
+        'const dynTarget: Record<string, typeof LocalValueOnly> = {};',
+        '/** @extends {LocalValueOnly} */',
+        'dynTarget[dynKey] = dynTarget[dynKey] ?? class extends LocalValueOnly {};',
+        'class Host { declare Widget?: typeof LocalValueOnly; }',
+        'const hosts = { "my-lib": Host };',
+        '/** @extends {LocalValueOnly} */',
+        'hosts["my-lib"].prototype.Widget = hosts["my-lib"].prototype.Widget ?? class extends LocalValueOnly {};',
+        'declare class Factory { Widget?: typeof LocalValueOnly; }',
+        '/** @extends {LocalValueOnly} */',
+        'Factory["prototype"].Widget = Factory["prototype"].Widget ?? class extends LocalValueOnly {};',
+        '/** @extends {LocalValueOnly} */',
+        'Factory.prototype.Widget = Factory.prototype.Widget ?? class extends LocalValueOnly {};',
+        'declare const module: { exports: { Widget?: typeof LocalValueOnly } };',
+        '/** @extends {LocalValueOnly} */',
+        'module["exports"].Widget = module["exports"].Widget ?? class extends LocalValueOnly {};',
+        '/** @extends {LocalValueOnly} */',
+        'module.exports.Widget = module.exports.Widget ?? class extends LocalValueOnly {};',
+        'declare const exports: Record<string, typeof LocalValueOnly>;',
+        '/** @extends {LocalValueOnly} */',
+        'exports.Widget = exports.Widget ?? class extends LocalValueOnly {};',
+        '/** @extends {LocalValueOnly} */',
+        'exports["Widget"] = exports["Widget"] ?? class extends LocalValueOnly {};',
+        '/** @extends {LocalValueOnly} */',
+        'exports[dynKey] = exports[dynKey] ?? class extends LocalValueOnly {};',
+        'let plainVar: typeof LocalValueOnly | undefined;',
+        '/** @extends {LocalValueOnly} */',
+        'plainVar = plainVar ?? class extends LocalValueOnly {};',
+        'void [api, nestedApi, dynApi, dynTarget, hosts, plainVar];',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      ctsFile,
+      [
+        'const Base = class {};',
+        'declare const module: { exports: { Widget?: typeof Base } };',
+        '/** @extends {Base} */',
+        'module["exports"].Widget = module["exports"].Widget ?? class extends Base {};',
+        '',
+      ].join('\n'),
+    );
+    const baseOptions = {
+      allowJs: true,
+      checkJs: true,
+      strict: true,
+      exactOptionalPropertyTypes: true,
+      target: 'esnext',
+      module: 'esnext',
+      moduleResolution: 'bundler',
+      noEmit: true,
+      types: [],
+    };
+    writeFileSync(
+      cfg,
+      JSON.stringify({
+        compilerOptions: baseOptions,
+        files: ['dep.ts', 'main.js', 'main.ts', 'cjs.cts'],
+      }),
+    );
+    writeFileSync(
+      uncheckedCfg,
+      JSON.stringify({
+        compilerOptions: { ...baseOptions, noUncheckedIndexedAccess: true },
+        files: ['dep.ts', 'main.js', 'main.ts', 'cjs.cts'],
+      }),
+    );
+    writeFileSync(
+      nonStrictCfg,
+      JSON.stringify({
+        compilerOptions: {
+          ...baseOptions,
+          strict: false,
+          strictNullChecks: false,
+          exactOptionalPropertyTypes: false,
+        },
+        files: ['dep.ts', 'main.js', 'main.ts', 'cjs.cts'],
+      }),
+    );
+
+    const describeSym = (sym: ts.Symbol | undefined, isRef: boolean) => {
+      if (!sym) return null;
+      let flags = sym.flags;
+      // tsgo creates synthetic __index symbols with SymbolFlags.Property
+      // (matching its own native PropertyAccessExpression), whereas TS 6 sets
+      // SymbolFlags.Signature. Remap only TS 6's Signature bit to Property so
+      // every actual __index symbol is still asserted to have Property.
+      if (isRef && sym.name === '__index') {
+        expect(flags & ts.SymbolFlags.Signature).toBe(ts.SymbolFlags.Signature);
+        flags = (flags & ~ts.SymbolFlags.Signature) | ts.SymbolFlags.Property;
+      }
+      return {
+        name: sym.name,
+        flags,
+        decls: (sym.declarations ?? []).map((d) => ts.SyntaxKind[d.kind]),
+      };
+    };
+
+    const describeExpr = (
+      expr: ts.Node,
+      checker: ts.TypeChecker,
+      isRef: boolean,
+    ): unknown => {
+      const base = {
+        kind: ts.SyntaxKind[expr.kind],
+        text: expr.getText(),
+        symbol: describeSym(checker.getSymbolAtLocation(expr), isRef),
+        type: checker.typeToString(checker.getTypeAtLocation(expr)),
+      };
+      if (ts.isPropertyAccessExpression(expr)) {
+        return {
+          ...base,
+          name: expr.name.text,
+          nameSymbol: describeSym(
+            checker.getSymbolAtLocation(expr.name),
+            isRef,
+          ),
+          nameType: checker.typeToString(checker.getTypeAtLocation(expr.name)),
+          expression: describeExpr(expr.expression, checker, isRef),
+        };
+      }
+      return base;
+    };
+
+    const collectAllTags = (
+      sf: ts.SourceFile,
+      checker: ts.TypeChecker,
+      isRef: boolean,
+    ) => {
+      const out: unknown[] = [];
+      const visit = (node: ts.Node) => {
+        const jsDocs = (node as unknown as { jsDoc?: readonly ts.JSDoc[] })
+          .jsDoc;
+        if (jsDocs) {
+          for (const doc of jsDocs) {
+            if (!doc.tags) continue;
+            for (const tag of doc.tags) {
+              if (ts.isJSDocAugmentsTag(tag) || ts.isJSDocImplementsTag(tag)) {
+                out.push({
+                  pos: tag.pos,
+                  tagKind: ts.SyntaxKind[tag.kind],
+                  classText: tag.class.getText(),
+                  classType: checker.typeToString(
+                    checker.getTypeAtLocation(tag.class),
+                  ),
+                  expression: describeExpr(
+                    tag.class.expression,
+                    checker,
+                    isRef,
+                  ),
+                });
+              }
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+      return out;
+    };
+
+    const assertParity = (
+      configPath: string,
+      activeClient: TypeServiceClient,
+    ) => {
+      const parsed = ts.getParsedCommandLineOfConfigFile(
+        configPath,
+        {},
+        { ...ts.sys, onUnRecoverableConfigFileDiagnostic() {} },
+      )!;
+      const reference = ts.createProgram(parsed.fileNames, parsed.options);
+      const actualProgram = activeClient.program as unknown as ts.Program;
+      for (const file of [mainFile, tsFile, ctsFile]) {
+        const actualSf = actualProgram.getSourceFile(file)!;
+        const refSf = reference.getSourceFile(file)!;
+        const actualTags = collectAllTags(
+          actualSf,
+          actualProgram.getTypeChecker(),
+          false,
+        );
+        const refTags = collectAllTags(refSf, reference.getTypeChecker(), true);
+        expect(actualTags.length).toBeGreaterThan(0);
+        expect(actualTags).toEqual(refTags);
+      }
+      return actualProgram;
+    };
+
+    const descriptor = host.request({ method: 'init', config: cfg });
+    client = new TypeServiceClient(
+      enums,
+      descriptor,
+      (query) =>
+        Buffer.from(host!.request({ method: 'query', query }), 'base64'),
+      host.source,
+      { maxFactsBytes: 1 << 16 },
+    );
+    const actualProgram = assertParity(cfg, client);
+
+    // Also verify noUncheckedIndexedAccess: true preserves `| undefined` on
+    // intermediate index-signature types while still resolving child properties.
+    uncheckedHost = harness.createHost();
+    const uncheckedDescriptor = uncheckedHost.request({
+      method: 'init',
+      config: uncheckedCfg,
+    });
+    uncheckedClient = new TypeServiceClient(
+      enums,
+      uncheckedDescriptor,
+      (query) =>
+        Buffer.from(
+          uncheckedHost!.request({ method: 'query', query }),
+          'base64',
+        ),
+      uncheckedHost.source,
+      { maxFactsBytes: 1 << 16 },
+    );
+    assertParity(uncheckedCfg, uncheckedClient);
+
+    // Verify strictNullChecks: false still matches TS 6 (e.g. unknown receiver).
+    nonStrictHost = harness.createHost();
+    const nonStrictDescriptor = nonStrictHost.request({
+      method: 'init',
+      config: nonStrictCfg,
+    });
+    nonStrictClient = new TypeServiceClient(
+      enums,
+      nonStrictDescriptor,
+      (query) =>
+        Buffer.from(
+          nonStrictHost!.request({ method: 'query', query }),
+          'base64',
+        ),
+      nonStrictHost.source,
+      { maxFactsBytes: 1 << 16 },
+    );
+    assertParity(nonStrictCfg, nonStrictClient);
+
+    // Verify JSDoc `@extends {constructors.Widget}` returns the exact same
+    // __index symbol metadata as tsgo's native `extends constructors.Widget`.
+    const actualChecker = actualProgram.getTypeChecker();
+    const actualSf = actualProgram.getSourceFile(mainFile)!;
+    let dynamicClass: ts.ClassDeclaration | undefined;
+    const findDynamic = (node: ts.Node) => {
+      if (ts.isClassDeclaration(node) && node.name?.text === 'Dynamic') {
+        dynamicClass = node;
+        return;
+      }
+      ts.forEachChild(node, findDynamic);
+    };
+    findDynamic(actualSf);
+    expect(dynamicClass).toBeDefined();
+    const nativeExtendsExpr = dynamicClass!.heritageClauses![0]!.types[0]!
+      .expression as ts.PropertyAccessExpression;
+    const tagExtendsExpr = ts.getJSDocAugmentsTag(dynamicClass!)!.class
+      .expression as ts.PropertyAccessExpression;
+    for (const [tagNode, nativeNode] of [
+      [tagExtendsExpr, nativeExtendsExpr],
+      [tagExtendsExpr.name, nativeExtendsExpr.name],
+    ] as const) {
+      const nativeIdxSym = actualChecker.getSymbolAtLocation(nativeNode);
+      const tagIdxSym = actualChecker.getSymbolAtLocation(tagNode);
+      expect(nativeIdxSym?.name).toBe('__index');
+      expect(tagIdxSym?.name).toBe('__index');
+      expect(tagIdxSym?.flags).toBe(nativeIdxSym?.flags);
+      expect(tagIdxSym?.flags! & ts.SymbolFlags.Property).toBe(
+        ts.SymbolFlags.Property,
+      );
+      expect(
+        (tagIdxSym?.declarations ?? []).map((d) => ts.SyntaxKind[d.kind]),
+      ).toEqual(
+        (nativeIdxSym?.declarations ?? []).map((d) => ts.SyntaxKind[d.kind]),
+      );
+    }
+  } finally {
+    try {
+      nonStrictClient?.close();
+      uncheckedClient?.close();
+      client?.close();
+      await Promise.all([
+        nonStrictHost?.close(),
+        uncheckedHost?.close(),
+        host?.close(),
+      ]);
+    } finally {
+      await cleanupTempDir(dir);
+    }
+  }
+});

@@ -2,10 +2,8 @@ package rule
 
 import (
 	"context"
-	"crypto/sha256"
-	"fmt"
+	"maps"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
@@ -17,14 +15,55 @@ import (
 func TestDefaultTypeScriptTypeGlobals(t *testing.T) {
 	t.Parallel()
 
-	if got, want := len(defaultTypeScriptTypeGlobals), 194; got != want {
-		t.Fatalf("len(defaultTypeScriptTypeGlobals) = %d, want %d", got, want)
+	for i := 1; i < len(defaultTypeScriptTypeGlobals); i++ {
+		if defaultTypeScriptTypeGlobals[i-1] >= defaultTypeScriptTypeGlobals[i] {
+			t.Fatalf("defaultTypeScriptTypeGlobals must be strictly sorted and unique at index %d: %q >= %q",
+				i, defaultTypeScriptTypeGlobals[i-1], defaultTypeScriptTypeGlobals[i])
+		}
 	}
-	if !slices.IsSorted(defaultTypeScriptTypeGlobals[:]) {
-		t.Fatal("defaultTypeScriptTypeGlobals must be sorted for binary search")
+
+	baseFS := bundled.WrapFS(osvfs.FS())
+	virtualFiles := map[string]string{
+		"/virtual-esnext/tsconfig.json": `{"compilerOptions":{"target":"esnext","lib":["esnext"],"libReplacement":false,"types":[]},"files":["index.ts"]}`,
+		"/virtual-esnext/index.ts":      ``,
 	}
-	if got, want := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(defaultTypeScriptTypeGlobals[:], "\n")))), "ed4f69d96156ce34f2d1e402a13f234744bb9e26fdb3eec2eda444bfa2272745"; got != want {
-		t.Fatalf("defaultTypeScriptTypeGlobals SHA-256 = %s, want @typescript-eslint/scope-manager 8.69 esnext set %s", got, want)
+	fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+	host := utils.CreateCompilerHost("/virtual-esnext", fsys)
+	cp, err := utils.CreateProgram(true, fsys, "/virtual-esnext", "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(cp)
+	if bundled.Embedded {
+		for _, sf := range prog.SourceFiles() {
+			if prog.IsSourceFileDefaultLibrary(sf) && !bundled.IsBundled(sf.FileName().AsString()) {
+				t.Fatalf("expected only bundled default libraries, got %q", sf.FileName().AsString())
+			}
+		}
+	}
+	bundledGlobals := DefaultLibraryTypeGlobalsFor(prog, nil)
+	if !bundledGlobals.Configured() {
+		t.Fatal("expected bundled esnext libraries to be configured")
+	}
+	want := slices.Collect(maps.Keys(bundledGlobals.names))
+	want = append(want, "const")
+	slices.Sort(want)
+	want = slices.Compact(want)
+
+	if !slices.Equal(defaultTypeScriptTypeGlobals[:], want) {
+		var missing, extra []string
+		for _, name := range want {
+			if !IsDefaultTypeScriptTypeGlobal(name) {
+				missing = append(missing, name)
+			}
+		}
+		for _, name := range defaultTypeScriptTypeGlobals {
+			if name != "const" && !bundledGlobals.Has(name) {
+				extra = append(extra, name)
+			}
+		}
+		t.Fatalf("defaultTypeScriptTypeGlobals drifted from bundled esnext lib (got %d, want %d): missing=%v extra=%v",
+			len(defaultTypeScriptTypeGlobals), len(want), missing, extra)
 	}
 
 	for _, name := range []string{
@@ -32,7 +71,9 @@ func TestDefaultTypeScriptTypeGlobals(t *testing.T) {
 		"Intl",
 		"Reflect",
 		"Temporal",
-		"IteratorObjectConstructor",
+		"IteratorConstructor",
+		"RawJSON",
+		"AbstractModuleSource",
 		"const",
 	} {
 		if !IsDefaultTypeScriptTypeGlobal(name) {
@@ -42,7 +83,7 @@ func TestDefaultTypeScriptTypeGlobals(t *testing.T) {
 
 	for _, name := range []string{
 		"globalThis",
-		"IteratorConstructor",
+		"IteratorObjectConstructor",
 		"HTMLElement",
 		"NodeJS",
 		"Buffer",

@@ -746,3 +746,290 @@ func linkTarget(c *checker.Checker, name *ast.Node) *DisplayPartTarget {
 	}
 	return &DisplayPartTarget{File: file.FileName().AsString(), Start: uint32(start), Length: length}
 }
+
+// jsDocHeritageEntityName reports whether node is an entity name (or right-hand
+// identifier of one) inside a JSDoc @extends/@augments/@implements tag's
+// ClassName TypeReference. tsgo parses those tags as TypeReference rather than
+// ExpressionWithTypeArguments, so symbol/type queries need heritage-aware
+// handling for namespace prefixes, value-only constructors, index-signature
+// members, and unresolved names.
+func jsDocHeritageEntityName(node *ast.Node) (entity *ast.Node, tag *ast.Node, isOuterName bool) {
+	if node == nil || (node.Kind != ast.KindIdentifier && node.Kind != ast.KindQualifiedName) {
+		return nil, nil, false
+	}
+	for node.Parent != nil && ast.IsRightSideOfQualifiedNameOrPropertyAccess(node) {
+		node = node.Parent
+	}
+	cur := node
+	for cur.Parent != nil && cur.Parent.Kind == ast.KindQualifiedName {
+		cur = cur.Parent
+	}
+	if cur.Parent == nil || cur.Parent.Kind != ast.KindTypeReference ||
+		cur.Parent.AsTypeReferenceNode().TypeName != cur {
+		return nil, nil, false
+	}
+	tag = cur.Parent.Parent
+	if tag == nil || (tag.Kind != ast.KindJSDocAugmentsTag && tag.Kind != ast.KindJSDocImplementsTag) {
+		return nil, nil, false
+	}
+	return node, tag, node == cur
+}
+
+type jsDocHeritageOptions struct {
+	strictNullChecks         bool
+	noUncheckedIndexedAccess bool
+}
+
+// isDefaultedAssignmentDeclaration mirrors TypeScript 6's
+// getAssignmentDeclarationKind(expr) !== None for `lhs = lhs || rhs` and
+// `lhs = lhs ?? rhs` assignments. Prototype and CommonJS export assignments
+// are only recognized in JS files, whereas ordinary property assignments
+// (including through literal element accesses like `api["my-lib"].Widget`)
+// apply in both JS and TS files.
+func isDefaultedAssignmentDeclaration(expr *ast.Node) bool {
+	if expr == nil || expr.Kind != ast.KindBinaryExpression {
+		return false
+	}
+	bin := expr.AsBinaryExpression()
+	if bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken ||
+		bin.Left == nil || !ast.IsAccessExpression(bin.Left) {
+		return false
+	}
+	isJS := ast.IsInJSFile(expr)
+	lhs := bin.Left
+	if lhs.Expression() == nil {
+		return false
+	}
+	if lhs.Expression().Kind == ast.KindThisKeyword {
+		return isJS
+	}
+	if ast.IsModuleExportsAccessExpression(lhs) {
+		return isJS
+	}
+	if !ast.IsBindableStaticNameExpression(lhs.Expression(), true /*excludeThisKeyword*/) {
+		return false
+	}
+	if ast.IsPrototypeAccess(lhs.Expression()) {
+		return isJS
+	}
+	nextToLast := lhs
+	for nextToLast.Expression() != nil && !ast.IsIdentifier(nextToLast.Expression()) {
+		nextToLast = nextToLast.Expression()
+	}
+	if id := nextToLast.Expression(); id != nil && ast.IsIdentifier(id) {
+		isExportsRoot := id.Text() == "exports"
+		if !isExportsRoot && id.Text() == "module" && ast.IsAccessExpression(nextToLast) {
+			if name := ast.GetElementOrPropertyAccessName(nextToLast); name != nil && name.Text() == "exports" {
+				isExportsRoot = true
+			}
+		}
+		if isExportsRoot && ast.IsBindableStaticAccessExpression(lhs, false /*excludeThisKeyword*/) {
+			return isJS
+		}
+	}
+	return ast.IsBindableStaticNameExpression(lhs, true /*excludeThisKeyword*/) ||
+		(ast.IsElementAccessExpression(lhs) && ast.IsDynamicName(lhs))
+}
+
+// effectiveJSDocHost mirrors TypeScript 6's getEffectiveJSDocHost for checking
+// whether a JSDoc @extends/@augments tag is attached to a class-like host.
+func effectiveJSDocHost(node *ast.Node) *ast.Node {
+	jsDoc := ast.GetJSDocRoot(node)
+	if jsDoc == nil || jsDoc.Parent == nil {
+		return nil
+	}
+	host := jsDoc.Parent
+	jsDocs := host.JSDoc(nil)
+	if len(jsDocs) == 0 || jsDocs[len(jsDocs)-1] != jsDoc {
+		return nil
+	}
+	if host.Kind == ast.KindExpressionStatement {
+		expr := host.Expression()
+		if expr != nil && expr.Kind == ast.KindBinaryExpression {
+			bin := expr.AsBinaryExpression()
+			if bin.OperatorToken != nil {
+				if isDefaultedAssignmentDeclaration(expr) &&
+					bin.Right != nil && bin.Right.Kind == ast.KindBinaryExpression {
+					rhs := bin.Right.AsBinaryExpression()
+					if rhs.OperatorToken != nil &&
+						(rhs.OperatorToken.Kind == ast.KindBarBarToken || rhs.OperatorToken.Kind == ast.KindQuestionQuestionToken) {
+						return rhs.Right
+					}
+				}
+				if bin.OperatorToken.Kind == ast.KindEqualsToken {
+					return ast.GetRightMostAssignedExpression(expr)
+				}
+			}
+		}
+	}
+	switch host.Kind {
+	case ast.KindVariableStatement:
+		if list := host.AsVariableStatement().DeclarationList; list != nil {
+			if decls := list.AsVariableDeclarationList().Declarations; decls != nil && len(decls.Nodes) > 0 {
+				if init := decls.Nodes[0].Initializer(); init != nil {
+					return init
+				}
+				return decls.Nodes[0]
+			}
+		}
+	case ast.KindPropertyDeclaration, ast.KindPropertyAssignment:
+		if init := host.Initializer(); init != nil {
+			return init
+		}
+	}
+	return host
+}
+
+func canResolveJSDocHeritageIdentifierAsValue(tag *ast.Node, isOuter bool) bool {
+	if !isOuter {
+		return true
+	}
+	if tag == nil || tag.Kind != ast.KindJSDocAugmentsTag {
+		return false
+	}
+	host := effectiveJSDocHost(tag)
+	return host != nil && ast.IsClassLike(host)
+}
+
+func isResolvedJSDocHeritageSymbol(c *checker.Checker, sym *ast.Symbol) bool {
+	return sym != nil && !c.IsUnknownSymbol(sym) && sym.CheckFlags()&ast.CheckFlagsUnresolved == 0
+}
+
+func safeTypeOfSymbolAtLocation(c *checker.Checker, sym *ast.Symbol, location *ast.Node) *checker.Type {
+	if sym == nil || (sym.Flags()&ast.SymbolFlagsAlias != 0 && !canResolveAlias(c, sym)) {
+		return c.GetErrorType()
+	}
+	return c.GetTypeOfSymbolAtLocation(sym, location)
+}
+
+// safeTypeOfPropertySymbol matches checkPropertyAccessExpressionOrQualifiedName
+// (which calls c.getTypeOfSymbol rather than GetTypeOfSymbolAtLocation), keeping
+// optional property missing/undefined types intact under exactOptionalPropertyTypes.
+func safeTypeOfPropertySymbol(c *checker.Checker, sym *ast.Symbol) *checker.Type {
+	if sym == nil || (sym.Flags()&ast.SymbolFlagsAlias != 0 && !canResolveAlias(c, sym)) {
+		return c.GetErrorType()
+	}
+	return checker.Checker_getTypeOfSymbol(c, sym)
+}
+
+// nonNullJSDocReceiverType mirrors checker.checkNonNullType without emitting
+// diagnostics: under strictNullChecks, `unknown` yields the error type (rather
+// than `{}`), and only actually nullable types have null/undefined stripped so
+// unconstrained type parameters are not narrowed to `T & {}`.
+func nonNullJSDocReceiverType(c *checker.Checker, t *checker.Type, strictNullChecks bool) *checker.Type {
+	if t == nil {
+		return c.GetErrorType()
+	}
+	if strictNullChecks && t.Flags()&checker.TypeFlagsUnknown != 0 {
+		return c.GetErrorType()
+	}
+	if c.IsNullableType(t) {
+		nonNullable := c.GetNonNullableType(t)
+		if nonNullable.Flags()&(checker.TypeFlagsNullable|checker.TypeFlagsNever) != 0 {
+			return c.GetErrorType()
+		}
+		return nonNullable
+	}
+	return t
+}
+
+// jsDocHeritageEntityType resolves the expression type of a non-outer prefix
+// inside a JSDoc heritage qualified name, including nullable receivers and
+// index-signature members without a declaration (mapped types, unions,
+// intersections).
+func jsDocHeritageEntityType(c *checker.Checker, entity *ast.Node, opts jsDocHeritageOptions) *checker.Type {
+	if entity == nil {
+		return c.GetErrorType()
+	}
+	switch entity.Kind {
+	case ast.KindIdentifier:
+		sym := jsDocHeritageSymbol(c, entity, opts)
+		return safeTypeOfSymbolAtLocation(c, sym, entity)
+	case ast.KindQualifiedName:
+		qn := entity.AsQualifiedName()
+		leftType := jsDocHeritageEntityType(c, qn.Left, opts)
+		if leftType == nil || leftType == c.GetErrorType() {
+			return c.GetErrorType()
+		}
+		if leftType.Flags()&checker.TypeFlagsAny != 0 {
+			return leftType
+		}
+		nonNullLeft := nonNullJSDocReceiverType(c, leftType, opts.strictNullChecks)
+		if nonNullLeft == c.GetErrorType() {
+			return c.GetErrorType()
+		}
+		if prop := c.GetPropertyOfType(nonNullLeft, qn.Right.Text()); isResolvedJSDocHeritageSymbol(c, prop) {
+			return safeTypeOfPropertySymbol(c, prop)
+		}
+		if info := checker.Checker_getApplicableIndexInfoForName(c, nonNullLeft, qn.Right.Text()); info != nil {
+			valType := info.ValueType()
+			if opts.noUncheckedIndexedAccess {
+				valType = checker.Checker_getNullableType(c, valType, checker.TypeFlagsUndefined)
+			}
+			return valType
+		}
+		return c.GetErrorType()
+	}
+	return c.GetErrorType()
+}
+
+func jsDocHeritageSymbol(c *checker.Checker, native *ast.Node, opts jsDocHeritageOptions) *ast.Symbol {
+	sym := c.GetSymbolAtLocation(native)
+	entity, tag, isOuter := jsDocHeritageEntityName(native)
+	if entity == nil {
+		return sym
+	}
+	if isResolvedJSDocHeritageSymbol(c, sym) {
+		return sym
+	}
+	switch entity.Kind {
+	case ast.KindIdentifier:
+		meaning := ast.SymbolFlagsAlias
+		if canResolveJSDocHeritageIdentifierAsValue(tag, isOuter) {
+			meaning |= ast.SymbolFlagsValue
+		}
+		if valSym := resolveName(c, entity.Text(), entity, meaning, false); isResolvedJSDocHeritageSymbol(c, valSym) {
+			return valSym
+		}
+	case ast.KindQualifiedName:
+		qn := entity.AsQualifiedName()
+		leftType := jsDocHeritageEntityType(c, qn.Left, opts)
+		if leftType != nil && leftType != c.GetErrorType() {
+			nonNullLeft := nonNullJSDocReceiverType(c, leftType, opts.strictNullChecks)
+			if nonNullLeft == c.GetErrorType() {
+				return nil
+			}
+			if prop := c.GetPropertyOfType(nonNullLeft, qn.Right.Text()); isResolvedJSDocHeritageSymbol(c, prop) {
+				return prop
+			}
+			if indexSym := checker.Checker_getApplicableIndexSymbol(c, leftType, checker.Checker_getStringLiteralType(c, qn.Right.Text())); isResolvedJSDocHeritageSymbol(c, indexSym) {
+				return indexSym
+			}
+		}
+	}
+	return nil
+}
+
+func isUnresolvedIntrinsicType(t *checker.Type) bool {
+	return t != nil && t.Flags()&checker.TypeFlagsIntrinsic != 0 && t.AsIntrinsicType().IntrinsicName() == "unresolved"
+}
+
+func jsDocHeritageType(c *checker.Checker, native *ast.Node, target *ast.Node, opts jsDocHeritageOptions) *checker.Type {
+	if entity, _, isOuter := jsDocHeritageEntityName(native); entity != nil {
+		if !isOuter {
+			return jsDocHeritageEntityType(c, entity, opts)
+		}
+		t := c.GetTypeAtLocation(target)
+		if isUnresolvedIntrinsicType(t) {
+			return c.GetErrorType()
+		}
+		return t
+	}
+	t := c.GetTypeAtLocation(target)
+	if native.Kind == ast.KindTypeReference && native.Parent != nil &&
+		(native.Parent.Kind == ast.KindJSDocAugmentsTag || native.Parent.Kind == ast.KindJSDocImplementsTag) &&
+		isUnresolvedIntrinsicType(t) {
+		return c.GetErrorType()
+	}
+	return t
+}
