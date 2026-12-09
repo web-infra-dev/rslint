@@ -277,28 +277,64 @@ func appendReexports(matches []reexport, bindings []*scope.Variable, localExport
 // Resolve each site so an earlier shadowed factory cannot hide a later use.
 func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*ast.Node, references map[*scope.Variable][]*ast.Node) {
 	jsx := scopeanalysis.JSXRuntimeFor(ctx)
-	if jsx.Automatic {
-		return
-	}
-	factory, fragment := jsx.Factory, jsx.Fragment
-	if fragment == factory {
-		fragment = ""
-	}
-	mark := func(node *ast.Node, name string) {
-		decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, node, name, jsx.PreserveConstEnums)
-		for _, binding := range decls {
-			if binding.IsValueBinding {
-				references[binding] = append(references[binding], node)
-				return
+	if !jsx.Automatic {
+		factory, fragment := jsx.Factory, jsx.Fragment
+		if fragment == factory {
+			fragment = ""
+		}
+		mark := func(node *ast.Node, name string) {
+			decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, node, name, jsx.PreserveConstEnums)
+			for _, binding := range decls {
+				if binding.IsValueBinding {
+					references[binding] = append(references[binding], node)
+					return
+				}
+			}
+		}
+		for _, node := range nodes {
+			if factory != "" {
+				mark(node, factory)
+			}
+			if fragment != "" && node.Kind == ast.KindJsxFragment {
+				mark(node, fragment)
 			}
 		}
 	}
-	for _, node := range nodes {
-		if factory != "" {
-			mark(node, factory)
+
+	// Under `jsx: "preserve"` / `"react-native"` with `settings.react`, removing
+	// a local import that supplies TypeScript's `JSX` type namespace (for
+	// example `React.JSX`) breaks type-checking with `TS7026`.
+	typeNS := scopeanalysis.JSXTypeNamespaceFor(ctx, jsx)
+	if typeNS == "" {
+		return
+	}
+	var idToVar map[*ast.Node]*scope.Variable
+	for _, lexicalScope := range manager.Scopes {
+		for _, binding := range lexicalScope.ByName[typeNS] {
+			if binding.Kind != scope.DefImport || binding.ID == nil {
+				continue
+			}
+			if idToVar == nil {
+				idToVar = make(map[*ast.Node]*scope.Variable)
+			}
+			idToVar[binding.ID] = binding
 		}
-		if fragment != "" && node.Kind == ast.KindJsxFragment {
-			mark(node, fragment)
+	}
+	if len(idToVar) == 0 {
+		return
+	}
+	for _, node := range nodes {
+		sym := scopeanalysis.ResolveJSXTypeNamespaceBinding(ctx.TypeChecker, node, typeNS)
+		if sym == nil {
+			continue
+		}
+		for _, decl := range sym.Declarations() {
+			if name := decl.Name(); name != nil {
+				if binding := idToVar[name]; binding != nil {
+					references[binding] = append(references[binding], node)
+					break
+				}
+			}
 		}
 	}
 }

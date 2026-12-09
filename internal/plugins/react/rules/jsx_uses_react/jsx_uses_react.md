@@ -9,22 +9,25 @@ rule is a no-op for configuration compatibility because native JSX-aware rules
 `unicorn/prefer-export-from`, and `block-scoped-var` for TSX) handle implicit
 factory references for classic JSX directly, without requiring type information.
 
-Configuration precedence is file pragmas (`@jsxRuntime`, `@jsxImportSource`,
+For core JavaScript rules (`no-unused-vars` and `no-useless-assignment`),
+configuration precedence is file pragmas (`@jsxRuntime`, `@jsxImportSource`,
 `@jsx`, `@jsxFrag`), then explicit Rslint settings (`settings.react.runtime`,
 `settings.react.pragma`, `settings.react.fragment`), then project compiler
 options (`jsx`, `jsxImportSource`, `jsxFactory`, `jsxFragmentFactory`,
-`reactNamespace`), then default factories. File `@jsxRuntime` and
-`@jsxImportSource` override `settings.react.runtime`; an explicit
-`settings.react.runtime` overrides the project's JSX mode in either direction.
-
-In bare `preserve` or unconfigured files with no explicit runtime or factory
-declaration, core `no-unused-vars` and `no-useless-assignment` require an
+`reactNamespace`), then default factories. In bare `preserve` or unconfigured
+files with no explicit runtime or factory declaration, these rules require an
 explicit classic runtime (such as `settings.react.runtime: "classic"` or
-`jsx: "react"`) or a valid factory/fragment declaration to select classic JSX,
-whereas TypeScript-aligned rules (`@typescript-eslint/no-unused-vars`,
+`jsx: "react"`) or a valid factory/fragment declaration to select classic JSX.
+
+For TypeScript-aligned rules (`@typescript-eslint/no-unused-vars`,
 `@typescript-eslint/consistent-type-imports`, `unicorn/prefer-export-from`, and
-`block-scoped-var` for TSX) conservatively default to classic `React` unless an
-automatic runtime is selected.
+`block-scoped-var` for TSX), explicit project compiler options (`jsx: "react"`,
+`"react-jsx"`, `"react-jsxdev"`, `jsxImportSource`, `jsxFactory`,
+`jsxFragmentFactory`, or `reactNamespace`) take precedence over `settings.react`
+so lint diagnostics and autofixes stay consistent with `tsc`. When `tsconfig.json`
+leaves JSX transform selection to a bundler (bare `preserve`, `react-native`, or
+unconfigured files), `settings.react` applies, and otherwise these rules
+conservatively default to classic `React`.
 
 Automatic JSX does not use classic factories, even if stale factories remain
 configured. A fragment factory is read only for shorthand fragments. File

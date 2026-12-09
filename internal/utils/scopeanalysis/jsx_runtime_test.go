@@ -440,6 +440,60 @@ func TestJSXRuntimeForWithReactSettings(t *testing.T) {
 			t.Fatalf("JSXRuntimeFor() = %+v, want %+v", got, want)
 		}
 	})
+
+	t.Run("explicit tsconfig JSX options win over settings.react in JSXRuntimeFor", func(t *testing.T) {
+		sf := parseTSXForJSXRuntime("export const el = <div />;")
+		classicOpts := &core.CompilerOptions{
+			ConfigFilePath: "/virtual/tsconfig.json",
+			Jsx:            core.JsxEmitReact,
+		}
+		gotClassic := resolveJSXRuntime(classicOpts, sf, map[string]interface{}{
+			"react": map[string]interface{}{"runtime": "automatic", "pragma": "h"},
+		}, true, false)
+		wantClassic := JSXRuntime{
+			Factory:       "React",
+			Configured:    true,
+			FactoryKnown:  true,
+			FragmentKnown: true,
+		}
+		if gotClassic != wantClassic {
+			t.Fatalf("resolveJSXRuntime(preferCompiler, jsx=react) = %+v, want %+v", gotClassic, wantClassic)
+		}
+
+		autoOpts := &core.CompilerOptions{
+			ConfigFilePath: "/virtual/tsconfig.json",
+			Jsx:            core.JsxEmitReactJSX,
+		}
+		gotAuto := resolveJSXRuntime(autoOpts, sf, map[string]interface{}{
+			"react": map[string]interface{}{"runtime": "classic", "pragma": "h"},
+		}, true, false)
+		wantAuto := JSXRuntime{
+			Automatic:     true,
+			Configured:    true,
+			FactoryKnown:  true,
+			FragmentKnown: true,
+		}
+		if gotAuto != wantAuto {
+			t.Fatalf("resolveJSXRuntime(preferCompiler, jsx=react-jsx) = %+v, want %+v", gotAuto, wantAuto)
+		}
+
+		preserveOpts := &core.CompilerOptions{
+			ConfigFilePath: "/virtual/tsconfig.json",
+			Jsx:            core.JsxEmitPreserve,
+		}
+		gotPreserve := resolveJSXRuntime(preserveOpts, sf, map[string]interface{}{
+			"react": map[string]interface{}{"runtime": "automatic"},
+		}, true, false)
+		wantPreserve := JSXRuntime{
+			Automatic:     true,
+			Configured:    true,
+			FactoryKnown:  true,
+			FragmentKnown: true,
+		}
+		if gotPreserve != wantPreserve {
+			t.Fatalf("resolveJSXRuntime(preferCompiler, jsx=preserve) = %+v, want %+v", gotPreserve, wantPreserve)
+		}
+	})
 }
 
 func TestResolveJSXFactoryBinding(t *testing.T) {

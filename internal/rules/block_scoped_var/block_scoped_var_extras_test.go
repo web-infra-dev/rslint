@@ -168,11 +168,10 @@ func TestBlockScopedVarExtras(t *testing.T) {
 			{Code: "if(x){var é;}else{var é;}<é/>", Tsx: true},
 			{Code: "function f(){if(x){var ƛ;}else{var ƛ;}<ƛ></ƛ>}", Tsx: true},
 			{Code: "function f(){if(x){var ɤ;}else{var ɤ;}<ɤ></ɤ>}", Tsx: true},
-			// ---- settings.react.runtime: "automatic" suppresses TSX factory references ----
+			// ---- settings.react.runtime: "automatic" suppresses TSX factory references under bare preserve ----
 			{
 				Code:     "if(x){var React;}else{var React;}<div/>",
 				Tsx:      true,
-				TSConfig: "tsconfig.react.json",
 				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 			},
 		},
@@ -417,12 +416,22 @@ func TestBlockScopedVarExtras(t *testing.T) {
 				},
 			},
 			{
-				// settings.react.pragma selects the custom TSX factory root.
+				// settings.react.pragma selects the custom TSX factory root under bare preserve.
 				Code:     "if(x){var h;}else{var h;}<div/>",
 				Tsx:      true,
 				Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
 				Errors: []rule_tester.InvalidTestCaseError{
 					scopeErr("h", 1, 23, 1, 11),
+				},
+			},
+			{
+				// Explicit tsconfig `jsx: "react"` wins over `settings.react.runtime: "automatic"`.
+				Code:     "if(x){var React;}else{var React;}<div/>",
+				Tsx:      true,
+				TSConfig: "tsconfig.react.json",
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					scopeErr("React", 1, 27, 1, 11),
 				},
 			},
 			outOfScopeTSX("<div/>;if(a){var React;}<span/>;if(b){var React;}",

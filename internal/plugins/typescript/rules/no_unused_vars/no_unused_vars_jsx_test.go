@@ -48,6 +48,13 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 		tspath.ResolvePath(root.Dir, preserveLegacyModuleConfig): `{
   "compilerOptions": { "jsx": "preserve", "moduleDetection": "legacy", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,
+		tspath.ResolvePath(root.Dir, "jsx-factory.ts"): `export function createElement(_tag: unknown, _props: unknown) { return null; }
+export namespace JSX {
+  export interface IntrinsicElements {
+    box: {};
+  }
+}
+`,
 	})
 
 	valid := []rule_tester.ValidTestCase{
@@ -81,12 +88,37 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 			Settings: map[string]any{"react": map[string]any{"pragma": "h", "fragment": "Frag"}},
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
 		},
-		// settings.react.runtime: "classic" + pragma overrides react-jsx compiler mode.
+		// settings.react.runtime: "classic" + pragma applies under bare preserve mode.
 		{
 			Code:     "import { h } from 'preact';\nexport const A = () => <div />;\n",
 			Tsx:      true,
-			TSConfig: "tsconfig.react-jsx.json",
 			Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+		},
+		// Explicit tsconfig `jsx: "react"` takes precedence over `settings.react.runtime: "automatic"`
+		// so autofix cannot delete the React binding required by tsc (TS2874).
+		{
+			Code:     "import * as React from './jsx-factory.js';\nexport const view = <box />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+		},
+		// Under bare `jsx: "preserve"` + `settings.react.runtime: "automatic"`, an import
+		// supplying the compiler's `JSX` type namespace (`React.JSX`) stays alive so
+		// deleting it cannot trigger TS7026.
+		{
+			Code:     "import * as React from './jsx-factory.js';\nexport const view = <box />;\n",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+		},
+		// Under bare `jsx: "preserve"` + `settings.react.pragma: "h"`, both the custom
+		// runtime factory `h` and the `React.JSX` type namespace import stay alive.
+		{
+			Code:     "import * as React from './jsx-factory.js';\nimport { h } from 'preact';\nexport const view = <box />;\n",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
 		},
 		// Classic mode with inner ambient `declare const React` keeps both the
@@ -490,16 +522,28 @@ export namespace Outer {
 				{MessageId: "unusedVar", Line: 1, Column: 19},
 			},
 		},
-		// settings.react.runtime: "automatic" overrides classic tsconfig `jsx: "react"`.
+		// settings.react.runtime: "automatic" applies under bare `jsx: "preserve"` when the
+		// unused `React` import does not supply a `JSX` type namespace.
 		{
 			Code:     "import React from 'react';\nexport const A = () => <div />;\n",
 			Tsx:      true,
-			TSConfig: "tsconfig.react.json",
 			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
 			Output:   []string{"export const A = () => <div />;\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unusedVar", Line: 1, Column: 8},
+			},
+		},
+		// Explicit tsconfig `jsx: "react-jsx"` takes precedence over `settings.react.runtime: "classic"`.
+		{
+			Code:     "import { h } from 'preact';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"export const A = () => <div />;\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 10},
 			},
 		},
 		// settings.react.runtime: "automatic" under configured bare `jsx: "preserve"` + `moduleDetection: "legacy"`

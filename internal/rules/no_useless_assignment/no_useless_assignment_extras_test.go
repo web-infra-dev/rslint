@@ -942,6 +942,48 @@ function setup(make1: any, make2: any) {
 			TSConfig: "tsconfig.allowJs.json",
 			Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
 		},
+		// Classic JSX factory calls inside `try` can throw, so a fragment
+		// factory read in `catch` keeps the preceding assignment live.
+		{
+			Code: `/** @jsx h */
+/** @jsxFrag Frag */
+function render(h: any, fallbackTag: any) {
+  const Frag = fallbackTag;
+  try {
+    return <div />;
+  } catch {
+    return <></>;
+  }
+}`,
+			Tsx: true,
+		},
+		// Same for paired JSX element and fragment inside `try`.
+		{
+			Code: `/** @jsx h */
+/** @jsxFrag Frag */
+function render(h: any, fallbackTag: any) {
+  const Frag = fallbackTag;
+  try {
+    return <div><span /></div>;
+  } catch {
+    return <></>;
+  }
+}`,
+			Tsx: true,
+		},
+		{
+			Code: `/** @jsx h */
+/** @jsxFrag Frag */
+function render(h: any, fallbackTag: any) {
+  const Frag = fallbackTag;
+  try {
+    return <></>;
+  } catch {
+    return Frag;
+  }
+}`,
+			Tsx: true,
+		},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{

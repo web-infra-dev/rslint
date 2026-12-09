@@ -97,12 +97,12 @@ causes the pinned upstream implementation to suppress its fix.
 
 For JSX files, rslint derives implicit factory and fragment references directly
 from leading file pragmas (`@jsxRuntime`, `@jsxImportSource`, `@jsx`,
-`@jsxFrag`), explicit `settings.react` overrides (`runtime`, `pragma`,
-`fragment`), and `tsconfig.json` (`jsx`, `jsxFactory`, `jsxFragmentFactory`,
-`jsxImportSource`, `reactNamespace`), in that order. Under automatic JSX
-runtimes, JSX does not treat `React` (or stale classic factory bindings) as a
-runtime value use, so type-only `React` imports are flagged and rewritten to
-`import type`.
+`@jsxFrag`), explicit `tsconfig.json` options (`jsx`, `jsxFactory`,
+`jsxFragmentFactory`, `jsxImportSource`, `reactNamespace`), and (in bare
+`preserve`, `react-native`, or unconfigured files) `settings.react` (`runtime`,
+`pragma`, `fragment`), in that order. Under automatic JSX runtimes, JSX does not
+treat `React` (or stale classic factory bindings) as a runtime value use, so
+type-only `React` imports are flagged and rewritten to `import type`.
 
 ## Original Documentation
 

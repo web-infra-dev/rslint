@@ -2,6 +2,7 @@ package scopeanalysis
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -59,12 +60,13 @@ func JSXFactoryRoot(raw string) string {
 
 // JSXRuntimeFor returns the cached effective JSX runtime configuration for
 // TypeScript-aligned lint rules on the current file, honoring leading file
-// pragmas, explicit `settings.react` overrides, and project compiler options,
-// with a conservative classic `"React"` fallback in bare `preserve` or
-// unconfigured files.
+// pragmas, explicit project compiler JSX options, and (when tsconfig leaves
+// JSX unspecified, such as bare `preserve`, `react-native`, or unconfigured
+// files) `settings.react` overrides, with a conservative classic `"React"`
+// fallback.
 func JSXRuntimeFor(ctx rule.RuleContext) JSXRuntime {
 	return rule.CachedByFile(ctx, jsxRuntimeKey{}, func() JSXRuntime {
-		return resolveJSXRuntime(compilerOptionsFor(ctx), ctx.SourceFile, ctx.Settings, false)
+		return resolveJSXRuntime(compilerOptionsFor(ctx), ctx.SourceFile, ctx.Settings, true, false)
 	})
 }
 
@@ -91,7 +93,17 @@ func CompilerJSXRuntimeFor(ctx rule.RuleContext) JSXRuntime {
 //     `@jsx` / `@jsxFrag` pragmas first, then `jsxFactory` /
 //     `jsxFragmentFactory`, then `reactNamespace` / `"React"`.
 func ResolveJSXRuntime(opts *core.CompilerOptions, file *ast.SourceFile) JSXRuntime {
-	return resolveJSXRuntime(opts, file, nil, false)
+	return resolveJSXRuntime(opts, file, nil, false, false)
+}
+
+func hasExplicitCompilerJSX(opts *core.CompilerOptions) bool {
+	return opts.Jsx == core.JsxEmitReact ||
+		opts.Jsx == core.JsxEmitReactJSX ||
+		opts.Jsx == core.JsxEmitReactJSXDev ||
+		opts.JsxImportSource != "" ||
+		opts.JsxFactory != "" ||
+		opts.JsxFragmentFactory != "" ||
+		opts.ReactNamespace != ""
 }
 
 func compilerOptionsFor(ctx rule.RuleContext) *core.CompilerOptions {
@@ -105,6 +117,7 @@ func resolveJSXRuntime(
 	opts *core.CompilerOptions,
 	file *ast.SourceFile,
 	settings map[string]interface{},
+	preferCompiler bool,
 	requireExplicitClassic bool,
 ) JSXRuntime {
 	if opts == nil {
@@ -113,7 +126,10 @@ func resolveJSXRuntime(
 	configured := opts.ConfigFilePath != ""
 	preserveConstEnums := opts.ShouldPreserveConstEnums()
 
-	reactSettings, _ := settings["react"].(map[string]interface{})
+	var reactSettings map[string]interface{}
+	if !preferCompiler || !hasExplicitCompilerJSX(opts) {
+		reactSettings, _ = settings["react"].(map[string]interface{})
+	}
 	setting := func(name string) string {
 		value, _ := reactSettings[name].(string)
 		return value
@@ -325,6 +341,66 @@ func (r JSXRuntime) RequiresUnknownName(file *ast.SourceFile) bool {
 	return !r.FactoryKnown || containsJSXFragment(file.AsNode())
 }
 
+// JSXTypeNamespaceFor returns the compiler's classic JSX namespace root name
+// (for example `"React"`) when TypeScript still resolves `JSX` type namespaces
+// through that identifier even though the effective lint runtime (`jsx`) no
+// longer marks it as a factory (such as `jsx: "preserve"` paired with
+// `settings.react.runtime: "automatic"` or a custom `settings.react.pragma`).
+func JSXTypeNamespaceFor(ctx rule.RuleContext, jsx JSXRuntime) string {
+	if ctx.TypeChecker == nil {
+		return ""
+	}
+	compiler := CompilerJSXRuntimeFor(ctx)
+	if compiler.Automatic || compiler.Factory == "" || (!jsx.Automatic && compiler.Factory == jsx.Factory) {
+		return ""
+	}
+	return compiler.Factory
+}
+
+// ResolveJSXTypeNamespaceBinding resolves `name` as a namespace at JSX site
+// `node` through `tc` (mirroring TypeScript's `getJsxNamespaceAt`) and returns
+// the resolved symbol when it exports a `JSX` namespace.
+func ResolveJSXTypeNamespaceBinding(tc *checker.Checker, node *ast.Node, name string) *ast.Symbol {
+	if tc == nil || node == nil || name == "" {
+		return nil
+	}
+	sym := tc.ResolveName(name, node, ast.SymbolFlagsNamespace, false /*excludeGlobals*/)
+	if !symbolProvidesJSXNamespace(tc, sym) {
+		return nil
+	}
+	return sym
+}
+
+func symbolProvidesJSXNamespace(tc *checker.Checker, sym *ast.Symbol) bool {
+	if tc == nil || sym == nil {
+		return false
+	}
+	target := tc.SkipAlias(sym)
+	if target == nil || tc.IsUnknownSymbol(target) {
+		return false
+	}
+	if merged := tc.GetMergedSymbol(target); merged != nil {
+		target = merged
+	}
+	var jsx *ast.Symbol
+	if target.Flags()&ast.SymbolFlagsModule != 0 {
+		jsx = tc.TryGetMemberInModuleExports(checker.JsxNames.JSX, target)
+	} else if exports := target.Exports(); exports != nil {
+		jsx = exports.Get(checker.JsxNames.JSX)
+	}
+	if jsx == nil {
+		return false
+	}
+	jsx = tc.SkipAlias(jsx)
+	if jsx == nil || tc.IsUnknownSymbol(jsx) {
+		return false
+	}
+	if merged := tc.GetMergedSymbol(jsx); merged != nil {
+		jsx = merged
+	}
+	return jsx.Flags()&ast.SymbolFlagsNamespace != 0
+}
+
 // ClassicJSXRuntimeWithReactSettings resolves implicit JSX factory bindings for
 // core JavaScript rules (such as ESLint's `no-unused-vars` and
 // `no-useless-assignment`) that honor `settings.react` overrides and require an
@@ -336,7 +412,7 @@ func ClassicJSXRuntimeWithReactSettings(ctx rule.RuleContext) JSXRuntime {
 		return JSXRuntime{}
 	}
 	return rule.CachedByFile(ctx, classicJSXRuntimeKey{}, func() JSXRuntime {
-		return resolveJSXRuntime(compilerOptionsFor(ctx), file, ctx.Settings, true)
+		return resolveJSXRuntime(compilerOptionsFor(ctx), file, ctx.Settings, false, true)
 	})
 }
 
