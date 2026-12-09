@@ -3963,8 +3963,10 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
   );
   let host: Host | undefined;
   let uncheckedHost: Host | undefined;
+  let nonStrictHost: Host | undefined;
   let client: TypeServiceClient | undefined;
   let uncheckedClient: TypeServiceClient | undefined;
+  let nonStrictClient: TypeServiceClient | undefined;
   try {
     host = harness.createHost();
     const depFile = resolve(dir, 'dep.ts');
@@ -3972,6 +3974,7 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
     const tsFile = resolve(dir, 'main.ts');
     const cfg = resolve(dir, 'tsconfig.json');
     const uncheckedCfg = resolve(dir, 'tsconfig.unchecked.json');
+    const nonStrictCfg = resolve(dir, 'tsconfig.nonstrict.json');
 
     writeFileSync(
       depFile,
@@ -4111,6 +4114,49 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
         '  void TwoIndexUnion;',
         '}',
         '',
+        '/** @param {unknown} source */',
+        'function extendUnknown(source) {',
+        '  /** @extends {source.constructor} */',
+        '  class UnknownCtor extends source.constructor {}',
+        '  /** @extends {source.constructor.Sub} */',
+        '  class UnknownDeep {}',
+        '  void [UnknownCtor, UnknownDeep];',
+        '}',
+        '',
+        '/**',
+        ' * @template T',
+        ' * @param {T} source',
+        ' */',
+        'function extendUnconstrainedGeneric(source) {',
+        '  /** @extends {source.constructor} */',
+        '  class GenericCtor {}',
+        '  void GenericCtor;',
+        '}',
+        '',
+        '/**',
+        ' * @template {{ Base: typeof Root }} T',
+        ' * @param {T} source',
+        ' */',
+        'function extendConstrainedGeneric(source) {',
+        '  /** @extends {source.Base} */',
+        '  class ConstrainedGenericBase {}',
+        '  void ConstrainedGenericBase;',
+        '}',
+        '',
+        '/** @param {Record<string, { adapter?: { Base: typeof Root } }>} plugins */',
+        'function extendIndexedOptional(plugins) {',
+        '  /** @extends {plugins.example.adapter.Base} */',
+        '  class IndexedOptionalChild extends plugins.example.adapter.Base {}',
+        '  void IndexedOptionalChild;',
+        '}',
+        '',
+        '/** @param {{ adapter?: { Base: typeof Root } }} plugin */',
+        'function extendDirectOptional(plugin) {',
+        '  /** @extends {plugin.adapter.Base} */',
+        '  class DirectOptionalChild {}',
+        '  void DirectOptionalChild;',
+        '}',
+        '',
         'void [',
         '  ImplValueOnly, ImplImportedValueOnly, ExprImplImportedValueOnly,',
         '  DetachedImplImportedValueOnly, NonClassExtendsImportedValueOnly,',
@@ -4118,7 +4164,9 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
         '  DetachedExtendsValueOnly, ImplDottedValueOnly, extendMaybe, extendNull,',
         '  extendMaybeIndex, extendIndex, extendTemplateIndex, extendNestedIndex,',
         '  extendMappedIndex, extendUnionIndex, extendIntersectionIndex,',
-        '  extendMixedUnion, extendTwoIndexUnion,',
+        '  extendMixedUnion, extendTwoIndexUnion, extendUnknown,',
+        '  extendUnconstrainedGeneric, extendConstrainedGeneric,',
+        '  extendIndexedOptional, extendDirectOptional,',
         '];',
         '',
       ].join('\n'),
@@ -4132,6 +4180,20 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
         'export class TsImplImported {}',
         '/** @implements {LocalValueOnly} */',
         'export class TsImplLocal {}',
+        'const api: { "my-lib": { Widget?: typeof LocalValueOnly } } = { "my-lib": {} };',
+        '/** @extends {LocalValueOnly} */',
+        'api["my-lib"].Widget = api["my-lib"].Widget ?? class extends LocalValueOnly {};',
+        'const nestedApi: { a: { b?: typeof LocalValueOnly } } = { a: {} };',
+        '/** @extends {LocalValueOnly} */',
+        'nestedApi["a"]["b"] = nestedApi["a"]["b"] || class extends LocalValueOnly {};',
+        'const dynKey = "my-lib";',
+        'const dynApi: Record<string, { Widget?: typeof LocalValueOnly }> = {};',
+        '/** @extends {LocalValueOnly} */',
+        'dynApi[dynKey].Widget = dynApi[dynKey].Widget ?? class extends LocalValueOnly {};',
+        'let plainVar: typeof LocalValueOnly | undefined;',
+        '/** @extends {LocalValueOnly} */',
+        'plainVar = plainVar ?? class extends LocalValueOnly {};',
+        'void [api, nestedApi, dynApi, plainVar];',
         '',
       ].join('\n'),
     );
@@ -4139,6 +4201,7 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
       allowJs: true,
       checkJs: true,
       strict: true,
+      exactOptionalPropertyTypes: true,
       target: 'esnext',
       module: 'esnext',
       moduleResolution: 'bundler',
@@ -4156,6 +4219,18 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
       uncheckedCfg,
       JSON.stringify({
         compilerOptions: { ...baseOptions, noUncheckedIndexedAccess: true },
+        files: ['dep.ts', 'main.js', 'main.ts'],
+      }),
+    );
+    writeFileSync(
+      nonStrictCfg,
+      JSON.stringify({
+        compilerOptions: {
+          ...baseOptions,
+          strict: false,
+          strictNullChecks: false,
+          exactOptionalPropertyTypes: false,
+        },
         files: ['dep.ts', 'main.js', 'main.ts'],
       }),
     );
@@ -4298,6 +4373,25 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
     );
     assertParity(uncheckedCfg, uncheckedClient);
 
+    // Verify strictNullChecks: false still matches TS 6 (e.g. unknown receiver).
+    nonStrictHost = harness.createHost();
+    const nonStrictDescriptor = nonStrictHost.request({
+      method: 'init',
+      config: nonStrictCfg,
+    });
+    nonStrictClient = new TypeServiceClient(
+      enums,
+      nonStrictDescriptor,
+      (query) =>
+        Buffer.from(
+          nonStrictHost!.request({ method: 'query', query }),
+          'base64',
+        ),
+      nonStrictHost.source,
+      { maxFactsBytes: 1 << 16 },
+    );
+    assertParity(nonStrictCfg, nonStrictClient);
+
     // Verify JSDoc `@extends {constructors.Widget}` returns the exact same
     // __index symbol metadata as tsgo's native `extends constructors.Widget`.
     const actualChecker = actualProgram.getTypeChecker();
@@ -4336,9 +4430,14 @@ test('JSDoc heritage tags match TypeScript 6 for value-only hosts, nullable rece
     }
   } finally {
     try {
+      nonStrictClient?.close();
       uncheckedClient?.close();
       client?.close();
-      await Promise.all([uncheckedHost?.close(), host?.close()]);
+      await Promise.all([
+        nonStrictHost?.close(),
+        uncheckedHost?.close(),
+        host?.close(),
+      ]);
     } finally {
       await cleanupTempDir(dir);
     }

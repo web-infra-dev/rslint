@@ -799,12 +799,18 @@ func (s *Session) source(f *ast.SourceFile) Source {
 	return source
 }
 
-func (s *Session) noUncheckedIndexedAccess() bool {
+func (s *Session) jsDocHeritageOptions() jsDocHeritageOptions {
 	if s.program == nil {
-		return false
+		return jsDocHeritageOptions{}
 	}
 	opts := s.program.Options()
-	return opts != nil && opts.NoUncheckedIndexedAccess == core.TSTrue
+	if opts == nil {
+		return jsDocHeritageOptions{}
+	}
+	return jsDocHeritageOptions{
+		strictNullChecks:         opts.GetStrictOptionValue(opts.StrictNullChecks),
+		noUncheckedIndexedAccess: opts.NoUncheckedIndexedAccess == core.TSTrue,
+	}
 }
 
 // Query returns one authoritative answer, with shallow facts for its direct handles.
