@@ -214,8 +214,8 @@ catalogs:
       specifier: 2.1.2
       version: 2.1.2
     '@rstackjs/doc-ui':
-      specifier: 1.14.12
-      version: 1.14.12
+      specifier: 1.15.0
+      version: 1.15.0
     '@rstackjs/maintainer-skills':
       specifier: ^1.0.0
       version: 1.0.0
@@ -735,7 +735,7 @@ importers:
         version: 2.1.2(@rspack/core@2.3.4(@swc/helpers@0.5.24))(core-js@3.47.0)(micromark-util-types@2.0.2)(micromark@4.0.2(supports-color@8.1.1))(supports-color@8.1.1)
       '@rstackjs/doc-ui':
         specifier: 'catalog:'
-        version: 1.14.12(@rspress/core@2.1.2(@rspack/core@2.3.4(@swc/helpers@0.5.24))(core-js@3.47.0)(micromark-util-types@2.0.2)(micromark@4.0.2(supports-color@8.1.1))(supports-color@8.1.1))
+        version: 1.15.0(@rspress/core@2.1.2(@rspack/core@2.3.4(@swc/helpers@0.5.24))(core-js@3.47.0)(micromark-util-types@2.0.2)(micromark@4.0.2(supports-color@8.1.1))(supports-color@8.1.1))
       '@tailwindcss/postcss':
         specifier: 'catalog:'
         version: 4.3.5
@@ -2521,8 +2521,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@rstackjs/doc-ui@1.14.12':
-    resolution: {integrity: sha512-P7Ys2e5wm5b+na7T16THgMfSWKy+G5s7y/QwLr7gOKefFenkJgPDOu4BG0XTcfLu2sy9ZkMG82vaoR4i/qcHuQ==}
+  '@rstackjs/doc-ui@1.15.0':
+    resolution: {integrity: sha512-TKHnNcgA0BJ/APiDLdd9+hlq8Hgd2y/ovrJYyx41DdLW7XQNPPvN9VDH53kgFaHq5o81EiUAVj4JV+ELbKPGtQ==}
     peerDependencies:
       '@rspress/core': '>=2.0.0'
     peerDependenciesMeta:
@@ -7064,7 +7064,7 @@ snapshots:
   '@rstackjs/cli-win32-x64-msvc@0.9.4':
     optional: true
 
-  '@rstackjs/doc-ui@1.14.12(@rspress/core@2.1.2(@rspack/core@2.3.4(@swc/helpers@0.5.24))(core-js@3.47.0)(micromark-util-types@2.0.2)(micromark@4.0.2(supports-color@8.1.1))(supports-color@8.1.1))':
+  '@rstackjs/doc-ui@1.15.0(@rspress/core@2.1.2(@rspack/core@2.3.4(@swc/helpers@0.5.24))(core-js@3.47.0)(micromark-util-types@2.0.2)(micromark@4.0.2(supports-color@8.1.1))(supports-color@8.1.1))':
     optionalDependencies:
       '@rspress/core': 2.1.2(@rspack/core@2.3.4(@swc/helpers@0.5.24))(core-js@3.47.0)(micromark-util-types@2.0.2)(micromark@4.0.2(supports-color@8.1.1))(supports-color@8.1.1)
 
