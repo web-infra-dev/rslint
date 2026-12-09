@@ -27,5 +27,16 @@
       matchDepTypes: ['peerDependencies'],
       enabled: false,
     },
+    // manually update Go toolchain versions so go.mod, go.work, shim/*/go.mod,
+    // and CI workflows stay aligned
+    {
+      matchDatasources: ['golang-version'],
+      enabled: false,
+    },
+    {
+      matchManagers: ['github-actions'],
+      matchPackageNames: ['actions/go-versions'],
+      enabled: false,
+    },
   ],
 }
