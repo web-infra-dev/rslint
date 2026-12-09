@@ -19,17 +19,17 @@ Powered by [TypeScript's native compiler](https://devblogs.microsoft.com/typescr
 ## ✨ Goals
 
 - 🚀 **Lightning Fast**: Powered by TypeScript's native compiler, delivering 20-40x faster linting performance compared to traditional ESLint setups.
-- ⚡ **Minimal Configuration**: Typed linting enabled by default with minimal setup required — no complex configuration needed.
-- 📦 **Best Effort ESLint Compatible**: Compatible with most ESLint and TypeScript-ESLint configurations, significantly reducing migration costs.
+- ⚡ **Minimal Configuration**: Enable typed linting with minimal setup via `projectService: true` for automatic `tsconfig.json` / `jsconfig.json` discovery — no complex configuration needed.
+- 📦 **Best Effort ESLint Compatible**: Compatible with most ESLint and typescript-eslint configurations, significantly reducing migration costs.
 - 🎯 **TypeScript First**: Uses TypeScript Compiler semantics as the single source of truth, ensuring 100% consistency and eliminating edge-case bugs.
-- 🛠️ **Project-Level Analysis**: Performs cross-module analysis by default, enabling more powerful semantic analysis than file-level linting.
+- 🛠️ **Project-Level Analysis**: Performs cross-module analysis when a TypeScript or JavaScript project is configured, enabling more powerful semantic analysis than file-level linting.
 - 🏢 **Monorepo Ready**: First-class support for large-scale monorepos with TypeScript project references and workspace configurations.
-- 📋 **Batteries Included**: Ships with all existing typescript-eslint rules and ESLint rules out of the box.
+- 📋 **Batteries Included**: Ships with all typescript-eslint and ESLint core rules, plus built-in rules and presets for popular ecosystem plugins out of the box.
 - 🔧 **Extensible**: Exposes AST, type information, and global checker data for writing custom rules with complex cross-module analysis.
 
 ## ✅ Current Status
 
-Rslint provides built-in support for 600+ high-performance rules, all implemented natively, including all [typescript-eslint](https://typescript-eslint.io/) rules and all rules from [`@eslint/js`](https://www.npmjs.com/package/@eslint/js). It is also compatible with ESLint flat config and most ESLint plugins, making it easier to adopt in existing ESLint projects.
+Rslint provides built-in support for 850+ high-performance rules, all implemented natively, including all [typescript-eslint](https://typescript-eslint.io/) rules, all rules from [`@eslint/js`](https://www.npmjs.com/package/@eslint/js), and built-in rules and presets for React, React Hooks, Import, Node.js, Promise, Jest, Rstest, Unicorn, and JSX accessibility (see the full [Rules](https://rslint.rs/rules/) list). It is also compatible with ESLint flat config and most ESLint plugins, making it easier to adopt in existing ESLint projects.
 
 ## 🚀 Getting Started
 
