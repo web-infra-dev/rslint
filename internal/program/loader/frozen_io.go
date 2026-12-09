@@ -107,6 +107,8 @@ func WithFrozenIO(baseFS vfs.FS, pathSpaces *config.PathSpaceSnapshot, files []t
 			}
 		}
 	}
+	view.pathLimit = frozenShardLimit(len(view.files), frozenShardPathLimit)
+	view.dirLimit = frozenShardLimit(len(view.parents), frozenShardDirLimit)
 	if !caseSensitive {
 		view.keyPrefix = frozenKeyPrefix(view.files, view.parents)
 		view.foldedKeyPrefix = tspath.CaseInsensitive.Canonicalize(view.keyPrefix)
@@ -317,6 +319,8 @@ type frozenFileSystem struct {
 	foldedParents   map[string]string
 	keyPrefix       string
 	foldedKeyPrefix string
+	pathLimit       int
+	dirLimit        int
 	seed            maphash.Seed
 	shards          [frozenPathShardCount]frozenPathShard
 }
@@ -326,6 +330,10 @@ const (
 	frozenShardPathLimit = 256
 	frozenShardDirLimit  = 256
 )
+
+func frozenShardLimit(entries int, floor int) int {
+	return max(floor, (entries*2+frozenPathShardCount-1)/frozenPathShardCount)
+}
 
 type frozenPathShard struct {
 	mu    sync.RWMutex
@@ -415,7 +423,7 @@ func (f *frozenFileSystem) resolvePath(path string) (string, bool) {
 	shard := f.shardFor(path)
 	shard.mu.RLock()
 	cached, ok := shard.paths[path]
-	full := len(shard.paths) >= frozenShardPathLimit
+	full := len(shard.paths) >= f.pathLimit
 	shard.mu.RUnlock()
 	if ok {
 		return cached.path, cached.file
@@ -423,7 +431,7 @@ func (f *frozenFileSystem) resolvePath(path string) (string, bool) {
 	physical, file := f.computePath(path)
 	if !full {
 		shard.mu.Lock()
-		if len(shard.paths) < frozenShardPathLimit {
+		if len(shard.paths) < f.pathLimit {
 			if shard.paths == nil {
 				shard.paths = make(map[string]frozenPath)
 			}
@@ -439,7 +447,7 @@ func (f *frozenFileSystem) resolveDirectory(dir string) string {
 	shard := f.shardFor(dir)
 	shard.mu.RLock()
 	cached, ok := shard.dirs[dir]
-	full := len(shard.dirs) >= frozenShardDirLimit
+	full := len(shard.dirs) >= f.dirLimit
 	shard.mu.RUnlock()
 	if ok {
 		return cached
@@ -447,7 +455,7 @@ func (f *frozenFileSystem) resolveDirectory(dir string) string {
 	physical := f.computeDirectory(dir)
 	if !full {
 		shard.mu.Lock()
-		if len(shard.dirs) < frozenShardDirLimit {
+		if len(shard.dirs) < f.dirLimit {
 			if shard.dirs == nil {
 				shard.dirs = make(map[string]string)
 			}
@@ -464,11 +472,7 @@ func (f *frozenFileSystem) computeDirectory(dir string) string {
 	if !diskPath {
 		id = config.ExactPathID(dir)
 	}
-	folded := ""
-	if len(f.foldedParents) != 0 {
-		folded = f.foldedKey(id)
-	}
-	return f.projectAncestors(dir, diskPath, id, folded)
+	return f.projectAncestors(dir, diskPath, id, "", len(f.foldedParents) == 0)
 }
 
 func (f *frozenFileSystem) computePath(path string) (string, bool) {
@@ -485,8 +489,10 @@ func (f *frozenFileSystem) computePath(path string) (string, bool) {
 	// Unicode case fold can change byte lengths, so never slice one spelling
 	// using offsets from the other.
 	folded := ""
-	if len(f.foldedFiles) != 0 || len(f.foldedParents) != 0 {
+	foldedKnown := len(f.foldedParents) == 0
+	if len(f.foldedFiles) != 0 {
 		folded = f.foldedKey(id)
+		foldedKnown = true
 		if physical := f.foldedFiles[folded]; physical != "" {
 			return physical, true
 		}
@@ -497,9 +503,15 @@ func (f *frozenFileSystem) computePath(path string) (string, bool) {
 		return normalized, false
 	}
 	_, exactParent := f.parents[id]
-	foldedParent := folded != "" && f.foldedParents[folded] != ""
-	if !diskPath || tspath.HasTrailingDirectorySeparator(normalized) || exactParent || foldedParent {
-		return f.projectAncestors(normalized, diskPath, id, folded), false
+	if !diskPath || tspath.HasTrailingDirectorySeparator(normalized) || exactParent {
+		return f.projectAncestors(normalized, diskPath, id, folded, foldedKnown), false
+	}
+	if !foldedKnown {
+		folded = f.foldedKey(id)
+		foldedKnown = true
+	}
+	if folded != "" && f.foldedParents[folded] != "" {
+		return f.projectAncestors(normalized, diskPath, id, folded, foldedKnown), false
 	}
 	parent := tspath.GetDirectoryPath(normalized)
 	if parent == "" || parent == normalized {
@@ -523,19 +535,27 @@ func resolveRelativeChild(base, relative string) string {
 	return tspath.ResolvePath(base, relative)
 }
 
-func (f *frozenFileSystem) projectAncestors(path string, diskPath bool, id string, folded string) string {
+func (f *frozenFileSystem) projectAncestors(path string, diskPath bool, id string, folded string, foldedKnown bool) string {
 	directory := path
 	if len(directory) > tspath.GetRootLength(directory) && tspath.HasTrailingDirectorySeparator(directory) {
 		// A trailing separator still addresses this directory, not its parent.
 		directory = tspath.RemoveTrailingDirectorySeparator(directory)
 		id = tspath.RemoveTrailingDirectorySeparator(id)
-		folded = tspath.RemoveTrailingDirectorySeparator(folded)
+		if foldedKnown {
+			folded = tspath.RemoveTrailingDirectorySeparator(folded)
+		}
 	}
 	for directory != "" {
 		physical, ok := f.parents[id]
-		if !ok && folded != "" {
-			physical = f.foldedParents[folded]
-			ok = physical != ""
+		if !ok {
+			if !foldedKnown {
+				folded = f.foldedKey(id)
+				foldedKnown = true
+			}
+			if folded != "" {
+				physical = f.foldedParents[folded]
+				ok = physical != ""
+			}
 		}
 		if ok {
 			if physical == directory {
@@ -571,9 +591,8 @@ func (f *frozenFileSystem) projectAncestors(path string, diskPath bool, id strin
 			// Relative paths and URLs have distinct root/key rules. Keep their
 			// identity semantics without adding that work to disk-path IO.
 			id = config.ExactPathID(directory)
-			if len(f.foldedParents) != 0 {
-				folded = f.foldedKey(id)
-			}
+			folded = ""
+			foldedKnown = len(f.foldedParents) == 0
 		}
 	}
 	return path

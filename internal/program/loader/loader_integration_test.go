@@ -6856,3 +6856,202 @@ func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
 		t.Fatalf("BuildProjects probed Realpath on unselected dependency %d times, want 0", got)
 	}
 }
+
+func TestFrozenFileSystemLazyFoldingAndProportionalShardCapacity(t *testing.T) {
+	t.Run("exact-case mixed-case parent hits make zero allocations while preserving case-folded parity", func(t *testing.T) {
+		spaces := rslintconfig.NewPathSpaceSnapshot(nil, nil,
+			rslintconfig.DirectoryIdentity{LexicalPath: "/Users/Developer/repo", CanonicalPath: "/Users/Developer/repo"},
+			rslintconfig.DirectoryIdentity{LexicalPath: "/Users/Developer/repo/Packages/Alpha/Src", CanonicalPath: "/Users/Developer/repo/Packages/Alpha/Src"},
+			rslintconfig.DirectoryIdentity{LexicalPath: "/Users/Developer/repo/Packages/Aliased/Src", CanonicalPath: "/Real/Aliased/Src"},
+			rslintconfig.DirectoryIdentity{LexicalPath: "/Users/Developer/repo/Collision/Anchor", CanonicalPath: "/Users/Developer/repo/Collision/Anchor"},
+			rslintconfig.DirectoryIdentity{LexicalPath: "/Users/Developer/repo/Collision/anchor", CanonicalPath: "/Real/Collision/anchor"},
+		)
+		files := []target.File{
+			{PathIdentity: rslintconfig.PathIdentity{
+				Path:                "/Users/Developer/repo/Packages/Alpha/Src/App.tsx",
+				CanonicalPath:       "/Users/Developer/repo/Packages/Alpha/Src/App.tsx",
+				CanonicalParentPath: "/Users/Developer/repo/Packages/Alpha/Src",
+			}},
+		}
+		frozen, err := WithFrozenIO(&frozenCaseFlagFS{FS: osvfs.FS(), caseSensitive: false}, spaces, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := frozen.(*frozenFileSystem)
+
+		const (
+			exactDir      = "/Users/Developer/repo/Packages/Alpha/Src"
+			exactDirSlash = "/Users/Developer/repo/Packages/Alpha/Src/"
+		)
+		if allocs := testing.AllocsPerRun(50, func() {
+			if got := view.computeDirectory(exactDir); got != exactDir {
+				t.Fatalf("computeDirectory(%q) = %q", exactDir, got)
+			}
+			if got := view.computeDirectory(exactDirSlash); got != exactDir {
+				t.Fatalf("computeDirectory(%q) = %q, want %q", exactDirSlash, got, exactDir)
+			}
+		}); allocs != 0 {
+			t.Fatalf("exact-case computeDirectory on case-insensitive frozenFileSystem allocated %.0f times, want 0", allocs)
+		}
+
+		cases := map[string]string{
+			"/Users/Developer/repo/PACKAGES/ALPHA/SRC":                  "/Users/Developer/repo/Packages/Alpha/Src",
+			"/Users/Developer/repo/PACKAGES/ALPHA/SRC/":                 "/Users/Developer/repo/Packages/Alpha/Src",
+			"/Users/Developer/repo/PACKAGES/ALPHA/SRC/SubDir/Helper.ts": "/Users/Developer/repo/Packages/Alpha/Src/SubDir/Helper.ts",
+			"/Users/Developer/repo/Packages/Aliased/Src/Util.ts":        "/Real/Aliased/Src/Util.ts",
+			"/Users/Developer/repo/PACKAGES/ALIASED/SRC/Nested/Util.ts": "/Real/Aliased/Src/Nested/Util.ts",
+			"/Users/Developer/repo/PACKAGES/ALIASED/SRC/":               "/Real/Aliased/Src",
+			"/Users/Developer/repo/Collision/Anchor/file.ts":            "/Users/Developer/repo/Collision/Anchor/file.ts",
+			"/Users/Developer/repo/Collision/anchor/file.ts":            "/Real/Collision/anchor/file.ts",
+			"/Users/Developer/repo/Collision/aNcHoR/file.ts":            "/Users/Developer/repo/Collision/aNcHoR/file.ts",
+			"/Users/Developer/repo/Collision/aNcHoR/file.ts/":           "/Users/Developer/repo/Collision/aNcHoR/file.ts",
+			"/Outside/Unmatched/Deep/Path.ts/":                          "/Outside/Unmatched/Deep/Path.ts/",
+		}
+		for query, want := range cases {
+			if got := view.ioPath(query); got != want {
+				t.Errorf("ioPath(%q) = %q, want %q", query, got, want)
+			}
+		}
+	})
+
+	t.Run("snapshot-proportional shard capacity caches >16k files without saturating at 256/shard", func(t *testing.T) {
+		const fileCount = 20000
+		const dirCount = 10000
+		dirs := make([]rslintconfig.DirectoryIdentity, 0, dirCount+1)
+		dirs = append(dirs, rslintconfig.DirectoryIdentity{
+			LexicalPath:   "/Users/Developer/repo",
+			CanonicalPath: "/Users/Developer/repo",
+		})
+		for d := range dirCount {
+			dir := fmt.Sprintf("/Users/Developer/repo/packages/Pkg_%05d/Src", d)
+			dirs = append(dirs, rslintconfig.DirectoryIdentity{LexicalPath: dir, CanonicalPath: dir})
+		}
+		spaces := rslintconfig.NewPathSpaceSnapshot(nil, nil, dirs...)
+		files := make([]target.File, fileCount)
+		queries := make([]string, fileCount)
+		for i := range fileCount {
+			parent := dirs[1+(i%dirCount)].LexicalPath
+			filePath := fmt.Sprintf("%s/File_%05d.tsx", parent, i)
+			files[i] = target.File{
+				PathIdentity: rslintconfig.PathIdentity{
+					Path:                filePath,
+					CanonicalPath:       filePath,
+					CanonicalParentPath: parent,
+				},
+			}
+			queries[i] = fmt.Sprintf("%s/Dep_%05d.ts", parent, i)
+		}
+		frozen, err := WithFrozenIO(&frozenCaseFlagFS{FS: osvfs.FS(), caseSensitive: false}, spaces, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := frozen.(*frozenFileSystem)
+
+		wantPathLimit := (len(view.files)*2 + frozenPathShardCount - 1) / frozenPathShardCount
+		wantDirLimit := (len(view.parents)*2 + frozenPathShardCount - 1) / frozenPathShardCount
+		if view.pathLimit != wantPathLimit || view.pathLimit <= frozenShardPathLimit {
+			t.Fatalf("view.pathLimit = %d, want %d (> %d)", view.pathLimit, wantPathLimit, frozenShardPathLimit)
+		}
+		if view.dirLimit != wantDirLimit || view.dirLimit <= frozenShardDirLimit {
+			t.Fatalf("view.dirLimit = %d, want %d (> %d)", view.dirLimit, wantDirLimit, frozenShardDirLimit)
+		}
+
+		for _, q := range queries {
+			if got := view.ioPath(q); got != q {
+				t.Fatalf("cold ioPath(%q) = %q", q, got)
+			}
+		}
+		cachedTotal := 0
+		for i := range view.shards {
+			cachedTotal += len(view.shards[i].paths)
+		}
+		if cachedTotal != fileCount {
+			t.Fatalf("cached paths across shards = %d, want all %d (without premature 16,384 saturation)", cachedTotal, fileCount)
+		}
+		if allocs := testing.AllocsPerRun(10, func() {
+			for i := range 500 {
+				_ = view.ioPath(queries[i*40])
+			}
+		}); allocs != 0 {
+			t.Fatalf("warm ioPath across 20k-file snapshot allocated %.0f times, want 0", allocs)
+		}
+	})
+}
+
+func BenchmarkFrozenFileSystemResolve(b *testing.B) {
+	b.Run("exact-case-parent-computeDirectory", func(b *testing.B) {
+		spaces := rslintconfig.NewPathSpaceSnapshot(nil, nil,
+			rslintconfig.DirectoryIdentity{LexicalPath: "/Users/Developer/repo", CanonicalPath: "/Users/Developer/repo"},
+			rslintconfig.DirectoryIdentity{LexicalPath: "/Users/Developer/repo/Packages/PkgA/Src", CanonicalPath: "/Users/Developer/repo/Packages/PkgA/Src"},
+			rslintconfig.DirectoryIdentity{LexicalPath: "/Users/Developer/repo/Packages/PkgB/Src", CanonicalPath: "/Users/Developer/repo/Packages/PkgB/Src"},
+		)
+		files := []target.File{
+			{PathIdentity: rslintconfig.PathIdentity{
+				Path:                "/Users/Developer/repo/Packages/PkgA/Src/Index.ts",
+				CanonicalPath:       "/Users/Developer/repo/Packages/PkgA/Src/Index.ts",
+				CanonicalParentPath: "/Users/Developer/repo/Packages/PkgA/Src",
+			}},
+		}
+		frozen, err := WithFrozenIO(&frozenCaseFlagFS{FS: osvfs.FS(), caseSensitive: false}, spaces, files)
+		if err != nil {
+			b.Fatal(err)
+		}
+		view := frozen.(*frozenFileSystem)
+		const exactParent = "/Users/Developer/repo/Packages/PkgA/Src"
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if got := view.computeDirectory(exactParent); got != exactParent {
+				b.Fatalf("computeDirectory(%q) = %q", exactParent, got)
+			}
+		}
+	})
+
+	b.Run("large-snapshot-20k-paths-ioPath", func(b *testing.B) {
+		const count = 20000
+		dirs := make([]rslintconfig.DirectoryIdentity, 0, 201)
+		dirs = append(dirs, rslintconfig.DirectoryIdentity{
+			LexicalPath:   "/Users/Developer/repo",
+			CanonicalPath: "/Users/Developer/repo",
+		})
+		for d := range 200 {
+			dir := fmt.Sprintf("/Users/Developer/repo/packages/Pkg_%03d/Src", d)
+			dirs = append(dirs, rslintconfig.DirectoryIdentity{LexicalPath: dir, CanonicalPath: dir})
+		}
+		spaces := rslintconfig.NewPathSpaceSnapshot(nil, nil, dirs...)
+		files := make([]target.File, count)
+		queries := make([]string, count)
+		for i := range count {
+			parent := dirs[1+(i%200)].LexicalPath
+			filePath := fmt.Sprintf("%s/Component_%05d.tsx", parent, i)
+			files[i] = target.File{
+				PathIdentity: rslintconfig.PathIdentity{
+					Path:                filePath,
+					CanonicalPath:       filePath,
+					CanonicalParentPath: parent,
+				},
+			}
+			queries[i] = fmt.Sprintf("%s/Helper_%05d.ts", parent, i)
+		}
+		frozen, err := WithFrozenIO(&frozenCaseFlagFS{FS: osvfs.FS(), caseSensitive: false}, spaces, files)
+		if err != nil {
+			b.Fatal(err)
+		}
+		view := frozen.(*frozenFileSystem)
+		for _, q := range queries {
+			_ = view.ioPath(q)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		var idx int
+		for b.Loop() {
+			q := queries[idx%count]
+			idx++
+			if got := view.ioPath(q); got != q {
+				b.Fatalf("ioPath(%q) = %q", q, got)
+			}
+		}
+	})
+}

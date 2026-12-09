@@ -70,9 +70,10 @@ func (c *buildContext) FS() vfs.FS {
 }
 
 // enableConcurrentProgramQueries switches future compiler hosts in this
-// context to one shared VFS view that coalesces their same-path Realpath
-// queries. It must be called only after choosing a genuinely parallel Program
-// build; FS and every non-Program consumer retain the original view.
+// context to one shared VFS view that caches cross-Program metadata queries
+// and coalesces same-path Realpath misses. It must be called only after
+// choosing a genuinely parallel Program build; FS and every non-Program
+// consumer retain the original view.
 func (c *buildContext) enableConcurrentProgramQueries() {
 	if c.metadataFS == nil {
 		return
@@ -173,11 +174,20 @@ func (c *buildContext) setWeakASTs(weakASTs bool) {
 	c.parseCache.SetWeakASTs(weakASTs)
 }
 
+func (c *buildContext) clearParallelFSCache() {
+	if fs := c.parallelFS.Load(); fs != nil {
+		fs.clearCache()
+	}
+}
+
 // invalidateSourceSnapshots begins a fresh source generation before Programs
 // are rebuilt after a fix write. Metadata generations are independent because
-// CLI fixes never target package.json or tsconfig files.
+// CLI fixes never target package.json or tsconfig files, while transient
+// existence/stat/realpath caches on parallelFS are cleared so reused Sessions
+// observe live filesystem mutations across generations.
 func (c *buildContext) invalidateSourceSnapshots() {
 	c.parseCache.InvalidateSourceSnapshots()
+	c.clearParallelFSCache()
 }
 
 func (c *buildContext) registerTSConfig(fileName string) {
@@ -277,13 +287,14 @@ type programMetadataFS struct {
 }
 
 type programMetadataGeneration struct {
-	entries sync.Map // exact fileName -> *programMetadataRead
+	entries sync.Map // exact fileName -> string or *programMetadataRead
 }
 
 type programMetadataRead struct {
-	ready   chan struct{}
-	content string
-	ok      bool
+	ready     chan struct{}
+	content   string
+	ok        bool
+	completed bool
 }
 
 var _ vfs.FS = (*programMetadataFS)(nil)
@@ -321,15 +332,33 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 	}
 
 	generation := f.currentGeneration()
-	candidate := &programMetadataRead{ready: make(chan struct{})}
-	actual, loaded := generation.entries.LoadOrStore(key, candidate)
-	if loaded {
+	for {
+		if actual, ok := generation.entries.Load(key); ok {
+			if content, completed := completedProgramMetadataRead(actual); completed {
+				return content, true
+			}
+			read := mustProgramMetadataRead(actual)
+			<-read.ready
+			if read.completed {
+				return read.content, read.ok
+			}
+			continue
+		}
+
+		candidate := &programMetadataRead{ready: make(chan struct{})}
+		actual, loaded := generation.entries.LoadOrStore(key, candidate)
+		if !loaded {
+			return f.readAndPublish(generation, fileName, candidate)
+		}
+		if content, completed := completedProgramMetadataRead(actual); completed {
+			return content, true
+		}
 		read := mustProgramMetadataRead(actual)
 		<-read.ready
-		return read.content, read.ok
+		if read.completed {
+			return read.content, read.ok
+		}
 	}
-
-	return f.readAndPublish(generation, fileName, candidate)
 }
 
 // ReadSourceBOM forwards to the wrapped VFS. Embedding vfs.FS promotes only
@@ -337,6 +366,11 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 // hand or every overlay identity below it becomes invisible.
 func (f *programMetadataFS) ReadSourceBOM(path string) (bool, error) {
 	return utils.ReadSourceBOM(f.FS, path)
+}
+
+func completedProgramMetadataRead(value any) (string, bool) {
+	content, ok := value.(string)
+	return content, ok
 }
 
 func mustProgramMetadataRead(value any) *programMetadataRead {
@@ -365,7 +399,10 @@ func (f *programMetadataFS) readAndPublish(
 	content, ok = f.FS.ReadFile(fileName)
 	read.content = content
 	read.ok = ok
-	if !ok {
+	read.completed = true
+	if ok {
+		generation.entries.CompareAndSwap(key, read, content)
+	} else {
 		// Failures are observations, not snapshots. A later call may recover
 		// after an overlay or transient filesystem condition changes.
 		generation.entries.CompareAndDelete(key, read)
