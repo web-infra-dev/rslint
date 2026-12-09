@@ -99,6 +99,7 @@ func (s *Session) ReleaseBuildCache() {
 	s.initialProgramsSet = false
 	s.context.setWeakASTs(false)
 	s.context.retainOnlySourceFiles(nil)
+	s.context.clearParallelFSCache()
 }
 
 func (s *Session) retainCompilerPrograms(current []*compiler.Program) {

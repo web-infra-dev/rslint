@@ -2,16 +2,18 @@ package loader
 
 import (
 	"sync"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-// parallelProgramFS coalesces Realpath queries that concurrent TypeScript
-// Program builds issue for the same cold path. This view retains completed
-// Realpath results for its request lifetime; every other operation remains the
-// responsibility of the request's existing VFS/cache stack.
+// parallelProgramFS caches existence, directory listing, and stat metadata
+// across concurrent TypeScript Program builds and coalesces cold same-path
+// Realpath queries. ReadFile, SourceSnapshotFS, and ReadSourceBOM bypass the
+// metadata cache and delegate directly to the wrapped request VFS.
 //
 // Keys are deliberately left in the caller's path space. In particular, this
 // layer never cleans, case-folds, or resolves a path before caching it, so
@@ -19,6 +21,7 @@ import (
 // responsibility of the wrapped VFS.
 type parallelProgramFS struct {
 	vfs.FS
+	cached        *cachedvfs.FS
 	realpathCache sync.Map // exact path string -> string or *realpathFlight
 }
 
@@ -31,7 +34,10 @@ type realpathFlight struct {
 var _ vfs.FS = (*parallelProgramFS)(nil)
 
 func newParallelProgramFS(fs vfs.FS) *parallelProgramFS {
-	return &parallelProgramFS{FS: fs}
+	return &parallelProgramFS{
+		FS:     fs,
+		cached: cachedvfs.From(fs),
+	}
 }
 
 func (f *parallelProgramFS) SourceSnapshotFS() vfs.FS {
@@ -43,6 +49,51 @@ func (f *parallelProgramFS) SourceSnapshotFS() vfs.FS {
 // hand or every overlay identity below it becomes invisible.
 func (f *parallelProgramFS) ReadSourceBOM(path string) (bool, error) {
 	return utils.ReadSourceBOM(f.FS, path)
+}
+
+func (f *parallelProgramFS) FileExists(path tspath.RootedFilePath) bool {
+	return f.cached.FileExists(path)
+}
+
+func (f *parallelProgramFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	return f.cached.DirectoryExists(path)
+}
+
+func (f *parallelProgramFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	return f.cached.GetAccessibleEntries(path)
+}
+
+func (f *parallelProgramFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	return f.cached.Stat(path)
+}
+
+func (f *parallelProgramFS) clearCache() {
+	f.cached.ClearCache()
+	f.realpathCache.Clear()
+}
+
+func (f *parallelProgramFS) WriteFile(path tspath.RootedFilePath, data string) error {
+	f.clearCache()
+	defer f.clearCache()
+	return f.FS.WriteFile(path, data)
+}
+
+func (f *parallelProgramFS) AppendFile(path tspath.RootedFilePath, data string) error {
+	f.clearCache()
+	defer f.clearCache()
+	return f.FS.AppendFile(path, data)
+}
+
+func (f *parallelProgramFS) Remove(path tspath.RootedPath) error {
+	f.clearCache()
+	defer f.clearCache()
+	return f.FS.Remove(path)
+}
+
+func (f *parallelProgramFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
+	f.clearCache()
+	defer f.clearCache()
+	return f.FS.Chtimes(path, aTime, mTime)
 }
 
 func (f *parallelProgramFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
@@ -107,7 +158,8 @@ func (f *parallelProgramFS) queryAndPublishRealpath(path tspath.RootedPath, flig
 	flight.completed = true
 	// Replace the transient flight with the plain value so warm reads have
 	// the same one-lookup shape and retained allocation profile as cachedvfs.
-	f.realpathCache.Store(path, value)
+	// CompareAndSwap prevents an in-flight query from repopulating a cleared cache.
+	f.realpathCache.CompareAndSwap(path, flight, value)
 	completed = true
 	flight.ready.Done()
 	return value

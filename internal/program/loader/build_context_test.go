@@ -1,10 +1,13 @@
 package loader
 
+// cspell:ignore synctest
+
 import (
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
@@ -301,7 +304,7 @@ func (f *programReadCountingFS) readCount(path string) int {
 	return f.reads[path]
 }
 
-func writeProgramBuildFixture(t *testing.T, root string, files map[string]string) {
+func writeProgramBuildFixture(t testing.TB, root string, files map[string]string) {
 	t.Helper()
 	for name, content := range files {
 		path := filepath.Join(root, name)
@@ -606,6 +609,222 @@ func TestBuildContextPreservesBOMSourceThroughVFSWrappers(t *testing.T) {
 			t.Errorf("%s returned (%t, %v) for unmarked overlay content", name, has, err)
 		}
 	}
+	if parallel.SourceSnapshotFS() != metadata {
+		t.Fatal("parallelProgramFS.SourceSnapshotFS did not unwrap to the metadata VFS")
+	}
+	cache := utils.NewParseCache()
+	hostA := utils.WithParseCache(compiler.NewCompilerHost(metadata, bundled.LibPath(), nil, nil, nil), cache)
+	hostB := utils.WithParseCache(compiler.NewCompilerHost(parallel, bundled.LibPath(), nil, nil, nil), cache)
+	if hostA == nil || hostB == nil {
+		t.Fatal("expected caching compiler hosts")
+	}
+	text, ok := cache.ReadSourceText(parallel, fileName)
+	if !ok || text != "let a = 1;\n" {
+		t.Fatalf("ParseCache.ReadSourceText through parallelProgramFS = (%q, %v)", text, ok)
+	}
+}
+
+func TestProgramMetadataFSWarmHitZeroAllocsAndPanicRetry(t *testing.T) {
+	const (
+		pkgPath      = tspath.RootedFilePath("/repo/package.json")
+		emptyPkgPath = tspath.RootedFilePath("/repo/empty/package.json")
+		configPath   = tspath.RootedFilePath("/repo/tsconfig.base.json")
+	)
+	base := newProgramMetadataTestFS(map[string]string{
+		pkgPath.AsString():      `{"name":"pkg"}`,
+		emptyPkgPath.AsString(): "",
+		configPath.AsString():   `{"compilerOptions":{"strict":true}}`,
+	})
+	fsys := newProgramMetadataFS(base)
+	fsys.registerTSConfig(configPath.AsString())
+
+	for _, p := range []tspath.RootedFilePath{pkgPath, emptyPkgPath, configPath} {
+		if _, ok := fsys.ReadFile(p); !ok {
+			t.Fatalf("cold ReadFile(%q) failed", p)
+		}
+	}
+	generation := fsys.currentGeneration()
+	for _, p := range []tspath.RootedFilePath{pkgPath, emptyPkgPath, configPath} {
+		entry, ok := generation.entries.Load(p.AsString())
+		if !ok {
+			t.Fatalf("missing cached entry for %q", p)
+		}
+		if _, isString := entry.(string); !isString {
+			t.Fatalf("completed metadata entry for %q has type %T, want string", p, entry)
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if content, ok := fsys.ReadFile(pkgPath); !ok || content != `{"name":"pkg"}` {
+			t.Fatalf("warm ReadFile(%q) = (%q, %v)", pkgPath, content, ok)
+		}
+		if content, ok := fsys.ReadFile(emptyPkgPath); !ok || content != "" {
+			t.Fatalf("warm ReadFile(%q) = (%q, %v)", emptyPkgPath, content, ok)
+		}
+		if content, ok := fsys.ReadFile(configPath); !ok || content == "" {
+			t.Fatalf("warm ReadFile(%q) = (%q, %v)", configPath, content, ok)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm programMetadataFS.ReadFile allocated %.0f times, want 0", allocs)
+	}
+
+	// Verify a concurrent waiter retries cleanly when an in-flight owner panics.
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			mu       sync.Mutex
+			attempts int
+			entered  = make(chan struct{})
+			panicNow = make(chan struct{})
+		)
+		flaky := &parallelProgramTestFS{
+			FS: bundled.WrapFS(osvfs.FS()),
+			readFile: func(tspath.RootedFilePath) (string, bool) {
+				mu.Lock()
+				attempts++
+				n := attempts
+				mu.Unlock()
+				if n == 1 {
+					close(entered)
+					<-panicNow
+					panic("injected read panic")
+				}
+				return `{"recovered":true}`, true
+			},
+		}
+		retryFS := newProgramMetadataFS(flaky)
+		ownerDone := make(chan any, 1)
+		go func() {
+			defer func() { ownerDone <- recover() }()
+			_, _ = retryFS.ReadFile(pkgPath)
+		}()
+		<-entered
+
+		waiterRes := make(chan string, 1)
+		go func() {
+			content, ok := retryFS.ReadFile(pkgPath)
+			if ok {
+				waiterRes <- content
+			} else {
+				waiterRes <- ""
+			}
+		}()
+		synctest.Wait()
+		close(panicNow)
+		if got := <-ownerDone; got != "injected read panic" {
+			t.Fatalf("owner panic = %v", got)
+		}
+		if got := <-waiterRes; got != `{"recovered":true}` {
+			t.Fatalf("waiter retry result = %q, want recovered JSON", got)
+		}
+	})
+}
+
+func TestSessionReleaseAndInvalidateClearParallelFSCaches(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	fileA := tspath.ResolvePath(dir, "a.ts")
+	fileB := tspath.ResolvePath(dir, "b.ts")
+	probe := tspath.ResolvePath(dir, "probe.ts")
+	writeProgramBuildFixture(t, dir, map[string]string{
+		"a.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"b.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+		"a.ts":   "export const a = 1;\n",
+		"b.ts":   "export const b = 2;\n",
+	})
+
+	var (
+		fileExistsCalls int
+		realpathCalls   int
+		mu              sync.Mutex
+	)
+	counting := &parallelProgramTestFS{
+		FS: bundled.WrapFS(osvfs.FS()),
+		fileExists: func(p tspath.RootedFilePath) bool {
+			if p.AsString() == probe {
+				mu.Lock()
+				fileExistsCalls++
+				mu.Unlock()
+			}
+			return osvfs.FS().FileExists(p)
+		},
+		realpath: func(p tspath.RootedPath) tspath.RootedPath {
+			if p.AsString() == probe {
+				mu.Lock()
+				realpathCalls++
+				mu.Unlock()
+			}
+			return osvfs.FS().Realpath(p)
+		},
+	}
+
+	session := NewSession(counting)
+	session.context.enableConcurrentProgramQueries()
+	hostFSBefore := session.context.compilerFS()
+	rootedProbeFile := tspath.RootedFilePathFromAbsolute(probe)
+	rootedProbePath := tspath.RootedPathFromAbsolute(probe)
+
+	if hostFSBefore.FileExists(rootedProbeFile) {
+		t.Fatal("probe unexpectedly existed before creation")
+	}
+	if hostFSBefore.FileExists(rootedProbeFile) {
+		t.Fatal("cached probe unexpectedly existed")
+	}
+	_ = hostFSBefore.Realpath(rootedProbePath)
+	_ = hostFSBefore.Realpath(rootedProbePath)
+
+	mu.Lock()
+	if fileExistsCalls != 1 || realpathCalls != 1 {
+		mu.Unlock()
+		t.Fatalf("warm parallelFS did not coalesce/cache probe: fileExists=%d realpath=%d", fileExistsCalls, realpathCalls)
+	}
+	mu.Unlock()
+
+	if err := os.WriteFile(probe, []byte("export const probe = 1;\n"), 0o644); err != nil {
+		t.Fatalf("create probe: %v", err)
+	}
+	// Still cached as absent before ReleaseBuildCache / InvalidateSourceSnapshots.
+	if hostFSBefore.FileExists(rootedProbeFile) {
+		t.Fatal("parallelFS bypassed cached existence before cache release")
+	}
+
+	// Snapshot a.ts before disk edit so we can verify ReleaseBuildCache preserves source snapshots.
+	if text, ok := session.ReadSnapshotFile(fileA); !ok || text != "export const a = 1;\n" {
+		t.Fatalf("ReadSnapshotFile(a.ts) = (%q, %v)", text, ok)
+	}
+	if err := os.WriteFile(fileA, []byte("export const a = 99;\n"), 0o644); err != nil {
+		t.Fatalf("update a.ts: %v", err)
+	}
+
+	session.ReleaseBuildCache()
+	hostFSAfterRelease := session.context.compilerFS()
+	if hostFSAfterRelease != hostFSBefore {
+		t.Fatal("ReleaseBuildCache changed compilerFS pointer identity")
+	}
+	if !hostFSAfterRelease.FileExists(rootedProbeFile) {
+		t.Fatal("ReleaseBuildCache did not clear parallelFS cachedvfs existence cache")
+	}
+	if got := hostFSAfterRelease.Realpath(rootedProbePath); got == "" {
+		t.Fatal("ReleaseBuildCache did not clear parallelFS realpathCache")
+	}
+	if text, ok := session.ReadSnapshotFile(fileA); !ok || text != "export const a = 1;\n" {
+		t.Fatalf("ReleaseBuildCache invalidated frozen source snapshot: (%q, %v)", text, ok)
+	}
+
+	// Remove probe on disk; cached true remains until InvalidateSourceSnapshots clears parallelFS again.
+	if err := os.Remove(probe); err != nil {
+		t.Fatalf("remove probe: %v", err)
+	}
+	if !hostFSAfterRelease.FileExists(rootedProbeFile) {
+		t.Fatal("parallelFS did not re-enable caching after ReleaseBuildCache")
+	}
+
+	session.InvalidateSourceSnapshots()
+	if hostFSAfterRelease.FileExists(rootedProbeFile) {
+		t.Fatal("InvalidateSourceSnapshots did not clear parallelFS cachedvfs existence cache")
+	}
+	if text, ok := session.ReadSnapshotFile(fileA); !ok || text != "export const a = 99;\n" {
+		t.Fatalf("InvalidateSourceSnapshots did not refresh source snapshot: (%q, %v)", text, ok)
+	}
+	_ = fileB
 }
 
 func TestSessionRejectsNilFilesystemBeforeLoading(t *testing.T) {
@@ -643,4 +862,55 @@ func TestSessionRecordsEmptyInitialCompilerGeneration(t *testing.T) {
 	if !session.initialProgramsSet {
 		t.Fatal("empty initial compiler generation was not recorded")
 	}
+}
+
+func BenchmarkProgramMetadataFSReadFileHit(b *testing.B) {
+	const (
+		pkgPath    = tspath.RootedFilePath("/repo/packages/app/package.json")
+		configPath = tspath.RootedFilePath("/repo/tsconfig.base.json")
+	)
+	base := newProgramMetadataTestFS(map[string]string{
+		pkgPath.AsString():    `{"name":"@repo/app","type":"module"}`,
+		configPath.AsString(): `{"compilerOptions":{"strict":true,"module":"ESNext"}}`,
+	})
+	fsys := newProgramMetadataFS(base)
+	fsys.registerTSConfig(configPath.AsString())
+	if _, ok := fsys.ReadFile(pkgPath); !ok {
+		b.Fatal("failed to warm package.json")
+	}
+	if _, ok := fsys.ReadFile(configPath); !ok {
+		b.Fatal("failed to warm registered tsconfig")
+	}
+
+	b.Run("package.json", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			content, ok := fsys.ReadFile(pkgPath)
+			if !ok || content == "" {
+				b.Fatal("unexpected metadata miss")
+			}
+		}
+	})
+	b.Run("registered-tsconfig", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			content, ok := fsys.ReadFile(configPath)
+			if !ok || content == "" {
+				b.Fatal("unexpected metadata miss")
+			}
+		}
+	})
+	b.Run("parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if content, ok := fsys.ReadFile(pkgPath); !ok || content == "" {
+					b.Fatal("unexpected parallel package.json miss")
+				}
+				if content, ok := fsys.ReadFile(configPath); !ok || content == "" {
+					b.Fatal("unexpected parallel tsconfig miss")
+				}
+			}
+		})
+	})
 }
