@@ -1936,20 +1936,67 @@ func lintSyntaxOnlyTSXWithSettings(t *testing.T, code string, settings map[strin
 }
 
 func TestNoUnusedVarsSyntaxOnlyReactSettings(t *testing.T) {
-	// Without a tsconfig (`Configured == false`), `settings.react.runtime: "automatic"`
-	// flags unused `React` and withholds `--fix` on the sole import (downgrading to a
-	// suggestion) to avoid breaking an unseen `react-jsx` + `moduleDetection: "legacy"` tsconfig.
-	code := "import React from 'react';\nconsole.log(<div />);\n"
-	diags := lintSyntaxOnlyTSXWithSettings(t, code, map[string]any{
-		"react": map[string]any{"runtime": "automatic"},
-	})
-	if len(diags) != 1 {
-		t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diags), diags)
+	// Without a tsconfig (`Configured == false`), an unseen tsconfig may still
+	// compile the JSX file with `jsx: "react-jsx"` and `moduleDetection:
+	// "legacy"`. Both `settings.react.runtime: "automatic"` and a lint-only
+	// `settings.react.pragma` must therefore withhold `--fix` on the final
+	// external-module marker while still offering a suggestion.
+	for _, tc := range []struct {
+		name     string
+		code     string
+		settings map[string]any
+	}{
+		{
+			name:     "settings.react.runtime automatic",
+			code:     "import React from 'react';\nconsole.log(<div />);\n",
+			settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+		},
+		{
+			name:     "settings.react.pragma h with sole unused import",
+			code:     "import { unused } from './dep.js';\nconsole.log(<box />);\n",
+			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := lintSyntaxOnlyTSXWithSettings(t, tc.code, tc.settings)
+			if len(diags) != 1 {
+				t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diags), diags)
+			}
+			if len(diags[0].Fixes()) != 0 {
+				t.Fatalf("expected autofix to be withheld on unconfigured sole module marker, got %+v", diags[0].Fixes())
+			}
+			if diags[0].Suggestions == nil || len(*diags[0].Suggestions) != 1 {
+				t.Fatalf("expected 1 suggestion, got %+v", diags[0].Suggestions)
+			}
+		})
 	}
-	if len(diags[0].Fixes()) != 0 {
-		t.Fatalf("expected autofix to be withheld on unconfigured automatic sole import, got %+v", diags[0].Fixes())
-	}
-	if diags[0].Suggestions == nil || len(*diags[0].Suggestions) != 1 {
-		t.Fatalf("expected 1 suggestion, got %+v", diags[0].Suggestions)
+
+	// When another external-module indicator remains (such as `export`) or the
+	// file forces `@jsxRuntime classic`, `--fix` still removes the unused import.
+	for _, tc := range []struct {
+		name     string
+		code     string
+		settings map[string]any
+	}{
+		{
+			name:     "export keeps file a module under settings.react.pragma",
+			code:     "import { unused } from './dep.js';\nexport const view = <box />;\n",
+			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+		},
+		{
+			name:     "@jsxRuntime classic overrides unseen react-jsx tsconfig",
+			code:     "/** @jsxRuntime classic */\n/** @jsx h */\nimport { unused } from './dep.js';\nconsole.log(<box />);\n",
+			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := lintSyntaxOnlyTSXWithSettings(t, tc.code, tc.settings)
+			if len(diags) != 1 {
+				t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diags), diags)
+			}
+			if len(diags[0].Fixes()) == 0 {
+				t.Fatalf("expected autofix to be applied, got none: %+v", diags[0])
+			}
+		})
 	}
 }

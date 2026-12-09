@@ -525,4 +525,40 @@ func TestDeadWritesJSXOpeningFragmentAndMixedReads(t *testing.T) {
 			t.Fatalf("DeadWrites = %v, want [initID]", dead)
 		}
 	})
+
+	t.Run("JSX inside try forks to catch keeping fragment read live", func(t *testing.T) {
+		const source = `function f(fallbackTag) {
+  const Frag = fallbackTag;
+  try {
+    return <div />;
+  } catch {
+    return <></>;
+  }
+}`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/try-jsx.tsx", PathKey: "/try-jsx.tsx"}, source, core.ScriptKindTSX)
+		binder.BindSourceFile(sf)
+
+		var fnRoot, openingFrag, initID *ast.Node
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindJsxOpeningFragment:
+				openingFrag = n
+			case ast.KindIdentifier:
+				if n.Text() == "Frag" && n.Parent.Kind == ast.KindVariableDeclaration {
+					initID = n
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		if fnRoot == nil || openingFrag == nil || initID == nil {
+			t.Fatalf("missing nodes: fn=%v frag=%v init=%v", fnRoot != nil, openingFrag != nil, initID != nil)
+		}
+		if dead := DeadWrites(fnRoot, map[*ast.Node]int{openingFrag: 0}, []VariableWrite{{Node: initID, Variable: 0}}, 1); len(dead) != 0 {
+			t.Fatalf("DeadWrites = %v, want empty (catch must be reachable after JSX)", dead)
+		}
+	})
 }

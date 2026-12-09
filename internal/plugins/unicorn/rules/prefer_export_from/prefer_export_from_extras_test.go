@@ -33,7 +33,14 @@ func TestPreferExportFromExtras(t *testing.T) {
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig):          `{"compilerOptions":{"jsx":"react-jsxdev","target":"esnext","module":"esnext","noLib":true}}`,
 		tspath.ResolvePath(root.Dir, preserveImportSourceConfig): `{"compilerOptions":{"jsx":"preserve","jsxImportSource":"preact","target":"esnext","module":"esnext","noLib":true}}`,
 		tspath.ResolvePath(root.Dir, reactJSXStaleFactoryConfig): `{"compilerOptions":{"jsx":"react-jsx","jsxFactory":"h","jsxFragmentFactory":"Fragment","target":"esnext","module":"esnext","noLib":true}}`,
-		tspath.ResolvePath(root.Dir, reactClassicConfig):         `{"compilerOptions":{"jsx":"react","target":"esnext","module":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, reactClassicConfig): `{"compilerOptions":{"jsx":"react","target":"esnext","module":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, "jsx-factory.ts"): `export function createElement(_tag: unknown, _props: unknown) { return null; }
+export namespace JSX {
+  export interface IntrinsicElements {
+    box: {};
+  }
+}
+`,
 	})
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &prefer_export_from.PreferExportFromRule,
 		[]rule_tester.ValidTestCase{
@@ -113,11 +120,20 @@ export const a = value, b = value;`},
 				Options:  map[string]any{"checkUsedVariables": false},
 			},
 			{
-				// settings.react.runtime: "classic" + pragma overrides automatic react-jsx.
-				Code:     "import {h} from 'preact';\nexport const view = <div />;\nexport {h};",
+				// Explicit tsconfig `jsx: "react"` wins over `settings.react.runtime: "automatic"`,
+				// keeping the local `React` binding so tsc does not fail with TS2874.
+				Code:     "import * as React from './jsx-factory.js';\nexport const view = <box />;\nexport {React};",
 				Tsx:      true,
-				TSConfig: reactJSXConfig,
-				Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+				TSConfig: reactClassicConfig,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
+				// Under bare `jsx: "preserve"` + `settings.react.runtime: "automatic"`, an import
+				// supplying `React.JSX` stays local so removing it cannot trigger TS7026.
+				Code:     "import * as React from './jsx-factory.js';\nexport const view = <box />;\nexport {React};",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 				Options:  map[string]any{"checkUsedVariables": false},
 			},
 		},
@@ -143,14 +159,24 @@ export const a = value, b = value;`},
 				Errors:  []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
 			},
 			{
-				// settings.react.runtime: "automatic" overrides classic tsconfig, allowing direct re-export.
+				// settings.react.runtime: "automatic" applies under bare preserve mode when
+				// the import does not supply a `JSX` type namespace.
 				Code:     "import React from 'react';\nconst element = <div />;\nexport {React};",
 				Tsx:      true,
-				TSConfig: reactClassicConfig,
 				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 				Options:  map[string]any{"checkUsedVariables": false},
 				Output:   []string{"\nconst element = <div />;\n\nexport {default as React} from 'react';"},
 				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				// Explicit tsconfig `jsx: "react-jsx"` wins over `settings.react.runtime: "classic"`.
+				Code:     "import {h} from 'preact';\nexport const view = <div />;\nexport {h};",
+				Tsx:      true,
+				TSConfig: reactJSXConfig,
+				Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+				Output:   []string{"\nexport const view = <div />;\n\nexport {h} from 'preact';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
 			},
 			{
 				// Automatic JSX (`react-jsx`) in TSX does not consume React, so the import is removed.

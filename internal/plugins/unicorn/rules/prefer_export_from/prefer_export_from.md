@@ -52,13 +52,16 @@ re-exported and unused bindings, the rule offers a suggestion for the re-exports
   `./consumer.js`. Re-exports with different `with` attributes stay separate.
 - Re-exporting `ns` from `import main, * as ns from 'lib'` keeps the default
   import valid. Imports used as classic JSX factories (configured via leading
-  file pragmas, `settings.react`, or `tsconfig.json`) also stay in place,
+  file pragmas, explicit `tsconfig.json` options, or `settings.react` in bare
+  `preserve`, `react-native`, or unconfigured files) also stay in place,
   including custom factories and imports used after a local binding shadows the
   factory elsewhere in the file. Under automatic JSX runtimes (`react-jsx`,
   `react-jsxdev`, `jsxImportSource`, `@jsxRuntime automatic`,
-  `@jsxImportSource`, or `settings.react.runtime: "automatic"`, unless
-  overridden by a higher-precedence classic directive), JSX does not consume
-  local factory bindings.
+  `@jsxImportSource`, or `settings.react.runtime: "automatic"` in bare
+  `preserve` / unconfigured files, unless overridden by a higher-precedence
+  classic directive), JSX does not consume local factory bindings, while local
+  imports that still supply TypeScript's `JSX` type namespace (such as
+  `React.JSX` under bare `jsx: "preserve"`) remain in place.
 - With `verbatimModuleSyntax` enabled in the linted project, `import {type T}`
   stays in place when it is the only binding in the declaration. The import
   can still load the dependency at runtime.

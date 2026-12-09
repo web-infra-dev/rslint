@@ -838,12 +838,16 @@ func automaticJSXModuleImports(ctx rule.RuleContext) ([]*ast.Node, bool) {
 	// resolves implicit `jsx-runtime` types for external modules (`TS2875` /
 	// `TS7026`) in addition to omitting `_jsx` runtime imports on emit.
 	// Inspect the TypeScript compiler runtime so configured projects track
-	// `tsc` rather than lint-only `settings.react` overrides; when no tsconfig
-	// is loaded (`!compiler.Configured`), also guard `settings.react.runtime:
-	// "automatic"` against an unseen automatic+legacy tsconfig.
+	// `tsc` rather than lint-only `settings.react` overrides. When no tsconfig
+	// is loaded (`!compiler.Configured`), an unseen tsconfig may still compile
+	// the JSX file with `jsx: "react-jsx"` and `moduleDetection: "legacy"`
+	// unless the file itself forces `@jsxRuntime classic`, so withhold `--fix`
+	// removal of the final external-module marker while keeping suggestions.
 	compiler := scopeanalysis.CompilerJSXRuntimeFor(ctx)
-	if !compiler.Automatic && (compiler.Configured || !scopeanalysis.JSXRuntimeFor(ctx).Automatic) {
-		return nil, false
+	if !compiler.Automatic {
+		if compiler.Configured || ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(file, "jsxruntime"), "factory") == "classic" {
+			return nil, false
+		}
 	}
 	emi := file.ParseOptions().ExternalModuleIndicatorOptions
 	if emi.Force || emi.JSX {

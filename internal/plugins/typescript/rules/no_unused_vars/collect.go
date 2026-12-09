@@ -642,11 +642,72 @@ func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected 
 	}
 
 	jsx := scopeanalysis.JSXRuntimeFor(ctx)
-	if jsx.Automatic {
+	if !jsx.Automatic {
+		collected.jsxFactoryUnknown = jsx.RequiresUnknownName(ctx.SourceFile)
+		markClassicJSXFactoryUses(ctx.SourceFile, manager, collected, jsx.Factory, jsx.Fragment, jsx.PreserveConstEnums, hasNonGlobalScope)
+	}
+	if typeNS := scopeanalysis.JSXTypeNamespaceFor(ctx, jsx); typeNS != "" {
+		markJSXTypeNamespaceUses(ctx, collected, typeNS)
+	}
+}
+
+// markJSXTypeNamespaceUses preserves local bindings that supply TypeScript's
+// `JSX` type namespace (for example `React.JSX` under `jsx: "preserve"` when
+// `settings.react` selects automatic runtime or a custom pragma), so removing
+// them cannot cause `TS7026`.
+func markJSXTypeNamespaceUses(ctx rule.RuleContext, collected *collectedVariables, typeNS string) {
+	var idToVar map[*ast.Node]*logicalVariable
+	remaining := 0
+	for i := range collected.allVars {
+		lv := &collected.allVars[i]
+		if lv.name != typeNS || lv.eslintUsed || isVariableUsed(lv) {
+			continue
+		}
+		if idToVar == nil {
+			idToVar = make(map[*ast.Node]*logicalVariable)
+		}
+		remaining++
+		for _, def := range lv.defs {
+			if def.ID != nil {
+				idToVar[def.ID] = lv
+			}
+		}
+	}
+	if remaining == 0 || ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return
 	}
-	collected.jsxFactoryUnknown = jsx.RequiresUnknownName(ctx.SourceFile)
-	markClassicJSXFactoryUses(ctx.SourceFile, manager, collected, jsx.Factory, jsx.Fragment, jsx.PreserveConstEnums, hasNonGlobalScope)
+
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if remaining == 0 {
+			return true
+		}
+		if utils.IsJSDocCommentSyntax(node) {
+			return false
+		}
+		switch node.Kind {
+		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
+			if sym := scopeanalysis.ResolveJSXTypeNamespaceBinding(ctx.TypeChecker, node, typeNS); sym != nil {
+				for _, decl := range sym.Declarations() {
+					if name := decl.Name(); name != nil {
+						if lv := idToVar[name]; lv != nil && !lv.eslintUsed {
+							lv.eslintUsed = true
+							remaining--
+							break
+						}
+					}
+				}
+			}
+		}
+		if remaining == 0 {
+			return true
+		}
+		if node.SubtreeFacts()&ast.SubtreeContainsJsx != 0 {
+			return node.ForEachChild(visit)
+		}
+		return false
+	}
+	ctx.SourceFile.AsNode().ForEachChild(visit)
 }
 
 // markClassicJSXFactoryUses handles classic, preserved, and syntax-only JSX

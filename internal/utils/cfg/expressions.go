@@ -54,6 +54,19 @@ func (b *Builder[E]) expr(node *ast.Node) {
 	case ast.KindClassExpression:
 		b.classLike(node)
 
+	case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement, ast.KindJsxOpeningFragment:
+		// A JSX expression invokes its implicit factory function (which can
+		// throw on lookup or call). BranchAnalysis callers model JSX
+		// exceptions separately so terminal attributes like `process.exit()`
+		// stop execution before the factory call.
+		if b.branches == nil {
+			b.firstThrowableFork()
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			b.visitUnknown(child)
+			return false
+		})
+
 	default:
 		if b.branches != nil && ast.IsTypeNode(node) && ast.IsPartOfTypeNode(node) {
 			return
