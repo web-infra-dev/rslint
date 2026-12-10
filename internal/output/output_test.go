@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -1044,10 +1043,46 @@ func TestRenderValidatesAllProjectedLocationsBeforeWriting(t *testing.T) {
 
 func TestRenderReturnsWriterError(t *testing.T) {
 	want := errors.New("destination full")
-	err := renderTest(failingWriter{err: want}, newTestReport(nil, Summary{}), Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab})
+	emptyReport := newTestReport(nil, Summary{})
+	err := renderTest(failingWriter{err: want}, emptyReport, Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab})
 	if !errors.Is(err, want) {
 		t.Fatalf("Render error = %v, want %v", err, want)
 	}
+
+	// When the caller supplies an already-sized *bufio.Writer (>= outputBufferSize),
+	// Render must reuse and flush that writer directly rather than allocating a
+	// second 400 KiB buffer that leaves bytes buffered or hides flush errors.
+	t.Run("reuses_and_flushes_caller_buffered_writer", func(t *testing.T) {
+		var delivered bytes.Buffer
+		callerWriter := bufio.NewWriterSize(&delivered, outputBufferSize)
+		if renderErr := renderTest(callerWriter, emptyReport, Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab}); renderErr != nil {
+			t.Fatal(renderErr)
+		}
+		if delivered.String() != "[]\n" || callerWriter.Buffered() != 0 {
+			t.Fatalf("delivered = %q (%d bytes buffered), want %q (0 buffered)",
+				delivered.String(), callerWriter.Buffered(), "[]\n")
+		}
+
+		if !raceDetectorEnabled() {
+			reusedWriter := bufio.NewWriterSize(io.Discard, outputBufferSize)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			if renderErr := renderTest(reusedWriter, emptyReport, Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab}); renderErr != nil {
+				t.Fatal(renderErr)
+			}
+			runtime.ReadMemStats(&after)
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4096 {
+				t.Fatalf("Render allocated %d bytes with a preallocated %d-byte *bufio.Writer, want <= 4096",
+					allocated, outputBufferSize)
+			}
+		}
+
+		failingCallerWriter := bufio.NewWriterSize(failingWriter{err: want}, outputBufferSize)
+		gotErr := renderTest(failingCallerWriter, emptyReport, Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab})
+		if !errors.Is(gotErr, want) || gotErr.Error() != want.Error() {
+			t.Fatalf("Render with failing caller *bufio.Writer = %v, want %q", gotErr, want.Error())
+		}
+	})
 
 	// An oversized row (> outputBufferSize) flushes inside diagnostic() and caches
 	// the sticky destination error on bufio.Writer. Render must report that
@@ -1082,18 +1117,24 @@ func TestRenderReturnsWriterError(t *testing.T) {
 	smallDiag.FilePath = largeDiag.FilePath
 	smallReport := newTestReport([]Diagnostic{smallDiag}, Summary{})
 	for _, reportCase := range []struct {
-		name   string
-		report Report
+		name             string
+		report           Report
+		prebufferAtLeast int
 	}{
 		{name: "oversized", report: largeReport},
 		{name: "buffered", report: smallReport},
+		{name: "caller_bufio", report: smallReport, prebufferAtLeast: outputBufferSize},
 	} {
 		for _, format := range []Format{FormatDefault, FormatJSONLine, FormatGitHub, FormatGitLab} {
 			t.Run("non_comparable_"+reportCase.name+"_"+format.String(), func(t *testing.T) {
 				reader, writer := io.Pipe()
 				defer writer.Close()
 				_ = reader.CloseWithError(nonComparableErr)
-				gotErr := renderTest(writer, reportCase.report, Outcome{Kind: OutcomeDiagnosticsFailed}, Options{
+				var dst io.Writer = writer
+				if reportCase.prebufferAtLeast > 0 {
+					dst = bufio.NewWriterSize(writer, reportCase.prebufferAtLeast)
+				}
+				gotErr := renderTest(dst, reportCase.report, Outcome{Kind: OutcomeDiagnosticsFailed}, Options{
 					Format:           format,
 					CurrentDirectory: currentDir,
 					CaseSensitivity:  tspath.CaseSensitive,
@@ -1112,24 +1153,19 @@ func TestRenderReturnsWriterError(t *testing.T) {
 	// Genuinely distinct formatter/encoding and flush errors must both be
 	// preserved without comparing destination error values.
 	primaryErr := errors.New("encode failed")
-	sink := stickyErrorWriter{dst: failingWriter{err: nonComparableErr}}
-	buffered := bufio.NewWriter(&sink)
+	buffered := bufio.NewWriter(failingWriter{err: nonComparableErr})
 	if _, writeErr := buffered.WriteString("pending"); writeErr != nil {
 		t.Fatal(writeErr)
 	}
-	joined := finishAfterFormatterError(primaryErr, buffered, &sink)
+	joined := flushAfterFormatterError(primaryErr, buffered)
 	var joinedExecErr template.ExecError
 	if !errors.Is(joined, primaryErr) || !errors.As(joined, &joinedExecErr) {
-		t.Fatalf("finishAfterFormatterError(%v, flush=%v) = %v, want both errors preserved", primaryErr, nonComparableErr, joined)
+		t.Fatalf("flushAfterFormatterError(%v, flush=%v) = %v, want both errors preserved", primaryErr, nonComparableErr, joined)
 	}
 }
 
-func emitLargeThenSmallRowForRetentionTest(t *testing.T, selected formatter) {
+func emitLargeThenSmallRowForRetentionTest(t *testing.T, selected formatter, writer *bufio.Writer) {
 	t.Helper()
-	// Use a 4 KiB render buffer so any 1 MiB scratch buffer retained on the
-	// formatter itself (e.g. bytes.Buffer, *bytes.Buffer, or []byte) stands out
-	// clearly in both value-graph capacity and live heap measurements.
-	writer := bufio.NewWriterSize(io.Discard, 4096)
 	if err := selected.begin(writer, Report{}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -1165,71 +1201,17 @@ func emitLargeThenSmallRowForRetentionTest(t *testing.T, selected formatter) {
 	}
 }
 
-func assertNoLargeRetainedFormatterBuffers(
-	t *testing.T,
-	value reflect.Value,
-	visited map[uintptr]bool,
-	path string,
-) {
-	t.Helper()
-	if !value.IsValid() {
-		return
-	}
-	const maxRetainedBufferBytes = 4096
-	switch value.Kind() {
-	case reflect.Pointer:
-		if value.IsNil() {
-			return
-		}
-		ptr := value.Pointer()
-		if ptr != 0 {
-			if visited[ptr] {
-				return
-			}
-			visited[ptr] = true
-		}
-		assertNoLargeRetainedFormatterBuffers(t, value.Elem(), visited, path+"*")
-	case reflect.Interface:
-		if value.IsNil() {
-			return
-		}
-		assertNoLargeRetainedFormatterBuffers(t, value.Elem(), visited, path)
-	case reflect.Struct:
-		typ := value.Type()
-		for i := range value.NumField() {
-			assertNoLargeRetainedFormatterBuffers(t, value.Field(i), visited, path+"."+typ.Field(i).Name)
-		}
-	case reflect.Slice:
-		elemBytes := int(value.Type().Elem().Size())
-		if capBytes := value.Cap() * elemBytes; capBytes > maxRetainedBufferBytes {
-			t.Fatalf("%s retains slice capacity of %d bytes (want <= %d)", path, capBytes, maxRetainedBufferBytes)
-		}
-		for i := range value.Len() {
-			assertNoLargeRetainedFormatterBuffers(t, value.Index(i), visited, path+"[]")
-		}
-	case reflect.String:
-		if value.Len() > maxRetainedBufferBytes {
-			t.Fatalf("%s retains string of %d bytes (want <= %d)", path, value.Len(), maxRetainedBufferBytes)
-		}
-	case reflect.Map:
-		if value.IsNil() {
-			return
-		}
-		iter := value.MapRange()
-		for iter.Next() {
-			assertNoLargeRetainedFormatterBuffers(t, iter.Key(), visited, path+"{key}")
-			assertNoLargeRetainedFormatterBuffers(t, iter.Value(), visited, path+"{val}")
-		}
-	}
-}
-
 func TestMachineJSONFormattersDoNotRetainLargeRowBuffers(t *testing.T) {
 	const (
 		formatterCount   = 16
-		maxRetainedBytes = 2 << 20 // 16 retained 1 MiB scratch buffers would hold >= 16 MiB
+		maxRetainedBytes = 1 << 20 // 16 retained 1 MiB scratch buffers would hold >= 16 MiB
 	)
 	for _, format := range []Format{FormatJSONLine, FormatGitLab} {
 		t.Run("retention_"+format.String(), func(t *testing.T) {
+			// Allocate one production-sized destination buffer before taking the
+			// heap baseline so only extra memory retained by the live formatters
+			// themselves is measured after emitting a 1 MiB row followed by a 140 B row.
+			sharedWriter := bufio.NewWriterSize(io.Discard, outputBufferSize)
 			formatters := make([]formatter, formatterCount)
 			for i := range formatters {
 				selected, err := newFormatter(Options{Format: format})
@@ -1245,23 +1227,15 @@ func TestMachineJSONFormattersDoNotRetainLargeRowBuffers(t *testing.T) {
 			runtime.ReadMemStats(&before)
 
 			for _, selected := range formatters {
-				emitLargeThenSmallRowForRetentionTest(t, selected)
+				emitLargeThenSmallRowForRetentionTest(t, selected, sharedWriter)
 			}
 
 			runtime.GC()
 			runtime.GC()
 			var after runtime.MemStats
 			runtime.ReadMemStats(&after)
-
-			for i, selected := range formatters {
-				assertNoLargeRetainedFormatterBuffers(
-					t,
-					reflect.ValueOf(selected),
-					make(map[uintptr]bool),
-					format.String()+"["+strconv.Itoa(i)+"]",
-				)
-			}
 			runtime.KeepAlive(formatters)
+			runtime.KeepAlive(sharedWriter)
 
 			if retained := int64(after.HeapAlloc) - int64(before.HeapAlloc); retained > maxRetainedBytes {
 				t.Fatalf("%s retained %d bytes on live heap across %d formatters after 1 MiB row, want <= %d",

@@ -24,25 +24,9 @@ type formatter interface {
 	finish(w *bufio.Writer, report Report) error
 }
 
-type stickyErrorWriter struct {
-	dst io.Writer
-	err error
-}
-
-func (w *stickyErrorWriter) Write(p []byte) (int, error) {
-	if w.err != nil {
-		return 0, w.err
-	}
-	n, err := w.dst.Write(p)
-	if err != nil {
-		w.err = err
-	}
-	return n, err
-}
-
 // bufferedSinkWriter adapts a *bufio.Writer for streaming encoders while
-// keeping destination write-error ownership in Render's stickyErrorWriter and
-// bufio.Writer.Flush, matching the other formatters.
+// keeping destination write-error ownership in Render's *bufio.Writer,
+// matching the other formatters.
 type bufferedSinkWriter struct {
 	dst *bufio.Writer
 }
@@ -76,13 +60,12 @@ func Render(dst io.Writer, report Report, options Options) error {
 		hasVisible = true
 	}
 
-	sink := stickyErrorWriter{dst: dst}
-	w := bufio.NewWriterSize(&sink, outputBufferSize)
+	w := bufio.NewWriterSize(dst, outputBufferSize)
 	if err := selected.begin(w, report, hasVisible); err != nil {
-		return finishAfterFormatterError(err, w, &sink)
+		return flushAfterFormatterError(err, w)
 	}
-	if sink.err != nil {
-		return sink.err
+	if _, err := w.Write(nil); err != nil {
+		return err
 	}
 
 	var lastPath, relativePath string
@@ -97,10 +80,10 @@ func Render(dst io.Writer, report Report, options Options) error {
 		}
 
 		if err := selected.diagnostic(w, diagnostic, relativePath); err != nil {
-			return finishAfterFormatterError(err, w, &sink)
+			return flushAfterFormatterError(err, w)
 		}
-		if sink.err != nil {
-			return sink.err
+		if _, err := w.Write(nil); err != nil {
+			return err
 		}
 		if w.Available() < 4096 {
 			if err := w.Flush(); err != nil {
@@ -110,22 +93,16 @@ func Render(dst io.Writer, report Report, options Options) error {
 	}
 
 	if err := selected.finish(w, report); err != nil {
-		return finishAfterFormatterError(err, w, &sink)
+		return flushAfterFormatterError(err, w)
 	}
-	if err := w.Flush(); err != nil {
-		return err
-	}
-	return sink.err
+	return w.Flush()
 }
 
-func finishAfterFormatterError(err error, w *bufio.Writer, sink *stickyErrorWriter) error {
-	if sink.err != nil {
-		return sink.err
+func flushAfterFormatterError(err error, w *bufio.Writer) error {
+	if _, writeErr := w.Write(nil); writeErr != nil {
+		return writeErr
 	}
-	if flushErr := w.Flush(); flushErr != nil {
-		return errors.Join(err, flushErr)
-	}
-	return err
+	return errors.Join(err, w.Flush())
 }
 
 func isVisible(diagnostic *Diagnostic, quiet bool) bool {
