@@ -95,14 +95,13 @@ With `"inline-type-imports"`, rslint also emits a valid inline fix when an
 earlier default-only or default-plus-namespace value import from the same module
 causes the pinned upstream implementation to suppress its fix.
 
-For JSX files, rslint derives implicit factory and fragment references directly
-from leading file pragmas (`@jsxRuntime`, `@jsxImportSource`, `@jsx`,
-`@jsxFrag`), explicit `tsconfig.json` options (`jsx`, `jsxFactory`,
-`jsxFragmentFactory`, `jsxImportSource`, `reactNamespace`), and (in bare
-`preserve`, `react-native`, or unconfigured files) `settings.react` (`runtime`,
-`pragma`, `fragment`), in that order. Under automatic JSX runtimes, JSX does not
-treat `React` (or stale classic factory bindings) as a runtime value use, so
-type-only `React` imports are flagged and rewritten to `import type`.
+For JSX files, rslint reads JSX settings from file comments (`@jsxRuntime`,
+`@jsxImportSource`, `@jsx`, `@jsxFrag`), `tsconfig.json`, and (when
+`tsconfig.json` is absent or leaves JSX to a bundler) `settings.react`. Under
+automatic JSX runtimes, JSX does not treat `React` or classic factories as
+runtime values, so type-only `React` imports are flagged as `import type`
+(without autofixing in JSX files linted without a `tsconfig.json`, where the
+project build may still emit classic JSX).
 
 ## Original Documentation
 
