@@ -3383,3 +3383,265 @@ func TestCLIFixTypeCheckLateDiscoveredSymlinkedPackageManifestDoesNotLeakAcrossR
 		})
 	}
 }
+
+func TestCLIFixTypeCheckSymlinkedPackageExtendsManifestInvalidatesPlan(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		env  string
+	}{
+		{name: "default"},
+		{name: "disable_parse_cache", env: "RSLINT_DISABLE_PARSE_CACHE"},
+		{name: "disable_metadata_cache", env: "RSLINT_DISABLE_PROGRAM_METADATA_CACHE"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.env != "" {
+				t.Setenv(mode.env, "1")
+			}
+			realDir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := tspath.NormalizePath(realDir)
+			policyDir := filepath.Join(root, "node_modules", "policy")
+			if err := os.MkdirAll(policyDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			manifestDataPath := tspath.ResolvePath(root, "policy-data.json")
+			manifestEditLinkPath := tspath.ResolvePath(root, "policy-edit.js")
+			policyPkgLinkPath := tspath.ResolvePath(root, "node_modules/policy/package.json")
+			looseConfigPath := tspath.ResolvePath(root, "node_modules/policy/loose.json")
+			tightConfigPath := tspath.ResolvePath(root, "node_modules/policy/tight.json")
+			appPath := tspath.ResolvePath(root, "app.ts")
+			tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+			manifestTSConfigPath := tspath.ResolvePath(root, "tsconfig.manifest.json")
+
+			initialManifest := "{\"name\":\"policy\",\"tsconfig\":\"./loose.json\"}\n"
+			fixedManifest := "{\"name\":\"policy\",\"tsconfig\":\"./tight.json\"}\n"
+
+			for path, content := range map[string]string{
+				manifestDataPath:     initialManifest,
+				looseConfigPath:      `{"compilerOptions":{"strictNullChecks":false}}`,
+				tightConfigPath:      `{"compilerOptions":{"strictNullChecks":true}}`,
+				appPath:              "export const result: string = null;\n",
+				tsconfigPath:         `{"extends":"policy","files":["app.ts"]}`,
+				manifestTSConfigPath: `{"compilerOptions":{"resolveJsonModule":true},"files":["policy-data.json"]}`,
+			} {
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(manifestDataPath, policyPkgLinkPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			if err := os.Symlink(manifestDataPath, manifestEditLinkPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+
+			catalog := func() *discovery.ConfigCatalog {
+				return &discovery.ConfigCatalog{
+					Configs: map[string]rslintconfig.RslintConfig{
+						root: {
+							{
+								Files: []string{"**/*.ts"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+									},
+								},
+							},
+							{
+								Files: []string{"policy-edit.js"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.manifest.json"},
+									},
+								},
+								Plugins: []string{"policy-fixer"},
+								Rules:   rslintconfig.Rules{"policy-fixer/tighten": "error"},
+							},
+						},
+					},
+					EslintPlugins: []rslintconfig.EslintPluginEntry{{
+						Prefix:    "policy-fixer",
+						RuleNames: []string{"tighten"},
+					}},
+					Explicit: true,
+				}
+			}
+
+			dispatcher := linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+				results := make([]linter.EslintPluginFileResult, len(req.Files))
+				for i, f := range req.Files {
+					results[i].FilePath = f.Path
+					norm := tspath.NormalizePath(f.Path)
+					text := estree.SourceText(t, f.Frame)
+					if (norm == manifestEditLinkPath || norm == manifestDataPath) && text == initialManifest {
+						results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+							RuleName: "policy-fixer/tighten",
+							Message:  "switch to tight.json",
+							StartPos: 0,
+							EndPos:   len(text),
+							Fixes: []linter.EslintPluginFix{{
+								Range: [2]int{0, len(text)},
+								Text:  fixedManifest,
+							}},
+						}}
+					}
+				}
+				return &linter.EslintPluginLintResult{Results: results}, nil
+			})
+
+			fixCode, fixStdout, fixStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           true,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			fixOut := fixStdout + fixStderr
+			if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
+				t.Fatalf("rslint --fix --type-check (%s) missed TS2322: code=%d out=%q", mode.name, fixCode, fixOut)
+			}
+
+			freshCode, freshStdout, freshStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           false,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			freshOut := freshStdout + freshStderr
+			if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
+				t.Fatalf("fresh rslint --type-check (%s) missed TS2322: code=%d out=%q", mode.name, freshCode, freshOut)
+			}
+		})
+	}
+}
+
+func TestCLIFixTypeCheckDiamondNestedExtendsPropagatesLeafDependency(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		env  string
+	}{
+		{name: "default"},
+		{name: "disable_parse_cache", env: "RSLINT_DISABLE_PARSE_CACHE"},
+		{name: "disable_metadata_cache", env: "RSLINT_DISABLE_PROGRAM_METADATA_CACHE"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.env != "" {
+				t.Setenv(mode.env, "1")
+			}
+			realDir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := tspath.NormalizePath(realDir)
+
+			leafPath := tspath.ResolvePath(root, "leaf.json")
+			leafEditLinkPath := tspath.ResolvePath(root, "leaf-edit.js")
+			middlePath := tspath.ResolvePath(root, "middle.json")
+			topPath := tspath.ResolvePath(root, "top.json")
+			appPath := tspath.ResolvePath(root, "app.ts")
+			tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+			leafTSConfigPath := tspath.ResolvePath(root, "tsconfig.leaf.json")
+
+			initialLeaf := "{\"compilerOptions\":{\"strictNullChecks\":false}}\n"
+			fixedLeaf := "{\"compilerOptions\":{\"strictNullChecks\":true}}\n"
+
+			for path, content := range map[string]string{
+				leafPath:         initialLeaf,
+				middlePath:       `{"extends":"./leaf.json","compilerOptions":{}}`,
+				topPath:          `{"extends":"./middle.json","compilerOptions":{}}`,
+				tsconfigPath:     `{"extends":["./middle.json","./top.json"],"files":["app.ts"]}`,
+				appPath:          "export const result: string = null;\n",
+				leafTSConfigPath: `{"compilerOptions":{"resolveJsonModule":true},"files":["leaf.json"]}`,
+			} {
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(leafPath, leafEditLinkPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+
+			catalog := func() *discovery.ConfigCatalog {
+				return &discovery.ConfigCatalog{
+					Configs: map[string]rslintconfig.RslintConfig{
+						root: {
+							{
+								Files: []string{"**/*.ts"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+									},
+								},
+							},
+							{
+								Files: []string{"leaf-edit.js"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.leaf.json"},
+									},
+								},
+								Plugins: []string{"leaf-fixer"},
+								Rules:   rslintconfig.Rules{"leaf-fixer/enable-strict-null": "error"},
+							},
+						},
+					},
+					EslintPlugins: []rslintconfig.EslintPluginEntry{{
+						Prefix:    "leaf-fixer",
+						RuleNames: []string{"enable-strict-null"},
+					}},
+					Explicit: true,
+				}
+			}
+
+			dispatcher := linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+				results := make([]linter.EslintPluginFileResult, len(req.Files))
+				for i, f := range req.Files {
+					results[i].FilePath = f.Path
+					norm := tspath.NormalizePath(f.Path)
+					text := estree.SourceText(t, f.Frame)
+					if (norm == leafEditLinkPath || norm == leafPath) && text == initialLeaf {
+						results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+							RuleName: "leaf-fixer/enable-strict-null",
+							Message:  "enable strictNullChecks",
+							StartPos: 0,
+							EndPos:   len(text),
+							Fixes: []linter.EslintPluginFix{{
+								Range: [2]int{0, len(text)},
+								Text:  fixedLeaf,
+							}},
+						}}
+					}
+				}
+				return &linter.EslintPluginLintResult{Results: results}, nil
+			})
+
+			fixCode, fixStdout, fixStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           true,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			fixOut := fixStdout + fixStderr
+			if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
+				t.Fatalf("rslint --fix --type-check (%s) missed TS2322: code=%d out=%q", mode.name, fixCode, fixOut)
+			}
+
+			freshCode, freshStdout, freshStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           false,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			freshOut := freshStdout + freshStderr
+			if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
+				t.Fatalf("fresh rslint --type-check (%s) missed TS2322: code=%d out=%q", mode.name, freshCode, freshOut)
+			}
+		})
+	}
+}

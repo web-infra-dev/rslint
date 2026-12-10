@@ -78,10 +78,16 @@ func overlayAddsNewFileOrPackageJSON(overlay *utils.OverlayVFS) bool {
 // Realpath is probed at most once across serial and parallel callers.
 type overlayProbe struct {
 	overlay              *utils.OverlayVFS
-	mu                   sync.Mutex
+	newOrPkgMu           sync.Mutex
 	checkedNewOrPkg      bool
 	addsNewOrPackageJSON bool
-	touchedPaths         map[string]bool
+	touchedPaths         sync.Map // exact path string -> bool or *overlayProbeFlight
+}
+
+type overlayProbeFlight struct {
+	ready     sync.WaitGroup
+	value     bool
+	completed bool
 }
 
 func newOverlayProbe(overlay *utils.OverlayVFS) *overlayProbe {
@@ -99,11 +105,12 @@ func (p *overlayProbe) addsNewFileOrPackageJSON() bool {
 	if !p.hasEntries() {
 		return false
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.newOrPkgMu.Lock()
+	defer p.newOrPkgMu.Unlock()
 	if !p.checkedNewOrPkg {
+		adds := overlayAddsNewFileOrPackageJSON(p.overlay)
+		p.addsNewOrPackageJSON = adds
 		p.checkedNewOrPkg = true
-		p.addsNewOrPackageJSON = overlayAddsNewFileOrPackageJSON(p.overlay)
 	}
 	return p.addsNewOrPackageJSON
 }
@@ -112,22 +119,62 @@ func (p *overlayProbe) hasVirtualFile(path string) bool {
 	if !p.hasEntries() || path == "" {
 		return false
 	}
-	p.mu.Lock()
-	if hit, ok := p.touchedPaths[path]; ok {
-		p.mu.Unlock()
-		return hit
+	for {
+		if cached, ok := p.touchedPaths.Load(path); ok {
+			if hit, completed := cached.(bool); completed {
+				return hit
+			}
+			flight := mustOverlayProbeFlight(cached)
+			flight.ready.Wait()
+			if flight.completed {
+				return flight.value
+			}
+			// A panicking owner removes its entry and releases waiters without
+			// publishing a value. Retry so one waiter can become the next owner.
+			continue
+		}
+
+		candidate := &overlayProbeFlight{}
+		candidate.ready.Add(1)
+		actual, loaded := p.touchedPaths.LoadOrStore(path, candidate)
+		if !loaded {
+			return p.queryAndPublishVirtualFile(path, candidate)
+		}
+		if hit, completed := actual.(bool); completed {
+			return hit
+		}
+		flight := mustOverlayProbeFlight(actual)
+		flight.ready.Wait()
+		if flight.completed {
+			return flight.value
+		}
 	}
-	p.mu.Unlock()
+}
+
+func (p *overlayProbe) queryAndPublishVirtualFile(path string, flight *overlayProbeFlight) bool {
+	completed := false
+	defer func() {
+		if !completed {
+			p.touchedPaths.CompareAndDelete(path, flight)
+			flight.ready.Done()
+		}
+	}()
 
 	hit := p.overlay.HasVirtualFile(path)
-
-	p.mu.Lock()
-	if p.touchedPaths == nil {
-		p.touchedPaths = make(map[string]bool)
-	}
-	p.touchedPaths[path] = hit
-	p.mu.Unlock()
+	flight.value = hit
+	flight.completed = true
+	p.touchedPaths.Store(path, hit)
+	completed = true
+	flight.ready.Done()
 	return hit
+}
+
+func mustOverlayProbeFlight(value any) *overlayProbeFlight {
+	flight, ok := value.(*overlayProbeFlight)
+	if !ok {
+		panic("overlay probe cache contains an unexpected value")
+	}
+	return flight
 }
 
 func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildContext) *buildContext {
@@ -267,21 +314,37 @@ func (c *buildContext) createProjectProgram(singleThreaded bool, cwd string, tsc
 // parseConfig reads metadata without binding the source cache to a filesystem.
 // Program construction chooses its serial or parallel view before doing that.
 func (c *buildContext) parseConfig(cwd string, tsconfigPath string) (*tsoptions.ParsedCommandLine, error) {
+	config, _, err := c.parseConfigWithDeps(cwd, tsconfigPath)
+	return config, err
+}
+
+// parseConfigWithDeps parses tsconfigPath and returns every existing config and
+// package manifest path read or probed while resolving the configuration and
+// its transitive extends graph.
+func (c *buildContext) parseConfigWithDeps(cwd string, tsconfigPath string) (*tsoptions.ParsedCommandLine, []string, error) {
 	resolvedConfigPath := tspath.ResolvePath(cwd, tsconfigPath)
 	rootedConfigPath, ok := tspath.TryRootedFilePathFromAbsolute(resolvedConfigPath)
-	if !ok || !c.compilerFS().FileExists(rootedConfigPath) {
-		return nil, fmt.Errorf("couldn't read tsconfig at %v", resolvedConfigPath)
+	tracker := &configDepTrackingFS{FS: c.compilerFS()}
+	if !ok || !tracker.FileExists(rootedConfigPath) {
+		return nil, nil, fmt.Errorf("couldn't read tsconfig at %v", resolvedConfigPath)
 	}
 	c.registerTSConfig(resolvedConfigPath)
 
+	var extCache tsoptions.ExtendedConfigCache
+	if c.extendedConfigCache != nil {
+		extCache = &configDepCollector{
+			inner:   c.extendedConfigCache,
+			tracker: tracker,
+		}
+	}
 	config, _ := tsoptions.GetParsedCommandLineOfConfigFile(
 		rootedConfigPath,
 		&core.CompilerOptions{},
 		nil,
-		tsoptions.NewDefaultParseConfigHost(c.compilerFS()),
-		c.extendedConfigCacheInterface(),
+		tsoptions.NewDefaultParseConfigHost(tracker),
+		extCache,
 	)
-	return config, nil
+	return config, tracker.deps, nil
 }
 
 // createCompatibilityProgram creates a source-only compiler Program using the
@@ -383,14 +446,32 @@ type cachedExtendedConfigEntry struct {
 	deps  []string
 }
 
-type extendedConfigDepTrackingFS struct {
+type configDepTrackingFS struct {
 	vfs.FS
 	mu   sync.Mutex
 	seen map[string]struct{}
 	deps []string
 }
 
-func (d *extendedConfigDepTrackingFS) record(path string) {
+func unwrapConfigDepTrackingFS(fs vfs.FS) vfs.FS {
+	for {
+		tracker, ok := fs.(*configDepTrackingFS)
+		if !ok {
+			return fs
+		}
+		fs = tracker.FS
+	}
+}
+
+func (d *configDepTrackingFS) SourceSnapshotFS() vfs.FS {
+	return d.FS
+}
+
+func (d *configDepTrackingFS) ReadSourceBOM(path string) (bool, error) {
+	return utils.ReadSourceBOM(d.FS, path)
+}
+
+func (d *configDepTrackingFS) record(path string) {
 	if path == "" {
 		return
 	}
@@ -405,29 +486,60 @@ func (d *extendedConfigDepTrackingFS) record(path string) {
 	d.mu.Unlock()
 }
 
-func (d *extendedConfigDepTrackingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
-	d.record(path.AsString())
-	return d.FS.ReadFile(path)
+func (d *configDepTrackingFS) recordAll(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	d.mu.Lock()
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if _, exists := d.seen[path]; !exists {
+			if d.seen == nil {
+				d.seen = make(map[string]struct{}, len(paths))
+			}
+			d.seen[path] = struct{}{}
+			d.deps = append(d.deps, path)
+		}
+	}
+	d.mu.Unlock()
 }
 
-func (d *extendedConfigDepTrackingFS) FileExists(path tspath.RootedFilePath) bool {
-	d.record(path.AsString())
-	return d.FS.FileExists(path)
+func (d *configDepTrackingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	content, ok := d.FS.ReadFile(path)
+	if ok {
+		d.record(path.AsString())
+	}
+	return content, ok
 }
 
-type extendedConfigDepCollector struct {
+func (d *configDepTrackingFS) FileExists(path tspath.RootedFilePath) bool {
+	exists := d.FS.FileExists(path)
+	if exists {
+		d.record(path.AsString())
+	}
+	return exists
+}
+
+type configDepCollector struct {
 	inner   *programExtendedConfigCache
-	tracker *extendedConfigDepTrackingFS
+	tracker *configDepTrackingFS
 }
 
-func (c *extendedConfigDepCollector) GetExtendedConfig(
+func (c *configDepCollector) GetExtendedConfig(
 	fileName tspath.RootedFilePath,
 	path tspath.PathKey,
 	resolutionStack []tspath.PathKey,
 	fs vfs.FS,
 ) *tsoptions.ExtendedConfigCacheEntry {
 	c.tracker.record(fileName.AsString())
-	return c.inner.GetExtendedConfig(fileName, path, resolutionStack, c.tracker)
+	if c.inner == nil {
+		return tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, c.tracker, c)
+	}
+	cached := c.inner.getExtendedConfigWithDeps(fileName, path, resolutionStack, c.tracker)
+	c.tracker.recordAll(cached.deps)
+	return cached.entry
 }
 
 var _ tsoptions.ExtendedConfigCache = (*programExtendedConfigCache)(nil)
@@ -438,22 +550,36 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 	resolutionStack []tspath.PathKey,
 	fs vfs.FS,
 ) *tsoptions.ExtendedConfigCacheEntry {
+	cached := c.getExtendedConfigWithDeps(fileName, path, resolutionStack, fs)
+	if tracker, ok := fs.(*configDepTrackingFS); ok {
+		tracker.recordAll(cached.deps)
+	}
+	return cached.entry
+}
+
+func (c *programExtendedConfigCache) getExtendedConfigWithDeps(
+	fileName tspath.RootedFilePath,
+	path tspath.PathKey,
+	resolutionStack []tspath.PathKey,
+	fs vfs.FS,
+) *cachedExtendedConfigEntry {
 	key := fileName.AsString()
 	f := c.metadataFS
 	f.registerTSConfig(key)
+	underlyingFS := unwrapConfigDepTrackingFS(fs)
 
 	if !f.probe.hasEntries() {
 		generation := f.state.currentExtendedConfigGeneration()
 		if cached, ok := generation.entries.Load(key); ok {
-			return mustCachedExtendedConfigEntry(cached).entry
+			return mustCachedExtendedConfigEntry(cached)
 		}
-		tracker := &extendedConfigDepTrackingFS{FS: fs}
+		tracker := &configDepTrackingFS{FS: underlyingFS}
 		tracker.record(key)
-		collector := &extendedConfigDepCollector{inner: c, tracker: tracker}
+		collector := &configDepCollector{inner: c, tracker: tracker}
 		candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, tracker, collector)
 		wrapped := &cachedExtendedConfigEntry{entry: candidate, deps: tracker.deps}
 		actual, _ := generation.entries.LoadOrStore(key, wrapped)
-		return mustCachedExtendedConfigEntry(actual).entry
+		return mustCachedExtendedConfigEntry(actual)
 	}
 
 	// Overlay sessions keep parsed extended configs isolated from baseState so
@@ -461,7 +587,7 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 	// package.json resolution) can never leak into later generations.
 	localGen := f.state.currentExtendedConfigGeneration()
 	if cached, ok := localGen.entries.Load(key); ok {
-		return mustCachedExtendedConfigEntry(cached).entry
+		return mustCachedExtendedConfigEntry(cached)
 	}
 	if f.baseState != nil && !f.probe.addsNewFileOrPackageJSON() && !f.isOverlaid(key) {
 		if baseGen := f.baseState.currentExtendedConfigGeneration(); baseGen != nil {
@@ -475,7 +601,7 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 					}
 				}
 				if clean {
-					return baseEntry.entry
+					return baseEntry
 				}
 				f.usedLocalOverlayMetadata.Store(true)
 			}
@@ -484,10 +610,19 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 	if f.isOverlaid(key) {
 		f.usedLocalOverlayMetadata.Store(true)
 	}
-	candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, fs, c)
-	wrapped := &cachedExtendedConfigEntry{entry: candidate}
+	tracker := &configDepTrackingFS{FS: underlyingFS}
+	tracker.record(key)
+	collector := &configDepCollector{inner: c, tracker: tracker}
+	candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, tracker, collector)
+	for _, dep := range tracker.deps {
+		if f.isOverlaid(dep) {
+			f.usedLocalOverlayMetadata.Store(true)
+			break
+		}
+	}
+	wrapped := &cachedExtendedConfigEntry{entry: candidate, deps: tracker.deps}
 	actual, _ := localGen.entries.LoadOrStore(key, wrapped)
-	return mustCachedExtendedConfigEntry(actual).entry
+	return mustCachedExtendedConfigEntry(actual)
 }
 
 func mustCachedExtendedConfigEntry(value any) *cachedExtendedConfigEntry {

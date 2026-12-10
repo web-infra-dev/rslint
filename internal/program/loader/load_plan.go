@@ -461,6 +461,7 @@ func (s *Session) buildPlannedFallback(
 		for i := range specs {
 			if specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
 				specs[i].parsed = execution.slots[i].config
+				specs[i].configDeps = execution.slots[i].configDeps
 			}
 		}
 		plan.specs = specs
@@ -506,12 +507,12 @@ func (s *Session) buildPlannedFallback(
 	}
 }
 
-func collectDeduplicatedPlanConfigPaths(specs []projectSpec) []string {
-	if len(specs) == 0 {
+func collectDeduplicatedPlanConfigPaths(plan projectPlan) []string {
+	if len(plan.specs) == 0 && len(plan.discoveryDeps) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(specs)*2)
-	paths := make([]string, 0, len(specs))
+	seen := make(map[string]struct{}, len(plan.specs)*2+len(plan.discoveryDeps))
+	paths := make([]string, 0, len(plan.specs)+len(plan.discoveryDeps))
 	add := func(path string) {
 		if path == "" {
 			return
@@ -522,8 +523,14 @@ func collectDeduplicatedPlanConfigPaths(specs []projectSpec) []string {
 		seen[path] = struct{}{}
 		paths = append(paths, path)
 	}
-	for _, spec := range specs {
+	for _, dep := range plan.discoveryDeps {
+		add(dep)
+	}
+	for _, spec := range plan.specs {
 		add(spec.tsconfigPath)
+		for _, dep := range spec.configDeps {
+			add(dep)
+		}
 		parsed := spec.parsed
 		if parsed == nil {
 			continue
@@ -604,7 +611,7 @@ func (s *Session) storeReusableProjectPlan(
 		rootOwners,
 		allDeclaredDirectOwners,
 	)
-	fallback.configPaths = collectDeduplicatedPlanConfigPaths(fallback.plan.specs)
+	fallback.configPaths = collectDeduplicatedPlanConfigPaths(fallback.plan)
 	if s.context != nil {
 		fallback.sourceProbe = s.context.overlayProbe
 	}

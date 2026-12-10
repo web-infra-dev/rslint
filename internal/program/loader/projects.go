@@ -89,12 +89,14 @@ type projectSpec struct {
 	// Discovery can supply parsed roots before construction. Service projects
 	// use source references; ordinary declarations keep their existing mode.
 	parsed           *tsoptions.ParsedCommandLine
+	configDeps       []string
 	sourceReferences bool
 }
 
 type projectPlan struct {
-	specs       []projectSpec
-	terminalErr error
+	specs         []projectSpec
+	discoveryDeps []string
+	terminalErr   error
 	// These indexes refer to specs until execution compacts the retained set.
 	targetProjects map[target.File][]int
 }
@@ -277,8 +279,10 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 	}
 	compilerPrograms := make([]*compiler.Program, len(plan.specs))
 	var parsedConfigs []*tsoptions.ParsedCommandLine
+	var parsedDeps [][]string
 	if recordParsed {
 		parsedConfigs = make([]*tsoptions.ParsedCommandLine, len(plan.specs))
+		parsedDeps = make([][]string, len(plan.specs))
 	}
 	errs := make([]error, len(plan.specs))
 	workerCount := min(runtime.GOMAXPROCS(0), len(plan.specs))
@@ -291,6 +295,7 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		if spec.parsed != nil {
 			if parsedConfigs != nil {
 				parsedConfigs[index] = spec.parsed
+				parsedDeps[index] = spec.configDeps
 			}
 			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfig(
 				singleThreaded, spec.programCwd, spec.parsed, spec.sourceReferences,
@@ -298,12 +303,13 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 			return
 		}
 		if parsedConfigs != nil {
-			parsed, err := s.context.parseConfig(spec.programCwd, spec.tsconfigPath)
+			parsed, deps, err := s.context.parseConfigWithDeps(spec.programCwd, spec.tsconfigPath)
 			if err != nil {
 				errs[index] = err
 				return
 			}
 			parsedConfigs[index] = parsed
+			parsedDeps[index] = deps
 			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfig(
 				singleThreaded, spec.programCwd, parsed, spec.sourceReferences,
 			)
@@ -365,6 +371,7 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		for index, parsed := range parsedConfigs {
 			if specs[index].parsed == nil {
 				specs[index].parsed = parsed
+				specs[index].configDeps = parsedDeps[index]
 			}
 		}
 		plan.specs = specs

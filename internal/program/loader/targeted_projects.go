@@ -37,9 +37,10 @@ func reclaimableTargetPaths(files []target.File) []string {
 }
 
 type targetedProjectSlot struct {
-	parseOnce sync.Once
-	config    *tsoptions.ParsedCommandLine
-	parseErr  error
+	parseOnce  sync.Once
+	config     *tsoptions.ParsedCommandLine
+	configDeps []string
+	parseErr   error
 
 	rootFilesOnce sync.Once
 	rootFiles     *lintprogram.RootFileIndex
@@ -170,8 +171,9 @@ func (execution *targetedProjectExecution) parse(index int) (*targetedProjectSlo
 	spec := execution.plan.specs[index]
 	slot.parseOnce.Do(func() {
 		slot.config = spec.parsed
+		slot.configDeps = spec.configDeps
 		if slot.config == nil {
-			slot.config, slot.parseErr = execution.session.context.parseConfig(
+			slot.config, slot.configDeps, slot.parseErr = execution.session.context.parseConfigWithDeps(
 				spec.programCwd,
 				spec.tsconfigPath,
 			)
@@ -570,6 +572,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 			for i := range specs {
 				if specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
 					specs[i].parsed = execution.slots[i].config
+					specs[i].configDeps = execution.slots[i].configDeps
 				}
 			}
 			reusablePlan.specs = specs

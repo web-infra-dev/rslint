@@ -1756,3 +1756,360 @@ func BenchmarkPipelineTwoCleanTargetsAutofix1000Sources999ImportsAllocations(b *
 		}
 	}
 }
+
+func TestAutofixDirectCompilerProgramDetectsCompositeRootListChangeTS6307(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+	appPath := tspath.ResolvePath(root, "app.ts")
+	onePath := tspath.ResolvePath(root, "one.ts")
+
+	initialTSConfig := `{"compilerOptions":{"composite":true,"strict":true,"module":"esnext","moduleResolution":"bundler"},"files":["app.ts","one.ts"]}`
+	updatedTSConfig := `{"compilerOptions":{"composite":true,"strict":true,"module":"esnext","moduleResolution":"bundler"},"files":["app.ts"]}`
+
+	for path, content := range map[string]string{
+		tsconfigPath: initialTSConfig,
+		appPath:      "import { one } from './one';\nexport const total = one + 1;\n",
+		onePath:      "export const one = 1;\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	parseCache := utils.NewParseCache()
+
+	rulesForFile := func(sf *ast.SourceFile) []rule.ConfiguredRule {
+		if tspath.NormalizePath(sf.FileName().AsString()) != tsconfigPath {
+			return []rule.ConfiguredRule{{
+				Name:     "test/noop",
+				Severity: rule.SeverityError,
+				Run:      func(rule.RuleContext) rule.RuleListeners { return nil },
+			}}
+		}
+		return []rule.ConfiguredRule{{
+			Name:     "test/drop-composite-root",
+			Severity: rule.SeverityError,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				text := ctx.SourceFile.Text()
+				if text == initialTSConfig {
+					r := core.NewTextRange(0, len(text))
+					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "drop", Description: "remove one.ts from files"}, rule.RuleFix{
+						Range: r,
+						Text:  updatedTSConfig,
+					})
+				}
+				return nil
+			},
+		}}
+	}
+
+	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+		overrides := snapshotOverlayMap(snapshot)
+		fsys := baseFS
+		tsHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		cfgHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		if len(overrides) > 0 {
+			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+			fsys = ov
+			view := parseCache.NewOverlayView(ov)
+			tsHost = utils.WithOverlayParseCache(utils.CreateCompilerHost(root, fsys), view, true)
+			cfgHost = utils.WithOverlayParseCache(utils.CreateCompilerHost(root, fsys), view, true)
+		}
+		cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", tsHost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tsProg := program.NewFromCompiler(cp)
+		cfgProg, err := program.NewFromRoots(program.RootOptions{
+			RootFileNames:   []string{tsconfigPath},
+			Host:            cfgHost,
+			CompilerOptions: &core.CompilerOptions{},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{tsProg.SourceFiles(), cfgProg.SourceFiles()})
+		return Generation{
+			Native: NativeGeneration{
+				Programs:         []*program.Program{tsProg, cfgProg},
+				TargetsByProgram: [][]string{{appPath}, {tsconfigPath}},
+				SingleThreaded:   true,
+				TypeCheck:        true,
+				Cwd:              root,
+				RulesForFile:     rulesForFile,
+			},
+			Target: TargetProjection{
+				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+					return source.Text(), nil
+				},
+			},
+		}, nil, nil
+	})
+
+	result, err := RunPipeline(context.Background(), NewAutofixRequest(
+		provider,
+		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+		AutofixPolicy{VerifyAfterLastRound: true},
+		nil,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, ok := result.AppliedFixes()
+	if !ok || !applied.Verified {
+		t.Fatalf("expected verified autofix result, got ok=%v applied=%+v", ok, applied)
+	}
+	diags, _ := result.Observation.CompleteDiagnostics()
+	foundTS6307 := false
+	for _, d := range diags {
+		if d.RuleName == "TypeScript(TS6307)" || strings.Contains(d.Message.Description, "not listed within the file list of project") {
+			foundTS6307 = true
+			break
+		}
+	}
+	if !foundTS6307 {
+		t.Fatalf("expected TS6307 diagnostic after removing one.ts from composite files list, got %+v", diags)
+	}
+}
+
+func runTwoRoundExternalFSRead1000SourceScenario(
+	tb testing.TB,
+	rawProg *compiler.Program,
+	root string,
+	targets []string,
+	rawFixRound0 *compiler.Program,
+	rawFixRound1 *compiler.Program,
+	fixPath string,
+) int32 {
+	tb.Helper()
+	var fsRuleRuns atomic.Int32
+	fsQueryRule := []rule.ConfiguredRule{{
+		Name:     "bench/fs-exists",
+		Severity: rule.SeverityError,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			fsRuleRuns.Add(1)
+			_ = ctx.Program().FileExists(ctx.SourceFile.FileName().AsString())
+			return nil
+		},
+	}}
+	fixerRule := []rule.ConfiguredRule{{
+		Name:     "bench/fix-second-project",
+		Severity: rule.SeverityError,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			text := ctx.SourceFile.Text()
+			if idx := strings.Index(text, "let fixed = 1"); idx >= 0 {
+				r := core.NewTextRange(idx, idx+len("let fixed = 1"))
+				ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "fix", Description: "use const"}, rule.RuleFix{
+					Range: r,
+					Text:  "const fixed = 1",
+				})
+			}
+			return nil
+		},
+	}}
+	rulesForFile := func(sf *ast.SourceFile) []rule.ConfiguredRule {
+		if sf.FileName().AsString() == fixPath {
+			return fixerRule
+		}
+		return fsQueryRule
+	}
+
+	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+		prog1 := program.NewFromCompiler(rawProg)
+		raw2 := rawFixRound0
+		if len(snapshot.Files()) > 0 {
+			raw2 = rawFixRound1
+		}
+		prog2 := program.NewFromCompiler(raw2)
+		return Generation{
+			Native: NativeGeneration{
+				Programs:         []*program.Program{prog1, prog2},
+				TargetsByProgram: [][]string{targets, {fixPath}},
+				SingleThreaded:   true,
+				Cwd:              root,
+				RulesForFile:     rulesForFile,
+			},
+			Target: TargetProjection{
+				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+					return source.Text(), nil
+				},
+			},
+		}, nil, nil
+	})
+
+	res, err := RunPipeline(context.Background(), NewAutofixRequest(
+		provider,
+		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+		AutofixPolicy{VerifyAfterLastRound: true},
+		nil,
+	))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	applied, ok := res.AppliedFixes()
+	if !ok || !applied.Verified || len(applied.FinalChanges) != 1 {
+		tb.Fatalf("unexpected fix result: ok=%v verified=%v changes=%d", ok, applied.Verified, len(applied.FinalChanges))
+	}
+	return fsRuleRuns.Load()
+}
+
+func buildSecondProjectFixPrograms(tb testing.TB) (*compiler.Program, *compiler.Program, string) {
+	tb.Helper()
+	const (
+		root2   = "/proj2"
+		fixPath = "/proj2/fix.ts"
+	)
+	opts := &core.CompilerOptions{NoLib: core.TSTrue, Strict: core.TSTrue}
+	fs0 := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		fixPath: "export let fixed = 1;\n",
+	})
+	raw0, err := utils.CreateProgramFromOptions(true, opts, []string{fixPath}, utils.CreateCompilerHost(root2, fs0))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	fs1 := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		fixPath: "export const fixed = 1;\n",
+	})
+	raw1, err := utils.CreateProgramFromOptions(true, opts, []string{fixPath}, utils.CreateCompilerHost(root2, fs1))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return raw0, raw1, fixPath
+}
+
+func TestAutofixTwoRoundExternalFSReadSkipsWholeProjectSnapshot(t *testing.T) {
+	rawProg, root, targets := build1000Source999ImportProgram(t)
+	rawFix0, rawFix1, fixPath := buildSecondProjectFixPrograms(t)
+
+	if runs := runTwoRoundExternalFSRead1000SourceScenario(t, rawProg, root, targets, rawFix0, rawFix1, fixPath); runs != 4 {
+		t.Fatalf("external-FS rule runs across 2 observations = %d, want 4", runs)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const iterations = 20
+	for range iterations {
+		if runs := runTwoRoundExternalFSRead1000SourceScenario(t, rawProg, root, targets, rawFix0, rawFix1, fixPath); runs != 4 {
+			t.Fatalf("external-FS rule runs = %d, want 4", runs)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	bytesPerRun := (after.TotalAlloc - before.TotalAlloc) / iterations
+	// Pre-fix this allocated ~345 KiB/run building a discarded 1,000-file
+	// ResolutionSnapshot. Skipping whole-Program snapshot capture when
+	// anyExternalFS is observed keeps allocations around ~31 KiB/run.
+	if bytesPerRun > 50*1024 {
+		t.Fatalf("two-round autofix with external-FS rule allocated %d B/run, want <= 51200 B/run", bytesPerRun)
+	}
+
+	// Verify eligible pure-syntax per-file records inside a checker-free Program
+	// are still retained when a sibling target observed an external FS read.
+	var fsFileRuns, pureFileRuns atomic.Int32
+	const (
+		fsTarget   = "/unbound/fs.ts"
+		pureTarget = "/unbound/pure.ts"
+	)
+	unboundFS := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		fsTarget:   "export const a = 1;\n",
+		pureTarget: "export const b = 2;\n",
+	})
+	unboundProg, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:   []string{fsTarget, pureTarget},
+		Host:            utils.CreateCompilerHost("/unbound", unboundFS),
+		CompilerOptions: &core.CompilerOptions{},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsOnlyRule := []rule.ConfiguredRule{{
+		Name:     "test/fs-check",
+		Severity: rule.SeverityError,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			fsFileRuns.Add(1)
+			_ = ctx.Program().FileExists(ctx.SourceFile.FileName().AsString())
+			return nil
+		},
+	}}
+	pureOnlyRule := []rule.ConfiguredRule{{
+		Name:     "test/pure-syntax",
+		Severity: rule.SeverityError,
+		Run: func(rule.RuleContext) rule.RuleListeners {
+			pureFileRuns.Add(1)
+			return nil
+		},
+	}}
+	fixerOnlyRule := []rule.ConfiguredRule{{
+		Name:     "test/fixer",
+		Severity: rule.SeverityError,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			text := ctx.SourceFile.Text()
+			if idx := strings.Index(text, "let fixed = 1"); idx >= 0 {
+				r := core.NewTextRange(idx, idx+len("let fixed = 1"))
+				ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "fix", Description: "use const"}, rule.RuleFix{
+					Range: r,
+					Text:  "const fixed = 1",
+				})
+			}
+			return nil
+		},
+	}}
+	tier2Provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+		raw2 := rawFix0
+		if len(snapshot.Files()) > 0 {
+			raw2 = rawFix1
+		}
+		return Generation{
+			Native: NativeGeneration{
+				Programs:         []*program.Program{unboundProg, program.NewFromCompiler(raw2)},
+				TargetsByProgram: [][]string{{fsTarget, pureTarget}, {fixPath}},
+				SingleThreaded:   true,
+				Cwd:              "/unbound",
+				RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+					switch sf.FileName().AsString() {
+					case fsTarget:
+						return fsOnlyRule
+					case pureTarget:
+						return pureOnlyRule
+					default:
+						return fixerOnlyRule
+					}
+				},
+			},
+			Target: TargetProjection{
+				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+					return source.Text(), nil
+				},
+			},
+		}, nil, nil
+	})
+	if _, err := RunPipeline(context.Background(), NewAutofixRequest(
+		tier2Provider,
+		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+		AutofixPolicy{VerifyAfterLastRound: true},
+		nil,
+	)); err != nil {
+		t.Fatal(err)
+	}
+	if fsFileRuns.Load() != 2 {
+		t.Fatalf("external-FS file in checker-free Program ran %d times, want 2", fsFileRuns.Load())
+	}
+	if pureFileRuns.Load() != 1 {
+		t.Fatalf("eligible pure-syntax sibling in checker-free Program ran %d times, want 1", pureFileRuns.Load())
+	}
+}
+
+func BenchmarkPipelineTwoRoundExternalFSRead1000Sources999ImportsAllocations(b *testing.B) {
+	rawProg, root, targets := build1000Source999ImportProgram(b)
+	rawFix0, rawFix1, fixPath := buildSecondProjectFixPrograms(b)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if runs := runTwoRoundExternalFSRead1000SourceScenario(b, rawProg, root, targets, rawFix0, rawFix1, fixPath); runs != 4 {
+			b.Fatalf("external-FS rule runs = %d, want 4", runs)
+		}
+	}
+}
