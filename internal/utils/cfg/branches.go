@@ -35,6 +35,7 @@ func (b *Builder[E]) possibleExpressionThrow(node *ast.Node) {
 	if b.safeRead != nil {
 		b.firstThrowableFork()
 	}
+	b.emitCatchThrow()
 }
 
 // AnalyzeIfBranches visits the if branches in one control-flow root.

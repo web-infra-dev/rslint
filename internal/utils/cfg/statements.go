@@ -23,7 +23,12 @@ func (b *Builder[E]) statement(node *ast.Node) {
 
 	switch node.Kind {
 	case ast.KindBlock:
+		savedUsing := len(b.usingTryDepths)
 		b.statements(node.AsBlock().Statements)
+		if len(b.usingTryDepths) > savedUsing {
+			b.emitCatchThrow()
+			b.usingTryDepths = b.usingTryDepths[:savedUsing]
+		}
 
 	case ast.KindVariableStatement:
 		b.variableDeclarationList(node.AsVariableStatement().DeclarationList)
@@ -72,9 +77,12 @@ func (b *Builder[E]) statement(node *ast.Node) {
 	case ast.KindWithStatement:
 		with := node.AsWithStatement()
 		b.expr(with.Expression)
-		if b.safeRead != nil && b.branches == nil {
+		if b.branches == nil {
 			// `with (x)` calls `ToObject(x)`, which throws on `null`/`undefined`.
-			b.firstThrowableFork()
+			if b.safeRead != nil {
+				b.firstThrowableFork()
+			}
+			b.emitCatchThrow()
 		}
 		b.withDepth++
 		b.statement(with.Statement)
@@ -111,11 +119,18 @@ func (b *Builder[E]) variableDeclarationList(list *ast.Node) {
 	if declList == nil || declList.Declarations == nil {
 		return
 	}
+	isUsing := list.Flags&ast.NodeFlagsBlockScoped != 0 &&
+		(ast.IsVarUsing(list) || ast.IsVarAwaitUsing(list))
 	for _, decl := range declList.Declarations.Nodes {
 		b.variableDeclaration(decl)
-		if (b.branches != nil || b.safeRead != nil) && list.Flags&ast.NodeFlagsBlockScoped != 0 &&
-			(ast.IsVarUsing(list) || ast.IsVarAwaitUsing(list)) {
-			b.firstThrowableFork()
+		if isUsing {
+			if b.branches != nil || b.safeRead != nil {
+				b.firstThrowableFork()
+			}
+			b.emitCatchThrow()
+			if b.cur.Reachable {
+				b.usingTryDepths = append(b.usingTryDepths, len(b.tryStack))
+			}
 		}
 	}
 }
@@ -139,6 +154,7 @@ func (b *Builder[E]) variableDeclaration(node *ast.Node) {
 		if b.branches != nil || b.safeRead != nil {
 			b.firstThrowableFork()
 		}
+		b.emitCatchThrow()
 		b.patternBind(name)
 		return
 	}
@@ -149,6 +165,17 @@ func (b *Builder[E]) variableDeclaration(node *ast.Node) {
 	}
 	b.patternReads(name)
 	b.expr(decl.Initializer)
+	if name != nil && name.Kind == ast.KindIdentifier {
+		if decl.Parent != nil && decl.Parent.Flags&ast.NodeFlagsBlockScoped == 0 {
+			// `var x = init` inside `with (obj)` or at top level of a non-module
+			// script can invoke a setter or fail on a non-writable global property.
+			if b.needsCatchThrow() && (b.withDepth > 0 || b.catchFinally.safeWrite == nil || !b.catchFinally.safeWrite(name)) {
+				b.emitCatchThrow()
+			}
+		}
+		b.write(name)
+		return
+	}
 	b.patternWrites(name)
 }
 
@@ -235,6 +262,7 @@ func (b *Builder[E]) doStatement(node *ast.Node) {
 
 func (b *Builder[E]) forStatement(node *ast.Node) {
 	stmt := node.AsForStatement()
+	savedUsing := len(b.usingTryDepths)
 	if stmt.Initializer != nil {
 		if stmt.Initializer.Kind == ast.KindVariableDeclarationList {
 			b.variableDeclarationList(stmt.Initializer)
@@ -250,13 +278,17 @@ func (b *Builder[E]) forStatement(node *ast.Node) {
 		body := b.newBlock()
 		b.link(b.cur, body)
 		after := b.newBlock()
-		b.pushJump(node, after, body, node)
+		b.pushJumpWithUsing(node, after, body, node, savedUsing, len(b.usingTryDepths))
 		b.enter(body)
 		b.statement(stmt.Statement)
 		b.loop(node)
 		b.link(b.cur, body)
 		b.popJump()
 		b.enter(after)
+		if len(b.usingTryDepths) > savedUsing {
+			b.emitCatchThrow()
+			b.usingTryDepths = b.usingTryDepths[:savedUsing]
+		}
 		return
 	}
 
@@ -282,7 +314,7 @@ func (b *Builder[E]) forStatement(node *ast.Node) {
 		b.link(b.cur, test)
 	}
 
-	b.pushJump(node, after, update, node)
+	b.pushJumpWithUsing(node, after, update, node, savedUsing, len(b.usingTryDepths))
 	b.enter(body)
 	b.statement(stmt.Statement)
 	b.loop(node)
@@ -290,6 +322,10 @@ func (b *Builder[E]) forStatement(node *ast.Node) {
 	b.popJump()
 
 	b.enter(after)
+	if len(b.usingTryDepths) > savedUsing {
+		b.emitCatchThrow()
+		b.usingTryDepths = b.usingTryDepths[:savedUsing]
+	}
 }
 
 func (b *Builder[E]) forInOfStatement(node *ast.Node) {
@@ -301,10 +337,14 @@ func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 		// (which can invoke a Proxy's `ownKeys` / descriptor traps).
 		b.firstThrowableFork()
 	}
+	b.emitCatchThrow()
 
 	head := b.newBlock()
 	b.link(b.cur, head)
 	b.enter(head)
+	// Each iteration step (`iterator.next()` / `ownKeys`) can throw on entry,
+	// normal back-edge, or `continue`.
+	b.emitCatchThrow()
 
 	after := b.newBlock()
 	b.link(head, after)
@@ -313,15 +353,27 @@ func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 
 	b.pushJump(node, after, head, node)
 	b.enter(body)
+	savedBodyUsing := len(b.usingTryDepths)
 	if stmt.Initializer != nil {
 		// The loop variable takes its value from the iteration, so it binds
 		// with no expression of its own; its computed keys and destructuring
 		// defaults evaluate once per iteration.
 		if stmt.Initializer.Kind == ast.KindVariableDeclarationList {
 			declList := stmt.Initializer.AsVariableDeclarationList()
+			isUsing := stmt.Initializer.Flags&ast.NodeFlagsBlockScoped != 0 &&
+				(ast.IsVarUsing(stmt.Initializer) || ast.IsVarAwaitUsing(stmt.Initializer))
 			if declList != nil && declList.Declarations != nil {
 				for _, decl := range declList.Declarations.Nodes {
 					b.patternBind(decl.Name())
+					if isUsing {
+						if b.branches != nil || b.safeRead != nil {
+							b.firstThrowableFork()
+						}
+						b.emitCatchThrow()
+						if b.cur.Reachable {
+							b.usingTryDepths = append(b.usingTryDepths, len(b.tryStack))
+						}
+					}
 				}
 			}
 		} else {
@@ -329,6 +381,10 @@ func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 		}
 	}
 	b.statement(stmt.Statement)
+	if len(b.usingTryDepths) > savedBodyUsing {
+		b.emitCatchThrow()
+		b.usingTryDepths = b.usingTryDepths[:savedBodyUsing]
+	}
 	b.loop(node)
 	b.link(b.cur, head)
 	b.popJump()
@@ -398,6 +454,7 @@ func (b *Builder[E]) switchStatement(node *ast.Node) {
 		b.link(testCur, after)
 	}
 
+	savedUsing := len(b.usingTryDepths)
 	b.pushJump(node, after, nil, nil)
 	switchJump := len(b.jumps) - 1
 	hadSwitchBreak := false
@@ -408,6 +465,11 @@ func (b *Builder[E]) switchStatement(node *ast.Node) {
 		if from := dispatchFrom[i]; from != nil && dispatchEdge[i] >= 0 {
 			b.setCycleBarrier(from, dispatchEdge[i], barrier)
 		}
+		if fallthroughFrom == nil || !fallthroughFrom.Reachable {
+			// A clause that cannot be fallen into does not inherit `using`
+			// bindings declared in an earlier clause.
+			b.usingTryDepths = b.usingTryDepths[:savedUsing]
+		}
 		b.linkWithCycleBarrier(fallthroughFrom, bodies[i], barrier)
 		b.enter(bodies[i])
 		b.statements(clause.CaseOrDefaultClauseData().Statements)
@@ -416,6 +478,10 @@ func (b *Builder[E]) switchStatement(node *ast.Node) {
 			hadSwitchBreak = b.jumps[switchJump].broken
 		}
 	}
+	if len(b.usingTryDepths) > savedUsing {
+		b.emitCatchThrow()
+	}
+	b.usingTryDepths = b.usingTryDepths[:savedUsing]
 	b.link(fallthroughFrom, after)
 	b.popJump()
 
@@ -427,11 +493,28 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 	hasCatch := stmt.CatchClause != nil
 	hasFinally := stmt.FinallyBlock != nil
 
-	frame := &tryFrame[E]{position: posTry, hasFinally: hasFinally}
+	frame := &tryFrame[E]{position: posTry, hasFinally: hasFinally, finallyID: -1}
+	var prevCatchFrame *tryFrame[E]
+	if b.catchFinally != nil {
+		cf := b.catchFinally
+		prevCatchFrame = cf.activeFrame
+		if hasFinally {
+			frame.finallyID = len(cf.regions)
+			cf.regions = append(cf.regions, finallyRegion[E]{parentID: cf.currentFinally})
+			cf.frameByID = append(cf.frameByID, frame)
+		}
+		// Inside TryBlock, exceptions target this try's catch (if any), or
+		// directly this try's finally (when there is no catch clause).
+		if hasCatch {
+			cf.activeFrame = nil
+		} else if hasFinally {
+			cf.activeFrame = frame
+		}
+	}
 	if hasCatch {
 		frame.catchEntry = b.newBlock()
 	}
-	if hasFinally {
+	if hasFinally && b.catchFinally == nil {
 		frame.finallyEntry = b.newBlock()
 	}
 	depth := len(b.tryStack)
@@ -456,13 +539,23 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		if depth < 64 {
 			frame.catchEntry.thrownMask &^= uint64(1) << depth
 		}
+		if b.catchFinally != nil {
+			if hasFinally {
+				b.catchFinally.activeFrame = frame
+			} else {
+				b.catchFinally.activeFrame = prevCatchFrame
+			}
+		}
 		b.enter(frame.catchEntry)
 		catchClause := stmt.CatchClause.AsCatchClause()
 		if catchClause.VariableDeclaration != nil {
 			catchName := catchClause.VariableDeclaration.Name()
-			if b.safeRead != nil && b.branches == nil && catchName != nil &&
+			if b.branches == nil && catchName != nil &&
 				(catchName.Kind == ast.KindObjectBindingPattern || catchName.Kind == ast.KindArrayBindingPattern) {
-				b.firstThrowableFork()
+				if b.safeRead != nil {
+					b.firstThrowableFork()
+				}
+				b.emitCatchThrow()
 			}
 			b.patternBind(catchName)
 		}
@@ -471,11 +564,54 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 	normalEnds = append(normalEnds, b.cur)
 
 	b.tryStack = b.tryStack[:len(b.tryStack)-1]
+	if b.catchFinally != nil {
+		b.catchFinally.activeFrame = prevCatchFrame
+	}
 
 	after := b.newBlock()
 	if !hasFinally {
 		for _, end := range normalEnds {
 			b.link(end, after)
+		}
+		b.enter(after)
+		return
+	}
+
+	if b.catchFinally != nil {
+		cf := b.catchFinally
+		normalCallID := b.internCall(frame.finallyID, -1, after)
+		for _, end := range normalEnds {
+			if end.Reachable {
+				b.cur = end
+				b.emitCall(normalCallID)
+			}
+		}
+
+		// Single layout for `stmt.FinallyBlock`: all callers (normal, throw,
+		// return, break, continue, yield) invoke this region via `finallyCall`
+		// events rather than duplicating the CFG.
+		prevFinally := cf.currentFinally
+		cf.currentFinally = frame.finallyID
+		finallyEntry := b.newBlock()
+		if frame.hasCaller {
+			finallyEntry.hasIncoming = true
+		}
+		b.enter(finallyEntry)
+		b.statement(stmt.FinallyBlock)
+		finallyEnd := b.cur
+		cf.currentFinally = prevFinally
+
+		cf.regions[frame.finallyID].entry = finallyEntry
+		cf.regions[frame.finallyID].endBlock = finallyEnd
+
+		if finallyEnd.Reachable {
+			for _, cont := range frame.pendingContinuations {
+				if cont.nextCallID >= 0 {
+					b.recordCallCaller(cont.nextCallID)
+				} else if cont.dest != nil {
+					b.markBlockReachable(cont.dest, finallyEnd.thrownMask)
+				}
+			}
 		}
 		b.enter(after)
 		return
@@ -489,9 +625,6 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		b.link(source, normalEntry)
 	}
 	b.enter(normalEntry)
-	if b.onFinallyEntry != nil {
-		b.onFinallyEntry(stmt.FinallyBlock, normalEntry)
-	}
 	b.statement(stmt.FinallyBlock)
 	b.link(b.cur, after)
 
@@ -540,7 +673,13 @@ func (b *Builder[E]) labeledStatement(node *ast.Node) {
 		return
 	}
 	after := b.newBlock()
-	b.jumps = append(b.jumps, jumpTarget[E]{labels: []string{stmt.Label.Text()}, breakTo: after, tryDepth: len(b.tryStack)})
+	b.jumps = append(b.jumps, jumpTarget[E]{
+		labels:             []string{stmt.Label.Text()},
+		breakTo:            after,
+		tryDepth:           len(b.tryStack),
+		breakUsingDepth:    len(b.usingTryDepths),
+		continueUsingDepth: len(b.usingTryDepths),
+	})
 	b.statement(stmt.Statement)
 	b.popJump()
 	b.link(b.cur, after)
@@ -548,11 +687,90 @@ func (b *Builder[E]) labeledStatement(node *ast.Node) {
 }
 
 func (b *Builder[E]) pushJump(node *ast.Node, breakTo, continueTo *Block[E], loop *ast.Node) {
-	b.jumps = append(b.jumps, jumpTarget[E]{labels: labelsOf(node), breakTo: breakTo, continueTo: continueTo, loop: loop, breakable: true, tryDepth: len(b.tryStack)})
+	b.pushJumpWithUsing(node, breakTo, continueTo, loop, len(b.usingTryDepths), len(b.usingTryDepths))
+}
+
+func (b *Builder[E]) pushJumpWithUsing(node *ast.Node, breakTo, continueTo *Block[E], loop *ast.Node, breakUsingDepth, continueUsingDepth int) {
+	b.jumps = append(b.jumps, jumpTarget[E]{
+		labels:             labelsOf(node),
+		breakTo:            breakTo,
+		continueTo:         continueTo,
+		loop:               loop,
+		breakable:          true,
+		tryDepth:           len(b.tryStack),
+		breakUsingDepth:    breakUsingDepth,
+		continueUsingDepth: continueUsingDepth,
+	})
 }
 
 func (b *Builder[E]) popJump() {
 	b.jumps = b.jumps[:len(b.jumps)-1]
+}
+
+// emitJumpUnwind records disposal throws for any `for..of` (`IteratorClose`)
+// or `using` (`[Symbol.dispose]`) scopes exited by a `break`/`continue` in the
+// exact try-stack scope where each disposal runs, and emits one composed
+// `finallyCall` for intervening `try...finally` blocks. Returns true when at
+// least one `finally` was crossed (so callers must not add a direct bypass edge
+// to `dest`).
+func (b *Builder[E]) emitJumpUnwind(matchIndex int, isContinue bool) bool {
+	if b.catchFinally == nil || !b.cur.Reachable {
+		return false
+	}
+	target := b.jumps[matchIndex]
+	dest := target.breakTo
+	if isContinue {
+		dest = target.continueTo
+	}
+	recordDisposal := func(td int) {
+		// Disposal at tryDepth `td` runs after all `finally` blocks at depth >= td.
+		callID, catchDest := b.buildThrowCallAt(td)
+		for i := td; i < len(b.tryStack); i++ {
+			if f := b.tryStack[i]; f.hasFinally {
+				if callID < 0 {
+					callID = b.internCall(f.finallyID, -1, catchDest)
+				} else {
+					callID = b.internCall(f.finallyID, callID, nil)
+				}
+			}
+		}
+		if callID >= 0 {
+			b.emitCall(callID)
+		} else if catchDest != nil {
+			b.link(b.cur, catchDest)
+		}
+	}
+	stop := matchIndex
+	if isContinue {
+		stop = matchIndex + 1
+	}
+	for j := len(b.jumps) - 1; j >= stop; j-- {
+		if loop := b.jumps[j].loop; loop != nil && loop.Kind == ast.KindForOfStatement {
+			recordDisposal(b.jumps[j].tryDepth)
+		}
+	}
+	usingStart := target.breakUsingDepth
+	if isContinue {
+		usingStart = target.continueUsingDepth
+	}
+	for _, td := range b.usingTryDepths[usingStart:] {
+		recordDisposal(td)
+	}
+	callID := -1
+	for i := target.tryDepth; i < len(b.tryStack); i++ {
+		if f := b.tryStack[i]; f.hasFinally {
+			if callID < 0 {
+				callID = b.internCall(f.finallyID, -1, dest)
+			} else {
+				callID = b.internCall(f.finallyID, callID, nil)
+			}
+		}
+	}
+	if callID >= 0 {
+		b.emitCall(callID)
+		return true
+	}
+	return false
 }
 
 func (b *Builder[E]) makeBreak(label *ast.Node) {
@@ -573,7 +791,11 @@ func (b *Builder[E]) makeBreak(label *ast.Node) {
 			continue
 		}
 		b.jumps[i].broken = true
-		if b.branches != nil {
+		if b.catchFinally != nil {
+			if !b.emitJumpUnwind(i, false) {
+				b.link(b.cur, target.breakTo)
+			}
+		} else if b.branches != nil {
 			b.reachJump(target.breakTo, target.tryDepth)
 		} else {
 			b.link(b.cur, target.breakTo)
@@ -602,7 +824,11 @@ func (b *Builder[E]) makeContinue(label *ast.Node) {
 		}
 		if name == "" || slices.Contains(target.labels, name) {
 			b.loop(target.loop)
-			if b.branches != nil {
+			if b.catchFinally != nil {
+				if !b.emitJumpUnwind(i, true) {
+					b.link(b.cur, target.continueTo)
+				}
+			} else if b.branches != nil {
 				b.reachJump(target.continueTo, target.tryDepth)
 			} else {
 				b.link(b.cur, target.continueTo)
@@ -622,6 +848,15 @@ func (b *Builder[E]) makeReturn() {
 	if !b.cur.Reachable {
 		return
 	}
+	if b.catchFinally != nil {
+		if callID := b.buildReturnCall(); callID >= 0 {
+			b.emitCall(callID)
+		} else {
+			b.markFinal(b.cur)
+		}
+		b.makeUnreachable()
+		return
+	}
 	if i := b.returnFrame(); i >= 0 {
 		frame := b.tryStack[i]
 		frame.returnedAny = true
@@ -634,6 +869,18 @@ func (b *Builder[E]) makeReturn() {
 
 func (b *Builder[E]) makeThrow() {
 	if !b.cur.Reachable {
+		return
+	}
+	if b.catchFinally != nil {
+		callID, catchDest := b.buildThrowCallAt(len(b.tryStack))
+		if callID >= 0 {
+			b.emitCall(callID)
+		} else if catchDest != nil {
+			b.link(b.cur, catchDest)
+		} else {
+			b.markThrown(b.cur)
+		}
+		b.makeUnreachable()
 		return
 	}
 	if i := b.throwFrame(); i >= 0 {
@@ -651,6 +898,25 @@ func (b *Builder[E]) makeThrow() {
 // before the normal continuation resumes in a fresh block.
 func (b *Builder[E]) makeYield() {
 	if !b.cur.Reachable {
+		return
+	}
+	if b.catchFinally != nil {
+		if callID := b.buildReturnCall(); callID >= 0 {
+			b.emitCall(callID)
+		} else {
+			b.markFinal(b.cur)
+		}
+		callID, catchDest := b.buildThrowCallAt(len(b.tryStack))
+		if callID >= 0 {
+			b.emitCall(callID)
+		} else if catchDest != nil {
+			b.link(b.cur, catchDest)
+		} else {
+			b.markThrown(b.cur)
+		}
+		next := b.newBlock()
+		b.link(b.cur, next)
+		b.enter(next)
 		return
 	}
 	if i := b.returnFrame(); i >= 0 {

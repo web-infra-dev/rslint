@@ -449,6 +449,569 @@ v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
     h = done;
   } finally { return h; }
 }`},
+			// Array destructuring `IteratorClose`, `for..of` `break`, and `using` `break`
+			// can all throw after writing `h` inside `catch`, letting the write reach `finally`.
+			{Code: `function run(first: any, done: any, iter: Iterable<any>) {
+  let h = first;
+  try { throw 0; }
+  catch {
+    [h] = iter;
+    h = done;
+  } finally { return h; }
+}`},
+			{Code: `function run(first: any, done: any, gen: Iterable<any>) {
+  let h = first;
+  try { throw 0; }
+  catch {
+    for (const v of gen) { h = v; break; }
+    h = done;
+  } finally { return h; }
+}`},
+			{Code: `function run(first: any, next: any, done: any, res: any) {
+  let h = first;
+  try { throw 0; }
+  catch {
+    exit: {
+      using _r = res;
+      h = next;
+      break exit;
+    }
+    h = done;
+  } finally { return h; }
+}`},
+			// Writes inside a nested `finally` block can reach an enclosing `finally`
+			// when re-throwing a pending exception from the inner `catch` (both normal
+			// and forced-abrupt layouts).
+			{Code: `function f(a: () => void, b: () => void, c: () => void, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      y = 2;
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`},
+			{Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, use: (v: number) => void) {
+  let y = 0;
+  try {
+    d();
+  } catch {
+    try {
+      for (;;) { a(); }
+    } catch {
+      try {
+        b();
+        for (;;) {}
+      } catch {
+        c();
+        for (;;) {}
+      } finally {}
+      for (;;) {}
+    } finally {
+      y = 2;
+    }
+  } finally {
+    use(y);
+  }
+}`},
+			// Fixed-point convergence when a watched block is itself a catch-throw block.
+			{Code: `function f(a: () => void, pre: () => void, b: () => void, b2: () => void, c: () => void, d: () => void, cond: boolean, use: (v: number) => void) {
+  let x = 0;
+  try {
+    a();
+  } catch {
+    pre();
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L: {
+        try {
+          b2();
+        } catch {
+          x = 1;
+          c();
+          x = 4;
+        } finally {
+          if (cond) {
+            break L;
+          } else {
+            x = 5;
+          }
+        }
+        x = 3;
+      }
+      d();
+      x = 2;
+    }
+  } finally {
+    use(x);
+  }
+}`},
+			// `break` inside an inner `try` or `catch...finally` exiting an outer
+			// `for..of` or `using` scope still propagates `IteratorClose` / disposal
+			// throws to the enclosing `catch`'s `finally`.
+			{Code: `function f(a: () => void, iter: Iterable<number>, use: (v: number) => void) {
+  let x = 0;
+  try {
+    a();
+  } catch {
+    for (const item of iter) {
+      void item;
+      x = 1;
+      try {
+        break;
+      } catch {}
+    }
+    x = 2;
+  } finally {
+    use(x);
+  }
+}`},
+			{Code: `function f(a: () => void, bar: () => void, iter: Iterable<number>, use: (v: number) => void) {
+  let x = 0;
+  try {
+    a();
+  } catch {
+    for (const item of iter) {
+      void item;
+      try {
+        bar();
+      } catch {
+        break;
+      } finally {
+        x = 2;
+      }
+      x = 4;
+    }
+    x = 3;
+  } finally {
+    use(x);
+  }
+}`},
+			// Non-module script `var` / `function` writes target `globalThis` and can throw.
+			{Code: `"use strict";
+let x = 0;
+try {
+  foo();
+} catch {
+  x = 1;
+  var undefined = 2;
+  x = 3;
+} finally {
+  use(x);
+}`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
+			{Code: `"use strict";
+let x = 0;
+try {
+  foo();
+} catch {
+  var { undefined = (x = 1) } = {};
+  x = 3;
+} finally {
+  use(x);
+}`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
+			{Code: `"use strict";
+function f() {}
+Object.defineProperty(globalThis, "f", { writable: false });
+let x = 0;
+try {
+  foo();
+} catch {
+  x = 1;
+  f = 2;
+  x = 3;
+} finally {
+  use(x);
+}`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
+			// Destructuring entry `RequireObjectCoercible` throws before empty `{}` or computed keys.
+			{Code: `function f(foo: () => void, use: (v: number) => void) {
+  let x = 0;
+  try {
+    foo();
+  } catch {
+    const { a: {} = (x = 1, null as any) } = {} as any;
+    x = 2;
+  } finally {
+    use(x);
+  }
+}`},
+			{Code: `function f(foo: () => void, use: (v: number) => void) {
+  let x = 0;
+  try {
+    foo();
+  } catch {
+    const { a: { [(x = 2, "p")]: b } = (x = 1, null as any) } = {} as any;
+    void b;
+  } finally {
+    use(x);
+  }
+}`},
+			// Derived constructor `this` before `super()`, static computed `"prototype"`,
+			// and static field `DefineField` can all throw inside `catch`.
+			{Code: `class Base {}
+class Derived extends Base {
+  constructor(foo: () => void, use: (v: number) => void) {
+    let x = 0;
+    try {
+      foo();
+    } catch {
+      x = 1;
+      const self = this;
+      void self;
+      x = 2;
+    } finally {
+      use(x);
+    }
+  }
+}`},
+			{Code: `function f(foo: () => void, use: (v: number) => void) {
+  let x = 0;
+  try {
+    foo();
+  } catch {
+    x = 1;
+    class C {
+      static ["prototype"]() {}
+    }
+    void C;
+    x = 2;
+  } finally {
+    use(x);
+  }
+}`},
+			{Code: `function f(foo: () => void, use: (v: number) => void) {
+  let x = 0;
+  try {
+    foo();
+  } catch {
+    class C {
+      static {
+        Object.freeze(this);
+        x = 1;
+      }
+      static p = 2;
+    }
+    void C;
+    x = 2;
+  } finally {
+    use(x);
+  }
+}`},
+			// Writes inside `finally` whose value is observed after `continue` exits
+			// the `try`/`catch`.
+			{Code: `function f(foo: () => void, use: (v: number) => void) {
+  let x = 0;
+  for (let i = 0; i < 2; i++) {
+    if (i === 1) use(x);
+    try {
+      foo();
+    } catch {
+      continue;
+    } finally {
+      x = 2;
+    }
+    x = 3;
+  }
+}`},
+			// Write inside a nested `finally` inside an enclosing `finally` stays live
+			// when the enclosing `try`'s `catch` throws and re-throws to an outer `finally`.
+			{Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      try {
+        d();
+      } finally {
+        y = 2;
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`},
+			// Escaping `throw` and `return` from a nested `try` inside a `finally` block
+			// to an enclosing `try`'s `catch` or `finally` preserves `through` paths.
+			{Code: `function f(a: () => void, b: () => void, c: () => void, use: (v: number) => void) {
+  let x = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      x = 1;
+      c();
+    } finally {
+      try {
+        try {
+          throw new Error();
+        } finally {}
+      } catch {}
+    }
+    x = 3;
+  } finally {
+    use(x);
+  }
+}`},
+			{Code: `function f(a: () => void, b: () => void, c: () => void, use: (v: number) => void) {
+  let x = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      x = 1;
+      c();
+    } finally {
+      L: {
+        try {
+          try {
+            return;
+          } finally {}
+        } finally {
+          break L;
+        }
+      }
+    }
+    x = 3;
+  } finally {
+    use(x);
+  }
+}`},
+			// `finally` inside an outer `try` can implicitly throw to the outer `catch`
+			// even when the `finally` contains no tracked reads or explicit jumps.
+			{Code: `function f(a: () => void, bar: () => void, use: (v: number) => void) {
+  let x = 1;
+  L: {
+    try {
+      try {
+        a();
+        x = 5;
+      } catch {
+        break L;
+      } finally {
+        bar();
+      }
+    } catch {
+      use(x);
+    }
+  }
+  x = 4;
+  void x;
+}`},
+			// `break L` whose label `L` lies inside an enclosing `finally` still
+			// propagates the enclosing `finally`'s extra exit into inner `finally` writes.
+			{Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L: {
+        try {
+          d();
+        } catch {
+          break L;
+        } finally {
+          y = 2;
+        }
+        y = 4;
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`},
+			// Inner `finally` breaking to a label inside an enclosing `finally` running
+			// with `extraExit` propagates through jump-chain markers, catch-throw
+			// markers, and nested `resolveJumpAfter` chains.
+			{Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, cond: boolean, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L2: {
+        L1: {
+          try {
+            d();
+          } catch {
+            y = 1;
+            break L1;
+          } finally {
+            if (cond) {
+              break L2;
+            }
+          }
+        }
+        y = 5;
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`},
+			{Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, e: () => void, cond: boolean, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L2: {
+        try {
+          d();
+        } catch {
+          y = 1;
+          e();
+          y = 4;
+        } finally {
+          if (cond) {
+            break L2;
+          } else {
+            y = 6;
+          }
+        }
+        y = 5;
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`},
+			{Code: `function f(a: () => void, b: () => void, c: () => void, cond: boolean, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L2: {
+        L1: {
+          try {
+            try {
+              throw new Error();
+            } catch {
+              break L1;
+            } finally {
+              y = 2;
+            }
+          } finally {
+            if (cond) {
+              break L2;
+            }
+          }
+        }
+        y = 5;
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`},
+			// Unconditional `finally { break L2; }` (unreachable endBlock) still
+			// propagates enclosing `finally` `extraExit` back through `Throw(mid)`.
+			{Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, pre: () => void, g: () => void, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L2: {
+        try {
+          d();
+        } catch {
+          pre();
+          y = 1;
+          g();
+          y = 4;
+        } finally {
+          break L2;
+        }
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`},
+			// Innermost `finally` breaking to an ancestor `finally`'s label keeps
+			// writes before a throw in an intermediate `catch` live under the
+			// ancestor `finally`'s `extraExit`.
+			{Code: `function f(a0: () => void, b0: () => void, a: () => void, b: () => void, d: () => void, e: () => void, cond: boolean, use: (v: number) => void) {
+  let z = 0;
+  try {
+    a0();
+  } catch {
+    try {
+      b0();
+    } catch {
+      b0();
+    } finally {
+      L_outer: {
+        try {
+          a();
+        } catch {
+          z = 1;
+          b();
+          z = 2;
+        } finally {
+          try {
+            d();
+          } catch {
+            e();
+          } finally {
+            if (cond) break L_outer;
+          }
+        }
+        z = 5;
+      }
+    }
+    z = 3;
+  } finally {
+    use(z);
+  }
+}`},
 			// Outer `with` enclosing a nested function can intercept reads of outer parameters.
 			{Code: `function outer(obj: any, param: number) {
   with (obj) {
@@ -722,6 +1285,255 @@ v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
 }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessaryAssignment", Line: 6, Column: 5, EndLine: 6, EndColumn: 10},
+				},
+			},
+			// Immediately overwritten assignment in `catch` with no throwing operation
+			// between writes is still dead even when `finally` reads the variable.
+			{
+				Code: `function run(work: () => void, record: (v: number) => void) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    phase = 1;
+    phase = 2;
+  } finally { record(phase); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 5, Column: 5, EndLine: 5, EndColumn: 10},
+				},
+			},
+			// Safe local declarations, `void`, undecorated classes, and caught inner
+			// throws between two writes in `catch` cannot escape to outer `finally`.
+			{
+				Code: `function run(work: () => void, record: (v: number) => void) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    phase = 1;
+    const tmp = 2;
+    void tmp;
+    class View { static { const inner = 3; void inner; } }
+    void View;
+    phase = tmp;
+  } finally { record(phase); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 5, Column: 5, EndLine: 5, EndColumn: 10},
+				},
+			},
+			{
+				Code: `function run(work: () => void, recover: () => void, record: (v: number) => void) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    phase = 1;
+    try { recover(); } catch {}
+    phase = 2;
+  } finally { record(phase); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 5, Column: 5, EndLine: 5, EndColumn: 10},
+				},
+			},
+			// Multi-block `finally` that never reads `phase` does not keep an
+			// overwritten write live when the only read is after `finally`.
+			{
+				Code: `function run(work: () => void, recover: () => void, record: (v: number) => void, cond: boolean) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    phase = 1;
+    recover();
+    phase = 2;
+  } finally {
+    if (cond) {
+      phase = 9;
+    }
+  }
+  record(phase);
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 5, Column: 5, EndLine: 5, EndColumn: 10},
+				},
+			},
+			// `break` in `try` does not cross-contaminate `return` or `break` to an
+			// outer label in `catch`.
+			{
+				Code: `function f(cond: boolean, foo: () => void, cleanup: () => void) {
+  let x = 0;
+  L: {
+    try {
+      if (cond) break L;
+      foo();
+    } catch {
+      x = 1;
+      return 0;
+    } finally {
+      cleanup();
+    }
+  }
+  return x;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 8, Column: 7, EndLine: 8, EndColumn: 8},
+				},
+			},
+			{
+				Code: `function f(cond: boolean, foo: () => void, cleanup: () => void, use: (v: number) => void) {
+  let x = 0;
+  L1: {
+    L2: {
+      try {
+        if (cond) break L2;
+        foo();
+      } catch {
+        x = 1;
+        break L1;
+      } finally {
+        cleanup();
+      }
+    }
+    use(x);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 9, Column: 9, EndLine: 9, EndColumn: 10},
+				},
+			},
+			// `using` in a non-falling-through `switch` case does not leak disposal
+			// throws into a subsequent `case`.
+			{
+				Code: `function f(v: number, foo: () => void, getRes: () => any, use: (v: number) => void) {
+  let x = 0;
+  try {
+    foo();
+  } catch {
+    switch (v) {
+      case 1:
+        using r = getRes();
+        void r;
+        break;
+      case 2:
+        x = 1;
+        break;
+    }
+    x = 2;
+  } finally {
+    use(x);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 12, Column: 9, EndLine: 12, EndColumn: 10},
+				},
+			},
+			// Post-throw write in inner `catch` stays dead when inner `finally` is empty
+			// and outer `catch` overwrites the variable after the inner `try`.
+			{
+				Code: `function run(work: () => void, recover: () => void, record: (v: number) => void) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    try { work(); }
+    catch {
+      phase = 1;
+      recover();
+      phase = 2;
+    } finally {}
+    phase = 3;
+  } finally {
+    record(phase);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 9, Column: 7, EndLine: 9, EndColumn: 12},
+				},
+			},
+			// Conditional write in `catch` followed immediately by an unconditional
+			// overwrite is still dead when `finally` reads the variable.
+			{
+				Code: `function run(work: () => void, cond: boolean, record: (v: number) => void) {
+  let x = 0;
+  try { work(); }
+  catch {
+    if (cond) {
+      x = 1;
+    }
+    x = 2;
+  } finally {
+    record(x);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 6, Column: 7, EndLine: 6, EndColumn: 8},
+				},
+			},
+			// Non-throwing `break L` crossing an empty `finally {}` does not leak
+			// enclosing `outerLive` from an outer `catch`'s `finally`.
+			{
+				Code: `function f(a: () => void, b: () => void, use: (v: number) => void) {
+  let x = 0;
+  try {
+    a();
+  } catch {
+    L: {
+      try {
+        b();
+      } catch {
+        x = 1;
+        break L;
+      } finally {}
+    }
+    x = 2;
+  } finally {
+    use(x);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 10, Column: 9, EndLine: 10, EndColumn: 10},
+				},
+			},
+			// Destructured `catch` binding initialization in CatchEnvironment cannot throw.
+			{
+				Code: `function f(foo: () => void, use: (v: number) => void) {
+  let x = 0;
+  try {
+    foo();
+  } catch ({ a = (x = 1) }: any) {
+    x = 2;
+    void a;
+  } finally {
+    use(x);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 5, Column: 19, EndLine: 5, EndColumn: 20},
+				},
+			},
+			// Crossing nested `finally` blocks on `break L` composes `through`, so an
+			// inner `finally` that unconditionally overwrites `x` kills `x = 1` before
+			// the outer `finally` reads `x`.
+			{
+				Code: `function f(a: () => void, foo: () => void, use: (v: number) => void) {
+  let x = 0;
+  L: {
+    try {
+      a();
+    } catch {
+      try {
+        foo();
+      } catch {
+        x = 1;
+        break L;
+      } finally {
+        x = 2;
+      }
+    } finally {
+      use(x);
+    }
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 10, Column: 9, EndLine: 10, EndColumn: 10},
 				},
 			},
 			// `var` inside `static {}` is not a script global, so `/* exported v */` does not silence it.
@@ -1121,6 +1933,472 @@ var obj;`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessaryAssignment", Line: 1, Column: 102, EndLine: 1, EndColumn: 103},
 					{MessageId: "unnecessaryAssignment", Line: 1, Column: 109, EndLine: 1, EndColumn: 110},
+				},
+			},
+
+			// Writes inside `finally` whose value is observed after `break` exits
+			// the `try`/`catch` stay live, while an initial `let x = 0` unconditionally
+			// overwritten by `finally` on every path to `use(x)` is reported dead.
+			{
+				Code: `function f(use: (v: number) => void) {
+  let x = 0;
+  L: {
+    try {
+      throw new Error();
+    } catch {
+      break L;
+    } finally {
+      x = 2;
+    }
+  }
+  use(x);
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 2, Column: 7},
+				},
+			},
+			{
+				Code: `function f(foo: () => void, use: (v: number) => void) {
+  let x = 0;
+  L: {
+    try {
+      foo();
+    } catch {
+      break L;
+    } finally {
+      x = 2;
+    }
+    x = 3;
+  }
+  use(x);
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 2, Column: 7},
+				},
+			},
+			{
+				Code: `function f(a: () => void, use: (v: number) => void) {
+  let x = 0;
+  L: {
+    try {
+      a();
+      return;
+    } catch {
+      break L;
+    } finally {
+      x = 2;
+    }
+  }
+  use(x);
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 2, Column: 7},
+				},
+			},
+			// Round 7 Bug 1: synthetic ESLint-compatible fork on a safe write at
+			// `inner.catchEntry` must only observe `inner`'s own `finally`, never
+			// chaining out into enclosing `outer`'s `finally` (`y = 4` is dead).
+			{
+				Code: `function f(a: () => void, b: () => void, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    y = 4;
+    try {
+      b();
+      y = 9;
+    } catch {
+      y = 1;
+    } finally {
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 6, Column: 5},
+					{MessageId: "unnecessaryAssignment", Line: 11, Column: 7},
+				},
+			},
+			// Round 6 Bug 1: `y = 1` in `F1` (`break L1`) reaches `use(y)` through a
+			// later sibling `mid` whose nested `mid2` throws `g2()` -> `break L2`
+			// -> re-throws `c2()`. Only `y = 9` (lines 19, 22, 27), `y = 7` (line 30),
+			// and `y = 5` (lines 34, 36) are dead (wait: check each carefully).
+			{
+				Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, c2: () => void, d2: () => void, pre2: () => void, g2: () => void, cond2: boolean, cond3: boolean, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L1: {
+        try {
+          break L1;
+        } finally {
+          y = 1;
+        }
+      }
+      try {
+        d();
+        y = 9;
+      } catch {
+        c2();
+        y = 9;
+      } finally {
+        L2: {
+          try {
+            d2();
+            y = 9;
+          } catch {
+            if (cond3) {
+              y = 7;
+              pre2();
+            } else {
+              g2();
+              y = 5;
+            }
+            y = 5;
+          } finally {
+            if (cond2) break L2;
+            else y = 6;
+          }
+        }
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 35, Column: 15},
+				},
+			},
+			// Round 6 Bug 2: `y = 1` inside enclosing `T`'s `catch` stays live when
+			// nested `mid` preserves `y` through `g2() -> break L2 -> re-throw c2()`.
+			{
+				Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, c2: () => void, d2: () => void, pre2: () => void, g2: () => void, h: () => void, cond2: boolean, cond3: boolean, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      try {
+        h();
+        y = 9;
+      } catch {
+        y = 1;
+        try {
+          d();
+          y = 9;
+        } catch {
+          c2();
+          y = 9;
+        } finally {
+          L2: {
+            try {
+              d2();
+              y = 9;
+            } catch {
+              if (cond3) {
+                y = 7;
+                pre2();
+              } else {
+                g2();
+                y = 5;
+              }
+              y = 5;
+            } finally {
+              if (cond2) break L2;
+              else y = 6;
+            }
+          }
+        }
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 33, Column: 17},
+				},
+			},
+			// Round 6 Bug 3: `break L1` exit liveness (`use(y)`) on `F0` must not
+			// leak across `F0`'s entry back into `F0`'s `catch` (`y = 1` is dead).
+			{
+				Code: `function f(a: () => void, b: () => void, c: () => void, h: () => void, d2: () => void, pre2: () => void, g2: () => void, cond1: boolean, cond2: boolean, cond3: boolean, use: (v: number) => void) {
+  let y = 0;
+  let z = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L1: {
+        try {
+          if (cond1) break L1;
+          h();
+        } catch {
+          y = 1;
+        } finally {
+          L2: {
+            try {
+              d2();
+              y = 9;
+            } catch {
+              if (cond3) {
+                y = 7;
+                pre2();
+              } else {
+                g2();
+                y = 5;
+              }
+              y = 5;
+            } finally {
+              if (cond2) break L2;
+              else y = 6;
+            }
+          }
+        }
+        y = 8;
+      }
+      use(y);
+    }
+  } finally {
+    use(z);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 17, Column: 11},
+					{MessageId: "unnecessaryAssignment", Line: 29, Column: 17},
+				},
+			},
+			// Round 5 Bug 1: summarized nested `try`/`catch` inside `mid`'s `catch`
+			// must still be marked when `Throw(mid)` grows via `extraLiveIn` even
+			// though `y = 5` kills `y` right after the inner `try`.
+			{
+				Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, pre: () => void, h: () => void, g: () => void, cond: boolean, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L2: {
+        try {
+          d();
+        } catch {
+          pre();
+          try {
+            h();
+          } catch {
+            y = 1;
+            g();
+            y = 4;
+          }
+          y = 5;
+        } finally {
+          if (cond) {
+            break L2;
+          } else {
+            y = 6;
+          }
+        }
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 21, Column: 13},
+				},
+			},
+			// Same as above when the inner `try` has an empty `try` and throwing `finally`.
+			{
+				Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, pre: () => void, g: () => void, cond: boolean, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L2: {
+        try {
+          d();
+        } catch {
+          pre();
+          try {} finally {
+            y = 1;
+            g();
+            y = 4;
+          }
+          y = 5;
+        } finally {
+          if (cond) {
+            break L2;
+          } else {
+            y = 6;
+          }
+        }
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 19, Column: 13},
+				},
+			},
+			// Write before summarized inner `try` stays live when `g()` inside the
+			// inner `catch` throws to `mid` without overwriting `y` first.
+			{
+				Code: `function f(a: () => void, b: () => void, c: () => void, d: () => void, pre: () => void, h: () => void, g: () => void, cond: boolean, use: (v: number) => void) {
+  let y = 0;
+  try {
+    a();
+  } catch {
+    try {
+      b();
+    } catch {
+      c();
+    } finally {
+      L2: {
+        try {
+          d();
+        } catch {
+          pre();
+          y = 1;
+          try {
+            h();
+          } catch {
+            g();
+            y = 4;
+          }
+          y = 5;
+        } finally {
+          if (cond) {
+            break L2;
+          } else {
+            y = 6;
+          }
+        }
+      }
+    }
+    y = 3;
+  } finally {
+    use(y);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 21, Column: 13},
+				},
+			},
+			// Round 5 Bug 2: `extraLiveIn` must not be exported from a `finally`'s
+			// abrupt entry (`finallyEntry`), or `break L` exit liveness leaks into
+			// `return 0;` targeting `finallyEntry`.
+			{
+				Code: `function f(a: () => void, cond: boolean, cond2: boolean, cond3: boolean, use: (v: number) => void) {
+  let y = 0;
+  let z = 0;
+  L: {
+    try {
+      if (cond) {
+        break L;
+      }
+      a();
+      return 0;
+    } catch {
+      L2: {
+        try {
+          if (cond3) break L2;
+        } finally {
+          y = 1;
+          if (cond2) return 0;
+          y = 4;
+        }
+      }
+      return z;
+    } finally {
+    }
+  }
+  use(y);
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 16, Column: 11},
+					{MessageId: "unnecessaryAssignment", Line: 18, Column: 11},
+				},
+			},
+			// `break L` exit liveness on `F_r` must not leak back into `F_r`'s own
+			// `catch` (`x = 1` is dead because `b()` throwing re-throws past `use(x)`),
+			// while still marking `x = 10` inside `mid`'s `catch` live.
+			{
+				Code: `function f(a0: () => void, b0: () => void, a: () => void, b: () => void, d: () => void, e: () => void, c1: boolean, c2: boolean, use: (v: number) => void) {
+  let x = 0;
+  let z = 0;
+  try {
+    a0();
+  } catch {
+    try {
+      b0();
+    } catch {
+      b0();
+    } finally {
+      L: {
+        try {
+          if (c1) break L;
+          a();
+        } catch {
+          x = 1;
+          b();
+          x = 2;
+        } finally {
+          L2: {
+            try {
+              d();
+            } catch {
+              x = 10;
+              e();
+              x = 20;
+            } finally {
+              if (c2) break L2;
+            }
+          }
+        }
+      }
+      use(x);
+    }
+    z = 3;
+  } finally {
+    use(z);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 17, Column: 11},
 				},
 			},
 
@@ -1582,6 +2860,144 @@ export function render(first: any, next: any, done: any) {
 }`,
 			Tsx: true,
 		},
+		// Nested `try`/`catch`/`finally` where an exception in inner `catch`
+		// propagates through inner `finally` to an outer `finally` (even when outer
+		// `normalEntry` is unreachable due to outer `try` returning and outer `catch`
+		// throwing).
+		{
+			Code: `/** @jsx h */
+export function run(work: any, recover: any, release: any, record: any, first: any, next: any, done: any) {
+  let h = first;
+  try {
+    return work();
+  } catch (error) {
+    try { return work(); }
+    catch {
+      h = next;
+      recover();
+      h = done;
+    } finally {
+      try { release(); } catch {}
+    }
+    throw error;
+  } finally {
+    record(<div />);
+  }
+}`,
+			Tsx: true,
+		},
+		// Nested `finally` that can throw (`release()`) before overwriting `h` still
+		// lets `h = next` reach the outer `finally`.
+		{
+			Code: `/** @jsx h */
+export function run(work: any, recover: any, release: any, record: any, first: any, next: any, done: any, other: any) {
+  let h = first;
+  try {
+    work();
+  } catch {
+    try { work(); }
+    catch {
+      h = next;
+      recover();
+      h = done;
+    } finally {
+      release();
+      h = other;
+    }
+    h = done;
+  } finally {
+    record(<div />);
+  }
+}`,
+			Tsx: true,
+		},
+		// `finally` transferring control via `break` or `continue` to a classic JSX
+		// read outside the `finally` source range keeps `h = next` live.
+		{
+			Code: `/** @jsx h */
+export function run(work: any, recover: any, first: any, next: any, done: any) {
+  let h = first;
+  exit: {
+    try { work(); }
+    catch { h = next; recover(); h = done; }
+    finally { break exit; }
+  }
+  return <div />;
+}`,
+			Tsx: true,
+		},
+		{
+			Code: `/** @jsx h */
+export function run(work: any, recover: any, record: any, items: any[], first: any, next: any, done: any) {
+  let h = first;
+  for (const item of items) {
+    if (item) record(<div />);
+    try { work(item); }
+    catch { h = next; recover(); h = done; }
+    finally { continue; }
+  }
+  return <div />;
+}`,
+			Tsx: true,
+		},
+		// Combined: nested `try`/`catch`/`finally` inside outer `finally { break exit; }`.
+		{
+			Code: `/** @jsx h */
+export function run(work: any, recover: any, release: any, first: any, next: any, done: any) {
+  let h = first;
+  exit: {
+    try {
+      return work();
+    } catch (error) {
+      try { return work(); }
+      catch {
+        h = next;
+        recover();
+        h = done;
+      } finally {
+        try { release(); } catch {}
+      }
+      throw error;
+    } finally {
+      break exit;
+    }
+  }
+  return <div />;
+}`,
+			Tsx: true,
+		},
+		// `break exit` inside `catch` still runs `finally` before jumping out.
+		{
+			Code: `/** @jsx h */
+export function run(work: any, record: any, first: any, next: any) {
+  let h = first;
+  exit: {
+    try { work(); }
+    catch {
+      h = next;
+      break exit;
+    } finally {
+      record(<div />);
+    }
+  }
+}`,
+			Tsx: true,
+		},
+		// Classic JSX factory/fragment lookup before attributes or children can throw.
+		{
+			Code: `export function f(foo: () => void, use: (v: number) => void) {
+  let x = 0;
+  try {
+    foo();
+  } catch {
+    x = 1;
+    <>{x = 2}</>;
+  } finally {
+    use(x);
+  }
+}`,
+			Tsx: true,
+		},
 		// Deferred JSX inside a static arrow or static getter still captures outer `h`.
 		{
 			Code: `/** @jsx h */
@@ -1871,6 +3287,87 @@ class View {
 			Tsx: true,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unnecessaryAssignment", Line: 6, Column: 5},
+			},
+		},
+		// `finally` unconditionally overwrites `h` before reading `<div />`,
+		// so writes in `catch` cannot reach the read.
+		{
+			Code: `/** @jsx h */
+export function run(work: any, recover: any, record: any, first: any, next: any, done: any, other: any) {
+  let h = first;
+  try {
+    work();
+  } catch {
+    h = next;
+    recover();
+    h = done;
+  } finally {
+    h = other;
+    record(<div />);
+  }
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 3, Column: 7},
+				{MessageId: "unnecessaryAssignment", Line: 7, Column: 5},
+				{MessageId: "unnecessaryAssignment", Line: 9, Column: 5},
+			},
+		},
+		// Nested `try`/`catch`/`finally` without abrupt `return`/`throw`: `h = next`
+		// reaches outer `finally` when `recover()` throws, while `h = done` on line 11
+		// is unconditionally overwritten by line 15 after the non-throwing inner `finally`.
+		{
+			Code: `/** @jsx h */
+export function run(work: any, recover: any, release: any, record: any, first: any, next: any, done: any) {
+  let h = first;
+  try {
+    work();
+  } catch {
+    try { work(); }
+    catch {
+      h = next;
+      recover();
+      h = done;
+    } finally {
+      try { release(); } catch {}
+    }
+    h = done;
+  } finally {
+    record(<div />);
+  }
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 11, Column: 7},
+			},
+		},
+		// Inner `finally` unconditionally overwrites `h` before `release()` can throw,
+		// so `h = next` and `h = done` in inner `catch` cannot reach outer `finally`.
+		{
+			Code: `/** @jsx h */
+export function run(work: any, recover: any, release: any, record: any, first: any, next: any, done: any, other: any) {
+  let h = first;
+  try {
+    work();
+  } catch {
+    try { work(); }
+    catch {
+      h = next;
+      recover();
+      h = done;
+    } finally {
+      h = other;
+      release();
+    }
+    h = done;
+  } finally {
+    record(<div />);
+  }
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 9, Column: 7},
+				{MessageId: "unnecessaryAssignment", Line: 11, Column: 7},
 			},
 		},
 	}

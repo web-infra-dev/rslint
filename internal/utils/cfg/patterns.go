@@ -21,7 +21,18 @@ func (b *Builder[E]) patternReads(node *ast.Node) {
 		// had before the assignment.
 		b.read(node)
 		if isThrowableIdentifier(node) {
-			b.firstThrowableFork()
+			if cf := b.catchFinally; cf == nil ||
+				b.withDepth > 0 || cf.safeWrite == nil || !cf.safeWrite(node) {
+				b.firstThrowableFork()
+			} else if cf.activeFrame != nil && cf.activeFrame.catchEntry != nil &&
+				!cf.activeFrame.thrownForked && b.cur == cf.activeFrame.catchEntry {
+				cf.activeFrame.thrownForked = true
+				b.emitCall(b.internCall(cf.activeFrame.finallyID, -1, nil))
+			}
+		}
+		if b.withDepth > 0 {
+			// `ResolveBinding` inside `with` invokes `HasBinding` (Proxy `has`).
+			b.emitCatchThrow()
 		}
 
 	case ast.KindParenthesizedExpression:
@@ -45,14 +56,53 @@ func (b *Builder[E]) patternReads(node *ast.Node) {
 	}
 }
 
+// emitReadWriteTargetThrow records a catch-throw point when a compound,
+// logical-assignment, or update target is an identifier whose read can throw
+// (TDZ, unresolved global, or `with`). Member targets already threw in
+// patternReads via accessOrCall.
+func (b *Builder[E]) emitReadWriteTargetThrow(node *ast.Node) {
+	if !b.needsCatchThrow() {
+		return
+	}
+	id := unwrapAssignmentTarget(node)
+	if id != nil && id.Kind == ast.KindIdentifier &&
+		(b.withDepth > 0 || b.safeRead == nil || !b.safeRead(id)) {
+		b.emitCatchThrow()
+	}
+}
+
+func unwrapAssignmentTarget(node *ast.Node) *ast.Node {
+	for node != nil {
+		switch node.Kind {
+		case ast.KindParenthesizedExpression:
+			node = node.AsParenthesizedExpression().Expression
+		case ast.KindNonNullExpression:
+			node = node.AsNonNullExpression().Expression
+		case ast.KindAsExpression:
+			node = node.AsAsExpression().Expression
+		case ast.KindSatisfiesExpression:
+			node = node.AsSatisfiesExpression().Expression
+		case ast.KindTypeAssertionExpression:
+			node = node.AsTypeAssertion().Expression
+		default:
+			return node
+		}
+	}
+	return nil
+}
+
 // patternWrites emits the write of an identifier assignment target after its
-// assigned expression. Member targets write no variable.
+// assigned expression. Member targets write no variable, but `PutValue` on a
+// member target can invoke a setter or Proxy `set` trap after the RHS runs.
 func (b *Builder[E]) patternWrites(node *ast.Node) {
 	if node == nil {
 		return
 	}
 	switch node.Kind {
 	case ast.KindIdentifier:
+		if b.needsCatchThrow() && (b.withDepth > 0 || b.catchFinally.safeWrite == nil || !b.catchFinally.safeWrite(node)) {
+			b.emitCatchThrow()
+		}
 		b.write(node)
 
 	case ast.KindParenthesizedExpression:
@@ -69,6 +119,9 @@ func (b *Builder[E]) patternWrites(node *ast.Node) {
 
 	case ast.KindTypeAssertionExpression:
 		b.patternWrites(node.AsTypeAssertion().Expression)
+
+	default:
+		b.emitCatchThrow()
 	}
 }
 
@@ -84,7 +137,17 @@ func (b *Builder[E]) patternBind(node *ast.Node) {
 	case ast.KindIdentifier:
 		b.read(node)
 		if isThrowableIdentifier(node) {
-			b.firstThrowableFork()
+			if cf := b.catchFinally; cf == nil ||
+				b.withDepth > 0 || cf.safeWrite == nil || !cf.safeWrite(node) {
+				b.firstThrowableFork()
+			} else if cf.activeFrame != nil && cf.activeFrame.catchEntry != nil &&
+				!cf.activeFrame.thrownForked && b.cur == cf.activeFrame.catchEntry {
+				cf.activeFrame.thrownForked = true
+				b.emitCall(b.internCall(cf.activeFrame.finallyID, -1, nil))
+			}
+		}
+		if b.needsCatchThrow() && (b.withDepth > 0 || b.catchFinally.safeWrite == nil || !b.catchFinally.safeWrite(node)) {
+			b.emitCatchThrow()
 		}
 		b.write(node)
 
@@ -107,44 +170,66 @@ func (b *Builder[E]) patternBind(node *ast.Node) {
 		b.patternBind(node.AsTypeAssertion().Expression)
 
 	case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
+		// Entering a destructuring pattern validates RequireObjectCoercible /
+		// GetIterator before any computed key or nested element evaluates.
+		b.emitCatchThrow()
 		pattern := node.AsBindingPattern()
-		if pattern.Elements == nil {
-			return
+		if pattern.Elements != nil {
+			for _, element := range pattern.Elements.Nodes {
+				binding := element.AsBindingElement()
+				if binding == nil {
+					continue
+				}
+				if binding.PropertyName != nil && binding.PropertyName.Kind == ast.KindComputedPropertyName {
+					b.expr(binding.PropertyName.AsComputedPropertyName().Expression)
+					if !b.lastSafePrimitive {
+						b.emitCatchThrow()
+					}
+				}
+				// Property lookup / iterator.next() / rest copy can throw before binding.
+				b.emitCatchThrow()
+				b.bindWithDefault(binding.Name(), binding.Initializer)
+			}
 		}
-		for _, element := range pattern.Elements.Nodes {
-			binding := element.AsBindingElement()
-			if binding == nil {
-				continue
-			}
-			if binding.PropertyName != nil && binding.PropertyName.Kind == ast.KindComputedPropertyName {
-				b.expr(binding.PropertyName.AsComputedPropertyName().Expression)
-			}
-			b.bindWithDefault(binding.Name(), binding.Initializer)
+		if node.Kind == ast.KindArrayBindingPattern {
+			// Array destructuring invokes IteratorClose when leaving the pattern.
+			b.emitCatchThrow()
 		}
 
 	case ast.KindObjectLiteralExpression:
+		b.emitCatchThrow()
 		for _, property := range node.AsObjectLiteralExpression().Properties.Nodes {
 			switch property.Kind {
 			case ast.KindPropertyAssignment:
 				assignment := property.AsPropertyAssignment()
 				if name := assignment.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
 					b.expr(name.AsComputedPropertyName().Expression)
+					if !b.lastSafePrimitive {
+						b.emitCatchThrow()
+					}
 				}
+				b.emitCatchThrow()
 				b.patternBind(assignment.Initializer)
 			case ast.KindShorthandPropertyAssignment:
 				shorthand := property.AsShorthandPropertyAssignment()
+				b.emitCatchThrow()
 				b.bindWithDefault(shorthand.Name(), shorthand.ObjectAssignmentInitializer)
 			case ast.KindSpreadAssignment:
+				b.emitCatchThrow()
 				b.patternBind(property.AsSpreadAssignment().Expression)
 			}
 		}
 
 	case ast.KindArrayLiteralExpression:
+		b.emitCatchThrow()
 		for _, element := range node.AsArrayLiteralExpression().Elements.Nodes {
+			b.emitCatchThrow()
 			b.patternBind(element)
 		}
+		b.emitCatchThrow()
 
 	case ast.KindSpreadElement:
+		b.emitCatchThrow()
 		b.patternBind(node.AsSpreadElement().Expression)
 
 	case ast.KindBinaryExpression:
@@ -156,8 +241,10 @@ func (b *Builder[E]) patternBind(node *ast.Node) {
 		b.expr(node)
 
 	default:
-		// A member target such as `obj.x` or `obj[k]` evaluates its receiver.
+		// A member target such as `obj.x` or `obj[k]` evaluates its receiver
+		// and then performs PutValue (which can invoke a setter or Proxy trap).
 		b.expr(node)
+		b.emitCatchThrow()
 	}
 }
 
