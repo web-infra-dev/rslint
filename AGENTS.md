@@ -5,6 +5,7 @@ Repository skills follow the rules below. Explicit user instructions take preced
 ## Branches
 
 - Before editing, inspect `git status --short --branch`. Use a dedicated `<type>/<short-kebab-case>` branch (`feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `perf`); create one if on the default branch. Continue existing task branches and preserve unrelated work.
+- Check out or refresh the `typescript-go` submodule (new worktrees, changed pinned commit) with `bash tools/sync-typescript-go.sh`; it skips `tsc/testdata`, which only typescript-go's own tests need (`--full` restores it).
 
 ## Local verification
 
