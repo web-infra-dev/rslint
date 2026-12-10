@@ -102,6 +102,9 @@ func executeObservation(
 	if len(loads) == 1 {
 		singleUnitAutofixCache = autofixCache
 	}
+	if singleUnitAutofixCache != nil {
+		defer singleUnitAutofixCache.releasePendingProgramRefs()
+	}
 	prepare := func(i int, reservation *programReservation, unitCache *autofixNativeCache) (preparedObservation, error) {
 		load := loads[i]
 		loads[i] = GenerationLoad{}
@@ -168,6 +171,7 @@ func executeObservation(
 	if stopOnTargetSyntaxErrors {
 		prepared = make([]preparedObservation, len(loads))
 		defer func() {
+			singleUnitAutofixCache.releasePendingProgramRefs()
 			for _, work := range prepared {
 				clear(work.loadedASTs)
 				if work.lease != nil {
@@ -221,7 +225,7 @@ func executeObservation(
 			}
 		}
 		results[i], errs[i] = executePreparedObservation(ctx, work, snapshot, policy, dispatcher,
-			planChanges, stopOnTargetSyntaxErrors)
+			planChanges, stopOnTargetSyntaxErrors, unitCache)
 	}
 	if plan.SingleThreaded || len(loads) <= 1 {
 		for i := range loads {
@@ -256,14 +260,16 @@ func executeObservation(
 	}
 	for _, err := range errs {
 		if err != nil {
-			if singleUnitAutofixCache != nil {
-				singleUnitAutofixCache.pending = nil
-			}
+			singleUnitAutofixCache.discardPending()
 			return result, err
 		}
 	}
 	if singleUnitAutofixCache != nil {
-		singleUnitAutofixCache.commitPending()
+		if planChanges && len(result.fixTexts) > 0 {
+			singleUnitAutofixCache.commitPending()
+		} else {
+			singleUnitAutofixCache.discardPending()
+		}
 	}
 	transferred = true
 	return result, nil

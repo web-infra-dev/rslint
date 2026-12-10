@@ -218,10 +218,12 @@ func executePreparedObservation(
 	dispatcher EslintPluginDispatcher,
 	planChanges bool,
 	stopOnTargetSyntaxErrors bool,
+	autofixCache *autofixNativeCache,
 ) (observationUnitExecution, error) {
 	var err error
 	lease := prepared.lease
 	defer lease.close()
+	defer autofixCache.releasePendingProgramRefs()
 	nativeWork := prepared.native
 	defer nativeWork.close()
 	pluginWork := prepared.plugin
@@ -258,7 +260,11 @@ func executePreparedObservation(
 				snapshot,
 				diagnostics,
 			)
+			if runErr == nil && len(execution.fixTexts) > 0 {
+				autofixCache.materializePendingPrograms()
+			}
 		}
+		autofixCache.releasePendingProgramRefs()
 		execution.detachDiagnosticSources()
 		pluginWork.closeTypes()
 		lease.close()
@@ -300,7 +306,11 @@ func executePreparedObservation(
 			if err != nil {
 				return execution, err
 			}
+			if len(execution.fixTexts) > 0 {
+				autofixCache.materializePendingPrograms()
+			}
 		}
+		autofixCache.releasePendingProgramRefs()
 		pluginWork.fixCandidates = nil
 		prepared.readFixText = nil
 		execution.detachDiagnosticSources()

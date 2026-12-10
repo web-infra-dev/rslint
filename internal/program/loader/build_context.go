@@ -380,7 +380,59 @@ type programExtendedConfigCache struct {
 }
 
 type programExtendedConfigGeneration struct {
-	entries sync.Map // exact fileName -> *tsoptions.ExtendedConfigCacheEntry
+	entries sync.Map // exact fileName -> *cachedExtendedConfigEntry
+}
+
+type cachedExtendedConfigEntry struct {
+	entry *tsoptions.ExtendedConfigCacheEntry
+	deps  []string
+}
+
+type extendedConfigDepTrackingFS struct {
+	vfs.FS
+	mu   sync.Mutex
+	seen map[string]struct{}
+	deps []string
+}
+
+func (d *extendedConfigDepTrackingFS) record(path string) {
+	if path == "" {
+		return
+	}
+	d.mu.Lock()
+	if _, exists := d.seen[path]; !exists {
+		if d.seen == nil {
+			d.seen = make(map[string]struct{})
+		}
+		d.seen[path] = struct{}{}
+		d.deps = append(d.deps, path)
+	}
+	d.mu.Unlock()
+}
+
+func (d *extendedConfigDepTrackingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	d.record(path.AsString())
+	return d.FS.ReadFile(path)
+}
+
+func (d *extendedConfigDepTrackingFS) FileExists(path tspath.RootedFilePath) bool {
+	d.record(path.AsString())
+	return d.FS.FileExists(path)
+}
+
+type extendedConfigDepCollector struct {
+	inner   *programExtendedConfigCache
+	tracker *extendedConfigDepTrackingFS
+}
+
+func (c *extendedConfigDepCollector) GetExtendedConfig(
+	fileName tspath.RootedFilePath,
+	path tspath.PathKey,
+	resolutionStack []tspath.PathKey,
+	fs vfs.FS,
+) *tsoptions.ExtendedConfigCacheEntry {
+	c.tracker.record(fileName.AsString())
+	return c.inner.GetExtendedConfig(fileName, path, resolutionStack, c.tracker)
 }
 
 var _ tsoptions.ExtendedConfigCache = (*programExtendedConfigCache)(nil)
@@ -392,19 +444,59 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 	fs vfs.FS,
 ) *tsoptions.ExtendedConfigCacheEntry {
 	key := fileName.AsString()
-	c.metadataFS.registerTSConfig(key)
-	generation := c.metadataFS.extendedConfigGeneration.Load()
-	if cached, ok := generation.entries.Load(key); ok {
-		return mustExtendedConfigCacheEntry(cached)
+	f := c.metadataFS
+	f.registerTSConfig(key)
+
+	if !f.probe.hasEntries() {
+		generation := f.extendedConfigGeneration.Load()
+		if cached, ok := generation.entries.Load(key); ok {
+			return mustCachedExtendedConfigEntry(cached).entry
+		}
+		tracker := &extendedConfigDepTrackingFS{FS: fs}
+		tracker.record(key)
+		collector := &extendedConfigDepCollector{inner: c, tracker: tracker}
+		candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, tracker, collector)
+		wrapped := &cachedExtendedConfigEntry{entry: candidate, deps: tracker.deps}
+		actual, _ := generation.entries.LoadOrStore(key, wrapped)
+		return mustCachedExtendedConfigEntry(actual).entry
 	}
 
+	// Overlay sessions keep parsed extended configs isolated from baseState so
+	// overlay-supplied options (including through transitive extends or symlinked
+	// package.json resolution) can never leak into later generations.
+	localGen := f.extendedConfigGeneration.Load()
+	if cached, ok := localGen.entries.Load(key); ok {
+		return mustCachedExtendedConfigEntry(cached).entry
+	}
+	if f.baseState != nil && !f.probe.addsNewFileOrPackageJSON() && !f.isOverlaid(key) {
+		if baseGen := f.baseState.extendedConfigGeneration.Load(); baseGen != nil {
+			if cached, ok := baseGen.entries.Load(key); ok {
+				baseEntry := mustCachedExtendedConfigEntry(cached)
+				clean := true
+				for _, dep := range baseEntry.deps {
+					if f.isOverlaid(dep) {
+						clean = false
+						break
+					}
+				}
+				if clean {
+					return baseEntry.entry
+				}
+				f.usedLocalOverlayMetadata.Store(true)
+			}
+		}
+	}
+	if f.isOverlaid(key) {
+		f.usedLocalOverlayMetadata.Store(true)
+	}
 	candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, fs, c)
-	actual, _ := generation.entries.LoadOrStore(key, candidate)
-	return mustExtendedConfigCacheEntry(actual)
+	wrapped := &cachedExtendedConfigEntry{entry: candidate}
+	actual, _ := localGen.entries.LoadOrStore(key, wrapped)
+	return mustCachedExtendedConfigEntry(actual).entry
 }
 
-func mustExtendedConfigCacheEntry(value any) *tsoptions.ExtendedConfigCacheEntry {
-	entry, ok := value.(*tsoptions.ExtendedConfigCacheEntry)
+func mustCachedExtendedConfigEntry(value any) *cachedExtendedConfigEntry {
+	entry, ok := value.(*cachedExtendedConfigEntry)
 	if !ok {
 		panic("program extended config cache contains an unexpected value")
 	}
@@ -426,6 +518,7 @@ func mustExtendedConfigCacheEntry(value any) *tsoptions.ExtendedConfigCacheEntry
 // Realpath) is isolated inside the generation-local state so intermediate
 // autofix rounds can never leak overlay bytes into shared metadata caches.
 type programMetadataFS struct {
+	usedLocalOverlayMetadata atomic.Bool
 	*programSourceFS
 	*programMetadataState
 	baseState  *programMetadataState
@@ -515,6 +608,7 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 	overlaid := f.isOverlaid(key)
 	state := f.baseState
 	if overlaid {
+		f.usedLocalOverlayMetadata.Store(true)
 		state = f.programMetadataState
 	}
 	return state.read(fileName)
@@ -661,31 +755,4 @@ func (f *programSourceFS) Remove(path tspath.RootedPath) error {
 func (f *programSourceFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
 	defer f.afterWrite(true)
 	return f.FS.Chtimes(path, aTime, mTime)
-}
-
-func (f *programMetadataFS) invalidatedByProbe(probe *overlayProbe) bool {
-	if f == nil || f.programMetadataState == nil || !probe.hasEntries() {
-		return false
-	}
-	invalidated := false
-	checkMap := func(m *sync.Map) bool {
-		m.Range(func(key, _ any) bool {
-			if path, ok := key.(string); ok && probe.hasVirtualFile(path) {
-				invalidated = true
-				return false
-			}
-			return true
-		})
-		return invalidated
-	}
-	if checkMap(&f.programMetadataState.configPaths) {
-		return true
-	}
-	if gen := f.programMetadataState.generation.Load(); gen != nil && checkMap(&gen.entries) {
-		return true
-	}
-	if extGen := f.programMetadataState.extendedConfigGeneration.Load(); extGen != nil && checkMap(&extGen.entries) {
-		return true
-	}
-	return false
 }
