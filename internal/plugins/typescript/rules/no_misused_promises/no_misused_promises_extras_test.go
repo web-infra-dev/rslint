@@ -122,7 +122,7 @@ runSync("job", async () => {});
 `,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnArgument", Line: 8}},
 			},
-			// >8 arguments exercising heap fallback for touched/seenType slices.
+			// >8 arguments exercising heap fallback for states/seenType slices.
 			{
 				Code: `
 declare function manyArgs(
@@ -134,22 +134,37 @@ manyArgs(x, x, x, x, x, x, x, x, x, async () => {});
 `,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnArgument", Line: 7}},
 			},
+			// Variadic rest-array overload cancellation on leading Promise-accepting parameter.
+			{
+				Code: `
+interface MixedVariadic {
+  (first: () => Promise<void>, ...rest: Array<() => void>): void;
+  (...all: Array<() => void>): void;
+}
+declare const runMixed: MixedVariadic;
+runMixed(
+  async () => {},
+  async () => {},
+);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnArgument", Line: 9}},
+			},
 		})
 }
 
-func runNoMisusedPromisesBenchmark(b *testing.B, fileName string, code string) {
-	b.Helper()
+func prepareNoMisusedPromisesLintPlan(tb testing.TB, fileName string, code string) *linter.LintPlan {
+	tb.Helper()
 	root := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(root.Dir, fileName)
 	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
 	host := utils.CreateCompilerHost(root.Dir, fs)
 	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	if err != nil {
-		b.Fatal(err)
+		tb.Fatal(err)
 	}
 	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	if sourceFile == nil {
-		b.Fatalf("source file %q not loaded", filePath)
+		tb.Fatalf("source file %q not loaded", filePath)
 	}
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
 	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
@@ -167,6 +182,205 @@ func runNoMisusedPromisesBenchmark(b *testing.B, fileName string, code string) {
 		},
 	})
 	if err != nil {
+		tb.Fatal(err)
+	}
+	return lintPlan
+}
+
+func buildObjectLiteralReturnsFixture(count int) string {
+	var sb strings.Builder
+	for i := range count {
+		fmt.Fprintf(&sb, "export function defaults%d() { return { a: 1, b: 2, c: 3, d: 4 }; }\n", i)
+	}
+	return sb.String()
+}
+
+func buildJSXObjectLiteralStyleFixture(count int) string {
+	var sb strings.Builder
+	sb.WriteString(`
+interface StyleProps {
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+}
+interface WidgetProps {
+  style: StyleProps;
+}
+declare function Widget(props: WidgetProps): any;
+export function renderStyles() {
+  return [
+`)
+	for range count {
+		sb.WriteString("    <Widget style={{ a: 1, b: 2, c: 3, d: 4 }} />,\n")
+	}
+	sb.WriteString("  ];\n}\n")
+	return sb.String()
+}
+
+func buildVariadicCallbacksFixture(argType string, count int, asyncEvery int) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "declare function run(...handlers: Array<%s>): void;\n", argType)
+	sb.WriteString("declare const syncCb: () => void;\n")
+	sb.WriteString("declare const asyncCb: () => Promise<void>;\n")
+	sb.WriteString("run(\n")
+	for i := range count {
+		if asyncEvery > 0 && i%asyncEvery == 0 {
+			sb.WriteString("  asyncCb,\n")
+		} else {
+			sb.WriteString("  syncCb,\n")
+		}
+	}
+	sb.WriteString(");\n")
+	return sb.String()
+}
+
+func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
+	t.Run("unannotated object literal returns avoid eager object type construction", func(t *testing.T) {
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_obj_returns.ts", buildObjectLiteralReturnsFixture(60))
+		var diagCount int
+		runOnce := func() {
+			diagCount = 0
+			_, err := linter.RunLinter(linter.RunLinterOptions{
+				SingleThreaded: true,
+				LintPlan:       lintPlan,
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		runOnce()
+		if diagCount != 0 {
+			t.Fatalf("got %d diagnostics, want 0", diagCount)
+		}
+		// main baseline is ~104 allocs/pass (vs 720 when GetTypeAtLocation ran before getContextualType).
+		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 120 {
+			t.Fatalf("60 object-literal returns allocated %.1f objects/pass, want <= 120", allocs)
+		}
+	})
+
+	t.Run("JSX object literal attributes avoid eager object type construction", func(t *testing.T) {
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_jsx_style.tsx", buildJSXObjectLiteralStyleFixture(60))
+		var diagCount int
+		runOnce := func() {
+			diagCount = 0
+			_, err := linter.RunLinter(linter.RunLinterOptions{
+				SingleThreaded: true,
+				LintPlan:       lintPlan,
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		runOnce()
+		if diagCount != 0 {
+			t.Fatalf("got %d diagnostics, want 0", diagCount)
+		}
+		// main baseline is ~404 allocs/pass (vs 720 when GetTypeAtLocation ran before getContextualType);
+		// skipping UnionTypeParts slice allocs brings this down to ~102 allocs/pass.
+		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 200 {
+			t.Fatalf("60 JSX style object literals allocated %.1f objects/pass, want <= 200", allocs)
+		}
+	})
+
+	t.Run("2048 variadic async callbacks allowed without quadratic scan", func(t *testing.T) {
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_2048_async.ts", buildVariadicCallbacksFixture("() => Promise<void>", 2048, 1))
+		var diagCount int
+		_, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(_ rule.RuleDiagnostic) { diagCount++ },
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diagCount != 0 {
+			t.Fatalf("got %d diagnostics, want 0", diagCount)
+		}
+	})
+
+	t.Run("512 variadic void callbacks report exact async positions", func(t *testing.T) {
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_512_void.ts", buildVariadicCallbacksFixture("() => void", 512, 64))
+		var diagCount int
+		_, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(d rule.RuleDiagnostic) {
+					if d.Message.Id != "voidReturnArgument" {
+						t.Errorf("unexpected message id %q", d.Message.Id)
+					}
+					diagCount++
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diagCount != 8 {
+			t.Fatalf("got %d diagnostics, want 8", diagCount)
+		}
+	})
+
+	t.Run("512 generic variadic void callbacks report exact async positions", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("declare function runGeneric<T extends () => unknown>(...handlers: T[]): void;\n")
+		sb.WriteString("declare const syncCb: () => void;\n")
+		sb.WriteString("declare const asyncCb: () => Promise<void>;\n")
+		sb.WriteString("runGeneric<() => void>(\n")
+		for i := range 512 {
+			if i%128 == 0 {
+				sb.WriteString("  asyncCb,\n")
+			} else {
+				sb.WriteString("  syncCb,\n")
+			}
+		}
+		sb.WriteString(");\n")
+		sb.WriteString("runGeneric<() => Promise<void>>(asyncCb, asyncCb, asyncCb, asyncCb);\n")
+
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_512_generic.ts", sb.String())
+		var diagCount int
+		_, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(_ rule.RuleDiagnostic) { diagCount++ },
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diagCount != 4 {
+			t.Fatalf("got %d diagnostics, want 4", diagCount)
+		}
+	})
+}
+
+func runNoMisusedPromisesBenchmark(b *testing.B, fileName string, code string) {
+	b.Helper()
+	lintPlan := prepareNoMisusedPromisesLintPlan(b, fileName, code)
+	// One initial warm-up pass mirrors single-threaded steady-state rule benchmarks.
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(_ rule.RuleDiagnostic) {},
+		},
+	}); err != nil {
 		b.Fatal(err)
 	}
 
@@ -246,5 +460,21 @@ export function runAll(ev: string, num: number, str: string, flag: boolean) {
 		}
 		sb.WriteString("}\n")
 		runNoMisusedPromisesBenchmark(b, "bench_overloads.ts", sb.String())
+	})
+
+	b.Run("ObjectLiteralReturns60", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_obj_returns.ts", buildObjectLiteralReturnsFixture(60))
+	})
+
+	b.Run("JSXObjectLiteralStyle60", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_jsx_obj_style.tsx", buildJSXObjectLiteralStyleFixture(60))
+	})
+
+	b.Run("VariadicAsyncCallbacks2048", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_variadic_async_2048.ts", buildVariadicCallbacksFixture("() => Promise<void>", 2048, 1))
+	})
+
+	b.Run("VariadicVoidCallbacks512", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_variadic_void_512.ts", buildVariadicCallbacksFixture("() => void", 512, 0))
 	})
 }
