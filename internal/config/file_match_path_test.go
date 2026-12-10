@@ -149,7 +149,7 @@ func TestFileIgnoreMatcherMatchesSequentialEvaluation(t *testing.T) {
 			}
 		}
 		patterns := ParseIgnorePatterns(raw)
-		matcher := newFileIgnoreMatcher(patterns)
+		matcher := newReusableFileIgnoreMatcher(raw)
 		if len(matcher.steps) == 0 {
 			t.Fatal("the differential corpus must exercise indexed literals")
 		}
@@ -167,8 +167,16 @@ func TestFileIgnoreMatcherMatchesSequentialEvaluation(t *testing.T) {
 		{Glob: "src/app.ts", CaseInsensitive: true},
 	} {
 		patterns := append(ParseIgnorePatterns(literals), unsupported)
-		if matcher := newFileIgnoreMatcher(patterns); matcher.steps != nil {
-			t.Fatalf("special path semantics must use the original matcher: %+v", unsupported)
+		matcher := newOneShotFileIgnoreMatcher(patterns)
+		if matcher.steps != nil {
+			t.Fatalf("special path semantics must use the unindexed matcher: %+v", unsupported)
+		}
+		for _, target := range targets {
+			legacy := newFileMatchPath(target.path, target.cwd)
+			direct := newFileMatchPath(target.path, target.cwd)
+			if got, want := matcher.isIgnored(&direct), legacy.isIgnored(patterns); got != want {
+				t.Fatalf("unsupported %+v target %+v: got %v, want %v", unsupported, target, got, want)
+			}
 		}
 	}
 }
@@ -206,7 +214,7 @@ func TestFileIgnoreMatcherOrderedOverrides(t *testing.T) {
 		{"later positive glob", slices.Concat(literals, []string{"!" + target, "src/**"}), target, "", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			matcher := newFileIgnoreMatcher(ParseIgnorePatterns(test.patterns))
+			matcher := newReusableFileIgnoreMatcher(test.patterns)
 			path := newFileMatchPath(test.path, test.cwd)
 			if got := matcher.isIgnored(&path); got != test.want {
 				t.Fatalf("isIgnored(%q) = %v, want %v", test.path, got, test.want)
@@ -217,7 +225,7 @@ func TestFileIgnoreMatcherOrderedOverrides(t *testing.T) {
 
 func TestFileIgnoreMatcherFallback(t *testing.T) {
 	for _, count := range []int{0, 1, 7, 8} {
-		matcher := newFileIgnoreMatcher(ParseIgnorePatterns(literalFileIgnoresForTest(count)))
+		matcher := newReusableFileIgnoreMatcher(literalFileIgnoresForTest(count))
 		if indexed := len(matcher.steps) > 0; indexed != (count == 8) {
 			t.Fatalf("%d literals: indexed = %v", count, indexed)
 		}
@@ -230,20 +238,21 @@ func TestFileIgnoreMatcherFallback(t *testing.T) {
 		}
 	}
 	// These patterns cannot use byte equality, even when every pattern in the
-	// list is the same. The glob engine decodes invalid bytes as RuneError.
-	for _, test := range []struct{ glob, path string }{
-		{`src/\*.ts`, "src/*.ts"},
+	// list is the same. The glob engine expands wildcards and decodes invalid
+	// bytes as RuneError.
+	for _, test := range []struct{ raw, path string }{
+		{"src/*.ts", "src/a.ts"},
 		{"src/\ufffd.ts", "src/\xff.ts"},
 		{"src/\xfe.ts", "src/\xff.ts"},
 	} {
-		patterns := make([]IgnorePattern, 8)
-		for index := range patterns {
-			patterns[index] = IgnorePattern{Glob: test.glob}
+		raw := make([]string, 8)
+		for index := range raw {
+			raw[index] = test.raw
 		}
-		matcher := newFileIgnoreMatcher(patterns)
+		matcher := newReusableFileIgnoreMatcher(raw)
 		path := newFileMatchPath(test.path, "")
 		if len(matcher.steps) != 0 || !matcher.isIgnored(&path) {
-			t.Fatalf("pattern %q must keep glob semantics for %q", test.glob, test.path)
+			t.Fatalf("pattern %q must keep glob semantics for %q", test.raw, test.path)
 		}
 	}
 }
@@ -265,7 +274,7 @@ func FuzzFileIgnoreMatcherMatchesSequentialEvaluation(f *testing.F) {
 			raw = append(raw, fmt.Sprintf("other/file%d.ts", index))
 		}
 		patterns := ParseIgnorePatterns(raw)
-		matcher := newFileIgnoreMatcher(patterns)
+		matcher := newReusableFileIgnoreMatcher(raw)
 		path := newFileMatchPath(filePath, cwd)
 		legacy := newFileMatchPath(filePath, cwd)
 		if got, want := matcher.isIgnored(&path), legacy.isIgnored(patterns); got != want {
@@ -276,7 +285,7 @@ func FuzzFileIgnoreMatcherMatchesSequentialEvaluation(f *testing.F) {
 
 func BenchmarkFileIgnoreMatcher(b *testing.B) {
 	for _, count := range []int{0, 4, 8, 512} {
-		matcher := newFileIgnoreMatcher(ParseIgnorePatterns(literalFileIgnoresForTest(count)))
+		matcher := newReusableFileIgnoreMatcher(literalFileIgnoresForTest(count))
 		for _, target := range []struct{ name, path string }{
 			{"miss_shared_prefix", "/repo/src/generated/not-ignored.ts"},
 			{"miss_other_prefix", "/repo/packages/example/main.ts"},
