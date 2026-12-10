@@ -1426,6 +1426,104 @@ func TestApplyDocumentChangesForwardLongNonASCIILine(t *testing.T) {
 	}
 }
 
+func TestPrefixSlicedLSPRangeToOffsetsEquivalence(t *testing.T) {
+	t.Parallel()
+
+	documents := []string{
+		"",
+		"a\r\nb",
+		"a\r\nb\n",
+		"a\rb\r\n",
+		"\r\n\r\r\n",
+		"a😀\r\n甲乙\rc\n",
+		"a\xe0b\r\nc",
+	}
+
+	for _, content := range documents {
+		lineStarts := computeLSPLineStarts(content)
+		maxTestLines := uint32(len(lineStarts) + 2)
+		const maxTestCols = uint32(7)
+
+		for prevStart := 0; prevStart <= len(content); prevStart++ {
+			if !hasCleanTrailingUTF8(content, prevStart) {
+				continue
+			}
+			for sLine := range maxTestLines {
+				for eLine := range maxTestLines {
+					for sChar := range maxTestCols {
+						for eChar := range maxTestCols {
+							r := lsproto.Range{
+								Start: lsproto.Position{Line: sLine, Character: sChar},
+								End:   lsproto.Position{Line: eLine, Character: eChar},
+							}
+
+							fullStart, fullStartExact, fullEnd, fullEndExact := lspRangeToOffsets(content, lineStarts, r)
+							fullOK := fullStart <= prevStart && fullStartExact && fullEnd <= prevStart && fullEndExact
+
+							var gotStart, gotEnd int
+							gotOK := false
+							maxLine := max(r.Start.Line, r.End.Line)
+							if uint64(maxLine) < uint64(len(lineStarts)) {
+								maxLineIdx := int(maxLine)
+								if lineStarts[maxLineIdx] <= prevStart {
+									textLimit := prevStart
+									if maxLineIdx+1 < len(lineStarts) && lineStarts[maxLineIdx+1] < textLimit {
+										textLimit = lineStarts[maxLineIdx+1]
+									}
+									sOff, sEx, eOff, eEx := lspRangeToOffsets(
+										content[:textLimit],
+										lineStarts[:maxLineIdx+1],
+										r,
+									)
+									if sEx && eEx {
+										gotStart, gotEnd, gotOK = sOff, eOff, true
+									}
+								}
+							}
+
+							if gotOK != fullOK || (gotOK && (gotStart != fullStart || gotEnd != fullEnd)) {
+								t.Fatalf(
+									"prefix lookup mismatch on %q prevStart=%d range=%+v: got (%d,%d,%v), full (%d,%d,%v)",
+									content, prevStart, r, gotStart, gotEnd, gotOK, fullStart, fullEnd, fullOK,
+								)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Also exhaustively check two-edit batches around CRLF mid-split where
+		// both origWasCRLF and nowIsCRLF are true (e.g. "a\r\nb\n" deleting "\nb").
+		for _, firstEdit := range []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+			partialDocumentChange(0, 2, 1, 1, ""),
+			partialDocumentChange(0, 2, 0, 2, "\nx"),
+			partialDocumentChange(0, 2, 0, 3, "X"),
+		} {
+			for sLine := range uint32(3) {
+				for eLine := range uint32(3) {
+					for sChar := range uint32(5) {
+						for eChar := range uint32(5) {
+							batch := []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+								firstEdit,
+								partialDocumentChange(sLine, sChar, eLine, eChar, "Y"),
+							}
+							want, wantErr := applyDocumentChangesReference(content, batch)
+							got, gotErr := applyDocumentChanges(content, batch)
+							if (gotErr != nil) != (wantErr != nil) || got != want {
+								t.Fatalf(
+									"two-edit CRLF boundary mismatch on %q batch=%+v: got (%q,%v), want (%q,%v)",
+									content, batch, got, gotErr, want, wantErr,
+								)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 func BenchmarkApplyDocumentChanges_ForwardLongNonASCIILine(b *testing.B) {
 	latinPayload := strings.Repeat("é", 65536)
 	cyrillicPayload := strings.Repeat("Документ сохранён. Изменения доступны всем участникам. ", 1191)
