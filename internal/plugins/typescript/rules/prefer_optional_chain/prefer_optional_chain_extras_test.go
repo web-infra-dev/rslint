@@ -1,6 +1,7 @@
 package prefer_optional_chain
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -393,8 +395,8 @@ func TestCompareNodesDifferentialFuzz(t *testing.T) {
 			if gotCold := cold.compareNodes(a, b); gotCold != want {
 				t.Fatalf("cold compareNodes(%q, %q) = %v, want %v", exprs[i], exprs[j], gotCold, want)
 			}
-			if gotWarm := warm.compareNodes(a, b); gotWarm != want {
-				t.Fatalf("warm compareNodes(%q, %q) = %v, want %v", exprs[i], exprs[j], gotWarm, want)
+			if gotWarm := warm.compareSubNodes(a, b); gotWarm != want {
+				t.Fatalf("warm compareSubNodes(%q, %q) = %v, want %v", exprs[i], exprs[j], gotWarm, want)
 			}
 			reused.resetChain()
 			if gotReused := reused.compareNodes(a, b); gotReused != want {
@@ -480,6 +482,121 @@ func TestCompareNodesAsymmetricDepthAndMemoScope(t *testing.T) {
 				exprPair[0], exprPair[1], allocs)
 		}
 	}
+
+	// 4. Successive prefix ladders (`user && user.p1 && user.p1.p2 && ...`)
+	// compare disjoint operand subtrees and must keep memoization inactive with
+	// zero cache writes and zero comparator allocations across 4..24 operands.
+	for _, count := range []int{4, 6, 8, 12, 24} {
+		exprs := buildOperandLadderExprs(count)
+		ladderNodes := parseExpressionList(t, exprs)
+		if allocs := testing.AllocsPerRun(50, func() {
+			var ladderComp nodeComparator
+			ladderComp.resetChain()
+			for i := range len(ladderNodes) - 1 {
+				if ladderComp.compareNodes(ladderNodes[i], ladderNodes[i+1]) != NodeComparisonSubset {
+					t.Fatalf("count=%d step=%d: expected Subset", count, i)
+				}
+			}
+			if ladderComp.memoActive || ladderComp.memo != nil || ladderComp.memoWrites != 0 || ladderComp.memoHits != 0 {
+				t.Fatalf("count=%d: unexpected memo state (active=%v writes=%d hits=%d)",
+					count, ladderComp.memoActive, ladderComp.memoWrites, ladderComp.memoHits)
+			}
+		}); allocs != 0 {
+			t.Fatalf("count=%d operand ladder allocated %v allocs/op, want 0", count, allocs)
+		}
+
+		code, _ := buildTypedOperandLadderSource(count)
+		rawProg, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "file.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatalf("count=%d CreateTestProgram: %v", count, err)
+		}
+		tc, done := rawProg.GetTypeChecker(context.Background())
+		var topBinary *ast.Node
+		var findTopBinary func(*ast.Node) bool
+		findTopBinary = func(n *ast.Node) bool {
+			if n.Kind == ast.KindBinaryExpression && n.AsBinaryExpression().OperatorToken.Kind == ast.KindAmpersandAmpersandToken {
+				topBinary = n
+				return true
+			}
+			return n.ForEachChild(findTopBinary)
+		}
+		sf.AsNode().ForEachChild(findTopBinary)
+		if topBinary == nil {
+			done()
+			t.Fatalf("count=%d: failed to locate logical chain", count)
+		}
+		reports := 0
+		ctx := (rule.RuleContext{
+			SourceFile:  sf,
+			TypeChecker: tc,
+		}).WithReporter("prefer-optional-chain", rule.SeverityWarning, func(rule.RuleDiagnostic) {
+			reports++
+		})
+		opts := parseOptions(nil)
+		opAnalyzer := NewOperandAnalyzer(ctx, opts)
+		chainAnalyzer := NewChainAnalyzer(ctx, opts)
+		operands, chainOp := opAnalyzer.GatherLogicalOperands(topBinary)
+		chainAnalyzer.AnalyzeChain(operands, chainOp, topBinary)
+		done()
+		if reports != 1 {
+			t.Fatalf("count=%d typed AnalyzeChain reports = %d, want 1", count, reports)
+		}
+		if chainAnalyzer.comparator.memoWrites != 0 || chainAnalyzer.comparator.memoHits != 0 || chainAnalyzer.comparator.memo != nil {
+			t.Fatalf("count=%d typed AnalyzeChain memoWrites=%d memoHits=%d, want 0/0",
+				count, chainAnalyzer.comparator.memoWrites, chainAnalyzer.comparator.memoHits)
+		}
+	}
+}
+
+func buildOperandLadderExprs(count int) []string {
+	exprs := make([]string, count)
+	cur := "user"
+	exprs[0] = cur
+	for i := 1; i < count; i++ {
+		cur += ".p" + strconv.Itoa(i)
+		exprs[i] = cur
+	}
+	return exprs
+}
+
+func buildTypedOperandLadderSource(count int) (string, string) {
+	var typeOpen, typeClose, outChain strings.Builder
+	for i := 1; i < count; i++ {
+		fmt.Fprintf(&typeOpen, "{ p%d?: ", i)
+		typeClose.WriteString(" }")
+		fmt.Fprintf(&outChain, "?.p%d", i)
+	}
+	header := "declare const user: " + typeOpen.String() + "number" + typeClose.String() + " | undefined;\n"
+	exprs := buildOperandLadderExprs(count)
+	code := header + "const value = " + strings.Join(exprs, " && ") + ";\n"
+	output := header + "const value = user" + outChain.String() + ";\n"
+	return code, output
+}
+
+func TestPreferOptionalChainOperandLadders(t *testing.T) {
+	code8, out8 := buildTypedOperandLadderSource(8)
+	code12, out12 := buildTypedOperandLadderSource(12)
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&PreferOptionalChainRule,
+		[]rule_tester.ValidTestCase{
+			{Code: out8},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:   code8,
+				Output: []string{out8},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
+			},
+			{
+				Code:   code12,
+				Output: []string{out12},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
+			},
+		},
+	)
 }
 
 func TestPreferOptionalChainDeepBuilderWhere12(t *testing.T) {
@@ -710,4 +827,19 @@ func BenchmarkCompareNodesDeepWhere12(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkCompareNodesOperandLadder12(b *testing.B) {
+	nodes := parseExpressionList(b, buildOperandLadderExprs(12))
+	var comp nodeComparator
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		comp.resetChain()
+		for i := range len(nodes) - 1 {
+			if comp.compareNodes(nodes[i], nodes[i+1]) != NodeComparisonSubset {
+				b.Fatal("expected Subset")
+			}
+		}
+	}
 }
