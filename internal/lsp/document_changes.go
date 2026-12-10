@@ -3,6 +3,7 @@ package lsp
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -80,24 +81,25 @@ func applyDocumentChanges(
 	// Fast path: non-overlapping reverse-ordered Partial edits (VS Code's
 	// format-on-save / Fix All / multi-cursor edit order) can all be resolved
 	// against the initial lineStarts and assembled in a single pass whenever
-	// each subsequent edit lies strictly inside the untouched prefix before
-	// prevStart without CRLF or incomplete-UTF-8 boundary coupling.
+	// each subsequent edit resolves without clamping inside the untouched prefix
+	// before prevStart and cannot be shifted by a CRLF pair forming or splitting
+	// across prevStart.
 	lineStarts := computeLSPLineStarts(content)
 	first := changes[idx].Partial
-	start0 := lspUTF16PositionToOffset(content, lineStarts, first.Range.Start)
-	end0 := lspUTF16PositionToOffset(content, lineStarts, first.Range.End)
+	start0, _ := lspPositionToOffset(content, lineStarts, first.Range.Start)
+	end0, _ := lspPositionToOffset(content, lineStarts, first.Range.End)
 	if start0 > end0 {
 		return original, fmt.Errorf("content change %d has reversed range", idx)
 	}
 
 	rem := len(changes) - idx
 	var stackSpans [32]byteSpan
-	var spans []byteSpan
-	spans = stackSpans[:1]
+	spans := stackSpans[:1]
 	spans[0] = byteSpan{start: start0, end: end0}
 
 	finalLen := len(content) - (end0 - start0) + len(first.Text)
 	prevStart := start0
+	prevText := first.Text
 	j := idx + 1
 	for ; j < len(changes); j++ {
 		change := changes[j]
@@ -107,17 +109,20 @@ func applyDocumentChanges(
 		if change.WholeDocument != nil {
 			break
 		}
-		if !isCleanReverseBoundary(content, prevStart) {
+		if !hasCleanTrailingUTF8(content, prevStart) {
 			break
 		}
 
 		partial := change.Partial
-		start, startExact := lspUTF16PositionToOffsetExact(content, lineStarts, partial.Range.Start)
+		start, startExact := lspPositionToOffset(content, lineStarts, partial.Range.Start)
 		if start > prevStart || !startExact {
 			break
 		}
-		end, endExact := lspUTF16PositionToOffsetExact(content, lineStarts, partial.Range.End)
+		end, endExact := lspPositionToOffset(content, lineStarts, partial.Range.End)
 		if end > prevStart || !endExact {
+			break
+		}
+		if (start == prevStart || end == prevStart) && boundaryCanCoupleCRLF(content, prevStart, prevText) {
 			break
 		}
 		if start > end {
@@ -132,6 +137,7 @@ func applyDocumentChanges(
 		spans = append(spans, byteSpan{start: start, end: end})
 		finalLen += len(partial.Text) - (end - start)
 		prevStart = start
+		prevText = partial.Text
 	}
 
 	if j == len(changes) {
@@ -224,8 +230,8 @@ func applyDocumentChanges(
 			lineStartsValid = true
 		}
 
-		start := lspUTF16PositionToOffsetBytes(buf, lineStarts, partial.Range.Start)
-		end := lspUTF16PositionToOffsetBytes(buf, lineStarts, partial.Range.End)
+		start, _ := lspPositionToOffset(buf, lineStarts, partial.Range.Start)
+		end, _ := lspPositionToOffset(buf, lineStarts, partial.Range.End)
 		if start > end {
 			return original, fmt.Errorf("content change %d has reversed range", i)
 		}
@@ -249,10 +255,21 @@ func applyDocumentChanges(
 	if !hasBuf {
 		return curStr, nil
 	}
+	return finalizeDocumentBuffer(buf), nil
+}
+
+// finalizeDocumentBuffer returns buf as a string without copying when its
+// backing slice is reasonably utilized, or allocates an exact-sized string
+// when deletions left large unused capacity so open-document mirrors do not
+// retain oversized backing arrays.
+func finalizeDocumentBuffer(buf []byte) string {
 	if len(buf) == 0 {
-		return "", nil
+		return ""
 	}
-	return unsafe.String(unsafe.SliceData(buf), len(buf)), nil
+	if cap(buf)-len(buf) > max(4096, len(buf)) {
+		return string(buf)
+	}
+	return unsafe.String(unsafe.SliceData(buf), len(buf))
 }
 
 // applySinglePartialChange applies one Partial edit without allocating a line
@@ -288,7 +305,7 @@ func singleEditOffsets(content string, startPos, endPos lsproto.Position) (int, 
 		if !ok {
 			return len(content), len(content)
 		}
-		off, _, _ := advanceUTF16UntilLineEnd(content, lineStart, 0, uint64(startPos.Character))
+		off := singleLineColumnOffset(content, lineStart, startPos.Character)
 		return off, off
 	}
 
@@ -297,16 +314,8 @@ func singleEditOffsets(content string, startPos, endPos lsproto.Position) (int, 
 		if !ok {
 			return len(content), len(content)
 		}
-		if startPos.Character <= endPos.Character {
-			start, utf16Off, hitLineEnd := advanceUTF16UntilLineEnd(content, lineStart, 0, uint64(startPos.Character))
-			if hitLineEnd {
-				return start, start
-			}
-			end, _, _ := advanceUTF16UntilLineEnd(content, start, utf16Off, uint64(endPos.Character))
-			return start, end
-		}
-		start, _, _ := advanceUTF16UntilLineEnd(content, lineStart, 0, uint64(startPos.Character))
-		end, _, _ := advanceUTF16UntilLineEnd(content, lineStart, 0, uint64(endPos.Character))
+		start := singleLineColumnOffset(content, lineStart, startPos.Character)
+		end := singleLineColumnOffset(content, lineStart, endPos.Character)
 		return start, end
 	}
 
@@ -315,12 +324,12 @@ func singleEditOffsets(content string, startPos, endPos lsproto.Position) (int, 
 		if !ok {
 			return len(content), len(content)
 		}
-		start, _, _ := advanceUTF16UntilLineEnd(content, startLineOffset, 0, uint64(startPos.Character))
+		start := singleLineColumnOffset(content, startLineOffset, startPos.Character)
 		endLineOffset, ok := findLSPLineStart(content, startLineOffset, startPos.Line, endPos.Line)
 		if !ok {
 			return start, len(content)
 		}
-		end, _, _ := advanceUTF16UntilLineEnd(content, endLineOffset, 0, uint64(endPos.Character))
+		end := singleLineColumnOffset(content, endLineOffset, endPos.Character)
 		return start, end
 	}
 
@@ -328,12 +337,12 @@ func singleEditOffsets(content string, startPos, endPos lsproto.Position) (int, 
 	if !ok {
 		return len(content), len(content)
 	}
-	end, _, _ := advanceUTF16UntilLineEnd(content, endLineOffset, 0, uint64(endPos.Character))
+	end := singleLineColumnOffset(content, endLineOffset, endPos.Character)
 	startLineOffset, ok := findLSPLineStart(content, endLineOffset, endPos.Line, startPos.Line)
 	if !ok {
 		return len(content), end
 	}
-	start, _, _ := advanceUTF16UntilLineEnd(content, startLineOffset, 0, uint64(startPos.Character))
+	start := singleLineColumnOffset(content, startLineOffset, startPos.Character)
 	return start, end
 }
 
@@ -363,89 +372,101 @@ func findLSPLineStart(content string, offset int, currentLine, targetLine uint32
 	return offset, true
 }
 
-// advanceUTF16UntilLineEnd advances from (offset, utf16Offset) within a single
-// LSP line up to character UTF-16 code units or the end of the line (including
-// its CR/LF/CRLF terminator), whichever comes first.
-func advanceUTF16UntilLineEnd(
-	content string,
-	offset int,
-	utf16Offset uint64,
-	character uint64,
-) (int, uint64, bool) {
-	n := len(content)
-	for offset < n && utf16Offset < character {
-		limit := offset + int(min(uint64(n-offset), character-utf16Offset))
-		start := offset
-		for offset < limit && content[offset]-0x0e < utf8.RuneSelf-0x0e {
-			offset++
-		}
-		utf16Offset += uint64(offset - start)
-		if offset >= n || utf16Offset >= character {
-			break
-		}
-
-		b := content[offset]
-		if b < utf8.RuneSelf {
-			if b == '\n' {
-				return offset + 1, utf16Offset + 1, true
-			}
-			if b == '\r' {
-				if offset+1 < n && content[offset+1] == '\n' {
-					if utf16Offset+1 == character {
-						return offset + 1, utf16Offset + 1, false
-					}
-					return offset + 2, utf16Offset + 2, true
-				}
-				return offset + 1, utf16Offset + 1, true
-			}
-			offset++
-			utf16Offset++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(content[offset:])
-		units := uint64(utf16.RuneLen(r))
-		if utf16Offset+units > character {
-			break
-		}
-		utf16Offset += units
-		offset += size
+// singleLineColumnOffset locates the line terminator bound for character on
+// the LSP line starting at lineStart (bounded by 3*character+4 UTF-8 bytes so
+// single-line megabyte files stop near character) and delegates UTF-16 column
+// decoding to scanUTF16Column.
+func singleLineColumnOffset(content string, lineStart int, character uint32) int {
+	if character == 0 {
+		return lineStart
 	}
-	return offset, utf16Offset, offset == n
+	n := len(content)
+	searchEnd := n
+	if maxSpan := 3*uint64(character) + 4; maxSpan < uint64(n-lineStart) {
+		searchEnd = lineStart + int(maxSpan)
+	}
+	lineEnd := searchEnd
+	for i := lineStart; i < searchEnd; {
+		for i < searchEnd && content[i] > '\r' {
+			i++
+		}
+		if i >= searchEnd {
+			break
+		}
+		switch content[i] {
+		case '\n':
+			lineEnd = i + 1
+			i = searchEnd
+		case '\r':
+			if i+1 < n && content[i+1] == '\n' {
+				lineEnd = i + 2
+			} else {
+				lineEnd = i + 1
+			}
+			i = searchEnd
+		default:
+			i++
+		}
+	}
+	offset, _ := scanUTF16Column(content, lineStart, lineEnd, uint64(character))
+	return offset
 }
 
-// isCleanReverseBoundary reports whether mutations at bytes >= offset cannot
-// alter line starts or UTF-8 rune decoding for any byte prefix ending at <= offset.
-func isCleanReverseBoundary(content string, offset int) bool {
-	if offset == 0 {
+// hasCleanTrailingUTF8 reports whether content[:offset] ends on a complete
+// UTF-8 boundary so rune decoding strictly before offset cannot read bytes at
+// >= offset.
+func hasCleanTrailingUTF8(content string, offset int) bool {
+	if offset == 0 || content[offset-1] < utf8.RuneSelf {
 		return true
-	}
-	b := content[offset-1]
-	if b < utf8.RuneSelf {
-		return b != '\r'
 	}
 	r, size := utf8.DecodeLastRuneInString(content[:offset])
 	return r != utf8.RuneError || size == 3
 }
 
-func lspUTF16PositionToOffset(content string, lineStarts []int, position lsproto.Position) int {
-	offset, _ := lspUTF16PositionToOffsetExact(content, lineStarts, position)
-	return offset
+// boundaryCanCoupleCRLF reports whether an edit starting at prevStart with
+// replacement prevText can form or split a CRLF pair with content[prevStart-1]
+// and thereby shift line-start resolution at byte offset prevStart.
+func boundaryCanCoupleCRLF(content string, prevStart int, prevText string) bool {
+	if prevStart == 0 || content[prevStart-1] != '\r' {
+		return false
+	}
+	if prevStart < len(content) && content[prevStart] == '\n' {
+		return true
+	}
+	return prevText == "" || prevText[0] == '\n'
 }
 
-func lspUTF16PositionToOffsetExact(content string, lineStarts []int, position lsproto.Position) (int, bool) {
+func lspPositionToOffset[S ~string | ~[]byte](
+	s S,
+	lineStarts []int,
+	position lsproto.Position,
+) (int, bool) {
 	line := uint64(position.Line)
 	if line >= uint64(len(lineStarts)) {
-		return len(content), false
+		return len(s), false
 	}
 
 	lineIndex := int(line)
 	lineStart := lineStarts[lineIndex]
-	lineEnd := len(content)
+	lineEnd := len(s)
 	if line+1 < uint64(len(lineStarts)) {
 		lineEnd = lineStarts[lineIndex+1]
 	}
 
-	character := uint64(position.Character)
+	return scanUTF16Column(s, lineStart, lineEnd, uint64(position.Character))
+}
+
+// scanUTF16Column is the single owner of LSP UTF-16 column-to-byte-offset
+// conversion within a line span s[lineStart:lineEnd] (including any CR/LF/CRLF
+// terminator). It returns the resolved byte offset and whether character
+// matched an exact UTF-16 code-unit boundary without clamping at lineEnd or
+// before a surrogate pair.
+func scanUTF16Column[S ~string | ~[]byte](
+	s S,
+	lineStart int,
+	lineEnd int,
+	character uint64,
+) (int, bool) {
 	if character == 0 {
 		return lineStart, true
 	}
@@ -455,14 +476,14 @@ func lspUTF16PositionToOffsetExact(content string, lineStarts []int, position ls
 	for offset < lineEnd && utf16Offset < character {
 		limit := offset + int(min(uint64(lineEnd-offset), character-utf16Offset))
 		start := offset
-		for offset < limit && content[offset] < utf8.RuneSelf {
+		for offset < limit && s[offset] < utf8.RuneSelf {
 			offset++
 		}
 		utf16Offset += uint64(offset - start)
 		if offset >= lineEnd || utf16Offset >= character {
 			break
 		}
-		r, size := utf8.DecodeRuneInString(content[offset:lineEnd])
+		r, size := decodeRuneAt(s, offset, lineEnd)
 		units := uint64(utf16.RuneLen(r))
 		if utf16Offset+units > character {
 			return offset, false
@@ -473,45 +494,13 @@ func lspUTF16PositionToOffsetExact(content string, lineStarts []int, position ls
 	return offset, utf16Offset == character
 }
 
-func lspUTF16PositionToOffsetBytes(buf []byte, lineStarts []int, position lsproto.Position) int {
-	line := uint64(position.Line)
-	if line >= uint64(len(lineStarts)) {
-		return len(buf)
+func decodeRuneAt[S ~string | ~[]byte](s S, offset, limit int) (rune, int) {
+	var tmp [utf8.UTFMax]byte
+	n := min(limit-offset, utf8.UTFMax)
+	for i := range n {
+		tmp[i] = s[offset+i]
 	}
-
-	lineIndex := int(line)
-	lineStart := lineStarts[lineIndex]
-	lineEnd := len(buf)
-	if line+1 < uint64(len(lineStarts)) {
-		lineEnd = lineStarts[lineIndex+1]
-	}
-
-	character := uint64(position.Character)
-	if character == 0 {
-		return lineStart
-	}
-
-	offset := lineStart
-	var utf16Offset uint64
-	for offset < lineEnd && utf16Offset < character {
-		limit := offset + int(min(uint64(lineEnd-offset), character-utf16Offset))
-		start := offset
-		for offset < limit && buf[offset] < utf8.RuneSelf {
-			offset++
-		}
-		utf16Offset += uint64(offset - start)
-		if offset >= lineEnd || utf16Offset >= character {
-			break
-		}
-		r, size := utf8.DecodeRune(buf[offset:lineEnd])
-		units := uint64(utf16.RuneLen(r))
-		if utf16Offset+units > character {
-			break
-		}
-		utf16Offset += units
-		offset += size
-	}
-	return offset
+	return utf8.DecodeRune(tmp[:n])
 }
 
 func replaceBytes(buf []byte, start, end int, text string) []byte {
@@ -549,7 +538,11 @@ func replaceBytes(buf []byte, start, end int, text string) []byte {
 // line/paragraph separators are ECMAScript line breaks, but the LSP protocol
 // does not treat them as document lines.
 func computeLSPLineStarts(content string) []int {
-	lineStarts := make([]int, 1, strings.Count(content, "\n")+1)
+	capHint := strings.Count(content, "\n") + 1
+	if capHint == 1 && len(content) >= 64 {
+		capHint = strings.Count(content, "\r") + 1
+	}
+	lineStarts := make([]int, 1, capHint)
 	n := len(content)
 	for offset := 0; offset < n; {
 		for offset < n && content[offset] > '\r' {
@@ -577,6 +570,9 @@ func computeLSPLineStarts(content string) []int {
 
 func computeLSPLineStartsBytesInto(buf []byte, dst []int) []int {
 	needed := bytes.Count(buf, []byte{'\n'}) + 1
+	if needed == 1 && len(buf) >= 64 {
+		needed = bytes.Count(buf, []byte{'\r'}) + 1
+	}
 	var lineStarts []int
 	if cap(dst) >= needed {
 		lineStarts = dst[:1]
@@ -685,32 +681,9 @@ func updateLSPLineStarts(
 		}
 	}
 
-	oldWinLen := suffixStart - prefixLen
-	newWinLen := len(win)
-	countDelta := newWinLen - oldWinLen
-	newCount := oldCount + countDelta
-
-	if countDelta == 0 {
-		copy(lineStarts[prefixLen:suffixStart], win)
-	} else if countDelta < 0 {
-		copy(lineStarts[prefixLen:prefixLen+newWinLen], win)
-		copy(lineStarts[prefixLen+newWinLen:], lineStarts[suffixStart:])
-		lineStarts = lineStarts[:newCount]
-	} else if newCount <= cap(lineStarts) {
-		lineStarts = lineStarts[:newCount]
-		copy(lineStarts[prefixLen+newWinLen:], lineStarts[suffixStart:oldCount])
-		copy(lineStarts[prefixLen:prefixLen+newWinLen], win)
-	} else {
-		nextCap := max(newCount, cap(lineStarts)+max(cap(lineStarts)/4, 64))
-		grown := make([]int, newCount, nextCap)
-		copy(grown, lineStarts[:prefixLen])
-		copy(grown[prefixLen:prefixLen+newWinLen], win)
-		copy(grown[prefixLen+newWinLen:], lineStarts[suffixStart:])
-		lineStarts = grown
-	}
-
+	lineStarts = slices.Replace(lineStarts, prefixLen, suffixStart, win...)
 	if delta := repLen - (end - start); delta != 0 {
-		tail := lineStarts[prefixLen+newWinLen:]
+		tail := lineStarts[prefixLen+len(win):]
 		for k := range tail {
 			tail[k] += delta
 		}
