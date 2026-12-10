@@ -358,7 +358,80 @@ v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
   }
   return h;
 }`},
-			// `/* exported */` still keeps script globals untracked even when read in static {}.
+			// ---- `catch` with `finally`: writes before a later throwing call reach `finally` ----
+			{Code: `function run(work: () => void, prepare: () => void, finish: () => void, record: (v: number) => void) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    prepare();
+    class View { static { phase = 1; } }
+    finish();
+    phase = 2;
+  } finally { record(phase); }
+}`},
+			{Code: `function run(work: () => void, prepare: () => void, finish: () => void, record: (v: number) => void) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    prepare();
+    class View { static init = (phase = 1); }
+    finish();
+    phase = 2;
+  } finally { record(phase); }
+}`},
+			{Code: `function run(work: () => void, prepare: () => void, finish: () => void, record: (v: number) => void) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    prepare();
+    phase = 1;
+    finish();
+    phase = 2;
+  } finally { record(phase); }
+}`},
+			// Assigning to an immutable `const` throws `TypeError`, so `phase = 1` can reach `finally`.
+			{Code: `function run(work: () => void, prepare: () => void, record: (v: number) => void) {
+  let phase = 0;
+  const locked = 0;
+  try { work(); }
+  catch {
+    prepare();
+    phase = 1;
+    (locked as any) = 1;
+    locked = 2;
+    phase = 2;
+  } finally { record(phase); }
+}`},
+			// ---- Implicit operations that can throw after a safe local read ----
+			{Code: `function run(obj: any) {
+  let fallback = 1;
+  try {
+    for (const key in obj) {}
+    return 0;
+  } catch {
+    return fallback;
+  }
+}`},
+			{Code: `function run(decorate: any) {
+  let fallback = 1;
+  try {
+    @decorate
+    class View {}
+    return View;
+  } catch {
+    return fallback;
+  }
+}`},
+			{Code: `function run(obj: any) {
+  let fallback = 1;
+  try {
+    with (obj) {}
+    return 0;
+  } catch {
+    return fallback;
+  }
+}`},
+			// ---- `/* exported */` still keeps script globals untracked even when read in static {}.
 			{Code: `/* exported v */
 let v = 1;
 class C {
@@ -498,6 +571,88 @@ v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessaryAssignment", Line: 8, Column: 7, EndLine: 8, EndColumn: 8},
 					{MessageId: "unnecessaryAssignment", Line: 11, Column: 3, EndLine: 11, EndColumn: 4},
+				},
+			},
+			// ---- Static-block locals keep their own lifetime (do not inherit enclosing loop or `try`) ----
+			{
+				Code: `function run(count: number, read: (v: unknown) => void) {
+  for (let i = 0; i < count; i++) {
+    class View {
+      static {
+        let local;
+        read(local);
+        local = i;
+      }
+    }
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 7, Column: 9, EndLine: 7, EndColumn: 14},
+				},
+			},
+			{
+				Code: `try {
+  class C {
+    static {
+      let v = 1;
+      void v;
+      v = 2;
+    }
+  }
+} catch {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 6, Column: 7, EndLine: 6, EndColumn: 8},
+				},
+			},
+			// Nested static initializer inside a static block inside a loop analyzes
+			// the outer static-block local in the outer static block's own root.
+			{
+				Code: `function run(count: number) {
+  for (let i = 0; i < count; i++) {
+    class Outer {
+      static {
+        let outerLocal = i;
+        class Inner { static view = outerLocal; }
+        outerLocal = i + 1;
+        void Inner;
+      }
+    }
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 7, Column: 9, EndLine: 7, EndColumn: 19},
+				},
+			},
+			// In `catch` + `finally`, a write followed by an immediate overwrite (no throwing
+			// call in between) or read only after `finally` is still reported dead.
+			{
+				Code: `function run(work: () => void, prepare: () => void, record: (v: number) => void) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    prepare();
+    phase = 1;
+    phase = 2;
+  } finally { record(phase); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 6, Column: 5, EndLine: 6, EndColumn: 10},
+				},
+			},
+			{
+				Code: `function run(work: () => void, prepare: () => void, finish: () => void, record: (v: number) => void) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    prepare();
+    phase = 1;
+    finish();
+    phase = 2;
+  } finally {}
+  record(phase);
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 6, Column: 5, EndLine: 6, EndColumn: 10},
 				},
 			},
 			// `var` inside `static {}` is not a script global, so `/* exported v */` does not silence it.

@@ -72,6 +72,10 @@ func (b *Builder[E]) statement(node *ast.Node) {
 	case ast.KindWithStatement:
 		with := node.AsWithStatement()
 		b.expr(with.Expression)
+		if b.safeIdentifier != nil && b.branches == nil {
+			// `with (x)` calls `ToObject(x)`, which throws on `null`/`undefined`.
+			b.firstThrowableFork()
+		}
 		b.statement(with.Statement)
 
 	case ast.KindEmptyStatement, ast.KindDebuggerStatement,
@@ -107,7 +111,7 @@ func (b *Builder[E]) variableDeclarationList(list *ast.Node) {
 	}
 	for _, decl := range declList.Declarations.Nodes {
 		b.variableDeclaration(decl)
-		if (b.branches != nil || b.safeRead != nil) && list.Flags&ast.NodeFlagsBlockScoped != 0 &&
+		if (b.branches != nil || b.safeIdentifier != nil) && list.Flags&ast.NodeFlagsBlockScoped != 0 &&
 			(ast.IsVarUsing(list) || ast.IsVarAwaitUsing(list)) {
 			b.firstThrowableFork()
 		}
@@ -130,7 +134,7 @@ func (b *Builder[E]) variableDeclaration(node *ast.Node) {
 		// Run-time evaluation order: the initializer produces the value
 		// first, then the pattern binds element by element.
 		b.expr(decl.Initializer)
-		if b.branches != nil || b.safeRead != nil {
+		if b.branches != nil || b.safeIdentifier != nil {
 			b.firstThrowableFork()
 		}
 		b.patternBind(name)
@@ -289,7 +293,10 @@ func (b *Builder[E]) forStatement(node *ast.Node) {
 func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 	stmt := node.AsForInOrOfStatement()
 	b.expr(stmt.Expression)
-	if (b.branches != nil || b.safeRead != nil) && node.Kind == ast.KindForOfStatement {
+	if (b.branches != nil && node.Kind == ast.KindForOfStatement) ||
+		(b.safeIdentifier != nil && b.branches == nil) {
+		// `for..of` invokes `[Symbol.iterator]` and `for..in` enumerates keys
+		// (which can invoke a Proxy's `ownKeys` / descriptor traps).
 		b.firstThrowableFork()
 	}
 
@@ -450,7 +457,12 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		b.enter(frame.catchEntry)
 		catchClause := stmt.CatchClause.AsCatchClause()
 		if catchClause.VariableDeclaration != nil {
-			b.patternBind(catchClause.VariableDeclaration.Name())
+			catchName := catchClause.VariableDeclaration.Name()
+			if b.safeIdentifier != nil && b.branches == nil && catchName != nil &&
+				(catchName.Kind == ast.KindObjectBindingPattern || catchName.Kind == ast.KindArrayBindingPattern) {
+				b.firstThrowableFork()
+			}
+			b.patternBind(catchName)
 		}
 		b.statement(catchClause.Block)
 	}

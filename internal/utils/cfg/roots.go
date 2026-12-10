@@ -21,18 +21,6 @@ func IsRoot(node *ast.Node) bool {
 
 // RootOf returns the code path root node executes in.
 func RootOf(node *ast.Node) *ast.Node {
-	return rootOf(node, false)
-}
-
-// SyncRootOf returns the enclosing code path root node executes in
-// synchronously, treating class static blocks and static field initializers as
-// part of their enclosing root while keeping functions, methods, accessors, and
-// instance field initializers as separate roots.
-func SyncRootOf(node *ast.Node) *ast.Node {
-	return rootOf(node, true)
-}
-
-func rootOf(node *ast.Node, inlineStatic bool) *ast.Node {
 	previous := node
 	var decorator *ast.Node
 	for current := node.Parent; current != nil; current = current.Parent {
@@ -42,12 +30,31 @@ func rootOf(node *ast.Node, inlineStatic bool) *ast.Node {
 		if current.Kind == ast.KindSourceFile {
 			return current
 		}
-		if IsRoot(current) && (!inlineStatic || !isStaticClassInitializer(current)) && runsInsideRoot(current, previous, decorator) {
+		if IsRoot(current) && runsInsideRoot(current, previous, decorator) {
 			return current
 		}
 		previous = current
 	}
 	return nil
+}
+
+// RunsSynchronouslyIn reports whether node executes synchronously inside root,
+// stepping out through enclosing class static blocks and static field
+// initializers while stopping at functions, methods, accessors, and instance
+// field initializers.
+func RunsSynchronouslyIn(node *ast.Node, root *ast.Node) bool {
+	if node == nil || root == nil {
+		return false
+	}
+	for current := RootOf(node); current != nil; current = RootOf(current) {
+		if current == root {
+			return true
+		}
+		if !isStaticClassInitializer(current) {
+			return false
+		}
+	}
+	return false
 }
 
 func isStaticClassInitializer(node *ast.Node) bool {

@@ -5,6 +5,7 @@ import (
 )
 
 func (b *Builder[E]) expr(node *ast.Node) {
+	b.lastSafePrimitive = false
 	if node == nil {
 		return
 	}
@@ -13,10 +14,14 @@ func (b *Builder[E]) expr(node *ast.Node) {
 	}
 
 	switch node.Kind {
+	case ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
+		b.lastSafePrimitive = true
+
 	case ast.KindIdentifier:
 		b.read(node)
 		if isThrowableIdentifier(node) &&
-			(b.safeRead == nil || len(b.tryStack) != 0 && !b.safeRead(node)) {
+			(b.safeIdentifier == nil || len(b.tryStack) != 0 && !b.safeIdentifier(node, false)) {
 			b.firstThrowableFork()
 		}
 
@@ -33,26 +38,62 @@ func (b *Builder[E]) expr(node *ast.Node) {
 		unary := node.AsPrefixUnaryExpression()
 		if unary.Operator == ast.KindPlusPlusToken || unary.Operator == ast.KindMinusMinusToken {
 			b.updateExpression(unary.Operand)
+			b.lastSafePrimitive = false
 			return
 		}
 		b.expr(unary.Operand)
-		if (b.branches != nil || b.safeRead != nil) && unary.Operator != ast.KindExclamationToken {
-			b.possibleExpressionThrow(node)
+		safeOperand := b.lastSafePrimitive
+		if unary.Operator == ast.KindExclamationToken {
+			b.lastSafePrimitive = true
+			return
 		}
+		if b.branches != nil {
+			b.possibleExpressionThrow(node)
+		} else if b.safeIdentifier != nil && !safeOperand {
+			b.firstThrowableFork()
+		}
+		b.lastSafePrimitive = safeOperand
 
 	case ast.KindPostfixUnaryExpression:
 		b.updateExpression(node.AsPostfixUnaryExpression().Operand)
+		b.lastSafePrimitive = false
 
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression,
 		ast.KindCallExpression, ast.KindNewExpression, ast.KindTaggedTemplateExpression:
 		b.accessOrCall(node)
+		b.lastSafePrimitive = false
 
 	case ast.KindYieldExpression:
 		b.expr(node.AsYieldExpression().Expression)
 		b.makeYield()
+		b.lastSafePrimitive = false
 
 	case ast.KindClassExpression:
 		b.classLike(node)
+		b.lastSafePrimitive = false
+
+	case ast.KindTemplateExpression:
+		allSafe := true
+		for _, span := range node.AsTemplateExpression().TemplateSpans.Nodes {
+			b.expr(span.AsTemplateSpan().Expression)
+			allSafe = allSafe && b.lastSafePrimitive
+		}
+		if b.branches != nil {
+			b.possibleExpressionThrow(node)
+		} else if b.safeIdentifier != nil && !allSafe {
+			b.firstThrowableFork()
+		}
+		b.lastSafePrimitive = true
+
+	case ast.KindComputedPropertyName:
+		b.expr(node.AsComputedPropertyName().Expression)
+		safeKey := b.lastSafePrimitive
+		if b.branches != nil {
+			b.possibleExpressionThrow(node)
+		} else if b.safeIdentifier != nil && !safeKey {
+			b.firstThrowableFork()
+		}
+		b.lastSafePrimitive = false
 
 	case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement, ast.KindJsxOpeningFragment:
 		// A JSX expression invokes its implicit factory function (which can
@@ -66,6 +107,7 @@ func (b *Builder[E]) expr(node *ast.Node) {
 			b.visitUnknown(child)
 			return false
 		})
+		b.lastSafePrimitive = false
 
 	default:
 		if b.branches != nil && ast.IsTypeNode(node) && ast.IsPartOfTypeNode(node) {
@@ -73,19 +115,21 @@ func (b *Builder[E]) expr(node *ast.Node) {
 		}
 		if IsRoot(node) {
 			b.nestedFunction(node)
+			b.lastSafePrimitive = false
 			return
 		}
 		node.ForEachChild(func(child *ast.Node) bool {
 			b.visitUnknown(child)
 			return false
 		})
-		if b.branches != nil || b.safeRead != nil {
+		if b.branches != nil || b.safeIdentifier != nil {
 			switch node.Kind {
 			case ast.KindAwaitExpression, ast.KindSpreadElement, ast.KindSpreadAssignment,
-				ast.KindTemplateExpression, ast.KindComputedPropertyName, ast.KindDeleteExpression:
+				ast.KindDeleteExpression:
 				b.possibleExpressionThrow(node)
 			}
 		}
+		b.lastSafePrimitive = false
 	}
 }
 
@@ -216,6 +260,7 @@ func (b *Builder[E]) binaryExpression(node *ast.Node) {
 			if evaluateRight {
 				b.expr(binary.Right)
 			}
+			b.lastSafePrimitive = false
 			return
 		}
 		b.expr(binary.Left)
@@ -227,6 +272,7 @@ func (b *Builder[E]) binaryExpression(node *ast.Node) {
 		b.expr(binary.Right)
 		b.link(b.cur, join)
 		b.enter(join)
+		b.lastSafePrimitive = false
 
 	case ast.IsLogicalOrCoalescingAssignmentOperator(operator):
 		// `a ||= b` reads a, then conditionally evaluates b and writes a.
@@ -240,37 +286,50 @@ func (b *Builder[E]) binaryExpression(node *ast.Node) {
 		b.patternWrites(binary.Left)
 		b.link(b.cur, join)
 		b.enter(join)
+		b.lastSafePrimitive = false
 
 	case operator == ast.KindEqualsToken:
 		if isDestructuringTarget(binary.Left) {
 			// Run-time evaluation order: the right-hand side produces the
 			// value first, then the pattern binds element by element.
 			b.expr(binary.Right)
-			if b.branches != nil || b.safeRead != nil {
+			if b.branches != nil || b.safeIdentifier != nil {
 				b.firstThrowableFork()
 			}
 			b.patternBind(binary.Left)
+			b.lastSafePrimitive = false
 			return
 		}
-		b.patternReads(binary.Left)
+		b.plainTargetReads(binary.Left)
 		b.expr(binary.Right)
 		b.patternWrites(binary.Left)
+		b.lastSafePrimitive = false
 
 	case ast.IsAssignmentOperator(operator):
 		// Compound assignment reads the target before writing it.
 		b.patternReads(binary.Left)
 		b.expr(binary.Right)
 		b.patternWrites(binary.Left)
+		b.lastSafePrimitive = false
 
 	default:
 		b.expr(binary.Left)
+		leftSafe := b.lastSafePrimitive
 		b.expr(binary.Right)
-		if b.branches != nil || b.safeRead != nil {
-			switch operator {
-			case ast.KindCommaToken, ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
-			default:
+		rightSafe := b.lastSafePrimitive
+		switch operator {
+		case ast.KindCommaToken:
+			b.lastSafePrimitive = rightSafe
+		case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
+			b.lastSafePrimitive = true
+		default:
+			safe := operator != ast.KindInKeyword && operator != ast.KindInstanceOfKeyword && leftSafe && rightSafe
+			if b.branches != nil {
 				b.possibleExpressionThrow(node)
+			} else if b.safeIdentifier != nil && !safe {
+				b.firstThrowableFork()
 			}
+			b.lastSafePrimitive = safe
 		}
 	}
 }
@@ -293,15 +352,18 @@ func (b *Builder[E]) conditionalExpression(node *ast.Node) {
 	b.link(testEnd, whenTrue)
 	b.enter(whenTrue)
 	b.expr(cond.WhenTrue)
+	trueSafe := b.lastSafePrimitive
 	b.link(b.cur, join)
 
 	whenFalse := b.newBlock()
 	b.link(testEnd, whenFalse)
 	b.enter(whenFalse)
 	b.expr(cond.WhenFalse)
+	falseSafe := b.lastSafePrimitive
 	b.link(b.cur, join)
 
 	b.enter(join)
+	b.lastSafePrimitive = trueSafe && falseSafe
 }
 
 func (b *Builder[E]) updateExpression(operand *ast.Node) {
@@ -429,7 +491,7 @@ func (b *Builder[E]) classLike(node *ast.Node) {
 				b.expr(typeNode)
 			}
 			if heritage.Token == ast.KindExtendsKeyword &&
-				(b.branches != nil || (b.safeRead != nil && !isNullExtendsClause(heritage))) {
+				(b.branches != nil || (b.safeIdentifier != nil && !isNullExtendsClause(heritage))) {
 				b.firstThrowableFork()
 			}
 		}
@@ -478,8 +540,11 @@ func (b *Builder[E]) memberHeader(node *ast.Node) {
 	name := node.Name()
 	if name != nil && name.Kind == ast.KindComputedPropertyName {
 		b.expr(name.AsComputedPropertyName().Expression)
-		if b.branches != nil || b.safeRead != nil {
+		safeKey := b.lastSafePrimitive
+		if b.branches != nil {
 			b.possibleExpressionThrow(name)
+		} else if b.safeIdentifier != nil && !safeKey {
+			b.firstThrowableFork()
 		}
 	}
 	switch node.Kind {
@@ -496,6 +561,11 @@ func (b *Builder[E]) memberHeader(node *ast.Node) {
 func (b *Builder[E]) decorators(node *ast.Node) {
 	for _, decorator := range node.Decorators() {
 		b.expr(decorator.AsDecorator().Expression)
+		if b.safeIdentifier != nil && b.branches == nil {
+			// Applying a decorator invokes it even when the expression itself
+			// is a safe identifier read (for example `@decorate class C {}`).
+			b.firstThrowableFork()
+		}
 	}
 }
 

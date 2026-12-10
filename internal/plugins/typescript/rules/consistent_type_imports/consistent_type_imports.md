@@ -96,9 +96,11 @@ type Model = import('./models').Model;
   `@jsxImportSource`, `@jsx`, `@jsxFrag`), `tsconfig.json`, and (when
   `tsconfig.json` is absent or leaves JSX to a bundler) `settings.react`. Under
   automatic JSX runtimes, JSX does not treat `React` or classic factories as
-  runtime values, so type-only `React` imports are flagged as `import type`
-  (without autofixing when linting without a `tsconfig.json`, where the build
-  may still emit classic JSX).
+  runtime values, so type-only `React` imports are flagged as `import type`.
+  When linting without a `tsconfig.json` and without a file JSX comment (for
+  example, when automatic JSX is set only through `settings.react`), the import
+  is reported without autofixing so an unseen classic `tsconfig.json` build is
+  not broken.
 
 ## Original Documentation
 

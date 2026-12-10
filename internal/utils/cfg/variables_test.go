@@ -709,7 +709,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		if fnRoot == nil || firstWrite == nil || valueRead == nil {
 			t.Fatal("missing fixture nodes")
 		}
-		dead := DeadWrites(fnRoot, reads, writes, 1, func(n *ast.Node) bool { return n == valueRead })
+		dead := DeadWrites(fnRoot, reads, writes, 1, func(n *ast.Node, isWrite bool) bool { return !isWrite && n == valueRead })
 		if len(dead) != 1 || dead[0] != firstWrite {
 			t.Fatalf("DeadWrites = %v, want [firstWrite]", dead)
 		}
@@ -761,14 +761,14 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		if fnRoot == nil || initWrite == nil || secondWrite == nil || staticJSX == nil || arrowJSX == nil || instJSX == nil {
 			t.Fatal("missing fixture nodes")
 		}
-		if SyncRootOf(staticJSX) != fnRoot {
-			t.Fatalf("SyncRootOf(staticJSX) = %v, want fnRoot", SyncRootOf(staticJSX))
+		if !RunsSynchronouslyIn(staticJSX, fnRoot) {
+			t.Fatal("RunsSynchronouslyIn(staticJSX, fnRoot) = false, want true")
 		}
-		if SyncRootOf(arrowJSX) == fnRoot {
-			t.Fatal("SyncRootOf(arrowJSX) must stop at enclosing arrow function")
+		if RunsSynchronouslyIn(arrowJSX, fnRoot) {
+			t.Fatal("RunsSynchronouslyIn(arrowJSX, fnRoot) must be false")
 		}
-		if SyncRootOf(instJSX) == fnRoot {
-			t.Fatal("SyncRootOf(instJSX) must stop at non-static property initializer")
+		if RunsSynchronouslyIn(instJSX, fnRoot) {
+			t.Fatal("RunsSynchronouslyIn(instJSX, fnRoot) must be false")
 		}
 		dead := DeadWrites(
 			fnRoot,
@@ -779,6 +779,88 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		)
 		if len(dead) != 1 || dead[0] != secondWrite {
 			t.Fatalf("DeadWrites = %v, want [secondWrite]", dead)
+		}
+	})
+
+	t.Run("catch-finally inline throw barriers preserve overwritten write without splitting blocks", func(t *testing.T) {
+		const source = `function run(work, prepare, finish, record) {
+  let phase = 0;
+  try { work(); }
+  catch {
+    prepare();
+    class View { static { phase = 1; } }
+    finish();
+    phase = 2;
+  } finally { record(phase); }
+}`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/catch-finally.ts", PathKey: "/catch-finally.ts"}, source, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		var fnRoot *ast.Node
+		reads := make(map[*ast.Node]int)
+		var writes []VariableWrite
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindIdentifier:
+				if n.Text() == "phase" {
+					switch n.Parent.Kind {
+					case ast.KindVariableDeclaration, ast.KindBinaryExpression:
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					default:
+						reads[n] = 0
+					}
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		if fnRoot == nil || len(writes) != 3 || len(reads) != 1 {
+			t.Fatalf("unexpected fixture nodes: writes=%d reads=%d", len(writes), len(reads))
+		}
+		if dead := DeadWrites(fnRoot, reads, writes, 1, nil); len(dead) != 0 {
+			t.Fatalf("DeadWrites = %v, want empty (phase = 1 reaches finally via finish())", dead)
+		}
+	})
+
+	t.Run("long literal addition chain in try visits each expression once", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("function run(fail) {\n  var saved = 1;\n  try {\n    if (this) { var saved = 2; return fail(); }\n    return 1")
+		for range 1000 {
+			sb.WriteString(" + 1")
+		}
+		sb.WriteString(";\n  } catch {\n    return saved;\n  }\n}\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/sum.ts", PathKey: "/sum.ts"}, sb.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		var fnRoot, firstWrite *ast.Node
+		reads := make(map[*ast.Node]int)
+		var writes []VariableWrite
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindIdentifier:
+				if n.Text() == "saved" {
+					if n.Parent.Kind == ast.KindVariableDeclaration {
+						if firstWrite == nil {
+							firstWrite = n
+						}
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					} else {
+						reads[n] = 0
+					}
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		dead := DeadWrites(fnRoot, reads, writes, 1, func(*ast.Node, bool) bool { return true })
+		if len(dead) != 1 || dead[0] != firstWrite {
+			t.Fatalf("DeadWrites = %v, want [firstWrite]", dead)
 		}
 	})
 }
