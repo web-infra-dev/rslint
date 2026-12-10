@@ -12,6 +12,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	programLoader "github.com/web-infra-dev/rslint/internal/program/loader"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestReleaseSnapshotsWhenComplete(t *testing.T) {
@@ -65,6 +66,90 @@ func TestReleaseSnapshotsWhenComplete(t *testing.T) {
 	}
 	if sf := rebuilt.Programs()[1].GetSourceFile(tspath.ResolvePath(dir, "b.ts")); sf == nil || sf.Text() != "export const b = 99;" {
 		t.Fatalf("snapshots were not released on final load completion: %v", sf)
+	}
+}
+
+func TestReleaseSnapshotsWhenCompletePreservesPublishedProgramPaths(t *testing.T) {
+	t.Run("uncached-disk", func(t *testing.T) {
+		verifyOneShotCompletionKeepsPublishedPaths(t, bundled.WrapFS(osvfs.FS()))
+	})
+	t.Run("default-cached-disk", func(t *testing.T) {
+		verifyOneShotCompletionKeepsPublishedPaths(t, utils.NewCachedDiskFS())
+	})
+}
+
+func verifyOneShotCompletionKeepsPublishedPaths(t *testing.T, disk vfs.FS) {
+	t.Helper()
+
+	rawDir := t.TempDir()
+	root := tspath.NormalizePath(rawDir)
+	for name, content := range map[string]string{
+		"a.json":    `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"b.json":    `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+		"a.ts":      `import { value } from "./linked/dep"; export { value };`,
+		"b.ts":      "export const b = 1;",
+		"v1/dep.ts": "export const value = 1;",
+		"v2/dep.ts": "export const value = 2;",
+	} {
+		full := filepath.FromSlash(tspath.ResolvePath(root, name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linked := filepath.FromSlash(tspath.ResolvePath(root, "linked"))
+	v1Dir := filepath.FromSlash(tspath.ResolvePath(root, "v1"))
+	v2Dir := filepath.FromSlash(tspath.ResolvePath(root, "v2"))
+	if err := os.Symlink(v1Dir, linked); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	session := programLoader.NewSession(disk)
+	config := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+		ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{"a.json", "b.json"}},
+	}}}
+	request := programLoader.ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{root: config},
+		Scope:   programLoader.AllDeclared,
+		OneShot: true,
+	}
+	loads, err := session.PlanLoads(request, root, false)
+	if err != nil || len(loads) != 2 {
+		t.Fatalf("expected two planned loads: got %d, err %v", len(loads), err)
+	}
+	ReleaseSnapshotsWhenComplete(loads, session)
+
+	first, err := loads[0].Load()
+	if err != nil || len(first.Programs) != 1 {
+		t.Fatalf("first load returned %d programs, err %v", len(first.Programs), err)
+	}
+	program := first.Programs[0]
+	path := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "linked/dep.ts"))
+	source := program.GetSourceFile(path.AsString())
+	if source == nil || source.Text() != "export const value = 1;" {
+		t.Fatal("first program did not load the v1 dependency")
+	}
+	before := program.FS().Realpath(path)
+	if before != disk.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "v1/dep.ts"))) {
+		t.Fatalf("unexpected initial real path %q", before)
+	}
+
+	if err := os.Remove(linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(v2Dir, linked); err != nil {
+		t.Fatal(err)
+	}
+	if got := program.FS().Realpath(path); got != before {
+		t.Fatalf("path changed before the second project finished: %s", got)
+	}
+	if _, err := loads[1].Load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := program.FS().Realpath(path); got != before {
+		t.Fatalf("completing the final load changed the first program's path from %s to %s while source is still %q", before, got, source.Text())
 	}
 }
 

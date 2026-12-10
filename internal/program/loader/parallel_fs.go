@@ -24,6 +24,7 @@ import (
 type parallelProgramFS struct {
 	vfs.FS
 	generation atomic.Pointer[parallelFSGeneration]
+	rotations  atomic.Uint64
 }
 
 type parallelFSGeneration struct {
@@ -65,6 +66,21 @@ func (f *parallelProgramFS) currentGeneration() *parallelFSGeneration {
 
 func (f *parallelProgramFS) invalidate() {
 	f.generation.Store(newParallelFSGeneration(f.FS))
+	f.rotations.Add(1)
+}
+
+func (f *parallelProgramFS) delegatesMutationInvalidation() bool {
+	meta, ok := f.FS.(*programMetadataFS)
+	return ok && meta.parallelFS.Load() == f
+}
+
+func (f *parallelProgramFS) mutate(op func() error) error {
+	if f.delegatesMutationInvalidation() {
+		return op()
+	}
+	f.invalidate()
+	defer f.invalidate()
+	return op()
 }
 
 func (f *parallelProgramFS) SourceSnapshotFS() vfs.FS {
@@ -95,27 +111,27 @@ func (f *parallelProgramFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 }
 
 func (f *parallelProgramFS) WriteFile(path tspath.RootedFilePath, data string) error {
-	f.invalidate()
-	defer f.invalidate()
-	return f.FS.WriteFile(path, data)
+	return f.mutate(func() error {
+		return f.FS.WriteFile(path, data)
+	})
 }
 
 func (f *parallelProgramFS) AppendFile(path tspath.RootedFilePath, data string) error {
-	f.invalidate()
-	defer f.invalidate()
-	return f.FS.AppendFile(path, data)
+	return f.mutate(func() error {
+		return f.FS.AppendFile(path, data)
+	})
 }
 
 func (f *parallelProgramFS) Remove(path tspath.RootedPath) error {
-	f.invalidate()
-	defer f.invalidate()
-	return f.FS.Remove(path)
+	return f.mutate(func() error {
+		return f.FS.Remove(path)
+	})
 }
 
 func (f *parallelProgramFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
-	f.invalidate()
-	defer f.invalidate()
-	return f.FS.Chtimes(path, aTime, mTime)
+	return f.mutate(func() error {
+		return f.FS.Chtimes(path, aTime, mTime)
+	})
 }
 
 func (f *parallelProgramFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
