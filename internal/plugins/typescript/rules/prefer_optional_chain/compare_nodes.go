@@ -31,37 +31,44 @@ type memoComparisonEntry struct {
 	depthB int
 }
 
-// compareMemoThreshold defers map allocation until a chain comparison has
-// multiple top-level operand comparisons or multiple aligned prefix checks that
-// can revisit sub-expressions, keeping ordinary 2-operand prefix chains and
-// linear 1-to-1 comparisons at zero heap allocations.
+// compareMemoThreshold defers map allocation until a single top-level
+// comparison performs multiple aligned prefix checks (alignedCalls >= 2) and
+// enough recursive comparisons that sub-expression pairs can overlap, keeping
+// ordinary 2-operand prefixes and N-operand prefix ladders (`a && a.b && a.b.c ...`)
+// on the direct zero-allocation path.
 const compareMemoThreshold = 16
 
 type nodeComparator struct {
 	calls               int
-	topCalls            int
 	alignedCalls        int
 	spineStackDepth     int
 	alignmentSteps      int
+	memoWrites          int
+	memoHits            int
 	memoActive          bool
 	memo                map[[2]*ast.Node]memoComparisonEntry
 	spineNodes          []*ast.Node
 	spineNearestInvalid []int
 }
 
-func (c *nodeComparator) resetChain() {
+func (c *nodeComparator) resetComparison() {
 	c.calls = 0
-	c.topCalls = 0
 	c.alignedCalls = 0
 	c.spineStackDepth = 0
-	c.alignmentSteps = 0
 	c.memoActive = false
 	c.spineNodes = c.spineNodes[:0]
 	c.spineNearestInvalid = c.spineNearestInvalid[:0]
 }
 
+func (c *nodeComparator) resetChain() {
+	c.resetComparison()
+	c.alignmentSteps = 0
+	c.memoWrites = 0
+	c.memoHits = 0
+}
+
 func (c *nodeComparator) shouldActivateMemo() bool {
-	return (c.alignedCalls >= 2 || c.topCalls >= 2) && c.calls > compareMemoThreshold
+	return c.alignedCalls >= 2 && c.calls > compareMemoThreshold
 }
 
 func (c *nodeComparator) activateMemo() {
@@ -88,7 +95,7 @@ func isChainSpineNode(n *ast.Node) bool {
 }
 
 func (c *nodeComparator) compareNodes(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult {
-	c.topCalls++
+	c.resetComparison()
 	res, _, _ := c.compareNodesInternal(nodeA, nodeB, spineDepthInfo{}, -1)
 	return res
 }
@@ -143,6 +150,7 @@ func (c *nodeComparator) compareNodesInternal(
 	key := [2]*ast.Node{a, b}
 	if c.memoActive {
 		if cached, ok := c.memo[key]; ok {
+			c.memoHits++
 			outA := cached.infoA
 			if infoA.exact || infoA.min > outA.min {
 				outA = infoA
@@ -162,6 +170,7 @@ func (c *nodeComparator) compareNodesInternal(
 
 	res := c.compareNodesNormalized(a, b, &infoA, &depthB)
 	if c.memoActive {
+		c.memoWrites++
 		c.memo[key] = memoComparisonEntry{
 			res:    res,
 			infoA:  infoA,

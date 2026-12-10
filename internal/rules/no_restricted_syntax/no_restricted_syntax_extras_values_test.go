@@ -654,6 +654,168 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		})
 }
 
+func TestNoRestrictedSyntaxBranchPreFilterSoundnessAndScanReuse(t *testing.T) {
+	// 1. Native AST pre-filter visit-count invariants:
+	// (a) Single-identifier guard (`CallExpression[callee.name='eval']`) with
+	// `eval('test')` at the top of a 4,096-call file stops on the 3rd AST node
+	// (`ExpressionStatement -> CallExpression -> Identifier("eval")`) rather
+	// than finishing all 16,389 AST nodes.
+	trailingCallsSrc := "eval('test');\n" + strings.Repeat("work(1);\n", 4096)
+	trailingCallsSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/early_stop.js",
+		PathKey:  "/early_stop.js",
+	}, trailingCallsSrc, core.ScriptKindJS)
+
+	earlyReports := 0
+	earlyVisits := 0
+	earlyCtx := (rule.RuleContext{SourceFile: trailingCallsSF}).WithReporter(
+		"no-restricted-syntax",
+		rule.SeverityWarning,
+		func(rule.RuleDiagnostic) { earlyReports++ },
+	)
+	earlyListeners := runNoRestrictedSyntax(earlyCtx, []any{"CallExpression[callee.name='eval']"}, &earlyVisits)
+	dispatchListenersForTest(trailingCallsSF, earlyListeners)
+	if earlyReports != 1 {
+		t.Fatalf("early eval reports = %d, want 1", earlyReports)
+	}
+	if earlyVisits != 3 {
+		t.Fatalf("early eval pre-filter AST visits = %d, want 3", earlyVisits)
+	}
+
+	// (b) Identifier seen before its trigger kind (`const marker = 1; ... with (marker)`):
+	// pendingKinds stops immediately when `WithStatement` is entered without
+	// walking the 4,096 trailing calls.
+	pendingKindSrc := "function f(marker: any) { helper(1); with (marker) { work(1); }\n" +
+		strings.Repeat("work(1);\n", 4096) + "}\n"
+	pendingKindSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/pending_kind.ts",
+		PathKey:  "/pending_kind.ts",
+	}, pendingKindSrc, core.ScriptKindTS)
+	pendingReports := 0
+	pendingVisits := 0
+	pendingCtx := (rule.RuleContext{SourceFile: pendingKindSF}).WithReporter(
+		"no-restricted-syntax",
+		rule.SeverityWarning,
+		func(rule.RuleDiagnostic) { pendingReports++ },
+	)
+	pendingOpts := []any{"CallExpression[callee.name='blocked0'], WithStatement[object.name='marker']"}
+	dispatchListenersForTest(pendingKindSF, runNoRestrictedSyntax(pendingCtx, pendingOpts, &pendingVisits))
+	if pendingReports != 1 {
+		t.Fatalf("pendingKind reports = %d, want 1", pendingReports)
+	}
+	if pendingVisits > 20 {
+		t.Fatalf("pendingKind pre-filter AST visits = %d, want <= 20 (early stop on WithStatement)", pendingVisits)
+	}
+
+	// (c) Mixed eager + guarded configuration (`[name='absentEager']` +
+	// `CallExpression[callee.name='absentCall']`) must walk the file once
+	// (reusing the completed eager scan for guardedGroups instead of doubling
+	// 16,389 -> 32,778 visits).
+	countVisits := func(opts []any) (int, int) {
+		reports := 0
+		visits := 0
+		ctx := (rule.RuleContext{SourceFile: trailingCallsSF}).WithReporter(
+			"no-restricted-syntax",
+			rule.SeverityWarning,
+			func(rule.RuleDiagnostic) { reports++ },
+		)
+		dispatchListenersForTest(trailingCallsSF, runNoRestrictedSyntax(ctx, opts, &visits))
+		return visits, reports
+	}
+	wildcardVisits, wildcardReports := countVisits([]any{"[name='absentEager']"})
+	callVisits, callReports := countVisits([]any{"CallExpression[callee.name='absentCall']"})
+	bothVisits, bothReports := countVisits([]any{"[name='absentEager']", "CallExpression[callee.name='absentCall']"})
+	if wildcardReports != 0 || callReports != 0 || bothReports != 0 {
+		t.Fatalf("unexpected reports: wildcard=%d call=%d both=%d", wildcardReports, callReports, bothReports)
+	}
+	if wildcardVisits == 0 || callVisits != wildcardVisits {
+		t.Fatalf("expected equal single-pass visit counts, got wildcard=%d call=%d", wildcardVisits, callVisits)
+	}
+	if bothVisits != wildcardVisits {
+		t.Fatalf("mixed eager+guarded configuration scanned twice: got %d visits, want %d", bothVisits, wildcardVisits)
+	}
+
+	// Also verify mixed eager miss + guarded hit reuses the eager scan without
+	// running a second pre-filter scan when `KindCallExpression` fires.
+	mixedHitVisits, mixedHitReports := countVisits([]any{"[name='absentEager']", "CallExpression[callee.name='eval']"})
+	if mixedHitReports != 1 {
+		t.Fatalf("mixed eager-miss + guarded-hit reports = %d, want 1", mixedHitReports)
+	}
+	if mixedHitVisits != wildcardVisits {
+		t.Fatalf("mixed eager-miss + guarded-hit pre-filter visits = %d, want %d", mixedHitVisits, wildcardVisits)
+	}
+
+	// 2. Case-insensitive type branches and reverse sibling subjects admitted by
+	// another branch's listener registration must never have diagnostics suppressed.
+	lowerCallType := strings.ToLower("CallExpression")
+	mixedCaseComma := lowerCallType + "[callee.name='bad'], CallExpression[callee.name='unused']"
+	mixedCaseMatches := ":matches(" + mixedCaseComma + ")"
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoRestrictedSyntaxRule,
+		[]rule_tester.ValidTestCase{
+			{
+				// Lowercase type alone registers no canonical nodeTypes listener in ESLint.
+				Code:    "bad();",
+				Options: []any{lowerCallType + "[callee.name='bad']"},
+			},
+			{
+				// Mixed case selector still skips files that contain neither required identifier.
+				Code:    "work();",
+				Options: []any{mixedCaseComma},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    "bad();",
+				Options: []any{mixedCaseComma},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code:    "bad();",
+				Options: []any{mixedCaseMatches},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code:    "bad();",
+				Options: []any{mixedCaseMatches + ":exit"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code:    "const unused = 0; bad();",
+				Options: []any{mixedCaseComma},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 19},
+				},
+			},
+			{
+				Code:    "debugger; run();",
+				Options: []any{"DebuggerStatement:matches(!DebuggerStatement ~ ExpressionStatement), DebuggerStatement[never.name='absent']"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code:    "debugger; run();",
+				Options: []any{"ExpressionStatement:matches(DebuggerStatement + !ExpressionStatement), ExpressionStatement[never.name='absent']"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 11},
+				},
+			},
+			{
+				Code:    "debugger; run();",
+				Options: []any{"DebuggerStatement:matches(DebuggerStatement + !ExpressionStatement), DebuggerStatement[never.name='absent']"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 1},
+				},
+			},
+		})
+}
+
 func BenchmarkNoRestrictedSyntax_LargeStringDataModule(b *testing.B) {
 	payload := strings.Repeat("abcdefghij012345", (1<<20)/16)
 	opts := make([]any, 16)
@@ -863,4 +1025,54 @@ func BenchmarkNoRestrictedSyntax_CompoundMethodGuards(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkNoRestrictedSyntax_EarlyMatchAndMixedScan(b *testing.B) {
+	for _, trailing := range []int{4096, 16384} {
+		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/early.js",
+			PathKey:  "/early.js",
+		}, "eval('test');\n"+strings.Repeat("work(1);\n", trailing), core.ScriptKindJS)
+		opts := []any{"CallExpression[callee.name='eval']"}
+		b.Run("early_eval_"+strconv.Itoa(trailing), func(b *testing.B) {
+			reports := 0
+			ctx := (rule.RuleContext{SourceFile: sf}).WithReporter(
+				"no-restricted-syntax",
+				rule.SeverityWarning,
+				func(rule.RuleDiagnostic) { reports++ },
+			)
+			dispatchListenersForTest(sf, NoRestrictedSyntaxRule.Run(ctx, opts))
+			if reports != 1 {
+				b.Fatalf("reports = %d, want 1", reports)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				reports = 0
+				dispatchListenersForTest(sf, NoRestrictedSyntaxRule.Run(ctx, opts))
+				if reports != 1 {
+					b.Fatal("expected 1 report")
+				}
+			}
+		})
+	}
+
+	mixedSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/mixed.js",
+		PathKey:  "/mixed.js",
+	}, "eval('test');\n"+strings.Repeat("work(1);\n", 4096), core.ScriptKindJS)
+	mixedOpts := []any{"[name='absentEager']", "CallExpression[callee.name='absentCall']"}
+	b.Run("mixed_absent_4096", func(b *testing.B) {
+		ctx := (rule.RuleContext{SourceFile: mixedSF}).WithReporter(
+			"no-restricted-syntax",
+			rule.SeverityWarning,
+			func(rule.RuleDiagnostic) { b.Fatal("unexpected report") },
+		)
+		dispatchListenersForTest(mixedSF, NoRestrictedSyntaxRule.Run(ctx, mixedOpts))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			dispatchListenersForTest(mixedSF, NoRestrictedSyntaxRule.Run(ctx, mixedOpts))
+		}
+	})
 }

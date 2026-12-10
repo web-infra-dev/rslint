@@ -36,23 +36,81 @@ var NoRestrictedSyntaxRule = rule.Rule{
 	Name:   "no-restricted-syntax",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		plan := cachedRulePlanForSlice(options)
-		if plan.empty {
-			return nil
-		}
-		if plan.hasUnconstrainedEager ||
-			(len(plan.eagerGroups) > 0 && plan.matchesFileGuards(ctx.SourceFile, plan.eagerGroups)) {
-			evaluateFile(ctx, plan)
-			return nil
-		}
-		if len(plan.unconstrainedTriggerKinds) == 0 && len(plan.guardedTriggerKinds) == 0 {
-			return nil
-		}
-		return registerPlanTriggers(ctx, plan)
+		return runNoRestrictedSyntax(ctx, options, nil)
 	},
 }
 
-func registerPlanTriggers(ctx rule.RuleContext, plan *rulePlan) rule.RuleListeners {
+func runNoRestrictedSyntax(ctx rule.RuleContext, options []any, guardVisits *int) rule.RuleListeners {
+	plan := cachedRulePlanForSlice(options)
+	if plan.empty {
+		return nil
+	}
+	if plan.hasUnconstrainedEager {
+		evaluateFile(ctx, plan)
+		return nil
+	}
+	guardedSatisfied := false
+	if len(plan.eagerGroups) > 0 {
+		var scan fileGuardScan
+		matched := plan.evalFileGuards(ctx.SourceFile, plan.eagerGroups, &scan)
+		if guardVisits != nil {
+			*guardVisits += scan.visits
+		}
+		if matched {
+			evaluateFile(ctx, plan)
+			return nil
+		}
+		// evalFileGuards returned false, so scan completed a full AST walk of
+		// ctx.SourceFile. Reuse presentKinds and seenIdentifiers directly for
+		// guardedGroups without walking ctx.SourceFile a second time.
+		if len(plan.guardedGroups) > 0 {
+			if !anyGroupMatches(plan.guardedGroups, &scan.presentKinds, scan.seenIdentifiers) {
+				if len(plan.unconstrainedTriggerKinds) == 0 {
+					return nil
+				}
+				return registerUnconstrainedTriggers(ctx, plan, plan.unconstrainedTriggerKinds)
+			}
+			guardedSatisfied = true
+		}
+	}
+	if len(plan.unconstrainedTriggerKinds) == 0 && len(plan.guardedTriggerKinds) == 0 {
+		return nil
+	}
+	if guardedSatisfied {
+		return registerUnconstrainedTriggers(ctx, plan, plan.unconstrainedTriggerKinds, plan.guardedTriggerKinds)
+	}
+	return registerPlanTriggers(ctx, plan, guardVisits)
+}
+
+func registerUnconstrainedTriggers(ctx rule.RuleContext, plan *rulePlan, kindSlices ...[]ast.Kind) rule.RuleListeners {
+	total := 0
+	for _, s := range kindSlices {
+		total += len(s)
+	}
+	if total == 0 {
+		return nil
+	}
+	listeners := make(rule.RuleListeners, total)
+	ran := false
+	trigger := func(*ast.Node) {
+		if ran {
+			return
+		}
+		ran = true
+		evaluateFile(ctx, plan)
+	}
+	for _, s := range kindSlices {
+		for _, kind := range s {
+			listeners[kind] = trigger
+		}
+	}
+	return listeners
+}
+
+func registerPlanTriggers(ctx rule.RuleContext, plan *rulePlan, guardVisits *int) rule.RuleListeners {
+	if len(plan.guardedTriggerKinds) == 0 {
+		return registerUnconstrainedTriggers(ctx, plan, plan.unconstrainedTriggerKinds)
+	}
 	ran := false
 	totalKinds := len(plan.unconstrainedTriggerKinds) + len(plan.guardedTriggerKinds)
 	listeners := make(rule.RuleListeners, totalKinds)
@@ -70,22 +128,25 @@ func registerPlanTriggers(ctx rule.RuleContext, plan *rulePlan) rule.RuleListene
 		}
 	}
 
-	if len(plan.guardedTriggerKinds) > 0 {
-		guardChecked := false
-		guardTrigger := func(*ast.Node) {
-			if ran || guardChecked {
-				return
-			}
-			guardChecked = true
-			if !plan.matchesFileGuards(ctx.SourceFile, plan.guardedGroups) {
-				return
-			}
-			ran = true
-			evaluateFile(ctx, plan)
+	guardChecked := false
+	guardTrigger := func(*ast.Node) {
+		if ran || guardChecked {
+			return
 		}
-		for _, kind := range plan.guardedTriggerKinds {
-			listeners[kind] = guardTrigger
+		guardChecked = true
+		var scan fileGuardScan
+		matched := plan.evalFileGuards(ctx.SourceFile, plan.guardedGroups, &scan)
+		if guardVisits != nil {
+			*guardVisits += scan.visits
 		}
+		if !matched {
+			return
+		}
+		ran = true
+		evaluateFile(ctx, plan)
+	}
+	for _, kind := range plan.guardedTriggerKinds {
+		listeners[kind] = guardTrigger
 	}
 
 	return listeners
@@ -172,6 +233,20 @@ func (b *kindBitset) set(k ast.Kind) {
 	}
 	if w := int(k) >> 6; w < len(b) {
 		b[w] |= uint64(1) << (uint(k) & 63)
+	}
+}
+
+func (b *kindBitset) has(k ast.Kind) bool {
+	if k < 0 {
+		return false
+	}
+	w := int(k) >> 6
+	return w < len(b) && (b[w]&(uint64(1)<<(uint(k)&63))) != 0
+}
+
+func (b *kindBitset) orWith(other *kindBitset) {
+	for i := range b {
+		b[i] |= other[i]
 	}
 }
 
@@ -581,21 +656,27 @@ func buildRulePlan(options []any) *rulePlan {
 				perType[tid] = append(perType[tid], entry)
 			}
 		}
+		if !targets.all && len(targets.types) == 0 {
+			continue
+		}
 
 		for _, branch := range extractTriggerBranches(entry.compiled) {
-			if branch.targets.all {
+			effectiveTargets := branch.targets.clone()
+			effectiveTargets.intersectWith(targets)
+			if effectiveTargets.all {
 				parsedTriggers = append(parsedTriggers, parsedEntryTrigger{
 					guard: branch.guard,
 					eager: true,
 				})
 				continue
 			}
+			if len(effectiveTargets.types) == 0 {
+				continue
+			}
 			entryEager := false
 			var entryKinds []ast.Kind
-			seenEntryKind := make(map[ast.Kind]struct{}, len(branch.targets.types))
-			entryHasTarget := false
-			for tid := range branch.targets.types {
-				entryHasTarget = true
+			seenEntryKind := make(map[ast.Kind]struct{}, len(effectiveTargets.types))
+			for tid := range effectiveTargets.types {
 				if !entryEager {
 					kinds, ok := estree.TriggerKinds(tid)
 					if !ok {
@@ -611,7 +692,7 @@ func buildRulePlan(options []any) *rulePlan {
 					}
 				}
 			}
-			if entryHasTarget && (entryEager || len(entryKinds) > 0) {
+			if entryEager || len(entryKinds) > 0 {
 				parsedTriggers = append(parsedTriggers, parsedEntryTrigger{
 					guard:        branch.guard,
 					triggerKinds: entryKinds,
@@ -625,20 +706,20 @@ func buildRulePlan(options []any) *rulePlan {
 		return emptyRulePlan
 	}
 
-	identIDs := make(map[string]int)
-	hasGuarded := make([]bool, len(parsedTriggers))
+	isConstrained := make([]bool, len(parsedTriggers))
 	hasUnconstrainedEager := false
 	for i := range parsedTriggers {
 		et := &parsedTriggers[i]
-		if registerIdentGuardNames(et.guard, identIDs) {
-			hasGuarded[i] = true
+		if isGuardConstrained(et.guard) {
+			isConstrained[i] = true
 		} else if et.eager {
 			hasUnconstrainedEager = true
 		}
 	}
 
-	numIdentWords := (len(identIDs) + 63) / 64
 	var (
+		identIDs                  map[string]int
+		numIdentWords             int
 		unconstrainedTriggerKinds []ast.Kind
 		guardedTriggerKinds       []ast.Kind
 		eagerGroups               []kindGuardedGroup
@@ -648,34 +729,44 @@ func buildRulePlan(options []any) *rulePlan {
 		unconstrainedSet := make(map[ast.Kind]struct{})
 		for i := range parsedTriggers {
 			et := &parsedTriggers[i]
-			if et.eager {
-				if hasGuarded[i] {
-					eagerGroups = mergeIntoGuardedGroup(eagerGroups, kindBitset{}, true, et.guard, identIDs, numIdentWords)
-				}
+			if et.eager || isConstrained[i] {
 				continue
 			}
-			if !hasGuarded[i] {
-				for _, k := range et.triggerKinds {
-					if _, exists := unconstrainedSet[k]; !exists {
-						unconstrainedSet[k] = struct{}{}
-						unconstrainedTriggerKinds = append(unconstrainedTriggerKinds, k)
-					}
+			for _, k := range et.triggerKinds {
+				if _, exists := unconstrainedSet[k]; !exists {
+					unconstrainedSet[k] = struct{}{}
+					unconstrainedTriggerKinds = append(unconstrainedTriggerKinds, k)
 				}
 			}
 		}
+
+		type pendingGroup struct {
+			kinds         kindBitset
+			matchAllKinds bool
+			guard         identGuard
+		}
+		var pendingEager []pendingGroup
+		var pendingGuarded []pendingGroup
 		guardedSet := make(map[ast.Kind]struct{})
 		for i := range parsedTriggers {
 			et := &parsedTriggers[i]
-			if et.eager || !hasGuarded[i] {
+			if !isConstrained[i] {
+				continue
+			}
+			if et.eager {
+				pendingEager = append(pendingEager, pendingGroup{
+					matchAllKinds: true,
+					guard:         et.guard,
+				})
 				continue
 			}
 			contributedGuardedKind := false
 			var entryKindBits kindBitset
 			for _, k := range et.triggerKinds {
-				entryKindBits.set(k)
 				if _, isUnconstrained := unconstrainedSet[k]; isUnconstrained {
 					continue
 				}
+				entryKindBits.set(k)
 				contributedGuardedKind = true
 				if _, exists := guardedSet[k]; !exists {
 					guardedSet[k] = struct{}{}
@@ -683,13 +774,30 @@ func buildRulePlan(options []any) *rulePlan {
 				}
 			}
 			if contributedGuardedKind {
-				guardedGroups = mergeIntoGuardedGroup(guardedGroups, entryKindBits, false, et.guard, identIDs, numIdentWords)
+				pendingGuarded = append(pendingGuarded, pendingGroup{
+					kinds: entryKindBits,
+					guard: et.guard,
+				})
 			}
 		}
-	}
-	if len(eagerGroups) == 0 && len(guardedGroups) == 0 {
-		identIDs = nil
-		numIdentWords = 0
+
+		if len(pendingEager) > 0 || len(pendingGuarded) > 0 {
+			identIDs = make(map[string]int)
+			for i := range pendingEager {
+				registerIdentGuardNames(pendingEager[i].guard, identIDs)
+			}
+			for i := range pendingGuarded {
+				registerIdentGuardNames(pendingGuarded[i].guard, identIDs)
+			}
+			numIdentWords = (len(identIDs) + 63) / 64
+			for i := range pendingEager {
+				eagerGroups = mergeIntoGuardedGroup(eagerGroups, kindBitset{}, true, pendingEager[i].guard, identIDs, numIdentWords)
+			}
+			for i := range pendingGuarded {
+				pg := &pendingGuarded[i]
+				guardedGroups = mergeIntoGuardedGroup(guardedGroups, pg.kinds, false, pg.guard, identIDs, numIdentWords)
+			}
+		}
 	}
 	eager := hasUnconstrainedEager || len(eagerGroups) > 0
 	var triggerKinds []ast.Kind
@@ -1346,10 +1454,118 @@ type selectorBranch struct {
 	guard   identGuard
 }
 
-// extractTriggerBranches decomposes selector disjunctions (comma selector lists
-// and `:matches` / `:is` pseudos) into per-alternative (candidateTypes, identGuard)
-// pairs so equivalent comma, `:matches()`, and separate-entry configurations
-// bind each required-identifier guard strictly to its own AST trigger kinds.
+// matchableNodeTypes computes a sound over-approximation of every ESTree TypeID
+// on which matchesSelector(sel, tree, id, ...) can possibly return true.
+// Unlike candidateTypes (which mirrors ESLint's case-sensitive nodeTypes
+// listener registration and rightmost-only combinator dispatch),
+// matchableNodeTypes honors case-insensitive identifierSelector.TypeID and
+// reverse-direction sibling subjects (`!A ~ B` and `A + !B`) so branch-level
+// pre-filtering never drops a branch that can match a node admitted by another
+// alternative in the same selector.
+func matchableNodeTypes(sel selector) *typeSet {
+	switch v := sel.(type) {
+	case subjectSelector:
+		return matchableNodeTypes(v.Inner)
+	case identifierSelector:
+		s := newTypeSet()
+		if v.Wildcard {
+			s.markAll()
+		} else if v.TypeID != estree.UnknownType {
+			s.add(v.TypeID)
+		}
+		return s
+	case compoundSelector:
+		left := matchableNodeTypes(v.Left)
+		left.intersectWith(matchableNodeTypes(v.Right))
+		return left
+	case classSelector:
+		return matchableNodeTypes(v.Inner)
+	case attrSelector:
+		return matchableNodeTypes(v.Inner)
+	case combinatorSelector:
+		s := matchableNodeTypes(v.Right)
+		if hasReverseSiblingSubject(v) {
+			s.unionWith(matchableNodeTypes(v.Left))
+		}
+		return s
+	case combinedPseudo:
+		left := matchableNodeTypes(v.Inner)
+		left.intersectWith(matchablePseudoTypes(v.Pseudo))
+		return left
+	case pseudoSelector:
+		return matchablePseudoTypes(v)
+	case unionSelector:
+		s := newTypeSet()
+		for _, child := range v.Selectors {
+			s.unionWith(matchableNodeTypes(child))
+		}
+		return s
+	}
+	return newTypeSet()
+}
+
+func matchablePseudoTypes(p pseudoSelector) *typeSet {
+	switch p.Name {
+	case "is", "matches":
+		s := newTypeSet()
+		for _, arg := range p.Args {
+			s.unionWith(matchableNodeTypes(arg))
+		}
+		return s
+	default:
+		s := newTypeSet()
+		s.markAll()
+		return s
+	}
+}
+
+func extractPseudoBranches(p pseudoSelector) []selectorBranch {
+	if p.Name == "is" || p.Name == "matches" {
+		var out []selectorBranch
+		for _, arg := range p.Args {
+			out = append(out, extractTriggerBranches(arg)...)
+		}
+		return out
+	}
+	return []selectorBranch{{
+		targets: matchablePseudoTypes(p),
+		guard:   extractPseudoIdentGuard(p),
+	}}
+}
+
+func combineConjunctiveBranches(left, right []selectorBranch, whole selector) []selectorBranch {
+	if len(left) == 0 || len(right) == 0 {
+		return nil
+	}
+	if len(left) == 1 || len(right) == 1 || len(left)*len(right) <= 64 {
+		out := make([]selectorBranch, 0, len(left)*len(right))
+		for _, lb := range left {
+			for _, rb := range right {
+				t := lb.targets.clone()
+				t.intersectWith(rb.targets)
+				if !t.all && len(t.types) == 0 {
+					continue
+				}
+				out = append(out, selectorBranch{
+					targets: t,
+					guard:   andIdentGuard(lb.guard, rb.guard),
+				})
+			}
+		}
+		return out
+	}
+	return []selectorBranch{{
+		targets: matchableNodeTypes(whole),
+		guard:   extractIdentGuard(whole),
+	}}
+}
+
+// extractTriggerBranches decomposes selector disjunctions (comma selector lists,
+// `:matches` / `:is` pseudos, and reverse-direction sibling subjects) into
+// per-alternative (matchableNodeTypes, identGuard) pairs so equivalent comma,
+// `:matches()`, and separate-entry configurations bind each required-identifier
+// guard strictly to its own AST trigger kinds without dropping case-insensitive
+// or reverse-sibling matches.
 func extractTriggerBranches(sel selector) []selectorBranch {
 	switch v := sel.(type) {
 	case subjectSelector:
@@ -1361,13 +1577,7 @@ func extractTriggerBranches(sel selector) []selectorBranch {
 		}
 		return out
 	case pseudoSelector:
-		if v.Name == "is" || v.Name == "matches" {
-			var out []selectorBranch
-			for _, arg := range v.Args {
-				out = append(out, extractTriggerBranches(arg)...)
-			}
-			return out
-		}
+		return extractPseudoBranches(v)
 	case attrSelector:
 		inner := extractTriggerBranches(v.Inner)
 		if req, ok := extractAttrRequiredIdent(v); ok {
@@ -1380,54 +1590,35 @@ func extractTriggerBranches(sel selector) []selectorBranch {
 	case classSelector:
 		return extractTriggerBranches(v.Inner)
 	case combinedPseudo:
-		if (v.Pseudo.Name == "is" || v.Pseudo.Name == "matches") && len(v.Pseudo.Args) > 0 {
-			left := extractTriggerBranches(v.Inner)
-			var right []selectorBranch
-			for _, arg := range v.Pseudo.Args {
-				right = append(right, extractTriggerBranches(arg)...)
-			}
-			if len(left) == 1 || len(right) == 1 || len(left)*len(right) <= 64 {
-				out := make([]selectorBranch, 0, len(left)*len(right))
-				for _, lb := range left {
-					for _, rb := range right {
-						t := lb.targets.clone()
-						t.intersectWith(rb.targets)
-						out = append(out, selectorBranch{
-							targets: t,
-							guard:   andIdentGuard(lb.guard, rb.guard),
-						})
-					}
-				}
-				return out
-			}
-		}
+		return combineConjunctiveBranches(
+			extractTriggerBranches(v.Inner),
+			extractPseudoBranches(v.Pseudo),
+			v,
+		)
 	case compoundSelector:
-		left := extractTriggerBranches(v.Left)
-		right := extractTriggerBranches(v.Right)
-		if len(left) == 1 || len(right) == 1 || len(left)*len(right) <= 64 {
-			out := make([]selectorBranch, 0, len(left)*len(right))
-			for _, lb := range left {
-				for _, rb := range right {
-					t := lb.targets.clone()
-					t.intersectWith(rb.targets)
-					out = append(out, selectorBranch{
-						targets: t,
-						guard:   andIdentGuard(lb.guard, rb.guard),
-					})
-				}
-			}
-			return out
-		}
+		return combineConjunctiveBranches(
+			extractTriggerBranches(v.Left),
+			extractTriggerBranches(v.Right),
+			v,
+		)
 	case combinatorSelector:
 		leftGuard := extractIdentGuard(v.Left)
 		right := extractTriggerBranches(v.Right)
 		for i := range right {
 			right[i].guard = andIdentGuard(leftGuard, right[i].guard)
 		}
-		return right
+		if !hasReverseSiblingSubject(v) {
+			return right
+		}
+		rightGuard := extractIdentGuard(v.Right)
+		left := extractTriggerBranches(v.Left)
+		for i := range left {
+			left[i].guard = andIdentGuard(left[i].guard, rightGuard)
+		}
+		return append(right, left...)
 	}
 	return []selectorBranch{{
-		targets: candidateTypes(sel),
+		targets: matchableNodeTypes(sel),
 		guard:   extractIdentGuard(sel),
 	}}
 }
@@ -1527,26 +1718,31 @@ func isExcludedRequiredIdentName(s string) bool {
 	}
 }
 
-func registerIdentGuardNames(guard identGuard, identIDs map[string]int) bool {
+func isGuardConstrained(guard identGuard) bool {
 	if guard.unconstrained || (len(guard.singles) == 0 && len(guard.clauses) == 0) {
 		return false
 	}
+	for _, clause := range guard.clauses {
+		if len(clause) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func registerIdentGuardNames(guard identGuard, identIDs map[string]int) {
 	for _, name := range guard.singles {
 		if _, exists := identIDs[name]; !exists {
 			identIDs[name] = len(identIDs)
 		}
 	}
 	for _, clause := range guard.clauses {
-		if len(clause) == 0 {
-			return false
-		}
 		for _, req := range clause {
 			if _, exists := identIDs[req.name]; !exists {
 				identIDs[req.name] = len(identIDs)
 			}
 		}
 	}
-	return true
 }
 
 func compileMultiIdentClause(clause []requiredIdent, identIDs map[string]int) []identWordMask {
@@ -1651,45 +1847,87 @@ func anyGroupMatches(groups []kindGuardedGroup, presentKinds *kindBitset, seenId
 	return false
 }
 
+type fileGuardScan struct {
+	presentKinds    kindBitset
+	stackWords      [4]uint64
+	seenIdentifiers []uint64
+	visits          int
+}
+
 // matchesFileGuards walks only AST nodes in sf (skipping string/numeric literals
 // without reading their source bytes and without calling SourceFile.HasIdentifier,
 // which would permanently retain a literal+identifier Set on SourceFile),
-// recording both present AST kinds and multi-word required-identifier masks so
-// arbitrary-size banned identifier lists and mixed-kind selectors only build an
-// ESTree when at least one selector's own trigger kinds AND required identifiers
-// co-occur in sf.
+// stopping immediately as soon as a single-identifier guard and one of its
+// trigger kinds are both observed, and otherwise evaluating compound clauses
+// once in O(clauses) after the walk.
 func (p *rulePlan) matchesFileGuards(sf *ast.SourceFile, groups []kindGuardedGroup) bool {
+	var scan fileGuardScan
+	return p.evalFileGuards(sf, groups, &scan)
+}
+
+func (p *rulePlan) evalFileGuards(sf *ast.SourceFile, groups []kindGuardedGroup, scan *fileGuardScan) bool {
 	if len(groups) == 0 || p.numIdentWords == 0 || sf == nil || sf.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	var presentKinds kindBitset
-	presentKinds.set(ast.KindSourceFile)
-	var stackIdentifiers [4]uint64
-	var seenIdentifiers []uint64
-	if p.numIdentWords <= len(stackIdentifiers) {
-		seenIdentifiers = stackIdentifiers[:p.numIdentWords]
+	scan.presentKinds = kindBitset{}
+	scan.presentKinds.set(ast.KindSourceFile)
+	if p.numIdentWords <= len(scan.stackWords) {
+		clear(scan.stackWords[:])
+		scan.seenIdentifiers = scan.stackWords[:p.numIdentWords]
 	} else {
-		seenIdentifiers = make([]uint64, p.numIdentWords)
+		scan.seenIdentifiers = make([]uint64, p.numIdentWords)
+	}
+
+	var pendingKinds kindBitset
+	hasPendingKinds := false
+	matched := false
+	localVisits := 0
+
+	onRequiredIdent := func(name string) bool {
+		id, ok := p.requiredIdentIDs[name]
+		if !ok {
+			return false
+		}
+		word := id >> 6
+		bit := uint64(1) << (uint(id) & 63)
+		if scan.seenIdentifiers[word]&bit != 0 {
+			return false
+		}
+		scan.seenIdentifiers[word] |= bit
+		for i := range groups {
+			g := &groups[i]
+			if word < len(g.singleIdentMask) && g.singleIdentMask[word]&bit != 0 {
+				if g.matchAllKinds || g.kinds.intersects(&scan.presentKinds) {
+					matched = true
+					return true
+				}
+				pendingKinds.orWith(&g.kinds)
+				hasPendingKinds = true
+			}
+		}
+		return false
 	}
 
 	var visit func(*ast.Node) bool
 	visit = func(n *ast.Node) bool {
-		presentKinds.set(n.Kind)
+		localVisits++
+		scan.presentKinds.set(n.Kind)
+		if hasPendingKinds && pendingKinds.has(n.Kind) {
+			matched = true
+			return true
+		}
 		switch n.Kind {
 		case ast.KindIdentifier:
-			if id, ok := p.requiredIdentIDs[n.AsIdentifier().Text]; ok {
-				seenIdentifiers[id>>6] |= uint64(1) << (uint(id) & 63)
-			}
-			return false
+			return onRequiredIdent(n.AsIdentifier().Text)
 		case ast.KindPrivateIdentifier:
-			name := strings.TrimPrefix(n.AsPrivateIdentifier().Text, "#")
-			if id, ok := p.requiredIdentIDs[name]; ok {
-				seenIdentifiers[id>>6] |= uint64(1) << (uint(id) & 63)
-			}
-			return false
+			return onRequiredIdent(strings.TrimPrefix(n.AsPrivateIdentifier().Text, "#"))
 		}
 		return n.ForEachChild(visit)
 	}
 	sf.AsNode().ForEachChild(visit)
-	return anyGroupMatches(groups, &presentKinds, seenIdentifiers)
+	scan.visits = localVisits
+	if matched {
+		return true
+	}
+	return anyGroupMatches(groups, &scan.presentKinds, scan.seenIdentifiers)
 }
