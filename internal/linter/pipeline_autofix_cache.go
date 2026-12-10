@@ -58,8 +58,8 @@ type autofixObservationSnapshot struct {
 type autofixProgramBucketKey struct {
 	cwd         string
 	typed       bool
-	sourceCount int
-	firstSource weak.Pointer[ast.SourceFile]
+	targetCount int
+	anchor      weak.Pointer[ast.SourceFile]
 }
 
 type autofixRuleSetKey struct {
@@ -69,18 +69,21 @@ type autofixRuleSetKey struct {
 }
 
 type autofixProgramRecord struct {
-	cwd                       string
-	typed                     bool
-	anyProgramASTReadObserved bool
-	anyExternalFSReadObserved bool
-	metadataGeneration        *byte
-	options                   *core.CompilerOptions
-	resolution                program.ResolutionSnapshot
-	rootFileNames             []string
-	sourceFiles               []weak.Pointer[ast.SourceFile]
-	files                     []autofixFileRecord
-	executedRules             map[string]struct{}
-	typeDiagnostics           []collectedTypeCheckDiagnostic
+	cwd                        string
+	typed                      bool
+	wholeProgramSourcesChecked bool
+	hasResolutionSnapshot      bool
+	anyProgramASTReadObserved  bool
+	anyExternalFSReadObserved  bool
+	metadataGeneration         *byte
+	options                    *core.CompilerOptions
+	resolution                 program.ResolutionSnapshot
+	rootFileNames              []string
+	sourceFiles                []weak.Pointer[ast.SourceFile]
+	zeroTargetAnchor           weak.Pointer[ast.SourceFile]
+	files                      []autofixFileRecord
+	executedRules              map[string]struct{}
+	typeDiagnostics            []collectedTypeCheckDiagnostic
 }
 
 type autofixFileRecord struct {
@@ -260,16 +263,20 @@ func hasCrossFileASTRule(rules *preparedRuleSet, memo *map[*preparedRuleSet]bool
 	return crossFile
 }
 
-func programBucketKey(cwd string, typed bool, sourceFiles []*ast.SourceFile) autofixProgramBucketKey {
-	var first weak.Pointer[ast.SourceFile]
-	if len(sourceFiles) > 0 && sourceFiles[0] != nil {
-		first = weak.Make(sourceFiles[0])
+func programBucketKeyForPlan(cwd string, typed bool, plan *programLintPlan) autofixProgramBucketKey {
+	var anchor weak.Pointer[ast.SourceFile]
+	if len(plan.files) > 0 {
+		if plan.files[0].file != nil {
+			anchor = weak.Make(plan.files[0].file)
+		}
+	} else if sfs := plan.program.SourceFiles(); len(sfs) > 0 && sfs[0] != nil {
+		anchor = weak.Make(sfs[0])
 	}
 	return autofixProgramBucketKey{
 		cwd:         cwd,
 		typed:       typed,
-		sourceCount: len(sourceFiles),
-		firstSource: first,
+		targetCount: len(plan.files),
+		anchor:      anchor,
 	}
 }
 
@@ -281,16 +288,25 @@ func (c *autofixNativeCache) matchUntouchedProgram(
 		return nil
 	}
 	prog := plan.program
-	sourceFiles := prog.SourceFiles()
 	cwd := prog.CurrentDirectory()
 	typed := prog.CanProvideProgramDiagnostics()
-	candidates := c.prev.programs[programBucketKey(cwd, typed, sourceFiles)]
+	candidates := c.prev.programs[programBucketKeyForPlan(cwd, typed, plan)]
 	if len(candidates) == 0 {
 		return nil
 	}
 	options := prog.Options()
 	metadataGen := prog.MetadataGeneration()
 	hasChanges := len(c.changedPaths) > 0
+	currAnyHasTypeChecker := false
+	for i := range plan.files {
+		if plan.files[i].hasTypeChecker {
+			currAnyHasTypeChecker = true
+			break
+		}
+	}
+	currNeedsSemantic := (c.prev.typeCheck && typed) || currAnyHasTypeChecker
+	var sourceFilesLoaded bool
+	var sourceFiles []*ast.SourceFile
 	var rootNamesLoaded bool
 	var rootNames []string
 	var resolutionLoaded bool
@@ -307,17 +323,29 @@ candidateLoop:
 		if len(candidate.files) != len(plan.files) || !candidate.options.Equals(options) {
 			continue
 		}
-		for i, sf := range sourceFiles {
-			if sf == nil || weak.Make(sf) != candidate.sourceFiles[i] {
-				continue candidateLoop
+		if currNeedsSemantic && (!candidate.wholeProgramSourcesChecked || !candidate.hasResolutionSnapshot) {
+			continue
+		}
+		if candidate.wholeProgramSourcesChecked {
+			if !sourceFilesLoaded {
+				sourceFiles = prog.SourceFiles()
+				sourceFilesLoaded = true
 			}
-			if hasChanges {
-				rawPath := sf.FileName().AsString()
-				if c.isChangedPath(rawPath) {
+			if len(sourceFiles) != len(candidate.sourceFiles) {
+				continue
+			}
+			for i, sf := range sourceFiles {
+				if sf == nil || weak.Make(sf) != candidate.sourceFiles[i] {
 					continue candidateLoop
 				}
-				if projected := projectTargetPath(targetPath, rawPath); projected != rawPath && c.isChangedPath(projected) {
-					continue candidateLoop
+				if hasChanges {
+					rawPath := sf.FileName().AsString()
+					if c.isChangedPath(rawPath) {
+						continue candidateLoop
+					}
+					if projected := projectTargetPath(targetPath, rawPath); projected != rawPath && c.isChangedPath(projected) {
+						continue candidateLoop
+					}
 				}
 			}
 		}
@@ -352,12 +380,14 @@ candidateLoop:
 				}
 			}
 		}
-		if !resolutionLoaded {
-			resolution = prog.ResolutionSnapshot()
-			resolutionLoaded = true
-		}
-		if !candidate.resolution.Equals(resolution) {
-			continue
+		if candidate.hasResolutionSnapshot {
+			if !resolutionLoaded {
+				resolution = prog.ResolutionSnapshot()
+				resolutionLoaded = true
+			}
+			if !candidate.resolution.Equals(resolution) {
+				continue
+			}
 		}
 		return candidate
 	}
@@ -413,19 +443,26 @@ type autofixObservationRecorder struct {
 }
 
 type autofixProgramSlot struct {
-	reused             *autofixProgramRecord
-	cwd                string
-	typed              bool
-	metadataGeneration *byte
-	options            *core.CompilerOptions
-	resolution         program.ResolutionSnapshot
-	rootFileNames      []string
-	sourceFiles        []weak.Pointer[ast.SourceFile]
-	reusableFiles      []*autofixPureFileRecord
-	recordedFiles      []autofixFileRecord
-	pureCandidate      []bool
-	executedRules      map[string]struct{}
-	typeDiags          []collectedTypeCheckDiagnostic
+	reused                     *autofixProgramRecord
+	prog                       *program.Program
+	materialized               bool
+	cwd                        string
+	typed                      bool
+	wholeProgramSourcesChecked bool
+	hasResolutionSnapshot      bool
+	anyProgramASTReadObserved  bool
+	anyExternalFSReadObserved  bool
+	metadataGeneration         *byte
+	options                    *core.CompilerOptions
+	resolution                 program.ResolutionSnapshot
+	rootFileNames              []string
+	sourceFiles                []weak.Pointer[ast.SourceFile]
+	zeroTargetAnchor           weak.Pointer[ast.SourceFile]
+	reusableFiles              []*autofixPureFileRecord
+	recordedFiles              []autofixFileRecord
+	pureCandidate              []bool
+	executedRules              map[string]struct{}
+	typeDiags                  []collectedTypeCheckDiagnostic
 }
 
 func (c *autofixNativeCache) beginObservation(
@@ -475,21 +512,12 @@ func (c *autofixNativeCache) beginObservation(
 				continue
 			}
 		}
-		sourceFiles := prog.SourceFiles()
-		weakSources := make([]weak.Pointer[ast.SourceFile], len(sourceFiles))
-		for i, sf := range sourceFiles {
-			if sf != nil {
-				weakSources[i] = weak.Make(sf)
-			}
-		}
 		slot := autofixProgramSlot{
+			prog:               prog,
 			cwd:                prog.CurrentDirectory(),
 			typed:              prog.CanProvideProgramDiagnostics(),
 			metadataGeneration: prog.MetadataGeneration(),
 			options:            prog.Options(),
-			resolution:         prog.ResolutionSnapshot(),
-			rootFileNames:      prog.RootFileNames(),
-			sourceFiles:        weakSources,
 			recordedFiles:      make([]autofixFileRecord, len(progPlan.files)),
 			pureCandidate:      make([]bool, len(progPlan.files)),
 		}
@@ -530,6 +558,95 @@ func (c *autofixNativeCache) beginObservation(
 	return recorder
 }
 
+// materializePendingPrograms captures whole-Program weak source lists, root
+// names, and resolution snapshots only after an observation has actually
+// produced fixable diagnostics for a subsequent autofix round, and gates each
+// artifact on the semantic or cross-file consumers that actually ran on that
+// Program. Clean or terminal convergence rounds skip this work completely.
+func (c *autofixNativeCache) materializePendingPrograms() {
+	if c == nil || c.pending == nil {
+		return
+	}
+	r := c.pending
+	for i := range r.programs {
+		slot := &r.programs[i]
+		if slot.reused != nil || slot.materialized {
+			slot.prog = nil
+			continue
+		}
+		prog := slot.prog
+		slot.prog = nil
+		if prog == nil || !prog.IsValid() {
+			continue
+		}
+		anyHasTypeChecker := false
+		anyProgramAST := false
+		anyExternalFS := false
+		for fileIdx := range slot.recordedFiles {
+			fRec := &slot.recordedFiles[fileIdx]
+			if fRec.hasTypeChecker {
+				anyHasTypeChecker = true
+			}
+			if fRec.programASTReadObserved {
+				anyProgramAST = true
+			}
+			if fRec.externalFSReadObserved {
+				anyExternalFS = true
+			}
+		}
+		needsResolution := (r.typeCheck && slot.typed) || anyHasTypeChecker || anyExternalFS
+		needsWholeSources := needsResolution || anyProgramAST
+		if needsWholeSources {
+			sourceFiles := prog.SourceFiles()
+			weakSources := make([]weak.Pointer[ast.SourceFile], len(sourceFiles))
+			for idx, sf := range sourceFiles {
+				if sf != nil {
+					weakSources[idx] = weak.Make(sf)
+				}
+			}
+			slot.sourceFiles = weakSources
+			slot.wholeProgramSourcesChecked = true
+			if len(slot.recordedFiles) == 0 && len(weakSources) > 0 {
+				slot.zeroTargetAnchor = weakSources[0]
+			}
+		} else if len(slot.recordedFiles) == 0 {
+			if sfs := prog.SourceFiles(); len(sfs) > 0 && sfs[0] != nil {
+				slot.zeroTargetAnchor = weak.Make(sfs[0])
+			}
+		}
+		if needsResolution {
+			slot.resolution = prog.ResolutionSnapshot()
+			slot.hasResolutionSnapshot = true
+		}
+		if anyProgramAST {
+			slot.rootFileNames = prog.RootFileNames()
+		}
+		slot.anyProgramASTReadObserved = anyProgramAST
+		slot.anyExternalFSReadObserved = anyExternalFS
+		slot.materialized = true
+	}
+}
+
+// releasePendingProgramRefs drops temporary *program.Program pointers before a
+// generation lease closes, guaranteeing zero Program retention even on early
+// exit, cancellation, or clean single-round autofix runs.
+func (c *autofixNativeCache) releasePendingProgramRefs() {
+	if c == nil || c.pending == nil {
+		return
+	}
+	for i := range c.pending.programs {
+		c.pending.programs[i].prog = nil
+	}
+}
+
+func (c *autofixNativeCache) discardPending() {
+	if c == nil {
+		return
+	}
+	c.releasePendingProgramRefs()
+	c.pending = nil
+}
+
 func (c *autofixNativeCache) commitPending() {
 	if c == nil || c.pending == nil {
 		return
@@ -544,48 +661,43 @@ func (c *autofixNativeCache) commitPending() {
 	}
 	for i := range r.programs {
 		slot := &r.programs[i]
+		slot.prog = nil
 		var record *autofixProgramRecord
 		if slot.reused != nil {
 			record = slot.reused
 		} else {
-			anyProgramAST := false
-			anyExternalFS := false
-			for fileIdx := range slot.recordedFiles {
-				if slot.recordedFiles[fileIdx].programASTReadObserved {
-					anyProgramAST = true
-				}
-				if slot.recordedFiles[fileIdx].externalFSReadObserved {
-					anyExternalFS = true
-				}
-			}
-			var retainedRoots []string
-			if anyProgramAST {
-				retainedRoots = slot.rootFileNames
+			if !slot.materialized {
+				continue
 			}
 			record = &autofixProgramRecord{
-				cwd:                       slot.cwd,
-				typed:                     slot.typed,
-				anyProgramASTReadObserved: anyProgramAST,
-				anyExternalFSReadObserved: anyExternalFS,
-				metadataGeneration:        slot.metadataGeneration,
-				options:                   slot.options,
-				resolution:                slot.resolution,
-				rootFileNames:             retainedRoots,
-				sourceFiles:               slot.sourceFiles,
-				files:                     slot.recordedFiles,
-				executedRules:             slot.executedRules,
-				typeDiagnostics:           slot.typeDiags,
+				cwd:                        slot.cwd,
+				typed:                      slot.typed,
+				wholeProgramSourcesChecked: slot.wholeProgramSourcesChecked,
+				hasResolutionSnapshot:      slot.hasResolutionSnapshot,
+				anyProgramASTReadObserved:  slot.anyProgramASTReadObserved,
+				anyExternalFSReadObserved:  slot.anyExternalFSReadObserved,
+				metadataGeneration:         slot.metadataGeneration,
+				options:                    slot.options,
+				resolution:                 slot.resolution,
+				rootFileNames:              slot.rootFileNames,
+				sourceFiles:                slot.sourceFiles,
+				zeroTargetAnchor:           slot.zeroTargetAnchor,
+				files:                      slot.recordedFiles,
+				executedRules:              slot.executedRules,
+				typeDiagnostics:            slot.typeDiags,
 			}
 		}
-		var first weak.Pointer[ast.SourceFile]
-		if len(record.sourceFiles) > 0 {
-			first = record.sourceFiles[0]
+		var anchor weak.Pointer[ast.SourceFile]
+		if len(record.files) > 0 {
+			anchor = record.files[0].file
+		} else {
+			anchor = record.zeroTargetAnchor
 		}
 		bKey := autofixProgramBucketKey{
 			cwd:         record.cwd,
 			typed:       record.typed,
-			sourceCount: len(record.sourceFiles),
-			firstSource: first,
+			targetCount: len(record.files),
+			anchor:      anchor,
 		}
 		snapshot.programs[bKey] = append(snapshot.programs[bKey], record)
 

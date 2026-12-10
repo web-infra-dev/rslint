@@ -37,7 +37,7 @@ type Session struct {
 	context                *buildContext
 	plannedFallback        *plannedProjectFallback
 	reuseState             *sessionReuseState
-	planOverlayValidated   bool
+	validatedPlan          *plannedProjectFallback
 	untrackedMetadataToken atomic.Pointer[byte]
 }
 
@@ -72,9 +72,9 @@ func (s *Session) EnableASTReuse() {
 }
 
 // WithOverlay creates a generation-local Session for fsys/overlay that shares
-// s's content-addressed ParseCache, immutable base disk source snapshots, and
-// (when overlay does not touch any read/registered config or add new files)
-// config/metadata and project-plan caches.
+// s's content-addressed ParseCache, immutable base disk source snapshots,
+// common base-FS metadata snapshots, and (when overlay does not touch any
+// watched config or add new files) reusable project plans.
 func (s *Session) WithOverlay(fsys vfs.FS, overlay *utils.OverlayVFS) *Session {
 	if isNilFS(fsys) {
 		return &Session{}
@@ -89,30 +89,30 @@ func (s *Session) WithOverlay(fsys vfs.FS, overlay *utils.OverlayVFS) *Session {
 	}
 
 	childProbe := newOverlayProbe(overlay)
-	parentProbe := newOverlayProbe(s.context.overlay)
-	nextContext, metadataShared := newOverlayBuildContextWithProbes(
+	parentProbe := s.context.overlayProbe
+	nextContext := newOverlayBuildContextWithProbe(
 		fsys,
 		overlay,
 		s.context,
-		&childProbe,
-		&parentProbe,
+		childProbe,
 	)
-	metadataCompatible := s.context.metadataFS == nil || metadataShared
-	planValid := s.reuseState.projectPlan == nil ||
-		(!s.reuseState.projectPlan.invalidatedByProbe(&childProbe) &&
-			!s.reuseState.projectPlan.invalidatedByProbe(&parentProbe))
+	candidatePlan := s.reuseState.projectPlan
+	planValid := candidatePlan == nil ||
+		(!candidatePlan.invalidatedByProbe(childProbe) &&
+			!candidatePlan.invalidatedByProbe(parentProbe) &&
+			!candidatePlan.invalidatedBySourceOverlay())
 	var reuseState *sessionReuseState
-	planOverlayValidated := false
-	if metadataCompatible && planValid && !childProbe.addsNewFileOrPackageJSON() && !parentProbe.addsNewFileOrPackageJSON() {
+	var validatedPlan *plannedProjectFallback
+	if planValid && !childProbe.addsNewFileOrPackageJSON() && !parentProbe.addsNewFileOrPackageJSON() {
 		reuseState = s.reuseState
-		planOverlayValidated = s.reuseState.projectPlan != nil
+		validatedPlan = candidatePlan
 	} else {
 		reuseState = newSessionReuseState(nextContext)
 	}
 	return &Session{
-		context:              nextContext,
-		reuseState:           reuseState,
-		planOverlayValidated: planOverlayValidated,
+		context:       nextContext,
+		reuseState:    reuseState,
+		validatedPlan: validatedPlan,
 	}
 }
 
@@ -120,13 +120,7 @@ func (s *Session) reuseASTsEnabled() bool {
 	return s != nil && s.reuseState != nil
 }
 
-func (s *Session) metadataGenerationToken() *byte {
-	if !s.reuseASTsEnabled() {
-		return nil
-	}
-	if s.context != nil && s.context.metadataFS != nil && s.reuseState.metadataToken != nil {
-		return s.reuseState.metadataToken
-	}
+func (s *Session) uniqueMetadataToken() *byte {
 	if tok := s.untrackedMetadataToken.Load(); tok != nil {
 		return tok
 	}
@@ -135,6 +129,20 @@ func (s *Session) metadataGenerationToken() *byte {
 		return fresh
 	}
 	return s.untrackedMetadataToken.Load()
+}
+
+func (s *Session) metadataGenerationToken() *byte {
+	if !s.reuseASTsEnabled() {
+		return nil
+	}
+	if s.context != nil &&
+		s.context.metadataFS != nil &&
+		s.reuseState.metadataToken != nil &&
+		!s.context.metadataFS.usedLocalOverlayMetadata.Load() &&
+		!s.context.overlayProbe.addsNewFileOrPackageJSON() {
+		return s.reuseState.metadataToken
+	}
+	return s.uniqueMetadataToken()
 }
 
 func (s *Session) wrapCompilerPrograms(compilerPrograms []*compiler.Program) []*lintprogram.Program {
@@ -192,7 +200,7 @@ func (s *Session) ReadSnapshotFile(path string) (string, bool) {
 func (s *Session) InvalidateSourceSnapshots() {
 	if s != nil {
 		s.plannedFallback = nil
-		s.planOverlayValidated = false
+		s.validatedPlan = nil
 		s.untrackedMetadataToken.Store(nil)
 		if s.reuseState != nil {
 			s.reuseState.projectPlan = nil
@@ -221,7 +229,7 @@ func (s *Session) ReleaseBuildCache() {
 		return
 	}
 	s.plannedFallback = nil
-	s.planOverlayValidated = false
+	s.validatedPlan = nil
 	if s.reuseState != nil {
 		s.reuseState.projectPlan = nil
 	}

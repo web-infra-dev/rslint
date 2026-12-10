@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -3214,5 +3215,171 @@ func TestCLIFixUntouchedScriptProjectWithNoUnusedVarsRunsOnce(t *testing.T) {
 	}
 	if !strings.Contains(string(gotEdit), "export const value = 1;") {
 		t.Fatalf("edit.ts was not autofixed: %q (script=%s)", string(gotEdit), scriptPath)
+	}
+}
+
+func TestCLIFixTypeCheckLateDiscoveredSymlinkedPackageManifestDoesNotLeakAcrossRounds(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		env  string
+	}{
+		{name: "default"},
+		{name: "disable_parse_cache", env: "RSLINT_DISABLE_PARSE_CACHE"},
+		{name: "disable_metadata_cache", env: "RSLINT_DISABLE_PROGRAM_METADATA_CACHE"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.env != "" {
+				t.Setenv(mode.env, "1")
+			}
+			realDir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := tspath.NormalizePath(realDir)
+			lateDir := filepath.Join(root, "node_modules", "late")
+			if err := os.MkdirAll(lateDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			manifestDataPath := tspath.ResolvePath(root, "manifest-data.json")
+			manifestLinkPath := tspath.ResolvePath(root, "manifest.js")
+			latePkgLinkPath := tspath.ResolvePath(root, "node_modules/late/package.json")
+			lateNumDtsPath := tspath.ResolvePath(root, "node_modules/late/num.d.ts")
+			lateStrDtsPath := tspath.ResolvePath(root, "node_modules/late/str.d.ts")
+			appPath := tspath.ResolvePath(root, "app.ts")
+			tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+			manifestTSConfigPath := tspath.ResolvePath(root, "tsconfig.manifest.json")
+
+			initialManifest := "{\"name\":\"late\",\"types\":\"./num.d.ts\"}\n"
+			round1Manifest := "{\"name\":\"late\",\"types\":\"./str.d.ts\",\"stage\":\"round1\"}\n"
+			initialApp := "// round0-seed\nexport const assigned: string = 'seed';\n"
+			fixedApp := "import { lateValue } from 'late';\nexport const assigned: string = lateValue;\n"
+
+			for path, content := range map[string]string{
+				manifestDataPath:     initialManifest,
+				lateNumDtsPath:       "export declare const lateValue: number;\n",
+				lateStrDtsPath:       "export declare const lateValue: string;\n",
+				appPath:              initialApp,
+				tsconfigPath:         `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true},"files":["app.ts"]}`,
+				manifestTSConfigPath: `{"compilerOptions":{"resolveJsonModule":true},"files":["manifest-data.json"]}`,
+			} {
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(manifestDataPath, manifestLinkPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			if err := os.Symlink(manifestDataPath, latePkgLinkPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+
+			catalog := func() *discovery.ConfigCatalog {
+				return &discovery.ConfigCatalog{
+					Configs: map[string]rslintconfig.RslintConfig{
+						root: {
+							{
+								Files: []string{"**/*.ts"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+									},
+								},
+								Plugins: []string{"late-fixer"},
+								Rules:   rslintconfig.Rules{"late-fixer/import-late": "error"},
+							},
+							{
+								Files: []string{"manifest.js"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.manifest.json"},
+									},
+								},
+								Plugins: []string{"late-fixer"},
+								Rules:   rslintconfig.Rules{"late-fixer/toggle-manifest": "error"},
+							},
+						},
+					},
+					EslintPlugins: []rslintconfig.EslintPluginEntry{{
+						Prefix:    "late-fixer",
+						RuleNames: []string{"import-late", "toggle-manifest"},
+					}},
+					Explicit: true,
+				}
+			}
+
+			var manifestEditStep atomic.Int32
+			dispatcher := linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+				results := make([]linter.EslintPluginFileResult, len(req.Files))
+				for i, f := range req.Files {
+					results[i].FilePath = f.Path
+					norm := tspath.NormalizePath(f.Path)
+					text := estree.SourceText(t, f.Frame)
+					if norm == appPath && strings.Contains(text, "// round0-seed") {
+						results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+							RuleName: "late-fixer/import-late",
+							Message:  "import lateValue",
+							StartPos: 0,
+							EndPos:   len(text),
+							Fixes: []linter.EslintPluginFix{{
+								Range: [2]int{0, len(text)},
+								Text:  fixedApp,
+							}},
+						}}
+					}
+					if norm == manifestLinkPath || norm == manifestDataPath {
+						switch {
+						case text == initialManifest && manifestEditStep.CompareAndSwap(0, 1):
+							results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+								RuleName: "late-fixer/toggle-manifest",
+								Message:  "switch to str.d.ts",
+								StartPos: 0,
+								EndPos:   len(text),
+								Fixes: []linter.EslintPluginFix{{
+									Range: [2]int{0, len(text)},
+									Text:  round1Manifest,
+								}},
+							}}
+						case text == round1Manifest && manifestEditStep.CompareAndSwap(1, 2):
+							results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+								RuleName: "late-fixer/toggle-manifest",
+								Message:  "restore num.d.ts",
+								StartPos: 0,
+								EndPos:   len(text),
+								Fixes: []linter.EslintPluginFix{{
+									Range: [2]int{0, len(text)},
+									Text:  initialManifest,
+								}},
+							}}
+						}
+					}
+				}
+				return &linter.EslintPluginLintResult{Results: results}, nil
+			})
+
+			fixCode, fixStdout, fixStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           true,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			fixOut := fixStdout + fixStderr
+			if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
+				t.Fatalf("rslint --fix --type-check (%s) missed TS2322: code=%d out=%q", mode.name, fixCode, fixOut)
+			}
+
+			freshCode, freshStdout, freshStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           false,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			freshOut := freshStdout + freshStderr
+			if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
+				t.Fatalf("fresh rslint --type-check (%s) missed TS2322: code=%d out=%q", mode.name, freshCode, freshOut)
+			}
+		})
 	}
 }

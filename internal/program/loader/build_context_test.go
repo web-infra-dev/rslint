@@ -1142,3 +1142,99 @@ func TestSessionWithOverlay_DeduplicatesOverlayInvalidationProbes(t *testing.T) 
 		t.Fatal("MetadataGeneration did not rotate after symlinked package.json target changed")
 	}
 }
+
+func TestSessionWithOverlay_RevalidatesReplacedProjectPlan(t *testing.T) {
+	for _, disableMetadataCache := range []bool{false, true} {
+		name := "metadata_cache_enabled"
+		if disableMetadataCache {
+			name = "metadata_cache_disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			if disableMetadataCache {
+				t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+			}
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{
+				"proj-a/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":false},"files":["a.ts"]}`,
+				"proj-a/a.ts":          "export const a = 1;\n",
+				"proj-b/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":false},"files":["b.ts"]}`,
+				"proj-b/b.ts":          "export const b = 2;\n",
+			})
+			aPath := tspath.ResolvePath(root, "proj-a/a.ts")
+			bPath := tspath.ResolvePath(root, "proj-b/b.ts")
+			tsconfigB := tspath.ResolvePath(root, "proj-b/tsconfig.json")
+
+			baseFS := bundled.WrapFS(osvfs.FS())
+			aTarget := testLintTarget(baseFS, root, aPath)
+			bTarget := testLintTarget(baseFS, root, bPath)
+			declA := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"./proj-a/tsconfig.json"},
+				BaseDirectory: root,
+			}
+			declB := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"./proj-b/tsconfig.json"},
+				BaseDirectory: root,
+			}
+			reqA := ProjectBuildRequest{
+				Configs: map[string]rslintconfig.RslintConfig{
+					root: {{
+						Files: []string{"proj-a/**/*.ts"},
+						LanguageOptions: &rslintconfig.LanguageOptions{
+							ParserOptions: &rslintconfig.ParserOptions{Project: declA.Patterns},
+						},
+					}},
+				},
+				Targets:        target.Plan{Files: []target.File{aTarget}},
+				Policies:       map[target.File]rslintconfig.ProjectPolicy{aTarget: {ExplicitProject: declA}},
+				Scope:          ActiveOwners,
+				SingleThreaded: true,
+			}
+			reqB := ProjectBuildRequest{
+				Configs: map[string]rslintconfig.RslintConfig{
+					root: {{
+						Files: []string{"proj-b/**/*.ts"},
+						LanguageOptions: &rslintconfig.LanguageOptions{
+							ParserOptions: &rslintconfig.ParserOptions{Project: declB.Patterns},
+						},
+					}},
+				},
+				Targets:        target.Plan{Files: []target.File{bTarget}},
+				Policies:       map[target.File]rslintconfig.ProjectPolicy{bTarget: {ExplicitProject: declB}},
+				Scope:          ActiveOwners,
+				SingleThreaded: true,
+			}
+
+			parent := NewSession(baseFS)
+			parent.EnableASTReuse()
+			if setA, err := parent.BuildProjects(reqA); err != nil || setA.Len() != 1 {
+				t.Fatalf("parent BuildProjects(A): len=%d err=%v", setA.Len(), err)
+			}
+
+			overlayB := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+				tsconfigB: `{"compilerOptions":{"noLib":true,"strict":true},"files":["b.ts"]}`,
+			})
+			child := parent.WithOverlay(overlayB, overlayB)
+
+			parent.ReleaseBuildCache()
+			parentSetB, err := parent.BuildProjects(reqB)
+			if err != nil || parentSetB.Len() != 1 {
+				t.Fatalf("parent BuildProjects(B): len=%d err=%v", parentSetB.Len(), err)
+			}
+			if got := parentSetB.Programs()[0].Options().Strict; got != core.TSFalse {
+				t.Fatalf("parent Strict on disk = %v, want false", got)
+			}
+
+			childSetB, err := child.BuildProjects(reqB)
+			if err != nil || childSetB.Len() != 1 {
+				t.Fatalf("child BuildProjects(B): len=%d err=%v", childSetB.Len(), err)
+			}
+			freshSetB, err := NewSession(overlayB).BuildProjects(reqB)
+			if err != nil || freshSetB.Len() != 1 {
+				t.Fatalf("fresh BuildProjects(B): len=%d err=%v", freshSetB.Len(), err)
+			}
+			if got, want := childSetB.Programs()[0].Options().Strict, freshSetB.Programs()[0].Options().Strict; got != core.TSTrue || got != want {
+				t.Fatalf("child Strict after parent replaced plan = %v, fresh = %v, want true", got, want)
+			}
+		})
+	}
+}

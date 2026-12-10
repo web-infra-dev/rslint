@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1516,5 +1517,242 @@ func TestAutofixSourceFilesEnumerationPreservesUntouchedProjectReuseAndRerunsTou
 	}
 	if touchedSiblingRuns.Load() != 2 {
 		t.Fatalf("unchanged sibling in touched project calling Program.SourceFiles() ran %d times, want 2", touchedSiblingRuns.Load())
+	}
+}
+
+func TestAutofixDirectCompilerProgramDistinguishesRenamedUnknownConfigOption(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	baseConfigPath := tspath.ResolvePath(root, "base.json")
+	tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+	appPath := tspath.ResolvePath(root, "app.ts")
+
+	for path, content := range map[string]string{
+		baseConfigPath: `{"compilerOptions":{"badOptionA":true}}`,
+		tsconfigPath:   `{"extends":"./base.json","compilerOptions":{"noLib":true,"strict":true},"files":["app.ts"]}`,
+		appPath:        "export const x: number = 1;\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	parseCache := utils.NewParseCache()
+
+	rulesForFile := func(sf *ast.SourceFile) []rule.ConfiguredRule {
+		if tspath.NormalizePath(sf.FileName().AsString()) != baseConfigPath {
+			return []rule.ConfiguredRule{{
+				Name:     "test/noop",
+				Severity: rule.SeverityError,
+				Run:      func(rule.RuleContext) rule.RuleListeners { return nil },
+			}}
+		}
+		return []rule.ConfiguredRule{{
+			Name:     "test/rename-bad-option",
+			Severity: rule.SeverityError,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				text := ctx.SourceFile.Text()
+				if idx := strings.Index(text, "badOptionA"); idx >= 0 {
+					r := core.NewTextRange(idx, idx+len("badOptionA"))
+					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "rename", Description: "rename option"}, rule.RuleFix{
+						Range: r,
+						Text:  "badOptionB",
+					})
+				}
+				return nil
+			},
+		}}
+	}
+
+	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+		overrides := snapshotOverlayMap(snapshot)
+		fsys := baseFS
+		tsHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		rootHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		if len(overrides) > 0 {
+			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+			fsys = ov
+			view := parseCache.NewOverlayView(ov)
+			tsHost = utils.WithOverlayParseCache(utils.CreateCompilerHost(root, fsys), view, true)
+			rootHost = utils.WithOverlayParseCache(utils.CreateCompilerHost(root, fsys), view, true)
+		}
+		cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", tsHost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tsProg := program.NewFromCompiler(cp)
+		baseProg, err := program.NewFromRoots(program.RootOptions{
+			RootFileNames:   []string{baseConfigPath},
+			Host:            rootHost,
+			CompilerOptions: &core.CompilerOptions{},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{tsProg.SourceFiles(), baseProg.SourceFiles()})
+		return Generation{
+			Native: NativeGeneration{
+				Programs:         []*program.Program{tsProg, baseProg},
+				TargetsByProgram: [][]string{{appPath}, {baseConfigPath}},
+				SingleThreaded:   true,
+				TypeCheck:        true,
+				Cwd:              root,
+				RulesForFile:     rulesForFile,
+			},
+			Target: TargetProjection{
+				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+					return source.Text(), nil
+				},
+			},
+		}, nil, nil
+	})
+
+	result, err := RunPipeline(context.Background(), NewAutofixRequest(
+		provider,
+		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+		AutofixPolicy{VerifyAfterLastRound: true},
+		nil,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	diags, _ := result.Observation.CompleteDiagnostics()
+	foundB := false
+	for _, d := range diags {
+		if strings.Contains(d.Message.Description, "'badOptionA'") {
+			t.Fatalf("stale diagnostic replayed old option name badOptionA: %+v", d)
+		}
+		if strings.Contains(d.Message.Description, "'badOptionB'") {
+			foundB = true
+		}
+	}
+	if !foundB {
+		t.Fatalf("expected TS5023 diagnostic naming 'badOptionB', got %+v", diags)
+	}
+}
+
+func build1000Source999ImportProgram(tb testing.TB) (*compiler.Program, string, []string) {
+	tb.Helper()
+	const root = "/proj"
+	files := make(map[string]string, 1000)
+	rootNames := make([]string, 0, 1000)
+	for i := range 1000 {
+		path := fmt.Sprintf("/proj/src/file_%04d.ts", i)
+		if i+1 < 1000 {
+			files[path] = fmt.Sprintf("import { value_%d } from './file_%04d';\nexport const value_%d = value_%d + 1;\n", i+1, i+1, i, i+1)
+		} else {
+			files[path] = fmt.Sprintf("export const value_%d = %d;\n", i, i)
+		}
+		rootNames = append(rootNames, path)
+	}
+	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	rawProg, err := utils.CreateProgramFromOptions(
+		true,
+		&core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Strict:           core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		},
+		rootNames,
+		utils.CreateCompilerHost(root, fsys),
+	)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return rawProg, root, []string{rootNames[0], rootNames[1]}
+}
+
+func TestAutofixTwoCleanTargets1000Sources999ImportsSkipsWholeProjectSnapshot(t *testing.T) {
+	rawProg, root, targets := build1000Source999ImportProgram(t)
+	configured := []rule.ConfiguredRule{{
+		Name:     "bench/noop",
+		Severity: rule.SeverityError,
+		Run:      func(rule.RuleContext) rule.RuleListeners { return nil },
+	}}
+	ctx := context.Background()
+	runOnce := func() {
+		prog := program.NewFromCompiler(rawProg)
+		generation := Generation{
+			Native: NativeGeneration{
+				Programs:         []*program.Program{prog},
+				TargetsByProgram: [][]string{targets},
+				SingleThreaded:   true,
+				Cwd:              root,
+				RulesForFile:     func(*ast.SourceFile) []rule.ConfiguredRule { return configured },
+			},
+			Target: TargetProjection{
+				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+					return source.Text(), nil
+				},
+			},
+		}
+		req := NewAutofixRequest(
+			pipelineTestProvider(generation, nil),
+			ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+			AutofixPolicy{VerifyAfterLastRound: true},
+			nil,
+		)
+		if _, err := RunPipeline(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Warm one-time global tables and compiler caches.
+	runOnce()
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const runs = 20
+	for range runs {
+		runOnce()
+	}
+	runtime.ReadMemStats(&after)
+	bytesPerRun := (after.TotalAlloc - before.TotalAlloc) / runs
+	// Pre-fix this allocated ~392 KiB/run due to eager 1,000-file + 999-import
+	// ResolutionSnapshot construction. Consumer-gated lazy materialization must
+	// stay well under 20 KiB/run (~8-9 KiB/run).
+	if bytesPerRun > 20*1024 {
+		t.Fatalf("clean 2-target autofix in 1000-source/999-import project allocated %d B/run, want <= 20480 B/run", bytesPerRun)
+	}
+}
+
+func BenchmarkPipelineTwoCleanTargetsAutofix1000Sources999ImportsAllocations(b *testing.B) {
+	rawProg, root, targets := build1000Source999ImportProgram(b)
+	configured := []rule.ConfiguredRule{{
+		Name:     "bench/noop",
+		Severity: rule.SeverityError,
+		Run:      func(rule.RuleContext) rule.RuleListeners { return nil },
+	}}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		prog := program.NewFromCompiler(rawProg)
+		generation := Generation{
+			Native: NativeGeneration{
+				Programs:         []*program.Program{prog},
+				TargetsByProgram: [][]string{targets},
+				SingleThreaded:   true,
+				Cwd:              root,
+				RulesForFile:     func(*ast.SourceFile) []rule.ConfiguredRule { return configured },
+			},
+			Target: TargetProjection{
+				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+					return source.Text(), nil
+				},
+			},
+		}
+		req := NewAutofixRequest(
+			pipelineTestProvider(generation, nil),
+			ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+			AutofixPolicy{VerifyAfterLastRound: true},
+			nil,
+		)
+		if _, err := RunPipeline(ctx, req); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

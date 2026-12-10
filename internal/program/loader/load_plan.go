@@ -383,6 +383,7 @@ type plannedProjectFallback struct {
 
 	plan                    projectPlan
 	configPaths             []string
+	sourceProbe             *overlayProbe
 	execution               *targetedProjectExecution
 	hasOwners               bool
 	groups                  []projectTargetGroup
@@ -577,6 +578,10 @@ func (f *plannedProjectFallback) invalidatedByProbe(probe *overlayProbe) bool {
 	return false
 }
 
+func (f *plannedProjectFallback) invalidatedBySourceOverlay() bool {
+	return f != nil && f.invalidatedByProbe(f.sourceProbe)
+}
+
 func (s *Session) storeReusableProjectPlan(
 	request ProjectBuildRequest,
 	plan projectPlan,
@@ -600,8 +605,11 @@ func (s *Session) storeReusableProjectPlan(
 		allDeclaredDirectOwners,
 	)
 	fallback.configPaths = collectDeduplicatedPlanConfigPaths(fallback.plan.specs)
+	if s.context != nil {
+		fallback.sourceProbe = s.context.overlayProbe
+	}
 	s.reuseState.projectPlan = fallback
-	s.planOverlayValidated = true
+	s.validatedPlan = fallback
 }
 
 func (s *Session) takePlannedFallback(request ProjectBuildRequest) *plannedProjectFallback {
@@ -616,19 +624,19 @@ func (s *Session) takePlannedFallback(request ProjectBuildRequest) *plannedProje
 		}
 	}
 	if s.reuseState != nil && s.reuseState.projectPlan != nil {
-		if !s.planOverlayValidated {
-			var overlay *utils.OverlayVFS
+		candidate := s.reuseState.projectPlan
+		if s.validatedPlan != candidate {
+			var probe *overlayProbe
 			if s.context != nil {
-				overlay = s.context.overlay
+				probe = s.context.overlayProbe
 			}
-			probe := newOverlayProbe(overlay)
-			if s.reuseState.projectPlan.invalidatedByProbe(&probe) {
+			if candidate.invalidatedByProbe(probe) || (candidate.sourceProbe != probe && candidate.invalidatedBySourceOverlay()) {
 				return nil
 			}
-			s.planOverlayValidated = true
+			s.validatedPlan = candidate
 		}
-		if s.reuseState.projectPlan.matches(request) {
-			return s.reuseState.projectPlan
+		if candidate.matches(request) {
+			return candidate
 		}
 	}
 	return nil

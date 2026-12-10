@@ -101,15 +101,44 @@ type packageScopeEntry struct {
 	typings         packagejson.Expected[string]
 }
 
+// resolutionDiagnosticEntry mirrors TypeScript's ast.EqualDiagnostics identity
+// (file path, range, code, category, source, message key/text, formatted args,
+// flags, message chains, and related information) while detaching *ast.SourceFile
+// and *ast.Diagnostic pointers.
 type resolutionDiagnosticEntry struct {
-	kind            uint8
-	code            int32
-	category        diagnostics.Category
-	skippedOnNoEmit bool
-	file            tspath.RootedFilePath
-	pos             int
-	length          int
-	key             diagnostics.Key
+	kind               uint8
+	code               int32
+	category           diagnostics.Category
+	skippedOnNoEmit    bool
+	reportsUnnecessary bool
+	reportsDeprecated  bool
+	file               tspath.RootedFilePath
+	pathKey            tspath.PathKey
+	loc                core.TextRange
+	source             string
+	key                diagnostics.Key
+	messageText        string
+	messageArgs        []string
+	messageChain       []resolutionDiagnosticEntry
+	relatedInfo        []resolutionDiagnosticEntry
+}
+
+func (a resolutionDiagnosticEntry) equal(b resolutionDiagnosticEntry) bool {
+	return a.kind == b.kind &&
+		a.code == b.code &&
+		a.category == b.category &&
+		a.skippedOnNoEmit == b.skippedOnNoEmit &&
+		a.reportsUnnecessary == b.reportsUnnecessary &&
+		a.reportsDeprecated == b.reportsDeprecated &&
+		a.file == b.file &&
+		a.pathKey == b.pathKey &&
+		a.loc == b.loc &&
+		a.source == b.source &&
+		a.key == b.key &&
+		a.messageText == b.messageText &&
+		slices.Equal(a.messageArgs, b.messageArgs) &&
+		slices.EqualFunc(a.messageChain, b.messageChain, resolutionDiagnosticEntry.equal) &&
+		slices.EqualFunc(a.relatedInfo, b.relatedInfo, resolutionDiagnosticEntry.equal)
 }
 
 // ResolutionSnapshot returns p's canonical, AST-detached resolution state,
@@ -138,7 +167,7 @@ func (s ResolutionSnapshot) Equals(other ResolutionSnapshot) bool {
 		!slices.Equal(s.modules, other.modules) ||
 		!slices.Equal(s.typeDirectives, other.typeDirectives) ||
 		!slices.Equal(s.packageScopes, other.packageScopes) ||
-		!slices.Equal(s.diagnostics, other.diagnostics) {
+		!slices.EqualFunc(s.diagnostics, other.diagnostics, resolutionDiagnosticEntry.equal) {
 		return false
 	}
 	for i := range s.redirectOptions {
@@ -147,6 +176,54 @@ func (s ResolutionSnapshot) Equals(other ResolutionSnapshot) bool {
 		}
 	}
 	return true
+}
+
+func detachResolutionDiagnostic(kind uint8, d *ast.Diagnostic) resolutionDiagnosticEntry {
+	var file tspath.RootedFilePath
+	var pathKey tspath.PathKey
+	if sf := d.File(); sf != nil {
+		file = sf.FileName()
+		pathKey = sf.PathKey()
+	}
+	var args []string
+	if rawArgs := d.MessageArgs(); len(rawArgs) > 0 {
+		args = slices.Clone(rawArgs)
+	}
+	var chain []resolutionDiagnosticEntry
+	if rawChain := d.MessageChain(); len(rawChain) > 0 {
+		chain = make([]resolutionDiagnosticEntry, 0, len(rawChain))
+		for _, sub := range rawChain {
+			if sub != nil {
+				chain = append(chain, detachResolutionDiagnostic(kind, sub))
+			}
+		}
+	}
+	var related []resolutionDiagnosticEntry
+	if rawRelated := d.RelatedInformation(); len(rawRelated) > 0 {
+		related = make([]resolutionDiagnosticEntry, 0, len(rawRelated))
+		for _, sub := range rawRelated {
+			if sub != nil {
+				related = append(related, detachResolutionDiagnostic(kind, sub))
+			}
+		}
+	}
+	return resolutionDiagnosticEntry{
+		kind:               kind,
+		code:               d.Code(),
+		category:           d.Category(),
+		skippedOnNoEmit:    d.SkippedOnNoEmit(),
+		reportsUnnecessary: d.ReportsUnnecessary(),
+		reportsDeprecated:  d.ReportsDeprecated(),
+		file:               file,
+		pathKey:            pathKey,
+		loc:                d.Loc(),
+		source:             d.Source(),
+		key:                d.MessageKey(),
+		messageText:        d.MessageText(),
+		messageArgs:        args,
+		messageChain:       chain,
+		relatedInfo:        related,
+	}
 }
 
 func appendResolutionDiagnostics(
@@ -162,20 +239,7 @@ func appendResolutionDiagnostics(
 		if d == nil {
 			continue
 		}
-		var file tspath.RootedFilePath
-		if sf := d.File(); sf != nil {
-			file = sf.FileName()
-		}
-		dst = append(dst, resolutionDiagnosticEntry{
-			kind:            kind,
-			code:            d.Code(),
-			category:        d.Category(),
-			skippedOnNoEmit: d.SkippedOnNoEmit(),
-			file:            file,
-			pos:             d.Pos(),
-			length:          d.Len(),
-			key:             d.MessageKey(),
-		})
+		dst = append(dst, detachResolutionDiagnostic(kind, d))
 	}
 	return dst, start, uint32(len(dst)) - start
 }
@@ -187,72 +251,75 @@ func collectModuleResolutionEntries(
 	if len(resolvedModules) == 0 {
 		return nil, diags
 	}
-	type rawModuleItem struct {
-		containing tspath.PathKey
-		key        module.ModeAwareCacheKey
-		res        *module.ResolvedModule
-	}
 	total := 0
+	hasAnyDiag := false
 	for _, cache := range resolvedModules {
 		total += len(cache)
+		if !hasAnyDiag {
+			for _, res := range cache {
+				if res != nil && len(res.ResolutionDiagnostics) > 0 {
+					hasAnyDiag = true
+					break
+				}
+			}
+		}
 	}
 	if total == 0 {
 		return nil, diags
 	}
-	items := make([]rawModuleItem, 0, total)
+	entries := make([]moduleResolutionEntry, 0, total)
 	for containing, cache := range resolvedModules {
 		for key, res := range cache {
-			items = append(items, rawModuleItem{
-				containing: containing,
-				key:        key,
-				res:        res,
-			})
+			entry := moduleResolutionEntry{
+				containingFile: containing,
+				specifier:      key.Name,
+				mode:           key.Mode,
+			}
+			if res != nil {
+				entry.present = true
+				entry.resolvedFileName = res.ResolvedFileName
+				entry.resolvedPath = res.ResolvedPath
+				entry.originalPath = res.OriginalPath
+				entry.extension = res.Extension
+				entry.packageID = res.PackageId
+				entry.alternateResult = res.AlternateResult
+				entry.unclaimedContentMapperFile = res.UnclaimedContentMapperFile
+				if res.ResolvedUsingTsExtension {
+					entry.flags |= resolvedModuleFlagTSExtension
+				}
+				if res.ResolvedUsingExtraExtensions {
+					entry.flags |= resolvedModuleFlagExtraExtensions
+				}
+				if res.IsExternalLibraryImport {
+					entry.flags |= resolvedModuleFlagExternalLibrary
+				}
+				if res.IsCustomResolution {
+					entry.flags |= resolvedModuleFlagCustomResolution
+				}
+			}
+			entries = append(entries, entry)
 		}
 	}
-	slices.SortFunc(items, func(a, b rawModuleItem) int {
-		if c := cmp.Compare(a.containing, b.containing); c != 0 {
+	slices.SortFunc(entries, func(a, b moduleResolutionEntry) int {
+		if c := cmp.Compare(a.containingFile, b.containingFile); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(a.key.Name, b.key.Name); c != 0 {
+		if c := cmp.Compare(a.specifier, b.specifier); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.key.Mode, b.key.Mode)
+		return cmp.Compare(a.mode, b.mode)
 	})
-	entries := make([]moduleResolutionEntry, len(items))
-	for i, item := range items {
-		entry := moduleResolutionEntry{
-			containingFile: item.containing,
-			specifier:      item.key.Name,
-			mode:           item.key.Mode,
+	if hasAnyDiag {
+		for i := range entries {
+			e := &entries[i]
+			if res := resolvedModules[e.containingFile][module.ModeAwareCacheKey{Name: e.specifier, Mode: e.mode}]; res != nil && len(res.ResolutionDiagnostics) > 0 {
+				diags, e.diagStart, e.diagCount = appendResolutionDiagnostics(
+					diags,
+					resolutionDiagKindModule,
+					res.ResolutionDiagnostics,
+				)
+			}
 		}
-		if res := item.res; res != nil {
-			entry.present = true
-			entry.resolvedFileName = res.ResolvedFileName
-			entry.resolvedPath = res.ResolvedPath
-			entry.originalPath = res.OriginalPath
-			entry.extension = res.Extension
-			entry.packageID = res.PackageId
-			entry.alternateResult = res.AlternateResult
-			entry.unclaimedContentMapperFile = res.UnclaimedContentMapperFile
-			if res.ResolvedUsingTsExtension {
-				entry.flags |= resolvedModuleFlagTSExtension
-			}
-			if res.ResolvedUsingExtraExtensions {
-				entry.flags |= resolvedModuleFlagExtraExtensions
-			}
-			if res.IsExternalLibraryImport {
-				entry.flags |= resolvedModuleFlagExternalLibrary
-			}
-			if res.IsCustomResolution {
-				entry.flags |= resolvedModuleFlagCustomResolution
-			}
-			diags, entry.diagStart, entry.diagCount = appendResolutionDiagnostics(
-				diags,
-				resolutionDiagKindModule,
-				res.ResolutionDiagnostics,
-			)
-		}
-		entries[i] = entry
 	}
 	return entries, diags
 }
@@ -264,59 +331,62 @@ func collectTypeDirectiveResolutionEntries(
 	if len(typeResolutions) == 0 {
 		return nil, diags
 	}
-	type rawTypeItem struct {
-		containing tspath.PathKey
-		key        module.ModeAwareCacheKey
-		res        *module.ResolvedTypeReferenceDirective
-	}
 	total := 0
+	hasAnyDiag := false
 	for _, cache := range typeResolutions {
 		total += len(cache)
+		if !hasAnyDiag {
+			for _, res := range cache {
+				if res != nil && len(res.ResolutionDiagnostics) > 0 {
+					hasAnyDiag = true
+					break
+				}
+			}
+		}
 	}
 	if total == 0 {
 		return nil, diags
 	}
-	items := make([]rawTypeItem, 0, total)
+	entries := make([]typeDirectiveResolutionEntry, 0, total)
 	for containing, cache := range typeResolutions {
 		for key, res := range cache {
-			items = append(items, rawTypeItem{
-				containing: containing,
-				key:        key,
-				res:        res,
-			})
+			entry := typeDirectiveResolutionEntry{
+				containingFile: containing,
+				directive:      key.Name,
+				mode:           key.Mode,
+			}
+			if res != nil {
+				entry.present = true
+				entry.primary = res.Primary
+				entry.isExternalLibraryImport = res.IsExternalLibraryImport
+				entry.resolvedFileName = res.ResolvedFileName
+				entry.resolvedPath = res.ResolvedPath
+				entry.originalPath = res.OriginalPath
+				entry.packageID = res.PackageId
+			}
+			entries = append(entries, entry)
 		}
 	}
-	slices.SortFunc(items, func(a, b rawTypeItem) int {
-		if c := cmp.Compare(a.containing, b.containing); c != 0 {
+	slices.SortFunc(entries, func(a, b typeDirectiveResolutionEntry) int {
+		if c := cmp.Compare(a.containingFile, b.containingFile); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(a.key.Name, b.key.Name); c != 0 {
+		if c := cmp.Compare(a.directive, b.directive); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.key.Mode, b.key.Mode)
+		return cmp.Compare(a.mode, b.mode)
 	})
-	entries := make([]typeDirectiveResolutionEntry, len(items))
-	for i, item := range items {
-		entry := typeDirectiveResolutionEntry{
-			containingFile: item.containing,
-			directive:      item.key.Name,
-			mode:           item.key.Mode,
+	if hasAnyDiag {
+		for i := range entries {
+			e := &entries[i]
+			if res := typeResolutions[e.containingFile][module.ModeAwareCacheKey{Name: e.directive, Mode: e.mode}]; res != nil && len(res.ResolutionDiagnostics) > 0 {
+				diags, e.diagStart, e.diagCount = appendResolutionDiagnostics(
+					diags,
+					resolutionDiagKindTypeDirective,
+					res.ResolutionDiagnostics,
+				)
+			}
 		}
-		if res := item.res; res != nil {
-			entry.present = true
-			entry.primary = res.Primary
-			entry.isExternalLibraryImport = res.IsExternalLibraryImport
-			entry.resolvedFileName = res.ResolvedFileName
-			entry.resolvedPath = res.ResolvedPath
-			entry.originalPath = res.OriginalPath
-			entry.packageID = res.PackageId
-			diags, entry.diagStart, entry.diagCount = appendResolutionDiagnostics(
-				diags,
-				resolutionDiagKindTypeDirective,
-				res.ResolutionDiagnostics,
-			)
-		}
-		entries[i] = entry
 	}
 	return entries, diags
 }

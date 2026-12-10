@@ -37,6 +37,7 @@ type buildContext struct {
 	fs                  vfs.FS
 	parseCache          *utils.ParseCache
 	overlay             *utils.OverlayVFS
+	overlayProbe        *overlayProbe
 	overlayView         *utils.OverlaySnapshotView
 	metadataFS          *programMetadataFS
 	extendedConfigCache *programExtendedConfigCache
@@ -72,18 +73,22 @@ func overlayAddsNewFileOrPackageJSON(overlay *utils.OverlayVFS) bool {
 }
 
 // overlayProbe memoizes per-overlay invalidation queries across buildContext,
-// Session.WithOverlay, and plannedProjectFallback within one transition so each
-// overlaid file's base existence and each watched config's Realpath is probed
-// at most once.
+// Session.WithOverlay, plannedProjectFallback, and programMetadataFS so each
+// overlaid file's base existence and each queried config/manifest path's
+// Realpath is probed at most once across serial and parallel callers.
 type overlayProbe struct {
 	overlay              *utils.OverlayVFS
+	mu                   sync.Mutex
 	checkedNewOrPkg      bool
 	addsNewOrPackageJSON bool
 	touchedPaths         map[string]bool
 }
 
-func newOverlayProbe(overlay *utils.OverlayVFS) overlayProbe {
-	return overlayProbe{overlay: overlay}
+func newOverlayProbe(overlay *utils.OverlayVFS) *overlayProbe {
+	if overlay == nil {
+		return nil
+	}
+	return &overlayProbe{overlay: overlay}
 }
 
 func (p *overlayProbe) hasEntries() bool {
@@ -94,6 +99,8 @@ func (p *overlayProbe) addsNewFileOrPackageJSON() bool {
 	if !p.hasEntries() {
 		return false
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if !p.checkedNewOrPkg {
 		p.checkedNewOrPkg = true
 		p.addsNewOrPackageJSON = overlayAddsNewFileOrPackageJSON(p.overlay)
@@ -105,75 +112,79 @@ func (p *overlayProbe) hasVirtualFile(path string) bool {
 	if !p.hasEntries() || path == "" {
 		return false
 	}
+	p.mu.Lock()
 	if hit, ok := p.touchedPaths[path]; ok {
+		p.mu.Unlock()
 		return hit
 	}
+	p.mu.Unlock()
+
 	hit := p.overlay.HasVirtualFile(path)
+
+	p.mu.Lock()
 	if p.touchedPaths == nil {
 		p.touchedPaths = make(map[string]bool)
 	}
 	p.touchedPaths[path] = hit
+	p.mu.Unlock()
 	return hit
 }
 
-func (c *buildContext) canShareMetadataWithProbes(childProbe, parentProbe *overlayProbe) bool {
-	if c == nil || c.metadataFS == nil {
-		return false
-	}
-	if childProbe.addsNewFileOrPackageJSON() || parentProbe.addsNewFileOrPackageJSON() {
-		return false
-	}
-	return !c.metadataFS.invalidatedByProbe(childProbe) && !c.metadataFS.invalidatedByProbe(parentProbe)
-}
-
 func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildContext) *buildContext {
-	childProbe := newOverlayProbe(overlay)
-	var parentOverlay *utils.OverlayVFS
-	if parent != nil {
-		parentOverlay = parent.overlay
-	}
-	parentProbe := newOverlayProbe(parentOverlay)
-	ctx, _ := newOverlayBuildContextWithProbes(fs, overlay, parent, &childProbe, &parentProbe)
-	return ctx
+	return newOverlayBuildContextWithProbe(fs, overlay, parent, newOverlayProbe(overlay))
 }
 
-func newOverlayBuildContextWithProbes(
+func newOverlayBuildContextWithProbe(
 	fs vfs.FS,
 	overlay *utils.OverlayVFS,
 	parent *buildContext,
-	childProbe *overlayProbe,
-	parentProbe *overlayProbe,
-) (*buildContext, bool) {
+	probe *overlayProbe,
+) *buildContext {
 	var parseCache *utils.ParseCache
 	if parent != nil {
 		parseCache = parent.parseCache
 	} else {
 		parseCache = utils.NewParseCache()
 	}
+	if probe == nil && overlay != nil {
+		probe = newOverlayProbe(overlay)
+	}
 	context := &buildContext{
-		fs:          fs,
-		parseCache:  parseCache,
-		overlay:     overlay,
-		overlayView: parseCache.NewOverlayView(overlay),
+		fs:           fs,
+		parseCache:   parseCache,
+		overlay:      overlay,
+		overlayProbe: probe,
+		overlayView:  parseCache.NewOverlayView(overlay),
 	}
 	if os.Getenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE") != "" {
-		return context, false
+		return context
+	}
+
+	var baseFS vfs.FS
+	var baseState *programMetadataState
+	if parent != nil && parent.metadataFS != nil && parent.metadataFS.baseState != nil && parent.metadataFS.baseFS != nil {
+		baseFS = parent.metadataFS.baseFS
+		baseState = parent.metadataFS.baseState
+	} else if overlay == nil {
+		baseFS = fs
+		baseState = newProgramMetadataState()
+	} else if overlay.BaseFS() != nil {
+		baseFS = overlay.BaseFS()
+		baseState = newProgramMetadataState()
 	}
 
 	var metadataFS *programMetadataFS
-	metadataShared := false
-	if parent != nil && parent.canShareMetadataWithProbes(childProbe, parentProbe) {
-		metadataFS = newSharedProgramMetadataFS(fs, parent.metadataFS.state)
-		metadataShared = true
+	if overlay == nil {
+		metadataFS = newBaseProgramMetadataFS(fs, baseFS, baseState)
 	} else {
-		metadataFS = newProgramMetadataFS(fs)
+		metadataFS = newOverlayProgramMetadataFS(fs, baseFS, baseState, probe)
 	}
 	context.fs = metadataFS
 	context.metadataFS = metadataFS
 	context.extendedConfigCache = &programExtendedConfigCache{
 		metadataFS: metadataFS,
 	}
-	return context, metadataShared
+	return context
 }
 
 // FS returns the logical VFS view used by non-compiler consumers for this
@@ -364,7 +375,59 @@ type programExtendedConfigCache struct {
 }
 
 type programExtendedConfigGeneration struct {
-	entries sync.Map // exact fileName -> *tsoptions.ExtendedConfigCacheEntry
+	entries sync.Map // exact fileName -> *cachedExtendedConfigEntry
+}
+
+type cachedExtendedConfigEntry struct {
+	entry *tsoptions.ExtendedConfigCacheEntry
+	deps  []string
+}
+
+type extendedConfigDepTrackingFS struct {
+	vfs.FS
+	mu   sync.Mutex
+	seen map[string]struct{}
+	deps []string
+}
+
+func (d *extendedConfigDepTrackingFS) record(path string) {
+	if path == "" {
+		return
+	}
+	d.mu.Lock()
+	if _, exists := d.seen[path]; !exists {
+		if d.seen == nil {
+			d.seen = make(map[string]struct{})
+		}
+		d.seen[path] = struct{}{}
+		d.deps = append(d.deps, path)
+	}
+	d.mu.Unlock()
+}
+
+func (d *extendedConfigDepTrackingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	d.record(path.AsString())
+	return d.FS.ReadFile(path)
+}
+
+func (d *extendedConfigDepTrackingFS) FileExists(path tspath.RootedFilePath) bool {
+	d.record(path.AsString())
+	return d.FS.FileExists(path)
+}
+
+type extendedConfigDepCollector struct {
+	inner   *programExtendedConfigCache
+	tracker *extendedConfigDepTrackingFS
+}
+
+func (c *extendedConfigDepCollector) GetExtendedConfig(
+	fileName tspath.RootedFilePath,
+	path tspath.PathKey,
+	resolutionStack []tspath.PathKey,
+	fs vfs.FS,
+) *tsoptions.ExtendedConfigCacheEntry {
+	c.tracker.record(fileName.AsString())
+	return c.inner.GetExtendedConfig(fileName, path, resolutionStack, c.tracker)
 }
 
 var _ tsoptions.ExtendedConfigCache = (*programExtendedConfigCache)(nil)
@@ -376,19 +439,59 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 	fs vfs.FS,
 ) *tsoptions.ExtendedConfigCacheEntry {
 	key := fileName.AsString()
-	c.metadataFS.registerTSConfig(key)
-	generation := c.metadataFS.currentExtendedConfigGeneration()
-	if cached, ok := generation.entries.Load(key); ok {
-		return mustExtendedConfigCacheEntry(cached)
+	f := c.metadataFS
+	f.registerTSConfig(key)
+
+	if !f.probe.hasEntries() {
+		generation := f.state.currentExtendedConfigGeneration()
+		if cached, ok := generation.entries.Load(key); ok {
+			return mustCachedExtendedConfigEntry(cached).entry
+		}
+		tracker := &extendedConfigDepTrackingFS{FS: fs}
+		tracker.record(key)
+		collector := &extendedConfigDepCollector{inner: c, tracker: tracker}
+		candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, tracker, collector)
+		wrapped := &cachedExtendedConfigEntry{entry: candidate, deps: tracker.deps}
+		actual, _ := generation.entries.LoadOrStore(key, wrapped)
+		return mustCachedExtendedConfigEntry(actual).entry
 	}
 
+	// Overlay sessions keep parsed extended configs isolated from baseState so
+	// overlay-supplied options (including through transitive extends or symlinked
+	// package.json resolution) can never leak into later generations.
+	localGen := f.state.currentExtendedConfigGeneration()
+	if cached, ok := localGen.entries.Load(key); ok {
+		return mustCachedExtendedConfigEntry(cached).entry
+	}
+	if f.baseState != nil && !f.probe.addsNewFileOrPackageJSON() && !f.isOverlaid(key) {
+		if baseGen := f.baseState.currentExtendedConfigGeneration(); baseGen != nil {
+			if cached, ok := baseGen.entries.Load(key); ok {
+				baseEntry := mustCachedExtendedConfigEntry(cached)
+				clean := true
+				for _, dep := range baseEntry.deps {
+					if f.isOverlaid(dep) {
+						clean = false
+						break
+					}
+				}
+				if clean {
+					return baseEntry.entry
+				}
+				f.usedLocalOverlayMetadata.Store(true)
+			}
+		}
+	}
+	if f.isOverlaid(key) {
+		f.usedLocalOverlayMetadata.Store(true)
+	}
 	candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, fs, c)
-	actual, _ := generation.entries.LoadOrStore(key, candidate)
-	return mustExtendedConfigCacheEntry(actual)
+	wrapped := &cachedExtendedConfigEntry{entry: candidate}
+	actual, _ := localGen.entries.LoadOrStore(key, wrapped)
+	return mustCachedExtendedConfigEntry(actual).entry
 }
 
-func mustExtendedConfigCacheEntry(value any) *tsoptions.ExtendedConfigCacheEntry {
-	entry, ok := value.(*tsoptions.ExtendedConfigCacheEntry)
+func mustCachedExtendedConfigEntry(value any) *cachedExtendedConfigEntry {
+	entry, ok := value.(*cachedExtendedConfigEntry)
 	if !ok {
 		panic("program extended config cache contains an unexpected value")
 	}
@@ -403,9 +506,18 @@ func mustExtendedConfigCacheEntry(value any) *tsoptions.ExtendedConfigCacheEntry
 // inspect a cross-platform basename, but it never cleans, case-folds, resolves,
 // or resolves the key to a real path; lexical, symlink, case, and overlay
 // aliases therefore cannot be merged accidentally.
+//
+// Common baseState entries are populated strictly from the non-overlay baseFS.
+// Any metadata read that resolves to an overlay entry (directly or via symlink
+// Realpath) is isolated inside the generation-local state so intermediate
+// autofix rounds can never leak overlay bytes into shared metadata caches.
 type programMetadataFS struct {
 	vfs.FS
-	state *programMetadataState
+	baseFS                   vfs.FS
+	baseState                *programMetadataState
+	state                    *programMetadataState
+	probe                    *overlayProbe
+	usedLocalOverlayMetadata atomic.Bool
 }
 
 type programMetadataState struct {
@@ -434,57 +546,66 @@ func newProgramMetadataState() *programMetadataState {
 }
 
 func newProgramMetadataFS(fs vfs.FS) *programMetadataFS {
-	return &programMetadataFS{FS: fs, state: newProgramMetadataState()}
+	return newBaseProgramMetadataFS(fs, fs, nil)
 }
 
-func newSharedProgramMetadataFS(fs vfs.FS, state *programMetadataState) *programMetadataFS {
-	if state == nil {
-		return newProgramMetadataFS(fs)
+func newBaseProgramMetadataFS(fs vfs.FS, baseFS vfs.FS, baseState *programMetadataState) *programMetadataFS {
+	if baseState == nil {
+		baseState = newProgramMetadataState()
 	}
-	return &programMetadataFS{FS: fs, state: state}
+	if baseFS == nil {
+		baseFS = fs
+	}
+	return &programMetadataFS{
+		FS:        fs,
+		baseFS:    baseFS,
+		baseState: baseState,
+		state:     baseState,
+	}
+}
+
+func newOverlayProgramMetadataFS(
+	fs vfs.FS,
+	baseFS vfs.FS,
+	baseState *programMetadataState,
+	probe *overlayProbe,
+) *programMetadataFS {
+	return &programMetadataFS{
+		FS:        fs,
+		baseFS:    baseFS,
+		baseState: baseState,
+		state:     newProgramMetadataState(),
+		probe:     probe,
+	}
 }
 
 func (f *programMetadataFS) SourceSnapshotFS() vfs.FS {
 	return f.FS
 }
 
-func (f *programMetadataFS) invalidatedByProbe(probe *overlayProbe) bool {
-	if f == nil || f.state == nil || !probe.hasEntries() {
-		return false
-	}
-	invalidated := false
-	checkMap := func(m *sync.Map) bool {
-		m.Range(func(key, _ any) bool {
-			if path, ok := key.(string); ok && probe.hasVirtualFile(path) {
-				invalidated = true
-				return false
-			}
-			return true
-		})
-		return invalidated
-	}
-	if checkMap(&f.state.configPaths) {
-		return true
-	}
-	if gen := f.state.generation.Load(); gen != nil && checkMap(&gen.entries) {
-		return true
-	}
-	if extGen := f.state.extendedConfigGeneration.Load(); extGen != nil && checkMap(&extGen.entries) {
-		return true
-	}
-	return false
+func (f *programMetadataFS) isOverlaid(fileName string) bool {
+	return f.probe.hasVirtualFile(fileName)
 }
 
 func (f *programMetadataFS) registerTSConfig(fileName string) {
 	f.state.configPaths.Store(fileName, struct{}{})
+	if f.baseState != nil && f.baseState != f.state && !f.isOverlaid(fileName) {
+		f.baseState.configPaths.Store(fileName, struct{}{})
+	}
 }
 
 func (f *programMetadataFS) shouldCache(fileName string) bool {
 	if isPackageJSONPath(fileName) {
 		return true
 	}
-	_, registered := f.state.configPaths.Load(fileName)
-	return registered
+	if _, registered := f.state.configPaths.Load(fileName); registered {
+		return true
+	}
+	if f.baseState != nil && f.baseState != f.state {
+		_, registered := f.baseState.configPaths.Load(fileName)
+		return registered
+	}
+	return false
 }
 
 func isPackageJSONPath(fileName string) bool {
@@ -500,7 +621,22 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 		return f.FS.ReadFile(fileName)
 	}
 
-	generation := f.currentGeneration()
+	if f.isOverlaid(key) || f.baseState == nil || f.baseFS == nil {
+		if f.probe.hasEntries() {
+			f.usedLocalOverlayMetadata.Store(true)
+		}
+		return readAndCacheProgramMetadata(f.state.currentGeneration(), f.FS, fileName)
+	}
+
+	return readAndCacheProgramMetadata(f.baseState.currentGeneration(), f.baseFS, fileName)
+}
+
+func readAndCacheProgramMetadata(
+	generation *programMetadataGeneration,
+	sourceFS vfs.FS,
+	fileName tspath.RootedFilePath,
+) (string, bool) {
+	key := fileName.AsString()
 	candidate := &programMetadataRead{ready: make(chan struct{})}
 	actual, loaded := generation.entries.LoadOrStore(key, candidate)
 	if loaded {
@@ -509,7 +645,48 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 		return read.content, read.ok
 	}
 
-	return f.readAndPublish(generation, fileName, candidate)
+	return readAndPublishFromFS(generation, sourceFS, fileName, candidate)
+}
+
+func readAndPublishFromFS(
+	generation *programMetadataGeneration,
+	sourceFS vfs.FS,
+	fileName tspath.RootedFilePath,
+	read *programMetadataRead,
+) (string, bool) {
+	key := fileName.AsString()
+	completed := false
+	defer func() {
+		if !completed {
+			// A panicking underlying VFS must not strand concurrent waiters.
+			generation.entries.CompareAndDelete(key, read)
+			close(read.ready)
+		}
+	}()
+
+	content, ok := sourceFS.ReadFile(fileName)
+	read.content = content
+	read.ok = ok
+	if !ok {
+		// Failures are observations, not snapshots. A later call may recover
+		// after an overlay or transient filesystem condition changes.
+		generation.entries.CompareAndDelete(key, read)
+	}
+	close(read.ready)
+	completed = true
+	return content, ok
+}
+
+func (f *programMetadataFS) currentGeneration() *programMetadataGeneration {
+	return f.state.currentGeneration()
+}
+
+func (f *programMetadataFS) readAndPublish(
+	generation *programMetadataGeneration,
+	fileName tspath.RootedFilePath,
+	read *programMetadataRead,
+) (string, bool) {
+	return readAndPublishFromFS(generation, f.FS, fileName, read)
 }
 
 // ReadSourceBOM forwards to the wrapped VFS. Embedding vfs.FS promotes only
@@ -527,66 +704,45 @@ func mustProgramMetadataRead(value any) *programMetadataRead {
 	return read
 }
 
-func (f *programMetadataFS) readAndPublish(
-	generation *programMetadataGeneration,
-	fileName tspath.RootedFilePath,
-	read *programMetadataRead,
-) (content string, ok bool) {
-	key := fileName.AsString()
-	completed := false
-	defer func() {
-		if !completed {
-			// A panicking underlying VFS must not strand concurrent waiters.
-			generation.entries.CompareAndDelete(key, read)
-			close(read.ready)
-		}
-	}()
-
-	content, ok = f.FS.ReadFile(fileName)
-	read.content = content
-	read.ok = ok
-	if !ok {
-		// Failures are observations, not snapshots. A later call may recover
-		// after an overlay or transient filesystem condition changes.
-		generation.entries.CompareAndDelete(key, read)
-	}
-	close(read.ready)
-	completed = true
-	return content, ok
-}
-
-func (f *programMetadataFS) currentGeneration() *programMetadataGeneration {
+func (s *programMetadataState) currentGeneration() *programMetadataGeneration {
 	for {
-		if generation := f.state.generation.Load(); generation != nil {
+		if generation := s.generation.Load(); generation != nil {
 			return generation
 		}
 		generation := &programMetadataGeneration{}
-		if f.state.generation.CompareAndSwap(nil, generation) {
+		if s.generation.CompareAndSwap(nil, generation) {
 			return generation
 		}
 	}
 }
 
-func (f *programMetadataFS) currentExtendedConfigGeneration() *programExtendedConfigGeneration {
+func (s *programMetadataState) currentExtendedConfigGeneration() *programExtendedConfigGeneration {
 	for {
-		if generation := f.state.extendedConfigGeneration.Load(); generation != nil {
+		if generation := s.extendedConfigGeneration.Load(); generation != nil {
 			return generation
 		}
 		generation := &programExtendedConfigGeneration{}
-		if f.state.extendedConfigGeneration.CompareAndSwap(nil, generation) {
+		if s.extendedConfigGeneration.CompareAndSwap(nil, generation) {
 			return generation
 		}
 	}
 }
 
-func (f *programMetadataFS) invalidate() {
+func (s *programMetadataState) resetGenerations() {
 	// Publish the raw-read generation first. A concurrent config parse that
 	// captures the old parsed-config generation can observe either raw
 	// generation, but its result is discarded when the parsed generation is
 	// replaced below. Publishing in the opposite order could let an old raw
 	// read populate the new parsed generation.
-	f.state.generation.Store(&programMetadataGeneration{})
-	f.state.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
+	s.generation.Store(&programMetadataGeneration{})
+	s.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
+}
+
+func (f *programMetadataFS) invalidate() {
+	f.state.resetGenerations()
+	if f.baseState != nil && f.baseState != f.state {
+		f.baseState.resetGenerations()
+	}
 }
 
 // Writes are not used by the current CLI/API Program pipeline, but delegating
