@@ -32,15 +32,16 @@ type memoComparisonEntry struct {
 }
 
 // compareMemoThreshold defers map allocation until a chain comparison has
-// either multiple top-level operand comparisons or an aligned prefix check that
-// could revisit sub-expressions, keeping shallow and linear 1-to-1 comparisons
-// at zero heap allocations.
+// multiple top-level operand comparisons or multiple aligned prefix checks that
+// can revisit sub-expressions, keeping ordinary 2-operand prefix chains and
+// linear 1-to-1 comparisons at zero heap allocations.
 const compareMemoThreshold = 16
 
 type nodeComparator struct {
 	calls               int
 	topCalls            int
 	alignedCalls        int
+	spineStackDepth     int
 	alignmentSteps      int
 	memoActive          bool
 	memo                map[[2]*ast.Node]memoComparisonEntry
@@ -52,10 +53,15 @@ func (c *nodeComparator) resetChain() {
 	c.calls = 0
 	c.topCalls = 0
 	c.alignedCalls = 0
+	c.spineStackDepth = 0
 	c.alignmentSteps = 0
 	c.memoActive = false
 	c.spineNodes = c.spineNodes[:0]
 	c.spineNearestInvalid = c.spineNearestInvalid[:0]
+}
+
+func (c *nodeComparator) shouldActivateMemo() bool {
+	return (c.alignedCalls >= 2 || c.topCalls >= 2) && c.calls > compareMemoThreshold
 }
 
 func (c *nodeComparator) activateMemo() {
@@ -64,7 +70,7 @@ func (c *nodeComparator) activateMemo() {
 	}
 	c.memoActive = true
 	if c.memo == nil {
-		c.memo = make(map[[2]*ast.Node]memoComparisonEntry, 64)
+		c.memo = make(map[[2]*ast.Node]memoComparisonEntry)
 	} else {
 		clear(c.memo)
 	}
@@ -106,7 +112,9 @@ func (c *nodeComparator) compareSpineReceivers(
 	if *depthB > 0 {
 		childHintB = *depthB - 1
 	}
+	c.spineStackDepth++
 	res, gotChildA, gotChildB := c.compareNodesInternal(exprA, exprB, childHintA, childHintB)
+	c.spineStackDepth--
 	*infoA = spineDepthInfo{min: gotChildA.min + 1, exact: gotChildA.exact}
 	if gotChildB >= 0 {
 		*depthB = gotChildB + 1
@@ -148,7 +156,7 @@ func (c *nodeComparator) compareNodesInternal(
 	}
 
 	c.calls++
-	if !c.memoActive && (c.alignedCalls > 0 || c.topCalls > 1) && c.calls > compareMemoThreshold {
+	if !c.memoActive && c.shouldActivateMemo() {
 		c.activateMemo()
 	}
 
@@ -617,8 +625,14 @@ func (c *nodeComparator) isChainPrefixWithDepth(
 	// chainSpineDepth(p) == chainSpineDepth(expr). Because each step down cur's
 	// left spine decreases chainSpineDepth by 1, only the node at depth
 	// infoA.min can possibly match.
+	//
+	// When spineStackDepth == 0 (no enclosing compareSpineReceivers frame on the
+	// call stack, e.g. `user && user.a.b.c.d.e` or `a.b && a.b.c.d.e`), no
+	// caller will unwind onto cur's ancestors, so walking `steps` directly is
+	// strictly cheaper and avoids allocating a spine index slice.
 	steps := *depthB - infoA.min
-	if steps <= 2 && (len(c.spineNodes) <= *depthB || c.spineNodes[*depthB] != cur) {
+	if (steps <= 2 || (c.spineStackDepth == 0 && len(c.spineNodes) == 0)) &&
+		(len(c.spineNodes) <= *depthB || c.spineNodes[*depthB] != cur) {
 		for step := 1; step <= steps; step++ {
 			c.alignmentSteps++
 			expr, valid := spineStepReceiver(cur)
@@ -627,7 +641,7 @@ func (c *nodeComparator) isChainPrefixWithDepth(
 			}
 			if step == steps {
 				c.alignedCalls++
-				if *depthB > 4 {
+				if !c.memoActive && c.shouldActivateMemo() {
 					c.activateMemo()
 				}
 				res, _, _ := c.compareNodesInternal(p, expr, *infoA, infoA.min)
@@ -644,7 +658,7 @@ func (c *nodeComparator) isChainPrefixWithDepth(
 	}
 	aligned := c.spineNodes[infoA.min]
 	c.alignedCalls++
-	if *depthB > 4 {
+	if !c.memoActive && c.shouldActivateMemo() {
 		c.activateMemo()
 	}
 	res, _, _ := c.compareNodesInternal(p, aligned, *infoA, infoA.min)

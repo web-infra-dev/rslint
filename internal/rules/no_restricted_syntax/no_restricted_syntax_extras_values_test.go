@@ -2,6 +2,7 @@ package no_restricted_syntax
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -426,17 +427,44 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		"CallExpression[callee.name='blocked0']",
 		"WithStatement[object.name='marker']",
 	}
-	crossedPlan := cachedRulePlanForSlice(crossedOpts)
-	if crossedPlan.matchesFileGuards(markerAndCallsSF, crossedPlan.guardedGroups) {
-		t.Fatal("expected CallExpression+blocked0 and WithStatement+marker to skip ESTree when file has calls and marker but no WithStatement")
+	crossedCommaOpts := []any{
+		"CallExpression[callee.name='blocked0'], WithStatement[object.name='marker']",
 	}
-	// Allocation guard: when ESTree construction is skipped on 256 calls,
-	// Run + dispatching all listeners allocates only the tiny listener map/closure
-	// (<= 8 allocs), whereas building an ESTree would allocate thousands of bytes.
+	crossedMatchesOpts := []any{
+		":matches(CallExpression[callee.name='blocked0'], WithStatement[object.name='marker'])",
+	}
+
+	// 17+ and 65+ banned callees expressed via comma lists or `:matches(...)`
+	// must compile into single-identifier bitmasks without hitting DNF expansion
+	// limits, matching separate selector entries identically.
+	calleeSelectors65 := make([]string, 65)
+	calleeAttrs65 := make([]string, 65)
+	for i := range 65 {
+		calleeSelectors65[i] = fmt.Sprintf("CallExpression[callee.name='blocked%d']", i)
+		calleeAttrs65[i] = fmt.Sprintf("[callee.name='blocked%d']", i)
+	}
+	comma17Opts := []any{strings.Join(calleeSelectors65[:17], ", ")}
+	matches17Opts := []any{"CallExpression:matches(" + strings.Join(calleeAttrs65[:17], ", ") + ")"}
+	comma65Opts := []any{strings.Join(calleeSelectors65, ", ")}
+	matches65Opts := []any{"CallExpression:matches(" + strings.Join(calleeAttrs65, ", ") + ")"}
+
 	for name, caseOpts := range map[string][]any{
-		"65_callees":     manyCallees[:65],
-		"crossed_guards": crossedOpts,
+		"65_callees":      manyCallees[:65],
+		"crossed_entries": crossedOpts,
+		"crossed_comma":   crossedCommaOpts,
+		"crossed_matches": crossedMatchesOpts,
+		"comma_17":        comma17Opts,
+		"matches_17":      matches17Opts,
+		"comma_65":        comma65Opts,
+		"matches_65":      matches65Opts,
 	} {
+		casePlan := cachedRulePlanForSlice(caseOpts)
+		if len(casePlan.unconstrainedTriggerKinds) != 0 || casePlan.matchesFileGuards(markerAndCallsSF, casePlan.guardedGroups) {
+			t.Fatalf("%s: expected selector plan to stay guarded and skip ESTree build", name)
+		}
+		// Allocation guard: when ESTree construction is skipped on 256 calls,
+		// Run + dispatching all listeners allocates only the tiny listener map/closure
+		// (<= 8 allocs), whereas building an ESTree would allocate thousands of bytes.
 		if allocs := testing.AllocsPerRun(20, func() {
 			caseCtx := rule.RuleContext{SourceFile: markerAndCallsSF}
 			dispatchListenersForTest(markerAndCallsSF, NoRestrictedSyntaxRule.Run(caseCtx, caseOpts))
@@ -781,7 +809,9 @@ func BenchmarkNoRestrictedSyntax_ManyCalleesAndCrossedGuards(b *testing.B) {
 		{name: "64_names", opts: allCallees[:64]},
 		{name: "65_names", opts: allCallees},
 		{name: "independent_guards", opts: []any{allCallees[0], "WithStatement[object.name='absentMarker']"}},
-		{name: "crossed_guards", opts: []any{allCallees[0], "WithStatement[object.name='marker']"}},
+		{name: "crossed_separate", opts: []any{allCallees[0], "WithStatement[object.name='marker']"}},
+		{name: "crossed_comma", opts: []any{"CallExpression[callee.name='blocked0'], WithStatement[object.name='marker']"}},
+		{name: "crossed_matches", opts: []any{":matches(CallExpression[callee.name='blocked0'], WithStatement[object.name='marker'])"}},
 	}
 
 	for _, tc := range cases {
@@ -798,6 +828,38 @@ func BenchmarkNoRestrictedSyntax_ManyCalleesAndCrossedGuards(b *testing.B) {
 			b.ResetTimer()
 			for b.Loop() {
 				dispatchListenersForTest(sf, NoRestrictedSyntaxRule.Run(ctx, tc.opts))
+			}
+		})
+	}
+}
+
+func BenchmarkNoRestrictedSyntax_CompoundMethodGuards(b *testing.B) {
+	for _, n := range []int{256, 512, 2048} {
+		var sb strings.Builder
+		sb.WriteString("work();\n")
+		opts := make([]any, n)
+		for i := range n {
+			fmt.Fprintf(&sb, "const obj%d = 0;\n", i)
+			opts[i] = fmt.Sprintf("CallExpression[callee.object.name='obj%d'][callee.property.name='blocked']", i)
+		}
+		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/guard.js",
+			PathKey:  "/guard.js",
+		}, sb.String(), core.ScriptKindJS)
+
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			ctx := (rule.RuleContext{SourceFile: sf}).WithReporter(
+				"no-restricted-syntax",
+				rule.SeverityWarning,
+				func(rule.RuleDiagnostic) {
+					b.Fatal("unexpected diagnostic")
+				},
+			)
+			dispatchListenersForTest(sf, NoRestrictedSyntaxRule.Run(ctx, opts))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				dispatchListenersForTest(sf, NoRestrictedSyntaxRule.Run(ctx, opts))
 			}
 		})
 	}

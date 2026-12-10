@@ -405,7 +405,6 @@ func TestCompareNodesDifferentialFuzz(t *testing.T) {
 }
 
 func TestCompareNodesAsymmetricDepthAndMemoScope(t *testing.T) {
-	t.Parallel()
 	// 1. Asymmetric D vs 2D chains (`left.next...(D) && right.next...(2D)`) must
 	// traverse right's spine linearly (2D alignment steps total, not D*(D+1)).
 	for _, d := range []int{64, 128, 256} {
@@ -418,8 +417,8 @@ func TestCompareNodesAsymmetricDepthAndMemoScope(t *testing.T) {
 		if got := comp.compareNodes(nodes[0], nodes[1]); got != NodeComparisonInvalid {
 			t.Fatalf("depth %d/%d: compareNodes = %v, want Invalid", d, 2*d, got)
 		}
-		if comp.alignmentSteps != 2*d {
-			t.Fatalf("depth %d/%d: alignmentSteps = %d, want %d (strictly O(D))", d, 2*d, comp.alignmentSteps, 2*d)
+		if comp.alignmentSteps > 2*d {
+			t.Fatalf("depth %d/%d: alignmentSteps = %d, want <= %d (strictly O(D))", d, 2*d, comp.alignmentSteps, 2*d)
 		}
 	}
 
@@ -451,6 +450,34 @@ func TestCompareNodesAsymmetricDepthAndMemoScope(t *testing.T) {
 		}
 		if len(comp.memo) != deepMemoEntries {
 			t.Fatalf("shallow comparison wrote to memo: len = %d, want %d", len(comp.memo), deepMemoEntries)
+		}
+	}
+
+	// 3. Ordinary optional-chain prefixes on a fresh comparator must allocate 0 B
+	// (0 spine index slots and 0 memo entries).
+	for _, exprPair := range [][2]string{
+		{"user", "user.profile.name"},
+		{"user", "user.profile.name.first"},
+		{"user", "user.profile.account.contact.name.first"},
+		{"user.profile.account.contact.name", "user.profile.account.contact.name.first"},
+	} {
+		pairNodes := parseExpressionList(t, []string{exprPair[0], exprPair[1]})
+		var fresh nodeComparator
+		if fresh.compareNodes(pairNodes[0], pairNodes[1]) != NodeComparisonSubset {
+			t.Fatalf("compareNodes(%q, %q) != Subset", exprPair[0], exprPair[1])
+		}
+		if cap(fresh.spineNodes) != 0 || fresh.memoActive || fresh.memo != nil {
+			t.Fatalf("ordinary prefix (%q, %q) allocated spine/memo state (spineCap=%d memoActive=%v memo=%v)",
+				exprPair[0], exprPair[1], cap(fresh.spineNodes), fresh.memoActive, fresh.memo != nil)
+		}
+		if allocs := testing.AllocsPerRun(100, func() {
+			var c nodeComparator
+			if c.compareNodes(pairNodes[0], pairNodes[1]) != NodeComparisonSubset {
+				t.Fatal("expected Subset")
+			}
+		}); allocs != 0 {
+			t.Fatalf("ordinary prefix (%q, %q) allocated %v allocs/op on fresh comparator, want 0",
+				exprPair[0], exprPair[1], allocs)
 		}
 	}
 }
@@ -507,6 +534,33 @@ func TestPreferOptionalChainDeepBuilderWhere12(t *testing.T) {
 			},
 		},
 	)
+}
+
+func BenchmarkCompareNodesRealPrefixes(b *testing.B) {
+	cases := []struct {
+		name  string
+		left  string
+		right string
+	}{
+		{name: "root_2", left: "user", right: "user.profile.name"},
+		{name: "root_3", left: "user", right: "user.profile.name.first"},
+		{name: "root_5", left: "user", right: "user.profile.account.contact.name.first"},
+		{name: "nearby_4_5", left: "user.profile.account.contact.name", right: "user.profile.account.contact.name.first"},
+	}
+	for _, tc := range cases {
+		nodes := parseExpressionList(b, []string{tc.left, tc.right})
+		left, right := nodes[0], nodes[1]
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				var fresh nodeComparator
+				if fresh.compareNodes(left, right) != NodeComparisonSubset {
+					b.Fatal("expected Subset")
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkCompareNodesShallow(b *testing.B) {

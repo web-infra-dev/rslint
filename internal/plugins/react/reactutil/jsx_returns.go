@@ -92,27 +92,34 @@ func newJSXReturnCache() *jsxReturnCache {
 }
 
 func (c *jsxReturnCache) get(query jsxReturnQuery) (bool, bool) {
+	if c.entries != nil {
+		result, ok := c.entries[query]
+		return result, ok
+	}
 	for i := range int(c.count) {
 		if c.inline[i].query == query {
 			return c.inline[i].result, true
 		}
 	}
-	if c.entries != nil {
-		result, ok := c.entries[query]
-		return result, ok
-	}
 	return false, false
 }
 
 func (c *jsxReturnCache) set(query jsxReturnQuery, result bool) {
+	if c.entries != nil {
+		c.entries[query] = result
+		return
+	}
 	if int(c.count) < jsxReturnInlineCap {
 		c.inline[c.count] = jsxReturnInlineEntry{query: query, result: result}
 		c.count++
 		return
 	}
-	if c.entries == nil {
-		c.entries = make(map[jsxReturnQuery]bool, 8)
+	c.entries = make(map[jsxReturnQuery]bool, jsxReturnInlineCap*2)
+	for i := range int(c.count) {
+		c.entries[c.inline[i].query] = c.inline[i].result
+		c.inline[i] = jsxReturnInlineEntry{}
 	}
+	c.count = 0
 	c.entries[query] = result
 }
 

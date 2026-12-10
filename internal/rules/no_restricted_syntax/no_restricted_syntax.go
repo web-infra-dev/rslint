@@ -345,6 +345,17 @@ func newTypeSet() *typeSet {
 	return &typeSet{types: make(map[estree.TypeID]struct{})}
 }
 
+func (s *typeSet) clone() *typeSet {
+	if s.all {
+		return &typeSet{all: true}
+	}
+	cp := make(map[estree.TypeID]struct{}, len(s.types))
+	for id := range s.types {
+		cp[id] = struct{}{}
+	}
+	return &typeSet{types: cp}
+}
+
 func (s *typeSet) markAll() {
 	s.all = true
 	s.types = nil
@@ -555,51 +566,58 @@ func buildRulePlan(options []any) *rulePlan {
 
 	for _, entry := range entries {
 		targets := candidateTypes(entry.compiled)
-		guard := extractIdentGuard(entry.compiled)
 		perType := enterPerType
 		if entry.exit {
 			perType = exitPerType
 		}
 		if targets.all {
 			hasAny = true
-			parsedTriggers = append(parsedTriggers, parsedEntryTrigger{
-				guard: guard,
-				eager: true,
-			})
 			for i := range typeCount {
 				perType[i] = append(perType[i], entry)
 			}
-			continue
+		} else {
+			for tid := range targets.types {
+				hasAny = true
+				perType[tid] = append(perType[tid], entry)
+			}
 		}
-		entryEager := false
-		var entryKinds []ast.Kind
-		seenEntryKind := make(map[ast.Kind]struct{}, len(targets.types))
-		entryHasTarget := false
-		for tid := range targets.types {
-			entryHasTarget = true
-			hasAny = true
-			perType[tid] = append(perType[tid], entry)
-			if !entryEager {
-				kinds, ok := estree.TriggerKinds(tid)
-				if !ok {
-					entryEager = true
-					entryKinds = nil
-				} else {
-					for _, k := range kinds {
-						if _, exists := seenEntryKind[k]; !exists {
-							seenEntryKind[k] = struct{}{}
-							entryKinds = append(entryKinds, k)
+
+		for _, branch := range extractTriggerBranches(entry.compiled) {
+			if branch.targets.all {
+				parsedTriggers = append(parsedTriggers, parsedEntryTrigger{
+					guard: branch.guard,
+					eager: true,
+				})
+				continue
+			}
+			entryEager := false
+			var entryKinds []ast.Kind
+			seenEntryKind := make(map[ast.Kind]struct{}, len(branch.targets.types))
+			entryHasTarget := false
+			for tid := range branch.targets.types {
+				entryHasTarget = true
+				if !entryEager {
+					kinds, ok := estree.TriggerKinds(tid)
+					if !ok {
+						entryEager = true
+						entryKinds = nil
+					} else {
+						for _, k := range kinds {
+							if _, exists := seenEntryKind[k]; !exists {
+								seenEntryKind[k] = struct{}{}
+								entryKinds = append(entryKinds, k)
+							}
 						}
 					}
 				}
 			}
-		}
-		if entryHasTarget && (entryEager || len(entryKinds) > 0) {
-			parsedTriggers = append(parsedTriggers, parsedEntryTrigger{
-				guard:        guard,
-				triggerKinds: entryKinds,
-				eager:        entryEager,
-			})
+			if entryHasTarget && (entryEager || len(entryKinds) > 0) {
+				parsedTriggers = append(parsedTriggers, parsedEntryTrigger{
+					guard:        branch.guard,
+					triggerKinds: entryKinds,
+					eager:        entryEager,
+				})
+			}
 		}
 	}
 
@@ -1177,12 +1195,15 @@ type requiredIdent struct {
 
 const maxIdentGuardClauses = 16
 
-// identGuard is a sound over-approximation (DNF: disjunction of conjunctions)
-// of exact identifier names that must appear as Identifier or PrivateIdentifier
-// AST nodes in SourceFile for a selector to match. When unconstrained is true,
-// the selector cannot be skipped via the AST identifier pre-filter.
+// identGuard is a sound over-approximation of exact identifier names that must
+// appear as Identifier or PrivateIdentifier AST nodes in SourceFile for a
+// selector to match. Single-identifier alternatives are stored directly in
+// singles (without DNF clause-expansion limits), while multi-identifier
+// conjunctions are stored in clauses. When unconstrained is true, the selector
+// cannot be skipped via the AST identifier pre-filter.
 type identGuard struct {
 	unconstrained bool
+	singles       []string
 	clauses       [][]requiredIdent
 }
 
@@ -1191,7 +1212,18 @@ func unconstrainedIdentGuard() identGuard {
 }
 
 func singleIdentGuard(req requiredIdent) identGuard {
-	return identGuard{clauses: [][]requiredIdent{{req}}}
+	return identGuard{singles: []string{req.name}}
+}
+
+func (g identGuard) totalAlternatives() int {
+	return len(g.singles) + len(g.clauses)
+}
+
+func (g identGuard) clauseAt(idx int) []requiredIdent {
+	if idx < len(g.singles) {
+		return []requiredIdent{{name: g.singles[idx]}}
+	}
+	return g.clauses[idx-len(g.singles)]
 }
 
 func andIdentGuard(a, b identGuard) identGuard {
@@ -1201,13 +1233,36 @@ func andIdentGuard(a, b identGuard) identGuard {
 	if b.unconstrained {
 		return a
 	}
-	if len(a.clauses)*len(b.clauses) > maxIdentGuardClauses {
-		// Sound over-approximation: (A && B) implies A.
+	totalA := a.totalAlternatives()
+	totalB := b.totalAlternatives()
+	if totalA == 0 {
+		return b
+	}
+	if totalB == 0 {
 		return a
 	}
-	out := make([][]requiredIdent, 0, len(a.clauses)*len(b.clauses))
-	for _, ca := range a.clauses {
-		for _, cb := range b.clauses {
+	if len(a.singles) == 1 && len(a.clauses) == 0 && len(b.singles) == 1 && len(b.clauses) == 0 {
+		if a.singles[0] == b.singles[0] {
+			return a
+		}
+		return identGuard{
+			clauses: [][]requiredIdent{{{name: a.singles[0]}, {name: b.singles[0]}}},
+		}
+	}
+	if totalA*totalB > maxIdentGuardClauses {
+		// Sound over-approximation: (A && B) implies both A and B; retain the
+		// more selective guard rather than dropping the filter.
+		if totalB < totalA {
+			return b
+		}
+		return a
+	}
+	var outSingles []string
+	var outClauses [][]requiredIdent
+	for ia := range totalA {
+		ca := a.clauseAt(ia)
+		for ib := range totalB {
+			cb := b.clauseAt(ib)
 			merged := make([]requiredIdent, 0, len(ca)+len(cb))
 			merged = append(merged, ca...)
 			for _, item := range cb {
@@ -1222,23 +1277,159 @@ func andIdentGuard(a, b identGuard) identGuard {
 					merged = append(merged, item)
 				}
 			}
-			out = append(out, merged)
+			if len(merged) == 1 {
+				if !slices.Contains(outSingles, merged[0].name) {
+					outSingles = append(outSingles, merged[0].name)
+				}
+			} else if len(merged) > 1 {
+				outClauses = append(outClauses, merged)
+			}
 		}
 	}
-	return identGuard{clauses: out}
+	return identGuard{singles: outSingles, clauses: outClauses}
 }
 
-func orIdentGuard(a, b identGuard) identGuard {
-	if a.unconstrained || b.unconstrained {
+func orIdentGuards(children []identGuard) identGuard {
+	if len(children) == 0 {
 		return unconstrainedIdentGuard()
 	}
-	if len(a.clauses)+len(b.clauses) > maxIdentGuardClauses {
+	if len(children) == 1 {
+		return children[0]
+	}
+	totalSingles := 0
+	totalClauses := 0
+	for i := range children {
+		if children[i].unconstrained {
+			return unconstrainedIdentGuard()
+		}
+		totalSingles += len(children[i].singles)
+		totalClauses += len(children[i].clauses)
+	}
+	if totalClauses > maxIdentGuardClauses {
 		return unconstrainedIdentGuard()
 	}
-	out := make([][]requiredIdent, 0, len(a.clauses)+len(b.clauses))
-	out = append(out, a.clauses...)
-	out = append(out, b.clauses...)
-	return identGuard{clauses: out}
+	var outSingles []string
+	if totalSingles > 0 {
+		outSingles = make([]string, 0, totalSingles)
+		if totalSingles <= 16 {
+			for i := range children {
+				for _, name := range children[i].singles {
+					if !slices.Contains(outSingles, name) {
+						outSingles = append(outSingles, name)
+					}
+				}
+			}
+		} else {
+			seen := make(map[string]struct{}, totalSingles)
+			for i := range children {
+				for _, name := range children[i].singles {
+					if _, exists := seen[name]; !exists {
+						seen[name] = struct{}{}
+						outSingles = append(outSingles, name)
+					}
+				}
+			}
+		}
+	}
+	var outClauses [][]requiredIdent
+	if totalClauses > 0 {
+		outClauses = make([][]requiredIdent, 0, totalClauses)
+		for i := range children {
+			outClauses = append(outClauses, children[i].clauses...)
+		}
+	}
+	return identGuard{singles: outSingles, clauses: outClauses}
+}
+
+type selectorBranch struct {
+	targets *typeSet
+	guard   identGuard
+}
+
+// extractTriggerBranches decomposes selector disjunctions (comma selector lists
+// and `:matches` / `:is` pseudos) into per-alternative (candidateTypes, identGuard)
+// pairs so equivalent comma, `:matches()`, and separate-entry configurations
+// bind each required-identifier guard strictly to its own AST trigger kinds.
+func extractTriggerBranches(sel selector) []selectorBranch {
+	switch v := sel.(type) {
+	case subjectSelector:
+		return extractTriggerBranches(v.Inner)
+	case unionSelector:
+		var out []selectorBranch
+		for _, child := range v.Selectors {
+			out = append(out, extractTriggerBranches(child)...)
+		}
+		return out
+	case pseudoSelector:
+		if v.Name == "is" || v.Name == "matches" {
+			var out []selectorBranch
+			for _, arg := range v.Args {
+				out = append(out, extractTriggerBranches(arg)...)
+			}
+			return out
+		}
+	case attrSelector:
+		inner := extractTriggerBranches(v.Inner)
+		if req, ok := extractAttrRequiredIdent(v); ok {
+			reqGuard := singleIdentGuard(req)
+			for i := range inner {
+				inner[i].guard = andIdentGuard(inner[i].guard, reqGuard)
+			}
+		}
+		return inner
+	case classSelector:
+		return extractTriggerBranches(v.Inner)
+	case combinedPseudo:
+		if (v.Pseudo.Name == "is" || v.Pseudo.Name == "matches") && len(v.Pseudo.Args) > 0 {
+			left := extractTriggerBranches(v.Inner)
+			var right []selectorBranch
+			for _, arg := range v.Pseudo.Args {
+				right = append(right, extractTriggerBranches(arg)...)
+			}
+			if len(left) == 1 || len(right) == 1 || len(left)*len(right) <= 64 {
+				out := make([]selectorBranch, 0, len(left)*len(right))
+				for _, lb := range left {
+					for _, rb := range right {
+						t := lb.targets.clone()
+						t.intersectWith(rb.targets)
+						out = append(out, selectorBranch{
+							targets: t,
+							guard:   andIdentGuard(lb.guard, rb.guard),
+						})
+					}
+				}
+				return out
+			}
+		}
+	case compoundSelector:
+		left := extractTriggerBranches(v.Left)
+		right := extractTriggerBranches(v.Right)
+		if len(left) == 1 || len(right) == 1 || len(left)*len(right) <= 64 {
+			out := make([]selectorBranch, 0, len(left)*len(right))
+			for _, lb := range left {
+				for _, rb := range right {
+					t := lb.targets.clone()
+					t.intersectWith(rb.targets)
+					out = append(out, selectorBranch{
+						targets: t,
+						guard:   andIdentGuard(lb.guard, rb.guard),
+					})
+				}
+			}
+			return out
+		}
+	case combinatorSelector:
+		leftGuard := extractIdentGuard(v.Left)
+		right := extractTriggerBranches(v.Right)
+		for i := range right {
+			right[i].guard = andIdentGuard(leftGuard, right[i].guard)
+		}
+		return right
+	}
+	return []selectorBranch{{
+		targets: candidateTypes(sel),
+		guard:   extractIdentGuard(sel),
+	}}
 }
 
 func extractIdentGuard(sel selector) identGuard {
@@ -1267,14 +1458,15 @@ func extractIdentGuard(sel selector) identGuard {
 		if len(v.Selectors) == 0 {
 			return unconstrainedIdentGuard()
 		}
-		g := extractIdentGuard(v.Selectors[0])
-		for _, child := range v.Selectors[1:] {
-			g = orIdentGuard(g, extractIdentGuard(child))
+		guards := make([]identGuard, 0, len(v.Selectors))
+		for _, child := range v.Selectors {
+			g := extractIdentGuard(child)
 			if g.unconstrained {
 				return g
 			}
+			guards = append(guards, g)
 		}
-		return g
+		return orIdentGuards(guards)
 	default:
 		return unconstrainedIdentGuard()
 	}
@@ -1286,14 +1478,15 @@ func extractPseudoIdentGuard(p pseudoSelector) identGuard {
 		if len(p.Args) == 0 {
 			return unconstrainedIdentGuard()
 		}
-		g := extractIdentGuard(p.Args[0])
-		for _, arg := range p.Args[1:] {
-			g = orIdentGuard(g, extractIdentGuard(arg))
+		guards := make([]identGuard, 0, len(p.Args))
+		for _, arg := range p.Args {
+			g := extractIdentGuard(arg)
 			if g.unconstrained {
 				return g
 			}
+			guards = append(guards, g)
 		}
-		return g
+		return orIdentGuards(guards)
 	default:
 		return unconstrainedIdentGuard()
 	}
@@ -1335,8 +1528,13 @@ func isExcludedRequiredIdentName(s string) bool {
 }
 
 func registerIdentGuardNames(guard identGuard, identIDs map[string]int) bool {
-	if guard.unconstrained || len(guard.clauses) == 0 {
+	if guard.unconstrained || (len(guard.singles) == 0 && len(guard.clauses) == 0) {
 		return false
+	}
+	for _, name := range guard.singles {
+		if _, exists := identIDs[name]; !exists {
+			identIDs[name] = len(identIDs)
+		}
 	}
 	for _, clause := range guard.clauses {
 		if len(clause) == 0 {
@@ -1395,15 +1593,16 @@ func mergeIntoGuardedGroup(
 		idx = len(groups) - 1
 	}
 	g := &groups[idx]
-	for _, clause := range guard.clauses {
-		if len(clause) == 1 {
-			if g.singleIdentMask == nil {
-				g.singleIdentMask = make([]uint64, numIdentWords)
-			}
-			id := identIDs[clause[0].name]
-			g.singleIdentMask[id>>6] |= uint64(1) << (uint(id) & 63)
-			continue
+	if len(guard.singles) > 0 {
+		if g.singleIdentMask == nil {
+			g.singleIdentMask = make([]uint64, numIdentWords)
 		}
+		for _, name := range guard.singles {
+			id := identIDs[name]
+			g.singleIdentMask[id>>6] |= uint64(1) << (uint(id) & 63)
+		}
+	}
+	for _, clause := range guard.clauses {
 		compiled := compileMultiIdentClause(clause, identIDs)
 		if len(compiled) == 1 && (compiled[0].mask&(compiled[0].mask-1)) == 0 {
 			if g.singleIdentMask == nil {
@@ -1479,34 +1678,18 @@ func (p *rulePlan) matchesFileGuards(sf *ast.SourceFile, groups []kindGuardedGro
 		switch n.Kind {
 		case ast.KindIdentifier:
 			if id, ok := p.requiredIdentIDs[n.AsIdentifier().Text]; ok {
-				word := id >> 6
-				bit := uint64(1) << (uint(id) & 63)
-				if seenIdentifiers[word]&bit == 0 {
-					seenIdentifiers[word] |= bit
-					if anyGroupMatches(groups, &presentKinds, seenIdentifiers) {
-						return true
-					}
-				}
+				seenIdentifiers[id>>6] |= uint64(1) << (uint(id) & 63)
 			}
 			return false
 		case ast.KindPrivateIdentifier:
 			name := strings.TrimPrefix(n.AsPrivateIdentifier().Text, "#")
 			if id, ok := p.requiredIdentIDs[name]; ok {
-				word := id >> 6
-				bit := uint64(1) << (uint(id) & 63)
-				if seenIdentifiers[word]&bit == 0 {
-					seenIdentifiers[word] |= bit
-					if anyGroupMatches(groups, &presentKinds, seenIdentifiers) {
-						return true
-					}
-				}
+				seenIdentifiers[id>>6] |= uint64(1) << (uint(id) & 63)
 			}
 			return false
 		}
 		return n.ForEachChild(visit)
 	}
-	if sf.AsNode().ForEachChild(visit) {
-		return true
-	}
+	sf.AsNode().ForEachChild(visit)
 	return anyGroupMatches(groups, &presentKinds, seenIdentifiers)
 }
