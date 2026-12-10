@@ -4,8 +4,8 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,11 +15,12 @@ import (
 // TestOutputDependencyBoundary protects output as a presentation-only module.
 // Lint-domain and compiler-owned values must be projected before they reach it.
 func TestOutputDependencyBoundary(t *testing.T) {
-	_, currentFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("locate output architecture test")
+	// go test runs in the package directory. Unlike runtime.Caller, this stays
+	// absolute under -trimpath.
+	outputDirectory, wdErr := os.Getwd()
+	if wdErr != nil {
+		t.Fatalf("locate output architecture test: %v", wdErr)
 	}
-	outputDirectory := filepath.Dir(currentFile)
 	repositoryRoot := filepath.Clean(filepath.Join(outputDirectory, "..", ".."))
 
 	var violations []string

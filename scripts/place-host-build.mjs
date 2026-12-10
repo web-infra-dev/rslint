@@ -54,7 +54,9 @@ if (what === 'bin') {
   const ext = process.platform === 'win32' ? '.exe' : '';
   const out = path.join(pkgDir, `rslint${ext}`);
   const args = ['build', '-v'];
-  if (debug) args.push('-gcflags=all=-N -l');
+  // Debug builds keep absolute source paths so debugger breakpoints bind even
+  // when the local environment sets GOFLAGS=-trimpath.
+  if (debug) args.push('-trimpath=false', '-gcflags=all=-N -l');
   args.push('-o', out, './cmd/rslint');
   execFileSync('go', args, {
     cwd: repoRoot,

@@ -1,6 +1,7 @@
 package estree
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,10 +9,10 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -990,9 +991,19 @@ func TestVisitorKeysMatchTypeScriptESLint(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not available")
 	}
+	// Read frame-schema.ts here and pipe it to node: the go test result cache
+	// only tracks files opened by the test process itself, not by subprocesses.
+	packageDirectory, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("locate visitor keys test: %v", err)
+	}
+	schemaPath := filepath.Join(packageDirectory, "..", "..", "..", "..", "packages", "rslint", "src", "languages", "js", "frame-schema.ts")
+	schemaSource, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("reading frame-schema.ts failed: %v", err)
+	}
 	script := `
 const fs = require("fs");
-const path = require("path");
 const roots = [process.cwd(), process.cwd() + "/../../../../packages/rslint", process.cwd() + "/../../../../packages/rslint-test-tools"];
 let vkPath, tsPath;
 try {
@@ -1001,19 +1012,21 @@ try {
 } catch {
   process.exit(0);
 }
-const schemaPath = path.resolve(process.cwd(), "../../../../packages/rslint/src/languages/js/frame-schema.ts");
 const ts = require(tsPath);
-const { outputText } = ts.transpileModule(fs.readFileSync(schemaPath, "utf8"), {
+const { outputText } = ts.transpileModule(fs.readFileSync(0, "utf8"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
 });
 const mod = { exports: {} };
 new Function("exports", "module", outputText)(mod.exports, mod);
 process.stdout.write(JSON.stringify({
   visitorKeys: require(vkPath).visitorKeys,
-  fallbackChildKeys: mod.exports.FRAME_FALLBACK_CHILD_KEYS
+  fallbackChildKeys: mod.exports.FRAME_FALLBACK_CHILD_KEYS,
+  resolvedModules: [vkPath, tsPath]
 }));
 `
-	out, err := exec.Command("node", "-e", script).Output()
+	command := exec.Command("node", "-e", script)
+	command.Stdin = bytes.NewReader(schemaSource)
+	out, err := command.Output()
 	if err != nil {
 		t.Fatalf("loading visitor keys and frame-schema.ts failed: %v", err)
 	}
@@ -1023,9 +1036,16 @@ process.stdout.write(JSON.stringify({
 	var payload struct {
 		VisitorKeys       map[string][]string `json:"visitorKeys"`
 		FallbackChildKeys map[string][]string `json:"fallbackChildKeys"`
+		ResolvedModules   []string            `json:"resolvedModules"`
 	}
 	if err := json.Unmarshal(out, &payload); err != nil {
 		t.Fatal(err)
+	}
+	// Stat the resolved packages so the test result cache also tracks them.
+	for _, modulePath := range payload.ResolvedModules {
+		if _, err := os.Stat(modulePath); err != nil {
+			t.Fatalf("stat resolved module %s: %v", modulePath, err)
+		}
 	}
 	if payload.FallbackChildKeys == nil {
 		t.Fatal("missing FRAME_FALLBACK_CHILD_KEYS export")
@@ -1070,11 +1090,13 @@ process.stdout.write(JSON.stringify({
 func TestEstreeImportBoundary(t *testing.T) {
 	const estreeImportPath = "github.com/web-infra-dev/rslint/internal/languages/js/estree"
 
-	_, currentFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("locate boundary test")
+	// go test runs in the package directory. Unlike runtime.Caller, this stays
+	// absolute under -trimpath.
+	packageDirectory, wdErr := os.Getwd()
+	if wdErr != nil {
+		t.Fatalf("locate boundary test: %v", wdErr)
 	}
-	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", "..", "..", ".."))
+	repoRoot := filepath.Clean(filepath.Join(packageDirectory, "..", "..", "..", ".."))
 
 	var violations []string
 	for _, scanRoot := range []string{"cmd", "internal"} {

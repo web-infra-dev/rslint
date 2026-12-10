@@ -23,6 +23,7 @@ Repository skills follow the rules below. Explicit user instructions take preced
 - Go lint-rule tests split upstream cases into `<rule>_upstream_test.go` and rslint-added regressions/edge cases into `<rule>_extras_test.go` (or `<rule>_extras_<area>_test.go`). JS mirrors stay in one `<rule>.test.ts` (do not duplicate Go extras there).
 - Keep small inputs inline; put multi-file text fixtures under the owning package's `testdata/` (reuse `internal/testutil/txtarfs` for portable text trees), and construct symlinks/permissions/OS behavior directly in Go tests. Shared Go test infrastructure belongs in `internal/testutil`.
 - Normalize paths at the tsgo/VFS boundary: use `tspath.ResolvePath(root.Dir, name)` for fixture-relative paths, `tspath.NormalizePath(filepath.Join(...))` for string-keyed `OverlayVFS` / `RootFileNames` / `program.Program.GetSourceFile` inputs, and typed `tspath.Rooted*Path` (or `internal/utils/vfs_path.go` helpers) for tsgo VFS/compiler calls—never pass raw `filepath.Join` results.
+- Keep Go tests valid under `-trimpath` (worktrees may share one build cache): locate repository files from `os.Getwd()` (the package directory) or `internal/testutil/embedfs`, never `runtime.Caller` paths. Read repository inputs in the test process (e.g. `os.ReadFile`, then pipe to a subprocess) so the `go test` result cache tracks them.
 
 ## Upstream reuse and compatibility
 
