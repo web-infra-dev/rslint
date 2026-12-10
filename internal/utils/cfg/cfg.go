@@ -53,6 +53,7 @@ type Block[E any] struct {
 	hasIncoming  bool
 	final        bool
 	thrown       bool
+	superCalled  bool
 	thrownMask   uint64
 	cycleBarrier []bool
 	successors   [2]*Block[E]
@@ -185,16 +186,26 @@ type finallyRegion[E any] struct {
 }
 
 type catchFinallyTracker[E any] struct {
-	safeWrite      func(*ast.Node) bool
-	onCall         func(b *Builder[E], callID int)
-	regions        []finallyRegion[E]
-	calls          []finallyCall[E]
-	callUsed       []bool
-	callIndex      map[finallyCall[E]]int
-	blockOwner     []int
-	frameByID      []*tryFrame[E]
-	currentFinally int
-	activeFrame    *tryFrame[E]
+	safeWrite        func(*ast.Node) bool
+	onCall           func(b *Builder[E], callID int)
+	regions          []finallyRegion[E]
+	calls            []finallyCall[E]
+	callUsed         []bool
+	callIndex        map[finallyCall[E]]int
+	blockOwner       []int
+	frameByID        []*tryFrame[E]
+	currentFinally   int
+	activeFrame      *tryFrame[E]
+	throwCallCached  bool
+	throwCallID      int
+	throwCatchDest   *Block[E]
+	returnCallCached bool
+	returnCallID     int
+}
+
+func (cf *catchFinallyTracker[E]) invalidateTryStackCache() {
+	cf.throwCallCached = false
+	cf.returnCallCached = false
 }
 
 // Builder lays out a graph. Consumers only see it through their Hooks, where
@@ -208,6 +219,8 @@ type Builder[E any] struct {
 	inDerivedCtor     bool
 	lastSafePrimitive bool
 	withDepth         int
+	typeDepth         int
+	throwPoints       int
 	usingTryDepths    []int
 
 	blocks      []*Block[E]
@@ -275,7 +288,7 @@ func (b *Builder[E]) visitRoot(root *ast.Node) {
 		}
 		// A `typeof x` inside the signature's type annotations references the
 		// variable even though nothing in them runs.
-		b.expr(root.Type())
+		b.visitType(root.Type())
 		if body := root.Body(); body != nil {
 			if body.Kind == ast.KindBlock {
 				b.statement(body)
@@ -286,6 +299,17 @@ func (b *Builder[E]) visitRoot(root *ast.Node) {
 	}
 }
 
+// visitType walks an erased TypeScript type annotation or declaration so
+// `typeof x` still counts as a read without synthesizing run-time throws.
+func (b *Builder[E]) visitType(node *ast.Node) {
+	if node == nil || b.branches != nil {
+		return
+	}
+	b.typeDepth++
+	b.expr(node)
+	b.typeDepth--
+}
+
 // parameter models a parameter binding: its default value is skipped when an
 // argument was passed.
 func (b *Builder[E]) parameter(node *ast.Node) {
@@ -293,7 +317,7 @@ func (b *Builder[E]) parameter(node *ast.Node) {
 	if parameter == nil {
 		return
 	}
-	b.expr(parameter.Type)
+	b.visitType(parameter.Type)
 	b.bindWithDefault(parameter.Name(), parameter.Initializer)
 }
 
@@ -360,8 +384,10 @@ func (b *Builder[E]) linkWithCycleBarrier(from, to *Block[E], barrier bool) int 
 	if from.Reachable {
 		if !to.hasIncoming {
 			to.thrownMask = from.thrownMask
+			to.superCalled = from.superCalled
 		} else {
 			to.thrownMask &= from.thrownMask
+			to.superCalled = to.superCalled && from.superCalled
 		}
 		to.hasIncoming = true
 	}
@@ -434,8 +460,10 @@ func (b *Builder[E]) enterDisconnected(blk *Block[E]) {
 	if b.cur.Reachable {
 		if !blk.hasIncoming {
 			blk.thrownMask = b.cur.thrownMask
+			blk.superCalled = b.cur.superCalled
 		} else {
 			blk.thrownMask &= b.cur.thrownMask
+			blk.superCalled = blk.superCalled && b.cur.superCalled
 		}
 		blk.hasIncoming = true
 	}
@@ -507,7 +535,7 @@ func (b *Builder[E]) returnFrame() int {
 // (O(1) blocks) while sibling branches that have not yet thrown each get their
 // own exception edge to the handler.
 func (b *Builder[E]) needsThrowableFork() bool {
-	if !b.cur.Reachable {
+	if !b.cur.Reachable || b.typeDepth > 0 {
 		return false
 	}
 	i := b.throwFrame()
@@ -534,13 +562,14 @@ func (b *Builder[E]) needsThrowableFork() bool {
 }
 
 func (b *Builder[E]) firstThrowableFork() {
-	if !b.cur.Reachable {
+	if !b.cur.Reachable || b.typeDepth > 0 {
 		return
 	}
 	i := b.throwFrame()
 	if i < 0 {
 		return
 	}
+	b.throwPoints++
 	f := b.tryStack[i]
 	if b.catchFinally != nil && (f.position != posTry || f.catchEntry == nil) {
 		b.emitCatchThrow()
@@ -580,14 +609,15 @@ func (b *Builder[E]) firstThrowableFork() {
 }
 
 func (b *Builder[E]) needsCatchThrow() bool {
-	return b.catchFinally != nil && b.catchFinally.activeFrame != nil && b.cur.Reachable
+	return b.catchFinally != nil && b.catchFinally.activeFrame != nil && b.cur.Reachable && b.typeDepth == 0
 }
 
 func (b *Builder[E]) emitCatchThrow() {
 	if !b.needsCatchThrow() {
 		return
 	}
-	if callID, _ := b.buildThrowCallAt(len(b.tryStack)); callID >= 0 {
+	b.throwPoints++
+	if callID, _ := b.currentThrowCall(); callID >= 0 {
 		b.emitCall(callID)
 	}
 }
@@ -616,14 +646,16 @@ func (f *tryFrame[E]) addPendingContinuation(nextCallID int, dest *Block[E]) {
 	f.pendingContinuations = append(f.pendingContinuations, key)
 }
 
-func (b *Builder[E]) markBlockReachable(to *Block[E], thrownMask uint64) {
+func (b *Builder[E]) markBlockReachable(to *Block[E], thrownMask uint64, superCalled bool) {
 	if to == nil {
 		return
 	}
 	if !to.hasIncoming {
 		to.thrownMask = thrownMask
+		to.superCalled = superCalled
 	} else {
 		to.thrownMask &= thrownMask
+		to.superCalled = to.superCalled && superCalled
 	}
 	to.hasIncoming = true
 }
@@ -647,7 +679,7 @@ func (b *Builder[E]) internCall(finallyID, nextCallID int, dest *Block[E]) int {
 
 func (b *Builder[E]) recordCallCaller(callID int) {
 	cf := b.catchFinally
-	if cf == nil || callID < 0 {
+	if cf == nil || callID < 0 || cf.callUsed[callID] {
 		return
 	}
 	cf.callUsed[callID] = true
@@ -702,17 +734,38 @@ func (b *Builder[E]) buildThrowCallAt(depth int) (int, *Block[E]) {
 	return callID, catchDest
 }
 
-func (b *Builder[E]) buildReturnCall() int {
+func (b *Builder[E]) currentThrowCall() (int, *Block[E]) {
+	cf := b.catchFinally
+	if cf.throwCallCached {
+		return cf.throwCallID, cf.throwCatchDest
+	}
+	callID, catchDest := b.buildThrowCallAt(len(b.tryStack))
+	cf.throwCallCached = true
+	cf.throwCallID = callID
+	cf.throwCatchDest = catchDest
+	return callID, catchDest
+}
+
+func (b *Builder[E]) currentReturnCall() int {
+	cf := b.catchFinally
+	if cf.returnCallCached {
+		return cf.returnCallID
+	}
 	callID := -1
 	for _, f := range b.tryStack {
 		if f.hasFinally {
 			callID = b.internCall(f.finallyID, callID, nil)
 		}
 	}
+	cf.returnCallCached = true
+	cf.returnCallID = callID
 	return callID
 }
 
 func (b *Builder[E]) recordThrow() {
+	if b.typeDepth > 0 {
+		return
+	}
 	if b.catchFinally != nil {
 		if i := b.throwFrame(); i >= 0 {
 			f := b.tryStack[i]

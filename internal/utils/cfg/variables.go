@@ -700,6 +700,14 @@ func (s *finallySolver) buildLocalGraph(r int) *localRegionGraph {
 					continue
 				}
 				callID := ^e.variable
+				isLocal := s.callParent[callID] == r
+				var cs regionSummary
+				if isLocal {
+					cs = s.composeCall(r, callID)
+					if len(cs.exits) == 0 {
+						continue
+					}
+				}
 				var defBefore []uint64
 				if !slices.Equal(defSoFar, fullDef) {
 					defBefore = make([]uint64, words)
@@ -714,8 +722,7 @@ func (s *finallySolver) buildLocalGraph(r int) *localRegionGraph {
 					}
 					seenFullDefCalls[callID] = struct{}{}
 				}
-				if s.callParent[callID] == r {
-					cs := s.composeCall(r, callID)
+				if isLocal {
 					for _, ex := range cs.exits {
 						if ex.key > 0 && s.blockOwner[ex.key-1] == r {
 							targetBlk := ex.key - 1

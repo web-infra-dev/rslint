@@ -1012,6 +1012,132 @@ class Derived extends Base {
     use(z);
   }
 }`},
+			// Review #1: static computed key `"prototype"` (and compound expressions
+			// like `"proto" + "type"`) throws TypeError inside `try...catch`.
+			{Code: `function run() {
+  let result = 1;
+  try {
+    class Registry {
+      static ["proto" + "type"]() {}
+    }
+    void Registry;
+    result = 2;
+    return 0;
+  } catch {
+    return result;
+  }
+}`},
+			// Review #1: reading `this` before `super()` in a derived constructor
+			// (directly or inside a nested arrow) throws ReferenceError into `catch`.
+			{Code: `class Base {}
+class Derived extends Base {
+  constructor() {
+    const probe = () => {
+      let result = 1;
+      try {
+        void this;
+        result = 2;
+        return 0;
+      } catch {
+        return result;
+      }
+    };
+    probe();
+    super();
+  }
+}`},
+			{Code: `class Base {}
+class Derived extends Base {
+  constructor() {
+    let result = 1;
+    try {
+      void this;
+      result = 2;
+      super();
+      return;
+    } catch {
+      super();
+      void result;
+    }
+  }
+}`},
+			// Class decorator with a safe local function identifier can still throw
+			// when applied inside `try...catch`.
+			{Code: `function run() {
+  function dec(_target: any) {
+    throw new Error();
+  }
+  let result = 1;
+  try {
+    @dec
+    class View {}
+    void View;
+    result = 2;
+    return 0;
+  } catch {
+    return result;
+  }
+}`},
+			// Compound assignment and nested property base access still read before
+			// the RHS, so `phase = 1` can escape to `finally`.
+			{Code: `function run(work: () => void, record: (n: number) => void, input: any) {
+  let phase = 0;
+  try {
+    work();
+  } catch {
+    phase = 1;
+    input.value += (phase = 2);
+  } finally {
+    record(phase);
+  }
+}`},
+			{Code: `function run(work: () => void, record: (n: number) => void, input: any) {
+  let phase = 0;
+  try {
+    work();
+  } catch {
+    phase = 1;
+    input.nested.value = (phase = 2);
+  } finally {
+    record(phase);
+  }
+}`},
+			// `super.prop = rhs` before `super()` evaluates `GetThisBinding()` before
+			// the RHS and throws ReferenceError, so `phase = 1` is observed in `catch`.
+			{Code: `class Base {
+  prop = 0;
+}
+class Derived extends Base {
+  constructor() {
+    let phase: number;
+    try {
+      phase = 1;
+      super.prop = (phase = 2);
+      super();
+      return;
+    } catch {
+      super();
+      void phase;
+    }
+  }
+}`},
+			// A prior static field initializer that locks a property can cause a
+			// subsequent static field's `DefineField` to throw after evaluating its RHS.
+			{Code: `function run(work: () => void, record: (n: number) => void) {
+  let phase = 0;
+  try {
+    work();
+  } catch {
+    class C {
+      static a = Object.defineProperty(this, "b", { configurable: false, value: 0 });
+      static b = (phase = 2, 1);
+    }
+    void C;
+    phase = 3;
+  } finally {
+    record(phase);
+  }
+}`},
 			// Outer `with` enclosing a nested function can intercept reads of outer parameters.
 			{Code: `function outer(obj: any, param: number) {
   with (obj) {
@@ -1993,6 +2119,122 @@ var obj;`,
 }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessaryAssignment", Line: 2, Column: 7},
+				},
+			},
+			// Review #2: erased TypeScript annotations, assertions, type aliases, and
+			// interfaces never throw at runtime and must not hide dead writes in `catch`.
+			{
+				Code: `interface Data { value: string }
+function run(work: () => void, record: (n: number) => void, input: any) {
+  let phase = 0;
+  try { work(); } catch {
+    phase = 1;
+    const value: Data = input;
+    void value;
+    phase = 2;
+  } finally { record(phase); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 5, Column: 5},
+				},
+			},
+			{
+				Code: `interface Data { value: string }
+function run(work: () => void, record: (n: number) => void, input: any) {
+  let phase = 0;
+  try { work(); } catch {
+    phase = 1;
+    const value = input as Data;
+    type Local = Data;
+    interface Sub extends Local { extra: number }
+    void value;
+    phase = 2;
+  } finally { record(phase); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 5, Column: 5},
+				},
+			},
+			// Review #3: plain property and element stores evaluate the RHS before
+			// `PutValue` (null receiver, `ToPropertyKey`, or setter), so `phase = 1`
+			// is unconditionally overwritten by `(phase = 2)`.
+			{
+				Code: `function run(work: () => void, record: (n: number) => void, input: any) {
+  let phase = 0;
+  try { work(); } catch {
+    phase = 1;
+    input.value = (phase = 2);
+  } finally { record(phase); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 4, Column: 5},
+				},
+			},
+			{
+				Code: `function run(work: () => void, record: (n: number) => void, input: any, key: any) {
+  let phase = 0;
+  try { work(); } catch {
+    phase = 1;
+    input[key] = (phase = 2);
+  } finally { record(phase); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 4, Column: 5},
+				},
+			},
+			// Review #3: static computed method name `"create"` cannot equal
+			// `"prototype"` and cannot interrupt writes in `catch`.
+			{
+				Code: `function run(work: () => void, record: (n: number) => void) {
+  let phase = 0;
+  try { work(); } catch {
+    phase = 1;
+    class Registry { static ["create"]() {} }
+    void Registry;
+    phase = 2;
+  } finally { record(phase); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 4, Column: 5},
+				},
+			},
+			// Review #3: `void this` after an unconditional `super()` in a derived
+			// constructor cannot throw and must not hide dead writes in `catch`.
+			{
+				Code: `class Base {}
+class Derived extends Base {
+  constructor(work: () => void, record: (n: number) => void) {
+    super();
+    let phase = 0;
+    try { work(); } catch {
+      phase = 1;
+      void this;
+      phase = 2;
+    } finally { record(phase); }
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 7, Column: 7},
+				},
+			},
+			// Inside a derived constructor before `super()`, a nested class's static
+			// block binds `this` to the nested class itself and does not throw.
+			{
+				Code: `class Base {}
+class Derived extends Base {
+  constructor(work: () => void, record: (n: number) => void) {
+    let phase = 0;
+    try { work(); } catch {
+      phase = 1;
+      class Helper { static { void this; } }
+      void Helper;
+      phase = 2;
+    } finally { record(phase); }
+    super();
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 6, Column: 7},
 				},
 			},
 			// Round 7 Bug 1: synthetic ESLint-compatible fork on a safe write at

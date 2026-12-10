@@ -5,10 +5,17 @@ import (
 )
 
 // patternReads emits what an identifier or member assignment target evaluates
-// before the assigned expression: the receiver and computed key of a member
-// target, and the throwable fork ESLint records for naming the target inside a
-// `try` block. Destructuring targets are laid out by patternBind instead.
+// before the assigned expression when the target is also read (compound,
+// logical, or update assignments, or non-plain targets).
 func (b *Builder[E]) patternReads(node *ast.Node) {
+	b.patternTarget(node, true)
+}
+
+// patternTarget emits evaluation of an assignment target before the RHS.
+// When readsValue is false (plain `=`), member targets only evaluate their base
+// receiver and key expression before the RHS — neither null-receiver dereference,
+// `ToPropertyKey`, nor setters run until `PutValue` in patternWrites.
+func (b *Builder[E]) patternTarget(node *ast.Node, readsValue bool) {
 	if node == nil {
 		return
 	}
@@ -36,22 +43,44 @@ func (b *Builder[E]) patternReads(node *ast.Node) {
 		}
 
 	case ast.KindParenthesizedExpression:
-		b.patternReads(node.AsParenthesizedExpression().Expression)
+		b.patternTarget(node.AsParenthesizedExpression().Expression, readsValue)
 
 	case ast.KindNonNullExpression:
-		b.patternReads(node.AsNonNullExpression().Expression)
+		b.patternTarget(node.AsNonNullExpression().Expression, readsValue)
 
 	case ast.KindAsExpression:
-		b.patternReads(node.AsAsExpression().Expression)
+		asExpr := node.AsAsExpression()
+		b.patternTarget(asExpr.Expression, readsValue)
+		b.visitType(asExpr.Type)
 
 	case ast.KindSatisfiesExpression:
-		b.patternReads(node.AsSatisfiesExpression().Expression)
+		satExpr := node.AsSatisfiesExpression()
+		b.patternTarget(satExpr.Expression, readsValue)
+		b.visitType(satExpr.Type)
 
 	case ast.KindTypeAssertionExpression:
-		b.patternReads(node.AsTypeAssertion().Expression)
+		taExpr := node.AsTypeAssertion()
+		b.visitType(taExpr.Type)
+		b.patternTarget(taExpr.Expression, readsValue)
+
+	case ast.KindPropertyAccessExpression:
+		if !readsValue && b.catchFinally != nil {
+			b.expr(node.AsPropertyAccessExpression().Expression)
+			return
+		}
+		b.expr(node)
+
+	case ast.KindElementAccessExpression:
+		if !readsValue && b.catchFinally != nil {
+			access := node.AsElementAccessExpression()
+			b.expr(access.Expression)
+			b.expr(access.ArgumentExpression)
+			return
+		}
+		b.expr(node)
 
 	default:
-		// A member target such as `obj.x` or `obj[k]` evaluates its receiver.
+		// Other targets fall back to general expression evaluation.
 		b.expr(node)
 	}
 }
@@ -121,7 +150,7 @@ func (b *Builder[E]) patternWrites(node *ast.Node) {
 		b.patternWrites(node.AsTypeAssertion().Expression)
 
 	default:
-		b.emitCatchThrow()
+		b.recordThrow()
 	}
 }
 

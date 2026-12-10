@@ -23,7 +23,7 @@ type BranchAnalysis struct {
 }
 
 func (b *Builder[E]) possibleExpressionThrow(node *ast.Node) {
-	if !b.cur.Reachable || len(b.tryStack) == 0 {
+	if !b.cur.Reachable || b.typeDepth > 0 || len(b.tryStack) == 0 {
 		return
 	}
 	if b.branches != nil {
