@@ -6,7 +6,10 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, test } from 'rstack/test';
 
-import { createPluginLintHost } from '../../src/eslint-plugin/host.js';
+import {
+  createPluginLintHost,
+  createPluginLintHostWithRpc,
+} from '../../src/eslint-plugin/host.js';
 import {
   WorkerPool,
   setWorkerEntryForTests,
@@ -16,6 +19,7 @@ import {
   HOST_MAX_CONTEXTS,
   SLOT_MAX_CONTEXTS,
   WORKER_MAX_CONTEXTS,
+  tagIpcOwnedBatchTasks,
 } from '../../src/eslint-plugin/worker-context.js';
 import { cleanupTempDir } from '../cleanup-temp-dir.js';
 
@@ -817,6 +821,11 @@ function makeEmptyProgramFrame(source = 'const x = null;\n'): Uint8Array {
   return raw;
 }
 
+function ipcTasks(tasks: LintTask[]): LintTask[] {
+  tagIpcOwnedBatchTasks(tasks);
+  return tasks;
+}
+
 describe('WorkerPool config-context interning protocol and resilience', () => {
   test('sends registerContext once per worker slot, separates distinct configs under same/different configKey, and resets on respawn', async () => {
     const worker0 = new FakeWorker([]);
@@ -876,19 +885,21 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
     const sharedSettings = { react: { version: '19.0' } };
     const frame = new Uint8Array([1]);
 
-    // Batch 1: 6 files sharing the same config context across 2 workers.
+    // Batch 1 (IPC-owned): 6 files sharing the same config context across 2 workers.
     await pool.lintBatch(
-      Array.from({ length: 6 }, (_, i) => ({
-        filePath: `f${i}.ts`,
-        cwd: '/repo',
-        frame,
-        configKey: '/repo',
-        rules: sharedRules,
-        languageOptions: sharedLangOpts,
-        settings: sharedSettings,
-        collectFixes: false,
-        suggestionsMode: 'off' as const,
-      })),
+      ipcTasks(
+        Array.from({ length: 6 }, (_, i) => ({
+          filePath: `f${i}.ts`,
+          cwd: '/repo',
+          frame,
+          configKey: '/repo',
+          rules: sharedRules,
+          languageOptions: sharedLangOpts,
+          settings: sharedSettings,
+          collectFixes: false,
+          suggestionsMode: 'off' as const,
+        })),
+      ),
     );
 
     const w0Tasks = worker0.posted.filter(
@@ -925,7 +936,7 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
     const prevW1Len = worker1.posted.length;
     const dispatchedIds: number[] = [];
     await pool.lintBatch(
-      [
+      ipcTasks([
         {
           filePath: 'same-struct.ts',
           cwd: '/repo',
@@ -978,7 +989,7 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
           collectFixes: false,
           suggestionsMode: 'off',
         },
-      ],
+      ]),
       (taskId) => {
         dispatchedIds.push(taskId);
       },
@@ -1025,20 +1036,44 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
     await Promise.all([...internals.respawns]);
     expect(state.workers[0]).toBe(replacementSlot);
 
+    await pool.lintBatch(
+      ipcTasks([
+        {
+          filePath: 'after-respawn-a.ts',
+          cwd: '/repo',
+          frame,
+          configKey: '/repo',
+          rules: sharedRules,
+          languageOptions: sharedLangOpts,
+          settings: sharedSettings,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'after-respawn-b.ts',
+          cwd: '/repo',
+          frame,
+          configKey: '/repo',
+          rules: sharedRules,
+          languageOptions: sharedLangOpts,
+          settings: sharedSettings,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]),
+    );
+    expect(respawnedWorker0.posted.length).toBeGreaterThanOrEqual(1);
+    const respawnedFirst = respawnedWorker0.posted[0] as any;
+    expect(respawnedFirst.contextId).toBe(1);
+    expect(respawnedFirst.registerContext).toBeDefined();
+
+    // Public untagged `pool.lintBatch` preserves whole-task structured cloning
+    // (`contextId === undefined`, `rules` kept inline on `request`).
+    const beforePublicW0 = respawnedWorker0.posted.length;
+    const beforePublicW1 = worker1.posted.length;
     await pool.lintBatch([
       {
-        filePath: 'after-respawn-a.ts',
-        cwd: '/repo',
-        frame,
-        configKey: '/repo',
-        rules: sharedRules,
-        languageOptions: sharedLangOpts,
-        settings: sharedSettings,
-        collectFixes: false,
-        suggestionsMode: 'off',
-      },
-      {
-        filePath: 'after-respawn-b.ts',
+        filePath: 'public-whole-task.ts',
         cwd: '/repo',
         frame,
         configKey: '/repo',
@@ -1049,23 +1084,29 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
         suggestionsMode: 'off',
       },
     ]);
-    expect(respawnedWorker0.posted.length).toBeGreaterThanOrEqual(1);
-    const respawnedFirst = respawnedWorker0.posted[0] as any;
-    expect(respawnedFirst.contextId).toBe(1);
-    expect(respawnedFirst.registerContext).toBeDefined();
+    const publicMsgs = [
+      ...respawnedWorker0.posted.slice(beforePublicW0),
+      ...worker1.posted.slice(beforePublicW1),
+    ] as any[];
+    expect(publicMsgs).toHaveLength(1);
+    expect(publicMsgs[0].contextId).toBeUndefined();
+    expect(publicMsgs[0].registerContext).toBeUndefined();
+    expect('rules' in publicMsgs[0].request).toBe(true);
 
     // Bounded LRU eviction: pushing > HOST_MAX_CONTEXTS distinct contexts caps host and slot maps.
     for (let c = 0; c < HOST_MAX_CONTEXTS + 20; c++) {
-      await pool.lintBatch([
-        {
-          filePath: `lru-${c}.ts`,
-          frame,
-          configKey: '/repo',
-          rules: { 'plug/a': { options: [{ idx: c }] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-      ]);
+      await pool.lintBatch(
+        ipcTasks([
+          {
+            filePath: `lru-${c}.ts`,
+            frame,
+            configKey: '/repo',
+            rules: { 'plug/a': { options: [{ idx: c }] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        ]),
+      );
     }
     expect(internals.hostContexts.size).toBeLessThanOrEqual(HOST_MAX_CONTEXTS);
     for (const s of state.workers) {
@@ -1113,17 +1154,19 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
 
     const frame = new Uint8Array([1]);
     // 1. Prime worker slot with interned `rules: { 'plug/a': { options: [{}] } }` -> contextId = 1.
-    await pool.lintBatch([
-      {
-        filePath: 'primed.ts',
-        frame,
-        configKey: '/repo',
-        rules: { 'plug/a': { options: [{}] } },
-        settings: {},
-        collectFixes: false,
-        suggestionsMode: 'off',
-      },
-    ]);
+    await pool.lintBatch(
+      ipcTasks([
+        {
+          filePath: 'primed.ts',
+          frame,
+          configKey: '/repo',
+          rules: { 'plug/a': { options: [{}] } },
+          settings: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]),
+    );
     expect((worker.posted[0] as any).contextId).toBe(1);
     expect((slots[0] as any).knownContexts?.has(1)).toBe(true);
 
@@ -1155,45 +1198,47 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
       { [Symbol('taskTag')]: () => {} },
     );
 
-    await pool.lintBatch([
-      {
-        filePath: 'sym-key-obj.ts',
-        frame,
-        configKey: '/repo',
-        rules: { 'plug/a': { options: [symKeyedOptionObj] } },
-        settings: {},
-        collectFixes: false,
-        suggestionsMode: 'off',
-      },
-      {
-        filePath: 'sym-val.ts',
-        frame,
-        configKey: '/repo',
-        rules: { 'plug/a': { options: [symValuedOptionObj] } },
-        settings: {},
-        collectFixes: false,
-        suggestionsMode: 'off',
-      },
-      {
-        filePath: 'sym-key-arr.ts',
-        frame,
-        configKey: '/repo',
-        rules: { 'plug/a': { options: symKeyedArray } },
-        settings: {},
-        collectFixes: false,
-        suggestionsMode: 'off',
-      },
-      {
-        filePath: 'sym-key-re.ts',
-        frame,
-        configKey: '/repo',
-        rules: { 'plug/a': { options: [{ pattern: symKeyedRegex }] } },
-        settings: {},
-        collectFixes: false,
-        suggestionsMode: 'off',
-      },
-      symKeyedTask,
-    ]);
+    await pool.lintBatch(
+      ipcTasks([
+        {
+          filePath: 'sym-key-obj.ts',
+          frame,
+          configKey: '/repo',
+          rules: { 'plug/a': { options: [symKeyedOptionObj] } },
+          settings: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'sym-val.ts',
+          frame,
+          configKey: '/repo',
+          rules: { 'plug/a': { options: [symValuedOptionObj] } },
+          settings: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'sym-key-arr.ts',
+          frame,
+          configKey: '/repo',
+          rules: { 'plug/a': { options: symKeyedArray } },
+          settings: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'sym-key-re.ts',
+          frame,
+          configKey: '/repo',
+          rules: { 'plug/a': { options: [{ pattern: symKeyedRegex }] } },
+          settings: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        symKeyedTask,
+      ]),
+    );
 
     const fallbackMsgs = worker.posted.slice(1) as any[];
     expect(fallbackMsgs).toHaveLength(5);
@@ -1329,14 +1374,16 @@ export default [{ plugins: { intern } }];
         },
       };
 
-      const batch1 = await pool.lintBatch([
-        baseTask('f1.ts'),
-        baseTask('f2.ts'),
-        poisonFnTask,
-        overrideTask,
-        poisonProxyTask,
-        baseTask('f3.ts'),
-      ]);
+      const batch1 = await pool.lintBatch(
+        ipcTasks([
+          baseTask('f1.ts'),
+          baseTask('f2.ts'),
+          poisonFnTask,
+          overrideTask,
+          poisonProxyTask,
+          baseTask('f3.ts'),
+        ]),
+      );
 
       expect(batch1[0].diagnostics[0]?.message).toBe(
         'alpha|base|prod|glob:yes|writable:yes',
@@ -1368,11 +1415,13 @@ export default [{ plugins: { intern } }];
         ...baseTask('symbol-val-settings.ts'),
         settings: { a: Symbol('bad') },
       };
-      const symBatch = await pool.lintBatch([
-        emptySettingsTask,
-        symbolKeySettingsTask,
-        symbolValSettingsTask,
-      ]);
+      const symBatch = await pool.lintBatch(
+        ipcTasks([
+          emptySettingsTask,
+          symbolKeySettingsTask,
+          symbolValSettingsTask,
+        ]),
+      );
       expect(symBatch[0].parseError).toBeUndefined();
       expect(symBatch[0].diagnostics[0]?.message).toBe(
         'alpha|base|none|glob:yes|writable:yes',
@@ -1382,18 +1431,19 @@ export default [{ plugins: { intern } }];
       expect(symBatch[2].parseError).toMatch(/postMessage_failed/);
 
       // 2. Trigger a real worker crash -> automatic respawn -> previously interned context re-registers cleanly!
-      const crashBatch = await pool.lintBatch([
-        {
-          ...baseTask('crash.ts'),
-          rules: { 'intern/probe': { options: [{ crash: true }] } },
-        },
-      ]);
+      const crashBatch = await pool.lintBatch(
+        ipcTasks([
+          {
+            ...baseTask('crash.ts'),
+            rules: { 'intern/probe': { options: [{ crash: true }] } },
+          },
+        ]),
+      );
       expect(crashBatch[0].parseError).toMatch(/worker_crashed/);
 
-      const afterCrash = await pool.lintBatch([
-        baseTask('recovered-1.ts'),
-        baseTask('recovered-2.ts'),
-      ]);
+      const afterCrash = await pool.lintBatch(
+        ipcTasks([baseTask('recovered-1.ts'), baseTask('recovered-2.ts')]),
+      );
       expect(afterCrash[0].parseError).toBeUndefined();
       expect(afterCrash[0].diagnostics[0]?.message).toBe(
         'alpha|base|prod|glob:yes|writable:yes',
@@ -1536,20 +1586,22 @@ export default [{ plugins: { rev } }];
       await singlePool.init();
 
       // P1 #1: sorting context.options[0].allow in create() with user array AND with sibling override
-      const sortRes = await singlePool.lintBatch([
-        mkTask('sort-user-1.ts', {
-          'rev/sortAllow': { options: [{ allow: ['z', 'a'] }] },
-        }),
-        mkTask('sort-user-2.ts', {
-          'rev/sortAllow': { options: [{ allow: ['z', 'a'] }] },
-        }),
-        mkTask('sort-sibling-1.ts', {
-          'rev/sortAllow': { options: [{ strict: true }] },
-        }),
-        mkTask('sort-sibling-2.ts', {
-          'rev/sortAllow': { options: [{ strict: true }] },
-        }),
-      ]);
+      const sortRes = await singlePool.lintBatch(
+        ipcTasks([
+          mkTask('sort-user-1.ts', {
+            'rev/sortAllow': { options: [{ allow: ['z', 'a'] }] },
+          }),
+          mkTask('sort-user-2.ts', {
+            'rev/sortAllow': { options: [{ allow: ['z', 'a'] }] },
+          }),
+          mkTask('sort-sibling-1.ts', {
+            'rev/sortAllow': { options: [{ strict: true }] },
+          }),
+          mkTask('sort-sibling-2.ts', {
+            'rev/sortAllow': { options: [{ strict: true }] },
+          }),
+        ]),
+      );
       for (const r of sortRes) {
         expect(r.parseError).toBeUndefined();
         expect(r.ruleErrors).toBeUndefined();
@@ -1558,14 +1610,16 @@ export default [{ plugins: { rev } }];
 
       // P1 #2: 4 files with throwing rule.meta.schema getter must NOT kill the worker
       // or exhaust retryCap=3; the 5th healthy file must succeed instead of pool_degraded.
-      const metaRes = await singlePool.lintBatch([
-        mkTask('bad-1.ts', { 'rev/badSchema': { options: [] } }),
-        mkTask('bad-2.ts', { 'rev/badSchema': { options: [] } }),
-        mkTask('bad-3.ts', { 'rev/badSchema': { options: [] } }),
-        mkTask('bad-4.ts', { 'rev/badSchema': { options: [] } }),
-        mkTask('good-5.ts', { 'rev/healthy': { options: [] } }),
-        mkTask('bad-6.ts', { 'rev/badSchema': { options: [] } }),
-      ]);
+      const metaRes = await singlePool.lintBatch(
+        ipcTasks([
+          mkTask('bad-1.ts', { 'rev/badSchema': { options: [] } }),
+          mkTask('bad-2.ts', { 'rev/badSchema': { options: [] } }),
+          mkTask('bad-3.ts', { 'rev/badSchema': { options: [] } }),
+          mkTask('bad-4.ts', { 'rev/badSchema': { options: [] } }),
+          mkTask('good-5.ts', { 'rev/healthy': { options: [] } }),
+          mkTask('bad-6.ts', { 'rev/badSchema': { options: [] } }),
+        ]),
+      );
       for (const idx of [0, 1, 2, 3, 5]) {
         expect(metaRes[idx].parseError).toContain('broken schema getter');
         expect(metaRes[idx].parseError).not.toBe('pool_degraded');
@@ -1577,23 +1631,25 @@ export default [{ plugins: { rev } }];
 
       // P2 #2 row 1: shared object reference `{ a: shared, b: shared }` vs `{ a: { x: 1 }, b: { x: 1 } }`
       const shared = { x: 1 };
-      const refRes = await singlePool.lintBatch([
-        mkTask(
-          'ref-same.ts',
-          { 'rev/compareRef': { options: [] } },
-          { a: shared, b: shared },
-        ),
-        mkTask(
-          'ref-distinct.ts',
-          { 'rev/compareRef': { options: [] } },
-          { a: { x: 1 }, b: { x: 1 } },
-        ),
-        mkTask(
-          'ref-same-after-intern.ts',
-          { 'rev/compareRef': { options: [] } },
-          { a: shared, b: shared },
-        ),
-      ]);
+      const refRes = await singlePool.lintBatch(
+        ipcTasks([
+          mkTask(
+            'ref-same.ts',
+            { 'rev/compareRef': { options: [] } },
+            { a: shared, b: shared },
+          ),
+          mkTask(
+            'ref-distinct.ts',
+            { 'rev/compareRef': { options: [] } },
+            { a: { x: 1 }, b: { x: 1 } },
+          ),
+          mkTask(
+            'ref-same-after-intern.ts',
+            { 'rev/compareRef': { options: [] } },
+            { a: shared, b: shared },
+          ),
+        ]),
+      );
       expect(refRes.map((r) => r.diagnostics[0]?.message)).toEqual([
         'true',
         'false',
@@ -1607,18 +1663,20 @@ export default [{ plugins: { rev } }];
           return ++getterReads;
         },
       };
-      const getterRes = await singlePool.lintBatch([
-        mkTask(
-          'getter-1.ts',
-          { 'rev/readCount': { options: [] } },
-          getterSettings,
-        ),
-        mkTask(
-          'literal-1.ts',
-          { 'rev/readCount': { options: [] } },
-          { count: 1 },
-        ),
-      ]);
+      const getterRes = await singlePool.lintBatch(
+        ipcTasks([
+          mkTask(
+            'getter-1.ts',
+            { 'rev/readCount': { options: [] } },
+            getterSettings,
+          ),
+          mkTask(
+            'literal-1.ts',
+            { 'rev/readCount': { options: [] } },
+            { count: 1 },
+          ),
+        ]),
+      );
       expect(getterReads).toBe(1);
       expect(getterRes.map((r) => r.diagnostics[0]?.message)).toEqual([
         '1',
@@ -1627,22 +1685,26 @@ export default [{ plugins: { rev } }];
 
       // P3 #2: cycle > WORKER_MAX_CONTEXTS distinct rule contexts and re-verify evicted context #0
       for (let i = 0; i < WORKER_MAX_CONTEXTS + 8; i++) {
-        const [evictRes] = await singlePool.lintBatch([
-          mkTask(
-            `cap-${i}.ts`,
-            { 'rev/readMode': { options: [i] } },
-            { mode: `m-${i}` },
-          ),
-        ]);
+        const [evictRes] = await singlePool.lintBatch(
+          ipcTasks([
+            mkTask(
+              `cap-${i}.ts`,
+              { 'rev/readMode': { options: [i] } },
+              { mode: `m-${i}` },
+            ),
+          ]),
+        );
         expect(evictRes.diagnostics[0]?.message).toBe(`m-${i}`);
       }
-      const [rehydrated] = await singlePool.lintBatch([
-        mkTask(
-          'cap-rehydrate.ts',
-          { 'rev/readMode': { options: [0] } },
-          { mode: 'm-0' },
-        ),
-      ]);
+      const [rehydrated] = await singlePool.lintBatch(
+        ipcTasks([
+          mkTask(
+            'cap-rehydrate.ts',
+            { 'rev/readMode': { options: [0] } },
+            { mode: 'm-0' },
+          ),
+        ]),
+      );
       expect(rehydrated.diagnostics[0]?.message).toBe('m-0');
 
       await singlePool.shutdown();
@@ -1670,16 +1732,18 @@ export default [{ plugins: { rev } }];
 
       const callerSettings = { mode: 'original', spinMs: 15 };
       const callerRuleOpt = { allow: ['original', 'a'] };
-      const [initial] = await dualPool.lintBatch([
-        mkTask(
-          'orig-1.ts',
-          {
-            'rev/readMode': { options: [] },
-            'rev/sortAllow': { options: [callerRuleOpt] },
-          },
-          callerSettings,
-        ),
-      ]);
+      const [initial] = await dualPool.lintBatch(
+        ipcTasks([
+          mkTask(
+            'orig-1.ts',
+            {
+              'rev/readMode': { options: [] },
+              'rev/sortAllow': { options: [callerRuleOpt] },
+            },
+            callerSettings,
+          ),
+        ]),
+      );
       expect(initial.diagnostics.map((d) => d.message)).toEqual([
         'original',
         'a,original|true',
@@ -1689,24 +1753,26 @@ export default [{ plugins: { rev } }];
       callerSettings.mode = 'edited';
       callerRuleOpt.allow[0] = 'edited';
 
-      const freshBothWorkers = await dualPool.lintBatch([
-        mkTask(
-          'orig-2.ts',
-          {
-            'rev/readMode': { options: [] },
-            'rev/sortAllow': { options: [{ allow: ['original', 'a'] }] },
-          },
-          { mode: 'original', spinMs: 15 },
-        ),
-        mkTask(
-          'orig-3.ts',
-          {
-            'rev/readMode': { options: [] },
-            'rev/sortAllow': { options: [{ allow: ['original', 'a'] }] },
-          },
-          { mode: 'original', spinMs: 15 },
-        ),
-      ]);
+      const freshBothWorkers = await dualPool.lintBatch(
+        ipcTasks([
+          mkTask(
+            'orig-2.ts',
+            {
+              'rev/readMode': { options: [] },
+              'rev/sortAllow': { options: [{ allow: ['original', 'a'] }] },
+            },
+            { mode: 'original', spinMs: 15 },
+          ),
+          mkTask(
+            'orig-3.ts',
+            {
+              'rev/readMode': { options: [] },
+              'rev/sortAllow': { options: [{ allow: ['original', 'a'] }] },
+            },
+            { mode: 'original', spinMs: 15 },
+          ),
+        ]),
+      );
       expect(
         freshBothWorkers.map((r) => r.diagnostics.map((d) => d.message)),
       ).toEqual([
@@ -1880,98 +1946,102 @@ export default [{ plugins: { r2 } }];
       await pool.init();
 
       // 1. P1: Rule sets `context.languageOptions.globals.FileGlobal = 'off'` on first file only.
-      const globalWriteRes = await pool.lintBatch([
-        {
-          filePath: 'first.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          languageOptions: {
-            ecmaVersion: 2024,
-            sourceType: 'module',
-            globals: { FileGlobal: 'readonly' },
+      const globalWriteRes = await pool.lintBatch(
+        ipcTasks([
+          {
+            filePath: 'first.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            languageOptions: {
+              ecmaVersion: 2024,
+              sourceType: 'module',
+              globals: { FileGlobal: 'readonly' },
+            },
+            rules: { 'r2/mutateFileGlobal': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
           },
-          rules: { 'r2/mutateFileGlobal': { options: [] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        {
-          filePath: 'second.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          languageOptions: {
-            ecmaVersion: 2024,
-            sourceType: 'module',
-            globals: { FileGlobal: 'readonly' },
+          {
+            filePath: 'second.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            languageOptions: {
+              ecmaVersion: 2024,
+              sourceType: 'module',
+              globals: { FileGlobal: 'readonly' },
+            },
+            rules: { 'r2/mutateFileGlobal': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
           },
-          rules: { 'r2/mutateFileGlobal': { options: [] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-      ]);
+        ]),
+      );
       expect(globalWriteRes.map((r) => r.diagnostics[0]?.message)).toEqual([
         'off|false',
         'readonly|true',
       ]);
 
       // 2. P2 #1: (a) non-enumerable default property, (b) Matcher prototype method, (c) shared default reference.
-      const defaultsRes = await pool.lintBatch([
-        {
-          filePath: 'non-enum-1.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r2/nonEnumMode': { options: [{ mode: 'explicit' }] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        {
-          filePath: 'non-enum-2.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r2/nonEnumMode': { options: [{ mode: 'explicit' }] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        {
-          filePath: 'matcher-1.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r2/matcherDefault': { options: [{ sibling: true }] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        {
-          filePath: 'matcher-2.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r2/matcherDefault': { options: [{ sibling: true }] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        {
-          filePath: 'shared-ref-1.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r2/sharedDefaultRefs': { options: [{ sibling: true }] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        {
-          filePath: 'shared-ref-2.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r2/sharedDefaultRefs': { options: [{ sibling: true }] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-      ]);
+      const defaultsRes = await pool.lintBatch(
+        ipcTasks([
+          {
+            filePath: 'non-enum-1.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r2/nonEnumMode': { options: [{ mode: 'explicit' }] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          {
+            filePath: 'non-enum-2.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r2/nonEnumMode': { options: [{ mode: 'explicit' }] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          {
+            filePath: 'matcher-1.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r2/matcherDefault': { options: [{ sibling: true }] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          {
+            filePath: 'matcher-2.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r2/matcherDefault': { options: [{ sibling: true }] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          {
+            filePath: 'shared-ref-1.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r2/sharedDefaultRefs': { options: [{ sibling: true }] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          {
+            filePath: 'shared-ref-2.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r2/sharedDefaultRefs': { options: [{ sibling: true }] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        ]),
+      );
       for (const r of defaultsRes) {
         expect(r.parseError).toBeUndefined();
         expect(r.ruleErrors).toBeUndefined();
@@ -2007,19 +2077,21 @@ export default [{ plugins: { r2 } }];
         configurable: true,
       });
 
-      const throwBatchRes = await pool.lintBatch([
-        {
-          filePath: 'healthy-before-throw.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: sharedBatchRules,
-          settings: { count: 7 },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        throwingGetterTask,
-      ]);
+      const throwBatchRes = await pool.lintBatch(
+        ipcTasks([
+          {
+            filePath: 'healthy-before-throw.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: sharedBatchRules,
+            settings: { count: 7 },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          throwingGetterTask,
+        ]),
+      );
       expect(throwBatchRes[0].parseError).toBeUndefined();
       expect(throwBatchRes[0].diagnostics[0]?.message).toBe('7');
       expect(throwBatchRes[1].parseError).toMatch(
@@ -2044,19 +2116,21 @@ export default [{ plugins: { r2 } }];
         configurable: true,
       });
 
-      const countBatchRes = await pool.lintBatch([
-        {
-          filePath: 'healthy-before-count.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: sharedBatchRules,
-          settings: { count: 1 },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        countingGetterTask,
-      ]);
+      const countBatchRes = await pool.lintBatch(
+        ipcTasks([
+          {
+            filePath: 'healthy-before-count.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: sharedBatchRules,
+            settings: { count: 1 },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          countingGetterTask,
+        ]),
+      );
       expect(taskSettingsReads).toBe(1);
       expect(countBatchRes.map((r) => r.diagnostics[0]?.message)).toEqual([
         '1',
@@ -2073,41 +2147,45 @@ export default [{ plugins: { r2 } }];
         enumerable: true,
         configurable: true,
       });
-      const [regExpRes] = await pool.lintBatch([
-        {
-          filePath: 'regexp-own-global.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r2/noop': { options: [shadowedGlobalRegExp] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-      ]);
+      const [regExpRes] = await pool.lintBatch(
+        ipcTasks([
+          {
+            filePath: 'regexp-own-global.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r2/noop': { options: [shadowedGlobalRegExp] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        ]),
+      );
       expect(regExpRes.parseError).toBeUndefined();
       expect(regExpGlobalReads).toBe(0);
 
       // 4. P3: Accessor-backed `meta.defaultOptions` advancing module state across files.
-      const computedRes = await pool.lintBatch([
-        {
-          filePath: 'computed-1.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r2/computedDefault': { options: [] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        {
-          filePath: 'computed-2.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r2/computedDefault': { options: [] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-      ]);
+      const computedRes = await pool.lintBatch(
+        ipcTasks([
+          {
+            filePath: 'computed-1.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r2/computedDefault': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          {
+            filePath: 'computed-2.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r2/computedDefault': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        ]),
+      );
       expect(computedRes.map((r) => r.diagnostics[0]?.message)).toEqual([
         '0',
         '1',
@@ -2115,10 +2193,18 @@ export default [{ plugins: { r2 } }];
 
       await pool.shutdown();
 
-      // 5. Architecture: `createPluginLintHost().lint()` (which passes `onTaskDispatched`)
-      //    inspects the shared rule option ONCE across a 32-file batch and performs
-      //    ZERO descriptor reads across the 32 × 1,100 per-file `globals` maps.
-      const host = await createPluginLintHost(
+      // 5. Ownership contract on 32-file × 1,100-globals batch:
+      //    - Go/IPC `createPluginLintHostWithRpc().lintIpc()` inspects the shared
+      //      rule option ONCE for the entire 32-file batch (`optionDescriptorReads === 1`)
+      //      and performs ZERO descriptor reads across the 32 × 1,100 `globals` maps.
+      //    - Public `createPluginLintHost().lint()` preserves whole-task native
+      //      structured cloning (`optionDescriptorReads === 0`, `globalsDescriptorReads === 0`).
+      const ipcHost = await createPluginLintHostWithRpc(
+        [{ configPath, configDirectory: tmpDir }],
+        undefined,
+        true,
+      );
+      const publicHost = await createPluginLintHost(
         [{ configPath, configDirectory: tmpDir }],
         undefined,
         true,
@@ -2145,28 +2231,38 @@ export default [{ plugins: { r2 } }];
           };
         });
 
-        let optionDescriptorReads = 0;
-        let globalsDescriptorReads = 0;
-        const origGetOwnPropDesc = Object.getOwnPropertyDescriptor;
-        Object.getOwnPropertyDescriptor = ((
-          target: unknown,
-          prop: PropertyKey,
+        const measureDescriptorReads = async (
+          fn: () => ReturnType<typeof publicHost.lint>,
         ) => {
-          if (target === trackedOptionObj) {
-            optionDescriptorReads++;
-          } else if (
-            typeof target === 'object' &&
-            target !== null &&
-            trackedGlobalsObjects.has(target)
-          ) {
-            globalsDescriptorReads++;
-          }
-          return origGetOwnPropDesc(target, prop);
-        }) as typeof Object.getOwnPropertyDescriptor;
+          let optionDescriptorReads = 0;
+          let globalsDescriptorReads = 0;
+          const origGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+          Object.getOwnPropertyDescriptor = ((
+            target: unknown,
+            prop: PropertyKey,
+          ) => {
+            if (target === trackedOptionObj) {
+              optionDescriptorReads++;
+            } else if (
+              typeof target === 'object' &&
+              target !== null &&
+              trackedGlobalsObjects.has(target)
+            ) {
+              globalsDescriptorReads++;
+            }
+            return origGetOwnPropDesc(target, prop);
+          }) as typeof Object.getOwnPropertyDescriptor;
 
-        let hostResult;
-        try {
-          hostResult = await host.lint(
+          try {
+            const result = await fn();
+            return { result, optionDescriptorReads, globalsDescriptorReads };
+          } finally {
+            Object.getOwnPropertyDescriptor = origGetOwnPropDesc;
+          }
+        };
+
+        const ipcRun = await measureDescriptorReads(() =>
+          ipcHost.lintIpc(
             {
               cwd: tmpDir,
               collectFixes: false,
@@ -2175,19 +2271,32 @@ export default [{ plugins: { r2 } }];
             },
             undefined,
             [frame],
-          );
-        } finally {
-          Object.getOwnPropertyDescriptor = origGetOwnPropDesc;
-        }
+          ),
+        );
+        expect(ipcRun.result.results).toHaveLength(32);
+        expect(ipcRun.result.results.every((r) => !r.parseError)).toBe(true);
+        expect(ipcRun.optionDescriptorReads).toBe(1);
+        expect(ipcRun.globalsDescriptorReads).toBe(0);
 
-        expect(hostResult.results).toHaveLength(32);
-        expect(hostResult.results.every((r) => !r.parseError)).toBe(true);
-        // Each dispatched task revalidates `task.rules` at dispatch time while
-        // performing ZERO descriptor reads across the 32 × 1,100 `globals` maps.
-        expect(optionDescriptorReads).toBe(32);
-        expect(globalsDescriptorReads).toBe(0);
+        const publicRun = await measureDescriptorReads(() =>
+          publicHost.lint(
+            {
+              cwd: tmpDir,
+              collectFixes: false,
+              rules: { 'r2/noop': { options: [trackedOptionObj] } },
+              files,
+            },
+            undefined,
+            [frame],
+          ),
+        );
+        expect(publicRun.result.results).toHaveLength(32);
+        expect(publicRun.result.results.every((r) => !r.parseError)).toBe(true);
+        expect(publicRun.optionDescriptorReads).toBe(0);
+        expect(publicRun.globalsDescriptorReads).toBe(0);
       } finally {
-        await host.shutdown();
+        await ipcHost.shutdown();
+        await publicHost.shutdown();
       }
     } finally {
       await cleanupTempDir(tmpDir);
@@ -2357,51 +2466,55 @@ export default [{ plugins: { r3 } }];
 
       // 2. P2 #2: Nested getter `defaultOptions[0].mode` AND plugin-mutated writable
       //    `defaultOptions[0].mode` both advance `'first'` -> `'second'` across files.
-      const nestedGetterRes = await pool.lintBatch([
-        {
-          filePath: 'ng-1.js',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r3/nestedGetterDefaults': { options: [] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        {
-          filePath: 'ng-2.js',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r3/nestedGetterDefaults': { options: [] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-      ]);
+      const nestedGetterRes = await pool.lintBatch(
+        ipcTasks([
+          {
+            filePath: 'ng-1.js',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r3/nestedGetterDefaults': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          {
+            filePath: 'ng-2.js',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r3/nestedGetterDefaults': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        ]),
+      );
       expect(nestedGetterRes.map((r) => r.diagnostics[0]?.message)).toEqual([
         'first',
         'second',
       ]);
 
-      const writableMutatedRes = await pool.lintBatch([
-        {
-          filePath: 'wm-1.js',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r3/writableMutatedDefaults': { options: [] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-        {
-          filePath: 'wm-2.js',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r3/writableMutatedDefaults': { options: [] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-      ]);
+      const writableMutatedRes = await pool.lintBatch(
+        ipcTasks([
+          {
+            filePath: 'wm-1.js',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r3/writableMutatedDefaults': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          {
+            filePath: 'wm-2.js',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r3/writableMutatedDefaults': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        ]),
+      );
       expect(writableMutatedRes.map((r) => r.diagnostics[0]?.message)).toEqual([
         'first',
         'second',
@@ -2409,10 +2522,10 @@ export default [{ plugins: { r3 } }];
 
       await pool.shutdown();
 
-      // 3. P3: Warm cache hits and already-aborted requests visit ZERO objects in
+      // 3. P3: Warm IPC cache hits and already-aborted requests visit ZERO objects in
       //    `clonePlainTree`, and 130 distinct already-aborted requests do NOT evict
       //    a previously warm configuration.
-      const host = await createPluginLintHost(
+      const host = await createPluginLintHostWithRpc(
         [{ configPath, configDirectory: tmpDir }],
         undefined,
         true,
@@ -2453,7 +2566,7 @@ export default [{ plugins: { r3 } }];
         const coldRun = await countObjectKeysOnTracked(
           coldPayload.tracked,
           () =>
-            host.lint(
+            host.lintIpc(
               {
                 cwd: tmpDir,
                 collectFixes: false,
@@ -2478,7 +2591,7 @@ export default [{ plugins: { r3 } }];
         const warmRun = await countObjectKeysOnTracked(
           warmPayload.tracked,
           () =>
-            host.lint(
+            host.lintIpc(
               {
                 cwd: tmpDir,
                 collectFixes: false,
@@ -2507,7 +2620,7 @@ export default [{ plugins: { r3 } }];
           const abortedRun = await countObjectKeysOnTracked(
             abortedPayload.tracked,
             () =>
-              host.lint(
+              host.lintIpc(
                 {
                   cwd: tmpDir,
                   collectFixes: false,
@@ -2533,7 +2646,7 @@ export default [{ plugins: { r3 } }];
         const postAbortWarmRun = await countObjectKeysOnTracked(
           postAbortWarmPayload.tracked,
           () =>
-            host.lint(
+            host.lintIpc(
               {
                 cwd: tmpDir,
                 collectFixes: false,
@@ -2590,24 +2703,26 @@ export default [{ plugins: { r3 } }];
       };
       fakeInternals.attachOngoingHandlers(fakeSlots[0]);
 
-      await fakePool.lintBatch([
-        {
-          filePath: 'warm-init.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r3/noop': { options: [{ warmKey: 1 }] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-      ]);
+      await fakePool.lintBatch(
+        ipcTasks([
+          {
+            filePath: 'warm-init.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r3/noop': { options: [{ warmKey: 1 }] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        ]),
+      );
       expect(fakeWorker.posted).toHaveLength(1);
       expect((fakeWorker.posted[0] as any).registerContext).toBeDefined();
       const warmContextId = (fakeWorker.posted[0] as any).contextId;
 
       for (let a = 0; a < HOST_MAX_CONTEXTS + 2; a++) {
         const res = await fakePool.lintBatch(
-          [
+          ipcTasks([
             {
               filePath: `cancel-${a}.ts`,
               cwd: tmpDir,
@@ -2617,7 +2732,7 @@ export default [{ plugins: { r3 } }];
               collectFixes: false,
               suggestionsMode: 'off',
             },
-          ],
+          ]),
           (id) => {
             fakePool.cancelTask(id);
           },
@@ -2627,17 +2742,19 @@ export default [{ plugins: { r3 } }];
       // Zero worker tasks were sent during all 130 cancelled requests.
       expect(fakeWorker.posted).toHaveLength(1);
 
-      await fakePool.lintBatch([
-        {
-          filePath: 'warm-again.ts',
-          cwd: tmpDir,
-          frame,
-          configKey: tmpDir,
-          rules: { 'r3/noop': { options: [{ warmKey: 1 }] } },
-          collectFixes: false,
-          suggestionsMode: 'off',
-        },
-      ]);
+      await fakePool.lintBatch(
+        ipcTasks([
+          {
+            filePath: 'warm-again.ts',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: { 'r3/noop': { options: [{ warmKey: 1 }] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        ]),
+      );
       expect(fakeWorker.posted).toHaveLength(2);
       expect((fakeWorker.posted[1] as any).contextId).toBe(warmContextId);
       expect((fakeWorker.posted[1] as any).registerContext).toBeUndefined();
@@ -2726,7 +2843,7 @@ export default [{ plugins: { r4 } }];
       fs.writeFileSync(path.join(tmpDirB, 'rslint.config.mjs'), configSource);
 
       const frame = makeEmptyProgramFrame();
-      const host = await createPluginLintHost(
+      const host = await createPluginLintHostWithRpc(
         [
           {
             configPath: path.join(tmpDirA, 'rslint.config.mjs'),
@@ -2741,9 +2858,9 @@ export default [{ plugins: { r4 } }];
         true,
       );
       try {
-        // 1. P2 #1: Submit files in config A and config B sharing caller's live option.
-        //    After A is dispatched to the 1 real worker (while B is still queued),
-        //    mutate caller's option from 'report' to 'skip'.
+        // 1. P2 #1: Submit files in config A and config B sharing caller's live option
+        //    through public `lint()`. After A is dispatched to the 1 real worker
+        //    (while B is still queued), mutate caller's option from 'report' to 'skip'.
         const liveCallerOption = { mode: 'report' };
         const initialPromise = host.lint(
           {
@@ -2797,8 +2914,9 @@ export default [{ plugins: { r4 } }];
         expect(freshBRes.results[0]?.diagnostics).toHaveLength(1);
 
         // 2. P2 #2: Frozen `meta` + frozen `defaultOptions` `{ preset, enabled: false }`
-        //    with user override `[{ enabled: true }]` preserves `preset` WeakMap identity.
-        const presetRes = await host.lint(
+        //    with user override `[{ enabled: true }]` preserves `preset` WeakMap identity
+        //    across interned `lintIpc` runs (`PreparedRuleSlot`).
+        const presetRes = await host.lintIpc(
           {
             cwd: tmpDirA,
             collectFixes: false,
@@ -2825,8 +2943,9 @@ export default [{ plugins: { r4 } }];
           ),
         ).toEqual(['preset-ok|true', 'preset-ok|true']);
 
-        // 3. P3: Frozen `meta` inheriting `defaultOptions` added to its prototype after File 1.
-        const protoRes = await host.lint(
+        // 3. P3: Frozen `meta` inheriting `defaultOptions` added to its prototype after File 1
+        //    under interned `lintIpc` (`PreparedRuleSlot`).
+        const protoRes = await host.lintIpc(
           {
             cwd: tmpDirA,
             collectFixes: false,
@@ -2858,6 +2977,264 @@ export default [{ plugins: { r4 } }];
     } finally {
       await cleanupTempDir(tmpDirA);
       await cleanupTempDir(tmpDirB);
+    }
+  });
+
+  test('round-5 review regressions: shared settings/rule-option reference & serialization-order settings getter on public createPluginLintHost, plus 192-file 65-rule preset enumeration contract on public lint vs lintIpc', async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-worker-review5-'),
+    );
+    const pluginPath = path.join(tmpDir, 'plugin.mjs');
+    const configPath = path.join(tmpDir, 'rslint.config.mjs');
+    try {
+      const noopRuleEntries = Array.from(
+        { length: 65 },
+        (_, idx) => `    noop_${idx}: { create() { return {}; } },`,
+      ).join('\n');
+      fs.writeFileSync(
+        pluginPath,
+        `export default {
+  meta: { name: 'check', version: '1.0.0' },
+  rules: {
+    prepare: {
+      create(ctx) {
+        if (ctx.settings?.control && typeof ctx.settings.control === 'object') {
+          ctx.settings.control.mode = 'report';
+        }
+        return {};
+      },
+    },
+    gate: {
+      create(ctx) {
+        const mode = ctx.options[0]?.mode;
+        return {
+          Program(node) {
+            if (mode === 'report') {
+              ctx.report({ node, message: 'gated-report' });
+            }
+          },
+        };
+      },
+    },
+${noopRuleEntries}
+  },
+};
+`,
+      );
+      fs.writeFileSync(
+        configPath,
+        `import check from './plugin.mjs';
+export default [{ plugins: { check } }];
+`,
+      );
+
+      const frame = makeEmptyProgramFrame();
+      const publicHost = await createPluginLintHost(
+        [{ configPath, configDirectory: tmpDir }],
+        undefined,
+        true,
+      );
+      try {
+        const runSingleFile = async (
+          rules: Record<string, { options?: unknown[] }>,
+          settings: Record<string, unknown>,
+        ) => {
+          const {
+            results: [res],
+          } = await publicHost.lint(
+            {
+              cwd: tmpDir,
+              collectFixes: false,
+              rules,
+              files: [
+                {
+                  path: path.join(tmpDir, 'file.js'),
+                  configKey: tmpDir,
+                  frameAttachment: 0,
+                  settings,
+                },
+              ],
+            },
+            undefined,
+            [frame],
+          );
+          expect(res.parseError).toBeUndefined();
+          expect(res.ruleErrors).toBeUndefined();
+          return res.diagnostics.map(
+            (d) => (d as { message?: string }).message,
+          );
+        };
+
+        // 1a. P2 #1: Same ordinary object passed to `settings.control` and rule option
+        //     through public `createPluginLintHost` preserves whole-task structured-clone
+        //     shared reference (`1` diagnostic when shared, `0` when independent, caller untouched).
+        for (const isShared of [true, false, true]) {
+          const option = { mode: 'skip' };
+          const settings = { control: isShared ? option : { mode: 'skip' } };
+          const messages = await runSingleFile(
+            {
+              'check/prepare': {},
+              'check/gate': { options: [option] },
+            },
+            settings,
+          );
+          expect(messages).toEqual(isShared ? ['gated-report'] : []);
+          expect(option.mode).toBe('skip');
+        }
+
+        // 1b. P2 #1: Enumerable `settings` getter mutating a rule option during
+        //     native `postMessage` serialization runs once before `rules` is cloned.
+        const getterMutatedOption = { mode: 'skip' };
+        let getterReads = 0;
+        const getterSettings: Record<string, unknown> = {
+          get current() {
+            getterReads++;
+            getterMutatedOption.mode = 'report';
+            return 'active';
+          },
+        };
+        const getterMessages = await runSingleFile(
+          {
+            'check/gate': { options: [getterMutatedOption] },
+          },
+          getterSettings,
+        );
+        expect(getterReads).toBe(1);
+        expect(getterMessages).toEqual(['gated-report']);
+
+        // 2a. P2 #2: 192-file × 65-rule preset batch through public `createPluginLintHost`:
+        //     ZERO JavaScript enumerations of the preset's 65 option arrays.
+        const presetRules: Record<string, { options: unknown[] }> = {};
+        const presetOptionArrays = new Set<object>();
+        for (let r = 0; r < 65; r++) {
+          const optArr = [{ indent: 2, allow: ['a', 'b'], ruleIdx: r }];
+          presetOptionArrays.add(optArr);
+          presetRules[`check/noop_${r}`] = { options: optArr };
+        }
+        const batch192Files = Array.from({ length: 192 }, (_, idx) => ({
+          path: path.join(tmpDir, `f-${idx}.js`),
+          configKey: tmpDir,
+          frameAttachment: 0,
+        }));
+
+        const countOptionArrayEnumerations = async <T>(
+          targets: Set<object>,
+          fn: () => Promise<T>,
+        ) => {
+          let optionArrayEnumerations = 0;
+          const origGetOwnPropertyNames = Object.getOwnPropertyNames;
+          Object.getOwnPropertyNames = ((obj: unknown) => {
+            if (typeof obj === 'object' && obj !== null && targets.has(obj)) {
+              optionArrayEnumerations++;
+            }
+            return origGetOwnPropertyNames(obj);
+          }) as typeof Object.getOwnPropertyNames;
+          try {
+            const result = await fn();
+            return { result, optionArrayEnumerations };
+          } finally {
+            Object.getOwnPropertyNames = origGetOwnPropertyNames;
+          }
+        };
+
+        const public192 = await countOptionArrayEnumerations(
+          presetOptionArrays,
+          () =>
+            publicHost.lint(
+              {
+                cwd: tmpDir,
+                collectFixes: false,
+                rules: presetRules,
+                files: batch192Files,
+              },
+              undefined,
+              [frame],
+            ),
+        );
+        expect(public192.result.results).toHaveLength(192);
+        expect(public192.result.results.every((r) => !r.parseError)).toBe(true);
+        expect(public192.optionArrayEnumerations).toBe(0);
+
+        // 2b. P2 #2: Same 192-file × 65-rule preset batch through Go/IPC `lintIpc`:
+        //     computes the batch rule key ONCE (`65` option arrays visited once per
+        //     192-file batch, NOT `192 × 65 = 12,480` times!) and clones 0 objects on warm batches.
+        const ipcHost = await createPluginLintHostWithRpc(
+          [{ configPath, configDirectory: tmpDir }],
+          undefined,
+          true,
+        );
+        try {
+          const coldIpc192 = await countOptionArrayEnumerations(
+            presetOptionArrays,
+            () =>
+              ipcHost.lintIpc(
+                {
+                  cwd: tmpDir,
+                  collectFixes: false,
+                  rules: presetRules,
+                  files: batch192Files,
+                },
+                undefined,
+                [frame],
+              ),
+          );
+          expect(coldIpc192.result.results).toHaveLength(192);
+          expect(coldIpc192.result.results.every((r) => !r.parseError)).toBe(
+            true,
+          );
+          expect(coldIpc192.optionArrayEnumerations).toBe(65);
+
+          // Warm IPC batch with freshly decoded JSON-equivalent rule options:
+          // still only 1 pass over the 65 option arrays (65, NOT 12,480) and 0 clones!
+          const freshDecodedRules: Record<string, { options: unknown[] }> = {};
+          const freshOptionArrays = new Set<object>();
+          const freshOptionItems = new Set<object>();
+          for (let r = 0; r < 65; r++) {
+            const item = { indent: 2, allow: ['a', 'b'], ruleIdx: r };
+            const optArr = [item];
+            freshOptionItems.add(item);
+            freshOptionArrays.add(optArr);
+            freshDecodedRules[`check/noop_${r}`] = { options: optArr };
+          }
+
+          let warmClonedItems = 0;
+          const origKeys = Object.keys;
+          Object.keys = ((target: object) => {
+            if (freshOptionItems.has(target)) {
+              warmClonedItems++;
+            }
+            return origKeys(target);
+          }) as typeof Object.keys;
+          let warmIpc192;
+          try {
+            warmIpc192 = await countOptionArrayEnumerations(
+              freshOptionArrays,
+              () =>
+                ipcHost.lintIpc(
+                  {
+                    cwd: tmpDir,
+                    collectFixes: false,
+                    rules: freshDecodedRules,
+                    files: batch192Files,
+                  },
+                  undefined,
+                  [frame],
+                ),
+            );
+          } finally {
+            Object.keys = origKeys;
+          }
+          expect(warmIpc192.result.results).toHaveLength(192);
+          expect(warmIpc192.optionArrayEnumerations).toBe(65);
+          expect(warmClonedItems).toBe(0);
+        } finally {
+          await ipcHost.shutdown();
+        }
+      } finally {
+        await publicHost.shutdown();
+      }
+    } finally {
+      await cleanupTempDir(tmpDir);
     }
   });
 });

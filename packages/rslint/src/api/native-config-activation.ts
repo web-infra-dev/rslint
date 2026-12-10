@@ -20,6 +20,12 @@ export interface PluginLintHost extends ManagedPluginHost {
     attachments?: readonly IpcAttachment[],
     typeServices?: TypeServiceHostTransport,
   ): Promise<unknown>;
+  lintIpc?(
+    request: unknown,
+    signal?: AbortSignal,
+    attachments?: readonly IpcAttachment[],
+    typeServices?: TypeServiceHostTransport,
+  ): Promise<unknown>;
 }
 
 type CreatePluginLintHost = (

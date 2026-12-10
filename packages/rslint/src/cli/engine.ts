@@ -40,6 +40,12 @@ interface CliPluginLintHost {
     attachments?: readonly IpcAttachment[],
     typeServices?: TypeServiceHostTransport,
   ): Promise<unknown>;
+  lintIpc?(
+    req: unknown,
+    signal?: AbortSignal,
+    attachments?: readonly IpcAttachment[],
+    typeServices?: TypeServiceHostTransport,
+  ): Promise<unknown>;
   prewarm?(expectedFiles: number): void;
   shutdown(): Promise<void>;
 }
@@ -607,12 +613,19 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
               'engine: pluginLint requested without an activated plugin host',
             );
           }
-          return pluginHost.lint(
-            msg.data,
-            undefined,
-            msg.attachments,
-            queryTypeServices,
-          );
+          return pluginHost.lintIpc
+            ? pluginHost.lintIpc(
+                msg.data,
+                undefined,
+                msg.attachments,
+                queryTypeServices,
+              )
+            : pluginHost.lint(
+                msg.data,
+                undefined,
+                msg.attachments,
+                queryTypeServices,
+              );
         default:
           throw new Error(`engine: unexpected inbound kind '${msg.kind}'`);
       }
