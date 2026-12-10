@@ -991,10 +991,13 @@ func TestVisitorKeysMatchTypeScriptESLint(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not available")
 	}
-	// The go test result cache only tracks files this process touches, not
-	// reads made by the node subprocess. Read frame-schema.ts here and pipe it
-	// to node, record every node_modules entry node may resolve the packages
-	// from (before a possible skip), and open the modules node loaded.
+	// The go test result cache only tracks files and environment variables this
+	// process reads under the module root, not reads made by the node
+	// subprocess. Read frame-schema.ts here and pipe it to node, record every
+	// node_modules entry node may resolve the packages from (before a possible
+	// skip), and open the modules node loaded. Inputs reachable only outside the
+	// repository (for example global Node folders) stay untracked; rerun with
+	// -count=1 after changing those.
 	packageDirectory, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("locate visitor keys test: %v", err)
@@ -1010,12 +1013,12 @@ func TestVisitorKeysMatchTypeScriptESLint(t *testing.T) {
 		filepath.Join(repositoryRoot, "packages", "rslint"),
 		filepath.Join(repositoryRoot, "packages", "rslint-test-tools"),
 	}
-	recordNodeModuleEntries(repositoryRoot, resolutionRoots, "@typescript-eslint/visitor-keys", "typescript")
-	// node inherits the environment; record the variables that change how it
-	// resolves or runs modules.
-	for _, name := range []string{"NODE_OPTIONS", "NODE_PATH"} {
-		_ = os.Getenv(name)
-	}
+	nodePackages := []string{"@typescript-eslint/visitor-keys", "typescript"}
+	// NODE_OPTIONS changes how node runs; NODE_PATH, read here, adds lookup
+	// directories.
+	_ = os.Getenv("NODE_OPTIONS")
+	moduleDirectories := nodeModuleDirectories(packageDirectory, repositoryRoot, resolutionRoots)
+	recordNodeModuleEntries(moduleDirectories, nodePackages)
 	script := `
 const fs = require("fs");
 const roots = process.argv.slice(1);
@@ -1056,7 +1059,7 @@ process.stdout.write(JSON.stringify({
 	if err := json.Unmarshal(out, &payload); err != nil {
 		t.Fatal(err)
 	}
-	recordLoadedModules(t, repositoryRoot, payload.LoadedModules)
+	recordLoadedModules(t, repositoryRoot, moduleDirectories, nodePackages, payload.LoadedModules)
 	if payload.FallbackChildKeys == nil {
 		t.Fatal("missing FRAME_FALLBACK_CHILD_KEYS export")
 	}
@@ -1093,24 +1096,52 @@ process.stdout.write(JSON.stringify({
 	}
 }
 
-// recordNodeModuleEntries stats each node_modules entry node's resolver may
-// consult for packages, walking from every root up to repositoryRoot, plus the
-// package.json reached through it. go test records the stats as cache inputs,
-// so installing, removing, or retargeting a package link (or changing its
-// manifest) invalidates a cached result, including a cached skip.
-func recordNodeModuleEntries(repositoryRoot string, roots []string, packages ...string) {
+// nodeModuleDirectories lists the directories node searches for packages:
+// node_modules under every root and its ancestors up to repositoryRoot, then
+// each NODE_PATH entry (relative entries resolve against workingDirectory, the
+// cwd node inherits).
+func nodeModuleDirectories(workingDirectory, repositoryRoot string, roots []string) []string {
 	seen := make(map[string]bool)
-	for _, root := range roots {
-		for directory := filepath.Clean(root); !seen[directory]; directory = filepath.Dir(directory) {
+	var directories []string
+	add := func(directory string) {
+		if !seen[directory] {
 			seen[directory] = true
-			for _, name := range packages {
-				entry := filepath.Join(directory, "node_modules", filepath.FromSlash(name))
-				_, _ = os.Lstat(entry)
-				_, _ = os.Stat(filepath.Join(entry, "package.json"))
-			}
+			directories = append(directories, directory)
+		}
+	}
+	for _, root := range roots {
+		for directory := filepath.Clean(root); ; directory = filepath.Dir(directory) {
+			add(filepath.Join(directory, "node_modules"))
 			if directory == repositoryRoot || filepath.Dir(directory) == directory {
 				break
 			}
+		}
+	}
+	for _, directory := range filepath.SplitList(os.Getenv("NODE_PATH")) {
+		if directory == "" {
+			continue
+		}
+		if !filepath.IsAbs(directory) {
+			directory = filepath.Join(workingDirectory, directory)
+		}
+		add(filepath.Clean(directory))
+	}
+	return directories
+}
+
+// recordNodeModuleEntries stats each lookup directory (which may itself be a
+// link to a shared installation), each package entry in it, and the
+// package.json reached through that entry. go test records the stats as cache
+// inputs, so installing, removing, or retargeting a package or node_modules
+// link (or changing a manifest) invalidates a cached result, including a
+// cached skip.
+func recordNodeModuleEntries(directories, packages []string) {
+	for _, directory := range directories {
+		_, _ = os.Lstat(directory)
+		for _, name := range packages {
+			entry := filepath.Join(directory, filepath.FromSlash(name))
+			_, _ = os.Lstat(entry)
+			_, _ = os.Stat(filepath.Join(entry, "package.json"))
 		}
 	}
 }
@@ -1121,8 +1152,50 @@ func recordNodeModuleEntries(repositoryRoot string, roots []string, packages ...
 // go test hashes opened directories by their entries, so editing a module or
 // manifest, or retargeting any package link in the dependency chain,
 // invalidates a cached result.
-func recordLoadedModules(t *testing.T, repositoryRoot string, modules []string) {
+//
+// node reports real paths, and go test ignores inputs outside the module
+// root. Paths outside the repository are therefore mapped back through the
+// in-repository lookup directories and package entries that link to them
+// (such as node_modules symlinked to a shared installation), so go test reads
+// the same files and links through repository paths.
+func recordLoadedModules(t *testing.T, repositoryRoot string, directories, packages, modules []string) {
 	t.Helper()
+	type alias struct{ target, link string }
+	var aliases []alias
+	addAlias := func(link string) {
+		if target, err := filepath.EvalSymlinks(link); err == nil && target != link {
+			aliases = append(aliases, alias{target: target, link: link})
+		}
+	}
+	// Prefer whole lookup directories: mapping through them also reaches the
+	// dependency links inside a shared virtual store.
+	for _, directory := range directories {
+		addAlias(directory)
+	}
+	for _, directory := range directories {
+		for _, name := range packages {
+			addAlias(filepath.Join(directory, filepath.FromSlash(name)))
+		}
+	}
+	within := func(path, directory string) (string, bool) {
+		relative, err := filepath.Rel(directory, path)
+		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return "", false
+		}
+		return relative, true
+	}
+	repositoryPath := func(path string) string {
+		if _, ok := within(path, repositoryRoot); ok {
+			return path
+		}
+		for _, alias := range aliases {
+			if relative, ok := within(path, alias.target); ok {
+				return filepath.Join(alias.link, relative)
+			}
+		}
+		return path
+	}
+
 	opened := make(map[string]bool)
 	open := func(path string) error {
 		if opened[path] {
@@ -1136,6 +1209,7 @@ func recordLoadedModules(t *testing.T, repositoryRoot string, modules []string) 
 		return file.Close()
 	}
 	for _, module := range modules {
+		module = repositoryPath(module)
 		if err := open(module); err != nil {
 			t.Fatalf("open module loaded by node: %v", err)
 		}
