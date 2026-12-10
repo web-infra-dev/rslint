@@ -302,18 +302,6 @@ func buildUntypedAnyCallsFixture(callCount int, argCount int) string {
 	return sb.String()
 }
 
-func measureBytesPerPass(runs int, fn func()) uint64 {
-	fn()
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		fn()
-	}
-	runtime.ReadMemStats(&after)
-	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
-}
-
 func buildBooleanReturnsFixture(count int) string {
 	var sb strings.Builder
 	for i := range count {
@@ -367,7 +355,41 @@ func buildGenericRestCallsFixture(callCount int, totalArgCount int) string {
 	return sb.String()
 }
 
-func measureLintPassCost(t *testing.T, fileName string, code string) (allocs float64, bytes uint64) {
+func buildFixedParamsCallsFixture(callCount int, paramCount int) string {
+	var sb strings.Builder
+	sb.WriteString("declare function manyFixed(")
+	var argsBuf strings.Builder
+	for i := range paramCount {
+		if i > 0 {
+			sb.WriteString(", ")
+			argsBuf.WriteString(", ")
+		}
+		fmt.Fprintf(&sb, "p%d: number", i)
+		argsBuf.WriteString("value")
+	}
+	sb.WriteString("): void;\n")
+	sb.WriteString("declare const value: number;\n")
+	sb.WriteString("export function runFixed() {\n")
+	argList := argsBuf.String()
+	for range callCount {
+		fmt.Fprintf(&sb, "  manyFixed(%s);\n", argList)
+	}
+	sb.WriteString("}\n")
+	return sb.String()
+}
+
+func measureBytesPerPass(runs int, fn func()) uint64 {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		fn()
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
+}
+
+func prepareLintPassRunner(t *testing.T, fileName string, code string) func() {
 	t.Helper()
 	lintPlan := prepareNoMisusedPromisesLintPlan(t, fileName, code)
 	var diagCount int
@@ -389,6 +411,18 @@ func measureLintPassCost(t *testing.T, fileName string, code string) (allocs flo
 	if diagCount != 0 {
 		t.Fatalf("%s: got %d diagnostics, want 0", fileName, diagCount)
 	}
+	return runOnce
+}
+
+func measureLintPassAllocs(t *testing.T, fileName string, code string) float64 {
+	t.Helper()
+	runOnce := prepareLintPassRunner(t, fileName, code)
+	return testing.AllocsPerRun(20, runOnce)
+}
+
+func measureLintPassCost(t *testing.T, fileName string, code string) (allocs float64, bytes uint64) {
+	t.Helper()
+	runOnce := prepareLintPassRunner(t, fileName, code)
 	return testing.AllocsPerRun(20, runOnce), measureBytesPerPass(20, runOnce)
 }
 
@@ -396,8 +430,8 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 	t.Run("unannotated object literal returns avoid eager object type construction", func(t *testing.T) {
 		// Compare against 60 boolean-return functions in the same build so shared
 		// internal/linter per-pass overhead cancels out under -gcflags/-race.
-		baseAllocs, _ := measureLintPassCost(t, "alloc_bool_returns.ts", buildBooleanReturnsFixture(60))
-		objAllocs, _ := measureLintPassCost(t, "alloc_obj_returns.ts", buildObjectLiteralReturnsFixture(60))
+		baseAllocs := measureLintPassAllocs(t, "alloc_bool_returns.ts", buildBooleanReturnsFixture(60))
+		objAllocs := measureLintPassAllocs(t, "alloc_obj_returns.ts", buildObjectLiteralReturnsFixture(60))
 		// Eager GetTypeAtLocation on 60 four-property object literals added ~616 allocs/pass.
 		if extra := objAllocs - baseAllocs; extra > 20 {
 			t.Fatalf("60 object-literal returns added %.1f allocs/pass over boolean baseline (%.1f vs %.1f), want <= 20", extra, objAllocs, baseAllocs)
@@ -405,8 +439,8 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 	})
 
 	t.Run("JSX object literal attributes avoid eager object type construction", func(t *testing.T) {
-		baseAllocs, _ := measureLintPassCost(t, "alloc_jsx_flags.tsx", buildJSXBooleanAttributesFixture(60))
-		objAllocs, _ := measureLintPassCost(t, "alloc_jsx_style.tsx", buildJSXObjectLiteralStyleFixture(60))
+		baseAllocs := measureLintPassAllocs(t, "alloc_jsx_flags.tsx", buildJSXBooleanAttributesFixture(60))
+		objAllocs := measureLintPassAllocs(t, "alloc_jsx_style.tsx", buildJSXObjectLiteralStyleFixture(60))
 		// Eager GetTypeAtLocation on 60 four-property JSX object literals added ~616 allocs/pass.
 		if extra := objAllocs - baseAllocs; extra > 20 {
 			t.Fatalf("60 JSX style object literals added %.1f allocs/pass over boolean baseline (%.1f vs %.1f), want <= 20", extra, objAllocs, baseAllocs)
@@ -414,8 +448,8 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 	})
 
 	t.Run("unannotated decimal returns avoid numeric literal parsing queries", func(t *testing.T) {
-		baseAllocs, _ := measureLintPassCost(t, "alloc_bool_switch.ts", buildBooleanSwitchReturnsFixture(256))
-		decAllocs, _ := measureLintPassCost(t, "alloc_decimal_returns.ts", buildDecimalReturnsFixture(256))
+		baseAllocs := measureLintPassAllocs(t, "alloc_bool_switch.ts", buildBooleanSwitchReturnsFixture(256))
+		decAllocs := measureLintPassAllocs(t, "alloc_decimal_returns.ts", buildDecimalReturnsFixture(256))
 		// Eager returnsThenable on 256 decimal literals added ~254 allocs/pass.
 		if extra := decAllocs - baseAllocs; extra > 20 {
 			t.Fatalf("256 decimal-literal returns added %.1f allocs/pass over boolean baseline (%.1f vs %.1f), want <= 20", extra, decAllocs, baseAllocs)
@@ -423,8 +457,8 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 	})
 
 	t.Run("JSX decimal attributes avoid numeric literal parsing allocations", func(t *testing.T) {
-		baseAllocs, _ := measureLintPassCost(t, "alloc_jsx_bool_256.tsx", buildJSXBooleanAttributesFixture(256))
-		decAllocs, _ := measureLintPassCost(t, "alloc_jsx_decimals.tsx", buildJSXDecimalAttributesFixture(256))
+		baseAllocs := measureLintPassAllocs(t, "alloc_jsx_bool_256.tsx", buildJSXBooleanAttributesFixture(256))
+		decAllocs := measureLintPassAllocs(t, "alloc_jsx_decimals.tsx", buildJSXDecimalAttributesFixture(256))
 		if extra := decAllocs - baseAllocs; extra > 20 {
 			t.Fatalf("256 JSX decimal attributes added %.1f allocs/pass over boolean baseline (%.1f vs %.1f), want <= 20", extra, decAllocs, baseAllocs)
 		}
@@ -473,6 +507,19 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 		// Eager full-arity sizing added ~20,480 B/pass over the 2-arg control.
 		if large2048Bytes > small2048Bytes+512 {
 			t.Fatalf("2048-arg generic-rest call allocated %d B/pass vs %d B/pass for 2-arg baseline, want delta <= 512 B", large2048Bytes, small2048Bytes)
+		}
+	})
+
+	t.Run("fixed parameter signatures reserve state buffers once per call", func(t *testing.T) {
+		base8Allocs, base8Bytes := measureLintPassCost(t, "alloc_fixed_60x8.ts", buildFixedParamsCallsFixture(60, 8))
+		fixed33Allocs, fixed33Bytes := measureLintPassCost(t, "alloc_fixed_60x33.ts", buildFixedParamsCallsFixture(60, 33))
+		// One upfront reservation per slice across 60 calls adds 120 allocs (20,160 B),
+		// whereas incremental 8->16->32->33 doubling added 360 allocs (46,080 B).
+		if extraAllocs := fixed33Allocs - base8Allocs; extraAllocs > 130 {
+			t.Fatalf("60 33-param calls added %.1f allocs/pass over 8-param baseline (%.1f vs %.1f), want <= 130", extraAllocs, fixed33Allocs, base8Allocs)
+		}
+		if fixed33Bytes > base8Bytes+22000 {
+			t.Fatalf("60 33-param calls allocated %d B/pass vs %d B/pass for 8-param baseline, want delta <= 22000 B", fixed33Bytes, base8Bytes)
 		}
 	})
 
@@ -708,5 +755,17 @@ export function runAll(ev: string, num: number, str: string, flag: boolean) {
 
 	b.Run("GenericRest2048Args", func(b *testing.B) {
 		runNoMisusedPromisesBenchmark(b, "bench_generic_rest_2048.ts", buildGenericRestCallsFixture(1, 2048))
+	})
+
+	b.Run("FixedParams17Calls60", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_fixed_17.ts", buildFixedParamsCallsFixture(60, 17))
+	})
+
+	b.Run("FixedParams33Calls60", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_fixed_33.ts", buildFixedParamsCallsFixture(60, 33))
+	})
+
+	b.Run("FixedParams65Calls60", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_fixed_65.ts", buildFixedParamsCallsFixture(60, 65))
 	})
 }

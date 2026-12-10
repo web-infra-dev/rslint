@@ -542,6 +542,25 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 				} else {
 					signatures = utils.GetConstructSignatures(ctx.TypeChecker, subType)
 				}
+				if len(args) > len(statesStack) {
+					maxFixed := 0
+					for _, signature := range signatures {
+						params := checker.Signature_parameters(signature)
+						fixedCount := len(params)
+						if fixedCount > 0 {
+							lastDecl := params[fixedCount-1].ValueDeclaration()
+							if signature.HasRestParameter() || (lastDecl != nil && utils.IsRestParameterDeclaration(lastDecl)) {
+								fixedCount--
+							}
+							if fixedCount > maxFixed {
+								maxFixed = fixedCount
+							}
+						}
+					}
+					if fixedInspected := min(len(args), maxFixed); fixedInspected > 0 {
+						ensureIndex(fixedInspected - 1)
+					}
+				}
 				for _, signature := range signatures {
 					for index, parameter := range checker.Signature_parameters(signature) {
 						if index >= len(args) {
