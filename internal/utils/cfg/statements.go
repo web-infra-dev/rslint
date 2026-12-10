@@ -439,7 +439,8 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		b.link(b.cur, frame.catchEntry)
 		normalEnds = append(normalEnds, b.cur)
 		frame.position = posCatch
-		frame.thrownForked = false
+		frame.thrownAfter = nil
+		frame.thrownEvents = 0
 		b.enter(frame.catchEntry)
 		catchClause := stmt.CatchClause.AsCatchClause()
 		if catchClause.VariableDeclaration != nil {
@@ -460,7 +461,6 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		return
 	}
 
-	snapshot := b.snapshotForks()
 	normalEntry := b.newBlock()
 	for _, end := range normalEnds {
 		b.link(end, normalEntry)
@@ -474,9 +474,7 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 
 	if frame.finallyEntry.hasIncoming {
 		// The `finally` block also runs on the path that leaves the statement
-		// abruptly, so it is laid out a second time. Rewinding the enclosing
-		// frames lets that copy fork at the same node the first copy did.
-		b.restoreForks(snapshot)
+		// abruptly, so it is laid out a second time.
 		b.enter(frame.finallyEntry)
 		b.statement(stmt.FinallyBlock)
 		if b.cur.Reachable {

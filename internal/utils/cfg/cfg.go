@@ -124,7 +124,8 @@ type tryFrame[E any] struct {
 	hasFinally   bool
 	catchEntry   *Block[E]
 	finallyEntry *Block[E]
-	thrownForked bool
+	thrownAfter  *Block[E]
+	thrownEvents int
 	thrownAny    bool
 	implicit     []*Block[E]
 	returnedAny  bool
@@ -425,10 +426,12 @@ func (b *Builder[E]) returnFrame() int {
 	return -1
 }
 
-// firstThrowableFork forks to the enclosing handler the first time a node that
-// could throw is completed inside a `try` block (or inside the `catch` block of
-// a `try` that has a `finally`). Later throwable nodes in the same block reuse
-// that first fork, matching ESLint's approximation.
+// firstThrowableFork forks to the enclosing handler when a throwable node
+// completes inside a `try` block (or inside the `catch` block of a `try` that
+// has a `finally`). Consecutive throwable nodes in the same block with no
+// intervening consumer events reuse the prior fork, while distinct control-flow
+// branches and blocks after new events each get their own exception edge so one
+// branch's throwable node cannot mask an exception in a sibling branch.
 func (b *Builder[E]) firstThrowableFork() {
 	if !b.cur.Reachable {
 		return
@@ -438,10 +441,9 @@ func (b *Builder[E]) firstThrowableFork() {
 		return
 	}
 	f := b.tryStack[i]
-	if f.thrownForked {
+	if b.cur == f.thrownAfter && len(b.cur.Events) == f.thrownEvents {
 		return
 	}
-	f.thrownForked = true
 	if f.position == posCatch && f.hasFinally && b.branches == nil {
 		// ESLint merges an implicit exception from a catch body into the
 		// catch's ordinary finally continuation. An explicit throw still uses
@@ -450,6 +452,8 @@ func (b *Builder[E]) firstThrowableFork() {
 		next := b.newBlock()
 		b.link(b.cur, next)
 		b.enter(next)
+		f.thrownAfter = next
+		f.thrownEvents = 0
 		return
 	}
 	f.thrownAny = true
@@ -457,22 +461,6 @@ func (b *Builder[E]) firstThrowableFork() {
 	next := b.newBlock()
 	b.link(b.cur, next)
 	b.enter(next)
-}
-
-// snapshotForks records the "already forked" state of every enclosing `try` so
-// the second copy of a `finally` block forks at the same place the first did.
-func (b *Builder[E]) snapshotForks() []bool {
-	snapshot := make([]bool, len(b.tryStack))
-	for i, f := range b.tryStack {
-		snapshot[i] = f.thrownForked
-	}
-	return snapshot
-}
-
-func (b *Builder[E]) restoreForks(snapshot []bool) {
-	for i, forked := range snapshot {
-		if i < len(b.tryStack) {
-			b.tryStack[i].thrownForked = forked
-		}
-	}
+	f.thrownAfter = next
+	f.thrownEvents = 0
 }
