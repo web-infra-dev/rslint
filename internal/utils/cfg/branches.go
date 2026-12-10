@@ -26,9 +26,53 @@ func (b *Builder[E]) possibleExpressionThrow(node *ast.Node) {
 	if !b.cur.Reachable || len(b.tryStack) == 0 {
 		return
 	}
-	if b.branches.SafeExpression == nil || !b.branches.SafeExpression(node) {
+	if b.branches != nil {
+		if b.branches.SafeExpression == nil || !b.branches.SafeExpression(node) {
+			b.firstThrowableFork()
+		}
+		return
+	}
+	if b.safeRead != nil && !isAlwaysSafePrimitiveOp(node) {
 		b.firstThrowableFork()
 	}
+}
+
+// isAlwaysSafePrimitiveOp reports whether node is a unary, binary, template,
+// or computed-key operation over non-BigInt primitive literals that ECMA-262
+// guarantees cannot throw (for example `-1`, `1 + 2`, or `["k"]`).
+func isAlwaysSafePrimitiveOp(node *ast.Node) bool {
+	node = ast.SkipParentheses(node)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
+		return true
+	case ast.KindPrefixUnaryExpression:
+		unary := node.AsPrefixUnaryExpression()
+		switch unary.Operator {
+		case ast.KindExclamationToken, ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken:
+			return isAlwaysSafePrimitiveOp(unary.Operand)
+		}
+	case ast.KindBinaryExpression:
+		binary := node.AsBinaryExpression()
+		switch binary.OperatorToken.Kind {
+		case ast.KindInKeyword, ast.KindInstanceOfKeyword:
+			return false
+		}
+		return isAlwaysSafePrimitiveOp(binary.Left) && isAlwaysSafePrimitiveOp(binary.Right)
+	case ast.KindComputedPropertyName:
+		return isAlwaysSafePrimitiveOp(node.AsComputedPropertyName().Expression)
+	case ast.KindTemplateExpression:
+		for _, span := range node.AsTemplateExpression().TemplateSpans.Nodes {
+			if !isAlwaysSafePrimitiveOp(span.AsTemplateSpan().Expression) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // AnalyzeIfBranches visits the if branches in one control-flow root.

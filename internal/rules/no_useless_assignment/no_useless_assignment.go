@@ -106,7 +106,7 @@ func reportAssignments(
 func collectAssignmentNode(ctx *rule.RuleContext, node *ast.Node, emit func(rawAssignment)) {
 	add := func(target *ast.Node) {
 		forEachTargetIdentifier(target, func(identifier *ast.Node) {
-			root := cfg.RootOf(identifier)
+			root := cfg.SyncRootOf(identifier)
 			if root == nil {
 				return
 			}
@@ -235,7 +235,7 @@ func analyzeRoot(
 					tracked = false
 				} else {
 					for _, read := range reads {
-						if cfg.RootOf(read) != root {
+						if cfg.SyncRootOf(read) != root {
 							tracked = false
 							break
 						}
@@ -260,7 +260,10 @@ func analyzeRoot(
 		writes = append(writes, cfg.VariableWrite{Node: raw.identifier, Variable: variable})
 	}
 
-	reports := cfg.DeadWrites(root, readNodes, writes, variableCount)
+	safeRead := func(node *ast.Node) bool {
+		return isSafeIdentifierRead(ctx, node, isModule)
+	}
+	reports := cfg.DeadWrites(root, readNodes, writes, variableCount, safeRead)
 	// Try-block writes still overwrite variables, but this rule never reports
 	// them because their values can escape through an exception.
 	reports = slices.DeleteFunc(reports, func(identifier *ast.Node) bool { return inTryBlockOfRoot(identifier, root) })
@@ -294,7 +297,7 @@ func isTrackable(
 		if name == nil {
 			continue
 		}
-		if cfg.RootOf(name) == root {
+		if cfg.SyncRootOf(name) == root {
 			declaredHere = true
 			break
 		}
@@ -551,6 +554,135 @@ func inTryBlockOfRoot(node *ast.Node, root *ast.Node) bool {
 			return true
 		}
 		previous = current
+	}
+	return false
+}
+
+// isSafeIdentifierRead reports whether evaluating identifier reference `node`
+// is provably incapable of throwing (no `with` lookup, no unresolved global,
+// and no temporal dead zone). Used inside `try` blocks so provably safe local
+// reads in one branch do not synthesize spurious exception edges to the
+// handler.
+func isSafeIdentifierRead(ctx *rule.RuleContext, node *ast.Node, isModule bool) bool {
+	if ast.FindAncestorKind(node, ast.KindWithStatement) != nil {
+		return false
+	}
+	sym := ctx.Refs.ResolveInFile(node)
+	if sym == nil {
+		switch node.Text() {
+		case "undefined", "Infinity", "NaN":
+			return ctx.Globals.Access(node.Text()) == utils.GlobalAccessReadonly &&
+				ctx.Refs.IsGlobalReference(node)
+		}
+		return false
+	}
+	for _, decl := range sym.Declarations() {
+		if isInitializedDeclarationAt(decl, node, isModule) {
+			return true
+		}
+	}
+	return false
+}
+
+func isInitializedDeclarationAt(decl *ast.Node, node *ast.Node, isModule bool) bool {
+	for decl != nil {
+		switch decl.Kind {
+		case ast.KindBindingElement, ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
+			decl = decl.Parent
+			continue
+		}
+		break
+	}
+	if decl == nil || decl.Flags&ast.NodeFlagsAmbient != 0 {
+		return false
+	}
+	switch decl.Kind {
+	case ast.KindParameter:
+		fn := decl.Parent
+		if fn == nil {
+			return false
+		}
+		if body := fn.Body(); body != nil && body.Pos() <= node.Pos() && node.End() <= body.End() {
+			return true
+		}
+		return decl.End() <= node.Pos() && cfg.SyncRootOf(node) == fn
+
+	case ast.KindFunctionDeclaration:
+		return decl.Body() != nil
+
+	case ast.KindFunctionExpression:
+		body := decl.Body()
+		return body != nil && body.Pos() <= node.Pos() && node.End() <= body.End()
+
+	case ast.KindClassDeclaration:
+		if ast.HasSyntacticModifier(decl, ast.ModifierFlagsAmbient) {
+			return false
+		}
+		return isPrecedingStatementInEnclosingList(decl, node)
+
+	case ast.KindVariableDeclaration:
+		parent := decl.Parent
+		if parent == nil {
+			return false
+		}
+		if parent.Kind == ast.KindCatchClause {
+			block := parent.AsCatchClause().Block
+			return block != nil && block.Pos() <= node.Pos() && node.End() <= block.End()
+		}
+		if parent.Kind != ast.KindVariableDeclarationList {
+			return false
+		}
+		stmt := parent.Parent
+		if stmt != nil && (stmt.Flags&ast.NodeFlagsAmbient != 0 || ast.HasSyntacticModifier(stmt, ast.ModifierFlagsAmbient)) {
+			return false
+		}
+		if parent.Flags&ast.NodeFlagsBlockScoped == 0 {
+			// Non-ambient `var` is hoisted and initialized to `undefined` on
+			// entering its var-scope (function, static block, or ES module).
+			// Exclude script-level `var`, which binds on the global object.
+			varRoot := cfg.RootOf(decl)
+			return varRoot != nil && (varRoot.Kind != ast.KindSourceFile || isModule)
+		}
+		if stmt == nil || cfg.SyncRootOf(node) != cfg.SyncRootOf(stmt) {
+			return false
+		}
+		switch stmt.Kind {
+		case ast.KindVariableStatement:
+			if isPrecedingStatementInEnclosingList(stmt, node) {
+				return true
+			}
+			return decl.End() <= node.Pos() && isDescendantOf(node, parent)
+		case ast.KindForStatement:
+			return stmt.AsForStatement().Initializer == parent &&
+				parent.End() <= node.Pos() && isDescendantOf(node, stmt)
+		case ast.KindForInStatement, ast.KindForOfStatement:
+			body := stmt.AsForInOrOfStatement().Statement
+			return body != nil && body.Pos() <= node.Pos() && node.End() <= body.End()
+		}
+	}
+	return false
+}
+
+func isPrecedingStatementInEnclosingList(stmt *ast.Node, node *ast.Node) bool {
+	parent := stmt.Parent
+	if parent == nil {
+		return false
+	}
+	switch parent.Kind {
+	case ast.KindBlock, ast.KindSourceFile, ast.KindCaseClause, ast.KindDefaultClause:
+	default:
+		return false
+	}
+	return stmt.End() <= node.Pos() &&
+		cfg.SyncRootOf(node) == cfg.SyncRootOf(stmt) &&
+		isDescendantOf(node, parent)
+}
+
+func isDescendantOf(node *ast.Node, ancestor *ast.Node) bool {
+	for current := node.Parent; current != nil; current = current.Parent {
+		if current == ancestor {
+			return true
+		}
 	}
 	return false
 }

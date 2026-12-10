@@ -35,6 +35,7 @@ var PreferExportFromRule = rule.Rule{
 		var directExports []*ast.ExportDeclaration
 		var localExports map[*ast.Node]localExport
 		var jsxNodes []*ast.Node
+		var hasJSXFragment bool
 		var hasDirectEval bool
 		addExport := func(local *ast.Node, exported localExport) {
 			if local == nil || local.Kind != ast.KindIdentifier {
@@ -115,8 +116,14 @@ var PreferExportFromRule = rule.Rule{
 						}
 						jsdocRefs = &index
 					}
+					var unconfiguredCompilerJSX scopeanalysis.JSXRuntime
+					guardUnconfiguredJSXFix := false
+					if len(jsxNodes) > 0 {
+						unconfiguredCompilerJSX = scopeanalysis.CompilerJSXRuntimeFor(ctx)
+						guardUnconfiguredJSXFix = !unconfiguredCompilerJSX.Configured && !unconfiguredCompilerJSX.Automatic
+					}
 					for _, match := range matches {
-						reportReexport(ctx, match, directExports, hasDirectEval, jsxNodes, jsdocRefs)
+						reportReexport(ctx, match, directExports, hasDirectEval, guardUnconfiguredJSXFix, unconfiguredCompilerJSX, hasJSXFragment, jsdocRefs)
 					}
 				}
 			},
@@ -125,7 +132,10 @@ var PreferExportFromRule = rule.Rule{
 			collectJSX := func(node *ast.Node) { jsxNodes = append(jsxNodes, node) }
 			listeners[ast.KindJsxOpeningElement] = collectJSX
 			listeners[ast.KindJsxSelfClosingElement] = collectJSX
-			listeners[ast.KindJsxFragment] = collectJSX
+			listeners[ast.KindJsxFragment] = func(node *ast.Node) {
+				hasJSXFragment = true
+				jsxNodes = append(jsxNodes, node)
+			}
 		}
 		return listeners
 	},
@@ -350,7 +360,16 @@ func nameText(sourceFile *ast.SourceFile, name *ast.Node) string {
 	return utils.TrimmedNodeText(sourceFile, name)
 }
 
-func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, hasDirectEval bool, jsxNodes []*ast.Node, jsdocRefs *scopeanalysis.JSDocBindingIndex) {
+func reportReexport(
+	ctx rule.RuleContext,
+	match reexport,
+	directExports []*ast.ExportDeclaration,
+	hasDirectEval bool,
+	guardUnconfiguredJSXFix bool,
+	compilerJSX scopeanalysis.JSXRuntime,
+	hasJSXFragment bool,
+	jsdocRefs *scopeanalysis.JSDocBindingIndex,
+) {
 	if match.node.Kind == ast.KindVariableStatement && hasAttachedJSDoc(ctx, match.node) {
 		return
 	}
@@ -367,17 +386,15 @@ func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.E
 		return
 	}
 	// In syntax-only / unconfigured JSX files (`!compiler.Configured`), an
-	// unseen tsconfig may still require the local binding for classic emit
-	// (`TS2874`) or its `JSX` type namespace (`TS7026`), so keep diagnostics
-	// without removing the local import binding.
-	if match.removeImport && len(jsxNodes) > 0 {
-		compiler := scopeanalysis.CompilerJSXRuntimeFor(ctx)
-		if !compiler.Configured && !compiler.Automatic {
-			hasFragment := slices.ContainsFunc(jsxNodes, func(n *ast.Node) bool { return n.Kind == ast.KindJsxFragment })
-			if compiler.MayRequireBinding(match.imported.Name, match.imported.IsTypeOnlyImport, true, hasFragment) {
-				ctx.ReportNode(match.node, message)
-				return
-			}
+	// unseen tsconfig may still require a removed local import or exported
+	// `const` alias for classic emit (`TS2874`) or its `JSX` type namespace
+	// (`TS7026`), so keep diagnostics without removing that local binding.
+	if guardUnconfiguredJSXFix {
+		removesCompilerJSX := (match.removeImport && compilerJSX.MayRequireBinding(match.imported.Name, match.imported.IsTypeOnlyImport, true, hasJSXFragment)) ||
+			(match.node.Kind == ast.KindVariableStatement && compilerJSX.MayRequireBinding(match.name.Text(), false, true, hasJSXFragment))
+		if removesCompilerJSX {
+			ctx.ReportNode(match.node, message)
+			return
 		}
 	}
 	if match.suggest {

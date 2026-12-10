@@ -18,20 +18,30 @@ type variableEvent struct {
 type variableBlock = Block[variableEvent]
 
 // DeadWrites returns the reachable assignments whose values are never read
-// before being overwritten or leaving root. Reads map each read site to at most
-// one caller-resolved variable index in [0, variableCount); sites may be
-// identifier nodes or non-identifier AST nodes visited via Builder.expr before
-// their children (such as JSX opening/fragment nodes for implicit factory
-// reads). Writes associate identifier nodes with variable indices. References
-// must belong to root; binding, export and capture policy stays with the caller.
-// Repeated input nodes and CFG copies of a write share one result; unreachable
-// writes are excluded. The result order is unspecified. Inputs and compiler
-// data are not modified.
+// before being overwritten or leaving root. Class static blocks and static
+// field initializers are evaluated inline in their enclosing synchronous root
+// (matching SyncRootOf). Reads map each read site to at most one
+// caller-resolved variable index in [0, variableCount); sites may be identifier
+// nodes or non-identifier AST nodes visited via Builder.expr before their
+// children (such as JSX opening/fragment nodes for implicit factory reads).
+// Writes associate identifier nodes with variable indices. References must
+// belong to root; binding, export and capture policy stays with the caller.
+// Optional safeRead identifies identifier reads inside try blocks that are
+// provably incapable of throwing so they do not synthesize spurious exception
+// edges. Repeated input nodes and CFG copies of a write share one result;
+// unreachable writes are excluded. The result order is unspecified. Inputs and
+// compiler data are not modified.
 //
 // Restricted single-variable queries with identifier-only reads reuse binder
 // flow. Other queries use the shared CFG's evaluation order and batched
 // backward liveness.
-func DeadWrites(root *ast.Node, reads map[*ast.Node]int, writes []VariableWrite, variableCount int) []*ast.Node {
+func DeadWrites(
+	root *ast.Node,
+	reads map[*ast.Node]int,
+	writes []VariableWrite,
+	variableCount int,
+	safeRead func(*ast.Node) bool,
+) []*ast.Node {
 	if len(writes) == 0 {
 		return nil
 	}
@@ -47,10 +57,17 @@ func DeadWrites(root *ast.Node, reads map[*ast.Node]int, writes []VariableWrite,
 			return dead
 		}
 	}
-	return deadWritesFromCFG(root, reads, writes, variableCount, hasExpressionReads)
+	return deadWritesFromCFG(root, reads, writes, variableCount, hasExpressionReads, safeRead)
 }
 
-func deadWritesFromCFG(root *ast.Node, reads map[*ast.Node]int, writes []VariableWrite, variableCount int, hasExpressionReads bool) []*ast.Node {
+func deadWritesFromCFG(
+	root *ast.Node,
+	reads map[*ast.Node]int,
+	writes []VariableWrite,
+	variableCount int,
+	hasExpressionReads bool,
+	safeRead func(*ast.Node) bool,
+) []*ast.Node {
 	// Only the last occurrence of a repeated input node is used. All CFG copies
 	// of that write point at one flag, so a read from any copy keeps it live.
 	indices := make(map[*ast.Node]int, len(writes))
@@ -84,7 +101,10 @@ func deadWritesFromCFG(root *ast.Node, reads map[*ast.Node]int, writes []Variabl
 			}
 		}
 	}
-	graph := Build(root, hooks)
+	b := newBuilder(hooks, nil)
+	b.safeRead = safeRead
+	b.inlineStatic = true
+	graph := b.build(root)
 	solveWriteLiveness(graph, variableCount)
 	var result []*ast.Node
 	for index, write := range writes {
