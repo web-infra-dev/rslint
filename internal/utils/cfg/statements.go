@@ -97,6 +97,9 @@ func (b *Builder[E]) statement(node *ast.Node) {
 	case ast.KindClassDeclaration:
 		b.classLike(node)
 
+	case ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration:
+		b.visitType(node)
+
 	case ast.KindExportAssignment:
 		b.expr(node.AsExportAssignment().Expression)
 
@@ -145,7 +148,7 @@ func (b *Builder[E]) variableDeclaration(node *ast.Node) {
 	}
 	// A `typeof x` inside the annotation references the variable, so the
 	// annotation is walked even though nothing in it runs.
-	b.expr(decl.Type)
+	b.visitType(decl.Type)
 	name := decl.Name()
 	if name != nil && (name.Kind == ast.KindObjectBindingPattern || name.Kind == ast.KindArrayBindingPattern) {
 		// Run-time evaluation order: the initializer produces the value
@@ -517,8 +520,12 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 	if hasFinally && b.catchFinally == nil {
 		frame.finallyEntry = b.newBlock()
 	}
+	preTrySuperCalled := b.cur.superCalled
 	depth := len(b.tryStack)
 	b.tryStack = append(b.tryStack, frame)
+	if b.catchFinally != nil {
+		b.catchFinally.invalidateTryStackCache()
+	}
 	if depth < 64 {
 		b.cur.thrownMask &^= uint64(1) << depth
 	}
@@ -540,6 +547,7 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 			frame.catchEntry.thrownMask &^= uint64(1) << depth
 		}
 		if b.catchFinally != nil {
+			b.catchFinally.invalidateTryStackCache()
 			if hasFinally {
 				b.catchFinally.activeFrame = frame
 			} else {
@@ -566,6 +574,7 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 	b.tryStack = b.tryStack[:len(b.tryStack)-1]
 	if b.catchFinally != nil {
 		b.catchFinally.activeFrame = prevCatchFrame
+		b.catchFinally.invalidateTryStackCache()
 	}
 
 	after := b.newBlock()
@@ -593,6 +602,7 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		prevFinally := cf.currentFinally
 		cf.currentFinally = frame.finallyID
 		finallyEntry := b.newBlock()
+		finallyEntry.superCalled = preTrySuperCalled
 		if frame.hasCaller {
 			finallyEntry.hasIncoming = true
 		}
@@ -609,7 +619,7 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 				if cont.nextCallID >= 0 {
 					b.recordCallCaller(cont.nextCallID)
 				} else if cont.dest != nil {
-					b.markBlockReachable(cont.dest, finallyEnd.thrownMask)
+					b.markBlockReachable(cont.dest, finallyEnd.thrownMask, finallyEnd.superCalled)
 				}
 			}
 		}
@@ -849,7 +859,7 @@ func (b *Builder[E]) makeReturn() {
 		return
 	}
 	if b.catchFinally != nil {
-		if callID := b.buildReturnCall(); callID >= 0 {
+		if callID := b.currentReturnCall(); callID >= 0 {
 			b.emitCall(callID)
 		} else {
 			b.markFinal(b.cur)
@@ -872,7 +882,7 @@ func (b *Builder[E]) makeThrow() {
 		return
 	}
 	if b.catchFinally != nil {
-		callID, catchDest := b.buildThrowCallAt(len(b.tryStack))
+		callID, catchDest := b.currentThrowCall()
 		if callID >= 0 {
 			b.emitCall(callID)
 		} else if catchDest != nil {
@@ -901,12 +911,12 @@ func (b *Builder[E]) makeYield() {
 		return
 	}
 	if b.catchFinally != nil {
-		if callID := b.buildReturnCall(); callID >= 0 {
+		if callID := b.currentReturnCall(); callID >= 0 {
 			b.emitCall(callID)
 		} else {
 			b.markFinal(b.cur)
 		}
-		callID, catchDest := b.buildThrowCallAt(len(b.tryStack))
+		callID, catchDest := b.currentThrowCall()
 		if callID >= 0 {
 			b.emitCall(callID)
 		} else if catchDest != nil {

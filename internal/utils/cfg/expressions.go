@@ -19,9 +19,17 @@ func (b *Builder[E]) expr(node *ast.Node) {
 		b.lastSafePrimitive = true
 
 	case ast.KindThisKeyword:
-		if b.inDerivedCtor {
+		if b.inDerivedCtor && !b.cur.superCalled {
 			// Evaluating `this` before `super()` in a derived constructor throws ReferenceError.
-			b.emitCatchThrow()
+			b.recordThrow()
+		}
+
+	case ast.KindSuperKeyword:
+		if b.inDerivedCtor && !b.cur.superCalled &&
+			node.Parent != nil && node.Parent.Kind != ast.KindCallExpression {
+			// `super.prop` / `super[key]` evaluates `GetThisBinding()` before the
+			// property key or assignment RHS, throwing ReferenceError before `super()`.
+			b.recordThrow()
 		}
 
 	case ast.KindIdentifier:
@@ -33,6 +41,28 @@ func (b *Builder[E]) expr(node *ast.Node) {
 
 	case ast.KindParenthesizedExpression:
 		b.expr(node.AsParenthesizedExpression().Expression)
+
+	case ast.KindAsExpression:
+		asExpr := node.AsAsExpression()
+		b.expr(asExpr.Expression)
+		safe := b.lastSafePrimitive
+		b.visitType(asExpr.Type)
+		b.lastSafePrimitive = safe
+
+	case ast.KindSatisfiesExpression:
+		satExpr := node.AsSatisfiesExpression()
+		b.expr(satExpr.Expression)
+		safe := b.lastSafePrimitive
+		b.visitType(satExpr.Type)
+		b.lastSafePrimitive = safe
+
+	case ast.KindTypeAssertionExpression:
+		taExpr := node.AsTypeAssertion()
+		b.visitType(taExpr.Type)
+		b.expr(taExpr.Expression)
+
+	case ast.KindNonNullExpression:
+		b.expr(node.AsNonNullExpression().Expression)
 
 	case ast.KindBinaryExpression:
 		b.binaryExpression(node)
@@ -88,10 +118,10 @@ func (b *Builder[E]) expr(node *ast.Node) {
 			b.expr(span.AsTemplateSpan().Expression)
 			if !b.lastSafePrimitive {
 				allSafe = false
-				if !isTagged {
+				if !isTagged && (b.safeRead != nil || b.needsCatchThrow()) {
 					// An untagged template coerces each span via ToString before
 					// evaluating the next span, so an exception can occur here.
-					b.emitCatchThrow()
+					b.recordThrow()
 				}
 			}
 		}
@@ -143,7 +173,18 @@ func (b *Builder[E]) expr(node *ast.Node) {
 		b.lastSafePrimitive = false
 
 	default:
-		if b.branches != nil && ast.IsTypeNode(node) && ast.IsPartOfTypeNode(node) {
+		if ast.IsTypeNode(node) || node.Kind == ast.KindTypeParameter ||
+			node.Kind == ast.KindTypeAliasDeclaration || node.Kind == ast.KindInterfaceDeclaration {
+			if b.branches != nil && (!ast.IsTypeNode(node) || ast.IsPartOfTypeNode(node)) {
+				return
+			}
+			b.typeDepth++
+			node.ForEachChild(func(child *ast.Node) bool {
+				b.visitUnknown(child)
+				return false
+			})
+			b.typeDepth--
+			b.lastSafePrimitive = false
 			return
 		}
 		if IsRoot(node) {
@@ -335,7 +376,7 @@ func (b *Builder[E]) binaryExpression(node *ast.Node) {
 			b.lastSafePrimitive = false
 			return
 		}
-		b.patternReads(binary.Left)
+		b.patternTarget(binary.Left, false)
 		b.expr(binary.Right)
 		b.patternWrites(binary.Left)
 		b.lastSafePrimitive = false
@@ -466,6 +507,12 @@ func (b *Builder[E]) accessOrCall(node *ast.Node) {
 
 	b.recordThrow()
 
+	if b.inDerivedCtor && node.Kind == ast.KindCallExpression && b.cur.Reachable {
+		if expr := node.AsCallExpression().Expression; expr != nil && expr.Kind == ast.KindSuperKeyword {
+			b.cur.superCalled = true
+		}
+	}
+
 	if outermost {
 		join := b.chainJoins[len(b.chainJoins)-1]
 		b.chainJoins = b.chainJoins[:len(b.chainJoins)-1]
@@ -488,7 +535,7 @@ func (b *Builder[E]) forkOptionalChain(node *ast.Node) {
 // it still counts as a read even though nothing in it runs.
 func (b *Builder[E]) typeArguments(node *ast.Node) {
 	for _, typeArg := range node.TypeArguments() {
-		b.expr(typeArg)
+		b.visitType(typeArg)
 	}
 }
 
@@ -501,8 +548,8 @@ func (b *Builder[E]) typeParameters(node *ast.Node) {
 		if param == nil {
 			continue
 		}
-		b.expr(param.Constraint)
-		b.expr(param.DefaultType)
+		b.visitType(param.Constraint)
+		b.visitType(param.DefaultType)
 	}
 }
 
@@ -527,7 +574,11 @@ func (b *Builder[E]) classLike(node *ast.Node) {
 				continue
 			}
 			for _, typeNode := range heritage.Types.Nodes {
-				b.expr(typeNode)
+				if heritage.Token == ast.KindImplementsKeyword {
+					b.visitType(typeNode)
+				} else {
+					b.expr(typeNode)
+				}
 			}
 			if heritage.Token == ast.KindExtendsKeyword {
 				if b.branches != nil || (b.safeRead != nil && !isNullExtendsClause(heritage)) {
@@ -547,9 +598,15 @@ func (b *Builder[E]) classLike(node *ast.Node) {
 		}
 		if b.branches != nil || b.inlineStatic {
 			// All computed names are evaluated before any static initializer.
+			// Static blocks and static field initializers bind `this` to the class
+			// itself, not to an enclosing derived constructor.
+			savedInDerivedCtor := b.inDerivedCtor
+			b.inDerivedCtor = false
+			staticMayMutateClass := hasDecorators
 			for _, member := range class.Members.Nodes {
 				switch member.Kind {
 				case ast.KindClassStaticBlockDeclaration:
+					staticMayMutateClass = true
 					if b.inlineStatic {
 						// Static blocks cannot target outer loops or switches.
 						savedJumps := b.jumps
@@ -559,25 +616,33 @@ func (b *Builder[E]) classLike(node *ast.Node) {
 					} else {
 						b.statement(member.AsClassStaticBlockDeclaration().Body)
 					}
-					if hasDecorators {
-						b.emitCatchThrow()
+					if hasDecorators && b.branches == nil {
+						b.recordThrow()
 					}
 				case ast.KindPropertyDeclaration:
 					if ast.HasStaticModifier(member) {
-						b.expr(member.Initializer())
+						init := member.Initializer()
+						beforeThrows := b.throwPoints
+						b.expr(init)
+						if init != nil && b.throwPoints != beforeThrows {
+							staticMayMutateClass = true
+						}
 						// `DefineField` (`CreateDataPropertyOrThrow`) can throw
-						// if the class constructor was frozen or sealed, and
-						// Stage 3 decorator initializers can interleave here.
-						b.emitCatchThrow()
+						// if a static block, decorator, or prior initializer froze,
+						// sealed, or locked a property on the class constructor.
+						if staticMayMutateClass && b.branches == nil {
+							b.recordThrow()
+						}
 					}
 				}
 			}
+			b.inDerivedCtor = savedInDerivedCtor
 		}
 	}
-	if hasDecorators {
+	if hasDecorators && b.branches == nil {
 		// Class decorators and Stage 3 decorator initializers can run and throw
 		// after static class initializers complete.
-		b.emitCatchThrow()
+		b.recordThrow()
 	}
 }
 
@@ -598,7 +663,8 @@ func (b *Builder[E]) memberHeader(node *ast.Node) bool {
 	}
 	name := node.Name()
 	if name != nil && name.Kind == ast.KindComputedPropertyName {
-		b.expr(name.AsComputedPropertyName().Expression)
+		keyExpr := name.AsComputedPropertyName().Expression
+		b.expr(keyExpr)
 		safeKey := b.lastSafePrimitive
 		if b.branches != nil {
 			b.possibleExpressionThrow(name)
@@ -608,22 +674,48 @@ func (b *Builder[E]) memberHeader(node *ast.Node) bool {
 					b.firstThrowableFork()
 				}
 				b.emitCatchThrow()
-			} else if ast.HasStaticModifier(node) {
-				// Static computed key `"prototype"` unconditionally throws TypeError.
-				b.emitCatchThrow()
+			} else if ast.HasStaticModifier(node) && staticKeyCanBePrototype(keyExpr) {
+				// Static computed key evaluating to `"prototype"` throws TypeError.
+				b.recordThrow()
 			}
 		}
 	}
 	switch node.Kind {
 	case ast.KindPropertyDeclaration:
-		b.expr(node.AsPropertyDeclaration().Type)
+		b.visitType(node.AsPropertyDeclaration().Type)
 	case ast.KindIndexSignature:
 		for _, parameter := range node.Parameters() {
-			b.expr(parameter.Type())
+			b.visitType(parameter.Type())
 		}
-		b.expr(node.Type())
+		b.visitType(node.Type())
 	}
 	return hasDecorators
+}
+
+func staticKeyCanBePrototype(expr *ast.Node) bool {
+	for expr != nil {
+		switch expr.Kind {
+		case ast.KindParenthesizedExpression:
+			expr = expr.AsParenthesizedExpression().Expression
+		case ast.KindAsExpression:
+			expr = expr.AsAsExpression().Expression
+		case ast.KindSatisfiesExpression:
+			expr = expr.AsSatisfiesExpression().Expression
+		case ast.KindTypeAssertionExpression:
+			expr = expr.AsTypeAssertion().Expression
+		case ast.KindNonNullExpression:
+			expr = expr.AsNonNullExpression().Expression
+		case ast.KindStringLiteral:
+			return expr.AsStringLiteral().Text == "prototype"
+		case ast.KindNoSubstitutionTemplateLiteral:
+			return expr.AsNoSubstitutionTemplateLiteral().Text == "prototype"
+		case ast.KindNumericLiteral, ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
+			return false
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Builder[E]) decorators(node *ast.Node) bool {

@@ -1297,6 +1297,28 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 				},
 				wantMin: 200, // one `x = 5` before `x = 5` per arm
 			},
+			{
+				name: "64 nested try-finally blocks with 64 inner calls reuse cached throw chain",
+				build: func() string {
+					const nest = 64
+					var sb strings.Builder
+					sb.WriteString("function run(a, use) {\n  let x = 0;\n")
+					for range nest {
+						sb.WriteString("  try {\n")
+					}
+					for i := range nest {
+						sb.WriteString("    x = ")
+						sb.WriteString(strconv.Itoa(i + 1))
+						sb.WriteString("; a();\n")
+					}
+					for range nest {
+						sb.WriteString("  } finally { use(x); }\n")
+					}
+					sb.WriteString("}\n")
+					return sb.String()
+				},
+				wantMin: 1, // only `let x = 0` is overwritten before the first `a()` call
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/pyramid.ts", PathKey: "/pyramid.ts"}, tc.build(), core.ScriptKindTS)
