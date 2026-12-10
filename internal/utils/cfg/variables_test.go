@@ -64,7 +64,7 @@ func TestVariableLivenessPaths(t *testing.T) {
 						}
 					}
 				}
-				solveWriteLiveness(graph, variables)
+				solveWriteLiveness(graph, variables, nil)
 				for node, wantDead := range want {
 					if *node != wantDead {
 						t.Fatalf("trial %d: dead=%v, want=%v", trial, *node, wantDead)
@@ -709,7 +709,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		if fnRoot == nil || firstWrite == nil || valueRead == nil {
 			t.Fatal("missing fixture nodes")
 		}
-		dead := DeadWrites(fnRoot, reads, writes, 1, func(n *ast.Node) bool { return n == valueRead })
+		dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{Read: func(n *ast.Node) bool { return n == valueRead }})
 		if len(dead) != 1 || dead[0] != firstWrite {
 			t.Fatalf("DeadWrites = %v, want [firstWrite]", dead)
 		}
@@ -858,7 +858,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
 		}
 		walk(sf.AsNode())
-		dead := DeadWrites(fnRoot, reads, writes, 1, func(*ast.Node) bool { return true })
+		dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{Read: func(*ast.Node) bool { return true }})
 		if len(dead) != 1 || dead[0] != firstWrite {
 			t.Fatalf("DeadWrites = %v, want [firstWrite]", dead)
 		}
@@ -942,14 +942,395 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		}
 		walk(sf.AsNode())
 		calls := 0
-		if dead := DeadWrites(fnRoot, reads, writes, 1, func(*ast.Node) bool {
+		if dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{Read: func(*ast.Node) bool {
 			calls++
 			return true
-		}); len(dead) != 0 {
+		}}); len(dead) != 0 {
 			t.Fatalf("DeadWrites = %v, want empty", dead)
 		}
 		if calls > 10 {
 			t.Fatalf("safeRead called %d times on 1000-term sum in try, want <= 10", calls)
+		}
+	})
+
+	t.Run("consecutive writes in catch without throwing ops are reported dead linearly", func(t *testing.T) {
+		const count = 1000
+		var sb strings.Builder
+		sb.WriteString("function run(work, cleanup, use) {\n  let phase = 0;\n  try { work(); }\n  catch {\n")
+		for i := 1; i <= count; i++ {
+			sb.WriteString("    phase = ")
+			sb.WriteString(strconv.Itoa(i))
+			sb.WriteString(";\n")
+		}
+		sb.WriteString("  } finally { cleanup(); }\n")
+		for range count {
+			sb.WriteString("  use(phase);\n")
+		}
+		sb.WriteString("}\n")
+
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/catch-many.ts", PathKey: "/catch-many.ts"}, sb.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		var fnRoot *ast.Node
+		reads := make(map[*ast.Node]int)
+		var writes []VariableWrite
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindIdentifier:
+				if n.Text() == "phase" {
+					switch n.Parent.Kind {
+					case ast.KindVariableDeclaration, ast.KindBinaryExpression:
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					default:
+						reads[n] = 0
+					}
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		if fnRoot == nil || len(writes) != count+1 || len(reads) != count {
+			t.Fatalf("unexpected fixture nodes: writes=%d reads=%d", len(writes), len(reads))
+		}
+		dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{
+			Read:  func(n *ast.Node) bool { return n.Text() == "phase" },
+			Write: func(n *ast.Node) bool { return n.Text() == "phase" },
+		})
+		// `let phase = 0` is live (work() may succeed) and `phase = 1000` is live;
+		// the preceding 999 consecutive overwrites in catch are all dead.
+		if len(dead) != count-1 {
+			t.Fatalf("DeadWrites count = %d, want %d", len(dead), count-1)
+		}
+	})
+
+	t.Run("many switch arms in catch with finally stay linear without throw predecessor scans", func(t *testing.T) {
+		const arms = 1000
+		var sb strings.Builder
+		sb.WriteString("function run(work, record, k) {\n  let phase = 0;\n  try { work(); }\n  catch {\n    switch (k) {\n")
+		for i := range arms {
+			sb.WriteString("      case ")
+			sb.WriteString(strconv.Itoa(i))
+			sb.WriteString(": phase = ")
+			sb.WriteString(strconv.Itoa(i + 1))
+			sb.WriteString("; work(); phase = 0; break;\n")
+		}
+		sb.WriteString("    }\n  } finally { record(phase); }\n}\n")
+
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/catch-switch.ts", PathKey: "/catch-switch.ts"}, sb.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		var fnRoot *ast.Node
+		reads := make(map[*ast.Node]int)
+		var writes []VariableWrite
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindIdentifier:
+				if n.Text() == "phase" {
+					switch n.Parent.Kind {
+					case ast.KindVariableDeclaration, ast.KindBinaryExpression:
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					default:
+						reads[n] = 0
+					}
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{
+			Read:  func(n *ast.Node) bool { return n.Text() == "phase" || n.Text() == "k" },
+			Write: func(n *ast.Node) bool { return n.Text() == "phase" },
+		})
+		if len(dead) != 0 {
+			t.Fatalf("DeadWrites count = %d, want 0 (every switch arm can throw via work() before phase = 0)", len(dead))
+		}
+	})
+
+	t.Run("deeply nested try-catch-finally with break stays linear without exponential finally duplication", func(t *testing.T) {
+		const depth = 25
+		var sb strings.Builder
+		sb.WriteString("function run(c, f, use) {\n  let x = 0;\n  L: {\n")
+		for i := range depth {
+			sb.WriteString("  try { if (c) break L; f(); } catch { x = ")
+			sb.WriteString(strconv.Itoa(i + 1))
+			sb.WriteString("; f(); } finally {\n")
+		}
+		sb.WriteString("  x = 99;\n")
+		for range depth {
+			sb.WriteString("  }\n")
+		}
+		sb.WriteString("  }\n  use(x);\n}\n")
+
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/nested-break-finally.ts", PathKey: "/nested-break-finally.ts"}, sb.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		var fnRoot *ast.Node
+		reads := make(map[*ast.Node]int)
+		var writes []VariableWrite
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindIdentifier:
+				if n.Text() == "x" {
+					switch n.Parent.Kind {
+					case ast.KindVariableDeclaration, ast.KindBinaryExpression:
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					default:
+						reads[n] = 0
+					}
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		// Must finish in milliseconds (O(depth), not 2^25) and not panic.
+		_ = DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{
+			Read:  func(n *ast.Node) bool { return n.Text() == "x" || n.Text() == "c" },
+			Write: func(n *ast.Node) bool { return n.Text() == "x" },
+		})
+	})
+
+	t.Run("deeply nested try-catch-finally pyramid stays linear", func(t *testing.T) {
+		const depth = 200
+		var sb strings.Builder
+		sb.WriteString("function run(a, use) {\n  let x = 0;\n")
+		for i := range depth {
+			sb.WriteString("  try { a(); } catch { x = ")
+			sb.WriteString(strconv.Itoa(i + 1))
+			sb.WriteString("; a(); x = 0; } finally {\n")
+		}
+		for range depth {
+			sb.WriteString("  }\n")
+		}
+		sb.WriteString("  use(x);\n}\n")
+
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/nested-pyramid.ts", PathKey: "/nested-pyramid.ts"}, sb.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		var fnRoot *ast.Node
+		reads := make(map[*ast.Node]int)
+		var writes []VariableWrite
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindIdentifier:
+				if n.Text() == "x" {
+					switch n.Parent.Kind {
+					case ast.KindVariableDeclaration, ast.KindBinaryExpression:
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					default:
+						reads[n] = 0
+					}
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{
+			Read:  func(n *ast.Node) bool { return n.Text() == "x" },
+			Write: func(n *ast.Node) bool { return n.Text() == "x" },
+		})
+		// Every `x = i+1` inside each catch is overwritten by `x = 0` and none of
+		// the nested finally blocks read `x`, so all `depth` writes are dead.
+		if len(dead) != depth {
+			t.Fatalf("DeadWrites count = %d, want %d", len(dead), depth)
+		}
+	})
+
+	t.Run("nested try-catch-finally pyramids with reads and outer finally stay linear", func(t *testing.T) {
+		// Covers both Round 2 Bug 4 pyramids:
+		// (a) reads inside innermost finally + read after outermost try
+		// (b) nested pyramid inside outer catch...finally reading x.
+		const depth = 250
+		for _, tc := range []struct {
+			name    string
+			build   func() string
+			wantMin int
+		}{
+			{
+				name: "reads inside innermost finally and after outermost try",
+				build: func() string {
+					var sb strings.Builder
+					sb.WriteString("function run(a, use) {\n  let x = 0;\n")
+					for i := range depth {
+						sb.WriteString("  try { a(); } catch { x = ")
+						sb.WriteString(strconv.Itoa(i + 1))
+						sb.WriteString("; a(); } finally {\n")
+					}
+					sb.WriteString("  use(x);\n")
+					for range depth {
+						sb.WriteString("  }\n")
+					}
+					sb.WriteString("  use(x);\n}\n")
+					return sb.String()
+				},
+				wantMin: 0,
+			},
+			{
+				name: "nested pyramid inside outer catch-finally",
+				build: func() string {
+					var sb strings.Builder
+					sb.WriteString("function run(a, use) {\n  let x = 0;\n  try { a(); } catch {\n")
+					for i := range depth {
+						sb.WriteString("    try { a(); } catch { x = ")
+						sb.WriteString(strconv.Itoa(i + 1))
+						sb.WriteString("; a(); } finally {\n")
+					}
+					for range depth {
+						sb.WriteString("    }\n")
+					}
+					sb.WriteString("  } finally { use(x); }\n}\n")
+					return sb.String()
+				},
+				wantMin: 0,
+			},
+			{
+				name: "nested pyramid with escaping break to outer label",
+				build: func() string {
+					var sb strings.Builder
+					sb.WriteString("function run(a, cond, use) {\n  let x = 0;\n  L: {\n")
+					for i := range depth {
+						sb.WriteString("    try { a(); } catch { x = ")
+						sb.WriteString(strconv.Itoa(i + 1))
+						sb.WriteString("; a(); } finally {\n")
+					}
+					sb.WriteString("    if (cond) break L;\n")
+					for range depth {
+						sb.WriteString("    }\n")
+					}
+					sb.WriteString("  }\n  use(x);\n}\n")
+					return sb.String()
+				},
+				wantMin: 0,
+			},
+			{
+				name: "nested pyramid with escaping break to label inside outer finally",
+				build: func() string {
+					var sb strings.Builder
+					sb.WriteString("function run(a, cond, use) {\n  let x = 0;\n  try { a(); } finally {\n    L0: {\n")
+					for i := range depth {
+						sb.WriteString("      try { a(); } catch { x = ")
+						sb.WriteString(strconv.Itoa(i + 1))
+						sb.WriteString("; a(); } finally {\n")
+					}
+					sb.WriteString("      if (cond) break L0;\n")
+					for range depth {
+						sb.WriteString("      }\n")
+					}
+					sb.WriteString("    }\n    use(x);\n  }\n}\n")
+					return sb.String()
+				},
+				wantMin: 0,
+			},
+			{
+				name: "deep multi-stage catch-finally break chain converges linearly",
+				build: func() string {
+					const stages = 150
+					var sb strings.Builder
+					sb.WriteString("function run(a, b, c, d, cond, use) {\n  let x = 0;\n  try { a(); } catch {\n")
+					for i := range stages {
+						sb.WriteString("    try { b(); } catch { c(); } finally {\n      L")
+						sb.WriteString(strconv.Itoa(i))
+						sb.WriteString(": {\n        try { d(); } catch {\n")
+					}
+					sb.WriteString("          x = 1;\n          d();\n          x = 2;\n")
+					for i := stages - 1; i >= 0; i-- {
+						sb.WriteString("          x = 9;\n        } finally {\n          if (cond) { break L")
+						sb.WriteString(strconv.Itoa(i))
+						sb.WriteString("; } else { x = 8; }\n        }\n      }\n    }\n")
+					}
+					sb.WriteString("    x = 3;\n  } finally {\n    use(x);\n  }\n}\n")
+					return sb.String()
+				},
+				wantMin: 1, // only `x = 2` is immediately overwritten by `x = 9`
+			},
+			{
+				name: "deep labeled-finally break staircase stays linear",
+				build: func() string {
+					var sb strings.Builder
+					sb.WriteString("function run(a, cond, use) {\n  let x = 0;\n")
+					for i := range depth {
+						sb.WriteString("  L")
+						sb.WriteString(strconv.Itoa(i))
+						sb.WriteString(": { try { a(); } catch { x = ")
+						sb.WriteString(strconv.Itoa(i + 1))
+						sb.WriteString("; a(); } finally { if (cond) break L")
+						sb.WriteString(strconv.Itoa(i))
+						sb.WriteString(";\n")
+					}
+					sb.WriteString("  use(x);\n")
+					for range depth {
+						sb.WriteString("  } }\n")
+					}
+					sb.WriteString("  use(x);\n}\n")
+					return sb.String()
+				},
+				wantMin: 0,
+			},
+			{
+				name: "many parallel switch arms with nested catch-finally stay linear",
+				build: func() string {
+					const arms = 200
+					var sb strings.Builder
+					sb.WriteString("function run(a, b, c, d, c2, d2, pre2, g2, k, cond2, cond3, use) {\n  let x = 0;\n  try { a(); } catch {\n    try { b(); } catch { c(); } finally {\n      switch (k) {\n")
+					for i := range arms {
+						sb.WriteString("        case ")
+						sb.WriteString(strconv.Itoa(i))
+						sb.WriteString(": try { d(); x = 9; } catch { c2(); x = 9; } finally { L")
+						sb.WriteString(strconv.Itoa(i))
+						sb.WriteString(": { try { d2(); x = 9; } catch { if (cond3) { x = 7; pre2(); } else { g2(); x = 5; } x = 5; } finally { if (cond2) break L")
+						sb.WriteString(strconv.Itoa(i))
+						sb.WriteString("; else x = 6; } } } break;\n")
+					}
+					sb.WriteString("      }\n    }\n    x = 3;\n  } finally { use(x); }\n}\n")
+					return sb.String()
+				},
+				wantMin: 200, // one `x = 5` before `x = 5` per arm
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/pyramid.ts", PathKey: "/pyramid.ts"}, tc.build(), core.ScriptKindTS)
+				binder.BindSourceFile(sf)
+
+				var fnRoot *ast.Node
+				reads := make(map[*ast.Node]int)
+				var writes []VariableWrite
+				var walk func(*ast.Node)
+				walk = func(n *ast.Node) {
+					switch n.Kind {
+					case ast.KindFunctionDeclaration:
+						fnRoot = n
+					case ast.KindIdentifier:
+						if n.Text() == "x" {
+							switch n.Parent.Kind {
+							case ast.KindVariableDeclaration, ast.KindBinaryExpression:
+								writes = append(writes, VariableWrite{Node: n, Variable: 0})
+							default:
+								reads[n] = 0
+							}
+						}
+					}
+					n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+				}
+				walk(sf.AsNode())
+				dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{
+					Read:  func(n *ast.Node) bool { return n.Text() == "x" },
+					Write: func(n *ast.Node) bool { return n.Text() == "x" },
+				})
+				if len(dead) != tc.wantMin {
+					t.Fatalf("DeadWrites count = %d, want %d", len(dead), tc.wantMin)
+				}
+			})
 		}
 	})
 }
