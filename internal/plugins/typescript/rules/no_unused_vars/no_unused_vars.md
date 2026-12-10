@@ -110,11 +110,12 @@ scope, so their top-level bindings can be marked by the comment.
   `"react-native"`). Under automatic JSX runtimes, JSX no longer marks `React`
   or classic factory imports as used, while imports still needed for
   TypeScript's `JSX` types (such as `React.JSX` under `jsx: "preserve"`) remain
-  preserved. In classic and bare `preserve` JSX modes, factory imports are
-  preserved across nested scopes and even when declared after JSX usage. When no
-  `tsconfig.json` applies to a file, rslint falls back to TypeScript's default
-  `esnext` built-in types and `React` factory while still honoring per-file JSX
-  comments and `settings.react`.
+  preserved. In classic JSX (or `jsx: "preserve"` without an automatic runtime
+  override), factory imports stay preserved even when used inside nested
+  functions or declared later in the file. When no `tsconfig.json` applies to a
+  file, rslint falls back to TypeScript's default `esnext` built-in types and
+  `React` factory while still honoring per-file JSX comments and
+  `settings.react`.
 - **Safer autofix for JSX imports**: With `enableAutofixRemoval.imports`, rslint
   still reports unused imports as usual, but offers their removal as a
   suggestion instead of applying `--fix` when deleting the import could break
@@ -127,7 +128,7 @@ scope, so their top-level bindings can be marked by the comment.
   normally:
 
   ```tsx
-  // tsconfig.json: { "compilerOptions": { "jsx": "react", "jsxFactory": "h" } }
+  // Linted without tsconfig.json (project build uses { "jsx": "react", "jsxFactory": "h" })
   import { h, type Props } from './factory.js'; // `Props` autofixed; `h` suggested only
   export const root = <div />;
   ```
@@ -136,9 +137,8 @@ scope, so their top-level bindings can be marked by the comment.
   import would leave a JSX file with no `import` or `export` statements — which
   can turn the file into a script and drop TypeScript's automatic `jsx-runtime`
   import (for example under `moduleDetection: "legacy"` or when linting without
-  a `tsconfig.json`) — rslint withholds `--fix` removal (and also omits the
-  whole-declaration removal suggestion when `tsconfig.json` confirms automatic
-  JSX).
+  a `tsconfig.json`) — rslint skips `--fix` (and does not offer to delete the
+  entire import when `tsconfig.json` uses automatic JSX).
 
 - **Preserving `// @ts-expect-error` and `// @ts-ignore` directives**: With
   `enableAutofixRemoval.imports`, if removing an unused import or specifier
@@ -153,7 +153,7 @@ scope, so their top-level bindings can be marked by the comment.
   than applied automatically by `--fix`, avoiding `TS2304` errors under
   `checkJs`.
 - **Safer and cleaner import removal edits**: Removing an unused namespace
-  binding from a combined default import (`import Used, * as Unused from 'm'`)
+  import from a combined default import (`import Used, * as Unused from 'm'`)
   keeps the used default import (`import Used from 'm'`) instead of deleting the
   entire declaration. Removing the first named specifier in braces also cleans
   up the space after its comma (`import { Used } from 'm'` instead of

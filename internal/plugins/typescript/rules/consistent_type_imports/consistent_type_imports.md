@@ -86,22 +86,19 @@ type Model = import('./models').Model;
 
 ## Differences from ESLint
 
-The pinned upstream implementation stores module sources in a plain JavaScript
-object, so imports from `"constructor"`, `"toString"`, `"__proto__"`, or
-`"hasOwnProperty"` throw while linting. The Go map intentionally handles these
-names normally and still reports and fixes the import.
-
-With `"inline-type-imports"`, rslint also emits a valid inline fix when an
-earlier default-only or default-plus-namespace value import from the same module
-causes the pinned upstream implementation to suppress its fix.
-
-For JSX files, rslint reads JSX settings from file comments (`@jsxRuntime`,
-`@jsxImportSource`, `@jsx`, `@jsxFrag`), `tsconfig.json`, and (when
-`tsconfig.json` is absent or leaves JSX to a bundler) `settings.react`. Under
-automatic JSX runtimes, JSX does not treat `React` or classic factories as
-runtime values, so type-only `React` imports are flagged as `import type`
-(without autofixing in JSX files linted without a `tsconfig.json`, where the
-project build may still emit classic JSX).
+- Imports from module specifiers matching `Object.prototype` property names
+  (such as `"constructor"`, `"toString"`, `"__proto__"`, or `"hasOwnProperty"`)
+  are reported and fixed normally instead of throwing while linting.
+- With `"inline-type-imports"`, rslint still provides an inline autofix when an
+  earlier default or default-plus-namespace value import from the same module is
+  present (where typescript-eslint skips the fix).
+- For JSX files, rslint reads JSX settings from file comments (`@jsxRuntime`,
+  `@jsxImportSource`, `@jsx`, `@jsxFrag`), `tsconfig.json`, and (when
+  `tsconfig.json` is absent or leaves JSX to a bundler) `settings.react`. Under
+  automatic JSX runtimes, JSX does not treat `React` or classic factories as
+  runtime values, so type-only `React` imports are flagged as `import type`
+  (without autofixing when linting without a `tsconfig.json`, where the build
+  may still emit classic JSX).
 
 ## Original Documentation
 
