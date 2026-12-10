@@ -22,6 +22,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -991,47 +992,156 @@ func TestSessionChtimesPreservesMetadataAndExtendedConfigSnapshots(t *testing.T)
 	}
 }
 
-func TestParallelProgramFSWriteRotatesGenerationTwiceAcrossEntryPoints(t *testing.T) {
+func buildTwoProjectSessionForMutationTest(t *testing.T, root string, base vfs.FS) (*Session, *lintprogram.Program) {
+	t.Helper()
+	previous := runtime.GOMAXPROCS(max(2, runtime.GOMAXPROCS(0)))
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previous)
+	})
+	writeProgramBuildFixture(t, root, map[string]string{
+		"a.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"b.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+		"b.ts":   "export const b = 1;\n",
+	})
+	session := NewSession(base)
+	set, err := session.BuildProjects(ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{root: projectConfig("a.json", "b.json")},
+		Scope:   AllDeclared,
+	})
+	if err != nil || set.Len() != 2 {
+		t.Fatalf("BuildProjects returned %d Programs, err %v", set.Len(), err)
+	}
+	entry := tspath.ResolvePath(root, "a.ts")
+	for _, p := range set.Programs() {
+		if p.GetSourceFile(entry) != nil {
+			return session, p
+		}
+	}
+	t.Fatalf("no Program contains %s", entry)
+	return nil, nil
+}
+
+func TestProgramFSWriteAcrossSnapshotRotation(t *testing.T) {
+	for _, rotateAt := range []string{"before-write", "during-write"} {
+		t.Run(rotateAt, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{"a.ts": "export const a = 1;\n"})
+			file := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "created.ts"))
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			wrappedOS := bundled.WrapFS(osvfs.FS())
+			disk := &parallelProgramTestFS{
+				FS: wrappedOS,
+				writeFile: func(path tspath.RootedFilePath, content string) error {
+					if path == file {
+						close(entered)
+						<-release
+					}
+					return wrappedOS.WriteFile(path, content)
+				},
+			}
+			session, published := buildTwoProjectSessionForMutationTest(t, root, disk)
+			writer := published.FS()
+			if rotateAt == "before-write" {
+				session.InvalidateSourceSnapshots()
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- writer.WriteFile(file, "export const created = 1;\n")
+			}()
+			<-entered
+			if rotateAt == "during-write" {
+				session.InvalidateSourceSnapshots()
+			}
+			existedBefore := writer.FileExists(file)
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if existedBefore || !session.FS().FileExists(file) || !session.context.compilerFS().FileExists(file) {
+				t.Fatalf("expected created.ts to appear after write: existedBefore=%t session=%t activeCompiler=%t",
+					existedBefore, session.FS().FileExists(file), session.context.compilerFS().FileExists(file))
+			}
+			text, ok := writer.ReadFile(file)
+			if !ok || text != "export const created = 1;\n" {
+				t.Fatalf("reading back the write returned (%q, %t)", text, ok)
+			}
+			if !writer.FileExists(file) {
+				t.Fatalf("writing Program filesystem read back %q but FileExists still returned false", text)
+			}
+		})
+	}
+}
+
+func TestSessionChtimesPreservesPublishedRealpath(t *testing.T) {
+	t.Run("uncached", func(t *testing.T) {
+		verifyChtimesPreservesPublishedRealpath(t, bundled.WrapFS(osvfs.FS()), true)
+	})
+	t.Run("default-cached-disk", func(t *testing.T) {
+		verifyChtimesPreservesPublishedRealpath(t, utils.NewCachedDiskFS(), false)
+	})
+}
+
+func verifyChtimesPreservesPublishedRealpath(t *testing.T, disk vfs.FS, expectLiveStatRefresh bool) {
+	t.Helper()
+
 	root := tspath.NormalizePath(t.TempDir())
-	targetFile := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "item.ts"))
-
-	// Layered Session.FS() vs compilerFS() entry points:
-	session := NewSession(bundled.WrapFS(osvfs.FS()))
-	session.context.enableConcurrentProgramQueries()
-	compilerFS, ok := session.context.compilerFS().(*parallelProgramFS)
-	if !ok {
-		t.Fatalf("compilerFS type = %T, want *parallelProgramFS", session.context.compilerFS())
+	writeProgramBuildFixture(t, root, map[string]string{
+		"a.ts":      `import { value } from "./linked/dep"; export { value };`,
+		"v1/dep.ts": "export const value = 1;",
+		"v2/dep.ts": "export const value = 2;",
+		"marker":    "",
+	})
+	linked := filepath.FromSlash(tspath.ResolvePath(root, "linked"))
+	v1Dir := filepath.FromSlash(tspath.ResolvePath(root, "v1"))
+	v2Dir := filepath.FromSlash(tspath.ResolvePath(root, "v2"))
+	if err := os.Symlink(v1Dir, linked); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	session, published := buildTwoProjectSessionForMutationTest(t, root, disk)
+	dep := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "linked/dep.ts"))
+	marker := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "marker"))
+	source := published.GetSourceFile(dep.AsString())
+	if source == nil || source.Text() != "export const value = 1;" {
+		t.Fatal("published Program did not load v1")
+	}
+	v1 := published.FS().Realpath(dep)
+	if v1 != disk.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "v1/dep.ts"))) {
+		t.Fatalf("unexpected initial dependency path %s", v1)
+	}
+	initialMarkerStat := published.FS().Stat(marker)
+	if initialMarkerStat == nil {
+		t.Fatal("expected initial Stat on marker")
 	}
 
-	if err := session.FS().WriteFile(targetFile, "export const v = 1;\n"); err != nil {
-		t.Fatalf("Session.FS().WriteFile: %v", err)
+	if err := os.Remove(linked); err != nil {
+		t.Fatal(err)
 	}
-	if got := compilerFS.rotations.Load(); got != 2 {
-		t.Fatalf("Session.FS().WriteFile rotated parallelProgramFS %d times, want 2", got)
+	if err := os.Symlink(v2Dir, linked); err != nil {
+		t.Fatal(err)
 	}
-
-	if err := compilerFS.WriteFile(targetFile, "export const v = 2;\n"); err != nil {
-		t.Fatalf("compilerFS.WriteFile: %v", err)
-	}
-	if got := compilerFS.rotations.Load(); got != 4 {
-		t.Fatalf("compilerFS.WriteFile rotated parallelProgramFS %d additional times, want 2 (total=%d, want 4)", got-2, got)
+	if got := published.FS().Realpath(dep); got != v1 {
+		t.Fatalf("dependency path changed before Chtimes: %s", got)
 	}
 
-	now := time.Now().Truncate(time.Second)
-	if err := compilerFS.Chtimes(tspath.RootedPathFromAbsolute(targetFile.AsString()), now, now); err != nil {
-		t.Fatalf("compilerFS.Chtimes: %v", err)
+	updatedTime := initialMarkerStat.ModTime().Add(2 * time.Hour).Truncate(time.Second)
+	if err := session.FS().Chtimes(marker, updatedTime, updatedTime); err != nil {
+		t.Fatal(err)
 	}
-	if got := compilerFS.rotations.Load(); got != 6 {
-		t.Fatalf("compilerFS.Chtimes rotated parallelProgramFS %d additional times, want 2 (total=%d, want 6)", got-4, got)
+	gotStat := published.FS().Stat(marker)
+	wantStat := disk.Stat(marker)
+	if gotStat == nil || wantStat == nil || !gotStat.ModTime().Equal(wantStat.ModTime()) {
+		t.Fatalf("published Program Stat(marker) ModTime = %v, want disk parity %v", gotStat, wantStat)
 	}
-
-	// Standalone parallelProgramFS entry point:
-	standalone := newParallelProgramFS(osvfs.FS())
-	if err := standalone.WriteFile(targetFile, "export const v = 3;\n"); err != nil {
-		t.Fatalf("standalone.WriteFile: %v", err)
+	if expectLiveStatRefresh && !gotStat.ModTime().Equal(updatedTime) {
+		t.Fatalf("published Program Stat(marker) ModTime = %v, want %v", gotStat.ModTime(), updatedTime)
 	}
-	if got := standalone.rotations.Load(); got != 2 {
-		t.Fatalf("standalone.WriteFile rotated parallelProgramFS %d times, want 2", got)
+	source = published.GetSourceFile(dep.AsString())
+	if source == nil || source.Text() != "export const value = 1;" {
+		t.Fatal("published Program lost its v1 dependency after Chtimes")
+	}
+	if got := published.FS().Realpath(dep); got != v1 {
+		t.Fatalf("touching marker moved published dependency from %s to %s while AST still contains %q", v1, got, source.Text())
 	}
 }
 

@@ -23,8 +23,8 @@ import (
 // responsibility of the wrapped VFS.
 type parallelProgramFS struct {
 	vfs.FS
-	generation atomic.Pointer[parallelFSGeneration]
-	rotations  atomic.Uint64
+	generation     atomic.Pointer[parallelFSGeneration]
+	statGeneration atomic.Pointer[cachedvfs.FS]
 }
 
 type parallelFSGeneration struct {
@@ -43,6 +43,7 @@ var _ vfs.FS = (*parallelProgramFS)(nil)
 func newParallelProgramFS(fs vfs.FS) *parallelProgramFS {
 	result := &parallelProgramFS{FS: fs}
 	result.generation.Store(newParallelFSGeneration(fs))
+	result.statGeneration.Store(cachedvfs.From(fs))
 	return result
 }
 
@@ -64,23 +65,38 @@ func (f *parallelProgramFS) currentGeneration() *parallelFSGeneration {
 	}
 }
 
-func (f *parallelProgramFS) invalidate() {
-	f.generation.Store(newParallelFSGeneration(f.FS))
-	f.rotations.Add(1)
-}
-
-func (f *parallelProgramFS) delegatesMutationInvalidation() bool {
-	meta, ok := f.FS.(*programMetadataFS)
-	return ok && meta.parallelFS.Load() == f
-}
-
-func (f *parallelProgramFS) mutate(op func() error) error {
-	if f.delegatesMutationInvalidation() {
-		return op()
+func (f *parallelProgramFS) currentStatGeneration() *cachedvfs.FS {
+	for {
+		if stat := f.statGeneration.Load(); stat != nil {
+			return stat
+		}
+		stat := cachedvfs.From(f.FS)
+		if f.statGeneration.CompareAndSwap(nil, stat) {
+			return stat
+		}
 	}
-	f.invalidate()
-	defer f.invalidate()
-	return op()
+}
+
+func (f *parallelProgramFS) invalidateScope(full bool) {
+	f.statGeneration.Store(cachedvfs.From(f.FS))
+	if full {
+		f.generation.Store(newParallelFSGeneration(f.FS))
+	}
+}
+
+func (f *parallelProgramFS) mutate(
+	full bool,
+	metaOp func(*programMetadataFS) error,
+	directOp func() error,
+) error {
+	if meta, ok := f.FS.(*programMetadataFS); ok {
+		return meta.mutateFrom(f, full, func() error {
+			return metaOp(meta)
+		})
+	}
+	f.invalidateScope(full)
+	defer f.invalidateScope(full)
+	return directOp()
 }
 
 func (f *parallelProgramFS) SourceSnapshotFS() vfs.FS {
@@ -107,31 +123,39 @@ func (f *parallelProgramFS) GetAccessibleEntries(path tspath.RootedDirectoryPath
 }
 
 func (f *parallelProgramFS) Stat(path tspath.RootedPath) vfs.FileInfo {
-	return f.currentGeneration().cached.Stat(path)
+	return f.currentStatGeneration().Stat(path)
 }
 
 func (f *parallelProgramFS) WriteFile(path tspath.RootedFilePath, data string) error {
-	return f.mutate(func() error {
-		return f.FS.WriteFile(path, data)
-	})
+	return f.mutate(
+		true,
+		func(meta *programMetadataFS) error { return meta.FS.WriteFile(path, data) },
+		func() error { return f.FS.WriteFile(path, data) },
+	)
 }
 
 func (f *parallelProgramFS) AppendFile(path tspath.RootedFilePath, data string) error {
-	return f.mutate(func() error {
-		return f.FS.AppendFile(path, data)
-	})
+	return f.mutate(
+		true,
+		func(meta *programMetadataFS) error { return meta.FS.AppendFile(path, data) },
+		func() error { return f.FS.AppendFile(path, data) },
+	)
 }
 
 func (f *parallelProgramFS) Remove(path tspath.RootedPath) error {
-	return f.mutate(func() error {
-		return f.FS.Remove(path)
-	})
+	return f.mutate(
+		true,
+		func(meta *programMetadataFS) error { return meta.FS.Remove(path) },
+		func() error { return f.FS.Remove(path) },
+	)
 }
 
 func (f *parallelProgramFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
-	return f.mutate(func() error {
-		return f.FS.Chtimes(path, aTime, mTime)
-	})
+	return f.mutate(
+		false,
+		func(meta *programMetadataFS) error { return meta.FS.Chtimes(path, aTime, mTime) },
+		func() error { return f.FS.Chtimes(path, aTime, mTime) },
+	)
 }
 
 func (f *parallelProgramFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
