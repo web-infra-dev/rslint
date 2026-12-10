@@ -758,6 +758,129 @@ func TestNoDeprecatedCommonNameGlobalLocationExercisesFirstLookup(t *testing.T) 
 	}
 }
 
+func buildInterfaceHeaderCatalogSource(headerComment string, fieldCount int) string {
+	var src strings.Builder
+	src.WriteString(headerComment)
+	src.WriteString("\nexport interface Catalog {\n")
+	for i := range fieldCount {
+		fmt.Fprintf(&src, "  field%d: string;\n", i)
+	}
+	src.WriteString("}\nconst keys = Object.keys({});\nexport const serialized = JSON.stringify(keys);\n")
+	return src.String()
+}
+
+func TestSourceDeprecationIndexInterfaceHeaderScansAndEntries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("interface-header-scanned-once-as-field-count-grows", func(t *testing.T) {
+		t.Parallel()
+		header := "/** " + strings.Repeat("Usage examples. ", 256) + "*/"
+		for _, fieldCount := range []int{1, 10, 1000} {
+			rootDir := fixtures.GetRootDir()
+			virtualFiles := map[string]string{
+				tspath.ResolvePath(rootDir.Dir, "main.ts"): buildInterfaceHeaderCatalogSource(header, fieldCount),
+			}
+			fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+			host := utils.CreateCompilerHost(rootDir.Dir, fs)
+			compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+			if err != nil {
+				t.Fatalf("fieldCount=%d: failed to create program: %v", fieldCount, err)
+			}
+			sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+			if sf == nil {
+				t.Fatalf("fieldCount=%d: failed to resolve main.ts", fieldCount)
+			}
+			tc, release := compilerProgram.GetTypeCheckerForFile(t.Context(), sf)
+			state := newSourceDeprecationState(tc, sf)
+			scans := 0
+			state.ensureIndexedWithObserver(func(_ *ast.Node) {
+				scans++
+			})
+			release()
+
+			if scans != 1 {
+				t.Fatalf("fieldCount=%d: expected interface JSDoc header to be scanned once, got %d scans", fieldCount, scans)
+			}
+			if len(state.declsByName) != 0 {
+				t.Fatalf("fieldCount=%d: expected 0 indexed names for non-deprecated header, got %d", fieldCount, len(state.declsByName))
+			}
+			if parsed := countEagerJSDoc(sf); parsed != 0 {
+				t.Fatalf("fieldCount=%d: expected 0 JSDoc comments parsed, got %d", fieldCount, parsed)
+			}
+		}
+	})
+
+	t.Run("deprecated-interface-header-indexes-only-interface-name", func(t *testing.T) {
+		t.Parallel()
+		for _, header := range []string{
+			"/** @deprecated Use NextCatalog. */",
+			"/** @deprecated: Use NextCatalog. */",
+		} {
+			rootDir := fixtures.GetRootDir()
+			virtualFiles := map[string]string{
+				tspath.ResolvePath(rootDir.Dir, "main.ts"): buildInterfaceHeaderCatalogSource(header, 1000),
+			}
+			fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+			host := utils.CreateCompilerHost(rootDir.Dir, fs)
+			compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+			if err != nil {
+				t.Fatalf("header=%q: failed to create program: %v", header, err)
+			}
+			sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+			if sf == nil {
+				t.Fatalf("header=%q: failed to resolve main.ts", header)
+			}
+			tc, release := compilerProgram.GetTypeCheckerForFile(t.Context(), sf)
+			state := newSourceDeprecationState(tc, sf)
+			scans := 0
+			state.ensureIndexedWithObserver(func(_ *ast.Node) {
+				scans++
+			})
+			release()
+
+			if scans > 1 {
+				t.Fatalf("header=%q: expected at most 1 trivia scan, got %d", header, scans)
+			}
+			if len(state.declsByName) != 1 || len(state.declsByName["Catalog"]) != 1 {
+				t.Fatalf("header=%q: expected only Catalog to be indexed (1 entry), got %d entries (Catalog=%d)", header, len(state.declsByName), len(state.declsByName["Catalog"]))
+			}
+		}
+	})
+
+	t.Run("multi-declarator-variable-statement-scans-header-once", func(t *testing.T) {
+		t.Parallel()
+		const source = "/** @deprecated: Use nextVal instead. */\nexport const oldVal = 1, secondVal = 2, thirdVal = 3;\n"
+		rootDir := fixtures.GetRootDir()
+		virtualFiles := map[string]string{
+			tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
+		}
+		fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := utils.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("failed to create program: %v", err)
+		}
+		sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+		if sf == nil {
+			t.Fatal("failed to resolve main.ts")
+		}
+		tc, release := compilerProgram.GetTypeCheckerForFile(t.Context(), sf)
+		defer release()
+
+		state := newSourceDeprecationState(tc, sf)
+		scans := 0
+		state.ensureIndexedWithObserver(func(_ *ast.Node) {
+			scans++
+		})
+		if scans != 1 {
+			t.Fatalf("expected 1 trivia scan on VariableStatement, got %d", scans)
+		}
+		if len(state.declsByName) != 1 || len(state.declsByName["oldVal"]) != 1 {
+			t.Fatalf("expected only oldVal to be indexed, got %#v", state.declsByName)
+		}
+	})
+}
+
 func TestNoDeprecatedJsxClosingTagSpine(t *testing.T) {
 	t.Parallel()
 
@@ -1017,4 +1140,20 @@ func BenchmarkNoDeprecatedCommonNameRecords(b *testing.B) {
 	source.WriteString("];\n")
 	source.WriteString("export const currentHref = location.href;\n")
 	benchmarkNoDeprecatedSingleFile(b, source.String(), 0)
+}
+
+func BenchmarkNoDeprecatedInterfaceHeader(b *testing.B) {
+	prose4K := strings.Repeat("Usage examples. ", 256)
+	for _, tc := range []struct {
+		name   string
+		header string
+	}{
+		{"Plain4K", "/*  " + prose4K + "*/"},
+		{"JSDoc4K", "/** " + prose4K + "*/"},
+		{"DeprecatedInterface", "/** @deprecated Use NextCatalog. */"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			benchmarkNoDeprecatedSingleFile(b, buildInterfaceHeaderCatalogSource(tc.header, 1000), 0)
+		})
+	}
 }

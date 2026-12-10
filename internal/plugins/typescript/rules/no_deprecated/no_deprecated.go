@@ -353,38 +353,36 @@ func hasDeprecatedTag(node *ast.Node) bool {
 	return ast.GetJSDocDeprecatedTag(target) != nil
 }
 
-func nodeJSDocTriviaContainsDeprecated(node *ast.Node) bool {
-	for current := node; current != nil; current = current.Parent {
-		if current.Flags&ast.NodeFlagsHasJSDoc != 0 {
-			sourceFile := ast.GetSourceFileOfNode(current)
-			if sourceFile == nil {
-				return true
-			}
-			text := sourceFile.Text()
-			pos := current.Pos()
-			if pos >= 0 && pos < len(text) {
-				triviaEnd := min(scanner.SkipTrivia(text, pos), current.End(), len(text))
-				if triviaEnd > pos && strings.Contains(text[pos:triviaEnd], "@deprecated") {
-					return true
-				}
-			}
-		}
-		if current.Kind == ast.KindSourceFile {
-			break
-		}
+func nodeJSDocTriviaContainsDeprecated(target *ast.Node, onTriviaScan func(*ast.Node)) bool {
+	if target == nil || target.Flags&ast.NodeFlagsHasJSDoc == 0 {
+		return false
 	}
-	return false
+	sourceFile := ast.GetSourceFileOfNode(target)
+	if sourceFile == nil {
+		return true
+	}
+	if onTriviaScan != nil {
+		onTriviaScan(target)
+	}
+	text := sourceFile.Text()
+	pos := target.Pos()
+	if pos < 0 || pos >= len(text) {
+		return false
+	}
+	triviaEnd := min(scanner.SkipTrivia(text, pos), target.End(), len(text))
+	return triviaEnd > pos && strings.Contains(text[pos:triviaEnd], "@deprecated")
 }
 
-func mayHaveDeprecatedDeclaration(node *ast.Node) bool {
+func mayHaveDeprecatedDeclaration(node *ast.Node, onTriviaScan func(*ast.Node)) bool {
 	if node == nil {
 		return false
 	}
-	if node.Flags&ast.NodeFlagsPossiblyContainsDeprecatedTag != 0 ||
-		ast.GetCombinedNodeFlags(node)&ast.NodeFlagsPossiblyContainsDeprecatedTag != 0 {
+	target := jsdocNodeForDeclaration(node)
+	if target.Flags&ast.NodeFlagsPossiblyContainsDeprecatedTag != 0 ||
+		(node.Kind != ast.KindVariableDeclaration && ast.GetCombinedNodeFlags(node)&ast.NodeFlagsPossiblyContainsDeprecatedTag != 0) {
 		return true
 	}
-	if nodeJSDocTriviaContainsDeprecated(node) {
+	if nodeJSDocTriviaContainsDeprecated(target, onTriviaScan) {
 		return true
 	}
 	return hasDeprecatedTagInSource(node)
@@ -1778,6 +1776,10 @@ func (s *sourceDeprecationState) streamLookup(
 }
 
 func (s *sourceDeprecationState) ensureIndexed() {
+	s.ensureIndexedWithObserver(nil)
+}
+
+func (s *sourceDeprecationState) ensureIndexedWithObserver(onTriviaScan func(*ast.Node)) {
 	if s.indexed {
 		return
 	}
@@ -1792,7 +1794,7 @@ func (s *sourceDeprecationState) ensureIndexed() {
 			return false
 		}
 		nameNode := declarationNameNode(node)
-		if nameNode == nil || !mayHaveDeprecatedDeclaration(node) {
+		if nameNode == nil || !mayHaveDeprecatedDeclaration(node, onTriviaScan) {
 			return false
 		}
 		key := normalizeComparableName(nodeNameText(nameNode))
