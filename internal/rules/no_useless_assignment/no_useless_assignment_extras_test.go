@@ -216,8 +216,305 @@ console.log(v);
 v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
 			{Code: `/* exported v */
 { var v = 1; console.log(v); v = 2; }`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
+			// ---- Safe-read sibling branches vs potentially throwing sibling branches inside `try` ----
+			// An unresolved global, TDZ read, `with` lookup, unary/binary coercion,
+			// destructuring, or call in a sibling branch can throw and reach `catch`.
+			{Code: `export function run(this: unknown, fail: () => never) {
+  var saved = 1;
+  try {
+    if (this) {
+      var saved = 2;
+      return fail();
+    }
+    return undeclaredGlobal;
+  } catch {
+    return saved;
+  }
+}`},
+			{Code: `export function run(this: unknown, fail: () => never) {
+  var saved = 1;
+  try {
+    if (this) {
+      var saved = 2;
+      return fail();
+    }
+    return tdzVar;
+    const tdzVar = 42;
+  } catch {
+    return saved;
+  }
+}`},
+			{Code: `function run(this: unknown, obj: any, fail: () => never) {
+  var saved = 1;
+  const value = 42;
+  with (obj) {
+    try {
+      if (this) {
+        var saved = 2;
+        return fail();
+      }
+      return value;
+    } catch {
+      return saved;
+    }
+  }
+}`},
+			{Code: `export function run(this: unknown, fail: () => never, value: unknown) {
+  var saved = 1;
+  try {
+    if (this) {
+      var saved = 2;
+      return fail();
+    }
+    return +value;
+  } catch {
+    return saved;
+  }
+}`},
+			{Code: `export function run(this: unknown, fail: () => never, value: unknown) {
+  var saved = 1;
+  try {
+    if (this) {
+      var saved = 2;
+      return fail();
+    }
+    return (value as any) + 1;
+  } catch {
+    return saved;
+  }
+}`},
+			{Code: `export function run(this: unknown, fail: () => never, value: any) {
+  var saved = 1;
+  try {
+    if (this) {
+      var saved = 2;
+      return fail();
+    }
+    const [first] = value;
+    return first;
+  } catch {
+    return saved;
+  }
+}`},
+			{Code: `export function run(this: unknown, fail1: () => never, fail2: () => never) {
+  var saved = 1;
+  try {
+    if (this) {
+      var saved = 2;
+      return fail1();
+    }
+    return fail2();
+  } catch {
+    return saved;
+  }
+}`},
+			// ---- Class static initializers run synchronously after computed keys ----
+			// Computed keys evaluate before static initializers, so `[h]()` observes `h = 1`.
+			{Code: `function f() {
+  let h = 1;
+  class View {
+    static a = (h = 2);
+    [h]() {}
+  }
+  return h;
+}`},
+			// Deferred class members (instance fields, static getters, closures in
+			// static fields, classes inside arrows) still capture outer variables.
+			{Code: `function f(first: any, next: any) {
+  let h = first;
+  class View {
+    static fn = () => h();
+  }
+  h = next;
+  return View;
+}`},
+			{Code: `function f(first: any, next: any) {
+  let h = first;
+  class View {
+    static get v() { return h; }
+  }
+  h = next;
+  return View;
+}`},
+			{Code: `function f(first: any, next: any) {
+  let h = first;
+  const make = () => class { static v = h; };
+  h = next;
+  return make;
+}`},
+			// An exception thrown inside a static block propagates to an enclosing try/catch.
+			{Code: `function f(cond: boolean) {
+  let h = 1;
+  try {
+    class View {
+      static {
+        if (cond) throw new Error();
+        h = 2;
+      }
+    }
+    void View;
+  } catch {
+    return h;
+  }
+  return h;
+}`},
+			// `/* exported */` still keeps script globals untracked even when read in static {}.
+			{Code: `/* exported v */
+let v = 1;
+class C {
+  static {
+    void v;
+  }
+}
+v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
 		},
 		[]rule_tester.InvalidTestCase{
+			// ---- Provably safe local reads in sibling branch do not hide dead assignment before `try` ----
+			{
+				Code: `export function run(this: unknown, fail: () => never) {
+  var saved = 1;
+  try {
+    if (this) {
+      var saved = 2;
+      return fail();
+    }
+    const value = 42;
+    return value;
+  } catch {
+    return saved;
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 2, Column: 7, EndLine: 2, EndColumn: 12},
+				},
+			},
+			{
+				Code: `export function run(this: unknown, fail: () => never, param: number) {
+  var saved = 1;
+  try {
+    if (this) {
+      var saved = 2;
+      return fail();
+    }
+    let a = -1;
+    var b = 1 + 2;
+    const c = a, d = c;
+    return param === b ? d : undefined;
+  } catch {
+    return saved;
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 2, Column: 7, EndLine: 2, EndColumn: 12},
+				},
+			},
+			// ---- Synchronous class static field initializers and static blocks ----
+			{
+				Code: `function render(first: any, next: any) {
+  let h = first;
+  class View { static view = h(); }
+  h = next;
+  return View;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 4, Column: 3, EndLine: 4, EndColumn: 4},
+				},
+			},
+			{
+				Code: `function render(first: any, next: any) {
+  let h = first;
+  class View { static { void h; } }
+  h = next;
+  return View;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 4, Column: 3, EndLine: 4, EndColumn: 4},
+				},
+			},
+			{
+				Code: `function render(first: any, next: any) {
+  let h = first;
+  class View { static { h = next; } }
+  return h;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 2, Column: 7, EndLine: 2, EndColumn: 8},
+				},
+			},
+			{
+				Code: `function render(first: any, next: any) {
+  let h = first;
+  class View { static accessor view = h(); }
+  h = next;
+  return View;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 4, Column: 3, EndLine: 4, EndColumn: 4},
+				},
+			},
+			// Computed keys execute before static initializers, so `h = 1` is dead and `h = 2` is read by `static v`.
+			{
+				Code: `function f() {
+  let h = 1;
+  class View {
+    static v = h;
+    [h = 2]() {}
+  }
+  return View;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 2, Column: 7, EndLine: 2, EndColumn: 8},
+				},
+			},
+			// Static block inside an instance field initializer runs in the instance field's root.
+			{
+				Code: `class Outer {
+  p = class Inner {
+    static {
+      let v = 1;
+      g(v);
+      v = 2;
+    }
+  };
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 6, Column: 7, EndLine: 6, EndColumn: 8},
+				},
+			},
+			// `var` inside `static {}` has its own var scope distinct from outer `var`.
+			{
+				Code: `function f() {
+  var v = 1;
+  g(v);
+  class C {
+    static {
+      var v = 2;
+      g(v);
+      v = 3;
+    }
+  }
+  v = 4;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 8, Column: 7, EndLine: 8, EndColumn: 8},
+					{MessageId: "unnecessaryAssignment", Line: 11, Column: 3, EndLine: 11, EndColumn: 4},
+				},
+			},
+			// `var` inside `static {}` is not a script global, so `/* exported v */` does not silence it.
+			{
+				Code: `/* exported v */
+class C {
+  static {
+    var v = 1;
+    console.log(v);
+    v = 2;
+  }
+}`,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 6, Column: 5, EndLine: 6, EndColumn: 6},
+				},
+			},
 			// ---- `/* exported */` names the global scope, so a block or
 			// function binding of the same name stays trackable, and a module's
 			// top-level binding is out of the directive's reach entirely ----
@@ -1002,6 +1299,65 @@ export function render(this: unknown, h: any, fail: () => never) {
 }`,
 			Tsx: true,
 		},
+		// Static JSX initializer reads `h` synchronously; without a later dead write, `let h = first` is live.
+		{
+			Code: `/** @jsx h */
+function render(first: any) {
+  let h = first;
+  class View { static view = <div />; }
+  return View;
+}`,
+			Tsx: true,
+		},
+		// Static JSX inside a `try` block can throw before a later static write, keeping `let h = first` live.
+		{
+			Code: `/** @jsx h */
+function render(first: any, next: any) {
+  let h = first;
+  try {
+    class View {
+      static a = <div />;
+      static b = (h = next);
+    }
+    void View;
+  } catch {
+    return h;
+  }
+  return h;
+}`,
+			Tsx: true,
+		},
+		// Deferred JSX inside a static arrow or static getter still captures outer `h`.
+		{
+			Code: `/** @jsx h */
+function render(first: any, next: any) {
+  let h = first;
+  class View { static fn = () => <div />; }
+  h = next;
+  return View;
+}`,
+			Tsx: true,
+		},
+		{
+			Code: `/** @jsx h */
+function render(first: any, next: any) {
+  let h = first;
+  class View { static get view() { return <div />; } }
+  h = next;
+  return View;
+}`,
+			Tsx: true,
+		},
+		{
+			Code: `/** @jsx h */
+function render(first: any, next: any) {
+  let h = first;
+  const make = () => class { static view = <div />; };
+  h = next;
+  return make;
+}`,
+			Tsx: true,
+		},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -1189,6 +1545,77 @@ function render(make1: any) {
 			Settings: map[string]any{"react": map[string]any{"pragma": "   "}},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unnecessaryAssignment", Line: 4, Column: 3},
+			},
+		},
+		// Static JSX field initializer and static block execute synchronously during class definition,
+		// so a reassignment to the factory afterward is dead.
+		{
+			Code: `/** @jsx h */
+function render(first: any, next: any) {
+  let h = first;
+  void h;
+  class View { static view = <div />; }
+  h = next;
+  return View;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 6, Column: 3},
+			},
+		},
+		{
+			Code: `/** @jsx h */
+function render(first: any, next: any) {
+  let h = first;
+  class View { static view = <div />; }
+  h = next;
+  return View;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 5, Column: 3},
+			},
+		},
+		{
+			Code: `/** @jsx h */
+function render(first: any, next: any) {
+  let h = first;
+  void h;
+  class View { static { void <div />; } }
+  h = next;
+  return View;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 6, Column: 3},
+			},
+		},
+		{
+			Code: `/** @jsx h */
+function render(first: any, next: any) {
+  let h = first;
+  class View { static accessor view = <div />; }
+  h = next;
+  return View;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 5, Column: 3},
+			},
+		},
+		{
+			Code: `/** @jsx h */
+class View {
+  static {
+    let h = make1();
+    const el = <div />;
+    h = make2();
+    console.log(el);
+  }
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 6, Column: 5},
 			},
 		},
 	}

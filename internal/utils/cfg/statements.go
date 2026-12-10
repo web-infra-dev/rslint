@@ -107,7 +107,7 @@ func (b *Builder[E]) variableDeclarationList(list *ast.Node) {
 	}
 	for _, decl := range declList.Declarations.Nodes {
 		b.variableDeclaration(decl)
-		if b.branches != nil && list.Flags&ast.NodeFlagsBlockScoped != 0 &&
+		if (b.branches != nil || b.safeRead != nil) && list.Flags&ast.NodeFlagsBlockScoped != 0 &&
 			(ast.IsVarUsing(list) || ast.IsVarAwaitUsing(list)) {
 			b.firstThrowableFork()
 		}
@@ -130,7 +130,7 @@ func (b *Builder[E]) variableDeclaration(node *ast.Node) {
 		// Run-time evaluation order: the initializer produces the value
 		// first, then the pattern binds element by element.
 		b.expr(decl.Initializer)
-		if b.branches != nil {
+		if b.branches != nil || b.safeRead != nil {
 			b.firstThrowableFork()
 		}
 		b.patternBind(name)
@@ -289,7 +289,7 @@ func (b *Builder[E]) forStatement(node *ast.Node) {
 func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 	stmt := node.AsForInOrOfStatement()
 	b.expr(stmt.Expression)
-	if b.branches != nil && node.Kind == ast.KindForOfStatement {
+	if (b.branches != nil || b.safeRead != nil) && node.Kind == ast.KindForOfStatement {
 		b.firstThrowableFork()
 	}
 
@@ -425,7 +425,11 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 	if hasFinally {
 		frame.finallyEntry = b.newBlock()
 	}
+	depth := len(b.tryStack)
 	b.tryStack = append(b.tryStack, frame)
+	if depth < 64 {
+		b.cur.thrownMask &^= uint64(1) << depth
+	}
 
 	b.statement(stmt.TryBlock)
 
@@ -439,8 +443,10 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		b.link(b.cur, frame.catchEntry)
 		normalEnds = append(normalEnds, b.cur)
 		frame.position = posCatch
-		frame.thrownAfter = nil
-		frame.thrownEvents = 0
+		frame.thrownForked = false
+		if depth < 64 {
+			frame.catchEntry.thrownMask &^= uint64(1) << depth
+		}
 		b.enter(frame.catchEntry)
 		catchClause := stmt.CatchClause.AsCatchClause()
 		if catchClause.VariableDeclaration != nil {

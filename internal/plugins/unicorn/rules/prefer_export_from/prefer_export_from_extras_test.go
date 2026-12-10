@@ -741,45 +741,87 @@ func TestPreferExportFromJSDocNoUnusedLocals(t *testing.T) {
 func TestPreferExportFromSyntaxOnlyReactSettings(t *testing.T) {
 	// Without a tsconfig / TypeChecker (`parserOptions.project: false`),
 	// `settings.react.runtime: "automatic"` still reports the re-export but
-	// withholds the autofix that would remove local `React`, preventing TS7026
-	// (under `jsx: "preserve"` with `React.JSX`) or TS2874 (under `jsx: "react"`).
-	rootDir := "/virtual-prefer-export-from-syntax-only"
-	fileName := tspath.ResolvePath(rootDir, "app.tsx")
-	code := "import * as React from './factory.js';\nexport { React };\nexport const view = <box />;\n"
-	fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
-	prog, err := program.NewFromRoots(program.RootOptions{
-		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(rootDir, fs),
-		CompilerOptions: program.SourceOnlyCompilerOptions(),
-		SingleThreaded:  true,
-	})
-	if err != nil {
-		t.Fatalf("NewFromRoots: %v", err)
-	}
+	// withholds autofixes that would remove a local import or `export const`
+	// alias that an unseen classic/preserve tsconfig may still require for JSX
+	// emit (`TS2874`) or its `JSX` type namespace (`TS7026`).
+	for _, tc := range []struct {
+		name      string
+		code      string
+		options   map[string]any
+		wantFixed bool
+	}{
+		{
+			name:      "re-exported namespace import React withholds autofix",
+			code:      "import * as React from './factory.js';\nexport { React };\nexport const view = <box />;\n",
+			options:   map[string]any{"checkUsedVariables": false},
+			wantFixed: false,
+		},
+		{
+			name:      "exported const React alias with surviving import withholds autofix",
+			code:      "import { runtime } from './factory.js';\nexport const React = runtime;\nvoid runtime;\nconst Box = () => null;\nexport const view = <Box />;\n",
+			wantFixed: false,
+		},
+		{
+			name:      "exported const matching @jsx pragma withholds autofix",
+			code:      "/** @jsx h */\nimport { runtime } from './factory.js';\nexport const h = runtime;\nvoid runtime;\nexport const view = <div />;\n",
+			wantFixed: false,
+		},
+		{
+			name:      "exported const unrelated to explicit @jsx pragma still autofixes without fragments",
+			code:      "/** @jsx h */\nimport { runtime } from './factory.js';\nexport const React = runtime;\nvoid runtime;\nexport const view = <div />;\n",
+			wantFixed: true,
+		},
+		{
+			name:      "exported const alias with shorthand fragment and unknown @jsxFrag withholds autofix",
+			code:      "/** @jsx h */\nimport { runtime } from './factory.js';\nexport const Frag = runtime;\nvoid runtime;\nexport const view = <></>;\n",
+			wantFixed: false,
+		},
+		{
+			name:      "explicit @jsxRuntime automatic still autofixes exported const React alias",
+			code:      "/** @jsxRuntime automatic */\nimport { runtime } from './factory.js';\nexport const React = runtime;\nvoid runtime;\nexport const view = <div />;\n",
+			wantFixed: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := "/virtual-prefer-export-from-syntax-only"
+			fileName := tspath.ResolvePath(rootDir, "app.tsx")
+			fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: tc.code})
+			prog, err := program.NewFromRoots(program.RootOptions{
+				RootFileNames:   []string{fileName},
+				Host:            utils.CreateCompilerHost(rootDir, fs),
+				CompilerOptions: program.SourceOnlyCompilerOptions(),
+				SingleThreaded:  true,
+			})
+			if err != nil {
+				t.Fatalf("NewFromRoots: %v", err)
+			}
 
-	lintRule := &prefer_export_from.PreferExportFromRule
-	options := rule_tester.ResolveTestCaseOptions(t, lintRule, map[string]any{"checkUsedVariables": false})
-	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program: prog,
-		File:    fileName,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:        lintRule.Name,
-				Severity:    rule.SeverityError,
-				Environment: &rule.RuleEnvironment{Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}}},
-				Run:         func(ctx rule.RuleContext) rule.RuleListeners { return lintRule.Run(ctx, options) },
-			}}
-		},
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAll,
-			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
-		},
-	})
-	if len(diagnostics) != 1 {
-		t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diagnostics), diagnostics)
-	}
-	if len(diagnostics[0].Fixes()) != 0 {
-		t.Fatalf("expected autofix to be withheld in syntax-only JSX mode, got %+v", diagnostics[0].Fixes())
+			lintRule := &prefer_export_from.PreferExportFromRule
+			options := rule_tester.ResolveTestCaseOptions(t, lintRule, tc.options)
+			var diagnostics []rule.RuleDiagnostic
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program: prog,
+				File:    fileName,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:        lintRule.Name,
+						Severity:    rule.SeverityError,
+						Environment: &rule.RuleEnvironment{Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}}},
+						Run:         func(ctx rule.RuleContext) rule.RuleListeners { return lintRule.Run(ctx, options) },
+					}}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandAll,
+					Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+				},
+			})
+			if len(diagnostics) != 1 {
+				t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diagnostics), diagnostics)
+			}
+			gotFixed := len(diagnostics[0].Fixes()) > 0
+			if gotFixed != tc.wantFixed {
+				t.Fatalf("hasFixes = %v, want %v (fixes=%+v)", gotFixed, tc.wantFixed, diagnostics[0].Fixes())
+			}
+		})
 	}
 }

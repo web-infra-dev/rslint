@@ -53,6 +53,7 @@ type Block[E any] struct {
 	hasIncoming  bool
 	final        bool
 	thrown       bool
+	thrownMask   uint64
 	cycleBarrier []bool
 	successors   [2]*Block[E]
 }
@@ -124,8 +125,7 @@ type tryFrame[E any] struct {
 	hasFinally   bool
 	catchEntry   *Block[E]
 	finallyEntry *Block[E]
-	thrownAfter  *Block[E]
-	thrownEvents int
+	thrownForked bool
 	thrownAny    bool
 	implicit     []*Block[E]
 	returnedAny  bool
@@ -160,8 +160,10 @@ type pendingJump[E any] struct {
 // Builder lays out a graph. Consumers only see it through their Hooks, where
 // Current and Emit are the operations that matter.
 type Builder[E any] struct {
-	hooks    Hooks[E]
-	branches *BranchAnalysis
+	hooks        Hooks[E]
+	branches     *BranchAnalysis
+	safeRead     func(*ast.Node) bool
+	inlineStatic bool
 
 	blocks      []*Block[E]
 	blockCount  int
@@ -177,7 +179,10 @@ type Builder[E any] struct {
 
 // Build lays out the control-flow graph of one code path root.
 func Build[E any](root *ast.Node, hooks Hooks[E]) *Graph[E] {
-	b := newBuilder(hooks, nil)
+	return newBuilder(hooks, nil).build(root)
+}
+
+func (b *Builder[E]) build(root *ast.Node) *Graph[E] {
 	b.visitRoot(root)
 	endReachable := b.cur.Reachable
 	if endReachable {
@@ -193,6 +198,9 @@ func Build[E any](root *ast.Node, hooks Hooks[E]) *Graph[E] {
 
 func newBuilder[E any](hooks Hooks[E], branches *BranchAnalysis) *Builder[E] {
 	b := &Builder[E]{hooks: hooks, branches: branches}
+	if branches != nil {
+		b.safeRead = branches.SafeRead
+	}
 	b.cur = b.newBlock()
 	b.cur.hasIncoming = true
 	b.cur.Reachable = true
@@ -296,6 +304,11 @@ func (b *Builder[E]) linkWithCycleBarrier(from, to *Block[E], barrier bool) int 
 		return -1
 	}
 	if from.Reachable {
+		if !to.hasIncoming {
+			to.thrownMask = from.thrownMask
+		} else {
+			to.thrownMask &= from.thrownMask
+		}
 		to.hasIncoming = true
 	}
 	if b.branches != nil {
@@ -364,7 +377,14 @@ func (b *Builder[E]) makeUnreachable() {
 // how a block whose only edge in is laid out later still gets laid out here,
 // which is the order ESLint traverses one in.
 func (b *Builder[E]) enterDisconnected(blk *Block[E]) {
-	blk.hasIncoming = blk.hasIncoming || b.cur.Reachable
+	if b.cur.Reachable {
+		if !blk.hasIncoming {
+			blk.thrownMask = b.cur.thrownMask
+		} else {
+			blk.thrownMask &= b.cur.thrownMask
+		}
+		blk.hasIncoming = true
+	}
 	b.enter(blk)
 }
 
@@ -426,12 +446,12 @@ func (b *Builder[E]) returnFrame() int {
 	return -1
 }
 
-// firstThrowableFork forks to the enclosing handler when a throwable node
-// completes inside a `try` block (or inside the `catch` block of a `try` that
-// has a `finally`). Consecutive throwable nodes in the same block with no
-// intervening consumer events reuse the prior fork, while distinct control-flow
-// branches and blocks after new events each get their own exception edge so one
-// branch's throwable node cannot mask an exception in a sibling branch.
+// firstThrowableFork forks to the enclosing handler the first time a node that
+// could throw completes on the current path inside a `try` block (or inside the
+// `catch` block of a `try` that has a `finally`). Per-block `thrownMask` bits
+// propagate by intersection across CFG edges so straight-line code forks once
+// (O(1) blocks) while sibling branches that have not yet thrown each get their
+// own exception edge to the handler.
 func (b *Builder[E]) firstThrowableFork() {
 	if !b.cur.Reachable {
 		return
@@ -441,7 +461,11 @@ func (b *Builder[E]) firstThrowableFork() {
 		return
 	}
 	f := b.tryStack[i]
-	if b.cur == f.thrownAfter && len(b.cur.Events) == f.thrownEvents {
+	if i < 64 {
+		if b.cur.thrownMask&(uint64(1)<<i) != 0 {
+			return
+		}
+	} else if f.thrownForked {
 		return
 	}
 	if f.position == posCatch && f.hasFinally && b.branches == nil {
@@ -452,8 +476,11 @@ func (b *Builder[E]) firstThrowableFork() {
 		next := b.newBlock()
 		b.link(b.cur, next)
 		b.enter(next)
-		f.thrownAfter = next
-		f.thrownEvents = 0
+		if i < 64 {
+			next.thrownMask |= uint64(1) << i
+		} else {
+			f.thrownForked = true
+		}
 		return
 	}
 	f.thrownAny = true
@@ -461,6 +488,9 @@ func (b *Builder[E]) firstThrowableFork() {
 	next := b.newBlock()
 	b.link(b.cur, next)
 	b.enter(next)
-	f.thrownAfter = next
-	f.thrownEvents = 0
+	if i < 64 {
+		next.thrownMask |= uint64(1) << i
+	} else {
+		f.thrownForked = true
+	}
 }

@@ -94,6 +94,19 @@ function fn() {
   of their resolved factory bindings at the JSX evaluation site (before
   evaluating attributes and children). Under automatic JSX runtimes, JSX does
   not read local factory bindings.
+- Class `static` field initializers (including `static accessor`) and
+  `static {}` blocks run synchronously during class definition and are analyzed
+  inline in their enclosing code path (after decorators, heritage, and computed
+  member names), so reads inside them do not disable tracking for outer
+  variables. Instance field initializers, methods, accessors, and nested
+  functions inside static initializers remain separate code paths.
+- Inside `try` blocks, exception edges to the handler are tracked per
+  control-flow path rather than with a single flag for the entire `try` block,
+  and provably safe local identifier reads (already-initialized locals outside
+  `with`) do not synthesize spurious exception edges. As a result, a throwable
+  expression in one branch does not mask a throw in a sibling branch, while a
+  sibling branch that only returns a safe local still allows dead pre-`try`
+  writes to be reported.
 - For deeply nested `try`/`catch`/`switch` combinations, this rule's control
   flow modeling can occasionally diverge from ESLint's own, which has open,
   accepted-but-unfixed bugs in the same area
