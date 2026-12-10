@@ -490,8 +490,6 @@ func (s *Session) LoadAPI(
 	}
 	if s.reuseASTsEnabled() {
 		s.retainPrograms(binding.Programs)
-	} else {
-		s.retainCompilerPrograms(binding.compilerPrograms)
 	}
 	finalizeResult(&binding)
 	return binding, nil

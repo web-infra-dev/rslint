@@ -562,7 +562,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 		execution.configureReclaimablePools(&set, groups, keep, directProjectByTarget, rejectedRoots, targetPlan.Files)
 	}
 	if fallback == nil && s != nil && s.reuseState != nil &&
-		s.reuseState.projectPlan == nil && s.context != nil && !s.context.hasJSONOverlay {
+		s.reuseState.projectPlan == nil && s.context != nil {
 		reusablePlan := plan
 		if len(plan.specs) > 0 {
 			specs := make([]projectSpec, len(plan.specs))

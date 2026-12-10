@@ -52,6 +52,7 @@ func (p *Program) resolveModuleNameAt(sourceFile *ast.SourceFile, specifier stri
 // string-literal-like node already validated against p, avoiding repeated
 // ownership lookups when resolving all references of a file.
 func (p *Program) resolveOwnedModuleNameAt(sourceFile *ast.SourceFile, specifier string, moduleSpecifier *ast.StringLiteralLike) (string, *ast.SourceFile, bool) {
+	p.noteExternalRead()
 	mode := resolutionMode(p, sourceFile, moduleSpecifier)
 
 	resolvedPath := ""

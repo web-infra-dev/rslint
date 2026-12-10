@@ -1,7 +1,6 @@
 package linter
 
 import (
-	"reflect"
 	"slices"
 	"weak"
 
@@ -16,30 +15,32 @@ import (
 // observations from round r-1 into round r within one RunPipeline autofix call.
 //
 // Invariants:
-//   - Only active on single-unit autofix generations with Timing == nil and
-//     identical (cwd, typeCheck, demand) and zero JSON file modifications.
+//   - Only active on multi-target (or multi-typecheck-Program) single-unit
+//     autofix generations with Timing == nil and identical (cwd, typeCheck,
+//     demand). Single-target autofix (such as editor Fix All) short-circuits
+//     with zero allocations.
 //   - Object identity uses weak.Pointer[ast.SourceFile] so this cache retains
 //     zero *ast.SourceFile or *program.Program objects across rounds and is
 //     immune to pointer-reuse (ABA) hazards.
 //   - Tier 1 (Untouched Program): replays native diagnostics, executedRules,
 //     and NoEmitDiagnostics only when the Program's entire SourceFiles() slice,
-//     options, working directory, checker capability, target list, ruleSetKeys,
-//     projected target paths, and any observed BOM flags are 100% unchanged and
-//     disjoint from round.ChangedPaths.
+//     CompilerOptions.Equals, working directory, checker capability, target
+//     list, rule-set identities, SourceFileMetadata, projected target paths,
+//     and any observed BOM flags are 100% unchanged, disjoint from
+//     round.ChangedPaths, and no rule on the Program performed external
+//     Program/VFS/module reads when files changed.
 //   - Tier 2 (Pure-Syntax Checker-Free File): within a touched checker-free
 //     Program (!CanProvideProgramDiagnostics()), replays an individual target's
-//     native diagnostics only when its *ast.SourceFile pointer, ruleSetKey,
-//     working directory, compiler options, projected target path, and observed
-//     BOM flag are unchanged, the target is absent from round.ChangedPaths, and
-//     its native rule set declares neither RequiresTypeInfo (!hasTypeChecker)
-//     nor RequiresCrossFileAST (!hasCrossFileAST). Typed Programs never skip
-//     individual files when any file in the Program changed because even rules
-//     with RequiresTypeInfo == false receive a non-nil TypeChecker and RefStore
-//     checker fallback when hasTypeChecker == true.
+//     native diagnostics only when its *ast.SourceFile pointer, rule-set
+//     identity, working directory, CompilerOptions.Equals, SourceFileMetadata,
+//     projected target path, and observed BOM flag are unchanged, the target is
+//     absent from round.ChangedPaths, its native rule set declares neither
+//     RequiresTypeInfo nor RequiresCrossFileAST, and no rule queried external
+//     Program/VFS/module state on that file.
 type autofixNativeCache struct {
-	prev          *autofixObservationSnapshot
-	changedPaths  map[string]struct{}
-	hasJSONChange bool
+	prev         *autofixObservationSnapshot
+	pending      *autofixObservationRecorder
+	changedPaths map[string]struct{}
 }
 
 type autofixObservationSnapshot struct {
@@ -57,36 +58,46 @@ type autofixProgramBucketKey struct {
 	firstSource weak.Pointer[ast.SourceFile]
 }
 
+type autofixRuleSetKey struct {
+	sourceFirst    *rule.ConfiguredRule
+	effectiveLen   int
+	hasTypeChecker bool
+}
+
 type autofixProgramRecord struct {
-	cwd             string
-	typed           bool
-	options         *core.CompilerOptions
-	sourceFiles     []weak.Pointer[ast.SourceFile]
-	files           []autofixFileRecord
-	executedRules   map[string]struct{}
-	typeDiagnostics []collectedTypeCheckDiagnostic
+	cwd                     string
+	typed                   bool
+	anyExternalReadObserved bool
+	options                 *core.CompilerOptions
+	sourceFiles             []weak.Pointer[ast.SourceFile]
+	files                   []autofixFileRecord
+	executedRules           map[string]struct{}
+	typeDiagnostics         []collectedTypeCheckDiagnostic
 }
 
 type autofixFileRecord struct {
-	file           weak.Pointer[ast.SourceFile]
-	targetPath     string
-	rulesKey       ruleSetKey
-	hasTypeChecker bool
-	syntaxError    bool
-	bomObserved    bool
-	hadBOM         bool
-	diagnostics    []cachedRuleDiagnostic
+	file                 weak.Pointer[ast.SourceFile]
+	targetPath           string
+	rulesKey             autofixRuleSetKey
+	metadata             ast.SourceFileMetaData
+	hasTypeChecker       bool
+	syntaxError          bool
+	bomObserved          bool
+	hadBOM               bool
+	externalReadObserved bool
+	diagnostics          []cachedRuleDiagnostic
 }
 
 type autofixPureFileKey struct {
 	file       weak.Pointer[ast.SourceFile]
-	rulesKey   ruleSetKey
+	rulesKey   autofixRuleSetKey
 	programCwd string
 }
 
 type autofixPureFileRecord struct {
 	targetPath  string
 	options     *core.CompilerOptions
+	metadata    ast.SourceFileMetaData
 	bomObserved bool
 	hadBOM      bool
 	diagnostics []cachedRuleDiagnostic
@@ -95,6 +106,40 @@ type autofixPureFileRecord struct {
 type cachedRuleDiagnostic struct {
 	diagnostic    rule.RuleDiagnostic
 	usesBoundFile bool
+}
+
+type autofixFileRunState struct {
+	recorded []cachedRuleDiagnostic
+	tracker  program.ExternalReadTracker
+}
+
+func beginAutofixFileRun(
+	baseConsumer rule.DiagnosticConsumer,
+	baseProgram *program.Program,
+	boundFile *ast.SourceFile,
+) (rule.DiagnosticConsumer, *program.Program, *autofixFileRunState) {
+	state := &autofixFileRunState{}
+	baseReport := baseConsumer.Report
+	baseConsumer.Report = func(diag rule.RuleDiagnostic) {
+		state.recorded = append(state.recorded, detachCachedRuleDiagnostic(diag, boundFile))
+		baseReport(diag)
+	}
+	return baseConsumer, baseProgram.WithExternalReadTracker(&state.tracker), state
+}
+
+func finishAutofixFileRun(
+	slot *autofixProgramSlot,
+	fileIndex int,
+	sourceBOM *rule.SourceBOM,
+	state *autofixFileRunState,
+) {
+	rec := &slot.recordedFiles[fileIndex]
+	if sourceBOM.Observed() {
+		rec.bomObserved = true
+		rec.hadBOM = sourceBOM.Value()
+	}
+	rec.externalReadObserved = state.tracker.Observed()
+	rec.diagnostics = state.recorded
 }
 
 func detachCachedRuleDiagnostic(diag rule.RuleDiagnostic, boundFile *ast.SourceFile) cachedRuleDiagnostic {
@@ -135,26 +180,17 @@ func cloneTypeCheckDiagnostics(diags []collectedTypeCheckDiagnostic) []collected
 	return slices.Clone(diags)
 }
 
-func newAutofixNativeCache() *autofixNativeCache {
-	return &autofixNativeCache{}
-}
-
 func (c *autofixNativeCache) advanceRound(changedPaths []string) {
 	if c == nil {
 		return
 	}
+	c.pending = nil
 	set := make(map[string]struct{}, len(changedPaths)*2)
-	hasJSON := false
 	for _, p := range changedPaths {
 		set[p] = struct{}{}
-		norm := tspath.NormalizePath(p)
-		set[norm] = struct{}{}
-		if tspath.HasJSONFileExtension(norm) {
-			hasJSON = true
-		}
+		set[tspath.NormalizePath(p)] = struct{}{}
 	}
 	c.changedPaths = set
-	c.hasJSONChange = hasJSON
 }
 
 func (c *autofixNativeCache) isChangedPath(path string) bool {
@@ -171,37 +207,47 @@ func (c *autofixNativeCache) isChangedPath(path string) bool {
 func (c *autofixNativeCache) canReuse(cwd string, typeCheck bool, demand rule.EditDemand) bool {
 	return c != nil &&
 		c.prev != nil &&
-		!c.hasJSONChange &&
 		c.prev.cwd == cwd &&
 		c.prev.typeCheck == typeCheck &&
 		c.prev.demand == demand
 }
 
-func ruleSetKeyForPlan(filePlan *lintFilePlan) ruleSetKey {
-	if filePlan == nil || filePlan.rules == nil {
-		return ruleSetKey{hasTypeChecker: filePlan != nil && filePlan.hasTypeChecker}
+func ruleSetKeyForPlan(filePlan *lintFilePlan) autofixRuleSetKey {
+	if filePlan == nil || filePlan.rules == nil || len(filePlan.rules.all) == 0 {
+		return autofixRuleSetKey{hasTypeChecker: filePlan != nil && filePlan.hasTypeChecker}
 	}
-	if filePlan.rules.sourceKey.first != nil {
-		return filePlan.rules.sourceKey
+	first := filePlan.rules.sourceFirst
+	if first == nil {
+		first = &filePlan.rules.all[0]
 	}
-	if len(filePlan.rules.all) == 0 {
-		return ruleSetKey{hasTypeChecker: filePlan.hasTypeChecker}
-	}
-	return ruleSetKey{
-		first:          &filePlan.rules.all[0],
-		length:         len(filePlan.rules.all),
+	return autofixRuleSetKey{
+		sourceFirst:    first,
+		effectiveLen:   len(filePlan.rules.all),
 		hasTypeChecker: filePlan.hasTypeChecker,
 	}
 }
 
-func sameCompilerOptions(left, right *core.CompilerOptions) bool {
-	if left == right {
-		return true
-	}
-	if left == nil || right == nil {
+func hasCrossFileASTRule(rules *preparedRuleSet, memo *map[*preparedRuleSet]bool) bool {
+	if rules == nil || len(rules.native) == 0 {
 		return false
 	}
-	return reflect.DeepEqual(left, right)
+	if *memo != nil {
+		if cached, ok := (*memo)[rules]; ok {
+			return cached
+		}
+	}
+	crossFile := false
+	for i := range rules.native {
+		if rules.native[i].RequiresCrossFileAST {
+			crossFile = true
+			break
+		}
+	}
+	if *memo == nil {
+		*memo = make(map[*preparedRuleSet]bool)
+	}
+	(*memo)[rules] = crossFile
+	return crossFile
 }
 
 func programBucketKey(cwd string, typed bool, sourceFiles []*ast.SourceFile) autofixProgramBucketKey {
@@ -233,17 +279,21 @@ func (c *autofixNativeCache) matchUntouchedProgram(
 		return nil
 	}
 	options := prog.Options()
+	hasChanges := len(c.changedPaths) > 0
 
 candidateLoop:
 	for _, candidate := range candidates {
-		if len(candidate.files) != len(plan.files) || !sameCompilerOptions(candidate.options, options) {
+		if hasChanges && candidate.anyExternalReadObserved {
+			continue
+		}
+		if len(candidate.files) != len(plan.files) || !candidate.options.Equals(options) {
 			continue
 		}
 		for i, sf := range sourceFiles {
 			if sf == nil || weak.Make(sf) != candidate.sourceFiles[i] {
 				continue candidateLoop
 			}
-			if len(c.changedPaths) > 0 {
+			if hasChanges {
 				rawPath := sf.FileName().AsString()
 				if c.isChangedPath(rawPath) {
 					continue candidateLoop
@@ -260,7 +310,8 @@ candidateLoop:
 				weak.Make(currFile.file) != prevFile.file ||
 				currFile.hasTypeChecker != prevFile.hasTypeChecker ||
 				currFile.syntaxError != prevFile.syntaxError ||
-				ruleSetKeyForPlan(currFile) != prevFile.rulesKey {
+				ruleSetKeyForPlan(currFile) != prevFile.rulesKey ||
+				prog.SourceFileMetadata(currFile.file) != prevFile.metadata {
 				continue candidateLoop
 			}
 			rawPath := currFile.file.FileName().AsString()
@@ -283,12 +334,13 @@ func (c *autofixNativeCache) matchPureSyntaxFile(
 	prog *program.Program,
 	filePlan *lintFilePlan,
 	projectedTargetPath string,
+	crossFileMemo *map[*preparedRuleSet]bool,
 ) *autofixPureFileRecord {
 	if c == nil || c.prev == nil || len(c.prev.pureFiles) == 0 || prog == nil || filePlan == nil || filePlan.file == nil {
 		return nil
 	}
 	if filePlan.hasTypeChecker || filePlan.syntaxError || filePlan.rules == nil ||
-		len(filePlan.rules.native) == 0 || filePlan.rules.hasCrossFileAST {
+		len(filePlan.rules.native) == 0 || hasCrossFileASTRule(filePlan.rules, crossFileMemo) {
 		return nil
 	}
 	rawPath := filePlan.file.FileName().AsString()
@@ -301,7 +353,10 @@ func (c *autofixNativeCache) matchPureSyntaxFile(
 		programCwd: prog.CurrentDirectory(),
 	}
 	entry, ok := c.prev.pureFiles[key]
-	if !ok || entry.targetPath != projectedTargetPath || !sameCompilerOptions(entry.options, prog.Options()) {
+	if !ok ||
+		entry.targetPath != projectedTargetPath ||
+		!entry.options.Equals(prog.Options()) ||
+		entry.metadata != prog.SourceFileMetadata(filePlan.file) {
 		return nil
 	}
 	if entry.bomObserved && rule.NewSourceBOM(prog.FS(), rawPath).Value() != entry.hadBOM {
@@ -312,14 +367,15 @@ func (c *autofixNativeCache) matchPureSyntaxFile(
 
 // autofixObservationRecorder collects one observation's per-Program and
 // per-file records lock-free into pre-sized slots owned by each Program/file
-// task, committing them into autofixNativeCache only after native observation
+// task, committing them into autofixNativeCache only after observation
 // completes without error or cancellation.
 type autofixObservationRecorder struct {
-	cache     *autofixNativeCache
-	cwd       string
-	typeCheck bool
-	demand    rule.EditDemand
-	programs  []autofixProgramSlot
+	cwd                   string
+	typeCheck             bool
+	demand                rule.EditDemand
+	programs              []autofixProgramSlot
+	programSlots          []*autofixProgramSlot
+	typeCheckProgramSlots []int
 }
 
 type autofixProgramSlot struct {
@@ -345,14 +401,29 @@ func (c *autofixNativeCache) beginObservation(
 	if c == nil || plan == nil {
 		return nil
 	}
+	c.pending = nil
+	totalTargets := 0
+	capableTypeChecks := 0
+	for progIdx := range plan.programs {
+		progPlan := &plan.programs[progIdx]
+		totalTargets += len(progPlan.files)
+		if typeCheck && progPlan.program != nil && progPlan.program.CanProvideProgramDiagnostics() {
+			capableTypeChecks++
+		}
+	}
+	if totalTargets == 0 || (totalTargets == 1 && (!typeCheck || capableTypeChecks <= 1)) {
+		return nil
+	}
+
 	canReuse := c.canReuse(cwd, typeCheck, demand)
 	recorder := &autofixObservationRecorder{
-		cache:     c,
-		cwd:       cwd,
-		typeCheck: typeCheck,
-		demand:    demand,
-		programs:  make([]autofixProgramSlot, len(plan.programs)),
+		cwd:          cwd,
+		typeCheck:    typeCheck,
+		demand:       demand,
+		programs:     make([]autofixProgramSlot, len(plan.programs)),
+		programSlots: make([]*autofixProgramSlot, 0, len(plan.programs)),
 	}
+	var crossFileMemo map[*preparedRuleSet]bool
 	for progIdx := range plan.programs {
 		progPlan := &plan.programs[progIdx]
 		prog := progPlan.program
@@ -387,22 +458,25 @@ func (c *autofixNativeCache) beginObservation(
 			fp := &progPlan.files[fileIdx]
 			var tPath string
 			var wFile weak.Pointer[ast.SourceFile]
+			var meta ast.SourceFileMetaData
 			if fp.file != nil {
 				wFile = weak.Make(fp.file)
 				tPath = projectTargetPath(targetPath, fp.file.FileName().AsString())
+				meta = prog.SourceFileMetadata(fp.file)
 			}
 			slot.recordedFiles[fileIdx] = autofixFileRecord{
 				file:           wFile,
 				targetPath:     tPath,
 				rulesKey:       ruleSetKeyForPlan(fp),
+				metadata:       meta,
 				hasTypeChecker: fp.hasTypeChecker,
 				syntaxError:    fp.syntaxError,
 			}
 			isPure := !slot.typed && !fp.hasTypeChecker && !fp.syntaxError &&
-				fp.rules != nil && len(fp.rules.native) > 0 && !fp.rules.hasCrossFileAST
+				fp.rules != nil && len(fp.rules.native) > 0 && !hasCrossFileASTRule(fp.rules, &crossFileMemo)
 			slot.pureCandidate[fileIdx] = isPure
 			if checkPureReuse && isPure {
-				if matched := c.matchPureSyntaxFile(prog, fp, tPath); matched != nil {
+				if matched := c.matchPureSyntaxFile(prog, fp, tPath, &crossFileMemo); matched != nil {
 					if slot.reusableFiles == nil {
 						slot.reusableFiles = make([]*autofixPureFileRecord, len(progPlan.files))
 					}
@@ -412,13 +486,16 @@ func (c *autofixNativeCache) beginObservation(
 		}
 		recorder.programs[progIdx] = slot
 	}
+	c.pending = recorder
 	return recorder
 }
 
-func (r *autofixObservationRecorder) commit() {
-	if r == nil || r.cache == nil {
+func (c *autofixNativeCache) commitPending() {
+	if c == nil || c.pending == nil {
 		return
 	}
+	r := c.pending
+	c.pending = nil
 	snapshot := &autofixObservationSnapshot{
 		cwd:       r.cwd,
 		typeCheck: r.typeCheck,
@@ -431,14 +508,22 @@ func (r *autofixObservationRecorder) commit() {
 		if slot.reused != nil {
 			record = slot.reused
 		} else {
+			anyExternal := false
+			for fileIdx := range slot.recordedFiles {
+				if slot.recordedFiles[fileIdx].externalReadObserved {
+					anyExternal = true
+					break
+				}
+			}
 			record = &autofixProgramRecord{
-				cwd:             slot.cwd,
-				typed:           slot.typed,
-				options:         slot.options,
-				sourceFiles:     slot.sourceFiles,
-				files:           slot.recordedFiles,
-				executedRules:   slot.executedRules,
-				typeDiagnostics: slot.typeDiags,
+				cwd:                     slot.cwd,
+				typed:                   slot.typed,
+				anyExternalReadObserved: anyExternal,
+				options:                 slot.options,
+				sourceFiles:             slot.sourceFiles,
+				files:                   slot.recordedFiles,
+				executedRules:           slot.executedRules,
+				typeDiagnostics:         slot.typeDiags,
 			}
 		}
 		var first weak.Pointer[ast.SourceFile]
@@ -456,17 +541,14 @@ func (r *autofixObservationRecorder) commit() {
 		if !record.typed {
 			for fileIdx := range record.files {
 				fRec := &record.files[fileIdx]
-				// Retain pure-file entries both from freshly recorded slots and
-				// from untouched checker-free Programs carried forward via slot.reused.
+				if fRec.externalReadObserved {
+					continue
+				}
 				if slot.reused != nil {
-					if fRec.hasTypeChecker || fRec.syntaxError || fRec.rulesKey.first == nil {
+					if fRec.hasTypeChecker || fRec.syntaxError || fRec.rulesKey.sourceFirst == nil {
 						continue
 					}
-					// Check hasCrossFileAST from the immutableConfiguredRule slice
-					// is unnecessary when we inspect the rules slice directly if needed,
-					// or check pureCandidate when !reused; for reused untouched
-					// checker-free Programs, carry existing pureFiles entries forward.
-					if prev := r.cache.prev; prev != nil && len(prev.pureFiles) > 0 {
+					if prev := c.prev; prev != nil && len(prev.pureFiles) > 0 {
 						pKey := autofixPureFileKey{
 							file:       fRec.file,
 							rulesKey:   fRec.rulesKey,
@@ -495,6 +577,7 @@ func (r *autofixObservationRecorder) commit() {
 				snapshot.pureFiles[pKey] = &autofixPureFileRecord{
 					targetPath:  fRec.targetPath,
 					options:     record.options,
+					metadata:    fRec.metadata,
 					bomObserved: fRec.bomObserved,
 					hadBOM:      fRec.hadBOM,
 					diagnostics: fRec.diagnostics,
@@ -502,7 +585,7 @@ func (r *autofixObservationRecorder) commit() {
 			}
 		}
 	}
-	r.cache.prev = snapshot
+	c.prev = snapshot
 }
 
 func cloneExecutedRuleSet(src map[string]struct{}) map[string]struct{} {

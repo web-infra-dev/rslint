@@ -36,10 +36,9 @@ import (
 // or concurrent-query coalescing, and tsconfig extends parsing uses the upstream
 // no-cache path. ParseCache keeps its own independent escape hatch.
 type buildContext struct {
-	hasJSONOverlay bool
-	parseCache     *utils.ParseCache
-	current        atomic.Pointer[sourceGeneration]
-	request        *requestSources
+	parseCache *utils.ParseCache
+	current    atomic.Pointer[sourceGeneration]
+	request    *requestSources
 }
 
 // Sessions sharing disk snapshots also share invalidation. Source reads and
@@ -154,7 +153,7 @@ func (g *sourceGeneration) baseFS() vfs.FS {
 }
 
 func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildContext) *buildContext {
-	c := &buildContext{hasJSONOverlay: overlay.HasJSONVirtualFile() || (parent != nil && parent.hasJSONOverlay)}
+	c := &buildContext{}
 	var previous *sourceGeneration
 	if parent == nil {
 		c.parseCache = utils.NewParseCache()

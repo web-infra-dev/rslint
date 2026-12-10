@@ -98,16 +98,16 @@ func executeObservation(
 		)
 	}
 	needsScheduling := !plan.SingleThreaded && len(loads) > 1
-	var unitAutofixCache *autofixNativeCache
+	var singleUnitAutofixCache *autofixNativeCache
 	if len(loads) == 1 {
-		unitAutofixCache = autofixCache
+		singleUnitAutofixCache = autofixCache
 	}
-	prepare := func(i int, reservation *programReservation) (preparedObservation, error) {
+	prepare := func(i int, reservation *programReservation, unitCache *autofixNativeCache) (preparedObservation, error) {
 		load := loads[i]
 		loads[i] = GenerationLoad{}
 		collectWeight := needsScheduling && (reservation != nil || stopOnTargetSyntaxErrors)
 		prepared, err := prepareObservation(ctx, load.Acquire, snapshot, policy, dispatcher,
-			planChanges, stopOnTargetSyntaxErrors, collectWeight, reservation, sourceReads, unitAutofixCache)
+			planChanges, stopOnTargetSyntaxErrors, collectWeight, reservation, sourceReads, unitCache)
 		if err != nil {
 			reservation.finishBuild(0)
 			return prepared, err
@@ -179,7 +179,7 @@ func executeObservation(
 		}()
 		blocked := false
 		for i := range loads {
-			prepared[i], err = prepare(i, nil)
+			prepared[i], err = prepare(i, nil, singleUnitAutofixCache)
 			if err != nil {
 				return observationExecution{}, err
 			}
@@ -193,7 +193,7 @@ func executeObservation(
 			}
 		}
 	}
-	run := func(i int, reservation *programReservation) {
+	runUnit := func(i int, reservation *programReservation, unitCache *autofixNativeCache) {
 		var work preparedObservation
 		if prepared != nil {
 			work = prepared[i]
@@ -215,7 +215,7 @@ func executeObservation(
 				work.native.execution.options.reservation = reservation
 			}
 		} else {
-			work, errs[i] = prepare(i, reservation)
+			work, errs[i] = prepare(i, reservation, unitCache)
 			if errs[i] != nil {
 				return
 			}
@@ -225,9 +225,12 @@ func executeObservation(
 	}
 	if plan.SingleThreaded || len(loads) <= 1 {
 		for i := range loads {
-			run(i, nil)
+			runUnit(i, nil, singleUnitAutofixCache)
 		}
 	} else {
+		runScheduled := func(i int, reservation *programReservation) {
+			runUnit(i, reservation, nil)
+		}
 		memBudget, maxPrograms := effectiveSchedulingLimits(budget)
 		maxBuilding := 0
 		if prepared == nil {
@@ -238,7 +241,7 @@ func executeObservation(
 			maxPrograms,
 			maxBuilding,
 			memBudget,
-		).runWithThinRoots(estimates, weights, thinRoots, run)
+		).runWithThinRoots(estimates, weights, thinRoots, runScheduled)
 	}
 	result, err := mergeObservationUnits(results, index)
 	if err != nil {
@@ -253,12 +256,14 @@ func executeObservation(
 	}
 	for _, err := range errs {
 		if err != nil {
+			if singleUnitAutofixCache != nil {
+				singleUnitAutofixCache.pending = nil
+			}
 			return result, err
 		}
 	}
-	if len(results) == 1 && results[0].native.autofixRecorder != nil {
-		results[0].native.autofixRecorder.commit()
-		results[0].native.autofixRecorder = nil
+	if singleUnitAutofixCache != nil {
+		singleUnitAutofixCache.commitPending()
 	}
 	transferred = true
 	return result, nil
