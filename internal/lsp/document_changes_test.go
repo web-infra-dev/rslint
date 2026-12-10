@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -395,6 +396,33 @@ func TestApplyDocumentChanges(t *testing.T) {
 			},
 			want: "reset",
 		},
+		{
+			name:    "standalone CR with non-LF insertion at line 1 keeps adjacent line 0 edit exact",
+			content: "a\rb\rc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 0, 1, 0, "//"),
+				partialDocumentChange(0, 0, 1, 0, "X\r"),
+			},
+			want: "X\r//b\rc",
+		},
+		{
+			name:    "standalone CR deletion exposing LF merges CRLF and shifts line 1 start",
+			content: "a\rb\nc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 0, 1, 1, ""),
+				partialDocumentChange(0, 0, 1, 0, "Z"),
+			},
+			want: "Zc",
+		},
+		{
+			name:    "CRLF split at mid-terminator offset followed by edit at same offset",
+			content: "a\r\nb",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 2, 0, 3, "X"),
+				partialDocumentChange(0, 0, 0, 2, "Y"),
+			},
+			want: "YXb",
+		},
 	}
 
 	for _, tt := range tests {
@@ -569,7 +597,10 @@ func TestApplyDocumentChangesDifferentialRandomized(t *testing.T) {
 		switch regime {
 		case 0:
 			// Reverse-sorted non-overlapping partial edits (up to 70 edits so
-			// stackSpans -> heapSpans promotion is exercised).
+			// stackSpans -> heapSpans promotion past 32 entries is exercised).
+			if seq%2 == 0 {
+				initial = randomLSPFragment(rng, false, 180)
+			}
 			lineStarts := computeLSPLineStartsReference(initial)
 			var validOffsets []int
 			for off := 0; off <= len(initial); off++ {
@@ -579,12 +610,21 @@ func TestApplyDocumentChangesDifferentialRandomized(t *testing.T) {
 			}
 			k := 1 + rng.IntN(70)
 			cursor := len(validOffsets) - 1
+			smallSteps := seq%2 == 0
 			for range k {
 				if cursor < 0 {
 					break
 				}
-				endIdx := rng.IntN(cursor + 1)
-				startIdx := rng.IntN(endIdx + 1)
+				var startIdx, endIdx int
+				if smallSteps {
+					endStep := rng.IntN(min(3, cursor+1))
+					endIdx = cursor - endStep
+					startStep := rng.IntN(min(3, endIdx+1))
+					startIdx = endIdx - startStep
+				} else {
+					endIdx = rng.IntN(cursor + 1)
+					startIdx = rng.IntN(endIdx + 1)
+				}
 				sPos, _ := byteOffsetToExactLSPPosition(initial, lineStarts, validOffsets[startIdx])
 				ePos, _ := byteOffsetToExactLSPPosition(initial, lineStarts, validOffsets[endIdx])
 				rep := randomLSPFragment(rng, false, 8)
@@ -755,8 +795,8 @@ func TestUpdateLSPLineStartsIncrementalDifferential(t *testing.T) {
 				ePos.Character = sPos.Character + uint32(rng.IntN(6))
 			}
 
-			start := lspUTF16PositionToOffsetBytes(buf, lineStarts, sPos)
-			end := lspUTF16PositionToOffsetBytes(buf, lineStarts, ePos)
+			start, _ := lspPositionToOffset(buf, lineStarts, sPos)
+			end, _ := lspPositionToOffset(buf, lineStarts, ePos)
 			if start > end {
 				continue
 			}
@@ -891,6 +931,153 @@ func BenchmarkApplyDocumentChanges_SingleKeystroke(b *testing.B) {
 	}
 }
 
+func TestApplyDocumentChangesReleasesShrunkBuffer(t *testing.T) {
+	// Intentionally non-parallel so runtime.ReadMemStats observes heap retention
+	// without concurrent test allocations.
+	for _, tc := range []struct {
+		name        string
+		replacement string
+	}{
+		{name: "one-byte result", replacement: "x"},
+		{name: "multi-byte compact result", replacement: "compact_result_12345"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.GC()
+			runtime.GC()
+			var before runtime.MemStats
+			runtime.ReadMemStats(&before)
+
+			results := applyShrinking8MiBChanges(t, tc.replacement)
+			for i, got := range results {
+				if got != tc.replacement {
+					t.Fatalf("result[%d] = %q, want %q", i, got, tc.replacement)
+				}
+			}
+
+			runtime.GC()
+			runtime.GC()
+			var after runtime.MemStats
+			runtime.ReadMemStats(&after)
+			runtime.KeepAlive(&results)
+
+			// Four uncompacted 9 MiB buffers would retain ~36 MiB. Require retained
+			// delta to stay well below a single 8 MiB document buffer.
+			const maxRetainedDelta = 4 << 20
+			if after.HeapAlloc > before.HeapAlloc+maxRetainedDelta {
+				t.Fatalf(
+					"shrunk documents retained %d bytes (before=%d, after=%d), want <= %d extra bytes",
+					after.HeapAlloc-before.HeapAlloc, before.HeapAlloc, after.HeapAlloc, maxRetainedDelta,
+				)
+			}
+		})
+	}
+}
+
+//go:noinline
+func applyShrinking8MiBChanges(t *testing.T, replacement string) [4]string {
+	t.Helper()
+	const docSize = 8 << 20
+	initial := strings.Repeat("a", docSize)
+	repCols := uint32(len(replacement))
+	changes := []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+		partialDocumentChange(0, 0, 0, 1, replacement),
+		partialDocumentChange(0, repCols, 0, uint32(docSize-1)+repCols, ""),
+	}
+	var out [4]string
+	for i := range out {
+		got, err := applyDocumentChanges(initial, changes)
+		if err != nil {
+			t.Fatalf("applyDocumentChanges(%d): %v", i, err)
+		}
+		out[i] = got
+	}
+	return out
+}
+
+func TestApplyDocumentChangesReverseBatch33PlusDisjointEdits(t *testing.T) {
+	t.Parallel()
+
+	for _, editCount := range []int{33, 48} {
+		t.Run(fmt.Sprintf("%d_disjoint_reverse_edits", editCount), func(t *testing.T) {
+			t.Parallel()
+			var src strings.Builder
+			var want strings.Builder
+			changes := make([]lsproto.TextDocumentContentChangePartialOrWholeDocument, 0, editCount)
+
+			for line := range editCount {
+				fmt.Fprintf(&src, "line_%02d = old_%02d;\n", line, line)
+				fmt.Fprintf(&want, "line_%02d = new_distinct_%02d;\n", line, line)
+			}
+			for line := editCount - 1; line >= 0; line-- {
+				rep := fmt.Sprintf("new_distinct_%02d", line)
+				changes = append(changes, partialDocumentChange(uint32(line), 10, uint32(line), 16, rep))
+			}
+
+			content := src.String()
+			got, err := applyDocumentChanges(content, changes)
+			if err != nil {
+				t.Fatalf("applyDocumentChanges() error = %v", err)
+			}
+			if got != want.String() {
+				t.Fatalf("applyDocumentChanges() mismatch:\ngot:  %q\nwant: %q", got, want.String())
+			}
+			ref, refErr := applyDocumentChangesReference(content, changes)
+			if refErr != nil || got != ref {
+				t.Fatalf("reference parity mismatch: refErr=%v, match=%v", refErr, got == ref)
+			}
+
+			// Also verify transitioning a >32 promoted span list into the sequential
+			// fallback when a trailing forward edit is appended.
+			withTrailingForward := append(
+				slices.Clone(changes),
+				partialDocumentChange(uint32(editCount-1), 0, uint32(editCount-1), 4, "tail"),
+			)
+			gotMixed, errMixed := applyDocumentChanges(content, withTrailingForward)
+			wantMixed, wantErrMixed := applyDocumentChangesReference(content, withTrailingForward)
+			if errMixed != nil || wantErrMixed != nil || gotMixed != wantMixed {
+				t.Fatalf("promoted reverse prefix + forward edit mismatch: err=%v, match=%v", errMixed, gotMixed == wantMixed)
+			}
+		})
+	}
+}
+
+func buildStandaloneCRDocument(totalLines int) string {
+	var b strings.Builder
+	b.Grow(totalLines * 26)
+	for i := range totalLines {
+		fmt.Fprintf(&b, "const item_%04d = %04d;\r", i, i)
+	}
+	return b.String()
+}
+
+func TestApplyDocumentChangesReverseBatchStandaloneCR512(t *testing.T) {
+	t.Parallel()
+
+	const (
+		totalLines = 4096
+		editCount  = 512
+		step       = totalLines / editCount
+	)
+	content := buildStandaloneCRDocument(totalLines)
+	changes := make([]lsproto.TextDocumentContentChangePartialOrWholeDocument, 0, editCount)
+	for i := editCount - 1; i >= 0; i-- {
+		line := uint32(i * step)
+		changes = append(changes, partialDocumentChange(line, 0, line, 0, "//"))
+	}
+
+	got, err := applyDocumentChanges(content, changes)
+	if err != nil {
+		t.Fatalf("applyDocumentChanges() error = %v", err)
+	}
+	want, err := applyDocumentChangesReference(content, changes)
+	if err != nil {
+		t.Fatalf("applyDocumentChangesReference() error = %v", err)
+	}
+	if got != want {
+		t.Fatalf("standalone CR 512-edit batch mismatch (len got=%d, want=%d)", len(got), len(want))
+	}
+}
+
 func BenchmarkApplyDocumentChanges_ReverseBatch300(b *testing.B) {
 	content, totalLines := buildBenchmark150KBDocument()
 	const editCount = 300
@@ -900,6 +1087,14 @@ func BenchmarkApplyDocumentChanges_ReverseBatch300(b *testing.B) {
 		line := uint32(i * step)
 		changes = append(changes, partialDocumentChange(line, 7, line, 12, "let"))
 	}
+	want, err := applyDocumentChangesReference(content, changes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if got, err := applyDocumentChanges(content, changes); err != nil || got != want {
+		b.Fatalf("ReverseBatch300 parity mismatch: err=%v, match=%v", err, got == want)
+	}
+
 	b.ReportAllocs()
 	b.SetBytes(int64(len(content)))
 	b.ResetTimer()
@@ -909,6 +1104,44 @@ func BenchmarkApplyDocumentChanges_ReverseBatch300(b *testing.B) {
 			b.Fatal(err)
 		}
 		benchmarkDocumentContent = updated
+	}
+	if benchmarkDocumentContent != want {
+		b.Fatal("ReverseBatch300 output diverged from reference")
+	}
+}
+
+func BenchmarkApplyDocumentChanges_ReverseBatchStandaloneCR512(b *testing.B) {
+	const (
+		totalLines = 4096
+		editCount  = 512
+		step       = totalLines / editCount
+	)
+	content := buildStandaloneCRDocument(totalLines)
+	changes := make([]lsproto.TextDocumentContentChangePartialOrWholeDocument, 0, editCount)
+	for i := editCount - 1; i >= 0; i-- {
+		line := uint32(i * step)
+		changes = append(changes, partialDocumentChange(line, 0, line, 0, "//"))
+	}
+	want, err := applyDocumentChangesReference(content, changes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if got, err := applyDocumentChanges(content, changes); err != nil || got != want {
+		b.Fatalf("ReverseBatchStandaloneCR512 parity mismatch: err=%v, match=%v", err, got == want)
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(content)))
+	b.ResetTimer()
+	for range b.N {
+		updated, err := applyDocumentChanges(content, changes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkDocumentContent = updated
+	}
+	if benchmarkDocumentContent != want {
+		b.Fatal("ReverseBatchStandaloneCR512 output diverged from reference")
 	}
 }
 
@@ -927,6 +1160,14 @@ func BenchmarkApplyDocumentChanges_ForwardOverlappingBatch300(b *testing.B) {
 			changes = append(changes, partialDocumentChange(line, 7, line, 12, "let"))
 		}
 	}
+	want, err := applyDocumentChangesReference(content, changes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if got, err := applyDocumentChanges(content, changes); err != nil || got != want {
+		b.Fatalf("ForwardOverlappingBatch300 parity mismatch: err=%v, match=%v", err, got == want)
+	}
+
 	b.ReportAllocs()
 	b.SetBytes(int64(len(content)))
 	b.ResetTimer()
@@ -936,6 +1177,9 @@ func BenchmarkApplyDocumentChanges_ForwardOverlappingBatch300(b *testing.B) {
 			b.Fatal(err)
 		}
 		benchmarkDocumentContent = updated
+	}
+	if benchmarkDocumentContent != want {
+		b.Fatal("ForwardOverlappingBatch300 output diverged from reference")
 	}
 }
 
