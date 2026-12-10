@@ -1,11 +1,15 @@
 package config
 
 import (
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
 
-const minimumLiteralRun = 8
+const (
+	minimumLiteralRun      = 8
+	reusableIgnoreStackCap = 512
+)
 
 // fileIgnoreMatcher is an immutable entry-local ignore list, prepared once by
 // the config-target resolver. It consumes the resolver's existing path space;
@@ -33,24 +37,62 @@ func newReusableFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 	if len(raw) == 0 {
 		return fileIgnoreMatcher{}
 	}
-	if len(raw) >= minimumLiteralRun {
-		allLiterals := true
-		for _, s := range raw {
-			p := ParseIgnorePattern(s)
-			if p.GitPattern || p.CaseInsensitive || !isPositiveFileIgnoreLiteral(p) {
-				allLiterals = false
-				break
-			}
-		}
-		if allLiterals {
-			literals := make(map[string]struct{}, len(raw))
-			for _, s := range raw {
-				literals[ParseIgnorePattern(s).Glob] = struct{}{}
-			}
-			return fileIgnoreMatcher{steps: []fileIgnoreStep{{literals: literals}}}
+	if len(raw) < minimumLiteralRun || len(raw) > reusableIgnoreStackCap {
+		return newFileIgnoreMatcher(ParseIgnorePatterns(raw))
+	}
+	var stackBuf [reusableIgnoreStackCap]IgnorePattern
+	temp := stackBuf[:len(raw)]
+	for i, s := range raw {
+		temp[i] = ParseIgnorePattern(s)
+	}
+	stepCount, retained := countFileIgnoreSteps(temp)
+	if stepCount == 0 {
+		owned := slices.Clone(temp)
+		return fileIgnoreMatcher{
+			patterns: owned,
+			compiled: compileIgnorePatternGlobs(owned),
 		}
 	}
-	return newFileIgnoreMatcher(ParseIgnorePatterns(raw))
+	var compact []IgnorePattern
+	if retained > 0 {
+		compact = make([]IgnorePattern, 0, retained)
+	}
+	steps := make([]fileIgnoreStep, 0, stepCount)
+	pending := 0
+	for index := 0; index < len(temp); {
+		if !isPositiveFileIgnoreLiteral(temp[index]) {
+			index++
+			continue
+		}
+		end := index + 1
+		for end < len(temp) && isPositiveFileIgnoreLiteral(temp[end]) {
+			end++
+		}
+		if end-index >= minimumLiteralRun {
+			if pending < index {
+				segStart := len(compact)
+				compact = append(compact, temp[pending:index]...)
+				seg := compact[segStart:len(compact):len(compact)]
+				steps = append(steps, fileIgnoreStep{
+					patterns: seg,
+					compiled: compileIgnorePatternGlobs(seg),
+				})
+			}
+			steps = append(steps, fileIgnoreStep{literals: buildLiteralIgnoreSet(temp[index:end])})
+			pending = end
+		}
+		index = end
+	}
+	if pending < len(temp) {
+		segStart := len(compact)
+		compact = append(compact, temp[pending:]...)
+		seg := compact[segStart:len(compact):len(compact)]
+		steps = append(steps, fileIgnoreStep{
+			patterns: seg,
+			compiled: compileIgnorePatternGlobs(seg),
+		})
+	}
+	return fileIgnoreMatcher{steps: steps}
 }
 
 func newFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
@@ -73,37 +115,12 @@ func newFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
 		}
 	}
 
-	stepCount := 0
-	retained := 0
-	pending := 0
-	for index := 0; index < len(patterns); {
-		if !isPositiveFileIgnoreLiteral(patterns[index]) {
-			index++
-			continue
-		}
-		end := index + 1
-		for end < len(patterns) && isPositiveFileIgnoreLiteral(patterns[end]) {
-			end++
-		}
-		if end-index >= minimumLiteralRun {
-			if pending < index {
-				stepCount++
-				retained += index - pending
-			}
-			stepCount++
-			pending = end
-		}
-		index = end
-	}
+	stepCount, retained := countFileIgnoreSteps(patterns)
 	if stepCount == 0 {
 		return fileIgnoreMatcher{
 			patterns: patterns,
 			compiled: compileIgnorePatternGlobs(patterns),
 		}
-	}
-	if pending < len(patterns) {
-		stepCount++
-		retained += len(patterns) - pending
 	}
 
 	// Decide once for the whole matcher whether non-literal steps share the
@@ -124,7 +141,7 @@ func newFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
 	}
 
 	steps := make([]fileIgnoreStep, 0, stepCount)
-	pending = 0
+	pending := 0
 	for index := 0; index < len(patterns); {
 		if !isPositiveFileIgnoreLiteral(patterns[index]) {
 			index++
@@ -142,11 +159,7 @@ func newFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
 					compiled: compileIgnorePatternGlobs(seg),
 				})
 			}
-			literals := make(map[string]struct{}, end-index)
-			for _, pattern := range patterns[index:end] {
-				literals[pattern.Glob] = struct{}{}
-			}
-			steps = append(steps, fileIgnoreStep{literals: literals})
+			steps = append(steps, fileIgnoreStep{literals: buildLiteralIgnoreSet(patterns[index:end])})
 			pending = end
 		}
 		index = end
@@ -159,6 +172,42 @@ func newFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
 		})
 	}
 	return fileIgnoreMatcher{steps: steps}
+}
+
+func countFileIgnoreSteps(patterns []IgnorePattern) (stepCount int, retained int) {
+	pending := 0
+	for index := 0; index < len(patterns); {
+		if !isPositiveFileIgnoreLiteral(patterns[index]) {
+			index++
+			continue
+		}
+		end := index + 1
+		for end < len(patterns) && isPositiveFileIgnoreLiteral(patterns[end]) {
+			end++
+		}
+		if end-index >= minimumLiteralRun {
+			if pending < index {
+				stepCount++
+				retained += index - pending
+			}
+			stepCount++
+			pending = end
+		}
+		index = end
+	}
+	if stepCount > 0 && pending < len(patterns) {
+		stepCount++
+		retained += len(patterns) - pending
+	}
+	return stepCount, retained
+}
+
+func buildLiteralIgnoreSet(patterns []IgnorePattern) map[string]struct{} {
+	literals := make(map[string]struct{}, len(patterns))
+	for _, pattern := range patterns {
+		literals[pattern.Glob] = struct{}{}
+	}
+	return literals
 }
 
 func isPositiveFileIgnoreLiteral(pattern IgnorePattern) bool {

@@ -872,6 +872,54 @@ func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
 		t.Fatalf("leading ./ changed 512-literal resolver allocs: plain=%.1f dotSlash=%.1f", plainAllocs, dotSlashAllocs)
 	}
 
+	// Normalizing inputs (backslashes, interior /./) must be parsed at most once
+	// per entry during reusable resolver construction, even when a trailing
+	// negation or glob follows a long literal run.
+	backslash512 := make([]string, 512)
+	interiorDot512 := make([]string, 512)
+	for i := range 512 {
+		backslash512[i] = fmt.Sprintf(`packages\web\src\generated\models\file%03d.ts`, i)
+		interiorDot512[i] = fmt.Sprintf("packages/web/./src/generated/models/file%03d.ts", i)
+	}
+	backslash511Neg := append([]string(nil), backslash512[:511]...)
+	backslash511Neg = append(backslash511Neg, "!packages/web/src/generated/models/file000.ts")
+
+	for _, tc := range []struct {
+		name      string
+		ignores   []string
+		maxAllocs float64
+	}{
+		{"512_backslash_literals", backslash512, 530},
+		{"512_interior_dot_literals", interiorDot512, 530},
+		{"511_backslash_plus_negation", backslash511Neg, 530},
+	} {
+		cfg := RslintConfig{{
+			Files:   []string{"**/*.ts"},
+			Ignores: tc.ignores,
+			Rules:   Rules{"no-console": "error"},
+		}}
+		allocs := testing.AllocsPerRun(50, func() {
+			NewFileConfigResolver(cfg, "/repo", catalog)
+		})
+		if allocs > tc.maxAllocs {
+			t.Fatalf("%s double-parsed normalizing ignores: got %.1f allocs/op, want <= %.1f", tc.name, allocs, tc.maxAllocs)
+		}
+		res := NewFileConfigResolver(cfg, "/repo", catalog)
+		for _, probe := range []string{
+			"/repo/packages/web/src/generated/models/file000.ts",
+			"/repo/packages/web/src/generated/models/file001.ts",
+			"/repo/packages/web/src/generated/models/file510.ts",
+			"/repo/packages/web/src/generated/models/file511.ts",
+			"/repo/packages/web/src/app.ts",
+		} {
+			got := res.ConfigForFile(probe) != nil
+			want := cfg.GetConfigForFile(probe, "/repo") != nil
+			if got != want {
+				t.Fatalf("%s probe %s: reusable=%v oneShot=%v", tc.name, probe, got, want)
+			}
+		}
+	}
+
 	// Mixed 256 fallback + 8 literals + 248 fallback must share one backing
 	// slice across both non-literal steps instead of retaining 512 AND copying 248.
 	mixed512 := make([]string, 0, 512)
@@ -1200,6 +1248,39 @@ func BenchmarkBuildResolver512IndexedLiterals(b *testing.B) {
 func BenchmarkBuildResolver512DotSlashLiterals(b *testing.B) {
 	ignores := literalFileIgnoresForTest(512)
 	ignores[0] = "./" + ignores[0]
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: ignores,
+	}}
+	catalog := baseRuleCatalog()
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
+	}
+}
+
+func BenchmarkBuildResolver512BackslashLiterals(b *testing.B) {
+	ignores := make([]string, 512)
+	for i := range ignores {
+		ignores[i] = fmt.Sprintf(`packages\web\src\generated\models\file%03d.ts`, i)
+	}
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: ignores,
+	}}
+	catalog := baseRuleCatalog()
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
+	}
+}
+
+func BenchmarkBuildResolver511BackslashLiteralsPlusNegation(b *testing.B) {
+	ignores := make([]string, 512)
+	for i := range 511 {
+		ignores[i] = fmt.Sprintf(`packages\web\src\generated\models\file%03d.ts`, i)
+	}
+	ignores[511] = "!packages/web/src/generated/models/file000.ts"
 	cfg := RslintConfig{{
 		Files:   []string{"**/*.ts"},
 		Ignores: ignores,
