@@ -39,9 +39,12 @@ import { createUtf16ToByteMapper } from '../../languages/js/positions.js';
 import {
   applyDeclaredGlobals,
   makeScopeManagerFactory,
-  prepareConfigGlobals,
-  type PreparedConfigGlobals,
 } from '../../languages/js/scope-factory.js';
+import {
+  clonePlainTree,
+  isPlainDataTree,
+  isPrimitiveDataValue,
+} from '../plain-tree.js';
 import { applyOptionDefaults } from './options-defaults.js';
 import { mergeListeners, visit } from './listener-merge.js';
 import {
@@ -178,17 +181,17 @@ export interface CompactFileLintInput {
   readonly typeServices?: PluginFileTypeServices;
   readonly scope?: PluginFileScope;
   readonly frame: Uint8Array | SharedBytes;
+  readonly languageOptions?: LanguageOptions;
+  readonly settings?: Record<string, unknown>;
   readonly collectFixes: boolean;
   readonly suggestionsMode: SuggestionsMode;
   readonly collectTiming?: boolean;
 }
 
-/** Shared config-level fields interned per worker slot. */
+/** Shared rule-level fields interned per worker slot. */
 export interface LintContextSeed {
   readonly cwd?: string;
   readonly rules: Record<string, RuleConfig>;
-  readonly languageOptions?: LanguageOptions;
-  readonly settings?: Record<string, unknown>;
 }
 
 type RuleDefinitionLike = {
@@ -216,179 +219,48 @@ type PreparedRuleSlot =
       template: OptionTemplateState;
     };
 
-type SettingsTemplateState =
-  | { readonly kind: 'empty' }
-  | { readonly kind: 'tree'; readonly value: Record<string, unknown> }
-  | { readonly kind: 'fallback'; readonly value: Record<string, unknown> };
-
 /**
- * Pre-resolved context state reusable across every file task sharing an
- * interned worker context. Eliminates per-file `Object.entries(rules)`,
- * repeated JSON-schema default traversal, `process.cwd()` lookups, and
- * `languageOptions.globals` re-normalization, while materializing writable,
- * file-local `options`, `settings`, and `languageOptions` wrappers so rules
- * can mutate `context.options` in place (matching ESLint v10) without leaking
- * across files or freezing plugin `meta.defaultOptions` exports.
+ * Pre-resolved rule context state reusable across every file task sharing an
+ * interned `(configKey, cwd, rules)` context. Eliminates per-file
+ * `Object.entries(rules)`, repeated JSON-schema default traversal for static
+ * plain-tree options, and `process.cwd()` lookups, while keeping per-file
+ * `languageOptions` and `settings` isolated per task message.
  */
 export interface PreparedLintContext {
   readonly cwd: string;
-  readonly rawLanguageOptions: LanguageOptions | undefined;
-  readonly settingsTemplate: SettingsTemplateState;
-  readonly preparedGlobals: PreparedConfigGlobals;
   readonly ruleSlots: readonly PreparedRuleSlot[];
 }
 
-function isPrimitiveOptionValue(value: unknown): boolean {
-  if (value === null || value === undefined) return true;
-  const t = typeof value;
-  return t === 'string' || t === 'number' || t === 'boolean' || t === 'bigint';
+function hasStaticOwnDataProperty(target: object, key: string): boolean {
+  if (!(key in target)) return true;
+  const desc = Object.getOwnPropertyDescriptor(target, key);
+  return desc !== undefined && desc.get === undefined && desc.set === undefined;
 }
 
-function isPlainCloneableTree(value: unknown, seen: Set<object>): boolean {
-  if (isPrimitiveOptionValue(value)) return true;
-  if (typeof value !== 'object' || value === null) return false;
-  const obj: object = value;
-  if (utilTypes.isProxy(obj)) return false;
-  if (seen.has(obj)) return false;
-  seen.add(obj);
-
-  if (obj instanceof RegExp) {
-    return (
-      Object.getPrototypeOf(obj) === RegExp.prototype &&
-      obj.lastIndex === 0 &&
-      Object.getOwnPropertySymbols(obj).length === 0 &&
-      Object.getOwnPropertyNames(obj).length === 1
-    );
-  }
-
-  if (Array.isArray(obj)) {
-    if (
-      Object.getPrototypeOf(obj) !== Array.prototype ||
-      Object.getOwnPropertySymbols(obj).length !== 0 ||
-      Object.getOwnPropertyNames(obj).length !== obj.length + 1
-    ) {
-      return false;
-    }
-    for (let i = 0; i < obj.length; i++) {
-      const desc = Object.getOwnPropertyDescriptor(obj, i);
-      if (
-        !desc ||
-        desc.get !== undefined ||
-        desc.set !== undefined ||
-        !desc.enumerable ||
-        !isPlainCloneableTree(desc.value, seen)
-      ) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  const proto = Object.getPrototypeOf(obj);
+/**
+ * Verify `rule.meta`, `rule.meta.schema`, and `rule.meta.defaultOptions` are
+ * static own data properties (not Proxies or accessor getters/setters) without
+ * invoking any getter. Rules with dynamic metadata getters fall back to
+ * per-file `applyOptionDefaults` so computed defaults update across files.
+ */
+function hasStaticRuleOptionMeta(rule: RuleDefinitionLike): boolean {
+  if (utilTypes.isProxy(rule)) return false;
+  if (!('meta' in rule)) return true;
+  const metaDesc = Object.getOwnPropertyDescriptor(rule, 'meta');
   if (
-    (proto !== Object.prototype && proto !== null) ||
-    Object.getOwnPropertySymbols(obj).length !== 0
+    metaDesc === undefined ||
+    metaDesc.get !== undefined ||
+    metaDesc.set !== undefined
   ) {
     return false;
   }
-  const names = Object.getOwnPropertyNames(obj);
-  for (let i = 0; i < names.length; i++) {
-    const desc = Object.getOwnPropertyDescriptor(obj, names[i]);
-    if (
-      !desc ||
-      desc.get !== undefined ||
-      desc.set !== undefined ||
-      !desc.enumerable ||
-      !isPlainCloneableTree(desc.value, seen)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function clonePlainTree<T>(value: T): T {
-  if (value === null || typeof value !== 'object') return value;
-  if (value instanceof RegExp) {
-    return new RegExp(value.source, value.flags) as unknown as T;
-  }
-  if (Array.isArray(value)) {
-    const out = new Array<unknown>(value.length);
-    for (let i = 0; i < value.length; i++) {
-      out[i] = clonePlainTree(value[i]);
-    }
-    return out as unknown as T;
-  }
-  const proto = Object.getPrototypeOf(value);
-  const out = (proto === null ? Object.create(null) : {}) as Record<
-    string,
-    unknown
-  >;
-  const keys = Object.keys(value);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    const cloned = clonePlainTree((value as Record<string, unknown>)[k]);
-    if (k === '__proto__') {
-      Object.defineProperty(out, k, {
-        value: cloned,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    } else {
-      out[k] = cloned;
-    }
-  }
-  return out as unknown as T;
-}
-
-function buildSettingsTemplate(
-  rawSettings: Record<string, unknown> | undefined,
-): SettingsTemplateState {
-  if (rawSettings === undefined) {
-    return { kind: 'empty' };
-  }
-  if (isPlainCloneableTree(rawSettings, new Set<object>())) {
-    if (
-      Object.getPrototypeOf(rawSettings) === Object.prototype &&
-      Object.keys(rawSettings).length === 0
-    ) {
-      return { kind: 'empty' };
-    }
-    return { kind: 'tree', value: clonePlainTree(rawSettings) };
-  }
-  return { kind: 'fallback', value: rawSettings };
-}
-
-function materializeFileSettings(
-  template: SettingsTemplateState,
-): Record<string, unknown> {
-  if (template.kind === 'empty') return {};
-  if (template.kind === 'tree') return clonePlainTree(template.value);
-  try {
-    return structuredClone(template.value);
-  } catch {
-    return { ...template.value };
-  }
-}
-
-function materializeFileLanguageOptions(
-  raw: LanguageOptions | undefined,
-  hasServices: boolean,
-): LanguageOptions | undefined {
-  if (raw === undefined) {
-    return hasServices ? { parserOptions: {} } : undefined;
-  }
-  const rawParserOptions = raw.parserOptions;
-  if (rawParserOptions !== undefined) {
-    return {
-      ...raw,
-      parserOptions: isPlainCloneableTree(rawParserOptions, new Set<object>())
-        ? clonePlainTree(rawParserOptions)
-        : { ...rawParserOptions },
-    };
-  }
-  return hasServices ? { ...raw, parserOptions: {} } : { ...raw };
+  const meta: unknown = metaDesc.value;
+  if (meta === undefined || meta === null) return true;
+  if (typeof meta !== 'object' || utilTypes.isProxy(meta)) return false;
+  return (
+    hasStaticOwnDataProperty(meta, 'schema') &&
+    hasStaticOwnDataProperty(meta, 'defaultOptions')
+  );
 }
 
 function materializePreparedRuleOptions(
@@ -415,6 +287,15 @@ function materializePreparedRuleOptions(
   // Lazy first activation: run inside `lintFileBody` so any throwing getter on
   // `rule.meta` / `rule.meta.schema` / `rule.meta.defaultOptions` is handled at
   // the per-task boundary instead of crashing the worker during registration.
+  if (!hasStaticRuleOptionMeta(slot.rule)) {
+    slot.template = { kind: 'fallback' };
+    return applyOptionDefaults(
+      slot.userOptions,
+      slot.rule.meta?.schema as never,
+      slot.rule.meta?.defaultOptions,
+    );
+  }
+
   const computed = applyOptionDefaults(
     slot.userOptions,
     slot.rule.meta?.schema as never,
@@ -422,23 +303,31 @@ function materializePreparedRuleOptions(
   );
   if (computed.length === 0) {
     slot.template = { kind: 'empty' };
-    return computed;
+    return [];
   }
   let allPrimitives = true;
   for (let i = 0; i < computed.length; i++) {
-    if (!isPrimitiveOptionValue(computed[i])) {
+    if (!isPrimitiveDataValue(computed[i])) {
       allPrimitives = false;
       break;
     }
   }
   if (allPrimitives) {
-    slot.template = { kind: 'primitives', values: computed.slice() };
-    return computed;
+    const values = computed.slice();
+    slot.template = { kind: 'primitives', values };
+    return values.slice();
   }
-  if (isPlainCloneableTree(computed, new Set<object>())) {
-    slot.template = { kind: 'tree', values: clonePlainTree(computed) };
-    return computed;
+  if (isPlainDataTree(computed)) {
+    // Store an owned plain-tree snapshot and hand every file (including the
+    // first!) a fresh writable clone so untouched arrays inside plugin
+    // `meta.defaultOptions` are never mutated in place.
+    const values = clonePlainTree(computed);
+    slot.template = { kind: 'tree', values };
+    return clonePlainTree(values);
   }
+  // Exotic values (plugin class instances with prototype methods, functions, or
+  // intra-option shared references `opt.x === opt.y`) bypass `clonePlainTree`
+  // and run `applyOptionDefaults` directly per file, matching ESLint v10.
   slot.template = { kind: 'fallback' };
   return computed;
 }
@@ -448,13 +337,6 @@ export function prepareLintContext(
   loadedPlugins: LoadedPlugins,
 ): PreparedLintContext {
   const cwd = seed.cwd || process.cwd();
-  const rawLanguageOptions = seed.languageOptions;
-  const settingsTemplate = buildSettingsTemplate(seed.settings);
-  const preparedGlobals = prepareConfigGlobals(
-    rawLanguageOptions?.ecmaVersion,
-    rawLanguageOptions?.sourceType,
-    rawLanguageOptions?.globals,
-  );
 
   const ruleSlots: PreparedRuleSlot[] = [];
   for (const [ruleName, cfg] of Object.entries(seed.rules)) {
@@ -473,9 +355,6 @@ export function prepareLintContext(
   }
   return {
     cwd,
-    rawLanguageOptions,
-    settingsTemplate,
-    preparedGlobals,
     ruleSlots,
   };
 }
@@ -611,9 +490,7 @@ function lintFileBody(
     | undefined,
   result: LintFileResult,
 ): LintFileResult {
-  const rawLanguageOptions = preparedCtx
-    ? preparedCtx.rawLanguageOptions
-    : rawReq?.languageOptions;
+  const rawLanguageOptions = fileInput.languageOptions;
   let parsed: ReturnType<typeof decodeFrame> | undefined;
   let parserServices: ParserServices | undefined;
   try {
@@ -640,18 +517,13 @@ function lintFileBody(
   // parser runs (e.g. `@typescript-eslint/no-deprecated` destructures it
   // directly). Default missing `parserOptions` to `{}` when parser services
   // are attached without writing derived parser flags back into it.
-  const languageOptions = preparedCtx
-    ? materializeFileLanguageOptions(
-        preparedCtx.rawLanguageOptions,
-        services !== undefined,
-      )
-    : services && !rawLanguageOptions?.parserOptions
+  const languageOptions: LanguageOptions =
+    services && !rawLanguageOptions?.parserOptions
       ? { ...rawLanguageOptions, parserOptions: {} }
-      : rawLanguageOptions;
-  const globals = languageOptions?.globals;
-  const preparedGlobals = preparedCtx?.preparedGlobals;
-  const parserOptions = languageOptions?.parserOptions;
+      : (rawLanguageOptions ?? {});
+  const parserOptions = languageOptions.parserOptions;
   const ecmaFeatures = parserOptions?.ecmaFeatures;
+  const fileSettings = fileInput.settings ?? {};
   const filePath = fileInput.filePath;
   const scope = fileInput.scope;
   const typeServices = fileInput.typeServices;
@@ -674,9 +546,9 @@ function lintFileBody(
   const isTsxFile = filePath.toLowerCase().endsWith('.tsx');
   const createScopeManager = makeScopeManagerFactory(ast, {
     filePath,
-    sourceType: languageOptions?.sourceType ?? 'module',
-    ecmaVersion: languageOptions?.ecmaVersion,
-    globals,
+    sourceType: languageOptions.sourceType ?? 'module',
+    ecmaVersion: languageOptions.ecmaVersion,
+    globals: languageOptions.globals,
     // Forward each ecmaFeatures-derived knob the scope analyzers
     // honour. Pre-fix, the runner hard-coded `impliedStrict: true`
     // and ignored `globalReturn` entirely, silently breaking
@@ -705,15 +577,14 @@ function lintFileBody(
     // Seed lazily in a single pass matching ESLint v10 precedence:
     //   ECMAScript version defaults < CommonJS defaults < languageOptions.globals
     //   < file-level inline global declarations.
-    // Computing the effective global table before resolving `through`
-    // references preserves source order for disabled (`'off'`) names and lets
-    // inline declarations override CommonJS/config defaults.
+    // Read `languageOptions.globals` lazily at first `getScope()` time so any
+    // per-file updates made during `rule.create(ctx)` take effect on this file
+    // without affecting any other file.
     const inlineScope = getEngineInlineScopeConfig(sharedSourceCode);
     applyDeclaredGlobals(sm, {
-      ecmaVersion: languageOptions?.ecmaVersion,
-      sourceType: languageOptions?.sourceType,
-      globals,
-      preparedGlobals,
+      ecmaVersion: languageOptions.ecmaVersion,
+      sourceType: languageOptions.sourceType,
+      globals: languageOptions.globals,
       inlineGlobals: inlineScope.inlineGlobals,
       exportedVariables: inlineScope.exportedVariables,
     });
@@ -897,7 +768,6 @@ function lintFileBody(
   };
 
   if (preparedCtx !== undefined) {
-    const fileSettings = materializeFileSettings(preparedCtx.settingsTemplate);
     const slots = preparedCtx.ruleSlots;
     for (let i = 0; i < slots.length; i++) {
       const slot = slots[i];
@@ -919,7 +789,6 @@ function lintFileBody(
       );
     }
   } else if (rawReq !== undefined) {
-    const fallbackSettings = rawReq.settings ?? {};
     const fallbackCwd = rawReq.cwd;
     for (const [ruleName, cfg] of Object.entries(rawReq.rules)) {
       const ruleDef = resolveRule(ruleName, loadedPlugins);
@@ -936,7 +805,7 @@ function lintFileBody(
         cfg.options ?? [],
         undefined,
         fallbackCwd,
-        fallbackSettings,
+        fileSettings,
       );
     }
   }

@@ -737,15 +737,50 @@ export function applyDeclaredGlobals(
   const gs = sm.globalScope;
   if (!gs) return;
 
-  const prepared =
-    options.preparedGlobals ??
-    prepareConfigGlobals(
+  let configGlobals: Record<string, NormalizedGlobalAccess>;
+  let excludedEcmaNames: readonly string[];
+  let cachedEntries:
+    ReadonlyArray<readonly [string, NormalizedGlobalAccess]> | undefined;
+
+  if (options.preparedGlobals) {
+    configGlobals = options.preparedGlobals.map;
+    excludedEcmaNames = options.preparedGlobals.excludedEcmaNames;
+    cachedEntries = options.preparedGlobals.entries;
+  } else if (
+    !options.globals ||
+    isCacheableFrozenDataGlobals(options.globals)
+  ) {
+    const prepared = prepareConfigGlobals(
       options.ecmaVersion,
       options.sourceType,
       options.globals,
     );
-  const configGlobals = prepared.map;
-  const excludedEcmaNames = prepared.excludedEcmaNames;
+    configGlobals = prepared.map;
+    excludedEcmaNames = prepared.excludedEcmaNames;
+    cachedEntries = prepared.entries;
+  } else {
+    // Fast per-file overlay on top of the cached builtin ECMAScript/CommonJS
+    // base: avoids allocating `[name, access]` tuples or calling `Object.freeze`
+    // on one-shot per-file `globals` maps while still reading dynamic getters
+    // and `rule.create(ctx)` mutations fresh.
+    const builtin = prepareConfigGlobals(
+      options.ecmaVersion,
+      options.sourceType,
+      undefined,
+    );
+    configGlobals = Object.assign(Object.create(null), builtin.map);
+    excludedEcmaNames = builtin.excludedEcmaNames;
+    const rawGlobals = options.globals;
+    const rawKeys = Object.keys(rawGlobals);
+    for (let i = 0; i < rawKeys.length; i++) {
+      const name = rawKeys[i];
+      const mode = normalizeGlobalAccess(rawGlobals[name]);
+      if (mode != null) {
+        configGlobals[name] = mode;
+      }
+    }
+  }
+
   const inlineGlobals = options.inlineGlobals;
   const inlineEntries = inlineGlobals
     ? Object.entries(inlineGlobals)
@@ -766,17 +801,32 @@ export function applyDeclaredGlobals(
       }
     }
 
-    const entries = prepared.entries;
-    for (let i = 0; i < entries.length; i++) {
-      const [name, mode] = entries[i];
-      if (mode === 'off') {
-        disableGlobal(gs, name);
-        continue;
+    if (cachedEntries !== undefined) {
+      for (let i = 0; i < cachedEntries.length; i++) {
+        const [name, mode] = cachedEntries[i];
+        if (mode === 'off') {
+          disableGlobal(gs, name);
+          continue;
+        }
+        const variable = ensureGlobal(gs, name, mode);
+        variable.eslintImplicitGlobalSetting = mode;
+        variable.eslintExplicitGlobal = false;
+        variable.eslintExplicitGlobalComments = undefined;
       }
-      const variable = ensureGlobal(gs, name, mode);
-      variable.eslintImplicitGlobalSetting = mode;
-      variable.eslintExplicitGlobal = false;
-      variable.eslintExplicitGlobalComments = undefined;
+    } else {
+      const names = Object.keys(configGlobals);
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        const mode = configGlobals[name];
+        if (mode === 'off') {
+          disableGlobal(gs, name);
+          continue;
+        }
+        const variable = ensureGlobal(gs, name, mode);
+        variable.eslintImplicitGlobalSetting = mode;
+        variable.eslintExplicitGlobal = false;
+        variable.eslintExplicitGlobalComments = undefined;
+      }
     }
   } else {
     const effectiveGlobals: Record<string, NormalizedGlobalAccess> =

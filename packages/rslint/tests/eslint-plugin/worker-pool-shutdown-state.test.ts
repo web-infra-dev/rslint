@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, test } from 'rstack/test';
 
+import { createPluginLintHost } from '../../src/eslint-plugin/host.js';
 import {
   WorkerPool,
   setWorkerEntryForTests,
@@ -900,7 +901,8 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
     expect(w1Tasks.length).toBeGreaterThan(1);
 
     // First task on each slot carries inline registerContext; subsequent tasks omit it
-    // and strip heavy config fields from `request`.
+    // and strip interned `(configKey, cwd, rules)` while preserving per-file
+    // `languageOptions` and `settings` on `request`.
     expect(w0Tasks[0].registerContext).toBeDefined();
     expect(w0Tasks[0].contextId).toBe(1);
     expect(w1Tasks[0].registerContext).toBeDefined();
@@ -909,69 +911,79 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
       expect(subsequent.contextId).toBe(1);
       expect(subsequent.registerContext).toBeUndefined();
       expect('rules' in subsequent.request).toBe(false);
-      expect('languageOptions' in subsequent.request).toBe(false);
-      expect('settings' in subsequent.request).toBe(false);
+      expect('cwd' in subsequent.request).toBe(false);
+      expect('configKey' in subsequent.request).toBe(false);
+      expect('languageOptions' in subsequent.request).toBe(true);
+      expect('settings' in subsequent.request).toBe(true);
     }
 
-    // Batch 2: freshly allocated objects with identical structural values reuse contextId 1
-    // (zero registerContext sent!), while distinct rules/languageOptions/settings under the
-    // SAME configKey OR different configKey get distinct contextIds.
+    // Batch 2: freshly allocated rules with identical structural values (AND tasks
+    // differing only in per-file languageOptions/settings) reuse contextId 1
+    // (zero registerContext sent!), while distinct rules or distinct configKey/cwd
+    // get distinct contextIds — even when `onTaskDispatched` is passed.
     const prevW0Len = worker0.posted.length;
     const prevW1Len = worker1.posted.length;
-    await pool.lintBatch([
-      {
-        filePath: 'same-struct.ts',
-        cwd: '/repo',
-        frame,
-        configKey: '/repo',
-        rules: { 'plug/a': { options: [{ check: true }] } },
-        languageOptions: {
-          ecmaVersion: 2024,
-          sourceType: 'module',
-          globals: { window: 'readonly' },
+    const dispatchedIds: number[] = [];
+    await pool.lintBatch(
+      [
+        {
+          filePath: 'same-struct.ts',
+          cwd: '/repo',
+          frame,
+          configKey: '/repo',
+          rules: { 'plug/a': { options: [{ check: true }] } },
+          languageOptions: {
+            ecmaVersion: 2024,
+            sourceType: 'module',
+            globals: { window: 'readonly' },
+          },
+          settings: { react: { version: '19.0' } },
+          collectFixes: true,
+          suggestionsMode: 'eager',
         },
-        settings: { react: { version: '19.0' } },
-        collectFixes: true,
-        suggestionsMode: 'eager',
-      },
-      {
-        filePath: 'same-cfg-diff-rules.ts',
-        cwd: '/repo',
-        frame,
-        configKey: '/repo',
-        rules: { 'plug/a': { options: [{ check: false }] } },
-        languageOptions: sharedLangOpts,
-        settings: sharedSettings,
-        collectFixes: false,
-        suggestionsMode: 'off',
-      },
-      {
-        filePath: 'same-cfg-diff-globals.ts',
-        cwd: '/repo',
-        frame,
-        configKey: '/repo',
-        rules: sharedRules,
-        languageOptions: {
-          ecmaVersion: 2024,
-          sourceType: 'module',
-          globals: { window: 'writable' },
+        {
+          filePath: 'same-cfg-diff-rules.ts',
+          cwd: '/repo',
+          frame,
+          configKey: '/repo',
+          rules: { 'plug/a': { options: [{ check: false }] } },
+          languageOptions: sharedLangOpts,
+          settings: sharedSettings,
+          collectFixes: false,
+          suggestionsMode: 'off',
         },
-        settings: sharedSettings,
-        collectFixes: false,
-        suggestionsMode: 'off',
+        {
+          filePath: 'same-cfg-diff-globals.ts',
+          cwd: '/repo',
+          frame,
+          configKey: '/repo',
+          rules: sharedRules,
+          languageOptions: {
+            ecmaVersion: 2024,
+            sourceType: 'module',
+            globals: { window: 'writable' },
+          },
+          settings: sharedSettings,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'diff-cfg.ts',
+          cwd: '/repo/sub',
+          frame,
+          configKey: '/repo/sub',
+          rules: sharedRules,
+          languageOptions: sharedLangOpts,
+          settings: sharedSettings,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ],
+      (taskId) => {
+        dispatchedIds.push(taskId);
       },
-      {
-        filePath: 'diff-cfg.ts',
-        cwd: '/repo/sub',
-        frame,
-        configKey: '/repo/sub',
-        rules: sharedRules,
-        languageOptions: sharedLangOpts,
-        settings: sharedSettings,
-        collectFixes: false,
-        suggestionsMode: 'off',
-      },
-    ]);
+    );
+    expect(dispatchedIds).toHaveLength(4);
 
     const newMessages = [
       ...worker0.posted.slice(prevW0Len),
@@ -992,14 +1004,18 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
 
     expect(sameStructMsg.contextId).toBe(1);
     expect(sameStructMsg.registerContext).toBeUndefined();
+    expect(diffGlobalsMsg.contextId).toBe(1);
+    expect(diffGlobalsMsg.registerContext).toBeUndefined();
+    expect(diffGlobalsMsg.request.languageOptions.globals.window).toBe(
+      'writable',
+    );
     expect(
       new Set([
         sameStructMsg.contextId,
         diffRulesMsg.contextId,
-        diffGlobalsMsg.contextId,
         diffCfgMsg.contextId,
       ]).size,
-    ).toBe(4);
+    ).toBe(3);
 
     // Crash worker 0 -> replacement slot resets knownContexts and re-sends registerContext for contextId 1!
     const replacementSlot = makeSlot(respawnedWorker0, 0);
@@ -1096,13 +1112,13 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
     internals.attachOngoingHandlers(slots[0]);
 
     const frame = new Uint8Array([1]);
-    // 1. Prime worker slot with interned `settings: {}` -> contextId = 1.
+    // 1. Prime worker slot with interned `rules: { 'plug/a': { options: [{}] } }` -> contextId = 1.
     await pool.lintBatch([
       {
         filePath: 'primed.ts',
         frame,
         configKey: '/repo',
-        rules: { 'plug/a': { options: [] } },
+        rules: { 'plug/a': { options: [{}] } },
         settings: {},
         collectFixes: false,
         suggestionsMode: 'off',
@@ -1111,16 +1127,16 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
     expect((worker.posted[0] as any).contextId).toBe(1);
     expect((slots[0] as any).knownContexts?.has(1)).toBe(true);
 
-    // 2. Subsequent tasks carrying Symbol keys on plain objects, Arrays, RegExps,
-    //    the task itself, or Symbol property values MUST NOT collide with contextId = 1
-    //    and MUST fall back to direct un-interned postMessage (`contextId === undefined`).
-    const symKeyedSettings: Record<PropertyKey, unknown> = {
+    // 2. Subsequent tasks carrying Symbol keys or Symbol values in `rules`
+    //    (plain objects, Arrays, RegExps) or on `task` itself MUST NOT collide
+    //    with contextId = 1 and MUST fall back to direct un-interned postMessage.
+    const symKeyedOptionObj: Record<PropertyKey, unknown> = {
       [Symbol('tag')]: () => {},
     };
-    const symValuedSettings: Record<string, unknown> = {
+    const symValuedOptionObj: Record<string, unknown> = {
       a: Symbol('bad'),
     };
-    const symKeyedArray = Object.assign([] as unknown[], {
+    const symKeyedArray = Object.assign([{}] as unknown[], {
       [Symbol('arr')]: () => {},
     });
     const symKeyedRegex = Object.assign(/foo/, {
@@ -1131,7 +1147,7 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
         filePath: 'sym-task.ts',
         frame,
         configKey: '/repo',
-        rules: { 'plug/a': { options: [] } },
+        rules: { 'plug/a': { options: [{}] } },
         settings: {},
         collectFixes: false,
         suggestionsMode: 'off' as const,
@@ -1144,8 +1160,8 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
         filePath: 'sym-key-obj.ts',
         frame,
         configKey: '/repo',
-        rules: { 'plug/a': { options: [] } },
-        settings: symKeyedSettings as Record<string, unknown>,
+        rules: { 'plug/a': { options: [symKeyedOptionObj] } },
+        settings: {},
         collectFixes: false,
         suggestionsMode: 'off',
       },
@@ -1153,8 +1169,8 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
         filePath: 'sym-val.ts',
         frame,
         configKey: '/repo',
-        rules: { 'plug/a': { options: [] } },
-        settings: symValuedSettings,
+        rules: { 'plug/a': { options: [symValuedOptionObj] } },
+        settings: {},
         collectFixes: false,
         suggestionsMode: 'off',
       },
@@ -1171,8 +1187,8 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
         filePath: 'sym-key-re.ts',
         frame,
         configKey: '/repo',
-        rules: { 'plug/a': { options: [] } },
-        settings: { pattern: symKeyedRegex },
+        rules: { 'plug/a': { options: [{ pattern: symKeyedRegex }] } },
+        settings: {},
         collectFixes: false,
         suggestionsMode: 'off',
       },
@@ -1610,12 +1626,12 @@ export default [{ plugins: { rev } }];
         '1',
       ]);
 
-      // P3 #2: cycle > WORKER_MAX_CONTEXTS distinct contexts and re-verify evicted context #0
+      // P3 #2: cycle > WORKER_MAX_CONTEXTS distinct rule contexts and re-verify evicted context #0
       for (let i = 0; i < WORKER_MAX_CONTEXTS + 8; i++) {
         const [evictRes] = await singlePool.lintBatch([
           mkTask(
             `cap-${i}.ts`,
-            { 'rev/readMode': { options: [] } },
+            { 'rev/readMode': { options: [i] } },
             { mode: `m-${i}` },
           ),
         ]);
@@ -1624,7 +1640,7 @@ export default [{ plugins: { rev } }];
       const [rehydrated] = await singlePool.lintBatch([
         mkTask(
           'cap-rehydrate.ts',
-          { 'rev/readMode': { options: [] } },
+          { 'rev/readMode': { options: [0] } },
           { mode: 'm-0' },
         ),
       ]);
@@ -1654,46 +1670,524 @@ export default [{ plugins: { rev } }];
       ]);
 
       const callerSettings = { mode: 'original', spinMs: 15 };
+      const callerRuleOpt = { allow: ['original', 'a'] };
       const [initial] = await dualPool.lintBatch([
         mkTask(
           'orig-1.ts',
-          { 'rev/readMode': { options: [] } },
+          {
+            'rev/readMode': { options: [] },
+            'rev/sortAllow': { options: [callerRuleOpt] },
+          },
           callerSettings,
         ),
       ]);
-      expect(initial.diagnostics[0]?.message).toBe('original');
+      expect(initial.diagnostics.map((d) => d.message)).toEqual([
+        'original',
+        'a,original|true',
+      ]);
 
-      // Caller mutates the first request's settings object in place after completion.
+      // Caller mutates the first request's settings and rule options in place after completion.
       callerSettings.mode = 'edited';
+      callerRuleOpt.allow[0] = 'edited';
 
       const freshBothWorkers = await dualPool.lintBatch([
         mkTask(
           'orig-2.ts',
-          { 'rev/readMode': { options: [] } },
+          {
+            'rev/readMode': { options: [] },
+            'rev/sortAllow': { options: [{ allow: ['original', 'a'] }] },
+          },
           { mode: 'original', spinMs: 15 },
         ),
         mkTask(
           'orig-3.ts',
-          { 'rev/readMode': { options: [] } },
+          {
+            'rev/readMode': { options: [] },
+            'rev/sortAllow': { options: [{ allow: ['original', 'a'] }] },
+          },
           { mode: 'original', spinMs: 15 },
         ),
       ]);
-      expect(freshBothWorkers.map((r) => r.diagnostics[0]?.message)).toEqual([
-        'original',
-        'original',
+      expect(
+        freshBothWorkers.map((r) => r.diagnostics.map((d) => d.message)),
+      ).toEqual([
+        ['original', 'a,original|true'],
+        ['original', 'a,original|true'],
       ]);
 
-      // Passing the mutated object itself reflects the edited value under a distinct contextId.
+      // Passing the mutated objects themselves reflects the edited values.
       const [editedRes] = await dualPool.lintBatch([
         mkTask(
           'edited-1.ts',
-          { 'rev/readMode': { options: [] } },
+          {
+            'rev/readMode': { options: [] },
+            'rev/sortAllow': { options: [callerRuleOpt] },
+          },
           callerSettings,
         ),
       ]);
-      expect(editedRes.diagnostics[0]?.message).toBe('edited');
+      expect(editedRes.diagnostics.map((d) => d.message)).toEqual([
+        'edited',
+        'a,edited|true',
+      ]);
 
       await dualPool.shutdown();
+    } finally {
+      await cleanupTempDir(tmpDir);
+    }
+  });
+
+  test('round-2 review regressions: per-file globals write isolation & lazy scope, defaultOptions non-enumerable/class/shared-ref merges, task-level throwing/counting getters & RegExp own global getter, dynamic meta.defaultOptions getter, and single-read createPluginLintHost batch reuse', async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-worker-review2-'),
+    );
+    const pluginPath = path.join(tmpDir, 'plugin.mjs');
+    const configPath = path.join(tmpDir, 'rslint.config.mjs');
+    try {
+      fs.writeFileSync(
+        pluginPath,
+        `class Matcher {
+  constructor(expected) {
+    this.expected = expected;
+  }
+  matches(candidate) {
+    return candidate === this.expected;
+  }
+}
+
+const nonEnumDefault = { keep: true };
+Object.defineProperty(nonEnumDefault, 'mode', {
+  value: 'hidden',
+  enumerable: false,
+  writable: true,
+  configurable: true,
+});
+
+const sharedDefaultNode = { id: 42 };
+let computedDefaultCounter = 0;
+
+export default {
+  meta: { name: 'r2', version: '1.0.0' },
+  rules: {
+    mutateFileGlobal: {
+      create(ctx) {
+        if (ctx.filename.endsWith('first.ts')) {
+          ctx.languageOptions.globals.FileGlobal = 'off';
+        }
+        return {
+          Program(node) {
+            const gs = ctx.sourceCode.getScope(node);
+            ctx.report({
+              node,
+              message:
+                String(ctx.languageOptions.globals.FileGlobal) +
+                '|' +
+                String(gs.set.has('FileGlobal')),
+            });
+          },
+        };
+      },
+    },
+    nonEnumMode: {
+      meta: {
+        defaultOptions: [nonEnumDefault],
+      },
+      create(ctx) {
+        return {
+          Program(node) {
+            ctx.report({ node, message: String(ctx.options[0].mode) });
+          },
+        };
+      },
+    },
+    matcherDefault: {
+      meta: {
+        defaultOptions: [{ matcher: new Matcher('target'), sibling: false }],
+      },
+      create(ctx) {
+        const ok = ctx.options[0].matcher.matches('target');
+        return {
+          Program(node) {
+            ctx.report({
+              node,
+              message: String(ok) + '|' + String(ctx.options[0].sibling),
+            });
+          },
+        };
+      },
+    },
+    sharedDefaultRefs: {
+      meta: {
+        defaultOptions: [{ left: sharedDefaultNode, right: sharedDefaultNode, sibling: false }],
+      },
+      create(ctx) {
+        const same = ctx.options[0].left === ctx.options[0].right;
+        return {
+          Program(node) {
+            ctx.report({
+              node,
+              message: String(same) + '|' + String(ctx.options[0].sibling),
+            });
+          },
+        };
+      },
+    },
+    computedDefault: {
+      meta: {
+        get defaultOptions() {
+          return [computedDefaultCounter];
+        },
+      },
+      create(ctx) {
+        const observed = ctx.options[0];
+        computedDefaultCounter++;
+        return {
+          Program(node) {
+            ctx.report({ node, message: String(observed) });
+          },
+        };
+      },
+    },
+    readSettingsCount: {
+      create(ctx) {
+        return {
+          Program(node) {
+            ctx.report({ node, message: String(ctx.settings?.count ?? 'ok') });
+          },
+        };
+      },
+    },
+    noop: {
+      create() {
+        return {};
+      },
+    },
+  },
+};
+`,
+      );
+      fs.writeFileSync(
+        configPath,
+        `import r2 from './plugin.mjs';
+export default [{ plugins: { r2 } }];
+`,
+      );
+
+      const frame = makeEmptyProgramFrame();
+      const pool = new WorkerPool({
+        configs: [{ configPath, configDirectory: tmpDir }],
+        workerCount: 1,
+      });
+      await pool.init();
+
+      // 1. P1: Rule sets `context.languageOptions.globals.FileGlobal = 'off'` on first file only.
+      const globalWriteRes = await pool.lintBatch([
+        {
+          filePath: 'first.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          languageOptions: {
+            ecmaVersion: 2024,
+            sourceType: 'module',
+            globals: { FileGlobal: 'readonly' },
+          },
+          rules: { 'r2/mutateFileGlobal': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'second.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          languageOptions: {
+            ecmaVersion: 2024,
+            sourceType: 'module',
+            globals: { FileGlobal: 'readonly' },
+          },
+          rules: { 'r2/mutateFileGlobal': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(globalWriteRes.map((r) => r.diagnostics[0]?.message)).toEqual([
+        'off|false',
+        'readonly|true',
+      ]);
+
+      // 2. P2 #1: (a) non-enumerable default property, (b) Matcher prototype method, (c) shared default reference.
+      const defaultsRes = await pool.lintBatch([
+        {
+          filePath: 'non-enum-1.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r2/nonEnumMode': { options: [{ mode: 'explicit' }] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'non-enum-2.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r2/nonEnumMode': { options: [{ mode: 'explicit' }] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'matcher-1.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r2/matcherDefault': { options: [{ sibling: true }] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'matcher-2.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r2/matcherDefault': { options: [{ sibling: true }] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'shared-ref-1.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r2/sharedDefaultRefs': { options: [{ sibling: true }] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'shared-ref-2.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r2/sharedDefaultRefs': { options: [{ sibling: true }] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      for (const r of defaultsRes) {
+        expect(r.parseError).toBeUndefined();
+        expect(r.ruleErrors).toBeUndefined();
+      }
+      expect(defaultsRes.map((r) => r.diagnostics[0]?.message)).toEqual([
+        'explicit',
+        'explicit',
+        'true|true',
+        'true|true',
+        'true|true',
+        'true|true',
+      ]);
+
+      // 3. P2 #2: Two tasks sharing `rules`:
+      //    (a) throwing `settings` getter on task 2 must NOT reject `lintBatch`,
+      //    (b) counting `settings` getter on task 2 runs once and delivers `1`,
+      //    (c) own `global` getter on a RegExp option is never invoked.
+      const sharedBatchRules = { 'r2/readSettingsCount': { options: [] } };
+      const throwingGetterTask = {
+        filePath: 'throwing-getter.ts',
+        cwd: tmpDir,
+        frame,
+        configKey: tmpDir,
+        rules: sharedBatchRules,
+        collectFixes: false,
+        suggestionsMode: 'off' as const,
+      } as LintTask;
+      Object.defineProperty(throwingGetterTask, 'settings', {
+        get() {
+          throw new Error('throwing task settings');
+        },
+        enumerable: true,
+        configurable: true,
+      });
+
+      const throwBatchRes = await pool.lintBatch([
+        {
+          filePath: 'healthy-before-throw.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: sharedBatchRules,
+          settings: { count: 7 },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        throwingGetterTask,
+      ]);
+      expect(throwBatchRes[0].parseError).toBeUndefined();
+      expect(throwBatchRes[0].diagnostics[0]?.message).toBe('7');
+      expect(throwBatchRes[1].parseError).toMatch(
+        /postMessage_failed.*throwing task settings/,
+      );
+
+      let taskSettingsReads = 0;
+      const countingGetterTask = {
+        filePath: 'counting-getter.ts',
+        cwd: tmpDir,
+        frame,
+        configKey: tmpDir,
+        rules: sharedBatchRules,
+        collectFixes: false,
+        suggestionsMode: 'off' as const,
+      } as LintTask;
+      Object.defineProperty(countingGetterTask, 'settings', {
+        get() {
+          return { count: ++taskSettingsReads };
+        },
+        enumerable: true,
+        configurable: true,
+      });
+
+      const countBatchRes = await pool.lintBatch([
+        {
+          filePath: 'healthy-before-count.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: sharedBatchRules,
+          settings: { count: 1 },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        countingGetterTask,
+      ]);
+      expect(taskSettingsReads).toBe(1);
+      expect(countBatchRes.map((r) => r.diagnostics[0]?.message)).toEqual([
+        '1',
+        '1',
+      ]);
+
+      let regExpGlobalReads = 0;
+      const shadowedGlobalRegExp = /abc/;
+      Object.defineProperty(shadowedGlobalRegExp, 'global', {
+        get() {
+          regExpGlobalReads++;
+          return true;
+        },
+        enumerable: true,
+        configurable: true,
+      });
+      const [regExpRes] = await pool.lintBatch([
+        {
+          filePath: 'regexp-own-global.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r2/noop': { options: [shadowedGlobalRegExp] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(regExpRes.parseError).toBeUndefined();
+      expect(regExpGlobalReads).toBe(0);
+
+      // 4. P3: Accessor-backed `meta.defaultOptions` advancing module state across files.
+      const computedRes = await pool.lintBatch([
+        {
+          filePath: 'computed-1.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r2/computedDefault': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'computed-2.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r2/computedDefault': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(computedRes.map((r) => r.diagnostics[0]?.message)).toEqual([
+        '0',
+        '1',
+      ]);
+
+      await pool.shutdown();
+
+      // 5. Architecture: `createPluginLintHost().lint()` (which passes `onTaskDispatched`)
+      //    inspects the shared rule option ONCE across a 32-file batch and performs
+      //    ZERO descriptor reads across the 32 × 1,100 per-file `globals` maps.
+      const host = await createPluginLintHost(
+        [{ configPath, configDirectory: tmpDir }],
+        undefined,
+        true,
+      );
+      try {
+        const trackedOptionObj = { check: true };
+        const trackedGlobalsObjects = new Set<object>();
+        const files = Array.from({ length: 32 }, (_, idx) => {
+          const perFileGlobals: Record<string, 'readonly'> = {};
+          for (let g = 0; g < 1100; g++) {
+            perFileGlobals[`G_${g}`] = 'readonly';
+          }
+          trackedGlobalsObjects.add(perFileGlobals);
+          return {
+            path: `batch-file-${idx}.ts`,
+            configKey: tmpDir,
+            frameAttachment: 0,
+            languageOptions: {
+              ecmaVersion: 2024,
+              sourceType: 'module',
+              globals: perFileGlobals,
+            },
+            settings: { idx },
+          };
+        });
+
+        let optionDescriptorReads = 0;
+        let globalsDescriptorReads = 0;
+        const origGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+        Object.getOwnPropertyDescriptor = ((
+          target: unknown,
+          prop: PropertyKey,
+        ) => {
+          if (target === trackedOptionObj) {
+            optionDescriptorReads++;
+          } else if (
+            typeof target === 'object' &&
+            target !== null &&
+            trackedGlobalsObjects.has(target)
+          ) {
+            globalsDescriptorReads++;
+          }
+          return origGetOwnPropDesc(target, prop);
+        }) as typeof Object.getOwnPropertyDescriptor;
+
+        let hostResult;
+        try {
+          hostResult = await host.lint(
+            {
+              cwd: tmpDir,
+              collectFixes: false,
+              rules: { 'r2/noop': { options: [trackedOptionObj] } },
+              files,
+            },
+            undefined,
+            [frame],
+          );
+        } finally {
+          Object.getOwnPropertyDescriptor = origGetOwnPropDesc;
+        }
+
+        expect(hostResult.results).toHaveLength(32);
+        expect(hostResult.results.every((r) => !r.parseError)).toBe(true);
+        expect(optionDescriptorReads).toBe(1);
+        expect(globalsDescriptorReads).toBe(0);
+      } finally {
+        await host.shutdown();
+      }
     } finally {
       await cleanupTempDir(tmpDir);
     }
