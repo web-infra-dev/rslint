@@ -43,16 +43,19 @@ import type {
   CompactFileLintInput,
   LintFileRequest,
   LintFileResult,
+  RuleConfig,
 } from './linter/ecma-language-plugin.js';
 import {
   HOST_MAX_CONTEXTS,
   SLOT_MAX_CONTEXTS,
-  clonePlainContextValue,
+  encodeInternedContextKey,
+  isHostOwnedTask,
   isStandardLintTask,
   lruGet,
   lruSet,
-  tryCanonicalizeTaskContext,
+  tryValidateRulesSnapshot,
   type HostContextEntry,
+  type ValidatedRulesSnapshot,
 } from './worker-context.js';
 import type { ConfigDescriptor } from './types.js';
 import type { OpenTypeServiceBridge } from './plugin/type-service-protocol.js';
@@ -1037,33 +1040,94 @@ export class WorkerPool {
     return id;
   }
 
-  private resolveInternedContext(task: LintTask): HostContextEntry | undefined {
-    const canonicalKey = tryCanonicalizeTaskContext(task);
-    if (canonicalKey === null) return undefined;
+  private resolveInternedContext(
+    configKey: string,
+    cwd: string | undefined,
+    rules: Record<string, RuleConfig>,
+    batchRulesMemo: Map<object, ValidatedRulesSnapshot | null>,
+  ): HostContextEntry | undefined {
+    let validated = batchRulesMemo.get(rules);
+    if (validated === undefined) {
+      validated = tryValidateRulesSnapshot(rules);
+      batchRulesMemo.set(rules, validated);
+    }
+    if (validated === null) return undefined;
+    const canonicalKey = encodeInternedContextKey(
+      configKey,
+      cwd,
+      validated.rulesPart,
+    );
     const existing = lruGet(this.hostContexts, canonicalKey);
     if (existing !== undefined) return existing;
     const contextId = this.nextContextId++;
-    // Store an owned deep clone of the validated plain-data config tree so
-    // post-call mutations by the caller cannot alter later worker registrations.
     const entry: HostContextEntry = {
       canonicalKey,
       wire: {
         contextId,
-        configKey: task.configKey,
-        cwd: task.cwd,
-        rules: clonePlainContextValue(task.rules),
-        languageOptions:
-          task.languageOptions === undefined
-            ? undefined
-            : clonePlainContextValue(task.languageOptions),
-        settings:
-          task.settings === undefined
-            ? undefined
-            : clonePlainContextValue(task.settings),
+        configKey,
+        cwd,
+        rules: validated.ownedRules,
       },
     };
     lruSet(this.hostContexts, canonicalKey, entry, HOST_MAX_CONTEXTS);
     return entry;
+  }
+
+  private resolveBatchContexts(
+    tasks: readonly LintTask[],
+  ): Array<HostContextEntry | undefined> {
+    const out = new Array<HostContextEntry | undefined>(tasks.length);
+    if (this.closed) return out;
+
+    let hasLast = false;
+    let lastConfigKey = '';
+    let lastCwd: string | undefined;
+    let lastRulesRef: Record<string, RuleConfig> | undefined;
+    let lastEntry: HostContextEntry | undefined;
+    let batchRulesMemo: Map<object, ValidatedRulesSnapshot | null> | undefined;
+
+    for (let i = 0; i < tasks.length; i++) {
+      const task = tasks[i];
+      // Verify `task` has only ordinary own data descriptors BEFORE reading any
+      // property on `task`, so throwing/stateful getters on task fields are
+      // never triggered during enqueue and are left to per-task postMessage.
+      if (!isHostOwnedTask(task) && !isStandardLintTask(task)) {
+        continue;
+      }
+      const ck = task.configKey ?? '';
+      const cwd = task.cwd;
+      const rules = task.rules;
+      if (
+        typeof ck !== 'string' ||
+        (cwd !== undefined && typeof cwd !== 'string') ||
+        typeof rules !== 'object' ||
+        rules === null
+      ) {
+        continue;
+      }
+      if (
+        hasLast &&
+        ck === lastConfigKey &&
+        cwd === lastCwd &&
+        rules === lastRulesRef
+      ) {
+        out[i] = lastEntry;
+        continue;
+      }
+      const entry = this.resolveInternedContext(
+        ck,
+        cwd,
+        rules,
+        (batchRulesMemo ??= new Map()),
+      );
+      out[i] = entry;
+      hasLast = true;
+      lastConfigKey = ck;
+      lastCwd = cwd;
+      lastRulesRef = rules;
+      lastEntry = entry;
+    }
+    return out;
   }
 
   private closeSlotTypeBridge(slot: WorkerSlot): void {
@@ -1228,11 +1292,10 @@ export class WorkerPool {
     // input array). `cancelTask` works against in-queue entries too,
     // so callers can cancel before the task ever hits a worker.
     const candidateWave = ++this.nextWaveId;
+    const internedContexts = this.resolveBatchContexts(tasks);
     let enqueuedUncancelled = 0;
-    let lastRefTask: LintTask | undefined;
-    let lastRefEntry: HostContextEntry | undefined;
     const promises = tasks.map(
-      async (task) =>
+      async (task, taskIndex) =>
         new Promise<LintFileResult>((resolve) => {
           // The callback for an earlier task may synchronously shut down
           // the pool. That shutdown already drained the queue; never add
@@ -1261,6 +1324,7 @@ export class WorkerPool {
             resolve,
             cancelled: false,
             typeServices,
+            internedContext: internedContexts[taskIndex],
             wave: candidateWave,
             measureEpoch: taskEpoch,
             measureStart: measureCursor,
@@ -1272,26 +1336,6 @@ export class WorkerPool {
           onTaskDispatched?.(taskId);
           if (!q.cancelled) {
             enqueuedUncancelled++;
-            if (
-              onTaskDispatched === undefined &&
-              lastRefTask !== undefined &&
-              lastRefEntry !== undefined &&
-              task.configKey === lastRefTask.configKey &&
-              task.cwd === lastRefTask.cwd &&
-              task.rules === lastRefTask.rules &&
-              task.languageOptions === lastRefTask.languageOptions &&
-              task.settings === lastRefTask.settings &&
-              isStandardLintTask(task)
-            ) {
-              q.internedContext = lastRefEntry;
-            } else {
-              const entry = this.resolveInternedContext(task);
-              q.internedContext = entry;
-              if (onTaskDispatched === undefined && entry !== undefined) {
-                lastRefTask = task;
-                lastRefEntry = entry;
-              }
-            }
           }
         }),
     );
@@ -2773,6 +2817,8 @@ export class WorkerPool {
         const compactRequest: CompactFileLintInput = {
           filePath: task.filePath,
           frame: task.frame,
+          languageOptions: task.languageOptions,
+          settings: task.settings,
           typeServices: task.typeServices,
           scope: task.scope,
           collectFixes: task.collectFixes,

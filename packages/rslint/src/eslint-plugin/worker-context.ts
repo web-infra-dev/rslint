@@ -1,10 +1,12 @@
 /* rslint-disable @typescript-eslint/no-unsafe-type-assertion */
 /**
- * Bounded host ↔ worker config-context interning helpers.
+ * Bounded host ↔ worker rule-context interning helpers.
  *
- * Eliminates per-file `postMessage` structured-clone overhead for shared
- * `rules`, `languageOptions` (often 1,100+ globals), `settings`, `cwd`, and
- * `configKey` across multi-file batches and repeated LSP single-file requests.
+ * Interns `(configKey, cwd, rules)` across worker slots while keeping per-file
+ * `languageOptions` and `settings` on each file task message — matching Go's
+ * `(configKey, cwd, rules)` batch grouping, avoiding host-side inspection of
+ * per-file `globals` / `settings`, and preserving native `postMessage`
+ * structured-clone isolation for per-file language options and settings.
  *
  * Runtime imports stay strictly free of the per-file lint pipeline so
  * `dist/eslint-plugin/host.js` remains lightweight.
@@ -12,15 +14,15 @@
 
 import { types as utilTypes } from 'node:util';
 
-import type { LanguageOptions } from './linter/context.js';
 import type {
   LintFileRequest,
   RuleConfig,
 } from './linter/ecma-language-plugin.js';
+import { clonePlainTree, tryCanonicalizePlainTree } from './plain-tree.js';
 
 export type LintTaskInput = Omit<LintFileRequest, 'cancelFlag'>;
 
-/** Max distinct config contexts retained on the host `WorkerPool`. */
+/** Max distinct rule contexts retained on the host `WorkerPool`. */
 export const HOST_MAX_CONTEXTS = 128;
 
 /** Max known `contextId`s tracked per `WorkerSlot` on the host. */
@@ -34,19 +36,22 @@ export const SLOT_MAX_CONTEXTS = 128;
  */
 export const WORKER_MAX_CONTEXTS = SLOT_MAX_CONTEXTS;
 
-/** Shared config payload attached inline on the first task for a `contextId` to a worker slot. */
+/** Shared rule-context payload attached inline on the first task for a `contextId` to a worker slot. */
 export interface WireTaskContext {
   readonly contextId: number;
   readonly configKey?: string;
   readonly cwd?: string;
   readonly rules: Record<string, RuleConfig>;
-  readonly languageOptions?: LanguageOptions;
-  readonly settings?: Record<string, unknown>;
 }
 
 export interface HostContextEntry {
   readonly canonicalKey: string;
   readonly wire: WireTaskContext;
+}
+
+export interface ValidatedRulesSnapshot {
+  readonly rulesPart: string;
+  readonly ownedRules: Record<string, RuleConfig>;
 }
 
 const KNOWN_LINT_TASK_KEYS = new Set<string>([
@@ -63,6 +68,23 @@ const KNOWN_LINT_TASK_KEYS = new Set<string>([
   'collectTiming',
   'configKey',
 ]);
+
+/**
+ * Tasks created internally by `host.ts` (`createPluginLintHost`) from
+ * `buildPluginLintTasks` are plain object literals never exposed to user code,
+ * so they need no per-file top-level property-descriptor scan.
+ */
+const hostOwnedTasks = new WeakSet<LintTaskInput>();
+
+export function markHostOwnedTasks(tasks: readonly LintTaskInput[]): void {
+  for (let i = 0; i < tasks.length; i++) {
+    hostOwnedTasks.add(tasks[i]);
+  }
+}
+
+export function isHostOwnedTask(task: LintTaskInput): boolean {
+  return hostOwnedTasks.has(task);
+}
 
 /**
  * Promote `key` to most-recently-used in `map` if present.
@@ -100,6 +122,7 @@ export function lruSet<K, V>(
  * keys, or unknown extra fields). Never invokes user getters.
  */
 export function isStandardLintTask(task: LintTaskInput): boolean {
+  if (typeof task !== 'object' || task === null) return false;
   if (utilTypes.isProxy(task)) return false;
   const proto = Object.getPrototypeOf(task);
   if (proto !== Object.prototype && proto !== null) return false;
@@ -122,178 +145,38 @@ export function isStandardLintTask(task: LintTaskInput): boolean {
 }
 
 /**
- * Compute a collision-free, structured-clone-faithful canonical digest over
- * `(configKey, cwd, rules, languageOptions, settings)` without invoking any
- * user getters or Proxy traps.
- *
- * Returns `null` when any field contains an unsupported, stateful, aliased, or
- * non-cloneable value (functions, symbols, Proxies, accessor getters/setters,
- * non-enumerable own properties, cycles, shared DAG sub-object references,
- * sparse arrays, stateful `/g` or `/y` RegExps, or exotic class instances),
- * causing `WorkerPool` to fall back to a direct un-interned `postMessage` so
- * `DataCloneError`, getter evaluation count, and intra-task object reference
- * identity (`a === b`) match Node's native `structuredClone` 100%.
+ * Validate and snapshot `rules` once per distinct object reference in a batch.
+ * Returns `null` without invoking any user getters if `rules` contains any
+ * non-plain, aliased, accessor-backed, or unserializable value.
  */
-export function tryCanonicalizeTaskContext(task: LintTaskInput): string | null {
+export function tryValidateRulesSnapshot(
+  rules: unknown,
+): ValidatedRulesSnapshot | null {
   try {
-    if (!isStandardLintTask(task)) return null;
-    const ck = task.configKey ?? '';
-    if (typeof ck !== 'string') return null;
-    if (task.cwd !== undefined && typeof task.cwd !== 'string') return null;
-    const cwdPart =
-      task.cwd === undefined ? 'u' : `s${task.cwd.length}:${task.cwd}`;
-
-    // Single task-wide visited set: rejects both cyclic graphs and repeated DAG
-    // references (`{ a: shared, b: shared }`) so `postMessage` preserves `===`.
-    const seenObjects = new Set<object>();
-    const rulesPart = tryCanonicalizeTree(task.rules, seenObjects);
+    if (
+      typeof rules !== 'object' ||
+      rules === null ||
+      Array.isArray(rules) ||
+      rules instanceof RegExp
+    ) {
+      return null;
+    }
+    const rulesPart = tryCanonicalizePlainTree(rules);
     if (rulesPart === null) return null;
-    const langPart = tryCanonicalizeTree(task.languageOptions, seenObjects);
-    if (langPart === null) return null;
-    const settingsPart = tryCanonicalizeTree(task.settings, seenObjects);
-    if (settingsPart === null) return null;
-
-    return `s${ck.length}:${ck}|${cwdPart}|${rulesPart}|${langPart}|${settingsPart}`;
+    return {
+      rulesPart,
+      ownedRules: clonePlainTree(rules as Record<string, RuleConfig>),
+    };
   } catch {
     return null;
   }
 }
 
-function tryCanonicalizeTree(
-  value: unknown,
-  seenObjects: Set<object>,
-): string | null {
-  if (value === undefined) return 'u';
-  if (value === null) return 'n';
-  if (typeof value === 'boolean') return value ? 't' : 'f';
-  if (typeof value === 'number') {
-    if (Number.isNaN(value)) return 'd:NaN;';
-    if (Object.is(value, -0)) return 'd:-0;';
-    return `d:${String(value)};`;
-  }
-  if (typeof value === 'bigint') {
-    return `b:${value.toString()};`;
-  }
-  if (typeof value === 'string') {
-    return `s${value.length}:${value}`;
-  }
-  if (typeof value !== 'object') {
-    // functions and symbols cannot be structured-cloned by postMessage.
-    return null;
-  }
-
-  const obj: object = value;
-  if (utilTypes.isProxy(obj)) return null;
-  if (seenObjects.has(obj)) return null;
-  seenObjects.add(obj);
-
-  if (obj instanceof RegExp) {
-    if (
-      Object.getPrototypeOf(obj) !== RegExp.prototype ||
-      obj.global ||
-      obj.sticky ||
-      obj.lastIndex !== 0 ||
-      Object.getOwnPropertySymbols(obj).length !== 0 ||
-      Object.getOwnPropertyNames(obj).length !== 1
-    ) {
-      return null;
-    }
-    return `r${obj.flags.length}:${obj.flags}:${obj.source.length}:${obj.source}`;
-  }
-
-  if (Array.isArray(obj)) {
-    if (
-      Object.getPrototypeOf(obj) !== Array.prototype ||
-      Object.getOwnPropertySymbols(obj).length !== 0 ||
-      Object.getOwnPropertyNames(obj).length !== obj.length + 1
-    ) {
-      return null;
-    }
-    const parts: string[] = [`[${obj.length}:`];
-    for (let i = 0; i < obj.length; i++) {
-      const desc = Object.getOwnPropertyDescriptor(obj, i);
-      if (
-        !desc ||
-        desc.get !== undefined ||
-        desc.set !== undefined ||
-        !desc.enumerable
-      ) {
-        return null;
-      }
-      const elem = tryCanonicalizeTree(desc.value, seenObjects);
-      if (elem === null) return null;
-      parts.push(elem);
-    }
-    parts.push(']');
-    return parts.join('');
-  }
-
-  const proto = Object.getPrototypeOf(obj);
-  if (
-    (proto !== Object.prototype && proto !== null) ||
-    Object.getOwnPropertySymbols(obj).length !== 0
-  ) {
-    return null;
-  }
-
-  const names = Object.getOwnPropertyNames(obj);
-  const parts: string[] = [`${proto === null ? 'o' : '{'}${names.length}:`];
-  for (let i = 0; i < names.length; i++) {
-    const k = names[i];
-    const desc = Object.getOwnPropertyDescriptor(obj, k);
-    if (
-      !desc ||
-      desc.get !== undefined ||
-      desc.set !== undefined ||
-      !desc.enumerable
-    ) {
-      return null;
-    }
-    const child = tryCanonicalizeTree(desc.value, seenObjects);
-    if (child === null) return null;
-    parts.push(`s${k.length}:${k}`, child);
-  }
-  parts.push('}');
-  return parts.join('');
-}
-
-/**
- * Deep-clone a value that already passed `tryCanonicalizeTree` (a pure tree of
- * primitives, plain objects, dense plain arrays, and stateless `RegExp`s with
- * no getters, Symbols, or Proxies). Used once per `hostContexts` cache miss so
- * later caller mutations to request objects cannot desync lazy worker slots.
- */
-export function clonePlainContextValue<T>(value: T): T {
-  if (value === null || typeof value !== 'object') return value;
-  if (value instanceof RegExp) {
-    return new RegExp(value.source, value.flags) as unknown as T;
-  }
-  if (Array.isArray(value)) {
-    const out = new Array<unknown>(value.length);
-    for (let i = 0; i < value.length; i++) {
-      out[i] = clonePlainContextValue(value[i]);
-    }
-    return out as unknown as T;
-  }
-  const proto = Object.getPrototypeOf(value);
-  const out = (proto === null ? Object.create(null) : {}) as Record<
-    string,
-    unknown
-  >;
-  const keys = Object.keys(value);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    const cloned = clonePlainContextValue(Reflect.get(value, k));
-    if (k === '__proto__') {
-      Object.defineProperty(out, k, {
-        value: cloned,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    } else {
-      out[k] = cloned;
-    }
-  }
-  return out as unknown as T;
+export function encodeInternedContextKey(
+  configKey: string,
+  cwd: string | undefined,
+  rulesPart: string,
+): string {
+  const cwdPart = cwd === undefined ? 'u' : `s${cwd.length}:${cwd}`;
+  return `s${configKey.length}:${configKey}|${cwdPart}|${rulesPart}`;
 }

@@ -1038,12 +1038,6 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
           'test/mutator': { options: [{ strict: true }] },
           'test/stateful-regex': { options: [] },
         },
-        settings: { react: { version: '19.1.0' } },
-        languageOptions: {
-          ecmaVersion: 2024,
-          sourceType: 'module',
-          globals: { window: 'readonly' },
-        },
       },
       loadedPlugins,
     );
@@ -1055,6 +1049,12 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
       {
         filePath: 'file1.ts',
         frame,
+        settings: { react: { version: '19.1.0' } },
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: { window: 'readonly' },
+        },
         collectFixes: false,
         suggestionsMode: 'off',
       },
@@ -1066,6 +1066,12 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
       {
         filePath: 'file2.ts',
         frame,
+        settings: { react: { version: '19.1.0' } },
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: { window: 'readonly' },
+        },
         collectFixes: false,
         suggestionsMode: 'off',
       },
