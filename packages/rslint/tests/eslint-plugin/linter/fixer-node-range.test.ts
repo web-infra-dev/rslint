@@ -942,23 +942,35 @@ describe('applyDeclaredGlobals caching and PreparedLintContext mutation safety',
     expect(summarize(smMut2).some((v) => v.name === 'Beta')).toBe(true);
   });
 
-  test('PreparedLintContext provides writable file-local options and settings without freezing plugin defaultOptions or leaking mutations across files', () => {
+  test('PreparedLintContext preserves writable user options, WeakMap identity on frozen default presets, prototype-inherited defaultOptions, and dynamic defaults across files', () => {
     const observations: Array<{
       file: string;
       sortedAllow: string[];
       mode: unknown;
       strict: unknown;
+      presetHit: boolean;
+      inheritedMode: unknown;
       reactVersion: unknown;
       globalWin: unknown;
     }> = [];
 
-    // Deeply frozen plugin rule exercises the immutable option-template cache,
-    // still handing each file a fresh writable `ctx.options` copy.
-    const pluginFrozenDefaultAllow = Object.freeze(['z', 'a']);
-    const frozenTemplateRule = Object.freeze({
+    const frozenPreset = Object.freeze({ tag: 'preset-v1' });
+    const presetRegistry = new WeakMap<object, string>([
+      [frozenPreset, 'hit-v1'],
+    ]);
+
+    const sharedMetaProto: { defaultOptions?: readonly unknown[] } = {};
+    const inheritedMeta = Object.freeze(Object.create(sharedMetaProto)) as {
+      defaultOptions?: readonly unknown[];
+    };
+
+    const userMutatingAndPresetRule = Object.freeze({
       meta: Object.freeze({
         defaultOptions: Object.freeze([
-          Object.freeze({ allow: pluginFrozenDefaultAllow, strict: false }),
+          Object.freeze({
+            preset: frozenPreset,
+            enabled: false,
+          }),
         ]),
         schema: Object.freeze([
           Object.freeze({
@@ -970,6 +982,7 @@ describe('applyDeclaredGlobals caching and PreparedLintContext mutation safety',
               }),
               mode: Object.freeze({ type: 'string', default: 'auto' }),
               strict: Object.freeze({ type: 'boolean', default: false }),
+              enabled: Object.freeze({ type: 'boolean', default: false }),
             }),
           }),
         ]),
@@ -987,10 +1000,10 @@ describe('applyDeclaredGlobals caching and PreparedLintContext mutation safety',
           allow: string[];
           mode: string;
           strict: boolean;
+          preset: object;
         };
         const react = ctx.settings.react as { version: string };
 
-        // Matches ESLint v10: options and settings are writable per file.
         expect(Object.isFrozen(ctx.options)).toBe(false);
         expect(Object.isFrozen(opt0)).toBe(false);
         expect(Object.isFrozen(opt0.allow)).toBe(false);
@@ -1004,13 +1017,28 @@ describe('applyDeclaredGlobals caching and PreparedLintContext mutation safety',
           sortedAllow: [...opt0.allow],
           mode: opt0.mode,
           strict: opt0.strict,
+          presetHit: presetRegistry.get(opt0.preset) === 'hit-v1',
+          inheritedMode: undefined,
           reactVersion: react.version,
           globalWin: ctx.languageOptions.globals?.window,
         });
 
+        // Mutate file-local user/schema-defaulted copy — must not corrupt interned userOptions.
         opt0.allow.push('injected');
         opt0.mode = 'corrupted';
         react.version = '0.0.0';
+        return {};
+      },
+    });
+
+    const protoInheritedRule = Object.freeze({
+      meta: inheritedMeta,
+      create(ctx: { filename: string; options: readonly unknown[] }) {
+        const last = observations.at(-1);
+        if (last && last.file === ctx.filename) {
+          last.inheritedMode =
+            (ctx.options[0] as { mode?: string } | undefined)?.mode ?? 'empty';
+        }
         return {};
       },
     });
@@ -1052,7 +1080,8 @@ describe('applyDeclaredGlobals caching and PreparedLintContext mutation safety',
     const loadedPlugins = {
       plugins: [],
       rules: new Map<string, unknown>([
-        ['test/mutator', frozenTemplateRule],
+        ['test/mutator', userMutatingAndPresetRule],
+        ['test/proto-inherited', protoInheritedRule],
         ['test/dynamic-defaults', dynamicDefaultsRule],
       ]),
     };
@@ -1061,7 +1090,8 @@ describe('applyDeclaredGlobals caching and PreparedLintContext mutation safety',
       {
         cwd: '/workspace',
         rules: {
-          'test/mutator': { options: [{ strict: true }] },
+          'test/mutator': { options: [{ strict: true, enabled: true }] },
+          'test/proto-inherited': { options: [] },
           'test/dynamic-defaults': { options: [] },
         },
       },
@@ -1088,6 +1118,10 @@ describe('applyDeclaredGlobals caching and PreparedLintContext mutation safety',
       loadedPlugins,
       prepared,
     );
+
+    // Attach `defaultOptions` to the shared prototype AFTER File 1 ran.
+    sharedMetaProto.defaultOptions = [{ mode: 'inherited' }];
+
     const res2 = lintFileWithContext(
       {
         filePath: 'file2.ts',
@@ -1110,13 +1144,14 @@ describe('applyDeclaredGlobals caching and PreparedLintContext mutation safety',
     expect(res2.ruleErrors).toBeUndefined();
     expect(res1.diagnostics.map((d) => d.message)).toEqual(['first|first']);
     expect(res2.diagnostics.map((d) => d.message)).toEqual(['second|second']);
-    expect(pluginFrozenDefaultAllow).toEqual(['z', 'a']);
     expect(observations).toEqual([
       {
         file: 'file1.ts',
         sortedAllow: ['a', 'z'],
         mode: 'auto',
         strict: true,
+        presetHit: true,
+        inheritedMode: 'empty',
         reactVersion: '19.1.0',
         globalWin: 'readonly',
       },
@@ -1125,6 +1160,8 @@ describe('applyDeclaredGlobals caching and PreparedLintContext mutation safety',
         sortedAllow: ['a', 'z'],
         mode: 'auto',
         strict: true,
+        presetHit: true,
+        inheritedMode: 'inherited',
         reactVersion: '19.1.0',
         globalWin: 'readonly',
       },

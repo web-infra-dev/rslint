@@ -2,11 +2,12 @@
 /**
  * Bounded host ↔ worker rule-context interning helpers.
  *
- * Interns `(configKey, cwd, rules)` across worker slots while keeping per-file
- * `languageOptions` and `settings` on each file task message — matching Go's
- * `(configKey, cwd, rules)` batch grouping, avoiding host-side inspection of
- * per-file `globals` / `settings`, and preserving native `postMessage`
- * structured-clone isolation for per-file language options and settings.
+ * Interns `(configKey, cwd, rules)` across worker slots at task dispatch time
+ * while keeping per-file `languageOptions` and `settings` on each file task
+ * message — matching Go's `(configKey, cwd, rules)` batch grouping, avoiding
+ * host-side inspection of per-file `globals` / `settings`, and preserving
+ * native `postMessage` structured-clone isolation for per-file language options
+ * and settings.
  *
  * Runtime imports stay strictly free of the per-file lint pipeline so
  * `dist/eslint-plugin/host.js` remains lightweight.
@@ -18,7 +19,6 @@ import type {
   LintFileRequest,
   RuleConfig,
 } from './linter/ecma-language-plugin.js';
-import { clonePlainTree, tryCanonicalizePlainTree } from './plain-tree.js';
 
 export type LintTaskInput = Omit<LintFileRequest, 'cancelFlag'>;
 
@@ -63,23 +63,6 @@ const KNOWN_LINT_TASK_KEYS = new Set<string>([
   'collectTiming',
   'configKey',
 ]);
-
-/**
- * Tasks created internally by `host.ts` (`createPluginLintHost`) from
- * `buildPluginLintTasks` are plain object literals never exposed to user code,
- * so they need no per-file top-level property-descriptor scan.
- */
-const hostOwnedTasks = new WeakSet<LintTaskInput>();
-
-export function markHostOwnedTasks(tasks: readonly LintTaskInput[]): void {
-  for (let i = 0; i < tasks.length; i++) {
-    hostOwnedTasks.add(tasks[i]);
-  }
-}
-
-export function isHostOwnedTask(task: LintTaskInput): boolean {
-  return hostOwnedTasks.has(task);
-}
 
 /**
  * Promote `key` to most-recently-used in `map` if present.
@@ -140,6 +123,158 @@ export function isStandardLintTask(task: LintTaskInput): boolean {
 }
 
 /**
+ * Verify `obj` is an unmodified `RegExp` instance whose sole own property is
+ * the writable data property `lastIndex === 0` (no `Symbol` keys, no custom
+ * prototype, and no own getters/properties shadowing `RegExp.prototype` flags
+ * such as `global` or `sticky`). Never invokes user getters.
+ */
+function isPlainZeroIndexRegExp(obj: RegExp): boolean {
+  if (
+    Object.getPrototypeOf(obj) !== RegExp.prototype ||
+    Object.getOwnPropertySymbols(obj).length !== 0
+  ) {
+    return false;
+  }
+  const names = Object.getOwnPropertyNames(obj);
+  if (names.length !== 1 || names[0] !== 'lastIndex') {
+    return false;
+  }
+  const lastIndexDesc = Object.getOwnPropertyDescriptor(obj, 'lastIndex');
+  return (
+    lastIndexDesc !== undefined &&
+    lastIndexDesc.get === undefined &&
+    lastIndexDesc.set === undefined &&
+    lastIndexDesc.writable === true &&
+    lastIndexDesc.value === 0
+  );
+}
+
+function tryCanonicalizePlainTree(
+  value: unknown,
+  seen: Set<object>,
+): string | null {
+  if (value === undefined) return 'u';
+  if (value === null) return 'n';
+  if (typeof value === 'boolean') return value ? 't' : 'f';
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return 'd:NaN;';
+    if (Object.is(value, -0)) return 'd:-0;';
+    return `d:${String(value)};`;
+  }
+  if (typeof value === 'bigint') {
+    return `b:${value.toString()};`;
+  }
+  if (typeof value === 'string') {
+    return `s${value.length}:${value}`;
+  }
+  if (typeof value !== 'object') {
+    return null;
+  }
+
+  const obj: object = value;
+  if (utilTypes.isProxy(obj)) return null;
+  if (seen.has(obj)) return null;
+  seen.add(obj);
+
+  if (obj instanceof RegExp) {
+    if (!isPlainZeroIndexRegExp(obj)) {
+      return null;
+    }
+    return `r${obj.flags.length}:${obj.flags}:${obj.source.length}:${obj.source}`;
+  }
+
+  if (Array.isArray(obj)) {
+    if (
+      Object.getPrototypeOf(obj) !== Array.prototype ||
+      Object.getOwnPropertySymbols(obj).length !== 0 ||
+      Object.getOwnPropertyNames(obj).length !== obj.length + 1
+    ) {
+      return null;
+    }
+    const parts: string[] = [`[${obj.length}:`];
+    for (let i = 0; i < obj.length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(obj, i);
+      if (
+        !desc ||
+        desc.get !== undefined ||
+        desc.set !== undefined ||
+        !desc.enumerable
+      ) {
+        return null;
+      }
+      const elem = tryCanonicalizePlainTree(desc.value, seen);
+      if (elem === null) return null;
+      parts.push(elem);
+    }
+    parts.push(']');
+    return parts.join('');
+  }
+
+  const proto = Object.getPrototypeOf(obj);
+  if (
+    (proto !== Object.prototype && proto !== null) ||
+    Object.getOwnPropertySymbols(obj).length !== 0
+  ) {
+    return null;
+  }
+
+  const names = Object.getOwnPropertyNames(obj);
+  const parts: string[] = [`${proto === null ? 'o' : '{'}${names.length}:`];
+  for (let i = 0; i < names.length; i++) {
+    const k = names[i];
+    const desc = Object.getOwnPropertyDescriptor(obj, k);
+    if (
+      !desc ||
+      desc.get !== undefined ||
+      desc.set !== undefined ||
+      !desc.enumerable
+    ) {
+      return null;
+    }
+    const child = tryCanonicalizePlainTree(desc.value, seen);
+    if (child === null) return null;
+    parts.push(`s${k.length}:${k}`, child);
+  }
+  parts.push('}');
+  return parts.join('');
+}
+
+function clonePlainTree<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof RegExp) {
+    return new RegExp(value.source, value.flags) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) {
+      out[i] = clonePlainTree(value[i]);
+    }
+    return out as unknown as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  const out = (proto === null ? Object.create(null) : {}) as Record<
+    string,
+    unknown
+  >;
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const cloned = clonePlainTree((value as Record<string, unknown>)[k]);
+    if (k === '__proto__') {
+      Object.defineProperty(out, k, {
+        value: cloned,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } else {
+      out[k] = cloned;
+    }
+  }
+  return out as unknown as T;
+}
+
+/**
  * Compute a collision-free canonical key for `rules` without cloning or
  * invoking any user getters. Returns `null` if `rules` contains any non-plain,
  * aliased, accessor-backed, or unserializable value.
@@ -154,16 +289,16 @@ export function tryCanonicalizeRules(rules: unknown): string | null {
     ) {
       return null;
     }
-    return tryCanonicalizePlainTree(rules);
+    return tryCanonicalizePlainTree(rules, new Set<object>());
   } catch {
     return null;
   }
 }
 
 /**
- * Create an owned deep snapshot of `rules` that already passed
- * `tryCanonicalizeRules`. Called ONLY on a `hostContexts` cache miss so warm
- * cache hits allocate zero rule-option clones.
+ * Create an owned deep snapshot of `rules` in the same synchronous turn after
+ * `tryCanonicalizeRules` succeeds. Called ONLY on a `hostContexts` cache miss
+ * so warm cache hits allocate zero rule-option clones.
  */
 export function cloneValidatedRules(
   rules: Record<string, RuleConfig>,

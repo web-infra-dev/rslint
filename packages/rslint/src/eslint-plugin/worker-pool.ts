@@ -43,14 +43,12 @@ import type {
   CompactFileLintInput,
   LintFileRequest,
   LintFileResult,
-  RuleConfig,
 } from './linter/ecma-language-plugin.js';
 import {
   HOST_MAX_CONTEXTS,
   SLOT_MAX_CONTEXTS,
   cloneValidatedRules,
   encodeInternedContextKey,
-  isHostOwnedTask,
   isStandardLintTask,
   lruGet,
   lruSet,
@@ -257,18 +255,8 @@ async function terminateWorker(worker: Worker): Promise<number> {
  * via `dispatchToWorker`, and only THEN does its 30 s timer start —
  * so backlog wait time doesn't count against the per-task timeout.
  */
-interface HostBatchContextMemo {
-  rulesChecked: boolean;
-  rulesPart: string | null;
-  hasLast: boolean;
-  lastConfigKey: string;
-  lastCwd: string | undefined;
-  lastEntry: HostContextEntry | undefined;
-}
-
 interface QueuedTask {
   task: LintTask;
-  hostBatchMemo?: HostBatchContextMemo;
   taskId: number;
   cancelSlot: number;
   resolve: (r: LintFileResult) => void;
@@ -1049,76 +1037,9 @@ export class WorkerPool {
     return id;
   }
 
-  private lookupOrCreateHostContext(
-    configKey: string,
-    cwd: string | undefined,
-    rules: Record<string, RuleConfig>,
-    rulesPart: string,
-  ): HostContextEntry {
-    const canonicalKey = encodeInternedContextKey(configKey, cwd, rulesPart);
-    const existing = lruGet(this.hostContexts, canonicalKey);
-    if (existing !== undefined) {
-      return existing;
-    }
-    const contextId = this.nextContextId++;
-    const entry: HostContextEntry = {
-      canonicalKey,
-      wire: {
-        contextId,
-        configKey,
-        cwd,
-        rules: cloneValidatedRules(rules),
-      },
-    };
-    lruSet(this.hostContexts, canonicalKey, entry, HOST_MAX_CONTEXTS);
-    return entry;
-  }
-
   private resolveTaskContextAtDispatch(
-    q: QueuedTask,
+    task: LintTask,
   ): HostContextEntry | undefined {
-    const { task, hostBatchMemo } = q;
-    if (hostBatchMemo !== undefined) {
-      const ck = task.configKey ?? '';
-      const cwd = task.cwd;
-      if (
-        typeof ck !== 'string' ||
-        (cwd !== undefined && typeof cwd !== 'string')
-      ) {
-        return undefined;
-      }
-      if (
-        hostBatchMemo.hasLast &&
-        ck === hostBatchMemo.lastConfigKey &&
-        cwd === hostBatchMemo.lastCwd
-      ) {
-        const cached = hostBatchMemo.lastEntry;
-        if (cached !== undefined) {
-          lruSet(
-            this.hostContexts,
-            cached.canonicalKey,
-            cached,
-            HOST_MAX_CONTEXTS,
-          );
-        }
-        return cached;
-      }
-      if (!hostBatchMemo.rulesChecked) {
-        hostBatchMemo.rulesPart = tryCanonicalizeRules(task.rules);
-        hostBatchMemo.rulesChecked = true;
-      }
-      const rulesPart = hostBatchMemo.rulesPart;
-      const entry =
-        rulesPart === null
-          ? undefined
-          : this.lookupOrCreateHostContext(ck, cwd, task.rules, rulesPart);
-      hostBatchMemo.hasLast = true;
-      hostBatchMemo.lastConfigKey = ck;
-      hostBatchMemo.lastCwd = cwd;
-      hostBatchMemo.lastEntry = entry;
-      return entry;
-    }
-
     if (!isStandardLintTask(task)) {
       return undefined;
     }
@@ -1135,7 +1056,23 @@ export class WorkerPool {
     if (rulesPart === null) {
       return undefined;
     }
-    return this.lookupOrCreateHostContext(ck, cwd, rules, rulesPart);
+    const canonicalKey = encodeInternedContextKey(ck, cwd, rulesPart);
+    const existing = lruGet(this.hostContexts, canonicalKey);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const contextId = this.nextContextId++;
+    const entry: HostContextEntry = {
+      canonicalKey,
+      wire: {
+        contextId,
+        configKey: ck,
+        cwd,
+        rules: cloneValidatedRules(rules),
+      },
+    };
+    lruSet(this.hostContexts, canonicalKey, entry, HOST_MAX_CONTEXTS);
+    return entry;
   }
 
   private closeSlotTypeBridge(slot: WorkerSlot): void {
@@ -1300,14 +1237,6 @@ export class WorkerPool {
     // input array). `cancelTask` works against in-queue entries too,
     // so callers can cancel before the task ever hits a worker.
     const candidateWave = ++this.nextWaveId;
-    const hostBatchMemo: HostBatchContextMemo = {
-      rulesChecked: false,
-      rulesPart: null,
-      hasLast: false,
-      lastConfigKey: '',
-      lastCwd: undefined,
-      lastEntry: undefined,
-    };
     let enqueuedUncancelled = 0;
     const promises = tasks.map(
       async (task) =>
@@ -1334,7 +1263,6 @@ export class WorkerPool {
             : 0;
           const q: QueuedTask = {
             task,
-            hostBatchMemo: isHostOwnedTask(task) ? hostBatchMemo : undefined,
             taskId,
             cancelSlot,
             resolve,
@@ -2811,7 +2739,7 @@ export class WorkerPool {
     // `slot.worker.terminate()` on a possibly-already-replaced slot —
     // at best wasted work, at worst spurious termination of an
     // innocent successor.
-    const interned = this.resolveTaskContextAtDispatch(q);
+    const interned = this.resolveTaskContextAtDispatch(task);
     let knownContexts = slot.knownContexts;
     if (!knownContexts && interned !== undefined) {
       knownContexts = new Map();

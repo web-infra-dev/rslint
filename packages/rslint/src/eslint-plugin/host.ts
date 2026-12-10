@@ -25,7 +25,6 @@ import type { ByteInput, RpcHostChannel } from '../native/types.js';
 import { PluginTypeServices } from './type-service-host.js';
 import type { TypeServiceHostTransport } from './plugin/type-service-protocol.js';
 import { resolvePluginAttachments } from './plugin/attachments.js';
-import { markHostOwnedTasks } from './worker-context.js';
 
 export interface PluginLintHost {
   /**
@@ -141,7 +140,6 @@ export async function createPluginLintHostWithRpc(
       ) {
         await ensureRpc();
       }
-      markHostOwnedTasks(tasks);
       // Cancel the dispatched worker tasks if the caller aborts (a superseding
       // keystroke / document close). cancelTask works whether the task is still
       // queued or already running (cooperative SAB cancel-flag).
