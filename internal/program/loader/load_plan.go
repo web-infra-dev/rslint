@@ -328,7 +328,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					return LoadResult{}, fmt.Errorf("create TypeScript Program from %q: %w", spec.tsconfigPath, err)
 				}
 				compilerPrograms := []*compiler.Program{cp}
-				binding := LoadResult{Programs: lintprogram.NewOwnedFromCompilers(compilerPrograms)}
+				binding := LoadResult{Programs: s.wrapCompilerPrograms(compilerPrograms)}
 				if request.SkipLintBinding {
 					for _, file := range validationFiles {
 						if err := validateProjectSource(cp, s.FS(), file); err != nil {
@@ -382,6 +382,7 @@ type plannedProjectFallback struct {
 	policies         []plannedTargetPolicy
 
 	plan                    projectPlan
+	configPaths             []string
 	execution               *targetedProjectExecution
 	hasOwners               bool
 	groups                  []projectTargetGroup
@@ -504,6 +505,40 @@ func (s *Session) buildPlannedFallback(
 	}
 }
 
+func collectDeduplicatedPlanConfigPaths(specs []projectSpec) []string {
+	if len(specs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(specs)*2)
+	paths := make([]string, 0, len(specs))
+	add := func(path string) {
+		if path == "" {
+			return
+		}
+		if _, exists := seen[path]; exists {
+			return
+		}
+		seen[path] = struct{}{}
+		paths = append(paths, path)
+	}
+	for _, spec := range specs {
+		add(spec.tsconfigPath)
+		parsed := spec.parsed
+		if parsed == nil {
+			continue
+		}
+		add(parsed.ConfigName().AsString())
+		add(parsed.ConfigFileName().AsString())
+		for _, ext := range parsed.ExtendedSourceFiles() {
+			add(ext.AsString())
+		}
+		for _, ref := range parsed.ResolvedProjectReferencePaths() {
+			add(ref.AsString())
+		}
+	}
+	return paths
+}
+
 func (s *Session) storePlannedFallback(
 	request ProjectBuildRequest,
 	plan projectPlan,
@@ -527,36 +562,16 @@ func (s *Session) storePlannedFallback(
 	)
 }
 
-func (f *plannedProjectFallback) invalidatedByOverlay(overlay *utils.OverlayVFS) bool {
-	if f == nil || overlay == nil || len(overlay.VirtualFiles) == 0 {
+func (f *plannedProjectFallback) invalidatedByProbe(probe *overlayProbe) bool {
+	if f == nil || !probe.hasEntries() {
 		return false
 	}
-	if overlayAddsNewFileOrPackageJSON(overlay) {
+	if probe.addsNewFileOrPackageJSON() {
 		return true
 	}
-	for _, spec := range f.plan.specs {
-		if spec.tsconfigPath != "" && overlay.HasVirtualFile(spec.tsconfigPath) {
+	for _, path := range f.configPaths {
+		if probe.hasVirtualFile(path) {
 			return true
-		}
-		parsed := spec.parsed
-		if parsed == nil {
-			continue
-		}
-		if cfg := parsed.ConfigName().AsString(); cfg != "" && overlay.HasVirtualFile(cfg) {
-			return true
-		}
-		if cfgFile := parsed.ConfigFileName().AsString(); cfgFile != "" && overlay.HasVirtualFile(cfgFile) {
-			return true
-		}
-		for _, ext := range parsed.ExtendedSourceFiles() {
-			if overlay.HasVirtualFile(ext.AsString()) {
-				return true
-			}
-		}
-		for _, ref := range parsed.ResolvedProjectReferencePaths() {
-			if overlay.HasVirtualFile(ref.AsString()) {
-				return true
-			}
 		}
 	}
 	return false
@@ -575,7 +590,7 @@ func (s *Session) storeReusableProjectPlan(
 	}
 	// Never retain *targetedProjectExecution across generations: execution slots
 	// hold built *compiler.Program references and session-specific VFS pointers.
-	s.reuseState.projectPlan = s.buildPlannedFallback(
+	fallback := s.buildPlannedFallback(
 		request,
 		plan,
 		nil,
@@ -584,6 +599,9 @@ func (s *Session) storeReusableProjectPlan(
 		rootOwners,
 		allDeclaredDirectOwners,
 	)
+	fallback.configPaths = collectDeduplicatedPlanConfigPaths(fallback.plan.specs)
+	s.reuseState.projectPlan = fallback
+	s.planOverlayValidated = true
 }
 
 func (s *Session) takePlannedFallback(request ProjectBuildRequest) *plannedProjectFallback {
@@ -598,11 +616,18 @@ func (s *Session) takePlannedFallback(request ProjectBuildRequest) *plannedProje
 		}
 	}
 	if s.reuseState != nil && s.reuseState.projectPlan != nil {
-		var overlay *utils.OverlayVFS
-		if s.context != nil {
-			overlay = s.context.overlay
+		if !s.planOverlayValidated {
+			var overlay *utils.OverlayVFS
+			if s.context != nil {
+				overlay = s.context.overlay
+			}
+			probe := newOverlayProbe(overlay)
+			if s.reuseState.projectPlan.invalidatedByProbe(&probe) {
+				return nil
+			}
+			s.planOverlayValidated = true
 		}
-		if !s.reuseState.projectPlan.invalidatedByOverlay(overlay) && s.reuseState.projectPlan.matches(request) {
+		if s.reuseState.projectPlan.matches(request) {
 			return s.reuseState.projectPlan
 		}
 	}

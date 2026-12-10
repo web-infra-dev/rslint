@@ -71,17 +71,79 @@ func overlayAddsNewFileOrPackageJSON(overlay *utils.OverlayVFS) bool {
 	return false
 }
 
-func (c *buildContext) canShareMetadataWith(overlay *utils.OverlayVFS) bool {
+// overlayProbe memoizes per-overlay invalidation queries across buildContext,
+// Session.WithOverlay, and plannedProjectFallback within one transition so each
+// overlaid file's base existence and each watched config's Realpath is probed
+// at most once.
+type overlayProbe struct {
+	overlay              *utils.OverlayVFS
+	checkedNewOrPkg      bool
+	addsNewOrPackageJSON bool
+	touchedPaths         map[string]bool
+}
+
+func newOverlayProbe(overlay *utils.OverlayVFS) overlayProbe {
+	return overlayProbe{overlay: overlay}
+}
+
+func (p *overlayProbe) hasEntries() bool {
+	return p != nil && p.overlay != nil && len(p.overlay.VirtualFiles) > 0
+}
+
+func (p *overlayProbe) addsNewFileOrPackageJSON() bool {
+	if !p.hasEntries() {
+		return false
+	}
+	if !p.checkedNewOrPkg {
+		p.checkedNewOrPkg = true
+		p.addsNewOrPackageJSON = overlayAddsNewFileOrPackageJSON(p.overlay)
+	}
+	return p.addsNewOrPackageJSON
+}
+
+func (p *overlayProbe) hasVirtualFile(path string) bool {
+	if !p.hasEntries() || path == "" {
+		return false
+	}
+	if hit, ok := p.touchedPaths[path]; ok {
+		return hit
+	}
+	hit := p.overlay.HasVirtualFile(path)
+	if p.touchedPaths == nil {
+		p.touchedPaths = make(map[string]bool)
+	}
+	p.touchedPaths[path] = hit
+	return hit
+}
+
+func (c *buildContext) canShareMetadataWithProbes(childProbe, parentProbe *overlayProbe) bool {
 	if c == nil || c.metadataFS == nil {
 		return false
 	}
-	if overlayAddsNewFileOrPackageJSON(overlay) || overlayAddsNewFileOrPackageJSON(c.overlay) {
+	if childProbe.addsNewFileOrPackageJSON() || parentProbe.addsNewFileOrPackageJSON() {
 		return false
 	}
-	return !c.metadataFS.invalidatedByOverlay(overlay) && !c.metadataFS.invalidatedByOverlay(c.overlay)
+	return !c.metadataFS.invalidatedByProbe(childProbe) && !c.metadataFS.invalidatedByProbe(parentProbe)
 }
 
 func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildContext) *buildContext {
+	childProbe := newOverlayProbe(overlay)
+	var parentOverlay *utils.OverlayVFS
+	if parent != nil {
+		parentOverlay = parent.overlay
+	}
+	parentProbe := newOverlayProbe(parentOverlay)
+	ctx, _ := newOverlayBuildContextWithProbes(fs, overlay, parent, &childProbe, &parentProbe)
+	return ctx
+}
+
+func newOverlayBuildContextWithProbes(
+	fs vfs.FS,
+	overlay *utils.OverlayVFS,
+	parent *buildContext,
+	childProbe *overlayProbe,
+	parentProbe *overlayProbe,
+) (*buildContext, bool) {
 	var parseCache *utils.ParseCache
 	if parent != nil {
 		parseCache = parent.parseCache
@@ -95,12 +157,14 @@ func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildC
 		overlayView: parseCache.NewOverlayView(overlay),
 	}
 	if os.Getenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE") != "" {
-		return context
+		return context, false
 	}
 
 	var metadataFS *programMetadataFS
-	if parent != nil && parent.canShareMetadataWith(overlay) {
+	metadataShared := false
+	if parent != nil && parent.canShareMetadataWithProbes(childProbe, parentProbe) {
 		metadataFS = newSharedProgramMetadataFS(fs, parent.metadataFS.state)
+		metadataShared = true
 	} else {
 		metadataFS = newProgramMetadataFS(fs)
 	}
@@ -109,7 +173,7 @@ func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildC
 	context.extendedConfigCache = &programExtendedConfigCache{
 		metadataFS: metadataFS,
 	}
-	return context
+	return context, metadataShared
 }
 
 // FS returns the logical VFS view used by non-compiler consumers for this
@@ -384,14 +448,14 @@ func (f *programMetadataFS) SourceSnapshotFS() vfs.FS {
 	return f.FS
 }
 
-func (f *programMetadataFS) invalidatedByOverlay(overlay *utils.OverlayVFS) bool {
-	if f == nil || f.state == nil || overlay == nil || len(overlay.VirtualFiles) == 0 {
+func (f *programMetadataFS) invalidatedByProbe(probe *overlayProbe) bool {
+	if f == nil || f.state == nil || !probe.hasEntries() {
 		return false
 	}
 	invalidated := false
 	checkMap := func(m *sync.Map) bool {
 		m.Range(func(key, _ any) bool {
-			if path, ok := key.(string); ok && overlay.HasVirtualFile(path) {
+			if path, ok := key.(string); ok && probe.hasVirtualFile(path) {
 				invalidated = true
 				return false
 			}

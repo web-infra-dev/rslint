@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -1225,5 +1227,294 @@ func TestAutofixCacheMatchesEquivalentCompilerOptionsWithDistinctEmptyPaths(t *t
 	}
 	if stayRuns.Load() != 1 {
 		t.Fatalf("stay.js ran %d times across equivalent empty-Paths CompilerOptions, want 1", stayRuns.Load())
+	}
+}
+
+func TestAutofixTypeCheckAndTypedRulesRerunOnSubpathImportRemapBetweenExistingRoots(t *testing.T) {
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := tspath.NormalizePath(realDir)
+	manifestPath := tspath.ResolvePath(root, "manifest.json")
+	pkgPath := tspath.ResolvePath(root, "package.json")
+	appPath := tspath.ResolvePath(root, "app.ts")
+	strPath := tspath.ResolvePath(root, "str.ts")
+	numPath := tspath.ResolvePath(root, "num.ts")
+	tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+
+	for path, content := range map[string]string{
+		manifestPath: `{"name":"subpath-remap","imports":{"#value":"./str.ts"}}`,
+		tsconfigPath: `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true},"files":["str.ts","num.ts","app.ts"]}`,
+		appPath:      "import { v } from '#value';\nexport const s: string = v;\n",
+		strPath:      "export const v = 'ok';\n",
+		numPath:      "export const v = 42;\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(manifestPath, pkgPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	parseCache := utils.NewParseCache()
+	var appASTs []*ast.SourceFile
+	var typedNumberObservations atomic.Int32
+
+	rulesForFile := func(sf *ast.SourceFile) []rule.ConfiguredRule {
+		filePath := tspath.NormalizePath(sf.FileName().AsString())
+		if filePath == manifestPath {
+			return []rule.ConfiguredRule{{
+				Name:     "test/remap-subpath",
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					text := ctx.SourceFile.Text()
+					if idx := strings.Index(text, "./str.ts"); idx >= 0 {
+						r := core.NewTextRange(idx, idx+len("./str.ts"))
+						ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "remap", Description: "remap to num"}, rule.RuleFix{
+							Range: r,
+							Text:  "./num.ts",
+						})
+					}
+					return nil
+				},
+			}}
+		}
+		return []rule.ConfiguredRule{{
+			Name:             "test/typed-subpath-value",
+			Severity:         rule.SeverityError,
+			RequiresTypeInfo: true,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				if tspath.NormalizePath(ctx.SourceFile.FileName().AsString()) != appPath || ctx.TypeChecker == nil {
+					return nil
+				}
+				return rule.RuleListeners{
+					ast.KindIdentifier: func(node *ast.Node) {
+						if node.Text() != "v" || !ast.IsVariableDeclaration(node.Parent) {
+							return
+						}
+						typ := ctx.TypeChecker.GetTypeAtLocation(node)
+						if typ != nil && typ.Flags()&checker.TypeFlagsNumberLiteral != 0 {
+							typedNumberObservations.Add(1)
+							ctx.ReportNode(node, rule.RuleMessage{
+								Id:          "numberSubpath",
+								Description: "subpath import resolved to number",
+							})
+						}
+					},
+				}
+			},
+		}}
+	}
+
+	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+		overrides := snapshotOverlayMap(snapshot)
+		fsys := baseFS
+		tsHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		rootHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		if len(overrides) > 0 {
+			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+			fsys = ov
+			view := parseCache.NewOverlayView(ov)
+			tsHost = utils.WithOverlayParseCache(utils.CreateCompilerHost(root, fsys), view, true)
+			rootHost = utils.WithOverlayParseCache(utils.CreateCompilerHost(root, fsys), view, true)
+		}
+		cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", tsHost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tsProg := wrapTestPrograms(cp)[0]
+		appASTs = append(appASTs, tsProg.GetSourceFile(appPath))
+
+		manifestProg, err := program.NewFromRoots(program.RootOptions{
+			RootFileNames:   []string{manifestPath},
+			Host:            rootHost,
+			CompilerOptions: &core.CompilerOptions{},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{tsProg.SourceFiles(), manifestProg.SourceFiles()})
+		return Generation{
+			Native: NativeGeneration{
+				Programs:         []*program.Program{tsProg, manifestProg},
+				TargetsByProgram: [][]string{{appPath, strPath, numPath}, {manifestPath}},
+				SingleThreaded:   true,
+				TypeCheck:        true,
+				Cwd:              root,
+				RulesForFile:     rulesForFile,
+			},
+			Target: TargetProjection{
+				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+					return source.Text(), nil
+				},
+			},
+		}, nil, nil
+	})
+
+	result, err := RunPipeline(context.Background(), NewAutofixRequest(
+		provider,
+		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+		AutofixPolicy{VerifyAfterLastRound: true},
+		nil,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(appASTs) != 2 || appASTs[0] != appASTs[1] {
+		t.Fatalf("expected app.ts AST pointer reuse across rounds: %v", appASTs)
+	}
+	if typedNumberObservations.Load() != 1 {
+		t.Fatalf("typed rule observed remapped number %d times, want 1", typedNumberObservations.Load())
+	}
+	diags, _ := result.Observation.CompleteDiagnostics()
+	foundTS2322 := false
+	foundTypedRule := false
+	for _, d := range diags {
+		if tspath.NormalizePath(d.FilePath) == appPath && strings.Contains(d.RuleName, "TS2322") {
+			foundTS2322 = true
+		}
+		if tspath.NormalizePath(d.FilePath) == appPath && d.RuleName == "test/typed-subpath-value" {
+			foundTypedRule = true
+		}
+	}
+	if !foundTS2322 || !foundTypedRule {
+		t.Fatalf("expected TS2322 and typed rule diagnostic after #value remap: ts2322=%v typed=%v diags=%+v", foundTS2322, foundTypedRule, diags)
+	}
+}
+
+func TestAutofixSourceFilesEnumerationPreservesUntouchedProjectReuseAndRerunsTouchedTier2(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	editA := tspath.ResolvePath(root, "proj-a/edit.ts")
+	tsconfigA := tspath.ResolvePath(root, "proj-a/tsconfig.json")
+	scriptB := tspath.ResolvePath(root, "proj-b/script.ts")
+	tsconfigB := tspath.ResolvePath(root, "proj-b/tsconfig.json")
+	cEdit := tspath.ResolvePath(root, "scripts/c_edit.js")
+	cStay := tspath.ResolvePath(root, "scripts/c_stay.js")
+
+	for _, dir := range []string{"proj-a", "proj-b", "scripts"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, content := range map[string]string{
+		tsconfigA: `{"compilerOptions":{"noLib":true,"strict":true},"files":["edit.ts"]}`,
+		editA:     "let a = 1;\nexport const outA = a;\n",
+		tsconfigB: `{"compilerOptions":{"noLib":true,"strict":true},"files":["script.ts"]}`,
+		scriptB:   "const topLevelScriptVar = 1;\n",
+		cEdit:     "let c = 1;\nexport const outC = c;\n",
+		cStay:     "export const stay = 1;\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	parseCache := utils.NewParseCache()
+	var untouchedScriptRuns atomic.Int32
+	var touchedSiblingRuns atomic.Int32
+
+	configured := []rule.ConfiguredRule{
+		{
+			Name:     "test/fix-let",
+			Severity: rule.SeverityError,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				text := ctx.SourceFile.Text()
+				if idx := strings.Index(text, "let "); idx >= 0 {
+					r := core.NewTextRange(idx, idx+3)
+					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "let", Description: "use const"}, rule.RuleFix{
+						Range: r,
+						Text:  "const",
+					})
+				}
+				return nil
+			},
+		},
+		{
+			// Intentionally omits RequiresCrossFileAST while calling Program.SourceFiles()
+			// (mirroring default-library global enumeration in no-unused-vars on scripts).
+			Name:     "test/enumerate-program-sources",
+			Severity: rule.SeverityError,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				_ = ctx.Program().SourceFiles()
+				filePath := tspath.NormalizePath(ctx.SourceFile.FileName().AsString())
+				if filePath == scriptB {
+					untouchedScriptRuns.Add(1)
+				}
+				if filePath == cStay {
+					touchedSiblingRuns.Add(1)
+				}
+				return nil
+			},
+		},
+	}
+
+	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+		overrides := snapshotOverlayMap(snapshot)
+		fsys := baseFS
+		hostFor := func(cwd string) compiler.CompilerHost {
+			baseHost := utils.CreateCompilerHost(cwd, fsys)
+			if len(overrides) > 0 {
+				ov, _ := fsys.(*utils.OverlayVFS)
+				return utils.WithOverlayParseCache(baseHost, parseCache.NewOverlayView(ov), true)
+			}
+			return utils.WithParseCache(baseHost, parseCache)
+		}
+		if len(overrides) > 0 {
+			fsys = utils.NewTypedOverlayVFS(baseFS, overrides)
+		}
+		cpA, err := utils.CreateProgram(true, fsys, tspath.ResolvePath(root, "proj-a"), "tsconfig.json", hostFor(tspath.ResolvePath(root, "proj-a")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cpB, err := utils.CreateProgram(true, fsys, tspath.ResolvePath(root, "proj-b"), "tsconfig.json", hostFor(tspath.ResolvePath(root, "proj-b")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		progA := wrapTestPrograms(cpA)[0]
+		progB := wrapTestPrograms(cpB)[0]
+		progC, err := program.NewFromRoots(program.RootOptions{
+			RootFileNames:   []string{cEdit, cStay},
+			Host:            hostFor(root),
+			CompilerOptions: &core.CompilerOptions{},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{progA.SourceFiles(), progB.SourceFiles(), progC.SourceFiles()})
+		return Generation{
+			Native: NativeGeneration{
+				Programs:         []*program.Program{progA, progB, progC},
+				TargetsByProgram: [][]string{{editA}, {scriptB}, {cEdit, cStay}},
+				SingleThreaded:   true,
+				Cwd:              root,
+				RulesForFile:     func(*ast.SourceFile) []rule.ConfiguredRule { return configured },
+			},
+			Target: TargetProjection{
+				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+					return source.Text(), nil
+				},
+			},
+		}, nil, nil
+	})
+
+	if _, err := RunPipeline(context.Background(), NewAutofixRequest(
+		provider,
+		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+		AutofixPolicy{VerifyAfterLastRound: true},
+		nil,
+	)); err != nil {
+		t.Fatal(err)
+	}
+	if untouchedScriptRuns.Load() != 1 {
+		t.Fatalf("untouched project script calling Program.SourceFiles() ran %d times across 2-round autofix, want 1", untouchedScriptRuns.Load())
+	}
+	if touchedSiblingRuns.Load() != 2 {
+		t.Fatalf("unchanged sibling in touched project calling Program.SourceFiles() ran %d times, want 2", touchedSiblingRuns.Load())
 	}
 }

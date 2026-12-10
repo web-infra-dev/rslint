@@ -999,3 +999,146 @@ func TestSessionWithOverlay_InvalidatesJsoncProjectAndExtendedConfigs(t *testing
 		})
 	}
 }
+
+type overlayProbeCountingFS struct {
+	vfs.FS
+	mu         sync.Mutex
+	fileExists map[string]int
+	realPaths  map[string]int
+}
+
+func (f *overlayProbeCountingFS) resetCounts() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clear(f.fileExists)
+	clear(f.realPaths)
+}
+
+func (f *overlayProbeCountingFS) FileExists(path tspath.RootedFilePath) bool {
+	norm := tspath.NormalizePath(path.AsString())
+	f.mu.Lock()
+	f.fileExists[norm]++
+	f.mu.Unlock()
+	return f.FS.FileExists(path)
+}
+
+func (f *overlayProbeCountingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	norm := tspath.NormalizePath(path.AsString())
+	f.mu.Lock()
+	f.realPaths[norm]++
+	f.mu.Unlock()
+	return f.FS.Realpath(path)
+}
+
+func (f *overlayProbeCountingFS) fileExistsCount(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fileExists[tspath.NormalizePath(path)]
+}
+
+func (f *overlayProbeCountingFS) realPathCount(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.realPaths[tspath.NormalizePath(path)]
+}
+
+func TestSessionWithOverlay_DeduplicatesOverlayInvalidationProbes(t *testing.T) {
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := tspath.NormalizePath(realDir)
+	writeProgramBuildFixture(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":true},"files":["app.ts"]}`,
+		"app.ts":        "export const app = 1;\n",
+		"manifest.js":   `{"name":"probe-count-fixture"}`,
+	})
+	manifestPath := tspath.ResolvePath(root, "manifest.js")
+	pkgLinkPath := tspath.ResolvePath(root, "package.json")
+	if err := os.Symlink(manifestPath, pkgLinkPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	appPath := tspath.ResolvePath(root, "app.ts")
+	tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+
+	rawFS := bundled.WrapFS(osvfs.FS())
+	countingFS := &overlayProbeCountingFS{
+		FS:         rawFS,
+		fileExists: make(map[string]int),
+		realPaths:  make(map[string]int),
+	}
+	appTarget := testLintTarget(rawFS, root, appPath)
+	decl := &rslintconfig.ProjectDeclaration{
+		Patterns:      rslintconfig.ProjectPaths{"./tsconfig.json"},
+		BaseDirectory: root,
+	}
+	req := ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{
+			root: {{
+				Files: []string{"**/*.ts"},
+				LanguageOptions: &rslintconfig.LanguageOptions{
+					ParserOptions: &rslintconfig.ParserOptions{
+						Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+					},
+				},
+			}},
+		},
+		Targets: target.Plan{Files: []target.File{appTarget}},
+		Policies: map[target.File]rslintconfig.ProjectPolicy{
+			appTarget: {ExplicitProject: decl},
+		},
+		Scope:          ActiveOwners,
+		SingleThreaded: true,
+	}
+
+	session := NewSession(countingFS)
+	session.EnableASTReuse()
+	set0, err := session.BuildProjects(req)
+	if err != nil || set0.Len() != 1 {
+		t.Fatalf("round 0 BuildProjects: len=%d err=%v", set0.Len(), err)
+	}
+	metaGen0 := set0.Programs()[0].MetadataGeneration()
+	if metaGen0 == nil {
+		t.Fatal("expected non-nil MetadataGeneration on reusable loader Program")
+	}
+
+	countingFS.resetCounts()
+	overlay := utils.NewTypedOverlayVFS(countingFS, map[string]string{
+		appPath: "export const app = 2;\n",
+	})
+	round1 := session.WithOverlay(overlay, overlay)
+	fallback := round1.takePlannedFallback(req)
+	if fallback == nil {
+		t.Fatal("expected cached project plan to be returned for existing app.ts edit")
+	}
+	if got := countingFS.fileExistsCount(appPath); got != 1 {
+		t.Fatalf("FileExists(app.ts) count before returning cached plan = %d, want 1", got)
+	}
+	if got := countingFS.realPathCount(tsconfigPath); got != 1 {
+		t.Fatalf("Realpath(tsconfig.json) count before returning cached plan = %d, want 1", got)
+	}
+
+	// Rebuilding on another fresh overlay child must preserve MetadataGeneration
+	// for app.ts edits while rotating MetadataGeneration when symlinked manifest.js
+	// modifies package.json.
+	round1Build := session.WithOverlay(overlay, overlay)
+	set1, err := round1Build.BuildProjects(req)
+	if err != nil || set1.Len() != 1 {
+		t.Fatalf("round 1 BuildProjects: len=%d err=%v", set1.Len(), err)
+	}
+	if set1.Programs()[0].MetadataGeneration() != metaGen0 {
+		t.Fatal("MetadataGeneration changed unexpectedly for pure source edit")
+	}
+
+	manifestOverlay := utils.NewTypedOverlayVFS(countingFS, map[string]string{
+		manifestPath: `{"name":"probe-count-fixture","type":"module"}`,
+	})
+	round2 := session.WithOverlay(manifestOverlay, manifestOverlay)
+	set2, err := round2.BuildProjects(req)
+	if err != nil || set2.Len() != 1 {
+		t.Fatalf("round 2 BuildProjects: len=%d err=%v", set2.Len(), err)
+	}
+	if set2.Programs()[0].MetadataGeneration() == metaGen0 {
+		t.Fatal("MetadataGeneration did not rotate after symlinked package.json target changed")
+	}
+}

@@ -370,7 +370,7 @@ func (execution *targetedProjectExecution) projectSet(
 		set.configOrders = append(set.configOrders, execution.plan.specs[index].configOrders)
 		projectSetIndexByPlanIndex[index] = len(set.compilerPrograms) - 1
 	}
-	set.programs = lintprogram.NewOwnedFromCompilers(set.compilerPrograms)
+	set.programs = execution.session.wrapCompilerPrograms(set.compilerPrograms)
 	for targetIndex, projectIndex := range directProjectByTarget {
 		if projectIndex < 0 || targetIndex >= len(targets) {
 			continue

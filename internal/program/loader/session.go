@@ -7,6 +7,7 @@ package loader
 import (
 	"errors"
 	"reflect"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -16,7 +17,16 @@ import (
 )
 
 type sessionReuseState struct {
-	projectPlan *plannedProjectFallback
+	projectPlan   *plannedProjectFallback
+	metadataToken *byte
+}
+
+func newSessionReuseState(ctx *buildContext) *sessionReuseState {
+	state := &sessionReuseState{}
+	if ctx != nil && ctx.metadataFS != nil {
+		state.metadataToken = new(byte)
+	}
+	return state
 }
 
 // Session owns Program-construction services for one immutable CLI/API source
@@ -24,9 +34,11 @@ type sessionReuseState struct {
 // reuse across in-memory autofix overlay generations within a single request.
 // Sessions are never shared between requests or with the LSP lifecycle.
 type Session struct {
-	context         *buildContext
-	plannedFallback *plannedProjectFallback
-	reuseState      *sessionReuseState
+	context                *buildContext
+	plannedFallback        *plannedProjectFallback
+	reuseState             *sessionReuseState
+	planOverlayValidated   bool
+	untrackedMetadataToken atomic.Pointer[byte]
 }
 
 func NewSession(fsys vfs.FS) *Session {
@@ -55,7 +67,7 @@ func NewOverlaySession(fsys vfs.FS, overlay *utils.OverlayVFS) *Session {
 // ReleaseBuildCache and InvalidateSourceSnapshots when the request finishes.
 func (s *Session) EnableASTReuse() {
 	if s != nil && s.context != nil && s.reuseState == nil {
-		s.reuseState = &sessionReuseState{}
+		s.reuseState = newSessionReuseState(s.context)
 	}
 }
 
@@ -70,27 +82,72 @@ func (s *Session) WithOverlay(fsys vfs.FS, overlay *utils.OverlayVFS) *Session {
 	if s == nil || s.context == nil {
 		return NewOverlaySession(fsys, overlay)
 	}
-	nextContext := newOverlayBuildContext(fsys, overlay, s.context)
-	var reuseState *sessionReuseState
-	if s.reuseState != nil {
-		metadataShared := s.context.metadataFS == nil || nextContext.metadataFS.state == s.context.metadataFS.state
-		planValid := s.reuseState.projectPlan == nil ||
-			(!s.reuseState.projectPlan.invalidatedByOverlay(overlay) &&
-				!s.reuseState.projectPlan.invalidatedByOverlay(s.context.overlay))
-		if metadataShared && planValid && !overlayAddsNewFileOrPackageJSON(overlay) && !overlayAddsNewFileOrPackageJSON(s.context.overlay) {
-			reuseState = s.reuseState
-		} else {
-			reuseState = &sessionReuseState{}
+	if s.reuseState == nil {
+		return &Session{
+			context: newOverlayBuildContext(fsys, overlay, s.context),
 		}
 	}
+
+	childProbe := newOverlayProbe(overlay)
+	parentProbe := newOverlayProbe(s.context.overlay)
+	nextContext, metadataShared := newOverlayBuildContextWithProbes(
+		fsys,
+		overlay,
+		s.context,
+		&childProbe,
+		&parentProbe,
+	)
+	metadataCompatible := s.context.metadataFS == nil || metadataShared
+	planValid := s.reuseState.projectPlan == nil ||
+		(!s.reuseState.projectPlan.invalidatedByProbe(&childProbe) &&
+			!s.reuseState.projectPlan.invalidatedByProbe(&parentProbe))
+	var reuseState *sessionReuseState
+	planOverlayValidated := false
+	if metadataCompatible && planValid && !childProbe.addsNewFileOrPackageJSON() && !parentProbe.addsNewFileOrPackageJSON() {
+		reuseState = s.reuseState
+		planOverlayValidated = s.reuseState.projectPlan != nil
+	} else {
+		reuseState = newSessionReuseState(nextContext)
+	}
 	return &Session{
-		context:    nextContext,
-		reuseState: reuseState,
+		context:              nextContext,
+		reuseState:           reuseState,
+		planOverlayValidated: planOverlayValidated,
 	}
 }
 
 func (s *Session) reuseASTsEnabled() bool {
 	return s != nil && s.reuseState != nil
+}
+
+func (s *Session) metadataGenerationToken() *byte {
+	if !s.reuseASTsEnabled() {
+		return nil
+	}
+	if s.context != nil && s.context.metadataFS != nil && s.reuseState.metadataToken != nil {
+		return s.reuseState.metadataToken
+	}
+	if tok := s.untrackedMetadataToken.Load(); tok != nil {
+		return tok
+	}
+	fresh := new(byte)
+	if s.untrackedMetadataToken.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return s.untrackedMetadataToken.Load()
+}
+
+func (s *Session) wrapCompilerPrograms(compilerPrograms []*compiler.Program) []*lintprogram.Program {
+	programs := lintprogram.NewOwnedFromCompilers(compilerPrograms)
+	if s.reuseASTsEnabled() {
+		token := s.metadataGenerationToken()
+		for _, prog := range programs {
+			if prog != nil {
+				prog.SetMetadataGeneration(token)
+			}
+		}
+	}
+	return programs
 }
 
 func isNilFS(fsys vfs.FS) bool {
@@ -135,8 +192,15 @@ func (s *Session) ReadSnapshotFile(path string) (string, bool) {
 func (s *Session) InvalidateSourceSnapshots() {
 	if s != nil {
 		s.plannedFallback = nil
+		s.planOverlayValidated = false
+		s.untrackedMetadataToken.Store(nil)
 		if s.reuseState != nil {
 			s.reuseState.projectPlan = nil
+			if s.context != nil && s.context.metadataFS != nil {
+				s.reuseState.metadataToken = new(byte)
+			} else {
+				s.reuseState.metadataToken = nil
+			}
 		}
 		if s.context != nil {
 			s.context.invalidateSourceSnapshots()
@@ -157,6 +221,7 @@ func (s *Session) ReleaseBuildCache() {
 		return
 	}
 	s.plannedFallback = nil
+	s.planOverlayValidated = false
 	if s.reuseState != nil {
 		s.reuseState.projectPlan = nil
 	}
