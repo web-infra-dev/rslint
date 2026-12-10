@@ -4,6 +4,7 @@ package loader
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +21,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 type parallelProgramTestFS struct {
@@ -1100,6 +1102,271 @@ func TestParallelProgramFSConcurrentAliasStatAndChtimes(t *testing.T) {
 			if info == nil || !info.ModTime().Equal(finalTime) {
 				t.Fatalf("Stat(%s) after concurrent Chtimes = %v, want %s", p, info, finalTime)
 			}
+		}
+	})
+}
+
+type taggedStatFileInfo struct {
+	fs.FileInfo
+	tags []string
+}
+
+type decoratedStatFileInfo struct {
+	fs.FileInfo
+}
+
+type syntheticComparableFileInfo struct {
+	name    string
+	size    int64
+	mode    fs.FileMode
+	modTime time.Time
+}
+
+func (i syntheticComparableFileInfo) Name() string       { return i.name }
+func (i syntheticComparableFileInfo) Size() int64        { return i.size }
+func (i syntheticComparableFileInfo) Mode() fs.FileMode  { return i.mode }
+func (i syntheticComparableFileInfo) ModTime() time.Time { return i.modTime }
+func (i syntheticComparableFileInfo) IsDir() bool        { return i.mode.IsDir() }
+func (i syntheticComparableFileInfo) Sys() any           { return nil }
+
+func openParallelSessionProgramFS(t *testing.T, root string, backing vfs.FS) (*Session, vfs.FS) {
+	t.Helper()
+	writeProgramBuildFixture(t, root, map[string]string{
+		"a.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"b.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+		"a.ts":   "export const a = 1;\n",
+		"b.ts":   "export const b = 2;\n",
+	})
+	session := NewSession(backing)
+	set, err := session.BuildProjects(ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{root: projectConfig("a.json", "b.json")},
+		Scope:   AllDeclared,
+	})
+	if err != nil || set.Len() != 2 {
+		t.Fatalf("BuildProjects returned %d Programs, err %v", set.Len(), err)
+	}
+	return session, set.Programs()[0].FS()
+}
+
+func TestParallelProgramFSStatIdentityAndWrapperIsolation(t *testing.T) {
+	previous := runtime.GOMAXPROCS(max(2, runtime.GOMAXPROCS(0)))
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previous)
+	})
+
+	t.Run("non-comparable FileInfo does not panic on Chtimes", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		writeProgramBuildFixture(t, root, map[string]string{"marker": "", "other.ts": "export {};\n"})
+		base := bundled.WrapFS(osvfs.FS())
+		backing := &parallelProgramTestFS{
+			FS: base,
+			stat: func(path tspath.RootedPath) vfs.FileInfo {
+				info := base.Stat(path)
+				if info == nil {
+					return nil
+				}
+				return taggedStatFileInfo{FileInfo: info, tags: []string{"disk"}}
+			},
+		}
+		session, programFS := openParallelSessionProgramFS(t, root, backing)
+		other := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "other.ts"))
+		marker := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "marker"))
+		if programFS.Stat(other) == nil {
+			t.Fatal("expected cached Stat for other.ts")
+		}
+		updated := time.Unix(1700007200, 0)
+		if err := session.FS().Chtimes(marker, updated, updated); err != nil {
+			t.Fatalf("Chtimes failed: %v", err)
+		}
+		if got := base.Stat(marker); got == nil || !got.ModTime().Equal(updated) {
+			t.Fatalf("marker timestamp was not updated: %v", got)
+		}
+	})
+
+	t.Run("equal comparable FileInfo values on distinct files stay isolated", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		writeProgramBuildFixture(t, root, map[string]string{"left/index.ts": "same", "right/index.ts": "same"})
+		left := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "left/index.ts"))
+		right := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "right/index.ts"))
+		initial := time.Unix(1700000000, 0)
+		base := bundled.WrapFS(osvfs.FS())
+		for _, p := range []tspath.RootedPath{left, right} {
+			if err := base.Chtimes(p, initial, initial); err != nil {
+				t.Fatal(err)
+			}
+		}
+		backing := &parallelProgramTestFS{
+			FS: base,
+			stat: func(path tspath.RootedPath) vfs.FileInfo {
+				info := base.Stat(path)
+				if info == nil {
+					return nil
+				}
+				return syntheticComparableFileInfo{
+					name:    info.Name(),
+					size:    info.Size(),
+					mode:    info.Mode(),
+					modTime: info.ModTime(),
+				}
+			},
+		}
+		session, programFS := openParallelSessionProgramFS(t, root, backing)
+		leftFile := tspath.RootedFilePathFromPath(left)
+		if !programFS.FileExists(leftFile) || programFS.Stat(left) == nil {
+			t.Fatal("expected left/index.ts to be cached")
+		}
+		if err := base.Remove(left); err != nil {
+			t.Fatal(err)
+		}
+		updated := initial.Add(2 * time.Hour)
+		if err := session.FS().Chtimes(right, updated, updated); err != nil {
+			t.Fatal(err)
+		}
+		if gotExists, gotStat := programFS.FileExists(leftFile), programFS.Stat(left) != nil; !gotExists || !gotStat {
+			t.Fatalf("touching right/index.ts evicted left/index.ts: FileExists=%t Stat=%t", gotExists, gotStat)
+		}
+	})
+
+	for _, kind := range []string{"symlink", "frozen-target"} {
+		t.Run("decorated OS FileInfo/"+kind, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{"dep.ts": "export {};\n"})
+			physical := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "dep.ts"))
+			alias := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "alias.ts"))
+			base := bundled.WrapFS(osvfs.FS())
+			if kind == "symlink" {
+				if err := os.Symlink(filepath.FromSlash(physical.AsString()), filepath.FromSlash(alias.AsString())); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			} else {
+				var err error
+				base, err = WithFrozenIO(base, nil, []target.File{{
+					PathIdentity: rslintconfig.PathIdentity{
+						Path:                alias.AsString(),
+						CanonicalPath:       physical.AsString(),
+						CanonicalParentPath: root,
+					},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			initial := time.Unix(1700000000, 0)
+			updated := initial.Add(2 * time.Hour)
+			if err := base.Chtimes(physical, initial, initial); err != nil {
+				t.Fatal(err)
+			}
+			backing := &parallelProgramTestFS{
+				FS: base,
+				stat: func(path tspath.RootedPath) vfs.FileInfo {
+					info := base.Stat(path)
+					if info == nil {
+						return nil
+					}
+					return &decoratedStatFileInfo{FileInfo: info}
+				},
+			}
+			session, programFS := openParallelSessionProgramFS(t, root, backing)
+			for _, p := range []tspath.RootedPath{alias, physical} {
+				if info := programFS.Stat(p); info == nil || !info.ModTime().Equal(initial) {
+					t.Fatalf("initial Stat(%s) = %v, want %s", p, info, initial)
+				}
+			}
+			if err := session.FS().Chtimes(alias, updated, updated); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []tspath.RootedPath{alias, physical} {
+				if info := programFS.Stat(p); info == nil || !info.ModTime().Equal(updated) {
+					t.Fatalf("post-Chtimes Stat(%s) = %v, want %s", p, info, updated)
+				}
+			}
+		})
+	}
+
+	t.Run("unrelated pending Stat publishes despite concurrent Chtimes", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		probe := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "probe.bin"))
+		marker := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "marker"))
+		base := bundled.WrapFS(osvfs.FS())
+		var armed atomic.Bool
+		observed := make(chan struct{})
+		resume := make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+
+		backing := &parallelProgramTestFS{
+			FS: base,
+			stat: func(path tspath.RootedPath) vfs.FileInfo {
+				info := base.Stat(path)
+				if path == probe && armed.CompareAndSwap(true, false) {
+					close(observed)
+					<-resume
+				}
+				return info
+			},
+		}
+		session, programFS := openParallelSessionProgramFS(t, root, backing)
+		writeProgramBuildFixture(t, root, map[string]string{"probe.bin": "probe", "marker": ""})
+		probeFile := tspath.RootedFilePathFromPath(probe)
+		if !programFS.FileExists(probeFile) {
+			t.Fatal("expected probe.bin to exist")
+		}
+
+		armed.Store(true)
+		done := make(chan vfs.FileInfo, 1)
+		go func() { done <- programFS.Stat(probe) }()
+		<-observed
+
+		now := time.Now()
+		if err := session.FS().Chtimes(marker, now, now); err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if <-done == nil {
+			t.Fatal("expected non-nil Stat for probe.bin")
+		}
+		if err := base.Remove(probe); err != nil {
+			t.Fatal(err)
+		}
+		if gotExists, gotStat := programFS.FileExists(probeFile), programFS.Stat(probe) != nil; gotExists != gotStat || !gotStat {
+			t.Fatalf("Chtimes on marker discarded unrelated pending Stat(probe.bin): FileExists=%t Stat=%t", gotExists, gotStat)
+		}
+	})
+
+	t.Run("cached OverlayVFS entries incur zero Realpath calls during Chtimes", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		writeProgramBuildFixture(t, root, map[string]string{"marker": ""})
+		const virtualCount = 128
+		virtual := make(map[string]string, virtualCount)
+		for i := range virtualCount {
+			virtual[tspath.ResolvePath(root, fmt.Sprintf("virtual/%03d.ts", i))] = "export {};\n"
+		}
+		var realpathCalls atomic.Int64
+		base := bundled.WrapFS(osvfs.FS())
+		counting := &parallelProgramTestFS{
+			FS: base,
+			realpath: func(path tspath.RootedPath) tspath.RootedPath {
+				if _, isVirtual := virtual[path.AsString()]; isVirtual {
+					realpathCalls.Add(1)
+				}
+				return base.Realpath(path)
+			},
+		}
+		overlay := utils.NewOverlayVFS(counting, virtual)
+		session, programFS := openParallelSessionProgramFS(t, root, overlay)
+		for vPath := range virtual {
+			if programFS.Stat(tspath.RootedPathFromAbsolute(vPath)) == nil {
+				t.Fatalf("missing overlay Stat for %s", vPath)
+			}
+		}
+		realpathCalls.Store(0)
+		now := time.Now()
+		marker := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "marker"))
+		if err := session.FS().Chtimes(marker, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if got := realpathCalls.Load(); got != 0 {
+			t.Fatalf("Chtimes on marker triggered %d backing Realpath calls across cached OverlayVFS paths, want 0", got)
 		}
 	})
 }
