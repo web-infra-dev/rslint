@@ -2,11 +2,7 @@ package cfg
 
 // cspell:ignore worklist
 
-import (
-	"slices"
-
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-)
+import "github.com/microsoft/TypeScript/tsc/shim/ast"
 
 // VariableWrite identifies an assignment to a caller-resolved variable.
 type VariableWrite struct {
@@ -17,7 +13,6 @@ type VariableWrite struct {
 type variableEvent struct {
 	variable int
 	write    *bool
-	handler  *variableBlock
 }
 
 type variableBlock = Block[variableEvent]
@@ -31,12 +26,11 @@ type variableBlock = Block[variableEvent]
 // children (such as JSX opening/fragment nodes for implicit factory reads).
 // Writes associate identifier nodes with variable indices. References must
 // belong to root; binding, export and capture policy stays with the caller.
-// Optional safeIdentifier identifies identifier reads (`isWrite == false`) or
-// plain assignment targets (`isWrite == true`) inside `try`/`catch` blocks that
-// are provably incapable of throwing so they do not synthesize spurious
-// exception edges. Repeated input nodes and CFG copies of a write share one
-// result; unreachable writes are excluded. The result order is unspecified.
-// Inputs and compiler data are not modified.
+// Optional safeRead identifies identifier reads inside try blocks that are
+// provably incapable of throwing so they do not synthesize spurious exception
+// edges. Repeated input nodes and CFG copies of a write share one result;
+// unreachable writes are excluded. The result order is unspecified. Inputs and
+// compiler data are not modified.
 //
 // Restricted single-variable queries with identifier-only reads reuse binder
 // flow. Other queries use the shared CFG's evaluation order and batched
@@ -46,7 +40,7 @@ func DeadWrites(
 	reads map[*ast.Node]int,
 	writes []VariableWrite,
 	variableCount int,
-	safeIdentifier func(node *ast.Node, isWrite bool) bool,
+	safeRead func(*ast.Node) bool,
 ) []*ast.Node {
 	if len(writes) == 0 {
 		return nil
@@ -63,7 +57,7 @@ func DeadWrites(
 			return dead
 		}
 	}
-	return deadWritesFromCFG(root, reads, writes, variableCount, hasExpressionReads, safeIdentifier)
+	return deadWritesFromCFG(root, reads, writes, variableCount, hasExpressionReads, safeRead)
 }
 
 func deadWritesFromCFG(
@@ -72,7 +66,7 @@ func deadWritesFromCFG(
 	writes []VariableWrite,
 	variableCount int,
 	hasExpressionReads bool,
-	safeIdentifier func(node *ast.Node, isWrite bool) bool,
+	safeRead func(*ast.Node) bool,
 ) []*ast.Node {
 	// Only the last occurrence of a repeated input node is used. All CFG copies
 	// of that write point at one flag, so a read from any copy keeps it live.
@@ -107,37 +101,96 @@ func deadWritesFromCFG(
 			}
 		}
 	}
+	var finallyEntries map[*ast.Node][]*variableBlock
 	b := newBuilder(hooks, nil)
-	b.safeIdentifier = safeIdentifier
+	b.safeRead = safeRead
 	b.inlineStatic = true
-	b.onCatchThrow = func(b *Builder[variableEvent], handler *variableBlock) {
-		if !b.cur.Reachable || handler == nil {
-			return
+	b.onFinallyEntry = func(finallyBlock *ast.Node, normalEntry *variableBlock) {
+		if finallyEntries == nil {
+			finallyEntries = make(map[*ast.Node][]*variableBlock)
 		}
-		if n := len(b.cur.Events); n > 0 && b.cur.Events[n-1].handler == handler {
-			return
-		}
-		b.Emit(variableEvent{handler: handler})
+		finallyEntries[finallyBlock] = append(finallyEntries[finallyBlock], normalEntry)
 	}
 	graph := b.build(root)
-	solveWriteLiveness(graph, variableCount)
+	words := (variableCount + 63) / 64
+	liveIn := solveWriteLiveness(graph, variableCount)
+
+	var readsByVar [][]*ast.Node
 	var result []*ast.Node
 	for index, write := range writes {
-		if dead[index] {
-			result = append(result, write.Node)
+		if !dead[index] {
+			continue
 		}
+		if len(finallyEntries) > 0 && liveIn != nil &&
+			canEscapeCatchToFinally(write.Node, write.Variable, root, finallyEntries, reads, &readsByVar, variableCount, liveIn, words) {
+			continue
+		}
+		result = append(result, write.Node)
 	}
 	return result
 }
 
+// canEscapeCatchToFinally reports whether write sits inside the `catch` block
+// of an enclosing `try…catch…finally` in root whose `finally` block has a
+// reachable live read of variable. Any exception thrown later in `catch` runs
+// `finally` and can observe the written value, parallel to how `try`-block
+// writes can escape to `catch`.
+func canEscapeCatchToFinally(
+	node *ast.Node,
+	variable int,
+	root *ast.Node,
+	finallyEntries map[*ast.Node][]*variableBlock,
+	reads map[*ast.Node]int,
+	readsByVar *[][]*ast.Node,
+	variableCount int,
+	liveIn []uint64,
+	words int,
+) bool {
+	word, bit := variable/64, uint64(1)<<(variable%64)
+	previous := node
+	for current := node.Parent; current != nil && current != root; current = current.Parent {
+		if current.Kind == ast.KindTryStatement {
+			stmt := current.AsTryStatement()
+			if stmt.CatchClause == previous && stmt.FinallyBlock != nil {
+				entries := finallyEntries[stmt.FinallyBlock]
+				liveAtEntry := false
+				for _, entry := range entries {
+					if entry.Reachable && liveIn[entry.Index()*words+word]&bit != 0 {
+						liveAtEntry = true
+						break
+					}
+				}
+				if liveAtEntry {
+					if *readsByVar == nil {
+						grouped := make([][]*ast.Node, variableCount)
+						for read, v := range reads {
+							grouped[v] = append(grouped[v], read)
+						}
+						*readsByVar = grouped
+					}
+					fbPos, fbEnd := stmt.FinallyBlock.Pos(), stmt.FinallyBlock.End()
+					for _, read := range (*readsByVar)[variable] {
+						if fbPos <= read.Pos() && read.End() <= fbEnd {
+							return true
+						}
+					}
+				}
+			}
+		}
+		previous = current
+	}
+	return false
+}
+
 // solveWriteLiveness solves backward liveness for all variables together. Each
 // variable occupies one bit, avoiding a scan of every event for every symbol.
-func solveWriteLiveness(graph *Graph[variableEvent], variableCount int) {
+// It returns the per-block live-in bit sets (nil for the single-block fast path).
+func solveWriteLiveness(graph *Graph[variableEvent], variableCount int) []uint64 {
 	words := (variableCount + 63) / 64
 	blocks := graph.Blocks
 	if len(blocks) == 1 && len(blocks[0].Successors) == 0 {
-		markVariableBlockDead(blocks[0], make([]uint64, words), nil, words)
-		return
+		markVariableBlockDead(blocks[0], make([]uint64, words))
+		return nil
 	}
 
 	size := len(blocks) * words
@@ -145,28 +198,12 @@ func solveWriteLiveness(graph *Graph[variableEvent], variableCount int) {
 	def, liveIn, liveOut := storage[:size], storage[size:2*size], storage[2*size:]
 	offsets, predecessors, queue := buildVariablePredecessors(blocks)
 	queued := make([]bool, len(blocks))
-	var hasHandler []bool
-	var throwPredecessors map[int][]int
 	for i, blk := range blocks {
 		start := i * words
 		// Starting with no live-out values leaves exactly the reads that occur
 		// before the first write of their variable (the block's use set).
 		for j := len(blk.Events) - 1; j >= 0; j-- {
 			e := blk.Events[j]
-			if e.handler != nil {
-				if e.handler.Reachable {
-					if hasHandler == nil {
-						hasHandler = make([]bool, len(blocks))
-						throwPredecessors = make(map[int][]int)
-					}
-					hasHandler[i] = true
-					hIdx := e.handler.Index()
-					if !slices.Contains(throwPredecessors[hIdx], i) {
-						throwPredecessors[hIdx] = append(throwPredecessors[hIdx], i)
-					}
-				}
-				continue
-			}
 			word, bit := start+e.variable/64, uint64(1)<<(e.variable%64)
 			if e.write == nil {
 				liveIn[word] |= bit
@@ -184,44 +221,6 @@ func solveWriteLiveness(graph *Graph[variableEvent], variableCount int) {
 		}
 	}
 
-	var scratch []uint64
-	if hasHandler != nil {
-		scratch = make([]uint64, words)
-	}
-	recomputeHandlerBlock := func(blkIdx int) bool {
-		blk := blocks[blkIdx]
-		outStart := blkIdx * words
-		copy(scratch, liveOut[outStart:outStart+words])
-		for j := len(blk.Events) - 1; j >= 0; j-- {
-			e := blk.Events[j]
-			if e.handler != nil {
-				if e.handler.Reachable {
-					hStart := e.handler.Index() * words
-					for w := range words {
-						scratch[w] |= liveIn[hStart+w]
-					}
-				}
-				continue
-			}
-			word, bit := e.variable/64, uint64(1)<<(e.variable%64)
-			if e.write == nil {
-				scratch[word] |= bit
-			} else {
-				scratch[word] &^= bit
-			}
-		}
-		changed := false
-		inStart := blkIdx * words
-		for w := range words {
-			incoming := liveIn[inStart+w] | scratch[w]
-			if incoming != liveIn[inStart+w] {
-				liveIn[inStart+w] = incoming
-				changed = true
-			}
-		}
-		return changed
-	}
-
 	// A block's live-in set only grows. Propagate it to predecessors, retaining
 	// each predecessor's use set and killing values it defines. A block can be
 	// queued again after it is popped, which is necessary for loop back edges.
@@ -234,51 +233,30 @@ func solveWriteLiveness(graph *Graph[variableEvent], variableCount int) {
 			for word, bits := range liveIn[index*words : (index+1)*words] {
 				at := predecessor*words + word
 				liveOut[at] |= bits
-				if hasHandler == nil || !hasHandler[predecessor] {
-					incoming := liveIn[at] | (bits &^ def[at])
-					if incoming != liveIn[at] {
-						liveIn[at] = incoming
-						changed = true
-					}
+				incoming := liveIn[at] | (bits &^ def[at])
+				if incoming != liveIn[at] {
+					liveIn[at] = incoming
+					changed = true
 				}
-			}
-			if hasHandler != nil && hasHandler[predecessor] {
-				changed = recomputeHandlerBlock(predecessor)
 			}
 			if changed && !queued[predecessor] {
 				queue = append(queue, predecessor)
 				queued[predecessor] = true
 			}
 		}
-		if throwPredecessors != nil {
-			for _, predecessor := range throwPredecessors[index] {
-				if recomputeHandlerBlock(predecessor) && !queued[predecessor] {
-					queue = append(queue, predecessor)
-					queued[predecessor] = true
-				}
-			}
-		}
 	}
 
 	for i, blk := range blocks {
-		markVariableBlockDead(blk, liveOut[i*words:(i+1)*words], liveIn, words)
+		markVariableBlockDead(blk, liveOut[i*words:(i+1)*words])
 	}
+	return liveIn
 }
 
 // markVariableBlockDead visits each event once instead of searching forward from every
 // assignment. live starts at the block's exit and is consumed as scratch.
-func markVariableBlockDead(blk *variableBlock, live []uint64, liveIn []uint64, words int) {
+func markVariableBlockDead(blk *variableBlock, live []uint64) {
 	for i := len(blk.Events) - 1; i >= 0; i-- {
 		e := blk.Events[i]
-		if e.handler != nil {
-			if e.handler.Reachable {
-				hStart := e.handler.Index() * words
-				for w := range words {
-					live[w] |= liveIn[hStart+w]
-				}
-			}
-			continue
-		}
 		word, bit := e.variable/64, uint64(1)<<(e.variable%64)
 		if e.write == nil {
 			live[word] |= bit

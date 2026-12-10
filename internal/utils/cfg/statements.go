@@ -72,11 +72,13 @@ func (b *Builder[E]) statement(node *ast.Node) {
 	case ast.KindWithStatement:
 		with := node.AsWithStatement()
 		b.expr(with.Expression)
-		if b.safeIdentifier != nil && b.branches == nil {
+		if b.safeRead != nil && b.branches == nil {
 			// `with (x)` calls `ToObject(x)`, which throws on `null`/`undefined`.
 			b.firstThrowableFork()
 		}
+		b.withDepth++
 		b.statement(with.Statement)
+		b.withDepth--
 
 	case ast.KindEmptyStatement, ast.KindDebuggerStatement,
 		ast.KindImportDeclaration, ast.KindImportEqualsDeclaration,
@@ -111,7 +113,7 @@ func (b *Builder[E]) variableDeclarationList(list *ast.Node) {
 	}
 	for _, decl := range declList.Declarations.Nodes {
 		b.variableDeclaration(decl)
-		if (b.branches != nil || b.safeIdentifier != nil) && list.Flags&ast.NodeFlagsBlockScoped != 0 &&
+		if (b.branches != nil || b.safeRead != nil) && list.Flags&ast.NodeFlagsBlockScoped != 0 &&
 			(ast.IsVarUsing(list) || ast.IsVarAwaitUsing(list)) {
 			b.firstThrowableFork()
 		}
@@ -134,7 +136,7 @@ func (b *Builder[E]) variableDeclaration(node *ast.Node) {
 		// Run-time evaluation order: the initializer produces the value
 		// first, then the pattern binds element by element.
 		b.expr(decl.Initializer)
-		if b.branches != nil || b.safeIdentifier != nil {
+		if b.branches != nil || b.safeRead != nil {
 			b.firstThrowableFork()
 		}
 		b.patternBind(name)
@@ -294,7 +296,7 @@ func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 	stmt := node.AsForInOrOfStatement()
 	b.expr(stmt.Expression)
 	if (b.branches != nil && node.Kind == ast.KindForOfStatement) ||
-		(b.safeIdentifier != nil && b.branches == nil) {
+		(b.safeRead != nil && b.branches == nil) {
 		// `for..of` invokes `[Symbol.iterator]` and `for..in` enumerates keys
 		// (which can invoke a Proxy's `ownKeys` / descriptor traps).
 		b.firstThrowableFork()
@@ -458,7 +460,7 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		catchClause := stmt.CatchClause.AsCatchClause()
 		if catchClause.VariableDeclaration != nil {
 			catchName := catchClause.VariableDeclaration.Name()
-			if b.safeIdentifier != nil && b.branches == nil && catchName != nil &&
+			if b.safeRead != nil && b.branches == nil && catchName != nil &&
 				(catchName.Kind == ast.KindObjectBindingPattern || catchName.Kind == ast.KindArrayBindingPattern) {
 				b.firstThrowableFork()
 			}
@@ -487,6 +489,9 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		b.link(source, normalEntry)
 	}
 	b.enter(normalEntry)
+	if b.onFinallyEntry != nil {
+		b.onFinallyEntry(stmt.FinallyBlock, normalEntry)
+	}
 	b.statement(stmt.FinallyBlock)
 	b.link(b.cur, after)
 

@@ -32,7 +32,7 @@ func (b *Builder[E]) possibleExpressionThrow(node *ast.Node) {
 		}
 		return
 	}
-	if b.safeIdentifier != nil {
+	if b.safeRead != nil {
 		b.firstThrowableFork()
 	}
 }

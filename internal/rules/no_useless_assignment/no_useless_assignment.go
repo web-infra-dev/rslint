@@ -280,10 +280,8 @@ func analyzeRoot(
 		writes = append(writes, cfg.VariableWrite{Node: raw.identifier, Variable: variable})
 	}
 
-	safeIdentifier := func(node *ast.Node, isWrite bool) bool {
-		return isSafeIdentifierAccess(ctx, node, isModule, isWrite)
-	}
-	reports := cfg.DeadWrites(root, readNodes, writes, variableCount, safeIdentifier)
+	checker := safeReadChecker{ctx: ctx, root: root, isModule: isModule}
+	reports := cfg.DeadWrites(root, readNodes, writes, variableCount, checker.isSafe)
 	// Try-block writes still overwrite variables, but this rule never reports
 	// them because their values can escape through an exception.
 	reports = slices.DeleteFunc(reports, func(identifier *ast.Node) bool { return inTryBlockOfRoot(identifier, root) })
@@ -578,140 +576,181 @@ func inTryBlockOfRoot(node *ast.Node, root *ast.Node) bool {
 	return false
 }
 
-// isSafeIdentifierAccess reports whether reading (`isWrite == false`) or
-// plain-assigning (`isWrite == true`) identifier `node` is provably incapable
-// of throwing (no `with` lookup, no unresolved global, no temporal dead zone,
-// and for writes no immutable binding). Used inside `try`/`catch` blocks so
-// provably safe local accesses do not synthesize spurious exception edges.
-func isSafeIdentifierAccess(ctx *rule.RuleContext, node *ast.Node, isModule bool, isWrite bool) bool {
-	if ast.FindAncestorKind(node, ast.KindWithStatement) != nil {
-		return false
+type safeReadRange struct {
+	minPos int
+	maxEnd int
+}
+
+type safeReadInfo struct {
+	always bool
+	ranges []safeReadRange
+}
+
+// safeReadChecker evaluates whether an identifier read inside `root` is
+// provably incapable of throwing (no enclosing `with` lookup, no unresolved
+// global, and no temporal dead zone) in O(1) per reference by caching each
+// symbol's initialized source ranges once per root. Inside-root `with` blocks
+// are already filtered by `cfg.Builder.withDepth`.
+type safeReadChecker struct {
+	ctx           *rule.RuleContext
+	root          *ast.Node
+	isModule      bool
+	checkedWith   bool
+	rootInWith    bool
+	bySymbolCache map[*ast.Symbol]safeReadInfo
+}
+
+func (c *safeReadChecker) hasOuterWith() bool {
+	if !c.checkedWith {
+		c.checkedWith = true
+		c.rootInWith = ast.FindAncestorKind(c.root, ast.KindWithStatement) != nil
 	}
-	sym := ctx.Refs.ResolveInFile(node)
+	return c.rootInWith
+}
+
+func (c *safeReadChecker) isSafe(node *ast.Node) bool {
+	sym := c.ctx.Refs.ResolveInFile(node)
 	if sym == nil {
-		if isWrite {
-			return false
-		}
 		switch node.Text() {
 		case "undefined", "Infinity", "NaN":
-			return ctx.Globals.Access(node.Text()) == utils.GlobalAccessReadonly &&
-				ctx.Refs.IsGlobalReference(node)
+			return !c.hasOuterWith() &&
+				c.ctx.Globals.Access(node.Text()) == utils.GlobalAccessReadonly &&
+				c.ctx.Refs.IsGlobalReference(node)
 		}
 		return false
 	}
-	for _, decl := range sym.Declarations() {
-		if isInitializedDeclarationAt(decl, node, isModule, isWrite) {
+	info, ok := c.bySymbolCache[sym]
+	if !ok {
+		if c.bySymbolCache == nil {
+			c.bySymbolCache = make(map[*ast.Symbol]safeReadInfo)
+		}
+		info = c.computeSymbolInfo(sym)
+		c.bySymbolCache[sym] = info
+	}
+	if info.always {
+		return true
+	}
+	pos, end := node.Pos(), node.End()
+	for _, r := range info.ranges {
+		if r.minPos <= pos && end <= r.maxEnd {
 			return true
 		}
 	}
 	return false
 }
 
-func isInitializedDeclarationAt(decl *ast.Node, node *ast.Node, isModule bool, isWrite bool) bool {
-	for decl != nil {
-		switch decl.Kind {
-		case ast.KindBindingElement, ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
-			decl = decl.Parent
+func (c *safeReadChecker) computeSymbolInfo(sym *ast.Symbol) safeReadInfo {
+	var info safeReadInfo
+	for _, decl := range sym.Declarations() {
+		for decl != nil {
+			switch decl.Kind {
+			case ast.KindBindingElement, ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
+				decl = decl.Parent
+				continue
+			}
+			break
+		}
+		if decl == nil || decl.Flags&ast.NodeFlagsAmbient != 0 {
 			continue
 		}
-		break
-	}
-	if decl == nil || decl.Flags&ast.NodeFlagsAmbient != 0 {
-		return false
-	}
-	switch decl.Kind {
-	case ast.KindParameter:
-		fn := decl.Parent
-		if fn == nil {
-			return false
-		}
-		if body := fn.Body(); body != nil && body.Pos() <= node.Pos() && node.End() <= body.End() {
-			return true
-		}
-		return decl.End() <= node.Pos() && cfg.RunsSynchronouslyIn(node, fn)
-
-	case ast.KindFunctionDeclaration:
-		return decl.Body() != nil
-
-	case ast.KindFunctionExpression:
-		if isWrite {
-			return false
-		}
-		body := decl.Body()
-		return body != nil && body.Pos() <= node.Pos() && node.End() <= body.End()
-
-	case ast.KindClassDeclaration:
-		if ast.HasSyntacticModifier(decl, ast.ModifierFlagsAmbient) {
-			return false
-		}
-		return isPrecedingStatementInEnclosingList(decl, node)
-
-	case ast.KindVariableDeclaration:
-		parent := decl.Parent
-		if parent == nil {
-			return false
-		}
-		if parent.Kind == ast.KindCatchClause {
-			block := parent.AsCatchClause().Block
-			return block != nil && block.Pos() <= node.Pos() && node.End() <= block.End()
-		}
-		if parent.Kind != ast.KindVariableDeclarationList {
-			return false
-		}
-		stmt := parent.Parent
-		if stmt != nil && (stmt.Flags&ast.NodeFlagsAmbient != 0 || ast.HasSyntacticModifier(stmt, ast.ModifierFlagsAmbient)) {
-			return false
-		}
-		if parent.Flags&ast.NodeFlagsBlockScoped == 0 {
-			// Non-ambient `var` is hoisted and initialized to `undefined` on
-			// entering its var-scope (function, static block, or ES module).
-			// Exclude script-level `var`, which binds on the global object.
-			varRoot := cfg.RootOf(decl)
-			return varRoot != nil && (varRoot.Kind != ast.KindSourceFile || isModule)
-		}
-		if isWrite && (ast.IsVarConst(parent) || ast.IsVarUsing(parent) || ast.IsVarAwaitUsing(parent)) {
-			return false
-		}
-		if stmt == nil || !cfg.RunsSynchronouslyIn(node, cfg.RootOf(stmt)) {
-			return false
-		}
-		switch stmt.Kind {
-		case ast.KindVariableStatement:
-			if isPrecedingStatementInEnclosingList(stmt, node) {
-				return true
+		switch decl.Kind {
+		case ast.KindParameter:
+			fn := decl.Parent
+			if fn == nil {
+				continue
 			}
-			return decl.End() <= node.Pos() && isDescendantOf(node, parent)
-		case ast.KindForStatement:
-			return stmt.AsForStatement().Initializer == parent &&
-				parent.End() <= node.Pos() && isDescendantOf(node, stmt)
-		case ast.KindForInStatement, ast.KindForOfStatement:
-			body := stmt.AsForInOrOfStatement().Statement
-			return body != nil && body.Pos() <= node.Pos() && node.End() <= body.End()
+			if fn != c.root && c.hasOuterWith() {
+				continue
+			}
+			if body := fn.Body(); body != nil {
+				info.ranges = append(info.ranges, safeReadRange{minPos: body.Pos(), maxEnd: body.End()})
+			}
+			if fn == c.root {
+				info.ranges = append(info.ranges, safeReadRange{minPos: decl.End(), maxEnd: fn.End()})
+			}
+
+		case ast.KindFunctionDeclaration:
+			if decl.Body() != nil && (cfg.RunsSynchronouslyIn(decl, c.root) || !c.hasOuterWith()) {
+				return safeReadInfo{always: true}
+			}
+
+		case ast.KindFunctionExpression:
+			if body := decl.Body(); body != nil && (decl == c.root || !c.hasOuterWith()) {
+				info.ranges = append(info.ranges, safeReadRange{minPos: body.Pos(), maxEnd: body.End()})
+			}
+
+		case ast.KindClassDeclaration:
+			if ast.HasSyntacticModifier(decl, ast.ModifierFlagsAmbient) {
+				continue
+			}
+			if r, ok := precedingListRange(decl, c.root); ok {
+				info.ranges = append(info.ranges, r)
+			}
+
+		case ast.KindVariableDeclaration:
+			parent := decl.Parent
+			if parent == nil {
+				continue
+			}
+			if parent.Kind == ast.KindCatchClause {
+				if block := parent.AsCatchClause().Block; block != nil && (cfg.RunsSynchronouslyIn(parent, c.root) || !c.hasOuterWith()) {
+					info.ranges = append(info.ranges, safeReadRange{minPos: block.Pos(), maxEnd: block.End()})
+				}
+				continue
+			}
+			if parent.Kind != ast.KindVariableDeclarationList {
+				continue
+			}
+			stmt := parent.Parent
+			if stmt != nil && (stmt.Flags&ast.NodeFlagsAmbient != 0 || ast.HasSyntacticModifier(stmt, ast.ModifierFlagsAmbient)) {
+				continue
+			}
+			if parent.Flags&ast.NodeFlagsBlockScoped == 0 {
+				// Non-ambient `var` is hoisted and initialized to `undefined` on
+				// entering its var-scope (function, static block, or ES module).
+				// Exclude script-level `var`, which binds on the global object.
+				varRoot := cfg.RootOf(decl)
+				if varRoot != nil && (varRoot.Kind != ast.KindSourceFile || c.isModule) &&
+					(cfg.RunsSynchronouslyIn(decl, c.root) || !c.hasOuterWith()) {
+					return safeReadInfo{always: true}
+				}
+				continue
+			}
+			if stmt == nil || !cfg.RunsSynchronouslyIn(stmt, c.root) {
+				continue
+			}
+			switch stmt.Kind {
+			case ast.KindVariableStatement:
+				if r, ok := precedingListRange(stmt, c.root); ok {
+					info.ranges = append(info.ranges, r)
+				}
+				info.ranges = append(info.ranges, safeReadRange{minPos: decl.End(), maxEnd: parent.End()})
+			case ast.KindForStatement:
+				if stmt.AsForStatement().Initializer == parent {
+					info.ranges = append(info.ranges, safeReadRange{minPos: parent.End(), maxEnd: stmt.End()})
+				}
+			case ast.KindForInStatement, ast.KindForOfStatement:
+				if body := stmt.AsForInOrOfStatement().Statement; body != nil {
+					info.ranges = append(info.ranges, safeReadRange{minPos: body.Pos(), maxEnd: body.End()})
+				}
+			}
 		}
 	}
-	return false
+	return info
 }
 
-func isPrecedingStatementInEnclosingList(stmt *ast.Node, node *ast.Node) bool {
+func precedingListRange(stmt *ast.Node, root *ast.Node) (safeReadRange, bool) {
 	parent := stmt.Parent
 	if parent == nil {
-		return false
+		return safeReadRange{}, false
 	}
 	switch parent.Kind {
 	case ast.KindBlock, ast.KindSourceFile, ast.KindCaseClause, ast.KindDefaultClause:
 	default:
-		return false
+		return safeReadRange{}, false
 	}
-	return stmt.End() <= node.Pos() &&
-		cfg.RunsSynchronouslyIn(node, cfg.RootOf(stmt)) &&
-		isDescendantOf(node, parent)
-}
-
-func isDescendantOf(node *ast.Node, ancestor *ast.Node) bool {
-	for current := node.Parent; current != nil; current = current.Parent {
-		if current == ancestor {
-			return true
-		}
+	if !cfg.RunsSynchronouslyIn(stmt, root) {
+		return safeReadRange{}, false
 	}
-	return false
+	return safeReadRange{minPos: stmt.End(), maxEnd: parent.End()}, true
 }
