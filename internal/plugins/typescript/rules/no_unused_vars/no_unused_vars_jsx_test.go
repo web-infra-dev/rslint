@@ -48,10 +48,22 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 		tspath.ResolvePath(root.Dir, preserveLegacyModuleConfig): `{
   "compilerOptions": { "jsx": "preserve", "moduleDetection": "legacy", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,
+		tspath.ResolvePath(root.Dir, "tsconfig.preserve-no-types.json"): `{
+  "compilerOptions": { "jsx": "preserve", "types": [], "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
 		tspath.ResolvePath(root.Dir, "jsx-factory.ts"): `export function createElement(_tag: unknown, _props: unknown) { return null; }
 export namespace JSX {
   export interface IntrinsicElements {
     box: {};
+  }
+}
+`,
+		tspath.ResolvePath(root.Dir, "legacy-jsx.d.ts"): `export function createElement(...args: unknown[]): unknown;
+declare global {
+  namespace JSX {
+    interface IntrinsicElements {
+      box: {};
+    }
   }
 }
 `,
@@ -522,16 +534,60 @@ export namespace Outer {
 				{MessageId: "unusedVar", Line: 1, Column: 19},
 			},
 		},
-		// settings.react.runtime: "automatic" applies under bare `jsx: "preserve"` when the
-		// unused `React` import does not supply a `JSX` type namespace.
+		// settings.react.runtime: "automatic" under bare `jsx: "preserve"` reports unused `React`
+		// but withholds `--fix` (downgrading to a suggestion) because tsc itself is not in
+		// automatic mode and the import may supply global JSX augmentations (`TS7026`).
 		{
 			Code:     "import React from 'react';\nexport const A = () => <div />;\n",
 			Tsx:      true,
 			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
-			Output:   []string{"export const A = () => <div />;\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unusedVar", Line: 1, Column: 8},
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "export const A = () => <div />;\n",
+					}},
+				},
+			},
+		},
+		// Bare `jsx: "preserve"` + `types: []` + `settings.react.runtime: "automatic"` where the
+		// import pulls in `declare global { namespace JSX { ... } }`: `--fix` is withheld so
+		// deleting the import cannot trigger TS7026.
+		{
+			Code:     "import * as React from './legacy-jsx.js';\nexport const view = <box />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.preserve-no-types.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 13,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "export const view = <box />;\n",
+					}},
+				},
+			},
+		},
+		// Under bare `jsx: "preserve"` + `settings.react.runtime: "automatic"`, unrelated unused
+		// imports still autofix cleanly while keeping the withheld `React` binding intact.
+		{
+			Code:     "import React, { unused } from 'react';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"import React from 'react';\nexport const A = () => <div />;\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedVar",
+						Output:    "import  { unused } from 'react';\nexport const A = () => <div />;\n",
+					}},
+				},
+				{MessageId: "unusedVar", Line: 1, Column: 17},
 			},
 		},
 		// Explicit tsconfig `jsx: "react-jsx"` takes precedence over `settings.react.runtime: "classic"`.
@@ -547,16 +603,21 @@ export namespace Outer {
 			},
 		},
 		// settings.react.runtime: "automatic" under configured bare `jsx: "preserve"` + `moduleDetection: "legacy"`
-		// reports and autofixes unused React (TypeScript preserve does not require module-ness for jsx-runtime).
+		// reports unused React and withholds `--fix` (offering a suggestion) since tsc is not in automatic mode.
 		{
 			Code:     "import React from 'react';\nconsole.log(<div />);\n",
 			Tsx:      true,
 			TSConfig: preserveLegacyModuleConfig,
 			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
-			Output:   []string{"console.log(<div />);\n"},
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unusedVar", Line: 1, Column: 8},
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "console.log(<div />);\n",
+					}},
+				},
 			},
 		},
 		// Stale settings.react.pragma without `runtime: "classic"` is ignored under `jsx: "react-jsx"`.

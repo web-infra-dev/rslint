@@ -235,6 +235,24 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			return
 		}
 		usedJSXImports := resolveImplicitJSXImportIDs(ctx, orderedSources, jsxSites, jsxFragmentSites)
+		var unconfiguredCompilerJSX scopeanalysis.JSXRuntime
+		guardUnconfiguredJSXFix := false
+		if len(jsxSites) > 0 {
+			unconfiguredCompilerJSX = scopeanalysis.CompilerJSXRuntimeFor(ctx)
+			guardUnconfiguredJSXFix = !unconfiguredCompilerJSX.Configured && !unconfiguredCompilerJSX.Automatic
+		}
+		withholdJSXFix := func(specifiers []importSpecifier) bool {
+			if !guardUnconfiguredJSXFix {
+				return false
+			}
+			hasFragment := len(jsxFragmentSites) > 0
+			for _, specifier := range specifiers {
+				if unconfiguredCompilerJSX.MayRequireBinding(specifier.name.Text(), false, true, hasFragment) {
+					return true
+				}
+			}
+			return false
+		}
 		for _, imports := range orderedSources {
 			for _, report := range imports.reports {
 				applyImplicitJSXReferences(report, usedJSXImports)
@@ -247,9 +265,17 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 					if hasImportAttributes(declaration) {
 						continue
 					}
+					if withholdJSXFix(report.typeSpecifiers) {
+						ctx.ReportNode(report.node, messageTypeOverValue())
+						continue
+					}
 					ctx.ReportNodeWithDeferredFixes(report.node, messageTypeOverValue(), func() []rule.RuleFix {
 						return fixesToTypeImport(ctx, opts.fixStyle, report, imports)
 					})
+					continue
+				}
+				if withholdJSXFix(report.typeSpecifiers) {
+					ctx.ReportNode(report.node, messageSomeImportsAreOnlyTypes(report.typeSpecifiers))
 					continue
 				}
 				ctx.ReportNodeWithDeferredFixes(report.node, messageSomeImportsAreOnlyTypes(report.typeSpecifiers), func() []rule.RuleFix {

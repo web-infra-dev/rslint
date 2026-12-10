@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -420,5 +421,48 @@ func TestConsistentTypeImportsEditDemand(t *testing.T) {
 	}
 	if fixes := diagnostics[rule.EditDemandAll][0].FixesPtr; fixes == nil || len(*fixes) == 0 {
 		t.Error("all-edits demand produced no fixes")
+	}
+}
+
+func TestConsistentTypeImportsSyntaxOnlyReactSettings(t *testing.T) {
+	// Without a tsconfig (`parserOptions.project: false`), `settings.react.runtime:
+	// "automatic"` still reports `typeOverValue` on `React` but withholds `--fix`
+	// so rewriting to `import type` cannot trigger TS1361 under an unseen `jsx: "react"` build.
+	rootDir := "/virtual-consistent-type-imports-syntax-only"
+	fileName := tspath.ResolvePath(rootDir, "app.tsx")
+	code := "import * as React from './factory.js';\nexport type Factory = typeof React;\nexport const view = <box />;\n"
+	fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
+	prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{fileName},
+		Host:            utils.CreateCompilerHost(rootDir, fs),
+		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: prog,
+		File:    fileName,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:        ConsistentTypeImportsRule.Name,
+				Severity:    rule.SeverityError,
+				Environment: &rule.RuleEnvironment{Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}}},
+				Run:         func(ctx rule.RuleContext) rule.RuleListeners { return ConsistentTypeImportsRule.Run(ctx, nil) },
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+		},
+	})
+	if len(diagnostics) != 1 {
+		t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diagnostics), diagnostics)
+	}
+	if len(diagnostics[0].Fixes()) != 0 {
+		t.Fatalf("expected autofix to be withheld in syntax-only JSX mode, got %+v", diagnostics[0].Fixes())
 	}
 }

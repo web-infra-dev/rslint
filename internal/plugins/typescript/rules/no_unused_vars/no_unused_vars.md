@@ -119,15 +119,19 @@ scope, so their top-level bindings can be marked by the comment.
   `tsconfig.json` applies to a file, rslint falls back to TypeScript's default
   `esnext` built-in types and `React` factory while still honoring per-file JSX
   comments and `settings.react`.
-- **Safer autofix when a JSX factory cannot be determined**: With
-  `enableAutofixRemoval.imports`, linting a JSX file without a `tsconfig.json`,
-  without `settings.react` (`runtime: "automatic"`, `pragma`, or `fragment`),
+- **Safer autofix when TypeScript's JSX binding cannot be ruled out**: With
+  `enableAutofixRemoval.imports`, linting a JSX file without a `tsconfig.json`
   and without `@jsxRuntime automatic` / `@jsxImportSource` or `@jsx` /
   `@jsxFrag` comments for the JSX in the file still reports unused value imports
   as usual, but offers their removal as a suggestion rather than applying it
-  with `--fix`. This prevents `--fix` from deleting a custom factory configured
-  only in `tsconfig.json` (for example, `"jsxFactory": "h"`). `import type`
-  declarations are still autofixed normally:
+  with `--fix`. Likewise, when lint-only `settings.react` overrides a bare
+  `jsx: "preserve"` / `"react-native"` or unconfigured file while TypeScript
+  itself is not in automatic JSX mode, `--fix` is withheld (downgraded to a
+  suggestion) for bindings matching TypeScript's compiler factory/namespace
+  (such as `React`), preventing `--fix` from deleting imports that supply
+  `React.JSX` or `declare global { namespace JSX }` (`TS7026`) or a custom
+  factory configured only in `tsconfig.json` (for example, `"jsxFactory": "h"`).
+  Unrelated `import type` declarations are still autofixed normally:
 
   ```tsx
   // tsconfig.json: { "compilerOptions": { "jsx": "react", "jsxFactory": "h" } }

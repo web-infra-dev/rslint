@@ -116,7 +116,7 @@ var PreferExportFromRule = rule.Rule{
 						jsdocRefs = &index
 					}
 					for _, match := range matches {
-						reportReexport(ctx, match, directExports, hasDirectEval, jsdocRefs)
+						reportReexport(ctx, match, directExports, hasDirectEval, jsxNodes, jsdocRefs)
 					}
 				}
 			},
@@ -350,7 +350,7 @@ func nameText(sourceFile *ast.SourceFile, name *ast.Node) string {
 	return utils.TrimmedNodeText(sourceFile, name)
 }
 
-func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, hasDirectEval bool, jsdocRefs *scopeanalysis.JSDocBindingIndex) {
+func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, hasDirectEval bool, jsxNodes []*ast.Node, jsdocRefs *scopeanalysis.JSDocBindingIndex) {
 	if match.node.Kind == ast.KindVariableStatement && hasAttachedJSDoc(ctx, match.node) {
 		return
 	}
@@ -365,6 +365,20 @@ func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.E
 	if hasDirectEval && (match.removeImport || match.node.Kind == ast.KindVariableStatement) {
 		ctx.ReportNode(match.node, message)
 		return
+	}
+	// In syntax-only / unconfigured JSX files (`!compiler.Configured`), an
+	// unseen tsconfig may still require the local binding for classic emit
+	// (`TS2874`) or its `JSX` type namespace (`TS7026`), so keep diagnostics
+	// without removing the local import binding.
+	if match.removeImport && len(jsxNodes) > 0 {
+		compiler := scopeanalysis.CompilerJSXRuntimeFor(ctx)
+		if !compiler.Configured && !compiler.Automatic {
+			hasFragment := slices.ContainsFunc(jsxNodes, func(n *ast.Node) bool { return n.Kind == ast.KindJsxFragment })
+			if compiler.MayRequireBinding(match.imported.Name, match.imported.IsTypeOnlyImport, true, hasFragment) {
+				ctx.ReportNode(match.node, message)
+				return
+			}
+		}
 	}
 	if match.suggest {
 		ctx.ReportNodeWithDeferredSuggestions(match.node, message, func() []rule.RuleSuggestion {

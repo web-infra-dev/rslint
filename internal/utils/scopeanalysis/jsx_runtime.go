@@ -37,9 +37,9 @@ type JSXRuntime struct {
 	// Configured reports whether the owning Program came from a tsconfig.
 	Configured bool
 	// FactoryKnown and FragmentKnown report whether Factory / Fragment were
-	// determined by a loaded tsconfig, an explicit automatic runtime, explicit
-	// `settings.react` factories, or a parsed `@jsx` / `@jsxFrag` pragma rather
-	// than an unconfigured fallback.
+	// determined by a loaded tsconfig, an explicit compiler/file automatic
+	// runtime, or a parsed `@jsx` / `@jsxFrag` pragma rather than a lint-only
+	// setting or unconfigured fallback.
 	FactoryKnown       bool
 	FragmentKnown      bool
 	PreserveConstEnums bool
@@ -140,8 +140,11 @@ func resolveJSXRuntime(
 
 	// Resolve runtime before using factory declarations to infer classic JSX.
 	// A stale classic factory never overrides an explicit automatic runtime.
-	// Precedence: file pragmas -> explicit settings.react -> compiler options.
+	// Precedence: file pragmas -> explicit settings.react -> compiler options
+	// (or file pragmas -> explicit compiler options -> settings.react when
+	// preferCompiler is true).
 	runtime := jsxPragmaArg(file, "jsxruntime")
+	compilerOrFileAutomatic := runtime == "automatic"
 	if runtime != "classic" && runtime != "automatic" {
 		compilerAutomatic := opts.Jsx == core.JsxEmitReactJSX ||
 			opts.Jsx == core.JsxEmitReactJSXDev ||
@@ -149,10 +152,12 @@ func resolveJSXRuntime(
 		switch {
 		case jsxPragma(file, "jsximportsource") != nil:
 			runtime = "automatic"
+			compilerOrFileAutomatic = true
 		case setting("runtime") == "classic" || setting("runtime") == "automatic":
 			runtime = setting("runtime")
 		case compilerAutomatic:
 			runtime = "automatic"
+			compilerOrFileAutomatic = true
 		case opts.Jsx == core.JsxEmitReact:
 			runtime = "classic"
 		case factoryPragma != "" || fragmentPragma != "" ||
@@ -165,11 +170,12 @@ func resolveJSXRuntime(
 	}
 	if runtime != "classic" {
 		automatic := runtime == "automatic"
+		known := configured || compilerOrFileAutomatic
 		return JSXRuntime{
 			Automatic:          automatic,
 			Configured:         configured,
-			FactoryKnown:       automatic || configured,
-			FragmentKnown:      automatic || configured,
+			FactoryKnown:       known,
+			FragmentKnown:      known,
 			PreserveConstEnums: preserveConstEnums,
 		}
 	}
@@ -197,13 +203,12 @@ func resolveJSXRuntime(
 	factory := firstNonEmpty(factoryPragmaRoot, factorySettingRoot, compilerFactory)
 
 	var fragment string
-	var fragmentExplicit bool
+	var fragmentPragmaExplicit bool
 	if fragPragma := jsxPragma(file, "jsxfrag"); fragPragma != nil {
 		fragment = JSXFactoryRoot(ast.GetPragmaArgument(fragPragma, "factory"))
-		fragmentExplicit = fragment != ""
+		fragmentPragmaExplicit = fragment != ""
 	} else if fragmentSettingRoot != "" {
 		fragment = fragmentSettingRoot
-		fragmentExplicit = true
 	} else {
 		fragment = JSXFactoryRoot(opts.JsxFragmentFactory)
 	}
@@ -216,8 +221,8 @@ func resolveJSXRuntime(
 		Factory:            factory,
 		Fragment:           fragment,
 		Configured:         configured,
-		FactoryKnown:       configured || factoryPragmaRoot != "" || factorySettingRoot != "",
-		FragmentKnown:      configured || fragmentExplicit,
+		FactoryKnown:       configured || factoryPragmaRoot != "",
+		FragmentKnown:      configured || fragmentPragmaExplicit,
 		PreserveConstEnums: preserveConstEnums,
 	}
 }
@@ -339,6 +344,36 @@ func (r JSXRuntime) RequiresUnknownName(file *ast.SourceFile) bool {
 	// Every classic JSX element and fragment calls the factory; only
 	// fragments also need the fragment factory.
 	return !r.FactoryKnown || containsJSXFragment(file.AsNode())
+}
+
+// MayRequireBinding reports whether an import binding named `name` may still be
+// required by TypeScript for JSX checking or emit when the file contains JSX.
+// Callers invoke this on `CompilerJSXRuntimeFor(ctx)` to withhold destructive
+// autofixes whenever lint-only `settings.react` relaxes diagnostics in bare
+// `preserve`, `react-native`, or unconfigured files.
+func (r JSXRuntime) MayRequireBinding(name string, isTypeOnly bool, hasJSX bool, hasFragment bool) bool {
+	if r.Automatic || !hasJSX {
+		return false
+	}
+	if name == r.Factory || (hasFragment && r.Fragment != "" && name == r.Fragment) {
+		return true
+	}
+	if isTypeOnly {
+		return false
+	}
+	if !r.FactoryKnown {
+		return true
+	}
+	return hasFragment && !r.FragmentKnown
+}
+
+// ContainsJSXFragment reports whether `file` contains at least one shorthand
+// JSX fragment (`<>...</>`).
+func ContainsJSXFragment(file *ast.SourceFile) bool {
+	if file == nil || file.AsNode().SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
+		return false
+	}
+	return containsJSXFragment(file.AsNode())
 }
 
 // JSXTypeNamespaceFor returns the compiler's classic JSX namespace root name

@@ -737,3 +737,49 @@ func TestPreferExportFromJSDocNoUnusedLocals(t *testing.T) {
 		})
 	}
 }
+
+func TestPreferExportFromSyntaxOnlyReactSettings(t *testing.T) {
+	// Without a tsconfig / TypeChecker (`parserOptions.project: false`),
+	// `settings.react.runtime: "automatic"` still reports the re-export but
+	// withholds the autofix that would remove local `React`, preventing TS7026
+	// (under `jsx: "preserve"` with `React.JSX`) or TS2874 (under `jsx: "react"`).
+	rootDir := "/virtual-prefer-export-from-syntax-only"
+	fileName := tspath.ResolvePath(rootDir, "app.tsx")
+	code := "import * as React from './factory.js';\nexport { React };\nexport const view = <box />;\n"
+	fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
+	prog, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:   []string{fileName},
+		Host:            utils.CreateCompilerHost(rootDir, fs),
+		CompilerOptions: program.SourceOnlyCompilerOptions(),
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+
+	lintRule := &prefer_export_from.PreferExportFromRule
+	options := rule_tester.ResolveTestCaseOptions(t, lintRule, map[string]any{"checkUsedVariables": false})
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: prog,
+		File:    fileName,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:        lintRule.Name,
+				Severity:    rule.SeverityError,
+				Environment: &rule.RuleEnvironment{Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}}},
+				Run:         func(ctx rule.RuleContext) rule.RuleListeners { return lintRule.Run(ctx, options) },
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+		},
+	})
+	if len(diagnostics) != 1 {
+		t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diagnostics), diagnostics)
+	}
+	if len(diagnostics[0].Fixes()) != 0 {
+		t.Fatalf("expected autofix to be withheld in syntax-only JSX mode, got %+v", diagnostics[0].Fixes())
+	}
+}

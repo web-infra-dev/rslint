@@ -268,7 +268,7 @@ func TestClassicJSXRuntimeWithReactSettings(t *testing.T) {
 			Factory:       "preact",
 			Fragment:      "React",
 			Configured:    false,
-			FactoryKnown:  true,
+			FactoryKnown:  false,
 			FragmentKnown: false,
 		}
 		if got != want {
@@ -276,7 +276,7 @@ func TestClassicJSXRuntimeWithReactSettings(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit automatic settings mark Automatic and FactoryKnown/FragmentKnown", func(t *testing.T) {
+	t.Run("explicit automatic settings mark Automatic without setting compiler FactoryKnown", func(t *testing.T) {
 		sf := parseTSXForJSXRuntime("export const el = <div />;")
 		ctx := rule.RuleContext{
 			SourceFile: sf,
@@ -289,9 +289,7 @@ func TestClassicJSXRuntimeWithReactSettings(t *testing.T) {
 		}
 		got := ClassicJSXRuntimeWithReactSettings(ctx)
 		want := JSXRuntime{
-			Automatic:     true,
-			FactoryKnown:  true,
-			FragmentKnown: true,
+			Automatic: true,
 		}
 		if got != want {
 			t.Fatalf("ClassicJSXRuntimeWithReactSettings() = %+v, want %+v", got, want)
@@ -331,7 +329,7 @@ func TestClassicJSXRuntimeWithReactSettings(t *testing.T) {
 
 		bare := parseTSXForJSXRuntime("/** @jsxImportSource */\nexport const el = <div />;")
 		gotEmpty := ClassicJSXRuntimeWithReactSettings(rule.RuleContext{SourceFile: bare, Settings: settings})
-		wantEmpty := JSXRuntime{Factory: "h", Fragment: "React", FactoryKnown: true}
+		wantEmpty := JSXRuntime{Factory: "h", Fragment: "React"}
 		if gotEmpty != wantEmpty {
 			t.Fatalf("ClassicJSXRuntimeWithReactSettings(bare @jsxImportSource) = %+v, want %+v", gotEmpty, wantEmpty)
 		}
@@ -385,10 +383,8 @@ func TestJSXRuntimeForWithReactSettings(t *testing.T) {
 		}.WithFileCache(rule.NewFileCache())
 		got := JSXRuntimeFor(ctx)
 		want := JSXRuntime{
-			Factory:       "preact",
-			Fragment:      "Frag",
-			FactoryKnown:  true,
-			FragmentKnown: true,
+			Factory:  "preact",
+			Fragment: "Frag",
 		}
 		if got != want {
 			t.Fatalf("JSXRuntimeFor() = %+v, want %+v", got, want)
@@ -410,7 +406,7 @@ func TestJSXRuntimeForWithReactSettings(t *testing.T) {
 			},
 		}.WithFileCache(rule.NewFileCache())
 		got := JSXRuntimeFor(ctx)
-		want := JSXRuntime{Automatic: true, FactoryKnown: true, FragmentKnown: true}
+		want := JSXRuntime{Automatic: true}
 		if got != want {
 			t.Fatalf("JSXRuntimeFor() = %+v, want %+v", got, want)
 		}
@@ -431,10 +427,9 @@ func TestJSXRuntimeForWithReactSettings(t *testing.T) {
 		}
 		got := JSXRuntimeFor(ctx)
 		want := JSXRuntime{
-			Factory:       "custom",
-			Fragment:      "Frag",
-			FactoryKnown:  true,
-			FragmentKnown: true,
+			Factory:      "custom",
+			Fragment:     "Frag",
+			FactoryKnown: true,
 		}
 		if got != want {
 			t.Fatalf("JSXRuntimeFor() = %+v, want %+v", got, want)
@@ -492,6 +487,36 @@ func TestJSXRuntimeForWithReactSettings(t *testing.T) {
 		}
 		if gotPreserve != wantPreserve {
 			t.Fatalf("resolveJSXRuntime(preferCompiler, jsx=preserve) = %+v, want %+v", gotPreserve, wantPreserve)
+		}
+	})
+
+	t.Run("MayRequireBinding guards compiler JSX bindings across configured and unconfigured modes", func(t *testing.T) {
+		auto := JSXRuntime{Automatic: true, Configured: true, FactoryKnown: true, FragmentKnown: true}
+		if auto.MayRequireBinding("React", false, true, true) {
+			t.Fatal("automatic compiler runtime must not require bindings")
+		}
+		preserve := JSXRuntime{Factory: "React", Configured: true, FactoryKnown: true, FragmentKnown: true}
+		if !preserve.MayRequireBinding("React", false, true, false) {
+			t.Fatal("configured preserve must protect compiler factory binding")
+		}
+		if !preserve.MayRequireBinding("React", true, true, false) {
+			t.Fatal("configured preserve must protect type-only compiler namespace binding")
+		}
+		if preserve.MayRequireBinding("Unused", false, true, true) {
+			t.Fatal("configured preserve must not protect unrelated binding")
+		}
+		if preserve.MayRequireBinding("React", false, false, false) {
+			t.Fatal("file without JSX must not protect bindings")
+		}
+		unconfigured := JSXRuntime{Factory: "React"}
+		if !unconfigured.MayRequireBinding("AnyValue", false, true, false) {
+			t.Fatal("unconfigured file must protect unknown value bindings")
+		}
+		if unconfigured.MayRequireBinding("Props", true, true, false) {
+			t.Fatal("unconfigured file must allow unrelated type-only bindings")
+		}
+		if !unconfigured.MayRequireBinding("React", true, true, false) {
+			t.Fatal("unconfigured file must protect type-only default namespace binding")
 		}
 	})
 }

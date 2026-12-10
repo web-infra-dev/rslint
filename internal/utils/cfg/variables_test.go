@@ -561,4 +561,48 @@ func TestDeadWritesJSXOpeningFragmentAndMixedReads(t *testing.T) {
 			t.Fatalf("DeadWrites = %v, want empty (catch must be reachable after JSX)", dead)
 		}
 	})
+
+	t.Run("JSX in one branch does not mask sibling branch throw inside try", func(t *testing.T) {
+		const source = `export function render(fail) {
+  var saved = 1;
+  try {
+    if (this) {
+      var saved = 2;
+      return <div />;
+    }
+    return fail();
+  } catch {
+    return saved;
+  }
+}`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/try-branch-jsx.tsx", PathKey: "/try-branch-jsx.tsx"}, source, core.ScriptKindTSX)
+		binder.BindSourceFile(sf)
+
+		var fnRoot *ast.Node
+		reads := make(map[*ast.Node]int)
+		var writes []VariableWrite
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindIdentifier:
+				if n.Text() == "saved" {
+					if n.Parent.Kind == ast.KindVariableDeclaration {
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					} else {
+						reads[n] = 0
+					}
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		if fnRoot == nil || len(writes) != 2 || len(reads) != 1 {
+			t.Fatalf("unexpected nodes: fn=%v writes=%d reads=%d", fnRoot != nil, len(writes), len(reads))
+		}
+		if dead := DeadWrites(fnRoot, reads, writes, 1); len(dead) != 0 {
+			t.Fatalf("DeadWrites = %v, want empty (both saved = 1 and saved = 2 can reach catch)", dead)
+		}
+	})
 }

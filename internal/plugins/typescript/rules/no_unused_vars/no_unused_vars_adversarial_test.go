@@ -1936,24 +1936,38 @@ func lintSyntaxOnlyTSXWithSettings(t *testing.T, code string, settings map[strin
 }
 
 func TestNoUnusedVarsSyntaxOnlyReactSettings(t *testing.T) {
-	// Without a tsconfig (`Configured == false`), an unseen tsconfig may still
-	// compile the JSX file with `jsx: "react-jsx"` and `moduleDetection:
-	// "legacy"`. Both `settings.react.runtime: "automatic"` and a lint-only
-	// `settings.react.pragma` must therefore withhold `--fix` on the final
-	// external-module marker while still offering a suggestion.
+	// Without a tsconfig (`Configured == false`), TypeScript's real JSX mode,
+	// factory, namespace, and module detection are unknown. Lint-only
+	// `settings.react` drives diagnostics while withholding `--fix` (offering a
+	// suggestion) on any binding that an unseen tsconfig may still require.
 	for _, tc := range []struct {
 		name     string
 		code     string
 		settings map[string]any
 	}{
 		{
-			name:     "settings.react.runtime automatic",
+			name:     "settings.react.runtime automatic with sole import",
 			code:     "import React from 'react';\nconsole.log(<div />);\n",
+			settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+		},
+		{
+			name:     "settings.react.runtime automatic with export still withholds React autofix",
+			code:     "import * as React from './factory.js';\nexport const view = <box />;\n",
+			settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+		},
+		{
+			name:     "settings.react.runtime automatic withholds type-only React namespace autofix",
+			code:     "import type * as React from './factory.js';\nexport const view = <box />;\n",
 			settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 		},
 		{
 			name:     "settings.react.pragma h with sole unused import",
 			code:     "import { unused } from './dep.js';\nconsole.log(<box />);\n",
+			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+		},
+		{
+			name:     "settings.react.pragma h with export still withholds unknown value import",
+			code:     "import { unused } from './dep.js';\nexport const view = <box />;\n",
 			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
 		},
 	} {
@@ -1963,7 +1977,7 @@ func TestNoUnusedVarsSyntaxOnlyReactSettings(t *testing.T) {
 				t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diags), diags)
 			}
 			if len(diags[0].Fixes()) != 0 {
-				t.Fatalf("expected autofix to be withheld on unconfigured sole module marker, got %+v", diags[0].Fixes())
+				t.Fatalf("expected autofix to be withheld in syntax-only mode, got %+v", diags[0].Fixes())
 			}
 			if diags[0].Suggestions == nil || len(*diags[0].Suggestions) != 1 {
 				t.Fatalf("expected 1 suggestion, got %+v", diags[0].Suggestions)
@@ -1971,20 +1985,21 @@ func TestNoUnusedVarsSyntaxOnlyReactSettings(t *testing.T) {
 		})
 	}
 
-	// When another external-module indicator remains (such as `export`) or the
-	// file forces `@jsxRuntime classic`, `--fix` still removes the unused import.
+	// Unrelated `import type` bindings when an `export` keeps the file a module,
+	// or files whose own `@jsxRuntime classic` + `@jsx` pragmas fully determine
+	// the compiler JSX behavior, still autofix cleanly.
 	for _, tc := range []struct {
 		name     string
 		code     string
 		settings map[string]any
 	}{
 		{
-			name:     "export keeps file a module under settings.react.pragma",
-			code:     "import { unused } from './dep.js';\nexport const view = <box />;\n",
+			name:     "unrelated import type autofixes when export keeps module status",
+			code:     "import type { Props } from './dep.js';\nexport const view = <box />;\n",
 			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
 		},
 		{
-			name:     "@jsxRuntime classic overrides unseen react-jsx tsconfig",
+			name:     "@jsxRuntime classic and @jsx override unseen react-jsx tsconfig",
 			code:     "/** @jsxRuntime classic */\n/** @jsx h */\nimport { unused } from './dep.js';\nconsole.log(<box />);\n",
 			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
 		},

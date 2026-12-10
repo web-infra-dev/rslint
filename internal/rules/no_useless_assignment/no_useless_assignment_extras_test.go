@@ -984,6 +984,24 @@ function render(h: any, fallbackTag: any) {
 }`,
 			Tsx: true,
 		},
+		// A JSX throwable fork in one branch inside `try` must not suppress the
+		// exception edge from a sibling branch (keeping `var saved = 1` live).
+		{
+			Code: `/** @jsx h */
+export function render(this: unknown, h: any, fail: () => never) {
+  var saved = 1;
+  try {
+    if (this) {
+      var saved = 2;
+      return <div />;
+    }
+    return fail();
+  } catch {
+    return saved;
+  }
+}`,
+			Tsx: true,
+		},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
