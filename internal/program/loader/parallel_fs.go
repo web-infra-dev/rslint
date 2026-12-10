@@ -23,13 +23,20 @@ import (
 // responsibility of the wrapped VFS.
 type parallelProgramFS struct {
 	vfs.FS
-	generation     atomic.Pointer[parallelFSGeneration]
-	statGeneration atomic.Pointer[cachedvfs.FS]
+	generation atomic.Pointer[parallelFSGeneration]
 }
 
 type parallelFSGeneration struct {
 	cached        *cachedvfs.FS
 	realpathCache sync.Map // exact tspath.RootedPath -> tspath.RootedPath or *realpathFlight
+	statCache     sync.Map // exact tspath.RootedPath -> statCacheEntry or statToken
+	statSeq       atomic.Uint64
+}
+
+type statToken uint64
+
+type statCacheEntry struct {
+	info vfs.FileInfo
 }
 
 type realpathFlight struct {
@@ -43,7 +50,6 @@ var _ vfs.FS = (*parallelProgramFS)(nil)
 func newParallelProgramFS(fs vfs.FS) *parallelProgramFS {
 	result := &parallelProgramFS{FS: fs}
 	result.generation.Store(newParallelFSGeneration(fs))
-	result.statGeneration.Store(cachedvfs.From(fs))
 	return result
 }
 
@@ -65,38 +71,22 @@ func (f *parallelProgramFS) currentGeneration() *parallelFSGeneration {
 	}
 }
 
-func (f *parallelProgramFS) currentStatGeneration() *cachedvfs.FS {
-	for {
-		if stat := f.statGeneration.Load(); stat != nil {
-			return stat
-		}
-		stat := cachedvfs.From(f.FS)
-		if f.statGeneration.CompareAndSwap(nil, stat) {
-			return stat
-		}
-	}
+func (f *parallelProgramFS) invalidate() {
+	f.generation.Store(newParallelFSGeneration(f.FS))
 }
 
-func (f *parallelProgramFS) invalidateScope(full bool) {
-	f.statGeneration.Store(cachedvfs.From(f.FS))
-	if full {
-		f.generation.Store(newParallelFSGeneration(f.FS))
-	}
+func (f *parallelProgramFS) invalidateStat(path tspath.RootedPath) {
+	generation := f.currentGeneration()
+	generation.statCache.Store(path, statToken(generation.statSeq.Add(1)))
 }
 
-func (f *parallelProgramFS) mutate(
-	full bool,
-	metaOp func(*programMetadataFS) error,
-	directOp func() error,
-) error {
+func (f *parallelProgramFS) mutateAll(op func(vfs.FS) error) error {
 	if meta, ok := f.FS.(*programMetadataFS); ok {
-		return meta.mutateFrom(f, full, func() error {
-			return metaOp(meta)
-		})
+		return meta.mutateAllFrom(f, op)
 	}
-	f.invalidateScope(full)
-	defer f.invalidateScope(full)
-	return directOp()
+	f.invalidate()
+	defer f.invalidate()
+	return op(f.FS)
 }
 
 func (f *parallelProgramFS) SourceSnapshotFS() vfs.FS {
@@ -123,39 +113,61 @@ func (f *parallelProgramFS) GetAccessibleEntries(path tspath.RootedDirectoryPath
 }
 
 func (f *parallelProgramFS) Stat(path tspath.RootedPath) vfs.FileInfo {
-	return f.currentStatGeneration().Stat(path)
+	generation := f.currentGeneration()
+	var token statToken
+	if actual, ok := generation.statCache.Load(path); ok {
+		if cached, ok := actual.(statCacheEntry); ok {
+			return cached.info
+		}
+		token = mustStatToken(actual)
+	} else {
+		token = statToken(generation.statSeq.Add(1))
+		actual, loaded := generation.statCache.LoadOrStore(path, token)
+		if loaded {
+			if cached, ok := actual.(statCacheEntry); ok {
+				return cached.info
+			}
+			token = mustStatToken(actual)
+		}
+	}
+	info := f.FS.Stat(path)
+	generation.statCache.CompareAndSwap(path, token, statCacheEntry{info: info})
+	return info
+}
+
+func mustStatToken(value any) statToken {
+	token, ok := value.(statToken)
+	if !ok {
+		panic("parallel Program stat cache contains an unexpected value")
+	}
+	return token
 }
 
 func (f *parallelProgramFS) WriteFile(path tspath.RootedFilePath, data string) error {
-	return f.mutate(
-		true,
-		func(meta *programMetadataFS) error { return meta.FS.WriteFile(path, data) },
-		func() error { return f.FS.WriteFile(path, data) },
-	)
+	return f.mutateAll(func(fs vfs.FS) error {
+		return fs.WriteFile(path, data)
+	})
 }
 
 func (f *parallelProgramFS) AppendFile(path tspath.RootedFilePath, data string) error {
-	return f.mutate(
-		true,
-		func(meta *programMetadataFS) error { return meta.FS.AppendFile(path, data) },
-		func() error { return f.FS.AppendFile(path, data) },
-	)
+	return f.mutateAll(func(fs vfs.FS) error {
+		return fs.AppendFile(path, data)
+	})
 }
 
 func (f *parallelProgramFS) Remove(path tspath.RootedPath) error {
-	return f.mutate(
-		true,
-		func(meta *programMetadataFS) error { return meta.FS.Remove(path) },
-		func() error { return f.FS.Remove(path) },
-	)
+	return f.mutateAll(func(fs vfs.FS) error {
+		return fs.Remove(path)
+	})
 }
 
 func (f *parallelProgramFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
-	return f.mutate(
-		false,
-		func(meta *programMetadataFS) error { return meta.FS.Chtimes(path, aTime, mTime) },
-		func() error { return f.FS.Chtimes(path, aTime, mTime) },
-	)
+	if meta, ok := f.FS.(*programMetadataFS); ok {
+		return meta.chtimesFrom(f, path, aTime, mTime)
+	}
+	f.invalidateStat(path)
+	defer f.invalidateStat(path)
+	return f.FS.Chtimes(path, aTime, mTime)
 }
 
 func (f *parallelProgramFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
