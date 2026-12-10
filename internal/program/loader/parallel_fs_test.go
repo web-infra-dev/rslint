@@ -578,9 +578,11 @@ func TestParallelProgramFSCachesMetadataAndInvalidatesOnAllMutations(t *testing.
 	if err := cached.Chtimes("/dir/a.ts", now, now); err != nil {
 		t.Fatalf("Chtimes: %v", err)
 	}
-	_, _, _, _, gotReal = probeAll()
-	if gotReal != "/real/v3" {
-		t.Fatalf("after Chtimes: real=%q, want /real/v3", gotReal)
+	// Chtimes rotates only Stat metadata, preserving existence, directory
+	// entries, and resolved paths from the current generation.
+	_, _, gotEntries, _, gotReal = probeAll()
+	if len(gotEntries) != 2 || gotReal != "/real/v2" {
+		t.Fatalf("after Chtimes: entries=%v real=%q, want [a.ts b.ts] and /real/v2", gotEntries, gotReal)
 	}
 
 	if err := cached.Remove("/dir/a.ts"); err != nil {
@@ -593,9 +595,9 @@ func TestParallelProgramFSCachesMetadataAndInvalidatesOnAllMutations(t *testing.
 
 	mu.Lock()
 	defer mu.Unlock()
-	if fileCalls != 5 || dirCalls != 5 || entriesCalls != 5 || statCalls != 5 || realpathCalls != 5 {
-		t.Fatalf("mutation invalidation counts mismatch: file=%d dir=%d entries=%d stat=%d real=%d (want 5 each)",
-			fileCalls, dirCalls, entriesCalls, statCalls, realpathCalls)
+	if fileCalls != 4 || dirCalls != 4 || entriesCalls != 4 || realpathCalls != 4 || statCalls != 5 {
+		t.Fatalf("mutation invalidation counts mismatch: file=%d dir=%d entries=%d real=%d (want 4 each), stat=%d (want 5)",
+			fileCalls, dirCalls, entriesCalls, realpathCalls, statCalls)
 	}
 }
 
