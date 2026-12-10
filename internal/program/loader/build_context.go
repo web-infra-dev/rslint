@@ -436,35 +436,47 @@ func (f *programMetadataFS) currentExtendedConfigGeneration() *programExtendedCo
 }
 
 func (f *programMetadataFS) invalidate() {
-	f.invalidateScope(nil, true)
+	f.invalidateAll(nil)
 }
 
-func (f *programMetadataFS) invalidateScope(caller *parallelProgramFS, full bool) {
+func (f *programMetadataFS) forEachParallelFS(caller *parallelProgramFS, visit func(*parallelProgramFS)) {
+	active := f.parallelFS.Load()
+	if caller != nil {
+		visit(caller)
+	}
+	if active != nil && active != caller {
+		visit(active)
+	}
+}
+
+func (f *programMetadataFS) invalidateAll(caller *parallelProgramFS) {
 	// Publish the raw-read and compiler existence generations before the
 	// parsed extended-config generation. A concurrent config parse that
 	// captures the old parsed-config generation can observe either raw
 	// generation, but its result is discarded when the parsed generation is
 	// replaced below. Publishing in the opposite order could let an old raw
 	// read or stale FileExists observation populate the new parsed generation.
-	if full {
-		f.generation.Store(&programMetadataGeneration{})
-	}
-	active := f.parallelFS.Load()
-	if caller != nil {
-		caller.invalidateScope(full)
-	}
-	if active != nil && active != caller {
-		active.invalidateScope(full)
-	}
-	if full {
-		f.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
-	}
+	f.generation.Store(&programMetadataGeneration{})
+	f.forEachParallelFS(caller, (*parallelProgramFS).invalidate)
+	f.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
 }
 
-func (f *programMetadataFS) mutateFrom(caller *parallelProgramFS, full bool, op func() error) error {
-	f.invalidateScope(caller, full)
-	defer f.invalidateScope(caller, full)
-	return op()
+func (f *programMetadataFS) invalidateStat(caller *parallelProgramFS, path tspath.RootedPath) {
+	f.forEachParallelFS(caller, func(parallel *parallelProgramFS) {
+		parallel.invalidateStat(path)
+	})
+}
+
+func (f *programMetadataFS) mutateAllFrom(caller *parallelProgramFS, op func(vfs.FS) error) error {
+	f.invalidateAll(caller)
+	defer f.invalidateAll(caller)
+	return op(f.FS)
+}
+
+func (f *programMetadataFS) chtimesFrom(caller *parallelProgramFS, path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
+	f.invalidateStat(caller, path)
+	defer f.invalidateStat(caller, path)
+	return f.FS.Chtimes(path, aTime, mTime)
 }
 
 // Writes are not used by the current CLI/API Program pipeline, but delegating
@@ -473,28 +485,27 @@ func (f *programMetadataFS) mutateFrom(caller *parallelProgramFS, full bool, op 
 // old read may complete, while every read begun after the write returns does
 // so against a fresh generation.
 func (f *programMetadataFS) WriteFile(path tspath.RootedFilePath, data string) error {
-	return f.mutateFrom(nil, true, func() error {
-		return f.FS.WriteFile(path, data)
+	return f.mutateAllFrom(nil, func(fs vfs.FS) error {
+		return fs.WriteFile(path, data)
 	})
 }
 
 func (f *programMetadataFS) AppendFile(path tspath.RootedFilePath, data string) error {
-	return f.mutateFrom(nil, true, func() error {
-		return f.FS.AppendFile(path, data)
+	return f.mutateAllFrom(nil, func(fs vfs.FS) error {
+		return fs.AppendFile(path, data)
 	})
 }
 
 func (f *programMetadataFS) Remove(path tspath.RootedPath) error {
-	return f.mutateFrom(nil, true, func() error {
-		return f.FS.Remove(path)
+	return f.mutateAllFrom(nil, func(fs vfs.FS) error {
+		return fs.Remove(path)
 	})
 }
 
 // Chtimes updates access and modification timestamps without changing file
 // contents or existence, so metadata content snapshots, parsed extended
-// configs, and resolved paths remain valid; only cached Stat metadata rotates.
+// configs, and other paths' cached metadata remain valid; only path's cached
+// Stat entry is invalidated.
 func (f *programMetadataFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
-	return f.mutateFrom(nil, false, func() error {
-		return f.FS.Chtimes(path, aTime, mTime)
-	})
+	return f.chtimesFrom(nil, path, aTime, mTime)
 }

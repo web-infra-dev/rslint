@@ -753,6 +753,60 @@ func TestParallelProgramFSLateLookupsDoNotOverwritePostMutationGeneration(t *tes
 			}
 		})
 	})
+
+	t.Run("late pre-Chtimes Stat does not overwrite post-Chtimes Stat token", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			var (
+				mu        sync.Mutex
+				present   bool
+				statFirst atomic.Bool
+				observed  = make(chan struct{})
+				resume    = make(chan struct{})
+			)
+			rootStat := osvfs.FS().Stat(tspath.RootedPathFromAbsolute("/"))
+			base := &parallelProgramTestFS{
+				stat: func(tspath.RootedPath) vfs.FileInfo {
+					mu.Lock()
+					v := present
+					mu.Unlock()
+					if statFirst.CompareAndSwap(false, true) {
+						close(observed)
+						<-resume
+					}
+					if v {
+						return rootStat
+					}
+					return nil
+				},
+				chtimes: func(tspath.RootedPath, time.Time, time.Time) error {
+					mu.Lock()
+					present = true
+					mu.Unlock()
+					return nil
+				},
+			}
+			programFS := newParallelProgramFS(base)
+			old := make(chan vfs.FileInfo, 1)
+			go func() { old <- programFS.Stat("/dir/marker") }()
+			<-observed
+
+			now := time.Now()
+			if err := programFS.Chtimes("/dir/marker", now, now); err != nil {
+				close(resume)
+				t.Fatal(err)
+			}
+			afterTouch := programFS.Stat("/dir/marker")
+			close(resume)
+			if <-old != nil || afterTouch == nil {
+				t.Fatalf("invalid setup: afterTouch=%v", afterTouch)
+			}
+			if got := programFS.Stat("/dir/marker"); got == nil {
+				t.Fatal("late pre-Chtimes Stat overwrote post-Chtimes Stat entry")
+			}
+		})
+	})
 }
 
 func BenchmarkParallelProgramFSCachedQueries(b *testing.B) {

@@ -1145,6 +1145,89 @@ func verifyChtimesPreservesPublishedRealpath(t *testing.T, disk vfs.FS, expectLi
 	}
 }
 
+func TestChtimesKeepsUntouchedDependencyMetadataConsistent(t *testing.T) {
+	previous := runtime.GOMAXPROCS(max(2, runtime.GOMAXPROCS(0)))
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previous)
+	})
+
+	backings := []struct {
+		name  string
+		newFS func() vfs.FS
+	}{
+		{name: "uncached", newFS: func() vfs.FS { return bundled.WrapFS(osvfs.FS()) }},
+		{name: "default-cached-disk", newFS: utils.NewCachedDiskFS},
+	}
+	for _, backing := range backings {
+		for _, view := range []string{"active-session", "retained-program"} {
+			t.Run(backing.name+"/"+view, func(t *testing.T) {
+				root := tspath.NormalizePath(t.TempDir())
+				writeProgramBuildFixture(t, root, map[string]string{
+					"a.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+					"b.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+					"a.ts":   `export { dep } from "./dep";`,
+					"b.ts":   "export const b = 0;",
+					"dep.ts": "export const dep = 1;",
+					"marker": "",
+				})
+				disk := backing.newFS()
+				session := NewSession(disk)
+				set, err := session.BuildProjects(ProjectBuildRequest{
+					Configs: map[string]rslintconfig.RslintConfig{root: projectConfig("a.json", "b.json")},
+					Scope:   AllDeclared,
+				})
+				if err != nil || set.Len() != 2 {
+					t.Fatalf("BuildProjects returned %d Programs, err %v", set.Len(), err)
+				}
+				dep := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "dep.ts"))
+				marker := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "marker"))
+				var published *lintprogram.Program
+				for _, prog := range set.Programs() {
+					if prog.GetSourceFile(dep.AsString()) != nil {
+						published = prog
+						break
+					}
+				}
+				if published == nil {
+					t.Fatal("expected a Program containing dep.ts")
+				}
+				programFS := published.FS()
+				if !programFS.FileExists(dep) || programFS.Stat(dep.AsPath()) == nil {
+					t.Fatal("expected the Program to load and see dep.ts")
+				}
+
+				remover, toucher := NewSession(disk).FS(), session.FS()
+				if view == "retained-program" {
+					session.InvalidateSourceSnapshots()
+					remover, toucher = session.FS(), programFS
+				}
+				if err := remover.Remove(dep.AsPath()); err != nil {
+					t.Fatal(err)
+				}
+				if osvfs.FS().FileExists(dep) {
+					t.Fatal("dep.ts still exists on disk")
+				}
+				beforeExists := programFS.FileExists(dep)
+				beforeStat := programFS.Stat(dep.AsPath()) != nil
+				if beforeExists != beforeStat {
+					t.Fatalf("before Chtimes: FileExists=%t, Stat found file=%t", beforeExists, beforeStat)
+				}
+
+				now := time.Now()
+				if err := toucher.Chtimes(marker, now, now); err != nil {
+					t.Fatal(err)
+				}
+				afterExists := programFS.FileExists(dep)
+				afterStat := programFS.Stat(dep.AsPath()) != nil
+				if afterExists != afterStat {
+					t.Fatalf("touching marker split metadata for dep.ts: FileExists=%t, Stat found file=%t (before %t, %t)",
+						afterExists, afterStat, beforeExists, beforeStat)
+				}
+			})
+		}
+	}
+}
+
 func TestSessionRejectsNilFilesystemBeforeLoading(t *testing.T) {
 	var typedNil *programMetadataFS
 	tests := []struct {
