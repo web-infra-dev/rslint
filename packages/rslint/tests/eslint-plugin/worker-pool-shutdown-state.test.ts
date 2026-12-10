@@ -14,6 +14,7 @@ import {
 import {
   HOST_MAX_CONTEXTS,
   SLOT_MAX_CONTEXTS,
+  WORKER_MAX_CONTEXTS,
 } from '../../src/eslint-plugin/worker-context.js';
 import { cleanupTempDir } from '../cleanup-temp-dir.js';
 
@@ -1190,7 +1191,7 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
     await pool.shutdown();
   });
 
-  test('end-to-end real worker_threads: context interning, frozen options/settings, multi-config, DataCloneError parity, and crash respawn', async () => {
+  test('end-to-end real worker_threads: context interning, writable file-local options/settings, multi-config, DataCloneError parity, and crash respawn', async () => {
     const tmpDir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'rslint-worker-intern-'),
     );
@@ -1219,15 +1220,19 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
         if (opt.crash) {
           process.exit(2);
         }
-        const frozenCheck =
-          Object.isFrozen(ctx.options) &&
-          Object.isFrozen(opt) &&
-          Object.isFrozen(opt.list) &&
-          Object.isFrozen(ctx.settings) &&
-          Object.isFrozen(ctx.languageOptions);
-        // Attempt sloppy/Reflect mutations — must never leak to subsequent files!
-        Reflect.set(opt, 'tag', 'MUTATED');
-        Reflect.set(ctx.settings, 'env', 'MUTATED');
+        const writableCheck =
+          !Object.isFrozen(ctx.options) &&
+          !Object.isFrozen(opt) &&
+          !Object.isFrozen(opt.list) &&
+          !Object.isFrozen(ctx.settings) &&
+          !Object.isFrozen(ctx.languageOptions);
+        const initialTag = opt.tag;
+        const initialList = opt.list.join(',');
+        const initialEnv = ctx.settings.env ?? 'none';
+        // Mutate file-local options and settings in place — must succeed and never leak to subsequent files!
+        opt.tag = 'MUTATED';
+        opt.list.push('MUTATED');
+        ctx.settings.env = 'MUTATED';
         return {
           Program(node) {
             const gs = ctx.sourceCode.getScope(node);
@@ -1235,11 +1240,11 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
             ctx.report({
               node,
               message: [
-                opt.tag,
-                opt.list.join(','),
-                ctx.settings.env ?? 'none',
+                initialTag,
+                initialList,
+                initialEnv,
                 hasCustomGlobal ? 'glob:yes' : 'glob:no',
-                frozenCheck ? 'frozen:yes' : 'frozen:no',
+                writableCheck ? 'writable:yes' : 'writable:no',
               ].join('|'),
             });
           },
@@ -1318,18 +1323,18 @@ export default [{ plugins: { intern } }];
       ]);
 
       expect(batch1[0].diagnostics[0]?.message).toBe(
-        'alpha|base|prod|glob:yes|frozen:yes',
+        'alpha|base|prod|glob:yes|writable:yes',
       );
       expect(batch1[1].diagnostics[0]?.message).toBe(
-        'alpha|base|prod|glob:yes|frozen:yes',
+        'alpha|base|prod|glob:yes|writable:yes',
       );
       expect(batch1[2].parseError).toMatch(/postMessage_failed/);
       expect(batch1[3].diagnostics[0]?.message).toBe(
-        'beta|custom|staging|glob:no|frozen:yes',
+        'beta|custom|staging|glob:no|writable:yes',
       );
       expect(batch1[4].parseError).toMatch(/postMessage_failed/);
       expect(batch1[5].diagnostics[0]?.message).toBe(
-        'alpha|base|prod|glob:yes|frozen:yes',
+        'alpha|base|prod|glob:yes|writable:yes',
       );
 
       // 1b. Prime `settings: {}` on the real 1-worker pool, then verify both
@@ -1354,7 +1359,7 @@ export default [{ plugins: { intern } }];
       ]);
       expect(symBatch[0].parseError).toBeUndefined();
       expect(symBatch[0].diagnostics[0]?.message).toBe(
-        'alpha|base|none|glob:yes|frozen:yes',
+        'alpha|base|none|glob:yes|writable:yes',
       );
       // Native postMessage ignores own Symbol keys on plain objects and throws DataCloneError on Symbol values.
       expect(symBatch[1].parseError).toBeUndefined();
@@ -1375,13 +1380,320 @@ export default [{ plugins: { intern } }];
       ]);
       expect(afterCrash[0].parseError).toBeUndefined();
       expect(afterCrash[0].diagnostics[0]?.message).toBe(
-        'alpha|base|prod|glob:yes|frozen:yes',
+        'alpha|base|prod|glob:yes|writable:yes',
       );
       expect(afterCrash[1].diagnostics[0]?.message).toBe(
-        'alpha|base|prod|glob:yes|frozen:yes',
+        'alpha|base|prod|glob:yes|writable:yes',
       );
 
       await pool.shutdown();
+    } finally {
+      await cleanupTempDir(tmpDir);
+    }
+  });
+
+  test('review regressions: writable options sort, throwing rule.meta.schema isolation, post-lint caller settings mutation across 2 workers, shared-ref === & getter read count, and synchronized 128-entry LRU', async () => {
+    expect(WORKER_MAX_CONTEXTS).toBe(SLOT_MAX_CONTEXTS);
+    expect(WORKER_MAX_CONTEXTS).toBe(128);
+
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-worker-review-'),
+    );
+    const pluginPath = path.join(tmpDir, 'plugin.mjs');
+    const configPath = path.join(tmpDir, 'rslint.config.mjs');
+    try {
+      fs.writeFileSync(
+        pluginPath,
+        `const moduleDefaultAllow = ['z', 'a'];
+export default {
+  meta: { name: 'rev', version: '1.0.0' },
+  rules: {
+    sortAllow: {
+      meta: {
+        defaultOptions: [{ allow: moduleDefaultAllow, strict: false }],
+      },
+      create(ctx) {
+        ctx.options[0].allow.sort();
+        const defaultIntact =
+          !Object.isFrozen(moduleDefaultAllow) &&
+          moduleDefaultAllow.join(',') === 'z,a';
+        return {
+          Program(node) {
+            ctx.report({
+              node,
+              message: ctx.options[0].allow.join(',') + '|' + String(defaultIntact),
+            });
+          },
+        };
+      },
+    },
+    badSchema: {
+      meta: {
+        get schema() {
+          throw new Error('broken schema getter');
+        },
+      },
+      create() {
+        return {};
+      },
+    },
+    healthy: {
+      create(ctx) {
+        return {
+          Program(node) {
+            ctx.report({ node, message: 'healthy-ok' });
+          },
+        };
+      },
+    },
+    readMode: {
+      create(ctx) {
+        // Brief pause when requested so 2 concurrent tasks span both workers.
+        if (ctx.settings.spinMs) {
+          const end = Date.now() + Number(ctx.settings.spinMs);
+          while (Date.now() < end) {
+            // busy wait
+          }
+        }
+        return {
+          Program(node) {
+            ctx.report({ node, message: String(ctx.settings.mode) });
+          },
+        };
+      },
+    },
+    compareRef: {
+      create(ctx) {
+        return {
+          Program(node) {
+            ctx.report({
+              node,
+              message: String(ctx.settings.a === ctx.settings.b),
+            });
+          },
+        };
+      },
+    },
+    readCount: {
+      create(ctx) {
+        return {
+          Program(node) {
+            ctx.report({
+              node,
+              message: String(ctx.settings.count),
+            });
+          },
+        };
+      },
+    },
+  },
+};
+`,
+      );
+      fs.writeFileSync(
+        configPath,
+        `import rev from './plugin.mjs';
+export default [{ plugins: { rev } }];
+`,
+      );
+
+      const frame = makeEmptyProgramFrame();
+      const mkTask = (
+        filePath: string,
+        rules: LintTask['rules'],
+        settings?: Record<string, unknown>,
+      ): LintTask => ({
+        filePath,
+        cwd: tmpDir,
+        frame,
+        configKey: tmpDir,
+        rules,
+        settings,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      });
+
+      // ── 1-worker pool checks: P1 #1, P1 #2, P2 #2, P3 #2 ──
+      const singlePool = new WorkerPool({
+        configs: [{ configPath, configDirectory: tmpDir }],
+        workerCount: 1,
+      });
+      await singlePool.init();
+
+      // P1 #1: sorting context.options[0].allow in create() with user array AND with sibling override
+      const sortRes = await singlePool.lintBatch([
+        mkTask('sort-user-1.ts', {
+          'rev/sortAllow': { options: [{ allow: ['z', 'a'] }] },
+        }),
+        mkTask('sort-user-2.ts', {
+          'rev/sortAllow': { options: [{ allow: ['z', 'a'] }] },
+        }),
+        mkTask('sort-sibling-1.ts', {
+          'rev/sortAllow': { options: [{ strict: true }] },
+        }),
+        mkTask('sort-sibling-2.ts', {
+          'rev/sortAllow': { options: [{ strict: true }] },
+        }),
+      ]);
+      for (const r of sortRes) {
+        expect(r.parseError).toBeUndefined();
+        expect(r.ruleErrors).toBeUndefined();
+        expect(r.diagnostics.map((d) => d.message)).toEqual(['a,z|true']);
+      }
+
+      // P1 #2: 4 files with throwing rule.meta.schema getter must NOT kill the worker
+      // or exhaust retryCap=3; the 5th healthy file must succeed instead of pool_degraded.
+      const metaRes = await singlePool.lintBatch([
+        mkTask('bad-1.ts', { 'rev/badSchema': { options: [] } }),
+        mkTask('bad-2.ts', { 'rev/badSchema': { options: [] } }),
+        mkTask('bad-3.ts', { 'rev/badSchema': { options: [] } }),
+        mkTask('bad-4.ts', { 'rev/badSchema': { options: [] } }),
+        mkTask('good-5.ts', { 'rev/healthy': { options: [] } }),
+        mkTask('bad-6.ts', { 'rev/badSchema': { options: [] } }),
+      ]);
+      for (const idx of [0, 1, 2, 3, 5]) {
+        expect(metaRes[idx].parseError).toContain('broken schema getter');
+        expect(metaRes[idx].parseError).not.toBe('pool_degraded');
+      }
+      expect(metaRes[4].parseError).toBeUndefined();
+      expect(metaRes[4].diagnostics.map((d) => d.message)).toEqual([
+        'healthy-ok',
+      ]);
+
+      // P2 #2 row 1: shared object reference `{ a: shared, b: shared }` vs `{ a: { x: 1 }, b: { x: 1 } }`
+      const shared = { x: 1 };
+      const refRes = await singlePool.lintBatch([
+        mkTask(
+          'ref-same.ts',
+          { 'rev/compareRef': { options: [] } },
+          { a: shared, b: shared },
+        ),
+        mkTask(
+          'ref-distinct.ts',
+          { 'rev/compareRef': { options: [] } },
+          { a: { x: 1 }, b: { x: 1 } },
+        ),
+        mkTask(
+          'ref-same-after-intern.ts',
+          { 'rev/compareRef': { options: [] } },
+          { a: shared, b: shared },
+        ),
+      ]);
+      expect(refRes.map((r) => r.diagnostics[0]?.message)).toEqual([
+        'true',
+        'false',
+        'true',
+      ]);
+
+      // P2 #2 row 2: stateful getter in settings evaluated once, followed by literal 1
+      let getterReads = 0;
+      const getterSettings: Record<string, unknown> = {
+        get count() {
+          return ++getterReads;
+        },
+      };
+      const getterRes = await singlePool.lintBatch([
+        mkTask(
+          'getter-1.ts',
+          { 'rev/readCount': { options: [] } },
+          getterSettings,
+        ),
+        mkTask(
+          'literal-1.ts',
+          { 'rev/readCount': { options: [] } },
+          { count: 1 },
+        ),
+      ]);
+      expect(getterReads).toBe(1);
+      expect(getterRes.map((r) => r.diagnostics[0]?.message)).toEqual([
+        '1',
+        '1',
+      ]);
+
+      // P3 #2: cycle > WORKER_MAX_CONTEXTS distinct contexts and re-verify evicted context #0
+      for (let i = 0; i < WORKER_MAX_CONTEXTS + 8; i++) {
+        const [evictRes] = await singlePool.lintBatch([
+          mkTask(
+            `cap-${i}.ts`,
+            { 'rev/readMode': { options: [] } },
+            { mode: `m-${i}` },
+          ),
+        ]);
+        expect(evictRes.diagnostics[0]?.message).toBe(`m-${i}`);
+      }
+      const [rehydrated] = await singlePool.lintBatch([
+        mkTask(
+          'cap-rehydrate.ts',
+          { 'rev/readMode': { options: [] } },
+          { mode: 'm-0' },
+        ),
+      ]);
+      expect(rehydrated.diagnostics[0]?.message).toBe('m-0');
+
+      await singlePool.shutdown();
+
+      // ── 2-worker pool check: P2 #1 post-lint caller mutation across workers ──
+      const dualPool = new WorkerPool({
+        configs: [{ configPath, configDirectory: tmpDir }],
+        workerCount: 2,
+      });
+      await dualPool.init();
+      // Force both worker slots warm before running the mutation scenario.
+      dualPool.prewarm(200);
+      await dualPool.lintBatch([
+        mkTask(
+          'warm-a.ts',
+          { 'rev/readMode': { options: [] } },
+          { mode: 'warm', spinMs: 15 },
+        ),
+        mkTask(
+          'warm-b.ts',
+          { 'rev/readMode': { options: [] } },
+          { mode: 'warm', spinMs: 15 },
+        ),
+      ]);
+
+      const callerSettings = { mode: 'original', spinMs: 15 };
+      const [initial] = await dualPool.lintBatch([
+        mkTask(
+          'orig-1.ts',
+          { 'rev/readMode': { options: [] } },
+          callerSettings,
+        ),
+      ]);
+      expect(initial.diagnostics[0]?.message).toBe('original');
+
+      // Caller mutates the first request's settings object in place after completion.
+      callerSettings.mode = 'edited';
+
+      const freshBothWorkers = await dualPool.lintBatch([
+        mkTask(
+          'orig-2.ts',
+          { 'rev/readMode': { options: [] } },
+          { mode: 'original', spinMs: 15 },
+        ),
+        mkTask(
+          'orig-3.ts',
+          { 'rev/readMode': { options: [] } },
+          { mode: 'original', spinMs: 15 },
+        ),
+      ]);
+      expect(freshBothWorkers.map((r) => r.diagnostics[0]?.message)).toEqual([
+        'original',
+        'original',
+      ]);
+
+      // Passing the mutated object itself reflects the edited value under a distinct contextId.
+      const [editedRes] = await dualPool.lintBatch([
+        mkTask(
+          'edited-1.ts',
+          { 'rev/readMode': { options: [] } },
+          callerSettings,
+        ),
+      ]);
+      expect(editedRes.diagnostics[0]?.message).toBe('edited');
+
+      await dualPool.shutdown();
     } finally {
       await cleanupTempDir(tmpDir);
     }

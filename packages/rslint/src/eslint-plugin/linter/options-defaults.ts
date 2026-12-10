@@ -162,14 +162,37 @@ function mergeDefault(userValue: unknown, defaultValue: unknown): unknown {
     !Array.isArray(userValue) &&
     !Array.isArray(defaultValue)
   ) {
-    const result: Record<string, unknown> = {
-      ...(defaultValue as Record<string, unknown>),
-    };
-    for (const k of Object.keys(userValue)) {
-      result[k] = mergeDefault(
-        (userValue as Record<string, unknown>)[k],
-        (defaultValue as Record<string, unknown>)[k],
-      );
+    const defRec = defaultValue as Record<string, unknown>;
+    const userRec = userValue as Record<string, unknown>;
+    const result: Record<string, unknown> = {};
+    for (const k of Object.keys(defRec)) {
+      const merged = Object.hasOwn(userRec, k)
+        ? mergeDefault(userRec[k], defRec[k])
+        : cloneDefault(defRec[k]);
+      if (k === '__proto__') {
+        Object.defineProperty(result, k, {
+          value: merged,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } else {
+        result[k] = merged;
+      }
+    }
+    for (const k of Object.keys(userRec)) {
+      if (!Object.hasOwn(defRec, k)) {
+        if (k === '__proto__') {
+          Object.defineProperty(result, k, {
+            value: userRec[k],
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          result[k] = userRec[k];
+        }
+      }
     }
     return result;
   }
