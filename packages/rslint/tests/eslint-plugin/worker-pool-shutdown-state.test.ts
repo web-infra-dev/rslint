@@ -2182,7 +2182,9 @@ export default [{ plugins: { r2 } }];
 
         expect(hostResult.results).toHaveLength(32);
         expect(hostResult.results.every((r) => !r.parseError)).toBe(true);
-        expect(optionDescriptorReads).toBe(1);
+        // Each dispatched task revalidates `task.rules` at dispatch time while
+        // performing ZERO descriptor reads across the 32 × 1,100 `globals` maps.
+        expect(optionDescriptorReads).toBe(32);
         expect(globalsDescriptorReads).toBe(0);
       } finally {
         await host.shutdown();
@@ -2642,6 +2644,220 @@ export default [{ plugins: { r3 } }];
       await fakePool.shutdown();
     } finally {
       await cleanupTempDir(tmpDir);
+    }
+  });
+
+  test('round-4 review regressions: live caller rule-option mutation while second configKey is queued never poisons hostContexts, frozen defaultOptions preset WeakMap identity, and prototype-inherited defaultOptions on frozen meta', async () => {
+    const tmpDirA = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-worker-r4-a-'),
+    );
+    const tmpDirB = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-worker-r4-b-'),
+    );
+    try {
+      const pluginSource = `const frozenPreset = Object.freeze({ name: 'strict-preset' });
+const presetWeakMap = new WeakMap([[frozenPreset, 'preset-ok']]);
+
+const sharedMetaProto = {};
+const frozenProtoMeta = Object.freeze(Object.create(sharedMetaProto));
+
+export default {
+  meta: { name: 'r4', version: '1.0.0' },
+  rules: {
+    modeGate: Object.freeze({
+      create(ctx) {
+        if (ctx.settings?.delayMs) {
+          const end = Date.now() + Number(ctx.settings.delayMs);
+          while (Date.now() < end) {
+            // hold worker so queued sibling observes caller mutation before dispatch
+          }
+        }
+        const mode = ctx.options[0]?.mode;
+        return {
+          Program(node) {
+            if (mode === 'report') {
+              ctx.report({ node, message: 'reported' });
+            }
+          },
+        };
+      },
+    }),
+    presetIdentity: Object.freeze({
+      meta: Object.freeze({
+        defaultOptions: Object.freeze([
+          Object.freeze({ preset: frozenPreset, enabled: false }),
+        ]),
+      }),
+      create(ctx) {
+        const hit = presetWeakMap.get(ctx.options[0]?.preset) ?? 'miss';
+        return {
+          Program(node) {
+            ctx.report({
+              node,
+              message: hit + '|' + String(ctx.options[0]?.enabled),
+            });
+          },
+        };
+      },
+    }),
+    inheritedMetaDefaults: Object.freeze({
+      meta: frozenProtoMeta,
+      create(ctx) {
+        const mode = ctx.options[0]?.mode ?? 'none';
+        if (!('defaultOptions' in sharedMetaProto)) {
+          sharedMetaProto.defaultOptions = [{ mode: 'inherited' }];
+        }
+        return {
+          Program(node) {
+            ctx.report({ node, message: mode });
+          },
+        };
+      },
+    }),
+  },
+};
+`;
+      const configSource = `import r4 from './plugin.mjs';
+export default [{ plugins: { r4 } }];
+`;
+      fs.writeFileSync(path.join(tmpDirA, 'plugin.mjs'), pluginSource);
+      fs.writeFileSync(path.join(tmpDirA, 'rslint.config.mjs'), configSource);
+      fs.writeFileSync(path.join(tmpDirB, 'plugin.mjs'), pluginSource);
+      fs.writeFileSync(path.join(tmpDirB, 'rslint.config.mjs'), configSource);
+
+      const frame = makeEmptyProgramFrame();
+      const host = await createPluginLintHost(
+        [
+          {
+            configPath: path.join(tmpDirA, 'rslint.config.mjs'),
+            configDirectory: tmpDirA,
+          },
+          {
+            configPath: path.join(tmpDirB, 'rslint.config.mjs'),
+            configDirectory: tmpDirB,
+          },
+        ],
+        undefined,
+        true,
+      );
+      try {
+        // 1. P2 #1: Submit files in config A and config B sharing caller's live option.
+        //    After A is dispatched to the 1 real worker (while B is still queued),
+        //    mutate caller's option from 'report' to 'skip'.
+        const liveCallerOption = { mode: 'report' };
+        const initialPromise = host.lint(
+          {
+            cwd: tmpDirA,
+            collectFixes: false,
+            rules: { 'r4/modeGate': { options: [liveCallerOption] } },
+            files: [
+              {
+                path: path.join(tmpDirA, 'a.ts'),
+                configKey: tmpDirA,
+                frameAttachment: 0,
+                settings: { delayMs: 25 },
+              },
+              {
+                path: path.join(tmpDirB, 'b.ts'),
+                configKey: tmpDirB,
+                frameAttachment: 0,
+              },
+            ],
+          },
+          undefined,
+          [frame],
+        );
+
+        // `kickQueue` already synchronously dispatched File A onto Worker 0 while
+        // File B remains queued behind Worker 0's 25ms busy spin.
+        liveCallerOption.mode = 'skip';
+
+        const initialRes = await initialPromise;
+        expect(initialRes.results[0]?.diagnostics).toHaveLength(1);
+        expect(initialRes.results[1]?.diagnostics).toHaveLength(0);
+
+        // Fresh request for config B with `{ mode: 'report' }` must NOT hit a
+        // poisoned cache entry — must return 1 diagnostic!
+        const freshBRes = await host.lint(
+          {
+            cwd: tmpDirA,
+            collectFixes: false,
+            rules: { 'r4/modeGate': { options: [{ mode: 'report' }] } },
+            files: [
+              {
+                path: path.join(tmpDirB, 'b-fresh.ts'),
+                configKey: tmpDirB,
+                frameAttachment: 0,
+              },
+            ],
+          },
+          undefined,
+          [frame],
+        );
+        expect(freshBRes.results[0]?.diagnostics).toHaveLength(1);
+
+        // 2. P2 #2: Frozen `meta` + frozen `defaultOptions` `{ preset, enabled: false }`
+        //    with user override `[{ enabled: true }]` preserves `preset` WeakMap identity.
+        const presetRes = await host.lint(
+          {
+            cwd: tmpDirA,
+            collectFixes: false,
+            rules: { 'r4/presetIdentity': { options: [{ enabled: true }] } },
+            files: [
+              {
+                path: path.join(tmpDirA, 'p1.ts'),
+                configKey: tmpDirA,
+                frameAttachment: 0,
+              },
+              {
+                path: path.join(tmpDirA, 'p2.ts'),
+                configKey: tmpDirA,
+                frameAttachment: 0,
+              },
+            ],
+          },
+          undefined,
+          [frame],
+        );
+        expect(
+          presetRes.results.map(
+            (r) => (r.diagnostics[0] as { message?: string })?.message,
+          ),
+        ).toEqual(['preset-ok|true', 'preset-ok|true']);
+
+        // 3. P3: Frozen `meta` inheriting `defaultOptions` added to its prototype after File 1.
+        const protoRes = await host.lint(
+          {
+            cwd: tmpDirA,
+            collectFixes: false,
+            rules: { 'r4/inheritedMetaDefaults': { options: [] } },
+            files: [
+              {
+                path: path.join(tmpDirA, 'inh-1.ts'),
+                configKey: tmpDirA,
+                frameAttachment: 0,
+              },
+              {
+                path: path.join(tmpDirA, 'inh-2.ts'),
+                configKey: tmpDirA,
+                frameAttachment: 0,
+              },
+            ],
+          },
+          undefined,
+          [frame],
+        );
+        expect(
+          protoRes.results.map(
+            (r) => (r.diagnostics[0] as { message?: string })?.message,
+          ),
+        ).toEqual(['none', 'inherited']);
+      } finally {
+        await host.shutdown();
+      }
+    } finally {
+      await cleanupTempDir(tmpDirA);
+      await cleanupTempDir(tmpDirB);
     }
   });
 });

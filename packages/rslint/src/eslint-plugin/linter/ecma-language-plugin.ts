@@ -24,8 +24,6 @@
  * as the result field for invalid frame input or abnormal worker failure.
  */
 
-import { types as utilTypes } from 'node:util';
-
 import { getNativeBinding } from '../../native/binding.js';
 import type { PluginFileTypeServices } from '../plugin/type-service-protocol.js';
 import type { PluginFileScope } from '../plugin/plugin-lint-protocol.js';
@@ -40,12 +38,6 @@ import {
   applyDeclaredGlobals,
   makeScopeManagerFactory,
 } from '../../languages/js/scope-factory.js';
-import {
-  clonePlainTree,
-  isPlainDataTree,
-  isPrimitiveDataValue,
-} from '../plain-tree.js';
-import { applyOptionDefaults } from './options-defaults.js';
 import { mergeListeners, visit } from './listener-merge.js';
 import {
   createRuleContext,
@@ -199,13 +191,6 @@ type RuleDefinitionLike = {
   create?: (ctx: RuleContext) => Record<string, ListenerFn | ListenerFn[]>;
 };
 
-type OptionTemplateState =
-  | { readonly kind: 'uninitialized' }
-  | { readonly kind: 'empty' }
-  | { readonly kind: 'primitives'; readonly values: readonly unknown[] }
-  | { readonly kind: 'tree'; readonly values: readonly unknown[] }
-  | { readonly kind: 'fallback' };
-
 type PreparedRuleSlot =
   | {
       readonly kind: 'missing';
@@ -216,208 +201,18 @@ type PreparedRuleSlot =
       readonly ruleName: string;
       readonly rule: RuleDefinitionLike;
       readonly userOptions: readonly unknown[];
-      template: OptionTemplateState;
     };
 
 /**
  * Pre-resolved rule context state reusable across every file task sharing an
  * interned `(configKey, cwd, rules)` context. Eliminates per-file
- * `Object.entries(rules)`, repeated JSON-schema default traversal for static
- * plain-tree options, and `process.cwd()` lookups, while keeping per-file
- * `languageOptions` and `settings` isolated per task message.
+ * `Object.entries(rules)`, `LoadedPlugins.rules` lookups, and `process.cwd()`
+ * calls while running the existing per-file `applyOptionDefaults` so plugin
+ * option merging, object identity, and dynamic defaults match ESLint v10.
  */
 export interface PreparedLintContext {
   readonly cwd: string;
   readonly ruleSlots: readonly PreparedRuleSlot[];
-}
-
-function isDeeplyFrozenPlainTree(
-  value: unknown,
-  seen: Set<object> = new Set<object>(),
-): boolean {
-  if (isPrimitiveDataValue(value)) return true;
-  if (typeof value !== 'object' || value === null) return false;
-  const obj: object = value;
-  if (utilTypes.isProxy(obj) || !Object.isFrozen(obj)) return false;
-  if (seen.has(obj)) return false;
-  seen.add(obj);
-
-  if (obj instanceof RegExp) {
-    if (
-      Object.getPrototypeOf(obj) !== RegExp.prototype ||
-      Object.getOwnPropertySymbols(obj).length !== 0
-    ) {
-      return false;
-    }
-    const names = Object.getOwnPropertyNames(obj);
-    if (names.length !== 1 || names[0] !== 'lastIndex') return false;
-    const lastIndexDesc = Object.getOwnPropertyDescriptor(obj, 'lastIndex');
-    return (
-      lastIndexDesc !== undefined &&
-      lastIndexDesc.get === undefined &&
-      lastIndexDesc.set === undefined &&
-      lastIndexDesc.value === 0
-    );
-  }
-
-  if (Array.isArray(obj)) {
-    if (
-      Object.getPrototypeOf(obj) !== Array.prototype ||
-      Object.getOwnPropertySymbols(obj).length !== 0 ||
-      Object.getOwnPropertyNames(obj).length !== obj.length + 1
-    ) {
-      return false;
-    }
-    for (let i = 0; i < obj.length; i++) {
-      const desc = Object.getOwnPropertyDescriptor(obj, i);
-      if (
-        !desc ||
-        desc.get !== undefined ||
-        desc.set !== undefined ||
-        !desc.enumerable ||
-        !isDeeplyFrozenPlainTree(desc.value, seen)
-      ) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  const proto = Object.getPrototypeOf(obj);
-  if (
-    (proto !== Object.prototype && proto !== null) ||
-    Object.getOwnPropertySymbols(obj).length !== 0
-  ) {
-    return false;
-  }
-  const names = Object.getOwnPropertyNames(obj);
-  for (let i = 0; i < names.length; i++) {
-    const desc = Object.getOwnPropertyDescriptor(obj, names[i]);
-    if (
-      !desc ||
-      desc.get !== undefined ||
-      desc.set !== undefined ||
-      !desc.enumerable ||
-      !isDeeplyFrozenPlainTree(desc.value, seen)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function hasImmutableLockedDataProperty(
-  target: object,
-  key: string,
-  valueCheck: (val: unknown) => boolean,
-): boolean {
-  if (!(key in target)) {
-    return !Object.isExtensible(target);
-  }
-  const desc = Object.getOwnPropertyDescriptor(target, key);
-  if (
-    desc === undefined ||
-    desc.get !== undefined ||
-    desc.set !== undefined ||
-    desc.writable !== false ||
-    desc.configurable !== false
-  ) {
-    return false;
-  }
-  return valueCheck(desc.value);
-}
-
-/**
- * Verify `rule.meta`, `rule.meta.schema`, and `rule.meta.defaultOptions` are
- * locked non-writable, non-configurable own data properties backed by deeply
- * frozen plain-data trees (no Proxies, getters, or mutable sub-objects at any
- * depth). Rules with mutable or accessor-backed metadata evaluate
- * `applyOptionDefaults` per file so nested getters and plugin-mutated defaults
- * always reflect current plugin state.
- */
-function hasImmutableRuleOptionMeta(rule: RuleDefinitionLike): boolean {
-  if (utilTypes.isProxy(rule)) return false;
-  return hasImmutableLockedDataProperty(rule, 'meta', (meta) => {
-    if (meta === undefined || meta === null) return true;
-    if (typeof meta !== 'object' || utilTypes.isProxy(meta)) return false;
-    return (
-      hasImmutableLockedDataProperty(meta, 'schema', (schema) =>
-        isDeeplyFrozenPlainTree(schema),
-      ) &&
-      hasImmutableLockedDataProperty(meta, 'defaultOptions', (defaults) =>
-        isDeeplyFrozenPlainTree(defaults),
-      )
-    );
-  });
-}
-
-function materializePreparedRuleOptions(
-  slot: Extract<PreparedRuleSlot, { kind: 'resolved' }>,
-): unknown[] {
-  const state = slot.template;
-  if (state.kind === 'empty') {
-    return [];
-  }
-  if (state.kind === 'primitives') {
-    return state.values.slice();
-  }
-  if (state.kind === 'tree') {
-    return clonePlainTree(state.values) as unknown[];
-  }
-  if (state.kind === 'fallback') {
-    return applyOptionDefaults(
-      slot.userOptions,
-      slot.rule.meta?.schema as never,
-      slot.rule.meta?.defaultOptions,
-    );
-  }
-
-  // Lazy first activation: run inside `lintFileBody` so any throwing getter on
-  // `rule.meta` / `rule.meta.schema` / `rule.meta.defaultOptions` is handled at
-  // the per-task boundary instead of crashing the worker during registration.
-  if (!hasImmutableRuleOptionMeta(slot.rule)) {
-    slot.template = { kind: 'fallback' };
-    return applyOptionDefaults(
-      slot.userOptions,
-      slot.rule.meta?.schema as never,
-      slot.rule.meta?.defaultOptions,
-    );
-  }
-
-  const computed = applyOptionDefaults(
-    slot.userOptions,
-    slot.rule.meta?.schema as never,
-    slot.rule.meta?.defaultOptions,
-  );
-  if (computed.length === 0) {
-    slot.template = { kind: 'empty' };
-    return [];
-  }
-  let allPrimitives = true;
-  for (let i = 0; i < computed.length; i++) {
-    if (!isPrimitiveDataValue(computed[i])) {
-      allPrimitives = false;
-      break;
-    }
-  }
-  if (allPrimitives) {
-    const values = computed.slice();
-    slot.template = { kind: 'primitives', values };
-    return values.slice();
-  }
-  if (isPlainDataTree(computed)) {
-    // Store an owned plain-tree snapshot and hand every file (including the
-    // first!) a fresh writable clone so untouched arrays inside plugin
-    // `meta.defaultOptions` are never mutated in place.
-    const values = clonePlainTree(computed);
-    slot.template = { kind: 'tree', values };
-    return clonePlainTree(values);
-  }
-  // Exotic values (plugin class instances with prototype methods, functions, or
-  // intra-option shared references `opt.x === opt.y`) bypass `clonePlainTree`
-  // and run `applyOptionDefaults` directly per file, matching ESLint v10.
-  slot.template = { kind: 'fallback' };
-  return computed;
 }
 
 export function prepareLintContext(
@@ -438,7 +233,6 @@ export function prepareLintContext(
       ruleName,
       rule: ruleDef,
       userOptions: cfg.options ?? [],
-      template: { kind: 'uninitialized' },
     });
   }
   return {
@@ -771,7 +565,6 @@ function lintFileBody(
     ruleName: string,
     ruleAny: RuleDefinitionLike,
     userOptions: readonly unknown[],
-    resolvedOptions: readonly unknown[] | undefined,
     cwd: string | undefined,
     settings: Record<string, unknown>,
   ): void => {
@@ -780,15 +573,8 @@ function lintFileBody(
       filePath,
       cwd,
       userOptions,
-      resolvedOptions,
-      schema:
-        resolvedOptions === undefined
-          ? (ruleAny.meta?.schema as never)
-          : undefined,
-      defaultOptions:
-        resolvedOptions === undefined
-          ? ruleAny.meta?.defaultOptions
-          : undefined,
+      schema: ruleAny.meta?.schema as never,
+      defaultOptions: ruleAny.meta?.defaultOptions,
       settings,
       // Forward `languageOptions` as-is. The wire shape mirrors
       // ESLint v10 exactly — `ecmaVersion` / `sourceType` / `globals`
@@ -866,12 +652,10 @@ function lintFileBody(
         });
         continue;
       }
-      const resolvedOptions = materializePreparedRuleOptions(slot);
       activateRule(
         slot.ruleName,
         slot.rule,
         slot.userOptions,
-        resolvedOptions,
         preparedCtx.cwd,
         fileSettings,
       );
@@ -891,7 +675,6 @@ function lintFileBody(
         ruleName,
         ruleDef,
         cfg.options ?? [],
-        undefined,
         fallbackCwd,
         fileSettings,
       );
