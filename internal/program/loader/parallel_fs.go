@@ -1,7 +1,6 @@
 package loader
 
 import (
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,16 +27,29 @@ type parallelProgramFS struct {
 }
 
 type parallelFSGeneration struct {
-	cached        *cachedvfs.FS
-	realpathCache sync.Map // exact tspath.RootedPath -> tspath.RootedPath or *realpathFlight
-	statCache     sync.Map // exact tspath.RootedPath -> statCacheEntry or statToken
-	statSeq       atomic.Uint64
+	cached            *cachedvfs.FS
+	realpathCache     sync.Map // exact tspath.RootedPath -> tspath.RootedPath or *realpathFlight
+	statCache         sync.Map // exact tspath.RootedPath -> statCacheEntry
+	statMu            sync.Mutex
+	statSeq           uint64
+	statCachedCount   int
+	statInFlight      int
+	statPathsByID     map[statFileID][]tspath.RootedPath
+	statPathsByIOPath map[tspath.RootedPath][]tspath.RootedPath
+	statPathEpoch     map[tspath.RootedPath]uint64
+	statIDEpoch       map[statFileID]uint64
 }
 
-type statToken uint64
+type statFileID struct {
+	dev uint64
+	ino uint64
+}
 
 type statCacheEntry struct {
-	info vfs.FileInfo
+	info   vfs.FileInfo
+	ioPath tspath.RootedPath
+	id     statFileID
+	hasID  bool
 }
 
 type realpathFlight struct {
@@ -77,80 +89,174 @@ func (f *parallelProgramFS) invalidate() {
 }
 
 func statIOPath(fs vfs.FS, path tspath.RootedPath) tspath.RootedPath {
-	if meta, ok := fs.(*programMetadataFS); ok {
-		fs = meta.FS
-	}
-	switch frozen := fs.(type) {
-	case *frozenFileSystem:
-		return frozen.ioRootedPath(path)
-	case *frozenIdentityFS:
-		return frozen.ioRootedPath(path)
-	default:
-		return path
+	for {
+		switch wrapped := fs.(type) {
+		case *programMetadataFS:
+			fs = wrapped.FS
+		case *parallelProgramFS:
+			fs = wrapped.FS
+		case *frozenFileSystem:
+			return wrapped.ioRootedPath(path)
+		case *frozenIdentityFS:
+			return wrapped.ioRootedPath(path)
+		default:
+			return path
+		}
 	}
 }
 
 func (f *parallelProgramFS) invalidateStat(path tspath.RootedPath) {
 	generation := f.currentGeneration()
 	ioTarget := statIOPath(f.FS, path)
-	var (
-		targetInfoLoaded bool
-		targetInfo       vfs.FileInfo
-		targetRealLoaded bool
-		targetRealKey    string
-	)
-	loadTargetInfo := func() vfs.FileInfo {
-		if !targetInfoLoaded {
-			targetInfoLoaded = true
-			targetInfo = f.FS.Stat(path)
-		}
-		return targetInfo
+
+	generation.statMu.Lock()
+	if generation.statCachedCount == 0 && generation.statInFlight == 0 {
+		generation.statMu.Unlock()
+		return
 	}
-	loadTargetRealKey := func() string {
-		if !targetRealLoaded {
-			targetRealLoaded = true
-			if resolved := f.FS.Realpath(path); resolved != "" {
-				targetRealKey = f.FS.CaseSensitivity().Canonicalize(resolved.AsString())
+	var knownID statFileID
+	var hasKnownID bool
+	if actual, ok := generation.statCache.Load(path); ok {
+		if entry := mustStatCacheEntry(actual); entry.hasID {
+			knownID, hasKnownID = entry.id, true
+		}
+	}
+	if !hasKnownID && ioTarget != path {
+		if actual, ok := generation.statCache.Load(ioTarget); ok {
+			if entry := mustStatCacheEntry(actual); entry.hasID {
+				knownID, hasKnownID = entry.id, true
 			}
 		}
-		return targetRealKey
+	}
+	needTargetStat := !hasKnownID && (len(generation.statPathsByID) > 0 || generation.statInFlight > 0)
+	if !needTargetStat {
+		generation.evictStatLocked(path, ioTarget, knownID, hasKnownID)
+		generation.statMu.Unlock()
+		return
+	}
+	generation.statMu.Unlock()
+
+	targetID, hasTargetID := osStatFileID(f.FS, path, f.FS.Stat(path))
+
+	generation.statMu.Lock()
+	generation.evictStatLocked(path, ioTarget, targetID, hasTargetID)
+	generation.statMu.Unlock()
+}
+
+func (g *parallelFSGeneration) evictStatLocked(
+	path tspath.RootedPath,
+	ioTarget tspath.RootedPath,
+	targetID statFileID,
+	hasTargetID bool,
+) {
+	g.statSeq++
+	seq := g.statSeq
+
+	var ids [2]statFileID
+	idCount := 0
+	addID := func(id statFileID) {
+		for i := range idCount {
+			if ids[i] == id {
+				return
+			}
+		}
+		if idCount < len(ids) {
+			ids[idCount] = id
+			idCount++
+		}
+	}
+	if hasTargetID {
+		addID(targetID)
 	}
 
-	generation.statCache.Range(func(k, v any) bool {
-		if _, isToken := v.(statToken); isToken {
-			generation.statCache.Delete(k)
-			return true
+	var ioRoots [2]tspath.RootedPath
+	ioRootCount := 0
+	addIORoot := func(root tspath.RootedPath) {
+		if root == "" {
+			return
 		}
-		key, ok := k.(tspath.RootedPath)
-		if !ok {
-			return true
-		}
-		if key == path || statIOPath(f.FS, key) == ioTarget {
-			generation.statCache.Delete(k)
-			return true
-		}
-		cached, ok := v.(statCacheEntry)
-		if !ok || cached.info == nil {
-			return true
-		}
-		info := loadTargetInfo()
-		if info == nil {
-			return true
-		}
-		if cached.info == info || os.SameFile(cached.info, info) {
-			generation.statCache.Delete(k)
-			return true
-		}
-		if cached.info.Sys() == nil || info.Sys() == nil {
-			if wantReal := loadTargetRealKey(); wantReal != "" {
-				if keyReal := f.FS.Realpath(key); keyReal != "" &&
-					f.FS.CaseSensitivity().Canonicalize(keyReal.AsString()) == wantReal {
-					generation.statCache.Delete(k)
-				}
+		for i := range ioRootCount {
+			if ioRoots[i] == root {
+				return
 			}
 		}
-		return true
-	})
+		if ioRootCount < len(ioRoots) {
+			ioRoots[ioRootCount] = root
+			ioRootCount++
+		}
+	}
+	addIORoot(ioTarget)
+
+	evictOne := func(key tspath.RootedPath) {
+		if prev, loaded := g.statCache.LoadAndDelete(key); loaded {
+			g.statCachedCount--
+			entry := mustStatCacheEntry(prev)
+			if entry.hasID {
+				addID(entry.id)
+			}
+			if entry.ioPath != "" && entry.ioPath != key {
+				addIORoot(entry.ioPath)
+			}
+		}
+	}
+
+	evictOne(path)
+	if ioTarget != path {
+		evictOne(ioTarget)
+	}
+	for i := range ioRootCount {
+		root := ioRoots[i]
+		if aliases := g.statPathsByIOPath[root]; len(aliases) > 0 {
+			delete(g.statPathsByIOPath, root)
+			for _, alias := range aliases {
+				evictOne(alias)
+			}
+		}
+	}
+	for i := range idCount {
+		id := ids[i]
+		if aliases := g.statPathsByID[id]; len(aliases) > 0 {
+			delete(g.statPathsByID, id)
+			for _, alias := range aliases {
+				evictOne(alias)
+			}
+		}
+	}
+	for i := range ioRootCount {
+		root := ioRoots[i]
+		if aliases := g.statPathsByIOPath[root]; len(aliases) > 0 {
+			delete(g.statPathsByIOPath, root)
+			for _, alias := range aliases {
+				evictOne(alias)
+			}
+		}
+	}
+
+	if g.statInFlight > 0 {
+		if g.statPathEpoch == nil {
+			g.statPathEpoch = make(map[tspath.RootedPath]uint64)
+		}
+		g.statPathEpoch[path] = seq
+		for i := range ioRootCount {
+			g.statPathEpoch[ioRoots[i]] = seq
+		}
+		if idCount > 0 {
+			if g.statIDEpoch == nil {
+				g.statIDEpoch = make(map[statFileID]uint64)
+			}
+			for i := range idCount {
+				g.statIDEpoch[ids[i]] = seq
+			}
+		}
+	}
+}
+
+func (g *parallelFSGeneration) finishInFlightStatLocked() {
+	g.statInFlight--
+	if g.statInFlight == 0 {
+		clear(g.statPathEpoch)
+		clear(g.statIDEpoch)
+	}
 }
 
 func (f *parallelProgramFS) mutateAll(op func(vfs.FS) error) error {
@@ -188,29 +294,70 @@ func (f *parallelProgramFS) GetAccessibleEntries(path tspath.RootedDirectoryPath
 func (f *parallelProgramFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	generation := f.currentGeneration()
 	if actual, ok := generation.statCache.Load(path); ok {
-		if cached, ok := actual.(statCacheEntry); ok {
-			return cached.info
-		}
+		return mustStatCacheEntry(actual).info
 	}
-	token := statToken(generation.statSeq.Add(1))
-	actual, loaded := generation.statCache.LoadOrStore(path, token)
-	if loaded {
-		if cached, ok := actual.(statCacheEntry); ok {
-			return cached.info
-		}
-		token = mustStatToken(actual)
+
+	generation.statMu.Lock()
+	if actual, ok := generation.statCache.Load(path); ok {
+		generation.statMu.Unlock()
+		return mustStatCacheEntry(actual).info
 	}
+	startSeq := generation.statSeq
+	generation.statInFlight++
+	generation.statMu.Unlock()
+
+	completed := false
+	defer func() {
+		if !completed {
+			generation.statMu.Lock()
+			generation.finishInFlightStatLocked()
+			generation.statMu.Unlock()
+		}
+	}()
+
 	info := f.FS.Stat(path)
-	generation.statCache.CompareAndSwap(path, token, statCacheEntry{info: info})
+	id, hasID := osStatFileID(f.FS, path, info)
+	ioPath := statIOPath(f.FS, path)
+
+	generation.statMu.Lock()
+	stale := generation.statPathEpoch[path] > startSeq ||
+		generation.statPathEpoch[ioPath] > startSeq ||
+		(hasID && generation.statIDEpoch[id] > startSeq)
+	if !stale {
+		if _, exists := generation.statCache.Load(path); !exists {
+			generation.statCache.Store(path, statCacheEntry{
+				info:   info,
+				ioPath: ioPath,
+				id:     id,
+				hasID:  hasID,
+			})
+			generation.statCachedCount++
+			if hasID {
+				if generation.statPathsByID == nil {
+					generation.statPathsByID = make(map[statFileID][]tspath.RootedPath)
+				}
+				generation.statPathsByID[id] = append(generation.statPathsByID[id], path)
+			}
+			if ioPath != path {
+				if generation.statPathsByIOPath == nil {
+					generation.statPathsByIOPath = make(map[tspath.RootedPath][]tspath.RootedPath)
+				}
+				generation.statPathsByIOPath[ioPath] = append(generation.statPathsByIOPath[ioPath], path)
+			}
+		}
+	}
+	generation.finishInFlightStatLocked()
+	completed = true
+	generation.statMu.Unlock()
 	return info
 }
 
-func mustStatToken(value any) statToken {
-	token, ok := value.(statToken)
+func mustStatCacheEntry(value any) statCacheEntry {
+	entry, ok := value.(statCacheEntry)
 	if !ok {
 		panic("parallel Program stat cache contains an unexpected value")
 	}
-	return token
+	return entry
 }
 
 func (f *parallelProgramFS) WriteFile(path tspath.RootedFilePath, data string) error {
