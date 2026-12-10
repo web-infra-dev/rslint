@@ -4,7 +4,6 @@ import (
 	_ "embed"
 	"fmt"
 	"sort"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -254,6 +253,11 @@ type VariableInfo struct {
 	Definition     *ast.Node
 }
 
+// configOptionSlotKey is a pointer-shaped key for single-element option slices
+// (the rule schema's maxItems is 1), avoiding interface-boxing heap allocations
+// on warm CachedByEnvironment lookups.
+type configOptionSlotKey *any
+
 type configEnvironmentKey struct {
 	first  *any
 	length int
@@ -265,24 +269,18 @@ var defaultConfig = Config{
 	CaughtErrors: "all",
 }
 
-const maxCachedPatterns = 64
-
-var patternCache = struct {
-	sync.RWMutex
-	entries map[string]*esregexp.RegExp
-	order   []string
-}{
-	entries: make(map[string]*esregexp.RegExp),
-	order:   make([]string, 0, maxCachedPatterns),
-}
-
 func parseOptionsForContext(ctx rule.RuleContext, options []any) *Config {
 	if len(options) == 0 {
 		return &defaultConfig
 	}
-	key := configEnvironmentKey{
-		first:  &options[0],
-		length: len(options),
+	var key any
+	if len(options) == 1 {
+		key = configOptionSlotKey(&options[0])
+	} else {
+		key = configEnvironmentKey{
+			first:  &options[0],
+			length: len(options),
+		}
 	}
 	return rule.CachedByEnvironment(ctx, key, func() *Config {
 		parsed := parseOptions(options)
@@ -352,39 +350,21 @@ func parseOptionsFromMap(optsMap map[string]any, config *Config) {
 }
 
 func compilePatterns(config Config) Config {
-	config.varsIgnoreRe = cachedPattern(config.VarsIgnorePattern)
-	config.argsIgnoreRe = cachedPattern(config.ArgsIgnorePattern)
-	config.caughtErrorsIgnoreRe = cachedPattern(config.CaughtErrorsIgnorePattern)
-	config.destructuredArrayIgnoreRe = cachedPattern(config.DestructuredArrayIgnorePattern)
+	// Cross-configuration retention and size bounds (4 KiB source / 64 KiB
+	// rewritten) are owned by internal/utils/ecmascript/regexp.
+	if config.VarsIgnorePattern != "" {
+		config.varsIgnoreRe, _ = esregexp.Compile(config.VarsIgnorePattern, "u")
+	}
+	if config.ArgsIgnorePattern != "" {
+		config.argsIgnoreRe, _ = esregexp.Compile(config.ArgsIgnorePattern, "u")
+	}
+	if config.CaughtErrorsIgnorePattern != "" {
+		config.caughtErrorsIgnoreRe, _ = esregexp.Compile(config.CaughtErrorsIgnorePattern, "u")
+	}
+	if config.DestructuredArrayIgnorePattern != "" {
+		config.destructuredArrayIgnoreRe, _ = esregexp.Compile(config.DestructuredArrayIgnorePattern, "u")
+	}
 	return config
-}
-
-func cachedPattern(pattern string) *esregexp.RegExp {
-	if pattern == "" {
-		return nil
-	}
-	patternCache.RLock()
-	cached, ok := patternCache.entries[pattern]
-	patternCache.RUnlock()
-	if ok {
-		return cached
-	}
-	re, _ := esregexp.Compile(pattern, "u")
-	patternCache.Lock()
-	if cached, ok := patternCache.entries[pattern]; ok {
-		patternCache.Unlock()
-		return cached
-	}
-	if len(patternCache.order) == maxCachedPatterns {
-		delete(patternCache.entries, patternCache.order[0])
-		copy(patternCache.order, patternCache.order[1:])
-		patternCache.order[len(patternCache.order)-1] = pattern
-	} else {
-		patternCache.order = append(patternCache.order, pattern)
-	}
-	patternCache.entries[pattern] = re
-	patternCache.Unlock()
-	return re
 }
 
 // isPartOfAssignment checks if an identifier is a write-only target in an

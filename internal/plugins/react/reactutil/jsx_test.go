@@ -69,18 +69,20 @@ function PragmaComp() { return h.createElement("div", null); }`,
 
 	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
 	scopes := scopeAnalysis.For(ctx)
+	reactMatcher := NewJSXReturnMatcher(ctx, "", scopes)
+	preactMatcher := NewJSXReturnMatcher(ctx, "h", scopes)
 
-	if !FunctionReturnsJSXOrNull(fns[0], "", scopes) {
-		t.Fatal("FunctionReturnsJSXOrNull should accept null return")
+	if !reactMatcher.ReturnsJSXOrNull(fns[0]) {
+		t.Fatal("ReturnsJSXOrNull should accept null return")
 	}
-	if FunctionReturnsJSX(fns[0], "React", scopes) {
-		t.Fatal("FunctionReturnsJSX must not reuse acceptNull=true result")
+	if reactMatcher.ReturnsJSX(fns[0]) {
+		t.Fatal("ReturnsJSX must not reuse acceptNull=true result")
 	}
-	if FunctionReturnsJSX(fns[1], "React", scopes) {
-		t.Fatal("FunctionReturnsJSX with pragma React should not match h.createElement")
+	if reactMatcher.ReturnsJSX(fns[1]) {
+		t.Fatal("ReturnsJSX with pragma React should not match h.createElement")
 	}
-	if !FunctionReturnsJSX(fns[1], "h", scopes) {
-		t.Fatal("FunctionReturnsJSX with pragma h must not collide with pragma React")
+	if !preactMatcher.ReturnsJSX(fns[1]) {
+		t.Fatal("ReturnsJSX with pragma h must not collide with pragma React")
 	}
 }
 
@@ -123,7 +125,8 @@ func BenchmarkFunctionReturnsJSXRepeated(b *testing.B) {
 			ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
 			scopes := scopeAnalysis.For(ctx)
 			for range 10 {
-				if !IsStatelessReactComponent(fn, "React", scopes) {
+				matcher := NewJSXReturnMatcher(ctx, "React", scopes)
+				if !matcher.IsStatelessComponent(fn, nil) {
 					b.Fatal("expected true")
 				}
 			}

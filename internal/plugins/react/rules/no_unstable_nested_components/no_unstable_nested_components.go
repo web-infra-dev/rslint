@@ -82,6 +82,8 @@ type componentEnv struct {
 	wrappers       []reactutil.ComponentWrapperEntry
 	tc             *checker.Checker
 	scopes         scopeAnalysis.Provider
+	jsxReturns     reactutil.JSXReturnMatcher
+	hasJSXMatcher  bool
 	componentStack []*ast.Node
 }
 
@@ -89,12 +91,18 @@ type componentEnv struct {
 // reactutil.IsDetectedComponent — see that function's doc for the canonical
 // component-classification semantics.
 func isDetectedComponent(node *ast.Node, env *componentEnv) bool {
+	if env.hasJSXMatcher {
+		return env.jsxReturns.IsDetectedComponent(node, env.createClass, env.wrappers)
+	}
 	return reactutil.IsDetectedComponent(node, env.pragma, env.createClass, env.wrappers, env.tc, env.scopes)
 }
 
 // functionReturnsJSX keeps the checker-aware strict-return query behind the
 // same environment adapter as component detection.
 func functionReturnsJSX(node *ast.Node, env *componentEnv) bool {
+	if env.hasJSXMatcher {
+		return env.jsxReturns.ReturnsJSX(node)
+	}
 	return reactutil.FunctionReturnsJSXWithChecker(node, env.pragma, env.tc, env.scopes)
 }
 
@@ -567,11 +575,15 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 		// below need. Building it once at rule entry avoids both repeated
 		// `ctx.Settings` lookups and the risk of helpers drifting on
 		// pragma / createClass / wrapper / TypeChecker reads.
+		pragma := reactutil.GetReactPragma(ctx.Settings)
+		scopes := scopeAnalysis.For(ctx)
 		env := &componentEnv{
-			pragma:      reactutil.GetReactPragma(ctx.Settings),
-			createClass: reactutil.GetReactCreateClass(ctx.Settings),
-			tc:          ctx.TypeChecker,
-			scopes:      scopeAnalysis.For(ctx),
+			pragma:        pragma,
+			createClass:   reactutil.GetReactCreateClass(ctx.Settings),
+			tc:            ctx.TypeChecker,
+			scopes:        scopes,
+			jsxReturns:    reactutil.NewJSXReturnMatcher(ctx, pragma, scopes),
+			hasJSXMatcher: true,
 		}
 		// `settings.componentWrapperFunctions` decides which CallExpression
 		// wrappers count as "creating a component" — defaults to memo +

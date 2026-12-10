@@ -117,6 +117,7 @@ type nodeWalker struct {
 	wrappers            []reactutil.ComponentWrapperEntry
 	tc                  *checker.Checker
 	scopes              scopeAnalysis.Provider
+	jsxReturns          reactutil.JSXReturnMatcher
 	checkContextObjects bool
 	nestedMemoSupported bool
 
@@ -879,13 +880,13 @@ func (w *nodeWalker) classifyAndRegisterFunctionLike(n *ast.Node) {
 	if directInWrapper && w.wrapperWrapsKnownSiblingComponent(directParent, n) {
 		return
 	}
-	classifies := reactutil.IsStatelessReactComponentWithWrappers(n, w.pragma, w.tc, w.wrappers, w.scopes)
+	classifies := w.jsxReturns.IsStatelessComponent(n, w.wrappers)
 	if !classifies {
 		// User-configured wrapper fallback — mirrors
 		// `IsDetectedComponent` FunctionLike arm. Some wrappers don't
 		// imply Branch 11 but still register the inner function as a
 		// component.
-		if directInWrapper && reactutil.FunctionReturnsJSXOrNullWithChecker(n, w.pragma, w.tc, w.scopes) {
+		if directInWrapper && w.jsxReturns.ReturnsJSXOrNull(n) {
 			outer := w.outermostWrapperCall(n)
 			if outer != nil {
 				w.addComponent(outer, bindingNameForCallExpression(outer))
@@ -1484,6 +1485,7 @@ var DisplayNameRule = rule.Rule{
 		checkContextObjects := opts.CheckContextObjects && reactVersionAtLeast(ctx.Settings, 16, 3, 0)
 		nestedMemoSupported := supportsNestedMemo(ctx.Settings)
 
+		scopes := scopeAnalysis.For(ctx)
 		w := &nodeWalker{
 			ctx:                 ctx,
 			opts:                opts,
@@ -1491,7 +1493,8 @@ var DisplayNameRule = rule.Rule{
 			createClass:         createClass,
 			wrappers:            wrappers,
 			tc:                  ctx.TypeChecker,
-			scopes:              scopeAnalysis.For(ctx),
+			scopes:              scopes,
+			jsxReturns:          reactutil.NewJSXReturnMatcher(ctx, pragma, scopes),
 			checkContextObjects: checkContextObjects,
 			nestedMemoSupported: nestedMemoSupported,
 			byNode:              map[*ast.Node]*detectedComponent{},

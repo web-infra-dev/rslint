@@ -220,76 +220,16 @@ func parseAdditionalHooks(options []any, settings map[string]interface{}) *esreg
 	return re
 }
 
-func isASCIIIdentPart(c byte) bool {
-	return c >= 'a' && c <= 'z' ||
-		c >= 'A' && c <= 'Z' ||
-		c >= '0' && c <= '9' ||
-		c == '_' || c == '$'
-}
-
-// mayContainHookNameInText performs a zero-allocation byte pre-scan over the
-// raw source text before walking the AST. Any Identifier or StringLiteralLike
-// whose normalized text satisfies hasHookNameShape ("use" or "use[A-Z0-9]...")
-// must either contain a literal "use" at a non-ASCII-identifier prefix boundary
-// not followed by [a-z_$], or contain a backslash escape capable of producing
-// 'u', 's', 'e', 'A'-'Z', '0'-'9', or a string line continuation.
-func mayContainHookNameInText(text string) bool {
-	for offset := 0; offset < len(text); {
-		idx := strings.Index(text[offset:], "use")
-		if idx < 0 {
-			break
-		}
-		pos := offset + idx
-		offset = pos + 3
-		if pos > 0 && isASCIIIdentPart(text[pos-1]) {
-			continue
-		}
-		if pos+3 < len(text) {
-			next := text[pos+3]
-			if next >= 'a' && next <= 'z' || next == '_' || next == '$' {
-				continue
-			}
-		}
-		return true
-	}
-
-	for offset := 0; offset < len(text); {
-		idx := strings.IndexByte(text[offset:], '\\')
-		if idx < 0 {
-			return false
-		}
-		pos := offset + idx
-		if pos+1 >= len(text) {
-			return false
-		}
-		next := text[pos+1]
-		switch {
-		case next == 'u' || next == 'x' || next == 's' || next == 'e',
-			next >= '0' && next <= '9',
-			next >= 'A' && next <= 'Z',
-			next == '\n' || next == '\r' || next >= 0x80:
-			return true
-		default:
-			offset = pos + 2
-		}
-	}
-	return false
-}
-
 func sourceMayUseHooks(sourceFile *ast.SourceFile) bool {
 	// Hook names have an open-ended prefix, so the compiler's exact-name
-	// HasIdentifier lookup cannot answer this gate. Reject files whose raw
-	// source text cannot spell any hook name before walking the AST, then stop
-	// at the first matching identifier or element-access string key.
+	// HasIdentifier lookup cannot answer this gate. Stop at the first matching
+	// identifier, including normalized escapes and property-access names.
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	if !mayContainHookNameInText(sourceFile.Text()) {
-		return false
-	}
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
-		if node.Kind == ast.KindIdentifier && hasHookNameShape(node.Text()) {
+		if node.Kind == ast.KindIdentifier && hasHookNameShape(node.AsIdentifier().Text) {
 			return true
 		}
 		if ast.IsElementAccessExpression(node) {

@@ -4,6 +4,9 @@
 package no_unused_vars
 
 import (
+	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -646,8 +649,47 @@ func TestNoUnusedVarsOptionsCachedByEnvironment(t *testing.T) {
 	if first != second {
 		t.Fatal("same environment and options should reuse compiled Config")
 	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if parseOptionsForContext(ctx, opts) != first {
+			t.Fatal("expected cached Config")
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 B / 0 allocs on warm environment option lookup, got %v", allocs)
+	}
+
 	otherEnvCtx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", &rule.RuleEnvironment{}))
 	if parseOptionsForContext(otherEnvCtx, opts) == first {
 		t.Fatal("different environments must not share compiled Config")
 	}
+}
+
+func TestNoUnusedVarsLargeIgnorePatternNotRetainedGlobally(t *testing.T) {
+	// Patterns larger than esregexp's 4 KiB source retention limit (5,002 bytes)
+	// must not be retained by any global rule cache once the parsed Config /
+	// environment goes out of scope.
+	largePattern := "^(?:" + strings.Repeat("a", 4996) + ")$"
+	if len(largePattern) != 5002 {
+		t.Fatalf("pattern len = %d, want 5002", len(largePattern))
+	}
+
+	var collected atomic.Bool
+	func() {
+		cfg := parseOptionsForContext(rule.RuleContext{}, []any{
+			map[string]any{"varsIgnorePattern": largePattern},
+		})
+		if cfg.varsIgnoreRe == nil {
+			t.Fatal("expected 5002-byte varsIgnorePattern to compile")
+		}
+		runtime.AddCleanup(cfg.varsIgnoreRe, func(done *atomic.Bool) {
+			done.Store(true)
+		}, &collected)
+	}()
+
+	for range 5 {
+		runtime.GC()
+		if collected.Load() {
+			return
+		}
+	}
+	t.Fatal("compiled 5002-byte varsIgnorePattern remained retained after Config became unreachable")
 }

@@ -654,6 +654,20 @@ func TestUnifiedSignatures40OverloadsJSDocAndGeneric(t *testing.T) {
 					{MessageId: "singleParameterDifference"},
 				},
 			},
+			{
+				// Interleaved return-type buckets must preserve exact upstream (i, j)
+				// diagnostic order: pair (0, 2) on RetA reports before pair (1, 3) on RetB.
+				Code: `interface Interleaved {
+  create(tag: "a1"): RetA;
+  create(tag: "b1"): RetB;
+  create(tag: "a2"): RetA;
+  create(tag: "b2"): RetB;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "singleParameterDifference", Line: 4},
+					{MessageId: "singleParameterDifference", Line: 5},
+				},
+			},
 		},
 	)
 }
@@ -707,6 +721,35 @@ func BenchmarkUnifiedSignatures40OverloadsJSDoc(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		listeners := UnifiedSignaturesRule.Run(ctx, opts)
+		listeners[rule.ListenerOnExit(ast.KindInterfaceDeclaration)](iface)
+	}
+}
+
+func BenchmarkUnifiedSignatures60DistinctReturnTypes(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("interface DOMFactory {\n")
+	for i := range 60 {
+		fmt.Fprintf(&sb, "  createElement(tagName: \"tag%d\"): Element%d;\n", i, i)
+	}
+	sb.WriteString("}\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/dom.ts",
+		PathKey:  "/dom.ts",
+	}, sb.String(), core.ScriptKindTS)
+	var iface *ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if n.Kind == ast.KindInterfaceDeclaration {
+			iface = n
+			return true
+		}
+		return false
+	})
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := UnifiedSignaturesRule.Run(ctx, nil)
 		listeners[rule.ListenerOnExit(ast.KindInterfaceDeclaration)](iface)
 	}
 }

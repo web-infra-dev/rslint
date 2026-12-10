@@ -3,6 +3,7 @@ package prefer_optional_chain
 import (
 	"fmt"
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -379,7 +380,7 @@ func TestCompareNodesDifferentialFuzz(t *testing.T) {
 	}
 
 	nodes := parseExpressionList(t, exprs)
-	warm := &nodeComparator{memo: make(map[[2]*ast.Node]NodeComparisonResult, 256)}
+	warm := &nodeComparator{memo: make(map[[2]*ast.Node]memoComparisonEntry, 256)}
 
 	for i, a := range nodes {
 		for j, b := range nodes {
@@ -460,6 +461,40 @@ func BenchmarkCompareNodesShallow(b *testing.B) {
 		if comp.compareNodes(a, ab) != NodeComparisonSubset {
 			b.Fatal("unexpected comparison result")
 		}
+	}
+}
+
+func BenchmarkCompareNodesDeepLeftVsBareRight(b *testing.B) {
+	deep := "source" + strings.Repeat(".next", 128)
+	nodes := parseExpressionList(b, []string{deep, "enabled"})
+	left, right := nodes[0], nodes[1]
+	var comp nodeComparator
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		comp.resetChain()
+		if comp.compareNodes(left, right) != NodeComparisonInvalid {
+			b.Fatal("unexpected comparison result")
+		}
+	}
+}
+
+func BenchmarkCompareNodesEqualDepthMismatchedRoots(b *testing.B) {
+	for _, depth := range []int{128, 256} {
+		b.Run(strconv.Itoa(depth), func(b *testing.B) {
+			suffix := strings.Repeat(".next", depth)
+			nodes := parseExpressionList(b, []string{"left" + suffix, "right" + suffix})
+			left, right := nodes[0], nodes[1]
+			var comp nodeComparator
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				comp.resetChain()
+				if comp.compareNodes(left, right) != NodeComparisonInvalid {
+					b.Fatal("unexpected comparison result")
+				}
+			}
+		})
 	}
 }
 

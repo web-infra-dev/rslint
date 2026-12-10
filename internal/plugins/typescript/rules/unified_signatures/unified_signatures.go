@@ -212,10 +212,81 @@ func canonicalReturnTypeKey(sourceFile *ast.SourceFile, node *ast.Node) (hasType
 	return true, false, text[start:node.End()]
 }
 
+type signatureBucketKey struct {
+	typeParamCount     int
+	firstTypeParamName string
+	returnTypeKey      string
+	comment            string
+	hasReturnType      bool
+	usesOuterTypeParam bool
+}
+
 func (a *overloadAnalyzer) checkOverloadGroup(group []*ast.Node, outerTypeParamNames map[string]struct{}) {
 	meta := make([]signatureMeta, len(group))
+	anySpecialReturn := false
 	for i, sig := range group {
-		meta[i] = a.buildSignatureMeta(sig, outerTypeParamNames)
+		m := a.buildSignatureMeta(sig, outerTypeParamNames)
+		if m.specialReturn {
+			anySpecialReturn = true
+		}
+		meta[i] = m
+	}
+
+	if !anySpecialReturn {
+		// Group compatible signatures by (typeParamCount, firstTypeParamName,
+		// returnTypeKey, hasReturnType, usesOuterTypeParam, comment) into forward
+		// index chains. Iterating j along nextSameBucket[i] preserves the exact
+		// (i, j) pair visitation order while examining zero pairs across distinct
+		// return-type buckets (e.g. 60 overloads with 60 distinct return types).
+		nextSameBucket := make([]int, len(group))
+		heads := make(map[signatureBucketKey]int, len(group))
+		for i := len(group) - 1; i >= 0; i-- {
+			mi := &meta[i]
+			if mi.hasThisVoid {
+				nextSameBucket[i] = -1
+				continue
+			}
+			key := signatureBucketKey{
+				typeParamCount:     mi.typeParamCount,
+				firstTypeParamName: mi.firstTypeParamName,
+				returnTypeKey:      mi.returnTypeKey,
+				comment:            mi.comment,
+				hasReturnType:      mi.hasReturnType,
+				usesOuterTypeParam: mi.usesOuterTypeParam,
+			}
+			if nextIdx, ok := heads[key]; ok {
+				nextSameBucket[i] = nextIdx
+			} else {
+				nextSameBucket[i] = -1
+			}
+			heads[key] = i
+		}
+
+		for i := range group {
+			mi := &meta[i]
+			if mi.hasThisVoid {
+				continue
+			}
+			for j := nextSameBucket[i]; j != -1; j = nextSameBucket[j] {
+				mj := &meta[j]
+				if mi.paramCount != mj.paramCount {
+					if mi.hasThisParam != mj.hasThisParam {
+						continue
+					}
+					if mi.paramCount < mj.paramCount {
+						if mj.lastNonMissingIdx > mi.paramCount {
+							continue
+						}
+					} else if mi.lastNonMissingIdx > mj.paramCount {
+						continue
+					}
+				}
+				if result, ok := a.compareSignaturesWithMeta(group[i], group[j], true); ok {
+					a.report(result, false)
+				}
+			}
+		}
+		return
 	}
 
 	for i := range group {

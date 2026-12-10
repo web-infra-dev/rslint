@@ -1,9 +1,6 @@
 package rule
 
-type environmentCacheKey struct {
-	environment *RuleEnvironment
-	key         any
-}
+import "github.com/web-infra-dev/rslint/internal/program"
 
 // CachedByEnvironment shares immutable configuration-derived values across
 // files using the same environment and Program generation. Keys must include
@@ -16,5 +13,5 @@ func CachedByEnvironment[T any](ctx RuleContext, key any, build func() T) T {
 	if ctx.fileCache == nil || ctx.fileCache.environment == nil {
 		return build()
 	}
-	return CachedByProgram(ctx, environmentCacheKey{ctx.fileCache.environment, key}, build)
+	return program.CachedScoped(ctx.Program(), ctx.fileCache.environment, key, build)
 }

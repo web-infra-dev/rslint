@@ -3,6 +3,7 @@ package reactutil
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
@@ -78,6 +79,80 @@ func newJSXReturnCache() *jsxReturnCache {
 	return &jsxReturnCache{entries: make(map[jsxReturnQuery]bool, 8)}
 }
 
+// JSXReturnMatcher binds JSX-return queries to ctx's per-file cache (matching
+// NewCreateElementCallMatcher) while using scopes strictly for variable/name
+// resolution. Contexts without a FileCache evaluate directly without
+// allocating a cache map.
+type JSXReturnMatcher struct {
+	ctx    rule.RuleContext
+	pragma string
+	tc     *checker.Checker
+	scopes scopeAnalysis.Provider
+	ready  bool
+}
+
+// NewJSXReturnMatcher creates a per-file JSX-return matcher for ctx. Pass an
+// empty pragma to default to "React".
+func NewJSXReturnMatcher(
+	ctx rule.RuleContext,
+	pragma string,
+	scopes scopeAnalysis.Provider,
+) JSXReturnMatcher {
+	if pragma == "" {
+		pragma = DefaultReactPragma
+	}
+	return JSXReturnMatcher{
+		ctx:    ctx,
+		pragma: pragma,
+		tc:     ctx.TypeChecker,
+		scopes: scopes,
+		ready:  true,
+	}
+}
+
+// WithChecker overrides the TypeChecker used by m (e.g. nil for syntax-only
+// tests or an explicit checker handle).
+func (m JSXReturnMatcher) WithChecker(tc *checker.Checker) JSXReturnMatcher {
+	m.tc = tc
+	return m
+}
+
+// ReturnsJSX reports whether fn strictly returns JSX (null alone excluded).
+func (m JSXReturnMatcher) ReturnsJSX(fn *ast.Node) bool {
+	return m.query(fn, false)
+}
+
+// ReturnsJSXOrNull reports whether fn returns JSX or null.
+func (m JSXReturnMatcher) ReturnsJSXOrNull(fn *ast.Node) bool {
+	return m.query(fn, true)
+}
+
+func (m JSXReturnMatcher) query(fn *ast.Node, acceptNull bool) bool {
+	if fn == nil {
+		return false
+	}
+	pragma := m.pragma
+	if pragma == "" {
+		pragma = DefaultReactPragma
+	}
+	if !m.ready || !m.ctx.HasFileCache() {
+		return computeFunctionReturnsJSX(fn, acceptNull, pragma, m.tc, m.scopes)
+	}
+	cache := rule.CachedByFile(m.ctx, jsxReturnCacheKey{}, newJSXReturnCache)
+	query := jsxReturnQuery{
+		fn:         fn,
+		pragma:     pragma,
+		tc:         m.tc,
+		acceptNull: acceptNull,
+	}
+	if result, ok := cache.entries[query]; ok {
+		return result
+	}
+	result := computeFunctionReturnsJSX(fn, acceptNull, pragma, m.tc, m.scopes)
+	cache.entries[query] = result
+	return result
+}
+
 func functionReturnsJSXInternal(
 	fn *ast.Node,
 	acceptNull bool,
@@ -91,22 +166,7 @@ func functionReturnsJSXInternal(
 	if pragma == "" {
 		pragma = DefaultReactPragma
 	}
-	if !scopes.HasFileCache() {
-		return computeFunctionReturnsJSX(fn, acceptNull, pragma, tc, scopes)
-	}
-	cache := scopeAnalysis.CachedByFile(scopes, jsxReturnCacheKey{}, newJSXReturnCache)
-	query := jsxReturnQuery{
-		fn:         fn,
-		pragma:     pragma,
-		tc:         tc,
-		acceptNull: acceptNull,
-	}
-	if result, ok := cache.entries[query]; ok {
-		return result
-	}
-	result := computeFunctionReturnsJSX(fn, acceptNull, pragma, tc, scopes)
-	cache.entries[query] = result
-	return result
+	return computeFunctionReturnsJSX(fn, acceptNull, pragma, tc, scopes)
 }
 
 func computeFunctionReturnsJSX(
