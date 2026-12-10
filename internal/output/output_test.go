@@ -5,15 +5,19 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"go/scanner"
+	"go/token"
 	"io"
 	"math"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"text/template"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -1067,29 +1071,203 @@ func TestRenderReturnsWriterError(t *testing.T) {
 		})
 	}
 
-	// Genuinely distinct primary and flush errors must both be preserved.
+	// An io.Writer may return an error struct containing an interface whose
+	// dynamic value is a slice (e.g. template.ExecError wrapping scanner.ErrorList).
+	// Comparing two such values panics at runtime, so Render must never pass
+	// arbitrary destination errors as the target of errors.Is.
+	var list scanner.ErrorList
+	list.Add(token.Position{}, "sink closed")
+	nonComparableErr := template.ExecError{Name: "sink", Err: list}
+	smallDiag, _ := createOutputTestDiagnostic(t, SeverityError)
+	smallDiag.FilePath = largeDiag.FilePath
+	smallReport := newTestReport([]Diagnostic{smallDiag}, Summary{})
+	for _, reportCase := range []struct {
+		name   string
+		report Report
+	}{
+		{name: "oversized", report: largeReport},
+		{name: "buffered", report: smallReport},
+	} {
+		for _, format := range []Format{FormatDefault, FormatJSONLine, FormatGitHub, FormatGitLab} {
+			t.Run("non_comparable_"+reportCase.name+"_"+format.String(), func(t *testing.T) {
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				_ = reader.CloseWithError(nonComparableErr)
+				gotErr := renderTest(writer, reportCase.report, Outcome{Kind: OutcomeDiagnosticsFailed}, Options{
+					Format:           format,
+					CurrentDirectory: currentDir,
+					CaseSensitivity:  tspath.CaseSensitive,
+				})
+				var execErr template.ExecError
+				if !errors.As(gotErr, &execErr) {
+					t.Fatalf("Render(%s) error = %T (%v), want template.ExecError", format, gotErr, gotErr)
+				}
+				if gotErr.Error() != nonComparableErr.Error() {
+					t.Fatalf("Render(%s) error = %q, want %q", format, gotErr.Error(), nonComparableErr.Error())
+				}
+			})
+		}
+	}
+
+	// Genuinely distinct formatter/encoding and flush errors must both be
+	// preserved without comparing destination error values.
 	primaryErr := errors.New("encode failed")
-	flushErr := errors.New("flush failed")
-	buffered := bufio.NewWriter(failingWriter{err: flushErr})
+	sink := stickyErrorWriter{dst: failingWriter{err: nonComparableErr}}
+	buffered := bufio.NewWriter(&sink)
 	if _, writeErr := buffered.WriteString("pending"); writeErr != nil {
 		t.Fatal(writeErr)
 	}
-	joined := joinFlushError(primaryErr, buffered)
-	if !errors.Is(joined, primaryErr) || !errors.Is(joined, flushErr) {
-		t.Fatalf("joinFlushError(%v, flush=%v) = %v, want both errors preserved", primaryErr, flushErr, joined)
+	joined := finishAfterFormatterError(primaryErr, buffered, &sink)
+	var joinedExecErr template.ExecError
+	if !errors.Is(joined, primaryErr) || !errors.As(joined, &joinedExecErr) {
+		t.Fatalf("finishAfterFormatterError(%v, flush=%v) = %v, want both errors preserved", primaryErr, nonComparableErr, joined)
+	}
+}
+
+func emitLargeThenSmallRowForRetentionTest(t *testing.T, selected formatter) {
+	t.Helper()
+	// Use a 4 KiB render buffer so any 1 MiB scratch buffer retained on the
+	// formatter itself (e.g. bytes.Buffer, *bytes.Buffer, or []byte) stands out
+	// clearly in both value-graph capacity and live heap measurements.
+	writer := bufio.NewWriterSize(io.Discard, 4096)
+	if err := selected.begin(writer, Report{}, true); err != nil {
+		t.Fatal(err)
+	}
+	large := Diagnostic{
+		RuleName: "large-rule",
+		FilePath: "/repo/a.ts",
+		Message:  strings.Clone(strings.Repeat("m", 1<<20)),
+		Severity: SeverityError,
+		Start:    Position{Line: 0, Column: 0},
+		End:      Position{Line: 0, Column: 5},
+	}
+	if err := selected.diagnostic(writer, &large, "a.ts"); err != nil {
+		t.Fatal(err)
+	}
+	large = Diagnostic{}
+
+	small := Diagnostic{
+		RuleName: "small-rule",
+		FilePath: "/repo/b.ts",
+		Message:  strings.Repeat("s", 140),
+		Severity: SeverityWarning,
+		Start:    Position{Line: 1, Column: 2},
+		End:      Position{Line: 1, Column: 6},
+	}
+	if err := selected.diagnostic(writer, &small, "b.ts"); err != nil {
+		t.Fatal(err)
+	}
+	if err := selected.finish(writer, Report{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertNoLargeRetainedFormatterBuffers(
+	t *testing.T,
+	value reflect.Value,
+	visited map[uintptr]bool,
+	path string,
+) {
+	t.Helper()
+	if !value.IsValid() {
+		return
+	}
+	const maxRetainedBufferBytes = 4096
+	switch value.Kind() {
+	case reflect.Pointer:
+		if value.IsNil() {
+			return
+		}
+		ptr := value.Pointer()
+		if ptr != 0 {
+			if visited[ptr] {
+				return
+			}
+			visited[ptr] = true
+		}
+		assertNoLargeRetainedFormatterBuffers(t, value.Elem(), visited, path+"*")
+	case reflect.Interface:
+		if value.IsNil() {
+			return
+		}
+		assertNoLargeRetainedFormatterBuffers(t, value.Elem(), visited, path)
+	case reflect.Struct:
+		typ := value.Type()
+		for i := range value.NumField() {
+			assertNoLargeRetainedFormatterBuffers(t, value.Field(i), visited, path+"."+typ.Field(i).Name)
+		}
+	case reflect.Slice:
+		elemBytes := int(value.Type().Elem().Size())
+		if capBytes := value.Cap() * elemBytes; capBytes > maxRetainedBufferBytes {
+			t.Fatalf("%s retains slice capacity of %d bytes (want <= %d)", path, capBytes, maxRetainedBufferBytes)
+		}
+		for i := range value.Len() {
+			assertNoLargeRetainedFormatterBuffers(t, value.Index(i), visited, path+"[]")
+		}
+	case reflect.String:
+		if value.Len() > maxRetainedBufferBytes {
+			t.Fatalf("%s retains string of %d bytes (want <= %d)", path, value.Len(), maxRetainedBufferBytes)
+		}
+	case reflect.Map:
+		if value.IsNil() {
+			return
+		}
+		iter := value.MapRange()
+		for iter.Next() {
+			assertNoLargeRetainedFormatterBuffers(t, iter.Key(), visited, path+"{key}")
+			assertNoLargeRetainedFormatterBuffers(t, iter.Value(), visited, path+"{val}")
+		}
 	}
 }
 
 func TestMachineJSONFormattersDoNotRetainLargeRowBuffers(t *testing.T) {
-	assertNoBufferField := func(t *testing.T, v any) {
-		t.Helper()
-		typ := reflect.TypeOf(v).Elem()
-		for i := range typ.NumField() {
-			field := typ.Field(i)
-			if field.Type == reflect.TypeFor[bytes.Buffer]() {
-				t.Fatalf("%s retains scratch bytes.Buffer field %q", typ.Name(), field.Name)
+	const (
+		formatterCount   = 16
+		maxRetainedBytes = 2 << 20 // 16 retained 1 MiB scratch buffers would hold >= 16 MiB
+	)
+	for _, format := range []Format{FormatJSONLine, FormatGitLab} {
+		t.Run("retention_"+format.String(), func(t *testing.T) {
+			formatters := make([]formatter, formatterCount)
+			for i := range formatters {
+				selected, err := newFormatter(Options{Format: format})
+				if err != nil {
+					t.Fatal(err)
+				}
+				formatters[i] = selected
 			}
-		}
+
+			runtime.GC()
+			runtime.GC()
+			var before runtime.MemStats
+			runtime.ReadMemStats(&before)
+
+			for _, selected := range formatters {
+				emitLargeThenSmallRowForRetentionTest(t, selected)
+			}
+
+			runtime.GC()
+			runtime.GC()
+			var after runtime.MemStats
+			runtime.ReadMemStats(&after)
+
+			for i, selected := range formatters {
+				assertNoLargeRetainedFormatterBuffers(
+					t,
+					reflect.ValueOf(selected),
+					make(map[uintptr]bool),
+					format.String()+"["+strconv.Itoa(i)+"]",
+				)
+			}
+			runtime.KeepAlive(formatters)
+
+			if retained := int64(after.HeapAlloc) - int64(before.HeapAlloc); retained > maxRetainedBytes {
+				t.Fatalf("%s retained %d bytes on live heap across %d formatters after 1 MiB row, want <= %d",
+					format, retained, formatterCount, maxRetainedBytes)
+			}
+		})
 	}
 
 	largeMessage := strings.Repeat("m", 1<<20)
@@ -1113,14 +1291,9 @@ func TestMachineJSONFormattersDoNotRetainLargeRowBuffers(t *testing.T) {
 		},
 	}
 
-	jsonLine := newJSONLineFormatter()
-	assertNoBufferField(t, jsonLine)
-	gitlab := newGitLabFormatter()
-	assertNoBufferField(t, gitlab)
-
 	report := NewReport(ModeLint, diagnostics, Counts{Errors: 1, LintErrors: 1, Warnings: 1}, nil, Outcome{Kind: OutcomeDiagnosticsFailed})
 	for _, format := range []Format{FormatJSONLine, FormatGitLab} {
-		t.Run(format.String(), func(t *testing.T) {
+		t.Run("serialize_"+format.String(), func(t *testing.T) {
 			var out bytes.Buffer
 			if err := Render(&out, report, Options{
 				Format:           format,

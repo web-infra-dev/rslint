@@ -44,11 +44,7 @@ type trimTrailingNewlineWriter struct {
 }
 
 func (w *trimTrailingNewlineWriter) Write(p []byte) (int, error) {
-	trimmed := bytes.TrimSuffix(p, []byte{'\n'})
-	n, err := w.dst.Write(trimmed)
-	if err != nil {
-		return n, err
-	}
+	_, _ = w.dst.Write(bytes.TrimSuffix(p, []byte{'\n'}))
 	return len(p), nil
 }
 
@@ -73,7 +69,8 @@ func (f *gitlabFormatter) bindWriter(w *bufio.Writer) {
 
 func (f *gitlabFormatter) begin(w *bufio.Writer, _ Report, _ bool) error {
 	f.bindWriter(w)
-	return w.WriteByte('[')
+	_ = w.WriteByte('[')
+	return nil
 }
 
 func (f *gitlabFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, relativePath string) error {
@@ -104,9 +101,7 @@ func (f *gitlabFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, re
 	}
 
 	if f.wrote > 0 {
-		if err := w.WriteByte(','); err != nil {
-			return err
-		}
+		_ = w.WriteByte(',')
 	}
 	if err := f.enc.Encode(&f.issue); err != nil {
 		return err
