@@ -42,10 +42,34 @@ func (p *Program) WithExternalReadTracker(tracker *ExternalReadTracker) *Program
 	return &view
 }
 
-func (p *Program) noteExternalRead() {
+func (p *Program) noteProgramASTRead() {
 	if p != nil && p.externalTracker != nil {
-		p.externalTracker.count.Add(1)
+		p.externalTracker.programAST.Add(1)
 	}
+}
+
+func (p *Program) noteExternalFSRead() {
+	if p != nil && p.externalTracker != nil {
+		p.externalTracker.externalFS.Add(1)
+	}
+}
+
+// SetMetadataGeneration tags p's immutable source generation with an opaque
+// loader-owned metadata provenance token indicating which unbroken config and
+// package.json cache lineage constructed p.
+func (p *Program) SetMetadataGeneration(token *byte) {
+	if p.IsValid() && p.cache != nil {
+		p.cache.metadataGeneration.Store(token)
+	}
+}
+
+// MetadataGeneration returns the loader-assigned metadata provenance token for
+// p, or nil when p was constructed outside a reusable loader Session.
+func (p *Program) MetadataGeneration() *byte {
+	if !p.IsValid() || p.cache == nil {
+		return nil
+	}
+	return p.cache.metadataGeneration.Load()
 }
 
 // sourceBackend is the private Adapter side of the facade. It intentionally
@@ -78,6 +102,7 @@ type sourceBackend interface {
 	contentMapperExtensions() []string
 	packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string
 	sourceFilePackageNames() []PackageNameEntry
+	resolutionSnapshot() ResolutionSnapshot
 }
 
 // typeBackend is an optional private capability adapter. Its absence is not a
@@ -196,7 +221,7 @@ func (p *Program) SourceFiles() []*ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
-	p.noteExternalRead()
+	p.noteProgramASTRead()
 	return p.source.sourceFiles()
 }
 
@@ -206,7 +231,7 @@ func (p *Program) RootFileNames() []string {
 	if !p.IsValid() {
 		return nil
 	}
-	p.noteExternalRead()
+	p.noteProgramASTRead()
 	return p.source.rootFileNames()
 }
 
@@ -245,7 +270,7 @@ func (p *Program) ResolutionProjectFor(sourceFile *ast.SourceFile) (module.Resol
 	if !p.IsValid() || sourceFile == nil {
 		return nil, nil, ""
 	}
-	p.noteExternalRead()
+	p.noteExternalFSRead()
 	redirect, fileName := p.source.resolutionRedirect(sourceFile)
 	return redirect, module.GetCompilerOptionsWithRedirect(p.source.compilerOptions(), redirect), fileName
 }
@@ -263,7 +288,7 @@ func (p *Program) FS() vfs.FS {
 	if !p.IsValid() {
 		return nil
 	}
-	p.noteExternalRead()
+	p.noteExternalFSRead()
 	return p.source.fileSystem()
 }
 
@@ -285,7 +310,7 @@ func (p *Program) NearestPackageJSONDirectory(directory string) string {
 	if !p.IsValid() {
 		return ""
 	}
-	p.noteExternalRead()
+	p.noteExternalFSRead()
 	return p.source.nearestPackageJSONDirectory(directory)
 }
 
@@ -293,7 +318,7 @@ func (p *Program) FileExists(path string) bool {
 	if !p.IsValid() {
 		return false
 	}
-	p.noteExternalRead()
+	p.noteExternalFSRead()
 	return p.source.fileExists(path)
 }
 
@@ -308,7 +333,7 @@ func (p *Program) GetResolvedModule(sourceFile ast.HasFileName, moduleName strin
 	if !p.ownsSourceReference(sourceFile) {
 		return nil
 	}
-	p.noteExternalRead()
+	p.noteExternalFSRead()
 	return p.source.resolvedModule(sourceFile, moduleName, mode)
 }
 
@@ -324,7 +349,7 @@ func (p *Program) ResolveModuleName(moduleName string, containingFile string, mo
 	if !p.IsValid() {
 		return nil
 	}
-	p.noteExternalRead()
+	p.noteExternalFSRead()
 	return p.source.resolveModuleName(moduleName, containingFile, mode)
 }
 
@@ -332,7 +357,7 @@ func (p *Program) GetSourceFileForResolvedModule(fileName string) *ast.SourceFil
 	if !p.IsValid() {
 		return nil
 	}
-	p.noteExternalRead()
+	p.noteExternalFSRead()
 	if file := p.source.sourceFileByPath(tspath.PathKey(fileName)); file != nil {
 		return file
 	}
@@ -349,7 +374,7 @@ func (p *Program) GetSourceFile(fileName string) *ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
-	p.noteExternalRead()
+	p.noteProgramASTRead()
 	return p.lookupSourceFileRaw(fileName)
 }
 
@@ -657,7 +682,7 @@ func (p *Program) PackageNamesForSourceFile(file *ast.SourceFile) []string {
 	if !p.OwnsSourceFile(file) {
 		return nil
 	}
-	p.noteExternalRead()
+	p.noteExternalFSRead()
 	names := Cached(p, packageNamesCacheKey{}, func() map[tspath.PathKey][]string {
 		return p.source.packageNamesBySourceFile(p.GetSourceFileForResolvedModule)
 	})
@@ -671,7 +696,7 @@ func (p *Program) SourceFilePackageNames() []PackageNameEntry {
 	if !p.IsValid() {
 		return nil
 	}
-	p.noteExternalRead()
+	p.noteExternalFSRead()
 	return Cached(p, orderedPackageNamesCacheKey{}, func() []PackageNameEntry {
 		return p.source.sourceFilePackageNames()
 	})

@@ -446,6 +446,9 @@ func (s *Session) appendCompatibilityPrograms(
 		if err != nil {
 			return fmt.Errorf("adapt source-only Program: %w", err)
 		}
+		if s.reuseASTsEnabled() {
+			sourceProgram.SetMetadataGeneration(s.metadataGenerationToken())
+		}
 		binding.Programs = append(binding.Programs, sourceProgram)
 		binding.TargetsByProgram = append(binding.TargetsByProgram, nil)
 		for _, target := range group {
@@ -590,6 +593,9 @@ func (s *Session) appendSortedRootGroupWithCache(
 	})
 	if err != nil {
 		return err
+	}
+	if s.reuseASTsEnabled() {
+		rootProgram.SetMetadataGeneration(s.metadataGenerationToken())
 	}
 	binding.Programs = append(binding.Programs, rootProgram)
 	files := rootProgram.SourceFiles()

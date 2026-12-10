@@ -3029,3 +3029,190 @@ func BenchmarkCLISinglePassNoFix(b *testing.B) {
 		}
 	}
 }
+
+func TestCLIFixTypeCheckReportsTS2322AfterSymlinkedPackageImportsRemap(t *testing.T) {
+	runScenario := func(t *testing.T, disableParseCache bool) (int, string, int, string) {
+		t.Helper()
+		if disableParseCache {
+			t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "1")
+		}
+		realDir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := tspath.NormalizePath(realDir)
+		manifestPath := tspath.ResolvePath(root, "manifest.js")
+		pkgPath := tspath.ResolvePath(root, "package.json")
+		appPath := tspath.ResolvePath(root, "app.ts")
+		strPath := tspath.ResolvePath(root, "str.ts")
+		numPath := tspath.ResolvePath(root, "num.ts")
+		tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+		manifestTSConfigPath := tspath.ResolvePath(root, "tsconfig.manifest.json")
+
+		initialManifest := "{\"name\":\"cli-subpath-remap\",\"imports\":{\"#value\":\"./str.ts\"}}\n"
+		fixedManifest := "{\"name\":\"cli-subpath-remap\",\"imports\":{\"#value\":\"./num.ts\"}}\n"
+		for path, content := range map[string]string{
+			pkgPath:              initialManifest,
+			tsconfigPath:         `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true},"files":["str.ts","num.ts","app.ts"]}`,
+			manifestTSConfigPath: `{"compilerOptions":{"resolveJsonModule":true},"files":["package.json"]}`,
+			appPath:              "import { v } from '#value';\nexport const s: string = v;\n",
+			strPath:              "export const v = 'ok';\n",
+			numPath:              "export const v = 42;\n",
+		} {
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(pkgPath, manifestPath); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+
+		catalog := func() *discovery.ConfigCatalog {
+			return &discovery.ConfigCatalog{
+				Configs: map[string]rslintconfig.RslintConfig{
+					root: {
+						{
+							Files: []string{"**/*.ts"},
+							LanguageOptions: &rslintconfig.LanguageOptions{
+								ParserOptions: &rslintconfig.ParserOptions{
+									Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+								},
+							},
+							Rules: rslintconfig.Rules{"no-debugger": "error"},
+						},
+						{
+							Files: []string{"manifest.js"},
+							LanguageOptions: &rslintconfig.LanguageOptions{
+								ParserOptions: &rslintconfig.ParserOptions{
+									Project: rslintconfig.ProjectPaths{"./tsconfig.manifest.json"},
+								},
+							},
+							Plugins: []string{"manifest-fixer"},
+							Rules:   rslintconfig.Rules{"manifest-fixer/remap": "error"},
+						},
+					},
+				},
+				EslintPlugins: []rslintconfig.EslintPluginEntry{{
+					Prefix:    "manifest-fixer",
+					RuleNames: []string{"remap"},
+				}},
+				Explicit: true,
+			}
+		}
+		dispatcher := linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+			results := make([]linter.EslintPluginFileResult, len(req.Files))
+			for i, f := range req.Files {
+				results[i].FilePath = f.Path
+				text := estree.SourceText(t, f.Frame)
+				normPath := tspath.NormalizePath(f.Path)
+				if (normPath == manifestPath || normPath == pkgPath) && strings.Contains(text, "./str.ts") {
+					idx := strings.Index(text, "./str.ts")
+					end := idx + len("./str.ts")
+					results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+						RuleName: "manifest-fixer/remap",
+						Message:  "remap #value to ./num.ts",
+						StartPos: idx,
+						EndPos:   end,
+						Fixes: []linter.EslintPluginFix{{
+							Range: [2]int{idx, end},
+							Text:  "./num.ts",
+						}},
+					}}
+				}
+			}
+			return &linter.EslintPluginLintResult{Results: results}, nil
+		})
+
+		fixCode, fixStdout, fixStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+			ConfigCatalog: catalog(),
+			Fix:           true,
+			TypeCheck:     true,
+			Format:        "jsonline",
+			NoColor:       true,
+		}, dispatcher)
+		writtenManifest, err := os.ReadFile(pkgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(writtenManifest) != fixedManifest {
+			t.Fatalf("package.json after --fix = %q, want %q (code=%d out=%q)", string(writtenManifest), fixedManifest, fixCode, fixStdout+fixStderr)
+		}
+
+		freshCode, freshStdout, freshStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+			ConfigCatalog: catalog(),
+			Fix:           false,
+			TypeCheck:     true,
+			Format:        "jsonline",
+			NoColor:       true,
+		}, dispatcher)
+		return fixCode, fixStdout + fixStderr, freshCode, freshStdout + freshStderr
+	}
+
+	fixCode, fixOut, freshCode, freshOut := runScenario(t, false)
+	noCacheCode, noCacheOut, _, _ := runScenario(t, true)
+
+	if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
+		t.Fatalf("rslint --fix --type-check missed TS2322: code=%d out=%q", fixCode, fixOut)
+	}
+	if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
+		t.Fatalf("fresh rslint --type-check missed TS2322: code=%d out=%q", freshCode, freshOut)
+	}
+	if noCacheCode != 1 || !strings.Contains(noCacheOut, "TS2322") {
+		t.Fatalf("RSLINT_DISABLE_PARSE_CACHE=1 rslint --fix --type-check missed TS2322: code=%d out=%q", noCacheCode, noCacheOut)
+	}
+}
+
+func TestCLIFixUntouchedScriptProjectWithNoUnusedVarsRunsOnce(t *testing.T) {
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := tspath.NormalizePath(realDir)
+	for _, sub := range []string{"pkg-edit", "pkg-script"} {
+		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	editPath := tspath.ResolvePath(root, "pkg-edit/edit.ts")
+	scriptPath := tspath.ResolvePath(root, "pkg-script/script.ts")
+	for rel, content := range map[string]string{
+		"pkg-edit/tsconfig.json":   `{"compilerOptions":{"strict":true},"files":["edit.ts"]}`,
+		"pkg-edit/edit.ts":         "export let value = 1;\nexport const next = value + 1;\n",
+		"pkg-script/tsconfig.json": `{"compilerOptions":{"strict":true},"files":["script.ts"]}`,
+		"pkg-script/script.ts":     "const topLevelUnusedInScript = 1;\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+		ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
+			Files: []string{"pkg-edit/**/*.ts", "pkg-script/**/*.ts"},
+			LanguageOptions: &rslintconfig.LanguageOptions{
+				ParserOptions: &rslintconfig.ParserOptions{
+					Project: rslintconfig.ProjectPaths{"./pkg-edit/tsconfig.json", "./pkg-script/tsconfig.json"},
+				},
+			},
+			Plugins: []string{"@typescript-eslint"},
+			Rules: rslintconfig.Rules{
+				"prefer-const":                      "error",
+				"@typescript-eslint/no-unused-vars": "error",
+			},
+		}}),
+		Fix:     true,
+		Format:  "jsonline",
+		NoColor: true,
+	})
+	out := stdout + stderr
+	if code != 1 || !strings.Contains(out, "@typescript-eslint/no-unused-vars") {
+		t.Fatalf("expected unused-vars diagnostic on script.ts after fixing edit.ts: code=%d out=%q", code, out)
+	}
+	gotEdit, err := os.ReadFile(editPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(gotEdit), "export const value = 1;") {
+		t.Fatalf("edit.ts was not autofixed: %q (script=%s)", string(gotEdit), scriptPath)
+	}
+}

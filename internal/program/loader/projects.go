@@ -371,7 +371,7 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 	}
 	return ProjectSet{
 		compilerPrograms: compilerPrograms,
-		programs:         lintprogram.NewOwnedFromCompilers(compilerPrograms),
+		programs:         s.wrapCompilerPrograms(compilerPrograms),
 		configOrders:     orders,
 		targetProjects:   plan.targetProjects,
 	}, nil

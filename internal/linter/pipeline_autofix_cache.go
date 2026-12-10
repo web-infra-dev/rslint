@@ -24,19 +24,23 @@ import (
 //     immune to pointer-reuse (ABA) hazards.
 //   - Tier 1 (Untouched Program): replays native diagnostics, executedRules,
 //     and NoEmitDiagnostics only when the Program's entire SourceFiles() slice,
-//     CompilerOptions.Equals, working directory, checker capability, target
-//     list, rule-set identities, SourceFileMetadata, projected target paths,
-//     and any observed BOM flags are 100% unchanged, disjoint from
-//     round.ChangedPaths, and no rule on the Program performed external
-//     Program/VFS/module reads when files changed.
+//     CompilerOptions.Equals, loader metadata provenance, compiler/parser
+//     ResolutionSnapshot (module, type-directive, package-scope, redirect, and
+//     config/program resolution diagnostics), working directory, checker
+//     capability, target list, rule-set identities, SourceFileMetadata,
+//     projected target paths, and any observed BOM flags are 100% unchanged,
+//     disjoint from round.ChangedPaths, and no rule on the Program performed
+//     external Program VFS/package/module reads when files changed. Rules that
+//     only enumerated the Program's owned AST/root universe remain eligible
+//     once SourceFiles() and RootFileNames() match.
 //   - Tier 2 (Pure-Syntax Checker-Free File): within a touched checker-free
 //     Program (!CanProvideProgramDiagnostics()), replays an individual target's
 //     native diagnostics only when its *ast.SourceFile pointer, rule-set
 //     identity, working directory, CompilerOptions.Equals, SourceFileMetadata,
 //     projected target path, and observed BOM flag are unchanged, the target is
 //     absent from round.ChangedPaths, its native rule set declares neither
-//     RequiresTypeInfo nor RequiresCrossFileAST, and no rule queried external
-//     Program/VFS/module state on that file.
+//     RequiresTypeInfo nor RequiresCrossFileAST, and no rule queried cross-file
+//     Program ASTs or external VFS/package/module state on that file.
 type autofixNativeCache struct {
 	prev         *autofixObservationSnapshot
 	pending      *autofixObservationRecorder
@@ -65,27 +69,32 @@ type autofixRuleSetKey struct {
 }
 
 type autofixProgramRecord struct {
-	cwd                     string
-	typed                   bool
-	anyExternalReadObserved bool
-	options                 *core.CompilerOptions
-	sourceFiles             []weak.Pointer[ast.SourceFile]
-	files                   []autofixFileRecord
-	executedRules           map[string]struct{}
-	typeDiagnostics         []collectedTypeCheckDiagnostic
+	cwd                       string
+	typed                     bool
+	anyProgramASTReadObserved bool
+	anyExternalFSReadObserved bool
+	metadataGeneration        *byte
+	options                   *core.CompilerOptions
+	resolution                program.ResolutionSnapshot
+	rootFileNames             []string
+	sourceFiles               []weak.Pointer[ast.SourceFile]
+	files                     []autofixFileRecord
+	executedRules             map[string]struct{}
+	typeDiagnostics           []collectedTypeCheckDiagnostic
 }
 
 type autofixFileRecord struct {
-	file                 weak.Pointer[ast.SourceFile]
-	targetPath           string
-	rulesKey             autofixRuleSetKey
-	metadata             ast.SourceFileMetaData
-	hasTypeChecker       bool
-	syntaxError          bool
-	bomObserved          bool
-	hadBOM               bool
-	externalReadObserved bool
-	diagnostics          []cachedRuleDiagnostic
+	file                   weak.Pointer[ast.SourceFile]
+	targetPath             string
+	rulesKey               autofixRuleSetKey
+	metadata               ast.SourceFileMetaData
+	hasTypeChecker         bool
+	syntaxError            bool
+	bomObserved            bool
+	hadBOM                 bool
+	programASTReadObserved bool
+	externalFSReadObserved bool
+	diagnostics            []cachedRuleDiagnostic
 }
 
 type autofixPureFileKey struct {
@@ -138,7 +147,8 @@ func finishAutofixFileRun(
 		rec.bomObserved = true
 		rec.hadBOM = sourceBOM.Value()
 	}
-	rec.externalReadObserved = state.tracker.Observed()
+	rec.programASTReadObserved = state.tracker.ObservedProgramAST()
+	rec.externalFSReadObserved = state.tracker.ObservedExternalFS()
 	rec.diagnostics = state.recorded
 }
 
@@ -279,11 +289,19 @@ func (c *autofixNativeCache) matchUntouchedProgram(
 		return nil
 	}
 	options := prog.Options()
+	metadataGen := prog.MetadataGeneration()
 	hasChanges := len(c.changedPaths) > 0
+	var rootNamesLoaded bool
+	var rootNames []string
+	var resolutionLoaded bool
+	var resolution program.ResolutionSnapshot
 
 candidateLoop:
 	for _, candidate := range candidates {
-		if hasChanges && candidate.anyExternalReadObserved {
+		if hasChanges && candidate.anyExternalFSReadObserved {
+			continue
+		}
+		if candidate.metadataGeneration != metadataGen {
 			continue
 		}
 		if len(candidate.files) != len(plan.files) || !candidate.options.Equals(options) {
@@ -301,6 +319,15 @@ candidateLoop:
 				if projected := projectTargetPath(targetPath, rawPath); projected != rawPath && c.isChangedPath(projected) {
 					continue candidateLoop
 				}
+			}
+		}
+		if candidate.anyProgramASTReadObserved {
+			if !rootNamesLoaded {
+				rootNames = prog.RootFileNames()
+				rootNamesLoaded = true
+			}
+			if !slices.Equal(candidate.rootFileNames, rootNames) {
+				continue
 			}
 		}
 		for i := range plan.files {
@@ -324,6 +351,13 @@ candidateLoop:
 					continue candidateLoop
 				}
 			}
+		}
+		if !resolutionLoaded {
+			resolution = prog.ResolutionSnapshot()
+			resolutionLoaded = true
+		}
+		if !candidate.resolution.Equals(resolution) {
+			continue
 		}
 		return candidate
 	}
@@ -379,16 +413,19 @@ type autofixObservationRecorder struct {
 }
 
 type autofixProgramSlot struct {
-	reused        *autofixProgramRecord
-	cwd           string
-	typed         bool
-	options       *core.CompilerOptions
-	sourceFiles   []weak.Pointer[ast.SourceFile]
-	reusableFiles []*autofixPureFileRecord
-	recordedFiles []autofixFileRecord
-	pureCandidate []bool
-	executedRules map[string]struct{}
-	typeDiags     []collectedTypeCheckDiagnostic
+	reused             *autofixProgramRecord
+	cwd                string
+	typed              bool
+	metadataGeneration *byte
+	options            *core.CompilerOptions
+	resolution         program.ResolutionSnapshot
+	rootFileNames      []string
+	sourceFiles        []weak.Pointer[ast.SourceFile]
+	reusableFiles      []*autofixPureFileRecord
+	recordedFiles      []autofixFileRecord
+	pureCandidate      []bool
+	executedRules      map[string]struct{}
+	typeDiags          []collectedTypeCheckDiagnostic
 }
 
 func (c *autofixNativeCache) beginObservation(
@@ -446,12 +483,15 @@ func (c *autofixNativeCache) beginObservation(
 			}
 		}
 		slot := autofixProgramSlot{
-			cwd:           prog.CurrentDirectory(),
-			typed:         prog.CanProvideProgramDiagnostics(),
-			options:       prog.Options(),
-			sourceFiles:   weakSources,
-			recordedFiles: make([]autofixFileRecord, len(progPlan.files)),
-			pureCandidate: make([]bool, len(progPlan.files)),
+			cwd:                prog.CurrentDirectory(),
+			typed:              prog.CanProvideProgramDiagnostics(),
+			metadataGeneration: prog.MetadataGeneration(),
+			options:            prog.Options(),
+			resolution:         prog.ResolutionSnapshot(),
+			rootFileNames:      prog.RootFileNames(),
+			sourceFiles:        weakSources,
+			recordedFiles:      make([]autofixFileRecord, len(progPlan.files)),
+			pureCandidate:      make([]bool, len(progPlan.files)),
 		}
 		checkPureReuse := canReuse && !slot.typed
 		for fileIdx := range progPlan.files {
@@ -508,22 +548,33 @@ func (c *autofixNativeCache) commitPending() {
 		if slot.reused != nil {
 			record = slot.reused
 		} else {
-			anyExternal := false
+			anyProgramAST := false
+			anyExternalFS := false
 			for fileIdx := range slot.recordedFiles {
-				if slot.recordedFiles[fileIdx].externalReadObserved {
-					anyExternal = true
-					break
+				if slot.recordedFiles[fileIdx].programASTReadObserved {
+					anyProgramAST = true
+				}
+				if slot.recordedFiles[fileIdx].externalFSReadObserved {
+					anyExternalFS = true
 				}
 			}
+			var retainedRoots []string
+			if anyProgramAST {
+				retainedRoots = slot.rootFileNames
+			}
 			record = &autofixProgramRecord{
-				cwd:                     slot.cwd,
-				typed:                   slot.typed,
-				anyExternalReadObserved: anyExternal,
-				options:                 slot.options,
-				sourceFiles:             slot.sourceFiles,
-				files:                   slot.recordedFiles,
-				executedRules:           slot.executedRules,
-				typeDiagnostics:         slot.typeDiags,
+				cwd:                       slot.cwd,
+				typed:                     slot.typed,
+				anyProgramASTReadObserved: anyProgramAST,
+				anyExternalFSReadObserved: anyExternalFS,
+				metadataGeneration:        slot.metadataGeneration,
+				options:                   slot.options,
+				resolution:                slot.resolution,
+				rootFileNames:             retainedRoots,
+				sourceFiles:               slot.sourceFiles,
+				files:                     slot.recordedFiles,
+				executedRules:             slot.executedRules,
+				typeDiagnostics:           slot.typeDiags,
 			}
 		}
 		var first weak.Pointer[ast.SourceFile]
@@ -541,7 +592,7 @@ func (c *autofixNativeCache) commitPending() {
 		if !record.typed {
 			for fileIdx := range record.files {
 				fRec := &record.files[fileIdx]
-				if fRec.externalReadObserved {
+				if fRec.externalFSReadObserved || fRec.programASTReadObserved {
 					continue
 				}
 				if slot.reused != nil {

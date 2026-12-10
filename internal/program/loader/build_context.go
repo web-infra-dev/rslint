@@ -662,3 +662,30 @@ func (f *programSourceFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime
 	defer f.afterWrite(true)
 	return f.FS.Chtimes(path, aTime, mTime)
 }
+
+func (f *programMetadataFS) invalidatedByProbe(probe *overlayProbe) bool {
+	if f == nil || f.programMetadataState == nil || !probe.hasEntries() {
+		return false
+	}
+	invalidated := false
+	checkMap := func(m *sync.Map) bool {
+		m.Range(func(key, _ any) bool {
+			if path, ok := key.(string); ok && probe.hasVirtualFile(path) {
+				invalidated = true
+				return false
+			}
+			return true
+		})
+		return invalidated
+	}
+	if checkMap(&f.programMetadataState.configPaths) {
+		return true
+	}
+	if gen := f.programMetadataState.generation.Load(); gen != nil && checkMap(&gen.entries) {
+		return true
+	}
+	if extGen := f.programMetadataState.extendedConfigGeneration.Load(); extGen != nil && checkMap(&extGen.entries) {
+		return true
+	}
+	return false
+}
