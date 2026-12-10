@@ -19,8 +19,7 @@ jobs:
           fetch-depth: 1
 
       - name: Checkout typescript-go
-        shell: bash
-        run: bash tools/sync-typescript-go.sh
+        uses: ./.github/actions/checkout-typescript-go
 
       - name: Setup Go
         uses: ./.github/actions/setup-go

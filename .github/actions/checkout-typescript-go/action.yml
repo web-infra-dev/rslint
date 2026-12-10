@@ -1,0 +1,27 @@
+name: Checkout typescript-go
+description: >
+  Check out the pinned typescript-go submodule commit without tsc/testdata,
+  like tools/sync-typescript-go.sh does locally (keep the patterns in sync).
+  actions/checkout's sparse-checkout input only applies to the repository it
+  checks out, not to submodules, so check out the submodule repository
+  directly at the recorded commit.
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve pinned commit
+      id: pin
+      shell: bash
+      run: echo "commit=$(git rev-parse HEAD:typescript-go)" >> "$GITHUB_OUTPUT"
+
+    - name: Checkout typescript-go
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        repository: microsoft/TypeScript
+        ref: ${{ steps.pin.outputs.commit }}
+        path: typescript-go
+        persist-credentials: false
+        sparse-checkout-cone-mode: false
+        sparse-checkout: |
+          /*
+          !/tsc/testdata/
