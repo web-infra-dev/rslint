@@ -660,12 +660,11 @@ const (
 // full pipe, but drop the bytes silently.
 func drainStdoutToIPC(r io.Reader, ch *ipc.Channel, done chan<- struct{}) {
 	defer close(done)
-	// Reserve 4 leading bytes so an incomplete trailing UTF-8 sequence from the
-	// previous read can be prepended in-place without allocating a combined slice.
-	buf := make([]byte, stdoutDrainReadBufferBytes+4)
-	var leftover [4]byte
-	leftoverLen := 0
-	var pending []byte // bytes ready to send when reads are below batch threshold
+	// One flat buffer accumulates short reads in place up to
+	// stdoutDrainMinFlushBytes while still admitting a full
+	// stdoutDrainReadBufferBytes read without allocating a second pending slice.
+	buf := make([]byte, stdoutDrainMinFlushBytes+stdoutDrainReadBufferBytes)
+	filled := 0
 	payload := stdoutNotificationPayload{Stream: "stdout"}
 	discard := false
 
@@ -680,61 +679,35 @@ func drainStdoutToIPC(r io.Reader, ch *ipc.Channel, done chan<- struct{}) {
 			// The host is gone. Its stderr can be the same paused destination;
 			// keep draining our producer without writing to that device again.
 			discard = true
-			pending = nil
-			leftoverLen = 0
-		}
-	}
-
-	flushPending := func() {
-		if len(pending) == 0 {
-			return
-		}
-		flushChunk(pending)
-		if !discard {
-			pending = pending[:0]
+			filled = 0
 		}
 	}
 
 	for {
-		if leftoverLen > 0 {
-			copy(buf[:leftoverLen], leftover[:leftoverLen])
+		if discard {
+			filled = 0
 		}
-		n, readErr := r.Read(buf[leftoverLen : leftoverLen+stdoutDrainReadBufferBytes])
+		n, readErr := r.Read(buf[filled : filled+stdoutDrainReadBufferBytes])
 		if discard {
 			if readErr != nil {
 				return
 			}
 			continue
 		}
-		total := leftoverLen + n
-		leftoverLen = 0
-		if total > 0 || readErr != nil {
-			combined := buf[:total]
-			if readErr != nil {
-				// Final read: flush everything, including any genuinely invalid
-				// tail bytes — better to send them and let the peer render
-				// U+FFFD than to silently drop them.
-				if len(pending) == 0 {
-					flushChunk(combined)
-				} else {
-					pending = append(pending, combined...)
-					flushPending()
-				}
-			} else if len(combined) > 0 {
-				good, tail := splitAtUTF8Boundary(combined)
-				leftoverLen = copy(leftover[:], tail)
-				if len(pending) == 0 && len(good) >= stdoutDrainMinFlushBytes {
-					flushChunk(good)
-				} else {
-					pending = append(pending, good...)
-					if len(pending) >= stdoutDrainMinFlushBytes {
-						flushPending()
-					}
-				}
-			}
-		}
+		filled += n
 		if readErr != nil {
+			// Final read: flush everything, including any genuinely invalid
+			// tail bytes — better to send them and let the peer render
+			// U+FFFD than to silently drop them.
+			flushChunk(buf[:filled])
 			return
+		}
+		if filled >= stdoutDrainMinFlushBytes {
+			good, tail := splitAtUTF8Boundary(buf[:filled])
+			flushChunk(good)
+			if !discard {
+				filled = copy(buf, tail)
+			}
 		}
 	}
 }

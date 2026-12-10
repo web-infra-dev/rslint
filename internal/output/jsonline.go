@@ -2,7 +2,6 @@ package output
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 )
 
@@ -26,22 +25,28 @@ type jsonDiagnostic struct {
 
 type jsonLineFormatter struct {
 	row jsonDiagnostic
-	buf bytes.Buffer
+	dst *bufio.Writer
 	enc *json.Encoder
 }
 
 func newJSONLineFormatter() *jsonLineFormatter {
-	f := &jsonLineFormatter{}
-	f.enc = json.NewEncoder(&f.buf)
-	return f
+	return &jsonLineFormatter{}
 }
 
-func (*jsonLineFormatter) begin(_ *bufio.Writer, _ Report, _ bool) error { return nil }
+func (f *jsonLineFormatter) bindWriter(w *bufio.Writer) {
+	if f.enc == nil || f.dst != w {
+		f.dst = w
+		f.enc = json.NewEncoder(w)
+	}
+}
+
+func (f *jsonLineFormatter) begin(w *bufio.Writer, _ Report, _ bool) error {
+	f.bindWriter(w)
+	return nil
+}
 
 func (f *jsonLineFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, relativePath string) error {
-	if f.enc == nil {
-		f.enc = json.NewEncoder(&f.buf)
-	}
+	f.bindWriter(w)
 	f.row = jsonDiagnostic{
 		RuleName: diagnostic.RuleName,
 		Message:  diagnostic.Message,
@@ -53,12 +58,7 @@ func (f *jsonLineFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, 
 		Severity: diagnostic.Severity.String(),
 	}
 
-	f.buf.Reset()
-	if err := f.enc.Encode(&f.row); err != nil {
-		return err
-	}
-	_, err := w.Write(f.buf.Bytes())
-	return err
+	return f.enc.Encode(&f.row)
 }
 
 func (*jsonLineFormatter) finish(_ *bufio.Writer, _ Report) error { return nil }

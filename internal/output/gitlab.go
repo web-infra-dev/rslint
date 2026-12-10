@@ -39,28 +39,45 @@ type gitlabIssue struct {
 	Location    gitlabLocation `json:"location"`
 }
 
+type trimTrailingNewlineWriter struct {
+	dst *bufio.Writer
+}
+
+func (w *trimTrailingNewlineWriter) Write(p []byte) (int, error) {
+	trimmed := bytes.TrimSuffix(p, []byte{'\n'})
+	n, err := w.dst.Write(trimmed)
+	if err != nil {
+		return n, err
+	}
+	return len(p), nil
+}
+
 type gitlabFormatter struct {
 	wrote        int
 	fingerprints gitlabFingerprintState
 	issue        gitlabIssue
-	buf          bytes.Buffer
+	out          trimTrailingNewlineWriter
 	enc          *json.Encoder
 }
 
 func newGitLabFormatter() *gitlabFormatter {
-	f := &gitlabFormatter{fingerprints: newGitLabFingerprintState()}
-	f.enc = json.NewEncoder(&f.buf)
-	return f
+	return &gitlabFormatter{fingerprints: newGitLabFingerprintState()}
+}
+
+func (f *gitlabFormatter) bindWriter(w *bufio.Writer) {
+	if f.enc == nil || f.out.dst != w {
+		f.out.dst = w
+		f.enc = json.NewEncoder(&f.out)
+	}
 }
 
 func (f *gitlabFormatter) begin(w *bufio.Writer, _ Report, _ bool) error {
+	f.bindWriter(w)
 	return w.WriteByte('[')
 }
 
 func (f *gitlabFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, relativePath string) error {
-	if f.enc == nil {
-		f.enc = json.NewEncoder(&f.buf)
-	}
+	f.bindWriter(w)
 	severity := "info"
 	switch diagnostic.Severity {
 	case SeverityError:
@@ -86,16 +103,12 @@ func (f *gitlabFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, re
 		},
 	}
 
-	f.buf.Reset()
-	if err := f.enc.Encode(&f.issue); err != nil {
-		return err
-	}
 	if f.wrote > 0 {
 		if err := w.WriteByte(','); err != nil {
 			return err
 		}
 	}
-	if _, err := w.Write(bytes.TrimSuffix(f.buf.Bytes(), []byte{'\n'})); err != nil {
+	if err := f.enc.Encode(&f.issue); err != nil {
 		return err
 	}
 	f.wrote++

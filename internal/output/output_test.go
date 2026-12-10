@@ -8,8 +8,10 @@ import (
 	"io"
 	"math"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1037,10 +1039,100 @@ func TestRenderValidatesAllProjectedLocationsBeforeWriting(t *testing.T) {
 }
 
 func TestRenderReturnsWriterError(t *testing.T) {
-	want := errors.New("write failed")
+	want := errors.New("destination full")
 	err := renderTest(failingWriter{err: want}, newTestReport(nil, Summary{}), Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab})
 	if !errors.Is(err, want) {
 		t.Fatalf("Render error = %v, want %v", err, want)
+	}
+
+	// An oversized row (> outputBufferSize) flushes inside diagnostic() and caches
+	// the sticky destination error on bufio.Writer. Render must report that
+	// failure once rather than joining it with the identical cached Flush error.
+	largeDiag, currentDir := createOutputTestDiagnostic(t, SeverityError)
+	largeDiag.Message = strings.Repeat("x", outputBufferSize+4096)
+	largeReport := newTestReport([]Diagnostic{largeDiag}, Summary{})
+	for _, format := range []Format{FormatDefault, FormatJSONLine, FormatGitHub, FormatGitLab} {
+		t.Run("oversized_"+format.String(), func(t *testing.T) {
+			gotErr := renderTest(failingWriter{err: want}, largeReport, Outcome{Kind: OutcomeDiagnosticsFailed}, Options{
+				Format:           format,
+				CurrentDirectory: currentDir,
+				CaseSensitivity:  tspath.CaseSensitive,
+			})
+			if !errors.Is(gotErr, want) {
+				t.Fatalf("Render(%s) error = %v, want %v", format, gotErr, want)
+			}
+			if gotErr.Error() != want.Error() {
+				t.Fatalf("Render(%s) duplicated sticky write error: got %q, want %q", format, gotErr.Error(), want.Error())
+			}
+		})
+	}
+
+	// Genuinely distinct primary and flush errors must both be preserved.
+	primaryErr := errors.New("encode failed")
+	flushErr := errors.New("flush failed")
+	buffered := bufio.NewWriter(failingWriter{err: flushErr})
+	if _, writeErr := buffered.WriteString("pending"); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	joined := joinFlushError(primaryErr, buffered)
+	if !errors.Is(joined, primaryErr) || !errors.Is(joined, flushErr) {
+		t.Fatalf("joinFlushError(%v, flush=%v) = %v, want both errors preserved", primaryErr, flushErr, joined)
+	}
+}
+
+func TestMachineJSONFormattersDoNotRetainLargeRowBuffers(t *testing.T) {
+	assertNoBufferField := func(t *testing.T, v any) {
+		t.Helper()
+		typ := reflect.TypeOf(v).Elem()
+		for i := range typ.NumField() {
+			field := typ.Field(i)
+			if field.Type == reflect.TypeFor[bytes.Buffer]() {
+				t.Fatalf("%s retains scratch bytes.Buffer field %q", typ.Name(), field.Name)
+			}
+		}
+	}
+
+	largeMessage := strings.Repeat("m", 1<<20)
+	smallMessage := strings.Repeat("s", 140)
+	diagnostics := []Diagnostic{
+		{
+			RuleName: "large-rule",
+			FilePath: "/repo/a.ts",
+			Message:  largeMessage,
+			Severity: SeverityError,
+			Start:    Position{Line: 0, Column: 0},
+			End:      Position{Line: 0, Column: 5},
+		},
+		{
+			RuleName: "small-rule",
+			FilePath: "/repo/b.ts",
+			Message:  smallMessage,
+			Severity: SeverityWarning,
+			Start:    Position{Line: 1, Column: 2},
+			End:      Position{Line: 1, Column: 6},
+		},
+	}
+
+	jsonLine := newJSONLineFormatter()
+	assertNoBufferField(t, jsonLine)
+	gitlab := newGitLabFormatter()
+	assertNoBufferField(t, gitlab)
+
+	report := NewReport(ModeLint, diagnostics, Counts{Errors: 1, LintErrors: 1, Warnings: 1}, nil, Outcome{Kind: OutcomeDiagnosticsFailed})
+	for _, format := range []Format{FormatJSONLine, FormatGitLab} {
+		t.Run(format.String(), func(t *testing.T) {
+			var out bytes.Buffer
+			if err := Render(&out, report, Options{
+				Format:           format,
+				CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+				CaseSensitivity:  tspath.CaseSensitive,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), largeMessage) || !strings.Contains(out.String(), smallMessage) {
+				t.Fatalf("rendered %s output missing large or small diagnostic", format)
+			}
+		})
 	}
 }
 
@@ -1114,6 +1206,70 @@ func BenchmarkJSONLineFormatter(b *testing.B) {
 		report := NewReport(ModeLint, diagnostics, Counts{Warnings: len(diagnostics)}, nil, Outcome{Kind: OutcomePassed})
 		options := Options{
 			Format:           FormatJSONLine,
+			CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+			CaseSensitivity:  tspath.CaseSensitive,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := Render(io.Discard, report, options); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkGitLabFormatter(b *testing.B) {
+	diagnostic := Diagnostic{
+		RuleName: "@typescript-eslint/no-unused-vars",
+		FilePath: "/repo/packages/app/src/components/App.tsx",
+		Range:    TextRange{Start: 42, End: 55},
+		Start:    Position{Line: 3, Column: 8},
+		End:      Position{Line: 3, Column: 21},
+		Message:  "Unexpected '<div class=\"app\">' & unused value in component\u2028render.",
+		Severity: SeverityWarning,
+	}
+	const distinctPathCount = 4096
+	paths := make([]string, distinctPathCount)
+	for i := range paths {
+		paths[i] = "packages/app/src/components/file-" + strconv.Itoa(i) + ".tsx"
+	}
+	b.Run("row", func(b *testing.B) {
+		formatter := newGitLabFormatter()
+		writer := bufio.NewWriterSize(io.Discard, outputBufferSize)
+		if err := formatter.begin(writer, Report{}, true); err != nil {
+			b.Fatal(err)
+		}
+		for _, relPath := range paths {
+			if err := formatter.diagnostic(writer, &diagnostic, relPath); err != nil {
+				b.Fatal(err)
+			}
+		}
+		clear(formatter.fingerprints.emitted)
+		index := 0
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if index == distinctPathCount {
+				clear(formatter.fingerprints.emitted)
+				index = 0
+			}
+			if err := formatter.diagnostic(writer, &diagnostic, paths[index]); err != nil {
+				b.Fatal(err)
+			}
+			index++
+		}
+	})
+	b.Run("render_2000", func(b *testing.B) {
+		diagnostics := make([]Diagnostic, 2000)
+		for i := range diagnostics {
+			d := diagnostic
+			d.FilePath = "/repo/" + paths[i]
+			diagnostics[i] = d
+		}
+		report := NewReport(ModeLint, diagnostics, Counts{Warnings: len(diagnostics)}, nil, Outcome{Kind: OutcomePassed})
+		options := Options{
+			Format:           FormatGitLab,
 			CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
 			CaseSensitivity:  tspath.CaseSensitive,
 		}

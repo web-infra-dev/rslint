@@ -607,6 +607,40 @@ func TestAssembleLintReportSourceCacheCursorAndFallback(t *testing.T) {
 	sfB := &benchTextSourceFile{text: "const gamma = 3;\n"}
 	sfA2 := &benchTextSourceFile{text: "let delta = 4;\n"}
 
+	// Verify consecutive same-file diagnostics reuse one DiagnosticSource
+	// allocation via the stack cursor without allocating a per-file map.
+	var cursor lintReportSourceCursor
+	firstSource, err := cursor.resolve(&rule.RuleDiagnostic{
+		RuleName:   "r1",
+		SourceFile: sfA1,
+		FilePath:   "/repo/a.ts",
+	}, sfA1.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondSource, err := cursor.resolve(&rule.RuleDiagnostic{
+		RuleName:   "r2",
+		SourceFile: sfA1,
+		FilePath:   "/repo/a.ts",
+	}, sfA1.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstSource != secondSource {
+		t.Fatal("consecutive diagnostics for the same file and text did not reuse DiagnosticSource")
+	}
+	refreshedSource, err := cursor.resolve(&rule.RuleDiagnostic{
+		RuleName:   "r5",
+		SourceFile: sfA2,
+		FilePath:   "/repo/a.ts",
+	}, sfA2.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshedSource == firstSource {
+		t.Fatal("changed text for the same path reused stale DiagnosticSource")
+	}
+
 	diagnostics := []rule.RuleDiagnostic{
 		{
 			RuleName:   "r1",
@@ -616,7 +650,7 @@ func TestAssembleLintReportSourceCacheCursorAndFallback(t *testing.T) {
 			Message:    rule.RuleMessage{Id: "1", Description: "alpha"},
 			Severity:   rule.SeverityError,
 		},
-		// Consecutive same-file hit via 1-entry cursor.
+		// Consecutive same-file hit via stack cursor.
 		{
 			RuleName:   "r2",
 			SourceFile: sfA1,
@@ -625,7 +659,7 @@ func TestAssembleLintReportSourceCacheCursorAndFallback(t *testing.T) {
 			Message:    rule.RuleMessage{Id: "2", Description: "beta"},
 			Severity:   rule.SeverityError,
 		},
-		// Switch file, then return to /repo/a.ts (out-of-order map fallback).
+		// Switch file, then return to /repo/a.ts (out-of-order input rendering).
 		{
 			RuleName:   "r3",
 			SourceFile: sfB,
@@ -642,7 +676,7 @@ func TestAssembleLintReportSourceCacheCursorAndFallback(t *testing.T) {
 			Message:    rule.RuleMessage{Id: "4", Description: "alpha again"},
 			Severity:   rule.SeverityError,
 		},
-		// Same path with different text refreshes the cached DiagnosticSource.
+		// Same path with different text invalidates the cursor and projects fresh text.
 		{
 			RuleName:   "r5",
 			SourceFile: sfA2,
@@ -731,6 +765,7 @@ func BenchmarkAssembleLintReport(b *testing.B) {
 		linesPerFile = 200
 	)
 	baseDiagnostics := buildBenchmarkLintReportDiagnostics(fileCount, diagsPerFile, linesPerFile)
+	scratch := make([]rule.RuleDiagnostic, len(baseDiagnostics))
 	summary := &output.Summary{
 		Files:   fileCount,
 		Rules:   50,
@@ -740,11 +775,15 @@ func BenchmarkAssembleLintReport(b *testing.B) {
 	b.Run("machine_no_source", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
-		for b.Loop() {
+		for range b.N {
+			b.StopTimer()
+			copy(scratch, baseDiagnostics)
+			b.StartTimer()
 			report, err := assembleLintReport(lintReportInput{
-				Mode:        output.ModeLint,
-				Diagnostics: baseDiagnostics,
-				MaxWarnings: -1,
+				Mode:               output.ModeLint,
+				Diagnostics:        scratch,
+				MaxWarnings:        -1,
+				ConsumeDiagnostics: true,
 			})
 			if err != nil || report.Counts().Warnings != len(baseDiagnostics) {
 				b.Fatalf("assembleLintReport failed: %v", err)
@@ -755,13 +794,17 @@ func BenchmarkAssembleLintReport(b *testing.B) {
 	b.Run("default_include_source", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
-		for b.Loop() {
+		for range b.N {
+			b.StopTimer()
+			copy(scratch, baseDiagnostics)
+			b.StartTimer()
 			report, err := assembleLintReport(lintReportInput{
-				Mode:          output.ModeLint,
-				Diagnostics:   baseDiagnostics,
-				Summary:       summary,
-				MaxWarnings:   -1,
-				IncludeSource: true,
+				Mode:               output.ModeLint,
+				Diagnostics:        scratch,
+				Summary:            summary,
+				MaxWarnings:        -1,
+				IncludeSource:      true,
+				ConsumeDiagnostics: true,
 			})
 			if err != nil || report.Counts().Warnings != len(baseDiagnostics) {
 				b.Fatalf("assembleLintReport failed: %v", err)

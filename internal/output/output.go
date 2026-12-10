@@ -50,7 +50,7 @@ func Render(dst io.Writer, report Report, options Options) error {
 
 	w := bufio.NewWriterSize(dst, outputBufferSize)
 	if err := selected.begin(w, report, hasVisible); err != nil {
-		return errors.Join(err, w.Flush())
+		return joinFlushError(err, w)
 	}
 
 	var lastPath, relativePath string
@@ -65,7 +65,7 @@ func Render(dst io.Writer, report Report, options Options) error {
 		}
 
 		if err := selected.diagnostic(w, diagnostic, relativePath); err != nil {
-			return errors.Join(err, w.Flush())
+			return joinFlushError(err, w)
 		}
 		if w.Available() < 4096 {
 			if err := w.Flush(); err != nil {
@@ -75,9 +75,17 @@ func Render(dst io.Writer, report Report, options Options) error {
 	}
 
 	if err := selected.finish(w, report); err != nil {
-		return errors.Join(err, w.Flush())
+		return joinFlushError(err, w)
 	}
 	return w.Flush()
+}
+
+func joinFlushError(err error, w *bufio.Writer) error {
+	flushErr := w.Flush()
+	if flushErr == nil || errors.Is(err, flushErr) {
+		return err
+	}
+	return errors.Join(err, flushErr)
 }
 
 func isVisible(diagnostic *Diagnostic, quiet bool) bool {

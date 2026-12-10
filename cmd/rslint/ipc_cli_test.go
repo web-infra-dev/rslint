@@ -1393,6 +1393,18 @@ func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testin
 	}
 }
 
+type maxChunkReader struct {
+	r        io.Reader
+	maxBytes int
+}
+
+func (m *maxChunkReader) Read(p []byte) (int, error) {
+	if len(p) > m.maxBytes {
+		p = p[:m.maxBytes]
+	}
+	return m.r.Read(p)
+}
+
 func BenchmarkDrainStdoutToIPC(b *testing.B) {
 	line := []byte(`{"ruleName":"@typescript-eslint/no-unused-vars","message":"'unusedValue' is assigned a value but never used.","filePath":"packages/app/src/components/View.tsx","range":{"start":{"line":12,"column":7},"end":{"line":12,"column":18}},"severity":"warn"}` + "\n")
 	payload := bytes.Repeat(line, 4096) // ~1 MiB of realistic jsonline stdout
@@ -1400,12 +1412,31 @@ func BenchmarkDrainStdoutToIPC(b *testing.B) {
 	b.Cleanup(func() {
 		_ = channel.Close()
 	})
-	b.SetBytes(int64(len(payload)))
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		done := make(chan struct{})
-		drainStdoutToIPC(bytes.NewReader(payload), channel, done)
-		<-done
-	}
+
+	b.Run("32KiB_reads", func(b *testing.B) {
+		var reader bytes.Reader
+		b.SetBytes(int64(len(payload)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			reader.Reset(payload)
+			done := make(chan struct{})
+			drainStdoutToIPC(&reader, channel, done)
+			<-done
+		}
+	})
+
+	b.Run("4KiB_short_reads", func(b *testing.B) {
+		var reader bytes.Reader
+		shortReader := maxChunkReader{r: &reader, maxBytes: 4096}
+		b.SetBytes(int64(len(payload)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			reader.Reset(payload)
+			done := make(chan struct{})
+			drainStdoutToIPC(&shortReader, channel, done)
+			<-done
+		}
+	})
 }

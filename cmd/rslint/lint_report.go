@@ -59,16 +59,17 @@ func assembleLintReport(input lintReportInput) (output.Report, error) {
 	if len(input.Diagnostics) > 0 {
 		diagnostics = make([]output.Diagnostic, len(input.Diagnostics))
 	}
-	var sourceCache *lintReportSourceCache
+	var (
+		sourceCursor     lintReportSourceCursor
+		sourceCursorUsed *lintReportSourceCursor
+	)
 	if input.IncludeSource {
-		sourceCache = &lintReportSourceCache{
-			byPath: make(map[string]lintReportSourceProjection),
-		}
+		sourceCursorUsed = &sourceCursor
 	}
 	counts := output.Counts{}
 	for index := range input.Diagnostics {
 		diagnostic := &input.Diagnostics[index]
-		projected, err := projectLintReportDiagnostic(diagnostic, sourceCache)
+		projected, err := projectLintReportDiagnostic(diagnostic, sourceCursorUsed)
 		if err != nil {
 			return output.Report{}, err
 		}
@@ -103,45 +104,32 @@ func assembleLintReport(input lintReportInput) (output.Report, error) {
 	return output.NewReportFromOwnedDiagnostics(input.Mode, diagnostics, counts, input.Summary, outcome), nil
 }
 
-type lintReportSourceProjection struct {
-	text   string
-	source *output.DiagnosticSource
-}
-
-type lintReportSourceCache struct {
+// lintReportSourceCursor reuses the projected DiagnosticSource across
+// consecutive diagnostics for the same file and source text. CLI diagnostics
+// are sorted by FilePath before report assembly, so keeping only the active
+// file on the stack avoids allocating and retaining a per-file map.
+type lintReportSourceCursor struct {
 	lastFilePath string
 	lastText     string
 	lastSource   *output.DiagnosticSource
-	byPath       map[string]lintReportSourceProjection
 }
 
-func (c *lintReportSourceCache) resolve(
+func (c *lintReportSourceCursor) resolve(
 	diagnostic *rule.RuleDiagnostic,
 	text string,
 ) (*output.DiagnosticSource, error) {
 	if c.lastSource != nil && diagnostic.FilePath == c.lastFilePath && text == c.lastText {
 		return c.lastSource, nil
 	}
-	sourceProjection, cached := c.byPath[diagnostic.FilePath]
-	var projectedSource *output.DiagnosticSource
-	if !cached || sourceProjection.text != text {
-		compilerLineStarts := scanner.GetECMALineStarts(diagnostic.SourceFile)
-		var err error
-		projectedSource, err = output.NewDiagnosticSource(text, compilerLineStarts)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"diagnostic %q for %q has invalid source metadata: %w",
-				diagnostic.RuleName,
-				diagnostic.FilePath,
-				err,
-			)
-		}
-		c.byPath[diagnostic.FilePath] = lintReportSourceProjection{
-			text:   text,
-			source: projectedSource,
-		}
-	} else {
-		projectedSource = sourceProjection.source
+	compilerLineStarts := scanner.GetECMALineStarts(diagnostic.SourceFile)
+	projectedSource, err := output.NewDiagnosticSource(text, compilerLineStarts)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"diagnostic %q for %q has invalid source metadata: %w",
+			diagnostic.RuleName,
+			diagnostic.FilePath,
+			err,
+		)
 	}
 	c.lastFilePath = diagnostic.FilePath
 	c.lastText = text
@@ -151,7 +139,7 @@ func (c *lintReportSourceCache) resolve(
 
 func projectLintReportDiagnostic(
 	diagnostic *rule.RuleDiagnostic,
-	sourceCache *lintReportSourceCache,
+	sourceCursor *lintReportSourceCursor,
 ) (output.Diagnostic, error) {
 	if diagnostic.SourceFile == nil {
 		return output.Diagnostic{}, fmt.Errorf(
@@ -184,8 +172,8 @@ func projectLintReportDiagnostic(
 	startLine, startColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(diagnostic.SourceFile, start)
 	endLine, endColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(diagnostic.SourceFile, end)
 	var projectedSource *output.DiagnosticSource
-	if sourceCache != nil {
-		projectedSource, err = sourceCache.resolve(diagnostic, text)
+	if sourceCursor != nil {
+		projectedSource, err = sourceCursor.resolve(diagnostic, text)
 		if err != nil {
 			return output.Diagnostic{}, err
 		}
