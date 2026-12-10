@@ -504,8 +504,8 @@ func (f *programMetadataFS) Remove(path tspath.RootedPath) error {
 
 // Chtimes updates access and modification timestamps without changing file
 // contents or existence, so metadata content snapshots, parsed extended
-// configs, and other paths' cached metadata remain valid; only path's cached
-// Stat entry is invalidated.
+// configs, and other files' cached metadata remain valid; only cached Stat
+// entries referring to the target file are invalidated.
 func (f *programMetadataFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
 	return f.chtimesFrom(nil, path, aTime, mTime)
 }

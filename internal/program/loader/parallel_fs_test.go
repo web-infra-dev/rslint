@@ -3,6 +3,10 @@ package loader
 // cspell:ignore synctest
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -806,6 +810,297 @@ func TestParallelProgramFSLateLookupsDoNotOverwritePostMutationGeneration(t *tes
 				t.Fatal("late pre-Chtimes Stat overwrote post-Chtimes Stat entry")
 			}
 		})
+	})
+}
+
+func TestParallelProgramFSChtimesRefreshesAliasesAndPreservesUnrelatedMetadata(t *testing.T) {
+	previous := runtime.GOMAXPROCS(max(2, runtime.GOMAXPROCS(0)))
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previous)
+	})
+
+	for _, kind := range []string{"same-name", "frozen-target", "symlink", "hard-link"} {
+		t.Run(kind, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{
+				"a.json":       `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+				"b.json":       `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+				"a.ts":         `import "./dep"; import "./untouched"; import "./linked/sub";`,
+				"b.ts":         "export const b = 0;\n",
+				"dep.ts":       "export const dep = 1;\n",
+				"untouched.ts": "export const untouched = 1;\n",
+				"v1/sub.ts":    "export const sub = 1;\n",
+				"v2/sub.ts":    "export const sub = 2;\n",
+			})
+			linkedDir := filepath.FromSlash(tspath.ResolvePath(root, "linked"))
+			v1Dir := filepath.FromSlash(tspath.ResolvePath(root, "v1"))
+			v2Dir := filepath.FromSlash(tspath.ResolvePath(root, "v2"))
+			haveDirSymlink := os.Symlink(v1Dir, linkedDir) == nil
+
+			physical := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "dep.ts"))
+			alias := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "alias.ts"))
+			untouched := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "untouched.ts"))
+			linkedSub := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "linked/sub.ts"))
+
+			backing := bundled.WrapFS(osvfs.FS())
+			var err error
+			switch kind {
+			case "same-name":
+				alias = physical
+			case "frozen-target":
+				backing, err = WithFrozenIO(backing, nil, []target.File{{
+					PathIdentity: rslintconfig.PathIdentity{
+						Path:                alias.AsString(),
+						CanonicalPath:       physical.AsString(),
+						CanonicalParentPath: root,
+					},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				if err := os.Symlink(filepath.FromSlash(physical.AsString()), filepath.FromSlash(alias.AsString())); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			case "hard-link":
+				if err := os.Link(filepath.FromSlash(physical.AsString()), filepath.FromSlash(alias.AsString())); err != nil {
+					t.Skipf("hard link unavailable: %v", err)
+				}
+			}
+
+			initial := time.Unix(1700000000, 0)
+			updated := initial.Add(2 * time.Hour)
+			if err := backing.Chtimes(physical, initial, initial); err != nil {
+				t.Fatal(err)
+			}
+
+			session := NewSession(backing)
+			set, err := session.BuildProjects(ProjectBuildRequest{
+				Configs: map[string]rslintconfig.RslintConfig{root: projectConfig("a.json", "b.json")},
+				Scope:   AllDeclared,
+			})
+			if err != nil || set.Len() != 2 {
+				t.Fatalf("BuildProjects returned %d Programs, err %v", set.Len(), err)
+			}
+			published := set.Programs()[0]
+			programFS := published.FS()
+
+			modTime := func(fs vfs.FS, path tspath.RootedPath) time.Time {
+				t.Helper()
+				info := fs.Stat(path)
+				if info == nil {
+					t.Fatalf("Stat returned nil for %s", path)
+				}
+				return info.ModTime()
+			}
+
+			for _, path := range []tspath.RootedPath{physical, alias} {
+				if got := modTime(programFS, path); !got.Equal(initial) {
+					t.Fatalf("initial mtime for %s = %s, want %s", path, got, initial)
+				}
+			}
+			if !programFS.FileExists(untouched) || programFS.Stat(untouched.AsPath()) == nil {
+				t.Fatal("expected untouched.ts to be cached in published Program FS")
+			}
+			var wantV1Sub tspath.RootedPath
+			if haveDirSymlink {
+				wantV1Sub = programFS.Realpath(linkedSub)
+				_ = os.Remove(linkedDir)
+				if err := os.Symlink(v2Dir, linkedDir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Remove(filepath.FromSlash(untouched.AsString())); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := session.FS().Chtimes(alias, updated, updated); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []tspath.RootedPath{alias, physical} {
+				if got := modTime(programFS, path); !got.Equal(updated) {
+					t.Fatalf("mtime for %s after Chtimes = %s, want %s", path, got, updated)
+				}
+			}
+			if gotExists, gotStat := programFS.FileExists(untouched), programFS.Stat(untouched.AsPath()) != nil; gotExists != gotStat || !gotExists {
+				t.Fatalf("unrelated untouched.ts metadata split after Chtimes: FileExists=%t Stat=%t", gotExists, gotStat)
+			}
+			if haveDirSymlink {
+				if got := programFS.Realpath(linkedSub); got != wantV1Sub {
+					t.Fatalf("published Realpath changed after Chtimes: got %s, want %s", got, wantV1Sub)
+				}
+			}
+		})
+	}
+}
+
+func TestParallelProgramFSChtimesDoesNotRetainUnreadStatEntries(t *testing.T) {
+	t.Parallel()
+
+	const pathCount = 128
+	for _, exists := range []bool{true, false} {
+		t.Run(fmt.Sprintf("exists=%t", exists), func(t *testing.T) {
+			t.Parallel()
+
+			root := tspath.NormalizePath(t.TempDir())
+			session := NewSession(bundled.WrapFS(osvfs.FS()))
+			session.context.enableConcurrentProgramQueries()
+			programFS := session.context.compilerFS().(*parallelProgramFS)
+			now := time.Now()
+			for i := range pathCount {
+				path := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, fmt.Sprintf("marker-%d", i)))
+				if exists {
+					if err := os.WriteFile(filepath.FromSlash(path.AsString()), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				err := session.FS().Chtimes(path, now, now)
+				if (exists && err != nil) || (!exists && !os.IsNotExist(err)) {
+					t.Fatalf("unexpected Chtimes result for %s: %v", path, err)
+				}
+			}
+			retained := 0
+			programFS.currentGeneration().statCache.Range(func(_, _ any) bool {
+				retained++
+				return true
+			})
+			if retained != 0 {
+				t.Fatalf("%d Chtimes calls without Stat queries retained %d statCache entries, want 0", pathCount, retained)
+			}
+		})
+	}
+}
+
+func TestParallelProgramFSConcurrentAliasStatAndChtimes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("paused Stat on alias does not publish stale timestamp after Chtimes on physical", func(t *testing.T) {
+		t.Parallel()
+
+		root := tspath.NormalizePath(t.TempDir())
+		physical := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "dep.ts"))
+		alias := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "alias.ts"))
+		if err := os.WriteFile(filepath.FromSlash(physical.AsString()), []byte("export const x = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.FromSlash(physical.AsString()), filepath.FromSlash(alias.AsString())); err != nil {
+			t.Skipf("hard link unavailable: %v", err)
+		}
+		initial := time.Unix(1700000000, 0)
+		updated := initial.Add(3 * time.Hour)
+		if err := osvfs.FS().Chtimes(physical, initial, initial); err != nil {
+			t.Fatal(err)
+		}
+
+		var pausedOnce atomic.Bool
+		observed := make(chan struct{})
+		resume := make(chan struct{})
+		base := &parallelProgramTestFS{
+			FS: bundled.WrapFS(osvfs.FS()),
+			stat: func(path tspath.RootedPath) vfs.FileInfo {
+				info := osvfs.FS().Stat(path)
+				if path == alias && pausedOnce.CompareAndSwap(false, true) {
+					close(observed)
+					<-resume
+				}
+				return info
+			},
+		}
+		session := NewSession(base)
+		session.context.enableConcurrentProgramQueries()
+		programFS := session.context.compilerFS()
+
+		oldInfo := make(chan vfs.FileInfo, 1)
+		go func() {
+			oldInfo <- programFS.Stat(alias)
+		}()
+		<-observed
+
+		if err := session.FS().Chtimes(physical, updated, updated); err != nil {
+			close(resume)
+			t.Fatal(err)
+		}
+		fresh := programFS.Stat(alias)
+		close(resume)
+		stale := <-oldInfo
+		if stale == nil || !stale.ModTime().Equal(initial) {
+			t.Fatalf("expected paused Stat(alias) to observe initial mtime, got %v", stale)
+		}
+		if fresh == nil || !fresh.ModTime().Equal(updated) {
+			t.Fatalf("expected post-Chtimes Stat(alias) to observe updated mtime, got %v", fresh)
+		}
+		if after := programFS.Stat(alias); after == nil || !after.ModTime().Equal(updated) {
+			t.Fatalf("stale pre-Chtimes Stat(alias) overwrote updated mtime: got %v, want %s", after, updated)
+		}
+	})
+
+	t.Run("concurrent Stat and Chtimes across hard-link and symlink aliases converge on final timestamp", func(t *testing.T) {
+		t.Parallel()
+
+		root := tspath.NormalizePath(t.TempDir())
+		physical := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "dep.ts"))
+		hardAlias := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "hard.ts"))
+		symAlias := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "sym.ts"))
+		if err := os.WriteFile(filepath.FromSlash(physical.AsString()), []byte("export const x = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.FromSlash(physical.AsString()), filepath.FromSlash(hardAlias.AsString())); err != nil {
+			t.Skipf("hard link unavailable: %v", err)
+		}
+		haveSymlink := os.Symlink(filepath.FromSlash(physical.AsString()), filepath.FromSlash(symAlias.AsString())) == nil
+
+		session := NewSession(bundled.WrapFS(osvfs.FS()))
+		session.context.enableConcurrentProgramQueries()
+		programFS := session.context.compilerFS()
+
+		aliases := []tspath.RootedPath{physical, hardAlias}
+		if haveSymlink {
+			aliases = append(aliases, symAlias)
+		}
+
+		stopReaders := make(chan struct{})
+		var readers sync.WaitGroup
+		for _, p := range aliases {
+			readers.Go(func() {
+				for {
+					select {
+					case <-stopReaders:
+						return
+					default:
+						_ = programFS.Stat(p)
+					}
+				}
+			})
+		}
+
+		baseTime := time.Unix(1700000000, 0)
+		var finalTime time.Time
+		for step := range 40 {
+			finalTime = baseTime.Add(time.Duration(step+1) * time.Minute)
+			target := aliases[step%len(aliases)]
+			if step%2 == 0 {
+				if err := session.FS().Chtimes(target, finalTime, finalTime); err != nil {
+					close(stopReaders)
+					readers.Wait()
+					t.Fatal(err)
+				}
+			} else {
+				if err := programFS.Chtimes(target, finalTime, finalTime); err != nil {
+					close(stopReaders)
+					readers.Wait()
+					t.Fatal(err)
+				}
+			}
+		}
+		close(stopReaders)
+		readers.Wait()
+
+		for _, p := range aliases {
+			info := programFS.Stat(p)
+			if info == nil || !info.ModTime().Equal(finalTime) {
+				t.Fatalf("Stat(%s) after concurrent Chtimes = %v, want %s", p, info, finalTime)
+			}
+		}
 	})
 }
 

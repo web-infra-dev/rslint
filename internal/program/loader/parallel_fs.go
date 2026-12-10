@@ -1,6 +1,7 @@
 package loader
 
 import (
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,9 +76,81 @@ func (f *parallelProgramFS) invalidate() {
 	f.generation.Store(newParallelFSGeneration(f.FS))
 }
 
+func statIOPath(fs vfs.FS, path tspath.RootedPath) tspath.RootedPath {
+	if meta, ok := fs.(*programMetadataFS); ok {
+		fs = meta.FS
+	}
+	switch frozen := fs.(type) {
+	case *frozenFileSystem:
+		return frozen.ioRootedPath(path)
+	case *frozenIdentityFS:
+		return frozen.ioRootedPath(path)
+	default:
+		return path
+	}
+}
+
 func (f *parallelProgramFS) invalidateStat(path tspath.RootedPath) {
 	generation := f.currentGeneration()
-	generation.statCache.Store(path, statToken(generation.statSeq.Add(1)))
+	ioTarget := statIOPath(f.FS, path)
+	var (
+		targetInfoLoaded bool
+		targetInfo       vfs.FileInfo
+		targetRealLoaded bool
+		targetRealKey    string
+	)
+	loadTargetInfo := func() vfs.FileInfo {
+		if !targetInfoLoaded {
+			targetInfoLoaded = true
+			targetInfo = f.FS.Stat(path)
+		}
+		return targetInfo
+	}
+	loadTargetRealKey := func() string {
+		if !targetRealLoaded {
+			targetRealLoaded = true
+			if resolved := f.FS.Realpath(path); resolved != "" {
+				targetRealKey = f.FS.CaseSensitivity().Canonicalize(resolved.AsString())
+			}
+		}
+		return targetRealKey
+	}
+
+	generation.statCache.Range(func(k, v any) bool {
+		if _, isToken := v.(statToken); isToken {
+			generation.statCache.Delete(k)
+			return true
+		}
+		key, ok := k.(tspath.RootedPath)
+		if !ok {
+			return true
+		}
+		if key == path || statIOPath(f.FS, key) == ioTarget {
+			generation.statCache.Delete(k)
+			return true
+		}
+		cached, ok := v.(statCacheEntry)
+		if !ok || cached.info == nil {
+			return true
+		}
+		info := loadTargetInfo()
+		if info == nil {
+			return true
+		}
+		if cached.info == info || os.SameFile(cached.info, info) {
+			generation.statCache.Delete(k)
+			return true
+		}
+		if cached.info.Sys() == nil || info.Sys() == nil {
+			if wantReal := loadTargetRealKey(); wantReal != "" {
+				if keyReal := f.FS.Realpath(key); keyReal != "" &&
+					f.FS.CaseSensitivity().Canonicalize(keyReal.AsString()) == wantReal {
+					generation.statCache.Delete(k)
+				}
+			}
+		}
+		return true
+	})
 }
 
 func (f *parallelProgramFS) mutateAll(op func(vfs.FS) error) error {
@@ -114,21 +187,18 @@ func (f *parallelProgramFS) GetAccessibleEntries(path tspath.RootedDirectoryPath
 
 func (f *parallelProgramFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	generation := f.currentGeneration()
-	var token statToken
 	if actual, ok := generation.statCache.Load(path); ok {
 		if cached, ok := actual.(statCacheEntry); ok {
 			return cached.info
 		}
-		token = mustStatToken(actual)
-	} else {
-		token = statToken(generation.statSeq.Add(1))
-		actual, loaded := generation.statCache.LoadOrStore(path, token)
-		if loaded {
-			if cached, ok := actual.(statCacheEntry); ok {
-				return cached.info
-			}
-			token = mustStatToken(actual)
+	}
+	token := statToken(generation.statSeq.Add(1))
+	actual, loaded := generation.statCache.LoadOrStore(path, token)
+	if loaded {
+		if cached, ok := actual.(statCacheEntry); ok {
+			return cached.info
 		}
+		token = mustStatToken(actual)
 	}
 	info := f.FS.Stat(path)
 	generation.statCache.CompareAndSwap(path, token, statCacheEntry{info: info})
