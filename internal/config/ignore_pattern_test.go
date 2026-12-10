@@ -814,8 +814,13 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 }
 
 func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
-	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(IgnorePattern{}) != 32 {
-		t.Fatalf("sizeof(IgnorePattern) = %d, want 32 bytes on 64-bit platforms", unsafe.Sizeof(IgnorePattern{}))
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		if unsafe.Sizeof(IgnorePattern{}) != 32 {
+			t.Fatalf("sizeof(IgnorePattern) = %d, want 32 bytes on 64-bit platforms", unsafe.Sizeof(IgnorePattern{}))
+		}
+		if unsafe.Sizeof(configTargetEntry{}) != 48 {
+			t.Fatalf("sizeof(configTargetEntry) = %d, want 48 bytes on 64-bit platforms", unsafe.Sizeof(configTargetEntry{}))
+		}
 	}
 
 	// All-fallback pattern lists must allocate zero []compiledGlob slices.
@@ -832,17 +837,87 @@ func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
 		t.Fatalf("compileIgnorePatternGlobs allocated %.1f allocs/op on all-fallback patterns, want 0", allocs)
 	}
 
-	// Reusable resolver with 512 indexed literal paths must not retain patterns
-	// or allocate compiledGlob slices for the indexed literal map.
-	literalCfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: literalFileIgnoresForTest(512),
-	}}
-	literalResolver := NewFileConfigResolver(literalCfg, "/repo", baseRuleCatalog())
+	// Reusable resolver with 512 indexed literal paths (plain and leading ./)
+	// must not retain patterns or allocate compiledGlob slices, and leading ./
+	// must use the exact same allocation budget as plain spellings.
+	catalog := baseRuleCatalog()
+	plainLiterals := literalFileIgnoresForTest(512)
+	dotSlashLiterals := append([]string(nil), plainLiterals...)
+	dotSlashLiterals[0] = "./" + dotSlashLiterals[0]
+
+	plainCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: plainLiterals}}
+	dotSlashCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: dotSlashLiterals}}
+
+	literalResolver := NewFileConfigResolver(plainCfg, "/repo", catalog)
 	fm := literalResolver.targetResolver.entries[0].fileIgnores
-	if fm.patterns != nil || fm.compiled != nil || len(fm.steps) != 1 || len(fm.steps[0].literals) != 512 {
-		t.Fatalf("512-literal fileIgnoreMatcher retained unexpected state: patterns=%d compiled=%d steps=%d",
-			len(fm.patterns), len(fm.compiled), len(fm.steps))
+	if fm == nil || fm.patterns != nil || fm.compiled != nil || len(fm.steps) != 1 || len(fm.steps[0].literals) != 512 {
+		t.Fatalf("512-literal fileIgnoreMatcher retained unexpected state: %+v", fm)
+	}
+	dotSlashResolver := NewFileConfigResolver(dotSlashCfg, "/repo", catalog)
+	dotFM := dotSlashResolver.targetResolver.entries[0].fileIgnores
+	if dotFM == nil || dotFM.patterns != nil || dotFM.compiled != nil || len(dotFM.steps) != 1 || len(dotFM.steps[0].literals) != 512 {
+		t.Fatalf("512-dotslash-literal fileIgnoreMatcher retained unexpected state: %+v", dotFM)
+	}
+	if _, ok := dotFM.steps[0].literals["src/generated/file0.ts"]; !ok {
+		t.Fatal("leading ./ literal key was not canonically normalized into map")
+	}
+
+	plainAllocs := testing.AllocsPerRun(100, func() {
+		NewFileConfigResolver(plainCfg, "/repo", catalog)
+	})
+	dotSlashAllocs := testing.AllocsPerRun(100, func() {
+		NewFileConfigResolver(dotSlashCfg, "/repo", catalog)
+	})
+	if plainAllocs != dotSlashAllocs {
+		t.Fatalf("leading ./ changed 512-literal resolver allocs: plain=%.1f dotSlash=%.1f", plainAllocs, dotSlashAllocs)
+	}
+
+	// Mixed 256 fallback + 8 literals + 248 fallback must share one backing
+	// slice across both non-literal steps instead of retaining 512 AND copying 248.
+	mixed512 := make([]string, 0, 512)
+	for i := range 256 {
+		mixed512 = append(mixed512, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+	}
+	mixed512 = append(mixed512, literalFileIgnoresForTest(8)...)
+	for i := 256; i < 504; i++ {
+		mixed512 = append(mixed512, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+	}
+	mixedParsed := ParseIgnorePatterns(mixed512)
+	mixedMatcher := newFileIgnoreMatcher(mixedParsed)
+	if len(mixedMatcher.steps) != 3 || mixedMatcher.steps[0].compiled != nil || mixedMatcher.steps[2].compiled != nil {
+		t.Fatalf("unexpected mixed512 steps: %+v", mixedMatcher.steps)
+	}
+	if &mixedMatcher.steps[0].patterns[0] != &mixedParsed[0] || &mixedMatcher.steps[2].patterns[0] != &mixedParsed[264] {
+		t.Fatal("mixed512 fallback segments did not share the original backing array")
+	}
+
+	// Conversely, literal-dominated mixed lists (2 globs + 508 literals + 2 globs)
+	// must compact the 4 retained globs into one small slice so the 512-element
+	// backing array is released.
+	sparseGlobs512 := make([]string, 0, 512)
+	sparseGlobs512 = append(sparseGlobs512, "dist/**", "build/**")
+	sparseGlobs512 = append(sparseGlobs512, literalFileIgnoresForTest(508)...)
+	sparseGlobs512 = append(sparseGlobs512, "out/**", "coverage/**")
+	sparseParsed := ParseIgnorePatterns(sparseGlobs512)
+	sparseMatcher := newFileIgnoreMatcher(sparseParsed)
+	if len(sparseMatcher.steps) != 3 ||
+		&sparseMatcher.steps[0].patterns[0] == &sparseParsed[0] ||
+		&sparseMatcher.steps[2].patterns[0] == &sparseParsed[510] ||
+		cap(sparseMatcher.steps[0].patterns) != 2 ||
+		cap(sparseMatcher.steps[2].patterns) != 2 {
+		t.Fatal("literal-dominated mixed list did not compact non-literal segments")
+	}
+
+	// Rules-only entries with no ignores must allocate zero fileIgnoreMatcher slots.
+	rulesOnly64 := make(RslintConfig, 64)
+	for i := range rulesOnly64 {
+		rulesOnly64[i] = ConfigEntry{Rules: Rules{"no-console": "error"}}
+	}
+	rulesOnlyResolver := NewFileConfigResolver(rulesOnly64, "/repo", catalog)
+	for i, entry := range rulesOnlyResolver.targetResolver.entries {
+		if entry.fileIgnores != nil {
+			t.Fatalf("rules-only entry[%d] unexpectedly allocated fileIgnores", i)
+		}
 	}
 
 	// One-shot resolvers must never precompile global or entry-local ignore globs.
@@ -860,7 +935,7 @@ func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
 	if oneShot.entries[0].ignorePatternGroups[0].compiled != nil {
 		t.Fatal("one-shot resolver unexpectedly precompiled global ignore group")
 	}
-	if oneShot.entries[1].fileIgnores.compiled != nil || oneShot.entries[1].fileIgnores.steps != nil {
+	if oneShot.entries[1].fileIgnores == nil || oneShot.entries[1].fileIgnores.compiled != nil || oneShot.entries[1].fileIgnores.steps != nil {
 		t.Fatal("one-shot resolver unexpectedly precompiled entry-local fileIgnores")
 	}
 	oneShotGlobal := newOneShotGlobalIgnoreTargetResolver(scopedCfg, "/repo")
@@ -873,7 +948,7 @@ func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
 	if len(reusable.entries[0].ignorePatternGroups[0].compiled) != 1 {
 		t.Fatal("reusable resolver did not precompile global ignore group")
 	}
-	if len(reusable.entries[1].fileIgnores.compiled) != 1 {
+	if reusable.entries[1].fileIgnores == nil || len(reusable.entries[1].fileIgnores.compiled) != 1 {
 		t.Fatal("reusable resolver did not precompile entry-local fileIgnores")
 	}
 
@@ -1115,6 +1190,52 @@ func BenchmarkBuildResolver512IndexedLiterals(b *testing.B) {
 		Files:   []string{"**/*.ts"},
 		Ignores: literalFileIgnoresForTest(512),
 	}}
+	catalog := baseRuleCatalog()
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
+	}
+}
+
+func BenchmarkBuildResolver512DotSlashLiterals(b *testing.B) {
+	ignores := literalFileIgnoresForTest(512)
+	ignores[0] = "./" + ignores[0]
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: ignores,
+	}}
+	catalog := baseRuleCatalog()
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
+	}
+}
+
+func BenchmarkBuildResolver512MixedIgnores(b *testing.B) {
+	ignores := make([]string, 0, 512)
+	for i := range 256 {
+		ignores = append(ignores, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+	}
+	ignores = append(ignores, literalFileIgnoresForTest(8)...)
+	for i := 256; i < 504; i++ {
+		ignores = append(ignores, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+	}
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: ignores,
+	}}
+	catalog := baseRuleCatalog()
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
+	}
+}
+
+func BenchmarkBuildResolver64RulesOnlyEntries(b *testing.B) {
+	cfg := make(RslintConfig, 64)
+	for i := range cfg {
+		cfg[i] = ConfigEntry{Rules: Rules{"no-console": "error"}}
+	}
 	catalog := baseRuleCatalog()
 	b.ReportAllocs()
 	for b.Loop() {

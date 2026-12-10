@@ -47,7 +47,7 @@ type configTargetEntry struct {
 	baseIndex            int32
 	configArrayBaseIndex int32
 	selectors            *compiledEntrySelectors
-	fileIgnores          fileIgnoreMatcher
+	fileIgnores          *fileIgnoreMatcher
 	ignorePatternGroups  []ignorePatternCoordinateGroup
 }
 
@@ -302,18 +302,30 @@ func newConfigTargetResolverWithOptions(
 		return baseIndex
 	}
 	var compiled []compiledEntrySelectors
-	if mode == targetResolverReusable {
+	var fileIgnores []fileIgnoreMatcher
+	if mode != targetResolverGlobalIgnoresOnly && mode != targetResolverOneShotGlobalIgnoresOnly {
 		selectorEntryCount := 0
+		fileIgnoreEntryCount := 0
 		for _, entry := range config {
-			if !isGlobalIgnoreEntry(entry) && hasFileSelectors(entry) {
+			if isGlobalIgnoreEntry(entry) {
+				continue
+			}
+			if mode == targetResolverReusable && hasFileSelectors(entry) {
 				selectorEntryCount++
+			}
+			if len(entry.Ignores) > 0 {
+				fileIgnoreEntryCount++
 			}
 		}
 		if selectorEntryCount > 0 {
 			compiled = make([]compiledEntrySelectors, selectorEntryCount)
 		}
+		if fileIgnoreEntryCount > 0 {
+			fileIgnores = make([]fileIgnoreMatcher, fileIgnoreEntryCount)
+		}
 	}
 	nextSelectorSlot := 0
+	nextFileIgnoreSlot := 0
 	for index, entry := range config {
 		origin := configEntryPathOrigin(entry, defaultDirectory)
 		baseIndex := addBase(origin.directory)
@@ -337,10 +349,15 @@ func newConfigTargetResolverWithOptions(
 				compiled[slot] = compileEntrySelectors(entry)
 				resolver.entries[index].selectors = &compiled[slot]
 			}
-			if mode == targetResolverReusable {
-				resolver.entries[index].fileIgnores = newReusableFileIgnoreMatcher(entry.Ignores)
-			} else {
-				resolver.entries[index].fileIgnores = newOneShotFileIgnoreMatcher(configEntryIgnorePatterns(entry))
+			if len(entry.Ignores) > 0 {
+				slot := nextFileIgnoreSlot
+				nextFileIgnoreSlot++
+				if mode == targetResolverReusable {
+					fileIgnores[slot] = newReusableFileIgnoreMatcher(entry.Ignores)
+				} else {
+					fileIgnores[slot] = newOneShotFileIgnoreMatcher(configEntryIgnorePatterns(entry))
+				}
+				resolver.entries[index].fileIgnores = &fileIgnores[slot]
 			}
 		}
 	}
@@ -445,7 +462,7 @@ func (resolver *configTargetResolver) resolveTargetWithGitEntryBlock(discovered 
 				continue
 			}
 		}
-		if prepared.fileIgnores.isIgnored(&match.matcher) {
+		if prepared.fileIgnores != nil && prepared.fileIgnores.isIgnored(&match.matcher) {
 			continue
 		}
 

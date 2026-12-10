@@ -302,18 +302,9 @@ func (path *fileMatchPath) applyIgnorePatternsCompiled(
 	return applyFileIgnorePatternsNormalizedCompiled(normalizedPath, unixPath, patterns, compiled, ignored)
 }
 
-// applyIgnorePatternGroup evaluates one pre-grouped segment against a single
+// applyIgnorePatternGroupCompiled evaluates one pre-grouped segment against a single
 // target coordinate. Collected Git rules share one path-state evaluation;
 // authored rules retain their ordered last-match-wins behavior.
-func applyIgnorePatternGroup(
-	patterns []IgnorePattern,
-	normalizedPath string,
-	unixPath string,
-	ignored bool,
-) bool {
-	return applyIgnorePatternGroupCompiled(patterns, nil, normalizedPath, unixPath, ignored)
-}
-
 func applyIgnorePatternGroupCompiled(
 	patterns []IgnorePattern,
 	compiled []compiledGlob,
@@ -396,11 +387,7 @@ func isFileIgnoredSimple(filePath string, patterns []IgnorePattern) bool {
 }
 
 func isFileIgnoredNormalized(path string, unixPath string, patterns []IgnorePattern) bool {
-	return applyFileIgnorePatternsNormalized(path, unixPath, patterns, false)
-}
-
-func applyFileIgnorePatternsNormalized(path string, unixPath string, patterns []IgnorePattern, ignored bool) bool {
-	return applyFileIgnorePatternsNormalizedCompiled(path, unixPath, patterns, nil, ignored)
+	return applyFileIgnorePatternsNormalizedCompiled(path, unixPath, patterns, nil, false)
 }
 
 func applyFileIgnorePatternsNormalizedCompiled(
@@ -490,10 +477,6 @@ func newGitIgnorePathState(path string) gitIgnorePathState {
 		fileDepth:  depth,
 		unresolved: depth + 1,
 	}
-}
-
-func (state *gitIgnorePathState) evaluate(patterns []IgnorePattern) bool {
-	return state.evaluateCompiled(patterns, nil)
 }
 
 func (state *gitIgnorePathState) evaluateCompiled(patterns []IgnorePattern, compiled []compiledGlob) bool {
@@ -826,11 +809,7 @@ func directoryBlockCandidates(dirPath string, minimumDepth int) []string {
 //	absolute block (dir/**) → prune, ignoring `!` (ESLint absolute semantics)
 //	file-level cover (dir/**/*) → prune ONLY if no `!` reaches into the subtree
 func canPruneDir(dirPath string, patterns []IgnorePattern, neg negReach) bool {
-	return canPruneDirCompiled(dirPath, patterns, nil, neg)
-}
-
-func canPruneDirCompiled(dirPath string, patterns []IgnorePattern, compiled []compiledGlob, neg negReach) bool {
-	if isDirAbsolutelyBlockedCompiled(dirPath, patterns, compiled) {
+	if isDirAbsolutelyBlocked(dirPath, patterns) {
 		return true
 	}
 	if neg.overlaps(dirPath) {
@@ -846,7 +825,7 @@ func canPruneDirCompiled(dirPath string, patterns []IgnorePattern, compiled []co
 			probe = dirPath + "/x"
 		}
 		// File-level `X/**/*` never matches the bare directory; probe `dir/x`.
-		if ignorePatternMatchesAt(patterns, compiled, i, probe) {
+		if ignorePatternMatches(p, probe) {
 			return true
 		}
 	}

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -35,17 +34,18 @@ func newReusableFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 		return fileIgnoreMatcher{}
 	}
 	if len(raw) >= minimumLiteralRun {
-		allNormalizedLiterals := true
+		allLiterals := true
 		for _, s := range raw {
-			if !isNormalizedLiteralIgnoreString(s) {
-				allNormalizedLiterals = false
+			p := ParseIgnorePattern(s)
+			if p.GitPattern || p.CaseInsensitive || !isPositiveFileIgnoreLiteral(p) {
+				allLiterals = false
 				break
 			}
 		}
-		if allNormalizedLiterals {
+		if allLiterals {
 			literals := make(map[string]struct{}, len(raw))
 			for _, s := range raw {
-				literals[s] = struct{}{}
+				literals[ParseIgnorePattern(s).Glob] = struct{}{}
 			}
 			return fileIgnoreMatcher{steps: []fileIgnoreStep{{literals: literals}}}
 		}
@@ -72,7 +72,9 @@ func newFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
 			}
 		}
 	}
-	var matcher fileIgnoreMatcher
+
+	stepCount := 0
+	retained := 0
 	pending := 0
 	for index := 0; index < len(patterns); {
 		if !isPositiveFileIgnoreLiteral(patterns[index]) {
@@ -85,8 +87,57 @@ func newFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
 		}
 		if end-index >= minimumLiteralRun {
 			if pending < index {
-				seg := detachIgnorePatternSegment(patterns, pending, index)
-				matcher.steps = append(matcher.steps, fileIgnoreStep{
+				stepCount++
+				retained += index - pending
+			}
+			stepCount++
+			pending = end
+		}
+		index = end
+	}
+	if stepCount == 0 {
+		return fileIgnoreMatcher{
+			patterns: patterns,
+			compiled: compileIgnorePatternGlobs(patterns),
+		}
+	}
+	if pending < len(patterns) {
+		stepCount++
+		retained += len(patterns) - pending
+	}
+
+	// Decide once for the whole matcher whether non-literal steps share the
+	// caller's backing slice or compact into one small slice so a large
+	// literal-dominated backing array can be released.
+	var compact []IgnorePattern
+	compactNonLiterals := retained > 0 && cap(patterns) > retained*2
+	if compactNonLiterals {
+		compact = make([]IgnorePattern, 0, retained)
+	}
+	sliceSegment := func(start, end int) []IgnorePattern {
+		if !compactNonLiterals {
+			return patterns[start:end:end]
+		}
+		segStart := len(compact)
+		compact = append(compact, patterns[start:end]...)
+		return compact[segStart:len(compact):len(compact)]
+	}
+
+	steps := make([]fileIgnoreStep, 0, stepCount)
+	pending = 0
+	for index := 0; index < len(patterns); {
+		if !isPositiveFileIgnoreLiteral(patterns[index]) {
+			index++
+			continue
+		}
+		end := index + 1
+		for end < len(patterns) && isPositiveFileIgnoreLiteral(patterns[end]) {
+			end++
+		}
+		if end-index >= minimumLiteralRun {
+			if pending < index {
+				seg := sliceSegment(pending, index)
+				steps = append(steps, fileIgnoreStep{
 					patterns: seg,
 					compiled: compileIgnorePatternGlobs(seg),
 				})
@@ -95,44 +146,19 @@ func newFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
 			for _, pattern := range patterns[index:end] {
 				literals[pattern.Glob] = struct{}{}
 			}
-			matcher.steps = append(matcher.steps, fileIgnoreStep{literals: literals})
+			steps = append(steps, fileIgnoreStep{literals: literals})
 			pending = end
 		}
 		index = end
 	}
-	if len(matcher.steps) == 0 {
-		return fileIgnoreMatcher{
-			patterns: patterns,
-			compiled: compileIgnorePatternGlobs(patterns),
-		}
-	}
 	if pending < len(patterns) {
-		seg := detachIgnorePatternSegment(patterns, pending, len(patterns))
-		matcher.steps = append(matcher.steps, fileIgnoreStep{
+		seg := sliceSegment(pending, len(patterns))
+		steps = append(steps, fileIgnoreStep{
 			patterns: seg,
 			compiled: compileIgnorePatternGlobs(seg),
 		})
 	}
-	return matcher
-}
-
-func detachIgnorePatternSegment(patterns []IgnorePattern, start, end int) []IgnorePattern {
-	seg := patterns[start:end]
-	if cap(patterns) > len(seg)*2 {
-		return slices.Clone(seg)
-	}
-	return seg[:len(seg):len(seg)]
-}
-
-func isNormalizedLiteralIgnoreString(s string) bool {
-	if s == "" || s[0] == '!' || s[0] == '/' || strings.HasSuffix(s, "/") || strings.ContainsRune(s, ':') ||
-		s == "." || s == ".." ||
-		strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") ||
-		strings.HasSuffix(s, "/.") || strings.HasSuffix(s, "/..") ||
-		strings.Contains(s, "//") || strings.Contains(s, "/./") || strings.Contains(s, "/../") {
-		return false
-	}
-	return isExactDoublestarLiteral(s)
+	return fileIgnoreMatcher{steps: steps}
 }
 
 func isPositiveFileIgnoreLiteral(pattern IgnorePattern) bool {
@@ -144,7 +170,7 @@ func isPositiveFileIgnoreLiteral(pattern IgnorePattern) bool {
 	return utf8.ValidString(pattern.Glob) && !strings.ContainsRune(pattern.Glob, utf8.RuneError)
 }
 
-func (matcher fileIgnoreMatcher) isIgnored(path *fileMatchPath) bool {
+func (matcher *fileIgnoreMatcher) isIgnored(path *fileMatchPath) bool {
 	if len(matcher.steps) == 0 {
 		return path.applyIgnorePatternsCompiled(matcher.patterns, matcher.compiled, false)
 	}
