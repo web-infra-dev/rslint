@@ -1,5 +1,5 @@
 # Keep CLI shebangs executable when packing from Windows.
 packages/rslint/bin/rslint.js text eol=lf
 packages/tsgo/bin/tsgo.cjs text eol=lf
-# Shell scripts also run under Git Bash on Windows CI, where CRLF breaks bash.
+# Shell scripts also run under Git Bash on Windows, where CRLF breaks bash.
 *.sh text eol=lf
