@@ -11,8 +11,9 @@ set -euo pipefail
 # CONTRIBUTING.md.
 #
 # Deliberately not a partial (--filter) clone: in a promisor repository, git
-# fetches missing objects on demand, so ordinary commands (even
-# `git cat-file -e <commit>`) can trigger unbounded history downloads.
+# fetches missing objects on demand, so ordinary commands can trigger
+# unbounded history downloads. For existing partial clones, the object probe
+# below disables every transport so it stays local.
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -32,21 +33,27 @@ git submodule init --quiet -- "$submodule"
 # The index entry, so a staged compiler update is honored like
 # `git submodule update` does.
 commit=$(git rev-parse ":$submodule")
+retained_git_dir=$(git rev-parse --git-path "modules/$submodule")
 
-if [[ ! -e "$submodule/.git" && -d "$(git rev-parse --git-path "modules/$submodule")" ]]; then
-  # `git submodule deinit` keeps the repository under the git directory;
-  # reconnect it (with its sparse settings) instead of creating a second one.
-  # If the pinned commit is not available offline, the fetch below gets it.
-  git submodule update --quiet --no-fetch -- "$submodule" || true
-fi
-
+# Set when the worktree is empty and must be populated even if HEAD already
+# matches the pin.
+populate=
 if [[ ! -e "$submodule/.git" ]]; then
   mkdir -p "$submodule"
-  git -C "$submodule" init --quiet
-  # Track only the default branch without tags, like the single-branch clone
-  # `git submodule update --init --depth 1` makes, so a later plain fetch does
-  # not download every upstream branch and tag.
-  git -C "$submodule" remote add --no-tags -t main origin "$(git config "submodule.$submodule.url")"
+  if [[ -d "$retained_git_dir" ]]; then
+    # `git submodule deinit` keeps the repository under the git directory.
+    # Move it back in place so it is configured and has the pin before
+    # anything is checked out; absorbgitdirs below restores the layout.
+    mv "$retained_git_dir" "$submodule/.git"
+    git -C "$submodule" config --unset core.worktree || true
+  else
+    git -C "$submodule" init --quiet
+    # Track only the default branch without tags, like the single-branch
+    # clone `git submodule update --init --depth 1` makes, so a later plain
+    # fetch does not download every upstream branch and tag.
+    git -C "$submodule" remote add --no-tags -t main origin "$(git config "submodule.$submodule.url")"
+  fi
+  populate=1
 fi
 
 # Configure the checkout pattern before checking anything out. Patterns go
@@ -58,19 +65,27 @@ else
   printf '%s\n' '/*' '!/tsc/testdata/' | git -C "$submodule" sparse-checkout set --no-cone --stdin
 fi
 
-# Like `git submodule update`, leave a checkout already at the pinned commit
-# alone (including a local branch there); sparse-checkout above already
-# updated its files.
-if [[ "$(git -C "$submodule" rev-parse --quiet --verify HEAD || true)" != "$commit" ]]; then
-  # In a partial clone (not created here, see above), probing for a missing
-  # object fetches it on demand with unbounded history, so fetch the pinned
-  # commit explicitly instead.
-  partial=$(git -C "$submodule" config --get extensions.partialClone ||
-    git -C "$submodule" config --get-regexp '^remote\..*\.promisor$' || true)
-  if [[ -n "$partial" ]] || ! git -C "$submodule" cat-file -e "$commit^{commit}" 2>/dev/null; then
-    git -C "$submodule" fetch --quiet --depth 1 origin "$commit"
+head=$(git -C "$submodule" rev-parse --quiet --verify HEAD || true)
+# Like `git submodule update`, leave a populated checkout already at the
+# pinned commit alone (including a local branch there); sparse-checkout above
+# already updated its files.
+if [[ -n "$populate" || "$head" != "$commit" ]]; then
+  # Use a local or unpublished commit when present. With every transport
+  # disabled, a partial clone cannot fetch the probed object on demand.
+  if ! GIT_ALLOW_PROTOCOL='' GIT_NO_LAZY_FETCH=1 git -C "$submodule" cat-file -e "$commit^{commit}" 2>/dev/null; then
+    # Keep the repository's shape: a shallow (or new) one fetches just the
+    # pin, while --depth would make a full-history clone shallow.
+    if [[ -z "$head" || "$(git -C "$submodule" rev-parse --is-shallow-repository)" == true ]]; then
+      git -C "$submodule" fetch --quiet --depth 1 origin "$commit"
+    else
+      git -C "$submodule" fetch --quiet origin "$commit"
+    fi
   fi
-  git -C "$submodule" -c advice.detachedHead=false checkout --quiet --detach "$commit"
+  if [[ -n "$populate" ]]; then
+    git -C "$submodule" -c advice.detachedHead=false checkout --quiet --force --detach "$commit"
+  else
+    git -C "$submodule" -c advice.detachedHead=false checkout --quiet --detach "$commit"
+  fi
 fi
 
 if [[ -d "$submodule/.git" ]]; then
