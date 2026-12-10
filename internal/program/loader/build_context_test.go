@@ -5,7 +5,9 @@ package loader
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -814,16 +816,29 @@ func TestSessionPreservesParallelFSCacheOnReleaseAndRotatesOnInvalidate(t *testi
 		t.Fatalf("ReleaseBuildCache invalidated frozen source snapshot: (%q, %v)", text, ok)
 	}
 
-	// InvalidateSourceSnapshots advances both source snapshots and parallelFS.
+	// InvalidateSourceSnapshots keeps the already-published parallelProgramFS
+	// snapshot immutable for existing Programs while giving future compiler
+	// hosts on the Session a fresh parallelProgramFS instance.
 	session.InvalidateSourceSnapshots()
-	if !hostFSAfterRelease.FileExists(rootedProbeFile) {
-		t.Fatal("InvalidateSourceSnapshots did not rotate parallelFS existence cache")
+	if hostFSBefore.FileExists(rootedProbeFile) {
+		t.Fatal("InvalidateSourceSnapshots mutated an already-published parallelFS existence snapshot")
 	}
-	_ = hostFSAfterRelease.Realpath(rootedProbePath)
+	if got := hostFSBefore.Realpath(rootedProbePath); got != initialProbeRealpath {
+		t.Fatalf("InvalidateSourceSnapshots mutated an already-published parallelFS realpath snapshot: got %q, want %q", got, initialProbeRealpath)
+	}
+
+	hostFSAfterInvalidate := session.context.compilerFS()
+	if hostFSAfterInvalidate == hostFSBefore {
+		t.Fatal("InvalidateSourceSnapshots did not install a fresh parallelFS instance for future builds")
+	}
+	if !hostFSAfterInvalidate.FileExists(rootedProbeFile) {
+		t.Fatal("InvalidateSourceSnapshots did not expose disk updates on the new parallelFS instance")
+	}
+	_ = hostFSAfterInvalidate.Realpath(rootedProbePath)
 	mu.Lock()
 	if fileExistsCalls != 2 || realpathCalls != 2 {
 		mu.Unlock()
-		t.Fatalf("InvalidateSourceSnapshots did not re-query underlying FS: fileExists=%d realpath=%d", fileExistsCalls, realpathCalls)
+		t.Fatalf("InvalidateSourceSnapshots did not re-query underlying FS on new parallelFS: fileExists=%d realpath=%d", fileExistsCalls, realpathCalls)
 	}
 	mu.Unlock()
 	if text, ok := session.ReadSnapshotFile(fileA); !ok || text != "export const a = 99;\n" {
@@ -832,6 +847,11 @@ func TestSessionPreservesParallelFSCacheOnReleaseAndRotatesOnInvalidate(t *testi
 }
 
 func TestSessionMutationsInvalidateCompilerParallelFSAndRefreshExtends(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(max(2, runtime.GOMAXPROCS(0)))
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previousGOMAXPROCS)
+	})
+
 	root := tspath.NormalizePath(t.TempDir())
 	writeProgramBuildFixture(t, root, map[string]string{
 		"a.json": `{"extends":"./shared","compilerOptions":{"noLib":true},"files":["a.ts"]}`,
@@ -897,6 +917,121 @@ func TestSessionMutationsInvalidateCompilerParallelFSAndRefreshExtends(t *testin
 	}
 	if compilerFS.FileExists(note) {
 		t.Fatal("Session.FS().Remove did not invalidate compiler positive FileExists cache")
+	}
+}
+
+func TestSessionChtimesPreservesMetadataAndExtendedConfigSnapshots(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		externalEdit bool
+	}{
+		{name: "unchanged", externalEdit: false},
+		{name: "external-edit", externalEdit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{
+				"a.json":      `{"extends":"./shared.json","compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+				"shared.json": `{"compilerOptions":{"strict":false}}`,
+				"a.ts":        "export const a = 1;\n",
+				"marker":      "",
+			})
+			sharedConfig := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "shared.json"))
+			var sharedReads atomic.Int32
+			cachedDisk := utils.NewCachedDiskFS()
+			base := &parallelProgramTestFS{
+				FS: cachedDisk,
+				readFile: func(p tspath.RootedFilePath) (string, bool) {
+					if p == sharedConfig {
+						sharedReads.Add(1)
+					}
+					return cachedDisk.ReadFile(p)
+				},
+			}
+			session := NewSession(base)
+			request := ProjectBuildRequest{
+				Configs:        map[string]rslintconfig.RslintConfig{root: projectConfig("./a.json")},
+				Scope:          AllDeclared,
+				SingleThreaded: true,
+			}
+			build := func() core.Tristate {
+				t.Helper()
+				set, err := session.BuildProjects(request)
+				if err != nil || set.Len() != 1 {
+					t.Fatalf("expected one project: got %d, err %v", set.Len(), err)
+				}
+				return set.Programs()[0].Options().Strict
+			}
+
+			if got := build(); got != core.TSFalse {
+				t.Fatalf("initial strict = %v, want false", got)
+			}
+			before := sharedReads.Load()
+			if before != 1 {
+				t.Fatalf("initial shared.json reads = %d, want 1", before)
+			}
+			if tc.externalEdit {
+				if err := os.WriteFile(filepath.FromSlash(sharedConfig.AsString()), []byte(`{"compilerOptions":{"strict":true}}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if got := build(); got != core.TSFalse || sharedReads.Load() != before {
+					t.Fatalf("config snapshot changed before Chtimes: strict=%v reads=%d", got, sharedReads.Load())
+				}
+			}
+
+			now := time.Now().Truncate(time.Second)
+			marker := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "marker"))
+			if err := session.FS().Chtimes(marker, now, now); err != nil {
+				t.Fatalf("Session.FS().Chtimes: %v", err)
+			}
+			if got := build(); got != core.TSFalse || sharedReads.Load() != before {
+				t.Fatalf("Chtimes reloaded shared.json: reads=%d (want %d), strict=%v (want false)", sharedReads.Load(), before, got)
+			}
+		})
+	}
+}
+
+func TestParallelProgramFSWriteRotatesGenerationTwiceAcrossEntryPoints(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	targetFile := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "item.ts"))
+
+	// Layered Session.FS() vs compilerFS() entry points:
+	session := NewSession(bundled.WrapFS(osvfs.FS()))
+	session.context.enableConcurrentProgramQueries()
+	compilerFS, ok := session.context.compilerFS().(*parallelProgramFS)
+	if !ok {
+		t.Fatalf("compilerFS type = %T, want *parallelProgramFS", session.context.compilerFS())
+	}
+
+	if err := session.FS().WriteFile(targetFile, "export const v = 1;\n"); err != nil {
+		t.Fatalf("Session.FS().WriteFile: %v", err)
+	}
+	if got := compilerFS.rotations.Load(); got != 2 {
+		t.Fatalf("Session.FS().WriteFile rotated parallelProgramFS %d times, want 2", got)
+	}
+
+	if err := compilerFS.WriteFile(targetFile, "export const v = 2;\n"); err != nil {
+		t.Fatalf("compilerFS.WriteFile: %v", err)
+	}
+	if got := compilerFS.rotations.Load(); got != 4 {
+		t.Fatalf("compilerFS.WriteFile rotated parallelProgramFS %d additional times, want 2 (total=%d, want 4)", got-2, got)
+	}
+
+	now := time.Now().Truncate(time.Second)
+	if err := compilerFS.Chtimes(tspath.RootedPathFromAbsolute(targetFile.AsString()), now, now); err != nil {
+		t.Fatalf("compilerFS.Chtimes: %v", err)
+	}
+	if got := compilerFS.rotations.Load(); got != 6 {
+		t.Fatalf("compilerFS.Chtimes rotated parallelProgramFS %d additional times, want 2 (total=%d, want 6)", got-4, got)
+	}
+
+	// Standalone parallelProgramFS entry point:
+	standalone := newParallelProgramFS(osvfs.FS())
+	if err := standalone.WriteFile(targetFile, "export const v = 3;\n"); err != nil {
+		t.Fatalf("standalone.WriteFile: %v", err)
+	}
+	if got := standalone.rotations.Load(); got != 2 {
+		t.Fatalf("standalone.WriteFile rotated parallelProgramFS %d times, want 2", got)
 	}
 }
 

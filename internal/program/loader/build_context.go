@@ -38,8 +38,6 @@ type buildContext struct {
 	parseCache          *utils.ParseCache
 	metadataFS          *programMetadataFS
 	extendedConfigCache *programExtendedConfigCache
-	parallelFSOnce      sync.Once
-	parallelFS          atomic.Pointer[parallelProgramFS]
 }
 
 // newBuildContext creates a context for exactly one final VFS view.
@@ -76,19 +74,17 @@ func (c *buildContext) FS() vfs.FS {
 // choosing a genuinely parallel Program build; FS and every non-Program
 // consumer retain the original view.
 func (c *buildContext) enableConcurrentProgramQueries() {
-	if c.metadataFS == nil {
+	if c.metadataFS == nil || c.metadataFS.parallelFS.Load() != nil {
 		return
 	}
-	c.parallelFSOnce.Do(func() {
-		parallel := newParallelProgramFS(c.fs)
-		c.metadataFS.parallelFS.Store(parallel)
-		c.parallelFS.Store(parallel)
-	})
+	c.metadataFS.parallelFS.CompareAndSwap(nil, newParallelProgramFS(c.fs))
 }
 
 func (c *buildContext) compilerFS() vfs.FS {
-	if fs := c.parallelFS.Load(); fs != nil {
-		return fs
+	if c.metadataFS != nil {
+		if fs := c.metadataFS.parallelFS.Load(); fs != nil {
+			return fs
+		}
 	}
 	return c.fs
 }
@@ -177,19 +173,27 @@ func (c *buildContext) setWeakASTs(weakASTs bool) {
 	c.parseCache.SetWeakASTs(weakASTs)
 }
 
-func (c *buildContext) invalidateParallelFS() {
-	if fs := c.parallelFS.Load(); fs != nil {
-		fs.invalidate()
+func (c *buildContext) rotateParallelFS() {
+	if c.metadataFS == nil {
+		return
+	}
+	for {
+		current := c.metadataFS.parallelFS.Load()
+		if current == nil {
+			return
+		}
+		if c.metadataFS.parallelFS.CompareAndSwap(current, newParallelProgramFS(c.fs)) {
+			return
+		}
 	}
 }
 
 // invalidateSourceSnapshots begins a fresh source generation before Programs
-// are rebuilt after a fix write. Metadata generations are independent because
-// CLI fixes never target package.json or tsconfig files, while parallelFS
-// rotates its existence/stat/realpath generation alongside the source snapshot.
+// are rebuilt after a fix write. Published Programs retain their immutable
+// parallelProgramFS snapshot, while future compiler hosts receive a fresh instance.
 func (c *buildContext) invalidateSourceSnapshots() {
 	c.parseCache.InvalidateSourceSnapshots()
-	c.invalidateParallelFS()
+	c.rotateParallelFS()
 }
 
 func (c *buildContext) registerTSConfig(fileName string) {
@@ -431,6 +435,12 @@ func (f *programMetadataFS) currentExtendedConfigGeneration() *programExtendedCo
 	}
 }
 
+func (f *programMetadataFS) invalidateParallelFS() {
+	if parallel := f.parallelFS.Load(); parallel != nil {
+		parallel.invalidate()
+	}
+}
+
 func (f *programMetadataFS) invalidate() {
 	// Publish the raw-read and compiler existence generations before the
 	// parsed extended-config generation. A concurrent config parse that
@@ -439,9 +449,7 @@ func (f *programMetadataFS) invalidate() {
 	// replaced below. Publishing in the opposite order could let an old raw
 	// read or stale FileExists observation populate the new parsed generation.
 	f.generation.Store(&programMetadataGeneration{})
-	if parallel := f.parallelFS.Load(); parallel != nil {
-		parallel.invalidate()
-	}
+	f.invalidateParallelFS()
 	f.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
 }
 
@@ -468,8 +476,11 @@ func (f *programMetadataFS) Remove(path tspath.RootedPath) error {
 	return f.FS.Remove(path)
 }
 
+// Chtimes updates access and modification timestamps without changing file
+// contents or existence, so metadata content snapshots and parsed extended
+// configs remain valid; only parallelFS's cached Stat metadata needs rotation.
 func (f *programMetadataFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
-	f.invalidate()
-	defer f.invalidate()
+	f.invalidateParallelFS()
+	defer f.invalidateParallelFS()
 	return f.FS.Chtimes(path, aTime, mTime)
 }

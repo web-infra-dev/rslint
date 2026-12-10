@@ -222,6 +222,11 @@ func TestSessionReleaseBuildCachePreservesSnapshotsAndReuse(t *testing.T) {
 }
 
 func TestSessionReleaseBuildCachePreservesPublishedProgramRealpath(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(max(2, runtime.GOMAXPROCS(0)))
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previousGOMAXPROCS)
+	})
+
 	root := tspath.NormalizePath(t.TempDir())
 	writeProgramTestFiles(t, root, map[string]string{
 		"a.json":    `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
@@ -275,11 +280,18 @@ func TestSessionReleaseBuildCachePreservesPublishedProgramRealpath(t *testing.T)
 		t.Fatalf("published Program still has source %q but Realpath changed to %s after ReleaseBuildCache", source.Text(), got)
 	}
 
-	// Only advancing the Session's source generation rotates resolved paths for new builds.
+	// Advancing the Session's source generation rotates resolved paths for new
+	// builds without mutating the already-published Program's path observations.
 	session.InvalidateSourceSnapshots()
+	if got := program.FS().Realpath(path); got != original {
+		t.Fatalf("InvalidateSourceSnapshots mutated published Program Realpath from %s to %s while source is still %q", original, got, source.Text())
+	}
 	rebuilt, err := session.BuildProjects(request)
 	if err != nil || rebuilt.Len() != 2 {
 		t.Fatalf("rebuilt Programs = %d, err = %v", rebuilt.Len(), err)
+	}
+	if got := program.FS().Realpath(path); got != original {
+		t.Fatalf("rebuilding Session mutated earlier published Program Realpath from %s to %s", original, got)
 	}
 	rebuiltProgram := rebuilt.Programs()[0]
 	if got := rebuiltProgram.GetSourceFile(ref); got == nil || got.Text() != "export const value = 2;" {
