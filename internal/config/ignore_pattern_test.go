@@ -2,7 +2,10 @@ package config
 
 import (
 	"fmt"
+	"runtime"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -837,123 +840,191 @@ func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
 		t.Fatalf("compileIgnorePatternGlobs allocated %.1f allocs/op on all-fallback patterns, want 0", allocs)
 	}
 
-	// Reusable resolver with 512 indexed literal paths (plain and leading ./)
-	// must not retain patterns or allocate compiledGlob slices, and leading ./
-	// must use the exact same allocation budget as plain spellings.
+	// Reusable resolver with 512 and 513 indexed literal paths (plain and
+	// leading ./) must not retain patterns, allocate compiledGlob slices, or
+	// suffer a 512-pattern cutoff cliff.
 	catalog := baseRuleCatalog()
-	plainLiterals := literalFileIgnoresForTest(512)
-	dotSlashLiterals := append([]string(nil), plainLiterals...)
-	dotSlashLiterals[0] = "./" + dotSlashLiterals[0]
+	for _, count := range []int{512, 513, 4096} {
+		plainLiterals := literalFileIgnoresForTest(count)
+		dotSlashLiterals := append([]string(nil), plainLiterals...)
+		dotSlashLiterals[0] = "./" + dotSlashLiterals[0]
 
-	plainCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: plainLiterals}}
-	dotSlashCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: dotSlashLiterals}}
+		plainCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: plainLiterals}}
+		dotSlashCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: dotSlashLiterals}}
 
-	literalResolver := NewFileConfigResolver(plainCfg, "/repo", catalog)
-	fm := literalResolver.targetResolver.entries[0].fileIgnores
-	if fm == nil || fm.patterns != nil || fm.compiled != nil || len(fm.steps) != 1 || len(fm.steps[0].literals) != 512 {
-		t.Fatalf("512-literal fileIgnoreMatcher retained unexpected state: %+v", fm)
-	}
-	dotSlashResolver := NewFileConfigResolver(dotSlashCfg, "/repo", catalog)
-	dotFM := dotSlashResolver.targetResolver.entries[0].fileIgnores
-	if dotFM == nil || dotFM.patterns != nil || dotFM.compiled != nil || len(dotFM.steps) != 1 || len(dotFM.steps[0].literals) != 512 {
-		t.Fatalf("512-dotslash-literal fileIgnoreMatcher retained unexpected state: %+v", dotFM)
-	}
-	if _, ok := dotFM.steps[0].literals["src/generated/file0.ts"]; !ok {
-		t.Fatal("leading ./ literal key was not canonically normalized into map")
-	}
-
-	plainAllocs := testing.AllocsPerRun(100, func() {
-		NewFileConfigResolver(plainCfg, "/repo", catalog)
-	})
-	dotSlashAllocs := testing.AllocsPerRun(100, func() {
-		NewFileConfigResolver(dotSlashCfg, "/repo", catalog)
-	})
-	if plainAllocs != dotSlashAllocs {
-		t.Fatalf("leading ./ changed 512-literal resolver allocs: plain=%.1f dotSlash=%.1f", plainAllocs, dotSlashAllocs)
-	}
-
-	// Normalizing inputs (backslashes, interior /./) must be parsed at most once
-	// per entry during reusable resolver construction, even when a trailing
-	// negation or glob follows a long literal run.
-	backslash512 := make([]string, 512)
-	interiorDot512 := make([]string, 512)
-	for i := range 512 {
-		backslash512[i] = fmt.Sprintf(`packages\web\src\generated\models\file%03d.ts`, i)
-		interiorDot512[i] = fmt.Sprintf("packages/web/./src/generated/models/file%03d.ts", i)
-	}
-	backslash511Neg := append([]string(nil), backslash512[:511]...)
-	backslash511Neg = append(backslash511Neg, "!packages/web/src/generated/models/file000.ts")
-
-	for _, tc := range []struct {
-		name      string
-		ignores   []string
-		maxAllocs float64
-	}{
-		{"512_backslash_literals", backslash512, 530},
-		{"512_interior_dot_literals", interiorDot512, 530},
-		{"511_backslash_plus_negation", backslash511Neg, 530},
-	} {
-		cfg := RslintConfig{{
-			Files:   []string{"**/*.ts"},
-			Ignores: tc.ignores,
-			Rules:   Rules{"no-console": "error"},
-		}}
-		allocs := testing.AllocsPerRun(50, func() {
-			NewFileConfigResolver(cfg, "/repo", catalog)
-		})
-		if allocs > tc.maxAllocs {
-			t.Fatalf("%s double-parsed normalizing ignores: got %.1f allocs/op, want <= %.1f", tc.name, allocs, tc.maxAllocs)
+		literalResolver := NewFileConfigResolver(plainCfg, "/repo", catalog)
+		fm := literalResolver.targetResolver.entries[0].fileIgnores
+		if fm == nil || fm.patterns != nil || fm.compiled != nil || len(fm.steps) != 1 || len(fm.steps[0].literals) != count {
+			t.Fatalf("%d-literal fileIgnoreMatcher retained unexpected state: %+v", count, fm)
 		}
-		res := NewFileConfigResolver(cfg, "/repo", catalog)
-		for _, probe := range []string{
-			"/repo/packages/web/src/generated/models/file000.ts",
-			"/repo/packages/web/src/generated/models/file001.ts",
-			"/repo/packages/web/src/generated/models/file510.ts",
-			"/repo/packages/web/src/generated/models/file511.ts",
-			"/repo/packages/web/src/app.ts",
+		dotSlashResolver := NewFileConfigResolver(dotSlashCfg, "/repo", catalog)
+		dotFM := dotSlashResolver.targetResolver.entries[0].fileIgnores
+		if dotFM == nil || dotFM.patterns != nil || dotFM.compiled != nil || len(dotFM.steps) != 1 || len(dotFM.steps[0].literals) != count {
+			t.Fatalf("%d-dotslash-literal fileIgnoreMatcher retained unexpected state: %+v", count, dotFM)
+		}
+		if _, ok := dotFM.steps[0].literals["src/generated/file0.ts"]; !ok {
+			t.Fatalf("%d: leading ./ literal key was not canonically normalized into map", count)
+		}
+
+		plainAllocs := testing.AllocsPerRun(50, func() {
+			NewFileConfigResolver(plainCfg, "/repo", catalog)
+		})
+		dotSlashAllocs := testing.AllocsPerRun(50, func() {
+			NewFileConfigResolver(dotSlashCfg, "/repo", catalog)
+		})
+		// At 512..513 literals, SwissTable uses one table (12 allocs total);
+		// at 4096 literals, SwissTable preallocates 8 sub-tables upfront (26 allocs)
+		// with zero intermediate split allocations.
+		wantAllocs := 12.0
+		if count == 4096 {
+			wantAllocs = 26.0
+		}
+		if plainAllocs != wantAllocs || dotSlashAllocs != wantAllocs {
+			t.Fatalf("count=%d literal resolver allocs: plain=%.1f dotSlash=%.1f, want %.1f", count, plainAllocs, dotSlashAllocs, wantAllocs)
+		}
+		if count == 4096 {
+			continue
+		}
+
+		// Normalizing inputs (backslashes, interior /./) must be parsed at most once
+		// per entry during reusable resolver construction at both 512 and 513, even
+		// when a trailing negation follows a long literal run.
+		backslashLits := make([]string, count)
+		interiorDotLits := make([]string, count)
+		for i := range count {
+			backslashLits[i] = fmt.Sprintf(`packages\web\src\generated\models\file%03d.ts`, i)
+			interiorDotLits[i] = fmt.Sprintf("packages/web/./src/generated/models/file%03d.ts", i)
+		}
+		backslashNeg := append([]string(nil), backslashLits[:count-1]...)
+		backslashNeg = append(backslashNeg, "!packages/web/src/generated/models/file000.ts")
+
+		maxSingleParseAllocs := float64(count + 18)
+		for _, tc := range []struct {
+			name    string
+			ignores []string
+		}{
+			{fmt.Sprintf("%d_backslash_literals", count), backslashLits},
+			{fmt.Sprintf("%d_interior_dot_literals", count), interiorDotLits},
+			{fmt.Sprintf("%d_backslash_plus_negation", count-1), backslashNeg},
 		} {
-			got := res.ConfigForFile(probe) != nil
-			want := cfg.GetConfigForFile(probe, "/repo") != nil
-			if got != want {
-				t.Fatalf("%s probe %s: reusable=%v oneShot=%v", tc.name, probe, got, want)
+			cfg := RslintConfig{{
+				Files:   []string{"**/*.ts"},
+				Ignores: tc.ignores,
+				Rules:   Rules{"no-console": "error"},
+			}}
+			allocs := testing.AllocsPerRun(50, func() {
+				NewFileConfigResolver(cfg, "/repo", catalog)
+			})
+			if allocs > maxSingleParseAllocs {
+				t.Fatalf("%s double-parsed normalizing ignores: got %.1f allocs/op, want <= %.1f", tc.name, allocs, maxSingleParseAllocs)
+			}
+			res := NewFileConfigResolver(cfg, "/repo", catalog)
+			for _, probe := range []string{
+				"/repo/packages/web/src/generated/models/file000.ts",
+				"/repo/packages/web/src/generated/models/file001.ts",
+				fmt.Sprintf("/repo/packages/web/src/generated/models/file%03d.ts", count-2),
+				fmt.Sprintf("/repo/packages/web/src/generated/models/file%03d.ts", count-1),
+				"/repo/packages/web/src/app.ts",
+			} {
+				got := res.ConfigForFile(probe) != nil
+				want := cfg.GetConfigForFile(probe, "/repo") != nil
+				if got != want {
+					t.Fatalf("%s probe %s: reusable=%v oneShot=%v", tc.name, probe, got, want)
+				}
 			}
 		}
+
+		// Mixed fallback-dominated lists (256 fallback + 8 literals + tail fallback)
+		// must share one backing slice across both non-literal steps through BOTH
+		// NewFileConfigResolver and newFileIgnoreMatcher at 512 and 513 entries.
+		tailFallbackCount := count - 256 - 8
+		mixed := make([]string, 0, count)
+		for i := range 256 {
+			mixed = append(mixed, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+		}
+		mixed = append(mixed, literalFileIgnoresForTest(8)...)
+		for i := 256; i < 256+tailFallbackCount; i++ {
+			mixed = append(mixed, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+		}
+		mixedCfg := RslintConfig{{
+			Files:   []string{"**/*.ts"},
+			Ignores: mixed,
+		}}
+		mixedRes := NewFileConfigResolver(mixedCfg, "/repo", catalog)
+		mixedResFM := mixedRes.targetResolver.entries[0].fileIgnores
+		if mixedResFM == nil || len(mixedResFM.steps) != 3 ||
+			mixedResFM.steps[0].compiled != nil || mixedResFM.steps[2].compiled != nil ||
+			len(mixedResFM.steps[0].patterns) != 256 || len(mixedResFM.steps[2].patterns) != tailFallbackCount {
+			t.Fatalf("count=%d unexpected resolver mixed steps: %+v", count, mixedResFM)
+		}
+		stepByteSpan := uintptr(unsafe.Pointer(&mixedResFM.steps[2].patterns[0])) - uintptr(unsafe.Pointer(&mixedResFM.steps[0].patterns[0]))
+		if stepByteSpan != 256*unsafe.Sizeof(IgnorePattern{}) {
+			t.Fatalf("count=%d resolver mixed fallback segments did not share one contiguous backing slice (span=%d B)", count, stepByteSpan)
+		}
+		if mixedAllocs := testing.AllocsPerRun(50, func() {
+			NewFileConfigResolver(mixedCfg, "/repo", catalog)
+		}); mixedAllocs > 12 {
+			t.Fatalf("count=%d resolver mixed fallback allocated extra copies: got %.1f allocs/op, want <= 12", count, mixedAllocs)
+		}
+
+		mixedParsed := ParseIgnorePatterns(mixed)
+		mixedMatcher := newFileIgnoreMatcher(mixedParsed)
+		if len(mixedMatcher.steps) != 3 ||
+			&mixedMatcher.steps[0].patterns[0] != &mixedParsed[0] ||
+			&mixedMatcher.steps[2].patterns[0] != &mixedParsed[264] {
+			t.Fatalf("count=%d direct mixed fallback segments did not share the original backing array", count)
+		}
+
+		// Conversely, literal-dominated mixed lists (2 globs + (count-4) literals + 2 globs)
+		// must compact the 4 retained globs into one 4-element slice through BOTH
+		// NewFileConfigResolver and newFileIgnoreMatcher at 512 and 513 entries.
+		sparseGlobs := make([]string, 0, count)
+		sparseGlobs = append(sparseGlobs, "dist/**", "build/**")
+		sparseGlobs = append(sparseGlobs, literalFileIgnoresForTest(count-4)...)
+		sparseGlobs = append(sparseGlobs, "out/**", "coverage/**")
+		sparseCfg := RslintConfig{{
+			Files:   []string{"**/*.ts"},
+			Ignores: sparseGlobs,
+		}}
+		sparseRes := NewFileConfigResolver(sparseCfg, "/repo", catalog)
+		sparseResFM := sparseRes.targetResolver.entries[0].fileIgnores
+		if sparseResFM == nil || len(sparseResFM.steps) != 3 ||
+			cap(sparseResFM.steps[0].patterns) != 2 ||
+			cap(sparseResFM.steps[2].patterns) != 2 {
+			t.Fatalf("count=%d resolver literal-dominated mixed list did not compact into cap=2 segments: %+v", count, sparseResFM)
+		}
+		sparseByteSpan := uintptr(unsafe.Pointer(&sparseResFM.steps[2].patterns[0])) - uintptr(unsafe.Pointer(&sparseResFM.steps[0].patterns[0]))
+		if sparseByteSpan != 2*unsafe.Sizeof(IgnorePattern{}) {
+			t.Fatalf("count=%d resolver literal-dominated segments did not share one 4-element compact slice (span=%d B)", count, sparseByteSpan)
+		}
+
+		sparseParsed := ParseIgnorePatterns(sparseGlobs)
+		sparseMatcher := newFileIgnoreMatcher(sparseParsed)
+		if len(sparseMatcher.steps) != 3 ||
+			&sparseMatcher.steps[0].patterns[0] == &sparseParsed[0] ||
+			&sparseMatcher.steps[2].patterns[0] == &sparseParsed[count-2] ||
+			cap(sparseMatcher.steps[0].patterns) != 2 ||
+			cap(sparseMatcher.steps[2].patterns) != 2 {
+			t.Fatalf("count=%d direct literal-dominated mixed list did not compact non-literal segments", count)
+		}
 	}
 
-	// Mixed 256 fallback + 8 literals + 248 fallback must share one backing
-	// slice across both non-literal steps instead of retaining 512 AND copying 248.
-	mixed512 := make([]string, 0, 512)
-	for i := range 256 {
-		mixed512 = append(mixed512, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+	// Medium literal run followed by a large non-literal tail (65 literals + 2048
+	// fallback globs) must size the literal map to 65 entries (single SwissTable,
+	// 13 allocs total) rather than over-sizing to total (2113 entries, 4 tables = 19 allocs).
+	mediumPrefixMixed := make([]string, 0, 65+2048)
+	mediumPrefixMixed = append(mediumPrefixMixed, literalFileIgnoresForTest(65)...)
+	for i := range 2048 {
+		mediumPrefixMixed = append(mediumPrefixMixed, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
 	}
-	mixed512 = append(mixed512, literalFileIgnoresForTest(8)...)
-	for i := 256; i < 504; i++ {
-		mixed512 = append(mixed512, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
-	}
-	mixedParsed := ParseIgnorePatterns(mixed512)
-	mixedMatcher := newFileIgnoreMatcher(mixedParsed)
-	if len(mixedMatcher.steps) != 3 || mixedMatcher.steps[0].compiled != nil || mixedMatcher.steps[2].compiled != nil {
-		t.Fatalf("unexpected mixed512 steps: %+v", mixedMatcher.steps)
-	}
-	if &mixedMatcher.steps[0].patterns[0] != &mixedParsed[0] || &mixedMatcher.steps[2].patterns[0] != &mixedParsed[264] {
-		t.Fatal("mixed512 fallback segments did not share the original backing array")
-	}
-
-	// Conversely, literal-dominated mixed lists (2 globs + 508 literals + 2 globs)
-	// must compact the 4 retained globs into one small slice so the 512-element
-	// backing array is released.
-	sparseGlobs512 := make([]string, 0, 512)
-	sparseGlobs512 = append(sparseGlobs512, "dist/**", "build/**")
-	sparseGlobs512 = append(sparseGlobs512, literalFileIgnoresForTest(508)...)
-	sparseGlobs512 = append(sparseGlobs512, "out/**", "coverage/**")
-	sparseParsed := ParseIgnorePatterns(sparseGlobs512)
-	sparseMatcher := newFileIgnoreMatcher(sparseParsed)
-	if len(sparseMatcher.steps) != 3 ||
-		&sparseMatcher.steps[0].patterns[0] == &sparseParsed[0] ||
-		&sparseMatcher.steps[2].patterns[0] == &sparseParsed[510] ||
-		cap(sparseMatcher.steps[0].patterns) != 2 ||
-		cap(sparseMatcher.steps[2].patterns) != 2 {
-		t.Fatal("literal-dominated mixed list did not compact non-literal segments")
+	mediumPrefixCfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: mediumPrefixMixed,
+	}}
+	if mediumAllocs := testing.AllocsPerRun(50, func() {
+		NewFileConfigResolver(mediumPrefixCfg, "/repo", catalog)
+	}); mediumAllocs != 13 {
+		t.Fatalf("65-literal + 2048-glob resolver allocated %.1f allocs/op, want 13 (single-table literal map)", mediumAllocs)
 	}
 
 	// Rules-only entries with no ignores must allocate zero fileIgnoreMatcher slots.
@@ -1233,10 +1304,70 @@ func BenchmarkDirectoryPruningBlockedAboveFloor(b *testing.B) {
 	})
 }
 
+func TestResolverStackFootprintAcross128Goroutines(t *testing.T) {
+	catalog := baseRuleCatalog()
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: []string{"src/generated/file0.ts"},
+	}}
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	const goroutines = 128
+	var ready sync.WaitGroup
+	ready.Add(goroutines)
+	release := make(chan struct{})
+	var done sync.WaitGroup
+	done.Add(goroutines)
+	resolvers := make([]*FileConfigResolver, goroutines)
+	for i := range goroutines {
+		go func(slot int) {
+			defer done.Done()
+			resolvers[slot] = NewFileConfigResolver(cfg, "/repo", catalog)
+			ready.Done()
+			<-release
+		}(i)
+	}
+	ready.Wait()
+	runtime.ReadMemStats(&after)
+	close(release)
+	done.Wait()
+	runtime.KeepAlive(resolvers)
+
+	var stackDelta uint64
+	if after.StackInuse > before.StackInuse {
+		stackDelta = after.StackInuse - before.StackInuse
+	}
+	t.Logf("128-goroutine 1-ignore resolver StackInuse delta: %d B (%.2f MiB)", stackDelta, float64(stackDelta)/(1024*1024))
+	// Non-race fresh process uses ~0.25 MiB (128 * 2 KiB); under -race Go's
+	// minimum goroutine stack is 8 KiB (~1.03 MiB across 128 goroutines), whereas
+	// a 16 KiB stack buffer forces 32 KiB stacks (>= 3.75 MiB).
+	const maxAllowedStackDelta = 1536 << 10 // 1.50 MiB
+	if stackDelta > maxAllowedStackDelta {
+		t.Fatalf("excessive goroutine stack growth for 1-ignore resolver: delta=%d B (%.2f MiB), want <= %.2f MiB",
+			stackDelta, float64(stackDelta)/(1024*1024), float64(maxAllowedStackDelta)/(1024*1024))
+	}
+}
+
 func BenchmarkBuildResolver512IndexedLiterals(b *testing.B) {
 	cfg := RslintConfig{{
 		Files:   []string{"**/*.ts"},
 		Ignores: literalFileIgnoresForTest(512),
+	}}
+	catalog := baseRuleCatalog()
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
+	}
+}
+
+func BenchmarkBuildResolver513IndexedLiterals(b *testing.B) {
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: literalFileIgnoresForTest(513),
 	}}
 	catalog := baseRuleCatalog()
 	b.ReportAllocs()
@@ -1299,6 +1430,26 @@ func BenchmarkBuildResolver512MixedIgnores(b *testing.B) {
 	}
 	ignores = append(ignores, literalFileIgnoresForTest(8)...)
 	for i := 256; i < 504; i++ {
+		ignores = append(ignores, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+	}
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: ignores,
+	}}
+	catalog := baseRuleCatalog()
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
+	}
+}
+
+func BenchmarkBuildResolver513MixedIgnores(b *testing.B) {
+	ignores := make([]string, 0, 513)
+	for i := range 256 {
+		ignores = append(ignores, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+	}
+	ignores = append(ignores, literalFileIgnoresForTest(8)...)
+	for i := 256; i < 505; i++ {
 		ignores = append(ignores, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
 	}
 	cfg := RslintConfig{{
