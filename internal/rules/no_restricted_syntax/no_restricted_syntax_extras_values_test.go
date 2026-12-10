@@ -395,13 +395,58 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		"CallExpression:matches([callee.name='execScript'], [callee.name='setImmediate'])",
 	}
 	plan := cachedRulePlanForSlice(lazyOpts)
-	if plan.matchesClauses(coldSF, plan.guardedClauseMasks) {
-		t.Fatal("expected matchesClauses to reject substring decoys evaluate/medieval/_eval/eval2")
+	if plan.matchesFileGuards(coldSF, plan.guardedGroups) {
+		t.Fatal("expected matchesFileGuards to reject substring decoys evaluate/medieval/_eval/eval2")
 	}
 	dispatchListenersForTest(coldSF, NoRestrictedSyntaxRule.Run(ctx, lazyOpts))
 
+	// 65+ absent banned callees (exceeding 64-bit word width, plus >256 heap
+	// fallback) and crossed trigger-kind + identifier selectors
+	// (`CallExpression[callee.name='blocked0']` + `WithStatement[object.name='marker']`
+	// on `const marker = 1; helper(1);`) must build zero ESTrees.
+	markerAndCallsSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/marker_calls.js",
+		PathKey:  "/marker_calls.js",
+	}, "const marker = 1;\n"+strings.Repeat("helper(1);\n", 256), core.ScriptKindJS)
+
+	manyCallees := make([]any, 300)
+	for i := range manyCallees {
+		manyCallees[i] = fmt.Sprintf("CallExpression[callee.name='blocked%d']", i)
+	}
+	plan65 := cachedRulePlanForSlice(manyCallees[:65])
+	if len(plan65.unconstrainedTriggerKinds) != 0 || plan65.matchesFileGuards(markerAndCallsSF, plan65.guardedGroups) {
+		t.Fatal("expected 65 absent banned callees to remain guarded and skip ESTree build")
+	}
+	plan300 := cachedRulePlanForSlice(manyCallees)
+	if len(plan300.unconstrainedTriggerKinds) != 0 || plan300.matchesFileGuards(markerAndCallsSF, plan300.guardedGroups) {
+		t.Fatal("expected 300 absent banned callees to remain guarded and skip ESTree build")
+	}
+
+	crossedOpts := []any{
+		"CallExpression[callee.name='blocked0']",
+		"WithStatement[object.name='marker']",
+	}
+	crossedPlan := cachedRulePlanForSlice(crossedOpts)
+	if crossedPlan.matchesFileGuards(markerAndCallsSF, crossedPlan.guardedGroups) {
+		t.Fatal("expected CallExpression+blocked0 and WithStatement+marker to skip ESTree when file has calls and marker but no WithStatement")
+	}
+	// Allocation guard: when ESTree construction is skipped on 256 calls,
+	// Run + dispatching all listeners allocates only the tiny listener map/closure
+	// (<= 8 allocs), whereas building an ESTree would allocate thousands of bytes.
+	for name, caseOpts := range map[string][]any{
+		"65_callees":     manyCallees[:65],
+		"crossed_guards": crossedOpts,
+	} {
+		if allocs := testing.AllocsPerRun(20, func() {
+			caseCtx := rule.RuleContext{SourceFile: markerAndCallsSF}
+			dispatchListenersForTest(markerAndCallsSF, NoRestrictedSyntaxRule.Run(caseCtx, caseOpts))
+		}); allocs > 8 {
+			t.Fatalf("%s: expected ESTree build to be skipped (<= 8 allocs), got %v", name, allocs)
+		}
+	}
+
 	// 1 MiB string literal module with 16 restricted callees and 0 calls:
-	// listener never fires and matchesClauses is not even needed.
+	// listener never fires and matchesFileGuards is not even needed.
 	largePayload := strings.Repeat("eval console.log execScript ", (1<<20)/28+1)[:1<<20]
 	largeNoCallsSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/large_data.ts",
@@ -413,17 +458,29 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 	}
 	dispatchListenersForTest(largeNoCallsSF, NoRestrictedSyntaxRule.Run(rule.RuleContext{SourceFile: largeNoCallsSF}, sixteenCallees))
 
-	// Error-recovery numeric prefix (`123foo()`): tsgo recovers `foo` as an
-	// ast.KindIdentifier immediately after `123`, while `123eval()` consumes `e`
-	// as scientific notation (`123e`) and recovers `val()`. AST-based
-	// matchesClauses matches the parser's exact recovered identifier tokens.
-	recoveredFooSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/recovered_foo.ts",
-		PathKey:  "/recovered_foo.ts",
+	// Error-recovery numeric prefix (`123foo();`): in an expression statement,
+	// tsgo recovers `foo()` as a CallExpression after `123`, whereas inside
+	// `const x = 123foo();` it recovers `foo` as a second VariableDeclaration
+	// (no CallExpression). matchesFileGuards reflects both presentKinds and
+	// recovered Identifier tokens accurately.
+	recoveredCallSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/recovered_call.ts",
+		PathKey:  "/recovered_call.ts",
+	}, `123foo();`, core.ScriptKindTS)
+	fooCallPlan := cachedRulePlanForSlice([]any{"CallExpression[callee.name='foo']"})
+	if !fooCallPlan.matchesFileGuards(recoveredCallSF, fooCallPlan.guardedGroups) {
+		t.Fatal("expected numeric-prefixed recovery input 123foo(); to match CallExpression foo guard")
+	}
+	recoveredDeclSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/recovered_decl.ts",
+		PathKey:  "/recovered_decl.ts",
 	}, `const x = 123foo();`, core.ScriptKindTS)
-	fooPlan := cachedRulePlanForSlice([]any{"CallExpression[callee.name='foo']"})
-	if !fooPlan.matchesClauses(recoveredFooSF, fooPlan.guardedClauseMasks) {
-		t.Fatal("expected numeric-prefixed recovery input 123foo() to match foo clause")
+	fooIdentPlan := cachedRulePlanForSlice([]any{"Identifier[name='foo']"})
+	if !fooIdentPlan.matchesFileGuards(recoveredDeclSF, fooIdentPlan.eagerGroups) {
+		t.Fatal("expected numeric-prefixed recovery input const x = 123foo(); to match eager Identifier foo guard")
+	}
+	if fooCallPlan.matchesFileGuards(recoveredDeclSF, fooCallPlan.guardedGroups) {
+		t.Fatal("expected const x = 123foo(); (no CallExpression in AST) to skip CallExpression guard")
 	}
 
 	// 2. End-to-end true-positive & false-hit tests covering PrivateIdentifier,
@@ -508,6 +565,23 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 				Options: []any{"WithStatement", "CallExpression[callee.name='eval']"},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "restrictedSyntax", Line: 1, Column: 22},
+				},
+			},
+			{
+				// 65th banned callee (second 64-bit word) still reports normally.
+				Code:    "blocked64(1);",
+				Options: manyCallees[:65],
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 1},
+				},
+			},
+			{
+				// Crossed guard selector reports when both WithStatement and marker co-occur,
+				// even when marker is declared earlier in the file than the WithStatement.
+				Code:    "function f(marker: any) { helper(1); with (marker) { helper(2); } }",
+				Options: crossedOpts,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 38},
 				},
 			},
 			{
@@ -688,4 +762,43 @@ func BenchmarkNoRestrictedSyntaxNonMatchingFile(b *testing.B) {
 			dispatchListenersForTest(progSF, listeners)
 		}
 	})
+}
+
+func BenchmarkNoRestrictedSyntax_ManyCalleesAndCrossedGuards(b *testing.B) {
+	sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/test.js",
+		PathKey:  "/test.js",
+	}, "const marker = 1;\n"+strings.Repeat("helper(1);\n", 256), core.ScriptKindJS)
+
+	allCallees := make([]any, 65)
+	for i := range allCallees {
+		allCallees[i] = fmt.Sprintf("CallExpression[callee.name='blocked%d']", i)
+	}
+	cases := []struct {
+		name string
+		opts []any
+	}{
+		{name: "64_names", opts: allCallees[:64]},
+		{name: "65_names", opts: allCallees},
+		{name: "independent_guards", opts: []any{allCallees[0], "WithStatement[object.name='absentMarker']"}},
+		{name: "crossed_guards", opts: []any{allCallees[0], "WithStatement[object.name='marker']"}},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := (rule.RuleContext{SourceFile: sf}).WithReporter(
+				"no-restricted-syntax",
+				rule.SeverityWarning,
+				func(rule.RuleDiagnostic) {
+					b.Fatal("unexpected diagnostic")
+				},
+			)
+			dispatchListenersForTest(sf, NoRestrictedSyntaxRule.Run(ctx, tc.opts))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				dispatchListenersForTest(sf, NoRestrictedSyntaxRule.Run(ctx, tc.opts))
+			}
+		})
+	}
 }

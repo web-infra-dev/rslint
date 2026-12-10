@@ -64,6 +64,8 @@ func FunctionReturnsJSXWithChecker(
 
 type jsxReturnCacheKey struct{}
 
+const jsxReturnInlineCap = 4
+
 type jsxReturnQuery struct {
 	fn         *ast.Node
 	pragma     string
@@ -71,12 +73,47 @@ type jsxReturnQuery struct {
 	acceptNull bool
 }
 
+type jsxReturnInlineEntry struct {
+	query  jsxReturnQuery
+	result bool
+}
+
+// jsxReturnCache stores the first jsxReturnInlineCap distinct queries inline so
+// typical single- or few-component files allocate zero Go maps when only one
+// React rule runs, promoting lazily to entries only on the 5th distinct query.
 type jsxReturnCache struct {
+	inline  [jsxReturnInlineCap]jsxReturnInlineEntry
+	count   uint8
 	entries map[jsxReturnQuery]bool
 }
 
 func newJSXReturnCache() *jsxReturnCache {
-	return &jsxReturnCache{entries: make(map[jsxReturnQuery]bool, 8)}
+	return &jsxReturnCache{}
+}
+
+func (c *jsxReturnCache) get(query jsxReturnQuery) (bool, bool) {
+	for i := range int(c.count) {
+		if c.inline[i].query == query {
+			return c.inline[i].result, true
+		}
+	}
+	if c.entries != nil {
+		result, ok := c.entries[query]
+		return result, ok
+	}
+	return false, false
+}
+
+func (c *jsxReturnCache) set(query jsxReturnQuery, result bool) {
+	if int(c.count) < jsxReturnInlineCap {
+		c.inline[c.count] = jsxReturnInlineEntry{query: query, result: result}
+		c.count++
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[jsxReturnQuery]bool, 8)
+	}
+	c.entries[query] = result
 }
 
 // JSXReturnMatcher binds JSX-return queries to ctx's per-file cache (matching
@@ -145,11 +182,11 @@ func (m JSXReturnMatcher) query(fn *ast.Node, acceptNull bool) bool {
 		tc:         m.tc,
 		acceptNull: acceptNull,
 	}
-	if result, ok := cache.entries[query]; ok {
+	if result, ok := cache.get(query); ok {
 		return result
 	}
 	result := computeFunctionReturnsJSX(fn, acceptNull, pragma, m.tc, m.scopes)
-	cache.entries[query] = result
+	cache.set(query, result)
 	return result
 }
 

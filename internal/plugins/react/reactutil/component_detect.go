@@ -431,17 +431,20 @@ func isStatelessReactComponentCore(
 		}
 		return isFirstLetterCapitalized(name.AsIdentifier().Text) && returnsJSX(fn, false)
 	case ast.KindFunctionDeclaration:
-		// Branch: FunctionDeclaration requires isReturningJSXOrNull AND
-		// (no id || capitalized). Anonymous FD is only legal as
-		// `export default function() {...}`.
-		if !returnsJSX(fn, true) {
-			return false
-		}
+		// Branch: FunctionDeclaration requires (no id && default || capitalized)
+		// AND isReturningJSXOrNull. Anonymous FD is only legal as
+		// `export default function() {...}`. Check the cheap declaration name /
+		// modifier gate before walking the function body or touching the per-file
+		// JSX return cache so lowercase helper declarations exit in O(1).
 		name := fn.Name()
 		if name == nil {
-			return ast.GetCombinedModifierFlags(fn)&ast.ModifierFlagsDefault != 0
+			if ast.GetCombinedModifierFlags(fn)&ast.ModifierFlagsDefault == 0 {
+				return false
+			}
+		} else if name.Kind != ast.KindIdentifier || !isFirstLetterCapitalized(name.AsIdentifier().Text) {
+			return false
 		}
-		return name.Kind == ast.KindIdentifier && isFirstLetterCapitalized(name.AsIdentifier().Text)
+		return returnsJSX(fn, true)
 	case ast.KindFunctionExpression, ast.KindArrowFunction:
 	default:
 		return false
@@ -479,14 +482,11 @@ func isStatelessReactComponentCore(
 
 	// Branch 2 — VariableDeclarator.
 	if parent.Kind == ast.KindVariableDeclaration {
-		if !returnsJSX(fn, true) {
+		binding := parent.AsVariableDeclaration().Name()
+		if binding == nil || binding.Kind != ast.KindIdentifier || !isFirstLetterCapitalized(binding.AsIdentifier().Text) {
 			return false
 		}
-		binding := parent.AsVariableDeclaration().Name()
-		if binding != nil && binding.Kind == ast.KindIdentifier {
-			return isFirstLetterCapitalized(binding.AsIdentifier().Text)
-		}
-		return false
+		return returnsJSX(fn, true)
 	}
 
 	// Branch 3 — early-reject in ReturnStatement / arrow-expression-body
@@ -503,14 +503,11 @@ func isStatelessReactComponentCore(
 	if parent.Kind == ast.KindBinaryExpression && !isMEAssign {
 		bin := parent.AsBinaryExpression()
 		if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && utils.ESTreeRuntimeExpression(bin.Right) == fn {
-			if !returnsJSX(fn, true) {
+			left := ast.SkipParentheses(bin.Left)
+			if left.Kind != ast.KindIdentifier || !isFirstLetterCapitalized(left.AsIdentifier().Text) {
 				return false
 			}
-			left := ast.SkipParentheses(bin.Left)
-			if left.Kind == ast.KindIdentifier {
-				return isFirstLetterCapitalized(left.AsIdentifier().Text)
-			}
-			return false
+			return returnsJSX(fn, true)
 		}
 	}
 

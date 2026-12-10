@@ -53,7 +53,10 @@ func TestFunctionReturnsJSXSharedFileCache(t *testing.T) {
 	sf := parser.ParseSourceFile(
 		ast.SourceFileParseOptions{FileName: "/comp.tsx", PathKey: "/comp.tsx"},
 		`function NullComp() { return null; }
-function PragmaComp() { return h.createElement("div", null); }`,
+function PragmaComp() { return h.createElement("div", null); }
+function ThirdComp() { return <span />; }
+function FourthComp() { return <p />; }
+function FifthComp() { return 0; }`,
 		core.ScriptKindTSX,
 	)
 	var fns []*ast.Node
@@ -63,8 +66,8 @@ function PragmaComp() { return h.createElement("div", null); }`,
 		}
 		return false
 	})
-	if len(fns) != 2 {
-		t.Fatalf("expected 2 functions, got %d", len(fns))
+	if len(fns) != 5 {
+		t.Fatalf("expected 5 functions, got %d", len(fns))
 	}
 
 	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
@@ -83,6 +86,13 @@ function PragmaComp() { return h.createElement("div", null); }`,
 	}
 	if !preactMatcher.ReturnsJSX(fns[1]) {
 		t.Fatal("ReturnsJSX with pragma h must not collide with pragma React")
+	}
+	// Exercise overflow promotion beyond the 4 inline cache slots.
+	if !reactMatcher.ReturnsJSX(fns[2]) || !reactMatcher.ReturnsJSX(fns[3]) || reactMatcher.ReturnsJSX(fns[4]) {
+		t.Fatal("unexpected JSX return result across inline->map overflow promotion")
+	}
+	if !reactMatcher.ReturnsJSX(fns[2]) || reactMatcher.ReturnsJSX(fns[4]) {
+		t.Fatal("warm reads across inline and overflow entries returned unexpected result")
 	}
 }
 

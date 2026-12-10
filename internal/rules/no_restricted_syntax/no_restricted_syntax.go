@@ -41,7 +41,7 @@ var NoRestrictedSyntaxRule = rule.Rule{
 			return nil
 		}
 		if plan.hasUnconstrainedEager ||
-			(len(plan.eagerClauseMasks) > 0 && plan.matchesClauses(ctx.SourceFile, plan.eagerClauseMasks)) {
+			(len(plan.eagerGroups) > 0 && plan.matchesFileGuards(ctx.SourceFile, plan.eagerGroups)) {
 			evaluateFile(ctx, plan)
 			return nil
 		}
@@ -77,7 +77,7 @@ func registerPlanTriggers(ctx rule.RuleContext, plan *rulePlan) rule.RuleListene
 				return
 			}
 			guardChecked = true
-			if !plan.matchesClauses(ctx.SourceFile, plan.guardedClauseMasks) {
+			if !plan.matchesFileGuards(ctx.SourceFile, plan.guardedGroups) {
 				return
 			}
 			ran = true
@@ -159,7 +159,46 @@ func (e ruleEntry) formatMessage() string {
 	return e.message
 }
 
-const maxCachedRulePlans = 64
+const (
+	maxCachedRulePlans = 64
+	kindBitsetWords    = (int(ast.KindCount) + 63) / 64
+)
+
+type kindBitset [kindBitsetWords]uint64
+
+func (b *kindBitset) set(k ast.Kind) {
+	if k < 0 {
+		return
+	}
+	if w := int(k) >> 6; w < len(b) {
+		b[w] |= uint64(1) << (uint(k) & 63)
+	}
+}
+
+func (b *kindBitset) intersects(other *kindBitset) bool {
+	for i := range b {
+		if b[i]&other[i] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+type identWordMask struct {
+	word int
+	mask uint64
+}
+
+// kindGuardedGroup pairs an AST trigger-kind set (or matchAllKinds for eager
+// entries) with the identifier clauses of all selectors sharing that exact
+// trigger-kind set, preventing an unrelated AST kind + unrelated identifier in
+// the same file from cross-triggering ESTree construction.
+type kindGuardedGroup struct {
+	kinds           kindBitset
+	matchAllKinds   bool
+	singleIdentMask []uint64
+	multiClauses    [][]identWordMask
+}
 
 type rulePlan struct {
 	enter                     []*ruleBucket
@@ -167,9 +206,10 @@ type rulePlan struct {
 	triggerKinds              []ast.Kind
 	unconstrainedTriggerKinds []ast.Kind
 	guardedTriggerKinds       []ast.Kind
-	requiredIdentBits         map[string]uint64
-	eagerClauseMasks          []uint64
-	guardedClauseMasks        []uint64
+	requiredIdentIDs          map[string]int
+	numIdentWords             int
+	eagerGroups               []kindGuardedGroup
+	guardedGroups             []kindGuardedGroup
 	hasUnconstrainedEager     bool
 	eager                     bool
 	empty                     bool
@@ -567,35 +607,36 @@ func buildRulePlan(options []any) *rulePlan {
 		return emptyRulePlan
 	}
 
-	identBits := make(map[string]uint64)
-	compiledMasks := make([][]uint64, len(parsedTriggers))
+	identIDs := make(map[string]int)
+	hasGuarded := make([]bool, len(parsedTriggers))
 	hasUnconstrainedEager := false
 	for i := range parsedTriggers {
 		et := &parsedTriggers[i]
-		masks, ok := compileIdentGuardMasks(et.guard, identBits)
-		if ok {
-			compiledMasks[i] = masks
+		if registerIdentGuardNames(et.guard, identIDs) {
+			hasGuarded[i] = true
 		} else if et.eager {
 			hasUnconstrainedEager = true
 		}
 	}
 
+	numIdentWords := (len(identIDs) + 63) / 64
 	var (
 		unconstrainedTriggerKinds []ast.Kind
 		guardedTriggerKinds       []ast.Kind
-		eagerClauseMasks          []uint64
-		guardedClauseMasks        []uint64
+		eagerGroups               []kindGuardedGroup
+		guardedGroups             []kindGuardedGroup
 	)
 	if !hasUnconstrainedEager {
 		unconstrainedSet := make(map[ast.Kind]struct{})
 		for i := range parsedTriggers {
 			et := &parsedTriggers[i]
-			masks := compiledMasks[i]
 			if et.eager {
-				eagerClauseMasks = appendUniqueMasks(eagerClauseMasks, masks)
+				if hasGuarded[i] {
+					eagerGroups = mergeIntoGuardedGroup(eagerGroups, kindBitset{}, true, et.guard, identIDs, numIdentWords)
+				}
 				continue
 			}
-			if len(masks) == 0 {
+			if !hasGuarded[i] {
 				for _, k := range et.triggerKinds {
 					if _, exists := unconstrainedSet[k]; !exists {
 						unconstrainedSet[k] = struct{}{}
@@ -607,12 +648,13 @@ func buildRulePlan(options []any) *rulePlan {
 		guardedSet := make(map[ast.Kind]struct{})
 		for i := range parsedTriggers {
 			et := &parsedTriggers[i]
-			masks := compiledMasks[i]
-			if et.eager || len(masks) == 0 {
+			if et.eager || !hasGuarded[i] {
 				continue
 			}
 			contributedGuardedKind := false
+			var entryKindBits kindBitset
 			for _, k := range et.triggerKinds {
+				entryKindBits.set(k)
 				if _, isUnconstrained := unconstrainedSet[k]; isUnconstrained {
 					continue
 				}
@@ -623,14 +665,15 @@ func buildRulePlan(options []any) *rulePlan {
 				}
 			}
 			if contributedGuardedKind {
-				guardedClauseMasks = appendUniqueMasks(guardedClauseMasks, masks)
+				guardedGroups = mergeIntoGuardedGroup(guardedGroups, entryKindBits, false, et.guard, identIDs, numIdentWords)
 			}
 		}
 	}
-	if len(eagerClauseMasks) == 0 && len(guardedClauseMasks) == 0 {
-		identBits = nil
+	if len(eagerGroups) == 0 && len(guardedGroups) == 0 {
+		identIDs = nil
+		numIdentWords = 0
 	}
-	eager := hasUnconstrainedEager || len(eagerClauseMasks) > 0
+	eager := hasUnconstrainedEager || len(eagerGroups) > 0
 	var triggerKinds []ast.Kind
 	if !eager {
 		triggerKinds = slices.Concat(unconstrainedTriggerKinds, guardedTriggerKinds)
@@ -642,9 +685,10 @@ func buildRulePlan(options []any) *rulePlan {
 		triggerKinds:              triggerKinds,
 		unconstrainedTriggerKinds: unconstrainedTriggerKinds,
 		guardedTriggerKinds:       guardedTriggerKinds,
-		requiredIdentBits:         identBits,
-		eagerClauseMasks:          eagerClauseMasks,
-		guardedClauseMasks:        guardedClauseMasks,
+		requiredIdentIDs:          identIDs,
+		numIdentWords:             numIdentWords,
+		eagerGroups:               eagerGroups,
+		guardedGroups:             guardedGroups,
 		hasUnconstrainedEager:     hasUnconstrainedEager,
 		eager:                     eager,
 		hasMemo:                   memoCounter > 0,
@@ -1290,84 +1334,179 @@ func isExcludedRequiredIdentName(s string) bool {
 	}
 }
 
-func compileIdentGuardMasks(guard identGuard, identBits map[string]uint64) ([]uint64, bool) {
+func registerIdentGuardNames(guard identGuard, identIDs map[string]int) bool {
 	if guard.unconstrained || len(guard.clauses) == 0 {
-		return nil, false
+		return false
 	}
-	masks := make([]uint64, 0, len(guard.clauses))
 	for _, clause := range guard.clauses {
-		var mask uint64
+		if len(clause) == 0 {
+			return false
+		}
 		for _, req := range clause {
-			bit, exists := identBits[req.name]
-			if !exists {
-				if len(identBits) >= 64 {
-					return nil, false
-				}
-				bit = uint64(1) << len(identBits)
-				identBits[req.name] = bit
+			if _, exists := identIDs[req.name]; !exists {
+				identIDs[req.name] = len(identIDs)
 			}
-			mask |= bit
-		}
-		if mask == 0 {
-			return nil, false
-		}
-		if !slices.Contains(masks, mask) {
-			masks = append(masks, mask)
 		}
 	}
-	return masks, len(masks) > 0
+	return true
 }
 
-func appendUniqueMasks(dst, src []uint64) []uint64 {
-	for _, m := range src {
-		if !slices.Contains(dst, m) {
-			dst = append(dst, m)
+func compileMultiIdentClause(clause []requiredIdent, identIDs map[string]int) []identWordMask {
+	out := make([]identWordMask, 0, len(clause))
+	for _, req := range clause {
+		id := identIDs[req.name]
+		word := id >> 6
+		bit := uint64(1) << (uint(id) & 63)
+		merged := false
+		for i := range out {
+			if out[i].word == word {
+				out[i].mask |= bit
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			out = append(out, identWordMask{word: word, mask: bit})
 		}
 	}
-	return dst
+	return out
 }
 
-func clausesSatisfied(clauseMasks []uint64, seenMask uint64) bool {
-	for _, mask := range clauseMasks {
-		if seenMask&mask == mask {
+func mergeIntoGuardedGroup(
+	groups []kindGuardedGroup,
+	kinds kindBitset,
+	matchAllKinds bool,
+	guard identGuard,
+	identIDs map[string]int,
+	numIdentWords int,
+) []kindGuardedGroup {
+	idx := -1
+	for i := range groups {
+		if groups[i].matchAllKinds == matchAllKinds && groups[i].kinds == kinds {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		groups = append(groups, kindGuardedGroup{
+			kinds:         kinds,
+			matchAllKinds: matchAllKinds,
+		})
+		idx = len(groups) - 1
+	}
+	g := &groups[idx]
+	for _, clause := range guard.clauses {
+		if len(clause) == 1 {
+			if g.singleIdentMask == nil {
+				g.singleIdentMask = make([]uint64, numIdentWords)
+			}
+			id := identIDs[clause[0].name]
+			g.singleIdentMask[id>>6] |= uint64(1) << (uint(id) & 63)
+			continue
+		}
+		compiled := compileMultiIdentClause(clause, identIDs)
+		if len(compiled) == 1 && (compiled[0].mask&(compiled[0].mask-1)) == 0 {
+			if g.singleIdentMask == nil {
+				g.singleIdentMask = make([]uint64, numIdentWords)
+			}
+			g.singleIdentMask[compiled[0].word] |= compiled[0].mask
+			continue
+		}
+		g.multiClauses = append(g.multiClauses, compiled)
+	}
+	return groups
+}
+
+func multiClauseSatisfied(clause []identWordMask, seenIdentifiers []uint64) bool {
+	for _, wm := range clause {
+		if seenIdentifiers[wm.word]&wm.mask != wm.mask {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *kindGuardedGroup) matchesFile(presentKinds *kindBitset, seenIdentifiers []uint64) bool {
+	if !g.matchAllKinds && !g.kinds.intersects(presentKinds) {
+		return false
+	}
+	for w, mask := range g.singleIdentMask {
+		if seenIdentifiers[w]&mask != 0 {
+			return true
+		}
+	}
+	for _, clause := range g.multiClauses {
+		if multiClauseSatisfied(clause, seenIdentifiers) {
 			return true
 		}
 	}
 	return false
 }
 
-// matchesClauses walks only AST nodes in sf (skipping string/numeric literals
+func anyGroupMatches(groups []kindGuardedGroup, presentKinds *kindBitset, seenIdentifiers []uint64) bool {
+	for i := range groups {
+		if groups[i].matchesFile(presentKinds, seenIdentifiers) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesFileGuards walks only AST nodes in sf (skipping string/numeric literals
 // without reading their source bytes and without calling SourceFile.HasIdentifier,
-// which would permanently retain a literal+identifier Set on SourceFile) and
-// returns true as soon as any required-identifier conjunction in clauseMasks is
-// satisfied by cooked Identifier / PrivateIdentifier tokens.
-func (p *rulePlan) matchesClauses(sf *ast.SourceFile, clauseMasks []uint64) bool {
-	if len(clauseMasks) == 0 || len(p.requiredIdentBits) == 0 || sf == nil || sf.AsNode().Kind != ast.KindSourceFile {
+// which would permanently retain a literal+identifier Set on SourceFile),
+// recording both present AST kinds and multi-word required-identifier masks so
+// arbitrary-size banned identifier lists and mixed-kind selectors only build an
+// ESTree when at least one selector's own trigger kinds AND required identifiers
+// co-occur in sf.
+func (p *rulePlan) matchesFileGuards(sf *ast.SourceFile, groups []kindGuardedGroup) bool {
+	if len(groups) == 0 || p.numIdentWords == 0 || sf == nil || sf.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	var seenMask uint64
+	var presentKinds kindBitset
+	presentKinds.set(ast.KindSourceFile)
+	var stackIdentifiers [4]uint64
+	var seenIdentifiers []uint64
+	if p.numIdentWords <= len(stackIdentifiers) {
+		seenIdentifiers = stackIdentifiers[:p.numIdentWords]
+	} else {
+		seenIdentifiers = make([]uint64, p.numIdentWords)
+	}
+
 	var visit func(*ast.Node) bool
 	visit = func(n *ast.Node) bool {
+		presentKinds.set(n.Kind)
 		switch n.Kind {
 		case ast.KindIdentifier:
-			if bit, ok := p.requiredIdentBits[n.AsIdentifier().Text]; ok && seenMask&bit == 0 {
-				seenMask |= bit
-				if clausesSatisfied(clauseMasks, seenMask) {
-					return true
+			if id, ok := p.requiredIdentIDs[n.AsIdentifier().Text]; ok {
+				word := id >> 6
+				bit := uint64(1) << (uint(id) & 63)
+				if seenIdentifiers[word]&bit == 0 {
+					seenIdentifiers[word] |= bit
+					if anyGroupMatches(groups, &presentKinds, seenIdentifiers) {
+						return true
+					}
 				}
 			}
 			return false
 		case ast.KindPrivateIdentifier:
 			name := strings.TrimPrefix(n.AsPrivateIdentifier().Text, "#")
-			if bit, ok := p.requiredIdentBits[name]; ok && seenMask&bit == 0 {
-				seenMask |= bit
-				if clausesSatisfied(clauseMasks, seenMask) {
-					return true
+			if id, ok := p.requiredIdentIDs[name]; ok {
+				word := id >> 6
+				bit := uint64(1) << (uint(id) & 63)
+				if seenIdentifiers[word]&bit == 0 {
+					seenIdentifiers[word] |= bit
+					if anyGroupMatches(groups, &presentKinds, seenIdentifiers) {
+						return true
+					}
 				}
 			}
 			return false
 		}
 		return n.ForEachChild(visit)
 	}
-	return sf.AsNode().ForEachChild(visit)
+	if sf.AsNode().ForEachChild(visit) {
+		return true
+	}
+	return anyGroupMatches(groups, &presentKinds, seenIdentifiers)
 }
