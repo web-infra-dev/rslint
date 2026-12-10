@@ -380,7 +380,11 @@ func TestCompareNodesDifferentialFuzz(t *testing.T) {
 	}
 
 	nodes := parseExpressionList(t, exprs)
-	warm := &nodeComparator{memo: make(map[[2]*ast.Node]memoComparisonEntry, 256)}
+	warm := &nodeComparator{
+		memoActive: true,
+		memo:       make(map[[2]*ast.Node]memoComparisonEntry, 256),
+	}
+	var reused nodeComparator
 
 	for i, a := range nodes {
 		for j, b := range nodes {
@@ -392,6 +396,61 @@ func TestCompareNodesDifferentialFuzz(t *testing.T) {
 			if gotWarm := warm.compareNodes(a, b); gotWarm != want {
 				t.Fatalf("warm compareNodes(%q, %q) = %v, want %v", exprs[i], exprs[j], gotWarm, want)
 			}
+			reused.resetChain()
+			if gotReused := reused.compareNodes(a, b); gotReused != want {
+				t.Fatalf("reused compareNodes(%q, %q) = %v, want %v", exprs[i], exprs[j], gotReused, want)
+			}
+		}
+	}
+}
+
+func TestCompareNodesAsymmetricDepthAndMemoScope(t *testing.T) {
+	t.Parallel()
+	// 1. Asymmetric D vs 2D chains (`left.next...(D) && right.next...(2D)`) must
+	// traverse right's spine linearly (2D alignment steps total, not D*(D+1)).
+	for _, d := range []int{64, 128, 256} {
+		nodes := parseExpressionList(t, []string{
+			"left" + strings.Repeat(".next", d),
+			"right" + strings.Repeat(".next", 2*d),
+		})
+		var comp nodeComparator
+		comp.resetChain()
+		if got := comp.compareNodes(nodes[0], nodes[1]); got != NodeComparisonInvalid {
+			t.Fatalf("depth %d/%d: compareNodes = %v, want Invalid", d, 2*d, got)
+		}
+		if comp.alignmentSteps != 2*d {
+			t.Fatalf("depth %d/%d: alignmentSteps = %d, want %d (strictly O(D))", d, 2*d, comp.alignmentSteps, 2*d)
+		}
+	}
+
+	// 2. One deep chain at the top of a file must not leave memoization active
+	// for subsequent independent shallow chains after resetChain().
+	deepNodes := parseExpressionList(t, []string{
+		"left" + strings.Repeat(".next", 16),
+		"right" + strings.Repeat(".next", 32),
+	})
+	shallowNodes := parseExpressionList(t, []string{"user0", "user0.name", "user1", "user1.name"})
+
+	var comp nodeComparator
+	comp.resetChain()
+	if comp.compareNodes(deepNodes[0], deepNodes[1]) != NodeComparisonInvalid {
+		t.Fatal("expected Invalid on deep 16/32 comparison")
+	}
+	if !comp.memoActive || len(comp.memo) == 0 {
+		t.Fatal("expected deep 16/32 comparison to activate memo")
+	}
+	deepMemoEntries := len(comp.memo)
+
+	for i := 0; i < len(shallowNodes); i += 2 {
+		comp.resetChain()
+		if comp.compareNodes(shallowNodes[i], shallowNodes[i+1]) != NodeComparisonSubset {
+			t.Fatal("expected Subset on shallow comparison")
+		}
+		if comp.memoActive {
+			t.Fatal("expected shallow comparison after resetChain() to keep memoActive == false")
+		}
+		if len(comp.memo) != deepMemoEntries {
+			t.Fatalf("shallow comparison wrote to memo: len = %d, want %d", len(comp.memo), deepMemoEntries)
 		}
 	}
 }
@@ -492,6 +551,72 @@ func BenchmarkCompareNodesEqualDepthMismatchedRoots(b *testing.B) {
 				comp.resetChain()
 				if comp.compareNodes(left, right) != NodeComparisonInvalid {
 					b.Fatal("unexpected comparison result")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCompareNodesAsymmetricDepth(b *testing.B) {
+	for _, d := range []int{64, 128, 256} {
+		b.Run(strconv.Itoa(d)+"_"+strconv.Itoa(2*d), func(b *testing.B) {
+			nodes := parseExpressionList(b, []string{
+				"left" + strings.Repeat(".next", d),
+				"right" + strings.Repeat(".next", 2*d),
+			})
+			left, right := nodes[0], nodes[1]
+			var comp nodeComparator
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				comp.resetChain()
+				if comp.compareNodes(left, right) != NodeComparisonInvalid {
+					b.Fatal("unexpected comparison result")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCompareNodesMemoOrder(b *testing.B) {
+	deep := parseExpressionList(b, []string{
+		"left" + strings.Repeat(".next", 16),
+		"right" + strings.Repeat(".next", 32),
+	})
+	shallowExprs := make([]string, 0, 512)
+	for i := range 256 {
+		name := "user" + strconv.Itoa(i)
+		shallowExprs = append(shallowExprs, name, name+".name")
+	}
+	shallow := parseExpressionList(b, shallowExprs)
+
+	for _, deepFirst := range []bool{false, true} {
+		label := "deep_last"
+		if deepFirst {
+			label = "deep_first"
+		}
+		b.Run(label, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				var comp nodeComparator
+				if deepFirst {
+					comp.resetChain()
+					if comp.compareNodes(deep[0], deep[1]) != NodeComparisonInvalid {
+						b.Fatal("unexpected deep comparison result")
+					}
+				}
+				for i := 0; i < len(shallow); i += 2 {
+					comp.resetChain()
+					if comp.compareNodes(shallow[i], shallow[i+1]) != NodeComparisonSubset {
+						b.Fatal("unexpected shallow comparison result")
+					}
+				}
+				if !deepFirst {
+					comp.resetChain()
+					if comp.compareNodes(deep[0], deep[1]) != NodeComparisonInvalid {
+						b.Fatal("unexpected deep comparison result")
+					}
 				}
 			}
 		})
