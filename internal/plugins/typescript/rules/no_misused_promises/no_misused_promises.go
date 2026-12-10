@@ -13,18 +13,17 @@ import (
 //go:embed no_misused_promises.schema.json
 var schemaJSON []byte
 
-// Atomic literal and keyword expressions resolve to interned or singleton
-// intrinsic types in tsgo without evaluating sub-expressions, constructing
-// anonymous object/template types, or querying contextual types.
+// Keyword and string literal expressions resolve in tsgo without numeric text
+// parsing, sub-expression evaluation, anonymous object/template construction,
+// or contextual type queries.
 func isIntrinsicLiteralExpression(expr *ast.Node) bool {
 	if expr == nil {
 		return false
 	}
 	expr = ast.SkipParentheses(expr)
 	switch expr.Kind {
-	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
-		ast.KindNoSubstitutionTemplateLiteral:
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
 		return true
 	default:
 		return false
@@ -43,7 +42,8 @@ func preferArgumentTypeCheck(arguments []*ast.Node) bool {
 			return false
 		}
 		switch ast.SkipParentheses(argument).Kind {
-		case ast.KindTemplateExpression, ast.KindObjectLiteralExpression,
+		case ast.KindNumericLiteral, ast.KindBigIntLiteral,
+			ast.KindTemplateExpression, ast.KindObjectLiteralExpression,
 			ast.KindVoidExpression, ast.KindTypeOfExpression, ast.KindDeleteExpression:
 			continue
 		default:
@@ -479,9 +479,14 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			if len(args) <= len(statesStack) {
 				states = statesStack[:len(args)]
 				seenType = seenTypeStack[:len(args)]
-			} else {
-				states = make([]uint8, len(args))
-				seenType = make([]*checker.Type, len(args))
+			}
+			touchedAny := false
+			ensureStates := func() {
+				touchedAny = true
+				if states == nil {
+					states = make([]uint8, len(args))
+					seenType = make([]*checker.Type, len(args))
+				}
 			}
 
 			classifyTypeMask := func(paramType *checker.Type, currentState uint8) uint8 {
@@ -498,6 +503,7 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			}
 
 			recordAndClassify := func(paramType *checker.Type, argIndex int) {
+				ensureStates()
 				state := states[argIndex] | argTouched
 				if paramType == nil || paramType == seenType[argIndex] || state&argThenable != 0 {
 					states[argIndex] = state
@@ -512,8 +518,17 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			// We can't use checker.getResolvedSignature because it prefers an early '() => void' over a later '() => Promise<void>'
 			// See https://github.com/microsoft/TypeScript/issues/48077
 
+			var unionPartsStack [1]*checker.Type
+			var subTypes []*checker.Type
+			if utils.IsUnionType(t) {
+				subTypes = t.Types()
+			} else {
+				unionPartsStack[0] = t
+				subTypes = unionPartsStack[:]
+			}
+
 			isCall := ast.IsCallExpression(node)
-			for _, subType := range utils.UnionTypeParts(t) {
+			for _, subType := range subTypes {
 				// Standard function calls and `new` have two different types of signatures
 				var signatures []*checker.Signature
 				if isCall {
@@ -537,6 +552,7 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 								// so that we'll handle it in the same way as a non-rest
 								// 'param: MaybeVoidFunction'. Classify elemType once for the
 								// entire variadic tail instead of once per passed argument.
+								ensureStates()
 								elemType := checker.Checker_getTypeArguments(ctx.TypeChecker, paramType)[0]
 								mask := argTouched
 								if elemType != nil {
@@ -582,6 +598,10 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 						}
 					}
 				}
+			}
+
+			if !touchedAny {
+				return nil
 			}
 
 			var lastContextualType *checker.Type
@@ -877,18 +897,7 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			if functionNode.Type() != nil {
-				if !isPossiblyFunctionType(functionNode.Type()) {
-					return
-				}
-			} else if isIntrinsicLiteralExpression(node.Expression) {
-				if !returnsThenable(node.Expression) {
-					return
-				}
-				contextualType := checker.Checker_getContextualType(ctx.TypeChecker, node.Expression, checker.ContextFlagsNone)
-				if contextualType != nil && isVoidReturningFunctionType(node.Expression, contextualType) {
-					ctx.ReportNode(node.Expression, buildVoidReturnReturnValueMessage())
-				}
+			if functionNode.Type() != nil && !isPossiblyFunctionType(functionNode.Type()) {
 				return
 			}
 

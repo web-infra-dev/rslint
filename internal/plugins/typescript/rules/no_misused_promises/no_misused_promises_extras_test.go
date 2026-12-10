@@ -2,6 +2,8 @@ package no_misused_promises
 
 import (
 	"fmt"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -94,6 +96,21 @@ interface Props {
 }
 declare function Comp(props: Props): any;
 const el = <Comp onAction={(42)} count={42} />;
+`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnAttribute", Line: 9}},
+			},
+			// JSX keyword literal attribute when global Boolean augmentation adds a Promise-returning call signature.
+			{
+				Code: `
+export {};
+declare global { interface Boolean { (): Promise<void>; } }
+interface Props {
+  onAction: () => void;
+  enabled: boolean;
+}
+declare function Comp(props: Props): any;
+const el = <Comp onAction={(true)} enabled={true} />;
 `,
 				Tsx:    true,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnAttribute", Line: 9}},
@@ -218,21 +235,83 @@ export function renderStyles() {
 	return sb.String()
 }
 
-func buildVariadicCallbacksFixture(argType string, count int, asyncEvery int) string {
+func buildVariadicCallbacksFixture(argType string, count int, asyncEvery int) (string, [][2]int) {
 	var sb strings.Builder
+	var asyncRanges [][2]int
 	fmt.Fprintf(&sb, "declare function run(...handlers: Array<%s>): void;\n", argType)
 	sb.WriteString("declare const syncCb: () => void;\n")
 	sb.WriteString("declare const asyncCb: () => Promise<void>;\n")
 	sb.WriteString("run(\n")
 	for i := range count {
 		if asyncEvery > 0 && i%asyncEvery == 0 {
+			start := sb.Len() + 2
 			sb.WriteString("  asyncCb,\n")
+			asyncRanges = append(asyncRanges, [2]int{start, start + len("asyncCb")})
 		} else {
 			sb.WriteString("  syncCb,\n")
 		}
 	}
 	sb.WriteString(");\n")
+	return sb.String(), asyncRanges
+}
+
+func buildDecimalReturnsFixture(branches int) string {
+	var sb strings.Builder
+	sb.WriteString("export function pickDecimal(x: number) {\n  switch (x) {\n")
+	for i := range branches {
+		fmt.Fprintf(&sb, "    case %d: return %d.125;\n", i, i)
+	}
+	sb.WriteString("    default: return 0.5;\n  }\n}\n")
 	return sb.String()
+}
+
+func buildJSXDecimalAttributesFixture(count int) string {
+	var sb strings.Builder
+	sb.WriteString(`
+interface WidgetProps {
+  opacity: number;
+}
+declare function Widget(props: WidgetProps): any;
+export function renderOpacities() {
+  return [
+`)
+	for i := range count {
+		fmt.Fprintf(&sb, "    <Widget opacity={%d.125} />,\n", i)
+	}
+	sb.WriteString("  ];\n}\n")
+	return sb.String()
+}
+
+func buildUntypedAnyCallsFixture(callCount int, argCount int) string {
+	var sb strings.Builder
+	sb.WriteString("declare const dispatch: any;\n")
+	sb.WriteString("declare const x: number;\n")
+	sb.WriteString("export function runUntyped() {\n")
+	var argsBuf strings.Builder
+	for i := range argCount {
+		if i > 0 {
+			argsBuf.WriteString(", ")
+		}
+		argsBuf.WriteString("x")
+	}
+	argList := argsBuf.String()
+	for range callCount {
+		fmt.Fprintf(&sb, "  dispatch(%s);\n", argList)
+	}
+	sb.WriteString("}\n")
+	return sb.String()
+}
+
+func measureBytesPerPass(runs int, fn func()) uint64 {
+	fn()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		fn()
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
 }
 
 func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
@@ -291,8 +370,122 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 		}
 	})
 
+	t.Run("unannotated decimal returns avoid numeric literal parsing queries", func(t *testing.T) {
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_decimal_returns.ts", buildDecimalReturnsFixture(256))
+		var diagCount int
+		runOnce := func() {
+			diagCount = 0
+			_, err := linter.RunLinter(linter.RunLinterOptions{
+				SingleThreaded: true,
+				LintPlan:       lintPlan,
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		runOnce()
+		if diagCount != 0 {
+			t.Fatalf("got %d diagnostics, want 0", diagCount)
+		}
+		// main baseline is ~104 allocs/pass (vs 358 when returnsThenable ran before getContextualType).
+		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 120 {
+			t.Fatalf("256 decimal-literal returns allocated %.1f objects/pass, want <= 120", allocs)
+		}
+	})
+
+	t.Run("JSX decimal attributes avoid numeric literal parsing allocations", func(t *testing.T) {
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_jsx_decimals.tsx", buildJSXDecimalAttributesFixture(256))
+		var diagCount int
+		runOnce := func() {
+			diagCount = 0
+			_, err := linter.RunLinter(linter.RunLinterOptions{
+				SingleThreaded: true,
+				LintPlan:       lintPlan,
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		runOnce()
+		if diagCount != 0 {
+			t.Fatalf("got %d diagnostics, want 0", diagCount)
+		}
+		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 150 {
+			t.Fatalf("256 JSX decimal attributes allocated %.1f objects/pass, want <= 150", allocs)
+		}
+	})
+
+	t.Run("untyped any calls with 9 arguments avoid pre-signature buffer allocations", func(t *testing.T) {
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_any_9_args.ts", buildUntypedAnyCallsFixture(60, 9))
+		var diagCount int
+		runOnce := func() {
+			diagCount = 0
+			_, err := linter.RunLinter(linter.RunLinterOptions{
+				SingleThreaded: true,
+				LintPlan:       lintPlan,
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		runOnce()
+		if diagCount != 0 {
+			t.Fatalf("got %d diagnostics, want 0", diagCount)
+		}
+		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 120 {
+			t.Fatalf("60 untyped 9-arg calls allocated %.1f objects/pass, want <= 120", allocs)
+		}
+		// main baseline is 7,400 B/pass (vs 12,152 B when buffers allocated eagerly).
+		if bytesPerPass := measureBytesPerPass(20, runOnce); bytesPerPass > 7400 {
+			t.Fatalf("60 untyped 9-arg calls allocated %d B/pass, want <= 7400", bytesPerPass)
+		}
+	})
+
+	t.Run("untyped any call with 2048 arguments avoids pre-signature buffer allocations", func(t *testing.T) {
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_any_2048_args.ts", buildUntypedAnyCallsFixture(1, 2048))
+		var diagCount int
+		runOnce := func() {
+			diagCount = 0
+			_, err := linter.RunLinter(linter.RunLinterOptions{
+				SingleThreaded: true,
+				LintPlan:       lintPlan,
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		runOnce()
+		if diagCount != 0 {
+			t.Fatalf("got %d diagnostics, want 0", diagCount)
+		}
+		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 120 {
+			t.Fatalf("2048-arg untyped call allocated %.1f objects/pass, want <= 120", allocs)
+		}
+		// main baseline is 6,928 B/pass (vs 27,360 B when buffers allocated eagerly).
+		if bytesPerPass := measureBytesPerPass(20, runOnce); bytesPerPass > 7000 {
+			t.Fatalf("2048-arg untyped call allocated %d B/pass, want <= 7000", bytesPerPass)
+		}
+	})
+
 	t.Run("2048 variadic async callbacks allowed without quadratic scan", func(t *testing.T) {
-		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_2048_async.ts", buildVariadicCallbacksFixture("() => Promise<void>", 2048, 1))
+		code, _ := buildVariadicCallbacksFixture("() => Promise<void>", 2048, 1)
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_2048_async.ts", code)
 		var diagCount int
 		_, err := linter.RunLinter(linter.RunLinterOptions{
 			SingleThreaded: true,
@@ -311,8 +504,9 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 	})
 
 	t.Run("512 variadic void callbacks report exact async positions", func(t *testing.T) {
-		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_512_void.ts", buildVariadicCallbacksFixture("() => void", 512, 64))
-		var diagCount int
+		code, wantRanges := buildVariadicCallbacksFixture("() => void", 512, 64)
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_512_void.ts", code)
+		var gotRanges [][2]int
 		_, err := linter.RunLinter(linter.RunLinterOptions{
 			SingleThreaded: true,
 			LintPlan:       lintPlan,
@@ -322,49 +516,72 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 					if d.Message.Id != "voidReturnArgument" {
 						t.Errorf("unexpected message id %q", d.Message.Id)
 					}
-					diagCount++
+					r := [2]int{d.Range.Pos(), d.Range.End()}
+					if gotText := code[r[0]:r[1]]; gotText != "asyncCb" {
+						t.Errorf("reported range %v points to %q, want \"asyncCb\"", r, gotText)
+					}
+					gotRanges = append(gotRanges, r)
 				},
 			},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if diagCount != 8 {
-			t.Fatalf("got %d diagnostics, want 8", diagCount)
+		if len(wantRanges) != 8 {
+			t.Fatalf("fixture generated %d expected ranges, want 8", len(wantRanges))
+		}
+		if !reflect.DeepEqual(gotRanges, wantRanges) {
+			t.Fatalf("reported ranges = %v, want exact asyncCb ranges %v", gotRanges, wantRanges)
 		}
 	})
 
 	t.Run("512 generic variadic void callbacks report exact async positions", func(t *testing.T) {
 		var sb strings.Builder
+		var wantRanges [][2]int
 		sb.WriteString("declare function runGeneric<T extends () => unknown>(...handlers: T[]): void;\n")
 		sb.WriteString("declare const syncCb: () => void;\n")
 		sb.WriteString("declare const asyncCb: () => Promise<void>;\n")
 		sb.WriteString("runGeneric<() => void>(\n")
 		for i := range 512 {
 			if i%128 == 0 {
+				start := sb.Len() + 2
 				sb.WriteString("  asyncCb,\n")
+				wantRanges = append(wantRanges, [2]int{start, start + len("asyncCb")})
 			} else {
 				sb.WriteString("  syncCb,\n")
 			}
 		}
 		sb.WriteString(");\n")
 		sb.WriteString("runGeneric<() => Promise<void>>(asyncCb, asyncCb, asyncCb, asyncCb);\n")
+		code := sb.String()
 
-		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_512_generic.ts", sb.String())
-		var diagCount int
+		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_512_generic.ts", code)
+		var gotRanges [][2]int
 		_, err := linter.RunLinter(linter.RunLinterOptions{
 			SingleThreaded: true,
 			LintPlan:       lintPlan,
 			Consumer: rule.DiagnosticConsumer{
 				Demand: rule.EditDemandNone,
-				Report: func(_ rule.RuleDiagnostic) { diagCount++ },
+				Report: func(d rule.RuleDiagnostic) {
+					if d.Message.Id != "voidReturnArgument" {
+						t.Errorf("unexpected message id %q", d.Message.Id)
+					}
+					r := [2]int{d.Range.Pos(), d.Range.End()}
+					if gotText := code[r[0]:r[1]]; gotText != "asyncCb" {
+						t.Errorf("reported range %v points to %q, want \"asyncCb\"", r, gotText)
+					}
+					gotRanges = append(gotRanges, r)
+				},
 			},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if diagCount != 4 {
-			t.Fatalf("got %d diagnostics, want 4", diagCount)
+		if len(wantRanges) != 4 {
+			t.Fatalf("fixture generated %d expected ranges, want 4", len(wantRanges))
+		}
+		if !reflect.DeepEqual(gotRanges, wantRanges) {
+			t.Fatalf("reported ranges = %v, want exact asyncCb ranges %v", gotRanges, wantRanges)
 		}
 	})
 }
@@ -471,10 +688,24 @@ export function runAll(ev: string, num: number, str: string, flag: boolean) {
 	})
 
 	b.Run("VariadicAsyncCallbacks2048", func(b *testing.B) {
-		runNoMisusedPromisesBenchmark(b, "bench_variadic_async_2048.ts", buildVariadicCallbacksFixture("() => Promise<void>", 2048, 1))
+		code, _ := buildVariadicCallbacksFixture("() => Promise<void>", 2048, 1)
+		runNoMisusedPromisesBenchmark(b, "bench_variadic_async_2048.ts", code)
 	})
 
 	b.Run("VariadicVoidCallbacks512", func(b *testing.B) {
-		runNoMisusedPromisesBenchmark(b, "bench_variadic_void_512.ts", buildVariadicCallbacksFixture("() => void", 512, 0))
+		code, _ := buildVariadicCallbacksFixture("() => void", 512, 0)
+		runNoMisusedPromisesBenchmark(b, "bench_variadic_void_512.ts", code)
+	})
+
+	b.Run("DecimalReturns256", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_decimal_returns_256.ts", buildDecimalReturnsFixture(256))
+	})
+
+	b.Run("UntypedAny9Args60Calls", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_untyped_any_9.ts", buildUntypedAnyCallsFixture(60, 9))
+	})
+
+	b.Run("UntypedAny2048Args", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_untyped_any_2048.ts", buildUntypedAnyCallsFixture(1, 2048))
 	})
 }
