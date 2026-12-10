@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -79,7 +80,9 @@ func (c *buildContext) enableConcurrentProgramQueries() {
 		return
 	}
 	c.parallelFSOnce.Do(func() {
-		c.parallelFS.Store(newParallelProgramFS(c.fs))
+		parallel := newParallelProgramFS(c.fs)
+		c.metadataFS.parallelFS.Store(parallel)
+		c.parallelFS.Store(parallel)
 	})
 }
 
@@ -174,20 +177,19 @@ func (c *buildContext) setWeakASTs(weakASTs bool) {
 	c.parseCache.SetWeakASTs(weakASTs)
 }
 
-func (c *buildContext) clearParallelFSCache() {
+func (c *buildContext) invalidateParallelFS() {
 	if fs := c.parallelFS.Load(); fs != nil {
-		fs.clearCache()
+		fs.invalidate()
 	}
 }
 
 // invalidateSourceSnapshots begins a fresh source generation before Programs
 // are rebuilt after a fix write. Metadata generations are independent because
-// CLI fixes never target package.json or tsconfig files, while transient
-// existence/stat/realpath caches on parallelFS are cleared so reused Sessions
-// observe live filesystem mutations across generations.
+// CLI fixes never target package.json or tsconfig files, while parallelFS
+// rotates its existence/stat/realpath generation alongside the source snapshot.
 func (c *buildContext) invalidateSourceSnapshots() {
 	c.parseCache.InvalidateSourceSnapshots()
-	c.clearParallelFSCache()
+	c.invalidateParallelFS()
 }
 
 func (c *buildContext) registerTSConfig(fileName string) {
@@ -284,6 +286,7 @@ type programMetadataFS struct {
 	configPaths              sync.Map // exact fileName -> struct{}
 	generation               atomic.Pointer[programMetadataGeneration]
 	extendedConfigGeneration atomic.Pointer[programExtendedConfigGeneration]
+	parallelFS               atomic.Pointer[parallelProgramFS]
 }
 
 type programMetadataGeneration struct {
@@ -333,22 +336,14 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 
 	generation := f.currentGeneration()
 	for {
-		if actual, ok := generation.entries.Load(key); ok {
-			if content, completed := completedProgramMetadataRead(actual); completed {
-				return content, true
+		actual, ok := generation.entries.Load(key)
+		if !ok {
+			candidate := &programMetadataRead{ready: make(chan struct{})}
+			var loaded bool
+			actual, loaded = generation.entries.LoadOrStore(key, candidate)
+			if !loaded {
+				return f.readAndPublish(generation, fileName, candidate)
 			}
-			read := mustProgramMetadataRead(actual)
-			<-read.ready
-			if read.completed {
-				return read.content, read.ok
-			}
-			continue
-		}
-
-		candidate := &programMetadataRead{ready: make(chan struct{})}
-		actual, loaded := generation.entries.LoadOrStore(key, candidate)
-		if !loaded {
-			return f.readAndPublish(generation, fileName, candidate)
 		}
 		if content, completed := completedProgramMetadataRead(actual); completed {
 			return content, true
@@ -437,12 +432,16 @@ func (f *programMetadataFS) currentExtendedConfigGeneration() *programExtendedCo
 }
 
 func (f *programMetadataFS) invalidate() {
-	// Publish the raw-read generation first. A concurrent config parse that
+	// Publish the raw-read and compiler existence generations before the
+	// parsed extended-config generation. A concurrent config parse that
 	// captures the old parsed-config generation can observe either raw
 	// generation, but its result is discarded when the parsed generation is
 	// replaced below. Publishing in the opposite order could let an old raw
-	// read populate the new parsed generation.
+	// read or stale FileExists observation populate the new parsed generation.
 	f.generation.Store(&programMetadataGeneration{})
+	if parallel := f.parallelFS.Load(); parallel != nil {
+		parallel.invalidate()
+	}
 	f.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
 }
 
@@ -467,4 +466,10 @@ func (f *programMetadataFS) Remove(path tspath.RootedPath) error {
 	f.invalidate()
 	defer f.invalidate()
 	return f.FS.Remove(path)
+}
+
+func (f *programMetadataFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
+	f.invalidate()
+	defer f.invalidate()
+	return f.FS.Chtimes(path, aTime, mTime)
 }

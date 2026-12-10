@@ -227,9 +227,10 @@ func testParallelProgramFSPanicRemovesFailedFlight(t *testing.T) {
 	if ownerPanic != injectedPanic {
 		t.Errorf("owner panic = %v, want %q", ownerPanic, injectedPanic)
 	}
-	if entry, loaded := cached.realpathCache.Load(path); loaded {
+	realpathCache := &cached.currentGeneration().realpathCache
+	if entry, loaded := realpathCache.Load(path); loaded {
 		t.Errorf("panicking owner retained failed cache entry %T", entry)
-		cached.realpathCache.Delete(path)
+		realpathCache.Delete(path)
 	}
 }
 
@@ -266,7 +267,8 @@ func testParallelProgramFSPanicReleasesWaiterAndRetries(t *testing.T) {
 	}()
 	<-firstStarted
 
-	entry, loaded := cached.realpathCache.Load(path)
+	realpathCache := &cached.currentGeneration().realpathCache
+	entry, loaded := realpathCache.Load(path)
 	if !loaded {
 		t.Fatal("owner flight is missing from the cache")
 	}
@@ -292,7 +294,7 @@ func testParallelProgramFSPanicReleasesWaiterAndRetries(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Errorf("underlying calls before owner panic = %d, want 1", got)
 	}
-	if actual, stillLoaded := cached.realpathCache.Load(path); !stillLoaded {
+	if actual, stillLoaded := realpathCache.Load(path); !stillLoaded {
 		t.Error("owner flight disappeared before owner panic")
 	} else if actual != ownerFlight {
 		t.Errorf("cache entry before owner panic = %T, want original owner flight", actual)
@@ -301,9 +303,9 @@ func testParallelProgramFSPanicReleasesWaiterAndRetries(t *testing.T) {
 	// The probe above verifies that production panic cleanup deletes a failed
 	// flight. Delete this phase's flight first so this waiter isolates and tests
 	// the cleanup's release-and-retry behavior without a broken delete making it spin forever.
-	if !cached.realpathCache.CompareAndDelete(path, ownerFlight) {
+	if !realpathCache.CompareAndDelete(path, ownerFlight) {
 		t.Error("failed to remove owner flight before panic")
-		cached.realpathCache.Delete(path)
+		realpathCache.Delete(path)
 	}
 	close(panicNow)
 	ownerReleased = true
@@ -325,7 +327,7 @@ func testParallelProgramFSPanicReleasesWaiterAndRetries(t *testing.T) {
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("underlying calls after retry = %d, want 2", got)
 	}
-	cachedValue, loaded := cached.realpathCache.Load(path)
+	cachedValue, loaded := realpathCache.Load(path)
 	if !loaded {
 		t.Fatal("successful retry was not cached")
 	}
@@ -595,6 +597,160 @@ func TestParallelProgramFSCachesMetadataAndInvalidatesOnAllMutations(t *testing.
 		t.Fatalf("mutation invalidation counts mismatch: file=%d dir=%d entries=%d stat=%d real=%d (want 5 each)",
 			fileCalls, dirCalls, entriesCalls, statCalls, realpathCalls)
 	}
+}
+
+func TestParallelProgramFSLateLookupsDoNotOverwritePostMutationGeneration(t *testing.T) {
+	t.Parallel()
+
+	t.Run("disk-backed FileExists across WriteFile", func(t *testing.T) {
+		t.Parallel()
+
+		path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(tspath.NormalizePath(t.TempDir()), "generated.ts"))
+		var queried atomic.Bool
+		observed := make(chan struct{})
+		resume := make(chan struct{})
+		disk := &parallelProgramTestFS{
+			FS: osvfs.FS(),
+			fileExists: func(p tspath.RootedFilePath) bool {
+				exists := osvfs.FS().FileExists(p)
+				if queried.CompareAndSwap(false, true) {
+					close(observed)
+					<-resume
+				}
+				return exists
+			},
+		}
+		programFS := newParallelProgramFS(disk)
+		old := make(chan bool, 1)
+		go func() { old <- programFS.FileExists(path) }()
+		<-observed
+
+		if err := programFS.WriteFile(path, "export const item = 1;\n"); err != nil {
+			close(resume)
+			t.Fatal(err)
+		}
+		afterWrite := programFS.FileExists(path)
+		close(resume)
+		if <-old || !afterWrite {
+			t.Fatalf("invalid setup, FileExists immediately after write = %t", afterWrite)
+		}
+		if !programFS.FileExists(path) {
+			t.Fatal("FileExists regressed from true to false after older lookup completed")
+		}
+	})
+
+	t.Run("all cached operations publish only into their captured generation", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			var (
+				mu           sync.Mutex
+				present      bool
+				fileFirst    atomic.Bool
+				dirFirst     atomic.Bool
+				entriesFirst atomic.Bool
+				statFirst    atomic.Bool
+				realFirst    atomic.Bool
+				observed     sync.WaitGroup
+				resume       = make(chan struct{})
+			)
+			observed.Add(5)
+			pauseOnce := func(flag *atomic.Bool) {
+				if flag.CompareAndSwap(false, true) {
+					observed.Done()
+					<-resume
+				}
+			}
+			isPresent := func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return present
+			}
+			base := &parallelProgramTestFS{
+				fileExists: func(tspath.RootedFilePath) bool {
+					v := isPresent()
+					pauseOnce(&fileFirst)
+					return v
+				},
+				directoryExists: func(tspath.RootedDirectoryPath) bool {
+					v := isPresent()
+					pauseOnce(&dirFirst)
+					return v
+				},
+				getAccessibleEntries: func(tspath.RootedDirectoryPath) vfs.Entries {
+					v := isPresent()
+					pauseOnce(&entriesFirst)
+					if v {
+						return vfs.Entries{Files: []string{"generated.ts"}}
+					}
+					return vfs.Entries{}
+				},
+				stat: func(tspath.RootedPath) vfs.FileInfo {
+					v := isPresent()
+					pauseOnce(&statFirst)
+					if v {
+						return osvfs.FS().Stat(tspath.RootedPathFromAbsolute("/"))
+					}
+					return nil
+				},
+				realpath: func(tspath.RootedPath) tspath.RootedPath {
+					v := isPresent()
+					pauseOnce(&realFirst)
+					if v {
+						return "/dir/generated.ts"
+					}
+					return ""
+				},
+				writeFile: func(tspath.RootedFilePath, string) error {
+					mu.Lock()
+					present = true
+					mu.Unlock()
+					return nil
+				},
+			}
+			programFS := newParallelProgramFS(base)
+			var oldDone sync.WaitGroup
+			oldDone.Add(5)
+			go func() { defer oldDone.Done(); _ = programFS.FileExists("/dir/generated.ts") }()
+			go func() { defer oldDone.Done(); _ = programFS.DirectoryExists("/dir") }()
+			go func() { defer oldDone.Done(); _ = programFS.GetAccessibleEntries("/dir") }()
+			go func() { defer oldDone.Done(); _ = programFS.Stat("/dir/generated.ts") }()
+			go func() { defer oldDone.Done(); _ = programFS.Realpath("/dir/generated.ts") }()
+			observed.Wait()
+
+			if err := programFS.WriteFile("/dir/generated.ts", "export {};\n"); err != nil {
+				close(resume)
+				t.Fatal(err)
+			}
+			if !programFS.FileExists("/dir/generated.ts") ||
+				!programFS.DirectoryExists("/dir") ||
+				len(programFS.GetAccessibleEntries("/dir").Files) != 1 ||
+				programFS.Stat("/dir/generated.ts") == nil ||
+				programFS.Realpath("/dir/generated.ts") != "/dir/generated.ts" {
+				close(resume)
+				t.Fatal("post-write generation did not observe written state")
+			}
+
+			close(resume)
+			oldDone.Wait()
+
+			if !programFS.FileExists("/dir/generated.ts") {
+				t.Error("late pre-write FileExists overwrote post-write generation")
+			}
+			if !programFS.DirectoryExists("/dir") {
+				t.Error("late pre-write DirectoryExists overwrote post-write generation")
+			}
+			if got := programFS.GetAccessibleEntries("/dir").Files; len(got) != 1 {
+				t.Errorf("late pre-write GetAccessibleEntries overwrote post-write generation: %v", got)
+			}
+			if programFS.Stat("/dir/generated.ts") == nil {
+				t.Error("late pre-write Stat overwrote post-write generation")
+			}
+			if got := programFS.Realpath("/dir/generated.ts"); got != "/dir/generated.ts" {
+				t.Errorf("late pre-write Realpath overwrote post-write generation: %q", got)
+			}
+		})
+	})
 }
 
 func BenchmarkParallelProgramFSCachedQueries(b *testing.B) {
