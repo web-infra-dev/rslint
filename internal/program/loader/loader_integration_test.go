@@ -221,6 +221,75 @@ func TestSessionReleaseBuildCachePreservesSnapshotsAndReuse(t *testing.T) {
 	}
 }
 
+func TestSessionReleaseBuildCachePreservesPublishedProgramRealpath(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	writeProgramTestFiles(t, root, map[string]string{
+		"a.json":    `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"b.json":    `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+		"a.ts":      `import { value } from "./linked/dep"; export { value };`,
+		"b.ts":      "export const b = 1;",
+		"v1/dep.ts": "export const value = 1;",
+		"v2/dep.ts": "export const value = 2;",
+	})
+	linked := filepath.FromSlash(tspath.ResolvePath(root, "linked"))
+	v1Dir := filepath.FromSlash(tspath.ResolvePath(root, "v1"))
+	v2Dir := filepath.FromSlash(tspath.ResolvePath(root, "v2"))
+	if err := os.Symlink(v1Dir, linked); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	disk := bundled.WrapFS(osvfs.FS())
+	session := NewSession(disk)
+	request := ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{root: projectConfig("./a.json", "./b.json")},
+		Scope:   AllDeclared,
+	}
+	set, err := session.BuildProjects(request)
+	if err != nil || set.Len() != 2 {
+		t.Fatalf("initial Programs = %d, err = %v", set.Len(), err)
+	}
+	program := set.Programs()[0]
+	ref := tspath.ResolvePath(root, "linked/dep.ts")
+	source := program.GetSourceFile(ref)
+	if source == nil || source.Text() != "export const value = 1;" {
+		t.Fatal("initial Program is missing its v1 dependency")
+	}
+	path := tspath.RootedPathFromAbsolute(ref)
+	original := program.FS().Realpath(path)
+	wantV1 := disk.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "v1/dep.ts")))
+	wantV2 := disk.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "v2/dep.ts")))
+	if original != wantV1 {
+		t.Fatalf("initial Realpath = %s, want %s", original, wantV1)
+	}
+	if err := os.Remove(linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(v2Dir, linked); err != nil {
+		t.Fatal(err)
+	}
+	if got := program.FS().Realpath(path); got != original {
+		t.Fatalf("Realpath before release already changed to %s", got)
+	}
+
+	session.ReleaseBuildCache()
+	if got := program.FS().Realpath(path); got != original {
+		t.Fatalf("published Program still has source %q but Realpath changed to %s after ReleaseBuildCache", source.Text(), got)
+	}
+
+	// Only advancing the Session's source generation rotates resolved paths for new builds.
+	session.InvalidateSourceSnapshots()
+	rebuilt, err := session.BuildProjects(request)
+	if err != nil || rebuilt.Len() != 2 {
+		t.Fatalf("rebuilt Programs = %d, err = %v", rebuilt.Len(), err)
+	}
+	rebuiltProgram := rebuilt.Programs()[0]
+	if got := rebuiltProgram.GetSourceFile(ref); got == nil || got.Text() != "export const value = 2;" {
+		t.Fatalf("rebuilt Program did not read v2 dependency: %v", got)
+	}
+	if got := rebuiltProgram.FS().Realpath(path); got != wantV2 {
+		t.Fatalf("rebuilt Program Realpath = %s, want %s", got, wantV2)
+	}
+}
+
 func TestBuildProjectsSeparatesProjectPolicies(t *testing.T) {
 	dir := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/project_service.txtar").Materialize(t, ""))
 	config := rslintconfig.RslintConfig{
@@ -6914,23 +6983,26 @@ func TestFrozenFileSystemLazyFoldingAndProportionalShardCapacity(t *testing.T) {
 		}
 	})
 
-	t.Run("snapshot-proportional shard capacity caches >16k files without saturating at 256/shard", func(t *testing.T) {
-		const fileCount = 20000
-		const dirCount = 10000
+	t.Run("snapshot-proportional shard capacity caches >16k files and >16k directories while remaining bounded", func(t *testing.T) {
+		const (
+			fileCount = 20000
+			dirCount  = 20000
+		)
 		dirs := make([]rslintconfig.DirectoryIdentity, 0, dirCount+1)
 		dirs = append(dirs, rslintconfig.DirectoryIdentity{
 			LexicalPath:   "/Users/Developer/repo",
 			CanonicalPath: "/Users/Developer/repo",
 		})
 		for d := range dirCount {
-			dir := fmt.Sprintf("/Users/Developer/repo/packages/Pkg_%05d/Src", d)
+			dir := fmt.Sprintf("/Users/Developer/repo/Packages/Group_%05d/Src", d)
 			dirs = append(dirs, rslintconfig.DirectoryIdentity{LexicalPath: dir, CanonicalPath: dir})
 		}
 		spaces := rslintconfig.NewPathSpaceSnapshot(nil, nil, dirs...)
 		files := make([]target.File, fileCount)
 		queries := make([]string, fileCount)
+		nestedDirs := make([]string, dirCount)
 		for i := range fileCount {
-			parent := dirs[1+(i%dirCount)].LexicalPath
+			parent := dirs[1+i].LexicalPath
 			filePath := fmt.Sprintf("%s/File_%05d.tsx", parent, i)
 			files[i] = target.File{
 				PathIdentity: rslintconfig.PathIdentity{
@@ -6939,7 +7011,8 @@ func TestFrozenFileSystemLazyFoldingAndProportionalShardCapacity(t *testing.T) {
 					CanonicalParentPath: parent,
 				},
 			}
-			queries[i] = fmt.Sprintf("%s/Dep_%05d.ts", parent, i)
+			nestedDirs[i] = parent + "/Nested"
+			queries[i] = nestedDirs[i] + "/Dep.ts"
 		}
 		frozen, err := WithFrozenIO(&frozenCaseFlagFS{FS: osvfs.FS(), caseSensitive: false}, spaces, files)
 		if err != nil {
@@ -6947,33 +7020,63 @@ func TestFrozenFileSystemLazyFoldingAndProportionalShardCapacity(t *testing.T) {
 		}
 		view := frozen.(*frozenFileSystem)
 
-		wantPathLimit := (len(view.files)*2 + frozenPathShardCount - 1) / frozenPathShardCount
-		wantDirLimit := (len(view.parents)*2 + frozenPathShardCount - 1) / frozenPathShardCount
-		if view.pathLimit != wantPathLimit || view.pathLimit <= frozenShardPathLimit {
-			t.Fatalf("view.pathLimit = %d, want %d (> %d)", view.pathLimit, wantPathLimit, frozenShardPathLimit)
-		}
-		if view.dirLimit != wantDirLimit || view.dirLimit <= frozenShardDirLimit {
-			t.Fatalf("view.dirLimit = %d, want %d (> %d)", view.dirLimit, wantDirLimit, frozenShardDirLimit)
-		}
-
+		// Cold queries populate both shard.paths (20,000 > 16,384) and shard.dirs
+		// (20,000 nested directories > 16,384).
 		for _, q := range queries {
 			if got := view.ioPath(q); got != q {
 				t.Fatalf("cold ioPath(%q) = %q", q, got)
 			}
 		}
-		cachedTotal := 0
-		for i := range view.shards {
-			cachedTotal += len(view.shards[i].paths)
-		}
-		if cachedTotal != fileCount {
-			t.Fatalf("cached paths across shards = %d, want all %d (without premature 16,384 saturation)", cachedTotal, fileCount)
-		}
-		if allocs := testing.AllocsPerRun(10, func() {
-			for i := range 500 {
-				_ = view.ioPath(queries[i*40])
+
+		// Behavioral reuse check: every one of the 20,000 paths and 20,000 nested
+		// directories must hit its shard cache without recomputing case-folded keys.
+		if allocs := testing.AllocsPerRun(5, func() {
+			for _, q := range queries {
+				if got := view.ioPath(q); got != q {
+					t.Fatalf("warm ioPath(%q) = %q", q, got)
+				}
 			}
 		}); allocs != 0 {
-			t.Fatalf("warm ioPath across 20k-file snapshot allocated %.0f times, want 0", allocs)
+			t.Fatalf("warm ioPath across %d paths allocated %.0f times, want 0 (premature path-shard saturation)", fileCount, allocs)
+		}
+		if allocs := testing.AllocsPerRun(5, func() {
+			for _, dir := range nestedDirs {
+				if got := view.resolveDirectory(dir); got != dir {
+					t.Fatalf("warm resolveDirectory(%q) = %q", dir, got)
+				}
+			}
+		}); allocs != 0 {
+			t.Fatalf("warm resolveDirectory across %d directories allocated %.0f times, want 0 (premature dir-shard saturation)", dirCount, allocs)
+		}
+
+		// Boundedness check: flooding a small snapshot with >32k unrecorded
+		// paths and directories must cap each shard at the floor limit.
+		smallSpaces := rslintconfig.NewPathSpaceSnapshot(nil, nil,
+			rslintconfig.DirectoryIdentity{LexicalPath: "/Users/Developer/repo", CanonicalPath: "/Users/Developer/repo"},
+		)
+		smallFrozen, err := WithFrozenIO(&frozenCaseFlagFS{FS: osvfs.FS(), caseSensitive: false}, smallSpaces, files[:1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		smallView := smallFrozen.(*frozenFileSystem)
+		const floodCount = frozenPathShardCount * frozenShardPathLimit * 2
+		for i := range floodCount {
+			probe := fmt.Sprintf("/Users/Developer/repo/Flood_%05d/Item.ts", i)
+			_ = smallView.ioPath(probe)
+		}
+		var smallCachedPaths, smallCachedDirs int
+		for i := range smallView.shards {
+			pLen := len(smallView.shards[i].paths)
+			dLen := len(smallView.shards[i].dirs)
+			if pLen > smallView.pathLimit || dLen > smallView.dirLimit {
+				t.Fatalf("shard %d exceeded cap: paths=%d/%d dirs=%d/%d", i, pLen, smallView.pathLimit, dLen, smallView.dirLimit)
+			}
+			smallCachedPaths += pLen
+			smallCachedDirs += dLen
+		}
+		maxFloorTotal := frozenPathShardCount * frozenShardPathLimit
+		if smallCachedPaths > maxFloorTotal || smallCachedDirs > frozenPathShardCount*frozenShardDirLimit {
+			t.Fatalf("small snapshot cache grew past floor bound: paths=%d dirs=%d (max %d)", smallCachedPaths, smallCachedDirs, maxFloorTotal)
 		}
 	})
 }

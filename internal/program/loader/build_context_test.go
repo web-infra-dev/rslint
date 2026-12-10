@@ -18,6 +18,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -719,10 +720,9 @@ func TestProgramMetadataFSWarmHitZeroAllocsAndPanicRetry(t *testing.T) {
 	})
 }
 
-func TestSessionReleaseAndInvalidateClearParallelFSCaches(t *testing.T) {
+func TestSessionPreservesParallelFSCacheOnReleaseAndRotatesOnInvalidate(t *testing.T) {
 	dir := tspath.NormalizePath(t.TempDir())
 	fileA := tspath.ResolvePath(dir, "a.ts")
-	fileB := tspath.ResolvePath(dir, "b.ts")
 	probe := tspath.ResolvePath(dir, "probe.ts")
 	writeProgramBuildFixture(t, dir, map[string]string{
 		"a.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
@@ -768,8 +768,10 @@ func TestSessionReleaseAndInvalidateClearParallelFSCaches(t *testing.T) {
 	if hostFSBefore.FileExists(rootedProbeFile) {
 		t.Fatal("cached probe unexpectedly existed")
 	}
-	_ = hostFSBefore.Realpath(rootedProbePath)
-	_ = hostFSBefore.Realpath(rootedProbePath)
+	initialProbeRealpath := hostFSBefore.Realpath(rootedProbePath)
+	if got := hostFSBefore.Realpath(rootedProbePath); got != initialProbeRealpath {
+		t.Fatalf("warm Realpath = %q, want %q", got, initialProbeRealpath)
+	}
 
 	mu.Lock()
 	if fileExistsCalls != 1 || realpathCalls != 1 {
@@ -781,12 +783,6 @@ func TestSessionReleaseAndInvalidateClearParallelFSCaches(t *testing.T) {
 	if err := os.WriteFile(probe, []byte("export const probe = 1;\n"), 0o644); err != nil {
 		t.Fatalf("create probe: %v", err)
 	}
-	// Still cached as absent before ReleaseBuildCache / InvalidateSourceSnapshots.
-	if hostFSBefore.FileExists(rootedProbeFile) {
-		t.Fatal("parallelFS bypassed cached existence before cache release")
-	}
-
-	// Snapshot a.ts before disk edit so we can verify ReleaseBuildCache preserves source snapshots.
 	if text, ok := session.ReadSnapshotFile(fileA); !ok || text != "export const a = 1;\n" {
 		t.Fatalf("ReadSnapshotFile(a.ts) = (%q, %v)", text, ok)
 	}
@@ -794,37 +790,114 @@ func TestSessionReleaseAndInvalidateClearParallelFSCaches(t *testing.T) {
 		t.Fatalf("update a.ts: %v", err)
 	}
 
+	// ReleaseBuildCache drops only AST construction references; published
+	// Programs and rules continue observing the active source generation's
+	// frozen source text, existence, and Realpath snapshots.
 	session.ReleaseBuildCache()
 	hostFSAfterRelease := session.context.compilerFS()
 	if hostFSAfterRelease != hostFSBefore {
 		t.Fatal("ReleaseBuildCache changed compilerFS pointer identity")
 	}
-	if !hostFSAfterRelease.FileExists(rootedProbeFile) {
-		t.Fatal("ReleaseBuildCache did not clear parallelFS cachedvfs existence cache")
+	if hostFSAfterRelease.FileExists(rootedProbeFile) {
+		t.Fatal("ReleaseBuildCache rotated parallelFS existence cache within the same source generation")
 	}
-	if got := hostFSAfterRelease.Realpath(rootedProbePath); got == "" {
-		t.Fatal("ReleaseBuildCache did not clear parallelFS realpathCache")
+	if got := hostFSAfterRelease.Realpath(rootedProbePath); got != initialProbeRealpath {
+		t.Fatalf("ReleaseBuildCache rotated parallelFS realpathCache within the same source generation: got %q, want %q", got, initialProbeRealpath)
 	}
+	mu.Lock()
+	if fileExistsCalls != 1 || realpathCalls != 1 {
+		mu.Unlock()
+		t.Fatalf("ReleaseBuildCache triggered fresh underlying queries: fileExists=%d realpath=%d", fileExistsCalls, realpathCalls)
+	}
+	mu.Unlock()
 	if text, ok := session.ReadSnapshotFile(fileA); !ok || text != "export const a = 1;\n" {
 		t.Fatalf("ReleaseBuildCache invalidated frozen source snapshot: (%q, %v)", text, ok)
 	}
 
-	// Remove probe on disk; cached true remains until InvalidateSourceSnapshots clears parallelFS again.
-	if err := os.Remove(probe); err != nil {
-		t.Fatalf("remove probe: %v", err)
-	}
-	if !hostFSAfterRelease.FileExists(rootedProbeFile) {
-		t.Fatal("parallelFS did not re-enable caching after ReleaseBuildCache")
-	}
-
+	// InvalidateSourceSnapshots advances both source snapshots and parallelFS.
 	session.InvalidateSourceSnapshots()
-	if hostFSAfterRelease.FileExists(rootedProbeFile) {
-		t.Fatal("InvalidateSourceSnapshots did not clear parallelFS cachedvfs existence cache")
+	if !hostFSAfterRelease.FileExists(rootedProbeFile) {
+		t.Fatal("InvalidateSourceSnapshots did not rotate parallelFS existence cache")
 	}
+	_ = hostFSAfterRelease.Realpath(rootedProbePath)
+	mu.Lock()
+	if fileExistsCalls != 2 || realpathCalls != 2 {
+		mu.Unlock()
+		t.Fatalf("InvalidateSourceSnapshots did not re-query underlying FS: fileExists=%d realpath=%d", fileExistsCalls, realpathCalls)
+	}
+	mu.Unlock()
 	if text, ok := session.ReadSnapshotFile(fileA); !ok || text != "export const a = 99;\n" {
 		t.Fatalf("InvalidateSourceSnapshots did not refresh source snapshot: (%q, %v)", text, ok)
 	}
-	_ = fileB
+}
+
+func TestSessionMutationsInvalidateCompilerParallelFSAndRefreshExtends(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	writeProgramBuildFixture(t, root, map[string]string{
+		"a.json": `{"extends":"./shared","compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"b.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+		"a.ts":   "export const a = 1;\n",
+		"b.ts":   "export const b = 1;\n",
+	})
+	session := NewSession(bundled.WrapFS(osvfs.FS()))
+	request := ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{root: projectConfig("./a.json", "./b.json")},
+		Scope:   AllDeclared,
+	}
+	initial, err := session.BuildProjects(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initial.Len() != 2 || initial.Programs()[0].Options().Strict == core.TSTrue {
+		t.Fatal("expected two projects with strict absent from the first project")
+	}
+
+	shared := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "shared.json"))
+	sharedPath := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "shared.json"))
+	if err := session.FS().WriteFile(shared, `{"compilerOptions":{"strict":true}}`); err != nil {
+		t.Fatal(err)
+	}
+	if !session.FS().FileExists(shared) {
+		t.Fatal("session write did not create shared.json")
+	}
+	rebuilt, err := session.BuildProjects(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compilerFS := rebuilt.Programs()[0].FS()
+	if rebuilt.Programs()[0].Options().Strict != core.TSTrue {
+		t.Fatalf("rebuilt a.json ignored strict=true in shared.json; compiler FileExists = %t", compilerFS.FileExists(shared))
+	}
+
+	// Verify AppendFile, Chtimes, and Remove through Session.FS() also rotate parallelFS.
+	initialStat := compilerFS.Stat(sharedPath)
+	if initialStat == nil {
+		t.Fatal("expected Stat on shared.json")
+	}
+	updatedMtime := initialStat.ModTime().Add(2 * time.Hour).Truncate(time.Second)
+	if err := session.FS().Chtimes(sharedPath, updatedMtime, updatedMtime); err != nil {
+		t.Fatalf("Session.FS().Chtimes: %v", err)
+	}
+	if got := compilerFS.Stat(sharedPath); got == nil || !got.ModTime().Equal(updatedMtime) {
+		t.Fatalf("Session.FS().Chtimes did not refresh compiler Stat ModTime: got %v, want %v", got, updatedMtime)
+	}
+
+	note := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "note.txt"))
+	if compilerFS.FileExists(note) {
+		t.Fatal("note.txt unexpectedly existed before AppendFile")
+	}
+	if err := session.FS().AppendFile(note, "hello"); err != nil {
+		t.Fatalf("Session.FS().AppendFile: %v", err)
+	}
+	if !compilerFS.FileExists(note) {
+		t.Fatal("Session.FS().AppendFile did not invalidate compiler negative FileExists cache")
+	}
+	if err := session.FS().Remove(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "note.txt"))); err != nil {
+		t.Fatalf("Session.FS().Remove: %v", err)
+	}
+	if compilerFS.FileExists(note) {
+		t.Fatal("Session.FS().Remove did not invalidate compiler positive FileExists cache")
+	}
 }
 
 func TestSessionRejectsNilFilesystemBeforeLoading(t *testing.T) {

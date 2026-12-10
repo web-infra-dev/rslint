@@ -2,6 +2,7 @@ package loader
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -12,8 +13,9 @@ import (
 
 // parallelProgramFS caches existence, directory listing, and stat metadata
 // across concurrent TypeScript Program builds and coalesces cold same-path
-// Realpath queries. ReadFile, SourceSnapshotFS, and ReadSourceBOM bypass the
-// metadata cache and delegate directly to the wrapped request VFS.
+// Realpath queries within the active source generation. ReadFile,
+// SourceSnapshotFS, and ReadSourceBOM bypass the metadata cache and delegate
+// directly to the wrapped request VFS.
 //
 // Keys are deliberately left in the caller's path space. In particular, this
 // layer never cleans, case-folds, or resolves a path before caching it, so
@@ -21,8 +23,12 @@ import (
 // responsibility of the wrapped VFS.
 type parallelProgramFS struct {
 	vfs.FS
+	generation atomic.Pointer[parallelFSGeneration]
+}
+
+type parallelFSGeneration struct {
 	cached        *cachedvfs.FS
-	realpathCache sync.Map // exact path string -> string or *realpathFlight
+	realpathCache sync.Map // exact tspath.RootedPath -> tspath.RootedPath or *realpathFlight
 }
 
 type realpathFlight struct {
@@ -34,10 +40,31 @@ type realpathFlight struct {
 var _ vfs.FS = (*parallelProgramFS)(nil)
 
 func newParallelProgramFS(fs vfs.FS) *parallelProgramFS {
-	return &parallelProgramFS{
-		FS:     fs,
+	result := &parallelProgramFS{FS: fs}
+	result.generation.Store(newParallelFSGeneration(fs))
+	return result
+}
+
+func newParallelFSGeneration(fs vfs.FS) *parallelFSGeneration {
+	return &parallelFSGeneration{
 		cached: cachedvfs.From(fs),
 	}
+}
+
+func (f *parallelProgramFS) currentGeneration() *parallelFSGeneration {
+	for {
+		if generation := f.generation.Load(); generation != nil {
+			return generation
+		}
+		generation := newParallelFSGeneration(f.FS)
+		if f.generation.CompareAndSwap(nil, generation) {
+			return generation
+		}
+	}
+}
+
+func (f *parallelProgramFS) invalidate() {
+	f.generation.Store(newParallelFSGeneration(f.FS))
 }
 
 func (f *parallelProgramFS) SourceSnapshotFS() vfs.FS {
@@ -52,71 +79,57 @@ func (f *parallelProgramFS) ReadSourceBOM(path string) (bool, error) {
 }
 
 func (f *parallelProgramFS) FileExists(path tspath.RootedFilePath) bool {
-	return f.cached.FileExists(path)
+	return f.currentGeneration().cached.FileExists(path)
 }
 
 func (f *parallelProgramFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
-	return f.cached.DirectoryExists(path)
+	return f.currentGeneration().cached.DirectoryExists(path)
 }
 
 func (f *parallelProgramFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
-	return f.cached.GetAccessibleEntries(path)
+	return f.currentGeneration().cached.GetAccessibleEntries(path)
 }
 
 func (f *parallelProgramFS) Stat(path tspath.RootedPath) vfs.FileInfo {
-	return f.cached.Stat(path)
-}
-
-func (f *parallelProgramFS) clearCache() {
-	f.cached.ClearCache()
-	f.realpathCache.Clear()
+	return f.currentGeneration().cached.Stat(path)
 }
 
 func (f *parallelProgramFS) WriteFile(path tspath.RootedFilePath, data string) error {
-	f.clearCache()
-	defer f.clearCache()
+	f.invalidate()
+	defer f.invalidate()
 	return f.FS.WriteFile(path, data)
 }
 
 func (f *parallelProgramFS) AppendFile(path tspath.RootedFilePath, data string) error {
-	f.clearCache()
-	defer f.clearCache()
+	f.invalidate()
+	defer f.invalidate()
 	return f.FS.AppendFile(path, data)
 }
 
 func (f *parallelProgramFS) Remove(path tspath.RootedPath) error {
-	f.clearCache()
-	defer f.clearCache()
+	f.invalidate()
+	defer f.invalidate()
 	return f.FS.Remove(path)
 }
 
 func (f *parallelProgramFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
-	f.clearCache()
-	defer f.clearCache()
+	f.invalidate()
+	defer f.invalidate()
 	return f.FS.Chtimes(path, aTime, mTime)
 }
 
 func (f *parallelProgramFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	generation := f.currentGeneration()
 	for {
-		if cached, ok := f.realpathCache.Load(path); ok {
-			if value, completed := completedRealpath(cached); completed {
-				return value
+		actual, ok := generation.realpathCache.Load(path)
+		if !ok {
+			candidate := &realpathFlight{}
+			candidate.ready.Add(1)
+			var loaded bool
+			actual, loaded = generation.realpathCache.LoadOrStore(path, candidate)
+			if !loaded {
+				return f.queryAndPublishRealpath(generation, path, candidate)
 			}
-			flight := mustRealpathFlight(cached)
-			flight.ready.Wait()
-			if flight.completed {
-				return flight.value
-			}
-			// A panicking owner removes its entry and releases waiters without
-			// publishing a value. Retry so one waiter can become the next owner.
-			continue
-		}
-
-		candidate := &realpathFlight{}
-		candidate.ready.Add(1)
-		actual, loaded := f.realpathCache.LoadOrStore(path, candidate)
-		if !loaded {
-			return f.queryAndPublishRealpath(path, candidate)
 		}
 		if value, completed := completedRealpath(actual); completed {
 			return value
@@ -126,6 +139,8 @@ func (f *parallelProgramFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 		if flight.completed {
 			return flight.value
 		}
+		// A panicking owner removes its entry and releases waiters without
+		// publishing a value. Retry so one waiter can become the next owner.
 	}
 }
 
@@ -142,13 +157,17 @@ func mustRealpathFlight(value any) *realpathFlight {
 	return flight
 }
 
-func (f *parallelProgramFS) queryAndPublishRealpath(path tspath.RootedPath, flight *realpathFlight) (value tspath.RootedPath) {
+func (f *parallelProgramFS) queryAndPublishRealpath(
+	generation *parallelFSGeneration,
+	path tspath.RootedPath,
+	flight *realpathFlight,
+) (value tspath.RootedPath) {
 	completed := false
 	defer func() {
 		if !completed {
 			// Preserve the panic while making the path immediately retryable
 			// and ensuring concurrent waiters cannot be stranded.
-			f.realpathCache.CompareAndDelete(path, flight)
+			generation.realpathCache.CompareAndDelete(path, flight)
 			flight.ready.Done()
 		}
 	}()
@@ -158,8 +177,7 @@ func (f *parallelProgramFS) queryAndPublishRealpath(path tspath.RootedPath, flig
 	flight.completed = true
 	// Replace the transient flight with the plain value so warm reads have
 	// the same one-lookup shape and retained allocation profile as cachedvfs.
-	// CompareAndSwap prevents an in-flight query from repopulating a cleared cache.
-	f.realpathCache.CompareAndSwap(path, flight, value)
+	generation.realpathCache.CompareAndSwap(path, flight, value)
 	completed = true
 	flight.ready.Done()
 	return value
