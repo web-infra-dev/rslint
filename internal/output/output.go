@@ -50,7 +50,10 @@ func Render(dst io.Writer, report Report, options Options) error {
 
 	w := bufio.NewWriterSize(dst, outputBufferSize)
 	if err := selected.begin(w, report, hasVisible); err != nil {
-		return errors.Join(err, w.Flush())
+		return flushAfterFormatterError(err, w)
+	}
+	if _, err := w.Write(nil); err != nil {
+		return err
 	}
 
 	var lastPath, relativePath string
@@ -65,7 +68,10 @@ func Render(dst io.Writer, report Report, options Options) error {
 		}
 
 		if err := selected.diagnostic(w, diagnostic, relativePath); err != nil {
-			return errors.Join(err, w.Flush())
+			return flushAfterFormatterError(err, w)
+		}
+		if _, err := w.Write(nil); err != nil {
+			return err
 		}
 		if w.Available() < 4096 {
 			if err := w.Flush(); err != nil {
@@ -75,9 +81,16 @@ func Render(dst io.Writer, report Report, options Options) error {
 	}
 
 	if err := selected.finish(w, report); err != nil {
-		return errors.Join(err, w.Flush())
+		return flushAfterFormatterError(err, w)
 	}
 	return w.Flush()
+}
+
+func flushAfterFormatterError(err error, w *bufio.Writer) error {
+	if _, writeErr := w.Write(nil); writeErr != nil {
+		return writeErr
+	}
+	return errors.Join(err, w.Flush())
 }
 
 func isVisible(diagnostic *Diagnostic, quiet bool) bool {
@@ -89,7 +102,7 @@ func newFormatter(options Options) (formatter, error) {
 	case FormatDefault:
 		return &defaultFormatter{colors: newColorScheme(options.ColorEnabled)}, nil
 	case FormatJSONLine:
-		return &jsonLineFormatter{}, nil
+		return newJSONLineFormatter(), nil
 	case FormatGitHub:
 		return githubFormatter{}, nil
 	case FormatGitLab:

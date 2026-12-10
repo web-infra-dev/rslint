@@ -79,6 +79,7 @@ func deduplicateTypeScriptDiagnostics(
 		}
 		result = append(result, diagnostic)
 	}
+	clear(diags[len(result):])
 	return result
 }
 

@@ -516,14 +516,20 @@ type acknowledgedOutputWriter struct {
 	channel *ipc.Channel
 }
 
+type stdoutNotificationPayload struct {
+	Stream string `json:"stream"`
+	Text   string `json:"text"`
+}
+
 func (w acknowledgedOutputWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	_, err := w.channel.SendRequest(w.ctx, kindOutput, map[string]any{
-		"stream": "stdout",
-		"text":   string(p),
-	})
+	payload := stdoutNotificationPayload{
+		Stream: "stdout",
+		Text:   string(p),
+	}
+	_, err := w.channel.SendRequest(w.ctx, kindOutput, &payload)
 	if err != nil {
 		return 0, err
 	}
@@ -626,11 +632,15 @@ func discoverCLIConfigCatalog(
 	return nil
 }
 
-// stdoutDrainMinFlushBytes is the soft floor for batching IPC `output` frames.
-// Reads below this are buffered and combined with later reads; pending bytes
-// at or above it flush immediately. Sized to amortize a JSON frame's fixed
-// overhead over a meaningful chunk without stalling interactive runs.
-const stdoutDrainMinFlushBytes = 8 * 1024
+// stdoutDrainMinFlushBytes is the soft floor for batching IPC `output` frames,
+// paired with stdoutDrainReadBufferBytes. Reads below this are buffered and
+// combined with later reads; pending bytes at or above it flush immediately.
+// Sized to amortize a JSON frame's fixed overhead over large output.Render
+// flushes without stalling interactive runs.
+const (
+	stdoutDrainReadBufferBytes = 32 * 1024
+	stdoutDrainMinFlushBytes   = 32 * 1024
+)
 
 // drainStdoutToIPC consumes the stdout-redirect pipe and forwards bytes to the
 // IPC peer as `output` notifications. Two correctness concerns drive it:
@@ -650,65 +660,54 @@ const stdoutDrainMinFlushBytes = 8 * 1024
 // full pipe, but drop the bytes silently.
 func drainStdoutToIPC(r io.Reader, ch *ipc.Channel, done chan<- struct{}) {
 	defer close(done)
-	buf := make([]byte, 4096)
-	var leftover []byte // UTF-8 incomplete tail held back from last read
-	var pending []byte  // bytes ready to send, waiting for batch threshold
+	// One flat buffer accumulates short reads in place up to
+	// stdoutDrainMinFlushBytes while still admitting a full
+	// stdoutDrainReadBufferBytes read without allocating a second pending slice.
+	buf := make([]byte, stdoutDrainMinFlushBytes+stdoutDrainReadBufferBytes)
+	filled := 0
+	payload := stdoutNotificationPayload{Stream: "stdout"}
 	discard := false
 
-	flush := func() {
-		if len(pending) == 0 || discard {
-			// In discard mode dropping the reference lets the GC reclaim the
-			// backing array (pending[:0] keeps capacity); subsequent throwaway
-			// appends start from zero. Discard fires only when the peer is gone.
-			pending = nil
+	flushChunk := func(chunk []byte) {
+		if len(chunk) == 0 || discard {
 			return
 		}
-		if err := ch.SendNotification(kindOutput, map[string]any{
-			"stream": "stdout",
-			"text":   string(pending),
-		}); err != nil {
+		payload.Text = string(chunk)
+		err := ch.SendNotification(kindOutput, &payload)
+		payload.Text = ""
+		if err != nil {
 			// The host is gone. Its stderr can be the same paused destination;
 			// keep draining our producer without writing to that device again.
 			discard = true
+			filled = 0
 		}
-		pending = pending[:0]
 	}
 
 	for {
-		n, readErr := r.Read(buf)
-		if n > 0 || readErr != nil {
-			// Combine the last iteration's incomplete UTF-8 tail with this
-			// read's fresh bytes. The :len:len cap on leftover keeps append
-			// from aliasing into a shared backing array.
-			var combined []byte
-			if len(leftover) > 0 {
-				combined = append(leftover[:len(leftover):len(leftover)], buf[:n]...)
-				leftover = nil
-			} else if n > 0 {
-				combined = buf[:n]
-			}
-
-			if readErr != nil {
-				// Final read: flush everything, including any genuinely invalid
-				// tail bytes — better to send them and let the peer render
-				// U+FFFD than to silently drop them.
-				pending = append(pending, combined...)
-			} else if len(combined) > 0 {
-				good, tail := splitAtUTF8Boundary(combined)
-				pending = append(pending, good...)
-				if len(tail) > 0 {
-					// Copy: the next Read overwrites buf.
-					leftover = make([]byte, len(tail))
-					copy(leftover, tail)
-				}
-			}
-
-			if readErr != nil || len(pending) >= stdoutDrainMinFlushBytes {
-				flush()
-			}
+		if discard {
+			filled = 0
 		}
+		n, readErr := r.Read(buf[filled : filled+stdoutDrainReadBufferBytes])
+		if discard {
+			if readErr != nil {
+				return
+			}
+			continue
+		}
+		filled += n
 		if readErr != nil {
+			// Final read: flush everything, including any genuinely invalid
+			// tail bytes — better to send them and let the peer render
+			// U+FFFD than to silently drop them.
+			flushChunk(buf[:filled])
 			return
+		}
+		if filled >= stdoutDrainMinFlushBytes {
+			good, tail := splitAtUTF8Boundary(buf[:filled])
+			flushChunk(good)
+			if !discard {
+				filled = copy(buf, tail)
+			}
 		}
 	}
 }

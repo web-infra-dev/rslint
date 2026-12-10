@@ -25,11 +25,28 @@ type jsonDiagnostic struct {
 
 type jsonLineFormatter struct {
 	row jsonDiagnostic
+	dst *bufio.Writer
+	enc *json.Encoder
 }
 
-func (*jsonLineFormatter) begin(_ *bufio.Writer, _ Report, _ bool) error { return nil }
+func newJSONLineFormatter() *jsonLineFormatter {
+	return &jsonLineFormatter{}
+}
+
+func (f *jsonLineFormatter) bindWriter(w *bufio.Writer) {
+	if f.enc == nil || f.dst != w {
+		f.dst = w
+		f.enc = json.NewEncoder(w)
+	}
+}
+
+func (f *jsonLineFormatter) begin(w *bufio.Writer, _ Report, _ bool) error {
+	f.bindWriter(w)
+	return nil
+}
 
 func (f *jsonLineFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, relativePath string) error {
+	f.bindWriter(w)
 	f.row = jsonDiagnostic{
 		RuleName: diagnostic.RuleName,
 		Message:  diagnostic.Message,
@@ -41,13 +58,7 @@ func (f *jsonLineFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, 
 		Severity: diagnostic.Severity.String(),
 	}
 
-	encoded, err := json.Marshal(&f.row)
-	if err != nil {
-		return err
-	}
-	w.Write(encoded)
-	w.WriteByte('\n')
-	return nil
+	return f.enc.Encode(&f.row)
 }
 
 func (*jsonLineFormatter) finish(_ *bufio.Writer, _ Report) error { return nil }

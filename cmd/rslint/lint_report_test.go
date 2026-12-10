@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"weak"
 
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
@@ -511,4 +516,299 @@ func TestLintReportFileCountUsesCanonicalUnion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAssembleLintReportConsumesDiagnosticsAndReclaimsSources(t *testing.T) {
+	buildDiagnostics := func() ([]rule.RuleDiagnostic, []weak.Pointer[benchTextSourceFile]) {
+		diagnostics := make([]rule.RuleDiagnostic, 0, 6)
+		weakSources := make([]weak.Pointer[benchTextSourceFile], 0, 3)
+		for fileIndex := range 3 {
+			text := strings.Repeat(fmt.Sprintf("const item%d = %d;\n", fileIndex, fileIndex), 8)
+			sf := &benchTextSourceFile{text: text}
+			_ = sf.ECMALineMap()
+			weakSources = append(weakSources, weak.Make(sf))
+			filePath := fmt.Sprintf("/repo/src/f%d.ts", fileIndex)
+			for diagIndex := range 2 {
+				offset := diagIndex * len("const item0 = 0;\n")
+				diagnostics = append(diagnostics, rule.RuleDiagnostic{
+					RuleName:   "test-rule",
+					SourceFile: sf,
+					FilePath:   filePath,
+					Range:      core.NewTextRange(offset+6, offset+11),
+					Message:    rule.RuleMessage{Id: "id", Description: "unused"},
+					Severity:   rule.SeverityWarning,
+				})
+			}
+		}
+		return diagnostics, weakSources
+	}
+
+	t.Run("preserves caller slice by default", func(t *testing.T) {
+		diagnostics, _ := buildDiagnostics()
+		if _, err := assembleLintReport(lintReportInput{
+			Mode:        output.ModeLint,
+			Diagnostics: diagnostics,
+			MaxWarnings: -1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for i, d := range diagnostics {
+			if d.SourceFile == nil || d.RuleName == "" {
+				t.Fatalf("diagnostics[%d] was cleared when ConsumeDiagnostics=false: %+v", i, d)
+			}
+		}
+	})
+
+	for _, includeSource := range []bool{false, true} {
+		name := "machine_format"
+		if includeSource {
+			name = "default_format"
+		}
+		t.Run("consumes and releases sources in "+name, func(t *testing.T) {
+			diagnostics, weakSources := buildDiagnostics()
+			var summary *output.Summary
+			if includeSource {
+				summary = &output.Summary{Files: 3, Rules: 1, Threads: 1}
+			}
+			report, err := assembleLintReport(lintReportInput{
+				Mode:               output.ModeLint,
+				Diagnostics:        diagnostics,
+				Summary:            summary,
+				MaxWarnings:        -1,
+				IncludeSource:      includeSource,
+				ConsumeDiagnostics: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, d := range diagnostics {
+				if d.SourceFile != nil || d.FilePath != "" || d.RuleName != "" {
+					t.Fatalf("diagnostics[%d] was not cleared: %+v", i, d)
+				}
+			}
+
+			// Even while diagnostics and report remain live, every benchTextSourceFile
+			// must be unreachable and collected.
+			runtime.GC()
+			runtime.GC()
+			for i, wp := range weakSources {
+				if wp.Value() != nil {
+					t.Fatalf("sourceFile[%d] remained reachable after ConsumeDiagnostics", i)
+				}
+			}
+			runtime.KeepAlive(diagnostics)
+			runtime.KeepAlive(report)
+		})
+	}
+}
+
+func TestAssembleLintReportSourceCacheCursorAndFallback(t *testing.T) {
+	sfA1 := &benchTextSourceFile{text: "const alpha = 1;\nconst beta = 2;\n"}
+	sfB := &benchTextSourceFile{text: "const gamma = 3;\n"}
+	sfA2 := &benchTextSourceFile{text: "let delta = 4;\n"}
+
+	// Verify consecutive same-file diagnostics reuse one DiagnosticSource
+	// allocation via the stack cursor without allocating a per-file map.
+	var cursor lintReportSourceCursor
+	firstSource, err := cursor.resolve(&rule.RuleDiagnostic{
+		RuleName:   "r1",
+		SourceFile: sfA1,
+		FilePath:   "/repo/a.ts",
+	}, sfA1.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondSource, err := cursor.resolve(&rule.RuleDiagnostic{
+		RuleName:   "r2",
+		SourceFile: sfA1,
+		FilePath:   "/repo/a.ts",
+	}, sfA1.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstSource != secondSource {
+		t.Fatal("consecutive diagnostics for the same file and text did not reuse DiagnosticSource")
+	}
+	refreshedSource, err := cursor.resolve(&rule.RuleDiagnostic{
+		RuleName:   "r5",
+		SourceFile: sfA2,
+		FilePath:   "/repo/a.ts",
+	}, sfA2.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshedSource == firstSource {
+		t.Fatal("changed text for the same path reused stale DiagnosticSource")
+	}
+
+	diagnostics := []rule.RuleDiagnostic{
+		{
+			RuleName:   "r1",
+			SourceFile: sfA1,
+			FilePath:   "/repo/a.ts",
+			Range:      core.NewTextRange(6, 11),
+			Message:    rule.RuleMessage{Id: "1", Description: "alpha"},
+			Severity:   rule.SeverityError,
+		},
+		// Consecutive same-file hit via stack cursor.
+		{
+			RuleName:   "r2",
+			SourceFile: sfA1,
+			FilePath:   "/repo/a.ts",
+			Range:      core.NewTextRange(23, 27),
+			Message:    rule.RuleMessage{Id: "2", Description: "beta"},
+			Severity:   rule.SeverityError,
+		},
+		// Switch file, then return to /repo/a.ts (out-of-order input rendering).
+		{
+			RuleName:   "r3",
+			SourceFile: sfB,
+			FilePath:   "/repo/b.ts",
+			Range:      core.NewTextRange(6, 11),
+			Message:    rule.RuleMessage{Id: "3", Description: "gamma"},
+			Severity:   rule.SeverityError,
+		},
+		{
+			RuleName:   "r4",
+			SourceFile: sfA1,
+			FilePath:   "/repo/a.ts",
+			Range:      core.NewTextRange(6, 11),
+			Message:    rule.RuleMessage{Id: "4", Description: "alpha again"},
+			Severity:   rule.SeverityError,
+		},
+		// Same path with different text invalidates the cursor and projects fresh text.
+		{
+			RuleName:   "r5",
+			SourceFile: sfA2,
+			FilePath:   "/repo/a.ts",
+			Range:      core.NewTextRange(4, 9),
+			Message:    rule.RuleMessage{Id: "5", Description: "delta"},
+			Severity:   rule.SeverityError,
+		},
+	}
+
+	report, err := assembleLintReport(lintReportInput{
+		Mode:          output.ModeLint,
+		Diagnostics:   diagnostics,
+		Summary:       &output.Summary{Files: 2, Rules: 5, Threads: 1},
+		MaxWarnings:   -1,
+		IncludeSource: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rendered bytes.Buffer
+	if err := output.Render(&rendered, report, output.Options{
+		Format:           output.FormatDefault,
+		CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+		CaseSensitivity:  tspath.CaseSensitive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := rendered.String()
+	for _, snippet := range []string{"const alpha = 1;", "const beta = 2;", "const gamma = 3;", "let delta = 4;"} {
+		if !strings.Contains(out, snippet) {
+			t.Fatalf("rendered default report missing %q:\n%s", snippet, out)
+		}
+	}
+}
+
+type benchTextSourceFile struct {
+	text     string
+	lineOnce sync.Once
+	lineMap  []core.TextPos
+}
+
+func (f *benchTextSourceFile) Text() string { return f.text }
+
+func (f *benchTextSourceFile) ECMALineMap() []core.TextPos {
+	f.lineOnce.Do(func() {
+		f.lineMap = core.ComputeECMALineStarts(f.text)
+	})
+	return f.lineMap
+}
+
+func buildBenchmarkLintReportDiagnostics(fileCount, diagsPerFile, linesPerFile int) []rule.RuleDiagnostic {
+	var builder strings.Builder
+	for line := range linesPerFile {
+		fmt.Fprintf(&builder, "export const value%03d = %d;\n", line, line)
+	}
+	sourceText := builder.String()
+	lineLen := len("export const value000 = 0;\n")
+
+	diagnostics := make([]rule.RuleDiagnostic, 0, fileCount*diagsPerFile)
+	for fileIndex := range fileCount {
+		filePath := fmt.Sprintf("/repo/packages/pkg-%03d/src/file-%04d.ts", fileIndex%20, fileIndex)
+		sourceFile := &benchTextSourceFile{text: sourceText}
+		// Pre-warm ECMALineMap once per file just as rule listeners / position lookups do.
+		_ = sourceFile.ECMALineMap()
+		for diagIndex := range diagsPerFile {
+			lineOffset := (diagIndex % linesPerFile) * lineLen
+			diagnostics = append(diagnostics, rule.RuleDiagnostic{
+				RuleName:   "@typescript-eslint/no-unused-vars",
+				SourceFile: sourceFile,
+				FilePath:   filePath,
+				Range:      core.NewTextRange(lineOffset+13, lineOffset+21),
+				Message:    rule.RuleMessage{Id: "unusedVar", Description: "Identifier is assigned a value but never used."},
+				Severity:   rule.SeverityWarning,
+				Origin:     rule.DiagnosticOriginLint,
+			})
+		}
+	}
+	return diagnostics
+}
+
+func BenchmarkAssembleLintReport(b *testing.B) {
+	const (
+		fileCount    = 500
+		diagsPerFile = 20
+		linesPerFile = 200
+	)
+	baseDiagnostics := buildBenchmarkLintReportDiagnostics(fileCount, diagsPerFile, linesPerFile)
+	scratch := make([]rule.RuleDiagnostic, len(baseDiagnostics))
+	summary := &output.Summary{
+		Files:   fileCount,
+		Rules:   50,
+		Threads: 8,
+	}
+
+	b.Run("machine_no_source", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			b.StopTimer()
+			copy(scratch, baseDiagnostics)
+			b.StartTimer()
+			report, err := assembleLintReport(lintReportInput{
+				Mode:               output.ModeLint,
+				Diagnostics:        scratch,
+				MaxWarnings:        -1,
+				ConsumeDiagnostics: true,
+			})
+			if err != nil || report.Counts().Warnings != len(baseDiagnostics) {
+				b.Fatalf("assembleLintReport failed: %v", err)
+			}
+		}
+	})
+
+	b.Run("default_include_source", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			b.StopTimer()
+			copy(scratch, baseDiagnostics)
+			b.StartTimer()
+			report, err := assembleLintReport(lintReportInput{
+				Mode:               output.ModeLint,
+				Diagnostics:        scratch,
+				Summary:            summary,
+				MaxWarnings:        -1,
+				IncludeSource:      true,
+				ConsumeDiagnostics: true,
+			})
+			if err != nil || report.Counts().Warnings != len(baseDiagnostics) {
+				b.Fatalf("assembleLintReport failed: %v", err)
+			}
+		}
+	})
 }

@@ -5,12 +5,18 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"go/scanner"
+	"go/token"
 	"io"
 	"math"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"text/template"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -85,6 +91,24 @@ func TestNewReportOwnsDiagnosticSnapshot(t *testing.T) {
 		report.diagnostics[0].Source.lineStarts[0] != 0 {
 		t.Fatalf("report changed after caller mutation: diagnostic=%+v counts=%+v", report.diagnostics[0], report.Counts())
 	}
+
+	owned := []Diagnostic{{RuleName: "owned-rule", Source: source, Severity: SeverityWarning}}
+	ownedSummary := Summary{Files: 3, Rules: 5, Threads: 2}
+	ownedCounts := Counts{Warnings: 1}
+	ownedReport := NewReportFromOwnedDiagnostics(
+		ModeLint,
+		owned,
+		ownedCounts,
+		&ownedSummary,
+		Outcome{Kind: OutcomePassed},
+	)
+	ownedSummary.Files = 99
+	if &ownedReport.diagnostics[0] != &owned[0] {
+		t.Fatal("NewReportFromOwnedDiagnostics cloned an owned diagnostic slice")
+	}
+	if ownedReport.summary.Files != 3 || ownedReport.Counts() != ownedCounts {
+		t.Fatalf("owned report lost summary snapshot or counts: summary=%+v counts=%+v", ownedReport.summary, ownedReport.Counts())
+	}
 }
 
 func TestNewDiagnosticSourceValidatesStructuralLineStarts(t *testing.T) {
@@ -124,10 +148,22 @@ func TestNewDiagnosticSourceValidatesStructuralLineStarts(t *testing.T) {
 		{name: "producer metadata", text: "a\nb", lineStarts: []int{0, 3}},
 	} {
 		t.Run("valid "+test.name, func(t *testing.T) {
-			if _, err := NewDiagnosticSource(test.text, test.lineStarts); err != nil {
+			source, err := NewDiagnosticSource(test.text, test.lineStarts)
+			if err != nil {
 				t.Fatalf("valid line starts were rejected: %v", err)
 			}
+			wantLineStarts := make([]int32, len(test.lineStarts))
+			for i, start := range test.lineStarts {
+				wantLineStarts[i] = int32(start)
+			}
+			if !slices.Equal(source.lineStarts, wantLineStarts) {
+				t.Fatalf("compact lineStarts = %v, want %v", source.lineStarts, wantLineStarts)
+			}
 		})
+	}
+
+	if _, err := newDiagnosticSource("0123456789", []int32{0, 5}, 8); err == nil {
+		t.Fatal("oversized source text was accepted")
 	}
 }
 
@@ -711,6 +747,111 @@ func TestJSONLineProtocol(t *testing.T) {
 	if got := buf.String(); got != want {
 		t.Fatalf("JSON line output:\n got: %q\nwant: %q", got, want)
 	}
+
+	parityCases := []struct {
+		name       string
+		ruleName   string
+		filePath   string
+		message    string
+		severity   Severity
+		start, end Position
+	}{
+		{
+			name:     "html and quotes",
+			ruleName: `plugin/<rule>&"quote"`,
+			filePath: `dir/"file"&<1>.tsx`,
+			message:  `<div class="a">'single' & \backslash\</div>`,
+			severity: SeverityError,
+			start:    Position{Line: 0, Column: 0},
+			end:      Position{Line: 2, Column: 14},
+		},
+		{
+			name:     "control characters",
+			ruleName: "ctrl-rule",
+			filePath: "src/ctrl.ts",
+			message:  "\x00\x01\x07\b\f\n\r\t\x1f\x7f",
+			severity: SeverityWarning,
+			start:    Position{Line: 4, Column: 1},
+			end:      Position{Line: 4, Column: 9},
+		},
+		{
+			name:     "line separators and surrogate-pair emojis",
+			ruleName: "unicode-rule",
+			filePath: "src/日本語/🧪.ts",
+			message:  "line\u2028sep\u2029emoji 😀 🧪 𝌆 end",
+			severity: SeverityOff,
+			start:    Position{Line: 10, Column: 3},
+			end:      Position{Line: 12, Column: 8},
+		},
+	}
+
+	formatter := newJSONLineFormatter()
+	for _, tc := range parityCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := Diagnostic{
+				RuleName: tc.ruleName,
+				FilePath: tc.filePath,
+				Message:  tc.message,
+				Severity: tc.severity,
+				Start:    tc.start,
+				End:      tc.end,
+			}
+			var gotBuf bytes.Buffer
+			writer := bufio.NewWriter(&gotBuf)
+			if err := formatter.diagnostic(writer, &d, tc.filePath); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Flush(); err != nil {
+				t.Fatal(err)
+			}
+
+			expectedRow := jsonDiagnostic{
+				RuleName: tc.ruleName,
+				Message:  tc.message,
+				FilePath: tc.filePath,
+				Range: jsonRange{
+					Start: jsonLocation{Line: tc.start.Line + 1, Column: tc.start.Column + 1},
+					End:   jsonLocation{Line: tc.end.Line + 1, Column: tc.end.Column + 1},
+				},
+				Severity: tc.severity.String(),
+			}
+			marshaled, err := json.Marshal(&expectedRow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantBytes := append(marshaled, '\n')
+			if !bytes.Equal(gotBuf.Bytes(), wantBytes) {
+				t.Fatalf("parity mismatch:\n got: %q\nwant: %q", gotBuf.Bytes(), wantBytes)
+			}
+		})
+	}
+
+	if !raceDetectorEnabled() {
+		discardWriter := bufio.NewWriterSize(io.Discard, outputBufferSize)
+		if err := formatter.diagnostic(discardWriter, &escaped, "index.ts"); err != nil {
+			t.Fatal(err)
+		}
+		if allocs := testing.AllocsPerRun(100, func() {
+			if err := formatter.diagnostic(discardWriter, &escaped, "index.ts"); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("jsonLineFormatter.diagnostic allocated %.1f objects/call, want 0", allocs)
+		}
+	}
+}
+
+func raceDetectorEnabled() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" {
+			return setting.Value == "true"
+		}
+	}
+	return false
 }
 
 func TestQuietFiltersRenderingButNotCounts(t *testing.T) {
@@ -901,10 +1042,247 @@ func TestRenderValidatesAllProjectedLocationsBeforeWriting(t *testing.T) {
 }
 
 func TestRenderReturnsWriterError(t *testing.T) {
-	want := errors.New("write failed")
-	err := renderTest(failingWriter{err: want}, newTestReport(nil, Summary{}), Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab})
+	want := errors.New("destination full")
+	emptyReport := newTestReport(nil, Summary{})
+	err := renderTest(failingWriter{err: want}, emptyReport, Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab})
 	if !errors.Is(err, want) {
 		t.Fatalf("Render error = %v, want %v", err, want)
+	}
+
+	// When the caller supplies an already-sized *bufio.Writer (>= outputBufferSize),
+	// Render must reuse and flush that writer directly rather than leaving bytes
+	// buffered or hiding flush errors.
+	t.Run("reuses_and_flushes_caller_buffered_writer", func(t *testing.T) {
+		var delivered bytes.Buffer
+		callerWriter := bufio.NewWriterSize(&delivered, outputBufferSize)
+		if renderErr := renderTest(callerWriter, emptyReport, Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab}); renderErr != nil {
+			t.Fatal(renderErr)
+		}
+		if delivered.String() != "[]\n" || callerWriter.Buffered() != 0 {
+			t.Fatalf("delivered = %q (%d bytes buffered), want %q (0 buffered)",
+				delivered.String(), callerWriter.Buffered(), "[]\n")
+		}
+
+		failingCallerWriter := bufio.NewWriterSize(failingWriter{err: want}, outputBufferSize)
+		gotErr := renderTest(failingCallerWriter, emptyReport, Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab})
+		if !errors.Is(gotErr, want) || gotErr.Error() != want.Error() {
+			t.Fatalf("Render with failing caller *bufio.Writer = %v, want %q", gotErr, want.Error())
+		}
+	})
+
+	// An oversized row (> outputBufferSize) flushes inside diagnostic() and caches
+	// the sticky destination error on bufio.Writer. Render must report that
+	// failure once rather than joining it with the identical cached Flush error,
+	// and streaming JSON formatters must also report the failure directly from
+	// diagnostic().
+	largeDiag, currentDir := createOutputTestDiagnostic(t, SeverityError)
+	largeDiag.Message = strings.Repeat("x", outputBufferSize+4096)
+	largeReport := newTestReport([]Diagnostic{largeDiag}, Summary{})
+	for _, format := range []Format{FormatDefault, FormatJSONLine, FormatGitHub, FormatGitLab} {
+		t.Run("oversized_"+format.String(), func(t *testing.T) {
+			gotErr := renderTest(failingWriter{err: want}, largeReport, Outcome{Kind: OutcomeDiagnosticsFailed}, Options{
+				Format:           format,
+				CurrentDirectory: currentDir,
+				CaseSensitivity:  tspath.CaseSensitive,
+			})
+			if !errors.Is(gotErr, want) {
+				t.Fatalf("Render(%s) error = %v, want %v", format, gotErr, want)
+			}
+			if gotErr.Error() != want.Error() {
+				t.Fatalf("Render(%s) duplicated sticky write error: got %q, want %q", format, gotErr.Error(), want.Error())
+			}
+
+			if format == FormatJSONLine || format == FormatGitLab {
+				selected, fmtErr := newFormatter(Options{Format: format})
+				if fmtErr != nil {
+					t.Fatal(fmtErr)
+				}
+				directWriter := bufio.NewWriterSize(failingWriter{err: want}, outputBufferSize)
+				if beginErr := selected.begin(directWriter, largeReport, true); beginErr != nil {
+					t.Fatal(beginErr)
+				}
+				directErr := selected.diagnostic(directWriter, &largeDiag, "index.ts")
+				if !errors.Is(directErr, want) || directErr.Error() != want.Error() {
+					t.Fatalf("%s diagnostic() error = %v, want %q", format, directErr, want.Error())
+				}
+			}
+		})
+	}
+
+	// An io.Writer may return an error struct containing an interface whose
+	// dynamic value is a slice (e.g. template.ExecError wrapping scanner.ErrorList).
+	// Comparing two such values panics at runtime, so Render must never pass
+	// arbitrary destination errors as the target of errors.Is.
+	var list scanner.ErrorList
+	list.Add(token.Position{}, "sink closed")
+	nonComparableErr := template.ExecError{Name: "sink", Err: list}
+	smallDiag, _ := createOutputTestDiagnostic(t, SeverityError)
+	smallDiag.FilePath = largeDiag.FilePath
+	smallReport := newTestReport([]Diagnostic{smallDiag}, Summary{})
+	for _, reportCase := range []struct {
+		name             string
+		report           Report
+		prebufferAtLeast int
+	}{
+		{name: "oversized", report: largeReport},
+		{name: "buffered", report: smallReport},
+		{name: "caller_bufio", report: smallReport, prebufferAtLeast: outputBufferSize},
+	} {
+		for _, format := range []Format{FormatDefault, FormatJSONLine, FormatGitHub, FormatGitLab} {
+			t.Run("non_comparable_"+reportCase.name+"_"+format.String(), func(t *testing.T) {
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				_ = reader.CloseWithError(nonComparableErr)
+				var dst io.Writer = writer
+				if reportCase.prebufferAtLeast > 0 {
+					dst = bufio.NewWriterSize(writer, reportCase.prebufferAtLeast)
+				}
+				gotErr := renderTest(dst, reportCase.report, Outcome{Kind: OutcomeDiagnosticsFailed}, Options{
+					Format:           format,
+					CurrentDirectory: currentDir,
+					CaseSensitivity:  tspath.CaseSensitive,
+				})
+				var execErr template.ExecError
+				if !errors.As(gotErr, &execErr) {
+					t.Fatalf("Render(%s) error = %T (%v), want template.ExecError", format, gotErr, gotErr)
+				}
+				if gotErr.Error() != nonComparableErr.Error() {
+					t.Fatalf("Render(%s) error = %q, want %q", format, gotErr.Error(), nonComparableErr.Error())
+				}
+			})
+		}
+	}
+
+	// Genuinely distinct formatter/encoding and flush errors must both be
+	// preserved without comparing destination error values.
+	primaryErr := errors.New("encode failed")
+	buffered := bufio.NewWriter(failingWriter{err: nonComparableErr})
+	if _, writeErr := buffered.WriteString("pending"); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	joined := flushAfterFormatterError(primaryErr, buffered)
+	var joinedExecErr template.ExecError
+	if !errors.Is(joined, primaryErr) || !errors.As(joined, &joinedExecErr) {
+		t.Fatalf("flushAfterFormatterError(%v, flush=%v) = %v, want both errors preserved", primaryErr, nonComparableErr, joined)
+	}
+}
+
+func emitLargeThenSmallRowForRetentionTest(t *testing.T, selected formatter, writer *bufio.Writer) {
+	t.Helper()
+	if err := selected.begin(writer, Report{}, true); err != nil {
+		t.Fatal(err)
+	}
+	large := Diagnostic{
+		RuleName: "large-rule",
+		FilePath: "/repo/a.ts",
+		Message:  strings.Clone(strings.Repeat("m", 1<<20)),
+		Severity: SeverityError,
+		Start:    Position{Line: 0, Column: 0},
+		End:      Position{Line: 0, Column: 5},
+	}
+	if err := selected.diagnostic(writer, &large, "a.ts"); err != nil {
+		t.Fatal(err)
+	}
+	large = Diagnostic{}
+
+	small := Diagnostic{
+		RuleName: "small-rule",
+		FilePath: "/repo/b.ts",
+		Message:  strings.Repeat("s", 140),
+		Severity: SeverityWarning,
+		Start:    Position{Line: 1, Column: 2},
+		End:      Position{Line: 1, Column: 6},
+	}
+	if err := selected.diagnostic(writer, &small, "b.ts"); err != nil {
+		t.Fatal(err)
+	}
+	if err := selected.finish(writer, Report{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMachineJSONFormattersDoNotRetainLargeRowBuffers(t *testing.T) {
+	const (
+		formatterCount   = 16
+		maxRetainedBytes = 1 << 20 // 16 retained 1 MiB scratch buffers would hold >= 16 MiB
+	)
+	for _, format := range []Format{FormatJSONLine, FormatGitLab} {
+		t.Run("retention_"+format.String(), func(t *testing.T) {
+			// Allocate one production-sized destination buffer before taking the
+			// heap baseline so only extra memory retained by the live formatters
+			// themselves is measured after emitting a 1 MiB row followed by a 140 B row.
+			sharedWriter := bufio.NewWriterSize(io.Discard, outputBufferSize)
+			formatters := make([]formatter, formatterCount)
+			for i := range formatters {
+				selected, err := newFormatter(Options{Format: format})
+				if err != nil {
+					t.Fatal(err)
+				}
+				formatters[i] = selected
+			}
+
+			runtime.GC()
+			runtime.GC()
+			var before runtime.MemStats
+			runtime.ReadMemStats(&before)
+
+			for _, selected := range formatters {
+				emitLargeThenSmallRowForRetentionTest(t, selected, sharedWriter)
+			}
+
+			runtime.GC()
+			runtime.GC()
+			var after runtime.MemStats
+			runtime.ReadMemStats(&after)
+			runtime.KeepAlive(formatters)
+			runtime.KeepAlive(sharedWriter)
+
+			if retained := int64(after.HeapAlloc) - int64(before.HeapAlloc); retained > maxRetainedBytes {
+				t.Fatalf("%s retained %d bytes on live heap across %d formatters after 1 MiB row, want <= %d",
+					format, retained, formatterCount, maxRetainedBytes)
+			}
+		})
+	}
+
+	largeMessage := strings.Repeat("m", 1<<20)
+	smallMessage := strings.Repeat("s", 140)
+	diagnostics := []Diagnostic{
+		{
+			RuleName: "large-rule",
+			FilePath: "/repo/a.ts",
+			Message:  largeMessage,
+			Severity: SeverityError,
+			Start:    Position{Line: 0, Column: 0},
+			End:      Position{Line: 0, Column: 5},
+		},
+		{
+			RuleName: "small-rule",
+			FilePath: "/repo/b.ts",
+			Message:  smallMessage,
+			Severity: SeverityWarning,
+			Start:    Position{Line: 1, Column: 2},
+			End:      Position{Line: 1, Column: 6},
+		},
+	}
+
+	report := NewReport(ModeLint, diagnostics, Counts{Errors: 1, LintErrors: 1, Warnings: 1}, nil, Outcome{Kind: OutcomeDiagnosticsFailed})
+	for _, format := range []Format{FormatJSONLine, FormatGitLab} {
+		t.Run("serialize_"+format.String(), func(t *testing.T) {
+			var out bytes.Buffer
+			if err := Render(&out, report, Options{
+				Format:           format,
+				CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+				CaseSensitivity:  tspath.CaseSensitive,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), largeMessage) || !strings.Contains(out.String(), smallMessage) {
+				t.Fatalf("rendered %s output missing large or small diagnostic", format)
+			}
+		})
 	}
 }
 
@@ -941,4 +1319,129 @@ func createOutputTestDiagnostic(t *testing.T, severity Severity) (Diagnostic, ts
 		Message:  "test message",
 		Severity: severity,
 	}, tspath.RootedDirectoryPathFromAbsolute(dir)
+}
+
+func BenchmarkJSONLineFormatter(b *testing.B) {
+	diagnostic := Diagnostic{
+		RuleName: "@typescript-eslint/no-unused-vars",
+		FilePath: "/repo/packages/app/src/components/App.tsx",
+		Range:    TextRange{Start: 42, End: 55},
+		Start:    Position{Line: 3, Column: 8},
+		End:      Position{Line: 3, Column: 21},
+		Message:  "Unexpected '<div class=\"app\">' & unused value in component\u2028render.",
+		Severity: SeverityWarning,
+	}
+	b.Run("row", func(b *testing.B) {
+		formatter, err := newFormatter(Options{Format: FormatJSONLine})
+		if err != nil {
+			b.Fatal(err)
+		}
+		writer := bufio.NewWriterSize(io.Discard, outputBufferSize)
+		if err := formatter.diagnostic(writer, &diagnostic, "packages/app/src/components/App.tsx"); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := formatter.diagnostic(writer, &diagnostic, "packages/app/src/components/App.tsx"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("render_2000", func(b *testing.B) {
+		diagnostics := make([]Diagnostic, 2000)
+		for i := range diagnostics {
+			diagnostics[i] = diagnostic
+		}
+		report := NewReport(ModeLint, diagnostics, Counts{Warnings: len(diagnostics)}, nil, Outcome{Kind: OutcomePassed})
+		options := Options{
+			Format:           FormatJSONLine,
+			CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+			CaseSensitivity:  tspath.CaseSensitive,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := Render(io.Discard, report, options); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkGitLabFormatter(b *testing.B) {
+	diagnostic := Diagnostic{
+		RuleName: "@typescript-eslint/no-unused-vars",
+		FilePath: "/repo/packages/app/src/components/App.tsx",
+		Range:    TextRange{Start: 42, End: 55},
+		Start:    Position{Line: 3, Column: 8},
+		End:      Position{Line: 3, Column: 21},
+		Message:  "Unexpected '<div class=\"app\">' & unused value in component\u2028render.",
+		Severity: SeverityWarning,
+	}
+	const distinctPathCount = 4096
+	paths := make([]string, distinctPathCount)
+	for i := range paths {
+		paths[i] = "packages/app/src/components/file-" + strconv.Itoa(i) + ".tsx"
+	}
+	b.Run("row", func(b *testing.B) {
+		formatter := newGitLabFormatter()
+		writer := bufio.NewWriterSize(io.Discard, outputBufferSize)
+		if err := formatter.begin(writer, Report{}, true); err != nil {
+			b.Fatal(err)
+		}
+		for _, relPath := range paths {
+			if err := formatter.diagnostic(writer, &diagnostic, relPath); err != nil {
+				b.Fatal(err)
+			}
+		}
+		clear(formatter.fingerprints.emitted)
+		index := 0
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if index == distinctPathCount {
+				clear(formatter.fingerprints.emitted)
+				index = 0
+			}
+			if err := formatter.diagnostic(writer, &diagnostic, paths[index]); err != nil {
+				b.Fatal(err)
+			}
+			index++
+		}
+	})
+	b.Run("render_2000", func(b *testing.B) {
+		diagnostics := make([]Diagnostic, 2000)
+		for i := range diagnostics {
+			d := diagnostic
+			d.FilePath = "/repo/" + paths[i]
+			diagnostics[i] = d
+		}
+		report := NewReport(ModeLint, diagnostics, Counts{Warnings: len(diagnostics)}, nil, Outcome{Kind: OutcomePassed})
+		options := Options{
+			Format:           FormatGitLab,
+			CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+			CaseSensitivity:  tspath.CaseSensitive,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := Render(io.Discard, report, options); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkRenderPreallocatedWriter(b *testing.B) {
+	writer := bufio.NewWriterSize(io.Discard, outputBufferSize)
+	report := newTestReport(nil, Summary{})
+	options := Options{Format: FormatGitLab}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := Render(writer, report, options); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

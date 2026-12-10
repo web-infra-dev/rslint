@@ -597,107 +597,124 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		observationPolicy.ProgramExecution = linter.ProgramComplete
 		pipelineRequest = linter.NewLintRequest(provider, observationPolicy, dispatch)
 	}
-	pipelineResult, err := linter.RunPipeline(ctx, pipelineRequest)
-	var loadError *linter.GenerationLoadError
-	if _, fixing := pipelineResult.AppliedFixes(); !fixing && errors.As(err, &loadError) {
-		return abortRun(loadError.Error(), fmt.Sprintf("error: %v", loadError))
-	}
-
-	for _, pluginRecord := range pipelineResult.PluginOutcomes() {
-		reportEslintPluginDispatchOutcome(linter.EslintPluginDispatchOutcome{
-			Notices:       pluginRecord.Notices,
-			DispatchError: pluginRecord.DispatchError,
-		})
-	}
-	if err != nil {
-		operation := "running linter"
-		reason := err.Error()
-		if _, autofixStarted := pipelineResult.AppliedFixes(); autofixStarted {
-			operation = "applying fixes"
-			reason = operation + ": " + reason
-		}
-		return abortRun(reason, fmt.Sprintf("error %s: %v", operation, err))
-	}
-	allDiags, complete := pipelineResult.Observation.CompleteDiagnostics()
-	if !complete {
-		const reason = "CLI lint returned an incomplete observation"
-		return abortRun(reason, "error running linter: "+reason)
-	}
-	lintResult := pipelineResult.Observation.Native.Lint
-	initialObservation := pipelineResult.Observation
-	fixedCount := 0
-	if applied, ok := pipelineResult.AppliedFixes(); ok {
-		initialObservation = applied.Initial
-		for _, round := range applied.Rounds {
-			fixedCount += round.AppliedDiagnostics
-		}
-	}
-	lintedfileCount := initialObservation.Native.Lint.LintedFileCount
-	lintResult.ExecutedRules = pipelineResult.ExecutedRules()
-
-	// Emit per-file warnings for CLI-specified files that won't be linted.
-	// Distinguishes "not found on disk" vs "ignored by pattern", aligned
-	// with ESLint v10's warning behavior. Skipped in --type-check-only mode:
-	// these are lint-phase concepts and would mislead users about Phase 2
-	// (which runs program-wide regardless of CLI scope and rslint ignores).
-	if !typeCheckOnly {
-		warnings := collectAllowFileWarnings(targetPlan.ExplicitFileOutcomes)
-		for _, w := range warnings {
-			fmt.Fprintln(os.Stderr, formatAllowFileWarning(w, cwdDir, tspath.CaseSensitive))
-		}
-	}
-	scopeRestricted := len(allowFiles) > 0 || len(allowDirs) > 0
-	var suppression suppressionOutcome
-	if baseline != nil {
-		suppression = applyLintSuppressions(ctx, baseline, pipelineResult.Observation, allDiags, args)
-		allDiags = suppression.diagnostics
-	}
-	if !suppression.failed() && format != output.FormatDefault && shouldShortCircuitMachineOutput(typeCheckOnly, typeCheck, scopeRestricted, lintedfileCount) {
-		return 0
-	}
-
-	if preferredCallerPaths == nil {
-		preferredCallerPaths = targetPlan.PreferredCallerPaths()
-	}
-	allDiags = deduplicateTypeScriptDiagnostics(allDiags, fs, preferredCallerPaths)
-
-	// Paths have already been remapped into the caller-visible target space.
-	// Sort the completed set before rendering; same-start diagnostics retain
-	// emission order.
-	linter.StableSortDiagnosticsByFileAndStart(allDiags)
-
-	// Phase 3: Project the completed core result into one immutable CLI report.
-	// Machine formats deliberately omit Summary and its upstream identity work.
-	var summary *output.Summary
-	if format == output.FormatDefault {
-		threadsCount := 1
-		if !singleThreaded {
-			threadsCount = runtime.GOMAXPROCS(0)
-		}
-		summary = &output.Summary{
-			Files:       lintReportFileCount(mode, targetPlan.Files, initialObservation.ProgramRootIdentities),
-			Rules:       len(lintResult.ExecutedRules),
-			Threads:     threadsCount,
-			FixedIssues: fixedCount,
-			StartedAt:   timeBefore,
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return abortRun(err.Error(), fmt.Sprintf("error: %v", err))
-	}
-	report, err := assembleLintReport(lintReportInput{
-		Mode:          mode,
-		Diagnostics:   allDiags,
-		Summary:       summary,
-		MaxWarnings:   maxWarnings,
-		Failed:        suppression.failed(),
-		IncludeSource: format == output.FormatDefault,
-	})
-	if err != nil {
-		return abortRun(
-			"assembling lint report: "+err.Error(),
-			fmt.Sprintf("error assembling lint report: %v", err),
+	var (
+		suppression suppressionOutcome
+		report      output.Report
+	)
+	{
+		var (
+			allDiags []rule.RuleDiagnostic
+			summary  *output.Summary
 		)
+		{
+			pipelineResult, err := linter.RunPipeline(ctx, pipelineRequest)
+			var loadError *linter.GenerationLoadError
+			if _, fixing := pipelineResult.AppliedFixes(); !fixing && errors.As(err, &loadError) {
+				return abortRun(loadError.Error(), fmt.Sprintf("error: %v", loadError))
+			}
+
+			for _, pluginRecord := range pipelineResult.PluginOutcomes() {
+				reportEslintPluginDispatchOutcome(linter.EslintPluginDispatchOutcome{
+					Notices:       pluginRecord.Notices,
+					DispatchError: pluginRecord.DispatchError,
+				})
+			}
+			if err != nil {
+				operation := "running linter"
+				reason := err.Error()
+				if _, autofixStarted := pipelineResult.AppliedFixes(); autofixStarted {
+					operation = "applying fixes"
+					reason = operation + ": " + reason
+				}
+				return abortRun(reason, fmt.Sprintf("error %s: %v", operation, err))
+			}
+			var complete bool
+			allDiags, complete = pipelineResult.Observation.CompleteDiagnostics()
+			if !complete {
+				const reason = "CLI lint returned an incomplete observation"
+				return abortRun(reason, "error running linter: "+reason)
+			}
+			lintResult := pipelineResult.Observation.Native.Lint
+			initialObservation := pipelineResult.Observation
+			fixedCount := 0
+			if applied, ok := pipelineResult.AppliedFixes(); ok {
+				initialObservation = applied.Initial
+				for _, round := range applied.Rounds {
+					fixedCount += round.AppliedDiagnostics
+				}
+			}
+			lintedfileCount := initialObservation.Native.Lint.LintedFileCount
+			lintResult.ExecutedRules = pipelineResult.ExecutedRules()
+
+			// Emit per-file warnings for CLI-specified files that won't be linted.
+			// Distinguishes "not found on disk" vs "ignored by pattern", aligned
+			// with ESLint v10's warning behavior. Skipped in --type-check-only mode:
+			// these are lint-phase concepts and would mislead users about Phase 2
+			// (which runs program-wide regardless of CLI scope and rslint ignores).
+			if !typeCheckOnly {
+				warnings := collectAllowFileWarnings(targetPlan.ExplicitFileOutcomes)
+				for _, w := range warnings {
+					fmt.Fprintln(os.Stderr, formatAllowFileWarning(w, cwdDir, tspath.CaseSensitive))
+				}
+			}
+			scopeRestricted := len(allowFiles) > 0 || len(allowDirs) > 0
+			if baseline != nil {
+				suppression = applyLintSuppressions(ctx, baseline, pipelineResult.Observation, allDiags, args)
+				allDiags = suppression.diagnostics
+				suppression.diagnostics = nil
+			}
+			if !suppression.failed() && format != output.FormatDefault && shouldShortCircuitMachineOutput(typeCheckOnly, typeCheck, scopeRestricted, lintedfileCount) {
+				return 0
+			}
+
+			// Phase 3: Project completed run-level facts before dropping
+			// pipeline observations so their diagnostic slices and source snapshots
+			// do not remain live alongside report assembly. Machine formats
+			// deliberately omit Summary and its upstream identity work.
+			if format == output.FormatDefault {
+				threadsCount := 1
+				if !singleThreaded {
+					threadsCount = runtime.GOMAXPROCS(0)
+				}
+				summary = &output.Summary{
+					Files:       lintReportFileCount(mode, targetPlan.Files, initialObservation.ProgramRootIdentities),
+					Rules:       len(lintResult.ExecutedRules),
+					Threads:     threadsCount,
+					FixedIssues: fixedCount,
+					StartedAt:   timeBefore,
+				}
+			}
+		}
+
+		if preferredCallerPaths == nil {
+			preferredCallerPaths = targetPlan.PreferredCallerPaths()
+		}
+		allDiags = deduplicateTypeScriptDiagnostics(allDiags, fs, preferredCallerPaths)
+
+		// Paths have already been remapped into the caller-visible target space.
+		// Sort the completed set before rendering; same-start diagnostics retain
+		// emission order.
+		linter.StableSortDiagnosticsByFileAndStart(allDiags)
+
+		if err := ctx.Err(); err != nil {
+			return abortRun(err.Error(), fmt.Sprintf("error: %v", err))
+		}
+		var err error
+		report, err = assembleLintReport(lintReportInput{
+			Mode:               mode,
+			Diagnostics:        allDiags,
+			Summary:            summary,
+			MaxWarnings:        maxWarnings,
+			Failed:             suppression.failed(),
+			IncludeSource:      format == output.FormatDefault,
+			ConsumeDiagnostics: true,
+		})
+		if err != nil {
+			return abortRun(
+				"assembling lint report: "+err.Error(),
+				fmt.Sprintf("error assembling lint report: %v", err),
+			)
+		}
 	}
 	outcome := report.Outcome()
 	outputOptions.CurrentDirectory = cwdDir

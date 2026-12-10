@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -408,6 +409,89 @@ func TestDrainStdoutToIPC_DiscardsOnClosedPeer(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("drain hung after the channel closed")
+	}
+}
+
+type fixedChunkReader struct {
+	data  []byte
+	sizes []int
+	step  int
+}
+
+func (r *fixedChunkReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	want := r.sizes[r.step%len(r.sizes)]
+	r.step++
+	if want > len(p) {
+		want = len(p)
+	}
+	if want > len(r.data) {
+		want = len(r.data)
+	}
+	n := copy(p, r.data[:want])
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestDrainStdoutToIPC_TypedPayloadAndChunkedUTF8(t *testing.T) {
+	var wireBuf bytes.Buffer
+	ch := ipc.NewChannel(bytes.NewReader(nil), &wireBuf)
+	t.Cleanup(func() {
+		_ = ch.Close()
+	})
+
+	segment := "line: αβγ — 日本語テキスト — 🧪😀𝌆 end\n"
+	wantText := strings.Repeat(segment, (stdoutDrainMinFlushBytes*2)/len(segment)+16)
+	// Odd prime chunk sizes split multi-byte UTF-8 characters across read
+	// boundaries while staying below stdoutDrainMinFlushBytes so batching
+	// coalesces multiple reads per IPC notification frame.
+	reader := &fixedChunkReader{
+		data:  []byte(wantText),
+		sizes: []int{1, 2, 3, 5, 7, 251, 4093},
+	}
+
+	done := make(chan struct{})
+	drainStdoutToIPC(reader, ch, done)
+	<-done
+
+	frameReader := bufio.NewReader(&wireBuf)
+	var reconstructed strings.Builder
+	frameCount := 0
+	for {
+		msg, err := ipc.ReadFrame(frameReader)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("ReadFrame: %v", err)
+		}
+		if msg.ID != 0 || msg.Kind != kindOutput {
+			t.Fatalf("frame = (id=%d, kind=%q), want (0, %q)", msg.ID, msg.Kind, kindOutput)
+		}
+		if !bytes.HasPrefix(msg.Data, []byte(`{"stream":"stdout","text":`)) {
+			t.Fatalf("frame[%d] raw JSON = %q, want canonical {\"stream\":\"stdout\",\"text\":...}", frameCount, msg.Data)
+		}
+		var payload stdoutNotificationPayload
+		if err := msg.Decode(&payload); err != nil {
+			t.Fatalf("decode output notification: %v", err)
+		}
+		if payload.Stream != "stdout" {
+			t.Fatalf("payload.Stream = %q, want stdout", payload.Stream)
+		}
+		if strings.ContainsRune(payload.Text, utf8.RuneError) {
+			t.Fatalf("frame[%d] corrupted UTF-8 boundary with replacement rune", frameCount)
+		}
+		reconstructed.WriteString(payload.Text)
+		frameCount++
+	}
+
+	if frameCount < 2 || frameCount > 4 {
+		t.Fatalf("frameCount = %d for %d bytes, want coalesced frames in [2, 4]", frameCount, len(wantText))
+	}
+	if got := reconstructed.String(); got != wantText {
+		t.Fatalf("reconstructed len=%d != want len=%d", len(got), len(wantText))
 	}
 }
 
@@ -1307,4 +1391,52 @@ func TestCLIPrewarmPluginsOverlapsProgramConstructionAndGatesThreshold(t *testin
 			}
 		})
 	}
+}
+
+type maxChunkReader struct {
+	r        io.Reader
+	maxBytes int
+}
+
+func (m *maxChunkReader) Read(p []byte) (int, error) {
+	if len(p) > m.maxBytes {
+		p = p[:m.maxBytes]
+	}
+	return m.r.Read(p)
+}
+
+func BenchmarkDrainStdoutToIPC(b *testing.B) {
+	line := []byte(`{"ruleName":"@typescript-eslint/no-unused-vars","message":"'unusedValue' is assigned a value but never used.","filePath":"packages/app/src/components/View.tsx","range":{"start":{"line":12,"column":7},"end":{"line":12,"column":18}},"severity":"warn"}` + "\n")
+	payload := bytes.Repeat(line, 4096) // ~1 MiB of realistic jsonline stdout
+	channel := ipc.NewChannel(bytes.NewReader(nil), io.Discard)
+	b.Cleanup(func() {
+		_ = channel.Close()
+	})
+
+	b.Run("32KiB_reads", func(b *testing.B) {
+		var reader bytes.Reader
+		b.SetBytes(int64(len(payload)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			reader.Reset(payload)
+			done := make(chan struct{})
+			drainStdoutToIPC(&reader, channel, done)
+			<-done
+		}
+	})
+
+	b.Run("4KiB_short_reads", func(b *testing.B) {
+		var reader bytes.Reader
+		shortReader := maxChunkReader{r: &reader, maxBytes: 4096}
+		b.SetBytes(int64(len(payload)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			reader.Reset(payload)
+			done := make(chan struct{})
+			drainStdoutToIPC(&shortReader, channel, done)
+			<-done
+		}
+	})
 }
