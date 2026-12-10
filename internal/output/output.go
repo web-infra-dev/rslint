@@ -24,18 +24,6 @@ type formatter interface {
 	finish(w *bufio.Writer, report Report) error
 }
 
-// bufferedSinkWriter adapts a *bufio.Writer for streaming encoders while
-// keeping destination write-error ownership in Render's *bufio.Writer,
-// matching the other formatters.
-type bufferedSinkWriter struct {
-	dst *bufio.Writer
-}
-
-func (w *bufferedSinkWriter) Write(p []byte) (int, error) {
-	_, _ = w.dst.Write(p)
-	return len(p), nil
-}
-
 func Render(dst io.Writer, report Report, options Options) error {
 	if options.Format == FormatDefault && !report.hasSummary {
 		return errors.New("default output requires a report summary")

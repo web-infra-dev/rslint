@@ -25,7 +25,7 @@ type jsonDiagnostic struct {
 
 type jsonLineFormatter struct {
 	row jsonDiagnostic
-	out bufferedSinkWriter
+	dst *bufio.Writer
 	enc *json.Encoder
 }
 
@@ -34,9 +34,9 @@ func newJSONLineFormatter() *jsonLineFormatter {
 }
 
 func (f *jsonLineFormatter) bindWriter(w *bufio.Writer) {
-	if f.enc == nil || f.out.dst != w {
-		f.out.dst = w
-		f.enc = json.NewEncoder(&f.out)
+	if f.enc == nil || f.dst != w {
+		f.dst = w
+		f.enc = json.NewEncoder(w)
 	}
 }
 

@@ -44,7 +44,11 @@ type trimTrailingNewlineWriter struct {
 }
 
 func (w *trimTrailingNewlineWriter) Write(p []byte) (int, error) {
-	_, _ = w.dst.Write(bytes.TrimSuffix(p, []byte{'\n'}))
+	trimmed := bytes.TrimSuffix(p, []byte{'\n'})
+	n, err := w.dst.Write(trimmed)
+	if err != nil {
+		return n, err
+	}
 	return len(p), nil
 }
 
@@ -69,8 +73,7 @@ func (f *gitlabFormatter) bindWriter(w *bufio.Writer) {
 
 func (f *gitlabFormatter) begin(w *bufio.Writer, _ Report, _ bool) error {
 	f.bindWriter(w)
-	_ = w.WriteByte('[')
-	return nil
+	return w.WriteByte('[')
 }
 
 func (f *gitlabFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, relativePath string) error {
@@ -101,7 +104,9 @@ func (f *gitlabFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, re
 	}
 
 	if f.wrote > 0 {
-		_ = w.WriteByte(',')
+		if err := w.WriteByte(','); err != nil {
+			return err
+		}
 	}
 	if err := f.enc.Encode(&f.issue); err != nil {
 		return err
@@ -111,8 +116,8 @@ func (f *gitlabFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, re
 }
 
 func (f *gitlabFormatter) finish(w *bufio.Writer, _ Report) error {
-	w.WriteString("]\n")
-	return nil
+	_, err := w.WriteString("]\n")
+	return err
 }
 
 type gitlabFingerprintState struct {

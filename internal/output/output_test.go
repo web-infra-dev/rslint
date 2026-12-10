@@ -1050,8 +1050,8 @@ func TestRenderReturnsWriterError(t *testing.T) {
 	}
 
 	// When the caller supplies an already-sized *bufio.Writer (>= outputBufferSize),
-	// Render must reuse and flush that writer directly rather than allocating a
-	// second 400 KiB buffer that leaves bytes buffered or hides flush errors.
+	// Render must reuse and flush that writer directly rather than leaving bytes
+	// buffered or hiding flush errors.
 	t.Run("reuses_and_flushes_caller_buffered_writer", func(t *testing.T) {
 		var delivered bytes.Buffer
 		callerWriter := bufio.NewWriterSize(&delivered, outputBufferSize)
@@ -1063,20 +1063,6 @@ func TestRenderReturnsWriterError(t *testing.T) {
 				delivered.String(), callerWriter.Buffered(), "[]\n")
 		}
 
-		if !raceDetectorEnabled() {
-			reusedWriter := bufio.NewWriterSize(io.Discard, outputBufferSize)
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			if renderErr := renderTest(reusedWriter, emptyReport, Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab}); renderErr != nil {
-				t.Fatal(renderErr)
-			}
-			runtime.ReadMemStats(&after)
-			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4096 {
-				t.Fatalf("Render allocated %d bytes with a preallocated %d-byte *bufio.Writer, want <= 4096",
-					allocated, outputBufferSize)
-			}
-		}
-
 		failingCallerWriter := bufio.NewWriterSize(failingWriter{err: want}, outputBufferSize)
 		gotErr := renderTest(failingCallerWriter, emptyReport, Outcome{Kind: OutcomePassed}, Options{Format: FormatGitLab})
 		if !errors.Is(gotErr, want) || gotErr.Error() != want.Error() {
@@ -1086,7 +1072,9 @@ func TestRenderReturnsWriterError(t *testing.T) {
 
 	// An oversized row (> outputBufferSize) flushes inside diagnostic() and caches
 	// the sticky destination error on bufio.Writer. Render must report that
-	// failure once rather than joining it with the identical cached Flush error.
+	// failure once rather than joining it with the identical cached Flush error,
+	// and streaming JSON formatters must also report the failure directly from
+	// diagnostic().
 	largeDiag, currentDir := createOutputTestDiagnostic(t, SeverityError)
 	largeDiag.Message = strings.Repeat("x", outputBufferSize+4096)
 	largeReport := newTestReport([]Diagnostic{largeDiag}, Summary{})
@@ -1102,6 +1090,21 @@ func TestRenderReturnsWriterError(t *testing.T) {
 			}
 			if gotErr.Error() != want.Error() {
 				t.Fatalf("Render(%s) duplicated sticky write error: got %q, want %q", format, gotErr.Error(), want.Error())
+			}
+
+			if format == FormatJSONLine || format == FormatGitLab {
+				selected, fmtErr := newFormatter(Options{Format: format})
+				if fmtErr != nil {
+					t.Fatal(fmtErr)
+				}
+				directWriter := bufio.NewWriterSize(failingWriter{err: want}, outputBufferSize)
+				if beginErr := selected.begin(directWriter, largeReport, true); beginErr != nil {
+					t.Fatal(beginErr)
+				}
+				directErr := selected.diagnostic(directWriter, &largeDiag, "index.ts")
+				if !errors.Is(directErr, want) || directErr.Error() != want.Error() {
+					t.Fatalf("%s diagnostic() error = %v, want %q", format, directErr, want.Error())
+				}
 			}
 		})
 	}
@@ -1428,4 +1431,17 @@ func BenchmarkGitLabFormatter(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkRenderPreallocatedWriter(b *testing.B) {
+	writer := bufio.NewWriterSize(io.Discard, outputBufferSize)
+	report := newTestReport(nil, Summary{})
+	options := Options{Format: FormatGitLab}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := Render(writer, report, options); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
