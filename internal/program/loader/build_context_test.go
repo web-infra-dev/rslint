@@ -830,3 +830,172 @@ func TestSessionWithOverlay_ReusesASTsSnapshotsAndProjectPlanAcrossAutofixRounds
 	session.ReleaseBuildCache()
 	session.InvalidateSourceSnapshots()
 }
+
+type valueBackedTestFS struct {
+	vfs.FS
+}
+
+func TestSessionValueBackedFilesystemDoesNotSpin(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	aPath := tspath.ResolvePath(root, "a.ts")
+	writeProgramBuildFixture(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"a.ts":          "export const a = 1;\n",
+	})
+
+	valFS := valueBackedTestFS{FS: bundled.WrapFS(osvfs.FS())}
+	session := NewSession(valFS)
+	text, ok := session.ReadSnapshotFile(aPath)
+	if !ok || text != "export const a = 1;\n" {
+		t.Fatalf("ReadSnapshotFile on value-backed FS = (%q, %v)", text, ok)
+	}
+	aTarget := testLintTarget(valFS, root, aPath)
+	declaration := &rslintconfig.ProjectDeclaration{
+		Patterns:      rslintconfig.ProjectPaths{"./tsconfig.json"},
+		BaseDirectory: root,
+	}
+	projects, err := session.BuildProjects(ProjectBuildRequest{
+		Targets: target.Plan{Files: []target.File{aTarget}},
+		Policies: map[target.File]rslintconfig.ProjectPolicy{
+			aTarget: {ExplicitProject: declaration},
+		},
+		Scope:          ActiveOwners,
+		SingleThreaded: true,
+	})
+	if err != nil || projects.Len() != 1 {
+		t.Fatalf("BuildProjects on value-backed FS = (%d, %v)", projects.Len(), err)
+	}
+}
+
+func TestOverlaySessionInvalidateSourceSnapshotsRotatesOverlayAndBaseGenerations(t *testing.T) {
+	t.Run("mutable overlay map entry", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		filePath := tspath.ResolvePath(root, "virtual.ts")
+		baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+		virtualFiles := map[string]string{filePath: "one"}
+		overlay := utils.NewTypedOverlayVFS(baseFS, virtualFiles)
+
+		session := NewOverlaySession(overlay, overlay)
+		if got, ok := session.ReadSnapshotFile(filePath); !ok || got != "one" {
+			t.Fatalf("initial ReadSnapshotFile = (%q, %v), want one", got, ok)
+		}
+		virtualFiles[filePath] = "two"
+		session.InvalidateSourceSnapshots()
+		if got, ok := session.ReadSnapshotFile(filePath); !ok || got != "two" {
+			t.Fatalf("post-invalidation ReadSnapshotFile = (%q, %v), want two", got, ok)
+		}
+
+		// Parent invalidation must also rotate child WithOverlay snapshot views.
+		parent := NewSession(baseFS)
+		child := parent.WithOverlay(overlay, overlay)
+		if got, ok := child.ReadSnapshotFile(filePath); !ok || got != "two" {
+			t.Fatalf("child initial ReadSnapshotFile = (%q, %v), want two", got, ok)
+		}
+		virtualFiles[filePath] = "three"
+		parent.InvalidateSourceSnapshots()
+		if got, ok := child.ReadSnapshotFile(filePath); !ok || got != "three" {
+			t.Fatalf("child ReadSnapshotFile after parent invalidation = (%q, %v), want three", got, ok)
+		}
+	})
+
+	t.Run("empty overlay over value-backed filesystem", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		diskPath := tspath.ResolvePath(root, "disk.ts")
+		if err := os.WriteFile(diskPath, []byte("one"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		valBase := valueBackedTestFS{FS: bundled.WrapFS(osvfs.FS())}
+		overlay := utils.NewTypedOverlayVFS(valBase, nil)
+		session := NewOverlaySession(overlay, overlay)
+
+		if got, ok := session.ReadSnapshotFile(diskPath); !ok || got != "one" {
+			t.Fatalf("initial ReadSnapshotFile = (%q, %v), want one", got, ok)
+		}
+		if err := os.WriteFile(diskPath, []byte("two"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		session.InvalidateSourceSnapshots()
+		if got, ok := session.ReadSnapshotFile(diskPath); !ok || got != "two" {
+			t.Fatalf("post-invalidation ReadSnapshotFile = (%q, %v), want two", got, ok)
+		}
+	})
+}
+
+func TestSessionWithOverlay_InvalidatesJsoncProjectAndExtendedConfigs(t *testing.T) {
+	for _, disableMetadataCache := range []bool{false, true} {
+		name := "metadata_cache_enabled"
+		if disableMetadataCache {
+			name = "metadata_cache_disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			if disableMetadataCache {
+				t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+			}
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{
+				"base.jsonc":   "// extended jsonc\n{\n  \"compilerOptions\": { \"noImplicitAny\": false }\n}\n",
+				"checks.jsonc": "// custom project config\n{\n  \"extends\": \"./base.jsonc\",\n  \"compilerOptions\": { \"noLib\": true, \"strict\": false },\n  \"files\": [\"a.ts\"]\n}\n",
+				"a.ts":         "export function f(x) { return x; }\n",
+			})
+
+			aPath := tspath.ResolvePath(root, "a.ts")
+			checksPath := tspath.ResolvePath(root, "checks.jsonc")
+			basePath := tspath.ResolvePath(root, "base.jsonc")
+			baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+
+			aTarget := testLintTarget(baseFS, root, aPath)
+			declaration := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"./checks.jsonc"},
+				BaseDirectory: root,
+			}
+			req := ProjectBuildRequest{
+				Targets: target.Plan{Files: []target.File{aTarget}},
+				Policies: map[target.File]rslintconfig.ProjectPolicy{
+					aTarget: {ExplicitProject: declaration},
+				},
+				Scope:          ActiveOwners,
+				SingleThreaded: true,
+			}
+
+			session := NewSession(baseFS)
+			session.EnableASTReuse()
+			initialSet, err := session.BuildProjects(req)
+			if err != nil || initialSet.Len() != 1 {
+				t.Fatalf("initial BuildProjects: len=%d err=%v", initialSet.Len(), err)
+			}
+			if got := initialSet.Programs()[0].Options().Strict; got != core.TSFalse {
+				t.Fatalf("initial Strict = %v, want false", got)
+			}
+
+			// Overlay modifies checks.jsonc (strict: false -> true).
+			overlayProject := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+				checksPath: "{\n  \"extends\": \"./base.jsonc\",\n  \"compilerOptions\": { \"noLib\": true, \"strict\": true },\n  \"files\": [\"a.ts\"]\n}\n",
+			})
+			reusedProject := session.WithOverlay(overlayProject, overlayProject)
+			projectSet, err := reusedProject.BuildProjects(req)
+			if err != nil || projectSet.Len() != 1 {
+				t.Fatalf("reused BuildProjects after checks.jsonc update: len=%d err=%v", projectSet.Len(), err)
+			}
+			freshProject, err := NewSession(overlayProject).BuildProjects(req)
+			if err != nil || freshProject.Len() != 1 {
+				t.Fatalf("fresh BuildProjects: len=%d err=%v", freshProject.Len(), err)
+			}
+			if got, want := projectSet.Programs()[0].Options().Strict, freshProject.Programs()[0].Options().Strict; got != core.TSTrue || got != want {
+				t.Fatalf("reused Strict after checks.jsonc overlay = %v, fresh = %v, want true", got, want)
+			}
+
+			// Overlay modifies extended base.jsonc (noImplicitAny: false -> true).
+			overlayExt := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+				basePath: "{\n  \"compilerOptions\": { \"noImplicitAny\": true }\n}\n",
+			})
+			reusedExt := session.WithOverlay(overlayExt, overlayExt)
+			extSet, err := reusedExt.BuildProjects(req)
+			if err != nil || extSet.Len() != 1 {
+				t.Fatalf("reused BuildProjects after base.jsonc update: len=%d err=%v", extSet.Len(), err)
+			}
+			if got := extSet.Programs()[0].Options().NoImplicitAny; got != core.TSTrue {
+				t.Fatalf("reused NoImplicitAny after base.jsonc overlay = %v, want true", got)
+			}
+		})
+	}
+}

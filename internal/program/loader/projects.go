@@ -399,7 +399,7 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 		}
 	}
 	canRecordReusable := fallback == nil && s != nil && s.reuseState != nil &&
-		s.reuseState.projectPlan == nil && s.context != nil && !s.context.hasJSONOverlay
+		s.reuseState.projectPlan == nil && s.context != nil
 	var set ProjectSet
 	if request.Scope == AllDeclared {
 		set, err = s.executeProjectPlanWithCache(&plan, request.SingleThreaded, canRecordReusable)

@@ -20,9 +20,7 @@ import (
 // Closing a task drops our references without modifying its Program or ASTs.
 type lintExecution struct {
 	programs                []*programLintPlan
-	programSlots            []*autofixProgramSlot
 	typeCheckPrograms       []*program.Program
-	typeCheckProgramSlots   []int
 	autofixRecorder         *autofixObservationRecorder
 	options                 programRunOptions
 	completePrograms        bool
@@ -73,9 +71,6 @@ func prepareLintExecutionWithAutofix(
 		}
 		recorder := execution.autofixRecorder
 		execution.programs = make([]*programLintPlan, 0, len(opts.LintPlan.programs))
-		if recorder != nil {
-			execution.programSlots = make([]*autofixProgramSlot, 0, len(opts.LintPlan.programs))
-		}
 		for progIdx, plan := range opts.LintPlan.programs {
 			var slot *autofixProgramSlot
 			if recorder != nil {
@@ -88,7 +83,7 @@ func prepareLintExecutionWithAutofix(
 					execution.typeCheckPrograms = append(execution.typeCheckPrograms, plan.program)
 				}
 				if recorder != nil {
-					execution.typeCheckProgramSlots = append(execution.typeCheckProgramSlots, progIdx)
+					recorder.typeCheckProgramSlots = append(recorder.typeCheckProgramSlots, progIdx)
 				}
 			}
 			// Zero-target Programs need a native task slot only in ProgramComplete
@@ -102,7 +97,7 @@ func prepareLintExecutionWithAutofix(
 			task := plan
 			execution.programs = append(execution.programs, &task)
 			if slot != nil {
-				execution.programSlots = append(execution.programSlots, slot)
+				recorder.programSlots = append(recorder.programSlots, slot)
 			}
 		}
 	} else if opts.TypeCheck {
@@ -130,12 +125,14 @@ func validateProgramsInPlan(plan *LintPlan) error {
 func (e *lintExecution) close() {
 	clear(e.programs)
 	e.programs = nil
-	clear(e.programSlots)
-	e.programSlots = nil
 	clear(e.typeCheckPrograms)
 	e.typeCheckPrograms = nil
-	e.typeCheckProgramSlots = nil
-	e.autofixRecorder = nil
+	if e.autofixRecorder != nil {
+		clear(e.autofixRecorder.programSlots)
+		e.autofixRecorder.programSlots = nil
+		e.autofixRecorder.typeCheckProgramSlots = nil
+		e.autofixRecorder = nil
+	}
 }
 
 func (e *lintExecution) typeCheckWork(source *program.Program) int {
@@ -155,12 +152,16 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 	// first (matching --type-check-only / tsc). Type-check-only also uses this
 	// path without imposing native scheduling on its independent work.
 	programs := e.typeCheckPrograms
-	typeCheckSlots := e.typeCheckProgramSlots
 	recorder := e.autofixRecorder
-	programSlots := e.programSlots
+	var typeCheckSlots []int
+	var programSlots []*autofixProgramSlot
+	if recorder != nil {
+		typeCheckSlots = recorder.typeCheckProgramSlots
+		programSlots = recorder.programSlots
+		recorder.typeCheckProgramSlots = nil
+		recorder.programSlots = nil
+	}
 	e.typeCheckPrograms = nil
-	e.typeCheckProgramSlots = nil
-	e.programSlots = nil
 	if len(programs) > 0 {
 		hasActiveTypeCheck := false
 		for _, prog := range programs {
@@ -226,8 +227,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			}
 			options := e.options
 			options.reservation = reservation
-			options.autofixSlot = slot
-			programResults[index] = runLintRulesInProgram(task, options, consumer)
+			programResults[index] = runLintRulesInProgramWithAutofix(task, options, consumer, slot)
 		}
 		if len(e.programs) == 1 && e.options.reservation != nil {
 			// Loading already acquired this reservation. Transfer its progress

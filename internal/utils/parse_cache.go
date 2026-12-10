@@ -70,6 +70,7 @@ type ParseCache struct {
 	inflight sync.Map // project.ParseCacheKey -> *parseCacheFlight
 
 	sourceGeneration atomic.Pointer[sourceSnapshotGeneration]
+	sourceEpoch      atomic.Uint64
 	sourceFSMu       sync.Mutex
 	sourceFS         vfs.FS
 }
@@ -328,6 +329,7 @@ func (c *ParseCache) InvalidateSourceSnapshots() {
 		return
 	}
 	c.sourceGeneration.Store(&sourceSnapshotGeneration{})
+	c.sourceEpoch.Add(1)
 }
 
 func (c *ParseCache) currentSourceGeneration() *sourceSnapshotGeneration {
@@ -438,6 +440,11 @@ func (c *ParseCache) ReadSourceText(fsys vfs.FS, fileName string) (string, bool)
 	return snapshot.text, ok
 }
 
+type overlayViewGeneration struct {
+	epoch uint64
+	gen   *sourceSnapshotGeneration
+}
+
 // OverlaySnapshotView scopes one immutable overlay generation above a
 // ParseCache's base filesystem. Overlaid paths (direct, drive-alias, or
 // symlink Realpath) snapshot through host.FS().ReadFile into this view's
@@ -445,10 +452,10 @@ func (c *ParseCache) ReadSourceText(fsys vfs.FS, fileName string) (string, bool)
 // isolated, while non-overlaid paths share the base ParseCache's immutable
 // disk source-snapshot generation and content-addressed AST cache.
 type OverlaySnapshotView struct {
-	cache      *ParseCache
-	overlay    *OverlayVFS
-	generation *sourceSnapshotGeneration
-	shareBase  bool
+	cache     *ParseCache
+	overlay   *OverlayVFS
+	state     atomic.Pointer[overlayViewGeneration]
+	shareBase bool
 }
 
 // NewOverlayView creates an isolated source-snapshot view for overlay above c.
@@ -456,17 +463,50 @@ func (c *ParseCache) NewOverlayView(overlay *OverlayVFS) *OverlaySnapshotView {
 	if c == nil || overlay == nil {
 		return nil
 	}
-	return &OverlaySnapshotView{
-		cache:      c,
-		overlay:    overlay,
-		generation: &sourceSnapshotGeneration{},
-		shareBase:  c.bindSourceSnapshotFS(overlay.BaseFS()),
+	epoch := c.sourceEpoch.Load()
+	view := &OverlaySnapshotView{
+		cache:     c,
+		overlay:   overlay,
+		shareBase: c.bindSourceSnapshotFS(overlay.BaseFS()),
+	}
+	view.state.Store(&overlayViewGeneration{
+		epoch: epoch,
+		gen:   &sourceSnapshotGeneration{},
+	})
+	return view
+}
+
+// Invalidate replaces this overlay view's private source-snapshot generation.
+func (v *OverlaySnapshotView) Invalidate() {
+	if v == nil || v.cache == nil {
+		return
+	}
+	v.state.Store(&overlayViewGeneration{
+		epoch: v.cache.sourceEpoch.Load(),
+		gen:   &sourceSnapshotGeneration{},
+	})
+}
+
+func (v *OverlaySnapshotView) currentOverlayGeneration() *sourceSnapshotGeneration {
+	for {
+		epoch := v.cache.sourceEpoch.Load()
+		cur := v.state.Load()
+		if cur != nil && cur.epoch == epoch {
+			return cur.gen
+		}
+		next := &overlayViewGeneration{
+			epoch: epoch,
+			gen:   &sourceSnapshotGeneration{},
+		}
+		if v.state.CompareAndSwap(cur, next) {
+			return next.gen
+		}
 	}
 }
 
 func (v *OverlaySnapshotView) acquireSnapshot(fsys vfs.FS, fileName string) (sourceSnapshot, bool) {
 	if !v.shareBase || v.overlay.HasVirtualFile(fileName) {
-		return v.cache.acquireSourceSnapshot(fsys, v.generation, fileName)
+		return v.cache.acquireSourceSnapshot(fsys, v.currentOverlayGeneration(), fileName)
 	}
 	return v.cache.acquireSourceSnapshot(fsys, v.cache.currentSourceGeneration(), fileName)
 }

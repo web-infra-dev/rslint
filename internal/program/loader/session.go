@@ -61,7 +61,8 @@ func (s *Session) EnableASTReuse() {
 
 // WithOverlay creates a generation-local Session for fsys/overlay that shares
 // s's content-addressed ParseCache, immutable base disk source snapshots, and
-// (when neither s nor overlay overrides JSON files) config/metadata caches.
+// (when overlay does not touch any read/registered config or add new files)
+// config/metadata and project-plan caches.
 func (s *Session) WithOverlay(fsys vfs.FS, overlay *utils.OverlayVFS) *Session {
 	if isNilFS(fsys) {
 		return &Session{}
@@ -69,14 +70,21 @@ func (s *Session) WithOverlay(fsys vfs.FS, overlay *utils.OverlayVFS) *Session {
 	if s == nil || s.context == nil {
 		return NewOverlaySession(fsys, overlay)
 	}
+	nextContext := newOverlayBuildContext(fsys, overlay, s.context)
 	var reuseState *sessionReuseState
-	if s.reuseState != nil && !s.context.hasJSONOverlay && !overlay.HasJSONVirtualFile() {
-		reuseState = s.reuseState
-	} else if s.reuseState != nil {
-		reuseState = &sessionReuseState{}
+	if s.reuseState != nil {
+		metadataShared := s.context.metadataFS == nil || nextContext.metadataFS.state == s.context.metadataFS.state
+		planValid := s.reuseState.projectPlan == nil ||
+			(!s.reuseState.projectPlan.invalidatedByOverlay(overlay) &&
+				!s.reuseState.projectPlan.invalidatedByOverlay(s.context.overlay))
+		if metadataShared && planValid && !overlayAddsNewFileOrPackageJSON(overlay) && !overlayAddsNewFileOrPackageJSON(s.context.overlay) {
+			reuseState = s.reuseState
+		} else {
+			reuseState = &sessionReuseState{}
+		}
 	}
 	return &Session{
-		context:    newOverlayBuildContext(fsys, overlay, s.context),
+		context:    nextContext,
 		reuseState: reuseState,
 	}
 }

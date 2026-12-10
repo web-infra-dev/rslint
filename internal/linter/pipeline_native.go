@@ -17,7 +17,6 @@ type nativeObservationUnit struct {
 	typeDiagnostics       [][]collectedTypeCheckDiagnostic
 	lint                  *LintResult
 	files                 []LintedFile
-	autofixRecorder       *autofixObservationRecorder
 	hasTargetSyntaxErrors bool
 }
 
@@ -25,7 +24,6 @@ type nativeObservationUnit struct {
 // requested output metadata. It never retains the producer Generation or plan.
 type nativeObservationWork struct {
 	execution              *lintExecution
-	autofixRecorder        *autofixObservationRecorder
 	diagnostics            []rule.RuleDiagnostic
 	files                  []LintedFile
 	targetPath             func(string) string
@@ -42,7 +40,6 @@ func (work *nativeObservationWork) close() {
 	if work.execution != nil {
 		work.execution.close()
 	}
-	work.autofixRecorder = nil
 	work.diagnostics = nil
 	work.files = nil
 	work.targetPath = nil
@@ -82,7 +79,6 @@ func prepareNativeObservation(
 	}
 	work := &nativeObservationWork{
 		execution:              execution,
-		autofixRecorder:        execution.autofixRecorder,
 		files:                  lintedFiles,
 		targetPath:             generation.Target.Path,
 		typeCheckPaths:         generation.Target.TypeCheckPaths,
@@ -168,9 +164,7 @@ func runNativeObservation(ctx context.Context, work *nativeObservationWork) (nat
 		typeDiagnostics:       typeDiagnostics,
 		lint:                  lintResult,
 		files:                 work.files,
-		autofixRecorder:       work.autofixRecorder,
 		hasTargetSyntaxErrors: work.hasTargetSyntaxErrors,
 	}
-	work.autofixRecorder = nil
 	return result, ctx.Err()
 }

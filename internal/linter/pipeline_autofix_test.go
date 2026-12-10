@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -1032,8 +1034,8 @@ func TestAutofixBOMOnlyEditDoesNotReplayStaleBOMDiagnostic(t *testing.T) {
 }
 
 func BenchmarkPipelineOneShotLintAllocations(b *testing.B) {
-	root := tspath.NormalizePath(b.TempDir())
-	filePath := tspath.ResolvePath(root, "one_shot.ts")
+	root := "/proj"
+	filePath := "/proj/one_shot.ts"
 	prog := pipelineTestProgram(b, root, filePath, "export const value = 1;\n")
 	configured := []rule.ConfiguredRule{{
 		Name:     "bench/noop",
@@ -1060,5 +1062,168 @@ func BenchmarkPipelineOneShotLintAllocations(b *testing.B) {
 		if _, err := RunPipeline(ctx, req); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func BenchmarkPipelineSingleTargetAutofix1000SourcesAllocations(b *testing.B) {
+	root := "/proj"
+	files := make(map[string]string, 1001)
+	rootNames := make([]string, 0, 1000)
+	for i := range 1000 {
+		path := fmt.Sprintf("/proj/src/file_%04d.ts", i)
+		files[path] = fmt.Sprintf("export const value_%d = %d;\n", i, i)
+		rootNames = append(rootNames, path)
+	}
+	targetFile := rootNames[0]
+	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	rawProg, err := utils.CreateProgramFromOptions(
+		true,
+		&core.CompilerOptions{NoLib: core.TSTrue, Strict: core.TSTrue},
+		rootNames,
+		utils.CreateCompilerHost(root, fsys),
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+	prog := program.NewFromCompiler(rawProg)
+	configured := []rule.ConfiguredRule{{
+		Name:     "bench/noop",
+		Severity: rule.SeverityError,
+		Run:      func(rule.RuleContext) rule.RuleListeners { return nil },
+	}}
+	generation := Generation{
+		Native: NativeGeneration{
+			Programs:         []*program.Program{prog},
+			TargetsByProgram: [][]string{{targetFile}},
+			SingleThreaded:   true,
+			Cwd:              root,
+			RulesForFile:     func(*ast.SourceFile) []rule.ConfiguredRule { return configured },
+		},
+		Target: TargetProjection{
+			Path: func(string) string { return targetFile },
+			ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+				return source.Text(), nil
+			},
+		},
+	}
+	req := NewAutofixRequest(
+		pipelineTestProvider(generation, nil),
+		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+		AutofixPolicy{VerifyAfterLastRound: true},
+		nil,
+	)
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := RunPipeline(ctx, req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestAutofixCacheMatchesEquivalentCompilerOptionsWithDistinctEmptyPaths(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	touchPath := tspath.ResolvePath(root, "touch.js")
+	stayPath := tspath.ResolvePath(root, "stay.js")
+	for path, content := range map[string]string{
+		touchPath: "let touch = 1;\n",
+		stayPath:  "export const stay = 2;\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	parseCache := utils.NewParseCache()
+	var stayRuns atomic.Int32
+	var roundNum atomic.Int32
+
+	configured := []rule.ConfiguredRule{{
+		Name:     "test/fix-let-count-stay",
+		Severity: rule.SeverityError,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			filePath := tspath.NormalizePath(ctx.SourceFile.FileName().AsString())
+			if filePath == stayPath {
+				stayRuns.Add(1)
+			}
+			text := ctx.SourceFile.Text()
+			if idx := strings.Index(text, "let "); idx >= 0 {
+				r := core.NewTextRange(idx, idx+3)
+				ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "let", Description: "use const"}, rule.RuleFix{
+					Range: r,
+					Text:  "const",
+				})
+			}
+			return nil
+		},
+	}}
+
+	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+		overrides := snapshotOverlayMap(snapshot)
+		fsys := baseFS
+		baseHost := utils.CreateCompilerHost(root, fsys)
+		host := utils.WithParseCache(baseHost, parseCache)
+		if len(overrides) > 0 {
+			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+			fsys = ov
+			baseHost = utils.CreateCompilerHost(root, fsys)
+			host = utils.WithOverlayParseCache(baseHost, parseCache.NewOverlayView(ov), true)
+		}
+		// Construct two non-nil empty Paths OrderedMaps with different allocation
+		// histories: round 0 uses a zero-allocated empty OrderedMap, while round 1
+		// inserts and deletes a key so reflect.DeepEqual is false while
+		// CompilerOptions.Equals is true.
+		emptyZero := &collections.OrderedMap[string, []string]{}
+		emptyMutated := &collections.OrderedMap[string, []string]{}
+		emptyMutated.Set("@app/*", []string{"./src/*"})
+		emptyMutated.Delete("@app/*")
+		opts0 := &core.CompilerOptions{Paths: emptyZero}
+		opts1 := &core.CompilerOptions{Paths: emptyMutated}
+		if reflect.DeepEqual(opts0, opts1) || !opts0.Equals(opts1) {
+			t.Fatalf("fixture precondition failed: DeepEqual=%v Equals=%v", reflect.DeepEqual(opts0, opts1), opts0.Equals(opts1))
+		}
+		opts := opts0
+		if roundNum.Add(1) > 1 {
+			opts = opts1
+		}
+		prog, err := program.NewFromRoots(program.RootOptions{
+			RootFileNames:   []string{touchPath, stayPath},
+			Host:            host,
+			CompilerOptions: opts,
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{prog.SourceFiles()})
+		return Generation{
+			Native: NativeGeneration{
+				Programs:         []*program.Program{prog},
+				TargetsByProgram: [][]string{{touchPath, stayPath}},
+				SingleThreaded:   true,
+				Cwd:              root,
+				RulesForFile:     func(*ast.SourceFile) []rule.ConfiguredRule { return configured },
+			},
+			Target: TargetProjection{
+				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+					return source.Text(), nil
+				},
+			},
+		}, nil, nil
+	})
+
+	if _, err := RunPipeline(context.Background(), NewAutofixRequest(
+		provider,
+		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+		AutofixPolicy{VerifyAfterLastRound: true},
+		nil,
+	)); err != nil {
+		t.Fatal(err)
+	}
+	if stayRuns.Load() != 1 {
+		t.Fatalf("stay.js ran %d times across equivalent empty-Paths CompilerOptions, want 1", stayRuns.Load())
 	}
 }

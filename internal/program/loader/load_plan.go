@@ -527,6 +527,41 @@ func (s *Session) storePlannedFallback(
 	)
 }
 
+func (f *plannedProjectFallback) invalidatedByOverlay(overlay *utils.OverlayVFS) bool {
+	if f == nil || overlay == nil || len(overlay.VirtualFiles) == 0 {
+		return false
+	}
+	if overlayAddsNewFileOrPackageJSON(overlay) {
+		return true
+	}
+	for _, spec := range f.plan.specs {
+		if spec.tsconfigPath != "" && overlay.HasVirtualFile(spec.tsconfigPath) {
+			return true
+		}
+		parsed := spec.parsed
+		if parsed == nil {
+			continue
+		}
+		if cfg := parsed.ConfigName().AsString(); cfg != "" && overlay.HasVirtualFile(cfg) {
+			return true
+		}
+		if cfgFile := parsed.ConfigFileName().AsString(); cfgFile != "" && overlay.HasVirtualFile(cfgFile) {
+			return true
+		}
+		for _, ext := range parsed.ExtendedSourceFiles() {
+			if overlay.HasVirtualFile(ext.AsString()) {
+				return true
+			}
+		}
+		for _, ref := range parsed.ResolvedProjectReferencePaths() {
+			if overlay.HasVirtualFile(ref.AsString()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Session) storeReusableProjectPlan(
 	request ProjectBuildRequest,
 	plan projectPlan,
@@ -535,7 +570,7 @@ func (s *Session) storeReusableProjectPlan(
 	rootOwners []int,
 	allDeclaredDirectOwners []int,
 ) {
-	if s == nil || s.reuseState == nil || (s.context != nil && s.context.hasJSONOverlay) {
+	if s == nil || s.reuseState == nil {
 		return
 	}
 	// Never retain *targetedProjectExecution across generations: execution slots
@@ -562,8 +597,12 @@ func (s *Session) takePlannedFallback(request ProjectBuildRequest) *plannedProje
 			return fallback
 		}
 	}
-	if s.reuseState != nil && s.reuseState.projectPlan != nil && (s.context == nil || !s.context.hasJSONOverlay) {
-		if s.reuseState.projectPlan.matches(request) {
+	if s.reuseState != nil && s.reuseState.projectPlan != nil {
+		var overlay *utils.OverlayVFS
+		if s.context != nil {
+			overlay = s.context.overlay
+		}
+		if !s.reuseState.projectPlan.invalidatedByOverlay(overlay) && s.reuseState.projectPlan.matches(request) {
 			return s.reuseState.projectPlan
 		}
 	}

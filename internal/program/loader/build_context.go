@@ -3,7 +3,6 @@ package loader
 import (
 	"fmt"
 	"os"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,7 +38,6 @@ type buildContext struct {
 	parseCache          *utils.ParseCache
 	overlay             *utils.OverlayVFS
 	overlayView         *utils.OverlaySnapshotView
-	hasJSONOverlay      bool
 	metadataFS          *programMetadataFS
 	extendedConfigCache *programExtendedConfigCache
 	parallelFSOnce      sync.Once
@@ -53,6 +51,36 @@ func newBuildContext(fs vfs.FS) *buildContext {
 	return newOverlayBuildContext(fs, nil, nil)
 }
 
+func overlayAddsNewFileOrPackageJSON(overlay *utils.OverlayVFS) bool {
+	if overlay == nil || len(overlay.VirtualFiles) == 0 {
+		return false
+	}
+	baseFS := overlay.BaseFS()
+	if baseFS == nil {
+		return true
+	}
+	for virtualPath := range overlay.VirtualFiles {
+		if isPackageJSONPath(virtualPath) {
+			return true
+		}
+		rooted, ok := tspath.TryRootedFilePathFromAbsolute(tspath.NormalizePath(virtualPath))
+		if !ok || !baseFS.FileExists(rooted) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *buildContext) canShareMetadataWith(overlay *utils.OverlayVFS) bool {
+	if c == nil || c.metadataFS == nil {
+		return false
+	}
+	if overlayAddsNewFileOrPackageJSON(overlay) || overlayAddsNewFileOrPackageJSON(c.overlay) {
+		return false
+	}
+	return !c.metadataFS.invalidatedByOverlay(overlay) && !c.metadataFS.invalidatedByOverlay(c.overlay)
+}
+
 func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildContext) *buildContext {
 	var parseCache *utils.ParseCache
 	if parent != nil {
@@ -60,23 +88,18 @@ func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildC
 	} else {
 		parseCache = utils.NewParseCache()
 	}
-	hasJSONOverlay := overlay.HasJSONVirtualFile()
-	if parent != nil && parent.hasJSONOverlay {
-		hasJSONOverlay = true
-	}
 	context := &buildContext{
-		fs:             fs,
-		parseCache:     parseCache,
-		overlay:        overlay,
-		overlayView:    parseCache.NewOverlayView(overlay),
-		hasJSONOverlay: hasJSONOverlay,
+		fs:          fs,
+		parseCache:  parseCache,
+		overlay:     overlay,
+		overlayView: parseCache.NewOverlayView(overlay),
 	}
 	if os.Getenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE") != "" {
 		return context
 	}
 
 	var metadataFS *programMetadataFS
-	if parent != nil && parent.metadataFS != nil && !hasJSONOverlay {
+	if parent != nil && parent.canShareMetadataWith(overlay) {
 		metadataFS = newSharedProgramMetadataFS(fs, parent.metadataFS.state)
 	} else {
 		metadataFS = newProgramMetadataFS(fs)
@@ -222,6 +245,9 @@ func (c *buildContext) setWeakASTs(weakASTs bool) {
 // CLI fixes never target package.json or tsconfig files.
 func (c *buildContext) invalidateSourceSnapshots() {
 	c.parseCache.InvalidateSourceSnapshots()
+	if c.overlayView != nil {
+		c.overlayView.Invalidate()
+	}
 }
 
 func (c *buildContext) registerTSConfig(fileName string) {
@@ -355,10 +381,34 @@ func newSharedProgramMetadataFS(fs vfs.FS, state *programMetadataState) *program
 }
 
 func (f *programMetadataFS) SourceSnapshotFS() vfs.FS {
-	if f.FS != nil && reflect.TypeOf(f.FS).Kind() == reflect.Pointer {
-		return f.FS
+	return f.FS
+}
+
+func (f *programMetadataFS) invalidatedByOverlay(overlay *utils.OverlayVFS) bool {
+	if f == nil || f.state == nil || overlay == nil || len(overlay.VirtualFiles) == 0 {
+		return false
 	}
-	return f
+	invalidated := false
+	checkMap := func(m *sync.Map) bool {
+		m.Range(func(key, _ any) bool {
+			if path, ok := key.(string); ok && overlay.HasVirtualFile(path) {
+				invalidated = true
+				return false
+			}
+			return true
+		})
+		return invalidated
+	}
+	if checkMap(&f.state.configPaths) {
+		return true
+	}
+	if gen := f.state.generation.Load(); gen != nil && checkMap(&gen.entries) {
+		return true
+	}
+	if extGen := f.state.extendedConfigGeneration.Load(); extGen != nil && checkMap(&extGen.entries) {
+		return true
+	}
+	return false
 }
 
 func (f *programMetadataFS) registerTSConfig(fileName string) {

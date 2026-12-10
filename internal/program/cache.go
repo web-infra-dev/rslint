@@ -43,8 +43,21 @@ type derivedCache struct {
 }
 
 type derivedValue struct {
-	once  sync.Once
-	value any
+	once         sync.Once
+	value        any
+	externalRead bool
+}
+
+// ExternalReadTracker records whether any rule or derived cache query read
+// external filesystem, package, module-resolution, or cross-file state through
+// an observed Program facade.
+type ExternalReadTracker struct {
+	count atomic.Uint64
+}
+
+// Observed reports whether at least one external Program query occurred.
+func (t *ExternalReadTracker) Observed() bool {
+	return t != nil && t.count.Load() > 0
 }
 
 var compilerCaches sync.Map // weak.Pointer[compiler.Program] -> *derivedCache
@@ -92,7 +105,21 @@ func Cached[T any](p *Program, key any, build func() T) T {
 	}
 	p.cache.mu.Unlock()
 
-	entry.once.Do(func() { entry.value = build() })
+	ranBuild := false
+	entry.once.Do(func() {
+		ranBuild = true
+		var before uint64
+		if p.externalTracker != nil {
+			before = p.externalTracker.count.Load()
+		}
+		entry.value = build()
+		if p.externalTracker != nil && p.externalTracker.count.Load() != before {
+			entry.externalRead = true
+		}
+	})
+	if !ranBuild && entry.externalRead {
+		p.noteExternalRead()
+	}
 	value, _ := entry.value.(T)
 	return value
 }

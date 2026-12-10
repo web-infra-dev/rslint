@@ -3407,3 +3407,76 @@ func BenchmarkSourceFilePackageNamesMixedASCIIAndSingleUnicodePackage(b *testing
 		})
 	}
 }
+
+func TestProgramExternalReadTrackerAndCachedPropagation(t *testing.T) {
+	baseFS := bundled.WrapFS(osvfs.FS())
+	dir := "/virtual-external-tracker"
+	fileA := tspath.ResolvePath(dir, "a.ts")
+	fileB := tspath.ResolvePath(dir, "b.ts")
+	pkgPath := tspath.ResolvePath(dir, "package.json")
+	fsys := utils.NewOverlayVFS(baseFS, map[string]string{
+		pkgPath: `{"name":"tracker-fixture"}`,
+		fileA:   "export const a = 1;\n",
+		fileB:   "export const b = 2;\n",
+	})
+	baseProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{fileA, fileB},
+		Host:            utils.CreateCompilerHost(dir, fsys),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfA := baseProg.GetSourceFile(fileA)
+	if sfA == nil {
+		t.Fatal("missing source file a.ts")
+	}
+
+	var selfTracker lintprogram.ExternalReadTracker
+	selfView := baseProg.WithExternalReadTracker(&selfTracker)
+	_ = selfView.Options()
+	_ = selfView.OwnsSourceFile(sfA)
+	_ = selfView.SourceFileMetadata(sfA)
+	_ = selfView.IsSourceFileDefaultLibrary(sfA)
+	_ = selfView.SyntacticDiagnostics(context.Background(), sfA)
+	if selfTracker.Observed() {
+		t.Fatal("self-only Program metadata queries must not mark ExternalReadTracker observed")
+	}
+
+	type pureKey struct{}
+	pureVal := lintprogram.Cached(selfView, pureKey{}, func() int {
+		_ = selfView.Options()
+		return 7
+	})
+	if pureVal != 7 || selfTracker.Observed() {
+		t.Fatalf("pure Cached computation unexpectedly marked tracker: val=%d observed=%v", pureVal, selfTracker.Observed())
+	}
+	var pureHitTracker lintprogram.ExternalReadTracker
+	pureHitView := baseProg.WithExternalReadTracker(&pureHitTracker)
+	if got := lintprogram.Cached(pureHitView, pureKey{}, func() int { return 99 }); got != 7 || pureHitTracker.Observed() {
+		t.Fatalf("pure Cached hit unexpectedly marked tracker: val=%d observed=%v", got, pureHitTracker.Observed())
+	}
+
+	type externalKey struct{}
+	var buildRuns atomic.Int32
+	var missTracker lintprogram.ExternalReadTracker
+	missView := baseProg.WithExternalReadTracker(&missTracker)
+	pkgDir := lintprogram.Cached(missView, externalKey{}, func() string {
+		buildRuns.Add(1)
+		return missView.NearestPackageJSONDirectory(fileA)
+	})
+	if pkgDir != dir || !missTracker.Observed() || buildRuns.Load() != 1 {
+		t.Fatalf("Cached external miss: pkgDir=%q observed=%v runs=%d", pkgDir, missTracker.Observed(), buildRuns.Load())
+	}
+
+	var hitTracker lintprogram.ExternalReadTracker
+	hitView := baseProg.WithExternalReadTracker(&hitTracker)
+	hitDir := lintprogram.Cached(hitView, externalKey{}, func() string {
+		buildRuns.Add(1)
+		return ""
+	})
+	if hitDir != dir || buildRuns.Load() != 1 || !hitTracker.Observed() {
+		t.Fatalf("Cached external hit must propagate observation without rebuilding: dir=%q runs=%d observed=%v", hitDir, buildRuns.Load(), hitTracker.Observed())
+	}
+}

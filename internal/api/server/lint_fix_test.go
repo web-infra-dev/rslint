@@ -691,3 +691,70 @@ func TestHandleLint_FixMultiProjectPreservesUntouchedDiagnosticsAndEncodedASTs(t
 		}
 	}
 }
+
+func TestHandleLint_FixSymlinkedNpmignoreReevaluatesUnpublishedBin(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rel, content := range map[string]string{
+		"package.json":   `{"name":"fixture-pkg","version":"1.0.0","bin":"./globalThis.js"}`,
+		"ignore-list.js": "global.js\n",
+		"globalThis.js":  "#!/usr/bin/env node\nexport const cli = 1;\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(dir, "ignore-list.js"), filepath.Join(dir, ".npmignore")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	config := json.RawMessage(`[{
+		"files": ["**/*.js"],
+		"plugins": ["unicorn", "node"],
+		"rules": {
+			"unicorn/prefer-global-this": "error",
+			"node/no-unpublished-bin": "error"
+		}
+	}]`)
+
+	fixResp, err := (&Handler{}).HandleLint(api.LintRequest{
+		Config:           config,
+		ConfigDirectory:  dir,
+		WorkingDirectory: dir,
+		Fix:              true,
+	})
+	if err != nil {
+		t.Fatalf("HandleLint(Fix: true): %v", err)
+	}
+	if got := fixResp.Output["ignore-list.js"]; got != "globalThis.js\n" {
+		t.Fatalf("fixed ignore-list.js = %q, want %q", got, "globalThis.js\n")
+	}
+
+	// Compare autofix final diagnostics against a fresh lint of the fixed state.
+	freshResp, err := (&Handler{}).HandleLint(api.LintRequest{
+		Config:           config,
+		ConfigDirectory:  dir,
+		WorkingDirectory: dir,
+		Files: []string{
+			filepath.Join(dir, "ignore-list.js"),
+			filepath.Join(dir, "globalThis.js"),
+		},
+		FileContents: map[string]string{
+			filepath.Join(dir, "ignore-list.js"): "globalThis.js\n",
+		},
+		Fix: false,
+	})
+	if err != nil {
+		t.Fatalf("HandleLint(Fix: false): %v", err)
+	}
+	if len(freshResp.Diagnostics) != 1 || freshResp.Diagnostics[0].RuleName != "node/no-unpublished-bin" {
+		t.Fatalf("fresh lint diagnostics = %+v, want 1 node/no-unpublished-bin diagnostic", freshResp.Diagnostics)
+	}
+	if len(fixResp.Diagnostics) != len(freshResp.Diagnostics) ||
+		fixResp.Diagnostics[0].RuleName != freshResp.Diagnostics[0].RuleName ||
+		fixResp.Diagnostics[0].FilePath != freshResp.Diagnostics[0].FilePath {
+		t.Fatalf("autofix diagnostics = %+v, want parity with fresh lint = %+v", fixResp.Diagnostics, freshResp.Diagnostics)
+	}
+}

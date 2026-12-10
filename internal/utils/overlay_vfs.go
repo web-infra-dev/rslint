@@ -34,20 +34,6 @@ func (vfs *OverlayVFS) BaseFS() vfs.FS {
 	return vfs.fs
 }
 
-// HasJSONVirtualFile reports whether any virtual entry targets a JSON file
-// (such as package.json or tsconfig.json).
-func (vfs *OverlayVFS) HasJSONVirtualFile() bool {
-	if vfs == nil {
-		return false
-	}
-	for virtualFilePath := range vfs.VirtualFiles {
-		if tspath.HasJSONFileExtension(virtualFilePath) {
-			return true
-		}
-	}
-	return false
-}
-
 func (vfs *OverlayVFS) FileExists(path tspath.RootedFilePath) bool {
 	if _, ok := vfs.virtualFile(path.AsString()); ok {
 		return true

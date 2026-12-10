@@ -102,6 +102,7 @@ func (p *Program) ModuleGraph() ModuleGraph {
 	if !p.IsValid() {
 		return ModuleGraph{}
 	}
+	p.noteExternalRead()
 	return ModuleGraph{program: p}
 }
 
