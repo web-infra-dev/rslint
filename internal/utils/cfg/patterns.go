@@ -9,6 +9,14 @@ import (
 // target, and the throwable fork ESLint records for naming the target inside a
 // `try` block. Destructuring targets are laid out by patternBind instead.
 func (b *Builder[E]) patternReads(node *ast.Node) {
+	b.targetReads(node, false)
+}
+
+func (b *Builder[E]) plainTargetReads(node *ast.Node) {
+	b.targetReads(node, true)
+}
+
+func (b *Builder[E]) targetReads(node *ast.Node, plainAssign bool) {
 	if node == nil {
 		return
 	}
@@ -17,27 +25,32 @@ func (b *Builder[E]) patternReads(node *ast.Node) {
 		// A compound-assignment or update-expression target reads the
 		// variable before writing it; a plain assignment target does not,
 		// but ESLint still counts naming it as a point where the enclosing
-		// `try` block can throw — so the handler sees the value the target
-		// had before the assignment.
+		// `try` block can throw — unless the caller proved the write target
+		// is an initialized mutable local.
 		b.read(node)
 		if isThrowableIdentifier(node) {
-			b.firstThrowableFork()
+			// Preserve ESLint's first-fork behavior on assignment targets, but
+			// do not emit a subsequent catch-finally barrier for a plain
+			// assignment to a provably initialized mutable local.
+			allowCatchBarrier := !plainAssign || b.safeIdentifier == nil ||
+				len(b.tryStack) == 0 || !b.safeIdentifier(node, true)
+			b.throwableFork(allowCatchBarrier)
 		}
 
 	case ast.KindParenthesizedExpression:
-		b.patternReads(node.AsParenthesizedExpression().Expression)
+		b.targetReads(node.AsParenthesizedExpression().Expression, plainAssign)
 
 	case ast.KindNonNullExpression:
-		b.patternReads(node.AsNonNullExpression().Expression)
+		b.targetReads(node.AsNonNullExpression().Expression, plainAssign)
 
 	case ast.KindAsExpression:
-		b.patternReads(node.AsAsExpression().Expression)
+		b.targetReads(node.AsAsExpression().Expression, plainAssign)
 
 	case ast.KindSatisfiesExpression:
-		b.patternReads(node.AsSatisfiesExpression().Expression)
+		b.targetReads(node.AsSatisfiesExpression().Expression, plainAssign)
 
 	case ast.KindTypeAssertionExpression:
-		b.patternReads(node.AsTypeAssertion().Expression)
+		b.targetReads(node.AsTypeAssertion().Expression, plainAssign)
 
 	default:
 		// A member target such as `obj.x` or `obj[k]` evaluates its receiver.

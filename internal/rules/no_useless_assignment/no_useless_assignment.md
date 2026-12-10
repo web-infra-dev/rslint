@@ -101,8 +101,8 @@ function fn() {
   deferred.
 - Inside a `try` block with branches, an operation that can throw in one branch
   does not hide an error that could be thrown in another branch. For example, in
-  `let v = 1; try { if (cond) { v = 2; return a(); } return b(); } catch { return v; }`,
-  `let v = 1` stays valid because `b()` can still throw before `v` changes,
+  `var v = 1; try { if (this) { var v = 2; return a(); } return b(); } catch { return v; }`,
+  `var v = 1` stays valid because `b()` can still throw before `v` changes,
   whereas ESLint reports it. When the other branch cannot throw (for example, it
   only returns an already-initialized local), unused assignments before `try`
   are still reported.

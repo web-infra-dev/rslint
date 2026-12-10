@@ -106,12 +106,12 @@ func reportAssignments(
 func collectAssignmentNode(ctx *rule.RuleContext, node *ast.Node, emit func(rawAssignment)) {
 	add := func(target *ast.Node) {
 		forEachTargetIdentifier(target, func(identifier *ast.Node) {
-			root := cfg.SyncRootOf(identifier)
-			if root == nil {
-				return
-			}
 			sym := symbolOfTarget(ctx, identifier)
 			if sym == nil {
+				return
+			}
+			root := syncDeclarationRoot(sym, identifier)
+			if root == nil {
 				return
 			}
 			emit(rawAssignment{identifier: identifier, root: root, sym: sym})
@@ -136,6 +136,26 @@ func collectAssignmentNode(ctx *rule.RuleContext, node *ast.Node, emit func(rawA
 	case ast.KindPostfixUnaryExpression:
 		add(node.AsPostfixUnaryExpression().Operand)
 	}
+}
+
+// syncDeclarationRoot returns the declaration root of sym when node executes
+// synchronously within it (including inside static class initializers of
+// classes evaluated in that root). Keeping each variable anchored to its own
+// declaration root ensures static-block locals do not inherit an enclosing
+// loop or `try` block, while writes to outer variables inside static blocks
+// still analyze in the outer variable's root.
+func syncDeclarationRoot(sym *ast.Symbol, node *ast.Node) *ast.Node {
+	for _, decl := range sym.Declarations() {
+		name := decl.Name()
+		if name == nil {
+			continue
+		}
+		declRoot := cfg.RootOf(name)
+		if declRoot != nil && cfg.RunsSynchronouslyIn(node, declRoot) {
+			return declRoot
+		}
+	}
+	return nil
 }
 
 // forEachTargetIdentifier yields every identifier an assignment target writes
@@ -235,7 +255,7 @@ func analyzeRoot(
 					tracked = false
 				} else {
 					for _, read := range reads {
-						if cfg.SyncRootOf(read) != root {
+						if !cfg.RunsSynchronouslyIn(read, root) {
 							tracked = false
 							break
 						}
@@ -260,10 +280,10 @@ func analyzeRoot(
 		writes = append(writes, cfg.VariableWrite{Node: raw.identifier, Variable: variable})
 	}
 
-	safeRead := func(node *ast.Node) bool {
-		return isSafeIdentifierRead(ctx, node, isModule)
+	safeIdentifier := func(node *ast.Node, isWrite bool) bool {
+		return isSafeIdentifierAccess(ctx, node, isModule, isWrite)
 	}
-	reports := cfg.DeadWrites(root, readNodes, writes, variableCount, safeRead)
+	reports := cfg.DeadWrites(root, readNodes, writes, variableCount, safeIdentifier)
 	// Try-block writes still overwrite variables, but this rule never reports
 	// them because their values can escape through an exception.
 	reports = slices.DeleteFunc(reports, func(identifier *ast.Node) bool { return inTryBlockOfRoot(identifier, root) })
@@ -297,7 +317,7 @@ func isTrackable(
 		if name == nil {
 			continue
 		}
-		if cfg.SyncRootOf(name) == root {
+		if cfg.RootOf(name) == root {
 			declaredHere = true
 			break
 		}
@@ -558,17 +578,20 @@ func inTryBlockOfRoot(node *ast.Node, root *ast.Node) bool {
 	return false
 }
 
-// isSafeIdentifierRead reports whether evaluating identifier reference `node`
-// is provably incapable of throwing (no `with` lookup, no unresolved global,
-// and no temporal dead zone). Used inside `try` blocks so provably safe local
-// reads in one branch do not synthesize spurious exception edges to the
-// handler.
-func isSafeIdentifierRead(ctx *rule.RuleContext, node *ast.Node, isModule bool) bool {
+// isSafeIdentifierAccess reports whether reading (`isWrite == false`) or
+// plain-assigning (`isWrite == true`) identifier `node` is provably incapable
+// of throwing (no `with` lookup, no unresolved global, no temporal dead zone,
+// and for writes no immutable binding). Used inside `try`/`catch` blocks so
+// provably safe local accesses do not synthesize spurious exception edges.
+func isSafeIdentifierAccess(ctx *rule.RuleContext, node *ast.Node, isModule bool, isWrite bool) bool {
 	if ast.FindAncestorKind(node, ast.KindWithStatement) != nil {
 		return false
 	}
 	sym := ctx.Refs.ResolveInFile(node)
 	if sym == nil {
+		if isWrite {
+			return false
+		}
 		switch node.Text() {
 		case "undefined", "Infinity", "NaN":
 			return ctx.Globals.Access(node.Text()) == utils.GlobalAccessReadonly &&
@@ -577,14 +600,14 @@ func isSafeIdentifierRead(ctx *rule.RuleContext, node *ast.Node, isModule bool) 
 		return false
 	}
 	for _, decl := range sym.Declarations() {
-		if isInitializedDeclarationAt(decl, node, isModule) {
+		if isInitializedDeclarationAt(decl, node, isModule, isWrite) {
 			return true
 		}
 	}
 	return false
 }
 
-func isInitializedDeclarationAt(decl *ast.Node, node *ast.Node, isModule bool) bool {
+func isInitializedDeclarationAt(decl *ast.Node, node *ast.Node, isModule bool, isWrite bool) bool {
 	for decl != nil {
 		switch decl.Kind {
 		case ast.KindBindingElement, ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
@@ -605,12 +628,15 @@ func isInitializedDeclarationAt(decl *ast.Node, node *ast.Node, isModule bool) b
 		if body := fn.Body(); body != nil && body.Pos() <= node.Pos() && node.End() <= body.End() {
 			return true
 		}
-		return decl.End() <= node.Pos() && cfg.SyncRootOf(node) == fn
+		return decl.End() <= node.Pos() && cfg.RunsSynchronouslyIn(node, fn)
 
 	case ast.KindFunctionDeclaration:
 		return decl.Body() != nil
 
 	case ast.KindFunctionExpression:
+		if isWrite {
+			return false
+		}
 		body := decl.Body()
 		return body != nil && body.Pos() <= node.Pos() && node.End() <= body.End()
 
@@ -643,7 +669,10 @@ func isInitializedDeclarationAt(decl *ast.Node, node *ast.Node, isModule bool) b
 			varRoot := cfg.RootOf(decl)
 			return varRoot != nil && (varRoot.Kind != ast.KindSourceFile || isModule)
 		}
-		if stmt == nil || cfg.SyncRootOf(node) != cfg.SyncRootOf(stmt) {
+		if isWrite && (ast.IsVarConst(parent) || ast.IsVarUsing(parent) || ast.IsVarAwaitUsing(parent)) {
+			return false
+		}
+		if stmt == nil || !cfg.RunsSynchronouslyIn(node, cfg.RootOf(stmt)) {
 			return false
 		}
 		switch stmt.Kind {
@@ -674,7 +703,7 @@ func isPrecedingStatementInEnclosingList(stmt *ast.Node, node *ast.Node) bool {
 		return false
 	}
 	return stmt.End() <= node.Pos() &&
-		cfg.SyncRootOf(node) == cfg.SyncRootOf(stmt) &&
+		cfg.RunsSynchronouslyIn(node, cfg.RootOf(stmt)) &&
 		isDescendantOf(node, parent)
 }
 

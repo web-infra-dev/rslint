@@ -160,10 +160,12 @@ type pendingJump[E any] struct {
 // Builder lays out a graph. Consumers only see it through their Hooks, where
 // Current and Emit are the operations that matter.
 type Builder[E any] struct {
-	hooks        Hooks[E]
-	branches     *BranchAnalysis
-	safeRead     func(*ast.Node) bool
-	inlineStatic bool
+	hooks             Hooks[E]
+	branches          *BranchAnalysis
+	safeIdentifier    func(node *ast.Node, isWrite bool) bool
+	onCatchThrow      func(b *Builder[E], handler *Block[E])
+	inlineStatic      bool
+	lastSafePrimitive bool
 
 	blocks      []*Block[E]
 	blockCount  int
@@ -198,8 +200,10 @@ func (b *Builder[E]) build(root *ast.Node) *Graph[E] {
 
 func newBuilder[E any](hooks Hooks[E], branches *BranchAnalysis) *Builder[E] {
 	b := &Builder[E]{hooks: hooks, branches: branches}
-	if branches != nil {
-		b.safeRead = branches.SafeRead
+	if branches != nil && branches.SafeRead != nil {
+		b.safeIdentifier = func(node *ast.Node, isWrite bool) bool {
+			return !isWrite && branches.SafeRead(node)
+		}
 	}
 	b.cur = b.newBlock()
 	b.cur.hasIncoming = true
@@ -453,6 +457,10 @@ func (b *Builder[E]) returnFrame() int {
 // (O(1) blocks) while sibling branches that have not yet thrown each get their
 // own exception edge to the handler.
 func (b *Builder[E]) firstThrowableFork() {
+	b.throwableFork(true)
+}
+
+func (b *Builder[E]) throwableFork(allowCatchBarrier bool) {
 	if !b.cur.Reachable {
 		return
 	}
@@ -461,11 +469,19 @@ func (b *Builder[E]) firstThrowableFork() {
 		return
 	}
 	f := b.tryStack[i]
+	alreadyForked := f.thrownForked
 	if i < 64 {
-		if b.cur.thrownMask&(uint64(1)<<i) != 0 {
-			return
+		alreadyForked = b.cur.thrownMask&(uint64(1)<<i) != 0
+	}
+	if alreadyForked {
+		if allowCatchBarrier && b.onCatchThrow != nil && f.position == posCatch && f.hasFinally {
+			// A `catch` block with a `finally` clause can overwrite a variable
+			// before a later throwing expression. Record an inline exception
+			// barrier targeting the abrupt `finally` handler without splitting
+			// the basic block.
+			b.recordCatchFinallyThrow(f)
+			b.onCatchThrow(b, f.finallyEntry)
 		}
-	} else if f.thrownForked {
 		return
 	}
 	if f.position == posCatch && f.hasFinally && b.branches == nil {
@@ -493,4 +509,14 @@ func (b *Builder[E]) firstThrowableFork() {
 	} else {
 		f.thrownForked = true
 	}
+}
+
+func (b *Builder[E]) recordCatchFinallyThrow(f *tryFrame[E]) {
+	if !f.finallyEntry.hasIncoming {
+		f.finallyEntry.thrownMask = b.cur.thrownMask
+		f.finallyEntry.hasIncoming = true
+	} else {
+		f.finallyEntry.thrownMask &= b.cur.thrownMask
+	}
+	f.thrownAny = true
 }
