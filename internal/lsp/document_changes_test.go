@@ -423,6 +423,85 @@ func TestApplyDocumentChanges(t *testing.T) {
 			},
 			want: "YXb",
 		},
+		{
+			name:    "adversarial CRLF coupling when deleting CR-terminated middle segment before CRLF",
+			content: "a\rb\r\n",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 0, 1, 2, ""),
+				partialDocumentChange(0, 0, 1, 0, "Z"),
+			},
+			want: "Z",
+		},
+		{
+			name:    "clamped out-of-bounds End.Character across deleted LF line break",
+			content: "hello\nworld",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 5, 1, 0, ""),
+				partialDocumentChange(0, 0, 0, 8, "Z"),
+			},
+			want: "Zld",
+		},
+		{
+			name:    "clamped out-of-bounds End.Character across tail insertion at EOF",
+			content: "hello",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 5, 0, 5, "world"),
+				partialDocumentChange(0, 0, 0, 8, "Z"),
+			},
+			want: "Zld",
+		},
+		{
+			name:    "adjacent whole-line deletions on standalone CR lines",
+			content: "a\rb\rc\rd\r",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(2, 0, 3, 0, ""),
+				partialDocumentChange(1, 0, 2, 0, ""),
+			},
+			want: "a\rd\r",
+		},
+		{
+			name:    "deletion to EOF after standalone CR followed by adjacent edit",
+			content: "a\rb\rc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 0, 2, 1, ""),
+				partialDocumentChange(0, 0, 1, 0, "X\r"),
+			},
+			want: "X\r",
+		},
+		{
+			name:    "batch same-line inverted range clamping and reversed check",
+			content: "a😀b\ncde",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 2, 0, 1, "X"),
+				partialDocumentChange(1, 10, 1, 5, "Y"),
+			},
+			want: "aX😀b\ncdeY",
+		},
+		{
+			name:    "batch out-of-bounds same-line range followed by earlier line edit",
+			content: "abc\ndef",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(99, 1, 99, 5, "!"),
+				partialDocumentChange(0, 0, 0, 1, "A"),
+			},
+			want: "Abc\ndef!",
+		},
+		{
+			name:    "single partial mid-CRLF start to after-CRLF end on same line",
+			content: "a\r\nb",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 2, 0, 3, "X"),
+			},
+			want: "a\rXb",
+		},
+		{
+			name:    "single partial control tab character on line",
+			content: "a\tb\nc",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 2, 0, 3, "B"),
+			},
+			want: "a\tB\nc",
+		},
 	}
 
 	for _, tt := range tests {
@@ -795,8 +874,8 @@ func TestUpdateLSPLineStartsIncrementalDifferential(t *testing.T) {
 				ePos.Character = sPos.Character + uint32(rng.IntN(6))
 			}
 
-			start, _ := lspPositionToOffset(buf, lineStarts, sPos)
-			end, _ := lspPositionToOffset(buf, lineStarts, ePos)
+			start, _ := lspPositionToOffset(bytesStringView(buf), lineStarts, sPos)
+			end, _ := lspPositionToOffset(bytesStringView(buf), lineStarts, ePos)
 			if start > end {
 				continue
 			}
@@ -1075,6 +1154,155 @@ func TestApplyDocumentChangesReverseBatchStandaloneCR512(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("standalone CR 512-edit batch mismatch (len got=%d, want=%d)", len(got), len(want))
+	}
+}
+
+func buildLongCJKLiteralDocument(runeCount int) string {
+	return `const s = "` + strings.Repeat("界", runeCount) + `";`
+}
+
+func TestApplyDocumentChangesLongCJKLine(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		runeCount int
+		batch     int
+	}{
+		{name: "12KiB_single_replacement", runeCount: 4096, batch: 1},
+		{name: "192KiB_single_replacement", runeCount: 65536, batch: 1},
+		{name: "192KiB_reverse_32_replacements", runeCount: 65536, batch: 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			content := buildLongCJKLiteralDocument(tc.runeCount)
+			baseCol := uint32(len(`const s = "`) + (tc.runeCount*3)/4)
+			changes := make([]lsproto.TextDocumentContentChangePartialOrWholeDocument, 0, tc.batch)
+			for i := tc.batch - 1; i >= 0; i-- {
+				col := baseCol + uint32(i*2)
+				changes = append(changes, partialDocumentChange(0, col, 0, col+1, "中"))
+			}
+
+			got, err := applyDocumentChanges(content, changes)
+			if err != nil {
+				t.Fatalf("applyDocumentChanges() error = %v", err)
+			}
+			want, err := applyDocumentChangesReference(content, changes)
+			if err != nil {
+				t.Fatalf("applyDocumentChangesReference() error = %v", err)
+			}
+			if got != want {
+				t.Fatalf("CJK replacement mismatch (len got=%d, want=%d)", len(got), len(want))
+			}
+		})
+	}
+}
+
+func buildStandaloneCRValueDocument(totalLines int) string {
+	return strings.Repeat("const value = 1234567890;\r", totalLines)
+}
+
+func TestApplyDocumentChangesReverseDeleteStandaloneCR512(t *testing.T) {
+	t.Parallel()
+
+	const (
+		totalLines = 4096
+		firstLine  = 1536
+		editCount  = 512
+	)
+	content := buildStandaloneCRValueDocument(totalLines)
+	changes := make([]lsproto.TextDocumentContentChangePartialOrWholeDocument, 0, editCount)
+	for line := firstLine + editCount - 1; line >= firstLine; line-- {
+		changes = append(changes, partialDocumentChange(uint32(line), 0, uint32(line+1), 0, ""))
+	}
+
+	got, err := applyDocumentChanges(content, changes)
+	if err != nil {
+		t.Fatalf("applyDocumentChanges() error = %v", err)
+	}
+	want, err := applyDocumentChangesReference(content, changes)
+	if err != nil {
+		t.Fatalf("applyDocumentChangesReference() error = %v", err)
+	}
+	if got != want {
+		t.Fatalf("standalone CR 512 adjacent deletion mismatch (len got=%d, want=%d)", len(got), len(want))
+	}
+}
+
+func BenchmarkApplyDocumentChanges_LongCJKLine(b *testing.B) {
+	for _, tc := range []struct {
+		name      string
+		runeCount int
+		batch     int
+	}{
+		{name: "12KiB_Single", runeCount: 4096, batch: 1},
+		{name: "192KiB_Single", runeCount: 65536, batch: 1},
+		{name: "192KiB_Reverse32", runeCount: 65536, batch: 32},
+	} {
+		content := buildLongCJKLiteralDocument(tc.runeCount)
+		baseCol := uint32(len(`const s = "`) + (tc.runeCount*3)/4)
+		changes := make([]lsproto.TextDocumentContentChangePartialOrWholeDocument, 0, tc.batch)
+		for i := tc.batch - 1; i >= 0; i-- {
+			col := baseCol + uint32(i*2)
+			changes = append(changes, partialDocumentChange(0, col, 0, col+1, "中"))
+		}
+		want, err := applyDocumentChangesReference(content, changes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if got, err := applyDocumentChanges(content, changes); err != nil || got != want {
+			b.Fatalf("%s parity mismatch: err=%v, match=%v", tc.name, err, got == want)
+		}
+
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(content)))
+			b.ResetTimer()
+			for range b.N {
+				updated, err := applyDocumentChanges(content, changes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				benchmarkDocumentContent = updated
+			}
+			if benchmarkDocumentContent != want {
+				b.Fatalf("%s output diverged from reference", tc.name)
+			}
+		})
+	}
+}
+
+func BenchmarkApplyDocumentChanges_ReverseDeleteStandaloneCR512(b *testing.B) {
+	const (
+		totalLines = 4096
+		firstLine  = 1536
+		editCount  = 512
+	)
+	content := buildStandaloneCRValueDocument(totalLines)
+	changes := make([]lsproto.TextDocumentContentChangePartialOrWholeDocument, 0, editCount)
+	for line := firstLine + editCount - 1; line >= firstLine; line-- {
+		changes = append(changes, partialDocumentChange(uint32(line), 0, uint32(line+1), 0, ""))
+	}
+	want, err := applyDocumentChangesReference(content, changes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if got, err := applyDocumentChanges(content, changes); err != nil || got != want {
+		b.Fatalf("ReverseDeleteStandaloneCR512 parity mismatch: err=%v, match=%v", err, got == want)
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(content)))
+	b.ResetTimer()
+	for range b.N {
+		updated, err := applyDocumentChanges(content, changes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkDocumentContent = updated
+	}
+	if benchmarkDocumentContent != want {
+		b.Fatal("ReverseDeleteStandaloneCR512 output diverged from reference")
 	}
 }
 
