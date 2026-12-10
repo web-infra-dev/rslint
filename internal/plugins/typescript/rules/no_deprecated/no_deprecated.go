@@ -202,11 +202,29 @@ func reportedIdentifierName(node *ast.Node) string {
 	}
 }
 
+func jsdocNodeForDeclaration(node *ast.Node) *ast.Node {
+	if node == nil || node.Flags&ast.NodeFlagsHasJSDoc != 0 {
+		return node
+	}
+	if node.Kind == ast.KindVariableDeclaration &&
+		node.Parent != nil &&
+		node.Parent.Kind == ast.KindVariableDeclarationList &&
+		node.Parent.Parent != nil &&
+		node.Parent.Parent.Kind == ast.KindVariableStatement {
+		declList := node.Parent.AsVariableDeclarationList()
+		if declList != nil && declList.Declarations != nil && len(declList.Declarations.Nodes) > 0 && declList.Declarations.Nodes[0] == node {
+			return node.Parent.Parent
+		}
+	}
+	return node
+}
+
 func getJsDocDeprecationFromNode(typeChecker *checker.Checker, node *ast.Node) string {
-	if node == nil || node.Flags&ast.NodeFlagsPossiblyContainsDeprecatedTag == 0 {
+	target := jsdocNodeForDeclaration(node)
+	if target == nil || target.Flags&ast.NodeFlagsHasJSDoc == 0 {
 		return ""
 	}
-	if tagNode := ast.GetJSDocDeprecatedTag(node); tagNode != nil {
+	if tagNode := ast.GetJSDocDeprecatedTag(target); tagNode != nil {
 		if deprecatedTag := tagNode.AsJSDocDeprecatedTag(); deprecatedTag != nil {
 			return ecmascript.StringTrim(jsDocCommentText(typeChecker, deprecatedTag.Comment))
 		}
@@ -328,10 +346,34 @@ func skipJSDocLinkSeparator(text string) string {
 }
 
 func hasDeprecatedTag(node *ast.Node) bool {
-	if node == nil || node.Flags&ast.NodeFlagsPossiblyContainsDeprecatedTag == 0 {
+	target := jsdocNodeForDeclaration(node)
+	if target == nil || target.Flags&ast.NodeFlagsHasJSDoc == 0 {
 		return false
 	}
-	return ast.GetJSDocDeprecatedTag(node) != nil
+	return ast.GetJSDocDeprecatedTag(target) != nil
+}
+
+func nodeJSDocTriviaContainsDeprecated(node *ast.Node) bool {
+	for current := node; current != nil; current = current.Parent {
+		if current.Flags&ast.NodeFlagsHasJSDoc != 0 {
+			sourceFile := ast.GetSourceFileOfNode(current)
+			if sourceFile == nil {
+				return true
+			}
+			text := sourceFile.Text()
+			pos := current.Pos()
+			if pos >= 0 && pos < len(text) {
+				triviaEnd := min(scanner.SkipTrivia(text, pos), current.End(), len(text))
+				if triviaEnd > pos && strings.Contains(text[pos:triviaEnd], "@deprecated") {
+					return true
+				}
+			}
+		}
+		if current.Kind == ast.KindSourceFile {
+			break
+		}
+	}
+	return false
 }
 
 func mayHaveDeprecatedDeclaration(node *ast.Node) bool {
@@ -340,6 +382,9 @@ func mayHaveDeprecatedDeclaration(node *ast.Node) bool {
 	}
 	if node.Flags&ast.NodeFlagsPossiblyContainsDeprecatedTag != 0 ||
 		ast.GetCombinedNodeFlags(node)&ast.NodeFlagsPossiblyContainsDeprecatedTag != 0 {
+		return true
+	}
+	if nodeJSDocTriviaContainsDeprecated(node) {
 		return true
 	}
 	return hasDeprecatedTagInSource(node)

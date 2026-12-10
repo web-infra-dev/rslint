@@ -603,6 +603,161 @@ func TestNoDeprecatedDoesNotParseUnrelatedJSDoc(t *testing.T) {
 	})
 }
 
+func TestNoDeprecatedScannerMissedJSDocSeparators(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cross-file-colon-after-deprecated-tag", func(t *testing.T) {
+		t.Parallel()
+		depCode := "// dep.ts\n/** @deprecated: Use current instead. */\nexport function legacy() {}\n"
+		mainCode := "import { legacy } from './dep';\nlegacy();\n"
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"dep.ts":  depCode,
+			"main.ts": mainCode,
+		}, "main.ts", nil)
+		if len(diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic, got %d: %#v", len(diagnostics), diagnostics)
+		}
+		if got := mainCode[diagnostics[0].Range.Pos():diagnostics[0].Range.End()]; got != "legacy" {
+			t.Fatalf("expected diagnostic on legacy call, got %q", got)
+		}
+		if diagnostics[0].Message.Id != "deprecatedWithReason" ||
+			diagnostics[0].Message.Description != "`legacy` is deprecated. : Use current instead." {
+			t.Fatalf("unexpected diagnostic message: %#v", diagnostics[0].Message)
+		}
+	})
+
+	t.Run("cross-file-and-local-nbsp-and-variable-statement", func(t *testing.T) {
+		t.Parallel()
+		depCode := "// dep.ts\n" +
+			"/** @deprecated\u00a0Use currentFn instead. */\n" +
+			"export function legacyNbsp() {}\n" +
+			"// exported variable statement\n" +
+			"/** @deprecated: Use currentVal instead. */\n" +
+			"export const legacyConst = 1;\n"
+		mainCode := "import { legacyNbsp, legacyConst } from './dep';\n" +
+			"/** @deprecated\u00a0Use localCurrent instead. */\n" +
+			"function localNbsp() {}\n" +
+			"legacyNbsp();\n" +
+			"void legacyConst;\n" +
+			"localNbsp();\n"
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"dep.ts":  depCode,
+			"main.ts": mainCode,
+		}, "main.ts", nil)
+		if len(diagnostics) != 3 {
+			t.Fatalf("expected 3 diagnostics, got %d: %#v", len(diagnostics), diagnostics)
+		}
+		byTarget := make(map[string]rule.RuleMessage, len(diagnostics))
+		for _, d := range diagnostics {
+			byTarget[mainCode[d.Range.Pos():d.Range.End()]] = d.Message
+		}
+		if msg := byTarget["legacyNbsp"]; msg.Id != "deprecatedWithReason" || msg.Description != "`legacyNbsp` is deprecated. Use currentFn instead." {
+			t.Fatalf("unexpected legacyNbsp message: %#v", msg)
+		}
+		if msg := byTarget["legacyConst"]; msg.Id != "deprecatedWithReason" || msg.Description != "`legacyConst` is deprecated. : Use currentVal instead." {
+			t.Fatalf("unexpected legacyConst message: %#v", msg)
+		}
+		if msg := byTarget["localNbsp"]; msg.Id != "deprecatedWithReason" || msg.Description != "`localNbsp` is deprecated. Use localCurrent instead." {
+			t.Fatalf("unexpected localNbsp message: %#v", msg)
+		}
+	})
+
+	t.Run("indexed-fallback-preserves-colon-and-nbsp-without-eager-jsdoc-parse", func(t *testing.T) {
+		t.Parallel()
+		source := "/** @deprecated: Use nextColon instead. */\n" +
+			"function fallbackColon(): void {}\n" +
+			"interface LegacyShape {\n" +
+			"  /** @deprecated\u00a0Use nextNbsp instead. */\n" +
+			"  fallbackNbsp: string;\n" +
+			"  /** Regular documentation comment. */\n" +
+			"  regularProp: string;\n" +
+			"}\n"
+
+		rootDir := fixtures.GetRootDir()
+		virtualFiles := map[string]string{
+			tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
+		}
+		fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := utils.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("failed to create program: %v", err)
+		}
+		sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+		if sf == nil {
+			t.Fatal("failed to resolve main.ts")
+		}
+		tc, release := compilerProgram.GetTypeCheckerForFile(t.Context(), sf)
+		defer release()
+
+		state := newSourceDeprecationState(tc, sf)
+		_, _ = state.lookup(sourceDeprecationVariable, "Object", 0, false)
+		_, _ = state.lookup(sourceDeprecationVariable, "JSON", 0, false)
+		if !state.indexed {
+			t.Fatal("expected state to be indexed after two distinct lookups")
+		}
+		if parsed := countEagerJSDoc(sf); parsed != 0 {
+			t.Fatalf("expected 0 JSDoc comments parsed during indexing, got %d", parsed)
+		}
+
+		if dep, reason := state.lookup(sourceDeprecationFunction, "fallbackColon", 0, true); !dep || reason != ": Use nextColon instead." {
+			t.Fatalf("unexpected fallbackColon lookup: (%v, %q)", dep, reason)
+		}
+		if dep, reason := state.lookup(sourceDeprecationStructuralProperty, "fallbackNbsp", 0, false); !dep || reason != "Use nextNbsp instead." {
+			t.Fatalf("unexpected fallbackNbsp lookup: (%v, %q)", dep, reason)
+		}
+	})
+}
+
+func TestNoDeprecatedCommonNameGlobalLocationExercisesFirstLookup(t *testing.T) {
+	t.Parallel()
+
+	const source = "export const records = [{ location: 'loc-0' }, { location: 'loc-1' }];\nexport const currentHref = location.href;\n"
+	rootDir := fixtures.GetRootDir()
+	virtualFiles := map[string]string{
+		tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
+	}
+	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := utils.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("failed to create program: %v", err)
+	}
+	sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+	if sf == nil {
+		t.Fatal("failed to resolve main.ts")
+	}
+	tc, release := compilerProgram.GetTypeCheckerForFile(t.Context(), sf)
+	defer release()
+
+	ctx := rule.RuleContext{
+		SourceFile:  sf,
+		TypeChecker: tc,
+	}
+	state := newSourceDeprecationState(tc, sf)
+
+	var globalLocationIdent *ast.Node
+	walkAst(sf.AsNode(), func(node *ast.Node) bool {
+		if node != nil && node.Kind == ast.KindPropertyAccessExpression {
+			access := node.AsPropertyAccessExpression()
+			if access != nil && access.Expression != nil && access.Expression.Kind == ast.KindIdentifier && access.Expression.Text() == "location" {
+				globalLocationIdent = access.Expression
+				return true
+			}
+		}
+		return false
+	})
+	if globalLocationIdent == nil {
+		t.Fatal("failed to find location.href receiver identifier")
+	}
+	if hasResolvedNonDeprecatedTarget(ctx, globalLocationIdent, state) {
+		t.Fatal("expected DOM global location not to short-circuit as a local declaration")
+	}
+	if !shouldUseDeprecatedVariableSourceFallback(globalLocationIdent) {
+		t.Fatal("expected location.href receiver to exercise variable source fallback")
+	}
+}
+
 func TestNoDeprecatedJsxClosingTagSpine(t *testing.T) {
 	t.Parallel()
 
@@ -855,7 +1010,6 @@ func BenchmarkNoDeprecatedDocumentedInterfaceFields(b *testing.B) {
 
 func BenchmarkNoDeprecatedCommonNameRecords(b *testing.B) {
 	var source strings.Builder
-	source.WriteString("declare const location: { readonly href: string };\n")
 	source.WriteString("export const records = [\n")
 	for i := range 2000 {
 		fmt.Fprintf(&source, "  { location: 'loc-%d' },\n", i)
