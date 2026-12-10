@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
@@ -574,6 +576,7 @@ func TestBuildNegReach_MetacharAndDoubleSlash(t *testing.T) {
 }
 
 func TestIgnorePatternCompiledGlobParity(t *testing.T) {
+	longUnderscores := strings.Repeat("_", 96)
 	patterns := []string{
 		"",
 		"*",
@@ -616,8 +619,13 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 		"**/a/b/**/*.ts",
 		"**/a/a/**",
 		"**/a/a/**/*",
+		"**/ab/a/**",
+		"**/ab/a/**/*",
 		"**/aa/**",
 		"**/aa/**/*",
+		"**/__/**",
+		"**/__/**/*",
+		"**/__/**/*.ts",
 		"**//dist/**",
 		"**/dist//**",
 		"**//dist/**/*",
@@ -715,12 +723,20 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 		"x/a/b",
 		"x/a/b/",
 		"x/a/b/c.ts",
+		"a/a/a",
+		"a/a/a/b.ts",
+		"a/ab/a/a",
+		"a/ab/a/a/b.ts",
+		"ab/ab/a",
+		"ab/ab/a/b.ts",
 		"xa/a/a",
 		"xa/a/a/",
 		"xa/a/a/b.ts",
 		"aaa/aa",
 		"aaa/aa/",
 		"aaa/aa/x",
+		"src/" + longUnderscores + "/app.ts",
+		"src/" + longUnderscores + "/__/app.ts",
 		`a\b`,
 		`dir\a.js`,
 		`dir/a\b.js`,
@@ -744,9 +760,6 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 		"i\u0307/a.js",
 	}
 
-	if (IgnorePattern{Glob: "dist/**"}).compiled.kind != compiledGlobUnset {
-		t.Fatal("direct IgnorePattern struct literal must have compiledGlobUnset zero value")
-	}
 	if compileDoublestarGlob("**/dist/**").kind != compiledGlobAnyDepthSubtree {
 		t.Fatalf("expected compiledGlobAnyDepthSubtree for **/dist/**, got %d", compileDoublestarGlob("**/dist/**").kind)
 	}
@@ -757,71 +770,137 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 		t.Fatalf("expected compiledGlobAnyDepthDirSuffix for **/dist/**/*.ts, got %d", compileDoublestarGlob("**/dist/**/*.ts").kind)
 	}
 
-	foldedGit := parseCollectedGitignorePatterns([]gitignore.Pattern{
-		{Glob: "**/.DS_Store/**/*", NodeGlob: "**/.DS_Store"},
-		{Glob: "**/Dist/**/*", NodeGlob: "**/Dist", DirectoryOnly: true},
-	}, true)
-	for _, gp := range foldedGit {
-		if gp.compiled.kind == compiledGlobUnset || gp.compiledFor != gp.Glob {
-			t.Fatalf("folded gitignore pattern %q was not recompiled after case fold: kind=%d compiledFor=%q", gp.Glob, gp.compiled.kind, gp.compiledFor)
-		}
-		if gp.compiled.kind != compiledGlobAnyDepthDirSuffix {
-			t.Fatalf("folded gitignore pattern %q expected compiledGlobAnyDepthDirSuffix, got %d", gp.Glob, gp.compiled.kind)
-		}
+	csSlice := make([]IgnorePattern, len(patterns))
+	ciSlice := make([]IgnorePattern, len(patterns))
+	for i, pat := range patterns {
+		csSlice[i] = IgnorePattern{Glob: pat}
+		ciSlice[i] = IgnorePattern{Glob: pat, CaseInsensitive: true}
 	}
+	compiledCS := compileIgnorePatternGlobs(csSlice)
+	compiledCI := compileIgnorePatternGlobs(ciSlice)
 
-	for _, pat := range patterns {
+	for i, pat := range patterns {
 		cg := compileDoublestarGlob(pat)
 		parsed := ParseIgnorePattern(pat)
-		compiledCS := compileIgnorePattern(IgnorePattern{Glob: pat})
-		compiledCI := compileIgnorePattern(IgnorePattern{Glob: pat, CaseInsensitive: true})
-		literalCS := IgnorePattern{Glob: pat}
-		literalCI := IgnorePattern{Glob: pat, CaseInsensitive: true}
-
-		mutatedToCI := ParseIgnorePattern(pat)
-		mutatedToCI.CaseInsensitive = true
-
-		mutatedToCS := compileIgnorePattern(IgnorePattern{Glob: pat, CaseInsensitive: true})
-		mutatedToCS.CaseInsensitive = false
-
-		mutatedGlob := ParseIgnorePattern("other/initial/**")
-		mutatedGlob.Glob = pat
+		parsedSlice := []IgnorePattern{parsed}
+		parsedCompiled := compileIgnorePatternGlobs(parsedSlice)
 
 		for _, cand := range candidates {
 			wantCS := utils.MatchGlob(pat, cand)
 			if got := cg.match(cand); got != wantCS {
 				t.Fatalf("compileDoublestarGlob(%q) [kind=%d].match(%q) = %v, want %v", pat, cg.kind, cand, got, wantCS)
 			}
-			if got := ignorePatternMatches(compiledCS, cand); got != wantCS {
-				t.Fatalf("compiledCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+			if got := ignorePatternMatchesAt(csSlice, compiledCS, i, cand); got != wantCS {
+				t.Fatalf("ignorePatternMatchesAt CS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 			}
-			if got := ignorePatternMatches(literalCS, cand); got != wantCS {
-				t.Fatalf("literalCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
-			}
-			if got := ignorePatternMatches(mutatedToCS, cand); got != wantCS {
-				t.Fatalf("mutatedToCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
-			}
-			if got := ignorePatternMatches(mutatedGlob, cand); got != wantCS {
-				t.Fatalf("mutatedGlob(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+			if got := ignorePatternMatchesAt(csSlice, nil, i, cand); got != wantCS {
+				t.Fatalf("ignorePatternMatchesAt nil CS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 			}
 
 			wantParsed := utils.MatchGlob(parsed.Glob, cand)
-			if got := ignorePatternMatches(parsed, cand); got != wantParsed {
-				t.Fatalf("ParseIgnorePattern(%q) [Glob=%q].matches(%q) = %v, want %v", pat, parsed.Glob, cand, got, wantParsed)
+			if got := ignorePatternMatchesAt(parsedSlice, parsedCompiled, 0, cand); got != wantParsed {
+				t.Fatalf("parsed compiled(%q -> %q, %q) = %v, want %v", pat, parsed.Glob, cand, got, wantParsed)
 			}
 
 			wantCI := utils.MatchGlob(strings.ToLower(pat), strings.ToLower(cand))
-			if got := ignorePatternMatches(compiledCI, cand); got != wantCI {
-				t.Fatalf("compiledCI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
+			if got := ignorePatternMatchesAt(ciSlice, compiledCI, i, cand); got != wantCI {
+				t.Fatalf("ignorePatternMatchesAt CI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
 			}
-			if got := ignorePatternMatches(literalCI, cand); got != wantCI {
-				t.Fatalf("literalCI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
+			if got := ignorePatternMatchesAt(ciSlice, nil, i, cand); got != wantCI {
+				t.Fatalf("ignorePatternMatchesAt nil CI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
 			}
+		}
+	}
+}
 
-			wantMutatedCI := utils.MatchGlob(strings.ToLower(mutatedToCI.Glob), strings.ToLower(cand))
-			if got := ignorePatternMatches(mutatedToCI, cand); got != wantMutatedCI {
-				t.Fatalf("mutatedToCI(%q, %q) = %v, want %v", pat, cand, got, wantMutatedCI)
-			}
+func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(IgnorePattern{}) != 32 {
+		t.Fatalf("sizeof(IgnorePattern) = %d, want 32 bytes on 64-bit platforms", unsafe.Sizeof(IgnorePattern{}))
+	}
+
+	// All-fallback pattern lists must allocate zero []compiledGlob slices.
+	fallbackRaw := make([]string, 64)
+	for i := range fallbackRaw {
+		fallbackRaw[i] = fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i)
+	}
+	fallbackPatterns := ParseIgnorePatterns(fallbackRaw)
+	if allocs := testing.AllocsPerRun(100, func() {
+		if compiled := compileIgnorePatternGlobs(fallbackPatterns); compiled != nil {
+			t.Fatalf("expected nil compiled slice for all-fallback patterns, got len=%d", len(compiled))
+		}
+	}); allocs != 0 {
+		t.Fatalf("compileIgnorePatternGlobs allocated %.1f allocs/op on all-fallback patterns, want 0", allocs)
+	}
+
+	// Reusable resolver with 512 indexed literal paths must not retain patterns
+	// or allocate compiledGlob slices for the indexed literal map.
+	literalCfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: literalFileIgnoresForTest(512),
+	}}
+	literalResolver := NewFileConfigResolver(literalCfg, "/repo", baseRuleCatalog())
+	fm := literalResolver.targetResolver.entries[0].fileIgnores
+	if fm.patterns != nil || fm.compiled != nil || len(fm.steps) != 1 || len(fm.steps[0].literals) != 512 {
+		t.Fatalf("512-literal fileIgnoreMatcher retained unexpected state: patterns=%d compiled=%d steps=%d",
+			len(fm.patterns), len(fm.compiled), len(fm.steps))
+	}
+
+	// One-shot resolvers must never precompile global or entry-local ignore globs.
+	basePath := "packages/core"
+	scopedCfg := RslintConfig{
+		{BasePath: &basePath, Ignores: []string{"dist/**"}},
+		{
+			BasePath: &basePath,
+			Files:    []string{"src/**/*.ts"},
+			Ignores:  []string{"src/generated/**"},
+			Rules:    Rules{"no-console": "error"},
+		},
+	}
+	oneShot := newOneShotConfigTargetResolver(scopedCfg, "/repo", nil)
+	if oneShot.entries[0].ignorePatternGroups[0].compiled != nil {
+		t.Fatal("one-shot resolver unexpectedly precompiled global ignore group")
+	}
+	if oneShot.entries[1].fileIgnores.compiled != nil || oneShot.entries[1].fileIgnores.steps != nil {
+		t.Fatal("one-shot resolver unexpectedly precompiled entry-local fileIgnores")
+	}
+	oneShotGlobal := newOneShotGlobalIgnoreTargetResolver(scopedCfg, "/repo")
+	if oneShotGlobal.entries[0].ignorePatternGroups[0].compiled != nil {
+		t.Fatal("one-shot global-ignore resolver unexpectedly precompiled global ignore group")
+	}
+
+	// Reusable resolvers and GlobalIgnoreMatcher DO precompile non-fallback globs.
+	reusable := newConfigTargetResolver(scopedCfg, "/repo", nil)
+	if len(reusable.entries[0].ignorePatternGroups[0].compiled) != 1 {
+		t.Fatal("reusable resolver did not precompile global ignore group")
+	}
+	if len(reusable.entries[1].fileIgnores.compiled) != 1 {
+		t.Fatal("reusable resolver did not precompile entry-local fileIgnores")
+	}
+
+	// GitPolicy compiles a contents-only rule's subtree projection once and
+	// shares it with compileGitFileRules in both case modes.
+	for _, caseSensitive := range []bool{true, false} {
+		cursor := gitignore.NewCursor("/Repo", caseSensitive)
+		_, gitPatterns := cursor.AppendSourcePatterns("/Repo", "Build/**\n")
+		policy := NewGitPolicy(gitignore.Snapshot{
+			UseCaseSensitive: caseSensitive,
+			Roots:            []string{"/Repo"},
+			Sources:          []gitignore.Source{{Directory: "/Repo", Patterns: gitPatterns}},
+		})
+		source := policy.sources[policy.pathID("/Repo")]
+		if len(source.compiled) != 1 || len(source.fileRules) != 1 {
+			t.Fatalf("caseSensitive=%v: unexpected source state compiled=%d fileRules=%d",
+				caseSensitive, len(source.compiled), len(source.fileRules))
+		}
+		if source.compiled[0] != source.fileRules[0].glob {
+			t.Fatalf("caseSensitive=%v: projection compiledGlob %+v was not shared with fileRule %+v",
+				caseSensitive, source.compiled[0], source.fileRules[0].glob)
+		}
+		if !policy.ignored("/Repo/Build/out.js") {
+			t.Fatalf("caseSensitive=%v: expected /Repo/Build/out.js to be ignored", caseSensitive)
+		}
+		if got := policy.ignored("/Repo/build/out.js"); got != !caseSensitive {
+			t.Fatalf("caseSensitive=%v: /Repo/build/out.js ignored=%v, want %v", caseSensitive, got, !caseSensitive)
 		}
 	}
 }
@@ -858,6 +937,8 @@ func FuzzIgnorePatternCompiledGlobParity(f *testing.F) {
 		{"**/dist/**/*", "dist_old/prefix_dist/dist"},
 		{"**/dist/**/*", "a/dist/sub/"},
 		{"**/a/a/**", "xa/a/a"},
+		{"**/a/a/**", "a/ab/a/a"},
+		{"**/__/**", "src/________________________________/app.ts"},
 	}
 	for _, s := range seeds {
 		f.Add(s[0], s[1])
@@ -890,57 +971,49 @@ func FuzzIgnorePatternCompiledGlobParity(f *testing.F) {
 			a + "//" + b,
 			"x" + a + "/" + a + "/" + b,
 			a + "_old/x" + a + "/" + a,
+			"src/" + strings.Repeat("_", 32) + "/" + b,
 		}
-		for _, pat := range shapes {
-			parsed := ParseIgnorePattern(pat)
-			compiledCS := compileIgnorePattern(IgnorePattern{Glob: pat})
-			compiledCI := compileIgnorePattern(IgnorePattern{Glob: pat, CaseInsensitive: true})
-			literalCS := IgnorePattern{Glob: pat}
-			literalCI := IgnorePattern{Glob: pat, CaseInsensitive: true}
-			mutatedCI := parsed
-			mutatedCI.CaseInsensitive = true
+		csPatterns := make([]IgnorePattern, len(shapes))
+		ciPatterns := make([]IgnorePattern, len(shapes))
+		parsedPatterns := make([]IgnorePattern, len(shapes))
+		for i, pat := range shapes {
+			csPatterns[i] = IgnorePattern{Glob: pat}
+			ciPatterns[i] = IgnorePattern{Glob: pat, CaseInsensitive: true}
+			parsedPatterns[i] = ParseIgnorePattern(pat)
+		}
+		csCompiled := compileIgnorePatternGlobs(csPatterns)
+		ciCompiled := compileIgnorePatternGlobs(ciPatterns)
+		parsedCompiled := compileIgnorePatternGlobs(parsedPatterns)
+		reusableMatcher := newReusableFileIgnoreMatcher(shapes)
+		directMatcher := newOneShotFileIgnoreMatcher(parsedPatterns)
 
-			for _, cand := range candidates {
+		for _, cand := range candidates {
+			for i, pat := range shapes {
 				wantCS := utils.MatchGlob(pat, cand)
-				if got := ignorePatternMatches(compiledCS, cand); got != wantCS {
+				if got := ignorePatternMatchesAt(csPatterns, csCompiled, i, cand); got != wantCS {
 					t.Fatalf("compiledCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 				}
-				if got := ignorePatternMatches(literalCS, cand); got != wantCS {
-					t.Fatalf("literalCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+				if got := ignorePatternMatchesAt(csPatterns, nil, i, cand); got != wantCS {
+					t.Fatalf("nilCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 				}
 
-				wantParsed := utils.MatchGlob(parsed.Glob, cand)
-				if got := ignorePatternMatches(parsed, cand); got != wantParsed {
-					t.Fatalf("parsed(%q -> %q, %q) = %v, want %v", pat, parsed.Glob, cand, got, wantParsed)
+				wantParsed := utils.MatchGlob(parsedPatterns[i].Glob, cand)
+				if got := ignorePatternMatchesAt(parsedPatterns, parsedCompiled, i, cand); got != wantParsed {
+					t.Fatalf("parsed(%q -> %q, %q) = %v, want %v", pat, parsedPatterns[i].Glob, cand, got, wantParsed)
 				}
 
 				wantCI := utils.MatchGlob(strings.ToLower(pat), strings.ToLower(cand))
-				if got := ignorePatternMatches(compiledCI, cand); got != wantCI {
+				if got := ignorePatternMatchesAt(ciPatterns, ciCompiled, i, cand); got != wantCI {
 					t.Fatalf("compiledCI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
 				}
-				if got := ignorePatternMatches(literalCI, cand); got != wantCI {
-					t.Fatalf("literalCI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
-				}
-
-				wantMutatedCI := utils.MatchGlob(strings.ToLower(mutatedCI.Glob), strings.ToLower(cand))
-				if got := ignorePatternMatches(mutatedCI, cand); got != wantMutatedCI {
-					t.Fatalf("mutatedCI(%q -> %q, %q) = %v, want %v", pat, mutatedCI.Glob, cand, got, wantMutatedCI)
-				}
+			}
+			p1 := newFileMatchPath(cand, "")
+			p2 := newFileMatchPath(cand, "")
+			if got, want := reusableMatcher.isIgnored(&p1), directMatcher.isIgnored(&p2); got != want {
+				t.Fatalf("reusableFileIgnoreMatcher(%q) = %v, want %v (shapes=%q)", cand, got, want, shapes)
 			}
 		}
 	})
-}
-
-func TestParseIgnorePatternZeroExtraAllocs(t *testing.T) {
-	allocs := testing.AllocsPerRun(100, func() {
-		p := ParseIgnorePattern("packages/legacy/**/*")
-		if !ignorePatternMatches(p, "packages/legacy/src/index.ts") {
-			t.Fatal("expected match")
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("ParseIgnorePattern + ignorePatternMatches allocated %.1f allocs/op, want 0", allocs)
-	}
 }
 
 func BenchmarkIgnorePatternMatches(b *testing.B) {
@@ -956,6 +1029,7 @@ func BenchmarkIgnorePatternMatches(b *testing.B) {
 		"scripts/internal/build.mjs",
 		"packages/*/.turbo/**",
 	})
+	compiledCS := compileIgnorePatternGlobs(patterns)
 	paths := []string{
 		"packages/core/src/components/Button/Button.tsx",
 		"packages/core/src/components/Button/Button.test.tsx",
@@ -968,7 +1042,7 @@ func BenchmarkIgnorePatternMatches(b *testing.B) {
 		for i := 0; b.Loop(); i++ {
 			path := paths[i&3]
 			for j := range patterns {
-				ignorePatternMatches(patterns[j], path)
+				ignorePatternMatchesAt(patterns, compiledCS, j, path)
 			}
 		}
 	})
@@ -976,14 +1050,14 @@ func BenchmarkIgnorePatternMatches(b *testing.B) {
 	ciPatterns := append([]IgnorePattern(nil), patterns...)
 	for i := range ciPatterns {
 		ciPatterns[i].CaseInsensitive = true
-		ciPatterns[i] = compileIgnorePattern(ciPatterns[i])
 	}
+	compiledCI := compileIgnorePatternGlobs(ciPatterns)
 	b.Run("case_insensitive", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; b.Loop(); i++ {
 			path := paths[i&3]
 			for j := range ciPatterns {
-				ignorePatternMatches(ciPatterns[j], path)
+				ignorePatternMatchesAt(ciPatterns, compiledCI, j, path)
 			}
 		}
 	})
@@ -1009,9 +1083,10 @@ func BenchmarkDirectoryPruningBlockedAboveFloor(b *testing.B) {
 			"packages/deprecated/**",
 			"**/*.generated.ts",
 		})
+		compiled := compileIgnorePatternGlobs(patterns)
 		b.ReportAllocs()
 		for i := 0; b.Loop(); i++ {
-			isDirAbsolutelyBlockedAboveFloor(dirs[i&3], patterns, 1)
+			isDirAbsolutelyBlockedAboveFloorCompiled(dirs[i&3], patterns, compiled, 1)
 		}
 	})
 	b.Run("any_depth_subtrees", func(b *testing.B) {
@@ -1027,9 +1102,37 @@ func BenchmarkDirectoryPruningBlockedAboveFloor(b *testing.B) {
 			"packages/deprecated/**",
 			"vendor/**",
 		})
+		compiled := compileIgnorePatternGlobs(patterns)
 		b.ReportAllocs()
 		for i := 0; b.Loop(); i++ {
-			isDirAbsolutelyBlockedAboveFloor(dirs[i&3], patterns, 1)
+			isDirAbsolutelyBlockedAboveFloorCompiled(dirs[i&3], patterns, compiled, 1)
 		}
 	})
+}
+
+func BenchmarkBuildResolver512IndexedLiterals(b *testing.B) {
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: literalFileIgnoresForTest(512),
+	}}
+	catalog := baseRuleCatalog()
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
+	}
+}
+
+func BenchmarkGetConfigForFile64FallbackIgnores(b *testing.B) {
+	ignores := make([]string, 64)
+	for i := range ignores {
+		ignores[i] = fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i)
+	}
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: ignores,
+	}}
+	b.ReportAllocs()
+	for b.Loop() {
+		cfg.GetConfigForFile("/repo/src/app.ts", "/repo")
+	}
 }

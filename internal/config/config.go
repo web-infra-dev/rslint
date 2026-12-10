@@ -900,8 +900,9 @@ func extractConfigIgnores(config RslintConfig) []IgnorePattern {
 // by tsconfig membership instead.
 func (config RslintConfig) IsFileIgnored(filePath string, cwd string) bool {
 	if configNeedsTargetResolver(config) {
-		return NewGlobalIgnoreMatcher(config, cwd, nil).
-			IgnoresFile(PathIdentity{Path: filePath})
+		return GlobalIgnoreMatcher{
+			resolver: newOneShotGlobalIgnoreTargetResolver(config, cwd),
+		}.IgnoresFile(PathIdentity{Path: filePath})
 	}
 	patterns := extractConfigIgnores(config)
 	if len(patterns) == 0 {
@@ -1092,8 +1093,7 @@ func (path *fileMatchPath) matchesPositive(pattern string) bool {
 type compiledGlobKind uint8
 
 const (
-	compiledGlobUnset compiledGlobKind = iota
-	compiledGlobFallback
+	compiledGlobFallback compiledGlobKind = iota
 	compiledGlobAny
 	compiledGlobLiteral
 	compiledGlobSubtree
@@ -1198,42 +1198,38 @@ func (g compiledGlob) match(candidate string) bool {
 		}
 		return strings.HasSuffix(candidate[len(g.prefix)+1:], g.suffix)
 	case compiledGlobAnyDepthSubtree:
-		for offset := 0; offset <= len(candidate)-len(g.prefix); {
-			idx := strings.Index(candidate[offset:], g.prefix)
-			if idx < 0 {
-				return false
-			}
-			pos := offset + idx
-			if pos == 0 || candidate[pos-1] == '/' {
-				end := pos + len(g.prefix)
-				if end == len(candidate) || candidate[end] == '/' {
-					return true
-				}
-			}
-			offset = pos + 1
-		}
-		return false
+		return hasAnyDepthSegmentMatch(candidate, len(candidate), g.prefix, false)
 	case compiledGlobAnyDepthDirSuffix:
 		minAfter := max(1, len(g.suffix))
 		if len(candidate) < len(g.prefix)+1+minAfter || !strings.HasSuffix(candidate, g.suffix) {
 			return false
 		}
-		searchEnd := len(candidate) - 1 - minAfter
-		for offset := 0; offset <= searchEnd-len(g.prefix); {
-			idx := strings.Index(candidate[offset:searchEnd], g.prefix)
-			if idx < 0 {
-				return false
-			}
-			pos := offset + idx
-			if (pos == 0 || candidate[pos-1] == '/') && candidate[pos+len(g.prefix)] == '/' {
-				return true
-			}
-			offset = pos + 1
-		}
-		return false
+		return hasAnyDepthSegmentMatch(candidate, len(candidate)-1-minAfter, g.prefix, true)
 	default:
 		return utils.MatchGlob(g.prefix, candidate)
 	}
+}
+
+func hasAnyDepthSegmentMatch(candidate string, searchEnd int, lit string, requireTrailingSlash bool) bool {
+	for offset := 0; offset <= searchEnd-len(lit); {
+		idx := strings.Index(candidate[offset:searchEnd], lit)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		if pos == 0 || candidate[pos-1] == '/' {
+			end := pos + len(lit)
+			if (!requireTrailingSlash && end == len(candidate)) || (end < len(candidate) && candidate[end] == '/') {
+				return true
+			}
+		}
+		nextSlash := strings.IndexByte(candidate[pos:searchEnd], '/')
+		if nextSlash < 0 {
+			return false
+		}
+		offset = pos + nextSlash + 1
+	}
+	return false
 }
 
 const maxExpandedSelectorAlts = 32
