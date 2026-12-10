@@ -95,6 +95,72 @@ func TestSchemaMatchesNodeDecoder(t *testing.T) {
 	}
 }
 
+// frameVisitorKeysPath records every schema's child keys and the fallback
+// types for packages/rslint/tests/languages/js/visitor-keys.test.ts, which
+// checks them against @typescript-eslint/visitor-keys and
+// FRAME_FALLBACK_CHILD_KEYS. Comparing with npm packages on the JavaScript
+// side keeps every input of this test in the repository, where the go test
+// result cache tracks it.
+const frameVisitorKeysPath = "testdata/frame_visitor_keys.json"
+
+type frameVisitorKeys struct {
+	FallbackTypes []string            `json:"fallbackTypes"`
+	VisitorKeys   map[string][]string `json:"visitorKeys"`
+}
+
+func TestSchemaVisitorKeysMatchNodeContract(t *testing.T) {
+	want := frameVisitorKeys{
+		FallbackTypes: []string{},
+		VisitorKeys:   make(map[string][]string, len(schemas)),
+	}
+	for name := range fallbackVisitorKeyTypes {
+		if _, ok := typeIDs[name]; !ok {
+			t.Fatalf("fallbackVisitorKeyTypes names unknown schema %s", name)
+		}
+		want.FallbackTypes = append(want.FallbackTypes, name)
+	}
+	slices.Sort(want.FallbackTypes)
+	for id := range schemas {
+		want.VisitorKeys[schemas[id].name] = append([]string{}, schemas[id].visitorKeys...)
+	}
+	if os.Getenv("RSLINT_UPDATE_VISITOR_KEYS") != "" {
+		data, err := json.MarshalIndent(want, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(frameVisitorKeysPath, append(data, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(frameVisitorKeysPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got frameVisitorKeys
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if reflect.DeepEqual(got, want) {
+		return
+	}
+	var drift []string
+	if !slices.Equal(got.FallbackTypes, want.FallbackTypes) {
+		drift = append(drift, fmt.Sprintf("fallbackTypes = %v, want %v", got.FallbackTypes, want.FallbackTypes))
+	}
+	for name, keys := range want.VisitorKeys {
+		if gotKeys, ok := got.VisitorKeys[name]; !ok || !slices.Equal(gotKeys, keys) {
+			drift = append(drift, fmt.Sprintf("%s = %v, want %v", name, gotKeys, keys))
+		}
+	}
+	for name := range got.VisitorKeys {
+		if _, ok := want.VisitorKeys[name]; !ok {
+			drift = append(drift, name+" is not a schema")
+		}
+	}
+	slices.Sort(drift)
+	t.Fatalf("%s drifted from the Go schemas:\n%s\nregenerate it with RSLINT_UPDATE_VISITOR_KEYS=1 go test ./internal/languages/js/estree -run '^TestSchemaVisitorKeysMatchNodeContract$'", frameVisitorKeysPath, strings.Join(drift, "\n"))
+}
+
 func TestSupportedSyntaxAndFrameOwnership(t *testing.T) {
 	t.Run("shebang trivia is projected as comment kind 2 with UTF-16 range", func(t *testing.T) {
 		file := source("/cli.js", "#!/usr/bin/env node 😀\n// trailing\nconst x = 1;\n")
