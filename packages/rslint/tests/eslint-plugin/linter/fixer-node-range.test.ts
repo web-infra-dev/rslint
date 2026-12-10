@@ -932,24 +932,27 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
     expect(p1.map.InlineAdded).toBeUndefined();
   });
 
-  test('PreparedLintContext deep-freezes options, settings, and languageOptions against cross-file plugin mutation', () => {
+  test('PreparedLintContext provides writable file-local options and settings without freezing plugin defaultOptions or leaking mutations across files', () => {
     const observations: Array<{
       file: string;
-      allow: unknown;
+      sortedAllow: string[];
       mode: unknown;
+      strict: unknown;
       reactVersion: unknown;
       globalWin: unknown;
     }> = [];
 
+    const pluginNestedDefaultAllow = ['z', 'a'];
     const mutatingRule = {
       meta: {
-        defaultOptions: [{ allow: ['safe'] }],
+        defaultOptions: [{ allow: pluginNestedDefaultAllow, strict: false }],
         schema: [
           {
             type: 'object',
             properties: {
-              allow: { type: 'array', default: ['safe'] },
+              allow: { type: 'array', default: ['z', 'a'] },
               mode: { type: 'string', default: 'auto' },
+              strict: { type: 'boolean', default: false },
             },
           },
         ],
@@ -963,40 +966,42 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
           ecmaVersion?: unknown;
         };
       }) {
-        const opt0 = ctx.options[0] as { allow: string[]; mode: string };
+        const opt0 = ctx.options[0] as {
+          allow: string[];
+          mode: string;
+          strict: boolean;
+        };
         const react = ctx.settings.react as { version: string };
+
+        // Matches ESLint v10: options and settings are writable per file.
+        expect(Object.isFrozen(ctx.options)).toBe(false);
+        expect(Object.isFrozen(opt0)).toBe(false);
+        expect(Object.isFrozen(opt0.allow)).toBe(false);
+        expect(Object.isFrozen(ctx.settings)).toBe(false);
+        expect(Object.isFrozen(react)).toBe(false);
+        expect(Object.isFrozen(ctx.languageOptions)).toBe(false);
+
+        // In-place sort + push + property writes must succeed locally and
+        // never corrupt the next file or the plugin module's defaultOptions array.
+        opt0.allow.sort();
         observations.push({
           file: ctx.filename,
-          allow: [...opt0.allow],
+          sortedAllow: [...opt0.allow],
           mode: opt0.mode,
+          strict: opt0.strict,
           reactVersion: react.version,
           globalWin: ctx.languageOptions.globals?.window,
         });
 
-        // Both non-throwing Reflect.set (simulating sloppy-mode CJS mutation)
-        // and strict assignment attempts must fail to mutate shared state.
-        expect(Object.isFrozen(ctx.options)).toBe(true);
-        expect(Object.isFrozen(opt0)).toBe(true);
-        expect(Object.isFrozen(opt0.allow)).toBe(true);
-        expect(Object.isFrozen(ctx.settings)).toBe(true);
-        expect(Object.isFrozen(react)).toBe(true);
-        expect(Object.isFrozen(ctx.languageOptions)).toBe(true);
-        expect(Object.isFrozen(ctx.languageOptions.globals)).toBe(true);
-
-        expect(Reflect.set(opt0, 'mode', 'corrupted')).toBe(false);
-        expect(Reflect.set(react, 'version', '0.0.0')).toBe(false);
-        expect(Reflect.set(ctx.languageOptions.globals!, 'window', 'off')).toBe(
-          false,
-        );
-        expect(() => {
-          opt0.allow.push('injected');
-        }).toThrow(TypeError);
+        opt0.allow.push('injected');
+        opt0.mode = 'corrupted';
+        react.version = '0.0.0';
         return {};
       },
     };
 
     // Also include a rule whose in-process `meta.defaultOptions` embeds a
-    // stateful `/g` RegExp to verify per-rule fallback avoids freezing `lastIndex`.
+    // stateful `/g` RegExp to verify each file receives a fresh RegExp with `lastIndex === 0`.
     const statefulRegexRule = {
       meta: {
         defaultOptions: [{ pattern: /alpha/g }],
@@ -1024,11 +1029,13 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
       ]),
     };
 
+    // Override sibling property `strict: true` while leaving `allow` inherited
+    // from `meta.defaultOptions`.
     const prepared = prepareLintContext(
       {
         cwd: '/workspace',
         rules: {
-          'test/mutator': { options: [{}] },
+          'test/mutator': { options: [{ strict: true }] },
           'test/stateful-regex': { options: [] },
         },
         settings: { react: { version: '19.1.0' } },
@@ -1071,21 +1078,98 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
     expect(res2.ruleErrors).toBeUndefined();
     expect(res1.diagnostics.map((d) => d.message)).toEqual(['regex-ok']);
     expect(res2.diagnostics.map((d) => d.message)).toEqual(['regex-ok']);
+    expect(Object.isFrozen(pluginNestedDefaultAllow)).toBe(false);
+    expect(pluginNestedDefaultAllow).toEqual(['z', 'a']);
     expect(observations).toEqual([
       {
         file: 'file1.ts',
-        allow: ['safe'],
+        sortedAllow: ['a', 'z'],
         mode: 'auto',
+        strict: true,
         reactVersion: '19.1.0',
         globalWin: 'readonly',
       },
       {
         file: 'file2.ts',
-        allow: ['safe'],
+        sortedAllow: ['a', 'z'],
         mode: 'auto',
+        strict: true,
         reactVersion: '19.1.0',
         globalWin: 'readonly',
       },
     ]);
+  });
+
+  test('in-process lintFile does not cache frozen globals objects with accessor getters', () => {
+    let reviewGlobalMode: 'readonly' | 'off' = 'readonly';
+    const dynamicFrozenGlobals = Object.freeze({
+      get ReviewGlobal() {
+        return reviewGlobalMode;
+      },
+    });
+
+    const probeGlobalsRule = {
+      create(ctx: {
+        sourceCode: {
+          getScope: (node: unknown) => {
+            set: Map<string, unknown>;
+          };
+        };
+        report: (d: { node: unknown; message: string }) => void;
+      }) {
+        return {
+          Program(node: unknown) {
+            const globalScope = ctx.sourceCode.getScope(node);
+            ctx.report({
+              node,
+              message: String(globalScope.set.has('ReviewGlobal')),
+            });
+          },
+        };
+      },
+    };
+
+    const loadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([['test/globals', probeGlobalsRule]]),
+    };
+
+    const src = 'const x = 1;';
+    const frame = makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length);
+
+    const first = lintFile(
+      {
+        filePath: 'first.js',
+        frame,
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: dynamicFrozenGlobals,
+        },
+        rules: { 'test/globals': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loadedPlugins,
+    );
+    reviewGlobalMode = 'off';
+    const second = lintFile(
+      {
+        filePath: 'second.js',
+        frame,
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: dynamicFrozenGlobals,
+        },
+        rules: { 'test/globals': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loadedPlugins,
+    );
+
+    expect(first.diagnostics.map((d) => d.message)).toEqual(['true']);
+    expect(second.diagnostics.map((d) => d.message)).toEqual(['false']);
   });
 });

@@ -24,6 +24,8 @@
  * as the result field for invalid frame input or abnormal worker failure.
  */
 
+import { types as utilTypes } from 'node:util';
+
 import { getNativeBinding } from '../../native/binding.js';
 import type { PluginFileTypeServices } from '../plugin/type-service-protocol.js';
 import type { PluginFileScope } from '../plugin/plugin-lint-protocol.js';
@@ -194,6 +196,13 @@ type RuleDefinitionLike = {
   create?: (ctx: RuleContext) => Record<string, ListenerFn | ListenerFn[]>;
 };
 
+type OptionTemplateState =
+  | { readonly kind: 'uninitialized' }
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'primitives'; readonly values: readonly unknown[] }
+  | { readonly kind: 'tree'; readonly values: readonly unknown[] }
+  | { readonly kind: 'fallback' };
+
 type PreparedRuleSlot =
   | {
       readonly kind: 'missing';
@@ -204,125 +213,243 @@ type PreparedRuleSlot =
       readonly ruleName: string;
       readonly rule: RuleDefinitionLike;
       readonly userOptions: readonly unknown[];
-      readonly resolvedOptions: readonly unknown[] | undefined;
+      template: OptionTemplateState;
     };
 
+type SettingsTemplateState =
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'tree'; readonly value: Record<string, unknown> }
+  | { readonly kind: 'fallback'; readonly value: Record<string, unknown> };
+
 /**
- * Pre-resolved, deeply-frozen context state reusable across every file task
- * sharing an interned worker context. Eliminates per-file `Object.entries(rules)`,
- * `applyOptionDefaults` cloning/schema traversal, `process.cwd()` lookups, and
- * `languageOptions.globals` re-normalization, while deep-freezing shared
- * `options`, `settings`, and `languageOptions` so plugin mutations cannot leak
- * across files.
+ * Pre-resolved context state reusable across every file task sharing an
+ * interned worker context. Eliminates per-file `Object.entries(rules)`,
+ * repeated JSON-schema default traversal, `process.cwd()` lookups, and
+ * `languageOptions.globals` re-normalization, while materializing writable,
+ * file-local `options`, `settings`, and `languageOptions` wrappers so rules
+ * can mutate `context.options` in place (matching ESLint v10) without leaking
+ * across files or freezing plugin `meta.defaultOptions` exports.
  */
 export interface PreparedLintContext {
   readonly cwd: string;
   readonly rawLanguageOptions: LanguageOptions | undefined;
-  readonly untypedLanguageOptions: LanguageOptions;
-  readonly typedLanguageOptions: LanguageOptions;
-  readonly settings: Record<string, unknown>;
+  readonly settingsTemplate: SettingsTemplateState;
   readonly preparedGlobals: PreparedConfigGlobals;
   readonly ruleSlots: readonly PreparedRuleSlot[];
 }
 
-function canDeepFreezeShareable(value: unknown, seen?: Set<object>): boolean {
+function isPrimitiveOptionValue(value: unknown): boolean {
   if (value === null || value === undefined) return true;
   const t = typeof value;
-  if (t === 'boolean' || t === 'number' || t === 'string' || t === 'bigint') {
-    return true;
-  }
-  if (t !== 'object') {
-    // Functions or symbols (e.g. from a plugin's in-process `meta.defaultOptions`)
-    // are not frozen in place so plugin-owned module exports stay untouched.
-    return false;
-  }
-  const obj = value as object;
+  return t === 'string' || t === 'number' || t === 'boolean' || t === 'bigint';
+}
+
+function isPlainCloneableTree(value: unknown, seen: Set<object>): boolean {
+  if (isPrimitiveOptionValue(value)) return true;
+  if (typeof value !== 'object' || value === null) return false;
+  const obj: object = value;
+  if (utilTypes.isProxy(obj)) return false;
+  if (seen.has(obj)) return false;
+  seen.add(obj);
+
   if (obj instanceof RegExp) {
-    // Stateful `/g` or `/y` RegExps mutate `lastIndex` during `.exec`/`.test`,
-    // so freezing them throws TypeError and sharing them leaks state across files.
     return (
       Object.getPrototypeOf(obj) === RegExp.prototype &&
-      !obj.global &&
-      !obj.sticky &&
       obj.lastIndex === 0 &&
-      Object.keys(obj).length === 0 &&
-      Object.getOwnPropertySymbols(obj).length === 0
+      Object.getOwnPropertySymbols(obj).length === 0 &&
+      Object.getOwnPropertyNames(obj).length === 1
     );
   }
-  const visited = seen ?? new Set<object>();
-  if (visited.has(obj)) return true;
+
   if (Array.isArray(obj)) {
     if (
       Object.getPrototypeOf(obj) !== Array.prototype ||
-      Object.getOwnPropertySymbols(obj).length > 0 ||
-      Object.keys(obj).length !== obj.length
+      Object.getOwnPropertySymbols(obj).length !== 0 ||
+      Object.getOwnPropertyNames(obj).length !== obj.length + 1
     ) {
       return false;
     }
-    visited.add(obj);
     for (let i = 0; i < obj.length; i++) {
       const desc = Object.getOwnPropertyDescriptor(obj, i);
-      if (!desc || desc.get || desc.set) return false;
-      if (!canDeepFreezeShareable(desc.value, visited)) return false;
+      if (
+        !desc ||
+        desc.get !== undefined ||
+        desc.set !== undefined ||
+        !desc.enumerable ||
+        !isPlainCloneableTree(desc.value, seen)
+      ) {
+        return false;
+      }
     }
     return true;
   }
+
   const proto = Object.getPrototypeOf(obj);
-  if (proto !== Object.prototype && proto !== null) {
+  if (
+    (proto !== Object.prototype && proto !== null) ||
+    Object.getOwnPropertySymbols(obj).length !== 0
+  ) {
     return false;
   }
-  if (Object.getOwnPropertySymbols(obj).length > 0) {
-    return false;
-  }
-  visited.add(obj);
-  for (const key of Object.keys(obj)) {
-    const desc = Object.getOwnPropertyDescriptor(obj, key);
-    if (!desc || desc.get || desc.set) return false;
-    if (!canDeepFreezeShareable(desc.value, visited)) return false;
+  const names = Object.getOwnPropertyNames(obj);
+  for (let i = 0; i < names.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(obj, names[i]);
+    if (
+      !desc ||
+      desc.get !== undefined ||
+      desc.set !== undefined ||
+      !desc.enumerable ||
+      !isPlainCloneableTree(desc.value, seen)
+    ) {
+      return false;
+    }
   }
   return true;
 }
 
-function deepFreezeShareable<T>(value: T, seen?: Set<object>): T {
+function clonePlainTree<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value;
-  const obj = value as unknown as object;
-  const visited = seen ?? new Set<object>();
-  if (visited.has(obj)) return value;
-  visited.add(obj);
-  if (obj instanceof RegExp) {
-    return Object.freeze(obj) as unknown as T;
+  if (value instanceof RegExp) {
+    return new RegExp(value.source, value.flags) as unknown as T;
   }
-  if (Array.isArray(obj)) {
-    for (let i = 0; i < obj.length; i++) {
-      deepFreezeShareable(obj[i], visited);
+  if (Array.isArray(value)) {
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) {
+      out[i] = clonePlainTree(value[i]);
     }
-    return Object.freeze(obj) as unknown as T;
+    return out as unknown as T;
   }
-  for (const key of Object.keys(obj)) {
-    deepFreezeShareable((obj as Record<string, unknown>)[key], visited);
+  const proto = Object.getPrototypeOf(value);
+  const out = (proto === null ? Object.create(null) : {}) as Record<
+    string,
+    unknown
+  >;
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const cloned = clonePlainTree((value as Record<string, unknown>)[k]);
+    if (k === '__proto__') {
+      Object.defineProperty(out, k, {
+        value: cloned,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } else {
+      out[k] = cloned;
+    }
   }
-  return Object.freeze(obj) as unknown as T;
+  return out as unknown as T;
 }
 
-const FROZEN_EMPTY_LANGUAGE_OPTIONS: LanguageOptions = Object.freeze({});
+function buildSettingsTemplate(
+  rawSettings: Record<string, unknown> | undefined,
+): SettingsTemplateState {
+  if (rawSettings === undefined) {
+    return { kind: 'empty' };
+  }
+  if (isPlainCloneableTree(rawSettings, new Set<object>())) {
+    if (
+      Object.getPrototypeOf(rawSettings) === Object.prototype &&
+      Object.keys(rawSettings).length === 0
+    ) {
+      return { kind: 'empty' };
+    }
+    return { kind: 'tree', value: clonePlainTree(rawSettings) };
+  }
+  return { kind: 'fallback', value: rawSettings };
+}
+
+function materializeFileSettings(
+  template: SettingsTemplateState,
+): Record<string, unknown> {
+  if (template.kind === 'empty') return {};
+  if (template.kind === 'tree') return clonePlainTree(template.value);
+  try {
+    return structuredClone(template.value);
+  } catch {
+    return { ...template.value };
+  }
+}
+
+function materializeFileLanguageOptions(
+  raw: LanguageOptions | undefined,
+  hasServices: boolean,
+): LanguageOptions | undefined {
+  if (raw === undefined) {
+    return hasServices ? { parserOptions: {} } : undefined;
+  }
+  const rawParserOptions = raw.parserOptions;
+  if (rawParserOptions !== undefined) {
+    return {
+      ...raw,
+      parserOptions: isPlainCloneableTree(rawParserOptions, new Set<object>())
+        ? clonePlainTree(rawParserOptions)
+        : { ...rawParserOptions },
+    };
+  }
+  return hasServices ? { ...raw, parserOptions: {} } : { ...raw };
+}
+
+function materializePreparedRuleOptions(
+  slot: Extract<PreparedRuleSlot, { kind: 'resolved' }>,
+): unknown[] {
+  const state = slot.template;
+  if (state.kind === 'empty') {
+    return [];
+  }
+  if (state.kind === 'primitives') {
+    return state.values.slice();
+  }
+  if (state.kind === 'tree') {
+    return clonePlainTree(state.values) as unknown[];
+  }
+  if (state.kind === 'fallback') {
+    return applyOptionDefaults(
+      slot.userOptions,
+      slot.rule.meta?.schema as never,
+      slot.rule.meta?.defaultOptions,
+    );
+  }
+
+  // Lazy first activation: run inside `lintFileBody` so any throwing getter on
+  // `rule.meta` / `rule.meta.schema` / `rule.meta.defaultOptions` is handled at
+  // the per-task boundary instead of crashing the worker during registration.
+  const computed = applyOptionDefaults(
+    slot.userOptions,
+    slot.rule.meta?.schema as never,
+    slot.rule.meta?.defaultOptions,
+  );
+  if (computed.length === 0) {
+    slot.template = { kind: 'empty' };
+    return computed;
+  }
+  let allPrimitives = true;
+  for (let i = 0; i < computed.length; i++) {
+    if (!isPrimitiveOptionValue(computed[i])) {
+      allPrimitives = false;
+      break;
+    }
+  }
+  if (allPrimitives) {
+    slot.template = { kind: 'primitives', values: computed.slice() };
+    return computed;
+  }
+  if (isPlainCloneableTree(computed, new Set<object>())) {
+    slot.template = { kind: 'tree', values: clonePlainTree(computed) };
+    return computed;
+  }
+  slot.template = { kind: 'fallback' };
+  return computed;
+}
 
 export function prepareLintContext(
   seed: LintContextSeed,
   loadedPlugins: LoadedPlugins,
 ): PreparedLintContext {
   const cwd = seed.cwd || process.cwd();
-  const rawLanguageOptions = seed.languageOptions
-    ? deepFreezeShareable(seed.languageOptions)
-    : undefined;
-  const untypedLanguageOptions =
-    rawLanguageOptions ?? FROZEN_EMPTY_LANGUAGE_OPTIONS;
-  const typedLanguageOptions = rawLanguageOptions?.parserOptions
-    ? rawLanguageOptions
-    : deepFreezeShareable({
-        ...rawLanguageOptions,
-        parserOptions: {},
-      });
-  const settings = deepFreezeShareable(seed.settings ?? {});
+  const rawLanguageOptions = seed.languageOptions;
+  const settingsTemplate = buildSettingsTemplate(seed.settings);
   const preparedGlobals = prepareConfigGlobals(
     rawLanguageOptions?.ecmaVersion,
     rawLanguageOptions?.sourceType,
@@ -333,42 +460,24 @@ export function prepareLintContext(
   for (const [ruleName, cfg] of Object.entries(seed.rules)) {
     const ruleDef = resolveRule(ruleName, loadedPlugins);
     if (ruleDef == null) {
-      ruleSlots.push(Object.freeze({ kind: 'missing', ruleName }));
+      ruleSlots.push({ kind: 'missing', ruleName });
       continue;
     }
-    const rule = ruleDef as RuleDefinitionLike;
-    const rawUserOptions = cfg.options ?? [];
-    const userOptions = canDeepFreezeShareable(rawUserOptions)
-      ? deepFreezeShareable(rawUserOptions)
-      : rawUserOptions;
-    const computed = applyOptionDefaults(
-      userOptions,
-      rule.meta?.schema as never,
-      rule.meta?.defaultOptions,
-    );
-    const resolvedOptions = canDeepFreezeShareable(computed)
-      ? deepFreezeShareable(computed)
-      : undefined;
-    ruleSlots.push(
-      Object.freeze({
-        kind: 'resolved',
-        ruleName,
-        rule,
-        userOptions,
-        resolvedOptions,
-      }),
-    );
+    ruleSlots.push({
+      kind: 'resolved',
+      ruleName,
+      rule: ruleDef,
+      userOptions: cfg.options ?? [],
+      template: { kind: 'uninitialized' },
+    });
   }
-  Object.freeze(ruleSlots);
-  return Object.freeze({
+  return {
     cwd,
     rawLanguageOptions,
-    untypedLanguageOptions,
-    typedLanguageOptions,
-    settings,
+    settingsTemplate,
     preparedGlobals,
     ruleSlots,
-  });
+  };
 }
 
 // End the private native-copy stack frame before rule execution starts. A
@@ -442,8 +551,8 @@ export function lintFile(
 }
 
 /**
- * Worker-internal fast path executing `lintFile` against a pre-computed,
- * deeply-frozen {@link PreparedLintContext}. Kept separate from `lintFile` so
+ * Worker-internal fast path executing `lintFile` against a pre-computed
+ * {@link PreparedLintContext}. Kept separate from `lintFile` so
  * `@rslint/core/eslint-plugin`'s public signature and `.d.ts` remain unchanged.
  */
 export function lintFileWithContext(
@@ -532,9 +641,10 @@ function lintFileBody(
   // directly). Default missing `parserOptions` to `{}` when parser services
   // are attached without writing derived parser flags back into it.
   const languageOptions = preparedCtx
-    ? services
-      ? preparedCtx.typedLanguageOptions
-      : preparedCtx.untypedLanguageOptions
+    ? materializeFileLanguageOptions(
+        preparedCtx.rawLanguageOptions,
+        services !== undefined,
+      )
     : services && !rawLanguageOptions?.parserOptions
       ? { ...rawLanguageOptions, parserOptions: {} }
       : rawLanguageOptions;
@@ -712,8 +822,14 @@ function lintFileBody(
       cwd,
       userOptions,
       resolvedOptions,
-      schema: ruleAny.meta?.schema as never,
-      defaultOptions: ruleAny.meta?.defaultOptions,
+      schema:
+        resolvedOptions === undefined
+          ? (ruleAny.meta?.schema as never)
+          : undefined,
+      defaultOptions:
+        resolvedOptions === undefined
+          ? ruleAny.meta?.defaultOptions
+          : undefined,
       settings,
       // Forward `languageOptions` as-is. The wire shape mirrors
       // ESLint v10 exactly — `ecmaVersion` / `sourceType` / `globals`
@@ -781,6 +897,7 @@ function lintFileBody(
   };
 
   if (preparedCtx !== undefined) {
+    const fileSettings = materializeFileSettings(preparedCtx.settingsTemplate);
     const slots = preparedCtx.ruleSlots;
     for (let i = 0; i < slots.length; i++) {
       const slot = slots[i];
@@ -791,13 +908,14 @@ function lintFileBody(
         });
         continue;
       }
+      const resolvedOptions = materializePreparedRuleOptions(slot);
       activateRule(
         slot.ruleName,
         slot.rule,
         slot.userOptions,
-        slot.resolvedOptions,
+        resolvedOptions,
         preparedCtx.cwd,
-        preparedCtx.settings,
+        fileSettings,
       );
     }
   } else if (rawReq !== undefined) {

@@ -21,6 +21,7 @@
  * `languageOptions`, which Go computes via `GetConfigForFile`).
  */
 
+import { types as utilTypes } from 'node:util';
 import type { ScopeManager as EslintScopeManager } from 'eslint-scope';
 // CJS-only scope analyzers, imported statically so rslib bundles them into the
 // worker (consumers of @rslint/core don't need them at runtime). They run in
@@ -585,6 +586,36 @@ const frozenGlobalsCache = new WeakMap<
   object,
   Map<string, PreparedConfigGlobals>
 >();
+const verifiedFrozenDataGlobals = new WeakSet<object>();
+const rejectedFrozenGlobals = new WeakSet<object>();
+
+function isCacheableFrozenDataGlobals(
+  globals: Record<string, GlobalAccess>,
+): boolean {
+  if (verifiedFrozenDataGlobals.has(globals)) return true;
+  if (rejectedFrozenGlobals.has(globals)) return false;
+  if (utilTypes.isProxy(globals) || !Object.isFrozen(globals)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(globals);
+  if (
+    (proto !== Object.prototype && proto !== null) ||
+    Object.getOwnPropertySymbols(globals).length !== 0
+  ) {
+    rejectedFrozenGlobals.add(globals);
+    return false;
+  }
+  const names = Object.getOwnPropertyNames(globals);
+  for (let i = 0; i < names.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(globals, names[i]);
+    if (!desc || desc.get !== undefined || desc.set !== undefined) {
+      rejectedFrozenGlobals.add(globals);
+      return false;
+    }
+  }
+  verifiedFrozenDataGlobals.add(globals);
+  return true;
+}
 
 function buildPreparedConfigGlobals(
   normalizedVersion: number,
@@ -662,7 +693,7 @@ export function prepareConfigGlobals(
     return cached;
   }
 
-  if (Object.isFrozen(globals)) {
+  if (isCacheableFrozenDataGlobals(globals)) {
     let byVariant = frozenGlobalsCache.get(globals);
     let cached = byVariant?.get(variantKey);
     if (!cached) {

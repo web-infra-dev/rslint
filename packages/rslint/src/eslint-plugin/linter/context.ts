@@ -101,9 +101,9 @@ export interface CreateContextOptions {
   /** Raw user options (before schema defaults). */
   userOptions: readonly unknown[];
   /**
-   * Pre-normalized, deeply-frozen options array computed once for an interned
-   * worker context. When supplied, `createRuleContext` skips per-file
-   * `applyOptionDefaults` cloning and schema filling.
+   * Pre-normalized, writable file-local options array materialized from an
+   * interned worker context template. When supplied, `createRuleContext` skips
+   * per-file `applyOptionDefaults` schema traversal.
    */
   resolvedOptions?: readonly unknown[];
   /** rule.meta.schema for default-filling user options. */

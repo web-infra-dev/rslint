@@ -47,6 +47,7 @@ import type {
 import {
   HOST_MAX_CONTEXTS,
   SLOT_MAX_CONTEXTS,
+  clonePlainContextValue,
   isStandardLintTask,
   lruGet,
   lruSet,
@@ -1036,24 +1037,29 @@ export class WorkerPool {
     return id;
   }
 
-  private resolveInternedContext(
-    task: LintTask,
-    memo: WeakMap<object, string | null>,
-  ): HostContextEntry | undefined {
-    const canonicalKey = tryCanonicalizeTaskContext(task, memo);
+  private resolveInternedContext(task: LintTask): HostContextEntry | undefined {
+    const canonicalKey = tryCanonicalizeTaskContext(task);
     if (canonicalKey === null) return undefined;
     const existing = lruGet(this.hostContexts, canonicalKey);
     if (existing !== undefined) return existing;
     const contextId = this.nextContextId++;
+    // Store an owned deep clone of the validated plain-data config tree so
+    // post-call mutations by the caller cannot alter later worker registrations.
     const entry: HostContextEntry = {
       canonicalKey,
       wire: {
         contextId,
         configKey: task.configKey,
         cwd: task.cwd,
-        rules: task.rules,
-        languageOptions: task.languageOptions,
-        settings: task.settings,
+        rules: clonePlainContextValue(task.rules),
+        languageOptions:
+          task.languageOptions === undefined
+            ? undefined
+            : clonePlainContextValue(task.languageOptions),
+        settings:
+          task.settings === undefined
+            ? undefined
+            : clonePlainContextValue(task.settings),
       },
     };
     lruSet(this.hostContexts, canonicalKey, entry, HOST_MAX_CONTEXTS);
@@ -1223,7 +1229,6 @@ export class WorkerPool {
     // so callers can cancel before the task ever hits a worker.
     const candidateWave = ++this.nextWaveId;
     let enqueuedUncancelled = 0;
-    const batchMemo = new WeakMap<object, string | null>();
     let lastRefTask: LintTask | undefined;
     let lastRefEntry: HostContextEntry | undefined;
     const promises = tasks.map(
@@ -1268,6 +1273,7 @@ export class WorkerPool {
           if (!q.cancelled) {
             enqueuedUncancelled++;
             if (
+              onTaskDispatched === undefined &&
               lastRefTask !== undefined &&
               lastRefEntry !== undefined &&
               task.configKey === lastRefTask.configKey &&
@@ -1279,9 +1285,9 @@ export class WorkerPool {
             ) {
               q.internedContext = lastRefEntry;
             } else {
-              const entry = this.resolveInternedContext(task, batchMemo);
+              const entry = this.resolveInternedContext(task);
               q.internedContext = entry;
-              if (entry !== undefined) {
+              if (onTaskDispatched === undefined && entry !== undefined) {
                 lastRefTask = task;
                 lastRefEntry = entry;
               }
