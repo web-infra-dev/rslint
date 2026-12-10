@@ -93,10 +93,15 @@ type duplicateGroup struct {
 
 // processScope collects and checks duplicate imports within a single scope (statement list).
 func processScope(resolver *importResolver, statements []*ast.Node) {
-	// The four categories mirror the ESLint rule's import maps. Maps are
-	// allocated lazily because most scopes use only one category (or none).
-	var imports [importCategoryCount]importMap
-	var moduleDeclarations []*ast.Node
+	// Bucket imports by ESLint's four categories first so categories with fewer
+	// than two declarations skip module resolution and map allocation entirely.
+	var categoryBacking [importCategoryCount][8]*ast.Node
+	var categoryStmts [importCategoryCount][]*ast.Node
+	for i := range categoryStmts {
+		categoryStmts[i] = categoryBacking[i][:0]
+	}
+	var moduleDeclBacking [4]*ast.Node
+	moduleDeclarations := moduleDeclBacking[:0]
 
 	for _, stmt := range statements {
 		if stmt.Kind == ast.KindModuleDeclaration {
@@ -108,44 +113,54 @@ func processScope(resolver *importResolver, statements []*ast.Node) {
 		}
 
 		importDecl := stmt.AsImportDeclaration()
-		if importDecl.ModuleSpecifier == nil {
-			continue
-		}
-
-		resolved := resolver.resolve(importDecl)
-		if resolved.path == "" {
+		if importDecl.ModuleSpecifier == nil || !ast.IsStringLiteralLike(importDecl.ModuleSpecifier) {
 			continue
 		}
 
 		category := getImportCategory(importDecl, resolver.opts)
-		importMap := &imports[category]
-		if importMap.entries == nil {
-			importMap.entries = make(map[string]importEntry)
-		}
-
-		attributes := modules.SourceFromSpecifier(importDecl.ModuleSpecifier).Attributes()
-		identity := resolved.path + "\x00" + resolved.resourceSuffix + "\x00" + resolved.typePath + "\x00" + attributes.Key()
-		entry, exists := importMap.entries[identity]
-		if !exists {
-			importMap.entries[identity] = importEntry{first: stmt}
-			continue
-		}
-		if entry.groupIndex == 0 {
-			importMap.groups = append(importMap.groups, duplicateGroup{
-				module: resolved.path,
-				first:  entry.first,
-				rest:   []*ast.Node{stmt},
-			})
-			entry.groupIndex = len(importMap.groups)
-			importMap.entries[identity] = entry
-			continue
-		}
-		group := &importMap.groups[entry.groupIndex-1]
-		group.rest = append(group.rest, stmt)
+		categoryStmts[category] = append(categoryStmts[category], stmt)
 	}
 
-	for i := range imports {
-		checkImports(resolver, imports[i])
+	for category := range categoryStmts {
+		stmts := categoryStmts[category]
+		if len(stmts) < 2 {
+			continue
+		}
+
+		imports := importMap{
+			entries: make(map[string]importEntry, len(stmts)),
+		}
+		for _, stmt := range stmts {
+			importDecl := stmt.AsImportDeclaration()
+			resolved := resolver.resolve(importDecl)
+			if resolved.path == "" {
+				continue
+			}
+
+			attributes := modules.SourceFromSpecifier(importDecl.ModuleSpecifier).Attributes()
+			identity := resolved.path + "\x00" + resolved.resourceSuffix + "\x00" + resolved.typePath + "\x00" + attributes.Key()
+			entry, exists := imports.entries[identity]
+			if !exists {
+				imports.entries[identity] = importEntry{first: stmt}
+				continue
+			}
+			if entry.groupIndex == 0 {
+				imports.groups = append(imports.groups, duplicateGroup{
+					module: resolved.path,
+					first:  entry.first,
+					rest:   []*ast.Node{stmt},
+				})
+				entry.groupIndex = len(imports.groups)
+				imports.entries[identity] = entry
+				continue
+			}
+			group := &imports.groups[entry.groupIndex-1]
+			group.rest = append(group.rest, stmt)
+		}
+
+		if len(imports.groups) > 0 {
+			checkImports(resolver, imports)
+		}
 	}
 
 	for _, declaration := range moduleDeclarations {
@@ -207,15 +222,34 @@ type moduleIdentity struct {
 }
 
 type importResolver struct {
-	ctx            rule.RuleContext
-	opts           ruleOptions
-	sourceText     string
-	normalMode     core.ResolutionMode
-	hasNormalMode  bool
-	commentsKnown  bool
-	hasComments    bool
-	commentFactory *ast.NodeFactory
-	pathAliases    *moduleresolver.PathAliasResolver
+	ctx                 rule.RuleContext
+	opts                ruleOptions
+	sourceText          string
+	normalMode          core.ResolutionMode
+	hasNormalMode       bool
+	commentsKnown       bool
+	hasComments         bool
+	commentFactory      *ast.NodeFactory
+	pathAliases         *moduleresolver.PathAliasResolver
+	importerFile        string
+	importerDir         string
+	importerDirMismatch bool
+	importerResolved    bool
+}
+
+func (r *importResolver) importerIdentity() (fileName, dir string, dirMismatch bool) {
+	if !r.importerResolved {
+		rawFileName := r.ctx.SourceFile.FileName().AsString()
+		fileName = r.physicalPath(rawFileName)
+		dir = tspath.GetDirectoryPath(fileName)
+		dirMismatch = dir != r.physicalPath(tspath.GetDirectoryPath(rawFileName))
+		r.importerFile = fileName
+		r.importerDir = dir
+		r.importerDirMismatch = dirMismatch
+		r.importerResolved = true
+		return fileName, dir, dirMismatch
+	}
+	return r.importerFile, r.importerDir, r.importerDirMismatch
 }
 
 type runtimeOptionsKey struct{ mode core.ResolutionMode }
@@ -278,8 +312,8 @@ func (r *importResolver) resolveExistingFile(sourcePath string) (string, bool) {
 	if !r.ctx.Program().IsValid() || !tspath.IsExternalModuleNameRelative(sourcePath) {
 		return "", false
 	}
-	fileName := r.physicalPath(r.ctx.SourceFile.FileName().AsString())
-	filePath := tspath.ResolvePath(tspath.GetDirectoryPath(fileName), sourcePath)
+	_, importerDir, _ := r.importerIdentity()
+	filePath := tspath.ResolvePath(importerDir, sourcePath)
 	if !r.ctx.Program().FileExists(filePath) {
 		return "", false
 	}
@@ -370,7 +404,7 @@ func (r *importResolver) resolveModule(importDecl *ast.ImportDeclaration, source
 	if !program.IsValid() {
 		return moduleIdentity{}, false
 	}
-	fileName := r.physicalPath(r.ctx.SourceFile.FileName().AsString())
+	fileName, _, dirMismatch := r.importerIdentity()
 	relative := tspath.IsExternalModuleNameRelative(sourcePath)
 	if !relative && !r.hasPathAlias(importDecl, sourcePath) || relative && mode == core.ResolutionModeCommonJS {
 		// Package entry points can share declarations while loading distinct
@@ -390,7 +424,7 @@ func (r *importResolver) resolveModule(importDecl *ast.ImportDeclaration, source
 
 	// A symlinked importer can run from a different directory than the one
 	// used by the compiler cache. That cache cannot prove runtime identity.
-	if tspath.GetDirectoryPath(fileName) != r.physicalPath(tspath.GetDirectoryPath(r.ctx.SourceFile.FileName().AsString())) {
+	if dirMismatch {
 		return moduleIdentity{}, false
 	}
 

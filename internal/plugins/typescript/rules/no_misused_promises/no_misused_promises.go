@@ -3,7 +3,6 @@ package no_misused_promises
 import (
 	_ "embed"
 	"fmt"
-	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -14,17 +13,38 @@ import (
 //go:embed no_misused_promises.schema.json
 var schemaJSON []byte
 
+// Keyword and string literal expressions resolve in tsgo without numeric text
+// parsing, sub-expression evaluation, anonymous object/template construction,
+// or contextual type queries.
+func isIntrinsicLiteralExpression(expr *ast.Node) bool {
+	if expr == nil {
+		return false
+	}
+	expr = ast.SkipParentheses(expr)
+	switch expr.Kind {
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
+		return true
+	default:
+		return false
+	}
+}
+
 // Unknown expressions, spreads and assertions keep the callee-first path.
-// These literal forms usually make checking the arguments cheaper instead.
+// For call arguments, these literal and unary forms usually make checking the
+// arguments cheaper than resolving all callee signatures first.
 func preferArgumentTypeCheck(arguments []*ast.Node) bool {
 	for _, argument := range arguments {
-		argument = ast.SkipParentheses(argument)
-		switch argument.Kind {
-		case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
-			ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
-			ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression,
-			ast.KindObjectLiteralExpression, ast.KindVoidExpression,
-			ast.KindTypeOfExpression, ast.KindDeleteExpression:
+		if isIntrinsicLiteralExpression(argument) {
+			continue
+		}
+		if argument == nil {
+			return false
+		}
+		switch ast.SkipParentheses(argument).Kind {
+		case ast.KindNumericLiteral, ast.KindBigIntLiteral,
+			ast.KindTemplateExpression, ast.KindObjectLiteralExpression,
+			ast.KindVoidExpression, ast.KindTypeOfExpression, ast.KindDeleteExpression:
 			continue
 		default:
 			return false
@@ -167,16 +187,34 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			node *ast.Node,
 			t *checker.Type,
 		) bool {
-			return utils.Some(utils.GetCallSignatures(ctx.TypeChecker, t), func(sig *checker.Signature) bool {
-				return utils.IsThenableType(ctx.TypeChecker, node, checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, sig))
-			})
+			for _, sig := range utils.GetCallSignatures(ctx.TypeChecker, t) {
+				if utils.IsThenableType(ctx.TypeChecker, node, checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, sig)) {
+					return true
+				}
+			}
+			return false
+		}
+
+		isThenableReturningFunctionType := func(
+			node *ast.Node,
+			t *checker.Type,
+		) bool {
+			if utils.IsUnionType(t) {
+				for _, part := range t.Types() {
+					if anySignatureIsThenableType(node, part) {
+						return true
+					}
+				}
+				return false
+			}
+			return anySignatureIsThenableType(node, t)
 		}
 
 		returnsThenable := func(node *ast.Node) bool {
-			t := checker.Checker_getApparentType(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(node))
-			return utils.Some(utils.UnionTypeParts(t), func(t *checker.Type) bool {
-				return anySignatureIsThenableType(node, t)
-			})
+			return isThenableReturningFunctionType(
+				node,
+				checker.Checker_getApparentType(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(node)),
+			)
 		}
 
 		checkArrayPredicates := func(node *ast.Node) {
@@ -329,8 +367,8 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			t *checker.Type,
 		) bool {
 			hadVoidReturn := false
-			for _, t := range utils.UnionTypeParts(t) {
-				for _, sig := range utils.GetCallSignatures(ctx.TypeChecker, t) {
+			checkPart := func(part *checker.Type) bool {
+				for _, sig := range utils.GetCallSignatures(ctx.TypeChecker, part) {
 					returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, sig)
 					// If a certain positional argument accepts both thenable and void returns,
 					// a promise-returning function is valid
@@ -340,6 +378,18 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 
 					hadVoidReturn = hadVoidReturn || utils.IsTypeFlagSet(returnType, checker.TypeFlagsVoid)
 				}
+				return true
+			}
+			if utils.IsUnionType(t) {
+				for _, part := range t.Types() {
+					if !checkPart(part) {
+						return false
+					}
+				}
+				return hadVoidReturn
+			}
+			if !checkPart(t) {
+				return false
 			}
 			return hadVoidReturn
 		}
@@ -376,6 +426,19 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			}
 			expressionContainer := node.Initializer.AsJsxExpression()
 			expression := expressionContainer.Expression
+			if expression == nil {
+				return
+			}
+			if isIntrinsicLiteralExpression(expression) {
+				if !returnsThenable(expression) {
+					return
+				}
+				contextualType := checker.Checker_getContextualType(ctx.TypeChecker, node.Initializer, checker.ContextFlagsNone)
+				if contextualType != nil && isVoidReturningFunctionType(node.Initializer, contextualType) {
+					ctx.ReportNode(node.Initializer, buildVoidReturnAttributeMessage())
+				}
+				return
+			}
 			contextualType := checker.Checker_getContextualType(ctx.TypeChecker, node.Initializer, checker.ContextFlagsNone)
 			if contextualType != nil && isVoidReturningFunctionType(node.Initializer, contextualType) && returnsThenable(expression) {
 				ctx.ReportNode(node.Initializer, buildVoidReturnAttributeMessage())
@@ -388,50 +451,11 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
-		isThenableReturningFunctionType := func(
-			node *ast.Node,
-			t *checker.Type,
-		) bool {
-			return utils.Some(utils.UnionTypeParts(t), func(t *checker.Type) bool {
-				return anySignatureIsThenableType(node, t)
-			})
-		}
-
-		var checkThenableOrVoidArgument func(
-			node *ast.Expression,
-			t *checker.Type,
-			index int,
-			thenableReturnIndices *[]int,
-			voidReturnIndices *[]int,
+		const (
+			argTouched uint8 = 1 << iota
+			argVoid
+			argThenable
 		)
-		checkThenableOrVoidArgument = func(
-			node *ast.Expression,
-			t *checker.Type,
-			index int,
-			thenableReturnIndices *[]int,
-			voidReturnIndices *[]int,
-		) {
-			if isThenableReturningFunctionType(node.Expression(), t) {
-				(*thenableReturnIndices) = append(*thenableReturnIndices, index)
-			} else if isVoidReturningFunctionType(node.Expression(), t) &&
-				// If a certain argument accepts both thenable and void returns,
-				// a promise-returning function is valid
-				!slices.Contains(*thenableReturnIndices, index) {
-
-				(*voidReturnIndices) = append(*voidReturnIndices, index)
-			}
-			contextualType := checker.Checker_getContextualTypeForArgumentAtIndex(ctx.TypeChecker, node, index)
-
-			if contextualType != t {
-				checkThenableOrVoidArgument(
-					node,
-					contextualType,
-					index,
-					thenableReturnIndices,
-					voidReturnIndices,
-				)
-			}
-		}
 
 		// Get the positions of arguments which are void functions (and not also
 		// thenable functions). These are the candidates for the void-return check at
@@ -442,82 +466,205 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 		voidFunctionArguments := func(
 			node *ast.Expression,
 		) []int {
-			// 'new' can be used without any arguments, as in 'let b = new Object;'
-			// In this case, there are no argument positions to check, so return early.
-			if node.Arguments() == nil {
-				return []int{}
+			args := node.Arguments()
+			if len(args) == 0 {
+				return nil
 			}
-			thenableReturnIndices := []int{}
-			voidReturnIndices := []int{}
-			t := ctx.TypeChecker.GetTypeAtLocation(node.Expression())
+			callee := node.Expression()
+
+			var statesStack [8]uint8
+			var seenTypeStack [8]*checker.Type
+			states := statesStack[:0]
+			seenType := seenTypeStack[:0]
+			ensureIndex := func(maxIndex int) {
+				needed := maxIndex + 1
+				if needed <= len(states) {
+					return
+				}
+				if needed <= cap(states) {
+					states = states[:needed]
+					seenType = seenType[:needed]
+					return
+				}
+				newCap := min(max(needed, cap(states)*2), len(args))
+				nextStates := make([]uint8, needed, newCap)
+				copy(nextStates, states)
+				states = nextStates
+				nextSeen := make([]*checker.Type, needed, newCap)
+				copy(nextSeen, seenType)
+				seenType = nextSeen
+			}
+
+			classifyTypeMask := func(paramType *checker.Type, currentState uint8) uint8 {
+				if paramType == nil || currentState&argThenable != 0 {
+					return 0
+				}
+				if isThenableReturningFunctionType(callee, paramType) {
+					return argThenable
+				}
+				if currentState&argVoid == 0 && isVoidReturningFunctionType(callee, paramType) {
+					return argVoid
+				}
+				return 0
+			}
+
+			recordAndClassify := func(paramType *checker.Type, argIndex int) {
+				ensureIndex(argIndex)
+				state := states[argIndex] | argTouched
+				if paramType == nil || paramType == seenType[argIndex] || state&argThenable != 0 {
+					states[argIndex] = state
+					return
+				}
+				seenType[argIndex] = paramType
+				states[argIndex] = state | classifyTypeMask(paramType, state)
+			}
+
+			t := ctx.TypeChecker.GetTypeAtLocation(callee)
 
 			// We can't use checker.getResolvedSignature because it prefers an early '() => void' over a later '() => Promise<void>'
 			// See https://github.com/microsoft/TypeScript/issues/48077
 
-			for _, subType := range utils.UnionTypeParts(t) {
+			var unionPartsStack [1]*checker.Type
+			var subTypes []*checker.Type
+			if utils.IsUnionType(t) {
+				subTypes = t.Types()
+			} else {
+				unionPartsStack[0] = t
+				subTypes = unionPartsStack[:]
+			}
+
+			isCall := ast.IsCallExpression(node)
+			for _, subType := range subTypes {
 				// Standard function calls and `new` have two different types of signatures
 				var signatures []*checker.Signature
-				if ast.IsCallExpression(node) {
+				if isCall {
 					signatures = utils.GetCallSignatures(ctx.TypeChecker, subType)
 				} else {
 					signatures = utils.GetConstructSignatures(ctx.TypeChecker, subType)
 				}
+				if len(args) > len(statesStack) {
+					maxFixed := 0
+					for _, signature := range signatures {
+						params := checker.Signature_parameters(signature)
+						fixedCount := len(params)
+						if fixedCount > 0 {
+							lastDecl := params[fixedCount-1].ValueDeclaration()
+							if signature.HasRestParameter() || (lastDecl != nil && utils.IsRestParameterDeclaration(lastDecl)) {
+								fixedCount--
+							}
+							if fixedCount > maxFixed {
+								maxFixed = fixedCount
+							}
+						}
+					}
+					if fixedInspected := min(len(args), maxFixed); fixedInspected > 0 {
+						ensureIndex(fixedInspected - 1)
+					}
+				}
 				for _, signature := range signatures {
 					for index, parameter := range checker.Signature_parameters(signature) {
+						if index >= len(args) {
+							break
+						}
 						decl := parameter.ValueDeclaration()
-						t := ctx.TypeChecker.GetTypeOfSymbolAtLocation(parameter, node.Expression())
+						paramType := ctx.TypeChecker.GetTypeOfSymbolAtLocation(parameter, callee)
 
 						// If this is a array 'rest' parameter, check all of the argument indices
 						// from the current argument to the end.
 						if decl != nil && utils.IsRestParameterDeclaration(decl) {
-							if checker.Checker_isArrayType(ctx.TypeChecker, t) {
+							if checker.Checker_isArrayType(ctx.TypeChecker, paramType) {
 								// Unwrap 'Array<MaybeVoidFunction>' to 'MaybeVoidFunction',
 								// so that we'll handle it in the same way as a non-rest
-								// 'param: MaybeVoidFunction'
-								t = checker.Checker_getTypeArguments(ctx.TypeChecker, t)[0]
-								for i := index; i < len(node.Arguments()); i++ {
-									checkThenableOrVoidArgument(
-										node,
-										t,
-										i,
-										&thenableReturnIndices,
-										&voidReturnIndices,
-									)
+								// 'param: MaybeVoidFunction'. Classify elemType once for the
+								// entire variadic tail instead of once per passed argument.
+								ensureIndex(len(args) - 1)
+								elemType := checker.Checker_getTypeArguments(ctx.TypeChecker, paramType)[0]
+								mask := argTouched
+								if elemType != nil {
+									needsCheck := false
+									needVoidCheck := false
+									for i := index; i < len(args); i++ {
+										if states[i]&argThenable == 0 && seenType[i] != elemType {
+											needsCheck = true
+											if states[i]&argVoid == 0 {
+												needVoidCheck = true
+												break
+											}
+										}
+									}
+									if needsCheck {
+										if isThenableReturningFunctionType(callee, elemType) {
+											mask |= argThenable
+										} else if needVoidCheck && isVoidReturningFunctionType(callee, elemType) {
+											mask |= argVoid
+										}
+									}
+									for i := index; i < len(args); i++ {
+										if states[i]&argThenable == 0 {
+											seenType[i] = elemType
+										}
+										states[i] |= mask
+									}
+								} else {
+									for i := index; i < len(args); i++ {
+										states[i] |= argTouched
+									}
 								}
-							} else if checker.IsTupleType(t) {
+							} else if checker.IsTupleType(paramType) {
 								// Check each type in the tuple - for example, [boolean, () => void] would
 								// add the index of the second tuple parameter to 'voidReturnIndices'
-								typeArgs := checker.Checker_getTypeArguments(ctx.TypeChecker, t)
-								for i := index; i < len(node.Arguments()) && i-index < len(typeArgs); i++ {
-									checkThenableOrVoidArgument(
-										node,
-										typeArgs[i-index],
-										i,
-										&thenableReturnIndices,
-										&voidReturnIndices,
-									)
+								typeArgs := checker.Checker_getTypeArguments(ctx.TypeChecker, paramType)
+								end := min(len(args), index+len(typeArgs))
+								if end > index {
+									ensureIndex(end - 1)
+									for i := index; i < end; i++ {
+										recordAndClassify(typeArgs[i-index], i)
+									}
 								}
 							}
 						} else {
-							checkThenableOrVoidArgument(
-								node,
-								t,
-								index,
-								&thenableReturnIndices,
-								&voidReturnIndices,
-							)
+							recordAndClassify(paramType, index)
 						}
 					}
 				}
 			}
 
-			for _, index := range thenableReturnIndices {
-				at := slices.Index(voidReturnIndices, index)
-				if at >= 0 {
-					voidReturnIndices = slices.Delete(voidReturnIndices, at, at+1)
-				}
+			if len(states) == 0 {
+				return nil
 			}
 
+			var lastContextualType *checker.Type
+			var lastContextualMask uint8
+			for i, state := range states {
+				if state&(argTouched|argThenable) != argTouched {
+					continue
+				}
+				contextualType := checker.Checker_getContextualTypeForArgumentAtIndex(ctx.TypeChecker, node, i)
+				if contextualType == nil || contextualType == seenType[i] {
+					continue
+				}
+				if contextualType != lastContextualType {
+					lastContextualType = contextualType
+					lastContextualMask = classifyTypeMask(contextualType, 0)
+				}
+				states[i] = state | lastContextualMask
+			}
+
+			voidCount := 0
+			for _, state := range states {
+				if state&(argVoid|argThenable) == argVoid {
+					voidCount++
+				}
+			}
+			if voidCount == 0 {
+				return nil
+			}
+			voidReturnIndices := make([]int, 0, voidCount)
+			for i, state := range states {
+				if state&(argVoid|argThenable) == argVoid {
+					voidReturnIndices = append(voidReturnIndices, i)
+				}
+			}
 			return voidReturnIndices
 		}
 
@@ -543,11 +690,15 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 		checkArguments := func(
 			node *ast.Expression,
 		) {
-			if preferArgumentTypeCheck(node.Arguments()) {
+			args := node.Arguments()
+			if len(args) == 0 {
+				return
+			}
+			if preferArgumentTypeCheck(args) {
 				// Literal forms are usually non-callable, but global primitive
 				// augmentation can add signatures. The checker remains authoritative.
 				possible := false
-				for _, argument := range node.Arguments() {
+				for _, argument := range args {
 					if returnsThenable(argument) {
 						possible = true
 						break
@@ -561,15 +712,8 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			voidArgs := voidFunctionArguments(node)
-			if len(voidArgs) == 0 {
-				return
-			}
-
-			for index, argument := range node.Arguments() {
-				if !slices.Contains(voidArgs, index) {
-					continue
-				}
+			for _, index := range voidFunctionArguments(node) {
+				argument := args[index]
 				if returnsThenable(argument) {
 					ctx.ReportNode(argument, buildVoidReturnArgumentMessage())
 				}
@@ -774,14 +918,10 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			}
 
 			// syntactically ignore some known-good cases to avoid touching type info
-			functionNode := (func() *ast.Node {
-				current := node.Parent
-				for current != nil && !ast.IsFunctionLike(current) {
-					current = current.Parent
-				}
-				return current
-			})()
-
+			functionNode := node.Parent
+			for functionNode != nil && !ast.IsFunctionLike(functionNode) {
+				functionNode = functionNode.Parent
+			}
 			if functionNode == nil {
 				return
 			}
