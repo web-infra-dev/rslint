@@ -123,7 +123,7 @@ func buildOrderedFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 		literalSteps++
 
 		end := index
-		for end < total && canBePositiveFileIgnoreLiteralRaw(raw[end]) {
+		for end < total && isPositiveFileIgnoreLiteralRaw(raw[end]) {
 			end++
 		}
 		literals := make(map[string]struct{}, minimumLiteralRun+(end-index))
@@ -161,8 +161,6 @@ func buildOrderedFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 		var owned []IgnorePattern
 		if retainedHeap == nil {
 			owned = slices.Clone(retainedStack[:retainedCount])
-		} else if cap(retainedHeap) > len(retainedHeap)*2 {
-			owned = slices.Clone(retainedHeap)
 		} else {
 			owned = retainedHeap
 		}
@@ -180,8 +178,6 @@ func buildOrderedFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 	if retainedCount > 0 {
 		if retainedHeap == nil {
 			base = slices.Clone(retainedStack[:retainedCount])
-		} else if cap(retainedHeap) > retainedCount*2 {
-			base = slices.Clone(retainedHeap)
 		} else {
 			base = retainedHeap
 		}
@@ -199,7 +195,7 @@ func buildOrderedFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 			steps[i] = fileIgnoreStep{literals: ps.literals}
 			continue
 		}
-		seg := base[ps.start:ps.end:ps.end]
+		seg := base[ps.start:ps.end]
 		steps[i] = fileIgnoreStep{
 			patterns: seg,
 			compiled: compileIgnorePatternGlobs(seg),
@@ -212,7 +208,7 @@ func estimateRemainingRetained(raw []string) int {
 	retained := 0
 	run := 0
 	for _, s := range raw {
-		if canBePositiveFileIgnoreLiteralRaw(s) {
+		if isPositiveFileIgnoreLiteralRaw(s) {
 			run++
 			continue
 		}
@@ -220,9 +216,7 @@ func estimateRemainingRetained(raw []string) int {
 			retained += run
 		}
 		run = 0
-		if !strings.Contains(s, "..") {
-			retained++
-		}
+		retained++
 	}
 	if run < minimumLiteralRun {
 		retained += run
@@ -230,16 +224,47 @@ func estimateRemainingRetained(raw []string) int {
 	return retained
 }
 
-// canBePositiveFileIgnoreLiteralRaw conservatively classifies a raw entry
-// without allocating a normalized path. Because tspath.NormalizePath only
-// rewrites ASCII separators and dot segments, every entry accepted here is
-// guaranteed to parse into a positive literal while every glob, negation,
-// invalid UTF-8 sequence, or replacement rune stops lookahead immediately.
-func canBePositiveFileIgnoreLiteralRaw(raw string) bool {
-	if strings.HasPrefix(raw, "!") || strings.ContainsAny(raw, "*?[]{}") {
+// isPositiveFileIgnoreLiteralRaw reports whether ParseIgnorePattern(raw)
+// produces a positive literal, avoiding heap path normalization unless a parent
+// ".." segment precedes a clean suffix and may collapse earlier metacharacters.
+func isPositiveFileIgnoreLiteralRaw(raw string) bool {
+	if strings.HasPrefix(raw, "!") {
 		return false
 	}
-	return utf8.ValidString(raw) && !strings.ContainsRune(raw, utf8.RuneError)
+	if hasCleanLiteralText(raw) {
+		return true
+	}
+	end := lastParentDirSegmentEnd(raw)
+	if end < 0 || !hasCleanLiteralText(raw[end:]) {
+		return false
+	}
+	return isPositiveFileIgnoreLiteral(ParseIgnorePattern(raw))
+}
+
+func hasCleanLiteralText(s string) bool {
+	return !strings.ContainsAny(s, "*?[]{}") && utf8.ValidString(s) && !strings.ContainsRune(s, utf8.RuneError)
+}
+
+func lastParentDirSegmentEnd(s string) int {
+	for limit := len(s); limit >= 2; {
+		i := strings.LastIndex(s[:limit], "..")
+		if i < 0 {
+			return -1
+		}
+		end := i + 2
+		rightOK := end == len(s) || s[end] == '/' || s[end] == '\\'
+		leftOK := i == 0 || s[i-1] == '/' || s[i-1] == '\\' ||
+			(i == 2 && s[1] == ':' && isASCIILetter(s[0]))
+		if rightOK && leftOK {
+			return end
+		}
+		limit = i + 1
+	}
+	return -1
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func isPositiveFileIgnoreLiteral(pattern IgnorePattern) bool {

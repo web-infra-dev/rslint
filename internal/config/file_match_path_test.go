@@ -263,13 +263,24 @@ func FuzzFileIgnoreMatcherMatchesSequentialEvaluation(f *testing.F) {
 	f.Add("src/\ufffd.ts", "src/\xff.ts", "")
 	f.Add("!**/*.ts\nsrc/*.ts", `src\generated\file0.ts`, "")
 	f.Add("src/[a-z].ts\nsrc/{a,b}.ts", "C:/Repo/src/a.ts", "C:/Repo")
+	f.Add("packages/pkg0/v1..v2/**/fixtures/*.{js,ts}", "/repo/packages/pkg0/v1..v2/a/fixtures/x.ts", "/repo")
+	f.Add("packages/pkg0/src/../**/fixtures/*.{js,ts}", "/repo/packages/pkg0/a/fixtures/x.ts", "/repo")
+	f.Add("packages/[id]/../file.ts\npackages/*/src/../file.ts", "/repo/packages/file.ts", "/repo")
+	f.Add("C:*foo/..\nsrc/\ufffd/../file.ts\nsrc/.../../file.ts", "C:file.ts", "")
 	f.Fuzz(func(t *testing.T, encodedPatterns, filePath, cwd string) {
 		if len(encodedPatterns) > 512 || len(filePath) > 256 || len(cwd) > 256 {
 			t.Skip()
 		}
+		split := strings.Split(encodedPatterns, "\n")
+		for _, pat := range split {
+			if got, want := isPositiveFileIgnoreLiteralRaw(pat), isPositiveFileIgnoreLiteral(ParseIgnorePattern(pat)); got != want {
+				t.Fatalf("isPositiveFileIgnoreLiteralRaw(%q) = %v, want %v (parsed=%+v)",
+					pat, got, want, ParseIgnorePattern(pat))
+			}
+		}
 		// Surround arbitrary ordered patterns with literal runs so mutations
 		// exercise transitions into and out of indexed segments as well.
-		raw := slices.Concat(literalFileIgnoresForTest(8), strings.Split(encodedPatterns, "\n"))
+		raw := slices.Concat(literalFileIgnoresForTest(8), split)
 		for index := range 8 {
 			raw = append(raw, fmt.Sprintf("other/file%d.ts", index))
 		}
