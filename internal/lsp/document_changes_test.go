@@ -502,6 +502,71 @@ func TestApplyDocumentChanges(t *testing.T) {
 			},
 			want: "a\tB\nc",
 		},
+		{
+			name:    "forward edit on later out-of-bounds line transitions to sequential path",
+			content: "abc\ndef",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 1, 0, 2, "B"),
+				partialDocumentChange(99, 0, 99, 0, "!"),
+			},
+			want: "aBc\ndef!",
+		},
+		{
+			name:    "multiline edit whose End.Line is out-of-bounds transitions to sequential path",
+			content: "abc\ndef",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 0, 1, 1, "D"),
+				partialDocumentChange(0, 1, 99, 0, "Z"),
+			},
+			want: "aZ",
+		},
+		{
+			name:    "multiline edit whose End.Line starts past prevStart transitions to sequential path",
+			content: "abc\ndef\nghi",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 1, 0, 2, "B"),
+				partialDocumentChange(0, 0, 2, 1, "X"),
+			},
+			want: "Xhi",
+		},
+		{
+			name:    "multiline edit whose Start.Character exceeds prevStart on same line transitions cleanly",
+			content: "abcdef\nghi",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 1, 1, 2, "H"),
+				partialDocumentChange(0, 99, 1, 1, "X"),
+			},
+			want: "abcdef\nXHi",
+		},
+		{
+			name:    "multiline edit whose End.Character exceeds prevStart on later line transitions cleanly",
+			content: "abc\ndefghi",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(1, 2, 1, 3, "F"),
+				partialDocumentChange(0, 1, 1, 5, "X"),
+			},
+			want: "aXi",
+		},
+		{
+			name:    "reversed range on later line after forward break fails transactionally",
+			content: "const oldName = 0;\nconst value = 'éééé';\n",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 6, 0, 13, "newName"),
+				partialDocumentChange(1, 18, 1, 15, "bad"),
+			},
+			want:    "const oldName = 0;\nconst value = 'éééé';\n",
+			wantErr: true,
+		},
+		{
+			name:    "reversed range later on same line after forward break fails transactionally",
+			content: "const oldName = 'éééé';\n",
+			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+				partialDocumentChange(0, 6, 0, 13, "newName"),
+				partialDocumentChange(0, 20, 0, 17, "bad"),
+			},
+			want:    "const oldName = 'éééé';\n",
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1303,6 +1368,101 @@ func BenchmarkApplyDocumentChanges_ReverseDeleteStandaloneCR512(b *testing.B) {
 	}
 	if benchmarkDocumentContent != want {
 		b.Fatal("ReverseDeleteStandaloneCR512 output diverged from reference")
+	}
+}
+
+func buildForwardNonASCIIFixture(payload string, sameLine bool) (string, []lsproto.TextDocumentContentChangePartialOrWholeDocument) {
+	payloadUTF16Len := uint32(len(utf16.Encode([]rune(payload))))
+	if sameLine {
+		const prefix = `const oldName = "`
+		content := prefix + payload + `";` + "\n"
+		// After renaming oldName (7 chars) -> newName (7 chars), string literal
+		// contents start at UTF-16 column len(prefix) == 17.
+		strStart := uint32(len(prefix))
+		return content, []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+			partialDocumentChange(0, 6, 0, 13, "newName"),
+			partialDocumentChange(0, strStart, 0, strStart+payloadUTF16Len, "fresh value"),
+		}
+	}
+	const line1Prefix = `const value = "`
+	content := "const oldName = 0;\n" + line1Prefix + payload + `";` + "\n"
+	strStart := uint32(len(line1Prefix))
+	return content, []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+		partialDocumentChange(0, 6, 0, 13, "newName"),
+		partialDocumentChange(1, strStart, 1, strStart+payloadUTF16Len, "fresh value"),
+	}
+}
+
+func TestApplyDocumentChangesForwardLongNonASCIILine(t *testing.T) {
+	t.Parallel()
+
+	latinPayload := strings.Repeat("é", 65536)
+	cyrillicPayload := strings.Repeat("Документ сохранён. Изменения доступны всем участникам. ", 1191)
+
+	for _, tc := range []struct {
+		name     string
+		payload  string
+		sameLine bool
+	}{
+		{name: "next_line_65536_latin_e_acute", payload: latinPayload, sameLine: false},
+		{name: "next_line_65505_cyrillic_prose", payload: cyrillicPayload, sameLine: false},
+		{name: "same_line_65536_latin_e_acute", payload: latinPayload, sameLine: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			content, changes := buildForwardNonASCIIFixture(tc.payload, tc.sameLine)
+			got, err := applyDocumentChanges(content, changes)
+			if err != nil {
+				t.Fatalf("applyDocumentChanges() error = %v", err)
+			}
+			want, err := applyDocumentChangesReference(content, changes)
+			if err != nil {
+				t.Fatalf("applyDocumentChangesReference() error = %v", err)
+			}
+			if got != want {
+				t.Fatalf("%s mismatch:\ngot:  %q\nwant: %q", tc.name, got, want)
+			}
+		})
+	}
+}
+
+func BenchmarkApplyDocumentChanges_ForwardLongNonASCIILine(b *testing.B) {
+	latinPayload := strings.Repeat("é", 65536)
+	cyrillicPayload := strings.Repeat("Документ сохранён. Изменения доступны всем участникам. ", 1191)
+
+	for _, tc := range []struct {
+		name     string
+		payload  string
+		sameLine bool
+	}{
+		{name: "NextLine_65536_LatinEAcute", payload: latinPayload, sameLine: false},
+		{name: "NextLine_65505_CyrillicProse", payload: cyrillicPayload, sameLine: false},
+		{name: "SameLine_65536_LatinEAcute", payload: latinPayload, sameLine: true},
+	} {
+		content, changes := buildForwardNonASCIIFixture(tc.payload, tc.sameLine)
+		want, err := applyDocumentChangesReference(content, changes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if got, err := applyDocumentChanges(content, changes); err != nil || got != want {
+			b.Fatalf("%s parity mismatch: err=%v, match=%v", tc.name, err, got == want)
+		}
+
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(content)))
+			b.ResetTimer()
+			for range b.N {
+				updated, err := applyDocumentChanges(content, changes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				benchmarkDocumentContent = updated
+			}
+			if benchmarkDocumentContent != want {
+				b.Fatalf("%s output diverged from reference", tc.name)
+			}
+		})
 	}
 }
 
