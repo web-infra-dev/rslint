@@ -124,8 +124,8 @@ func applyDocumentChanges(
 		}
 
 		partial := change.Partial
-		start, startExact, end, endExact := lspRangeToOffsets(content, lineStarts, partial.Range)
-		if start > prevStart || !startExact || end > prevStart || !endExact {
+		start, end, ok := reverseBatchRangeOffsets(content, lineStarts, partial.Range, prevStart)
+		if !ok {
 			break
 		}
 		if (start == prevStart || end == prevStart) &&
@@ -324,25 +324,13 @@ func singleEditOffsets(content string, startPos, endPos lsproto.Position) (int, 
 		if !ok {
 			return len(content), len(content)
 		}
-		startChar := uint64(startPos.Character)
-		endChar := uint64(endPos.Character)
-		if startChar == endChar {
-			off, _, _ := advanceUTF16Line(content, lineStart, len(content), 0, startChar)
-			return off, off
-		}
-		if startChar < endChar {
-			start, u16, hitEnd := advanceUTF16Line(content, lineStart, len(content), 0, startChar)
-			if hitEnd {
-				return start, start
-			}
-			end, _, _ := advanceUTF16Line(content, start, len(content), u16, endChar)
-			return start, end
-		}
-		end, u16, hitEnd := advanceUTF16Line(content, lineStart, len(content), 0, endChar)
-		if hitEnd {
-			return end, end
-		}
-		start, _, _ := advanceUTF16Line(content, end, len(content), u16, startChar)
+		start, _, end, _ := sameLineRangeOffsets(
+			content,
+			lineStart,
+			len(content),
+			uint64(startPos.Character),
+			uint64(endPos.Character),
+		)
 		return start, end
 	}
 
@@ -428,6 +416,77 @@ func boundaryCouplesCRLF(
 	return origWasCRLF != nowIsCRLF
 }
 
+// reverseBatchRangeOffsets resolves r against (s, lineStarts) only when both
+// endpoints resolve without clamping to offsets <= prevStart. It exits in O(1)
+// when either line starts after prevStart and bounds column scans at prevStart
+// so forward edits never decode long trailing non-ASCII text twice.
+func reverseBatchRangeOffsets(
+	s string,
+	lineStarts []int,
+	r lsproto.Range,
+	prevStart int,
+) (start int, end int, ok bool) {
+	totalLines := uint64(len(lineStarts))
+	startLine := uint64(r.Start.Line)
+	if startLine >= totalLines {
+		return 0, 0, false
+	}
+	sIdx := int(startLine)
+	sLineStart := lineStarts[sIdx]
+	if sLineStart > prevStart {
+		return 0, 0, false
+	}
+
+	if r.Start.Line == r.End.Line {
+		sLineEnd := len(s)
+		if startLine+1 < totalLines {
+			sLineEnd = lineStarts[sIdx+1]
+		}
+		start, startExact, end, endExact := sameLineRangeOffsets(
+			s,
+			sLineStart,
+			min(sLineEnd, prevStart),
+			uint64(r.Start.Character),
+			uint64(r.End.Character),
+		)
+		if !startExact || !endExact {
+			return 0, 0, false
+		}
+		return start, end, true
+	}
+
+	endLine := uint64(r.End.Line)
+	if endLine >= totalLines {
+		return 0, 0, false
+	}
+	eIdx := int(endLine)
+	eLineStart := lineStarts[eIdx]
+	if eLineStart > prevStart {
+		return 0, 0, false
+	}
+
+	sLineEnd := len(s)
+	if startLine+1 < totalLines {
+		sLineEnd = lineStarts[sIdx+1]
+	}
+	startChar := uint64(r.Start.Character)
+	start, sU16, _ := advanceUTF16Line(s, sLineStart, min(sLineEnd, prevStart), 0, startChar)
+	if sU16 != startChar {
+		return 0, 0, false
+	}
+
+	eLineEnd := len(s)
+	if endLine+1 < totalLines {
+		eLineEnd = lineStarts[eIdx+1]
+	}
+	endChar := uint64(r.End.Character)
+	end, eU16, _ := advanceUTF16Line(s, eLineStart, min(eLineEnd, prevStart), 0, endChar)
+	if eU16 != endChar {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
 func lspRangeToOffsets(
 	s string,
 	lineStarts []int,
@@ -444,34 +503,51 @@ func lspRangeToOffsets(
 		if line+1 < uint64(len(lineStarts)) {
 			lineEnd = lineStarts[lineIndex+1]
 		}
-		startChar := uint64(r.Start.Character)
-		endChar := uint64(r.End.Character)
-		if startChar == endChar {
-			off, u16, _ := advanceUTF16Line(s, lineStart, lineEnd, 0, startChar)
-			exact := u16 == startChar
-			return off, exact, off, exact
-		}
-		if startChar < endChar {
-			sOff, sU16, hitEnd := advanceUTF16Line(s, lineStart, lineEnd, 0, startChar)
-			sExact := sU16 == startChar
-			if hitEnd {
-				return sOff, sExact, sOff, false
-			}
-			eOff, eU16, _ := advanceUTF16Line(s, sOff, lineEnd, sU16, endChar)
-			return sOff, sExact, eOff, eU16 == endChar
-		}
-		eOff, eU16, hitEnd := advanceUTF16Line(s, lineStart, lineEnd, 0, endChar)
-		eExact := eU16 == endChar
-		if hitEnd {
-			return eOff, false, eOff, eExact
-		}
-		sOff, sU16, _ := advanceUTF16Line(s, eOff, lineEnd, eU16, startChar)
-		return sOff, sU16 == startChar, eOff, eExact
+		return sameLineRangeOffsets(
+			s,
+			lineStart,
+			lineEnd,
+			uint64(r.Start.Character),
+			uint64(r.End.Character),
+		)
 	}
 
 	start, startExact = lspPositionToOffset(s, lineStarts, r.Start)
 	end, endExact = lspPositionToOffset(s, lineStarts, r.End)
 	return start, startExact, end, endExact
+}
+
+// sameLineRangeOffsets resolves (startChar, endChar) on one LSP line starting
+// at lineStart within s[:spanEnd] in a single forward scan by decoding the
+// earlier column first and resuming from its reached (offset, u16) state.
+func sameLineRangeOffsets(
+	s string,
+	lineStart int,
+	spanEnd int,
+	startChar uint64,
+	endChar uint64,
+) (start int, startExact bool, end int, endExact bool) {
+	if startChar == endChar {
+		off, u16, _ := advanceUTF16Line(s, lineStart, spanEnd, 0, startChar)
+		exact := u16 == startChar
+		return off, exact, off, exact
+	}
+	if startChar < endChar {
+		sOff, sU16, hitEnd := advanceUTF16Line(s, lineStart, spanEnd, 0, startChar)
+		sExact := sU16 == startChar
+		if hitEnd {
+			return sOff, sExact, sOff, false
+		}
+		eOff, eU16, _ := advanceUTF16Line(s, sOff, spanEnd, sU16, endChar)
+		return sOff, sExact, eOff, eU16 == endChar
+	}
+	eOff, eU16, hitEnd := advanceUTF16Line(s, lineStart, spanEnd, 0, endChar)
+	eExact := eU16 == endChar
+	if hitEnd {
+		return eOff, false, eOff, eExact
+	}
+	sOff, sU16, _ := advanceUTF16Line(s, eOff, spanEnd, eU16, startChar)
+	return sOff, sU16 == startChar, eOff, eExact
 }
 
 func lspPositionToOffset(
