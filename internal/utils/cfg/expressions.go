@@ -20,8 +20,8 @@ func (b *Builder[E]) expr(node *ast.Node) {
 
 	case ast.KindIdentifier:
 		b.read(node)
-		if isThrowableIdentifier(node) &&
-			(b.safeIdentifier == nil || len(b.tryStack) != 0 && !b.safeIdentifier(node, false)) {
+		if isThrowableIdentifier(node) && b.needsThrowableFork() &&
+			(b.safeRead == nil || b.withDepth > 0 || !b.safeRead(node)) {
 			b.firstThrowableFork()
 		}
 
@@ -49,7 +49,7 @@ func (b *Builder[E]) expr(node *ast.Node) {
 		}
 		if b.branches != nil {
 			b.possibleExpressionThrow(node)
-		} else if b.safeIdentifier != nil && !safeOperand {
+		} else if b.safeRead != nil && !safeOperand {
 			b.firstThrowableFork()
 		}
 		b.lastSafePrimitive = safeOperand
@@ -80,7 +80,7 @@ func (b *Builder[E]) expr(node *ast.Node) {
 		}
 		if b.branches != nil {
 			b.possibleExpressionThrow(node)
-		} else if b.safeIdentifier != nil && !allSafe {
+		} else if b.safeRead != nil && !allSafe {
 			b.firstThrowableFork()
 		}
 		b.lastSafePrimitive = true
@@ -90,7 +90,7 @@ func (b *Builder[E]) expr(node *ast.Node) {
 		safeKey := b.lastSafePrimitive
 		if b.branches != nil {
 			b.possibleExpressionThrow(node)
-		} else if b.safeIdentifier != nil && !safeKey {
+		} else if b.safeRead != nil && !safeKey {
 			b.firstThrowableFork()
 		}
 		b.lastSafePrimitive = false
@@ -122,7 +122,7 @@ func (b *Builder[E]) expr(node *ast.Node) {
 			b.visitUnknown(child)
 			return false
 		})
-		if b.branches != nil || b.safeIdentifier != nil {
+		if b.branches != nil || b.safeRead != nil {
 			switch node.Kind {
 			case ast.KindAwaitExpression, ast.KindSpreadElement, ast.KindSpreadAssignment,
 				ast.KindDeleteExpression:
@@ -293,14 +293,14 @@ func (b *Builder[E]) binaryExpression(node *ast.Node) {
 			// Run-time evaluation order: the right-hand side produces the
 			// value first, then the pattern binds element by element.
 			b.expr(binary.Right)
-			if b.branches != nil || b.safeIdentifier != nil {
+			if b.branches != nil || b.safeRead != nil {
 				b.firstThrowableFork()
 			}
 			b.patternBind(binary.Left)
 			b.lastSafePrimitive = false
 			return
 		}
-		b.plainTargetReads(binary.Left)
+		b.patternReads(binary.Left)
 		b.expr(binary.Right)
 		b.patternWrites(binary.Left)
 		b.lastSafePrimitive = false
@@ -326,7 +326,7 @@ func (b *Builder[E]) binaryExpression(node *ast.Node) {
 			safe := operator != ast.KindInKeyword && operator != ast.KindInstanceOfKeyword && leftSafe && rightSafe
 			if b.branches != nil {
 				b.possibleExpressionThrow(node)
-			} else if b.safeIdentifier != nil && !safe {
+			} else if b.safeRead != nil && !safe {
 				b.firstThrowableFork()
 			}
 			b.lastSafePrimitive = safe
@@ -491,7 +491,7 @@ func (b *Builder[E]) classLike(node *ast.Node) {
 				b.expr(typeNode)
 			}
 			if heritage.Token == ast.KindExtendsKeyword &&
-				(b.branches != nil || (b.safeIdentifier != nil && !isNullExtendsClause(heritage))) {
+				(b.branches != nil || (b.safeRead != nil && !isNullExtendsClause(heritage))) {
 				b.firstThrowableFork()
 			}
 		}
@@ -543,7 +543,7 @@ func (b *Builder[E]) memberHeader(node *ast.Node) {
 		safeKey := b.lastSafePrimitive
 		if b.branches != nil {
 			b.possibleExpressionThrow(name)
-		} else if b.safeIdentifier != nil && !safeKey {
+		} else if b.safeRead != nil && !safeKey {
 			b.firstThrowableFork()
 		}
 	}
@@ -561,7 +561,7 @@ func (b *Builder[E]) memberHeader(node *ast.Node) {
 func (b *Builder[E]) decorators(node *ast.Node) {
 	for _, decorator := range node.Decorators() {
 		b.expr(decorator.AsDecorator().Expression)
-		if b.safeIdentifier != nil && b.branches == nil {
+		if b.safeRead != nil && b.branches == nil {
 			// Applying a decorator invokes it even when the expression itself
 			// is a safe identifier read (for example `@decorate class C {}`).
 			b.firstThrowableFork()

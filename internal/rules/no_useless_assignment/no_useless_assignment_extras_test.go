@@ -402,6 +402,70 @@ v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
     phase = 2;
   } finally { record(phase); }
 }`},
+			// Writes inside `catch` of a `try...catch...finally` can escape to `finally`
+			// via implicit operations (property setters, template coercion, `for..of`
+			// iterator resumption, `using` disposal, class decorators, etc.).
+			{Code: `function run(first: any, next: any, done: any, obj: any) {
+  let h = first;
+  try { throw 0; }
+  catch {
+    void ` + "`${(h = next, obj)}${(h = done)}`" + `;
+  } finally { return h; }
+}`},
+			{Code: `function run(first: any, next: any, done: any, input: any) {
+  let h = first;
+  try { throw 0; }
+  catch {
+    input.value = (h = next);
+    h = done;
+  } finally { return h; }
+}`},
+			{Code: `function run(first: any, done: any, gen: Iterable<any>) {
+  let h = first;
+  try { throw 0; }
+  catch {
+    for (const v of gen) { h = v; }
+    h = done;
+  } finally { return h; }
+}`},
+			{Code: `function run(first: any, next: any, done: any, res: any) {
+  let h = first;
+  try { throw 0; }
+  catch {
+    {
+      using _r = res;
+      h = next;
+    }
+    h = done;
+  } finally { return h; }
+}`},
+			{Code: `function run(first: any, next: any, done: any, dec: any) {
+  let h = first;
+  try { throw 0; }
+  catch {
+    @dec
+    class View { static { h = next; } }
+    void View;
+    h = done;
+  } finally { return h; }
+}`},
+			// Outer `with` enclosing a nested function can intercept reads of outer parameters.
+			{Code: `function outer(obj: any, param: number) {
+  with (obj) {
+    return function inner(this: unknown, fail: () => never) {
+      var saved = 1;
+      try {
+        if (this) {
+          var saved = 2;
+          return fail();
+        }
+        return param;
+      } catch {
+        return saved;
+      }
+    };
+  }
+}`},
 			// ---- Implicit operations that can throw after a safe local read ----
 			{Code: `function run(obj: any) {
   let fallback = 1;
@@ -623,8 +687,8 @@ v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
 					{MessageId: "unnecessaryAssignment", Line: 7, Column: 9, EndLine: 7, EndColumn: 19},
 				},
 			},
-			// In `catch` + `finally`, a write followed by an immediate overwrite (no throwing
-			// call in between) or read only after `finally` is still reported dead.
+			// In `catch` + `finally`, a write is still reported dead when `finally`
+			// overwrites the variable before reading it, or only reads it after `finally`.
 			{
 				Code: `function run(work: () => void, prepare: () => void, record: (v: number) => void) {
   let phase = 0;
@@ -633,10 +697,15 @@ v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
     prepare();
     phase = 1;
     phase = 2;
-  } finally { record(phase); }
+  } finally {
+    phase = 9;
+    record(phase);
+  }
 }`,
 				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 2, Column: 7, EndLine: 2, EndColumn: 12},
 					{MessageId: "unnecessaryAssignment", Line: 6, Column: 5, EndLine: 6, EndColumn: 10},
+					{MessageId: "unnecessaryAssignment", Line: 7, Column: 5, EndLine: 7, EndColumn: 10},
 				},
 			},
 			{
@@ -1479,6 +1548,37 @@ function render(first: any, next: any) {
     return h;
   }
   return h;
+}`,
+			Tsx: true,
+		},
+		// JSX attribute or child write inside `catch` can reach a classic JSX factory read in `finally`.
+		{
+			Code: `/** @jsx h */
+export function render(first: any, next: any, done: any) {
+  let h = first;
+  try {
+    throw 0;
+  } catch {
+    <div value={(h = next)} />;
+    h = done;
+  } finally {
+    return <div />;
+  }
+}`,
+			Tsx: true,
+		},
+		{
+			Code: `/** @jsx h */
+export function render(first: any, next: any, done: any) {
+  let h = first;
+  try {
+    throw 0;
+  } catch {
+    <div>{(h = next)}</div>;
+    h = done;
+  } finally {
+    return <div />;
+  }
 }`,
 			Tsx: true,
 		},

@@ -709,7 +709,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		if fnRoot == nil || firstWrite == nil || valueRead == nil {
 			t.Fatal("missing fixture nodes")
 		}
-		dead := DeadWrites(fnRoot, reads, writes, 1, func(n *ast.Node, isWrite bool) bool { return !isWrite && n == valueRead })
+		dead := DeadWrites(fnRoot, reads, writes, 1, func(n *ast.Node) bool { return n == valueRead })
 		if len(dead) != 1 || dead[0] != firstWrite {
 			t.Fatalf("DeadWrites = %v, want [firstWrite]", dead)
 		}
@@ -858,9 +858,98 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
 		}
 		walk(sf.AsNode())
-		dead := DeadWrites(fnRoot, reads, writes, 1, func(*ast.Node, bool) bool { return true })
+		dead := DeadWrites(fnRoot, reads, writes, 1, func(*ast.Node) bool { return true })
 		if len(dead) != 1 || dead[0] != firstWrite {
 			t.Fatalf("DeadWrites = %v, want [firstWrite]", dead)
+		}
+	})
+
+	t.Run("nested try-catch-finally without abrupt exits visits innermost finally once", func(t *testing.T) {
+		const depth = 8
+		var sb strings.Builder
+		sb.WriteString("function run(f) {\n  let x = 0;\n")
+		for range depth {
+			sb.WriteString("  try { f(); } catch { f(); f(); } finally {\n")
+		}
+		sb.WriteString("  x = 1;\n")
+		for range depth {
+			sb.WriteString("  }\n")
+		}
+		sb.WriteString("  return x;\n}\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/nested-finally.ts", PathKey: "/nested-finally.ts"}, sb.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		var fnRoot, innerWrite *ast.Node
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindIdentifier:
+				if n.Text() == "x" && n.Parent.Kind == ast.KindBinaryExpression {
+					innerWrite = n
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		if fnRoot == nil || innerWrite == nil {
+			t.Fatal("missing fixture nodes")
+		}
+		visits := 0
+		b := newBuilder(Hooks[variableEvent]{
+			Write: func(_ *Builder[variableEvent], n *ast.Node) {
+				if n == innerWrite {
+					visits++
+				}
+			},
+		}, nil)
+		b.inlineStatic = true
+		b.build(fnRoot)
+		if visits != 1 {
+			t.Fatalf("innermost write visited %d times across %d nested finally blocks, want 1", visits, depth)
+		}
+	})
+
+	t.Run("long addition chain in try stops querying safeRead after first throw fork", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("function run(x, fail) {\n  var saved = 1;\n  try {\n    if (this) { var saved = 2; return fail(); }\n    return x")
+		for range 1000 {
+			sb.WriteString(" + x")
+		}
+		sb.WriteString(";\n  } catch {\n    return saved;\n  }\n}\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/x-sum.ts", PathKey: "/x-sum.ts"}, sb.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		var fnRoot *ast.Node
+		reads := make(map[*ast.Node]int)
+		var writes []VariableWrite
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindFunctionDeclaration:
+				fnRoot = n
+			case ast.KindIdentifier:
+				if n.Text() == "saved" {
+					if n.Parent.Kind == ast.KindVariableDeclaration {
+						writes = append(writes, VariableWrite{Node: n, Variable: 0})
+					} else {
+						reads[n] = 0
+					}
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(sf.AsNode())
+		calls := 0
+		if dead := DeadWrites(fnRoot, reads, writes, 1, func(*ast.Node) bool {
+			calls++
+			return true
+		}); len(dead) != 0 {
+			t.Fatalf("DeadWrites = %v, want empty", dead)
+		}
+		if calls > 10 {
+			t.Fatalf("safeRead called %d times on 1000-term sum in try, want <= 10", calls)
 		}
 	})
 }
