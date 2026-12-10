@@ -991,20 +991,34 @@ func TestVisitorKeysMatchTypeScriptESLint(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not available")
 	}
-	// Read frame-schema.ts here and pipe it to node: the go test result cache
-	// only tracks files opened by the test process itself, not by subprocesses.
+	// The go test result cache only tracks files this process touches, not
+	// reads made by the node subprocess. Read frame-schema.ts here and pipe it
+	// to node, record every node_modules entry node may resolve the packages
+	// from (before a possible skip), and open the modules node loaded.
 	packageDirectory, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("locate visitor keys test: %v", err)
 	}
-	schemaPath := filepath.Join(packageDirectory, "..", "..", "..", "..", "packages", "rslint", "src", "languages", "js", "frame-schema.ts")
+	repositoryRoot := filepath.Clean(filepath.Join(packageDirectory, "..", "..", "..", ".."))
+	schemaPath := filepath.Join(repositoryRoot, "packages", "rslint", "src", "languages", "js", "frame-schema.ts")
 	schemaSource, err := os.ReadFile(schemaPath)
 	if err != nil {
 		t.Fatalf("reading frame-schema.ts failed: %v", err)
 	}
+	resolutionRoots := []string{
+		packageDirectory,
+		filepath.Join(repositoryRoot, "packages", "rslint"),
+		filepath.Join(repositoryRoot, "packages", "rslint-test-tools"),
+	}
+	recordNodeModuleEntries(repositoryRoot, resolutionRoots, "@typescript-eslint/visitor-keys", "typescript")
+	// node inherits the environment; record the variables that change how it
+	// resolves or runs modules.
+	for _, name := range []string{"NODE_OPTIONS", "NODE_PATH"} {
+		_ = os.Getenv(name)
+	}
 	script := `
 const fs = require("fs");
-const roots = [process.cwd(), process.cwd() + "/../../../../packages/rslint", process.cwd() + "/../../../../packages/rslint-test-tools"];
+const roots = process.argv.slice(1);
 let vkPath, tsPath;
 try {
   vkPath = require.resolve("@typescript-eslint/visitor-keys", { paths: roots });
@@ -1018,13 +1032,14 @@ const { outputText } = ts.transpileModule(fs.readFileSync(0, "utf8"), {
 });
 const mod = { exports: {} };
 new Function("exports", "module", outputText)(mod.exports, mod);
+const visitorKeys = require(vkPath).visitorKeys;
 process.stdout.write(JSON.stringify({
-  visitorKeys: require(vkPath).visitorKeys,
+  visitorKeys,
   fallbackChildKeys: mod.exports.FRAME_FALLBACK_CHILD_KEYS,
-  resolvedModules: [vkPath, tsPath]
+  loadedModules: Object.keys(require.cache)
 }));
 `
-	command := exec.Command("node", "-e", script)
+	command := exec.Command("node", append([]string{"-e", script}, resolutionRoots...)...)
 	command.Stdin = bytes.NewReader(schemaSource)
 	out, err := command.Output()
 	if err != nil {
@@ -1036,17 +1051,12 @@ process.stdout.write(JSON.stringify({
 	var payload struct {
 		VisitorKeys       map[string][]string `json:"visitorKeys"`
 		FallbackChildKeys map[string][]string `json:"fallbackChildKeys"`
-		ResolvedModules   []string            `json:"resolvedModules"`
+		LoadedModules     []string            `json:"loadedModules"`
 	}
 	if err := json.Unmarshal(out, &payload); err != nil {
 		t.Fatal(err)
 	}
-	// Stat the resolved packages so the test result cache also tracks them.
-	for _, modulePath := range payload.ResolvedModules {
-		if _, err := os.Stat(modulePath); err != nil {
-			t.Fatalf("stat resolved module %s: %v", modulePath, err)
-		}
-	}
+	recordLoadedModules(t, repositoryRoot, payload.LoadedModules)
 	if payload.FallbackChildKeys == nil {
 		t.Fatal("missing FRAME_FALLBACK_CHILD_KEYS export")
 	}
@@ -1080,6 +1090,65 @@ process.stdout.write(JSON.stringify({
 	}
 	if len(payload.FallbackChildKeys) != 0 {
 		t.Fatalf("Node FRAME_FALLBACK_CHILD_KEYS names unknown schemas: %v", payload.FallbackChildKeys)
+	}
+}
+
+// recordNodeModuleEntries stats each node_modules entry node's resolver may
+// consult for packages, walking from every root up to repositoryRoot, plus the
+// package.json reached through it. go test records the stats as cache inputs,
+// so installing, removing, or retargeting a package link (or changing its
+// manifest) invalidates a cached result, including a cached skip.
+func recordNodeModuleEntries(repositoryRoot string, roots []string, packages ...string) {
+	seen := make(map[string]bool)
+	for _, root := range roots {
+		for directory := filepath.Clean(root); !seen[directory]; directory = filepath.Dir(directory) {
+			seen[directory] = true
+			for _, name := range packages {
+				entry := filepath.Join(directory, "node_modules", filepath.FromSlash(name))
+				_, _ = os.Lstat(entry)
+				_, _ = os.Stat(filepath.Join(entry, "package.json"))
+			}
+			if directory == repositoryRoot || filepath.Dir(directory) == directory {
+				break
+			}
+		}
+	}
+}
+
+// recordLoadedModules opens every module node loaded (including the file that
+// holds the visitor-key table), the package.json of each package on its path,
+// and every node_modules and scope directory on its path below repositoryRoot.
+// go test hashes opened directories by their entries, so editing a module or
+// manifest, or retargeting any package link in the dependency chain,
+// invalidates a cached result.
+func recordLoadedModules(t *testing.T, repositoryRoot string, modules []string) {
+	t.Helper()
+	opened := make(map[string]bool)
+	open := func(path string) error {
+		if opened[path] {
+			return nil
+		}
+		opened[path] = true
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		return file.Close()
+	}
+	for _, module := range modules {
+		if err := open(module); err != nil {
+			t.Fatalf("open module loaded by node: %v", err)
+		}
+		for directory := filepath.Dir(module); directory != repositoryRoot && filepath.Dir(directory) != directory; directory = filepath.Dir(directory) {
+			parent := filepath.Dir(directory)
+			if filepath.Base(parent) != "node_modules" && (!strings.HasPrefix(filepath.Base(parent), "@") || filepath.Base(filepath.Dir(parent)) != "node_modules") {
+				continue
+			}
+			// directory is a package root (or a scope directory): record its
+			// manifest, missing or not, and the listing that links to it.
+			_ = open(filepath.Join(directory, "package.json"))
+			_ = open(parent)
+		}
 	}
 }
 
