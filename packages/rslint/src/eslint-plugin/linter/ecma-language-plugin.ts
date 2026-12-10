@@ -231,36 +231,124 @@ export interface PreparedLintContext {
   readonly ruleSlots: readonly PreparedRuleSlot[];
 }
 
-function hasStaticOwnDataProperty(target: object, key: string): boolean {
-  if (!(key in target)) return true;
+function isDeeplyFrozenPlainTree(
+  value: unknown,
+  seen: Set<object> = new Set<object>(),
+): boolean {
+  if (isPrimitiveDataValue(value)) return true;
+  if (typeof value !== 'object' || value === null) return false;
+  const obj: object = value;
+  if (utilTypes.isProxy(obj) || !Object.isFrozen(obj)) return false;
+  if (seen.has(obj)) return false;
+  seen.add(obj);
+
+  if (obj instanceof RegExp) {
+    if (
+      Object.getPrototypeOf(obj) !== RegExp.prototype ||
+      Object.getOwnPropertySymbols(obj).length !== 0
+    ) {
+      return false;
+    }
+    const names = Object.getOwnPropertyNames(obj);
+    if (names.length !== 1 || names[0] !== 'lastIndex') return false;
+    const lastIndexDesc = Object.getOwnPropertyDescriptor(obj, 'lastIndex');
+    return (
+      lastIndexDesc !== undefined &&
+      lastIndexDesc.get === undefined &&
+      lastIndexDesc.set === undefined &&
+      lastIndexDesc.value === 0
+    );
+  }
+
+  if (Array.isArray(obj)) {
+    if (
+      Object.getPrototypeOf(obj) !== Array.prototype ||
+      Object.getOwnPropertySymbols(obj).length !== 0 ||
+      Object.getOwnPropertyNames(obj).length !== obj.length + 1
+    ) {
+      return false;
+    }
+    for (let i = 0; i < obj.length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(obj, i);
+      if (
+        !desc ||
+        desc.get !== undefined ||
+        desc.set !== undefined ||
+        !desc.enumerable ||
+        !isDeeplyFrozenPlainTree(desc.value, seen)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const proto = Object.getPrototypeOf(obj);
+  if (
+    (proto !== Object.prototype && proto !== null) ||
+    Object.getOwnPropertySymbols(obj).length !== 0
+  ) {
+    return false;
+  }
+  const names = Object.getOwnPropertyNames(obj);
+  for (let i = 0; i < names.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(obj, names[i]);
+    if (
+      !desc ||
+      desc.get !== undefined ||
+      desc.set !== undefined ||
+      !desc.enumerable ||
+      !isDeeplyFrozenPlainTree(desc.value, seen)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasImmutableLockedDataProperty(
+  target: object,
+  key: string,
+  valueCheck: (val: unknown) => boolean,
+): boolean {
+  if (!(key in target)) {
+    return !Object.isExtensible(target);
+  }
   const desc = Object.getOwnPropertyDescriptor(target, key);
-  return desc !== undefined && desc.get === undefined && desc.set === undefined;
+  if (
+    desc === undefined ||
+    desc.get !== undefined ||
+    desc.set !== undefined ||
+    desc.writable !== false ||
+    desc.configurable !== false
+  ) {
+    return false;
+  }
+  return valueCheck(desc.value);
 }
 
 /**
  * Verify `rule.meta`, `rule.meta.schema`, and `rule.meta.defaultOptions` are
- * static own data properties (not Proxies or accessor getters/setters) without
- * invoking any getter. Rules with dynamic metadata getters fall back to
- * per-file `applyOptionDefaults` so computed defaults update across files.
+ * locked non-writable, non-configurable own data properties backed by deeply
+ * frozen plain-data trees (no Proxies, getters, or mutable sub-objects at any
+ * depth). Rules with mutable or accessor-backed metadata evaluate
+ * `applyOptionDefaults` per file so nested getters and plugin-mutated defaults
+ * always reflect current plugin state.
  */
-function hasStaticRuleOptionMeta(rule: RuleDefinitionLike): boolean {
+function hasImmutableRuleOptionMeta(rule: RuleDefinitionLike): boolean {
   if (utilTypes.isProxy(rule)) return false;
-  if (!('meta' in rule)) return true;
-  const metaDesc = Object.getOwnPropertyDescriptor(rule, 'meta');
-  if (
-    metaDesc === undefined ||
-    metaDesc.get !== undefined ||
-    metaDesc.set !== undefined
-  ) {
-    return false;
-  }
-  const meta: unknown = metaDesc.value;
-  if (meta === undefined || meta === null) return true;
-  if (typeof meta !== 'object' || utilTypes.isProxy(meta)) return false;
-  return (
-    hasStaticOwnDataProperty(meta, 'schema') &&
-    hasStaticOwnDataProperty(meta, 'defaultOptions')
-  );
+  return hasImmutableLockedDataProperty(rule, 'meta', (meta) => {
+    if (meta === undefined || meta === null) return true;
+    if (typeof meta !== 'object' || utilTypes.isProxy(meta)) return false;
+    return (
+      hasImmutableLockedDataProperty(meta, 'schema', (schema) =>
+        isDeeplyFrozenPlainTree(schema),
+      ) &&
+      hasImmutableLockedDataProperty(meta, 'defaultOptions', (defaults) =>
+        isDeeplyFrozenPlainTree(defaults),
+      )
+    );
+  });
 }
 
 function materializePreparedRuleOptions(
@@ -287,7 +375,7 @@ function materializePreparedRuleOptions(
   // Lazy first activation: run inside `lintFileBody` so any throwing getter on
   // `rule.meta` / `rule.meta.schema` / `rule.meta.defaultOptions` is handled at
   // the per-task boundary instead of crashing the worker during registration.
-  if (!hasStaticRuleOptionMeta(slot.rule)) {
+  if (!hasImmutableRuleOptionMeta(slot.rule)) {
     slot.template = { kind: 'fallback' };
     return applyOptionDefaults(
       slot.userOptions,

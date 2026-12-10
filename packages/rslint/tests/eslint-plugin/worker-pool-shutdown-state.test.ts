@@ -1221,7 +1221,7 @@ describe('WorkerPool config-context interning protocol and resilience', () => {
   rules: {
     probe: {
       meta: {
-        defaultOptions: [{ tag: 'default', list: ['base'] }],
+        defaultOptions: [{ tag: 'default' }],
         schema: [{
           type: 'object',
           properties: {
@@ -1430,14 +1430,13 @@ export default {
       },
       create(ctx) {
         ctx.options[0].allow.sort();
-        const defaultIntact =
-          !Object.isFrozen(moduleDefaultAllow) &&
-          moduleDefaultAllow.join(',') === 'z,a';
+        const defaultUnfrozen = !Object.isFrozen(moduleDefaultAllow);
         return {
           Program(node) {
             ctx.report({
               node,
-              message: ctx.options[0].allow.join(',') + '|' + String(defaultIntact),
+              message:
+                ctx.options[0].allow.join(',') + '|' + String(defaultUnfrozen),
             });
           },
         };
@@ -2188,6 +2187,459 @@ export default [{ plugins: { r2 } }];
       } finally {
         await host.shutdown();
       }
+    } finally {
+      await cleanupTempDir(tmpDir);
+    }
+  });
+
+  test('round-3 review regressions: single-pass lintBatch callback replacement & lazy array getter, nested-getter & writable-mutated plugin defaultOptions, and zero clone/eviction on warm hits or aborted requests', async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-worker-review3-'),
+    );
+    const pluginPath = path.join(tmpDir, 'plugin.mjs');
+    const configPath = path.join(tmpDir, 'rslint.config.mjs');
+    try {
+      fs.writeFileSync(
+        pluginPath,
+        `let nestedModeState = 'first';
+const nestedGetterDefault = {};
+Object.defineProperty(nestedGetterDefault, 'mode', {
+  get() {
+    return nestedModeState;
+  },
+  enumerable: true,
+});
+
+const writableDefault = { mode: 'first' };
+
+export default {
+  meta: { name: 'r3', version: '1.0.0' },
+  rules: {
+    noop: {
+      create() {
+        return {};
+      },
+    },
+    echoRuleAndSetting: {
+      create(ctx) {
+        const tag = ctx.options[0]?.tag ?? 'none';
+        const s = ctx.settings?.tag ?? 'none';
+        return {
+          Program(node) {
+            ctx.report({ node, message: ctx.filename + '|' + tag + '|' + s });
+          },
+        };
+      },
+    },
+    nestedGetterDefaults: {
+      meta: {
+        defaultOptions: [nestedGetterDefault],
+      },
+      create(ctx) {
+        const mode = ctx.options[0].mode;
+        nestedModeState = 'second';
+        return {
+          Program(node) {
+            ctx.report({ node, message: String(mode) });
+          },
+        };
+      },
+    },
+    writableMutatedDefaults: {
+      meta: {
+        defaultOptions: [writableDefault],
+      },
+      create(ctx) {
+        const mode = ctx.options[0].mode;
+        writableDefault.mode = 'second';
+        return {
+          Program(node) {
+            ctx.report({ node, message: String(mode) });
+          },
+        };
+      },
+    },
+  },
+};
+`,
+      );
+      fs.writeFileSync(
+        configPath,
+        `import r3 from './plugin.mjs';
+export default [{ plugins: { r3 } }];
+`,
+      );
+
+      const frame = makeEmptyProgramFrame();
+      const pool = new WorkerPool({
+        configs: [{ configPath, configDirectory: tmpDir }],
+        workerCount: 1,
+      });
+      await pool.init();
+
+      // 1a. P2 #1: Replacing `tasks[1]` from Task 0's synchronous `onTaskDispatched`
+      //     callback must run the replacement task's rules (not the original placeholder's).
+      const mutableBatch: LintTask[] = [
+        {
+          filePath: 'first.js',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r3/noop': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'placeholder.js',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r3/noop': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ];
+      let replacedSecond = false;
+      const replaceRes = await pool.lintBatch(mutableBatch, () => {
+        if (!replacedSecond) {
+          replacedSecond = true;
+          mutableBatch[1] = {
+            filePath: 'actual.js',
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: {
+              'r3/echoRuleAndSetting': { options: [{ tag: 'replacement' }] },
+            },
+            settings: { tag: 'rep-setting' },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          };
+        }
+      });
+      expect(replaceRes[0].diagnostics).toHaveLength(0);
+      expect(replaceRes[1].filePath).toBe('actual.js');
+      expect(replaceRes[1].diagnostics.map((d) => d.message)).toEqual([
+        'actual.js|replacement|rep-setting',
+      ]);
+
+      // 1b. P2 #1: Lazy array entry getter on `tasks` is read ONCE, keeping its
+      //     filePath, settings, and rule options paired from that single read.
+      let lazyReads = 0;
+      const lazyTasks = [] as LintTask[];
+      Object.defineProperty(lazyTasks, '0', {
+        get(): LintTask {
+          const n = ++lazyReads;
+          return {
+            filePath: `lazy-${n}.js`,
+            cwd: tmpDir,
+            frame,
+            configKey: tmpDir,
+            rules: {
+              'r3/echoRuleAndSetting': { options: [{ tag: `opt-${n}` }] },
+            },
+            settings: { tag: `set-${n}` },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          };
+        },
+        enumerable: true,
+        configurable: true,
+      });
+      lazyTasks.length = 1;
+      const lazyRes = await pool.lintBatch(lazyTasks);
+      expect(lazyReads).toBe(1);
+      expect(lazyRes[0].diagnostics.map((d) => d.message)).toEqual([
+        'lazy-1.js|opt-1|set-1',
+      ]);
+
+      // 2. P2 #2: Nested getter `defaultOptions[0].mode` AND plugin-mutated writable
+      //    `defaultOptions[0].mode` both advance `'first'` -> `'second'` across files.
+      const nestedGetterRes = await pool.lintBatch([
+        {
+          filePath: 'ng-1.js',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r3/nestedGetterDefaults': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'ng-2.js',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r3/nestedGetterDefaults': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(nestedGetterRes.map((r) => r.diagnostics[0]?.message)).toEqual([
+        'first',
+        'second',
+      ]);
+
+      const writableMutatedRes = await pool.lintBatch([
+        {
+          filePath: 'wm-1.js',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r3/writableMutatedDefaults': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        {
+          filePath: 'wm-2.js',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r3/writableMutatedDefaults': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(writableMutatedRes.map((r) => r.diagnostics[0]?.message)).toEqual([
+        'first',
+        'second',
+      ]);
+
+      await pool.shutdown();
+
+      // 3. P3: Warm cache hits and already-aborted requests visit ZERO objects in
+      //    `clonePlainTree`, and 130 distinct already-aborted requests do NOT evict
+      //    a previously warm configuration.
+      const host = await createPluginLintHost(
+        [{ configPath, configDirectory: tmpDir }],
+        undefined,
+        true,
+      );
+      try {
+        const make256OptionObjects = (prefix: string) => {
+          const tracked = new Set<object>();
+          const arr = Array.from({ length: 256 }, (_, idx) => {
+            const item = { id: idx, prefix };
+            tracked.add(item);
+            return item;
+          });
+          return { arr, tracked };
+        };
+
+        const countObjectKeysOnTracked = async <T>(
+          tracked: Set<object>,
+          fn: () => Promise<T>,
+        ): Promise<{ result: T; copiedCount: number }> => {
+          let copiedCount = 0;
+          const origKeys = Object.keys;
+          Object.keys = ((target: object) => {
+            if (tracked.has(target)) {
+              copiedCount++;
+            }
+            return origKeys(target);
+          }) as typeof Object.keys;
+          try {
+            const result = await fn();
+            return { result, copiedCount };
+          } finally {
+            Object.keys = origKeys;
+          }
+        };
+
+        // Cold request warms `'warm'` configuration (copies the 256 option objects once).
+        const coldPayload = make256OptionObjects('warm');
+        const coldRun = await countObjectKeysOnTracked(
+          coldPayload.tracked,
+          () =>
+            host.lint(
+              {
+                cwd: tmpDir,
+                collectFixes: false,
+                rules: { 'r3/noop': { options: [coldPayload.arr] } },
+                files: [
+                  {
+                    path: 'cold.ts',
+                    configKey: tmpDir,
+                    frameAttachment: 0,
+                  },
+                ],
+              },
+              undefined,
+              [frame],
+            ),
+        );
+        expect(coldRun.result.results[0]?.parseError).toBeUndefined();
+        expect(coldRun.copiedCount).toBe(256);
+
+        // Warm one-file request with fresh objects matching `'warm'` copies ZERO objects!
+        const warmPayload = make256OptionObjects('warm');
+        const warmRun = await countObjectKeysOnTracked(
+          warmPayload.tracked,
+          () =>
+            host.lint(
+              {
+                cwd: tmpDir,
+                collectFixes: false,
+                rules: { 'r3/noop': { options: [warmPayload.arr] } },
+                files: [
+                  {
+                    path: 'warm-1.ts',
+                    configKey: tmpDir,
+                    frameAttachment: 0,
+                  },
+                ],
+              },
+              undefined,
+              [frame],
+            ),
+        );
+        expect(warmRun.result.results[0]?.parseError).toBeUndefined();
+        expect(warmRun.copiedCount).toBe(0);
+
+        // Issue 130 distinct already-aborted requests (> HOST_MAX_CONTEXTS = 128):
+        // each must copy ZERO objects and must NOT evict `'warm'` from `hostContexts`.
+        for (let a = 0; a < HOST_MAX_CONTEXTS + 2; a++) {
+          const controller = new AbortController();
+          controller.abort();
+          const abortedPayload = make256OptionObjects(`aborted-${a}`);
+          const abortedRun = await countObjectKeysOnTracked(
+            abortedPayload.tracked,
+            () =>
+              host.lint(
+                {
+                  cwd: tmpDir,
+                  collectFixes: false,
+                  rules: { 'r3/noop': { options: [abortedPayload.arr] } },
+                  files: [
+                    {
+                      path: `aborted-${a}.ts`,
+                      configKey: tmpDir,
+                      frameAttachment: 0,
+                    },
+                  ],
+                },
+                controller.signal,
+                [frame],
+              ),
+          );
+          expect(abortedRun.result.results[0]?.cancelled).toBe(true);
+          expect(abortedRun.copiedCount).toBe(0);
+        }
+
+        // Next active request for `'warm'` is STILL warm in `hostContexts` (0 copies)!
+        const postAbortWarmPayload = make256OptionObjects('warm');
+        const postAbortWarmRun = await countObjectKeysOnTracked(
+          postAbortWarmPayload.tracked,
+          () =>
+            host.lint(
+              {
+                cwd: tmpDir,
+                collectFixes: false,
+                rules: { 'r3/noop': { options: [postAbortWarmPayload.arr] } },
+                files: [
+                  {
+                    path: 'warm-after-aborts.ts',
+                    configKey: tmpDir,
+                    frameAttachment: 0,
+                  },
+                ],
+              },
+              undefined,
+              [frame],
+            ),
+        );
+        expect(postAbortWarmRun.result.results[0]?.parseError).toBeUndefined();
+        expect(postAbortWarmRun.copiedCount).toBe(0);
+      } finally {
+        await host.shutdown();
+      }
+
+      // Also assert directly on the wire message that 130 pre-cancelled requests
+      // send 0 worker messages and trigger 0 re-registrations on the next active run.
+      const fakeWorker = new FakeWorker([]);
+      const { pool: fakePool, slots: fakeSlots } = makePool(fakeWorker);
+      const fakeInternals = fakePool as any;
+      fakeWorker.onPostMessage = () => {
+        const last = fakeWorker.posted.at(-1) as
+          | { kind?: string; taskId?: number; request?: { filePath: string } }
+          | undefined;
+        if (!last) return;
+        if (last.kind === 'shutdown') {
+          fakeWorker.emit('exit', 0);
+          return;
+        }
+        if (last.kind === 'task' && last.taskId !== undefined) {
+          const taskId = last.taskId;
+          const filePath = last.request?.filePath ?? '';
+          setImmediate(() => {
+            fakeWorker.emit('message', {
+              kind: 'result',
+              taskId,
+              result: {
+                filePath,
+                diagnostics: [],
+                fixes: [],
+                suggestionsCount: 0,
+                cancelled: false,
+              },
+            });
+          });
+        }
+      };
+      fakeInternals.attachOngoingHandlers(fakeSlots[0]);
+
+      await fakePool.lintBatch([
+        {
+          filePath: 'warm-init.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r3/noop': { options: [{ warmKey: 1 }] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(fakeWorker.posted).toHaveLength(1);
+      expect((fakeWorker.posted[0] as any).registerContext).toBeDefined();
+      const warmContextId = (fakeWorker.posted[0] as any).contextId;
+
+      for (let a = 0; a < HOST_MAX_CONTEXTS + 2; a++) {
+        const res = await fakePool.lintBatch(
+          [
+            {
+              filePath: `cancel-${a}.ts`,
+              cwd: tmpDir,
+              frame,
+              configKey: tmpDir,
+              rules: { 'r3/noop': { options: [{ abortedIdx: a }] } },
+              collectFixes: false,
+              suggestionsMode: 'off',
+            },
+          ],
+          (id) => {
+            fakePool.cancelTask(id);
+          },
+        );
+        expect(res[0]?.cancelled).toBe(true);
+      }
+      // Zero worker tasks were sent during all 130 cancelled requests.
+      expect(fakeWorker.posted).toHaveLength(1);
+
+      await fakePool.lintBatch([
+        {
+          filePath: 'warm-again.ts',
+          cwd: tmpDir,
+          frame,
+          configKey: tmpDir,
+          rules: { 'r3/noop': { options: [{ warmKey: 1 }] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(fakeWorker.posted).toHaveLength(2);
+      expect((fakeWorker.posted[1] as any).contextId).toBe(warmContextId);
+      expect((fakeWorker.posted[1] as any).registerContext).toBeUndefined();
+      await fakePool.shutdown();
     } finally {
       await cleanupTempDir(tmpDir);
     }

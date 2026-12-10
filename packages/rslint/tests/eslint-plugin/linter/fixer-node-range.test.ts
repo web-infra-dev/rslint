@@ -39,7 +39,6 @@ import {
 import {
   applyDeclaredGlobals,
   makeScopeManagerFactory,
-  prepareConfigGlobals,
 } from '../../../src/languages/js/scope-factory.js';
 import {
   buildLineStartOffsets,
@@ -843,64 +842,25 @@ describe('applyDisableDirectives rule-bucketed binary search differential parity
 // Pre-computed config globals + deeply-frozen PreparedLintContext tests
 // ─────────────────────────────────────────────────────────────────────
 
-describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
-  test('prepareConfigGlobals caches frozen globals maps and preserves inline global overrides', () => {
+describe('applyDeclaredGlobals caching and PreparedLintContext mutation safety', () => {
+  test('applyDeclaredGlobals caches frozen plain-data globals maps, re-reads mutable globals, and preserves inline global overrides', () => {
     const frozenGlobals = Object.freeze({
       window: 'readonly' as const,
       CustomWritable: 'writable' as const,
       Array: 'off' as const,
     });
-    const p1 = prepareConfigGlobals(2024, 'commonjs', frozenGlobals);
-    const p2 = prepareConfigGlobals(2024, 'commonjs', frozenGlobals);
-    expect(p1).toBe(p2);
-    expect(Object.isFrozen(p1)).toBe(true);
-    expect(Object.isFrozen(p1.map)).toBe(true);
-    expect(Object.isFrozen(p1.entries)).toBe(true);
 
-    // Mutable globals objects are NOT memoized across in-place mutations.
-    const mutableGlobals: Record<string, 'readonly' | 'writable'> = {
-      Alpha: 'readonly',
-    };
-    const m1 = prepareConfigGlobals(2024, 'module', mutableGlobals);
-    mutableGlobals.Beta = 'writable';
-    const m2 = prepareConfigGlobals(2024, 'module', mutableGlobals);
-    expect(m1.map.Beta).toBeUndefined();
-    expect(m2.map.Beta).toBe('writable');
-
-    // Equivalence of applyDeclaredGlobals with and without preparedGlobals + inlineGlobals.
     const src = 'const x = 1;';
     const decoded = decodeFrame(
       makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length),
     );
-    const smPrepared = makeScopeManagerFactory(decoded.ast, {
-      filePath: 'a.cjs',
-      sourceType: 'commonjs',
-      ecmaVersion: 2024,
-      useTsScope: false,
-    })();
-    const smDirect = makeScopeManagerFactory(decoded.ast, {
-      filePath: 'a.cjs',
-      sourceType: 'commonjs',
-      ecmaVersion: 2024,
-      useTsScope: false,
-    })();
-
-    const inlineGlobals = {
-      require: { value: 'off' as const },
-      InlineAdded: { value: 'writable' as const, comments: ['c1'] },
-    };
-    applyDeclaredGlobals(smPrepared, {
-      preparedGlobals: p1,
-      inlineGlobals,
-      exportedVariables: ['InlineAdded'],
-    });
-    applyDeclaredGlobals(smDirect, {
-      ecmaVersion: 2024,
-      sourceType: 'commonjs',
-      globals: frozenGlobals,
-      inlineGlobals,
-      exportedVariables: ['InlineAdded'],
-    });
+    const makeSm = (sourceType: 'commonjs' | 'module' = 'commonjs') =>
+      makeScopeManagerFactory(decoded.ast, {
+        filePath: sourceType === 'commonjs' ? 'a.cjs' : 'a.mjs',
+        sourceType,
+        ecmaVersion: 2024,
+        useTsScope: false,
+      })();
 
     const summarize = (sm: unknown) => {
       const gs = (
@@ -926,10 +886,60 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
         used: v.eslintUsed,
       }));
     };
-    expect(summarize(smPrepared)).toEqual(summarize(smDirect));
-    // Shared prepared table was not mutated by inlineGlobals overlay.
-    expect(p1.map.require).toBe('readonly');
-    expect(p1.map.InlineAdded).toBeUndefined();
+
+    const inlineGlobals = {
+      require: { value: 'off' as const },
+      InlineAdded: { value: 'writable' as const, comments: ['c1'] },
+    };
+    const smCold = makeSm('commonjs');
+    const smWarm = makeSm('commonjs');
+    applyDeclaredGlobals(smCold, {
+      ecmaVersion: 2024,
+      sourceType: 'commonjs',
+      globals: frozenGlobals,
+      inlineGlobals,
+      exportedVariables: ['InlineAdded'],
+    });
+    applyDeclaredGlobals(smWarm, {
+      ecmaVersion: 2024,
+      sourceType: 'commonjs',
+      globals: frozenGlobals,
+      inlineGlobals,
+      exportedVariables: ['InlineAdded'],
+    });
+    expect(summarize(smWarm)).toEqual(summarize(smCold));
+
+    // Subsequent call without inlineGlobals proves cached table was not mutated by inlineGlobals overlay.
+    const smClean = makeSm('commonjs');
+    applyDeclaredGlobals(smClean, {
+      ecmaVersion: 2024,
+      sourceType: 'commonjs',
+      globals: frozenGlobals,
+    });
+    const cleanNames = new Set(summarize(smClean).map((v) => v.name));
+    expect(cleanNames.has('require')).toBe(true);
+    expect(cleanNames.has('InlineAdded')).toBe(false);
+    expect(cleanNames.has('Array')).toBe(false);
+
+    // Mutable globals objects are NOT memoized across in-place mutations.
+    const mutableGlobals: Record<string, 'readonly' | 'writable'> = {
+      Alpha: 'readonly',
+    };
+    const smMut1 = makeSm('module');
+    applyDeclaredGlobals(smMut1, {
+      ecmaVersion: 2024,
+      sourceType: 'module',
+      globals: mutableGlobals,
+    });
+    mutableGlobals.Beta = 'writable';
+    const smMut2 = makeSm('module');
+    applyDeclaredGlobals(smMut2, {
+      ecmaVersion: 2024,
+      sourceType: 'module',
+      globals: mutableGlobals,
+    });
+    expect(summarize(smMut1).some((v) => v.name === 'Beta')).toBe(false);
+    expect(summarize(smMut2).some((v) => v.name === 'Beta')).toBe(true);
   });
 
   test('PreparedLintContext provides writable file-local options and settings without freezing plugin defaultOptions or leaking mutations across files', () => {
@@ -942,21 +952,28 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
       globalWin: unknown;
     }> = [];
 
-    const pluginNestedDefaultAllow = ['z', 'a'];
-    const mutatingRule = {
-      meta: {
-        defaultOptions: [{ allow: pluginNestedDefaultAllow, strict: false }],
-        schema: [
-          {
+    // Deeply frozen plugin rule exercises the immutable option-template cache,
+    // still handing each file a fresh writable `ctx.options` copy.
+    const pluginFrozenDefaultAllow = Object.freeze(['z', 'a']);
+    const frozenTemplateRule = Object.freeze({
+      meta: Object.freeze({
+        defaultOptions: Object.freeze([
+          Object.freeze({ allow: pluginFrozenDefaultAllow, strict: false }),
+        ]),
+        schema: Object.freeze([
+          Object.freeze({
             type: 'object',
-            properties: {
-              allow: { type: 'array', default: ['z', 'a'] },
-              mode: { type: 'string', default: 'auto' },
-              strict: { type: 'boolean', default: false },
-            },
-          },
-        ],
-      },
+            properties: Object.freeze({
+              allow: Object.freeze({
+                type: 'array',
+                default: Object.freeze(['z', 'a']),
+              }),
+              mode: Object.freeze({ type: 'string', default: 'auto' }),
+              strict: Object.freeze({ type: 'boolean', default: false }),
+            }),
+          }),
+        ]),
+      }),
       create(ctx: {
         filename: string;
         options: readonly unknown[];
@@ -981,8 +998,6 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
         expect(Object.isFrozen(react)).toBe(false);
         expect(Object.isFrozen(ctx.languageOptions)).toBe(false);
 
-        // In-place sort + push + property writes must succeed locally and
-        // never corrupt the next file or the plugin module's defaultOptions array.
         opt0.allow.sort();
         observations.push({
           file: ctx.filename,
@@ -998,13 +1013,22 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
         react.version = '0.0.0';
         return {};
       },
-    };
+    });
 
-    // Also include a rule whose in-process `meta.defaultOptions` embeds a
-    // stateful `/g` RegExp to verify each file receives a fresh RegExp with `lastIndex === 0`.
-    const statefulRegexRule = {
+    // Mutable plugin rule with nested getter and writable defaultOptions updates across files.
+    let nestedGetterState = 'first';
+    const nestedGetterDefaultObj: Record<string, unknown> = {};
+    Object.defineProperty(nestedGetterDefaultObj, 'mode', {
+      get() {
+        return nestedGetterState;
+      },
+      enumerable: true,
+    });
+    const writableDefaultObj = { mode: 'first' };
+
+    const dynamicDefaultsRule = {
       meta: {
-        defaultOptions: [{ pattern: /alpha/g }],
+        defaultOptions: [nestedGetterDefaultObj, writableDefaultObj],
       },
       create(ctx: {
         options: readonly unknown[];
@@ -1013,10 +1037,14 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
           message: string;
         }) => void;
       }) {
-        const { pattern } = ctx.options[0] as { pattern: RegExp };
-        if (pattern.test('alpha')) {
-          ctx.report({ loc: { line: 1, column: 0 }, message: 'regex-ok' });
-        }
+        const slot0 = ctx.options[0] as { mode: string };
+        const slot1 = ctx.options[1] as { mode: string };
+        ctx.report({
+          loc: { line: 1, column: 0 },
+          message: `${slot0.mode}|${slot1.mode}`,
+        });
+        nestedGetterState = 'second';
+        writableDefaultObj.mode = 'second';
         return {};
       },
     };
@@ -1024,19 +1052,17 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
     const loadedPlugins = {
       plugins: [],
       rules: new Map<string, unknown>([
-        ['test/mutator', mutatingRule],
-        ['test/stateful-regex', statefulRegexRule],
+        ['test/mutator', frozenTemplateRule],
+        ['test/dynamic-defaults', dynamicDefaultsRule],
       ]),
     };
 
-    // Override sibling property `strict: true` while leaving `allow` inherited
-    // from `meta.defaultOptions`.
     const prepared = prepareLintContext(
       {
         cwd: '/workspace',
         rules: {
           'test/mutator': { options: [{ strict: true }] },
-          'test/stateful-regex': { options: [] },
+          'test/dynamic-defaults': { options: [] },
         },
       },
       loadedPlugins,
@@ -1082,10 +1108,9 @@ describe('prepareConfigGlobals and PreparedLintContext mutation safety', () => {
 
     expect(res1.ruleErrors).toBeUndefined();
     expect(res2.ruleErrors).toBeUndefined();
-    expect(res1.diagnostics.map((d) => d.message)).toEqual(['regex-ok']);
-    expect(res2.diagnostics.map((d) => d.message)).toEqual(['regex-ok']);
-    expect(Object.isFrozen(pluginNestedDefaultAllow)).toBe(false);
-    expect(pluginNestedDefaultAllow).toEqual(['z', 'a']);
+    expect(res1.diagnostics.map((d) => d.message)).toEqual(['first|first']);
+    expect(res2.diagnostics.map((d) => d.message)).toEqual(['second|second']);
+    expect(pluginFrozenDefaultAllow).toEqual(['z', 'a']);
     expect(observations).toEqual([
       {
         file: 'file1.ts',

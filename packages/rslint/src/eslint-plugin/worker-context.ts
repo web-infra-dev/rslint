@@ -49,11 +49,6 @@ export interface HostContextEntry {
   readonly wire: WireTaskContext;
 }
 
-export interface ValidatedRulesSnapshot {
-  readonly rulesPart: string;
-  readonly ownedRules: Record<string, RuleConfig>;
-}
-
 const KNOWN_LINT_TASK_KEYS = new Set<string>([
   'filePath',
   'cwd',
@@ -145,13 +140,11 @@ export function isStandardLintTask(task: LintTaskInput): boolean {
 }
 
 /**
- * Validate and snapshot `rules` once per distinct object reference in a batch.
- * Returns `null` without invoking any user getters if `rules` contains any
- * non-plain, aliased, accessor-backed, or unserializable value.
+ * Compute a collision-free canonical key for `rules` without cloning or
+ * invoking any user getters. Returns `null` if `rules` contains any non-plain,
+ * aliased, accessor-backed, or unserializable value.
  */
-export function tryValidateRulesSnapshot(
-  rules: unknown,
-): ValidatedRulesSnapshot | null {
+export function tryCanonicalizeRules(rules: unknown): string | null {
   try {
     if (
       typeof rules !== 'object' ||
@@ -161,15 +154,21 @@ export function tryValidateRulesSnapshot(
     ) {
       return null;
     }
-    const rulesPart = tryCanonicalizePlainTree(rules);
-    if (rulesPart === null) return null;
-    return {
-      rulesPart,
-      ownedRules: clonePlainTree(rules as Record<string, RuleConfig>),
-    };
+    return tryCanonicalizePlainTree(rules);
   } catch {
     return null;
   }
+}
+
+/**
+ * Create an owned deep snapshot of `rules` that already passed
+ * `tryCanonicalizeRules`. Called ONLY on a `hostContexts` cache miss so warm
+ * cache hits allocate zero rule-option clones.
+ */
+export function cloneValidatedRules(
+  rules: Record<string, RuleConfig>,
+): Record<string, RuleConfig> {
+  return clonePlainTree(rules);
 }
 
 export function encodeInternedContextKey(

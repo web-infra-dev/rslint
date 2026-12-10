@@ -48,7 +48,7 @@ export interface InlineGlobalEntry {
   readonly comments?: unknown[];
 }
 
-export interface PreparedConfigGlobals {
+interface PreparedConfigGlobals {
   readonly map: Readonly<Record<string, NormalizedGlobalAccess>>;
   readonly entries: ReadonlyArray<readonly [string, NormalizedGlobalAccess]>;
   readonly excludedEcmaNames: readonly string[];
@@ -58,7 +58,6 @@ export interface ApplyDeclaredGlobalsOptions {
   readonly ecmaVersion?: number | 'latest';
   readonly sourceType?: 'module' | 'script' | 'commonjs';
   readonly globals?: Record<string, GlobalAccess>;
-  readonly preparedGlobals?: PreparedConfigGlobals;
   readonly inlineGlobals?: Readonly<Record<string, InlineGlobalEntry>>;
   readonly exportedVariables?: ReadonlySet<string> | readonly string[];
 }
@@ -662,12 +661,12 @@ function buildPreparedConfigGlobals(
 
 /**
  * Pre-normalize `(ecmaVersion, sourceType, languageOptions.globals)` into an
- * immutable table reusable across every file sharing that config context.
- * Memoizes empty-globals variants in a bounded map and frozen `globals` objects
- * in a `WeakMap` (mutable user objects are normalized fresh so mutations are
- * never masked).
+ * immutable table reusable across files sharing that configuration. Memoizes
+ * empty-globals variants in a bounded map and frozen plain-data `globals`
+ * objects in a `WeakMap` (mutable user objects are normalized fresh so
+ * mutations are never masked).
  */
-export function prepareConfigGlobals(
+function prepareConfigGlobals(
   ecmaVersion?: number | 'latest',
   sourceType?: 'module' | 'script' | 'commonjs',
   globals?: Record<string, GlobalAccess>,
@@ -742,14 +741,7 @@ export function applyDeclaredGlobals(
   let cachedEntries:
     ReadonlyArray<readonly [string, NormalizedGlobalAccess]> | undefined;
 
-  if (options.preparedGlobals) {
-    configGlobals = options.preparedGlobals.map;
-    excludedEcmaNames = options.preparedGlobals.excludedEcmaNames;
-    cachedEntries = options.preparedGlobals.entries;
-  } else if (
-    !options.globals ||
-    isCacheableFrozenDataGlobals(options.globals)
-  ) {
+  if (!options.globals || isCacheableFrozenDataGlobals(options.globals)) {
     const prepared = prepareConfigGlobals(
       options.ecmaVersion,
       options.sourceType,
