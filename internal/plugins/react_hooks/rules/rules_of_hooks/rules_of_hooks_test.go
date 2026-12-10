@@ -439,6 +439,23 @@ function lower(values) {
 	)
 }
 
+func BenchmarkRulesOfHooks_LargeStringDataModule(b *testing.B) {
+	payload := strings.Repeat("abcdefghij012345", (1<<20)/16)
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/data_module.ts",
+		PathKey:  "/data_module.ts",
+	}, `export const data = "`+payload+`";`, core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if listeners := RulesOfHooksRule.Run(ctx, nil); listeners != nil {
+			b.Fatal("expected nil listeners")
+		}
+	}
+}
+
 func BenchmarkSourceMayUseHooksNonHookFile(b *testing.B) {
 	var sb strings.Builder
 	for i := range 80 {

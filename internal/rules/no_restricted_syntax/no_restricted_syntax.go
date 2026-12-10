@@ -40,31 +40,54 @@ var NoRestrictedSyntaxRule = rule.Rule{
 		if plan.empty {
 			return nil
 		}
-		triggerKinds, eager, active := plan.activeTriggers(ctx.SourceFile)
-		if !active {
-			return nil
-		}
-		if eager {
+		if plan.hasUnconstrainedEager ||
+			(len(plan.eagerClauseMasks) > 0 && plan.matchesClauses(ctx.SourceFile, plan.eagerClauseMasks)) {
 			evaluateFile(ctx, plan)
 			return nil
 		}
-		return registerPlanTriggers(ctx, plan, triggerKinds)
+		if len(plan.unconstrainedTriggerKinds) == 0 && len(plan.guardedTriggerKinds) == 0 {
+			return nil
+		}
+		return registerPlanTriggers(ctx, plan)
 	},
 }
 
-func registerPlanTriggers(ctx rule.RuleContext, plan *rulePlan, triggerKinds []ast.Kind) rule.RuleListeners {
+func registerPlanTriggers(ctx rule.RuleContext, plan *rulePlan) rule.RuleListeners {
 	ran := false
-	trigger := func(*ast.Node) {
-		if ran {
-			return
+	totalKinds := len(plan.unconstrainedTriggerKinds) + len(plan.guardedTriggerKinds)
+	listeners := make(rule.RuleListeners, totalKinds)
+
+	if len(plan.unconstrainedTriggerKinds) > 0 {
+		unconstrainedTrigger := func(*ast.Node) {
+			if ran {
+				return
+			}
+			ran = true
+			evaluateFile(ctx, plan)
 		}
-		ran = true
-		evaluateFile(ctx, plan)
+		for _, kind := range plan.unconstrainedTriggerKinds {
+			listeners[kind] = unconstrainedTrigger
+		}
 	}
-	listeners := make(rule.RuleListeners, len(triggerKinds))
-	for _, kind := range triggerKinds {
-		listeners[kind] = trigger
+
+	if len(plan.guardedTriggerKinds) > 0 {
+		guardChecked := false
+		guardTrigger := func(*ast.Node) {
+			if ran || guardChecked {
+				return
+			}
+			guardChecked = true
+			if !plan.matchesClauses(ctx.SourceFile, plan.guardedClauseMasks) {
+				return
+			}
+			ran = true
+			evaluateFile(ctx, plan)
+		}
+		for _, kind := range plan.guardedTriggerKinds {
+			listeners[kind] = guardTrigger
+		}
 	}
+
 	return listeners
 }
 
@@ -138,21 +161,19 @@ func (e ruleEntry) formatMessage() string {
 
 const maxCachedRulePlans = 64
 
-type entryTrigger struct {
-	guard        identGuard
-	triggerKinds []ast.Kind
-	eager        bool
-}
-
 type rulePlan struct {
-	enter          []*ruleBucket
-	exit           []*ruleBucket
-	triggerKinds   []ast.Kind
-	entryTriggers  []entryTrigger
-	hasIdentGuards bool
-	eager          bool
-	empty          bool
-	hasMemo        bool
+	enter                     []*ruleBucket
+	exit                      []*ruleBucket
+	triggerKinds              []ast.Kind
+	unconstrainedTriggerKinds []ast.Kind
+	guardedTriggerKinds       []ast.Kind
+	requiredIdentBits         map[string]uint64
+	eagerClauseMasks          []uint64
+	guardedClauseMasks        []uint64
+	hasUnconstrainedEager     bool
+	eager                     bool
+	empty                     bool
+	hasMemo                   bool
 }
 
 type rulePlanSliceKey struct {
@@ -480,49 +501,28 @@ func buildRulePlan(options []any) *rulePlan {
 		entries[i].compiled = assignMemoIDs(entries[i].compiled, &memoCounter)
 	}
 
+	type parsedEntryTrigger struct {
+		guard        identGuard
+		triggerKinds []ast.Kind
+		eager        bool
+	}
+
 	typeCount := estree.TypeCount()
 	enterPerType := make([][]ruleEntry, typeCount)
 	exitPerType := make([][]ruleEntry, typeCount)
 	hasAny := false
-	eager := false
-	seenTrigger := make(map[ast.Kind]struct{})
-	var triggerKinds []ast.Kind
-	entryTriggers := make([]entryTrigger, 0, len(entries))
-	hasIdentGuards := false
-
-	addTrigger := func(tid estree.TypeID) {
-		if eager {
-			return
-		}
-		kinds, ok := estree.TriggerKinds(tid)
-		if !ok {
-			eager = true
-			triggerKinds = nil
-			return
-		}
-		for _, k := range kinds {
-			if _, exists := seenTrigger[k]; !exists {
-				seenTrigger[k] = struct{}{}
-				triggerKinds = append(triggerKinds, k)
-			}
-		}
-	}
+	parsedTriggers := make([]parsedEntryTrigger, 0, len(entries))
 
 	for _, entry := range entries {
 		targets := candidateTypes(entry.compiled)
 		guard := extractIdentGuard(entry.compiled)
-		if !guard.unconstrained {
-			hasIdentGuards = true
-		}
 		perType := enterPerType
 		if entry.exit {
 			perType = exitPerType
 		}
 		if targets.all {
 			hasAny = true
-			eager = true
-			triggerKinds = nil
-			entryTriggers = append(entryTriggers, entryTrigger{
+			parsedTriggers = append(parsedTriggers, parsedEntryTrigger{
 				guard: guard,
 				eager: true,
 			})
@@ -539,7 +539,6 @@ func buildRulePlan(options []any) *rulePlan {
 			entryHasTarget = true
 			hasAny = true
 			perType[tid] = append(perType[tid], entry)
-			addTrigger(tid)
 			if !entryEager {
 				kinds, ok := estree.TriggerKinds(tid)
 				if !ok {
@@ -556,7 +555,7 @@ func buildRulePlan(options []any) *rulePlan {
 			}
 		}
 		if entryHasTarget && (entryEager || len(entryKinds) > 0) {
-			entryTriggers = append(entryTriggers, entryTrigger{
+			parsedTriggers = append(parsedTriggers, parsedEntryTrigger{
 				guard:        guard,
 				triggerKinds: entryKinds,
 				eager:        entryEager,
@@ -564,18 +563,91 @@ func buildRulePlan(options []any) *rulePlan {
 		}
 	}
 
-	if !hasAny || (!eager && len(triggerKinds) == 0) {
+	if !hasAny || len(parsedTriggers) == 0 {
 		return emptyRulePlan
 	}
 
+	identBits := make(map[string]uint64)
+	compiledMasks := make([][]uint64, len(parsedTriggers))
+	hasUnconstrainedEager := false
+	for i := range parsedTriggers {
+		et := &parsedTriggers[i]
+		masks, ok := compileIdentGuardMasks(et.guard, identBits)
+		if ok {
+			compiledMasks[i] = masks
+		} else if et.eager {
+			hasUnconstrainedEager = true
+		}
+	}
+
+	var (
+		unconstrainedTriggerKinds []ast.Kind
+		guardedTriggerKinds       []ast.Kind
+		eagerClauseMasks          []uint64
+		guardedClauseMasks        []uint64
+	)
+	if !hasUnconstrainedEager {
+		unconstrainedSet := make(map[ast.Kind]struct{})
+		for i := range parsedTriggers {
+			et := &parsedTriggers[i]
+			masks := compiledMasks[i]
+			if et.eager {
+				eagerClauseMasks = appendUniqueMasks(eagerClauseMasks, masks)
+				continue
+			}
+			if len(masks) == 0 {
+				for _, k := range et.triggerKinds {
+					if _, exists := unconstrainedSet[k]; !exists {
+						unconstrainedSet[k] = struct{}{}
+						unconstrainedTriggerKinds = append(unconstrainedTriggerKinds, k)
+					}
+				}
+			}
+		}
+		guardedSet := make(map[ast.Kind]struct{})
+		for i := range parsedTriggers {
+			et := &parsedTriggers[i]
+			masks := compiledMasks[i]
+			if et.eager || len(masks) == 0 {
+				continue
+			}
+			contributedGuardedKind := false
+			for _, k := range et.triggerKinds {
+				if _, isUnconstrained := unconstrainedSet[k]; isUnconstrained {
+					continue
+				}
+				contributedGuardedKind = true
+				if _, exists := guardedSet[k]; !exists {
+					guardedSet[k] = struct{}{}
+					guardedTriggerKinds = append(guardedTriggerKinds, k)
+				}
+			}
+			if contributedGuardedKind {
+				guardedClauseMasks = appendUniqueMasks(guardedClauseMasks, masks)
+			}
+		}
+	}
+	if len(eagerClauseMasks) == 0 && len(guardedClauseMasks) == 0 {
+		identBits = nil
+	}
+	eager := hasUnconstrainedEager || len(eagerClauseMasks) > 0
+	var triggerKinds []ast.Kind
+	if !eager {
+		triggerKinds = slices.Concat(unconstrainedTriggerKinds, guardedTriggerKinds)
+	}
+
 	plan := &rulePlan{
-		enter:          make([]*ruleBucket, typeCount),
-		exit:           make([]*ruleBucket, typeCount),
-		triggerKinds:   triggerKinds,
-		entryTriggers:  entryTriggers,
-		hasIdentGuards: hasIdentGuards,
-		eager:          eager,
-		hasMemo:        memoCounter > 0,
+		enter:                     make([]*ruleBucket, typeCount),
+		exit:                      make([]*ruleBucket, typeCount),
+		triggerKinds:              triggerKinds,
+		unconstrainedTriggerKinds: unconstrainedTriggerKinds,
+		guardedTriggerKinds:       guardedTriggerKinds,
+		requiredIdentBits:         identBits,
+		eagerClauseMasks:          eagerClauseMasks,
+		guardedClauseMasks:        guardedClauseMasks,
+		hasUnconstrainedEager:     hasUnconstrainedEager,
+		eager:                     eager,
+		hasMemo:                   memoCounter > 0,
 	}
 	for i := range typeCount {
 		if len(enterPerType[i]) > 0 {
@@ -1056,84 +1128,15 @@ func defaultRuleMessage(selector string) string {
 }
 
 type requiredIdent struct {
-	name        string
-	hasNonASCII bool
-	checkLeft   bool
-	checkRight  bool
-}
-
-func isASCIIIdentStart(c byte) bool {
-	return c >= 'a' && c <= 'z' ||
-		c >= 'A' && c <= 'Z' ||
-		c == '_' || c == '$'
-}
-
-func isASCIIIdentPart(c byte) bool {
-	return isASCIIIdentStart(c) || (c >= '0' && c <= '9')
-}
-
-type sourceTextScan struct {
-	text               string
-	unicodeEscapeState uint8 // 0: unchecked, 1: absent, 2: present
-}
-
-func (s *sourceTextScan) hasUnicodeEscape() bool {
-	if s.unicodeEscapeState == 0 {
-		if strings.Contains(s.text, `\u`) {
-			s.unicodeEscapeState = 2
-		} else {
-			s.unicodeEscapeState = 1
-		}
-	}
-	return s.unicodeEscapeState == 2
-}
-
-// presentIn performs a zero-allocation raw-source-text pre-check without
-// calling SourceFile.HasIdentifier (which lazily walks the entire AST and
-// permanently retains a Set of all identifiers and literals on SourceFile).
-//
-// Soundness: in ECMAScript and JSX, the only escape sequence permitted in an
-// IdentifierName or PrivateIdentifier is UnicodeEscapeSequence (`\uXXXX` or
-// `\u{...}`), which always contains `\u`. When `\u` is absent and `name` is
-// pure ASCII:
-//   - An ASCII identifier-start first byte cannot immediately follow another
-//     ASCII `[A-Za-z_$]` byte (`#` for PrivateIdentifier, `-` for JS binary
-//     minus, digits `0-9`, and bytes `>= 0x80` remain allowed).
-//   - An ASCII identifier-part last byte cannot immediately precede another
-//     ASCII `[A-Za-z0-9_$]` byte (`-` and bytes `>= 0x80` remain allowed).
-func (r requiredIdent) presentIn(scan *sourceTextScan) bool {
-	if scan.hasUnicodeEscape() {
-		return true
-	}
-	text := scan.text
-	if r.hasNonASCII {
-		return strings.Contains(text, r.name)
-	}
-	name := r.name
-	nameLen := len(name)
-	for offset := 0; offset <= len(text)-nameLen; {
-		idx := strings.Index(text[offset:], name)
-		if idx < 0 {
-			return false
-		}
-		pos := offset + idx
-		end := pos + nameLen
-		leftOK := !r.checkLeft || pos == 0 || !isASCIIIdentStart(text[pos-1])
-		rightOK := !r.checkRight || end == len(text) || !isASCIIIdentPart(text[end])
-		if leftOK && rightOK {
-			return true
-		}
-		offset = pos + 1
-	}
-	return false
+	name string
 }
 
 const maxIdentGuardClauses = 16
 
 // identGuard is a sound over-approximation (DNF: disjunction of conjunctions)
-// of exact identifier names that must appear in SourceFile.Text() for a
-// selector to match. When unconstrained is true, the selector cannot be skipped
-// via the raw-source-text pre-filter.
+// of exact identifier names that must appear as Identifier or PrivateIdentifier
+// AST nodes in SourceFile for a selector to match. When unconstrained is true,
+// the selector cannot be skipped via the AST identifier pre-filter.
 type identGuard struct {
 	unconstrained bool
 	clauses       [][]requiredIdent
@@ -1145,25 +1148,6 @@ func unconstrainedIdentGuard() identGuard {
 
 func singleIdentGuard(req requiredIdent) identGuard {
 	return identGuard{clauses: [][]requiredIdent{{req}}}
-}
-
-func (g identGuard) matches(scan *sourceTextScan) bool {
-	if g.unconstrained {
-		return true
-	}
-	for _, clause := range g.clauses {
-		allPresent := true
-		for _, req := range clause {
-			if !req.presentIn(scan) {
-				allPresent = false
-				break
-			}
-		}
-		if allPresent {
-			return true
-		}
-	}
-	return false
 }
 
 func andIdentGuard(a, b identGuard) identGuard {
@@ -1283,19 +1267,7 @@ func extractAttrRequiredIdent(a attrSelector) (requiredIdent, bool) {
 	if !ok || isExcludedRequiredIdentName(expected) {
 		return requiredIdent{}, false
 	}
-	hasNonASCII := false
-	for i := range len(expected) {
-		if expected[i] >= 0x80 {
-			hasNonASCII = true
-			break
-		}
-	}
-	return requiredIdent{
-		name:        expected,
-		hasNonASCII: hasNonASCII,
-		checkLeft:   !hasNonASCII && isASCIIIdentStart(expected[0]),
-		checkRight:  !hasNonASCII && isASCIIIdentPart(expected[len(expected)-1]),
-	}, true
+	return requiredIdent{name: expected}, true
 }
 
 // isExcludedRequiredIdentName rejects string values that an attribute path
@@ -1318,53 +1290,84 @@ func isExcludedRequiredIdentName(s string) bool {
 	}
 }
 
-func (p *rulePlan) activeTriggers(sf *ast.SourceFile) (kinds []ast.Kind, eager bool, active bool) {
-	if !p.hasIdentGuards || sf == nil || sf.AsNode().Kind != ast.KindSourceFile {
-		return p.triggerKinds, p.eager, true
+func compileIdentGuardMasks(guard identGuard, identBits map[string]uint64) ([]uint64, bool) {
+	if guard.unconstrained || len(guard.clauses) == 0 {
+		return nil, false
 	}
-
-	scan := sourceTextScan{text: sf.Text()}
-	allMatched := true
-	activeCount := 0
-	activeEager := false
-	var activeMask uint64
-	useMask := len(p.entryTriggers) <= 64
-	for i := range p.entryTriggers {
-		et := &p.entryTriggers[i]
-		if !et.guard.matches(&scan) {
-			allMatched = false
-			continue
-		}
-		if useMask {
-			activeMask |= uint64(1) << i
-		}
-		activeCount++
-		if et.eager {
-			activeEager = true
-		}
-	}
-	if activeCount == 0 {
-		return nil, false, false
-	}
-	if allMatched || activeEager {
-		return p.triggerKinds, p.eager || activeEager, true
-	}
-
-	var filtered []ast.Kind
-	for i := range p.entryTriggers {
-		et := &p.entryTriggers[i]
-		if useMask {
-			if activeMask&(uint64(1)<<i) == 0 {
-				continue
+	masks := make([]uint64, 0, len(guard.clauses))
+	for _, clause := range guard.clauses {
+		var mask uint64
+		for _, req := range clause {
+			bit, exists := identBits[req.name]
+			if !exists {
+				if len(identBits) >= 64 {
+					return nil, false
+				}
+				bit = uint64(1) << len(identBits)
+				identBits[req.name] = bit
 			}
-		} else if !et.guard.matches(&scan) {
-			continue
+			mask |= bit
 		}
-		for _, k := range et.triggerKinds {
-			if !slices.Contains(filtered, k) {
-				filtered = append(filtered, k)
-			}
+		if mask == 0 {
+			return nil, false
+		}
+		if !slices.Contains(masks, mask) {
+			masks = append(masks, mask)
 		}
 	}
-	return filtered, false, len(filtered) > 0
+	return masks, len(masks) > 0
+}
+
+func appendUniqueMasks(dst, src []uint64) []uint64 {
+	for _, m := range src {
+		if !slices.Contains(dst, m) {
+			dst = append(dst, m)
+		}
+	}
+	return dst
+}
+
+func clausesSatisfied(clauseMasks []uint64, seenMask uint64) bool {
+	for _, mask := range clauseMasks {
+		if seenMask&mask == mask {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesClauses walks only AST nodes in sf (skipping string/numeric literals
+// without reading their source bytes and without calling SourceFile.HasIdentifier,
+// which would permanently retain a literal+identifier Set on SourceFile) and
+// returns true as soon as any required-identifier conjunction in clauseMasks is
+// satisfied by cooked Identifier / PrivateIdentifier tokens.
+func (p *rulePlan) matchesClauses(sf *ast.SourceFile, clauseMasks []uint64) bool {
+	if len(clauseMasks) == 0 || len(p.requiredIdentBits) == 0 || sf == nil || sf.AsNode().Kind != ast.KindSourceFile {
+		return true
+	}
+	var seenMask uint64
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		switch n.Kind {
+		case ast.KindIdentifier:
+			if bit, ok := p.requiredIdentBits[n.AsIdentifier().Text]; ok && seenMask&bit == 0 {
+				seenMask |= bit
+				if clausesSatisfied(clauseMasks, seenMask) {
+					return true
+				}
+			}
+			return false
+		case ast.KindPrivateIdentifier:
+			name := strings.TrimPrefix(n.AsPrivateIdentifier().Text, "#")
+			if bit, ok := p.requiredIdentBits[name]; ok && seenMask&bit == 0 {
+				seenMask |= bit
+				if clausesSatisfied(clauseMasks, seenMask) {
+					return true
+				}
+			}
+			return false
+		}
+		return n.ForEachChild(visit)
+	}
+	return sf.AsNode().ForEachChild(visit)
 }

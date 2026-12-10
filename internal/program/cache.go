@@ -17,8 +17,9 @@ import (
 // compilerCaches. Cached values must not hold a strong reference to Program,
 // because that would keep a weak compiler key alive through its own value.
 type derivedCache struct {
-	mu             sync.Mutex
+	mu             sync.RWMutex
 	values         map[any]*derivedValue
+	scopedValues   map[any]map[any]*derivedValue
 	isolatedDeclMu sync.RWMutex
 
 	defaultLibOnce     sync.Once
@@ -81,16 +82,58 @@ func Cached[T any](p *Program, key any, build func() T) T {
 	if !p.IsValid() || p.cache == nil {
 		return build()
 	}
-	p.cache.mu.Lock()
-	if p.cache.values == nil {
-		p.cache.values = make(map[any]*derivedValue)
-	}
+	p.cache.mu.RLock()
 	entry := p.cache.values[key]
+	p.cache.mu.RUnlock()
 	if entry == nil {
-		entry = &derivedValue{}
-		p.cache.values[key] = entry
+		p.cache.mu.Lock()
+		if p.cache.values == nil {
+			p.cache.values = make(map[any]*derivedValue)
+		}
+		entry = p.cache.values[key]
+		if entry == nil {
+			entry = &derivedValue{}
+			p.cache.values[key] = entry
+		}
+		p.cache.mu.Unlock()
 	}
-	p.cache.mu.Unlock()
+
+	entry.once.Do(func() { entry.value = build() })
+	value, _ := entry.value.(T)
+	return value
+}
+
+// CachedScoped returns immutable data derived from p and scoped to owner (such
+// as an immutable *rule.RuleEnvironment). Keeping owner and key separate lets
+// pointer-shaped owners and keys hit the warm RLock path with zero interface
+// boxing allocations.
+func CachedScoped[T any](p *Program, owner any, key any, build func() T) T {
+	if !p.IsValid() || p.cache == nil {
+		return build()
+	}
+	p.cache.mu.RLock()
+	var entry *derivedValue
+	if byOwner := p.cache.scopedValues[owner]; byOwner != nil {
+		entry = byOwner[key]
+	}
+	p.cache.mu.RUnlock()
+	if entry == nil {
+		p.cache.mu.Lock()
+		if p.cache.scopedValues == nil {
+			p.cache.scopedValues = make(map[any]map[any]*derivedValue)
+		}
+		byOwner := p.cache.scopedValues[owner]
+		if byOwner == nil {
+			byOwner = make(map[any]*derivedValue)
+			p.cache.scopedValues[owner] = byOwner
+		}
+		entry = byOwner[key]
+		if entry == nil {
+			entry = &derivedValue{}
+			byOwner[key] = entry
+		}
+		p.cache.mu.Unlock()
+	}
 
 	entry.once.Do(func() { entry.value = build() })
 	value, _ := entry.value.(T)

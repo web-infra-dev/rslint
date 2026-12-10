@@ -30,6 +30,13 @@ func TestBanTsCommentCachedByEnvironment(t *testing.T) {
 	if first != second {
 		t.Fatal("same environment and options should reuse parsedBanTsCommentOptions")
 	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if getParsedBanTsCommentOptions(ctx, opts) != first {
+			t.Fatal("expected cached parsedBanTsCommentOptions")
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 B / 0 allocs on warm environment option lookup, got %v", allocs)
+	}
 
 	otherEnvCtx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", &rule.RuleEnvironment{}))
 	if getParsedBanTsCommentOptions(otherEnvCtx, opts) == first {

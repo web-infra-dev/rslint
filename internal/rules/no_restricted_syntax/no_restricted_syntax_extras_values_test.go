@@ -349,11 +349,30 @@ func TestNoRestrictedSyntaxConstEnumAttribute(t *testing.T) {
 		})
 }
 
+func dispatchListenersForTest(sf *ast.SourceFile, listeners rule.RuleListeners) {
+	if len(listeners) == 0 {
+		return
+	}
+	var walk func(*ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if fn, ok := listeners[n.Kind]; ok {
+			fn(n)
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	sf.AsNode().ForEachChild(walk)
+}
+
 func TestNoRestrictedSyntaxIdentGuardPreFilter(t *testing.T) {
-	// 1. Direct listener pre-filter assertions on cold SourceFiles (never touching
-	// SourceFile.HasIdentifier): non-matching files and substring false-hits
-	// ("readonly" for "only", "evaluate"/"medieval"/"_eval"/"eval2" for "eval")
-	// register zero listeners with 0 B / 0 allocs.
+	// 1. Direct AST identifier pre-filter assertions on cold SourceFiles (never
+	// touching SourceFile.HasIdentifier):
+	//   - Lazy selectors register AST kind triggers immediately without scanning
+	//     file text up front (so files without candidate AST nodes never scan
+	//     1 MiB string literals or walk identifiers).
+	//   - When a candidate AST node fires, matchesClauses inspects only cooked
+	//     Identifier / PrivateIdentifier AST nodes and skips ESTree projection
+	//     when required identifiers are absent (including substring decoys).
 	coldSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/clean.ts",
 		PathKey:  "/clean.ts",
@@ -362,50 +381,49 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 	return helper(medieval) + other(_eval, eval2);
 }`, core.ScriptKindTS)
 	ctx := rule.RuleContext{SourceFile: coldSF}
-	pureOpts := []any{
-		"Identifier[name='only']",
+
+	// Eager identifier-guarded selector (`Identifier[name='only']`) skips ESTree
+	// build and returns nil listeners on cold file with `readonly` decoy.
+	eagerOpts := []any{"Identifier[name='only']"}
+	if listeners := NoRestrictedSyntaxRule.Run(ctx, eagerOpts); len(listeners) != 0 {
+		t.Fatalf("expected 0 listeners for absent eager Identifier guard, got %d", len(listeners))
+	}
+
+	lazyOpts := []any{
 		"CallExpression[callee.name='eval']",
 		"MemberExpression[object.name='console'][property.name='log']",
 		"CallExpression:matches([callee.name='execScript'], [callee.name='setImmediate'])",
 	}
+	plan := cachedRulePlanForSlice(lazyOpts)
+	if plan.matchesClauses(coldSF, plan.guardedClauseMasks) {
+		t.Fatal("expected matchesClauses to reject substring decoys evaluate/medieval/_eval/eval2")
+	}
+	dispatchListenersForTest(coldSF, NoRestrictedSyntaxRule.Run(ctx, lazyOpts))
 
-	if listeners := NoRestrictedSyntaxRule.Run(ctx, pureOpts); len(listeners) != 0 {
-		t.Fatalf("expected 0 listeners when only substring false-hits exist in file, got %d", len(listeners))
+	// 1 MiB string literal module with 16 restricted callees and 0 calls:
+	// listener never fires and matchesClauses is not even needed.
+	largePayload := strings.Repeat("eval console.log execScript ", (1<<20)/28+1)[:1<<20]
+	largeNoCallsSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/large_data.ts",
+		PathKey:  "/large_data.ts",
+	}, `export const payload = "`+largePayload+`";`, core.ScriptKindTS)
+	sixteenCallees := make([]any, 16)
+	for i := range 16 {
+		sixteenCallees[i] = fmt.Sprintf("CallExpression[callee.name='restrictedCallee%d']", i)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
-		if listeners := NoRestrictedSyntaxRule.Run(ctx, pureOpts); listeners != nil {
-			t.Fatal("expected nil listeners")
-		}
-	}); allocs != 0 {
-		t.Fatalf("expected 0 allocs/op on cold non-matching SourceFile, got %v", allocs)
-	}
+	dispatchListenersForTest(largeNoCallsSF, NoRestrictedSyntaxRule.Run(rule.RuleContext{SourceFile: largeNoCallsSF}, sixteenCallees))
 
-	mixed := NoRestrictedSyntaxRule.Run(ctx, []any{
-		"WithStatement",
-		"ForInStatement",
-		"CallExpression[callee.name='eval']",
-	})
-	if _, hasCall := mixed[ast.KindCallExpression]; hasCall {
-		t.Fatal("expected inactive CallExpression[callee.name='eval'] trigger to be filtered out")
-	}
-	if _, hasWith := mixed[ast.KindWithStatement]; !hasWith {
-		t.Fatal("expected active WithStatement trigger to remain registered")
-	}
-
-	// Error-recovery numeric prefix (`123eval()`): keeping `[0-9]` allowed on the
-	// left boundary ensures recovered identifier tokens immediately after digits
-	// are never skipped by the raw-text pre-filter.
-	recoveredSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/recovered.ts",
-		PathKey:  "/recovered.ts",
-	}, `const x = 123eval();`, core.ScriptKindTS)
-	if _, _, active := cachedRulePlanForSlice([]any{"Identifier[name='eval']"}).activeTriggers(recoveredSF); !active {
-		t.Fatal("expected numeric-prefixed recovery input 123eval to keep Identifier plan active")
-	}
-	if listeners := NoRestrictedSyntaxRule.Run(rule.RuleContext{SourceFile: recoveredSF}, []any{
-		"CallExpression[callee.name='eval']",
-	}); len(listeners) == 0 {
-		t.Fatal("expected numeric-prefixed recovery input 123eval() to register CallExpression trigger")
+	// Error-recovery numeric prefix (`123foo()`): tsgo recovers `foo` as an
+	// ast.KindIdentifier immediately after `123`, while `123eval()` consumes `e`
+	// as scientific notation (`123e`) and recovers `val()`. AST-based
+	// matchesClauses matches the parser's exact recovered identifier tokens.
+	recoveredFooSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/recovered_foo.ts",
+		PathKey:  "/recovered_foo.ts",
+	}, `const x = 123foo();`, core.ScriptKindTS)
+	fooPlan := cachedRulePlanForSlice([]any{"CallExpression[callee.name='foo']"})
+	if !fooPlan.matchesClauses(recoveredFooSF, fooPlan.guardedClauseMasks) {
+		t.Fatal("expected numeric-prefixed recovery input 123foo() to match foo clause")
 	}
 
 	// 2. End-to-end true-positive & false-hit tests covering PrivateIdentifier,
@@ -445,8 +463,7 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 				},
 			},
 			{
-				// JS subtraction without spaces (`a-foo` and `foo-b`): `-` on left or
-				// right must remain allowed so `foo` is never skipped.
+				// JS subtraction without spaces (`a-foo` and `foo-b`).
 				Code:    "const a = 1, b = 2, foo = 3; const y = a-foo + (foo-b);",
 				Options: []any{"BinaryExpression > Identifier[name='foo']"},
 				Errors: []rule_tester.InvalidTestCaseError{
@@ -455,7 +472,7 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 				},
 			},
 			{
-				// Unicode escape identifier binding and callee (`\u` fallback).
+				// Unicode escape identifier binding and callee (already unescaped by tsgo).
 				Code:    `const \u0065val = 1;`,
 				Options: []any{"Identifier[name='eval']"},
 				Errors: []rule_tester.InvalidTestCaseError{
@@ -483,6 +500,14 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 				Options: []any{"BinaryExpression > Identifier[name='eval']"},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "restrictedSyntax", Line: 1, Column: 29},
+				},
+			},
+			{
+				// Mixed unconstrained + guarded selector where only unconstrained matches.
+				Code:    "function f(o: any) { with (o) { helper(); } }",
+				Options: []any{"WithStatement", "CallExpression[callee.name='eval']"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "restrictedSyntax", Line: 1, Column: 22},
 				},
 			},
 			{
@@ -527,6 +552,45 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		})
 }
 
+func BenchmarkNoRestrictedSyntax_LargeStringDataModule(b *testing.B) {
+	payload := strings.Repeat("abcdefghij012345", (1<<20)/16)
+	opts := make([]any, 16)
+	for i := range 16 {
+		opts[i] = fmt.Sprintf("CallExpression[callee.name='restrictedCallee%d']", i)
+	}
+	_ = cachedRulePlanForSlice(opts)
+
+	b.Run("no_calls", func(b *testing.B) {
+		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/data_module.ts",
+			PathKey:  "/data_module.ts",
+		}, `export const data = "`+payload+`";`, core.ScriptKindTS)
+		ctx := rule.RuleContext{SourceFile: sf}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			listeners := NoRestrictedSyntaxRule.Run(ctx, opts)
+			dispatchListenersForTest(sf, listeners)
+		}
+	})
+
+	b.Run("with_unrelated_call", func(b *testing.B) {
+		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/data_module_call.ts",
+			PathKey:  "/data_module_call.ts",
+		}, `export const data = helper("`+payload+`");`, core.ScriptKindTS)
+		ctx := rule.RuleContext{SourceFile: sf}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			listeners := NoRestrictedSyntaxRule.Run(ctx, opts)
+			dispatchListenersForTest(sf, listeners)
+		}
+	})
+}
+
 func BenchmarkNoRestrictedSyntax_ColdSourceFile(b *testing.B) {
 	var sb strings.Builder
 	for i := range 80 {
@@ -534,7 +598,8 @@ func BenchmarkNoRestrictedSyntax_ColdSourceFile(b *testing.B) {
 	}
 	src := sb.String()
 	// Build a batch of genuinely cold SourceFiles whose identifiersOnce has
-	// never been triggered, verifying zero AST walk and 0 B/op on cold files.
+	// never been triggered, verifying zero SourceFile.HasIdentifier retention
+	// and zero ESTree projection when calls do not match required identifiers.
 	const poolSize = 64
 	coldFiles := make([]*ast.SourceFile, poolSize)
 	for i := range poolSize {
@@ -544,7 +609,6 @@ func BenchmarkNoRestrictedSyntax_ColdSourceFile(b *testing.B) {
 		}, src, core.ScriptKindTS)
 	}
 	pureOpts := []any{
-		"Identifier[name='only']",
 		"CallExpression[callee.name='eval']",
 		"MemberExpression[object.name='console'][property.name='log']",
 	}
@@ -554,11 +618,11 @@ func BenchmarkNoRestrictedSyntax_ColdSourceFile(b *testing.B) {
 	b.ResetTimer()
 	idx := 0
 	for b.Loop() {
-		ctx := rule.RuleContext{SourceFile: coldFiles[idx&(poolSize-1)]}
+		sf := coldFiles[idx&(poolSize-1)]
 		idx++
-		if listeners := NoRestrictedSyntaxRule.Run(ctx, pureOpts); listeners != nil {
-			b.Fatal("expected nil listeners")
-		}
+		ctx := rule.RuleContext{SourceFile: sf}
+		listeners := NoRestrictedSyntaxRule.Run(ctx, pureOpts)
+		dispatchListenersForTest(sf, listeners)
 	}
 }
 
@@ -620,9 +684,8 @@ func BenchmarkNoRestrictedSyntaxNonMatchingFile(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if listeners := NoRestrictedSyntaxRule.Run(boundCtx, pureOpts); listeners != nil {
-				b.Fatal("expected nil listeners")
-			}
+			listeners := NoRestrictedSyntaxRule.Run(boundCtx, pureOpts)
+			dispatchListenersForTest(progSF, listeners)
 		}
 	})
 }

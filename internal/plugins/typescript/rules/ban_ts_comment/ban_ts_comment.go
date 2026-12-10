@@ -49,6 +49,8 @@ type parsedBanTsCommentOptions struct {
 	minimumDescriptionLength int
 }
 
+type banTsCommentOptionSlotKey *any
+
 type banTsCommentEnvironmentKey struct {
 	first  *any
 	length int
@@ -60,9 +62,14 @@ func getParsedBanTsCommentOptions(ctx rule.RuleContext, options []any) *parsedBa
 	if len(options) == 0 {
 		return defaultBanTsCommentOptions
 	}
-	key := banTsCommentEnvironmentKey{
-		first:  &options[0],
-		length: len(options),
+	var key any
+	if len(options) == 1 {
+		key = banTsCommentOptionSlotKey(&options[0])
+	} else {
+		key = banTsCommentEnvironmentKey{
+			first:  &options[0],
+			length: len(options),
+		}
 	}
 	return rule.CachedByEnvironment(ctx, key, func() *parsedBanTsCommentOptions {
 		return buildParsedBanTsCommentOptions(options)

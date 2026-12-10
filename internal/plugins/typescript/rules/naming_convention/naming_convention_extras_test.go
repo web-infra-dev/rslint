@@ -1,22 +1,8 @@
 package naming_convention
 
-import (
-	"testing"
+import "testing"
 
-	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
-	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/rule_tester"
-)
-
-func TestNamingConventionCachedByEnvironment(t *testing.T) {
-	raw, _, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(`const myValue = 1;`, "file.ts", "tsconfig.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := program.NewFromCompiler(raw)
-	env := &rule.RuleEnvironment{}
-	ctx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+func TestNamingConventionOptionsSliceCacheZeroAlloc(t *testing.T) {
 	opts := []any{
 		map[string]any{
 			"selector": "variable",
@@ -28,26 +14,21 @@ func TestNamingConventionCachedByEnvironment(t *testing.T) {
 		},
 	}
 
-	first := getParsedNamingOptionsForContext(ctx, opts)
-	second := getParsedNamingOptionsForContext(ctx, opts)
-	if first != second {
-		t.Fatal("same environment and options should reuse parsedNamingOptions")
+	first := getParsedNamingOptions(opts)
+	second := getParsedNamingOptions(opts)
+	if first == nil || first != second {
+		t.Fatal("same immutable option slice should reuse parsedNamingOptions")
 	}
-
-	unbound := getParsedNamingOptionsForContext(rule.RuleContext{}, opts)
-	if unbound == nil || len(unbound.selectors) != 1 {
-		t.Fatal("unbound RuleContext must still parse naming-convention options")
+	if allocs := testing.AllocsPerRun(100, func() {
+		if getParsedNamingOptions(opts) != first {
+			t.Fatal("expected cached parsedNamingOptions")
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 B / 0 allocs on warm naming-convention option lookup, got %v", allocs)
 	}
 }
 
 func BenchmarkNamingConventionOptionsReuse(b *testing.B) {
-	raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(`const myValue = 1;`, "file.ts", "tsconfig.json")
-	if err != nil {
-		b.Fatal(err)
-	}
-	p := program.NewFromCompiler(raw)
-	env := &rule.RuleEnvironment{}
-	boundCtx := (rule.RuleContext{SourceFile: sf}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
 	opts := []any{
 		map[string]any{
 			"selector": "variable",
@@ -62,15 +43,27 @@ func BenchmarkNamingConventionOptionsReuse(b *testing.B) {
 			},
 		},
 	}
+	_ = getParsedNamingOptions(opts)
 
-	b.Run("environment_bound", func(b *testing.B) {
-		_ = getParsedNamingOptionsForContext(boundCtx, opts)
+	b.Run("one", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if getParsedNamingOptionsForContext(boundCtx, opts) == nil {
+			if getParsedNamingOptions(opts) == nil {
 				b.Fatal("nil options")
 			}
 		}
+	})
+
+	b.Run("parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if getParsedNamingOptions(opts) == nil {
+					b.Fatal("nil options")
+				}
+			}
+		})
 	})
 }

@@ -360,16 +360,6 @@ var (
 	defaultNamingOptions     *parsedNamingOptions
 )
 
-func getParsedNamingOptionsForContext(ctx rule.RuleContext, options []any) *parsedNamingOptions {
-	if len(options) == 0 {
-		return getParsedNamingOptions(nil)
-	}
-	key := namingOptionsCacheKey{first: &options[0], length: len(options)}
-	return rule.CachedByEnvironment(ctx, key, func() *parsedNamingOptions {
-		return getParsedNamingOptions(options)
-	})
-}
-
 // getParsedNamingOptions parses each immutable config-resolver option slice once.
 // Files with the same matched config shape share that exact slice, so a project
 // normally has only a handful of entries even when the rule runs on thousands
@@ -2321,7 +2311,7 @@ func collectReExportedNames(ctx rule.RuleContext) map[string]bool {
 // ---- Main run function ----
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	parsed := getParsedNamingOptionsForContext(ctx, options)
+	parsed := getParsedNamingOptions(options)
 	selectors := parsed.selectors
 
 	if len(selectors) == 0 {

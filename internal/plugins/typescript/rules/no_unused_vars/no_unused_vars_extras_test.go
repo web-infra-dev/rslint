@@ -2373,6 +2373,13 @@ func TestTSNoUnusedVarsOptionsCachedByEnvironment(t *testing.T) {
 	if first != second {
 		t.Fatal("same environment and options should reuse compiled Config")
 	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if parseOptionsForContext(ctx, opts) != first {
+			t.Fatal("expected cached Config")
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 B / 0 allocs on warm environment option lookup, got %v", allocs)
+	}
 	otherEnvCtx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", &rule.RuleEnvironment{}))
 	if parseOptionsForContext(otherEnvCtx, opts) == first {
 		t.Fatal("different environments must not share compiled Config")

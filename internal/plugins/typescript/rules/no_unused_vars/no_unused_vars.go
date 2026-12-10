@@ -68,6 +68,8 @@ var patternCache = struct {
 	order:   make([]string, 0, maxCachedPatterns),
 }
 
+type configOptionSlotKey *any
+
 type configEnvironmentKey struct {
 	first  *any
 	length int
@@ -83,9 +85,14 @@ func parseOptionsForContext(ctx rule.RuleContext, options []any) *Config {
 	if len(options) == 0 {
 		return &defaultConfig
 	}
-	key := configEnvironmentKey{
-		first:  &options[0],
-		length: len(options),
+	var key any
+	if len(options) == 1 {
+		key = configOptionSlotKey(&options[0])
+	} else {
+		key = configEnvironmentKey{
+			first:  &options[0],
+			length: len(options),
+		}
 	}
 	return rule.CachedByEnvironment(ctx, key, func() *Config {
 		parsed := parseOptions(options)
