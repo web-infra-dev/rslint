@@ -474,19 +474,25 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 
 			var statesStack [8]uint8
 			var seenTypeStack [8]*checker.Type
-			var states []uint8
-			var seenType []*checker.Type
-			if len(args) <= len(statesStack) {
-				states = statesStack[:len(args)]
-				seenType = seenTypeStack[:len(args)]
-			}
-			touchedAny := false
-			ensureStates := func() {
-				touchedAny = true
-				if states == nil {
-					states = make([]uint8, len(args))
-					seenType = make([]*checker.Type, len(args))
+			states := statesStack[:0]
+			seenType := seenTypeStack[:0]
+			ensureIndex := func(maxIndex int) {
+				needed := maxIndex + 1
+				if needed <= len(states) {
+					return
 				}
+				if needed <= cap(states) {
+					states = states[:needed]
+					seenType = seenType[:needed]
+					return
+				}
+				newCap := min(max(needed, cap(states)*2), len(args))
+				nextStates := make([]uint8, needed, newCap)
+				copy(nextStates, states)
+				states = nextStates
+				nextSeen := make([]*checker.Type, needed, newCap)
+				copy(nextSeen, seenType)
+				seenType = nextSeen
 			}
 
 			classifyTypeMask := func(paramType *checker.Type, currentState uint8) uint8 {
@@ -503,7 +509,7 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			}
 
 			recordAndClassify := func(paramType *checker.Type, argIndex int) {
-				ensureStates()
+				ensureIndex(argIndex)
 				state := states[argIndex] | argTouched
 				if paramType == nil || paramType == seenType[argIndex] || state&argThenable != 0 {
 					states[argIndex] = state
@@ -552,7 +558,7 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 								// so that we'll handle it in the same way as a non-rest
 								// 'param: MaybeVoidFunction'. Classify elemType once for the
 								// entire variadic tail instead of once per passed argument.
-								ensureStates()
+								ensureIndex(len(args) - 1)
 								elemType := checker.Checker_getTypeArguments(ctx.TypeChecker, paramType)[0]
 								mask := argTouched
 								if elemType != nil {
@@ -589,8 +595,12 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 								// Check each type in the tuple - for example, [boolean, () => void] would
 								// add the index of the second tuple parameter to 'voidReturnIndices'
 								typeArgs := checker.Checker_getTypeArguments(ctx.TypeChecker, paramType)
-								for i := index; i < len(args) && i-index < len(typeArgs); i++ {
-									recordAndClassify(typeArgs[i-index], i)
+								end := min(len(args), index+len(typeArgs))
+								if end > index {
+									ensureIndex(end - 1)
+									for i := index; i < end; i++ {
+										recordAndClassify(typeArgs[i-index], i)
+									}
 								}
 							}
 						} else {
@@ -600,7 +610,7 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 				}
 			}
 
-			if !touchedAny {
+			if len(states) == 0 {
 				return nil
 			}
 

@@ -314,172 +314,165 @@ func measureBytesPerPass(runs int, fn func()) uint64 {
 	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
 }
 
+func buildBooleanReturnsFixture(count int) string {
+	var sb strings.Builder
+	for i := range count {
+		fmt.Fprintf(&sb, "export function defaults%d() { return true; }\n", i)
+	}
+	return sb.String()
+}
+
+func buildBooleanSwitchReturnsFixture(branches int) string {
+	var sb strings.Builder
+	sb.WriteString("export function pickBool(x: number) {\n  switch (x) {\n")
+	for i := range branches {
+		fmt.Fprintf(&sb, "    case %d: return true;\n", i)
+	}
+	sb.WriteString("    default: return false;\n  }\n}\n")
+	return sb.String()
+}
+
+func buildJSXBooleanAttributesFixture(count int) string {
+	var sb strings.Builder
+	sb.WriteString(`
+interface WidgetProps {
+  flag: boolean;
+}
+declare function Widget(props: WidgetProps): any;
+export function renderFlags() {
+  return [
+`)
+	for range count {
+		sb.WriteString("    <Widget flag={true} />,\n")
+	}
+	sb.WriteString("  ];\n}\n")
+	return sb.String()
+}
+
+func buildGenericRestCallsFixture(callCount int, totalArgCount int) string {
+	var sb strings.Builder
+	sb.WriteString("declare function emit<T extends unknown[]>(topic: string, ...payload: T): void;\n")
+	sb.WriteString("declare const value: number;\n")
+	sb.WriteString("export function runEmit() {\n")
+	var argsBuf strings.Builder
+	argsBuf.WriteString(`"topic"`)
+	for i := 1; i < totalArgCount; i++ {
+		argsBuf.WriteString(", value")
+	}
+	argList := argsBuf.String()
+	for range callCount {
+		fmt.Fprintf(&sb, "  emit(%s);\n", argList)
+	}
+	sb.WriteString("}\n")
+	return sb.String()
+}
+
+func measureLintPassCost(t *testing.T, fileName string, code string) (allocs float64, bytes uint64) {
+	t.Helper()
+	lintPlan := prepareNoMisusedPromisesLintPlan(t, fileName, code)
+	var diagCount int
+	runOnce := func() {
+		diagCount = 0
+		_, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(_ rule.RuleDiagnostic) { diagCount++ },
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	runOnce()
+	if diagCount != 0 {
+		t.Fatalf("%s: got %d diagnostics, want 0", fileName, diagCount)
+	}
+	return testing.AllocsPerRun(20, runOnce), measureBytesPerPass(20, runOnce)
+}
+
 func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 	t.Run("unannotated object literal returns avoid eager object type construction", func(t *testing.T) {
-		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_obj_returns.ts", buildObjectLiteralReturnsFixture(60))
-		var diagCount int
-		runOnce := func() {
-			diagCount = 0
-			_, err := linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       lintPlan,
-				Consumer: rule.DiagnosticConsumer{
-					Demand: rule.EditDemandNone,
-					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		runOnce()
-		if diagCount != 0 {
-			t.Fatalf("got %d diagnostics, want 0", diagCount)
-		}
-		// main baseline is ~104 allocs/pass (vs 720 when GetTypeAtLocation ran before getContextualType).
-		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 120 {
-			t.Fatalf("60 object-literal returns allocated %.1f objects/pass, want <= 120", allocs)
+		// Compare against 60 boolean-return functions in the same build so shared
+		// internal/linter per-pass overhead cancels out under -gcflags/-race.
+		baseAllocs, _ := measureLintPassCost(t, "alloc_bool_returns.ts", buildBooleanReturnsFixture(60))
+		objAllocs, _ := measureLintPassCost(t, "alloc_obj_returns.ts", buildObjectLiteralReturnsFixture(60))
+		// Eager GetTypeAtLocation on 60 four-property object literals added ~616 allocs/pass.
+		if extra := objAllocs - baseAllocs; extra > 20 {
+			t.Fatalf("60 object-literal returns added %.1f allocs/pass over boolean baseline (%.1f vs %.1f), want <= 20", extra, objAllocs, baseAllocs)
 		}
 	})
 
 	t.Run("JSX object literal attributes avoid eager object type construction", func(t *testing.T) {
-		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_jsx_style.tsx", buildJSXObjectLiteralStyleFixture(60))
-		var diagCount int
-		runOnce := func() {
-			diagCount = 0
-			_, err := linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       lintPlan,
-				Consumer: rule.DiagnosticConsumer{
-					Demand: rule.EditDemandNone,
-					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		runOnce()
-		if diagCount != 0 {
-			t.Fatalf("got %d diagnostics, want 0", diagCount)
-		}
-		// main baseline is ~404 allocs/pass (vs 720 when GetTypeAtLocation ran before getContextualType);
-		// skipping UnionTypeParts slice allocs brings this down to ~102 allocs/pass.
-		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 200 {
-			t.Fatalf("60 JSX style object literals allocated %.1f objects/pass, want <= 200", allocs)
+		baseAllocs, _ := measureLintPassCost(t, "alloc_jsx_flags.tsx", buildJSXBooleanAttributesFixture(60))
+		objAllocs, _ := measureLintPassCost(t, "alloc_jsx_style.tsx", buildJSXObjectLiteralStyleFixture(60))
+		// Eager GetTypeAtLocation on 60 four-property JSX object literals added ~616 allocs/pass.
+		if extra := objAllocs - baseAllocs; extra > 20 {
+			t.Fatalf("60 JSX style object literals added %.1f allocs/pass over boolean baseline (%.1f vs %.1f), want <= 20", extra, objAllocs, baseAllocs)
 		}
 	})
 
 	t.Run("unannotated decimal returns avoid numeric literal parsing queries", func(t *testing.T) {
-		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_decimal_returns.ts", buildDecimalReturnsFixture(256))
-		var diagCount int
-		runOnce := func() {
-			diagCount = 0
-			_, err := linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       lintPlan,
-				Consumer: rule.DiagnosticConsumer{
-					Demand: rule.EditDemandNone,
-					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		runOnce()
-		if diagCount != 0 {
-			t.Fatalf("got %d diagnostics, want 0", diagCount)
-		}
-		// main baseline is ~104 allocs/pass (vs 358 when returnsThenable ran before getContextualType).
-		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 120 {
-			t.Fatalf("256 decimal-literal returns allocated %.1f objects/pass, want <= 120", allocs)
+		baseAllocs, _ := measureLintPassCost(t, "alloc_bool_switch.ts", buildBooleanSwitchReturnsFixture(256))
+		decAllocs, _ := measureLintPassCost(t, "alloc_decimal_returns.ts", buildDecimalReturnsFixture(256))
+		// Eager returnsThenable on 256 decimal literals added ~254 allocs/pass.
+		if extra := decAllocs - baseAllocs; extra > 20 {
+			t.Fatalf("256 decimal-literal returns added %.1f allocs/pass over boolean baseline (%.1f vs %.1f), want <= 20", extra, decAllocs, baseAllocs)
 		}
 	})
 
 	t.Run("JSX decimal attributes avoid numeric literal parsing allocations", func(t *testing.T) {
-		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_jsx_decimals.tsx", buildJSXDecimalAttributesFixture(256))
-		var diagCount int
-		runOnce := func() {
-			diagCount = 0
-			_, err := linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       lintPlan,
-				Consumer: rule.DiagnosticConsumer{
-					Demand: rule.EditDemandNone,
-					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		runOnce()
-		if diagCount != 0 {
-			t.Fatalf("got %d diagnostics, want 0", diagCount)
-		}
-		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 150 {
-			t.Fatalf("256 JSX decimal attributes allocated %.1f objects/pass, want <= 150", allocs)
+		baseAllocs, _ := measureLintPassCost(t, "alloc_jsx_bool_256.tsx", buildJSXBooleanAttributesFixture(256))
+		decAllocs, _ := measureLintPassCost(t, "alloc_jsx_decimals.tsx", buildJSXDecimalAttributesFixture(256))
+		if extra := decAllocs - baseAllocs; extra > 20 {
+			t.Fatalf("256 JSX decimal attributes added %.1f allocs/pass over boolean baseline (%.1f vs %.1f), want <= 20", extra, decAllocs, baseAllocs)
 		}
 	})
 
 	t.Run("untyped any calls with 9 arguments avoid pre-signature buffer allocations", func(t *testing.T) {
-		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_any_9_args.ts", buildUntypedAnyCallsFixture(60, 9))
-		var diagCount int
-		runOnce := func() {
-			diagCount = 0
-			_, err := linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       lintPlan,
-				Consumer: rule.DiagnosticConsumer{
-					Demand: rule.EditDemandNone,
-					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
+		smallAllocs, smallBytes := measureLintPassCost(t, "alloc_any_2_args.ts", buildUntypedAnyCallsFixture(60, 2))
+		largeAllocs, largeBytes := measureLintPassCost(t, "alloc_any_9_args.ts", buildUntypedAnyCallsFixture(60, 9))
+		if extraAllocs := largeAllocs - smallAllocs; extraAllocs > 5 {
+			t.Fatalf("60 untyped 9-arg calls added %.1f allocs/pass over 2-arg baseline (%.1f vs %.1f), want <= 5", extraAllocs, largeAllocs, smallAllocs)
 		}
-		runOnce()
-		if diagCount != 0 {
-			t.Fatalf("got %d diagnostics, want 0", diagCount)
-		}
-		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 120 {
-			t.Fatalf("60 untyped 9-arg calls allocated %.1f objects/pass, want <= 120", allocs)
-		}
-		// main baseline is 7,400 B/pass (vs 12,152 B when buffers allocated eagerly).
-		if bytesPerPass := measureBytesPerPass(20, runOnce); bytesPerPass > 7400 {
-			t.Fatalf("60 untyped 9-arg calls allocated %d B/pass, want <= 7400", bytesPerPass)
+		// Eager buffer allocation added ~5,280 B/pass (60 * 88 B) over the 2-arg control.
+		if largeBytes > smallBytes+512 {
+			t.Fatalf("60 untyped 9-arg calls allocated %d B/pass vs %d B/pass for 2-arg baseline, want delta <= 512 B", largeBytes, smallBytes)
 		}
 	})
 
 	t.Run("untyped any call with 2048 arguments avoids pre-signature buffer allocations", func(t *testing.T) {
-		lintPlan := prepareNoMisusedPromisesLintPlan(t, "alloc_any_2048_args.ts", buildUntypedAnyCallsFixture(1, 2048))
-		var diagCount int
-		runOnce := func() {
-			diagCount = 0
-			_, err := linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       lintPlan,
-				Consumer: rule.DiagnosticConsumer{
-					Demand: rule.EditDemandNone,
-					Report: func(_ rule.RuleDiagnostic) { diagCount++ },
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
+		smallAllocs, smallBytes := measureLintPassCost(t, "alloc_any_1call_2_args.ts", buildUntypedAnyCallsFixture(1, 2))
+		largeAllocs, largeBytes := measureLintPassCost(t, "alloc_any_2048_args.ts", buildUntypedAnyCallsFixture(1, 2048))
+		if extraAllocs := largeAllocs - smallAllocs; extraAllocs > 5 {
+			t.Fatalf("2048-arg untyped call added %.1f allocs/pass over 2-arg baseline (%.1f vs %.1f), want <= 5", extraAllocs, largeAllocs, smallAllocs)
 		}
-		runOnce()
-		if diagCount != 0 {
-			t.Fatalf("got %d diagnostics, want 0", diagCount)
+		// Eager buffer allocation added ~20,480 B/pass over the 2-arg control.
+		if largeBytes > smallBytes+512 {
+			t.Fatalf("2048-arg untyped call allocated %d B/pass vs %d B/pass for 2-arg baseline, want delta <= 512 B", largeBytes, smallBytes)
 		}
-		if allocs := testing.AllocsPerRun(20, runOnce); allocs > 120 {
-			t.Fatalf("2048-arg untyped call allocated %.1f objects/pass, want <= 120", allocs)
+	})
+
+	t.Run("generic rest parameter calls grow buffers only through inspected fixed parameters", func(t *testing.T) {
+		small9Allocs, small9Bytes := measureLintPassCost(t, "alloc_generic_rest_60x2.ts", buildGenericRestCallsFixture(60, 2))
+		large9Allocs, large9Bytes := measureLintPassCost(t, "alloc_generic_rest_60x9.ts", buildGenericRestCallsFixture(60, 9))
+		if extraAllocs := large9Allocs - small9Allocs; extraAllocs > 5 {
+			t.Fatalf("60 generic-rest 9-arg calls added %.1f allocs/pass over 2-arg baseline (%.1f vs %.1f), want <= 5", extraAllocs, large9Allocs, small9Allocs)
 		}
-		// main baseline is 6,928 B/pass (vs 27,360 B when buffers allocated eagerly).
-		if bytesPerPass := measureBytesPerPass(20, runOnce); bytesPerPass > 7000 {
-			t.Fatalf("2048-arg untyped call allocated %d B/pass, want <= 7000", bytesPerPass)
+		// Eager full-arity sizing added ~5,760 B/pass over the 2-arg control.
+		if large9Bytes > small9Bytes+512 {
+			t.Fatalf("60 generic-rest 9-arg calls allocated %d B/pass vs %d B/pass for 2-arg baseline, want delta <= 512 B", large9Bytes, small9Bytes)
+		}
+
+		small2048Allocs, small2048Bytes := measureLintPassCost(t, "alloc_generic_rest_1x2.ts", buildGenericRestCallsFixture(1, 2))
+		large2048Allocs, large2048Bytes := measureLintPassCost(t, "alloc_generic_rest_1x2048.ts", buildGenericRestCallsFixture(1, 2048))
+		if extraAllocs := large2048Allocs - small2048Allocs; extraAllocs > 5 {
+			t.Fatalf("2048-arg generic-rest call added %.1f allocs/pass over 2-arg baseline (%.1f vs %.1f), want <= 5", extraAllocs, large2048Allocs, small2048Allocs)
+		}
+		// Eager full-arity sizing added ~20,480 B/pass over the 2-arg control.
+		if large2048Bytes > small2048Bytes+512 {
+			t.Fatalf("2048-arg generic-rest call allocated %d B/pass vs %d B/pass for 2-arg baseline, want delta <= 512 B", large2048Bytes, small2048Bytes)
 		}
 	})
 
@@ -707,5 +700,13 @@ export function runAll(ev: string, num: number, str: string, flag: boolean) {
 
 	b.Run("UntypedAny2048Args", func(b *testing.B) {
 		runNoMisusedPromisesBenchmark(b, "bench_untyped_any_2048.ts", buildUntypedAnyCallsFixture(1, 2048))
+	})
+
+	b.Run("GenericRest9Args60Calls", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_generic_rest_9.ts", buildGenericRestCallsFixture(60, 9))
+	})
+
+	b.Run("GenericRest2048Args", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "bench_generic_rest_2048.ts", buildGenericRestCallsFixture(1, 2048))
 	})
 }
