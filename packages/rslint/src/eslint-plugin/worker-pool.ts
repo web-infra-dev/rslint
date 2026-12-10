@@ -49,6 +49,7 @@ import {
   SLOT_MAX_CONTEXTS,
   cloneValidatedRules,
   encodeInternedContextKey,
+  getIpcBatchRulesHandle,
   isStandardLintTask,
   lruGet,
   lruSet,
@@ -1040,38 +1041,71 @@ export class WorkerPool {
   private resolveTaskContextAtDispatch(
     task: LintTask,
   ): HostContextEntry | undefined {
-    if (!isStandardLintTask(task)) {
+    const handle = getIpcBatchRulesHandle(task);
+    if (handle === undefined) {
+      // Caller-supplied JS objects preserve whole-task native structured cloning.
+      return undefined;
+    }
+    if (!handle.trustedTaskShape && !isStandardLintTask(task)) {
       return undefined;
     }
     const ck = task.configKey ?? '';
     const cwd = task.cwd;
-    const rules = task.rules;
     if (
       typeof ck !== 'string' ||
       (cwd !== undefined && typeof cwd !== 'string')
     ) {
       return undefined;
     }
-    const rulesPart = tryCanonicalizeRules(rules);
-    if (rulesPart === null) {
-      return undefined;
+    const rules = task.rules;
+    if (
+      handle.hasLast &&
+      ck === handle.lastConfigKey &&
+      cwd === handle.lastCwd &&
+      rules === handle.lastRulesRef
+    ) {
+      const cached = handle.lastEntry;
+      if (cached !== undefined) {
+        lruSet(
+          this.hostContexts,
+          cached.canonicalKey,
+          cached,
+          HOST_MAX_CONTEXTS,
+        );
+      }
+      return cached;
     }
-    const canonicalKey = encodeInternedContextKey(ck, cwd, rulesPart);
-    const existing = lruGet(this.hostContexts, canonicalKey);
-    if (existing !== undefined) {
-      return existing;
+    if (!handle.hasRulesKey || rules !== handle.rulesRef) {
+      handle.rulesPart = tryCanonicalizeRules(rules);
+      handle.rulesRef = rules;
+      handle.hasRulesKey = true;
     }
-    const contextId = this.nextContextId++;
-    const entry: HostContextEntry = {
-      canonicalKey,
-      wire: {
-        contextId,
-        configKey: ck,
-        cwd,
-        rules: cloneValidatedRules(rules),
-      },
-    };
-    lruSet(this.hostContexts, canonicalKey, entry, HOST_MAX_CONTEXTS);
+    const rulesPart = handle.rulesPart;
+    let entry: HostContextEntry | undefined;
+    if (rulesPart !== null) {
+      const canonicalKey = encodeInternedContextKey(ck, cwd, rulesPart);
+      const existing = lruGet(this.hostContexts, canonicalKey);
+      if (existing !== undefined) {
+        entry = existing;
+      } else {
+        const contextId = this.nextContextId++;
+        entry = {
+          canonicalKey,
+          wire: {
+            contextId,
+            configKey: ck,
+            cwd,
+            rules: cloneValidatedRules(rules),
+          },
+        };
+        lruSet(this.hostContexts, canonicalKey, entry, HOST_MAX_CONTEXTS);
+      }
+    }
+    handle.hasLast = true;
+    handle.lastConfigKey = ck;
+    handle.lastCwd = cwd;
+    handle.lastRulesRef = rules;
+    handle.lastEntry = entry;
     return entry;
   }
 

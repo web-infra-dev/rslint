@@ -49,6 +49,58 @@ export interface HostContextEntry {
   readonly wire: WireTaskContext;
 }
 
+/**
+ * Per-batch rule-interning handle attached ONLY to Go↔Node IPC-decoded batches
+ * (`CliPluginLintHost.lintIpc`), where rule and file configurations come from
+ * freshly decoded JSON owned exclusively by the IPC adapter (never sharing JS
+ * object references across `settings` and `rules`, and never mutated mid-batch
+ * by external JS callers).
+ *
+ * Public `WorkerPool.lintBatch` and `createPluginLintHost().lint` tasks carry
+ * no handle and always use whole-task native `postMessage` structured cloning.
+ */
+export interface IpcBatchRulesHandle {
+  readonly trustedTaskShape: boolean;
+  hasRulesKey: boolean;
+  rulesRef: unknown;
+  rulesPart: string | null;
+  hasLast: boolean;
+  lastConfigKey: string;
+  lastCwd: string | undefined;
+  lastRulesRef: unknown;
+  lastEntry: HostContextEntry | undefined;
+}
+
+const ipcBatchHandles = new WeakMap<LintTaskInput, IpcBatchRulesHandle>();
+
+export function tagIpcOwnedBatchTasks(
+  tasks: readonly LintTaskInput[],
+  trustedTaskShape = false,
+): void {
+  const handle: IpcBatchRulesHandle = {
+    trustedTaskShape,
+    hasRulesKey: false,
+    rulesRef: undefined,
+    rulesPart: null,
+    hasLast: false,
+    lastConfigKey: '',
+    lastCwd: undefined,
+    lastRulesRef: undefined,
+    lastEntry: undefined,
+  };
+  for (let i = 0; i < tasks.length; i++) {
+    ipcBatchHandles.set(tasks[i], handle);
+  }
+}
+
+export function getIpcBatchRulesHandle(
+  task: LintTaskInput,
+): IpcBatchRulesHandle | undefined {
+  return typeof task === 'object' && task !== null
+    ? ipcBatchHandles.get(task)
+    : undefined;
+}
+
 const KNOWN_LINT_TASK_KEYS = new Set<string>([
   'filePath',
   'cwd',
