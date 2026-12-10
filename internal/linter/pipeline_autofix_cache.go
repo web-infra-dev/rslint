@@ -72,6 +72,7 @@ type autofixProgramRecord struct {
 	cwd                        string
 	typed                      bool
 	wholeProgramSourcesChecked bool
+	hasRootFileNames           bool
 	hasResolutionSnapshot      bool
 	anyProgramASTReadObserved  bool
 	anyExternalFSReadObserved  bool
@@ -323,7 +324,7 @@ candidateLoop:
 		if len(candidate.files) != len(plan.files) || !candidate.options.Equals(options) {
 			continue
 		}
-		if currNeedsSemantic && (!candidate.wholeProgramSourcesChecked || !candidate.hasResolutionSnapshot) {
+		if currNeedsSemantic && (!candidate.wholeProgramSourcesChecked || !candidate.hasRootFileNames || !candidate.hasResolutionSnapshot) {
 			continue
 		}
 		if candidate.wholeProgramSourcesChecked {
@@ -349,7 +350,7 @@ candidateLoop:
 				}
 			}
 		}
-		if candidate.anyProgramASTReadObserved {
+		if candidate.hasRootFileNames {
 			if !rootNamesLoaded {
 				rootNames = prog.RootFileNames()
 				rootNamesLoaded = true
@@ -446,9 +447,11 @@ type autofixProgramSlot struct {
 	reused                     *autofixProgramRecord
 	prog                       *program.Program
 	materialized               bool
+	skipWholeProgramRecord     bool
 	cwd                        string
 	typed                      bool
 	wholeProgramSourcesChecked bool
+	hasRootFileNames           bool
 	hasResolutionSnapshot      bool
 	anyProgramASTReadObserved  bool
 	anyExternalFSReadObserved  bool
@@ -594,7 +597,18 @@ func (c *autofixNativeCache) materializePendingPrograms() {
 				anyExternalFS = true
 			}
 		}
-		needsResolution := (r.typeCheck && slot.typed) || anyHasTypeChecker || anyExternalFS
+		slot.anyProgramASTReadObserved = anyProgramAST
+		slot.anyExternalFSReadObserved = anyExternalFS
+		if anyExternalFS {
+			// Every subsequent autofix observation has at least one changed path,
+			// which unconditionally disqualifies whole-Program replay when external
+			// filesystem reads were observed. Skip whole-Program snapshot capture
+			// while retaining eligible pure per-file records.
+			slot.skipWholeProgramRecord = true
+			slot.materialized = true
+			continue
+		}
+		needsResolution := (r.typeCheck && slot.typed) || anyHasTypeChecker
 		needsWholeSources := needsResolution || anyProgramAST
 		if needsWholeSources {
 			sourceFiles := prog.SourceFiles()
@@ -606,6 +620,8 @@ func (c *autofixNativeCache) materializePendingPrograms() {
 			}
 			slot.sourceFiles = weakSources
 			slot.wholeProgramSourcesChecked = true
+			slot.rootFileNames = prog.RootFileNames()
+			slot.hasRootFileNames = true
 			if len(slot.recordedFiles) == 0 && len(weakSources) > 0 {
 				slot.zeroTargetAnchor = weakSources[0]
 			}
@@ -618,11 +634,6 @@ func (c *autofixNativeCache) materializePendingPrograms() {
 			slot.resolution = prog.ResolutionSnapshot()
 			slot.hasResolutionSnapshot = true
 		}
-		if anyProgramAST {
-			slot.rootFileNames = prog.RootFileNames()
-		}
-		slot.anyProgramASTReadObserved = anyProgramAST
-		slot.anyExternalFSReadObserved = anyExternalFS
 		slot.materialized = true
 	}
 }
@@ -657,53 +668,74 @@ func (c *autofixNativeCache) commitPending() {
 		cwd:       r.cwd,
 		typeCheck: r.typeCheck,
 		demand:    r.demand,
-		programs:  make(map[autofixProgramBucketKey][]*autofixProgramRecord, len(r.programs)),
 	}
 	for i := range r.programs {
 		slot := &r.programs[i]
 		slot.prog = nil
-		var record *autofixProgramRecord
+		var (
+			record        *autofixProgramRecord
+			recordedFiles []autofixFileRecord
+			recordCwd     string
+			recordTyped   bool
+			recordOptions *core.CompilerOptions
+		)
 		if slot.reused != nil {
 			record = slot.reused
+			recordedFiles = record.files
+			recordCwd = record.cwd
+			recordTyped = record.typed
+			recordOptions = record.options
 		} else {
 			if !slot.materialized {
 				continue
 			}
-			record = &autofixProgramRecord{
-				cwd:                        slot.cwd,
-				typed:                      slot.typed,
-				wholeProgramSourcesChecked: slot.wholeProgramSourcesChecked,
-				hasResolutionSnapshot:      slot.hasResolutionSnapshot,
-				anyProgramASTReadObserved:  slot.anyProgramASTReadObserved,
-				anyExternalFSReadObserved:  slot.anyExternalFSReadObserved,
-				metadataGeneration:         slot.metadataGeneration,
-				options:                    slot.options,
-				resolution:                 slot.resolution,
-				rootFileNames:              slot.rootFileNames,
-				sourceFiles:                slot.sourceFiles,
-				zeroTargetAnchor:           slot.zeroTargetAnchor,
-				files:                      slot.recordedFiles,
-				executedRules:              slot.executedRules,
-				typeDiagnostics:            slot.typeDiags,
+			recordedFiles = slot.recordedFiles
+			recordCwd = slot.cwd
+			recordTyped = slot.typed
+			recordOptions = slot.options
+			if !slot.skipWholeProgramRecord {
+				record = &autofixProgramRecord{
+					cwd:                        slot.cwd,
+					typed:                      slot.typed,
+					wholeProgramSourcesChecked: slot.wholeProgramSourcesChecked,
+					hasRootFileNames:           slot.hasRootFileNames,
+					hasResolutionSnapshot:      slot.hasResolutionSnapshot,
+					anyProgramASTReadObserved:  slot.anyProgramASTReadObserved,
+					anyExternalFSReadObserved:  slot.anyExternalFSReadObserved,
+					metadataGeneration:         slot.metadataGeneration,
+					options:                    slot.options,
+					resolution:                 slot.resolution,
+					rootFileNames:              slot.rootFileNames,
+					sourceFiles:                slot.sourceFiles,
+					zeroTargetAnchor:           slot.zeroTargetAnchor,
+					files:                      slot.recordedFiles,
+					executedRules:              slot.executedRules,
+					typeDiagnostics:            slot.typeDiags,
+				}
 			}
 		}
-		var anchor weak.Pointer[ast.SourceFile]
-		if len(record.files) > 0 {
-			anchor = record.files[0].file
-		} else {
-			anchor = record.zeroTargetAnchor
+		if record != nil {
+			var anchor weak.Pointer[ast.SourceFile]
+			if len(record.files) > 0 {
+				anchor = record.files[0].file
+			} else {
+				anchor = record.zeroTargetAnchor
+			}
+			bKey := autofixProgramBucketKey{
+				cwd:         record.cwd,
+				typed:       record.typed,
+				targetCount: len(record.files),
+				anchor:      anchor,
+			}
+			if snapshot.programs == nil {
+				snapshot.programs = make(map[autofixProgramBucketKey][]*autofixProgramRecord, len(r.programs))
+			}
+			snapshot.programs[bKey] = append(snapshot.programs[bKey], record)
 		}
-		bKey := autofixProgramBucketKey{
-			cwd:         record.cwd,
-			typed:       record.typed,
-			targetCount: len(record.files),
-			anchor:      anchor,
-		}
-		snapshot.programs[bKey] = append(snapshot.programs[bKey], record)
 
-		if !record.typed {
-			for fileIdx := range record.files {
-				fRec := &record.files[fileIdx]
+		if !recordTyped {
+			for fileIdx := range recordedFiles {
+				fRec := &recordedFiles[fileIdx]
 				if fRec.externalFSReadObserved || fRec.programASTReadObserved {
 					continue
 				}
@@ -715,7 +747,7 @@ func (c *autofixNativeCache) commitPending() {
 						pKey := autofixPureFileKey{
 							file:       fRec.file,
 							rulesKey:   fRec.rulesKey,
-							programCwd: record.cwd,
+							programCwd: recordCwd,
 						}
 						if existing, ok := prev.pureFiles[pKey]; ok {
 							if snapshot.pureFiles == nil {
@@ -735,11 +767,11 @@ func (c *autofixNativeCache) commitPending() {
 				pKey := autofixPureFileKey{
 					file:       fRec.file,
 					rulesKey:   fRec.rulesKey,
-					programCwd: record.cwd,
+					programCwd: recordCwd,
 				}
 				snapshot.pureFiles[pKey] = &autofixPureFileRecord{
 					targetPath:  fRec.targetPath,
-					options:     record.options,
+					options:     recordOptions,
 					metadata:    fRec.metadata,
 					bomObserved: fRec.bomObserved,
 					hadBOM:      fRec.hadBOM,

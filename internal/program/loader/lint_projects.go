@@ -21,6 +21,8 @@ func (s *Session) discoverServiceProjects(
 	}
 	var discovery *utils.TypeScriptProjectDiscovery
 	var projects map[string][]int
+	var parsedDepsByConfig map[*tsoptions.ParsedCommandLine][]string
+	var discoveryDeps []string
 	for _, file := range targets.Files {
 		root := policies[file].ServiceRootDirectory
 		if root == "" {
@@ -28,7 +30,17 @@ func (s *Session) discoverServiceProjects(
 		}
 		if discovery == nil {
 			discovery = utils.NewTypeScriptProjectDiscovery(s.FS(), func(path string) (*tsoptions.ParsedCommandLine, error) {
-				return s.context.parseConfig(tspath.GetDirectoryPath(path), path)
+				parsed, deps, err := s.context.parseConfigWithDeps(tspath.GetDirectoryPath(path), path)
+				if len(deps) > 0 {
+					discoveryDeps = append(discoveryDeps, deps...)
+					if err == nil && parsed != nil {
+						if parsedDepsByConfig == nil {
+							parsedDepsByConfig = make(map[*tsoptions.ParsedCommandLine][]string)
+						}
+						parsedDepsByConfig[parsed] = deps
+					}
+				}
+				return parsed, err
 			})
 			projects = make(map[string][]int)
 		}
@@ -50,10 +62,13 @@ func (s *Session) discoverServiceProjects(
 			projects[path] = indexes
 			plan.specs = append(plan.specs, projectSpec{
 				tsconfigPath: path, programCwd: tspath.GetDirectoryPath(path),
-				parsed: parsed, sourceReferences: true,
+				parsed: parsed, configDeps: parsedDepsByConfig[parsed], sourceReferences: true,
 			})
 		}
 		plan.targetProjects[file] = indexes
+	}
+	if len(discoveryDeps) > 0 {
+		plan.discoveryDeps = append(plan.discoveryDeps, discoveryDeps...)
 	}
 	return nil
 }
