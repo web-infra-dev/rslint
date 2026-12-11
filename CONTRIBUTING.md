@@ -13,7 +13,7 @@ go run ./tools/dump_rule_schemas > packages/rslint/rule-schemas.json
 pnpm build
 ```
 
-`tools/sync-typescript-go.sh` checks out the pinned `typescript-go` submodule without `tsc/testdata` (about 64k compiler fixture files that only typescript-go's own tests use). Rerun it in new worktrees and after the pinned commit changes; it fetches only the pinned commit (`git submodule update --depth 1` also keeps the sparse checkout). Pass `--full` to restore every file.
+`tools/sync-typescript-go.sh` checks out the pinned `typescript-go` submodule without `tsc/testdata` (about 64k compiler fixture files that only typescript-go's own tests use). Rerun it in new worktrees and after the pinned commit changes. A new or shallow checkout fetches only the pinned commit, while a full-history clone fetches it with any missing history (`git submodule update --depth 1` also keeps the sparse checkout). Pass `--full` to restore every file.
 
 Install the pre-commit hook (`rs staged`) with `pnpm run prepare` (`git config --get core.hooksPath` should point to `.rstack/hooks/_`; if migrating an old Husky checkout, inspect first then run `pnpm exec rs hooks --force` once).
 
