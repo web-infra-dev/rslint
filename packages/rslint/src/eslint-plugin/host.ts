@@ -25,6 +25,7 @@ import type { ByteInput, RpcHostChannel } from '../native/types.js';
 import { PluginTypeServices } from './type-service-host.js';
 import type { TypeServiceHostTransport } from './plugin/type-service-protocol.js';
 import { resolvePluginAttachments } from './plugin/attachments.js';
+import { tagIpcOwnedBatchTasks } from './worker-context.js';
 
 export interface PluginLintHost {
   /**
@@ -44,11 +45,24 @@ export interface PluginLintHost {
 }
 
 /**
- * Internal CLI host extension owning prewarm hints for `dist/eslint-plugin/host.js`.
+ * Internal CLI / native-API host extension owning Go↔Node IPC batch rule
+ * interning (`lintIpc`) and prewarm hints for `dist/eslint-plugin/host.js`.
  * Intentionally not re-exported from `@rslint/core/eslint-plugin` so the
  * editor-facing `PluginLintHost` contract remains unchanged.
  */
 export interface CliPluginLintHost extends PluginLintHost {
+  /**
+   * Execute a `pluginLint` batch whose `req` was freshly decoded from Go↔Node
+   * IPC and is owned exclusively by the adapter (no external JS caller shares
+   * or mutates its rule/settings objects). Interns the batch's shared `rules`
+   * once per batch across worker slots.
+   */
+  lintIpc(
+    req: EslintPluginLintRequest,
+    signal?: AbortSignal,
+    attachments?: readonly ByteInput[],
+    typeServices?: TypeServiceHostTransport,
+  ): Promise<EslintPluginLintResult>;
   prewarm(expectedFiles: number): void;
 }
 
@@ -65,7 +79,17 @@ export async function createPluginLintHost(
   onLog?: WorkerPoolOptions['onLog'],
   singleThreaded?: boolean,
 ): Promise<PluginLintHost> {
-  return createPluginLintHostWithRpc(configs, onLog, singleThreaded, undefined);
+  const host = await createPluginLintHostWithRpc(
+    configs,
+    onLog,
+    singleThreaded,
+    undefined,
+  );
+  return {
+    lint: async (req, signal, attachments, typeServices) =>
+      host.lint(req, signal, attachments, typeServices),
+    shutdown: async () => host.shutdown(),
+  };
 }
 
 export type RpcChannelProvider =
@@ -117,53 +141,68 @@ export async function createPluginLintHostWithRpc(
   };
   const types = new PluginTypeServices();
   await pool.init();
+  const executeLint = async (
+    req: EslintPluginLintRequest,
+    signal: AbortSignal | undefined,
+    attachments: readonly ByteInput[] | undefined,
+    transport: TypeServiceHostTransport | undefined,
+    ipcOwned: boolean,
+  ): Promise<EslintPluginLintResult> => {
+    if (req.retiredTypeServices?.length) {
+      // Cancel workers before retiring host sessions so in-flight reads
+      // observe cancellation rather than a closed-session error.
+      pool.retireTypeServices(req.retiredTypeServices);
+      types.retire(req.retiredTypeServices);
+    }
+    if (req.files.length === 0) return { results: [] };
+    const resolved = resolvePluginAttachments(req, attachments);
+    const tasks = buildPluginLintTasks(resolved);
+    if (!transport) {
+      // Backwards compatibility: older callers (e.g. an editor host before
+      // wiring rslint/typeService) omit transport; strip typeServices so
+      // untyped rules and scope analysis stay purely local instead of failing.
+      for (const task of tasks) task.typeServices = undefined;
+    } else if (
+      !rpcReady &&
+      !signal?.aborted &&
+      tasks.some((task) => task.typeServices && !task.typeServices.syntaxOnly)
+    ) {
+      await ensureRpc();
+    }
+    if (ipcOwned && !signal?.aborted && tasks.length > 0) {
+      tagIpcOwnedBatchTasks(tasks, true);
+    }
+    // Cancel the dispatched worker tasks if the caller aborts (a superseding
+    // keystroke / document close). cancelTask works whether the task is still
+    // queued or already running (cooperative SAB cancel-flag).
+    const dispatchedTaskIds: number[] = [];
+    const onAbort = () => {
+      for (const id of dispatchedTaskIds) pool.cancelTask(id);
+    };
+    signal?.addEventListener('abort', onAbort);
+    try {
+      const results = await pool.lintBatch(
+        tasks,
+        (taskId) => {
+          dispatchedTaskIds.push(taskId);
+          if (signal?.aborted) pool.cancelTask(taskId);
+        },
+        transport
+          ? async (request, taskSignal) =>
+              types.query(request, taskSignal, transport)
+          : undefined,
+      );
+      return buildPluginLintResult(results);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+  };
   return {
     async lint(req, signal, attachments, transport) {
-      if (req.retiredTypeServices?.length) {
-        // Cancel workers before retiring host sessions so in-flight reads
-        // observe cancellation rather than a closed-session error.
-        pool.retireTypeServices(req.retiredTypeServices);
-        types.retire(req.retiredTypeServices);
-      }
-      if (req.files.length === 0) return { results: [] };
-      const resolved = resolvePluginAttachments(req, attachments);
-      const tasks = buildPluginLintTasks(resolved);
-      if (!transport) {
-        // Backwards compatibility: older callers (e.g. an editor host before
-        // wiring rslint/typeService) omit transport; strip typeServices so
-        // untyped rules and scope analysis stay purely local instead of failing.
-        for (const task of tasks) task.typeServices = undefined;
-      } else if (
-        !rpcReady &&
-        !signal?.aborted &&
-        tasks.some((task) => task.typeServices && !task.typeServices.syntaxOnly)
-      ) {
-        await ensureRpc();
-      }
-      // Cancel the dispatched worker tasks if the caller aborts (a superseding
-      // keystroke / document close). cancelTask works whether the task is still
-      // queued or already running (cooperative SAB cancel-flag).
-      const dispatchedTaskIds: number[] = [];
-      const onAbort = () => {
-        for (const id of dispatchedTaskIds) pool.cancelTask(id);
-      };
-      signal?.addEventListener('abort', onAbort);
-      try {
-        const results = await pool.lintBatch(
-          tasks,
-          (taskId) => {
-            dispatchedTaskIds.push(taskId);
-            if (signal?.aborted) pool.cancelTask(taskId);
-          },
-          transport
-            ? async (request, taskSignal) =>
-                types.query(request, taskSignal, transport)
-            : undefined,
-        );
-        return buildPluginLintResult(results);
-      } finally {
-        signal?.removeEventListener('abort', onAbort);
-      }
+      return executeLint(req, signal, attachments, transport, false);
+    },
+    async lintIpc(req, signal, attachments, transport) {
+      return executeLint(req, signal, attachments, transport, true);
     },
     prewarm(expectedFiles) {
       if (closed) return;

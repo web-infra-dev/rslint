@@ -27,14 +27,24 @@ import { parentPort, workerData } from 'node:worker_threads';
 
 import {
   lintFile,
+  lintFileWithContext,
+  prepareLintContext,
+  type CompactFileLintInput,
   type LintFileRequest,
   type LintFileResult,
+  type PreparedLintContext,
 } from './linter/ecma-language-plugin.js';
 import {
   loadPluginsFromConfigs,
   type LoadedPlugins,
 } from './plugin/plugin-loader.js';
 import { viewForSlot } from './cancel-flag.js';
+import {
+  WORKER_MAX_CONTEXTS,
+  lruGet,
+  lruSet,
+  type WireTaskContext,
+} from './worker-context.js';
 import type { ConfigDescriptor } from './types.js';
 import type { WorkerTypeServices } from './type-service-worker.js';
 import type { WorkerRpcDescriptor } from '../native/types.js';
@@ -61,13 +71,26 @@ interface WorkerInitData {
 
 // ─── Messages ──────────────────────────────────────────────────────────
 
-interface TaskMessage {
+interface LegacyTaskMessage {
   kind: 'task';
   taskId: number;
   /** Cancel-pool slot index for this task; -1 if no cancel support. */
   cancelSlot: number;
+  contextId?: undefined;
   request: Omit<LintFileRequest, 'cancelFlag'>;
 }
+
+interface InternedTaskMessage {
+  kind: 'task';
+  taskId: number;
+  /** Cancel-pool slot index for this task; -1 if no cancel support. */
+  cancelSlot: number;
+  contextId: number;
+  registerContext?: WireTaskContext;
+  request: CompactFileLintInput;
+}
+
+type TaskMessage = LegacyTaskMessage | InternedTaskMessage;
 
 interface ShutdownMessage {
   kind: 'shutdown';
@@ -156,6 +179,47 @@ let workerRpc: WorkerRpcDescriptor | undefined = (workerData as WorkerInitData)
   .rpc;
 let closing = false;
 
+type WorkerContextRecord =
+  | {
+      readonly kind: 'ready';
+      readonly selected: LoadedPlugins;
+      readonly prepared: PreparedLintContext;
+    }
+  | {
+      readonly kind: 'missing-config';
+      readonly configKey: string;
+    }
+  | {
+      readonly kind: 'registration-error';
+      readonly message: string;
+    };
+
+const workerContexts = new Map<number, WorkerContextRecord>();
+
+function registerWorkerContext(wire: WireTaskContext): WorkerContextRecord {
+  const key = wire.configKey ?? '';
+  const selected = loadedPluginsByDir.get(key);
+  let record: WorkerContextRecord;
+  if (selected == null) {
+    record = { kind: 'missing-config', configKey: key };
+  } else {
+    try {
+      record = {
+        kind: 'ready',
+        selected,
+        prepared: prepareLintContext(wire, selected),
+      };
+    } catch (err) {
+      record = {
+        kind: 'registration-error',
+        message: `${(err as Error)?.message ?? err}`,
+      };
+    }
+  }
+  lruSet(workerContexts, wire.contextId, record, WORKER_MAX_CONTEXTS);
+  return record;
+}
+
 // ── 2. Task dispatch ──
 parentPort.on('message', (msg: InboundMessage) => {
   void handleInboundMessage(msg).catch((err: unknown) => {
@@ -177,6 +241,7 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
   }
   if (msg.kind === 'shutdown') {
     closing = true;
+    workerContexts.clear();
     typeServices?.close();
     // Use `parentPort.close()` instead of `process.exit(0)`. Per Node
     // docs, `MessagePort.close()` delivers any already-queued
@@ -202,43 +267,110 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
     if (data.cancelSab && msg.cancelSlot >= 0) {
       cancelFlag = viewForSlot(data.cancelSab, msg.cancelSlot);
     }
-    const request: LintFileRequest = { ...msg.request, cancelFlag };
-
-    // Pick the right `LoadedPlugins` from the per-config map via
-    // `request.configKey`. The CLI host / LSP host produce tasks
-    // with `configKey` set to the file's owning configDirectory — the
-    // same string Go writes into `EslintPluginLintFile.ConfigKey`. A miss
-    // is an internal-invariant violation (the host contract guarantees
-    // every configKey on the wire was declared in this worker's
-    // `data.configs[]`); silently lint-ing the file with empty rules
-    // would mask it.
-    const key = request.configKey ?? '';
-    const selected = loadedPluginsByDir.get(key);
-    if (selected == null) {
-      const knownKeys = Array.from(loadedPluginsByDir.keys()).join(', ');
-      const result: LintFileResult = {
-        filePath: msg.request.filePath,
-        diagnostics: [],
-        fixes: [],
-        suggestionsCount: 0,
-        cancelled: false,
-        parseError:
-          `worker: configKey ${JSON.stringify(key)} not declared in workerData.configs[]; ` +
-          `known: [${knownKeys}]`,
-      };
-      const out: ResultMessage = {
-        kind: 'result',
-        taskId: msg.taskId,
-        result,
-      };
-      if (!closing) parentPort!.postMessage(out);
-      return;
-    }
 
     let result: LintFileResult;
     let fileTypes: ReturnType<WorkerTypeServices['file']> | undefined;
     try {
-      if (request.typeServices) {
+      let selected: LoadedPlugins | undefined;
+      let preparedCtx: PreparedLintContext | undefined;
+      let legacyRequest: LintFileRequest | undefined;
+
+      if (msg.contextId !== undefined) {
+        const record =
+          msg.registerContext !== undefined
+            ? registerWorkerContext(msg.registerContext)
+            : lruGet(workerContexts, msg.contextId);
+        if (record === undefined) {
+          result = {
+            filePath: msg.request.filePath,
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: false,
+            parseError: `worker: interned contextId ${msg.contextId} not registered`,
+          };
+          const out: ResultMessage = {
+            kind: 'result',
+            taskId: msg.taskId,
+            result,
+          };
+          if (!closing) parentPort!.postMessage(out);
+          return;
+        }
+        if (record.kind === 'missing-config') {
+          const knownKeys = Array.from(loadedPluginsByDir.keys()).join(', ');
+          result = {
+            filePath: msg.request.filePath,
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: false,
+            parseError:
+              `worker: configKey ${JSON.stringify(record.configKey)} not declared in workerData.configs[]; ` +
+              `known: [${knownKeys}]`,
+          };
+          const out: ResultMessage = {
+            kind: 'result',
+            taskId: msg.taskId,
+            result,
+          };
+          if (!closing) parentPort!.postMessage(out);
+          return;
+        }
+        if (record.kind === 'registration-error') {
+          result = {
+            filePath: msg.request.filePath,
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: false,
+            parseError: `worker exception: ${record.message}`,
+          };
+          const out: ResultMessage = {
+            kind: 'result',
+            taskId: msg.taskId,
+            result,
+          };
+          if (!closing) parentPort!.postMessage(out);
+          return;
+        }
+        selected = record.selected;
+        preparedCtx = record.prepared;
+      } else {
+        legacyRequest = { ...msg.request, cancelFlag };
+        // Pick the right `LoadedPlugins` from the per-config map via
+        // `request.configKey`. The CLI host / LSP host produce tasks
+        // with `configKey` set to the file's owning configDirectory — the
+        // same string Go writes into `EslintPluginLintFile.ConfigKey`. A miss
+        // is an internal-invariant violation (the host contract guarantees
+        // every configKey on the wire was declared in this worker's
+        // `data.configs[]`); silently lint-ing the file with empty rules
+        // would mask it.
+        const key = legacyRequest.configKey ?? '';
+        selected = loadedPluginsByDir.get(key);
+        if (selected == null) {
+          const knownKeys = Array.from(loadedPluginsByDir.keys()).join(', ');
+          result = {
+            filePath: msg.request.filePath,
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: false,
+            parseError:
+              `worker: configKey ${JSON.stringify(key)} not declared in workerData.configs[]; ` +
+              `known: [${knownKeys}]`,
+          };
+          const out: ResultMessage = {
+            kind: 'result',
+            taskId: msg.taskId,
+            result,
+          };
+          if (!closing) parentPort!.postMessage(out);
+          return;
+        }
+      }
+
+      if (msg.request.typeServices) {
         checkFrameCancellation(cancelFlag);
         if (!typeServices) {
           const { WorkerTypeServices } =
@@ -250,16 +382,25 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
         checkFrameCancellation(cancelFlag);
         if (closing) throw new FrameCancelled();
         fileTypes = typeServices.file(
-          request.typeServices,
+          msg.request.typeServices,
           msg.taskId,
           cancelFlag,
         );
       }
-      result = lintFile(request, selected, fileTypes?.services);
+      result =
+        preparedCtx !== undefined
+          ? lintFileWithContext(
+              msg.request,
+              cancelFlag,
+              selected,
+              preparedCtx,
+              fileTypes?.services,
+            )
+          : lintFile(legacyRequest!, selected, fileTypes?.services);
     } catch (err) {
       // lintFile is expected to capture errors internally; this catch
-      // is purely belt-and-suspenders so a programming bug in the
-      // pipeline doesn't kill the worker.
+      // is purely belt-and-suspenders so a programming bug or broken
+      // plugin metadata getter doesn't kill the worker.
       result = {
         filePath: msg.request.filePath,
         diagnostics: [],

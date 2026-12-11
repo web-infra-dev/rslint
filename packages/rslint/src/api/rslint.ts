@@ -403,12 +403,20 @@ export class Rslint {
               'rslint API: pluginLint requested without an activated plugin host',
             );
           }
-          return pluginSession.host.lint(
-            request,
-            undefined,
-            attachments,
-            this.#queryPluginTypes,
-          );
+          const host = pluginSession.host;
+          return host.lintIpc
+            ? host.lintIpc(
+                request,
+                undefined,
+                attachments,
+                this.#queryPluginTypes,
+              )
+            : host.lint(
+                request,
+                undefined,
+                attachments,
+                this.#queryPluginTypes,
+              );
         },
       },
       shutdown,

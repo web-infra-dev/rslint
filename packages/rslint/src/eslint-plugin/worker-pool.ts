@@ -40,9 +40,22 @@ import os from 'node:os';
 
 import { CancelFlagPool } from './cancel-flag.js';
 import type {
+  CompactFileLintInput,
   LintFileRequest,
   LintFileResult,
 } from './linter/ecma-language-plugin.js';
+import {
+  HOST_MAX_CONTEXTS,
+  SLOT_MAX_CONTEXTS,
+  cloneValidatedRules,
+  encodeInternedContextKey,
+  getIpcBatchRulesHandle,
+  isStandardLintTask,
+  lruGet,
+  lruSet,
+  tryCanonicalizeRules,
+  type HostContextEntry,
+} from './worker-context.js';
 import type { ConfigDescriptor } from './types.js';
 import type { OpenTypeServiceBridge } from './plugin/type-service-protocol.js';
 import type { RpcHostChannel, WorkerRpcDescriptor } from '../native/types.js';
@@ -125,6 +138,8 @@ interface WorkerSlot {
    *  postMessage), before its async 'exit' event fires. */
   condemnedAtWave?: number;
   typeSessions: Set<string>;
+  /** Bounded LRU of interned `contextId`s already registered on this live worker. */
+  knownContexts?: Map<number, true>;
   /** Persistent synchronous type-service channel owned by this worker. */
   typeBridge?: HostTypeBridge;
   /** Optional leased shared-memory RPC slot for direct Worker↔Go queries. */
@@ -882,6 +897,8 @@ export class WorkerPool {
   private readonly cancelPool: CancelFlagPool;
   private workers: WorkerSlot[] = [];
   private nextTaskId = 1;
+  private nextContextId = 1;
+  private readonly hostContexts = new Map<string, HostContextEntry>();
   private nextWorkerId = 0;
   private closed = false;
   private initStarted = false;
@@ -1019,6 +1036,77 @@ export class WorkerPool {
     // never suffer signed truncation or collide with initial zero.
     this.nextTaskId = id >= 0x7fff_ffff ? 1 : id + 1;
     return id;
+  }
+
+  private resolveTaskContextAtDispatch(
+    task: LintTask,
+  ): HostContextEntry | undefined {
+    const handle = getIpcBatchRulesHandle(task);
+    if (handle === undefined) {
+      // Caller-supplied JS objects preserve whole-task native structured cloning.
+      return undefined;
+    }
+    if (!handle.trustedTaskShape && !isStandardLintTask(task)) {
+      return undefined;
+    }
+    const ck = task.configKey ?? '';
+    const cwd = task.cwd;
+    if (
+      typeof ck !== 'string' ||
+      (cwd !== undefined && typeof cwd !== 'string')
+    ) {
+      return undefined;
+    }
+    const rules = task.rules;
+    if (
+      handle.hasLast &&
+      ck === handle.lastConfigKey &&
+      cwd === handle.lastCwd &&
+      rules === handle.lastRulesRef
+    ) {
+      const cached = handle.lastEntry;
+      if (cached !== undefined) {
+        lruSet(
+          this.hostContexts,
+          cached.canonicalKey,
+          cached,
+          HOST_MAX_CONTEXTS,
+        );
+      }
+      return cached;
+    }
+    if (!handle.hasRulesKey || rules !== handle.rulesRef) {
+      handle.rulesPart = tryCanonicalizeRules(rules);
+      handle.rulesRef = rules;
+      handle.hasRulesKey = true;
+    }
+    const rulesPart = handle.rulesPart;
+    let entry: HostContextEntry | undefined;
+    if (rulesPart !== null) {
+      const canonicalKey = encodeInternedContextKey(ck, cwd, rulesPart);
+      const existing = lruGet(this.hostContexts, canonicalKey);
+      if (existing !== undefined) {
+        entry = existing;
+      } else {
+        const contextId = this.nextContextId++;
+        entry = {
+          canonicalKey,
+          wire: {
+            contextId,
+            configKey: ck,
+            cwd,
+            rules: cloneValidatedRules(rules),
+          },
+        };
+        lruSet(this.hostContexts, canonicalKey, entry, HOST_MAX_CONTEXTS);
+      }
+    }
+    handle.hasLast = true;
+    handle.lastConfigKey = ck;
+    handle.lastCwd = cwd;
+    handle.lastRulesRef = rules;
+    handle.lastEntry = entry;
+    return entry;
   }
 
   private closeSlotTypeBridge(slot: WorkerSlot): void {
@@ -2021,6 +2109,7 @@ export class WorkerPool {
       }
     }
     this.pendingQueue = [];
+    this.hostContexts.clear();
     this.activeWaveCounts.clear();
     this.resetCongestionEpoch();
     // No task can use a worker that is still initializing. Do not make a short
@@ -2122,6 +2211,7 @@ export class WorkerPool {
         inflight: new Map(),
         crashCount: 0,
         typeSessions: new Set(),
+        knownContexts: new Map(),
         rpc,
       };
       const exited = new Promise<void>((resolve) => {
@@ -2683,16 +2773,74 @@ export class WorkerPool {
     // `slot.worker.terminate()` on a possibly-already-replaced slot —
     // at best wasted work, at worst spurious termination of an
     // innocent successor.
+    const interned = this.resolveTaskContextAtDispatch(task);
+    let knownContexts = slot.knownContexts;
+    if (!knownContexts && interned !== undefined) {
+      knownContexts = new Map();
+      slot.knownContexts = knownContexts;
+    }
+    const contextId = interned?.wire.contextId;
+    const alreadyKnown =
+      contextId !== undefined &&
+      knownContexts !== undefined &&
+      knownContexts.has(contextId);
+
     try {
-      slot.worker.postMessage({
-        kind: 'task',
-        taskId,
-        cancelSlot,
-        request: task,
-      });
+      if (
+        interned !== undefined &&
+        contextId !== undefined &&
+        knownContexts !== undefined
+      ) {
+        const compactRequest: CompactFileLintInput = {
+          filePath: task.filePath,
+          frame: task.frame,
+          languageOptions: task.languageOptions,
+          settings: task.settings,
+          typeServices: task.typeServices,
+          scope: task.scope,
+          collectFixes: task.collectFixes,
+          suggestionsMode: task.suggestionsMode,
+          collectTiming: task.collectTiming,
+        };
+        slot.worker.postMessage(
+          alreadyKnown
+            ? {
+                kind: 'task',
+                taskId,
+                cancelSlot,
+                contextId,
+                request: compactRequest,
+              }
+            : {
+                kind: 'task',
+                taskId,
+                cancelSlot,
+                contextId,
+                registerContext: interned.wire,
+                request: compactRequest,
+              },
+        );
+        // Mark known on this slot ONLY after postMessage succeeds so a
+        // DataCloneError never leaves a dangling contextId on the worker.
+        lruSet(knownContexts, contextId, true, SLOT_MAX_CONTEXTS);
+      } else {
+        slot.worker.postMessage({
+          kind: 'task',
+          taskId,
+          cancelSlot,
+          request: task,
+        });
+      }
       if (pending.typeSession && !task.typeServices?.syntaxOnly)
         slot.typeSessions.add(pending.typeSession);
     } catch (err) {
+      if (
+        interned !== undefined &&
+        !alreadyKnown &&
+        (err as Error).name === 'DataCloneError'
+      ) {
+        this.hostContexts.delete(interned.canonicalKey);
+      }
       clearTimeout(timer);
       slot.inflight.delete(taskId);
       this.releaseWave(pending, !pending.cancelled);
