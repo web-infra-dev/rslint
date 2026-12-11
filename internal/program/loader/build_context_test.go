@@ -1,10 +1,15 @@
 package loader
 
+// cspell:ignore synctest
+
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
@@ -15,7 +20,9 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -301,7 +308,7 @@ func (f *programReadCountingFS) readCount(path string) int {
 	return f.reads[path]
 }
 
-func writeProgramBuildFixture(t *testing.T, root string, files map[string]string) {
+func writeProgramBuildFixture(t testing.TB, root string, files map[string]string) {
 	t.Helper()
 	for name, content := range files {
 		path := filepath.Join(root, name)
@@ -606,6 +613,619 @@ func TestBuildContextPreservesBOMSourceThroughVFSWrappers(t *testing.T) {
 			t.Errorf("%s returned (%t, %v) for unmarked overlay content", name, has, err)
 		}
 	}
+	if parallel.SourceSnapshotFS() != metadata {
+		t.Fatal("parallelProgramFS.SourceSnapshotFS did not unwrap to the metadata VFS")
+	}
+	cache := utils.NewParseCache()
+	hostA := utils.WithParseCache(compiler.NewCompilerHost(metadata, bundled.LibPath(), nil, nil, nil), cache)
+	hostB := utils.WithParseCache(compiler.NewCompilerHost(parallel, bundled.LibPath(), nil, nil, nil), cache)
+	if hostA == nil || hostB == nil {
+		t.Fatal("expected caching compiler hosts")
+	}
+	text, ok := cache.ReadSourceText(parallel, fileName)
+	if !ok || text != "let a = 1;\n" {
+		t.Fatalf("ParseCache.ReadSourceText through parallelProgramFS = (%q, %v)", text, ok)
+	}
+}
+
+func TestProgramMetadataFSWarmHitZeroAllocsAndPanicRetry(t *testing.T) {
+	const (
+		pkgPath      = tspath.RootedFilePath("/repo/package.json")
+		emptyPkgPath = tspath.RootedFilePath("/repo/empty/package.json")
+		configPath   = tspath.RootedFilePath("/repo/tsconfig.base.json")
+	)
+	base := newProgramMetadataTestFS(map[string]string{
+		pkgPath.AsString():      `{"name":"pkg"}`,
+		emptyPkgPath.AsString(): "",
+		configPath.AsString():   `{"compilerOptions":{"strict":true}}`,
+	})
+	fsys := newProgramMetadataFS(base)
+	fsys.registerTSConfig(configPath.AsString())
+
+	for _, p := range []tspath.RootedFilePath{pkgPath, emptyPkgPath, configPath} {
+		if _, ok := fsys.ReadFile(p); !ok {
+			t.Fatalf("cold ReadFile(%q) failed", p)
+		}
+	}
+	generation := fsys.currentGeneration()
+	for _, p := range []tspath.RootedFilePath{pkgPath, emptyPkgPath, configPath} {
+		entry, ok := generation.entries.Load(p.AsString())
+		if !ok {
+			t.Fatalf("missing cached entry for %q", p)
+		}
+		if _, isString := entry.(string); !isString {
+			t.Fatalf("completed metadata entry for %q has type %T, want string", p, entry)
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if content, ok := fsys.ReadFile(pkgPath); !ok || content != `{"name":"pkg"}` {
+			t.Fatalf("warm ReadFile(%q) = (%q, %v)", pkgPath, content, ok)
+		}
+		if content, ok := fsys.ReadFile(emptyPkgPath); !ok || content != "" {
+			t.Fatalf("warm ReadFile(%q) = (%q, %v)", emptyPkgPath, content, ok)
+		}
+		if content, ok := fsys.ReadFile(configPath); !ok || content == "" {
+			t.Fatalf("warm ReadFile(%q) = (%q, %v)", configPath, content, ok)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm programMetadataFS.ReadFile allocated %.0f times, want 0", allocs)
+	}
+
+	// Verify a concurrent waiter retries cleanly when an in-flight owner panics.
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			mu       sync.Mutex
+			attempts int
+			entered  = make(chan struct{})
+			panicNow = make(chan struct{})
+		)
+		flaky := &parallelProgramTestFS{
+			FS: bundled.WrapFS(osvfs.FS()),
+			readFile: func(tspath.RootedFilePath) (string, bool) {
+				mu.Lock()
+				attempts++
+				n := attempts
+				mu.Unlock()
+				if n == 1 {
+					close(entered)
+					<-panicNow
+					panic("injected read panic")
+				}
+				return `{"recovered":true}`, true
+			},
+		}
+		retryFS := newProgramMetadataFS(flaky)
+		ownerDone := make(chan any, 1)
+		go func() {
+			defer func() { ownerDone <- recover() }()
+			_, _ = retryFS.ReadFile(pkgPath)
+		}()
+		<-entered
+
+		waiterRes := make(chan string, 1)
+		go func() {
+			content, ok := retryFS.ReadFile(pkgPath)
+			if ok {
+				waiterRes <- content
+			} else {
+				waiterRes <- ""
+			}
+		}()
+		synctest.Wait()
+		close(panicNow)
+		if got := <-ownerDone; got != "injected read panic" {
+			t.Fatalf("owner panic = %v", got)
+		}
+		if got := <-waiterRes; got != `{"recovered":true}` {
+			t.Fatalf("waiter retry result = %q, want recovered JSON", got)
+		}
+	})
+}
+
+func TestSessionPreservesParallelFSCacheOnReleaseAndRotatesOnInvalidate(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	fileA := tspath.ResolvePath(dir, "a.ts")
+	probe := tspath.ResolvePath(dir, "probe.ts")
+	writeProgramBuildFixture(t, dir, map[string]string{
+		"a.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"b.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+		"a.ts":   "export const a = 1;\n",
+		"b.ts":   "export const b = 2;\n",
+	})
+
+	var (
+		fileExistsCalls int
+		realpathCalls   int
+		mu              sync.Mutex
+	)
+	counting := &parallelProgramTestFS{
+		FS: bundled.WrapFS(osvfs.FS()),
+		fileExists: func(p tspath.RootedFilePath) bool {
+			if p.AsString() == probe {
+				mu.Lock()
+				fileExistsCalls++
+				mu.Unlock()
+			}
+			return osvfs.FS().FileExists(p)
+		},
+		realpath: func(p tspath.RootedPath) tspath.RootedPath {
+			if p.AsString() == probe {
+				mu.Lock()
+				realpathCalls++
+				mu.Unlock()
+			}
+			return osvfs.FS().Realpath(p)
+		},
+	}
+
+	session := NewSession(counting)
+	session.context.enableConcurrentProgramQueries()
+	hostFSBefore := session.context.compilerFS()
+	rootedProbeFile := tspath.RootedFilePathFromAbsolute(probe)
+	rootedProbePath := tspath.RootedPathFromAbsolute(probe)
+
+	if hostFSBefore.FileExists(rootedProbeFile) {
+		t.Fatal("probe unexpectedly existed before creation")
+	}
+	if hostFSBefore.FileExists(rootedProbeFile) {
+		t.Fatal("cached probe unexpectedly existed")
+	}
+	initialProbeRealpath := hostFSBefore.Realpath(rootedProbePath)
+	if got := hostFSBefore.Realpath(rootedProbePath); got != initialProbeRealpath {
+		t.Fatalf("warm Realpath = %q, want %q", got, initialProbeRealpath)
+	}
+
+	mu.Lock()
+	if fileExistsCalls != 1 || realpathCalls != 1 {
+		mu.Unlock()
+		t.Fatalf("warm parallelFS did not coalesce/cache probe: fileExists=%d realpath=%d", fileExistsCalls, realpathCalls)
+	}
+	mu.Unlock()
+
+	if err := os.WriteFile(probe, []byte("export const probe = 1;\n"), 0o644); err != nil {
+		t.Fatalf("create probe: %v", err)
+	}
+	if text, ok := session.ReadSnapshotFile(fileA); !ok || text != "export const a = 1;\n" {
+		t.Fatalf("ReadSnapshotFile(a.ts) = (%q, %v)", text, ok)
+	}
+	if err := os.WriteFile(fileA, []byte("export const a = 99;\n"), 0o644); err != nil {
+		t.Fatalf("update a.ts: %v", err)
+	}
+
+	// ReleaseBuildCache drops only AST construction references; published
+	// Programs and rules continue observing the active source generation's
+	// frozen source text, existence, and Realpath snapshots.
+	session.ReleaseBuildCache()
+	hostFSAfterRelease := session.context.compilerFS()
+	if hostFSAfterRelease != hostFSBefore {
+		t.Fatal("ReleaseBuildCache changed compilerFS pointer identity")
+	}
+	if hostFSAfterRelease.FileExists(rootedProbeFile) {
+		t.Fatal("ReleaseBuildCache rotated parallelFS existence cache within the same source generation")
+	}
+	if got := hostFSAfterRelease.Realpath(rootedProbePath); got != initialProbeRealpath {
+		t.Fatalf("ReleaseBuildCache rotated parallelFS realpathCache within the same source generation: got %q, want %q", got, initialProbeRealpath)
+	}
+	mu.Lock()
+	if fileExistsCalls != 1 || realpathCalls != 1 {
+		mu.Unlock()
+		t.Fatalf("ReleaseBuildCache triggered fresh underlying queries: fileExists=%d realpath=%d", fileExistsCalls, realpathCalls)
+	}
+	mu.Unlock()
+	if text, ok := session.ReadSnapshotFile(fileA); !ok || text != "export const a = 1;\n" {
+		t.Fatalf("ReleaseBuildCache invalidated frozen source snapshot: (%q, %v)", text, ok)
+	}
+
+	// InvalidateSourceSnapshots keeps the already-published parallelProgramFS
+	// snapshot immutable for existing Programs while giving future compiler
+	// hosts on the Session a fresh parallelProgramFS instance.
+	session.InvalidateSourceSnapshots()
+	if hostFSBefore.FileExists(rootedProbeFile) {
+		t.Fatal("InvalidateSourceSnapshots mutated an already-published parallelFS existence snapshot")
+	}
+	if got := hostFSBefore.Realpath(rootedProbePath); got != initialProbeRealpath {
+		t.Fatalf("InvalidateSourceSnapshots mutated an already-published parallelFS realpath snapshot: got %q, want %q", got, initialProbeRealpath)
+	}
+
+	hostFSAfterInvalidate := session.context.compilerFS()
+	if hostFSAfterInvalidate == hostFSBefore {
+		t.Fatal("InvalidateSourceSnapshots did not install a fresh parallelFS instance for future builds")
+	}
+	if !hostFSAfterInvalidate.FileExists(rootedProbeFile) {
+		t.Fatal("InvalidateSourceSnapshots did not expose disk updates on the new parallelFS instance")
+	}
+	_ = hostFSAfterInvalidate.Realpath(rootedProbePath)
+	mu.Lock()
+	if fileExistsCalls != 2 || realpathCalls != 2 {
+		mu.Unlock()
+		t.Fatalf("InvalidateSourceSnapshots did not re-query underlying FS on new parallelFS: fileExists=%d realpath=%d", fileExistsCalls, realpathCalls)
+	}
+	mu.Unlock()
+	if text, ok := session.ReadSnapshotFile(fileA); !ok || text != "export const a = 99;\n" {
+		t.Fatalf("InvalidateSourceSnapshots did not refresh source snapshot: (%q, %v)", text, ok)
+	}
+}
+
+func TestSessionMutationsInvalidateCompilerParallelFSAndRefreshExtends(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(max(2, runtime.GOMAXPROCS(0)))
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previousGOMAXPROCS)
+	})
+
+	root := tspath.NormalizePath(t.TempDir())
+	writeProgramBuildFixture(t, root, map[string]string{
+		"a.json": `{"extends":"./shared","compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"b.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+		"a.ts":   "export const a = 1;\n",
+		"b.ts":   "export const b = 1;\n",
+	})
+	session := NewSession(bundled.WrapFS(osvfs.FS()))
+	request := ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{root: projectConfig("./a.json", "./b.json")},
+		Scope:   AllDeclared,
+	}
+	initial, err := session.BuildProjects(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initial.Len() != 2 || initial.Programs()[0].Options().Strict == core.TSTrue {
+		t.Fatal("expected two projects with strict absent from the first project")
+	}
+
+	shared := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "shared.json"))
+	sharedPath := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "shared.json"))
+	if err := session.FS().WriteFile(shared, `{"compilerOptions":{"strict":true}}`); err != nil {
+		t.Fatal(err)
+	}
+	if !session.FS().FileExists(shared) {
+		t.Fatal("session write did not create shared.json")
+	}
+	rebuilt, err := session.BuildProjects(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compilerFS := rebuilt.Programs()[0].FS()
+	if rebuilt.Programs()[0].Options().Strict != core.TSTrue {
+		t.Fatalf("rebuilt a.json ignored strict=true in shared.json; compiler FileExists = %t", compilerFS.FileExists(shared))
+	}
+
+	// Verify AppendFile, Chtimes, and Remove through Session.FS() also rotate parallelFS.
+	initialStat := compilerFS.Stat(sharedPath)
+	if initialStat == nil {
+		t.Fatal("expected Stat on shared.json")
+	}
+	updatedMtime := initialStat.ModTime().Add(2 * time.Hour).Truncate(time.Second)
+	if err := session.FS().Chtimes(sharedPath, updatedMtime, updatedMtime); err != nil {
+		t.Fatalf("Session.FS().Chtimes: %v", err)
+	}
+	if got := compilerFS.Stat(sharedPath); got == nil || !got.ModTime().Equal(updatedMtime) {
+		t.Fatalf("Session.FS().Chtimes did not refresh compiler Stat ModTime: got %v, want %v", got, updatedMtime)
+	}
+
+	note := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "note.txt"))
+	if compilerFS.FileExists(note) {
+		t.Fatal("note.txt unexpectedly existed before AppendFile")
+	}
+	if err := session.FS().AppendFile(note, "hello"); err != nil {
+		t.Fatalf("Session.FS().AppendFile: %v", err)
+	}
+	if !compilerFS.FileExists(note) {
+		t.Fatal("Session.FS().AppendFile did not invalidate compiler negative FileExists cache")
+	}
+	if err := session.FS().Remove(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "note.txt"))); err != nil {
+		t.Fatalf("Session.FS().Remove: %v", err)
+	}
+	if compilerFS.FileExists(note) {
+		t.Fatal("Session.FS().Remove did not invalidate compiler positive FileExists cache")
+	}
+}
+
+func TestSessionChtimesPreservesMetadataAndExtendedConfigSnapshots(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		externalEdit bool
+	}{
+		{name: "unchanged", externalEdit: false},
+		{name: "external-edit", externalEdit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{
+				"a.json":      `{"extends":"./shared.json","compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+				"shared.json": `{"compilerOptions":{"strict":false}}`,
+				"a.ts":        "export const a = 1;\n",
+				"marker":      "",
+			})
+			sharedConfig := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "shared.json"))
+			var sharedReads atomic.Int32
+			cachedDisk := utils.NewCachedDiskFS()
+			base := &parallelProgramTestFS{
+				FS: cachedDisk,
+				readFile: func(p tspath.RootedFilePath) (string, bool) {
+					if p == sharedConfig {
+						sharedReads.Add(1)
+					}
+					return cachedDisk.ReadFile(p)
+				},
+			}
+			session := NewSession(base)
+			request := ProjectBuildRequest{
+				Configs:        map[string]rslintconfig.RslintConfig{root: projectConfig("./a.json")},
+				Scope:          AllDeclared,
+				SingleThreaded: true,
+			}
+			build := func() core.Tristate {
+				t.Helper()
+				set, err := session.BuildProjects(request)
+				if err != nil || set.Len() != 1 {
+					t.Fatalf("expected one project: got %d, err %v", set.Len(), err)
+				}
+				return set.Programs()[0].Options().Strict
+			}
+
+			if got := build(); got != core.TSFalse {
+				t.Fatalf("initial strict = %v, want false", got)
+			}
+			before := sharedReads.Load()
+			if before != 1 {
+				t.Fatalf("initial shared.json reads = %d, want 1", before)
+			}
+			if tc.externalEdit {
+				if err := os.WriteFile(filepath.FromSlash(sharedConfig.AsString()), []byte(`{"compilerOptions":{"strict":true}}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if got := build(); got != core.TSFalse || sharedReads.Load() != before {
+					t.Fatalf("config snapshot changed before Chtimes: strict=%v reads=%d", got, sharedReads.Load())
+				}
+			}
+
+			now := time.Now().Truncate(time.Second)
+			marker := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "marker"))
+			if err := session.FS().Chtimes(marker, now, now); err != nil {
+				t.Fatalf("Session.FS().Chtimes: %v", err)
+			}
+			if got := build(); got != core.TSFalse || sharedReads.Load() != before {
+				t.Fatalf("Chtimes reloaded shared.json: reads=%d (want %d), strict=%v (want false)", sharedReads.Load(), before, got)
+			}
+		})
+	}
+}
+
+func buildTwoProjectSessionForMutationTest(t *testing.T, root string, base vfs.FS) (*Session, *lintprogram.Program) {
+	t.Helper()
+	previous := runtime.GOMAXPROCS(max(2, runtime.GOMAXPROCS(0)))
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previous)
+	})
+	writeProgramBuildFixture(t, root, map[string]string{
+		"a.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"b.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+		"b.ts":   "export const b = 1;\n",
+	})
+	session := NewSession(base)
+	set, err := session.BuildProjects(ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{root: projectConfig("a.json", "b.json")},
+		Scope:   AllDeclared,
+	})
+	if err != nil || set.Len() != 2 {
+		t.Fatalf("BuildProjects returned %d Programs, err %v", set.Len(), err)
+	}
+	entry := tspath.ResolvePath(root, "a.ts")
+	for _, p := range set.Programs() {
+		if p.GetSourceFile(entry) != nil {
+			return session, p
+		}
+	}
+	t.Fatalf("no Program contains %s", entry)
+	return nil, nil
+}
+
+func TestProgramFSWriteAcrossSnapshotRotation(t *testing.T) {
+	for _, rotateAt := range []string{"before-write", "during-write"} {
+		t.Run(rotateAt, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{"a.ts": "export const a = 1;\n"})
+			file := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "created.ts"))
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			wrappedOS := bundled.WrapFS(osvfs.FS())
+			disk := &parallelProgramTestFS{
+				FS: wrappedOS,
+				writeFile: func(path tspath.RootedFilePath, content string) error {
+					if path == file {
+						close(entered)
+						<-release
+					}
+					return wrappedOS.WriteFile(path, content)
+				},
+			}
+			session, published := buildTwoProjectSessionForMutationTest(t, root, disk)
+			writer := published.FS()
+			if rotateAt == "before-write" {
+				session.InvalidateSourceSnapshots()
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- writer.WriteFile(file, "export const created = 1;\n")
+			}()
+			<-entered
+			if rotateAt == "during-write" {
+				session.InvalidateSourceSnapshots()
+			}
+			existedBefore := writer.FileExists(file)
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if existedBefore || !session.FS().FileExists(file) || !session.context.compilerFS().FileExists(file) {
+				t.Fatalf("expected created.ts to appear after write: existedBefore=%t session=%t activeCompiler=%t",
+					existedBefore, session.FS().FileExists(file), session.context.compilerFS().FileExists(file))
+			}
+			text, ok := writer.ReadFile(file)
+			if !ok || text != "export const created = 1;\n" {
+				t.Fatalf("reading back the write returned (%q, %t)", text, ok)
+			}
+			if !writer.FileExists(file) {
+				t.Fatalf("writing Program filesystem read back %q but FileExists still returned false", text)
+			}
+		})
+	}
+}
+
+func TestSessionChtimesPreservesPublishedRealpath(t *testing.T) {
+	t.Run("uncached", func(t *testing.T) {
+		verifyChtimesPreservesPublishedRealpath(t, bundled.WrapFS(osvfs.FS()), true)
+	})
+	t.Run("default-cached-disk", func(t *testing.T) {
+		verifyChtimesPreservesPublishedRealpath(t, utils.NewCachedDiskFS(), false)
+	})
+}
+
+func verifyChtimesPreservesPublishedRealpath(t *testing.T, disk vfs.FS, expectLiveStatRefresh bool) {
+	t.Helper()
+
+	root := tspath.NormalizePath(t.TempDir())
+	writeProgramBuildFixture(t, root, map[string]string{
+		"a.ts":      `import { value } from "./linked/dep"; export { value };`,
+		"v1/dep.ts": "export const value = 1;",
+		"v2/dep.ts": "export const value = 2;",
+		"marker":    "",
+	})
+	linked := filepath.FromSlash(tspath.ResolvePath(root, "linked"))
+	v1Dir := filepath.FromSlash(tspath.ResolvePath(root, "v1"))
+	v2Dir := filepath.FromSlash(tspath.ResolvePath(root, "v2"))
+	if err := os.Symlink(v1Dir, linked); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	session, published := buildTwoProjectSessionForMutationTest(t, root, disk)
+	dep := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "linked/dep.ts"))
+	marker := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "marker"))
+	source := published.GetSourceFile(dep.AsString())
+	if source == nil || source.Text() != "export const value = 1;" {
+		t.Fatal("published Program did not load v1")
+	}
+	v1 := published.FS().Realpath(dep)
+	if v1 != disk.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "v1/dep.ts"))) {
+		t.Fatalf("unexpected initial dependency path %s", v1)
+	}
+	initialMarkerStat := published.FS().Stat(marker)
+	if initialMarkerStat == nil {
+		t.Fatal("expected initial Stat on marker")
+	}
+
+	if err := os.Remove(linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(v2Dir, linked); err != nil {
+		t.Fatal(err)
+	}
+	if got := published.FS().Realpath(dep); got != v1 {
+		t.Fatalf("dependency path changed before Chtimes: %s", got)
+	}
+
+	updatedTime := initialMarkerStat.ModTime().Add(2 * time.Hour).Truncate(time.Second)
+	if err := session.FS().Chtimes(marker, updatedTime, updatedTime); err != nil {
+		t.Fatal(err)
+	}
+	gotStat := published.FS().Stat(marker)
+	wantStat := disk.Stat(marker)
+	if gotStat == nil || wantStat == nil || !gotStat.ModTime().Equal(wantStat.ModTime()) {
+		t.Fatalf("published Program Stat(marker) ModTime = %v, want disk parity %v", gotStat, wantStat)
+	}
+	if expectLiveStatRefresh && !gotStat.ModTime().Equal(updatedTime) {
+		t.Fatalf("published Program Stat(marker) ModTime = %v, want %v", gotStat.ModTime(), updatedTime)
+	}
+	source = published.GetSourceFile(dep.AsString())
+	if source == nil || source.Text() != "export const value = 1;" {
+		t.Fatal("published Program lost its v1 dependency after Chtimes")
+	}
+	if got := published.FS().Realpath(dep); got != v1 {
+		t.Fatalf("touching marker moved published dependency from %s to %s while AST still contains %q", v1, got, source.Text())
+	}
+}
+
+func TestChtimesKeepsUntouchedDependencyMetadataConsistent(t *testing.T) {
+	previous := runtime.GOMAXPROCS(max(2, runtime.GOMAXPROCS(0)))
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previous)
+	})
+
+	backings := []struct {
+		name  string
+		newFS func() vfs.FS
+	}{
+		{name: "uncached", newFS: func() vfs.FS { return bundled.WrapFS(osvfs.FS()) }},
+		{name: "default-cached-disk", newFS: utils.NewCachedDiskFS},
+	}
+	for _, backing := range backings {
+		for _, view := range []string{"active-session", "retained-program"} {
+			t.Run(backing.name+"/"+view, func(t *testing.T) {
+				root := tspath.NormalizePath(t.TempDir())
+				writeProgramBuildFixture(t, root, map[string]string{
+					"a.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+					"b.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+					"a.ts":   `export { dep } from "./dep";`,
+					"b.ts":   "export const b = 0;",
+					"dep.ts": "export const dep = 1;",
+					"marker": "",
+				})
+				disk := backing.newFS()
+				session := NewSession(disk)
+				set, err := session.BuildProjects(ProjectBuildRequest{
+					Configs: map[string]rslintconfig.RslintConfig{root: projectConfig("a.json", "b.json")},
+					Scope:   AllDeclared,
+				})
+				if err != nil || set.Len() != 2 {
+					t.Fatalf("BuildProjects returned %d Programs, err %v", set.Len(), err)
+				}
+				dep := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "dep.ts"))
+				marker := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "marker"))
+				var published *lintprogram.Program
+				for _, prog := range set.Programs() {
+					if prog.GetSourceFile(dep.AsString()) != nil {
+						published = prog
+						break
+					}
+				}
+				if published == nil {
+					t.Fatal("expected a Program containing dep.ts")
+				}
+				programFS := published.FS()
+				if !programFS.FileExists(dep) || programFS.Stat(dep.AsPath()) == nil {
+					t.Fatal("expected the Program to load and see dep.ts")
+				}
+
+				remover, toucher := NewSession(disk).FS(), session.FS()
+				if view == "retained-program" {
+					session.InvalidateSourceSnapshots()
+					remover, toucher = session.FS(), programFS
+				}
+				if err := remover.Remove(dep.AsPath()); err != nil {
+					t.Fatal(err)
+				}
+				if osvfs.FS().FileExists(dep) {
+					t.Fatal("dep.ts still exists on disk")
+				}
+				beforeExists := programFS.FileExists(dep)
+				beforeStat := programFS.Stat(dep.AsPath()) != nil
+				if beforeExists != beforeStat {
+					t.Fatalf("before Chtimes: FileExists=%t, Stat found file=%t", beforeExists, beforeStat)
+				}
+
+				now := time.Now()
+				if err := toucher.Chtimes(marker, now, now); err != nil {
+					t.Fatal(err)
+				}
+				afterExists := programFS.FileExists(dep)
+				afterStat := programFS.Stat(dep.AsPath()) != nil
+				if afterExists != afterStat {
+					t.Fatalf("touching marker split metadata for dep.ts: FileExists=%t, Stat found file=%t (before %t, %t)",
+						afterExists, afterStat, beforeExists, beforeStat)
+				}
+			})
+		}
+	}
 }
 
 func TestSessionRejectsNilFilesystemBeforeLoading(t *testing.T) {
@@ -643,4 +1263,55 @@ func TestSessionRecordsEmptyInitialCompilerGeneration(t *testing.T) {
 	if !session.initialProgramsSet {
 		t.Fatal("empty initial compiler generation was not recorded")
 	}
+}
+
+func BenchmarkProgramMetadataFSReadFileHit(b *testing.B) {
+	const (
+		pkgPath    = tspath.RootedFilePath("/repo/packages/app/package.json")
+		configPath = tspath.RootedFilePath("/repo/tsconfig.base.json")
+	)
+	base := newProgramMetadataTestFS(map[string]string{
+		pkgPath.AsString():    `{"name":"@repo/app","type":"module"}`,
+		configPath.AsString(): `{"compilerOptions":{"strict":true,"module":"ESNext"}}`,
+	})
+	fsys := newProgramMetadataFS(base)
+	fsys.registerTSConfig(configPath.AsString())
+	if _, ok := fsys.ReadFile(pkgPath); !ok {
+		b.Fatal("failed to warm package.json")
+	}
+	if _, ok := fsys.ReadFile(configPath); !ok {
+		b.Fatal("failed to warm registered tsconfig")
+	}
+
+	b.Run("package.json", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			content, ok := fsys.ReadFile(pkgPath)
+			if !ok || content == "" {
+				b.Fatal("unexpected metadata miss")
+			}
+		}
+	})
+	b.Run("registered-tsconfig", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			content, ok := fsys.ReadFile(configPath)
+			if !ok || content == "" {
+				b.Fatal("unexpected metadata miss")
+			}
+		}
+	})
+	b.Run("parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if content, ok := fsys.ReadFile(pkgPath); !ok || content == "" {
+					b.Fatal("unexpected parallel package.json miss")
+				}
+				if content, ok := fsys.ReadFile(configPath); !ok || content == "" {
+					b.Fatal("unexpected parallel tsconfig miss")
+				}
+			}
+		})
+	})
 }

@@ -147,6 +147,18 @@ func (fi *overlayVFSFileInfo) Type() fs.FileMode {
 	return fi.mode.Type()
 }
 
+// BaseFS returns the underlying filesystem wrapped by this overlay.
+func (vfs *OverlayVFS) BaseFS() vfs.FS {
+	return vfs.fs
+}
+
+// IsVirtualFileInfo reports whether info was synthesized by OverlayVFS for an
+// in-memory virtual file rather than returned by the underlying filesystem.
+func IsVirtualFileInfo(info vfs.FileInfo) bool {
+	_, ok := info.(*overlayVFSFileInfo)
+	return ok
+}
+
 // NewVirtualFileInfo constructs a vfs.FileInfo for a resolved virtual file
 // whose raw contents (including any leading UTF-8 BOM) are already known.
 func NewVirtualFileInfo(path string, rawContent string) vfs.FileInfo {

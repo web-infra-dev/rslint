@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -37,8 +38,6 @@ type buildContext struct {
 	parseCache          *utils.ParseCache
 	metadataFS          *programMetadataFS
 	extendedConfigCache *programExtendedConfigCache
-	parallelFSOnce      sync.Once
-	parallelFS          atomic.Pointer[parallelProgramFS]
 }
 
 // newBuildContext creates a context for exactly one final VFS view.
@@ -70,21 +69,22 @@ func (c *buildContext) FS() vfs.FS {
 }
 
 // enableConcurrentProgramQueries switches future compiler hosts in this
-// context to one shared VFS view that coalesces their same-path Realpath
-// queries. It must be called only after choosing a genuinely parallel Program
-// build; FS and every non-Program consumer retain the original view.
+// context to one shared VFS view that caches cross-Program metadata queries
+// and coalesces same-path Realpath misses. It must be called only after
+// choosing a genuinely parallel Program build; FS and every non-Program
+// consumer retain the original view.
 func (c *buildContext) enableConcurrentProgramQueries() {
-	if c.metadataFS == nil {
+	if c.metadataFS == nil || c.metadataFS.parallelFS.Load() != nil {
 		return
 	}
-	c.parallelFSOnce.Do(func() {
-		c.parallelFS.Store(newParallelProgramFS(c.fs))
-	})
+	c.metadataFS.parallelFS.CompareAndSwap(nil, newParallelProgramFS(c.fs))
 }
 
 func (c *buildContext) compilerFS() vfs.FS {
-	if fs := c.parallelFS.Load(); fs != nil {
-		return fs
+	if c.metadataFS != nil {
+		if fs := c.metadataFS.parallelFS.Load(); fs != nil {
+			return fs
+		}
 	}
 	return c.fs
 }
@@ -173,11 +173,27 @@ func (c *buildContext) setWeakASTs(weakASTs bool) {
 	c.parseCache.SetWeakASTs(weakASTs)
 }
 
+func (c *buildContext) rotateParallelFS() {
+	if c.metadataFS == nil {
+		return
+	}
+	for {
+		current := c.metadataFS.parallelFS.Load()
+		if current == nil {
+			return
+		}
+		if c.metadataFS.parallelFS.CompareAndSwap(current, newParallelProgramFS(c.fs)) {
+			return
+		}
+	}
+}
+
 // invalidateSourceSnapshots begins a fresh source generation before Programs
-// are rebuilt after a fix write. Metadata generations are independent because
-// CLI fixes never target package.json or tsconfig files.
+// are rebuilt after a fix write. Published Programs retain their immutable
+// parallelProgramFS snapshot, while future compiler hosts receive a fresh instance.
 func (c *buildContext) invalidateSourceSnapshots() {
 	c.parseCache.InvalidateSourceSnapshots()
+	c.rotateParallelFS()
 }
 
 func (c *buildContext) registerTSConfig(fileName string) {
@@ -274,16 +290,18 @@ type programMetadataFS struct {
 	configPaths              sync.Map // exact fileName -> struct{}
 	generation               atomic.Pointer[programMetadataGeneration]
 	extendedConfigGeneration atomic.Pointer[programExtendedConfigGeneration]
+	parallelFS               atomic.Pointer[parallelProgramFS]
 }
 
 type programMetadataGeneration struct {
-	entries sync.Map // exact fileName -> *programMetadataRead
+	entries sync.Map // exact fileName -> string or *programMetadataRead
 }
 
 type programMetadataRead struct {
-	ready   chan struct{}
-	content string
-	ok      bool
+	ready     chan struct{}
+	content   string
+	ok        bool
+	completed bool
 }
 
 var _ vfs.FS = (*programMetadataFS)(nil)
@@ -321,15 +339,25 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 	}
 
 	generation := f.currentGeneration()
-	candidate := &programMetadataRead{ready: make(chan struct{})}
-	actual, loaded := generation.entries.LoadOrStore(key, candidate)
-	if loaded {
+	for {
+		actual, ok := generation.entries.Load(key)
+		if !ok {
+			candidate := &programMetadataRead{ready: make(chan struct{})}
+			var loaded bool
+			actual, loaded = generation.entries.LoadOrStore(key, candidate)
+			if !loaded {
+				return f.readAndPublish(generation, fileName, candidate)
+			}
+		}
+		if content, completed := completedProgramMetadataRead(actual); completed {
+			return content, true
+		}
 		read := mustProgramMetadataRead(actual)
 		<-read.ready
-		return read.content, read.ok
+		if read.completed {
+			return read.content, read.ok
+		}
 	}
-
-	return f.readAndPublish(generation, fileName, candidate)
 }
 
 // ReadSourceBOM forwards to the wrapped VFS. Embedding vfs.FS promotes only
@@ -337,6 +365,11 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 // hand or every overlay identity below it becomes invisible.
 func (f *programMetadataFS) ReadSourceBOM(path string) (bool, error) {
 	return utils.ReadSourceBOM(f.FS, path)
+}
+
+func completedProgramMetadataRead(value any) (string, bool) {
+	content, ok := value.(string)
+	return content, ok
 }
 
 func mustProgramMetadataRead(value any) *programMetadataRead {
@@ -365,7 +398,10 @@ func (f *programMetadataFS) readAndPublish(
 	content, ok = f.FS.ReadFile(fileName)
 	read.content = content
 	read.ok = ok
-	if !ok {
+	read.completed = true
+	if ok {
+		generation.entries.CompareAndSwap(key, read, content)
+	} else {
 		// Failures are observations, not snapshots. A later call may recover
 		// after an overlay or transient filesystem condition changes.
 		generation.entries.CompareAndDelete(key, read)
@@ -400,13 +436,47 @@ func (f *programMetadataFS) currentExtendedConfigGeneration() *programExtendedCo
 }
 
 func (f *programMetadataFS) invalidate() {
-	// Publish the raw-read generation first. A concurrent config parse that
+	f.invalidateAll(nil)
+}
+
+func (f *programMetadataFS) forEachParallelFS(caller *parallelProgramFS, visit func(*parallelProgramFS)) {
+	active := f.parallelFS.Load()
+	if caller != nil {
+		visit(caller)
+	}
+	if active != nil && active != caller {
+		visit(active)
+	}
+}
+
+func (f *programMetadataFS) invalidateAll(caller *parallelProgramFS) {
+	// Publish the raw-read and compiler existence generations before the
+	// parsed extended-config generation. A concurrent config parse that
 	// captures the old parsed-config generation can observe either raw
 	// generation, but its result is discarded when the parsed generation is
 	// replaced below. Publishing in the opposite order could let an old raw
-	// read populate the new parsed generation.
+	// read or stale FileExists observation populate the new parsed generation.
 	f.generation.Store(&programMetadataGeneration{})
+	f.forEachParallelFS(caller, (*parallelProgramFS).invalidate)
 	f.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
+}
+
+func (f *programMetadataFS) invalidateStat(caller *parallelProgramFS, path tspath.RootedPath) {
+	f.forEachParallelFS(caller, func(parallel *parallelProgramFS) {
+		parallel.invalidateStat(path)
+	})
+}
+
+func (f *programMetadataFS) mutateAllFrom(caller *parallelProgramFS, op func(vfs.FS) error) error {
+	f.invalidateAll(caller)
+	defer f.invalidateAll(caller)
+	return op(f.FS)
+}
+
+func (f *programMetadataFS) chtimesFrom(caller *parallelProgramFS, path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
+	f.invalidateStat(caller, path)
+	defer f.invalidateStat(caller, path)
+	return f.FS.Chtimes(path, aTime, mTime)
 }
 
 // Writes are not used by the current CLI/API Program pipeline, but delegating
@@ -415,19 +485,27 @@ func (f *programMetadataFS) invalidate() {
 // old read may complete, while every read begun after the write returns does
 // so against a fresh generation.
 func (f *programMetadataFS) WriteFile(path tspath.RootedFilePath, data string) error {
-	f.invalidate()
-	defer f.invalidate()
-	return f.FS.WriteFile(path, data)
+	return f.mutateAllFrom(nil, func(fs vfs.FS) error {
+		return fs.WriteFile(path, data)
+	})
 }
 
 func (f *programMetadataFS) AppendFile(path tspath.RootedFilePath, data string) error {
-	f.invalidate()
-	defer f.invalidate()
-	return f.FS.AppendFile(path, data)
+	return f.mutateAllFrom(nil, func(fs vfs.FS) error {
+		return fs.AppendFile(path, data)
+	})
 }
 
 func (f *programMetadataFS) Remove(path tspath.RootedPath) error {
-	f.invalidate()
-	defer f.invalidate()
-	return f.FS.Remove(path)
+	return f.mutateAllFrom(nil, func(fs vfs.FS) error {
+		return fs.Remove(path)
+	})
+}
+
+// Chtimes updates access and modification timestamps without changing file
+// contents or existence, so metadata content snapshots, parsed extended
+// configs, and other files' cached metadata remain valid; only cached Stat
+// entries referring to the target file are invalidated.
+func (f *programMetadataFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
+	return f.chtimesFrom(nil, path, aTime, mTime)
 }
