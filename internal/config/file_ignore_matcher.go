@@ -32,6 +32,11 @@ type pendingIgnoreStep struct {
 	literals map[string]struct{}
 }
 
+type cachedIgnoreParse struct {
+	index int
+	glob  string
+}
+
 func newOneShotFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
 	return fileIgnoreMatcher{patterns: patterns}
 }
@@ -63,13 +68,82 @@ func buildOrderedFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 		retainedHeap  []IgnorePattern
 		stepsStack    [4]pendingIgnoreStep
 		stepsHeap     []pendingIgnoreStep
+		parsedQueue   []cachedIgnoreParse
 
 		runLen        int
 		retainedCount int
 		literalSteps  int
 		stepCount     int
 		segStart      int
+		parsedHead    int
 	)
+
+	// peekPositiveLiteralAt reports whether raw[at] normalizes to a positive
+	// literal. Ambiguous ".." patterns that require path normalization cache
+	// their normalized glob in ascending index order so retained-capacity
+	// estimation, literal-run lookahead, and final consumption normalize each
+	// pattern at most once.
+	peekPositiveLiteralAt := func(at int, cursor *int) bool {
+		rawPat := raw[at]
+		if isLiteral, unambiguous := classifyIgnoreLiteralRaw(rawPat); unambiguous {
+			return isLiteral
+		}
+		for *cursor < len(parsedQueue) && parsedQueue[*cursor].index < at {
+			*cursor++
+		}
+		var glob string
+		if *cursor < len(parsedQueue) && parsedQueue[*cursor].index == at {
+			glob = parsedQueue[*cursor].glob
+			*cursor++
+		} else {
+			if cap(parsedQueue) == 0 {
+				ambiguousCount := 0
+				for i := at; i < total; i++ {
+					if _, unambiguous := classifyIgnoreLiteralRaw(raw[i]); !unambiguous {
+						ambiguousCount++
+					}
+				}
+				parsedQueue = make([]cachedIgnoreParse, 0, ambiguousCount)
+			}
+			glob = normalizePattern(rawPat)
+			parsedQueue = append(parsedQueue, cachedIgnoreParse{index: at, glob: glob})
+			*cursor = len(parsedQueue)
+		}
+		return isPositiveFileIgnoreLiteralGlob(glob)
+	}
+
+	consumePattern := func(at int) IgnorePattern {
+		for parsedHead < len(parsedQueue) && parsedQueue[parsedHead].index < at {
+			parsedHead++
+		}
+		if parsedHead < len(parsedQueue) && parsedQueue[parsedHead].index == at {
+			glob := parsedQueue[parsedHead].glob
+			parsedHead++
+			return parseIgnorePatternBody(raw[at], false, glob)
+		}
+		return ParseIgnorePattern(raw[at])
+	}
+
+	estimateRemainingRetained := func(restIndex int) int {
+		retained := 0
+		run := 0
+		cursor := parsedHead
+		for i := restIndex; i < total; i++ {
+			if peekPositiveLiteralAt(i, &cursor) {
+				run++
+				continue
+			}
+			if run < minimumLiteralRun {
+				retained += run
+			}
+			run = 0
+			retained++
+		}
+		if run < minimumLiteralRun {
+			retained += run
+		}
+		return retained
+	}
 
 	appendRetained := func(p IgnorePattern, pending int, restIndex int) {
 		if retainedHeap != nil {
@@ -77,7 +151,7 @@ func buildOrderedFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 		} else if retainedCount < len(retainedStack) {
 			retainedStack[retainedCount] = p
 		} else {
-			capHint := len(retainedStack) + 1 + pending + estimateRemainingRetained(raw[restIndex:])
+			capHint := len(retainedStack) + 1 + pending + estimateRemainingRetained(restIndex)
 			retainedHeap = make([]IgnorePattern, len(retainedStack)+1, capHint)
 			copy(retainedHeap, retainedStack[:])
 			retainedHeap[len(retainedStack)] = p
@@ -99,7 +173,7 @@ func buildOrderedFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 	}
 
 	for index := 0; index < total; {
-		p := ParseIgnorePattern(raw[index])
+		p := consumePattern(index)
 		index++
 		if !isPositiveFileIgnoreLiteral(p) {
 			for j := range runLen {
@@ -123,30 +197,23 @@ func buildOrderedFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 		literalSteps++
 
 		end := index
-		for end < total && isPositiveFileIgnoreLiteralRaw(raw[end]) {
+		lookaheadCursor := parsedHead
+		for end < total && peekPositiveLiteralAt(end, &lookaheadCursor) {
 			end++
 		}
 		literals := make(map[string]struct{}, minimumLiteralRun+(end-index))
 		for j := range minimumLiteralRun {
 			literals[runBuf[j].Glob] = struct{}{}
 		}
-
-		stopped := false
-		var stopPattern IgnorePattern
-		for index < total {
-			next := ParseIgnorePattern(raw[index])
-			index++
-			if !isPositiveFileIgnoreLiteral(next) {
-				stopped = true
-				stopPattern = next
-				break
-			}
-			literals[next.Glob] = struct{}{}
+		for ; index < end; index++ {
+			literals[consumePattern(index).Glob] = struct{}{}
 		}
 
 		appendStep(pendingIgnoreStep{literals: literals})
 		segStart = retainedCount
-		if stopped {
+		if end < total {
+			stopPattern := consumePattern(end)
+			index = end + 1
 			appendRetained(stopPattern, 0, index)
 		}
 	}
@@ -204,39 +271,30 @@ func buildOrderedFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 	return fileIgnoreMatcher{steps: steps}
 }
 
-func estimateRemainingRetained(raw []string) int {
-	retained := 0
-	run := 0
-	for _, s := range raw {
-		if isPositiveFileIgnoreLiteralRaw(s) {
-			run++
-			continue
-		}
-		if run < minimumLiteralRun {
-			retained += run
-		}
-		run = 0
-		retained++
+// classifyIgnoreLiteralRaw classifies raw without allocating when possible.
+// It returns unambiguous=false only when a non-negated pattern has glob/UTF-8
+// hazards before a parent ".." segment and clean literal text after it, so
+// path normalization is needed to tell whether ".." collapses the hazards.
+func classifyIgnoreLiteralRaw(raw string) (isLiteral bool, unambiguous bool) {
+	if strings.HasPrefix(raw, "!") {
+		return false, true
 	}
-	if run < minimumLiteralRun {
-		retained += run
+	if hasCleanLiteralText(raw) {
+		return true, true
 	}
-	return retained
+	end := lastParentDirSegmentEnd(raw)
+	if end < 0 || !hasCleanLiteralText(raw[end:]) {
+		return false, true
+	}
+	return false, false
 }
 
 // isPositiveFileIgnoreLiteralRaw reports whether ParseIgnorePattern(raw)
 // produces a positive literal, avoiding heap path normalization unless a parent
 // ".." segment precedes a clean suffix and may collapse earlier metacharacters.
 func isPositiveFileIgnoreLiteralRaw(raw string) bool {
-	if strings.HasPrefix(raw, "!") {
-		return false
-	}
-	if hasCleanLiteralText(raw) {
-		return true
-	}
-	end := lastParentDirSegmentEnd(raw)
-	if end < 0 || !hasCleanLiteralText(raw[end:]) {
-		return false
+	if isLiteral, unambiguous := classifyIgnoreLiteralRaw(raw); unambiguous {
+		return isLiteral
 	}
 	return isPositiveFileIgnoreLiteral(ParseIgnorePattern(raw))
 }
@@ -253,8 +311,7 @@ func lastParentDirSegmentEnd(s string) int {
 		}
 		end := i + 2
 		rightOK := end == len(s) || s[end] == '/' || s[end] == '\\'
-		leftOK := i == 0 || s[i-1] == '/' || s[i-1] == '\\' ||
-			(i == 2 && s[1] == ':' && isASCIILetter(s[0]))
+		leftOK := i == 0 || s[i-1] == '/' || s[i-1] == '\\'
 		if rightOK && leftOK {
 			return end
 		}
@@ -263,17 +320,17 @@ func lastParentDirSegmentEnd(s string) int {
 	return -1
 }
 
-func isASCIILetter(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+func isPositiveFileIgnoreLiteral(pattern IgnorePattern) bool {
+	return !pattern.Negated && isPositiveFileIgnoreLiteralGlob(pattern.Glob)
 }
 
-func isPositiveFileIgnoreLiteral(pattern IgnorePattern) bool {
-	if pattern.Negated || strings.ContainsAny(pattern.Glob, "*?[]{}\\") {
+func isPositiveFileIgnoreLiteralGlob(glob string) bool {
+	if strings.ContainsAny(glob, "*?[]{}\\") {
 		return false
 	}
 	// The glob engine compares decoded runes. Invalid UTF-8 and the replacement
 	// rune must retain that behavior instead of switching to byte equality.
-	return utf8.ValidString(pattern.Glob) && !strings.ContainsRune(pattern.Glob, utf8.RuneError)
+	return utf8.ValidString(glob) && !strings.ContainsRune(glob, utf8.RuneError)
 }
 
 func (matcher *fileIgnoreMatcher) isIgnored(path *fileMatchPath) bool {

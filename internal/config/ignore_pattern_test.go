@@ -1141,6 +1141,52 @@ func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
 			t.Fatalf("collapsed-bracket probe %s: reusable=%v oneShot=%v", probe, got, want)
 		}
 	}
+	collapsedParseOnlyAllocs := testing.AllocsPerRun(20, func() {
+		ParseIgnorePatterns(collapsedBracket)
+	})
+	if collapsedAllocs := testing.AllocsPerRun(20, func() {
+		NewFileConfigResolver(collapsedBracketCfg, "/repo", catalog)
+	}); collapsedAllocs > collapsedParseOnlyAllocs+30 {
+		t.Fatalf("collapsed-bracket literals normalized more than once: resolver=%.1f allocs, parseOnly=%.1f allocs",
+			collapsedAllocs, collapsedParseOnlyAllocs)
+	}
+
+	globBeforeParent := globBeforeParent4096ForTest()
+	globBeforeParentCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: globBeforeParent}}
+	globBeforeParentRes := NewFileConfigResolver(globBeforeParentCfg, "/repo", catalog)
+	globBeforeParentFM := globBeforeParentRes.targetResolver.entries[0].fileIgnores
+	if globBeforeParentFM == nil || len(globBeforeParentFM.steps) != 0 ||
+		len(globBeforeParentFM.patterns) != 4096 || cap(globBeforeParentFM.patterns) != 4096 {
+		t.Fatalf("4096 **/src/.. globs unexpected storage: %+v cap=%d", globBeforeParentFM, cap(globBeforeParentFM.patterns))
+	}
+	globBeforeParentParseAllocs := testing.AllocsPerRun(20, func() {
+		ParseIgnorePatterns(globBeforeParent)
+	})
+	if globBeforeParentAllocs := testing.AllocsPerRun(20, func() {
+		NewFileConfigResolver(globBeforeParentCfg, "/repo", catalog)
+	}); globBeforeParentAllocs > globBeforeParentParseAllocs+12 {
+		t.Fatalf("4096 **/src/.. globs normalized more than once: resolver=%.1f allocs, parseOnly=%.1f allocs",
+			globBeforeParentAllocs, globBeforeParentParseAllocs)
+	}
+
+	allCollapsed := allCollapsedBracketLiterals4096ForTest()
+	allCollapsedCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: allCollapsed, Rules: Rules{"no-console": "error"}}}
+	allCollapsedRes := NewFileConfigResolver(allCollapsedCfg, "/repo", catalog)
+	allCollapsedFM := allCollapsedRes.targetResolver.entries[0].fileIgnores
+	if allCollapsedFM == nil || len(allCollapsedFM.steps) != 2 ||
+		cap(allCollapsedFM.steps[0].patterns) != 17 || len(allCollapsedFM.steps[1].literals) != 4079 {
+		t.Fatalf("17 globs + 4079 all-collapsed-bracket literals unexpected storage: %+v cap0=%d",
+			allCollapsedFM, cap(allCollapsedFM.steps[0].patterns))
+	}
+	allCollapsedParseAllocs := testing.AllocsPerRun(20, func() {
+		ParseIgnorePatterns(allCollapsed)
+	})
+	if allCollapsedAllocs := testing.AllocsPerRun(20, func() {
+		NewFileConfigResolver(allCollapsedCfg, "/repo", catalog)
+	}); allCollapsedAllocs > allCollapsedParseAllocs+30 {
+		t.Fatalf("4079 all-collapsed-bracket literals normalized more than once: resolver=%.1f allocs, parseOnly=%.1f allocs",
+			allCollapsedAllocs, allCollapsedParseAllocs)
+	}
 
 	// Medium literal run followed by a large non-literal tail (65 literals + 2048
 	// fallback globs) must size the literal map to 65 entries (single SwissTable,
@@ -1667,6 +1713,49 @@ func BenchmarkBuildResolver4096CollapsedBracketLiterals(b *testing.B) {
 	cfg := RslintConfig{{
 		Files:   []string{"**/*.ts"},
 		Ignores: collapsedBracketSuffix4096ForTest(),
+	}}
+	catalog := baseRuleCatalog()
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
+	}
+}
+
+func globBeforeParent4096ForTest() []string {
+	out := make([]string, 4096)
+	for i := range out {
+		out[i] = fmt.Sprintf("packages/pkg%04d/**/src/../fixtures/index.ts", i)
+	}
+	return out
+}
+
+func allCollapsedBracketLiterals4096ForTest() []string {
+	out := make([]string, 0, 4096)
+	for i := range 17 {
+		out = append(out, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+	}
+	for i := range 4079 {
+		out = append(out, fmt.Sprintf("packages/[id]/../file%04d.ts", i))
+	}
+	return out
+}
+
+func BenchmarkBuildResolver4096GlobBeforeParent(b *testing.B) {
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: globBeforeParent4096ForTest(),
+	}}
+	catalog := baseRuleCatalog()
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
+	}
+}
+
+func BenchmarkBuildResolver4096AllCollapsedBracketLiterals(b *testing.B) {
+	cfg := RslintConfig{{
+		Files:   []string{"**/*.ts"},
+		Ignores: allCollapsedBracketLiterals4096ForTest(),
 	}}
 	catalog := baseRuleCatalog()
 	b.ReportAllocs()

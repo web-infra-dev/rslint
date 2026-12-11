@@ -223,24 +223,27 @@ func compileIgnorePatternGlobs(patterns []IgnorePattern) []compiledGlob {
 //     absolute dir path. (A literal empty / `!`-only pattern is the none case,
 //     so the empty guard keys on body == "", not Glob == "".)
 func ParseIgnorePattern(raw string) IgnorePattern {
-	p := IgnorePattern{}
-	body := raw
-	if strings.HasPrefix(body, "!") {
-		p.Negated = true
-		body = body[1:]
-	}
-	p.Glob = normalizePattern(body)
+	body, negated := strings.CutPrefix(raw, "!")
+	return parseIgnorePatternBody(body, negated, normalizePattern(body))
+}
+
+func parseIgnorePatternBody(body string, negated bool, glob string) IgnorePattern {
+	var kind dirKind
 	switch {
 	case body == "":
-		p.Kind = dirNone
+		kind = dirNone
 	case strings.HasSuffix(body, "/**/*"):
-		p.Kind = dirFileLevelCover
+		kind = dirFileLevelCover
 	case strings.HasSuffix(body, "/*") && !strings.HasSuffix(body, "/**"):
-		p.Kind = dirNone
+		kind = dirNone
 	default:
-		p.Kind = dirAbsoluteBlock
+		kind = dirAbsoluteBlock
 	}
-	return p
+	return IgnorePattern{
+		Glob:    glob,
+		Negated: negated,
+		Kind:    kind,
+	}
 }
 
 // ParseIgnorePatterns parses a list of raw ignore strings. Prefer parsing once
