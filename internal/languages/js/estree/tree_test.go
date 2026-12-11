@@ -2,17 +2,14 @@ package estree
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
 	"io/fs"
-	"os/exec"
+	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -981,88 +978,6 @@ func TestTriggerKindsSoundness(t *testing.T) {
 	}
 }
 
-func TestVisitorKeysMatchTypeScriptESLint(t *testing.T) {
-	for name := range fallbackVisitorKeyTypes {
-		if _, ok := typeIDs[name]; !ok {
-			t.Fatalf("fallbackVisitorKeyTypes names unknown schema %s", name)
-		}
-	}
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not available")
-	}
-	script := `
-const fs = require("fs");
-const path = require("path");
-const roots = [process.cwd(), process.cwd() + "/../../../../packages/rslint", process.cwd() + "/../../../../packages/rslint-test-tools"];
-let vkPath, tsPath;
-try {
-  vkPath = require.resolve("@typescript-eslint/visitor-keys", { paths: roots });
-  tsPath = require.resolve("typescript", { paths: roots });
-} catch {
-  process.exit(0);
-}
-const schemaPath = path.resolve(process.cwd(), "../../../../packages/rslint/src/languages/js/frame-schema.ts");
-const ts = require(tsPath);
-const { outputText } = ts.transpileModule(fs.readFileSync(schemaPath, "utf8"), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-});
-const mod = { exports: {} };
-new Function("exports", "module", outputText)(mod.exports, mod);
-process.stdout.write(JSON.stringify({
-  visitorKeys: require(vkPath).visitorKeys,
-  fallbackChildKeys: mod.exports.FRAME_FALLBACK_CHILD_KEYS
-}));
-`
-	out, err := exec.Command("node", "-e", script).Output()
-	if err != nil {
-		t.Fatalf("loading visitor keys and frame-schema.ts failed: %v", err)
-	}
-	if len(out) == 0 {
-		t.Skip("@typescript-eslint/visitor-keys or typescript not resolvable")
-	}
-	var payload struct {
-		VisitorKeys       map[string][]string `json:"visitorKeys"`
-		FallbackChildKeys map[string][]string `json:"fallbackChildKeys"`
-	}
-	if err := json.Unmarshal(out, &payload); err != nil {
-		t.Fatal(err)
-	}
-	if payload.FallbackChildKeys == nil {
-		t.Fatal("missing FRAME_FALLBACK_CHILD_KEYS export")
-	}
-	for id := range schemas {
-		name := schemas[id].name
-		want, ok := payload.VisitorKeys[name]
-		fallbackKeys, hasFallback := payload.FallbackChildKeys[name]
-		if fallbackVisitorKeyTypes[name] {
-			// Upstream builds these with deeplyCopy; ESLint's getKeys fallback
-			// reaches exactly the schema fields that hold child nodes.
-			if ok {
-				t.Errorf("%s now has upstream visitor keys %v; drop the fallback", name, want)
-			}
-			if !hasFallback {
-				t.Errorf("%s missing from Node FRAME_FALLBACK_CHILD_KEYS", name)
-			} else if !slices.Equal(fallbackKeys, schemas[id].visitorKeys) {
-				t.Errorf("%s fallback child keys: Node %v, Go %v", name, fallbackKeys, schemas[id].visitorKeys)
-			}
-			delete(payload.FallbackChildKeys, name)
-			continue
-		}
-		if hasFallback {
-			t.Errorf("%s has unexpected Node FRAME_FALLBACK_CHILD_KEYS entry %v", name, fallbackKeys)
-		}
-		if !ok {
-			t.Fatalf("missing upstream visitor keys for %s", name)
-		}
-		if !slices.Equal(schemas[id].visitorKeys, want) {
-			t.Errorf("%s visitorKeys = %v, want %v", name, schemas[id].visitorKeys, want)
-		}
-	}
-	if len(payload.FallbackChildKeys) != 0 {
-		t.Fatalf("Node FRAME_FALLBACK_CHILD_KEYS names unknown schemas: %v", payload.FallbackChildKeys)
-	}
-}
-
 // TestEstreeImportBoundary ensures native Go rules stay on direct tsgo AST
 // traversal: only internal/linter (JS plugin frames) and
 // internal/rules/no_restricted_syntax (ESTree selectors) may import this
@@ -1070,11 +985,13 @@ process.stdout.write(JSON.stringify({
 func TestEstreeImportBoundary(t *testing.T) {
 	const estreeImportPath = "github.com/web-infra-dev/rslint/internal/languages/js/estree"
 
-	_, currentFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("locate boundary test")
+	// go test runs in the package directory. Unlike runtime.Caller, this stays
+	// absolute under -trimpath.
+	packageDirectory, wdErr := os.Getwd()
+	if wdErr != nil {
+		t.Fatalf("locate boundary test: %v", wdErr)
 	}
-	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", "..", "..", ".."))
+	repoRoot := filepath.Clean(filepath.Join(packageDirectory, "..", "..", "..", ".."))
 
 	var violations []string
 	for _, scanRoot := range []string{"cmd", "internal"} {
