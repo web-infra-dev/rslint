@@ -1,10 +1,13 @@
 package loader
 
 import (
+	"os"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
@@ -27,29 +30,60 @@ type parallelProgramFS struct {
 }
 
 type parallelFSGeneration struct {
-	cached            *cachedvfs.FS
-	realpathCache     sync.Map // exact tspath.RootedPath -> tspath.RootedPath or *realpathFlight
-	statCache         sync.Map // exact tspath.RootedPath -> statCacheEntry
-	statMu            sync.Mutex
-	statSeq           uint64
-	statCachedCount   int
-	statInFlight      int
-	statPathsByID     map[statFileID][]tspath.RootedPath
-	statPathsByIOPath map[tspath.RootedPath][]tspath.RootedPath
-	statPathEpoch     map[tspath.RootedPath]uint64
-	statIDEpoch       map[statFileID]uint64
+	cached             *cachedvfs.FS
+	realpathCache      sync.Map // exact tspath.RootedPath -> tspath.RootedPath or *realpathFlight
+	statCache          sync.Map // exact tspath.RootedPath -> statCacheEntry
+	statMu             sync.Mutex
+	statSeq            uint64
+	statCachedCount    int
+	statInFlight       int
+	statPathsByID      map[statFileID][]tspath.RootedPath
+	statPathsByIOPath  map[tspath.RootedPath][]tspath.RootedPath
+	statWindowsByAttr  map[windowsAttrKey][]tspath.RootedPath
+	statPathEpoch      map[tspath.RootedPath]uint64
+	statIDEpoch        map[statFileID]uint64
+	statWindowsTouched []windowsTouchedEntry
 }
 
+type statIDKind uint8
+
+const (
+	statIDNone statIDKind = iota
+	statIDNative
+	statIDRealpath
+)
+
 type statFileID struct {
-	dev uint64
-	ino uint64
+	kind statIDKind
+	dev  uint64
+	ino  uint64
+	key  string
+}
+
+// windowsAttrKey buckets Windows native FileInfo entries by (CreationTime, FileSize)
+// before verifying exact identity via os.SameFile.
+type windowsAttrKey [2]uint64
+
+type statIdentity struct {
+	id          statFileID
+	windowsInfo vfs.FileInfo
+	winAttr     windowsAttrKey
+	hasID       bool
+}
+
+type windowsTouchedEntry struct {
+	seq     uint64
+	winAttr windowsAttrKey
+	info    vfs.FileInfo
 }
 
 type statCacheEntry struct {
-	info   vfs.FileInfo
-	ioPath tspath.RootedPath
-	id     statFileID
-	hasID  bool
+	info        vfs.FileInfo
+	ioPath      tspath.RootedPath
+	id          statFileID
+	windowsInfo vfs.FileInfo
+	winAttr     windowsAttrKey
+	hasID       bool
 }
 
 type realpathFlight struct {
@@ -95,6 +129,8 @@ func statIOPath(fs vfs.FS, path tspath.RootedPath) tspath.RootedPath {
 			fs = wrapped.FS
 		case *parallelProgramFS:
 			fs = wrapped.FS
+		case *utils.OverlayVFS:
+			fs = wrapped.BaseFS()
 		case *frozenFileSystem:
 			return wrapped.ioRootedPath(path)
 		case *frozenIdentityFS:
@@ -103,6 +139,91 @@ func statIOPath(fs vfs.FS, path tspath.RootedPath) tspath.RootedPath {
 			return path
 		}
 	}
+}
+
+func resolveStatIdentity(fsys vfs.FS, path tspath.RootedPath, info vfs.FileInfo) statIdentity {
+	if info == nil || utils.IsVirtualFileInfo(info) || bundled.IsBundled(path.AsString()) {
+		return statIdentity{}
+	}
+	if ident, ok := osNativeStatIdentity(info); ok {
+		return ident
+	}
+	if fsys != nil {
+		if resolved := fsys.Realpath(path); resolved != "" {
+			return statIdentity{
+				id: statFileID{
+					kind: statIDRealpath,
+					key:  fsys.CaseSensitivity().Canonicalize(resolved.AsString()),
+				},
+				hasID: true,
+			}
+		}
+	}
+	return statIdentity{}
+}
+
+// unwrapEmbeddedFileInfo peels decorator structs (value or pointer) that embed
+// an exported fs.FileInfo field so os.SameFile can inspect the underlying OS
+// metadata even when a VFS layer wraps Stat results.
+func unwrapEmbeddedFileInfo(info vfs.FileInfo) vfs.FileInfo {
+	for info != nil {
+		v := reflect.ValueOf(info)
+		if v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return nil
+			}
+			v = v.Elem()
+		}
+		if v.Kind() != reflect.Struct {
+			return info
+		}
+		var next vfs.FileInfo
+		for i := range v.NumField() {
+			field := v.Type().Field(i)
+			if !field.Anonymous {
+				continue
+			}
+			fv := v.Field(i)
+			if !fv.CanInterface() {
+				continue
+			}
+			if inner, ok := fv.Interface().(vfs.FileInfo); ok && inner != nil {
+				next = inner
+				break
+			}
+		}
+		if next == nil {
+			return info
+		}
+		info = next
+	}
+	return nil
+}
+
+func sameWindowsNativeFile(a, b vfs.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return os.SameFile(a, b)
+}
+
+func unlinkStatReverseIndex[K comparable](index map[K][]tspath.RootedPath, key K, target tspath.RootedPath) {
+	paths := index[key]
+	if len(paths) == 0 {
+		return
+	}
+	out := paths[:0]
+	for _, p := range paths {
+		if p != target {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		delete(index, key)
+		return
+	}
+	clear(paths[len(out):])
+	index[key] = out
 }
 
 func (f *parallelProgramFS) invalidateStat(path tspath.RootedPath) {
@@ -114,89 +235,46 @@ func (f *parallelProgramFS) invalidateStat(path tspath.RootedPath) {
 		generation.statMu.Unlock()
 		return
 	}
-	var knownID statFileID
-	var hasKnownID bool
-	if actual, ok := generation.statCache.Load(path); ok {
-		if entry := mustStatCacheEntry(actual); entry.hasID {
-			knownID, hasKnownID = entry.id, true
-		}
-	}
-	if !hasKnownID && ioTarget != path {
-		if actual, ok := generation.statCache.Load(ioTarget); ok {
-			if entry := mustStatCacheEntry(actual); entry.hasID {
-				knownID, hasKnownID = entry.id, true
-			}
-		}
-	}
-	needTargetStat := !hasKnownID && (len(generation.statPathsByID) > 0 || generation.statInFlight > 0)
+	needTargetStat := len(generation.statPathsByID) > 0 ||
+		len(generation.statWindowsByAttr) > 0 ||
+		generation.statInFlight > 0
 	if !needTargetStat {
-		generation.evictStatLocked(path, ioTarget, knownID, hasKnownID)
+		generation.evictStatLocked(path, ioTarget, statIdentity{})
 		generation.statMu.Unlock()
 		return
 	}
 	generation.statMu.Unlock()
 
-	targetID, hasTargetID := osStatFileID(f.FS, path, f.FS.Stat(path))
+	targetIdent := resolveStatIdentity(f.FS, path, f.FS.Stat(path))
 
 	generation.statMu.Lock()
-	generation.evictStatLocked(path, ioTarget, targetID, hasTargetID)
+	generation.evictStatLocked(path, ioTarget, targetIdent)
 	generation.statMu.Unlock()
 }
 
 func (g *parallelFSGeneration) evictStatLocked(
 	path tspath.RootedPath,
 	ioTarget tspath.RootedPath,
-	targetID statFileID,
-	hasTargetID bool,
+	targetIdent statIdentity,
 ) {
 	g.statSeq++
 	seq := g.statSeq
 
-	var ids [2]statFileID
-	idCount := 0
-	addID := func(id statFileID) {
-		for i := range idCount {
-			if ids[i] == id {
-				return
-			}
-		}
-		if idCount < len(ids) {
-			ids[idCount] = id
-			idCount++
-		}
-	}
-	if hasTargetID {
-		addID(targetID)
-	}
-
-	var ioRoots [2]tspath.RootedPath
-	ioRootCount := 0
-	addIORoot := func(root tspath.RootedPath) {
-		if root == "" {
+	evictOne := func(key tspath.RootedPath) {
+		prev, loaded := g.statCache.LoadAndDelete(key)
+		if !loaded {
 			return
 		}
-		for i := range ioRootCount {
-			if ioRoots[i] == root {
-				return
-			}
+		g.statCachedCount--
+		entry := mustStatCacheEntry(prev)
+		if entry.hasID {
+			unlinkStatReverseIndex(g.statPathsByID, entry.id, key)
 		}
-		if ioRootCount < len(ioRoots) {
-			ioRoots[ioRootCount] = root
-			ioRootCount++
+		if entry.windowsInfo != nil {
+			unlinkStatReverseIndex(g.statWindowsByAttr, entry.winAttr, key)
 		}
-	}
-	addIORoot(ioTarget)
-
-	evictOne := func(key tspath.RootedPath) {
-		if prev, loaded := g.statCache.LoadAndDelete(key); loaded {
-			g.statCachedCount--
-			entry := mustStatCacheEntry(prev)
-			if entry.hasID {
-				addID(entry.id)
-			}
-			if entry.ioPath != "" && entry.ioPath != key {
-				addIORoot(entry.ioPath)
-			}
+		if entry.ioPath != "" && entry.ioPath != key {
+			unlinkStatReverseIndex(g.statPathsByIOPath, entry.ioPath, key)
 		}
 	}
 
@@ -204,29 +282,31 @@ func (g *parallelFSGeneration) evictStatLocked(
 	if ioTarget != path {
 		evictOne(ioTarget)
 	}
-	for i := range ioRootCount {
-		root := ioRoots[i]
-		if aliases := g.statPathsByIOPath[root]; len(aliases) > 0 {
-			delete(g.statPathsByIOPath, root)
+	if aliases := g.statPathsByIOPath[ioTarget]; len(aliases) > 0 {
+		delete(g.statPathsByIOPath, ioTarget)
+		for _, alias := range aliases {
+			evictOne(alias)
+		}
+	}
+	if targetIdent.hasID {
+		if aliases := g.statPathsByID[targetIdent.id]; len(aliases) > 0 {
+			delete(g.statPathsByID, targetIdent.id)
 			for _, alias := range aliases {
 				evictOne(alias)
 			}
 		}
 	}
-	for i := range idCount {
-		id := ids[i]
-		if aliases := g.statPathsByID[id]; len(aliases) > 0 {
-			delete(g.statPathsByID, id)
-			for _, alias := range aliases {
-				evictOne(alias)
+	if targetIdent.windowsInfo != nil {
+		if candidates := g.statWindowsByAttr[targetIdent.winAttr]; len(candidates) > 0 {
+			var matched []tspath.RootedPath
+			for _, candidate := range candidates {
+				if actual, ok := g.statCache.Load(candidate); ok {
+					if sameWindowsNativeFile(mustStatCacheEntry(actual).windowsInfo, targetIdent.windowsInfo) {
+						matched = append(matched, candidate)
+					}
+				}
 			}
-		}
-	}
-	for i := range ioRootCount {
-		root := ioRoots[i]
-		if aliases := g.statPathsByIOPath[root]; len(aliases) > 0 {
-			delete(g.statPathsByIOPath, root)
-			for _, alias := range aliases {
+			for _, alias := range matched {
 				evictOne(alias)
 			}
 		}
@@ -237,16 +317,21 @@ func (g *parallelFSGeneration) evictStatLocked(
 			g.statPathEpoch = make(map[tspath.RootedPath]uint64)
 		}
 		g.statPathEpoch[path] = seq
-		for i := range ioRootCount {
-			g.statPathEpoch[ioRoots[i]] = seq
+		if ioTarget != "" {
+			g.statPathEpoch[ioTarget] = seq
 		}
-		if idCount > 0 {
+		if targetIdent.hasID {
 			if g.statIDEpoch == nil {
 				g.statIDEpoch = make(map[statFileID]uint64)
 			}
-			for i := range idCount {
-				g.statIDEpoch[ids[i]] = seq
-			}
+			g.statIDEpoch[targetIdent.id] = seq
+		}
+		if targetIdent.windowsInfo != nil {
+			g.statWindowsTouched = append(g.statWindowsTouched, windowsTouchedEntry{
+				seq:     seq,
+				winAttr: targetIdent.winAttr,
+				info:    targetIdent.windowsInfo,
+			})
 		}
 	}
 }
@@ -256,6 +341,8 @@ func (g *parallelFSGeneration) finishInFlightStatLocked() {
 	if g.statInFlight == 0 {
 		clear(g.statPathEpoch)
 		clear(g.statIDEpoch)
+		clear(g.statWindowsTouched)
+		g.statWindowsTouched = g.statWindowsTouched[:0]
 	}
 }
 
@@ -316,27 +403,48 @@ func (f *parallelProgramFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	}()
 
 	info := f.FS.Stat(path)
-	id, hasID := osStatFileID(f.FS, path, info)
-	ioPath := statIOPath(f.FS, path)
+	ident := resolveStatIdentity(f.FS, path, info)
+	ioPath := path
+	if !utils.IsVirtualFileInfo(info) {
+		ioPath = statIOPath(f.FS, path)
+	}
 
 	generation.statMu.Lock()
 	stale := generation.statPathEpoch[path] > startSeq ||
 		generation.statPathEpoch[ioPath] > startSeq ||
-		(hasID && generation.statIDEpoch[id] > startSeq)
+		(ident.hasID && generation.statIDEpoch[ident.id] > startSeq)
+	if !stale && ident.windowsInfo != nil {
+		for _, touched := range generation.statWindowsTouched {
+			if touched.seq > startSeq &&
+				touched.winAttr == ident.winAttr &&
+				sameWindowsNativeFile(ident.windowsInfo, touched.info) {
+				stale = true
+				break
+			}
+		}
+	}
 	if !stale {
 		if _, exists := generation.statCache.Load(path); !exists {
 			generation.statCache.Store(path, statCacheEntry{
-				info:   info,
-				ioPath: ioPath,
-				id:     id,
-				hasID:  hasID,
+				info:        info,
+				ioPath:      ioPath,
+				id:          ident.id,
+				windowsInfo: ident.windowsInfo,
+				winAttr:     ident.winAttr,
+				hasID:       ident.hasID,
 			})
 			generation.statCachedCount++
-			if hasID {
+			if ident.hasID {
 				if generation.statPathsByID == nil {
 					generation.statPathsByID = make(map[statFileID][]tspath.RootedPath)
 				}
-				generation.statPathsByID[id] = append(generation.statPathsByID[id], path)
+				generation.statPathsByID[ident.id] = append(generation.statPathsByID[ident.id], path)
+			}
+			if ident.windowsInfo != nil {
+				if generation.statWindowsByAttr == nil {
+					generation.statWindowsByAttr = make(map[windowsAttrKey][]tspath.RootedPath)
+				}
+				generation.statWindowsByAttr[ident.winAttr] = append(generation.statWindowsByAttr[ident.winAttr], path)
 			}
 			if ioPath != path {
 				if generation.statPathsByIOPath == nil {

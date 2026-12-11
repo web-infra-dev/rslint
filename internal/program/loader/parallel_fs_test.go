@@ -763,6 +763,18 @@ func TestParallelProgramFSLateLookupsDoNotOverwritePostMutationGeneration(t *tes
 	t.Run("late pre-Chtimes Stat does not overwrite post-Chtimes Stat token", func(t *testing.T) {
 		t.Parallel()
 
+		root := tspath.NormalizePath(t.TempDir())
+		realFile := tspath.ResolvePath(root, "real-marker")
+		if err := os.WriteFile(filepath.FromSlash(realFile), []byte("marker"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		markerStat := osvfs.FS().Stat(tspath.RootedPathFromAbsolute(realFile))
+		if markerStat == nil {
+			t.Fatal("expected real marker metadata")
+		}
+		_ = os.SameFile(markerStat, markerStat)
+		marker := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "marker"))
+
 		synctest.Test(t, func(t *testing.T) {
 			var (
 				mu        sync.Mutex
@@ -771,8 +783,8 @@ func TestParallelProgramFSLateLookupsDoNotOverwritePostMutationGeneration(t *tes
 				observed  = make(chan struct{})
 				resume    = make(chan struct{})
 			)
-			rootStat := osvfs.FS().Stat(tspath.RootedPathFromAbsolute("/"))
 			base := &parallelProgramTestFS{
+				FS: osvfs.FS(),
 				stat: func(tspath.RootedPath) vfs.FileInfo {
 					mu.Lock()
 					v := present
@@ -782,7 +794,7 @@ func TestParallelProgramFSLateLookupsDoNotOverwritePostMutationGeneration(t *tes
 						<-resume
 					}
 					if v {
-						return rootStat
+						return markerStat
 					}
 					return nil
 				},
@@ -792,23 +804,26 @@ func TestParallelProgramFSLateLookupsDoNotOverwritePostMutationGeneration(t *tes
 					mu.Unlock()
 					return nil
 				},
+				realpath: func(path tspath.RootedPath) tspath.RootedPath {
+					return path
+				},
 			}
 			programFS := newParallelProgramFS(base)
 			old := make(chan vfs.FileInfo, 1)
-			go func() { old <- programFS.Stat("/dir/marker") }()
+			go func() { old <- programFS.Stat(marker) }()
 			<-observed
 
 			now := time.Now()
-			if err := programFS.Chtimes("/dir/marker", now, now); err != nil {
+			if err := programFS.Chtimes(marker, now, now); err != nil {
 				close(resume)
 				t.Fatal(err)
 			}
-			afterTouch := programFS.Stat("/dir/marker")
+			afterTouch := programFS.Stat(marker)
 			close(resume)
 			if <-old != nil || afterTouch == nil {
 				t.Fatalf("invalid setup: afterTouch=%v", afterTouch)
 			}
-			if got := programFS.Stat("/dir/marker"); got == nil {
+			if got := programFS.Stat(marker); got == nil {
 				t.Fatal("late pre-Chtimes Stat overwrote post-Chtimes Stat entry")
 			}
 		})
@@ -1367,6 +1382,255 @@ func TestParallelProgramFSStatIdentityAndWrapperIsolation(t *testing.T) {
 		}
 		if got := realpathCalls.Load(); got != 0 {
 			t.Fatalf("Chtimes on marker triggered %d backing Realpath calls across cached OverlayVFS paths, want 0", got)
+		}
+	})
+
+	for _, kind := range []string{"symlink", "frozen-target"} {
+		t.Run("portable Sys==nil FileInfo refreshes alias/"+kind, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{"dep.ts": "export {};\n"})
+			physical := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "dep.ts"))
+			alias := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "alias.ts"))
+			base := bundled.WrapFS(osvfs.FS())
+			if kind == "symlink" {
+				if err := os.Symlink("dep.ts", filepath.FromSlash(alias.AsString())); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			} else {
+				var err error
+				base, err = WithFrozenIO(base, nil, []target.File{{
+					PathIdentity: rslintconfig.PathIdentity{
+						Path:                alias.AsString(),
+						CanonicalPath:       physical.AsString(),
+						CanonicalParentPath: root,
+					},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			initial := time.Unix(1700000000, 0)
+			updated := initial.Add(2 * time.Hour)
+			if err := base.Chtimes(physical, initial, initial); err != nil {
+				t.Fatal(err)
+			}
+			backing := &parallelProgramTestFS{
+				FS: base,
+				stat: func(path tspath.RootedPath) vfs.FileInfo {
+					info := base.Stat(path)
+					if info == nil {
+						return nil
+					}
+					return syntheticComparableFileInfo{
+						name:    info.Name(),
+						size:    info.Size(),
+						mode:    info.Mode(),
+						modTime: info.ModTime(),
+					}
+				},
+			}
+			session, programFS := openParallelSessionProgramFS(t, root, backing)
+			for _, p := range []tspath.RootedPath{alias, physical} {
+				info := programFS.Stat(p)
+				if info == nil || info.Sys() != nil || !info.ModTime().Equal(initial) {
+					t.Fatalf("initial portable Stat(%s) = %v, want %s", p, info, initial)
+				}
+			}
+			if err := session.FS().Chtimes(alias, updated, updated); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []tspath.RootedPath{alias, physical} {
+				info := programFS.Stat(p)
+				if info == nil || !info.ModTime().Equal(updated) {
+					t.Fatalf("post-Chtimes portable Stat(%s) = %v, want %s", p, info, updated)
+				}
+			}
+		})
+	}
+
+	for _, timing := range []string{"before-touch", "during-touch"} {
+		t.Run("redirected symlink invalidates live target/"+timing, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{"old.ts": "old", "new.ts": "new"})
+			alias := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "link.ts"))
+			oldPath := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "old.ts"))
+			newPath := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "new.ts"))
+			hostAlias := filepath.FromSlash(alias.AsString())
+			if err := os.Symlink("old.ts", hostAlias); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			base := bundled.WrapFS(osvfs.FS())
+			initial := time.Unix(1700000000, 0)
+			updated := initial.Add(2 * time.Hour)
+			for _, p := range []tspath.RootedPath{oldPath, newPath} {
+				if err := base.Chtimes(p, initial, initial); err != nil {
+					t.Fatal(err)
+				}
+			}
+			entered := make(chan struct{})
+			resume := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			defer unblock()
+
+			backing := base
+			if timing == "during-touch" {
+				backing = &parallelProgramTestFS{
+					FS: base,
+					chtimes: func(path tspath.RootedPath, a, m time.Time) error {
+						if path == alias {
+							close(entered)
+							<-resume
+						}
+						return base.Chtimes(path, a, m)
+					},
+				}
+			}
+			session, programFS := openParallelSessionProgramFS(t, root, backing)
+			oldFile := tspath.RootedFilePathFromPath(oldPath)
+			if !programFS.FileExists(oldFile) {
+				t.Fatal("expected old.ts to exist")
+			}
+			for _, p := range []tspath.RootedPath{oldPath, newPath, alias} {
+				if info := programFS.Stat(p); info == nil || !info.ModTime().Equal(initial) {
+					t.Fatalf("unexpected initial Stat(%s): %v", p, info)
+				}
+			}
+			redirectLink := func() {
+				if err := os.Remove(hostAlias); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("new.ts", hostAlias); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if timing == "before-touch" {
+				redirectLink()
+				if err := base.Remove(oldPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := session.FS().Chtimes(alias, updated, updated); err != nil {
+					t.Fatal(err)
+				}
+				if exists, hasStat := programFS.FileExists(oldFile), programFS.Stat(oldPath) != nil; !exists || !hasStat {
+					t.Fatalf("redirected link touch evicted former target old.ts: FileExists=%t Stat=%t", exists, hasStat)
+				}
+				if info := programFS.Stat(newPath); info == nil || !info.ModTime().Equal(updated) {
+					t.Fatalf("new target mtime after redirect = %v, want %s", info, updated)
+				}
+			} else {
+				done := make(chan error, 1)
+				go func() { done <- session.FS().Chtimes(alias, updated, updated) }()
+				<-entered
+				if info := programFS.Stat(alias); info == nil || !info.ModTime().Equal(initial) {
+					t.Fatalf("expected old mtime in flight, got %v", info)
+				}
+				redirectLink()
+				unblock()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if info := programFS.Stat(newPath); info == nil || !info.ModTime().Equal(updated) {
+					t.Fatalf("new target mtime after mid-Chtimes redirect = %v, want %s", info, updated)
+				}
+			}
+		})
+	}
+
+	t.Run("layered OverlayVFS over WithFrozenIO uses backend file identity and unwraps decorators", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		writeProgramBuildFixture(t, root, map[string]string{"target.ts": "real target"})
+		base := bundled.WrapFS(osvfs.FS())
+		alias := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "alias.ts"))
+		physical := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "target.ts"))
+		frozen, err := WithFrozenIO(base, nil, []target.File{{
+			PathIdentity: rslintconfig.PathIdentity{
+				Path:                alias.AsString(),
+				CanonicalPath:       physical.AsString(),
+				CanonicalParentPath: root,
+			},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeProgramBuildFixture(t, root, map[string]string{"alias.ts": "unrelated host file"})
+		backing := utils.NewOverlayVFS(frozen, nil)
+		initial := time.Unix(1700000000, 0)
+		updated := initial.Add(2 * time.Hour)
+		for _, p := range []tspath.RootedPath{alias, physical} {
+			if err := base.Chtimes(p, initial, initial); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rawTarget := base.Stat(physical)
+		wrappedA := &decoratedStatFileInfo{FileInfo: rawTarget}
+		wrappedB := taggedStatFileInfo{FileInfo: backing.Stat(alias), tags: []string{"layered"}}
+		if !sameWindowsNativeFile(unwrapEmbeddedFileInfo(wrappedA), unwrapEmbeddedFileInfo(wrappedB)) {
+			t.Fatal("expected unwrapEmbeddedFileInfo to preserve backend OS SameFile identity")
+		}
+		if sameWindowsNativeFile(unwrapEmbeddedFileInfo(base.Stat(alias)), unwrapEmbeddedFileInfo(wrappedB)) {
+			t.Fatal("expected unrelated host alias.ts and frozen target.ts to remain distinct")
+		}
+
+		session, programFS := openParallelSessionProgramFS(t, root, backing)
+		for _, p := range []tspath.RootedPath{alias, physical} {
+			if info := programFS.Stat(p); info == nil || !info.ModTime().Equal(initial) {
+				t.Fatalf("unexpected initial Stat(%s): %v", p, info)
+			}
+		}
+		if err := session.FS().Chtimes(alias, updated, updated); err != nil {
+			t.Fatal(err)
+		}
+		if info := programFS.Stat(physical); info == nil || !info.ModTime().Equal(updated) {
+			t.Fatalf("layered VFS physical Stat = %v, want %s", info, updated)
+		}
+	})
+
+	t.Run("reverse indexes clean up across 4 projected hard-link aliases", func(t *testing.T) {
+		const names = 4
+		root := tspath.NormalizePath(t.TempDir())
+		writeProgramBuildFixture(t, root, map[string]string{"hard-0.ts": "export {};\n"})
+		aliases := make([]tspath.RootedPath, names)
+		physical := make([]tspath.RootedPath, names)
+		files := make([]target.File, names)
+		for i := range names {
+			aliases[i] = tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, fmt.Sprintf("alias-%d.ts", i)))
+			physical[i] = tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, fmt.Sprintf("hard-%d.ts", i)))
+			if i > 0 {
+				if err := os.Link(filepath.FromSlash(physical[0].AsString()), filepath.FromSlash(physical[i].AsString())); err != nil {
+					t.Skipf("hard link unavailable: %v", err)
+				}
+			}
+			files[i] = target.File{
+				PathIdentity: rslintconfig.PathIdentity{
+					Path:                aliases[i].AsString(),
+					CanonicalPath:       physical[i].AsString(),
+					CanonicalParentPath: root,
+				},
+			}
+		}
+		frozen, err := WithFrozenIO(bundled.WrapFS(osvfs.FS()), nil, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, programFS := openParallelSessionProgramFS(t, root, frozen)
+		generation := programFS.(*parallelProgramFS).currentGeneration()
+		for round := range 16 {
+			for _, alias := range aliases {
+				if programFS.Stat(alias) == nil {
+					t.Fatalf("missing projected Stat(%s)", alias)
+				}
+			}
+			ts := time.Unix(1700000000+int64(round), 0)
+			if err := session.FS().Chtimes(aliases[0], ts, ts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		generation.statMu.Lock()
+		retained := len(generation.statPathsByID) + len(generation.statPathsByIOPath) + len(generation.statWindowsByAttr)
+		cachedCount := generation.statCachedCount
+		generation.statMu.Unlock()
+		if cachedCount != 0 || retained != 0 {
+			t.Fatalf("after eviction cachedCount=%d reverse-index buckets=%d, want both 0", cachedCount, retained)
 		}
 	})
 }
