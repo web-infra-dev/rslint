@@ -35,25 +35,40 @@ git submodule init --quiet -- "$submodule"
 commit=$(git rev-parse ":$submodule")
 retained_git_dir=$(git rev-parse --git-path "modules/$submodule")
 
-# Set when the worktree is empty and must be populated even if HEAD already
-# matches the pin.
+# Like `git submodule update --init`, never overwrite files in the directory:
+# only an empty worktree (nothing but .git, which also covers a retry after
+# an interrupted run) is populated with a forced checkout.
+mkdir -p "$submodule"
 populate=
+if [[ -z "$(find "$submodule" -mindepth 1 -maxdepth 1 ! -name .git -print -quit)" ]]; then
+  populate=1
+fi
 if [[ ! -e "$submodule/.git" ]]; then
-  mkdir -p "$submodule"
   if [[ -d "$retained_git_dir" ]]; then
     # `git submodule deinit` keeps the repository under the git directory.
     # Move it back in place so it is configured and has the pin before
-    # anything is checked out; absorbgitdirs below restores the layout.
+    # anything is checked out; absorbgitdirs below restores the layout. Its
+    # relative core.worktree (in config or, with per-worktree configuration,
+    # config.worktree) would be wrong here, so drop it first.
     mv "$retained_git_dir" "$submodule/.git"
-    git -C "$submodule" config --unset core.worktree || true
+    for config in "$submodule/.git/config" "$submodule/.git/config.worktree"; do
+      if [[ -f "$config" ]]; then
+        git config --file "$config" --unset-all core.worktree || true
+      fi
+    done
   else
+    # An initial checkout overwrites untracked files, so refuse a non-empty
+    # directory like the clone in `git submodule update --init` does.
+    if [[ -z "$populate" ]]; then
+      echo "error: $submodule has files but no repository; move them away first" >&2
+      exit 1
+    fi
     git -C "$submodule" init --quiet
     # Track only the default branch without tags, like the single-branch
     # clone `git submodule update --init --depth 1` makes, so a later plain
     # fetch does not download every upstream branch and tag.
     git -C "$submodule" remote add --no-tags -t main origin "$(git config "submodule.$submodule.url")"
   fi
-  populate=1
 fi
 
 # Configure the checkout pattern before checking anything out. Patterns go
