@@ -159,6 +159,43 @@ type IgnorePattern struct {
 	GitContentsOnly  bool
 }
 
+func compileIgnorePatternGlob(pattern IgnorePattern) compiledGlob {
+	glob := pattern.Glob
+	if pattern.CaseInsensitive {
+		glob = strings.ToLower(glob)
+	}
+	return compileDoublestarGlob(glob)
+}
+
+func compileIgnorePatternGlobs(patterns []IgnorePattern) []compiledGlob {
+	firstCompiledIndex := -1
+	var firstCompiled compiledGlob
+	for i := range patterns {
+		cg := compileIgnorePatternGlob(patterns[i])
+		if cg.kind != compiledGlobFallback {
+			firstCompiledIndex = i
+			firstCompiled = cg
+			break
+		}
+	}
+	if firstCompiledIndex < 0 {
+		return nil
+	}
+	compiled := make([]compiledGlob, len(patterns))
+	for i := range firstCompiledIndex {
+		glob := patterns[i].Glob
+		if patterns[i].CaseInsensitive {
+			glob = strings.ToLower(glob)
+		}
+		compiled[i] = compiledGlob{kind: compiledGlobFallback, prefix: glob}
+	}
+	compiled[firstCompiledIndex] = firstCompiled
+	for i := firstCompiledIndex + 1; i < len(patterns); i++ {
+		compiled[i] = compileIgnorePatternGlob(patterns[i])
+	}
+	return compiled
+}
+
 // ParseIgnorePattern parses one raw ignore string (user config or a
 // gitignore-converted glob) into the structured form. This is the SINGLE place
 // that derives directory role / negation from the string; downstream code reads
@@ -186,24 +223,27 @@ type IgnorePattern struct {
 //     absolute dir path. (A literal empty / `!`-only pattern is the none case,
 //     so the empty guard keys on body == "", not Glob == "".)
 func ParseIgnorePattern(raw string) IgnorePattern {
-	p := IgnorePattern{}
-	body := raw
-	if strings.HasPrefix(body, "!") {
-		p.Negated = true
-		body = body[1:]
-	}
-	p.Glob = normalizePattern(body)
+	body, negated := strings.CutPrefix(raw, "!")
+	return parseIgnorePatternBody(body, negated, normalizePattern(body))
+}
+
+func parseIgnorePatternBody(body string, negated bool, glob string) IgnorePattern {
+	var kind dirKind
 	switch {
 	case body == "":
-		p.Kind = dirNone
+		kind = dirNone
 	case strings.HasSuffix(body, "/**/*"):
-		p.Kind = dirFileLevelCover
+		kind = dirFileLevelCover
 	case strings.HasSuffix(body, "/*") && !strings.HasSuffix(body, "/**"):
-		p.Kind = dirNone
+		kind = dirNone
 	default:
-		p.Kind = dirAbsoluteBlock
+		kind = dirAbsoluteBlock
 	}
-	return p
+	return IgnorePattern{
+		Glob:    glob,
+		Negated: negated,
+		Kind:    kind,
+	}
 }
 
 // ParseIgnorePatterns parses a list of raw ignore strings. Prefer parsing once
@@ -241,6 +281,14 @@ func (path *fileMatchPath) isIgnored(patterns []IgnorePattern) bool {
 // its own target-relative path, while later matches still override earlier
 // segments exactly as one flat ordered list would.
 func (path *fileMatchPath) applyIgnorePatterns(patterns []IgnorePattern, ignored bool) bool {
+	return path.applyIgnorePatternsCompiled(patterns, nil, ignored)
+}
+
+func (path *fileMatchPath) applyIgnorePatternsCompiled(
+	patterns []IgnorePattern,
+	compiled []compiledGlob,
+	ignored bool,
+) bool {
 	if len(patterns) == 0 {
 		return ignored
 	}
@@ -254,14 +302,15 @@ func (path *fileMatchPath) applyIgnorePatterns(patterns []IgnorePattern, ignored
 		normalizedPath = normalizePathWithCaseSensitivity(path.original, path.cwd, false)
 		unixPath = strings.ReplaceAll(normalizedPath, "\\", "/")
 	}
-	return applyFileIgnorePatternsNormalized(normalizedPath, unixPath, patterns, ignored)
+	return applyFileIgnorePatternsNormalizedCompiled(normalizedPath, unixPath, patterns, compiled, ignored)
 }
 
-// applyIgnorePatternGroup evaluates one pre-grouped segment against a single
+// applyIgnorePatternGroupCompiled evaluates one pre-grouped segment against a single
 // target coordinate. Collected Git rules share one path-state evaluation;
 // authored rules retain their ordered last-match-wins behavior.
-func applyIgnorePatternGroup(
+func applyIgnorePatternGroupCompiled(
 	patterns []IgnorePattern,
+	compiled []compiledGlob,
 	normalizedPath string,
 	unixPath string,
 	ignored bool,
@@ -271,20 +320,19 @@ func applyIgnorePatternGroup(
 	}
 	if patterns[0].GitPattern {
 		gitState := newGitIgnorePathState(unixPath)
-		groupIgnored := gitState.evaluate(patterns)
+		groupIgnored := gitState.evaluateCompiled(patterns, compiled)
 		if gitState.matched {
 			return groupIgnored
 		}
 		return ignored
 	}
 	for index := range patterns {
-		pattern := patterns[index]
-		matched := ignorePatternMatches(pattern, normalizedPath)
+		matched := ignorePatternMatchesAt(patterns, compiled, index, normalizedPath)
 		if !matched && unixPath != normalizedPath {
-			matched = ignorePatternMatches(pattern, unixPath)
+			matched = ignorePatternMatchesAt(patterns, compiled, index, unixPath)
 		}
 		if matched {
-			ignored = !pattern.Negated
+			ignored = !patterns[index].Negated
 		}
 	}
 	return ignored
@@ -325,16 +373,33 @@ func ignorePatternMatches(pattern IgnorePattern, path string) bool {
 	return utils.MatchGlob(glob, path)
 }
 
+func ignorePatternMatchesAt(patterns []IgnorePattern, compiled []compiledGlob, index int, path string) bool {
+	pattern := patterns[index]
+	if index < len(compiled) {
+		if pattern.CaseInsensitive {
+			path = strings.ToLower(path)
+		}
+		return compiled[index].match(path)
+	}
+	return ignorePatternMatches(pattern, path)
+}
+
 // isFileIgnoredSimple is the cwd-unavailable fallback (matches the raw path).
 func isFileIgnoredSimple(filePath string, patterns []IgnorePattern) bool {
 	return isFileIgnoredNormalized(filePath, strings.ReplaceAll(filePath, "\\", "/"), patterns)
 }
 
 func isFileIgnoredNormalized(path string, unixPath string, patterns []IgnorePattern) bool {
-	return applyFileIgnorePatternsNormalized(path, unixPath, patterns, false)
+	return applyFileIgnorePatternsNormalizedCompiled(path, unixPath, patterns, nil, false)
 }
 
-func applyFileIgnorePatternsNormalized(path string, unixPath string, patterns []IgnorePattern, ignored bool) bool {
+func applyFileIgnorePatternsNormalizedCompiled(
+	path string,
+	unixPath string,
+	patterns []IgnorePattern,
+	compiled []compiledGlob,
+	ignored bool,
+) bool {
 	for index := 0; index < len(patterns); {
 		p := patterns[index]
 		if p.GitPattern {
@@ -342,17 +407,21 @@ func applyFileIgnorePatternsNormalized(path string, unixPath string, patterns []
 			for end < len(patterns) && patterns[end].GitPattern {
 				end++
 			}
+			var subCompiled []compiledGlob
+			if len(compiled) >= end {
+				subCompiled = compiled[index:end]
+			}
 			gitState := newGitIgnorePathState(unixPath)
-			groupIgnored := gitState.evaluate(patterns[index:end])
+			groupIgnored := gitState.evaluateCompiled(patterns[index:end], subCompiled)
 			if gitState.matched {
 				ignored = groupIgnored
 			}
 			index = end
 			continue
 		}
-		matched := ignorePatternMatches(p, path)
+		matched := ignorePatternMatchesAt(patterns, compiled, index, path)
 		if !matched && unixPath != path {
-			matched = ignorePatternMatches(p, unixPath)
+			matched = ignorePatternMatchesAt(patterns, compiled, index, unixPath)
 		}
 		if matched {
 			ignored = !p.Negated
@@ -413,19 +482,27 @@ func newGitIgnorePathState(path string) gitIgnorePathState {
 	}
 }
 
-func (state *gitIgnorePathState) evaluate(patterns []IgnorePattern) bool {
+func (state *gitIgnorePathState) evaluateCompiled(patterns []IgnorePattern, compiled []compiledGlob) bool {
 	for index := len(patterns) - 1; index >= 0 && state.unresolved > 0; index-- {
-		if state.apply(&patterns[index]) {
+		if state.applyAt(patterns, compiled, index) {
 			return true
 		}
 	}
 	return false
 }
 
-// apply reports whether pattern is the final positive decision for any still
+func (state *gitIgnorePathState) applyAt(patterns []IgnorePattern, compiled []compiledGlob, index int) bool {
+	var cg *compiledGlob
+	if index < len(compiled) {
+		cg = &compiled[index]
+	}
+	return state.applyCompiled(&patterns[index], cg)
+}
+
+// applyCompiled reports whether pattern is the final positive decision for any still
 // unresolved path node. That is enough to ignore the target immediately:
 // reverse traversal guarantees no earlier rule can override that node.
-func (state *gitIgnorePathState) apply(pattern *IgnorePattern) bool {
+func (state *gitIgnorePathState) applyCompiled(pattern *IgnorePattern, compiled *compiledGlob) bool {
 	if state.fileDepth < 0 {
 		return false
 	}
@@ -438,14 +515,14 @@ func (state *gitIgnorePathState) apply(pattern *IgnorePattern) bool {
 	}
 
 	if basenameGlob, ok := gitIgnoreRootBasenameGlob(pattern); ok {
-		return state.applyRootBasename(pattern, path, basenameGlob)
+		return state.applyRootBasename(pattern, compiled, path, basenameGlob)
 	}
 
 	// A non-directory-only rule may name the target file itself. Its subtree
 	// projection separately tells us whether any ancestor can match.
 	if !pattern.GitDirectoryOnly &&
 		!state.depthResolved(state.fileDepth) &&
-		gitIgnorePatternMatchesNode(pattern, path) {
+		gitIgnorePatternMatchesNode(pattern, compiled, path) {
 		if state.applyDepth(state.fileDepth, pattern.Negated) {
 			return true
 		}
@@ -457,7 +534,7 @@ func (state *gitIgnorePathState) apply(pattern *IgnorePattern) bool {
 	// Glob is the node pattern's conservative subtree projection. One match
 	// against the complete target cheaply rejects the overwhelmingly common
 	// case where this rule cannot name any ancestor.
-	if !utils.MatchGlob(pattern.Glob, path) {
+	if !gitProjectionMatches(pattern, compiled, path) {
 		return false
 	}
 
@@ -465,7 +542,7 @@ func (state *gitIgnorePathState) apply(pattern *IgnorePattern) bool {
 	for depth := state.fileDepth - 1; depth >= 0 && end >= 0; depth-- {
 		node := path[:end]
 		if !state.depthResolved(depth) &&
-			gitIgnorePatternMatchesNode(pattern, node) {
+			gitIgnorePatternMatchesNode(pattern, compiled, node) {
 			if state.applyDepth(depth, pattern.Negated) {
 				return true
 			}
@@ -494,7 +571,7 @@ func gitIgnoreRootBasenameGlob(pattern *IgnorePattern) (string, bool) {
 	return glob, glob != "" && !strings.Contains(glob, "/")
 }
 
-func (state *gitIgnorePathState) applyRootBasename(pattern *IgnorePattern, path string, glob string) bool {
+func (state *gitIgnorePathState) applyRootBasename(pattern *IgnorePattern, compiled *compiledGlob, path string, glob string) bool {
 	var end int
 	depth := state.fileDepth
 	if pattern.GitDirectoryOnly {
@@ -522,7 +599,7 @@ func (state *gitIgnorePathState) applyRootBasename(pattern *IgnorePattern, path 
 	// matching entirely. Wildcard components first use the subtree projection
 	// to reject non-matches, then inspect only the candidate's ancestors.
 	literal := !strings.ContainsAny(glob, "*?[{")
-	if !literal && !utils.MatchGlob(pattern.Glob, path) {
+	if !literal && !gitProjectionMatches(pattern, compiled, path) {
 		return false
 	}
 	for depth >= 0 && state.unresolved > 0 {
@@ -585,12 +662,19 @@ func (state *gitIgnorePathState) resolveDepth(depth int) {
 	state.resolvedDepthsOverflow[index] = true
 }
 
-func gitIgnorePatternMatchesNode(pattern *IgnorePattern, path string) bool {
+func gitProjectionMatches(pattern *IgnorePattern, compiled *compiledGlob, path string) bool {
+	if compiled != nil {
+		return compiled.match(path)
+	}
+	return utils.MatchGlob(pattern.Glob, path)
+}
+
+func gitIgnorePatternMatchesNode(pattern *IgnorePattern, compiled *compiledGlob, path string) bool {
 	if pattern.GitContentsOnly {
 		// Glob is NodeGlob with a required final component (/**/*), which
 		// expresses Git's true trailing-/** semantics without ambiguity when
 		// an earlier doublestar can match the same complete path.
-		return utils.MatchGlob(pattern.Glob, path)
+		return gitProjectionMatches(pattern, compiled, path)
 	}
 	return utils.MatchGlob(gitIgnoreNodeGlob(pattern), path)
 }
@@ -608,6 +692,10 @@ func gitIgnoreNodeGlob(pattern *IgnorePattern) string {
 // `!` and file-level patterns are excluded by Kind. Shared by GetConfigForFile
 // (lint) and canPruneDir (walk).
 func isDirAbsolutelyBlocked(dirPath string, patterns []IgnorePattern) bool {
+	return isDirAbsolutelyBlockedCompiled(dirPath, patterns, nil)
+}
+
+func isDirAbsolutelyBlockedCompiled(dirPath string, patterns []IgnorePattern, compiled []compiledGlob) bool {
 	var candidates []string
 	firstPattern := true
 	for i := range patterns {
@@ -620,7 +708,7 @@ func isDirAbsolutelyBlocked(dirPath string, patterns []IgnorePattern) bool {
 		// directory pattern would otherwise repeat every synthetic `/x` value.
 		if firstPattern {
 			firstPattern = false
-			if directoryPatternAbsolutelyBlocks(p, dirPath) {
+			if directoryPatternAbsolutelyBlocks(patterns, compiled, i, dirPath) {
 				return true
 			}
 			continue
@@ -629,7 +717,7 @@ func isDirAbsolutelyBlocked(dirPath string, patterns []IgnorePattern) bool {
 			candidates = directoryBlockCandidates(dirPath, 0)
 		}
 		for _, candidate := range candidates {
-			if ignorePatternMatches(p, candidate) {
+			if ignorePatternMatchesAt(patterns, compiled, i, candidate) {
 				return true
 			}
 		}
@@ -637,13 +725,15 @@ func isDirAbsolutelyBlocked(dirPath string, patterns []IgnorePattern) bool {
 	return false
 }
 
-func directoryPatternAbsolutelyBlocks(pattern IgnorePattern, dirPath string) bool {
-	if ignorePatternMatches(pattern, dirPath) || ignorePatternMatches(pattern, dirPath+"/x") {
+func directoryPatternAbsolutelyBlocks(patterns []IgnorePattern, compiled []compiledGlob, index int, dirPath string) bool {
+	if ignorePatternMatchesAt(patterns, compiled, index, dirPath) ||
+		ignorePatternMatchesAt(patterns, compiled, index, dirPath+"/x") {
 		return true
 	}
 	for slash := strings.IndexByte(dirPath, '/'); slash >= 0; {
 		partial := dirPath[:slash]
-		if ignorePatternMatches(pattern, partial) || ignorePatternMatches(pattern, partial+"/x") {
+		if ignorePatternMatchesAt(patterns, compiled, index, partial) ||
+			ignorePatternMatchesAt(patterns, compiled, index, partial+"/x") {
 			return true
 		}
 		next := strings.IndexByte(dirPath[slash+1:], '/')
@@ -663,6 +753,15 @@ func isDirAbsolutelyBlockedAboveFloor(
 	patterns []IgnorePattern,
 	minimumDepth int,
 ) bool {
+	return isDirAbsolutelyBlockedAboveFloorCompiled(dirPath, patterns, nil, minimumDepth)
+}
+
+func isDirAbsolutelyBlockedAboveFloorCompiled(
+	dirPath string,
+	patterns []IgnorePattern,
+	compiled []compiledGlob,
+	minimumDepth int,
+) bool {
 	var candidates []string
 	for i := range patterns {
 		pattern := patterns[i]
@@ -673,7 +772,7 @@ func isDirAbsolutelyBlockedAboveFloor(
 			candidates = directoryBlockCandidates(dirPath, minimumDepth)
 		}
 		for _, candidate := range candidates {
-			if ignorePatternMatches(pattern, candidate) {
+			if ignorePatternMatchesAt(patterns, compiled, i, candidate) {
 				return true
 			}
 		}
@@ -719,13 +818,17 @@ func canPruneDir(dirPath string, patterns []IgnorePattern, neg negReach) bool {
 	if neg.overlaps(dirPath) {
 		return false
 	}
+	var probe string
 	for i := range patterns {
 		p := patterns[i]
 		if p.Negated || p.Kind != dirFileLevelCover {
 			continue
 		}
+		if probe == "" {
+			probe = dirPath + "/x"
+		}
 		// File-level `X/**/*` never matches the bare directory; probe `dir/x`.
-		if ignorePatternMatches(p, dirPath+"/x") {
+		if ignorePatternMatches(p, probe) {
 			return true
 		}
 	}

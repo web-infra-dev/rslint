@@ -900,8 +900,9 @@ func extractConfigIgnores(config RslintConfig) []IgnorePattern {
 // by tsconfig membership instead.
 func (config RslintConfig) IsFileIgnored(filePath string, cwd string) bool {
 	if configNeedsTargetResolver(config) {
-		return NewGlobalIgnoreMatcher(config, cwd, nil).
-			IgnoresFile(PathIdentity{Path: filePath})
+		return GlobalIgnoreMatcher{
+			resolver: newOneShotGlobalIgnoreTargetResolver(config, cwd),
+		}.IgnoresFile(PathIdentity{Path: filePath})
 	}
 	patterns := extractConfigIgnores(config)
 	if len(patterns) == 0 {
@@ -1100,6 +1101,8 @@ const (
 	compiledGlobAnyDepthSuffix
 	compiledGlobAnyDepthBasename
 	compiledGlobDirAnyDepthSuffix
+	compiledGlobAnyDepthSubtree
+	compiledGlobAnyDepthDirSuffix
 )
 
 // compiledGlob precompiles common normalized doublestar patterns into
@@ -1131,9 +1134,23 @@ func compileDoublestarGlob(normalizedPattern string) compiledGlob {
 		}
 	}
 	if strings.HasPrefix(normalizedPattern, "**/") {
-		base := normalizedPattern[3:]
-		if base != "" && !strings.ContainsRune(base, '/') && isExactDoublestarLiteral(base) {
-			return compiledGlob{kind: compiledGlobAnyDepthBasename, suffix: base}
+		rest := normalizedPattern[3:]
+		if rest != "" && !strings.ContainsRune(rest, '/') && isExactDoublestarLiteral(rest) {
+			return compiledGlob{kind: compiledGlobAnyDepthBasename, suffix: rest}
+		}
+		if strings.HasSuffix(rest, "/**") {
+			lit := rest[:len(rest)-3]
+			if lit != "" && !strings.HasPrefix(lit, "/") && !strings.HasSuffix(lit, "/") && isExactDoublestarLiteral(lit) {
+				return compiledGlob{kind: compiledGlobAnyDepthSubtree, prefix: lit}
+			}
+		}
+		if idx := strings.Index(rest, "/**/*"); idx > 0 {
+			lit := rest[:idx]
+			suffix := rest[idx+5:]
+			if !strings.HasPrefix(lit, "/") && !strings.HasSuffix(lit, "/") && !strings.ContainsRune(suffix, '/') &&
+				isExactDoublestarLiteral(lit) && isExactDoublestarLiteral(suffix) {
+				return compiledGlob{kind: compiledGlobAnyDepthDirSuffix, prefix: lit, suffix: suffix}
+			}
 		}
 	}
 	if strings.HasPrefix(normalizedPattern, "*") {
@@ -1180,9 +1197,39 @@ func (g compiledGlob) match(candidate string) bool {
 			return false
 		}
 		return strings.HasSuffix(candidate[len(g.prefix)+1:], g.suffix)
+	case compiledGlobAnyDepthSubtree:
+		return hasAnyDepthSegmentMatch(candidate, len(candidate), g.prefix, false)
+	case compiledGlobAnyDepthDirSuffix:
+		minAfter := max(1, len(g.suffix))
+		if len(candidate) < len(g.prefix)+1+minAfter || !strings.HasSuffix(candidate, g.suffix) {
+			return false
+		}
+		return hasAnyDepthSegmentMatch(candidate, len(candidate)-1-minAfter, g.prefix, true)
 	default:
 		return utils.MatchGlob(g.prefix, candidate)
 	}
+}
+
+func hasAnyDepthSegmentMatch(candidate string, searchEnd int, lit string, requireTrailingSlash bool) bool {
+	for offset := 0; offset <= searchEnd-len(lit); {
+		idx := strings.Index(candidate[offset:searchEnd], lit)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		if pos == 0 || candidate[pos-1] == '/' {
+			end := pos + len(lit)
+			if (!requireTrailingSlash && end == len(candidate)) || (end < len(candidate) && candidate[end] == '/') {
+				return true
+			}
+		}
+		nextSlash := strings.IndexByte(candidate[pos:searchEnd], '/')
+		if nextSlash < 0 {
+			return false
+		}
+		offset = pos + nextSlash + 1
+	}
+	return false
 }
 
 const maxExpandedSelectorAlts = 32
