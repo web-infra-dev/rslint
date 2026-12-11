@@ -158,7 +158,7 @@ func TestSchemaVisitorKeysMatchNodeContract(t *testing.T) {
 		}
 	}
 	slices.Sort(drift)
-	t.Fatalf("%s drifted from the Go schemas:\n%s\nregenerate it with RSLINT_UPDATE_VISITOR_KEYS=1 go test ./internal/languages/js/estree -run '^TestSchemaVisitorKeysMatchNodeContract$'", frameVisitorKeysPath, strings.Join(drift, "\n"))
+	t.Fatalf("%s drifted from the Go schemas:\n%s\nregenerate it with RSLINT_UPDATE_VISITOR_KEYS=1 go test ./internal/languages/js/estree -run '^TestSchemaVisitorKeysMatchNodeContract$' && pnpm exec rs fmt internal/languages/js/estree/testdata/frame_visitor_keys.json", frameVisitorKeysPath, strings.Join(drift, "\n"))
 }
 
 func TestSupportedSyntaxAndFrameOwnership(t *testing.T) {
