@@ -37,9 +37,10 @@ func reclaimableTargetPaths(files []target.File) []string {
 }
 
 type targetedProjectSlot struct {
-	parseOnce sync.Once
-	config    *tsoptions.ParsedCommandLine
-	parseErr  error
+	parseOnce  sync.Once
+	config     *tsoptions.ParsedCommandLine
+	configDeps []string
+	parseErr   error
 
 	rootFilesOnce sync.Once
 	rootFiles     *lintprogram.RootFileIndex
@@ -170,8 +171,9 @@ func (execution *targetedProjectExecution) parse(index int) (*targetedProjectSlo
 	spec := execution.plan.specs[index]
 	slot.parseOnce.Do(func() {
 		slot.config = spec.parsed
+		slot.configDeps = spec.configDeps
 		if slot.config == nil {
-			slot.config, slot.parseErr = execution.session.context.parseConfig(
+			slot.config, slot.configDeps, slot.parseErr = execution.session.context.parseConfigWithDeps(
 				spec.programCwd,
 				spec.tsconfigPath,
 			)
@@ -370,7 +372,7 @@ func (execution *targetedProjectExecution) projectSet(
 		set.configOrders = append(set.configOrders, execution.plan.specs[index].configOrders)
 		projectSetIndexByPlanIndex[index] = len(set.compilerPrograms) - 1
 	}
-	set.programs = lintprogram.NewOwnedFromCompilers(set.compilerPrograms)
+	set.programs = execution.session.wrapCompilerPrograms(set.compilerPrograms)
 	for targetIndex, projectIndex := range directProjectByTarget {
 		if projectIndex < 0 || targetIndex >= len(targets) {
 			continue
@@ -459,7 +461,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 
 	oneShot := request.OneShot && request.Scope != AllDeclared
 	execution.oneShot = oneShot
-	hasCachedOwners := fallback != nil && fallback.execution != nil && fallback.hasOwners
+	hasCachedOwners := fallback != nil && fallback.hasOwners
 	if hasCachedOwners {
 		groups = fallback.groups
 		directProjectByTarget = fallback.rootOwners
@@ -560,6 +562,29 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 	set := execution.projectSet(keep, directProjectByTarget, targetPlan.Files)
 	if oneShot && len(set.programs) > 0 {
 		execution.configureReclaimablePools(&set, groups, keep, directProjectByTarget, rejectedRoots, targetPlan.Files)
+	}
+	if fallback == nil && s != nil && s.reuseState != nil &&
+		s.reuseState.projectPlan == nil && s.context != nil {
+		reusablePlan := plan
+		if len(plan.specs) > 0 {
+			specs := make([]projectSpec, len(plan.specs))
+			copy(specs, plan.specs)
+			for i := range specs {
+				if specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
+					specs[i].parsed = execution.slots[i].config
+					specs[i].configDeps = execution.slots[i].configDeps
+				}
+			}
+			reusablePlan.specs = specs
+		}
+		s.storeReusableProjectPlan(
+			request,
+			reusablePlan,
+			true,
+			groups,
+			append([]int(nil), directProjectByTarget...),
+			nil,
+		)
 	}
 	return set, nil
 }

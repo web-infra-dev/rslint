@@ -637,3 +637,124 @@ func attachmentFrameText(t *testing.T, attachments []ipc.Attachment) string {
 	data := *values[0].Bytes
 	return estree.SourceText(t, data)
 }
+
+func TestHandleLint_FixMultiProjectPreservesUntouchedDiagnosticsAndEncodedASTs(t *testing.T) {
+	dir := t.TempDir()
+	for rel, content := range map[string]string{
+		"pkg-a/tsconfig.json": `{"files":["a.ts","helper.ts"]}`,
+		"pkg-a/a.ts":          "import { helper } from './helper';\nexport let items: Array<string> = [helper];\n",
+		"pkg-a/helper.ts":     "export const helper = 'ok';\n",
+		"pkg-b/tsconfig.json": `{"files":["b.ts"]}`,
+		"pkg-b/b.ts":          "export const untouched: any = 1;\n",
+	} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	config := json.RawMessage(`[{
+		"files": ["pkg-a/**/*.ts", "pkg-b/**/*.ts"],
+		"languageOptions": { "parserOptions": { "project": ["./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"] } },
+		"plugins": ["@typescript-eslint"],
+		"rules": {
+			"prefer-const": "error",
+			"@typescript-eslint/array-type": "error",
+			"@typescript-eslint/no-explicit-any": "error"
+		}
+	}]`)
+
+	response, err := (&Handler{}).HandleLint(api.LintRequest{
+		Config:                    config,
+		ConfigDirectory:           dir,
+		WorkingDirectory:          dir,
+		Fix:                       true,
+		IncludeEncodedSourceFiles: true,
+	})
+	if err != nil {
+		t.Fatalf("HandleLint: %v", err)
+	}
+	wantFixed := "import { helper } from './helper';\nexport const items: string[] = [helper];\n"
+	if got := response.Output["pkg-a/a.ts"]; got != wantFixed {
+		t.Fatalf("pkg-a/a.ts fixed output = %q, want %q", got, wantFixed)
+	}
+	if len(response.Diagnostics) != 1 || response.Diagnostics[0].FilePath != "pkg-b/b.ts" ||
+		response.Diagnostics[0].RuleName != "@typescript-eslint/no-explicit-any" {
+		t.Fatalf("final diagnostics = %+v, want single pkg-b/b.ts no-explicit-any error", response.Diagnostics)
+	}
+	for _, rel := range []string{"pkg-a/a.ts", "pkg-a/helper.ts", "pkg-b/b.ts"} {
+		if len(response.EncodedSourceFiles[rel]) == 0 {
+			t.Fatalf("missing encoded AST for %s after multi-round fix", rel)
+		}
+	}
+}
+
+func TestHandleLint_FixSymlinkedNpmignoreReevaluatesUnpublishedBin(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rel, content := range map[string]string{
+		"package.json":   `{"name":"fixture-pkg","version":"1.0.0","bin":"./globalThis.js"}`,
+		"ignore-list.js": "global.js\n",
+		"globalThis.js":  "#!/usr/bin/env node\nexport const cli = 1;\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(dir, "ignore-list.js"), filepath.Join(dir, ".npmignore")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	config := json.RawMessage(`[{
+		"files": ["**/*.js"],
+		"plugins": ["unicorn", "node"],
+		"rules": {
+			"unicorn/prefer-global-this": "error",
+			"node/no-unpublished-bin": "error"
+		}
+	}]`)
+
+	fixResp, err := (&Handler{}).HandleLint(api.LintRequest{
+		Config:           config,
+		ConfigDirectory:  dir,
+		WorkingDirectory: dir,
+		Fix:              true,
+	})
+	if err != nil {
+		t.Fatalf("HandleLint(Fix: true): %v", err)
+	}
+	if got := fixResp.Output["ignore-list.js"]; got != "globalThis.js\n" {
+		t.Fatalf("fixed ignore-list.js = %q, want %q", got, "globalThis.js\n")
+	}
+
+	// Compare autofix final diagnostics against a fresh lint of the fixed state.
+	freshResp, err := (&Handler{}).HandleLint(api.LintRequest{
+		Config:           config,
+		ConfigDirectory:  dir,
+		WorkingDirectory: dir,
+		Files: []string{
+			filepath.Join(dir, "ignore-list.js"),
+			filepath.Join(dir, "globalThis.js"),
+		},
+		FileContents: map[string]string{
+			filepath.Join(dir, "ignore-list.js"): "globalThis.js\n",
+		},
+		Fix: false,
+	})
+	if err != nil {
+		t.Fatalf("HandleLint(Fix: false): %v", err)
+	}
+	if len(freshResp.Diagnostics) != 1 || freshResp.Diagnostics[0].RuleName != "node/no-unpublished-bin" {
+		t.Fatalf("fresh lint diagnostics = %+v, want 1 node/no-unpublished-bin diagnostic", freshResp.Diagnostics)
+	}
+	if len(fixResp.Diagnostics) != len(freshResp.Diagnostics) ||
+		fixResp.Diagnostics[0].RuleName != freshResp.Diagnostics[0].RuleName ||
+		fixResp.Diagnostics[0].FilePath != freshResp.Diagnostics[0].FilePath {
+		t.Fatalf("autofix diagnostics = %+v, want parity with fresh lint = %+v", fixResp.Diagnostics, freshResp.Diagnostics)
+	}
+}

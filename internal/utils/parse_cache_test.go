@@ -1199,3 +1199,91 @@ func TestParseCacheBindsBeforePublishAndHandlesNonTSExtensions(t *testing.T) {
 		t.Fatalf("WithSourceSnapshots script.custom = %v, want ScriptKindTS", standaloneCustom)
 	}
 }
+
+func TestOverlayParseCache_SharesUnchangedDiskSnapshotsAndEvictsSupersededASTs(t *testing.T) {
+	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
+	baseFS := newReadCountingFS(newMemoryReadFS(map[string]string{
+		"/virtual/a.ts":     "export let a = 1;\n",
+		"/virtual/b.ts":     "export const b = 2;\n",
+		"/virtual/dep.d.ts": "export declare const dep: number;\n",
+	}))
+	cache := NewParseCache()
+
+	host0 := WithParseCache(CreateCompilerHost("/virtual", baseFS), cache)
+	aOpts := testParseOpts("/virtual/a.ts", ast.ExternalModuleIndicatorOptions{})
+	bOpts := testParseOpts("/virtual/b.ts", ast.ExternalModuleIndicatorOptions{})
+	depOpts := testParseOpts("/virtual/dep.d.ts", ast.ExternalModuleIndicatorOptions{})
+
+	var weakA0 weak.Pointer[ast.SourceFile]
+	var b0, dep0 *ast.SourceFile
+	func() {
+		a0 := host0.GetSourceFile(aOpts)
+		b0 = host0.GetSourceFile(bOpts)
+		dep0 = host0.GetSourceFile(depOpts)
+		if a0 == nil || b0 == nil || dep0 == nil {
+			t.Fatal("round 0 failed to parse files")
+		}
+		cache.RetainOnlyFileGroups([][]*ast.SourceFile{{a0, b0, dep0}})
+		weakA0 = weak.Make(a0)
+	}()
+
+	for _, name := range []string{"/virtual/a.ts", "/virtual/b.ts", "/virtual/dep.d.ts"} {
+		if got := baseFS.readCount(name); got != 1 {
+			t.Fatalf("round 0 disk reads for %s = %d, want 1", name, got)
+		}
+	}
+
+	// Round 1: overlay modifies only /virtual/a.ts.
+	overlay1 := NewTypedOverlayVFS(baseFS, map[string]string{
+		"/virtual/a.ts": "export const a = 1;\n",
+	})
+	view1 := cache.NewOverlayView(overlay1)
+	host1 := WithOverlayParseCache(CreateCompilerHost("/virtual", overlay1), view1, true)
+	a1 := host1.GetSourceFile(aOpts)
+	b1 := host1.GetSourceFile(bOpts)
+	dep1 := host1.GetSourceFile(depOpts)
+	if a1 == nil || a1.Text() != "export const a = 1;\n" {
+		t.Fatalf("round 1 overlay text = %v", a1)
+	}
+	if b1 != b0 || dep1 != dep0 {
+		t.Fatal("round 1 did not reuse unchanged AST pointers across overlay")
+	}
+	for _, name := range []string{"/virtual/a.ts", "/virtual/b.ts", "/virtual/dep.d.ts"} {
+		if got := baseFS.readCount(name); got != 1 {
+			t.Fatalf("round 1 performed extra disk read for %s: got %d, want 1", name, got)
+		}
+	}
+	cache.RetainOnlyFileGroups([][]*ast.SourceFile{{a1, b1, dep1}})
+
+	// Round 0's superseded /virtual/a.ts AST must be evicted and reclaimable.
+	deadline := time.Now().Add(5 * time.Second)
+	for weakA0.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("RetainOnlyFileGroups retained superseded intermediate autofix AST")
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+
+	// Round 2: overlay modifies /virtual/a.ts again; unchanged disk snapshots
+	// and ASTs still perform zero base FS reads.
+	overlay2 := NewTypedOverlayVFS(baseFS, map[string]string{
+		"/virtual/a.ts": "export const a = 42;\n",
+	})
+	view2 := cache.NewOverlayView(overlay2)
+	if text, ok := view2.ReadSourceText(overlay2, "/virtual/b.ts"); !ok || text != "export const b = 2;\n" {
+		t.Fatalf("view2.ReadSourceText(b.ts) = (%q, %v)", text, ok)
+	}
+	if text, ok := view2.ReadSourceText(overlay2, "/virtual/a.ts"); !ok || text != "export const a = 42;\n" {
+		t.Fatalf("view2.ReadSourceText(a.ts) = (%q, %v)", text, ok)
+	}
+	host2 := WithOverlayParseCache(CreateCompilerHost("/virtual", overlay2), view2, true)
+	if host2.GetSourceFile(bOpts) != b0 || host2.GetSourceFile(depOpts) != dep0 {
+		t.Fatal("round 2 lost shared unchanged AST pointers")
+	}
+	for _, name := range []string{"/virtual/a.ts", "/virtual/b.ts", "/virtual/dep.d.ts"} {
+		if got := baseFS.readCount(name); got != 1 {
+			t.Fatalf("round 2 performed extra disk read for %s: got %d, want 1", name, got)
+		}
+	}
+}

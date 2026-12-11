@@ -24,9 +24,52 @@ import (
 // create a new Program rather than replacing files or services in place, so a
 // prepared lint plan can bind to one exact source world.
 type Program struct {
-	source sourceBackend
-	types  typeBackend
-	cache  *derivedCache
+	source          sourceBackend
+	types           typeBackend
+	cache           *derivedCache
+	externalTracker *ExternalReadTracker
+}
+
+// WithExternalReadTracker returns a shallow Program facade sharing p's source
+// generation, type services, and derived cache while recording external
+// filesystem, package, module-resolution, and cross-file queries in tracker.
+func (p *Program) WithExternalReadTracker(tracker *ExternalReadTracker) *Program {
+	if !p.IsValid() || tracker == nil {
+		return p
+	}
+	view := *p
+	view.externalTracker = tracker
+	return &view
+}
+
+func (p *Program) noteProgramASTRead() {
+	if p != nil && p.externalTracker != nil {
+		p.externalTracker.programAST.Add(1)
+	}
+}
+
+func (p *Program) noteExternalFSRead() {
+	if p != nil && p.externalTracker != nil {
+		p.externalTracker.externalFS.Add(1)
+	}
+}
+
+// SetMetadataGeneration tags p's immutable source generation with an opaque
+// loader-owned metadata provenance token indicating which unbroken config and
+// package.json cache lineage constructed p.
+func (p *Program) SetMetadataGeneration(token *byte) {
+	if p.IsValid() && p.cache != nil {
+		p.cache.metadataGeneration.Store(token)
+	}
+}
+
+// MetadataGeneration returns the loader-assigned metadata provenance token for
+// p, or nil when p was constructed outside a reusable loader Session.
+func (p *Program) MetadataGeneration() *byte {
+	if !p.IsValid() || p.cache == nil {
+		return nil
+	}
+	return p.cache.metadataGeneration.Load()
 }
 
 // sourceBackend is the private Adapter side of the facade. It intentionally
@@ -59,6 +102,7 @@ type sourceBackend interface {
 	contentMapperExtensions() []string
 	packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string
 	sourceFilePackageNames() []PackageNameEntry
+	resolutionSnapshot() ResolutionSnapshot
 }
 
 // typeBackend is an optional private capability adapter. Its absence is not a
@@ -177,6 +221,7 @@ func (p *Program) SourceFiles() []*ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
+	p.noteProgramASTRead()
 	return p.source.sourceFiles()
 }
 
@@ -186,6 +231,7 @@ func (p *Program) RootFileNames() []string {
 	if !p.IsValid() {
 		return nil
 	}
+	p.noteProgramASTRead()
 	return p.source.rootFileNames()
 }
 
@@ -206,7 +252,7 @@ func (p *Program) ownsSourceReference(source ast.HasFileName) bool {
 	if file, ok := source.(*ast.SourceFile); ok {
 		return p.OwnsSourceFile(file)
 	}
-	file := p.GetSourceFile(source.FileName().AsString())
+	file := p.lookupSourceFileRaw(source.FileName().AsString())
 	return file != nil && file.PathKey() == source.PathKey()
 }
 
@@ -224,6 +270,7 @@ func (p *Program) ResolutionProjectFor(sourceFile *ast.SourceFile) (module.Resol
 	if !p.IsValid() || sourceFile == nil {
 		return nil, nil, ""
 	}
+	p.noteExternalFSRead()
 	redirect, fileName := p.source.resolutionRedirect(sourceFile)
 	return redirect, module.GetCompilerOptionsWithRedirect(p.source.compilerOptions(), redirect), fileName
 }
@@ -241,6 +288,7 @@ func (p *Program) FS() vfs.FS {
 	if !p.IsValid() {
 		return nil
 	}
+	p.noteExternalFSRead()
 	return p.source.fileSystem()
 }
 
@@ -262,11 +310,16 @@ func (p *Program) NearestPackageJSONDirectory(directory string) string {
 	if !p.IsValid() {
 		return ""
 	}
+	p.noteExternalFSRead()
 	return p.source.nearestPackageJSONDirectory(directory)
 }
 
 func (p *Program) FileExists(path string) bool {
-	return p.IsValid() && p.source.fileExists(path)
+	if !p.IsValid() {
+		return false
+	}
+	p.noteExternalFSRead()
+	return p.source.fileExists(path)
 }
 
 func (p *Program) GetModeForUsageLocation(sourceFile ast.HasFileName, location *ast.StringLiteralLike) core.ResolutionMode {
@@ -280,6 +333,7 @@ func (p *Program) GetResolvedModule(sourceFile ast.HasFileName, moduleName strin
 	if !p.ownsSourceReference(sourceFile) {
 		return nil
 	}
+	p.noteExternalFSRead()
 	return p.source.resolvedModule(sourceFile, moduleName, mode)
 }
 
@@ -295,6 +349,7 @@ func (p *Program) ResolveModuleName(moduleName string, containingFile string, mo
 	if !p.IsValid() {
 		return nil
 	}
+	p.noteExternalFSRead()
 	return p.source.resolveModuleName(moduleName, containingFile, mode)
 }
 
@@ -302,6 +357,7 @@ func (p *Program) GetSourceFileForResolvedModule(fileName string) *ast.SourceFil
 	if !p.IsValid() {
 		return nil
 	}
+	p.noteExternalFSRead()
 	if file := p.source.sourceFileByPath(tspath.PathKey(fileName)); file != nil {
 		return file
 	}
@@ -318,6 +374,11 @@ func (p *Program) GetSourceFile(fileName string) *ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
+	p.noteProgramASTRead()
+	return p.lookupSourceFileRaw(fileName)
+}
+
+func (p *Program) lookupSourceFileRaw(fileName string) *ast.SourceFile {
 	if file := p.source.sourceFileByPath(tspath.PathKey(fileName)); file != nil {
 		return file
 	}
@@ -481,7 +542,7 @@ func (p *Program) IsSourceFileDefaultLibrary(file *ast.SourceFile) bool {
 	}
 	p.cache.defaultLibOnce.Do(func() {
 		options := p.Options()
-		fs := p.FS()
+		fs := p.source.fileSystem()
 		if options == nil || options.NoLib.IsTrue() || fs == nil {
 			return
 		}
@@ -525,7 +586,7 @@ func (p *Program) NonDefaultLibrarySourceFileCount() int {
 		return int(cached - 1)
 	}
 	count := 0
-	for _, sf := range p.SourceFiles() {
+	for _, sf := range p.source.sourceFiles() {
 		if !p.IsSourceFileDefaultLibrary(sf) {
 			count++
 		}
@@ -542,7 +603,7 @@ func (p *Program) FirstPartySourceFiles() []*ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
-	all := p.SourceFiles()
+	all := p.source.sourceFiles()
 	var rootFiles map[*ast.SourceFile]struct{}
 	out := make([]*ast.SourceFile, 0, len(all))
 	for _, sf := range all {
@@ -551,7 +612,7 @@ func (p *Program) FirstPartySourceFiles() []*ast.SourceFile {
 		}
 		if sf.IsDeclarationFile {
 			if rootFiles == nil {
-				roots := p.RootFileNames()
+				roots := p.source.rootFileNames()
 				extraExtensions := p.source.contentMapperExtensions()
 				rootFiles = make(map[*ast.SourceFile]struct{}, len(roots))
 				for _, r := range roots {
@@ -584,7 +645,7 @@ func (p *Program) resolveRootSourceFile(root string, extraExtensions []string) *
 	}
 	options := p.Options()
 	if options != nil && options.AllowNonTsExtensions.IsTrue() {
-		if p.FileExists(absPath) {
+		if p.source.fileExists(absPath) {
 			return p.lookupRootSourceFile(absPath)
 		}
 		return nil
@@ -593,7 +654,7 @@ func (p *Program) resolveRootSourceFile(root string, extraExtensions []string) *
 	if len(supported) > 0 {
 		for _, ext := range supported[0] {
 			candidate := absPath + ext
-			if p.FileExists(candidate) {
+			if p.source.fileExists(candidate) {
 				return p.lookupRootSourceFile(candidate)
 			}
 		}
@@ -621,6 +682,7 @@ func (p *Program) PackageNamesForSourceFile(file *ast.SourceFile) []string {
 	if !p.OwnsSourceFile(file) {
 		return nil
 	}
+	p.noteExternalFSRead()
 	names := Cached(p, packageNamesCacheKey{}, func() map[tspath.PathKey][]string {
 		return p.source.packageNamesBySourceFile(p.GetSourceFileForResolvedModule)
 	})
@@ -634,6 +696,7 @@ func (p *Program) SourceFilePackageNames() []PackageNameEntry {
 	if !p.IsValid() {
 		return nil
 	}
+	p.noteExternalFSRead()
 	return Cached(p, orderedPackageNamesCacheKey{}, func() []PackageNameEntry {
 		return p.source.sourceFilePackageNames()
 	})

@@ -212,6 +212,15 @@ func (r *listenerRegistry) reset() {
 // consumer is passed separately because edit demand belongs to the reporting
 // pass, not to the immutable plan or the Program itself.
 func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consumer rule.DiagnosticConsumer) programLintResult {
+	return runLintRulesInProgramWithAutofix(plan, opts, consumer, nil)
+}
+
+func runLintRulesInProgramWithAutofix(
+	plan *programLintPlan,
+	opts programRunOptions,
+	consumer rule.DiagnosticConsumer,
+	slot *autofixProgramSlot,
+) programLintResult {
 	if plan == nil || !plan.program.IsValid() {
 		return programLintResult{}
 	}
@@ -227,6 +236,14 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 		return result
 	}
 
+	var fileIndices map[*lintFilePlan]int
+	if slot != nil {
+		fileIndices = make(map[*lintFilePlan]int, len(filesToLint))
+		for i := range filesToLint {
+			fileIndices[&filesToLint[i]] = i
+		}
+	}
+
 	// lintFile lints one file with its already-resolved rules and checker. Its
 	// comments, DisableManager, and rule contexts are per-file. The listener
 	// registry belongs to the calling checker-shard task and is empty on entry;
@@ -234,6 +251,12 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 	lintFile := func(filePlan *lintFilePlan, chk *checker.Checker, registeredListeners *listenerRegistry) {
 		file := filePlan.file
 		rules := filePlan.rules.native
+		fileConsumer := consumer
+		fileProgram := sourceProgram
+		var autofixState *autofixFileRunState
+		if slot != nil {
+			fileConsumer, fileProgram, autofixState = beginAutofixFileRun(consumer, sourceProgram, file)
+		}
 
 		// Per-rule durations for this file, parallel to rules. Listeners are
 		// wrapped at registration time, so when timing is off the traversal
@@ -292,14 +315,14 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 			TypeChecker:         fileChecker,
 			DisableManager:      disableManager,
 			TypeServicesEnabled: environment.TypeServicesEnabled && filePlan.hasTypeChecker,
-		}).WithProgram(sourceProgram).WithFileCache(fileCache)
+		}).WithProgram(fileProgram).WithFileCache(fileCache)
 
 		for ruleIndex, r := range rules {
 			ctx := baseContext
 			ctx = ctx.WithDiagnosticConsumer(
 				r.Name,
 				r.Severity,
-				consumer,
+				fileConsumer,
 			)
 
 			var runStart time.Time
@@ -412,6 +435,9 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 			return false
 		}
 		file.Node.ForEachChild(childVisitor)
+		if autofixState != nil {
+			finishAutofixFileRun(slot, fileIndices[filePlan], sourceBOM, autofixState)
+		}
 		if opts.Timing != nil {
 			opts.Timing.addFile(file.FileName().AsString(), rules, ruleDurations)
 		}
@@ -464,6 +490,18 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 		if len(rules.native) == 0 {
 			continue
 		}
+		if slot != nil && fileIndex < len(slot.reusableFiles) {
+			if reusable := slot.reusableFiles[fileIndex]; reusable != nil {
+				for _, cached := range reusable.diagnostics {
+					consumer.Report(cached.materialize(file))
+				}
+				rec := &slot.recordedFiles[fileIndex]
+				rec.bomObserved = reusable.bomObserved
+				rec.hadBOM = reusable.hadBOM
+				rec.diagnostics = reusable.diagnostics
+				continue
+			}
+		}
 		if !filePlan.hasTypeChecker {
 			checkerGroups[nil] = append(checkerGroups[nil], filePlan)
 			continue
@@ -471,6 +509,9 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 		chk, release := sourceProgram.TypeCheckerForFile(ctx, file)
 		release()
 		checkerGroups[chk] = append(checkerGroups[chk], filePlan)
+	}
+	if slot != nil {
+		slot.executedRules = cloneExecutedRuleSet(result.executedRules)
 	}
 
 	shards := make([]lintShard, 0, len(checkerGroups))

@@ -3407,3 +3407,146 @@ func BenchmarkSourceFilePackageNamesMixedASCIIAndSingleUnicodePackage(b *testing
 		})
 	}
 }
+
+func TestProgramExternalReadTrackerAndCachedPropagation(t *testing.T) {
+	baseFS := bundled.WrapFS(osvfs.FS())
+	dir := "/virtual-external-tracker"
+	fileA := tspath.ResolvePath(dir, "a.ts")
+	fileB := tspath.ResolvePath(dir, "b.ts")
+	pkgPath := tspath.ResolvePath(dir, "package.json")
+	fsys := utils.NewOverlayVFS(baseFS, map[string]string{
+		pkgPath: `{"name":"tracker-fixture"}`,
+		fileA:   "export const a = 1;\n",
+		fileB:   "export const b = 2;\n",
+	})
+	baseProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{fileA, fileB},
+		Host:            utils.CreateCompilerHost(dir, fsys),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfA := baseProg.GetSourceFile(fileA)
+	if sfA == nil {
+		t.Fatal("missing source file a.ts")
+	}
+
+	var selfTracker lintprogram.ExternalReadTracker
+	selfView := baseProg.WithExternalReadTracker(&selfTracker)
+	_ = selfView.Options()
+	_ = selfView.OwnsSourceFile(sfA)
+	_ = selfView.SourceFileMetadata(sfA)
+	_ = selfView.IsSourceFileDefaultLibrary(sfA)
+	_ = selfView.SyntacticDiagnostics(context.Background(), sfA)
+	if selfTracker.Observed() {
+		t.Fatal("self-only Program metadata queries must not mark ExternalReadTracker observed")
+	}
+
+	type pureKey struct{}
+	pureVal := lintprogram.Cached(selfView, pureKey{}, func() int {
+		_ = selfView.Options()
+		return 7
+	})
+	if pureVal != 7 || selfTracker.Observed() {
+		t.Fatalf("pure Cached computation unexpectedly marked tracker: val=%d observed=%v", pureVal, selfTracker.Observed())
+	}
+	var pureHitTracker lintprogram.ExternalReadTracker
+	pureHitView := baseProg.WithExternalReadTracker(&pureHitTracker)
+	if got := lintprogram.Cached(pureHitView, pureKey{}, func() int { return 99 }); got != 7 || pureHitTracker.Observed() {
+		t.Fatalf("pure Cached hit unexpectedly marked tracker: val=%d observed=%v", got, pureHitTracker.Observed())
+	}
+
+	type externalKey struct{}
+	var buildRuns atomic.Int32
+	var missTracker lintprogram.ExternalReadTracker
+	missView := baseProg.WithExternalReadTracker(&missTracker)
+	pkgDir := lintprogram.Cached(missView, externalKey{}, func() string {
+		buildRuns.Add(1)
+		return missView.NearestPackageJSONDirectory(fileA)
+	})
+	if pkgDir != dir || !missTracker.Observed() || !missTracker.ObservedExternalFS() || missTracker.ObservedProgramAST() || buildRuns.Load() != 1 {
+		t.Fatalf("Cached external miss: pkgDir=%q ext=%v ast=%v runs=%d", pkgDir, missTracker.ObservedExternalFS(), missTracker.ObservedProgramAST(), buildRuns.Load())
+	}
+
+	var hitTracker lintprogram.ExternalReadTracker
+	hitView := baseProg.WithExternalReadTracker(&hitTracker)
+	hitDir := lintprogram.Cached(hitView, externalKey{}, func() string {
+		buildRuns.Add(1)
+		return ""
+	})
+	if hitDir != dir || buildRuns.Load() != 1 || !hitTracker.ObservedExternalFS() || hitTracker.ObservedProgramAST() {
+		t.Fatalf("Cached external hit must propagate ExternalFS without ProgramAST: dir=%q runs=%d ext=%v ast=%v", hitDir, buildRuns.Load(), hitTracker.ObservedExternalFS(), hitTracker.ObservedProgramAST())
+	}
+
+	// SourceFiles, RootFileNames, GetSourceFile, and ModuleGraph().Files() must
+	// mark ObservedProgramAST without marking ObservedExternalFS, including when
+	// propagated through program.Cached after an earlier AST query on the same tracker.
+	var astTracker lintprogram.ExternalReadTracker
+	astView := baseProg.WithExternalReadTracker(&astTracker)
+	_ = astView.SourceFiles()
+	_ = astView.RootFileNames()
+	_ = astView.GetSourceFile(fileB)
+	_ = astView.ModuleGraph().Files()
+	if !astTracker.ObservedProgramAST() || astTracker.ObservedExternalFS() {
+		t.Fatalf("in-Program AST queries: ast=%v ext=%v, want true/false", astTracker.ObservedProgramAST(), astTracker.ObservedExternalFS())
+	}
+
+	type astCacheKey struct{}
+	fileCount := lintprogram.Cached(astView, astCacheKey{}, func() int {
+		return len(astView.SourceFiles())
+	})
+	if fileCount != 2 {
+		t.Fatalf("Cached SourceFiles count = %d, want 2", fileCount)
+	}
+	var astHitTracker lintprogram.ExternalReadTracker
+	astHitView := baseProg.WithExternalReadTracker(&astHitTracker)
+	if got := lintprogram.Cached(astHitView, astCacheKey{}, func() int { return 0 }); got != 2 || !astHitTracker.ObservedProgramAST() || astHitTracker.ObservedExternalFS() {
+		t.Fatalf("Cached ProgramAST hit: got=%d ast=%v ext=%v, want 2/true/false", got, astHitTracker.ObservedProgramAST(), astHitTracker.ObservedExternalFS())
+	}
+}
+
+func TestProgramResolutionSnapshotDetectsPackageSubpathImportRemap(t *testing.T) {
+	baseFS := bundled.WrapFS(osvfs.FS())
+	dir := "/virtual-resolution-snapshot"
+	appPath := tspath.ResolvePath(dir, "app.ts")
+	strPath := tspath.ResolvePath(dir, "str.ts")
+	numPath := tspath.ResolvePath(dir, "num.ts")
+	pkgPath := tspath.ResolvePath(dir, "package.json")
+	tsconfigPath := tspath.ResolvePath(dir, "tsconfig.json")
+
+	parseCache := utils.NewParseCache()
+	buildWithTarget := func(subpathTarget string) *lintprogram.Program {
+		ov := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+			pkgPath:      fmt.Sprintf(`{"name":"remap-test","imports":{"#value":%q}}`, subpathTarget),
+			tsconfigPath: `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","strict":true},"files":["./str.ts","./num.ts","./app.ts"]}`,
+			appPath:      "import { v } from '#value';\nexport const s: string = v;\n",
+			strPath:      "export const v = 'ok';\n",
+			numPath:      "export const v = 42;\n",
+		})
+		host := utils.WithOverlayParseCache(utils.CreateCompilerHost(dir, ov), parseCache.NewOverlayView(ov), true)
+		cp, err := utils.CreateProgram(true, ov, dir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lintprogram.NewFromCompiler(cp)
+	}
+
+	progStr0 := buildWithTarget("./str.ts")
+	progStr1 := buildWithTarget("./str.ts")
+	progNum := buildWithTarget("./num.ts")
+
+	if !slices.Equal(progStr0.SourceFiles(), progNum.SourceFiles()) {
+		t.Fatal("expected identical *ast.SourceFile slice across #value remap between existing roots")
+	}
+	if !progStr0.Options().Equals(progNum.Options()) {
+		t.Fatal("expected CompilerOptions.Equals across #value remap")
+	}
+	if !progStr0.ResolutionSnapshot().Equals(progStr1.ResolutionSnapshot()) {
+		t.Fatal("identical #value resolution states should compare equal")
+	}
+	if progStr0.ResolutionSnapshot().Equals(progNum.ResolutionSnapshot()) {
+		t.Fatal("ResolutionSnapshot failed to detect package.json #value remap from ./str.ts to ./num.ts")
+	}
+}

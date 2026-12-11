@@ -58,6 +58,7 @@ func prepareObservation(
 	collectWeight bool,
 	reservation *programReservation,
 	sourceReads pluginSourceReadSlots,
+	autofixCache *autofixNativeCache,
 ) (preparedObservation, error) {
 	if err := ctx.Err(); err != nil {
 		return preparedObservation{}, err
@@ -124,7 +125,15 @@ func prepareObservation(
 	if len(pluginWork.inputs) > 0 && policy.Plugin != pluginProgressiveAfterNative && dispatcher == nil {
 		return preparedObservation{}, errors.New("linter pipeline: joined plugin work requires a dispatcher")
 	}
-	nativeWork, err := prepareNativeObservation(generation, plan, policy.Demand.Native, lintedFiles, planChanges, policy.ProgramExecution)
+	nativeWork, err := prepareNativeObservation(
+		generation,
+		plan,
+		policy.Demand.Native,
+		lintedFiles,
+		planChanges,
+		policy.ProgramExecution,
+		autofixCache,
+	)
 	if err != nil {
 		return preparedObservation{}, err
 	}
@@ -209,10 +218,12 @@ func executePreparedObservation(
 	dispatcher EslintPluginDispatcher,
 	planChanges bool,
 	stopOnTargetSyntaxErrors bool,
+	autofixCache *autofixNativeCache,
 ) (observationUnitExecution, error) {
 	var err error
 	lease := prepared.lease
 	defer lease.close()
+	defer autofixCache.releasePendingProgramRefs()
 	nativeWork := prepared.native
 	defer nativeWork.close()
 	pluginWork := prepared.plugin
@@ -249,7 +260,11 @@ func executePreparedObservation(
 				snapshot,
 				diagnostics,
 			)
+			if runErr == nil && len(execution.fixTexts) > 0 {
+				autofixCache.materializePendingPrograms()
+			}
 		}
+		autofixCache.releasePendingProgramRefs()
 		execution.detachDiagnosticSources()
 		pluginWork.closeTypes()
 		lease.close()
@@ -291,7 +306,11 @@ func executePreparedObservation(
 			if err != nil {
 				return execution, err
 			}
+			if len(execution.fixTexts) > 0 {
+				autofixCache.materializePendingPrograms()
+			}
 		}
+		autofixCache.releasePendingProgramRefs()
 		pluginWork.fixCandidates = nil
 		prepared.readFixText = nil
 		execution.detachDiagnosticSources()

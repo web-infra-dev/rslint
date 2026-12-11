@@ -250,6 +250,7 @@ func (p *Program) ResolutionFS() vfs.FS {
 	if !p.IsValid() {
 		return nil
 	}
+	p.noteExternalFSRead()
 	baseFS := p.source.fileSystem()
 	if baseFS == nil {
 		return nil

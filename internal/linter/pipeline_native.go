@@ -53,6 +53,7 @@ func prepareNativeObservation(
 	lintedFiles []LintedFile,
 	preserveSourceIdentity bool,
 	programExecution ProgramExecution,
+	autofixCache *autofixNativeCache,
 ) (*nativeObservationWork, error) {
 	native := generation.Native
 	options := RunLinterOptions{
@@ -66,7 +67,13 @@ func prepareNativeObservation(
 	if plan == nil {
 		options.TypeCheckOnlyPrograms = native.Programs
 	}
-	execution, err := prepareLintExecution(options, programExecution, !preserveSourceIdentity)
+	execution, err := prepareLintExecutionWithAutofix(
+		options,
+		programExecution,
+		!preserveSourceIdentity,
+		autofixCache,
+		generation.Target.Path,
+	)
 	if err != nil {
 		return nil, err
 	}

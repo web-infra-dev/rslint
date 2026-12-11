@@ -17,6 +17,7 @@ type preparedRuleSet struct {
 
 	environment           *rule.RuleEnvironment
 	pluginLanguageOptions rule.LanguageOptions
+	sourceFirst           *rule.ConfiguredRule
 }
 
 // ruleSetBuilder belongs only to plan preparation. Its identity table is
@@ -49,13 +50,17 @@ func (builder *ruleSetBuilder) prepare(rules []rule.ConfiguredRule, hasTypeCheck
 }
 
 func prepareRuleSet(rules []rule.ConfiguredRule, hasTypeChecker bool) *preparedRuleSet {
+	if len(rules) == 0 {
+		return nil
+	}
+	sourceFirst := &rules[0]
 	if !hasTypeChecker {
 		rules = rule.FilterNonTypeAwareRules(rules)
 	}
 	if len(rules) == 0 {
 		return nil
 	}
-	prepared := &preparedRuleSet{all: rules}
+	prepared := &preparedRuleSet{all: rules, sourceFirst: sourceFirst}
 	nativeCount := 0
 	for _, configured := range rules {
 		// Preserve the plugin projection's last configured environment, while

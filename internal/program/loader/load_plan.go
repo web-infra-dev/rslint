@@ -328,7 +328,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					return LoadResult{}, fmt.Errorf("create TypeScript Program from %q: %w", spec.tsconfigPath, err)
 				}
 				compilerPrograms := []*compiler.Program{cp}
-				binding := LoadResult{Programs: lintprogram.NewOwnedFromCompilers(compilerPrograms)}
+				binding := LoadResult{Programs: s.wrapCompilerPrograms(compilerPrograms)}
 				if request.SkipLintBinding {
 					for _, file := range validationFiles {
 						if err := validateProjectSource(cp, s.FS(), file); err != nil {
@@ -382,6 +382,8 @@ type plannedProjectFallback struct {
 	policies         []plannedTargetPolicy
 
 	plan                    projectPlan
+	configPaths             []string
+	sourceProbe             *overlayProbe
 	execution               *targetedProjectExecution
 	hasOwners               bool
 	groups                  []projectTargetGroup
@@ -445,7 +447,7 @@ func (f *plannedProjectFallback) matches(request ProjectBuildRequest) bool {
 	return true
 }
 
-func (s *Session) storePlannedFallback(
+func (s *Session) buildPlannedFallback(
 	request ProjectBuildRequest,
 	plan projectPlan,
 	execution *targetedProjectExecution,
@@ -453,16 +455,16 @@ func (s *Session) storePlannedFallback(
 	groups []projectTargetGroup,
 	rootOwners []int,
 	allDeclaredDirectOwners []int,
-) {
-	if s == nil {
-		return
-	}
+) *plannedProjectFallback {
 	if execution != nil {
-		for i := range plan.specs {
-			if plan.specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
-				plan.specs[i].parsed = execution.slots[i].config
+		specs := slices.Clone(plan.specs)
+		for i := range specs {
+			if specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
+				specs[i].parsed = execution.slots[i].config
+				specs[i].configDeps = execution.slots[i].configDeps
 			}
 		}
+		plan.specs = specs
 		execution.plan = plan
 	}
 	var clonedDecls map[*rslintconfig.ProjectDeclaration]*rslintconfig.ProjectDeclaration
@@ -489,7 +491,7 @@ func (s *Session) storePlannedFallback(
 	if request.Scope == AllDeclared {
 		declaredProjects = rslintconfig.SnapshotDeclaredProjects(request.Configs)
 	}
-	s.plannedFallback = &plannedProjectFallback{
+	return &plannedProjectFallback{
 		scope:                   request.Scope,
 		singleThreaded:          request.SingleThreaded,
 		skipLintBinding:         request.SkipLintBinding,
@@ -505,16 +507,146 @@ func (s *Session) storePlannedFallback(
 	}
 }
 
+func collectDeduplicatedPlanConfigPaths(plan projectPlan) []string {
+	if len(plan.specs) == 0 && len(plan.discoveryDeps) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(plan.specs)*2+len(plan.discoveryDeps))
+	paths := make([]string, 0, len(plan.specs)+len(plan.discoveryDeps))
+	add := func(path string) {
+		if path == "" {
+			return
+		}
+		if _, exists := seen[path]; exists {
+			return
+		}
+		seen[path] = struct{}{}
+		paths = append(paths, path)
+	}
+	for _, dep := range plan.discoveryDeps {
+		add(dep)
+	}
+	for _, spec := range plan.specs {
+		add(spec.tsconfigPath)
+		for _, dep := range spec.configDeps {
+			add(dep)
+		}
+		parsed := spec.parsed
+		if parsed == nil {
+			continue
+		}
+		add(parsed.ConfigName().AsString())
+		add(parsed.ConfigFileName().AsString())
+		for _, ext := range parsed.ExtendedSourceFiles() {
+			add(ext.AsString())
+		}
+		for _, ref := range parsed.ResolvedProjectReferencePaths() {
+			add(ref.AsString())
+		}
+	}
+	return paths
+}
+
+func (s *Session) storePlannedFallback(
+	request ProjectBuildRequest,
+	plan projectPlan,
+	execution *targetedProjectExecution,
+	hasOwners bool,
+	groups []projectTargetGroup,
+	rootOwners []int,
+	allDeclaredDirectOwners []int,
+) {
+	if s == nil {
+		return
+	}
+	s.plannedFallback = s.buildPlannedFallback(
+		request,
+		plan,
+		execution,
+		hasOwners,
+		groups,
+		rootOwners,
+		allDeclaredDirectOwners,
+	)
+}
+
+func (f *plannedProjectFallback) invalidatedByProbe(probe *overlayProbe) bool {
+	if f == nil || !probe.hasEntries() {
+		return false
+	}
+	if probe.addsNewFileOrPackageJSON() {
+		return true
+	}
+	for _, path := range f.configPaths {
+		if probe.hasVirtualFile(path) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *plannedProjectFallback) invalidatedBySourceOverlay() bool {
+	return f != nil && f.invalidatedByProbe(f.sourceProbe)
+}
+
+func (s *Session) storeReusableProjectPlan(
+	request ProjectBuildRequest,
+	plan projectPlan,
+	hasOwners bool,
+	groups []projectTargetGroup,
+	rootOwners []int,
+	allDeclaredDirectOwners []int,
+) {
+	if s == nil || s.reuseState == nil {
+		return
+	}
+	// Never retain *targetedProjectExecution across generations: execution slots
+	// hold built *compiler.Program references and session-specific VFS pointers.
+	fallback := s.buildPlannedFallback(
+		request,
+		plan,
+		nil,
+		hasOwners,
+		groups,
+		rootOwners,
+		allDeclaredDirectOwners,
+	)
+	fallback.configPaths = collectDeduplicatedPlanConfigPaths(fallback.plan)
+	if s.context != nil {
+		fallback.sourceProbe = s.context.overlayProbe
+	}
+	s.reuseState.projectPlan = fallback
+	s.validatedPlan = fallback
+}
+
 func (s *Session) takePlannedFallback(request ProjectBuildRequest) *plannedProjectFallback {
-	if s == nil || s.plannedFallback == nil {
+	if s == nil {
 		return nil
 	}
-	fallback := s.plannedFallback
-	s.plannedFallback = nil
-	if !fallback.matches(request) {
-		return nil
+	if s.plannedFallback != nil {
+		fallback := s.plannedFallback
+		s.plannedFallback = nil
+		if fallback.matches(request) {
+			return fallback
+		}
 	}
-	return fallback
+	if s.reuseState != nil && s.reuseState.projectPlan != nil {
+		candidate := s.reuseState.projectPlan
+		if s.validatedPlan != candidate {
+			var probe *overlayProbe
+			if s.context != nil {
+				probe = s.context.overlayProbe
+			}
+			if candidate.invalidatedByProbe(probe) || (candidate.sourceProbe != probe && candidate.invalidatedBySourceOverlay()) {
+				return nil
+			}
+			s.validatedPlan = candidate
+		}
+		if candidate.matches(request) {
+			return candidate
+		}
+	}
+	return nil
 }
 
 func mayHaveUnboundRootBatches(

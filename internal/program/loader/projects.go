@@ -89,12 +89,14 @@ type projectSpec struct {
 	// Discovery can supply parsed roots before construction. Service projects
 	// use source references; ordinary declarations keep their existing mode.
 	parsed           *tsoptions.ParsedCommandLine
+	configDeps       []string
 	sourceReferences bool
 }
 
 type projectPlan struct {
-	specs       []projectSpec
-	terminalErr error
+	specs         []projectSpec
+	discoveryDeps []string
+	terminalErr   error
 	// These indexes refer to specs until execution compacts the retained set.
 	targetProjects map[target.File][]int
 }
@@ -262,6 +264,10 @@ func buildDeclaredProjectPlan(request ProjectBuildRequest, fsys vfs.FS) projectP
 }
 
 func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (ProjectSet, error) {
+	return s.executeProjectPlanWithCache(&plan, singleThreaded, false)
+}
+
+func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded bool, recordParsed bool) (ProjectSet, error) {
 	if err := s.validate(); err != nil {
 		return ProjectSet{}, err
 	}
@@ -272,6 +278,12 @@ func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (Pro
 		return ProjectSet{targetProjects: plan.targetProjects}, nil
 	}
 	compilerPrograms := make([]*compiler.Program, len(plan.specs))
+	var parsedConfigs []*tsoptions.ParsedCommandLine
+	var parsedDeps [][]string
+	if recordParsed {
+		parsedConfigs = make([]*tsoptions.ParsedCommandLine, len(plan.specs))
+		parsedDeps = make([][]string, len(plan.specs))
+	}
 	errs := make([]error, len(plan.specs))
 	workerCount := min(runtime.GOMAXPROCS(0), len(plan.specs))
 	parallel := !singleThreaded && workerCount > 1
@@ -281,8 +293,25 @@ func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (Pro
 	build := func(index int) {
 		spec := plan.specs[index]
 		if spec.parsed != nil {
+			if parsedConfigs != nil {
+				parsedConfigs[index] = spec.parsed
+				parsedDeps[index] = spec.configDeps
+			}
 			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfig(
 				singleThreaded, spec.programCwd, spec.parsed, spec.sourceReferences,
+			)
+			return
+		}
+		if parsedConfigs != nil {
+			parsed, deps, err := s.context.parseConfigWithDeps(spec.programCwd, spec.tsconfigPath)
+			if err != nil {
+				errs[index] = err
+				return
+			}
+			parsedConfigs[index] = parsed
+			parsedDeps[index] = deps
+			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfig(
+				singleThreaded, spec.programCwd, parsed, spec.sourceReferences,
 			)
 			return
 		}
@@ -336,9 +365,20 @@ func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (Pro
 	for index := range plan.specs {
 		orders[index] = plan.specs[index].configOrders
 	}
+	if parsedConfigs != nil {
+		specs := make([]projectSpec, len(plan.specs))
+		copy(specs, plan.specs)
+		for index, parsed := range parsedConfigs {
+			if specs[index].parsed == nil {
+				specs[index].parsed = parsed
+				specs[index].configDeps = parsedDeps[index]
+			}
+		}
+		plan.specs = specs
+	}
 	return ProjectSet{
 		compilerPrograms: compilerPrograms,
-		programs:         lintprogram.NewOwnedFromCompilers(compilerPrograms),
+		programs:         s.wrapCompilerPrograms(compilerPrograms),
 		configOrders:     orders,
 		targetProjects:   plan.targetProjects,
 	}, nil
@@ -365,14 +405,19 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 			return ProjectSet{}, err
 		}
 	}
+	canRecordReusable := fallback == nil && s != nil && s.reuseState != nil &&
+		s.reuseState.projectPlan == nil && s.context != nil
 	var set ProjectSet
 	if request.Scope == AllDeclared {
-		set, err = s.executeProjectPlan(plan, request.SingleThreaded)
+		set, err = s.executeProjectPlanWithCache(&plan, request.SingleThreaded, canRecordReusable)
 		if err == nil && fallback != nil && fallback.allDeclaredDirectOwners != nil {
 			set.targetBinding = &projectTargetBinding{
 				targets: append([]target.File(nil), request.Targets.Files...),
 				owners:  fallback.allDeclaredDirectOwners,
 			}
+		}
+		if err == nil && canRecordReusable {
+			s.storeReusableProjectPlan(request, plan, false, nil, nil, nil)
 		}
 	} else {
 		set, err = s.executeTargetProjectPlanWithFallback(plan, request, fallback)
