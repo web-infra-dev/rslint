@@ -229,7 +229,7 @@ func sourceMayUseHooks(sourceFile *ast.SourceFile) bool {
 	}
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
-		if node.Kind == ast.KindIdentifier && hasHookNameShape(node.Text()) {
+		if node.Kind == ast.KindIdentifier && hasHookNameShape(node.AsIdentifier().Text) {
 			return true
 		}
 		if ast.IsElementAccessExpression(node) {
@@ -586,19 +586,27 @@ var RulesOfHooksRule = rule.Rule{
 	Name:   "react-hooks/rules-of-hooks",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		sf := ctx.SourceFile
-		if !sourceMayUseHooks(sf) {
+		if !sourceMayUseHooks(ctx.SourceFile) {
 			return nil
 		}
-		additionalRe := parseAdditionalHooks(options, ctx.Settings)
-		var registry *eeRegistry
-		if sourceMayUseEffectEvent(sf) {
-			registry = collectEffectEventBindings(sf)
+		return runRulesOfHooks(ctx, options)
+	},
+}
+
+func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	sf := ctx.SourceFile
+	var registry *eeRegistry
+	var additionalRe *esregexp.RegExp
+	if sourceMayUseEffectEvent(sf) {
+		registry = collectEffectEventBindings(sf)
+		if registry != nil {
+			additionalRe = parseAdditionalHooks(options, ctx.Settings)
 		}
+	}
 		sourceText := sf.Text()
 		flowSuppressionChecked := false
 		mayHaveFlowSuppression := false
-		codePaths := make(map[*ast.Node]*hookCodePath)
+		var codePaths map[*ast.Node]*hookCodePath
 		pathStateFor := func(node *ast.Node) (hookPathState, *ast.Node) {
 			root := cfg.RootOf(node)
 			if root == nil {
@@ -606,6 +614,9 @@ var RulesOfHooksRule = rule.Rule{
 			}
 			codePath := codePaths[root]
 			if codePath == nil {
+				if codePaths == nil {
+					codePaths = make(map[*ast.Node]*hookCodePath)
+				}
 				codePath = buildHookCodePath(root)
 				codePaths[root] = codePath
 			}
@@ -765,5 +776,4 @@ var RulesOfHooksRule = rule.Rule{
 			}
 		}
 		return listeners
-	},
-}
+	}

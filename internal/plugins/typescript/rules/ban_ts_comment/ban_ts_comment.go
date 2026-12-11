@@ -44,6 +44,51 @@ const (
 
 type directiveConfigs [directiveCount]DirectiveConfig
 
+type parsedBanTsCommentOptions struct {
+	configs                  directiveConfigs
+	minimumDescriptionLength int
+}
+
+type banTsCommentOptionSlotKey *any
+
+type banTsCommentEnvironmentKey struct {
+	first  *any
+	length int
+}
+
+var defaultBanTsCommentOptions = buildParsedBanTsCommentOptions(nil)
+
+func getParsedBanTsCommentOptions(ctx rule.RuleContext, options []any) *parsedBanTsCommentOptions {
+	if len(options) == 0 {
+		return defaultBanTsCommentOptions
+	}
+	var key any
+	if len(options) == 1 {
+		key = banTsCommentOptionSlotKey(&options[0])
+	} else {
+		key = banTsCommentEnvironmentKey{
+			first:  &options[0],
+			length: len(options),
+		}
+	}
+	return rule.CachedByEnvironment(ctx, key, func() *parsedBanTsCommentOptions {
+		return buildParsedBanTsCommentOptions(options)
+	})
+}
+
+func buildParsedBanTsCommentOptions(options []any) *parsedBanTsCommentOptions {
+	opts := parseOptions(options)
+	return &parsedBanTsCommentOptions{
+		configs: directiveConfigs{
+			directiveExpectError: parseDirectiveConfig(opts.TsExpectError),
+			directiveIgnore:      parseDirectiveConfig(opts.TsIgnore),
+			directiveNocheck:     parseDirectiveConfig(opts.TsNocheck),
+			directiveCheck:       parseDirectiveConfig(opts.TsCheck),
+		},
+		minimumDescriptionLength: opts.MinimumDescriptionLength,
+	}
+}
+
 var (
 	tsIgnoreInsteadOfExpectErrorMessage = rule.RuleMessage{
 		Id:          "tsIgnoreInsteadOfExpectError",
@@ -69,14 +114,9 @@ func run(ctx rule.RuleContext, _options []any) rule.RuleListeners {
 		return rule.RuleListeners{}
 	}
 
-	opts := parseOptions(_options)
-	configs := directiveConfigs{
-		directiveExpectError: parseDirectiveConfig(opts.TsExpectError),
-		directiveIgnore:      parseDirectiveConfig(opts.TsIgnore),
-		directiveNocheck:     parseDirectiveConfig(opts.TsNocheck),
-		directiveCheck:       parseDirectiveConfig(opts.TsCheck),
-	}
-	if !containsEnabledDirective(text, &configs) {
+	parsed := getParsedBanTsCommentOptions(ctx, _options)
+	configs := &parsed.configs
+	if !containsEnabledDirective(text, configs) {
 		return rule.RuleListeners{}
 	}
 
@@ -88,7 +128,7 @@ func run(ctx rule.RuleContext, _options []any) rule.RuleListeners {
 		firstStatementPos = scanner.GetTokenPosOfNode(ctx.SourceFile.Statements.Nodes[0], ctx.SourceFile, false)
 	}
 
-	processComments(ctx, text, &configs, opts.MinimumDescriptionLength, firstStatementPos)
+	processComments(ctx, text, configs, parsed.minimumDescriptionLength, firstStatementPos)
 
 	return rule.RuleListeners{}
 }

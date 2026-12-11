@@ -18,13 +18,233 @@ func skipDownwards(node *ast.Node) *ast.Node {
 	return ast.SkipOuterExpressions(node, ast.OEKParentheses|ast.OEKNonNullAssertions)
 }
 
-func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult {
+// spineDepthInfo records either the exact left-spine depth of a node
+// (exact == true) or a proven lower bound (exact == false, trueDepth >= min).
+type spineDepthInfo struct {
+	min   int
+	exact bool
+}
+
+type memoComparisonEntry struct {
+	res    NodeComparisonResult
+	infoA  spineDepthInfo
+	depthB int
+}
+
+// compareMemoThreshold defers map allocation until a single top-level
+// comparison performs multiple aligned prefix checks (alignedCalls >= 2) and
+// enough recursive comparisons that sub-expression pairs can overlap, keeping
+// ordinary 2-operand prefixes and N-operand prefix ladders (`a && a.b && a.b.c ...`)
+// on the direct zero-allocation path.
+const compareMemoThreshold = 16
+
+type nodeComparator struct {
+	calls               int
+	alignedCalls        int
+	spineStackDepth     int
+	alignmentSteps      int
+	memoWrites          int
+	memoHits            int
+	memoActive          bool
+	memo                map[[2]*ast.Node]memoComparisonEntry
+	spineNodes          []*ast.Node
+	spineNearestInvalid []int
+}
+
+func (c *nodeComparator) resetComparison() {
+	c.calls = 0
+	c.alignedCalls = 0
+	c.spineStackDepth = 0
+	c.memoActive = false
+	c.spineNodes = c.spineNodes[:0]
+	c.spineNearestInvalid = c.spineNearestInvalid[:0]
+}
+
+func (c *nodeComparator) resetChain() {
+	c.resetComparison()
+	c.alignmentSteps = 0
+	c.memoWrites = 0
+	c.memoHits = 0
+}
+
+func (c *nodeComparator) shouldActivateMemo() bool {
+	return c.alignedCalls >= 2 && c.calls > compareMemoThreshold
+}
+
+func (c *nodeComparator) activateMemo() {
+	if c.memoActive {
+		return
+	}
+	c.memoActive = true
+	if c.memo == nil {
+		c.memo = make(map[[2]*ast.Node]memoComparisonEntry)
+	} else {
+		clear(c.memo)
+	}
+}
+
+func isChainSpineNode(n *ast.Node) bool {
+	switch n.Kind {
+	case ast.KindPropertyAccessExpression,
+		ast.KindElementAccessExpression,
+		ast.KindCallExpression:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *nodeComparator) compareNodes(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult {
+	c.resetComparison()
+	res, _, _ := c.compareNodesInternal(nodeA, nodeB, spineDepthInfo{}, -1)
+	return res
+}
+
+func (c *nodeComparator) compareSubNodes(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult {
+	res, _, _ := c.compareNodesInternal(nodeA, nodeB, spineDepthInfo{}, -1)
+	return res
+}
+
+func (c *nodeComparator) compareSpineReceivers(
+	exprA *ast.Node,
+	exprB *ast.Node,
+	infoA *spineDepthInfo,
+	depthB *int,
+) NodeComparisonResult {
+	var childHintA spineDepthInfo
+	if infoA.min > 0 {
+		childHintA = spineDepthInfo{min: infoA.min - 1, exact: infoA.exact}
+	}
+	childHintB := -1
+	if *depthB > 0 {
+		childHintB = *depthB - 1
+	}
+	c.spineStackDepth++
+	res, gotChildA, gotChildB := c.compareNodesInternal(exprA, exprB, childHintA, childHintB)
+	c.spineStackDepth--
+	*infoA = spineDepthInfo{min: gotChildA.min + 1, exact: gotChildA.exact}
+	if gotChildB >= 0 {
+		*depthB = gotChildB + 1
+	}
+	return res
+}
+
+func (c *nodeComparator) compareNodesInternal(
+	nodeA *ast.Node,
+	nodeB *ast.Node,
+	infoA spineDepthInfo,
+	depthB int,
+) (NodeComparisonResult, spineDepthInfo, int) {
 	a := skipDownwards(nodeA)
 	b := skipDownwards(nodeB)
 
+	if !isChainSpineNode(a) {
+		infoA = spineDepthInfo{min: 0, exact: true}
+	} else if infoA.min < 1 {
+		infoA = spineDepthInfo{min: 1, exact: false}
+	}
+	if !isChainSpineNode(b) {
+		depthB = 0
+	}
+
+	key := [2]*ast.Node{a, b}
+	if c.memoActive {
+		if cached, ok := c.memo[key]; ok {
+			c.memoHits++
+			outA := cached.infoA
+			if infoA.exact || infoA.min > outA.min {
+				outA = infoA
+			}
+			outB := cached.depthB
+			if depthB >= 0 {
+				outB = depthB
+			}
+			return cached.res, outA, outB
+		}
+	}
+
+	c.calls++
+	if !c.memoActive && c.shouldActivateMemo() {
+		c.activateMemo()
+	}
+
+	res := c.compareNodesNormalized(a, b, &infoA, &depthB)
+	if c.memoActive {
+		c.memoWrites++
+		c.memo[key] = memoComparisonEntry{
+			res:    res,
+			infoA:  infoA,
+			depthB: depthB,
+		}
+	}
+	return res, infoA, depthB
+}
+
+// chainSpineDepth counts PropertyAccess, ElementAccess, and CallExpression
+// steps along node's left spine (unwrapping parentheses and non-null
+// assertions via skipDownwards). Any pair (x, y) for which compareNodes returns
+// NodeComparisonEqual has chainSpineDepth(x) == chainSpineDepth(y).
+func chainSpineDepth(node *ast.Node) int {
+	n := skipDownwards(node)
+	depth := 0
+	for {
+		switch n.Kind {
+		case ast.KindPropertyAccessExpression:
+			depth++
+			n = skipDownwards(n.AsPropertyAccessExpression().Expression)
+		case ast.KindElementAccessExpression:
+			depth++
+			n = skipDownwards(n.AsElementAccessExpression().Expression)
+		case ast.KindCallExpression:
+			depth++
+			n = skipDownwards(n.AsCallExpression().Expression)
+		default:
+			return depth
+		}
+	}
+}
+
+// chainSpineDepthUpTo walks at most limit + 1 steps along node's left spine.
+// When node's spine exceeds limit, it stops immediately and returns
+// {min: limit + 1, exact: false}.
+func chainSpineDepthUpTo(node *ast.Node, limit int) spineDepthInfo {
+	n := skipDownwards(node)
+	depth := 0
+	for {
+		switch n.Kind {
+		case ast.KindPropertyAccessExpression:
+			depth++
+			if depth > limit {
+				return spineDepthInfo{min: depth, exact: false}
+			}
+			n = skipDownwards(n.AsPropertyAccessExpression().Expression)
+		case ast.KindElementAccessExpression:
+			depth++
+			if depth > limit {
+				return spineDepthInfo{min: depth, exact: false}
+			}
+			n = skipDownwards(n.AsElementAccessExpression().Expression)
+		case ast.KindCallExpression:
+			depth++
+			if depth > limit {
+				return spineDepthInfo{min: depth, exact: false}
+			}
+			n = skipDownwards(n.AsCallExpression().Expression)
+		default:
+			return spineDepthInfo{min: depth, exact: true}
+		}
+	}
+}
+
+func (c *nodeComparator) compareNodesNormalized(
+	a *ast.Node,
+	b *ast.Node,
+	infoA *spineDepthInfo,
+	depthB *int,
+) NodeComparisonResult {
 	if a.Kind != b.Kind {
 		// Check if a is a prefix/subset of b's chain
-		if isChainPrefix(a, b) {
+		if c.isChainPrefixWithDepth(a, b, infoA, depthB) {
 			return NodeComparisonSubset
 		}
 		return NodeComparisonInvalid
@@ -58,7 +278,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 
 		if propA.Name().Text() != propB.Name().Text() {
 			// Names differ - but a might still be a prefix of b
-			if isChainPrefix(a, b) {
+			if c.isChainPrefixWithDepth(a, b, infoA, depthB) {
 				return NodeComparisonSubset
 			}
 			return NodeComparisonInvalid
@@ -70,12 +290,12 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 			return NodeComparisonInvalid
 		}
 
-		exprResult := compareNodesUncached(propA.Expression, propB.Expression)
+		exprResult := c.compareSpineReceivers(propA.Expression, propB.Expression, infoA, depthB)
 		if exprResult != NodeComparisonEqual {
 			// Names match but expressions differ (e.g., foo.x vs foo.y.x).
 			// Don't propagate Subset — matching terminal names doesn't mean
-			// one is a prefix of the other. Use isChainPrefix for a proper check.
-			if isChainPrefix(a, b) {
+			// one is a prefix of the other. Use isChainPrefixWithDepth for a proper check.
+			if c.isChainPrefixWithDepth(a, b, infoA, depthB) {
 				return NodeComparisonSubset
 			}
 			return NodeComparisonInvalid
@@ -83,7 +303,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		return NodeComparisonEqual
 
 	case ast.KindAwaitExpression:
-		return compareNodesUncached(a.AsAwaitExpression().Expression, b.AsAwaitExpression().Expression)
+		return c.compareSubNodes(a.AsAwaitExpression().Expression, b.AsAwaitExpression().Expression)
 
 	case ast.KindElementAccessExpression:
 		elemA := a.AsElementAccessExpression()
@@ -94,15 +314,15 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		}
 
 		// Check if a is a prefix of b first (different arguments)
-		argResult := compareNodesUncached(elemA.ArgumentExpression, elemB.ArgumentExpression)
+		argResult := c.compareSubNodes(elemA.ArgumentExpression, elemB.ArgumentExpression)
 		if argResult != NodeComparisonEqual {
-			if isChainPrefix(a, b) {
+			if c.isChainPrefixWithDepth(a, b, infoA, depthB) {
 				return NodeComparisonSubset
 			}
 			return NodeComparisonInvalid
 		}
 
-		exprResult := compareNodesUncached(elemA.Expression, elemB.Expression)
+		exprResult := c.compareSpineReceivers(elemA.Expression, elemB.Expression, infoA, depthB)
 		if exprResult != NodeComparisonEqual {
 			return exprResult
 		}
@@ -125,15 +345,15 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 			typeArgsB = callB.TypeArguments.Nodes
 		}
 		if len(typeArgsA) != len(typeArgsB) {
-			if isChainPrefix(a, b) {
+			if c.isChainPrefixWithDepth(a, b, infoA, depthB) {
 				return NodeComparisonSubset
 			}
 			return NodeComparisonInvalid
 		}
 		for i := range typeArgsA {
-			taResult := compareNodesUncached(typeArgsA[i], typeArgsB[i])
+			taResult := c.compareSubNodes(typeArgsA[i], typeArgsB[i])
 			if taResult != NodeComparisonEqual {
-				if isChainPrefix(a, b) {
+				if c.isChainPrefixWithDepth(a, b, infoA, depthB) {
 					return NodeComparisonSubset
 				}
 				return NodeComparisonInvalid
@@ -148,23 +368,23 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 			argsB = callB.Arguments.Nodes
 		}
 		if len(argsA) != len(argsB) {
-			if isChainPrefix(a, b) {
+			if c.isChainPrefixWithDepth(a, b, infoA, depthB) {
 				return NodeComparisonSubset
 			}
 			return NodeComparisonInvalid
 		}
 
 		for i := range argsA {
-			argResult := compareNodesUncached(argsA[i], argsB[i])
+			argResult := c.compareSubNodes(argsA[i], argsB[i])
 			if argResult != NodeComparisonEqual {
-				if isChainPrefix(a, b) {
+				if c.isChainPrefixWithDepth(a, b, infoA, depthB) {
 					return NodeComparisonSubset
 				}
 				return NodeComparisonInvalid
 			}
 		}
 
-		exprResult := compareNodesUncached(callA.Expression, callB.Expression)
+		exprResult := c.compareSpineReceivers(callA.Expression, callB.Expression, infoA, depthB)
 		if exprResult != NodeComparisonEqual {
 			return exprResult
 		}
@@ -183,7 +403,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 	case ast.KindTypeReference:
 		refA := a.AsTypeReferenceNode()
 		refB := b.AsTypeReferenceNode()
-		nameResult := compareNodesUncached(refA.TypeName, refB.TypeName)
+		nameResult := c.compareSubNodes(refA.TypeName, refB.TypeName)
 		if nameResult != NodeComparisonEqual {
 			return NodeComparisonInvalid
 		}
@@ -198,7 +418,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 			return NodeComparisonInvalid
 		}
 		for i := range typeArgsA {
-			if compareNodesUncached(typeArgsA[i], typeArgsB[i]) != NodeComparisonEqual {
+			if c.compareSubNodes(typeArgsA[i], typeArgsB[i]) != NodeComparisonEqual {
 				return NodeComparisonInvalid
 			}
 		}
@@ -207,11 +427,11 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 	case ast.KindQualifiedName:
 		qualA := a.AsQualifiedName()
 		qualB := b.AsQualifiedName()
-		leftResult := compareNodesUncached(qualA.Left, qualB.Left)
+		leftResult := c.compareSubNodes(qualA.Left, qualB.Left)
 		if leftResult != NodeComparisonEqual {
 			return NodeComparisonInvalid
 		}
-		return compareNodesUncached(qualA.Right, qualB.Right)
+		return c.compareSubNodes(qualA.Right, qualB.Right)
 
 	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindNoSubstitutionTemplateLiteral:
 		if a.Text() == b.Text() {
@@ -225,17 +445,17 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		if binA.OperatorToken.Kind != binB.OperatorToken.Kind {
 			return NodeComparisonInvalid
 		}
-		if compareNodesUncached(binA.Left, binB.Left) != NodeComparisonEqual {
+		if c.compareSubNodes(binA.Left, binB.Left) != NodeComparisonEqual {
 			return NodeComparisonInvalid
 		}
-		return compareNodesUncached(binA.Right, binB.Right)
+		return c.compareSubNodes(binA.Right, binB.Right)
 
 	case ast.KindTypeOfExpression:
-		return compareNodesUncached(a.AsTypeOfExpression().Expression, b.AsTypeOfExpression().Expression)
+		return c.compareSubNodes(a.AsTypeOfExpression().Expression, b.AsTypeOfExpression().Expression)
 
 	case ast.KindAsExpression:
 		// Compare only the expression, ignore the type annotation
-		return compareNodesUncached(a.Expression(), b.Expression())
+		return c.compareSubNodes(a.Expression(), b.Expression())
 
 	case ast.KindTemplateExpression:
 		teA := a.AsTemplateExpression()
@@ -258,7 +478,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		for i := range spansA {
 			spanA := spansA[i].AsTemplateSpan()
 			spanB := spansB[i].AsTemplateSpan()
-			if compareNodesUncached(spanA.Expression, spanB.Expression) != NodeComparisonEqual {
+			if c.compareSubNodes(spanA.Expression, spanB.Expression) != NodeComparisonEqual {
 				return NodeComparisonInvalid
 			}
 			if spanA.Literal.Text() != spanB.Literal.Text() {
@@ -273,7 +493,7 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		if preA.Operator != preB.Operator {
 			return NodeComparisonInvalid
 		}
-		return compareNodesUncached(preA.Operand, preB.Operand)
+		return c.compareSubNodes(preA.Operand, preB.Operand)
 
 	case ast.KindNewExpression,
 		ast.KindObjectLiteralExpression,
@@ -287,10 +507,100 @@ func compareNodesUncached(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 	return NodeComparisonInvalid
 }
 
-func isChainPrefix(prefix *ast.Node, chain *ast.Node) bool {
-	p := skipDownwards(prefix)
-	c := skipDownwards(chain)
+// spineStepReceiver inspects one chain-spine link and reports its receiver
+// expression and whether folding `?.` across this link is syntactically and
+// semantically valid (no private member access and no parenthesized outermost
+// optional chain).
+func spineStepReceiver(cur *ast.Node) (*ast.Node, bool) {
+	switch cur.Kind {
+	case ast.KindPropertyAccessExpression:
+		prop := cur.AsPropertyAccessExpression()
+		if ast.IsPrivateIdentifier(prop.Name()) || isParenthesizedOptionalChain(prop.Expression) {
+			return prop.Expression, false
+		}
+		return prop.Expression, true
+	case ast.KindElementAccessExpression:
+		elem := cur.AsElementAccessExpression()
+		if isParenthesizedOptionalChain(elem.Expression) {
+			return elem.Expression, false
+		}
+		return elem.Expression, true
+	case ast.KindCallExpression:
+		call := cur.AsCallExpression()
+		if isParenthesizedOptionalChain(call.Expression) {
+			return call.Expression, false
+		}
+		return call.Expression, true
+	default:
+		return nil, false
+	}
+}
 
+// ensureRightSpineIndexed materializes or extends cur's left spine [0..depthB]
+// in O(1) amortized time per link when unwinding up the same right-hand chain,
+// recording the deepest invalid link <= d in spineNearestInvalid[d] so each
+// subsequent alignment query answers both guard validity and aligned-node
+// lookup in O(1) without re-walking depthB - depthA links.
+func (c *nodeComparator) ensureRightSpineIndexed(cur *ast.Node, depthB int) {
+	if len(c.spineNodes) > depthB && c.spineNodes[depthB] == cur {
+		return
+	}
+	if len(c.spineNodes) == depthB && depthB > 0 {
+		expr, valid := spineStepReceiver(cur)
+		if expr != nil && skipDownwards(expr) == c.spineNodes[depthB-1] {
+			c.alignmentSteps++
+			inv := c.spineNearestInvalid[depthB-1]
+			if !valid {
+				inv = depthB
+			}
+			c.spineNodes = append(c.spineNodes, cur)
+			c.spineNearestInvalid = append(c.spineNearestInvalid, inv)
+			return
+		}
+	}
+
+	needed := depthB + 1
+	if cap(c.spineNodes) < needed {
+		allocCap := max(2*needed, 32)
+		c.spineNodes = make([]*ast.Node, needed, allocCap)
+		c.spineNearestInvalid = make([]int, needed, allocCap)
+	} else {
+		c.spineNodes = c.spineNodes[:needed]
+		c.spineNearestInvalid = c.spineNearestInvalid[:needed]
+	}
+
+	n := cur
+	for d := depthB; d >= 1; d-- {
+		c.alignmentSteps++
+		c.spineNodes[d] = n
+		expr, valid := spineStepReceiver(n)
+		if valid {
+			c.spineNearestInvalid[d] = 0
+		} else {
+			c.spineNearestInvalid[d] = d
+		}
+		n = skipDownwards(expr)
+	}
+	c.spineNodes[0] = n
+	c.spineNearestInvalid[0] = 0
+	for d := 1; d <= depthB; d++ {
+		if c.spineNearestInvalid[d] < c.spineNearestInvalid[d-1] {
+			c.spineNearestInvalid[d] = c.spineNearestInvalid[d-1]
+		}
+	}
+}
+
+// isChainPrefixWithDepth checks whether unwrapped node p is a strict chain
+// prefix of unwrapped node cur, checking cur's spine kind/depth first and
+// reusing/updating (*infoA, *depthB) and the indexed right spine so neither
+// deep-left vs shallow-right, equal-depth, nor asymmetric D vs 2D chains
+// re-walk spine links quadratically.
+func (c *nodeComparator) isChainPrefixWithDepth(
+	p *ast.Node,
+	cur *ast.Node,
+	infoA *spineDepthInfo,
+	depthB *int,
+) bool {
 	// Only an expression that can itself head a chain can be a prefix of one,
 	// so `this && this.foo` is left alone while `this.a && this.a.b` folds.
 	switch p.Kind {
@@ -300,50 +610,68 @@ func isChainPrefix(prefix *ast.Node, chain *ast.Node) bool {
 		return false
 	}
 
-	// Walk down the left spine of the chain until we find a match
-	for {
-		switch c.Kind {
-		case ast.KindPropertyAccessExpression:
-			prop := c.AsPropertyAccessExpression()
-			// A private member cannot take `?.`, so no prefix of it can be
-			// folded into a chain that would have to pass through it.
-			if ast.IsPrivateIdentifier(prop.Name()) {
-				return false
-			}
-			if isParenthesizedOptionalChain(prop.Expression) {
-				return false
-			}
-			if compareNodesUncached(p, prop.Expression) == NodeComparisonEqual {
-				return true
-			}
-			c = skipDownwards(prop.Expression)
-			continue
-
-		case ast.KindElementAccessExpression:
-			elem := c.AsElementAccessExpression()
-			if isParenthesizedOptionalChain(elem.Expression) {
-				return false
-			}
-			if compareNodesUncached(p, elem.Expression) == NodeComparisonEqual {
-				return true
-			}
-			c = skipDownwards(elem.Expression)
-			continue
-
-		case ast.KindCallExpression:
-			call := c.AsCallExpression()
-			if isParenthesizedOptionalChain(call.Expression) {
-				return false
-			}
-			if compareNodesUncached(p, call.Expression) == NodeComparisonEqual {
-				return true
-			}
-			c = skipDownwards(call.Expression)
-			continue
-		}
-		break
+	// Check the right operand first: a non-chain node (depth 0, e.g. bare
+	// identifier `enabled` in `source.next... && enabled`) has no receiver and
+	// can never have p as a strict prefix.
+	if *depthB == 0 || !isChainSpineNode(cur) {
+		*depthB = 0
+		return false
 	}
-	return false
+	if *depthB < 0 {
+		*depthB = chainSpineDepth(cur)
+	}
+	if infoA.min >= *depthB {
+		return false
+	}
+	if !infoA.exact {
+		*infoA = chainSpineDepthUpTo(p, *depthB-1)
+		if infoA.min >= *depthB {
+			return false
+		}
+	}
+
+	// compareNodes(p, expr) == NodeComparisonEqual requires
+	// chainSpineDepth(p) == chainSpineDepth(expr). Because each step down cur's
+	// left spine decreases chainSpineDepth by 1, only the node at depth
+	// infoA.min can possibly match.
+	//
+	// When spineStackDepth == 0 (no enclosing compareSpineReceivers frame on the
+	// call stack, e.g. `user && user.a.b.c.d.e` or `a.b && a.b.c.d.e`), no
+	// caller will unwind onto cur's ancestors, so walking `steps` directly is
+	// strictly cheaper and avoids allocating a spine index slice.
+	steps := *depthB - infoA.min
+	if (steps <= 2 || (c.spineStackDepth == 0 && len(c.spineNodes) == 0)) &&
+		(len(c.spineNodes) <= *depthB || c.spineNodes[*depthB] != cur) {
+		for step := 1; step <= steps; step++ {
+			c.alignmentSteps++
+			expr, valid := spineStepReceiver(cur)
+			if !valid {
+				return false
+			}
+			if step == steps {
+				c.alignedCalls++
+				if !c.memoActive && c.shouldActivateMemo() {
+					c.activateMemo()
+				}
+				res, _, _ := c.compareNodesInternal(p, expr, *infoA, infoA.min)
+				return res == NodeComparisonEqual
+			}
+			cur = skipDownwards(expr)
+		}
+		return false
+	}
+
+	c.ensureRightSpineIndexed(cur, *depthB)
+	if c.spineNearestInvalid[*depthB] > infoA.min {
+		return false
+	}
+	aligned := c.spineNodes[infoA.min]
+	c.alignedCalls++
+	if !c.memoActive && c.shouldActivateMemo() {
+		c.activateMemo()
+	}
+	res, _, _ := c.compareNodesInternal(p, aligned, *infoA, infoA.min)
+	return res == NodeComparisonEqual
 }
 
 // isParenthesizedOptionalChain checks if a node is a ParenthesizedExpression

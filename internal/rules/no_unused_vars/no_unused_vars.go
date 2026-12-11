@@ -253,6 +253,41 @@ type VariableInfo struct {
 	Definition     *ast.Node
 }
 
+// configOptionSlotKey is a pointer-shaped key for single-element option slices
+// (the rule schema's maxItems is 1), avoiding interface-boxing heap allocations
+// on warm CachedByEnvironment lookups.
+type configOptionSlotKey *any
+
+type configEnvironmentKey struct {
+	first  *any
+	length int
+}
+
+var defaultConfig = Config{
+	Vars:         "all",
+	Args:         "after-used",
+	CaughtErrors: "all",
+}
+
+func parseOptionsForContext(ctx rule.RuleContext, options []any) *Config {
+	if len(options) == 0 {
+		return &defaultConfig
+	}
+	var key any
+	if len(options) == 1 {
+		key = configOptionSlotKey(&options[0])
+	} else {
+		key = configEnvironmentKey{
+			first:  &options[0],
+			length: len(options),
+		}
+	}
+	return rule.CachedByEnvironment(ctx, key, func() *Config {
+		parsed := parseOptions(options)
+		return &parsed
+	})
+}
+
 func parseOptions(options []any) Config {
 	config := Config{
 		Vars:         "all",
@@ -315,6 +350,8 @@ func parseOptionsFromMap(optsMap map[string]any, config *Config) {
 }
 
 func compilePatterns(config Config) Config {
+	// Cross-configuration retention and size bounds (4 KiB source / 64 KiB
+	// rewritten) are owned by internal/utils/ecmascript/regexp.
 	if config.VarsIgnorePattern != "" {
 		config.varsIgnoreRe, _ = esregexp.Compile(config.VarsIgnorePattern, "u")
 	}
@@ -2283,8 +2320,7 @@ func newRule() rule.Rule {
 			if ctx.SourceFile == nil {
 				return rule.RuleListeners{}
 			}
-			parsedOptions := parseOptions(options)
-			opts := &parsedOptions
+			opts := parseOptionsForContext(ctx, options)
 			reporter := &diagnosticReporter{ctx: ctx}
 			inlineGlobals := ctx.Globals.InlineDeclarations()
 			var globalRefsByName map[string][]*ast.Node

@@ -68,6 +68,38 @@ var patternCache = struct {
 	order:   make([]string, 0, maxCachedPatterns),
 }
 
+type configOptionSlotKey *any
+
+type configEnvironmentKey struct {
+	first  *any
+	length int
+}
+
+var defaultConfig = Config{
+	Vars:         "all",
+	Args:         "after-used",
+	CaughtErrors: "all",
+}
+
+func parseOptionsForContext(ctx rule.RuleContext, options []any) *Config {
+	if len(options) == 0 {
+		return &defaultConfig
+	}
+	var key any
+	if len(options) == 1 {
+		key = configOptionSlotKey(&options[0])
+	} else {
+		key = configEnvironmentKey{
+			first:  &options[0],
+			length: len(options),
+		}
+	}
+	return rule.CachedByEnvironment(ctx, key, func() *Config {
+		parsed := parseOptions(options)
+		return &parsed
+	})
+}
+
 func parseOptions(options []any) Config {
 	config := Config{
 		Vars:         "all",
@@ -1472,8 +1504,8 @@ var NoUnusedVarsRule = rule.CreateRule(rule.Rule{
 	Name:   "no-unused-vars",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		analyzeSourceFile(ctx, &opts)
+		opts := parseOptionsForContext(ctx, options)
+		analyzeSourceFile(ctx, opts)
 		return rule.RuleListeners{}
 	},
 })

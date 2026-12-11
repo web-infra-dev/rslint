@@ -561,11 +561,8 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
-		checkIfBoolExpressionIsNecessaryConditional := func(node *ast.Node, left *ast.Node, right *ast.Node, operator string) {
-			leftType := getConditionType(left)
+		checkBoolExpressionWithLeftType := func(node *ast.Node, leftType *checker.Type, leftStatic staticValue, right *ast.Node, operator string) {
 			rightType := getConditionType(right)
-
-			leftStatic := toStaticValue(leftType)
 			rightStatic := toStaticValue(rightType)
 
 			if leftStatic.ok && rightStatic.ok {
@@ -604,6 +601,11 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 					return
 				}
 			}
+		}
+
+		checkIfBoolExpressionIsNecessaryConditional := func(node *ast.Node, left *ast.Node, right *ast.Node, operator string) {
+			leftType := getConditionType(left)
+			checkBoolExpressionWithLeftType(node, leftType, toStaticValue(leftType), right, operator)
 		}
 
 		checkLogicalExpressionForUnnecessaryConditionals := func(node *ast.Node) {
@@ -794,17 +796,15 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 
 		checkCallExpression := func(node *ast.Node) {
 			callExpr := node.AsCallExpression()
+			if callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) == 0 {
+				return
+			}
 
 			if opts.checkTypePredicates {
-				// Check for truthiness assertion functions
-				truthinessArg := typescriptutil.FindTruthinessAssertedArgument(tc, callExpr)
+				truthinessArg, typeGuardResult := classifyCallTypePredicate(tc, callExpr)
 				if truthinessArg != nil {
 					checkNode(truthinessArg, false, nil)
-				}
-
-				// Check for type guard assertion functions
-				typeGuardResult := findTypeGuardAssertedArgument(tc, callExpr)
-				if typeGuardResult != nil {
+				} else if typeGuardResult != nil {
 					typeOfArgument := utils.GetConstrainedTypeAtLocation(tc, typeGuardResult.argument)
 					predType := typeGuardResult.predicateType
 					// Match original: skip any/unknown, check mutual assignability or union predicate
@@ -821,7 +821,7 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			}
 
 			// Check array method calls with predicates
-			if utils.IsArrayMethodCallWithPredicate(tc, callExpr) && len(callExpr.Arguments.Nodes) > 0 {
+			if utils.IsArrayMethodCallWithPredicate(tc, callExpr) {
 				callback := callExpr.Arguments.Nodes[0]
 
 				// An async or generator callback returns a Promise or generator
@@ -893,6 +893,31 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			case ast.KindQuestionQuestionEqualsToken:
 				checkNodeForNullish(assignExpr.Left)
 			}
+		}
+
+		type cachedSwitchOperand struct {
+			node     *ast.Node
+			condType *checker.Type
+			static   staticValue
+		}
+		var switchSlot0, switchSlot1 cachedSwitchOperand
+		getSwitchOperand := func(switchNode *ast.Node, expr *ast.Node) cachedSwitchOperand {
+			if switchNode == switchSlot0.node {
+				return switchSlot0
+			}
+			if switchNode == switchSlot1.node {
+				switchSlot0, switchSlot1 = switchSlot1, switchSlot0
+				return switchSlot0
+			}
+			condType := getConditionType(expr)
+			entry := cachedSwitchOperand{
+				node:     switchNode,
+				condType: condType,
+				static:   toStaticValue(condType),
+			}
+			switchSlot1 = switchSlot0
+			switchSlot0 = entry
+			return entry
 		}
 
 		return rule.RuleListeners{
@@ -969,9 +994,11 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 					return
 				}
 				switchStmt := switchNode.AsSwitchStatement()
-				checkIfBoolExpressionIsNecessaryConditional(
+				sw := getSwitchOperand(switchNode, switchStmt.Expression)
+				checkBoolExpressionWithLeftType(
 					caseClause.Expression,
-					switchStmt.Expression,
+					sw.condType,
+					sw.static,
 					caseClause.Expression,
 					"===",
 				)
@@ -1108,40 +1135,47 @@ type typeGuardResult struct {
 // mapping. Callers should use typescriptutil.FirstSpreadIndex /
 // typescriptutil.FindTruthinessAssertedArgument directly.
 
-func findTypeGuardAssertedArgument(tc *checker.Checker, callExpr *ast.CallExpression) *typeGuardResult {
+// classifyCallTypePredicate resolves callExpr's signature and type predicate at
+// most once, partitioning into either a truthiness assertion (`asserts x`) or a
+// type guard / type assertion (`x is T` / `asserts x is T`).
+func classifyCallTypePredicate(tc *checker.Checker, callExpr *ast.CallExpression) (*ast.Node, *typeGuardResult) {
 	sig := checker.Checker_getResolvedSignature(tc, callExpr.AsNode(), nil, checker.CheckModeNormal)
 	if sig == nil {
-		return nil
+		return nil, nil
 	}
 
 	predicate := tc.GetTypePredicateOfSignature(sig)
 	if predicate == nil {
-		return nil
+		return nil, nil
 	}
 
-	// Type guard: param is Type / asserts param is Type
-	if predicate.Type() == nil {
-		return nil
-	}
-
-	if predicate.Kind() != checker.TypePredicateKindIdentifier && predicate.Kind() != checker.TypePredicateKindAssertsIdentifier {
-		return nil
+	kind := predicate.Kind()
+	if kind != checker.TypePredicateKindIdentifier && kind != checker.TypePredicateKindAssertsIdentifier {
+		return nil, nil
 	}
 
 	paramIndex := predicate.ParameterIndex()
 	// Skip if parameter index is at or past a spread element (unreliable mapping)
 	spreadIdx := typescriptutil.FirstSpreadIndex(callExpr)
 	if spreadIdx >= 0 && int(paramIndex) >= spreadIdx {
-		return nil
+		return nil, nil
 	}
 	if int(paramIndex) >= len(callExpr.Arguments.Nodes) {
-		return nil
+		return nil, nil
 	}
 
-	return &typeGuardResult{
-		argument:      callExpr.Arguments.Nodes[paramIndex],
+	arg := callExpr.Arguments.Nodes[paramIndex]
+	if predicate.Type() == nil {
+		if kind == checker.TypePredicateKindAssertsIdentifier {
+			return arg, nil
+		}
+		return nil, nil
+	}
+
+	return nil, &typeGuardResult{
+		argument:      arg,
 		predicateType: predicate.Type(),
-		asserts:       predicate.Kind() == checker.TypePredicateKindAssertsIdentifier,
+		asserts:       kind == checker.TypePredicateKindAssertsIdentifier,
 	}
 }
 

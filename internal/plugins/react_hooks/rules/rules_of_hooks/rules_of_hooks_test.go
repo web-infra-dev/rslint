@@ -1,6 +1,7 @@
 package rules_of_hooks
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -109,12 +110,18 @@ func TestSourceMayUseHooks(t *testing.T) {
 		{name: "ordinary call", code: `service.render(value)`, want: false},
 		{name: "string only", code: `const marker = "useState()"`, want: false},
 		{name: "lowercase suffix", code: `useful()`, want: false},
+		{name: "english words containing use", code: `const user = reuse(house, because, users, used, "line1\nline2");`, want: false},
 		{name: "computed property is conservative", code: `React["useState"]()`, want: true},
+		{name: "computed hex escape", code: `React["u\x73eState"]()`, want: true},
+		{name: "computed identity escape", code: `React["u\seState"]()`, want: true},
+		{name: "computed line continuation", code: "React[\"u\\\nseState\"]()", want: true},
 		{name: "bare use", code: `use(value)`, want: true},
+		{name: "bare use with space", code: `use (value)`, want: true},
 		{name: "identifier hook", code: `useState(value)`, want: true},
 		{name: "property hook", code: `React.useState(value)`, want: true},
 		{name: "digit suffix", code: `use1(value)`, want: true},
 		{name: "escaped identifier", code: `u\u0073eState(value)`, want: true},
+		{name: "escaped leading u", code: `\u0075seState(value)`, want: true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
@@ -430,4 +437,42 @@ function lower(values) {
 			},
 		},
 	)
+}
+
+func BenchmarkRulesOfHooks_LargeStringDataModule(b *testing.B) {
+	payload := strings.Repeat("abcdefghij012345", (1<<20)/16)
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/data_module.ts",
+		PathKey:  "/data_module.ts",
+	}, `export const data = "`+payload+`";`, core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if listeners := RulesOfHooksRule.Run(ctx, nil); listeners != nil {
+			b.Fatal("expected nil listeners")
+		}
+	}
+}
+
+func BenchmarkSourceMayUseHooksNonHookFile(b *testing.B) {
+	var sb strings.Builder
+	for i := range 80 {
+		sb.WriteString("export function fetchUsers(user: User) { const reused = user.name + \"\\n\"; return because(reused, house); }\n")
+		_ = i
+	}
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/service.ts",
+		PathKey:  "/service.ts",
+	}, sb.String(), core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if listeners := RulesOfHooksRule.Run(ctx, nil); listeners != nil {
+			b.Fatal("expected nil listeners")
+		}
+	}
 }
