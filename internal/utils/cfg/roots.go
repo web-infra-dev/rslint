@@ -38,6 +38,35 @@ func RootOf(node *ast.Node) *ast.Node {
 	return nil
 }
 
+// RunsSynchronouslyIn reports whether node executes synchronously inside root,
+// stepping out through enclosing class static blocks and static field
+// initializers while stopping at functions, methods, accessors, and instance
+// field initializers.
+func RunsSynchronouslyIn(node *ast.Node, root *ast.Node) bool {
+	if node == nil || root == nil {
+		return false
+	}
+	for current := RootOf(node); current != nil; current = RootOf(current) {
+		if current == root {
+			return true
+		}
+		if !isStaticClassInitializer(current) {
+			return false
+		}
+	}
+	return false
+}
+
+func isStaticClassInitializer(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindClassStaticBlockDeclaration:
+		return true
+	case ast.KindPropertyDeclaration:
+		return ast.HasStaticModifier(node) && node.AsPropertyDeclaration().Initializer != nil
+	}
+	return false
+}
+
 // runsInsideRoot reports whether a direct child of a code path root runs in
 // that root rather than in the surrounding one. A member's name runs where the
 // member is declared, and so do the decorators on the member and on each of its

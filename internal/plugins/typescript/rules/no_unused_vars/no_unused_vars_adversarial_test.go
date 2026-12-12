@@ -1893,6 +1893,10 @@ func fixSyntaxOnlyTSX(t *testing.T, code string) string {
 // lintSyntaxOnlyTSX lints app.tsx through a tsconfig-less source-only Program,
 // as `parserOptions.project: false` does, with import autofix removal enabled.
 func lintSyntaxOnlyTSX(t *testing.T, code string) []rule.RuleDiagnostic {
+	return lintSyntaxOnlyTSXWithSettings(t, code, nil)
+}
+
+func lintSyntaxOnlyTSXWithSettings(t *testing.T, code string, settings map[string]any) []rule.RuleDiagnostic {
 	t.Helper()
 	root := "/virtual-syntax-only-jsx"
 	fileName := tspath.ResolvePath(root, "app.tsx")
@@ -1913,8 +1917,9 @@ func lintSyntaxOnlyTSX(t *testing.T, code string) []rule.RuleDiagnostic {
 		File:    fileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{
-				Name:     NoUnusedVarsRule.Name,
-				Severity: rule.SeverityError,
+				Name:        NoUnusedVarsRule.Name,
+				Severity:    rule.SeverityError,
+				Environment: &rule.RuleEnvironment{Settings: settings},
 				Run: func(ctx rule.RuleContext) rule.RuleListeners {
 					return NoUnusedVarsRule.Run(ctx, []any{map[string]any{
 						"enableAutofixRemoval": map[string]any{"imports": true},
@@ -1928,4 +1933,85 @@ func lintSyntaxOnlyTSX(t *testing.T, code string) []rule.RuleDiagnostic {
 		},
 	})
 	return diags
+}
+
+func TestNoUnusedVarsSyntaxOnlyReactSettings(t *testing.T) {
+	// Without a tsconfig (`Configured == false`), TypeScript's real JSX mode,
+	// factory, namespace, and module detection are unknown. Lint-only
+	// `settings.react` drives diagnostics while withholding `--fix` (offering a
+	// suggestion) on any binding that an unseen tsconfig may still require.
+	for _, tc := range []struct {
+		name     string
+		code     string
+		settings map[string]any
+	}{
+		{
+			name:     "settings.react.runtime automatic with sole import",
+			code:     "import React from 'react';\nconsole.log(<div />);\n",
+			settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+		},
+		{
+			name:     "settings.react.runtime automatic with export still withholds React autofix",
+			code:     "import * as React from './factory.js';\nexport const view = <box />;\n",
+			settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+		},
+		{
+			name:     "settings.react.runtime automatic withholds type-only React namespace autofix",
+			code:     "import type * as React from './factory.js';\nexport const view = <box />;\n",
+			settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+		},
+		{
+			name:     "settings.react.pragma h with sole unused import",
+			code:     "import { unused } from './dep.js';\nconsole.log(<box />);\n",
+			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+		},
+		{
+			name:     "settings.react.pragma h with export still withholds unknown value import",
+			code:     "import { unused } from './dep.js';\nexport const view = <box />;\n",
+			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := lintSyntaxOnlyTSXWithSettings(t, tc.code, tc.settings)
+			if len(diags) != 1 {
+				t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diags), diags)
+			}
+			if len(diags[0].Fixes()) != 0 {
+				t.Fatalf("expected autofix to be withheld in syntax-only mode, got %+v", diags[0].Fixes())
+			}
+			if diags[0].Suggestions == nil || len(*diags[0].Suggestions) != 1 {
+				t.Fatalf("expected 1 suggestion, got %+v", diags[0].Suggestions)
+			}
+		})
+	}
+
+	// Unrelated `import type` bindings when an `export` keeps the file a module,
+	// or files whose own `@jsxRuntime classic` + `@jsx` pragmas fully determine
+	// the compiler JSX behavior, still autofix cleanly.
+	for _, tc := range []struct {
+		name     string
+		code     string
+		settings map[string]any
+	}{
+		{
+			name:     "unrelated import type autofixes when export keeps module status",
+			code:     "import type { Props } from './dep.js';\nexport const view = <box />;\n",
+			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+		},
+		{
+			name:     "@jsxRuntime classic and @jsx override unseen react-jsx tsconfig",
+			code:     "/** @jsxRuntime classic */\n/** @jsx h */\nimport { unused } from './dep.js';\nconsole.log(<box />);\n",
+			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := lintSyntaxOnlyTSXWithSettings(t, tc.code, tc.settings)
+			if len(diags) != 1 {
+				t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diags), diags)
+			}
+			if len(diags[0].Fixes()) == 0 {
+				t.Fatalf("expected autofix to be applied, got none: %+v", diags[0])
+			}
+		})
+	}
 }

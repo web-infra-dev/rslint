@@ -23,12 +23,19 @@ type BranchAnalysis struct {
 }
 
 func (b *Builder[E]) possibleExpressionThrow(node *ast.Node) {
-	if !b.cur.Reachable || len(b.tryStack) == 0 {
+	if !b.cur.Reachable || b.typeDepth > 0 || len(b.tryStack) == 0 {
 		return
 	}
-	if b.branches.SafeExpression == nil || !b.branches.SafeExpression(node) {
+	if b.branches != nil {
+		if b.branches.SafeExpression == nil || !b.branches.SafeExpression(node) {
+			b.firstThrowableFork()
+		}
+		return
+	}
+	if b.safeRead != nil {
 		b.firstThrowableFork()
 	}
+	b.emitCatchThrow()
 }
 
 // AnalyzeIfBranches visits the if branches in one control-flow root.

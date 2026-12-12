@@ -91,13 +91,14 @@ Third-party rules support the standard [ESLint v10 custom rule API](https://esli
 
 These APIs are **not** supported in third-party plugin rules:
 
-| API                                                      | Notes                                                                                                                     |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `languageOptions.parser`                                 | Custom parsers in config are not supported                                                                                |
-| `processor`                                              | Config processors are not supported                                                                                       |
-| `onCodePath*` (`onCodePathStart`, `onCodePathEnd`, etc.) | ESLint code-path (control-flow) analysis is not implemented                                                               |
-| `Program.emit()` / `SourceFile.update()`                 | Read-only `Program`; emitting or mutating methods throw when called                                                       |
-| `parserOptions.project: true`                            | Use [`projectService: true`](/config/language-options#languageoptionsparseroptionsprojectservice) for automatic discovery |
+| API                                                      | Notes                                                                                                                                                                                                     |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `languageOptions.parser`                                 | Custom parsers in config are not supported                                                                                                                                                                |
+| `processor`                                              | Config processors are not supported                                                                                                                                                                       |
+| `onCodePath*` (`onCodePathStart`, `onCodePathEnd`, etc.) | ESLint code-path (control-flow) analysis is not implemented                                                                                                                                               |
+| `Program.emit()` / `SourceFile.update()`                 | Read-only `Program`; emitting or mutating methods throw when called                                                                                                                                       |
+| `parserOptions.project: true`                            | Use [`projectService: true`](/config/language-options#languageoptionsparseroptionsprojectservice) for automatic discovery                                                                                 |
+| Cross-boundary `sourceCode.markVariableAsUsed()`         | Works between third-party JS plugin rules on the same file, but does not mark variables for built-in Go rules (such as `no-unused-vars`, `@typescript-eslint/no-unused-vars`, or `no-useless-assignment`) |
 
 :::note
 Type-aware third-party JS plugins that inspect TypeScript compiler enums via `parserServices` require `typescript >= 6` in the workspace (see [Type-aware rules](#type-aware-rules)).

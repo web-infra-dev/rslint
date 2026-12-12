@@ -35,6 +35,7 @@ var PreferExportFromRule = rule.Rule{
 		var directExports []*ast.ExportDeclaration
 		var localExports map[*ast.Node]localExport
 		var jsxNodes []*ast.Node
+		var hasJSXFragment bool
 		var hasDirectEval bool
 		addExport := func(local *ast.Node, exported localExport) {
 			if local == nil || local.Kind != ast.KindIdentifier {
@@ -115,8 +116,14 @@ var PreferExportFromRule = rule.Rule{
 						}
 						jsdocRefs = &index
 					}
+					var unconfiguredCompilerJSX scopeanalysis.JSXRuntime
+					guardUnconfiguredJSXFix := false
+					if len(jsxNodes) > 0 {
+						unconfiguredCompilerJSX = scopeanalysis.CompilerJSXRuntimeFor(ctx)
+						guardUnconfiguredJSXFix = !unconfiguredCompilerJSX.Configured && !unconfiguredCompilerJSX.Automatic
+					}
 					for _, match := range matches {
-						reportReexport(ctx, match, directExports, hasDirectEval, jsdocRefs)
+						reportReexport(ctx, match, directExports, hasDirectEval, guardUnconfiguredJSXFix, unconfiguredCompilerJSX, hasJSXFragment, jsdocRefs)
 					}
 				}
 			},
@@ -125,7 +132,10 @@ var PreferExportFromRule = rule.Rule{
 			collectJSX := func(node *ast.Node) { jsxNodes = append(jsxNodes, node) }
 			listeners[ast.KindJsxOpeningElement] = collectJSX
 			listeners[ast.KindJsxSelfClosingElement] = collectJSX
-			listeners[ast.KindJsxFragment] = collectJSX
+			listeners[ast.KindJsxFragment] = func(node *ast.Node) {
+				hasJSXFragment = true
+				jsxNodes = append(jsxNodes, node)
+			}
 		}
 		return listeners
 	},
@@ -277,28 +287,64 @@ func appendReexports(matches []reexport, bindings []*scope.Variable, localExport
 // Resolve each site so an earlier shadowed factory cannot hide a later use.
 func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*ast.Node, references map[*scope.Variable][]*ast.Node) {
 	jsx := scopeanalysis.JSXRuntimeFor(ctx)
-	if jsx.Automatic {
-		return
-	}
-	factory, fragment := jsx.Factory, jsx.Fragment
-	if fragment == factory {
-		fragment = ""
-	}
-	mark := func(node *ast.Node, name string) {
-		decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, node, name, jsx.PreserveConstEnums)
-		for _, binding := range decls {
-			if binding.IsValueBinding {
-				references[binding] = append(references[binding], node)
-				return
+	if !jsx.Automatic {
+		factory, fragment := jsx.Factory, jsx.Fragment
+		if fragment == factory {
+			fragment = ""
+		}
+		mark := func(node *ast.Node, name string) {
+			decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, node, name, jsx.PreserveConstEnums)
+			for _, binding := range decls {
+				if binding.IsValueBinding {
+					references[binding] = append(references[binding], node)
+					return
+				}
+			}
+		}
+		for _, node := range nodes {
+			if factory != "" {
+				mark(node, factory)
+			}
+			if fragment != "" && node.Kind == ast.KindJsxFragment {
+				mark(node, fragment)
 			}
 		}
 	}
-	for _, node := range nodes {
-		if factory != "" {
-			mark(node, factory)
+
+	// Under `jsx: "preserve"` / `"react-native"` with `settings.react`, removing
+	// a local import that supplies TypeScript's `JSX` type namespace (for
+	// example `React.JSX`) breaks type-checking with `TS7026`.
+	typeNS := scopeanalysis.JSXTypeNamespaceFor(ctx, jsx)
+	if typeNS == "" {
+		return
+	}
+	var idToVar map[*ast.Node]*scope.Variable
+	for _, lexicalScope := range manager.Scopes {
+		for _, binding := range lexicalScope.ByName[typeNS] {
+			if binding.Kind != scope.DefImport || binding.ID == nil {
+				continue
+			}
+			if idToVar == nil {
+				idToVar = make(map[*ast.Node]*scope.Variable)
+			}
+			idToVar[binding.ID] = binding
 		}
-		if fragment != "" && node.Kind == ast.KindJsxFragment {
-			mark(node, fragment)
+	}
+	if len(idToVar) == 0 {
+		return
+	}
+	for _, node := range nodes {
+		sym := scopeanalysis.ResolveJSXTypeNamespaceBinding(ctx.TypeChecker, node, typeNS)
+		if sym == nil {
+			continue
+		}
+		for _, decl := range sym.Declarations() {
+			if name := decl.Name(); name != nil {
+				if binding := idToVar[name]; binding != nil {
+					references[binding] = append(references[binding], node)
+					break
+				}
+			}
 		}
 	}
 }
@@ -314,7 +360,16 @@ func nameText(sourceFile *ast.SourceFile, name *ast.Node) string {
 	return utils.TrimmedNodeText(sourceFile, name)
 }
 
-func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, hasDirectEval bool, jsdocRefs *scopeanalysis.JSDocBindingIndex) {
+func reportReexport(
+	ctx rule.RuleContext,
+	match reexport,
+	directExports []*ast.ExportDeclaration,
+	hasDirectEval bool,
+	guardUnconfiguredJSXFix bool,
+	compilerJSX scopeanalysis.JSXRuntime,
+	hasJSXFragment bool,
+	jsdocRefs *scopeanalysis.JSDocBindingIndex,
+) {
 	if match.node.Kind == ast.KindVariableStatement && hasAttachedJSDoc(ctx, match.node) {
 		return
 	}
@@ -329,6 +384,18 @@ func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.E
 	if hasDirectEval && (match.removeImport || match.node.Kind == ast.KindVariableStatement) {
 		ctx.ReportNode(match.node, message)
 		return
+	}
+	// In syntax-only / unconfigured JSX files (`!compiler.Configured`), an
+	// unseen tsconfig may still require a removed local import or exported
+	// `const` alias for classic emit (`TS2874`) or its `JSX` type namespace
+	// (`TS7026`), so keep diagnostics without removing that local binding.
+	if guardUnconfiguredJSXFix {
+		removesCompilerJSX := (match.removeImport && compilerJSX.MayRequireBinding(match.imported.Name, match.imported.IsTypeOnlyImport, true, hasJSXFragment)) ||
+			(match.node.Kind == ast.KindVariableStatement && compilerJSX.MayRequireBinding(match.name.Text(), false, true, hasJSXFragment))
+		if removesCompilerJSX {
+			ctx.ReportNode(match.node, message)
+			return
+		}
 	}
 	if match.suggest {
 		ctx.ReportNodeWithDeferredSuggestions(match.node, message, func() []rule.RuleSuggestion {

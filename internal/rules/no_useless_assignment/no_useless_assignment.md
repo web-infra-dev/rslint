@@ -78,23 +78,38 @@ function fn() {
   positions; and in `({ [a = 1]: x } = (a = 2, obj)); console.log(a)` this
   rule reports the genuinely dead `a = 2` where ESLint reports the `a = 1`
   the log actually observes.
-- Every label wrapped around a loop resolves its `break`/`continue`:
-  `outer: inner: while (cond) { … continue outer; }` keeps its back edge, so
-  values the next iteration reads are counted as used. ESLint attaches only
-  the innermost label and falsely reports such assignments.
+- Every label wrapped around a loop resolves its `break`/`continue`: in
+  `outer: inner: while (cond) { … continue outer; }`, values read on the next
+  iteration are counted as used, whereas ESLint only recognizes the innermost
+  label and falsely reports such assignments.
 - A variable read from inside a parameter decorator's arguments is treated as
   used, so assignments to it are never reported:
   `const pipe = {}; class C { handler(@Body(pipe) body) {} }`. ESLint reports
   `const pipe = {}` here — a known false positive
   ([eslint/eslint#20947](https://github.com/eslint/eslint/issues/20947)).
-- For deeply nested `try`/`catch`/`switch` combinations, this rule's control
-  flow modeling can occasionally diverge from ESLint's own, which has open,
-  accepted-but-unfixed bugs in the same area
-  ([eslint/eslint#17579](https://github.com/eslint/eslint/issues/17579)) and
-  its own false negatives on some such shapes. Matching it exactly there is
-  hard to pin down, so it is left as a known gap. These shapes are rare in
-  practice; in the large majority of real code this rule reports the same
-  findings as ESLint.
+- In classic JSX (configured via `@jsx` / `@jsxFrag` / `@jsxRuntime` comments,
+  `settings.react`, or `tsconfig.json`), JSX elements and shorthand fragments
+  count as reads of their factory and fragment functions before attributes and
+  children run. Under automatic JSX runtimes, JSX does not read local factory
+  variables.
+- Reading an outer variable in a class `static` field or `static {}` block does
+  not stop the rule from checking later assignments to that variable, since
+  static initializers run immediately when the class is defined: in
+  `let h = a; class C { static x = h(); } h = b;`, the unused `h = b` is
+  reported (ESLint misses it). Reads in instance fields, methods,
+  getters/setters, or functions inside static blocks are still treated as
+  deferred.
+- Inside a `try` block with branches, an operation that can throw in one branch
+  does not hide an error that could be thrown in another branch. For example, in
+  `var v = 1; try { if (this) { var v = 2; return a(); } return b(); } catch { return v; }`,
+  `var v = 1` stays valid because `b()` can still throw before `v` changes,
+  whereas ESLint reports it. When the other branch cannot throw (for example, it
+  only returns an already-initialized local), unused assignments before `try`
+  are still reported.
+- For rare, deeply nested `try`/`catch`/`switch` combinations, results can
+  occasionally differ from ESLint, which has open issues in the same area
+  ([eslint/eslint#17579](https://github.com/eslint/eslint/issues/17579)). In the
+  large majority of real code this rule reports the same findings as ESLint.
 
 ## Original Documentation
 

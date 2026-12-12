@@ -837,9 +837,17 @@ func automaticJSXModuleImports(ctx rule.RuleContext) ([]*ast.Node, bool) {
 	// `jsx: "react-native"` with `jsxImportSource`, because TypeScript only
 	// resolves implicit `jsx-runtime` types for external modules (`TS2875` /
 	// `TS7026`) in addition to omitting `_jsx` runtime imports on emit.
-	jsx := scopeanalysis.JSXRuntimeFor(ctx)
-	if !jsx.Automatic {
-		return nil, false
+	// Inspect the TypeScript compiler runtime so configured projects track
+	// `tsc` rather than lint-only `settings.react` overrides. When no tsconfig
+	// is loaded (`!compiler.Configured`), an unseen tsconfig may still compile
+	// the JSX file with `jsx: "react-jsx"` and `moduleDetection: "legacy"`
+	// unless the file itself forces `@jsxRuntime classic`, so withhold `--fix`
+	// removal of the final external-module marker while keeping suggestions.
+	compiler := scopeanalysis.CompilerJSXRuntimeFor(ctx)
+	if !compiler.Automatic {
+		if compiler.Configured || ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(file, "jsxruntime"), "factory") == "classic" {
+			return nil, false
+		}
 	}
 	emi := file.ParseOptions().ExternalModuleIndicatorOptions
 	if emi.Force || emi.JSX {
@@ -867,7 +875,7 @@ func automaticJSXModuleImports(ctx rule.RuleContext) ([]*ast.Node, bool) {
 			imports = append(imports, stmt)
 		}
 	}
-	return imports, jsx.Configured
+	return imports, compiler.Configured
 }
 
 func fileContainsImportMeta(file *ast.SourceFile) bool {
@@ -1394,8 +1402,11 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		msg := buildUnusedVarMessage(lv.name, assigned, additional)
 		if len(lv.defs) == 1 && def.Kind == scope.DefImport {
 			if importNode := importBindingNode(def); importNode != nil {
-				mayBeJSXFactory := collected.jsxFactoryUnknown &&
-					!ast.IsPartOfTypeOnlyImportOrExportDeclaration(importNode)
+				mayBeJSXFactory := collected.mayBeCompilerJSXBinding(
+					ctx,
+					lv.name,
+					ast.IsPartOfTypeOnlyImportOrExportDeclaration(importNode),
+				)
 				reportUnusedImport(
 					ctx,
 					reportNode,

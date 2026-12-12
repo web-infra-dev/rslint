@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -47,6 +48,13 @@ func TestConsistentTypeImportsExtras(t *testing.T) {
 		tspath.ResolvePath(root.Dir, reactVerbatimConfig): `{
   "compilerOptions": { "jsx": "react", "verbatimModuleSyntax": true, "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,
+		tspath.ResolvePath(root.Dir, "jsx-factory.ts"): `export function createElement(_tag: unknown, _props: unknown) { return null; }
+export namespace JSX {
+  export interface IntrinsicElements {
+    box: {};
+  }
+}
+`,
 	})
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &ConsistentTypeImportsRule, []rule_tester.ValidTestCase{
 		// ---- Dimension 4: a parenthesized value reference stays a value use ----
@@ -141,6 +149,20 @@ export namespace Example {
 			Code:     "import * as React from './factory.js'; type Factory = typeof React; export namespace Example { declare function React(): Factory; export const view = <div />; }",
 			FileName: "test.tsx",
 			TSConfig: reactVerbatimConfig,
+		},
+		// ---- settings.react for JSX factories under bare preserve vs explicit tsconfig ----
+		{
+			Code:     "import { h, Fragment } from 'preact'; export type H = typeof h; export type F = typeof Fragment; export const el = <><div /></>;",
+			FileName: "test.tsx",
+			Settings: map[string]any{"react": map[string]any{"pragma": "h", "fragment": "Fragment"}},
+		},
+		{
+			// Explicit tsconfig `jsx: "react"` wins over `settings.react.runtime: "automatic"`,
+			// keeping `React` as a value import so tsc does not fail with TS1361.
+			Code:     "import * as React from './jsx-factory.js';\nexport type Factory = typeof React;\nexport const view = <box />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 		},
 	}, []rule_tester.InvalidTestCase{
 		// ---- ECMAScript trim: a BOM between the default binding and comma is whitespace ----
@@ -302,6 +324,33 @@ import Value from 'foo'; Value(); type T = Type.Foo;`},
 			Output:   []string{"import type React from 'react'; export type T = React.FC; export class C { static { const React = {}; void (<div />); void React; } }"},
 			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
 		},
+		// ---- settings.react.runtime: "automatic" under bare preserve JSX ----
+		// Under `jsx: "preserve"`, converting to `import type` still preserves the
+		// `React.JSX` type namespace for TypeScript while matching the automatic bundler.
+		{
+			Code:     "import * as React from './jsx-factory.js';\nexport type Factory = typeof React;\nexport const view = <box />;",
+			FileName: "test.tsx",
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Output:   []string{"import type * as React from './jsx-factory.js';\nexport type Factory = typeof React;\nexport const view = <box />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			// Explicit tsconfig `jsx: "react-jsx"` wins over `settings.react.runtime: "classic"`.
+			Code:     "import { h } from 'preact';\nexport type H = typeof h;\nexport const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react-jsx.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+			Output:   []string{"import type { h } from 'preact';\nexport type H = typeof h;\nexport const el = <div />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code:     "import { h } from 'preact';\nexport type H = typeof h;\nexport const el = <div />;",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react-jsx.json",
+			Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+			Output:   []string{"import type { h } from 'preact';\nexport type H = typeof h;\nexport const el = <div />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
 	})
 }
 
@@ -372,5 +421,48 @@ func TestConsistentTypeImportsEditDemand(t *testing.T) {
 	}
 	if fixes := diagnostics[rule.EditDemandAll][0].FixesPtr; fixes == nil || len(*fixes) == 0 {
 		t.Error("all-edits demand produced no fixes")
+	}
+}
+
+func TestConsistentTypeImportsSyntaxOnlyReactSettings(t *testing.T) {
+	// Without a tsconfig (`parserOptions.project: false`), `settings.react.runtime:
+	// "automatic"` still reports `typeOverValue` on `React` but withholds `--fix`
+	// so rewriting to `import type` cannot trigger TS1361 under an unseen `jsx: "react"` build.
+	rootDir := "/virtual-consistent-type-imports-syntax-only"
+	fileName := tspath.ResolvePath(rootDir, "app.tsx")
+	code := "import * as React from './factory.js';\nexport type Factory = typeof React;\nexport const view = <box />;\n"
+	fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
+	prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{fileName},
+		Host:            utils.CreateCompilerHost(rootDir, fs),
+		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: prog,
+		File:    fileName,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:        ConsistentTypeImportsRule.Name,
+				Severity:    rule.SeverityError,
+				Environment: &rule.RuleEnvironment{Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}}},
+				Run:         func(ctx rule.RuleContext) rule.RuleListeners { return ConsistentTypeImportsRule.Run(ctx, nil) },
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+		},
+	})
+	if len(diagnostics) != 1 {
+		t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diagnostics), diagnostics)
+	}
+	if len(diagnostics[0].Fixes()) != 0 {
+		t.Fatalf("expected autofix to be withheld in syntax-only JSX mode, got %+v", diagnostics[0].Fixes())
 	}
 }

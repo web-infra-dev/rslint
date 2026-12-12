@@ -24,6 +24,7 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 		reactJSXStaleFactoryConfig    = "tsconfig.react-jsx-stale-factory.json"
 		reactJSXLegacyModuleConfig = "tsconfig.react-jsx-legacy-module.json"
 		reactLegacyModuleConfig    = "tsconfig.react-legacy-module.json"
+		preserveLegacyModuleConfig = "tsconfig.preserve-legacy-module.json"
 	)
 	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
@@ -44,6 +45,28 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 		tspath.ResolvePath(root.Dir, reactLegacyModuleConfig): `{
   "compilerOptions": { "jsx": "react", "moduleDetection": "legacy", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,
+		tspath.ResolvePath(root.Dir, preserveLegacyModuleConfig): `{
+  "compilerOptions": { "jsx": "preserve", "moduleDetection": "legacy", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, "tsconfig.preserve-no-types.json"): `{
+  "compilerOptions": { "jsx": "preserve", "types": [], "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
+}`,
+		tspath.ResolvePath(root.Dir, "jsx-factory.ts"): `export function createElement(_tag: unknown, _props: unknown) { return null; }
+export namespace JSX {
+  export interface IntrinsicElements {
+    box: {};
+  }
+}
+`,
+		tspath.ResolvePath(root.Dir, "legacy-jsx.d.ts"): `export function createElement(...args: unknown[]): unknown;
+declare global {
+  namespace JSX {
+    interface IntrinsicElements {
+      box: {};
+    }
+  }
+}
+`,
 	})
 
 	valid := []rule_tester.ValidTestCase{
@@ -69,6 +92,46 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 			Code:     "/** @jsxRuntime classic */\n/** @jsx h */\n/** @jsxFrag Frag */\nimport { h, Frag } from 'preact';\nexport const A = () => <><div /></>;\n",
 			Tsx:      true,
 			TSConfig: "tsconfig.react-jsx.json",
+		},
+		// settings.react pragma + fragment under preserve mode keep factory imports alive even with import autofix enabled.
+		{
+			Code:     "import { h, Frag } from 'preact';\nexport const A = () => <><div /></>;\n",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"pragma": "h", "fragment": "Frag"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+		},
+		// settings.react.runtime: "classic" + pragma applies under bare preserve mode.
+		{
+			Code:     "import { h } from 'preact';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+		},
+		// Explicit tsconfig `jsx: "react"` takes precedence over `settings.react.runtime: "automatic"`
+		// so autofix cannot delete the React binding required by tsc (TS2874).
+		{
+			Code:     "import * as React from './jsx-factory.js';\nexport const view = <box />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+		},
+		// Under bare `jsx: "preserve"` + `settings.react.runtime: "automatic"`, an import
+		// supplying the compiler's `JSX` type namespace (`React.JSX`) stays alive so
+		// deleting it cannot trigger TS7026.
+		{
+			Code:     "import * as React from './jsx-factory.js';\nexport const view = <box />;\n",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+		},
+		// Under bare `jsx: "preserve"` + `settings.react.pragma: "h"`, both the custom
+		// runtime factory `h` and the `React.JSX` type namespace import stay alive.
+		{
+			Code:     "import * as React from './jsx-factory.js';\nimport { h } from 'preact';\nexport const view = <box />;\n",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
 		},
 		// Classic mode with inner ambient `declare const React` keeps both the
 		// ambient declaration and the outer runtime import used.
@@ -458,6 +521,127 @@ export namespace Outer {
 			TSConfig: "tsconfig.react.json",
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unusedVar", Line: 4, Column: 17},
+			},
+		},
+		// settings.react pragma + fragment under preserve mode preserves factory imports while autofixing unrelated unused imports.
+		{
+			Code:     "import { h, Frag, Unused } from 'preact';\nexport const A = () => <><div /></>;\n",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"pragma": "h", "fragment": "Frag"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"import { h, Frag } from 'preact';\nexport const A = () => <><div /></>;\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 19},
+			},
+		},
+		// settings.react.runtime: "automatic" under bare `jsx: "preserve"` reports unused `React`
+		// but withholds `--fix` (downgrading to a suggestion) because tsc itself is not in
+		// automatic mode and the import may supply global JSX augmentations (`TS7026`).
+		{
+			Code:     "import React from 'react';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "export const A = () => <div />;\n",
+					}},
+				},
+			},
+		},
+		// Bare `jsx: "preserve"` + `types: []` + `settings.react.runtime: "automatic"` where the
+		// import pulls in `declare global { namespace JSX { ... } }`: `--fix` is withheld so
+		// deleting the import cannot trigger TS7026.
+		{
+			Code:     "import * as React from './legacy-jsx.js';\nexport const view = <box />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.preserve-no-types.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 13,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "export const view = <box />;\n",
+					}},
+				},
+			},
+		},
+		// Under bare `jsx: "preserve"` + `settings.react.runtime: "automatic"`, unrelated unused
+		// imports still autofix cleanly while keeping the withheld `React` binding intact.
+		{
+			Code:     "import React, { unused } from 'react';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"import React from 'react';\nexport const A = () => <div />;\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedVar",
+						Output:    "import  { unused } from 'react';\nexport const A = () => <div />;\n",
+					}},
+				},
+				{MessageId: "unusedVar", Line: 1, Column: 17},
+			},
+		},
+		// Explicit tsconfig `jsx: "react-jsx"` takes precedence over `settings.react.runtime: "classic"`.
+		{
+			Code:     "import { h } from 'preact';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"export const A = () => <div />;\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 10},
+			},
+		},
+		// settings.react.runtime: "automatic" under configured bare `jsx: "preserve"` + `moduleDetection: "legacy"`
+		// reports unused React and withholds `--fix` (offering a suggestion) since tsc is not in automatic mode.
+		{
+			Code:     "import React from 'react';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: preserveLegacyModuleConfig,
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unusedVar", Line: 1, Column: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "removeUnusedImportDeclaration",
+						Output:    "console.log(<div />);\n",
+					}},
+				},
+			},
+		},
+		// Stale settings.react.pragma without `runtime: "classic"` is ignored under `jsx: "react-jsx"`.
+		{
+			Code:     "import { h } from 'preact';\nexport const A = () => <div />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Output:   []string{"export const A = () => <div />;\n"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 10},
+			},
+		},
+		// Under `moduleDetection: "legacy"` + `jsx: "react-jsx"`, even with `settings.react.runtime: "classic"`,
+		// TypeScript compiler itself still uses automatic JSX so removing the sole import is withheld to avoid TS2875/TS7026.
+		{
+			Code:     "import { unused } from './other.js';\nconsole.log(<div />);\n",
+			Tsx:      true,
+			TSConfig: reactJSXLegacyModuleConfig,
+			Settings: map[string]any{"react": map[string]any{"runtime": "classic"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedVar", Line: 1, Column: 10},
 			},
 		},
 	}

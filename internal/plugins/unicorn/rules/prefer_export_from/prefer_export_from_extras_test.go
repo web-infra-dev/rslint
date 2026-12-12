@@ -33,7 +33,14 @@ func TestPreferExportFromExtras(t *testing.T) {
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig):          `{"compilerOptions":{"jsx":"react-jsxdev","target":"esnext","module":"esnext","noLib":true}}`,
 		tspath.ResolvePath(root.Dir, preserveImportSourceConfig): `{"compilerOptions":{"jsx":"preserve","jsxImportSource":"preact","target":"esnext","module":"esnext","noLib":true}}`,
 		tspath.ResolvePath(root.Dir, reactJSXStaleFactoryConfig): `{"compilerOptions":{"jsx":"react-jsx","jsxFactory":"h","jsxFragmentFactory":"Fragment","target":"esnext","module":"esnext","noLib":true}}`,
-		tspath.ResolvePath(root.Dir, reactClassicConfig):         `{"compilerOptions":{"jsx":"react","target":"esnext","module":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, reactClassicConfig): `{"compilerOptions":{"jsx":"react","target":"esnext","module":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, "jsx-factory.ts"): `export function createElement(_tag: unknown, _props: unknown) { return null; }
+export namespace JSX {
+  export interface IntrinsicElements {
+    box: {};
+  }
+}
+`,
 	})
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &prefer_export_from.PreferExportFromRule,
 		[]rule_tester.ValidTestCase{
@@ -105,6 +112,30 @@ export const a = value, b = value;`},
 				TSConfig: reactClassicConfig,
 				Options:  map[string]any{"checkUsedVariables": false},
 			},
+			{
+				// settings.react pragma + fragment keep factory imports alive under preserve mode.
+				Code:     "import {h, Fragment} from 'preact';\nexport const view = <><div /></>;\nexport {h, Fragment};",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"pragma": "h", "fragment": "Fragment"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
+				// Explicit tsconfig `jsx: "react"` wins over `settings.react.runtime: "automatic"`,
+				// keeping the local `React` binding so tsc does not fail with TS2874.
+				Code:     "import * as React from './jsx-factory.js';\nexport const view = <box />;\nexport {React};",
+				Tsx:      true,
+				TSConfig: reactClassicConfig,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
+				// Under bare `jsx: "preserve"` + `settings.react.runtime: "automatic"`, an import
+				// supplying `React.JSX` stays local so removing it cannot trigger TS7026.
+				Code:     "import * as React from './jsx-factory.js';\nexport const view = <box />;\nexport {React};",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -126,6 +157,26 @@ export const a = value, b = value;`},
 				Options: map[string]any{"checkUsedVariables": true},
 				Output:  []string{"import React from 'react';\nconst element = <div />;\n\nexport {default as React} from 'react';"},
 				Errors:  []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				// settings.react.runtime: "automatic" applies under bare preserve mode when
+				// the import does not supply a `JSX` type namespace.
+				Code:     "import React from 'react';\nconst element = <div />;\nexport {React};",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+				Output:   []string{"\nconst element = <div />;\n\nexport {default as React} from 'react';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				// Explicit tsconfig `jsx: "react-jsx"` wins over `settings.react.runtime: "classic"`.
+				Code:     "import {h} from 'preact';\nexport const view = <div />;\nexport {h};",
+				Tsx:      true,
+				TSConfig: reactJSXConfig,
+				Settings: map[string]any{"react": map[string]any{"runtime": "classic", "pragma": "h"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+				Output:   []string{"\nexport const view = <div />;\n\nexport {h} from 'preact';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
 			},
 			{
 				// Automatic JSX (`react-jsx`) in TSX does not consume React, so the import is removed.
@@ -682,6 +733,94 @@ func TestPreferExportFromJSDocNoUnusedLocals(t *testing.T) {
 			if len(afterDiags) != 0 {
 				t.Fatalf("tsgo failed after autofix (%d diagnostics):\noutput:\n%s\nfirst: TS%d %s",
 					len(afterDiags), output, afterDiags[0].Code(), afterDiags[0].String())
+			}
+		})
+	}
+}
+
+func TestPreferExportFromSyntaxOnlyReactSettings(t *testing.T) {
+	// Without a tsconfig / TypeChecker (`parserOptions.project: false`),
+	// `settings.react.runtime: "automatic"` still reports the re-export but
+	// withholds autofixes that would remove a local import or `export const`
+	// alias that an unseen classic/preserve tsconfig may still require for JSX
+	// emit (`TS2874`) or its `JSX` type namespace (`TS7026`).
+	for _, tc := range []struct {
+		name      string
+		code      string
+		options   map[string]any
+		wantFixed bool
+	}{
+		{
+			name:      "re-exported namespace import React withholds autofix",
+			code:      "import * as React from './factory.js';\nexport { React };\nexport const view = <box />;\n",
+			options:   map[string]any{"checkUsedVariables": false},
+			wantFixed: false,
+		},
+		{
+			name:      "exported const React alias with surviving import withholds autofix",
+			code:      "import { runtime } from './factory.js';\nexport const React = runtime;\nvoid runtime;\nconst Box = () => null;\nexport const view = <Box />;\n",
+			wantFixed: false,
+		},
+		{
+			name:      "exported const matching @jsx pragma withholds autofix",
+			code:      "/** @jsx h */\nimport { runtime } from './factory.js';\nexport const h = runtime;\nvoid runtime;\nexport const view = <div />;\n",
+			wantFixed: false,
+		},
+		{
+			name:      "exported const unrelated to explicit @jsx pragma still autofixes without fragments",
+			code:      "/** @jsx h */\nimport { runtime } from './factory.js';\nexport const React = runtime;\nvoid runtime;\nexport const view = <div />;\n",
+			wantFixed: true,
+		},
+		{
+			name:      "exported const alias with shorthand fragment and unknown @jsxFrag withholds autofix",
+			code:      "/** @jsx h */\nimport { runtime } from './factory.js';\nexport const Frag = runtime;\nvoid runtime;\nexport const view = <></>;\n",
+			wantFixed: false,
+		},
+		{
+			name:      "explicit @jsxRuntime automatic still autofixes exported const React alias",
+			code:      "/** @jsxRuntime automatic */\nimport { runtime } from './factory.js';\nexport const React = runtime;\nvoid runtime;\nexport const view = <div />;\n",
+			wantFixed: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := "/virtual-prefer-export-from-syntax-only"
+			fileName := tspath.ResolvePath(rootDir, "app.tsx")
+			fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: tc.code})
+			prog, err := program.NewFromRoots(program.RootOptions{
+				RootFileNames:   []string{fileName},
+				Host:            utils.CreateCompilerHost(rootDir, fs),
+				CompilerOptions: program.SourceOnlyCompilerOptions(),
+				SingleThreaded:  true,
+			})
+			if err != nil {
+				t.Fatalf("NewFromRoots: %v", err)
+			}
+
+			lintRule := &prefer_export_from.PreferExportFromRule
+			options := rule_tester.ResolveTestCaseOptions(t, lintRule, tc.options)
+			var diagnostics []rule.RuleDiagnostic
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program: prog,
+				File:    fileName,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:        lintRule.Name,
+						Severity:    rule.SeverityError,
+						Environment: &rule.RuleEnvironment{Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}}},
+						Run:         func(ctx rule.RuleContext) rule.RuleListeners { return lintRule.Run(ctx, options) },
+					}}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandAll,
+					Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+				},
+			})
+			if len(diagnostics) != 1 {
+				t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diagnostics), diagnostics)
+			}
+			gotFixed := len(diagnostics[0].Fixes()) > 0
+			if gotFixed != tc.wantFixed {
+				t.Fatalf("hasFixes = %v, want %v (fixes=%+v)", gotFixed, tc.wantFixed, diagnostics[0].Fixes())
 			}
 		})
 	}
