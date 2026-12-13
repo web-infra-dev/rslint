@@ -20,6 +20,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/ipc"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/testutil/estree"
+	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -639,22 +640,7 @@ func attachmentFrameText(t *testing.T, attachments []ipc.Attachment) string {
 }
 
 func TestHandleLint_FixMultiProjectPreservesUntouchedDiagnosticsAndEncodedASTs(t *testing.T) {
-	dir := t.TempDir()
-	for rel, content := range map[string]string{
-		"pkg-a/tsconfig.json": `{"files":["a.ts","helper.ts"]}`,
-		"pkg-a/a.ts":          "import { helper } from './helper';\nexport let items: Array<string> = [helper];\n",
-		"pkg-a/helper.ts":     "export const helper = 'ok';\n",
-		"pkg-b/tsconfig.json": `{"files":["b.ts"]}`,
-		"pkg-b/b.ts":          "export const untouched: any = 1;\n",
-	} {
-		full := filepath.Join(dir, rel)
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	dir := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/autofix.txtar").Materialize(t, ""))
 
 	config := json.RawMessage(`[{
 		"files": ["pkg-a/**/*.ts", "pkg-b/**/*.ts"],

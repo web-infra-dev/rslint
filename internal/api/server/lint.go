@@ -540,12 +540,8 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	}
 	var programSession *loader.Session
 	if req.Fix {
-		programSession = loader.NewOverlaySession(sourceFS, initialOverlayFS)
+		programSession = loader.NewOverlaySession(sourceFS)
 		programSession.EnableASTReuse()
-		defer func() {
-			programSession.ReleaseBuildCache()
-			programSession.InvalidateSourceSnapshots()
-		}()
 	} else {
 		programSession = loader.NewSession(sourceFS)
 	}
@@ -804,7 +800,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 				currentDirectory,
 			)
 			roundOverlayFS := utils.NewTypedOverlayVFS(frozenSourceFS, roundFiles)
-			roundSession := programSession.WithOverlay(roundOverlayFS, roundOverlayFS)
+			roundSession := programSession.WithOverlay(roundOverlayFS)
 			roundBinding, rebuildErr := buildBinding(roundSession)
 			if rebuildErr != nil {
 				return linter.Generation{}, rebuildErr
@@ -872,6 +868,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			provider,
 			policy,
 			linter.AutofixPolicy{
+				StableRuleSets:       true,
 				VerifyAfterLastRound: true,
 				VerificationDemand:   demand,
 			},

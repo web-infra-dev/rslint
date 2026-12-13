@@ -332,7 +332,7 @@ type trackingOverlayVFS struct {
 
 func newTrackingOverlayVFS(overlayFS *utils.OverlayVFS, baseFS vfs.FS) *trackingOverlayVFS {
 	return &trackingOverlayVFS{
-		OverlayVFS: overlayFS,
+		OverlayVFS: overlayFS.Snapshot(),
 		baseFS:     baseFS,
 	}
 }
@@ -341,8 +341,7 @@ func newTrackingOverlayVFS(overlayFS *utils.OverlayVFS, baseFS vfs.FS) *tracking
 // request view must keep tracking reads without sharing the previous log.
 func (f *trackingOverlayVFS) NextSourceFS() vfs.FS {
 	base := utils.NextSourceFS(f.baseFS)
-	overlay, _ := utils.NewOverlayVFS(base, f.VirtualFiles).(*utils.OverlayVFS)
-	return newTrackingOverlayVFS(overlay, base)
+	return newTrackingOverlayVFS(utils.NewTypedOverlayVFS(base, f.VirtualFiles), base)
 }
 
 // Tracking observes which virtual keys were read without changing their bytes.

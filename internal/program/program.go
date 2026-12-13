@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -20,9 +21,9 @@ import (
 // services are exposed through one contract. Which private adapter supplies
 // them is deliberately not observable outside this package.
 //
-// Program pointer identity is generation identity. Reparse/rebuild operations
-// create a new Program rather than replacing files or services in place, so a
-// prepared lint plan can bind to one exact source world.
+// Each rebuild creates a new Program. A prepared lint plan binds to that
+// exact instance. Per-rule read trackers use distinct facade pointers while
+// sharing the same immutable generation.
 type Program struct {
 	source          sourceBackend
 	types           typeBackend
@@ -42,9 +43,11 @@ func (p *Program) WithExternalReadTracker(tracker *ExternalReadTracker) *Program
 	return &view
 }
 
-func (p *Program) noteProgramASTRead() {
+// ObserveRuleAccess makes the whole source universe a dependency as soon as
+// a rule obtains it, including when a new query has no explicit read hook.
+func (p *Program) ObserveRuleAccess() {
 	if p != nil && p.externalTracker != nil {
-		p.externalTracker.programAST.Add(1)
+		p.externalTracker.program.Store(true)
 	}
 }
 
@@ -54,22 +57,20 @@ func (p *Program) noteExternalFSRead() {
 	}
 }
 
-// SetMetadataGeneration tags p's immutable source generation with an opaque
-// loader-owned metadata provenance token indicating which unbroken config and
-// package.json cache lineage constructed p.
-func (p *Program) SetMetadataGeneration(token *byte) {
-	if p.IsValid() && p.cache != nil {
-		p.cache.metadataGeneration.Store(token)
-	}
+// ProjectKey identifies a loader's validated metadata generation and the
+// immutable parsed command line that supplied roots, options and diagnostics.
+// Equal keys still require the same ordered source files. The zero value
+// grants no reuse. Keeping the key never keeps the config or host alive.
+type ProjectKey struct {
+	generation *byte
+	config     weak.Pointer[tsoptions.ParsedCommandLine]
 }
 
-// MetadataGeneration returns the loader-assigned metadata provenance token for
-// p, or nil when p was constructed outside a reusable loader Session.
-func (p *Program) MetadataGeneration() *byte {
-	if !p.IsValid() || p.cache == nil {
-		return nil
+func (p *Program) ProjectKey() ProjectKey {
+	if !p.IsValid() {
+		return ProjectKey{}
 	}
-	return p.cache.metadataGeneration.Load()
+	return p.cache.projectKey
 }
 
 // sourceBackend is the private Adapter side of the facade. It intentionally
@@ -102,7 +103,6 @@ type sourceBackend interface {
 	contentMapperExtensions() []string
 	packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string
 	sourceFilePackageNames() []PackageNameEntry
-	resolutionSnapshot() ResolutionSnapshot
 }
 
 // typeBackend is an optional private capability adapter. Its absence is not a
@@ -198,6 +198,15 @@ func NewFromCompilers(rawPrograms []*compiler.Program) []*Program {
 // facades for this load pass rather than adapting their raw inputs again.
 // Callers that reuse raw generations across facade lifetimes use NewFromCompiler.
 func NewOwnedFromCompilers(rawPrograms []*compiler.Program) []*Program {
+	return NewOwnedFromProjectPlan(rawPrograms, nil)
+}
+
+// NewOwnedFromProjectPlan lets the loader certify the immutable filesystem
+// inputs of a reusable project plan at construction time. Referenced projects,
+// content mappers and wildcard type discovery introduce additional config,
+// mapping or directory inputs outside the parsed command line. Files dropped
+// by package ID deduplication can still change other files' dependency depth.
+func NewOwnedFromProjectPlan(rawPrograms []*compiler.Program, generation *byte) []*Program {
 	programs := make([]*Program, len(rawPrograms))
 	caches := make(map[*compiler.Program]*derivedCache, len(rawPrograms))
 	for index, raw := range rawPrograms {
@@ -207,6 +216,13 @@ func NewOwnedFromCompilers(rawPrograms []*compiler.Program) []*Program {
 		cache := caches[raw]
 		if cache == nil {
 			cache = &derivedCache{values: make(map[any]*derivedValue)}
+			if generation != nil {
+				config := raw.CommandLine()
+				if len(config.ProjectReferences()) == 0 && len(config.ContentMapperExtensions()) == 0 &&
+					!config.CompilerOptions().UsesWildcardTypes() && len(raw.DuplicateSourceFiles()) == 0 {
+					cache.projectKey = ProjectKey{generation: generation, config: weak.Make(config)}
+				}
+			}
 			caches[raw] = cache
 		}
 		backend := &compilerBackend{raw: raw, cache: cache}
@@ -221,7 +237,6 @@ func (p *Program) SourceFiles() []*ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
-	p.noteProgramASTRead()
 	return p.source.sourceFiles()
 }
 
@@ -231,7 +246,6 @@ func (p *Program) RootFileNames() []string {
 	if !p.IsValid() {
 		return nil
 	}
-	p.noteProgramASTRead()
 	return p.source.rootFileNames()
 }
 
@@ -374,7 +388,6 @@ func (p *Program) GetSourceFile(fileName string) *ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
-	p.noteProgramASTRead()
 	return p.lookupSourceFileRaw(fileName)
 }
 
@@ -472,6 +485,7 @@ func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) {
 // generation so repeated runs reusing the same Program or LintPlan return
 // stable diagnostics even after lint rules query the shared checker.
 func (p *Program) NoEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
+	p.noteExternalFSRead()
 	if !p.IsValid() || p.types == nil {
 		return nil
 	}
@@ -603,7 +617,7 @@ func (p *Program) FirstPartySourceFiles() []*ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
-	all := p.source.sourceFiles()
+	all := p.SourceFiles()
 	var rootFiles map[*ast.SourceFile]struct{}
 	out := make([]*ast.SourceFile, 0, len(all))
 	for _, sf := range all {

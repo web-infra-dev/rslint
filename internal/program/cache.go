@@ -41,51 +41,30 @@ type derivedCache struct {
 	noEmitActive chan struct{}
 	noEmitDiags  []*ast.Diagnostic
 
-	metadataGeneration atomic.Pointer[byte]
-	resolutionOnce     sync.Once
-	resolution         ResolutionSnapshot
+	projectKey ProjectKey
 }
-
-const (
-	derivedReadProgramAST uint8 = 1 << iota
-	derivedReadExternalFS
-)
 
 type derivedValue struct {
-	once      sync.Once
-	value     any
-	readFlags uint8
+	once     sync.Once
+	value    any
+	external bool
 }
 
-// ExternalReadTracker records whether any rule or derived cache query accessed
-// in-Program cross-file ASTs or external filesystem / package / module-resolution
-// state through an observed Program facade.
-//
-// Separating the two domains lets whole-Program autofix reuse validate the
-// complete SourceFiles/RootFileNames list when a rule only enumerated project
-// ASTs (for example default-library global discovery), while per-file reuse
-// within a touched Program still re-runs on any cross-file AST or external read.
+// ExternalReadTracker covers one file pass. Obtaining the Program makes a
+// result project-dependent. External queries also prevent project replay.
+// Count those queries so nested derived-cache builds can record their own
+// dependencies even after an earlier rule read the filesystem.
 type ExternalReadTracker struct {
-	programAST atomic.Uint32
-	externalFS atomic.Uint32
+	program    atomic.Bool
+	externalFS atomic.Uint64
 }
 
-// Observed reports whether any cross-file AST or external filesystem/module
-// Program query occurred.
-func (t *ExternalReadTracker) Observed() bool {
-	return t.ObservedProgramAST() || t.ObservedExternalFS()
+func (t *ExternalReadTracker) ObservedProgram() bool {
+	return t != nil && t.program.Load()
 }
 
-// ObservedProgramAST reports whether at least one in-Program AST universe query
-// (SourceFiles, RootFileNames, GetSourceFile) occurred.
-func (t *ExternalReadTracker) ObservedProgramAST() bool {
-	return t != nil && t.programAST.Load() > 0
-}
-
-// ObservedExternalFS reports whether at least one filesystem, package, or
-// module-resolution query occurred through Program.
 func (t *ExternalReadTracker) ObservedExternalFS() bool {
-	return t != nil && t.externalFS.Load() > 0
+	return t != nil && t.externalFS.Load() != 0
 }
 
 var compilerCaches sync.Map // weak.Pointer[compiler.Program] -> *derivedCache
@@ -133,31 +112,20 @@ func Cached[T any](p *Program, key any, build func() T) T {
 	}
 	p.cache.mu.Unlock()
 
-	ranBuild := false
+	tracker := p.externalTracker
 	entry.once.Do(func() {
-		ranBuild = true
-		var beforeAST, beforeExt uint32
-		if p.externalTracker != nil {
-			beforeAST = p.externalTracker.programAST.Load()
-			beforeExt = p.externalTracker.externalFS.Load()
+		if tracker == nil {
+			// A future tracked reader cannot infer an unobserved build's inputs.
+			entry.external = true
+			entry.value = build()
+			return
 		}
+		before := tracker.externalFS.Load()
 		entry.value = build()
-		if p.externalTracker != nil {
-			if p.externalTracker.programAST.Load() != beforeAST {
-				entry.readFlags |= derivedReadProgramAST
-			}
-			if p.externalTracker.externalFS.Load() != beforeExt {
-				entry.readFlags |= derivedReadExternalFS
-			}
-		}
+		entry.external = tracker.externalFS.Load() != before
 	})
-	if !ranBuild && entry.readFlags != 0 {
-		if entry.readFlags&derivedReadProgramAST != 0 {
-			p.noteProgramASTRead()
-		}
-		if entry.readFlags&derivedReadExternalFS != 0 {
-			p.noteExternalFSRead()
-		}
+	if entry.external {
+		p.noteExternalFSRead()
 	}
 	value, _ := entry.value.(T)
 	return value

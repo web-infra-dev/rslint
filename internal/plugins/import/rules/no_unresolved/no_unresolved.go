@@ -49,7 +49,7 @@ var NoUnresolvedRule = rule.Rule{
 		var resolver *import_utils.ImportResolver
 		reportedResolverError := false
 		strict := opts["caseSensitiveStrict"] == true
-		checkCase := !ctx.Program().FS().CaseSensitivity().IsCaseSensitive() && (strict || opts["caseSensitive"] != false)
+		var checkCase bool
 		for _, ref := range modules.Collect(ctx.SourceFile, kinds) {
 			source := unresolvedSource(ref)
 			if source == nil || slices.ContainsFunc(ignored, func(re *esregexp.RegExp) bool { return re.TestOrTimeout(source.Text()) }) {
@@ -57,6 +57,7 @@ var NoUnresolvedRule = rule.Rule{
 			}
 			if resolver == nil {
 				resolver = import_utils.NewImportResolver(ctx)
+				checkCase = (strict || opts["caseSensitive"] != false) && !ctx.Program().FS().CaseSensitivity().IsCaseSensitive()
 			}
 			path, found, resolveError := resolver.Resolve(ref.WithSpecifier(source))
 			if resolveError != "" && !reportedResolverError {

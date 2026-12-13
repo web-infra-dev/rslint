@@ -2994,6 +2994,12 @@ func BenchmarkCLIMultiRoundAutofix(b *testing.B) {
 			b.Fatalf("handleLintCommand(--fix) exit code = %d, want 0", code)
 		}
 	}
+	// b.Loop has stopped the timer. Reject a zero-exit no-op or an
+	// incomplete cascade so the benchmark always measures real edits.
+	final, err := os.ReadFile(dirtyFileA)
+	if err != nil || !strings.Contains(string(final), "export const activeItems: BenchModel0[][] = [];") {
+		b.Fatalf("unexpected final source %q (read error %v)", final, err)
+	}
 }
 
 func BenchmarkCLISinglePassNoFix(b *testing.B) {
@@ -3031,39 +3037,27 @@ func BenchmarkCLISinglePassNoFix(b *testing.B) {
 	}
 }
 
+func autofixFixture(t *testing.T, name string) string {
+	t.Helper()
+	dir := txtarfs.MustParseFile(t, "testdata/autofix.txtar").Materialize(t, name)
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tspath.NormalizePath(root)
+}
+
 func TestCLIFixTypeCheckReportsTS2322AfterSymlinkedPackageImportsRemap(t *testing.T) {
 	runScenario := func(t *testing.T, disableParseCache bool) (int, string, int, string) {
 		t.Helper()
 		if disableParseCache {
 			t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "1")
 		}
-		realDir, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		root := tspath.NormalizePath(realDir)
+		root := autofixFixture(t, "remap")
 		manifestPath := tspath.ResolvePath(root, "manifest.js")
 		pkgPath := tspath.ResolvePath(root, "package.json")
-		appPath := tspath.ResolvePath(root, "app.ts")
-		strPath := tspath.ResolvePath(root, "str.ts")
-		numPath := tspath.ResolvePath(root, "num.ts")
-		tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
-		manifestTSConfigPath := tspath.ResolvePath(root, "tsconfig.manifest.json")
 
-		initialManifest := "{\"name\":\"cli-subpath-remap\",\"imports\":{\"#value\":\"./str.ts\"}}\n"
 		fixedManifest := "{\"name\":\"cli-subpath-remap\",\"imports\":{\"#value\":\"./num.ts\"}}\n"
-		for path, content := range map[string]string{
-			pkgPath:              initialManifest,
-			tsconfigPath:         `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true},"files":["str.ts","num.ts","app.ts"]}`,
-			manifestTSConfigPath: `{"compilerOptions":{"resolveJsonModule":true},"files":["package.json"]}`,
-			appPath:              "import { v } from '#value';\nexport const s: string = v;\n",
-			strPath:              "export const v = 'ok';\n",
-			numPath:              "export const v = 42;\n",
-		} {
-			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
 		if err := os.Symlink(pkgPath, manifestPath); err != nil {
 			t.Skipf("symlink unavailable: %v", err)
 		}
@@ -3149,43 +3143,23 @@ func TestCLIFixTypeCheckReportsTS2322AfterSymlinkedPackageImportsRemap(t *testin
 		return fixCode, fixStdout + fixStderr, freshCode, freshStdout + freshStderr
 	}
 
-	fixCode, fixOut, freshCode, freshOut := runScenario(t, false)
-	noCacheCode, noCacheOut, _, _ := runScenario(t, true)
-
-	if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
-		t.Fatalf("rslint --fix --type-check missed TS2322: code=%d out=%q", fixCode, fixOut)
-	}
-	if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
-		t.Fatalf("fresh rslint --type-check missed TS2322: code=%d out=%q", freshCode, freshOut)
-	}
-	if noCacheCode != 1 || !strings.Contains(noCacheOut, "TS2322") {
-		t.Fatalf("RSLINT_DISABLE_PARSE_CACHE=1 rslint --fix --type-check missed TS2322: code=%d out=%q", noCacheCode, noCacheOut)
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disableParseCache=%t", disabled), func(t *testing.T) {
+			fixCode, fixOut, freshCode, freshOut := runScenario(t, disabled)
+			if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
+				t.Fatalf("rslint --fix --type-check missed TS2322: code=%d out=%q", fixCode, fixOut)
+			}
+			if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
+				t.Fatalf("fresh rslint --type-check missed TS2322: code=%d out=%q", freshCode, freshOut)
+			}
+		})
 	}
 }
 
-func TestCLIFixUntouchedScriptProjectWithNoUnusedVarsRunsOnce(t *testing.T) {
-	realDir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := tspath.NormalizePath(realDir)
-	for _, sub := range []string{"pkg-edit", "pkg-script"} {
-		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
+func TestCLIFixPreservesNoUnusedVarsDiagnosticFromUntouchedScriptProject(t *testing.T) {
+	root := autofixFixture(t, "script")
 	editPath := tspath.ResolvePath(root, "pkg-edit/edit.ts")
 	scriptPath := tspath.ResolvePath(root, "pkg-script/script.ts")
-	for rel, content := range map[string]string{
-		"pkg-edit/tsconfig.json":   `{"compilerOptions":{"strict":true},"files":["edit.ts"]}`,
-		"pkg-edit/edit.ts":         "export let value = 1;\nexport const next = value + 1;\n",
-		"pkg-script/tsconfig.json": `{"compilerOptions":{"strict":true},"files":["script.ts"]}`,
-		"pkg-script/script.ts":     "const topLevelUnusedInScript = 1;\n",
-	} {
-		if err := os.WriteFile(filepath.Join(root, rel), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
 		ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
@@ -3218,6 +3192,105 @@ func TestCLIFixUntouchedScriptProjectWithNoUnusedVarsRunsOnce(t *testing.T) {
 	}
 }
 
+type failFirstMetadataFS struct {
+	existence bool
+	vfs.FS
+	path  string
+	reads atomic.Int32
+}
+
+func (f *failFirstMetadataFS) FileExists(path tspath.RootedFilePath) bool {
+	if f.existence && path.AsString() == f.path && f.reads.Add(1) == 1 {
+		return false
+	}
+	return f.FS.FileExists(path)
+}
+
+func (f *failFirstMetadataFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if !f.existence && path.AsString() == f.path && f.reads.Add(1) == 1 {
+		return "", false
+	}
+	return f.FS.ReadFile(path)
+}
+
+func TestCLIFixTypeCheckRetriesFailedMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		project, path, operation string
+		wantCode                 int
+	}{
+		{"module", "package.json", "ReadFile", 0},
+		{"module", "package.json", "FileExists", 0},
+		{"strict", "base.json", "ReadFile", 1},
+		{"strict", "base.json", "FileExists", 1},
+	} {
+		t.Run(tc.path+"/"+tc.operation, func(t *testing.T) {
+			root := autofixFixture(t, "recovery")
+			fs := &failFirstMetadataFS{FS: utils.NewCachedDiskFS(), path: tspath.ResolvePath(root, tc.path), existence: tc.operation == "FileExists"}
+			run := func(fix bool) (int, string) {
+				code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+					ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
+						Files: []string{"edit.ts", tc.project + ".ts"},
+						LanguageOptions: &rslintconfig.LanguageOptions{
+							ParserOptions: &rslintconfig.ParserOptions{
+								Project: rslintconfig.ProjectPaths{"./edit.json", "./" + tc.project + ".json"},
+							},
+						},
+						Rules: rslintconfig.Rules{"prefer-const": "error"},
+					}}),
+					FS: fs, Fix: fix, TypeCheck: true, Format: "jsonline", NoColor: true,
+				})
+				return code, stdout + stderr
+			}
+			code, out := run(true)
+			reads := fs.reads.Load()
+			freshCode, fresh := run(false)
+			if freshCode != tc.wantCode || (tc.wantCode == 1 && !strings.Contains(fresh, "TS2322")) {
+				t.Fatalf("unexpected fresh check: code=%d out=%q", freshCode, fresh)
+			}
+			if reads < 2 || code != freshCode || out != fresh {
+				t.Fatalf("after %d reads, fix got (%d, %q), fresh got (%d, %q)", reads, code, out, freshCode, fresh)
+			}
+		})
+	}
+}
+
+// The import rule reads external state, so the untouched project must run
+// its native rules again. Without a preceding type check, circular inference
+// changes and both remaining unsafe calls disappear from the final report.
+func TestCLIFixTypeCheckPreservesCheckerOrder(t *testing.T) {
+	root := autofixFixture(t, "checker-order")
+	run := func(fix bool) string {
+		t.Helper()
+		code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+			ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
+				Files: []string{"edit.ts", "stay.ts"},
+				LanguageOptions: &rslintconfig.LanguageOptions{ParserOptions: &rslintconfig.ParserOptions{
+					Project: rslintconfig.ProjectPaths{"./edit.json", "./stay.json"},
+				}},
+				Plugins: []string{"@typescript-eslint", "import"},
+				Rules: rslintconfig.Rules{
+					"prefer-const":                            "error",
+					"import/no-unresolved":                    "error",
+					"@typescript-eslint/no-unsafe-assignment": "error",
+					"@typescript-eslint/no-unsafe-call":       "error",
+				},
+			}}),
+			Format: "jsonline", NoColor: true, SingleThreaded: true, TypeCheck: true, Fix: fix,
+		})
+		if code != 1 || strings.Count(stdout, "@typescript-eslint/no-unsafe-call") != 2 {
+			t.Fatalf("fix=%t: exit %d, stdout %q, stderr %q", fix, code, stdout, stderr)
+		}
+		return stdout
+	}
+	fixed := run(true)
+	if text, err := os.ReadFile(tspath.ResolvePath(root, "edit.ts")); err != nil || string(text) != "export const x = 1;\n" {
+		t.Fatalf("edit.ts = %q, err = %v", text, err)
+	}
+	if fresh := run(false); fresh != fixed {
+		t.Fatalf("after fix %s, fresh %s", fixed, fresh)
+	}
+}
+
 func TestCLIFixTypeCheckLateDiscoveredSymlinkedPackageManifestDoesNotLeakAcrossRounds(t *testing.T) {
 	for _, mode := range []struct {
 		name string
@@ -3231,42 +3304,16 @@ func TestCLIFixTypeCheckLateDiscoveredSymlinkedPackageManifestDoesNotLeakAcrossR
 			if mode.env != "" {
 				t.Setenv(mode.env, "1")
 			}
-			realDir, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			root := tspath.NormalizePath(realDir)
-			lateDir := filepath.Join(root, "node_modules", "late")
-			if err := os.MkdirAll(lateDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-
+			root := autofixFixture(t, "late")
 			manifestDataPath := tspath.ResolvePath(root, "manifest-data.json")
 			manifestLinkPath := tspath.ResolvePath(root, "manifest.js")
 			latePkgLinkPath := tspath.ResolvePath(root, "node_modules/late/package.json")
-			lateNumDtsPath := tspath.ResolvePath(root, "node_modules/late/num.d.ts")
-			lateStrDtsPath := tspath.ResolvePath(root, "node_modules/late/str.d.ts")
 			appPath := tspath.ResolvePath(root, "app.ts")
-			tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
-			manifestTSConfigPath := tspath.ResolvePath(root, "tsconfig.manifest.json")
 
 			initialManifest := "{\"name\":\"late\",\"types\":\"./num.d.ts\"}\n"
 			round1Manifest := "{\"name\":\"late\",\"types\":\"./str.d.ts\",\"stage\":\"round1\"}\n"
-			initialApp := "// round0-seed\nexport const assigned: string = 'seed';\n"
 			fixedApp := "import { lateValue } from 'late';\nexport const assigned: string = lateValue;\n"
 
-			for path, content := range map[string]string{
-				manifestDataPath:     initialManifest,
-				lateNumDtsPath:       "export declare const lateValue: number;\n",
-				lateStrDtsPath:       "export declare const lateValue: string;\n",
-				appPath:              initialApp,
-				tsconfigPath:         `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true},"files":["app.ts"]}`,
-				manifestTSConfigPath: `{"compilerOptions":{"resolveJsonModule":true},"files":["manifest-data.json"]}`,
-			} {
-				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
 			if err := os.Symlink(manifestDataPath, manifestLinkPath); err != nil {
 				t.Skipf("symlink unavailable: %v", err)
 			}
@@ -3364,6 +3411,9 @@ func TestCLIFixTypeCheckLateDiscoveredSymlinkedPackageManifestDoesNotLeakAcrossR
 				Format:        "jsonline",
 				NoColor:       true,
 			}, dispatcher)
+			if steps := manifestEditStep.Load(); steps != 2 {
+				t.Fatalf("manifest edits = %d, want both the remap and the restore", steps)
+			}
 			fixOut := fixStdout + fixStderr
 			if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
 				t.Fatalf("rslint --fix --type-check (%s) missed TS2322: code=%d out=%q", mode.name, fixCode, fixOut)
@@ -3397,40 +3447,14 @@ func TestCLIFixTypeCheckSymlinkedPackageExtendsManifestInvalidatesPlan(t *testin
 			if mode.env != "" {
 				t.Setenv(mode.env, "1")
 			}
-			realDir, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			root := tspath.NormalizePath(realDir)
-			policyDir := filepath.Join(root, "node_modules", "policy")
-			if err := os.MkdirAll(policyDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-
+			root := autofixFixture(t, "policy")
 			manifestDataPath := tspath.ResolvePath(root, "policy-data.json")
 			manifestEditLinkPath := tspath.ResolvePath(root, "policy-edit.js")
 			policyPkgLinkPath := tspath.ResolvePath(root, "node_modules/policy/package.json")
-			looseConfigPath := tspath.ResolvePath(root, "node_modules/policy/loose.json")
-			tightConfigPath := tspath.ResolvePath(root, "node_modules/policy/tight.json")
-			appPath := tspath.ResolvePath(root, "app.ts")
-			tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
-			manifestTSConfigPath := tspath.ResolvePath(root, "tsconfig.manifest.json")
 
 			initialManifest := "{\"name\":\"policy\",\"tsconfig\":\"./loose.json\"}\n"
 			fixedManifest := "{\"name\":\"policy\",\"tsconfig\":\"./tight.json\"}\n"
 
-			for path, content := range map[string]string{
-				manifestDataPath:     initialManifest,
-				looseConfigPath:      `{"compilerOptions":{"strictNullChecks":false}}`,
-				tightConfigPath:      `{"compilerOptions":{"strictNullChecks":true}}`,
-				appPath:              "export const result: string = null;\n",
-				tsconfigPath:         `{"extends":"policy","files":["app.ts"]}`,
-				manifestTSConfigPath: `{"compilerOptions":{"resolveJsonModule":true},"files":["policy-data.json"]}`,
-			} {
-				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
 			if err := os.Symlink(manifestDataPath, policyPkgLinkPath); err != nil {
 				t.Skipf("symlink unavailable: %v", err)
 			}
@@ -3532,35 +3556,14 @@ func TestCLIFixTypeCheckDiamondNestedExtendsPropagatesLeafDependency(t *testing.
 			if mode.env != "" {
 				t.Setenv(mode.env, "1")
 			}
-			realDir, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			root := tspath.NormalizePath(realDir)
+			root := autofixFixture(t, "diamond")
 
 			leafPath := tspath.ResolvePath(root, "leaf.json")
 			leafEditLinkPath := tspath.ResolvePath(root, "leaf-edit.js")
-			middlePath := tspath.ResolvePath(root, "middle.json")
-			topPath := tspath.ResolvePath(root, "top.json")
-			appPath := tspath.ResolvePath(root, "app.ts")
-			tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
-			leafTSConfigPath := tspath.ResolvePath(root, "tsconfig.leaf.json")
 
 			initialLeaf := "{\"compilerOptions\":{\"strictNullChecks\":false}}\n"
 			fixedLeaf := "{\"compilerOptions\":{\"strictNullChecks\":true}}\n"
 
-			for path, content := range map[string]string{
-				leafPath:         initialLeaf,
-				middlePath:       `{"extends":"./leaf.json","compilerOptions":{}}`,
-				topPath:          `{"extends":"./middle.json","compilerOptions":{}}`,
-				tsconfigPath:     `{"extends":["./middle.json","./top.json"],"files":["app.ts"]}`,
-				appPath:          "export const result: string = null;\n",
-				leafTSConfigPath: `{"compilerOptions":{"resolveJsonModule":true},"files":["leaf.json"]}`,
-			} {
-				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
 			if err := os.Symlink(leafPath, leafEditLinkPath); err != nil {
 				t.Skipf("symlink unavailable: %v", err)
 			}

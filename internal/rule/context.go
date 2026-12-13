@@ -91,6 +91,7 @@ func (ctx *RuleContext) Program() *program.Program {
 	if ctx == nil {
 		return nil
 	}
+	ctx.program.ObserveRuleAccess()
 	return ctx.program
 }
 

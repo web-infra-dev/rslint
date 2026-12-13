@@ -53,6 +53,7 @@ type ProgramLoad struct {
 // batch also releases its source text upon completion. AST construction caches
 // are released once the final planned unit finishes loading.
 func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoots bool) ([]ProgramLoad, error) {
+	s.refreshSnapshots()
 	if s != nil {
 		s.plannedFallback = nil
 	}
@@ -381,8 +382,8 @@ type plannedProjectFallback struct {
 	targets          []target.File
 	policies         []plannedTargetPolicy
 
-	plan                    projectPlan
-	configPaths             []string
+	plan projectPlan
+	configInputs
 	sourceProbe             *overlayProbe
 	execution               *targetedProjectExecution
 	hasOwners               bool
@@ -461,7 +462,6 @@ func (s *Session) buildPlannedFallback(
 		for i := range specs {
 			if specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
 				specs[i].parsed = execution.slots[i].config
-				specs[i].configDeps = execution.slots[i].configDeps
 			}
 		}
 		plan.specs = specs
@@ -507,44 +507,27 @@ func (s *Session) buildPlannedFallback(
 	}
 }
 
-func collectDeduplicatedPlanConfigPaths(plan projectPlan) []string {
-	if len(plan.specs) == 0 && len(plan.discoveryDeps) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(plan.specs)*2+len(plan.discoveryDeps))
-	paths := make([]string, 0, len(plan.specs)+len(plan.discoveryDeps))
-	add := func(path string) {
-		if path == "" {
-			return
-		}
-		if _, exists := seen[path]; exists {
-			return
-		}
-		seen[path] = struct{}{}
-		paths = append(paths, path)
-	}
-	for _, dep := range plan.discoveryDeps {
-		add(dep)
+// Freeze the dependency list after all config parsers have joined. Retain
+// neither the mutable set nor the parsing filesystem in the reusable plan.
+func (plan *projectPlan) freezeConfigInputs() configInputs {
+	deps := plan.configDeps
+	plan.configDeps = nil
+	if deps == nil {
+		deps = &configDependencies{}
 	}
 	for _, spec := range plan.specs {
-		add(spec.tsconfigPath)
-		for _, dep := range spec.configDeps {
-			add(dep)
-		}
-		parsed := spec.parsed
-		if parsed == nil {
-			continue
-		}
-		add(parsed.ConfigName().AsString())
-		add(parsed.ConfigFileName().AsString())
-		for _, ext := range parsed.ExtendedSourceFiles() {
-			add(ext.AsString())
-		}
-		for _, ref := range parsed.ResolvedProjectReferencePaths() {
-			add(ref.AsString())
+		deps.record(spec.tsconfigPath)
+		if parsed := spec.parsed; parsed != nil {
+			deps.record(parsed.ConfigName().AsString(), parsed.ConfigFileName().AsString())
+			for _, ext := range parsed.ExtendedSourceFiles() {
+				deps.record(ext.AsString())
+			}
+			for _, ref := range parsed.ResolvedProjectReferencePaths() {
+				deps.record(ref.AsString())
+			}
 		}
 	}
-	return paths
+	return deps.configInputs
 }
 
 func (s *Session) storePlannedFallback(
@@ -570,23 +553,8 @@ func (s *Session) storePlannedFallback(
 	)
 }
 
-func (f *plannedProjectFallback) invalidatedByProbe(probe *overlayProbe) bool {
-	if f == nil || !probe.hasEntries() {
-		return false
-	}
-	if probe.addsNewFileOrPackageJSON() {
-		return true
-	}
-	for _, path := range f.configPaths {
-		if probe.hasVirtualFile(path) {
-			return true
-		}
-	}
-	return false
-}
-
-func (f *plannedProjectFallback) invalidatedBySourceOverlay() bool {
-	return f != nil && f.invalidatedByProbe(f.sourceProbe)
+func (f *plannedProjectFallback) validFor(probe *overlayProbe) bool {
+	return !f.invalidatedByProbe(probe) && (f.sourceProbe == probe || !f.invalidatedByProbe(f.sourceProbe))
 }
 
 func (s *Session) storeReusableProjectPlan(
@@ -600,6 +568,11 @@ func (s *Session) storeReusableProjectPlan(
 	if s == nil || s.reuseState == nil {
 		return
 	}
+	// TypeScript may return a partial command line after an unreadable
+	// extends file. Retry parsing it on the next generation.
+	if plan.configDeps != nil && plan.configDeps.readFailed.Load() {
+		return
+	}
 	// Never retain *targetedProjectExecution across generations: execution slots
 	// hold built *compiler.Program references and session-specific VFS pointers.
 	fallback := s.buildPlannedFallback(
@@ -611,7 +584,7 @@ func (s *Session) storeReusableProjectPlan(
 		rootOwners,
 		allDeclaredDirectOwners,
 	)
-	fallback.configPaths = collectDeduplicatedPlanConfigPaths(fallback.plan)
+	fallback.configInputs = fallback.plan.freezeConfigInputs()
 	if s.context != nil {
 		fallback.sourceProbe = s.context.current.Load().probe
 	}
@@ -637,7 +610,7 @@ func (s *Session) takePlannedFallback(request ProjectBuildRequest) *plannedProje
 			if s.context != nil {
 				probe = s.context.current.Load().probe
 			}
-			if candidate.invalidatedByProbe(probe) || (candidate.sourceProbe != probe && candidate.invalidatedBySourceOverlay()) {
+			if !candidate.validFor(probe) {
 				return nil
 			}
 			s.validatedPlan = candidate

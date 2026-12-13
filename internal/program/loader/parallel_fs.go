@@ -103,11 +103,17 @@ func cachedPathQuery[K comparable, V any](cache *sync.Map, path K, query func(K)
 		if _, loaded := cache.LoadOrStore(path, pending); loaded {
 			continue
 		}
-		defer pending.Done()
-		defer cache.CompareAndDelete(path, pending)
+		completed := false
+		defer func() {
+			if !completed {
+				cache.CompareAndDelete(path, pending)
+			}
+			pending.Done()
+		}()
 		value := query(path)
 		// A write may have retired this lookup while the query was running.
 		cache.CompareAndSwap(path, pending, value)
+		completed = true
 		return value
 	}
 }

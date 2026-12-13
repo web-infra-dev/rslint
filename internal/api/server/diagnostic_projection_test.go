@@ -885,6 +885,48 @@ func TestHandleLint_UnsavedTargetBasenameDoesNotRewriteUnrelatedSymlinkedImport(
 	})
 }
 
+func TestHandleLint_AutofixWildcardCaseAlias(t *testing.T) {
+	if utils.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
+		t.Skip("requires a case-insensitive filesystem")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeProgramTestFiles(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"strict":true},"include":["*.ts"]}`,
+		"entry.ts":      "export const disk = 1;\n",
+	})
+	req := api.LintRequest{
+		WorkingDirectory: root, ConfigDirectory: root,
+		Patterns: []string{"entry.ts"},
+		Config: json.RawMessage(`[{
+			"files":["**/*.ts"],
+			"plugins":["@typescript-eslint"],
+			"languageOptions":{"parserOptions":{"project":["./tsconfig.json"]}},
+			"rules":{"no-var":"error","no-debugger":"error","@typescript-eslint/no-unnecessary-condition":"error"}
+		}]`),
+		FileContents: map[string]string{
+			"entry.ts": "var chosen = 1; export {chosen};\n",
+			"Entry.ts": "var other = 2; debugger; export {other};\n",
+		},
+	}
+	for _, fix := range []bool{false, true} {
+		req.Fix = fix
+		res, err := (&Handler{}).HandleLint(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fix {
+			if len(res.Diagnostics) != 1 || res.Diagnostics[0].RuleName != "no-var" {
+				t.Fatalf("unexpected diagnostics for entry.ts: %+v", res.Diagnostics)
+			}
+		} else if len(res.Diagnostics) != 0 || len(res.Output) != 1 || res.Output["entry.ts"] != "let chosen = 1; export {chosen};\n" {
+			t.Fatalf("wrong buffer after fixing entry.ts: diagnostics=%+v output=%v", res.Diagnostics, res.Output)
+		}
+	}
+}
+
 func TestHandleLint_CaseOnlyPathDifferenceSelectsCallerBuffer(t *testing.T) {
 	if utils.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Skip("requires a case-insensitive filesystem")

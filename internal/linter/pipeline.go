@@ -26,10 +26,9 @@ func RunPipeline(ctx context.Context, request PipelineRequest) (PipelineResult, 
 	}
 
 	planChanges := request.kind == pipelineRequestAutofix
-	var autofixCacheValue autofixNativeCache
 	var autofixCache *autofixNativeCache
-	if planChanges {
-		autofixCache = &autofixCacheValue
+	if planChanges && request.autofix.StableRuleSets {
+		autofixCache = &autofixNativeCache{}
 	}
 	initial, err := executeObservation(
 		ctx,

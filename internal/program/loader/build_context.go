@@ -3,6 +3,7 @@ package loader
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,11 +46,13 @@ type buildContext struct {
 // compiler hosts retain the generation they acquired before a rotation.
 type requestSources struct {
 	mu    sync.Mutex
-	epoch uint64
+	epoch atomic.Uint64
+	root  *atomic.Pointer[sourceGeneration]
 }
 
 type sourceGeneration struct {
 	*programSourceFS
+	input       vfs.FS
 	baseSources *utils.ParseCache
 	sources     *utils.ParseCache
 	read        func(string) (string, bool)
@@ -89,6 +92,59 @@ func overlayAddsNewFileOrPackageJSON(overlay *utils.OverlayVFS) bool {
 			return true
 		}
 		if missing, _ := rooted.Directory().ForEachAncestorDirectory(checkParent); missing {
+			return true
+		}
+	}
+	return false
+}
+
+// FileExists can succeed even when a glob cannot see that exact entry.
+// Only listings read by this plan can affect project membership. Walking
+// unrelated ancestor directories also makes cost depend on their size.
+func (inputs configInputs) hasNewEntries(overlay *utils.OverlayVFS) bool {
+	if len(inputs.directories) == 0 {
+		return false
+	}
+	// A frozen file can still resolve after a directory replaces its
+	// original name on disk. Globs distinguish the two kinds of entries.
+	type entry struct {
+		name      string
+		directory bool
+	}
+	additions := make(map[string]*collections.Set[entry])
+	for file := range overlay.VirtualFiles {
+		path := utils.ExactPathID(file)
+		for directory := false; ; directory = true {
+			parent := tspath.GetDirectoryPath(path)
+			if path == parent {
+				break
+			}
+			dir, watched := inputs.directories[parent]
+			if !watched {
+				path = parent
+				continue
+			}
+			names := additions[dir]
+			if names == nil {
+				names = &collections.Set[entry]{}
+				additions[dir] = names
+			}
+			if !names.AddIfAbsent(entry{tspath.GetBaseFileName(path), directory}) {
+				break
+			}
+			path = parent
+		}
+	}
+	// Scan each directory at most once, even for a batch of sibling edits.
+	for dir, names := range additions {
+		entries := utils.VFSGetAccessibleEntries(overlay.BaseFS(), dir)
+		for _, name := range entries.Files {
+			names.Delete(entry{name, false})
+		}
+		for _, name := range entries.Directories {
+			names.Delete(entry{name, true})
+		}
+		if names.Len() > 0 {
 			return true
 		}
 	}
@@ -139,12 +195,6 @@ func (p *overlayProbe) hasVirtualFile(path string) bool {
 	return cachedPathQuery(&p.touchedPaths, path, p.overlay.HasVirtualFile)
 }
 
-func (g *sourceGeneration) overlay() *utils.OverlayVFS {
-	if g.probe != nil {
-		return g.probe.overlay
-	}
-	return nil
-}
 func (g *sourceGeneration) baseFS() vfs.FS {
 	if g.probe != nil {
 		return g.probe.overlay.BaseFS()
@@ -157,7 +207,7 @@ func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildC
 	var previous *sourceGeneration
 	if parent == nil {
 		c.parseCache = utils.NewParseCache()
-		c.request = &requestSources{}
+		c.request = &requestSources{root: &c.current}
 	} else {
 		c.parseCache = parent.parseCache
 		c.request = parent.request
@@ -168,13 +218,23 @@ func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildC
 }
 
 func (c *buildContext) newGeneration(fs vfs.FS, cacheMetadata bool, overlay *utils.OverlayVFS, parent *sourceGeneration) *sourceGeneration {
+	// Capture both lookup and read semantics before constructing any cache.
+	// Keep the caller's map for the next generation only. Transparent wrappers
+	// own their immutable view and any read observers attached to it.
+	input := fs
+	if overlay != nil && fs == overlay {
+		overlay = overlay.Snapshot()
+		fs = overlay
+	}
 	g := &sourceGeneration{
+		input:           input,
 		programSourceFS: &programSourceFS{FS: fs, current: &c.current},
 		probe:           newOverlayProbe(overlay),
 	}
 	if parent == nil {
 		g.baseSources = utils.NewParseCache()
 	} else {
+		g.root = c.request.root
 		g.baseSources = parent.baseSources
 		g.epoch = parent.epoch
 	}
@@ -266,37 +326,26 @@ func (c *buildContext) createProjectProgram(singleThreaded bool, cwd string, tsc
 // parseConfig reads metadata without binding the source cache to a filesystem.
 // Program construction chooses its serial or parallel view before doing that.
 func (c *buildContext) parseConfig(cwd string, tsconfigPath string) (*tsoptions.ParsedCommandLine, error) {
-	config, _, err := c.parseConfigWithDeps(cwd, tsconfigPath)
-	return config, err
+	return c.parsePlanConfig(cwd, tsconfigPath, nil)
 }
 
-// parseConfigWithDeps parses tsconfigPath and returns every existing config and
-// package manifest path read or probed while resolving the configuration and
-// its transitive extends graph.
-func (c *buildContext) parseConfigWithDeps(cwd string, tsconfigPath string) (*tsoptions.ParsedCommandLine, []string, error) {
+func (c *buildContext) parsePlanConfig(cwd, tsconfigPath string, deps *configDependencies) (*tsoptions.ParsedCommandLine, error) {
 	resolvedConfigPath := tspath.ResolvePath(cwd, tsconfigPath)
 	rootedConfigPath, ok := tspath.TryRootedFilePathFromAbsolute(resolvedConfigPath)
-	tracker := &configDepTrackingFS{FS: c.compilerFS()}
-	if !ok || !tracker.FileExists(rootedConfigPath) {
-		return nil, nil, fmt.Errorf("couldn't read tsconfig at %v", resolvedConfigPath)
+	fs := c.configFS(deps)
+	if !ok || !fs.FileExists(rootedConfigPath) {
+		return nil, fmt.Errorf("couldn't read tsconfig at %v", resolvedConfigPath)
 	}
 	c.registerTSConfig(resolvedConfigPath)
 
-	var extCache tsoptions.ExtendedConfigCache
-	if metadata := c.current.Load().metadata; metadata != nil {
-		extCache = &configDepCollector{
-			inner:   &metadata.extended,
-			tracker: tracker,
-		}
-	}
 	config, _ := tsoptions.GetParsedCommandLineOfConfigFile(
 		rootedConfigPath,
 		&core.CompilerOptions{},
 		nil,
-		tsoptions.NewDefaultParseConfigHost(tracker),
-		extCache,
+		tsoptions.NewDefaultParseConfigHost(fs),
+		c.extendedConfigCacheInterface(),
 	)
-	return config, tracker.deps, nil
+	return config, nil
 }
 
 // createCompatibilityProgram creates a source-only compiler Program using the
@@ -332,20 +381,19 @@ func (c *buildContext) setWeakASTs(weakASTs bool) {
 
 // Callers hold the request lock. Rebuild the filesystem and metadata together
 // so a previous compiler never observes a later generation's config cache.
-func (c *buildContext) rotateSources() {
-	previous := c.current.Load()
-	fs := utils.NextSourceFS(previous.FS)
+func (c *buildContext) nextGeneration(previous *sourceGeneration) *sourceGeneration {
+	fs := utils.NextSourceFS(previous.input)
 	var overlay *utils.OverlayVFS
 	if previous.probe != nil {
 		overlay, _ = utils.SourceSnapshotIdentity(fs).(*utils.OverlayVFS)
 	}
 	next := c.newGeneration(fs, previous.metadata != nil, overlay, nil)
-	next.epoch = c.request.epoch
+	next.root = previous.root
+	next.epoch = c.request.epoch.Load()
 	if previous.metadata != nil && previous.metadata.parallelFS.Load() != nil {
 		next.metadata.enableParallel()
 	}
-	c.current.Store(next)
-	previous.sources.InvalidateSourceSnapshots()
+	return next
 }
 
 func (c *buildContext) registerTSConfig(fileName string) {
@@ -395,60 +443,90 @@ type programExtendedConfigCache struct {
 	metadataFS *programMetadataFS
 }
 
-type programExtendedConfigGeneration struct {
-	entries sync.Map // exact fileName -> *cachedExtendedConfigEntry
-}
-
-type cachedExtendedConfigEntry struct {
-	entry *tsoptions.ExtendedConfigCacheEntry
-	deps  []string
-}
+type programExtendedConfigGeneration = collections.SyncMap[string, *tsoptions.ExtendedConfigCacheEntry]
 
 type configDepTrackingFS struct {
 	vfs.FS
-	mu   sync.Mutex
-	seen map[string]struct{}
-	deps []string
+	lookup vfs.FS
+	*configDependencies
 }
 
-func unwrapConfigDepTrackingFS(fs vfs.FS) vfs.FS {
-	for {
-		tracker, ok := fs.(*configDepTrackingFS)
-		if !ok {
-			return fs
+type configInputs struct {
+	missingFiles collections.Set[tspath.RootedFilePath]
+	missingDirs  collections.Set[tspath.RootedDirectoryPath]
+	paths        []string
+	directories  map[string]string // exact path identity -> spelling used for VFS queries
+}
+
+func (inputs configInputs) invalidatedByProbe(probe *overlayProbe) bool {
+	if probe == nil {
+		return false
+	}
+	for dir := range inputs.missingDirs.Keys() {
+		if probe.overlay.DirectoryExists(dir) {
+			return true
 		}
-		fs = tracker.FS
 	}
-}
-
-func (d *configDepTrackingFS) SourceSnapshotFS() vfs.FS {
-	return d.FS
-}
-
-func (d *configDepTrackingFS) ReadSourceBOM(path string) (bool, error) {
-	return utils.ReadSourceBOM(d.FS, path)
-}
-
-func (d *configDepTrackingFS) record(path string) {
-	if path == "" {
-		return
-	}
-	d.mu.Lock()
-	if _, exists := d.seen[path]; !exists {
-		if d.seen == nil {
-			d.seen = make(map[string]struct{})
+	for path := range inputs.missingFiles.Keys() {
+		if probe.overlay.FileExists(path) {
+			return true
 		}
-		d.seen[path] = struct{}{}
-		d.deps = append(d.deps, path)
 	}
-	d.mu.Unlock()
+	if !probe.hasEntries() {
+		return false
+	}
+	if probe.addsNewFileOrPackageJSON() {
+		return true
+	}
+	for _, path := range inputs.paths {
+		if probe.hasVirtualFile(path) {
+			return true
+		}
+	}
+	return inputs.hasNewEntries(probe.overlay)
 }
 
-func (d *configDepTrackingFS) recordAll(paths []string) {
-	if len(paths) == 0 {
-		return
+type configDependencies struct {
+	readFailed atomic.Bool
+	mu         sync.Mutex
+	seen       map[string]struct{}
+	extended   programExtendedConfigGeneration
+	configInputs
+}
+
+// Discovery, config parsing and direct-root ranking all contribute to the
+// same ownership decision. Only reusable plans need to record those reads.
+func (c *buildContext) configFS(deps *configDependencies) vfs.FS {
+	fs := c.compilerFS()
+	if deps == nil {
+		return fs
 	}
+	// Existence probes belong to the plan. Avoid registering them again
+	// as compiler lookups. Reads still share the metadata snapshot.
+	lookup := fs
+	if view := c.current.Load().metadata; view != nil {
+		lookup = view.FS
+	}
+	return &configDepTrackingFS{FS: fs, lookup: lookup, configDependencies: deps}
+}
+
+func (d *configDependencies) recordDirectory(path string) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.directories == nil {
+		d.directories = make(map[string]string)
+	}
+	d.directories[utils.ExactPathID(path)] = path
+}
+
+func (d *configDepTrackingFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	d.recordDirectory(path.AsString())
+	return d.FS.GetAccessibleEntries(path)
+}
+
+func (d *configDependencies) record(paths ...string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	for _, path := range paths {
 		if path == "" {
 			continue
@@ -458,46 +536,44 @@ func (d *configDepTrackingFS) recordAll(paths []string) {
 				d.seen = make(map[string]struct{}, len(paths))
 			}
 			d.seen[path] = struct{}{}
-			d.deps = append(d.deps, path)
+			d.paths = append(d.paths, path)
 		}
 	}
-	d.mu.Unlock()
 }
 
+// An overlay can satisfy a missing spelling through Realpath even when
+// its direct key already exists. Misses are inputs to discovery and extends.
 func (d *configDepTrackingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
-	content, ok := d.FS.ReadFile(path)
-	if ok {
-		d.record(path.AsString())
+	d.record(path.AsString())
+	text, ok := d.FS.ReadFile(path)
+	if !ok {
+		d.readFailed.Store(true)
 	}
-	return content, ok
+	return text, ok
 }
 
 func (d *configDepTrackingFS) FileExists(path tspath.RootedFilePath) bool {
-	exists := d.FS.FileExists(path)
+	exists := d.lookup.FileExists(path)
 	if exists {
 		d.record(path.AsString())
+	} else {
+		d.mu.Lock()
+		d.missingFiles.Add(path)
+		d.mu.Unlock()
 	}
 	return exists
 }
 
-type configDepCollector struct {
-	inner   *programExtendedConfigCache
-	tracker *configDepTrackingFS
-}
-
-func (c *configDepCollector) GetExtendedConfig(
-	fileName tspath.RootedFilePath,
-	path tspath.PathKey,
-	resolutionStack []tspath.PathKey,
-	fs vfs.FS,
-) *tsoptions.ExtendedConfigCacheEntry {
-	c.tracker.record(fileName.AsString())
-	if c.inner == nil {
-		return tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, c.tracker, c)
+// A missing parent directory stops package resolution before any file
+// probes. Its absence is therefore an independent input to extends.
+func (d *configDepTrackingFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	exists := d.lookup.DirectoryExists(path)
+	if !exists {
+		d.mu.Lock()
+		d.missingDirs.Add(path)
+		d.mu.Unlock()
 	}
-	cached := c.inner.getExtendedConfigWithDeps(fileName, path, resolutionStack, c.tracker)
-	c.tracker.recordAll(cached.deps)
-	return cached.entry
+	return exists
 }
 
 var _ tsoptions.ExtendedConfigCache = (*programExtendedConfigCache)(nil)
@@ -508,87 +584,34 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 	resolutionStack []tspath.PathKey,
 	fs vfs.FS,
 ) *tsoptions.ExtendedConfigCacheEntry {
-	cached := c.getExtendedConfigWithDeps(fileName, path, resolutionStack, fs)
+	// A plan tracks all reads through the same filesystem, including recursive
+	// extends. Share parsed entries only within that plan so a cache hit never
+	// hides dependencies from another plan. The base still shares file bytes.
+	entries := c.metadataFS.extendedConfigGeneration.Load()
 	if tracker, ok := fs.(*configDepTrackingFS); ok {
-		tracker.recordAll(cached.deps)
+		entries = &tracker.extended
 	}
-	return cached.entry
-}
-
-func (c *programExtendedConfigCache) getExtendedConfigWithDeps(
-	fileName tspath.RootedFilePath,
-	path tspath.PathKey,
-	resolutionStack []tspath.PathKey,
-	fs vfs.FS,
-) *cachedExtendedConfigEntry {
 	key := fileName.AsString()
-	f := c.metadataFS
-	f.registerTSConfig(key)
-	underlyingFS := unwrapConfigDepTrackingFS(fs)
-
-	if !f.probe.hasEntries() {
-		generation := f.extendedConfigGeneration.Load()
-		if cached, ok := generation.entries.Load(key); ok {
-			return mustCachedExtendedConfigEntry(cached)
-		}
-		tracker := &configDepTrackingFS{FS: underlyingFS}
-		tracker.record(key)
-		collector := &configDepCollector{inner: c, tracker: tracker}
-		candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, tracker, collector)
-		wrapped := &cachedExtendedConfigEntry{entry: candidate, deps: tracker.deps}
-		actual, _ := generation.entries.LoadOrStore(key, wrapped)
-		return mustCachedExtendedConfigEntry(actual)
-	}
-
-	// Overlay sessions keep parsed extended configs isolated from baseState so
-	// overlay-supplied options (including through transitive extends or symlinked
-	// package.json resolution) can never leak into later generations.
-	localGen := f.extendedConfigGeneration.Load()
-	if cached, ok := localGen.entries.Load(key); ok {
-		return mustCachedExtendedConfigEntry(cached)
-	}
-	if f.baseState != nil && !f.probe.addsNewFileOrPackageJSON() && !f.isOverlaid(key) {
-		if baseGen := f.baseState.extendedConfigGeneration.Load(); baseGen != nil {
-			if cached, ok := baseGen.entries.Load(key); ok {
-				baseEntry := mustCachedExtendedConfigEntry(cached)
-				clean := true
-				for _, dep := range baseEntry.deps {
-					if f.isOverlaid(dep) {
-						clean = false
-						break
-					}
-				}
-				if clean {
-					return baseEntry
-				}
-				f.usedLocalOverlayMetadata.Store(true)
+	c.metadataFS.registerTSConfig(key)
+	// tsgo truncates a cycle at the first ancestor it encounters. A parse
+	// that reaches the current stack is specific to this entry point.
+	touchesStack := func(entry *tsoptions.ExtendedConfigCacheEntry) bool {
+		for _, name := range entry.ExtendedFileNames() {
+			if slices.Contains(resolutionStack, fs.CaseSensitivity().PathKey(name.AsPath())) {
+				return true
 			}
 		}
+		return false
 	}
-	if f.isOverlaid(key) {
-		f.usedLocalOverlayMetadata.Store(true)
+	if cached, ok := entries.Load(key); ok && !touchesStack(cached) {
+		return cached
 	}
-	tracker := &configDepTrackingFS{FS: underlyingFS}
-	tracker.record(key)
-	collector := &configDepCollector{inner: c, tracker: tracker}
-	candidate := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, tracker, collector)
-	for _, dep := range tracker.deps {
-		if f.isOverlaid(dep) {
-			f.usedLocalOverlayMetadata.Store(true)
-			break
-		}
+	parsed := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, fs, c)
+	if touchesStack(parsed) {
+		return parsed
 	}
-	wrapped := &cachedExtendedConfigEntry{entry: candidate, deps: tracker.deps}
-	actual, _ := localGen.entries.LoadOrStore(key, wrapped)
-	return mustCachedExtendedConfigEntry(actual)
-}
-
-func mustCachedExtendedConfigEntry(value any) *cachedExtendedConfigEntry {
-	entry, ok := value.(*cachedExtendedConfigEntry)
-	if !ok {
-		panic("program extended config cache contains an unexpected value")
-	}
-	return entry
+	actual, _ := entries.LoadOrStore(key, parsed)
+	return actual
 }
 
 // programMetadataFS snapshots only successful reads of package.json and
@@ -606,13 +629,14 @@ func mustCachedExtendedConfigEntry(value any) *cachedExtendedConfigEntry {
 // Realpath) is isolated inside the generation-local state so intermediate
 // autofix rounds can never leak overlay bytes into shared metadata caches.
 type programMetadataFS struct {
-	usedLocalOverlayMetadata atomic.Bool
 	*programSourceFS
 	*programMetadataState
 	baseState  *programMetadataState
 	parallelFS atomic.Pointer[parallelProgramFS]
 	extended   programExtendedConfigCache
 	probe      *overlayProbe
+	inputs     *compilerInputs
+	viewID     *byte
 }
 
 type programMetadataState struct {
@@ -660,7 +684,7 @@ func (f *programMetadataFS) isOverlaid(fileName string) bool {
 }
 
 func (f *programMetadataFS) registerTSConfig(fileName string) {
-	f.programMetadataState.configPaths.Store(fileName, struct{}{})
+	f.configPaths.Store(fileName, struct{}{})
 	if f.baseState != f.programMetadataState && !f.isOverlaid(fileName) {
 		f.baseState.configPaths.Store(fileName, struct{}{})
 	}
@@ -670,7 +694,7 @@ func (f *programMetadataFS) shouldCache(fileName string) bool {
 	if isPackageJSONPath(fileName) {
 		return true
 	}
-	if _, registered := f.programMetadataState.configPaths.Load(fileName); registered {
+	if _, registered := f.configPaths.Load(fileName); registered {
 		return true
 	}
 	if f.baseState != f.programMetadataState {
@@ -687,6 +711,96 @@ func isPackageJSONPath(fileName string) bool {
 	return fileName == "package.json"
 }
 
+// A project can depend on a missing lookup even when every source tree is
+// unchanged. Keep watching after construction because declaration diagnostics
+// can consult additional manifests. Only autofix sessions collect these inputs.
+type compilerInputs struct {
+	unstable    atomic.Bool
+	files       lookupMisses[tspath.RootedFilePath]
+	directories lookupMisses[tspath.RootedDirectoryPath]
+	metadata    collections.SyncSet[string]
+}
+
+// Keep only the identity of the last view that confirmed a miss. Holding the
+// view itself would also retain its buffers. A hit after a miss makes earlier
+// observations unsafe even if the compiler never asks for that path again.
+type lookupMisses[P comparable] struct {
+	last collections.SyncMap[P, *byte]
+}
+
+func (m *lookupMisses[P]) recovered(path P, exists bool, view *byte) bool {
+	if exists {
+		_, missing := m.last.Load(path)
+		return missing
+	}
+	m.last.Store(path, view)
+	return false
+}
+
+func (m *lookupMisses[P]) unchanged(view *byte, exists func(P) bool) bool {
+	valid := true
+	m.last.Range(func(path P, last *byte) bool {
+		valid = last == view || !exists(path)
+		return valid
+	})
+	return valid
+}
+
+func (f *programMetadataFS) validateProjectInputs() bool {
+	if f.inputs == nil || f.inputs.unstable.Load() ||
+		!f.inputs.directories.unchanged(f.viewID, f.FS.DirectoryExists) ||
+		!f.inputs.files.unchanged(f.viewID, f.FS.FileExists) {
+		return false
+	}
+	valid := true
+	f.inputs.metadata.Range(func(path string) bool {
+		valid = !f.isOverlaid(path)
+		return valid
+	})
+	return valid
+}
+
+func (f *programMetadataFS) FileExists(path tspath.RootedFilePath) bool {
+	inputs := f.inputs
+	if inputs == nil || inputs.unstable.Load() {
+		return f.FS.FileExists(path)
+	}
+	var exists bool
+	if f.probe.hasEntries() {
+		// A direct overlay can only add files. A newly visible alias
+		// changes resolution even if both possible targets were loaded.
+		var baseExists bool
+		if f.FS == f.probe.overlay {
+			baseExists = f.baseState.source.FileExists(path)
+			// Record misses below. Caching every failed module candidate in
+			// the overlay probe would retain a second entry for the same path.
+			exists = baseExists || f.probe.overlay.HasVirtualFile(path.AsString())
+		} else {
+			// A wrapper owns its lookup semantics. Only a hit needs to be
+			// checked against the base for a newly visible file.
+			exists = f.FS.FileExists(path)
+			baseExists = exists && f.baseState.source.FileExists(path)
+		}
+		if exists && !baseExists {
+			inputs.unstable.Store(true)
+		}
+	} else {
+		exists = f.FS.FileExists(path)
+	}
+	if inputs.files.recovered(path, exists, f.viewID) {
+		inputs.unstable.Store(true)
+	}
+	return exists
+}
+
+func (f *programMetadataFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	exists := f.FS.DirectoryExists(path)
+	if inputs := f.inputs; inputs != nil && !inputs.unstable.Load() && inputs.directories.recovered(path, exists, f.viewID) {
+		inputs.unstable.Store(true)
+	}
+	return exists
+}
+
 func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bool) {
 	key := fileName.AsString()
 	if !f.shouldCache(key) {
@@ -696,10 +810,19 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 	overlaid := f.isOverlaid(key)
 	state := f.baseState
 	if overlaid {
-		f.usedLocalOverlayMetadata.Store(true)
 		state = f.programMetadataState
 	}
-	return state.read(fileName)
+	text, ok := state.read(fileName)
+	if inputs := f.inputs; inputs != nil {
+		// Failed reads can recover. They cannot certify a replay, even
+		// when the filesystem reports the same file names next round.
+		if !ok || overlaid {
+			inputs.unstable.Store(true)
+		} else {
+			inputs.metadata.Add(key)
+		}
+	}
+	return text, ok
 }
 
 func (f *programMetadataState) read(fileName tspath.RootedFilePath) (string, bool) {
@@ -782,17 +905,30 @@ func (f *programMetadataState) readAndPublish(
 type programSourceFS struct {
 	vfs.FS
 	current  *atomic.Pointer[sourceGeneration]
+	root     *atomic.Pointer[sourceGeneration] // original Session, for derived overlay views
 	metadata *programMetadataFS
 }
 
-// An older Program can still write through its own FS. The writer's VFS
-// observes the mutation directly. Notify the active view as well, without
-// modifying disk or compiler caches belonging to other published Programs.
+// An overlay may have been created on top of Session.FS(). Retire that
+// generation's metadata wrapper when renewing the underlying filesystem.
+func (f *programSourceFS) NextSourceFS() vfs.FS {
+	return utils.NextSourceFS(f.FS)
+}
+
+func (f *programSourceFS) InvalidateSourceFS(timestampsOnly bool) {
+	utils.InvalidateSourceFS(f.FS, timestampsOnly)
+	f.metadata.invalidate(timestampsOnly)
+}
+
+// A published Program can outlive its own generation and the base Session
+// from which its overlay was derived. Notify both active readers of writes.
 func (f *programSourceFS) afterWrite(timestampsOnly bool) {
 	f.metadata.invalidate(timestampsOnly)
 	if active := f.current.Load(); active.programSourceFS != f {
-		utils.InvalidateSourceFS(active.FS, timestampsOnly)
-		active.metadata.invalidate(timestampsOnly)
+		active.InvalidateSourceFS(timestampsOnly)
+	}
+	if f.root != nil {
+		f.root.Load().InvalidateSourceFS(timestampsOnly)
 	}
 }
 
@@ -812,6 +948,9 @@ func (f *programMetadataFS) invalidate(timestampsOnly bool) {
 	}
 	// Retire the parsed-config cache last. An in-flight parse using an old
 	// file or existence observation may only populate the old config cache.
+	if f.inputs != nil {
+		f.inputs.unstable.Store(true)
+	}
 	if f.probe != nil {
 		f.probe.touchedPaths.Clear()
 		f.baseState.generation.Store(&programMetadataGeneration{})

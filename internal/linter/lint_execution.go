@@ -73,17 +73,17 @@ func prepareLintExecutionWithAutofix(
 		execution.programs = make([]*programLintPlan, 0, len(opts.LintPlan.programs))
 		for progIdx, plan := range opts.LintPlan.programs {
 			var slot *autofixProgramSlot
-			if recorder != nil {
+			if recorder != nil && recorder.programs[progIdx].record != nil {
 				slot = &recorder.programs[progIdx]
 			}
 			if opts.TypeCheck && !execution.completePrograms && plan.program.CanProvideProgramDiagnostics() {
-				if slot != nil && slot.reused != nil {
+				if slot != nil && slot.reuseProject {
 					execution.typeCheckPrograms = append(execution.typeCheckPrograms, nil)
 				} else {
 					execution.typeCheckPrograms = append(execution.typeCheckPrograms, plan.program)
 				}
 				if recorder != nil {
-					recorder.typeCheckProgramSlots = append(recorder.typeCheckProgramSlots, progIdx)
+					recorder.typeCheckProgramSlots = append(recorder.typeCheckProgramSlots, slot)
 				}
 			}
 			// Zero-target Programs need a native task slot only in ProgramComplete
@@ -96,7 +96,7 @@ func prepareLintExecutionWithAutofix(
 			// immutable shared content, including when a caller reuses the plan.
 			task := plan
 			execution.programs = append(execution.programs, &task)
-			if slot != nil {
+			if recorder != nil {
 				recorder.programSlots = append(recorder.programSlots, slot)
 			}
 		}
@@ -153,7 +153,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 	// path without imposing native scheduling on its independent work.
 	programs := e.typeCheckPrograms
 	recorder := e.autofixRecorder
-	var typeCheckSlots []int
+	var typeCheckSlots []*autofixProgramSlot
 	var programSlots []*autofixProgramSlot
 	if recorder != nil {
 		typeCheckSlots = recorder.typeCheckProgramSlots
@@ -180,16 +180,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			clear(programs)
 			typeResults = make([][]collectedTypeCheckDiagnostic, len(programs))
 		}
-		if recorder != nil && len(typeCheckSlots) == len(typeResults) {
-			for tcIdx, progIdx := range typeCheckSlots {
-				slot := &recorder.programs[progIdx]
-				if slot.reused != nil {
-					typeResults[tcIdx] = cloneTypeCheckDiagnostics(slot.reused.typeDiagnostics)
-				} else {
-					slot.typeDiags = detachTypeCheckDiagnostics(typeResults[tcIdx])
-				}
-			}
-		}
+
 	}
 	if len(e.programs) > 0 {
 		if e.completePrograms && e.typeCheck {
@@ -204,17 +195,17 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				programSlots[index] = nil
 			}
 			defer func() { *task = programLintPlan{} }()
-			if slot != nil && slot.reused != nil {
+			if slot != nil && slot.reuseProject {
 				reservation.ready(0)
 				for fileIdx := range task.files {
 					currFile := task.files[fileIdx].file
-					for _, cached := range slot.reused.files[fileIdx].diagnostics {
+					for _, cached := range slot.record.files[fileIdx].diagnostics {
 						consumer.Report(cached.materialize(currFile))
 					}
 				}
 				programResults[index] = programLintResult{
 					lintedFileCount: int32(len(task.files)),
-					executedRules:   cloneExecutedRuleSet(slot.reused.executedRules),
+					executedRules:   cloneExecutedRuleSet(slot.record.executedRules),
 				}
 				return
 			}
@@ -228,6 +219,9 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			options := e.options
 			options.reservation = reservation
 			programResults[index] = runLintRulesInProgramWithAutofix(task, options, consumer, slot)
+			if slot != nil {
+				slot.finishProgram(task.program, programResults[index].executedRules)
+			}
 		}
 		if len(e.programs) == 1 && e.options.reservation != nil {
 			// Loading already acquired this reservation. Transfer its progress
@@ -244,7 +238,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				weights = make([]int, len(e.programs))
 				totalShards, totalWeight := 0, 0
 				for index, task := range e.programs {
-					if index < len(programSlots) && programSlots[index] != nil && programSlots[index].reused != nil {
+					if index < len(programSlots) && programSlots[index] != nil && programSlots[index].reuseProject {
 						continue
 					}
 					preceding := e.typeCheckWork(task.program)
@@ -275,6 +269,20 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			}
 		}
 		e.programs = nil
+	}
+	// Delay detaching type diagnostics until native work has established
+	// whether each project can actually be replayed.
+	if recorder != nil && len(typeCheckSlots) == len(typeResults) {
+		for tcIdx, slot := range typeCheckSlots {
+			if slot == nil || slot.record == nil {
+				continue
+			}
+			if slot.reuseProject {
+				typeResults[tcIdx] = cloneTypeCheckDiagnostics(slot.record.typeDiagnostics)
+			} else {
+				slot.record.typeDiagnostics = detachTypeCheckDiagnostics(typeResults[tcIdx])
+			}
+		}
 	}
 	for _, programResult := range programResults {
 		result.LintedFileCount += programResult.lintedFileCount

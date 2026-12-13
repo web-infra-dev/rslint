@@ -83,10 +83,14 @@ func TestRuleContextBindsOneProgramGeneration(t *testing.T) {
 		t.Fatalf("NewFromBoundSources: %v", err)
 	}
 
-	compilerBacked := lintprogram.NewFromCompiler(raw)
+	var reads lintprogram.ExternalReadTracker
+	compilerBacked := lintprogram.NewFromCompiler(raw).WithExternalReadTracker(&reads)
 	ctx := (RuleContext{SourceFile: sourceFile}).WithProgram(compilerBacked)
-	if ctx.Program() != compilerBacked {
-		t.Fatal("context lost its Program generation")
+	if reads.ObservedProgram() {
+		t.Fatal("binding a context counted as a rule read")
+	}
+	if ctx.Program() != compilerBacked || !reads.ObservedProgram() || reads.ObservedExternalFS() {
+		t.Fatal("obtaining the Program must register its source universe as a dependency")
 	}
 	if sourceOnly.CanProvideTypeChecker(sourceFile) {
 		t.Fatal("source-only Program unexpectedly provided a checker")

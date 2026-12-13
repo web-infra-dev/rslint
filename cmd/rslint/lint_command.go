@@ -422,10 +422,6 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	programSession := loader.NewSession(sourceFS)
 	if fix {
 		programSession.EnableASTReuse()
-		defer func() {
-			programSession.ReleaseBuildCache()
-			programSession.InvalidateSourceSnapshots()
-		}()
 	}
 	activate := func() error {
 		if completeActivation == nil {
@@ -545,7 +541,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 				}
 			}
 			overlayFS := utils.NewTypedOverlayVFS(sourceFS, overrides)
-			roundSession := programSession.WithOverlay(overlayFS, overlayFS)
+			roundSession := programSession.WithOverlay(overlayFS)
 			roundRequest := projectRequest
 			roundRequest.IncludeProgramRootIdentities = false
 			generationFS := roundSession.FS()
@@ -596,6 +592,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			newCLIFinalChangeCommitter(targetPlan.Files),
 			observationPolicy,
 			linter.AutofixPolicy{
+				StableRuleSets:       true,
 				VerifyAfterLastRound: true,
 				VerificationDemand: linter.ArtifactDemand{
 					IncompleteRuleResults: baseline != nil,

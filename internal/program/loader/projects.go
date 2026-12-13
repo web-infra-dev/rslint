@@ -89,14 +89,13 @@ type projectSpec struct {
 	// Discovery can supply parsed roots before construction. Service projects
 	// use source references; ordinary declarations keep their existing mode.
 	parsed           *tsoptions.ParsedCommandLine
-	configDeps       []string
 	sourceReferences bool
 }
 
 type projectPlan struct {
-	specs         []projectSpec
-	discoveryDeps []string
-	terminalErr   error
+	specs       []projectSpec
+	configDeps  *configDependencies
+	terminalErr error
 	// These indexes refer to specs until execution compacts the retained set.
 	targetProjects map[target.File][]int
 }
@@ -279,10 +278,8 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 	}
 	compilerPrograms := make([]*compiler.Program, len(plan.specs))
 	var parsedConfigs []*tsoptions.ParsedCommandLine
-	var parsedDeps [][]string
 	if recordParsed {
 		parsedConfigs = make([]*tsoptions.ParsedCommandLine, len(plan.specs))
-		parsedDeps = make([][]string, len(plan.specs))
 	}
 	errs := make([]error, len(plan.specs))
 	workerCount := min(runtime.GOMAXPROCS(0), len(plan.specs))
@@ -295,7 +292,6 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		if spec.parsed != nil {
 			if parsedConfigs != nil {
 				parsedConfigs[index] = spec.parsed
-				parsedDeps[index] = spec.configDeps
 			}
 			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfig(
 				singleThreaded, spec.programCwd, spec.parsed, spec.sourceReferences,
@@ -303,13 +299,12 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 			return
 		}
 		if parsedConfigs != nil {
-			parsed, deps, err := s.context.parseConfigWithDeps(spec.programCwd, spec.tsconfigPath)
+			parsed, err := s.context.parsePlanConfig(spec.programCwd, spec.tsconfigPath, plan.configDeps)
 			if err != nil {
 				errs[index] = err
 				return
 			}
 			parsedConfigs[index] = parsed
-			parsedDeps[index] = deps
 			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfig(
 				singleThreaded, spec.programCwd, parsed, spec.sourceReferences,
 			)
@@ -371,7 +366,6 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		for index, parsed := range parsedConfigs {
 			if specs[index].parsed == nil {
 				specs[index].parsed = parsed
-				specs[index].configDeps = parsedDeps[index]
 			}
 		}
 		plan.specs = specs
@@ -388,6 +382,7 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 // then applies the caller's existing construction scope. LoadCLI/LoadAPI bind
 // targets to that plan once; discovery never creates a separate Program set.
 func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error) {
+	s.refreshSnapshots()
 	if s != nil && s.context != nil {
 		s.context.setWeakASTs(false)
 	}
@@ -416,14 +411,16 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 				owners:  fallback.allDeclaredDirectOwners,
 			}
 		}
-		if err == nil && canRecordReusable {
-			s.storeReusableProjectPlan(request, plan, false, nil, nil, nil)
-		}
 	} else {
 		set, err = s.executeTargetProjectPlanWithFallback(plan, request, fallback)
 	}
 	if err != nil {
 		return ProjectSet{}, err
+	}
+	// Discovery also has a reusable negative result when no service project
+	// owns a target. The rejected configs are still inputs to that decision.
+	if canRecordReusable && (request.Scope == AllDeclared || (len(plan.specs) == 0 && len(plan.targetProjects) != 0)) {
+		s.storeReusableProjectPlan(request, plan, false, nil, nil, nil)
 	}
 	if request.Scope == AllDeclared {
 		// Target-driven execution validates every selected direct root. The
@@ -464,9 +461,15 @@ func (s *Session) prepareProjectPlan(request ProjectBuildRequest) (projectPlan, 
 	if err := s.validate(); err != nil {
 		return projectPlan{}, err
 	}
-	plan := buildProjectPlan(request, s.FS())
+	var deps *configDependencies
+	if s.reuseASTsEnabled() {
+		deps = &configDependencies{}
+	}
+	fsys := s.context.configFS(deps)
+	plan := buildProjectPlan(request, fsys)
+	plan.configDeps = deps
 	if plan.terminalErr == nil {
-		if err := s.discoverServiceProjects(&plan, request.Targets, request.Policies); err != nil {
+		if err := s.discoverServiceProjects(&plan, fsys, request.Targets, request.Policies); err != nil {
 			return projectPlan{}, err
 		}
 	}

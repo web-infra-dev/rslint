@@ -3440,8 +3440,14 @@ func TestProgramExternalReadTrackerAndCachedPropagation(t *testing.T) {
 	_ = selfView.SourceFileMetadata(sfA)
 	_ = selfView.IsSourceFileDefaultLibrary(sfA)
 	_ = selfView.SyntacticDiagnostics(context.Background(), sfA)
-	if selfTracker.Observed() {
+	if selfTracker.ObservedExternalFS() {
 		t.Fatal("self-only Program metadata queries must not mark ExternalReadTracker observed")
+	}
+
+	var configTracker lintprogram.ExternalReadTracker
+	_ = baseProg.WithExternalReadTracker(&configTracker).CompilerQueries()
+	if !configTracker.ObservedExternalFS() {
+		t.Fatal("compiler queries expose config text outside the program sources")
 	}
 
 	type pureKey struct{}
@@ -3449,25 +3455,34 @@ func TestProgramExternalReadTrackerAndCachedPropagation(t *testing.T) {
 		_ = selfView.Options()
 		return 7
 	})
-	if pureVal != 7 || selfTracker.Observed() {
-		t.Fatalf("pure Cached computation unexpectedly marked tracker: val=%d observed=%v", pureVal, selfTracker.Observed())
+	if pureVal != 7 || selfTracker.ObservedExternalFS() {
+		t.Fatalf("pure Cached computation unexpectedly marked tracker: val=%d observed=%v", pureVal, selfTracker.ObservedExternalFS())
 	}
 	var pureHitTracker lintprogram.ExternalReadTracker
 	pureHitView := baseProg.WithExternalReadTracker(&pureHitTracker)
-	if got := lintprogram.Cached(pureHitView, pureKey{}, func() int { return 99 }); got != 7 || pureHitTracker.Observed() {
-		t.Fatalf("pure Cached hit unexpectedly marked tracker: val=%d observed=%v", got, pureHitTracker.Observed())
+	if got := lintprogram.Cached(pureHitView, pureKey{}, func() int { return 99 }); got != 7 || pureHitTracker.ObservedExternalFS() {
+		t.Fatalf("pure Cached hit unexpectedly marked tracker: val=%d observed=%v", got, pureHitTracker.ObservedExternalFS())
+	}
+
+	type untrackedKey struct{}
+	lintprogram.Cached(baseProg, untrackedKey{}, func() bool { return baseProg.FileExists(fileB) })
+	var warm lintprogram.ExternalReadTracker
+	if !lintprogram.Cached(baseProg.WithExternalReadTracker(&warm), untrackedKey{}, func() bool { return false }) || !warm.ObservedExternalFS() {
+		t.Fatal("an untracked cache fill must not look file-local to a later caller")
 	}
 
 	type externalKey struct{}
 	var buildRuns atomic.Int32
 	var missTracker lintprogram.ExternalReadTracker
 	missView := baseProg.WithExternalReadTracker(&missTracker)
+	// A previous read on this tracker must not hide the builder's own read.
+	_ = missView.FS()
 	pkgDir := lintprogram.Cached(missView, externalKey{}, func() string {
 		buildRuns.Add(1)
 		return missView.NearestPackageJSONDirectory(fileA)
 	})
-	if pkgDir != dir || !missTracker.Observed() || !missTracker.ObservedExternalFS() || missTracker.ObservedProgramAST() || buildRuns.Load() != 1 {
-		t.Fatalf("Cached external miss: pkgDir=%q ext=%v ast=%v runs=%d", pkgDir, missTracker.ObservedExternalFS(), missTracker.ObservedProgramAST(), buildRuns.Load())
+	if pkgDir != dir || !missTracker.ObservedExternalFS() || missTracker.ObservedProgram() || buildRuns.Load() != 1 {
+		t.Fatalf("Cached external miss: pkgDir=%q ext=%v ast=%v runs=%d", pkgDir, missTracker.ObservedExternalFS(), missTracker.ObservedProgram(), buildRuns.Load())
 	}
 
 	var hitTracker lintprogram.ExternalReadTracker
@@ -3476,38 +3491,52 @@ func TestProgramExternalReadTrackerAndCachedPropagation(t *testing.T) {
 		buildRuns.Add(1)
 		return ""
 	})
-	if hitDir != dir || buildRuns.Load() != 1 || !hitTracker.ObservedExternalFS() || hitTracker.ObservedProgramAST() {
-		t.Fatalf("Cached external hit must propagate ExternalFS without ProgramAST: dir=%q runs=%d ext=%v ast=%v", hitDir, buildRuns.Load(), hitTracker.ObservedExternalFS(), hitTracker.ObservedProgramAST())
+	if hitDir != dir || buildRuns.Load() != 1 || !hitTracker.ObservedExternalFS() || hitTracker.ObservedProgram() {
+		t.Fatalf("Cached external hit must propagate ExternalFS without ProgramAST: dir=%q runs=%d ext=%v ast=%v", hitDir, buildRuns.Load(), hitTracker.ObservedExternalFS(), hitTracker.ObservedProgram())
 	}
 
-	// SourceFiles, RootFileNames, GetSourceFile, and ModuleGraph().Files() must
-	// mark ObservedProgramAST without marking ObservedExternalFS, including when
-	// propagated through program.Cached after an earlier AST query on the same tracker.
-	var astTracker lintprogram.ExternalReadTracker
-	astView := baseProg.WithExternalReadTracker(&astTracker)
-	_ = astView.SourceFiles()
-	_ = astView.RootFileNames()
-	_ = astView.GetSourceFile(fileB)
-	_ = astView.ModuleGraph().Files()
-	if !astTracker.ObservedProgramAST() || astTracker.ObservedExternalFS() {
-		t.Fatalf("in-Program AST queries: ast=%v ext=%v, want true/false", astTracker.ObservedProgramAST(), astTracker.ObservedExternalFS())
-	}
-
-	type astCacheKey struct{}
-	fileCount := lintprogram.Cached(astView, astCacheKey{}, func() int {
-		return len(astView.SourceFiles())
+	// Cache hits inside another builder must propagate their dependency.
+	type nestedKey struct{}
+	lintprogram.Cached(hitView, nestedKey{}, func() string {
+		return lintprogram.Cached(hitView, externalKey{}, func() string { return "" })
 	})
-	if fileCount != 2 {
-		t.Fatalf("Cached SourceFiles count = %d, want 2", fileCount)
-	}
-	var astHitTracker lintprogram.ExternalReadTracker
-	astHitView := baseProg.WithExternalReadTracker(&astHitTracker)
-	if got := lintprogram.Cached(astHitView, astCacheKey{}, func() int { return 0 }); got != 2 || !astHitTracker.ObservedProgramAST() || astHitTracker.ObservedExternalFS() {
-		t.Fatalf("Cached ProgramAST hit: got=%d ast=%v ext=%v, want 2/true/false", got, astHitTracker.ObservedProgramAST(), astHitTracker.ObservedExternalFS())
+	var nested lintprogram.ExternalReadTracker
+	if got := lintprogram.Cached(baseProg.WithExternalReadTracker(&nested), nestedKey{}, func() string { return "" }); got != dir || !nested.ObservedExternalFS() {
+		t.Fatal("nested derived cache lost its external dependency")
 	}
 }
 
-func TestProgramResolutionSnapshotDetectsPackageSubpathImportRemap(t *testing.T) {
+func TestProgramProjectKeyRequiresClosedConfigInputs(t *testing.T) {
+	const root = "/project-key"
+	generation := new(byte)
+	for _, tc := range []struct {
+		name, config string
+		reusable     bool
+	}{
+		{"explicit roots", `{"files":["a.ts"]}`, true},
+		{"referenced config", `{"files":["a.ts"],"references":[{"path":"./lib"}]}`, false},
+		{"wildcard type roots", `{"compilerOptions":{"types":["*"]},"files":["a.ts"]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+				root + "/tsconfig.json":     tc.config,
+				root + "/a.ts":              "export {};",
+				root + "/lib/tsconfig.json": `{"compilerOptions":{"composite":true},"files":["lib.ts"]}`,
+				root + "/lib/lib.ts":        "export {};",
+			})
+			raw, err := utils.CreateProgramLenient(true, fs, root, "tsconfig.json", utils.CreateCompilerHost(root, fs))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := lintprogram.NewOwnedFromProjectPlan([]*compiler.Program{raw}, generation)[0]
+			if got := p.ProjectKey() != (lintprogram.ProjectKey{}); got != tc.reusable {
+				t.Fatalf("project reuse allowed = %t, want %t", got, tc.reusable)
+			}
+		})
+	}
+}
+
+func TestProgramUnversionedCompilerHasNoProjectKeyAcrossSubpathRemap(t *testing.T) {
 	baseFS := bundled.WrapFS(osvfs.FS())
 	dir := "/virtual-resolution-snapshot"
 	appPath := tspath.ResolvePath(dir, "app.ts")
@@ -3543,10 +3572,9 @@ func TestProgramResolutionSnapshotDetectsPackageSubpathImportRemap(t *testing.T)
 	if !progStr0.Options().Equals(progNum.Options()) {
 		t.Fatal("expected CompilerOptions.Equals across #value remap")
 	}
-	if !progStr0.ResolutionSnapshot().Equals(progStr1.ResolutionSnapshot()) {
-		t.Fatal("identical #value resolution states should compare equal")
-	}
-	if progStr0.ResolutionSnapshot().Equals(progNum.ResolutionSnapshot()) {
-		t.Fatal("ResolutionSnapshot failed to detect package.json #value remap from ./str.ts to ./num.ts")
+	for _, p := range []*lintprogram.Program{progStr0, progStr1, progNum} {
+		if p.ProjectKey() != (lintprogram.ProjectKey{}) {
+			t.Fatal("an independently constructed compiler cannot certify its filesystem inputs")
+		}
 	}
 }

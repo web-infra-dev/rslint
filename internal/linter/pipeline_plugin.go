@@ -72,6 +72,15 @@ func (r *deferredPluginRun) Run(ctx context.Context, dispatcher EslintPluginDisp
 	defer cleanup()
 	return run(ctx, dispatcher)
 }
+func (t *pluginTask) usesTypeCheckers() bool {
+	for _, lease := range t.types {
+		if len(lease.ids) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (t pluginTask) closeTypes() {
 	for _, lease := range t.types {
 		lease.close()

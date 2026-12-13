@@ -1200,6 +1200,47 @@ func TestParseCacheBindsBeforePublishAndHandlesNonTSExtensions(t *testing.T) {
 	}
 }
 
+func TestOverlayParseCache_ReadersKeepTheirGeneration(t *testing.T) {
+	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
+	const path = "/virtual/entry.ts"
+	base := newMemoryReadFS(map[string]string{path: "disk"})
+	overlay := NewTypedOverlayVFS(base, map[string]string{})
+	var readers []func(string) (string, bool)
+	var expected []string
+	for _, value := range []string{"", "first", "second", ""} {
+		delete(overlay.VirtualFiles, path)
+		if value != "" {
+			overlay.VirtualFiles[path] = value
+		} else {
+			value = "disk"
+		}
+		view := overlay.Snapshot()
+		sources := NewParseCache().OverlaySources(view)
+		readers = append(readers, sources.SnapshotReader(view))
+		expected = append(expected, value)
+		for i, read := range readers {
+			if got, ok := read(path); !ok || got != expected[i] {
+				t.Fatalf("reader %d = %q, %v, want %q", i, got, ok, expected[i])
+			}
+		}
+	}
+}
+
+func TestOverlayParseCache_DifferentReaderDoesNotPopulateBase(t *testing.T) {
+	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
+	const path = "/virtual/entry.ts"
+	disk := newMemoryReadFS(map[string]string{path: "disk"})
+	cache := NewParseCache()
+	first := cache.OverlaySources(NewTypedOverlayVFS(disk, nil))
+	other := NewTypedOverlayVFS(disk, map[string]string{path: "overlay"})
+	if text, ok := first.ReadSourceText(other, path); !ok || text != "overlay" {
+		t.Fatalf("read = %q, %v", text, ok)
+	}
+	if text, ok := cache.ReadSourceText(disk, path); !ok || text != "disk" {
+		t.Fatalf("base = %q, %v", text, ok)
+	}
+}
+
 func TestOverlayParseCache_SharesUnchangedDiskSnapshotsAndEvictsSupersededASTs(t *testing.T) {
 	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
 	baseFS := newReadCountingFS(newMemoryReadFS(map[string]string{

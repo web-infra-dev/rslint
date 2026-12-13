@@ -25,8 +25,11 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 
+	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/program/loader"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -470,29 +473,79 @@ func snapshotOverlayMap(snapshot SourceSnapshot) map[string]string {
 	return m
 }
 
-func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) {
-	root := tspath.NormalizePath(t.TempDir())
-	writeFiles := func(files map[string]string) {
-		for rel, content := range files {
-			full := tspath.ResolvePath(root, rel)
-			if err := os.MkdirAll(tspath.GetDirectoryPath(full), 0o755); err != nil {
-				t.Fatal(err)
+func TestAutofixProviderReusesRuleBufferAfterRelease(t *testing.T) {
+	// The provider owns a reusable selection buffer for the unchanged target.
+	// Its content is immutable until the generation is released.
+	cold := []rule.ConfiguredRule{{Name: "test/second", Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners { return nil }}}
+	rewrite := func(name, old, next string) rule.ConfiguredRule {
+		return rule.ConfiguredRule{Name: name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			if ctx.SourceFile.Text() == old {
+				r := core.NewTextRange(0, len(old))
+				ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "rewrite", Description: "rewrite"}, rule.RuleFix{Range: r, Text: next})
 			}
-			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
+			return nil
+		}}
 	}
-	writeFiles(map[string]string{
-		"pkg-a/tsconfig.json": `{"compilerOptions":{"strict":true},"files":["a1.ts","a2.ts"]}`,
-		"pkg-a/a1.ts":         "export let a1 = 1;\n",
-		"pkg-a/a2.ts":         "import { a1 } from './a1';\nexport const a2 = a1;\n",
-		"pkg-b/tsconfig.json": `{"compilerOptions":{"strict":true},"files":["b1.ts"]}`,
-		"pkg-b/b1.ts":         "export const b1: string = 123;\n",
-		"scripts/c1.js":       "let c1 = 1;\n",
-		"scripts/c2.js":       "// eslint-disable-next-line test/fix-let\nlet suppressed = 1;\nexport const keepWarn = 2;\n",
-		"scripts/c3.js":       "export const c3 = 3;\n",
+	hot := []rule.ConfiguredRule{rewrite("test/first", "a", "b")}
+	base := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{"/proj/a.js": "a", "/proj/b.js": "c"})
+	pc := utils.NewParseCache()
+	paths := []string{"/proj/a.js", "/proj/b.js"}
+	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+		ov := utils.NewTypedOverlayVFS(base, snapshotOverlayMap(snapshot))
+		host := utils.WithCompilerCaches(utils.CreateCompilerHost("/proj", ov), pc, pc.OverlaySources(ov))
+		prog, err := program.NewFromRoots(program.RootOptions{RootFileNames: paths, Host: host, CompilerOptions: &core.CompilerOptions{}, SingleThreaded: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Generation{Native: NativeGeneration{
+			Programs: []*program.Program{prog}, TargetsByProgram: [][]string{paths}, SingleThreaded: true, Cwd: "/proj",
+			RulesForFile: func(file *ast.SourceFile) []rule.ConfiguredRule {
+				if file.FileName().AsString() == paths[1] {
+					return cold
+				}
+				return hot
+			}},
+			Target: TargetProjection{ReadText: func(path string, source ast.SourceFileLike) (string, error) { return source.Text(), nil }},
+		}, func() { cold[0] = rewrite("test/second", "c", "d") }, nil
 	})
+	result, err := RunPipeline(context.Background(), NewAutofixRequest(provider, ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}}, AutofixPolicy{}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, ok := result.AppliedFixes()
+	if !ok || len(applied.FinalChanges) != 2 {
+		t.Fatalf("expected fixes for both files, got %+v", applied.FinalChanges)
+	}
+}
+
+// Load each round through a real request session. Stable compiler inputs
+// must hit even after the previous round's compiler has been collected.
+func autofixProjects(t *testing.T, fs vfs.FS, root string, configs ...string) func(*utils.OverlayVFS) []*program.Program {
+	t.Helper()
+	session := loader.NewSession(fs)
+	session.EnableASTReuse()
+	req := loader.ProjectBuildRequest{
+		Scope: loader.AllDeclared, SingleThreaded: true,
+		Configs: map[string]rslintconfig.RslintConfig{root: {{
+			LanguageOptions: &rslintconfig.LanguageOptions{ParserOptions: &rslintconfig.ParserOptions{Project: configs}},
+		}}},
+	}
+	return func(overlay *utils.OverlayVFS) []*program.Program {
+		t.Helper()
+		current := session
+		if overlay != nil {
+			current = session.WithOverlay(overlay)
+		}
+		set, err := current.BuildProjects(req)
+		if err != nil || set.Len() != len(configs) {
+			t.Fatalf("BuildProjects: len=%d err=%v", set.Len(), err)
+		}
+		return set.Programs()
+	}
+}
+
+func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) {
+	root := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/autofix.txtar").Materialize(t, "mixed"))
 
 	a1Path := tspath.ResolvePath(root, "pkg-a/a1.ts")
 	a2Path := tspath.ResolvePath(root, "pkg-a/a2.ts")
@@ -503,6 +556,7 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 	parseCache := utils.NewParseCache()
+	projects := autofixProjects(t, baseFS, root, "pkg-a/tsconfig.json", "pkg-b/tsconfig.json")
 
 	var countsMu sync.Mutex
 	ruleRuns := make(map[string]int)
@@ -545,38 +599,15 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		makeHost := func(cwd string) *utils.ParseCache {
-			if len(overrides) == 0 {
-				return nil
-			}
-			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+		var ov *utils.OverlayVFS
+		if len(overrides) > 0 {
+			ov = utils.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
-			return parseCache.OverlaySources(ov)
 		}
-		view := makeHost(root)
-		hostFor := func(cwd string) (vfs.FS, *utils.ParseCache) {
-			return fsys, view
-		}
-		buildTyped := func(pkgDir string) *program.Program {
-			fsView, ovView := hostFor(pkgDir)
-			baseHost := utils.CreateCompilerHost(pkgDir, fsView)
-			host := utils.WithParseCache(baseHost, parseCache)
-			if ovView != nil {
-				host = utils.WithCompilerCaches(baseHost, parseCache, ovView)
-			}
-			cp, err := utils.CreateProgram(true, fsView, pkgDir, "tsconfig.json", host)
-			if err != nil {
-				t.Fatalf("CreateProgram(%s): %v", pkgDir, err)
-			}
-			return wrapTestPrograms(cp)[0]
-		}
-		progA := buildTyped(tspath.ResolvePath(root, "pkg-a"))
-		progB := buildTyped(tspath.ResolvePath(root, "pkg-b"))
-
-		baseRootHost := utils.CreateCompilerHost(root, fsys)
-		rootHost := utils.WithParseCache(baseRootHost, parseCache)
-		if view != nil {
-			rootHost = utils.WithCompilerCaches(baseRootHost, parseCache, view)
+		typed := projects(ov)
+		rootHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		if ov != nil {
+			rootHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, parseCache.OverlaySources(ov))
 		}
 		progC, err := program.NewFromRoots(program.RootOptions{
 			RootFileNames:   []string{c1Path, c2Path, c3Path},
@@ -587,14 +618,10 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 		if err != nil {
 			t.Fatalf("NewFromRoots: %v", err)
 		}
-		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{
-			progA.SourceFiles(),
-			progB.SourceFiles(),
-			progC.SourceFiles(),
-		})
+		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{progC.SourceFiles()})
 		return Generation{
 			Native: NativeGeneration{
-				Programs:         []*program.Program{progA, progB, progC},
+				Programs:         append(typed, progC),
 				TargetsByProgram: [][]string{{a1Path, a2Path}, {b1Path}, {c1Path, c2Path, c3Path}},
 				SingleThreaded:   true,
 				TypeCheck:        true,
@@ -603,6 +630,9 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 			},
 			Target: TargetProjection{
 				ReadText: func(path string, source ast.SourceFileLike) (string, error) {
+					// By the time fix texts are read, all native workers have
+					// released their compilers. Reuse must survive that collection.
+					runtime.GC()
 					return utils.RestoreSourceBOM(fsys, path, source.Text())
 				},
 			},
@@ -613,6 +643,7 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 		provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
 		AutofixPolicy{
+			StableRuleSets:       true,
 			VerifyAfterLastRound: true,
 			VerificationDemand:   ArtifactDemand{Native: rule.EditDemandNone},
 		},
@@ -660,24 +691,60 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 	if result.Observation.Native.Lint == nil || result.Observation.Native.Lint.LintedFileCount != 6 {
 		t.Fatalf("final LintedFileCount = %+v, want 6", result.Observation.Native.Lint)
 	}
+
+	// A typed plugin observes the checker after native execution, even
+	// without --type-check. A syntax-only plugin needs no such preparation.
+	for _, typed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("plugin types=%t", typed), func(t *testing.T) {
+			clear(ruleRuns)
+			withPlugin := append(configured[:len(configured):len(configured)], rule.ConfiguredRule{
+				Name: "plugin/check", Severity: rule.SeverityError, IsEslintPluginRule: true,
+			})
+			acquire := GenerationProviderFunc(func(ctx context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+				gen, release, err := provider(ctx, snapshot)
+				gen.Native.TypeCheck = false
+				gen.Native.RulesForFile = func(sf *ast.SourceFile) []rule.ConfiguredRule {
+					if sf.FileName().AsString() == b1Path {
+						return withPlugin
+					}
+					return configured
+				}
+				gen.Plugin = &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig { return EslintPluginFileConfig{TypeServices: typed} }}
+				return gen, release, err
+			})
+			var dispatched atomic.Int32
+			dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+				out := &EslintPluginLintResult{}
+				for _, file := range req.Files {
+					dispatched.Add(1)
+					out.Results = append(out.Results, EslintPluginFileResult{FilePath: file.Path})
+				}
+				return out, nil
+			})
+			_, err := RunPipeline(t.Context(), NewAutofixRequest(acquire,
+				ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+				AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true}, dispatch))
+			want := 1
+			if typed {
+				want = 2
+			}
+			if err != nil || dispatched.Load() != 2 || ruleRuns[b1Path] != want {
+				t.Fatalf("native runs %d, want %d, plugin files %d, err %v", ruleRuns[b1Path], want, dispatched.Load(), err)
+			}
+		})
+	}
 }
 
 func TestAutofixReevaluatesUntouchedImporterInTypedProgram(t *testing.T) {
-	root := tspath.NormalizePath(t.TempDir())
+	root := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/autofix.txtar").Materialize(t, "imports"))
 	exporterPath := tspath.ResolvePath(root, "exporter.ts")
 	importerPath := tspath.ResolvePath(root, "importer.ts")
-	for rel, content := range map[string]string{
-		"tsconfig.json": `{"compilerOptions":{"strict":true},"files":["exporter.ts","importer.ts"]}`,
-		"exporter.ts":   "export let exportedValue: string | number = 'legacy';\n",
-		"importer.ts":   "import { exportedValue } from './exporter';\nexport const received: string = exportedValue;\n",
-	} {
-		if err := os.WriteFile(tspath.ResolvePath(root, rel), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	stablePath := tspath.ResolvePath(root, "stable.ts")
 
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	parseCache := utils.NewParseCache()
+	projects := autofixProjects(t, baseFS, root, "app.json", "editor.json", "stable.json")
+	var stableRuns atomic.Int32
+	var importer *ast.SourceFile
 	var opportunisticNumberSeen atomic.Int32
 	var typedNumberSeen atomic.Int32
 
@@ -686,6 +753,9 @@ func TestAutofixReevaluatesUntouchedImporterInTypedProgram(t *testing.T) {
 			Name:     "test/narrow-exporter",
 			Severity: rule.SeverityError,
 			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				if ctx.SourceFile.FileName().AsString() == stablePath {
+					stableRuns.Add(1)
+				}
 				if tspath.NormalizePath(ctx.SourceFile.FileName().AsString()) != exporterPath {
 					return nil
 				}
@@ -749,26 +819,20 @@ func TestAutofixReevaluatesUntouchedImporterInTypedProgram(t *testing.T) {
 	}
 
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
-		overrides := snapshotOverlayMap(snapshot)
-		fsys := baseFS
-		baseHost := utils.CreateCompilerHost(root, fsys)
-		host := utils.WithParseCache(baseHost, parseCache)
-		if len(overrides) > 0 {
-			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
-			fsys = ov
-			baseHost = utils.CreateCompilerHost(root, fsys)
-			host = utils.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
+		var ov *utils.OverlayVFS
+		if !snapshot.Empty() {
+			ov = utils.NewTypedOverlayVFS(baseFS, snapshotOverlayMap(snapshot))
 		}
-		cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
-		if err != nil {
-			t.Fatal(err)
+		programs := projects(ov)
+		current := programs[0].GetSourceFile(importerPath)
+		if current == nil || (importer != nil && importer != current) {
+			t.Fatal("expected the same importer AST in both rounds")
 		}
-		prog := wrapTestPrograms(cp)[0]
-		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{prog.SourceFiles()})
+		importer = current
 		return Generation{
 			Native: NativeGeneration{
-				Programs:         []*program.Program{prog},
-				TargetsByProgram: [][]string{{exporterPath, importerPath}},
+				Programs:         programs,
+				TargetsByProgram: [][]string{{importerPath}, {exporterPath}, {stablePath}},
 				SingleThreaded:   true,
 				TypeCheck:        true,
 				Cwd:              root,
@@ -785,11 +849,14 @@ func TestAutofixReevaluatesUntouchedImporterInTypedProgram(t *testing.T) {
 	result, err := RunPipeline(context.Background(), NewAutofixRequest(
 		provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if stableRuns.Load() != 1 {
+		t.Fatalf("untouched project ran %d times, want 1", stableRuns.Load())
 	}
 	if typedNumberSeen.Load() != 1 {
 		t.Fatalf("RequiresTypeInfo rule on untouched importer saw updated export %d times, want 1", typedNumberSeen.Load())
@@ -814,6 +881,15 @@ func TestAutofixReevaluatesUntouchedImporterInTypedProgram(t *testing.T) {
 }
 
 func TestAutofixReevaluatesUntouchedImporterForCrossFileASTRules(t *testing.T) {
+	for _, separate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("separate-owner=%t", separate), func(t *testing.T) {
+			testAutofixImporter(t, separate)
+		})
+	}
+}
+
+func testAutofixImporter(t *testing.T, separate bool) {
+	t.Helper()
 	root := tspath.NormalizePath(t.TempDir())
 	exporterPath := tspath.ResolvePath(root, "exporter.js")
 	importerPath := tspath.ResolvePath(root, "importer.js")
@@ -829,6 +905,7 @@ func TestAutofixReevaluatesUntouchedImporterForCrossFileASTRules(t *testing.T) {
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 	parseCache := utils.NewParseCache()
 
+	var exporter *ast.SourceFile
 	crossFileRules := []rule.ConfiguredRule{
 		{
 			Name:     "test/rename-export",
@@ -856,8 +933,9 @@ func TestAutofixReevaluatesUntouchedImporterForCrossFileASTRules(t *testing.T) {
 				if tspath.NormalizePath(ctx.SourceFile.FileName().AsString()) != importerPath {
 					return nil
 				}
-				exporterSF := ctx.Program().GetSourceFile(exporterPath)
-				if exporterSF != nil && !strings.Contains(exporterSF.Text(), "legacyName") {
+				// The provider supplies the AST directly. There is no dynamic
+				// Program query, so the rule declaration must be sufficient.
+				if !strings.Contains(exporter.Text(), "legacyName") {
 					ctx.ReportRange(core.NewTextRange(0, 6), rule.RuleMessage{
 						Id:          "missingExport",
 						Description: "legacyName is no longer exported",
@@ -888,11 +966,25 @@ func TestAutofixReevaluatesUntouchedImporterForCrossFileASTRules(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		exporter = prog.GetSourceFile(exporterPath)
+		programs := []*program.Program{prog}
+		targets := [][]string{{exporterPath, importerPath}}
+		if separate {
+			owner, err := program.NewFromRoots(program.RootOptions{
+				RootFileNames: []string{exporterPath}, Host: host,
+				CompilerOptions: &core.CompilerOptions{}, SingleThreaded: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			programs = append(programs, owner)
+			targets = [][]string{{importerPath}, {exporterPath}}
+		}
 		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{prog.SourceFiles()})
 		return Generation{
 			Native: NativeGeneration{
-				Programs:         []*program.Program{prog},
-				TargetsByProgram: [][]string{{exporterPath, importerPath}},
+				Programs:         programs,
+				TargetsByProgram: targets,
 				SingleThreaded:   true,
 				Cwd:              root,
 				RulesForFile:     func(*ast.SourceFile) []rule.ConfiguredRule { return crossFileRules },
@@ -908,7 +1000,7 @@ func TestAutofixReevaluatesUntouchedImporterForCrossFileASTRules(t *testing.T) {
 	result, err := RunPipeline(context.Background(), NewAutofixRequest(
 		provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	))
 	if err != nil {
@@ -920,8 +1012,81 @@ func TestAutofixReevaluatesUntouchedImporterForCrossFileASTRules(t *testing.T) {
 	}
 }
 
+func TestAutofixCrossFileMetadataChangesWithStableASTs(t *testing.T) {
+	const app, dep, manifest = "/proj/app.ts", "/proj/sub/types.d.ts", "/proj/sub/package.json"
+	fs := utils.NewTypedOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		app:      "export {};",
+		dep:      "export declare const a: number;",
+		manifest: `{"type":"commonjs"}`,
+	})
+	cache := utils.NewParseCache()
+	rules := []rule.ConfiguredRule{{
+		Name: "test/package-type", Severity: rule.SeverityError, RequiresCrossFileAST: true,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			switch ctx.SourceFile.FileName().AsString() {
+			case manifest:
+				if i := strings.Index(ctx.SourceFile.Text(), "commonjs"); i >= 0 {
+					r := core.NewTextRange(i, i+len("commonjs"))
+					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "change", Description: "use module"}, rule.RuleFix{Range: r, Text: "module"})
+				}
+			case app:
+				p := ctx.Program()
+				if p.SourceFileMetadata(p.GetSourceFile(dep)).PackageJsonType == "module" {
+					ctx.ReportRange(core.NewTextRange(0, 6), rule.RuleMessage{Id: "esm", Description: "ESM dependency"})
+				}
+			}
+			return nil
+		},
+	}}
+	var original *ast.SourceFile
+	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+		ov := utils.NewTypedOverlayVFS(fs, snapshotOverlayMap(snapshot))
+		host := utils.WithCompilerCaches(utils.CreateCompilerHost("/proj", ov), cache, cache.OverlaySources(ov))
+		build := func(roots ...string) *program.Program {
+			p, err := program.NewFromRoots(program.RootOptions{
+				RootFileNames: roots, Host: host, SingleThreaded: true,
+				CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindNodeNext, ModuleResolution: core.ModuleResolutionKindNodeNext},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		p := build(app, dep)
+		if original == nil {
+			original = p.GetSourceFile(dep)
+		} else if original != p.GetSourceFile(dep) {
+			t.Fatal("expected a reused declaration AST")
+		}
+		return Generation{
+			Native: NativeGeneration{
+				Programs: []*program.Program{p, build(manifest)}, TargetsByProgram: [][]string{{app}, {manifest}},
+				Cwd: "/proj", SingleThreaded: true, RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule { return rules },
+			},
+			Target: TargetProjection{ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil }},
+		}, nil, nil
+	})
+	result, err := RunPipeline(t.Context(), NewAutofixRequest(provider, ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}}, AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	diags, _ := result.Observation.CompleteDiagnostics()
+	if len(diags) != 1 || diags[0].FilePath != app {
+		t.Fatalf("expected updated module type on app.ts, got %+v", diags)
+	}
+}
+
 func TestAutofixBOMOnlyEditDoesNotReplayStaleBOMDiagnostic(t *testing.T) {
-	root := tspath.NormalizePath(t.TempDir())
+	t.Run("direct", func(t *testing.T) { testAutofixBOM(t, false) })
+	t.Run("alias", func(t *testing.T) { testAutofixBOM(t, true) })
+}
+
+func testAutofixBOM(t *testing.T, throughAlias bool) {
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := tspath.NormalizePath(realDir)
 	markedPath := tspath.ResolvePath(root, "marked.js")
 	multiPath := tspath.ResolvePath(root, "multi.js")
 	if err := os.WriteFile(markedPath, []byte(utils.BOM+"export const marked = 1;\n"), 0o644); err != nil {
@@ -931,6 +1096,16 @@ func TestAutofixBOMOnlyEditDoesNotReplayStaleBOMDiagnostic(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	paths := []string{markedPath, multiPath}
+	aliasPath := tspath.ResolvePath(root, "alias.js")
+	if throughAlias {
+		if err := os.Symlink(markedPath, aliasPath); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		paths = append(paths, aliasPath)
+	}
+	var aliasRuns int
+	var aliasAST *ast.SourceFile
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 	parseCache := utils.NewParseCache()
 	var markedASTs []*ast.SourceFile
@@ -940,6 +1115,15 @@ func TestAutofixBOMOnlyEditDoesNotReplayStaleBOMDiagnostic(t *testing.T) {
 			Name:     "unicode-bom",
 			Severity: rule.SeverityError,
 			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				// Only the physical spelling is edited. The alias keeps the
+				// same AST and never appears in the changed-path set.
+				if ctx.SourceFile.FileName().AsString() == aliasPath {
+					aliasRuns++
+					if ctx.HasBOM() {
+						ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{Id: "alias", Description: "BOM through alias"})
+					}
+					return nil
+				}
 				if ctx.HasBOM() {
 					r := core.NewTextRange(-1, 0)
 					ctx.ReportRangeWithFixes(core.NewTextRange(0, 0), rule.RuleMessage{Id: "unexpected", Description: "Unexpected Unicode BOM"}, rule.RuleFix{
@@ -982,7 +1166,7 @@ func TestAutofixBOMOnlyEditDoesNotReplayStaleBOMDiagnostic(t *testing.T) {
 			host = utils.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
 		}
 		prog, err := program.NewFromRoots(program.RootOptions{
-			RootFileNames:   []string{markedPath, multiPath},
+			RootFileNames:   paths,
 			Host:            host,
 			CompilerOptions: &core.CompilerOptions{},
 			SingleThreaded:  true,
@@ -990,12 +1174,19 @@ func TestAutofixBOMOnlyEditDoesNotReplayStaleBOMDiagnostic(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if throughAlias {
+			sf := prog.GetSourceFile(aliasPath)
+			if sf == nil || (aliasAST != nil && sf != aliasAST) {
+				t.Fatal("expected a stable alias AST")
+			}
+			aliasAST = sf
+		}
 		markedASTs = append(markedASTs, prog.GetSourceFile(markedPath))
 		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{prog.SourceFiles()})
 		return Generation{
 			Native: NativeGeneration{
 				Programs:         []*program.Program{prog},
-				TargetsByProgram: [][]string{{markedPath, multiPath}},
+				TargetsByProgram: [][]string{paths},
 				SingleThreaded:   true,
 				Cwd:              root,
 				RulesForFile:     func(*ast.SourceFile) []rule.ConfiguredRule { return bomAndStepRules },
@@ -1011,11 +1202,14 @@ func TestAutofixBOMOnlyEditDoesNotReplayStaleBOMDiagnostic(t *testing.T) {
 	result, err := RunPipeline(context.Background(), NewAutofixRequest(
 		provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if throughAlias && aliasRuns != 2 {
+		t.Fatalf("alias ran %d times, want a miss on the BOM change and a subsequent hit", aliasRuns)
 	}
 	if len(markedASTs) != 3 || markedASTs[0] != markedASTs[1] || markedASTs[1] != markedASTs[2] {
 		t.Fatalf("expected BOM-stripped ParseCache AST pointer to stay identical across 3 observations: %v", markedASTs)
@@ -1112,7 +1306,7 @@ func BenchmarkPipelineSingleTargetAutofix1000SourcesAllocations(b *testing.B) {
 	req := NewAutofixRequest(
 		pipelineTestProvider(generation, nil),
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	)
 	ctx := context.Background()
@@ -1221,7 +1415,7 @@ func TestAutofixCacheMatchesEquivalentCompilerOptionsWithDistinctEmptyPaths(t *t
 	if _, err := RunPipeline(context.Background(), NewAutofixRequest(
 		provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	)); err != nil {
 		t.Fatal(err)
@@ -1232,7 +1426,13 @@ func TestAutofixCacheMatchesEquivalentCompilerOptionsWithDistinctEmptyPaths(t *t
 }
 
 func TestAutofixTypeCheckAndTypedRulesRerunOnSubpathImportRemapBetweenExistingRoots(t *testing.T) {
-	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	t.Run("same resolution", func(t *testing.T) { testAutofixSubpath(t, false) })
+	t.Run("changed resolution", func(t *testing.T) { testAutofixSubpath(t, true) })
+}
+
+func testAutofixSubpath(t *testing.T, remap bool) {
+	t.Helper()
+	realDir, err := filepath.EvalSymlinks(txtarfs.MustParseFile(t, "testdata/autofix.txtar").Materialize(t, "remap"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1242,20 +1442,16 @@ func TestAutofixTypeCheckAndTypedRulesRerunOnSubpathImportRemapBetweenExistingRo
 	appPath := tspath.ResolvePath(root, "app.ts")
 	strPath := tspath.ResolvePath(root, "str.ts")
 	numPath := tspath.ResolvePath(root, "num.ts")
-	tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
 
-	for path, content := range map[string]string{
-		manifestPath: `{"name":"subpath-remap","imports":{"#value":"./str.ts"}}`,
-		tsconfigPath: `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true},"files":["str.ts","num.ts","app.ts"]}`,
-		appPath:      "import { v } from '#value';\nexport const s: string = v;\n",
-		strPath:      "export const v = 'ok';\n",
-		numPath:      "export const v = 42;\n",
-	} {
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if !remap {
+		content, err := os.ReadFile(manifestPath)
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := os.Symlink(manifestPath, pkgPath); err != nil {
+		if err := os.WriteFile(pkgPath, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.Symlink(manifestPath, pkgPath); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 
@@ -1264,69 +1460,72 @@ func TestAutofixTypeCheckAndTypedRulesRerunOnSubpathImportRemapBetweenExistingRo
 	var appASTs []*ast.SourceFile
 	var typedNumberObservations atomic.Int32
 
-	rulesForFile := func(sf *ast.SourceFile) []rule.ConfiguredRule {
-		filePath := tspath.NormalizePath(sf.FileName().AsString())
-		if filePath == manifestPath {
-			return []rule.ConfiguredRule{{
-				Name:     "test/remap-subpath",
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					text := ctx.SourceFile.Text()
-					if idx := strings.Index(text, "./str.ts"); idx >= 0 {
-						r := core.NewTextRange(idx, idx+len("./str.ts"))
-						ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "remap", Description: "remap to num"}, rule.RuleFix{
-							Range: r,
-							Text:  "./num.ts",
+	// Only the remap case exposes the edited file through package.json.
+	projects := autofixProjects(t, baseFS, root, "tsconfig.json")
+	var appRuns int
+	from, to := "./str.ts", "./num.ts"
+	if !remap {
+		from, to = `:"./str.ts"`, `: "./str.ts"`
+	}
+	edit := []rule.ConfiguredRule{{
+		Name:     "test/remap-subpath",
+		Severity: rule.SeverityError,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			text := ctx.SourceFile.Text()
+			if idx := strings.Index(text, from); idx >= 0 {
+				r := core.NewTextRange(idx, idx+len(from))
+				ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "remap", Description: "edit package imports"}, rule.RuleFix{
+					Range: r,
+					Text:  to,
+				})
+			}
+			return nil
+		},
+	}}
+	typed := []rule.ConfiguredRule{{
+		Name:             "test/typed-subpath-value",
+		Severity:         rule.SeverityError,
+		RequiresTypeInfo: true,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			if tspath.NormalizePath(ctx.SourceFile.FileName().AsString()) != appPath || ctx.TypeChecker == nil {
+				return nil
+			}
+			appRuns++
+			return rule.RuleListeners{
+				ast.KindIdentifier: func(node *ast.Node) {
+					if node.Text() != "v" || !ast.IsVariableDeclaration(node.Parent) {
+						return
+					}
+					typ := ctx.TypeChecker.GetTypeAtLocation(node)
+					if typ != nil && typ.Flags()&checker.TypeFlagsNumberLiteral != 0 {
+						typedNumberObservations.Add(1)
+						ctx.ReportNode(node, rule.RuleMessage{
+							Id:          "numberSubpath",
+							Description: "subpath import resolved to number",
 						})
 					}
-					return nil
 				},
-			}}
+			}
+		},
+	}}
+	rulesForFile := func(sf *ast.SourceFile) []rule.ConfiguredRule {
+		if tspath.NormalizePath(sf.FileName().AsString()) == manifestPath {
+			return edit
 		}
-		return []rule.ConfiguredRule{{
-			Name:             "test/typed-subpath-value",
-			Severity:         rule.SeverityError,
-			RequiresTypeInfo: true,
-			Run: func(ctx rule.RuleContext) rule.RuleListeners {
-				if tspath.NormalizePath(ctx.SourceFile.FileName().AsString()) != appPath || ctx.TypeChecker == nil {
-					return nil
-				}
-				return rule.RuleListeners{
-					ast.KindIdentifier: func(node *ast.Node) {
-						if node.Text() != "v" || !ast.IsVariableDeclaration(node.Parent) {
-							return
-						}
-						typ := ctx.TypeChecker.GetTypeAtLocation(node)
-						if typ != nil && typ.Flags()&checker.TypeFlagsNumberLiteral != 0 {
-							typedNumberObservations.Add(1)
-							ctx.ReportNode(node, rule.RuleMessage{
-								Id:          "numberSubpath",
-								Description: "subpath import resolved to number",
-							})
-						}
-					},
-				}
-			},
-		}}
+		return typed
 	}
 
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		tsHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		var ov *utils.OverlayVFS
 		rootHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
 		if len(overrides) > 0 {
-			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+			ov = utils.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
-			view := parseCache.OverlaySources(ov)
-			tsHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, view)
-			rootHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, view)
+			rootHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, parseCache.OverlaySources(ov))
 		}
-		cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", tsHost)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tsProg := wrapTestPrograms(cp)[0]
+		tsProg := projects(ov)[0]
 		appASTs = append(appASTs, tsProg.GetSourceFile(appPath))
 
 		manifestProg, err := program.NewFromRoots(program.RootOptions{
@@ -1338,7 +1537,7 @@ func TestAutofixTypeCheckAndTypedRulesRerunOnSubpathImportRemapBetweenExistingRo
 		if err != nil {
 			t.Fatal(err)
 		}
-		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{tsProg.SourceFiles(), manifestProg.SourceFiles()})
+		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{manifestProg.SourceFiles()})
 		return Generation{
 			Native: NativeGeneration{
 				Programs:         []*program.Program{tsProg, manifestProg},
@@ -1359,7 +1558,7 @@ func TestAutofixTypeCheckAndTypedRulesRerunOnSubpathImportRemapBetweenExistingRo
 	result, err := RunPipeline(context.Background(), NewAutofixRequest(
 		provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	))
 	if err != nil {
@@ -1367,6 +1566,13 @@ func TestAutofixTypeCheckAndTypedRulesRerunOnSubpathImportRemapBetweenExistingRo
 	}
 	if len(appASTs) != 2 || appASTs[0] != appASTs[1] {
 		t.Fatalf("expected app.ts AST pointer reuse across rounds: %v", appASTs)
+	}
+	if !remap {
+		diags, _ := result.Observation.CompleteDiagnostics()
+		if appRuns != 1 || len(diags) != 0 {
+			t.Fatalf("whitespace change: %d app runs and %d diagnostics, want 1 and 0", appRuns, len(diags))
+		}
+		return
 	}
 	if typedNumberObservations.Load() != 1 {
 		t.Fatalf("typed rule observed remapped number %d times, want 1", typedNumberObservations.Load())
@@ -1388,34 +1594,15 @@ func TestAutofixTypeCheckAndTypedRulesRerunOnSubpathImportRemapBetweenExistingRo
 }
 
 func TestAutofixSourceFilesEnumerationPreservesUntouchedProjectReuseAndRerunsTouchedTier2(t *testing.T) {
-	root := tspath.NormalizePath(t.TempDir())
+	root := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/autofix.txtar").Materialize(t, "enumeration"))
 	editA := tspath.ResolvePath(root, "proj-a/edit.ts")
-	tsconfigA := tspath.ResolvePath(root, "proj-a/tsconfig.json")
 	scriptB := tspath.ResolvePath(root, "proj-b/script.ts")
-	tsconfigB := tspath.ResolvePath(root, "proj-b/tsconfig.json")
 	cEdit := tspath.ResolvePath(root, "scripts/c_edit.js")
 	cStay := tspath.ResolvePath(root, "scripts/c_stay.js")
 
-	for _, dir := range []string{"proj-a", "proj-b", "scripts"} {
-		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for path, content := range map[string]string{
-		tsconfigA: `{"compilerOptions":{"noLib":true,"strict":true},"files":["edit.ts"]}`,
-		editA:     "let a = 1;\nexport const outA = a;\n",
-		tsconfigB: `{"compilerOptions":{"noLib":true,"strict":true},"files":["script.ts"]}`,
-		scriptB:   "const topLevelScriptVar = 1;\n",
-		cEdit:     "let c = 1;\nexport const outC = c;\n",
-		cStay:     "export const stay = 1;\n",
-	} {
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 	parseCache := utils.NewParseCache()
+	projects := autofixProjects(t, baseFS, root, "proj-a/tsconfig.json", "proj-b/tsconfig.json")
 	var untouchedScriptRuns atomic.Int32
 	var touchedSiblingRuns atomic.Int32
 
@@ -1457,40 +1644,29 @@ func TestAutofixSourceFilesEnumerationPreservesUntouchedProjectReuseAndRerunsTou
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		hostFor := func(cwd string) compiler.CompilerHost {
-			baseHost := utils.CreateCompilerHost(cwd, fsys)
-			if len(overrides) > 0 {
-				ov, _ := fsys.(*utils.OverlayVFS)
-				return utils.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
-			}
-			return utils.WithParseCache(baseHost, parseCache)
-		}
+		var ov *utils.OverlayVFS
 		if len(overrides) > 0 {
-			fsys = utils.NewTypedOverlayVFS(baseFS, overrides)
+			ov = utils.NewTypedOverlayVFS(baseFS, overrides)
+			fsys = ov
 		}
-		cpA, err := utils.CreateProgram(true, fsys, tspath.ResolvePath(root, "proj-a"), "tsconfig.json", hostFor(tspath.ResolvePath(root, "proj-a")))
-		if err != nil {
-			t.Fatal(err)
+		typed := projects(ov)
+		rootHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		if ov != nil {
+			rootHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, parseCache.OverlaySources(ov))
 		}
-		cpB, err := utils.CreateProgram(true, fsys, tspath.ResolvePath(root, "proj-b"), "tsconfig.json", hostFor(tspath.ResolvePath(root, "proj-b")))
-		if err != nil {
-			t.Fatal(err)
-		}
-		progA := wrapTestPrograms(cpA)[0]
-		progB := wrapTestPrograms(cpB)[0]
 		progC, err := program.NewFromRoots(program.RootOptions{
 			RootFileNames:   []string{cEdit, cStay},
-			Host:            hostFor(root),
+			Host:            rootHost,
 			CompilerOptions: &core.CompilerOptions{},
 			SingleThreaded:  true,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{progA.SourceFiles(), progB.SourceFiles(), progC.SourceFiles()})
+		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{progC.SourceFiles()})
 		return Generation{
 			Native: NativeGeneration{
-				Programs:         []*program.Program{progA, progB, progC},
+				Programs:         append(typed, progC),
 				TargetsByProgram: [][]string{{editA}, {scriptB}, {cEdit, cStay}},
 				SingleThreaded:   true,
 				Cwd:              root,
@@ -1507,7 +1683,7 @@ func TestAutofixSourceFilesEnumerationPreservesUntouchedProjectReuseAndRerunsTou
 	if _, err := RunPipeline(context.Background(), NewAutofixRequest(
 		provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	)); err != nil {
 		t.Fatal(err)
@@ -1521,13 +1697,24 @@ func TestAutofixSourceFilesEnumerationPreservesUntouchedProjectReuseAndRerunsTou
 }
 
 func TestAutofixDirectCompilerProgramDistinguishesRenamedUnknownConfigOption(t *testing.T) {
+	testAutofixConfigDiagnostic(t, "badOptionA", "badOptionB", "badOptionB")
+}
+
+func TestAutofixDirectCompilerProgramRefreshesConfigDiagnosticSource(t *testing.T) {
+	// The byte range and the TS5023 message are identical, but the UTF-16
+	// column changes when the comment shrinks from three characters to one.
+	testAutofixConfigDiagnostic(t, "xyz", "中", "badOptionA")
+}
+
+func testAutofixConfigDiagnostic(t *testing.T, from, to, want string) {
+	t.Helper()
 	root := tspath.NormalizePath(t.TempDir())
 	baseConfigPath := tspath.ResolvePath(root, "base.json")
 	tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
 	appPath := tspath.ResolvePath(root, "app.ts")
 
 	for path, content := range map[string]string{
-		baseConfigPath: `{"compilerOptions":{"badOptionA":true}}`,
+		baseConfigPath: `{"compilerOptions":{/*xyz*/"badOptionA":true}}`,
 		tsconfigPath:   `{"extends":"./base.json","compilerOptions":{"noLib":true,"strict":true},"files":["app.ts"]}`,
 		appPath:        "export const x: number = 1;\n",
 	} {
@@ -1539,24 +1726,29 @@ func TestAutofixDirectCompilerProgramDistinguishesRenamedUnknownConfigOption(t *
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 	parseCache := utils.NewParseCache()
 
+	// Hold provenance constant so both the native and type-check caches
+	// have to validate the compiler inputs.
+	token := new(byte)
+	var appRuns int
+	noop := []rule.ConfiguredRule{{
+		Name:     "test/noop",
+		Severity: rule.SeverityError,
+		Run:      func(rule.RuleContext) rule.RuleListeners { appRuns++; return nil },
+	}}
 	rulesForFile := func(sf *ast.SourceFile) []rule.ConfiguredRule {
 		if tspath.NormalizePath(sf.FileName().AsString()) != baseConfigPath {
-			return []rule.ConfiguredRule{{
-				Name:     "test/noop",
-				Severity: rule.SeverityError,
-				Run:      func(rule.RuleContext) rule.RuleListeners { return nil },
-			}}
+			return noop
 		}
 		return []rule.ConfiguredRule{{
 			Name:     "test/rename-bad-option",
 			Severity: rule.SeverityError,
 			Run: func(ctx rule.RuleContext) rule.RuleListeners {
 				text := ctx.SourceFile.Text()
-				if idx := strings.Index(text, "badOptionA"); idx >= 0 {
-					r := core.NewTextRange(idx, idx+len("badOptionA"))
+				if idx := strings.Index(text, from); idx >= 0 {
+					r := core.NewTextRange(idx, idx+len(from))
 					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "rename", Description: "rename option"}, rule.RuleFix{
 						Range: r,
-						Text:  "badOptionB",
+						Text:  to,
 					})
 				}
 				return nil
@@ -1580,7 +1772,7 @@ func TestAutofixDirectCompilerProgramDistinguishesRenamedUnknownConfigOption(t *
 		if err != nil {
 			t.Fatal(err)
 		}
-		tsProg := program.NewFromCompiler(cp)
+		tsProg := program.NewOwnedFromProjectPlan([]*compiler.Program{cp}, token)[0]
 		baseProg, err := program.NewFromRoots(program.RootOptions{
 			RootFileNames:   []string{baseConfigPath},
 			Host:            rootHost,
@@ -1611,25 +1803,30 @@ func TestAutofixDirectCompilerProgramDistinguishesRenamedUnknownConfigOption(t *
 	result, err := RunPipeline(context.Background(), NewAutofixRequest(
 		provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if appRuns != 2 {
+		t.Fatalf("compiler inputs changed, got %d app runs, want 2", appRuns)
+	}
 	diags, _ := result.Observation.CompleteDiagnostics()
-	foundB := false
+	applied, ok := result.AppliedFixes()
+	if !ok || !applied.Verified || len(applied.FinalChanges) != 1 {
+		t.Fatalf("unexpected edits: %+v", applied)
+	}
 	for _, d := range diags {
-		if strings.Contains(d.Message.Description, "'badOptionA'") {
-			t.Fatalf("stale diagnostic replayed old option name badOptionA: %+v", d)
+		if !strings.Contains(d.RuleName, "TS5023") {
+			continue
 		}
-		if strings.Contains(d.Message.Description, "'badOptionB'") {
-			foundB = true
+		if !strings.Contains(d.Message.Description, "'"+want+"'") || d.SourceFile.Text() != applied.FinalChanges[0].After {
+			t.Fatalf("stale config diagnostic: %s on %q, want %q on %q", d.Message.Description, d.SourceFile.Text(), want, applied.FinalChanges[0].After)
 		}
+		return
 	}
-	if !foundB {
-		t.Fatalf("expected TS5023 diagnostic naming 'badOptionB', got %+v", diags)
-	}
+	t.Fatalf("missing TS5023 for %q: %+v", want, diags)
 }
 
 func build1000Source999ImportProgram(tb testing.TB) (*compiler.Program, string, []string) {
@@ -1664,57 +1861,21 @@ func build1000Source999ImportProgram(tb testing.TB) (*compiler.Program, string, 
 	return rawProg, root, []string{rootNames[0], rootNames[1]}
 }
 
-func TestAutofixTwoCleanTargets1000Sources999ImportsSkipsWholeProjectSnapshot(t *testing.T) {
-	rawProg, root, targets := build1000Source999ImportProgram(t)
-	configured := []rule.ConfiguredRule{{
-		Name:     "bench/noop",
-		Severity: rule.SeverityError,
-		Run:      func(rule.RuleContext) rule.RuleListeners { return nil },
-	}}
-	ctx := context.Background()
-	runOnce := func() {
-		prog := program.NewFromCompiler(rawProg)
-		generation := Generation{
-			Native: NativeGeneration{
-				Programs:         []*program.Program{prog},
-				TargetsByProgram: [][]string{targets},
-				SingleThreaded:   true,
-				Cwd:              root,
-				RulesForFile:     func(*ast.SourceFile) []rule.ConfiguredRule { return configured },
-			},
-			Target: TargetProjection{
-				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
-					return source.Text(), nil
-				},
-			},
-		}
-		req := NewAutofixRequest(
-			pipelineTestProvider(generation, nil),
-			ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-			AutofixPolicy{VerifyAfterLastRound: true},
-			nil,
-		)
-		if _, err := RunPipeline(ctx, req); err != nil {
-			t.Fatal(err)
-		}
+func TestAutofixSingleTypedProjectSkipsRecording(t *testing.T) {
+	raw, root, targets := build1000Source999ImportProgram(t)
+	configured := []rule.ConfiguredRule{{Name: "test/noop", Severity: rule.SeverityError, Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         program.NewOwnedFromProjectPlan([]*compiler.Program{raw}, new(byte)),
+		TargetsByProgram: [][]string{targets},
+		GetRulesForFile:  func(*ast.SourceFile) []rule.ConfiguredRule { return configured },
+	})
+	cache := &autofixNativeCache{prev: &autofixObservationSnapshot{cwd: root, demand: rule.EditDemandAutofix}}
+	if cache.beginObservation(plan, root, false, rule.EditDemandAutofix, nil) != nil {
+		t.Fatal("a single typed project cannot reuse results after its own edit")
 	}
-
-	// Warm one-time global tables and compiler caches.
-	runOnce()
-
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	const runs = 20
-	for range runs {
-		runOnce()
-	}
-	runtime.ReadMemStats(&after)
-	bytesPerRun := (after.TotalAlloc - before.TotalAlloc) / runs
-	// Pre-fix this allocated ~392 KiB/run due to eager 1,000-file + 999-import
-	// ResolutionSnapshot construction. Consumer-gated lazy materialization must
-	// stay well under 20 KiB/run (~8-9 KiB/run).
-	if bytesPerRun > 20*1024 {
-		t.Fatalf("clean 2-target autofix in 1000-source/999-import project allocated %d B/run, want <= 20480 B/run", bytesPerRun)
+	cache.advanceRound(targets[:1])
+	if cache.prev != nil {
+		t.Fatal("a skipped observation retained an older snapshot")
 	}
 }
 
@@ -1730,10 +1891,9 @@ func BenchmarkPipelineTwoCleanTargetsAutofix1000Sources999ImportsAllocations(b *
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		prog := program.NewFromCompiler(rawProg)
 		generation := Generation{
 			Native: NativeGeneration{
-				Programs:         []*program.Program{prog},
+				Programs:         program.NewOwnedFromProjectPlan([]*compiler.Program{rawProg}, new(byte)),
 				TargetsByProgram: [][]string{targets},
 				SingleThreaded:   true,
 				Cwd:              root,
@@ -1748,7 +1908,7 @@ func BenchmarkPipelineTwoCleanTargetsAutofix1000Sources999ImportsAllocations(b *
 		req := NewAutofixRequest(
 			pipelineTestProvider(generation, nil),
 			ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-			AutofixPolicy{VerifyAfterLastRound: true},
+			AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 			nil,
 		)
 		if _, err := RunPipeline(ctx, req); err != nil {
@@ -1779,13 +1939,18 @@ func TestAutofixDirectCompilerProgramDetectsCompositeRootListChangeTS6307(t *tes
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 	parseCache := utils.NewParseCache()
 
+	// Hold provenance constant so both the native and type-check caches
+	// have to validate the compiler inputs.
+	token := new(byte)
+	var appRuns int
+	noop := []rule.ConfiguredRule{{
+		Name:     "test/noop",
+		Severity: rule.SeverityError,
+		Run:      func(rule.RuleContext) rule.RuleListeners { appRuns++; return nil },
+	}}
 	rulesForFile := func(sf *ast.SourceFile) []rule.ConfiguredRule {
 		if tspath.NormalizePath(sf.FileName().AsString()) != tsconfigPath {
-			return []rule.ConfiguredRule{{
-				Name:     "test/noop",
-				Severity: rule.SeverityError,
-				Run:      func(rule.RuleContext) rule.RuleListeners { return nil },
-			}}
+			return noop
 		}
 		return []rule.ConfiguredRule{{
 			Name:     "test/drop-composite-root",
@@ -1820,7 +1985,7 @@ func TestAutofixDirectCompilerProgramDetectsCompositeRootListChangeTS6307(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		tsProg := program.NewFromCompiler(cp)
+		tsProg := program.NewOwnedFromProjectPlan([]*compiler.Program{cp}, token)[0]
 		cfgProg, err := program.NewFromRoots(program.RootOptions{
 			RootFileNames:   []string{tsconfigPath},
 			Host:            cfgHost,
@@ -1851,7 +2016,7 @@ func TestAutofixDirectCompilerProgramDetectsCompositeRootListChangeTS6307(t *tes
 	result, err := RunPipeline(context.Background(), NewAutofixRequest(
 		provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	))
 	if err != nil {
@@ -1860,6 +2025,9 @@ func TestAutofixDirectCompilerProgramDetectsCompositeRootListChangeTS6307(t *tes
 	applied, ok := result.AppliedFixes()
 	if !ok || !applied.Verified {
 		t.Fatalf("expected verified autofix result, got ok=%v applied=%+v", ok, applied)
+	}
+	if appRuns != 2 {
+		t.Fatalf("compiler inputs changed, got %d app runs, want 2", appRuns)
 	}
 	diags, _ := result.Observation.CompleteDiagnostics()
 	foundTS6307 := false
@@ -1916,16 +2084,15 @@ func runTwoRoundExternalFSRead1000SourceScenario(
 		return fsQueryRule
 	}
 
+	generation := new(byte)
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
-		prog1 := program.NewFromCompiler(rawProg)
 		raw2 := rawFixRound0
 		if len(snapshot.Files()) > 0 {
 			raw2 = rawFixRound1
 		}
-		prog2 := program.NewFromCompiler(raw2)
 		return Generation{
 			Native: NativeGeneration{
-				Programs:         []*program.Program{prog1, prog2},
+				Programs:         program.NewOwnedFromProjectPlan([]*compiler.Program{rawProg, raw2}, generation),
 				TargetsByProgram: [][]string{targets, {fixPath}},
 				SingleThreaded:   true,
 				Cwd:              root,
@@ -1942,7 +2109,7 @@ func runTwoRoundExternalFSRead1000SourceScenario(
 	res, err := RunPipeline(context.Background(), NewAutofixRequest(
 		provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	))
 	if err != nil {
@@ -1979,29 +2146,166 @@ func buildSecondProjectFixPrograms(tb testing.TB) (*compiler.Program, *compiler.
 	return raw0, raw1, fixPath
 }
 
+func TestAutofixNativeAndTypeDiagnosticsShareCheckerOrder(t *testing.T) {
+	const dependency = "/proj/dep.ts"
+	paths := []string{"/proj/a.ts", "/proj/b.ts"}
+	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		paths[0]:   "export const a: string = 0;",
+		paths[1]:   "export const b = 1;",
+		dependency: "export {};",
+	})
+	raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{Strict: core.TSTrue}, append(paths, dependency), utils.CreateCompilerHost("/proj", fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("late reads discard only the replay copy", func(t *testing.T) {
+		prog := program.NewOwnedFromProjectPlan([]*compiler.Program{raw}, new(byte))[0]
+		for _, localOnly := range []bool{false, true} {
+			var reports int
+			record := autofixFileRecord{pureCandidate: localOnly}
+			consumer, tracked, tracker := record.begin(rule.DiagnosticConsumer{
+				Report: func(rule.RuleDiagnostic) { reports++ },
+			}, prog, nil)
+			consumer.Report(rule.RuleDiagnostic{})
+			tracked.ObserveRuleAccess()
+			if !localOnly {
+				_ = tracked.FileExists(dependency)
+			}
+			consumer.Report(rule.RuleDiagnostic{})
+			if reports != 2 || len(record.diagnostics) != 1 {
+				t.Fatalf("forwarded %d diagnostics, copied %d", reports, len(record.diagnostics))
+			}
+			if record.finish(nil, tracker) || record.diagnostics != nil || record.pureCandidate {
+				t.Fatal("invalidated diagnostics remained eligible for replay")
+			}
+		}
+	})
+	t.Run("record only replayable native inputs", func(t *testing.T) {
+		source, err := program.NewFromRoots(program.RootOptions{
+			RootFileNames: paths, Host: utils.CreateCompilerHost("/proj", fs),
+			CompilerOptions: &core.CompilerOptions{}, SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		typed := program.NewOwnedFromProjectPlan([]*compiler.Program{raw}, new(byte))[0]
+		local := rule.ConfiguredRule{Name: "test/local", Severity: rule.SeverityError, Run: func(rule.RuleContext) rule.RuleListeners { return nil }}
+		cross := local
+		cross.Name, cross.RequiresCrossFileAST = "test/cross", true
+		plugin := rule.ConfiguredRule{Name: "plugin/external", Severity: rule.SeverityError, IsEslintPluginRule: true}
+		selections := map[string][]rule.ConfiguredRule{paths[0]: {local}, paths[1]: {cross}, dependency: {plugin}}
+		plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+			Programs: []*program.Program{source, typed}, TargetsByProgram: [][]string{paths, {dependency}},
+			GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule { return selections[sf.FileName().AsString()] },
+		})
+		var projected []string
+		cache := &autofixNativeCache{}
+		recorder := cache.beginObservation(plan, "/proj", false, rule.EditDemandAutofix, func(path string) string {
+			projected = append(projected, path)
+			return path
+		})
+		if !reflect.DeepEqual(projected, paths[:1]) || recorder.programs[1].record != nil {
+			t.Fatalf("unexpected recording of cross-file or plugin-only inputs: %v", projected)
+		}
+	})
+	for _, tc := range []struct {
+		name                     string
+		stableBase, externalRead bool
+	}{
+		{"stable filesystem with external rule input", true, true},
+		{"stable filesystem with local rule", true, false},
+		{"unversioned filesystem with local rule", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var generation *byte
+			if tc.stableBase {
+				generation = new(byte)
+			}
+			programs := program.NewOwnedFromProjectPlan([]*compiler.Program{raw}, generation)
+			// A second project owns the edit that advances the observation.
+			other := pipelineTestProgram(t, "/other", "/other/input.ts", "let marker = 1;")
+			programs = append(programs, other)
+			var calls int
+			rules := []rule.ConfiguredRule{{
+				Name: "test/read", Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					if tc.externalRead {
+						_ = ctx.Program().FileExists("/other/input.ts")
+					}
+					calls++
+					return nil
+				},
+			}}
+			plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+				Programs: programs, TargetsByProgram: [][]string{paths, {"/other/input.ts"}},
+				GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+					if sf.FileName().AsString() == "/other/input.ts" {
+						return nil
+					}
+					return rules
+				},
+			})
+			options := RunLinterOptions{SingleThreaded: true, TypeCheck: true, LintPlan: plan, Consumer: rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}}}
+			cache := &autofixNativeCache{}
+			var want int
+			for round := range 3 {
+				execution, err := prepareLintExecutionWithAutofix(options, ProgramPhases, false, cache, func(path string) string {
+					if path == dependency {
+						t.Fatal("non-target dependency reached target path projection")
+					}
+					return path
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (execution.typeCheckPrograms[0] != nil) != (round == 0 || tc.externalRead || !tc.stableBase) {
+					t.Fatalf("unexpected type-check scheduling in round %d", round)
+				}
+				_, diags := execution.run(options.Consumer)
+				if round == 0 {
+					want = len(diags[0])
+				}
+				expectedCalls := len(paths)
+				if tc.externalRead || !tc.stableBase {
+					expectedCalls *= round + 1
+				}
+				if want == 0 || len(diags[0]) != want || calls != expectedCalls {
+					t.Fatalf("round %d: %d type diagnostics, %d rule executions", round, len(diags[0]), calls)
+				}
+				cache.advanceRound([]string{"/other/input.ts"})
+			}
+		})
+	}
+}
+
 func TestAutofixTwoRoundExternalFSReadSkipsWholeProjectSnapshot(t *testing.T) {
 	rawProg, root, targets := build1000Source999ImportProgram(t)
 	rawFix0, rawFix1, fixPath := buildSecondProjectFixPrograms(t)
 
+	// Keep the compiler fixture stable and the derived cache cold.
 	if runs := runTwoRoundExternalFSRead1000SourceScenario(t, rawProg, root, targets, rawFix0, rawFix1, fixPath); runs != 4 {
 		t.Fatalf("external-FS rule runs across 2 observations = %d, want 4", runs)
 	}
 
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	const iterations = 20
-	for range iterations {
-		if runs := runTwoRoundExternalFSRead1000SourceScenario(t, rawProg, root, targets, rawFix0, rawFix1, fixPath); runs != 4 {
-			t.Fatalf("external-FS rule runs = %d, want 4", runs)
-		}
+	prog := program.NewOwnedFromProjectPlan([]*compiler.Program{rawProg}, new(byte))[0]
+	record := &autofixProgramRecord{project: prog.ProjectKey(), files: make([]autofixFileRecord, 2)}
+	slot := &autofixProgramSlot{record: record}
+	if !slot.shouldRecord(0) {
+		t.Fatal("expected a recordable project")
 	}
-	runtime.ReadMemStats(&after)
-	bytesPerRun := (after.TotalAlloc - before.TotalAlloc) / iterations
-	// Pre-fix this allocated ~345 KiB/run building a discarded 1,000-file
-	// ResolutionSnapshot. Skipping whole-Program snapshot capture when
-	// anyExternalFS is observed keeps allocations around ~31 KiB/run.
-	if bytesPerRun > 50*1024 {
-		t.Fatalf("two-round autofix with external-FS rule allocated %d B/run, want <= 51200 B/run", bytesPerRun)
+	tracker := &program.ExternalReadTracker{}
+	_ = prog.WithExternalReadTracker(tracker).FS()
+	slot.finishFile(0, nil, tracker)
+	if slot.shouldRecord(1) {
+		t.Fatal("still tracking a sibling after an external read")
+	}
+	slot.finishProgram(prog, nil)
+	if slot.record != nil || record.sourceFiles != nil {
+		t.Fatal("an external read must discard the project before source capture")
+	}
+	record.captureSources(prog)
+	if len(record.sourceFiles) != len(prog.SourceFiles()) {
+		t.Fatal("missing source identities without an external read")
 	}
 
 	// Verify eligible pure-syntax per-file records inside a checker-free Program
@@ -2088,7 +2392,7 @@ func TestAutofixTwoRoundExternalFSReadSkipsWholeProjectSnapshot(t *testing.T) {
 	if _, err := RunPipeline(context.Background(), NewAutofixRequest(
 		tier2Provider,
 		ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
-		AutofixPolicy{VerifyAfterLastRound: true},
+		AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
 		nil,
 	)); err != nil {
 		t.Fatal(err)

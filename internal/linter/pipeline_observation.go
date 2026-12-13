@@ -125,6 +125,11 @@ func prepareObservation(
 	if len(pluginWork.inputs) > 0 && policy.Plugin != pluginProgressiveAfterNative && dispatcher == nil {
 		return preparedObservation{}, errors.New("linter pipeline: joined plugin work requires a dispatcher")
 	}
+	// Typed plugins query the checker after the native pass. Replaying
+	// diagnostics would leave the new checker in a different state for them.
+	if autofixCache != nil && pluginWork.usesTypeCheckers() {
+		autofixCache = nil
+	}
 	nativeWork, err := prepareNativeObservation(
 		generation,
 		plan,
@@ -218,12 +223,10 @@ func executePreparedObservation(
 	dispatcher EslintPluginDispatcher,
 	planChanges bool,
 	stopOnTargetSyntaxErrors bool,
-	autofixCache *autofixNativeCache,
 ) (observationUnitExecution, error) {
 	var err error
 	lease := prepared.lease
 	defer lease.close()
-	defer autofixCache.releasePendingProgramRefs()
 	nativeWork := prepared.native
 	defer nativeWork.close()
 	pluginWork := prepared.plugin
@@ -260,11 +263,7 @@ func executePreparedObservation(
 				snapshot,
 				diagnostics,
 			)
-			if runErr == nil && len(execution.fixTexts) > 0 {
-				autofixCache.materializePendingPrograms()
-			}
 		}
-		autofixCache.releasePendingProgramRefs()
 		execution.detachDiagnosticSources()
 		pluginWork.closeTypes()
 		lease.close()
@@ -306,11 +305,7 @@ func executePreparedObservation(
 			if err != nil {
 				return execution, err
 			}
-			if len(execution.fixTexts) > 0 {
-				autofixCache.materializePendingPrograms()
-			}
 		}
-		autofixCache.releasePendingProgramRefs()
 		pluginWork.fixCandidates = nil
 		prepared.readFixText = nil
 		execution.detachDiagnosticSources()
@@ -400,13 +395,7 @@ func executeConcurrentObservation(
 	// Keep typed plugin dispatch ordered after native lint on this binding
 	// so it never contends with native checker shards or non-exclusive emit
 	// resolvers; source-only plugins still overlap native work.
-	pluginAfterNative := false
-	for _, types := range pluginTask.types {
-		if len(types.ids) != 0 {
-			pluginAfterNative = true
-			break
-		}
-	}
+	pluginAfterNative := pluginTask.usesTypeCheckers()
 	if len(pluginTask.inputs) > 0 && reservation != nil {
 		for _, lease := range pluginTask.types {
 			lease.setSyntaxSessionHooks(

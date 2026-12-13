@@ -77,13 +77,16 @@ func runAutofixPipeline(
 		if lastAllowedRound && !request.autofix.VerifyAfterLastRound {
 			return commitFinalChanges(ctx, request, result, state)
 		}
-		autofixCache.advanceRound(round.ChangedPaths)
 		policy := request.policy
 		planNextChanges := true
 		if lastAllowedRound {
 			policy.Demand = request.autofix.VerificationDemand
 			planNextChanges = false
+			if policy.Demand.Native != request.policy.Demand.Native {
+				autofixCache = nil
+			}
 		}
+		autofixCache.advanceRound(round.ChangedPaths)
 		next, observeErr := executeObservation(
 			ctx,
 			request.provider,

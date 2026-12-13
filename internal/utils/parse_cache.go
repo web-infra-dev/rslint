@@ -455,9 +455,8 @@ func (c *ParseCache) SnapshotReader(fsys vfs.FS) func(string) (string, bool) {
 	}
 }
 
-// OverlaySources binds a private snapshot generation to an overlay. Only
-// unchanged files share the base generation captured at construction. The
-// compiler and preflight use the same reader, even after the Session advances.
+// OverlaySources binds to the same immutable overlay as the reader and
+// compiler host. Only unchanged files share the captured base generation.
 func (c *ParseCache) OverlaySources(overlay *OverlayVFS) *ParseCache {
 	if c == nil || overlay == nil {
 		return c

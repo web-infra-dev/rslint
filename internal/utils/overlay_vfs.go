@@ -2,11 +2,13 @@ package utils
 
 import (
 	"io/fs"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
@@ -18,6 +20,12 @@ type OverlayVFS struct {
 }
 
 var _ vfs.FS = (*OverlayVFS)(nil)
+
+// Snapshot pins the virtual entries for a reader's lifetime. The base owns
+// its own generation. Cloning the map shares the immutable strings.
+func (f *OverlayVFS) Snapshot() *OverlayVFS {
+	return NewTypedOverlayVFS(f.fs, maps.Clone(f.VirtualFiles))
+}
 
 func (f *OverlayVFS) NextSourceFS() vfs.FS {
 	return NewOverlayVFS(NextSourceFS(f.fs), f.VirtualFiles)
@@ -90,10 +98,7 @@ func (vfs *OverlayVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 
 func (vfs *OverlayVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) (result vfs.Entries) {
 	result = vfs.fs.GetAccessibleEntries(path)
-	// Cached filesystems can return shared slices. Append must allocate before
-	// adding overlay entries to either backing array.
-	result.Files = slices.Clip(result.Files)
-	result.Directories = slices.Clip(result.Directories)
+	var files, directories collections.Set[string]
 
 	normalizedPath := tspath.NormalizePath(path.AsString())
 	if !strings.HasSuffix(normalizedPath, "/") {
@@ -111,13 +116,55 @@ func (vfs *OverlayVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) (re
 		}
 
 		if slashIndex := strings.IndexByte(withoutPrefix, '/'); slashIndex >= 0 {
-			result.Directories = append(result.Directories, withoutPrefix[:slashIndex])
+			directories.Add(withoutPrefix[:slashIndex])
 		} else {
-			result.Files = append(result.Files, withoutPrefix)
+			files.Add(withoutPrefix)
 		}
 	}
 
+	result.Files = mergeOverlayEntries(result.Files, files, vfs.CaseSensitivity())
+	result.Directories = mergeOverlayEntries(result.Directories, directories, vfs.CaseSensitivity())
 	return result
+}
+
+// Overwriting a file must not add a second glob match. TypeScript uses
+// directory order to resolve extension siblings such as foo.d.ts and foo.js.
+func mergeOverlayEntries(base []string, added collections.Set[string], cs tspath.CaseSensitivity) []string {
+	if added.Len() == 0 {
+		return base
+	}
+	for _, name := range base {
+		added.Delete(name)
+		if added.Len() == 0 {
+			return base
+		}
+	}
+	// Keep the cached filesystem's shared backing array intact.
+	entries := slices.AppendSeq(slices.Clip(base), maps.Keys(added.Keys()))
+	if cs.IsCaseSensitive() {
+		slices.Sort(entries)
+		return entries
+	}
+	// Wildcard roots keep the first spelling of a path. Sort virtual aliases
+	// beside the disk spelling, after it, without folding the sort order of
+	// unrelated names (notably A.js and a.d.ts).
+	disk := make(map[string]string, len(base))
+	for _, name := range base {
+		disk[cs.Canonicalize(name)] = name
+	}
+	sortName := func(name string) string {
+		if added.Has(name) {
+			if spelling, ok := disk[cs.Canonicalize(name)]; ok {
+				return spelling
+			}
+		}
+		return name
+	}
+	slices.Sort(entries[len(base):])
+	slices.SortStableFunc(entries, func(a, b string) int {
+		return strings.Compare(sortName(a), sortName(b))
+	})
+	return entries
 }
 
 type overlayVFSFileInfo struct {

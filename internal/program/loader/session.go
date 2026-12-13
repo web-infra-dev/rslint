@@ -7,7 +7,6 @@ package loader
 import (
 	"errors"
 	"reflect"
-	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -19,12 +18,15 @@ import (
 type sessionReuseState struct {
 	projectPlan   *plannedProjectFallback
 	metadataToken *byte
+	inputs        *compilerInputs
 }
 
-func newSessionReuseState(ctx *buildContext) *sessionReuseState {
+func newSessionReuseState(view *programMetadataFS) *sessionReuseState {
 	state := &sessionReuseState{}
-	if ctx != nil && ctx.current.Load().metadata != nil {
+	if view != nil {
 		state.metadataToken = new(byte)
+		state.inputs = new(compilerInputs)
+		view.inputs = state.inputs
 	}
 	return state
 }
@@ -34,11 +36,10 @@ func newSessionReuseState(ctx *buildContext) *sessionReuseState {
 // reuse across in-memory autofix overlay generations within a single request.
 // Sessions are never shared between requests or with the LSP lifecycle.
 type Session struct {
-	context                *buildContext
-	plannedFallback        *plannedProjectFallback
-	reuseState             *sessionReuseState
-	validatedPlan          *plannedProjectFallback
-	untrackedMetadataToken atomic.Pointer[byte]
+	context         *buildContext
+	plannedFallback *plannedProjectFallback
+	reuseState      *sessionReuseState
+	validatedPlan   *plannedProjectFallback
 }
 
 func NewSession(fsys vfs.FS) *Session {
@@ -48,18 +49,15 @@ func NewSession(fsys vfs.FS) *Session {
 	return &Session{context: newBuildContext(fsys)}
 }
 
-// NewOverlaySession creates a request-root Session whose initial source view is
-// already backed by an OverlayVFS (for example API requests with fileContents),
-// keeping overlay reads isolated from the underlying immutable disk snapshot
-// generation so subsequent autofix rounds can share disk snapshots safely.
-func NewOverlaySession(fsys vfs.FS, overlay *utils.OverlayVFS) *Session {
-	if isNilFS(fsys) {
+// NewOverlaySession separates the initial overlay from its underlying base
+// for later edits. NewSession treats the entire supplied view as immutable.
+// Only transparent wrappers can identify an overlay on behalf of the reader.
+func NewOverlaySession(fs vfs.FS) *Session {
+	if isNilFS(fs) {
 		return &Session{}
 	}
-	if overlay == nil {
-		return NewSession(fsys)
-	}
-	return &Session{context: newOverlayBuildContext(fsys, overlay, nil)}
+	overlay, _ := utils.SourceSnapshotIdentity(fs).(*utils.OverlayVFS)
+	return &Session{context: newOverlayBuildContext(fs, overlay, nil)}
 }
 
 // EnableASTReuse opts a request-scoped Session into cross-round AST and
@@ -67,90 +65,68 @@ func NewOverlaySession(fsys vfs.FS, overlay *utils.OverlayVFS) *Session {
 // ReleaseBuildCache and InvalidateSourceSnapshots when the request finishes.
 func (s *Session) EnableASTReuse() {
 	if s != nil && s.context != nil && s.reuseState == nil {
-		s.reuseState = newSessionReuseState(s.context)
+		s.reuseState = newSessionReuseState(s.context.current.Load().metadata)
 	}
 }
 
-// WithOverlay creates a generation-local Session for fsys/overlay that shares
-// s's content-addressed ParseCache, immutable base disk source snapshots,
-// common base-FS metadata snapshots, and (when overlay does not touch any
-// watched config or add new files) reusable project plans.
-func (s *Session) WithOverlay(fsys vfs.FS, overlay *utils.OverlayVFS) *Session {
-	if isNilFS(fsys) {
-		return &Session{}
+// WithOverlay derives the base and the source reader from the same overlay.
+// A nested overlay is itself a new base. Only explicitly transparent wrappers
+// can share snapshots across views.
+func (s *Session) WithOverlay(overlay *utils.OverlayVFS) *Session {
+	if overlay == nil || s == nil || s.context == nil {
+		return NewOverlaySession(overlay)
 	}
-	if s == nil || s.context == nil {
-		return NewOverlaySession(fsys, overlay)
-	}
-	if s.reuseState == nil {
-		return &Session{
-			context: newOverlayBuildContext(fsys, overlay, s.context),
+	c := s.context
+	c.request.mu.Lock()
+	current := s.refreshSnapshotsLocked()
+	base := utils.SourceSnapshotIdentity(overlay.BaseFS())
+	state := s.reuseState
+	if base == nil || base != utils.SourceSnapshotIdentity(current.baseFS()) {
+		c.request.mu.Unlock()
+		child := NewOverlaySession(overlay)
+		if state != nil {
+			child.EnableASTReuse()
 		}
+		return child
 	}
+	next := newOverlayBuildContext(overlay, overlay, c)
+	parentProbe := current.probe
+	view := next.current.Load()
+	c.request.mu.Unlock()
 
-	nextContext := newOverlayBuildContext(fsys, overlay, s.context)
-	childProbe := nextContext.current.Load().probe
-	parentProbe := s.context.current.Load().probe
-	candidatePlan := s.reuseState.projectPlan
-	planValid := candidatePlan == nil ||
-		(!candidatePlan.invalidatedByProbe(childProbe) &&
-			!candidatePlan.invalidatedByProbe(parentProbe) &&
-			!candidatePlan.invalidatedBySourceOverlay())
-	var reuseState *sessionReuseState
-	var validatedPlan *plannedProjectFallback
-	if planValid && !childProbe.addsNewFileOrPackageJSON() && !parentProbe.addsNewFileOrPackageJSON() {
-		reuseState = s.reuseState
-		validatedPlan = candidatePlan
-	} else {
-		reuseState = newSessionReuseState(nextContext)
+	child := &Session{context: next}
+	if state == nil {
+		return child
 	}
-	return &Session{
-		context:       nextContext,
-		reuseState:    reuseState,
-		validatedPlan: validatedPlan,
+	plan := state.projectPlan
+	planValid := plan == nil || (!plan.invalidatedByProbe(view.probe) && plan.validFor(parentProbe))
+	if !planValid || view.probe.addsNewFileOrPackageJSON() || parentProbe.addsNewFileOrPackageJSON() {
+		child.EnableASTReuse()
+		return child
 	}
+	child.reuseState = state
+	child.validatedPlan = plan
+	if view.metadata != nil {
+		view.metadata.inputs = state.inputs
+		view.metadata.viewID = new(byte)
+	}
+	return child
 }
 
 func (s *Session) reuseASTsEnabled() bool {
 	return s != nil && s.reuseState != nil
 }
 
-func (s *Session) uniqueMetadataToken() *byte {
-	if tok := s.untrackedMetadataToken.Load(); tok != nil {
-		return tok
+func (s *Session) wrapCompilerPrograms(programs []*compiler.Program) []*lintprogram.Program {
+	// A plan reuses its parsed command lines only across overlay generations
+	// of the same immutable base. Package changes can affect resolution even
+	// with identical syntax trees and an unchanged project plan.
+	view := s.context.current.Load()
+	if s.reuseASTsEnabled() && view.metadata != nil &&
+		!view.probe.addsNewFileOrPackageJSON() && view.metadata.validateProjectInputs() {
+		return lintprogram.NewOwnedFromProjectPlan(programs, s.reuseState.metadataToken)
 	}
-	fresh := new(byte)
-	if s.untrackedMetadataToken.CompareAndSwap(nil, fresh) {
-		return fresh
-	}
-	return s.untrackedMetadataToken.Load()
-}
-
-func (s *Session) metadataGenerationToken() *byte {
-	if !s.reuseASTsEnabled() {
-		return nil
-	}
-	if s.context != nil &&
-		s.context.current.Load().metadata != nil &&
-		s.reuseState.metadataToken != nil &&
-		!s.context.current.Load().metadata.usedLocalOverlayMetadata.Load() &&
-		!s.context.current.Load().probe.addsNewFileOrPackageJSON() {
-		return s.reuseState.metadataToken
-	}
-	return s.uniqueMetadataToken()
-}
-
-func (s *Session) wrapCompilerPrograms(compilerPrograms []*compiler.Program) []*lintprogram.Program {
-	programs := lintprogram.NewOwnedFromCompilers(compilerPrograms)
-	if s.reuseASTsEnabled() {
-		token := s.metadataGenerationToken()
-		for _, prog := range programs {
-			if prog != nil {
-				prog.SetMetadataGeneration(token)
-			}
-		}
-	}
-	return programs
+	return lintprogram.NewOwnedFromCompilers(programs)
 }
 
 func isNilFS(fsys vfs.FS) bool {
@@ -201,7 +177,7 @@ func (s *Session) InvalidateSourceSnapshots() {
 	c := s.context
 	c.request.mu.Lock()
 	defer c.request.mu.Unlock()
-	c.request.epoch++
+	c.request.epoch.Add(1)
 	s.refreshSnapshotsLocked()
 }
 
@@ -210,6 +186,9 @@ func (s *Session) refreshSnapshots() *sourceGeneration {
 		return nil
 	}
 	c := s.context
+	if view := c.current.Load(); view.epoch == c.request.epoch.Load() {
+		return view
+	}
 	c.request.mu.Lock()
 	defer c.request.mu.Unlock()
 	return s.refreshSnapshotsLocked()
@@ -218,17 +197,19 @@ func (s *Session) refreshSnapshots() *sourceGeneration {
 func (s *Session) refreshSnapshotsLocked() *sourceGeneration {
 	c := s.context
 	previous := c.current.Load()
-	if previous.epoch == c.request.epoch {
+	if previous.epoch == c.request.epoch.Load() {
 		return previous
 	}
-	c.rotateSources()
-	s.untrackedMetadataToken.Store(nil)
+	next := c.nextGeneration(previous)
 	s.plannedFallback = nil
 	s.validatedPlan = nil
 	if s.reuseState != nil {
-		s.reuseState = newSessionReuseState(c)
+		s.reuseState = newSessionReuseState(next.metadata)
 	}
-	return c.current.Load()
+	// A retained Program may observe the new view as soon as it is published.
+	c.current.Store(next)
+	previous.sources.InvalidateSourceSnapshots()
+	return next
 }
 
 // ReleaseBuildCache ends an AST reuse window after all construction and target

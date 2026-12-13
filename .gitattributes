@@ -3,3 +3,6 @@ packages/rslint/bin/rslint.js text eol=lf
 packages/tsgo/bin/tsgo.cjs text eol=lf
 # Shell scripts also run under Git Bash on Windows, where CRLF breaks bash.
 *.sh text eol=lf
+
+# Autofix tests assert exact edit ranges and final bytes.
+**/testdata/autofix.txtar text eol=lf
