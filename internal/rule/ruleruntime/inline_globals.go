@@ -34,7 +34,7 @@ type inlineGlobalName struct {
 // spells none of ESLint's three levels is ignored along with its name range,
 // leaving the name's earlier inline setting — or the config or built-in
 // setting — in place.
-func ParseInlineGlobals(sourceFile *ast.SourceFile, comments *CommentStore) (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+func ParseInlineGlobals(sourceFile *ast.SourceFile, comments *rule.CommentStore) (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
 	if sourceFile == nil || sourceFile.Text() == "" || !mayContainDirective(sourceFile.Text(), inlineGlobalsKeywords) {
 		return nil, nil
 	}

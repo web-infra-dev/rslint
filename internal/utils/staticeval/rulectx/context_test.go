@@ -12,7 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
-func newBoundRefStore(t *testing.T, fileName string, scriptKind core.ScriptKind, code string) (*ast.SourceFile, *ruleruntime.RefStore) {
+func newBoundRefStore(t *testing.T, fileName string, scriptKind core.ScriptKind, code string) (*ast.SourceFile, *rule.RefStore) {
 	t.Helper()
 	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: tspath.RootedFilePathFromAbsolute(fileName),

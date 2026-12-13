@@ -11,7 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
-var _ rule.DisableManager = (*DisableManager)(nil)
+var _ rule.DisableManagerBackend = (*DisableManager)(nil)
 
 // blockDirective represents a block-level disable or enable event at a source location
 type blockDirective struct {
@@ -48,7 +48,7 @@ const allLineRules = ""
 // DisableManager tracks which rules are disabled at different locations in a file
 type DisableManager struct {
 	sourceFile            *ast.SourceFile
-	comments              *CommentStore
+	comments              *rule.CommentStore
 	parsed                bool
 	blockDirectives       []blockDirective // block disable/enable events in source order
 	lineDisabledRules     map[int][]string // Rules disabled for specific lines
@@ -57,11 +57,11 @@ type DisableManager struct {
 
 // NewDisableManager creates a manager whose directives are parsed on the first
 // disable check. The manager does not materialize comments without a directive.
-func NewDisableManager(sourceFile *ast.SourceFile, comments *CommentStore) *DisableManager {
-	return &DisableManager{
+func NewDisableManager(sourceFile *ast.SourceFile, comments *rule.CommentStore) *rule.DisableManager {
+	return rule.WrapDisableManager(&DisableManager{
 		sourceFile: sourceFile,
 		comments:   comments,
-	}
+	})
 }
 
 func (dm *DisableManager) ensureParsed() {

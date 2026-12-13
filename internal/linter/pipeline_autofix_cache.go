@@ -97,7 +97,7 @@ func (rec *autofixFileRecord) begin(
 	return consumer, prog.WithExternalReadTracker(tracker), tracker
 }
 
-func (rec *autofixFileRecord) finish(sourceBOM *ruleruntime.SourceBOM, tracker *program.ExternalReadTracker) bool {
+func (rec *autofixFileRecord) finish(sourceBOM *rule.SourceBOM, tracker *program.ExternalReadTracker) bool {
 	if !rec.canReplay(tracker) {
 		rec.diagnostics = nil
 		rec.pureCandidate = false
@@ -294,7 +294,7 @@ func (slot *autofixProgramSlot) shouldRecord(index int) bool {
 	return slot != nil && !slot.discard.Load() && (slot.record.project != (program.ProjectKey{}) || slot.record.files[index].pureCandidate)
 }
 
-func (slot *autofixProgramSlot) finishFile(index int, bom *ruleruntime.SourceBOM, tracker *program.ExternalReadTracker) {
+func (slot *autofixProgramSlot) finishFile(index int, bom *rule.SourceBOM, tracker *program.ExternalReadTracker) {
 	if !slot.record.files[index].finish(bom, tracker) && slot.record.project != (program.ProjectKey{}) {
 		slot.discard.Store(true)
 	}

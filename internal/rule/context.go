@@ -67,7 +67,7 @@ type RuleContext struct {
 	// Rules should call Comments.All instead of walking the token tree with
 	// utils.ForEachComment. The first consumer computes the list and every
 	// later consumer for this file reuses it.
-	Comments CommentStore
+	Comments *CommentStore
 	// Refs lazily provides the per-file identifier-reference index. Rules
 	// should query Refs.Resolve (paired with utils.IsValueSymbolDeclaredInFile
 	// for local value-shadowing checks, or Refs.ResolveInFile when excluding
@@ -75,17 +75,17 @@ type RuleContext struct {
 	// calling TypeChecker.GetSymbolAtLocation per identifier. Keys are binder
 	// symbols (node.Symbol()); see RefStore. Manually assembled contexts may
 	// leave it nil.
-	Refs RefStore
+	Refs *RefStore
 	// BOM lazily answers whether this file's source text began with a byte
 	// order mark. Rules read it through [RuleContext.HasBOM]; nil answers
 	// false, which is what a context with no Program can say.
-	BOM SourceBOM
+	BOM *SourceBOM
 	// program is the sole source authority for this context. Parser, filesystem,
 	// package, module-resolution, syntax, and optional type services all derive
 	// from this one immutable generation.
 	program        ProgramBinding
 	TypeChecker    *checker.Checker
-	DisableManager DisableManager
+	DisableManager *DisableManager
 	// TypeServicesEnabled reports whether this file is bound to an enabled
 	// TypeScript project (both config-level project admission and a checker-
 	// capable Program). Native ESTree consumers use it to project typed JS/JSX

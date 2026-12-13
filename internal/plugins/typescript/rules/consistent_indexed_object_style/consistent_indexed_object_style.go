@@ -457,7 +457,7 @@ func isIdentifierFreeType(kind ast.Kind) bool {
 	}
 }
 
-func subtreeReferencesSymbolWorker(refs rule.RefStore, node *ast.Node, target *ast.Symbol, fallbackName string) bool {
+func subtreeReferencesSymbolWorker(refs *rule.RefStore, node *ast.Node, target *ast.Symbol, fallbackName string) bool {
 	if node == nil {
 		return false
 	}
@@ -601,7 +601,7 @@ func isTypeAnnotationBoundary(node *ast.Node) bool {
 }
 
 type circularReferenceAnalyzer struct {
-	refs rule.RefStore
+	refs *rule.RefStore
 }
 
 func (a *circularReferenceAnalyzer) referencesDeclaration(targetDeclaration *ast.Node, start *ast.Node) bool {
@@ -662,7 +662,7 @@ func canDeeplyReferenceType(kind ast.Kind) bool {
 }
 
 type circularReferenceChecker struct {
-	refs              rule.RefStore
+	refs              *rule.RefStore
 	targetDeclaration *ast.Node
 	targetSymbol      *ast.Symbol
 	targetName        string

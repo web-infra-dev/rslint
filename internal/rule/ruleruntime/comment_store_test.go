@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 func parseCommentStoreSource(t *testing.T, source string) *ast.SourceFile {
@@ -22,13 +23,14 @@ func TestCommentStoreCollectsOnceInSourceOrder(t *testing.T) {
 	source := "const fake = '/* not a comment */';\n" +
 		"const other = '// still not a comment'; // first\n" +
 		"/* second */ const value = 1;\n"
-	store := NewCommentStore(parseCommentStoreSource(t, source))
-	if store.scanned {
+	raw := newCommentStore(parseCommentStoreSource(t, source))
+	store := rule.WrapCommentStore(raw)
+	if raw.scanned {
 		t.Fatal("new comment store was already scanned")
 	}
 
 	comments := store.All()
-	if !store.scanned {
+	if !raw.scanned {
 		t.Fatal("comment store did not record its scan")
 	}
 	var texts []string
@@ -46,11 +48,12 @@ func TestCommentStoreCollectsOnceInSourceOrder(t *testing.T) {
 }
 
 func TestCommentStoreWithoutCommentsFastPath(t *testing.T) {
-	store := NewCommentStore(parseCommentStoreSource(t, "const quotient = 8 / 2;\nconst value = 'plain';\n"))
+	raw := newCommentStore(parseCommentStoreSource(t, "const quotient = 8 / 2;\nconst value = 'plain';\n"))
+	store := rule.WrapCommentStore(raw)
 	if comments := store.All(); len(comments) != 0 {
 		t.Fatalf("comments = %#v, want none", comments)
 	}
-	if !store.scanned {
+	if !raw.scanned {
 		t.Fatal("fast path for a file without comments did not cache its result")
 	}
 }
@@ -58,16 +61,17 @@ func TestCommentStoreWithoutCommentsFastPath(t *testing.T) {
 func TestDisableManagerDefersOrdinaryComments(t *testing.T) {
 	source := "// an ordinary comment\nalert('hello')\n"
 	sourceFile := parseCommentStoreSource(t, source)
-	store := NewCommentStore(sourceFile)
+	raw := newCommentStore(sourceFile)
+	store := rule.WrapCommentStore(raw)
 	manager := NewDisableManager(sourceFile, store)
-	if store.scanned {
+	if raw.scanned {
 		t.Fatal("constructing DisableManager scanned comments")
 	}
 
 	if manager.IsRuleDisabled("no-alert", strings.Index(source, "alert")) {
 		t.Fatal("ordinary comment disabled a rule")
 	}
-	if store.scanned {
+	if raw.scanned {
 		t.Fatal("ordinary comment caused the comment store to scan")
 	}
 }
@@ -75,16 +79,17 @@ func TestDisableManagerDefersOrdinaryComments(t *testing.T) {
 func TestDisableManagerLazilyParsesDirective(t *testing.T) {
 	source := "// eslint-disable-next-line no-alert\nalert('hello')\n"
 	sourceFile := parseCommentStoreSource(t, source)
-	store := NewCommentStore(sourceFile)
+	raw := newCommentStore(sourceFile)
+	store := rule.WrapCommentStore(raw)
 	manager := NewDisableManager(sourceFile, store)
-	if store.scanned {
+	if raw.scanned {
 		t.Fatal("constructing DisableManager scanned comments")
 	}
 
 	if !manager.IsRuleDisabled("no-alert", strings.LastIndex(source, "alert")) {
 		t.Fatal("disable-next-line directive was not applied")
 	}
-	if !store.scanned {
+	if !raw.scanned {
 		t.Fatal("disable check did not lazily scan directive comments")
 	}
 }

@@ -6,7 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-var _ rule.CommentStore = (*CommentStore)(nil)
+var _ rule.CommentStoreBackend = (*CommentStore)(nil)
 
 // CommentStore owns the canonical comment list for one linted source file.
 //
@@ -20,8 +20,12 @@ type CommentStore struct {
 	scanned    bool
 }
 
-func NewCommentStore(sourceFile *ast.SourceFile) *CommentStore {
+func newCommentStore(sourceFile *ast.SourceFile) *CommentStore {
 	return &CommentStore{sourceFile: sourceFile}
+}
+
+func NewCommentStore(sourceFile *ast.SourceFile) *rule.CommentStore {
+	return rule.WrapCommentStore(newCommentStore(sourceFile))
 }
 
 // All returns every real line or block comment in the source file, ordered by

@@ -132,13 +132,14 @@ func TestParseInlineGlobalsKeepsOrdinaryCommentsLazy(t *testing.T) {
 		FileName: "/test.ts",
 		PathKey:  "/test.ts",
 	}, source, core.ScriptKindTS)
-	store := NewCommentStore(sourceFile)
+	raw := newCommentStore(sourceFile)
+	store := rule.WrapCommentStore(raw)
 
 	values, globals := ParseInlineGlobals(sourceFile, store)
 	if values != nil || globals != nil {
 		t.Fatalf("ParseInlineGlobals returned (%#v, %#v), want nil results", values, globals)
 	}
-	if store.scanned {
+	if raw.scanned {
 		t.Fatal("ordinary comment caused inline-global parsing to scan comments")
 	}
 }

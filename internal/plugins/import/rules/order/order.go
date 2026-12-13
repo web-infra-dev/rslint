@@ -404,7 +404,7 @@ type namedEntry struct {
 // or when the diagnostic consumer actually requests an autofix.
 type sourceInfo struct {
 	file           *ast.SourceFile
-	commentStore   rule.CommentStore
+	commentStore   *rule.CommentStore
 	text           string
 	lineStarts     []core.TextPos
 	comments       []*ast.CommentRange

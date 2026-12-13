@@ -13,7 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-func newBoundRefStoreForTest(t *testing.T, fileName string, scriptKind core.ScriptKind, source string) (*ast.SourceFile, *ruleruntime.RefStore) {
+func newBoundRefStoreForTest(t *testing.T, fileName string, scriptKind core.ScriptKind, source string) (*ast.SourceFile, *rule.RefStore) {
 	t.Helper()
 	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: tspath.RootedFilePathFromAbsolute(fileName),

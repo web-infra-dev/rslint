@@ -220,7 +220,7 @@ type AsyncAssertionResolver struct {
 	sourceFile                            *ast.SourceFile
 	typeChecker                           *checker.Checker
 	compilerOptions                       *core.CompilerOptions
-	refs                                  rule.RefStore
+	refs                                  *rule.RefStore
 	staticStrings                         *staticeval.StaticStringEvaluator
 	disallowBuiltinToResolveReject        bool
 	checkedFileExtend                     bool

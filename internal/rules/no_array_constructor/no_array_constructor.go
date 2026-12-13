@@ -94,7 +94,7 @@ func diagnosticTouchesRange(diagnostics []*ast.Diagnostic, textRange core.TextRa
 
 type arrayConstructorEditPlan struct {
 	sourceFile  *ast.SourceFile
-	comments    rule.CommentStore
+	comments    *rule.CommentStore
 	node        *ast.Node
 	callee      *ast.Node
 	args        *ast.NodeList

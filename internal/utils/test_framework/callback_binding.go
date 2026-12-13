@@ -17,7 +17,7 @@ import (
 // the file does not show, so attributing a body to it would be a guess.
 func LocalFunctionBinding(
 	sourceFile *ast.SourceFile,
-	refs rule.RefStore,
+	refs *rule.RefStore,
 	symbol *ast.Symbol,
 ) *ast.Node {
 	if refs == nil || symbol == nil || len(symbol.Declarations()) != 1 {
@@ -45,7 +45,7 @@ func LocalFunctionBinding(
 // mutable bindings and ambiguous runtime declarations are rejected.
 func LocalFunctionImplementation(
 	sourceFile *ast.SourceFile,
-	refs rule.RefStore,
+	refs *rule.RefStore,
 	symbol *ast.Symbol,
 ) *ast.Node {
 	if refs == nil || symbol == nil {
@@ -85,7 +85,7 @@ func LocalFunctionImplementation(
 	return implementation
 }
 
-func localFunctionBindingIsWritten(refs rule.RefStore, symbol *ast.Symbol) bool {
+func localFunctionBindingIsWritten(refs *rule.RefStore, symbol *ast.Symbol) bool {
 	for _, reference := range refs.References(symbol) {
 		if internalUtils.IsWriteReference(reference) {
 			return true

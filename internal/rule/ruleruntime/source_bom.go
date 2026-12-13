@@ -8,7 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-var _ rule.SourceBOM = (*SourceBOM)(nil)
+var _ rule.SourceBOMBackend = (*SourceBOM)(nil)
 
 // SourceBOM lazily answers whether one file's source text began with a Unicode
 // byte order mark. The text a rule sees never contains the mark — see
@@ -26,8 +26,8 @@ type SourceBOM struct {
 // NewSourceBOM returns the store for one file. A nil file system yields a
 // store that answers false, which is what a context with no program has to
 // say.
-func NewSourceBOM(fileSystem vfs.FS, path string) *SourceBOM {
-	return &SourceBOM{fs: fileSystem, path: path}
+func NewSourceBOM(fileSystem vfs.FS, path string) *rule.SourceBOM {
+	return rule.WrapSourceBOM(&SourceBOM{fs: fileSystem, path: path})
 }
 
 // Observed reports whether Value was ever queried on this store. Stores belong

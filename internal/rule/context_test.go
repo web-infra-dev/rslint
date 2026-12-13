@@ -366,11 +366,11 @@ func TestNodeDeferredFixesAndSuggestionsSkipsSuppressedBuilders(t *testing.T) {
 	blockedPos := trimNodeTextRange(sourceFile, blockedNode).Pos()
 	ctx := RuleContext{
 		SourceFile: sourceFile,
-		DisableManager: stubDisableManager{
+		DisableManager: WrapDisableManager(stubDisableManager{
 			disabled: func(ruleName string, pos int) bool {
 				return ruleName == "test" && pos == blockedPos
 			},
-		},
+		}),
 	}.WithDiagnosticConsumer("test", SeverityWarning, DiagnosticConsumer{
 		Demand: EditDemandAll,
 		Report: func(diagnostic RuleDiagnostic) {
@@ -501,4 +501,57 @@ func TestProgramBindingInvariants(t *testing.T) {
 	assertPanics("bind foreign source file", "rule: RuleContext source file does not belong to Program", func() {
 		_ = (RuleContext{SourceFile: otherSF}).WithProgramBinding(binding1)
 	})
+}
+
+func TestNilStoreHandlesReturnZeroValues(t *testing.T) {
+	t.Parallel()
+
+	ctx := RuleContext{}
+	if ctx.Comments != nil || ctx.Refs != nil || ctx.DisableManager != nil || ctx.BOM != nil {
+		t.Fatal("zero RuleContext store handles must compare equal to nil")
+	}
+	if WrapCommentStore(nil) != nil || WrapRefStore(nil) != nil || WrapDisableManager(nil) != nil || WrapSourceBOM(nil) != nil {
+		t.Fatal("Wrap*(nil) must return nil handles")
+	}
+
+	// Verify both nil handles and zero-value handles with nil backends return
+	// zero values for every method without panicking.
+	for _, tc := range []struct {
+		name     string
+		comments *CommentStore
+		disable  *DisableManager
+		bom      *SourceBOM
+		refs     *RefStore
+	}{
+		{name: "nil handles"},
+		{name: "zero-value handles", comments: &CommentStore{}, disable: &DisableManager{}, bom: &SourceBOM{}, refs: &RefStore{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tc.comments.All(); got != nil {
+				t.Fatalf("Comments.All() = %v, want nil", got)
+			}
+			if tc.disable.IsRuleDisabled("no-console", 0) {
+				t.Fatal("DisableManager.IsRuleDisabled() = true, want false")
+			}
+			if tc.bom.Observed() || tc.bom.Value() {
+				t.Fatal("SourceBOM Observed/Value = true, want false")
+			}
+			if tc.refs.References(nil) != nil ||
+				tc.refs.Resolve(nil) != nil ||
+				tc.refs.ResolveTypeOrNamespace(nil) != nil ||
+				tc.refs.ResolveInFile(nil) != nil ||
+				tc.refs.ResolveInFileWithMeaning(nil, 0) != nil ||
+				tc.refs.ResolveNameInFile(nil, "x") != nil ||
+				tc.refs.HasImplicitWrapperBinding("require") ||
+				tc.refs.IsDefinedInFile(nil) ||
+				tc.refs.IsNameDefinedInFile(nil, "x") ||
+				tc.refs.IsNameDefinedInFileWithMeaning(nil, "x", 0) ||
+				tc.refs.IsGlobalNameReference(nil, "x", 0) ||
+				tc.refs.IsGlobalReference(nil) ||
+				tc.refs.HasNonGlobalProgramScope() {
+				t.Fatal("nil/zero RefStore returned non-zero value")
+			}
+		})
+	}
 }

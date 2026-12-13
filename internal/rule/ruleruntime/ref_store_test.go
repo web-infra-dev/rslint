@@ -22,12 +22,12 @@ import (
 // and per-file locals the way the linter guarantees before constructing a
 // RefStore in production), and returns both the bound source file and its
 // RefStore for direct inspection.
-func newBoundRefStore(t *testing.T, fileName string, scriptKind core.ScriptKind, source string) (*ast.SourceFile, *RefStore) {
+func newBoundRefStore(t *testing.T, fileName string, scriptKind core.ScriptKind, source string) (*ast.SourceFile, *rule.RefStore) {
 	t.Helper()
 	return newBoundRefStoreWithLanguageOptions(t, fileName, scriptKind, source, rule.LanguageOptions{})
 }
 
-func newBoundRefStoreWithLanguageOptions(t *testing.T, fileName string, scriptKind core.ScriptKind, source string, languageOptions rule.LanguageOptions) (*ast.SourceFile, *RefStore) {
+func newBoundRefStoreWithLanguageOptions(t *testing.T, fileName string, scriptKind core.ScriptKind, source string, languageOptions rule.LanguageOptions) (*ast.SourceFile, *rule.RefStore) {
 	t.Helper()
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: tspath.RootedFilePath(fileName),
@@ -45,12 +45,12 @@ func newBoundRefStoreWithLanguageOptions(t *testing.T, fileName string, scriptKi
 // the source file is one among the fixtures project's files, so identifiers
 // naming a lib/ambient global genuinely can't be resolved by the binder scope
 // walk alone.
-func newCheckedRefStore(t *testing.T, source string) (*ast.SourceFile, *RefStore, func()) {
+func newCheckedRefStore(t *testing.T, source string) (*ast.SourceFile, *rule.RefStore, func()) {
 	t.Helper()
 	return newCheckedRefStoreWithFile(t, "ref-store-tc-fallback.ts", source, "")
 }
 
-func newCheckedRefStoreWithFile(t *testing.T, fileName string, source string, tsconfig string) (*ast.SourceFile, *RefStore, func()) {
+func newCheckedRefStoreWithFile(t *testing.T, fileName string, source string, tsconfig string) (*ast.SourceFile, *rule.RefStore, func()) {
 	t.Helper()
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
@@ -75,7 +75,7 @@ func newCheckedRefStoreWithFile(t *testing.T, fileName string, source string, ts
 	return sourceFile, NewRefStore(sourceFile, program.Options(), tc, refsInit), done
 }
 
-func newCheckedRefStoreFromFixture(t *testing.T, archive *txtarfs.Archive, prefix string, targetFile string) (*ast.SourceFile, *RefStore, func()) {
+func newCheckedRefStoreFromFixture(t *testing.T, archive *txtarfs.Archive, prefix string, targetFile string) (*ast.SourceFile, *rule.RefStore, func()) {
 	t.Helper()
 	dir := tspath.NormalizePath(archive.Materialize(t, prefix))
 	fs := bundled.WrapFS(osvfs.FS())
