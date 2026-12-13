@@ -68,7 +68,6 @@ func TestSourceHasBOMFromDisk(t *testing.T) {
 	}
 }
 
-
 func TestRestoreSourceBOM(t *testing.T) {
 	t.Parallel()
 
@@ -277,4 +276,3 @@ func TestDiskBOMRetryStopsWhileAnotherOpenIsBlocked(t *testing.T) {
 		}
 	})
 }
-

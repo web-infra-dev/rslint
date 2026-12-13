@@ -115,7 +115,7 @@ type bomTrackingDiskFS struct {
 }
 
 var (
-	_ vfs.FS    = (*bomTrackingDiskFS)(nil)
+	_ vfs.FS          = (*bomTrackingDiskFS)(nil)
 	_ utils.BOMSource = (*bomTrackingDiskFS)(nil)
 )
 
@@ -390,7 +390,7 @@ type bundledBOMSourceFS struct {
 }
 
 var (
-	_ vfs.FS    = (*bundledBOMSourceFS)(nil)
+	_ vfs.FS          = (*bundledBOMSourceFS)(nil)
 	_ utils.BOMSource = (*bundledBOMSourceFS)(nil)
 )
 

@@ -62,4 +62,3 @@ func TestOverlayVFSDirectoryEntriesDoNotMutateBase(t *testing.T) {
 		t.Fatal("overlay entries overwrote the backing filesystem's shared slices")
 	}
 }
-

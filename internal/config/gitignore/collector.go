@@ -3,8 +3,8 @@ package gitignore
 import (
 	"strings"
 
-	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	ignore "github.com/web-infra-dev/rslint/internal/utils/gitignore"
 )
 

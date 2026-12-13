@@ -1,4 +1,4 @@
-package staticeval
+package rulectx
 
 import (
 	"testing"

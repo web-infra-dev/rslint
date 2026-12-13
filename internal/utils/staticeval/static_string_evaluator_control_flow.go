@@ -3,8 +3,8 @@
 package staticeval
 
 import (
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 

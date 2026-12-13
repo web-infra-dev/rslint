@@ -30,7 +30,6 @@ func writeTestFile(t *testing.T, dir string, name string, contents []byte) strin
 	return tspath.NormalizePath(path)
 }
 
-
 // TestSourceHasBOMFromOverlay locks in that caller-supplied content answers for
 // itself. Consulting the file behind an overlay would report a mark on a buffer
 // that does not have one, and miss a mark on one that does.
@@ -118,7 +117,6 @@ func TestOverlayVFSHasVirtualFile(t *testing.T) {
 		t.Error("HasVirtualFile(missing) = true, want false")
 	}
 }
-
 
 type failingBOMSource struct {
 	vfs.FS

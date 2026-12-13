@@ -576,6 +576,7 @@ rstack
 rstackjs
 rstest
 rtcdtmf
+rulectx
 ruleopts
 rustc
 rustup

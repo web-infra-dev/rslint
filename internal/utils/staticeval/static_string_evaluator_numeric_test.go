@@ -1,8 +1,8 @@
 package staticeval
 
 import (
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"fmt"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"strings"
 	"testing"
 

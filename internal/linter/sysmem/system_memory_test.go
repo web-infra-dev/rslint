@@ -268,12 +268,12 @@ func TestParseCgroupMemoryLimit(t *testing.T) {
 			"37 29 0:26 /.. /mnt/parent-cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n" +
 			"38 29 0:26 /../peer /mnt/peer-cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n"
 		files := map[string]string{
-			"/sys/fs/cgroup/memory.max":     "8589934592\n",
-			"/sys/fs/cgroup/memory.high":    "max\n",
-			"/mnt/parent-cgroup/memory.max": "2147483648\n",
+			"/sys/fs/cgroup/memory.max":      "8589934592\n",
+			"/sys/fs/cgroup/memory.high":     "max\n",
+			"/mnt/parent-cgroup/memory.max":  "2147483648\n",
 			"/mnt/parent-cgroup/memory.high": "max\n",
-			"/mnt/peer-cgroup/memory.max":   "1073741824\n",
-			"/mnt/peer-cgroup/memory.high":  "1073741824\n",
+			"/mnt/peer-cgroup/memory.max":    "1073741824\n",
+			"/mnt/peer-cgroup/memory.high":   "1073741824\n",
 		}
 		got, ok, unresolved := parseCgroupMemoryLimit(mountinfo, "0::/\n", reader(files), noCgroupFS)
 		if !ok || got != 2147483648 || unresolved {
@@ -315,7 +315,9 @@ func TestParseCgroupMemoryLimit(t *testing.T) {
 		}
 		got := resolveEffectiveMemoryLimit(
 			func() (uint64, bool) { return 64 << 30, true },
-			func() (uint64, bool, bool) { return parseCgroupMemoryLimit(stdV2Mountinfo, "0::/\n", reader(files), noCgroupFS) },
+			func() (uint64, bool, bool) {
+				return parseCgroupMemoryLimit(stdV2Mountinfo, "0::/\n", reader(files), noCgroupFS)
+			},
 			func() (uint64, bool) { return 0, false },
 		)
 		if !got.Known || got.Bytes != 0 || got.UnresolvedConstraint {
@@ -728,7 +730,7 @@ func TestParseCgroupMemoryLimit(t *testing.T) {
 			"/run/proc/35/mountinfo": "20 1 0:20 / / rw - overlay overlay rw\n" +
 				"21 20 0:21 / /run/proc rw - proc proc rw\n" +
 				"36 20 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
-			"/run/proc/35/cgroup":       "0::/\n",
+			"/run/proc/35/cgroup":        "0::/\n",
 			"/sys/fs/cgroup/memory.max":  "8589934592\n",
 			"/sys/fs/cgroup/memory.high": "max\n",
 		}
@@ -742,7 +744,7 @@ func TestParseCgroupMemoryLimit(t *testing.T) {
 				"21 20 0:21 / /proc rw - proc proc rw\n" +
 				"36 20 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n" +
 				"55 21 0:21 /35/cgroup /proc/35/cgroup ro - proc proc rw\n",
-			"/proc/35/cgroup":           "0::/\n",
+			"/proc/35/cgroup":            "0::/\n",
 			"/sys/fs/cgroup/memory.max":  "8589934592\n",
 			"/sys/fs/cgroup/memory.high": "max\n",
 		}
