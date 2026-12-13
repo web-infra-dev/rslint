@@ -59,6 +59,7 @@ func NewGitPolicy(snapshot gitignore.Snapshot) *GitPolicy {
 			continue
 		}
 		patterns := parseCollectedGitignorePatterns(source.Patterns, !snapshot.UseCaseSensitive)
+		prepareIgnorePatterns(patterns)
 		policy.sources[policy.pathID(source.Directory)] = gitPolicySource{
 			patterns:      patterns,
 			negationReach: buildNegReach(patterns),
@@ -151,12 +152,14 @@ func compileGitFileRules(patterns []IgnorePattern) []gitCompiledFileRule {
 			})
 			continue
 		}
-		targetGlob := gitIgnoreNodeGlob(pattern)
+		var glob compiledGlob
 		if pattern.GitContentsOnly {
-			targetGlob = pattern.Glob
+			glob = pattern.matcher()
+		} else {
+			glob = compileDoublestarGlob(gitIgnoreNodeGlob(pattern))
 		}
 		rules = append(rules, gitCompiledFileRule{
-			glob:            compileDoublestarGlob(targetGlob),
+			glob:            glob,
 			negated:         pattern.Negated,
 			caseInsensitive: pattern.CaseInsensitive,
 			basenameOnly:    false,
@@ -417,12 +420,19 @@ func (policy *GitPolicy) directoryCoverage(physicalDir string) (covered, negatio
 		source := policy.sources[id]
 		negationCanReach = negationCanReach || source.negationReach.overlaps(relative)
 		if !covered {
+			var probe string
 			for _, pattern := range source.patterns {
-				if !pattern.Negated && pattern.Kind == dirFileLevelCover && ignorePatternMatches(pattern, relative+"/x") {
+				if pattern.Negated || pattern.Kind != dirFileLevelCover {
+					continue
+				}
+				if probe == "" {
+					probe = relative + "/x"
+				}
+				if ignorePatternMatches(pattern, probe) {
 					// The projection also matches a directory-only wildcard's
 					// synthetic leaf. Verify actual directory nodes before treating
 					// that as coverage of every file in the directory.
-					state := newGitIgnorePathState(relative + "/x")
+					state := newGitIgnorePathState(probe)
 					state.minimumDepth = minimumDepth
 					if state.apply(&pattern) {
 						covered = true

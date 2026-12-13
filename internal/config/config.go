@@ -900,8 +900,9 @@ func extractConfigIgnores(config RslintConfig) []IgnorePattern {
 // by tsconfig membership instead.
 func (config RslintConfig) IsFileIgnored(filePath string, cwd string) bool {
 	if configNeedsTargetResolver(config) {
-		return NewGlobalIgnoreMatcher(config, cwd, nil).
-			IgnoresFile(PathIdentity{Path: filePath})
+		return GlobalIgnoreMatcher{
+			resolver: newOneShotGlobalIgnoreTargetResolver(config, cwd),
+		}.IgnoresFile(PathIdentity{Path: filePath})
 	}
 	patterns := extractConfigIgnores(config)
 	if len(patterns) == 0 {
@@ -1092,7 +1093,8 @@ func (path *fileMatchPath) matchesPositive(pattern string) bool {
 type compiledGlobKind uint8
 
 const (
-	compiledGlobFallback compiledGlobKind = iota
+	compiledGlobUnprepared compiledGlobKind = iota
+	compiledGlobFallback
 	compiledGlobAny
 	compiledGlobLiteral
 	compiledGlobSubtree
@@ -1100,52 +1102,78 @@ const (
 	compiledGlobAnyDepthSuffix
 	compiledGlobAnyDepthBasename
 	compiledGlobDirAnyDepthSuffix
+	compiledGlobAnyDepthSubtree
+	compiledGlobAnyDepthDirSuffix
 )
 
 // compiledGlob precompiles common normalized doublestar patterns into
 // zero-allocation string checks with exact doublestar.MatchUnvalidated parity.
 type compiledGlob struct {
-	kind   compiledGlobKind
-	prefix string
-	suffix string
+	pattern     string
+	kind        compiledGlobKind
+	suffixStart int // first byte after the final star
+}
+
+// The glob engine compares decoded runes. Invalid UTF-8 and U+FFFD
+// therefore need its matcher even when there are no wildcard operators.
+func isLiteralPathText(s string) bool {
+	return !strings.ContainsAny(s, "*?[]{}") && !strings.ContainsRune(s, utf8.RuneError)
 }
 
 func isExactDoublestarLiteral(s string) bool {
-	if strings.ContainsAny(s, "*?[]{}\\") {
-		return false
-	}
-	return utf8.ValidString(s) && !strings.ContainsRune(s, utf8.RuneError)
+	return !strings.ContainsRune(s, '\\') && isLiteralPathText(s)
 }
 
 func compileDoublestarGlob(normalizedPattern string) compiledGlob {
+	kind, split := classifyDoublestarGlob(normalizedPattern)
+	return compiledGlob{pattern: normalizedPattern, kind: kind, suffixStart: split}
+}
+
+// classifyDoublestarGlob returns the match strategy and, for directory
+// patterns with a final wildcard, the start of its literal suffix.
+func classifyDoublestarGlob(normalizedPattern string) (compiledGlobKind, int) {
 	if normalizedPattern == "**" {
-		return compiledGlob{kind: compiledGlobAny}
+		return compiledGlobAny, 0
 	}
 	if isExactDoublestarLiteral(normalizedPattern) {
-		return compiledGlob{kind: compiledGlobLiteral, prefix: normalizedPattern}
+		return compiledGlobLiteral, 0
 	}
 	if strings.HasPrefix(normalizedPattern, "**/*") {
 		suffix := normalizedPattern[4:]
 		if !strings.ContainsRune(suffix, '/') && isExactDoublestarLiteral(suffix) {
-			return compiledGlob{kind: compiledGlobAnyDepthSuffix, suffix: suffix}
+			return compiledGlobAnyDepthSuffix, 0
 		}
 	}
 	if strings.HasPrefix(normalizedPattern, "**/") {
-		base := normalizedPattern[3:]
-		if base != "" && !strings.ContainsRune(base, '/') && isExactDoublestarLiteral(base) {
-			return compiledGlob{kind: compiledGlobAnyDepthBasename, suffix: base}
+		rest := normalizedPattern[3:]
+		if rest != "" && !strings.ContainsRune(rest, '/') && isExactDoublestarLiteral(rest) {
+			return compiledGlobAnyDepthBasename, 0
+		}
+		if strings.HasSuffix(rest, "/**") {
+			lit := rest[:len(rest)-3]
+			if lit != "" && !strings.HasPrefix(lit, "/") && !strings.HasSuffix(lit, "/") && isExactDoublestarLiteral(lit) {
+				return compiledGlobAnyDepthSubtree, 0
+			}
+		}
+		if idx := strings.Index(rest, "/**/*"); idx > 0 {
+			lit := rest[:idx]
+			suffix := rest[idx+5:]
+			if !strings.HasPrefix(lit, "/") && !strings.HasSuffix(lit, "/") && !strings.ContainsRune(suffix, '/') &&
+				isExactDoublestarLiteral(lit) && isExactDoublestarLiteral(suffix) {
+				return compiledGlobAnyDepthDirSuffix, len("**/") + idx + len("/**/*")
+			}
 		}
 	}
 	if strings.HasPrefix(normalizedPattern, "*") {
 		suffix := normalizedPattern[1:]
 		if !strings.ContainsRune(suffix, '/') && isExactDoublestarLiteral(suffix) {
-			return compiledGlob{kind: compiledGlobStarSuffix, suffix: suffix}
+			return compiledGlobStarSuffix, 0
 		}
 	}
 	if strings.HasSuffix(normalizedPattern, "/**") {
 		prefix := normalizedPattern[:len(normalizedPattern)-3]
 		if prefix != "" && !strings.HasSuffix(prefix, "/") && isExactDoublestarLiteral(prefix) {
-			return compiledGlob{kind: compiledGlobSubtree, prefix: prefix}
+			return compiledGlobSubtree, 0
 		}
 	}
 	if idx := strings.Index(normalizedPattern, "/**/*"); idx > 0 {
@@ -1153,36 +1181,54 @@ func compileDoublestarGlob(normalizedPattern string) compiledGlob {
 		suffix := normalizedPattern[idx+5:]
 		if !strings.HasSuffix(prefix, "/") && !strings.ContainsRune(suffix, '/') &&
 			isExactDoublestarLiteral(prefix) && isExactDoublestarLiteral(suffix) {
-			return compiledGlob{kind: compiledGlobDirAnyDepthSuffix, prefix: prefix, suffix: suffix}
+			return compiledGlobDirAnyDepthSuffix, idx + len("/**/*")
 		}
 	}
-	return compiledGlob{kind: compiledGlobFallback, prefix: normalizedPattern}
+	return compiledGlobFallback, 0
 }
 
 func (g compiledGlob) match(candidate string) bool {
+	pattern := g.pattern
 	switch g.kind {
 	case compiledGlobAny:
 		return true
 	case compiledGlobLiteral:
-		return candidate == g.prefix
+		return candidate == pattern
 	case compiledGlobSubtree:
-		return candidate == g.prefix ||
-			(len(candidate) > len(g.prefix) && candidate[len(g.prefix)] == '/' && strings.HasPrefix(candidate, g.prefix))
+		prefix := pattern[:len(pattern)-len("/**")]
+		return candidate == prefix || (len(candidate) > len(prefix) && candidate[len(prefix)] == '/' && strings.HasPrefix(candidate, prefix))
 	case compiledGlobStarSuffix:
-		return strings.IndexByte(candidate, '/') < 0 && strings.HasSuffix(candidate, g.suffix)
+		return strings.IndexByte(candidate, '/') < 0 && strings.HasSuffix(candidate, pattern[1:])
 	case compiledGlobAnyDepthSuffix:
-		return len(candidate) > 0 && strings.HasSuffix(candidate, g.suffix)
+		return len(candidate) > 0 && strings.HasSuffix(candidate, pattern[len("**/*"):])
 	case compiledGlobAnyDepthBasename:
-		return candidate == g.suffix ||
-			(len(candidate) > len(g.suffix) && candidate[len(candidate)-len(g.suffix)-1] == '/' && strings.HasSuffix(candidate, g.suffix))
+		base := pattern[len("**/"):]
+		return candidate == base || (len(candidate) > len(base) && candidate[len(candidate)-len(base)-1] == '/' && strings.HasSuffix(candidate, base))
 	case compiledGlobDirAnyDepthSuffix:
-		if len(candidate) <= len(g.prefix)+1 || candidate[len(g.prefix)] != '/' || !strings.HasPrefix(candidate, g.prefix) {
-			return false
-		}
-		return strings.HasSuffix(candidate[len(g.prefix)+1:], g.suffix)
+		prefix, suffix := pattern[:g.suffixStart-len("/**/*")], pattern[g.suffixStart:]
+		return len(candidate) > len(prefix)+1 && candidate[len(prefix)] == '/' && strings.HasPrefix(candidate, prefix) &&
+			strings.HasSuffix(candidate[len(prefix)+1:], suffix)
+	case compiledGlobAnyDepthSubtree:
+		// Keep the slashes around the directory so a single substring
+		// search handles both segment boundaries, including overlaps.
+		dir := pattern[len("**") : len(pattern)-len("**")]
+		return candidate == dir[1:len(dir)-1] || strings.HasSuffix(candidate, dir[:len(dir)-1]) ||
+			containsDirectory(candidate, dir)
+	case compiledGlobAnyDepthDirSuffix:
+		dir, suffix := pattern[len("**"):g.suffixStart-len("**/*")], pattern[g.suffixStart:]
+		// Leave at least one byte after the directory, even for an empty suffix.
+		end := len(candidate) - max(1, len(suffix))
+		return end >= len(dir)-1 && strings.HasSuffix(candidate, suffix) &&
+			containsDirectory(candidate[:end], dir)
 	default:
-		return utils.MatchGlob(g.prefix, candidate)
+		return utils.MatchGlob(pattern, candidate)
 	}
+}
+
+// dir includes its leading and trailing slash. At the root only the
+// trailing slash is present in the path.
+func containsDirectory(path, dir string) bool {
+	return strings.HasPrefix(path, dir[1:]) || strings.Contains(path, dir)
 }
 
 const maxExpandedSelectorAlts = 32

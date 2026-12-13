@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -157,6 +158,39 @@ type IgnorePattern struct {
 	GitPattern       bool
 	GitDirectoryOnly bool
 	GitContentsOnly  bool
+	matchKind        compiledGlobKind
+	suffixLen        uint8 // literal suffix after a directory wildcard
+}
+
+// prepareIgnorePatterns specializes an owned slice before the resolver or Git
+// policy publishes it. Direct lookups keep the zero-value doublestar fallback.
+func prepareIgnorePatterns(patterns []IgnorePattern) {
+	for i := range patterns {
+		patterns[i].prepare()
+	}
+}
+
+func (p *IgnorePattern) prepare() {
+	// Git projections were folded together with their node boundary.
+	if p.CaseInsensitive && !p.GitPattern {
+		p.Glob = strings.ToLower(p.Glob)
+	}
+	kind, suffixStart := classifyDoublestarGlob(p.Glob)
+	p.matchKind = kind
+	if suffixStart > 0 {
+		// Use the general matcher if the suffix does not fit the compact
+		// representation. The selector compiler keeps a full-width offset.
+		length := len(p.Glob) - suffixStart
+		if length > math.MaxUint8 {
+			p.matchKind = compiledGlobFallback
+		} else {
+			p.suffixLen = uint8(length)
+		}
+	}
+}
+
+func (p IgnorePattern) matcher() compiledGlob {
+	return compiledGlob{pattern: p.Glob, kind: p.matchKind, suffixStart: len(p.Glob) - int(p.suffixLen)}
 }
 
 // ParseIgnorePattern parses one raw ignore string (user config or a
@@ -317,12 +351,13 @@ func hasCaseInsensitivePattern(patterns []IgnorePattern) bool {
 // ignorePatternMatches reports whether path matches pattern.Glob, applying the
 // case fold for case-insensitive patterns.
 func ignorePatternMatches(pattern IgnorePattern, path string) bool {
-	glob := pattern.Glob
 	if pattern.CaseInsensitive {
-		glob = strings.ToLower(glob)
 		path = strings.ToLower(path)
+		if pattern.matchKind == compiledGlobUnprepared {
+			pattern.Glob = strings.ToLower(pattern.Glob)
+		}
 	}
-	return utils.MatchGlob(glob, path)
+	return pattern.matcher().match(path)
 }
 
 // isFileIgnoredSimple is the cwd-unavailable fallback (matches the raw path).
@@ -457,7 +492,7 @@ func (state *gitIgnorePathState) apply(pattern *IgnorePattern) bool {
 	// Glob is the node pattern's conservative subtree projection. One match
 	// against the complete target cheaply rejects the overwhelmingly common
 	// case where this rule cannot name any ancestor.
-	if !utils.MatchGlob(pattern.Glob, path) {
+	if !pattern.matcher().match(path) {
 		return false
 	}
 
@@ -522,7 +557,7 @@ func (state *gitIgnorePathState) applyRootBasename(pattern *IgnorePattern, path 
 	// matching entirely. Wildcard components first use the subtree projection
 	// to reject non-matches, then inspect only the candidate's ancestors.
 	literal := !strings.ContainsAny(glob, "*?[{")
-	if !literal && !utils.MatchGlob(pattern.Glob, path) {
+	if !literal && !pattern.matcher().match(path) {
 		return false
 	}
 	for depth >= 0 && state.unresolved > 0 {
@@ -590,7 +625,7 @@ func gitIgnorePatternMatchesNode(pattern *IgnorePattern, path string) bool {
 		// Glob is NodeGlob with a required final component (/**/*), which
 		// expresses Git's true trailing-/** semantics without ambiguity when
 		// an earlier doublestar can match the same complete path.
-		return utils.MatchGlob(pattern.Glob, path)
+		return pattern.matcher().match(path)
 	}
 	return utils.MatchGlob(gitIgnoreNodeGlob(pattern), path)
 }
@@ -608,28 +643,35 @@ func gitIgnoreNodeGlob(pattern *IgnorePattern) string {
 // `!` and file-level patterns are excluded by Kind. Shared by GetConfigForFile
 // (lint) and canPruneDir (walk).
 func isDirAbsolutelyBlocked(dirPath string, patterns []IgnorePattern) bool {
-	var candidates []string
-	firstPattern := true
-	for i := range patterns {
-		p := patterns[i]
+	return isDirAbsolutelyBlockedAboveFloor(dirPath, patterns, 0)
+}
+
+// Only ancestors deeper than the config array's scope can block the target.
+// Keep rule order so a block on a parent can skip all remaining rules.
+func isDirAbsolutelyBlockedAboveFloor(dirPath string, patterns []IgnorePattern, minimumDepth int) bool {
+	var probes []string
+	first := true
+	for _, p := range patterns {
 		if p.Negated || p.Kind != dirAbsoluteBlock {
 			continue
 		}
-		// Preserve the allocation-free early-match path for the common single
-		// pattern case. Build reusable candidates only when another positive
-		// directory pattern would otherwise repeat every synthetic `/x` value.
-		if firstPattern {
-			firstPattern = false
+		// The common unscoped, single-rule case needs no candidate list.
+		if first && minimumDepth == 0 {
+			first = false
 			if directoryPatternAbsolutelyBlocks(p, dirPath) {
 				return true
 			}
 			continue
 		}
-		if candidates == nil {
-			candidates = directoryBlockCandidates(dirPath, 0)
+		if probes == nil {
+			probes = directoryBlockProbes(dirPath, minimumDepth)
+			if len(probes) == 0 {
+				return false
+			}
 		}
-		for _, candidate := range candidates {
-			if ignorePatternMatches(p, candidate) {
+		for _, probe := range probes {
+			dir := probe[:len(probe)-len("/x")]
+			if ignorePatternMatches(p, dir) || ignorePatternMatches(p, probe) {
 				return true
 			}
 		}
@@ -655,51 +697,23 @@ func directoryPatternAbsolutelyBlocks(pattern IgnorePattern, dirPath string) boo
 	return false
 }
 
-// isDirAbsolutelyBlockedAboveFloor applies the existing matcher with an
-// exclusive lower bound for ancestor candidates. It is used only when an
-// entry's base is above its ConfigArray root.
-func isDirAbsolutelyBlockedAboveFloor(
-	dirPath string,
-	patterns []IgnorePattern,
-	minimumDepth int,
-) bool {
-	var candidates []string
-	for i := range patterns {
-		pattern := patterns[i]
-		if pattern.Negated || pattern.Kind != dirAbsoluteBlock {
-			continue
-		}
-		if candidates == nil {
-			candidates = directoryBlockCandidates(dirPath, minimumDepth)
-		}
-		for _, candidate := range candidates {
-			if ignorePatternMatches(pattern, candidate) {
-				return true
-			}
-		}
+// Each synthetic child also contains the directory as its prefix. Store
+// only the child, reusing both strings for every remaining positive rule.
+func directoryBlockProbes(dirPath string, minimumDepth int) []string {
+	depth := 1 + strings.Count(dirPath, "/")
+	if depth <= minimumDepth {
+		return nil
 	}
-	return false
-}
-
-func directoryBlockCandidates(dirPath string, minimumDepth int) []string {
-	candidates := make([]string, 0, 2+2*strings.Count(dirPath, "/"))
-	if 1+strings.Count(dirPath, "/") > minimumDepth {
-		candidates = append(candidates, dirPath, dirPath+"/x")
-	}
-	depth := 1
-	for slash := strings.IndexByte(dirPath, '/'); slash >= 0; {
-		if depth > minimumDepth {
-			partial := dirPath[:slash]
-			candidates = append(candidates, partial, partial+"/x")
-		}
-		next := strings.IndexByte(dirPath[slash+1:], '/')
-		if next < 0 {
+	probes := make([]string, 0, depth-minimumDepth)
+	for depth > minimumDepth {
+		probes = append(probes, dirPath+"/x")
+		depth--
+		if depth == 0 {
 			break
 		}
-		slash += next + 1
-		depth++
+		dirPath = dirPath[:strings.LastIndexByte(dirPath, '/')]
 	}
-	return candidates
+	return probes
 }
 
 // canPruneDir reports whether a directory walk may skip dirPath entirely. It is
@@ -719,13 +733,21 @@ func canPruneDir(dirPath string, patterns []IgnorePattern, neg negReach) bool {
 	if neg.overlaps(dirPath) {
 		return false
 	}
+	return hasFileLevelCover(dirPath, patterns)
+}
+
+func hasFileLevelCover(dirPath string, patterns []IgnorePattern) bool {
+	var probe string
 	for i := range patterns {
 		p := patterns[i]
 		if p.Negated || p.Kind != dirFileLevelCover {
 			continue
 		}
 		// File-level `X/**/*` never matches the bare directory; probe `dir/x`.
-		if ignorePatternMatches(p, dirPath+"/x") {
+		if probe == "" {
+			probe = dirPath + "/x"
+		}
+		if ignorePatternMatches(p, probe) {
 			return true
 		}
 	}

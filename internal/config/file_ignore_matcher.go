@@ -1,91 +1,109 @@
 package config
 
 import (
-	"strings"
-	"unicode/utf8"
+	"math"
+	"slices"
 )
 
-// fileIgnoreMatcher is an immutable entry-local ignore list, prepared once by
-// the config-target resolver. It consumes the resolver's existing path space;
-// global ignores, directory blocking and Git parent semantics stay with their
-// existing matchers. Patterns and indexes share the resolver's lifetime.
+const minimumIndexedLiterals = 8
+
+// Entry-local ignores are ordered, case-sensitive file rules. Global and Git
+// ignores also have directory semantics and stay with their own matchers.
 type fileIgnoreMatcher struct {
 	patterns []IgnorePattern
-	steps    []fileIgnoreStep
+	literals map[string]literalDecision
 }
 
-// A step retains either an ordered pattern segment or a set of consecutive
-// positive literals. Negations and general globs keep their original positions.
-type fileIgnoreStep struct {
-	patterns []IgnorePattern
-	literals map[string]struct{}
+// The last exact match overrides every earlier rule. Only globs following
+// that match can change the result, even when the literal is negated.
+type literalDecision struct {
+	nextGlob uint32
+	ignored  bool
 }
 
-func newFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
-	matcher := fileIgnoreMatcher{patterns: patterns}
-	// Keep short lists on the allocation-free preparation path.
-	const minimumLiteralRun = 8
-	if len(patterns) < minimumLiteralRun {
-		return matcher
+func newOneShotFileIgnoreMatcher(patterns []IgnorePattern) fileIgnoreMatcher {
+	return fileIgnoreMatcher{patterns: patterns}
+}
+
+func newReusableFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
+	// The index stores a 32-bit offset into the ordered globs.
+	if len(raw) < minimumIndexedLiterals || uint64(len(raw)) > math.MaxUint32 {
+		patterns := ParseIgnorePatterns(raw)
+		prepareIgnorePatterns(patterns)
+		return fileIgnoreMatcher{patterns: patterns}
 	}
-	for _, pattern := range patterns {
-		if pattern.GitPattern || pattern.CaseInsensitive {
-			return matcher
+
+	// Normalization cannot introduce glob operators. If ordinary paths alone
+	// justify an index, only potential globs need temporary storage.
+	ordinary := 0
+	for _, s := range raw {
+		if isLiteralPathText(s) {
+			ordinary++
 		}
 	}
-	pending := 0
-	for index := 0; index < len(patterns); {
-		if !isPositiveFileIgnoreLiteral(patterns[index]) {
-			index++
-			continue
-		}
-		end := index + 1
-		for end < len(patterns) && isPositiveFileIgnoreLiteral(patterns[end]) {
-			end++
-		}
-		if end-index >= minimumLiteralRun {
-			if pending < index {
-				matcher.steps = append(matcher.steps, fileIgnoreStep{patterns: patterns[pending:index]})
+	if ordinary < minimumIndexedLiterals {
+		// A small list of literals may stay in the sequential matcher.
+		// Keep the entire parsed list until its final shape is known.
+		ordinary = 0
+	}
+	// Use the same partition when merging the two sets in rule order.
+	deferLiteral := func(s string) bool {
+		return ordinary != 0 && (ordinary == len(raw) || isLiteralPathText(s))
+	}
+	candidates := make([]IgnorePattern, 0, len(raw)-ordinary)
+	literals := ordinary
+	if ordinary != len(raw) {
+		for _, s := range raw {
+			if deferLiteral(s) {
+				continue
 			}
-			literals := make(map[string]struct{}, end-index)
-			for _, pattern := range patterns[index:end] {
-				literals[pattern.Glob] = struct{}{}
-			}
-			matcher.steps = append(matcher.steps, fileIgnoreStep{literals: literals})
-			pending = end
-		}
-		index = end
-	}
-	if len(matcher.steps) != 0 && pending < len(patterns) {
-		matcher.steps = append(matcher.steps, fileIgnoreStep{patterns: patterns[pending:]})
-	}
-	return matcher
-}
-
-func isPositiveFileIgnoreLiteral(pattern IgnorePattern) bool {
-	if pattern.Negated || strings.ContainsAny(pattern.Glob, "*?[]{}\\") {
-		return false
-	}
-	// The glob engine compares decoded runes. Invalid UTF-8 and the replacement
-	// rune must retain that behavior instead of switching to byte equality.
-	return utf8.ValidString(pattern.Glob) && !strings.ContainsRune(pattern.Glob, utf8.RuneError)
-}
-
-func (matcher fileIgnoreMatcher) isIgnored(path *fileMatchPath) bool {
-	if len(matcher.steps) == 0 {
-		return path.isIgnored(matcher.patterns)
-	}
-	normalizedPath, unixPath := path.normalizedPaths()
-	ignored := false
-	for _, step := range matcher.steps {
-		if step.literals == nil {
-			ignored = applyFileIgnorePatternsNormalized(normalizedPath, unixPath, step.patterns, ignored)
-		} else if !ignored {
-			_, ignored = step.literals[normalizedPath]
-			if !ignored && unixPath != normalizedPath {
-				_, ignored = step.literals[unixPath]
+			p := ParseIgnorePattern(s)
+			p.prepare()
+			candidates = append(candidates, p)
+			if p.matchKind == compiledGlobLiteral {
+				literals++
 			}
 		}
 	}
-	return ignored
+	if literals < minimumIndexedLiterals {
+		return fileIgnoreMatcher{patterns: candidates}
+	}
+
+	// Reuse the candidate storage for globs. Normalization can turn a
+	// potential glob such as [id]/../file.ts into an exact path.
+	index := make(map[string]literalDecision, literals)
+	globs := candidates[:0]
+	remaining := candidates
+	for _, s := range raw {
+		var p IgnorePattern
+		if deferLiteral(s) {
+			p = ParseIgnorePattern(s)
+		} else {
+			p, remaining = remaining[0], remaining[1:]
+			if p.matchKind != compiledGlobLiteral {
+				globs = append(globs, p)
+				continue
+			}
+		}
+		index[p.Glob] = literalDecision{nextGlob: uint32(len(globs)), ignored: !p.Negated}
+	}
+	// Release excess storage if it costs more than a copy. Otherwise clear
+	// references left behind by in-place filtering.
+	if cap(globs)-len(globs) > len(globs) {
+		globs = slices.Clone(globs)
+	} else {
+		clear(candidates[len(globs):])
+	}
+	return fileIgnoreMatcher{patterns: globs, literals: index}
+}
+
+func (m *fileIgnoreMatcher) isIgnored(path *fileMatchPath) bool {
+	if m.literals == nil {
+		return path.isIgnored(m.patterns)
+	}
+	normalized, unix := path.normalizedPaths()
+	// Exact keys cannot contain a backslash. A missing key starts at the
+	// first glob with the default decision (not ignored).
+	decision := m.literals[unix]
+	return applyFileIgnorePatternsNormalized(normalized, unix, m.patterns[decision.nextGlob:], decision.ignored)
 }
