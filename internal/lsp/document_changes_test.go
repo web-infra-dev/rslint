@@ -335,7 +335,7 @@ func TestApplyDocumentChanges(t *testing.T) {
 			want: "",
 		},
 		{
-			name:    "mixed forward partials then WholeDocument then multiple partials reuses buffer",
+			name:    "partial edits restart after a whole-document replacement",
 			content: "abcdef",
 			changes: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
 				partialDocumentChange(0, 0, 0, 1, "A"),
@@ -413,6 +413,26 @@ func TestApplyDocumentChanges(t *testing.T) {
 				partialDocumentChange(0, 0, 1, 0, "Z"),
 			},
 			want: "Zc",
+		},
+		{
+			name:    "inserted CR joins the next LF before a later line lookup",
+			content: "\n\nabcde",
+			changes: []documentChange{
+				partialDocumentChange(1, 3, 3, 6, "Q"),
+				partialDocumentChange(1, 0, 1, 0, "abc\r"),
+				partialDocumentChange(2, 0, 2, 1, "Z"),
+			},
+			want: "\nabc\r\nZ",
+		},
+		{
+			name:    "adjacent deletion exposes a newly inserted LF after CR",
+			content: "a\rbcZ",
+			changes: []documentChange{
+				partialDocumentChange(1, 1, 1, 2, "\n"),
+				partialDocumentChange(1, 0, 1, 1, ""),
+				partialDocumentChange(0, 0, 1, 0, "X"),
+			},
+			want: "XZ",
 		},
 		{
 			name:    "CRLF split at mid-terminator offset followed by edit at same offset",
@@ -566,6 +586,181 @@ func TestApplyDocumentChanges(t *testing.T) {
 			},
 			want:    "const oldName = 'éééé';\n",
 			wantErr: true,
+		},
+		{
+			name:    "forward edits use updated UTF-16 columns across adjacent replacements",
+			content: "a甲b\r\ncd",
+			changes: []documentChange{
+				partialDocumentChange(0, 0, 0, 1, "😀"),
+				partialDocumentChange(0, 2, 0, 3, "ef"),
+				partialDocumentChange(0, 4, 0, 5, "!"),
+				partialDocumentChange(1, 1, 1, 2, "X"),
+			},
+			want: "😀ef!\r\ncX",
+		},
+		{
+			name:    "forward range at the line end cannot consume the next line",
+			content: "a\nbcd",
+			changes: []documentChange{
+				partialDocumentChange(0, 2, 0, 3, "x"),
+				partialDocumentChange(1, 1, 1, 2, "Y"),
+			},
+			want: "a\nxYcd",
+		},
+		{
+			name:    "joining UTF-8 fragments changes the next forward column",
+			content: "\xc2a\x80b",
+			changes: []documentChange{
+				partialDocumentChange(0, 1, 0, 2, ""),
+				partialDocumentChange(0, 1, 0, 2, "!"),
+			},
+			want: "\xc2\x80!",
+		},
+		{
+			name:    "equal byte length replacement changes the number of line breaks",
+			content: "a\r\nb",
+			changes: []documentChange{
+				partialDocumentChange(0, 0, 0, 0, "x"),
+				partialDocumentChange(0, 2, 1, 0, "\n\n"),
+				partialDocumentChange(2, 0, 2, 1, "y"),
+			},
+			want: "xa\n\ny",
+		},
+		{
+			name:    "forward overlap resumes inside the replacement after a width change",
+			content: "abcdefg",
+			changes: []documentChange{
+				partialDocumentChange(0, 0, 0, 2, "bc"),
+				partialDocumentChange(0, 5, 0, 7, "efgh"),
+				partialDocumentChange(0, 7, 0, 8, "!"),
+			},
+			want: "bccdeef!h",
+		},
+		{
+			name:    "a reversed range before a reset depends on the preceding insertion",
+			content: "",
+			changes: []documentChange{
+				partialDocumentChange(0, 0, 0, 0, "ab"),
+				partialDocumentChange(0, 2, 0, 1, ""),
+				partialDocumentChange(0, 0, 0, 1, "c"),
+				wholeDocumentChange("new"),
+			},
+			wantErr: true,
+		},
+		{
+			name:    "a reused column observes the new line end after a split",
+			content: "a😀bcdef",
+			changes: []documentChange{
+				partialDocumentChange(0, 3, 0, 4, "b\nc"),
+				partialDocumentChange(0, 8, 0, 8, "!"),
+			},
+			want: "a😀b\n!ccdef",
+		},
+		{
+			name:    "a deletion after CR can expose LF and merge two line breaks",
+			content: "a\rb\nc",
+			changes: []documentChange{
+				partialDocumentChange(0, 0, 0, 1, "A"),
+				partialDocumentChange(1, 0, 1, 1, ""),
+				partialDocumentChange(1, 0, 1, 1, "C"),
+			},
+			want: "A\r\nC",
+		},
+		{
+			name:    "repeated insertions at one position keep notification order",
+			content: "a😀b",
+			changes: []documentChange{
+				partialDocumentChange(0, 3, 0, 3, "x"),
+				partialDocumentChange(0, 3, 0, 3, "y"),
+				partialDocumentChange(0, 3, 0, 3, "z"),
+			},
+			want: "a😀zyxb",
+		},
+		{
+			name:    "line-end aliases diverge after forming CRLF at the snapshot boundary",
+			content: "\r",
+			changes: []documentChange{
+				partialDocumentChange(1, 0, 1, 0, "X"),
+				partialDocumentChange(0, 1, 1, 0, "\n\r"),
+				partialDocumentChange(0, 1, 0, 1, "\n\r"),
+				partialDocumentChange(1, 0, 0, 1, "Z"),
+			},
+			want:    "\r",
+			wantErr: true,
+		},
+		{
+			name:    "mixed line endings grow the line index without overwriting later starts",
+			content: "a\nb\nc\n",
+			changes: []documentChange{
+				partialDocumentChange(1, 0, 1, 0, "x\ry\nz\rw\n"),
+				partialDocumentChange(6, 0, 6, 1, "C"),
+			},
+			want: "a\nx\ry\nz\rw\nb\nC\n",
+		},
+		{
+			name:    "new reverse run after a sequential edit updates the next range",
+			content: "a\nb\nc\nd\n",
+			changes: []documentChange{
+				partialDocumentChange(0, 0, 0, 1, "A"),
+				partialDocumentChange(3, 0, 3, 1, "DD"),
+				partialDocumentChange(2, 0, 2, 1, "C\r\nX"),
+				partialDocumentChange(1, 0, 1, 1, "BB"),
+				partialDocumentChange(4, 2, 4, 2, "!"),
+			},
+			want: "A\nBB\nC\r\nX\nDD!\n",
+		},
+		{
+			name:    "intermediate growth exceeds net growth in the mutable buffer",
+			content: "A\none\ntwo\nthree\nend",
+			changes: []documentChange{
+				partialDocumentChange(0, 0, 0, 1, "a"),
+				partialDocumentChange(3, 0, 3, 5, "x"),
+				partialDocumentChange(2, 0, 2, 3, "2\nT"),
+				partialDocumentChange(1, 0, 1, 3, "ONE-LONG"),
+				partialDocumentChange(5, 0, 5, 3, "done"),
+			},
+			want: "a\nONE-LONG\n2\nT\nx\ndone",
+		},
+		{
+			name:    "adjacent insertion and deletion do not move the surviving suffix",
+			content: "a\nabcde!\n",
+			changes: []documentChange{
+				partialDocumentChange(0, 0, 0, 1, "A"),
+				partialDocumentChange(1, 0, 1, 5, ""),
+				partialDocumentChange(1, 0, 1, 0, "12345"),
+				partialDocumentChange(1, 5, 1, 6, "?"),
+			},
+			want: "A\n12345?\n",
+		},
+		{
+			name:    "a right-moving gap followed by a left-moving gap",
+			content: "a\n12345678!\n",
+			changes: []documentChange{
+				partialDocumentChange(0, 0, 0, 1, "A"),
+				partialDocumentChange(1, 4, 1, 8, ""),
+				partialDocumentChange(1, 0, 1, 1, "XX"),
+				partialDocumentChange(1, 5, 1, 6, "?"),
+			},
+			want: "A\nXX234?\n",
+		},
+		{
+			name:    "inverted positions on opposite sides of one line boundary",
+			content: "a\nb",
+			changes: []documentChange{
+				partialDocumentChange(1, 0, 0, 2, "x"),
+				partialDocumentChange(0, 0, 0, 1, "A"),
+			},
+			want: "A\nxb",
+		},
+		{
+			name:    "empty working document accepts subsequent edits",
+			content: "old",
+			changes: []documentChange{
+				partialDocumentChange(0, 0, 0, 3, ""),
+				partialDocumentChange(1, 0, 1, 0, "value"),
+				partialDocumentChange(0, 5, 0, 5, "!"),
+			},
+			want: "value!",
 		},
 	}
 
@@ -740,8 +935,7 @@ func TestApplyDocumentChangesDifferentialRandomized(t *testing.T) {
 
 		switch regime {
 		case 0:
-			// Reverse-sorted non-overlapping partial edits (up to 70 edits so
-			// stackSpans -> heapSpans promotion past 32 entries is exercised).
+			// Reverse-sorted non-overlapping partial edits.
 			if seq%2 == 0 {
 				initial = randomLSPFragment(rng, false, 180)
 			}
@@ -781,6 +975,12 @@ func TestApplyDocumentChangesDifferentialRandomized(t *testing.T) {
 				}
 			}
 
+			// The final group normally skips index maintenance. Exercise it
+			// directly, including adjacent edits that may split a CRLF.
+			spans := make([]byteSpan, len(changes))
+			n := new(lineCursor).planReverseEdits(initial, lineStarts, changes, spans)
+			checkBatchLineStarts(t, initial, lineStarts, changes[:n], spans[:n], false)
+
 		case 1:
 			// Forward-ordered sequential edits evaluated against evolving document.
 			sim := initial
@@ -811,7 +1011,7 @@ func TestApplyDocumentChangesDifferentialRandomized(t *testing.T) {
 
 		case 2:
 			// Arbitrary overlapping, boundary-clamping, CRLF-splitting, and large
-			// multi-newline insertions (overflowing stackWin [16]int).
+			// multi-newline insertions.
 			k := 1 + rng.IntN(55)
 			for range k {
 				maxLine := uint32(12)
@@ -830,7 +1030,7 @@ func TestApplyDocumentChangesDifferentialRandomized(t *testing.T) {
 				}
 				maxTok := 8
 				if rng.IntN(10) == 0 {
-					maxTok = 45 // Exercise >16 newlines in a single edit window.
+					maxTok = 45
 				}
 				rep := randomLSPFragment(rng, false, maxTok)
 				changes = append(changes, partialDocumentChange(sLine, sChar, eLine, eChar, rep))
@@ -939,8 +1139,8 @@ func TestUpdateLSPLineStartsIncrementalDifferential(t *testing.T) {
 				ePos.Character = sPos.Character + uint32(rng.IntN(6))
 			}
 
-			start, _ := lspPositionToOffset(bytesStringView(buf), lineStarts, sPos)
-			end, _ := lspPositionToOffset(bytesStringView(buf), lineStarts, ePos)
+			start := lspUTF16PositionToOffsetReference(string(buf), lineStarts, sPos)
+			end := lspUTF16PositionToOffsetReference(string(buf), lineStarts, ePos)
 			if start > end {
 				continue
 			}
@@ -950,8 +1150,9 @@ func TestUpdateLSPLineStartsIncrementalDifferential(t *testing.T) {
 				maxTok = 40
 			}
 			rep := randomLSPFragment(rng, true, maxTok)
-			buf = replaceBytes(buf, start, end, rep)
-			lineStarts = updateLSPLineStarts(buf, lineStarts, sPos.Line, start, ePos.Line, end, len(rep))
+			buf = slices.Replace(buf, start, end, []byte(rep)...)
+			change := partialDocumentChange(sPos.Line, sPos.Character, ePos.Line, ePos.Character, rep)
+			lineStarts = updateLSPLineStarts(string(buf), lineStarts, []documentChange{change}, []byteSpan{{start: start, end: end}})
 
 			wantLS := computeLSPLineStartsReference(string(buf))
 			if !slices.Equal(lineStarts, wantLS) {
@@ -960,6 +1161,65 @@ func TestUpdateLSPLineStartsIncrementalDifferential(t *testing.T) {
 					seq, step, lineStarts, wantLS, string(buf), start, end, rep,
 				)
 			}
+		}
+	}
+}
+
+func TestUpdateLSPLineStartsBatch(t *testing.T) {
+	t.Parallel()
+	content := "ab\ncd\nef\ngh\n"
+	for _, tc := range []struct {
+		changes           []documentChange
+		reuseWithTwoSpare bool
+	}{
+		{changes: []documentChange{
+			partialDocumentChange(2, 0, 3, 0, ""),
+			partialDocumentChange(1, 1, 1, 2, "Y\r\nZ"),
+			partialDocumentChange(0, 1, 0, 1, "\rX\n"),
+		}},
+		{changes: []documentChange{
+			// Two distant insertions only need space for the two new starts.
+			partialDocumentChange(3, 0, 3, 0, "new\n"),
+			partialDocumentChange(0, 0, 0, 0, "first\n"),
+		}, reuseWithTwoSpare: true},
+		{changes: []documentChange{
+			// The final gap covers exactly half the remaining table.
+			partialDocumentChange(2, 0, 2, 0, "new\n"),
+			partialDocumentChange(0, 0, 0, 0, "first\n"),
+		}, reuseWithTwoSpare: true},
+		{changes: []documentChange{
+			// Swapping the first two lines cancels the pending start before the final edit.
+			partialDocumentChange(3, 0, 3, 2, "GH"),
+			partialDocumentChange(1, 0, 2, 0, ""),
+			partialDocumentChange(0, 0, 0, 0, "cd\n"),
+		}, reuseWithTwoSpare: true},
+	} {
+		changes := tc.changes
+		spans := make([]byteSpan, len(changes))
+		lines := computeLSPLineStartsReference(content)
+		if n := new(lineCursor).planReverseEdits(content, lines, changes, spans); n != len(changes) {
+			t.Fatalf("planned %d edits, want %d", n, len(changes))
+		}
+		checkBatchLineStarts(t, content, lines, changes, spans, tc.reuseWithTwoSpare)
+	}
+}
+
+func checkBatchLineStarts(t *testing.T, content string, lines []int, changes []documentChange, spans []byteSpan, reuseWithTwoSpare bool) {
+	t.Helper()
+	updated, err := applyDocumentChangesReference(content, changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := computeLSPLineStartsReference(updated)
+	for _, spare := range []int{0, 2, len(want)} {
+		input := make([]int, len(lines), len(lines)+spare)
+		copy(input, lines)
+		got := updateLSPLineStarts(updated, input, changes, spans)
+		if !slices.Equal(got, want) {
+			t.Fatalf("text %q, spare %d: got line starts %v, want %v", updated, spare, got, want)
+		}
+		if reuseWithTwoSpare && spare == 2 && &got[0] != &input[0] {
+			t.Fatalf("grew the table to copy an unchanged gap in %q", updated)
 		}
 	}
 }
@@ -994,25 +1254,29 @@ func FuzzApplyDocumentChanges(f *testing.F) {
 		endLine uint32,
 		endCharacter uint32,
 	) {
-		changes := []lsproto.TextDocumentContentChangePartialOrWholeDocument{
-			partialDocumentChange(startLine, startCharacter, endLine, endCharacter, replacement),
-		}
-		want, wantErr := applyDocumentChangesReference(content, changes)
-		updated, err := applyDocumentChanges(content, changes)
-		if (err != nil) != (wantErr != nil) {
-			t.Fatalf("error mismatch: got %v, want %v", err, wantErr)
-		}
-		if err != nil {
-			if updated != content {
-				t.Fatalf("failed change returned partial content %q, want original %q", updated, content)
+		change := partialDocumentChange(startLine, startCharacter, endLine, endCharacter, replacement)
+		// Exercise both single-edit decoding and an adjacent batch whose
+		// trailing edit can observe an updated line map.
+		for _, changes := range [][]documentChange{
+			{change},
+			{
+				partialDocumentChange(endLine, endCharacter, endLine, endCharacter, replacement),
+				change,
+				partialDocumentChange(startLine, startCharacter, startLine, startCharacter, "x"),
+				partialDocumentChange(endLine, endCharacter, endLine, endCharacter, "!"),
+			},
+		} {
+			want, wantErr := applyDocumentChangesReference(content, changes)
+			updated, err := applyDocumentChanges(content, changes)
+			if (err != nil) != (wantErr != nil) || err != nil && err.Error() != wantErr.Error() {
+				t.Fatalf("error mismatch: got %v, want %v", err, wantErr)
 			}
-			return
-		}
-		if updated != want {
-			t.Fatalf("updated = %q, want %q", updated, want)
-		}
-		if utf8.ValidString(content) && utf8.ValidString(replacement) && !utf8.ValidString(updated) {
-			t.Fatalf("valid inputs produced invalid UTF-8: %q", updated)
+			if updated != want {
+				t.Fatalf("updated = %q, want %q", updated, want)
+			}
+			if utf8.ValidString(content) && utf8.ValidString(replacement) && !utf8.ValidString(updated) {
+				t.Fatalf("valid inputs produced invalid UTF-8: %q", updated)
+			}
 		}
 	})
 }
@@ -1072,6 +1336,64 @@ func BenchmarkApplyDocumentChanges_SingleKeystroke(b *testing.B) {
 			b.Fatal(err)
 		}
 		benchmarkDocumentContent = updated
+	}
+}
+
+func TestInitialDocumentCapacityOverlappingReplacements(t *testing.T) {
+	t.Parallel()
+	const content = "甲乙"
+	replace := []documentChange{
+		partialDocumentChange(0, 0, 0, 2, ""),
+		partialDocumentChange(0, 0, 0, 0, content),
+	}
+	once := initialDocumentCapacity(len(content), nil, replace)
+	repeated := initialDocumentCapacity(len(content), nil, slices.Repeat(replace, 128))
+	if repeated != once {
+		t.Fatalf("replacing the same range repeatedly increased the reservation from %d to %d", once, repeated)
+	}
+}
+
+func TestInitialDocumentCapacityShiftedReplacements(t *testing.T) {
+	t.Parallel()
+	const width, rounds = 64, 128
+	text := strings.Repeat("甲", width)
+	var combined, split []documentChange
+	for line := range uint32(rounds) {
+		combined = append(combined, partialDocumentChange(line, 0, line, width, "\n"+text))
+		split = append(split,
+			partialDocumentChange(line, 0, line, 0, "\n"),
+			partialDocumentChange(line+1, 0, line+1, width, text),
+		)
+	}
+	// Each round adds one newline. Allow room for one full replacement
+	// beyond the final size, regardless of how the edits are grouped.
+	for _, changes := range [][]documentChange{combined, split} {
+		if n := initialDocumentCapacity(len(text), nil, changes); n > len(text)+rounds+len(text) {
+			t.Fatalf("%d edits reserved %d bytes for a %d-byte result", len(changes), n, len(text)+rounds)
+		}
+	}
+}
+
+func TestInitialDocumentCapacityForwardRenames(t *testing.T) {
+	t.Parallel()
+	const rows = 1024
+	size := len("变量名\n") * rows
+	var changes []documentChange
+	for line := range uint32(rows) {
+		changes = append(changes, partialDocumentChange(line, 0, line, 3, "新变量"))
+	}
+	if n := initialDocumentCapacity(size, nil, changes); n > size+len("新变量") {
+		t.Fatalf("equal-width renames reserved %d bytes for a %d-byte result", n, size)
+	}
+}
+
+func TestInitialDocumentCapacityWholeLines(t *testing.T) {
+	t.Parallel()
+	content := "甲\nnext\n"
+	lines := computeLSPLineStartsReference(content)
+	changes := []documentChange{partialDocumentChange(0, 0, 1, 0, "甲!\n")}
+	if n := initialDocumentCapacity(len(content), lines, changes); n != len(content)+1 {
+		t.Fatalf("replacing one line with one extra byte reserved %d bytes, want %d", n, len(content)+1)
 	}
 }
 
@@ -1138,7 +1460,7 @@ func applyShrinking8MiBChanges(t *testing.T, replacement string) [4]string {
 	return out
 }
 
-func TestApplyDocumentChangesReverseBatch33PlusDisjointEdits(t *testing.T) {
+func TestApplyDocumentChangesDisjointReverseEdits(t *testing.T) {
 	t.Parallel()
 
 	for _, editCount := range []int{33, 48} {
@@ -1170,8 +1492,7 @@ func TestApplyDocumentChangesReverseBatch33PlusDisjointEdits(t *testing.T) {
 				t.Fatalf("reference parity mismatch: refErr=%v, match=%v", refErr, got == ref)
 			}
 
-			// Also verify transitioning a >32 promoted span list into the sequential
-			// fallback when a trailing forward edit is appended.
+			// A later forward edit must see the assembled batch.
 			withTrailingForward := append(
 				slices.Clone(changes),
 				partialDocumentChange(uint32(editCount-1), 0, uint32(editCount-1), 4, "tail"),
@@ -1179,7 +1500,7 @@ func TestApplyDocumentChangesReverseBatch33PlusDisjointEdits(t *testing.T) {
 			gotMixed, errMixed := applyDocumentChanges(content, withTrailingForward)
 			wantMixed, wantErrMixed := applyDocumentChangesReference(content, withTrailingForward)
 			if errMixed != nil || wantErrMixed != nil || gotMixed != wantMixed {
-				t.Fatalf("promoted reverse prefix + forward edit mismatch: err=%v, match=%v", errMixed, gotMixed == wantMixed)
+				t.Fatalf("reverse prefix + forward edit mismatch: err=%v, match=%v", errMixed, gotMixed == wantMixed)
 			}
 		})
 	}
@@ -1303,6 +1624,7 @@ func BenchmarkApplyDocumentChanges_LongCJKLine(b *testing.B) {
 		{name: "12KiB_Single", runeCount: 4096, batch: 1},
 		{name: "192KiB_Single", runeCount: 65536, batch: 1},
 		{name: "192KiB_Reverse32", runeCount: 65536, batch: 32},
+		{name: "192KiB_Reverse256", runeCount: 65536, batch: 256},
 	} {
 		content := buildLongCJKLiteralDocument(tc.runeCount)
 		baseCol := uint32(len(`const s = "`) + (tc.runeCount*3)/4)
@@ -1426,7 +1748,41 @@ func TestApplyDocumentChangesForwardLongNonASCIILine(t *testing.T) {
 	}
 }
 
-func TestPrefixSlicedLSPRangeToOffsetsEquivalence(t *testing.T) {
+func TestWriteForwardKeepsIndependentPrefix(t *testing.T) {
+	t.Parallel()
+	content := "abcde"
+	changes := []documentChange{
+		partialDocumentChange(0, 0, 0, 1, "😀"),
+		partialDocumentChange(0, 2, 0, 3, "B"),
+		partialDocumentChange(0, 3, 0, 4, "C"),
+		partialDocumentChange(0, 4, 0, 5, "xyz"),
+		partialDocumentChange(0, 5, 0, 6, "!"),
+	}
+	doc := documentBuffer{source: content}
+	if n := doc.writeForward(changes); n != 3 || doc.text() != "😀BCde" {
+		t.Fatalf("wrote %d edits, got %q", n, doc.text())
+	}
+	if got, err := applyDocumentChanges(content, changes); err != nil || got != "😀BCx!ze" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestPlanReverseEditsKeepsIndependentPrefix(t *testing.T) {
+	t.Parallel()
+	content := "a\nb\nc\nd\n"
+	edits := []documentChange{
+		partialDocumentChange(3, 0, 3, 99, ""),
+		partialDocumentChange(2, 0, 3, 0, ""),
+		partialDocumentChange(1, 0, 2, 0, ""),
+		partialDocumentChange(0, 0, 0, 99, ""),
+	}
+	spans := make([]byteSpan, len(edits))
+	if n := new(lineCursor).planReverseEdits(content, computeLSPLineStarts(content), edits, spans); n != 3 {
+		t.Fatalf("planned %d edits, want the first 3", n)
+	}
+}
+
+func TestPlanReverseEdits(t *testing.T) {
 	t.Parallel()
 
 	documents := []string{
@@ -1441,60 +1797,45 @@ func TestPrefixSlicedLSPRangeToOffsetsEquivalence(t *testing.T) {
 
 	for _, content := range documents {
 		lineStarts := computeLSPLineStarts(content)
-		maxTestLines := uint32(len(lineStarts) + 2)
-		const maxTestCols = uint32(7)
-
-		for prevStart := 0; prevStart <= len(content); prevStart++ {
-			if !hasCleanTrailingUTF8(content, prevStart) {
+		// Resolve the expected offsets with the sequential reference. A
+		// zero-width, empty first edit leaves every byte boundary intact.
+		type endpoint struct {
+			position lsproto.Position
+			offset   int
+			exact    bool
+		}
+		var points []endpoint
+		for line := range uint32(len(lineStarts) + 2) {
+			for column := range uint32(7) {
+				pos := lsproto.Position{Line: line, Character: column}
+				offset := lspUTF16PositionToOffsetReference(content, lineStarts, pos)
+				exact := int(line) < len(lineStarts) && len(utf16.Encode([]rune(content[lineStarts[line]:offset]))) == int(column)
+				points = append(points, endpoint{pos, offset, exact})
+			}
+		}
+		for boundary := 0; boundary <= len(content); boundary++ {
+			pos, ok := byteOffsetToExactLSPPosition(content, lineStarts, boundary)
+			_, lastWidth := utf8.DecodeLastRuneInString(content[:boundary])
+			if !ok || !utf8.ValidString(content[boundary-lastWidth:boundary]) {
 				continue
 			}
-			for sLine := range maxTestLines {
-				for eLine := range maxTestLines {
-					for sChar := range maxTestCols {
-						for eChar := range maxTestCols {
-							r := lsproto.Range{
-								Start: lsproto.Position{Line: sLine, Character: sChar},
-								End:   lsproto.Position{Line: eLine, Character: eChar},
-							}
-
-							fullStart, fullStartExact, fullEnd, fullEndExact := lspRangeToOffsets(content, lineStarts, r)
-							fullOK := fullStart <= prevStart && fullStartExact && fullEnd <= prevStart && fullEndExact
-
-							var gotStart, gotEnd int
-							gotOK := false
-							maxLine := max(r.Start.Line, r.End.Line)
-							if uint64(maxLine) < uint64(len(lineStarts)) {
-								maxLineIdx := int(maxLine)
-								if lineStarts[maxLineIdx] <= prevStart {
-									textLimit := prevStart
-									if maxLineIdx+1 < len(lineStarts) && lineStarts[maxLineIdx+1] < textLimit {
-										textLimit = lineStarts[maxLineIdx+1]
-									}
-									sOff, sEx, eOff, eEx := lspRangeToOffsets(
-										content[:textLimit],
-										lineStarts[:maxLineIdx+1],
-										r,
-									)
-									if sEx && eEx {
-										gotStart, gotEnd, gotOK = sOff, eOff, true
-									}
-								}
-							}
-
-							if gotOK != fullOK || (gotOK && (gotStart != fullStart || gotEnd != fullEnd)) {
-								t.Fatalf(
-									"prefix lookup mismatch on %q prevStart=%d range=%+v: got (%d,%d,%v), full (%d,%d,%v)",
-									content, prevStart, r, gotStart, gotEnd, gotOK, fullStart, fullEnd, fullOK,
-								)
-							}
-						}
+			first := partialDocumentChange(pos.Line, pos.Character, pos.Line, pos.Character, "")
+			for _, start := range points {
+				for _, end := range points {
+					second := partialDocumentChange(start.position.Line, start.position.Character, end.position.Line, end.position.Character, "Y")
+					edits := []documentChange{first, second}
+					spans := make([]byteSpan, 2)
+					got := reverseRunLength(edits) == 2 && new(lineCursor).planReverseEdits(content, lineStarts, edits, spans) == 2
+					want := start.offset <= end.offset && (end.offset < boundary || end.offset == boundary && end.exact && (start.exact || start.offset < boundary))
+					want = want && lsproto.ComparePositions(end.position, pos) <= 0
+					if got != want || (got && (spans[0] != (byteSpan{start: boundary, end: boundary}) || spans[1].start != start.offset || spans[1].end != end.offset)) {
+						t.Fatalf("planning %q at %d with %v: got %v %v, want %v [%d,%d)", content, boundary, second.Partial.Range, got, spans, want, start.offset, end.offset)
 					}
 				}
 			}
 		}
 
-		// Also exhaustively check two-edit batches around CRLF mid-split where
-		// both origWasCRLF and nowIsCRLF are true (e.g. "a\r\nb\n" deleting "\nb").
+		// Exercise splitting, forming and preserving CRLF across a splice.
 		for _, firstEdit := range []lsproto.TextDocumentContentChangePartialOrWholeDocument{
 			partialDocumentChange(0, 2, 1, 1, ""),
 			partialDocumentChange(0, 2, 0, 2, "\nx"),
@@ -1666,6 +2007,162 @@ func BenchmarkApplyDocumentChanges_ForwardOverlappingBatch300(b *testing.B) {
 	}
 	if benchmarkDocumentContent != want {
 		b.Fatal("ForwardOverlappingBatch300 output diverged from reference")
+	}
+}
+
+func BenchmarkApplyDocumentChanges_MultilinePaste(b *testing.B) {
+	const rows = 32768
+	for _, tc := range []struct{ name, pair string }{
+		{"LF", "  42,\n  42,\n"},
+		{"CRLF", "  42,\r\n  42,\r\n"},
+		{"Mixed", "  42,\r  42,\n"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			content := "const values = [\n];\n"
+			changes := []documentChange{
+				partialDocumentChange(1, 0, 1, 0, strings.Repeat(tc.pair, rows/2)),
+				partialDocumentChange(rows+1, 0, rows+1, 0, "  123,\n"),
+			}
+			benchmarkDocumentEdits(b, content, changes)
+		})
+	}
+	b.Run("RepeatedBlocks", func(b *testing.B) {
+		content := strings.Repeat("a;\n", rows)
+		var changes []documentChange
+		for i := range uint32(64) {
+			line := 5 + i*3
+			changes = append(changes, partialDocumentChange(line, 0, line, 0, "b;\nb;\n"))
+		}
+		benchmarkDocumentEdits(b, content, changes)
+	})
+}
+
+func BenchmarkApplyDocumentChanges_ForwardRename(b *testing.B) {
+	const rows = 1024
+	content := strings.Repeat("sink.push(value);\n", rows)
+	for _, name := range []string{"send", "append"} {
+		b.Run(name, func(b *testing.B) {
+			var changes []documentChange
+			for line := range uint32(rows) {
+				changes = append(changes, partialDocumentChange(line, 5, line, 9, name))
+			}
+			benchmarkDocumentEdits(b, content, changes)
+		})
+	}
+	b.Run("LateOverlap", func(b *testing.B) {
+		content := strings.Repeat(strings.Repeat("a", 255)+"\n", 4096)
+		benchmarkDocumentEdits(b, content, []documentChange{
+			partialDocumentChange(4095, 0, 4095, 2, "bc"),
+			partialDocumentChange(4095, 5, 4095, 7, "efgh"),
+			partialDocumentChange(4095, 7, 4095, 8, "!"),
+		})
+	})
+}
+
+func BenchmarkApplyDocumentChanges_ForwardRenameLongLine(b *testing.B) {
+	const count = 1024
+	call := `sink.push("` + strings.Repeat("甲", 64) + `");`
+	width := uint32(core.UTF16Len(call))
+	var changes []documentChange
+	for i := range uint32(count) {
+		start := i*width + 5
+		changes = append(changes, partialDocumentChange(0, start, 0, start+4, "send"))
+	}
+	content := strings.Repeat(call, count)
+	b.Run("Disjoint", func(b *testing.B) { benchmarkDocumentEdits(b, content, changes) })
+	b.Run("AfterReverseEdit", func(b *testing.B) {
+		edits := append([]documentChange{partialDocumentChange(1, 0, 1, 1, "Z")}, changes...)
+		benchmarkDocumentEdits(b, content+"\nz", edits)
+	})
+	b.Run("LateOverlap", func(b *testing.B) {
+		at := (count-1)*width + 6
+		benchmarkDocumentEdits(b, content, append(changes, partialDocumentChange(0, at, 0, at+1, "!")))
+	})
+}
+
+func BenchmarkApplyDocumentChanges_MixedReverseRuns(b *testing.B) {
+	content := "// Draft\n" + strings.Repeat("doWork();\n", 32768)
+	changes := []documentChange{partialDocumentChange(0, 3, 0, 8, "Final")}
+	for line := uint32(512); line > 0; line -= 2 {
+		changes = append(changes, partialDocumentChange(line, 0, line, 0, "  "))
+	}
+	benchmarkDocumentEdits(b, content, changes)
+}
+
+func BenchmarkApplyDocumentChanges_AfterBoundaryChange(b *testing.B) {
+	content := strings.Repeat("doWork();\r", 32768)
+	changes := []documentChange{
+		partialDocumentChange(301, 0, 301, 1, "\n"),
+		partialDocumentChange(300, 0, 301, 0, ""),
+	}
+	for line := uint32(256); line > 0; line-- {
+		changes = append(changes, partialDocumentChange(line, 0, line, 0, "  "))
+	}
+	benchmarkDocumentEdits(b, content, changes)
+}
+
+func BenchmarkApplyDocumentChanges_MixedShifts(b *testing.B) {
+	content := strings.Repeat("a", 128<<10)
+	var changes []documentChange
+	for range 128 {
+		changes = append(changes,
+			partialDocumentChange(0, 8, 0, 8, "x"),
+			partialDocumentChange(0, 4, 0, 6, ""),
+			partialDocumentChange(0, 2, 0, 2, "y"),
+		)
+	}
+	benchmarkDocumentEdits(b, content, changes)
+}
+
+func BenchmarkApplyDocumentChanges_SwapFirstLines(b *testing.B) {
+	const rows = 65536
+	content := strings.Repeat("a\nb\n", rows/2)
+	var swaps, distant []documentChange
+	for range 64 {
+		for _, line := range []string{"b\n", "a\n"} {
+			remove := partialDocumentChange(1, 0, 2, 0, "")
+			insert := partialDocumentChange(0, 0, 0, 0, line)
+			swaps = append(swaps, remove, insert)
+			distant = append(distant, partialDocumentChange(rows-1, 0, rows-1, 1, line[:1]), remove, insert)
+		}
+	}
+	b.Run("Swap", func(b *testing.B) { benchmarkDocumentEdits(b, content, swaps) })
+	b.Run("WithDistantEdit", func(b *testing.B) { benchmarkDocumentEdits(b, content, distant) })
+}
+
+func BenchmarkApplyDocumentChanges_SparsePairs(b *testing.B) {
+	const rows = 4096
+	content := strings.Repeat("export const value = compute(123456, 'alpha');\r\n", rows)
+	for _, other := range []uint32{1805, rows - 5} {
+		b.Run(fmt.Sprintf("Gap%d", other-5), func(b *testing.B) {
+			var changes []documentChange
+			for i := range uint32(32) {
+				col := 13 + i
+				changes = append(changes,
+					partialDocumentChange(other, col, other, col, "_"),
+					partialDocumentChange(5, col, 5, col, "_"),
+				)
+			}
+			benchmarkDocumentEdits(b, content, changes)
+		})
+	}
+}
+
+func benchmarkDocumentEdits(b *testing.B, content string, changes []documentChange) {
+	b.Helper()
+	want, err := applyDocumentChangesReference(content, changes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		benchmarkDocumentContent, err = applyDocumentChanges(content, changes)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	if benchmarkDocumentContent != want {
+		b.Fatal("result differs from sequential reference")
 	}
 }
 
