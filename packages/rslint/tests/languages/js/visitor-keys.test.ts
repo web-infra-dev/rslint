@@ -1,4 +1,6 @@
 /** Canonical child order and the independent frame-schema contract. */
+import { readFileSync } from 'node:fs';
+
 import { describe, test, expect } from 'rstack/test';
 import { KEYS as eslintCoreKeys } from 'eslint-visitor-keys';
 
@@ -11,7 +13,42 @@ import {
   FRAME_SCHEMAS,
 } from '../../../src/languages/js/frame-schema.js';
 
+// Go's schema child keys; TestSchemaVisitorKeysMatchNodeContract keeps this
+// file in sync with internal/languages/js/estree.
+const frameVisitorKeys = JSON.parse(
+  readFileSync(
+    new URL(
+      '../../../../../internal/languages/js/estree/testdata/frame_visitor_keys.json',
+      import.meta.url,
+    ),
+    'utf8',
+  ),
+) as {
+  fallbackTypes: string[];
+  visitorKeys: Record<string, string[]>;
+};
+
 describe('canonical visitor keys', () => {
+  test('Go frame child keys follow typescript-eslint', () => {
+    const { fallbackTypes, visitorKeys } = frameVisitorKeys;
+    expect(fallbackTypes).toEqual(
+      Object.keys(FRAME_FALLBACK_CHILD_KEYS).sort(),
+    );
+    for (const [type, keys] of Object.entries(visitorKeys)) {
+      if (fallbackTypes.includes(type)) {
+        // Upstream builds these with deeplyCopy; ESLint's getKeys fallback
+        // reaches exactly the schema fields that hold child nodes.
+        expect(
+          VISITOR_KEYS[type],
+          `${type} now has upstream visitor keys; drop the fallback`,
+        ).toBeUndefined();
+        expect(FRAME_FALLBACK_CHILD_KEYS[type], type).toEqual(keys);
+      } else {
+        expect(VISITOR_KEYS[type], type).toEqual(keys);
+      }
+    }
+  });
+
   test('every frame type has all canonical child fields', () => {
     for (const [type, fields] of FRAME_SCHEMAS) {
       // Types that upstream builds with deeplyCopy have no canonical keys;

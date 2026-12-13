@@ -5,8 +5,8 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -15,11 +15,13 @@ import (
 func TestImportRulesUseModuleRequestAPIs(t *testing.T) {
 	t.Parallel()
 
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot locate request API architecture test")
+	// go test runs in the package directory. Unlike runtime.Caller, this stays
+	// absolute under -trimpath.
+	packageDirectory, wdErr := os.Getwd()
+	if wdErr != nil {
+		t.Fatalf("cannot locate request API architecture test: %v", wdErr)
 	}
-	rulesDir := filepath.Join(filepath.Dir(thisFile), "..", "rules")
+	rulesDir := filepath.Join(packageDirectory, "..", "rules")
 	forbiddenProgramCalls := map[string]bool{
 		"GetResolvedModule":                    true,
 		"GetResolvedModuleFromModuleSpecifier": true,

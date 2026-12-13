@@ -238,6 +238,7 @@ gcflags
 GDSFP
 Geor
 getsp
+Getwd
 gimu
 gimuygimuygimuy
 gimv

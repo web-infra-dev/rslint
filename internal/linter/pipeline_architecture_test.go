@@ -5,8 +5,8 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,11 +20,13 @@ const linterImportPath = "github.com/web-infra-dev/rslint/internal/linter"
 // adapters, transports, and result projections; only internal/linter may
 // coordinate planning, execution, plugin scheduling, and fix application.
 func TestProductLintBoundary(t *testing.T) {
-	_, currentFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("locate architecture test")
+	// go test runs in the package directory. Unlike runtime.Caller, this stays
+	// absolute under -trimpath.
+	packageDirectory, wdErr := os.Getwd()
+	if wdErr != nil {
+		t.Fatalf("locate architecture test: %v", wdErr)
 	}
-	repositoryRoot := filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", ".."))
+	repositoryRoot := filepath.Clean(filepath.Join(packageDirectory, "..", ".."))
 
 	var violations []string
 	for _, scanRoot := range []string{"cmd", "internal"} {
