@@ -196,7 +196,7 @@ rslint --type-check-only .
 | `--type-check`      |     ✓      |        ✓         |                      no                      |
 | `--type-check-only` |     ✗      |        ✓         |                     yes                      |
 
-<sup>\*</sup> Linting emits warnings like `<file> was not found, skipping` and `<file> is ignored because of a matching ignore pattern`. These are suppressed in `--type-check-only`. Ignored files can still receive TypeScript checks if they belong to a checked project; see [What gets type-checked](#what-gets-type-checked).
+<sup>\*</sup> Linting emits warnings like `<file> was not found, skipping`, `<file> is ignored because of a matching ignore pattern`, and `<file> is an unsupported file type, skipping`. These are suppressed in `--type-check-only`. Ignored files can still receive TypeScript checks if they belong to a checked project; see [What gets type-checked](#what-gets-type-checked).
 
 ## Flag matrix
 

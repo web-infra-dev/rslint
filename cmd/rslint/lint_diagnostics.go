@@ -101,13 +101,14 @@ func preferTypeScriptDiagnostic(candidate rule.RuleDiagnostic, current rule.Rule
 
 // allowFileWarningKind categorizes why a CLI-specified file won't have lint
 // rules applied. These are Phase-1 (lint) concepts; Phase 2 (type-check) is
-// not affected by either case (it runs program-wide regardless of CLI scope
-// and rslint ignores).
+// not affected by them (it runs program-wide regardless of CLI scope and
+// rslint ignores).
 type allowFileWarningKind int
 
 const (
 	allowFileNotFound allowFileWarningKind = iota
 	allowFileIgnored
+	allowFileUnsupported
 )
 
 // allowFileWarning is the structured form of a "this CLI-specified file
@@ -129,15 +130,17 @@ func formatAllowFileWarning(w allowFileWarning, currentDirectory tspath.RootedDi
 		return fmt.Sprintf("warning: %s was not found, skipping", rel)
 	case allowFileIgnored:
 		return fmt.Sprintf("warning: %s is ignored because of a matching ignore pattern", rel)
+	case allowFileUnsupported:
+		return fmt.Sprintf("warning: %s is an unsupported file type, skipping", rel)
 	}
 	return ""
 }
 
 // collectAllowFileWarnings maps target-plan explicit-file outcomes to CLI
 // messages. It performs no filesystem or config lookup: target selection has
-// already frozen the file identity, owner, ignore decision, and existence.
-// Program membership is deliberately not consulted because a file outside
-// every tsconfig can still be linted.
+// already frozen the file identity, owner, ignore decision, existence, and
+// extension support. Program membership is deliberately not consulted because
+// a file outside every tsconfig can still be linted.
 //
 // This is a Phase-1 concern only. In --type-check-only mode the lint phase
 // is skipped, so callers MUST gate emission on `!typeCheckOnly` — otherwise
@@ -160,6 +163,10 @@ func collectAllowFileWarnings(
 		}
 		if !outcome.Exists {
 			out = append(out, allowFileWarning{Path: outcome.Path, Kind: allowFileNotFound})
+			continue
+		}
+		if !outcome.Supported {
+			out = append(out, allowFileWarning{Path: outcome.Path, Kind: allowFileUnsupported})
 			continue
 		}
 	}

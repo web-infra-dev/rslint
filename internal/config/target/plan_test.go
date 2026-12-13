@@ -5,6 +5,7 @@ package target
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -290,8 +291,59 @@ func TestTargetPlanPreservesIgnoredBeforeMissingWarningPriority(t *testing.T) {
 		t.Fatalf("plan = %+v", plan)
 	}
 	outcome := plan.ExplicitFileOutcomes[0]
-	if !outcome.Ignored || outcome.Exists {
+	if !outcome.Ignored || outcome.Exists || !outcome.Supported {
 		t.Fatalf("ignored missing outcome = %+v", outcome)
+	}
+}
+
+func TestTargetPlanExplicitFileOutcomesTrackSupported(t *testing.T) {
+	rawRoot := t.TempDir()
+	root := tspath.NormalizePath(rawRoot)
+	for _, relative := range []string{"supported.ts", "README.md", "Makefile", "ignored.md"} {
+		filePath := filepath.Join(rawRoot, filepath.FromSlash(relative))
+		if err := os.WriteFile(filePath, []byte("content\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	supportedPath := tspath.ResolvePath(root, "supported.ts")
+	markdownPath := tspath.ResolvePath(root, "README.md")
+	extensionlessPath := tspath.ResolvePath(root, "Makefile")
+	ignoredMarkdownPath := tspath.ResolvePath(root, "ignored.md")
+	missingMarkdownPath := tspath.ResolvePath(root, "missing.md")
+
+	plan, err := Resolve(withTestGitPolicy(Request{
+		Config: rslintconfig.RslintConfig{
+			{Ignores: []string{"ignored.md"}},
+			{Files: []string{"**/*.md"}},
+		},
+		ConfigDirectory: root,
+		ScanRoot:        root,
+		FS:              osvfs.FS(),
+		Files: freezeFilePathsForTest([]string{
+			supportedPath,
+			markdownPath,
+			extensionlessPath,
+			ignoredMarkdownPath,
+			missingMarkdownPath,
+		}, osvfs.FS()),
+		SingleThreaded: true,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Files) != 1 || plan.Files[0].Path != supportedPath {
+		t.Fatalf("plan.Files = %+v, want only %s", plan.Files, supportedPath)
+	}
+	want := []ExplicitFileOutcome{
+		{Path: supportedPath, Ignored: false, Exists: true, Supported: true},
+		{Path: markdownPath, Ignored: false, Exists: true, Supported: false},
+		{Path: extensionlessPath, Ignored: false, Exists: true, Supported: false},
+		{Path: ignoredMarkdownPath, Ignored: true, Exists: true, Supported: false},
+		{Path: missingMarkdownPath, Ignored: false, Exists: false, Supported: false},
+	}
+	if !slices.Equal(plan.ExplicitFileOutcomes, want) {
+		t.Fatalf("ExplicitFileOutcomes = %+v, want %+v", plan.ExplicitFileOutcomes, want)
 	}
 }
 

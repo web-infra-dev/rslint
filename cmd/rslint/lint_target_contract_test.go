@@ -357,3 +357,75 @@ func TestCLIImportOnlyGapKeepsTypeCheckScope(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIUnsupportedExplicitFileWarnings(t *testing.T) {
+	dir := t.TempDir()
+	writeLintTargetContractFiles(t, dir, map[string]string{
+		"README.md":       "# docs\n",
+		"ignored.md":      "# ignored\n",
+		"docs/guide.md":   "# guide\n",
+		"src/ok.ts":       "export const ok = 1;\n",
+		".gitignore":      "gitignored.md\n",
+		"gitignored.md":   "# gitignored\n",
+	})
+	config := rslintconfig.RslintConfig{
+		{Ignores: []string{"ignored.md"}},
+		{Rules: rslintconfig.Rules{"no-debugger": "error"}},
+	}
+
+	runPositional := func(t *testing.T, positional []string, typeCheckOnly bool, maxWarnings int) (int, string, string) {
+		t.Helper()
+		t.Chdir(dir)
+		args := lintArgs{
+			ConfigCatalog:  explicitConfigCatalogForTest(dir, config),
+			Positional:     positional,
+			Format:         "jsonline",
+			NoColor:        true,
+			SingleThreaded: true,
+			TypeCheckOnly:  typeCheckOnly,
+			MaxWarnings:    maxWarnings,
+			FS:             bundled.WrapFS(cachedvfs.From(osvfs.FS())),
+		}
+		if err := prepareCLIInputs(context.Background(), &args); err != nil {
+			t.Fatal(err)
+		}
+		return runLintCommandForTest(t, dir, args)
+	}
+
+	t.Run("literal unsupported file warns without failing max-warnings", func(t *testing.T) {
+		code, stdout, stderr := runPositional(t, []string{"src/ok.ts", "README.md", "ignored.md", "gitignored.md", "missing.md"}, false, 0)
+		if code != 0 || stdout != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q, want exit 0 with empty stdout", code, stdout, stderr)
+		}
+		for _, want := range []string{
+			"warning: README.md is an unsupported file type, skipping",
+			"warning: ignored.md is ignored because of a matching ignore pattern",
+			"warning: gitignored.md is ignored because of a matching ignore pattern",
+			"warning: missing.md was not found, skipping",
+		} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("stderr missing %q; got %q", want, stderr)
+			}
+		}
+		if strings.Contains(stderr, "ok.ts") {
+			t.Errorf("supported file must not emit warning: %q", stderr)
+		}
+		if strings.Contains(stderr, "ignored.md is an unsupported") || strings.Contains(stderr, "gitignored.md is an unsupported") || strings.Contains(stderr, "missing.md is an unsupported") {
+			t.Errorf("ignored or missing files must not emit unsupported warning: %q", stderr)
+		}
+	})
+
+	t.Run("glob and directory inputs skip unsupported files silently", func(t *testing.T) {
+		code, stdout, stderr := runPositional(t, []string{"*.md", "docs"}, false, -1)
+		if code != 0 || stdout != "" || stderr != "" {
+			t.Fatalf("glob/dir unsupported scan = code=%d stdout=%q stderr=%q, want silent exit 0", code, stdout, stderr)
+		}
+	})
+
+	t.Run("type-check-only suppresses unsupported file warning", func(t *testing.T) {
+		code, stdout, stderr := runPositional(t, []string{"README.md"}, true, -1)
+		if code != 0 || stdout != "" || stderr != "" {
+			t.Fatalf("--type-check-only unsupported file = code=%d stdout=%q stderr=%q, want silent exit 0", code, stdout, stderr)
+		}
+	})
+}

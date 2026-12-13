@@ -8,14 +8,16 @@ import (
 )
 
 // ExplicitFileOutcome records the target-selection facts needed by a caller
-// that reports skipped literal files. Ignored and Exists are deliberately
-// independent: the CLI historically reports an ignored missing path as
-// ignored, so presentation can preserve that priority without re-reading the
-// filesystem or re-running config ownership after the lint plan is frozen.
+// that reports skipped literal files. Ignored, Exists, and Supported are
+// deliberately independent: the CLI reports an ignored path first, then a
+// missing path, then an unsupported file type, so presentation can preserve
+// that priority without re-reading the filesystem or re-running config
+// ownership after the lint plan is frozen.
 type ExplicitFileOutcome struct {
-	Path    string
-	Ignored bool
-	Exists  bool
+	Path      string
+	Ignored   bool
+	Exists    bool
+	Supported bool
 }
 
 type explicitLintTarget struct {
@@ -142,9 +144,10 @@ func (set *explicitLintTargetSet) outcomes() []ExplicitFileOutcome {
 			continue
 		}
 		outcomes = append(outcomes, ExplicitFileOutcome{
-			Path:    filePath,
-			Ignored: target.ignored,
-			Exists:  target.exists,
+			Path:      filePath,
+			Ignored:   target.ignored,
+			Exists:    target.exists,
+			Supported: target.supported,
 		})
 	}
 	return outcomes

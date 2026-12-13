@@ -660,10 +660,10 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			lintResult.ExecutedRules = pipelineResult.ExecutedRules()
 
 			// Emit per-file warnings for CLI-specified files that won't be linted.
-			// Distinguishes "not found on disk" vs "ignored by pattern", aligned
-			// with ESLint v10's warning behavior. Skipped in --type-check-only mode:
-			// these are lint-phase concepts and would mislead users about Phase 2
-			// (which runs program-wide regardless of CLI scope and rslint ignores).
+			// Distinguishes "ignored by pattern", "not found on disk", and
+			// "unsupported file type". Skipped in --type-check-only mode: these are
+			// lint-phase concepts and would mislead users about Phase 2 (which runs
+			// program-wide regardless of CLI scope and rslint ignores).
 			if !typeCheckOnly {
 				warnings := collectAllowFileWarnings(targetPlan.ExplicitFileOutcomes)
 				for _, w := range warnings {
