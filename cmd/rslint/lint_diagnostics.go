@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -101,19 +103,17 @@ func preferTypeScriptDiagnostic(candidate rule.RuleDiagnostic, current rule.Rule
 
 // allowFileWarningKind categorizes why a CLI-specified file won't have lint
 // rules applied. These are Phase-1 (lint) concepts; Phase 2 (type-check) is
-// not affected by either case (it runs program-wide regardless of CLI scope
-// and rslint ignores).
+// not affected by them (it runs program-wide regardless of CLI scope and
+// rslint ignores).
 type allowFileWarningKind int
 
 const (
 	allowFileNotFound allowFileWarningKind = iota
 	allowFileIgnored
+	allowFileUnsupported
 )
 
-// allowFileWarning is the structured form of a "this CLI-specified file
-// won't be linted" diagnostic. Returned by collectAllowFileWarnings so the
-// emission policy (skip in --type-check-only, format with relative paths,
-// etc.) can be unit-tested without capturing stderr.
+// allowFileWarning records why the linter skipped an explicitly requested file.
 type allowFileWarning struct {
 	Path string // absolute, normalized — matches what was put in allowFiles
 	Kind allowFileWarningKind
@@ -124,27 +124,27 @@ type allowFileWarning struct {
 // unknown kinds so callers can safely ignore the empty case.
 func formatAllowFileWarning(w allowFileWarning, currentDirectory tspath.RootedDirectoryPath, cs tspath.CaseSensitivity) string {
 	rel := tspath.ConvertToRelativePath(w.Path, currentDirectory, cs)
+	// Keep each notice on one line even if the path contains terminal controls.
+	if strings.IndexFunc(rel, func(r rune) bool { return !strconv.IsPrint(r) }) >= 0 {
+		rel = strconv.Quote(rel)
+	}
 	switch w.Kind {
 	case allowFileNotFound:
 		return fmt.Sprintf("warning: %s was not found, skipping", rel)
 	case allowFileIgnored:
 		return fmt.Sprintf("warning: %s is ignored because of a matching ignore pattern", rel)
+	case allowFileUnsupported:
+		return fmt.Sprintf("warning: %s is an unsupported file type, skipping", rel)
 	}
 	return ""
 }
 
-// collectAllowFileWarnings maps target-plan explicit-file outcomes to CLI
-// messages. It performs no filesystem or config lookup: target selection has
-// already frozen the file identity, owner, ignore decision, and existence.
-// Program membership is deliberately not consulted because a file outside
-// every tsconfig can still be linted.
+// collectAllowFileWarnings classifies skipped files using the target plan
+// without repeating filesystem or config lookups. A file outside every
+// tsconfig can still be linted, so program membership is irrelevant here.
 //
-// This is a Phase-1 concern only. In --type-check-only mode the lint phase
-// is skipped, so callers MUST gate emission on `!typeCheckOnly` — otherwise
-// users see misleading messages like "is ignored because of a matching
-// ignore pattern" while Phase 2 happily reports type errors for that same
-// file. See website/docs/en/guide/type-checking.md ("type-check is not
-// constrained by `files`/`ignores`").
+// handleLintCommand decides whether to print these notices. --quiet hides
+// them, and --type-check-only skips the lint phase they describe.
 func collectAllowFileWarnings(
 	outcomes []target.ExplicitFileOutcome,
 ) []allowFileWarning {
@@ -154,14 +154,18 @@ func collectAllowFileWarnings(
 
 	var out []allowFileWarning
 	for _, outcome := range outcomes {
-		if outcome.Ignored {
-			out = append(out, allowFileWarning{Path: outcome.Path, Kind: allowFileIgnored})
+		var kind allowFileWarningKind
+		switch {
+		case outcome.Ignored:
+			kind = allowFileIgnored
+		case !outcome.Exists:
+			kind = allowFileNotFound
+		case !outcome.Supported:
+			kind = allowFileUnsupported
+		default:
 			continue
 		}
-		if !outcome.Exists {
-			out = append(out, allowFileWarning{Path: outcome.Path, Kind: allowFileNotFound})
-			continue
-		}
+		out = append(out, allowFileWarning{Path: outcome.Path, Kind: kind})
 	}
 	return out
 }

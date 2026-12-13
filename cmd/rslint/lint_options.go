@@ -121,9 +121,9 @@ Options:
   --type-check-only     Run only TypeScript type checking (skip all lint rules)
   --no-color            Disable colored output
   --force-color         Force colored output
-  --quiet               Report errors only
+  --quiet               Hide lint warnings and file skip notices
   --timing [all|N]      Print a per-rule timing table (all rules, or top N)
-  --max-warnings Int    Number of warnings to trigger nonzero exit code
+  --max-warnings Int    Maximum number of lint warnings before failing
   --rule RULE           Rule override, e.g. 'no-console: error' (repeatable)
   --suppress-all        Record all current lint errors
   --suppress-rule RULE  Record errors for selected rules (repeatable, a,b or "[a,b]")
@@ -195,9 +195,9 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	fs.BoolVar(&help, "h", false, "show help")
 	fs.BoolVar(&args.NoColor, "no-color", false, "disable colored output")
 	fs.BoolVar(&args.ForceColor, "force-color", false, "force colored output")
-	fs.BoolVar(&args.Quiet, "quiet", false, "report errors only")
+	fs.BoolVar(&args.Quiet, "quiet", false, "hide lint warnings and file skip notices")
 	fs.StringVar(&timingValue, "timing", "", "print a per-rule timing table: 'all' or a top rule count")
-	fs.IntVar(&args.MaxWarnings, "max-warnings", -1, "Number of warnings to trigger nonzero exit code")
+	fs.IntVar(&args.MaxWarnings, "max-warnings", -1, "Maximum number of lint warnings before failing")
 
 	fs.StringVar(&args.TraceOut, "trace", "", "file to put trace to")
 	fs.StringVar(&args.CpuprofOut, "cpuprof", "", "file to put cpu profiling to")

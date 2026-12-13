@@ -5,6 +5,7 @@ package target
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -252,7 +253,7 @@ func TestTargetPlanExplicitFileExistenceUsesFrozenIdentity(t *testing.T) {
 	}
 }
 
-func TestExplicitLintTargetSetPreservesVirtualAndLexicalFallback(t *testing.T) {
+func TestTargetPlanPreservesVirtualAndLexicalFallback(t *testing.T) {
 	root := tspath.NormalizePath(t.TempDir())
 	path, canonical := tspath.ResolvePath(root, "source.ts"), tspath.ResolvePath(root, "physical/source.txt")
 	for _, identity := range []rslintconfig.PathIdentity{
@@ -264,10 +265,16 @@ func TestExplicitLintTargetSetPreservesVirtualAndLexicalFallback(t *testing.T) {
 			key = path
 		}
 		fsys := utils.NewOverlayVFS(osvfs.FS(), map[string]string{key: "export {};\n"})
-		set := newExplicitLintTargetSet([]rslintconfig.PathIdentity{identity}, fsys)
-		selected := set.targetsForIdentities([]rslintconfig.PathIdentity{identity})
-		if len(selected) != 1 || !selected[0].selectedBy(root, root, true, nil) {
-			t.Fatalf("virtual explicit target was lost: identity=%+v outcomes=%+v", identity, set.outcomes())
+		plan, err := Resolve(withTestGitPolicy(Request{
+			ConfigDirectory: root,
+			Files:           []rslintconfig.PathIdentity{identity},
+			FS:              fsys,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Files) != 1 || plan.Files[0].Path != path {
+			t.Fatalf("virtual explicit target was lost: identity=%+v outcomes=%+v", identity, plan.ExplicitFileOutcomes)
 		}
 	}
 }
@@ -290,8 +297,53 @@ func TestTargetPlanPreservesIgnoredBeforeMissingWarningPriority(t *testing.T) {
 		t.Fatalf("plan = %+v", plan)
 	}
 	outcome := plan.ExplicitFileOutcomes[0]
-	if !outcome.Ignored || outcome.Exists {
+	if !outcome.Ignored || outcome.Exists || !outcome.Supported {
 		t.Fatalf("ignored missing outcome = %+v", outcome)
+	}
+}
+
+func TestTargetPlanExplicitFileOutcomesTrackSupported(t *testing.T) {
+	root, paths := setupDiscoveryTxtarFixture(t, "explicit-files")
+	pkg := tspath.ResolvePath(root, "pkg")
+	missing := tspath.ResolvePath(pkg, "missing.md")
+	fsys := osvfs.FS()
+	// Only the package has a config. Its negation must not reopen the root README.
+	request := withTestGitPolicy(Request{
+		ConfigMap: map[string]rslintconfig.RslintConfig{
+			pkg: {
+				{Ignores: []string{"ignored.md", "!README.md"}},
+				{Files: []string{"**/*.md"}},
+			},
+		},
+		ConfigDirectory: root,
+		FS:              fsys,
+		Files: freezeFilePathsForTest([]string{
+			paths["pkg/APP.TS"], paths["pkg/README.md"], paths["pkg/ignored.md"],
+			paths["README.md"], paths["Makefile"], paths["node_modules/dep/notes.md"], missing,
+		}, fsys),
+		SingleThreaded: true,
+	})
+	if err := os.Remove(paths[".gitignore"]); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := Resolve(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Files) != 1 || plan.Files[0].Path != paths["pkg/APP.TS"] {
+		t.Fatalf("plan.Files = %+v, want only the supported script", plan.Files)
+	}
+	want := []ExplicitFileOutcome{
+		{Path: paths["pkg/APP.TS"], Exists: true, Supported: true},
+		{Path: paths["pkg/README.md"], Exists: true},
+		{Path: paths["pkg/ignored.md"], Exists: true, Ignored: true},
+		{Path: paths["README.md"], Exists: true, Ignored: true},
+		{Path: paths["Makefile"], Exists: true},
+		{Path: paths["node_modules/dep/notes.md"], Exists: true, Ignored: true},
+		{Path: missing},
+	}
+	if !slices.Equal(plan.ExplicitFileOutcomes, want) {
+		t.Fatalf("ExplicitFileOutcomes = %+v, want %+v", plan.ExplicitFileOutcomes, want)
 	}
 }
 

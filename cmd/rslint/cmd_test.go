@@ -1693,10 +1693,8 @@ func TestShouldShortCircuitMachineOutput_LintModeKeepsRunningOtherwise(t *testin
 
 // --- allowFileWarning ---
 //
-// collectAllowFileWarnings is the structured form of "this CLI file won't
-// be linted" diagnostics. formatAllowFileWarning is the message renderer.
-// We test them separately so the policy (when to emit) and the wording
-// (what the message looks like) are pinned independently.
+// These tests check skip reasons and message formatting separately.
+// CLI tests cover when the notices appear on stderr.
 
 func TestFormatAllowFileWarning_NotFound(t *testing.T) {
 	msg := formatAllowFileWarning(
@@ -1729,6 +1727,28 @@ func TestFormatAllowFileWarning_Ignored(t *testing.T) {
 	}
 	if !strings.Contains(msg, "ignored because of a matching ignore pattern") {
 		t.Errorf("message should reference the ignore pattern, got %q", msg)
+	}
+}
+
+func TestFormatAllowFileWarning_Unsupported(t *testing.T) {
+	msg := formatAllowFileWarning(
+		allowFileWarning{Path: "/work/docs/Project Notes.md", Kind: allowFileUnsupported},
+		tspath.RootedDirectoryPathFromAbsolute("/work"),
+		tspath.CaseSensitive,
+	)
+	if want := "warning: docs/Project Notes.md is an unsupported file type, skipping"; msg != want {
+		t.Fatalf("got %q, want %q", msg, want)
+	}
+}
+
+func TestFormatAllowFileWarning_EscapesControlCharacters(t *testing.T) {
+	msg := formatAllowFileWarning(
+		allowFileWarning{Path: "/work/docs/line\n\x1b[31m.md", Kind: allowFileUnsupported},
+		tspath.RootedDirectoryPathFromAbsolute("/work"),
+		tspath.CaseSensitive,
+	)
+	if want := `warning: "docs/line\n\x1b[31m.md" is an unsupported file type, skipping`; msg != want {
+		t.Fatalf("got %q, want %q", msg, want)
 	}
 }
 
@@ -1981,6 +2001,27 @@ func TestCollectAllowFileWarnings_KeepsLexicalConfigOwnersSeparate(t *testing.T)
 	})
 	if len(warnings) != 1 || warnings[0].Path != targetA || warnings[0].Kind != allowFileIgnored {
 		t.Fatalf("expected only the target owned by config A to be ignored, got %+v", warnings)
+	}
+}
+
+func TestCollectAllowFileWarnings_UnsupportedPriority(t *testing.T) {
+	warnings := collectAllowFileWarnings([]target.ExplicitFileOutcome{
+		{Path: "/ignored.md", Ignored: true, Exists: true},
+		{Path: "/ignored-missing.md", Ignored: true},
+		{Path: "/missing.md"},
+		{Path: "/README.md", Exists: true},
+		{Path: "/Makefile", Exists: true},
+		{Path: "/APP.TS", Exists: true, Supported: true},
+	})
+	want := []allowFileWarning{
+		{Path: "/ignored.md", Kind: allowFileIgnored},
+		{Path: "/ignored-missing.md", Kind: allowFileIgnored},
+		{Path: "/missing.md", Kind: allowFileNotFound},
+		{Path: "/README.md", Kind: allowFileUnsupported},
+		{Path: "/Makefile", Kind: allowFileUnsupported},
+	}
+	if !slices.Equal(warnings, want) {
+		t.Fatalf("warnings = %+v, want %+v", warnings, want)
 	}
 }
 

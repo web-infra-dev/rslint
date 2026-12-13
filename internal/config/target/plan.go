@@ -102,19 +102,7 @@ func Resolve(request Request) (Plan, error) {
 		)
 	}
 	useCaseSensitive := utils.VFSCaseSensitive(request.FS)
-	if explicitFiles != nil {
-		for _, explicitFile := range explicitFiles.byPath {
-			if !explicitFile.evaluated {
-				explicitFile.selectedBy(
-					configDirectory,
-					scanRoot,
-					useCaseSensitive,
-					nil,
-				)
-			}
-		}
-		plan.ExplicitFileOutcomes = explicitFiles.outcomes()
-	}
+	plan.ExplicitFileOutcomes = explicitFiles.outcomes(scanRoot, useCaseSensitive, request.GitPolicy)
 
 	plan.Files = make([]File, 0, len(discoveredFiles))
 	seenCanonical := make(map[string]File, len(discoveredFiles))

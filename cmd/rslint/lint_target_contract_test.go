@@ -357,3 +357,73 @@ func TestCLIImportOnlyGapKeepsTypeCheckScope(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIUnsupportedExplicitFileWarnings(t *testing.T) {
+	dir := txtarfs.MustParseFile(t, "testdata/explicit_files.txtar").Materialize(t, "")
+	t.Chdir(dir)
+	// Project service keeps target planning active even in type-check-only mode.
+	config := rslintconfig.RslintConfig{
+		{Ignores: []string{"ignored.md"}},
+		{
+			LanguageOptions: &rslintconfig.LanguageOptions{ParserOptions: &rslintconfig.ParserOptions{
+				ProjectService: rslintconfig.BoolPtr(true),
+			}},
+			Rules: rslintconfig.Rules{"no-debugger": "error"},
+		},
+	}
+
+	runPositional := func(t *testing.T, positional []string, typeCheckOnly bool) (int, string, string) {
+		t.Helper()
+		args := lintArgs{
+			ConfigCatalog:  explicitConfigCatalogForTest(dir, config),
+			Positional:     positional,
+			Format:         "jsonline",
+			NoColor:        true,
+			SingleThreaded: true,
+			TypeCheck:      typeCheckOnly,
+			TypeCheckOnly:  typeCheckOnly,
+			MaxWarnings:    0,
+			FS:             bundled.WrapFS(cachedvfs.From(osvfs.FS())),
+		}
+		if err := prepareCLIInputs(context.Background(), &args); err != nil {
+			t.Fatal(err)
+		}
+		return runLintCommandForTest(t, dir, args)
+	}
+
+	t.Run("literal unsupported file warns without failing max-warnings", func(t *testing.T) {
+		code, stdout, stderr := runPositional(t, []string{"src/ok.ts", "README.md", "ignored.md", "gitignored.md", "missing.md"}, false)
+		got := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+		slices.Sort(got)
+		want := []string{
+			"warning: README.md is an unsupported file type, skipping",
+			"warning: gitignored.md is ignored because of a matching ignore pattern",
+			"warning: ignored.md is ignored because of a matching ignore pattern",
+			"warning: missing.md was not found, skipping",
+		}
+		if code != 0 || stdout != "" || !slices.Equal(got, want) {
+			t.Fatalf("code=%d stdout=%q stderr=%q, want exit 0 with only %q on stderr", code, stdout, stderr, want)
+		}
+	})
+
+	t.Run("glob and directory inputs skip unsupported files silently", func(t *testing.T) {
+		code, stdout, stderr := runPositional(t, []string{"*.md", "docs"}, false)
+		if code != 0 || stdout != "" || stderr != "" {
+			t.Fatalf("glob/dir unsupported scan = code=%d stdout=%q stderr=%q, want silent exit 0", code, stdout, stderr)
+		}
+	})
+
+	t.Run("a literal overlapping a glob warns once with no lintable targets", func(t *testing.T) {
+		code, stdout, stderr := runPositional(t, []string{"*.md", "README.md"}, false)
+		if code != 0 || stdout != "" || stderr != "warning: README.md is an unsupported file type, skipping\n" {
+			t.Fatalf("overlapping inputs = code=%d stdout=%q stderr=%q, want one notice", code, stdout, stderr)
+		}
+	})
+
+	t.Run("type-check-only suppresses unsupported file warning", func(t *testing.T) {
+		code, stdout, stderr := runPositional(t, []string{"README.md"}, true)
+		if code != 0 || stdout != "" || stderr != "" {
+			t.Fatalf("--type-check-only unsupported file = code=%d stdout=%q stderr=%q, want silent exit 0", code, stdout, stderr)
+		}
+	})
+}

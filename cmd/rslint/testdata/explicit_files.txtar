@@ -1,0 +1,12 @@
+-- README.md --
+# Docs
+-- ignored.md --
+# Ignored
+-- docs/guide.md --
+# Guide
+-- src/ok.ts --
+export const ok = 1;
+-- .gitignore --
+gitignored.md
+-- gitignored.md --
+# Ignored by Git

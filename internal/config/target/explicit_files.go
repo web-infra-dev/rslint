@@ -8,14 +8,16 @@ import (
 )
 
 // ExplicitFileOutcome records the target-selection facts needed by a caller
-// that reports skipped literal files. Ignored and Exists are deliberately
-// independent: the CLI historically reports an ignored missing path as
-// ignored, so presentation can preserve that priority without re-reading the
-// filesystem or re-running config ownership after the lint plan is frozen.
+// that reports skipped literal files. Ignored, Exists, and Supported are
+// deliberately independent: the CLI reports an ignored path first, then a
+// missing path, then an unsupported file type, so presentation can preserve
+// that priority without re-reading the filesystem or re-running config
+// ownership after the lint plan is frozen.
 type ExplicitFileOutcome struct {
-	Path    string
-	Ignored bool
-	Exists  bool
+	Path      string
+	Ignored   bool
+	Exists    bool
+	Supported bool
 }
 
 type explicitLintTarget struct {
@@ -37,29 +39,20 @@ func (target *explicitLintTarget) selectedBy(
 	configDirectory string,
 	scanRoot string,
 	useCaseSensitive bool,
-	matcher *rslintconfig.TargetMatcher,
+	matcher rslintconfig.TargetMatcher,
 ) bool {
-	if target == nil {
-		return false
-	}
 	if !target.evaluated {
-		target.selected = !target.scanned
+		match := matcher.MatchFile(target.target.Identity())
+		target.selected = !target.scanned || match.Selected()
 		target.target.ConfigDirectory = tspath.NormalizePath(configDirectory)
-		target.ignored = rslintconfig.IsDefaultExcludedPath(
+		target.ignored = match.GloballyIgnored() || rslintconfig.IsDefaultExcludedPath(
 			target.target.Path,
 			scanRoot,
 			useCaseSensitive,
 		)
-		if matcher != nil {
-			match := matcher.MatchFile(target.target.Identity())
-			target.selected = target.selected || match.Selected()
-			if match.GloballyIgnored() {
-				target.ignored = true
-			}
-			if target.supported && target.exists && !target.ignored {
-				target.target.match = new(rslintconfig.TargetMatch)
-				*target.target.match = match
-			}
+		if target.supported && target.exists && !target.ignored {
+			target.target.match = new(rslintconfig.TargetMatch)
+			*target.target.match = match
 		}
 		target.evaluated = true
 	}
@@ -131,7 +124,7 @@ func (set *explicitLintTargetSet) targetsForPaths(filePaths []string) []*explici
 	return targets
 }
 
-func (set *explicitLintTargetSet) outcomes() []ExplicitFileOutcome {
+func (set *explicitLintTargetSet) outcomes(scanRoot string, useCaseSensitive bool, gitPolicy *rslintconfig.GitPolicy) []ExplicitFileOutcome {
 	if set == nil || len(set.requestedPaths) == 0 {
 		return nil
 	}
@@ -141,10 +134,18 @@ func (set *explicitLintTargetSet) outcomes() []ExplicitFileOutcome {
 		if target == nil || target.scanned {
 			continue
 		}
+		ignored := target.ignored
+		if !target.evaluated {
+			// No config owns this literal. Default exclusions and the captured
+			// Git rules still apply, without admitting the file as a lint target.
+			ignored = rslintconfig.IsDefaultExcludedPath(filePath, scanRoot, useCaseSensitive) ||
+				gitPolicy.IgnoresFile(target.target.Identity())
+		}
 		outcomes = append(outcomes, ExplicitFileOutcome{
-			Path:    filePath,
-			Ignored: target.ignored,
-			Exists:  target.exists,
+			Path:      filePath,
+			Ignored:   ignored,
+			Exists:    target.exists,
+			Supported: target.supported,
 		})
 	}
 	return outcomes

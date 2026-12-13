@@ -1177,7 +1177,68 @@ describe('CLI lint target contracts', () => {
     }
   });
 
-  test('explicit file outcomes distinguish syntax, ignored, and missing files', async () => {
+  test('quiet hides skip notices and still counts only lint warnings', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'rslint-cli-quiet-'));
+    try {
+      await writeFixture(root, {
+        '.gitignore': 'README.md\ngenerated*.ts\n',
+        'README.md': '# Root\n',
+        'NOTES.md': '# Notes\n',
+        'generated.ts': 'debugger;\n',
+        'pkg/rslint.config.mjs': `export default [{ rules: { 'no-debugger': 'warn' } }];\n`,
+        'pkg/index.ts': 'debugger;\n',
+        'pkg/README.md': '# Package\n',
+      });
+
+      const args = [
+        '--type-check',
+        'pkg/index.ts',
+        'pkg/README.md',
+        'README.md',
+        'NOTES.md',
+        'generated.ts',
+        'generated-missing.ts',
+        'missing.ts',
+      ];
+      const result = await runCLI(root, ['--max-warnings', '1', ...args]);
+      expect(result.code).toBe(0);
+      expect(parseDiagnostics(result.stdout).map((d) => d.ruleName)).toEqual([
+        'no-debugger',
+      ]);
+      expect(result.stderr.trim().split(/\r?\n/).sort()).toEqual([
+        'warning: NOTES.md is an unsupported file type, skipping',
+        'warning: README.md is ignored because of a matching ignore pattern',
+        'warning: generated-missing.ts is ignored because of a matching ignore pattern',
+        'warning: generated.ts is ignored because of a matching ignore pattern',
+        'warning: missing.ts was not found, skipping',
+        'warning: pkg/README.md is ignored because of a matching ignore pattern',
+      ]);
+
+      const quiet = await runCLI(root, [
+        '--quiet',
+        '--max-warnings',
+        '1',
+        ...args,
+      ]);
+      expect(quiet).toEqual({ code: 0, stdout: '', stderr: '' });
+
+      const overLimit = await runCLI(root, [
+        '--quiet',
+        '--max-warnings',
+        '0',
+        ...args,
+      ]);
+      expect(overLimit.code).toBe(1);
+      expect(overLimit.stdout).toBe('');
+      expect(overLimit.stderr.trim()).toBe(
+        'Rslint found too many warnings (maximum: 0).',
+      );
+    } finally {
+      await cleanupTempDir(root);
+    }
+  });
+
+  test('explicit file outcomes distinguish syntax, ignored, missing, and unsupported files', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'rslint-cli-files-'));
     try {
       await writeFixture(root, {
@@ -1185,10 +1246,12 @@ describe('CLI lint target contracts', () => {
   files: ['**/*.ts'],
   rules: { 'no-debugger': 'error' },
 }];\n`,
-        '.gitignore': 'rslint.config.mjs\nignored.ts\n',
+        '.gitignore': 'rslint.config.mjs\nignored.ts\nignored.md\n',
         'outside-files.js': 'debugger;\nconst = ;\n',
         'linted.ts': 'debugger;\n',
         'ignored.ts': 'debugger;\n',
+        'README.md': '# hello\n',
+        'ignored.md': '# ignored\n',
       });
 
       const result = await runCLI(root, [
@@ -1198,6 +1261,9 @@ describe('CLI lint target contracts', () => {
         'linted.ts',
         'ignored.ts',
         'missing.ts',
+        'README.md',
+        'ignored.md',
+        'missing.md',
       ]);
       const diagnostics = parseDiagnostics(result.stdout);
       expect(result.code).toBe(1);
@@ -1220,8 +1286,26 @@ describe('CLI lint target contracts', () => {
         'ignored.ts is ignored because of a matching ignore pattern',
       );
       expect(result.stderr).toContain('missing.ts was not found, skipping');
+      expect(result.stderr).toContain(
+        'README.md is an unsupported file type, skipping',
+      );
+      expect(result.stderr).toContain(
+        'ignored.md is ignored because of a matching ignore pattern',
+      );
+      expect(result.stderr).toContain('missing.md was not found, skipping');
+      expect(result.stderr).not.toContain('ignored.md is an unsupported');
+      expect(result.stderr).not.toContain('missing.md is an unsupported');
       expect(result.stderr).not.toContain('outside-files.js');
       expect(result.stderr).not.toContain('linted.ts');
+
+      const globResult = await runCLI(root, [
+        '--config',
+        'rslint.config.mjs',
+        '*.md',
+      ]);
+      expect(globResult.code).toBe(0);
+      expect(globResult.stdout).toBe('');
+      expect(globResult.stderr).not.toContain('warning:');
     } finally {
       await cleanupTempDir(root);
     }

@@ -23,6 +23,8 @@ If `files` is omitted, the entry cascades across files selected by the config's 
 
 Lint targets are selected from the CLI or API target range and are limited to Rslint's supported script extensions. Rslint always includes its default extension baseline and adds other supported candidates selected by explicit `files` entries unless the same entry's `ignores` excludes them. A `files` selector cannot make an unsupported source extension lintable.
 
+When you pass an existing, non-ignored file with an unsupported extension or no extension to the [CLI](/guide/cli#file-and-directory-arguments), Rslint skips it and warns on stderr unless you use `--quiet` or `--type-check-only`. Directory scans, quoted globs, and the JavaScript API skip unsupported files silently.
+
 The implicit default baseline is:
 
 - `.js`
