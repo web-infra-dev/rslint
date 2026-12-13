@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -149,7 +150,7 @@ func TestNoUnpublishedBinSchema(t *testing.T) {
 		map[string]any{"convertPath": []any{map[string]any{"include": []any{"src/**"}, "replace": []any{"pattern", false}}}},
 		map[string]any{"convertPath": []any{map[string]any{"include": []any{"src/**"}}}},
 	} {
-		if err := NoUnpublishedBinRule.Schema.Validate(rule.NormalizeOptions(options)); err == nil {
+		if err := ruleschema.Validate(NoUnpublishedBinRule.Schema, rule.NormalizeOptions(options)); err == nil {
 			t.Errorf("accepted invalid options %#v", options)
 		}
 	}
@@ -169,7 +170,7 @@ func TestNoUnpublishedBinSchema(t *testing.T) {
 			[]any{map[string]any{"include": []any{"src/["}, "exclude": []any{"("}, "replace": []any{test.pattern, "["}}},
 		} {
 			options := []any{map[string]any{"convertPath": conversion}}
-			if err := NoUnpublishedBinRule.Schema.Validate(options); (err == nil) != test.valid {
+			if err := ruleschema.Validate(NoUnpublishedBinRule.Schema, options); (err == nil) != test.valid {
 				t.Errorf("convertPath %#v: error = %v, want valid = %v", conversion, err, test.valid)
 			}
 		}

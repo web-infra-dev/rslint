@@ -26,6 +26,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -107,7 +108,7 @@ func installRuleCatalogForTest(s *Server, configs ...config.RslintConfig) {
 				if _, builtIn := base.Lookup(ruleName); builtIn {
 					continue
 				}
-				prefix := rule.Namespace(ruleName)
+				prefix := ruleruntime.Namespace(ruleName)
 				if prefix == "" {
 					continue
 				}
@@ -119,9 +120,9 @@ func installRuleCatalogForTest(s *Server, configs ...config.RslintConfig) {
 			}
 		}
 	}
-	plugins := make([]rule.ESLintPluginMetadata, 0, len(pluginsByPrefix))
+	plugins := make([]ruleruntime.ESLintPluginMetadata, 0, len(pluginsByPrefix))
 	for prefix, names := range pluginsByPrefix {
-		plugin := rule.ESLintPluginMetadata{Prefix: prefix, RuleNames: make([]string, 0, len(names))}
+		plugin := ruleruntime.ESLintPluginMetadata{Prefix: prefix, RuleNames: make([]string, 0, len(names))}
 		for name := range names {
 			plugin.RuleNames = append(plugin.RuleNames, name)
 		}

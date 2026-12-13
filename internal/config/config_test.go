@@ -10,6 +10,7 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -573,7 +574,7 @@ func TestValidateConfigECMAVersion(t *testing.T) {
 func TestConfiguredRulesPropagatesLanguageOptions(t *testing.T) {
 	t.Parallel()
 
-	catalog := rule.NewCatalog(rule.Rule{Name: "probe"})
+	catalog := ruleruntime.NewCatalog(rule.Rule{Name: "probe"})
 	configured, _ := ResolveEnabledRules(catalog, RslintConfig{{
 		LanguageOptions: &LanguageOptions{Raw: map[string]any{
 			"ecmaVersion": float64(16),

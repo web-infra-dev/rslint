@@ -29,6 +29,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -523,12 +524,12 @@ class Foo {}
 		t.Fatal(err)
 	}
 
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	reports := 0
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithReporter(NoUnsafeDeclarationMergingRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
 		reports++
 	})

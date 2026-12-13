@@ -31,7 +31,7 @@ type ExportLookup struct {
 // ResolveExportLookup resolves source from ctx.SourceFile once for repeated
 // Find queries. It is equivalent to calling FindExport for each name.
 func ResolveExportLookup(ctx rule.RuleContext, source modules.Source) ExportLookup {
-	if !ctx.Program().IsValid() || ctx.SourceFile == nil {
+	if !program.FromContext(&ctx).IsValid() || ctx.SourceFile == nil {
 		return ExportLookup{}
 	}
 	return IndexFor(ctx).ResolveExportLookup(ctx, source)
@@ -39,7 +39,7 @@ func ResolveExportLookup(ctx rule.RuleContext, source modules.Source) ExportLook
 
 // ResolveExportLookup resolves source using an existing ModuleIndex for ctx.
 func (index *ModuleIndex) ResolveExportLookup(ctx rule.RuleContext, source modules.Source) ExportLookup {
-	sourceProgram := ctx.Program()
+	sourceProgram := program.FromContext(&ctx)
 	if index == nil || !sourceProgram.IsValid() || ctx.SourceFile == nil {
 		return ExportLookup{}
 	}
@@ -213,10 +213,10 @@ func (builder *exportBuilder) findExportInResolvedFile(link exportLink, local *l
 // eslint-plugin-import's "imports == null" branch.
 // HasDefaultExport checks the effective view of an authored import.
 func HasDefaultExport(ctx rule.RuleContext, source modules.Source) (bool, bool) {
-	if !ctx.Program().IsValid() || ctx.SourceFile == nil || source.Specifier() == nil || !ast.IsStringLiteralLike(source.Specifier()) {
+	if !program.FromContext(&ctx).IsValid() || ctx.SourceFile == nil || source.Specifier() == nil || !ast.IsStringLiteralLike(source.Specifier()) {
 		return false, false
 	}
-	builder := newExportBuilder(IndexFor(ctx), ctx.Program())
+	builder := newExportBuilder(IndexFor(ctx), program.FromContext(&ctx))
 	builder.defaultImport = true
 	return hasExport(ctx.SourceFile, source, defaultExportName, builder)
 }
@@ -226,10 +226,10 @@ func HasDefaultExport(ctx rule.RuleContext, source modules.Source) (bool, bool) 
 // when the target is unresolved or is not an ES module.
 // HasExport checks an export against the request's effective view.
 func HasExport(ctx rule.RuleContext, source modules.Source, exportName string) (bool, bool) {
-	if !ctx.Program().IsValid() || ctx.SourceFile == nil || source.Specifier() == nil || !ast.IsStringLiteralLike(source.Specifier()) {
+	if !program.FromContext(&ctx).IsValid() || ctx.SourceFile == nil || source.Specifier() == nil || !ast.IsStringLiteralLike(source.Specifier()) {
 		return false, false
 	}
-	return hasExport(ctx.SourceFile, source, exportName, newExportBuilder(IndexFor(ctx), ctx.Program()))
+	return hasExport(ctx.SourceFile, source, exportName, newExportBuilder(IndexFor(ctx), program.FromContext(&ctx)))
 }
 
 // exportKey identifies one (file, name) lookup, so a re-export chain that

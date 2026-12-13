@@ -1523,7 +1523,7 @@ func isTopLevelScope(node *ast.Node) bool {
 }
 
 type referencedInfo struct {
-	refs           *rule.RefStore
+	refs           rule.RefStore
 	symbols        map[*ast.Symbol]bool
 	shorthandNames map[string]bool // names used in shorthand property assignments
 }

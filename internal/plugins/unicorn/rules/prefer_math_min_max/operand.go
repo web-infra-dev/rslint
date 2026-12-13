@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
@@ -685,7 +686,7 @@ func (a *operandAnalyzer) isNamedBuiltin(
 				if symbol == nil || !options.TargetTypeNames.Has(symbol.Name()) {
 					return false
 				}
-				program := a.ctx.Program()
+				program := lintprogram.FromContext(a.ctx)
 				return program == nil || typeutil.IsSymbolFromDefaultLibrary(program, symbol)
 			},
 			NonTargetSymbolLessTypeFlags: checker.TypeFlagsObject,

@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
@@ -271,12 +272,12 @@ func TestUnicodeBomExtras(t *testing.T) {
 func TestUnicodeBomSchema(t *testing.T) {
 	t.Parallel()
 
-	assert.NilError(t, UnicodeBomRule.Schema.Validate([]any{"always"}))
-	assert.NilError(t, UnicodeBomRule.Schema.Validate([]any{"never"}))
-	assert.NilError(t, UnicodeBomRule.Schema.Validate([]any{}))
-	assert.Assert(t, UnicodeBomRule.Schema.Validate([]any{"sometimes"}) != nil,
+	assert.NilError(t, ruleschema.Validate(UnicodeBomRule.Schema, []any{"always"}))
+	assert.NilError(t, ruleschema.Validate(UnicodeBomRule.Schema, []any{"never"}))
+	assert.NilError(t, ruleschema.Validate(UnicodeBomRule.Schema, []any{}))
+	assert.Assert(t, ruleschema.Validate(UnicodeBomRule.Schema, []any{"sometimes"}) != nil,
 		"the schema must reject a mode that is neither always nor never")
-	assert.Assert(t, UnicodeBomRule.Schema.Validate([]any{"never", "never"}) != nil,
+	assert.Assert(t, ruleschema.Validate(UnicodeBomRule.Schema, []any{"never", "never"}) != nil,
 		"the schema must reject a second option")
 }
 

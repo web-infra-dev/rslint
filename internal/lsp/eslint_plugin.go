@@ -16,7 +16,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/linter"
-	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -31,9 +31,9 @@ const methodTypeService = lsproto.Method("rslint/typeService")
 // empty object-form plugin rule name is not resolvable in Go, even though the
 // CLI and API historically accepted the same metadata.
 func deriveLSPRuleCatalog(
-	base *rule.Catalog,
+	base *ruleruntime.Catalog,
 	plugins []config.EslintPluginEntry,
-) (*rule.Catalog, []string) {
+) (*ruleruntime.Catalog, []string) {
 	filtered := make([]config.EslintPluginEntry, 0, len(plugins))
 	for _, plugin := range plugins {
 		ruleNames := make([]string, 0, len(plugin.RuleNames))

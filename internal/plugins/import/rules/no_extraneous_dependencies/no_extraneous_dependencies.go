@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
@@ -30,7 +31,7 @@ var NoExtraneousDependenciesRule = rule.Rule{
 	Name:   "import/no-extraneous-dependencies",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !ctx.Program().IsValid() {
+		if !program.FromContext(&ctx).IsValid() {
 			return nil
 		}
 		var opts map[string]any
@@ -39,7 +40,7 @@ var NoExtraneousDependenciesRule = rule.Rule{
 		}
 		cwd := ctx.ProcessCurrentDirectory()
 		if cwd == "" {
-			cwd = ctx.Program().CurrentDirectory()
+			cwd = program.FromContext(&ctx).CurrentDirectory()
 		}
 		deps := readDependencies(ctx, opts["packageDir"], cwd)
 		var allowed [5]bool
@@ -169,7 +170,7 @@ func readDependencies(ctx rule.RuleContext, configured any, cwd string) dependen
 	}
 	explicit := len(dirs) > 0
 	if !explicit {
-		dirs = []string{ctx.Program().NearestPackageJSONDirectory(tspath.GetDirectoryPath(ctx.SourceFile.FileName().AsString()))}
+		dirs = []string{program.FromContext(&ctx).NearestPackageJSONDirectory(tspath.GetDirectoryPath(ctx.SourceFile.FileName().AsString()))}
 	}
 	for _, dir := range dirs {
 		if dir == "" {
@@ -179,7 +180,7 @@ func readDependencies(ctx rule.RuleContext, configured any, cwd string) dependen
 		rootedFile, ok := tspath.TryRootedFilePathFromAbsolute(file)
 		var text string
 		if ok {
-			text, ok = ctx.Program().FS().ReadFile(rootedFile)
+			text, ok = program.FromContext(&ctx).FS().ReadFile(rootedFile)
 		}
 		if !ok {
 			if explicit && len(dirs) == 1 {
@@ -221,12 +222,12 @@ func readDependencies(ctx rule.RuleContext, configured any, cwd string) dependen
 func realPackageName(ctx rule.RuleContext, resolved string) string {
 	dir := tspath.GetDirectoryPath(resolved)
 	for dir != "" {
-		root := ctx.Program().NearestPackageJSONDirectory(dir)
+		root := program.FromContext(&ctx).NearestPackageJSONDirectory(dir)
 		if root == "" {
 			return ""
 		}
 		if rootedPkg, ok := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(root, "package.json")); ok {
-			if text, ok := ctx.Program().FS().ReadFile(rootedPkg); ok {
+			if text, ok := program.FromContext(&ctx).FS().ReadFile(rootedPkg); ok {
 				var pkg struct {
 					Name string `json:"name"`
 				}

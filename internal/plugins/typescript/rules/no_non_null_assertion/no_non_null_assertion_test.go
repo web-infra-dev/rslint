@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -456,12 +457,12 @@ func runNoNonNullAssertionWithDemand(
 	t.Helper()
 
 	sourceFile := parseNoNonNullAssertionSource(code)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	diagnostics := make([]rule.RuleDiagnostic, 0, 6)
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithDiagnosticConsumer(
 		NoNonNullAssertionRule.Name,
 		rule.SeverityError,

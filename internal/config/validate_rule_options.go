@@ -8,6 +8,8 @@ import (
 	"sync"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 )
 
 // RuleOptionsError describes one configured rule whose options failed
@@ -47,7 +49,7 @@ func (e ResolvedRuleOptionsError) Error() string {
 func ValidateResolvedRuleOptions(
 	configsByOwner map[string]RslintConfig,
 	config RslintConfig,
-	catalog *rule.Catalog,
+	catalog *ruleruntime.Catalog,
 ) (map[string]RslintConfig, RslintConfig, []ResolvedRuleOptionsError) {
 	if configsByOwner == nil {
 		normalized, optionErrors := ValidateRuleOptions(config, catalog)
@@ -102,11 +104,11 @@ func ValidateResolvedRuleOptions(
 // while they wait on the same [rule.Schema] compile.
 //
 // Validation is also where schema-declared `default` values are filled in,
-// exactly like ajv's `useDefaults` in ESLint. [rule.Schema.Validate] mutates
+// exactly like ajv's `useDefaults` in ESLint. [ruleschema.Validate] mutates
 // maps and slices in place, so every options-bearing work item receives a deep
 // copy of its complete raw rule value first. This makes arbitrary aliases
 // between entries safe without serializing independent schema validation.
-func ValidateRuleOptions(config RslintConfig, catalog *rule.Catalog) (RslintConfig, []RuleOptionsError) {
+func ValidateRuleOptions(config RslintConfig, catalog *ruleruntime.Catalog) (RslintConfig, []RuleOptionsError) {
 	if catalog == nil {
 		panic("rule catalog is required")
 	}
@@ -180,9 +182,9 @@ func ValidateRuleOptions(config RslintConfig, catalog *rule.Catalog) (RslintConf
 	compileErrors := make([]error, len(schemas))
 	emptyOptionsErrors := make([]error, len(schemas))
 	parallelRuleOptionsWork(len(schemas), func(index int) {
-		_, compileErrors[index] = schemas[index].Compile()
+		_, compileErrors[index] = ruleschema.Compile(schemas[index])
 		if compileErrors[index] == nil && schemaNeedsEmptyOptionsValidation[index] {
-			emptyOptionsErrors[index] = schemas[index].Validate(nil)
+			emptyOptionsErrors[index] = ruleschema.Validate(schemas[index], nil)
 		}
 	})
 
@@ -209,7 +211,7 @@ func ValidateRuleOptions(config RslintConfig, catalog *rule.Catalog) (RslintConf
 			results[index].err = fmt.Errorf("internal error: cloned rule value has unexpected type %T", item.ruleValue)
 			return
 		}
-		results[index].err = item.schema.Validate(clonedValue[1:])
+		results[index].err = ruleschema.Validate(item.schema, clonedValue[1:])
 		if results[index].err == nil {
 			results[index].ruleValue = clonedValue
 		}

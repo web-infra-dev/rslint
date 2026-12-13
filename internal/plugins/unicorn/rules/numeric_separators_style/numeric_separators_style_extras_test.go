@@ -12,6 +12,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/numeric_separators_style"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -105,7 +107,7 @@ func TestNumericSeparatorsStyleSchema(t *testing.T) {
 		{map[string]any{"number": map[string]any{"groupLength": 0}}},
 		{map[string]any{"number": map[string]any{"fractionGroupLength": 0}}},
 	} {
-		if err := numeric_separators_style.NumericSeparatorsStyleRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(numeric_separators_style.NumericSeparatorsStyleRule.Schema, options); err == nil {
 			t.Errorf("invalid options accepted: %#v", options)
 		}
 	}
@@ -151,12 +153,12 @@ func lintNumericLiterals(t *testing.T, code string, demand rule.EditDemand) []ru
 	t.Helper()
 	const filename = "/input.js"
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(filename), PathKey: tspath.PathKey(filename)}, code, core.ScriptKindJS)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithDiagnosticConsumer(numeric_separators_style.NumericSeparatorsStyleRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 		Demand: demand,
 		Report: func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },

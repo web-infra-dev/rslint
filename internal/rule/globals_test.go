@@ -6,28 +6,27 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestGlobalsCopiedViewsKeepFileConfiguration(t *testing.T) {
 	t.Parallel()
 
 	options := LanguageOptions{ECMAVersion: 5, SourceType: "commonjs"}
-	init, _, options := ResolveLanguageDefaults("first.cjs", options)
+	init := CommonJSGlobalsInit()
 	declarations := []InlineGlobal{{
-		Name: "custom", Access: utils.GlobalAccessOff,
+		Name: "custom", Access: GlobalAccessOff,
 		NameRanges: []core.TextRange{core.NewTextRange(10, 16), core.NewTextRange(30, 36)},
 	}}
 	original := NewGlobals(options, init,
-		map[string]utils.GlobalAccess{"custom": utils.GlobalAccessReadonly},
-		map[string]utils.GlobalAccess{"custom": utils.GlobalAccessOff}, declarations)
+		map[string]GlobalAccess{"custom": GlobalAccessReadonly},
+		map[string]GlobalAccess{"custom": GlobalAccessOff}, declarations)
 	copied := original
 	access := original.Access
 	options = LanguageOptions{ECMAVersion: 2026, SourceType: "module"}
-	init, _, options = ResolveLanguageDefaults("second.mjs", options)
+	init = GlobalsInit{}
 	original = NewGlobals(options, init,
-		map[string]utils.GlobalAccess{"custom": utils.GlobalAccessWritable}, nil, nil)
-	if access("custom") != utils.GlobalAccessOff {
+		map[string]GlobalAccess{"custom": GlobalAccessWritable}, nil, nil)
+	if access("custom") != GlobalAccessOff {
 		t.Fatal("a captured view changed when the original was reassigned")
 	}
 
@@ -35,15 +34,15 @@ func TestGlobalsCopiedViewsKeepFileConfiguration(t *testing.T) {
 		name         string
 		view         Globals
 		version      int
-		require      utils.GlobalAccess
-		custom       utils.GlobalAccess
+		require      GlobalAccess
+		custom       GlobalAccess
 		declarations []InlineGlobal
 	}{
-		{"zero", Globals{}, LatestECMAScriptVersion, utils.GlobalAccessUnset, utils.GlobalAccessUnset, nil},
-		{"first file", copied, 5, utils.GlobalAccessReadonly, utils.GlobalAccessOff, declarations},
-		{"another rule in first file", copied, 5, utils.GlobalAccessReadonly, utils.GlobalAccessOff, declarations},
-		{"second file", original, 2026, utils.GlobalAccessUnset, utils.GlobalAccessWritable, nil},
-		{"empty declarations", NewGlobals(LanguageOptions{}, GlobalsInit{}, nil, nil, []InlineGlobal{}), LatestECMAScriptVersion, utils.GlobalAccessUnset, utils.GlobalAccessUnset, []InlineGlobal{}},
+		{"zero", Globals{}, LatestECMAScriptVersion, GlobalAccessUnset, GlobalAccessUnset, nil},
+		{"first file", copied, 5, GlobalAccessReadonly, GlobalAccessOff, declarations},
+		{"another rule in first file", copied, 5, GlobalAccessReadonly, GlobalAccessOff, declarations},
+		{"second file", original, 2026, GlobalAccessUnset, GlobalAccessWritable, nil},
+		{"empty declarations", NewGlobals(LanguageOptions{}, GlobalsInit{}, nil, nil, []InlineGlobal{}), LatestECMAScriptVersion, GlobalAccessUnset, GlobalAccessUnset, []InlineGlobal{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -62,7 +61,7 @@ func TestGlobalsCopiedViewsKeepFileConfiguration(t *testing.T) {
 			seed := map[string]bool{"custom": true, "require": true, "unrelated": true}
 			test.view.ApplyTo(seed)
 			// An unmentioned custom name remains part of the caller's seed.
-			wantCustom := test.custom != utils.GlobalAccessOff
+			wantCustom := test.custom != GlobalAccessOff
 			if seed["custom"] != wantCustom || seed["require"] != test.require.IsDeclared() || !seed["unrelated"] {
 				t.Errorf("ApplyTo() did not preserve the file's globals: %v", seed)
 			}
@@ -153,16 +152,16 @@ func TestECMAScriptGlobalsMatchESLint10_8(t *testing.T) {
 func TestGlobalsPrecedenceMatrix(t *testing.T) {
 	t.Parallel()
 
-	levels := []utils.GlobalAccess{
-		utils.GlobalAccessUnset,
-		utils.GlobalAccessOff,
-		utils.GlobalAccessReadonly,
-		utils.GlobalAccessWritable,
+	levels := []GlobalAccess{
+		GlobalAccessUnset,
+		GlobalAccessOff,
+		GlobalAccessReadonly,
+		GlobalAccessWritable,
 	}
 	for _, name := range []string{"Promise", "customGlobal"} {
-		language := utils.GlobalAccessUnset
+		language := GlobalAccessUnset
 		if name == "Promise" {
-			language = utils.GlobalAccessReadonly
+			language = GlobalAccessReadonly
 		}
 		for _, configAccess := range levels {
 			for _, inlineAccess := range levels {
@@ -171,15 +170,15 @@ func TestGlobalsPrecedenceMatrix(t *testing.T) {
 				globals := NewGlobals(LanguageOptions{ECMAVersion: 2015}, GlobalsInit{}, config, inline, nil)
 
 				wantConfigured := language
-				if configAccess != utils.GlobalAccessUnset {
+				if configAccess != GlobalAccessUnset {
 					wantConfigured = configAccess
 				}
 				wantFinal := wantConfigured
-				if inlineAccess != utils.GlobalAccessUnset {
+				if inlineAccess != GlobalAccessUnset {
 					wantFinal = inlineAccess
 				}
 				wantOverride := configAccess
-				if inlineAccess != utils.GlobalAccessUnset {
+				if inlineAccess != GlobalAccessUnset {
 					wantOverride = inlineAccess
 				}
 
@@ -209,8 +208,8 @@ func TestGlobalsApplyToGatesSeededECMAScriptNames(t *testing.T) {
 	globals := NewGlobals(
 		LanguageOptions{ECMAVersion: 5},
 		GlobalsInit{},
-		map[string]utils.GlobalAccess{"customGlobal": utils.GlobalAccessReadonly},
-		map[string]utils.GlobalAccess{"JSON": utils.GlobalAccessOff},
+		map[string]GlobalAccess{"customGlobal": GlobalAccessReadonly},
+		map[string]GlobalAccess{"JSON": GlobalAccessOff},
 		nil,
 	)
 	dst := map[string]bool{
@@ -238,7 +237,7 @@ func TestGlobalsApplyToCanRestoreOlderEditionNameFromConfig(t *testing.T) {
 	globals := NewGlobals(
 		LanguageOptions{ECMAVersion: 5},
 		GlobalsInit{},
-		map[string]utils.GlobalAccess{"Promise": utils.GlobalAccessReadonly},
+		map[string]GlobalAccess{"Promise": GlobalAccessReadonly},
 		nil,
 		nil,
 	)
@@ -256,32 +255,31 @@ func TestGlobalsApplyToCanRestoreOlderEditionNameFromConfig(t *testing.T) {
 func TestLanguageDefaultsPrecedenceAndApplyTo(t *testing.T) {
 	t.Parallel()
 
-	globalsInit, _, _ := ResolveLanguageDefaults("/repo/file.cjs", LanguageOptions{})
 	globals := NewGlobals(
 		LanguageOptions{},
-		globalsInit,
-		map[string]utils.GlobalAccess{
-			"exports": utils.GlobalAccessReadonly,
-			"require": utils.GlobalAccessOff,
+		CommonJSGlobalsInit(),
+		map[string]GlobalAccess{
+			"exports": GlobalAccessReadonly,
+			"require": GlobalAccessOff,
 		},
-		map[string]utils.GlobalAccess{
-			"module":  utils.GlobalAccessWritable,
-			"require": utils.GlobalAccessWritable,
+		map[string]GlobalAccess{
+			"module":  GlobalAccessWritable,
+			"require": GlobalAccessWritable,
 		},
 		nil,
 	)
 
-	wantLanguage := map[string]utils.GlobalAccess{
-		"exports": utils.GlobalAccessWritable,
-		"global":  utils.GlobalAccessReadonly,
-		"module":  utils.GlobalAccessReadonly,
-		"require": utils.GlobalAccessReadonly,
+	wantLanguage := map[string]GlobalAccess{
+		"exports": GlobalAccessWritable,
+		"global":  GlobalAccessReadonly,
+		"module":  GlobalAccessReadonly,
+		"require": GlobalAccessReadonly,
 	}
-	wantFinal := map[string]utils.GlobalAccess{
-		"exports": utils.GlobalAccessReadonly,
-		"global":  utils.GlobalAccessReadonly,
-		"module":  utils.GlobalAccessWritable,
-		"require": utils.GlobalAccessWritable,
+	wantFinal := map[string]GlobalAccess{
+		"exports": GlobalAccessReadonly,
+		"global":  GlobalAccessReadonly,
+		"module":  GlobalAccessWritable,
+		"require": GlobalAccessWritable,
 	}
 	for name, want := range wantLanguage {
 		if got := globals.LanguageAccess(name); got != want {
@@ -320,17 +318,16 @@ func TestLanguageDefaultsPrecedenceAndApplyTo(t *testing.T) {
 func TestLanguageDefaultsCanBeDisabled(t *testing.T) {
 	t.Parallel()
 
-	globalsInit, _, _ := ResolveLanguageDefaults("file.cjs", LanguageOptions{})
 	globals := NewGlobals(
 		LanguageOptions{},
-		globalsInit,
-		map[string]utils.GlobalAccess{"require": utils.GlobalAccessReadonly},
-		map[string]utils.GlobalAccess{"require": utils.GlobalAccessOff},
+		CommonJSGlobalsInit(),
+		map[string]GlobalAccess{"require": GlobalAccessReadonly},
+		map[string]GlobalAccess{"require": GlobalAccessOff},
 		nil,
 	)
 	dst := map[string]bool{"require": true}
 	globals.ApplyTo(dst)
-	if globals.Access("require") != utils.GlobalAccessOff || dst["require"] {
+	if globals.Access("require") != GlobalAccessOff || dst["require"] {
 		t.Fatal("final inline off did not remove the CommonJS require global")
 	}
 }
@@ -338,8 +335,7 @@ func TestLanguageDefaultsCanBeDisabled(t *testing.T) {
 func TestLanguageDefaultsDoNotLeakThroughApplyToSeed(t *testing.T) {
 	t.Parallel()
 
-	globalsInit, _, _ := ResolveLanguageDefaults("file.js", LanguageOptions{})
-	globals := NewGlobals(LanguageOptions{}, globalsInit, nil, nil, nil)
+	globals := NewGlobals(LanguageOptions{}, GlobalsInit{}, nil, nil, nil)
 	dst := map[string]bool{
 		"exports": true,
 		"global":  true,
@@ -359,9 +355,9 @@ func TestLanguageDefaultsDoNotLeakThroughApplyToSeed(t *testing.T) {
 	}
 }
 
-func accessMap(name string, access utils.GlobalAccess) map[string]utils.GlobalAccess {
-	if access == utils.GlobalAccessUnset {
+func accessMap(name string, access GlobalAccess) map[string]GlobalAccess {
+	if access == GlobalAccessUnset {
 		return nil
 	}
-	return map[string]utils.GlobalAccess{name: access}
+	return map[string]GlobalAccess{name: access}
 }

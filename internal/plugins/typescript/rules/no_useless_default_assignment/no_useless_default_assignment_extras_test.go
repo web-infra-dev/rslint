@@ -17,6 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -51,10 +52,10 @@ func TestNoUselessDefaultAssignmentEditDemand(t *testing.T) {
 			options := rule_tester.ResolveTestCaseOptions(t, &NoUselessDefaultAssignmentRule, nil)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var diagnostics []rule.RuleDiagnostic
-				ctx := (rule.RuleContext{
+				ctx := lintprogram.BindContext(rule.RuleContext{
 					SourceFile: sf, TypeChecker: tc,
-					DisableManager: rule.NewDisableManager(sf, rule.NewCommentStore(sf)),
-				}).WithProgram(lintprogram.NewFromCompiler(p)).WithDiagnosticConsumer(
+					DisableManager: ruleruntime.NewDisableManager(sf, ruleruntime.NewCommentStore(sf)),
+				}, lintprogram.NewFromCompiler(p)).WithDiagnosticConsumer(
 					NoUselessDefaultAssignmentRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 						Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
 					})

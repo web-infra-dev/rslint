@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -272,11 +273,11 @@ func TestNoUnusedVarsIgnorePatternSchema(t *testing.T) {
 		"destructuredArrayIgnorePattern",
 	} {
 		invalid := []any{map[string]any{option: "("}}
-		if err := NoUnusedVarsRule.Schema.Validate(invalid); err == nil {
+		if err := ruleschema.Validate(NoUnusedVarsRule.Schema, invalid); err == nil {
 			t.Errorf("expected an invalid %s regex to fail schema validation", option)
 		}
 		valid := []any{map[string]any{option: "^_"}}
-		if err := NoUnusedVarsRule.Schema.Validate(valid); err != nil {
+		if err := ruleschema.Validate(NoUnusedVarsRule.Schema, valid); err != nil {
 			t.Errorf("expected a valid %s regex to pass schema validation, got: %v", option, err)
 		}
 	}

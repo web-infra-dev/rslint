@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 // autofixNativeCache carries immutable, AST-detached native rule and type-check
@@ -96,7 +97,7 @@ func (rec *autofixFileRecord) begin(
 	return consumer, prog.WithExternalReadTracker(tracker), tracker
 }
 
-func (rec *autofixFileRecord) finish(sourceBOM *rule.SourceBOM, tracker *program.ExternalReadTracker) bool {
+func (rec *autofixFileRecord) finish(sourceBOM *ruleruntime.SourceBOM, tracker *program.ExternalReadTracker) bool {
 	if !rec.canReplay(tracker) {
 		rec.diagnostics = nil
 		rec.pureCandidate = false
@@ -232,7 +233,7 @@ func (c *autofixNativeCache) matchProject(
 		}
 		path := fp.file.FileName().AsString()
 		if projectTargetPath(targetPath, path) != cached.targetPath || c.isChangedPath(cached.targetPath) ||
-			(cached.bomObserved && rule.NewSourceBOM(plan.program.FS(), path).Value() != cached.hadBOM) {
+			(cached.bomObserved && ruleruntime.NewSourceBOM(plan.program.FS(), path).Value() != cached.hadBOM) {
 			return nil
 		}
 	}
@@ -259,7 +260,7 @@ func (c *autofixNativeCache) matchPureSyntaxFile(
 		entry.metadata != file.metadata {
 		return nil
 	}
-	if entry.bomObserved && rule.NewSourceBOM(prog.FS(), rawPath).Value() != entry.hadBOM {
+	if entry.bomObserved && ruleruntime.NewSourceBOM(prog.FS(), rawPath).Value() != entry.hadBOM {
 		return nil
 	}
 	return entry
@@ -293,7 +294,7 @@ func (slot *autofixProgramSlot) shouldRecord(index int) bool {
 	return slot != nil && !slot.discard.Load() && (slot.record.project != (program.ProjectKey{}) || slot.record.files[index].pureCandidate)
 }
 
-func (slot *autofixProgramSlot) finishFile(index int, bom *rule.SourceBOM, tracker *program.ExternalReadTracker) {
+func (slot *autofixProgramSlot) finishFile(index int, bom *ruleruntime.SourceBOM, tracker *program.ExternalReadTracker) {
 	if !slot.record.files[index].finish(bom, tracker) && slot.record.project != (program.ProjectKey{}) {
 		slot.discard.Store(true)
 	}

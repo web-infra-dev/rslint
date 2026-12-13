@@ -15,6 +15,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/no_hooks"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -347,7 +348,7 @@ describe("suite", () => {
 
 func TestNoHooksAllowSchema(t *testing.T) {
 	valid := []any{map[string]any{"allow": []any{"beforeEach", "afterAll"}}}
-	if err := no_hooks.NoHooksRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(no_hooks.NoHooksRule.Schema, valid); err != nil {
 		t.Errorf("expected hook names to pass schema validation, got: %v", err)
 	}
 
@@ -369,7 +370,7 @@ func TestNoHooksAllowSchema(t *testing.T) {
 		},
 	}
 	for _, tc := range invalidCases {
-		if err := no_hooks.NoHooksRule.Schema.Validate(tc.config); err == nil {
+		if err := ruleschema.Validate(no_hooks.NoHooksRule.Schema, tc.config); err == nil {
 			t.Errorf("%s: expected schema validation to fail", tc.name)
 		}
 	}

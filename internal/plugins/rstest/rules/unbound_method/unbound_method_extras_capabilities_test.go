@@ -140,7 +140,7 @@ func probeCapabilities(t *testing.T, ctx rule.RuleContext) {
 			case "promise", "thenable":
 				typ := ctx.TypeChecker.GetTypeAtLocation(node.Name())
 				wantPromise := node.Name().Text() == "promise"
-				if typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typ) != wantPromise || !utils.IsThenableType(ctx.TypeChecker, node.Name(), typ) {
+				if typeutil.IsPromiseLike(lintprogram.FromContext(&ctx), ctx.TypeChecker, typ) != wantPromise || !utils.IsThenableType(ctx.TypeChecker, node.Name(), typ) {
 					t.Error("Promise/thenable type capability mismatch")
 				}
 				seen[node.Name().Text()] = true

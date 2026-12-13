@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
@@ -685,7 +686,7 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 				return false
 			}
 			objectType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, callee.Expression())
-			return typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, objectType)
+			return typeutil.IsPromiseLike(program.FromContext(&ctx), ctx.TypeChecker, objectType)
 		}
 
 		checkArguments := func(

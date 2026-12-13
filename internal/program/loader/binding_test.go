@@ -14,12 +14,13 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	importNamedRule "github.com/web-infra-dev/rslint/internal/plugins/import/rules/named"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	noDebuggerRule "github.com/web-infra-dev/rslint/internal/rules/no_debugger"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
-func testRuleCatalog() *rule.Catalog {
-	return rule.NewCatalog(
+func testRuleCatalog() *ruleruntime.Catalog {
+	return ruleruntime.NewCatalog(
 		rule.Rule{Name: "no-console", Schema: rule.EmptyArraySchema},
 		noDebuggerRule.NoDebuggerRule,
 		importNamedRule.NamedRule,

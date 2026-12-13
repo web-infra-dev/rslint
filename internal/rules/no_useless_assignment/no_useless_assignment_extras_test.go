@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -2930,12 +2931,12 @@ func TestNoUselessAssignmentReporting(t *testing.T) {
 		t.Run(fmt.Sprint(demand), func(t *testing.T) {
 			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/reporting.ts", PathKey: "/reporting.ts"}, source, core.ScriptKindTS)
 			binder.BindSourceFile(sf)
-			_, init, _ := rule.ResolveLanguageDefaults("/reporting.ts", rule.LanguageOptions{})
-			comments := rule.NewCommentStore(sf)
+			_, init, _ := ruleruntime.ResolveLanguageDefaults("/reporting.ts", rule.LanguageOptions{})
+			comments := ruleruntime.NewCommentStore(sf)
 			ctx := rule.RuleContext{
 				SourceFile:     sf,
-				Refs:           rule.NewRefStore(sf, &core.CompilerOptions{}, nil, init),
-				DisableManager: rule.NewDisableManager(sf, comments),
+				Refs:           ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, init),
+				DisableManager: ruleruntime.NewDisableManager(sf, comments),
 			}
 			var diagnostics []rule.RuleDiagnostic
 			ctx = ctx.WithDiagnosticConsumer(NoUselessAssignmentRule.Name, rule.SeverityWarning, rule.DiagnosticConsumer{

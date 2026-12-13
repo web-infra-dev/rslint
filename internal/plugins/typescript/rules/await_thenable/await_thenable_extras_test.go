@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -594,12 +595,12 @@ func runAwaitThenableWithDemand(t *testing.T, code string, demand rule.EditDeman
 	}
 	typeChecker, release := program.GetTypeCheckerForFile(context.Background(), source)
 	defer release()
-	comments := rule.NewCommentStore(source)
+	comments := ruleruntime.NewCommentStore(source)
 	var diagnostics []rule.RuleDiagnostic
-	ctx := (rule.RuleContext{
+	ctx := lintprogram.BindContext(rule.RuleContext{
 		SourceFile: source, TypeChecker: typeChecker, Comments: comments,
-		DisableManager: rule.NewDisableManager(source, comments),
-	}).WithProgram(lintprogram.NewFromCompiler(program)).WithDiagnosticConsumer(
+		DisableManager: ruleruntime.NewDisableManager(source, comments),
+	}, lintprogram.NewFromCompiler(program)).WithDiagnosticConsumer(
 		"@typescript-eslint/await-thenable", rule.SeverityError, rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },

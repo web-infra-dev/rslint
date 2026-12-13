@@ -1,6 +1,61 @@
 package rule
 
-import "github.com/web-infra-dev/rslint/internal/utils"
+import "github.com/microsoft/TypeScript/tsc/shim/core"
+
+// InlineGlobal describes one name declared by `/* global */` comments.
+// Access is the name's final inline setting after all comments are applied.
+// NameRanges contains one exact name range per comment that mentions the name,
+// in source order. Repeating a name within one comment still contributes only
+// its first range, matching ESLint's comment metadata.
+type InlineGlobal struct {
+	Name       string
+	Access     GlobalAccess
+	NameRanges []core.TextRange
+}
+
+// languageGlobal is one global supplied by the resolved language defaults,
+// independently of authored languageOptions.globals.
+type languageGlobal struct {
+	name   string
+	access GlobalAccess
+}
+
+// GlobalsInit is immutable initialization data supplied to Globals by the
+// resolved language defaults. Its zero value supplies no additional names.
+//
+// The backing entries are package-owned static data. Callers must treat values
+// returned by [CommonJSGlobalsInit] or ruleruntime.ResolveLanguageDefaults as
+// read-only.
+type GlobalsInit struct {
+	entries []languageGlobal
+}
+
+// Access returns the language-default access for name, or GlobalAccessUnset if
+// this init supplies no entry for name.
+func (i GlobalsInit) Access(name string) GlobalAccess {
+	for _, entry := range i.entries {
+		if entry.name == name {
+			return entry.access
+		}
+	}
+	return GlobalAccessUnset
+}
+
+// languageGlobalCatalog is the set ApplyTo must gate even when the resolved
+// defaults supply no entry. This prevents a caller-provided seed (or a reused
+// destination map) from leaking one source's defaults into another.
+var languageGlobalCatalog = []languageGlobal{
+	{name: "exports", access: GlobalAccessWritable},
+	{name: "global", access: GlobalAccessReadonly},
+	{name: "module", access: GlobalAccessReadonly},
+	{name: "require", access: GlobalAccessReadonly},
+}
+
+// CommonJSGlobalsInit returns the immutable GlobalsInit supplying CommonJS
+// globals (exports, global, module, require).
+func CommonJSGlobalsInit() GlobalsInit {
+	return GlobalsInit{entries: languageGlobalCatalog}
+}
 
 // LatestECMAScriptVersion is the edition selected by ESLint's `latest`
 // language option. Keep this and ecmaScriptGlobalIntroducedIn aligned with the
@@ -117,8 +172,8 @@ type Globals struct {
 type globalsData struct {
 	languageOptions    LanguageOptions
 	init               GlobalsInit
-	configOverrides    map[string]utils.GlobalAccess
-	inlineOverrides    map[string]utils.GlobalAccess
+	configOverrides    map[string]GlobalAccess
+	inlineOverrides    map[string]GlobalAccess
 	inlineDeclarations []InlineGlobal
 }
 
@@ -138,8 +193,8 @@ func (g Globals) view() *globalsData {
 func NewGlobals(
 	languageOptions LanguageOptions,
 	init GlobalsInit,
-	configOverrides map[string]utils.GlobalAccess,
-	inlineOverrides map[string]utils.GlobalAccess,
+	configOverrides map[string]GlobalAccess,
+	inlineOverrides map[string]GlobalAccess,
 	inlineDeclarations []InlineGlobal,
 ) Globals {
 	return Globals{data: &globalsData{
@@ -161,16 +216,16 @@ func (g Globals) EffectiveECMAVersion() int {
 // ECMAScript edition and resolved language defaults. The resolved defaults
 // compose after edition globals, matching ESLint's default config.
 // Wrapper-local bindings belong to RefStore instead.
-func (g Globals) LanguageAccess(name string) utils.GlobalAccess {
+func (g Globals) LanguageAccess(name string) GlobalAccess {
 	data := g.view()
-	if access := data.init.access(name); access != utils.GlobalAccessUnset {
+	if access := data.init.Access(name); access != GlobalAccessUnset {
 		return access
 	}
 	introduced, ok := ecmaScriptGlobalIntroducedIn[name]
 	if ok && introduced <= data.languageOptions.EffectiveECMAVersion() {
-		return utils.GlobalAccessReadonly
+		return GlobalAccessReadonly
 	}
-	return utils.GlobalAccessUnset
+	return GlobalAccessUnset
 }
 
 // IsECMAScriptGlobalName reports whether name belongs to any ECMAScript
@@ -185,13 +240,13 @@ func (Globals) IsECMAScriptGlobalName(name string) bool {
 
 // ConfigOverride returns only the access authored in
 // languageOptions.globals. It does not include language or inline globals.
-func (g Globals) ConfigOverride(name string) utils.GlobalAccess {
+func (g Globals) ConfigOverride(name string) GlobalAccess {
 	return g.view().configOverrides[name]
 }
 
 // Override returns the final explicitly authored access: an inline setting
 // wins over languageOptions.globals. It excludes implicit language defaults.
-func (g Globals) Override(name string) utils.GlobalAccess {
+func (g Globals) Override(name string) GlobalAccess {
 	data := g.view()
 	if access, ok := data.inlineOverrides[name]; ok {
 		return access
@@ -201,7 +256,7 @@ func (g Globals) Override(name string) utils.GlobalAccess {
 
 // ConfiguredAccess returns the effective access before inline comments are
 // applied. This matches ESLint's internal configGlobals value for a name.
-func (g Globals) ConfiguredAccess(name string) utils.GlobalAccess {
+func (g Globals) ConfiguredAccess(name string) GlobalAccess {
 	if access, ok := g.view().configOverrides[name]; ok {
 		return access
 	}
@@ -210,7 +265,7 @@ func (g Globals) ConfiguredAccess(name string) utils.GlobalAccess {
 
 // Access returns the final effective access for name. Inline comments win over
 // languageOptions.globals, which wins over resolved language and edition defaults.
-func (g Globals) Access(name string) utils.GlobalAccess {
+func (g Globals) Access(name string) GlobalAccess {
 	if access, ok := g.view().inlineOverrides[name]; ok {
 		return access
 	}

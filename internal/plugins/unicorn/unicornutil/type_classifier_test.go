@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
@@ -130,7 +131,7 @@ declare const plainString: string;
 
 	ctx := rule.RuleContext{
 		SourceFile: sourceFile,
-		Refs:       rule.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, rule.RefStoreInit{}),
+		Refs:       ruleruntime.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, ruleruntime.RefStoreInit{}),
 	}
 	options := TypeClassifierOptions{
 		TargetTypeNames: utils.NewSetFromItems("number"),
@@ -184,7 +185,7 @@ function run(formatter, opts, limit) {
 
 	ctx := rule.RuleContext{
 		SourceFile: sourceFile,
-		Refs:       rule.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, rule.RefStoreInit{}),
+		Refs:       ruleruntime.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, ruleruntime.RefStoreInit{}),
 	}
 	params := make(map[string]*ast.Node)
 	var collect func(*ast.Node) bool

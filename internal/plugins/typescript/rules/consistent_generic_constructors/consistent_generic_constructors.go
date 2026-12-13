@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -40,7 +41,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	sourceFile := ctx.SourceFile
 	text := sourceFile.Text()
 	isolatedDeclarations := false
-	if program := ctx.Program(); program != nil {
+	if program := lintprogram.FromContext(&ctx); program != nil {
 		if compilerOptions := program.Options(); compilerOptions != nil {
 			isolatedDeclarations = compilerOptions.IsolatedDeclarations.IsTrue()
 		}

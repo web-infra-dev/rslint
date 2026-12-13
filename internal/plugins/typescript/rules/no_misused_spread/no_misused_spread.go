@@ -215,7 +215,7 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 
 		checkArrayOrCallSpread := func(node *ast.Node) {
 			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node.AsSpreadElement().Expression)
-			if !typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, ctx.Program()) && isString(t) {
+			if !typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, program.FromContext(&ctx)) && isString(t) {
 				ctx.ReportNode(node, buildNoStringSpreadMessage())
 			}
 		}
@@ -235,7 +235,7 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 		getMapSpreadSuggestions := func(node *ast.Node, argument *ast.Node, t *checker.Type) []rule.RuleSuggestion {
 			// TODO(port): do we need this loop?
 			for _, t := range utils.UnionTypeParts(t) {
-				if !isMap(ctx.Program(), ctx.TypeChecker, t) {
+				if !isMap(program.FromContext(&ctx), ctx.TypeChecker, t) {
 					return []rule.RuleSuggestion{}
 				}
 			}
@@ -276,11 +276,11 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 		checkObjectSpread := func(node *ast.Node, argument *ast.Node) {
 			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, argument)
 
-			if typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, ctx.Program()) {
+			if typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, program.FromContext(&ctx)) {
 				return
 			}
 
-			if isPromise(ctx.Program(), ctx.TypeChecker, t) {
+			if isPromise(program.FromContext(&ctx), ctx.TypeChecker, t) {
 				ctx.ReportNodeWithSuggestions(node, buildNoPromiseSpreadInObjectMessage(), rule.RuleSuggestion{
 					Message:  buildAddAwaitMessage(),
 					FixesArr: insertAwaitFix(ast.SkipParentheses(argument)),
@@ -295,7 +295,7 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			if isMap(ctx.Program(), ctx.TypeChecker, t) {
+			if isMap(program.FromContext(&ctx), ctx.TypeChecker, t) {
 				ctx.ReportNodeWithSuggestions(node, buildNoMapSpreadInObjectMessage(), getMapSpreadSuggestions(node, argument, t)...)
 
 				return

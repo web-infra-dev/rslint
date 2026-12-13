@@ -56,7 +56,7 @@ func unwrapToValue(node *ast.Node) *ast.Node {
 }
 
 type globalReferenceChecker struct {
-	refs          *rule.RefStore
+	refs          rule.RefStore
 	sourceFile    *ast.SourceFile
 	bindingsReady bool
 	mayShadowNaN  bool

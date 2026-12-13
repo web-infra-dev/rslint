@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
@@ -28,7 +29,7 @@ var NoTopLevelAwaitRule = rule.Rule{
 		if ignoreBin && strings.HasPrefix(ctx.SourceFile.Text(), "#!/usr/bin/env") {
 			return nil
 		}
-		program := ctx.Program()
+		program := lintprogram.FromContext(&ctx)
 		fileName := ctx.SourceFile.FileName().AsString()
 		if program == nil || fileName == "<input>" {
 			return nil

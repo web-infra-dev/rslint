@@ -1,4 +1,4 @@
-package rule
+package ruleruntime
 
 import (
 	"reflect"
@@ -8,10 +8,11 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-func parseInlineGlobalsForTest(t *testing.T, source string) (map[string]utils.GlobalAccess, []InlineGlobal) {
+func parseInlineGlobalsForTest(t *testing.T, source string) (map[string]utils.GlobalAccess, []rule.InlineGlobal) {
 	t.Helper()
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.ts",
@@ -21,7 +22,7 @@ func parseInlineGlobalsForTest(t *testing.T, source string) (map[string]utils.Gl
 	return ParseInlineGlobals(sourceFile, NewCommentStore(sourceFile))
 }
 
-func assertInlineGlobals(t *testing.T, source string, got []InlineGlobal, want []struct {
+func assertInlineGlobals(t *testing.T, source string, got []rule.InlineGlobal, want []struct {
 	name      string
 	access    utils.GlobalAccess
 	positions []int

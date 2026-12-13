@@ -34,6 +34,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -476,7 +477,7 @@ func TestNoArrayConstructorEmptyParserLibDivergence(t *testing.T) {
 		Rules: rslintconfig.Rules{"no-array-constructor": "error"},
 	}}
 	configuredRules, merged := rslintconfig.ResolveEnabledRules(
-		rule.NewCatalog(NoArrayConstructorRule),
+		ruleruntime.NewCatalog(NoArrayConstructorRule),
 		config,
 		sourceFile.FileName().AsString(),
 		root.Dir,
@@ -782,12 +783,12 @@ func parseNoArrayConstructorSourceWithKind(fileName string, source string, scrip
 }
 
 func lintParsedNoArrayConstructor(sourceFile *ast.SourceFile, demand rule.EditDemand) []rule.RuleDiagnostic {
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithDiagnosticConsumer(NoArrayConstructorRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 		Demand: demand,
 		Report: func(diagnostic rule.RuleDiagnostic) {

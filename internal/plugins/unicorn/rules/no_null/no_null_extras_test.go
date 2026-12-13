@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	no_null "github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_null"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -218,12 +219,12 @@ func lintNoNullWithDemand(t testing.TB, source string, demand rule.EditDemand) r
 		FileName: "/edit-demand.ts",
 		PathKey:  "/edit-demand.ts",
 	}, source, core.ScriptKindTS)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	diagnostics := make([]rule.RuleDiagnostic, 0, 1)
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithDiagnosticConsumer(
 		no_null.NoNullRule.Name,
 		rule.SeverityError,

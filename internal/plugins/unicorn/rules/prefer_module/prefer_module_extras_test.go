@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_module"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -566,17 +567,17 @@ func TestPreferModuleArtifactsFollowDemand(t *testing.T) {
 			for name := range commonJSGlobals() {
 				globals[name] = utils.GlobalAccessReadonly
 			}
-			init, refsInit, language := rule.ResolveLanguageDefaults(test.filename, rule.LanguageOptions{})
+			init, refsInit, language := ruleruntime.ResolveLanguageDefaults(test.filename, rule.LanguageOptions{})
 			demands := []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll}
 			diagnostics := make([]rule.RuleDiagnostic, len(demands))
 			for index, demand := range demands {
-				comments := rule.NewCommentStore(file)
+				comments := ruleruntime.NewCommentStore(file)
 				var found []rule.RuleDiagnostic
 				ctx := rule.RuleContext{
 					SourceFile: file, Comments: comments,
-					Refs:           rule.NewRefStore(file, &core.CompilerOptions{}, nil, refsInit),
+					Refs:           ruleruntime.NewRefStore(file, &core.CompilerOptions{}, nil, refsInit),
 					Globals:        rule.NewGlobals(language, init, globals, nil, nil),
-					DisableManager: rule.NewDisableManager(file, comments),
+					DisableManager: ruleruntime.NewDisableManager(file, comments),
 				}.WithDiagnosticConsumer(prefer_module.PreferModuleRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 					Demand: demand, Report: func(d rule.RuleDiagnostic) { found = append(found, d) },
 				})

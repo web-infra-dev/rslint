@@ -1,6 +1,7 @@
 package nodeutil
 
 import (
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
@@ -18,7 +19,7 @@ func ConfiguredNodeVersion(ctx rule.RuleContext, options map[string]any) npmsemv
 			return version
 		}
 	}
-	if p := ctx.Program(); p != nil {
+	if p := program.FromContext(&ctx); p != nil {
 		if pkg := packagejson.FindNearestValid(p, ctx.SourceFile.FileName().AsString()); pkg != nil {
 			engines, _ := pkg.Field("engines").(map[string]any)
 			if text, ok := engines["node"].(string); ok {

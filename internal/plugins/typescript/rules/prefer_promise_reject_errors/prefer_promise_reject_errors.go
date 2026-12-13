@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
@@ -63,7 +64,7 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				if typeutil.IsErrorLike(ctx.Program(), ctx.TypeChecker, t) || typeutil.IsReadonlyErrorLike(ctx.Program(), ctx.TypeChecker, t) {
+				if typeutil.IsErrorLike(program.FromContext(&ctx), ctx.TypeChecker, t) || typeutil.IsReadonlyErrorLike(program.FromContext(&ctx), ctx.TypeChecker, t) {
 					return
 				}
 			} else if opts.AllowEmptyReject {
@@ -74,7 +75,7 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 
 		typeAtLocationIsLikePromise := func(node *ast.Node) bool {
 			t := ctx.TypeChecker.GetTypeAtLocation(node)
-			return (typeutil.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, t) || typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, t))
+			return (typeutil.IsPromiseConstructorLike(program.FromContext(&ctx), ctx.TypeChecker, t) || typeutil.IsPromiseLike(program.FromContext(&ctx), ctx.TypeChecker, t))
 		}
 
 		return rule.RuleListeners{
@@ -139,7 +140,7 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 						return
 					}
 
-					if !typeutil.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(parentNode.Expression())) {
+					if !typeutil.IsPromiseConstructorLike(program.FromContext(&ctx), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(parentNode.Expression())) {
 						return
 					}
 

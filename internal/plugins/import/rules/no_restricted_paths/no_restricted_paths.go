@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/isglob"
@@ -47,7 +48,7 @@ var NoRestrictedPathsRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		if len(opts.zones) == 0 || !ctx.Program().IsValid() {
+		if len(opts.zones) == 0 || !program.FromContext(&ctx).IsValid() {
 			return rule.RuleListeners{}
 		}
 
@@ -73,7 +74,7 @@ var NoRestrictedPathsRule = rule.Rule{
 		applicable := make([]int, 0, 4)
 
 		return import_utils.VisitModules(func(source modules.Source) {
-			absoluteImportPath, _, ok := ctx.Program().ResolveModule(ctx.SourceFile, source)
+			absoluteImportPath, _, ok := program.FromContext(&ctx).ResolveModule(ctx.SourceFile, source)
 			if !ok {
 				return
 			}
@@ -117,7 +118,7 @@ var NoRestrictedPathsRule = rule.Rule{
 func resolveBasePath(ctx rule.RuleContext, configured string) string {
 	cwd := ctx.ProcessCurrentDirectory()
 	if cwd == "" {
-		cwd = ctx.Program().CurrentDirectory()
+		cwd = program.FromContext(&ctx).CurrentDirectory()
 	}
 	if configured == "" {
 		return tspath.NormalizePath(cwd)

@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	unboundMethod "github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/unbound_method"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
@@ -237,7 +238,7 @@ func (analysis *asymmetricMatcherAnalysis) collectionMayContainInvokingMatcher(n
 		}
 		return false
 	case ast.KindNewExpression:
-		if typeutil.IsBuiltinSymbolLike(analysis.ctx.Program(), analysis.ctx.TypeChecker, analysis.ctx.TypeChecker.GetTypeAtLocation(node), "Set") {
+		if typeutil.IsBuiltinSymbolLike(program.FromContext(&analysis.ctx), analysis.ctx.TypeChecker, analysis.ctx.TypeChecker.GetTypeAtLocation(node), "Set") {
 			arguments := node.Arguments()
 			return len(arguments) != 0 && analysis.collectionMayContainInvokingMatcher(arguments[0])
 		}
@@ -320,7 +321,7 @@ func (analysis *asymmetricMatcherAnalysis) collectionTypeMayContainInvokingMatch
 				return true
 			}
 		}
-		if !typeutil.IsBuiltinSymbolLike(analysis.ctx.Program(), analysis.ctx.TypeChecker, part, "Set") {
+		if !typeutil.IsBuiltinSymbolLike(program.FromContext(&analysis.ctx), analysis.ctx.TypeChecker, part, "Set") {
 			continue
 		}
 		for _, elementType := range checker.Checker_getTypeArguments(analysis.ctx.TypeChecker, part) {

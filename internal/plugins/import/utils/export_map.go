@@ -169,10 +169,10 @@ func (m *ExportMap) mergeFrom(other *ExportMap, includeDefault bool) {
 // GetExportMap returns the effective export view of one authored
 // module request, including loader semantics selected by import attributes.
 func GetExportMap(ctx rule.RuleContext, source modules.Source) (*ExportMap, bool) {
-	if !ctx.Program().IsValid() || ctx.SourceFile == nil {
+	if !program.FromContext(&ctx).IsValid() || ctx.SourceFile == nil {
 		return nil, false
 	}
-	return getExportMap(ctx.SourceFile, source, newExportBuilder(IndexFor(ctx), ctx.Program()))
+	return getExportMap(ctx.SourceFile, source, newExportBuilder(IndexFor(ctx), program.FromContext(&ctx)))
 }
 
 // exportBuilder carries one query's traversal state over the per-file export

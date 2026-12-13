@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -101,7 +102,7 @@ func TestObjectShorthandRuleEdgeCases(t *testing.T) {
 
 			// --- TypeScript-specific valid syntax ---
 			{Code: `let x = {foo: (a: number): string => 'x'}`, Options: []any{"always", map[string]any{"avoidExplicitReturnArrows": true}}}, // expression body
-			{Code: `let x = {foo: (a: number): string => { return 'x' }}`},                                                                  // avoidExplicitReturnArrows not set
+			{Code: `let x = {foo: (a: number): string => { return 'x' }}`},                                                                   // avoidExplicitReturnArrows not set
 		},
 		[]rule_tester.InvalidTestCase{
 			// --- Deeply nested object: innermost property reports ---
@@ -861,13 +862,13 @@ func TestObjectShorthandConsistentMatrix(t *testing.T) {
 // declares a bare string.
 func TestObjectShorthandMethodsIgnorePatternSchema(t *testing.T) {
 	invalid := []any{"methods", map[string]any{"methodsIgnorePattern": "("}}
-	if err := ObjectShorthandRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(ObjectShorthandRule.Schema, invalid); err == nil {
 		t.Error("expected an invalid methodsIgnorePattern regex to fail schema validation")
 	}
 	// Lookbehind is JS-legal but RE2-illegal; it must still validate, proving
 	// the schema checks patterns with the ECMAScript engine, not Go's regexp.
 	valid := []any{"methods", map[string]any{"methodsIgnorePattern": "(?<=a)b"}}
-	if err := ObjectShorthandRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(ObjectShorthandRule.Schema, valid); err != nil {
 		t.Errorf("expected a valid methodsIgnorePattern regex to pass schema validation, got: %v", err)
 	}
 }

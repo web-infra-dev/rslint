@@ -126,7 +126,7 @@ func normalizeDepth(depth int) (int, bool) {
 }
 
 func checkSourceFile(ctx rule.RuleContext, opts ruleOptions) {
-	if ctx.SourceFile == nil || !ctx.Program().IsValid() {
+	if ctx.SourceFile == nil || !program.FromContext(&ctx).IsValid() {
 		return
 	}
 
@@ -140,7 +140,7 @@ func checkSourceFile(ctx rule.RuleContext, opts ruleOptions) {
 	// graph, is what keeps an import-free or type-only file off the build: the
 	// graph spans the effective source set, and the editor discards it on every
 	// keystroke, so there is no run to amortize it over on that path.
-	sourceGraph := ctx.Program().ModuleGraph()
+	sourceGraph := program.FromContext(&ctx).ModuleGraph()
 	refs := sourceGraph.References(ctx.SourceFile, opts.referenceKinds)
 	if !hasPotentialCycleRef(ctx.SourceFile, refs, opts) {
 		return
@@ -205,14 +205,14 @@ func hasPotentialCycleRef(self *ast.SourceFile, refs []program.ModuleReference, 
 }
 
 func checkDirectCycles(ctx rule.RuleContext, opts ruleOptions) {
-	if ctx.SourceFile == nil || !ctx.Program().IsValid() {
+	if ctx.SourceFile == nil || !program.FromContext(&ctx).IsValid() {
 		return
 	}
 	myPath := ctx.SourceFile.FileName()
 	if myPath == "" || myPath == "<text>" {
 		return
 	}
-	sourceGraph := ctx.Program().ModuleGraph()
+	sourceGraph := program.FromContext(&ctx).ModuleGraph()
 	refs := sourceGraph.References(ctx.SourceFile, opts.referenceKinds)
 	if !hasPotentialCycleRef(ctx.SourceFile, refs, opts) {
 		return

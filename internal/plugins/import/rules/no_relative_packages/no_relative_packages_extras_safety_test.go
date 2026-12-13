@@ -157,7 +157,7 @@ func TestNoRelativePackagesVerifiedEditDemand(t *testing.T) {
 		var all rule.RuleDiagnostic
 		for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 			var diagnostics []rule.RuleDiagnostic
-			ctx := rule.RuleContext{SourceFile: p.GetSourceFile(file)}.WithProgram(p).WithDiagnosticConsumer(r.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }})
+			ctx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(file)}, p).WithDiagnosticConsumer(r.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }})
 			listeners := r.Run(ctx, rule_tester.ResolveTestCaseOptions(t, r, map[string]any{"commonjs": true}))
 			node := ctx.SourceFile.Statements.Nodes[0]
 			if node.Kind == ast.KindVariableStatement {
@@ -301,7 +301,7 @@ func TestNoRelativePackagesResolverOptionsShareProgram(t *testing.T) {
 				t.Helper()
 				var diagnostics []rule.RuleDiagnostic
 				environment := &rule.RuleEnvironment{Settings: settings}
-				ctx := rule.RuleContext{SourceFile: p.GetSourceFile(file), Settings: settings}.WithProgram(p).
+				ctx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(file), Settings: settings}, p).
 					WithFileCache(rule.NewFileCacheWithEnvironment(root.Dir, environment)).
 					WithDiagnosticConsumer(r.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: rule.EditDemandAll, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }})
 				listeners := r.Run(ctx, options)

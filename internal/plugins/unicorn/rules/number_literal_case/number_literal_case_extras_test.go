@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/number_literal_case"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -64,7 +65,7 @@ func TestNumberLiteralCaseSchema(t *testing.T) {
 		{map[string]any{"hexadecimalValue": "uppercase"}},
 		{map[string]any{"hexadecimalValue": "lowercase"}},
 	} {
-		if err := number_literal_case.NumberLiteralCaseRule.Schema.Validate(options); err != nil {
+		if err := ruleschema.Validate(number_literal_case.NumberLiteralCaseRule.Schema, options); err != nil {
 			t.Errorf("valid options %#v: %v", options, err)
 		}
 	}
@@ -75,7 +76,7 @@ func TestNumberLiteralCaseSchema(t *testing.T) {
 		{map[string]any{"unknown": true}},
 		{map[string]any{}, map[string]any{}},
 	} {
-		if err := number_literal_case.NumberLiteralCaseRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(number_literal_case.NumberLiteralCaseRule.Schema, options); err == nil {
 			t.Errorf("invalid options accepted: %#v", options)
 		}
 	}

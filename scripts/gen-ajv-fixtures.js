@@ -1,9 +1,9 @@
 // scripts/gen-ajv-fixtures.js
 //
-// Generates internal/rule/testdata/ajv_fixtures.json: a corpus of
+// Generates internal/rule/schema/testdata/ajv_fixtures.json: a corpus of
 // {schema, input} pairs run through ajv@6 configured exactly the way ESLint
 // configures it (see node_modules/ajv's consumer, eslint/lib/shared/ajv.js),
-// so internal/rule's schema.go can be tested for output parity with the
+// so internal/rule/schema's schema.go can be tested for output parity with the
 // real-world validator ESLint itself uses for rule options.
 //
 // Two kinds of cases feed into the same corpus:
@@ -1260,7 +1260,7 @@ function run() {
 
   const outPath = path.join(
     __dirname,
-    '../internal/rule/testdata/ajv_fixtures.json',
+    '../internal/rule/schema/testdata/ajv_fixtures.json',
   );
   fs.writeFileSync(outPath, JSON.stringify(results, null, 2) + '\n');
   console.log(`Wrote ${results.length} cases to ${outPath}`);

@@ -1,8 +1,20 @@
 package rule
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 )
+
+// InlineExported describes one name declared by `/* exported */` comments.
+// NameRanges contains one exact name range per comment that lists the name, in
+// source order. Repeating a name within one comment still contributes only its
+// first range, matching ESLint's comment metadata.
+type InlineExported struct {
+	Name       string
+	NameRanges []core.TextRange
+}
 
 // Exported is the file's complete `/* exported */` view: the names an inline
 // directive marks as intentionally global, plus the declaration metadata behind
@@ -117,4 +129,56 @@ func (ctx *RuleContext) IsGlobalScopeBinding(symbol *ast.Symbol, name string) bo
 		}
 	}
 	return bindingScope(symbol, name) == source
+}
+
+func isJavaScriptSourceExtension(fileName string) bool {
+	end := len(fileName)
+	for end > 0 && (fileName[end-1] == '/' || fileName[end-1] == '\\') {
+		end--
+	}
+	base := fileName[:end]
+	if sep := strings.LastIndexAny(base, "/\\"); sep >= 0 {
+		base = base[sep+1:]
+	}
+	dot := strings.LastIndexByte(base, '.')
+	if dot < 0 {
+		return false
+	}
+	switch base[dot:] {
+	case ".js", ".jsx", ".mjs", ".cjs":
+		return true
+	default:
+		return false
+	}
+}
+
+func sharesDeclaration(a, b *ast.Symbol) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	for _, decl := range b.Declarations() {
+		for _, other := range a.Declarations() {
+			if other == decl {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// bindingScope returns the node whose symbol table binds name to symbol —
+// either as a local or, for a namespace member, as an export.
+func bindingScope(symbol *ast.Symbol, name string) *ast.Node {
+	if len(symbol.Declarations()) == 0 {
+		return nil
+	}
+	for node := symbol.Declarations()[0].Parent; node != nil; node = node.Parent {
+		if locals := node.Locals(); locals != nil && (locals.Get(name) == symbol || sharesDeclaration(locals.Get(name), symbol)) {
+			return node
+		}
+		if owner := node.Symbol(); owner != nil && owner.Exports() != nil && (owner.Exports().Get(name) == symbol || sharesDeclaration(owner.Exports().Get(name), symbol)) {
+			return node
+		}
+	}
+	return nil
 }

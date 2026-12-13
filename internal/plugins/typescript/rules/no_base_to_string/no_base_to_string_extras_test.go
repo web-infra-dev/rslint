@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 )
@@ -83,16 +84,16 @@ func TestNoBaseToStringRegressions(t *testing.T) {
 }
 
 func TestNoBaseToStringOptionsSchema(t *testing.T) {
-	if err := NoBaseToStringRule.Schema.Validate([]any{map[string]any{"checkUnknown": true}}); err != nil {
+	if err := ruleschema.Validate(NoBaseToStringRule.Schema, []any{map[string]any{"checkUnknown": true}}); err != nil {
 		t.Fatalf("checkUnknown must be accepted: %v", err)
 	}
-	if err := NoBaseToStringRule.Schema.Validate([]any{map[string]any{"checkUnknown": false, "ignoredTypeNames": []any{"Custom"}}}); err != nil {
+	if err := ruleschema.Validate(NoBaseToStringRule.Schema, []any{map[string]any{"checkUnknown": false, "ignoredTypeNames": []any{"Custom"}}}); err != nil {
 		t.Fatalf("checkUnknown and ignoredTypeNames must be accepted: %v", err)
 	}
-	if err := NoBaseToStringRule.Schema.Validate([]any{map[string]any{"checkUnknown": "yes"}}); err == nil {
+	if err := ruleschema.Validate(NoBaseToStringRule.Schema, []any{map[string]any{"checkUnknown": "yes"}}); err == nil {
 		t.Fatal("non-boolean checkUnknown must be rejected")
 	}
-	if err := NoBaseToStringRule.Schema.Validate([]any{map[string]any{"unknownOption": true}}); err == nil {
+	if err := ruleschema.Validate(NoBaseToStringRule.Schema, []any{map[string]any{"unknownOption": true}}); err == nil {
 		t.Fatal("unknown options must be rejected")
 	}
 }

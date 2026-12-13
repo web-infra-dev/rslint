@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -759,7 +760,7 @@ func TestArrayTypeUpstream(t *testing.T) {
 func TestArrayTypeUpstreamSchema(t *testing.T) {
 	// Upstream regressions #6852 and #6892.
 	for _, options := range [][]any{{map[string]any{"default": "simple-array"}}, {"array"}} {
-		if err := ArrayTypeRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(ArrayTypeRule.Schema, options); err == nil {
 			t.Errorf("expected invalid options: %#v", options)
 		}
 	}

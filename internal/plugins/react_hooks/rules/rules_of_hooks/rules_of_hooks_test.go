@@ -62,11 +62,11 @@ function MyComponent({ theme }: { theme: string }) {
 	}
 
 	diagnosticCount := 0
-	ctx := (rule.RuleContext{
+	ctx := lintprogram.BindContext(rule.RuleContext{
 		SourceFile:  sourceFile,
 		Settings:    nil,
 		TypeChecker: nil, // explicitly nil — this is the path under test
-	}).WithProgram(lintprogram.NewFromCompiler(program)).WithReporter("test/rules-of-hooks", rule.SeverityWarning, func(rule.RuleDiagnostic) {
+	}, lintprogram.NewFromCompiler(program)).WithReporter("test/rules-of-hooks", rule.SeverityWarning, func(rule.RuleDiagnostic) {
 		diagnosticCount++
 	})
 

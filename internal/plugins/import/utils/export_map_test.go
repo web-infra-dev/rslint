@@ -44,7 +44,7 @@ func TestGetLocalExportNames(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sourceOnlyContext := (rule.RuleContext{SourceFile: ctx.SourceFile}).WithProgram(standalone)
+			sourceOnlyContext := lintprogram.BindContext(rule.RuleContext{SourceFile: ctx.SourceFile}, standalone)
 			if got := import_utils.GetLocalExportNames(sourceOnlyContext, modules.SourceFromSpecifier(specifier)); !slices.Equal(got, tc.want) {
 				t.Fatalf("source-only GetLocalExportNames(%q) = %v, want %v", tc.source, got, tc.want)
 			}
@@ -81,8 +81,8 @@ func TestFindExport(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, sourceProgram := range []*lintprogram.Program{ctx.Program(), standalone} {
-				ctx := (rule.RuleContext{SourceFile: ctx.SourceFile}).WithProgram(sourceProgram)
+			for _, sourceProgram := range []*lintprogram.Program{lintprogram.FromContext(&ctx), standalone} {
+				ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: ctx.SourceFile}, sourceProgram)
 				found, path := import_utils.FindExport(ctx, modules.SourceFromSpecifier(specifier), tc.name)
 				if found != tc.found || !slices.Equal(path, tc.path) {
 					t.Fatalf("FindExport = (%v, %v), want (%v, %v)", found, path, tc.found, tc.path)
@@ -121,7 +121,7 @@ func TestDefaultExportsAcrossNodeModuleFormats(t *testing.T) {
 					if source == nil || source.Statements == nil || len(source.Statements.Nodes) != len(tc.want) {
 						t.Fatalf("expected %d imports in %s", len(tc.want), tc.file)
 					}
-					ctx := (rule.RuleContext{SourceFile: source}).WithProgram(sourceProgram)
+					ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: source}, sourceProgram)
 					for i, stmt := range source.Statements.Nodes {
 						specifier := stmt.AsImportDeclaration().ModuleSpecifier
 						if found, ok := import_utils.HasExport(ctx, modules.SourceFromSpecifier(specifier), "default"); !ok || found != tc.want[i] {
@@ -172,7 +172,7 @@ func TestGetLocalExportNamesWithSyntaxErrors(t *testing.T) {
 		if source == nil || source.Statements == nil || len(source.Statements.Nodes) != 2 {
 			t.Fatal("expected both imports in the consumer")
 		}
-		ctx := (rule.RuleContext{SourceFile: source}).WithProgram(sourceProgram)
+		ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: source}, sourceProgram)
 		for i, targetName := range []string{"invalid-js.js", "invalid-ts.ts"} {
 			target := sourceProgram.GetSourceFile(tspath.ResolvePath(root, targetName))
 			if target == nil || len(sourceProgram.SyntacticDiagnostics(t.Context(), target)) == 0 {
@@ -202,7 +202,7 @@ func TestExportMapsGlobalNamespace(t *testing.T) {
 				t.Fatal(err)
 			}
 			source := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "consumer.ts")))
-			ctx := (rule.RuleContext{SourceFile: source}).WithProgram(lintprogram.NewFromCompiler(raw))
+			ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: source}, lintprogram.NewFromCompiler(raw))
 			specifier := source.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier
 			exports, ok := import_utils.GetExportMap(ctx, modules.SourceFromSpecifier(specifier))
 			if !ok || exports.Get("Lib") != nil || (exports.Get("foo") != nil) != interop {
@@ -355,7 +355,7 @@ func TestHasExport(t *testing.T) {
 
 func TestExportQueriesSupportSourceOnlyProgram(t *testing.T) {
 	programContext, specifier, raw := contextForImportWithCompiler(t, "./re-export")
-	if programContext.Program() == nil || raw == nil {
+	if lintprogram.FromContext(&programContext) == nil || raw == nil {
 		t.Fatal("fixture did not create a Program")
 	}
 
@@ -366,9 +366,9 @@ func TestExportQueriesSupportSourceOnlyProgram(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFromBoundSources: %v", err)
 	}
-	standaloneContext := (rule.RuleContext{
+	standaloneContext := lintprogram.BindContext(rule.RuleContext{
 		SourceFile: programContext.SourceFile,
-	}).WithProgram(standalone)
+	}, standalone)
 
 	if found, ok := import_utils.HasExport(standaloneContext, modules.SourceFromSpecifier(specifier), "baz"); !ok || !found {
 		t.Fatalf("standalone HasExport = (%v, %v), want (true, true)", found, ok)
@@ -402,7 +402,7 @@ func TestExportQueriesSupportSourceOnlyProgram(t *testing.T) {
 				t.Fatal(err)
 			}
 			file := sourceProgram.GetSourceFile(consumer)
-			ctx := (rule.RuleContext{SourceFile: file}).WithProgram(sourceProgram)
+			ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: file}, sourceProgram)
 			exports, ok := import_utils.GetExportMap(ctx, modules.SourceFromSpecifier(firstImportSpecifier(t, file)))
 			if ok != includeDependency {
 				t.Fatalf("export map available = %v, dependency selected = %v", ok, includeDependency)
@@ -431,10 +431,10 @@ func TestExportQueriesRespectIgnoredResolvedPathWithoutTargetAST(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := sourceProgram.GetSourceFile(consumer)
-	ctx := (rule.RuleContext{
+	ctx := lintprogram.BindContext(rule.RuleContext{
 		SourceFile: file,
 		Settings:   map[string]interface{}{"import/ignore": []interface{}{`bar\.ts$`}},
-	}).WithProgram(sourceProgram)
+	}, sourceProgram)
 	source := modules.SourceFromSpecifier(firstImportSpecifier(t, file))
 	path, target, ok := sourceProgram.ResolveModule(file, source)
 	if !ok || path == "" || target != nil {
@@ -998,7 +998,7 @@ func TestHasDefaultExportFollowsHostCaseSensitivity(t *testing.T) {
 			t.Parallel()
 
 			ctx, specifier := contextForImportWithFS(t, tc.fs, consumerPath)
-			resolved := ctx.Program().GetResolvedModuleFromModuleSpecifier(ctx.SourceFile, specifier)
+			resolved := lintprogram.FromContext(&ctx).GetResolvedModuleFromModuleSpecifier(ctx.SourceFile, specifier)
 			if (resolved != nil && resolved.ResolvedFileName != "") != tc.wantResolve {
 				t.Fatalf("resolved = %#v, want resolved %v", resolved, tc.wantResolve)
 			}
@@ -1093,9 +1093,9 @@ func contextForImportWithCompiler(t *testing.T, source string) (rule.RuleContext
 		t.Fatal("test import declaration was not parsed")
 	}
 
-	return (rule.RuleContext{
+	return lintprogram.BindContext(rule.RuleContext{
 		SourceFile: sourceFile,
-	}).WithProgram(lintprogram.NewFromCompiler(program)), importDecl.ModuleSpecifier, program
+	}, lintprogram.NewFromCompiler(program)), importDecl.ModuleSpecifier, program
 }
 
 func contextForImportWithFS(t *testing.T, fs vfs.FS, filePath string) (rule.RuleContext, *ast.Node) {
@@ -1119,9 +1119,9 @@ func contextForImportWithFS(t *testing.T, fs vfs.FS, filePath string) (rule.Rule
 		t.Fatal("test import declaration was not parsed")
 	}
 
-	return (rule.RuleContext{
+	return lintprogram.BindContext(rule.RuleContext{
 		SourceFile: sourceFile,
-	}).WithProgram(lintprogram.NewFromCompiler(program)), importDecl.ModuleSpecifier
+	}, lintprogram.NewFromCompiler(program)), importDecl.ModuleSpecifier
 }
 
 func contextForImportWithCompilerOptions(t *testing.T, source string, options *core.CompilerOptions) (rule.RuleContext, *ast.Node) {
@@ -1147,7 +1147,7 @@ func contextForImportWithCompilerOptions(t *testing.T, source string, options *c
 		t.Fatal("test import declaration was not parsed")
 	}
 
-	return (rule.RuleContext{
+	return lintprogram.BindContext(rule.RuleContext{
 		SourceFile: sourceFile,
-	}).WithProgram(lintprogram.NewFromCompiler(program)), importDecl.ModuleSpecifier
+	}, lintprogram.NewFromCompiler(program)), importDecl.ModuleSpecifier
 }

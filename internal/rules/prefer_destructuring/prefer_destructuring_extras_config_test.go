@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -273,7 +274,7 @@ func TestPreferDestructuringSchemaMatrix(t *testing.T) {
 	}
 	for _, testCase := range valid {
 		t.Run("valid/"+testCase.name, func(t *testing.T) {
-			if err := PreferDestructuringRule.Schema.Validate(testCase.options); err != nil {
+			if err := ruleschema.Validate(PreferDestructuringRule.Schema, testCase.options); err != nil {
 				t.Fatalf("expected options to be valid, got %v", err)
 			}
 		})
@@ -350,7 +351,7 @@ func TestPreferDestructuringSchemaMatrix(t *testing.T) {
 	}
 	for _, testCase := range invalid {
 		t.Run("invalid/"+testCase.name, func(t *testing.T) {
-			if err := PreferDestructuringRule.Schema.Validate(testCase.options); err == nil {
+			if err := ruleschema.Validate(PreferDestructuringRule.Schema, testCase.options); err == nil {
 				t.Fatal("expected options to be rejected")
 			}
 		})

@@ -14,6 +14,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
@@ -149,7 +150,7 @@ func canThenResultCatch(call unicornutil.DotMethodCall, node *ast.Node, ctx rule
 // type-parameter constraints.
 func isNativePromiseType(ctx rule.RuleContext, t *checker.Type) bool {
 	symbol := checker.Type_symbol(t)
-	return symbol != nil && symbol.Name() == "Promise" && typeutil.IsSymbolFromDefaultLibrary(ctx.Program(), symbol)
+	return symbol != nil && symbol.Name() == "Promise" && typeutil.IsSymbolFromDefaultLibrary(program.FromContext(&ctx), symbol)
 }
 
 // hasCallableCatch mirrors upstream's hasCallableCatch. A union type is only

@@ -16,6 +16,7 @@ import (
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -284,10 +285,10 @@ func TestRstestCallbackOwnershipSourceOnlyScopesAndWrites(t *testing.T) {
 				core.ScriptKindTS,
 			)
 			binder.BindSourceFile(sourceFile)
-			_, refsInit, _ := rule.ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{})
+			_, refsInit, _ := ruleruntime.ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{})
 			ctx := rule.RuleContext{
 				SourceFile: sourceFile,
-				Refs:       rule.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, refsInit),
+				Refs:       ruleruntime.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, refsInit),
 			}.WithFileCache(rule.NewFileCache())
 			context := rstestUtils.GetRstestConcurrentContext(ctx, rstestUtils.GetRstestCallAnalysis(ctx))
 			marker := findCallByCalleeName(sourceFile, "marker")

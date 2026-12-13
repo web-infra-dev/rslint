@@ -1,4 +1,4 @@
-package rule
+package schema
 
 import (
 	"encoding/json"
@@ -7,13 +7,15 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 func TestSchemaValidateOptions(t *testing.T) {
 	// Mirrors the <rule-name>.schema.json convention: a tuple describing the
 	// ESLint-style options array, here a single optional object with an
 	// `allow: string[]` property (à la no-console).
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -32,30 +34,30 @@ func TestSchemaValidateOptions(t *testing.T) {
 	}`))
 
 	// No options at all: satisfies minItems: 0.
-	if err := schema.Validate([]any{}); err != nil {
+	if err := Validate(schema, []any{}); err != nil {
 		t.Errorf("expected empty options to be valid, got: %v", err)
 	}
 
 	// A nil slice must count as an empty options array, not JSON null.
-	if err := schema.Validate(nil); err != nil {
+	if err := Validate(schema, nil); err != nil {
 		t.Errorf("expected nil options to be valid, got: %v", err)
 	}
 
 	// A well-formed options object.
 	valid := []any{map[string]any{"allow": []any{"warn", "error"}}}
-	if err := schema.Validate(valid); err != nil {
+	if err := Validate(schema, valid); err != nil {
 		t.Errorf("expected valid options, got: %v", err)
 	}
 
 	// `allow` must be an array of strings, not a bare string.
 	invalidType := []any{map[string]any{"allow": "warn"}}
-	if err := schema.Validate(invalidType); err == nil {
+	if err := Validate(schema, invalidType); err == nil {
 		t.Error("expected error for allow as non-array, got nil")
 	}
 
 	// Unknown property rejected by additionalProperties: false.
 	invalidProp := []any{map[string]any{"unknown": true}}
-	if err := schema.Validate(invalidProp); err == nil {
+	if err := Validate(schema, invalidProp); err == nil {
 		t.Error("expected error for unknown property, got nil")
 	}
 
@@ -64,7 +66,7 @@ func TestSchemaValidateOptions(t *testing.T) {
 		map[string]any{"allow": []any{"warn"}},
 		map[string]any{"allow": []any{"error"}},
 	}
-	if err := schema.Validate(tooMany); err == nil {
+	if err := Validate(schema, tooMany); err == nil {
 		t.Error("expected error for too many options, got nil")
 	}
 }
@@ -73,34 +75,34 @@ func TestSchemaNoOptions(t *testing.T) {
 	// The no-options convention: omit `items` (draft-04's own metaschema
 	// requires a non-empty schemaArray, so `"items": []` is itself invalid)
 	// and rely on `maxItems: 0` to force an empty options array.
-	schema := NewSchema([]byte(`{"type": "array", "maxItems": 0}`))
+	schema := rule.NewSchema([]byte(`{"type": "array", "maxItems": 0}`))
 
-	if err := schema.Validate([]any{}); err != nil {
+	if err := Validate(schema, []any{}); err != nil {
 		t.Errorf("expected empty options to be valid, got: %v", err)
 	}
-	if err := schema.Validate([]any{"unexpected"}); err == nil {
+	if err := Validate(schema, []any{"unexpected"}); err == nil {
 		t.Error("expected error when options are passed to a no-options rule, got nil")
 	}
 }
 
 func TestSchemaCompileInvalidJSON(t *testing.T) {
-	schema := NewSchema([]byte("not json"))
-	if _, err := schema.Compile(); err == nil {
+	schema := rule.NewSchema([]byte("not json"))
+	if _, err := Compile(schema); err == nil {
 		t.Error("expected error for invalid schema JSON, got nil")
 	}
 	// The compile error is memoized and surfaces through Validate too.
-	if err := schema.Validate([]any{}); err == nil {
+	if err := Validate(schema, []any{}); err == nil {
 		t.Error("expected Validate to return the memoized compile error, got nil")
 	}
 }
 
 func TestSchemaCompileIsMemoized(t *testing.T) {
-	schema := NewSchema([]byte(`{"type": "array", "maxItems": 0}`))
-	first, err := schema.Compile()
+	schema := rule.NewSchema([]byte(`{"type": "array", "maxItems": 0}`))
+	first, err := Compile(schema)
 	if err != nil {
 		t.Fatalf("Compile failed: %v", err)
 	}
-	second, err := schema.Compile()
+	second, err := Compile(schema)
 	if err != nil {
 		t.Fatalf("second Compile failed: %v", err)
 	}
@@ -110,19 +112,19 @@ func TestSchemaCompileIsMemoized(t *testing.T) {
 }
 
 func TestSchemaConcurrentValidate(t *testing.T) {
-	// Many rules share EmptyArraySchema and the linter fans out per file, so
+	// Many rules share rule.EmptyArraySchema and the linter fans out per file, so
 	// first use of a schema can race across goroutines; the once must make
 	// that safe. Run with -race to make this meaningful.
-	schema := NewSchema([]byte(`{"type": "array", "maxItems": 0}`))
+	schema := rule.NewSchema([]byte(`{"type": "array", "maxItems": 0}`))
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := schema.Validate([]any{}); err != nil {
+			if err := Validate(schema, []any{}); err != nil {
 				t.Errorf("expected empty options to be valid, got: %v", err)
 			}
-			if err := schema.Validate([]any{"unexpected"}); err == nil {
+			if err := Validate(schema, []any{"unexpected"}); err == nil {
 				t.Error("expected error for non-empty options, got nil")
 			}
 		}()
@@ -135,29 +137,29 @@ func TestSchemaIsolatesResourcesAcrossSchemas(t *testing.T) {
 	// one schema must never resolve against a `$defs`/`id` registered by an
 	// earlier, unrelated schema's compilation, even if that id is still
 	// "known" from a prior compile.
-	_, err := NewSchema([]byte(`{
+	_, err := Compile(rule.NewSchema([]byte(`{
 		"id": "urn:test-schema-isolation",
 		"definitions": { "str": { "type": "string" } }
-	}`)).Compile()
+	}`)))
 	if err != nil {
 		t.Fatalf("Compile failed on first schema: %v", err)
 	}
 
-	_, err = NewSchema([]byte(`{
+	_, err = Compile(rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [ { "$ref": "urn:test-schema-isolation#/definitions/str" } ]
-	}`)).Compile()
+	}`)))
 	if err == nil {
 		t.Error("expected $ref into a different schema's resources to fail to resolve, got nil error")
 	}
 }
 
 func TestEmptyArraySchema(t *testing.T) {
-	if err := EmptyArraySchema.Validate([]any{}); err != nil {
+	if err := Validate(rule.EmptyArraySchema, []any{}); err != nil {
 		t.Errorf("expected empty options to be valid, got: %v", err)
 	}
-	if err := EmptyArraySchema.Validate([]any{"unexpected"}); err == nil {
-		t.Error("expected error when options are passed to EmptyArraySchema, got nil")
+	if err := Validate(rule.EmptyArraySchema, []any{"unexpected"}); err == nil {
+		t.Error("expected error when options are passed to rule.EmptyArraySchema, got nil")
 	}
 }
 
@@ -169,20 +171,20 @@ func TestSchemaAcceptsPatternWithJavaScriptOnlyRegexSyntax(t *testing.T) {
 	// would fail to even compile this schema. compileSchemaJSON wires in
 	// jsRegexpEngine specifically so this compiles and matches the way ajv
 	// does.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [ { "type": "string", "pattern": "(?<=a)b" } ],
 		"minItems": 1,
 		"maxItems": 1
 	}`))
-	if _, err := schema.Compile(); err != nil {
+	if _, err := Compile(schema); err != nil {
 		t.Fatalf("Compile failed on a lookbehind pattern: %v", err)
 	}
 
-	if err := schema.Validate([]any{"ab"}); err != nil {
+	if err := Validate(schema, []any{"ab"}); err != nil {
 		t.Errorf("expected \"ab\" to satisfy (?<=a)b, got: %v", err)
 	}
-	if err := schema.Validate([]any{"cb"}); err == nil {
+	if err := Validate(schema, []any{"cb"}); err == nil {
 		t.Error("expected \"cb\" to fail (?<=a)b, got nil error")
 	}
 }
@@ -195,7 +197,7 @@ func TestValidateAcceptsJavaScriptOnlyRegexAsFormatRegexValue(t *testing.T) {
 	// lookbehind. ajv accepts it (it just tries `new RegExp(value)`); Go's
 	// regexp package does not, so without jsRegexpEngine this otherwise
 	// legal ESLint config would be rejected.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -208,16 +210,16 @@ func TestValidateAcceptsJavaScriptOnlyRegexAsFormatRegexValue(t *testing.T) {
 		"maxItems": 1
 	}`))
 
-	if err := schema.Validate([]any{map[string]any{"pattern": "(?<=a)b"}}); err != nil {
+	if err := Validate(schema, []any{map[string]any{"pattern": "(?<=a)b"}}); err != nil {
 		t.Errorf("expected a lookbehind pattern value to satisfy format: regex, got: %v", err)
 	}
-	if err := schema.Validate([]any{map[string]any{"pattern": "a("}}); err == nil {
+	if err := Validate(schema, []any{map[string]any{"pattern": "a("}}); err == nil {
 		t.Error("expected an unbalanced paren to fail format: regex, got nil error")
 	}
 }
 
 func TestValidateUnicodeRegexFormat(t *testing.T) {
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [{
 			"type": "object",
@@ -226,10 +228,10 @@ func TestValidateUnicodeRegexFormat(t *testing.T) {
 		}]
 	}`))
 
-	if err := schema.Validate([]any{map[string]any{"pattern": `\p{L}+`}}); err != nil {
+	if err := Validate(schema, []any{map[string]any{"pattern": `\p{L}+`}}); err != nil {
 		t.Errorf("expected a Unicode property escape to satisfy format: regex-u, got: %v", err)
 	}
-	if err := schema.Validate([]any{map[string]any{"pattern": `\a`}}); err == nil {
+	if err := Validate(schema, []any{map[string]any{"pattern": `\a`}}); err == nil {
 		t.Error("expected an invalid Unicode identity escape to fail format: regex-u, got nil error")
 	}
 }
@@ -239,7 +241,7 @@ func TestValidateFillsDefaultsIntoCallerOptionsInPlace(t *testing.T) {
 	// defaults land in the caller's own option maps, so the very config value
 	// that was validated carries them into linting without extra plumbing —
 	// the same way ajv's useDefaults mutates the instance ESLint hands it.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -260,7 +262,7 @@ func TestValidateFillsDefaultsIntoCallerOptionsInPlace(t *testing.T) {
 	}`))
 
 	options := []any{map[string]any{"strict": false}}
-	if err := schema.Validate(options); err != nil {
+	if err := Validate(schema, options); err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
 	want := []any{map[string]any{"allow": []any{}, "strict": false}}
@@ -274,7 +276,7 @@ func TestValidateTupleGrowthIsValidationOnly(t *testing.T) {
 	// slice, so it participates in validation only. This matches observable
 	// ESLint behavior: ESLint validates ruleOptions.slice(1) — a shallow copy
 	// — so an ajv-grown tuple slot never reaches the rule either.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{ "type": "number", "default": 42, "minimum": 41 }
@@ -284,7 +286,7 @@ func TestValidateTupleGrowthIsValidationOnly(t *testing.T) {
 	}`))
 
 	options := []any{}
-	if err := schema.Validate(options); err != nil {
+	if err := Validate(schema, options); err != nil {
 		t.Fatalf("expected the grown default to validate, got error: %v", err)
 	}
 	if len(options) != 0 {
@@ -293,7 +295,7 @@ func TestValidateTupleGrowthIsValidationOnly(t *testing.T) {
 }
 
 func TestValidateFillsObjectPropertyDefaults(t *testing.T) {
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -314,7 +316,7 @@ func TestValidateFillsObjectPropertyDefaults(t *testing.T) {
 	}`))
 
 	// Missing properties get filled; a present property is left untouched.
-	got, err := schema.validateWithDefaults([]any{map[string]any{"strict": false}})
+	got, err := ValidateWithDefaults(schema, []any{map[string]any{"strict": false}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -325,7 +327,7 @@ func TestValidateFillsObjectPropertyDefaults(t *testing.T) {
 }
 
 func TestValidateFillsTrailingTupleItemDefaults(t *testing.T) {
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{ "type": "string" },
@@ -336,7 +338,7 @@ func TestValidateFillsTrailingTupleItemDefaults(t *testing.T) {
 	}`))
 
 	// The second tuple item is missing, so it gets appended from its default.
-	got, err := schema.validateWithDefaults([]any{"hello"})
+	got, err := ValidateWithDefaults(schema, []any{"hello"})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -349,7 +351,7 @@ func TestValidateFillsTrailingTupleItemDefaults(t *testing.T) {
 func TestValidateFillsNestedDefaults(t *testing.T) {
 	// A default nested inside another default (object-in-object) must also be
 	// filled in, not just the top-level property.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -371,7 +373,7 @@ func TestValidateFillsNestedDefaults(t *testing.T) {
 		"maxItems": 1
 	}`))
 
-	got, err := schema.validateWithDefaults([]any{map[string]any{}})
+	got, err := ValidateWithDefaults(schema, []any{map[string]any{}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -387,7 +389,7 @@ func TestValidateFillsTrailingItemCreatesGapWhenEarlierItemHasNoDefault(t *testi
 	// still be inserted even while an earlier, default-less item is missing.
 	// That leaves a hole (nil) at the earlier position rather than refusing
 	// to fill the later one.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{ "type": "string" },
@@ -397,7 +399,7 @@ func TestValidateFillsTrailingItemCreatesGapWhenEarlierItemHasNoDefault(t *testi
 		"maxItems": 2
 	}`))
 
-	got, err := schema.validateWithDefaults([]any{})
+	got, err := ValidateWithDefaults(schema, []any{})
 	want := []any{nil, float64(42)}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %#v, want %#v", got, want)
@@ -419,7 +421,7 @@ func TestValidateDefaultsDoNotShareStorageAcrossCalls(t *testing.T) {
 	// A map is used here (rather than a slice) because mutating it via key
 	// assignment always mutates shared storage directly, unlike a slice
 	// grown by append, which can reallocate past a zero-capacity default.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -434,13 +436,13 @@ func TestValidateDefaultsDoNotShareStorageAcrossCalls(t *testing.T) {
 		"maxItems": 1
 	}`))
 
-	first, err := schema.validateWithDefaults([]any{map[string]any{}})
+	first, err := ValidateWithDefaults(schema, []any{map[string]any{}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
 	first[0].(map[string]any)["config"].(map[string]any)["mutated"] = true
 
-	second, err := schema.validateWithDefaults([]any{map[string]any{}})
+	second, err := ValidateWithDefaults(schema, []any{map[string]any{}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -457,7 +459,7 @@ func TestValidateConcurrentCompoundDefaultsDoNotRace(t *testing.T) {
 	// concurrent map writes" (and, under -race, a reported data race) inside
 	// applyDefaults -> normalizeNumbers because the compound default was
 	// inserted by reference instead of copied.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -484,7 +486,7 @@ func TestValidateConcurrentCompoundDefaultsDoNotRace(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			options := []any{map[string]any{}}
-			if err := schema.Validate(options); err != nil {
+			if err := Validate(schema, options); err != nil {
 				t.Errorf("expected valid options, got error: %v", err)
 			}
 			config := options[0].(map[string]any)["config"].(map[string]any)
@@ -501,7 +503,7 @@ func TestValidateHandlesCyclicPureRefWithoutHanging(t *testing.T) {
 	// cycle at compile time). applyDefaults's resolveRef must not hang or
 	// panic on it either, even though there's no real ajv output to match —
 	// it should just give up resolving and leave the value as-is.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"definitions": {
 			"a": { "$ref": "#/definitions/b" },
@@ -515,7 +517,7 @@ func TestValidateHandlesCyclicPureRefWithoutHanging(t *testing.T) {
 	// No assertion on validity: this schema never resolves to a concrete
 	// type, so either outcome is acceptable — the point is that it returns
 	// at all, and doesn't corrupt the input on the way.
-	got, _ := schema.validateWithDefaults([]any{map[string]any{}})
+	got, _ := ValidateWithDefaults(schema, []any{map[string]any{}})
 	want := []any{map[string]any{}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %#v, want %#v", got, want)
@@ -530,7 +532,7 @@ func TestValidateHandlesCyclicAllOfWithoutHanging(t *testing.T) {
 	// the cyclic schema) — but defaultSources's own cycle guard must still
 	// stop collectDefaultSources from recursing forever while walking it to
 	// fill in defaults beforehand.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"definitions": {
 			"a": { "allOf": [ { "$ref": "#/definitions/b" } ] },
@@ -543,7 +545,7 @@ func TestValidateHandlesCyclicAllOfWithoutHanging(t *testing.T) {
 
 	// No assertion on validity: the point is that this returns at all, and
 	// doesn't corrupt the input on the way.
-	got, _ := schema.validateWithDefaults([]any{map[string]any{}})
+	got, _ := ValidateWithDefaults(schema, []any{map[string]any{}})
 	want := []any{map[string]any{}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %#v, want %#v", got, want)
@@ -556,7 +558,7 @@ func TestValidateFillsAllOfBranchDefaults(t *testing.T) {
 	// as if that branch's properties were merged into this level. Confirmed
 	// against ajv@6: see allOf_multiple_branches_each_contribute_defaults in
 	// testdata/ajv_fixtures.json.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -571,7 +573,7 @@ func TestValidateFillsAllOfBranchDefaults(t *testing.T) {
 		"maxItems": 1
 	}`))
 
-	got, err := schema.validateWithDefaults([]any{map[string]any{}})
+	got, err := ValidateWithDefaults(schema, []any{map[string]any{}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -586,7 +588,7 @@ func TestValidateFillsAdditionalPropertiesSchemaDefaultForExistingKey(t *testing
 	// but a key already present that's only matched by additionalProperties
 	// (not a named property) still gets its own nested defaults filled in.
 	// Confirmed against ajv@6.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -603,7 +605,7 @@ func TestValidateFillsAdditionalPropertiesSchemaDefaultForExistingKey(t *testing
 	}`))
 
 	// "extra" isn't a declared property, only matched via additionalProperties.
-	got, err := schema.validateWithDefaults([]any{map[string]any{"known": "x", "extra": map[string]any{}}})
+	got, err := ValidateWithDefaults(schema, []any{map[string]any{"known": "x", "extra": map[string]any{}}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -613,7 +615,7 @@ func TestValidateFillsAdditionalPropertiesSchemaDefaultForExistingKey(t *testing
 	}
 
 	// additionalProperties never creates a brand-new key on its own account.
-	got, err = schema.validateWithDefaults([]any{map[string]any{"known": "x"}})
+	got, err = ValidateWithDefaults(schema, []any{map[string]any{"known": "x"}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -626,7 +628,7 @@ func TestValidateFillsAdditionalPropertiesSchemaDefaultForExistingKey(t *testing
 func TestValidateFillsPatternPropertiesDefaultForExistingKey(t *testing.T) {
 	// Same idea as additionalProperties, but matched via patternProperties.
 	// Confirmed against ajv@6.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -643,7 +645,7 @@ func TestValidateFillsPatternPropertiesDefaultForExistingKey(t *testing.T) {
 		"maxItems": 1
 	}`))
 
-	got, err := schema.validateWithDefaults([]any{map[string]any{"opt_x": map[string]any{}}})
+	got, err := ValidateWithDefaults(schema, []any{map[string]any{"opt_x": map[string]any{}}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -659,7 +661,7 @@ func TestValidateFillsRefSiblingDefault(t *testing.T) {
 	// own top-level default — confirmed against ajv@6, which (unlike the
 	// underlying jsonschema library, which discards every sibling keyword
 	// next to "$ref" for Draft 4) still applies it.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"definitions": {
 			"foo": { "type": "string", "default": "ref-target-default" }
@@ -677,7 +679,7 @@ func TestValidateFillsRefSiblingDefault(t *testing.T) {
 		"maxItems": 1
 	}`))
 
-	got, err := schema.validateWithDefaults([]any{map[string]any{}})
+	got, err := ValidateWithDefaults(schema, []any{map[string]any{}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -694,7 +696,7 @@ func TestValidateFillsListStyleItemsDefaultPerElement(t *testing.T) {
 	// @graphql-eslint/eslint-plugin's relay-arguments schema hits (a rule's
 	// own top-level options schema declared as list-style rather than a
 	// tuple), confirmed against ajv@6.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -709,7 +711,7 @@ func TestValidateFillsListStyleItemsDefaultPerElement(t *testing.T) {
 		"maxItems": 1
 	}`))
 
-	got, err := schema.validateWithDefaults([]any{[]any{map[string]any{}, map[string]any{"foo": "x"}}})
+	got, err := ValidateWithDefaults(schema, []any{[]any{map[string]any{}, map[string]any{"foo": "x"}}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -723,7 +725,7 @@ func TestValidateListStyleItemsDoesNotGrowArray(t *testing.T) {
 	// Unlike a tuple position with its own literal default, list-style
 	// `items` never determines the array's length, so it never pads a
 	// too-short array — confirmed against ajv@6.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"items": [
 			{
@@ -736,7 +738,7 @@ func TestValidateListStyleItemsDoesNotGrowArray(t *testing.T) {
 		"maxItems": 1
 	}`))
 
-	got, err := schema.validateWithDefaults([]any{[]any{"a"}})
+	got, err := ValidateWithDefaults(schema, []any{[]any{"a"}})
 	want := []any{[]any{"a"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %#v, want %#v", got, want)
@@ -752,7 +754,7 @@ func TestValidateFillsTopLevelListStyleItemsDefault(t *testing.T) {
 	// `{"type": "array", "items": [...]}` tuple convention. An empty `{}`
 	// option gets its declared default filled in, satisfying minProperties —
 	// confirmed against ajv@6.
-	schema := NewSchema([]byte(`{
+	schema := rule.NewSchema([]byte(`{
 		"type": "array",
 		"maxItems": 1,
 		"items": {
@@ -762,7 +764,7 @@ func TestValidateFillsTopLevelListStyleItemsDefault(t *testing.T) {
 		}
 	}`))
 
-	got, err := schema.validateWithDefaults([]any{map[string]any{}})
+	got, err := ValidateWithDefaults(schema, []any{map[string]any{}})
 	if err != nil {
 		t.Fatalf("expected valid options, got error: %v", err)
 	}
@@ -809,12 +811,12 @@ func TestValidateMatchesAjvFixtures(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.Name, func(t *testing.T) {
-			schema := NewSchema(c.Schema)
-			if _, err := schema.Compile(); err != nil {
+			schema := rule.NewSchema(c.Schema)
+			if _, err := Compile(schema); err != nil {
 				t.Fatalf("Compile failed: %v", err)
 			}
 
-			got, err := schema.validateWithDefaults(c.Input)
+			got, err := ValidateWithDefaults(schema, c.Input)
 			if gotValid := err == nil; gotValid != c.Valid {
 				t.Errorf("valid = %v, want %v (err: %v)", gotValid, c.Valid, err)
 			}

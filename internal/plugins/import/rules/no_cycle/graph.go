@@ -198,7 +198,7 @@ type directCycle struct {
 func directCyclesFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, settings *import_utils.ModuleSettings, opts ruleOptions, refs []program.ModuleReference) []directCycle {
 	self := ctx.SourceFile
 	key := directCyclesKey{file: self, kinds: opts.referenceKinds, settings: settings.Key(), ignoreExternal: opts.ignoreExternal}
-	return rule.CachedByProgram(ctx, key, func() []directCycle {
+	return program.CachedByProgram(ctx, key, func() []directCycle {
 		if fileIsExcluded(settings, opts, self) {
 			return nil
 		}
@@ -235,7 +235,7 @@ func directCyclesFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, sett
 // too. This set does not apply settings or unsafe, so its key only needs the
 // selected syntax kinds. Neither cache retains a Program through its value.
 func directTargetsFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, file *ast.SourceFile, kinds program.ModuleReferenceKinds) map[*ast.SourceFile]bool {
-	return rule.CachedByProgram(ctx, directTargetsKey{file: file, kinds: kinds}, func() map[*ast.SourceFile]bool {
+	return program.CachedByProgram(ctx, directTargetsKey{file: file, kinds: kinds}, func() map[*ast.SourceFile]bool {
 		var targets map[*ast.SourceFile]bool
 		refs := sourceGraph.References(file, kinds)
 		for i := range refs {
@@ -263,7 +263,7 @@ func moduleGraphFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, setti
 		ignoreExternal:     opts.ignoreExternal,
 		allowUnsafeDynamic: opts.allowUnsafeDynamicCyclicDependency,
 	}
-	return rule.CachedByProgram(ctx, key, func() *moduleGraph {
+	return program.CachedByProgram(ctx, key, func() *moduleGraph {
 		return newModuleGraph(sourceGraph, settings, opts)
 	})
 }

@@ -108,9 +108,9 @@ type Rule struct {
 	Name             string
 	RequiresTypeInfo bool
 	// RequiresCrossFileAST marks a non-type-aware rule whose execution inspects
-	// sibling SourceFile ASTs or module-graph edges across ctx.Program(). Rules
-	// with RequiresTypeInfo: true already require a full Program and need not
-	// set this flag.
+	// sibling SourceFile ASTs or module-graph edges across the bound Program
+	// (via program.FromContext). Rules with RequiresTypeInfo: true already
+	// require a full Program and need not set this flag.
 	RequiresCrossFileAST bool
 	// IsEslintPluginRule marks a placeholder rule whose actual execution
 	// happens in a Node worker — an ESLint-plugin rule mounted via the
@@ -121,10 +121,10 @@ type Rule struct {
 	// context.options — the config array after the severity level) before
 	// linting starts, filling schema-declared `default` values into the
 	// options in place the way ajv's `useDefaults` does for ESLint (see
-	// [Schema.Validate]). Rules that take no options should set it to the
-	// shared [EmptyArraySchema]. Every registered rule must declare a schema;
-	// only ESLint-plugin placeholder rules (whose options the Node worker's
-	// own ESLint validates) leave it nil.
+	// internal/rule/schema.Validate). Rules that take no options should set it
+	// to the shared [EmptyArraySchema]. Every registered rule must declare a
+	// schema; only ESLint-plugin placeholder rules (whose options the Node
+	// worker's own ESLint validates) leave it nil.
 	Schema *Schema
 	Run    func(ctx RuleContext, options []any) RuleListeners
 }

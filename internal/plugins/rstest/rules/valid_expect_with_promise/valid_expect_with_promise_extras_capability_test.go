@@ -50,7 +50,7 @@ func TestValidExpectWithPromiseTypeCapability(t *testing.T) {
 						seen[name] = true
 						typ := ctx.TypeChecker.GetTypeAtLocation(subject)
 						wantPromise := name == "external" || name == "derived" || name == "ambient" || name == "narrowed" || name == "constraint" || (name == "nullable" && !strict)
-						if got := typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typ); got != wantPromise {
+						if got := typeutil.IsPromiseLike(lintprogram.FromContext(&ctx), ctx.TypeChecker, typ); got != wantPromise {
 							t.Errorf("%s IsPromiseLike = %v, want %v", name, got, wantPromise)
 						}
 						if name == "thenable" || name == "chainable" {
@@ -81,7 +81,7 @@ func TestValidExpectWithPromiseTypeCapability(t *testing.T) {
 							t.Error("awaited value is not number")
 						}
 						if name == "constructor" || name == "derived" {
-							if got := typeutil.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, typ); got != (name == "constructor") {
+							if got := typeutil.IsPromiseConstructorLike(lintprogram.FromContext(&ctx), ctx.TypeChecker, typ); got != (name == "constructor") {
 								t.Errorf("%s constructor predicate = %v", name, got)
 							}
 						}
@@ -92,7 +92,7 @@ func TestValidExpectWithPromiseTypeCapability(t *testing.T) {
 							}
 						}
 						if name == "external" {
-							if !typeutil.IsSymbolFromDefaultLibrary(ctx.Program(), checker.Type_symbol(typ)) {
+							if !typeutil.IsSymbolFromDefaultLibrary(lintprogram.FromContext(&ctx), checker.Type_symbol(typ)) {
 								t.Error("Promise symbol is not from default library")
 							}
 							awaited := checker.Checker_getAwaitedType(ctx.TypeChecker, typ)

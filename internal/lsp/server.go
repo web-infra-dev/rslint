@@ -25,6 +25,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"golang.org/x/sync/errgroup"
 )
@@ -205,7 +206,7 @@ type Server struct {
 	diagnostics          map[lsproto.DocumentUri][]rule.RuleDiagnostic // URI -> diagnostics
 	// ruleCatalog is the immutable Go-plus-object-plugin catalog committed with
 	// the current configuration generation.
-	ruleCatalog *rule.Catalog
+	ruleCatalog *ruleruntime.Catalog
 
 	// refreshCh coalesces project and configuration changes on the dispatch
 	// loop, which owns document and Program state.

@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -356,16 +357,16 @@ value = 1;`,
 				FileName: "/no-unassigned-vars.ts", PathKey: "/no-unassigned-vars.ts",
 			}, test.code, core.ScriptKindTS)
 			binder.BindSourceFile(sourceFile)
-			_, refsInit, _ := rule.ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{})
+			_, refsInit, _ := ruleruntime.ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{})
 			for _, shared := range []bool{false, true} {
 				for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 					t.Run(fmt.Sprintf("shared=%t/demand=%d", shared, demand), func(t *testing.T) {
-						refs := rule.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, refsInit)
-						comments := rule.NewCommentStore(sourceFile)
+						refs := ruleruntime.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, refsInit)
+						comments := ruleruntime.NewCommentStore(sourceFile)
 						ctx := rule.RuleContext{
 							SourceFile:     sourceFile,
 							Refs:           refs,
-							DisableManager: rule.NewDisableManager(sourceFile, comments),
+							DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 						}
 						var diagnostics []rule.RuleDiagnostic
 						ctx = ctx.WithDiagnosticConsumer(NoUnassignedVarsRule.Name, rule.SeverityWarning, rule.DiagnosticConsumer{

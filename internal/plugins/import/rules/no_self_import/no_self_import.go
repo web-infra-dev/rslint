@@ -2,6 +2,7 @@ package no_self_import
 
 import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
@@ -27,7 +28,7 @@ func isImportingSelf(ctx rule.RuleContext, source modules.Source) {
 	}
 	filePath := ctx.SourceFile.FileName().AsString()
 
-	if resolvedPath, _, ok := ctx.Program().ResolveModule(ctx.SourceFile, source); ok {
+	if resolvedPath, _, ok := program.FromContext(&ctx).ResolveModule(ctx.SourceFile, source); ok {
 		if /** filePath != "<text>" && */ filePath == resolvedPath {
 			ctx.ReportNode(source.Declaration(), rule.RuleMessage{
 				Id:          "import/no-self-import",

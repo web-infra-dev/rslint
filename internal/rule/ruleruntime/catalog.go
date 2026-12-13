@@ -1,24 +1,26 @@
-package rule
+package ruleruntime
 
 import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 // Catalog is an immutable, name-indexed snapshot of the rules available to a
 // lint run. A catalog can be shared by concurrent resolvers and lint workers.
 // Deriving a catalog for one ESLint-plugin set does not change the receiver.
 type Catalog struct {
-	rules                map[string]Rule
+	rules                map[string]rule.Rule
 	ruleNamesByNamespace map[string][]string
 	hasESLintPluginRules bool
 }
 
 // NewCatalog builds a rule catalog. When the input contains duplicate names,
 // the last rule wins, matching the existing rule-assembly semantics.
-func NewCatalog(rules ...Rule) *Catalog {
-	byName := make(map[string]Rule, len(rules))
+func NewCatalog(rules ...rule.Rule) *Catalog {
+	byName := make(map[string]rule.Rule, len(rules))
 	for _, ruleImpl := range rules {
 		byName[ruleImpl.Name] = ruleImpl
 	}
@@ -40,7 +42,7 @@ func Namespace(ruleName string) string {
 	return ""
 }
 
-func newCatalog(rules map[string]Rule) *Catalog {
+func newCatalog(rules map[string]rule.Rule) *Catalog {
 	ruleNamesByNamespace := make(map[string][]string)
 	hasESLintPluginRules := false
 	for ruleName, ruleImpl := range rules {
@@ -70,7 +72,7 @@ func (c *Catalog) ForESLintPlugins(plugins []ESLintPluginMetadata) (*Catalog, []
 		return c, nil
 	}
 
-	byName := make(map[string]Rule, len(c.rules))
+	byName := make(map[string]rule.Rule, len(c.rules))
 	for ruleName, ruleImpl := range c.rules {
 		if !ruleImpl.IsEslintPluginRule {
 			byName[ruleName] = ruleImpl
@@ -94,7 +96,7 @@ func (c *Catalog) ForESLintPlugins(plugins []ESLintPluginMetadata) (*Catalog, []
 				}
 				continue
 			}
-			byName[fullName] = Rule{
+			byName[fullName] = rule.Rule{
 				Name:               fullName,
 				IsEslintPluginRule: true,
 				Run:                runESLintPluginPlaceholder,
@@ -104,7 +106,9 @@ func (c *Catalog) ForESLintPlugins(plugins []ESLintPluginMetadata) (*Catalog, []
 	return newCatalog(byName), shadowed
 }
 
-func runESLintPluginPlaceholder(RuleContext, []any) RuleListeners { return RuleListeners{} }
+func runESLintPluginPlaceholder(rule.RuleContext, []any) rule.RuleListeners {
+	return rule.RuleListeners{}
+}
 
 // RuleNamesForNamespace returns a sorted copy of the rule names in namespace.
 // Core rules use the empty namespace.
@@ -116,7 +120,7 @@ func (c *Catalog) RuleNamesForNamespace(namespace string) []string {
 }
 
 // Lookup returns the rule available under name.
-func (c *Catalog) Lookup(name string) (Rule, bool) {
+func (c *Catalog) Lookup(name string) (rule.Rule, bool) {
 	if c == nil {
 		panic("rule catalog is required")
 	}
@@ -125,7 +129,7 @@ func (c *Catalog) Lookup(name string) (Rule, bool) {
 }
 
 // AllRules returns a copy of the catalog's name-indexed rules.
-func (c *Catalog) AllRules() map[string]Rule {
+func (c *Catalog) AllRules() map[string]rule.Rule {
 	if c == nil {
 		panic("rule catalog is required")
 	}

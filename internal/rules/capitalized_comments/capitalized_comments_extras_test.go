@@ -37,6 +37,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -251,7 +252,7 @@ func TestFollowingTokenStarts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	comments := rule.NewCommentStore(sourceFile).All()
+	comments := ruleruntime.NewCommentStore(sourceFile).All()
 	_, got := tokenBoundaries(sourceFile, comments)
 	want := []int{strings.Index(source, "1"), strings.Index(source, "last"), strings.Index(source, "last")}
 	if !reflect.DeepEqual(got, want) {
@@ -268,7 +269,7 @@ func BenchmarkTokenBoundaries(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			comments := rule.NewCommentStore(sourceFile).All()
+			comments := ruleruntime.NewCommentStore(sourceFile).All()
 
 			b.ResetTimer()
 			for range b.N {

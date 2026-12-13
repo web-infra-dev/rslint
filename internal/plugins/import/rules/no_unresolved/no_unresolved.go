@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
@@ -57,7 +58,7 @@ var NoUnresolvedRule = rule.Rule{
 			}
 			if resolver == nil {
 				resolver = import_utils.NewImportResolver(ctx)
-				checkCase = (strict || opts["caseSensitive"] != false) && !ctx.Program().FS().CaseSensitivity().IsCaseSensitive()
+				checkCase = (strict || opts["caseSensitive"] != false) && !program.FromContext(&ctx).FS().CaseSensitivity().IsCaseSensitive()
 			}
 			path, found, resolveError := resolver.Resolve(ref.WithSpecifier(source))
 			if resolveError != "" && !reportedResolverError {
@@ -105,9 +106,9 @@ func pathHasExactCase(ctx rule.RuleContext, path string, strict bool) bool {
 	}
 	cwd := ctx.ProcessCurrentDirectory()
 	if cwd == "" {
-		cwd = ctx.Program().CurrentDirectory()
+		cwd = program.FromContext(&ctx).CurrentDirectory()
 	}
-	return rule.CachedByProgram(ctx, exactCaseKey{path, cwd, strict}, func() bool {
+	return program.CachedByProgram(ctx, exactCaseKey{path, cwd, strict}, func() bool {
 		for path != "" {
 			if !strict && ecmascript.EqualsWhenLowercased(path, cwd) {
 				return true
@@ -120,7 +121,7 @@ func pathHasExactCase(ctx rule.RuleContext, path string, strict bool) bool {
 			if !ok {
 				return false
 			}
-			entries := ctx.Program().FS().GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
+			entries := program.FromContext(&ctx).FS().GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
 			name := tspath.GetBaseFileName(path)
 			if !slices.Contains(entries.Files, name) && !slices.Contains(entries.Directories, name) {
 				return false

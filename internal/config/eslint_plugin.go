@@ -1,12 +1,14 @@
 package config
 
-import "github.com/web-infra-dev/rslint/internal/rule"
+import (
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+)
 
 // EslintPluginEntry is the metadata Go receives for one ESLint plugin
 // mounted via a config's object-form `plugins`. The live plugin object stays in
 // Node (the worker re-imports the config file to obtain it); Go only needs the
 // prefix and rule names to build the run-scoped rule catalog.
-type EslintPluginEntry = rule.ESLintPluginMetadata
+type EslintPluginEntry = ruleruntime.ESLintPluginMetadata
 
 // PluginMergedMaps extracts the per-file languageOptions (the raw map) and
 // settings a plugin-lint dispatch needs from a resolved MergedConfig, so the

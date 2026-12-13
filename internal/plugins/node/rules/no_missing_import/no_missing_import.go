@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 )
@@ -22,7 +23,7 @@ var NoMissingImportRule = rule.Rule{
 		if fileName == "<input>" {
 			return nil
 		}
-		p := ctx.Program()
+		p := program.FromContext(&ctx)
 		if p == nil {
 			return nil
 		}

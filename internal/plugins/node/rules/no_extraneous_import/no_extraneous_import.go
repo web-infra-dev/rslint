@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
@@ -20,7 +21,7 @@ var NoExtraneousImportRule = rule.Rule{
 	Name:   "node/no-extraneous-import",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		p := ctx.Program()
+		p := program.FromContext(&ctx)
 		fileName := ctx.SourceFile.FileName().AsString()
 		if p == nil || fileName == "<input>" {
 			return nil

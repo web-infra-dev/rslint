@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
@@ -18,7 +19,7 @@ var NoUnpublishedImportRule = rule.Rule{
 	Name:   "node/no-unpublished-import",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		p, fileName := ctx.Program(), ctx.SourceFile.FileName().AsString()
+		p, fileName := program.FromContext(&ctx), ctx.SourceFile.FileName().AsString()
 		var opts map[string]any
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)

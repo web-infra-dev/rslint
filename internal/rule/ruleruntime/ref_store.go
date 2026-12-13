@@ -1,13 +1,16 @@
-package rule
+package ruleruntime
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
+
+var _ rule.RefStore = (*RefStore)(nil)
 
 // RefStore owns the per-file identifier-reference index for one linted source
 // file: given a symbol declared in the file, it returns every identifier that

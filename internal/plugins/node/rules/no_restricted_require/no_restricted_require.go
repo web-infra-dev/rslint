@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 )
@@ -29,14 +30,14 @@ var NoRestrictedRequireRule = rule.Rule{
 				var resolution *moduleresolver.Options
 				for _, target := range nodeutil.CollectRequireTargets(ctx) {
 					message := restrictions.Match(target.Name, func() string {
-						if ctx.Program() == nil {
+						if program.FromContext(&ctx) == nil {
 							return ""
 						}
 						if resolution == nil {
 							options := nodeutil.RequireResolutionOptions(ctx, nil)
 							resolution = &options
 						}
-						return nodeutil.RequireFilePath(ctx.Program(), target.Name, ctx.SourceFile.FileName().AsString(), *resolution)
+						return nodeutil.RequireFilePath(program.FromContext(&ctx), target.Name, ctx.SourceFile.FileName().AsString(), *resolution)
 					})
 					if message != nil {
 						ctx.ReportNode(target.Node, *message)

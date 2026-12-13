@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -135,12 +136,12 @@ func TestNormalizeConstructorOptions(t *testing.T) {
 
 func TestNoEmptyFunctionConstructorOptionSchema(t *testing.T) {
 	for _, option := range []string{"private-constructors", "protected-constructors"} {
-		if err := NoEmptyFunctionRule.Schema.Validate(noEmptyAllow(option)); err != nil {
+		if err := ruleschema.Validate(NoEmptyFunctionRule.Schema, noEmptyAllow(option)); err != nil {
 			t.Errorf("schema rejected typescript-eslint option %q: %v", option, err)
 		}
 	}
 	for _, option := range []string{"privateConstructors", "protectedConstructors"} {
-		if err := NoEmptyFunctionRule.Schema.Validate(noEmptyAllow(option)); err == nil {
+		if err := ruleschema.Validate(NoEmptyFunctionRule.Schema, noEmptyAllow(option)); err == nil {
 			t.Errorf("schema accepted ESLint-only option %q", option)
 		}
 	}

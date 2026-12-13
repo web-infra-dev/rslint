@@ -130,7 +130,7 @@ func isConditionBoundary(node *ast.Node) bool {
 // collectIdentifierSymbols mirrors ESLint's per-reference ancestor walk.
 // Symbols are resolved via RefStore.Resolve, which falls back to the
 // TypeChecker internally for identifiers its per-file binder walk can't place.
-func collectIdentifierSymbols(condition *ast.Node, refs *rule.RefStore, checkConditionalExpressions bool) []identifierRef {
+func collectIdentifierSymbols(condition *ast.Node, refs rule.RefStore, checkConditionalExpressions bool) []identifierRef {
 	if condition == nil {
 		return nil
 	}
@@ -217,7 +217,7 @@ func isVarDeclarationWrittenInLoop(sym *ast.Symbol, condition *ast.Node, body *a
 // loop. The caller always has exactly one function symbol, so accepting it
 // directly avoids constructing a single-element slice for every candidate
 // modifier.
-func isReferencedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
+func isReferencedInLoop(refs rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
 	for _, ref := range refs.References(sym) {
 		if nodeIsInLoopRange(ref, condition, body, incrementor) {
 			return true
@@ -245,7 +245,7 @@ func enclosingFunctionDeclaration(ref *ast.Node) *ast.Node {
 // for direct writes before applying ESLint's secondary called-function check.
 // The previous implementation scanned the same list independently for the
 // condition, body, incrementor, and called-function path.
-func isModifiedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
+func isModifiedInLoop(refs rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
 	symbolRefs := refs.References(sym)
 	for _, ref := range symbolRefs {
 		if utils.IsWriteReference(ref) && nodeIsInLoopRange(ref, condition, body, incrementor) {

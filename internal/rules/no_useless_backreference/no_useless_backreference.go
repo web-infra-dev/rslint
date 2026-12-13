@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
@@ -72,7 +73,7 @@ func sourceMayUseRegExp(ctx rule.RuleContext) bool {
 	// With type information, an alias can arrive through an import or ambient
 	// declaration without any RegExp-related identifier in this source file.
 	// Keep the broad listeners in that case so those aliases remain observable.
-	if ctx.TypeChecker != nil && ctx.Program() != nil {
+	if ctx.TypeChecker != nil && program.FromContext(&ctx) != nil {
 		return true
 	}
 
@@ -370,7 +371,7 @@ func classifyBuiltinRegExpConstructorType(
 	callee *ast.Node,
 	cache *regExpCalleeCache,
 ) (isConstructor bool, conclusive bool) {
-	if ctx.TypeChecker == nil || ctx.Program() == nil || callee == nil {
+	if ctx.TypeChecker == nil || program.FromContext(&ctx) == nil || callee == nil {
 		return false, false
 	}
 	t := ctx.TypeChecker.GetTypeAtLocation(callee)
@@ -386,7 +387,7 @@ func classifyBuiltinRegExpConstructorType(
 	if result, ok := cache.types[t]; ok {
 		return result, true
 	}
-	result := typeutil.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, t, "RegExpConstructor")
+	result := typeutil.IsBuiltinSymbolLike(program.FromContext(&ctx), ctx.TypeChecker, t, "RegExpConstructor")
 	if cache.types == nil {
 		cache.types = make(map[*checker.Type]bool)
 	}

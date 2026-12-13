@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -39,11 +40,11 @@ func TestNoUnnecessaryTypeAssertionReportingDemand(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var diagnostics []rule.RuleDiagnostic
-			ctx := rule.RuleContext{
+			ctx := lintprogram.BindContext(rule.RuleContext{
 				SourceFile:     sourceFile,
 				TypeChecker:    typeChecker,
-				DisableManager: rule.NewDisableManager(sourceFile, rule.NewCommentStore(sourceFile)),
-			}.WithProgram(program).WithDiagnosticConsumer(NoUnnecessaryTypeAssertionRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
+				DisableManager: ruleruntime.NewDisableManager(sourceFile, ruleruntime.NewCommentStore(sourceFile)),
+			}, program).WithDiagnosticConsumer(NoUnnecessaryTypeAssertionRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 				Demand: test.demand,
 				Report: func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },
 			})

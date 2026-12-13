@@ -1050,7 +1050,7 @@ func TestAutofixCrossFileMetadataChangesWithStableASTs(t *testing.T) {
 					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "change", Description: "use module"}, rule.RuleFix{Range: r, Text: "module"})
 				}
 			case app:
-				p := ctx.Program()
+				p := program.FromContext(&ctx)
 				if p.SourceFileMetadata(p.GetSourceFile(dep)).PackageJsonType == "module" {
 					ctx.ReportRange(core.NewTextRange(0, 6), rule.RuleMessage{Id: "esm", Description: "ESM dependency"})
 				}
@@ -1648,7 +1648,7 @@ func TestAutofixSourceFilesEnumerationPreservesUntouchedProjectReuseAndRerunsTou
 			Name:     "test/enumerate-program-sources",
 			Severity: rule.SeverityError,
 			Run: func(ctx rule.RuleContext) rule.RuleListeners {
-				_ = ctx.Program().SourceFiles()
+				_ = program.FromContext(&ctx).SourceFiles()
 				filePath := tspath.NormalizePath(ctx.SourceFile.FileName().AsString())
 				if filePath == scriptB {
 					untouchedScriptRuns.Add(1)
@@ -2078,7 +2078,7 @@ func runTwoRoundExternalFSRead1000SourceScenario(
 		Severity: rule.SeverityError,
 		Run: func(ctx rule.RuleContext) rule.RuleListeners {
 			fsRuleRuns.Add(1)
-			_ = ctx.Program().FileExists(ctx.SourceFile.FileName().AsString())
+			_ = program.FromContext(&ctx).FileExists(ctx.SourceFile.FileName().AsString())
 			return nil
 		},
 	}}
@@ -2250,7 +2250,7 @@ func TestAutofixNativeAndTypeDiagnosticsShareCheckerOrder(t *testing.T) {
 				Name: "test/read", Severity: rule.SeverityError,
 				Run: func(ctx rule.RuleContext) rule.RuleListeners {
 					if tc.externalRead {
-						_ = ctx.Program().FileExists("/other/input.ts")
+						_ = program.FromContext(&ctx).FileExists("/other/input.ts")
 					}
 					calls++
 					return nil
@@ -2353,7 +2353,7 @@ func TestAutofixTwoRoundExternalFSReadSkipsWholeProjectSnapshot(t *testing.T) {
 		Severity: rule.SeverityError,
 		Run: func(ctx rule.RuleContext) rule.RuleListeners {
 			fsFileRuns.Add(1)
-			_ = ctx.Program().FileExists(ctx.SourceFile.FileName().AsString())
+			_ = program.FromContext(&ctx).FileExists(ctx.SourceFile.FileName().AsString())
 			return nil
 		},
 	}}

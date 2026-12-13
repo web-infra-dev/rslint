@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 type effectiveConfigPlan struct {
@@ -38,7 +39,7 @@ type configTargetCacheKey struct {
 type FileConfigResolver struct {
 	config          RslintConfig
 	configDirectory string
-	catalog         *rule.Catalog
+	catalog         *ruleruntime.Catalog
 	targetResolver  *configTargetResolver
 	matchSource     *targetMatchSource
 
@@ -52,7 +53,7 @@ type FileConfigResolver struct {
 func NewFileConfigResolver(
 	config RslintConfig,
 	cwd string,
-	catalog *rule.Catalog,
+	catalog *ruleruntime.Catalog,
 ) *FileConfigResolver {
 	return NewFileConfigResolverWithFS(config, cwd, nil, catalog)
 }
@@ -63,7 +64,7 @@ func NewFileConfigResolverWithFS(
 	config RslintConfig,
 	cwd string,
 	fsys vfs.FS,
-	catalog *rule.Catalog,
+	catalog *ruleruntime.Catalog,
 ) *FileConfigResolver {
 	return newFileConfigResolver(
 		config,
@@ -81,7 +82,7 @@ func NewFileConfigResolverWithPathSpaces(
 	configDirectory string,
 	fsys vfs.FS,
 	pathSpaces *PathSpaceSnapshot,
-	catalog *rule.Catalog,
+	catalog *ruleruntime.Catalog,
 	gitPolicy *GitPolicy,
 ) (*FileConfigResolver, error) {
 	matcher, err := NewTargetMatcherWithPathSpaces(
@@ -107,7 +108,7 @@ func NewFileConfigResolverWithPathSpaces(
 func newFileConfigResolver(
 	config RslintConfig,
 	configDirectory string,
-	catalog *rule.Catalog,
+	catalog *ruleruntime.Catalog,
 	targetResolver *configTargetResolver,
 ) *FileConfigResolver {
 	if catalog == nil {

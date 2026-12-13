@@ -3,6 +3,7 @@ package no_label_var
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -61,7 +62,7 @@ var NoLabelVarRule = rule.Rule{
 					return
 				}
 
-				if !ast.IsInJSFile(node) && rule.IsDefaultTypeScriptTypeGlobal(name) {
+				if !ast.IsInJSFile(node) && typeglobals.IsDefaultTypeScriptTypeGlobal(name) {
 					report(node)
 					return
 				}

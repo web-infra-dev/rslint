@@ -11,6 +11,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_namespace"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -164,7 +166,7 @@ func TestNoNamespaceSchema(t *testing.T) {
 		{true},
 		{map[string]any{}, map[string]any{}},
 	} {
-		if err := no_namespace.NoNamespaceRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(no_namespace.NoNamespaceRule.Schema, options); err == nil {
 			t.Errorf("accepted invalid options: %#v", options)
 		}
 	}
@@ -181,7 +183,7 @@ func TestNoNamespaceEditDemand(t *testing.T) {
 				var diagnostics []rule.RuleDiagnostic
 				ctx := (rule.RuleContext{
 					SourceFile: file,
-					Refs:       rule.NewRefStore(file, &core.CompilerOptions{}, nil, rule.RefStoreInit{}),
+					Refs:       ruleruntime.NewRefStore(file, &core.CompilerOptions{}, nil, ruleruntime.RefStoreInit{}),
 				}).WithDiagnosticConsumer(no_namespace.NoNamespaceRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 					Demand: demand,
 					Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },

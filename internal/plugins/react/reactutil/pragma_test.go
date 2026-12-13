@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 func TestParseReactVersion(t *testing.T) {
@@ -194,7 +195,7 @@ func TestGetReactPragmaFromContextCommentAnnotations(t *testing.T) {
 			}, testCase.source, core.ScriptKindTSX)
 			ctx := rule.RuleContext{
 				SourceFile: sourceFile,
-				Comments:   rule.NewCommentStore(sourceFile),
+				Comments:   ruleruntime.NewCommentStore(sourceFile),
 				Settings:   testCase.settings,
 			}
 			if got := GetReactPragmaFromContext(ctx); got != testCase.want {
@@ -202,7 +203,7 @@ func TestGetReactPragmaFromContextCommentAnnotations(t *testing.T) {
 			}
 			otherContext := rule.RuleContext{
 				SourceFile: sourceFile,
-				Comments:   rule.NewCommentStore(sourceFile),
+				Comments:   ruleruntime.NewCommentStore(sourceFile),
 				Settings:   settingsPragma("Other"),
 			}
 			want := testCase.wantOtherSettings

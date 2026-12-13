@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -30,7 +31,7 @@ type exportDocumentation struct {
 }
 
 func newExportDocumentation(file *ast.SourceFile, styles []string) *exportDocumentation {
-	docs := &exportDocumentation{file: file, comments: rule.NewCommentStore(file).All(), styles: styles}
+	docs := &exportDocumentation{file: file, comments: rslint_utils.CollectSourceFileComments(file), styles: styles}
 	docs.module = docs.moduleDeprecation()
 	return docs
 }
@@ -64,8 +65,8 @@ func (m *ExportMeta) Deprecation(ctx rule.RuleContext) *Deprecation {
 }
 
 func exportDocumentationAvailable(ctx rule.RuleContext, file *ast.SourceFile) bool {
-	return exportExtensionAllowed(ctx.Settings, file.FileName().AsString()) && ctx.Program().IsValid() &&
-		len(ctx.Program().SyntacticDiagnostics(context.Background(), file)) == 0
+	return exportExtensionAllowed(ctx.Settings, file.FileName().AsString()) && program.FromContext(&ctx).IsValid() &&
+		len(program.FromContext(&ctx).SyntacticDiagnostics(context.Background(), file)) == 0
 }
 
 // DefaultDeprecation includes documentation on TypeScript export assignments

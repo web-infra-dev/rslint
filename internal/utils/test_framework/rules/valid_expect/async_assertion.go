@@ -25,6 +25,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/nodebuilder"
 	"github.com/microsoft/TypeScript/tsc/shim/printer"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
@@ -219,7 +220,7 @@ type AsyncAssertionResolver struct {
 	sourceFile                            *ast.SourceFile
 	typeChecker                           *checker.Checker
 	compilerOptions                       *core.CompilerOptions
-	refs                                  *rule.RefStore
+	refs                                  rule.RefStore
 	staticStrings                         *staticeval.StaticStringEvaluator
 	disallowBuiltinToResolveReject        bool
 	checkedFileExtend                     bool
@@ -296,7 +297,7 @@ type AsyncAssertionResolver struct {
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
 func NewAsyncAssertionResolver(ctx rule.RuleContext) *AsyncAssertionResolver {
 	var compilerOptions *core.CompilerOptions
-	if prog := ctx.Program(); prog != nil {
+	if prog := program.FromContext(&ctx); prog != nil {
 		compilerOptions = prog.Options()
 	}
 	return &AsyncAssertionResolver{

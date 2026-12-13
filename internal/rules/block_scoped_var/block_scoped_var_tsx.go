@@ -3,7 +3,8 @@ package block_scoped_var
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
@@ -279,7 +280,7 @@ func (state *blockScopedVarState) implicitTypeGlobalGroups() map[string]*varGrou
 	}
 
 	activeTypeGlobals := make(map[string]bool)
-	sourceProgram := state.ctx.Program()
+	sourceProgram := program.FromContext(&state.ctx)
 	if sourceProgram != nil && state.ctx.TypeChecker != nil {
 		typeutil.AddDefaultLibraryTypeGlobalNames(activeTypeGlobals, sourceProgram, state.ctx.TypeChecker)
 	}
@@ -290,7 +291,7 @@ func (state *blockScopedVarState) implicitTypeGlobalGroups() map[string]*varGrou
 			sourceProgram.Options().GetEmitScriptTarget() == core.ScriptTargetESNext)
 	if defaultESNext {
 		for _, group := range state.groupOrder {
-			if rule.IsDefaultTypeScriptTypeGlobal(group.name) {
+			if typeglobals.IsDefaultTypeScriptTypeGlobal(group.name) {
 				activeTypeGlobals[group.name] = true
 			}
 		}
@@ -320,7 +321,7 @@ func (state *blockScopedVarState) implicitTypeGlobalGroups() map[string]*varGrou
 }
 
 func (state *blockScopedVarState) isDefaultLibrarySymbol(symbol *ast.Symbol) bool {
-	sourceProgram := state.ctx.Program()
+	sourceProgram := program.FromContext(&state.ctx)
 	return sourceProgram != nil && typeutil.IsSymbolFromDefaultLibrary(sourceProgram, symbol)
 }
 

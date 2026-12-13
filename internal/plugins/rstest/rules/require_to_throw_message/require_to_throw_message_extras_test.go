@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -147,11 +148,11 @@ func missingError(line, column, endColumn int, matcher string) []rule_tester.Inv
 
 func TestRequireToThrowMessageSchema(t *testing.T) {
 	for _, options := range [][]any{nil, {}} {
-		if err := RequireToThrowMessageRule.Schema.Validate(options); err != nil {
+		if err := ruleschema.Validate(RequireToThrowMessageRule.Schema, options); err != nil {
 			t.Errorf("expected options %#v to pass schema validation: %v", options, err)
 		}
 	}
-	if err := RequireToThrowMessageRule.Schema.Validate([]any{map[string]any{}}); err == nil {
+	if err := ruleschema.Validate(RequireToThrowMessageRule.Schema, []any{map[string]any{}}); err == nil {
 		t.Error("expected a non-empty options array to fail schema validation")
 	}
 }

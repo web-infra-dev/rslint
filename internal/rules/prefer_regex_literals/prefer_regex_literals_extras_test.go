@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -344,7 +345,7 @@ func TestPreferRegexLiteralsEditDemand(t *testing.T) {
 		var diagnostics []rule.RuleDiagnostic
 		ctx := rule.RuleContext{
 			SourceFile:     sourceFile,
-			DisableManager: rule.NewDisableManager(sourceFile, rule.NewCommentStore(sourceFile)),
+			DisableManager: ruleruntime.NewDisableManager(sourceFile, ruleruntime.NewCommentStore(sourceFile)),
 		}.WithDiagnosticConsumer(PreferRegexLiteralsRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(diagnostic rule.RuleDiagnostic) {

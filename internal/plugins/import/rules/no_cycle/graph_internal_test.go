@@ -457,11 +457,11 @@ func TestEnsureExploredHandlesUnreferencedFilesWithoutRetainingScratch(t *testin
 		t.Fatalf("NewFromRoots: %v", err)
 	}
 
-	settings := import_utils.SettingsFor((rule.RuleContext{
+	settings := import_utils.SettingsFor(program.BindContext(rule.RuleContext{
 		Settings: map[string]interface{}{
 			"import/ignore": []interface{}{`/ignored\.ts$`},
 		},
-	}).WithProgram(p))
+	}, p))
 	opts := ruleOptions{
 		maxDepth:       unlimitedDepth,
 		referenceKinds: program.ESModuleReferences,

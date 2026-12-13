@@ -1,4 +1,4 @@
-package rule
+package ruleruntime
 
 import (
 	"slices"
@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -23,10 +24,10 @@ import (
 // RefStore for direct inspection.
 func newBoundRefStore(t *testing.T, fileName string, scriptKind core.ScriptKind, source string) (*ast.SourceFile, *RefStore) {
 	t.Helper()
-	return newBoundRefStoreWithLanguageOptions(t, fileName, scriptKind, source, LanguageOptions{})
+	return newBoundRefStoreWithLanguageOptions(t, fileName, scriptKind, source, rule.LanguageOptions{})
 }
 
-func newBoundRefStoreWithLanguageOptions(t *testing.T, fileName string, scriptKind core.ScriptKind, source string, languageOptions LanguageOptions) (*ast.SourceFile, *RefStore) {
+func newBoundRefStoreWithLanguageOptions(t *testing.T, fileName string, scriptKind core.ScriptKind, source string, languageOptions rule.LanguageOptions) (*ast.SourceFile, *RefStore) {
 	t.Helper()
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: tspath.RootedFilePath(fileName),
@@ -70,7 +71,7 @@ func newCheckedRefStoreWithFile(t *testing.T, fileName string, source string, ts
 		t.Fatalf("GetSourceFile(%q) = nil", filePath)
 	}
 	tc, done := program.GetTypeChecker(t.Context())
-	_, refsInit, _ := ResolveLanguageDefaults(sourceFile.FileName().AsString(), LanguageOptions{})
+	_, refsInit, _ := ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{})
 	return sourceFile, NewRefStore(sourceFile, program.Options(), tc, refsInit), done
 }
 
@@ -89,7 +90,7 @@ func newCheckedRefStoreFromFixture(t *testing.T, archive *txtarfs.Archive, prefi
 		t.Fatalf("GetSourceFile(%q) = nil", filePath)
 	}
 	tc, done := program.GetTypeChecker(t.Context())
-	_, refsInit, _ := ResolveLanguageDefaults(sourceFile.FileName().AsString(), LanguageOptions{})
+	_, refsInit, _ := ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{})
 	return sourceFile, NewRefStore(sourceFile, program.Options(), tc, refsInit), done
 }
 
@@ -170,7 +171,7 @@ func TestRefStoreGlobalReferenceUsesEffectiveProgramScope(t *testing.T) {
 				"/effective-program-scope.ts",
 				core.ScriptKindTS,
 				test.source,
-				LanguageOptions{SourceType: test.sourceType},
+				rule.LanguageOptions{SourceType: test.sourceType},
 			)
 			occurrences := identifiers(sourceFile.AsNode(), "Boolean")
 			if len(occurrences) != 2 {
@@ -1328,7 +1329,7 @@ func TestRefStoreGlobalReferenceProgramScopeSemantics(t *testing.T) {
 				PathKey:  tspath.PathKey(test.fileName),
 			}, test.source, test.scriptKind)
 			binder.BindSourceFile(sourceFile)
-			_, refsInit, _ := ResolveLanguageDefaults(test.fileName, LanguageOptions{SourceType: test.sourceType})
+			_, refsInit, _ := ResolveLanguageDefaults(test.fileName, rule.LanguageOptions{SourceType: test.sourceType})
 			refs := NewRefStore(sourceFile, &core.CompilerOptions{}, nil, refsInit)
 			occurrences := identifiers(sourceFile.AsNode(), "Promise")
 			if len(occurrences) == 0 {

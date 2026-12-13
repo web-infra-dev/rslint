@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/test_framework/padding"
 )
 
@@ -57,12 +58,12 @@ func runRules(
 		FileName: "/padding.ts",
 		PathKey:  "/padding.ts",
 	}, code, core.ScriptKindTS)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithDiagnosticConsumer("test/padding", rule.SeverityError, rule.DiagnosticConsumer{
 		Demand: demand,
 		Report: func(diagnostic rule.RuleDiagnostic) {
@@ -112,8 +113,8 @@ func runNamedRules(
 		FileName: "/padding.ts",
 		PathKey:  "/padding.ts",
 	}, code, core.ScriptKindTS)
-	comments := rule.NewCommentStore(sourceFile)
-	disableManager := rule.NewDisableManager(sourceFile, comments)
+	comments := ruleruntime.NewCommentStore(sourceFile)
+	disableManager := ruleruntime.NewDisableManager(sourceFile, comments)
 	cache := rule.NewFileCache()
 	var diagnostics []rule.RuleDiagnostic
 	var eof func(*ast.Node)
@@ -378,7 +379,7 @@ func TestPaddingAtomicRuleWinsOverAggregateRegardlessOfRegistrationOrder(t *test
 		FileName: "/padding.ts",
 		PathKey:  "/padding.ts",
 	}, code, core.ScriptKindTS)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	cache := rule.NewFileCache()
 	var diagnostics []rule.RuleDiagnostic
 	definitions := []padding.Definition{
@@ -391,7 +392,7 @@ func TestPaddingAtomicRuleWinsOverAggregateRegardlessOfRegistrationOrder(t *test
 		ctx := rule.RuleContext{
 			SourceFile:     sourceFile,
 			Comments:       comments,
-			DisableManager: rule.NewDisableManager(sourceFile, comments),
+			DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 		}.WithFileCache(cache).WithDiagnosticConsumer(
 			definition.Name,
 			rule.SeverityError,
@@ -427,7 +428,7 @@ func TestPaddingFamiliesReportIndependently(t *testing.T) {
 		FileName: "/padding.ts",
 		PathKey:  "/padding.ts",
 	}, code, core.ScriptKindTS)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	cache := rule.NewFileCache()
 	var diagnostics []rule.RuleDiagnostic
 	var listenersForTraversal []rule.RuleListeners
@@ -439,7 +440,7 @@ func TestPaddingFamiliesReportIndependently(t *testing.T) {
 		ctx := rule.RuleContext{
 			SourceFile:     sourceFile,
 			Comments:       comments,
-			DisableManager: rule.NewDisableManager(sourceFile, comments),
+			DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 		}.WithFileCache(cache).WithDiagnosticConsumer(
 			definition.Name,
 			rule.SeverityError,
@@ -540,12 +541,12 @@ func TestPaddingUsesDefinitionMessage(t *testing.T) {
 		FileName: "/padding.ts",
 		PathKey:  "/padding.ts",
 	}, code, core.ScriptKindTS)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithFileCache(rule.NewFileCache()).WithDiagnosticConsumer(
 		"test/padding",
 		rule.SeverityError,
@@ -589,12 +590,12 @@ func TestPaddingCopiesInputs(t *testing.T) {
 		FileName: "/padding.ts",
 		PathKey:  "/padding.ts",
 	}, code, core.ScriptKindTS)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithDiagnosticConsumer("test/padding", rule.SeverityError, rule.DiagnosticConsumer{
 		Report: func(diagnostic rule.RuleDiagnostic) {
 			diagnostics = append(diagnostics, diagnostic)
@@ -631,8 +632,8 @@ func runConfiguredRules(t *testing.T, code string, rules []configuredRule) []rul
 		FileName: "/padding.ts",
 		PathKey:  "/padding.ts",
 	}, code, core.ScriptKindTS)
-	comments := rule.NewCommentStore(sourceFile)
-	disableManager := rule.NewDisableManager(sourceFile, comments)
+	comments := ruleruntime.NewCommentStore(sourceFile)
+	disableManager := ruleruntime.NewDisableManager(sourceFile, comments)
 	cache := rule.NewFileCache()
 	var diagnostics []rule.RuleDiagnostic
 	var eof func(*ast.Node)

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -932,7 +933,7 @@ declare namespace N {
 		// ---- Branch lock-in: > 2 extends behaves identically to 2 extends
 		// (arm D triggers on `extend.length > 1`, not `=== 2`) ----
 		{
-			Code: `interface Foo extends A, B, C { x: number }`,
+			Code:   `interface Foo extends A, B, C { x: number }`,
 			Errors: []rule_tester.InvalidTestCaseError{},
 		},
 
@@ -1022,11 +1023,11 @@ declare namespace N {
 // name would report. Upstream's schema declares a bare string.
 func TestNoEmptyObjectTypeAllowWithNameSchema(t *testing.T) {
 	invalid := []any{map[string]any{"allowWithName": "("}}
-	if err := NoEmptyObjectTypeRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(NoEmptyObjectTypeRule.Schema, invalid); err == nil {
 		t.Error("expected an invalid allowWithName regex to fail schema validation")
 	}
 	valid := []any{map[string]any{"allowWithName": "Props$"}}
-	if err := NoEmptyObjectTypeRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(NoEmptyObjectTypeRule.Schema, valid); err != nil {
 		t.Errorf("expected a valid allowWithName regex to pass schema validation, got: %v", err)
 	}
 }

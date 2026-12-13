@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -63,7 +64,7 @@ func sourceHasPromiseBinding(ctx rule.RuleContext) bool {
 }
 
 func isGlobalPromiseReference(ctx rule.RuleContext, identifier *ast.Node) bool {
-	compilerOptions := ctx.Program().Options()
+	compilerOptions := program.FromContext(&ctx).Options()
 	if compilerOptions != nil && ctx.SourceFile != nil && ctx.SourceFile.IsBound() {
 		if ast.IsGlobalSourceFile(ctx.SourceFile.AsNode()) && ctx.SourceFile.Locals.Get("Promise") != nil {
 			// ESLint stores user declarations and configured globals in one

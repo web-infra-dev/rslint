@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
@@ -80,7 +81,7 @@ func checkParameter(ctx rule.RuleContext, param *ast.Node, opts PreferReadonlyPa
 	readonly := typescriptutil.IsTypeReadonly(ctx.TypeChecker, paramType, typescriptutil.ReadonlynessOptions{
 		Allow:                  opts.Allow,
 		TreatMethodsAsReadonly: opts.TreatMethodsAsReadonly,
-	}, ctx.Program())
+	}, program.FromContext(&ctx))
 	if !readonly && !typescriptutil.IsTypeBrandedLiteralLike(ctx.TypeChecker, paramType) {
 		// ESTree excludes parameter decorators and TSParameterProperty modifiers
 		// from the reported parameter node, but keeps a RestElement's `...`.

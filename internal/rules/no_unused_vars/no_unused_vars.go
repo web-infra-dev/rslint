@@ -1895,7 +1895,7 @@ func binderSymbolByName(node *ast.Node, name string, meaning ast.SymbolFlags) *a
 // collectLocalExportTargets adds the exact local symbols consumed by one named
 // export declaration. It deliberately ignores source-bearing re-exports: in
 // `export { A } from "mod"`, A does not refer to an in-scope declaration.
-func collectLocalExportTargets(refs *rule.RefStore, node *ast.Node, targets map[*ast.Symbol]bool) {
+func collectLocalExportTargets(refs rule.RefStore, node *ast.Node, targets map[*ast.Symbol]bool) {
 	if node == nil || node.Kind != ast.KindExportDeclaration {
 		return
 	}
@@ -1944,7 +1944,7 @@ func collectLocalExportTargets(refs *rule.RefStore, node *ast.Node, targets map[
 //   - localExportTargets: local symbols consumed by named export declarations
 //   - globalRefsByName: references to tracked inline-global names that are not
 //     shadowed by a local declaration
-func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*ast.Symbol][]*ast.Node, writeRefs map[*ast.Symbol][]*ast.Node, localExportTargets map[*ast.Symbol]bool, globalRefsByName map[string][]*ast.Node, jsxFactories scopeanalysis.JSXRuntime) {
+func collectSymbolUsages(refs rule.RefStore, sourceFile *ast.Node, usages map[*ast.Symbol][]*ast.Node, writeRefs map[*ast.Symbol][]*ast.Node, localExportTargets map[*ast.Symbol]bool, globalRefsByName map[string][]*ast.Node, jsxFactories scopeanalysis.JSXRuntime) {
 	sf := sourceFile.AsSourceFile()
 	addUsage := func(sym *ast.Symbol, node *ast.Node) {
 		if sym == nil {
@@ -2031,7 +2031,7 @@ func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*
 // hasInlineGlobalUse applies the same read semantics as declared variables to
 // `/* global name */` entries, which have no declaration node or binder symbol.
 // Local shadows were removed while collecting globalRefsByName.
-func hasInlineGlobalUse(sourceFile *ast.SourceFile, refs *rule.RefStore, name string, references []*ast.Node) bool {
+func hasInlineGlobalUse(sourceFile *ast.SourceFile, refs rule.RefStore, name string, references []*ast.Node) bool {
 	// An explicit global belongs to ESLint's outer global scope. Modules and
 	// CommonJS files execute in a distinct top-level scope, so an
 	// `x = x + 1` there can be observed outside the file and its RHS is a real

@@ -15,6 +15,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_unresolved"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
@@ -56,7 +57,7 @@ func BenchmarkNoUnresolvedResolverConfiguration(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				ctx := (rule.RuleContext{SourceFile: p.GetSourceFile(file), Settings: configured.settings}).WithProgram(p)
+				ctx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(file), Settings: configured.settings}, p)
 				if immutable {
 					environment := &rule.RuleEnvironment{Settings: configured.settings}
 					ctx = ctx.WithFileCache(rule.NewFileCacheWithEnvironment("/resolver-bench", environment))
@@ -310,7 +311,7 @@ func TestNoUnresolvedTypeScriptFallback(t *testing.T) {
 }
 
 func TestNoUnresolvedIgnoreValidation(t *testing.T) {
-	if err := no_unresolved.NoUnresolvedRule.Schema.Validate([]any{map[string]any{"ignore": []any{"["}}}); err == nil {
+	if err := ruleschema.Validate(no_unresolved.NoUnresolvedRule.Schema, []any{map[string]any{"ignore": []any{"["}}}); err == nil {
 		t.Fatal("an invalid ignore expression must fail configuration validation")
 	}
 }
@@ -337,7 +338,7 @@ func TestNoUnresolvedCaseCache(t *testing.T) {
 		{root.Dir, false, 0}, {root.Dir, true, 1}, {"/", false, 1}, {root.Dir, false, 0},
 	} {
 		var diagnostics []rule.RuleDiagnostic
-		ctx := rule.RuleContext{SourceFile: p.GetSourceFile(file)}.WithProgram(p).
+		ctx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(file)}, p).
 			WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory(test.cwd)).
 			WithReporter(no_unresolved.NoUnresolvedRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) })
 		no_unresolved.NoUnresolvedRule.Run(ctx, []any{map[string]any{"caseSensitiveStrict": test.strict}})
@@ -367,7 +368,7 @@ func TestNoUnresolvedSourceOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	var diagnostics []rule.RuleDiagnostic
-	ctx := rule.RuleContext{SourceFile: p.GetSourceFile(file)}.WithProgram(p).WithReporter(
+	ctx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(file)}, p).WithReporter(
 		no_unresolved.NoUnresolvedRule.Name, rule.SeverityError,
 		func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },
 	)
@@ -408,10 +409,10 @@ func TestNoUnresolvedSymlinkImporter(t *testing.T) {
 	}
 	for _, preserve := range []bool{true, false} {
 		var diagnostics []rule.RuleDiagnostic
-		ctx := rule.RuleContext{
+		ctx := program.BindContext(rule.RuleContext{
 			SourceFile: p.GetSourceFile(file),
 			Settings:   map[string]any{"import/resolver": map[string]any{"node": map[string]any{"preserveSymlinks": preserve}}},
-		}.WithProgram(p).WithReporter(no_unresolved.NoUnresolvedRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) })
+		}, p).WithReporter(no_unresolved.NoUnresolvedRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) })
 		no_unresolved.NoUnresolvedRule.Run(ctx, nil)
 		if preserve {
 			if len(diagnostics) != 1 || diagnostics[0].Message.Description != "Unable to resolve path to module 'dependency'." || diagnostics[0].Message.Id != "" || diagnostics[0].Range != core.NewTextRange(7, 19) || diagnostics[0].FixesPtr != nil || diagnostics[0].Suggestions != nil {

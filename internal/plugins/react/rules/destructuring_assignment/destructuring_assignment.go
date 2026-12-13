@@ -120,7 +120,7 @@ func (s *sfcParamsStack) contextSymbol() (*ast.Symbol, bool) {
 // verify that a name-matching reference actually resolves to *this* parameter
 // and not an inner shadow. Prefer the parameter's binder Symbol because
 // RefStore can resolve local references without a checker query.
-func evalParams(params []*ast.Node, refs *rule.RefStore, tc *checker.Checker) []sfcParam {
+func evalParams(params []*ast.Node, refs rule.RefStore, tc *checker.Checker) []sfcParam {
 	out := make([]sfcParam, len(params))
 	for i, p := range params {
 		if p == nil || p.Kind != ast.KindParameter {
@@ -278,7 +278,7 @@ func findEnclosingTypeQuery(node *ast.Node) bool {
 func countPropsRefsExcludingDecl(
 	fn *ast.Node,
 	exclude *ast.Node,
-	refs *rule.RefStore,
+	refs rule.RefStore,
 	tc *checker.Checker,
 	paramName *ast.Node,
 ) int {
@@ -400,7 +400,7 @@ type ruleOptions struct {
 //     caller's name comparison alone gates the report, matching upstream's
 //     name-only behavior.
 func buildSFCMatcher(
-	refs *rule.RefStore,
+	refs rule.RefStore,
 	tc *checker.Checker,
 ) func(obj *ast.Node, paramSymbol *ast.Symbol, binderSymbol bool) bool {
 	if refs != nil {

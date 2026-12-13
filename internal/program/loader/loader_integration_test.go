@@ -31,6 +31,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -59,7 +60,7 @@ func (s *Session) buildProjectsForTest(t *testing.T, request ProjectBuildRequest
 		}
 		resolver := configLint.NewResolver(configLint.ResolverOptions{
 			ConfigsByOwner: request.Configs, DefaultRootDirectory: request.Targets.Files[0].ConfigDirectory,
-			FS: s.FS(), PathSpaces: pathSpaces, Catalog: rule.NewCatalog(),
+			FS: s.FS(), PathSpaces: pathSpaces, Catalog: ruleruntime.NewCatalog(),
 		})
 		var err error
 		request.Policies, err = resolver.ProjectPolicies(request.Targets.Files, request.SingleThreaded)
@@ -554,7 +555,7 @@ func TestBuildProjectsServiceInvocationBoundary(t *testing.T) {
 				}
 				resolver := configLint.NewResolver(configLint.ResolverOptions{
 					Config: entries, ConfigDirectory: root, DefaultRootDirectory: cwd,
-					FS: fsys, PathSpaces: plan.PathSpaces(), GitPolicy: plan.GitPolicy(), Catalog: rule.NewCatalog(),
+					FS: fsys, PathSpaces: plan.PathSpaces(), GitPolicy: plan.GitPolicy(), Catalog: ruleruntime.NewCatalog(),
 				})
 				policies, err := resolver.ProjectPolicies(plan.Files, true)
 				if err != nil {
@@ -946,7 +947,7 @@ func TestBuildProjectPlanReusesCandidatesAcrossRuleConfigs(t *testing.T) {
 			}
 			resolver := configLint.NewResolver(configLint.ResolverOptions{
 				Config: config, ConfigDirectory: dir, FS: fsys, PathSpaces: plan.PathSpaces(),
-				GitPolicy: plan.GitPolicy(), Catalog: rule.NewCatalog(),
+				GitPolicy: plan.GitPolicy(), Catalog: ruleruntime.NewCatalog(),
 			})
 			policies, err := resolver.ProjectPolicies(plan.Files, false)
 			if err != nil {
@@ -3642,7 +3643,7 @@ func TestBuildProjectsRejectsCaseFoldedServiceSourceWithDifferentCanonicalIdenti
 	configs := map[string]rslintconfig.RslintConfig{configDir: config}
 	resolver := configLint.NewResolver(configLint.ResolverOptions{
 		ConfigsByOwner: configs, DefaultRootDirectory: configDir, FS: fsys,
-		PathSpaces: plan.PathSpaces(), Catalog: rule.NewCatalog(),
+		PathSpaces: plan.PathSpaces(), Catalog: ruleruntime.NewCatalog(),
 	})
 	policies, err := resolver.ProjectPolicies(plan.Files, true)
 	if err != nil {
@@ -5317,7 +5318,7 @@ func TestProgramLoadsPreserveCompleteBindings(t *testing.T) {
 			}
 			resolver := configLint.NewResolver(configLint.ResolverOptions{
 				ConfigsByOwner: configs, DefaultRootDirectory: dir, FS: fsys,
-				PathSpaces: plan.PathSpaces(), Catalog: rule.NewCatalog(),
+				PathSpaces: plan.PathSpaces(), Catalog: ruleruntime.NewCatalog(),
 			})
 			policies, err := resolver.ProjectPolicies(plan.Files, false)
 			if err != nil {

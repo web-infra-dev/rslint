@@ -46,7 +46,7 @@ type indexKey struct {
 // building it on the first rule that asks for it.
 func IndexFor(ctx rule.RuleContext) *ModuleIndex {
 	settings := SettingsFor(ctx)
-	return rule.CachedByProgram(ctx, indexKey{settings: settings.Key()}, func() *ModuleIndex {
+	return program.CachedByProgram(ctx, indexKey{settings: settings.Key()}, func() *ModuleIndex {
 		return newModuleIndex(settings)
 	})
 }

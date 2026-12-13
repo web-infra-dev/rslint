@@ -9,18 +9,18 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
-func newBoundRefStore(t *testing.T, fileName string, scriptKind core.ScriptKind, code string) (*ast.SourceFile, *rule.RefStore) {
+func newBoundRefStore(t *testing.T, fileName string, scriptKind core.ScriptKind, code string) (*ast.SourceFile, *ruleruntime.RefStore) {
 	t.Helper()
 	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: tspath.RootedFilePathFromAbsolute(fileName),
 		PathKey:  tspath.CaseSensitive.PathKey(tspath.RootedPathFromAbsolute(fileName)),
 	}, code, scriptKind)
 	binder.BindSourceFile(sf)
-	_, refsInit, _ := rule.ResolveLanguageDefaults(fileName, rule.LanguageOptions{})
-	return sf, rule.NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit)
+	_, refsInit, _ := ruleruntime.ResolveLanguageDefaults(fileName, rule.LanguageOptions{})
+	return sf, ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit)
 }
 
 func TestPerFileEvaluatorSharingAndIsolation(t *testing.T) {
@@ -91,7 +91,7 @@ func TestPerFileEvaluatorSharingAndIsolation(t *testing.T) {
 		Globals: rule.NewGlobals(
 			rule.LanguageOptions{},
 			rule.GlobalsInit{},
-			map[string]utils.GlobalAccess{"String": utils.GlobalAccessOff},
+			map[string]rule.GlobalAccess{"String": rule.GlobalAccessOff},
 			nil,
 			nil,
 		),

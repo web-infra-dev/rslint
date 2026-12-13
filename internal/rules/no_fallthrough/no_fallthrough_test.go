@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -373,13 +374,13 @@ func TestNoFallthroughRule(t *testing.T) {
 // front instead of silently linting as if no pattern were configured.
 func TestNoFallthroughCommentPatternSchema(t *testing.T) {
 	invalid := []any{map[string]any{"commentPattern": "("}}
-	if err := NoFallthroughRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(NoFallthroughRule.Schema, invalid); err == nil {
 		t.Error("expected an invalid commentPattern regex to fail schema validation")
 	}
 	// Lookbehind is JS-legal but RE2-illegal; it must still validate, proving
 	// the schema checks patterns with the ECMAScript engine, not Go's regexp.
 	valid := []any{map[string]any{"commentPattern": "(?<=a)b"}}
-	if err := NoFallthroughRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(NoFallthroughRule.Schema, valid); err != nil {
 		t.Errorf("expected a valid commentPattern regex to pass schema validation, got: %v", err)
 	}
 }

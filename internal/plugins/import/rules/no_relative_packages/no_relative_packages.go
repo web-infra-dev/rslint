@@ -54,8 +54,8 @@ var NoRelativePackagesRule = rule.Rule{
 			if !relative || settings.IsInternalSpecifier(imported) || settings.IsBuiltinSpecifier(imported, resolved) || !found || resolved == "" {
 				return
 			}
-			importName, importRoot := findNamedPackage(ctx.Program(), resolved)
-			contextName, _ := findNamedPackage(ctx.Program(), ctx.SourceFile.FileName().AsString())
+			importName, importRoot := findNamedPackage(program.FromContext(&ctx), resolved)
+			contextName, _ := findNamedPackage(program.FromContext(&ctx), ctx.SourceFile.FileName().AsString())
 			if importName == "" || contextName == "" || importName == contextName {
 				return
 			}

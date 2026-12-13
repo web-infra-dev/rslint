@@ -10,6 +10,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"gotest.tools/v3/assert"
 )
@@ -179,9 +181,9 @@ func TestJsxTagSpacingExtras(t *testing.T) {
 func collectDiagnostics(t *testing.T, code string, options any, demand rule.EditDemand) []rule.RuleDiagnostic {
 	t.Helper()
 	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/test.tsx", PathKey: "/test.tsx"}, code, core.ScriptKindTSX)
-	comments := rule.NewCommentStore(sf)
+	comments := ruleruntime.NewCommentStore(sf)
 	var diagnostics []rule.RuleDiagnostic
-	ctx := rule.RuleContext{SourceFile: sf, Comments: comments, DisableManager: rule.NewDisableManager(sf, comments)}.WithDiagnosticConsumer(JsxTagSpacingRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
+	ctx := rule.RuleContext{SourceFile: sf, Comments: comments, DisableManager: ruleruntime.NewDisableManager(sf, comments)}.WithDiagnosticConsumer(JsxTagSpacingRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 		Demand: demand,
 		Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
 	})
@@ -255,6 +257,6 @@ func TestJsxTagSpacingSchema(t *testing.T) {
 		{map[string]any{"beforeClosing": "allow-multiline"}},
 		{map[string]any{}, map[string]any{}},
 	} {
-		assert.Assert(t, JsxTagSpacingRule.Schema.Validate(options) != nil, "options: %#v", options)
+		assert.Assert(t, ruleschema.Validate(JsxTagSpacingRule.Schema, options) != nil, "options: %#v", options)
 	}
 }

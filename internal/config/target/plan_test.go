@@ -17,11 +17,12 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
-func testRuleCatalog() *rule.Catalog {
-	return rule.NewCatalog(
+func testRuleCatalog() *ruleruntime.Catalog {
+	return ruleruntime.NewCatalog(
 		rule.Rule{Name: "no-console", Schema: rule.EmptyArraySchema},
 		rule.Rule{Name: "no-debugger", Schema: rule.EmptyArraySchema},
 	)

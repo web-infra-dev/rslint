@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -17,14 +18,14 @@ func trackerContext(code string) rule.RuleContext {
 		FileName: "/tracker.tsx", PathKey: "/tracker.tsx",
 	}, code, core.ScriptKindTSX)
 	binder.BindSourceFile(source)
-	globals, refs, language := rule.ResolveLanguageDefaults(source.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+	globals, refs, language := ruleruntime.ResolveLanguageDefaults(source.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
 	return rule.RuleContext{
 		SourceFile:      source,
 		LanguageOptions: language,
 		Globals: rule.NewGlobals(language, globals, map[string]utils.GlobalAccess{
 			"api": utils.GlobalAccessReadonly,
 		}, nil, nil),
-		Refs: rule.NewRefStore(source, &core.CompilerOptions{}, nil, refs),
+		Refs: ruleruntime.NewRefStore(source, &core.CompilerOptions{}, nil, refs),
 	}.WithFileCache(rule.NewFileCache())
 }
 

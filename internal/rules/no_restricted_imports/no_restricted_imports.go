@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -146,7 +147,7 @@ func NewEngineForContext(ctx rule.RuleContext, ruleName string, options []any) *
 		first:    &options[0],
 		length:   len(options),
 	}
-	return rule.CachedByEnvironment(ctx, key, func() *Engine {
+	return program.CachedByEnvironment(ctx, key, func() *Engine {
 		return NewEngine(options)
 	})
 }

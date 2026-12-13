@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/rules/no_top_level_await"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -209,7 +210,7 @@ func TestNoTopLevelAwaitSchema(t *testing.T) {
 		{map[string]any{"convertPath": []any{map[string]any{"include": []any{"src/**"}}}}},
 		{map[string]any{}, map[string]any{}},
 	} {
-		if err := no_top_level_await.NoTopLevelAwaitRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(no_top_level_await.NoTopLevelAwaitRule.Schema, options); err == nil {
 			t.Errorf("expected invalid options to be rejected: %#v", options)
 		}
 	}

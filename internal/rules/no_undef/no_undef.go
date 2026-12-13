@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
 
@@ -93,7 +94,7 @@ func reportUndefinedReference(ctx *rule.RuleContext, node *ast.Node, name string
 	// declarations retain normal scope behavior, and do not consult the
 	// TypeChecker: ambient, cross-file, and host-library symbols are outside
 	// core no-undef's inputs.
-	if referenceSpace.IncludesType() && rule.IsDefaultTypeScriptTypeGlobal(name) {
+	if referenceSpace.IncludesType() && typeglobals.IsDefaultTypeScriptTypeGlobal(name) {
 		return
 	}
 

@@ -14,7 +14,7 @@ import (
 // hasNonStringJSDocReceiver checks nullable and Closure-style annotations on
 // receivers or factory return types.
 func hasNonStringJSDocReceiver(ctx rule.RuleContext, receiver *ast.Node) bool {
-	if !ast.IsInJSFile(receiver) {
+	if ctx.Refs == nil || !ast.IsInJSFile(receiver) {
 		return false
 	}
 	call := ast.IsCallExpression(receiver)

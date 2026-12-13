@@ -1,11 +1,11 @@
-package rule
+package ruleruntime
 
 import (
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
@@ -13,17 +13,6 @@ import (
 // `/* global */` comment. "globals" is checked before "global" since it is
 // the longer prefix.
 var inlineGlobalsKeywords = []string{"globals", "global"}
-
-// InlineGlobal describes one name declared by `/* global */` comments.
-// Access is the name's final inline setting after all comments are applied.
-// NameRanges contains one exact name range per comment that mentions the name,
-// in source order. Repeating a name within one comment still contributes only
-// its first range, matching ESLint's comment metadata.
-type InlineGlobal struct {
-	Name       string
-	Access     utils.GlobalAccess
-	NameRanges []core.TextRange
-}
 
 type inlineGlobalName struct {
 	name       string
@@ -45,7 +34,7 @@ type inlineGlobalName struct {
 // spells none of ESLint's three levels is ignored along with its name range,
 // leaving the name's earlier inline setting — or the config or built-in
 // setting — in place.
-func ParseInlineGlobals(sourceFile *ast.SourceFile, comments *CommentStore) (map[string]utils.GlobalAccess, []InlineGlobal) {
+func ParseInlineGlobals(sourceFile *ast.SourceFile, comments *CommentStore) (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
 	if sourceFile == nil || sourceFile.Text() == "" || !mayContainDirective(sourceFile.Text(), inlineGlobalsKeywords) {
 		return nil, nil
 	}
@@ -55,7 +44,7 @@ func ParseInlineGlobals(sourceFile *ast.SourceFile, comments *CommentStore) (map
 	if len(sourceComments) == 0 {
 		return nil, nil
 	}
-	var globals []InlineGlobal
+	var globals []rule.InlineGlobal
 	var entryIndexes map[string]int
 
 	for _, comment := range sourceComments {
@@ -84,7 +73,7 @@ func ParseInlineGlobals(sourceFile *ast.SourceFile, comments *CommentStore) (map
 		for _, entry := range commentEntries {
 			// ESLint reports the bad directive and moves on, so an unusable
 			// setting contributes neither an access level nor a name range.
-			access, valid := utils.NormalizeInlineGlobalAccess(entry.setting, entry.hasSetting)
+			access, valid := rule.NormalizeInlineGlobalAccess(entry.setting, entry.hasSetting)
 			if !valid {
 				continue
 			}
@@ -95,7 +84,7 @@ func ParseInlineGlobals(sourceFile *ast.SourceFile, comments *CommentStore) (map
 				continue
 			}
 			entryIndexes[entry.name] = len(globals)
-			globals = append(globals, InlineGlobal{
+			globals = append(globals, rule.InlineGlobal{
 				Name:       entry.name,
 				Access:     access,
 				NameRanges: []core.TextRange{entry.nameRange},
@@ -106,7 +95,7 @@ func ParseInlineGlobals(sourceFile *ast.SourceFile, comments *CommentStore) (map
 	if len(globals) == 0 {
 		return nil, nil
 	}
-	values := make(map[string]utils.GlobalAccess, len(globals))
+	values := make(map[string]rule.GlobalAccess, len(globals))
 	for _, global := range globals {
 		values[global.Name] = global.Access
 	}

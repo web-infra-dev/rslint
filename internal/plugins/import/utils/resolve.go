@@ -59,10 +59,10 @@ type importResolverPresetKey struct{ preset, cwd string }
 func NewImportResolver(ctx rule.RuleContext) *ImportResolver {
 	cwd := ctx.ProcessCurrentDirectory()
 	if cwd == "" {
-		cwd = ctx.Program().CurrentDirectory()
+		cwd = program.FromContext(&ctx).CurrentDirectory()
 	}
 	settings := ctx.Settings
-	config := rule.CachedByEnvironment(ctx, importResolverEnvironmentKey{cwd}, func() *importResolverConfig {
+	config := program.CachedByEnvironment(ctx, importResolverEnvironmentKey{cwd}, func() *importResolverConfig {
 		build := func(cacheKey string) func() *importResolverConfig {
 			return func() *importResolverConfig {
 				compiled := compileImportResolverConfig(settings, cwd)
@@ -74,14 +74,14 @@ func NewImportResolver(ctx rule.RuleContext) *ImportResolver {
 		// Unbound Go contexts retain content-based caching and observe settings
 		// mutations when constructing another resolver.
 		if preset := resolverConfigPreset(settings); preset != "" {
-			return rule.CachedByProgram(ctx, importResolverPresetKey{preset, cwd}, build("preset:"+preset+"\x00"+cwd))
+			return program.CachedByProgram(ctx, importResolverPresetKey{preset, cwd}, build("preset:"+preset+"\x00"+cwd))
 		}
 		identity := resolverConfigIdentity(configuredResolvers(settings))
 		core := settings["import/core-modules"]
 		encoded, err := json.Marshal([2]any{identity, core})
 		if err == nil && resolverConfigCacheable(identity) && resolverSettingCacheable(core) {
 			key := string(encoded)
-			return rule.CachedByProgram(ctx, importResolverConfigKey{key, cwd}, build("json:"+key+"\x00"+cwd))
+			return program.CachedByProgram(ctx, importResolverConfigKey{key, cwd}, build("json:"+key+"\x00"+cwd))
 		}
 		// Preserve non-JSON and custom Go representations without caching an
 		// incomplete identity.
@@ -342,13 +342,13 @@ func (r *ImportResolver) resolveName(fsys vfs.FS, name string, source modules.So
 			if !resolver.options.PreserveSymlinks() {
 				// Node resolves from the real importer directory as well as
 				// returning the real target when symlink preservation is off.
-				fileName = realContainingFileWithFS(resolveFS(r.ctx.Program(), fsys), fileName)
+				fileName = realContainingFileWithFS(resolveFS(program.FromContext(&r.ctx), fsys), fileName)
 			}
 			var result moduleresolver.Result
 			if fsys == nil {
-				result = resolver.options.Resolve(r.ctx.Program(), name, fileName)
+				result = resolver.options.Resolve(program.FromContext(&r.ctx), name, fileName)
 			} else {
-				result = resolver.options.ResolveWithFS(r.ctx.Program(), fsys, name, fileName)
+				result = resolver.options.ResolveWithFS(program.FromContext(&r.ctx), fsys, name, fileName)
 			}
 			if result.Error == "" {
 				return result.Path, true, ""
@@ -770,7 +770,7 @@ func resolveTypeScript(ctx rule.RuleContext, fsys vfs.FS, name string, source mo
 	if ctx.SourceFile == nil || name == "" {
 		return "", false
 	}
-	p := ctx.Program()
+	p := program.FromContext(&ctx)
 	if !p.IsValid() || p.FS() == nil || !p.OwnsSourceFile(ctx.SourceFile) {
 		return "", false
 	}
@@ -1093,7 +1093,7 @@ func (r *ImportResolver) EquivalentNodeCandidate(source modules.Source, candidat
 	// Do not select a conditional or fallback export without the project's
 	// runtime conditions. Flat string targets (including patterns) are verified
 	// by the existing resolver; this does not invert exports into guessed aliases.
-	pkg := packagejson.Read(r.ctx.Program(), packageRoot)
+	pkg := packagejson.Read(program.FromContext(&r.ctx), packageRoot)
 	if pkg == nil || !plainExports(pkg.Field("exports")) {
 		return false
 	}
@@ -1108,13 +1108,13 @@ func (r *ImportResolver) EquivalentNodeCandidate(source modules.Source, candidat
 			return false
 		}
 		if path.Ext(sourceFileName) == ".js" {
-			owner := packagejson.FindNearest(r.ctx.Program(), sourceFileName)
+			owner := packagejson.FindNearest(program.FromContext(&r.ctx), sourceFileName)
 			if owner != nil && owner.Field("type") == "module" {
 				return false
 			}
 		}
 		callee := utils.ESTreeCallCallee(source.Declaration().AsCallExpression().Expression)
-		if r.ctx.Refs.ResolveInFile(callee) != nil {
+		if r.ctx.Refs != nil && r.ctx.Refs.ResolveInFile(callee) != nil {
 			return false
 		}
 	}
@@ -1131,8 +1131,8 @@ func (r *ImportResolver) EquivalentNodeCandidate(source modules.Source, candidat
 	}
 	// Default Node resolves relative to the real importer directory and
 	// canonicalizes symlinks. Do not compare two merely equal lexical spellings.
-	fileName := realContainingFile(r.ctx.Program(), sourceFileName)
-	original := moduleresolver.Resolve(r.ctx.Program(), imported, fileName, options)
+	fileName := realContainingFile(program.FromContext(&r.ctx), sourceFileName)
+	original := moduleresolver.Resolve(program.FromContext(&r.ctx), imported, fileName, options)
 	if original.Error != "" || original.Path == "" || original.ResourceSuffix != "" {
 		return false
 	}
@@ -1141,7 +1141,7 @@ func (r *ImportResolver) EquivalentNodeCandidate(source modules.Source, candidat
 	default:
 		return false
 	}
-	proposed := moduleresolver.Resolve(r.ctx.Program(), candidate, fileName, options)
+	proposed := moduleresolver.Resolve(program.FromContext(&r.ctx), candidate, fileName, options)
 	return proposed.Error == "" && proposed.Path == original.Path && proposed.ResourceSuffix == ""
 }
 

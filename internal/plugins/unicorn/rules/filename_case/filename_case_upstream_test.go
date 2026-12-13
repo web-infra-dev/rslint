@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 func TestLatestUpstreamAcronymCases(t *testing.T) {
@@ -275,7 +276,7 @@ func runFilenameCaseForPath(t *testing.T, cwd string, fileName string, options [
 	var diagnostics []rule.RuleDiagnostic
 	ctx := (rule.RuleContext{
 		SourceFile:     sourceFile,
-		DisableManager: rule.NewDisableManager(sourceFile, rule.NewCommentStore(sourceFile)),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, ruleruntime.NewCommentStore(sourceFile)),
 	}).WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory(cwd)).WithReporter(
 		filenameCaseRuleName,
 		rule.SeverityWarning,

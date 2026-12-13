@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	coreDotNotation "github.com/web-infra-dev/rslint/internal/rules/dot_notation"
 )
@@ -79,7 +80,7 @@ var DotNotationRule = rule.CreateRule(rule.Rule{
 		baseListeners := coreDotNotation.DotNotationRule.Run(ctx, options)
 
 		allowIndexAccess := opts.AllowIndexSignaturePropertyAccess
-		if program := ctx.Program(); program != nil {
+		if program := lintprogram.FromContext(&ctx); program != nil {
 			if compilerOptions := program.Options(); compilerOptions != nil && compilerOptions.NoPropertyAccessFromIndexSignature.IsTrue() {
 				allowIndexAccess = true
 			}

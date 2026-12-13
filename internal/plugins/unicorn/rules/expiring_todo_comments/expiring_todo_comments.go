@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -32,14 +33,14 @@ var ExpiringTodoCommentsRule = rule.Rule{
 			return rule.RuleListeners{}
 		}
 		opts := parseOptions(options)
-		pkg := packagejson.FindNearest(ctx.Program(), ctx.SourceFile.FileName().AsString())
+		pkg := packagejson.FindNearest(program.FromContext(&ctx), ctx.SourceFile.FileName().AsString())
 		// Upstream parseArgument checks package availability from cwd, while
 		// comparisons read the package nearest the linted file.
 		cwd := ctx.ProcessCurrentDirectory()
 		if cwd == "" {
-			cwd = ctx.Program().CurrentDirectory()
+			cwd = program.FromContext(&ctx).CurrentDirectory()
 		}
-		hasPackage := packagejson.FindNearest(ctx.Program(), tspath.ResolvePath(cwd, "__rslint__.js")) != nil
+		hasPackage := packagejson.FindNearest(program.FromContext(&ctx), tspath.ResolvePath(cwd, "__rslint__.js")) != nil
 		var patterns []*esregexp.RegExp
 		if !opts.allowWarningComments {
 			for _, term := range opts.terms {

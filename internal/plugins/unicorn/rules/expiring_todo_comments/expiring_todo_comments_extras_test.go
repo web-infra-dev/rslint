@@ -9,6 +9,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -559,8 +561,7 @@ func TestExpiringTodoCommentsProcessDirectory(t *testing.T) {
 		{tspath.ResolvePath(base.Dir, "other"), 1},
 	} {
 		t.Run(tc.cwd, func(t *testing.T) {
-			ctx := (rule.RuleContext{SourceFile: source, Comments: rule.NewCommentStore(source)}).
-				WithProgram(program.NewFromCompiler(raw)).
+			ctx := program.BindContext(rule.RuleContext{SourceFile: source, Comments: ruleruntime.NewCommentStore(source)}, program.NewFromCompiler(raw)).
 				WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory(tc.cwd))
 			var diagnostics []rule.RuleDiagnostic
 			ctx = ctx.WithReporter(ExpiringTodoCommentsRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
@@ -594,14 +595,14 @@ func TestExpiringTodoCommentsOptions(t *testing.T) {
 	for _, options := range [][]any{
 		nil, {map[string]any{}}, {map[string]any{"terms": []any{}, "ignore": []any{}, "checkDates": false, "checkDatesOnPullRequests": false, "allowWarningComments": true}},
 	} {
-		if err := ExpiringTodoCommentsRule.Schema.Validate(options); err != nil {
+		if err := ruleschema.Validate(ExpiringTodoCommentsRule.Schema, options); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, options := range [][]any{
 		{map[string]any{"unknown": true}}, {map[string]any{"terms": "todo"}}, {map[string]any{"ignore": []any{1}}}, {map[string]any{"checkDates": "true"}}, {map[string]any{}, map[string]any{}},
 	} {
-		if err := ExpiringTodoCommentsRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(ExpiringTodoCommentsRule.Schema, options); err == nil {
 			t.Fatalf("accepted invalid options: %#v", options)
 		}
 	}
@@ -631,8 +632,7 @@ func TestExpiringTodoCommentsDateOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := (rule.RuleContext{SourceFile: source, Comments: rule.NewCommentStore(source)}).
-		WithProgram(program.NewFromCompiler(raw)).
+	ctx := program.BindContext(rule.RuleContext{SourceFile: source, Comments: ruleruntime.NewCommentStore(source)}, program.NewFromCompiler(raw)).
 		WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory(root.Dir))
 	for _, tc := range []struct {
 		name                string

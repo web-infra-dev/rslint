@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/valid_expect_with_promise"
@@ -21,7 +22,7 @@ var ValidExpectWithPromiseRule = rule.Rule{
 		checkThenables := shared.ParseOptions(options).CheckThenables
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		isPromise := func(node *ast.Node, typ *checker.Type) bool {
-			return typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typ) ||
+			return typeutil.IsPromiseLike(program.FromContext(&ctx), ctx.TypeChecker, typ) ||
 				(checkThenables && shared.IsStrictThenable(ctx.TypeChecker, node, typ))
 		}
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {

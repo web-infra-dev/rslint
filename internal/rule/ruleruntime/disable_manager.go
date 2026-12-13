@@ -1,4 +1,4 @@
-package rule
+package ruleruntime
 
 import (
 	"strings"
@@ -6,9 +6,12 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
+
+var _ rule.DisableManager = (*DisableManager)(nil)
 
 // blockDirective represents a block-level disable or enable event at a source location
 type blockDirective struct {

@@ -1,8 +1,9 @@
-package rule
+package ruleruntime
 
 import (
 	"testing"
 
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -38,7 +39,7 @@ func TestResolveLanguageDefaults(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.fileName, func(t *testing.T) {
 			t.Parallel()
-			globalsInit, refsInit, languageOptions := ResolveLanguageDefaults(test.fileName, LanguageOptions{})
+			globalsInit, refsInit, languageOptions := ResolveLanguageDefaults(test.fileName, rule.LanguageOptions{})
 			if got := languageOptions.SourceType; got != test.sourceType {
 				t.Errorf("sourceType = %q, want %q", got, test.sourceType)
 			}
@@ -57,8 +58,8 @@ func TestResolveLanguageDefaults(t *testing.T) {
 				"exports", "global", "module", "require",
 				"arguments", "__dirname", "__filename", "process", "Buffer", "console",
 			} {
-				if got, want := globalsInit.access(name), wantAccess[name]; got != want {
-					t.Errorf("globalsInit.access(%q) = %s, want %s", name, got, want)
+				if got, want := globalsInit.Access(name), wantAccess[name]; got != want {
+					t.Errorf("globalsInit.Access(%q) = %s, want %s", name, got, want)
 				}
 			}
 
@@ -100,7 +101,7 @@ func TestResolveLanguageDefaults(t *testing.T) {
 		for _, test := range tests {
 			t.Run(test.fileName+"/"+test.authored, func(t *testing.T) {
 				t.Parallel()
-				globalsInit, refsInit, languageOptions := ResolveLanguageDefaults(test.fileName, LanguageOptions{SourceType: test.authored})
+				globalsInit, refsInit, languageOptions := ResolveLanguageDefaults(test.fileName, rule.LanguageOptions{SourceType: test.authored})
 				if got := languageOptions.SourceType; got != test.wantSourceType {
 					t.Errorf("sourceType = %q, want %q", got, test.wantSourceType)
 				}
@@ -111,8 +112,8 @@ func TestResolveLanguageDefaults(t *testing.T) {
 				if test.commonJSGlobals {
 					wantAccess = utils.GlobalAccessReadonly
 				}
-				if got := globalsInit.access("require"); got != wantAccess {
-					t.Errorf("globalsInit.access(require) = %s, want %s", got, wantAccess)
+				if got := globalsInit.Access("require"); got != wantAccess {
+					t.Errorf("globalsInit.Access(require) = %s, want %s", got, wantAccess)
 				}
 				if got := refsInit.hasImplicitWrapperBinding("arguments"); got != test.commonJSWrapper {
 					t.Errorf("hasImplicitWrapperBinding(arguments) = %v, want %v", got, test.commonJSWrapper)

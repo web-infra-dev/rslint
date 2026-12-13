@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -24,10 +25,10 @@ func TestPreferCalledWithMessageDataAndEditDemand(t *testing.T) {
 				}}
 			},
 		})
-		if err := testRule.Schema.Validate(nil); err != nil {
+		if err := ruleschema.Validate(testRule.Schema, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := testRule.Schema.Validate([]any{map[string]any{}}); err == nil {
+		if err := ruleschema.Validate(testRule.Schema, []any{map[string]any{}}); err == nil {
 			t.Fatal("the rule must reject options")
 		}
 		for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {

@@ -24,6 +24,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/testutil/estree"
 )
 
@@ -212,7 +213,7 @@ func fixAllGenerationWithNativeFixForTest(
 
 func TestDeriveLSPRuleCatalogSkipsEmptyRuleNames(t *testing.T) {
 	catalog, _ := deriveLSPRuleCatalog(
-		rule.NewCatalog(),
+		ruleruntime.NewCatalog(),
 		[]config.EslintPluginEntry{{Prefix: "community", RuleNames: []string{"", "check"}}},
 	)
 	if _, ok := catalog.Lookup("community/"); ok {

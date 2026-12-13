@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -310,7 +311,7 @@ func TestExportsStyleEditDemand(t *testing.T) {
 
 func TestExportsStyleSchema(t *testing.T) {
 	for _, options := range [][]any{{"invalid"}, {true}, {"exports", true}, {"exports", map[string]any{"allowBatchAssign": "true"}}, {"exports", map[string]any{"unknown": true}}, {"exports", map[string]any{}, false}} {
-		if err := ExportsStyleRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(ExportsStyleRule.Schema, options); err == nil {
 			t.Errorf("expected invalid options: %#v", options)
 		}
 	}

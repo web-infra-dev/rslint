@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -231,13 +232,13 @@ func TestDotNotationExtras(t *testing.T) {
 // were configured.
 func TestDotNotationAllowPatternSchema(t *testing.T) {
 	invalid := []any{map[string]any{"allowPattern": "("}}
-	if err := DotNotationRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(DotNotationRule.Schema, invalid); err == nil {
 		t.Error("expected an invalid allowPattern regex to fail schema validation")
 	}
 	// Lookbehind is JS-legal but RE2-illegal; it must still validate, proving
 	// the schema checks patterns with the ECMAScript engine, not Go's regexp.
 	valid := []any{map[string]any{"allowPattern": "(?<=a)b"}}
-	if err := DotNotationRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(DotNotationRule.Schema, valid); err != nil {
 		t.Errorf("expected a valid allowPattern regex to pass schema validation, got: %v", err)
 	}
 }

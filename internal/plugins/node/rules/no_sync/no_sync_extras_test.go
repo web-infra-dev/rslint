@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -239,7 +240,7 @@ func TestNoSyncOptions(t *testing.T) {
 			options := []any{map[string]any{"ignores": []any{map[string]any{
 				"from": "package", "package": test.pattern,
 			}}}}
-			err := NoSyncRule.Schema.Validate(options)
+			err := ruleschema.Validate(NoSyncRule.Schema, options)
 			if (err != nil) != test.wantErr {
 				t.Fatalf("Validate(%#v) = %v; want error: %v", options, err, test.wantErr)
 			}

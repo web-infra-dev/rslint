@@ -1,7 +1,5 @@
 package rule
 
-import "github.com/web-infra-dev/rslint/internal/utils"
-
 // ConfiguredRule is one enabled rule after configuration resolution. It is a
 // rule-framework value: config produces it and linter consumes it.
 type ConfiguredRule struct {
@@ -30,7 +28,7 @@ type RuleEnvironment struct {
 	LanguageOptions LanguageOptions
 	// Globals contains config-declared language globals. Inline declarations
 	// are merged once per source file during execution.
-	Globals map[string]utils.GlobalAccess
+	Globals map[string]GlobalAccess
 	// TypeServicesEnabled reports whether this file's effective config enables a
 	// TypeScript project (`parserOptions.project` or `parserOptions.projectService`).
 	// Paired with Program checker capability, it aligns native ESTree projection

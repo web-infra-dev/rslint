@@ -37,13 +37,13 @@ function MyComponent({theme}) {
 `
 	program, sourceFile := createExhaustiveDepsProgram(t, "react.tsx", code)
 	var messages []string
-	ctx := (rule.RuleContext{
+	ctx := lintprogram.BindContext(rule.RuleContext{
 		SourceFile: sourceFile,
 		Settings: map[string]interface{}{
 			"react-hooks": map[string]interface{}{"additionalEffectHooks": "(useTrackedEffect)"},
 		},
 		TypeChecker: nil,
-	}).WithProgram(lintprogram.NewFromCompiler(program)).WithReporter("test/exhaustive-deps", rule.SeverityWarning, func(d rule.RuleDiagnostic) {
+	}, lintprogram.NewFromCompiler(program)).WithReporter("test/exhaustive-deps", rule.SeverityWarning, func(d rule.RuleDiagnostic) {
 		messages = append(messages, d.Message.Description)
 	})
 	listeners := ExhaustiveDepsRule.Run(ctx, nil)

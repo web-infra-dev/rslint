@@ -62,7 +62,7 @@ func TestRunLinterSharesEnvironmentCacheAcrossFiles(t *testing.T) {
 			if ctx.Settings["configured"] != true {
 				t.Error("environment settings were not forwarded")
 			}
-			rule.CachedByEnvironment(ctx, environmentTestKey{}, func() int { return int(builds.Add(1)) })
+			program.CachedByEnvironment(ctx, environmentTestKey{}, func() int { return int(builds.Add(1)) })
 			return nil
 		},
 	}}

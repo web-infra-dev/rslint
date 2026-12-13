@@ -1,9 +1,12 @@
 package config
 
-import "github.com/web-infra-dev/rslint/internal/rule"
+import (
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+)
 
-func baseRuleCatalog() *rule.Catalog {
-	return rule.NewCatalog(
+func baseRuleCatalog() *ruleruntime.Catalog {
+	return ruleruntime.NewCatalog(
 		rule.Rule{Name: "array-callback-return", Schema: rule.EmptyArraySchema},
 		rule.Rule{Name: "constructor-super", Schema: rule.EmptyArraySchema},
 		rule.Rule{Name: "eqeqeq", Schema: rule.EmptyArraySchema},

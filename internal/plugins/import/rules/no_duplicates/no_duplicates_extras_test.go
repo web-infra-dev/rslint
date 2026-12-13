@@ -938,7 +938,7 @@ export { value, ns, type DefaultType, type First };
 		if sf == nil {
 			b.Fatalf("source file %q not loaded", entryPath)
 		}
-		ctx := (rule.RuleContext{SourceFile: sf}).WithProgram(prog)
+		ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, prog)
 
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -984,7 +984,7 @@ export { value, ns, type DefaultType, type First };
 		if sf == nil {
 			b.Fatalf("source file %q not loaded", entryPath)
 		}
-		ctx := (rule.RuleContext{SourceFile: sf}).WithProgram(prog)
+		ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, prog)
 
 		b.ReportAllocs()
 		b.ResetTimer()

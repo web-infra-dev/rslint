@@ -94,7 +94,7 @@ var FileExtensionInImportRule = rule.Rule{
 	Name:   "node/file-extension-in-import",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		p := ctx.Program()
+		p := program.FromContext(&ctx)
 		if p == nil || ctx.SourceFile == nil || strings.HasPrefix(ctx.SourceFile.FileName().AsString(), "<") {
 			return nil
 		}

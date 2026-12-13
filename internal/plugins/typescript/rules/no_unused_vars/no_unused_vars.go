@@ -9,7 +9,9 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
@@ -1241,14 +1243,14 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 
 	var (
 		libGlobalsLoaded bool
-		libGlobals       rule.DefaultLibraryTypeGlobals
+		libGlobals       typeglobals.DefaultLibraryTypeGlobals
 	)
 	isImplicitLibName := func(name string) bool {
 		if name == "const" {
 			return false
 		}
 		if !libGlobalsLoaded {
-			libGlobals = rule.DefaultLibraryTypeGlobalsFor(ctx.Program(), ctx.TypeChecker)
+			libGlobals = typeglobals.DefaultLibraryTypeGlobalsFor(program.FromContext(&ctx), ctx.TypeChecker)
 			libGlobalsLoaded = true
 		}
 		return libGlobals.Has(name)

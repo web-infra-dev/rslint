@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/test_framework"
@@ -592,7 +593,7 @@ func (scanner *betweenScanner) isLibraryCall(node *ast.Node) bool {
 		return false
 	}
 	symbol := scanner.ctx.TypeChecker.GetSymbolAtLocation(ast.SkipParentheses(call.Expression))
-	if symbol == nil || !typeutil.IsSymbolFromDefaultLibrary(scanner.ctx.Program(), symbol) {
+	if symbol == nil || !typeutil.IsSymbolFromDefaultLibrary(program.FromContext(&scanner.ctx), symbol) {
 		return false
 	}
 	switch symbol.Name() {

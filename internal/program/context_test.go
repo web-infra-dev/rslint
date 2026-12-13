@@ -1,4 +1,4 @@
-package rule
+package program_test
 
 import (
 	"sync"
@@ -12,14 +12,18 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
+type programCacheTestKey struct{}
+
 func TestCachedByEnvironmentSharesFilesAndSeparatesInputs(t *testing.T) {
 	p := lintprogram.NewFromCompiler(programCacheTestProgram(t))
-	environment := &RuleEnvironment{}
-	context := func(environment *RuleEnvironment) RuleContext {
-		return (RuleContext{}).WithProgram(p).WithFileCache(NewFileCacheWithEnvironment("/repo", environment))
+	environment := &rule.RuleEnvironment{}
+	context := func(environment *rule.RuleEnvironment) rule.RuleContext {
+		return lintprogram.BindContext(rule.RuleContext{}, p).
+			WithFileCache(rule.NewFileCacheWithEnvironment("/repo", environment))
 	}
 	var builds atomic.Int32
 	build := func() *int {
@@ -30,7 +34,7 @@ func TestCachedByEnvironmentSharesFilesAndSeparatesInputs(t *testing.T) {
 	results := make([]*int, 8)
 	for i := range results {
 		workers.Go(func() {
-			results[i] = CachedByEnvironment(context(environment), programCacheTestKey{}, build)
+			results[i] = lintprogram.CachedByEnvironment(context(environment), programCacheTestKey{}, build)
 		})
 	}
 	workers.Wait()
@@ -42,50 +46,36 @@ func TestCachedByEnvironmentSharesFilesAndSeparatesInputs(t *testing.T) {
 	if builds.Load() != 1 {
 		t.Fatalf("concurrent initialization ran %d times, want 1", builds.Load())
 	}
-	if CachedByEnvironment(context(&RuleEnvironment{}), programCacheTestKey{}, build) == results[0] {
+	if lintprogram.CachedByEnvironment(context(&rule.RuleEnvironment{}), programCacheTestKey{}, build) == results[0] {
 		t.Fatal("different environments reused a value")
 	}
-	if CachedByEnvironment(context(environment), "other input", build) == results[0] {
+	if lintprogram.CachedByEnvironment(context(environment), "other input", build) == results[0] {
 		t.Fatal("different construction inputs reused a value")
 	}
-	other := (RuleContext{}).WithProgram(lintprogram.NewFromCompiler(programCacheTestProgram(t))).
-		WithFileCache(NewFileCacheWithEnvironment("/repo", environment))
-	if CachedByEnvironment(other, programCacheTestKey{}, build) == results[0] {
+	other := lintprogram.BindContext(rule.RuleContext{}, lintprogram.NewFromCompiler(programCacheTestProgram(t))).
+		WithFileCache(rule.NewFileCacheWithEnvironment("/repo", environment))
+	if lintprogram.CachedByEnvironment(other, programCacheTestKey{}, build) == results[0] {
 		t.Fatal("different Program generations reused a value")
-	}
-}
-
-func TestCachedByOptionsIdentity(t *testing.T) {
-	ctx := (RuleContext{}).WithFileCache(&FileCache{Options: new(OptionCache)})
-	type one int
-	type two int
-	options := []any{"first", "second", "third"}
-	if CachedByOptions(ctx, options[:1], func() one { return 1 }) != 1 ||
-		CachedByOptions(ctx, options[:1], func() two { return 2 }) != 2 ||
-		CachedByOptions(ctx, options[:2], func() one { return 3 }) != 3 ||
-		CachedByOptions(ctx, options, func() one { return 4 }) != 4 ||
-		CachedByOptions(ctx, options[:2], func() two { return 5 }) != 5 ||
-		CachedByOptions(ctx, options[:1], func() one { return 6 }) != 1 {
-		t.Fatal("rule type, option identity or slice length was lost")
 	}
 }
 
 func TestCachedByOptionsDoesNotObserveProgram(t *testing.T) {
 	p := lintprogram.NewFromCompiler(programCacheTestProgram(t))
-	var cache OptionCache
-	context := func(p *lintprogram.Program) RuleContext {
-		return (RuleContext{}).WithProgram(p).WithFileCache(&FileCache{Options: &cache})
+	var cache rule.OptionCache
+	context := func(p *lintprogram.Program) rule.RuleContext {
+		return lintprogram.BindContext(rule.RuleContext{}, p).
+			WithFileCache(&rule.FileCache{Options: &cache})
 	}
 	preloaded, fresh := []any{"local"}, []any{"local"}
 	var builds atomic.Int32
 	build := func() int32 { return builds.Add(1) }
-	CachedByOptions(context(p), preloaded, build)
+	rule.CachedByOptions(context(p), preloaded, build)
 	var workers sync.WaitGroup
 	for _, options := range [][]any{fresh, fresh, preloaded} {
 		workers.Go(func() {
 			var reads lintprogram.ExternalReadTracker
 			ctx := context(p.WithExternalReadTracker(&reads))
-			CachedByOptions(ctx, options, build)
+			rule.CachedByOptions(ctx, options, build)
 			if reads.ObservedProgram() || reads.ObservedExternalFS() {
 				t.Error("parsing or reusing options introduced a source dependency")
 			}
@@ -98,18 +88,16 @@ func TestCachedByOptionsDoesNotObserveProgram(t *testing.T) {
 }
 
 func TestCachedByEnvironmentWithoutIdentityBuildsEveryTime(t *testing.T) {
-	for _, ctx := range []RuleContext{{}, (RuleContext{}).WithFileCache(NewFileCache())} {
+	for _, ctx := range []rule.RuleContext{{}, (rule.RuleContext{}).WithFileCache(rule.NewFileCache())} {
 		builds := 0
 		build := func() int { builds++; return builds }
-		first := CachedByEnvironment(ctx, programCacheTestKey{}, build)
-		second := CachedByEnvironment(ctx, programCacheTestKey{}, build)
+		first := lintprogram.CachedByEnvironment(ctx, programCacheTestKey{}, build)
+		second := lintprogram.CachedByEnvironment(ctx, programCacheTestKey{}, build)
 		if first != 1 || second != 2 {
 			t.Fatal("unbound context cached mutable configuration")
 		}
 	}
 }
-
-type programCacheTestKey struct{}
 
 func TestRuleContextBindsOneProgramGeneration(t *testing.T) {
 	raw := programCacheTestProgram(t)
@@ -127,11 +115,11 @@ func TestRuleContextBindsOneProgramGeneration(t *testing.T) {
 
 	var reads lintprogram.ExternalReadTracker
 	compilerBacked := lintprogram.NewFromCompiler(raw).WithExternalReadTracker(&reads)
-	ctx := (RuleContext{SourceFile: sourceFile}).WithProgram(compilerBacked)
+	ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sourceFile}, compilerBacked)
 	if reads.ObservedProgram() {
 		t.Fatal("binding a context counted as a rule read")
 	}
-	if ctx.Program() != compilerBacked || !reads.ObservedProgram() || reads.ObservedExternalFS() {
+	if lintprogram.FromContext(&ctx) != compilerBacked || !reads.ObservedProgram() || reads.ObservedExternalFS() {
 		t.Fatal("obtaining the Program must register its source universe as a dependency")
 	}
 	if sourceOnly.CanProvideTypeChecker(sourceFile) {
@@ -143,7 +131,26 @@ func TestRuleContextBindsOneProgramGeneration(t *testing.T) {
 			t.Fatal("rebinding a context to another Program did not panic")
 		}
 	}()
-	_ = ctx.WithProgram(sourceOnly)
+	_ = lintprogram.BindContext(ctx, sourceOnly)
+}
+
+func TestBindContextNilIsUntypedNil(t *testing.T) {
+	ctx := lintprogram.BindContext(rule.RuleContext{}, nil)
+	if ctx.ProgramBinding() != nil {
+		t.Fatal("BindContext with nil *Program stored a typed-nil ProgramBinding")
+	}
+	if lintprogram.FromContext(&ctx) != nil {
+		t.Fatal("FromContext on nil-bound context must return nil")
+	}
+	if lintprogram.FromContext(nil) != nil {
+		t.Fatal("FromContext(nil) must return nil")
+	}
+	// A subsequent bind onto a nil-bound context must succeed.
+	p := lintprogram.NewFromCompiler(programCacheTestProgram(t))
+	bound := lintprogram.BindContext(ctx, p)
+	if lintprogram.FromContext(&bound) != p {
+		t.Fatal("binding after nil BindContext failed")
+	}
 }
 
 func TestRuleContextRejectsForeignSourceGeneration(t *testing.T) {
@@ -159,13 +166,13 @@ func TestRuleContextRejectsForeignSourceGeneration(t *testing.T) {
 			t.Fatal("binding a foreign AST generation did not panic")
 		}
 	}()
-	_ = (RuleContext{SourceFile: foreign}).WithProgram(owner)
+	_ = lintprogram.BindContext(rule.RuleContext{SourceFile: foreign}, owner)
 }
 
 func TestCachedByProgramSharesCompilerGenerationAcrossFacades(t *testing.T) {
 	raw := programCacheTestProgram(t)
-	firstContext := (RuleContext{}).WithProgram(lintprogram.NewFromCompiler(raw))
-	secondContext := (RuleContext{}).WithProgram(lintprogram.NewFromCompiler(raw))
+	firstContext := lintprogram.BindContext(rule.RuleContext{}, lintprogram.NewFromCompiler(raw))
+	secondContext := lintprogram.BindContext(rule.RuleContext{}, lintprogram.NewFromCompiler(raw))
 
 	builds := 0
 	build := func() *int {
@@ -173,8 +180,8 @@ func TestCachedByProgramSharesCompilerGenerationAcrossFacades(t *testing.T) {
 		value := builds
 		return &value
 	}
-	first := CachedByProgram(firstContext, programCacheTestKey{}, build)
-	second := CachedByProgram(secondContext, programCacheTestKey{}, build)
+	first := lintprogram.CachedByProgram(firstContext, programCacheTestKey{}, build)
+	second := lintprogram.CachedByProgram(secondContext, programCacheTestKey{}, build)
 	if builds != 1 || first != second {
 		t.Fatalf("shared generation cache: builds=%d same=%v", builds, first == second)
 	}

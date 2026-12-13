@@ -207,7 +207,7 @@ func canRemoveSearchTail(ctx rule.RuleContext, node, search *ast.Node) bool {
 
 type regexpAutofix struct {
 	evaluator *staticeval.StaticStringEvaluator
-	refs      *rule.RefStore
+	refs      rule.RefStore
 	compiled  map[*ast.Symbol]bool
 }
 

@@ -359,7 +359,7 @@ func handleJSX(ctx rule.RuleContext, node *ast.Node, options ruleOptions) {
 		if details == nil {
 			continue
 		}
-		if ctx.DisableManager.IsRuleDisabled(ruleName, child.Pos()) {
+		if ctx.DisableManager != nil && ctx.DisableManager.IsRuleDisabled(ruleName, child.Pos()) {
 			delete(detailsByChild, child)
 			continue
 		}

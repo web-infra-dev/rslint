@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -744,7 +745,7 @@ func TestNoDeprecatedAPISchema(t *testing.T) {
 		[]any{map[string]any{"unknown": true}},
 		[]any{map[string]any{}, map[string]any{}},
 	} {
-		if err := NoDeprecatedAPIRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(NoDeprecatedAPIRule.Schema, options); err == nil {
 			t.Errorf("expected invalid options: %#v", options)
 		}
 	}

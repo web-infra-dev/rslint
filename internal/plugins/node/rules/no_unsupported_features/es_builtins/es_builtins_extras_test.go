@@ -7,6 +7,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/rules/no_unsupported_features/es_builtins"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -460,7 +461,7 @@ func TestESBuiltinsSchema(t *testing.T) {
 		nil, {map[string]any{}},
 		{map[string]any{"version": "invalid", "ignores": []any{"Map.groupBy", "Atomics.add"}}},
 	} {
-		if err := es_builtins.ESBuiltinsRule.Schema.Validate(options); err != nil {
+		if err := ruleschema.Validate(es_builtins.ESBuiltinsRule.Schema, options); err != nil {
 			t.Errorf("valid options %v: %v", options, err)
 		}
 	}
@@ -473,7 +474,7 @@ func TestESBuiltinsSchema(t *testing.T) {
 		{map[string]any{"allowExperimental": true}},
 		{map[string]any{}, map[string]any{}},
 	} {
-		if err := es_builtins.ESBuiltinsRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(es_builtins.ESBuiltinsRule.Schema, options); err == nil {
 			t.Errorf("accepted invalid options %v", options)
 		}
 	}

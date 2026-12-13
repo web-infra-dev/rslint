@@ -10,6 +10,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -263,15 +264,15 @@ func runLintRulesInProgramWithAutofix(
 
 		// One lazy store is shared by directives, inline globals, and every
 		// comment-aware rule in this file. Most files never materialize it.
-		comments := rule.NewCommentStore(file)
+		comments := ruleruntime.NewCommentStore(file)
 
 		// Directive parsing is itself lazy and only runs when a rule reports.
-		disableManager := rule.NewDisableManager(file, comments)
+		disableManager := ruleruntime.NewDisableManager(file, comments)
 
 		// A cheap source-text check inside each parser avoids asking the store
 		// for all comments unless that inline directive is possible.
-		inlineGlobals, inlineGlobalDeclarations := rule.ParseInlineGlobals(file, comments)
-		inlineExported, inlineExportedDeclarations := rule.ParseInlineExported(file, comments)
+		inlineGlobals, inlineGlobalDeclarations := ruleruntime.ParseInlineGlobals(file, comments)
+		inlineExported, inlineExportedDeclarations := ruleruntime.ParseInlineExported(file, comments)
 		var environment rule.RuleEnvironment
 		if filePlan.rules.environment != nil {
 			environment = *filePlan.rules.environment
@@ -280,7 +281,7 @@ func runLintRulesInProgramWithAutofix(
 		// Resolve immutable language initialization once per file. Globals and
 		// RefStore receive their own concrete data and never inspect the current
 		// selection input (the file extension) themselves.
-		globalsInit, refsInit, languageOptions := rule.ResolveLanguageDefaults(file.FileName().AsString(), environment.LanguageOptions)
+		globalsInit, refsInit, languageOptions := ruleruntime.ResolveLanguageDefaults(file.FileName().AsString(), environment.LanguageOptions)
 
 		fileChecker := chk
 
@@ -288,16 +289,16 @@ func runLintRulesInProgramWithAutofix(
 		// files never materialize it. fileChecker is passed as a fallback for
 		// identifiers the binder scope walk can't resolve (declared outside
 		// this file); nil there just disables the fallback.
-		refs := rule.NewRefStore(file, sourceProgram.Options(), fileChecker, refsInit)
+		refs := ruleruntime.NewRefStore(file, sourceProgram.Options(), fileChecker, refsInit)
 
 		// One lazy byte-order-mark answer shared by every rule in this file.
 		// The mark is gone from the text by the time the file is parsed, so
 		// answering means going back to whatever produced that text; a file no
 		// rule asks about never does.
-		sourceBOM := rule.NewSourceBOM(sourceProgram.FS(), file.FileName().AsString())
+		sourceBOM := ruleruntime.NewSourceBOM(sourceProgram.FS(), file.FileName().AsString())
 		fileCache := rule.NewFileCacheWithEnvironment(opts.Cwd, filePlan.rules.environment)
 		fileCache.Options = &filePlan.rules.options
-		baseContext := (rule.RuleContext{
+		baseContext := program.BindContext(rule.RuleContext{
 			SourceFile:          file,
 			Settings:            environment.Settings,
 			LanguageOptions:     languageOptions,
@@ -309,7 +310,7 @@ func runLintRulesInProgramWithAutofix(
 			TypeChecker:         fileChecker,
 			DisableManager:      disableManager,
 			TypeServicesEnabled: environment.TypeServicesEnabled && filePlan.hasTypeChecker,
-		}).WithProgram(fileProgram).WithFileCache(fileCache)
+		}, fileProgram).WithFileCache(fileCache)
 
 		for ruleIndex, r := range rules {
 			ctx := baseContext

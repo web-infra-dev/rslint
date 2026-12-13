@@ -283,7 +283,7 @@ func (r *importResolver) resolve(importDecl *ast.ImportDeclaration) moduleIdenti
 	identity := moduleIdentity{path: sourcePath}
 	// On POSIX a backslash can name a different file. TypeScript's separator
 	// normalization cannot prove equivalence for these authored requests.
-	posixBackslash := strings.ContainsRune(sourcePath, '\\') && tspath.GetRootLength(r.ctx.Program().CurrentDirectory()) == 1
+	posixBackslash := strings.ContainsRune(sourcePath, '\\') && tspath.GetRootLength(program.FromContext(&r.ctx).CurrentDirectory()) == 1
 	if !posixBackslash {
 		resolvedPath, mode := r.compilerTarget(importDecl, sourcePath)
 		if resolved, ok := r.resolveExistingFile(sourcePath); ok {
@@ -309,23 +309,23 @@ func (r *importResolver) resolve(importDecl *ast.ImportDeclaration) moduleIdenti
 // TypeScript substitutes .ts for .js even when both files exist. An existing
 // file named by the import is a stronger identity than its type-checking target.
 func (r *importResolver) resolveExistingFile(sourcePath string) (string, bool) {
-	if !r.ctx.Program().IsValid() || !tspath.IsExternalModuleNameRelative(sourcePath) {
+	if !program.FromContext(&r.ctx).IsValid() || !tspath.IsExternalModuleNameRelative(sourcePath) {
 		return "", false
 	}
 	_, importerDir, _ := r.importerIdentity()
 	filePath := tspath.ResolvePath(importerDir, sourcePath)
-	if !r.ctx.Program().FileExists(filePath) {
+	if !program.FromContext(&r.ctx).FileExists(filePath) {
 		return "", false
 	}
 	return r.canonicalPath(filePath), true
 }
 
 func (r *importResolver) canonicalPath(filePath string) string {
-	return r.ctx.Program().FS().CaseSensitivity().Canonicalize(r.physicalPath(filePath))
+	return program.FromContext(&r.ctx).FS().CaseSensitivity().Canonicalize(r.physicalPath(filePath))
 }
 
 func (r *importResolver) physicalPath(filePath string) string {
-	program := r.ctx.Program()
+	program := program.FromContext(&r.ctx)
 	if program.Options().PreserveSymlinks != core.TSTrue {
 		if rooted, ok := tspath.TryRootedPathFromAbsolute(filePath); ok {
 			if realPath := program.FS().Realpath(rooted); realPath != "" {
@@ -354,7 +354,7 @@ func (r *importResolver) hasRuntimeSibling(resolvedPath string) bool {
 	}
 	stem := strings.TrimSuffix(resolvedPath, extension)
 	for _, runtimeExtension := range runtimeExtensions {
-		if r.ctx.Program().FileExists(stem + runtimeExtension) {
+		if program.FromContext(&r.ctx).FileExists(stem + runtimeExtension) {
 			return true
 		}
 	}
@@ -363,13 +363,13 @@ func (r *importResolver) hasRuntimeSibling(resolvedPath string) bool {
 
 func (r *importResolver) hasPathAlias(importDecl *ast.ImportDeclaration, sourcePath string) bool {
 	if r.pathAliases == nil {
-		r.pathAliases = moduleresolver.NewPathAliasResolver(r.ctx.Program())
+		r.pathAliases = moduleresolver.NewPathAliasResolver(program.FromContext(&r.ctx))
 	}
 	return r.pathAliases.HasAliasAt(r.ctx.SourceFile, sourcePath, modules.SourceFromSpecifier(importDecl.ModuleSpecifier))
 }
 
 func (r *importResolver) compilerTarget(importDecl *ast.ImportDeclaration, sourcePath string) (string, core.ResolutionMode) {
-	program := r.ctx.Program()
+	program := program.FromContext(&r.ctx)
 	if !program.IsValid() {
 		return "", core.ModuleKindNone
 	}
@@ -400,7 +400,7 @@ func (r *importResolver) compilerTarget(importDecl *ast.ImportDeclaration, sourc
 }
 
 func (r *importResolver) resolveModule(importDecl *ast.ImportDeclaration, sourcePath, resolvedPath string, mode core.ResolutionMode) (moduleIdentity, bool) {
-	program := r.ctx.Program()
+	program := program.FromContext(&r.ctx)
 	if !program.IsValid() {
 		return moduleIdentity{}, false
 	}

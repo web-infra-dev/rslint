@@ -15,6 +15,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -130,14 +131,14 @@ createElement("ns:Panel");`,
 				PathKey:  tspath.PathKey("/react.tsx"),
 			}, testCase.code, core.ScriptKindTSX)
 			binder.BindSourceFile(sourceFile)
-			refs := rule.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, rule.RefStoreInit{})
-			comments := rule.NewCommentStore(sourceFile)
+			refs := ruleruntime.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, ruleruntime.RefStoreInit{})
+			comments := ruleruntime.NewCommentStore(sourceFile)
 			var diagnostics []rule.RuleDiagnostic
 			ctx := (rule.RuleContext{
 				SourceFile:     sourceFile,
 				Comments:       comments,
 				Refs:           refs,
-				DisableManager: rule.NewDisableManager(sourceFile, comments),
+				DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 			}).WithReporter(NoNamespaceRule.Name, rule.SeverityError, func(diagnostic rule.RuleDiagnostic) {
 				diagnostics = append(diagnostics, diagnostic)
 			})

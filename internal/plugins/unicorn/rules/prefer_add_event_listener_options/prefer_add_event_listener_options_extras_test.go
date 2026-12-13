@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	prefer_add_event_listener_options "github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_add_event_listener_options"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -196,12 +197,12 @@ func TestPreferAddEventListenerOptionsEditDemand(t *testing.T) {
 	run := func(demand rule.EditDemand) rule.RuleDiagnostic {
 		t.Helper()
 
-		comments := rule.NewCommentStore(sourceFile)
+		comments := ruleruntime.NewCommentStore(sourceFile)
 		diagnostics := make([]rule.RuleDiagnostic, 0, 1)
 		ctx := rule.RuleContext{
 			SourceFile:     sourceFile,
 			Comments:       comments,
-			DisableManager: rule.NewDisableManager(sourceFile, comments),
+			DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 		}.WithDiagnosticConsumer(
 			prefer_add_event_listener_options.PreferAddEventListenerOptionsRule.Name,
 			rule.SeverityError,

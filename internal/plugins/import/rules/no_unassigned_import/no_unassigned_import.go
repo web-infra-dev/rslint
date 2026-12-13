@@ -7,6 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
@@ -35,7 +36,7 @@ var NoUnassignedImportRule = rule.Rule{
 			if allowed == nil {
 				cwd := ctx.ProcessCurrentDirectory()
 				if cwd == "" {
-					cwd = ctx.Program().CurrentDirectory()
+					cwd = program.FromContext(&ctx).CurrentDirectory()
 				}
 				allowed = make([]*minimatch3.Matcher, 0, 2*len(patterns))
 				for _, value := range patterns {

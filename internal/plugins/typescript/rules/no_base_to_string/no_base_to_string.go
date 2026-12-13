@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
@@ -319,7 +320,7 @@ func (c *baseToStringChecker) isSymbolToPrimitiveMethod(node *ast.Node) bool {
 	if propName == nil || !ast.IsIdentifier(propName) || propName.Text() != "toPrimitive" {
 		return false
 	}
-	return typeutil.IsSymbolFromDefaultLibrary(c.ctx.Program(), c.ctx.TypeChecker.GetSymbolAtLocation(propAccess.Expression))
+	return typeutil.IsSymbolFromDefaultLibrary(program.FromContext(&c.ctx), c.ctx.TypeChecker.GetSymbolAtLocation(propAccess.Expression))
 }
 
 func (c *baseToStringChecker) isBuiltInStringCall(callExpr *ast.CallExpression) bool {
@@ -333,7 +334,7 @@ func (c *baseToStringChecker) isBuiltInStringCall(callExpr *ast.CallExpression) 
 		return false
 	}
 	tt := c.ctx.TypeChecker.GetTypeAtLocation(callee)
-	return typeutil.IsBuiltinSymbolLike(c.ctx.Program(), c.ctx.TypeChecker, tt, "String", "StringConstructor")
+	return typeutil.IsBuiltinSymbolLike(program.FromContext(&c.ctx), c.ctx.TypeChecker, tt, "String", "StringConstructor")
 }
 
 var NoBaseToStringRule = rule.CreateRule(rule.Rule{

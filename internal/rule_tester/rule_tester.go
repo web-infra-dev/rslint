@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
@@ -118,7 +119,7 @@ func resolveTestCaseFileName(fileName string, tsx bool) string {
 // files, or under different [rule.EditDemand]s) can still exercise the same
 // schema validation an ordinary config would apply.
 //
-// The options are deep-copied before validation because [rule.Schema.Validate]
+// The options are deep-copied before validation because [ruleschema.Validate]
 // fills defaults in place, the way ajv's `useDefaults` does. Test cases are
 // package level values shared by every case [RunRuleTester] runs, and those
 // run in parallel, so mutating the caller's own maps would be a data race.
@@ -126,8 +127,8 @@ func ResolveTestCaseOptions(t *testing.T, r *rule.Rule, rawOptions any) []any {
 	if r.Schema == nil {
 		return rule.NormalizeOptions(rawOptions)
 	}
-	options := rule.NormalizeOptions(rule.DeepCopyJSON(rawOptions))
-	if err := r.Schema.Validate(options); err != nil {
+	options := rule.NormalizeOptions(ruleschema.DeepCopyJSON(rawOptions))
+	if err := ruleschema.Validate(r.Schema, options); err != nil {
 		t.Fatalf("test case options %#v are rejected by %s's schema: %v", rawOptions, r.Name, err)
 	}
 	return options

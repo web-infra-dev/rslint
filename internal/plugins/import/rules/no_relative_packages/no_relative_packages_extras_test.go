@@ -9,6 +9,7 @@ import (
 	target "github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_relative_packages"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -80,7 +81,7 @@ func TestNoRelativePackagesUnverifiedEditDemand(t *testing.T) {
 	var all rule.RuleDiagnostic
 	for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 		var diagnostics []rule.RuleDiagnostic
-		ctx := rule.RuleContext{SourceFile: p.GetSourceFile(file)}.WithProgram(p).WithDiagnosticConsumer(r.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }})
+		ctx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(file)}, p).WithDiagnosticConsumer(r.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }})
 		listeners := r.Run(ctx, rule_tester.ResolveTestCaseOptions(t, r, nil))
 		listeners[ast.KindImportDeclaration](ctx.SourceFile.Statements.Nodes[0])
 		if len(diagnostics) != 1 {
@@ -153,7 +154,7 @@ func TestNoRelativePackagesSchema(t *testing.T) {
 		[]any{map[string]any{"ignore": []any{"["}}},
 		[]any{map[string]any{}, map[string]any{}},
 	} {
-		if err := target.NoRelativePackagesRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(target.NoRelativePackagesRule.Schema, options); err == nil {
 			t.Errorf("accepted invalid options %#v", options)
 		}
 	}

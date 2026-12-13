@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
@@ -66,7 +67,7 @@ var NoSyncRule = rule.Rule{
 					}
 					matches, cached := declarationMatches[index][typ]
 					if !cached {
-						matches = typeutil.TypeMatchesDeclarationSpecifier(typ, specifier, ctx.Program())
+						matches = typeutil.TypeMatchesDeclarationSpecifier(typ, specifier, program.FromContext(&ctx))
 						if declarationMatches[index] == nil {
 							declarationMatches[index] = make(map[*checker.Type]bool)
 						}

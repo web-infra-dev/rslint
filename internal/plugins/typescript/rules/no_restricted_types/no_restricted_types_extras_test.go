@@ -17,6 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -907,13 +908,13 @@ func TestNoRestrictedTypesTypesSchema(t *testing.T) {
 		"Banned2": "Use Ok instead.",
 		"Banned3": map[string]any{"fixWith": "Ok", "suggest": []any{"Ok"}},
 	}}}
-	if err := NoRestrictedTypesRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(NoRestrictedTypesRule.Schema, valid); err != nil {
 		t.Errorf("expected every ban-config shape to pass schema validation, got: %v", err)
 	}
 	// `false` is not one of the ban-config branches (only `true` is), so it
 	// must fail — which it can only do if the `$ref` into `$defs` resolved.
 	invalid := []any{map[string]any{"types": map[string]any{"Banned": false}}}
-	if err := NoRestrictedTypesRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(NoRestrictedTypesRule.Schema, invalid); err == nil {
 		t.Error("expected a non-ban-config value to fail schema validation")
 	}
 }

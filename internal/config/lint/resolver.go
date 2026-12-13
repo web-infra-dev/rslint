@@ -15,6 +15,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 // Resolver maps Program source paths back to their selected lint targets and
@@ -39,7 +40,7 @@ type ResolverOptions struct {
 	// DefaultRootDirectory is the invocation cwd. It must not be inferred from
 	// ConfigDirectory, which may instead be a synthetic matching/path base.
 	DefaultRootDirectory string
-	Catalog              *rule.Catalog
+	Catalog              *ruleruntime.Catalog
 	TargetsBySourcePath  map[string]target.File
 	// SourceMappingsIncludeCanonicalPaths indicates that Program binding
 	// already supplied both lexical and canonical source keys, so normalization

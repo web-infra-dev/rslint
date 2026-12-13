@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -304,8 +305,8 @@ func TestNoWarningCommentsUnterminatedBlockComment(t *testing.T) {
 		var messages []string
 		ctx := rule.RuleContext{
 			SourceFile:     sourceFile,
-			Comments:       rule.NewCommentStore(sourceFile),
-			DisableManager: rule.NewDisableManager(sourceFile, rule.NewCommentStore(sourceFile)),
+			Comments:       ruleruntime.NewCommentStore(sourceFile),
+			DisableManager: ruleruntime.NewDisableManager(sourceFile, ruleruntime.NewCommentStore(sourceFile)),
 		}.WithDiagnosticConsumer(NoWarningCommentsRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 			Report: func(diagnostic rule.RuleDiagnostic) {
 				messages = append(messages, diagnostic.Message.Description)

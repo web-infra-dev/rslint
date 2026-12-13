@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_internal_modules"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -79,12 +80,12 @@ func TestNoInternalModulesExtras(t *testing.T) {
 
 func TestNoInternalModulesSchema(t *testing.T) {
 	for _, options := range [][]any{nil, {map[string]any{}}, {map[string]any{"allow": []any{"x", "x"}}}, {map[string]any{"forbid": []any{}}}} {
-		if err := no_internal_modules.NoInternalModulesRule.Schema.Validate(options); err != nil {
+		if err := ruleschema.Validate(no_internal_modules.NoInternalModulesRule.Schema, options); err != nil {
 			t.Errorf("valid options %v: %v", options, err)
 		}
 	}
 	for _, options := range [][]any{{true}, {nil}, {map[string]any{"allow": true}}, {map[string]any{"forbid": []any{1}}}, {map[string]any{"allow": []any{}, "forbid": []any{}}}, {map[string]any{"extra": true}}, {map[string]any{}, map[string]any{}}} {
-		if err := no_internal_modules.NoInternalModulesRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(no_internal_modules.NoInternalModulesRule.Schema, options); err == nil {
 			t.Errorf("accepted invalid options %v", options)
 		}
 	}

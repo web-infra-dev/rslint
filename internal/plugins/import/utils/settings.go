@@ -89,7 +89,7 @@ type settingsKey struct {
 func SettingsFor(ctx rule.RuleContext) *ModuleSettings {
 	key := compiledModuleSettingsCacheKey(ctx.Settings)
 	settings := ctx.Settings
-	return rule.CachedByProgram(ctx, settingsKey{settings: key}, func() *ModuleSettings {
+	return program.CachedByProgram(ctx, settingsKey{settings: key}, func() *ModuleSettings {
 		return compileModuleSettings(settings)
 	})
 }
@@ -277,9 +277,9 @@ func (compiled *ModuleSettings) IsExternalResolvedImport(ctx rule.RuleContext, s
 		tspath.PathIsRelative(specifier) || nodeutil.IsAbsolutePath(specifier) {
 		return false
 	}
-	packagePath := ctx.Program().NearestPackageJSONDirectory(tspath.GetDirectoryPath(ctx.SourceFile.FileName().AsString()))
+	packagePath := program.FromContext(&ctx).NearestPackageJSONDirectory(tspath.GetDirectoryPath(ctx.SourceFile.FileName().AsString()))
 	if packagePath == "" {
-		packagePath = ctx.Program().CurrentDirectory()
+		packagePath = program.FromContext(&ctx).CurrentDirectory()
 	}
 	if relative, err := filepath.Rel(packagePath, resolvedPath); err == nil && strings.HasPrefix(relative, "..") {
 		return true

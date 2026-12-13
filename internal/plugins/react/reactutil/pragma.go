@@ -252,7 +252,7 @@ func jsxAnnotationPragma(sourceFile *ast.SourceFile) jsxPragmaAnnotation {
 		}
 	}
 
-	for _, comment := range rule.NewCommentStore(sourceFile).All() {
+	for _, comment := range utils.CollectSourceFileComments(sourceFile) {
 		if name, found := jsxPragmaFromCommentValue(utils.CommentValue(text, comment)); found {
 			return jsxPragmaAnnotation{name: name, found: true}
 		}

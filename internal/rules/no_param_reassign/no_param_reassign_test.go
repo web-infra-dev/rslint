@@ -9,6 +9,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -956,18 +958,18 @@ function shadowed(a: number) {
 				rule.EditDemandSuggestion,
 				rule.EditDemandAll,
 			} {
-				comments := rule.NewCommentStore(sourceFile)
+				comments := ruleruntime.NewCommentStore(sourceFile)
 				var diagnostics []rule.RuleDiagnostic
 				checker := typeChecker
 				if !checkerCase.typeChecker {
 					checker = nil
 				}
-				ctx := (rule.RuleContext{
+				ctx := lintprogram.BindContext(rule.RuleContext{
 					SourceFile:     sourceFile,
 					TypeChecker:    checker,
 					Comments:       comments,
-					DisableManager: rule.NewDisableManager(sourceFile, comments),
-				}).WithProgram(lintprogram.NewFromCompiler(program)).WithDiagnosticConsumer(NoParamReassignRule.Name, rule.SeverityWarning, rule.DiagnosticConsumer{
+					DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
+				}, lintprogram.NewFromCompiler(program)).WithDiagnosticConsumer(NoParamReassignRule.Name, rule.SeverityWarning, rule.DiagnosticConsumer{
 					Demand: demand,
 					Report: func(diagnostic rule.RuleDiagnostic) {
 						diagnostics = append(diagnostics, diagnostic)
@@ -1035,7 +1037,7 @@ func TestIgnorePropertyModificationsForRegexSchema(t *testing.T) {
 		"props":                               true,
 		"ignorePropertyModificationsForRegex": []any{"("},
 	}}
-	if err := NoParamReassignRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(NoParamReassignRule.Schema, invalid); err == nil {
 		t.Error("expected an invalid ignorePropertyModificationsForRegex pattern to fail schema validation")
 	}
 	// Lookbehind is JS-legal but RE2-illegal; it must still validate, proving
@@ -1044,7 +1046,7 @@ func TestIgnorePropertyModificationsForRegexSchema(t *testing.T) {
 		"props":                               true,
 		"ignorePropertyModificationsForRegex": []any{"(?<=a)b"},
 	}}
-	if err := NoParamReassignRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(NoParamReassignRule.Schema, valid); err != nil {
 		t.Errorf("expected a valid ignorePropertyModificationsForRegex pattern to pass schema validation, got: %v", err)
 	}
 }

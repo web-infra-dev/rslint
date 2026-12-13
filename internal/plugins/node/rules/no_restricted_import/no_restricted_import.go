@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 )
@@ -24,7 +25,7 @@ var NoRestrictedImportRule = rule.Rule{
 		var resolutionOptions [2]*moduleresolver.Options
 		return nodeutil.VisitImports(ctx, nodeutil.ImportVisitorOptions{IncludeCore: true}, func(source *ast.Node, name string, typeOnly bool) {
 			message := restrictions.Match(name, func() string {
-				if ctx.Program() == nil {
+				if program.FromContext(&ctx) == nil {
 					return ""
 				}
 				index := 0
@@ -35,7 +36,7 @@ var NoRestrictedImportRule = rule.Rule{
 					resolution := nodeutil.ImportResolutionOptions(ctx, typeOnly, nil)
 					resolutionOptions[index] = &resolution
 				}
-				return nodeutil.ImportFilePath(ctx.Program(), name, ctx.SourceFile.FileName().AsString(), typeOnly, *resolutionOptions[index])
+				return nodeutil.ImportFilePath(program.FromContext(&ctx), name, ctx.SourceFile.FileName().AsString(), typeOnly, *resolutionOptions[index])
 			})
 			if message != nil {
 				ctx.ReportNode(source, *message)

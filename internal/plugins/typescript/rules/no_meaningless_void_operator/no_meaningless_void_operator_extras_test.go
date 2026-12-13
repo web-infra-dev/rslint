@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -117,12 +118,12 @@ func TestNoMeaninglessVoidOperatorEditDemand(t *testing.T) {
 				options := rule_tester.ResolveTestCaseOptions(t, &NoMeaninglessVoidOperatorRule, map[string]any{"checkNever": true})
 				for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 					var diagnostics []rule.RuleDiagnostic
-					comments := rule.NewCommentStore(file)
+					comments := ruleruntime.NewCommentStore(file)
 					ctx := (rule.RuleContext{
 						SourceFile:     file,
 						TypeChecker:    typeChecker,
 						Comments:       comments,
-						DisableManager: rule.NewDisableManager(file, comments),
+						DisableManager: ruleruntime.NewDisableManager(file, comments),
 					}).WithDiagnosticConsumer(ruleName, rule.SeverityWarning, rule.DiagnosticConsumer{
 						Demand: demand,
 						Report: func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },

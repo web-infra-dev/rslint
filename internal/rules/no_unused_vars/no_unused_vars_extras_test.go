@@ -9,6 +9,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -563,14 +564,14 @@ func TestNoUnusedVarsIgnorePatternSchema(t *testing.T) {
 	}
 	for _, name := range patternOptions {
 		invalid := []any{map[string]any{name: "("}}
-		if err := NoUnusedVarsRule.Schema.Validate(invalid); err == nil {
+		if err := ruleschema.Validate(NoUnusedVarsRule.Schema, invalid); err == nil {
 			t.Errorf("expected an invalid %s regex to fail schema validation", name)
 		}
 		// Lookbehind is JS-legal but RE2-illegal; it must still validate,
 		// proving the schema checks patterns with the ECMAScript engine, not
 		// Go's regexp.
 		valid := []any{map[string]any{name: "(?<=_)unused"}}
-		if err := NoUnusedVarsRule.Schema.Validate(valid); err != nil {
+		if err := ruleschema.Validate(NoUnusedVarsRule.Schema, valid); err != nil {
 			t.Errorf("expected a valid %s regex to pass schema validation, got: %v", name, err)
 		}
 	}
